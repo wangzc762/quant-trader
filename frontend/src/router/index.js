@@ -1,0 +1,21 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import Dashboard  from '../views/Dashboard.vue'
+import Positions  from '../views/Positions.vue'
+import Signals    from '../views/Signals.vue'
+import Orders     from '../views/Orders.vue'
+import Screening  from '../views/Screening.vue'
+import Trade      from '../views/Trade.vue'
+import Settings   from '../views/Settings.vue'
+
+export default createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/',           component: Dashboard, meta: { title: '总览' } },
+    { path: '/positions',  component: Positions, meta: { title: '持仓' } },
+    { path: '/signals',    component: Signals,   meta: { title: '信号' } },
+    { path: '/orders',     component: Orders,    meta: { title: '订单' } },
+    { path: '/screening',  component: Screening, meta: { title: '选股' } },
+    { path: '/trade',      component: Trade,     meta: { title: '交易' } },
+    { path: '/settings',   component: Settings,  meta: { title: '配置' } },
+  ]
+})

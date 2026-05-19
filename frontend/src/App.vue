@@ -1,0 +1,306 @@
+<template>
+  <div class="terminal-root">
+    <div class="bg-grid"></div>
+
+    <aside class="sidebar">
+      <div class="logo">
+        <span class="logo-icon">◈</span>
+        <div class="logo-text">
+          <span class="logo-title">QUANT</span>
+          <span class="logo-sub">TERMINAL</span>
+        </div>
+      </div>
+
+      <!-- 模式切换 -->
+      <div class="mode-switcher">
+        <button class="mode-btn" :class="{ active: modeStore.mode === 'sim' }"
+          @click="modeStore.setMode('sim')">
+          <span class="mode-dot sim"></span>模拟
+        </button>
+        <button class="mode-btn" :class="{ active: modeStore.mode === 'real' }"
+          @click="modeStore.setMode('real')">
+          <span class="mode-dot real"></span>实盘
+        </button>
+      </div>
+
+      <nav class="nav-menu">
+        <router-link v-for="item in navItems" :key="item.path"
+          :to="item.path" class="nav-item" :class="{ active: $route.path === item.path }">
+          <span class="nav-icon">{{ item.icon }}</span>
+          <span class="nav-label">{{ item.label }}</span>
+          <span class="nav-active-bar"></span>
+        </router-link>
+      </nav>
+
+      <!-- 进度指示 -->
+      <div v-if="progressStore.isActive" class="sidebar-progress" @click="progressStore.expanded=!progressStore.expanded">
+        <div class="sp-bar"><div class="sp-fill" :style="{width:progressStore.pct+'%'}"></div></div>
+        <span class="sp-text">{{ progressStore.pct }}% · {{ progressStore.current?.message?.slice(0,20) }}</span>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="ws-dot" :class="wsConnected ? 'live' : 'dead'"></div>
+        <span class="ws-text">{{ wsConnected ? 'LIVE' : 'OFF' }}</span>
+        <span class="ws-time">{{ currentTime }}</span>
+        <button class="theme-btn" @click="theme.toggle()" :title="theme.isDark ? '切换亮色' : '切换暗色'">
+          {{ theme.isDark ? '☀' : '☾' }}
+        </button>
+      </div>
+    </aside>
+
+    <ProgressPanel />
+
+    <main class="main-area">
+      <!-- 全局模式标头 -->
+      <div class="mode-banner" :class="modeStore.mode">
+        <span class="mode-badge">
+          <span class="mode-dot" :class="modeStore.mode"></span>
+          {{ modeStore.mode === 'sim' ? '模拟账户' : '实盘账户' }}
+        </span>
+        <span class="mode-hint">{{ modeStore.mode === 'sim' ? '数据来源：内部 SQLite' : '数据来源：MySQL · home 库' }}</span>
+      </div>
+
+      <router-view v-slot="{ Component }">
+        <transition name="fade" mode="out-in">
+          <component :is="Component" />
+        </transition>
+      </router-view>
+    </main>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted, onUnmounted } from 'vue'
+import { createWS } from './api'
+import { usePortfolioStore } from './stores/portfolio'
+import { useThemeStore } from './stores/theme'
+import { useModeStore } from './stores/mode'
+import { useProgressStore } from './stores/progress'
+import ProgressPanel from './components/ProgressPanel.vue'
+
+const wsConnected   = ref(false)
+const currentTime   = ref('')
+const store         = usePortfolioStore()
+const theme         = useThemeStore()
+const modeStore     = useModeStore()
+const progressStore = useProgressStore()
+
+const navItems = [
+  { path: '/',          icon: '◎', label: '总览' },
+  { path: '/positions', icon: '◫', label: '持仓' },
+  { path: '/signals',   icon: '◉', label: '信号' },
+  { path: '/orders',    icon: '◳', label: '订单' },
+  { path: '/screening', icon: '◈', label: '选股' },
+  { path: '/trade',     icon: '◆', label: '交易' },
+  { path: '/settings',  icon: '◐', label: '配置' },
+]
+
+let timer = null
+onMounted(async () => {
+  store.fetch()
+  // 加载历史进度
+  try {
+    const res = await fetch('/api/progress')
+    const data = await res.json()
+    if (data.current) progressStore.update(data.current)
+    progressStore.loadHistory(data.history || [])
+  } catch {}
+
+  const ws = createWS(msg => {
+    if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') store.fetch()
+    if (msg.type === 'progress') progressStore.update(msg.data)
+  })
+  ws.onopen  = () => { wsConnected.value = true }
+  ws.onclose = () => { wsConnected.value = false }
+  const tick = () => { currentTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }) }
+  tick(); timer = setInterval(tick, 1000)
+})
+onUnmounted(() => clearInterval(timer))
+</script>
+
+<style>
+/* ── CSS 变量 ─────────────────────────────────────────────── */
+:root, [data-theme="dark"] {
+  --bg:       #070b14; --bg2: #0d1424; --bg3: #121a2e; --bg-card: #0d1424;
+  --border:   rgba(240,165,0,0.15);
+  --amber:    #f0a500; --amber-dim: #a06e00;
+  --green:    #00e5a0; --red: #ff3d6e;
+  --text:     #c8d4e8; --text-dim: #5a6a84;
+  --shadow:   0 4px 24px rgba(0,0,0,0.4);
+  --font-num: 'DM Mono', monospace;
+  --font-ui:  'Outfit', sans-serif;
+  --font-ttl: 'Bebas Neue', sans-serif;
+  --radius:   8px;
+}
+[data-theme="light"] {
+  --bg: #f0f2f7; --bg2: #ffffff; --bg3: #e8ecf4; --bg-card: #ffffff;
+  --border: rgba(30,60,120,0.12);
+  --amber: #c47d00; --amber-dim: #e09000;
+  --green: #00935e; --red: #d4003f;
+  --text: #1a2340; --text-dim: #6b7a99;
+  --shadow: 0 4px 24px rgba(0,0,0,0.08);
+}
+
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:var(--bg); color:var(--text); font-family:var(--font-ui); transition:background .25s,color .25s; }
+a { text-decoration:none; color:inherit; }
+
+.terminal-root { display:flex; height:100vh; overflow:hidden; }
+.bg-grid {
+  position:fixed; inset:0; z-index:0; pointer-events:none;
+  background-image: linear-gradient(rgba(240,165,0,0.025) 1px,transparent 1px),
+                    linear-gradient(90deg,rgba(240,165,0,0.025) 1px,transparent 1px);
+  background-size:40px 40px;
+}
+[data-theme="light"] .bg-grid {
+  background-image: linear-gradient(rgba(30,60,120,0.04) 1px,transparent 1px),
+                    linear-gradient(90deg,rgba(30,60,120,0.04) 1px,transparent 1px);
+}
+
+/* ── 侧边栏 ──────────────────────────────────────────────── */
+.sidebar {
+  width:200px; flex-shrink:0;
+  background:var(--bg2); border-right:1px solid var(--border);
+  display:flex; flex-direction:column; z-index:10;
+  transition:background .25s;
+}
+.logo { display:flex;align-items:center;gap:10px;padding:20px 20px 16px;border-bottom:1px solid var(--border); }
+.logo-icon { font-size:22px;color:var(--amber);animation:pulse 2s ease-in-out infinite; }
+.logo-text { display:flex;flex-direction:column;line-height:1; }
+.logo-title { font-family:var(--font-ttl);font-size:18px;color:var(--amber);letter-spacing:3px; }
+.logo-sub   { font-family:var(--font-num);font-size:9px;color:var(--text-dim);letter-spacing:4px;margin-top:2px; }
+
+/* 模式切换 */
+.mode-switcher {
+  display:flex; gap:4px; padding:10px 12px;
+  border-bottom:1px solid var(--border);
+}
+.mode-btn {
+  flex:1; display:flex; align-items:center; justify-content:center; gap:6px;
+  padding:7px 0; border-radius:6px; border:none;
+  background:transparent; color:var(--text-dim);
+  font-family:var(--font-ui); font-size:13px; cursor:pointer;
+  transition:all .2s;
+}
+.mode-btn:hover { color:var(--text); }
+.mode-btn.active { background:var(--bg3); color:var(--text); font-weight:600; }
+.mode-dot { width:7px;height:7px;border-radius:50%;flex-shrink:0; }
+.mode-dot.sim  { background:#4d9fff; }
+.mode-dot.real { background:var(--green); }
+.mode-btn.active .mode-dot.sim  { box-shadow:0 0 6px #4d9fff; }
+.mode-btn.active .mode-dot.real { box-shadow:0 0 6px var(--green); animation:blink 2s infinite; }
+
+.nav-menu { flex:1; padding:8px 0; overflow-y:auto; }
+.nav-item {
+  display:flex;align-items:center;gap:12px;padding:11px 20px;
+  position:relative;cursor:pointer;transition:all .2s;
+  color:var(--text-dim);font-size:14px;letter-spacing:.5px;
+}
+.nav-item:hover { color:var(--text);background:rgba(240,165,0,0.05); }
+.nav-item.active { color:var(--amber);background:rgba(240,165,0,0.08); }
+.nav-active-bar { position:absolute;right:0;top:6px;bottom:6px;width:3px;border-radius:2px;background:transparent;transition:background .2s; }
+.nav-item.active .nav-active-bar { background:var(--amber); }
+.nav-icon { font-size:16px;width:20px;text-align:center; }
+
+.sidebar-footer { padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:8px;font-family:var(--font-num);font-size:11px; }
+.ws-dot { width:7px;height:7px;border-radius:50%;flex-shrink:0; }
+.ws-dot.live { background:var(--green);box-shadow:0 0 6px var(--green);animation:blink 2s infinite; }
+.ws-dot.dead { background:var(--red); }
+.ws-text { color:var(--text-dim);letter-spacing:1px; }
+.ws-time { margin-left:auto;color:var(--amber);opacity:.7; }
+.theme-btn { background:none;border:none;cursor:pointer;color:var(--text-dim);font-size:14px;padding:2px 4px;border-radius:4px;transition:all .2s;flex-shrink:0; }
+.theme-btn:hover { color:var(--amber); }
+
+/* ── 主内容 ──────────────────────────────────────────────── */
+.main-area { flex:1;overflow-y:auto;display:flex;flex-direction:column;position:relative;z-index:1; }
+
+/* 模式 Banner */
+.mode-banner {
+  display:flex;align-items:center;gap:12px;
+  padding:8px 32px;
+  border-bottom:1px solid var(--border);
+  font-size:12px;font-family:var(--font-num);
+  background:var(--bg2);
+  transition:background .25s;
+  flex-shrink:0;
+}
+.mode-banner.sim  { border-bottom-color:rgba(77,159,255,0.2); }
+.mode-banner.real { border-bottom-color:rgba(0,229,160,0.2); }
+.mode-badge { display:flex;align-items:center;gap:6px;font-weight:600;letter-spacing:1px; }
+.mode-banner.sim  .mode-badge { color:#4d9fff; }
+.mode-banner.real .mode-badge { color:var(--green); }
+.mode-hint { color:var(--text-dim);letter-spacing:.5px; }
+
+/* 页面内容区 */
+.main-area > :last-child { padding:24px 32px;flex:1;overflow-y:auto; }
+
+/* ── 通用组件 ─────────────────────────────────────────────── */
+.page-header { display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:24px; }
+.page-title  { font-family:var(--font-ttl);font-size:32px;letter-spacing:3px;color:var(--amber);line-height:1; }
+.page-subtitle { font-size:12px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px;margin-top:4px; }
+
+.card { background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius);position:relative;box-shadow:var(--shadow);transition:background .25s,border-color .25s; }
+.card::before { content:'';position:absolute;top:0;left:0;right:0;height:1px;background:linear-gradient(90deg,transparent,var(--amber-dim),transparent);opacity:.4; }
+.card-header { display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--border);font-family:var(--font-num);font-size:10px;letter-spacing:2px;color:var(--text-dim);text-transform:uppercase; }
+.card-body { padding:20px; }
+
+.num     { font-family:var(--font-num); }
+.profit  { color:var(--red); }
+.loss    { color:var(--green); }
+.neutral { color:var(--text); }
+.amber   { color:var(--amber); }
+
+.btn { display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:6px;font-size:13px;font-family:var(--font-ui);cursor:pointer;border:none;transition:all .2s;font-weight:500;letter-spacing:.3px; }
+.btn-primary { background:var(--amber);color:#000; }
+.btn-primary:hover { filter:brightness(1.1);transform:translateY(-1px); }
+.btn-primary:disabled { opacity:.5;cursor:not-allowed;transform:none; }
+.btn-ghost { background:transparent;border:1px solid var(--border);color:var(--text-dim); }
+.btn-ghost:hover { border-color:var(--amber);color:var(--amber); }
+
+.tag { display:inline-flex;align-items:center;padding:2px 8px;border-radius:4px;font-size:11px;font-family:var(--font-num);font-weight:500;letter-spacing:.5px;white-space:nowrap; }
+.tag-buy      { background:rgba(255,61,110,0.15); color:var(--red);      border:1px solid rgba(255,61,110,0.3); }
+.tag-sell     { background:rgba(0,229,160,0.12);  color:var(--green);    border:1px solid rgba(0,229,160,0.3); }
+.tag-hold     { background:rgba(200,212,232,0.08);color:var(--text-dim); border:1px solid var(--border); }
+.tag-pass     { background:rgba(0,229,160,0.12);  color:var(--green);    border:1px solid rgba(0,229,160,0.3); }
+.tag-block    { background:rgba(240,165,0,0.12);  color:var(--amber);    border:1px solid rgba(240,165,0,0.3); }
+.tag-filled   { background:rgba(0,229,160,0.12);  color:var(--green);    border:1px solid rgba(0,229,160,0.3); }
+.tag-rejected { background:rgba(255,61,110,0.12); color:var(--red);      border:1px solid rgba(255,61,110,0.3); }
+.tag-pending  { background:rgba(240,165,0,0.12);  color:var(--amber);    border:1px solid rgba(240,165,0,0.3); }
+
+[data-tip] { position:relative;cursor:default; }
+[data-tip]::after { content:attr(data-tip);position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);background:var(--bg3);border:1px solid var(--border);color:var(--text);font-size:11px;font-family:var(--font-num);white-space:nowrap;padding:5px 10px;border-radius:5px;pointer-events:none;opacity:0;transition:opacity .2s;z-index:9999;letter-spacing:.3px; }
+[data-tip]:hover::after { opacity:1; }
+
+.data-table { width:100%;border-collapse:collapse; }
+.data-table th { font-family:var(--font-num);font-size:10px;letter-spacing:2px;color:var(--text-dim);text-transform:uppercase;text-align:left;padding:10px 16px;border-bottom:1px solid var(--border);font-weight:400; }
+.data-table td { padding:12px 16px;font-size:13px;border-bottom:1px solid rgba(240,165,0,0.04); }
+.data-table tr:last-child td { border-bottom:none; }
+.data-table tr:hover td { background:rgba(240,165,0,0.02); }
+
+.grid-2 { display:grid;grid-template-columns:1fr 1fr;gap:16px; }
+.grid-3 { display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px; }
+.grid-4 { display:grid;grid-template-columns:repeat(4,1fr);gap:16px; }
+
+.fade-enter-active,.fade-leave-active { transition:opacity .18s ease; }
+.fade-enter-from,.fade-leave-to { opacity:0; }
+
+.empty-state { padding:48px;text-align:center;color:var(--text-dim);font-family:var(--font-num);font-size:12px;letter-spacing:2px; }
+.empty-state .empty-icon { font-size:32px;margin-bottom:12px;opacity:.3; }
+
+::-webkit-scrollbar { width:5px;height:5px; }
+::-webkit-scrollbar-track { background:transparent; }
+::-webkit-scrollbar-thumb { background:rgba(240,165,0,0.2);border-radius:3px; }
+
+/* 侧边栏进度 */
+.sidebar-progress {
+  margin:0 12px 8px;padding:8px 10px;
+  background:rgba(240,165,0,0.06);border:1px solid rgba(240,165,0,0.2);
+  border-radius:6px;cursor:pointer;
+}
+.sp-bar { height:3px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden;margin-bottom:4px; }
+.sp-fill { height:100%;background:var(--amber);transition:width .5s ease;border-radius:2px; }
+.sp-text { font-size:10px;color:var(--amber);font-family:var(--font-num);letter-spacing:.5px; }
+
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+@keyframes blink { 0%,100%{opacity:1} 50%{opacity:.4} }
+</style>

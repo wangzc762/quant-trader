@@ -1,0 +1,131 @@
+"""全局任务进度管理，通过 WebSocket 推送给前端。"""
+import time
+import logging
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class TaskStep:
+    stock:   str
+    status:  str        # pending | running | done | error | skipped
+    message: str = ""
+    result:  str = ""
+    started: float = field(default_factory=time.time)
+    elapsed: float = 0.0
+
+
+@dataclass
+class TaskProgress:
+    task_id:    str
+    stage:      str     # screening | analyzing
+    mode:       str     # sim | real
+    total:      int = 0
+    current:    int = 0
+    status:     str = "running"   # running | done | error
+    message:    str = ""
+    steps:      list = field(default_factory=list)
+    started_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+    finished_at: str = ""
+
+    @property
+    def pct(self) -> int:
+        return int(self.current / self.total * 100) if self.total else 0
+
+
+# 全局当前任务（同时只跑一个）
+_current: Optional[TaskProgress] = None
+_history: list[TaskProgress] = []
+
+
+def start_task(task_id: str, stage: str, mode: str, total: int, message: str = "") -> TaskProgress:
+    global _current
+    _current = TaskProgress(task_id=task_id, stage=stage, mode=mode,
+                            total=total, message=message)
+    _push()
+    return _current
+
+
+def update_step(stock: str, status: str, message: str = "", result: str = ""):
+    """更新当前步骤状态并推送。"""
+    global _current
+    if not _current:
+        return
+    # 找到或创建该股票的 step
+    for s in _current.steps:
+        if s["stock"] == stock:
+            s["status"]  = status
+            s["message"] = message
+            s["result"]  = result
+            if status in ("done", "error", "skipped"):
+                s["elapsed"] = round(time.time() - s["started"], 1)
+            break
+    else:
+        _current.steps.append({
+            "stock": stock, "status": status,
+            "message": message, "result": result,
+            "started": time.time(), "elapsed": 0,
+        })
+    if status in ("done", "error", "skipped"):
+        _current.current += 1
+    _current.message = message
+    _push()
+
+
+def update_total(new_total: int):
+    """动态更新任务总步骤数（例如选股完后知道分析数量）。"""
+    global _current
+    if not _current:
+        return
+    _current.total = new_total
+    _push()
+
+
+def finish_task(message: str = "完成"):
+    global _current
+    if not _current:
+        return
+    _current.status     = "done"
+    _current.message    = message
+    _current.finished_at = datetime.now().strftime("%H:%M:%S")
+    _push()
+    _history.append(_current)
+    if len(_history) > 10:
+        _history.pop(0)
+    _current = None
+
+
+def get_current() -> Optional[dict]:
+    return _asdict(_current) if _current else None
+
+
+def get_history() -> list[dict]:
+    return [_asdict(t) for t in _history]
+
+
+def _asdict(t: TaskProgress) -> dict:
+    return {
+        "task_id":    t.task_id,
+        "stage":      t.stage,
+        "mode":       t.mode,
+        "total":      t.total,
+        "current":    t.current,
+        "pct":        t.pct,
+        "status":     t.status,
+        "message":    t.message,
+        "steps":      t.steps,
+        "started_at": t.started_at,
+        "finished_at":t.finished_at,
+    }
+
+
+def _push():
+    """通过 WS 推送当前进度。"""
+    try:
+        from backend.ws import broadcast
+        broadcast({"type": "progress", "data": _asdict(_current) if _current else None})
+    except Exception as e:
+        logger.debug(f"progress push 失败: {e}")

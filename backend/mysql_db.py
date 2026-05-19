@@ -1,0 +1,310 @@
+"""MySQL 连接（复用现有 home 库，只读 + 同步写入）。"""
+import os
+import logging
+from contextlib import contextmanager
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+_pool = None
+
+
+def _get_conn():
+    import pymysql
+    return pymysql.connect(
+        host    = os.getenv("MYSQL_HOST", "mysql"),
+        port    = int(os.getenv("MYSQL_PORT", 3306)),
+        user    = os.getenv("MYSQL_USER", "root"),
+        password= os.getenv("MYSQL_PASSWORD", "root"),
+        database= os.getenv("MYSQL_DATABASE", "home"),
+        charset = "utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        connect_timeout=5,
+    )
+
+
+@contextmanager
+def get_conn():
+    conn = _get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def is_available() -> bool:
+    try:
+        with get_conn() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT 1")
+        return True
+    except Exception as e:
+        logger.warning(f"MySQL 不可用: {e}")
+        return False
+
+
+# ── 读取现有持仓 ─────────────────────────────────────────────────
+
+def get_holdings(module: Optional[str] = None) -> list[dict]:
+    """读取 holdings 表（含可选 module 过滤）。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                if module:
+                    cur.execute(
+                        "SELECT * FROM holdings WHERE module=%s ORDER BY module,stock_code",
+                        (module,)
+                    )
+                else:
+                    cur.execute("SELECT * FROM holdings ORDER BY module,stock_code")
+                rows = cur.fetchall()
+                return [_fix_decimal(r) for r in rows]
+    except Exception as e:
+        logger.error(f"读取 holdings 失败: {e}")
+        return []
+
+
+def get_modules() -> list[str]:
+    """获取所有 module 分类。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT DISTINCT module FROM holdings ORDER BY module")
+                return [r["module"] for r in cur.fetchall()]
+    except Exception as e:
+        logger.error(f"获取 module 失败: {e}")
+        return []
+
+
+def get_transactions(module: Optional[str] = None, limit: int = 100) -> list[dict]:
+    """读取交易记录。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                if module:
+                    cur.execute(
+                        "SELECT * FROM transactions WHERE module=%s ORDER BY purchase_date DESC LIMIT %s",
+                        (module, limit)
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM transactions ORDER BY purchase_date DESC LIMIT %s",
+                        (limit,)
+                    )
+                return [_fix_decimal(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.error(f"读取 transactions 失败: {e}")
+        return []
+
+
+def get_account_summary() -> Optional[dict]:
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM account_summary ORDER BY id DESC LIMIT 1")
+                row = cur.fetchone()
+                return _fix_decimal(row) if row else None
+    except Exception as e:
+        logger.error(f"读取 account_summary 失败: {e}")
+        return None
+
+
+# ── 同步持仓到 holdings（更新现价和盈亏）──────────────────────────
+
+def sync_holdings_prices(updates: list[dict]):
+    """
+    updates: [{"stock_code": "512480", "module": "ETF",
+               "current_price": 2.08, "current_amount": 835.2, "change_pct": 2.3}]
+    """
+    if not updates:
+        return
+    sql = """
+        UPDATE holdings SET
+            current_price   = %s,
+            current_amount  = %s,
+            change_pct      = %s,
+            last_update     = NOW()
+        WHERE stock_code = %s AND module = %s
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for u in updates:
+                    cur.execute(sql, (
+                        u.get("current_price"),
+                        u.get("current_amount"),
+                        u.get("change_pct", 0),
+                        u["stock_code"],
+                        u["module"],
+                    ))
+        logger.info(f"MySQL holdings 价格同步完成，更新 {len(updates)} 条")
+    except Exception as e:
+        logger.error(f"同步价格失败: {e}")
+
+
+def update_account_summary(total_cost: float, total_value: float):
+    """更新账户汇总。"""
+    profit = total_value - total_cost
+    pct    = round(profit / total_cost * 100, 4) if total_cost else 0
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO account_summary
+                        (id, total_investment, total_current_value, total_profit_loss, profit_pct, update_time)
+                    VALUES (1, %s, %s, %s, %s, NOW())
+                    ON DUPLICATE KEY UPDATE
+                        total_current_value=%s, total_profit_loss=%s, profit_pct=%s, update_time=NOW()
+                """, (total_cost, total_value, profit, pct, total_value, profit, pct))
+    except Exception as e:
+        logger.error(f"更新 account_summary 失败: {e}")
+
+
+def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:
+    """获取每日盈亏历史（用于折线图）。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                if module:
+                    cur.execute("""
+                        SELECT record_date,
+                               SUM(current_amount) as total_value,
+                               SUM(cost_amount)    as total_cost,
+                               SUM(profit_loss)    as total_pnl
+                        FROM daily_profit_loss WHERE module=%s
+                        GROUP BY record_date ORDER BY record_date DESC LIMIT %s
+                    """, (module, days))
+                else:
+                    cur.execute("""
+                        SELECT record_date,
+                               SUM(current_amount) as total_value,
+                               SUM(cost_amount)    as total_cost,
+                               SUM(profit_loss)    as total_pnl
+                        FROM daily_profit_loss
+                        GROUP BY record_date ORDER BY record_date DESC LIMIT %s
+                    """, (days,))
+                rows = cur.fetchall()
+                return [_fix_decimal(r) for r in reversed(rows)]
+    except Exception as e:
+        logger.error(f"读取 daily_profit_loss 失败: {e}")
+        return []
+
+
+def get_existing_pnl_dates() -> set:
+    """返回 {(stock_code, date_str)} 已存在的组合。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT stock_code, record_date FROM daily_profit_loss")
+                return {(str(r["stock_code"]), str(r["record_date"])[:10]) for r in cur.fetchall()}
+    except Exception as e:
+        logger.error(f"查询已有日期失败: {e}")
+        return set()
+
+
+def get_all_pnl_stocks() -> dict:
+    """返回历史出现过的所有股票及其日期范围和成本信息。
+    对于仍在 holdings 中的股票，last_date 延伸到今天。
+    """
+    import datetime as _dt
+    today = str(_dt.date.today())
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                # 当前持仓的代码集合
+                cur.execute("SELECT stock_code, stock_name, module, avg_cost, count, cost_amount FROM holdings")
+                current_holdings = {str(h["stock_code"]): _fix_decimal(h) for h in cur.fetchall()}
+
+                # 从 daily_profit_loss 获取历史记录
+                cur.execute("""
+                    SELECT d.stock_code, d.stock_name, d.module,
+                           MIN(d.record_date) as first_date,
+                           MAX(d.record_date) as last_date,
+                           AVG(d.cost_price)  as cost_price,
+                           MAX(d.holdings_count) as count,
+                           MAX(d.cost_amount) as cost_amount
+                    FROM daily_profit_loss d
+                    GROUP BY d.stock_code, d.stock_name, d.module
+                """)
+                result = {}
+                for r in cur.fetchall():
+                    r2 = _fix_decimal(r)
+                    code = str(r2["stock_code"])
+                    # 如果还在持仓中，last_date 延伸到今天
+                    if code in current_holdings:
+                        r2["last_date"] = today
+                        h = current_holdings[code]
+                        r2["cost_price"]  = h.get("avg_cost")
+                        r2["count"]       = h.get("count")
+                        r2["cost_amount"] = h.get("cost_amount")
+                    result[code] = r2
+
+                # holdings 里有但从未出现在 daily_profit_loss 的
+                for code, h in current_holdings.items():
+                    if code not in result:
+                        result[code] = {
+                            "stock_code": code,
+                            "stock_name": h.get("stock_name",""),
+                            "module":     h.get("module",""),
+                            "first_date": "2026-04-14",
+                            "last_date":  today,
+                            "cost_price": h.get("avg_cost"),
+                            "count":      h.get("count"),
+                            "cost_amount":h.get("cost_amount"),
+                        }
+                return result
+    except Exception as e:
+        logger.error(f"查询历史股票失败: {e}")
+        return {}
+
+
+def upsert_daily_pnl(records: list[dict]):
+    """批量插入/更新 daily_profit_loss。"""
+    if not records:
+        return
+    sql = """
+        INSERT INTO daily_profit_loss
+            (record_date, module, stock_code, stock_name, holdings_count,
+             cost_price, current_price, cost_amount, current_amount,
+             profit_loss, profit_loss_pct, update_time)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+        ON DUPLICATE KEY UPDATE
+            current_price=VALUES(current_price),
+            current_amount=VALUES(current_amount),
+            profit_loss=VALUES(profit_loss),
+            profit_loss_pct=VALUES(profit_loss_pct),
+            update_time=NOW()
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for r in records:
+                    cur.execute(sql, (
+                        r["record_date"], r["module"], r["stock_code"],
+                        r.get("stock_name",""), r.get("holdings_count"),
+                        r.get("cost_price"), r.get("current_price"),
+                        r.get("cost_amount"), r.get("current_amount"),
+                        r.get("profit_loss"), r.get("profit_loss_pct"),
+                    ))
+        logger.info(f"upsert daily_profit_loss: {len(records)} 条")
+    except Exception as e:
+        logger.error(f"写入 daily_profit_loss 失败: {e}")
+
+
+def _fix_decimal(row: dict) -> dict:
+    """把 Decimal 转成 float，date 转 str。"""
+    from decimal import Decimal
+    import datetime
+    result = {}
+    for k, v in row.items():
+        if isinstance(v, Decimal):
+            result[k] = float(v)
+        elif isinstance(v, (datetime.date, datetime.datetime)):
+            result[k] = str(v)
+        else:
+            result[k] = v
+    return result

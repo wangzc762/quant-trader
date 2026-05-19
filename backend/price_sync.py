@@ -1,0 +1,226 @@
+"""
+盘中价格同步（每5分钟，无AI）：
+- 用 AkShare 拉取持仓实时价格
+- 更新 MySQL holdings / account_summary
+- 记录今日 daily_profit_loss（仅盘后写入）
+历史价格补全：
+- 扫描 daily_profit_loss 缺失的 (stock_code, record_date)
+- 用 AkShare 历史 K 线回填
+"""
+import logging
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+# ── 盘中实时同步 ──────────────────────────────────────────────────
+
+def sync_realtime_prices():
+    """拉取所有 MySQL 持仓的实时价格并回写（优先 AkShare，失败则用 BaoStock 估算）。"""
+    from backend.mysql_db import (
+        get_holdings, sync_holdings_prices, update_account_summary
+    )
+
+    holdings = get_holdings()
+    if not holdings:
+        return
+
+    codes = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
+    prices = _get_prices_with_fallback(codes)
+
+    updates = []
+    total_cost = total_value = 0.0
+
+    for h in holdings:
+        code = str(h["stock_code"]).zfill(6)
+        price = prices.get(code)
+        if price is None:
+            continue
+        cnt   = h.get("count") or 0
+        cost  = float(h.get("avg_cost") or 0)
+        value = round(price * cnt, 2)
+        chg   = round((price - cost) / cost * 100, 4) if cost else 0
+        updates.append({
+            "stock_code":    h["stock_code"],
+            "module":        h["module"],
+            "current_price": price,
+            "current_amount":value,
+            "change_pct":   chg,
+        })
+        total_cost  += float(h.get("cost_amount") or 0)
+        total_value += value
+
+    sync_holdings_prices(updates)
+    update_account_summary(total_cost, total_value)
+    logger.info(f"实时价格同步完成：{len(updates)} 条，总市值={total_value:.2f}")
+
+
+# ── 盘后写今日 daily_profit_loss ──────────────────────────────────
+
+def record_today_pnl():
+    """收盘后把今日价格写入 daily_profit_loss（每个交易日执行一次）。"""
+    from backend.mysql_db import get_holdings, upsert_daily_pnl
+
+    today = date.today().isoformat()
+    holdings = get_holdings()
+    records = []
+    for h in holdings:
+        if not h.get("current_price"):
+            continue
+        records.append({
+            "record_date":    today,
+            "module":         h["module"],
+            "stock_code":     str(h["stock_code"]),
+            "stock_name":     h.get("stock_name", ""),
+            "holdings_count": h.get("count"),
+            "cost_price":     h.get("avg_cost"),
+            "current_price":  h.get("current_price"),
+            "cost_amount":    h.get("cost_amount"),
+            "current_amount": h.get("current_amount"),
+            "profit_loss":    round((h.get("current_amount") or 0) - (h.get("cost_amount") or 0), 2),
+            "profit_loss_pct":h.get("change_pct"),
+        })
+    if records:
+        upsert_daily_pnl(records)
+        logger.info(f"今日盈亏记录写入完成：{len(records)} 条")
+
+
+# ── 历史价格补全 ──────────────────────────────────────────────────
+
+def fill_missing_history():
+    """扫描 daily_profit_loss，用 AkShare 回填所有缺失的 (stock_code, record_date)。"""
+    from backend.mysql_db import get_existing_pnl_dates, upsert_daily_pnl, get_holdings
+
+    # 获取当前持仓中的股票（以及历史上出现过的）
+    from backend.mysql_db import get_all_pnl_stocks
+    stocks = get_all_pnl_stocks()          # {code: (first_date, last_date, cost_price)}
+    if not stocks:
+        logger.warning("无历史记录可补全")
+        return
+
+    existing = get_existing_pnl_dates()    # {(code, date_str): True}
+
+    to_insert = []
+    for code, info in stocks.items():
+        first  = _parse_date(info["first_date"])
+        last   = min(_parse_date(info["last_date"]), date.today())
+        cost   = info["cost_price"]
+        count  = info.get("count")
+        module = info.get("module", "")
+        name   = info.get("stock_name", "")
+
+        hist = _fetch_etf_history(code, first, last)
+        if hist is None:
+            continue
+
+        cur = first
+        while cur <= last:
+            ds = cur.isoformat()
+            if ds not in hist:
+                cur += timedelta(days=1)
+                continue  # 非交易日
+            if (code, ds) in existing:
+                cur += timedelta(days=1)
+                continue  # 已有记录
+
+            price = hist[ds]
+            value = round(price * count, 2) if count else None
+            pnl   = round(value - (info.get("cost_amount") or 0), 2) if value else None
+            pnl_p = round((price - cost) / cost * 100, 4) if cost else None
+
+            to_insert.append({
+                "record_date":    ds,
+                "module":         module,
+                "stock_code":     code,
+                "stock_name":     name,
+                "holdings_count": count,
+                "cost_price":     cost,
+                "current_price":  price,
+                "cost_amount":    info.get("cost_amount"),
+                "current_amount": value,
+                "profit_loss":    pnl,
+                "profit_loss_pct":pnl_p,
+            })
+            cur += timedelta(days=1)
+
+    if to_insert:
+        upsert_daily_pnl(to_insert)
+        logger.info(f"历史价格补全完成：插入 {len(to_insert)} 条")
+    else:
+        logger.info("历史价格已全部完整，无需补全")
+
+
+# ── 私有辅助 ──────────────────────────────────────────────────────
+
+def _get_prices_with_fallback(codes: list[str]) -> dict:
+    """优先用 AkShare，失败则用 BaoStock 取最近一日收盘价。"""
+    try:
+        from backend.data.feed import get_batch_prices
+        prices = get_batch_prices(codes)
+        if prices:
+            return prices
+    except Exception as e:
+        logger.warning(f"AkShare 实时价格失败，改用 BaoStock: {e}")
+
+    # BaoStock 备用
+    result = {}
+    today = date.today().isoformat()
+    try:
+        import baostock as bs
+        bs.login()
+        for code in codes:
+            prefix = "sh" if code.startswith(("5","6","9")) else "sz"
+            rs = bs.query_history_k_data_plus(
+                f"{prefix}.{code}", "date,close",
+                start_date=today, end_date=today,
+                frequency="d", adjustflag="3",
+            )
+            data = rs.get_data()
+            if data is not None and not data.empty:
+                try:
+                    result[code] = float(data.iloc[-1]["close"])
+                except Exception:
+                    pass
+        bs.logout()
+    except Exception as e:
+        logger.error(f"BaoStock 备用也失败: {e}")
+    return result
+
+
+def _fetch_etf_history(code: str, start: date, end: date) -> Optional[dict]:
+    """用 BaoStock 获取历史日收盘价，返回 {date_str: close_price}。"""
+    import time
+    # BaoStock 代码格式：sh.510050 / sz.159915
+    prefix = "sh" if code.startswith(("5", "6", "9")) else "sz"
+    bs_code = f"{prefix}.{code}"
+    try:
+        import baostock as bs
+        lg = bs.login()
+        if lg.error_code != "0":
+            logger.warning(f"BaoStock 登录失败: {lg.error_msg}")
+            return None
+        rs = bs.query_history_k_data_plus(
+            bs_code, "date,close",
+            start_date=start.isoformat(),
+            end_date=end.isoformat(),
+            frequency="d", adjustflag="3",
+        )
+        data = rs.get_data()
+        bs.logout()
+        if data is None or data.empty:
+            return None
+        result = {}
+        for _, row in data.iterrows():
+            try:
+                result[str(row["date"])[:10]] = float(row["close"])
+            except Exception:
+                pass
+        return result if result else None
+    except Exception as e:
+        logger.warning(f"获取 {code} 历史数据失败: {e}")
+        return None
+
+
+def _parse_date(s: str) -> date:
+    return date.fromisoformat(str(s)[:10])

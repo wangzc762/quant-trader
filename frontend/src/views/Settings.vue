@@ -1,0 +1,557 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <div class="page-title">SETTINGS</div>
+        <div class="page-subtitle">系统配置 · 修改后即时生效</div>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:16px">
+
+      <!-- 模式自动化配置 -->
+      <div class="grid-2">
+        <div class="card" v-for="m in ['sim','real']" :key="m">
+          <div class="card-header">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="mode-dot-sm" :class="m"></span>
+              {{ m === 'sim' ? '模拟账户自动化' : '实盘账户自动化' }}
+            </div>
+            <span style="font-size:10px;color:var(--text-dim)">独立配置</span>
+          </div>
+          <div class="card-body">
+            <div class="cfg-group">
+              <label class="cfg-label"
+                :data-tip="m==='sim'?'模拟账户是否在每个交易日盘前自动执行 AI 分析':'实盘账户是否自动执行 AI 分析（实盘建议手动确认后再操作）'">
+                自动 AI 分析
+              </label>
+              <div class="toggle-row">
+                <button class="toggle-btn" :class="{ on: modeConfig[m].auto_analyze }"
+                  @click="modeConfig[m].auto_analyze = !modeConfig[m].auto_analyze">
+                  <span class="toggle-knob"></span>
+                </button>
+                <span style="font-size:13px;color:var(--text-dim)">
+                  {{ modeConfig[m].auto_analyze ? '盘前自动执行' : '仅手动触发' }}
+                </span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label"
+                :data-tip="m==='sim'?'模拟账户是否自动扫描全市场并筛选候选股':'实盘账户是否自动选股（可配合实盘分析使用）'">
+                自动选股
+              </label>
+              <div class="toggle-row">
+                <button class="toggle-btn" :class="{ on: modeConfig[m].auto_screen }"
+                  @click="modeConfig[m].auto_screen = !modeConfig[m].auto_screen">
+                  <span class="toggle-knob"></span>
+                </button>
+                <span style="font-size:13px;color:var(--text-dim)">
+                  {{ modeConfig[m].auto_screen ? '盘前自动选股' : '仅手动触发' }}
+                </span>
+              </div>
+            </div>
+            <button class="btn btn-primary" style="width:100%;margin-top:4px"
+              :disabled="saving.modeConfig" @click="saveModeConfig(m)">
+              {{ saving.modeConfig ? '保存中...' : `保存${m==='sim'?'模拟':'实盘'}配置` }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 监控列表 -->
+      <div class="card">
+        <div class="card-header" data-tip="模拟账户的分析标的池，每日盘前对这些标的执行 AI 分析（实盘模式分析实际持仓，不受此处影响）">
+          模拟标的池
+          <span class="num" style="color:var(--amber)">{{ watchlist.filter(w=>w.code).length }} 个</span>
+        </div>
+        <div class="card-body">
+          <div class="type-legend">
+            <span v-for="t in typeOptions" :key="t.value" class="type-badge" :style="typeStyle(t.value)">{{ t.label }}</span>
+          </div>
+          <div class="watch-list">
+            <div v-for="(item, i) in watchlist" :key="i" class="watch-row">
+              <div class="watch-type-dot" :style="{ background: typeColor(item.type) }" :title="typeLabel(item.type)"></div>
+              <input class="cfg-input code-input" v-model="watchlist[i].code"
+                placeholder="代码（输入后自动识别）"
+                @blur="autoDetect(i)" @keyup.enter="autoDetect(i)" />
+              <input class="cfg-input name-input" v-model="watchlist[i].name" placeholder="名称" />
+              <select class="cfg-select type-select" v-model="watchlist[i].type">
+                <option v-for="t in typeOptions" :key="t.value" :value="t.value">{{ t.label }}</option>
+              </select>
+              <button class="btn-del" @click="watchlist.splice(i,1)">✕</button>
+            </div>
+          </div>
+          <div class="quick-add">
+            <button v-for="t in typeOptions" :key="t.value"
+              class="btn-add-type" :style="typeStyle(t.value)" @click="addItem(t.value)">
+              + {{ t.label }}
+            </button>
+          </div>
+          <button class="btn btn-primary" style="margin-top:14px;width:100%"
+            :disabled="saving.watchlist" @click="saveWatchlist">
+            {{ saving.watchlist ? '保存中...' : '保存监控列表' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 选股配置 -->
+      <div class="card">
+        <div class="card-header" data-tip="每日盘前自动扫描全市场，按规则筛选候选股进行 AI 深度分析">
+          选股配置
+          <span class="tag" :class="screening.enabled ? 'tag-pass' : 'tag-hold'">
+            {{ screening.enabled ? '已启用' : '已关闭' }}
+          </span>
+        </div>
+        <div class="card-body">
+          <div class="screening-grid">
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="是否在盘前自动执行选股">启用选股</label>
+              <div class="toggle-row">
+                <button class="toggle-btn" :class="{ on: screening.enabled }"
+                  @click="screening.enabled = !screening.enabled">
+                  <span class="toggle-knob"></span>
+                </button>
+                <span style="font-size:13px;color:var(--text-dim)">
+                  {{ screening.enabled ? '盘前自动执行' : '仅手动触发' }}
+                </span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="每日最多选出多少只候选股进行 AI 深度分析（分析耗时与数量成正比）">最大候选数</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.top_n" min="1" max="50" />
+                <span class="unit">只</span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="成交额门槛（万元），过滤交投不活跃的标的">成交额门槛</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.min_amount_wan" min="100" step="100" />
+                <span class="unit">万</span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="量比 = 当日成交量 / 近5日均量，大于1表示放量">量比门槛</label>
+              <input class="cfg-input" type="number" v-model.number="screening.min_volume_ratio" min="0.5" max="10" step="0.1" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="涨幅上限，过滤涨停板，避免追高">涨幅上限</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.max_pct_chg" min="0" max="10" step="0.5" />
+                <span class="unit">%</span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="跌幅下限，过滤深跌标的">跌幅下限</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.min_pct_chg" min="-20" max="0" step="0.5" />
+                <span class="unit">%</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 标的类型多选 -->
+          <div class="cfg-group" style="margin-top:4px">
+            <label class="cfg-label" data-tip="选择参与选股扫描的标的类型，可多选。A股个股、ETF、可转债等可以组合使用">
+              参与选股的标的类型（多选）
+            </label>
+            <div class="type-checkboxes">
+              <div v-for="t in screenTypeOptions" :key="t.value"
+                class="type-checkbox"
+                :class="{ active: (screening.instrument_types||[]).includes(t.value) }"
+                :style="(screening.instrument_types||[]).includes(t.value) ? typeStyle(t.value) : {}"
+                @click="toggleType(t.value)">
+                <span class="check-mark">{{ (screening.instrument_types||[]).includes(t.value) ? '✓' : '' }}</span>
+                <span>{{ t.label }}</span>
+                <span class="type-desc">{{ t.desc }}</span>
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--text-dim);margin-top:8px;font-family:var(--font-num)">
+              已选：<span style="color:var(--amber)">{{ selectedTypeLabels || '（全部类型）' }}</span>
+            </div>
+          </div>
+
+          <div class="cfg-group">
+            <label class="cfg-label" data-tip="排除 ST、退市风险、新股等高风险标的">排除 ST / 退市风险</label>
+            <div class="toggle-row">
+              <button class="toggle-btn" :class="{ on: screening.exclude_st }"
+                @click="screening.exclude_st = !screening.exclude_st">
+                <span class="toggle-knob"></span>
+              </button>
+              <span style="font-size:13px;color:var(--text-dim)">{{ screening.exclude_st ? '已排除' : '不排除' }}</span>
+            </div>
+          </div>
+
+          <button class="btn btn-primary" style="width:100%;margin-top:4px"
+            :disabled="saving.screening" @click="saveScreening">
+            {{ saving.screening ? '保存中...' : '保存选股配置' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- LLM + 风控 -->
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header" data-tip="AI 分析驱动模型，API Key 优先使用此处填写的，留空则使用 .env 配置">LLM 配置</div>
+          <div class="card-body">
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="大模型服务商">厂商</label>
+              <select class="cfg-select" v-model="llm.provider" @change="onProviderChange">
+                <option v-for="p in providers" :key="p.value" :value="p.value">{{ p.label }}</option>
+              </select>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="深度推理模型，用于多智能体分析">深度模型</label>
+              <input class="cfg-input" v-model="llm.deep_model" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="快速模型，用于信号结构化提取">快速模型</label>
+              <input class="cfg-input" v-model="llm.quick_model" />
+            </div>
+            <div class="cfg-group" v-if="needBaseUrl">
+              <label class="cfg-label">Base URL</label>
+              <input class="cfg-input" v-model="llm.base_url" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="API Key 保存至 MongoDB，优先于 .env。留空则继续使用 .env 中的配置">API Key</label>
+              <div class="apikey-row">
+                <input :type="showKey ? 'text' : 'password'" class="cfg-input"
+                  v-model="currentApiKey" :placeholder="currentKeyMasked || '留空使用 .env 配置'" />
+                <button class="btn-eye" @click="showKey=!showKey">{{ showKey ? '🙈' : '👁' }}</button>
+              </div>
+              <div style="font-size:11px;color:var(--text-dim);margin-top:4px;font-family:var(--font-num)">
+                当前: {{ currentKeyMasked || '使用 .env' }}
+              </div>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost" style="flex:1" :disabled="saving.apikey" @click="saveApiKey">
+                {{ saving.apikey ? '保存中...' : '保存 API Key' }}
+              </button>
+              <button class="btn btn-primary" style="flex:1" :disabled="saving.llm" @click="saveLLM">
+                {{ saving.llm ? '...' : '保存 LLM 配置' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header" data-tip="风控规则实时生效，保护模拟账户资金安全">风控参数</div>
+          <div class="card-body">
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="单标的持仓市值不超过总资产的此比例">单标最大仓位</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.max_position_pct_pct" min="5" max="100" step="5" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="同时持有的标的数量上限">最大持仓数</label>
+              <input class="cfg-input" type="number" v-model.number="risk.max_stocks" min="1" max="30" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="AI置信度低于此值的信号被自动过滤">最低置信度</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.min_confidence_pct" min="50" max="99" step="5" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="当日总亏损超过此比例时停止所有新交易">单日亏损熔断</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.max_daily_loss_pct_pct" min="1" max="20" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="个别标的亏损超过此比例自动止损">个股止损</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.stop_loss_pct_pct" min="3" max="30" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="个别标的盈利超过此比例自动止盈">个股止盈</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.take_profit_pct_pct" min="5" max="200" /><span class="unit">%</span></div>
+            </div>
+            <button class="btn btn-primary" style="width:100%" :disabled="saving.risk" @click="saveRisk">
+              {{ saving.risk ? '保存中...' : '保存风控参数' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <div v-if="toast" class="toast">{{ toast }}</div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { api } from '../api'
+
+const watchlist = ref([])
+const llm       = ref({ provider:'deepseek', deep_model:'', quick_model:'', base_url:'' })
+const risk      = ref({ max_position_pct_pct:20, max_stocks:5, min_confidence_pct:65,
+                        max_daily_loss_pct_pct:3, stop_loss_pct_pct:8, take_profit_pct_pct:20 })
+const screening = ref({ enabled:true, top_n:15, min_amount_wan:5000, min_volume_ratio:1.2,
+                         max_pct_chg:8, min_pct_chg:-8, exclude_st:true, instrument_types:['stock','etf_sector'] })
+const modeConfig = ref({
+  sim:  { auto_analyze: true,  auto_screen: true  },
+  real: { auto_analyze: false, auto_screen: false },
+})
+const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false })
+const toast     = ref('')
+const apiKeys   = ref({})
+const currentApiKey = ref('')
+const showKey   = ref(false)
+
+const currentKeyMasked = computed(() => apiKeys.value[llm.value.provider] || '')
+
+// 监控列表标的类型
+const typeOptions = [
+  { value:'stock',        label:'A股个股', color:'#4d9fff' },
+  { value:'etf_broad',   label:'宽基ETF', color:'#00e5a0' },
+  { value:'etf_sector',  label:'行业ETF', color:'#f0a500' },
+  { value:'bond_convert',label:'可转债',  color:'#c77dff' },
+  { value:'hk',          label:'港股通',  color:'#ff9f43' },
+]
+const typeColor = val => typeOptions.find(x=>x.value===val)?.color || '#5a6a84'
+const typeStyle = val => { const t=typeOptions.find(x=>x.value===val); return t?{color:t.color,borderColor:t.color+'44',background:t.color+'11'}:{} }
+const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
+
+// 选股标的类型（比监控列表少"港股通"，因为 AkShare A 股接口不含港股）
+const screenTypeOptions = [
+  { value:'stock',        label:'A股个股', desc:'沪深两市普通股',   color:'#4d9fff' },
+  { value:'etf_broad',   label:'宽基ETF', desc:'沪深300/中证500等', color:'#00e5a0' },
+  { value:'etf_sector',  label:'行业ETF', desc:'半导体/新能源等',   color:'#f0a500' },
+  { value:'bond_convert',label:'可转债',  desc:'交易所上市可转债',  color:'#c77dff' },
+]
+
+const selectedTypeLabels = computed(() =>
+  (screening.value.instrument_types || [])
+    .map(v => screenTypeOptions.find(t=>t.value===v)?.label || v)
+    .join('、')
+)
+
+function toggleType(val) {
+  const types = screening.value.instrument_types || []
+  const idx = types.indexOf(val)
+  if (idx >= 0) types.splice(idx, 1)
+  else types.push(val)
+  screening.value.instrument_types = [...types]
+}
+
+// 代码自动识别
+const BROAD_ETF = new Set(['510300','510500','510050','512010','159919','159915',
+  '159949','159922','159920','588000','588080','159673','510180','512880','159901'])
+function detectType(code) {
+  const c = code.trim().toUpperCase()
+  if (c.endsWith('.HK')) return 'hk'
+  const pure = c.split('.')[0]
+  if (!/^\d{6}$/.test(pure)) return 'stock'
+  if (['11','12'].includes(pure.slice(0,2))) return 'bond_convert'
+  if (['50','51','52','15','16','18','58'].includes(pure.slice(0,2)))
+    return BROAD_ETF.has(pure) ? 'etf_broad' : 'etf_sector'
+  return 'stock'
+}
+async function autoDetect(i) {
+  const item = watchlist.value[i]
+  if (!item?.code?.trim()) return
+  item.type = detectType(item.code)
+  try {
+    const res = await fetch(`/api/detect/${item.code}`)
+    const data = await res.json()
+    if (data.name) item.name = data.name
+    if (data.type) item.type = data.type
+  } catch {}
+}
+function addItem(type) { watchlist.value.push({ code:'', name:'', type }) }
+
+const providers = [
+  {label:'DeepSeek（推荐）',   value:'deepseek'},
+  {label:'Kimi · 月之暗面',   value:'kimi'},
+  {label:'MiniMax',           value:'minimax'},
+  {label:'Qwen · 阿里百炼',   value:'qwen'},
+  {label:'SiliconFlow',       value:'siliconflow'},
+  {label:'OpenRouter',        value:'openrouter'},
+  {label:'OpenAI',            value:'openai'},
+  {label:'Anthropic · Claude',value:'anthropic'},
+  {label:'Ollama · 本地',     value:'ollama'},
+]
+const needBaseUrl = computed(() => ['kimi','minimax','ollama'].includes(llm.value.provider))
+const defaults = {
+  deepseek:   {deep:'deepseek-reasoner',quick:'deepseek-chat',url:''},
+  kimi:       {deep:'moonshot-v1-32k',quick:'moonshot-v1-8k',url:'https://api.moonshot.cn/v1'},
+  minimax:    {deep:'abab6.5s-chat',quick:'abab5.5s-chat',url:'https://api.minimax.chat/v1'},
+  qwen:       {deep:'qwen-max',quick:'qwen-turbo',url:''},
+  siliconflow:{deep:'deepseek-ai/DeepSeek-R1',quick:'deepseek-ai/DeepSeek-V3',url:''},
+  openrouter: {deep:'openai/o3-mini',quick:'openai/gpt-4o-mini',url:''},
+  openai:     {deep:'o4-mini',quick:'gpt-4o-mini',url:''},
+  anthropic:  {deep:'claude-opus-4-0',quick:'claude-haiku-3-5-latest',url:''},
+  ollama:     {deep:'qwen3',quick:'qwen3',url:'http://localhost:11434'},
+}
+function onProviderChange(val) {
+  const d = defaults[val]||{}
+  llm.value.deep_model=d.deep||''; llm.value.quick_model=d.quick||''; llm.value.base_url=d.url||''
+  currentApiKey.value = ''
+}
+
+onMounted(async () => {
+  const res = await api.getSettings()
+  const cfg = res.data
+  watchlist.value = JSON.parse(JSON.stringify(cfg.watchlist||[]))
+  llm.value = {...cfg.llm}
+  const r = cfg.risk
+  risk.value = {
+    max_position_pct_pct:   Math.round(r.max_position_pct   *100),
+    max_stocks:             r.max_stocks,
+    min_confidence_pct:     Math.round(r.min_confidence      *100),
+    max_daily_loss_pct_pct: Math.round(r.max_daily_loss_pct  *100),
+    stop_loss_pct_pct:      Math.round(r.stop_loss_pct        *100),
+    take_profit_pct_pct:    Math.round(r.take_profit_pct      *100),
+  }
+  modeConfig.value.sim  = { auto_analyze: cfg.sim?.auto_analyze  ?? true,  auto_screen: cfg.sim?.auto_screen  ?? true  }
+  modeConfig.value.real = { auto_analyze: cfg.real?.auto_analyze ?? false, auto_screen: cfg.real?.auto_screen ?? false }
+
+  const sc = cfg.screening || {}
+  screening.value = {
+    enabled:          sc.enabled ?? true,
+    top_n:            sc.top_n ?? 15,
+    min_amount_wan:   sc.min_amount ? sc.min_amount / 10000 : 5000,
+    min_volume_ratio: sc.min_volume_ratio ?? 1.2,
+    max_pct_chg:      sc.max_pct_chg ?? 8,
+    min_pct_chg:      sc.min_pct_chg ?? -8,
+    exclude_st:       sc.exclude_st ?? true,
+    instrument_types: sc.instrument_types ?? ['stock','etf_sector'],
+  }
+  try {
+    const kr = await fetch('/api/settings/apikeys')
+    apiKeys.value = await kr.json()
+  } catch {}
+})
+
+function showToast(msg) { toast.value=msg; setTimeout(()=>{toast.value=''},2500) }
+
+async function saveModeConfig(mode) {
+  saving.value.modeConfig = true
+  try {
+    await api.updateModeConfig(mode, modeConfig.value[mode])
+    showToast(`${mode === 'sim' ? '模拟' : '实盘'}账户配置已保存`)
+  } finally { saving.value.modeConfig = false }
+}
+
+async function saveWatchlist() {
+  saving.value.watchlist=true
+  try { await api.updateWatchlist(watchlist.value.filter(w=>w.code?.trim())); showToast('监控列表已保存') }
+  finally { saving.value.watchlist=false }
+}
+async function saveScreening() {
+  saving.value.screening=true
+  const sc = screening.value
+  try {
+    await api.updateScreening({
+      enabled:          sc.enabled,
+      top_n:            sc.top_n,
+      min_amount:       (sc.min_amount_wan || 5000) * 10000,
+      min_volume_ratio: sc.min_volume_ratio,
+      max_pct_chg:      sc.max_pct_chg,
+      min_pct_chg:      sc.min_pct_chg,
+      exclude_st:       sc.exclude_st,
+      instrument_types: sc.instrument_types,
+    })
+    showToast('选股配置已保存')
+  } finally { saving.value.screening=false }
+}
+async function saveLLM() {
+  saving.value.llm=true
+  try { await api.updateLLM(llm.value); showToast('LLM 配置已保存') }
+  finally { saving.value.llm=false }
+}
+async function saveApiKey() {
+  if (!currentApiKey.value.trim()) return
+  saving.value.apikey=true
+  try {
+    await fetch('/api/settings/apikeys',{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({provider:llm.value.provider,api_key:currentApiKey.value.trim()})})
+    const kr = await fetch('/api/settings/apikeys')
+    apiKeys.value = await kr.json()
+    currentApiKey.value=''
+    showToast(`${llm.value.provider} API Key 已保存`)
+  } finally { saving.value.apikey=false }
+}
+async function saveRisk() {
+  saving.value.risk=true
+  const r=risk.value
+  try {
+    await api.updateRisk({
+      max_position_pct:   r.max_position_pct_pct   /100,
+      max_stocks:         r.max_stocks,
+      min_confidence:     r.min_confidence_pct      /100,
+      max_daily_loss_pct: r.max_daily_loss_pct_pct  /100,
+      stop_loss_pct:      r.stop_loss_pct_pct        /100,
+      take_profit_pct:    r.take_profit_pct_pct      /100,
+    })
+    showToast('风控参数已保存')
+  } finally { saving.value.risk=false }
+}
+</script>
+
+<style scoped>
+.mode-dot-sm { width:8px;height:8px;border-radius:50%;flex-shrink:0;display:inline-block; }
+.mode-dot-sm.sim  { background:#4d9fff;box-shadow:0 0 5px #4d9fff; }
+.mode-dot-sm.real { background:var(--green);box-shadow:0 0 5px var(--green); }
+
+.type-legend  { display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px; }
+.type-badge   { padding:3px 10px;border-radius:4px;font-size:11px;font-family:var(--font-num);letter-spacing:.5px;border:1px solid; }
+.watch-list   { display:flex;flex-direction:column;gap:8px;margin-bottom:12px; }
+.watch-row    { display:flex;align-items:center;gap:8px; }
+.watch-type-dot { width:10px;height:10px;border-radius:50%;flex-shrink:0; }
+.code-input   { width:160px!important;flex-shrink:0; }
+.name-input   { flex:1; }
+.type-select  { width:100px!important;flex-shrink:0;font-size:12px;padding:8px 6px; }
+.quick-add    { display:flex;gap:8px;flex-wrap:wrap;padding-top:4px; }
+.btn-add-type { padding:5px 12px;border-radius:5px;font-size:12px;font-family:var(--font-num);cursor:pointer;border:1px solid;background:transparent;transition:opacity .2s; }
+.btn-add-type:hover { opacity:.7; }
+
+/* 选股配置 */
+.screening-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:4px; }
+
+.type-checkboxes { display:flex;flex-wrap:wrap;gap:10px; }
+.type-checkbox {
+  display:flex; align-items:center; gap:6px;
+  padding:8px 14px; border-radius:6px;
+  border:1px solid var(--border);
+  cursor:pointer; font-size:13px;
+  color:var(--text-dim);
+  background:var(--bg);
+  transition:all .18s;
+  user-select:none;
+}
+.type-checkbox:hover { border-color:var(--amber); color:var(--text); }
+.type-checkbox.active { font-weight:500; }
+.check-mark { width:16px;text-align:center;font-size:11px; }
+.type-desc  { font-size:10px;color:var(--text-dim);font-family:var(--font-num);margin-left:2px; }
+
+/* 开关 */
+.toggle-row { display:flex;align-items:center;gap:10px; }
+.toggle-btn {
+  width:44px; height:24px; border-radius:12px;
+  background:var(--bg3); border:1px solid var(--border);
+  position:relative; cursor:pointer;
+  transition:background .2s,border-color .2s;
+}
+.toggle-btn.on { background:var(--amber); border-color:var(--amber); }
+.toggle-knob {
+  position:absolute; top:3px; left:3px;
+  width:16px; height:16px; border-radius:50%;
+  background:#fff; transition:left .2s;
+  display:block;
+}
+.toggle-btn.on .toggle-knob { left:23px; }
+
+.cfg-group { margin-bottom:12px; }
+.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default; }
+.cfg-input { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-input:focus { border-color:var(--amber); }
+.cfg-select { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
+.apikey-row { display:flex;gap:6px; }
+.apikey-row .cfg-input { flex:1; }
+.btn-eye { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--text-dim);transition:border-color .2s; }
+.btn-eye:hover { border-color:var(--amber); }
+.risk-row { display:flex;align-items:center;gap:8px; }
+.risk-row .cfg-input { flex:1; }
+.unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
+.btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
+.btn-del:hover { background:rgba(255,61,110,0.1); }
+.toast { position:fixed;bottom:32px;right:32px;background:var(--bg3);border:1px solid var(--green);color:var(--green);padding:12px 20px;border-radius:8px;font-family:var(--font-num);font-size:13px;letter-spacing:1px;z-index:999;animation:fadeIn .2s ease; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+</style>

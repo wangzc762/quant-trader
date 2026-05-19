@@ -1,0 +1,42 @@
+import axios from 'axios'
+
+const http = axios.create({ baseURL: '/api', timeout: 30000 })
+
+export const api = {
+  // 模拟账户
+  getPortfolio:      ()              => http.get('/portfolio'),
+  getNav:            (days = 90)     => http.get('/nav', { params: { days } }),
+  getSignals:        (limit = 100, stock_code, mode) => http.get('/signals', { params: { limit, stock_code, mode } }),
+  getOrders:         (limit = 200, date)       => http.get('/orders',  { params: { limit, date } }),
+  analyzeNow:        (mode = 'sim')  => http.post(`/analyze?mode=${mode}`),
+
+  // 实盘（MySQL）
+  getRealPortfolio:  ()              => http.get('/mysql/real-portfolio'),
+  getRealDailyPnl:   (days = 90)    => http.get('/mysql/daily-pnl', { params: { days } }),
+  getMysqlHoldings:  (module)        => http.get('/mysql/holdings',  { params: module ? { module } : {} }),
+  getMysqlModules:   ()              => http.get('/mysql/modules'),
+  getMysqlSummary:   ()              => http.get('/mysql/summary'),
+  getMysqlTx:        (limit = 200, module) => http.get('/mysql/transactions', { params: { limit, module } }),
+  syncPrices:        ()              => http.post('/mysql/sync-prices'),
+  fillHistory:       ()              => http.post('/mysql/fill-history'),
+
+  // 选股
+  getScreening:      (mode)          => http.get('/screening', { params: mode ? { mode } : {} }),
+  screenNow:         (mode = 'sim')  => http.post(`/screen?mode=${mode}`),
+
+  // 设置
+  getSettings:       ()              => http.get('/settings'),
+  updateWatchlist:   (watchlist)     => http.put('/settings/watchlist', { watchlist }),
+  updateLLM:         (data)          => http.put('/settings/llm', data),
+  updateRisk:        (data)          => http.put('/settings/risk', data),
+  updateScreening:   (data)          => http.put('/settings/screening', data),
+  updateModeConfig:  (mode, data)    => http.put('/settings/mode-config', { mode, ...data }),
+}
+
+export function createWS(onMessage) {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+  const ws = new WebSocket(`${proto}://${location.host}/ws`)
+  ws.onmessage = e => { try { onMessage(JSON.parse(e.data)) } catch {} }
+  ws.onclose   = () => setTimeout(() => createWS(onMessage), 3000)
+  return ws
+}

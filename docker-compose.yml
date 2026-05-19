@@ -1,0 +1,64 @@
+version: "3.8"
+
+services:
+
+  # ── 量化中间层后端 ────────────────────────────────────────────
+  quant-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: quant-backend
+    restart: unless-stopped
+    ports:
+      - "8888:8888"
+    volumes:
+      - ./data:/app/data                        # SQLite 数据持久化
+      - ./config:/app/config                    # 配置文件（可热编辑）
+      - ./backend:/app/backend                  # 开发时热重载
+      - /home/wzc/data/TradingAgents-CN:/ta      # 挂载 TradingAgents-CN
+    env_file:
+      - .env
+    environment:
+      TRADING_AGENTS_PATH: /ta
+      PYTHONPATH: /app:/ta
+      TZ: Asia/Shanghai
+    networks:
+      - quant-net
+      - mongodb_default    # 接入现有 MongoDB 网络
+      - mysql_default      # 接入现有 MySQL 网络
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8888/')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  # ── Vue 3 前端（nginx 静态服务 + 反向代理）─────────────────────
+  quant-frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+    container_name: quant-frontend
+    restart: unless-stopped
+    ports:
+      - "8090:80"           # 局域网访问 http://192.168.2.37:8090
+    depends_on:
+      quant-backend:
+        condition: service_healthy
+    networks:
+      - quant-net
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "2" }
+
+networks:
+  quant-net:
+    driver: bridge
+    name: quant-net
+  mongodb_default:
+    external: true          # 复用现有 MongoDB 网络，不新建
+  mysql_default:
+    external: true          # 复用现有 MySQL 网络，不新建

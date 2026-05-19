@@ -1,0 +1,168 @@
+"""模拟撮合引擎：A 股规则（T+1、涨跌停、手续费）。"""
+import logging
+from datetime import date, datetime
+from typing import Optional
+
+from backend import storage
+from backend.config import get_config
+from backend.data.feed import get_price_limits, get_realtime_price
+from backend.models import Action, OrderStatus
+
+logger = logging.getLogger(__name__)
+
+
+class PaperEngine:
+    def __init__(self):
+        cfg = get_config()
+        m = cfg["matching"]
+        self.commission_rate: float = m["commission_rate"]
+        self.commission_min: float = m["commission_min"]
+        self.stamp_duty_rate: float = m["stamp_duty_rate"]
+        self.lot_size: int = m["lot_size"]
+        self.price_mode: str = m.get("price_mode", "last")
+
+    # ── 下单入口 ──────────────────────────────────────────────────────────────
+
+    def place_order(self, signal_id: int, stock_code: str,
+                    action: Action, quantity: int) -> dict:
+        price = self._get_exec_price(stock_code, action)
+        if price is None:
+            return self._reject(signal_id, stock_code, action, 0, 0, "获取价格失败")
+
+        quantity = self._round_lot(quantity)
+        if quantity <= 0:
+            return self._reject(signal_id, stock_code, action, price, 0, "数量不足一手")
+
+        upper, lower = get_price_limits(stock_code)
+
+        if action == Action.BUY:
+            if upper and price >= upper:
+                return self._reject(signal_id, stock_code, action, price, quantity,
+                                    f"涨停（{upper}），无法买入")
+            cost = self._calc_cost(price, quantity, is_buy=True)
+            account = storage.get_account()
+            if account["cash"] < cost["total_cost"]:
+                return self._reject(signal_id, stock_code, action, price, quantity,
+                                    f"资金不足（需 {cost['total_cost']:.2f}，余 {account['cash']:.2f}）")
+            return self._fill_buy(signal_id, stock_code, price, quantity, cost)
+
+        else:  # SELL
+            if lower and price <= lower:
+                return self._reject(signal_id, stock_code, action, price, quantity,
+                                    f"跌停（{lower}），无法卖出")
+            pos = self._get_position(stock_code)
+            if not pos or pos["available"] < quantity:
+                avail = pos["available"] if pos else 0
+                return self._reject(signal_id, stock_code, action, price, quantity,
+                                    f"可卖数量不足（可卖 {avail} 股，请求 {quantity} 股）")
+            cost = self._calc_cost(price, quantity, is_buy=False)
+            return self._fill_sell(signal_id, stock_code, price, quantity, cost, pos)
+
+    # ── 内部方法 ─────────────────────────────────────────────────────────────
+
+    def _get_exec_price(self, stock_code: str, action: Action) -> Optional[float]:
+        return get_realtime_price(stock_code)
+
+    def _calc_cost(self, price: float, quantity: int, is_buy: bool) -> dict:
+        amount = price * quantity
+        commission = max(amount * self.commission_rate, self.commission_min)
+        stamp_duty = amount * self.stamp_duty_rate if not is_buy else 0.0
+        total_cost = amount + commission + stamp_duty if is_buy else amount - commission - stamp_duty
+        return {
+            "amount": round(amount, 2),
+            "commission": round(commission, 2),
+            "stamp_duty": round(stamp_duty, 2),
+            "total_cost": round(total_cost, 2),
+        }
+
+    def _fill_buy(self, signal_id, stock_code, price, quantity, cost) -> dict:
+        order_id = storage.save_order({
+            "signal_id": signal_id,
+            "stock_code": stock_code,
+            "action": Action.BUY,
+            "price": price,
+            "quantity": quantity,
+            "amount": cost["amount"],
+            "commission": cost["commission"],
+            "stamp_duty": cost["stamp_duty"],
+            "status": "filled",
+        })
+        storage.update_order_status(order_id, "filled")
+
+        account = storage.get_account()
+        new_cash = account["cash"] - cost["total_cost"]
+        storage.update_cash(new_cash)
+
+        pos = self._get_position(stock_code)
+        today = date.today().isoformat()
+        if pos:
+            total_qty = pos["quantity"] + quantity
+            avg_cost = (pos["cost_price"] * pos["quantity"] + price * quantity) / total_qty
+            storage.upsert_position(stock_code, total_qty, pos["available"], avg_cost, pos.get("buy_date", today))
+        else:
+            storage.upsert_position(stock_code, quantity, 0, price, today)
+
+        logger.info(f"[BUY FILLED] {stock_code} x{quantity} @ {price:.2f}, 费用={cost['total_cost']:.2f}")
+        return {"order_id": order_id, "status": "filled", "price": price, "quantity": quantity}
+
+    def _fill_sell(self, signal_id, stock_code, price, quantity, cost, pos) -> dict:
+        order_id = storage.save_order({
+            "signal_id": signal_id,
+            "stock_code": stock_code,
+            "action": Action.SELL,
+            "price": price,
+            "quantity": quantity,
+            "amount": cost["amount"],
+            "commission": cost["commission"],
+            "stamp_duty": cost["stamp_duty"],
+            "status": "filled",
+        })
+        storage.update_order_status(order_id, "filled")
+
+        account = storage.get_account()
+        storage.update_cash(account["cash"] + cost["total_cost"])
+
+        new_qty = pos["quantity"] - quantity
+        new_avail = max(pos["available"] - quantity, 0)
+        storage.upsert_position(stock_code, new_qty, new_avail, pos["cost_price"], pos.get("buy_date"))
+
+        logger.info(f"[SELL FILLED] {stock_code} x{quantity} @ {price:.2f}, 到账={cost['total_cost']:.2f}")
+        return {"order_id": order_id, "status": "filled", "price": price, "quantity": quantity}
+
+    def _reject(self, signal_id, stock_code, action, price, quantity, reason) -> dict:
+        order_id = storage.save_order({
+            "signal_id": signal_id,
+            "stock_code": stock_code,
+            "action": action,
+            "price": price,
+            "quantity": quantity,
+            "amount": price * quantity,
+            "commission": 0,
+            "stamp_duty": 0,
+            "status": "rejected",
+        })
+        storage.update_order_status(order_id, "rejected", reason)
+        logger.warning(f"[REJECTED] {stock_code} {action} — {reason}")
+        return {"order_id": order_id, "status": "rejected", "reason": reason}
+
+    def t1_unlock(self):
+        """盘后将昨日买入股票解锁为可卖（T+1 规则）。"""
+        today = date.today().isoformat()
+        positions = storage.list_positions()
+        for pos in positions:
+            if pos.get("buy_date") != today:
+                storage.upsert_position(
+                    pos["stock_code"], pos["quantity"], pos["quantity"],
+                    pos["cost_price"], pos.get("buy_date")
+                )
+        logger.info("T+1 解锁完成")
+
+    def _get_position(self, stock_code: str) -> Optional[dict]:
+        positions = storage.list_positions()
+        for p in positions:
+            if p["stock_code"] == stock_code:
+                return p
+        return None
+
+    def _round_lot(self, quantity: int) -> int:
+        return (quantity // self.lot_size) * self.lot_size

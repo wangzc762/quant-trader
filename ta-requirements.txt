@@ -1,0 +1,28 @@
+# TradingAgents-CN 运行时依赖（排除 chainlit/streamlit/MongoDB/Redis 等非核心项）
+toml>=0.10.2
+psutil>=6.1.0
+concurrent-log-handler>=0.9.24
+aiofiles>=0.8.0
+httpx>=0.24.0
+
+# 数据源
+yfinance>=0.2.63
+eodhd>=1.0.32
+finnhub-python>=2.4.23
+dashscope>=1.20.0
+curl-cffi>=0.6.0
+feedparser>=6.0.11
+parsel>=1.10.0
+praw>=7.8.1
+
+# 数据处理
+pandas>=2.3.0
+plotly>=5.0.0
+
+# 工具
+pytz>=2025.2
+questionary>=2.1.0
+rich>=14.0.0
+tqdm>=4.67.1
+requests>=2.32.4
+setuptools>=80.9.0

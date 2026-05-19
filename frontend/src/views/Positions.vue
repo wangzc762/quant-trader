@@ -1,0 +1,189 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <div class="page-title">POSITIONS</div>
+        <div class="page-subtitle">{{ isSim ? '模拟持仓管理' : '实盘持仓管理 · MySQL' }}</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <template v-if="!isSim">
+          <select class="mini-select" v-model="realModule" @change="loadReal">
+            <option value="">全部</option>
+            <option v-for="m in realModules" :key="m" :value="m">{{ m }}</option>
+          </select>
+          <button class="btn btn-ghost" @click="syncAndReload" :disabled="syncing">
+            {{ syncing ? '↻ 同步中...' : '↻ 同步现价' }}
+          </button>
+        </template>
+        <button class="btn btn-ghost" @click="refresh">↻ 刷新</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <!-- 持仓明细 -->
+      <div class="card" style="grid-column:1/2">
+        <div class="card-header">{{ isSim ? '模拟持仓明细' : '实盘持仓明细' }}</div>
+
+        <!-- 模拟 -->
+        <table class="data-table" v-if="isSim && positions.length">
+          <thead><tr>
+            <th data-tip="股票代码">代码</th><th data-tip="持有股数">持仓量</th>
+            <th data-tip="T+1规则下可卖出股数">可卖量</th><th data-tip="平均成本价">成本价</th>
+            <th data-tip="当前市场价格">现价</th><th data-tip="当前持仓总市值">市值</th>
+            <th data-tip="浮动盈亏">盈亏</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="pos in positions" :key="pos.stock_code">
+              <td class="num amber">{{ pos.stock_code }}</td>
+              <td class="num">{{ pos.quantity }}</td>
+              <td class="num" :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
+                {{ pos.available }}
+              </td>
+              <td class="num">{{ pos.cost_price.toFixed(2) }}</td>
+              <td class="num">{{ pos.current_price.toFixed(2) }}</td>
+              <td class="num">{{ fmt(pos.market_value) }}</td>
+              <td>
+                <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
+                <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <!-- 实盘 -->
+        <table class="data-table" v-else-if="!isSim && realHoldings.length">
+          <thead><tr>
+            <th>分类</th><th data-tip="代码">代码</th><th>名称</th>
+            <th data-tip="持有数量">数量</th><th data-tip="平均成本价（元）">成本价</th>
+            <th data-tip="最新同步价格">现价</th><th data-tip="当前市值">市值</th>
+            <th data-tip="成本金额（买入总花费）">成本额</th>
+            <th data-tip="持仓盈亏%">盈亏%</th><th>更新时间</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="h in realHoldings" :key="h.id">
+              <td><span class="tag tag-hold" style="font-size:10px">{{ h.module }}</span></td>
+              <td class="num amber">{{ h.stock_code }}</td>
+              <td>{{ h.stock_name || '-' }}</td>
+              <td class="num">{{ h.count ?? '-' }}</td>
+              <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
+              <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
+              <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
+              <td class="num" style="color:var(--text-dim)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
+              <td class="num" :class="pnlCls(h.change_pct)"
+                :data-tip="`成本价 ${h.avg_cost?.toFixed(4)}，当前盈亏 ${h.change_pct?.toFixed(2)}%`">
+                {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
+              </td>
+              <td style="font-size:11px;color:var(--text-dim)">{{ h.last_update?.slice(0,16)||'-' }}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div v-else class="empty-state" style="padding:32px"><div class="empty-icon">◫</div>暂无持仓</div>
+      </div>
+
+      <!-- 右侧 -->
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="card">
+          <div class="card-header">仓位分布</div>
+          <div class="card-body" style="padding:12px">
+            <PieChart :data="pieData" style="height:200px" />
+          </div>
+        </div>
+        <div class="card" v-if="summary">
+          <div class="card-header">{{ isSim ? '资金概览' : '账户概览' }}</div>
+          <div style="padding:0">
+            <div class="fund-row" v-for="row in summaryRows" :key="row.label"
+              :data-tip="row.tip">
+              <span>{{ row.label }}</span>
+              <strong class="num" :class="row.cls">{{ row.value }}</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { usePortfolioStore } from '../stores/portfolio'
+import { useModeStore } from '../stores/mode'
+import { api } from '../api'
+import PieChart from '../components/charts/PieChart.vue'
+
+const store     = usePortfolioStore()
+const modeStore = useModeStore()
+const isSim     = computed(() => modeStore.mode === 'sim')
+const p         = computed(() => store.portfolio)
+const positions = computed(() => p.value?.positions || [])
+
+const realHoldings = ref([])
+const realModules  = ref([])
+const realModule   = ref('')
+const syncing      = ref(false)
+
+onMounted(() => { store.fetch(); loadReal() })
+
+async function loadReal() {
+  try {
+    const [h, m] = await Promise.all([
+      api.getMysqlHoldings(realModule.value || undefined),
+      api.getMysqlModules(),
+    ])
+    realHoldings.value = h.data
+    realModules.value  = m.data
+  } catch {}
+}
+async function refresh() { store.fetch(); await loadReal() }
+async function syncAndReload() {
+  syncing.value = true
+  try { await api.syncPrices(); setTimeout(loadReal, 5000) }
+  finally { setTimeout(() => { syncing.value = false }, 5000) }
+}
+
+const pieData = computed(() => {
+  if (isSim.value) {
+    return [
+      ...positions.value.map(pos => ({ name: pos.stock_code, value: pos.market_value })),
+      ...(p.value ? [{ name: '现金', value: p.value.cash }] : [])
+    ]
+  }
+  return realHoldings.value
+    .filter(h => h.current_amount > 0)
+    .map(h => ({ name: h.stock_name || h.stock_code, value: h.current_amount }))
+})
+
+const summary = computed(() => isSim.value ? p.value : true)
+const summaryRows = computed(() => {
+  if (isSim.value && p.value) {
+    return [
+      { label:'总资产', value:fmt(p.value.total_assets), tip:'账户总资产 = 持仓市值 + 可用资金' },
+      { label:'持仓市值', value:fmt(p.value.market_value), tip:'所有持仓股票的当前总市值' },
+      { label:'可用资金', value:fmt(p.value.cash), tip:'可立即用于买入的现金' },
+      { label:'仓位比', value:`${p.value.total_assets>0?((p.value.market_value/p.value.total_assets)*100).toFixed(1):0}%`, tip:'持仓市值 / 总资产' },
+      { label:'累计盈亏', value:fmtPnl(p.value.total_profit), cls:pnlCls(p.value.total_profit), tip:'累计总盈亏（含浮动）' },
+    ]
+  }
+  const total = realHoldings.value.reduce((s,h) => s + (h.current_amount||0), 0)
+  const cost  = realHoldings.value.reduce((s,h) => s + (h.cost_amount||0), 0)
+  const pnl   = total - cost
+  return [
+    { label:'总市值', value:fmt(total), tip:'所有实盘持仓按现价的总市值' },
+    { label:'总成本', value:fmt(cost),  tip:'所有实盘持仓的买入成本之和' },
+    { label:'浮动盈亏', value:fmtPnl(pnl), cls:pnlCls(pnl), tip:'总市值 - 总成本' },
+    { label:'盈亏率', value:fmtPct(cost>0?pnl/cost:0), cls:pnlCls(pnl), tip:'浮动盈亏 / 总成本' },
+  ]
+})
+
+const fmt    = v => v!=null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
+const fmtPnl = v => v!=null ? `${+v>=0?'+':''}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
+const fmtPct = v => v!=null ? `${(+v*100).toFixed(2)}%` : '-'
+const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
+</script>
+
+<style scoped>
+.fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid rgba(240,165,0,0.05);font-size:13px;color:var(--text-dim);cursor:default; }
+.fund-row:last-child { border-bottom:none; }
+.fund-row strong { color:var(--text);font-weight:500; }
+.mini-select { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;color:var(--text-dim);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
+</style>

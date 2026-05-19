@@ -1,0 +1,68 @@
+# 监控标的列表（支持多种类型混合配置）
+watchlist:
+  - code: "600519"
+    name: "贵州茅台"
+    type: "stock"       # stock | etf_broad | etf_sector | bond_convert | hk
+  - code: "000858"
+    name: "五粮液"
+    type: "stock"
+  - code: "512480"
+    name: "半导体ETF"
+    type: "etf_sector"
+
+# 向后兼容旧版 stocks 字段（自动从 watchlist 生成）
+stocks: []
+
+# 选股配置（方向二：每日自动扫全市场）
+screening:
+  enabled: true
+  top_n: 15              # 每日最多选出 N 只候选股进行深度分析
+  min_amount: 50000000   # 成交额门槛（5000 万）
+  min_volume_ratio: 1.2  # 量比门槛
+  max_pct_chg: 8.0       # 涨幅上限（过滤涨停板，避免追高）
+  min_pct_chg: -8.0      # 跌幅下限（过滤跌停）
+  exclude_st: true       # 排除 ST 股
+  # 参与选股的标的类型（多选）：stock | etf_broad | etf_sector | bond_convert
+  instrument_types:
+    - stock
+    - etf_sector
+
+# 模式独立配置
+sim:
+  auto_analyze: true    # 盘前是否自动 AI 分析（模拟账户）
+  auto_screen: true     # 盘前是否自动选股（模拟账户）
+
+real:
+  auto_analyze: false   # 盘前是否自动 AI 分析（实盘账户）
+  auto_screen: false    # 盘前是否自动选股（实盘账户）
+
+llm:
+  provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | ollama
+  deep_model: deepseek-reasoner
+  quick_model: deepseek-chat
+  base_url:                   # 留空则使用 provider 默认 URL；kimi/minimax 等需填写
+  max_debate_rounds: 1
+  max_risk_discuss_rounds: 1
+
+schedule:
+  pre_market: "09:00"         # 盘前触发分析（工作日）
+  post_market: "16:10"        # 盘后结算
+  timezone: "Asia/Shanghai"
+
+account:
+  initial_cash: 1000000       # 初始资金（元）
+
+risk:
+  max_position_pct: 0.20      # 单股最大仓位 20%
+  max_stocks: 5               # 最多同时持仓股票数
+  min_confidence: 0.65        # 信号置信度门槛
+  max_daily_loss_pct: 0.03    # 单日亏损超过 3% 停止交易
+  stop_loss_pct: 0.08         # 个股止损线 8%
+  take_profit_pct: 0.20       # 个股止盈线 20%
+
+matching:
+  price_mode: ask1            # ask1=卖一价买入/bid1=买一价卖出/last=最新价
+  commission_rate: 0.0003     # 佣金万三
+  commission_min: 5.0         # 最低佣金 5 元
+  stamp_duty_rate: 0.001      # 印花税千一（仅卖出）
+  lot_size: 100               # 最小交易单位（手=100股）
