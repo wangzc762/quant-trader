@@ -455,6 +455,193 @@ async def mysql_sync_prices():
     return {"message": "价格同步任务已启动"}
 
 
+# ── AkTools 兼容接口（供 personal-web Java 后端拉取实时价格）────────────────────
+
+# 缓存上次成功的行情数据，供东方财富不通时返回
+_market_cache: list = []
+_market_cache_ts: float = 0.0
+
+
+@router.get("/public/fund_etf_category_sina")
+async def fund_etf_category_sina(symbol: str = "ETF基金"):
+    """
+    AkTools 兼容接口：返回全市场实时行情（JSON 数组，中文列名）。
+    personal-web Java 后端通过此接口更新 MySQL 持仓价格。
+    降级顺序：东方财富 HTTP → 新浪/腾讯（持仓精准拉取）→ 缓存
+    """
+    import time
+    global _market_cache, _market_cache_ts
+
+    # 缓存有效期 60 秒
+    if _market_cache and (time.time() - _market_cache_ts < 60):
+        return _market_cache
+
+    # 1. 东方财富全市场
+    result = await _fetch_market_data_em()
+    if result:
+        _market_cache = result
+        _market_cache_ts = time.time()
+        return result
+
+    # 2. 新浪/腾讯：读 MySQL 持仓代码，精准拉取（全时段可用）
+    result = await _fetch_holdings_prices_sina()
+    if result:
+        _market_cache = result
+        _market_cache_ts = time.time()
+        logger.info(f"AkTools 兼容接口：新浪财经降级，返回 {len(result)} 条持仓价格")
+        return result
+
+    # 3. 返回上次缓存
+    if _market_cache:
+        logger.info("行情接口降级：返回缓存数据")
+        return _market_cache
+
+    return []   # 返回空列表而不是 503，Java 端会继续重试
+
+
+async def _fetch_market_data_em() -> list:
+    """东方财富 HTTP 拉取全市场行情，返回 AkShare 格式的列表。"""
+    import requests
+    import asyncio
+
+    urls = [
+        "http://push2.eastmoney.com/api/qt/clist/get",
+        "http://14.push2.eastmoney.com/api/qt/clist/get",
+    ]
+    base_params = {
+        "pn": "1", "pz": "5000", "po": "1", "np": "1",
+        "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+        "fltt": "2", "invt": "2", "fid": "f3",
+        # A 股 + ETF + 可转债（全市场）
+        "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048",
+        "fields": "f12,f14,f2,f3,f6,f10,f9,f23,f20,f17",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://quote.eastmoney.com/",
+    }
+
+    def _do_fetch():
+        for url in urls:
+            try:
+                all_diff = []
+                page = 1
+                while page <= 20:
+                    r = requests.get(url, params={**base_params, "pn": str(page)},
+                                     headers=headers, timeout=12)
+                    r.raise_for_status()
+                    data = r.json().get("data") or {}
+                    diff = data.get("diff", [])
+                    if not diff:
+                        break
+                    all_diff.extend(diff)
+                    if len(all_diff) >= int(data.get("total", 0)):
+                        break
+                    page += 1
+                if all_diff:
+                    rows = []
+                    for item in all_diff:
+                        def _v(x):
+                            return None if x in ("-", None) else x
+                        rows.append({
+                            "代码":      item.get("f12", ""),
+                            "名称":      item.get("f14", ""),
+                            "最新价":    _v(item.get("f2")),
+                            "涨跌幅":    _v(item.get("f3")),
+                            "今开":      _v(item.get("f17")),
+                            "成交额":    _v(item.get("f6")),
+                            "量比":      _v(item.get("f10")),
+                            "市盈率-动态": _v(item.get("f9")),
+                            "市净率":    _v(item.get("f23")),
+                            "总市值":    _v(item.get("f20")),
+                        })
+                    logger.info(f"AkTools 兼容接口：东方财富返回 {len(rows)} 条行情")
+                    return rows
+            except Exception as e:
+                logger.warning(f"东方财富 {url} 失败: {e}")
+        return []
+
+    # 在线程池执行阻塞 IO
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _do_fetch)
+
+
+async def _fetch_holdings_prices_sina() -> list:
+    """
+    从 MySQL 读取持仓代码，用新浪/腾讯逐批拉取价格，返回 AkShare 格式列表。
+    适用于全时段（交易时段返回实时价，非交易时段返回最近收盘价）。
+    """
+    import asyncio
+    import requests
+    import re
+
+    def _do_fetch():
+        try:
+            from backend.mysql_db import get_holdings
+            from backend.data.feed import _make_sina_code
+            holdings = get_holdings()
+            if not holdings:
+                return []
+
+            codes = list({str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")})
+            if not codes:
+                return []
+
+            # 新浪批量查询
+            sina_codes = ",".join(_make_sina_code(c) for c in codes)
+            r = requests.get(
+                f"https://hq.sinajs.cn/list={sina_codes}",
+                headers={"Referer": "https://finance.sina.com.cn/", "User-Agent": "Mozilla/5.0"},
+                timeout=10,
+            )
+
+            # 构建 {code: {name, price, open}} 映射
+            price_map = {}
+            for line in r.text.splitlines():
+                m = re.match(r'var hq_str_\w+(\d{6})="([^"]*)"', line)
+                if not m:
+                    continue
+                code = m.group(1)
+                fields = m.group(2).split(",")
+                if len(fields) >= 4 and fields[3]:
+                    price_map[code] = {
+                        "名称": fields[0],
+                        "今开": _safe_float(fields[1]),
+                        "最新价": _safe_float(fields[3]),
+                    }
+
+            result = []
+            for code in codes:
+                info = price_map.get(code)
+                if info and info.get("最新价"):
+                    result.append({
+                        "代码": code,
+                        "名称": info["名称"],
+                        "最新价": info["最新价"],
+                        "今开": info["今开"],
+                        "涨跌幅": None,
+                        "成交额": None,
+                        "量比": None,
+                        "市盈率-动态": None,
+                        "市净率": None,
+                        "总市值": None,
+                    })
+            return result
+        except Exception as e:
+            logger.warning(f"新浪财经持仓价格拉取失败: {e}")
+            return []
+
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _do_fetch)
+
+
+def _safe_float(v):
+    try:
+        return float(v) if v else None
+    except Exception:
+        return None
+
+
 # ── 代码自动识别 ──────────────────────────────────────────────────────────────
 
 _BROAD_ETF = {
