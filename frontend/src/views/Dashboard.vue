@@ -129,6 +129,11 @@ onMounted(async () => {
 
 watch(() => modeStore.mode, loadSignals)
 
+// 每次后端价格同步，刷新实盘持仓数据
+watch(() => store.priceUpdateTs, async () => {
+  try { real.value = (await api.getRealPortfolio()).data } catch {}
+})
+
 async function doAnalyze() {
   analyzing.value = true; statusMsg.value = `[${modeStore.mode}] 分析任务已启动...`
   try { await api.analyzeNow(modeStore.mode) } finally { setTimeout(()=>{analyzing.value=false;statusMsg.value=''},3000) }

@@ -105,7 +105,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
@@ -123,6 +123,9 @@ const realModule   = ref('')
 const syncing      = ref(false)
 
 onMounted(() => { store.fetch(); loadReal() })
+
+// 后端每次价格同步时自动刷新实盘持仓（保留当前模块过滤）
+watch(() => store.priceUpdateTs, () => { if (!isSim.value) loadReal() })
 
 async function loadReal() {
   try {

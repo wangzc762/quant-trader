@@ -107,7 +107,10 @@ onMounted(async () => {
   } catch {}
 
   const ws = createWS(msg => {
-    if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') store.fetch()
+    if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') {
+      store.fetch()
+      if (msg.type === 'price_update') store.triggerPriceUpdate()
+    }
     if (msg.type === 'progress') progressStore.update(msg.data)
   })
   ws.onopen  = () => { wsConnected.value = true }

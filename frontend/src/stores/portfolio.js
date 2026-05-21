@@ -6,6 +6,8 @@ export const usePortfolioStore = defineStore('portfolio', {
     portfolio: null,
     nav: [],
     loading: false,
+    // 每次后端 price_update 事件时自增，各页面 watch 它来触发实盘数据刷新
+    priceUpdateTs: 0,
   }),
   actions: {
     async fetch() {
@@ -17,6 +19,9 @@ export const usePortfolioStore = defineStore('portfolio', {
       } finally {
         this.loading = false
       }
-    }
+    },
+    triggerPriceUpdate() {
+      this.priceUpdateTs = Date.now()
+    },
   }
 })
