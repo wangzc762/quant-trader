@@ -68,7 +68,10 @@ def run_screening(mode: str = "sim") -> list[str]:
         mask &= df["amount"] >= min_amount
 
     if "vol_ratio" in df.columns:
-        mask &= df["vol_ratio"] >= min_vol_ratio
+        # 腾讯备用方案时 vol_ratio=None，跳过量比过滤（数据缺失时宁可多选不少选）
+        valid_ratio = df["vol_ratio"].notna()
+        if valid_ratio.any():
+            mask &= ~valid_ratio | (df["vol_ratio"] >= min_vol_ratio)
 
     filtered = df[mask].copy()
     if filtered.empty:
@@ -210,8 +213,97 @@ def _fetch_spot_data():
         except Exception as e:
             logger.warning(f"东方财富 {url} 失败: {e}")
 
-    logger.warning("东方财富全部失败，选股暂不可用（非交易时段属正常）")
-    return None
+    logger.warning("东方财富全部失败，改用 BaoStock+腾讯财经备用方案...")
+    return _fetch_via_baostock_tencent()
+
+
+def _fetch_via_baostock_tencent():
+    """BaoStock 拉全量代码，腾讯财经批量拉实时价格，组合成行情 DataFrame。"""
+    import pandas as pd
+    import requests
+    import baostock as bs
+
+    # 1. 从 BaoStock 获取全量上市股票/ETF 代码
+    try:
+        lg = bs.login()
+        if lg.error_code != "0":
+            logger.error(f"BaoStock 登录失败: {lg.error_msg}")
+            return None
+        rs = bs.query_stock_basic()
+        bs_codes = []
+        while rs.next():
+            row = rs.get_row_data()
+            # row: [code, code_name, ipoDate, outDate, type, status]
+            # type=1股票 type=3基金(ETF), status=1上市
+            if len(row) >= 6 and row[5] == "1" and row[4] in ("1", "3"):
+                bs_codes.append(row[0])  # sh.600000 格式
+        bs.logout()
+        logger.info(f"BaoStock 获取代码 {len(bs_codes)} 只")
+    except Exception as e:
+        logger.error(f"BaoStock 获取代码失败: {e}")
+        return None
+
+    if not bs_codes:
+        return None
+
+    # 2. 腾讯财经多线程批量拉实时价格（200只/批，10线程并发）
+    tencent_codes = [c.replace(".", "").lower() for c in bs_codes]
+    batch_size = 200
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    batches = [tencent_codes[i : i + batch_size] for i in range(0, len(tencent_codes), batch_size)]
+
+    def fetch_batch(batch):
+        try:
+            r = requests.get(
+                f"http://qt.gtimg.cn/q={','.join(batch)}",
+                headers=headers, timeout=15,
+            )
+            result = []
+            for segment in r.text.strip().split(";"):
+                segment = segment.strip()
+                if '"' not in segment or "~" not in segment:
+                    continue
+                try:
+                    inner = segment.split('"')[1]
+                    parts = inner.split("~")
+                    if len(parts) < 7:
+                        continue
+                    name  = parts[1]
+                    code  = parts[2]
+                    price = float(parts[3])
+                    yest  = float(parts[4])
+                    vol   = float(parts[6])
+                    if price <= 0 or yest <= 0:
+                        continue
+                    pct_chg = round((price - yest) / yest * 100, 2)
+                    amount  = price * vol * 100
+                    result.append({
+                        "code": code, "name": name,
+                        "price": price, "pct_chg": pct_chg,
+                        "amount": amount,
+                        "vol_ratio": None,
+                    })
+                except (ValueError, IndexError):
+                    pass
+            return result
+        except Exception as e:
+            logger.warning(f"腾讯行情批次失败: {e}")
+            return []
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    rows = []
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futures = {pool.submit(fetch_batch, b): i for i, b in enumerate(batches)}
+        for fut in as_completed(futures):
+            rows.extend(fut.result())
+
+    if not rows:
+        logger.error("腾讯财经全部批次失败")
+        return None
+
+    df = pd.DataFrame(rows)
+    logger.info(f"腾讯财经行情拉取完成，共 {len(df)} 条（{len(batches)} 批/10线程）")
+    return df
 
 
 def _code_to_type(code: str) -> str:

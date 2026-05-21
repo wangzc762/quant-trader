@@ -140,7 +140,7 @@ async function doAnalyze() {
 }
 async function doScreen() {
   screening.value = true; statusMsg.value = '正在扫描全市场...'
-  try { await api.screenNow() } finally { setTimeout(()=>{screening.value=false;statusMsg.value=''},3000) }
+  try { await api.screenNow(modeStore.mode) } finally { setTimeout(()=>{screening.value=false;statusMsg.value=''},3000) }
 }
 async function syncPrices() {
   syncing.value = true; statusMsg.value = '正在同步实时价格...'
