@@ -1,7 +1,7 @@
+import logging
 import os
 import sys
 from pathlib import Path
-from functools import lru_cache
 
 import yaml
 from dotenv import load_dotenv
@@ -9,16 +9,85 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 _CONFIG_PATH = Path(__file__).parent.parent / "config" / "config.yaml"
+_cached: dict | None = None
+logger = logging.getLogger(__name__)
 
 
-@lru_cache(maxsize=1)
 def get_config() -> dict:
+    """返回配置：YAML 提供默认值，MongoDB user_config 覆盖用户自定义部分。"""
+    global _cached
+    if _cached is None:
+        _cached = _load()
+    return _cached
+
+
+def _load() -> dict:
     with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    # 从 MongoDB 读用户已保存的配置，覆盖 YAML 默认值
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is not None:
+            doc = db["user_config"].find_one({"_id": "settings"}, {"_id": 0})
+            if doc:
+                _deep_update(cfg, doc)
+    except Exception as e:
+        logger.warning(f"从 MongoDB 加载用户配置失败，使用 YAML 默认值: {e}")
+    return cfg
+
+
+def _deep_update(base: dict, override: dict):
+    """将 override 递归合并到 base（就地修改）。"""
+    for k, v in override.items():
+        if k in base and isinstance(base[k], dict) and isinstance(v, dict):
+            _deep_update(base[k], v)
+        else:
+            base[k] = v
+
+
+def _flatten(d: dict, prefix: str = "") -> dict:
+    """把嵌套 dict 展平为 MongoDB dot-notation，list 等非 dict 值保持原样。"""
+    result = {}
+    for k, v in d.items():
+        key = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            result.update(_flatten(v, key))
+        else:
+            result[key] = v
+    return result
+
+
+def save_config(updates: dict):
+    """
+    持久化配置到 MongoDB，并刷新内存缓存。
+    updates 可以是嵌套 dict，例如：
+      save_config({"email": {"enabled": True}})
+      save_config({"sim": {"auto_analyze": True}, "real": {"auto_analyze": False}})
+    """
+    global _cached
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            raise RuntimeError("MongoDB 不可用")
+        flat = _flatten(updates)
+        db["user_config"].update_one(
+            {"_id": "settings"},
+            {"$set": flat},
+            upsert=True,
+        )
+        logger.info(f"配置已持久化到 MongoDB: {list(flat.keys())}")
+    except Exception as e:
+        logger.error(f"MongoDB 保存失败: {e}，配置可能在重启后丢失")
+        raise
+    finally:
+        _cached = None   # 无论成功失败都清缓存，下次读取最新状态
 
 
 def reload_config() -> dict:
-    get_config.cache_clear()
+    global _cached
+    _cached = None
     return get_config()
 
 

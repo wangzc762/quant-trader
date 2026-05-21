@@ -268,8 +268,10 @@ def _smtp_send(sender: str, password: str, receiver: str,
                subject: str, html: str,
                host: str = "smtp.qq.com", port: int = 465):
     msg = MIMEMultipart("alternative")
+    from email.header import Header
+    from email.utils import formataddr
     msg["Subject"] = subject
-    msg["From"]    = f"AI量化助手 <{sender}>"
+    msg["From"]    = formataddr((str(Header("AI量化助手", "utf-8")), sender))
     msg["To"]      = receiver
     msg.attach(MIMEText(html, "html", "utf-8"))
 

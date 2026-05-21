@@ -242,6 +242,7 @@ async def get_screening(mode: Optional[str] = None):
 async def get_settings():
     from backend.config import get_watchlist, INSTRUMENT_TYPES
     cfg = get_config()
+    email_raw = cfg.get("email", {})
     return {
         "watchlist": get_watchlist(),
         "instrument_types": INSTRUMENT_TYPES,
@@ -253,6 +254,15 @@ async def get_settings():
         "screening": cfg.get("screening", {}),
         "sim":  cfg.get("sim",  {"auto_analyze": True,  "auto_screen": True}),
         "real": cfg.get("real", {"auto_analyze": False, "auto_screen": False}),
+        "email": {
+            "enabled":   email_raw.get("enabled", False),
+            "sender":    email_raw.get("sender", ""),
+            "receiver":  email_raw.get("receiver", ""),
+            "smtp_host": email_raw.get("smtp_host", "smtp.qq.com"),
+            "smtp_port": email_raw.get("smtp_port", 465),
+            # 密码脱敏返回
+            "password":  _mask(email_raw.get("password", "")),
+        },
     }
 
 
@@ -264,21 +274,13 @@ class ModeConfig(BaseModel):
 
 @router.put("/settings/mode-config")
 async def update_mode_config(body: ModeConfig):
-    import yaml
-    from pathlib import Path
+    from backend.config import save_config
     if body.mode not in ("sim", "real"):
         raise HTTPException(400, "mode 必须为 sim 或 real")
-    cfg_path = Path(__file__).parent.parent.parent / "config" / "config.yaml"
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    cfg.setdefault(body.mode, {})
-    if body.auto_analyze is not None:
-        cfg[body.mode]["auto_analyze"] = body.auto_analyze
-    if body.auto_screen is not None:
-        cfg[body.mode]["auto_screen"] = body.auto_screen
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
-    reload_config()
+    data = {}
+    if body.auto_analyze is not None: data["auto_analyze"] = body.auto_analyze
+    if body.auto_screen  is not None: data["auto_screen"]  = body.auto_screen
+    save_config({body.mode: data})
     return {"message": f"{body.mode} 模式配置已更新"}
 
 
@@ -294,15 +296,8 @@ class WatchlistUpdate(BaseModel):
 
 @router.put("/settings/watchlist")
 async def update_watchlist(body: WatchlistUpdate):
-    import yaml
-    from pathlib import Path
-    cfg_path = Path(__file__).parent.parent.parent / "config" / "config.yaml"
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    cfg["watchlist"] = [w.model_dump() for w in body.watchlist]
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
-    reload_config()
+    from backend.config import save_config
+    save_config({"watchlist": [w.model_dump() for w in body.watchlist]})
     return {"message": "监控列表已更新", "count": len(body.watchlist)}
 
 
@@ -315,15 +310,8 @@ class LLMUpdate(BaseModel):
 
 @router.put("/settings/llm")
 async def update_llm(body: LLMUpdate):
-    import yaml
-    from pathlib import Path
-    cfg_path = Path(__file__).parent.parent.parent / "config" / "config.yaml"
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    cfg["llm"].update(body.model_dump(exclude_none=True))
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
-    reload_config()
+    from backend.config import save_config
+    save_config({"llm": body.model_dump(exclude_none=True)})
     return {"message": "LLM 配置已更新"}
 
 
@@ -338,16 +326,8 @@ class RiskUpdate(BaseModel):
 
 @router.put("/settings/risk")
 async def update_risk(body: RiskUpdate):
-    import yaml
-    from pathlib import Path
-    cfg_path = Path(__file__).parent.parent.parent / "config" / "config.yaml"
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    cfg["risk"].update(updates)
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
-    reload_config()
+    from backend.config import save_config
+    save_config({"risk": {k: v for k, v in body.model_dump().items() if v is not None}})
     return {"message": "风控参数已更新"}
 
 
@@ -364,16 +344,8 @@ class ScreeningUpdate(BaseModel):
 
 @router.put("/settings/screening")
 async def update_screening(body: ScreeningUpdate):
-    import yaml
-    from pathlib import Path
-    cfg_path = Path(__file__).parent.parent.parent / "config" / "config.yaml"
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    cfg.setdefault("screening", {}).update(updates)
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
-    reload_config()
+    from backend.config import save_config
+    save_config({"screening": {k: v for k, v in body.model_dump().items() if v is not None}})
     return {"message": "选股配置已更新"}
 
 
@@ -782,24 +754,8 @@ async def get_email_config():
 @router.put("/settings/email")
 async def update_email_config(body: EmailConfig):
     """保存邮件推送配置。"""
-    import yaml, os
-    cfg_path = os.path.join(os.path.dirname(__file__), "../../config/config.yaml")
-    cfg_path = os.path.normpath(cfg_path)
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    cfg["email"] = {
-        "enabled":   body.enabled,
-        "sender":    body.sender,
-        "password":  body.password,
-        "receiver":  body.receiver,
-        "smtp_host": body.smtp_host,
-        "smtp_port": body.smtp_port,
-    }
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-    # 刷新内存中的配置
-    from backend.config import reload_config
-    reload_config()
+    from backend.config import save_config
+    save_config({"email": body.model_dump()})
     return {"message": "邮件配置已保存"}
 
 
