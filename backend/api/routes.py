@@ -752,3 +752,77 @@ def _mask(key: str) -> str:
     if not key or len(key) < 8:
         return ""
     return key[:4] + "****" + key[-4:]
+
+
+# ── 邮件配置 ──────────────────────────────────────────────────────────────────
+
+class EmailConfig(BaseModel):
+    enabled:   bool
+    sender:    str
+    password:  str
+    receiver:  str
+    smtp_host: str = "smtp.qq.com"
+    smtp_port: int = 465
+
+
+@router.get("/settings/email")
+async def get_email_config():
+    """获取邮件推送配置（授权码脱敏）。"""
+    cfg = get_config().get("email", {})
+    return {
+        "enabled":   cfg.get("enabled", False),
+        "sender":    cfg.get("sender", ""),
+        "password":  _mask(cfg.get("password", "")),
+        "receiver":  cfg.get("receiver", ""),
+        "smtp_host": cfg.get("smtp_host", "smtp.qq.com"),
+        "smtp_port": cfg.get("smtp_port", 465),
+    }
+
+
+@router.put("/settings/email")
+async def update_email_config(body: EmailConfig):
+    """保存邮件推送配置。"""
+    import yaml, os
+    cfg_path = os.path.join(os.path.dirname(__file__), "../../config/config.yaml")
+    cfg_path = os.path.normpath(cfg_path)
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    cfg["email"] = {
+        "enabled":   body.enabled,
+        "sender":    body.sender,
+        "password":  body.password,
+        "receiver":  body.receiver,
+        "smtp_host": body.smtp_host,
+        "smtp_port": body.smtp_port,
+    }
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+    # 刷新内存中的配置
+    from backend.config import reload_config
+    reload_config()
+    return {"message": "邮件配置已保存"}
+
+
+@router.post("/email/test")
+async def send_test_email():
+    """发送一封测试邮件验证配置是否正确。"""
+    from backend.engine.email_sender import is_enabled, _smtp_send, _wrap
+    from backend.config import get_config
+    if not is_enabled():
+        raise HTTPException(400, "邮件推送未启用或配置不完整")
+    c = get_config()["email"]
+    test_body = """
+    <div style="text-align:center;padding:40px">
+      <div style="font-size:48px">✅</div>
+      <h2 style="color:#27ae60">测试邮件发送成功！</h2>
+      <p style="color:#666">您的邮件配置正确，AI量化日报将在每次分析完成后自动发送到此邮箱。</p>
+    </div>"""
+    try:
+        _smtp_send(
+            sender=c["sender"], password=c["password"], receiver=c["receiver"],
+            subject="【AI量化】邮件推送测试", html=_wrap(test_body, "测试", "现在"),
+            host=c.get("smtp_host","smtp.qq.com"), port=int(c.get("smtp_port",465)),
+        )
+    except Exception as e:
+        raise HTTPException(500, f"发送失败: {e}")
+    return {"message": f"测试邮件已发送到 {c['receiver']}"}

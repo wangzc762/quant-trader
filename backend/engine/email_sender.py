@@ -1,0 +1,278 @@
+"""邮件推送：AI 分析完成后发送详细教学报告。"""
+import json
+import logging
+import smtplib
+from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+logger = logging.getLogger(__name__)
+
+
+# ── 配置 ──────────────────────────────────────────────────────────────────────
+
+def _cfg() -> dict:
+    from backend.config import get_config
+    return get_config().get("email", {})
+
+
+def is_enabled() -> bool:
+    c = _cfg()
+    return bool(c.get("enabled") and c.get("sender","").strip()
+                and c.get("password","").strip() and c.get("receiver","").strip())
+
+
+# ── 对外入口 ──────────────────────────────────────────────────────────────────
+
+def send_analysis_email(signals: list, mode: str = "sim"):
+    """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。"""
+    if not is_enabled():
+        return
+
+    c = _cfg()
+    today = datetime.now().strftime("%Y年%m月%d日 %H:%M")
+    mode_label = "实盘" if mode == "real" else "模拟"
+    subject = f"【AI量化日报】{today[:10]} {mode_label}分析报告"
+
+    # 只通知买入/卖出，过滤持有
+    actionable = [s for s in signals if s.get("action") in ("买入", "卖出")]
+    all_sigs   = signals  # 全部用于统计
+
+    try:
+        html = _llm_html(actionable, all_sigs, mode, mode_label, today)
+    except Exception as e:
+        logger.warning(f"LLM 生成邮件失败，使用模板: {e}")
+        html = _template_html(actionable, all_sigs, mode, mode_label, today)
+
+    try:
+        _smtp_send(
+            sender   = c["sender"],
+            password = c["password"],
+            receiver = c["receiver"],
+            subject  = subject,
+            html     = html,
+            host     = c.get("smtp_host", "smtp.qq.com"),
+            port     = int(c.get("smtp_port", 465)),
+        )
+        logger.info(f"邮件已发送 → {c['receiver']}，共 {len(actionable)} 个信号")
+    except Exception as e:
+        logger.error(f"邮件发送失败: {e}")
+
+
+# ── LLM 生成正文 ──────────────────────────────────────────────────────────────
+
+def _llm_html(actionable: list, all_sigs: list, mode: str,
+               mode_label: str, today: str) -> str:
+    from backend.config import get_config
+    from langchain_openai import ChatOpenAI
+    import os
+
+    cfg     = get_config()
+    llm_cfg = cfg.get("llm", {})
+    provider = llm_cfg.get("provider", "deepseek")
+    model    = llm_cfg.get("quick_model", "deepseek-chat")
+    base_url = llm_cfg.get("base_url") or _base_url(provider)
+    api_key  = os.getenv(_env_key(provider), "no-key")
+
+    sigs_for_prompt = []
+    for s in actionable:
+        sigs_for_prompt.append({
+            "股票代码": s.get("stock_code"),
+            "操作建议": s.get("action"),
+            "置信度":   f"{int((s.get('confidence') or 0)*100)}%",
+            "风险评分": f"{int((s.get('risk_score') or 0)*100)}/100",
+            "目标价":   f"¥{s['target_price']:.2f}" if s.get("target_price") else "未设定",
+            "风控状态": "通过" if s.get("passed_risk") else f"拦截（{s.get('reject_reason','')}）",
+            "AI分析内容": (s.get("reasoning") or "")[:1200],
+        })
+
+    total   = len(all_sigs)
+    buy_n   = sum(1 for s in all_sigs if s.get("action") == "买入")
+    sell_n  = sum(1 for s in all_sigs if s.get("action") == "卖出")
+    hold_n  = sum(1 for s in all_sigs if s.get("action") == "持有")
+    pass_n  = sum(1 for s in all_sigs if s.get("passed_risk"))
+
+    prompt = f"""你是一位耐心的量化投资教学老师，正在帮一位完全没有金融基础的小白看懂 AI 量化系统的分析报告。
+
+今天（{today}）的{mode_label}分析已完成：
+- 共分析了 {total} 只标的，买入信号 {buy_n} 个，卖出信号 {sell_n} 个，持有 {hold_n} 个，通过风控 {pass_n} 个
+
+有操作意义的信号（买入/卖出）如下：
+{json.dumps(sigs_for_prompt, ensure_ascii=False, indent=2)}
+
+请生成一封 HTML 格式的邮件正文，要求：
+1. 开头写一段「今日市场简评」（2-3句话，说明今天 AI 总体判断是偏多/偏空/观望）
+2. 对每个信号单独写一个卡片：
+   - 用大字显示操作建议（买入/卖出）和股票代码
+   - 解释置信度：什么是置信度？这个数值意味着什么？
+   - 解释风险评分：什么是风险评分？高低代表什么？
+   - 把 AI分析内容 用小白能听懂的话二次解读（避免直接堆术语）
+   - 说明目标价是怎么来的，应该怎么参考
+   - 风控状态拦截的要解释为什么被拦截，是好事还是坏事
+3. 如果没有任何信号（空列表），写一段「今日无信号，观望也是策略」的解读
+4. 结尾写「今日投资小课堂」：选一个今天报告中出现的术语（如MACD、量比、均线等），用100字左右通俗解释
+5. 最后加免责声明：本报告由 AI 自动生成，仅供学习参考，不构成投资建议
+
+输出纯 HTML 片段（只输出 <body> 的内容，不要 ```html 包裹），使用内联 CSS，字体用系统默认，整体风格简洁专业。"""
+
+    llm = ChatOpenAI(
+        model=model, base_url=base_url, api_key=api_key,
+        temperature=0.7, max_tokens=4000,
+    )
+    content = llm.invoke(prompt).content
+    # 清理 markdown 代码块包裹
+    content = content.strip()
+    if content.startswith("```"):
+        content = content.split("\n", 1)[-1]
+        if content.endswith("```"):
+            content = content[:-3]
+
+    return _wrap(content, mode_label, today)
+
+
+def _base_url(provider: str) -> str:
+    return {
+        "deepseek":    "https://api.deepseek.com/v1",
+        "kimi":        "https://api.moonshot.cn/v1",
+        "qwen":        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "siliconflow": "https://api.siliconflow.cn/v1",
+        "openrouter":  "https://openrouter.ai/api/v1",
+        "openai":      "https://api.openai.com/v1",
+    }.get(provider, "https://api.deepseek.com/v1")
+
+
+def _env_key(provider: str) -> str:
+    return {
+        "deepseek":    "DEEPSEEK_API_KEY",
+        "kimi":        "MOONSHOT_API_KEY",
+        "minimax":     "MINIMAX_API_KEY",
+        "qwen":        "DASHSCOPE_API_KEY",
+        "siliconflow": "SILICONFLOW_API_KEY",
+        "openrouter":  "OPENROUTER_API_KEY",
+        "openai":      "OPENAI_API_KEY",
+        "anthropic":   "ANTHROPIC_API_KEY",
+    }.get(provider, "DEEPSEEK_API_KEY")
+
+
+# ── 模板降级 ──────────────────────────────────────────────────────────────────
+
+def _template_html(actionable: list, all_sigs: list,
+                   mode: str, mode_label: str, today: str) -> str:
+    total  = len(all_sigs)
+    pass_n = sum(1 for s in all_sigs if s.get("passed_risk"))
+
+    if not actionable:
+        body = """
+        <div style="text-align:center;padding:48px 0;color:#666">
+          <div style="font-size:56px">📊</div>
+          <p style="font-size:20px;color:#333;font-weight:600;margin-top:12px">今日无买卖信号</p>
+          <p style="line-height:1.8">AI 分析完成，当前市场条件下没有达标的买入或卖出机会。<br>
+          <b>保持观望也是一种策略</b>——不冲动操作，等待更明确的机会，是优秀投资者的习惯。</p>
+        </div>"""
+    else:
+        cards = ""
+        for s in actionable:
+            action  = s.get("action", "")
+            code    = s.get("stock_code", "")
+            conf    = int((s.get("confidence") or 0) * 100)
+            risk    = int((s.get("risk_score") or 0) * 100)
+            passed  = s.get("passed_risk", False)
+            reason  = s.get("reasoning") or ""
+            reject  = s.get("reject_reason") or ""
+            target  = s.get("target_price")
+
+            acolor   = "#00b894" if action == "买入" else "#e17055"
+            rstatus  = "#27ae60" if passed else "#e67e22"
+            rtext    = "✓ 风控通过" if passed else f"✗ 风控拦截：{reject}"
+            conf_tip = "非常可靠，建议重点关注" if conf >= 80 else "可靠性中等，需结合自身判断" if conf >= 65 else "可靠性偏低，谨慎参考"
+            risk_tip = "风险较高，仓位要控制" if risk > 60 else "风险中等，正常参考" if risk > 30 else "风险较低，相对安全"
+            target_s = f"¥{target:.2f}" if target else "未设定"
+
+            cards += f"""
+            <div style="border:1px solid #e0e0e0;border-radius:10px;margin-bottom:24px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.06)">
+              <div style="background:{acolor};padding:16px 24px;color:#fff;display:flex;justify-content:space-between;align-items:center">
+                <div>
+                  <span style="font-size:22px;font-weight:700">{action}</span>
+                  <span style="font-size:18px;margin-left:10px;opacity:.9">{code}</span>
+                </div>
+                <span style="background:rgba(255,255,255,.2);padding:4px 14px;border-radius:20px;font-size:13px">{rtext}</span>
+              </div>
+              <div style="padding:20px 24px">
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:20px">
+                  <div style="background:#f8f9fa;border-radius:8px;padding:14px;text-align:center">
+                    <div style="font-size:11px;color:#999;letter-spacing:1px;margin-bottom:4px">置信度</div>
+                    <div style="font-size:26px;font-weight:700;color:{acolor}">{conf}%</div>
+                    <div style="font-size:11px;color:#888;margin-top:4px">{conf_tip}</div>
+                  </div>
+                  <div style="background:#f8f9fa;border-radius:8px;padding:14px;text-align:center">
+                    <div style="font-size:11px;color:#999;letter-spacing:1px;margin-bottom:4px">风险评分</div>
+                    <div style="font-size:26px;font-weight:700;color:{'#e74c3c' if risk>60 else '#e67e22' if risk>30 else '#27ae60'}">{risk}</div>
+                    <div style="font-size:11px;color:#888;margin-top:4px">{risk_tip}</div>
+                  </div>
+                  <div style="background:#f8f9fa;border-radius:8px;padding:14px;text-align:center">
+                    <div style="font-size:11px;color:#999;letter-spacing:1px;margin-bottom:4px">目标价</div>
+                    <div style="font-size:26px;font-weight:700;color:#2d3436">{target_s}</div>
+                    <div style="font-size:11px;color:#888;margin-top:4px">AI 预测参考</div>
+                  </div>
+                </div>
+                <div style="background:#f8f9fa;border-radius:8px;padding:16px">
+                  <div style="font-size:11px;color:#aaa;letter-spacing:1px;margin-bottom:8px">AI 分析摘要</div>
+                  <div style="font-size:14px;color:#444;line-height:1.7">{reason[:600]}</div>
+                </div>
+              </div>
+            </div>"""
+
+        body = f"""
+        <div style="margin-bottom:20px;padding:16px 20px;background:#f0f7ff;border-radius:8px;border-left:4px solid #4a90e2">
+          <b style="color:#2c7be5">📈 今日概况</b>&nbsp;&nbsp;
+          共分析 <b>{total}</b> 只标的，产生买卖信号 <b>{len(actionable)}</b> 个，通过风控 <b>{pass_n}</b> 个
+        </div>
+        {cards}
+        <div style="background:#fffbf0;border-left:4px solid #f0a500;padding:18px 20px;border-radius:0 8px 8px 0;margin-top:8px">
+          <div style="font-weight:700;color:#c77d00;margin-bottom:10px">📚 投资小课堂</div>
+          <p style="color:#555;font-size:14px;line-height:1.8;margin:0">
+            <b>什么是置信度？</b> 可以理解为 AI 对自己判断的"把握程度"。
+            就像考试时你对某道题的确信程度：80% 以上代表 AI 认为该信号相当可靠；65%-80% 属于中等把握；低于 65% 的信号系统会自动过滤不推送。<br><br>
+            <b>什么是风险评分？</b> 0-100 分，分数越低越安全。30 分以下属于低风险，30-60 中等，60 以上高风险。
+            高风险不一定要回避，但操作时仓位要更保守，不宜重仓。
+          </p>
+        </div>"""
+
+    return _wrap(body, mode_label, today)
+
+
+def _wrap(body: str, mode_label: str, today: str) -> str:
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:20px;background:#f0f2f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+<div style="max-width:720px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,.1)">
+  <div style="background:linear-gradient(135deg,#1a1a2e 0%,#16213e 60%,#0f3460 100%);padding:36px 40px;color:#fff">
+    <div style="font-size:26px;font-weight:700;letter-spacing:3px">AI 量化日报</div>
+    <div style="font-size:13px;color:rgba(255,255,255,.55);margin-top:6px;letter-spacing:1px">{today} · {mode_label}账户</div>
+  </div>
+  <div style="padding:32px 40px">
+    {body}
+  </div>
+  <div style="background:#f8f9fa;padding:18px 40px;border-top:1px solid #eee;text-align:center;font-size:12px;color:#aaa;line-height:1.6">
+    本报告由 AI 量化系统自动生成 · 仅供学习参考，不构成任何投资建议 · 投资有风险，入市须谨慎
+  </div>
+</div>
+</body>
+</html>"""
+
+
+# ── SMTP ──────────────────────────────────────────────────────────────────────
+
+def _smtp_send(sender: str, password: str, receiver: str,
+               subject: str, html: str,
+               host: str = "smtp.qq.com", port: int = 465):
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"]    = f"AI量化助手 <{sender}>"
+    msg["To"]      = receiver
+    msg.attach(MIMEText(html, "html", "utf-8"))
+
+    with smtplib.SMTP_SSL(host, port) as s:
+        s.login(sender, password)
+        s.sendmail(sender, receiver, msg.as_string())

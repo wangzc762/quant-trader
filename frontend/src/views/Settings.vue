@@ -268,6 +268,64 @@
         </div>
       </div>
 
+      <!-- 邮件推送 -->
+      <div class="card">
+        <div class="card-header" data-tip="分析完成后自动将 AI 报告发送到指定邮箱，内容由 AI 二次优化，带教学解释">
+          邮件推送
+          <span class="tag" :class="email.enabled ? 'tag-pass' : 'tag-hold'">
+            {{ email.enabled ? '已启用' : '未启用' }}
+          </span>
+        </div>
+        <div class="card-body">
+          <div class="cfg-group">
+            <label class="cfg-label" data-tip="开启后，每次 AI 分析完成都会自动发送报告邮件">开启邮件推送</label>
+            <div class="toggle-row">
+              <button class="toggle-btn" :class="{ on: email.enabled }"
+                @click="email.enabled = !email.enabled">
+                <span class="toggle-knob"></span>
+              </button>
+              <span style="font-size:13px;color:var(--text-dim)">
+                {{ email.enabled ? '分析完成后自动发送' : '仅手动触发' }}
+              </span>
+            </div>
+          </div>
+          <div class="email-grid">
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="用于发送邮件的 QQ 邮箱地址">发件邮箱</label>
+              <input class="cfg-input" v-model="email.sender" placeholder="例：123456@qq.com" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="AI 报告的接收邮箱">收件邮箱</label>
+              <input class="cfg-input" v-model="email.receiver" placeholder="例：target@gmail.com" />
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="QQ邮箱授权码：登录 mail.qq.com → 账户 → SMTP → 生成授权码（非登录密码）">
+                发件箱授权码
+              </label>
+              <div class="apikey-row">
+                <input :type="showEmailPwd ? 'text' : 'password'" class="cfg-input"
+                  v-model="email.password" placeholder="QQ邮箱授权码（非登录密码）" />
+                <button class="btn-eye" @click="showEmailPwd=!showEmailPwd">{{ showEmailPwd ? '🙈' : '👁' }}</button>
+              </div>
+              <div style="font-size:11px;color:var(--text-dim);margin-top:4px;font-family:var(--font-num)">
+                ⚠ 授权码不是登录密码！在 QQ邮箱设置→账户→开启SMTP→生成授权码
+              </div>
+            </div>
+          </div>
+          <div style="background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
+            📬 <b style="color:var(--amber)">邮件内容说明</b>：每次分析完成后，AI 会将所有信号汇总，用通俗语言解释每个操作建议的含义、置信度/风险评分的意思，并附上投资小课堂。内容由配置的大模型生成，适合投资小白阅读。
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-ghost" style="flex:1" :disabled="testingEmail" @click="testEmail">
+              {{ testingEmail ? '发送中...' : '发送测试邮件' }}
+            </button>
+            <button class="btn btn-primary" style="flex:1" :disabled="saving.email" @click="saveEmail">
+              {{ saving.email ? '保存中...' : '保存邮件配置' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
     </div>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
@@ -288,7 +346,10 @@ const modeConfig = ref({
   sim:  { auto_analyze: true,  auto_screen: true  },
   real: { auto_analyze: false, auto_screen: false },
 })
-const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false })
+const email     = ref({ enabled:false, sender:'', password:'', receiver:'', smtp_host:'smtp.qq.com', smtp_port:465 })
+const showEmailPwd = ref(false)
+const testingEmail = ref(false)
+const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false, email:false })
 const toast     = ref('')
 const apiKeys   = ref({})
 const currentApiKey = ref('')
@@ -417,6 +478,10 @@ onMounted(async () => {
     const kr = await fetch('/api/settings/apikeys')
     apiKeys.value = await kr.json()
   } catch {}
+  try {
+    const er = await api.getEmailConfig()
+    email.value = { ...email.value, ...er.data, password: '' }  // 密码不回填（脱敏）
+  } catch {}
 })
 
 function showToast(msg) { toast.value=msg; setTimeout(()=>{toast.value=''},2500) }
@@ -467,6 +532,24 @@ async function saveApiKey() {
     currentApiKey.value=''
     showToast(`${llm.value.provider} API Key 已保存`)
   } finally { saving.value.apikey=false }
+}
+async function saveEmail() {
+  saving.value.email = true
+  try {
+    await api.updateEmailConfig(email.value)
+    showToast('邮件配置已保存')
+  } catch(e) {
+    showToast('保存失败: ' + (e.response?.data?.detail || e.message))
+  } finally { saving.value.email = false }
+}
+async function testEmail() {
+  testingEmail.value = true
+  try {
+    const r = await api.sendTestEmail()
+    showToast(r.data.message)
+  } catch(e) {
+    showToast('发送失败: ' + (e.response?.data?.detail || e.message))
+  } finally { testingEmail.value = false }
 }
 async function saveRisk() {
   saving.value.risk=true
@@ -552,6 +635,7 @@ async function saveRisk() {
 .unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
+.email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
 .toast { position:fixed;bottom:32px;right:32px;background:var(--bg3);border:1px solid var(--green);color:var(--green);padding:12px 20px;border-radius:8px;font-family:var(--font-num);font-size:13px;letter-spacing:1px;z-index:999;animation:fadeIn .2s ease; }
 @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 </style>

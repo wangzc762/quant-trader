@@ -126,6 +126,7 @@ def run_pre_market(mode: str = "sim"):
 
     risk  = RiskEngine()
     paper = PaperEngine()
+    collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
 
     # 止损止盈检查（仅模拟盘）
     if mode == "sim":
@@ -138,6 +139,7 @@ def run_pre_market(mode: str = "sim"):
             if qty > 0:
                 paper.place_order(sig_id, sig.stock_code, sig.action, qty)
             broadcast({"type": "signal", "data": sig.model_dump(mode="json")})
+            collected_signals.append(sig_dict)
 
     # ── 逐只分析 ─────────────────────────────────────────────────
     for code in all_stocks:
@@ -151,6 +153,7 @@ def run_pre_market(mode: str = "sim"):
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
             sig_id = storage.save_signal(sig_dict)
+            collected_signals.append(sig_dict)
 
             if mode == "sim" and passed:
                 if signal.action.value == "买入":
@@ -171,6 +174,16 @@ def run_pre_market(mode: str = "sim"):
 
     finish_task(f"[{mode}] 分析完成，共 {len(all_stocks)} 只标的")
     broadcast({"type": "refresh", "data": {}})
+
+    # ── 邮件推送（后台线程，不阻塞主流程）─────────────────────────
+    if collected_signals:
+        import threading
+        from backend.engine.email_sender import send_analysis_email
+        threading.Thread(
+            target=send_analysis_email,
+            args=(collected_signals, mode),
+            daemon=True,
+        ).start()
     logger.info(f"[{mode}] 盘前分析完成")
 
 

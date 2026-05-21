@@ -31,6 +31,11 @@ export const api = {
   updateRisk:        (data)          => http.put('/settings/risk', data),
   updateScreening:   (data)          => http.put('/settings/screening', data),
   updateModeConfig:  (mode, data)    => http.put('/settings/mode-config', { mode, ...data }),
+
+  // 邮件推送
+  getEmailConfig:    ()              => http.get('/settings/email'),
+  updateEmailConfig: (data)          => http.put('/settings/email', data),
+  sendTestEmail:     ()              => http.post('/email/test'),
 }
 
 export function createWS(onMessage) {
