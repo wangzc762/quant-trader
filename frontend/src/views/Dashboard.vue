@@ -89,7 +89,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
@@ -113,14 +113,21 @@ const statusMsg = ref('')
 const today = new Date().toLocaleDateString('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'})
 const simNav = computed(() => store.nav.length ? store.nav[store.nav.length-1].nav.toFixed(4) : '1.0000')
 
+async function loadSignals() {
+  const res = await api.getSignals(8, undefined, modeStore.mode)
+  recentSignals.value = res.data
+}
+
 onMounted(async () => {
   const [sigs, rp, dpnl] = await Promise.allSettled([
-    api.getSignals(8), api.getRealPortfolio(), api.getRealDailyPnl(90)
+    api.getSignals(8, undefined, modeStore.mode), api.getRealPortfolio(), api.getRealDailyPnl(90)
   ])
   if (sigs.status === 'fulfilled') recentSignals.value = sigs.value.data
   if (rp.status === 'fulfilled')   real.value = rp.value.data
   if (dpnl.status === 'fulfilled') realDailyPnl.value = dpnl.value.data
 })
+
+watch(() => modeStore.mode, loadSignals)
 
 async function doAnalyze() {
   analyzing.value = true; statusMsg.value = `[${modeStore.mode}] 分析任务已启动...`

@@ -23,7 +23,12 @@ def start():
     _scheduler.add_job(
         lambda: run_pre_market("sim"),
         CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
-        id="pre_market", replace_existing=True,
+        id="pre_market_sim", replace_existing=True,
+    )
+    _scheduler.add_job(
+        lambda: run_pre_market("real"),
+        CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
+        id="pre_market_real", replace_existing=True,
     )
     _scheduler.add_job(
         run_post_market,
@@ -139,7 +144,7 @@ def run_pre_market(mode: str = "sim"):
         update_step(code, "running", f"正在分析 {code}...")
         try:
             signal = analyze_stock(code)
-            passed, reason = risk.check_signal(signal)
+            passed, reason = risk.check_signal(signal, mode)
             signal.passed_risk = passed
             signal.reject_reason = reason
 

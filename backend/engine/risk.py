@@ -20,8 +20,8 @@ class RiskEngine:
         self.stop_loss_pct: float = cfg["stop_loss_pct"]
         self.take_profit_pct: float = cfg["take_profit_pct"]
 
-    def check_signal(self, signal: Signal) -> tuple[bool, Optional[str]]:
-        """返回 (通过, 拒绝原因)。"""
+    def check_signal(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
+        """返回 (通过, 拒绝原因)。mode='real' 时用 MySQL 实盘持仓校验。"""
 
         # 1. 持有信号直接丢弃
         if signal.action == Action.HOLD:
@@ -31,14 +31,14 @@ class RiskEngine:
         if signal.confidence < self.min_confidence:
             return False, f"置信度 {signal.confidence:.2f} 低于阈值 {self.min_confidence}"
 
-        # 3. 单日亏损熔断
-        if self._daily_loss_triggered():
+        # 3. 单日亏损熔断（仅模拟盘检查账户亏损）
+        if mode == "sim" and self._daily_loss_triggered():
             return False, "单日亏损超限，今日停止交易"
 
         if signal.action == Action.BUY:
-            return self._check_buy(signal)
+            return self._check_buy(signal, mode)
         else:
-            return self._check_sell(signal)
+            return self._check_sell(signal, mode)
 
     def calc_buy_quantity(self, stock_code: str, price: float) -> int:
         """计算在仓位限制内最多可买多少股（取整到手）。"""
@@ -92,7 +92,11 @@ class RiskEngine:
 
     # ── 内部 ──────────────────────────────────────────────────────────────────
 
-    def _check_buy(self, signal: Signal) -> tuple[bool, Optional[str]]:
+    def _check_buy(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
+        if mode == "real":
+            # 实盘买入：仅做建议，不检查模拟账户余额/仓位上限
+            return True, None
+
         positions = storage.list_positions()
 
         # 持仓数量上限
@@ -111,7 +115,22 @@ class RiskEngine:
 
         return True, None
 
-    def _check_sell(self, signal: Signal) -> tuple[bool, Optional[str]]:
+    def _check_sell(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
+        if mode == "real":
+            # 实盘卖出：检查 MySQL 持仓
+            try:
+                from backend.mysql_db import get_holdings
+                code = str(signal.stock_code).zfill(6)
+                holdings = get_holdings()
+                for h in holdings:
+                    if str(h.get("stock_code", "")).zfill(6) == code and (h.get("count") or 0) > 0:
+                        return True, None
+                return False, "无实盘可卖持仓（MySQL 未持有该股）"
+            except Exception as e:
+                logger.warning(f"实盘持仓查询失败: {e}")
+                return True, None  # 查询失败时放行，让用户自行判断
+
+        # 模拟盘：检查 SQLite 仓位
         pos = self._get_position(signal.stock_code)
         if not pos or pos["available"] <= 0:
             return False, "无可卖持仓（T+1 限制或未持有）"
