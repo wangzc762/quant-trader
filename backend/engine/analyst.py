@@ -45,6 +45,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None) -> Signa
             "deep_think_llm": llm_cfg["deep_model"],
             "quick_think_llm": llm_cfg["quick_model"],
             "backend_url": llm_cfg["base_url"],
+            "custom_openai_base_url": llm_cfg["base_url"],   # TA custom_openai 模式读这个 key
             "max_debate_rounds": llm_cfg["max_debate_rounds"],
             "max_risk_discuss_rounds": llm_cfg["max_risk_discuss_rounds"],
             "online_tools": False,

@@ -147,24 +147,82 @@ def sync_holdings_prices(updates: list[dict]):
 
 
 def update_account_summary(total_cost: float, total_value: float):
-    """更新账户汇总，优先使用已维护的总投入计算收益。"""
+    """价格同步后更新账户汇总：总资产手动维护，可用资金=总资产-持仓市值。"""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT total_investment FROM account_summary WHERE id=1")
                 row = cur.fetchone()
-                investment = float(row["total_investment"]) if row and row.get("total_investment") is not None else float(total_cost)
-                profit = round(total_value - investment, 2)
-                pct = round(profit / investment * 100, 4) if investment else 0
+                if not row:
+                    return
+                total_assets = float(row["total_investment"] or 0)
+                available_cash = round(total_assets - total_value, 2)
+                profit = round(total_value - total_cost, 2)
+                pct = round(profit / total_cost * 100, 4) if total_cost else 0
                 cur.execute("""
-                    INSERT INTO account_summary
-                        (id, total_investment, total_current_value, total_profit_loss, profit_pct, update_time)
-                    VALUES (1, %s, %s, %s, %s, NOW())
-                    ON DUPLICATE KEY UPDATE
-                        total_current_value=%s, total_profit_loss=%s, profit_pct=%s, update_time=NOW()
-                """, (investment, total_value, profit, pct, total_value, profit, pct))
+                    UPDATE account_summary SET
+                        available_cash=%s, total_current_value=%s, total_profit_loss=%s,
+                        profit_pct=%s, update_time=NOW()
+                    WHERE id=1
+                """, (available_cash, total_value, profit, pct))
     except Exception as e:
         logger.error(f"更新 account_summary 失败: {e}")
+
+
+def deposit_cash(amount: float):
+    """入金：增加可用资金和累计入金。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE account_summary SET
+                        available_cash = available_cash + %s,
+                        total_investment = total_investment + %s,
+                        update_time = NOW()
+                    WHERE id=1
+                """, (amount, amount))
+        logger.info(f"入金成功：+{amount}")
+    except Exception as e:
+        logger.error(f"入金失败: {e}")
+        raise
+
+
+def withdraw_cash(amount: float):
+    """出金：减少可用资金和累计入金。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT available_cash FROM account_summary WHERE id=1")
+                row = cur.fetchone()
+                cash = float(row["available_cash"] or 0) if row else 0
+                if amount > cash:
+                    raise ValueError(f"可用资金不足（当前 {cash:.2f}）")
+                cur.execute("""
+                    UPDATE account_summary SET
+                        available_cash = available_cash - %s,
+                        total_investment = total_investment - %s,
+                        update_time = NOW()
+                    WHERE id=1
+                """, (amount, amount))
+        logger.info(f"出金成功：-{amount}")
+    except Exception as e:
+        logger.error(f"出金失败: {e}")
+        raise
+
+
+def adjust_cash_for_trade(amount: float):
+    """交易时调整可用资金：买入传负数，卖出传正数。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE account_summary SET
+                        available_cash = available_cash + %s,
+                        update_time = NOW()
+                    WHERE id=1
+                """, (amount,))
+    except Exception as e:
+        logger.error(f"调整可用资金失败: {e}")
 
 
 def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:

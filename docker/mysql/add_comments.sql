@@ -31,7 +31,8 @@ ALTER TABLE transactions
 ALTER TABLE account_summary COMMENT = '实盘账户汇总表';
 ALTER TABLE account_summary
   MODIFY id INT NOT NULL COMMENT '主键ID，当前固定为1',
-  MODIFY total_investment DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '总投入成本',
+  MODIFY total_investment DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '账户总资产（手动维护）',
+  MODIFY available_cash DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '可用资金（总资产减持仓市值）',
   MODIFY total_current_value DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '当前总市值',
   MODIFY total_profit_loss DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '总盈亏金额',
   MODIFY profit_pct DECIMAL(12,4) NOT NULL DEFAULT 0 COMMENT '总收益率百分比',

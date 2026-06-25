@@ -13,7 +13,10 @@ tushare>=1.4.21
 stockstats>=0.6.5
 
 # LangChain / LangGraph（TradingAgents-CN 核心依赖）
-langgraph>=0.4.8
+langgraph==0.6.7
+langgraph-checkpoint==2.1.1
+langgraph-prebuilt==0.6.4
+langgraph-sdk==0.2.9
 langchain-core>=0.3.0
 langchain-openai>=0.3.23
 langchain-anthropic>=0.3.15

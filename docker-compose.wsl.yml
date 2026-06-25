@@ -59,12 +59,16 @@ services:
       - registry.npmjs.org:104.16.9.34
     container_name: quant-backend-wsl
     restart: unless-stopped
+    dns:
+    - 223.5.5.5
+    - 114.114.114.114
     ports:
     - 8888:8888
     volumes:
     - ./data:/app/data
     - ./backend:/app/backend
     - ./config.yaml:/app/config/config.yaml:ro
+    - /mnt/d/lianghua/TradingAgents-CN:/ta
     environment:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai

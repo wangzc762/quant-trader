@@ -41,6 +41,14 @@
             </div>
           </div>
 
+          <div class="form-group" v-if="!isSim">
+            <label class="form-label" data-tip="实际买入日期，用于补全历史数据。留空则默认今天">购买日期</label>
+            <input class="trade-input" type="date" v-model="buy.purchaseDate" :max="todayStr" />
+            <div v-if="buy.purchaseDate && buy.purchaseDate !== todayStr" class="date-hint">
+              将以 <span class="num amber">{{ buy.purchaseDate }}</span> 作为交易日期录入
+            </div>
+          </div>
+
           <div class="form-group">
             <label class="form-label" data-tip="购买股数，最小单位100股（ETF可1手=100份）">买入数量（股）</label>
             <div class="qty-row">
@@ -170,7 +178,8 @@ const store     = usePortfolioStore()
 const modeStore = useModeStore()
 const isSim     = computed(() => modeStore.mode === 'sim')
 
-const buy = ref({ code:'', price:null, quantity:100, loading:false, result:null, stockInfo:null })
+const todayStr = new Date().toISOString().slice(0,10)
+const buy = ref({ code:'', price:null, quantity:100, loading:false, result:null, stockInfo:null, purchaseDate:'' })
 const sell= ref({ code:'', quantity:100, result:null })
 const buying  = ref(false)
 const selling = ref(false)
@@ -250,6 +259,7 @@ async function executeBuy() {
         quantity: buy.value.quantity,
         price: buy.value.price,
         mode: modeStore.mode,
+        purchase_date: buy.value.purchaseDate || undefined,
       })
     })
     const data = await res.json()
@@ -345,6 +355,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .stock-type-tag { padding:2px 8px;border-radius:4px;font-size:11px;font-family:var(--font-num); }
 
 .price-hint  { margin-top:5px;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
+.date-hint   { margin-top:5px;font-size:12px;color:var(--amber);font-family:var(--font-num); }
 
 .qty-row     { display:flex;gap:8px;align-items:center; }
 .qty-row .trade-input { width:120px;flex-shrink:0; }

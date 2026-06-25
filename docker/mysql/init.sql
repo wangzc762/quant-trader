@@ -37,8 +37,9 @@ CREATE TABLE IF NOT EXISTS transactions (
 
 CREATE TABLE IF NOT EXISTS account_summary (
   id INT PRIMARY KEY COMMENT '主键ID，当前固定为1',
-  total_investment DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '总投入成本',
-  total_current_value DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '当前总市值',
+  total_investment DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '账户总资产（手动维护）',
+  available_cash DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '可用资金（总资产减持仓市值）',
+  total_current_value DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '当前持仓总市值',
   total_profit_loss DECIMAL(18,2) NOT NULL DEFAULT 0 COMMENT '总盈亏金额',
   profit_pct DECIMAL(12,4) NOT NULL DEFAULT 0 COMMENT '总收益率百分比',
   update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间'

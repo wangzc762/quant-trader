@@ -23,9 +23,9 @@ class RiskEngine:
     def check_signal(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
         """返回 (通过, 拒绝原因)。mode='real' 时用 MySQL 实盘持仓校验。"""
 
-        # 1. 持有信号直接丢弃
+        # 1. 持有信号：合法的分析结论，通过风控但不触发交易
         if signal.action == Action.HOLD:
-            return False, "持有信号，不操作"
+            return True, None
 
         # 2. 置信度检查
         if signal.confidence < self.min_confidence:

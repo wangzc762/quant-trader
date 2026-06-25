@@ -56,13 +56,14 @@ def stop():
 
 # ── 核心流程 ──────────────────────────────────────────────────────────────────
 
-def run_pre_market(mode: str = "sim"):
+def run_pre_market(mode: str = "sim", manual: bool = False):
     """
     盘前主流程。
     mode="sim"  → 分析 watchlist 中的标的
     mode="real" → 分析 MySQL holdings 中的实盘标的
+    manual=True → 手动触发，忽略 auto_analyze/auto_screen 开关
     """
-    if not is_trading_day():
+    if not manual and not is_trading_day():
         logger.info("今日非交易日，跳过分析")
         return
 
@@ -85,14 +86,13 @@ def run_pre_market(mode: str = "sim"):
     if mode == "real":
         from backend.mysql_db import get_holdings
         holdings = get_holdings()
-        # zfill(6) 确保 MySQL INT 存储的代码补齐前导零（如 858 → 000858）
         fixed_stocks = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
-        do_screen    = real_cfg.get("auto_screen", False)
-        do_analyze   = real_cfg.get("auto_analyze", False)
+        do_screen    = real_cfg.get("auto_screen", False) if not manual else False
+        do_analyze   = True if manual else real_cfg.get("auto_analyze", False)
     else:
         fixed_stocks = get_watch_codes()
-        do_screen    = sim_cfg.get("auto_screen", True)
-        do_analyze   = sim_cfg.get("auto_analyze", True)
+        do_screen    = sim_cfg.get("auto_screen", True) if not manual else False
+        do_analyze   = True if manual else sim_cfg.get("auto_analyze", True)
 
     if not do_analyze:
         logger.info(f"[{mode}] 未开启自动分析，跳过")
@@ -155,17 +155,19 @@ def run_pre_market(mode: str = "sim"):
             sig_id = storage.save_signal(sig_dict)
             collected_signals.append(sig_dict)
 
-            if mode == "sim" and passed:
-                if signal.action.value == "买入":
+            if mode == "sim" and passed and signal.action != Action.HOLD:
+                if signal.action == Action.BUY:
                     price = signal.target_price or 1.0
                     qty = risk.calc_buy_quantity(code, price)
                     paper.place_order(sig_id, code, signal.action, qty)
-                else:
+                elif signal.action == Action.SELL:
                     qty = _get_available_qty(code)
                     paper.place_order(sig_id, code, signal.action, qty)
 
-            result = (f"{signal.action.value} 置信度{int(signal.confidence*100)}%"
-                      if passed else f"风控拦截: {reason}")
+            if not passed:
+                result = f"风控拦截: {reason}"
+            else:
+                result = f"{signal.action.value} 置信度{int(signal.confidence*100)}%"
             broadcast({"type": "signal", "data": signal.model_dump(mode="json")})
             update_step(code, "done", result, result)
         except Exception as e:
@@ -215,7 +217,7 @@ def run_price_sync():
 
 def trigger_now(mode: str = "sim"):
     import threading
-    t = threading.Thread(target=run_pre_market, args=(mode,), daemon=True)
+    t = threading.Thread(target=run_pre_market, args=(mode, True), daemon=True)
     t.start()
 
 

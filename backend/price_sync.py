@@ -48,7 +48,7 @@ def sync_realtime_prices():
             "current_amount":value,
             "change_pct":   chg,
         })
-        total_cost  += float(h.get("cost_amount") or 0)
+        total_cost += float(h.get("cost_amount") or 0)
         total_value += value
 
     sync_holdings_prices(updates)

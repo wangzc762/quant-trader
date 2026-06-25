@@ -19,6 +19,8 @@ export const api = {
   getMysqlTx:        (limit = 200, module) => http.get('/mysql/transactions', { params: { limit, module } }),
   syncPrices:        ()              => http.post('/mysql/sync-prices'),
   fillHistory:       ()              => http.post('/mysql/fill-history'),
+  depositCash:       (amount)        => http.post('/mysql/deposit', { amount }),
+  withdrawCash:      (amount)        => http.post('/mysql/withdraw', { amount }),
 
   // 选股
   getScreening:      (mode)          => http.get('/screening', { params: mode ? { mode } : {} }),

@@ -100,6 +100,7 @@ class TradeRequest(BaseModel):
     quantity: int
     price:    Optional[float] = None   # 买入时可指定价格，None 则用市价
     mode:     str = "sim"              # sim | real
+    purchase_date: Optional[str] = None  # 实盘买入日期，格式 YYYY-MM-DD，默认今天
 
 
 @router.post("/trade/buy")
@@ -130,7 +131,7 @@ async def trade_buy(body: TradeRequest):
         return {"mode": "sim", "result": result}
     else:
         # 实盘：更新 MySQL holdings + 记录 transactions
-        return await _real_buy(body.code, body.quantity, price)
+        return await _real_buy(body.code, body.quantity, price, body.purchase_date)
 
 
 @router.post("/trade/sell")
@@ -165,9 +166,9 @@ async def trade_sell(body: TradeRequest):
         return await _real_sell(body.code, body.quantity, price or 0)
 
 
-async def _real_buy(code: str, quantity: int, price: float) -> dict:
-    """Update MySQL holdings and transactions for a real buy."""
-    from backend.mysql_db import get_conn, is_available
+async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optional[str] = None) -> dict:
+    """Update MySQL holdings and transactions for a real buy, deduct available cash."""
+    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade
     import datetime
 
     if not is_available():
@@ -175,7 +176,8 @@ async def _real_buy(code: str, quantity: int, price: float) -> dict:
 
     code = _normalize_trade_code(code)
     amount = round(price * quantity, 2)
-    today = datetime.date.today().isoformat()
+    # 使用指定的购买日期，默认今天
+    trade_date = purchase_date or datetime.date.today().isoformat()
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -204,8 +206,10 @@ async def _real_buy(code: str, quantity: int, price: float) -> dict:
                     """INSERT INTO transactions
                     (purchase_date,module,trans_type,stock_code,stock_name,amount,price,quantity)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (today, MANUAL_MODULE, "buy", code, code, amount, price, quantity),
+                    (trade_date, MANUAL_MODULE, "buy", code, code, amount, price, quantity),
                 )
+        # 扣减可用资金
+        adjust_cash_for_trade(-amount)
         logger.info("real buy succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
         return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except Exception as e:
@@ -214,8 +218,8 @@ async def _real_buy(code: str, quantity: int, price: float) -> dict:
 
 
 async def _real_sell(code: str, quantity: int, price: float) -> dict:
-    """Update MySQL holdings and transactions for a real sell."""
-    from backend.mysql_db import get_conn, is_available
+    """Update MySQL holdings and transactions for a real sell, add proceeds to available cash."""
+    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade
     import datetime
 
     if not is_available():
@@ -245,6 +249,8 @@ async def _real_sell(code: str, quantity: int, price: float) -> dict:
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (today, MANUAL_MODULE, "sell", code, code, amount, price, quantity),
                 )
+        # 卖出回款加入可用资金
+        adjust_cash_for_trade(amount)
         logger.info("real sell succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
         return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except HTTPException:
@@ -424,18 +430,53 @@ async def mysql_real_portfolio():
     from backend.mysql_db import get_account_summary, get_holdings
     summary  = get_account_summary() or {}
     holdings = get_holdings()
-    total_cost  = summary.get("total_investment", 0)
-    total_value = summary.get("total_current_value", 0)
-    profit      = summary.get("total_profit_loss", 0)
-    profit_pct  = summary.get("profit_pct", 0)
+    total_assets = float(summary.get("total_investment", 0) or 0)
+    market_val   = float(summary.get("total_current_value", 0) or 0)
+    holding_cost = sum(float(h.get("cost_amount") or 0) for h in holdings)
+    cash         = round(total_assets - market_val, 2)
+    profit       = round(market_val - holding_cost, 2)
+    profit_pct   = round(profit / holding_cost, 4) if holding_cost else 0
     return {
-        "total_cost":    total_cost,
-        "total_value":   total_value,
-        "profit":        profit,
-        "profit_pct":    profit_pct / 100,   # 统一用小数
-        "updated_at":    summary.get("update_time", ""),
-        "holdings":      holdings,
+        "total_investment": total_assets,
+        "available_cash":   cash,
+        "total_value":      market_val,
+        "total_assets":     total_assets,
+        "profit":           profit,
+        "profit_pct":       profit_pct,
+        "updated_at":       summary.get("update_time", ""),
+        "holdings":         holdings,
     }
+
+
+class CashRequest(BaseModel):
+    amount: float
+
+
+@router.post("/mysql/deposit")
+async def deposit_cash(body: CashRequest):
+    """入金：增加可用资金。"""
+    from backend.mysql_db import deposit_cash as do_deposit, is_available
+    if not is_available():
+        raise HTTPException(503, MYSQL_UNAVAILABLE)
+    if body.amount <= 0:
+        raise HTTPException(400, "金额必须大于 0")
+    do_deposit(body.amount)
+    return {"message": f"入金 ¥{body.amount:.2f} 成功"}
+
+
+@router.post("/mysql/withdraw")
+async def withdraw_cash(body: CashRequest):
+    """出金：减少可用资金。"""
+    from backend.mysql_db import withdraw_cash as do_withdraw, is_available
+    if not is_available():
+        raise HTTPException(503, MYSQL_UNAVAILABLE)
+    if body.amount <= 0:
+        raise HTTPException(400, "金额必须大于 0")
+    try:
+        do_withdraw(body.amount)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"message": f"出金 ¥{body.amount:.2f} 成功"}
 
 
 @router.post("/mysql/fill-history")

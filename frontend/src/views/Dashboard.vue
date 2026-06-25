@@ -32,13 +32,14 @@
           :valueClass="pnlCls(sim.total_profit_pct)" :sub="`净值 ${simNav}`" />
       </template>
       <template v-else-if="!isSim && real">
-        <StatCard label="总投入"   :value="fmt(real.total_cost)"   tip="所有持仓的总买入成本金额" />
-        <StatCard label="当前市值" :value="fmt(real.total_value)"  tip="按最新价计算的持仓总市值"
+        <StatCard label="总资产"   :value="fmt(real.total_assets)"  tip="手动维护的账户总资产"
+          :sub="`持仓 + 可用`" />
+        <StatCard label="当前市值" :value="fmt(real.total_value)"   tip="按最新价计算的持仓总市值"
           :sub="`更新: ${real.updated_at?.slice(0,16)||'-'}`" />
-        <StatCard label="累计盈亏" :value="fmtPnl(real.profit)"   tip="当前市值 - 总投入成本"
+        <StatCard label="可用资金" :value="fmt(real.available_cash)" tip="未投入的可用现金余额"
+          :sub="`仓位 ${realPosRatio}%`" clickable @click="showCashModal=true" />
+        <StatCard label="累计盈亏" :value="fmtPnl(real.profit)"    tip="持仓市值 - 持仓成本"
           :valueClass="pnlCls(real.profit)" :sub="fmtPct(real.profit_pct)" :subClass="pnlCls(real.profit_pct)" />
-        <StatCard label="收益率"   :value="fmtPct(real.profit_pct)" tip="累计盈亏 / 总投入成本"
-          :valueClass="pnlCls(real.profit_pct)" :sub="`${real.holdings?.length||0} 只持仓`" />
       </template>
       <template v-else>
         <div v-for="i in 4" :key="i" class="card" style="padding:20px;height:90px"></div>
@@ -85,6 +86,31 @@
       </table>
       <div v-else class="empty-state" style="padding:24px"><div class="empty-icon">◫</div>暂无实盘持仓</div>
     </div>
+
+    <!-- 入金/出金弹窗 -->
+    <div v-if="showCashModal" class="modal-overlay" @click.self="showCashModal=false">
+      <div class="modal-box">
+        <div class="modal-header">资金管理</div>
+        <div class="modal-body">
+          <div class="cash-tabs">
+            <button :class="['cash-tab', cashAction==='deposit'&&'active']" @click="cashAction='deposit'">入金</button>
+            <button :class="['cash-tab', cashAction==='withdraw'&&'active']" @click="cashAction='withdraw'">出金</button>
+          </div>
+          <div style="margin:16px 0">
+            <label class="field-label">{{ cashAction === 'deposit' ? '入金金额' : '出金金额' }}</label>
+            <input v-model.number="cashAmount" type="number" step="100" min="0" class="field-input"
+              :placeholder="cashAction === 'deposit' ? '输入入金金额' : `最多 ${fmt(real?.available_cash||0)}`" />
+          </div>
+          <div v-if="cashMsg" class="cash-msg" :class="cashMsgOk?'ok':'err'">{{ cashMsg }}</div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" @click="showCashModal=false">取消</button>
+          <button class="btn btn-primary" @click="submitCash" :disabled="cashLoading || !cashAmount">
+            {{ cashLoading ? '处理中...' : '确认' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -110,6 +136,13 @@ const analyzing = ref(false)
 const screening = ref(false)
 const syncing   = ref(false)
 const statusMsg = ref('')
+// 资金管理
+const showCashModal = ref(false)
+const cashAction    = ref('deposit')
+const cashAmount    = ref(null)
+const cashLoading   = ref(false)
+const cashMsg       = ref('')
+const cashMsgOk     = ref(true)
 const today = new Date().toLocaleDateString('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'})
 const simNav = computed(() => store.nav.length ? store.nav[store.nav.length-1].nav.toFixed(4) : '1.0000')
 
@@ -150,6 +183,30 @@ async function syncPrices() {
   } finally { setTimeout(()=>{syncing.value=false;statusMsg.value=''},6000) }
 }
 
+const realPosRatio = computed(() => {
+  if (!real.value) return '0.0'
+  const assets = real.value.total_assets || 0
+  const market = real.value.total_value || 0
+  return assets > 0 ? ((market / assets) * 100).toFixed(1) : '0.0'
+})
+
+async function submitCash() {
+  if (!cashAmount.value || cashAmount.value <= 0) return
+  cashLoading.value = true; cashMsg.value = ''
+  try {
+    const fn = cashAction.value === 'deposit' ? api.depositCash : api.withdrawCash
+    await fn(cashAmount.value)
+    cashMsgOk.value = true
+    cashMsg.value = `${cashAction.value === 'deposit' ? '入金' : '出金'} ¥${cashAmount.value.toLocaleString()} 成功`
+    cashAmount.value = null
+    // 刷新数据
+    real.value = (await api.getRealPortfolio()).data
+  } catch (e) {
+    cashMsgOk.value = false
+    cashMsg.value = e.response?.data?.detail || '操作失败'
+  } finally { cashLoading.value = false }
+}
+
 const fmt    = v => v!=null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
 const fmtPnl = v => v!=null ? `${+v>=0?'+':''}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
 const fmtPct = v => v!=null ? `${(+v*100).toFixed(2)}%` : '-'
@@ -160,4 +217,25 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 <style scoped>
 .status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;margin-bottom:16px;font-size:13px;font-family:var(--font-num);color:var(--amber); }
 .status-dot { width:6px;height:6px;border-radius:50%;background:var(--amber);animation:blink 1s infinite;flex-shrink:0; }
+
+/* 弹窗 */
+.modal-overlay { position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:9999; }
+.modal-box { background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:380px;box-shadow:0 8px 40px rgba(0,0,0,0.5); }
+.modal-header { padding:16px 20px;border-bottom:1px solid var(--border);font-family:var(--font-num);font-size:12px;letter-spacing:2px;color:var(--text-dim);text-transform:uppercase; }
+.modal-body { padding:16px 20px; }
+.modal-footer { padding:12px 20px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px; }
+
+.cash-tabs { display:flex;gap:4px; }
+.cash-tab { flex:1;padding:8px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text-dim);font-size:13px;cursor:pointer;font-family:var(--font-ui);transition:all .2s; }
+.cash-tab:hover { border-color:var(--amber);color:var(--text); }
+.cash-tab.active { background:rgba(240,165,0,0.1);border-color:var(--amber);color:var(--amber);font-weight:600; }
+
+.field-label { display:block;font-size:11px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px;margin-bottom:6px; }
+.field-input { width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }
+.field-input:focus { border-color:var(--amber); }
+.field-input::placeholder { color:var(--text-dim);font-size:13px; }
+
+.cash-msg { padding:8px 12px;border-radius:6px;font-size:12px;font-family:var(--font-num); }
+.cash-msg.ok  { background:rgba(0,229,160,0.1);color:var(--green); }
+.cash-msg.err { background:rgba(255,61,110,0.1);color:var(--red); }
 </style>
