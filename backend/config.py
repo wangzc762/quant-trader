@@ -8,7 +8,11 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
-_CONFIG_PATH = Path(__file__).parent.parent / "config" / "config.yaml"
+_PROJECT_ROOT = Path(__file__).parent.parent
+_CONFIG_CANDIDATES = (
+    _PROJECT_ROOT / "config" / "config.yaml",
+    _PROJECT_ROOT / "config.yaml",
+)
 _cached: dict | None = None
 logger = logging.getLogger(__name__)
 
@@ -22,7 +26,8 @@ def get_config() -> dict:
 
 
 def _load() -> dict:
-    with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
+    config_path = _resolve_config_path()
+    with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     # 从 MongoDB 读用户已保存的配置，覆盖 YAML 默认值
     try:
@@ -35,6 +40,14 @@ def _load() -> dict:
     except Exception as e:
         logger.warning(f"从 MongoDB 加载用户配置失败，使用 YAML 默认值: {e}")
     return cfg
+
+
+def _resolve_config_path() -> Path:
+    for path in _CONFIG_CANDIDATES:
+        if path.exists():
+            return path
+    expected = " or ".join(str(path) for path in _CONFIG_CANDIDATES)
+    raise FileNotFoundError(f"配置文件不存在，请创建 {expected}")
 
 
 def _deep_update(base: dict, override: dict):
@@ -155,3 +168,4 @@ def get_ta_path() -> Path:
     if p not in sys.path:
         sys.path.insert(0, str(p))
     return p
+

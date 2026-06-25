@@ -147,19 +147,22 @@ def sync_holdings_prices(updates: list[dict]):
 
 
 def update_account_summary(total_cost: float, total_value: float):
-    """更新账户汇总。"""
-    profit = total_value - total_cost
-    pct    = round(profit / total_cost * 100, 4) if total_cost else 0
+    """更新账户汇总，优先使用已维护的总投入计算收益。"""
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT total_investment FROM account_summary WHERE id=1")
+                row = cur.fetchone()
+                investment = float(row["total_investment"]) if row and row.get("total_investment") is not None else float(total_cost)
+                profit = round(total_value - investment, 2)
+                pct = round(profit / investment * 100, 4) if investment else 0
                 cur.execute("""
                     INSERT INTO account_summary
                         (id, total_investment, total_current_value, total_profit_loss, profit_pct, update_time)
                     VALUES (1, %s, %s, %s, %s, NOW())
                     ON DUPLICATE KEY UPDATE
                         total_current_value=%s, total_profit_loss=%s, profit_pct=%s, update_time=NOW()
-                """, (total_cost, total_value, profit, pct, total_value, profit, pct))
+                """, (investment, total_value, profit, pct, total_value, profit, pct))
     except Exception as e:
         logger.error(f"更新 account_summary 失败: {e}")
 

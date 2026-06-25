@@ -7,7 +7,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from backend.config import get_config
-from backend.data.feed import is_trading_day
+from backend.feed import is_trading_day
 
 logger = logging.getLogger(__name__)
 _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")

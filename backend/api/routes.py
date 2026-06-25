@@ -13,6 +13,9 @@ from backend.scheduler import trigger_now
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+MANUAL_MODULE = "\u624b\u52a8"
+MYSQL_UNAVAILABLE = "MySQL \u4e0d\u53ef\u7528"
+
 
 # ── Portfolio ─────────────────────────────────────────────────────────────────
 
@@ -81,7 +84,7 @@ async def get_progress():
 @router.get("/price/{code}")
 async def get_price(code: str):
     """查询单只股票实时价格（新浪→腾讯→BaoStock 降级）。"""
-    from backend.data.feed import get_batch_prices
+    from backend.feed import get_batch_prices
     pure = code.split(".")[0]
     prices = get_batch_prices([pure])
     price = prices.get(pure)
@@ -106,7 +109,7 @@ async def trade_buy(body: TradeRequest):
         raise HTTPException(400, "数量必须大于 0")
     price = body.price
     if price is None:
-        from backend.data.feed import get_batch_prices
+        from backend.feed import get_batch_prices
         pure = body.code.split(".")[0]
         prices = get_batch_prices([pure])
         price = prices.get(pure)
@@ -155,7 +158,7 @@ async def trade_sell(body: TradeRequest):
     else:
         price = body.price
         if not price:
-            from backend.data.feed import get_batch_prices
+            from backend.feed import get_batch_prices
             pure = body.code.split(".")[0]
             prices = get_batch_prices([pure])
             price = prices.get(pure)
@@ -163,70 +166,101 @@ async def trade_sell(body: TradeRequest):
 
 
 async def _real_buy(code: str, quantity: int, price: float) -> dict:
-    """实盘买入：更新 MySQL holdings 和 transactions。"""
-    from backend.mysql_db import get_conn
+    """Update MySQL holdings and transactions for a real buy."""
+    from backend.mysql_db import get_conn, is_available
     import datetime
+
+    if not is_available():
+        raise HTTPException(503, MYSQL_UNAVAILABLE)
+
+    code = _normalize_trade_code(code)
     amount = round(price * quantity, 2)
-    today  = datetime.date.today().isoformat()
+    today = datetime.date.today().isoformat()
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                # 查是否已有持仓
                 cur.execute("SELECT * FROM holdings WHERE stock_code=%s LIMIT 1", (code,))
                 row = cur.fetchone()
                 if row:
-                    # 更新均价和数量
-                    old_qty  = row["count"] or 0
+                    old_qty = row["count"] or 0
                     old_cost = float(row["avg_cost"] or 0)
-                    new_qty  = old_qty + quantity
+                    new_qty = old_qty + quantity
                     new_cost = round((old_cost * old_qty + price * quantity) / new_qty, 4)
-                    cur.execute("""UPDATE holdings SET count=%s, avg_cost=%s,
-                        cost_amount=ROUND(%s*%s,2), last_update=NOW()
+                    cur.execute(
+                        """UPDATE holdings SET count=%s, avg_cost=%s,
+                        cost_amount=ROUND(%s*%s,2), current_price=%s,
+                        current_amount=ROUND(%s*%s,2), last_update=NOW()
                         WHERE stock_code=%s""",
-                        (new_qty, new_cost, new_cost, new_qty, code))
+                        (new_qty, new_cost, new_cost, new_qty, price, price, new_qty, code),
+                    )
                 else:
-                    cur.execute("""INSERT INTO holdings
+                    cur.execute(
+                        """INSERT INTO holdings
                         (module,stock_code,stock_name,count,avg_cost,cost_amount,current_price,current_amount)
-                        VALUES('手动','%s','%s',%s,%s,%s,%s,%s)""" % (
-                        code, code, quantity, price, amount, price, amount))
-                # 记录交易
-                cur.execute("""INSERT INTO transactions
+                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (MANUAL_MODULE, code, code, quantity, price, amount, price, amount),
+                    )
+                cur.execute(
+                    """INSERT INTO transactions
                     (purchase_date,module,trans_type,stock_code,stock_name,amount,price,quantity)
-                    VALUES(%s,'手动','buy',%s,%s,%s,%s,%s)""",
-                    (today, code, code, amount, price, quantity))
-        return {"mode":"real","status":"filled","code":code,"quantity":quantity,"price":price,"amount":amount}
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (today, MANUAL_MODULE, "buy", code, code, amount, price, quantity),
+                )
+        logger.info("real buy succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
+        return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except Exception as e:
+        logger.exception("real buy failed: code=%s quantity=%s price=%s", code, quantity, price)
         raise HTTPException(500, str(e))
 
 
 async def _real_sell(code: str, quantity: int, price: float) -> dict:
-    """实盘卖出：减少 MySQL holdings 数量。"""
-    from backend.mysql_db import get_conn
+    """Update MySQL holdings and transactions for a real sell."""
+    from backend.mysql_db import get_conn, is_available
     import datetime
+
+    if not is_available():
+        raise HTTPException(503, MYSQL_UNAVAILABLE)
+
+    code = _normalize_trade_code(code)
     amount = round(price * quantity, 2)
-    today  = datetime.date.today().isoformat()
+    today = datetime.date.today().isoformat()
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT count FROM holdings WHERE stock_code=%s LIMIT 1", (code,))
                 row = cur.fetchone()
                 if not row or (row["count"] or 0) < quantity:
-                    raise HTTPException(400, f"持仓不足（当前 {row['count'] if row else 0} 股）")
+                    raise HTTPException(400, f"insufficient holdings: current {row['count'] if row else 0}")
                 new_qty = (row["count"] or 0) - quantity
                 if new_qty == 0:
                     cur.execute("DELETE FROM holdings WHERE stock_code=%s", (code,))
                 else:
-                    cur.execute("UPDATE holdings SET count=%s, cost_amount=ROUND(avg_cost*%s,2), last_update=NOW() WHERE stock_code=%s",
-                        (new_qty, new_qty, code))
-                cur.execute("""INSERT INTO transactions
+                    cur.execute(
+                        "UPDATE holdings SET count=%s, cost_amount=ROUND(avg_cost*%s,2), current_amount=ROUND(current_price*%s,2), last_update=NOW() WHERE stock_code=%s",
+                        (new_qty, new_qty, new_qty, code),
+                    )
+                cur.execute(
+                    """INSERT INTO transactions
                     (purchase_date,module,trans_type,stock_code,stock_name,amount,price,quantity)
-                    VALUES(%s,'手动','sell',%s,%s,%s,%s,%s)""",
-                    (today, code, code, amount, price, quantity))
-        return {"mode":"real","status":"filled","code":code,"quantity":quantity,"price":price,"amount":amount}
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (today, MANUAL_MODULE, "sell", code, code, amount, price, quantity),
+                )
+        logger.info("real sell succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
+        return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("real sell failed: code=%s quantity=%s price=%s", code, quantity, price)
         raise HTTPException(500, str(e))
+
+
+def _normalize_trade_code(code: str) -> str:
+    """Normalize A-share codes while preserving suffixes such as .HK."""
+    code = str(code).strip().upper()
+    if "." in code:
+        pure, suffix = code.split(".", 1)
+        return f"{pure.zfill(6) if pure.isdigit() else pure}.{suffix}"
+    return code.zfill(6) if code.isdigit() else code
 
 
 @router.get("/screening")
@@ -550,7 +584,7 @@ async def _fetch_holdings_prices_sina() -> list:
     def _do_fetch():
         try:
             from backend.mysql_db import get_holdings
-            from backend.data.feed import _make_sina_code
+            from backend.feed import _make_sina_code
             holdings = get_holdings()
             if not holdings:
                 return []
@@ -648,7 +682,7 @@ def _detect_type(code: str) -> str:
 async def _lookup_name(code: str, itype: str) -> str:
     """用新浪财经查询股票名称，失败返回空字符串。"""
     try:
-        from backend.data.feed import get_stock_name
+        from backend.feed import get_stock_name
         pure = code.split(".")[0]
         name = get_stock_name(pure)
         return name if name != pure else ""
@@ -684,7 +718,7 @@ async def get_api_keys():
     result = {}
     db = get_db()
     db_keys = {}
-    if db:
+    if db is not None:
         doc = db["api_keys"].find_one({}, {"_id": 0})
         db_keys = doc or {}
 

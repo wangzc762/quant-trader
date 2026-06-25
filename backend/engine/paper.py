@@ -5,7 +5,7 @@ from typing import Optional
 
 from backend import storage
 from backend.config import get_config
-from backend.data.feed import get_price_limits, get_realtime_price
+from backend.feed import get_price_limits, get_realtime_price
 from backend.models import Action, OrderStatus
 
 logger = logging.getLogger(__name__)

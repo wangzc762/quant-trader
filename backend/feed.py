@@ -59,12 +59,106 @@ def get_stock_name(stock_code: str) -> str:
 
 
 def get_batch_prices(stock_codes: list[str]) -> dict[str, float]:
-    """批量获取最新价，AkShare 失败自动降级到 BaoStock。"""
+    """Get latest prices with Tencent/Sina first, then AkShare and BaoStock."""
+    result = _try_tencent_batch(stock_codes)
+    if result:
+        return result
+    result = _try_sina_batch(stock_codes)
+    if result:
+        return result
     result = _try_akshare_batch(stock_codes)
     if result:
         return result
-    # 降级：BaoStock 取最近收盘价
     return _try_baostock_batch(stock_codes)
+
+
+def _try_tencent_batch(stock_codes: list[str]) -> dict[str, float]:
+    """????? HTTP ?????????? IPv4 IP ????? DNS ? IPv6 ???"""
+    import re
+    import requests
+
+    codes = [_make_sina_code(c) for c in stock_codes]
+    if not codes:
+        return {}
+    # qt.gtimg.cn ??? IPv4??? Host header ???
+    endpoints = [
+        "http://119.147.12.144/q=",
+        "http://119.147.12.145/q=",
+    ]
+    headers = {"Host": "qt.gtimg.cn", "User-Agent": "Mozilla/5.0"}
+    for base_url in endpoints:
+        try:
+            result = {}
+            for i in range(0, len(codes), 100):
+                batch = codes[i : i + 100]
+                r = requests.get(base_url + ",".join(batch), headers=headers, timeout=8)
+                r.raise_for_status()
+                for segment in r.text.split(";"):
+                    if "~" not in segment or '="' not in segment:
+                        continue
+                    inner = segment.split('="', 1)[1].rstrip('"')
+                    parts = inner.split("~")
+                    if len(parts) < 4:
+                        continue
+                    code = parts[2]
+                    try:
+                        price = float(parts[3])
+                    except Exception:
+                        continue
+                    if price > 0:
+                        result[code] = price
+            if result:
+                logger.info(f"Tencent price fetch succeeded: {len(result)} symbols")
+                return result
+        except Exception as e:
+            logger.warning(f"Tencent price fetch failed {base_url}: {e}")
+    return {}
+
+
+
+def _try_sina_batch(stock_codes: list[str]) -> dict[str, float]:
+    """????? HTTP ?????????? IPv4 IP ????? DNS ? IPv6 ???"""
+    import re
+    import requests
+
+    codes = [_make_sina_code(c) for c in stock_codes]
+    if not codes:
+        return {}
+    endpoints = [
+        "http://125.94.246.104/list=",
+        "http://119.3.232.150/list=",
+    ]
+    headers = {
+        "Host": "hq.sinajs.cn",
+        "Referer": "https://finance.sina.com.cn/",
+        "User-Agent": "Mozilla/5.0",
+    }
+    for base_url in endpoints:
+        try:
+            result = {}
+            for i in range(0, len(codes), 100):
+                batch = codes[i : i + 100]
+                r = requests.get(base_url + ",".join(batch), headers=headers, timeout=8)
+                r.raise_for_status()
+                for line in r.text.splitlines():
+                    m = re.match(r'var hq_str_\w+(\d{6})="([^"]*)"', line)
+                    if not m:
+                        continue
+                    code = m.group(1)
+                    fields = m.group(2).split(",")
+                    if len(fields) >= 4:
+                        try:
+                            price = float(fields[3])
+                        except Exception:
+                            continue
+                        if price > 0:
+                            result[code] = price
+            if result:
+                logger.info(f"Tencent price fetch succeeded: {len(result)} symbols")
+                return result
+        except Exception as e:
+            logger.warning(f"Sina price fetch failed {base_url}: {e}")
+    return {}
 
 
 def _try_akshare_batch(stock_codes: list[str]) -> dict[str, float]:
@@ -133,3 +227,10 @@ def is_trading_time() -> bool:
         return False
     t = now.hour * 100 + now.minute
     return (930 <= t <= 1130) or (1300 <= t <= 1500)
+
+
+def _make_sina_code(stock_code: str) -> str:
+    """Convert a 6-digit A-share code to Sina quote code."""
+    code = stock_code.split(".")[0].zfill(6)
+    prefix = "sh" if code[:1] in ("5", "6", "9") else "sz"
+    return f"{prefix}{code}"

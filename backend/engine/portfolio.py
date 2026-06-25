@@ -3,7 +3,7 @@ import logging
 from datetime import date
 
 from backend import storage
-from backend.data.feed import get_batch_prices
+from backend.feed import get_batch_prices
 from backend.models import Portfolio, Position, NavRecord
 
 logger = logging.getLogger(__name__)

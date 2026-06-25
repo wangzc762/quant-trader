@@ -2,6 +2,8 @@
 import json
 import logging
 import smtplib
+import socket
+import ssl
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -271,10 +273,55 @@ def _smtp_send(sender: str, password: str, receiver: str,
     from email.header import Header
     from email.utils import formataddr
     msg["Subject"] = subject
-    msg["From"]    = formataddr((str(Header("AI量化助手", "utf-8")), sender))
-    msg["To"]      = receiver
+    msg["From"] = formataddr((str(Header("AI????", "utf-8")), sender))
+    msg["To"] = receiver
     msg.attach(MIMEText(html, "html", "utf-8"))
 
-    with smtplib.SMTP_SSL(host, port) as s:
-        s.login(sender, password)
-        s.sendmail(sender, receiver, msg.as_string())
+    try:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as s:
+            s.login(sender, password)
+            s.sendmail(sender, receiver, msg.as_string())
+            return
+    except OSError as e:
+        logger.warning("SMTP direct connect failed: host=%s port=%s error=%s", host, port, e)
+        _smtp_send_ipv4_fallback(sender, password, receiver, msg, host, port)
+
+
+class _SMTPSSLWithSNI(smtplib.SMTP_SSL):
+    def __init__(self, connect_host: str, server_hostname: str, port: int, timeout: int = 20):
+        self._server_hostname = server_hostname
+        context = ssl.create_default_context()
+        super().__init__(connect_host, port, timeout=timeout, context=context)
+
+    def _get_socket(self, host, port, timeout):
+        if self.debuglevel > 0:
+            self._print_debug("connect:", (host, port))
+        sock = socket.create_connection((host, port), timeout, self.source_address)
+        return self.context.wrap_socket(sock, server_hostname=self._server_hostname)
+
+
+def _smtp_send_ipv4_fallback(sender: str, password: str, receiver: str,
+                            msg: MIMEMultipart, host: str, port: int):
+    ip_candidates = _smtp_ipv4_candidates(host)
+    last_error = None
+    for ip in ip_candidates:
+        try:
+            logger.info("Trying SMTP IPv4 fallback: %s -> %s:%s", host, ip, port)
+            with _SMTPSSLWithSNI(ip, host, port, timeout=20) as s:
+                s.login(sender, password)
+                s.sendmail(sender, receiver, msg.as_string())
+                return
+        except Exception as e:
+            last_error = e
+            logger.warning("SMTP IPv4 fallback failed: host=%s ip=%s error=%s", host, ip, e)
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"No SMTP IPv4 fallback configured for {host}")
+
+
+def _smtp_ipv4_candidates(host: str) -> list[str]:
+    host = (host or "").lower().strip()
+    defaults = {
+        "smtp.qq.com": ["183.47.101.192", "183.47.120.204"],
+    }
+    return defaults.get(host, [])

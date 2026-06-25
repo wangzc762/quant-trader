@@ -1,0 +1,109 @@
+version: '3.8'
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: quant-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: home
+      TZ: Asia/Shanghai
+    ports:
+    - 3306:3306
+    volumes:
+    - quant-mysql-data:/var/lib/mysql
+    - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    command:
+    - --character-set-server=utf8mb4
+    - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - mysqladmin ping -uroot -proot --silent
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+    - quant-local
+  mongodb:
+    image: mongo:7
+    container_name: quant-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: example
+      TZ: Asia/Shanghai
+    ports:
+    - 27017:27017
+    volumes:
+    - quant-mongo-data:/data/db
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - 'mongosh --quiet -u root -p example --authenticationDatabase admin --eval
+        ''db.adminCommand({ ping: 1 }).ok'' | grep 1'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+    - quant-local
+  quant-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.wsl
+      extra_hosts: &id001
+      - deb.debian.org:151.101.2.132
+      - mirrors.aliyun.com:60.163.128.22
+      - registry.npmjs.org:104.16.9.34
+    container_name: quant-backend-wsl
+    restart: unless-stopped
+    ports:
+    - 8888:8888
+    volumes:
+    - ./data:/app/data
+    - ./backend:/app/backend
+    - ./config.yaml:/app/config/config.yaml:ro
+    environment:
+      PYTHONPATH: /app:/ta
+      TZ: Asia/Shanghai
+      LOG_LEVEL: INFO
+      TRADING_AGENTS_PATH: /ta
+      MONGODB_HOST: mongodb
+      MONGODB_PORT: 27017
+      MONGODB_USERNAME: root
+      MONGODB_PASSWORD: example
+      MONGODB_DATABASE: quant_trader
+      MONGODB_AUTH_SOURCE: admin
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      MYSQL_DATABASE: home
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+    - quant-local
+  quant-frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+      extra_hosts: *id001
+    container_name: quant-frontend-wsl
+    restart: unless-stopped
+    ports:
+    - 8090:80
+    depends_on:
+    - quant-backend
+    networks:
+    - quant-local
+networks:
+  quant-local:
+    driver: bridge
+volumes:
+  quant-mysql-data: null
+  quant-mongo-data: null

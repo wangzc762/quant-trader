@@ -156,7 +156,7 @@ def fill_missing_history():
 def _get_prices_with_fallback(codes: list[str]) -> dict:
     """优先用 AkShare，失败则用 BaoStock 取最近一日收盘价。"""
     try:
-        from backend.data.feed import get_batch_prices
+        from backend.feed import get_batch_prices
         prices = get_batch_prices(codes)
         if prices:
             return prices

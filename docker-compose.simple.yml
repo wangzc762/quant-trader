@@ -1,0 +1,41 @@
+version: '3.8'
+services:
+  quant-backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.wsl
+      extra_hosts: &id001
+      - deb.debian.org:151.101.2.132
+      - mirrors.aliyun.com:60.163.128.22
+      - registry.npmjs.org:104.16.9.34
+    container_name: quant-backend-simple
+    restart: unless-stopped
+    ports:
+    - 8888:8888
+    volumes:
+    - ./data:/app/data
+    - ./backend:/app/backend
+    - ./config.yaml:/app/config/config.yaml:ro
+    environment:
+      PYTHONPATH: /app:/ta
+      TZ: Asia/Shanghai
+      LOG_LEVEL: INFO
+      TRADING_AGENTS_PATH: /ta
+    networks:
+    - quant-net-simple
+  quant-frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+      extra_hosts: *id001
+    container_name: quant-frontend-simple
+    restart: unless-stopped
+    ports:
+    - 8090:80
+    depends_on:
+    - quant-backend
+    networks:
+    - quant-net-simple
+networks:
+  quant-net-simple:
+    driver: bridge

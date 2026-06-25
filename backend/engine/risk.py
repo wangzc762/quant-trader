@@ -4,7 +4,7 @@ from typing import Optional
 
 from backend import storage
 from backend.config import get_config
-from backend.data.feed import get_batch_prices
+from backend.feed import get_batch_prices
 from backend.models import Action, Signal
 
 logger = logging.getLogger(__name__)
