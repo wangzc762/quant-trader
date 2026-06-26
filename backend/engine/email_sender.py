@@ -4,6 +4,7 @@ import logging
 import smtplib
 import socket
 import ssl
+import re
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -121,15 +122,53 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
         model=model, base_url=base_url, api_key=api_key,
         temperature=0.7, max_tokens=4000,
     )
-    content = llm.invoke(prompt).content
-    # 清理 markdown 代码块包裹
-    content = content.strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[-1]
-        if content.endswith("```"):
-            content = content[:-3]
+    content = _sanitize_llm_html(llm.invoke(prompt).content)
 
     return _wrap(content, mode_label, today)
+
+
+def _sanitize_llm_html(content: str) -> str:
+    """Extract final HTML and reject leaked reasoning or markdown wrappers."""
+    html = (content or "").strip()
+    if not html:
+        raise ValueError("LLM returned empty email body")
+
+    fence_matches = re.findall(r"```(?:html)?\s*([\s\S]*?)```", html, flags=re.IGNORECASE)
+    if fence_matches:
+        html = fence_matches[-1].strip()
+    else:
+        lower_full = html.lower()
+        start = -1
+        for marker in ("<!doctype", "<html", "<body"):
+            pos = lower_full.rfind(marker)
+            if pos >= 0:
+                start = pos
+                break
+        if start < 0:
+            start = max(lower_full.rfind("<div"), lower_full.rfind("<table"))
+        if start > 0:
+            html = html[start:].strip()
+
+    body_match = re.search(r"<body[^>]*>([\s\S]*?)</body>", html, flags=re.IGNORECASE)
+    if body_match:
+        html = body_match.group(1).strip()
+
+    leak_markers = (
+        "the user wants",
+        "let me ",
+        "i need to ",
+        "i should ",
+        "now let me",
+        "looking at the data",
+        "requirements:",
+        "```",
+    )
+    lower = html.lower()
+    if any(marker in lower for marker in leak_markers):
+        raise ValueError("LLM email body contains reasoning or markdown residue")
+    if "<" not in html or ">" not in html:
+        raise ValueError("LLM email body is not HTML")
+    return html
 
 
 def _base_url(provider: str) -> str:
@@ -273,7 +312,7 @@ def _smtp_send(sender: str, password: str, receiver: str,
     from email.header import Header
     from email.utils import formataddr
     msg["Subject"] = subject
-    msg["From"] = formataddr((str(Header("AI????", "utf-8")), sender))
+    msg["From"] = formataddr((str(Header("AI量化系统", "utf-8")), sender))
     msg["To"] = receiver
     msg.attach(MIMEText(html, "html", "utf-8"))
 

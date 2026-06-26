@@ -71,7 +71,7 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
     from backend.engine.analyst import analyze_stock
     from backend.engine.paper import PaperEngine
     from backend.engine.risk import RiskEngine
-    from backend.engine.screener import run_screening
+    from backend.engine.screener import run_screening, get_latest_screening
     from backend.engine.progress import start_task, update_step, update_total, finish_task
     from backend.ws import broadcast
     from backend.config import get_watch_codes
@@ -106,15 +106,19 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
 
     # ── 选股（作为任务的第一步，不单独 finish）────────────────────
     screened = []
+    candidate_map: dict[str, dict] = {}
     if do_screen:
         update_step("全市场选股", "running", "拉取全市场实时行情...")
         try:
             screened = run_screening(mode=mode)
+            candidate_map = _build_candidate_map(get_latest_screening(mode))
             update_step("全市场选股", "done",
                         f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只")
         except Exception as e:
             update_step("全市场选股", "error", str(e)[:80])
             logger.error(f"选股失败: {e}")
+    else:
+        candidate_map = _build_candidate_map(get_latest_screening(mode))
 
     # ── 更新真实总步骤数 ──────────────────────────────────────────
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))
@@ -134,11 +138,12 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
         for sig in stop_signals:
             sig_dict = sig.model_dump()
             sig_dict["mode"] = mode
+            _enrich_signal_decision(sig_dict, None, mode)
             sig_id = storage.save_signal(sig_dict)
             qty = _get_available_qty(sig.stock_code)
             if qty > 0:
                 paper.place_order(sig_id, sig.stock_code, sig.action, qty)
-            broadcast({"type": "signal", "data": sig.model_dump(mode="json")})
+            broadcast({"type": "signal", "data": sig_dict})
             collected_signals.append(sig_dict)
 
     # ── 逐只分析 ─────────────────────────────────────────────────
@@ -152,6 +157,8 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
 
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
+            candidate = candidate_map.get(_norm_code(code))
+            _enrich_signal_decision(sig_dict, candidate, mode)
             sig_id = storage.save_signal(sig_dict)
             collected_signals.append(sig_dict)
 
@@ -168,7 +175,7 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
                 result = f"风控拦截: {reason}"
             else:
                 result = f"{signal.action.value} 置信度{int(signal.confidence*100)}%"
-            broadcast({"type": "signal", "data": signal.model_dump(mode="json")})
+            broadcast({"type": "signal", "data": sig_dict})
             update_step(code, "done", result, result)
         except Exception as e:
             logger.error(f"处理 {code} 异常: {e}", exc_info=True)
@@ -226,4 +233,99 @@ def _get_available_qty(stock_code: str) -> int:
     for p in storage.list_positions():
         if p["stock_code"] == stock_code:
             return p["available"]
+    return 0
+
+
+def _build_candidate_map(candidates: list[dict]) -> dict[str, dict]:
+    return {_norm_code(c.get("code")): c for c in candidates if c.get("code")}
+
+
+def _norm_code(code) -> str:
+    return str(code or "").split(".")[0].zfill(6)
+
+
+def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str):
+    """Attach screening context and a final executable suggestion to a saved signal."""
+    action = _action_value(sig.get("action"))
+    passed = bool(sig.get("passed_risk"))
+
+    if candidate:
+        sig.update({
+            "candidate_name": candidate.get("name"),
+            "candidate_type": candidate.get("instrument_type"),
+            "candidate_score": candidate.get("score"),
+            "candidate_price": candidate.get("price"),
+            "candidate_reason": candidate.get("recommend_reason"),
+            "candidate_detail": candidate.get("detail"),
+            "candidate_amount": candidate.get("recommend_amount"),
+            "candidate_quantity": candidate.get("recommend_quantity"),
+            "candidate_weight_pct": candidate.get("recommend_weight_pct"),
+            "available_cash": candidate.get("available_cash"),
+        })
+
+    if not passed:
+        sig.update({
+            "decision_stage": "blocked",
+            "decision_status": "风控拦截",
+            "decision_reason": sig.get("reject_reason") or "未通过风控规则，暂不执行。",
+        })
+        return
+
+    if action == "买入":
+        qty = int((candidate or {}).get("recommend_quantity") or 0)
+        amount = float((candidate or {}).get("recommend_amount") or 0)
+        if candidate and qty > 0 and amount > 0:
+            sig.update({
+                "final_amount": amount,
+                "final_quantity": qty,
+                "decision_stage": "executable",
+                "decision_status": "AI确认，资金风控通过",
+                "decision_reason": "该标的先通过选股池，再获得 AI 买入信号，最终按候选资金计划给出可执行买入数量。",
+            })
+        elif candidate:
+            sig.update({
+                "decision_stage": "blocked",
+                "decision_status": "资金不足或低于一手",
+                "decision_reason": candidate.get("recommend_reason") or "候选标的通过分析，但当前可用资金无法形成有效买入手数。",
+            })
+        else:
+            sig.update({
+                "decision_stage": "confirmed",
+                "decision_status": "AI确认，缺少选股资金建议",
+                "decision_reason": "该标的产生买入信号，但不是本次选股候选，需在交易页手动确认买入金额。",
+            })
+        return
+
+    if action == "卖出":
+        qty = _get_real_available_qty(sig.get("stock_code")) if mode == "real" else _get_available_qty(sig.get("stock_code"))
+        price = sig.get("target_price") or ((candidate or {}).get("price"))
+        sig.update({
+            "final_quantity": qty,
+            "final_amount": round(float(price) * qty, 2) if price and qty else None,
+            "decision_stage": "executable" if qty > 0 else "blocked",
+            "decision_status": "AI确认，可卖出" if qty > 0 else "无可卖数量",
+            "decision_reason": "AI 给出卖出信号，风控已确认当前持仓可卖。" if qty > 0 else "AI 给出卖出信号，但没有查到可卖持仓数量。",
+        })
+        return
+
+    sig.update({
+        "decision_stage": "watch",
+        "decision_status": "继续观察",
+        "decision_reason": "AI 当前建议持有，不产生买卖执行数量。",
+    })
+
+
+def _action_value(action) -> str:
+    return getattr(action, "value", str(action or ""))
+
+
+def _get_real_available_qty(stock_code: str) -> int:
+    try:
+        from backend.mysql_db import get_holdings
+        code = _norm_code(stock_code)
+        for h in get_holdings():
+            if _norm_code(h.get("stock_code")) == code:
+                return int(h.get("count") or 0)
+    except Exception as e:
+        logger.warning("读取实盘可卖数量失败: %s", e)
     return 0

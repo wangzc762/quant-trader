@@ -21,41 +21,125 @@
           <th data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
           <th data-tip="风险评分（0-1），越低风险越小">风险</th>
           <th data-tip="AI 预测的合理目标价格">目标价</th>
+          <th data-tip="结合选股、AI和资金风控后的最终执行建议">最终建议</th>
           <th data-tip="是否通过风控规则（仓位/置信度/熔断等）">风控</th>
           <th data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
         </tr></thead>
         <tbody>
-          <tr v-for="s in signals" :key="s.id">
-            <td class="num" style="color:var(--text-dim);font-size:11px">{{ s.created_at }}</td>
-            <td class="num amber">{{ s.stock_code }}</td>
-            <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
-            <td>
-              <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
-                <div class="mini-bar"><div class="mini-fill" :style="{width:(s.confidence*100)+'%',background:confColor(s.confidence)}"></div></div>
-                <span class="num" style="font-size:12px">{{ (s.confidence*100).toFixed(0) }}%</span>
-              </div>
-            </td>
-            <td>
-              <span class="tag" :class="riskTag(s.risk_score)"
-                :data-tip="`风险 ${(s.risk_score*100).toFixed(0)}：${riskHint(s.risk_score)}`">
-                {{ riskLabel(s.risk_score) }}
-              </span>
-            </td>
-            <td class="num" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
-              {{ s.target_price ? `¥${s.target_price.toFixed(2)}` : '-' }}
-            </td>
-            <td>
-              <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag"
-                :data-tip="s.passed_risk ? '已生成订单' : (s.reject_reason||'风控拦截')">
-                {{ s.passed_risk ? '通过' : '拦截' }}
-              </span>
-            </td>
-            <td style="max-width:260px">
-              <div class="text-clip" :data-tip="s.reasoning">
-                {{ s.reject_reason || s.reasoning || '-' }}
-              </div>
-            </td>
-          </tr>
+          <template v-for="s in signals" :key="s.id">
+            <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
+              <td class="num" style="color:var(--text-dim);font-size:11px">{{ s.created_at }}</td>
+              <td class="num amber">{{ s.stock_code }}</td>
+              <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
+              <td>
+                <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
+                  <div class="mini-bar"><div class="mini-fill" :style="{width:(s.confidence*100)+'%',background:confColor(s.confidence)}"></div></div>
+                  <span class="num" style="font-size:12px">{{ (s.confidence*100).toFixed(0) }}%</span>
+                </div>
+              </td>
+              <td>
+                <span class="tag" :class="riskTag(s.risk_score)"
+                  :data-tip="`风险 ${(s.risk_score*100).toFixed(0)}：${riskHint(s.risk_score)}`">
+                  {{ riskLabel(s.risk_score) }}
+                </span>
+              </td>
+              <td class="num" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
+                {{ s.target_price ? `¥${s.target_price.toFixed(2)}` : '-' }}
+              </td>
+              <td>
+                <div class="final-cell">
+                  <span class="tag" :class="decisionTag(s.decision_stage)">{{ s.decision_status || '-' }}</span>
+                  <small v-if="s.final_quantity">{{ s.final_quantity }} 股/份 · {{ money(s.final_amount) }}</small>
+                </div>
+              </td>
+              <td>
+                <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag"
+                  :data-tip="s.passed_risk ? '已通过风控' : (s.reject_reason||'风控拦截')">
+                  {{ s.passed_risk ? '通过' : '拦截' }}
+                </span>
+              </td>
+              <td style="max-width:260px">
+                <div class="text-clip" :data-tip="s.reasoning">
+                  {{ s.reject_reason || s.reasoning || '-' }}
+                </div>
+              </td>
+            </tr>
+            <tr v-if="expandedId === s.id" class="detail-row">
+              <td colspan="9">
+                <div class="detail-panel">
+                  <div class="detail-main">
+                    <div class="detail-title">
+                      <span class="num amber">{{ s.stock_code }}</span>
+                      <span v-if="s.candidate_name">{{ s.candidate_name }}</span>
+                      <span :class="actionTag(s.action)" class="tag">{{ s.action }}</span>
+                      <span class="time">{{ s.created_at }}</span>
+                    </div>
+                    <div class="decision-box">
+                      <div class="section-label">最终决策</div>
+                      <div class="decision-grid">
+                        <div class="metric">
+                          <label>状态</label>
+                          <strong>{{ s.decision_status || '-' }}</strong>
+                          <small>{{ s.decision_reason || actionAdvice(s.action) }}</small>
+                        </div>
+                        <div class="metric">
+                          <label>建议数量</label>
+                          <strong>{{ s.final_quantity ? `${s.final_quantity} 股/份` : '-' }}</strong>
+                          <small>{{ s.final_amount ? `预计金额 ${money(s.final_amount)}` : '暂无可执行金额' }}</small>
+                        </div>
+                        <div class="metric">
+                          <label>可用资金</label>
+                          <strong>{{ money(s.available_cash) }}</strong>
+                          <small>{{ s.candidate_weight_pct ? `本次建议占比 ${s.candidate_weight_pct}%` : '按当前账户资金估算' }}</small>
+                        </div>
+                      </div>
+                    </div>
+                    <div v-if="s.candidate_reason || s.candidate_detail" class="candidate-box">
+                      <div class="section-label">选股依据</div>
+                      <p>{{ s.candidate_reason || '暂无候选说明' }}</p>
+                      <div class="detail-tags">
+                        <span v-if="s.candidate_score" class="tag tag-hold">评分 {{ scoreText(s.candidate_score) }}</span>
+                        <span v-if="s.candidate_type" class="tag tag-pass">{{ typeLabel(s.candidate_type) }}</span>
+                        <span v-if="s.candidate_detail?.rank" class="tag tag-pending">排名 #{{ s.candidate_detail.rank }}</span>
+                        <span v-if="s.candidate_detail?.liquidity" class="tag tag-pass">流动性 {{ s.candidate_detail.liquidity }}</span>
+                        <span v-if="s.candidate_detail?.momentum" class="tag tag-pending">{{ s.candidate_detail.momentum }}</span>
+                      </div>
+                      <div v-if="s.candidate_detail?.money_rule" class="money-rule">{{ s.candidate_detail.money_rule }}</div>
+                    </div>
+                    <div class="reason-box">
+                      <div class="section-label">AI 分析原文</div>
+                      <p>{{ s.reasoning || '暂无分析内容' }}</p>
+                    </div>
+                    <div v-if="s.reject_reason" class="reject-box">
+                      <div class="section-label">风控拦截原因</div>
+                      <p>{{ s.reject_reason }}</p>
+                    </div>
+                  </div>
+                  <div class="detail-side">
+                    <div class="metric">
+                      <label>目标价</label>
+                      <strong>{{ s.target_price ? `¥${s.target_price.toFixed(2)}` : '-' }}</strong>
+                    </div>
+                    <div class="metric">
+                      <label>置信度</label>
+                      <strong :style="{color: confColor(s.confidence)}">{{ (s.confidence*100).toFixed(0) }}%</strong>
+                      <small>{{ confHint(s.confidence) }}</small>
+                    </div>
+                    <div class="metric">
+                      <label>风险评分</label>
+                      <strong>{{ (s.risk_score*100).toFixed(0) }}/100</strong>
+                      <small>{{ riskHint(s.risk_score) }}</small>
+                    </div>
+                    <div class="metric">
+                      <label>风控状态</label>
+                      <strong :class="s.passed_risk ? 'profit' : 'loss'">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
+                      <small>{{ s.passed_risk ? actionAdvice(s.action) : '先不要执行，检查拦截原因' }}</small>
+                    </div>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
       <div v-else class="empty-state"><div class="empty-icon">◉</div>暂无信号记录</div>
@@ -71,12 +155,14 @@ import { useModeStore } from '../stores/mode'
 const signals    = ref([])
 const filterCode = ref('')
 const modeStore  = useModeStore()
+const expandedId = ref(null)
 
 onMounted(load)
 watch(() => modeStore.mode, load)
 
 async function load() {
   signals.value = (await api.getSignals(100, filterCode.value || undefined, modeStore.mode)).data
+  expandedId.value = signals.value[0]?.id ?? null
 }
 
 const actionTag = a => ({ '买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold' }[a]||'tag-hold')
@@ -85,6 +171,27 @@ const confHint  = v => v>=.8?'信号可靠性高':v>=.65?'信号可靠性中等'
 const riskTag   = v => v<=.3?'tag-pass':v<=.6?'tag-pending':'tag-rejected'
 const riskLabel = v => v<=.3?'低':v<=.6?'中':'高'
 const riskHint  = v => v<=.3?'市场风险较低':v<=.6?'存在一定不确定性':'市场风险偏高，谨慎'
+const toggle = id => { expandedId.value = expandedId.value === id ? null : id }
+const decisionTag = stage => ({
+  executable: 'tag-pass',
+  confirmed: 'tag-pending',
+  watch: 'tag-hold',
+  blocked: 'tag-block'
+}[stage] || 'tag-hold')
+const money = v => Number(v || 0) > 0 ? `¥${Number(v).toFixed(2)}` : '-'
+const scoreText = v => Number(v).toFixed(3)
+const typeLabel = t => ({
+  stock: 'A股',
+  etf_broad: '宽基ETF',
+  etf_sector: '行业ETF',
+  bond_convert: '可转债',
+  hk: '港股通'
+}[t] || t || '-')
+const actionAdvice = a => {
+  if (a === '买入') return '可进入交易页，结合仓位和价格确认'
+  if (a === '卖出') return '可检查持仓，按计划分批处理'
+  return '保持观察，等待更明确的买卖信号'
+}
 </script>
 
 <style scoped>
@@ -95,4 +202,38 @@ const riskHint  = v => v<=.3?'市场风险较低':v<=.6?'存在一定不确定�
 .mini-bar  { width:60px;height:3px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden; }
 .mini-fill { height:100%;border-radius:2px;transition:width .4s; }
 .text-clip { font-size:12px;color:var(--text-dim);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;cursor:default; }
+.final-cell { display:flex;flex-direction:column;gap:4px;align-items:flex-start; }
+.final-cell small { color:var(--text-dim);font-size:11px;font-family:var(--font-num);white-space:nowrap; }
+.signal-row { cursor:pointer;transition:background .15s ease; }
+.signal-row:hover,
+.signal-row.active { background:rgba(240,165,0,0.06); }
+.detail-row td { padding:0;border-top:none;background:rgba(255,255,255,0.02); }
+.detail-panel { display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;padding:18px 20px;border-top:1px solid var(--border);border-bottom:1px solid var(--border); }
+.detail-title { display:flex;align-items:center;gap:10px;margin-bottom:12px;font-weight:700; }
+.detail-title .time { margin-left:auto;color:var(--text-dim);font-family:var(--font-num);font-size:11px;font-weight:400; }
+.section-label { margin-bottom:8px;color:var(--text-dim);font-size:11px;font-family:var(--font-num);letter-spacing:1px;text-transform:uppercase; }
+.decision-box,
+.candidate-box,
+.reason-box,
+.reject-box { border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:rgba(255,255,255,0.03); }
+.decision-box { margin-bottom:12px;background:rgba(240,165,0,0.05); }
+.decision-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px; }
+.candidate-box { margin-bottom:12px; }
+.candidate-box p { margin:0 0 10px;line-height:1.7;color:var(--text);font-size:13px; }
+.detail-tags { display:flex;flex-wrap:wrap;gap:6px; }
+.money-rule { margin-top:10px;color:var(--text-dim);font-size:12px;line-height:1.6; }
+.reject-box { margin-top:12px;background:rgba(255,61,110,0.08); }
+.reason-box p,
+.reject-box p { margin:0;white-space:pre-wrap;line-height:1.75;color:var(--text);font-size:13px; }
+.detail-side { display:grid;grid-template-columns:1fr;gap:10px; }
+.metric { border:1px solid var(--border);border-radius:6px;padding:10px 12px;background:rgba(255,255,255,0.03); }
+.metric label { display:block;margin-bottom:5px;color:var(--text-dim);font-size:11px; }
+.metric strong { display:block;font-family:var(--font-num);font-size:17px; }
+.metric small { display:block;margin-top:4px;color:var(--text-dim);font-size:11px;line-height:1.4; }
+@media (max-width:900px) {
+  .detail-panel { grid-template-columns:1fr; }
+  .decision-grid { grid-template-columns:1fr; }
+  .detail-title { flex-wrap:wrap; }
+  .detail-title .time { margin-left:0;width:100%; }
+}
 </style>

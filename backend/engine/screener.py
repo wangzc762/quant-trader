@@ -28,9 +28,16 @@ def run_screening(mode: str = "sim") -> list[str]:
     exclude_st      = cfg.get("exclude_st", True)
     # 标的类型过滤，默认只选 A 股个股
     enabled_types   = set(cfg.get("instrument_types") or ["stock"])
+    available_cash  = _get_available_cash(mode)
+    max_position_pct = _get_max_position_pct()
+    lot_size = _get_lot_size()
+    strategy_pool_size = int(cfg.get("strategy_pool_size", max(top_n * 3, top_n)))
 
-    logger.info(f"选股开始，标的类型={enabled_types}，拉取全市场实时行情...")
-    df = _fetch_spot_data()
+    logger.info(
+        "选股开始，标的类型=%s，可用资金=%.2f，单标上限=%.1f%%，拉取全市场实时行情...",
+        enabled_types, available_cash, max_position_pct * 100,
+    )
+    df = _fetch_spot_data(enabled_types)
     if df is None or df.empty:
         logger.error("拉取行情失败，无法选股")
         return []
@@ -53,7 +60,9 @@ def run_screening(mode: str = "sim") -> list[str]:
 
     # ── 标的类型过滤 ───────────────────────────────────────────────
     df["_itype"] = df["code"].apply(_code_to_type)
+    logger.info("选股：行情类型分布 %s", df["_itype"].value_counts().to_dict())
     df = df[df["_itype"].isin(enabled_types)].copy()
+    logger.info("选股：类型过滤后剩余 %s 条", len(df))
 
     # ── 量化规则过滤 ──────────────────────────────────────────────
     mask = df["price"].notna() & (df["price"] > 0)
@@ -75,19 +84,24 @@ def run_screening(mode: str = "sim") -> list[str]:
 
     filtered = df[mask].copy()
     if filtered.empty:
-        logger.warning("选股：过滤后无候选股")
+        logger.warning(
+            "选股：过滤后无候选股，当前条件 types=%s min_amount=%s pct=[%s,%s] min_vol_ratio=%s",
+            sorted(enabled_types), min_amount, min_pct_chg, max_pct_chg, min_vol_ratio,
+        )
         return []
 
-    # ── 综合评分排序（成交额 + 量比 + 涨幅绝对值）──────────────────
-    if "amount" in filtered.columns:
-        filtered["score"] = (
-            filtered["amount"].rank(pct=True) * 0.5 +
-            filtered.get("vol_ratio", 1).rank(pct=True) * 0.3 +
-            filtered["pct_chg"].abs().rank(pct=True) * 0.2
-        )
-        filtered = filtered.sort_values("score", ascending=False)
+    # ── Qbot 风格多因子评分：先量化打分，再交给 AI 深度确认 ────────
+    filtered = _apply_factor_scores(filtered)
+    filtered = filtered.sort_values("score", ascending=False)
+    filtered = _apply_qbot_strategy_scores(filtered, strategy_pool_size)
+    filtered = filtered.sort_values("score", ascending=False)
+    filtered = _apply_qbot_strategy_scores(filtered, top_n, force=True)
 
     candidates = filtered.head(top_n)
+    candidates = _attach_recommendations(
+        candidates, available_cash=available_cash,
+        max_position_pct=max_position_pct, lot_size=lot_size,
+    )
     codes = candidates["code"].tolist()
 
     # ── 写入 MongoDB ───────────────────────────────────────────────
@@ -125,17 +139,33 @@ def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
     try:
         records = []
         for _, row in df.iterrows():
-            records.append({
+            records.append(_clean_value({
                 "code":      str(row.get("code", "")),
                 "name":      str(row.get("name", "")),
+                "instrument_type": row.get("_itype"),
                 "price":     row.get("price"),
                 "pct_chg":   row.get("pct_chg"),
                 "amount":    row.get("amount"),
+                "amount_is_proxy": row.get("amount_is_proxy"),
                 "vol_ratio": row.get("vol_ratio"),
                 "pe":        row.get("pe"),
                 "pb":        row.get("pb"),
                 "total_mv":  row.get("total_mv"),
-            })
+                "score":     row.get("score"),
+                "factor_scores": row.get("factor_scores"),
+                "qbot_strategy_score": row.get("qbot_strategy_score"),
+                "qbot_strategy_summary": row.get("qbot_strategy_summary"),
+                "qbot_strategy_signals": row.get("qbot_strategy_signals"),
+                "qbot_model_extensions": row.get("qbot_model_extensions"),
+                "recommend_amount": row.get("recommend_amount"),
+                "recommend_quantity": row.get("recommend_quantity"),
+                "recommend_lots": row.get("recommend_lots"),
+                "recommend_weight_pct": row.get("recommend_weight_pct"),
+                "available_cash": row.get("available_cash"),
+                "can_buy": row.get("can_buy"),
+                "recommend_reason": row.get("recommend_reason"),
+                "detail": row.get("detail"),
+            }))
         db["screening_results"].insert_one({
             "screened_at": datetime.now(),
             "date":        date.today().isoformat(),
@@ -147,13 +177,383 @@ def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
         logger.warning(f"写入 MongoDB 失败: {e}")
 
 
+def _attach_recommendations(df, available_cash: float, max_position_pct: float,
+                            lot_size: int):
+    """Add buy amount/share suggestions based on available cash and ranking score."""
+    if df.empty:
+        return df
+
+    df = df.copy()
+    available_cash = max(float(available_cash or 0), 0.0)
+    max_position_pct = max(float(max_position_pct or 0.2), 0.01)
+    lot_size = max(int(lot_size or 100), 1)
+    score_min = df["score"].min() if "score" in df.columns else 0
+    score_max = df["score"].max() if "score" in df.columns else 1
+    deploy_budget = available_cash * 0.8
+    max_single_amount = available_cash * max_position_pct
+
+    prepared = []
+    for rank, (_, row) in enumerate(df.iterrows(), start=1):
+        score = _to_float(row.get("score")) or 0
+        if score_max and score_max != score_min:
+            score_norm = (score - score_min) / (score_max - score_min)
+        else:
+            score_norm = 1.0
+        prepared.append((rank, row, score_norm, 0.5 + score_norm))
+
+    weight_sum = sum(item[3] for item in prepared) or 1
+    remaining = deploy_budget
+
+    rows = []
+    for rank, row, score_norm, weight in prepared:
+        price = _to_float(row.get("price")) or 0
+        lot_amount = price * lot_size if price > 0 else 0
+        target_budget = min(max_single_amount, deploy_budget * weight / weight_sum)
+        budget = min(target_budget, remaining)
+        quantity = int(budget // lot_amount) * lot_size if lot_amount > 0 and remaining > 0 else 0
+        if quantity <= 0 and lot_amount > 0 and lot_amount <= min(remaining, max_single_amount) and score_norm >= 0.65:
+            quantity = lot_size
+        recommend_amount = round(quantity * price, 2) if quantity > 0 else 0.0
+        remaining = max(remaining - recommend_amount, 0.0)
+        weight_pct = round(recommend_amount / available_cash * 100, 2) if available_cash else 0.0
+        can_buy = bool(quantity > 0)
+
+        reasons = _recommend_reason(row, rank, score_norm, can_buy, lot_amount, available_cash)
+        detail = {
+            "rank": rank,
+            "score_level": _score_level(score_norm),
+            "factor_scores": row.get("factor_scores"),
+            "score_reason": _factor_reason(row),
+            "qbot_strategy_score": row.get("qbot_strategy_score"),
+            "qbot_strategy_summary": row.get("qbot_strategy_summary"),
+            "qbot_strategy_signals": row.get("qbot_strategy_signals"),
+            "qbot_model_extensions": row.get("qbot_model_extensions"),
+            "liquidity": _liquidity_label(row.get("amount")),
+            "momentum": _momentum_label(row.get("pct_chg")),
+            "volume": _volume_label(row.get("vol_ratio")),
+            "risk_note": _risk_note(row, weight_pct),
+            "money_rule": f"按可用资金 {available_cash:.2f} 元、计划最多动用 80%、单标上限 {max_position_pct*100:.0f}%、每手 {lot_size} 股/份估算",
+            "min_lot_amount": round(lot_amount, 2) if lot_amount else None,
+            "deploy_budget": round(deploy_budget, 2),
+            "remaining_plan_cash": round(remaining, 2),
+        }
+
+        row = row.copy()
+        row["recommend_amount"] = recommend_amount
+        row["recommend_quantity"] = quantity
+        row["recommend_lots"] = quantity // lot_size if lot_size else 0
+        row["recommend_weight_pct"] = weight_pct
+        row["available_cash"] = round(available_cash, 2)
+        row["can_buy"] = can_buy
+        row["recommend_reason"] = reasons
+        row["detail"] = detail
+        rows.append(row)
+
+    return type(df)(rows)
+
+
+def _get_available_cash(mode: str) -> float:
+    try:
+        if mode == "real":
+            from backend.mysql_db import get_account_summary
+            summary = get_account_summary() or {}
+            total_assets = float(summary.get("total_investment") or 0)
+            market_value = float(summary.get("total_current_value") or 0)
+            return max(total_assets - market_value, 0.0)
+        from backend import storage
+        account = storage.get_account()
+        return float(account.get("cash") or 0)
+    except Exception as e:
+        logger.warning("获取可用资金失败: %s", e)
+        return 0.0
+
+
+def _apply_factor_scores(df):
+    """Score candidates using a small multi-factor model inspired by Qbot's factor flow."""
+    df = df.copy()
+    df["_factor_liquidity"] = _rank_pct(df, "amount", ascending=True)
+    df["_factor_volume"] = _rank_pct(df, "vol_ratio", ascending=True).fillna(0.5)
+    df["_factor_momentum"] = df.get("pct_chg", 0).apply(_momentum_score)
+    df["_factor_value"] = df.apply(_value_score, axis=1)
+    df["_factor_quality"] = df.apply(_quality_score, axis=1)
+    df["_factor_risk"] = df.apply(_risk_penalty, axis=1)
+
+    df["score"] = (
+        df["_factor_liquidity"] * 0.28 +
+        df["_factor_volume"] * 0.14 +
+        df["_factor_momentum"] * 0.22 +
+        df["_factor_value"] * 0.16 +
+        df["_factor_quality"] * 0.12 -
+        df["_factor_risk"] * 0.08
+    ).clip(lower=0, upper=1)
+
+    df["factor_scores"] = df.apply(lambda r: {
+        "liquidity": round(float(r.get("_factor_liquidity") or 0), 3),
+        "volume": round(float(r.get("_factor_volume") or 0), 3),
+        "momentum": round(float(r.get("_factor_momentum") or 0), 3),
+        "value": round(float(r.get("_factor_value") or 0), 3),
+        "quality": round(float(r.get("_factor_quality") or 0), 3),
+        "risk_penalty": round(float(r.get("_factor_risk") or 0), 3),
+    }, axis=1)
+    return df
+
+
+def _apply_qbot_strategy_scores(df, max_rows: int, force: bool = False):
+    """Enrich top candidates with Qbot-inspired technical strategy votes."""
+    if df.empty or max_rows <= 0:
+        return df
+    df = df.copy()
+    if "qbot_strategy_score" not in df.columns:
+        df["qbot_strategy_score"] = 0.5
+    if "qbot_strategy_summary" not in df.columns:
+        df["qbot_strategy_summary"] = "未进入Qbot策略复核池"
+    if "qbot_strategy_signals" not in df.columns:
+        df["qbot_strategy_signals"] = None
+    if "qbot_model_extensions" not in df.columns:
+        df["qbot_model_extensions"] = None
+
+    top_index = list(df.head(max_rows).index)
+    for idx in top_index:
+        if isinstance(df.at[idx, "qbot_strategy_signals"], list):
+            continue
+        try:
+            from backend.engine.qbot_strategies import evaluate_symbol
+            row = df.loc[idx]
+            result = evaluate_symbol(row.get("code"), row.get("_itype"))
+            strategy_score = float(result.get("score", 0.5))
+            df.at[idx, "qbot_strategy_score"] = strategy_score
+            df.at[idx, "qbot_strategy_summary"] = result.get("summary")
+            df.at[idx, "qbot_strategy_signals"] = result.get("signals")
+            df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
+        except Exception as e:
+            logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
+
+    # Blend quote/factor rank and strategy resonance. Keep spot/liquidity as the base.
+    df.loc[top_index, "score"] = (
+        df.loc[top_index, "score"].astype(float) * 0.72
+        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.28
+    ).clip(lower=0, upper=1)
+    return df
+
+
+def _rank_pct(df, col: str, ascending: bool = True):
+    if col not in df.columns:
+        import pandas as pd
+        return pd.Series([0.5] * len(df), index=df.index)
+    return df[col].rank(pct=True, ascending=ascending).fillna(0.5)
+
+
+def _momentum_score(pct) -> float:
+    pct = _to_float(pct)
+    if pct is None:
+        return 0.5
+    if -2 <= pct <= 4:
+        return 0.95
+    if 4 < pct <= 6:
+        return 0.72
+    if -5 <= pct < -2:
+        return 0.62
+    if pct > 6:
+        return 0.35
+    return 0.25
+
+
+def _value_score(row) -> float:
+    itype = row.get("_itype")
+    if itype in ("etf_broad", "etf_sector"):
+        amount = _to_float(row.get("amount")) or 0
+        if amount >= 1_000_000_000:
+            return 0.9
+        if amount >= 300_000_000:
+            return 0.72
+        return 0.55
+
+    pe = _to_float(row.get("pe"))
+    pb = _to_float(row.get("pb"))
+    pe_score = 0.5
+    if pe is not None and pe > 0:
+        if pe <= 15:
+            pe_score = 0.9
+        elif pe <= 30:
+            pe_score = 0.72
+        elif pe <= 60:
+            pe_score = 0.45
+        else:
+            pe_score = 0.22
+    pb_score = 0.5
+    if pb is not None and pb > 0:
+        if pb <= 2:
+            pb_score = 0.85
+        elif pb <= 4:
+            pb_score = 0.65
+        else:
+            pb_score = 0.35
+    return pe_score * 0.55 + pb_score * 0.45
+
+
+def _quality_score(row) -> float:
+    itype = row.get("_itype")
+    amount = _to_float(row.get("amount")) or 0
+    total_mv = _to_float(row.get("total_mv")) or 0
+    if itype in ("etf_broad", "etf_sector"):
+        base = 0.72 if itype == "etf_broad" else 0.62
+        if amount >= 500_000_000:
+            base += 0.12
+        return min(base, 0.9)
+    if total_mv >= 100_000_000_000:
+        return 0.82
+    if total_mv >= 20_000_000_000:
+        return 0.68
+    if total_mv >= 5_000_000_000:
+        return 0.52
+    return 0.38
+
+
+def _risk_penalty(row) -> float:
+    pct = abs(_to_float(row.get("pct_chg")) or 0)
+    vol_ratio = _to_float(row.get("vol_ratio")) or 1
+    penalty = 0.0
+    if pct > 6:
+        penalty += 0.45
+    elif pct > 4:
+        penalty += 0.2
+    if vol_ratio > 4:
+        penalty += 0.25
+    if row.get("_itype") == "etf_sector":
+        penalty += 0.08
+    return min(penalty, 1.0)
+
+
+def _get_max_position_pct() -> float:
+    try:
+        from backend.config import get_config
+        return float(get_config().get("risk", {}).get("max_position_pct", 0.2))
+    except Exception:
+        return 0.2
+
+
+def _get_lot_size() -> int:
+    try:
+        from backend.config import get_config
+        return int(get_config().get("matching", {}).get("lot_size", 100))
+    except Exception:
+        return 100
+
+
+def _recommend_reason(row, rank: int, score_norm: float, can_buy: bool,
+                      lot_amount: float, available_cash: float) -> str:
+    parts = [f"综合评分排名第 {rank}"]
+    factor_text = _factor_reason(row)
+    if factor_text:
+        parts.append(factor_text)
+    amount = _to_float(row.get("amount"))
+    vol_ratio = _to_float(row.get("vol_ratio"))
+    pct = _to_float(row.get("pct_chg"))
+    if amount and amount >= 500_000_000:
+        parts.append("规模/份额充足，流动性代理指标较好" if row.get("amount_is_proxy") else "成交额充足，流动性较好")
+    elif amount:
+        parts.append("规模/份额达到筛选门槛" if row.get("amount_is_proxy") else "成交额达到筛选门槛")
+    if vol_ratio and vol_ratio >= 1.5:
+        parts.append("量比放大，短线关注度提升")
+    if pct is not None:
+        if 0 <= pct <= 5:
+            parts.append("涨幅温和，未明显追高")
+        elif pct < 0:
+            parts.append("回调中仍满足流动性条件")
+        else:
+            parts.append("涨幅偏强，需控制仓位")
+    if score_norm >= 0.75:
+        parts.append("在当前候选池中优先级较高")
+    if not can_buy:
+        parts.append(f"但一手约 {lot_amount:.2f} 元，高于当前资金约束，暂不建议买入")
+    return "；".join(parts) + "。"
+
+
+def _factor_reason(row) -> str:
+    scores = row.get("factor_scores") or {}
+    if not isinstance(scores, dict):
+        return ""
+    labels = {
+        "liquidity": "流动性",
+        "momentum": "动量",
+        "value": "估值/规模",
+        "quality": "质量/稳定",
+    }
+    strong = [label for key, label in labels.items() if float(scores.get(key) or 0) >= 0.72]
+    weak = [label for key, label in labels.items() if float(scores.get(key) or 0) < 0.4]
+    if strong and weak:
+        return f"{'、'.join(strong[:2])}因子较强，{'、'.join(weak[:1])}偏弱"
+    if strong:
+        return f"{'、'.join(strong[:3])}因子较强"
+    if weak:
+        return f"{'、'.join(weak[:2])}偏弱，需等待 AI 进一步确认"
+    return "各因子表现相对均衡"
+
+
+def _score_level(score_norm: float) -> str:
+    if score_norm >= 0.75:
+        return "高"
+    if score_norm >= 0.4:
+        return "中"
+    return "观察"
+
+
+def _liquidity_label(amount) -> str:
+    amount = _to_float(amount)
+    if amount is None:
+        return "未知"
+    if amount >= 1_000_000_000:
+        return "很强"
+    if amount >= 100_000_000:
+        return "较好"
+    return "一般"
+
+
+def _momentum_label(pct) -> str:
+    pct = _to_float(pct)
+    if pct is None:
+        return "未知"
+    if pct >= 5:
+        return "偏强，注意追高"
+    if pct > 0:
+        return "温和走强"
+    if pct == 0:
+        return "价格平稳"
+    if pct > -3:
+        return "小幅回调"
+    return "回调较深"
+
+
+def _volume_label(vol_ratio) -> str:
+    vol_ratio = _to_float(vol_ratio)
+    if vol_ratio is None:
+        return "无量比数据"
+    if vol_ratio >= 2:
+        return "明显放量"
+    if vol_ratio >= 1.2:
+        return "温和放量"
+    return "量能一般"
+
+
+def _risk_note(row, weight_pct: float) -> str:
+    pct = _to_float(row.get("pct_chg"))
+    notes = []
+    if weight_pct >= 15:
+        notes.append("建议仓位接近单标上限")
+    if pct is not None and pct > 5:
+        notes.append("涨幅较大，避免一次性重仓")
+    if row.get("_itype") in ("etf_sector", "etf_broad"):
+        notes.append("ETF 仍有行业/主题波动风险")
+    return "；".join(notes) or "按小仓位试探，后续结合 AI 深度分析再决定是否加仓"
+
+
 _BROAD_ETF = {
     '510300','510500','510050','512010','159919','159915',
     '159949','159922','159920','588000','588080','159673',
     '510180','512880','159901','510810','510760','510880',
 }
 
-def _fetch_spot_data():
+def _fetch_spot_data(enabled_types: set[str] | None = None):
     """
     拉取全市场实时行情 DataFrame。
     优先用东方财富 HTTP（已知可通），失败则降级到新浪分批拉取。
@@ -213,8 +613,96 @@ def _fetch_spot_data():
         except Exception as e:
             logger.warning(f"东方财富 {url} 失败: {e}")
 
-    logger.warning("东方财富全部失败，改用 BaoStock+腾讯财经备用方案...")
-    return _fetch_via_baostock_tencent()
+    enabled_types = enabled_types or {"stock"}
+    logger.warning("东方财富全部失败，改用备用行情方案...")
+
+    frames = []
+    if enabled_types & {"etf_broad", "etf_sector"}:
+        etf_df = _fetch_via_akshare_etf()
+        if etf_df is not None and not etf_df.empty:
+            frames.append(etf_df)
+
+    if "stock" in enabled_types:
+        stock_df = _fetch_via_baostock_tencent()
+        if stock_df is not None and not stock_df.empty:
+            frames.append(stock_df)
+
+    if not frames:
+        return None
+    if len(frames) == 1:
+        return frames[0]
+    return pd.concat(frames, ignore_index=True, sort=False).drop_duplicates(subset=["code"], keep="first")
+
+
+def _fetch_via_akshare_etf():
+    """拉取 ETF 专用实时行情，作为东方财富全市场失败后的 ETF 备用源。"""
+    import pandas as pd
+    import akshare as ak
+
+    try:
+        df = ak.fund_etf_spot_em()
+        if df is None or df.empty:
+            raise RuntimeError("fund_etf_spot_em returned empty data")
+        df = _normalize_etf_spot(df)
+        logger.info("AkShare ETF 行情拉取成功，共 %s 条", len(df))
+        return df
+    except Exception as e:
+        logger.warning("AkShare ETF 行情失败: %s，尝试新浪 ETF 行情", e)
+
+    try:
+        df = ak.fund_etf_category_sina(symbol="ETF基金")
+        if df is None or df.empty:
+            return None
+        df = df.copy()
+        df["代码"] = df["代码"].astype(str).str.replace(r"^(sh|sz)", "", regex=True)
+        if "成交额" not in df.columns and {"最新价", "成交量"}.issubset(df.columns):
+            df["成交额"] = pd.to_numeric(df["最新价"], errors="coerce") * pd.to_numeric(df["成交量"], errors="coerce")
+        df = _normalize_etf_spot(df)
+        logger.info("新浪 ETF 行情拉取成功，共 %s 条", len(df))
+        return df
+    except Exception as e:
+        logger.warning("新浪 ETF 行情失败: %s", e)
+        return None
+
+
+def _normalize_etf_spot(df):
+    """Normalize ETF quote columns and provide pre-market fallbacks."""
+    import pandas as pd
+
+    df = df.copy()
+    if "代码" in df.columns:
+        df["code"] = df["代码"].astype(str).str.replace(r"^(sh|sz)", "", regex=True).str.zfill(6)
+    if "名称" in df.columns:
+        df["name"] = df["名称"]
+
+    price = pd.to_numeric(df.get("最新价"), errors="coerce") if "最新价" in df.columns else None
+    prev_close = pd.to_numeric(df.get("昨收"), errors="coerce") if "昨收" in df.columns else None
+    if price is not None:
+        df["price"] = price
+        if prev_close is not None:
+            df["price"] = df["price"].fillna(prev_close)
+
+    if "涨跌幅" in df.columns:
+        df["pct_chg"] = pd.to_numeric(df["涨跌幅"], errors="coerce").fillna(0)
+    if "量比" in df.columns:
+        df["vol_ratio"] = pd.to_numeric(df["量比"], errors="coerce")
+    if "成交额" in df.columns:
+        df["amount"] = pd.to_numeric(df["成交额"], errors="coerce")
+    df["amount_is_proxy"] = False
+    for fallback in ("流通市值", "总市值", "最新份额"):
+        if fallback in df.columns:
+            fallback_value = pd.to_numeric(df[fallback], errors="coerce")
+            amount = df.get("amount", fallback_value)
+            missing_amount = amount.isna()
+            df["amount"] = amount.fillna(fallback_value)
+            df.loc[missing_amount & fallback_value.notna(), "amount_is_proxy"] = True
+            break
+    if "总市值" in df.columns:
+        df["total_mv"] = pd.to_numeric(df["总市值"], errors="coerce")
+    elif "流通市值" in df.columns:
+        df["total_mv"] = pd.to_numeric(df["流通市值"], errors="coerce")
+    cols = ["code", "name", "price", "pct_chg", "amount", "amount_is_proxy", "vol_ratio", "total_mv"]
+    return df[[c for c in cols if c in df.columns]].copy()
 
 
 def _fetch_via_baostock_tencent():
@@ -313,13 +801,33 @@ def _code_to_type(code: str) -> str:
         return "stock"
     if c[:2] in ("11", "12"):
         return "bond_convert"
-    if c[:2] in ("50", "51", "52", "15", "16", "18", "58"):
+    if c[:2] in ("50", "51", "52", "56", "57", "15", "16", "18", "58"):
         return "etf_broad" if c in _BROAD_ETF else "etf_sector"
     return "stock"
 
 
 def _to_float(v):
     try:
-        return float(v)
+        import math
+        value = float(v)
+        return None if math.isnan(value) else value
     except Exception:
         return None
+
+
+def _clean_value(value):
+    import math
+
+    if isinstance(value, dict):
+        return {k: _clean_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_value(v) for v in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        import numpy as np
+        if isinstance(value, np.generic):
+            return _clean_value(value.item())
+    except Exception:
+        pass
+    return value

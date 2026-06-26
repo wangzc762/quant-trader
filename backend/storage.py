@@ -37,6 +37,21 @@ def init_db():
             reasoning   TEXT,
             passed_risk INTEGER DEFAULT 0,
             reject_reason TEXT,
+            candidate_name TEXT,
+            candidate_type TEXT,
+            candidate_score REAL,
+            candidate_price REAL,
+            candidate_reason TEXT,
+            candidate_detail TEXT,
+            candidate_amount REAL,
+            candidate_quantity INTEGER,
+            candidate_weight_pct REAL,
+            available_cash REAL,
+            final_amount REAL,
+            final_quantity INTEGER,
+            decision_stage TEXT,
+            decision_status TEXT,
+            decision_reason TEXT,
             mode        TEXT DEFAULT 'sim',
             created_at  TEXT NOT NULL
         );
@@ -81,12 +96,7 @@ def init_db():
             updated_at  TEXT NOT NULL
         );
         """)
-        # Migration: add mode column if missing (for existing DBs)
-        try:
-            conn.execute("ALTER TABLE signals ADD COLUMN mode TEXT DEFAULT 'sim'")
-            conn.commit()
-        except Exception:
-            pass
+        _ensure_signal_columns(conn)
 
 
 # ── Account ──────────────────────────────────────────────────────────────────
@@ -117,11 +127,22 @@ def save_signal(s: dict) -> int:
     with get_conn() as conn:
         cur = conn.execute("""
             INSERT INTO signals(stock_code,action,target_price,confidence,
-                                risk_score,reasoning,passed_risk,reject_reason,mode,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
+                                risk_score,reasoning,passed_risk,reject_reason,
+                                candidate_name,candidate_type,candidate_score,candidate_price,
+                                candidate_reason,candidate_detail,candidate_amount,
+                                candidate_quantity,candidate_weight_pct,available_cash,
+                                final_amount,final_quantity,decision_stage,decision_status,
+                                decision_reason,mode,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
+              s.get("candidate_name"), s.get("candidate_type"), s.get("candidate_score"),
+              s.get("candidate_price"), s.get("candidate_reason"),
+              _json_or_none(s.get("candidate_detail")), s.get("candidate_amount"),
+              s.get("candidate_quantity"), s.get("candidate_weight_pct"),
+              s.get("available_cash"), s.get("final_amount"), s.get("final_quantity"),
+              s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
               s.get("mode", "sim"), _now()))
         return cur.lastrowid
 
@@ -139,7 +160,17 @@ def list_signals(limit: int = 100, stock_code: Optional[str] = None,
         rows = conn.execute(
             f"SELECT * FROM signals {where} ORDER BY id DESC LIMIT ?",
             params).fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            item = dict(r)
+            detail = item.get("candidate_detail")
+            if isinstance(detail, str) and detail:
+                try:
+                    item["candidate_detail"] = json.loads(detail)
+                except Exception:
+                    pass
+            result.append(item)
+        return result
 
 
 # ── Orders ────────────────────────────────────────────────────────────────────
@@ -223,3 +254,37 @@ def list_nav(days: int = 90) -> list[dict]:
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ensure_signal_columns(conn):
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()}
+    columns = {
+        "mode": "TEXT DEFAULT 'sim'",
+        "candidate_name": "TEXT",
+        "candidate_type": "TEXT",
+        "candidate_score": "REAL",
+        "candidate_price": "REAL",
+        "candidate_reason": "TEXT",
+        "candidate_detail": "TEXT",
+        "candidate_amount": "REAL",
+        "candidate_quantity": "INTEGER",
+        "candidate_weight_pct": "REAL",
+        "available_cash": "REAL",
+        "final_amount": "REAL",
+        "final_quantity": "INTEGER",
+        "decision_stage": "TEXT",
+        "decision_status": "TEXT",
+        "decision_reason": "TEXT",
+    }
+    for name, ddl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE signals ADD COLUMN {name} {ddl}")
+
+
+def _json_or_none(value):
+    if value is None or isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:
+        return str(value)
