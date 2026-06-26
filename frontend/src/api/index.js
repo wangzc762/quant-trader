@@ -27,6 +27,7 @@ export const api = {
   getScreeningHistory: (mode, limit = 50) => http.get('/screening/history', { params: { ...(mode ? { mode } : {}), limit } }),
   getScreeningById:  (id)            => http.get(`/screening/${id}`),
   screenNow:         (mode = 'sim')  => http.post(`/screen?mode=${mode}`),
+  screenDeep:        (mode = 'sim')  => http.post('/screen/deep', null, { params: { mode } }),
 
   // 设置
   getSettings:       ()              => http.get('/settings'),

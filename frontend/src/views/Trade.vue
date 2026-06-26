@@ -115,6 +115,15 @@
           </div>
 
           <div class="form-group" v-if="sell.code">
+            <label class="form-label" data-tip="卖出成交价格，可按实际成交价手动填写">卖出价格（元）</label>
+            <div class="price-row">
+              <input class="trade-input" type="number" v-model.number="sell.price"
+                step="0.01" min="0" placeholder="输入卖出价格" />
+              <button class="btn btn-ghost" @click="sell.price = selectedHolding?.price || null" :disabled="!selectedHolding?.price">使用现价</button>
+            </div>
+          </div>
+
+          <div class="form-group" v-if="sell.code">
             <label class="form-label" data-tip="卖出股数，不能超过可卖数量">卖出数量（股）</label>
             <div class="qty-row">
               <input class="trade-input" type="number" v-model.number="sell.quantity"
@@ -124,9 +133,9 @@
                 <button class="qty-btn" @click="sell.quantity = Math.floor((selectedHolding?.available||0)/2/100)*100">半仓</button>
               </div>
             </div>
-            <div v-if="sell.quantity && selectedHolding?.price" class="amount-preview">
+            <div v-if="sell.quantity && sell.price" class="amount-preview">
               预计到账：<span class="num green">
-                ¥{{ (selectedHolding.price * sell.quantity * 0.999).toLocaleString('zh-CN',{minimumFractionDigits:2}) }}
+                ¥{{ (sell.price * sell.quantity * 0.999).toLocaleString('zh-CN',{minimumFractionDigits:2}) }}
               </span>
               <span style="color:var(--text-dim);font-size:11px">（扣印花税千一+佣金）</span>
             </div>
@@ -180,7 +189,7 @@ const isSim     = computed(() => modeStore.mode === 'sim')
 
 const todayStr = new Date().toISOString().slice(0,10)
 const buy = ref({ code:'', price:null, quantity:100, loading:false, result:null, stockInfo:null, purchaseDate:'' })
-const sell= ref({ code:'', quantity:100, result:null })
+const sell= ref({ code:'', price:null, quantity:100, result:null })
 const buying  = ref(false)
 const selling = ref(false)
 const trades  = ref([])
@@ -212,7 +221,7 @@ const selectedHolding = computed(() =>
 
 const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
 const canSell = computed(() => sell.value.code && sell.value.quantity > 0 &&
-  (selectedHolding.value?.available || 0) >= sell.value.quantity)
+  sell.value.price > 0 && (selectedHolding.value?.available || 0) >= sell.value.quantity)
 
 onMounted(async () => {
   store.fetch()
@@ -223,6 +232,7 @@ onMounted(async () => {
 
 function onSelectHolding() {
   sell.value.quantity = 100
+  sell.value.price = selectedHolding.value?.price || null
   sell.value.result = null
 }
 
@@ -291,13 +301,13 @@ async function executeSell() {
       body: JSON.stringify({
         code: sell.value.code,
         quantity: sell.value.quantity,
-        price: h?.price,
+        price: sell.value.price,
         mode: modeStore.mode,
       })
     })
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')
-    const price = h?.price || 0
+    const price = sell.value.price || 0
     const amount = price * sell.value.quantity
     trades.value.unshift({
       id: Date.now(), time: new Date().toLocaleTimeString('zh-CN'),
@@ -306,6 +316,7 @@ async function executeSell() {
     })
     sell.value.result = { ok: true, msg: `卖出成功 · ${sell.value.code} × ${sell.value.quantity}股` }
     sell.value.code = ''
+    sell.value.price = null
     store.fetch()
     if (!isSim.value) realHoldings.value = (await api.getMysqlHoldings()).data
   } catch (e) {

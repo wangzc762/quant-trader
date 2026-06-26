@@ -71,6 +71,35 @@ async def screen_now(mode: str = "sim"):
     return {"message": "选股任务已启动"}
 
 
+@router.post("/screen/deep")
+async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
+    """执行多轮选股并保存最终综合结论；中间轮次不落库。"""
+    import threading
+    from backend.config import get_config
+    from backend.engine.screener import run_multi_round_screening
+    from backend.engine.progress import start_task, update_step, finish_task
+
+    configured_rounds = get_config().get("screening", {}).get("deep_rounds", 3)
+    rounds = max(2, min(int(rounds or configured_rounds or 3), 10))
+
+    def _run():
+        try:
+            start_task("screen-deep", "screening", mode, rounds + 1, f"多轮深度选股启动，共 {rounds} 轮...")
+            for i in range(rounds):
+                update_step(f"第 {i + 1} 轮选股", "running", "执行中间轮次，不落库...")
+            result = run_multi_round_screening(mode=mode, rounds=rounds)
+            for i in range(rounds):
+                update_step(f"第 {i + 1} 轮选股", "done", "中间轮次完成，未落库")
+            count = len(result.get("candidates", []))
+            update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只", f"{count} 只")
+            finish_task(f"多轮深度选股完成，最终候选 {count} 只")
+        except Exception as e:
+            logger.error(f"多轮深度选股失败: {e}", exc_info=True)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"message": f"多轮深度选股已启动，共 {rounds} 轮，中间结果不会落库"}
+
+
 # ── 进度查询 ───────────────────────────────────────────────────────────────────
 
 @router.get("/progress")
@@ -168,7 +197,7 @@ async def trade_sell(body: TradeRequest):
 
 async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optional[str] = None) -> dict:
     """Update MySQL holdings and transactions for a real buy, deduct available cash."""
-    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade
+    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade, recalc_account_summary, get_account_summary
     import datetime
 
     if not is_available():
@@ -176,6 +205,10 @@ async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optio
 
     code = _normalize_trade_code(code)
     amount = round(price * quantity, 2)
+    summary = get_account_summary() or {}
+    cash = float(summary.get("available_cash") or 0)
+    if amount > cash:
+        raise HTTPException(400, f"可用资金不足（需 {amount:.2f}，当前 {cash:.2f}）")
     # 使用指定的购买日期，默认今天
     trade_date = purchase_date or datetime.date.today().isoformat()
     try:
@@ -208,8 +241,8 @@ async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optio
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (trade_date, MANUAL_MODULE, "buy", code, code, amount, price, quantity),
                 )
-        # 扣减可用资金
         adjust_cash_for_trade(-amount)
+        recalc_account_summary()
         logger.info("real buy succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
         return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except Exception as e:
@@ -219,13 +252,15 @@ async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optio
 
 async def _real_sell(code: str, quantity: int, price: float) -> dict:
     """Update MySQL holdings and transactions for a real sell, add proceeds to available cash."""
-    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade
+    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade, recalc_account_summary
     import datetime
 
     if not is_available():
         raise HTTPException(503, MYSQL_UNAVAILABLE)
 
     code = _normalize_trade_code(code)
+    if price <= 0:
+        raise HTTPException(400, "卖出价格必须大于 0")
     amount = round(price * quantity, 2)
     today = datetime.date.today().isoformat()
     try:
@@ -249,8 +284,8 @@ async def _real_sell(code: str, quantity: int, price: float) -> dict:
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (today, MANUAL_MODULE, "sell", code, code, amount, price, quantity),
                 )
-        # 卖出回款加入可用资金
         adjust_cash_for_trade(amount)
+        recalc_account_summary()
         logger.info("real sell succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
         return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
     except HTTPException:
@@ -394,6 +429,8 @@ class ScreeningUpdate(BaseModel):
     min_pct_chg: Optional[float] = None
     exclude_st: Optional[bool] = None
     instrument_types: Optional[list[str]] = None
+    deep_rounds: Optional[int] = None
+    deploy_cash_pct: Optional[float] = None
 
 
 @router.put("/settings/screening")

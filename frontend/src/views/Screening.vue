@@ -7,46 +7,43 @@
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn" :class="showHistory ? 'btn-dim' : ''" @click="toggleHistory">
-          {{ showHistory ? '◁ 返回' : '◷ 历史' }}
+          {{ showHistory ? '◁ 收起历史' : '◷ 选择历史' }}
         </button>
-        <button class="btn btn-primary" @click="runScreen" :disabled="running">
+        <button class="btn" @click="runDeepScreen" :disabled="running || deepRunning">
+          {{ deepRunning ? '◉ 深度对比中...' : '◉ 深度选股' }}
+        </button>
+        <button class="btn btn-primary" @click="runScreen" :disabled="running || deepRunning">
           {{ running ? '◈ 扫描中...' : '◈ 立即选股' }}
         </button>
       </div>
     </div>
 
-    <!-- 历史列表 -->
-    <div v-if="showHistory" class="card">
-      <div class="card-header">选股历史记录</div>
-      <div v-if="!historyList.length" class="empty-state" style="padding:32px">
-        <div class="empty-icon">◷</div>
-        暂无历史记录
+    <!-- 历史时间点选择 -->
+    <div v-if="showHistory" class="card history-picker">
+      <div class="card-header">
+        历史选股时间
+        <button v-if="selectedHistoryId" class="btn-link" style="margin-left:auto" @click="backToLatest">返回最新</button>
       </div>
-      <table class="data-table" v-else>
-        <thead>
-          <tr>
-            <th>时间</th>
-            <th>模式</th>
-            <th>候选数</th>
-            <th>建议买入</th>
-            <th>资金使用率</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="h in historyList" :key="h.id" class="history-row" :class="{ active: selectedHistoryId === h.id }">
-            <td class="num">{{ fmtHistoryTime(h.screened_at) }}</td>
-            <td><span class="tag" :class="h.mode === 'real' ? 'tag-pass' : 'tag-hold'">{{ h.mode === 'real' ? '实盘' : '模拟' }}</span></td>
-            <td class="num">{{ h.total }} 只</td>
-            <td class="num amber">{{ h.summary?.total_recommend_amount ? fmt(h.summary.total_recommend_amount) : '-' }}</td>
-            <td class="num">{{ h.summary?.usage_pct != null ? h.summary.usage_pct.toFixed(1) + '%' : '-' }}</td>
-            <td><button class="btn-link" @click="loadHistory(h.id)">查看详情</button></td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-if="!historyList.length" class="empty-state" style="padding:28px">
+        <div class="empty-icon">◷</div>
+        暂无历史选股记录
+      </div>
+      <div v-else class="history-picker-body">
+        <label class="history-label">选择一次选股执行时间</label>
+        <select class="history-select" :value="selectedHistoryId" @change="selectHistory">
+          <option value="">最新选股结果</option>
+          <option v-for="h in historyList" :key="h.id" :value="h.id">
+            {{ fmtHistoryTime(h.screened_at) }} · {{ h.mode === 'real' ? '实盘' : '模拟' }} · {{ h.total }} 只
+          </option>
+        </select>
+        <div v-if="selectedHistory" class="history-meta">
+          <span>候选 {{ selectedHistory.total }} 只</span>
+          <span>建议买入 {{ selectedHistory.summary?.total_recommend_amount ? fmt(selectedHistory.summary.total_recommend_amount) : '-' }}</span>
+          <span>资金使用率 {{ selectedHistory.summary?.usage_pct != null ? selectedHistory.summary.usage_pct.toFixed(1) + '%' : '-' }}</span>
+        </div>
+      </div>
     </div>
 
-    <template v-if="!showHistory">
     <!-- 说明卡 -->
     <div class="card" style="margin-bottom:16px;padding:16px 20px">
       <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px;color:var(--text-dim)">
@@ -54,6 +51,39 @@
         <span data-tip="候选股将自动加入当日分析队列，由多智能体进行深度 AI 分析">◉ 自动深度分析</span>
         <span data-tip="筛选规则：成交额≥5000万、量比≥1.2、排除ST、涨跌幅在合理范围">◳ 规则可在配置页调整</span>
         <span data-tip="选股结果存入 MongoDB，支持历史查询">◐ 结果持久化</span>
+      </div>
+    </div>
+
+    <!-- 多轮深度对比结论 -->
+    <div v-if="comparison" class="card comparison-card">
+      <div class="card-header">
+        多轮深度对比结论
+        <span class="tag tag-pass">{{ validRounds || 0 }}/{{ rounds || 0 }} 轮有效</span>
+      </div>
+      <div class="comparison-body">
+        <p class="comparison-conclusion">{{ comparison.conclusion }}</p>
+        <div v-if="comparison.position_advice || comparison.execution_order?.length" class="ai-review-strip">
+          <span v-if="comparison.position_advice">仓位建议：{{ comparison.position_advice }}</span>
+          <span v-if="comparison.execution_order?.length">执行顺序：{{ comparison.execution_order.join(' → ') }}</span>
+        </div>
+        <div class="comparison-groups">
+          <div class="comparison-group">
+            <label>优先买入</label>
+            <strong>{{ codeList(comparison.stable_codes) }}</strong>
+          </div>
+          <div class="comparison-group">
+            <label>重点观察</label>
+            <strong>{{ codeList(comparison.watch_codes) }}</strong>
+          </div>
+          <div class="comparison-group">
+            <label>谨慎观察</label>
+            <strong>{{ codeList(comparison.cautious_codes) }}</strong>
+          </div>
+        </div>
+        <div v-if="comparison.risk_notes?.length" class="risk-list">
+          <label>AI 风险复核</label>
+          <span v-for="(note, i) in comparison.risk_notes" :key="i">{{ note }}</span>
+        </div>
       </div>
     </div>
 
@@ -85,13 +115,14 @@
       <div class="card-header">
         {{ selectedHistoryId ? '历史选股结果' : '最新选股结果' }}
         <span class="num" style="color:var(--amber)">{{ candidates.length }} 只</span>
+        <span v-if="analysisType === 'multi_round'" class="tag tag-pass">多轮综合</span>
         <span v-if="screenedAt" class="screened-time">{{ screenedAt }}</span>
         <button v-if="selectedHistoryId" class="btn-link" style="margin-left:auto" @click="backToLatest">返回最新</button>
       </div>
 
-      <div v-if="running" style="padding:48px;text-align:center;color:var(--amber);font-family:var(--font-num);letter-spacing:2px">
+      <div v-if="running || deepRunning" style="padding:48px;text-align:center;color:var(--amber);font-family:var(--font-num);letter-spacing:2px">
         <div style="font-size:28px;animation:pulse 1s infinite">◈</div>
-        <div style="margin-top:12px;font-size:12px">正在扫描全市场...</div>
+        <div style="margin-top:12px;font-size:12px">{{ deepRunning ? '正在多轮选股并做深度对比...' : '正在扫描全市场...' }}</div>
       </div>
 
       <table class="data-table" v-else-if="candidates.length">
@@ -140,6 +171,17 @@
                       <span class="tag tag-hold">{{ typeLabel(c.instrument_type) }}</span>
                     </div>
                     <p class="reason">{{ c.recommend_reason || '暂无推荐理由' }}</p>
+                    <div v-if="c.multi_round" class="multi-round-box">
+                      <div class="section-title">多轮稳定性</div>
+                      <div class="multi-round-grid">
+                        <div><label>出现次数</label><strong>{{ c.multi_round.appear_count }}/{{ c.multi_round.valid_rounds }}</strong></div>
+                        <div><label>平均排名</label><strong>{{ c.multi_round.avg_rank }}</strong></div>
+                        <div><label>稳定分</label><strong>{{ scorePct(c.multi_round.stability_score) }}</strong></div>
+                        <div><label>最终判断</label><strong>{{ c.multi_round.ai_decision || c.multi_round.decision }}</strong></div>
+                      </div>
+                      <p>{{ c.multi_round.reason }}</p>
+                      <p v-if="c.multi_round.ai_reason" class="ai-candidate-review">AI复核：{{ c.multi_round.ai_reason }}</p>
+                    </div>
                     <div v-if="c.detail?.score_reason" class="factor-summary">{{ c.detail.score_reason }}</div>
                     <div class="metric-grid">
                       <div class="metric">
@@ -223,7 +265,6 @@
         暂无选股结果，点击「立即选股」开始扫描
       </div>
     </div>
-    </template><!-- v-if="!showHistory" -->
   </div>
 </template>
 
@@ -235,14 +276,24 @@ import { useModeStore } from '../stores/mode'
 const candidates = ref([])
 const summary    = ref({})
 const screenedAt = ref('')
+const screenedAtRaw = ref('')
 const running    = ref(false)
+const deepRunning = ref(false)
 const modeStore  = useModeStore()
 const expandedCode = ref('')
+const analysisType = ref('single')
+const rounds = ref(null)
+const validRounds = ref(null)
+const comparison = ref(null)
 
 // ── 历史相关 ────────────────────────────────
 const showHistory = ref(false)
 const historyList = ref([])
 const selectedHistoryId = ref('')
+
+const selectedHistory = computed(() => {
+  return historyList.value.find(h => h.id === selectedHistoryId.value) || null
+})
 
 const usageLevel = computed(() => {
   const p = summary.value.usage_pct || 0
@@ -267,10 +318,20 @@ function _applyResult(data) {
     candidates.value = data
     summary.value = {}
     screenedAt.value = ''
+    screenedAtRaw.value = ''
+    analysisType.value = 'single'
+    rounds.value = null
+    validRounds.value = null
+    comparison.value = null
   } else {
     candidates.value = data.candidates || []
     summary.value = data.summary || {}
+    screenedAtRaw.value = data.screened_at || ''
     screenedAt.value = data.screened_at ? formatTime(data.screened_at) : ''
+    analysisType.value = data.analysis_type || 'single'
+    rounds.value = data.rounds || null
+    validRounds.value = data.valid_rounds || null
+    comparison.value = data.comparison || null
   }
   expandedCode.value = candidates.value[0]?.code || ''
 }
@@ -303,14 +364,54 @@ async function runScreen() {
   }
 }
 
+async function runDeepScreen() {
+  deepRunning.value = true
+  selectedHistoryId.value = ''
+  showHistory.value = false
+  const previousTime = screenedAtRaw.value
+  try {
+    await api.screenDeep(modeStore.mode)
+    await waitForDeepResult(previousTime)
+  } finally {
+    deepRunning.value = false
+  }
+}
+
+async function waitForDeepResult(previousTime) {
+  for (let i = 0; i < 120; i++) {
+    await new Promise(r => setTimeout(r, 5000))
+    const res = await api.getScreening(modeStore.mode)
+    const data = res.data || {}
+    const nextTime = data.screened_at || ''
+    if (data.analysis_type === 'multi_round' && nextTime !== previousTime) {
+      _applyResult(data)
+      return
+    }
+  }
+  await load()
+}
+
 async function toggleHistory() {
   showHistory.value = !showHistory.value
   if (showHistory.value) {
-    try {
-      const res = await api.getScreeningHistory(modeStore.mode)
-      historyList.value = res.data || []
-    } catch { historyList.value = [] }
+    await loadHistoryList()
   }
+}
+
+async function loadHistoryList() {
+  try {
+    const res = await api.getScreeningHistory(modeStore.mode)
+    historyList.value = res.data || []
+  } catch { historyList.value = [] }
+}
+
+async function selectHistory(e) {
+  const id = e.target.value
+  if (!id) {
+    backToLatest()
+    return
+  }
+  await loadHistory(id)
 }
 
 async function loadHistory(id) {
@@ -385,6 +486,10 @@ function scorePct(v) {
   return v != null ? `${(Number(v) * 100).toFixed(0)}分` : '-'
 }
 
+function codeList(items) {
+  return items?.length ? items.join('、') : '-'
+}
+
 function modelExtensions(c) {
   const items = c.qbot_model_extensions || c.detail?.qbot_model_extensions || []
   return items.length ? items.join('、') : '暂无'
@@ -422,6 +527,18 @@ function sentimentTag(s) {
 <style scoped>
 /* ── 资金汇总卡片 ─────────────────────────────────── */
 .summary-card { margin-bottom:16px;padding:18px 22px; }
+.comparison-card { margin-bottom:16px; }
+.comparison-body { padding:16px 20px; }
+.comparison-conclusion { margin:0 0 14px;color:var(--text);font-size:13px;line-height:1.7; }
+.ai-review-strip { display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px;color:var(--amber);font-size:12px;line-height:1.6; }
+.ai-review-strip span { border:1px solid rgba(240,165,0,0.24);border-radius:6px;padding:7px 10px;background:rgba(240,165,0,0.06); }
+.comparison-groups { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px; }
+.comparison-group { border:1px solid var(--border);border-radius:6px;padding:10px 12px;background:rgba(255,255,255,0.03); }
+.comparison-group label { display:block;color:var(--text-dim);font-size:11px;margin-bottom:6px; }
+.comparison-group strong { color:var(--amber);font-family:var(--font-num);font-size:12px;line-height:1.5;word-break:break-all; }
+.risk-list { margin-top:12px;display:flex;flex-direction:column;gap:6px; }
+.risk-list label { color:var(--text-dim);font-size:11px; }
+.risk-list span { color:var(--text);font-size:12px;line-height:1.5; }
 .summary-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px; }
 .summary-item { display:flex;flex-direction:column;gap:4px; }
 .summary-item label { font-size:11px;color:var(--text-dim);letter-spacing:0.5px; }
@@ -439,9 +556,14 @@ function sentimentTag(s) {
 .btn-dim:hover { color:var(--text);border-color:var(--amber); }
 .btn-link { background:none;border:none;color:var(--amber);cursor:pointer;font-size:12px;padding:2px 6px;text-decoration:underline; }
 .btn-link:hover { color:var(--text); }
-.history-row { cursor:default;transition:background .15s ease; }
-.history-row:hover { background:rgba(240,165,0,0.06); }
-.history-row.active { background:rgba(240,165,0,0.1); }
+.history-picker { margin-bottom:16px; }
+.history-picker-body { display:grid;grid-template-columns:minmax(220px,320px) 1fr;gap:12px 16px;align-items:center;padding:16px 20px; }
+.history-label { color:var(--text-dim);font-size:12px; }
+.history-select { width:100%;height:34px;border:1px solid var(--border);border-radius:6px;background:rgba(255,255,255,0.04);color:var(--text);padding:0 10px;font-family:var(--font-num);outline:none; }
+.history-select:focus { border-color:var(--amber); }
+.history-select option { background:#151515;color:#f5f5f5; }
+.history-meta { grid-column:1 / -1;display:flex;flex-wrap:wrap;gap:16px;color:var(--text-dim);font-size:12px; }
+.history-meta span { color:var(--text-dim); }
 @media (max-width:900px) { .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 
 .screen-row { cursor:pointer; transition:background .15s ease; }
@@ -467,6 +589,13 @@ function sentimentTag(s) {
 .factor-bar { height:3px;border-radius:2px;background:rgba(255,255,255,0.08);overflow:hidden; }
 .factor-bar span { display:block;height:100%;border-radius:2px;background:var(--amber); }
 .strategy-box { margin-top:12px;border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:rgba(255,255,255,0.03); }
+.multi-round-box { margin:0 0 12px;border:1px solid rgba(240,165,0,0.28);border-radius:6px;padding:12px 14px;background:rgba(240,165,0,0.06); }
+.multi-round-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px; }
+.multi-round-grid div { border:1px solid var(--border);border-radius:6px;padding:8px 10px;background:rgba(255,255,255,0.025); }
+.multi-round-grid label { display:block;color:var(--text-dim);font-size:11px;margin-bottom:5px; }
+.multi-round-grid strong { color:var(--text);font-family:var(--font-num);font-size:13px; }
+.multi-round-box p { margin:0;color:var(--text);font-size:12px;line-height:1.6; }
+.multi-round-box .ai-candidate-review { margin-top:6px;color:var(--amber); }
 .section-title { margin-bottom:8px;color:var(--text-dim);font-size:11px;font-family:var(--font-num);letter-spacing:1px;text-transform:uppercase; }
 .strategy-summary { display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:13px;line-height:1.6; }
 .strategy-summary strong { color:var(--amber);font-family:var(--font-num);font-size:18px; }
@@ -494,5 +623,7 @@ function sentimentTag(s) {
   .detail-side { border-left:0;border-top:1px solid var(--border);padding-left:0;padding-top:14px; }
   .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .factor-grid { grid-template-columns:1fr; }
+  .comparison-groups,
+  .multi-round-grid { grid-template-columns:1fr; }
 }
 </style>

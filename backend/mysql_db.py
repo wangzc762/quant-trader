@@ -223,6 +223,60 @@ def adjust_cash_for_trade(amount: float):
                 """, (amount,))
     except Exception as e:
         logger.error(f"调整可用资金失败: {e}")
+        raise
+
+
+def recalc_account_summary():
+    """交易后重算持仓市值、成本、盈亏，保持账户汇总和 holdings 同步。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT
+                        COALESCE(SUM(cost_amount), 0) AS total_cost,
+                        COALESCE(SUM(current_amount), 0) AS total_value
+                    FROM holdings
+                """)
+                row = cur.fetchone() or {}
+                total_cost = float(row.get("total_cost") or 0)
+                total_value = float(row.get("total_value") or 0)
+                profit = round(total_value - total_cost, 2)
+                pct = round(profit / total_cost * 100, 4) if total_cost else 0
+                cur.execute("""
+                    UPDATE account_summary SET
+                        total_current_value=%s,
+                        total_profit_loss=%s,
+                        profit_pct=%s,
+                        update_time=NOW()
+                    WHERE id=1
+                """, (round(total_value, 2), profit, pct))
+    except Exception as e:
+        logger.error(f"重算账户汇总失败: {e}")
+        raise
+
+
+def reset_real_account(cash: float):
+    """清空当前持仓并校准账户现金。保留交易流水。"""
+    cash = round(float(cash), 2)
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM holdings")
+                cur.execute("DELETE FROM daily_profit_loss")
+                cur.execute("""
+                    UPDATE account_summary SET
+                        total_investment=%s,
+                        available_cash=%s,
+                        total_current_value=0,
+                        total_profit_loss=0,
+                        profit_pct=0,
+                        update_time=NOW()
+                    WHERE id=1
+                """, (cash, cash))
+        logger.info("实盘账户已重置：cash=%s，holdings/daily_profit_loss 已清空", cash)
+    except Exception as e:
+        logger.error(f"重置实盘账户失败: {e}")
+        raise
 
 
 def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:

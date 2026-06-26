@@ -3,16 +3,19 @@
 候选股由调度器喂给 TradingAgents-CN 做深度分析。
 """
 import logging
+import json
+import re
 from datetime import datetime, date
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 
-def run_screening(mode: str = "sim") -> list[str]:
+def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False):
     """
     执行选股，返回候选股代码列表。
-    同时将结果写入 MongoDB quant_trader.screening_results。
+    默认将结果写入 MongoDB quant_trader.screening_results。
+    save=False 时只返回本轮结果，不落库；用于多轮深度对比的中间轮次。
     """
     from backend.config import get_config
     # 每轮选股重置 AkShare 熔断计数
@@ -38,6 +41,8 @@ def run_screening(mode: str = "sim") -> list[str]:
     enabled_types   = set(cfg.get("instrument_types") or ["stock"])
     available_cash  = _get_available_cash(mode)
     max_position_pct = _get_max_position_pct()
+    max_stocks = _get_max_stocks()
+    deploy_cash_pct = _get_deploy_cash_pct()
     lot_size = _get_lot_size()
     strategy_pool_size = int(cfg.get("strategy_pool_size", max(top_n * 3, top_n)))
 
@@ -114,14 +119,22 @@ def run_screening(mode: str = "sim") -> list[str]:
     candidates = _apply_llm_news_assessment(candidates)
     candidates = _attach_recommendations(
         candidates, available_cash=available_cash,
-        max_position_pct=max_position_pct, lot_size=lot_size,
+        max_position_pct=max_position_pct,
+        max_stocks=max_stocks,
+        deploy_cash_pct=deploy_cash_pct,
+        lot_size=lot_size,
     )
+    candidates = _apply_recent_signal_conflicts(candidates, mode)
     codes = candidates["code"].tolist()
 
     # ── 写入 MongoDB ───────────────────────────────────────────────
-    _save_to_mongo(candidates, codes, mode)
+    result_doc = _build_screening_doc(candidates, codes, mode)
+    if save:
+        _insert_screening_doc(result_doc)
 
     logger.info(f"选股完成，候选股 {len(codes)} 只: {codes}")
+    if return_result:
+        return result_doc
     return codes
 
 
@@ -166,6 +179,10 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
             "screened_at": str(doc.get("screened_at", "")),
             "date":       doc.get("date", ""),
             "total":      doc.get("total", 0),
+            "analysis_type": doc.get("analysis_type", "single"),
+            "rounds": doc.get("rounds"),
+            "valid_rounds": doc.get("valid_rounds"),
+            "comparison": doc.get("comparison"),
         }
     except Exception as e:
         logger.warning(f"读取选股结果失败: {e}")
@@ -242,82 +259,471 @@ def get_screening_by_id(screening_id: str) -> dict:
             "screened_at": str(doc.get("screened_at", "")),
             "date":       doc.get("date", ""),
             "total":      doc.get("total", 0),
+            "analysis_type": doc.get("analysis_type", "single"),
+            "rounds": doc.get("rounds"),
+            "valid_rounds": doc.get("valid_rounds"),
+            "comparison": doc.get("comparison"),
         }
     except Exception as e:
         logger.warning(f"按ID读取选股结果失败: {e}")
         return {"candidates": [], "summary": {}}
 
 
+def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None) -> dict:
+    """
+    连续执行多轮选股，中间轮次不落库，只将最终综合结果写入 MongoDB。
+
+    最终结果会把多轮候选按出现频率、平均排名、评分稳定性、策略共振和资金建议一致性排序。
+    """
+    if rounds is None:
+        from backend.config import get_config
+        rounds = get_config().get("screening", {}).get("deep_rounds", 3)
+    rounds = max(2, min(int(rounds or 3), 10))
+    snapshots = []
+    for idx in range(rounds):
+        logger.info("多轮深度选股：开始第 %s/%s 轮（不落库）", idx + 1, rounds)
+        doc = run_screening(mode=mode, save=False, return_result=True)
+        if doc and doc.get("candidates"):
+            doc["round_index"] = idx + 1
+            snapshots.append(doc)
+
+    final_doc = _build_multi_round_doc(mode, rounds, snapshots)
+    _insert_screening_doc(final_doc)
+    logger.info(
+        "多轮深度选股完成：有效轮次 %s/%s，最终候选 %s 只",
+        len(snapshots), rounds, final_doc.get("total", 0),
+    )
+    return final_doc
+
+
 # ── 私有辅助 ──────────────────────────────────────────────────────
 
-def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
+def _build_screening_doc(df, codes: list[str], mode: str = "sim") -> dict:
+    records = []
+    for _, row in df.iterrows():
+        records.append(_clean_value({
+            "code":      str(row.get("code", "")),
+            "name":      str(row.get("name", "")),
+            "instrument_type": row.get("_itype"),
+            "price":     row.get("price"),
+            "pct_chg":   row.get("pct_chg"),
+            "amount":    row.get("amount"),
+            "amount_is_proxy": row.get("amount_is_proxy"),
+            "vol_ratio": row.get("vol_ratio"),
+            "pe":        row.get("pe"),
+            "pb":        row.get("pb"),
+            "total_mv":  row.get("total_mv"),
+            "score":     row.get("score"),
+            "factor_scores": row.get("factor_scores"),
+            "qbot_strategy_score": row.get("qbot_strategy_score"),
+            "qbot_strategy_summary": row.get("qbot_strategy_summary"),
+            "qbot_strategy_signals": row.get("qbot_strategy_signals"),
+            "qbot_model_extensions": row.get("qbot_model_extensions"),
+            "news_sentiment_score": row.get("news_sentiment_score"),
+            "news_sentiment_summary": row.get("news_sentiment_summary"),
+            "news_headlines": row.get("news_headlines"),
+            "news_llm_sentiment": row.get("news_llm_sentiment"),
+            "news_llm_risk_flag": row.get("news_llm_risk_flag"),
+            "news_llm_summary": row.get("news_llm_summary"),
+            "recommend_amount": row.get("recommend_amount"),
+            "recommend_quantity": row.get("recommend_quantity"),
+            "recommend_lots": row.get("recommend_lots"),
+            "recommend_weight_pct": row.get("recommend_weight_pct"),
+            "available_cash": row.get("available_cash"),
+            "can_buy": row.get("can_buy"),
+            "recommend_reason": row.get("recommend_reason"),
+            "detail": row.get("detail"),
+        }))
+
+    return _screening_doc_from_records(records, codes, mode)
+
+
+def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str,
+                                extra: Optional[dict] = None) -> dict:
+    total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
+    avail = float(records[0].get("available_cash") or 0) if records else 0
+    remaining = avail - total_recommend
+    buy_count = sum(1 for r in records if r.get("can_buy"))
+    doc = {
+        "screened_at": datetime.now(),
+        "date":        date.today().isoformat(),
+        "mode":        mode,
+        "total":       len(codes),
+        "candidates":  _clean_value(records),
+        "summary": {
+            "available_cash":         round(avail, 2),
+            "total_recommend_amount": round(total_recommend, 2),
+            "remaining_cash":         round(remaining, 2),
+            "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
+            "buy_count":              buy_count,
+            "total_count":            len(records),
+        },
+    }
+    if extra:
+        doc.update(_clean_value(extra))
+    return doc
+
+
+def _insert_screening_doc(doc: dict):
     from backend.db import get_db
     db = get_db()
     if db is None:
-        return
+        return None
     try:
-        records = []
-        for _, row in df.iterrows():
-            records.append(_clean_value({
-                "code":      str(row.get("code", "")),
-                "name":      str(row.get("name", "")),
-                "instrument_type": row.get("_itype"),
-                "price":     row.get("price"),
-                "pct_chg":   row.get("pct_chg"),
-                "amount":    row.get("amount"),
-                "amount_is_proxy": row.get("amount_is_proxy"),
-                "vol_ratio": row.get("vol_ratio"),
-                "pe":        row.get("pe"),
-                "pb":        row.get("pb"),
-                "total_mv":  row.get("total_mv"),
-                "score":     row.get("score"),
-                "factor_scores": row.get("factor_scores"),
-                "qbot_strategy_score": row.get("qbot_strategy_score"),
-                "qbot_strategy_summary": row.get("qbot_strategy_summary"),
-                "qbot_strategy_signals": row.get("qbot_strategy_signals"),
-                "qbot_model_extensions": row.get("qbot_model_extensions"),
-                "news_sentiment_score": row.get("news_sentiment_score"),
-                "news_sentiment_summary": row.get("news_sentiment_summary"),
-                "news_headlines": row.get("news_headlines"),
-                "news_llm_sentiment": row.get("news_llm_sentiment"),
-                "news_llm_risk_flag": row.get("news_llm_risk_flag"),
-                "news_llm_summary": row.get("news_llm_summary"),
-                "recommend_amount": row.get("recommend_amount"),
-                "recommend_quantity": row.get("recommend_quantity"),
-                "recommend_lots": row.get("recommend_lots"),
-                "recommend_weight_pct": row.get("recommend_weight_pct"),
-                "available_cash": row.get("available_cash"),
-                "can_buy": row.get("can_buy"),
-                "recommend_reason": row.get("recommend_reason"),
-                "detail": row.get("detail"),
-            }))
-        # ── 汇总统计 ──────────────────────────────────────
-        total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
-        avail = float(records[0].get("available_cash") or 0) if records else 0
-        remaining = avail - total_recommend
-        buy_count = sum(1 for r in records if r.get("can_buy"))
-
-        db["screening_results"].insert_one({
-            "screened_at": datetime.now(),
-            "date":        date.today().isoformat(),
-            "mode":        mode,
-            "total":       len(codes),
-            "candidates":  records,
-            "summary": {
-                "available_cash":         round(avail, 2),
-                "total_recommend_amount": round(total_recommend, 2),
-                "remaining_cash":         round(remaining, 2),
-                "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
-                "buy_count":              buy_count,
-                "total_count":            len(records),
-            },
-        })
+        result = db["screening_results"].insert_one(_clean_value(doc))
+        return result.inserted_id
     except Exception as e:
         logger.warning(f"写入 MongoDB 失败: {e}")
+        return None
+
+
+def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
+    return _insert_screening_doc(_build_screening_doc(df, codes, mode))
+
+
+def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict]) -> dict:
+    if not snapshots:
+        return _screening_doc_from_records([], [], mode, {
+            "analysis_type": "multi_round",
+            "rounds": rounds,
+            "valid_rounds": 0,
+            "comparison": {
+                "conclusion": "多轮选股未获得有效候选，建议检查行情源、筛选条件或稍后重试。",
+                "stable_codes": [],
+                "watch_codes": [],
+                "dropped_codes": [],
+            },
+        })
+
+    buckets = {}
+    max_rank = max((len(s.get("candidates", [])) for s in snapshots), default=1) or 1
+    for snap in snapshots:
+        round_index = snap.get("round_index")
+        for rank, item in enumerate(snap.get("candidates", []), start=1):
+            code = item.get("code")
+            if not code:
+                continue
+            stat = buckets.setdefault(code, {
+                "code": code,
+                "name": item.get("name", ""),
+                "items": [],
+                "ranks": [],
+                "rounds": [],
+            })
+            stat["items"].append(item)
+            stat["ranks"].append(rank)
+            stat["rounds"].append(round_index)
+
+    rows = []
+    for code, stat in buckets.items():
+        items = stat["items"]
+        representative = dict(items[-1])
+        appear_count = len(items)
+        appear_rate = appear_count / max(len(snapshots), 1)
+        ranks = stat["ranks"]
+        avg_rank = sum(ranks) / len(ranks)
+        rank_score = max(0.0, 1 - (avg_rank - 1) / max(max_rank - 1, 1))
+        scores = [_to_float(i.get("score")) for i in items if _to_float(i.get("score")) is not None]
+        avg_score = sum(scores) / len(scores) if scores else 0
+        score_range = max(scores) - min(scores) if len(scores) > 1 else 0
+        score_consistency = max(0.0, 1 - score_range / max(abs(avg_score), 1))
+        qbot_scores = [_to_float(i.get("qbot_strategy_score")) for i in items if _to_float(i.get("qbot_strategy_score")) is not None]
+        avg_qbot = sum(qbot_scores) / len(qbot_scores) if qbot_scores else 0
+        news_scores = [_to_float(i.get("news_sentiment_score")) for i in items if _to_float(i.get("news_sentiment_score")) is not None]
+        avg_news = sum(news_scores) / len(news_scores) if news_scores else None
+        rec_amounts = [_to_float(i.get("recommend_amount")) or 0 for i in items]
+        rec_qtys = [int(i.get("recommend_quantity") or 0) for i in items]
+        avg_recommend_amount = sum(rec_amounts) / len(rec_amounts) if rec_amounts else 0
+        avg_recommend_quantity = int(sum(rec_qtys) / len(rec_qtys)) if rec_qtys else 0
+        stability_score = (
+            appear_rate * 0.45 +
+            rank_score * 0.25 +
+            score_consistency * 0.15 +
+            max(0.0, min(avg_qbot or 0, 1.0)) * 0.15
+        )
+        decision = _multi_round_decision(stability_score, appear_count, len(snapshots), representative)
+        representative.update({
+            "multi_round": {
+                "appear_count": appear_count,
+                "valid_rounds": len(snapshots),
+                "appear_rate": round(appear_rate * 100, 1),
+                "rounds": stat["rounds"],
+                "ranks": ranks,
+                "avg_rank": round(avg_rank, 2),
+                "best_rank": min(ranks),
+                "avg_score": round(avg_score, 4),
+                "score_range": round(score_range, 4),
+                "score_consistency": round(score_consistency * 100, 1),
+                "avg_qbot_strategy_score": round(avg_qbot, 4) if qbot_scores else None,
+                "avg_news_sentiment_score": round(avg_news, 4) if avg_news is not None else None,
+                "avg_recommend_amount": round(avg_recommend_amount, 2),
+                "avg_recommend_quantity": avg_recommend_quantity,
+                "stability_score": round(stability_score, 4),
+                "decision": decision["label"],
+                "reason": decision["reason"],
+            },
+            "recommend_amount": round(avg_recommend_amount, 2),
+            "recommend_quantity": avg_recommend_quantity,
+            "recommend_reason": decision["reason"],
+        })
+        rows.append(representative)
+
+    rows.sort(key=lambda r: (
+        r.get("multi_round", {}).get("stability_score", 0),
+        r.get("multi_round", {}).get("appear_count", 0),
+        -(r.get("multi_round", {}).get("avg_rank", 99)),
+    ), reverse=True)
+    final_rows = rows[:max_rank]
+    codes = [r.get("code") for r in final_rows if r.get("code")]
+    conclusion = _multi_round_conclusion(final_rows, len(snapshots), rounds)
+    ai_review = _llm_multi_round_review(final_rows, conclusion, mode, len(snapshots), rounds)
+    if ai_review:
+        conclusion = _merge_ai_multi_round_review(conclusion, final_rows, ai_review)
+    extra = {
+        "analysis_type": "multi_round",
+        "rounds": rounds,
+        "valid_rounds": len(snapshots),
+        "source_screened_at": [s.get("screened_at") for s in snapshots],
+        "comparison": conclusion,
+    }
+    return _screening_doc_from_records(final_rows, codes, mode, extra)
+
+
+def _multi_round_decision(stability_score: float, appear_count: int, valid_rounds: int, item: dict) -> dict:
+    can_buy = bool(item.get("can_buy"))
+    signal_conflict = (item.get("detail") or {}).get("signal_conflict") if isinstance(item.get("detail"), dict) else None
+    if signal_conflict:
+        label = "冲突观察"
+    elif appear_count == valid_rounds and stability_score >= 0.72 and can_buy:
+        label = "优先买入"
+    elif stability_score >= 0.58 and can_buy:
+        label = "重点观察"
+    elif stability_score >= 0.42:
+        label = "谨慎观察"
+    else:
+        label = "暂不采用"
+    reason = (
+        f"{label}：{valid_rounds} 轮中出现 {appear_count} 次，"
+        f"综合稳定分 {stability_score * 100:.0f} 分。"
+    )
+    if item.get("qbot_strategy_summary"):
+        reason += f" 策略共振：{item.get('qbot_strategy_summary')}。"
+    if item.get("news_llm_risk_flag"):
+        reason += " 新闻研判存在风险预警，仓位需压低。"
+    if signal_conflict:
+        reason += f" 但近期存在卖出信号（{signal_conflict.get('created_at')}），本轮不建议直接买入。"
+    return {"label": label, "reason": reason}
+
+
+def _multi_round_conclusion(rows: list[dict], valid_rounds: int, requested_rounds: int) -> dict:
+    stable = [r for r in rows if r.get("multi_round", {}).get("decision") == "优先买入"]
+    watch = [r for r in rows if r.get("multi_round", {}).get("decision") == "重点观察"]
+    cautious = [r for r in rows if r.get("multi_round", {}).get("decision") in ("谨慎观察", "冲突观察")]
+    if stable:
+        lead = "多轮结果存在稳定候选，建议优先关注高频出现且排名靠前的标的。"
+    elif watch:
+        lead = "多轮结果有可观察候选，但稳定性还没有达到直接买入级别。"
+    elif cautious:
+        lead = "多轮结果分歧较大，当前更适合等待下一次确认。"
+    else:
+        lead = "多轮结果没有形成有效共识，暂不建议根据本次选股新增仓位。"
+    top_names = "、".join(f"{r.get('name')}({r.get('code')})" for r in rows[:3])
+    if top_names:
+        lead += f" 本次综合排序靠前：{top_names}。"
+    return {
+        "requested_rounds": requested_rounds,
+        "valid_rounds": valid_rounds,
+        "conclusion": lead,
+        "stable_codes": [r.get("code") for r in stable],
+        "watch_codes": [r.get("code") for r in watch],
+        "cautious_codes": [r.get("code") for r in cautious],
+    }
+
+
+def _llm_multi_round_review(rows: list[dict], comparison: dict, mode: str,
+                            valid_rounds: int, requested_rounds: int) -> Optional[dict]:
+    """让 LLM 只基于多轮结构化结果做复核解释，不重算原始排名。"""
+    if not rows:
+        return None
+
+    payload = {
+        "mode": mode,
+        "requested_rounds": requested_rounds,
+        "valid_rounds": valid_rounds,
+        "program_conclusion": comparison,
+        "candidates": [_candidate_for_llm(r) for r in rows[:8]],
+    }
+    prompt = (
+        "你是A股/ETF量化交易复核助手。程序已经完成多轮选股、稳定性排序和资金测算，"
+        "你只能基于输入JSON做解释、风险复核和执行顺序，不得编造外部事实、新闻、财报或未来涨跌。\n\n"
+        "复核原则：\n"
+        "1. 不要推翻程序排序，只能在风险明显时降低建议强度。\n"
+        "2. 优先考虑多轮都出现、平均排名靠前、稳定分高、策略共振较好、新闻风险低的标的。\n"
+        "3. 如果多轮分歧大、新闻有风险预警、资金不足或建议数量为0，必须降低建议强度。\n"
+        "4. 输出要简洁、可执行，不要使用Markdown表格。\n\n"
+        "请严格返回一个JSON对象，不要输出任何解释、Markdown或代码块。格式：\n"
+        "{\n"
+        '  "ai_summary": "总体结论，80字以内",\n'
+        '  "position_advice": "整体仓位建议，60字以内",\n'
+        '  "execution_order": ["代码1", "代码2"],\n'
+        '  "risk_notes": ["风险提示1", "风险提示2"],\n'
+        '  "candidate_reviews": [\n'
+        '    {"code": "6位代码", "ai_decision": "优先买入/重点观察/谨慎观察/冲突观察/暂不采用", "ai_reason": "≤80字"}\n'
+        "  ]\n"
+        "}\n\n"
+        f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+
+    try:
+        from backend.config import get_llm_config
+        from langchain_openai import ChatOpenAI
+
+        llm_cfg = get_llm_config()
+        llm = ChatOpenAI(
+            model=llm_cfg["quick_model"],
+            base_url=llm_cfg["base_url"],
+            api_key=llm_cfg["api_key"],
+            temperature=0.2,
+            max_tokens=3000,
+        )
+        response = llm.invoke(prompt)
+        content = _llm_content_to_text(response.content)
+        data = _parse_llm_json_object(content)
+        if data is None and content:
+            repair_prompt = (
+                "下面内容本应是JSON但解析失败。请只返回修复后的JSON对象，不要输出其他文字：\n"
+                f"{content[:4000]}"
+            )
+            repaired = _llm_content_to_text(llm.invoke(repair_prompt).content)
+            data = _parse_llm_json_object(repaired)
+        if not isinstance(data, dict):
+            logger.warning("LLM 多轮选股复核返回不可解析内容: %s", content[:300] if content else "<empty>")
+            return None
+        logger.info("LLM 多轮选股复核完成")
+        return data
+    except Exception as e:
+        logger.warning("LLM 多轮选股复核失败（使用程序结论）: %s", e)
+        return None
+
+
+def _llm_content_to_text(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or ""))
+            else:
+                parts.append(str(item))
+        return "\n".join(p for p in parts if p).strip()
+    return str(content).strip()
+
+
+def _parse_llm_json_object(content: str) -> Optional[dict]:
+    if not content:
+        return None
+    text = content.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence:
+        text = fence.group(1).strip()
+    text = re.sub(r"^\s*<think>[\s\S]*?</think>\s*", "", text, flags=re.IGNORECASE).strip()
+    candidates = [text]
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def _candidate_for_llm(row: dict) -> dict:
+    mr = row.get("multi_round", {}) or {}
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    return {
+        "code": row.get("code"),
+        "name": row.get("name"),
+        "program_decision": mr.get("decision"),
+        "program_reason": mr.get("reason"),
+        "appear_count": mr.get("appear_count"),
+        "valid_rounds": mr.get("valid_rounds"),
+        "appear_rate": mr.get("appear_rate"),
+        "avg_rank": mr.get("avg_rank"),
+        "best_rank": mr.get("best_rank"),
+        "stability_score": mr.get("stability_score"),
+        "avg_score": mr.get("avg_score"),
+        "score_consistency": mr.get("score_consistency"),
+        "avg_qbot_strategy_score": mr.get("avg_qbot_strategy_score"),
+        "avg_news_sentiment_score": mr.get("avg_news_sentiment_score"),
+        "price": row.get("price"),
+        "pct_chg": row.get("pct_chg"),
+        "amount": row.get("amount"),
+        "vol_ratio": row.get("vol_ratio"),
+        "recommend_amount": row.get("recommend_amount"),
+        "recommend_quantity": row.get("recommend_quantity"),
+        "can_buy": row.get("can_buy"),
+        "qbot_strategy_summary": row.get("qbot_strategy_summary") or detail.get("qbot_strategy_summary"),
+        "news_llm_sentiment": row.get("news_llm_sentiment"),
+        "news_llm_risk_flag": row.get("news_llm_risk_flag"),
+        "news_llm_summary": row.get("news_llm_summary"),
+        "signal_conflict": detail.get("signal_conflict"),
+    }
+
+
+def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: dict) -> dict:
+    comparison = dict(comparison or {})
+    ai_summary = str(ai_review.get("ai_summary") or "").strip()
+    if ai_summary:
+        comparison["ai_summary"] = ai_summary[:180]
+        comparison["conclusion"] = ai_summary[:180]
+    position_advice = str(ai_review.get("position_advice") or "").strip()
+    if position_advice:
+        comparison["position_advice"] = position_advice[:160]
+    risk_notes = ai_review.get("risk_notes")
+    if isinstance(risk_notes, list):
+        comparison["risk_notes"] = [str(x)[:120] for x in risk_notes[:5] if str(x).strip()]
+    execution_order = ai_review.get("execution_order")
+    if isinstance(execution_order, list):
+        known_codes = {str(r.get("code")) for r in rows}
+        comparison["execution_order"] = [
+            str(code).split(".")[0].zfill(6)
+            for code in execution_order
+            if str(code).split(".")[0].zfill(6) in known_codes
+        ][:8]
+
+    reviews = ai_review.get("candidate_reviews")
+    if isinstance(reviews, list):
+        by_code = {str(r.get("code", "")).split(".")[0].zfill(6): r for r in rows}
+        for review in reviews:
+            code = str(review.get("code", "")).split(".")[0].zfill(6)
+            row = by_code.get(code)
+            if not row:
+                continue
+            mr = row.setdefault("multi_round", {})
+            ai_decision = str(review.get("ai_decision") or "").strip()
+            ai_reason = str(review.get("ai_reason") or "").strip()
+            if (row.get("detail") or {}).get("signal_conflict") and ai_decision == "优先买入":
+                ai_decision = "冲突观察"
+                ai_reason = f"近期存在卖出信号，本轮不建议直接买入。{ai_reason}".strip()
+            if ai_decision:
+                mr["ai_decision"] = ai_decision[:20]
+            if ai_reason:
+                mr["ai_reason"] = ai_reason[:180]
+                row["recommend_reason"] = f"{mr.get('reason', '')} AI复核：{mr['ai_reason']}".strip()
+    comparison["ai_reviewed"] = True
+    return comparison
 
 
 def _attach_recommendations(df, available_cash: float, max_position_pct: float,
-                            lot_size: int):
+                            max_stocks: int, deploy_cash_pct: float, lot_size: int):
     """Add buy amount/share suggestions based on available cash and ranking score."""
     if df.empty:
         return df
@@ -325,10 +731,12 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
     df = df.copy()
     available_cash = max(float(available_cash or 0), 0.0)
     max_position_pct = max(float(max_position_pct or 0.2), 0.01)
+    max_stocks = max(int(max_stocks or len(df)), 1)
+    deploy_cash_pct = min(max(float(deploy_cash_pct or 0.7), 0.05), 1.0)
     lot_size = max(int(lot_size or 100), 1)
     score_min = df["score"].min() if "score" in df.columns else 0
     score_max = df["score"].max() if "score" in df.columns else 1
-    deploy_budget = available_cash * 0.8
+    deploy_budget = available_cash * deploy_cash_pct
     max_single_amount = available_cash * max_position_pct
 
     prepared = []
@@ -338,26 +746,77 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             score_norm = (score - score_min) / (score_max - score_min)
         else:
             score_norm = 1.0
-        prepared.append((rank, row, score_norm, 0.5 + score_norm))
-
-    weight_sum = sum(item[3] for item in prepared) or 1
-    remaining = deploy_budget
-
-    rows = []
-    for rank, row, score_norm, weight in prepared:
         price = _to_float(row.get("price")) or 0
         lot_amount = price * lot_size if price > 0 else 0
-        target_budget = min(max_single_amount, deploy_budget * weight / weight_sum)
-        budget = min(target_budget, remaining)
-        quantity = int(budget // lot_amount) * lot_size if lot_amount > 0 and remaining > 0 else 0
-        if quantity <= 0 and lot_amount > 0 and lot_amount <= min(remaining, max_single_amount) and score_norm >= 0.65:
-            quantity = lot_size
+        prepared.append({
+            "rank": rank,
+            "row": row,
+            "score_norm": score_norm,
+            "weight": 0.5 + score_norm,
+            "price": price,
+            "lot_amount": lot_amount,
+            "quantity": 0,
+            "allocation_note": "",
+        })
+
+    selected = [
+        item for item in prepared
+        if item["lot_amount"] > 0
+        and item["lot_amount"] <= deploy_budget
+        and item["lot_amount"] <= max_single_amount
+    ][:max_stocks]
+    selected_ids = {id(item) for item in selected}
+    for item in prepared:
+        if item["lot_amount"] <= 0:
+            item["allocation_note"] = "价格数据不足，无法计算一手金额"
+        elif item["lot_amount"] > max_single_amount:
+            item["allocation_note"] = "一手金额超过单标仓位上限"
+        elif item["lot_amount"] > deploy_budget:
+            item["allocation_note"] = "一手金额超过本次计划动用资金"
+        elif id(item) not in selected_ids:
+            item["allocation_note"] = f"超过最多持仓数 {max_stocks} 只，本轮不分配资金"
+
+    remaining = deploy_budget
+    selected_weight_sum = sum(item["weight"] for item in selected) or 1
+    for item in selected:
+        item["target_budget"] = min(max_single_amount, deploy_budget * item["weight"] / selected_weight_sum)
+        if remaining >= item["lot_amount"]:
+            item["quantity"] = lot_size
+            remaining -= item["lot_amount"]
+
+    while selected:
+        eligible = [
+            item for item in selected
+            if item["lot_amount"] <= remaining
+            and (item["quantity"] + lot_size) * item["price"] <= max_single_amount
+        ]
+        if not eligible:
+            break
+        eligible.sort(
+            key=lambda item: (
+                max((item.get("target_budget", 0) - item["quantity"] * item["price"]) / item["lot_amount"], 0),
+                item["score_norm"],
+                -item["rank"],
+            ),
+            reverse=True,
+        )
+        chosen = eligible[0]
+        chosen["quantity"] += lot_size
+        remaining -= chosen["lot_amount"]
+
+    rows = []
+    for item in prepared:
+        rank = item["rank"]
+        row = item["row"]
+        score_norm = item["score_norm"]
+        price = item["price"]
+        lot_amount = item["lot_amount"]
+        quantity = item["quantity"]
         recommend_amount = round(quantity * price, 2) if quantity > 0 else 0.0
-        remaining = max(remaining - recommend_amount, 0.0)
         weight_pct = round(recommend_amount / available_cash * 100, 2) if available_cash else 0.0
         can_buy = bool(quantity > 0)
 
-        reasons = _recommend_reason(row, rank, score_norm, can_buy, lot_amount, available_cash)
+        reasons = _recommend_reason(row, rank, score_norm, can_buy, lot_amount, available_cash, item["allocation_note"])
         detail = {
             "rank": rank,
             "score_level": _score_level(score_norm),
@@ -377,7 +836,7 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             "momentum": _momentum_label(row.get("pct_chg")),
             "volume": _volume_label(row.get("vol_ratio")),
             "risk_note": _risk_note(row, weight_pct),
-            "money_rule": f"按可用资金 {available_cash:.2f} 元、计划最多动用 80%、单标上限 {max_position_pct*100:.0f}%、每手 {lot_size} 股/份估算",
+            "money_rule": f"按可用资金 {available_cash:.2f} 元、计划动用约 {deploy_cash_pct*100:.0f}%、单标上限 {max_position_pct*100:.0f}%、最多 {max_stocks} 只、每手 {lot_size} 股/份估算",
             "min_lot_amount": round(lot_amount, 2) if lot_amount else None,
             "deploy_budget": round(deploy_budget, 2),
             "remaining_plan_cash": round(remaining, 2),
@@ -397,6 +856,99 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
     return type(df)(rows)
 
 
+def _apply_recent_signal_conflicts(df, mode: str):
+    """近期高置信卖出信号优先于选股买入建议，避免刚卖又提示买。"""
+    if df.empty:
+        return df
+    conflicts = _recent_sell_signal_map(mode)
+    if not conflicts:
+        return df
+
+    df = df.copy()
+    for idx, row in df.iterrows():
+        code = _norm_code(row.get("code"))
+        conflict = conflicts.get(code)
+        if not conflict:
+            continue
+        note = (
+            f"近期 {conflict.get('created_at')} 出现高置信卖出信号"
+            f"（置信度 {float(conflict.get('confidence') or 0) * 100:.0f}%），"
+            "本次选股降级为观察，不建议直接追买。"
+        )
+        detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+        detail = dict(detail or {})
+        detail["signal_conflict"] = {
+            "action": conflict.get("action"),
+            "confidence": conflict.get("confidence"),
+            "risk_score": conflict.get("risk_score"),
+            "created_at": conflict.get("created_at"),
+            "reasoning": str(conflict.get("reasoning") or "")[:300],
+            "policy": "recent_sell_blocks_buy",
+        }
+        old_risk = detail.get("risk_note") or ""
+        detail["risk_note"] = f"{old_risk}；{note}" if old_risk else note
+
+        reason = row.get("recommend_reason") or ""
+        df.at[idx, "recommend_amount"] = 0.0
+        df.at[idx, "recommend_quantity"] = 0
+        df.at[idx, "recommend_lots"] = 0
+        df.at[idx, "recommend_weight_pct"] = 0.0
+        df.at[idx, "can_buy"] = False
+        df.at[idx, "recommend_reason"] = f"{note} 原选股理由：{reason}" if reason else note
+        df.at[idx, "detail"] = detail
+        logger.info("选股冲突降级：%s 命中近期卖出信号 id=%s", code, conflict.get("id"))
+    return df
+
+
+def _recent_sell_signal_map(mode: str) -> dict[str, dict]:
+    try:
+        from backend import storage
+        from backend.config import get_config
+        from datetime import timedelta
+
+        cfg = get_config().get("screening", {})
+        days = int(cfg.get("signal_conflict_days", 3))
+        min_conf = float(cfg.get("signal_conflict_min_confidence", 0.65))
+        cutoff = datetime.now() - timedelta(days=max(days, 1))
+        result = {}
+        for sig in storage.list_signals(limit=300, mode=mode):
+            if _action_value(sig.get("action")) != "卖出":
+                continue
+            if not sig.get("passed_risk"):
+                continue
+            if float(sig.get("confidence") or 0) < min_conf:
+                continue
+            created = _parse_dt(sig.get("created_at"))
+            if created and created < cutoff:
+                continue
+            code = _norm_code(sig.get("stock_code"))
+            if code and code not in result:
+                result[code] = sig
+        return result
+    except Exception as e:
+        logger.warning("读取近期卖出信号失败，跳过冲突校验: %s", e)
+        return {}
+
+
+def _parse_dt(value):
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(value), fmt)
+        except Exception:
+            pass
+    return None
+
+
+def _action_value(action) -> str:
+    return getattr(action, "value", str(action or ""))
+
+
+def _norm_code(code) -> str:
+    return str(code or "").split(".")[0].zfill(6)
+
+
 def _get_available_cash(mode: str) -> float:
     try:
         if mode == "real":
@@ -411,6 +963,15 @@ def _get_available_cash(mode: str) -> float:
     except Exception as e:
         logger.warning("获取可用资金失败: %s", e)
         return 0.0
+
+
+def _get_deploy_cash_pct() -> float:
+    try:
+        from backend.config import get_config
+        value = float(get_config().get("screening", {}).get("deploy_cash_pct", 0.7))
+        return min(max(value, 0.05), 1.0)
+    except Exception:
+        return 0.7
 
 
 def _apply_factor_scores(df):
@@ -649,6 +1210,14 @@ def _get_max_position_pct() -> float:
         return 0.2
 
 
+def _get_max_stocks() -> int:
+    try:
+        from backend.config import get_config
+        return int(get_config().get("risk", {}).get("max_stocks", 5))
+    except Exception:
+        return 5
+
+
 def _get_lot_size() -> int:
     try:
         from backend.config import get_config
@@ -658,7 +1227,8 @@ def _get_lot_size() -> int:
 
 
 def _recommend_reason(row, rank: int, score_norm: float, can_buy: bool,
-                      lot_amount: float, available_cash: float) -> str:
+                      lot_amount: float, available_cash: float,
+                      allocation_note: str = "") -> str:
     parts = [f"综合评分排名第 {rank}"]
     factor_text = _factor_reason(row)
     if factor_text:
@@ -682,7 +1252,7 @@ def _recommend_reason(row, rank: int, score_norm: float, can_buy: bool,
     if score_norm >= 0.75:
         parts.append("在当前候选池中优先级较高")
     if not can_buy:
-        parts.append(f"但一手约 {lot_amount:.2f} 元，高于当前资金约束，暂不建议买入")
+        parts.append(f"暂不建议买入：{allocation_note or f'一手约 {lot_amount:.2f} 元，高于当前资金约束'}")
     return "；".join(parts) + "。"
 
 

@@ -11,6 +11,8 @@ screening:
   max_pct_chg: 8.0       # 涨幅上限（过滤涨停板，避免追高）
   min_pct_chg: -8.0      # 跌幅下限（过滤跌停）
   exclude_st: true       # 排除 ST 股
+  deep_rounds: 3          # 深度选股分析轮数
+  deploy_cash_pct: 0.70   # 建议买入资金占可用资金比例
 
 llm:
   provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | ollama

@@ -124,6 +124,20 @@
               </div>
             </div>
             <div class="cfg-group">
+              <label class="cfg-label" data-tip="点击深度选股时连续执行几轮，轮数越多越稳但耗时越长；中间轮次不落库">深度分析轮数</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.deep_rounds" min="2" max="10" />
+                <span class="unit">轮</span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="最终建议买入金额占可用资金的目标比例，例如 70% 表示建议总买入金额围绕可用资金的 70% 分配">建议资金占比</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.deploy_cash_pct_pct" min="5" max="100" step="5" />
+                <span class="unit">%</span>
+              </div>
+            </div>
+            <div class="cfg-group">
               <label class="cfg-label" data-tip="成交额门槛（万元），过滤交投不活跃的标的">成交额门槛</label>
               <div class="risk-row">
                 <input class="cfg-input" type="number" v-model.number="screening.min_amount_wan" min="100" step="100" />
@@ -340,8 +354,9 @@ const watchlist = ref([])
 const llm       = ref({ provider:'deepseek', deep_model:'', quick_model:'', base_url:'' })
 const risk      = ref({ max_position_pct_pct:20, max_stocks:5, min_confidence_pct:65,
                         max_daily_loss_pct_pct:3, stop_loss_pct_pct:8, take_profit_pct_pct:20 })
-const screening = ref({ enabled:true, top_n:15, min_amount_wan:5000, min_volume_ratio:1.2,
-                         max_pct_chg:8, min_pct_chg:-8, exclude_st:true, instrument_types:['stock','etf_sector'] })
+const screening = ref({ enabled:true, top_n:15, deep_rounds:3, deploy_cash_pct_pct:70,
+                         min_amount_wan:5000, min_volume_ratio:1.2, max_pct_chg:8,
+                         min_pct_chg:-8, exclude_st:true, instrument_types:['stock','etf_sector'] })
 const modeConfig = ref({
   sim:  { auto_analyze: true,  auto_screen: true  },
   real: { auto_analyze: false, auto_screen: false },
@@ -467,6 +482,8 @@ onMounted(async () => {
   screening.value = {
     enabled:          sc.enabled ?? true,
     top_n:            sc.top_n ?? 15,
+    deep_rounds:      sc.deep_rounds ?? 3,
+    deploy_cash_pct_pct: Math.round((sc.deploy_cash_pct ?? 0.7) * 100),
     min_amount_wan:   sc.min_amount ? sc.min_amount / 10000 : 5000,
     min_volume_ratio: sc.min_volume_ratio ?? 1.2,
     max_pct_chg:      sc.max_pct_chg ?? 8,
@@ -506,6 +523,8 @@ async function saveScreening() {
     await api.updateScreening({
       enabled:          sc.enabled,
       top_n:            sc.top_n,
+      deep_rounds:      Math.max(2, Math.min(sc.deep_rounds || 3, 10)),
+      deploy_cash_pct:  Math.max(5, Math.min(sc.deploy_cash_pct_pct || 70, 100)) / 100,
       min_amount:       (sc.min_amount_wan || 5000) * 10000,
       min_volume_ratio: sc.min_volume_ratio,
       max_pct_chg:      sc.max_pct_chg,
