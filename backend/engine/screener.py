@@ -15,6 +15,14 @@ def run_screening(mode: str = "sim") -> list[str]:
     同时将结果写入 MongoDB quant_trader.screening_results。
     """
     from backend.config import get_config
+    # 每轮选股重置 AkShare 熔断计数
+    try:
+        from backend.engine import qbot_strategies, news_sentiment
+        qbot_strategies._ak_consecutive_fails = 0
+        news_sentiment._news_consecutive_fails = 0
+    except Exception:
+        pass
+
     cfg = get_config().get("screening", {})
     if not cfg.get("enabled", True):
         logger.info("选股功能已关闭")
@@ -95,9 +103,15 @@ def run_screening(mode: str = "sim") -> list[str]:
     filtered = filtered.sort_values("score", ascending=False)
     filtered = _apply_qbot_strategy_scores(filtered, strategy_pool_size)
     filtered = filtered.sort_values("score", ascending=False)
-    filtered = _apply_qbot_strategy_scores(filtered, top_n, force=True)
+    filtered = _apply_qbot_strategy_scores(filtered, top_n)
+
+    # ── 新闻情绪分析 ─────────────────────────────────────────────
+    # 第 1 层：关键词情绪（无 LLM，快速）
+    filtered = _apply_news_sentiment_scores(filtered, top_n)
 
     candidates = filtered.head(top_n)
+    # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选）
+    candidates = _apply_llm_news_assessment(candidates)
     candidates = _attach_recommendations(
         candidates, available_cash=available_cash,
         max_position_pct=max_position_pct, lot_size=lot_size,
@@ -111,22 +125,127 @@ def run_screening(mode: str = "sim") -> list[str]:
     return codes
 
 
-def get_latest_screening(mode: Optional[str] = None) -> list[dict]:
-    """读取最近一次选股结果（供 API 查询）。mode=None 时不过滤。"""
+def get_latest_screening(mode: Optional[str] = None) -> dict:
+    """
+    读取最近一次选股结果（供 API 查询）。mode=None 时不过滤。
+
+    返回 ``{"candidates": [...], "summary": {...}, "screened_at": ..., "date": ...}``。
+    """
     from backend.db import get_db
     db = get_db()
     if db is None:
-        return []
+        return {"candidates": [], "summary": {}}
     try:
         query = {"mode": mode} if mode else {}
         doc = db["screening_results"].find_one(
             query, sort=[("screened_at", -1)],
             projection={"_id": 0}
         )
-        return doc["candidates"] if doc else []
+        if not doc:
+            return {"candidates": [], "summary": {}}
+
+        cands = doc.get("candidates", [])
+        summary = doc.get("summary")
+
+        # 兼容旧文档：没有 summary 时从 candidates 动态计算
+        if not summary and cands:
+            total_rec = sum(float(c.get("recommend_amount") or 0) for c in cands)
+            avail = float(cands[0].get("available_cash") or 0) if cands else 0
+            summary = {
+                "available_cash":         round(avail, 2),
+                "total_recommend_amount": round(total_rec, 2),
+                "remaining_cash":         round(avail - total_rec, 2),
+                "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
+                "buy_count":              sum(1 for c in cands if c.get("can_buy")),
+                "total_count":            len(cands),
+            }
+
+        return {
+            "candidates": cands,
+            "summary":    summary or {},
+            "screened_at": str(doc.get("screened_at", "")),
+            "date":       doc.get("date", ""),
+            "total":      doc.get("total", 0),
+        }
     except Exception as e:
         logger.warning(f"读取选股结果失败: {e}")
+        return {"candidates": [], "summary": {}}
+
+
+def get_screening_history(mode: Optional[str] = None, limit: int = 50) -> list[dict]:
+    """
+    返回选股历史列表（不含 candidates 详情，仅摘要信息），按时间倒序。
+
+    每条记录包含 ``_id, screened_at, date, mode, total, summary``。
+    """
+    from backend.db import get_db
+    db = get_db()
+    if db is None:
         return []
+    try:
+        query = {"mode": mode} if mode else {}
+        cursor = db["screening_results"].find(
+            query,
+            projection={"candidates": 0},  # 不返回大字段
+        ).sort("screened_at", -1).limit(limit)
+
+        results = []
+        for doc in cursor:
+            cands_count = doc.get("total", 0)
+            summary = doc.get("summary", {})
+            results.append({
+                "id":          str(doc["_id"]),
+                "screened_at": str(doc.get("screened_at", "")),
+                "date":        doc.get("date", ""),
+                "mode":        doc.get("mode", ""),
+                "total":       cands_count,
+                "summary":     summary,
+            })
+        return results
+    except Exception as e:
+        logger.warning(f"读取选股历史失败: {e}")
+        return []
+
+
+def get_screening_by_id(screening_id: str) -> dict:
+    """按 _id 查询某一次选股的完整结果（含 candidates）。"""
+    from backend.db import get_db
+    from bson import ObjectId
+    db = get_db()
+    if db is None:
+        return {"candidates": [], "summary": {}}
+    try:
+        doc = db["screening_results"].find_one(
+            {"_id": ObjectId(screening_id)},
+            projection={"_id": 0},
+        )
+        if not doc:
+            return {"candidates": [], "summary": {}}
+
+        cands = doc.get("candidates", [])
+        summary = doc.get("summary")
+        if not summary and cands:
+            total_rec = sum(float(c.get("recommend_amount") or 0) for c in cands)
+            avail = float(cands[0].get("available_cash") or 0) if cands else 0
+            summary = {
+                "available_cash":         round(avail, 2),
+                "total_recommend_amount": round(total_rec, 2),
+                "remaining_cash":         round(avail - total_rec, 2),
+                "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
+                "buy_count":              sum(1 for c in cands if c.get("can_buy")),
+                "total_count":            len(cands),
+            }
+
+        return {
+            "candidates": cands,
+            "summary":    summary or {},
+            "screened_at": str(doc.get("screened_at", "")),
+            "date":       doc.get("date", ""),
+            "total":      doc.get("total", 0),
+        }
+    except Exception as e:
+        logger.warning(f"按ID读取选股结果失败: {e}")
+        return {"candidates": [], "summary": {}}
 
 
 # ── 私有辅助 ──────────────────────────────────────────────────────
@@ -157,6 +276,12 @@ def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
                 "qbot_strategy_summary": row.get("qbot_strategy_summary"),
                 "qbot_strategy_signals": row.get("qbot_strategy_signals"),
                 "qbot_model_extensions": row.get("qbot_model_extensions"),
+                "news_sentiment_score": row.get("news_sentiment_score"),
+                "news_sentiment_summary": row.get("news_sentiment_summary"),
+                "news_headlines": row.get("news_headlines"),
+                "news_llm_sentiment": row.get("news_llm_sentiment"),
+                "news_llm_risk_flag": row.get("news_llm_risk_flag"),
+                "news_llm_summary": row.get("news_llm_summary"),
                 "recommend_amount": row.get("recommend_amount"),
                 "recommend_quantity": row.get("recommend_quantity"),
                 "recommend_lots": row.get("recommend_lots"),
@@ -166,12 +291,26 @@ def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
                 "recommend_reason": row.get("recommend_reason"),
                 "detail": row.get("detail"),
             }))
+        # ── 汇总统计 ──────────────────────────────────────
+        total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
+        avail = float(records[0].get("available_cash") or 0) if records else 0
+        remaining = avail - total_recommend
+        buy_count = sum(1 for r in records if r.get("can_buy"))
+
         db["screening_results"].insert_one({
             "screened_at": datetime.now(),
             "date":        date.today().isoformat(),
             "mode":        mode,
             "total":       len(codes),
             "candidates":  records,
+            "summary": {
+                "available_cash":         round(avail, 2),
+                "total_recommend_amount": round(total_recommend, 2),
+                "remaining_cash":         round(remaining, 2),
+                "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
+                "buy_count":              buy_count,
+                "total_count":            len(records),
+            },
         })
     except Exception as e:
         logger.warning(f"写入 MongoDB 失败: {e}")
@@ -228,6 +367,12 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
+            "news_sentiment_score": row.get("news_sentiment_score"),
+            "news_sentiment_summary": row.get("news_sentiment_summary"),
+            "news_headlines": row.get("news_headlines"),
+            "news_llm_sentiment": row.get("news_llm_sentiment"),
+            "news_llm_risk_flag": row.get("news_llm_risk_flag"),
+            "news_llm_summary": row.get("news_llm_summary"),
             "liquidity": _liquidity_label(row.get("amount")),
             "momentum": _momentum_label(row.get("pct_chg")),
             "volume": _volume_label(row.get("vol_ratio")),
@@ -298,11 +443,16 @@ def _apply_factor_scores(df):
     return df
 
 
-def _apply_qbot_strategy_scores(df, max_rows: int, force: bool = False):
+def _apply_qbot_strategy_scores(df, max_rows: int):
     """Enrich top candidates with Qbot-inspired technical strategy votes."""
     if df.empty or max_rows <= 0:
         return df
     df = df.copy()
+
+    # 保存原始因子分，避免两轮混合导致策略权重膨胀
+    if "_factor_score" not in df.columns:
+        df["_factor_score"] = df["score"].copy()
+
     if "qbot_strategy_score" not in df.columns:
         df["qbot_strategy_score"] = 0.5
     if "qbot_strategy_summary" not in df.columns:
@@ -328,11 +478,78 @@ def _apply_qbot_strategy_scores(df, max_rows: int, force: bool = False):
         except Exception as e:
             logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
 
-    # Blend quote/factor rank and strategy resonance. Keep spot/liquidity as the base.
+    # 始终用原始因子分混合，保证策略权重严格为 28%
     df.loc[top_index, "score"] = (
-        df.loc[top_index, "score"].astype(float) * 0.72
+        df.loc[top_index, "_factor_score"].astype(float) * 0.72
         + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.28
     ).clip(lower=0, upper=1)
+    return df
+
+
+def _apply_news_sentiment_scores(df, max_rows: int):
+    """第 1 层：关键词新闻情绪评分，融入总分。"""
+    if df.empty or max_rows <= 0:
+        return df
+    df = df.copy()
+
+    if "news_sentiment_score" not in df.columns:
+        df["news_sentiment_score"] = 0.5
+    if "news_sentiment_summary" not in df.columns:
+        df["news_sentiment_summary"] = ""
+    if "news_headlines" not in df.columns:
+        df["news_headlines"] = None
+
+    top_index = list(df.head(max_rows).index)
+    for idx in top_index:
+        try:
+            from backend.engine.news_sentiment import score_news_sentiment
+            row = df.loc[idx]
+            result = score_news_sentiment(row.get("code"), row.get("_itype"))
+            df.at[idx, "news_sentiment_score"] = float(result.get("score", 0.5))
+            df.at[idx, "news_sentiment_summary"] = result.get("summary", "")
+            df.at[idx, "news_headlines"] = result.get("headlines")
+        except Exception as e:
+            logger.info("新闻情绪评分失败 %s: %s", df.loc[idx].get("code"), e)
+
+    # 三因子混合：因子 62% + 策略 23% + 新闻 15%
+    df.loc[top_index, "score"] = (
+        df.loc[top_index, "_factor_score"].astype(float) * 0.62
+        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.23
+        + df.loc[top_index, "news_sentiment_score"].astype(float) * 0.15
+    ).clip(lower=0, upper=1)
+    return df
+
+
+def _apply_llm_news_assessment(df):
+    """第 2 层：LLM 批量新闻研判，写入候选详情（不改分数，只做信息增强）。"""
+    if df.empty:
+        return df
+    df = df.copy()
+    for col in ["news_llm_sentiment", "news_llm_risk_flag", "news_llm_summary"]:
+        if col not in df.columns:
+            df[col] = None
+
+    candidate_list = []
+    for _, row in df.iterrows():
+        candidate_list.append({
+            "code": row.get("code"),
+            "name": row.get("name"),
+            "instrument_type": row.get("_itype"),
+            "news_headlines": row.get("news_headlines"),
+        })
+
+    try:
+        from backend.engine.news_sentiment import llm_batch_news_assessment
+        assessments = llm_batch_news_assessment(candidate_list)
+        for idx, row in df.iterrows():
+            code = str(row.get("code", "")).split(".")[0].zfill(6)
+            a = assessments.get(code)
+            if a:
+                df.at[idx, "news_llm_sentiment"] = a.get("sentiment")
+                df.at[idx, "news_llm_risk_flag"] = a.get("risk_flag")
+                df.at[idx, "news_llm_summary"] = a.get("summary")
+    except Exception as e:
+        logger.warning("LLM新闻研判失败（不影响选股结果）: %s", e)
     return df
 
 
@@ -637,10 +854,10 @@ def _fetch_spot_data(enabled_types: set[str] | None = None):
 def _fetch_via_akshare_etf():
     """拉取 ETF 专用实时行情，作为东方财富全市场失败后的 ETF 备用源。"""
     import pandas as pd
-    import akshare as ak
+    from backend.engine.akshare_client import fund_etf_spot_em, fund_etf_category_sina
 
     try:
-        df = ak.fund_etf_spot_em()
+        df = fund_etf_spot_em()
         if df is None or df.empty:
             raise RuntimeError("fund_etf_spot_em returned empty data")
         df = _normalize_etf_spot(df)
@@ -650,7 +867,7 @@ def _fetch_via_akshare_etf():
         logger.warning("AkShare ETF 行情失败: %s，尝试新浪 ETF 行情", e)
 
     try:
-        df = ak.fund_etf_category_sina(symbol="ETF基金")
+        df = fund_etf_category_sina(symbol="ETF基金")
         if df is None or df.empty:
             return None
         df = df.copy()

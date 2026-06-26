@@ -276,6 +276,20 @@ async def get_screening(mode: Optional[str] = None):
     return get_latest_screening(mode)
 
 
+@router.get("/screening/history")
+async def get_screening_history(mode: Optional[str] = None, limit: int = 50):
+    """选股历史列表（摘要信息，不含 candidates 详情）。"""
+    from backend.engine.screener import get_screening_history as _get_history
+    return _get_history(mode, limit)
+
+
+@router.get("/screening/{screening_id}")
+async def get_screening_detail(screening_id: str):
+    """按 ID 查询某一次选股的完整结果。"""
+    from backend.engine.screener import get_screening_by_id
+    return get_screening_by_id(screening_id)
+
+
 # ── Settings ──────────────────────────────────────────────────────────────────
 
 @router.get("/settings")

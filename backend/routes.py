@@ -70,6 +70,18 @@ async def get_screening():
     return get_latest_screening()
 
 
+@router.get("/screening/history")
+async def get_screening_history(mode: str = None, limit: int = 50):
+    from backend.engine.screener import get_screening_history as _get_history
+    return _get_history(mode, limit)
+
+
+@router.get("/screening/{screening_id}")
+async def get_screening_detail(screening_id: str):
+    from backend.engine.screener import get_screening_by_id
+    return get_screening_by_id(screening_id)
+
+
 # ── Settings ──────────────────────────────────────────────────────────────────
 
 @router.get("/settings")

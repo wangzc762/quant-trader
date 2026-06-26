@@ -111,14 +111,14 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
         update_step("全市场选股", "running", "拉取全市场实时行情...")
         try:
             screened = run_screening(mode=mode)
-            candidate_map = _build_candidate_map(get_latest_screening(mode))
+            candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
             update_step("全市场选股", "done",
                         f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只")
         except Exception as e:
             update_step("全市场选股", "error", str(e)[:80])
             logger.error(f"选股失败: {e}")
     else:
-        candidate_map = _build_candidate_map(get_latest_screening(mode))
+        candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
 
     # ── 更新真实总步骤数 ──────────────────────────────────────────
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))

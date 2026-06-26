@@ -5,11 +5,48 @@
         <div class="page-title">SCREENING</div>
         <div class="page-subtitle">全市场 AI 选股 · 每日盘前自动执行</div>
       </div>
-      <button class="btn btn-primary" @click="runScreen" :disabled="running">
-        {{ running ? '◈ 扫描中...' : '◈ 立即选股' }}
-      </button>
+      <div style="display:flex;gap:8px">
+        <button class="btn" :class="showHistory ? 'btn-dim' : ''" @click="toggleHistory">
+          {{ showHistory ? '◁ 返回' : '◷ 历史' }}
+        </button>
+        <button class="btn btn-primary" @click="runScreen" :disabled="running">
+          {{ running ? '◈ 扫描中...' : '◈ 立即选股' }}
+        </button>
+      </div>
     </div>
 
+    <!-- 历史列表 -->
+    <div v-if="showHistory" class="card">
+      <div class="card-header">选股历史记录</div>
+      <div v-if="!historyList.length" class="empty-state" style="padding:32px">
+        <div class="empty-icon">◷</div>
+        暂无历史记录
+      </div>
+      <table class="data-table" v-else>
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>模式</th>
+            <th>候选数</th>
+            <th>建议买入</th>
+            <th>资金使用率</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="h in historyList" :key="h.id" class="history-row" :class="{ active: selectedHistoryId === h.id }">
+            <td class="num">{{ fmtHistoryTime(h.screened_at) }}</td>
+            <td><span class="tag" :class="h.mode === 'real' ? 'tag-pass' : 'tag-hold'">{{ h.mode === 'real' ? '实盘' : '模拟' }}</span></td>
+            <td class="num">{{ h.total }} 只</td>
+            <td class="num amber">{{ h.summary?.total_recommend_amount ? fmt(h.summary.total_recommend_amount) : '-' }}</td>
+            <td class="num">{{ h.summary?.usage_pct != null ? h.summary.usage_pct.toFixed(1) + '%' : '-' }}</td>
+            <td><button class="btn-link" @click="loadHistory(h.id)">查看详情</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <template v-if="!showHistory">
     <!-- 说明卡 -->
     <div class="card" style="margin-bottom:16px;padding:16px 20px">
       <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px;color:var(--text-dim)">
@@ -20,10 +57,36 @@
       </div>
     </div>
 
+    <!-- 资金汇总 -->
+    <div v-if="summary.available_cash" class="card summary-card">
+      <div class="summary-grid">
+        <div class="summary-item">
+          <label>可用资金</label>
+          <strong>{{ fmt(summary.available_cash) }}</strong>
+        </div>
+        <div class="summary-item highlight">
+          <label>建议买入合计</label>
+          <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
+          <small>{{ summary.buy_count }}/{{ summary.total_count }} 只可买</small>
+        </div>
+        <div class="summary-item">
+          <label>买入后剩余</label>
+          <strong>{{ fmt(summary.remaining_cash) }}</strong>
+        </div>
+        <div class="summary-item">
+          <label>资金使用率</label>
+          <strong class="usage-pct" :class="usageLevel">{{ summary.usage_pct?.toFixed(1) }}%</strong>
+          <div class="usage-bar"><span :style="{width: `${Math.min(summary.usage_pct || 0, 100)}%`}"></span></div>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-header">
-        最新选股结果
+        {{ selectedHistoryId ? '历史选股结果' : '最新选股结果' }}
         <span class="num" style="color:var(--amber)">{{ candidates.length }} 只</span>
+        <span v-if="screenedAt" class="screened-time">{{ screenedAt }}</span>
+        <button v-if="selectedHistoryId" class="btn-link" style="margin-left:auto" @click="backToLatest">返回最新</button>
       </div>
 
       <div v-if="running" style="padding:48px;text-align:center;color:var(--amber);font-family:var(--font-num);letter-spacing:2px">
@@ -118,6 +181,27 @@
                       </div>
                       <div class="money-rule">机器学习类策略需要训练模型和因子数据，当前作为后续扩展：{{ modelExtensions(c) }}</div>
                     </div>
+                    <div v-if="hasNewsData(c)" class="news-box">
+                      <div class="section-title">新闻舆情分析</div>
+                      <div class="news-header">
+                        <div class="news-score-badge">
+                          <strong>{{ scorePct(newsScore(c)) }}</strong>
+                          <span class="news-label">关键词情绪</span>
+                        </div>
+                        <span v-if="newsLlmSentiment(c)" class="tag" :class="sentimentTag(newsLlmSentiment(c))">
+                          {{ newsLlmSentiment(c) }}
+                        </span>
+                        <span v-if="newsRiskFlag(c)" class="tag tag-block news-risk">⚠ 风险预警</span>
+                      </div>
+                      <div v-if="newsSummary(c)" class="news-summary keyword">{{ newsSummary(c) }}</div>
+                      <div v-if="newsLlmSummary(c)" class="news-summary llm">AI 研判：{{ newsLlmSummary(c) }}</div>
+                      <div v-if="newsHeadlines(c).length" class="news-headlines">
+                        <div v-for="(h, hi) in newsHeadlines(c)" :key="hi" class="headline-item">
+                          <span class="headline-time">{{ h.time?.slice(5, 16) || '' }}</span>
+                          <span class="headline-title">{{ h.title }}</span>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                   <div class="detail-side">
                     <div class="detail-line"><span>评分等级</span><b>{{ c.detail?.score_level || '-' }}</b></div>
@@ -139,32 +223,77 @@
         暂无选股结果，点击「立即选股」开始扫描
       </div>
     </div>
+    </template><!-- v-if="!showHistory" -->
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 
 const candidates = ref([])
+const summary    = ref({})
+const screenedAt = ref('')
 const running    = ref(false)
 const modeStore  = useModeStore()
 const expandedCode = ref('')
 
+// ── 历史相关 ────────────────────────────────
+const showHistory = ref(false)
+const historyList = ref([])
+const selectedHistoryId = ref('')
+
+const usageLevel = computed(() => {
+  const p = summary.value.usage_pct || 0
+  if (p >= 70) return 'high'
+  if (p >= 40) return 'mid'
+  return 'low'
+})
+
 onMounted(load)
-watch(() => modeStore.mode, load)
+watch(() => modeStore.mode, () => { selectedHistoryId.value = ''; load() })
 
 async function load() {
   try {
     const res = await api.getScreening(modeStore.mode)
-    candidates.value = res.data || []
-    expandedCode.value = candidates.value[0]?.code || ''
+    _applyResult(res.data)
   } catch {}
+}
+
+function _applyResult(data) {
+  if (!data) data = {}
+  if (Array.isArray(data)) {
+    candidates.value = data
+    summary.value = {}
+    screenedAt.value = ''
+  } else {
+    candidates.value = data.candidates || []
+    summary.value = data.summary || {}
+    screenedAt.value = data.screened_at ? formatTime(data.screened_at) : ''
+  }
+  expandedCode.value = candidates.value[0]?.code || ''
+}
+
+function formatTime(ts) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (isNaN(d.getTime())) return ''
+  return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`
+}
+
+function fmtHistoryTime(ts) {
+  if (!ts) return '-'
+  const d = new Date(ts)
+  if (isNaN(d.getTime())) return ts
+  const pad = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 async function runScreen() {
   running.value = true
+  selectedHistoryId.value = ''
+  showHistory.value = false
   try {
     await api.screenNow(modeStore.mode)
     await new Promise(r => setTimeout(r, 8000))
@@ -172,6 +301,30 @@ async function runScreen() {
   } finally {
     running.value = false
   }
+}
+
+async function toggleHistory() {
+  showHistory.value = !showHistory.value
+  if (showHistory.value) {
+    try {
+      const res = await api.getScreeningHistory(modeStore.mode)
+      historyList.value = res.data || []
+    } catch { historyList.value = [] }
+  }
+}
+
+async function loadHistory(id) {
+  try {
+    const res = await api.getScreeningById(id)
+    _applyResult(res.data)
+    selectedHistoryId.value = id
+    showHistory.value = false
+  } catch {}
+}
+
+function backToLatest() {
+  selectedHistoryId.value = ''
+  load()
 }
 
 function peHint(pe) {
@@ -236,9 +389,61 @@ function modelExtensions(c) {
   const items = c.qbot_model_extensions || c.detail?.qbot_model_extensions || []
   return items.length ? items.join('、') : '暂无'
 }
+
+// ── 新闻舆情 ──────────────────────────────────────
+function hasNewsData(c) {
+  return newsScore(c) != null || newsLlmSentiment(c) || newsSummary(c)
+}
+function newsScore(c) {
+  return c.news_sentiment_score ?? c.detail?.news_sentiment_score ?? null
+}
+function newsSummary(c) {
+  return c.news_sentiment_summary || c.detail?.news_sentiment_summary || ''
+}
+function newsHeadlines(c) {
+  return c.news_headlines || c.detail?.news_headlines || []
+}
+function newsLlmSentiment(c) {
+  return c.news_llm_sentiment || c.detail?.news_llm_sentiment || ''
+}
+function newsRiskFlag(c) {
+  return c.news_llm_risk_flag ?? c.detail?.news_llm_risk_flag ?? false
+}
+function newsLlmSummary(c) {
+  return c.news_llm_summary || c.detail?.news_llm_summary || ''
+}
+function sentimentTag(s) {
+  if (s === '偏多') return 'tag-pass'
+  if (s === '偏空') return 'tag-block'
+  return 'tag-hold'
+}
 </script>
 
 <style scoped>
+/* ── 资金汇总卡片 ─────────────────────────────────── */
+.summary-card { margin-bottom:16px;padding:18px 22px; }
+.summary-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px; }
+.summary-item { display:flex;flex-direction:column;gap:4px; }
+.summary-item label { font-size:11px;color:var(--text-dim);letter-spacing:0.5px; }
+.summary-item strong { font-family:var(--font-num);font-size:18px;color:var(--text); }
+.summary-item small { font-size:11px;color:var(--text-dim); }
+.summary-item.highlight strong { color:var(--amber); }
+.usage-pct { font-size:22px !important; }
+.usage-pct.low  { color:var(--green, #22c55e) !important; }
+.usage-pct.mid  { color:var(--amber) !important; }
+.usage-pct.high { color:var(--red, #ff3d6e) !important; }
+.usage-bar { height:4px;border-radius:2px;background:rgba(255,255,255,0.08);overflow:hidden;margin-top:4px; }
+.usage-bar span { display:block;height:100%;border-radius:2px;background:var(--amber);transition:width .4s ease; }
+.screened-time { margin-left:auto;font-size:11px;color:var(--text-dim);font-family:var(--font-num); }
+.btn-dim { background:rgba(255,255,255,0.06);color:var(--text-dim);border-color:var(--border); }
+.btn-dim:hover { color:var(--text);border-color:var(--amber); }
+.btn-link { background:none;border:none;color:var(--amber);cursor:pointer;font-size:12px;padding:2px 6px;text-decoration:underline; }
+.btn-link:hover { color:var(--text); }
+.history-row { cursor:default;transition:background .15s ease; }
+.history-row:hover { background:rgba(240,165,0,0.06); }
+.history-row.active { background:rgba(240,165,0,0.1); }
+@media (max-width:900px) { .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+
 .screen-row { cursor:pointer; transition:background .15s ease; }
 .screen-row:hover,
 .screen-row.active { background:rgba(240,165,0,0.06); }
@@ -271,6 +476,19 @@ function modelExtensions(c) {
 .detail-line b { color:var(--text);font-weight:600;text-align:right; }
 .risk-note { margin-top:4px;padding:10px;border-radius:6px;background:rgba(255,61,110,0.08);color:var(--text);font-size:12px;line-height:1.6; }
 .money-rule { color:var(--text-dim);font-size:11px;line-height:1.5; }
+.news-box { margin-top:12px;border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:rgba(255,255,255,0.03); }
+.news-header { display:flex;align-items:center;gap:10px;margin-bottom:10px; }
+.news-score-badge { display:flex;align-items:center;gap:6px; }
+.news-score-badge strong { color:var(--amber);font-family:var(--font-num);font-size:18px; }
+.news-label { color:var(--text-dim);font-size:11px; }
+.news-risk { background:rgba(255,61,110,0.18) !important;color:#ff3d6e !important;border-color:rgba(255,61,110,0.3) !important; }
+.news-summary { font-size:12px;line-height:1.6;margin-bottom:6px; }
+.news-summary.keyword { color:var(--text); }
+.news-summary.llm { color:var(--amber);font-style:italic; }
+.news-headlines { margin-top:8px;display:flex;flex-direction:column;gap:3px; }
+.headline-item { display:flex;gap:8px;font-size:11px;line-height:1.5; }
+.headline-time { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap;min-width:72px; }
+.headline-title { color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 @media (max-width:900px) {
   .detail-panel { grid-template-columns:1fr; }
   .detail-side { border-left:0;border-top:1px solid var(--border);padding-left:0;padding-top:14px; }

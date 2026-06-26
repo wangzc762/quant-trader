@@ -65,23 +65,62 @@ def evaluate_symbol(code: str, instrument_type: str | None = None) -> dict:
     }
 
 
+_bars_cache: dict[str, object] = {}   # symbol -> (df, timestamp)
+_ak_consecutive_fails: int = 0        # 连续失败计数（熔断器）
+
+_AK_CIRCUIT_THRESHOLD = 3             # 连续失败 N 次后熔断，直接走 BaoStock
+_CACHE_TTL = 3600                     # K 线缓存有效期（秒）
+
+
 def _fetch_daily_bars(code: str, instrument_type: str | None):
-    import akshare as ak
     import pandas as pd
+    import time
+
+    global _ak_consecutive_fails
 
     symbol = str(code).split(".")[0].zfill(6)
+
+    # ── 命中缓存直接返回 ─────────────────────────────────────
+    cached = _bars_cache.get(symbol)
+    if cached:
+        df_cached, ts = cached
+        if time.time() - ts < _CACHE_TTL:
+            return df_cached
+
     start = (datetime.now() - timedelta(days=260)).strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
+
+    # ── 熔断器：连续失败超过阈值，跳过 AkShare 直接 BaoStock ──
+    if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
+        result = _fetch_daily_bars_baostock(symbol, start, end)
+        _bars_cache[symbol] = (result, time.time())
+        return result
+
+    # ── 通过 akshare_client（优先 HTTP 服务，fallback 本地）───
+    df = None
     try:
+        from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
         if instrument_type in ("etf_broad", "etf_sector"):
-            df = ak.fund_etf_hist_em(symbol=symbol, period="daily", start_date=start, end_date=end, adjust="qfq")
+            df = fund_etf_hist_em(symbol=symbol, period="daily",
+                                  start_date=start, end_date=end, adjust="qfq")
         else:
-            df = ak.stock_zh_a_hist(symbol=symbol, period="daily", start_date=start, end_date=end, adjust="qfq")
+            df = stock_zh_a_hist(symbol=symbol, period="daily",
+                                 start_date=start, end_date=end, adjust="qfq")
+        _ak_consecutive_fails = 0
     except Exception as e:
-        logger.info("Qbot策略AkShare K线拉取失败 %s: %s，尝试 BaoStock", symbol, e)
-        return _fetch_daily_bars_baostock(symbol, start, end)
+        _ak_consecutive_fails += 1
+        if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
+            logger.warning("AkShare K线连续失败 %d 次，本轮剩余标的直接走 BaoStock",
+                           _ak_consecutive_fails)
+        else:
+            logger.info("AkShare K线失败 %s（%d/%d）: %s，走 BaoStock",
+                        symbol, _ak_consecutive_fails, _AK_CIRCUIT_THRESHOLD, e)
+        result = _fetch_daily_bars_baostock(symbol, start, end)
+        _bars_cache[symbol] = (result, time.time())
+        return result
 
     if df is None or df.empty:
+        _bars_cache[symbol] = (None, time.time())
         return None
     col_map = {
         "日期": "date",
@@ -95,12 +134,15 @@ def _fetch_daily_bars(code: str, instrument_type: str | None):
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
     needed = ["open", "high", "low", "close"]
     if not set(needed).issubset(df.columns):
+        _bars_cache[symbol] = (None, time.time())
         return None
     for col in needed + ["volume", "amount"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=needed).sort_index()
-    return df.tail(180)
+    result = df.tail(180)
+    _bars_cache[symbol] = (result, time.time())
+    return result
 
 
 def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):
@@ -237,8 +279,13 @@ def _rsi_stochrsi_signal(df):
 
 def _arbr_signal(df):
     high, low, open_, close = df["high"], df["low"], df["open"], df["close"]
-    ar = (high - open_).rolling(26).sum() / (open_ - low).replace(0, None).rolling(26).sum() * 100
-    br = (high - close.shift(1)).rolling(26).sum() / (close.shift(1) - low).replace(0, None).rolling(26).sum() * 100
+    # 先 rolling sum 再处理除零，避免单 bar open==low 时整条被跳过
+    ar_num = (high - open_).rolling(26).sum()
+    ar_den = (open_ - low).rolling(26).sum()
+    ar = ar_num / ar_den.replace(0, None) * 100
+    br_num = (high - close.shift(1)).rolling(26).sum()
+    br_den = (close.shift(1) - low).rolling(26).sum()
+    br = br_num / br_den.replace(0, None) * 100
     arv, brv = ar.iloc[-1], br.iloc[-1]
     if 70 <= arv <= 150 and 70 <= brv <= 180:
         return _sig("ARBR情绪", 0.5, "AR/BR 情绪区间较健康", {"AR": round(float(arv), 1), "BR": round(float(brv), 1)})
@@ -254,8 +301,10 @@ def _aroon_signal(df):
     period = 25
     recent_high_pos = high.tail(period).values.argmax()
     recent_low_pos = low.tail(period).values.argmin()
-    up = (period - 1 - recent_high_pos) / (period - 1) * 100
-    down = (period - 1 - recent_low_pos) / (period - 1) * 100
+    # argmax pos=0 是最老 bar, pos=period-1 是最新 bar
+    # Aroon Up = 最高价越近越高(100)，越远越低(0)
+    up = recent_high_pos / (period - 1) * 100
+    down = recent_low_pos / (period - 1) * 100
     if up >= 70 and up > down:
         return _sig("Aroon趋势", 0.8, "Aroon Up 强于 Down，趋势偏多", {"up": round(float(up), 1), "down": round(float(down), 1)})
     if down >= 70 and down > up:

@@ -1,0 +1,270 @@
+"""
+选股阶段新闻情绪分析
+
+第1层：关键词情绪评分（无LLM，~0.1s/只）
+  - 通过 AKShare 拉取东方财富个股新闻
+  - 扫描标题+摘要，匹配利好/利空关键词，输出 [0,1] 分数
+
+第2层：LLM 批量新闻研判（1 次 LLM 调用，覆盖所有 top_n）
+  - 将 top_n 候选的新闻标题打包成一个 prompt
+  - LLM 返回每只标的的舆情方向 + 风险预警
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+# ── 利好 / 利空关键词及权重 ───────────────────────────────────────────
+_POSITIVE = {
+    # 资金面
+    "资金净流入": 2, "放量上涨": 2, "增持": 2, "加仓": 2, "申购": 1,
+    "份额增长": 2, "规模创新高": 3, "成交额增加": 1, "吸金": 2,
+    # 行情面
+    "新高": 2, "突破": 1, "反弹": 1, "走强": 1, "涨超": 1,
+    "连涨": 2, "冲击": 1, "领涨": 2,
+    # 基本面 / 政策面
+    "利好": 2, "超预期": 2, "盈利": 1, "业绩增长": 2,
+    "纳入": 2, "扩容": 2, "政策支持": 2, "降准": 1, "降息": 1,
+    "获批": 2, "回暖": 1, "核心抓手": 1,
+}
+
+_NEGATIVE = {
+    # 资金面
+    "资金净流出": -2, "缩量下跌": -2, "减持": -2, "清仓": -2,
+    "赎回": -1, "份额缩减": -2, "规模缩水": -2,
+    # 行情面
+    "新低": -2, "跌破": -1, "走弱": -1, "跌超": -1,
+    "连跌": -2, "低开低走": -1, "领跌": -2,
+    # 风险
+    "暴雷": -4, "退市": -4, "违规": -3, "处罚": -2,
+    "被查": -3, "造假": -4, "停牌": -2, "暂停": -1,
+    "利空": -2, "风险警示": -2, "清盘": -4, "爆仓": -3,
+}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  第 1 层 ─ 关键词情绪评分
+# ═══════════════════════════════════════════════════════════════════════
+
+def score_news_sentiment(code: str, instrument_type: str | None = None) -> dict:
+    """
+    对单只标的做关键词情绪评分。
+
+    Returns
+    -------
+    dict  {"score": float 0-1, "summary": str, "headlines": list,
+           "positive_count": int, "negative_count": int}
+    """
+    headlines = _fetch_news_headlines(code, instrument_type)
+    if not headlines:
+        return {
+            "score": 0.5,
+            "summary": "未获取到近期新闻",
+            "headlines": [],
+            "positive_count": 0,
+            "negative_count": 0,
+        }
+
+    total_weight = 0
+    pos_words: list[str] = []
+    neg_words: list[str] = []
+
+    for h in headlines:
+        text = (h.get("title") or "") + " " + (h.get("content") or "")[:200]
+        for kw, w in _POSITIVE.items():
+            if kw in text:
+                total_weight += w
+                if kw not in pos_words:
+                    pos_words.append(kw)
+        for kw, w in _NEGATIVE.items():
+            if kw in text:
+                total_weight += w          # w 本身是负数
+                if kw not in neg_words:
+                    neg_words.append(kw)
+
+    # 归一化到 [0, 1]，raw 约在 [-5, +5] 范围
+    raw = total_weight / max(len(headlines), 1)
+    score = max(0.0, min(1.0, 0.5 + raw * 0.06))
+
+    # 构建摘要
+    if pos_words and neg_words:
+        bias = "偏多" if score > 0.55 else ("偏空" if score < 0.45 else "中性")
+        summary = (f"近期新闻{bias}：利好（{'、'.join(pos_words[:3])}），"
+                   f"利空（{'、'.join(neg_words[:2])}）")
+    elif pos_words:
+        summary = f"近期新闻偏多：{'、'.join(pos_words[:4])} 等利好信号"
+    elif neg_words:
+        summary = f"近期新闻偏空：{'、'.join(neg_words[:3])} 等利空信号"
+    else:
+        summary = f"近期 {len(headlines)} 条新闻未触发明确利好/利空关键词"
+
+    return {
+        "score": round(score, 3),
+        "summary": summary,
+        "headlines": [
+            {"title": h.get("title", ""), "time": h.get("time", "")}
+            for h in headlines[:6]
+        ],
+        "positive_count": len(pos_words),
+        "negative_count": len(neg_words),
+    }
+
+
+_news_cache: dict[str, tuple[list, float]] = {}  # symbol -> (headlines, ts)
+_news_consecutive_fails: int = 0
+
+_NEWS_CIRCUIT_THRESHOLD = 3
+_NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
+
+
+def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list[dict]:
+    """通过 akshare_client 拉取新闻，带熔断+缓存。"""
+    import time
+
+    global _news_consecutive_fails
+
+    symbol = str(code).split(".")[0].zfill(6)
+
+    # 命中缓存
+    cached = _news_cache.get(symbol)
+    if cached:
+        headlines, ts = cached
+        if time.time() - ts < _NEWS_CACHE_TTL:
+            return headlines
+
+    # 熔断：连续失败超阈值，本轮跳过新闻拉取
+    if _news_consecutive_fails >= _NEWS_CIRCUIT_THRESHOLD:
+        return []
+
+    try:
+        from backend.engine.akshare_client import stock_news_em
+        df = stock_news_em(symbol=symbol)
+        _news_consecutive_fails = 0  # 成功，重置
+
+        if df is None or df.empty:
+            _news_cache[symbol] = ([], time.time())
+            return []
+
+        results = []
+        for _, row in df.iterrows():
+            results.append({
+                "title": row.get("新闻标题", ""),
+                "content": row.get("新闻内容", ""),
+                "time": str(row.get("发布时间", "")),
+                "source": row.get("文章来源", ""),
+            })
+        _news_cache[symbol] = (results, time.time())
+        return results
+    except Exception as e:
+        _news_consecutive_fails += 1
+        if _news_consecutive_fails >= _NEWS_CIRCUIT_THRESHOLD:
+            logger.warning("AkShare 新闻连续失败 %d 次，本轮选股跳过新闻拉取",
+                           _news_consecutive_fails)
+        else:
+            logger.info("新闻拉取失败 %s（%d/%d）: %s",
+                        symbol, _news_consecutive_fails, _NEWS_CIRCUIT_THRESHOLD, e)
+        _news_cache[symbol] = ([], time.time())
+        return []
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  第 2 层 ─ LLM 批量新闻研判
+# ═══════════════════════════════════════════════════════════════════════
+
+def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
+    """
+    把所有 top_n 候选的新闻标题打包成 **一个** prompt 发给 LLM，
+    返回 ``{code: {"sentiment", "risk_flag", "summary"}}``。
+
+    如果 LLM 不可用或调用失败，返回空 dict（不影响选股流程）。
+    """
+    if not candidates:
+        return {}
+
+    # ── 拼装新闻块 ──────────────────────────────────────────────
+    news_blocks: list[str] = []
+    valid_codes: list[str] = []
+
+    for c in candidates:
+        code = str(c.get("code", "")).split(".")[0].zfill(6)
+        name = c.get("name", code)
+        headlines = c.get("news_headlines") or []
+
+        # 如果候选里没有预先拉好的标题，现拉
+        if not headlines:
+            try:
+                result = score_news_sentiment(code, c.get("instrument_type"))
+                headlines = result.get("headlines", [])
+            except Exception:
+                pass
+
+        if not headlines:
+            continue
+
+        titles = "\n".join(
+            f"  - {h['title']}（{h.get('time', '')[:16]}）"
+            for h in headlines[:5]
+        )
+        news_blocks.append(f"【{code} {name}】\n{titles}")
+        valid_codes.append(code)
+
+    if not news_blocks:
+        return {}
+
+    news_text = "\n\n".join(news_blocks)
+    prompt = (
+        f"你是一位专业的 A 股 / ETF 基金舆情分析师。\n"
+        f"以下是 {len(valid_codes)} 只候选标的的近期新闻标题，"
+        f"请对每只做简短舆情判断。\n\n"
+        f"{news_text}\n\n"
+        f"请严格按以下 JSON 数组格式返回，不要输出其他内容：\n"
+        f'[\n'
+        f'  {{"code": "6位代码", "sentiment": "偏多/中性/偏空", '
+        f'"risk_flag": false, "summary": "一句话≤30字"}}\n'
+        f"]\n\n"
+        f"规则：\n"
+        f"- sentiment 只能是「偏多」、「中性」或「偏空」\n"
+        f"- risk_flag 仅在出现暴雷/退市/违规/重大利空时设 true\n"
+        f"- summary 聚焦核心判断，不超过 30 字"
+    )
+
+    try:
+        from backend.config import get_llm_config
+        from langchain_openai import ChatOpenAI
+        import json as _json
+
+        llm_cfg = get_llm_config()
+        llm = ChatOpenAI(
+            model=llm_cfg["quick_model"],
+            base_url=llm_cfg["base_url"],
+            api_key=llm_cfg["api_key"],
+            temperature=0.3,
+            max_tokens=2000,
+        )
+
+        content = llm.invoke(prompt).content.strip()
+
+        # 去掉可能的 markdown ```json ... ``` 包裹
+        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", content)
+        if fence:
+            content = fence.group(1).strip()
+
+        items = _json.loads(content)
+        result: dict[str, dict] = {}
+        for item in items:
+            c = str(item.get("code", "")).split(".")[0].zfill(6)
+            result[c] = {
+                "sentiment": item.get("sentiment", "中性"),
+                "risk_flag": bool(item.get("risk_flag", False)),
+                "summary": str(item.get("summary", ""))[:60],
+            }
+
+        logger.info("LLM 新闻研判完成，%d 只标的", len(result))
+        return result
+
+    except Exception as e:
+        logger.warning("LLM 新闻批量研判失败（不影响选股流程）: %s", e)
+        return {}

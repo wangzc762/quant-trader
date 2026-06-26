@@ -24,6 +24,8 @@ export const api = {
 
   // 选股
   getScreening:      (mode)          => http.get('/screening', { params: mode ? { mode } : {} }),
+  getScreeningHistory: (mode, limit = 50) => http.get('/screening/history', { params: { ...(mode ? { mode } : {}), limit } }),
+  getScreeningById:  (id)            => http.get(`/screening/${id}`),
   screenNow:         (mode = 'sim')  => http.post(`/screen?mode=${mode}`),
 
   // 设置
