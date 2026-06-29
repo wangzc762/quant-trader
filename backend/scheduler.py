@@ -140,7 +140,7 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
     if do_screen:
         update_step("全市场选股", "running", "拉取全市场实时行情...")
         try:
-            screened = run_screening(mode=mode)
+            screened = run_screening(mode=mode, holdings=real_holdings if mode == "real" else None)
             candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
             update_step("全市场选股", "done",
                         f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只")
@@ -345,20 +345,28 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
         qty = int((candidate or {}).get("recommend_quantity") or 0)
         amount = float((candidate or {}).get("recommend_amount") or 0)
         if candidate and qty > 0 and amount > 0:
+            is_held = candidate.get("_is_held") or ctx.get("holding")
+            label = "加仓" if is_held else "新开仓"
+            holding_note = "（已持有，此为加仓量）" if is_held else ""
             sig.update({
                 "final_amount": amount,
                 "final_quantity": qty,
                 "decision_stage": "executable",
-                "decision_status": "AI确认，资金风控通过",
-                "decision_reason": "该标的先通过选股池，再获得 AI 买入信号，最终按候选资金计划给出可执行买入数量。",
+                "decision_status": f"AI确认，建议{label}",
+                "decision_reason": (
+                    f"该标的先通过选股池，再获得 AI 买入信号，"
+                    f"按持仓感知后的资金计划给出可执行买入数量{holding_note}。"
+                ),
             })
             return
 
-        # 路径 B：来自选股池但资金不足以成手
+        # 路径 B：来自选股池但资金不足以成手（可能因为已持仓占用仓位上限）
         if candidate:
+            is_held = candidate.get("_is_held") or ctx.get("holding")
+            status = "仓位已满，暂不建议加仓" if is_held else "资金不足或低于一手"
             sig.update({
                 "decision_stage": "blocked",
-                "decision_status": "资金不足或低于一手",
+                "decision_status": status,
                 "decision_reason": candidate.get("recommend_reason") or "候选标的通过分析，但当前可用资金无法形成有效买入手数。",
             })
             return

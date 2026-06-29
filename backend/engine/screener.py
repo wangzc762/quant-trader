@@ -123,6 +123,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         max_stocks=max_stocks,
         deploy_cash_pct=deploy_cash_pct,
         lot_size=lot_size,
+        holdings=holdings,
     )
     candidates = _apply_recent_signal_conflicts(candidates, mode)
     codes = candidates["code"].tolist()
@@ -331,6 +332,7 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim") -> dict:
             "recommend_weight_pct": row.get("recommend_weight_pct"),
             "available_cash": row.get("available_cash"),
             "can_buy": row.get("can_buy"),
+            "_is_held": row.get("_is_held"),
             "recommend_reason": row.get("recommend_reason"),
             "detail": row.get("detail"),
         }))
@@ -723,8 +725,10 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: 
 
 
 def _attach_recommendations(df, available_cash: float, max_position_pct: float,
-                            max_stocks: int, deploy_cash_pct: float, lot_size: int):
-    """Add buy amount/share suggestions based on available cash and ranking score."""
+                            max_stocks: int, deploy_cash_pct: float, lot_size: int,
+                            holdings: list[dict] | None = None):
+    """Add buy amount/share suggestions based on available cash, ranking score,
+    and existing holdings (used in real mode to avoid double-counting)."""
     if df.empty:
         return df
 
@@ -759,27 +763,60 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             "allocation_note": "",
         })
 
-    selected = [
-        item for item in prepared
-        if item["lot_amount"] > 0
-        and item["lot_amount"] <= deploy_budget
-        and item["lot_amount"] <= max_single_amount
-    ][:max_stocks]
+    # 构建已持有标的映射
+    held_map = {}
+    if holdings:
+        for h in holdings:
+            code = _norm_code(str(h.get("stock_code", "")))
+            cnt = h.get("count") or 0
+            price = float(h.get("current_price") or h.get("avg_cost") or 0)
+            held_map[code] = {
+                "quantity": cnt,
+                "market_value": round(price * cnt, 2),
+            }
+    for item in prepared:
+        code = _norm_code(str(item["row"].get("code", "")))
+        held = held_map.get(code)
+        item["_is_held"] = bool(held)
+        item["_stock_max"] = max(max_single_amount - (held.get("market_value", 0) if held else 0), 0)
+
+    held_items = [i for i in prepared if i["_is_held"]]
+    new_items  = [i for i in prepared if not i["_is_held"]]
+    selected_held = [
+        i for i in held_items
+        if i["lot_amount"] > 0
+        and i["lot_amount"] <= i["_stock_max"]
+    ]
+    slots_remaining = max_stocks - len(selected_held)
+    selected_new = [
+        i for i in new_items
+        if i["lot_amount"] > 0
+        and i["lot_amount"] <= max_single_amount
+        and i["lot_amount"] <= deploy_budget
+    ][:slots_remaining]
+    selected = selected_held + selected_new
+    # original filtering block replaced above
     selected_ids = {id(item) for item in selected}
     for item in prepared:
         if item["lot_amount"] <= 0:
             item["allocation_note"] = "价格数据不足，无法计算一手金额"
-        elif item["lot_amount"] > max_single_amount:
-            item["allocation_note"] = "一手金额超过单标仓位上限"
+        elif item["lot_amount"] > item["_stock_max"]:
+            if item["_is_held"]:
+                item["allocation_note"] = "已持有，已占仓位超过上限，暂不建议加仓"
+            else:
+                item["allocation_note"] = "一手金额超过单标仓位上限"
         elif item["lot_amount"] > deploy_budget:
             item["allocation_note"] = "一手金额超过本次计划动用资金"
         elif id(item) not in selected_ids:
-            item["allocation_note"] = f"超过最多持仓数 {max_stocks} 只，本轮不分配资金"
+            if item["_is_held"]:
+                item["allocation_note"] = f"已持有，但一手金额超过可加仓额度，暂不分配资金"
+            else:
+                item["allocation_note"] = f"超过最多持仓数 {max_stocks} 只，本轮不分配资金"
 
     remaining = deploy_budget
     selected_weight_sum = sum(item["weight"] for item in selected) or 1
     for item in selected:
-        item["target_budget"] = min(max_single_amount, deploy_budget * item["weight"] / selected_weight_sum)
+        item["target_budget"] = min(item["_stock_max"], deploy_budget * item["weight"] / selected_weight_sum)
         if remaining >= item["lot_amount"]:
             item["quantity"] = lot_size
             remaining -= item["lot_amount"]
@@ -788,7 +825,7 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
         eligible = [
             item for item in selected
             if item["lot_amount"] <= remaining
-            and (item["quantity"] + lot_size) * item["price"] <= max_single_amount
+            and (item["quantity"] + lot_size) * item["price"] <= item["_stock_max"]
         ]
         if not eligible:
             break
@@ -815,6 +852,7 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
         recommend_amount = round(quantity * price, 2) if quantity > 0 else 0.0
         weight_pct = round(recommend_amount / available_cash * 100, 2) if available_cash else 0.0
         can_buy = bool(quantity > 0)
+        is_held = item.get("_is_held", False)
 
         reasons = _recommend_reason(row, rank, score_norm, can_buy, lot_amount, available_cash, item["allocation_note"])
         detail = {
@@ -849,6 +887,7 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
         row["recommend_weight_pct"] = weight_pct
         row["available_cash"] = round(available_cash, 2)
         row["can_buy"] = can_buy
+        row["_is_held"] = is_held
         row["recommend_reason"] = reasons
         row["detail"] = detail
         rows.append(row)
