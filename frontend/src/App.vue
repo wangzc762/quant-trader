@@ -92,6 +92,7 @@ const navItems = [
   { path: '/orders',    icon: '◳', label: '订单' },
   { path: '/screening', icon: '◈', label: '选股' },
   { path: '/trade',     icon: '◆', label: '交易' },
+  { path: '/stats',     icon: '◧', label: '统计' },
   { path: '/settings',  icon: '◐', label: '配置' },
 ]
 

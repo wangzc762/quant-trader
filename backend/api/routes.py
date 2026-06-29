@@ -475,6 +475,69 @@ async def mysql_daily_pnl(days: int = 90):
     return get_daily_pnl(days=days)
 
 
+@router.get("/mysql/stats")
+async def mysql_stats(days: int = 90):
+    """每日盈亏统计（折线图数据）：含每日盈亏金额、百分比、累计盈亏。"""
+    from backend.mysql_db import get_daily_pnl, get_account_summary, get_holdings
+    rows = get_daily_pnl(days=days)
+    summary = get_account_summary() or {}
+    holdings = get_holdings() or []
+
+    # ── 构建每日统计 ──────────────────────────────
+    daily = []
+    prev_value = None
+    for r in rows:
+        date = str(r.get("record_date", ""))
+        value = float(r.get("total_value") or 0)
+        cost = float(r.get("total_cost") or 0)
+        pnl = float(r.get("total_pnl") or 0)  # 当日浮盈 = 市值 - 成本
+
+        # 当日盈亏：与前一天市值对比的变化量
+        # 如果没有前一天数据，用"当日市值 - 当日成本"作为当日盈亏
+        if prev_value is not None and prev_value > 0:
+            day_change = value - prev_value
+            day_change_pct = round(day_change / prev_value * 100, 2)
+        else:
+            # 第一天或无前日数据：当日盈亏 = 浮盈（市值 - 成本）
+            day_change = pnl
+            day_change_pct = round(pnl / cost * 100, 2) if cost else 0
+
+        # 累计浮盈（市值 - 成本）
+        cum_pnl = pnl
+        cum_pnl_pct = round(pnl / cost * 100, 2) if cost else 0
+
+        daily.append({
+            "date":          date,
+            "total_value":   round(value, 2),
+            "total_cost":    round(cost, 2),
+            "day_pnl":       round(day_change, 2),
+            "day_pnl_pct":   day_change_pct,
+            "cum_pnl":       round(cum_pnl, 2),
+            "cum_pnl_pct":   cum_pnl_pct,
+        })
+        prev_value = value
+
+    # ── 汇总数据 ──────────────────────────────────
+    total_investment = float(summary.get("total_investment") or 0)
+    available_cash = float(summary.get("available_cash") or 0)
+    total_value = float(summary.get("total_current_value") or 0)
+    total_pnl = float(summary.get("total_profit_loss") or 0)
+    total_pnl_pct = float(summary.get("profit_pct") or 0)
+
+    return {
+        "daily": daily,
+        "summary": {
+            "total_investment": round(total_investment, 2),
+            "available_cash":   round(available_cash, 2),
+            "total_value":      round(total_value, 2),
+            "total_assets":     round(available_cash + total_value, 2),
+            "total_pnl":        round(total_pnl, 2),
+            "total_pnl_pct":    round(total_pnl_pct, 2),
+            "holding_count":    len(holdings),
+        },
+    }
+
+
 @router.get("/mysql/real-portfolio")
 async def mysql_real_portfolio():
     """实盘完整组合数据（汇总 + 持仓明细）。"""

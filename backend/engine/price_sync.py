@@ -55,6 +55,12 @@ def sync_realtime_prices():
     update_account_summary(total_cost, total_value)
     logger.info(f"实时价格同步完成：{len(updates)} 条，总市值={total_value:.2f}")
 
+    # 同步完价格后立即写入当日盈亏快照
+    try:
+        record_today_pnl()
+    except Exception as e:
+        logger.warning(f"同步后写当日盈亏失败（不影响价格同步）: {e}")
+
 
 # ── 盘后写今日 daily_profit_loss ──────────────────────────────────
 

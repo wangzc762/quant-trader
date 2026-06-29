@@ -68,7 +68,7 @@ services:
     - ./data:/app/data
     - ./backend:/app/backend
     - ./config.yaml:/app/config/config.yaml:ro
-    - /mnt/d/lianghua/TradingAgents-CN:/ta
+    - D:/lianghua/TradingAgents-CN:/ta
     environment:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai

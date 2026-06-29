@@ -1,0 +1,279 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <div class="page-title">STATISTICS</div>
+        <div class="page-subtitle">实盘每日盈亏统计</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select class="range-select" v-model.number="days" @change="load">
+          <option :value="30">近 30 天</option>
+          <option :value="60">近 60 天</option>
+          <option :value="90">近 90 天</option>
+          <option :value="180">近 180 天</option>
+          <option :value="365">近 1 年</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- 汇总卡片 -->
+    <div class="card summary-card" v-if="summary.total_investment">
+      <div class="summary-grid">
+        <div class="summary-item">
+          <label>总投入</label>
+          <strong>{{ fmt(summary.total_investment) }}</strong>
+        </div>
+        <div class="summary-item">
+          <label>总资产</label>
+          <strong>{{ fmt(summary.total_assets) }}</strong>
+        </div>
+        <div class="summary-item" :class="summary.total_pnl >= 0 ? 'profit' : 'loss'">
+          <label>累计盈亏</label>
+          <strong>{{ pnlFmt(summary.total_pnl) }}</strong>
+          <small>{{ pctFmt(summary.total_pnl_pct) }}</small>
+        </div>
+        <div class="summary-item">
+          <label>持仓数 / 可用资金</label>
+          <strong>{{ summary.holding_count }} 只 / {{ fmt(summary.available_cash) }}</strong>
+        </div>
+      </div>
+    </div>
+
+    <!-- 每日盈亏金额折线图 -->
+    <div class="card chart-card">
+      <div class="card-header">每日盈亏金额</div>
+      <div class="chart-wrap" v-if="daily.length">
+        <v-chart :option="dayPnlOption" autoresize />
+      </div>
+      <div v-else class="empty-state" style="padding:48px">
+        <div class="empty-icon">◷</div>
+        暂无每日盈亏数据，请先执行价格同步
+      </div>
+    </div>
+
+    <!-- 每日盈亏百分比折线图 -->
+    <div class="card chart-card">
+      <div class="card-header">每日盈亏百分比</div>
+      <div class="chart-wrap" v-if="daily.length">
+        <v-chart :option="dayPnlPctOption" autoresize />
+      </div>
+      <div v-else class="empty-state" style="padding:48px">
+        <div class="empty-icon">◷</div>
+        暂无数据
+      </div>
+    </div>
+
+    <!-- 累计盈亏曲线 -->
+    <div class="card chart-card">
+      <div class="card-header">累计盈亏</div>
+      <div class="chart-wrap" v-if="daily.length">
+        <v-chart :option="cumPnlOption" autoresize />
+      </div>
+      <div v-else class="empty-state" style="padding:48px">
+        <div class="empty-icon">◷</div>
+        暂无数据
+      </div>
+    </div>
+
+    <!-- 每日盈亏表格 -->
+    <div class="card">
+      <div class="card-header">
+        每日盈亏明细
+        <span class="num" style="color:var(--text-dim)">{{ daily.length }} 天</span>
+      </div>
+      <table class="data-table" v-if="daily.length">
+        <thead>
+          <tr>
+            <th>日期</th>
+            <th>持仓市值</th>
+            <th>持仓成本</th>
+            <th>当日盈亏</th>
+            <th>当日涨跌</th>
+            <th>累计盈亏</th>
+            <th>累计收益率</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="d in dailyReversed" :key="d.date">
+            <td class="num">{{ d.date }}</td>
+            <td class="num">{{ fmt(d.total_value) }}</td>
+            <td class="num" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
+            <td class="num" :class="d.day_pnl > 0 ? 'profit' : d.day_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.day_pnl) }}</td>
+            <td class="num" :class="d.day_pnl_pct > 0 ? 'profit' : d.day_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.day_pnl_pct) }}</td>
+            <td class="num" :class="d.cum_pnl > 0 ? 'profit' : d.cum_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.cum_pnl) }}</td>
+            <td class="num" :class="d.cum_pnl_pct > 0 ? 'profit' : d.cum_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.cum_pnl_pct) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { api } from '../api'
+import { use } from 'echarts/core'
+import { LineChart, BarChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import VChart from 'vue-echarts'
+
+use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
+
+const days    = ref(90)
+const daily   = ref([])
+const summary = ref({})
+
+const dailyReversed = computed(() => [...daily.value].reverse())
+
+onMounted(load)
+
+async function load() {
+  try {
+    const res = await api.getRealStats(days.value)
+    const data = res.data || {}
+    daily.value = data.daily || []
+    summary.value = data.summary || {}
+  } catch {}
+}
+
+const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'
+const pnlFmt = v => {
+  if (v == null) return '-'
+  const s = (+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return v > 0 ? `+${s}` : s
+}
+const pctFmt = v => {
+  if (v == null) return '-'
+  return v > 0 ? `+${(+v).toFixed(2)}%` : `${(+v).toFixed(2)}%`
+}
+
+// ── 公共样式 ────────────────────────────
+const axisStyle = {
+  axisLabel: { color: '#3a4a64', fontSize: 10, fontFamily: 'DM Mono' },
+  axisLine:  { lineStyle: { color: 'rgba(240,165,0,0.1)' } },
+  splitLine: { lineStyle: { color: 'rgba(240,165,0,0.06)', type: 'dashed' } },
+}
+
+function tooltipBase(unit) {
+  return {
+    trigger: 'axis',
+    backgroundColor: '#0d1424',
+    borderColor: 'rgba(240,165,0,0.2)',
+    textStyle: { color: '#c8d4e8', fontFamily: 'DM Mono', fontSize: 12 },
+    formatter: params => {
+      const p = params[0]
+      const v = +p.value
+      const color = v >= 0 ? '#00e5a0' : '#ff3d6e'
+      const prefix = v > 0 ? '+' : ''
+      return `<div style="font-size:11px;color:#5a6a84;margin-bottom:4px">${p.name}</div>
+              <div style="color:${color};font-weight:600">${prefix}${v.toFixed(2)}${unit}</div>`
+    }
+  }
+}
+
+// ── 每日盈亏金额图 ──────────────────────
+const dayPnlOption = computed(() => ({
+  backgroundColor: 'transparent',
+  tooltip: tooltipBase(''),
+  grid: { left: 65, right: 20, top: 20, bottom: 30 },
+  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
+  yAxis: { type: 'value', ...axisStyle },
+  series: [{
+    type: 'bar',
+    data: daily.value.map(d => ({
+      value: d.day_pnl,
+      itemStyle: { color: d.day_pnl >= 0 ? 'rgba(0,229,160,0.7)' : 'rgba(255,61,110,0.7)' }
+    })),
+    barMaxWidth: 16,
+    markLine: {
+      silent: true, symbol: 'none',
+      data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+    }
+  }]
+}))
+
+// ── 每日盈亏百分比图 ─────────────────────
+const dayPnlPctOption = computed(() => ({
+  backgroundColor: 'transparent',
+  tooltip: tooltipBase('%'),
+  grid: { left: 55, right: 20, top: 20, bottom: 30 },
+  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
+  yAxis: { type: 'value', ...axisStyle, axisLabel: { ...axisStyle.axisLabel, formatter: v => v.toFixed(1) + '%' } },
+  series: [{
+    type: 'bar',
+    data: daily.value.map(d => ({
+      value: d.day_pnl_pct,
+      itemStyle: { color: d.day_pnl_pct >= 0 ? 'rgba(0,229,160,0.7)' : 'rgba(255,61,110,0.7)' }
+    })),
+    barMaxWidth: 16,
+    markLine: {
+      silent: true, symbol: 'none',
+      data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+    }
+  }]
+}))
+
+// ── 累计盈亏曲线 ────────────────────────
+const cumPnlOption = computed(() => {
+  const vals = daily.value.map(d => d.cum_pnl)
+  const isProfit = vals.length ? vals[vals.length - 1] >= 0 : true
+  const lineColor = isProfit ? '#00e5a0' : '#ff3d6e'
+  const areaTop = isProfit ? 'rgba(0,229,160,0.2)' : 'rgba(255,61,110,0.2)'
+  const areaBot = isProfit ? 'rgba(0,229,160,0.01)' : 'rgba(255,61,110,0.01)'
+
+  return {
+    backgroundColor: 'transparent',
+    tooltip: tooltipBase(''),
+    grid: { left: 65, right: 20, top: 20, bottom: 30 },
+    xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
+    yAxis: { type: 'value', ...axisStyle },
+    series: [{
+      type: 'line',
+      data: vals,
+      smooth: 0.3,
+      symbol: 'none',
+      lineStyle: { width: 2, color: lineColor },
+      areaStyle: {
+        color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: areaTop }, { offset: 1, color: areaBot }] }
+      },
+      markLine: {
+        silent: true, symbol: 'none',
+        data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+      }
+    }]
+  }
+})
+</script>
+
+<style scoped>
+.summary-card { margin-bottom:16px;padding:18px 22px; }
+.summary-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px; }
+.summary-item { display:flex;flex-direction:column;gap:4px; }
+.summary-item label { font-size:11px;color:var(--text-dim);letter-spacing:0.5px; }
+.summary-item strong { font-family:var(--font-num);font-size:18px;color:var(--text); }
+.summary-item small { font-size:12px;font-family:var(--font-num); }
+.summary-item.profit strong,
+.summary-item.profit small { color:#00e5a0; }
+.summary-item.loss strong,
+.summary-item.loss small { color:#ff3d6e; }
+
+.chart-card { margin-bottom:16px; }
+.chart-wrap { height:280px;padding:8px 16px 16px; }
+
+.range-select {
+  height:32px;padding:0 10px;border:1px solid var(--border);border-radius:6px;
+  background:rgba(255,255,255,0.04);color:var(--text);font-family:var(--font-num);
+  font-size:12px;outline:none;cursor:pointer;
+}
+.range-select:focus { border-color:var(--amber); }
+.range-select option { background:#151515;color:#f5f5f5; }
+
+td.profit { color:#00e5a0; }
+td.loss   { color:#ff3d6e; }
+
+@media (max-width:900px) {
+  .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .chart-wrap { height:220px; }
+}
+</style>

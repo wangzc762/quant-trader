@@ -13,6 +13,7 @@ export const api = {
   // 实盘（MySQL）
   getRealPortfolio:  ()              => http.get('/mysql/real-portfolio'),
   getRealDailyPnl:   (days = 90)    => http.get('/mysql/daily-pnl', { params: { days } }),
+  getRealStats:      (days = 90)    => http.get('/mysql/stats', { params: { days } }),
   getMysqlHoldings:  (module)        => http.get('/mysql/holdings',  { params: module ? { module } : {} }),
   getMysqlModules:   ()              => http.get('/mysql/modules'),
   getMysqlSummary:   ()              => http.get('/mysql/summary'),
