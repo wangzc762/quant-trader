@@ -34,7 +34,7 @@ sim:
 
 real:
   auto_analyze: false   # 盘前是否自动 AI 分析（实盘账户）
-  auto_screen: false    # 盘前是否自动选股（实盘账户）
+  auto_screen: true     # 盘前是否自动选股（实盘账户，选出新标的+持仓股一起 AI 分析）
 
 llm:
   provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | ollama

@@ -92,7 +92,7 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
         real_holdings = get_holdings()
         real_summary  = get_account_summary()
         fixed_stocks = [str(h["stock_code"]).zfill(6) for h in real_holdings if h.get("stock_code")]
-        do_screen    = real_cfg.get("auto_screen", False) if not manual else False
+        do_screen    = real_cfg.get("auto_screen", True) if not manual else True
         do_analyze   = True if manual else real_cfg.get("auto_analyze", False)
         # 构建每只持仓的上下文快照
         total_assets = float((real_summary or {}).get("total_investment") or 0)
