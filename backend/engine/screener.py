@@ -11,7 +11,8 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
-def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False):
+def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False,
+                  holdings: list[dict] | None = None):
     """
     执行选股，返回候选股代码列表。
     默认将结果写入 MongoDB quant_trader.screening_results。
