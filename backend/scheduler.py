@@ -83,12 +83,42 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
     task_id  = str(uuid.uuid4())[:8]
 
     # ── 决定分析目标 ──────────────────────────────────────────────
+    real_holdings: list[dict] = []
+    real_summary: dict | None = None
+    portfolio_ctx: dict[str, dict] = {}   # code → 持仓上下文，注入信号富化
+
     if mode == "real":
-        from backend.mysql_db import get_holdings
-        holdings = get_holdings()
-        fixed_stocks = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
+        from backend.mysql_db import get_holdings, get_account_summary
+        real_holdings = get_holdings()
+        real_summary  = get_account_summary()
+        fixed_stocks = [str(h["stock_code"]).zfill(6) for h in real_holdings if h.get("stock_code")]
         do_screen    = real_cfg.get("auto_screen", False) if not manual else False
         do_analyze   = True if manual else real_cfg.get("auto_analyze", False)
+        # 构建每只持仓的上下文快照
+        total_assets = float((real_summary or {}).get("total_investment") or 0)
+        for h in real_holdings:
+            code = _norm_code(str(h.get("stock_code", "")))
+            if not code:
+                continue
+            cost = float(h.get("avg_cost") or 0)
+            price = h.get("current_price") or cost
+            cnt = h.get("count") or 0
+            mv = round(price * cnt, 2) if price else 0
+            pnl = round(mv - cost * cnt, 2) if cost else 0
+            pnl_pct = round((price - cost) / cost, 4) if cost else 0
+            weight = round(mv / total_assets, 4) if total_assets > 0 else 0
+            portfolio_ctx[code] = {
+                "holding": True,
+                "cost_price": cost,
+                "current_price": price,
+                "quantity": cnt,
+                "market_value": mv,
+                "profit": pnl,
+                "profit_pct": pnl_pct,
+                "weight_pct": weight,
+                "module": h.get("module", ""),
+                "stock_name": h.get("stock_name", ""),
+            }
     else:
         fixed_stocks = get_watch_codes()
         do_screen    = sim_cfg.get("auto_screen", True) if not manual else False
@@ -132,17 +162,26 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
     paper = PaperEngine()
     collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
 
-    # 止损止盈检查（仅模拟盘）
+    # ── 止损止盈检查 ──────────────────────────────────────────────
     if mode == "sim":
         stop_signals = risk.generate_stop_signals()
         for sig in stop_signals:
             sig_dict = sig.model_dump()
             sig_dict["mode"] = mode
-            _enrich_signal_decision(sig_dict, None, mode)
+            _enrich_signal_decision(sig_dict, None, mode, {})
             sig_id = storage.save_signal(sig_dict)
             qty = _get_available_qty(sig.stock_code)
             if qty > 0:
                 paper.place_order(sig_id, sig.stock_code, sig.action, qty)
+            broadcast({"type": "signal", "data": sig_dict})
+            collected_signals.append(sig_dict)
+    elif mode == "real" and real_holdings:
+        stop_signals = risk.generate_stop_signals_real(real_holdings)
+        for sig in stop_signals:
+            sig_dict = sig.model_dump()
+            sig_dict["mode"] = mode
+            _enrich_signal_decision(sig_dict, None, mode, portfolio_ctx)
+            storage.save_signal(sig_dict)
             broadcast({"type": "signal", "data": sig_dict})
             collected_signals.append(sig_dict)
 
@@ -151,14 +190,18 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
         update_step(code, "running", f"正在分析 {code}...")
         try:
             signal = analyze_stock(code)
-            passed, reason = risk.check_signal(signal, mode)
+            # 实盘/模拟分路风控
+            if mode == "real":
+                passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)
+            else:
+                passed, reason = risk.check_signal(signal, mode)
             signal.passed_risk = passed
             signal.reject_reason = reason
 
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
             candidate = candidate_map.get(_norm_code(code))
-            _enrich_signal_decision(sig_dict, candidate, mode)
+            _enrich_signal_decision(sig_dict, candidate, mode, portfolio_ctx)
             sig_id = storage.save_signal(sig_dict)
             collected_signals.append(sig_dict)
 
@@ -244,11 +287,23 @@ def _norm_code(code) -> str:
     return str(code or "").split(".")[0].zfill(6)
 
 
-def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str):
-    """Attach screening context and a final executable suggestion to a saved signal."""
+def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
+                            portfolio_ctx: dict[str, dict] | None = None):
+    """Attach screening context, portfolio context, and a final executable suggestion.
+
+    Args:
+        sig: Signal dict to enrich (mutated in place).
+        candidate: Screening candidate dict (None if not from screener).
+        mode: 'sim' or 'real'.
+        portfolio_ctx: {code: {holding, cost_price, quantity, profit_pct, weight_pct, ...}}
+                       Only used for real mode.
+    """
     action = _action_value(sig.get("action"))
     passed = bool(sig.get("passed_risk"))
+    code = _norm_code(sig.get("stock_code"))
+    ctx = (portfolio_ctx or {}).get(code, {})
 
+    # ── 附加上下文 ──────────────────────────────────────────────
     if candidate:
         sig.update({
             "candidate_name": candidate.get("name"),
@@ -263,6 +318,17 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str):
             "available_cash": candidate.get("available_cash"),
         })
 
+    # 实盘：附上持仓上下文
+    if mode == "real" and ctx.get("holding"):
+        sig.update({
+            "holding_cost": ctx.get("cost_price"),
+            "holding_quantity": ctx.get("quantity"),
+            "holding_pnl_pct": ctx.get("profit_pct"),
+            "holding_weight_pct": ctx.get("weight_pct"),
+            "holding_name": ctx.get("stock_name"),
+        })
+
+    # ── 风控拦截 ────────────────────────────────────────────────
     if not passed:
         sig.update({
             "decision_stage": "blocked",
@@ -271,7 +337,11 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str):
         })
         return
 
+    # ═══════════════════════════════════════════════════════════════
+    #  买入
+    # ═══════════════════════════════════════════════════════════════
     if action == "买入":
+        # 路径 A：来自选股池（candidate 有完整资金计划）
         qty = int((candidate or {}).get("recommend_quantity") or 0)
         amount = float((candidate or {}).get("recommend_amount") or 0)
         if candidate and qty > 0 and amount > 0:
@@ -282,37 +352,157 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str):
                 "decision_status": "AI确认，资金风控通过",
                 "decision_reason": "该标的先通过选股池，再获得 AI 买入信号，最终按候选资金计划给出可执行买入数量。",
             })
-        elif candidate:
+            return
+
+        # 路径 B：来自选股池但资金不足以成手
+        if candidate:
             sig.update({
                 "decision_stage": "blocked",
                 "decision_status": "资金不足或低于一手",
                 "decision_reason": candidate.get("recommend_reason") or "候选标的通过分析，但当前可用资金无法形成有效买入手数。",
             })
-        else:
-            sig.update({
-                "decision_stage": "confirmed",
-                "decision_status": "AI确认，缺少选股资金建议",
-                "decision_reason": "该标的产生买入信号，但不是本次选股候选，需在交易页手动确认买入金额。",
-            })
-        return
+            return
 
-    if action == "卖出":
-        qty = _get_real_available_qty(sig.get("stock_code")) if mode == "real" else _get_available_qty(sig.get("stock_code"))
-        price = sig.get("target_price") or ((candidate or {}).get("price"))
+        # 路径 C：实盘模式 — 基于 MySQL 可用资金计算
+        if mode == "real":
+            try:
+                from backend.mysql_db import get_account_summary, get_holdings
+                summary = get_account_summary()
+                holdings = get_holdings()
+                from backend.engine.risk import RiskEngine
+                risk = RiskEngine()
+                price = sig.get("target_price") or ctx.get("current_price") or 0
+                real_qty = risk.calc_buy_quantity_real(code, price, holdings, summary)
+                real_amt = round(price * real_qty, 2) if price and real_qty else 0
+                available_cash = float((summary or {}).get("available_cash") or 0)
+                if real_qty > 0:
+                    position_label = "加仓" if ctx.get("holding") else "新开仓"
+                    sig.update({
+                        "final_amount": real_amt,
+                        "final_quantity": real_qty,
+                        "available_cash": available_cash,
+                        "decision_stage": "executable",
+                        "decision_status": f"AI确认，建议{position_label}",
+                        "decision_reason": (
+                            f"AI 给出买入信号（置信度 {int(sig.get('confidence',0)*100)}%），"
+                            f"当前可用资金 ¥{available_cash:,.2f}，"
+                            f"按仓位上限 {RiskEngine().max_position_pct:.0%} 计算可买 {real_qty} 股。"
+                        ),
+                    })
+                    return
+                else:
+                    sig.update({
+                        "final_quantity": 0,
+                        "decision_stage": "blocked",
+                        "decision_status": "资金不足以成手",
+                        "decision_reason": f"可用资金 ¥{available_cash:,.2f} 不足以买入一手。",
+                    })
+                    return
+            except Exception:
+                pass  # fall through 到通用逻辑
+
+        # 路径 D：sim 模式无筛选候选 — 通用建议
         sig.update({
-            "final_quantity": qty,
-            "final_amount": round(float(price) * qty, 2) if price and qty else None,
-            "decision_stage": "executable" if qty > 0 else "blocked",
-            "decision_status": "AI确认，可卖出" if qty > 0 else "无可卖数量",
-            "decision_reason": "AI 给出卖出信号，风控已确认当前持仓可卖。" if qty > 0 else "AI 给出卖出信号，但没有查到可卖持仓数量。",
+            "decision_stage": "confirmed",
+            "decision_status": "AI确认，缺少选股资金建议",
+            "decision_reason": "该标的产生买入信号，但不是本次选股候选，需在交易页手动确认买入金额。",
         })
         return
 
+    # ═══════════════════════════════════════════════════════════════
+    #  卖出
+    # ═══════════════════════════════════════════════════════════════
+    if action == "卖出":
+        total_qty = (
+            _get_real_available_qty(sig.get("stock_code")) if mode == "real"
+            else _get_available_qty(sig.get("stock_code"))
+        )
+        price = sig.get("target_price") or candidate.get("price") if candidate else ctx.get("current_price")
+
+        if total_qty <= 0:
+            sig.update({
+                "final_quantity": 0,
+                "final_amount": None,
+                "decision_stage": "blocked",
+                "decision_status": "无可卖数量",
+                "decision_reason": "AI 给出卖出信号，但没有查到可卖持仓数量。",
+            })
+            return
+
+        # 实盘：按信号强度分档卖出量（不全清）
+        if mode == "real":
+            conf = sig.get("confidence") or 0
+            risk = sig.get("risk_score") or 0.5
+            # 止损止盈信号：confidence=1.0 → 全清
+            if conf >= 0.95:
+                sell_qty = total_qty
+                level = "全仓清空"
+            elif conf >= 0.80:
+                sell_qty = max(int(total_qty * 0.67 / 100) * 100, 100)  # 卖 2/3
+                level = "减仓 2/3"
+            elif conf >= 0.65:
+                sell_qty = max(int(total_qty * 0.5 / 100) * 100, 100)   # 卖一半
+                level = "减仓一半"
+            else:
+                sell_qty = max(int(total_qty * 0.33 / 100) * 100, 100)  # 卖 1/3
+                level = "减仓 1/3"
+            sell_qty = min(sell_qty, total_qty)
+            if sell_qty < 100:
+                sell_qty = total_qty  # 不够一手就全卖
+                level = "全仓清空（持仓量小）"
+            cost_info = ""
+            if ctx.get("cost_price") and ctx.get("profit_pct") is not None:
+                cost_info = (
+                    f"当前成本 ¥{ctx['cost_price']:.2f}，"
+                    f"浮{'盈' if ctx['profit_pct'] >= 0 else '亏'} "
+                    f"{abs(ctx['profit_pct']):.1%}"
+                )
+            sig.update({
+                "final_quantity": sell_qty,
+                "final_amount": round(float(price or 0) * sell_qty, 2),
+                "holding_cost": ctx.get("cost_price"),
+                "holding_pnl_pct": ctx.get("profit_pct"),
+                "decision_stage": "executable",
+                "decision_status": f"AI确认，建议{level}",
+                "decision_reason": (
+                    f"AI 给出卖出信号（置信度 {int(conf*100)}%），"
+                    f"{cost_info}，建议卖出 {sell_qty} 股（{level}）。"
+                ),
+            })
+        else:
+            sig.update({
+                "final_quantity": total_qty,
+                "final_amount": round(float(price or 0) * total_qty, 2) if price else None,
+                "decision_stage": "executable" if total_qty > 0 else "blocked",
+                "decision_status": "AI确认，可卖出" if total_qty > 0 else "无可卖数量",
+                "decision_reason": "AI 给出卖出信号，风控已确认当前持仓可卖。" if total_qty > 0 else "AI 给出卖出信号，但没有查到可卖持仓数量。",
+            })
+        return
+
+    # ═══════════════════════════════════════════════════════════════
+    #  持有
+    # ═══════════════════════════════════════════════════════════════
+    hold_extra = {}
+    if mode == "real" and ctx.get("holding"):
+        cost_info = ""
+        if ctx.get("cost_price") and ctx.get("profit_pct") is not None:
+            cost_info = (
+                f"成本 ¥{ctx['cost_price']:.2f}，"
+                f"浮{'盈' if ctx['profit_pct'] >= 0 else '亏'} "
+                f"{abs(ctx['profit_pct']):.1%}，"
+                f"仓位 {ctx['weight_pct']:.1%}"
+            )
+        hold_extra = {
+            "decision_reason": f"AI 当前建议持有。（{cost_info}）",
+            "holding_cost": ctx.get("cost_price"),
+            "holding_pnl_pct": ctx.get("profit_pct"),
+            "holding_weight_pct": ctx.get("weight_pct"),
+        }
     sig.update({
         "decision_stage": "watch",
         "decision_status": "继续观察",
         "decision_reason": "AI 当前建议持有，不产生买卖执行数量。",
-    })
+    } | hold_extra)
 
 
 def _action_value(action) -> str:
