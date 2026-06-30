@@ -227,6 +227,10 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
     finish_task(f"[{mode}] 分析完成，共 {len(all_stocks)} 只标的")
     broadcast({"type": "refresh", "data": {}})
 
+    # ── 冲突回写：今天 AI 说卖的，抑制选股结果中的买入建议 ──────
+    if do_screen and collected_signals:
+        _suppress_sold_candidates(collected_signals, mode)
+
     # ── 邮件推送（后台线程，不阻塞主流程）─────────────────────────
     if collected_signals:
         import threading
@@ -437,10 +441,17 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
             })
             return
 
+        # 如果选股也有买入建议，标注冲突
+        candidate_buy = (
+            candidate and candidate.get("can_buy")
+            and (candidate.get("recommend_quantity") or 0) > 0
+        )
+        if candidate_buy:
+            sig["_suppressed_candidate"] = True
+
         # 实盘：按信号强度分档卖出量（不全清）
         if mode == "real":
             conf = sig.get("confidence") or 0
-            risk = sig.get("risk_score") or 0.5
             # 止损止盈信号：confidence=1.0 → 全清
             if conf >= 0.95:
                 sell_qty = total_qty
@@ -515,6 +526,74 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
 
 def _action_value(action) -> str:
     return getattr(action, "value", str(action or ""))
+
+
+def _suppress_sold_candidates(signals: list[dict], mode: str):
+    """AI 给出卖出信号的标的，回写 MongoDB 选股结果，抑制买入建议。
+
+    避免出现"AI 说卖、选股说买"的自相矛盾。
+    """
+    sell_codes: set[str] = set()
+    for sig in signals:
+        action = _action_value(sig.get("action"))
+        if action == "卖出" and sig.get("passed_risk"):
+            sell_codes.add(_norm_code(sig.get("stock_code")))
+
+    if not sell_codes:
+        return
+
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return
+        doc = db["screening_results"].find_one(
+            {"mode": mode}, sort=[("screened_at", -1)]
+        )
+        if not doc or not doc.get("candidates"):
+            return
+
+        modified = 0
+        for candidate in doc["candidates"]:
+            code = _norm_code(candidate.get("code"))
+            if code not in sell_codes:
+                continue
+            # 抑制买入建议
+            old_qty = candidate.get("recommend_quantity", 0)
+            if old_qty > 0 or candidate.get("can_buy"):
+                candidate["recommend_quantity"] = 0
+                candidate["recommend_amount"] = 0.0
+                candidate["recommend_lots"] = 0
+                candidate["recommend_weight_pct"] = 0.0
+                candidate["can_buy"] = False
+                old_reason = candidate.get("recommend_reason", "")
+                candidate["recommend_reason"] = (
+                    f"本轮 AI 分析给出卖出信号，选股买入建议已自动抑制。"
+                    f"原选股理由：{old_reason}" if old_reason
+                    else "本轮 AI 分析给出卖出信号，选股买入建议已自动抑制。"
+                )
+                # 标注冲突
+                detail = candidate.get("detail") or {}
+                if isinstance(detail, dict):
+                    detail["signal_conflict"] = {
+                        "action": "卖出",
+                        "policy": "same_day_ai_sell_blocks_buy",
+                        "note": "同轮 AI 分析给出卖出信号，选股买入建议自动让位",
+                    }
+                    candidate["detail"] = detail
+                modified += 1
+
+        if modified:
+            db["screening_results"].update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"candidates": doc["candidates"]}},
+            )
+            logger.info(
+                "冲突回写完成：抑制了 %d 只卖出标的的选股买入建议 %s",
+                modified, sorted(sell_codes),
+            )
+    except Exception as e:
+        logger.warning("冲突回写失败（不影响分析结果）: %s", e)
 
 
 def _get_real_available_qty(stock_code: str) -> int:
