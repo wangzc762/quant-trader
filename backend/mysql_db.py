@@ -306,6 +306,32 @@ def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:
         return []
 
 
+def get_prev_day_prices() -> dict:
+    """返回每只持仓最近一个交易日的收盘价 {stock_code: price}。
+
+    用于计算今日盈亏（当前价 vs 上一交易日收盘价）。
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT d.stock_code, d.current_price
+                    FROM daily_profit_loss d
+                    INNER JOIN (
+                        SELECT stock_code, MAX(record_date) AS max_date
+                        FROM daily_profit_loss
+                        WHERE record_date < CURDATE()
+                        GROUP BY stock_code
+                    ) latest ON d.stock_code = latest.stock_code
+                              AND d.record_date = latest.max_date
+                """)
+                return {str(r["stock_code"]).zfill(6): float(r["current_price"])
+                        for r in cur.fetchall() if r.get("current_price")}
+    except Exception as e:
+        logger.error(f"查询前日收盘价失败: {e}")
+        return {}
+
+
 def get_existing_pnl_dates() -> set:
     """返回 {(stock_code, date_str)} 已存在的组合。"""
     try:

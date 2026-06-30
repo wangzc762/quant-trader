@@ -541,14 +541,30 @@ async def mysql_stats(days: int = 90):
 @router.get("/mysql/real-portfolio")
 async def mysql_real_portfolio():
     """实盘完整组合数据（汇总 + 持仓明细）。"""
-    from backend.mysql_db import get_account_summary, get_holdings
+    from backend.mysql_db import get_account_summary, get_holdings, get_prev_day_prices
     summary  = get_account_summary() or {}
     holdings = get_holdings()
+    prev_prices = get_prev_day_prices()
+
     cash         = float(summary.get("available_cash", 0) or 0)
     market_val   = float(summary.get("total_current_value", 0) or 0)
     holding_cost = sum(float(h.get("cost_amount") or 0) for h in holdings)
     profit       = round(market_val - holding_cost, 2)
     profit_pct   = round(profit / holding_cost, 4) if holding_cost else 0
+
+    # 为每只持仓附加今日盈亏
+    for h in holdings:
+        code = str(h.get("stock_code", "")).zfill(6)
+        cur_price = h.get("current_price")
+        prev_price = prev_prices.get(code)
+        count = h.get("count") or 0
+        if cur_price and prev_price and prev_price > 0:
+            h["day_pnl"] = round((cur_price - prev_price) * count, 2)
+            h["day_pnl_pct"] = round((cur_price - prev_price) / prev_price * 100, 2)
+        else:
+            h["day_pnl"] = None
+            h["day_pnl_pct"] = None
+
     return {
         "total_investment": float(summary.get("total_investment", 0) or 0),
         "available_cash":   cash,

@@ -67,7 +67,8 @@
           <th>分类</th><th data-tip="股票/ETF代码">代码</th><th>名称</th>
           <th data-tip="持有数量">数量</th><th data-tip="买入平均成本价">成本价</th>
           <th data-tip="最近同步价格">现价</th><th data-tip="当前市值">市值</th>
-          <th data-tip="持仓盈亏百分比">盈亏%</th>
+          <th data-tip="今日盈亏金额">今日盈亏</th><th data-tip="今日涨跌幅">今日%</th>
+          <th data-tip="持仓盈亏百分比">持仓盈亏%</th>
         </tr></thead>
         <tbody>
           <tr v-for="h in real.holdings" :key="h.id">
@@ -78,6 +79,12 @@
             <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
             <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
             <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
+            <td class="num" :class="pnlCls(h.day_pnl)">
+              {{ h.day_pnl != null ? (h.day_pnl>0?'+':'')+h.day_pnl.toFixed(2) : '-' }}
+            </td>
+            <td class="num" :class="pnlCls(h.day_pnl_pct)">
+              {{ h.day_pnl_pct != null ? (h.day_pnl_pct>0?'+':'')+h.day_pnl_pct.toFixed(2)+'%' : '-' }}
+            </td>
             <td class="num" :class="pnlCls(h.change_pct)">
               {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
             </td>
