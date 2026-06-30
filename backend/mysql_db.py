@@ -147,24 +147,21 @@ def sync_holdings_prices(updates: list[dict]):
 
 
 def update_account_summary(total_cost: float, total_value: float):
-    """价格同步后更新账户汇总：总资产手动维护，可用资金=总资产-持仓市值。"""
+    """价格同步后更新账户汇总：只更新市值和盈亏，不动可用资金。
+
+    可用资金仅在买卖（adjust_cash_for_trade）和出入金时变化。
+    """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT total_investment FROM account_summary WHERE id=1")
-                row = cur.fetchone()
-                if not row:
-                    return
-                total_assets = float(row["total_investment"] or 0)
-                available_cash = round(total_assets - total_value, 2)
                 profit = round(total_value - total_cost, 2)
                 pct = round(profit / total_cost * 100, 4) if total_cost else 0
                 cur.execute("""
                     UPDATE account_summary SET
-                        available_cash=%s, total_current_value=%s, total_profit_loss=%s,
+                        total_current_value=%s, total_profit_loss=%s,
                         profit_pct=%s, update_time=NOW()
                     WHERE id=1
-                """, (available_cash, total_value, profit, pct))
+                """, (round(total_value, 2), profit, pct))
     except Exception as e:
         logger.error(f"更新 account_summary 失败: {e}")
 
