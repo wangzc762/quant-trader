@@ -994,9 +994,7 @@ def _get_available_cash(mode: str) -> float:
         if mode == "real":
             from backend.mysql_db import get_account_summary
             summary = get_account_summary() or {}
-            total_assets = float(summary.get("total_investment") or 0)
-            market_value = float(summary.get("total_current_value") or 0)
-            return max(total_assets - market_value, 0.0)
+            return float(summary.get("available_cash") or 0)
         from backend import storage
         account = storage.get_account()
         return float(account.get("cash") or 0)

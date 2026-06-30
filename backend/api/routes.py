@@ -544,17 +544,16 @@ async def mysql_real_portfolio():
     from backend.mysql_db import get_account_summary, get_holdings
     summary  = get_account_summary() or {}
     holdings = get_holdings()
-    total_assets = float(summary.get("total_investment", 0) or 0)
+    cash         = float(summary.get("available_cash", 0) or 0)
     market_val   = float(summary.get("total_current_value", 0) or 0)
     holding_cost = sum(float(h.get("cost_amount") or 0) for h in holdings)
-    cash         = round(total_assets - market_val, 2)
     profit       = round(market_val - holding_cost, 2)
     profit_pct   = round(profit / holding_cost, 4) if holding_cost else 0
     return {
-        "total_investment": total_assets,
+        "total_investment": float(summary.get("total_investment", 0) or 0),
         "available_cash":   cash,
         "total_value":      market_val,
-        "total_assets":     total_assets,
+        "total_assets":     round(cash + market_val, 2),
         "profit":           profit,
         "profit_pct":       profit_pct,
         "updated_at":       summary.get("update_time", ""),
