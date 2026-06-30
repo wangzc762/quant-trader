@@ -441,13 +441,26 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
             })
             return
 
-        # 如果选股也有买入建议，标注冲突
+        # 如果选股也有买入建议，标注分歧（不抑制，供人工判断）
         candidate_buy = (
             candidate and candidate.get("can_buy")
             and (candidate.get("recommend_quantity") or 0) > 0
         )
         if candidate_buy:
-            sig["_suppressed_candidate"] = True
+            cand_score = candidate.get("score", 0)
+            cand_qty = candidate.get("recommend_quantity", 0)
+            sig["_screener_conflict"] = {
+                "type": "ai_sell_vs_screener_buy",
+                "screener_score": cand_score,
+                "screener_buy_qty": cand_qty,
+                "screener_reason": (candidate.get("recommend_reason") or "")[:300],
+                "interpretation": (
+                    f"选股引擎（技术面+量价）评分 {float(cand_score):.2f} 建议买入 {cand_qty} 股，"
+                    f"但 AI 多智能体综合判断后给出卖出。"
+                    f"可能原因：技术指标短期向好，但 AI 从基本面/情绪/风险维度看到了隐患。"
+                    f"建议对比双方理由后人工决策。"
+                ),
+            }
 
         # 实盘：按信号强度分档卖出量（不全清）
         if mode == "real":
@@ -529,17 +542,18 @@ def _action_value(action) -> str:
 
 
 def _suppress_sold_candidates(signals: list[dict], mode: str):
-    """AI 给出卖出信号的标的，回写 MongoDB 选股结果，抑制买入建议。
+    """AI 给出卖出信号的标的，标注选股冲突但不抑制，保留双方观点供人工判断。
 
-    避免出现"AI 说卖、选股说买"的自相矛盾。
+    选股偏技术面+量价，AI 偏基本面+多智能体辩论，分歧本身是信号。
     """
-    sell_codes: set[str] = set()
+    sell_sigs: dict[str, dict] = {}
     for sig in signals:
         action = _action_value(sig.get("action"))
         if action == "卖出" and sig.get("passed_risk"):
-            sell_codes.add(_norm_code(sig.get("stock_code")))
+            code = _norm_code(sig.get("stock_code"))
+            sell_sigs[code] = sig
 
-    if not sell_codes:
+    if not sell_sigs:
         return
 
     try:
@@ -556,32 +570,48 @@ def _suppress_sold_candidates(signals: list[dict], mode: str):
         modified = 0
         for candidate in doc["candidates"]:
             code = _norm_code(candidate.get("code"))
-            if code not in sell_codes:
+            sig = sell_sigs.get(code)
+            if not sig:
                 continue
-            # 抑制买入建议
+
             old_qty = candidate.get("recommend_quantity", 0)
-            if old_qty > 0 or candidate.get("can_buy"):
-                candidate["recommend_quantity"] = 0
-                candidate["recommend_amount"] = 0.0
-                candidate["recommend_lots"] = 0
-                candidate["recommend_weight_pct"] = 0.0
-                candidate["can_buy"] = False
-                old_reason = candidate.get("recommend_reason", "")
-                candidate["recommend_reason"] = (
-                    f"本轮 AI 分析给出卖出信号，选股买入建议已自动抑制。"
-                    f"原选股理由：{old_reason}" if old_reason
-                    else "本轮 AI 分析给出卖出信号，选股买入建议已自动抑制。"
+            old_reason = candidate.get("recommend_reason", "")
+            cand_score = candidate.get("score", 0)
+            ai_conf = sig.get("confidence", 0)
+            ai_reason = (sig.get("reasoning") or "")[:200]
+
+            # 构建冲突分析
+            conflict_note = (
+                f"⚠️ 信号分歧：选股引擎评分 {float(cand_score):.2f}（技术面偏多），"
+                f"但 AI 多智能体分析置信度 {int(ai_conf*100)}% 给出卖出。"
+                f"AI 理由：{ai_reason}"
+            )
+
+            # 保留原有买入建议（不归零），但在推荐理由前加冲突标注
+            candidate["recommend_reason"] = (
+                f"{conflict_note}\n原选股建议：{old_reason}"
+                if old_reason else conflict_note
+            )
+
+            # 标注冲突但不抑制
+            detail = candidate.get("detail") or {}
+            if isinstance(detail, dict):
+                detail["signal_conflict"] = {
+                    "action": "卖出",
+                    "confidence": ai_conf,
+                    "policy": "ai_sell_vs_screener_buy",
+                    "screener_score": cand_score,
+                    "ai_reasoning": ai_reason,
+                    "resolution": "保留双方信号，建议人工判断。技术面看多但AI看空，可能意味着短期强势但基本面/情绪转弱。",
+                }
+                # 冲突风险提示
+                old_risk = detail.get("risk_note") or ""
+                detail["risk_note"] = (
+                    f"{old_risk}；AI 卖出 vs 选股买入冲突，建议人工复核"
+                    if old_risk else "AI 卖出 vs 选股买入冲突，建议人工复核"
                 )
-                # 标注冲突
-                detail = candidate.get("detail") or {}
-                if isinstance(detail, dict):
-                    detail["signal_conflict"] = {
-                        "action": "卖出",
-                        "policy": "same_day_ai_sell_blocks_buy",
-                        "note": "同轮 AI 分析给出卖出信号，选股买入建议自动让位",
-                    }
-                    candidate["detail"] = detail
-                modified += 1
+                candidate["detail"] = detail
+            modified += 1
 
         if modified:
             db["screening_results"].update_one(
@@ -589,11 +619,12 @@ def _suppress_sold_candidates(signals: list[dict], mode: str):
                 {"$set": {"candidates": doc["candidates"]}},
             )
             logger.info(
-                "冲突回写完成：抑制了 %d 只卖出标的的选股买入建议 %s",
-                modified, sorted(sell_codes),
+                "冲突标注完成：%d 只标的出现 AI 卖出 vs 选股买入分歧 %s",
+                modified,
+                {c: int(sell_sigs[c].get("confidence", 0) * 100) for c in sell_sigs},
             )
     except Exception as e:
-        logger.warning("冲突回写失败（不影响分析结果）: %s", e)
+        logger.warning("冲突标注失败（不影响分析结果）: %s", e)
 
 
 def _get_real_available_qty(stock_code: str) -> int:
