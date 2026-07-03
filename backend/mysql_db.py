@@ -306,6 +306,23 @@ def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:
         return []
 
 
+def get_daily_pnl_detail(days: int = 90) -> list[dict]:
+    """获取每日盈亏明细（按股票分，不聚合），用于精确计算日盈亏。"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT record_date, stock_code, current_amount, cost_amount, profit_loss
+                    FROM daily_profit_loss
+                    WHERE record_date >= DATE_SUB(CURDATE(), INTERVAL %s DAY)
+                    ORDER BY record_date
+                """, (days,))
+                return [_fix_decimal(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.error(f"读取 daily_profit_loss 明细失败: {e}")
+        return []
+
+
 def get_prev_day_prices() -> dict:
     """返回每只持仓最近一个交易日的收盘价 {stock_code: price}。
 

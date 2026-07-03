@@ -58,6 +58,22 @@ def get_stock_name(stock_code: str) -> str:
     return stock_code
 
 
+def get_batch_quotes(stock_codes: list[str]) -> dict[str, dict]:
+    """批量获取行情，返回 {code: {"price": float, "name": str}}。
+
+    优先腾讯 → 新浪，降级时名称可能为空。
+    """
+    result = _try_tencent_quotes(stock_codes)
+    if result:
+        return result
+    result = _try_sina_quotes(stock_codes)
+    if result:
+        return result
+    # 降级：只有价格，没有名称
+    prices = get_batch_prices(stock_codes)
+    return {c: {"price": p, "name": ""} for c, p in prices.items()}
+
+
 def get_batch_prices(stock_codes: list[str]) -> dict[str, float]:
     """Get latest prices with Tencent/Sina first, then AkShare and BaoStock."""
     result = _try_tencent_batch(stock_codes)
@@ -227,6 +243,94 @@ def is_trading_time() -> bool:
         return False
     t = now.hour * 100 + now.minute
     return (930 <= t <= 1130) or (1300 <= t <= 1500)
+
+
+def _try_tencent_quotes(stock_codes: list[str]) -> dict[str, dict]:
+    """腾讯行情，返回 {code: {"price": float, "name": str}}。"""
+    import requests
+
+    codes = [_make_sina_code(c) for c in stock_codes]
+    if not codes:
+        return {}
+    endpoints = [
+        "http://119.147.12.144/q=",
+        "http://119.147.12.145/q=",
+    ]
+    headers = {"Host": "qt.gtimg.cn", "User-Agent": "Mozilla/5.0"}
+    for base_url in endpoints:
+        try:
+            result = {}
+            for i in range(0, len(codes), 100):
+                batch = codes[i : i + 100]
+                r = requests.get(base_url + ",".join(batch), headers=headers, timeout=8)
+                r.raise_for_status()
+                for segment in r.text.split(";"):
+                    if "~" not in segment or '="' not in segment:
+                        continue
+                    inner = segment.split('="', 1)[1].rstrip('"')
+                    parts = inner.split("~")
+                    if len(parts) < 4:
+                        continue
+                    code = parts[2]
+                    name = parts[1] if len(parts) > 1 else ""
+                    try:
+                        price = float(parts[3])
+                    except Exception:
+                        continue
+                    if price > 0:
+                        result[code] = {"price": price, "name": name}
+            if result:
+                logger.info(f"Tencent quotes fetch succeeded: {len(result)} symbols")
+                return result
+        except Exception as e:
+            logger.warning(f"Tencent quotes fetch failed {base_url}: {e}")
+    return {}
+
+
+def _try_sina_quotes(stock_codes: list[str]) -> dict[str, dict]:
+    """新浪行情，返回 {code: {"price": float, "name": str}}。"""
+    import re
+    import requests
+
+    codes = [_make_sina_code(c) for c in stock_codes]
+    if not codes:
+        return {}
+    endpoints = [
+        "http://125.94.246.104/list=",
+        "http://119.3.232.150/list=",
+    ]
+    headers = {
+        "Host": "hq.sinajs.cn",
+        "Referer": "https://finance.sina.com.cn/",
+        "User-Agent": "Mozilla/5.0",
+    }
+    for base_url in endpoints:
+        try:
+            result = {}
+            for i in range(0, len(codes), 100):
+                batch = codes[i : i + 100]
+                r = requests.get(base_url + ",".join(batch), headers=headers, timeout=8)
+                r.raise_for_status()
+                for line in r.text.splitlines():
+                    m = re.match(r'var hq_str_\w+(\d{6})="([^"]*)"', line)
+                    if not m:
+                        continue
+                    code = m.group(1)
+                    fields = m.group(2).split(",")
+                    if len(fields) >= 4:
+                        name = fields[0]
+                        try:
+                            price = float(fields[3])
+                        except Exception:
+                            continue
+                        if price > 0:
+                            result[code] = {"price": price, "name": name}
+            if result:
+                logger.info(f"Sina quotes fetch succeeded: {len(result)} symbols")
+                return result
+        except Exception as e:
+            logger.warning(f"Sina quotes fetch failed {base_url}: {e}")
+    return {}
 
 
 def _make_sina_code(stock_code: str) -> str:

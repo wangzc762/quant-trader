@@ -27,14 +27,18 @@ def sync_realtime_prices():
         return
 
     codes = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
-    prices = _get_prices_with_fallback(codes)
+    quotes = _get_quotes_with_fallback(codes)
 
     updates = []
+    name_fixes = []  # [(code, name)] 需要修正名称的持仓
     total_cost = total_value = 0.0
 
     for h in holdings:
         code = str(h["stock_code"]).zfill(6)
-        price = prices.get(code)
+        q = quotes.get(code)
+        if q is None:
+            continue
+        price = q.get("price")
         if price is None:
             continue
         cnt   = h.get("count") or 0
@@ -50,8 +54,17 @@ def sync_realtime_prices():
         })
         total_cost += float(h.get("cost_amount") or 0)
         total_value += value
+        # 检查名称是否需要修正
+        api_name = q.get("name", "")
+        db_name = h.get("stock_name", "")
+        if api_name and (not db_name or db_name == h["stock_code"]):
+            name_fixes.append((h["stock_code"], api_name))
 
     sync_holdings_prices(updates)
+
+    # 自动修正空/错名称
+    if name_fixes:
+        _fix_stock_names(name_fixes)
     update_account_summary(total_cost, total_value)
     logger.info(f"实时价格同步完成：{len(updates)} 条，总市值={total_value:.2f}")
 
@@ -159,6 +172,19 @@ def fill_missing_history():
 
 # ── 私有辅助 ──────────────────────────────────────────────────────
 
+def _get_quotes_with_fallback(codes: list[str]) -> dict:
+    """优先返回 {code: {"price": float, "name": str}}，降级时 name 为空。"""
+    try:
+        from backend.feed import get_batch_quotes
+        quotes = get_batch_quotes(codes)
+        if quotes:
+            return quotes
+    except Exception:
+        pass
+    prices = _get_prices_with_fallback(codes)
+    return {c: {"price": p, "name": ""} for c, p in prices.items()}
+
+
 def _get_prices_with_fallback(codes: list[str]) -> dict:
     """优先用 AkShare，失败则用 BaoStock 取最近一日收盘价。"""
     try:
@@ -226,6 +252,20 @@ def _fetch_etf_history(code: str, start: date, end: date) -> Optional[dict]:
     except Exception as e:
         logger.warning(f"获取 {code} 历史数据失败: {e}")
         return None
+
+
+def _fix_stock_names(fixes: list[tuple]):
+    """批量修正 holdings 和 daily_profit_loss 中的 stock_name。"""
+    try:
+        from backend.mysql_db import get_conn
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for code, name in fixes:
+                    cur.execute("UPDATE holdings SET stock_name=%s WHERE stock_code=%s", (name, code))
+                    cur.execute("UPDATE daily_profit_loss SET stock_name=%s WHERE stock_code=%s", (name, code))
+        logger.info(f"自动修正 {len(fixes)} 只持仓名称")
+    except Exception as e:
+        logger.warning(f"修正持仓名称失败: {e}")
 
 
 def _parse_date(s: str) -> date:

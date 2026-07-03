@@ -3,7 +3,7 @@ import logging
 from datetime import date
 
 from backend import storage
-from backend.feed import get_batch_prices
+from backend.feed import get_batch_prices, get_batch_quotes
 from backend.models import Portfolio, Position, NavRecord
 
 logger = logging.getLogger(__name__)
@@ -22,19 +22,22 @@ def get_portfolio() -> Portfolio:
 
     positions_raw = storage.list_positions()
     codes = [p["stock_code"] for p in positions_raw]
-    prices = get_batch_prices(codes) if codes else {}
+    quotes = get_batch_quotes(codes) if codes else {}
 
     positions = []
     market_value = 0.0
     for p in positions_raw:
         code_key = p["stock_code"].split(".")[0]
-        cur_price = prices.get(code_key, p["cost_price"])
+        q = quotes.get(code_key, {})
+        cur_price = q.get("price", p["cost_price"]) if q else p["cost_price"]
+        stock_name = q.get("name", "") if q else ""
         mv = cur_price * p["quantity"]
         profit = (cur_price - p["cost_price"]) * p["quantity"]
         profit_pct = (cur_price - p["cost_price"]) / p["cost_price"] if p["cost_price"] else 0
         market_value += mv
         positions.append(Position(
             stock_code=p["stock_code"],
+            stock_name=stock_name,
             quantity=p["quantity"],
             available=p["available"],
             cost_price=p["cost_price"],

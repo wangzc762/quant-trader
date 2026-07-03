@@ -140,6 +140,24 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     return codes
 
 
+def _overlay_real_cash(summary: dict, cands: list[dict], mode: Optional[str]) -> None:
+    """实盘模式下用 MySQL 实时可用资金覆盖存储值，保持 summary 一致。"""
+    if mode != "real":
+        return
+    try:
+        from backend.mysql_db import get_account_summary
+        live_cash = float((get_account_summary() or {}).get("available_cash") or 0)
+    except Exception:
+        return
+    summary["available_cash"] = round(live_cash, 2)
+    total_rec = float(summary.get("total_recommend_amount") or 0)
+    summary["remaining_cash"] = round(live_cash - total_rec, 2)
+    summary["usage_pct"] = round(total_rec / live_cash * 100, 2) if live_cash else 0
+    # 同步每条候选的 available_cash 字段
+    for c in cands:
+        c["available_cash"] = round(live_cash, 2)
+
+
 def get_latest_screening(mode: Optional[str] = None) -> dict:
     """
     读取最近一次选股结果（供 API 查询）。mode=None 时不过滤。
@@ -174,6 +192,9 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
                 "buy_count":              sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
             }
+
+        # 实盘模式：用 MySQL 实时可用资金覆盖存储值
+        _overlay_real_cash(summary, cands, mode or doc.get("mode"))
 
         return {
             "candidates": cands,
@@ -254,6 +275,9 @@ def get_screening_by_id(screening_id: str) -> dict:
                 "buy_count":              sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
             }
+
+        # 实盘模式：用 MySQL 实时可用资金覆盖存储值
+        _overlay_real_cash(summary, cands, doc.get("mode"))
 
         return {
             "candidates": cands,

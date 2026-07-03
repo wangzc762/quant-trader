@@ -4,6 +4,7 @@
     <table class="data-table" v-if="positions.length">
       <thead><tr>
         <th data-tip="股票代码">代码</th>
+        <th data-tip="股票/基金名称">名称</th>
         <th data-tip="持有股数">持仓量</th>
         <th data-tip="T+1规则下可卖出股数">可卖量</th>
         <th data-tip="平均买入成本价">成本价</th>
@@ -14,6 +15,7 @@
       <tbody>
         <tr v-for="pos in positions" :key="pos.stock_code">
           <td class="num amber">{{ pos.stock_code }}</td>
+          <td>{{ pos.stock_name || '-' }}</td>
           <td class="num">{{ pos.quantity }}</td>
           <td class="num"
             :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">

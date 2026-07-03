@@ -27,7 +27,7 @@
         <!-- 模拟 -->
         <table class="data-table" v-if="isSim && positions.length">
           <thead><tr>
-            <th data-tip="股票代码">代码</th><th data-tip="持有股数">持仓量</th>
+            <th data-tip="股票代码">代码</th><th data-tip="股票/基金名称">名称</th><th data-tip="持有股数">持仓量</th>
             <th data-tip="T+1规则下可卖出股数">可卖量</th><th data-tip="平均成本价">成本价</th>
             <th data-tip="当前市场价格">现价</th><th data-tip="当前持仓总市值">市值</th>
             <th data-tip="浮动盈亏">盈亏</th>
@@ -35,6 +35,7 @@
           <tbody>
             <tr v-for="pos in positions" :key="pos.stock_code">
               <td class="num amber">{{ pos.stock_code }}</td>
+              <td>{{ pos.stock_name || '-' }}</td>
               <td class="num">{{ pos.quantity }}</td>
               <td class="num" :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
                 {{ pos.available }}
@@ -147,7 +148,7 @@ async function syncAndReload() {
 const pieData = computed(() => {
   if (isSim.value) {
     return [
-      ...positions.value.map(pos => ({ name: pos.stock_code, value: pos.market_value })),
+      ...positions.value.map(pos => ({ name: pos.stock_name || pos.stock_code, value: pos.market_value })),
       ...(p.value ? [{ name: '现金', value: p.value.cash }] : [])
     ]
   }

@@ -13,6 +13,7 @@
           <option :value="180">近 180 天</option>
           <option :value="365">近 1 年</option>
         </select>
+        <button class="btn btn-ghost" @click="load" :disabled="refreshing">{{ refreshing ? '↻ 刷新中...' : '↻ 刷新' }}</button>
       </div>
     </div>
 
@@ -110,8 +111,9 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
+import { usePortfolioStore } from '../stores/portfolio'
 import { use } from 'echarts/core'
 import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/components'
@@ -120,21 +122,29 @@ import VChart from 'vue-echarts'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
+const store = usePortfolioStore()
 const days    = ref(90)
 const daily   = ref([])
 const summary = ref({})
+const refreshing = ref(false)
 
 const dailyReversed = computed(() => [...daily.value].reverse())
 
 onMounted(load)
 
+// 后端价格同步后自动刷新
+watch(() => store.priceUpdateTs, () => { load() })
+
 async function load() {
+  refreshing.value = true
   try {
     const res = await api.getRealStats(days.value)
     const data = res.data || {}
     daily.value = data.daily || []
     summary.value = data.summary || {}
-  } catch {}
+  } catch {} finally {
+    refreshing.value = false
+  }
 }
 
 const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'

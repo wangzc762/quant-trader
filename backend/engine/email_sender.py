@@ -79,8 +79,10 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
 
     sigs_for_prompt = []
     for s in actionable:
+        name = s.get("candidate_name") or s.get("holding_name") or ""
         sigs_for_prompt.append({
             "股票代码": s.get("stock_code"),
+            "名称":     name,
             "操作建议": s.get("action"),
             "置信度":   f"{int((s.get('confidence') or 0)*100)}%",
             "风险评分": f"{int((s.get('risk_score') or 0)*100)}/100",
@@ -106,7 +108,7 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
 请生成一封 HTML 格式的邮件正文，要求：
 1. 开头写一段「今日市场简评」（2-3句话，说明今天 AI 总体判断是偏多/偏空/观望）
 2. 对每个信号单独写一个卡片：
-   - 用大字显示操作建议（买入/卖出）和股票代码
+   - 用大字显示操作建议（买入/卖出）、名称和股票代码
    - 解释置信度：什么是置信度？这个数值意味着什么？
    - 解释风险评分：什么是风险评分？高低代表什么？
    - 把 AI分析内容 用小白能听懂的话二次解读（避免直接堆术语）
@@ -164,8 +166,9 @@ def _sanitize_llm_html(content: str) -> str:
         "```",
     )
     lower = html.lower()
-    if any(marker in lower for marker in leak_markers):
-        raise ValueError("LLM email body contains reasoning or markdown residue")
+    for marker in leak_markers:
+        if marker in lower:
+            raise ValueError(f"LLM email body contains leak marker: '{marker}'")
     if "<" not in html or ">" not in html:
         raise ValueError("LLM email body is not HTML")
     return html
@@ -215,6 +218,7 @@ def _template_html(actionable: list, all_sigs: list,
         for s in actionable:
             action  = s.get("action", "")
             code    = s.get("stock_code", "")
+            name    = s.get("candidate_name") or s.get("holding_name") or ""
             conf    = int((s.get("confidence") or 0) * 100)
             risk    = int((s.get("risk_score") or 0) * 100)
             passed  = s.get("passed_risk", False)
@@ -234,7 +238,7 @@ def _template_html(actionable: list, all_sigs: list,
               <div style="background:{acolor};padding:16px 24px;color:#fff;display:flex;justify-content:space-between;align-items:center">
                 <div>
                   <span style="font-size:22px;font-weight:700">{action}</span>
-                  <span style="font-size:18px;margin-left:10px;opacity:.9">{code}</span>
+                  <span style="font-size:18px;margin-left:10px;opacity:.9">{name + ' ' if name else ''}{code}</span>
                 </div>
                 <span style="background:rgba(255,255,255,.2);padding:4px 14px;border-radius:20px;font-size:13px">{rtext}</span>
               </div>

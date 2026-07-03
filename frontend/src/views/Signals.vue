@@ -17,6 +17,7 @@
         <thead><tr>
           <th data-tip="信号产生时间">时间</th>
           <th data-tip="股票代码">代码</th>
+          <th data-tip="股票/基金名称">名称</th>
           <th data-tip="AI 给出的操作建议">信号</th>
           <th data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
           <th data-tip="风险评分（0-1），越低风险越小">风险</th>
@@ -30,6 +31,7 @@
             <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
               <td class="num" style="color:var(--text-dim);font-size:11px">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
+              <td style="max-width:80px">{{ s.candidate_name || '-' }}</td>
               <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
               <td>
                 <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
@@ -65,7 +67,7 @@
               </td>
             </tr>
             <tr v-if="expandedId === s.id" class="detail-row">
-              <td colspan="9">
+              <td colspan="10">
                 <div class="detail-panel">
                   <div class="detail-main">
                     <div class="detail-title">

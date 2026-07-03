@@ -478,44 +478,57 @@ async def mysql_daily_pnl(days: int = 90):
 @router.get("/mysql/stats")
 async def mysql_stats(days: int = 90):
     """每日盈亏统计（折线图数据）：含每日盈亏金额、百分比、累计盈亏。"""
-    from backend.mysql_db import get_daily_pnl, get_account_summary, get_holdings
-    rows = get_daily_pnl(days=days)
+    from collections import defaultdict
+    from backend.mysql_db import get_daily_pnl_detail, get_account_summary, get_holdings
+
+    detail = get_daily_pnl_detail(days=days)
     summary = get_account_summary() or {}
     holdings = get_holdings() or []
 
-    # ── 构建每日统计 ──────────────────────────────
+    # ── 按日期分组，每天保存 {stock_code: {value, cost, pnl}} ────
+    by_date: dict[str, dict[str, dict]] = defaultdict(dict)
+    for r in detail:
+        d = str(r.get("record_date", ""))
+        code = str(r.get("stock_code", ""))
+        by_date[d][code] = {
+            "value": float(r.get("current_amount") or 0),
+            "cost":  float(r.get("cost_amount") or 0),
+            "pnl":   float(r.get("profit_loss") or 0),
+        }
+    sorted_dates = sorted(by_date.keys())
+
+    # ── 逐日计算 ──────────────────────────────────
     daily = []
-    prev_value = None
-    for r in rows:
-        date = str(r.get("record_date", ""))
-        value = float(r.get("total_value") or 0)
-        cost = float(r.get("total_cost") or 0)
-        pnl = float(r.get("total_pnl") or 0)  # 当日浮盈 = 市值 - 成本
+    for i, date in enumerate(sorted_dates):
+        stocks = by_date[date]
+        total_value = sum(s["value"] for s in stocks.values())
+        total_cost  = sum(s["cost"]  for s in stocks.values())
+        total_pnl   = sum(s["pnl"]   for s in stocks.values())
 
-        # 当日盈亏：与前一天市值对比的变化量
-        # 如果没有前一天数据，用"当日市值 - 当日成本"作为当日盈亏
-        if prev_value is not None and prev_value > 0:
-            day_change = value - prev_value
-            day_change_pct = round(day_change / prev_value * 100, 2)
+        if i > 0:
+            prev_stocks = by_date[sorted_dates[i - 1]]
+            day_change = 0.0
+            common_prev_value = 0.0
+            for code, s in stocks.items():
+                if code in prev_stocks:
+                    day_change += s["value"] - prev_stocks[code]["value"]
+                    common_prev_value += prev_stocks[code]["value"]
+                else:
+                    day_change += s["pnl"]
+            day_change_pct = round(day_change / common_prev_value * 100, 2) if common_prev_value else 0
         else:
-            # 第一天或无前日数据：当日盈亏 = 浮盈（市值 - 成本）
-            day_change = pnl
-            day_change_pct = round(pnl / cost * 100, 2) if cost else 0
-
-        # 累计浮盈（市值 - 成本）
-        cum_pnl = pnl
-        cum_pnl_pct = round(pnl / cost * 100, 2) if cost else 0
+            day_change = total_pnl
+            day_change_pct = round(total_pnl / total_cost * 100, 2) if total_cost else 0
 
         daily.append({
-            "date":          date,
-            "total_value":   round(value, 2),
-            "total_cost":    round(cost, 2),
-            "day_pnl":       round(day_change, 2),
-            "day_pnl_pct":   day_change_pct,
-            "cum_pnl":       round(cum_pnl, 2),
-            "cum_pnl_pct":   cum_pnl_pct,
+            "date":        date,
+            "total_value": round(total_value, 2),
+            "total_cost":  round(total_cost, 2),
+            "day_pnl":     round(day_change, 2),
+            "day_pnl_pct": day_change_pct,
+            "cum_pnl":     round(total_pnl, 2),
+            "cum_pnl_pct": round(total_pnl / total_cost * 100, 2) if total_cost else 0,
         })
-        prev_value = value
 
     # ── 汇总数据 ──────────────────────────────────
     total_investment = float(summary.get("total_investment") or 0)

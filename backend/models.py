@@ -48,6 +48,7 @@ class Order(BaseModel):
 
 class Position(BaseModel):
     stock_code: str
+    stock_name: str = ""
     quantity: int
     available: int          # 可卖数量（T+1）
     cost_price: float
