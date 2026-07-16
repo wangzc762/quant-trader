@@ -1,0 +1,441 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <div class="page-title">STRATEGY LAB</div>
+        <div class="page-subtitle">策略工坊 · 因子组合 · 参数寻优</div>
+      </div>
+    </div>
+
+    <div class="lab-grid">
+      <!-- 因子权重 -->
+      <div class="card">
+        <div class="card-header">
+          因子权重
+          <button class="btn btn-ghost btn-sm" @click="resetWeights">恢复默认</button>
+        </div>
+        <div class="card-body">
+          <div class="factor-row" v-for="f in factors" :key="f.name">
+            <label class="factor-toggle" :data-tip="f.description">
+              <input type="checkbox" v-model="f.enabled" />
+              <span class="factor-name">{{ f.name }}</span>
+            </label>
+            <input class="factor-slider" type="range" min="0" max="2" step="0.1"
+                   v-model.number="f.weight" :disabled="!f.enabled" />
+            <span class="factor-weight num" :class="{dim: !f.enabled}">{{ f.enabled ? f.weight.toFixed(1) : '—' }}</span>
+          </div>
+          <div class="factor-summary">
+            启用 <b class="amber num">{{ enabledCount }}</b> / {{ factors.length }} 个因子
+          </div>
+        </div>
+      </div>
+
+      <div class="lab-col">
+        <!-- 回测参数 -->
+        <div class="card">
+          <div class="card-header">回测参数</div>
+          <div class="card-body">
+            <div class="param-grid">
+              <div class="cfg-group">
+                <label class="cfg-label">开始日期</label>
+                <input class="cfg-input" type="date" v-model="form.start_date" />
+              </div>
+              <div class="cfg-group">
+                <label class="cfg-label">结束日期</label>
+                <input class="cfg-input" type="date" v-model="form.end_date" />
+              </div>
+              <div class="cfg-group">
+                <label class="cfg-label">初始资金</label>
+                <input class="cfg-input" type="number" v-model.number="form.initial_cash" min="10000" step="100000" />
+              </div>
+              <div class="cfg-group">
+                <label class="cfg-label">每日买入上限</label>
+                <input class="cfg-input" type="number" v-model.number="form.top_n" min="1" max="10" />
+              </div>
+              <div class="cfg-group">
+                <label class="cfg-label">止损线 %</label>
+                <input class="cfg-input" type="number" v-model.number="form.stop_loss_pct" min="3" max="30" />
+              </div>
+              <div class="cfg-group">
+                <label class="cfg-label">止盈线 %</label>
+                <input class="cfg-input" type="number" v-model.number="form.take_profit_pct" min="5" max="200" />
+              </div>
+            </div>
+            <div class="cfg-group" style="margin-bottom:0">
+              <label class="cfg-label">回测标的（逗号分隔，留空用监控列表）</label>
+              <input class="cfg-input" type="text" v-model="form.universe_str" placeholder="例如: 600519,000858,512480" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 策略预设 -->
+        <div class="card">
+          <div class="card-header">策略预设</div>
+          <div class="card-body">
+            <div class="preset-save">
+              <input class="cfg-input" type="text" v-model="presetName" placeholder="预设名称..." />
+              <button class="btn btn-primary" :disabled="!presetName.trim()" @click="savePreset">保存</button>
+            </div>
+            <div class="preset-list" v-if="presets.length">
+              <div class="preset-item" v-for="p in presets" :key="p._id">
+                <div class="preset-info" @click="loadPreset(p)" :data-tip="p.description || '点击加载此预设'">
+                  <span class="preset-name">{{ p.name }}</span>
+                  <span class="preset-meta num">{{ Object.values(p.factor_weights||{}).filter(w=>w>0).length }} 因子 · {{ p.updated_at?.slice(0,10) }}</span>
+                </div>
+                <button class="btn-del" @click="removePreset(p)" data-tip="删除预设">✕</button>
+              </div>
+            </div>
+            <div v-else class="preset-empty">暂无预设，调好因子权重后保存</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 快速回测 -->
+    <div class="card">
+      <div class="card-header">
+        策略回测
+        <span v-if="btResult" class="num" style="color:var(--text-dim)">{{ btResult.config?.start_date }} ~ {{ btResult.config?.end_date }}</span>
+      </div>
+      <div class="card-body">
+        <button class="btn btn-primary" style="width:100%" :disabled="btRunning || !enabledCount" @click="runBacktest">
+          {{ btRunning ? `回测中 ${btProgress.pct||0}%...` : '▶ 用当前因子组合回测' }}
+        </button>
+        <div v-if="btRunning" class="lab-progress">
+          <div class="lab-progress-bar"><div class="lab-progress-fill" :style="{width:(btProgress.pct||0)+'%'}"></div></div>
+          <span class="lab-progress-text">{{ btProgress.message || '运行中...' }}</span>
+        </div>
+        <div class="bt-metrics" v-if="btResult?.metrics">
+          <div class="bt-metric" :class="btResult.metrics.total_return >= 0 ? 'profit' : 'loss'">
+            <label>总收益</label><strong>{{ btResult.metrics.total_return }}%</strong>
+          </div>
+          <div class="bt-metric" :class="btResult.metrics.annual_return >= 0 ? 'profit' : 'loss'">
+            <label>年化</label><strong>{{ btResult.metrics.annual_return }}%</strong>
+          </div>
+          <div class="bt-metric loss"><label>最大回撤</label><strong>{{ btResult.metrics.max_drawdown }}%</strong></div>
+          <div class="bt-metric"><label>夏普</label><strong>{{ btResult.metrics.sharpe }}</strong></div>
+          <div class="bt-metric"><label>胜率</label><strong>{{ btResult.metrics.win_rate }}%</strong></div>
+          <div class="bt-metric"><label>盈亏比</label><strong>{{ btResult.metrics.profit_factor }}</strong></div>
+          <div class="bt-metric"><label>交易数</label><strong>{{ btResult.metrics.total_trades }}</strong></div>
+          <div class="bt-metric"><label>均持仓天</label><strong>{{ btResult.metrics.avg_hold_days }}</strong></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 网格搜索 -->
+    <div class="card">
+      <div class="card-header" data-tip="用多组参数批量回测，按夏普比率排名找最优组合">参数网格搜索</div>
+      <div class="card-body">
+        <div class="param-grid">
+          <div class="cfg-group">
+            <label class="cfg-label">止损线候选 %（逗号分隔）</label>
+            <input class="cfg-input" type="text" v-model="grid.stop_loss_str" placeholder="5, 8, 10" />
+          </div>
+          <div class="cfg-group">
+            <label class="cfg-label">止盈线候选 %</label>
+            <input class="cfg-input" type="text" v-model="grid.take_profit_str" placeholder="15, 20, 30" />
+          </div>
+          <div class="cfg-group">
+            <label class="cfg-label">每日买入上限候选</label>
+            <input class="cfg-input" type="text" v-model="grid.top_n_str" placeholder="2, 3" />
+          </div>
+        </div>
+        <div class="grid-hint num">组合数 = {{ comboCount }}（上限 30）</div>
+        <button class="btn btn-primary" style="width:100%" :disabled="gridRunning || comboCount === 0 || comboCount > 30" @click="runGridSearch">
+          {{ gridRunning ? `搜索中 ${gridProgress.done||0}/${gridProgress.total||0}...` : '⚙ 开始网格搜索' }}
+        </button>
+        <div v-if="gridRunning" class="lab-progress">
+          <div class="lab-progress-bar"><div class="lab-progress-fill" :style="{width: gridPct+'%'}"></div></div>
+          <span class="lab-progress-text">{{ gridProgress.message || '运行中...' }}</span>
+        </div>
+
+        <div class="table-wrap" v-if="gridResults.length">
+          <table class="data-table">
+            <thead><tr>
+              <th>#</th><th>参数组合</th><th>总收益</th><th>最大回撤</th>
+              <th>夏普</th><th>胜率</th><th>交易数</th><th></th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="(r, i) in gridResults" :key="i" :class="{'best-row': i === 0}">
+                <td class="num">{{ i + 1 }}<span v-if="i === 0" style="margin-left:4px">🏆</span></td>
+                <td class="num param-cell">{{ formatParams(r.params) }}</td>
+                <td class="num" :class="(r.metrics.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ r.metrics.total_return }}%</td>
+                <td class="num">{{ r.metrics.max_drawdown }}%</td>
+                <td class="num">{{ r.metrics.sharpe }}</td>
+                <td class="num">{{ r.metrics.win_rate }}%</td>
+                <td class="num">{{ r.metrics.total_trades }}</td>
+                <td><button class="btn btn-ghost btn-sm" @click="applyParams(r.params)">应用</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { api } from '../api'
+
+const factors = ref([])
+const presets = ref([])
+const presetName = ref('')
+
+const today = new Date()
+const sixMonthsAgo = new Date(today)
+sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6)
+const fmtDate = d => d.toISOString().slice(0, 10)
+
+const form = ref({
+  start_date: fmtDate(sixMonthsAgo),
+  end_date: fmtDate(today),
+  initial_cash: 1000000,
+  top_n: 3,
+  stop_loss_pct: 8,
+  take_profit_pct: 20,
+  universe_str: '',
+})
+
+const btRunning = ref(false)
+const btProgress = ref({})
+const btResult = ref(null)
+let btTimer = null
+
+const grid = ref({ stop_loss_str: '5, 8, 10', take_profit_str: '15, 20, 30', top_n_str: '3' })
+const gridRunning = ref(false)
+const gridProgress = ref({})
+const gridResults = ref([])
+let gridTimer = null
+
+onMounted(async () => {
+  try {
+    const res = await api.getFactors()
+    factors.value = (res.data || []).map(f => ({ ...f, enabled: true, weight: f.default_weight }))
+  } catch {}
+  loadPresets()
+})
+
+const enabledCount = computed(() => factors.value.filter(f => f.enabled).length)
+
+const factorWeights = () => {
+  const w = {}
+  for (const f of factors.value) {
+    if (f.enabled && f.weight > 0) w[f.name] = f.weight
+  }
+  return w
+}
+
+function resetWeights() {
+  for (const f of factors.value) { f.enabled = true; f.weight = f.default_weight }
+}
+
+// ── 预设 ──────────────────────────────────────────────
+async function loadPresets() {
+  try { presets.value = (await api.getStrategies()).data || [] } catch {}
+}
+
+async function savePreset() {
+  try {
+    await api.saveStrategy({
+      name: presetName.value.trim(),
+      factor_weights: factorWeights(),
+      risk_overrides: {
+        stop_loss_pct: form.value.stop_loss_pct / 100,
+        take_profit_pct: form.value.take_profit_pct / 100,
+      },
+      top_n: form.value.top_n,
+    })
+    presetName.value = ''
+    loadPresets()
+  } catch (e) { alert(e.response?.data?.detail || e.message) }
+}
+
+function loadPreset(p) {
+  const w = p.factor_weights || {}
+  for (const f of factors.value) {
+    const weight = w[f.name]
+    f.enabled = weight != null && weight > 0
+    f.weight = f.enabled ? weight : f.default_weight
+  }
+  if (p.risk_overrides?.stop_loss_pct) form.value.stop_loss_pct = Math.round(p.risk_overrides.stop_loss_pct * 100)
+  if (p.risk_overrides?.take_profit_pct) form.value.take_profit_pct = Math.round(p.risk_overrides.take_profit_pct * 100)
+  if (p.top_n) form.value.top_n = p.top_n
+}
+
+async function removePreset(p) {
+  if (!confirm(`删除预设「${p.name}」？`)) return
+  try { await api.deleteStrategy(p._id); loadPresets() } catch {}
+}
+
+// ── 快速回测 ──────────────────────────────────────────
+function universeList() {
+  return form.value.universe_str.trim()
+    ? form.value.universe_str.split(/[,，\s]+/).filter(Boolean)
+    : []
+}
+
+async function runBacktest() {
+  btRunning.value = true
+  btResult.value = null
+  btProgress.value = { pct: 0, message: '提交中...' }
+  try {
+    const res = await api.startBacktest({
+      start_date: form.value.start_date,
+      end_date: form.value.end_date,
+      initial_cash: form.value.initial_cash,
+      top_n: form.value.top_n,
+      universe: universeList(),
+      factor_weights: factorWeights(),
+      risk_overrides: {
+        stop_loss_pct: form.value.stop_loss_pct / 100,
+        take_profit_pct: form.value.take_profit_pct / 100,
+      },
+    })
+    const taskId = res.data.task_id
+    btTimer = setInterval(async () => {
+      try {
+        const r = await api.getBacktest(taskId)
+        if (r.data.status === 'running') { btProgress.value = r.data.progress || {}; return }
+        clearInterval(btTimer)
+        btRunning.value = false
+        if (r.data.status === 'done') btResult.value = r.data
+        else alert('回测失败: ' + (r.data.error || '未知错误'))
+      } catch { clearInterval(btTimer); btRunning.value = false }
+    }, 2000)
+  } catch (e) {
+    btRunning.value = false
+    alert(e.response?.data?.detail || e.message)
+  }
+}
+
+// ── 网格搜索 ──────────────────────────────────────────
+const parseNums = s => s.split(/[,，\s]+/).map(Number).filter(n => !isNaN(n) && n > 0)
+
+const comboCount = computed(() => {
+  const a = parseNums(grid.value.stop_loss_str).length || 1
+  const b = parseNums(grid.value.take_profit_str).length || 1
+  const c = parseNums(grid.value.top_n_str).length || 1
+  const hasAny = parseNums(grid.value.stop_loss_str).length + parseNums(grid.value.take_profit_str).length + parseNums(grid.value.top_n_str).length
+  return hasAny ? a * b * c : 0
+})
+
+const gridPct = computed(() => {
+  const p = gridProgress.value
+  return p.total ? Math.round(p.done / p.total * 100) : 0
+})
+
+async function runGridSearch() {
+  gridRunning.value = true
+  gridResults.value = []
+  gridProgress.value = {}
+  const param_grid = {}
+  const sl = parseNums(grid.value.stop_loss_str)
+  const tp = parseNums(grid.value.take_profit_str)
+  const tn = parseNums(grid.value.top_n_str)
+  if (sl.length) param_grid.stop_loss_pct = sl.map(v => v / 100)
+  if (tp.length) param_grid.take_profit_pct = tp.map(v => v / 100)
+  if (tn.length) param_grid.top_n = tn.map(v => Math.round(v))
+  try {
+    const res = await api.gridSearch({
+      start_date: form.value.start_date,
+      end_date: form.value.end_date,
+      initial_cash: form.value.initial_cash,
+      top_n: form.value.top_n,
+      universe: universeList(),
+      factor_weights: factorWeights(),
+      param_grid,
+    })
+    const taskId = res.data.task_id
+    gridTimer = setInterval(async () => {
+      try {
+        const r = await api.gridSearchStatus(taskId)
+        gridProgress.value = r.data.progress || {}
+        if (r.data.status === 'running') return
+        clearInterval(gridTimer)
+        gridRunning.value = false
+        if (r.data.status === 'done') gridResults.value = r.data.results || []
+        else alert('网格搜索失败: ' + (r.data.error || '未知错误'))
+      } catch { clearInterval(gridTimer); gridRunning.value = false }
+    }, 3000)
+  } catch (e) {
+    gridRunning.value = false
+    alert(e.response?.data?.detail || e.message)
+  }
+}
+
+const PARAM_LABELS = { stop_loss_pct: '止损', take_profit_pct: '止盈', top_n: '买入上限', max_stocks: '持仓上限' }
+function formatParams(params) {
+  return Object.entries(params).map(([k, v]) => {
+    const label = PARAM_LABELS[k] || k
+    return k.endsWith('_pct') ? `${label} ${(v*100).toFixed(0)}%` : `${label} ${v}`
+  }).join(' · ')
+}
+
+function applyParams(params) {
+  if (params.stop_loss_pct) form.value.stop_loss_pct = Math.round(params.stop_loss_pct * 100)
+  if (params.take_profit_pct) form.value.take_profit_pct = Math.round(params.take_profit_pct * 100)
+  if (params.top_n) form.value.top_n = params.top_n
+}
+</script>
+
+<style scoped>
+.lab-grid { display:grid;grid-template-columns:5fr 7fr;gap:16px;margin-bottom:16px; }
+.lab-col { display:flex;flex-direction:column;gap:16px; }
+.lab-grid .card { margin-bottom:0; }
+@media (max-width:1100px) { .lab-grid { grid-template-columns:1fr; } }
+
+/* 因子行 */
+.factor-row { display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,0.04); }
+.factor-row:last-of-type { border-bottom:none; }
+.factor-toggle { display:flex;align-items:center;gap:8px;width:130px;flex-shrink:0;cursor:pointer; }
+.factor-toggle input { accent-color:var(--amber);cursor:pointer; }
+.factor-name { font-size:13px; }
+.factor-slider { flex:1;accent-color:var(--amber);cursor:pointer;height:4px; }
+.factor-slider:disabled { opacity:.3;cursor:not-allowed; }
+.factor-weight { width:34px;text-align:right;font-size:13px;color:var(--amber); }
+.factor-weight.dim { color:var(--text-dim);opacity:.5; }
+.factor-summary { margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-dim); }
+.factor-summary .amber { color:var(--amber); }
+
+.param-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
+
+/* 预设 */
+.preset-save { display:flex;gap:8px;margin-bottom:12px; }
+.preset-save .cfg-input { flex:1; }
+.preset-list { display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto; }
+.preset-item { display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:6px;padding:8px 12px;background:rgba(255,255,255,0.02);transition:border-color .15s; }
+.preset-item:hover { border-color:var(--amber); }
+.preset-info { flex:1;display:flex;justify-content:space-between;align-items:center;cursor:pointer;min-width:0; }
+.preset-name { font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+.preset-meta { font-size:11px;color:var(--text-dim);flex-shrink:0;margin-left:8px; }
+.preset-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
+.btn-del { background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:4px;transition:color .15s; }
+.btn-del:hover { color:var(--red); }
+
+/* 回测结果指标 */
+.bt-metrics { display:grid;grid-template-columns:repeat(8,1fr);gap:10px;margin-top:14px; }
+@media (max-width:1100px) { .bt-metrics { grid-template-columns:repeat(4,1fr); } }
+.bt-metric { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px 6px;background:rgba(255,255,255,0.02); }
+.bt-metric label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
+.bt-metric strong { font-size:16px;font-family:var(--font-num); }
+.bt-metric.profit strong { color:var(--green); }
+.bt-metric.loss strong { color:var(--red); }
+
+/* 进度条 */
+.lab-progress { margin-top:10px; }
+.lab-progress-bar { height:4px;border-radius:2px;background:var(--border);overflow:hidden; }
+.lab-progress-fill { height:100%;background:var(--amber);transition:width .3s; }
+.lab-progress-text { font-size:11px;color:var(--text-dim);margin-top:4px;display:block; }
+
+/* 网格搜索 */
+.grid-hint { font-size:11px;color:var(--text-dim);margin:2px 0 10px; }
+.table-wrap { overflow-x:auto;margin-top:14px;max-height:400px;overflow-y:auto; }
+.param-cell { font-size:12px; }
+.best-row td { background:rgba(240,165,0,0.06); }
+.c-up { color:var(--green); }
+.c-down { color:var(--red); }
+.btn-sm { padding:3px 10px;font-size:11px; }
+
+.card { margin-bottom:16px; }
+</style>

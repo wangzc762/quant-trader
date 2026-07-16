@@ -198,9 +198,28 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
             signal.passed_risk = passed
             signal.reject_reason = reason
 
+            candidate = candidate_map.get(_norm_code(code))
+
+            # ML 裁判：对通过风控的买入信号做二次审查
+            umpire_verdict = None
+            if passed and signal.action == Action.BUY:
+                try:
+                    from backend.engine.umpire import get_umpire
+                    umpire = get_umpire()
+                    if umpire.available:
+                        itype = (candidate or {}).get("instrument_type")
+                        umpire_verdict = umpire.judge(code, itype)
+                        if umpire_verdict and umpire_verdict["verdict"] == "veto":
+                            signal.passed_risk = False
+                            signal.reject_reason = f"ML裁判否决：{umpire_verdict['reason']}"
+                            passed = False
+                except Exception as e:
+                    logger.warning(f"Umpire 裁判异常 {code}: {e}")
+
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
-            candidate = candidate_map.get(_norm_code(code))
+            if umpire_verdict:
+                sig_dict["umpire"] = umpire_verdict
             _enrich_signal_decision(sig_dict, candidate, mode, portfolio_ctx)
             sig_id = storage.save_signal(sig_dict)
             collected_signals.append(sig_dict)

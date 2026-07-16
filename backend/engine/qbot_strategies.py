@@ -80,6 +80,80 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     }
 
 
+# Umpire 裁判特征列（顺序固定，训练与预测必须一致）
+FEATURE_NAMES = [
+    "score", "vote_boll", "vote_ma", "vote_kdj_macd", "vote_rsi",
+    "vote_arbr", "vote_aroon", "vote_rsrs",
+    "boll_position", "rsi14", "atr_ratio", "day_pct_chg", "volume_ratio",
+]
+
+_VOTE_KEYS = {
+    "布林线均值回归": "vote_boll",
+    "均线/EMA": "vote_ma",
+    "KDJ+MACD": "vote_kdj_macd",
+    "RSI/StochRSI": "vote_rsi",
+    "ARBR情绪": "vote_arbr",
+    "Aroon趋势": "vote_aroon",
+    "RSRS择时": "vote_rsrs",
+}
+
+
+def extract_features(code: str, instrument_type: str | None = None,
+                     *, as_of_date: str | None = None,
+                     eval_result: dict | None = None) -> dict | None:
+    """提取 Umpire 裁判的 13 维特征，K线不足返回 None。
+
+    eval_result 可传入已算好的 evaluate_symbol 结果避免重复计算。
+    """
+    df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
+    if df is None or len(df) < 35:
+        return None
+    result = eval_result or evaluate_symbol(code, instrument_type, as_of_date=as_of_date)
+
+    features = {"score": float(result.get("score", 0.5))}
+    for key in _VOTE_KEYS.values():
+        features[key] = 0.0
+    for s in result.get("signals", []):
+        key = _VOTE_KEYS.get(s.get("name"))
+        if key:
+            features[key] = float(s.get("vote", 0))
+
+    close, high, low = df["close"], df["high"], df["low"]
+    price = float(close.iloc[-1])
+
+    ma20 = close.rolling(20).mean()
+    std20 = close.rolling(20).std()
+    upper = float((ma20 + 2 * std20).iloc[-1])
+    lower = float((ma20 - 2 * std20).iloc[-1])
+    features["boll_position"] = round((price - lower) / (upper - lower), 4) if upper > lower else 0.5
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rsi = 100 - 100 / (1 + gain / loss.replace(0, None))
+    rsi_v = rsi.iloc[-1]
+    features["rsi14"] = round(float(rsi_v), 2) if rsi_v == rsi_v else 50.0
+
+    prev_close = close.shift(1)
+    tr = high.combine(prev_close, max) - low.combine(prev_close, min)
+    atr = float(tr.ewm(span=14, adjust=False).mean().iloc[-1])
+    features["atr_ratio"] = round(atr / price, 5) if price > 0 else 0.0
+
+    pc = float(prev_close.iloc[-1]) if len(close) >= 2 else 0.0
+    features["day_pct_chg"] = round((price - pc) / pc, 5) if pc > 0 else 0.0
+
+    vol_ratio = 1.0
+    if "volume" in df.columns and len(df) >= 6:
+        v = df["volume"]
+        avg5 = float(v.iloc[-6:-1].mean())
+        cur_v = float(v.iloc[-1])
+        if avg5 > 0 and cur_v == cur_v:
+            vol_ratio = cur_v / avg5
+    features["volume_ratio"] = round(vol_ratio, 3)
+
+    return features
+
+
 _bars_cache: dict[str, object] = {}   # symbol -> (df, timestamp)
 _ak_consecutive_fails: int = 0        # 连续失败计数（熔断器）
 
@@ -93,6 +167,9 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
     import time
     global _ak_consecutive_fails
     _ak_consecutive_fails = 0
+    # 起止日可能落在非交易日，缓存覆盖判断留 7 天容差
+    start_slack = (datetime.strptime(start_date, "%Y-%m-%d") + timedelta(days=7)).strftime("%Y-%m-%d")
+    end_slack = (datetime.strptime(end_date, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
     for code in codes:
         symbol = str(code).split(".")[0].zfill(6)
         cached = _bars_cache.get(symbol)
@@ -101,7 +178,7 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
             if "date" in df_c.columns and len(df_c) > 0:
                 min_d = str(df_c["date"].iloc[0])
                 max_d = str(df_c["date"].iloc[-1])
-                if min_d <= start_date and max_d >= end_date:
+                if min_d <= start_slack and max_d >= end_slack:
                     continue
         _bars_cache.pop(symbol, None)
         _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
@@ -201,11 +278,21 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     start = (datetime.now() - timedelta(days=260)).strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
 
+    def _fallback_baostock():
+        """BaoStock 兜底：规范 date 列、写缓存、按 as_of_date 切片。"""
+        result = _fetch_daily_bars_baostock(symbol, start, end)
+        if result is not None and "date" in result.columns:
+            result["date"] = result["date"].astype(str).str[:10]
+        _bars_cache[symbol] = (result, time.time())
+        if result is None:
+            return None
+        if as_of_date and "date" in result.columns:
+            return result[result["date"] <= as_of_date].tail(180)
+        return result.tail(180)
+
     # ── 熔断器：连续失败超过阈值，跳过 AkShare 直接 BaoStock ──
     if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
-        result = _fetch_daily_bars_baostock(symbol, start, end)
-        _bars_cache[symbol] = (result, time.time())
-        return result
+        return _fallback_baostock()
 
     # ── 通过 akshare_client（优先 HTTP 服务，fallback 本地）───
     df = None
@@ -226,13 +313,11 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
         else:
             logger.info("AkShare K线失败 %s（%d/%d）: %s，走 BaoStock",
                         symbol, _ak_consecutive_fails, _AK_CIRCUIT_THRESHOLD, e)
-        result = _fetch_daily_bars_baostock(symbol, start, end)
-        _bars_cache[symbol] = (result, time.time())
-        return result
+        return _fallback_baostock()
 
     if df is None or df.empty:
-        _bars_cache[symbol] = (None, time.time())
-        return None
+        logger.info("AkShare %s 返回空数据，走 BaoStock", symbol)
+        return _fallback_baostock()
     col_map = {
         "日期": "date",
         "开盘": "open",
@@ -286,7 +371,8 @@ def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):
         df = pd.DataFrame(rows, columns=rs.fields)
         for col in ["open", "high", "low", "close", "volume", "amount"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df.dropna(subset=["open", "high", "low", "close"]).tail(180)
+        # 不做 tail 截断：长区间回测预取需要完整范围，调用方自行切片
+        return df.dropna(subset=["open", "high", "low", "close"])
     except Exception as e:
         logger.info("Qbot策略BaoStock K线拉取失败 %s: %s", symbol, e)
         return None

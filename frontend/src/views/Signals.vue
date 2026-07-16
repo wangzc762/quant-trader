@@ -55,10 +55,16 @@
                 </div>
               </td>
               <td>
-                <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag"
-                  :data-tip="s.passed_risk ? '已通过风控' : (s.reject_reason||'风控拦截')">
-                  {{ s.passed_risk ? '通过' : '拦截' }}
-                </span>
+                <div class="risk-tags">
+                  <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag"
+                    :data-tip="s.passed_risk ? '已通过风控' : (s.reject_reason||'风控拦截')">
+                    {{ s.passed_risk ? '通过' : '拦截' }}
+                  </span>
+                  <span v-if="s.umpire" class="tag" :class="s.umpire.verdict === 'pass' ? 'tag-umpire-pass' : 'tag-umpire-veto'"
+                    :data-tip="`ML裁判：${s.umpire.reason}`">
+                    ⚖ {{ (s.umpire.probability*100).toFixed(0) }}%
+                  </span>
+                </div>
               </td>
               <td style="max-width:260px">
                 <div class="text-clip" :data-tip="s.reasoning">
@@ -137,6 +143,13 @@
                       <strong :class="s.passed_risk ? 'profit' : 'loss'">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
                       <small>{{ s.passed_risk ? actionAdvice(s.action) : '先不要执行，检查拦截原因' }}</small>
                     </div>
+                    <div class="metric" v-if="s.umpire">
+                      <label>ML 裁判</label>
+                      <strong :style="{color: s.umpire.verdict === 'pass' ? 'var(--green)' : 'var(--red)'}">
+                        {{ s.umpire.verdict === 'pass' ? '放行' : '否决' }} · {{ (s.umpire.probability*100).toFixed(0) }}%
+                      </strong>
+                      <small>{{ s.umpire.reason }}</small>
+                    </div>
                   </div>
                 </div>
               </td>
@@ -205,6 +218,9 @@ const actionAdvice = a => {
 .mini-fill { height:100%;border-radius:2px;transition:width .4s; }
 .text-clip { font-size:12px;color:var(--text-dim);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;cursor:default; }
 .final-cell { display:flex;flex-direction:column;gap:4px;align-items:flex-start; }
+.risk-tags { display:flex;gap:4px;flex-wrap:wrap; }
+.tag-umpire-pass { color:var(--green);border:1px solid rgba(39,174,96,0.4);background:rgba(39,174,96,0.08); }
+.tag-umpire-veto { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.08); }
 .final-cell small { color:var(--text-dim);font-size:11px;font-family:var(--font-num);white-space:nowrap; }
 .signal-row { cursor:pointer;transition:background .15s ease; }
 .signal-row:hover,

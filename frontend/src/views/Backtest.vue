@@ -68,6 +68,42 @@
       </div>
     </div>
 
+    <!-- ML 交易裁判 -->
+    <div class="card">
+      <div class="card-header" data-tip="从回测历史学习，自动否决与历史亏损交易特征相似的买入信号">
+        ⚖ ML 交易裁判
+        <span v-if="umpire.trained" class="tag tag-pass" style="margin-left:8px">已训练</span>
+        <span v-else class="tag tag-hold" style="margin-left:8px">未训练</span>
+      </div>
+      <div class="card-body">
+        <div class="umpire-row" v-if="umpire.trained">
+          <div class="umpire-stat"><label>训练样本</label><strong>{{ umpire.n_samples }}</strong></div>
+          <div class="umpire-stat"><label>历史胜率</label><strong>{{ (umpire.win_ratio*100).toFixed(0) }}%</strong></div>
+          <div class="umpire-stat"><label>交叉验证准确率</label><strong>{{ (umpire.accuracy*100).toFixed(0) }}%</strong></div>
+          <div class="umpire-stat"><label>否决阈值</label><strong>&lt; {{ (umpire.veto_threshold*100).toFixed(0) }}%</strong></div>
+          <div class="umpire-stat"><label>训练时间</label><strong style="font-size:13px">{{ umpire.trained_at }}</strong></div>
+        </div>
+        <div v-else class="umpire-hint">
+          裁判模型从回测交易记录中学习「什么样的买入信号最终赚钱」。
+          当前可用训练样本：<b class="amber">{{ umpire.available_samples ?? 0 }}</b> 笔
+          （建议 ≥ 30 笔，先多跑几次长区间回测积累数据）。
+        </div>
+        <div class="umpire-importance" v-if="umpire.trained && topFeatures.length">
+          <label class="cfg-label" style="margin-bottom:6px">特征重要性 TOP5</label>
+          <div class="imp-bars">
+            <div class="imp-row" v-for="f in topFeatures" :key="f.name">
+              <span class="imp-name">{{ featureLabel(f.name) }}</span>
+              <div class="imp-bar"><div class="imp-fill" :style="{width: f.pct+'%'}"></div></div>
+              <span class="imp-val num">{{ f.value }}</span>
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-primary" style="width:100%;margin-top:12px" :disabled="training" @click="trainUmpire">
+          {{ training ? '训练中...' : (umpire.trained ? '重新训练裁判' : '训练裁判模型') }}
+        </button>
+      </div>
+    </div>
+
     <!-- 结果展示 -->
     <template v-if="result">
       <!-- 指标卡片 -->
@@ -209,9 +245,11 @@ const running  = ref(false)
 const progress = ref({})
 const result   = ref(null)
 const history  = ref([])
+const umpire   = ref({ trained: false })
+const training = ref(false)
 let pollTimer  = null
 
-onMounted(loadHistory)
+onMounted(() => { loadHistory(); loadUmpire() })
 
 async function loadHistory() {
   try {
@@ -219,6 +257,36 @@ async function loadHistory() {
     history.value = res.data || []
   } catch {}
 }
+
+async function loadUmpire() {
+  try { umpire.value = (await api.umpireStatus()).data || { trained: false } } catch {}
+}
+
+async function trainUmpire() {
+  training.value = true
+  try {
+    const res = await api.umpireTrain({})
+    alert(`训练完成：${res.data.n_samples} 样本，交叉验证准确率 ${(res.data.accuracy*100).toFixed(0)}%`)
+    await loadUmpire()
+  } catch (e) {
+    alert(e.response?.data?.detail || e.message)
+  } finally { training.value = false }
+}
+
+const FEATURE_LABELS = {
+  score: '综合评分', vote_boll: '布林线', vote_ma: '均线/EMA', vote_kdj_macd: 'KDJ+MACD',
+  vote_rsi: 'RSI', vote_arbr: 'ARBR情绪', vote_aroon: 'Aroon趋势', vote_rsrs: 'RSRS择时',
+  boll_position: '布林带位置', rsi14: 'RSI14', atr_ratio: 'ATR比率',
+  day_pct_chg: '当日涨跌幅', volume_ratio: '量比',
+}
+const featureLabel = n => FEATURE_LABELS[n] || n
+
+const topFeatures = computed(() => {
+  const imp = umpire.value.feature_importance || {}
+  const entries = Object.entries(imp).sort((a, b) => b[1] - a[1]).slice(0, 5)
+  const max = entries[0]?.[1] || 1
+  return entries.map(([name, value]) => ({ name, value, pct: Math.round(value / max * 100) }))
+})
 
 async function startBacktest() {
   running.value = true
@@ -321,12 +389,30 @@ const drawdownOption = computed(() => {
 </script>
 
 <style scoped>
+.card { margin-bottom:16px; }
+.summary-card { padding:18px 22px; }
+.chart-wrap { height:300px;padding:12px; }
+
 .bt-form { display:flex;flex-direction:column;gap:12px; }
 .bt-row { display:grid;grid-template-columns:repeat(3, 1fr);gap:12px; }
 .bt-progress { margin-top:8px; }
 .bt-progress-bar { height:4px;border-radius:2px;background:var(--border);overflow:hidden; }
 .bt-progress-fill { height:100%;background:var(--amber);transition:width .3s; }
 .bt-progress-text { font-size:11px;color:var(--text-dim);margin-top:4px;display:block; }
+
+.umpire-row { display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:12px; }
+.umpire-stat { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px;background:rgba(255,255,255,0.02); }
+.umpire-stat label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
+.umpire-stat strong { font-size:16px;font-family:var(--font-num); }
+.umpire-hint { color:var(--text-dim);font-size:13px;line-height:1.7;padding:8px 4px; }
+.umpire-hint .amber { color:var(--amber);font-family:var(--font-num); }
+.umpire-importance { margin-top:12px; }
+.imp-bars { display:flex;flex-direction:column;gap:6px; }
+.imp-row { display:flex;align-items:center;gap:10px; }
+.imp-name { width:90px;font-size:12px;color:var(--text-dim);text-align:right;flex-shrink:0; }
+.imp-bar { flex:1;height:6px;background:rgba(255,255,255,0.06);border-radius:3px;overflow:hidden; }
+.imp-fill { height:100%;background:linear-gradient(90deg,var(--amber),#f0c060);border-radius:3px; }
+.imp-val { width:40px;font-size:11px;color:var(--text-dim); }
 
 .summary-grid { display:grid;grid-template-columns:repeat(4, 1fr);gap:12px; }
 .summary-item { text-align:center; }
@@ -335,7 +421,11 @@ const drawdownOption = computed(() => {
 .summary-item.profit strong { color:var(--green); }
 .summary-item.loss strong { color:var(--red); }
 
-.chart-wrap { height:300px; }
+@media (max-width:900px) {
+  .umpire-row { grid-template-columns:repeat(2,1fr); }
+  .summary-grid { grid-template-columns:repeat(2,1fr); }
+  .bt-row { grid-template-columns:1fr; }
+}
 
 .table-wrap { overflow-x:auto;max-height:500px;overflow-y:auto; }
 .data-table { width:100%;border-collapse:collapse;font-size:12px;font-family:var(--font-num); }

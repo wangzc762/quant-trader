@@ -7,6 +7,7 @@ import Screening  from '../views/Screening.vue'
 import Trade      from '../views/Trade.vue'
 import Stats      from '../views/Stats.vue'
 import Backtest   from '../views/Backtest.vue'
+import StrategyBuilder from '../views/StrategyBuilder.vue'
 import Settings   from '../views/Settings.vue'
 
 export default createRouter({
@@ -20,6 +21,7 @@ export default createRouter({
     { path: '/trade',      component: Trade,     meta: { title: '交易' } },
     { path: '/stats',      component: Stats,     meta: { title: '统计' } },
     { path: '/backtest',   component: Backtest,  meta: { title: '回测' } },
+    { path: '/strategy',   component: StrategyBuilder, meta: { title: '策略' } },
     { path: '/settings',   component: Settings,  meta: { title: '配置' } },
   ]
 })

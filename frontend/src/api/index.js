@@ -47,6 +47,18 @@ export const api = {
   startBacktest:     (data)          => http.post('/backtest', data),
   getBacktest:       (taskId)        => http.get(`/backtest/${taskId}`),
   getBacktestHistory:(limit = 20)    => http.get('/backtest', { params: { limit } }),
+
+  // ML 交易裁判
+  umpireStatus:      ()              => http.get('/umpire/status'),
+  umpireTrain:       (data = {})     => http.post('/umpire/train', data),
+
+  // 策略工坊
+  getFactors:        ()              => http.get('/factors'),
+  getStrategies:     ()              => http.get('/strategies'),
+  saveStrategy:      (data)          => http.post('/strategies', data),
+  deleteStrategy:    (id)            => http.delete(`/strategies/${id}`),
+  gridSearch:        (data)          => http.post('/strategies/grid-search', data),
+  gridSearchStatus:  (taskId)        => http.get(`/strategies/grid-search/${taskId}`),
 }
 
 export function createWS(onMessage) {

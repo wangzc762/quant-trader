@@ -52,6 +52,7 @@ def init_db():
             decision_stage TEXT,
             decision_status TEXT,
             decision_reason TEXT,
+            umpire      TEXT,
             mode        TEXT DEFAULT 'sim',
             created_at  TEXT NOT NULL
         );
@@ -132,8 +133,8 @@ def save_signal(s: dict) -> int:
                                 candidate_reason,candidate_detail,candidate_amount,
                                 candidate_quantity,candidate_weight_pct,available_cash,
                                 final_amount,final_quantity,decision_stage,decision_status,
-                                decision_reason,mode,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                decision_reason,umpire,mode,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -143,7 +144,7 @@ def save_signal(s: dict) -> int:
               s.get("candidate_quantity"), s.get("candidate_weight_pct"),
               s.get("available_cash"), s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
-              s.get("mode", "sim"), _now()))
+              _json_or_none(s.get("umpire")), s.get("mode", "sim"), _now()))
         return cur.lastrowid
 
 
@@ -163,12 +164,13 @@ def list_signals(limit: int = 100, stock_code: Optional[str] = None,
         result = []
         for r in rows:
             item = dict(r)
-            detail = item.get("candidate_detail")
-            if isinstance(detail, str) and detail:
-                try:
-                    item["candidate_detail"] = json.loads(detail)
-                except Exception:
-                    pass
+            for json_field in ("candidate_detail", "umpire"):
+                raw = item.get(json_field)
+                if isinstance(raw, str) and raw:
+                    try:
+                        item[json_field] = json.loads(raw)
+                    except Exception:
+                        pass
             result.append(item)
         return result
 
@@ -275,6 +277,7 @@ def _ensure_signal_columns(conn):
         "decision_stage": "TEXT",
         "decision_status": "TEXT",
         "decision_reason": "TEXT",
+        "umpire": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

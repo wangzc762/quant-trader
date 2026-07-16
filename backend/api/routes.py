@@ -1015,6 +1015,7 @@ class BacktestRequest(BaseModel):
     top_n: int = 3
     strategies: list[str] | None = None
     risk_overrides: dict | None = None
+    factor_weights: dict[str, float] | None = None
 
 
 @router.post("/backtest")
@@ -1051,3 +1052,106 @@ async def get_backtest(task_id: str):
 async def backtest_history(limit: int = 20):
     from backend.engine.backtest import get_backtest_history
     return get_backtest_history(limit)
+
+
+# ── ML 交易裁判（Umpire）─────────────────────────────────────────────────────
+
+class UmpireTrainRequest(BaseModel):
+    min_samples: int = 30
+    veto_threshold: float = 0.4
+
+
+@router.post("/umpire/train")
+async def umpire_train(body: UmpireTrainRequest):
+    from backend.engine.umpire import get_umpire
+    try:
+        result = get_umpire().train(
+            min_samples=body.min_samples,
+            veto_threshold=body.veto_threshold,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.error(f"Umpire 训练失败: {e}", exc_info=True)
+        raise HTTPException(500, f"训练失败: {e}")
+    return {"message": "裁判模型训练完成", **result}
+
+
+@router.get("/umpire/status")
+async def umpire_status():
+    from backend.engine.umpire import get_umpire
+    return get_umpire().status()
+
+
+# ── 策略工坊（因子组合 + 网格搜索）───────────────────────────────────────────
+
+@router.get("/factors")
+async def factor_catalog():
+    from backend.engine.factor_composer import FACTOR_CATALOG
+    return FACTOR_CATALOG
+
+
+class StrategySaveRequest(BaseModel):
+    name: str
+    factor_weights: dict[str, float] = {}
+    risk_overrides: dict | None = None
+    top_n: int = 3
+    description: str = ""
+
+
+@router.get("/strategies")
+async def strategies_list():
+    from backend.engine.factor_composer import list_strategies
+    return list_strategies()
+
+
+@router.post("/strategies")
+async def strategies_save(body: StrategySaveRequest):
+    from backend.engine.factor_composer import save_strategy
+    try:
+        sid = save_strategy(body.model_dump())
+    except Exception as e:
+        raise HTTPException(500, f"保存失败: {e}")
+    return {"id": sid, "message": "策略已保存"}
+
+
+@router.delete("/strategies/{strategy_id}")
+async def strategies_delete(strategy_id: str):
+    from backend.engine.factor_composer import delete_strategy
+    if not delete_strategy(strategy_id):
+        raise HTTPException(404, "策略不存在")
+    return {"message": "策略已删除"}
+
+
+class GridSearchRequest(BaseModel):
+    start_date: str
+    end_date: str
+    initial_cash: float = 1_000_000
+    universe: list[str] = []
+    top_n: int = 3
+    factor_weights: dict[str, float] | None = None
+    param_grid: dict[str, list] = {}
+
+
+@router.post("/strategies/grid-search")
+async def grid_search_start(body: GridSearchRequest):
+    from backend.engine.factor_composer import run_grid_search
+    if not body.universe:
+        from backend.config import get_watch_codes
+        body.universe = get_watch_codes()
+    if not body.universe:
+        raise HTTPException(400, "请指定回测标的或先配置监控列表")
+    try:
+        task_id = run_grid_search(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"task_id": task_id, "message": "网格搜索已提交"}
+
+
+@router.get("/strategies/grid-search/{task_id}")
+async def grid_search_status(task_id: str):
+    from backend.engine.factor_composer import get_grid_task
+    task = get_grid_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    return task

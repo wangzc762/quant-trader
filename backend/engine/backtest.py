@@ -46,6 +46,8 @@ class BacktestEngine:
             "布林线均值回归", "均线/EMA", "KDJ+MACD", "RSI/StochRSI",
             "ARBR情绪", "Aroon趋势", "RSRS择时",
         ]
+        # 自定义因子权重 {因子名: 权重}，为空时用 evaluate_symbol 默认权重
+        self.factor_weights: dict[str, float] | None = config.get("factor_weights") or None
 
         self.task_id: str = ""
         self._progress: dict = {}
@@ -56,7 +58,9 @@ class BacktestEngine:
 
         from backend.engine.qbot_strategies import prefetch_bars
         fetch_start = (datetime.strptime(self.start_date, "%Y-%m-%d") - timedelta(days=300)).strftime("%Y-%m-%d")
-        prefetch_bars(self.universe, fetch_start, self.end_date)
+        # 预取一律拉到今天：避免把"截止回测结束日"的旧数据留在共享缓存里污染实盘路径
+        fetch_end = max(self.end_date, datetime.now().strftime("%Y-%m-%d"))
+        prefetch_bars(self.universe, fetch_start, fetch_end)
         self._update_progress(10, "K线预取完成，开始回测...")
 
         trading_days = self._get_trading_days()
@@ -105,15 +109,19 @@ class BacktestEngine:
                 if code in self.positions:
                     continue
                 result = evaluate_symbol(code, as_of_date=date_str)
-                score = result.get("score", 0.5)
+                if self.factor_weights:
+                    from backend.engine.factor_composer import compose_score
+                    score = compose_score(result.get("signals", []), self.factor_weights)
+                else:
+                    score = result.get("score", 0.5)
                 if score >= 0.6:
                     scores.append((code, score, result))
             scores.sort(key=lambda x: x[1], reverse=True)
             slots = self.max_stocks - len(self.positions)
-            for code, score, _ in scores[:min(self.top_n, slots)]:
+            for code, score, result in scores[:min(self.top_n, slots)]:
                 price = get_close_price(code, date_str)
                 if price and price > 0:
-                    self._execute_buy(code, price, date_str, score)
+                    self._execute_buy(code, price, date_str, score, eval_result=result)
 
         total_assets = self.cash
         for pos in self.positions.values():
@@ -134,7 +142,8 @@ class BacktestEngine:
             "position_count": len(self.positions),
         })
 
-    def _execute_buy(self, code: str, price: float, date_str: str, score: float):
+    def _execute_buy(self, code: str, price: float, date_str: str, score: float,
+                     eval_result: dict | None = None):
         total_assets = self.cash
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
@@ -164,12 +173,21 @@ class BacktestEngine:
             "current_price": price,
             "buy_date": date_str,
         }
-        self.orders.append({
+        order = {
             "date": date_str, "code": code, "action": "买入",
             "price": round(price, 4), "quantity": qty,
             "amount": round(amount, 2), "commission": round(commission, 2),
             "stamp_duty": 0, "score": round(score, 3),
-        })
+        }
+        # 记录买入时的技术特征，供 Umpire 裁判训练
+        try:
+            from backend.engine.qbot_strategies import extract_features
+            feats = extract_features(code, as_of_date=date_str, eval_result=eval_result)
+            if feats:
+                order["features"] = feats
+        except Exception:
+            pass
+        self.orders.append(order)
 
     def _execute_sell(self, code: str, price: float, date_str: str, reason: str):
         pos = self.positions.get(code)
@@ -193,7 +211,7 @@ class BacktestEngine:
         })
 
     def _get_trading_days(self) -> list[str]:
-        from backend.engine.qbot_strategies import get_close_price, _bars_cache
+        from backend.engine.qbot_strategies import _bars_cache
         all_dates: set[str] = set()
         for symbol in self.universe:
             cached = _bars_cache.get(symbol)
@@ -328,7 +346,7 @@ def get_backtest_history(limit: int = 20) -> list[dict]:
             return []
         docs = list(
             db["backtest_results"]
-            .find({}, {"nav_curve": 0, "orders": 0})
+            .find({"status": "done"}, {"nav_curve": 0, "orders": 0})
             .sort("created_at", -1)
             .limit(limit)
         )

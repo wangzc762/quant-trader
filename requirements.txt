@@ -20,6 +20,11 @@ baostock>=0.8.8
 tushare>=1.4.21
 stockstats>=0.6.5
 
+# ML 交易裁判（Umpire）
+lightgbm>=4.0.0
+scikit-learn>=1.4.0
+joblib>=1.3.0
+
 # LangChain / LangGraph（锁定到 TradingAgents-CN 兼容版本）
 langgraph==0.6.7
 langgraph-checkpoint==2.1.1
