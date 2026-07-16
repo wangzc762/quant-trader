@@ -65,6 +65,8 @@
         </transition>
       </router-view>
     </main>
+
+    <HelpBubble />
   </div>
 </template>
 
@@ -75,6 +77,7 @@ import { usePortfolioStore } from './stores/portfolio'
 import { useThemeStore } from './stores/theme'
 import { useModeStore } from './stores/mode'
 import { useProgressStore } from './stores/progress'
+import HelpBubble from './components/HelpBubble.vue'
 
 const wsConnected   = ref(false)
 const currentTime   = ref('')
