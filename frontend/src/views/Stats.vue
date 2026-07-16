@@ -174,7 +174,7 @@ function tooltipBase(unit) {
     formatter: params => {
       const p = params[0]
       const v = +p.value
-      const color = v >= 0 ? '#00e5a0' : '#ff3d6e'
+      const color = v >= 0 ? '#ff3d6e' : '#00e5a0'   // 红涨绿跌
       const prefix = v > 0 ? '+' : ''
       return `<div style="font-size:11px;color:#5a6a84;margin-bottom:4px">${p.name}</div>
               <div style="color:${color};font-weight:600">${prefix}${v.toFixed(2)}${unit}</div>`
@@ -193,7 +193,7 @@ const dayPnlOption = computed(() => ({
     type: 'bar',
     data: daily.value.map(d => ({
       value: d.day_pnl,
-      itemStyle: { color: d.day_pnl >= 0 ? 'rgba(0,229,160,0.7)' : 'rgba(255,61,110,0.7)' }
+      itemStyle: { color: d.day_pnl >= 0 ? 'rgba(255,61,110,0.7)' : 'rgba(0,229,160,0.7)' }
     })),
     barMaxWidth: 16,
     markLine: {
@@ -214,7 +214,7 @@ const dayPnlPctOption = computed(() => ({
     type: 'bar',
     data: daily.value.map(d => ({
       value: d.day_pnl_pct,
-      itemStyle: { color: d.day_pnl_pct >= 0 ? 'rgba(0,229,160,0.7)' : 'rgba(255,61,110,0.7)' }
+      itemStyle: { color: d.day_pnl_pct >= 0 ? 'rgba(255,61,110,0.7)' : 'rgba(0,229,160,0.7)' }
     })),
     barMaxWidth: 16,
     markLine: {
@@ -228,9 +228,9 @@ const dayPnlPctOption = computed(() => ({
 const cumPnlOption = computed(() => {
   const vals = daily.value.map(d => d.cum_pnl)
   const isProfit = vals.length ? vals[vals.length - 1] >= 0 : true
-  const lineColor = isProfit ? '#00e5a0' : '#ff3d6e'
-  const areaTop = isProfit ? 'rgba(0,229,160,0.2)' : 'rgba(255,61,110,0.2)'
-  const areaBot = isProfit ? 'rgba(0,229,160,0.01)' : 'rgba(255,61,110,0.01)'
+  const lineColor = isProfit ? '#ff3d6e' : '#00e5a0'   // 红盈绿亏
+  const areaTop = isProfit ? 'rgba(255,61,110,0.2)' : 'rgba(0,229,160,0.2)'
+  const areaBot = isProfit ? 'rgba(255,61,110,0.01)' : 'rgba(0,229,160,0.01)'
 
   return {
     backgroundColor: 'transparent',
@@ -264,9 +264,9 @@ const cumPnlOption = computed(() => {
 .summary-item strong { font-family:var(--font-num);font-size:18px;color:var(--text); }
 .summary-item small { font-size:12px;font-family:var(--font-num); }
 .summary-item.profit strong,
-.summary-item.profit small { color:#00e5a0; }
+.summary-item.profit small { color:var(--red); }
 .summary-item.loss strong,
-.summary-item.loss small { color:#ff3d6e; }
+.summary-item.loss small { color:var(--green); }
 
 .chart-card { margin-bottom:16px; }
 .chart-wrap { height:280px;padding:8px 16px 16px; }
@@ -279,8 +279,8 @@ const cumPnlOption = computed(() => {
 .range-select:focus { border-color:var(--amber); }
 .range-select option { background:#151515;color:#f5f5f5; }
 
-td.profit { color:#00e5a0; }
-td.loss   { color:#ff3d6e; }
+td.profit { color:var(--red); }
+td.loss   { color:var(--green); }
 
 @media (max-width:900px) {
   .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }

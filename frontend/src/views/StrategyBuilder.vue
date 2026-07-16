@@ -419,8 +419,8 @@ function applyParams(params) {
 .bt-metric { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px 6px;background:rgba(255,255,255,0.02); }
 .bt-metric label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
 .bt-metric strong { font-size:16px;font-family:var(--font-num); }
-.bt-metric.profit strong { color:var(--green); }
-.bt-metric.loss strong { color:var(--red); }
+.bt-metric.profit strong { color:var(--red); }    /* 红盈 */
+.bt-metric.loss strong { color:var(--green); }    /* 绿亏 */
 
 /* 进度条 */
 .lab-progress { margin-top:10px; }
@@ -433,8 +433,8 @@ function applyParams(params) {
 .table-wrap { overflow-x:auto;margin-top:14px;max-height:400px;overflow-y:auto; }
 .param-cell { font-size:12px; }
 .best-row td { background:rgba(240,165,0,0.06); }
-.c-up { color:var(--green); }
-.c-down { color:var(--red); }
+.c-up { color:var(--red); }
+.c-down { color:var(--green); }
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .card { margin-bottom:16px; }

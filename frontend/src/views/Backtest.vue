@@ -381,8 +381,8 @@ const drawdownOption = computed(() => {
     dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 5 }],
     series: [{
       type: 'line', data: dd.map(v => Math.round(v * 100) / 100), smooth: true, symbol: 'none',
-      lineStyle: { color: '#e74c3c', width: 1.5 },
-      areaStyle: { color: 'rgba(231,76,60,0.15)' },
+      lineStyle: { color: '#00e5a0', width: 1.5 },
+      areaStyle: { color: 'rgba(0,229,160,0.12)' },
     }],
   }
 })
@@ -418,8 +418,8 @@ const drawdownOption = computed(() => {
 .summary-item { text-align:center; }
 .summary-item label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
 .summary-item strong { font-size:18px;font-family:var(--font-num); }
-.summary-item.profit strong { color:var(--green); }
-.summary-item.loss strong { color:var(--red); }
+.summary-item.profit strong { color:var(--red); }    /* 红盈 */
+.summary-item.loss strong { color:var(--green); }    /* 绿亏 */
 
 @media (max-width:900px) {
   .umpire-row { grid-template-columns:repeat(2,1fr); }
@@ -432,9 +432,9 @@ const drawdownOption = computed(() => {
 .data-table th { position:sticky;top:0;background:var(--bg-card);padding:8px 10px;text-align:left;color:var(--text-dim);font-weight:500;border-bottom:1px solid var(--border); }
 .data-table td { padding:6px 10px;border-bottom:1px solid var(--border); }
 .data-table .mono { font-family:var(--font-num); }
-.row-profit { background:rgba(39,174,96,0.05); }
-.row-loss { background:rgba(231,76,60,0.05); }
-.c-up { color:var(--green); }
-.c-down { color:var(--red); }
+.row-profit { background:rgba(255,61,110,0.05); }
+.row-loss { background:rgba(0,229,160,0.05); }
+.c-up { color:var(--red); }
+.c-down { color:var(--green); }
 .btn-sm { padding:3px 10px;font-size:11px; }
 </style>

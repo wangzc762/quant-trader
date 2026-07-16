@@ -140,7 +140,7 @@
                     </div>
                     <div class="metric">
                       <label>风控状态</label>
-                      <strong :class="s.passed_risk ? 'profit' : 'loss'">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
+                      <strong :style="{ color: s.passed_risk ? 'var(--green)' : 'var(--red)' }">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
                       <small>{{ s.passed_risk ? actionAdvice(s.action) : '先不要执行，检查拦截原因' }}</small>
                     </div>
                     <div class="metric" v-if="s.umpire">
