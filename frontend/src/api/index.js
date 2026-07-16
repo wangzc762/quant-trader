@@ -42,6 +42,11 @@ export const api = {
   getEmailConfig:    ()              => http.get('/settings/email'),
   updateEmailConfig: (data)          => http.put('/settings/email', data),
   sendTestEmail:     ()              => http.post('/email/test'),
+
+  // 回测
+  startBacktest:     (data)          => http.post('/backtest', data),
+  getBacktest:       (taskId)        => http.get(`/backtest/${taskId}`),
+  getBacktestHistory:(limit = 20)    => http.get('/backtest', { params: { limit } }),
 }
 
 export function createWS(onMessage) {

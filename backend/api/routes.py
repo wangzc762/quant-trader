@@ -411,6 +411,10 @@ class RiskUpdate(BaseModel):
     max_daily_loss_pct: Optional[float] = None
     stop_loss_pct: Optional[float] = None
     take_profit_pct: Optional[float] = None
+    position_mode: Optional[str] = None
+    stop_loss_mode: Optional[str] = None
+    atr_risk_pct: Optional[float] = None
+    atr_stop_multiplier: Optional[float] = None
 
 
 @router.put("/settings/risk")
@@ -999,3 +1003,51 @@ async def send_test_email():
     except Exception as e:
         raise HTTPException(500, f"发送失败: {e}")
     return {"message": f"测试邮件已发送到 {c['receiver']}"}
+
+
+# ── 回测 ─────────────────────────────────────────────────────────────────────
+
+class BacktestRequest(BaseModel):
+    start_date: str
+    end_date: str
+    initial_cash: float = 1_000_000
+    universe: list[str] = []
+    top_n: int = 3
+    strategies: list[str] | None = None
+    risk_overrides: dict | None = None
+
+
+@router.post("/backtest")
+async def start_backtest(body: BacktestRequest):
+    from backend.engine.backtest import run_backtest_task
+    if not body.universe:
+        from backend.config import get_watch_codes
+        body.universe = get_watch_codes()
+    if not body.universe:
+        raise HTTPException(400, "请指定回测标的或先配置监控列表")
+    task_id = run_backtest_task(body.model_dump())
+    return {"task_id": task_id, "message": "回测任务已提交"}
+
+
+@router.get("/backtest/{task_id}")
+async def get_backtest(task_id: str):
+    from backend.engine.backtest import get_task_status, get_backtest_result
+    task = get_task_status(task_id)
+    if task:
+        if task["status"] == "done":
+            return task["result"]
+        return {
+            "task_id": task_id,
+            "status": task["status"],
+            "progress": task.get("progress"),
+        }
+    result = get_backtest_result(task_id)
+    if result:
+        return result
+    raise HTTPException(404, "回测任务不存在")
+
+
+@router.get("/backtest")
+async def backtest_history(limit: int = 20):
+    from backend.engine.backtest import get_backtest_history
+    return get_backtest_history(limit)

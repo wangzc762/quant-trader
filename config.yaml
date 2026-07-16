@@ -37,6 +37,10 @@ risk:
   max_daily_loss_pct: 0.03    # 单日亏损超过 3% 停止交易
   stop_loss_pct: 0.08         # 个股止损线 8%
   take_profit_pct: 0.20       # 个股止盈线 20%
+  position_mode: pct           # 仓位计算模式: pct(百分比) / atr(ATR动态)
+  stop_loss_mode: pct          # 止损模式: pct(百分比) / atr(ATR动态)
+  atr_risk_pct: 0.01           # ATR模式: 每笔风险占总资产比例 1%
+  atr_stop_multiplier: 2.0     # ATR模式: 止损线 = 成本价 - N × ATR
 
 matching:
   price_mode: ask1            # ask1=卖一价买入/bid1=买一价卖出/last=最新价

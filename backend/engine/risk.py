@@ -19,6 +19,10 @@ class RiskEngine:
         self.max_daily_loss_pct: float = cfg["max_daily_loss_pct"]
         self.stop_loss_pct: float = cfg["stop_loss_pct"]
         self.take_profit_pct: float = cfg["take_profit_pct"]
+        self.position_mode: str = cfg.get("position_mode", "pct")
+        self.stop_loss_mode: str = cfg.get("stop_loss_mode", "pct")
+        self.atr_risk_pct: float = cfg.get("atr_risk_pct", 0.01)
+        self.atr_stop_multiplier: float = cfg.get("atr_stop_multiplier", 2.0)
 
     def check_signal(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
         """返回 (通过, 拒绝原因)。mode='real' 时用 MySQL 实盘持仓校验。"""
@@ -40,8 +44,14 @@ class RiskEngine:
         else:
             return self._check_sell(signal, mode)
 
-    def calc_buy_quantity(self, stock_code: str, price: float) -> int:
+    def calc_buy_quantity(self, stock_code: str, price: float,
+                          instrument_type: str | None = None) -> int:
         """计算在仓位限制内最多可买多少股（取整到手）。"""
+        if self.position_mode == "atr":
+            qty = self._calc_buy_qty_atr(stock_code, price, instrument_type)
+            if qty is not None:
+                return qty
+
         account = storage.get_account()
         total_assets = self._calc_total_assets(account["cash"])
         max_amount = total_assets * self.max_position_pct
@@ -53,6 +63,21 @@ class RiskEngine:
 
         quantity = int(max_amount / price / 100) * 100
         return quantity
+
+    def _calc_buy_qty_atr(self, stock_code: str, price: float,
+                           instrument_type: str | None = None) -> int | None:
+        """ATR 模式仓位：每笔风险 = capital × atr_risk_pct，quantity = risk / ATR。"""
+        from backend.engine.qbot_strategies import calc_atr
+        code = stock_code.split(".")[0].zfill(6)
+        atr = calc_atr(code, instrument_type)
+        if not atr or atr <= 0:
+            return None
+        account = storage.get_account()
+        total_assets = self._calc_total_assets(account["cash"])
+        risk_amount = total_assets * self.atr_risk_pct
+        qty = int(risk_amount / atr / 100) * 100
+        max_by_pct = int(total_assets * self.max_position_pct / price / 100) * 100
+        return min(qty, max_by_pct)
 
     # ── 实盘风控（使用 MySQL 数据）──────────────────────────────────────────
 
@@ -87,7 +112,8 @@ class RiskEngine:
 
     def calc_buy_quantity_real(self, code: str, price: float,
                                 holdings: list[dict],
-                                summary: dict | None) -> int:
+                                summary: dict | None,
+                                instrument_type: str | None = None) -> int:
         """实盘买入量计算：基于 MySQL 可用资金和仓位上限。
 
         Returns:
@@ -97,16 +123,30 @@ class RiskEngine:
         available_cash = float((summary or {}).get("available_cash") or 0)
         total_assets = float((summary or {}).get("total_investment") or available_cash) or available_cash
 
-        # 单股仓位上限
+        # ATR 模式：先用 ATR 计算理想仓位
+        if self.position_mode == "atr":
+            from backend.engine.qbot_strategies import calc_atr
+            atr = calc_atr(code_norm, instrument_type)
+            if atr and atr > 0:
+                risk_amount = total_assets * self.atr_risk_pct
+                atr_qty = int(risk_amount / atr / 100) * 100
+                max_by_pct = int(total_assets * self.max_position_pct / price / 100) * 100
+                qty = min(atr_qty, max_by_pct)
+                holding = _find_holding(holdings, code_norm)
+                if holding:
+                    already_qty = holding.get("count") or 0
+                    qty = max(qty - already_qty, 0)
+                    qty = int(qty / 100) * 100
+                return min(qty, int(available_cash / price / 100) * 100) if price > 0 else 0
+
+        # 百分比模式（默认）
         max_amount = total_assets * self.max_position_pct
 
-        # 扣除已持仓部分
         holding = _find_holding(holdings, code_norm)
         if holding:
             already = (holding.get("count") or 0) * (holding.get("avg_cost") or price)
             max_amount = max(max_amount - already, 0)
 
-        # 不能超过可用资金
         max_amount = min(max_amount, available_cash)
 
         if max_amount <= 0 or price <= 0:
@@ -114,14 +154,7 @@ class RiskEngine:
         return int(max_amount / price / 100) * 100
 
     def generate_stop_signals_real(self, holdings: list[dict]) -> list[Signal]:
-        """扫描 MySQL 持仓，生成止损/止盈信号。
-
-        Args:
-            holdings: MySQL holdings 列表（需含 current_price）
-
-        Returns:
-            触发止损或止盈的 Signal 列表
-        """
+        """扫描 MySQL 持仓，生成止损/止盈信号。"""
         if not holdings:
             return []
 
@@ -137,18 +170,18 @@ class RiskEngine:
             if cost <= 0:
                 continue
             cnt = h.get("count") or 0
-            # 优先用实时价，其次用 holdings 里的 current_price
             price = prices_live.get(code) or h.get("current_price")
             if not price or price <= 0:
                 continue
 
             pnl_pct = (price - cost) / cost
+            stop_line = self._get_stop_line(code, cost)
 
-            if pnl_pct <= -self.stop_loss_pct:
+            if price <= stop_line:
                 reason = (
-                    f"止损触发：成本 ¥{cost:.2f}，现价 ¥{price:.2f}，"
-                    f"亏损 {pnl_pct:.1%}（线 -{self.stop_loss_pct:.1%}），"
-                    f"持仓 {cnt} 股"
+                    f"止损触发（{self.stop_loss_mode}）：成本 ¥{cost:.2f}，"
+                    f"现价 ¥{price:.2f}，止损线 ¥{stop_line:.2f}，"
+                    f"亏损 {pnl_pct:.1%}，持仓 {cnt} 股"
                 )
                 logger.warning(f"[REAL STOP LOSS] {code} {reason}")
                 signals.append(Signal(
@@ -247,10 +280,15 @@ class RiskEngine:
             if not price:
                 continue
 
-            pnl_pct = (price - pos["cost_price"]) / pos["cost_price"]
+            cost = pos["cost_price"]
+            pnl_pct = (price - cost) / cost
 
-            if pnl_pct <= -self.stop_loss_pct:
-                reason = f"止损触发：亏损 {pnl_pct:.1%}（线 -{self.stop_loss_pct:.1%}）"
+            stop_line = self._get_stop_line(code, cost)
+            if price <= stop_line:
+                loss_pct = (price - cost) / cost
+                reason = (f"止损触发（{self.stop_loss_mode}）："
+                          f"现价 ¥{price:.2f}，止损线 ¥{stop_line:.2f}，"
+                          f"亏损 {loss_pct:.1%}")
                 logger.warning(f"[STOP LOSS] {code} {reason}")
                 signals.append(Signal(
                     stock_code=code, action=Action.SELL,
@@ -266,6 +304,15 @@ class RiskEngine:
                     reasoning=reason, passed_risk=True,
                 ))
         return signals
+
+    def _get_stop_line(self, code: str, cost_price: float) -> float:
+        """计算止损线：pct 模式用固定百分比，atr 模式用 N×ATR。"""
+        if self.stop_loss_mode == "atr":
+            from backend.engine.qbot_strategies import calc_atr
+            atr = calc_atr(code.split(".")[0].zfill(6))
+            if atr and atr > 0:
+                return round(cost_price - self.atr_stop_multiplier * atr, 4)
+        return round(cost_price * (1 - self.stop_loss_pct), 4)
 
     # ── 内部 ──────────────────────────────────────────────────────────────────
 

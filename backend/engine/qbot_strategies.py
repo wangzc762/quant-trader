@@ -23,9 +23,24 @@ MODEL_STRATEGIES = [
 ]
 
 
-def evaluate_symbol(code: str, instrument_type: str | None = None) -> dict:
+def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
+             *, as_of_date: str | None = None) -> float | None:
+    """计算最新 ATR（Average True Range），失败返回 None。"""
+    df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
+    if df is None or len(df) < period + 1:
+        return None
+    high, low, close = df["high"], df["low"], df["close"]
+    prev_close = close.shift(1)
+    tr = high.combine(prev_close, max) - low.combine(prev_close, min)
+    atr = tr.ewm(span=period, adjust=False).mean()
+    val = atr.iloc[-1]
+    return round(float(val), 4) if val == val else None
+
+
+def evaluate_symbol(code: str, instrument_type: str | None = None,
+                    *, as_of_date: str | None = None) -> dict:
     """Return strategy votes and summary for a stock/ETF code."""
-    df = _fetch_daily_bars(code, instrument_type)
+    df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
     if df is None or len(df) < 35:
         return {
             "score": 0.5,
@@ -72,7 +87,99 @@ _AK_CIRCUIT_THRESHOLD = 3             # 连续失败 N 次后熔断，直接走 
 _CACHE_TTL = 3600                     # K 线缓存有效期（秒）
 
 
-def _fetch_daily_bars(code: str, instrument_type: str | None):
+def prefetch_bars(codes: list[str], start_date: str, end_date: str,
+                  instrument_type: str | None = None):
+    """回测前预取K线，用扩展日期范围覆盖指标前置窗口。"""
+    import time
+    global _ak_consecutive_fails
+    _ak_consecutive_fails = 0
+    for code in codes:
+        symbol = str(code).split(".")[0].zfill(6)
+        cached = _bars_cache.get(symbol)
+        if cached and cached[0] is not None:
+            df_c = cached[0]
+            if "date" in df_c.columns and len(df_c) > 0:
+                min_d = str(df_c["date"].iloc[0])
+                max_d = str(df_c["date"].iloc[-1])
+                if min_d <= start_date and max_d >= end_date:
+                    continue
+        _bars_cache.pop(symbol, None)
+        _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
+        time.sleep(0.05)
+
+
+def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
+                               instrument_type: str | None = None):
+    """获取指定日期范围的完整K线并写入缓存。"""
+    import pandas as pd
+    import time
+    global _ak_consecutive_fails
+
+    start_fmt = start.replace("-", "")
+    end_fmt = end.replace("-", "")
+    df = None
+    try:
+        from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+        if instrument_type in ("etf_broad", "etf_sector"):
+            df = fund_etf_hist_em(symbol=symbol, period="daily",
+                                  start_date=start_fmt, end_date=end_fmt, adjust="qfq")
+        else:
+            df = stock_zh_a_hist(symbol=symbol, period="daily",
+                                 start_date=start_fmt, end_date=end_fmt, adjust="qfq")
+        _ak_consecutive_fails = 0
+    except Exception as e:
+        _ak_consecutive_fails += 1
+        logger.info("AkShare K线失败 %s: %s，走BaoStock", symbol, e)
+        df_bs = _fetch_daily_bars_baostock(symbol, start_fmt, end_fmt)
+        if df_bs is not None:
+            if "date" in df_bs.columns:
+                df_bs["date"] = df_bs["date"].astype(str).str[:10]
+            _bars_cache[symbol] = (df_bs, time.time())
+        return
+
+    if df is None or df.empty:
+        logger.info("AkShare %s 返回空数据，走BaoStock", symbol)
+        df_bs = _fetch_daily_bars_baostock(symbol, start_fmt, end_fmt)
+        if df_bs is not None and "date" in df_bs.columns:
+            df_bs["date"] = df_bs["date"].astype(str).str[:10]
+        _bars_cache[symbol] = (df_bs, time.time())
+        return
+    col_map = {"日期": "date", "开盘": "open", "收盘": "close",
+               "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount"}
+    df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+    needed = ["open", "high", "low", "close"]
+    if not set(needed).issubset(df.columns):
+        _bars_cache[symbol] = (None, time.time())
+        return
+    for col in needed + ["volume", "amount"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=needed).sort_index()
+    if "date" in df.columns:
+        df["date"] = df["date"].astype(str).str[:10]
+    _bars_cache[symbol] = (df, time.time())
+
+
+def get_close_price(code: str, date_str: str) -> float | None:
+    """从缓存中获取指定日期的收盘价。"""
+    symbol = str(code).split(".")[0].zfill(6)
+    cached = _bars_cache.get(symbol)
+    if not cached or cached[0] is None:
+        return None
+    df = cached[0]
+    if "date" not in df.columns:
+        return None
+    row = df[df["date"] == date_str]
+    if row.empty:
+        row = df[df["date"] <= date_str]
+        if row.empty:
+            return None
+        return float(row.iloc[-1]["close"])
+    return float(row.iloc[0]["close"])
+
+
+def _fetch_daily_bars(code: str, instrument_type: str | None,
+                      *, as_of_date: str | None = None):
     import pandas as pd
     import time
 
@@ -85,7 +192,11 @@ def _fetch_daily_bars(code: str, instrument_type: str | None):
     if cached:
         df_cached, ts = cached
         if time.time() - ts < _CACHE_TTL:
-            return df_cached
+            if df_cached is None:
+                return None
+            if as_of_date and "date" in df_cached.columns:
+                return df_cached[df_cached["date"] <= as_of_date].tail(180)
+            return df_cached.tail(180)
 
     start = (datetime.now() - timedelta(days=260)).strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
@@ -140,9 +251,12 @@ def _fetch_daily_bars(code: str, instrument_type: str | None):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=needed).sort_index()
-    result = df.tail(180)
-    _bars_cache[symbol] = (result, time.time())
-    return result
+    if "date" in df.columns:
+        df["date"] = df["date"].astype(str).str[:10]
+    _bars_cache[symbol] = (df, time.time())
+    if as_of_date and "date" in df.columns:
+        return df[df["date"] <= as_of_date].tail(180)
+    return df.tail(180)
 
 
 def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):

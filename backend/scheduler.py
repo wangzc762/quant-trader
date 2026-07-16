@@ -208,7 +208,8 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
             if mode == "sim" and passed and signal.action != Action.HOLD:
                 if signal.action == Action.BUY:
                     price = signal.target_price or 1.0
-                    qty = risk.calc_buy_quantity(code, price)
+                    itype = (candidate or {}).get("instrument_type")
+                    qty = risk.calc_buy_quantity(code, price, itype)
                     paper.place_order(sig_id, code, signal.action, qty)
                 elif signal.action == Action.SELL:
                     qty = _get_available_qty(code)
@@ -384,7 +385,8 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
                 from backend.engine.risk import RiskEngine
                 risk = RiskEngine()
                 price = sig.get("target_price") or ctx.get("current_price") or 0
-                real_qty = risk.calc_buy_quantity_real(code, price, holdings, summary)
+                itype = candidate.get("instrument_type") if candidate else None
+                real_qty = risk.calc_buy_quantity_real(code, price, holdings, summary, itype)
                 real_amt = round(price * real_qty, 2) if price and real_qty else 0
                 available_cash = float((summary or {}).get("available_cash") or 0)
                 if real_qty > 0:

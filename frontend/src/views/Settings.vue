@@ -275,6 +275,31 @@
               <label class="cfg-label" data-tip="个别标的盈利超过此比例自动止盈">个股止盈</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.take_profit_pct_pct" min="5" max="200" /><span class="unit">%</span></div>
             </div>
+
+            <div class="cfg-divider"></div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="pct=固定百分比仓位，atr=根据ATR波动率动态计算仓位">仓位计算模式</label>
+              <select class="cfg-input" v-model="risk.position_mode">
+                <option value="pct">固定百分比</option>
+                <option value="atr">ATR 动态</option>
+              </select>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="pct=固定百分比止损，atr=根据ATR波动率动态止损线">止损模式</label>
+              <select class="cfg-input" v-model="risk.stop_loss_mode">
+                <option value="pct">固定百分比</option>
+                <option value="atr">ATR 动态</option>
+              </select>
+            </div>
+            <div class="cfg-group" v-show="risk.position_mode==='atr'">
+              <label class="cfg-label" data-tip="ATR仓位模式下，每笔交易承担的风险占总资产的比例">ATR 单笔风险</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.atr_risk_pct_pct" min="0.5" max="5" step="0.5" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group" v-show="risk.stop_loss_mode==='atr'">
+              <label class="cfg-label" data-tip="ATR止损模式下，止损线 = 成本价 - N × ATR">ATR 止损倍数</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.atr_stop_multiplier" min="1" max="5" step="0.5" /><span class="unit">×ATR</span></div>
+            </div>
+
             <button class="btn btn-primary" style="width:100%" :disabled="saving.risk" @click="saveRisk">
               {{ saving.risk ? '保存中...' : '保存风控参数' }}
             </button>
@@ -353,7 +378,8 @@ import { api } from '../api'
 const watchlist = ref([])
 const llm       = ref({ provider:'deepseek', deep_model:'', quick_model:'', base_url:'' })
 const risk      = ref({ max_position_pct_pct:20, max_stocks:5, min_confidence_pct:65,
-                        max_daily_loss_pct_pct:3, stop_loss_pct_pct:8, take_profit_pct_pct:20 })
+                        max_daily_loss_pct_pct:3, stop_loss_pct_pct:8, take_profit_pct_pct:20,
+                        position_mode:'pct', stop_loss_mode:'pct', atr_risk_pct_pct:1, atr_stop_multiplier:2.0 })
 const screening = ref({ enabled:true, top_n:15, deep_rounds:3, deploy_cash_pct_pct:70,
                          min_amount_wan:5000, min_volume_ratio:1.2, max_pct_chg:8,
                          min_pct_chg:-8, exclude_st:true, instrument_types:['stock','etf_sector'] })
@@ -474,6 +500,10 @@ onMounted(async () => {
     max_daily_loss_pct_pct: Math.round(r.max_daily_loss_pct  *100),
     stop_loss_pct_pct:      Math.round(r.stop_loss_pct        *100),
     take_profit_pct_pct:    Math.round(r.take_profit_pct      *100),
+    position_mode:          r.position_mode || 'pct',
+    stop_loss_mode:         r.stop_loss_mode || 'pct',
+    atr_risk_pct_pct:       Math.round((r.atr_risk_pct ?? 0.01) * 100),
+    atr_stop_multiplier:    r.atr_stop_multiplier ?? 2.0,
   }
   modeConfig.value.sim  = { auto_analyze: cfg.sim?.auto_analyze  ?? true,  auto_screen: cfg.sim?.auto_screen  ?? true  }
   modeConfig.value.real = { auto_analyze: cfg.real?.auto_analyze ?? false, auto_screen: cfg.real?.auto_screen ?? false }
@@ -581,6 +611,10 @@ async function saveRisk() {
       max_daily_loss_pct: r.max_daily_loss_pct_pct  /100,
       stop_loss_pct:      r.stop_loss_pct_pct        /100,
       take_profit_pct:    r.take_profit_pct_pct      /100,
+      position_mode:      r.position_mode,
+      stop_loss_mode:     r.stop_loss_mode,
+      atr_risk_pct:       r.atr_risk_pct_pct         /100,
+      atr_stop_multiplier:r.atr_stop_multiplier,
     })
     showToast('风控参数已保存')
   } finally { saving.value.risk=false }
@@ -603,6 +637,8 @@ async function saveRisk() {
 .quick-add    { display:flex;gap:8px;flex-wrap:wrap;padding-top:4px; }
 .btn-add-type { padding:5px 12px;border-radius:5px;font-size:12px;font-family:var(--font-num);cursor:pointer;border:1px solid;background:transparent;transition:opacity .2s; }
 .btn-add-type:hover { opacity:.7; }
+
+.cfg-divider { border-top:1px solid var(--border);margin:8px 0;opacity:.5; }
 
 /* 选股配置 */
 .screening-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:4px; }
