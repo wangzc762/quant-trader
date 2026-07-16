@@ -32,8 +32,9 @@
         </router-link>
       </nav>
 
-      <!-- 进度指示 -->
-      <div v-if="progressStore.isActive" class="sidebar-progress" @click="progressStore.expanded=!progressStore.expanded">
+      <!-- 进度指示（点击跳转日志页看实时输出） -->
+      <div v-if="progressStore.isActive" class="sidebar-progress" data-tip="点击查看实时分析日志"
+           @click="$router.push('/logs')">
         <div class="sp-bar"><div class="sp-fill" :style="{width:progressStore.pct+'%'}"></div></div>
         <span class="sp-text">{{ progressStore.pct }}% · {{ progressStore.current?.message?.slice(0,20) }}</span>
       </div>
@@ -47,8 +48,6 @@
         </button>
       </div>
     </aside>
-
-    <ProgressPanel />
 
     <main class="main-area">
       <!-- 全局模式标头 -->
@@ -76,7 +75,6 @@ import { usePortfolioStore } from './stores/portfolio'
 import { useThemeStore } from './stores/theme'
 import { useModeStore } from './stores/mode'
 import { useProgressStore } from './stores/progress'
-import ProgressPanel from './components/ProgressPanel.vue'
 
 const wsConnected   = ref(false)
 const currentTime   = ref('')
@@ -95,6 +93,7 @@ const navItems = [
   { path: '/stats',     icon: '◧', label: '统计' },
   { path: '/backtest',  icon: '◱', label: '回测' },
   { path: '/strategy',  icon: '⚙', label: '策略' },
+  { path: '/logs',      icon: '≣', label: '日志' },
   { path: '/settings',  icon: '◐', label: '配置' },
 ]
 

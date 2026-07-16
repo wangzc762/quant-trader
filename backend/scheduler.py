@@ -57,6 +57,23 @@ def stop():
 # ── 核心流程 ──────────────────────────────────────────────────────────────────
 
 def run_pre_market(mode: str = "sim", manual: bool = False):
+    """盘前主流程入口：全程捕获控制台日志到 MongoDB（日志页展示）。"""
+    if not manual and not is_trading_day():
+        logger.info("今日非交易日，跳过分析")
+        return
+    from backend.engine.analysis_logger import start_run, end_run
+    run_id = start_run(mode, "manual" if manual else "auto")
+    status = "done"
+    try:
+        _run_pre_market_impl(mode, manual)
+    except Exception:
+        status = "error"
+        raise
+    finally:
+        end_run(run_id, status)
+
+
+def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
     """
     盘前主流程。
     mode="sim"  → 分析 watchlist 中的标的
@@ -186,7 +203,9 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
             collected_signals.append(sig_dict)
 
     # ── 逐只分析 ─────────────────────────────────────────────────
+    from backend.engine.analysis_logger import ensure_attached
     for code in all_stocks:
+        ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
         update_step(code, "running", f"正在分析 {code}...")
         try:
             signal = analyze_stock(code)

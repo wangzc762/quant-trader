@@ -8,6 +8,7 @@ import Trade      from '../views/Trade.vue'
 import Stats      from '../views/Stats.vue'
 import Backtest   from '../views/Backtest.vue'
 import StrategyBuilder from '../views/StrategyBuilder.vue'
+import Logs       from '../views/Logs.vue'
 import Settings   from '../views/Settings.vue'
 
 export default createRouter({
@@ -22,6 +23,7 @@ export default createRouter({
     { path: '/stats',      component: Stats,     meta: { title: '统计' } },
     { path: '/backtest',   component: Backtest,  meta: { title: '回测' } },
     { path: '/strategy',   component: StrategyBuilder, meta: { title: '策略' } },
+    { path: '/logs',       component: Logs,      meta: { title: '日志' } },
     { path: '/settings',   component: Settings,  meta: { title: '配置' } },
   ]
 })

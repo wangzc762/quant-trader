@@ -1155,3 +1155,29 @@ async def grid_search_status(task_id: str):
     if not task:
         raise HTTPException(404, "任务不存在")
     return task
+
+
+# ── 分析日志 ─────────────────────────────────────────────────────────────────
+
+@router.get("/logs")
+async def analysis_log_runs(limit: int = 50):
+    """分析运行列表（新→旧）。"""
+    from backend.engine.analysis_logger import list_runs
+    return list_runs(limit)
+
+
+@router.get("/logs/{run_id}")
+async def analysis_log_detail(run_id: str, after: int = -1):
+    """某次运行的日志块（seq > after），运行中附带缓冲行，用于增量尾随。"""
+    from backend.engine.analysis_logger import get_run_logs
+    result = get_run_logs(run_id, after)
+    if result is None:
+        raise HTTPException(404, "日志运行不存在")
+    return result
+
+
+@router.delete("/logs")
+async def analysis_log_clear():
+    """清空全部历史日志（运行中的除外）。"""
+    from backend.engine.analysis_logger import clear_all
+    return {"deleted": clear_all(), "message": "历史日志已清空"}

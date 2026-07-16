@@ -1,0 +1,353 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <div class="page-title">LOGS</div>
+        <div class="page-subtitle">分析日志 · 每次分析的完整控制台输出</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-ghost" @click="loadRuns">↻ 刷新</button>
+        <button class="btn btn-ghost" @click="clearAll" :disabled="!runs.length">清空历史</button>
+      </div>
+    </div>
+
+    <div class="logs-grid">
+      <!-- 运行列表 -->
+      <div class="card runs-card">
+        <div class="card-header">分析记录 <span class="num" style="color:var(--text-dim)">{{ runs.length }}</span></div>
+        <div class="runs-list" v-if="runs.length">
+          <div v-for="r in runs" :key="r.run_id" class="run-item"
+               :class="{ active: r.run_id === selectedId }" @click="selectRun(r.run_id)">
+            <div class="run-top">
+              <span class="run-mode" :class="r.mode">{{ r.mode === 'real' ? '实盘' : '模拟' }}</span>
+              <span class="run-status" :class="r.status">
+                <span v-if="r.status === 'running'" class="live-dot"></span>
+                {{ statusLabel(r.status) }}
+              </span>
+            </div>
+            <div class="run-time num">{{ r.started_at }}</div>
+            <div class="run-meta num">
+              {{ r.trigger === 'manual' ? '手动触发' : '自动调度' }} · {{ r.total_lines || 0 }} 行
+              <span v-if="r.finished_at"> · {{ duration(r) }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-else class="empty-state" style="padding:32px 16px">
+          <div class="empty-icon">≣</div>
+          暂无分析记录<br/><small style="letter-spacing:0">触发一次 AI 分析后这里会出现日志</small>
+        </div>
+      </div>
+
+      <!-- 控制台 -->
+      <div class="card console-card">
+        <div class="card-header console-toolbar">
+          <div class="toolbar-left">
+            <span v-for="lv in levels" :key="lv.key" class="level-chip"
+                  :class="[lv.key.toLowerCase(), { on: levelFilter === lv.key }]"
+                  @click="levelFilter = levelFilter === lv.key ? '' : lv.key">
+              {{ lv.label }}<b class="num" v-if="lv.key">{{ levelCounts[lv.key] || 0 }}</b>
+            </span>
+          </div>
+          <div class="toolbar-right">
+            <input class="console-search" v-model="search" placeholder="搜索日志..." />
+            <label class="auto-scroll" data-tip="有新日志时自动滚到底部">
+              <input type="checkbox" v-model="autoScroll" /> 自动滚动
+            </label>
+          </div>
+        </div>
+
+        <div class="console" ref="consoleEl" @scroll="onScroll">
+          <template v-if="selectedId && displayLines.length">
+            <div v-if="hiddenCount > 0" class="console-notice">
+              ↑ 已省略前 {{ hiddenCount }} 行（仅展示最近 {{ MAX_RENDER }} 行，可用搜索过滤）
+            </div>
+            <div v-for="(l, i) in displayLines" :key="i" class="log-line" :class="l.level.toLowerCase()">
+              <template v-if="l.parsed">
+                <span class="l-time">{{ l.time }}</span>
+                <span class="l-level" :class="l.level.toLowerCase()">{{ l.level }}</span>
+                <span class="l-name">{{ l.name }}</span>
+                <span class="l-msg">{{ l.msg }}</span>
+              </template>
+              <span v-else class="l-raw">{{ l.raw }}</span>
+            </div>
+            <div v-if="isRunning" class="log-line cursor-line">
+              <span class="blink-cursor">▌</span>
+              <span class="l-time" style="margin-left:6px">运行中，实时跟踪...</span>
+            </div>
+          </template>
+          <div v-else-if="selectedId && loading" class="console-empty">加载日志中...</div>
+          <div v-else-if="selectedId" class="console-empty">该次运行暂无日志输出</div>
+          <div v-else class="console-empty">← 选择左侧一次分析记录查看日志</div>
+        </div>
+
+        <div class="console-status num">
+          <span v-if="selectedRun">
+            {{ selectedRun.mode === 'real' ? '实盘' : '模拟' }} · {{ selectedRun.started_at }}
+            <span v-if="selectedRun.status === 'running'" class="c-live"> ● LIVE</span>
+          </span>
+          <span>{{ filteredLines.length }} / {{ allLines.length }} 行</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { api } from '../api'
+
+const MAX_RENDER = 5000
+
+const runs       = ref([])
+const selectedId = ref(null)
+const allLines   = ref([])      // 解析后的行对象
+const lastSeq    = ref(-1)
+const pendingLen = ref(0)       // 上次轮询返回的缓冲行数（增量替换用）
+const loading    = ref(false)
+const search     = ref('')
+const levelFilter = ref('')
+const autoScroll = ref(true)
+const consoleEl  = ref(null)
+
+let tailTimer = null
+let listTimer = null
+
+const levels = [
+  { key: '',        label: '全部' },
+  { key: 'INFO',    label: 'INFO' },
+  { key: 'WARNING', label: 'WARN' },
+  { key: 'ERROR',   label: 'ERROR' },
+]
+
+const selectedRun = computed(() => runs.value.find(r => r.run_id === selectedId.value))
+const isRunning   = computed(() => selectedRun.value?.status === 'running')
+
+const levelCounts = computed(() => {
+  const c = {}
+  for (const l of allLines.value) c[l.level] = (c[l.level] || 0) + 1
+  return c
+})
+
+const filteredLines = computed(() => {
+  let lines = allLines.value
+  if (levelFilter.value) lines = lines.filter(l => l.level === levelFilter.value)
+  if (search.value.trim()) {
+    const q = search.value.trim().toLowerCase()
+    lines = lines.filter(l => l.raw.toLowerCase().includes(q))
+  }
+  return lines
+})
+
+const displayLines = computed(() => filteredLines.value.slice(-MAX_RENDER))
+const hiddenCount  = computed(() => Math.max(filteredLines.value.length - MAX_RENDER, 0))
+
+onMounted(async () => {
+  await loadRuns()
+  // 优先选中运行中的任务，否则选最新一条
+  const running = runs.value.find(r => r.status === 'running')
+  if (running) selectRun(running.run_id)
+  else if (runs.value.length) selectRun(runs.value[0].run_id)
+  listTimer = setInterval(refreshList, 8000)
+})
+
+onUnmounted(() => {
+  clearInterval(tailTimer)
+  clearInterval(listTimer)
+})
+
+async function loadRuns() {
+  try { runs.value = (await api.getLogRuns(50)).data || [] } catch {}
+}
+
+async function refreshList() {
+  const prevIds = new Set(runs.value.map(r => r.run_id))
+  await loadRuns()
+  // 出现新的运行中任务且用户停留在旧记录 → 自动切换跟踪
+  const fresh = runs.value.find(r => r.status === 'running' && !prevIds.has(r.run_id))
+  if (fresh) selectRun(fresh.run_id)
+}
+
+function selectRun(runId) {
+  if (selectedId.value === runId) return
+  clearInterval(tailTimer)
+  selectedId.value = runId
+  allLines.value = []
+  lastSeq.value = -1
+  pendingLen.value = 0
+  loading.value = true
+  fetchLogs(true).then(() => {
+    loading.value = false
+    if (isRunning.value) tailTimer = setInterval(fetchLogs, 2000)
+  })
+}
+
+async function fetchLogs(initial = false) {
+  const runId = selectedId.value
+  if (!runId) return
+  try {
+    const res = await api.getLogRun(runId, lastSeq.value)
+    if (selectedId.value !== runId) return   // 期间切换了选择
+    const d = res.data
+    // 移除上一轮的缓冲行（它们可能已被固化进新块）
+    if (pendingLen.value > 0) {
+      allLines.value = allLines.value.slice(0, allLines.value.length - pendingLen.value)
+      pendingLen.value = 0
+    }
+    for (const c of d.chunks || []) appendLines(c.lines)
+    lastSeq.value = d.last_seq
+    if (d.pending?.length) {
+      appendLines(d.pending)
+      pendingLen.value = countParsed(d.pending)
+    }
+    // 更新列表中该运行的状态
+    const idx = runs.value.findIndex(r => r.run_id === runId)
+    if (idx >= 0 && d.run) runs.value[idx] = d.run
+    if (d.run?.status !== 'running') clearInterval(tailTimer)
+    if (autoScroll.value) nextTick(scrollToBottom)
+  } catch {
+    clearInterval(tailTimer)
+  }
+}
+
+function countParsed(rawEntries) {
+  let n = 0
+  for (const e of rawEntries) n += e.split('\n').length
+  return n
+}
+
+function appendLines(rawEntries) {
+  for (const entry of rawEntries) {
+    const sub = entry.split('\n')
+    for (let i = 0; i < sub.length; i++) {
+      allLines.value.push(parseLine(sub[i], i > 0))
+    }
+  }
+}
+
+let lastLevel = 'INFO'
+function parseLine(raw, isContinuation) {
+  if (isContinuation) {
+    return { parsed: false, raw, level: lastLevel }
+  }
+  const parts = raw.split(' | ')
+  if (parts.length >= 4) {
+    const level = parts[1].trim()
+    lastLevel = level
+    return {
+      parsed: true, raw,
+      time: parts[0], level,
+      name: parts[2].trim(),
+      msg: parts.slice(3).join(' | '),
+    }
+  }
+  return { parsed: false, raw, level: lastLevel }
+}
+
+function scrollToBottom() {
+  const el = consoleEl.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+function onScroll() {
+  const el = consoleEl.value
+  if (!el) return
+  // 用户往上翻时暂停自动滚动，翻回底部自动恢复
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
+  if (!nearBottom && autoScroll.value && isRunning.value) autoScroll.value = false
+  else if (nearBottom && !autoScroll.value && isRunning.value) autoScroll.value = true
+}
+
+async function clearAll() {
+  if (!confirm('清空全部历史日志？（运行中的任务除外）')) return
+  try {
+    await api.clearLogs()
+    selectedId.value = null
+    allLines.value = []
+    await loadRuns()
+  } catch {}
+}
+
+const statusLabel = s => ({ running: '运行中', done: '完成', error: '出错', interrupted: '已中断' }[s] || s)
+
+function duration(r) {
+  if (!r.started_at || !r.finished_at) return ''
+  const sec = (new Date(r.finished_at) - new Date(r.started_at)) / 1000
+  if (isNaN(sec) || sec < 0) return ''
+  if (sec < 60) return `${Math.round(sec)}s`
+  return `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`
+}
+
+watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
+</script>
+
+<style scoped>
+.logs-grid { display:grid;grid-template-columns:280px minmax(0,1fr);gap:16px;align-items:start; }
+@media (max-width:1000px) { .logs-grid { grid-template-columns:1fr; } }
+
+/* 运行列表 */
+.runs-card { position:sticky;top:16px; }
+.runs-list { max-height:calc(100vh - 220px);overflow-y:auto;padding:8px; }
+.run-item { border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer;transition:all .15s;background:rgba(255,255,255,0.015); }
+.run-item:hover { border-color:rgba(240,165,0,0.4); }
+.run-item.active { border-color:var(--amber);background:rgba(240,165,0,0.06); }
+.run-top { display:flex;justify-content:space-between;align-items:center;margin-bottom:6px; }
+.run-mode { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num); }
+.run-mode.sim  { color:#4d9fff;border:1px solid rgba(77,159,255,0.35);background:rgba(77,159,255,0.08); }
+.run-mode.real { color:var(--green);border:1px solid rgba(0,229,160,0.35);background:rgba(0,229,160,0.08); }
+.run-status { font-size:11px;font-family:var(--font-num);display:flex;align-items:center;gap:5px; }
+.run-status.running { color:var(--amber); }
+.run-status.done    { color:var(--green); }
+.run-status.error   { color:var(--red); }
+.run-status.interrupted { color:var(--text-dim); }
+.live-dot { width:6px;height:6px;border-radius:50%;background:var(--amber);animation:pulse 1s infinite; }
+.run-time { font-size:12px;color:var(--text);margin-bottom:3px; }
+.run-meta { font-size:10px;color:var(--text-dim); }
+
+/* 控制台 */
+.console-card { display:flex;flex-direction:column;overflow:hidden; }
+.console-toolbar { display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap; }
+.toolbar-left { display:flex;gap:6px; }
+.level-chip { display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:5px;border:1px solid var(--border);font-size:11px;font-family:var(--font-num);cursor:pointer;color:var(--text-dim);letter-spacing:.5px;transition:all .15s;text-transform:none; }
+.level-chip b { font-weight:400;opacity:.7; }
+.level-chip:hover { border-color:var(--amber); }
+.level-chip.on { color:var(--text);border-color:var(--amber);background:rgba(240,165,0,0.08); }
+.level-chip.on.info    { color:#58a6ff;border-color:rgba(88,166,255,0.5);background:rgba(88,166,255,0.08); }
+.level-chip.on.warning { color:var(--amber); }
+.level-chip.on.error   { color:var(--red);border-color:rgba(255,61,110,0.5);background:rgba(255,61,110,0.08); }
+.toolbar-right { display:flex;align-items:center;gap:12px; }
+.console-search { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:5px 10px;color:var(--text);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
+.console-search:focus { border-color:var(--amber); }
+.auto-scroll { display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-dim);cursor:pointer;font-family:var(--font-num);letter-spacing:.5px;text-transform:none; }
+.auto-scroll input { accent-color:var(--amber);cursor:pointer; }
+
+.console {
+  height:calc(100vh - 320px);min-height:360px;overflow-y:auto;overflow-x:hidden;
+  background:#07090d;padding:12px 0;
+  font-family:var(--font-num),'Cascadia Mono',Consolas,monospace;
+  font-size:12px;line-height:1.65;
+}
+.log-line { padding:0 16px;white-space:pre-wrap;word-break:break-all; }
+.log-line:hover { background:rgba(255,255,255,0.025); }
+.log-line.error   { background:rgba(255,61,110,0.05); }
+.log-line.warning { background:rgba(240,165,0,0.03); }
+.l-time  { color:#4a5568;margin-right:10px; }
+.l-level { display:inline-block;min-width:52px;margin-right:10px;font-weight:600; }
+.l-level.info    { color:#58a6ff; }
+.l-level.warning { color:var(--amber); }
+.l-level.error,.l-level.critical { color:var(--red); }
+.l-level.debug   { color:#4a5568; }
+.l-name  { color:#56b6c2;margin-right:10px; }
+.l-msg   { color:#c8d4e8; }
+.l-raw   { color:#8b96a8; }
+.console-notice { padding:4px 16px;color:var(--text-dim);font-size:11px;border-bottom:1px dashed var(--border);margin-bottom:6px; }
+.console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-dim);font-size:13px;letter-spacing:1px; }
+.cursor-line { color:var(--amber); }
+.blink-cursor { animation:blink 1s step-start infinite;color:var(--amber);margin-left:16px; }
+@keyframes blink { 50% { opacity:0; } }
+
+.console-status {
+  display:flex;justify-content:space-between;padding:8px 16px;
+  border-top:1px solid var(--border);font-size:11px;color:var(--text-dim);letter-spacing:.5px;
+}
+.c-live { color:var(--amber);animation:pulse 1.2s infinite; }
+</style>

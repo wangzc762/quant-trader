@@ -59,6 +59,11 @@ export const api = {
   deleteStrategy:    (id)            => http.delete(`/strategies/${id}`),
   gridSearch:        (data)          => http.post('/strategies/grid-search', data),
   gridSearchStatus:  (taskId)        => http.get(`/strategies/grid-search/${taskId}`),
+
+  // 分析日志
+  getLogRuns:        (limit = 50)    => http.get('/logs', { params: { limit } }),
+  getLogRun:         (runId, after = -1) => http.get(`/logs/${runId}`, { params: { after } }),
+  clearLogs:         ()              => http.delete('/logs'),
 }
 
 export function createWS(onMessage) {

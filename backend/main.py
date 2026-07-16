@@ -55,6 +55,8 @@ async def lifespan(app: FastAPI):
     cfg = get_config()
     storage.init_account(cfg["account"]["initial_cash"])
     _load_api_keys_from_mongo()
+    from backend.engine.analysis_logger import mark_stale_runs
+    mark_stale_runs()   # 上个进程遗留的 running 日志运行标记为已中断
     logger.info("启动调度器...")
     scheduler.start()
     yield
