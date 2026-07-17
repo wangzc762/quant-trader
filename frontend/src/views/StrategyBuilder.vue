@@ -27,6 +27,25 @@
           <div class="factor-summary">
             启用 <b class="amber num">{{ enabledCount }}</b> / {{ factors.length }} 个因子
           </div>
+
+          <div class="apply-box">
+            <div class="apply-status">
+              <template v-if="appliedCount > 0">
+                <span class="apply-dot on"></span>
+                选股正在使用<b class="amber">自定义权重（{{ appliedCount }} 因子）</b>
+                <a class="apply-restore" @click="restoreScreening">恢复内置权重</a>
+              </template>
+              <template v-else>
+                <span class="apply-dot"></span>
+                选股正在使用内置默认权重
+              </template>
+            </div>
+            <button class="btn btn-primary" style="width:100%" :disabled="!enabledCount || applying" @click="applyToScreening"
+                    data-tip="之后每次选股评分都按当前权重计算，AI 分析与裁判随之受益">
+              {{ applying ? '应用中...' : '⚡ 应用到选股' }}
+            </button>
+            <div class="apply-hint">应用后全市场选股与监控标的的技术评分立即按此权重计算</div>
+          </div>
         </div>
       </div>
 
@@ -181,6 +200,8 @@ import { api } from '../api'
 const factors = ref([])
 const presets = ref([])
 const presetName = ref('')
+const appliedCount = ref(0)
+const applying = ref(false)
 
 const today = new Date()
 const sixMonthsAgo = new Date(today)
@@ -214,7 +235,47 @@ onMounted(async () => {
     factors.value = (res.data || []).map(f => ({ ...f, enabled: true, weight: f.default_weight }))
   } catch {}
   loadPresets()
+  loadAppliedState()
 })
+
+async function loadAppliedState() {
+  try {
+    const cfg = (await api.getSettings()).data || {}
+    const w = cfg.screening?.factor_weights || {}
+    const entries = Object.entries(w).filter(([, v]) => v > 0)
+    appliedCount.value = entries.length
+    // 若选股已应用自定义权重，把它载入滑块方便微调
+    if (entries.length && factors.value.length) {
+      for (const f of factors.value) {
+        const weight = w[f.name]
+        f.enabled = weight != null && weight > 0
+        if (f.enabled) f.weight = weight
+      }
+    }
+  } catch {}
+}
+
+async function applyToScreening() {
+  applying.value = true
+  try {
+    const res = await api.applyFactorWeights(factorWeights())
+    appliedCount.value = Object.keys(res.data.factor_weights || {}).length
+    alert(res.data.message)
+  } catch (e) {
+    alert(e.response?.data?.detail || e.message)
+  } finally { applying.value = false }
+}
+
+async function restoreScreening() {
+  if (!confirm('恢复选股为内置默认权重？')) return
+  try {
+    const res = await api.applyFactorWeights({})
+    appliedCount.value = 0
+    alert(res.data.message)
+  } catch (e) {
+    alert(e.response?.data?.detail || e.message)
+  }
+}
 
 const enabledCount = computed(() => factors.value.filter(f => f.enabled).length)
 
@@ -397,6 +458,15 @@ function applyParams(params) {
 .factor-weight.dim { color:var(--text-dim);opacity:.5; }
 .factor-summary { margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-dim); }
 .factor-summary .amber { color:var(--amber); }
+
+.apply-box { margin-top:12px;padding:12px;border:1px solid rgba(240,165,0,0.25);border-radius:8px;background:rgba(240,165,0,0.04); }
+.apply-status { display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-dim);margin-bottom:10px;flex-wrap:wrap; }
+.apply-status .amber { color:var(--amber); }
+.apply-dot { width:7px;height:7px;border-radius:50%;background:var(--text-dim);opacity:.5;flex-shrink:0; }
+.apply-dot.on { background:var(--amber);opacity:1;box-shadow:0 0 6px var(--amber); }
+.apply-restore { margin-left:auto;color:var(--text-dim);cursor:pointer;font-size:11px;text-decoration:underline;text-underline-offset:3px; }
+.apply-restore:hover { color:var(--amber); }
+.apply-hint { margin-top:8px;font-size:11px;color:var(--text-dim);text-align:center;letter-spacing:.3px; }
 
 .param-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
 

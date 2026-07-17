@@ -444,6 +444,33 @@ async def update_screening(body: ScreeningUpdate):
     return {"message": "选股配置已更新"}
 
 
+class FactorWeightsUpdate(BaseModel):
+    factor_weights: dict[str, float] = {}
+
+
+@router.put("/settings/screening/factor-weights")
+async def update_screening_factor_weights(body: FactorWeightsUpdate):
+    """把策略工坊的因子权重应用到选股评分（空 dict = 恢复内置默认权重）。
+
+    整体覆盖写入（不走 save_config 的 flatten 合并，否则减少因子时旧键残留）。
+    """
+    from backend.config import reload_config
+    from backend.db import get_db
+    db = get_db()
+    if db is None:
+        raise HTTPException(503, "MongoDB 不可用，无法持久化")
+    weights = {k: float(v) for k, v in body.factor_weights.items() if float(v) > 0}
+    db["user_config"].update_one(
+        {"_id": "settings"},
+        {"$set": {"screening.factor_weights": weights}},
+        upsert=True,
+    )
+    reload_config()
+    if weights:
+        return {"message": f"已应用 {len(weights)} 个因子权重到选股评分", "factor_weights": weights}
+    return {"message": "已恢复内置默认权重", "factor_weights": {}}
+
+
 # ── MySQL 持仓 ────────────────────────────────────────────────────────────────
 
 @router.get("/mysql/holdings")

@@ -59,6 +59,7 @@ export const api = {
   deleteStrategy:    (id)            => http.delete(`/strategies/${id}`),
   gridSearch:        (data)          => http.post('/strategies/grid-search', data),
   gridSearchStatus:  (taskId)        => http.get(`/strategies/grid-search/${taskId}`),
+  applyFactorWeights:(factor_weights) => http.put('/settings/screening/factor-weights', { factor_weights }),
 
   // 分析日志
   getLogRuns:        (limit = 50)    => http.get('/logs', { params: { limit } }),

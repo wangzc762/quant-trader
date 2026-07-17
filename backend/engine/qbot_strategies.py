@@ -59,7 +59,13 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     signals.append(_rsrs_signal(df))
     signals = [s for s in signals if s]
 
-    score = _combine_votes(signals)
+    # 优先用「策略工坊→应用到选股」的自定义因子权重，未配置则用内置权重
+    custom_weights = _get_custom_weights()
+    if custom_weights:
+        from backend.engine.factor_composer import compose_score
+        score = compose_score(signals, custom_weights)
+    else:
+        score = _combine_votes(signals)
     positive = [s["name"] for s in signals if s["vote"] > 0]
     negative = [s["name"] for s in signals if s["vote"] < 0]
     neutral = [s["name"] for s in signals if s["vote"] == 0]
@@ -78,6 +84,18 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
         "signals": signals,
         "model_extensions": MODEL_STRATEGIES,
     }
+
+
+def _get_custom_weights() -> dict | None:
+    """读取选股配置里的自定义因子权重（策略工坊「应用到选股」写入）。"""
+    try:
+        from backend.config import get_config
+        weights = get_config().get("screening", {}).get("factor_weights")
+        if isinstance(weights, dict) and any(float(v or 0) > 0 for v in weights.values()):
+            return weights
+    except Exception:
+        pass
+    return None
 
 
 # Umpire 裁判特征列（顺序固定，训练与预测必须一致）
