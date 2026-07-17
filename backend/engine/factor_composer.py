@@ -107,7 +107,8 @@ def delete_strategy(strategy_id: str) -> bool:
 
 _grid_tasks: dict[str, dict] = {}
 
-_GRID_PARAM_KEYS = {"stop_loss_pct", "take_profit_pct", "top_n", "max_stocks"}
+_GRID_PARAM_KEYS = {"stop_loss_pct", "take_profit_pct", "top_n", "max_stocks",
+                    "atr_stop_multiplier"}
 _MAX_COMBOS = 30
 
 
@@ -141,6 +142,13 @@ def run_grid_search(config: dict) -> str:
         try:
             for i, combo in enumerate(combos):
                 params = dict(zip(keys, combo))
+                # 基础 risk_overrides（如 stop_loss_mode=atr）+ 本组合的搜索参数
+                overrides = dict(config.get("risk_overrides") or {})
+                overrides.update({
+                    k: params[k] for k in
+                    ("stop_loss_pct", "take_profit_pct", "max_stocks", "atr_stop_multiplier")
+                    if k in params
+                })
                 bt_config = {
                     "start_date": config["start_date"],
                     "end_date": config["end_date"],
@@ -148,10 +156,7 @@ def run_grid_search(config: dict) -> str:
                     "universe": config.get("universe", []),
                     "top_n": params.get("top_n", config.get("top_n", 3)),
                     "factor_weights": config.get("factor_weights") or None,
-                    "risk_overrides": {
-                        k: params[k] for k in ("stop_loss_pct", "take_profit_pct", "max_stocks")
-                        if k in params
-                    },
+                    "risk_overrides": overrides,
                 }
                 task["progress"] = {
                     "done": i, "total": len(combos),

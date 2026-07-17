@@ -304,6 +304,59 @@ def run_price_sync():
         broadcast({"type": "price_update", "data": {}})
     except Exception as e:
         logger.error(f"价格同步失败: {e}")
+    # 价格已更新，顺带做盘中止损/止盈监控（独立 try，同步失败不阻断）
+    try:
+        _check_intraday_stops()
+    except Exception as e:
+        logger.error(f"盘中止损监控异常: {e}")
+
+
+# {date_str: {stock_code, ...}} 当日已提醒的标的，防止每 5 分钟重复轰炸
+_stop_alerted: dict[str, set] = {}
+
+
+def _check_intraday_stops():
+    """盘中止损/止盈监控：检查实盘持仓，触发即存信号 + 邮件提醒（每日每股一次）。"""
+    from datetime import date
+    from backend import storage
+    from backend.engine.risk import RiskEngine
+    from backend.mysql_db import get_holdings, is_available
+    from backend.ws import broadcast
+
+    if not is_available():
+        return
+    holdings = get_holdings()
+    if not holdings:
+        return
+
+    signals = RiskEngine().generate_stop_signals_real(holdings)
+    if not signals:
+        return
+
+    today = date.today().isoformat()
+    _stop_alerted.setdefault(today, set())
+    for stale in [d for d in _stop_alerted if d != today]:
+        _stop_alerted.pop(stale, None)
+
+    fresh = [s for s in signals if s.stock_code not in _stop_alerted[today]]
+    if not fresh:
+        return
+
+    fresh_dicts = []
+    for sig in fresh:
+        _stop_alerted[today].add(sig.stock_code)
+        d = sig.model_dump()
+        d["mode"] = "real"
+        d["decision_stage"] = "executable"
+        d["decision_status"] = "盘中风控触发"
+        storage.save_signal(d)
+        fresh_dicts.append(d)
+        broadcast({"type": "signal", "data": d})
+    logger.warning(f"[盘中监控] {len(fresh_dicts)} 只持仓触发止损/止盈: "
+                   f"{[d['stock_code'] for d in fresh_dicts]}")
+
+    from backend.engine.email_sender import send_stop_alert
+    send_stop_alert(fresh_dicts)
 
 
 # ── 手动触发 ──────────────────────────────────────────────────────────────────

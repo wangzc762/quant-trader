@@ -1157,6 +1157,7 @@ class GridSearchRequest(BaseModel):
     universe: list[str] = []
     top_n: int = 3
     factor_weights: dict[str, float] | None = None
+    risk_overrides: dict | None = None
     param_grid: dict[str, list] = {}
 
 

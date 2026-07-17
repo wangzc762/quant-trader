@@ -72,8 +72,19 @@
                 <input class="cfg-input" type="number" v-model.number="form.top_n" min="1" max="10" />
               </div>
               <div class="cfg-group">
+                <label class="cfg-label" data-tip="pct=固定百分比；atr=按入场日波动率锁定止损线">止损模式</label>
+                <select class="cfg-input" v-model="form.stop_loss_mode">
+                  <option value="pct">固定百分比</option>
+                  <option value="atr">ATR 动态</option>
+                </select>
+              </div>
+              <div class="cfg-group" v-if="form.stop_loss_mode === 'pct'">
                 <label class="cfg-label">止损线 %</label>
                 <input class="cfg-input" type="number" v-model.number="form.stop_loss_pct" min="3" max="30" />
+              </div>
+              <div class="cfg-group" v-else>
+                <label class="cfg-label">ATR 止损倍数</label>
+                <input class="cfg-input" type="number" v-model.number="form.atr_stop_multiplier" min="1" max="5" step="0.5" />
               </div>
               <div class="cfg-group">
                 <label class="cfg-label">止盈线 %</label>
@@ -146,9 +157,13 @@
       <div class="card-header" data-tip="用多组参数批量回测，按夏普比率排名找最优组合">参数网格搜索</div>
       <div class="card-body">
         <div class="param-grid">
-          <div class="cfg-group">
+          <div class="cfg-group" v-if="form.stop_loss_mode === 'pct'">
             <label class="cfg-label">止损线候选 %（逗号分隔）</label>
             <input class="cfg-input" type="text" v-model="grid.stop_loss_str" placeholder="5, 8, 10" />
+          </div>
+          <div class="cfg-group" v-else>
+            <label class="cfg-label" data-tip="搜索不同 ATR 止损倍数的表现">ATR 止损倍数候选</label>
+            <input class="cfg-input" type="text" v-model="grid.atr_mult_str" placeholder="1.5, 2, 2.5" />
           </div>
           <div class="cfg-group">
             <label class="cfg-label">止盈线候选 %</label>
@@ -213,7 +228,9 @@ const form = ref({
   end_date: fmtDate(today),
   initial_cash: 1000000,
   top_n: 3,
+  stop_loss_mode: 'pct',
   stop_loss_pct: 8,
+  atr_stop_multiplier: 2.0,
   take_profit_pct: 20,
   universe_str: '',
 })
@@ -223,7 +240,7 @@ const btProgress = ref({})
 const btResult = ref(null)
 let btTimer = null
 
-const grid = ref({ stop_loss_str: '5, 8, 10', take_profit_str: '15, 20, 30', top_n_str: '3' })
+const grid = ref({ stop_loss_str: '5, 8, 10', atr_mult_str: '1.5, 2, 2.5', take_profit_str: '15, 20, 30', top_n_str: '3' })
 const gridRunning = ref(false)
 const gridProgress = ref({})
 const gridResults = ref([])
@@ -349,7 +366,9 @@ async function runBacktest() {
       universe: universeList(),
       factor_weights: factorWeights(),
       risk_overrides: {
+        stop_loss_mode: form.value.stop_loss_mode,
         stop_loss_pct: form.value.stop_loss_pct / 100,
+        atr_stop_multiplier: form.value.atr_stop_multiplier,
         take_profit_pct: form.value.take_profit_pct / 100,
       },
     })
@@ -374,10 +393,11 @@ async function runBacktest() {
 const parseNums = s => s.split(/[,，\s]+/).map(Number).filter(n => !isNaN(n) && n > 0)
 
 const comboCount = computed(() => {
-  const a = parseNums(grid.value.stop_loss_str).length || 1
+  const slStr = form.value.stop_loss_mode === 'atr' ? grid.value.atr_mult_str : grid.value.stop_loss_str
+  const a = parseNums(slStr).length || 1
   const b = parseNums(grid.value.take_profit_str).length || 1
   const c = parseNums(grid.value.top_n_str).length || 1
-  const hasAny = parseNums(grid.value.stop_loss_str).length + parseNums(grid.value.take_profit_str).length + parseNums(grid.value.top_n_str).length
+  const hasAny = parseNums(slStr).length + parseNums(grid.value.take_profit_str).length + parseNums(grid.value.top_n_str).length
   return hasAny ? a * b * c : 0
 })
 
@@ -391,10 +411,14 @@ async function runGridSearch() {
   gridResults.value = []
   gridProgress.value = {}
   const param_grid = {}
-  const sl = parseNums(grid.value.stop_loss_str)
+  const isAtr = form.value.stop_loss_mode === 'atr'
+  const sl = parseNums(isAtr ? grid.value.atr_mult_str : grid.value.stop_loss_str)
   const tp = parseNums(grid.value.take_profit_str)
   const tn = parseNums(grid.value.top_n_str)
-  if (sl.length) param_grid.stop_loss_pct = sl.map(v => v / 100)
+  if (sl.length) {
+    if (isAtr) param_grid.atr_stop_multiplier = sl
+    else param_grid.stop_loss_pct = sl.map(v => v / 100)
+  }
   if (tp.length) param_grid.take_profit_pct = tp.map(v => v / 100)
   if (tn.length) param_grid.top_n = tn.map(v => Math.round(v))
   try {
@@ -405,6 +429,7 @@ async function runGridSearch() {
       top_n: form.value.top_n,
       universe: universeList(),
       factor_weights: factorWeights(),
+      risk_overrides: { stop_loss_mode: form.value.stop_loss_mode },
       param_grid,
     })
     const taskId = res.data.task_id
@@ -425,16 +450,18 @@ async function runGridSearch() {
   }
 }
 
-const PARAM_LABELS = { stop_loss_pct: '止损', take_profit_pct: '止盈', top_n: '买入上限', max_stocks: '持仓上限' }
+const PARAM_LABELS = { stop_loss_pct: '止损', take_profit_pct: '止盈', top_n: '买入上限', max_stocks: '持仓上限', atr_stop_multiplier: 'ATR倍数' }
 function formatParams(params) {
   return Object.entries(params).map(([k, v]) => {
     const label = PARAM_LABELS[k] || k
+    if (k === 'atr_stop_multiplier') return `${label} ${v}×`
     return k.endsWith('_pct') ? `${label} ${(v*100).toFixed(0)}%` : `${label} ${v}`
   }).join(' · ')
 }
 
 function applyParams(params) {
   if (params.stop_loss_pct) form.value.stop_loss_pct = Math.round(params.stop_loss_pct * 100)
+  if (params.atr_stop_multiplier) form.value.atr_stop_multiplier = params.atr_stop_multiplier
   if (params.take_profit_pct) form.value.take_profit_pct = Math.round(params.take_profit_pct * 100)
   if (params.top_n) form.value.top_n = params.top_n
 }

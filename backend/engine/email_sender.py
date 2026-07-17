@@ -27,6 +27,47 @@ def is_enabled() -> bool:
 
 # ── 对外入口 ──────────────────────────────────────────────────────────────────
 
+def send_stop_alert(signals: list[dict]):
+    """盘中止损/止盈触发的即时警报邮件（不走 LLM，模板直出保证时效）。"""
+    if not is_enabled() or not signals:
+        return
+    c = _cfg()
+    now = datetime.now().strftime("%H:%M")
+    cards = []
+    for s in signals:
+        is_stop = "止损" in (s.get("reasoning") or "")
+        color = "#e74c3c" if is_stop else "#27ae60"
+        label = "⚠️ 止损触发" if is_stop else "🎯 止盈触发"
+        cards.append(f"""
+        <div style="border:1px solid {color}33;border-left:4px solid {color};border-radius:8px;
+                    padding:16px 20px;margin-bottom:14px;background:{color}0d">
+          <div style="font-size:15px;font-weight:700;color:{color};margin-bottom:6px">
+            {label} · {s.get('stock_code')}
+          </div>
+          <div style="font-size:13px;color:#444;line-height:1.8">{s.get('reasoning', '')}</div>
+          <div style="font-size:12px;color:#888;margin-top:8px">
+            建议尽快核对行情并考虑是否执行卖出，本提醒不构成投资建议。
+          </div>
+        </div>""")
+    body = f"""
+    <div style="padding:8px 0">
+      <p style="font-size:14px;color:#333;line-height:1.7">
+        盘中价格监控（{now}）发现 <b>{len(signals)}</b> 只持仓触发风控线：
+      </p>
+      {''.join(cards)}
+    </div>"""
+    try:
+        _smtp_send(
+            sender=c["sender"], password=c["password"], receiver=c["receiver"],
+            subject=f"【AI量化·盘中警报】{len(signals)} 只持仓触发止损/止盈",
+            html=_wrap(body, "实盘", datetime.now().strftime("%Y-%m-%d")),
+            host=c.get("smtp_host", "smtp.qq.com"), port=int(c.get("smtp_port", 465)),
+        )
+        logger.info("盘中止损警报邮件已发送：%s", [s.get("stock_code") for s in signals])
+    except Exception as e:
+        logger.error("盘中止损警报邮件发送失败: %s", e)
+
+
 def send_analysis_email(signals: list, mode: str = "sim"):
     """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。"""
     if not is_enabled():

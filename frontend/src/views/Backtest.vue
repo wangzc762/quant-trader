@@ -45,14 +45,38 @@
           </div>
           <div class="bt-row">
             <div class="cfg-group">
+              <label class="cfg-label" data-tip="pct=固定百分比；atr=入场时按波动率锁定止损线（成本-N×ATR）">止损模式</label>
+              <select class="cfg-input" v-model="form.stop_loss_mode">
+                <option value="pct">固定百分比</option>
+                <option value="atr">ATR 动态</option>
+              </select>
+            </div>
+            <div class="cfg-group" v-if="form.stop_loss_mode === 'pct'">
               <label class="cfg-label">止损线</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.stop_loss_pct" min="3" max="30" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group" v-else>
+              <label class="cfg-label" data-tip="止损线 = 买入价 - N × 入场日ATR">ATR 止损倍数</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_stop_multiplier" min="1" max="5" step="0.5" /><span class="unit">×ATR</span></div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">止盈线</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.take_profit_pct" min="5" max="200" /><span class="unit">%</span></div>
             </div>
-            <div class="cfg-group" style="flex:2">
+          </div>
+          <div class="bt-row">
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="pct=按仓位上限买入；atr=每笔风险额/波动率决定数量，波动大买得少">仓位模式</label>
+              <select class="cfg-input" v-model="form.position_mode">
+                <option value="pct">固定百分比</option>
+                <option value="atr">ATR 动态</option>
+              </select>
+            </div>
+            <div class="cfg-group" v-if="form.position_mode === 'atr'">
+              <label class="cfg-label" data-tip="每笔交易愿意承担的风险占总资产比例">ATR 单笔风险</label>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_risk_pct" min="0.5" max="5" step="0.5" /><span class="unit">%</span></div>
+            </div>
+            <div class="cfg-group" :style="form.position_mode === 'atr' ? '' : 'grid-column: span 2'">
               <label class="cfg-label">回测标的（逗号分隔，留空用监控列表）</label>
               <input class="cfg-input" type="text" v-model="form.universe_str" placeholder="例如: 600519,000858,512480" />
             </div>
@@ -236,7 +260,11 @@ const form = ref({
   top_n: 3,
   max_stocks: 5,
   max_position_pct: 20,
+  stop_loss_mode: 'pct',
   stop_loss_pct: 8,
+  atr_stop_multiplier: 2.0,
+  position_mode: 'pct',
+  atr_risk_pct: 1,
   take_profit_pct: 20,
   universe_str: '',
 })
@@ -306,7 +334,11 @@ async function startBacktest() {
       risk_overrides: {
         max_stocks: f.max_stocks,
         max_position_pct: f.max_position_pct / 100,
+        stop_loss_mode: f.stop_loss_mode,
         stop_loss_pct: f.stop_loss_pct / 100,
+        atr_stop_multiplier: f.atr_stop_multiplier,
+        position_mode: f.position_mode,
+        atr_risk_pct: f.atr_risk_pct / 100,
         take_profit_pct: f.take_profit_pct / 100,
       },
     })

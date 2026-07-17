@@ -257,20 +257,29 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
 
 def get_close_price(code: str, date_str: str) -> float | None:
     """从缓存中获取指定日期的收盘价。"""
+    return _get_cached_price(code, date_str, "close")
+
+
+def get_open_price(code: str, date_str: str) -> float | None:
+    """从缓存中获取指定日期的开盘价（回测按次日开盘成交用）。"""
+    return _get_cached_price(code, date_str, "open")
+
+
+def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
     symbol = str(code).split(".")[0].zfill(6)
     cached = _bars_cache.get(symbol)
     if not cached or cached[0] is None:
         return None
     df = cached[0]
-    if "date" not in df.columns:
+    if "date" not in df.columns or col not in df.columns:
         return None
     row = df[df["date"] == date_str]
     if row.empty:
         row = df[df["date"] <= date_str]
         if row.empty:
             return None
-        return float(row.iloc[-1]["close"])
-    return float(row.iloc[0]["close"])
+        return float(row.iloc[-1][col])
+    return float(row.iloc[0][col])
 
 
 def _fetch_daily_bars(code: str, instrument_type: str | None,

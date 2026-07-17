@@ -35,6 +35,16 @@ class BacktestEngine:
         self.stop_loss_pct: float = risk_overrides.get("stop_loss_pct", risk_cfg.get("stop_loss_pct", 0.08))
         self.take_profit_pct: float = risk_overrides.get("take_profit_pct", risk_cfg.get("take_profit_pct", 0.2))
         self.top_n: int = config.get("top_n", 3)
+        # ATR 模式（与实盘 RiskEngine 语义一致）：
+        #   止损: 入场时锁定止损线 = 成本 - N × 入场日ATR；仓位: 每笔风险 = 总资产 × atr_risk_pct
+        self.stop_loss_mode: str = risk_overrides.get("stop_loss_mode", "pct")
+        self.atr_stop_multiplier: float = float(risk_overrides.get("atr_stop_multiplier", 2.0))
+        self.position_mode: str = risk_overrides.get("position_mode", "pct")
+        self.atr_risk_pct: float = float(risk_overrides.get("atr_risk_pct", 0.01))
+
+        # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
+        self.pending_buys: list[dict] = []    # {code, score, eval_result}
+        self.pending_sells: list[dict] = []   # {code, reason}
 
         match_cfg = get_config().get("matching", {})
         self.commission_rate: float = match_cfg.get("commission_rate", 0.0003)
@@ -80,33 +90,64 @@ class BacktestEngine:
         return result
 
     def _simulate_day(self, date_str: str):
-        from backend.engine.qbot_strategies import evaluate_symbol, get_close_price
+        from backend.engine.qbot_strategies import (
+            evaluate_symbol, get_close_price, get_open_price,
+        )
 
+        # ── 1. 开盘：执行昨日收盘产生的决策（T+1 开盘价成交）──────
+        for order in self.pending_sells:
+            code = order["code"]
+            if code not in self.positions:
+                continue
+            price = get_open_price(code, date_str)
+            if price and price > 0:
+                self._execute_sell(code, price, date_str, order["reason"])
+                self.positions.pop(code, None)
+        self.pending_sells = []
+
+        for order in self.pending_buys:
+            code = order["code"]
+            if code in self.positions or len(self.positions) >= self.max_stocks:
+                continue
+            price = get_open_price(code, date_str)
+            if price and price > 0:
+                self._execute_buy(code, price, date_str, order["score"],
+                                  eval_result=order.get("eval_result"))
+        self.pending_buys = []
+
+        # ── 2. 收盘：更新市值 ────────────────────────────────────
         for code in list(self.positions.keys()):
             price = get_close_price(code, date_str)
             if price and price > 0:
                 self.positions[code]["current_price"] = price
 
-        sell_codes = []
+        # ── 3. 收盘判断止损/止盈 → 明日开盘执行 ─────────────────
         for code, pos in self.positions.items():
             price = pos.get("current_price", 0)
             cost = pos["cost_price"]
-            if cost <= 0:
+            if cost <= 0 or price <= 0:
                 continue
             pnl_pct = (price - cost) / cost
-            if pnl_pct <= -self.stop_loss_pct:
-                self._execute_sell(code, price, date_str, f"止损 {pnl_pct:.1%}")
-                sell_codes.append(code)
+            stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
+            if price <= stop_line:
+                mode_label = "ATR" if pos.get("entry_atr") else "pct"
+                self.pending_sells.append({
+                    "code": code,
+                    "reason": f"止损({mode_label}) {pnl_pct:.1%}，线 ¥{stop_line:.2f}",
+                })
             elif pnl_pct >= self.take_profit_pct:
-                self._execute_sell(code, price, date_str, f"止盈 {pnl_pct:.1%}")
-                sell_codes.append(code)
-        for c in sell_codes:
-            self.positions.pop(c, None)
+                self.pending_sells.append({
+                    "code": code, "reason": f"止盈 {pnl_pct:.1%}",
+                })
 
-        if len(self.positions) < self.max_stocks:
+        # ── 4. 收盘选股 → 明日开盘买入 ───────────────────────────
+        occupied = len(self.positions) - len(self.pending_sells) + len(self.pending_buys)
+        if occupied < self.max_stocks:
+            pending_sell_codes = {o["code"] for o in self.pending_sells}
             scores = []
             for code in self.universe:
-                if code in self.positions:
+                # 已持仓或明日待卖的不重选
+                if code in self.positions or code in pending_sell_codes:
                     continue
                 result = evaluate_symbol(code, as_of_date=date_str)
                 if self.factor_weights:
@@ -117,11 +158,10 @@ class BacktestEngine:
                 if score >= 0.6:
                     scores.append((code, score, result))
             scores.sort(key=lambda x: x[1], reverse=True)
-            slots = self.max_stocks - len(self.positions)
+            slots = self.max_stocks - occupied
             for code, score, result in scores[:min(self.top_n, slots)]:
-                price = get_close_price(code, date_str)
-                if price and price > 0:
-                    self._execute_buy(code, price, date_str, score, eval_result=result)
+                self.pending_buys.append(
+                    {"code": code, "score": score, "eval_result": result})
 
         total_assets = self.cash
         for pos in self.positions.values():
@@ -148,8 +188,20 @@ class BacktestEngine:
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
 
-        max_amount = total_assets * self.max_position_pct
-        qty = int(max_amount / price / self.lot_size) * self.lot_size
+        # 入场日 ATR（ATR 仓位或 ATR 止损需要）
+        entry_atr = None
+        if self.position_mode == "atr" or self.stop_loss_mode == "atr":
+            from backend.engine.qbot_strategies import calc_atr
+            entry_atr = calc_atr(code, as_of_date=date_str)
+
+        max_by_pct = int(total_assets * self.max_position_pct / price / self.lot_size) * self.lot_size
+        if self.position_mode == "atr" and entry_atr and entry_atr > 0:
+            # 每笔风险 = 总资产 × atr_risk_pct，quantity = 风险额 / ATR（受仓位上限约束）
+            risk_amount = total_assets * self.atr_risk_pct
+            qty = int(risk_amount / entry_atr / self.lot_size) * self.lot_size
+            qty = min(qty, max_by_pct)
+        else:
+            qty = max_by_pct
         if qty <= 0:
             return
 
@@ -167,11 +219,19 @@ class BacktestEngine:
                 return
 
         self.cash -= total_cost
+        # 入场时锁定止损线：ATR 模式 = 成本 - N×入场ATR；pct 模式 = 成本×(1-止损比例)
+        if self.stop_loss_mode == "atr" and entry_atr and entry_atr > 0:
+            stop_line = price - self.atr_stop_multiplier * entry_atr
+        else:
+            stop_line = price * (1 - self.stop_loss_pct)
+            entry_atr = None if self.stop_loss_mode != "atr" else entry_atr
         self.positions[code] = {
             "quantity": qty,
             "cost_price": price,
             "current_price": price,
             "buy_date": date_str,
+            "stop_line": round(stop_line, 4),
+            "entry_atr": entry_atr if self.stop_loss_mode == "atr" else None,
         }
         order = {
             "date": date_str, "code": code, "action": "买入",
@@ -179,6 +239,9 @@ class BacktestEngine:
             "amount": round(amount, 2), "commission": round(commission, 2),
             "stamp_duty": 0, "score": round(score, 3),
         }
+        if entry_atr and self.stop_loss_mode == "atr":
+            order["entry_atr"] = entry_atr
+            order["stop_line"] = round(stop_line, 4)
         # 记录买入时的技术特征，供 Umpire 裁判训练
         try:
             from backend.engine.qbot_strategies import extract_features
