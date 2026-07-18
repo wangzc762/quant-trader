@@ -169,18 +169,20 @@ class UmpireFilter:
     # ── 状态 ─────────────────────────────────────────────────────────
 
     def status(self) -> dict:
+        n_available = 0
+        try:
+            X, _ = self._build_dataset()
+            n_available = len(X)
+        except Exception:
+            pass
         if not self.available:
-            n_available = 0
-            try:
-                X, _ = self._build_dataset()
-                n_available = len(X)
-            except Exception:
-                pass
             return {"trained": False, "available_samples": n_available}
         b = self._bundle
         return {
             "trained": True,
             "n_samples": b.get("n_samples"),
+            "available_samples": n_available,
+            "new_samples": max(n_available - (b.get("n_samples") or 0), 0),
             "win_ratio": b.get("win_ratio"),
             "accuracy": b.get("accuracy"),
             "veto_threshold": b.get("veto_threshold"),

@@ -277,7 +277,8 @@ async function applyToScreening() {
   try {
     const res = await api.applyFactorWeights(factorWeights())
     appliedCount.value = Object.keys(res.data.factor_weights || {}).length
-    alert(res.data.message)
+    alert(res.data.message + '\n\n提示：因子权重变更会影响裁判特征里的综合评分分布，'
+      + '建议用新权重多跑几次回测后，到回测页重新训练 ML 裁判。')
   } catch (e) {
     alert(e.response?.data?.detail || e.message)
   } finally { applying.value = false }

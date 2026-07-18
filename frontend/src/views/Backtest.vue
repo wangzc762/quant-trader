@@ -95,9 +95,15 @@
     <!-- ML 交易裁判 -->
     <div class="card">
       <div class="card-header" data-tip="从回测历史学习，自动否决与历史亏损交易特征相似的买入信号">
-        ⚖ ML 交易裁判
-        <span v-if="umpire.trained" class="tag tag-pass" style="margin-left:8px">已训练</span>
-        <span v-else class="tag tag-hold" style="margin-left:8px">未训练</span>
+        <span>
+          ⚖ ML 交易裁判
+          <span v-if="umpire.trained" class="tag tag-pass" style="margin-left:8px">已训练</span>
+          <span v-else class="tag tag-hold" style="margin-left:8px">未训练</span>
+          <span v-if="umpire.new_samples > 0" class="tag tag-pending" style="margin-left:6px"
+                :data-tip="`回测又积累了 ${umpire.new_samples} 笔新的已平仓样本，重训可让裁判学到最新经验`">
+            +{{ umpire.new_samples }} 新样本，建议重训
+          </span>
+        </span>
       </div>
       <div class="card-body">
         <div class="umpire-row" v-if="umpire.trained">
@@ -214,14 +220,51 @@
       </div>
     </template>
 
-    <!-- 历史回测列表 -->
-    <div class="card" v-if="history.length && !result">
-      <div class="card-header">历史回测</div>
+    <!-- 回测对比 -->
+    <div class="card" v-if="compare">
+      <div class="card-header">
+        回测对比（{{ compare.runs.length }} 次）
+        <button class="btn btn-ghost btn-sm" @click="compare = null">✕ 关闭对比</button>
+      </div>
+      <div class="chart-wrap" style="height:340px">
+        <v-chart :option="compareOption" autoresize />
+      </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>时间</th><th>区间</th><th>标的数</th><th>总收益</th><th>最大回撤</th><th>夏普</th><th>操作</th></tr></thead>
+          <thead><tr><th></th><th>区间 · 参数</th><th>总收益</th><th>年化</th><th>最大回撤</th><th>夏普</th><th>胜率</th><th>交易数</th></tr></thead>
+          <tbody>
+            <tr v-for="(r, i) in compare.runs" :key="r.task_id" :class="{ 'best-row': i === compare.bestIdx }">
+              <td><span class="cmp-dot" :style="{background: CMP_COLORS[i % CMP_COLORS.length]}"></span></td>
+              <td class="mono">{{ r.label }}<span v-if="i === compare.bestIdx"> 🏆</span></td>
+              <td class="mono" :class="(r.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ r.metrics?.total_return }}%</td>
+              <td class="mono">{{ r.metrics?.annual_return }}%</td>
+              <td class="mono">{{ r.metrics?.max_drawdown }}%</td>
+              <td class="mono">{{ r.metrics?.sharpe }}</td>
+              <td class="mono">{{ r.metrics?.win_rate }}%</td>
+              <td class="mono">{{ r.metrics?.total_trades }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 历史回测列表 -->
+    <div class="card" v-if="history.length && !result">
+      <div class="card-header">
+        <span>
+          历史回测
+          <span v-if="compareSel.length" class="num" style="margin-left:8px;color:var(--amber)">已选 {{ compareSel.length }}/4</span>
+        </span>
+        <button v-if="compareSel.length >= 2" class="btn btn-primary btn-sm" :disabled="comparing" @click="runCompare">
+          {{ comparing ? '加载中...' : '⊕ 对比选中' }}
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th>区间</th><th>标的数</th><th>总收益</th><th>最大回撤</th><th>夏普</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in history" :key="h.task_id">
+              <td><input type="checkbox" class="cmp-check" :checked="compareSel.includes(h.task_id)" @change="toggleCompare(h.task_id)" /></td>
               <td class="mono">{{ h.created_at?.slice(0,16) }}</td>
               <td class="mono">{{ h.config?.start_date }} ~ {{ h.config?.end_date }}</td>
               <td>{{ h.config?.universe?.length || 0 }}</td>
@@ -379,6 +422,78 @@ async function loadResult(taskId) {
   } catch {}
 }
 
+// ── 回测对比 ──────────────────────────────────────────
+const compareSel = ref([])
+const compare = ref(null)
+const comparing = ref(false)
+const CMP_COLORS = ['#f0a500', '#58a6ff', '#c77dff', '#26de81']
+
+function toggleCompare(taskId) {
+  const i = compareSel.value.indexOf(taskId)
+  if (i >= 0) compareSel.value.splice(i, 1)
+  else if (compareSel.value.length < 4) compareSel.value.push(taskId)
+}
+
+function shortLabel(cfg) {
+  if (!cfg) return '?'
+  const range = `${(cfg.start_date || '').slice(5)}~${(cfg.end_date || '').slice(5)}`
+  const ro = cfg.risk_overrides || {}
+  const parts = [range]
+  if (ro.stop_loss_mode === 'atr') parts.push(`ATR×${ro.atr_stop_multiplier ?? 2}`)
+  else if (ro.stop_loss_pct != null) parts.push(`止损${Math.round(ro.stop_loss_pct * 100)}%`)
+  if (ro.take_profit_pct != null) parts.push(`止盈${Math.round(ro.take_profit_pct * 100)}%`)
+  if (cfg.factor_weights && Object.keys(cfg.factor_weights).length) parts.push(`${Object.keys(cfg.factor_weights).length}因子`)
+  return parts.join(' · ')
+}
+
+async function runCompare() {
+  comparing.value = true
+  try {
+    const runs = []
+    for (const tid of compareSel.value) {
+      const res = await api.getBacktest(tid)
+      const d = res.data
+      if (d.status === 'done') {
+        runs.push({
+          task_id: tid,
+          label: shortLabel(d.config),
+          nav_curve: d.nav_curve || [],
+          metrics: d.metrics || {},
+        })
+      }
+    }
+    if (runs.length < 2) { alert('可对比的完整结果不足 2 个'); return }
+    let bestIdx = 0
+    runs.forEach((r, i) => {
+      if ((r.metrics.sharpe ?? -999) > (runs[bestIdx].metrics.sharpe ?? -999)) bestIdx = i
+    })
+    compare.value = { runs, bestIdx }
+    result.value = null   // 收起单个结果视图，突出对比
+  } finally { comparing.value = false }
+}
+
+const compareOption = computed(() => {
+  if (!compare.value) return {}
+  const series = compare.value.runs.map((r, i) => ({
+    name: r.label,
+    type: 'line',
+    smooth: true,
+    symbol: 'none',
+    lineStyle: { width: 2, color: CMP_COLORS[i % CMP_COLORS.length] },
+    itemStyle: { color: CMP_COLORS[i % CMP_COLORS.length] },
+    data: r.nav_curve.map(p => [p.date, p.nav]),
+  }))
+  return {
+    tooltip: { trigger: 'axis', valueFormatter: v => Number(v).toFixed(4) },
+    legend: { textStyle: { color: '#8b96a8', fontSize: 11 }, top: 4, type: 'scroll' },
+    grid: { left: 60, right: 20, top: 40, bottom: 30 },
+    xAxis: { type: 'time', axisLabel: { color: '#888', fontSize: 10 } },
+    yAxis: { type: 'value', scale: true, axisLabel: { color: '#888', formatter: v => v.toFixed(2) },
+             splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)' } } },
+    series,
+  }
+})
+
 const navOption = computed(() => {
   if (!result.value?.nav_curve) return {}
   const curve = result.value.nav_curve
@@ -466,6 +581,9 @@ const drawdownOption = computed(() => {
 .data-table .mono { font-family:var(--font-num); }
 .row-profit { background:rgba(255,61,110,0.05); }
 .row-loss { background:rgba(0,229,160,0.05); }
+.cmp-check { accent-color:var(--amber);cursor:pointer;width:14px;height:14px; }
+.cmp-dot { display:inline-block;width:10px;height:10px;border-radius:50%; }
+.best-row td { background:rgba(240,165,0,0.06); }
 .c-up { color:var(--red); }
 .c-down { color:var(--green); }
 .btn-sm { padding:3px 10px;font-size:11px; }

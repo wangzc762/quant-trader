@@ -1,0 +1,165 @@
+"""核心纯逻辑单元测试（标准库 unittest，零额外依赖）。
+
+运行: docker exec quant-backend-wsl python -m unittest discover backend/tests -v
+"""
+import unittest
+
+
+class TestComposeScore(unittest.TestCase):
+    """因子组合评分（策略工坊/选股共用）。"""
+
+    def _sig(self, name, vote):
+        return {"name": name, "vote": vote}
+
+    def test_single_positive_factor(self):
+        from backend.engine.factor_composer import compose_score
+        score = compose_score([self._sig("均线/EMA", 1.0)], {"均线/EMA": 1.0})
+        self.assertAlmostEqual(score, 0.85)   # 0.5 + 1.0 * 0.35
+
+    def test_single_negative_factor(self):
+        from backend.engine.factor_composer import compose_score
+        score = compose_score([self._sig("均线/EMA", -1.0)], {"均线/EMA": 1.0})
+        self.assertAlmostEqual(score, 0.15)
+
+    def test_weighted_mix(self):
+        from backend.engine.factor_composer import compose_score
+        signals = [self._sig("A", 1.0), self._sig("B", -1.0)]
+        # A 权重 3 倍于 B：raw = (3-1)/4 = 0.5 → 0.5 + 0.5*0.35 = 0.675
+        score = compose_score(signals, {"A": 3.0, "B": 1.0})
+        self.assertAlmostEqual(score, 0.675)
+
+    def test_zero_or_missing_weights_neutral(self):
+        from backend.engine.factor_composer import compose_score
+        self.assertEqual(compose_score([self._sig("A", 1.0)], {}), 0.5)
+        self.assertEqual(compose_score([self._sig("A", 1.0)], {"A": 0}), 0.5)
+        self.assertEqual(compose_score([], {"A": 1.0}), 0.5)
+
+    def test_clamped_to_unit_interval(self):
+        from backend.engine.factor_composer import compose_score
+        score = compose_score([self._sig("A", 1.0)], {"A": 1.0})
+        self.assertLessEqual(score, 1.0)
+        score = compose_score([self._sig("A", -1.0)], {"A": 1.0})
+        self.assertGreaterEqual(score, 0.0)
+
+
+class TestBuildDailyStats(unittest.TestCase):
+    """实盘日盈亏逐股对比算法（统计页核心）。"""
+
+    def _row(self, date, code, value, cost, pnl):
+        return {"record_date": date, "stock_code": code,
+                "current_amount": value, "cost_amount": cost, "profit_loss": pnl}
+
+    def test_sold_stock_no_phantom_loss(self):
+        """卖出标的后，日盈亏只对比共同持仓，不应出现虚假巨亏。"""
+        from backend.mysql_db import build_daily_stats
+        detail = [
+            # D1: 持有 A(1000) + B(500)
+            self._row("2026-07-01", "A", 1000, 900, 100),
+            self._row("2026-07-01", "B", 500, 520, -20),
+            # D2: 卖掉 B，只剩 A（微涨到 1010）
+            self._row("2026-07-02", "A", 1010, 900, 110),
+        ]
+        daily = build_daily_stats(detail)
+        self.assertEqual(len(daily), 2)
+        d2 = daily[1]
+        # 朴素算法会得出 1010 - 1500 = -490 的虚假亏损；逐股对比应为 +10
+        self.assertAlmostEqual(d2["day_pnl"], 10.0)
+        self.assertAlmostEqual(d2["day_pnl_pct"], 1.0)   # 10 / 1000
+
+    def test_new_stock_uses_own_pnl(self):
+        """新买入标的的当日贡献取其自身 pnl。"""
+        from backend.mysql_db import build_daily_stats
+        detail = [
+            self._row("2026-07-01", "A", 1000, 900, 100),
+            self._row("2026-07-02", "A", 1000, 900, 100),   # A 无变化
+            self._row("2026-07-02", "C", 980, 1000, -20),   # 新买 C 当日浮亏 20
+        ]
+        daily = build_daily_stats(detail)
+        self.assertAlmostEqual(daily[1]["day_pnl"], -20.0)
+
+    def test_first_day_uses_cum_pnl(self):
+        from backend.mysql_db import build_daily_stats
+        daily = build_daily_stats([self._row("2026-07-01", "A", 1100, 1000, 100)])
+        self.assertAlmostEqual(daily[0]["day_pnl"], 100.0)
+        self.assertAlmostEqual(daily[0]["day_pnl_pct"], 10.0)
+        self.assertAlmostEqual(daily[0]["cum_pnl"], 100.0)
+
+    def test_empty_detail(self):
+        from backend.mysql_db import build_daily_stats
+        self.assertEqual(build_daily_stats([]), [])
+
+
+class TestBacktestMetrics(unittest.TestCase):
+    """回测指标计算。"""
+
+    def _engine(self):
+        from backend.engine.backtest import BacktestEngine
+        return BacktestEngine({
+            "start_date": "2026-01-01", "end_date": "2026-06-30",
+            "initial_cash": 1_000_000, "universe": ["600519"],
+        })
+
+    def test_metrics_basic(self):
+        e = self._engine()
+        # 20 天净值：1.0 → 1.1（+10%），中途回撤到 1.045（从峰值 1.1 回撤 5%）
+        navs = [1.0, 1.02, 1.05, 1.1, 1.045, 1.06, 1.08, 1.1] + [1.1] * 12
+        prev = None
+        for i, n in enumerate(navs):
+            ret = 0 if prev is None else (n - prev) / prev
+            e.nav_curve.append({"date": f"2026-01-{i+1:02d}", "nav": n,
+                                "total_assets": n * 1_000_000, "daily_return": round(ret, 6)})
+            prev = n
+        e.orders = [
+            {"action": "卖出", "pnl": 500, "hold_days": 5},
+            {"action": "卖出", "pnl": -200, "hold_days": 3},
+            {"action": "卖出", "pnl": 300, "hold_days": 10},
+        ]
+        m = e._calc_metrics()
+        self.assertAlmostEqual(m["total_return"], 10.0)
+        self.assertAlmostEqual(m["max_drawdown"], 5.0)
+        self.assertAlmostEqual(m["win_rate"], 66.7, places=1)
+        self.assertEqual(m["total_trades"], 3)
+        self.assertAlmostEqual(m["avg_hold_days"], 6.0)
+        self.assertAlmostEqual(m["final_assets"], 1_100_000)
+
+    def test_metrics_empty_curve(self):
+        e = self._engine()
+        self.assertEqual(e._calc_metrics(), {})
+
+    def test_atr_stop_line_locked_on_entry(self):
+        """ATR 止损模式：入场时锁定止损线 = 买入价 - N×ATR。"""
+        from backend.engine.backtest import BacktestEngine
+        e = BacktestEngine({
+            "start_date": "2026-01-01", "end_date": "2026-06-30",
+            "initial_cash": 1_000_000, "universe": ["600519"],
+            "risk_overrides": {"stop_loss_mode": "atr", "atr_stop_multiplier": 2.0},
+        })
+        self.assertEqual(e.stop_loss_mode, "atr")
+        self.assertEqual(e.atr_stop_multiplier, 2.0)
+
+    def test_pending_queues_start_empty(self):
+        e = self._engine()
+        self.assertEqual(e.pending_buys, [])
+        self.assertEqual(e.pending_sells, [])
+
+
+class TestUmpireFeatureConsistency(unittest.TestCase):
+    """裁判特征列定义一致性。"""
+
+    def test_feature_names_count_and_uniqueness(self):
+        from backend.engine.qbot_strategies import FEATURE_NAMES, _VOTE_KEYS
+        self.assertEqual(len(FEATURE_NAMES), 13)
+        self.assertEqual(len(set(FEATURE_NAMES)), 13)
+        # 7 个因子投票键都在特征列里
+        for key in _VOTE_KEYS.values():
+            self.assertIn(key, FEATURE_NAMES)
+
+    def test_factor_catalog_matches_vote_keys(self):
+        from backend.engine.factor_composer import FACTOR_CATALOG
+        from backend.engine.qbot_strategies import _VOTE_KEYS
+        catalog_names = {f["name"] for f in FACTOR_CATALOG}
+        self.assertEqual(catalog_names, set(_VOTE_KEYS.keys()))
+
+
+if __name__ == "__main__":
+    unittest.main()

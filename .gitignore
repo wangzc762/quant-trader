@@ -47,3 +47,6 @@ data/
 
 # Config overrides (local edits, keep template)
 config/config.yaml
+
+# 数据备份
+backups/

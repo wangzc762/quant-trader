@@ -46,11 +46,15 @@
 
     <!-- 说明卡 -->
     <div class="card" style="margin-bottom:16px;padding:16px 20px">
-      <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px;color:var(--text-dim)">
+      <div style="display:flex;gap:32px;flex-wrap:wrap;font-size:13px;color:var(--text-dim);align-items:center">
         <span data-tip="每日盘前自动扫描全市场（约4000只A股），筛选出符合条件的候选股">◈ 全市场扫描</span>
         <span data-tip="候选股将自动加入当日分析队列，由多智能体进行深度 AI 分析">◉ 自动深度分析</span>
         <span data-tip="筛选规则：成交额≥5000万、量比≥1.2、排除ST、涨跌幅在合理范围">◳ 规则可在配置页调整</span>
         <span data-tip="选股结果存入 MongoDB，支持历史查询">◐ 结果持久化</span>
+        <router-link to="/strategy" class="weight-badge" :class="{ custom: customWeightCount > 0 }"
+              :data-tip="customWeightCount > 0 ? '技术评分正在使用策略工坊应用的自定义因子权重，点击前往调整' : '技术评分使用系统内置默认权重，可到策略工坊自定义'">
+          ⚖ 评分权重：{{ customWeightCount > 0 ? `自定义（${customWeightCount} 因子）` : '内置默认' }}
+        </router-link>
       </div>
     </div>
 
@@ -302,7 +306,15 @@ const usageLevel = computed(() => {
   return 'low'
 })
 
-onMounted(load)
+const customWeightCount = ref(0)
+
+onMounted(() => {
+  load()
+  api.getSettings().then(res => {
+    const w = res.data?.screening?.factor_weights || {}
+    customWeightCount.value = Object.values(w).filter(v => v > 0).length
+  }).catch(() => {})
+})
 watch(() => modeStore.mode, () => { selectedHistoryId.value = ''; load() })
 
 async function load() {
@@ -525,6 +537,11 @@ function sentimentTag(s) {
 </script>
 
 <style scoped>
+/* 评分权重来源徽章 */
+.weight-badge { margin-left:auto;padding:3px 10px;border-radius:5px;border:1px solid var(--border);font-size:12px;color:var(--text-dim);text-decoration:none;transition:all .15s;font-family:var(--font-num); }
+.weight-badge:hover { border-color:var(--amber);color:var(--amber); }
+.weight-badge.custom { color:var(--amber);border-color:rgba(240,165,0,0.45);background:rgba(240,165,0,0.07); }
+
 /* ── 资金汇总卡片 ─────────────────────────────────── */
 .summary-card { margin-bottom:16px;padding:18px 22px; }
 .comparison-card { margin-bottom:16px; }
