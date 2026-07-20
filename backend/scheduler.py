@@ -1,5 +1,6 @@
 """定时任务：盘前分析 + 盘后结算 + 盘中价格同步。"""
 import logging
+import threading
 import uuid
 from datetime import date
 
@@ -167,6 +168,13 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
     else:
         candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
 
+    # ── 深度分析上限：只裁选股候选（按评分序取前 N），持仓/监控标的不受限 ──
+    screening_cfg = cfg.get("screening", {})
+    deep_limit = int(screening_cfg.get("deep_analyze_limit", 5) or 0)
+    if deep_limit > 0 and len(screened) > deep_limit:
+        logger.info(f"[{mode}] 深度分析上限 {deep_limit}：选股候选 {len(screened)} 只取前 {deep_limit} 只（持仓不受限）")
+        screened = screened[:deep_limit]
+
     # ── 更新真实总步骤数 ──────────────────────────────────────────
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))
     if not all_stocks:
@@ -202,13 +210,17 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
             broadcast({"type": "signal", "data": sig_dict})
             collected_signals.append(sig_dict)
 
-    # ── 逐只分析 ─────────────────────────────────────────────────
+    # ── 逐只分析（支持并行）──────────────────────────────────────
     from backend.engine.analysis_logger import ensure_attached
-    for code in all_stocks:
+    order_lock = threading.Lock()   # 撮合下单串行化，防止并行时资金竞态
+
+    def _analyze_one(code: str):
         ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
         update_step(code, "running", f"正在分析 {code}...")
         try:
-            signal = analyze_stock(code)
+            candidate = candidate_map.get(_norm_code(code))
+            itype = (candidate or {}).get("instrument_type")
+            signal = analyze_stock(code, instrument_type=itype)
             # 实盘/模拟分路风控
             if mode == "real":
                 passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)
@@ -217,8 +229,6 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
             signal.passed_risk = passed
             signal.reject_reason = reason
 
-            candidate = candidate_map.get(_norm_code(code))
-
             # ML 裁判：对通过风控的买入信号做二次审查
             umpire_verdict = None
             if passed and signal.action == Action.BUY:
@@ -226,7 +236,6 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
                     from backend.engine.umpire import get_umpire
                     umpire = get_umpire()
                     if umpire.available:
-                        itype = (candidate or {}).get("instrument_type")
                         umpire_verdict = umpire.judge(code, itype)
                         if umpire_verdict and umpire_verdict["verdict"] == "veto":
                             signal.passed_risk = False
@@ -244,14 +253,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
             collected_signals.append(sig_dict)
 
             if mode == "sim" and passed and signal.action != Action.HOLD:
-                if signal.action == Action.BUY:
-                    price = signal.target_price or 1.0
-                    itype = (candidate or {}).get("instrument_type")
-                    qty = risk.calc_buy_quantity(code, price, itype)
-                    paper.place_order(sig_id, code, signal.action, qty)
-                elif signal.action == Action.SELL:
-                    qty = _get_available_qty(code)
-                    paper.place_order(sig_id, code, signal.action, qty)
+                with order_lock:
+                    if signal.action == Action.BUY:
+                        price = signal.target_price or 1.0
+                        qty = risk.calc_buy_quantity(code, price, itype)
+                        paper.place_order(sig_id, code, signal.action, qty)
+                    elif signal.action == Action.SELL:
+                        qty = _get_available_qty(code)
+                        paper.place_order(sig_id, code, signal.action, qty)
 
             if not passed:
                 result = f"风控拦截: {reason}"
@@ -263,6 +272,16 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
             logger.error(f"处理 {code} 异常: {e}", exc_info=True)
             update_step(code, "error", str(e)[:60])
 
+    parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 4))
+    if parallel <= 1 or len(all_stocks) <= 1:
+        for code in all_stocks:
+            _analyze_one(code)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        logger.info(f"[{mode}] 并行分析启用：{parallel} 路 × {len(all_stocks)} 只标的")
+        with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="analyze") as pool:
+            list(pool.map(_analyze_one, all_stocks))
+
     finish_task(f"[{mode}] 分析完成，共 {len(all_stocks)} 只标的")
     broadcast({"type": "refresh", "data": {}})
 
@@ -272,7 +291,6 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
 
     # ── 邮件推送（后台线程，不阻塞主流程）─────────────────────────
     if collected_signals:
-        import threading
         from backend.engine.email_sender import send_analysis_email
         threading.Thread(
             target=send_analysis_email,
@@ -368,7 +386,6 @@ def _check_intraday_stops():
 # ── 手动触发 ──────────────────────────────────────────────────────────────────
 
 def trigger_now(mode: str = "sim"):
-    import threading
     t = threading.Thread(target=run_pre_market, args=(mode, True), daemon=True)
     t.start()
 

@@ -15,10 +15,13 @@ _OPENAI_COMPAT = {"kimi", "minimax", "siliconflow", "openrouter",
                   "aihubmix", "qianfan", "oneapi"}
 
 
-def analyze_stock(stock_code: str, analysis_date: Optional[str] = None) -> Signal:
+def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
+                  instrument_type: Optional[str] = None) -> Signal:
     """
     分析单只股票，返回 Signal。
     analysis_date 格式 'YYYY-MM-DD'，默认今日。
+    instrument_type 未传时按代码规则推断；ETF/可转债等无财报标的
+    只跑市场+新闻分析师（基本面/社媒对其无数据可查，纯属空转）。
     """
     if analysis_date is None:
         analysis_date = date.today().isoformat()
@@ -28,6 +31,16 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None) -> Signa
 
     # 设置环境变量供 TradingAgents-CN 读取
     _set_env(llm_cfg)
+
+    # 按标的类型裁剪分析师阵容
+    if instrument_type is None:
+        from backend.engine.screener import _code_to_type
+        instrument_type = _code_to_type(stock_code)
+    from backend.config import get_instrument_meta
+    if get_instrument_meta(instrument_type).get("has_fundamental", True):
+        selected_analysts = ["market", "social", "news", "fundamentals"]
+    else:
+        selected_analysts = ["market", "news"]
 
     try:
         from tradingagents.graph.trading_graph import TradingAgentsGraph
@@ -52,8 +65,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None) -> Signa
             "online_news": True,
         })
 
-        logger.info(f"开始分析 {stock_code} @ {analysis_date}，LLM={provider}/{llm_cfg['deep_model']}")
-        ta = TradingAgentsGraph(debug=False, config=config)
+        logger.info(f"开始分析 {stock_code} @ {analysis_date}，类型={instrument_type}，"
+                    f"分析师={selected_analysts}，LLM={provider}/{llm_cfg['deep_model']}")
+        ta = TradingAgentsGraph(selected_analysts=selected_analysts, debug=False, config=config)
         result, _ = ta.propagate(stock_code, analysis_date)
 
         trader_report = result.get("trader_investment_plan", "")

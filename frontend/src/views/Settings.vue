@@ -131,6 +131,20 @@
               </div>
             </div>
             <div class="cfg-group">
+              <label class="cfg-label" data-tip="每次盘前分析最多对多少只选股候选做 AI 深度分析（按评分取前 N；持仓标的不受限制、全部分析）">深度分析上限</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.deep_analyze_limit" min="1" max="20" />
+                <span class="unit">只</span>
+              </div>
+            </div>
+            <div class="cfg-group">
+              <label class="cfg-label" data-tip="同时分析几只标的（1=串行）。并行越多越快，但受 LLM API 并发限制，建议 2~3">分析并行数</label>
+              <div class="risk-row">
+                <input class="cfg-input" type="number" v-model.number="screening.analyze_parallel" min="1" max="4" />
+                <span class="unit">路</span>
+              </div>
+            </div>
+            <div class="cfg-group">
               <label class="cfg-label" data-tip="最终建议买入金额占可用资金的目标比例，例如 70% 表示建议总买入金额围绕可用资金的 70% 分配">建议资金占比</label>
               <div class="risk-row">
                 <input class="cfg-input" type="number" v-model.number="screening.deploy_cash_pct_pct" min="5" max="100" step="5" />
@@ -381,6 +395,7 @@ const risk      = ref({ max_position_pct_pct:20, max_stocks:5, min_confidence_pc
                         max_daily_loss_pct_pct:3, stop_loss_pct_pct:8, take_profit_pct_pct:20,
                         position_mode:'pct', stop_loss_mode:'pct', atr_risk_pct_pct:1, atr_stop_multiplier:2.0 })
 const screening = ref({ enabled:true, top_n:15, deep_rounds:3, deploy_cash_pct_pct:70,
+                         deep_analyze_limit:5, analyze_parallel:2,
                          min_amount_wan:5000, min_volume_ratio:1.2, max_pct_chg:8,
                          min_pct_chg:-8, exclude_st:true, instrument_types:['stock','etf_sector'] })
 const modeConfig = ref({
@@ -513,6 +528,8 @@ onMounted(async () => {
     enabled:          sc.enabled ?? true,
     top_n:            sc.top_n ?? 15,
     deep_rounds:      sc.deep_rounds ?? 3,
+    deep_analyze_limit: sc.deep_analyze_limit ?? 5,
+    analyze_parallel: sc.analyze_parallel ?? 2,
     deploy_cash_pct_pct: Math.round((sc.deploy_cash_pct ?? 0.7) * 100),
     min_amount_wan:   sc.min_amount ? sc.min_amount / 10000 : 5000,
     min_volume_ratio: sc.min_volume_ratio ?? 1.2,
@@ -554,6 +571,8 @@ async function saveScreening() {
       enabled:          sc.enabled,
       top_n:            sc.top_n,
       deep_rounds:      Math.max(2, Math.min(sc.deep_rounds || 3, 10)),
+      deep_analyze_limit: Math.max(1, Math.min(sc.deep_analyze_limit || 5, 20)),
+      analyze_parallel: Math.max(1, Math.min(sc.analyze_parallel || 2, 4)),
       deploy_cash_pct:  Math.max(5, Math.min(sc.deploy_cash_pct_pct || 70, 100)) / 100,
       min_amount:       (sc.min_amount_wan || 5000) * 10000,
       min_volume_ratio: sc.min_volume_ratio,

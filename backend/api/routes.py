@@ -447,6 +447,8 @@ class ScreeningUpdate(BaseModel):
     instrument_types: Optional[list[str]] = None
     deep_rounds: Optional[int] = None
     deploy_cash_pct: Optional[float] = None
+    deep_analyze_limit: Optional[int] = None
+    analyze_parallel: Optional[int] = None
 
 
 @router.put("/settings/screening")

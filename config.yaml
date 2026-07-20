@@ -13,6 +13,8 @@ screening:
   exclude_st: true       # 排除 ST 股
   deep_rounds: 3          # 深度选股分析轮数
   deploy_cash_pct: 0.70   # 建议买入资金占可用资金比例
+  deep_analyze_limit: 5   # 每次盘前分析最多深度分析的选股候选数（按评分取前N，持仓不受限）
+  analyze_parallel: 2     # 分析并行数（1=串行，建议2~3，受LLM API并发限制）
 
 llm:
   provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | ollama
