@@ -196,3 +196,23 @@ def stock_news_em(symbol: str = Query(...)):
     except Exception as e:
         logger.warning("stock_news_em %s 失败: %s", symbol, e)
         return []
+
+
+@app.get("/api/stock_individual_fund_flow")
+def stock_individual_fund_flow(stock: str = Query(...), market: str = Query(default="sh")):
+    """东方财富个股资金流历史（约 120 个交易日）。"""
+    key = f"fundflow:{market}:{stock}"
+    cached = _get_cache(key, CACHE_TTL_HIST)
+    if cached is not None:
+        return cached
+
+    _throttle()
+    try:
+        df = ak.stock_individual_fund_flow(stock=stock, market=market)
+        records = _df_to_records(df)
+        _set_cache(key, records)
+        logger.info("stock_individual_fund_flow %s 拉取成功（%d 条）", stock, len(records))
+        return records
+    except Exception as e:
+        logger.warning("stock_individual_fund_flow %s 失败: %s", stock, e)
+        return []

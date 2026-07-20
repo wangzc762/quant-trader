@@ -154,6 +154,53 @@
 
     </div>
 
+    <!-- 到价提醒 -->
+    <div class="card" style="margin-top:16px">
+      <div class="card-header" data-tip="交易时段每 5 分钟检查一次价格，触发后邮件通知（一次性，可重新启用）">
+        ⏰ 到价提醒
+        <span class="num" style="color:var(--text-dim)">{{ alerts.length }} 条</span>
+      </div>
+      <div class="card-body">
+        <div class="alert-form">
+          <input class="trade-input" v-model="alertForm.code" placeholder="代码 如 600519" maxlength="10" style="width:130px" />
+          <select class="trade-input" v-model="alertForm.condition" style="width:110px">
+            <option value="above">≥ 涨到</option>
+            <option value="below">≤ 跌到</option>
+          </select>
+          <input class="trade-input" v-model.number="alertForm.price" type="number" step="0.01" min="0" placeholder="目标价" style="width:110px" />
+          <input class="trade-input" v-model="alertForm.note" placeholder="备注（可选）" style="flex:1;min-width:120px" />
+          <button class="btn btn-primary" :disabled="!alertForm.code || !alertForm.price || alertAdding" @click="addAlert">
+            {{ alertAdding ? '添加中...' : '+ 添加提醒' }}
+          </button>
+        </div>
+
+        <table class="data-table" v-if="alerts.length" style="margin-top:12px">
+          <thead><tr>
+            <th>代码</th><th>条件</th><th>目标价</th><th>状态</th><th>备注</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="a in alerts" :key="a._id">
+              <td class="num amber">{{ a.stock_code }}<span v-if="a.name" style="color:var(--text);margin-left:6px">{{ a.name }}</span></td>
+              <td><span class="tag" :class="a.condition === 'above' ? 'tag-buy' : 'tag-sell'">{{ a.condition === 'above' ? '≥ 涨到' : '≤ 跌到' }}</span></td>
+              <td class="num">¥{{ a.target_price }}</td>
+              <td>
+                <span v-if="a.triggered_at" class="tag tag-filled" :data-tip="`触发价 ¥${a.triggered_price} · ${a.triggered_at}`">已触发</span>
+                <span v-else-if="a.enabled" class="tag tag-pending">监控中</span>
+                <span v-else class="tag tag-hold">已停用</span>
+              </td>
+              <td style="color:var(--text-dim);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.note || '-' }}</td>
+              <td>
+                <button v-if="!a.enabled" class="btn btn-ghost btn-sm" @click="toggleAlert(a, true)">重新启用</button>
+                <button v-else class="btn btn-ghost btn-sm" @click="toggleAlert(a, false)">停用</button>
+                <button class="btn btn-ghost btn-sm" style="margin-left:4px" @click="removeAlert(a)">删除</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="alert-empty">暂无提醒 — 设定目标价，盘中到价自动邮件通知你</div>
+      </div>
+    </div>
+
     <!-- 今日成交 -->
     <div class="card" style="margin-top:16px" v-if="trades.length">
       <div class="card-header">本次会话成交记录</div>
@@ -228,7 +275,42 @@ onMounted(async () => {
   try {
     realHoldings.value = (await api.getMysqlHoldings()).data
   } catch {}
+  loadAlerts()
 })
+
+// ── 到价提醒 ──────────────────────────────────────────
+const alerts = ref([])
+const alertForm = ref({ code: '', condition: 'above', price: null, note: '' })
+const alertAdding = ref(false)
+
+async function loadAlerts() {
+  try { alerts.value = (await api.getAlerts()).data || [] } catch {}
+}
+
+async function addAlert() {
+  alertAdding.value = true
+  try {
+    await api.createAlert({
+      stock_code: alertForm.value.code.trim(),
+      condition: alertForm.value.condition,
+      target_price: alertForm.value.price,
+      note: alertForm.value.note.trim(),
+    })
+    alertForm.value = { code: '', condition: 'above', price: null, note: '' }
+    loadAlerts()
+  } catch (e) {
+    alert(e.response?.data?.detail || e.message)
+  } finally { alertAdding.value = false }
+}
+
+async function toggleAlert(a, enabled) {
+  try { await api.toggleAlert(a._id, enabled); loadAlerts() } catch {}
+}
+
+async function removeAlert(a) {
+  if (!confirm(`删除 ${a.stock_code} 的提醒？`)) return
+  try { await api.deleteAlert(a._id); loadAlerts() } catch {}
+}
 
 function onSelectHolding() {
   sell.value.quantity = 100
@@ -349,6 +431,12 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
   outline:none;transition:border-color .2s;width:100%;
 }
 .trade-input:focus { border-color:var(--amber); }
+
+/* 到价提醒 */
+.alert-form { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
+.alert-form .trade-input { width:auto;padding:8px 12px;font-size:13px; }
+.alert-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:18px 0;letter-spacing:.5px; }
+.btn-sm { padding:3px 10px;font-size:11px; }
 
 .trade-select {
   width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;

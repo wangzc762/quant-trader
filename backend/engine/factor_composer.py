@@ -31,6 +31,8 @@ FACTOR_CATALOG = [
      "description": "Aroon 上升/下降趋势强度"},
     {"name": "RSRS择时",      "key": "rsrs",     "default_weight": 1.0,
      "description": "高低价回归斜率标准分择时"},
+    {"name": "主力资金流",     "key": "fund_flow", "default_weight": 1.0,
+     "description": "东财主力净流入净占比（约120交易日内有效，更早回测中性）"},
 ]
 
 

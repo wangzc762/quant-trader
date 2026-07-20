@@ -65,6 +65,12 @@ export const api = {
   getLogRuns:        (limit = 50)    => http.get('/logs', { params: { limit } }),
   getLogRun:         (runId, after = -1) => http.get(`/logs/${runId}`, { params: { after } }),
   clearLogs:         ()              => http.delete('/logs'),
+
+  // 到价提醒
+  getAlerts:         ()              => http.get('/alerts'),
+  createAlert:       (data)          => http.post('/alerts', data),
+  deleteAlert:       (id)            => http.delete(`/alerts/${id}`),
+  toggleAlert:       (id, enabled)   => http.put(`/alerts/${id}/toggle`, null, { params: { enabled } }),
 }
 
 export function createWS(onMessage) {

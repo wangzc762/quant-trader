@@ -120,3 +120,11 @@ def stock_news_em(symbol: str) -> pd.DataFrame:
         return _call("stock_news_em", {"symbol": symbol})
     except Exception:
         return _local_fallback("stock_news_em", symbol=symbol)
+
+
+def stock_individual_fund_flow(stock: str, market: str = "sh") -> pd.DataFrame:
+    """东方财富个股资金流历史（约 120 个交易日）。"""
+    try:
+        return _call("stock_individual_fund_flow", {"stock": stock, "market": market})
+    except Exception:
+        return _local_fallback("stock_individual_fund_flow", stock=stock, market=market)

@@ -57,6 +57,12 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     signals.append(_arbr_signal(df))
     signals.append(_aroon_signal(df))
     signals.append(_rsrs_signal(df))
+    # 主力资金流因子（独立数据源，取不到数据时不参与投票）
+    try:
+        from backend.engine.fund_flow import fund_flow_signal
+        signals.append(fund_flow_signal(code, as_of_date))
+    except Exception:
+        pass
     signals = [s for s in signals if s]
 
     # 优先用「策略工坊→应用到选股」的自定义因子权重，未配置则用内置权重
@@ -98,10 +104,11 @@ def _get_custom_weights() -> dict | None:
     return None
 
 
-# Umpire 裁判特征列（顺序固定，训练与预测必须一致）
+# Umpire 裁判特征列（顺序固定，训练与预测必须一致；
+# 旧模型按其保存的 feature_names 取值，新增特征向后兼容，重训后生效）
 FEATURE_NAMES = [
     "score", "vote_boll", "vote_ma", "vote_kdj_macd", "vote_rsi",
-    "vote_arbr", "vote_aroon", "vote_rsrs",
+    "vote_arbr", "vote_aroon", "vote_rsrs", "vote_fund_flow",
     "boll_position", "rsi14", "atr_ratio", "day_pct_chg", "volume_ratio",
 ]
 
@@ -113,6 +120,7 @@ _VOTE_KEYS = {
     "ARBR情绪": "vote_arbr",
     "Aroon趋势": "vote_aroon",
     "RSRS择时": "vote_rsrs",
+    "主力资金流": "vote_fund_flow",
 }
 
 
@@ -427,6 +435,7 @@ def _combine_votes(signals: list[dict]) -> float:
         "ARBR情绪": 0.8,
         "Aroon趋势": 0.9,
         "RSRS择时": 1.0,
+        "主力资金流": 1.0,
     }
     for s in signals:
         w = weights.get(s["name"], 1.0)

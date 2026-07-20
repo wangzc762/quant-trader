@@ -148,9 +148,9 @@ class TestUmpireFeatureConsistency(unittest.TestCase):
 
     def test_feature_names_count_and_uniqueness(self):
         from backend.engine.qbot_strategies import FEATURE_NAMES, _VOTE_KEYS
-        self.assertEqual(len(FEATURE_NAMES), 13)
-        self.assertEqual(len(set(FEATURE_NAMES)), 13)
-        # 7 个因子投票键都在特征列里
+        self.assertEqual(len(FEATURE_NAMES), 14)
+        self.assertEqual(len(set(FEATURE_NAMES)), 14)
+        # 8 个因子投票键都在特征列里
         for key in _VOTE_KEYS.values():
             self.assertIn(key, FEATURE_NAMES)
 
@@ -159,6 +159,45 @@ class TestUmpireFeatureConsistency(unittest.TestCase):
         from backend.engine.qbot_strategies import _VOTE_KEYS
         catalog_names = {f["name"] for f in FACTOR_CATALOG}
         self.assertEqual(catalog_names, set(_VOTE_KEYS.keys()))
+
+
+class TestFundFlowVote(unittest.TestCase):
+    """主力资金流投票阈值。"""
+
+    def test_thresholds(self):
+        from backend.engine.fund_flow import fund_flow_vote
+        self.assertEqual(fund_flow_vote(8.0)[0], 1.0)     # 大幅流入
+        self.assertEqual(fund_flow_vote(3.0)[0], 0.6)     # 温和流入
+        self.assertEqual(fund_flow_vote(0.5)[0], 0.0)     # 均衡
+        self.assertEqual(fund_flow_vote(-3.0)[0], -0.6)   # 温和流出
+        self.assertEqual(fund_flow_vote(-11.7)[0], -1.0)  # 大幅流出
+
+    def test_boundary_values(self):
+        from backend.engine.fund_flow import fund_flow_vote
+        self.assertEqual(fund_flow_vote(5.0)[0], 1.0)
+        self.assertEqual(fund_flow_vote(2.0)[0], 0.6)
+        self.assertEqual(fund_flow_vote(-2.0)[0], -0.6)
+        self.assertEqual(fund_flow_vote(-5.0)[0], -1.0)
+
+
+class TestPriceAlertTrigger(unittest.TestCase):
+    """到价提醒触发判断。"""
+
+    def test_above(self):
+        from backend.engine.price_alerts import is_triggered
+        self.assertTrue(is_triggered("above", 100.0, 100.0))
+        self.assertTrue(is_triggered("above", 100.0, 105.0))
+        self.assertFalse(is_triggered("above", 100.0, 99.99))
+
+    def test_below(self):
+        from backend.engine.price_alerts import is_triggered
+        self.assertTrue(is_triggered("below", 50.0, 50.0))
+        self.assertTrue(is_triggered("below", 50.0, 48.0))
+        self.assertFalse(is_triggered("below", 50.0, 50.01))
+
+    def test_unknown_condition(self):
+        from backend.engine.price_alerts import is_triggered
+        self.assertFalse(is_triggered("cross", 100.0, 100.0))
 
 
 if __name__ == "__main__":

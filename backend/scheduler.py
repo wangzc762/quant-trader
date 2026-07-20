@@ -309,6 +309,12 @@ def run_price_sync():
         _check_intraday_stops()
     except Exception as e:
         logger.error(f"盘中止损监控异常: {e}")
+    # 到价条件提醒
+    try:
+        from backend.engine.price_alerts import check_alerts
+        check_alerts()
+    except Exception as e:
+        logger.error(f"到价提醒检查异常: {e}")
 
 
 # {date_str: {stock_code, ...}} 当日已提醒的标的，防止每 5 分钟重复轰炸

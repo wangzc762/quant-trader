@@ -1142,6 +1142,51 @@ async def grid_search_status(task_id: str):
     return task
 
 
+# ── 到价条件提醒 ─────────────────────────────────────────────────────────────
+
+class AlertCreate(BaseModel):
+    stock_code: str
+    name: str = ""
+    condition: str = "above"      # above / below
+    target_price: float
+    note: str = ""
+
+
+@router.get("/alerts")
+async def alerts_list():
+    from backend.engine.price_alerts import list_alerts
+    return list_alerts()
+
+
+@router.post("/alerts")
+async def alerts_create(body: AlertCreate):
+    from backend.engine.price_alerts import create_alert
+    if body.condition not in ("above", "below"):
+        raise HTTPException(400, "condition 必须是 above 或 below")
+    if body.target_price <= 0:
+        raise HTTPException(400, "目标价必须大于 0")
+    try:
+        aid = create_alert(body.model_dump())
+    except Exception as e:
+        raise HTTPException(500, f"创建失败: {e}")
+    return {"id": aid, "message": "到价提醒已创建"}
+
+
+@router.delete("/alerts/{alert_id}")
+async def alerts_delete(alert_id: str):
+    from backend.engine.price_alerts import delete_alert
+    if not delete_alert(alert_id):
+        raise HTTPException(404, "提醒不存在")
+    return {"message": "已删除"}
+
+
+@router.put("/alerts/{alert_id}/toggle")
+async def alerts_toggle(alert_id: str, enabled: bool = True):
+    from backend.engine.price_alerts import toggle_alert
+    toggle_alert(alert_id, enabled)
+    return {"message": "已启用" if enabled else "已停用"}
+
+
 # ── 分析日志 ─────────────────────────────────────────────────────────────────
 
 @router.get("/logs")

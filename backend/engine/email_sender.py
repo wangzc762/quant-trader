@@ -68,6 +68,48 @@ def send_stop_alert(signals: list[dict]):
         logger.error("盘中止损警报邮件发送失败: %s", e)
 
 
+def send_price_alert(alerts: list[dict]):
+    """到价条件提醒邮件（模板直出）。"""
+    if not is_enabled() or not alerts:
+        return
+    c = _cfg()
+    now = datetime.now().strftime("%H:%M")
+    cards = []
+    for a in alerts:
+        is_above = a.get("condition") == "above"
+        color = "#e74c3c" if is_above else "#27ae60"
+        arrow = "≥" if is_above else "≤"
+        label = "📈 向上突破" if is_above else "📉 向下触及"
+        note = f'<div style="font-size:12px;color:#666;margin-top:6px">备注：{a["note"]}</div>' if a.get("note") else ""
+        cards.append(f"""
+        <div style="border:1px solid {color}33;border-left:4px solid {color};border-radius:8px;
+                    padding:16px 20px;margin-bottom:14px;background:{color}0d">
+          <div style="font-size:15px;font-weight:700;color:{color};margin-bottom:6px">
+            {label} · {a.get('name') or ''} {a.get('stock_code')}
+          </div>
+          <div style="font-size:13px;color:#444;line-height:1.8">
+            现价 <b>¥{a.get('triggered_price')}</b> {arrow} 目标价 ¥{a.get('target_price')}
+          </div>{note}
+        </div>""")
+    body = f"""
+    <div style="padding:8px 0">
+      <p style="font-size:14px;color:#333;line-height:1.7">
+        盘中监控（{now}）：<b>{len(alerts)}</b> 条到价提醒触发，请及时查看行情。
+      </p>
+      {''.join(cards)}
+    </div>"""
+    try:
+        _smtp_send(
+            sender=c["sender"], password=c["password"], receiver=c["receiver"],
+            subject=f"【AI量化·到价提醒】{len(alerts)} 条价格条件触发",
+            html=_wrap(body, "提醒", datetime.now().strftime("%Y-%m-%d")),
+            host=c.get("smtp_host", "smtp.qq.com"), port=int(c.get("smtp_port", 465)),
+        )
+        logger.info("到价提醒邮件已发送：%s", [a.get("stock_code") for a in alerts])
+    except Exception as e:
+        logger.error("到价提醒邮件发送失败: %s", e)
+
+
 def send_analysis_email(signals: list, mode: str = "sim"):
     """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。"""
     if not is_enabled():
