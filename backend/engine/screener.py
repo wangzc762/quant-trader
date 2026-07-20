@@ -1404,13 +1404,43 @@ _BROAD_ETF = {
 
 def _fetch_spot_data(enabled_types: set[str] | None = None):
     """
-    拉取全市场实时行情 DataFrame。
-    优先用东方财富 HTTP（已知可通），失败则降级到新浪分批拉取。
+    按启用的标的类型组合拉取实时行情：
+    - stock: 东方财富 HTTP（失败降级腾讯/BaoStock）
+    - etf_*: ETF 专用行情（东财 fund_etf_spot_em，失败降级新浪）
+    两路各自独立获取后合并，任一类型失败不影响另一类型。
     """
+    import pandas as pd
+
+    enabled_types = enabled_types or {"stock"}
+    frames = []
+
+    if "stock" in enabled_types:
+        stock_df = _fetch_stock_spot_em()
+        if stock_df is None or stock_df.empty:
+            logger.warning("东方财富股票行情失败，改用备用行情方案...")
+            stock_df = _fetch_via_baostock_tencent()
+        if stock_df is not None and not stock_df.empty:
+            frames.append(stock_df)
+
+    if enabled_types & {"etf_broad", "etf_sector"}:
+        etf_df = _fetch_via_akshare_etf()
+        if etf_df is not None and not etf_df.empty:
+            frames.append(etf_df)
+        else:
+            logger.warning("ETF 行情拉取失败，本轮选股将缺少 ETF 候选")
+
+    if not frames:
+        return None
+    if len(frames) == 1:
+        return frames[0]
+    return pd.concat(frames, ignore_index=True, sort=False).drop_duplicates(subset=["code"], keep="first")
+
+
+def _fetch_stock_spot_em():
+    """东方财富 HTTP 全市场 A 股实时行情（仅股票板块）。"""
     import pandas as pd
     import requests
 
-    # 优先：东方财富 HTTP（不是 HTTPS，不同域名）
     em_urls = [
         "http://push2.eastmoney.com/api/qt/clist/get",
         "http://14.push2.eastmoney.com/api/qt/clist/get",
@@ -1457,30 +1487,11 @@ def _fetch_spot_data(enabled_types: set[str] | None = None):
                         r2[col] = None if v in ("-", None) else v
                     rows.append(r2)
                 df = pd.DataFrame(rows)
-                logger.info(f"东方财富 HTTP 拉取行情成功，共 {len(df)} 条（{url}）")
+                logger.info(f"东方财富 HTTP 拉取股票行情成功，共 {len(df)} 条（{url}）")
                 return df
         except Exception as e:
             logger.warning(f"东方财富 {url} 失败: {e}")
-
-    enabled_types = enabled_types or {"stock"}
-    logger.warning("东方财富全部失败，改用备用行情方案...")
-
-    frames = []
-    if enabled_types & {"etf_broad", "etf_sector"}:
-        etf_df = _fetch_via_akshare_etf()
-        if etf_df is not None and not etf_df.empty:
-            frames.append(etf_df)
-
-    if "stock" in enabled_types:
-        stock_df = _fetch_via_baostock_tencent()
-        if stock_df is not None and not stock_df.empty:
-            frames.append(stock_df)
-
-    if not frames:
-        return None
-    if len(frames) == 1:
-        return frames[0]
-    return pd.concat(frames, ignore_index=True, sort=False).drop_duplicates(subset=["code"], keep="first")
+    return None
 
 
 def _fetch_via_akshare_etf():
