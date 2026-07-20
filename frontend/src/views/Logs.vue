@@ -19,7 +19,10 @@
           <div v-for="r in runs" :key="r.run_id" class="run-item"
                :class="{ active: r.run_id === selectedId }" @click="selectRun(r.run_id)">
             <div class="run-top">
-              <span class="run-mode" :class="r.mode">{{ r.mode === 'real' ? '实盘' : '模拟' }}</span>
+              <span style="display:flex;gap:5px;align-items:center">
+                <span class="run-mode" :class="r.mode">{{ r.mode === 'real' ? '实盘' : '模拟' }}</span>
+                <span class="run-stage">{{ stageLabel(r.stage) }}</span>
+              </span>
               <span class="run-status" :class="r.status">
                 <span v-if="r.status === 'running'" class="live-dot"></span>
                 {{ statusLabel(r.status) }}
@@ -268,6 +271,7 @@ async function clearAll() {
 }
 
 const statusLabel = s => ({ running: '运行中', done: '完成', error: '出错', interrupted: '已中断' }[s] || s)
+const stageLabel = s => ({ analysis: 'AI分析', screen: '选股', screen_deep: '深度选股' }[s] || 'AI分析')
 
 function duration(r) {
   if (!r.started_at || !r.finished_at) return ''
@@ -294,6 +298,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .run-mode { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num); }
 .run-mode.sim  { color:#4d9fff;border:1px solid rgba(77,159,255,0.35);background:rgba(77,159,255,0.08); }
 .run-mode.real { color:var(--green);border:1px solid rgba(0,229,160,0.35);background:rgba(0,229,160,0.08); }
+.run-stage { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num);color:var(--amber);border:1px solid rgba(240,165,0,0.35);background:rgba(240,165,0,0.07); }
 .run-status { font-size:11px;font-family:var(--font-num);display:flex;align-items:center;gap:5px; }
 .run-status.running { color:var(--amber); }
 .run-status.done    { color:var(--green); }

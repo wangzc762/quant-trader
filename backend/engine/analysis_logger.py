@@ -92,8 +92,12 @@ _active: dict[str, _CaptureHandler] = {}
 _active_lock = threading.Lock()
 
 
-def start_run(mode: str, trigger: str = "manual") -> str | None:
-    """开始捕获一次分析运行的日志，返回 run_id。Mongo 不可用返回 None。"""
+def start_run(mode: str, trigger: str = "manual",
+              stage: str = "analysis") -> str | None:
+    """开始捕获一次运行的日志，返回 run_id。Mongo 不可用返回 None。
+
+    stage: analysis(盘前分析) / screen(选股) / screen_deep(深度选股)
+    """
     # TradingAgents 首次初始化会 root_logger.handlers.clear()，
     # 必须先让它完成初始化，再挂载捕获 handler
     try:
@@ -111,6 +115,7 @@ def start_run(mode: str, trigger: str = "manual") -> str | None:
             "run_id": run_id,
             "mode": mode,
             "trigger": trigger,
+            "stage": stage,
             "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "finished_at": None,
             "status": "running",

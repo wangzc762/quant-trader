@@ -58,7 +58,10 @@ async def screen_now(mode: str = "sim"):
     import threading
     from backend.engine.screener import run_screening
     from backend.engine.progress import start_task, update_step, finish_task
+    from backend.engine.analysis_logger import start_run, end_run
     def _run():
+        log_id = start_run(mode, "manual", stage="screen")
+        status = "done"
         try:
             start_task("screen", "analyzing", mode, 1, "扫描全市场...")
             update_step("全市场选股", "running", "拉取全市场行情...")
@@ -66,7 +69,10 @@ async def screen_now(mode: str = "sim"):
             update_step("全市场选股", "done", f"选出 {len(result)} 只", f"+{len(result)} 只")
             finish_task(f"选股完成，{len(result)} 只候选")
         except Exception as e:
+            status = "error"
             logger.error(f"手动选股失败: {e}")
+        finally:
+            end_run(log_id, status)
     threading.Thread(target=_run, daemon=True).start()
     return {"message": "选股任务已启动"}
 
@@ -83,6 +89,9 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
     rounds = max(2, min(int(rounds or configured_rounds or 3), 10))
 
     def _run():
+        from backend.engine.analysis_logger import start_run, end_run
+        log_id = start_run(mode, "manual", stage="screen_deep")
+        status = "done"
         try:
             start_task("screen-deep", "screening", mode, rounds + 1, f"多轮深度选股启动，共 {rounds} 轮...")
             for i in range(rounds):
@@ -94,7 +103,10 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
             update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只", f"{count} 只")
             finish_task(f"多轮深度选股完成，最终候选 {count} 只")
         except Exception as e:
+            status = "error"
             logger.error(f"多轮深度选股失败: {e}", exc_info=True)
+        finally:
+            end_run(log_id, status)
 
     threading.Thread(target=_run, daemon=True).start()
     return {"message": f"多轮深度选股已启动，共 {rounds} 轮，中间结果不会落库"}
