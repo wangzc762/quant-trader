@@ -57,6 +57,17 @@
           {{ modeStore.mode === 'sim' ? '模拟账户' : '实盘账户' }}
         </span>
         <span class="mode-hint">{{ modeStore.mode === 'sim' ? '数据来源：内部 SQLite' : '数据来源：MySQL · home 库' }}</span>
+
+        <!-- 分析状态带（运行时常驻，点击进日志）-->
+        <div v-if="progressStore.isActive" class="analysis-strip" @click="$router.push('/logs')"
+             data-tip="点击查看实时分析日志">
+          <span class="as-pulse"></span>
+          <span class="as-stage">{{ stripStageLabel }}</span>
+          <span class="as-count">{{ progressStore.current?.current || 0 }}/{{ progressStore.current?.total || 0 }}</span>
+          <div class="as-bar"><div class="as-fill" :style="{ width: progressStore.pct + '%' }"></div></div>
+          <span class="as-current" v-if="stripCurrentStock">{{ stripCurrentStock }}</span>
+          <span class="as-eta" v-if="stripEta">≈剩 {{ stripEta }}</span>
+        </div>
       </div>
 
       <router-view v-slot="{ Component }">
@@ -67,6 +78,7 @@
     </main>
 
     <HelpBubble />
+    <ToastHost />
   </div>
 </template>
 
@@ -77,7 +89,9 @@ import { usePortfolioStore } from './stores/portfolio'
 import { useThemeStore } from './stores/theme'
 import { useModeStore } from './stores/mode'
 import { useProgressStore } from './stores/progress'
+import { computed } from 'vue'
 import HelpBubble from './components/HelpBubble.vue'
+import ToastHost from './components/ToastHost.vue'
 
 const wsConnected   = ref(false)
 const currentTime   = ref('')
@@ -99,6 +113,37 @@ const navItems = [
   { path: '/logs',      icon: '≣', label: '日志' },
   { path: '/settings',  icon: '◐', label: '配置' },
 ]
+
+const stripStageLabel = computed(() => {
+  const c = progressStore.current
+  if (!c) return ''
+  const m = c.mode === 'real' ? '实盘' : '模拟'
+  return c.stage === 'screening' ? `${m}·选股中` : `${m}·分析中`
+})
+
+const stripCurrentStock = computed(() => {
+  const steps = progressStore.current?.steps || []
+  const running = steps.filter(s => s.status === 'running')
+  if (!running.length) return ''
+  return running.length > 1
+    ? `${running[0].stock} +${running.length - 1}`   // 并行时显示第一只 +N
+    : running[0].stock
+})
+
+const stripEta = computed(() => {
+  const c = progressStore.current
+  if (!c || !c.total) return ''
+  const done = (c.steps || []).filter(s => s.status === 'done' && s.elapsed > 0)
+  if (done.length < 1) return ''
+  const avg = done.reduce((s, x) => s + x.elapsed, 0) / done.length
+  // 并行度：正在跑的步骤数（至少 1）
+  const running = (c.steps || []).filter(s => s.status === 'running').length || 1
+  const remaining = Math.max(c.total - c.current, 0)
+  const sec = Math.round(remaining * avg / running)
+  if (sec <= 0) return ''
+  if (sec < 60) return `${sec}秒`
+  return `${Math.floor(sec / 60)}分${sec % 60 ? (sec % 60) + '秒' : ''}`
+})
 
 let timer = null
 onMounted(async () => {
@@ -238,6 +283,26 @@ a { text-decoration:none; color:inherit; }
 .mode-banner.sim  .mode-badge { color:#4d9fff; }
 .mode-banner.real .mode-badge { color:var(--green); }
 .mode-hint { color:var(--text-dim);letter-spacing:.5px; }
+
+/* 分析状态带 */
+.analysis-strip {
+  margin-left:auto;
+  display:flex;align-items:center;gap:10px;
+  padding:4px 14px;border-radius:20px;
+  background:rgba(240,165,0,0.08);
+  border:1px solid rgba(240,165,0,0.3);
+  cursor:pointer;transition:all .18s;
+  font-size:11px;
+}
+.analysis-strip:hover { background:rgba(240,165,0,0.14);border-color:var(--amber); }
+.as-pulse { width:7px;height:7px;border-radius:50%;background:var(--amber);flex-shrink:0;animation:pulse 1.2s infinite; }
+.as-stage { color:var(--amber);font-weight:600;letter-spacing:.5px; }
+.as-count { color:var(--text);font-family:var(--font-num); }
+.as-bar { width:70px;height:4px;border-radius:2px;background:rgba(255,255,255,0.1);overflow:hidden;flex-shrink:0; }
+.as-fill { height:100%;background:var(--amber);border-radius:2px;transition:width .4s ease; }
+.as-current { color:var(--text-dim);font-family:var(--font-num); }
+.as-eta { color:var(--text-dim);font-family:var(--font-num);padding-left:2px; }
+@media (max-width:820px) { .as-current, .as-eta { display:none; } }
 
 /* 页面内容区 */
 .main-area > :last-child { padding:24px 32px;flex:1;overflow-y:auto; }

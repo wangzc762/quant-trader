@@ -228,7 +228,10 @@
 import { ref, computed, onMounted } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
+import { useToastStore } from '../stores/toast'
 import { api } from '../api'
+
+const toast = useToastStore()
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -298,8 +301,9 @@ async function addAlert() {
     })
     alertForm.value = { code: '', condition: 'above', price: null, note: '' }
     loadAlerts()
+    toast.success('到价提醒已添加')
   } catch (e) {
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   } finally { alertAdding.value = false }
 }
 

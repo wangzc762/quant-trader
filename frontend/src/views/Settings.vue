@@ -380,14 +380,15 @@
       </div>
 
     </div>
-
-    <div v-if="toast" class="toast">{{ toast }}</div>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
+import { useToastStore } from '../stores/toast'
+
+const toastStore = useToastStore()
 
 const watchlist = ref([])
 const llm       = ref({ provider:'deepseek', deep_model:'', quick_model:'', base_url:'' })
@@ -406,7 +407,6 @@ const email     = ref({ enabled:false, sender:'', password:'', receiver:'', smtp
 const showEmailPwd = ref(false)
 const testingEmail = ref(false)
 const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false, email:false })
-const toast     = ref('')
 const apiKeys   = ref({})
 const currentApiKey = ref('')
 const showKey   = ref(false)
@@ -548,7 +548,10 @@ onMounted(async () => {
   } catch {}
 })
 
-function showToast(msg) { toast.value=msg; setTimeout(()=>{toast.value=''},2500) }
+function showToast(msg) {
+  if (/失败|错误|无效|不能|请/.test(msg)) toastStore.error(msg)
+  else toastStore.success(msg)
+}
 
 async function saveModeConfig(mode) {
   saving.value.modeConfig = true
@@ -710,6 +713,5 @@ async function saveRisk() {
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
 .email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
-.toast { position:fixed;bottom:32px;right:32px;background:var(--bg3);border:1px solid var(--green);color:var(--green);padding:12px 20px;border-radius:8px;font-family:var(--font-num);font-size:13px;letter-spacing:1px;z-index:999;animation:fadeIn .2s ease; }
 @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 </style>

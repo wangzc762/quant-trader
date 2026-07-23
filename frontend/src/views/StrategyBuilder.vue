@@ -211,6 +211,9 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
+import { useToastStore } from '../stores/toast'
+
+const toast = useToastStore()
 
 const factors = ref([])
 const presets = ref([])
@@ -277,10 +280,10 @@ async function applyToScreening() {
   try {
     const res = await api.applyFactorWeights(factorWeights())
     appliedCount.value = Object.keys(res.data.factor_weights || {}).length
-    alert(res.data.message + '\n\n提示：因子权重变更会影响裁判特征里的综合评分分布，'
-      + '建议用新权重多跑几次回测后，到回测页重新训练 ML 裁判。')
+    toast.success(res.data.message + '\n提示：权重变更影响裁判评分分布，'
+      + '建议用新权重多跑几次回测后重新训练 ML 裁判。', 6000)
   } catch (e) {
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   } finally { applying.value = false }
 }
 
@@ -289,9 +292,9 @@ async function restoreScreening() {
   try {
     const res = await api.applyFactorWeights({})
     appliedCount.value = 0
-    alert(res.data.message)
+    toast.success(res.data.message)
   } catch (e) {
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   }
 }
 
@@ -327,7 +330,8 @@ async function savePreset() {
     })
     presetName.value = ''
     loadPresets()
-  } catch (e) { alert(e.response?.data?.detail || e.message) }
+    toast.success('策略预设已保存')
+  } catch (e) { toast.error(e.response?.data?.detail || e.message) }
 }
 
 function loadPreset(p) {
@@ -381,12 +385,12 @@ async function runBacktest() {
         clearInterval(btTimer)
         btRunning.value = false
         if (r.data.status === 'done') btResult.value = r.data
-        else alert('回测失败: ' + (r.data.error || '未知错误'))
+        else toast.error('回测失败: ' + (r.data.error || '未知错误'))
       } catch { clearInterval(btTimer); btRunning.value = false }
     }, 2000)
   } catch (e) {
     btRunning.value = false
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   }
 }
 
@@ -442,12 +446,12 @@ async function runGridSearch() {
         clearInterval(gridTimer)
         gridRunning.value = false
         if (r.data.status === 'done') gridResults.value = r.data.results || []
-        else alert('网格搜索失败: ' + (r.data.error || '未知错误'))
+        else toast.error('网格搜索失败: ' + (r.data.error || '未知错误'))
       } catch { clearInterval(gridTimer); gridRunning.value = false }
     }, 3000)
   } catch (e) {
     gridRunning.value = false
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   }
 }
 

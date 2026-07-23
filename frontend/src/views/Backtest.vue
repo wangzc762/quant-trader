@@ -283,6 +283,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
+import { useToastStore } from '../stores/toast'
 import { use } from 'echarts/core'
 import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, DataZoomComponent } from 'echarts/components'
@@ -290,6 +291,8 @@ import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer])
+
+const toast = useToastStore()
 
 const today = new Date()
 const threeMonthsAgo = new Date(today)
@@ -337,10 +340,10 @@ async function trainUmpire() {
   training.value = true
   try {
     const res = await api.umpireTrain({})
-    alert(`训练完成：${res.data.n_samples} 样本，交叉验证准确率 ${(res.data.accuracy*100).toFixed(0)}%`)
+    toast.success(`训练完成：${res.data.n_samples} 样本，交叉验证准确率 ${(res.data.accuracy*100).toFixed(0)}%`)
     await loadUmpire()
   } catch (e) {
-    alert(e.response?.data?.detail || e.message)
+    toast.error(e.response?.data?.detail || e.message)
   } finally { training.value = false }
 }
 
@@ -389,7 +392,7 @@ async function startBacktest() {
     pollTimer = setInterval(() => pollTask(taskId), 2000)
   } catch (e) {
     running.value = false
-    alert('提交失败: ' + (e.response?.data?.detail || e.message))
+    toast.error('提交失败: ' + (e.response?.data?.detail || e.message))
   }
 }
 
@@ -407,7 +410,7 @@ async function pollTask(taskId) {
       result.value = data
       loadHistory()
     } else {
-      alert('回测失败: ' + (data.error || '未知错误'))
+      toast.error('回测失败: ' + (data.error || '未知错误'))
     }
   } catch {
     clearInterval(pollTimer)
@@ -462,7 +465,7 @@ async function runCompare() {
         })
       }
     }
-    if (runs.length < 2) { alert('可对比的完整结果不足 2 个'); return }
+    if (runs.length < 2) { toast.error('可对比的完整结果不足 2 个'); return }
     let bestIdx = 0
     runs.forEach((r, i) => {
       if ((r.metrics.sharpe ?? -999) > (runs[bestIdx].metrics.sharpe ?? -999)) bestIdx = i
