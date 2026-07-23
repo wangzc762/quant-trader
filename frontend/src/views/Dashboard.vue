@@ -20,6 +20,9 @@
 
     <div v-if="statusMsg" class="status-bar"><span class="status-dot"></span>{{ statusMsg }}</div>
 
+    <!-- 今日待办（AI 决策清单）-->
+    <TodayActions />
+
     <!-- 统计卡 -->
     <div class="grid-4" style="margin-bottom:16px">
       <template v-if="isSim && sim">
@@ -131,6 +134,7 @@ import RealChart     from '../components/charts/RealChart.vue'
 import StatCard      from '../components/StatCard.vue'
 import SignalPanel   from '../components/SignalPanel.vue'
 import HoldingsTable from '../components/HoldingsTable.vue'
+import TodayActions  from '../components/TodayActions.vue'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()

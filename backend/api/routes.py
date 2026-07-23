@@ -36,6 +36,143 @@ async def signals(limit: int = 100, stock_code: Optional[str] = None, mode: Opti
     return storage.list_signals(limit, stock_code, mode)
 
 
+@router.get("/today-actions")
+async def today_actions(mode: str = "sim"):
+    """今日待办：把最新信号与持仓交叉引用，输出可执行清单。
+
+    分桶：
+      sell    — AI 建议卖出（含止损/止盈触发），标注是否持有
+      buy     — 通过风控+裁判、可执行的买入建议（含建议数量/金额）
+      blocked — AI 想买但被风控/裁判拦下（透明说明为何不买）
+      watch   — 持仓中接近止损线的标的（主动预警）
+    """
+    return _build_today_actions(mode)
+
+
+def _norm6(code) -> str:
+    return str(code or "").split(".")[0].zfill(6)
+
+
+def _held_map(mode: str) -> dict:
+    """{code: {qty, cost, price, name, pnl_pct}}，两模式统一。"""
+    held = {}
+    try:
+        if mode == "real":
+            from backend.mysql_db import get_holdings, is_available
+            if not is_available():
+                return {}
+            for h in get_holdings():
+                code = _norm6(h.get("stock_code"))
+                if not code or not (h.get("count") or 0):
+                    continue
+                cost = float(h.get("avg_cost") or 0)
+                price = float(h.get("current_price") or 0) or cost
+                held[code] = {
+                    "qty": int(h.get("count") or 0), "cost": cost, "price": price,
+                    "name": h.get("stock_name") or "",
+                    "pnl_pct": round((price - cost) / cost * 100, 2) if cost else 0,
+                }
+        else:
+            pf = get_portfolio()
+            for p in pf.positions:
+                if not p.quantity:
+                    continue
+                code = _norm6(p.stock_code)
+                held[code] = {
+                    "qty": p.quantity, "cost": p.cost_price, "price": p.current_price,
+                    "name": p.stock_name or "",
+                    "pnl_pct": round(p.profit_pct * 100, 2),
+                }
+    except Exception as e:
+        logger.warning(f"today-actions 读取持仓失败: {e}")
+    return held
+
+
+def _build_today_actions(mode: str) -> dict:
+    # 最新信号：按代码去重保留最新一条
+    raw = storage.list_signals(80, None, mode)
+    latest = {}
+    for s in raw:
+        code = _norm6(s.get("stock_code"))
+        if code and code not in latest:
+            latest[code] = s   # list_signals 按 id DESC，首见即最新
+
+    analyzed_at = raw[0].get("created_at") if raw else None
+    held = _held_map(mode)
+
+    buy, sell, blocked = [], [], []
+    for code, s in latest.items():
+        action = s.get("action")
+        name = s.get("candidate_name") or held.get(code, {}).get("name") or ""
+        base = {
+            "code": code, "name": name,
+            "action": action,
+            "confidence": s.get("confidence"),
+            "target_price": s.get("target_price"),
+            "reason": s.get("decision_reason") or s.get("reasoning") or "",
+            "created_at": s.get("created_at"),
+            "held": code in held,
+            "umpire": s.get("umpire"),
+        }
+        if action == "卖出":
+            # 只有持有的标的，卖出才是可执行待办；未持有的卖出信号归入完整信号页
+            h = held.get(code)
+            if not h:
+                continue
+            base["held_qty"] = h["qty"]
+            base["pnl_pct"] = h["pnl_pct"]
+            is_stop = "止损" in (s.get("reasoning") or "")
+            is_profit = "止盈" in (s.get("reasoning") or "")
+            base["kind"] = "止损" if is_stop else ("止盈" if is_profit else "AI卖出")
+            sell.append(base)
+        elif action == "买入":
+            if s.get("passed_risk"):
+                base["final_quantity"] = s.get("final_quantity")
+                base["final_amount"] = s.get("final_amount")
+                base["executable"] = s.get("decision_stage") == "executable"
+                buy.append(base)
+            else:
+                base["reject_reason"] = s.get("reject_reason") or "未通过风控"
+                blocked.append(base)
+
+    # 持仓预警：接近止损线（现价 ≤ 止损线 × 1.03）
+    watch = []
+    try:
+        from backend.engine.risk import RiskEngine
+        risk = RiskEngine()
+        for code, h in held.items():
+            if h["cost"] <= 0 or h["price"] <= 0:
+                continue
+            if code in latest and latest[code].get("action") == "卖出":
+                continue   # 已在卖出清单，不重复预警
+            stop_line = risk._get_stop_line(code, h["cost"])
+            if h["price"] <= stop_line * 1.03:
+                watch.append({
+                    "code": code, "name": h["name"], "price": h["price"],
+                    "cost": h["cost"], "stop_line": stop_line,
+                    "pnl_pct": h["pnl_pct"], "qty": h["qty"],
+                    "gap_pct": round((h["price"] - stop_line) / stop_line * 100, 2),
+                })
+    except Exception as e:
+        logger.warning(f"today-actions 止损预警失败: {e}")
+
+    # 排序：卖出(止损优先) / 买入(置信度高优先) / 预警(最接近止损优先)
+    sell.sort(key=lambda x: (x["kind"] != "止损", -(x.get("confidence") or 0)))
+    buy.sort(key=lambda x: -(x.get("confidence") or 0))
+    watch.sort(key=lambda x: x["gap_pct"])
+
+    return {
+        "mode": mode,
+        "analyzed_at": analyzed_at,
+        "summary": {
+            "buy": len(buy), "sell": len(sell),
+            "blocked": len(blocked), "watch": len(watch),
+            "held_count": len(held),
+        },
+        "buy": buy, "sell": sell, "blocked": blocked, "watch": watch,
+    }
+
+
 # ── Orders ────────────────────────────────────────────────────────────────────
 
 @router.get("/orders")
