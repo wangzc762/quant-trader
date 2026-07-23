@@ -43,6 +43,10 @@
         <div class="ws-dot" :class="wsConnected ? 'live' : 'dead'"></div>
         <span class="ws-text">{{ wsConnected ? 'LIVE' : 'OFF' }}</span>
         <span class="ws-time">{{ currentTime }}</span>
+        <button class="theme-btn" @click="toggleNotify"
+                :title="notifyEnabled ? '分析完成桌面通知：开' : '分析完成桌面通知：关'">
+          {{ notifyEnabled ? '🔔' : '🔕' }}
+        </button>
         <button class="theme-btn" @click="theme.toggle()" :title="theme.isDark ? '切换亮色' : '切换暗色'">
           {{ theme.isDark ? '☀' : '☾' }}
         </button>
@@ -84,11 +88,12 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { createWS } from './api'
+import { createWS, api } from './api'
 import { usePortfolioStore } from './stores/portfolio'
 import { useThemeStore } from './stores/theme'
 import { useModeStore } from './stores/mode'
 import { useProgressStore } from './stores/progress'
+import { useToastStore } from './stores/toast'
 import { computed } from 'vue'
 import HelpBubble from './components/HelpBubble.vue'
 import ToastHost from './components/ToastHost.vue'
@@ -99,6 +104,55 @@ const store         = usePortfolioStore()
 const theme         = useThemeStore()
 const modeStore     = useModeStore()
 const progressStore = useProgressStore()
+const toast         = useToastStore()
+
+// 分析完成桌面通知
+const notifyEnabled = ref(localStorage.getItem('notifyEnabled') === '1')
+async function toggleNotify() {
+  if (notifyEnabled.value) {
+    notifyEnabled.value = false
+    localStorage.setItem('notifyEnabled', '0')
+    toast.info('已关闭分析完成桌面通知')
+    return
+  }
+  if (!('Notification' in window)) {
+    toast.error('当前浏览器不支持桌面通知')
+    return
+  }
+  let perm = Notification.permission
+  if (perm === 'default') perm = await Notification.requestPermission()
+  if (perm === 'granted') {
+    notifyEnabled.value = true
+    localStorage.setItem('notifyEnabled', '1')
+    toast.success('已开启：分析完成后桌面通知你')
+  } else {
+    toast.error('通知权限被拒绝，请在浏览器地址栏站点设置里允许')
+  }
+}
+
+let _notifiedTask = null
+async function notifyDone(data) {
+  if (!notifyEnabled.value || Notification.permission !== 'granted') return
+  if (!data || data.status !== 'done') return
+  if (data.task_id && data.task_id === _notifiedTask) return   // 防重复
+  _notifiedTask = data.task_id
+  const modeLabel = data.mode === 'real' ? '实盘' : '模拟'
+  const stageLabel = data.stage === 'screening' ? '选股' : '分析'
+  let body = data.message || `${data.total || 0} 只标的已完成`
+  try {
+    const t = (await api.getTodayActions(data.mode)).data
+    if (t?.summary) {
+      const s = t.summary
+      body = `建议买入 ${s.buy} · 卖出 ${s.sell} · 预警 ${s.watch} · 拦截 ${s.blocked}`
+    }
+  } catch {}
+  try {
+    const n = new Notification(`AI ${stageLabel}完成 · ${modeLabel}`, {
+      body, icon: '/favicon.ico', tag: 'quant-analysis',
+    })
+    n.onclick = () => { window.focus(); n.close() }
+  } catch {}
+}
 
 const navItems = [
   { path: '/',          icon: '◎', label: '总览' },
@@ -161,7 +215,10 @@ onMounted(async () => {
       store.fetch()
       if (msg.type === 'price_update') store.triggerPriceUpdate()
     }
-    if (msg.type === 'progress') progressStore.update(msg.data)
+    if (msg.type === 'progress') {
+      progressStore.update(msg.data)
+      if (msg.data?.status === 'done') notifyDone(msg.data)
+    }
   })
   ws.onopen  = () => { wsConnected.value = true }
   ws.onclose = () => { wsConnected.value = false }

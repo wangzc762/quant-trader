@@ -406,6 +406,35 @@ def _norm_code(code) -> str:
     return str(code or "").split(".")[0].zfill(6)
 
 
+_name_cache: dict[str, str] = {}   # code -> name，避免重复查行情
+
+
+def _resolve_stock_name(code: str, candidate: dict | None, ctx: dict | None) -> str:
+    """按优先级解析股票名称：候选 → 持仓 → 监控列表 → 行情源（缓存）。"""
+    if candidate and candidate.get("name"):
+        return candidate["name"]
+    if ctx and ctx.get("stock_name"):
+        return ctx["stock_name"]
+    try:
+        from backend.config import get_watchlist
+        for w in get_watchlist():
+            if _norm_code(w.get("code")) == code and w.get("name"):
+                return w["name"]
+    except Exception:
+        pass
+    if code in _name_cache:
+        return _name_cache[code]
+    try:
+        from backend.feed import get_batch_quotes
+        q = get_batch_quotes([code]) or {}
+        name = (q.get(code) or {}).get("name") or ""
+        if name:
+            _name_cache[code] = name
+        return name
+    except Exception:
+        return ""
+
+
 def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
                             portfolio_ctx: dict[str, dict] | None = None):
     """Attach screening context, portfolio context, and a final executable suggestion.
@@ -446,6 +475,10 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
             "holding_weight_pct": ctx.get("weight_pct"),
             "holding_name": ctx.get("stock_name"),
         })
+
+    # 统一补全股票名称（候选/持仓无名时，查监控列表 → 行情源）
+    if not sig.get("candidate_name"):
+        sig["candidate_name"] = _resolve_stock_name(code, candidate, ctx)
 
     # ── 风控拦截 ────────────────────────────────────────────────
     if not passed:

@@ -33,7 +33,25 @@ async def nav(days: int = 90):
 
 @router.get("/signals")
 async def signals(limit: int = 100, stock_code: Optional[str] = None, mode: Optional[str] = None):
-    return storage.list_signals(limit, stock_code, mode)
+    sigs = storage.list_signals(limit, stock_code, mode)
+    _fill_signal_names(sigs)
+    return sigs
+
+
+def _fill_signal_names(sigs: list[dict]):
+    """给缺名的历史信号快速补名（仅监控列表+分析缓存，不发网络请求）。"""
+    try:
+        from backend.scheduler import _norm_code, _name_cache
+        from backend.config import get_watchlist
+        wl = {_norm_code(w.get("code")): w.get("name")
+              for w in get_watchlist() if w.get("name")}
+    except Exception:
+        return
+    for s in sigs:
+        if not s.get("candidate_name"):
+            code = _norm_code(s.get("stock_code"))
+            s["candidate_name"] = (wl.get(code) or _name_cache.get(code)
+                                   or s.get("holding_name") or "")
 
 
 @router.get("/today-actions")
