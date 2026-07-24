@@ -24,7 +24,7 @@
     <TodayActions />
 
     <!-- 统计卡 -->
-    <div class="grid-4" style="margin-bottom:16px">
+    <div class="grid-4" :style="{ marginBottom:'16px', gridTemplateColumns: isSim ? '' : 'repeat(5,1fr)' }">
       <template v-if="isSim && sim">
         <StatCard label="总资产"   :value="fmt(sim.total_assets)"      tip="账户总资产 = 持仓市值 + 可用资金" />
         <StatCard label="可用资金" :value="fmt(sim.cash)"               tip="可立即用于买入的现金余额"
@@ -37,12 +37,14 @@
       <template v-else-if="!isSim && real">
         <StatCard label="总资产"   :value="fmt(real.total_assets)"  tip="手动维护的账户总资产"
           :sub="`持仓 + 可用`" />
+        <StatCard label="今日盈亏" :value="fmtPnl(real.day_pnl)"    tip="今日盈亏 = 持仓按最新价 vs 昨日收盘价的浮动（每 5 分钟随价格同步更新）"
+          :valueClass="pnlCls(real.day_pnl)" :sub="fmtPct((real.day_pnl_pct||0)/100)" :subClass="pnlCls(real.day_pnl)" />
+        <StatCard label="累计盈亏" :value="fmtPnl(real.profit)"    tip="持仓市值 - 持仓成本"
+          :valueClass="pnlCls(real.profit)" :sub="fmtPct(real.profit_pct)" :subClass="pnlCls(real.profit_pct)" />
         <StatCard label="当前市值" :value="fmt(real.total_value)"   tip="按最新价计算的持仓总市值"
           :sub="`更新: ${real.updated_at?.slice(0,16)||'-'}`" />
         <StatCard label="可用资金" :value="fmt(real.available_cash)" tip="未投入的可用现金余额"
           :sub="`仓位 ${realPosRatio}%`" clickable @click="showCashModal=true" />
-        <StatCard label="累计盈亏" :value="fmtPnl(real.profit)"    tip="持仓市值 - 持仓成本"
-          :valueClass="pnlCls(real.profit)" :sub="fmtPct(real.profit_pct)" :subClass="pnlCls(real.profit_pct)" />
       </template>
       <template v-else>
         <div v-for="i in 4" :key="i" class="card" style="padding:20px;height:90px"></div>
@@ -219,7 +221,7 @@ async function submitCash() {
 }
 
 const fmt    = v => v!=null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
-const fmtPnl = v => v!=null ? `${+v>=0?'+':''}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
+const fmtPnl = v => v!=null ? `${+v>=0?'+':'-'}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
 const fmtPct = v => v!=null ? `${(+v*100).toFixed(2)}%` : '-'
 const pnlCls  = v => +v>0?'profit':+v<0?'loss':'neutral'
 const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFixed(1):'0.0'

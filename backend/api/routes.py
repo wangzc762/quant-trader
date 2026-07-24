@@ -734,7 +734,9 @@ async def mysql_real_portfolio():
     profit       = round(market_val - holding_cost, 2)
     profit_pct   = round(profit / holding_cost, 4) if holding_cost else 0
 
-    # 为每只持仓附加今日盈亏
+    # 为每只持仓附加今日盈亏，同时汇总账户今日盈亏
+    total_day_pnl = 0.0
+    prev_total_value = 0.0   # 昨收总市值（仅计有昨收价的持仓，用于算百分比）
     for h in holdings:
         code = str(h.get("stock_code", "")).zfill(6)
         cur_price = h.get("current_price")
@@ -743,9 +745,14 @@ async def mysql_real_portfolio():
         if cur_price and prev_price and prev_price > 0:
             h["day_pnl"] = round((cur_price - prev_price) * count, 2)
             h["day_pnl_pct"] = round((cur_price - prev_price) / prev_price * 100, 2)
+            total_day_pnl += (cur_price - prev_price) * count
+            prev_total_value += prev_price * count
         else:
             h["day_pnl"] = None
             h["day_pnl_pct"] = None
+
+    day_pnl = round(total_day_pnl, 2)
+    day_pnl_pct = round(total_day_pnl / prev_total_value * 100, 2) if prev_total_value else 0
 
     return {
         "total_investment": float(summary.get("total_investment", 0) or 0),
@@ -754,6 +761,8 @@ async def mysql_real_portfolio():
         "total_assets":     round(cash + market_val, 2),
         "profit":           profit,
         "profit_pct":       profit_pct,
+        "day_pnl":          day_pnl,
+        "day_pnl_pct":      day_pnl_pct,
         "updated_at":       summary.get("update_time", ""),
         "holdings":         holdings,
     }
