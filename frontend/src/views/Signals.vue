@@ -5,15 +5,47 @@
         <div class="page-title">SIGNALS</div>
         <div class="page-subtitle">AI 分析信号 · {{ modeStore.mode === 'real' ? '实盘持仓分析' : '模拟标的分析' }}</div>
       </div>
-      <input class="search-input" v-model="filterCode" placeholder="代码筛选..." @input="load" />
+      <input class="search-input" v-model="filterCode" placeholder="代码/名称筛选..." />
     </div>
 
-    <div class="card">
-      <div class="card-header">
-        信号历史
-        <span class="num" style="color:var(--text-dim)">{{ signals.length }} 条</span>
+    <!-- 筛选栏 -->
+    <div class="filter-bar">
+      <div class="filter-group">
+        <span class="filter-label">操作</span>
+        <button v-for="o in actionOpts" :key="o.v" class="filter-pill"
+                :class="{ on: filterAction === o.v }" @click="filterAction = o.v">{{ o.l }}</button>
       </div>
-      <table class="data-table" v-if="signals.length">
+      <div class="filter-group">
+        <span class="filter-label">风控</span>
+        <button v-for="o in riskOpts" :key="o.v" class="filter-pill"
+                :class="{ on: filterRisk === o.v }" @click="filterRisk = o.v">{{ o.l }}</button>
+      </div>
+      <span class="filter-summary">{{ filteredTotal }} 条 · {{ groups.length }} 批次</span>
+    </div>
+
+    <div v-if="!groups.length" class="card">
+      <div class="empty-state"><div class="empty-icon">◉</div>{{ signals.length ? '无匹配信号，试试调整筛选' : '暂无信号记录' }}</div>
+    </div>
+
+    <!-- 按分析批次分组 -->
+    <div class="card batch-card" v-for="g in groups" :key="g.key">
+      <div class="batch-header" @click="toggleBatch(g.key)">
+        <div class="bh-left">
+          <span class="bh-caret">{{ collapsed[g.key] ? '▸' : '▾' }}</span>
+          <span class="bh-title">{{ g.intraday ? '盘中监控' : (g.batch ? '分析批次' : '历史信号') }}</span>
+          <span class="bh-time num">{{ g.label }}</span>
+        </div>
+        <div class="bh-counts num">
+          <span class="bh-n">{{ g.signals.length }} 只</span>
+          <span v-if="g.buy"  class="bhc buy">买 {{ g.buy }}</span>
+          <span v-if="g.sell" class="bhc sell">卖 {{ g.sell }}</span>
+          <span v-if="g.hold" class="bhc hold">持 {{ g.hold }}</span>
+          <span class="bh-dot">·</span>
+          <span class="bhc pass">通过 {{ g.pass }}</span>
+          <span v-if="g.block" class="bhc block">拦截 {{ g.block }}</span>
+        </div>
+      </div>
+      <table class="data-table" v-show="!collapsed[g.key]">
         <thead><tr>
           <th data-tip="信号产生时间">时间</th>
           <th data-tip="股票代码">代码</th>
@@ -27,7 +59,7 @@
           <th data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
         </tr></thead>
         <tbody>
-          <template v-for="s in signals" :key="s.id">
+          <template v-for="s in g.signals" :key="s.id">
             <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
               <td class="num" style="color:var(--text-dim);font-size:11px">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
@@ -157,28 +189,78 @@
           </template>
         </tbody>
       </table>
-      <div v-else class="empty-state"><div class="empty-icon">◉</div>暂无信号记录</div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 
 const signals    = ref([])
 const filterCode = ref('')
+const filterAction = ref('')   // '' | 买入 | 卖出 | 持有
+const filterRisk   = ref('')   // '' | pass | block
 const modeStore  = useModeStore()
 const expandedId = ref(null)
+const collapsed  = ref({})     // { batchKey: true } 折叠状态
+
+const actionOpts = [
+  { v: '', l: '全部' }, { v: '买入', l: '买入' }, { v: '卖出', l: '卖出' }, { v: '持有', l: '持有' },
+]
+const riskOpts = [
+  { v: '', l: '全部' }, { v: 'pass', l: '通过' }, { v: 'block', l: '拦截' },
+]
 
 onMounted(load)
 watch(() => modeStore.mode, load)
 
 async function load() {
-  signals.value = (await api.getSignals(100, filterCode.value || undefined, modeStore.mode)).data
-  expandedId.value = signals.value[0]?.id ?? null
+  signals.value = (await api.getSignals(200, undefined, modeStore.mode)).data || []
+  expandedId.value = null
 }
+
+// ── 筛选 + 批次分组 ────────────────────────────────────
+const filtered = computed(() => {
+  const kw = filterCode.value.trim().toLowerCase()
+  return signals.value.filter(s => {
+    if (filterAction.value && s.action !== filterAction.value) return false
+    if (filterRisk.value === 'pass'  && !s.passed_risk) return false
+    if (filterRisk.value === 'block' &&  s.passed_risk) return false
+    if (kw) {
+      const hay = `${s.stock_code} ${s.candidate_name || ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+
+const filteredTotal = computed(() => filtered.value.length)
+
+const groups = computed(() => {
+  const map = new Map()   // key -> group
+  for (const s of filtered.value) {
+    const intraday = typeof s.batch === 'string' && s.batch.startsWith('盘中')
+    // 批次键：有 batch 用 batch，否则回退按日期（历史信号）
+    const key = s.batch || ('日 ' + (s.created_at || '').slice(0, 10))
+    let g = map.get(key)
+    if (!g) {
+      g = { key, batch: s.batch, intraday,
+            label: (s.batch ? s.batch.replace('盘中监控 ', '') : (s.created_at || '').slice(0, 10)),
+            signals: [], buy: 0, sell: 0, hold: 0, pass: 0, block: 0 }
+      map.set(key, g)
+    }
+    g.signals.push(s)
+    if (s.action === '买入') g.buy++
+    else if (s.action === '卖出') g.sell++
+    else g.hold++
+    if (s.passed_risk) g.pass++; else g.block++
+  }
+  return [...map.values()]
+})
+
+function toggleBatch(key) { collapsed.value[key] = !collapsed.value[key] }
 
 const actionTag = a => ({ '买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold' }[a]||'tag-hold')
 const confColor = v => v>=.8?'var(--green)':v>=.65?'var(--amber)':'var(--red)'
@@ -210,7 +292,34 @@ const actionAdvice = a => {
 </script>
 
 <style scoped>
-.search-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 14px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;width:160px;transition:border-color .2s; }
+.search-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 14px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;width:180px;transition:border-color .2s; }
+
+/* 筛选栏 */
+.filter-bar { display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-bottom:16px;padding:12px 18px;background:var(--bg2);border:1px solid var(--border);border-radius:8px; }
+.filter-group { display:flex;align-items:center;gap:8px; }
+.filter-label { font-size:11px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px; }
+.filter-pill { padding:4px 14px;border-radius:14px;border:1px solid var(--border);background:transparent;color:var(--text-dim);font-size:12px;cursor:pointer;transition:all .15s;font-family:var(--font-ui); }
+.filter-pill:hover { border-color:var(--amber);color:var(--text); }
+.filter-pill.on { background:var(--amber);border-color:var(--amber);color:#000;font-weight:600; }
+.filter-summary { margin-left:auto;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
+
+/* 批次头 */
+.batch-card { margin-bottom:14px; }
+.batch-header { display:flex;align-items:center;justify-content:space-between;padding:12px 18px;cursor:pointer;border-bottom:1px solid var(--border);transition:background .15s;gap:12px;flex-wrap:wrap; }
+.batch-header:hover { background:rgba(240,165,0,0.04); }
+.bh-left { display:flex;align-items:center;gap:10px;min-width:0; }
+.bh-caret { color:var(--amber);font-size:11px;width:12px;flex-shrink:0; }
+.bh-title { font-size:13px;color:var(--text);font-weight:600;letter-spacing:.5px; }
+.bh-time { font-size:12px;color:var(--text-dim); }
+.bh-counts { display:flex;align-items:center;gap:10px;font-size:12px;flex-wrap:wrap; }
+.bh-n { color:var(--text-dim); }
+.bh-dot { color:var(--text-dim);opacity:.4; }
+.bhc { padding:1px 8px;border-radius:4px; }
+.bhc.buy  { color:var(--red);background:rgba(255,61,110,0.1); }
+.bhc.sell { color:var(--green);background:rgba(0,229,160,0.1); }
+.bhc.hold { color:var(--text-dim);background:rgba(200,212,232,0.06); }
+.bhc.pass { color:var(--green); }
+.bhc.block{ color:var(--amber); }
 .search-input:focus { border-color:var(--amber); }
 .search-input::placeholder { color:var(--text-dim); }
 .conf-wrap { display:flex;align-items:center;gap:8px; }

@@ -53,6 +53,7 @@ def init_db():
             decision_status TEXT,
             decision_reason TEXT,
             umpire      TEXT,
+            batch       TEXT,
             mode        TEXT DEFAULT 'sim',
             created_at  TEXT NOT NULL
         );
@@ -133,8 +134,8 @@ def save_signal(s: dict) -> int:
                                 candidate_reason,candidate_detail,candidate_amount,
                                 candidate_quantity,candidate_weight_pct,available_cash,
                                 final_amount,final_quantity,decision_stage,decision_status,
-                                decision_reason,umpire,mode,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                decision_reason,umpire,batch,mode,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -144,7 +145,7 @@ def save_signal(s: dict) -> int:
               s.get("candidate_quantity"), s.get("candidate_weight_pct"),
               s.get("available_cash"), s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
-              _json_or_none(s.get("umpire")), s.get("mode", "sim"), _now()))
+              _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"), _now()))
         return cur.lastrowid
 
 
@@ -278,6 +279,7 @@ def _ensure_signal_columns(conn):
         "decision_status": "TEXT",
         "decision_reason": "TEXT",
         "umpire": "TEXT",
+        "batch": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

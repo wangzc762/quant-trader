@@ -2,7 +2,7 @@
 import logging
 import threading
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -186,6 +186,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
     risk  = RiskEngine()
     paper = PaperEngine()
     collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
+    # 本次分析批次标识：同一次 run_pre_market 的所有信号共享，前端据此分组
+    batch_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # ── 止损止盈检查 ──────────────────────────────────────────────
     if mode == "sim":
@@ -193,6 +195,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
         for sig in stop_signals:
             sig_dict = sig.model_dump()
             sig_dict["mode"] = mode
+            sig_dict["batch"] = batch_id
             _enrich_signal_decision(sig_dict, None, mode, {})
             sig_id = storage.save_signal(sig_dict)
             qty = _get_available_qty(sig.stock_code)
@@ -205,6 +208,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
         for sig in stop_signals:
             sig_dict = sig.model_dump()
             sig_dict["mode"] = mode
+            sig_dict["batch"] = batch_id
             _enrich_signal_decision(sig_dict, None, mode, portfolio_ctx)
             storage.save_signal(sig_dict)
             broadcast({"type": "signal", "data": sig_dict})
@@ -246,6 +250,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
 
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
+            sig_dict["batch"] = batch_id     # 分析批次，前端据此分组
             if umpire_verdict:
                 sig_dict["umpire"] = umpire_verdict
             _enrich_signal_decision(sig_dict, candidate, mode, portfolio_ctx)
@@ -371,6 +376,7 @@ def _check_intraday_stops():
         _stop_alerted[today].add(sig.stock_code)
         d = sig.model_dump()
         d["mode"] = "real"
+        d["batch"] = "盘中监控 " + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         d["decision_stage"] = "executable"
         d["decision_status"] = "盘中风控触发"
         storage.save_signal(d)
