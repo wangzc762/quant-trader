@@ -128,8 +128,19 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
 
     symbol = str(code).split(".")[0].zfill(6)
 
+    # ETF 用行业/主题关键词拉行业层面新闻（个股仍按代码）
+    query = symbol
+    try:
+        from backend.engine.sector_news import resolve_sector_query
+        kw = resolve_sector_query(symbol, instrument_type)
+        if kw:
+            query = kw
+    except Exception:
+        pass
+    cache_key = query
+
     # 命中缓存
-    cached = _news_cache.get(symbol)
+    cached = _news_cache.get(cache_key)
     if cached:
         headlines, ts = cached
         if time.time() - ts < _NEWS_CACHE_TTL:
@@ -141,11 +152,11 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
 
     try:
         from backend.engine.akshare_client import stock_news_em
-        df = stock_news_em(symbol=symbol)
+        df = stock_news_em(symbol=query)
         _news_consecutive_fails = 0  # 成功，重置
 
         if df is None or df.empty:
-            _news_cache[symbol] = ([], time.time())
+            _news_cache[cache_key] = ([], time.time())
             return []
 
         results = []
@@ -156,7 +167,7 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
                 "time": str(row.get("发布时间", "")),
                 "source": row.get("文章来源", ""),
             })
-        _news_cache[symbol] = (results, time.time())
+        _news_cache[cache_key] = (results, time.time())
         return results
     except Exception as e:
         _news_consecutive_fails += 1
@@ -166,7 +177,7 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         else:
             logger.info("新闻拉取失败 %s（%d/%d）: %s",
                         symbol, _news_consecutive_fails, _NEWS_CIRCUIT_THRESHOLD, e)
-        _news_cache[symbol] = ([], time.time())
+        _news_cache[cache_key] = ([], time.time())
         return []
 
 
