@@ -126,8 +126,13 @@ def _build_today_actions(mode: str) -> dict:
             "code": code, "name": name,
             "action": action,
             "confidence": s.get("confidence"),
+            "risk_score": s.get("risk_score"),
             "target_price": s.get("target_price"),
             "reason": s.get("decision_reason") or s.get("reasoning") or "",
+            "decision_reason": s.get("decision_reason") or "",
+            "decision_status": s.get("decision_status") or "",
+            "reasoning": s.get("reasoning") or "",          # AI 分析原文（完整）
+            "candidate_reason": s.get("candidate_reason") or "",  # 选股入选依据
             "created_at": s.get("created_at"),
             "held": code in held,
             "umpire": s.get("umpire"),
@@ -165,11 +170,18 @@ def _build_today_actions(mode: str) -> dict:
                 continue   # 已在卖出清单，不重复预警
             stop_line = risk._get_stop_line(code, h["cost"])
             if h["price"] <= stop_line * 1.03:
+                gap = round((h["price"] - stop_line) / stop_line * 100, 2)
                 watch.append({
                     "code": code, "name": h["name"], "price": h["price"],
                     "cost": h["cost"], "stop_line": stop_line,
                     "pnl_pct": h["pnl_pct"], "qty": h["qty"],
-                    "gap_pct": round((h["price"] - stop_line) / stop_line * 100, 2),
+                    "gap_pct": gap,
+                    "reason": (
+                        f"该持仓现价 ¥{h['price']} 已逼近止损线 ¥{stop_line}"
+                        f"（仅剩 {gap}% 空间），成本 ¥{h['cost']}，当前浮动盈亏 {h['pnl_pct']}%。"
+                        f"若继续下跌触及止损线，系统将在下次盘中监控时提示卖出。"
+                        f"建议提前关注：是否手动止损离场，或确认基本面无恶化后继续持有。"
+                    ),
                 })
     except Exception as e:
         logger.warning(f"today-actions 止损预警失败: {e}")

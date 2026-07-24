@@ -22,7 +22,7 @@
         <!-- 建议卖出（持仓） -->
         <div v-if="data.sell?.length" class="act-col">
           <div class="act-col-head sell">建议卖出 <b>{{ data.sell.length }}</b></div>
-          <div v-for="a in data.sell" :key="'s'+a.code" class="act-item">
+          <div v-for="a in data.sell" :key="'s'+a.code" class="act-item" @click="openDetail(a, 'sell')">
             <div class="act-line1">
               <span class="act-code">{{ a.code }}</span>
               <span class="act-name">{{ a.name || '' }}</span>
@@ -33,18 +33,18 @@
               <span v-if="a.pnl_pct != null" :class="a.pnl_pct >= 0 ? 'c-up' : 'c-down'">· 盈亏 {{ a.pnl_pct }}%</span>
             </div>
             <div class="act-reason">{{ a.reason }}</div>
+            <div class="act-more">点击查看原因 →</div>
           </div>
         </div>
 
         <!-- 建议买入 -->
         <div v-if="data.buy?.length" class="act-col">
           <div class="act-col-head buy">建议买入 <b>{{ data.buy.length }}</b></div>
-          <div v-for="a in data.buy" :key="'b'+a.code" class="act-item">
+          <div v-for="a in data.buy" :key="'b'+a.code" class="act-item" @click="openDetail(a, 'buy')">
             <div class="act-line1">
               <span class="act-code">{{ a.code }}</span>
               <span class="act-name">{{ a.name || '' }}</span>
-              <span v-if="a.umpire" class="act-umpire" :class="a.umpire.verdict === 'pass' ? 'pass' : 'veto'"
-                    :data-tip="`ML裁判 ${a.umpire.reason}`">⚖{{ Math.round((a.umpire.probability||0)*100) }}%</span>
+              <span v-if="a.umpire" class="act-umpire" :class="a.umpire.verdict === 'pass' ? 'pass' : 'veto'">⚖{{ Math.round((a.umpire.probability||0)*100) }}%</span>
             </div>
             <div class="act-line2">
               <span v-if="a.confidence != null">置信 {{ Math.round(a.confidence*100) }}%</span>
@@ -52,13 +52,14 @@
               <span v-if="a.final_amount">· {{ money(a.final_amount) }}</span>
             </div>
             <div class="act-reason">{{ a.reason }}</div>
+            <div class="act-more">点击查看原因 →</div>
           </div>
         </div>
 
         <!-- 持仓预警 -->
         <div v-if="data.watch?.length" class="act-col">
           <div class="act-col-head watch">持仓预警 <b>{{ data.watch.length }}</b></div>
-          <div v-for="a in data.watch" :key="'w'+a.code" class="act-item">
+          <div v-for="a in data.watch" :key="'w'+a.code" class="act-item" @click="openDetail(a, 'watch')">
             <div class="act-line1">
               <span class="act-code">{{ a.code }}</span>
               <span class="act-name">{{ a.name || '' }}</span>
@@ -68,23 +69,86 @@
               现价 ¥{{ a.price }} · 止损线 ¥{{ a.stop_line }}
               <span class="c-down">· 距 {{ a.gap_pct }}%</span>
             </div>
+            <div class="act-more">点击查看原因 →</div>
           </div>
         </div>
 
         <!-- 已拦截 -->
         <div v-if="data.blocked?.length" class="act-col">
           <div class="act-col-head blocked">AI想买·被拦 <b>{{ data.blocked.length }}</b></div>
-          <div v-for="a in data.blocked" :key="'k'+a.code" class="act-item">
+          <div v-for="a in data.blocked" :key="'k'+a.code" class="act-item" @click="openDetail(a, 'blocked')">
             <div class="act-line1">
               <span class="act-code">{{ a.code }}</span>
               <span class="act-name">{{ a.name || '' }}</span>
             </div>
             <div class="act-reason block-reason">{{ a.reject_reason }}</div>
+            <div class="act-more">点击查看原因 →</div>
           </div>
         </div>
       </div>
     </div>
   </div>
+
+  <!-- 详情弹窗：说明为什么这么建议 -->
+  <teleport to="body">
+    <transition name="ta-modal">
+      <div v-if="selected" class="ta-mask" @click.self="selected = null">
+        <div class="ta-modal">
+          <div class="ta-modal-head" :class="selected.cat">
+            <div class="tmh-left">
+              <span class="tmh-code">{{ selected.item.code }}</span>
+              <span class="tmh-name">{{ selected.item.name }}</span>
+              <span class="tmh-tag" :class="selected.cat">{{ catLabel(selected.cat, selected.item) }}</span>
+            </div>
+            <button class="ta-close" @click="selected = null">✕</button>
+          </div>
+
+          <div class="ta-modal-body">
+            <!-- 关键指标 -->
+            <div class="tm-metrics">
+              <div v-for="m in metrics(selected)" :key="m.k" class="tm-metric">
+                <label>{{ m.k }}</label>
+                <strong :class="m.cls">{{ m.v }}</strong>
+              </div>
+            </div>
+
+            <!-- 一句话建议 -->
+            <div class="tm-section">
+              <div class="tm-label">{{ whyLabel(selected.cat) }}</div>
+              <p class="tm-why">{{ selected.item.reason || selected.item.reject_reason || '无补充说明' }}</p>
+            </div>
+
+            <!-- ML 裁判 -->
+            <div class="tm-section" v-if="selected.item.umpire">
+              <div class="tm-label">⚖ ML 交易裁判</div>
+              <p class="tm-umpire" :class="selected.item.umpire.verdict === 'pass' ? 'pass' : 'veto'">
+                {{ selected.item.umpire.verdict === 'pass' ? '放行' : '否决' }} ·
+                预测盈利概率 {{ Math.round((selected.item.umpire.probability||0)*100) }}%
+                <span class="tm-umpire-reason">{{ selected.item.umpire.reason }}</span>
+              </p>
+            </div>
+
+            <!-- 选股依据 -->
+            <div class="tm-section" v-if="selected.item.candidate_reason">
+              <div class="tm-label">◈ 选股入选依据</div>
+              <p class="tm-text">{{ selected.item.candidate_reason }}</p>
+            </div>
+
+            <!-- AI 分析原文 -->
+            <div class="tm-section" v-if="selected.item.reasoning && selected.item.reasoning !== selected.item.reason">
+              <div class="tm-label">📄 AI 分析原文</div>
+              <p class="tm-text">{{ selected.item.reasoning }}</p>
+            </div>
+
+            <div class="tm-foot">
+              分析于 {{ selected.item.created_at }} ·
+              <router-link to="/signals" @click="selected = null">前往信号页看完整分析 →</router-link>
+            </div>
+          </div>
+        </div>
+      </div>
+    </transition>
+  </teleport>
 </template>
 
 <script setup>
@@ -111,6 +175,41 @@ async function load() {
 }
 
 const money = v => Number(v || 0) > 0 ? `¥${Number(v).toLocaleString('zh-CN', {maximumFractionDigits:0})}` : ''
+
+// ── 详情弹窗 ──────────────────────────────────────────
+const selected = ref(null)   // { item, cat }
+function openDetail(item, cat) { selected.value = { item, cat } }
+
+const catLabel = (cat, item) => ({
+  sell: item.kind || '建议卖出', buy: '建议买入',
+  watch: '持仓预警', blocked: 'AI想买·被拦',
+}[cat] || '')
+
+const whyLabel = cat => ({
+  sell: '为什么建议卖出', buy: '为什么建议买入',
+  watch: '为什么需要关注', blocked: '为什么 AI 想买却被拦下',
+}[cat] || '决策说明')
+
+function metrics(sel) {
+  const a = sel.item, out = []
+  if (a.confidence != null) out.push({ k: '置信度', v: Math.round(a.confidence*100) + '%' })
+  if (a.risk_score != null) out.push({ k: '风险分', v: Math.round(a.risk_score*100) + '/100' })
+  if (sel.cat === 'buy') {
+    if (a.target_price) out.push({ k: '目标价', v: '¥' + a.target_price })
+    if (a.final_quantity) out.push({ k: '建议数量', v: a.final_quantity + ' 股' })
+    if (a.final_amount) out.push({ k: '预计金额', v: money(a.final_amount) })
+  } else if (sel.cat === 'sell') {
+    if (a.held_qty) out.push({ k: '持有', v: a.held_qty + ' 股' })
+    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: a.pnl_pct + '%', cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
+    if (a.target_price) out.push({ k: '参考价', v: '¥' + a.target_price })
+  } else if (sel.cat === 'watch') {
+    out.push({ k: '现价', v: '¥' + a.price })
+    out.push({ k: '止损线', v: '¥' + a.stop_line })
+    out.push({ k: '距止损', v: a.gap_pct + '%', cls: 'c-down' })
+    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: a.pnl_pct + '%', cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
+  }
+  return out
+}
 
 onMounted(load)
 watch(() => modeStore.mode, load)
@@ -139,8 +238,10 @@ defineExpose({ load })
 .act-col-head.watch   { color:var(--amber);border-bottom-color:rgba(240,165,0,0.3); }
 .act-col-head.blocked { color:var(--text-dim); }
 
-.act-item { padding:8px 10px;margin-bottom:8px;border-radius:7px;background:rgba(255,255,255,0.02);border:1px solid var(--border);transition:border-color .15s; }
-.act-item:hover { border-color:rgba(240,165,0,0.35); }
+.act-item { padding:8px 10px;margin-bottom:8px;border-radius:7px;background:rgba(255,255,255,0.02);border:1px solid var(--border);transition:border-color .15s,background .15s;cursor:pointer;position:relative; }
+.act-item:hover { border-color:rgba(240,165,0,0.5);background:rgba(240,165,0,0.04); }
+.act-more { font-size:10px;color:var(--amber);opacity:0;transition:opacity .15s;margin-top:4px;font-family:var(--font-num); }
+.act-item:hover .act-more { opacity:.85; }
 .act-line1 { display:flex;align-items:center;gap:7px;margin-bottom:4px;flex-wrap:wrap; }
 .act-code { font-family:var(--font-num);color:var(--amber);font-weight:600;font-size:13px; }
 .act-name { font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:96px; }
@@ -155,4 +256,45 @@ defineExpose({ load })
 .block-reason { color:var(--red);opacity:.85; }
 .c-up { color:var(--red); }
 .c-down { color:var(--green); }
+
+/* 详情弹窗 */
+.ta-mask { position:fixed;inset:0;z-index:900;background:rgba(0,0,0,0.55);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:24px; }
+.ta-modal { width:min(560px, 94vw);max-height:86vh;display:flex;flex-direction:column;background:var(--bg2);border:1px solid var(--border);border-radius:12px;box-shadow:0 16px 50px rgba(0,0,0,0.5);overflow:hidden; }
+.ta-modal-head { display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border); }
+.ta-modal-head.sell  { border-top:3px solid var(--green); }
+.ta-modal-head.buy   { border-top:3px solid var(--red); }
+.ta-modal-head.watch { border-top:3px solid var(--amber); }
+.ta-modal-head.blocked { border-top:3px solid var(--text-dim); }
+.tmh-left { display:flex;align-items:center;gap:10px;flex-wrap:wrap; }
+.tmh-code { font-family:var(--font-num);color:var(--amber);font-weight:700;font-size:17px; }
+.tmh-name { font-size:15px;color:var(--text);font-weight:600; }
+.tmh-tag { font-size:11px;padding:2px 10px;border-radius:5px;font-family:var(--font-num); }
+.tmh-tag.sell  { color:var(--green);border:1px solid rgba(0,229,160,0.4);background:rgba(0,229,160,0.08); }
+.tmh-tag.buy   { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.08); }
+.tmh-tag.watch { color:var(--amber);border:1px solid rgba(240,165,0,0.4);background:rgba(240,165,0,0.08); }
+.tmh-tag.blocked { color:var(--text-dim);border:1px solid var(--border); }
+.ta-close { background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:15px;width:28px;height:28px;border-radius:6px;transition:all .15s; }
+.ta-close:hover { color:var(--text);background:rgba(255,255,255,0.06); }
+
+.ta-modal-body { padding:18px 20px;overflow-y:auto; }
+.tm-metrics { display:grid;grid-template-columns:repeat(auto-fit, minmax(88px,1fr));gap:10px;margin-bottom:18px; }
+.tm-metric { border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:rgba(255,255,255,0.02);text-align:center; }
+.tm-metric label { display:block;font-size:10px;color:var(--text-dim);margin-bottom:5px;letter-spacing:.5px; }
+.tm-metric strong { font-size:15px;font-family:var(--font-num);color:var(--text); }
+.tm-section { margin-bottom:16px; }
+.tm-label { font-size:11px;font-family:var(--font-num);letter-spacing:1px;color:var(--amber);text-transform:uppercase;margin-bottom:7px; }
+.tm-why { margin:0;font-size:13.5px;line-height:1.8;color:var(--text);padding:12px 14px;background:rgba(240,165,0,0.06);border-left:3px solid var(--amber);border-radius:0 7px 7px 0; }
+.tm-text { margin:0;font-size:13px;line-height:1.8;color:var(--text-dim);white-space:pre-wrap; }
+.tm-umpire { margin:0;font-size:13px;font-family:var(--font-num);padding:10px 12px;border-radius:7px; }
+.tm-umpire.pass { color:var(--green);background:rgba(0,229,160,0.06);border:1px solid rgba(0,229,160,0.25); }
+.tm-umpire.veto { color:var(--red);background:rgba(255,61,110,0.06);border:1px solid rgba(255,61,110,0.25); }
+.tm-umpire-reason { display:block;margin-top:4px;color:var(--text-dim);font-size:12px; }
+.tm-foot { margin-top:6px;padding-top:12px;border-top:1px dashed var(--border);font-size:11px;color:var(--text-dim);font-family:var(--font-num); }
+.tm-foot a { color:var(--amber);text-decoration:none; }
+.tm-foot a:hover { text-decoration:underline; }
+
+.ta-modal-enter-active, .ta-modal-leave-active { transition:opacity .2s ease; }
+.ta-modal-enter-active .ta-modal, .ta-modal-leave-active .ta-modal { transition:transform .2s ease; }
+.ta-modal-enter-from, .ta-modal-leave-to { opacity:0; }
+.ta-modal-enter-from .ta-modal, .ta-modal-leave-to .ta-modal { transform:scale(.96) translateY(10px); }
 </style>
