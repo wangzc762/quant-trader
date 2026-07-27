@@ -57,6 +57,9 @@ async def lifespan(app: FastAPI):
     _load_api_keys_from_mongo()
     from backend.engine.analysis_logger import mark_stale_runs
     mark_stale_runs()   # 上个进程遗留的 running 日志运行标记为已中断
+    # BaoStock 登录慢（30~150s），后台预热+保活，避免拖慢首次选股/分析
+    from backend.engine.baostock_session import start_keepalive
+    start_keepalive()
     logger.info("启动调度器...")
     scheduler.start()
     yield

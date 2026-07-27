@@ -199,22 +199,18 @@ def _get_prices_with_fallback(codes: list[str]) -> dict:
     result = {}
     today = date.today().isoformat()
     try:
-        import baostock as bs
-        bs.login()
+        # 复用全局会话（login 要 30+ 秒，不能反复登录/登出）
+        from backend.engine.baostock_session import query_k_data
         for code in codes:
             prefix = "sh" if code.startswith(("5","6","9")) else "sz"
-            rs = bs.query_history_k_data_plus(
-                f"{prefix}.{code}", "date,close",
-                start_date=today, end_date=today,
-                frequency="d", adjustflag="3",
-            )
-            data = rs.get_data()
-            if data is not None and not data.empty:
+            rows, fields = query_k_data(
+                f"{prefix}.{code}", today, today,
+                fields="date,close", adjustflag="3")
+            if rows:
                 try:
-                    result[code] = float(data.iloc[-1]["close"])
+                    result[code] = float(rows[-1][fields.index("close")])
                 except Exception:
                     pass
-        bs.logout()
     except Exception as e:
         logger.error(f"BaoStock 备用也失败: {e}")
     return result
@@ -227,25 +223,17 @@ def _fetch_etf_history(code: str, start: date, end: date) -> Optional[dict]:
     prefix = "sh" if code.startswith(("5", "6", "9")) else "sz"
     bs_code = f"{prefix}.{code}"
     try:
-        import baostock as bs
-        lg = bs.login()
-        if lg.error_code != "0":
-            logger.warning(f"BaoStock 登录失败: {lg.error_msg}")
+        from backend.engine.baostock_session import query_k_data
+        rows, fields = query_k_data(
+            bs_code, start.isoformat(), end.isoformat(),
+            fields="date,close", adjustflag="3")
+        if not rows:
             return None
-        rs = bs.query_history_k_data_plus(
-            bs_code, "date,close",
-            start_date=start.isoformat(),
-            end_date=end.isoformat(),
-            frequency="d", adjustflag="3",
-        )
-        data = rs.get_data()
-        bs.logout()
-        if data is None or data.empty:
-            return None
+        di, ci = fields.index("date"), fields.index("close")
         result = {}
-        for _, row in data.iterrows():
+        for row in rows:
             try:
-                result[str(row["date"])[:10]] = float(row["close"])
+                result[str(row[di])[:10]] = float(row[ci])
             except Exception:
                 pass
         return result if result else None

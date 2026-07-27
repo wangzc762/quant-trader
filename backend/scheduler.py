@@ -57,16 +57,20 @@ def stop():
 
 # ── 核心流程 ──────────────────────────────────────────────────────────────────
 
-def run_pre_market(mode: str = "sim", manual: bool = False):
-    """盘前主流程入口：全程捕获控制台日志到 MongoDB（日志页展示）。"""
+def run_pre_market(mode: str = "sim", manual: bool = False, fast: bool = False):
+    """盘前主流程入口：全程捕获控制台日志到 MongoDB（日志页展示）。
+
+    fast=True → 快速巡检模式：跳过多智能体辩论，单次 LLM 合成技术/新闻信号。
+    """
     if not manual and not is_trading_day():
         logger.info("今日非交易日，跳过分析")
         return
     from backend.engine.analysis_logger import start_run, end_run
-    run_id = start_run(mode, "manual" if manual else "auto")
+    run_id = start_run(mode, ("manual_fast" if fast else "manual") if manual else "auto",
+                       stage="analysis_fast" if fast else "analysis")
     status = "done"
     try:
-        _run_pre_market_impl(mode, manual)
+        _run_pre_market_impl(mode, manual, fast)
     except Exception:
         status = "error"
         raise
@@ -74,19 +78,20 @@ def run_pre_market(mode: str = "sim", manual: bool = False):
         end_run(run_id, status)
 
 
-def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
+def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = False):
     """
     盘前主流程。
     mode="sim"  → 分析 watchlist 中的标的
     mode="real" → 分析 MySQL holdings 中的实盘标的
     manual=True → 手动触发，忽略 auto_analyze/auto_screen 开关
+    fast=True   → 快速巡检（跳过辩论，约 10~30 秒/只）
     """
     if not manual and not is_trading_day():
         logger.info("今日非交易日，跳过分析")
         return
 
     from backend import storage
-    from backend.engine.analyst import analyze_stock
+    from backend.engine.analyst import analyze_stock, analyze_stock_fast
     from backend.engine.paper import PaperEngine
     from backend.engine.risk import RiskEngine
     from backend.engine.screener import run_screening, get_latest_screening
@@ -181,7 +186,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
         finish_task(f"[{mode}] 无可分析标的")
         return
     update_total((1 if do_screen else 0) + len(all_stocks))
-    logger.info(f"[{mode}] 分析队列：{all_stocks}")
+    logger.info(f"[{mode}] 分析队列（{'快速巡检' if fast else '深度分析'}）：{all_stocks}")
 
     risk  = RiskEngine()
     paper = PaperEngine()
@@ -224,7 +229,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
         try:
             candidate = candidate_map.get(_norm_code(code))
             itype = (candidate or {}).get("instrument_type")
-            signal = analyze_stock(code, instrument_type=itype)
+            analyzer = analyze_stock_fast if fast else analyze_stock
+            signal = analyzer(code, instrument_type=itype)
             # 实盘/模拟分路风控
             if mode == "real":
                 passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)
@@ -287,7 +293,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False):
         with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="analyze") as pool:
             list(pool.map(_analyze_one, all_stocks))
 
-    finish_task(f"[{mode}] 分析完成，共 {len(all_stocks)} 只标的")
+    finish_task(f"[{mode}] {'快速巡检' if fast else '分析'}完成，共 {len(all_stocks)} 只标的")
     broadcast({"type": "refresh", "data": {}})
 
     # ── 冲突回写：今天 AI 说卖的，抑制选股结果中的买入建议 ──────
@@ -391,8 +397,8 @@ def _check_intraday_stops():
 
 # ── 手动触发 ──────────────────────────────────────────────────────────────────
 
-def trigger_now(mode: str = "sim"):
-    t = threading.Thread(target=run_pre_market, args=(mode, True), daemon=True)
+def trigger_now(mode: str = "sim", fast: bool = False):
+    t = threading.Thread(target=run_pre_market, args=(mode, True, fast), daemon=True)
     t.start()
 
 

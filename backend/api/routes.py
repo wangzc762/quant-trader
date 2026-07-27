@@ -213,10 +213,15 @@ async def orders(limit: int = 200, date: Optional[str] = None):
 # ── Control ───────────────────────────────────────────────────────────────────
 
 @router.post("/analyze")
-async def analyze_now(mode: str = "sim"):
-    """手动触发一次分析。mode=sim 分析 watchlist，mode=real 分析实盘持仓。"""
-    trigger_now(mode=mode)
-    return {"message": f"[{mode}] 分析任务已启动"}
+async def analyze_now(mode: str = "sim", fast: bool = False):
+    """手动触发一次分析。mode=sim 分析 watchlist，mode=real 分析实盘持仓。
+
+    fast=true → 快速巡检：跳过多智能体辩论，约 10~30 秒/只（日常看有无异常）；
+    默认深度分析：完整多空辩论+风险讨论，约 4~5 分钟/只（加仓决策前用）。
+    """
+    trigger_now(mode=mode, fast=fast)
+    label = "快速巡检" if fast else "深度分析"
+    return {"message": f"[{mode}] {label}任务已启动"}
 
 
 @router.post("/screen")

@@ -1,4 +1,5 @@
-"""调用 TradingAgents-CN，生成结构化交易信号。"""
+"""生成结构化交易信号：深度分析（TradingAgents-CN 多智能体）+ 快速巡检。"""
+import json
 import logging
 import os
 import sys
@@ -106,6 +107,139 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             risk_score=1.0,
             reasoning=f"分析异常: {e}",
         )
+
+
+def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
+                       instrument_type: Optional[str] = None) -> Signal:
+    """快速分析：跳过多智能体辩论，用已有的技术/新闻/资金流信号做一次 LLM 合成。
+
+    适合日常持仓巡检（判断有无异常），单只约 10~30 秒；
+    真金白银加仓前仍建议用 analyze_stock 跑完整深度分析。
+    """
+    if analysis_date is None:
+        analysis_date = date.today().isoformat()
+    code = str(stock_code).split(".")[0].zfill(6)
+
+    if instrument_type is None:
+        try:
+            from backend.engine.screener import _code_to_type
+            instrument_type = _code_to_type(code)
+        except Exception:
+            instrument_type = "stock"
+
+    # ── 1. 技术面（8 因子投票，含资金流）──────────────────
+    tech = {"score": 0.5, "summary": "", "signals": []}
+    try:
+        from backend.engine.qbot_strategies import evaluate_symbol
+        tech = evaluate_symbol(code, instrument_type)
+    except Exception as e:
+        logger.warning(f"[快速分析] {code} 技术面失败: {e}")
+
+    # ── 2. 新闻面（ETF 自动走行业新闻）────────────────────
+    news = {"score": 0.5, "summary": "", "headlines": []}
+    try:
+        from backend.engine.news_sentiment import score_news_sentiment
+        news = score_news_sentiment(code, instrument_type)
+    except Exception as e:
+        logger.warning(f"[快速分析] {code} 新闻面失败: {e}")
+
+    # ── 3. 行情 ────────────────────────────────────────────
+    price = None
+    name = ""
+    try:
+        from backend.feed import get_batch_quotes
+        q = (get_batch_quotes([code]) or {}).get(code) or {}
+        price = q.get("price")
+        name = q.get("name") or ""
+    except Exception:
+        pass
+
+    votes = [f"{s.get('name')}={s.get('vote')}（{s.get('reason','')}）"
+             for s in (tech.get("signals") or [])]
+    headlines = [str(h.get("title", ""))[:60] for h in (news.get("headlines") or [])[:6]]
+
+    payload = {
+        "代码": code, "名称": name, "类型": instrument_type,
+        "日期": analysis_date, "现价": price,
+        "技术综合评分": tech.get("score"), "技术摘要": tech.get("summary"),
+        "因子投票": votes,
+        "新闻情绪分": news.get("score"), "新闻摘要": news.get("summary"),
+        "近期标题": headlines,
+    }
+    prompt = (
+        "你是A股/ETF量化交易助手。下面是某标的的技术面因子投票与新闻面摘要，"
+        "请据此给出简明的操作建议。只能基于输入JSON判断，不得编造财报、内幕或未来涨跌。\n\n"
+        "判断原则：\n"
+        "1. 技术评分>0.6 且新闻无重大利空 → 可考虑买入；<0.4 或有重大利空 → 考虑卖出；其余持有。\n"
+        "2. 因子分歧大、数据缺失多时，降低置信度并倾向持有。\n"
+        "3. 这是快速巡检，不做深度基本面推演，结论要克制。\n\n"
+        "严格返回一个JSON对象，不要输出解释或代码块：\n"
+        '{"action":"买入|卖出|持有","target_price":数字或null,'
+        '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
+        f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+
+    llm_cfg = get_llm_config()
+    _set_env(llm_cfg)
+    try:
+        from langchain_openai import ChatOpenAI
+        llm = ChatOpenAI(model=llm_cfg["quick_model"], base_url=llm_cfg["base_url"],
+                         api_key=llm_cfg["api_key"], temperature=0.2, max_tokens=800)
+        content = (llm.invoke(prompt).content or "").strip()
+        decision = _parse_json_obj(content)
+    except Exception as e:
+        logger.error(f"[快速分析] {code} LLM 失败: {e}")
+        decision = {}
+
+    action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
+    action = action_map.get(str(decision.get("action", "持有")), Action.HOLD)
+    reasoning = decision.get("reasoning") or (
+        f"快速巡检：技术评分 {tech.get('score')}，{tech.get('summary','')}；{news.get('summary','')}")
+
+    signal = Signal(
+        stock_code=code, action=action,
+        target_price=_safe_float(decision.get("target_price")),
+        confidence=_clamp01(decision.get("confidence"), 0.5),
+        risk_score=_clamp01(decision.get("risk_score"), 0.5),
+        reasoning=f"[快速分析] {reasoning}",
+    )
+    logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
+    return signal
+
+
+def _parse_json_obj(text: str) -> dict:
+    """从 LLM 输出里抽第一个 JSON 对象（容忍 ```json 包裹与前后废话）。"""
+    import re
+    if not text:
+        return {}
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            pass
+    return {}
+
+
+def _safe_float(v):
+    try:
+        f = float(v)
+        return f if f > 0 else None
+    except Exception:
+        return None
+
+
+def _clamp01(v, default: float) -> float:
+    try:
+        f = float(v)
+        return min(max(f, 0.0), 1.0)
+    except Exception:
+        return default
 
 
 def _set_env(llm_cfg: dict):

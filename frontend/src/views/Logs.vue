@@ -271,7 +271,8 @@ async function clearAll() {
 }
 
 const statusLabel = s => ({ running: '运行中', done: '完成', error: '出错', interrupted: '已中断' }[s] || s)
-const stageLabel = s => ({ analysis: 'AI分析', screen: '选股', screen_deep: '深度选股' }[s] || 'AI分析')
+const stageLabel = s => ({ analysis: 'AI分析', analysis_fast: '快速巡检',
+                           screen: '选股', screen_deep: '深度选股' }[s] || 'AI分析')
 
 function duration(r) {
   if (!r.started_at || !r.finished_at) return ''

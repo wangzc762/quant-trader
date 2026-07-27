@@ -9,7 +9,7 @@ export const api = {
   getSignals:        (limit = 100, stock_code, mode) => http.get('/signals', { params: { limit, stock_code, mode } }),
   getTodayActions:   (mode = 'sim')  => http.get('/today-actions', { params: { mode } }),
   getOrders:         (limit = 200, date)       => http.get('/orders',  { params: { limit, date } }),
-  analyzeNow:        (mode = 'sim')  => http.post(`/analyze?mode=${mode}`),
+  analyzeNow:        (mode = 'sim', fast = false) => http.post(`/analyze?mode=${mode}&fast=${fast}`),
 
   // 实盘（MySQL）
   getRealPortfolio:  ()              => http.get('/mysql/real-portfolio'),

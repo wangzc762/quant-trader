@@ -6,15 +6,20 @@
         <div class="page-subtitle">{{ today }}</div>
       </div>
       <div style="display:flex;gap:10px">
-        <template v-if="isSim">
-          <button class="btn btn-ghost" @click="doScreen" :disabled="screening">{{ screening ? '◈ 选股中...' : '◈ 立即选股' }}</button>
-          <button class="btn btn-primary" @click="doAnalyze" :disabled="analyzing">{{ analyzing ? '◉ 分析中...' : '◉ 立即分析' }}</button>
-        </template>
-        <template v-else>
-          <button class="btn btn-ghost" @click="syncPrices" :disabled="syncing">{{ syncing ? '↻ 同步中...' : '↻ 同步现价' }}</button>
-          <button class="btn btn-ghost" @click="doScreen" :disabled="screening">{{ screening ? '◈ 选股中...' : '◈ 立即选股' }}</button>
-          <button class="btn btn-primary" @click="doAnalyze" :disabled="analyzing">{{ analyzing ? '◉ 分析中...' : '◉ 立即分析' }}</button>
-        </template>
+        <button v-if="!isSim" class="btn btn-ghost" @click="syncPrices" :disabled="syncing">
+          {{ syncing ? '↻ 同步中...' : '↻ 同步现价' }}
+        </button>
+        <button class="btn btn-ghost" @click="doScreen" :disabled="screening || analyzing">
+          {{ screening ? '◈ 选股中...' : '◈ 立即选股' }}
+        </button>
+        <button class="btn btn-ghost btn-fast" @click="doAnalyze(true)" :disabled="analyzing || screening"
+          data-tip="跳过多智能体辩论，用技术面+新闻面快速判断有无异常，约10秒/只">
+          {{ analyzing === 'fast' ? '⚡ 巡检中...' : '⚡ 快速巡检' }}
+        </button>
+        <button class="btn btn-primary" @click="doAnalyze(false)" :disabled="analyzing || screening"
+          data-tip="完整多空辩论+风险讨论，约4~5分钟/只，加仓决策前用">
+          {{ analyzing === 'deep' ? '◉ 深度分析中...' : '◉ 深度分析' }}
+        </button>
       </div>
     </div>
 
@@ -180,9 +185,13 @@ watch(() => store.priceUpdateTs, async () => {
   try { real.value = (await api.getRealPortfolio()).data } catch {}
 })
 
-async function doAnalyze() {
-  analyzing.value = true; statusMsg.value = `[${modeStore.mode}] 分析任务已启动...`
-  try { await api.analyzeNow(modeStore.mode) } finally { setTimeout(()=>{analyzing.value=false;statusMsg.value=''},3000) }
+async function doAnalyze(fast = false) {
+  analyzing.value = fast ? 'fast' : 'deep'
+  statusMsg.value = fast
+    ? `[${modeStore.mode}] 快速巡检已启动（约10秒/只）...`
+    : `[${modeStore.mode}] 深度分析已启动（约4~5分钟/只，可在日志页跟踪）...`
+  try { await api.analyzeNow(modeStore.mode, fast) }
+  finally { setTimeout(()=>{analyzing.value=false;statusMsg.value=''}, 4000) }
 }
 async function doScreen() {
   screening.value = true; statusMsg.value = '正在扫描全市场...'
@@ -229,6 +238,9 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 
 <style scoped>
 .status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;margin-bottom:16px;font-size:13px;font-family:var(--font-num);color:var(--amber); }
+/* 快速巡检按钮：与深度分析区分（青色=快，琥珀=深）*/
+.btn-fast { color:#4dd0c7;border-color:rgba(77,208,199,0.45); }
+.btn-fast:not(:disabled):hover { border-color:#4dd0c7;color:#4dd0c7;background:rgba(77,208,199,0.08); }
 .status-dot { width:6px;height:6px;border-radius:50%;background:var(--amber);animation:blink 1s infinite;flex-shrink:0; }
 
 /* 弹窗 */

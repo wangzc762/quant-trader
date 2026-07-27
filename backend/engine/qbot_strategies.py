@@ -380,30 +380,18 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
 
 
 def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):
-    import baostock as bs
     import pandas as pd
 
     code = ("sh." if symbol.startswith(("5", "6")) else "sz.") + symbol
     start_date = f"{start[:4]}-{start[4:6]}-{start[6:]}"
     end_date = f"{end[:4]}-{end[4:6]}-{end[6:]}"
     try:
-        lg = bs.login()
-        if lg.error_code != "0":
-            return None
-        rs = bs.query_history_k_data_plus(
-            code,
-            "date,open,high,low,close,volume,amount",
-            start_date=start_date,
-            end_date=end_date,
-            frequency="d",
-            adjustflag="2",
-        )
-        rows = []
-        while rs.error_code == "0" and rs.next():
-            rows.append(rs.get_row_data())
+        # 复用会话：BaoStock login 要 30+ 秒，不能每只标的都登一次
+        from backend.engine.baostock_session import query_k_data
+        rows, fields = query_k_data(code, start_date, end_date)
         if not rows:
             return None
-        df = pd.DataFrame(rows, columns=rs.fields)
+        df = pd.DataFrame(rows, columns=fields)
         for col in ["open", "high", "low", "close", "volume", "amount"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         # 不做 tail 截断：长区间回测预取需要完整范围，调用方自行切片
@@ -411,11 +399,6 @@ def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):
     except Exception as e:
         logger.info("Qbot策略BaoStock K线拉取失败 %s: %s", symbol, e)
         return None
-    finally:
-        try:
-            bs.logout()
-        except Exception:
-            pass
 
 
 def _sig(name: str, vote: float, reason: str, value=None) -> dict:
