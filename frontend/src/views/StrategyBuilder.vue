@@ -121,6 +121,87 @@
       </div>
     </div>
 
+    <!-- 因子有效性 IC -->
+    <div class="card">
+      <div class="card-header" data-tip="IC = 因子值与未来N日收益的横截面相关性，直接衡量单个因子的预测力">
+        <span>📊 因子有效性（IC 分析）</span>
+        <span v-if="ic.meta" class="num" style="color:var(--text-dim);text-transform:none">
+          {{ ic.meta.universe_size }} 只 × {{ ic.meta.sample_dates }} 采样日 · 未来{{ ic.meta.forward_days }}日
+        </span>
+      </div>
+      <div class="card-body">
+        <div class="param-grid">
+          <div class="cfg-group">
+            <label class="cfg-label">开始日期</label>
+            <input class="cfg-input" type="date" v-model="icForm.start_date" />
+          </div>
+          <div class="cfg-group">
+            <label class="cfg-label">结束日期</label>
+            <input class="cfg-input" type="date" v-model="icForm.end_date" />
+          </div>
+          <div class="cfg-group">
+            <label class="cfg-label" data-tip="用未来几个交易日的收益来检验因子（常用5日）">未来收益天数</label>
+            <input class="cfg-input" type="number" v-model.number="icForm.forward_days" min="1" max="20" />
+          </div>
+        </div>
+        <div class="cfg-group">
+          <label class="cfg-label" data-tip="横截面IC需要足够多标的，建议15只以上跨行业；留空用监控列表">
+            标的池（逗号分隔，建议 15 只以上跨行业）
+          </label>
+          <textarea class="cfg-input ic-universe" rows="2" v-model="icForm.universe_str"
+                    placeholder="600519,000858,601318,..."></textarea>
+        </div>
+        <button class="btn btn-primary" style="width:100%" :disabled="icRunning" @click="runIC">
+          {{ icRunning ? `分析中 ${icProgress.pct||0}%...` : '📊 分析因子有效性' }}
+        </button>
+        <div v-if="icRunning" class="lab-progress">
+          <div class="lab-progress-bar"><div class="lab-progress-fill" :style="{width:(icProgress.pct||0)+'%'}"></div></div>
+          <span class="lab-progress-text">{{ icProgress.message || '运行中...' }}</span>
+        </div>
+
+        <!-- 警告 -->
+        <div v-for="(w,i) in (ic.warnings||[])" :key="i" class="ic-warn">⚠ {{ w }}</div>
+
+        <!-- 结果表 -->
+        <div class="table-wrap" v-if="ic.factors?.length">
+          <table class="data-table ic-table">
+            <thead><tr>
+              <th>因子</th>
+              <th data-tip="因子值高的标的，后续是涨(正向)还是跌(反向)">方向</th>
+              <th data-tip="Spearman 排名相关性，抗极值，业内主用">RankIC</th>
+              <th data-tip="Pearson 线性相关性">IC</th>
+              <th data-tip="IC均值/IC标准差，衡量稳定性，>0.3 算稳">ICIR</th>
+              <th data-tip="IC>0 的采样日占比，衡量方向一致性">正IC率</th>
+              <th data-tip="因子值最高20% 与最低20% 的未来收益差(百分点)">层差</th>
+              <th data-tip="按业内经验阈值的定性评级">评级</th>
+              <th data-tip="按 IC 强度建议的权重；反向因子建议0(当前投票体系无法反着用)">建议权重</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="f in ic.factors" :key="f.name" :class="{ 'ic-composite': f.name === '综合评分' }">
+                <td>{{ f.name }}</td>
+                <td><span class="ic-dir" :class="dirCls(f.direction)">{{ f.direction }}</span></td>
+                <td class="num" :class="icCls(f.rank_ic)"><b>{{ f.rank_ic > 0 ? '+' : '' }}{{ f.rank_ic }}</b></td>
+                <td class="num" :class="icCls(f.mean_ic)">{{ f.mean_ic > 0 ? '+' : '' }}{{ f.mean_ic }}</td>
+                <td class="num">{{ f.icir > 0 ? '+' : '' }}{{ f.icir }}</td>
+                <td class="num">{{ f.positive_rate }}%</td>
+                <td class="num" :class="icCls(f.spread)">{{ f.spread != null ? (f.spread>0?'+':'')+f.spread : '-' }}</td>
+                <td><span class="ic-grade" :class="gradeCls(f.grade)">{{ f.grade }}</span></td>
+                <td class="num"><b :style="{color: f.suggest_weight > 0 ? 'var(--amber)' : 'var(--text-dim)'}">{{ f.suggest_weight }}</b></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-if="ic.factors?.length" class="ic-actions">
+          <button class="btn btn-primary" @click="applyIcWeights">⚡ 按 IC 建议设置权重</button>
+          <span class="ic-hint">
+            经验阈值：|IC|≥0.05 有效 · ≥0.03 弱有效 · &lt;0.02 接近噪音 · ICIR&gt;0.3 稳定。
+            <b>反向因子</b>说明它有预测力但方向与当前投票相反，直接加权会起反作用，建议先关闭。
+          </span>
+        </div>
+      </div>
+    </div>
+
     <!-- 快速回测 -->
     <div class="card">
       <div class="card-header">
@@ -243,6 +324,72 @@ const btProgress = ref({})
 const btResult = ref(null)
 let btTimer = null
 
+// ── 因子有效性 IC ──────────────────────────────────────
+const DEFAULT_IC_POOL = '600519,000858,601318,000001,600036,002594,601899,600900,601088,600030,000333,600276,300750,002415,601012'
+const icForm = ref({
+  start_date: fmtDate(sixMonthsAgo),
+  end_date: fmtDate(today),
+  forward_days: 5,
+  universe_str: DEFAULT_IC_POOL,
+})
+const ic = ref({})
+const icRunning = ref(false)
+const icProgress = ref({})
+let icTimer = null
+
+async function runIC() {
+  icRunning.value = true
+  ic.value = {}
+  icProgress.value = { pct: 0, message: '提交中...' }
+  try {
+    const res = await api.startFactorIC({
+      start_date: icForm.value.start_date,
+      end_date: icForm.value.end_date,
+      forward_days: icForm.value.forward_days,
+      universe: icForm.value.universe_str.split(/[,，\s]+/).filter(Boolean),
+    })
+    const tid = res.data.task_id
+    icTimer = setInterval(async () => {
+      try {
+        const r = await api.getFactorIC(tid)
+        if (r.data.status === 'running') { icProgress.value = r.data.progress || {}; return }
+        clearInterval(icTimer); icRunning.value = false
+        if (r.data.status === 'done') {
+          ic.value = r.data
+          toast.success(`因子分析完成：${r.data.factors?.length || 0} 个因子`)
+        } else {
+          toast.error('分析失败：' + (r.data.error || '未知错误'))
+        }
+      } catch { clearInterval(icTimer); icRunning.value = false }
+    }, 3000)
+  } catch (e) {
+    icRunning.value = false
+    toast.error(e.response?.data?.detail || e.message)
+  }
+}
+
+function applyIcWeights() {
+  const map = {}
+  for (const f of ic.value.factors || []) map[f.name] = f.suggest_weight
+  let on = 0, off = 0
+  for (const f of factors.value) {
+    const w = map[f.name]
+    if (w == null) continue          // 本次未评估到的因子保持原样
+    if (w > 0) { f.enabled = true; f.weight = w; on++ }
+    else { f.enabled = false; off++ }
+  }
+  toast.success(`已按 IC 设置：启用 ${on} 个因子，关闭 ${off} 个（噪音/反向）。可继续微调后「应用到选股」`)
+}
+
+const icCls = v => v == null ? '' : (v > 0 ? 'c-up' : v < 0 ? 'c-down' : '')
+const dirCls = d => ({ '正向': 'dir-pos', '反向': 'dir-neg' }[d] || 'dir-none')
+const gradeCls = g => {
+  if (g === '强' || g === '有效') return 'g-strong'
+  if (g === '弱有效') return 'g-ok'
+  if (g && g.includes('反向')) return 'g-neg'
+  return 'g-noise'
+}
+
 const grid = ref({ stop_loss_str: '5, 8, 10', atr_mult_str: '1.5, 2, 2.5', take_profit_str: '15, 20, 30', top_n_str: '3' })
 const gridRunning = ref(false)
 const gridProgress = ref({})
@@ -256,6 +403,10 @@ onMounted(async () => {
   } catch {}
   loadPresets()
   loadAppliedState()
+  // 回显最近一次 IC 分析
+  api.getLatestFactorIC().then(r => {
+    if (r.data?.factors?.length) ic.value = r.data
+  }).catch(() => {})
 })
 
 async function loadAppliedState() {
@@ -529,6 +680,27 @@ function applyParams(params) {
 .lab-progress-bar { height:4px;border-radius:2px;background:var(--border);overflow:hidden; }
 .lab-progress-fill { height:100%;background:var(--amber);transition:width .3s; }
 .lab-progress-text { font-size:11px;color:var(--text-dim);margin-top:4px;display:block; }
+
+/* 因子有效性 IC */
+.ic-universe { resize:vertical;line-height:1.6;font-size:12px; }
+.ic-warn { margin-top:10px;padding:8px 12px;border-radius:6px;font-size:12px;line-height:1.6;
+           color:var(--amber);background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.25); }
+.ic-table { font-size:12px;margin-top:14px; }
+.ic-table th { white-space:nowrap; }
+.ic-table td { padding:7px 10px; }
+.ic-composite td { background:rgba(240,165,0,0.05);font-weight:600; }
+.ic-dir { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--font-num);white-space:nowrap; }
+.dir-pos  { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.07); }
+.dir-neg  { color:var(--green);border:1px solid rgba(0,229,160,0.4);background:rgba(0,229,160,0.07); }
+.dir-none { color:var(--text-dim);border:1px solid var(--border); }
+.ic-grade { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--font-num);white-space:nowrap; }
+.g-strong { color:var(--amber);border:1px solid rgba(240,165,0,0.45);background:rgba(240,165,0,0.1);font-weight:600; }
+.g-ok     { color:var(--text);border:1px solid var(--border); }
+.g-neg    { color:#c77dff;border:1px solid rgba(199,125,255,0.45);background:rgba(199,125,255,0.08); }
+.g-noise  { color:var(--text-dim);border:1px solid var(--border);opacity:.75; }
+.ic-actions { display:flex;align-items:flex-start;gap:14px;margin-top:14px;flex-wrap:wrap; }
+.ic-hint { flex:1;min-width:240px;font-size:11px;color:var(--text-dim);line-height:1.7; }
+.ic-hint b { color:#c77dff; }
 
 /* 网格搜索 */
 .grid-hint { font-size:11px;color:var(--text-dim);margin:2px 0 10px; }

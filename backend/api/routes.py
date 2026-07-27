@@ -1332,6 +1332,48 @@ async def grid_search_status(task_id: str):
     return task
 
 
+# ── 因子有效性（IC）─────────────────────────────────────────────────────────
+
+class FactorICRequest(BaseModel):
+    start_date: str
+    end_date: str
+    universe: list[str] = []
+    forward_days: int = 5        # 未来 N 个交易日收益
+    step: int = 2                # 每隔几个交易日采样
+
+
+@router.post("/factors/ic")
+async def factor_ic_start(body: FactorICRequest):
+    """提交因子有效性分析（后台任务）。"""
+    from backend.engine.factor_ic import run_ic_task
+    if not body.universe:
+        from backend.config import get_watch_codes
+        body.universe = get_watch_codes()
+    if not body.universe:
+        raise HTTPException(400, "请指定标的池或先配置监控列表")
+    if body.forward_days < 1 or body.forward_days > 20:
+        raise HTTPException(400, "forward_days 需在 1~20 之间")
+    return {"task_id": run_ic_task(body.model_dump()), "message": "因子有效性分析已提交"}
+
+
+@router.get("/factors/ic/latest")
+async def factor_ic_latest():
+    """最近一次分析结果（页面回显）。"""
+    from backend.engine.factor_ic import get_latest_ic
+    return get_latest_ic() or {}
+
+
+@router.get("/factors/ic/{task_id}")
+async def factor_ic_status(task_id: str):
+    from backend.engine.factor_ic import get_ic_task
+    task = get_ic_task(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    if task["status"] == "running":
+        return {"status": "running", "progress": task.get("progress")}
+    return {"status": task["status"], **(task.get("result") or {})}
+
+
 # ── 到价条件提醒 ─────────────────────────────────────────────────────────────
 
 class AlertCreate(BaseModel):

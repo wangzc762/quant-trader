@@ -62,6 +62,11 @@ export const api = {
   gridSearchStatus:  (taskId)        => http.get(`/strategies/grid-search/${taskId}`),
   applyFactorWeights:(factor_weights) => http.put('/settings/screening/factor-weights', { factor_weights }),
 
+  // 因子有效性（IC）
+  startFactorIC:     (data)          => http.post('/factors/ic', data),
+  getFactorIC:       (taskId)        => http.get(`/factors/ic/${taskId}`),
+  getLatestFactorIC: ()              => http.get('/factors/ic/latest'),
+
   // 分析日志
   getLogRuns:        (limit = 50)    => http.get('/logs', { params: { limit } }),
   getLogRun:         (runId, after = -1) => http.get(`/logs/${runId}`, { params: { after } }),

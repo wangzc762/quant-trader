@@ -180,6 +180,59 @@ class TestFundFlowVote(unittest.TestCase):
         self.assertEqual(fund_flow_vote(-5.0)[0], -1.0)
 
 
+class TestFactorIC(unittest.TestCase):
+    """因子有效性 IC 计算与评级。"""
+
+    def test_pearson_perfect_correlation(self):
+        from backend.engine.factor_ic import _pearson
+        self.assertAlmostEqual(_pearson([1, 2, 3, 4], [2, 4, 6, 8]), 1.0)
+        self.assertAlmostEqual(_pearson([1, 2, 3, 4], [8, 6, 4, 2]), -1.0)
+
+    def test_pearson_degenerate(self):
+        from backend.engine.factor_ic import _pearson
+        self.assertIsNone(_pearson([1, 1, 1, 1], [1, 2, 3, 4]))   # 因子值全同
+        self.assertIsNone(_pearson([1, 2], [1, 2]))               # 样本不足
+
+    def test_spearman_monotonic_nonlinear(self):
+        """单调但非线性时 Spearman 应为 1（Pearson 不会）。"""
+        from backend.engine.factor_ic import _spearman, _pearson
+        self.assertAlmostEqual(_spearman([1, 2, 3, 4], [1, 4, 9, 100]), 1.0)
+        self.assertLess(_pearson([1, 2, 3, 4], [1, 4, 9, 100]), 1.0)
+
+    def test_rank_handles_ties(self):
+        from backend.engine.factor_ic import _rank
+        self.assertEqual(_rank([5, 5, 1, 9]), [2.5, 2.5, 1.0, 4.0])
+
+    def test_direction_and_grade(self):
+        from backend.engine.factor_ic import _direction, _grade
+        self.assertEqual(_direction(0.08), "正向")
+        self.assertEqual(_direction(-0.08), "反向")
+        self.assertEqual(_direction(0.005), "无方向")
+        self.assertEqual(_grade(0.09, 0.4), "强")
+        self.assertEqual(_grade(0.055, 0.1), "有效")
+        self.assertEqual(_grade(0.035, 0.2), "弱有效")
+        self.assertEqual(_grade(0.005, 0.0), "噪音")
+        self.assertIn("反向", _grade(-0.058, -0.17))
+
+    def test_suggest_weight_never_positive_for_reverse_factor(self):
+        """反向因子必须建议 0：投票体系无法反着用，给正权重会起负作用。"""
+        from backend.engine.factor_ic import _suggest_weight
+        self.assertEqual(_suggest_weight(-0.058), 0.0)
+        self.assertEqual(_suggest_weight(-0.2), 0.0)
+        self.assertEqual(_suggest_weight(0.005), 0.0)      # 噪音
+        self.assertAlmostEqual(_suggest_weight(0.05), 1.0)  # IC=0.05 → 1.0
+        self.assertLessEqual(_suggest_weight(0.5), 2.0)     # 上限 2
+
+    def test_forward_return(self):
+        from backend.engine.factor_ic import _forward_return
+        pm = {"dates": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+              "close": {"2026-01-01": 10.0, "2026-01-02": 11.0,
+                        "2026-01-03": 12.0, "2026-01-04": 13.0}}
+        self.assertAlmostEqual(_forward_return(pm, "2026-01-01", 2), 0.2)   # 10→12
+        self.assertIsNone(_forward_return(pm, "2026-01-03", 2))             # 窗口不足
+        self.assertIsNone(_forward_return(pm, "2026-06-01", 1))             # 日期不存在
+
+
 class TestPriceAlertTrigger(unittest.TestCase):
     """到价提醒触发判断。"""
 
