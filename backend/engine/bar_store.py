@@ -1,0 +1,302 @@
+"""日线 K 线持久化（MongoDB）。
+
+历史日线是不可变数据：1月5日的收盘价今天拉、明年拉都一样。但此前 K 线
+只存在进程内存里（1 小时 TTL），后端每次重启（开发期热重载尤其频繁）都
+全量重拉，把同一批数据反复请求几百次 —— 这是被行情源限流的根因。
+
+这里落库到 MongoDB：
+- 一条文档 = 一个 (代码, 交易日)，`_id` 用 "code_date" 天然去重
+- 读库优先；只有缺口才走网络，且只补缺的那一段
+- 当日 K 线盘中会变，用 upsert 覆盖即可
+
+体积参考：单条 131 字节，50 只标的 10 年约 15 MB。
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+COLL = "daily_bars"
+_COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
+_index_ready = False
+
+# 最新数据在几天内就算"新鲜"（覆盖周末+短假，长假会触发一次小增量补齐）
+FRESH_DAYS = 4
+MIN_BARS = 35            # 指标计算所需最少条数
+
+
+def _coll():
+    from backend.db import get_db
+    db = get_db()
+    if db is None:
+        return None
+    global _index_ready
+    c = db[COLL]
+    if not _index_ready:
+        try:
+            c.create_index([("code", 1), ("date", 1)])
+            _index_ready = True
+        except Exception as e:
+            logger.debug("daily_bars 建索引失败: %s", e)
+    return c
+
+
+def _norm(code: str) -> str:
+    return str(code).split(".")[0].zfill(6)
+
+
+def load_bars(code: str, start: str | None = None, end: str | None = None):
+    """从库里读 K 线，返回按日期升序的 DataFrame；无数据返回 None。"""
+    c = _coll()
+    if c is None:
+        return None
+    q = {"code": _norm(code)}
+    if start or end:
+        rng = {}
+        if start:
+            rng["$gte"] = start
+        if end:
+            rng["$lte"] = end
+        q["date"] = rng
+    try:
+        rows = list(c.find(q, {"_id": 0, "code": 0, "updated_at": 0}).sort("date", 1))
+    except Exception as e:
+        logger.warning("读取 daily_bars 失败 %s: %s", code, e)
+        return None
+    if not rows:
+        return None
+    import pandas as pd
+    df = pd.DataFrame(rows)
+    for col in _COLS[1:]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # 列序对齐网络返回的格式，读库/联网两条路径产出同构 DataFrame
+    df = df.reindex(columns=[c for c in _COLS if c in df.columns])
+    return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+
+
+def save_bars(code: str, df) -> int:
+    """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。"""
+    if df is None or len(df) == 0 or "date" not in df.columns:
+        return 0
+    c = _coll()
+    if c is None:
+        return 0
+    symbol = _norm(code)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    from pymongo import UpdateOne
+    ops = []
+    for _, r in df.iterrows():
+        d = str(r.get("date"))[:10]
+        if not d:
+            continue
+        doc = {"code": symbol, "date": d, "updated_at": now}
+        ok = True
+        for col in _COLS[1:]:
+            v = r.get(col)
+            try:
+                doc[col] = float(v) if v == v and v is not None else None   # NaN → None
+            except Exception:
+                doc[col] = None
+            if col in ("open", "high", "low", "close") and doc[col] is None:
+                ok = False
+        if not ok:
+            continue
+        ops.append(UpdateOne({"_id": f"{symbol}_{d}"}, {"$set": doc}, upsert=True))
+    if not ops:
+        return 0
+    try:
+        res = c.bulk_write(ops, ordered=False)
+        return (res.upserted_count or 0) + (res.modified_count or 0)
+    except Exception as e:
+        logger.warning("写入 daily_bars 失败 %s: %s", code, e)
+        return 0
+
+
+def coverage(code: str) -> tuple[str | None, str | None, int]:
+    """返回库里该标的的 (最早日期, 最晚日期, 条数)。"""
+    c = _coll()
+    if c is None:
+        return None, None, 0
+    symbol = _norm(code)
+    try:
+        n = c.count_documents({"code": symbol})
+        if not n:
+            return None, None, 0
+        first = c.find({"code": symbol}, {"date": 1}).sort("date", 1).limit(1)[0]["date"]
+        last = c.find({"code": symbol}, {"date": 1}).sort("date", -1).limit(1)[0]["date"]
+        return first, last, n
+    except Exception:
+        return None, None, 0
+
+
+def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
+    """库里数据是否够新。
+
+    回测/IC 用 as_of_date 看历史，只要覆盖到那天就够，永远不用联网；
+    实时路径要求最新数据在 FRESH_DAYS 天内。
+    """
+    if not last_date:
+        return False
+    if as_of_date:
+        return last_date >= as_of_date
+    try:
+        gap = (datetime.now() - datetime.strptime(last_date, "%Y-%m-%d")).days
+        return gap <= FRESH_DAYS
+    except Exception:
+        return False
+
+
+def gap_start(last_date: str | None, overlap_days: int = 5) -> str | None:
+    """增量补齐的起点：从库里最后一天往前留几天重叠，防止边界漏数据。"""
+    if not last_date:
+        return None
+    try:
+        d = datetime.strptime(last_date, "%Y-%m-%d") - timedelta(days=overlap_days)
+        return d.strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def adjust_changed(old_df, new_df, tol: float = 0.005) -> bool:
+    """重叠日期的收盘价对不上 → 复权因子变了，库存历史必须重建。
+
+    我们存的是前复权价，而前复权会随分红送转把整段历史重算一遍。若只往后
+    追加新 K 线，除权日两侧就会留下一个断层，把均线/MACD/ATR 和回测全部
+    污染。增量拉取时故意留了几天重叠区间，这里拿它做校验。
+    """
+    if old_df is None or new_df is None or len(old_df) == 0 or len(new_df) == 0:
+        return False
+    if "date" not in old_df.columns or "date" not in new_df.columns:
+        return False
+    old_map = {str(r["date"])[:10]: r["close"] for _, r in old_df.iterrows()}
+    common = 0
+    for _, r in new_df.iterrows():
+        prev = old_map.get(str(r["date"])[:10])
+        if prev is None:
+            continue
+        try:
+            prev, cur = float(prev), float(r["close"])
+        except (TypeError, ValueError):
+            continue
+        if prev <= 0:
+            continue
+        common += 1
+        if abs(cur - prev) / prev > tol:
+            logger.info("复权校验不一致：%s 旧=%.4f 新=%.4f", str(r["date"])[:10], prev, cur)
+            return True
+    return False
+
+
+def purge(code: str) -> int:
+    """删除某标的的全部 K 线（复权因子变化后重建用）。"""
+    c = _coll()
+    if c is None:
+        return 0
+    try:
+        return c.delete_many({"code": _norm(code)}).deleted_count
+    except Exception as e:
+        logger.warning("清除 daily_bars 失败 %s: %s", code, e)
+        return 0
+
+
+def merge_bars(old_df, new_df):
+    """合并新旧 K 线，按日期去重（新数据覆盖旧的，因为当日 K 线会变）。"""
+    import pandas as pd
+    frames = [d for d in (old_df, new_df) if d is not None and len(d)]
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True, sort=False)
+    if "date" not in df.columns:
+        return df
+    df["date"] = df["date"].astype(str).str[:10]
+    df = df.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+    return df.reset_index(drop=True)
+
+
+def guess_type(code: str) -> str | None:
+    """按代码段猜标的类型。持仓表里不带类型，猜错会白跑一次请求。
+
+    ETF：沪 51/56/58 开头，深 15/16 开头。
+    """
+    c = _norm(code)
+    if c[:2] in ("51", "56", "58", "15", "16"):
+        return "etf_sector"
+    return None
+
+
+def warmup(years: int = 3) -> dict:
+    """把自选池+持仓的历史日线一次性拉全落库。
+
+    一次性把请求集中付掉，之后选股/分析/回测每天最多补一根当日 K 线。
+    """
+    import time
+    from backend.engine.qbot_strategies import _fetch_daily_bars_extended
+
+    targets: dict[str, str | None] = {}
+    try:
+        from backend.config import get_watchlist
+        for w in get_watchlist():
+            code = _norm(w.get("code", ""))
+            if code and code != "000000":
+                targets[code] = w.get("type")
+    except Exception as e:
+        logger.warning("读取自选池失败: %s", e)
+    try:
+        from backend.mysql_db import get_holdings
+        for h in get_holdings():
+            code = _norm(h.get("stock_code", ""))
+            if code and code != "000000":
+                targets.setdefault(code, None)
+    except Exception as e:
+        logger.info("读取持仓失败（跳过）: %s", e)
+
+    if not targets:
+        return {"ok": False, "message": "自选池和持仓都为空，无标的可预热"}
+
+    end = datetime.now().strftime("%Y-%m-%d")
+    start = (datetime.now() - timedelta(days=365 * max(1, years) + 30)).strftime("%Y-%m-%d")
+    done = failed = 0
+    for code, itype in targets.items():
+        try:
+            first, last, _ = coverage(code)
+            if first and last and first <= start and is_fresh(last):
+                done += 1
+                continue
+            _fetch_daily_bars_extended(code, start, end, itype or guess_type(code))
+            done += 1
+        except Exception as e:
+            logger.warning("预热 %s 失败: %s", code, e)
+            failed += 1
+        time.sleep(0.1)          # 控速，别把行情源打限流
+    s = stats()
+    logger.info("K线预热完成：%d 成功 %d 失败，库存 %d 条", done, failed, s.get("bars", 0))
+    return {"ok": True, "warmed": done, "failed": failed,
+            "message": f"预热完成：{done} 只成功，{failed} 只失败", **s}
+
+
+def stats() -> dict:
+    """库存概览，供 API/前端展示。"""
+    c = _coll()
+    if c is None:
+        return {"available": False}
+    try:
+        from backend.db import get_db
+        total = c.estimated_document_count()
+        codes = len(c.distinct("code"))
+        size_mb = 0.0
+        try:
+            size_mb = round(get_db().command("collStats", COLL).get("size", 0) / 1024 / 1024, 2)
+        except Exception:
+            pass
+        newest = oldest = None
+        if total:
+            newest = c.find({}, {"date": 1}).sort("date", -1).limit(1)[0]["date"]
+            oldest = c.find({}, {"date": 1}).sort("date", 1).limit(1)[0]["date"]
+        return {"available": True, "bars": total, "codes": codes,
+                "size_mb": size_mb, "oldest": oldest, "newest": newest}
+    except Exception as e:
+        logger.warning("daily_bars 统计失败: %s", e)
+        return {"available": False}

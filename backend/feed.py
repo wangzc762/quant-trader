@@ -201,29 +201,24 @@ def _try_baostock_batch(stock_codes: list[str]) -> dict[str, float]:
     """用 BaoStock 最近一个交易日收盘价作为备用。"""
     result = {}
     try:
-        import baostock as bs
+        # 复用全局会话：这里原先每次 login/logout，login 要 30~150 秒，而且
+        # logout 会把共享会话一起注销，导致之后每次取K线都要重新登录。
+        from backend.engine.baostock_session import query_k_data
         from datetime import date, timedelta
-        lg = bs.login()
-        if lg.error_code != "0":
-            return result
         # 取最近5天，确保能拿到最新收盘
         end   = date.today().isoformat()
         start = (date.today() - timedelta(days=7)).isoformat()
         for raw_code in stock_codes:
             code = raw_code.split(".")[0]
             prefix = "sh" if code[:1] in ("5", "6", "9") else "sz"
-            rs = bs.query_history_k_data_plus(
-                f"{prefix}.{code}", "date,close",
-                start_date=start, end_date=end,
-                frequency="d", adjustflag="3",
-            )
-            data = rs.get_data()
-            if data is not None and not data.empty:
+            rows, fields = query_k_data(
+                f"{prefix}.{code}", start, end,
+                fields="date,close", adjustflag="3")
+            if rows:
                 try:
-                    result[code] = float(data.iloc[-1]["close"])
+                    result[code] = float(rows[-1][fields.index("close")])
                 except Exception:
                     pass
-        bs.logout()
         if result:
             logger.info(f"BaoStock 降级获取价格成功，{len(result)} 只")
     except Exception as e:

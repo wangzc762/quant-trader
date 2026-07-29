@@ -1448,3 +1448,23 @@ async def analysis_log_clear():
     """清空全部历史日志（运行中的除外）。"""
     from backend.engine.analysis_logger import clear_all
     return {"deleted": clear_all(), "message": "历史日志已清空"}
+
+
+# ── K线库存 ────────────────────────────────────────────────────────
+
+@router.get("/bars/stats")
+async def bars_stats():
+    """K线本地库存概览（条数/标的数/占用空间/日期范围）。"""
+    from backend.engine import bar_store
+    return bar_store.stats()
+
+
+@router.post("/bars/warmup")
+async def bars_warmup(body: dict | None = None):
+    """预热 K线库：把自选池+持仓的历史日线一次性拉全落库。
+
+    之后的选股/分析/回测基本不再联网取 K 线，既快又不会触发行情源限流。
+    """
+    from backend.engine.bar_store import warmup
+    years = int((body or {}).get("years", 3))
+    return warmup(years=years)

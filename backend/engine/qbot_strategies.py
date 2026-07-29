@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
+from backend.engine import bar_store
+
 logger = logging.getLogger(__name__)
 
 
@@ -196,19 +198,30 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
     # 起止日可能落在非交易日，缓存覆盖判断留 7 天容差
     start_slack = (datetime.strptime(start_date, "%Y-%m-%d") + timedelta(days=7)).strftime("%Y-%m-%d")
     end_slack = (datetime.strptime(end_date, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+
+    def _covers(df) -> bool:
+        if df is None or len(df) == 0 or "date" not in df.columns:
+            return False
+        return (str(df["date"].iloc[0]) <= start_slack
+                and str(df["date"].iloc[-1]) >= end_slack)
+
+    hits = 0
     for code in codes:
         symbol = str(code).split(".")[0].zfill(6)
         cached = _bars_cache.get(symbol)
-        if cached and cached[0] is not None:
-            df_c = cached[0]
-            if "date" in df_c.columns and len(df_c) > 0:
-                min_d = str(df_c["date"].iloc[0])
-                max_d = str(df_c["date"].iloc[-1])
-                if min_d <= start_slack and max_d >= end_slack:
-                    continue
+        if cached and _covers(cached[0]):
+            continue
+        # 读库：回测/IC 跑的是历史区间，多半已经落过库
+        db_df = bar_store.load_bars(symbol)
+        if _covers(db_df):
+            _bars_cache[symbol] = (db_df, time.time())
+            hits += 1
+            continue
         _bars_cache.pop(symbol, None)
         _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
         time.sleep(0.05)
+    if hits:
+        logger.info("K线预取：%d/%d 只直接读库，未联网", hits, len(codes))
 
 
 def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
@@ -220,6 +233,21 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
 
     start_fmt = start.replace("-", "")
     end_fmt = end.replace("-", "")
+    db_df = bar_store.load_bars(symbol)
+
+    def _finish(df_new):
+        """复权校验 → 落库 → 与库存合并 → 写内存缓存。"""
+        nonlocal db_df
+        df_new = _norm_date_col(df_new)
+        # 前复权价会随除权除息整体重算，重叠区间对不上就作废库存历史
+        if db_df is not None and bar_store.adjust_changed(db_df, df_new):
+            logger.info("%s 复权因子已变，重建本地K线", symbol)
+            bar_store.purge(symbol)
+            db_df = None
+        if df_new is not None:
+            bar_store.save_bars(symbol, df_new)
+        _bars_cache[symbol] = (bar_store.merge_bars(db_df, df_new), time.time())
+
     df = None
     try:
         from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
@@ -233,34 +261,24 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
     except Exception as e:
         _ak_consecutive_fails += 1
         logger.info("AkShare K线失败 %s: %s，走BaoStock", symbol, e)
-        df_bs = _fetch_daily_bars_baostock(symbol, start_fmt, end_fmt)
-        if df_bs is not None:
-            if "date" in df_bs.columns:
-                df_bs["date"] = df_bs["date"].astype(str).str[:10]
-            _bars_cache[symbol] = (df_bs, time.time())
+        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt))
         return
 
     if df is None or df.empty:
         logger.info("AkShare %s 返回空数据，走BaoStock", symbol)
-        df_bs = _fetch_daily_bars_baostock(symbol, start_fmt, end_fmt)
-        if df_bs is not None and "date" in df_bs.columns:
-            df_bs["date"] = df_bs["date"].astype(str).str[:10]
-        _bars_cache[symbol] = (df_bs, time.time())
+        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt))
         return
     col_map = {"日期": "date", "开盘": "open", "收盘": "close",
                "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount"}
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
     needed = ["open", "high", "low", "close"]
     if not set(needed).issubset(df.columns):
-        _bars_cache[symbol] = (None, time.time())
+        _finish(None)
         return
     for col in needed + ["volume", "amount"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=needed).sort_index()
-    if "date" in df.columns:
-        df["date"] = df["date"].astype(str).str[:10]
-    _bars_cache[symbol] = (df, time.time())
+    _finish(df.dropna(subset=needed).sort_index())
 
 
 def get_close_price(code: str, date_str: str) -> float | None:
@@ -295,8 +313,6 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     import pandas as pd
     import time
 
-    global _ak_consecutive_fails
-
     symbol = str(code).split(".")[0].zfill(6)
 
     # ── 命中缓存直接返回 ─────────────────────────────────────
@@ -310,73 +326,104 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
                 return df_cached[df_cached["date"] <= as_of_date].tail(180)
             return df_cached.tail(180)
 
-    start = (datetime.now() - timedelta(days=260)).strftime("%Y%m%d")
+    start_dt = datetime.now() - timedelta(days=260)
+    start = start_dt.strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
 
-    def _fallback_baostock():
-        """BaoStock 兜底：规范 date 列、写缓存、按 as_of_date 切片。"""
-        result = _fetch_daily_bars_baostock(symbol, start, end)
-        if result is not None and "date" in result.columns:
-            result["date"] = result["date"].astype(str).str[:10]
-        _bars_cache[symbol] = (result, time.time())
-        if result is None:
-            return None
-        if as_of_date and "date" in result.columns:
-            return result[result["date"] <= as_of_date].tail(180)
-        return result.tail(180)
+    # ── 读库优先：历史日线不可变，库里够新就不联网 ─────────────
+    db_df = bar_store.load_bars(symbol, start=start_dt.strftime("%Y-%m-%d"))
+    db_last = str(db_df["date"].iloc[-1]) if db_df is not None and len(db_df) else None
+    if (db_df is not None and len(db_df) >= bar_store.MIN_BARS
+            and bar_store.is_fresh(db_last, as_of_date)):
+        _bars_cache[symbol] = (db_df, time.time())
+        if as_of_date:
+            return db_df[db_df["date"] <= as_of_date].tail(180)
+        return db_df.tail(180)
 
-    # ── 熔断器：连续失败超过阈值，跳过 AkShare 直接 BaoStock ──
-    if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
-        return _fallback_baostock()
+    # 库里有旧数据 → 只拉缺的那一段，而不是重拉 260 天
+    full_start = start
+    if db_last:
+        inc = bar_store.gap_start(db_last)
+        if inc:
+            start = inc.replace("-", "")
 
-    # ── 通过 akshare_client（优先 HTTP 服务，fallback 本地）───
-    df = None
-    try:
-        from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
-        if instrument_type in ("etf_broad", "etf_sector"):
-            df = fund_etf_hist_em(symbol=symbol, period="daily",
-                                  start_date=start, end_date=end, adjust="qfq")
-        else:
-            df = stock_zh_a_hist(symbol=symbol, period="daily",
-                                 start_date=start, end_date=end, adjust="qfq")
-        _ak_consecutive_fails = 0
-    except Exception as e:
-        _ak_consecutive_fails += 1
+    def _pull(from_date: str):
+        """联网取一段 K 线并规范列名；AkShare 失败/熔断则走 BaoStock。"""
+        global _ak_consecutive_fails
+
         if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
-            logger.warning("AkShare K线连续失败 %d 次，本轮剩余标的直接走 BaoStock",
-                           _ak_consecutive_fails)
-        else:
-            logger.info("AkShare K线失败 %s（%d/%d）: %s，走 BaoStock",
-                        symbol, _ak_consecutive_fails, _AK_CIRCUIT_THRESHOLD, e)
-        return _fallback_baostock()
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
 
-    if df is None or df.empty:
-        logger.info("AkShare %s 返回空数据，走 BaoStock", symbol)
-        return _fallback_baostock()
-    col_map = {
-        "日期": "date",
-        "开盘": "open",
-        "收盘": "close",
-        "最高": "high",
-        "最低": "low",
-        "成交量": "volume",
-        "成交额": "amount",
-    }
-    df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
-    needed = ["open", "high", "low", "close"]
-    if not set(needed).issubset(df.columns):
-        _bars_cache[symbol] = (None, time.time())
+        try:
+            from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+            if instrument_type in ("etf_broad", "etf_sector"):
+                df = fund_etf_hist_em(symbol=symbol, period="daily",
+                                      start_date=from_date, end_date=end, adjust="qfq")
+            else:
+                df = stock_zh_a_hist(symbol=symbol, period="daily",
+                                     start_date=from_date, end_date=end, adjust="qfq")
+            _ak_consecutive_fails = 0
+        except Exception as e:
+            _ak_consecutive_fails += 1
+            if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
+                logger.warning("AkShare K线连续失败 %d 次，本轮剩余标的直接走 BaoStock",
+                               _ak_consecutive_fails)
+            else:
+                logger.info("AkShare K线失败 %s（%d/%d）: %s，走 BaoStock",
+                            symbol, _ak_consecutive_fails, _AK_CIRCUIT_THRESHOLD, e)
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
+
+        if df is None or df.empty:
+            logger.info("AkShare %s 返回空数据，走 BaoStock", symbol)
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
+
+        col_map = {
+            "日期": "date",
+            "开盘": "open",
+            "收盘": "close",
+            "最高": "high",
+            "最低": "low",
+            "成交量": "volume",
+            "成交额": "amount",
+        }
+        df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+        needed = ["open", "high", "low", "close"]
+        if not set(needed).issubset(df.columns):
+            return None
+        for col in needed + ["volume", "amount"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        return _norm_date_col(df.dropna(subset=needed).sort_index())
+
+    df_new = _pull(start)
+
+    # ── 复权校验：重叠区间对不上说明除权除息了，历史整段作废重拉 ──
+    if db_df is not None and bar_store.adjust_changed(db_df, df_new):
+        logger.info("%s 复权因子已变（除权除息/送转），重建本地K线", symbol)
+        db_first, _, _ = bar_store.coverage(symbol)     # 按原有深度重建，别把回测历史弄丢
+        bar_store.purge(symbol)
+        db_df = None
+        rebuild_from = min(full_start, db_first.replace("-", "")) if db_first else full_start
+        df_new = _pull(rebuild_from)
+
+    if df_new is not None:
+        bar_store.save_bars(symbol, df_new)
+    merged = bar_store.merge_bars(db_df, df_new)
+    _bars_cache[symbol] = (merged, time.time())
+    if merged is None:
         return None
-    for col in needed + ["volume", "amount"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=needed).sort_index()
-    if "date" in df.columns:
-        df["date"] = df["date"].astype(str).str[:10]
-    _bars_cache[symbol] = (df, time.time())
-    if as_of_date and "date" in df.columns:
-        return df[df["date"] <= as_of_date].tail(180)
-    return df.tail(180)
+    if as_of_date and "date" in merged.columns:
+        return merged[merged["date"] <= as_of_date].tail(180)
+    return merged.tail(180)
+
+
+def _norm_date_col(df):
+    """把 date 列统一成 YYYY-MM-DD 字符串（AkShare/BaoStock 格式不一致）。"""
+    if df is None or "date" not in df.columns:
+        return df
+    df = df.copy()
+    df["date"] = df["date"].astype(str).str[:10]
+    return df
 
 
 def _fetch_daily_bars_baostock(symbol: str, start: str, end: str):

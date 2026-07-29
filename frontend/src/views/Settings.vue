@@ -321,6 +321,55 @@
         </div>
       </div>
 
+      <!-- K线本地库存 -->
+      <div class="card">
+        <div class="card-header" data-tip="历史日线存在本地 MongoDB，选股/分析/回测优先读库，只有缺的那几天才联网，既快也不会把行情源打限流">
+          K线本地库存
+          <span class="tag" :class="bars.bars ? 'tag-pass' : 'tag-hold'">
+            {{ bars.bars ? '已建库' : '空库' }}
+          </span>
+        </div>
+        <div class="card-body">
+          <div class="bar-stats">
+            <div class="bar-stat">
+              <div class="bar-stat-val">{{ (bars.bars || 0).toLocaleString() }}</div>
+              <div class="bar-stat-label">K线条数</div>
+            </div>
+            <div class="bar-stat">
+              <div class="bar-stat-val">{{ bars.codes || 0 }}</div>
+              <div class="bar-stat-label">标的数</div>
+            </div>
+            <div class="bar-stat">
+              <div class="bar-stat-val">{{ bars.size_mb || 0 }}<span class="bar-unit">MB</span></div>
+              <div class="bar-stat-label">占用空间</div>
+            </div>
+            <div class="bar-stat">
+              <div class="bar-stat-val bar-stat-date">{{ bars.oldest || '—' }}</div>
+              <div class="bar-stat-label">最早日期</div>
+            </div>
+            <div class="bar-stat">
+              <div class="bar-stat-val bar-stat-date">{{ bars.newest || '—' }}</div>
+              <div class="bar-stat-label">最新日期</div>
+            </div>
+          </div>
+          <div style="background:rgba(0,200,220,0.06);border:1px solid rgba(0,200,220,0.18);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
+            💾 <b style="color:var(--cyan,#22d3ee)">为什么要建库</b>：历史日线是不变的数据，以前只存在内存里，后端一重启就全量重拉，同一批数据反复请求几百次 —— 这正是被行情源限流的原因。建库后每天最多补一根当日 K 线，实测冷启动取数从 0.88s 降到 0.01s。一只标的 3 年约 0.08 MB，几十只标的十年也就十几 MB。
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select class="cfg-input" v-model.number="barYears" style="width:120px">
+              <option :value="1">1 年</option>
+              <option :value="3">3 年</option>
+              <option :value="5">5 年</option>
+              <option :value="10">10 年</option>
+            </select>
+            <button class="btn btn-ghost" style="flex:1" :disabled="warming" @click="loadBars">刷新库存</button>
+            <button class="btn btn-primary" style="flex:2" :disabled="warming" @click="warmupBars">
+              {{ warming ? '预热中，请稍候…' : '预热 K线库（自选池 + 持仓）' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- 邮件推送 -->
       <div class="card">
         <div class="card-header" data-tip="分析完成后自动将 AI 报告发送到指定邮箱，内容由 AI 二次优化，带教学解释">
@@ -406,6 +455,9 @@ const modeConfig = ref({
 const email     = ref({ enabled:false, sender:'', password:'', receiver:'', smtp_host:'smtp.qq.com', smtp_port:465 })
 const showEmailPwd = ref(false)
 const testingEmail = ref(false)
+const bars      = ref({})           // K线本地库存统计
+const barYears  = ref(3)
+const warming   = ref(false)
 const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false, email:false })
 const apiKeys   = ref({})
 const currentApiKey = ref('')
@@ -546,7 +598,31 @@ onMounted(async () => {
     const er = await api.getEmailConfig()
     email.value = { ...email.value, ...er.data, password: '' }  // 密码不回填（脱敏）
   } catch {}
+  loadBars()
 })
+
+async function loadBars() {
+  try {
+    const r = await fetch('/api/bars/stats')
+    bars.value = await r.json()
+  } catch {}
+}
+
+async function warmupBars() {
+  warming.value = true
+  try {
+    const r = await fetch('/api/bars/warmup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ years: barYears.value }),
+    })
+    const d = await r.json()
+    showToast(d.message || '预热完成')
+    await loadBars()
+  } catch (e) {
+    toastStore.error('预热失败：' + e)
+  } finally { warming.value = false }
+}
 
 function showToast(msg) {
   if (/失败|错误|无效|不能|请/.test(msg)) toastStore.error(msg)
@@ -713,5 +789,12 @@ async function saveRisk() {
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
 .email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
+.bar-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
+.bar-stat { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px 10px;text-align:center; }
+.bar-stat-val { font-family:var(--font-num);font-size:20px;font-weight:600;color:var(--amber);line-height:1.2; }
+.bar-stat-date { font-size:13px;color:var(--text); }
+.bar-unit { font-size:12px;color:var(--text-dim);margin-left:2px; }
+.bar-stat-label { font-size:11px;color:var(--text-dim);margin-top:5px; }
+@media (max-width:900px) { .bar-stats { grid-template-columns:repeat(2,1fr); } }
 @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 </style>
