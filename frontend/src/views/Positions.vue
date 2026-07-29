@@ -33,21 +33,33 @@
             <th data-tip="浮动盈亏">盈亏</th>
           </tr></thead>
           <tbody>
-            <tr v-for="pos in positions" :key="pos.stock_code">
-              <td class="num amber">{{ pos.stock_code }}</td>
-              <td>{{ pos.stock_name || '-' }}</td>
-              <td class="num">{{ pos.quantity }}</td>
-              <td class="num" :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
-                {{ pos.available }}
-              </td>
-              <td class="num">{{ pos.cost_price.toFixed(2) }}</td>
-              <td class="num">{{ pos.current_price.toFixed(2) }}</td>
-              <td class="num">{{ fmt(pos.market_value) }}</td>
-              <td>
-                <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
-                <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
-              </td>
-            </tr>
+            <template v-for="pos in positions" :key="pos.stock_code">
+              <tr class="row-click" :class="{ open: expanded === pos.stock_code }"
+                @click="toggle(pos.stock_code)">
+                <td class="num amber">
+                  <span class="row-caret">{{ expanded === pos.stock_code ? '▾' : '▸' }}</span>
+                  {{ pos.stock_code }}
+                </td>
+                <td>{{ pos.stock_name || '-' }}</td>
+                <td class="num">{{ pos.quantity }}</td>
+                <td class="num" :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
+                  {{ pos.available }}
+                </td>
+                <td class="num">{{ pos.cost_price.toFixed(2) }}</td>
+                <td class="num">{{ pos.current_price.toFixed(2) }}</td>
+                <td class="num">{{ fmt(pos.market_value) }}</td>
+                <td>
+                  <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
+                  <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
+                </td>
+              </tr>
+              <tr v-if="expanded === pos.stock_code" class="row-chart">
+                <td colspan="8">
+                  <KlineChart :code="pos.stock_code" :height="300"
+                    :marks="[{ label:'成本', value: pos.cost_price, color:'amber' }]" />
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
 
@@ -61,21 +73,33 @@
             <th data-tip="持仓盈亏%">盈亏%</th><th>更新时间</th>
           </tr></thead>
           <tbody>
-            <tr v-for="h in realHoldings" :key="h.id">
-              <td><span class="tag tag-hold" style="font-size:10px">{{ h.module }}</span></td>
-              <td class="num amber">{{ h.stock_code }}</td>
-              <td>{{ h.stock_name || '-' }}</td>
-              <td class="num">{{ h.count ?? '-' }}</td>
-              <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
-              <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
-              <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
-              <td class="num" style="color:var(--text-dim)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
-              <td class="num" :class="pnlCls(h.change_pct)"
-                :data-tip="`成本价 ${h.avg_cost?.toFixed(4)}，当前盈亏 ${h.change_pct?.toFixed(2)}%`">
-                {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
-              </td>
-              <td style="font-size:11px;color:var(--text-dim)">{{ h.last_update?.slice(0,16)||'-' }}</td>
-            </tr>
+            <template v-for="h in realHoldings" :key="h.id">
+              <tr class="row-click" :class="{ open: expanded === h.stock_code }"
+                @click="toggle(h.stock_code)">
+                <td><span class="tag tag-hold" style="font-size:10px">{{ h.module }}</span></td>
+                <td class="num amber">
+                  <span class="row-caret">{{ expanded === h.stock_code ? '▾' : '▸' }}</span>
+                  {{ h.stock_code }}
+                </td>
+                <td>{{ h.stock_name || '-' }}</td>
+                <td class="num">{{ h.count ?? '-' }}</td>
+                <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
+                <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
+                <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
+                <td class="num" style="color:var(--text-dim)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
+                <td class="num" :class="pnlCls(h.change_pct)"
+                  :data-tip="`成本价 ${h.avg_cost?.toFixed(4)}，当前盈亏 ${h.change_pct?.toFixed(2)}%`">
+                  {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
+                </td>
+                <td style="font-size:11px;color:var(--text-dim)">{{ h.last_update?.slice(0,16)||'-' }}</td>
+              </tr>
+              <tr v-if="expanded === h.stock_code" class="row-chart">
+                <td colspan="10">
+                  <KlineChart :code="String(h.stock_code)" :height="300"
+                    :marks="[{ label:'成本', value: h.avg_cost, color:'amber' }]" />
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
 
@@ -111,6 +135,7 @@ import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
 import PieChart from '../components/charts/PieChart.vue'
+import KlineChart from '../components/charts/KlineChart.vue'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -122,6 +147,12 @@ const realHoldings = ref([])
 const realModules  = ref([])
 const realModule   = ref('')
 const syncing      = ref(false)
+const expanded     = ref(null)          // 展开K线的持仓代码
+
+function toggle(code) {
+  const c = String(code)
+  expanded.value = expanded.value === c ? null : c
+}
 
 onMounted(() => { store.fetch(); loadReal() })
 
@@ -190,4 +221,9 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 .fund-row:last-child { border-bottom:none; }
 .fund-row strong { color:var(--text);font-weight:500; }
 .mini-select { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;color:var(--text-dim);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
+.row-click { cursor:pointer;transition:background .15s; }
+.row-click:hover { background:rgba(240,165,0,0.04); }
+.row-click.open { background:rgba(240,165,0,0.07); }
+.row-caret { display:inline-block;width:12px;color:var(--text-dim);font-size:10px; }
+.row-chart > td { padding:10px 16px 14px !important;background:var(--bg); }
 </style>

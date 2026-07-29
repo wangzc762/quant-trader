@@ -1,0 +1,286 @@
+<template>
+  <div class="kline-wrap" :style="{ height: height + 'px' }">
+    <div v-if="loading" class="kline-state">加载 K 线…</div>
+    <div v-else-if="error" class="kline-state kline-err">{{ error }}</div>
+    <template v-else>
+      <div class="kline-head">
+        <span class="kh-name">{{ meta.name }}</span>
+        <span class="kh-code">{{ meta.code }}</span>
+        <span class="kh-price" :class="lastChg >= 0 ? 'up' : 'down'">
+          {{ lastClose.toFixed(precision) }}
+        </span>
+        <span class="kh-chg" :class="lastChg >= 0 ? 'up' : 'down'">
+          {{ lastChg >= 0 ? '+' : '' }}{{ lastChg.toFixed(2) }}%
+        </span>
+        <span class="kh-spacer"></span>
+        <button v-for="d in RANGES" :key="d.v" class="kh-range"
+          :class="{ on: days === d.v }" @click="days = d.v">{{ d.t }}</button>
+      </div>
+      <v-chart class="kline-chart" :option="option" :theme="null" autoresize />
+    </template>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, watch, onMounted } from 'vue'
+import { use } from 'echarts/core'
+import { CandlestickChart, LineChart, BarChart } from 'echarts/charts'
+import {
+  GridComponent, TooltipComponent, AxisPointerComponent,
+  DataZoomComponent, MarkLineComponent, LegendComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import VChart from 'vue-echarts'
+import { useThemeStore } from '../../stores/theme'
+
+use([CandlestickChart, LineChart, BarChart, GridComponent, TooltipComponent,
+  AxisPointerComponent, DataZoomComponent, MarkLineComponent, LegendComponent,
+  CanvasRenderer])
+
+const RANGES = [{ t: '3月', v: 60 }, { t: '6月', v: 120 }, { t: '1年', v: 250 }, { t: '2年', v: 500 }]
+const HEAD_H = 29          // .kline-head 实测高度，图表画布 = height - HEAD_H
+
+const props = defineProps({
+  code:       { type: String, required: true },
+  type:       { type: String, default: null },
+  height:     { type: Number, default: 340 },
+  /** 横向标记线：[{ label:'成本', value:12.34, color:'amber'|'red'|'green'|'dim' }] */
+  marks:      { type: Array, default: () => [] },
+  /** 纵向标记线：信号/建仓当天 */
+  markDate:   { type: String, default: null },
+  showVolume: { type: Boolean, default: true },
+})
+
+const theme   = useThemeStore()
+const days    = ref(120)
+const bars    = ref([])
+const meta    = ref({ code: props.code, name: props.code })
+const loading = ref(true)
+const error   = ref('')
+
+// 主题色从 CSS 变量读，亮/暗两套自动跟随
+const css = (name, fallback) => {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  return v || fallback
+}
+const palette = computed(() => {
+  theme.isDark    // 依赖主题，切换时重算
+  return {
+    up:    css('--red', '#ff3d6e'),      // A股习惯：红涨绿跌
+    down:  css('--green', '#00e5a0'),
+    amber: css('--amber', '#f0a500'),
+    text:  css('--text', '#c8d4e8'),
+    dim:   css('--text-dim', '#5a6a84'),
+    bg2:   css('--bg2', '#0d1424'),
+    border: css('--border', 'rgba(240,165,0,0.15)'),
+  }
+})
+
+// ETF 价格是 1.187 这种，个股是 1321.00，小数位要分开处理
+const precision = computed(() => (lastClose.value < 10 ? 3 : 2))
+const lastClose = computed(() => bars.value.at(-1)?.close ?? 0)
+const lastChg = computed(() => {
+  const n = bars.value.length
+  if (n < 2) return 0
+  const prev = bars.value[n - 2].close
+  return prev ? (bars.value[n - 1].close - prev) / prev * 100 : 0
+})
+
+function ma(n) {
+  const out = []
+  for (let i = 0; i < bars.value.length; i++) {
+    if (i < n - 1) { out.push('-'); continue }
+    let s = 0
+    for (let j = 0; j < n; j++) s += bars.value[i - j].close
+    out.push(+(s / n).toFixed(3))
+  }
+  return out
+}
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    const q = new URLSearchParams({ days: String(days.value) })
+    if (props.type) q.set('type', props.type)
+    const r = await fetch(`/api/bars/${props.code}?${q}`)
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}))
+      throw new Error(d.detail || `HTTP ${r.status}`)
+    }
+    const d = await r.json()
+    bars.value = d.bars || []
+    meta.value = { code: d.code, name: d.name }
+    if (!bars.value.length) error.value = '暂无 K 线数据'
+  } catch (e) {
+    error.value = 'K 线加载失败：' + (e.message || e)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
+watch(() => [props.code, days.value], load)
+
+const option = computed(() => {
+  const p = palette.value
+  const dates = bars.value.map(b => b.date)
+  // ECharts 蜡烛图数据顺序：[开, 收, 低, 高]
+  const candles = bars.value.map(b => [b.open, b.close, b.low, b.high])
+  const vols = bars.value.map((b, i) => ({
+    value: b.volume,
+    itemStyle: { color: b.close >= b.open ? p.up + '66' : p.down + '66' },
+  }))
+  const volH = props.showVolume ? 58 : 0
+  // height 是整个组件的高，图表画布还要扣掉顶部那行标题
+  const chartH = props.height - HEAD_H
+
+  const markLines = props.marks
+    .filter(m => m.value != null && isFinite(m.value))
+    .map(m => ({
+      yAxis: m.value,
+      label: {
+        formatter: `${m.label} ${(+m.value).toFixed(precision.value)}`,
+        position: 'insideEndTop', color: p[m.color] || p.amber,
+        fontSize: 10, fontFamily: 'DM Mono',
+      },
+      lineStyle: { color: p[m.color] || p.amber, type: 'dashed', width: 1 },
+    }))
+  if (props.markDate && dates.includes(props.markDate)) {
+    markLines.push({
+      xAxis: props.markDate,
+      label: { formatter: '信号', position: 'start', color: p.amber, fontSize: 10 },
+      lineStyle: { color: p.amber, type: 'dotted', width: 1.5 },
+    })
+  }
+
+  const axisLabel = { color: p.dim, fontSize: 10, fontFamily: 'DM Mono' }
+  const splitLine = { lineStyle: { color: p.border, type: 'dashed', opacity: .5 } }
+
+  return {
+    backgroundColor: 'transparent',
+    animation: false,
+    legend: {
+      data: ['MA5', 'MA10', 'MA20'], top: 0, right: 8, itemWidth: 14, itemHeight: 2,
+      textStyle: { color: p.dim, fontSize: 10, fontFamily: 'DM Mono' },
+    },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'cross', lineStyle: { color: p.dim, type: 'dashed' } },
+      backgroundColor: p.bg2, borderColor: p.border,
+      textStyle: { color: p.text, fontFamily: 'DM Mono', fontSize: 11 },
+      formatter: ps => {
+        const k = ps.find(x => x.seriesType === 'candlestick')
+        if (!k) return ''
+        const [o, c, l, h] = k.data.slice(1)
+        const i = k.dataIndex
+        const prev = i > 0 ? bars.value[i - 1].close : o
+        const chg = prev ? (c - prev) / prev * 100 : 0
+        const col = chg >= 0 ? p.up : p.down
+        const f = v => (+v).toFixed(precision.value)
+        const mas = ps.filter(x => x.seriesType === 'line' && x.value !== '-')
+          .map(x => `<span style="color:${x.color}">${x.seriesName} ${f(x.value)}</span>`).join('　')
+        return `<div style="font-size:10px;color:${p.dim};margin-bottom:5px">${k.name}</div>
+          <div style="display:grid;grid-template-columns:auto auto;gap:2px 14px">
+            <span style="color:${p.dim}">开</span><span>${f(o)}</span>
+            <span style="color:${p.dim}">高</span><span>${f(h)}</span>
+            <span style="color:${p.dim}">低</span><span>${f(l)}</span>
+            <span style="color:${p.dim}">收</span><span style="color:${col};font-weight:600">${f(c)}</span>
+            <span style="color:${p.dim}">涨跌</span><span style="color:${col}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</span>
+          </div>${mas ? `<div style="margin-top:5px;font-size:10px">${mas}</div>` : ''}`
+      },
+    },
+    axisPointer: { link: [{ xAxisIndex: 'all' }] },
+    grid: [
+      { left: 52, right: 14, top: 18, height: chartH - 46 - volH },
+      ...(props.showVolume
+        ? [{ left: 52, right: 14, top: chartH - 20 - volH, height: volH - 16 }]
+        : []),
+    ],
+    xAxis: [
+      {
+        type: 'category', data: dates, boundaryGap: true,
+        axisLabel: props.showVolume ? { show: false } : axisLabel,
+        axisLine: { lineStyle: { color: p.border } },
+        splitLine: { show: false },
+      },
+      ...(props.showVolume
+        ? [{
+            type: 'category', data: dates, gridIndex: 1, boundaryGap: true,
+            axisLabel, axisLine: { lineStyle: { color: p.border } },
+            splitLine: { show: false },
+          }]
+        : []),
+    ],
+    yAxis: [
+      {
+        scale: true, position: 'left',
+        axisLabel: { ...axisLabel, formatter: v => (+v).toFixed(precision.value) },
+        splitLine,
+      },
+      ...(props.showVolume
+        ? [{
+            scale: true, gridIndex: 1, splitNumber: 2,
+            axisLabel: { ...axisLabel, formatter: v => (v >= 1e8 ? (v / 1e8).toFixed(1) + '亿'
+                                                       : v >= 1e4 ? (v / 1e4).toFixed(0) + '万' : v) },
+            splitLine: { show: false },
+          }]
+        : []),
+    ],
+    dataZoom: [
+      { type: 'inside', xAxisIndex: props.showVolume ? [0, 1] : [0], start: 40, end: 100 },
+      {
+        type: 'slider', xAxisIndex: props.showVolume ? [0, 1] : [0],
+        bottom: 2, height: 14, start: 40, end: 100,
+        borderColor: p.border, fillerColor: p.amber + '22',
+        handleStyle: { color: p.amber }, moveHandleSize: 3,
+        textStyle: { color: p.dim, fontSize: 9, fontFamily: 'DM Mono' },
+        dataBackground: { lineStyle: { color: p.dim, opacity: .4 }, areaStyle: { color: p.dim, opacity: .15 } },
+        selectedDataBackground: { lineStyle: { color: p.amber }, areaStyle: { color: p.amber, opacity: .2 } },
+      },
+    ],
+    series: [
+      {
+        name: 'K线', type: 'candlestick', data: candles,
+        itemStyle: {
+          color: p.up, color0: p.down,           // 阳线实心红 / 阴线实心绿
+          borderColor: p.up, borderColor0: p.down,
+        },
+        markLine: markLines.length
+          ? { symbol: 'none', silent: true, data: markLines }
+          : undefined,
+      },
+      { name: 'MA5',  type: 'line', data: ma(5),  smooth: true, symbol: 'none',
+        lineStyle: { width: 1, color: p.amber } },
+      { name: 'MA10', type: 'line', data: ma(10), smooth: true, symbol: 'none',
+        lineStyle: { width: 1, color: '#4a9eff' } },
+      { name: 'MA20', type: 'line', data: ma(20), smooth: true, symbol: 'none',
+        lineStyle: { width: 1, color: '#b07cff' } },
+      ...(props.showVolume
+        ? [{ name: '成交量', type: 'bar', data: vols, xAxisIndex: 1, yAxisIndex: 1 }]
+        : []),
+    ],
+  }
+})
+</script>
+
+<style scoped>
+.kline-wrap { position:relative;width:100%;display:flex;flex-direction:column; }
+.kline-chart { flex:1;min-height:0; }
+.kline-state { flex:1;display:flex;align-items:center;justify-content:center;
+  color:var(--text-dim);font-size:12px;font-family:var(--font-num); }
+.kline-err { color:var(--text-dim); }
+.kline-head { display:flex;align-items:baseline;gap:8px;padding:0 4px 6px;flex-wrap:wrap; }
+.kh-name { font-size:13px;font-weight:600;color:var(--text); }
+.kh-code { font-size:11px;color:var(--text-dim);font-family:var(--font-num); }
+.kh-price { font-size:16px;font-weight:600;font-family:var(--font-num); }
+.kh-chg { font-size:12px;font-family:var(--font-num); }
+.up { color:var(--red); }
+.down { color:var(--green); }
+.kh-spacer { flex:1; }
+.kh-range { background:transparent;border:1px solid var(--border);color:var(--text-dim);
+  border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;transition:all .15s;
+  font-family:var(--font-num); }
+.kh-range:hover { color:var(--amber); }
+.kh-range.on { background:rgba(240,165,0,0.12);border-color:var(--amber);color:var(--amber); }
+</style>

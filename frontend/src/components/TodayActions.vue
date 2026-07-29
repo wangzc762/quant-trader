@@ -112,6 +112,13 @@
               </div>
             </div>
 
+            <!-- K线：把目标价/止损位画在图上，比数字直观 -->
+            <div class="tm-section">
+              <div class="tm-label">📈 日线走势</div>
+              <KlineChart :code="selected.item.code" :height="260"
+                :marks="klineMarks(selected)" :markDate="signalDate(selected)" />
+            </div>
+
             <!-- 一句话建议 -->
             <div class="tm-section">
               <div class="tm-label">{{ whyLabel(selected.cat) }}</div>
@@ -154,6 +161,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
+import KlineChart from './charts/KlineChart.vue'
 import { useModeStore } from '../stores/mode'
 import { usePortfolioStore } from '../stores/portfolio'
 
@@ -189,6 +197,25 @@ const whyLabel = cat => ({
   sell: '为什么建议卖出', buy: '为什么建议买入',
   watch: '为什么需要关注', blocked: '为什么 AI 想买却被拦下',
 }[cat] || '决策说明')
+
+/** K线上要画的横线：成本/现价/目标价/止损，按类别取有意义的那几条 */
+function klineMarks(sel) {
+  const a = sel.item, out = []
+  const num = v => (v == null || v === '' ? null : +v)
+  if (num(a.cost_price)) out.push({ label: '成本', value: num(a.cost_price), color: 'dim' })
+  if (num(a.target_price)) {
+    out.push({ label: sel.cat === 'sell' ? '参考价' : '目标价',
+               value: num(a.target_price), color: 'red' })
+  }
+  if (num(a.stop_line)) out.push({ label: '止损', value: num(a.stop_line), color: 'green' })
+  return out
+}
+
+/** 信号产生当天，在图上竖一条线 */
+function signalDate(sel) {
+  const t = sel.item.created_at
+  return t ? String(t).slice(0, 10) : null
+}
 
 function metrics(sel) {
   const a = sel.item, out = []
@@ -259,7 +286,7 @@ defineExpose({ load })
 
 /* 详情弹窗 */
 .ta-mask { position:fixed;inset:0;z-index:900;background:rgba(0,0,0,0.55);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:24px; }
-.ta-modal { width:min(560px, 94vw);max-height:86vh;display:flex;flex-direction:column;background:var(--bg2);border:1px solid var(--border);border-radius:12px;box-shadow:0 16px 50px rgba(0,0,0,0.5);overflow:hidden; }
+.ta-modal { width:min(680px, 94vw);max-height:86vh;display:flex;flex-direction:column;background:var(--bg2);border:1px solid var(--border);border-radius:12px;box-shadow:0 16px 50px rgba(0,0,0,0.5);overflow:hidden; }
 .ta-modal-head { display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border); }
 .ta-modal-head.sell  { border-top:3px solid var(--green); }
 .ta-modal-head.buy   { border-top:3px solid var(--red); }

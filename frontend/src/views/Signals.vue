@@ -146,6 +146,12 @@
                       </div>
                       <div v-if="s.candidate_detail?.money_rule" class="money-rule">{{ s.candidate_detail.money_rule }}</div>
                     </div>
+                    <div class="kline-box">
+                      <div class="section-label">日线走势（虚线为信号当天）</div>
+                      <KlineChart :code="String(s.stock_code)" :height="280"
+                        :markDate="(s.created_at || '').slice(0, 10)"
+                        :marks="s.target_price ? [{ label:'目标价', value:s.target_price, color:'red' }] : []" />
+                    </div>
                     <div class="reason-box">
                       <div class="section-label">AI 分析原文</div>
                       <p>{{ s.reasoning || '暂无分析内容' }}</p>
@@ -196,6 +202,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
+import KlineChart from '../components/charts/KlineChart.vue'
 import { useModeStore } from '../stores/mode'
 
 const signals    = ref([])
@@ -341,8 +348,10 @@ const actionAdvice = a => {
 .section-label { margin-bottom:8px;color:var(--text-dim);font-size:11px;font-family:var(--font-num);letter-spacing:1px;text-transform:uppercase; }
 .decision-box,
 .candidate-box,
+.kline-box,
 .reason-box,
 .reject-box { border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:rgba(255,255,255,0.03); }
+.kline-box { margin-bottom:12px; }
 .decision-box { margin-bottom:12px;background:rgba(240,165,0,0.05); }
 .decision-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px; }
 .candidate-box { margin-bottom:12px; }

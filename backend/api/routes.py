@@ -1468,3 +1468,80 @@ async def bars_warmup(body: dict | None = None):
     from backend.engine.bar_store import warmup
     years = int((body or {}).get("years", 3))
     return warmup(years=years)
+
+
+@router.get("/bars/{code}")
+async def bars_detail(code: str, days: int = 120, type: str | None = None,
+                      with_signals: bool = False):
+    """某只标的的日线，供前端画 K 线图。
+
+    读库优先；库里没有或已过期才联网补齐（走的是同一套持久化逻辑）。
+    with_signals=true 时附带 8 因子评分，用于行情页。
+    """
+    from datetime import datetime, timedelta
+    from backend.engine import bar_store
+    from backend.engine.qbot_strategies import _fetch_daily_bars
+
+    symbol = str(code).split(".")[0].zfill(6)
+    days = max(20, min(days, 1200))
+    itype = type or bar_store.guess_type(symbol)
+
+    # 触发一次取数：命中库存就是纯读库，缺了才补今天那几根
+    try:
+        _fetch_daily_bars(symbol, itype)
+    except Exception as e:
+        logger.warning("取 %s K线失败: %s", symbol, e)
+
+    # 日历天要放宽，不然 120 个交易日只会取到 ~80 根
+    start = (datetime.now() - timedelta(days=int(days * 1.6) + 30)).strftime("%Y-%m-%d")
+    df = bar_store.load_bars(symbol, start=start)
+    if df is None or len(df) == 0:
+        raise HTTPException(404, f"{symbol} 暂无K线数据")
+
+    df = df.tail(days)
+    bars = [
+        {
+            "date": str(r["date"]),
+            "open": float(r["open"]), "high": float(r["high"]),
+            "low": float(r["low"]), "close": float(r["close"]),
+            "volume": float(r["volume"]) if r.get("volume") == r.get("volume") else 0,
+        }
+        for _, r in df.iterrows()
+    ]
+
+    result = {"code": symbol, "name": _bar_name(symbol), "bars": bars,
+              "count": len(bars), "instrument_type": itype}
+
+    if with_signals:
+        try:
+            from backend.engine.qbot_strategies import evaluate_symbol
+            ev = evaluate_symbol(symbol, instrument_type=itype)
+            result["score"] = ev.get("score")
+            result["signals"] = ev.get("signals", [])
+        except Exception as e:
+            logger.warning("评估 %s 失败: %s", symbol, e)
+    return result
+
+
+def _bar_name(symbol: str) -> str:
+    """尽量给出标的名称：先看自选池，再看持仓，最后问行情。"""
+    try:
+        from backend.config import get_watchlist
+        for w in get_watchlist():
+            if str(w.get("code", "")).split(".")[0].zfill(6) == symbol:
+                return w.get("name") or symbol
+    except Exception:
+        pass
+    try:
+        from backend.mysql_db import get_holdings
+        for h in get_holdings():
+            if str(h.get("stock_code", "")).zfill(6) == symbol:
+                return h.get("stock_name") or symbol
+    except Exception:
+        pass
+    try:
+        from backend.feed import get_batch_quotes
+        q = get_batch_quotes([symbol]).get(symbol) or {}
+        return q.get("name") or symbol
+    except Exception:
+        return symbol
