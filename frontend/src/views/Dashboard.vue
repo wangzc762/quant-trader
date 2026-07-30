@@ -142,6 +142,7 @@ import StatCard      from '../components/StatCard.vue'
 import SignalPanel   from '../components/SignalPanel.vue'
 import HoldingsTable from '../components/HoldingsTable.vue'
 import TodayActions  from '../components/TodayActions.vue'
+import { useEscClose } from '../composables/useEscClose'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -156,6 +157,7 @@ const syncing   = ref(false)
 const statusMsg = ref('')
 // 资金管理
 const showCashModal = ref(false)
+useEscClose(showCashModal, () => { showCashModal.value = false })
 const cashAction    = ref('deposit')
 const cashAmount    = ref(null)
 const cashLoading   = ref(false)

@@ -193,7 +193,12 @@
         </div>
 
         <div v-if="ic.factors?.length" class="ic-actions">
-          <button class="btn btn-primary" @click="applyIcWeights">⚡ 按 IC 建议设置权重</button>
+          <button class="btn btn-primary" :disabled="icUnreliable"
+            :data-tip="icUnreliable ? icUnreliableWhy : undefined"
+            @click="applyIcWeights">⚡ 按 IC 建议设置权重</button>
+          <span v-if="icUnreliable" class="ic-blocked">
+            ⚠ 本次结果样本太小，不能拿来调权重：{{ icUnreliableWhy }}
+          </span>
           <span class="ic-hint">
             经验阈值：|IC|≥0.05 有效 · ≥0.03 弱有效 · &lt;0.02 接近噪音 · ICIR&gt;0.3 稳定。
             <b>反向因子</b>说明它有预测力但方向与当前投票相反，直接加权会起反作用，建议先关闭。
@@ -368,7 +373,30 @@ async function runIC() {
   }
 }
 
+// 样本太小时 IC 基本是噪音，按它调权重会悄悄把策略调坏 —— 直接禁掉按钮，
+// 光给个警告不够，那个警告很容易被划过去。阈值与后端 factor_ic 保持一致。
+const IC_MIN_UNIVERSE = 8
+const IC_MIN_DATES = 10
+
+const icUnreliableWhy = computed(() => {
+  const m = ic.value.meta
+  if (!m) return ''
+  const why = []
+  if ((m.universe_size ?? 0) < IC_MIN_UNIVERSE) {
+    why.push(`标的池只有 ${m.universe_size} 只（横截面 IC 需要 ${IC_MIN_UNIVERSE} 只以上，建议 15 只跨行业）`)
+  }
+  if ((m.sample_dates ?? 0) < IC_MIN_DATES) {
+    why.push(`采样日只有 ${m.sample_dates} 个（需要 ${IC_MIN_DATES} 个以上，建议区间放宽到 6 个月）`)
+  }
+  return why.join('；')
+})
+const icUnreliable = computed(() => !!icUnreliableWhy.value)
+
 function applyIcWeights() {
+  if (icUnreliable.value) {          // 兜一道，防止绕过按钮禁用状态被调用
+    toast.error('样本太小，IC 结果不可靠：' + icUnreliableWhy.value)
+    return
+  }
   const map = {}
   for (const f of ic.value.factors || []) map[f.name] = f.suggest_weight
   let on = 0, off = 0
@@ -701,6 +729,9 @@ function applyParams(params) {
 .ic-actions { display:flex;align-items:flex-start;gap:14px;margin-top:14px;flex-wrap:wrap; }
 .ic-hint { flex:1;min-width:240px;font-size:11px;color:var(--text-dim);line-height:1.7; }
 .ic-hint b { color:#c77dff; }
+.ic-blocked { width:100%;font-size:12px;line-height:1.6;color:var(--text);
+  background:rgba(255,61,110,0.07);border:1px solid rgba(255,61,110,0.25);
+  border-radius:6px;padding:9px 12px;order:-1; }
 
 /* 网格搜索 */
 .grid-hint { font-size:11px;color:var(--text-dim);margin:2px 0 10px; }

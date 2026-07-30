@@ -162,6 +162,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
 import KlineChart from './charts/KlineChart.vue'
+import { useEscClose } from '../composables/useEscClose'
 import { useModeStore } from '../stores/mode'
 import { usePortfolioStore } from '../stores/portfolio'
 
@@ -186,6 +187,7 @@ const money = v => Number(v || 0) > 0 ? `¥${Number(v).toLocaleString('zh-CN', {
 
 // ── 详情弹窗 ──────────────────────────────────────────
 const selected = ref(null)   // { item, cat }
+useEscClose(() => selected.value !== null, () => { selected.value = null })
 function openDetail(item, cat) { selected.value = { item, cat } }
 
 const catLabel = (cat, item) => ({
