@@ -102,7 +102,8 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { createWS, api } from './api'
 import { usePortfolioStore } from './stores/portfolio'
 import { useThemeStore } from './stores/theme'
@@ -117,6 +118,7 @@ import ToastHost from './components/ToastHost.vue'
 const wsConnected   = ref(false)
 const currentTime   = ref('')
 const store         = usePortfolioStore()
+const route         = useRoute()
 const theme         = useThemeStore()
 const modeStore     = useModeStore()
 const progressStore = useProgressStore()
@@ -219,6 +221,8 @@ const stripEta = computed(() => {
 // 窄屏抽屉。宽屏时侧栏常驻，这个状态不参与布局
 const navOpen = ref(false)
 useEscClose(navOpen, () => { navOpen.value = false })
+// 路由一变就收起：比只在 nav-item 上挂 @click 稳，程序化跳转也能覆盖
+watch(() => route.path, () => { navOpen.value = false })
 
 // ── 行情源限流状态 ──────────────────────────────────────────
 // 之前被东财限流时，K线库悄悄停更、资金流因子缺失，界面上完全看不出原因，
@@ -309,7 +313,8 @@ onUnmounted(() => {
 body { background:var(--bg); color:var(--text); font-family:var(--font-ui); transition:background .25s,color .25s; }
 a { text-decoration:none; color:inherit; }
 
-.terminal-root { display:flex; height:100vh; overflow:hidden; }
+/* dvh 而不是 vh：手机浏览器地址栏收放时 vh 不变，页面会被顶出去一截 */
+.terminal-root { display:flex; height:100vh; height:100dvh; overflow:hidden; }
 .bg-grid {
   position:fixed; inset:0; z-index:0; pointer-events:none;
   background-image: linear-gradient(rgba(240,165,0,0.025) 1px,transparent 1px),

@@ -652,10 +652,13 @@ function applyParams(params) {
 </script>
 
 <style scoped>
-.lab-grid { display:grid;grid-template-columns:5fr 7fr;gap:16px;margin-bottom:16px; }
-.lab-col { display:flex;flex-direction:column;gap:16px; }
+/* 用 minmax(0,Nfr) 而不是 Nfr：1fr 的下限是 min-content，
+   因子行里的滑块会把整列顶到 366px —— 375px 的屏刚好看不出来，
+   360px 的安卓机就溢出了 */
+.lab-grid { display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:16px;margin-bottom:16px; }
+.lab-col { display:flex;flex-direction:column;gap:16px;min-width:0; }
 .lab-grid .card { margin-bottom:0; }
-@media (max-width:1100px) { .lab-grid { grid-template-columns:1fr; } }
+@media (max-width:1100px) { .lab-grid { grid-template-columns:minmax(0,1fr); } }
 
 /* 因子行 */
 .factor-row { display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,0.04); }
@@ -663,7 +666,7 @@ function applyParams(params) {
 .factor-toggle { display:flex;align-items:center;gap:8px;width:130px;flex-shrink:0;cursor:pointer; }
 .factor-toggle input { accent-color:var(--amber);cursor:pointer; }
 .factor-name { font-size:13px; }
-.factor-slider { flex:1;accent-color:var(--amber);cursor:pointer;height:4px; }
+.factor-slider { flex:1;min-width:0;accent-color:var(--amber);cursor:pointer;height:4px; }
 .factor-slider:disabled { opacity:.3;cursor:not-allowed; }
 .factor-weight { width:34px;text-align:right;font-size:13px;color:var(--amber); }
 .factor-weight.dim { color:var(--text-dim);opacity:.5; }
@@ -695,8 +698,13 @@ function applyParams(params) {
 .btn-del:hover { color:var(--red); }
 
 /* 回测结果指标 */
-.bt-metrics { display:grid;grid-template-columns:repeat(8,1fr);gap:10px;margin-top:14px; }
-@media (max-width:1100px) { .bt-metrics { grid-template-columns:repeat(4,1fr); } }
+.bt-metrics { display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:10px;margin-top:14px; }
+@media (max-width:1100px) { .bt-metrics { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+@media (max-width:560px) {
+  .bt-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .param-grid { grid-template-columns:minmax(0,1fr); }
+  .factor-toggle { width:104px; }        /* 因子名占太宽会把滑块挤没 */
+}
 .bt-metric { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px 6px;background:rgba(255,255,255,0.02); }
 .bt-metric label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
 .bt-metric strong { font-size:16px;font-family:var(--font-num); }

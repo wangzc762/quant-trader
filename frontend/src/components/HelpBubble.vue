@@ -101,7 +101,8 @@ function onPointerUp() {
 const panelStyle = computed(() => {
   const onRight = pos.value.x + BUBBLE / 2 > window.innerWidth / 2
   const onBottom = pos.value.y + BUBBLE / 2 > window.innerHeight / 2
-  const style = { width: PANEL_W + 'px' }
+  // 手机上 400px 比视口还宽，面板会被裁掉一截
+  const style = { width: Math.min(PANEL_W, window.innerWidth - MARGIN * 2) + 'px' }
   if (onRight) style.right = Math.max(window.innerWidth - pos.value.x - BUBBLE, MARGIN) + 'px'
   else         style.left  = Math.max(pos.value.x, MARGIN) + 'px'
   if (onBottom) style.bottom = Math.max(window.innerHeight - pos.value.y + 10, MARGIN) + 'px'
