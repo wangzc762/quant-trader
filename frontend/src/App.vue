@@ -1,6 +1,9 @@
 <template>
-  <div class="terminal-root">
+  <div class="terminal-root" :class="{ 'nav-open': navOpen }">
     <div class="bg-grid"></div>
+
+    <!-- 抽屉遮罩：仅窄屏出现 -->
+    <div class="nav-scrim" @click="navOpen = false"></div>
 
     <aside class="sidebar">
       <div class="logo">
@@ -14,18 +17,19 @@
       <!-- 模式切换 -->
       <div class="mode-switcher">
         <button class="mode-btn" :class="{ active: modeStore.mode === 'sim' }"
-          @click="modeStore.setMode('sim')">
-          <span class="mode-dot sim"></span>模拟
+          title="模拟账户" @click="modeStore.setMode('sim')">
+          <span class="mode-dot sim"></span><span class="mode-label">模拟</span>
         </button>
         <button class="mode-btn" :class="{ active: modeStore.mode === 'real' }"
-          @click="modeStore.setMode('real')">
-          <span class="mode-dot real"></span>实盘
+          title="实盘账户" @click="modeStore.setMode('real')">
+          <span class="mode-dot real"></span><span class="mode-label">实盘</span>
         </button>
       </div>
 
       <nav class="nav-menu">
         <router-link v-for="item in navItems" :key="item.path"
-          :to="item.path" class="nav-item" :class="{ active: $route.path === item.path }">
+          :to="item.path" class="nav-item" :class="{ active: $route.path === item.path }"
+          @click="navOpen = false">
           <span class="nav-icon">{{ item.icon }}</span>
           <span class="nav-label">{{ item.label }}</span>
           <span class="nav-active-bar"></span>
@@ -56,6 +60,9 @@
     <main class="main-area">
       <!-- 全局模式标头 -->
       <div class="mode-banner" :class="modeStore.mode">
+        <!-- 抽屉开关：仅窄屏出现 -->
+        <button class="nav-toggle" :aria-expanded="navOpen ? 'true' : 'false'"
+          aria-label="导航菜单" @click="navOpen = !navOpen">☰</button>
         <span class="mode-badge">
           <span class="mode-dot" :class="modeStore.mode"></span>
           {{ modeStore.mode === 'sim' ? '模拟账户' : '实盘账户' }}
@@ -102,6 +109,7 @@ import { useThemeStore } from './stores/theme'
 import { useModeStore } from './stores/mode'
 import { useProgressStore } from './stores/progress'
 import { useToastStore } from './stores/toast'
+import { useEscClose } from './composables/useEscClose'
 import { computed } from 'vue'
 import HelpBubble from './components/HelpBubble.vue'
 import ToastHost from './components/ToastHost.vue'
@@ -207,6 +215,10 @@ const stripEta = computed(() => {
   if (sec < 60) return `${sec}秒`
   return `${Math.floor(sec / 60)}分${sec % 60 ? (sec % 60) + '秒' : ''}`
 })
+
+// 窄屏抽屉。宽屏时侧栏常驻，这个状态不参与布局
+const navOpen = ref(false)
+useEscClose(navOpen, () => { navOpen.value = false })
 
 // ── 行情源限流状态 ──────────────────────────────────────────
 // 之前被东财限流时，K线库悄悄停更、资金流因子缺失，界面上完全看不出原因，
@@ -419,6 +431,82 @@ a { text-decoration:none; color:inherit; }
 .as-eta { color:var(--text-dim);font-family:var(--font-num);padding-left:2px; }
 @media (max-width:820px) { .as-current, .as-eta { display:none; } }
 
+/* ── 窄屏适配 ─────────────────────────────────────────────
+   侧栏原来固定 200px，375px 屏幕下 main 只剩 175px、卡片 109px，整个应用没法用。
+   分两级：≤1000px 收成图标栏（导航仍常驻）；≤640px 变抽屉（把宽度全让给内容）。*/
+
+.nav-toggle { display:none; }        /* 默认隐藏，只在抽屉档出现 */
+.nav-scrim { display:none; }
+
+@media (max-width:1000px) {
+  .sidebar { width:56px; }
+  .logo { justify-content:center; padding:16px 0; gap:0; }
+  .logo-text { display:none; }
+  .mode-switcher { flex-direction:column; gap:6px; padding:8px 6px; }
+  .mode-btn { padding:6px 0; }
+  .mode-label { display:none; }
+  .nav-item { justify-content:center; padding:12px 0; gap:0; }
+  .nav-icon { width:auto; font-size:17px; }
+  /* 标签收起后从右侧飞出，纯 CSS，不用原生 title 打扰宽屏 */
+  .nav-label {
+    position:absolute; left:100%; top:50%; transform:translateY(-50%);
+    margin-left:8px; padding:5px 10px; border-radius:6px; white-space:nowrap;
+    background:var(--bg3); border:1px solid var(--border); color:var(--text);
+    font-size:13px; box-shadow:var(--shadow); pointer-events:none;
+    opacity:0; visibility:hidden; transition:opacity .15s; z-index:30;
+  }
+  .nav-item:hover .nav-label { opacity:1; visibility:visible; }
+  .sidebar-footer { flex-direction:column; gap:6px; padding:10px 4px; }
+  .ws-text, .ws-time { display:none; }
+  .sidebar-progress { padding:6px 4px; }
+  .sp-text { display:none; }
+  .main-area > :last-child { padding:16px; }
+  .mode-banner { padding:8px 16px; }
+}
+
+@media (max-width:640px) {
+  /* 抽屉：侧栏脱离文档流，内容拿到整屏宽度 */
+  .sidebar {
+    position:fixed; top:0; bottom:0; left:0; width:190px; z-index:60;
+    transform:translateX(-100%); transition:transform .22s ease;
+    box-shadow:6px 0 24px rgba(0,0,0,.4);
+  }
+  .nav-open .sidebar { transform:none; }
+  /* 抽屉里空间够，把收起的文字放回来 */
+  .logo { justify-content:flex-start; padding:18px 16px; gap:10px; }
+  .logo-text { display:flex; }
+  .mode-switcher { flex-direction:row; gap:4px; padding:10px 12px; }
+  .mode-label { display:inline; }
+  .nav-item { justify-content:flex-start; padding:12px 18px; gap:12px; }
+  .nav-icon { width:20px; }
+  .nav-label {
+    position:static; transform:none; margin:0; padding:0; border:0;
+    background:none; box-shadow:none; opacity:1; visibility:visible;
+    color:inherit; font-size:14px;
+  }
+  .sidebar-footer { flex-direction:row; gap:8px; padding:12px 16px; }
+  .ws-text, .ws-time, .sp-text { display:initial; }
+
+  .nav-scrim {
+    display:block; position:fixed; inset:0; z-index:55;
+    background:rgba(0,0,0,.5); opacity:0; pointer-events:none;
+    transition:opacity .22s;
+  }
+  .nav-open .nav-scrim { opacity:1; pointer-events:auto; }
+
+  .nav-toggle {
+    display:block; background:none; border:1px solid var(--border);
+    border-radius:6px; color:var(--text-dim); font-size:15px; line-height:1;
+    padding:5px 9px; cursor:pointer; flex-shrink:0; transition:all .2s;
+  }
+  .nav-toggle:hover { color:var(--amber); border-color:var(--amber); }
+
+  .mode-banner { flex-wrap:wrap; gap:8px; padding:8px 12px; }
+  .mode-hint { display:none; }        /* 窄屏放不下，模式徽标已经说明了来源 */
+  .feed-strip { margin-left:0; }      /* 换行后不该再被推到最右 */
+  .main-area > :last-child { padding:12px; }
+}
+
 /* 页面内容区 */
 .main-area > :last-child { padding:24px 32px;flex:1;overflow-y:auto; }
 
@@ -468,6 +556,33 @@ a { text-decoration:none; color:inherit; }
 .grid-2 { display:grid;grid-template-columns:1fr 1fr;gap:16px; }
 .grid-3 { display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px; }
 .grid-4 { display:grid;grid-template-columns:repeat(4,1fr);gap:16px; }
+
+/* 窄屏收拢列数。Dashboard 用内联 style 覆盖过 gridTemplateColumns，
+   所以这里必须 !important 才压得住，否则手机上仍是 5 列、横向溢出 */
+@media (max-width:1000px) {
+  .grid-3, .grid-4 { grid-template-columns:repeat(2,1fr) !important; }
+}
+@media (max-width:640px) {
+  .grid-2, .grid-3, .grid-4 { grid-template-columns:1fr !important; gap:12px; }
+}
+/* 表格在窄屏放不下，让它自己横向滚，而不是把整页撑宽 */
+@media (max-width:1000px) {
+  .data-table { display:block; overflow-x:auto; white-space:nowrap; }
+}
+
+/* 页头：标题 + 一排操作按钮，窄屏必须换行，否则会把整页顶宽 */
+@media (max-width:1000px) {
+  .page-header { flex-wrap:wrap; gap:12px; align-items:center; }
+  .page-header > div:last-child { flex-wrap:wrap; }
+}
+@media (max-width:640px) {
+  .page-title { font-size:24px; }
+  .page-header { margin-bottom:16px; }
+  .btn { padding:7px 12px; font-size:12px; }
+  /* 20px 的内边距在 375px 屏上要吃掉 40px，图表和表格都被挤没 */
+  .card-body { padding:12px; }
+  .card-header { padding:12px 14px; }
+}
 
 /* 通用表单（各页面共享） */
 .cfg-group { margin-bottom:12px; }

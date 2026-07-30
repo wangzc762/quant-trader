@@ -232,4 +232,13 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 .row-click.open { background:rgba(240,165,0,0.07); }
 .row-caret { display:inline-block;width:12px;color:var(--text-dim);font-size:10px; }
 .row-chart > td { padding:10px 16px 14px !important;background:var(--bg); }
+/* 窄屏下表格自身要横滚，图会跟着被拉到表格那么宽（900px+），得侧滑才看得见。
+   用 sticky 把图钉在视口内，随表格横滚保持可见。 */
+@media (max-width:1000px) {
+  .row-chart > td > * { position:sticky;left:0;width:calc(100vw - 56px - 56px);max-width:100%; }
+}
+@media (max-width:640px) {
+  .row-chart > td { padding:8px !important; }
+  .row-chart > td > * { width:calc(100vw - 40px); }
+}
 </style>
