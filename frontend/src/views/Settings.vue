@@ -321,6 +321,57 @@
         </div>
       </div>
 
+      <!-- 行情源健康 -->
+      <div class="card">
+        <div class="card-header" data-tip="被行情源限流后如果继续每 0.4 秒重试，只会把封禁拖得更久。熔断后暂停请求，冷却时间指数增长，冷却结束放一个探针试探">
+          行情源健康
+          <span class="tag" :class="feedHardOpen ? 'tag-veto' : feedOpen.length ? 'tag-hold' : 'tag-pass'">
+            {{ feedHardOpen ? `${feedHardOpen} 个接口熔断`
+               : feedOpen.length ? `${feedOpen.length} 个接口待试探` : '正常' }}
+          </span>
+        </div>
+        <div class="card-body">
+          <div v-if="!feed.available" class="fd-empty">{{ feed.message || '读取中…' }}</div>
+          <template v-else>
+            <div class="fd-list">
+              <div v-for="(b, name) in feed.breakers" :key="name" class="fd-row" :class="b.state">
+                <span class="fd-dot" :class="b.state"></span>
+                <span class="fd-name">{{ name }}</span>
+                <span class="fd-state" :class="b.state"
+                  :data-tip="b.state === 'half_open'
+                    ? '冷却已过但还没试探成功。下次失败会以更长的冷却重新熔断'
+                    : undefined">
+                  {{ b.state === 'open' ? `熔断中 · ${b.retry_in}s 后重试`
+                     : b.state === 'probing' ? '探针试探中'
+                     : b.state === 'half_open' ? '待试探' : '正常' }}
+                </span>
+                <span class="fd-meta">
+                  连续失败 {{ b.consecutive_fails }} · 累计 {{ b.total_fails }}
+                  <template v-if="b.blocked_calls"> · 已挡掉 {{ b.blocked_calls }} 次</template>
+                </span>
+                <span class="fd-err" v-if="b.last_error" :title="b.last_error">
+                  {{ shortErr(b.last_error) }}
+                </span>
+              </div>
+              <div v-if="!Object.keys(feed.breakers || {}).length" class="fd-empty">
+                还没有请求过上游，暂无状态
+              </div>
+            </div>
+            <div style="background:rgba(255,61,110,0.06);border:1px solid rgba(255,61,110,0.2);border-radius:6px;padding:12px 16px;margin:12px 0;font-size:12px;color:var(--text-dim);line-height:1.7">
+              ⚠ <b style="color:var(--red)">限流时会怎样</b>：K 线自动走 BaoStock 兜底（本地库存不会被跨源数据污染），
+              资金流因子暂时缺失。熔断期间不再请求上游 —— 硬扛着重试只会把封禁拖更久。
+              节流 {{ feed.throttle_interval }}s/次，连续失败 {{ feed.fail_threshold }} 次熔断，
+              冷却 {{ feed.cooldown_base }}s 起指数增长、上限 {{ Math.round((feed.cooldown_max||0)/60) }} 分钟。
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost" style="flex:1" :disabled="feedBusy" @click="loadFeed">刷新状态</button>
+              <button class="btn btn-ghost" style="flex:1" :disabled="feedBusy || !feedOpen.length"
+                @click="resetFeed">立即解除熔断</button>
+            </div>
+          </template>
+        </div>
+      </div>
+
       <!-- K线本地库存 -->
       <div class="card">
         <div class="card-header" data-tip="历史日线存在本地 MongoDB，选股/分析/回测优先读库，只有缺的那几天才联网，既快也不会把行情源打限流">
@@ -458,6 +509,17 @@ const testingEmail = ref(false)
 const bars      = ref({})           // K线本地库存统计
 const barYears  = ref(3)
 const warming   = ref(false)
+const feed      = ref({})           // 行情源熔断状态
+const feedBusy  = ref(false)
+// half_open 也算「未恢复」：解除按钮要能用，tag 也不该显示成正常
+const feedOpen  = computed(() =>
+  Object.entries(feed.value.breakers || {})
+    .filter(([, b]) => b.state === 'open' || b.state === 'half_open'))
+// 上游报错基本都是 RemoteDisconnected 那一长串，列表里只留类型名
+const shortErr = e => String(e).split(':')[0].trim()
+// 真正熔断中（挡请求）的个数，和「待试探」区分开
+const feedHardOpen = computed(() =>
+  Object.values(feed.value.breakers || {}).filter(b => b.state === 'open').length)
 const saving    = ref({ watchlist:false, llm:false, risk:false, apikey:false, screening:false, modeConfig:false, email:false })
 const apiKeys   = ref({})
 const currentApiKey = ref('')
@@ -599,7 +661,32 @@ onMounted(async () => {
     email.value = { ...email.value, ...er.data, password: '' }  // 密码不回填（脱敏）
   } catch {}
   loadBars()
+  loadFeed()
 })
+
+async function loadFeed() {
+  feedBusy.value = true
+  try {
+    const r = await fetch('/api/feed/status')
+    feed.value = await r.json()
+  } catch (e) {
+    feed.value = { available: false, message: '读取失败：' + e }
+  } finally { feedBusy.value = false }
+}
+
+async function resetFeed() {
+  feedBusy.value = true
+  try {
+    const r = await fetch('/api/feed/reset', { method: 'POST' })
+    const d = await r.json()
+    showToast(d.message || '已解除')
+  } catch (e) {
+    toastStore.error('解除失败：' + e)
+  } finally {
+    feedBusy.value = false
+    loadFeed()
+  }
+}
 
 async function loadBars() {
   try {
@@ -789,6 +876,21 @@ async function saveRisk() {
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
 .email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
+.fd-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
+.fd-list { display:flex;flex-direction:column;gap:1px; }
+.fd-row { display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--bg);
+  border:1px solid var(--border);border-radius:6px;font-size:12px;flex-wrap:wrap; }
+.fd-row.open { background:rgba(255,61,110,0.06);border-color:rgba(255,61,110,0.22); }
+.fd-dot { width:7px;height:7px;border-radius:50%;background:var(--green);flex-shrink:0; }
+.fd-dot.open { background:var(--red); }
+.fd-dot.probing, .fd-dot.half_open { background:var(--amber); }
+.fd-name { font-family:var(--font-num);color:var(--text);min-width:170px; }
+.fd-state { font-size:11px;color:var(--green); }
+.fd-state.open { color:var(--red);font-weight:600; }
+.fd-state.probing, .fd-state.half_open { color:var(--amber);cursor:help; }
+.fd-meta { font-size:10px;color:var(--text-dim);font-family:var(--font-num);margin-left:auto; }
+.fd-err { font-size:10px;color:var(--text-dim);font-family:var(--font-num);
+  border:1px solid var(--border);border-radius:3px;padding:0 5px;cursor:help; }
 .bar-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
 .bar-stat { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px 10px;text-align:center; }
 .bar-stat-val { font-family:var(--font-num);font-size:20px;font-weight:600;color:var(--amber);line-height:1.2; }

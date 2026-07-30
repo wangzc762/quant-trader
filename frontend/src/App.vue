@@ -72,6 +72,14 @@
           <span class="as-current" v-if="stripCurrentStock">{{ stripCurrentStock }}</span>
           <span class="as-eta" v-if="stripEta">≈剩 {{ stripEta }}</span>
         </div>
+
+        <!-- 行情源被限流时才出现：否则数据停更却看不出原因 -->
+        <div v-if="feedBlocked.length" class="feed-strip" @click="$router.push('/settings')"
+             :data-tip="feedTip">
+          <span class="fs-icon">⚠</span>
+          <span class="fs-text">行情源限流中</span>
+          <span class="fs-detail">{{ feedBlocked.length }} 个接口熔断 · 最快 {{ feedRetry }}s 后重试</span>
+        </div>
       </div>
 
       <router-view v-slot="{ Component }">
@@ -200,9 +208,39 @@ const stripEta = computed(() => {
   return `${Math.floor(sec / 60)}分${sec % 60 ? (sec % 60) + '秒' : ''}`
 })
 
+// ── 行情源限流状态 ──────────────────────────────────────────
+// 之前被东财限流时，K线库悄悄停更、资金流因子缺失，界面上完全看不出原因，
+// 只能翻容器日志。这里做成只在异常时才出现的状态带。
+const feedStatus = ref({})
+
+const feedBlocked = computed(() =>
+  Object.entries(feedStatus.value.breakers || {})
+    .filter(([, b]) => b.state === 'open'))
+
+const feedRetry = computed(() => {
+  if (!feedBlocked.value.length) return 0
+  return Math.min(...feedBlocked.value.map(([, b]) => b.retry_in || 0))
+})
+
+const feedTip = computed(() => {
+  const names = feedBlocked.value.map(([n]) => n).join('、')
+  return `${names} 正被行情源限流，已暂停请求以免延长封禁。`
+    + `期间 K 线走 BaoStock 兜底、资金流因子缺失。点击去配置页看详情`
+})
+
+async function loadFeedStatus() {
+  try {
+    const r = await fetch('/api/feed/status')
+    feedStatus.value = await r.json()
+  } catch {}
+}
+
 let timer = null
+let feedTimer = null
 onMounted(async () => {
   store.fetch()
+  loadFeedStatus()
+  feedTimer = setInterval(loadFeedStatus, 30000)   // 30s 一次，够了
   // 加载历史进度
   try {
     const res = await fetch('/api/progress')
@@ -226,7 +264,10 @@ onMounted(async () => {
   const tick = () => { currentTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }) }
   tick(); timer = setInterval(tick, 1000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  clearInterval(feedTimer)
+})
 </script>
 
 <style>
@@ -341,6 +382,22 @@ a { text-decoration:none; color:inherit; }
 .mode-banner.sim  .mode-badge { color:#4d9fff; }
 .mode-banner.real .mode-badge { color:var(--green); }
 .mode-hint { color:var(--text-dim);letter-spacing:.5px; }
+
+/* 行情源限流状态带（仅异常时出现，所以用红色而非琥珀色，和分析中区分开）*/
+.feed-strip {
+  margin-left:auto;
+  display:flex;align-items:center;gap:8px;
+  padding:4px 14px;border-radius:20px;
+  background:rgba(255,61,110,0.08);
+  border:1px solid rgba(255,61,110,0.32);
+  cursor:pointer;transition:all .18s;font-size:11px;
+}
+.feed-strip:hover { background:rgba(255,61,110,0.15);border-color:var(--red); }
+.fs-icon { color:var(--red);font-size:12px;flex-shrink:0; }
+.fs-text { color:var(--red);font-weight:600;letter-spacing:.5px;flex-shrink:0; }
+.fs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap; }
+/* 分析中和限流同时出现时，两条带子挨着排 */
+.analysis-strip + .feed-strip { margin-left:10px; }
 
 /* 分析状态带 */
 .analysis-strip {

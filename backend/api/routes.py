@@ -1450,6 +1450,22 @@ async def analysis_log_clear():
     return {"deleted": clear_all(), "message": "历史日志已清空"}
 
 
+# ── 行情源健康 ──────────────────────────────────────────────────────
+
+@router.get("/feed/status")
+async def feed_status():
+    """行情源熔断状态。被东财限流时界面上要能看出来，而不是只能翻容器日志。"""
+    from backend.engine.akshare_client import feed_status
+    return feed_status()
+
+
+@router.post("/feed/reset")
+async def feed_reset():
+    """手动解除熔断（确认上游已恢复时用）。"""
+    from backend.engine.akshare_client import reset_breakers
+    return reset_breakers()
+
+
 # ── 实盘对账 ────────────────────────────────────────────────────────
 
 @router.get("/reconcile")
