@@ -17,6 +17,21 @@ logger = logging.getLogger(__name__)
 _BASE_URL = os.getenv("AKSHARE_API_URL", "").rstrip("/")
 _session: requests.Session | None = None
 
+# 熔断期间每次调用都打日志会把分析日志淹掉（选股一轮几百只候选，
+# 同一个接口能刷出几百条一模一样的行）。同一接口 60 秒内只报一次。
+_blocked_logged: dict[str, float] = {}
+_BLOCKED_LOG_INTERVAL = 60
+
+
+def _log_blocked(endpoint: str, detail: str):
+    import time
+    now = time.time()
+    if now - _blocked_logged.get(endpoint, 0) >= _BLOCKED_LOG_INTERVAL:
+        _blocked_logged[endpoint] = now
+        logger.info("上游限流中，暂停请求 %s（后续同类不再重复提示）: %s", endpoint, detail)
+    else:
+        logger.debug("上游限流中，跳过 %s", endpoint)
+
 
 class UpstreamBlocked(Exception):
     """代理告知上游（东财）正被限流/熔断中。
@@ -80,7 +95,7 @@ def _proxy_or_local(endpoint: str, params: dict, func_name: str, **kwargs) -> pd
     try:
         return _call(endpoint, params)
     except UpstreamBlocked as e:
-        logger.info("上游限流中，跳过本次请求: %s", e)
+        _log_blocked(endpoint, str(e))
         return pd.DataFrame()
     except Exception:
         return _local_fallback(func_name, **kwargs)
