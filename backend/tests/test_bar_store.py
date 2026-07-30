@@ -1,215 +1,296 @@
-"""bar_store 读写/合并/新鲜度判定。
+"""bar_store：读写、合并、新鲜度、跨源保护、预热计数。
 
-跑法：docker exec quant-backend-wsl python -m backend.tests.test_bar_store
+跑法（和 test_core 一致，一条命令全跑）：
+    docker exec quant-backend-wsl python -m unittest discover backend/tests -v
+
+日期全部相对「今天」生成 —— 写死日期的测试会随系统时间腐坏，而且
+is_fresh 的语义本身就依赖当前时间。
 """
+import unittest
+from datetime import datetime, timedelta
+
 import pandas as pd
 
 from backend.engine import bar_store as bs
 
-CODE = "999999"          # 测试用占位代码，跑完删除
+CODE = "999999"          # 测试用占位代码，每个用例前后都清掉
+
+STALE = bs.FRESH_DAYS + 5      # 铁定过期
+FRESH = 1                      # 铁定新鲜
 
 
-def _sample():
-    return pd.DataFrame([
-        {"date": "2026-07-24", "open": 10.0, "high": 10.5, "low": 9.8,
-         "close": 10.2, "volume": 1000, "amount": 10200.0},
-        {"date": "2026-07-27", "open": 10.2, "high": 10.9, "low": 10.1,
-         "close": 10.8, "volume": 1200, "amount": 12960.0},
-        {"date": "2026-07-28", "open": 10.8, "high": 11.2, "low": 10.6,
-         "close": 11.0, "volume": 900, "amount": 9900.0},
-    ])
+def _d(days_ago: int) -> str:
+    return (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
 
 
-def test_roundtrip():
-    df = _sample()
-    assert bs.save_bars(CODE, df) == 3
-    bs.save_bars(CODE, df)                      # 重复写不应产生冗余
-    first, last, n = bs.coverage(CODE)
-    assert (first, last, n) == ("2026-07-24", "2026-07-28", 3), (first, last, n)
-
-    out = bs.load_bars(CODE)
-    assert len(out) == 3
-    assert float(out.iloc[-1]["close"]) == 11.0
-    assert list(out.columns) == ["date", "open", "high", "low", "close", "volume", "amount"]
-
-    # 区间过滤
-    assert len(bs.load_bars(CODE, start="2026-07-27")) == 2
-    assert len(bs.load_bars(CODE, start="2026-07-01", end="2026-07-24")) == 1
+def _bar(days_ago: int, close: float = 10.0) -> dict:
+    return {"date": _d(days_ago), "open": close, "high": close + .5,
+            "low": close - .5, "close": close, "volume": 1000,
+            "amount": round(close * 1000, 2)}
 
 
-def test_freshness():
-    assert bs.is_fresh("2026-07-28", as_of_date="2026-07-25")   # 回测只看历史，够用
-    assert not bs.is_fresh("2026-07-20", as_of_date="2026-07-25")
-    assert not bs.is_fresh(None)
-    assert bs.gap_start("2026-07-28") == "2026-07-23"           # 留 5 天重叠
+def _frame(specs) -> pd.DataFrame:
+    """specs: [(days_ago, close), ...]，按日期升序返回。"""
+    return pd.DataFrame([_bar(d, c) for d, c in sorted(specs, reverse=True)])
 
 
-def test_merge_overwrites_latest_bar():
-    """当日 K 线盘中会变，合并时新数据必须覆盖旧的。"""
-    old = _sample()
-    new = pd.DataFrame([{"date": "2026-07-28", "open": 10.8, "high": 11.9,
-                         "low": 10.6, "close": 11.7, "volume": 1, "amount": 1.0}])
-    m = bs.merge_bars(old, new)
-    assert len(m) == 3, "同一天不应产生两行"
-    assert float(m.iloc[-1]["close"]) == 11.7
-    assert bs.merge_bars(None, None) is None
-    assert len(bs.merge_bars(old, None)) == 3
+def _purge():
+    from backend.db import get_db
+    db = get_db()
+    if db is not None:
+        db[bs.COLL].delete_many({"code": CODE})
 
 
-def test_bad_rows_skipped():
-    """缺收盘价的行落库时应丢弃，不能污染库存。"""
-    bad = pd.DataFrame([{"date": "2026-07-29", "open": 1.0, "high": 1.0,
-                         "low": 1.0, "close": None, "volume": 0, "amount": 0.0}])
-    bs.save_bars(CODE, bad)
-    assert bs.coverage(CODE)[2] == 3, "坏行不该入库"
+class BarStoreTest(unittest.TestCase):
+    """纯存储层行为。"""
+
+    def setUp(self):
+        _purge()
+
+    def tearDown(self):
+        _purge()
+
+    def test_roundtrip(self):
+        df = _frame([(5, 10.2), (3, 10.8), (1, 11.0)])
+        self.assertEqual(bs.save_bars(CODE, df), 3)
+        bs.save_bars(CODE, df)                       # 重复写不应产生冗余
+        self.assertEqual(bs.coverage(CODE), (_d(5), _d(1), 3))
+
+        out = bs.load_bars(CODE)
+        self.assertEqual(len(out), 3)
+        self.assertEqual(float(out.iloc[-1]["close"]), 11.0)
+        self.assertEqual(list(out.columns),
+                         ["date", "open", "high", "low", "close", "volume", "amount"])
+
+    def test_range_filter(self):
+        bs.save_bars(CODE, _frame([(5, 10.2), (3, 10.8), (1, 11.0)]))
+        self.assertEqual(len(bs.load_bars(CODE, start=_d(3))), 2)
+        self.assertEqual(len(bs.load_bars(CODE, start=_d(9), end=_d(5))), 1)
+
+    def test_freshness(self):
+        # 回测按 as_of_date 看历史，只要覆盖到那天就够，永远不用联网
+        self.assertTrue(bs.is_fresh(_d(1), as_of_date=_d(5)))
+        self.assertFalse(bs.is_fresh(_d(10), as_of_date=_d(5)))
+        self.assertTrue(bs.is_fresh(_d(FRESH)))
+        self.assertFalse(bs.is_fresh(_d(STALE)))
+        self.assertFalse(bs.is_fresh(None))
+
+    def test_gap_start_keeps_overlap(self):
+        """增量起点要往前留重叠，重叠区间是复权校验的依据。"""
+        self.assertEqual(bs.gap_start("2026-07-28"), "2026-07-23")
+        self.assertIsNone(bs.gap_start(None))
+
+    def test_merge_overwrites_latest_bar(self):
+        """当日 K 线盘中会变，合并时新数据必须覆盖旧的。"""
+        old = _frame([(5, 10.2), (3, 10.8), (1, 11.0)])
+        new = pd.DataFrame([_bar(1, 11.7)])
+        m = bs.merge_bars(old, new)
+        self.assertEqual(len(m), 3, "同一天不应产生两行")
+        self.assertEqual(float(m.iloc[-1]["close"]), 11.7)
+        self.assertIsNone(bs.merge_bars(None, None))
+        self.assertEqual(len(bs.merge_bars(old, None)), 3)
+
+    def test_bad_rows_skipped(self):
+        """缺收盘价的行落库时应丢弃，不能污染库存。"""
+        bs.save_bars(CODE, _frame([(3, 10.0), (2, 10.5)]))
+        bad = pd.DataFrame([{"date": _d(1), "open": 1.0, "high": 1.0,
+                             "low": 1.0, "close": None, "volume": 0, "amount": 0.0}])
+        bs.save_bars(CODE, bad)
+        self.assertEqual(bs.coverage(CODE)[2], 2, "坏行不该入库")
+
+    def test_src_tracked(self):
+        """来源必须落库：东财/BaoStock 前复权基准不同，混用会让复权校验误判。"""
+        sample = _frame([(3, 10.0), (1, 10.5)])
+        bs.save_bars(CODE, sample, src="em")
+        self.assertEqual(bs.stored_src(CODE), "em")
+        bs.save_bars(CODE, sample, src="bs")
+        self.assertEqual(bs.stored_src(CODE), "bs")
+        self.assertIsNone(bs.stored_src("000000"), "空库应返回 None")
+
+    def test_adjust_changed(self):
+        base = _frame([(5, 10.0), (3, 10.0), (1, 10.0)])
+        same = base.copy()
+        self.assertFalse(bs.adjust_changed(base, same))
+        shifted = base.copy()
+        shifted["close"] = shifted["close"] * 0.9        # 除权效果
+        self.assertTrue(bs.adjust_changed(base, shifted))
+        # 没有重叠日期时无法判断，必须返回 False（不能瞎 purge）
+        self.assertFalse(bs.adjust_changed(base, pd.DataFrame([_bar(100, 10.0)])))
+        self.assertFalse(bs.adjust_changed(base, None))
+        self.assertFalse(bs.adjust_changed(None, base))
 
 
-def test_src_tracked():
-    """来源必须落库：东财/BaoStock 前复权基准不同，混用会让复权校验误判。"""
-    bs.save_bars(CODE, _sample(), src="em")
-    assert bs.stored_src(CODE) == "em"
-    bs.save_bars(CODE, _sample(), src="bs")
-    assert bs.stored_src(CODE) == "bs"
-    bs.save_bars(CODE, _sample(), src="em")          # 复原
-    assert bs.stored_src(CODE) == "em"
-    assert bs.stored_src("000000") is None           # 空库
+class SourceGuardTest(unittest.TestCase):
+    """跨源保护：东财限流降级到 BaoStock 时不能污染库存、不能反复重下。"""
 
-
-def test_cross_source_does_not_purge():
-    """跨源取数不能触发 purge —— 否则东财限流降级时历史会被反复重下。"""
-    from backend.engine import qbot_strategies as q
-
-    bs.save_bars(CODE, _sample(), src="em")
-    before = bs.coverage(CODE)
-
-    # 模拟：东财挂了 → 走 BaoStock，且 BaoStock 的复权价明显不同
-    shifted = _sample()
-    for col in ("open", "high", "low", "close"):
-        shifted[col] = shifted[col] * 0.85
-    assert bs.adjust_changed(bs.load_bars(CODE), shifted), "价格差 15% 应判定为不一致"
-
-    orig_ak = q._fetch_daily_bars_baostock
-    q._fetch_daily_bars_baostock = lambda *a, **k: shifted
-    q._bars_cache.pop(CODE, None)
-    q._ak_consecutive_fails = q._AK_CIRCUIT_THRESHOLD     # 强制熔断走 BaoStock
-    try:
-        q._fetch_daily_bars(CODE, "stock")
-    finally:
-        q._fetch_daily_bars_baostock = orig_ak
+    def setUp(self):
+        from backend.engine import qbot_strategies as q
+        _purge()
+        q._bars_cache.pop(CODE, None)
         q._ak_consecutive_fails = 0
+
+    def tearDown(self):
+        from backend.engine import qbot_strategies as q
+        _purge()
         q._bars_cache.pop(CODE, None)
+        q._ak_consecutive_fails = 0
 
-    after = bs.coverage(CODE)
-    assert after == before, f"跨源不该改动库存：{before} -> {after}"
-    assert bs.stored_src(CODE) == "em", "库里来源不该被 BaoStock 覆盖"
-    assert float(bs.load_bars(CODE).iloc[-1]["close"]) == 11.0, "库里价格不该被跨源数据改写"
+    def test_cross_source_does_not_purge(self):
+        """降级到 BaoStock 时库存必须原样不动，否则限流期间会反复全量重下。"""
+        from backend.engine import qbot_strategies as q
+
+        # 用足量(>MIN_BARS)且已过期的库存，才会真的走到联网增量那一步
+        stored = _frame([(STALE + i, 10.0) for i in range(40)])
+        bs.save_bars(CODE, stored, src="em")
+        before = bs.coverage(CODE)
+
+        shifted = stored.copy()
+        for col in ("open", "high", "low", "close"):
+            shifted[col] = shifted[col] * 0.85          # BaoStock 的不同复权基准
+        self.assertTrue(bs.adjust_changed(bs.load_bars(CODE), shifted),
+                        "前提：15% 的价差应被判定为不一致")
+
+        orig = q._fetch_daily_bars_baostock
+        q._fetch_daily_bars_baostock = lambda *a, **k: shifted
+        q._ak_consecutive_fails = q._AK_CIRCUIT_THRESHOLD     # 强制熔断走 BaoStock
+        try:
+            got = q._fetch_daily_bars(CODE, "stock")
+        finally:
+            q._fetch_daily_bars_baostock = orig
+
+        self.assertEqual(bs.coverage(CODE), before, "跨源不该改动库存")
+        self.assertEqual(bs.stored_src(CODE), "em", "库里来源不该被 BaoStock 覆盖")
+        self.assertEqual(float(bs.load_bars(CODE).iloc[-1]["close"]), 10.0,
+                         "库里价格不该被跨源数据改写")
+        self.assertIsNotNone(got, "降级期间仍应返回可用数据（内存合并）")
+
+    def test_rebase_when_preferred_source_down_too_long(self):
+        """首选源停摆过久 → 整段切到兜底源，至少保证能落库。"""
+        from backend.engine import qbot_strategies as q
+
+        long_stale = bs.REBASE_AFTER_DAYS + 5
+        bs.save_bars(CODE, _frame([(long_stale + i, 10.0) for i in range(40)]), src="em")
+        self.assertGreater(bs.stale_days(bs.coverage(CODE)[1]), bs.REBASE_AFTER_DAYS)
+
+        # BaoStock 能给出完整历史（价位不同 = 不同复权基准）
+        full = _frame([(d, 7.0) for d in range(1, 60)])
+        orig = q._fetch_daily_bars_baostock
+        q._fetch_daily_bars_baostock = lambda *a, **k: full
+        q._ak_consecutive_fails = q._AK_CIRCUIT_THRESHOLD
+        try:
+            q._fetch_daily_bars(CODE, "stock")
+        finally:
+            q._fetch_daily_bars_baostock = orig
+
+        self.assertEqual(bs.stored_src(CODE), "bs", "应切换到兜底源并落库")
+        df = bs.load_bars(CODE)
+        self.assertFalse((df["close"] == 10.0).any(), "旧基准数据必须清掉，不能留接缝")
+        self.assertTrue(bs.is_fresh(bs.coverage(CODE)[1]), "切换后应是最新的")
+
+    def test_no_rebase_when_fallback_too_few_bars(self):
+        """兜底源连 MIN_BARS 都给不到时，保留旧库存。"""
+        self._assert_no_rebase(fallback=_frame([(2, 7.0), (1, 7.0)]))
+
+    def test_no_rebase_when_fallback_loses_depth(self):
+        """兜底源条数远少于库存时不切换 —— 否则 ETF 三年历史会被换成几个月，
+        回测直接没数据（BaoStock 的 ETF 历史比东财短得多）。"""
+        self._assert_no_rebase(fallback=_frame([(d, 7.0) for d in range(1, 45)]),
+                               stored_bars=300)
+
+    def _assert_no_rebase(self, fallback, stored_bars=40):
+        from backend.engine import qbot_strategies as q
+
+        long_stale = bs.REBASE_AFTER_DAYS + 5
+        bs.save_bars(CODE, _frame([(long_stale + i, 10.0) for i in range(stored_bars)]),
+                     src="em")
+        before = bs.coverage(CODE)
+        self.assertGreaterEqual(len(fallback), 0)
+
+        orig = q._fetch_daily_bars_baostock
+        q._fetch_daily_bars_baostock = lambda *a, **k: fallback
+        q._ak_consecutive_fails = q._AK_CIRCUIT_THRESHOLD
+        try:
+            q._fetch_daily_bars(CODE, "stock")
+        finally:
+            q._fetch_daily_bars_baostock = orig
+
+        self.assertEqual(bs.coverage(CODE), before, "历史不该被毁掉")
+        self.assertEqual(bs.stored_src(CODE), "em", "来源不该被覆盖")
+
+    def test_preferred_source_rebuild(self):
+        """东财恢复后，限流期间用 BaoStock 建的库存应重建为首选源。
+
+        否则那只标的会永久停在兜底源（ETF 历史更短，也和其它标的不一致）。
+        """
+        from backend.engine import qbot_strategies as q
+        import backend.engine.akshare_client as ac
+
+        bs.save_bars(CODE, _frame([(STALE + i, 9.0) for i in range(40)]), src="bs")
+        self.assertEqual(bs.stored_src(CODE), "bs")
+
+        # 东财恢复，返回明显不同的价位（不同复权基准）
+        fresh = pd.DataFrame([
+            {"日期": _d(d), "开盘": 20.0, "最高": 20.5, "最低": 19.5,
+             "收盘": 20.0, "成交量": 10, "成交额": 200.0}
+            for d in range(40, 0, -1)])
+        orig = ac.stock_zh_a_hist
+        ac.stock_zh_a_hist = lambda **k: fresh
+        try:
+            q._fetch_daily_bars(CODE, "stock")
+        finally:
+            ac.stock_zh_a_hist = orig
+
+        self.assertEqual(bs.stored_src(CODE), "em", "东财恢复后来源应切回 em")
+        df = bs.load_bars(CODE)
+        self.assertEqual(float(df.iloc[-1]["close"]), 20.0, "库里应是东财的价格")
+        self.assertFalse((df["close"] == 9.0).any(),
+                         "旧 BaoStock 数据必须清掉，不能在序列里留价格接缝")
 
 
-def test_preferred_source_rebuild():
-    """东财恢复后，限流期间用 BaoStock 建的库存应重建为首选源。
+class WarmupCountTest(unittest.TestCase):
+    """预热计数必须反映真实结果，不能一律报成功。"""
 
-    否则那只标的会永久停在 BaoStock（ETF 历史更短，也和其它标的不一致）。
-    """
-    import pandas as pd
-    from datetime import datetime, timedelta
-    from backend.engine import qbot_strategies as q
-    import backend.engine.akshare_client as ac
-    from backend.db import get_db
+    def setUp(self):
+        import backend.config as cfg
+        import backend.mysql_db as mdb
+        from backend.engine import qbot_strategies as q
+        _purge()
+        self._orig = (cfg.get_watchlist, mdb.get_holdings, q._fetch_daily_bars_extended)
+        cfg.get_watchlist = lambda: [{"code": CODE, "name": "测试", "type": "stock"}]
+        mdb.get_holdings = lambda *a, **k: []
 
-    coll = get_db()[bs.COLL]
-    coll.delete_many({"code": CODE})
-    # 库里是 BaoStock 基准的旧数据
-    old = pd.DataFrame([{"date": (datetime.now() - timedelta(days=d)).strftime("%Y-%m-%d"),
-                         "open": 9.0, "high": 9.2, "low": 8.8, "close": 9.0,
-                         "volume": 10, "amount": 90.0} for d in range(40, 8, -1)])
-    bs.save_bars(CODE, old, src="bs")
-    assert bs.stored_src(CODE) == "bs"
+    def tearDown(self):
+        import backend.config as cfg
+        import backend.mysql_db as mdb
+        from backend.engine import qbot_strategies as q
+        cfg.get_watchlist, mdb.get_holdings, q._fetch_daily_bars_extended = self._orig
+        _purge()
 
-    # 东财恢复，返回明显不同的价位（不同复权基准）
-    fresh = pd.DataFrame([{"日期": (datetime.now() - timedelta(days=d)).strftime("%Y-%m-%d"),
-                           "开盘": 20.0, "最高": 20.5, "最低": 19.5, "收盘": 20.0,
-                           "成交量": 10, "成交额": 200.0} for d in range(40, 0, -1)])
-    orig = ac.stock_zh_a_hist
-    ac.stock_zh_a_hist = lambda **k: fresh
-    q._bars_cache.pop(CODE, None)
-    q._ak_consecutive_fails = 0
-    try:
-        q._fetch_daily_bars(CODE, "stock")
-    finally:
-        ac.stock_zh_a_hist = orig
-        q._bars_cache.pop(CODE, None)
-
-    assert bs.stored_src(CODE) == "em", "东财恢复后来源应切回 em"
-    df = bs.load_bars(CODE)
-    assert float(df.iloc[-1]["close"]) == 20.0, "库里应是东财的价格，不能残留旧基准"
-    assert not (df["close"] == 9.0).any(), "旧 BaoStock 数据必须被清掉，不能留接缝"
-    coll.delete_many({"code": CODE})
-
-
-def test_warmup_counts_honestly():
-    """预热计数必须反映真实结果，不能一律报成功。
-
-    三种情况：真补到新数据 / 已是最新但历史不够深（上市晚）/ 该更新却没更新。
-    """
-    import backend.config as cfg
-    import backend.mysql_db as mdb
-    from backend.engine import qbot_strategies as q
-    from datetime import datetime, timedelta
-
-    import pandas as pd
-    from backend.db import get_db
-
-    # 日期都相对今天生成，避免测试随系统日期腐坏
-    def bar(days_ago, close=10.0):
-        d = (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
-        return {"date": d, "open": close, "high": close + .3, "low": close - .3,
-                "close": close, "volume": 100, "amount": 1000.0}
-
-    coll = get_db()[bs.COLL]
-    orig_wl, orig_hold = cfg.get_watchlist, mdb.get_holdings
-    orig_ext = q._fetch_daily_bars_extended
-    cfg.get_watchlist = lambda: [{"code": CODE, "name": "测试", "type": "stock"}]
-    mdb.get_holdings = lambda *a, **k: []
-    try:
-        # ① 已是最新，但历史只有几天（上市晚，拉不到 3 年）→ 算成功，不是失败
-        coll.delete_many({"code": CODE})
-        bs.save_bars(CODE, pd.DataFrame([bar(3), bar(2), bar(1)]), src="em")
-        q._fetch_daily_bars_extended = lambda *a, **k: None      # 拉不到更早的历史
+    def test_late_listing_counts_as_success(self):
+        """已是最新、但历史拉不到 N 年（上市晚）→ 算成功，不是失败。"""
+        from backend.engine import qbot_strategies as q
+        bs.save_bars(CODE, _frame([(3, 10.0), (2, 10.0), (1, 10.0)]), src="em")
+        q._fetch_daily_bars_extended = lambda *a, **k: None
         r = bs.warmup(years=3, refresh_stored=False)
-        assert (r["warmed"], r["failed"]) == (1, 0), f"上市晚不该记为失败: {r}"
+        self.assertEqual((r["warmed"], r["failed"]), (1, 0))
 
-        # ② 库里确实过期（超出 FRESH_DAYS），且这次也没更新 → 记为失败
-        coll.delete_many({"code": CODE})
-        stale_days = bs.FRESH_DAYS + 5
-        bs.save_bars(CODE, pd.DataFrame([bar(stale_days + 1), bar(stale_days)]), src="em")
-        assert not bs.is_fresh(bs.coverage(CODE)[1]), "前提：这份数据必须是过期的"
+    def test_stale_and_not_updated_counts_as_failure(self):
+        """库里过期、这次也没更新（限流）→ 必须记为失败，不能虚报成功。"""
+        from backend.engine import qbot_strategies as q
+        bs.save_bars(CODE, _frame([(STALE + 1, 10.0), (STALE, 10.0)]), src="em")
+        self.assertFalse(bs.is_fresh(bs.coverage(CODE)[1]), "前提：数据必须是过期的")
+        q._fetch_daily_bars_extended = lambda *a, **k: None
         r = bs.warmup(years=3, refresh_stored=False)
-        assert (r["warmed"], r["failed"]) == (0, 1), f"该更新没更新应记失败: {r}"
+        self.assertEqual((r["warmed"], r["failed"]), (0, 1))
 
-        # ③ 这次真的补到了新数据 → 记为成功
+    def test_real_update_counts_as_success(self):
+        from backend.engine import qbot_strategies as q
+        bs.save_bars(CODE, _frame([(STALE + 1, 10.0), (STALE, 10.0)]), src="em")
         q._fetch_daily_bars_extended = lambda *a, **k: bs.save_bars(
-            CODE, pd.DataFrame([bar(1)]), src="em")
+            CODE, pd.DataFrame([_bar(1, 10.0)]), src="em")
         r = bs.warmup(years=3, refresh_stored=False)
-        assert (r["warmed"], r["failed"]) == (1, 0), f"补到数据应记成功: {r}"
-    finally:
-        cfg.get_watchlist, mdb.get_holdings = orig_wl, orig_hold
-        q._fetch_daily_bars_extended = orig_ext
-        coll.delete_many({"code": CODE})
-
-
-def _cleanup():
-    from backend.db import get_db
-    get_db()[bs.COLL].delete_many({"code": CODE})
+        self.assertEqual((r["warmed"], r["failed"]), (1, 0))
 
 
 if __name__ == "__main__":
-    try:
-        for fn in (test_roundtrip, test_freshness,
-                   test_merge_overwrites_latest_bar, test_bad_rows_skipped,
-                   test_src_tracked, test_cross_source_does_not_purge,
-                   test_preferred_source_rebuild, test_warmup_counts_honestly):
-            fn()
-            print(f"  PASS  {fn.__name__}")
-        print("bar_store 全部通过")
-    finally:
-        _cleanup()
+    unittest.main(verbosity=2)

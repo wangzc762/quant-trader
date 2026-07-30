@@ -425,12 +425,17 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
         merged = df_new
     elif db_src and src != db_src:
         # 东财限流降级到 BaoStock。两家前复权基准不同，这时既不能做复权校验
-        # （必然误判成除权除息），也不能写库（会在序列里留下价格接缝）
-        # —— 本次只在内存里合并用一下，库里保持单一来源。
-        # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
-        logger.debug("%s 数据源由 %s 降级为 %s，本次不落库（避免复权基准混用）",
-                     symbol, db_src, src)
-        merged = bar_store.merge_bars(db_df, df_new)
+        # （必然误判成除权除息），也不能写库（会在序列里留下价格接缝）。
+        if bar_store.stale_days(db_last) > bar_store.REBASE_AFTER_DAYS:
+            # 首选源长期不可用，库存已经冻太久 —— 整段切到兜底源，
+            # 至少保证能落库；等首选源恢复，上面那个分支会再切回来。
+            merged = _rebase_to(symbol, full_start, _pull, db_df)
+        else:
+            # 短暂降级：本次只在内存里合并用一下，库里保持单一来源。
+            # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
+            logger.debug("%s 数据源由 %s 降级为 %s，本次不落库（避免复权基准混用）",
+                         symbol, db_src, src)
+            merged = bar_store.merge_bars(db_df, df_new)
     else:
         # ── 同源才校验复权：重叠区间对不上说明真的除权除息了 ──
         if db_df is not None and bar_store.adjust_changed(db_df, df_new):
@@ -449,6 +454,31 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     if as_of_date and "date" in merged.columns:
         return merged[merged["date"] <= as_of_date].tail(180)
     return merged.tail(180)
+
+
+def _rebase_to(symbol: str, full_start: str, pull, db_df):
+    """把整段序列换成另一个源的数据（首选源长期不可用时的逃生口）。
+
+    只有兜底源真的能给出够长的完整历史才动库存 —— 否则宁可保留旧数据，
+    不能为了"新鲜"把能用的历史毁掉。
+    """
+    db_first, _, db_n = bar_store.coverage(symbol)
+    rebuild_from = min(full_start, db_first.replace("-", "")) if db_first else full_start
+    df_full, src_full = pull(rebuild_from)
+    if df_full is None or len(df_full) < bar_store.MIN_BARS:
+        logger.info("%s 兜底源也拉不到完整历史，保留原库存", symbol)
+        return bar_store.merge_bars(db_df, df_full)
+    # 深度不能倒退：BaoStock 的 ETF 历史比东财短得多，为了"新鲜"把三年
+    # 换成几个月，回测就没数据了。宁可让库存冻着，等首选源恢复。
+    if db_n and len(df_full) < db_n * bar_store.REBASE_MIN_DEPTH_RATIO:
+        logger.info("%s 兜底源只有 %d 根（库存 %d 根），不做切换以保住回测历史",
+                    symbol, len(df_full), db_n)
+        return bar_store.merge_bars(db_df, df_full)
+    logger.info("%s 首选源已停摆超过 %d 天，整段切换到 %s（%d 根，原 %d 根）",
+                symbol, bar_store.REBASE_AFTER_DAYS, src_full, len(df_full), db_n)
+    bar_store.purge(symbol)
+    bar_store.save_bars(symbol, df_full, src=src_full)
+    return df_full
 
 
 def _norm_date_col(df):

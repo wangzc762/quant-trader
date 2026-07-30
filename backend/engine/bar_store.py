@@ -25,6 +25,12 @@ _index_ready = False
 # 最新数据在几天内就算"新鲜"（覆盖周末+短假，长假会触发一次小增量补齐）
 FRESH_DAYS = 4
 MIN_BARS = 35            # 指标计算所需最少条数
+# 首选源（东财）连续不可用超过这些天，就把整段序列切到兜底源（BaoStock）。
+# 否则库存会一直冻在限流那天，每次分析都靠内存合并、重启就得重拉。
+REBASE_AFTER_DAYS = 10
+# 切换到兜底源时，条数至少要有原库存的这个比例，否则不换。
+# BaoStock 的 ETF 历史比东财短很多，换过去会把回测需要的深度砍掉。
+REBASE_MIN_DEPTH_RATIO = 0.9
 
 
 def _coll():
@@ -163,6 +169,16 @@ def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
         return gap <= FRESH_DAYS
     except Exception:
         return False
+
+
+def stale_days(last_date: str | None) -> int:
+    """库里数据落后多少天。取不到日期时返回一个很大的数（视为极旧）。"""
+    if not last_date:
+        return 10 ** 6
+    try:
+        return (datetime.now() - datetime.strptime(last_date, "%Y-%m-%d")).days
+    except Exception:
+        return 10 ** 6
 
 
 def gap_start(last_date: str | None, overlap_days: int = 5) -> str | None:
