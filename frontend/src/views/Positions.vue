@@ -126,6 +126,11 @@
         </div>
       </div>
     </div>
+
+    <!-- 对账：实盘数据是手工录入的，需要校验 -->
+    <div v-if="!isSim" style="margin-top:16px">
+      <Reconcile />
+    </div>
   </div>
 </template>
 
@@ -136,6 +141,7 @@ import { useModeStore } from '../stores/mode'
 import { api } from '../api'
 import PieChart from '../components/charts/PieChart.vue'
 import KlineChart from '../components/charts/KlineChart.vue'
+import Reconcile from '../components/Reconcile.vue'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()

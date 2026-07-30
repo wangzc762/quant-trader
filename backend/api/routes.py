@@ -1450,6 +1450,16 @@ async def analysis_log_clear():
     return {"deleted": clear_all(), "message": "历史日志已清空"}
 
 
+# ── 实盘对账 ────────────────────────────────────────────────────────
+
+@router.get("/reconcile")
+async def reconcile_holdings():
+    """成交流水 vs 持仓 对账。持仓和成交都是手工录入的，没有校验，
+    一处份数敲错，成本价/盈亏/K线买卖点全跟着错。"""
+    from backend.engine.reconcile import reconcile
+    return reconcile()
+
+
 # ── K线库存 ────────────────────────────────────────────────────────
 
 @router.get("/bars/stats")
