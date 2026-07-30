@@ -28,7 +28,7 @@
       <div class="card">
         <div class="card-header">日线走势</div>
         <div class="card-body">
-          <KlineChart :key="code" :code="code" :height="420" />
+          <KlineChart :key="code" :code="code" :height="420" show-trades />
         </div>
       </div>
 

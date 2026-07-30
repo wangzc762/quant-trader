@@ -55,7 +55,7 @@
               </tr>
               <tr v-if="expanded === pos.stock_code" class="row-chart">
                 <td colspan="8">
-                  <KlineChart :code="pos.stock_code" :height="300"
+                  <KlineChart :code="pos.stock_code" :height="300" show-trades
                     :marks="[{ label:'成本', value: pos.cost_price, color:'amber' }]" />
                 </td>
               </tr>
@@ -95,7 +95,7 @@
               </tr>
               <tr v-if="expanded === h.stock_code" class="row-chart">
                 <td colspan="10">
-                  <KlineChart :code="String(h.stock_code)" :height="300"
+                  <KlineChart :code="String(h.stock_code)" :height="300" show-trades
                     :marks="[{ label:'成本', value: h.avg_cost, color:'amber' }]" />
                 </td>
               </tr>

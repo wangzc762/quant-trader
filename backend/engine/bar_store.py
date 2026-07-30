@@ -61,7 +61,7 @@ def load_bars(code: str, start: str | None = None, end: str | None = None):
             rng["$lte"] = end
         q["date"] = rng
     try:
-        rows = list(c.find(q, {"_id": 0, "code": 0, "updated_at": 0}).sort("date", 1))
+        rows = list(c.find(q, {"_id": 0, "code": 0, "updated_at": 0, "src": 0}).sort("date", 1))
     except Exception as e:
         logger.warning("读取 daily_bars 失败 %s: %s", code, e)
         return None
@@ -77,8 +77,12 @@ def load_bars(code: str, start: str | None = None, end: str | None = None):
     return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
 
 
-def save_bars(code: str, df) -> int:
-    """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。"""
+def save_bars(code: str, df, src: str = "em") -> int:
+    """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。
+
+    src 记录数据来源（em=东财 / bs=BaoStock）。两家的前复权基准不一样，
+    混在一条序列里会留下价格接缝，所以必须存下来以便区分。
+    """
     if df is None or len(df) == 0 or "date" not in df.columns:
         return 0
     c = _coll()
@@ -92,7 +96,7 @@ def save_bars(code: str, df) -> int:
         d = str(r.get("date"))[:10]
         if not d:
             continue
-        doc = {"code": symbol, "date": d, "updated_at": now}
+        doc = {"code": symbol, "date": d, "src": src, "updated_at": now}
         ok = True
         for col in _COLS[1:]:
             v = r.get(col)
@@ -130,6 +134,18 @@ def coverage(code: str) -> tuple[str | None, str | None, int]:
         return first, last, n
     except Exception:
         return None, None, 0
+
+
+def stored_src(code: str) -> str | None:
+    """库里这只标的的数据来源（看最新那根）。空库返回 None。"""
+    c = _coll()
+    if c is None:
+        return None
+    try:
+        rows = list(c.find({"code": _norm(code)}, {"src": 1}).sort("date", -1).limit(1))
+        return (rows[0].get("src") or "em") if rows else None
+    except Exception:
+        return None
 
 
 def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
@@ -227,13 +243,16 @@ def guess_type(code: str) -> str | None:
     return None
 
 
-def warmup(years: int = 3) -> dict:
+def warmup(years: int = 3, refresh_stored: bool = True,
+           max_refresh: int = 300) -> dict:
     """把自选池+持仓的历史日线一次性拉全落库。
 
     一次性把请求集中付掉，之后选股/分析/回测每天最多补一根当日 K 线。
+    refresh_stored=True 时顺带把库里其它标的（选股候选等）也补到最新，
+    否则它们会一直停在上次被分析的那天。
     """
     import time
-    from backend.engine.qbot_strategies import _fetch_daily_bars_extended
+    from backend.engine.qbot_strategies import _fetch_daily_bars, _fetch_daily_bars_extended
 
     targets: dict[str, str | None] = {}
     try:
@@ -263,18 +282,58 @@ def warmup(years: int = 3) -> dict:
         try:
             first, last, _ = coverage(code)
             if first and last and first <= start and is_fresh(last):
-                done += 1
+                done += 1                       # 已经够全够新，不用动
                 continue
             _fetch_daily_bars_extended(code, start, end, itype or guess_type(code))
-            done += 1
+            # 按实际结果算：行情源限流降级时不落库，库存不会前进
+            new_first, new_last, _ = coverage(code)
+            if (new_first, new_last) != (first, last):
+                done += 1                       # 确实补到了新数据
+            elif is_fresh(new_last):
+                done += 1                       # 没变化但已是最新（多为上市不满 years 年）
+            else:
+                failed += 1                     # 该更新却没更新
         except Exception as e:
             logger.warning("预热 %s 失败: %s", code, e)
             failed += 1
         time.sleep(0.1)          # 控速，别把行情源打限流
+
+    # 库里其它标的（历次选股候选、图表按需拉的）只需补到最新，不用回填多年
+    refreshed = stalled = 0
+    if refresh_stored:
+        c = _coll()
+        try:
+            others = [x for x in (c.distinct("code") if c is not None else [])
+                      if x not in targets][:max_refresh]
+        except Exception:
+            others = []
+        for code in others:
+            _, last, _ = coverage(code)
+            if is_fresh(last):
+                continue
+            try:
+                _fetch_daily_bars(code, guess_type(code))
+            except Exception as e:
+                logger.debug("刷新 %s 失败: %s", code, e)
+            # 按实际结果计数：行情源限流时会降级到 BaoStock 而不落库，
+            # 这时库存不会前进，不能算成"已补齐"
+            _, now_last, _ = coverage(code)
+            if now_last != last:
+                refreshed += 1
+            else:
+                stalled += 1
+            time.sleep(0.1)
+
     s = stats()
-    logger.info("K线预热完成：%d 成功 %d 失败，库存 %d 条", done, failed, s.get("bars", 0))
+    logger.info("K线预热完成：%d 成功 %d 失败，候选补齐 %d 只（%d 只未更新），库存 %d 条",
+                done, failed, refreshed, stalled, s.get("bars", 0))
+    msg = f"预热完成：{done} 只成功，{failed} 只失败"
+    if refreshed:
+        msg += f"，另补齐 {refreshed} 只候选"
+    if stalled:
+        msg += f"（{stalled} 只未更新，常见原因：行情源限流降级、停牌或已退市）"
     return {"ok": True, "warmed": done, "failed": failed,
-            "message": f"预热完成：{done} 只成功，{failed} 只失败", **s}
+            "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
 
 
 def stats() -> dict:

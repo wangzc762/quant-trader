@@ -322,6 +322,12 @@ def run_post_market():
         record_today_pnl()
     except Exception as e:
         logger.error(f"实盘盈亏记录失败: {e}")
+    # 收盘后补齐当日 K 线，次日盘前分析就是纯读库，不用现场联网
+    try:
+        from backend.engine.bar_store import warmup
+        logger.info("K线库补齐：%s", warmup(years=3).get("message"))
+    except Exception as e:
+        logger.warning(f"K线库补齐失败（不影响结算）: {e}")
     logger.info("盘后结算完成")
 
 

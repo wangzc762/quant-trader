@@ -235,17 +235,26 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
     end_fmt = end.replace("-", "")
     db_df = bar_store.load_bars(symbol)
 
-    def _finish(df_new):
-        """复权校验 → 落库 → 与库存合并 → 写内存缓存。"""
+    db_src = bar_store.stored_src(symbol) if db_df is not None else None
+
+    def _finish(df_new, src):
+        """复权校验 → 落库 → 与库存合并 → 写内存缓存。
+
+        跨源时（东财限流降级到 BaoStock）不落库也不校验复权：两家前复权
+        基准不同，价格对不上是必然的，purge 重下会在限流时反复抖动。
+        """
         nonlocal db_df
         df_new = _norm_date_col(df_new)
-        # 前复权价会随除权除息整体重算，重叠区间对不上就作废库存历史
-        if db_df is not None and bar_store.adjust_changed(db_df, df_new):
-            logger.info("%s 复权因子已变，重建本地K线", symbol)
-            bar_store.purge(symbol)
-            db_df = None
-        if df_new is not None:
-            bar_store.save_bars(symbol, df_new)
+        if db_src and src != db_src:
+            logger.debug("%s 数据源 %s→%s，本次不落库（避免复权基准混用）",
+                         symbol, db_src, src)
+        else:
+            if db_df is not None and bar_store.adjust_changed(db_df, df_new):
+                logger.info("%s 复权因子已变，重建本地K线", symbol)
+                bar_store.purge(symbol)
+                db_df = None
+            if df_new is not None:
+                bar_store.save_bars(symbol, df_new, src=src)
         _bars_cache[symbol] = (bar_store.merge_bars(db_df, df_new), time.time())
 
     df = None
@@ -261,24 +270,24 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
     except Exception as e:
         _ak_consecutive_fails += 1
         logger.info("AkShare K线失败 %s: %s，走BaoStock", symbol, e)
-        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt))
+        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt), "bs")
         return
 
     if df is None or df.empty:
         logger.info("AkShare %s 返回空数据，走BaoStock", symbol)
-        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt))
+        _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt), "bs")
         return
     col_map = {"日期": "date", "开盘": "open", "收盘": "close",
                "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount"}
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
     needed = ["open", "high", "low", "close"]
     if not set(needed).issubset(df.columns):
-        _finish(None)
+        _finish(None, "em")
         return
     for col in needed + ["volume", "amount"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-    _finish(df.dropna(subset=needed).sort_index())
+    _finish(df.dropna(subset=needed).sort_index(), "em")
 
 
 def get_close_price(code: str, date_str: str) -> float | None:
@@ -348,11 +357,15 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             start = inc.replace("-", "")
 
     def _pull(from_date: str):
-        """联网取一段 K 线并规范列名；AkShare 失败/熔断则走 BaoStock。"""
+        """联网取一段 K 线，返回 (df, 来源)。AkShare 失败/熔断则走 BaoStock。
+
+        来源必须往外传：东财和 BaoStock 的前复权基准不同，同一天的价格对不上，
+        混写进库会留下接缝，还会让复权校验误判成除权除息。
+        """
         global _ak_consecutive_fails
 
         if _ak_consecutive_fails >= _AK_CIRCUIT_THRESHOLD:
-            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end)), "bs"
 
         try:
             from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
@@ -371,11 +384,11 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             else:
                 logger.info("AkShare K线失败 %s（%d/%d）: %s，走 BaoStock",
                             symbol, _ak_consecutive_fails, _AK_CIRCUIT_THRESHOLD, e)
-            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end)), "bs"
 
         if df is None or df.empty:
             logger.info("AkShare %s 返回空数据，走 BaoStock", symbol)
-            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end))
+            return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end)), "bs"
 
         col_map = {
             "日期": "date",
@@ -389,26 +402,47 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
         df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
         needed = ["open", "high", "low", "close"]
         if not set(needed).issubset(df.columns):
-            return None
+            return None, "em"
         for col in needed + ["volume", "amount"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-        return _norm_date_col(df.dropna(subset=needed).sort_index())
+        return _norm_date_col(df.dropna(subset=needed).sort_index()), "em"
 
-    df_new = _pull(start)
+    df_new, src = _pull(start)
+    db_src = bar_store.stored_src(symbol) if db_df is not None else None
 
-    # ── 复权校验：重叠区间对不上说明除权除息了，历史整段作废重拉 ──
-    if db_df is not None and bar_store.adjust_changed(db_df, df_new):
-        logger.info("%s 复权因子已变（除权除息/送转），重建本地K线", symbol)
-        db_first, _, _ = bar_store.coverage(symbol)     # 按原有深度重建，别把回测历史弄丢
+    if db_src == "bs" and src == "em":
+        # 库里是限流期间用 BaoStock 建的，现在东财恢复了 —— 按首选源重建，
+        # 否则这只标的会永久停在 BaoStock（ETF 的历史还更短）。
+        logger.info("%s 库存为 BaoStock 基准，东财已恢复，重建为首选源", symbol)
+        db_first, _, _ = bar_store.coverage(symbol)
         bar_store.purge(symbol)
         db_df = None
         rebuild_from = min(full_start, db_first.replace("-", "")) if db_first else full_start
-        df_new = _pull(rebuild_from)
-
-    if df_new is not None:
-        bar_store.save_bars(symbol, df_new)
-    merged = bar_store.merge_bars(db_df, df_new)
+        df_new, src = _pull(rebuild_from)
+        if df_new is not None:
+            bar_store.save_bars(symbol, df_new, src=src)
+        merged = df_new
+    elif db_src and src != db_src:
+        # 东财限流降级到 BaoStock。两家前复权基准不同，这时既不能做复权校验
+        # （必然误判成除权除息），也不能写库（会在序列里留下价格接缝）
+        # —— 本次只在内存里合并用一下，库里保持单一来源。
+        # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
+        logger.debug("%s 数据源由 %s 降级为 %s，本次不落库（避免复权基准混用）",
+                     symbol, db_src, src)
+        merged = bar_store.merge_bars(db_df, df_new)
+    else:
+        # ── 同源才校验复权：重叠区间对不上说明真的除权除息了 ──
+        if db_df is not None and bar_store.adjust_changed(db_df, df_new):
+            logger.info("%s 复权因子已变（除权除息/送转），重建本地K线", symbol)
+            db_first, _, _ = bar_store.coverage(symbol)   # 按原有深度重建，别弄丢回测历史
+            bar_store.purge(symbol)
+            db_df = None
+            rebuild_from = min(full_start, db_first.replace("-", "")) if db_first else full_start
+            df_new, src = _pull(rebuild_from)
+        if df_new is not None:
+            bar_store.save_bars(symbol, df_new, src=src)
+        merged = bar_store.merge_bars(db_df, df_new)
     _bars_cache[symbol] = (merged, time.time())
     if merged is None:
         return None

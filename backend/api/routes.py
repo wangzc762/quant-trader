@@ -1472,11 +1472,12 @@ async def bars_warmup(body: dict | None = None):
 
 @router.get("/bars/{code}")
 async def bars_detail(code: str, days: int = 120, type: str | None = None,
-                      with_signals: bool = False):
+                      with_signals: bool = False, with_trades: bool = False):
     """某只标的的日线，供前端画 K 线图。
 
     读库优先；库里没有或已过期才联网补齐（走的是同一套持久化逻辑）。
-    with_signals=true 时附带 8 因子评分，用于行情页。
+    with_signals=true 附带 8 因子评分（行情页用）；
+    with_trades=true 附带历史成交，用于在图上标出自己的买卖点。
     """
     from datetime import datetime, timedelta
     from backend.engine import bar_store
@@ -1520,7 +1521,64 @@ async def bars_detail(code: str, days: int = 120, type: str | None = None,
             result["signals"] = ev.get("signals", [])
         except Exception as e:
             logger.warning("评估 %s 失败: %s", symbol, e)
+
+    if with_trades and bars:
+        # 只保留落在图内的成交，图外的点画不上去
+        lo, hi = bars[0]["date"], bars[-1]["date"]
+        result["trades"] = [t for t in _bar_trades(symbol) if lo <= t["date"] <= hi]
     return result
+
+
+def _bar_trades(symbol: str) -> list[dict]:
+    """该标的的历史成交：实盘 MySQL transactions + 模拟 SQLite orders。"""
+    out = []
+    try:
+        from backend.mysql_db import get_transactions
+        for t in get_transactions(limit=5000):
+            if str(t.get("stock_code", "")).split(".")[0].zfill(6) != symbol:
+                continue
+            out.append({
+                "date": str(t.get("purchase_date"))[:10],
+                "action": "sell" if str(t.get("trans_type", "")).lower().startswith("s") else "buy",
+                "price": float(t.get("price") or 0),
+                "quantity": int(t.get("quantity") or 0),
+                "source": "实盘",
+            })
+    except Exception as e:
+        logger.info("读取实盘成交失败 %s: %s", symbol, e)
+    try:
+        for o in storage.list_orders(limit=5000):
+            if str(o.get("stock_code", "")).split(".")[0].zfill(6) != symbol:
+                continue
+            if o.get("status") != "filled":
+                continue
+            out.append({
+                "date": str(o.get("filled_at") or o.get("created_at"))[:10],
+                "action": "sell" if o.get("action") == "卖出" else "buy",
+                "price": float(o.get("price") or 0),
+                "quantity": int(o.get("quantity") or 0),
+                "source": "模拟",
+            })
+    except Exception as e:
+        logger.info("读取模拟成交失败 %s: %s", symbol, e)
+    out = [t for t in out if t["date"] and t["price"] > 0]
+
+    # 同一天同方向合并：图上一个日期只画一个点，否则完全重叠看不出有几笔
+    merged: dict[tuple, dict] = {}
+    for t in out:
+        key = (t["date"], t["action"])
+        m = merged.get(key)
+        if m is None:
+            merged[key] = {**t, "count": 1}
+            continue
+        qty = m["quantity"] + t["quantity"]
+        if qty:                                  # 数量加权均价
+            m["price"] = round((m["price"] * m["quantity"] + t["price"] * t["quantity"]) / qty, 4)
+        m["quantity"] = qty
+        m["count"] += 1
+        if t["source"] not in m["source"]:
+            m["source"] += "+" + t["source"]
+    return sorted(merged.values(), key=lambda x: x["date"])
 
 
 def _bar_name(symbol: str) -> str:

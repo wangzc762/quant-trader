@@ -12,6 +12,10 @@
         <span class="kh-chg" :class="lastChg >= 0 ? 'up' : 'down'">
           {{ lastChg >= 0 ? '+' : '' }}{{ lastChg.toFixed(2) }}%
         </span>
+        <span v-if="showTrades && tradeCount" class="kh-trades"
+          :title="'图上标出了你的买卖点，悬停看成交价与数量'">
+          ▲{{ tradeCount.buy }} ▼{{ tradeCount.sell }}
+        </span>
         <span class="kh-spacer"></span>
         <button v-for="d in RANGES" :key="d.v" class="kh-range"
           :class="{ on: days === d.v }" @click="days = d.v">{{ d.t }}</button>
@@ -27,15 +31,15 @@ import { use } from 'echarts/core'
 import { CandlestickChart, LineChart, BarChart } from 'echarts/charts'
 import {
   GridComponent, TooltipComponent, AxisPointerComponent,
-  DataZoomComponent, MarkLineComponent, LegendComponent,
+  DataZoomComponent, MarkLineComponent, MarkPointComponent, LegendComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useThemeStore } from '../../stores/theme'
 
 use([CandlestickChart, LineChart, BarChart, GridComponent, TooltipComponent,
-  AxisPointerComponent, DataZoomComponent, MarkLineComponent, LegendComponent,
-  CanvasRenderer])
+  AxisPointerComponent, DataZoomComponent, MarkLineComponent, MarkPointComponent,
+  LegendComponent, CanvasRenderer])
 
 const RANGES = [{ t: '3月', v: 60 }, { t: '6月', v: 120 }, { t: '1年', v: 250 }, { t: '2年', v: 500 }]
 const HEAD_H = 29          // .kline-head 实测高度，图表画布 = height - HEAD_H
@@ -49,11 +53,14 @@ const props = defineProps({
   /** 纵向标记线：信号/建仓当天 */
   markDate:   { type: String, default: null },
   showVolume: { type: Boolean, default: true },
+  /** 在图上标出自己的真实买卖点 */
+  showTrades: { type: Boolean, default: false },
 })
 
 const theme   = useThemeStore()
 const days    = ref(120)
 const bars    = ref([])
+const trades  = ref([])
 const meta    = ref({ code: props.code, name: props.code })
 const loading = ref(true)
 const error   = ref('')
@@ -86,6 +93,12 @@ const lastChg = computed(() => {
   return prev ? (bars.value[n - 1].close - prev) / prev * 100 : 0
 })
 
+const tradeCount = computed(() => {
+  if (!trades.value.length) return null
+  const buy = trades.value.filter(t => t.action === 'buy').length
+  return { buy, sell: trades.value.length - buy }
+})
+
 function ma(n) {
   const out = []
   for (let i = 0; i < bars.value.length; i++) {
@@ -103,6 +116,7 @@ async function load() {
   try {
     const q = new URLSearchParams({ days: String(days.value) })
     if (props.type) q.set('type', props.type)
+    if (props.showTrades) q.set('with_trades', 'true')
     const r = await fetch(`/api/bars/${props.code}?${q}`)
     if (!r.ok) {
       const d = await r.json().catch(() => ({}))
@@ -110,6 +124,7 @@ async function load() {
     }
     const d = await r.json()
     bars.value = d.bars || []
+    trades.value = d.trades || []
     meta.value = { code: d.code, name: d.name }
     if (!bars.value.length) error.value = '暂无 K 线数据'
   } catch (e) {
@@ -153,6 +168,30 @@ const option = computed(() => {
       lineStyle: { color: p.amber, type: 'dotted', width: 1.5 },
     })
   }
+
+  // 真实买卖点：买画在K线下方（▲向上），卖画在上方（▼向下），不遮蜡烛
+  const tradePoints = trades.value
+    .filter(t => dates.includes(t.date))
+    .map(t => {
+      const buy = t.action === 'buy'
+      const bar = bars.value[dates.indexOf(t.date)]
+      return {
+        name: buy ? '买入' : '卖出',
+        coord: [t.date, buy ? bar.low : bar.high],
+        value: buy ? '买' : '卖',
+        // 卖出用 path 直接画倒三角。不用 symbolRotate:180 —— 旋转会连带
+        // 影响 symbolOffset 的方向，负偏移可能被翻成正的、跑到K线下方去
+        symbol: buy ? 'triangle' : 'path://M0,0 L20,0 L10,17 Z',
+        symbolSize: 11,
+        symbolOffset: buy ? [0, 14] : [0, -14],
+        itemStyle: { color: buy ? p.up : p.down },
+        label: {
+          show: true, position: buy ? 'bottom' : 'top', distance: 3,
+          color: buy ? p.up : p.down, fontSize: 10, fontFamily: 'DM Mono',
+        },
+        tradeInfo: t,
+      }
+    })
 
   const axisLabel = { color: p.dim, fontSize: 10, fontFamily: 'DM Mono' }
   const splitLine = { lineStyle: { color: p.border, type: 'dashed', opacity: .5 } }
@@ -249,6 +288,22 @@ const option = computed(() => {
         markLine: markLines.length
           ? { symbol: 'none', silent: true, data: markLines }
           : undefined,
+        markPoint: tradePoints.length
+          ? {
+              data: tradePoints,
+              tooltip: {
+                formatter: pt => {
+                  const t = pt.data.tradeInfo
+                  const col = t.action === 'buy' ? p.up : p.down
+                  const n = t.count > 1 ? `（${t.count} 笔均价）` : ''
+                  return `<div style="font-size:10px;color:${p.dim}">${t.date} · ${t.source}</div>
+                    <div style="color:${col};font-weight:600">${t.action === 'buy' ? '买入' : '卖出'}
+                    ${t.quantity} 份 @ ${(+t.price).toFixed(precision.value)}</div>
+                    ${n ? `<div style="font-size:10px;color:${p.dim}">${n}</div>` : ''}`
+                },
+              },
+            }
+          : undefined,
       },
       { name: 'MA5',  type: 'line', data: ma(5),  smooth: true, symbol: 'none',
         lineStyle: { width: 1, color: p.amber } },
@@ -277,6 +332,8 @@ const option = computed(() => {
 .kh-chg { font-size:12px;font-family:var(--font-num); }
 .up { color:var(--red); }
 .down { color:var(--green); }
+.kh-trades { font-size:11px;font-family:var(--font-num);color:var(--text-dim);
+  border:1px solid var(--border);border-radius:4px;padding:1px 6px;cursor:help; }
 .kh-spacer { flex:1; }
 .kh-range { background:transparent;border:1px solid var(--border);color:var(--text-dim);
   border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;transition:all .15s;
