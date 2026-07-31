@@ -80,6 +80,18 @@
           <span class="as-eta" v-if="stripEta">≈剩 {{ stripEta }}</span>
         </div>
 
+        <!-- 大盘防御/中性时常驻提示：这直接决定今天还开不开仓 -->
+        <div v-if="regime.regime && regime.regime !== '进攻' && regime.regime !== '未知'"
+             class="regime-strip" :class="regime.allow_buy ? 'neutral' : 'defensive'"
+             :data-tip="regime.reason">
+          <span class="rs-dot"></span>
+          <span class="rs-text">大盘{{ regime.regime }}</span>
+          <span class="rs-detail">
+            {{ regime.allow_buy ? `仓位 ${Math.round(regime.position_scale * 100)}%` : '暂停新开仓' }}
+            · 沪深300 {{ regime.close }}
+          </span>
+        </div>
+
         <!-- 行情源被限流时才出现：否则数据停更却看不出原因 -->
         <div v-if="feedBlocked.length" class="feed-strip" @click="$router.push('/settings')"
              :data-tip="feedTip">
@@ -221,6 +233,17 @@ const stripEta = computed(() => {
   return `${Math.floor(sec / 60)}分${sec % 60 ? (sec % 60) + '秒' : ''}`
 })
 
+// 大盘择时。防御档会暂停新开仓，这事必须在界面上看得见 ——
+// 否则「今天怎么一单没买」会变成一个查不出原因的问题。
+const regime = ref({})
+
+async function loadRegime() {
+  try {
+    const r = await fetch('/api/market/regime')
+    regime.value = await r.json()
+  } catch {}
+}
+
 // 窄屏抽屉。宽屏时侧栏常驻，这个状态不参与布局
 const navOpen = ref(false)
 useEscClose(navOpen, () => { navOpen.value = false })
@@ -268,7 +291,8 @@ let feedTimer = null
 onMounted(async () => {
   store.fetch()
   loadFeedStatus()
-  feedTimer = setInterval(loadFeedStatus, 30000)   // 30s 一次，够了
+  loadRegime()
+  feedTimer = setInterval(() => { loadFeedStatus(); loadRegime() }, 30000)
   // 加载历史进度
   try {
     const res = await fetch('/api/progress')
@@ -411,6 +435,24 @@ a { text-decoration:none; color:inherit; }
 .mode-banner.sim  .mode-badge { color:#4d9fff; }
 .mode-banner.real .mode-badge { color:var(--green); }
 .mode-hint { color:var(--text-dim);letter-spacing:.5px; }
+
+/* 大盘择时状态带：防御=红（停开仓），中性=琥珀（减半仓） */
+.regime-strip {
+  margin-left:auto;
+  display:flex;align-items:center;gap:8px;
+  padding:4px 14px;border-radius:20px;font-size:11px;cursor:help;
+}
+.regime-strip.defensive { background:rgba(255,61,110,0.08);border:1px solid rgba(255,61,110,0.32); }
+.regime-strip.neutral   { background:rgba(240,165,0,0.08);border:1px solid rgba(240,165,0,0.3); }
+.rs-dot { width:7px;height:7px;border-radius:50%;flex-shrink:0; }
+.regime-strip.defensive .rs-dot { background:var(--red); }
+.regime-strip.neutral   .rs-dot { background:var(--amber); }
+.rs-text { font-weight:600;letter-spacing:.5px;flex-shrink:0; }
+.regime-strip.defensive .rs-text { color:var(--red); }
+.regime-strip.neutral   .rs-text { color:var(--amber); }
+.rs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap; }
+/* 两条状态带同时出现时挨着排 */
+.regime-strip + .feed-strip { margin-left:10px; }
 
 /* 行情源限流状态带（仅异常时出现，所以用红色而非琥珀色，和分析中区分开）*/
 .feed-strip {

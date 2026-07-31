@@ -1459,6 +1459,13 @@ async def feed_status():
     return feed_status()
 
 
+@router.get("/market/regime")
+async def market_regime(force: bool = False):
+    """大盘择时状态。防御档会暂停新开仓（卖出/止损不受影响）。"""
+    from backend.engine.market_regime import get_regime
+    return get_regime(force=force)
+
+
 @router.get("/news/stats")
 async def news_stats():
     """本地新闻库统计。各源单次只给快照，库里的量是累积的。"""

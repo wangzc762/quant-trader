@@ -39,10 +39,41 @@ class RiskEngine:
         if mode == "sim" and self._daily_loss_triggered():
             return False, "单日亏损超限，今日停止交易"
 
+        # 4. 大盘择时：市场整体转弱时不开新仓（卖出/止损不受影响）
+        if signal.action == Action.BUY:
+            ok, why = self._check_market_regime()
+            if not ok:
+                return False, why
+
         if signal.action == Action.BUY:
             return self._check_buy(signal, mode)
         else:
             return self._check_sell(signal, mode)
+
+    def _check_market_regime(self) -> tuple[bool, str | None]:
+        """大盘转弱时不开新仓。
+
+        八个技术因子都是个股维度的，看不到「整个市场在跌」。A股个股与大盘
+        相关性高，大盘转熊时再好的个股信号胜率也会塌。取不到指数数据时放行
+        —— 数据缺失不该变成交易禁令。
+        """
+        try:
+            from backend.engine.market_regime import get_regime
+            r = get_regime()
+        except Exception as e:
+            logger.info("大盘择时不可用，本次不做市场过滤: %s", str(e)[:80])
+            return True, None
+        if not r.get("allow_buy", True):
+            return False, f"大盘{r['regime']}：{r['reason']}"
+        return True, None
+
+    def market_position_scale(self) -> float:
+        """大盘状态对应的仓位系数 —— 中性档减半，取不到就按 1.0。"""
+        try:
+            from backend.engine.market_regime import get_regime
+            return float(get_regime().get("position_scale", 1.0))
+        except Exception:
+            return 1.0
 
     def calc_buy_quantity(self, stock_code: str, price: float,
                           instrument_type: str | None = None) -> int:
@@ -54,7 +85,8 @@ class RiskEngine:
 
         account = storage.get_account()
         total_assets = self._calc_total_assets(account["cash"])
-        max_amount = total_assets * self.max_position_pct
+        # 大盘中性档只用一半仓位 —— 方向不明时别把子弹一次打光
+        max_amount = total_assets * self.max_position_pct * self.market_position_scale()
 
         pos = self._get_position(stock_code)
         if pos:

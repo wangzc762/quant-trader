@@ -67,8 +67,22 @@ def _get_session():
     return _session
 
 
-def _call(api: str, params: dict) -> list[dict]:
-    if api not in _ALLOWED:
+# 大盘指数：走中转是**最后兜底**，而且调用方必须自己做数据校验。
+# 之所以给它开口子：指数只用于「今天开不开仓」这一个开关，被改了不会
+# 悄悄污染个股的因子评分和止损线；而且指数可以和其它源对账、跳变也查得出来。
+# 个股价格仍然绝不走这里 —— 那个没有任何校验手段。
+_GUARDED = {"index_daily"}
+
+
+def _raw_call(api: str, params: dict) -> list[dict]:
+    """受控接口（目前只有大盘指数）。调用方负责校验数据合理性。"""
+    if api not in _GUARDED:
+        raise ValueError(f"_raw_call 只开放 {sorted(_GUARDED)}，拒绝 {api}")
+    return _call(api, params, _guarded=True)
+
+
+def _call(api: str, params: dict, _guarded: bool = False) -> list[dict]:
+    if not _guarded and api not in _ALLOWED:
         raise ValueError(f"news_relay 只允许新闻/成分股类接口，拒绝 {api}")
     eps = _endpoints()
     if not eps:

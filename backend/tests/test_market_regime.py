@@ -1,0 +1,141 @@
+"""大盘择时：三档判定，以及降级到第三方时的数据校验。
+
+校验那部分是重点 —— 指数直接决定「今天开不开仓」，而降级源是第三方中转，
+数据被改了不会有任何征兆。
+
+跑法：docker exec quant-backend-wsl python -m unittest discover backend/tests -v
+"""
+import unittest
+
+from backend.engine import market_regime as mr
+
+
+def _bars(closes, start_day=1):
+    """按收盘价序列造 K 线，日期递增。"""
+    out = []
+    for i, c in enumerate(closes):
+        d = f"2026-{(start_day + i) // 28 + 1:02d}-{(start_day + i) % 28 + 1:02d}"
+        out.append({"date": d, "open": c, "high": c * 1.01,
+                    "low": c * 0.99, "close": c})
+    return out
+
+
+class SanityCheckTest(unittest.TestCase):
+    """降级到中转时的数据校验 —— 这一步拦不住，坏数据会直接决定开不开仓。"""
+
+    def test_rejects_empty(self):
+        self.assertFalse(mr._sane([], None))
+        self.assertFalse(mr._sane([{"close": None}], None))
+
+    def test_rejects_absurd_values(self):
+        self.assertFalse(mr._sane(_bars([4000, -1, 4000]), None), "负数指数")
+        self.assertFalse(mr._sane(_bars([4000, 999999, 4000]), None), "越界指数")
+
+    def test_rejects_impossible_jump(self):
+        """A股指数不会单日跳 25% —— 出现就是数据错了。"""
+        self.assertFalse(mr._sane(_bars([4000, 5000]), None))
+        self.assertTrue(mr._sane(_bars([4000, 4100, 4050]), None), "正常波动应通过")
+
+    def test_rejects_drift_from_known(self):
+        """和库里已知收盘价差太多 —— 宁可不用，也不能拿它决定开不开仓。"""
+        self.assertFalse(mr._sane(_bars([4000, 4010, 4020]), known_close=3000))
+        self.assertTrue(mr._sane(_bars([4000, 4010, 4020]), known_close=4000))
+
+    def test_accepts_normal(self):
+        self.assertTrue(mr._sane(_bars([4000 + i for i in range(30)]), 4029))
+
+
+class RegimeTest(unittest.TestCase):
+
+    def setUp(self):
+        mr._cache = None
+        self._load = mr._load_bars
+
+    def tearDown(self):
+        mr._load_bars = self._load
+        mr._cache = None
+
+    def _run(self, closes):
+        mr._cache = None
+        mr._load_bars = lambda: (_bars(closes), "测试")
+        return mr.get_regime(force=True)
+
+    def test_uptrend_is_offensive(self):
+        """稳步上涨：收盘 > MA20 > MA60，应放行满仓。"""
+        r = self._run([3000 + i * 8 for i in range(90)])
+        self.assertEqual(r["regime"], "进攻")
+        self.assertTrue(r["allow_buy"])
+        self.assertEqual(r["position_scale"], 1.0)
+
+    def test_downtrend_is_defensive(self):
+        """持续下跌：跌破两条均线，应停止新开仓。"""
+        r = self._run([4000 - i * 8 for i in range(90)])
+        self.assertEqual(r["regime"], "防御")
+        self.assertFalse(r["allow_buy"], "大盘转熊必须停开仓")
+        self.assertEqual(r["position_scale"], 0.0)
+
+    def test_deep_drawdown_is_defensive(self):
+        """先涨后急跌：即便还没跌破均线，深回撤也要转防御。"""
+        closes = [3000 + i * 20 for i in range(70)] + [4400 - i * 60 for i in range(20)]
+        r = self._run(closes)
+        self.assertEqual(r["regime"], "防御")
+        self.assertFalse(r["allow_buy"])
+
+    def test_insufficient_data_does_not_block(self):
+        """数据不够时放行 —— 数据缺失不该变成交易禁令。"""
+        r = self._run([3000 + i for i in range(10)])
+        self.assertEqual(r["regime"], "未知")
+        self.assertTrue(r["allow_buy"], "取不到数据不能拦住交易")
+        self.assertEqual(r["position_scale"], 1.0)
+
+    def test_reason_is_explanatory(self):
+        r = self._run([4000 - i * 8 for i in range(90)])
+        self.assertIn("沪深300", r["reason"])
+        self.assertIn("MA20", r["reason"])
+
+
+class RiskIntegrationTest(unittest.TestCase):
+    """风控接线：防御档拦买入，但绝不能拦卖出和止损。"""
+
+    def setUp(self):
+        self._get = mr.get_regime
+
+    def tearDown(self):
+        mr.get_regime = self._get
+
+    def _engine(self):
+        from backend.engine.risk import RiskEngine
+        return RiskEngine()
+
+    def test_defensive_blocks_buy(self):
+        from backend.models import Action, Signal
+        mr.get_regime = lambda force=False: {
+            "regime": "防御", "allow_buy": False, "position_scale": 0.0,
+            "reason": "跌破均线"}
+        sig = Signal(stock_code="600519", action=Action.BUY, confidence=0.9,
+                     risk_score=0.3, reasoning="测试")
+        ok, why = self._engine().check_signal(sig, "sim")
+        self.assertFalse(ok)
+        self.assertIn("大盘防御", why)
+
+    def test_defensive_allows_sell(self):
+        """大盘转熊时更要能卖 —— 拦住卖出会把人锁在下跌里。"""
+        from backend.models import Action, Signal
+        mr.get_regime = lambda force=False: {
+            "regime": "防御", "allow_buy": False, "position_scale": 0.0,
+            "reason": "跌破均线"}
+        sig = Signal(stock_code="600519", action=Action.SELL, confidence=0.9,
+                     risk_score=0.3, reasoning="测试")
+        ok, why = self._engine().check_signal(sig, "sim")
+        self.assertNotIn("大盘", str(why or ""), "卖出不该被大盘状态拦下")
+
+    def test_regime_failure_does_not_block(self):
+        def boom(force=False):
+            raise RuntimeError("指数源全挂")
+        mr.get_regime = boom
+        ok, why = self._engine()._check_market_regime()
+        self.assertTrue(ok, "择时模块出错不该变成交易禁令")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

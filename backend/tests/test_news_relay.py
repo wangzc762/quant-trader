@@ -16,14 +16,20 @@ class WhitelistTest(unittest.TestCase):
     """行情接口必须被拒 —— 这是整个设计的底线。"""
 
     def setUp(self):
+        # 第二端点也要指向不可达地址，否则真实配置会串进来，
+        # 「白名单拒绝」测不出来会变成「网络请求真的发出去了」
         import os
-        self._save = (os.environ.get("NEWS_RELAY_URL"), os.environ.get("NEWS_RELAY_KEY"))
+        keys = ("NEWS_RELAY_URL", "NEWS_RELAY_KEY",
+                "NEWS_RELAY_URL2", "NEWS_RELAY_KEY2")
+        self._save = {k: os.environ.get(k) for k in keys}
         os.environ["NEWS_RELAY_URL"] = "http://example.invalid/x"
         os.environ["NEWS_RELAY_KEY"] = "k"
+        os.environ.pop("NEWS_RELAY_URL2", None)
+        os.environ.pop("NEWS_RELAY_KEY2", None)
 
     def tearDown(self):
         import os
-        for k, v in zip(("NEWS_RELAY_URL", "NEWS_RELAY_KEY"), self._save):
+        for k, v in self._save.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
@@ -106,9 +112,11 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(nr.sector_news("   "), [])
 
     def test_disabled_returns_empty(self):
+        """两个端点都要清干净 —— 只清第一对时 enabled() 仍为真。"""
         import os
-        save = (os.environ.pop("NEWS_RELAY_URL", None),
-                os.environ.pop("NEWS_RELAY_KEY", None))
+        keys = ("NEWS_RELAY_URL", "NEWS_RELAY_KEY",
+                "NEWS_RELAY_URL2", "NEWS_RELAY_KEY2")
+        save = {k: os.environ.pop(k, None) for k in keys}
         try:
             self.assertFalse(nr.enabled())
             self.assertEqual(nr._call("news", {}), [])
@@ -116,7 +124,7 @@ class HelperTest(unittest.TestCase):
             self.assertFalse(s["enabled"])
             self.assertFalse(s["healthy"])
         finally:
-            for k, v in zip(("NEWS_RELAY_URL", "NEWS_RELAY_KEY"), save):
+            for k, v in save.items():
                 if v is not None:
                     os.environ[k] = v
 
