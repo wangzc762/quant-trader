@@ -31,13 +31,29 @@ _cache: dict[str, tuple] = {}
 CACHE_TTL = 1800          # 新闻半小时内不重复拉
 TIMEOUT = 45
 
-# 只允许这几个接口。写死白名单，避免以后有人顺手用它取行情。
-_ALLOWED = {"news", "major_news", "anns_d"}
+# 白名单。只放**不参与数值计算**的接口：
+#   news/major_news/anns_d  新闻与公告，纯文本，被改了自己读得出来
+#   fund_portfolio/index_weight  ETF 成分股 —— 它只决定「去查哪几只股票的新闻」，
+#     不进任何计算；被改了顶多是查错公司，而且成分股一眼就能看出不对
+# K线/资金流/复权因子这些一律不走这里：价格被动几个点，因子评分、止损线、
+# 回测全跟着错，而且没有任何征兆。
+_ALLOWED = {"news", "major_news", "anns_d", "fund_portfolio", "index_weight"}
+
+
+def _endpoints() -> list[tuple[str, str]]:
+    """支持配两个中转 —— 实测两家能力不同（方案一没有 fund_portfolio），
+    而且它们都会不定时抽风，有备份才不至于一起哑掉。"""
+    out = []
+    for u, k in (("NEWS_RELAY_URL", "NEWS_RELAY_KEY"),
+                 ("NEWS_RELAY_URL2", "NEWS_RELAY_KEY2")):
+        url, key = os.getenv(u, "").strip(), os.getenv(k, "").strip()
+        if url and key:
+            out.append((url, key))
+    return out
 
 
 def enabled() -> bool:
-    return bool(os.getenv("NEWS_RELAY_URL", "").strip()
-                and os.getenv("NEWS_RELAY_KEY", "").strip())
+    return bool(_endpoints())
 
 
 def _get_session():
@@ -45,7 +61,6 @@ def _get_session():
     if _session is None:
         import requests
         s = requests.Session()
-        s.headers.update({"X-API-Key": os.getenv("NEWS_RELAY_KEY", "").strip()})
         s.trust_env = False                       # 别走系统代理
         s.proxies = {"http": "", "https": ""}
         _session = s
@@ -54,19 +69,31 @@ def _get_session():
 
 def _call(api: str, params: dict) -> list[dict]:
     if api not in _ALLOWED:
-        raise ValueError(f"news_relay 只允许新闻类接口，拒绝 {api}")
-    if not enabled():
+        raise ValueError(f"news_relay 只允许新闻/成分股类接口，拒绝 {api}")
+    eps = _endpoints()
+    if not eps:
         return []
-    url = os.getenv("NEWS_RELAY_URL", "").strip()
-    r = _get_session().post(
-        url, json={"api_name": api, "token": "", "params": params, "fields": ""},
-        timeout=TIMEOUT)
-    d = r.json()
-    if d.get("code") != 0:
-        raise RuntimeError(f"{api}: {str(d.get('msg'))[:100]}")
-    data = d.get("data") or {}
-    cols, items = data.get("fields") or [], data.get("items") or []
-    return [dict(zip(cols, it)) for it in items]
+    last_err = None
+    for url, key in eps:
+        try:
+            r = _get_session().post(
+                url, headers={"X-API-Key": key},
+                json={"api_name": api, "token": key, "params": params, "fields": ""},
+                timeout=TIMEOUT)
+            d = r.json()
+            if d.get("code") != 0:
+                last_err = RuntimeError(f"{api}: {str(d.get('msg'))[:100]}")
+                continue
+            data = d.get("data") or {}
+            cols, items = data.get("fields") or [], data.get("items") or []
+            if items:
+                return [dict(zip(cols, it)) for it in items]
+            last_err = last_err or RuntimeError(f"{api}: 返回空")
+        except Exception as e:
+            last_err = e
+    if last_err:
+        raise last_err
+    return []
 
 
 FAIL_TTL = 60             # 失败只短暂记住，别把「这次没拿到」当成「今天没新闻」
@@ -149,6 +176,56 @@ def announcements(ts_code: str, days: int = 30, limit: int = 10) -> list[dict]:
              "source": f"{r.get('name', '')}公告", "content": r.get("ann_type", ""),
              "url": ""}
             for r in rows[:limit]]
+
+
+HOLDINGS_TTL = 7 * 86400      # 成分股按季度披露，缓存一周足够
+
+
+def etf_constituents(code: str, top: int = 6) -> list[dict]:
+    """ETF 的前 N 大重仓股。
+
+    这是「行业巨头新闻」的关键：以前只能拿行业关键词去搜（酒ETF→搜「酒」），
+    现在能直接知道它重仓的是茅台 17.5%、五粮液 15.6%、泸州老窖 12.1%，
+    去取这几家真实的公告和新闻。
+    """
+    ts_code = to_ts_code(code)
+    key = f"holdings:{ts_code}"
+    with _lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[1] < (HOLDINGS_TTL if hit[0] else FAIL_TTL):
+            return hit[0][:top]
+    try:
+        rows = _call("fund_portfolio", {"ts_code": ts_code})
+    except Exception as e:
+        logger.info("取 %s 成分股失败: %s", ts_code, str(e)[:90])
+        rows = []
+    out = []
+    if rows:
+        latest = max(str(r.get("end_date") or "") for r in rows)
+        cur = [r for r in rows if str(r.get("end_date") or "") == latest]
+        cur.sort(key=lambda r: float(r.get("stk_mkv_ratio") or 0), reverse=True)
+        for r in cur:
+            sym = str(r.get("symbol") or "").strip()
+            if not sym:
+                continue
+            out.append({"ts_code": sym, "code": sym.split(".")[0],
+                        "weight": float(r.get("stk_mkv_ratio") or 0),
+                        "period": latest})
+    with _lock:
+        _cache[key] = (out, time.time())
+    return out[:top]
+
+
+def leader_news(etf_code: str, top: int = 4, per: int = 4) -> list[dict]:
+    """ETF 重仓股的公告 —— 「行业巨头的公告」这个需求的正解。"""
+    items = []
+    for h in etf_constituents(etf_code, top=top):
+        anns = announcements(h["ts_code"], limit=per)
+        for a in anns:
+            a = dict(a)
+            a["source"] = f"{a.get('source', '')}·{etf_code}重仓{h['weight']:.1f}%"
+            items.append(a)
+    return items
 
 
 def to_ts_code(code: str) -> str:

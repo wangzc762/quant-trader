@@ -121,15 +121,19 @@ _NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
 
 
 def _fetch_from_relay(symbol: str, query: str, instrument_type: str | None) -> list[dict]:
-    """从中转拿公告（行业新闻已经通过新闻库覆盖，不必再单独过滤一遍）。"""
+    """从中转拿公告。行业新闻已经由新闻库覆盖，这里只取库里没有的东西。
+
+    ETF 走「重仓股公告」—— 这才是你要的行业巨头信息。以前只能拿行业关键词
+    去搜（酒ETF→搜「酒」），现在能直接查它重仓的茅台/五粮液/泸州老窖的公告。
+    """
     try:
         from backend.engine import news_relay
         if not news_relay.enabled():
             return []
-        # 公告是中转独有的：东财的新闻接口给不了按标的取的公司公告
-        if query == symbol:
-            return news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
-        return []
+        if instrument_type in ("etf_broad", "etf_sector"):
+            return news_relay.leader_news(symbol, top=4, per=3)
+        # 个股：自己的公告
+        return news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
     except Exception as e:
         logger.info("中转公告不可用 %s: %s", symbol, str(e)[:80])
         return []

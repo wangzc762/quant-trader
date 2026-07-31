@@ -30,14 +30,19 @@ class WhitelistTest(unittest.TestCase):
                 os.environ[k] = v
 
     def test_price_apis_rejected(self):
+        """凡是会进数值计算的一律拒绝 —— 中转是第三方，价格被改没有征兆。"""
         for api in ("fund_daily", "moneyflow", "trade_cal", "daily",
-                    "pro_bar", "adj_factor", "stock_basic"):
+                    "pro_bar", "adj_factor", "stock_basic", "cyq_perf",
+                    "daily_basic", "stk_factor", "index_daily", "top_list",
+                    "margin_detail", "fina_indicator"):
             with self.assertRaises(ValueError, msg=f"{api} 必须被拒"):
                 nr._call(api, {})
 
-    def test_news_apis_allowed(self):
-        """新闻接口不该在白名单这一步被拦（网络失败是另一回事）。"""
-        for api in ("news", "major_news", "anns_d"):
+    def test_allowed_apis(self):
+        """放行的只有新闻、公告和成分股 —— 成分股只决定「查哪几只的新闻」，
+        不进计算，被改了一眼就能看出不对。"""
+        for api in ("news", "major_news", "anns_d",
+                    "fund_portfolio", "index_weight"):
             try:
                 nr._call(api, {})
             except ValueError:
