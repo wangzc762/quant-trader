@@ -10,6 +10,26 @@ import unittest
 from backend.engine import trade_calendar as tc
 
 
+class _NoUpstream:
+    """把「没有日历」这件事真的隔离出来。
+
+    _ensure() 见 _days 为空就会去 Mongo 加载、再不行就拉网。真机上库里
+    往往已经有日历了，不隔离的话「没有日历」的测试会悄悄变成「有日历」，
+    结果就是这些测试在开发机上绿、在部署机上红（或者反过来）。
+    """
+
+    def __enter__(self):
+        self._orig = tc._load_from_db
+        self._try = tc._next_try
+        tc._load_from_db = lambda: False
+        tc._next_try = float("inf")        # 也别去拉网
+        return self
+
+    def __exit__(self, *exc):
+        tc._load_from_db = self._orig
+        tc._next_try = self._try
+
+
 class CalendarTest(unittest.TestCase):
 
     def setUp(self):
@@ -51,9 +71,10 @@ class CalendarTest(unittest.TestCase):
         tc._local_days, tc._local_range = set(), None
         tc._local_at = float("inf")
         try:
-            self.assertFalse(tc.covers())
-            self.assertIsNone(tc.last_trading_day())
-            self.assertIsInstance(tc.is_trading_day("2026-10-01"), bool)
+            with _NoUpstream():
+                self.assertFalse(tc.covers())
+                self.assertIsNone(tc.last_trading_day())
+                self.assertIsInstance(tc.is_trading_day("2026-10-01"), bool)
         finally:
             tc._local_days = tc._local_range = None
             tc._local_at = 0.0
@@ -76,6 +97,7 @@ class LocalCalendarFallbackTest(unittest.TestCase):
     def setUp(self):
         self._save = (tc._days, tc._range, tc._local_days, tc._local_range,
                       tc._local_at, tc._warned)
+        self._iso = _NoUpstream().__enter__()     # 库里真有日历时也要测得出来
         tc._days, tc._range = None, None          # 没有 Tushare 日历
         # 假装 K线库里有这些日期（国庆休市）
         tc._local_days = {"2026-09-28", "2026-09-29", "2026-09-30", "2026-10-09"}
@@ -83,6 +105,7 @@ class LocalCalendarFallbackTest(unittest.TestCase):
         tc._local_at = float("inf")               # 不触发重新查询
 
     def tearDown(self):
+        self._iso.__exit__()
         (tc._days, tc._range, tc._local_days, tc._local_range,
          tc._local_at, tc._warned) = self._save
 
