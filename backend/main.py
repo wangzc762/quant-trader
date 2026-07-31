@@ -48,6 +48,21 @@ def _load_api_keys_from_mongo():
         logger.warning(f"加载 API Key 失败: {e}")
 
 
+def _warm_trade_calendar():
+    """后台装载交易日历。trade_cal 限 1 次/小时，撞上限额不算错误，
+    模块内部会隔一小时自己重试。"""
+    try:
+        from backend.engine.trade_calendar import status
+        s = status()
+        if s.get("available"):
+            logger.info("交易日历已就绪：%d 个开市日（%s ~ %s）",
+                        s["days"], s["start"], s["end"])
+        else:
+            logger.info("交易日历暂不可用，节假日判断退回「周一到周五」")
+    except Exception as e:
+        logger.warning("交易日历装载异常: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("初始化数据库...")
@@ -60,6 +75,11 @@ async def lifespan(app: FastAPI):
     # BaoStock 登录慢（30~150s），后台预热+保活，避免拖慢首次选股/分析
     from backend.engine.baostock_session import start_keepalive
     start_keepalive()
+    # 交易日历：静态数据，后台装载一次。没有它就只能按周一到周五判断，
+    # 节假日会照常跑盘前分析、白烧 LLM token
+    import threading
+    threading.Thread(target=_warm_trade_calendar, name="trade-calendar",
+                     daemon=True).start()
     logger.info("启动调度器...")
     scheduler.start()
     yield

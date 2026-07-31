@@ -227,8 +227,13 @@ def _try_baostock_batch(stock_codes: list[str]) -> dict[str, float]:
 
 
 def is_trading_day() -> bool:
-    """判断今天是否为交易日（简单判断，周一到周五）。"""
-    return datetime.now().weekday() < 5
+    """今天是否为交易日。
+
+    有交易日历（配了 TUSHARE_TOKEN）就用真日历，否则退回周一到周五 ——
+    后者在国庆春节会误判成交易日，照样跑盘前分析。
+    """
+    from backend.engine.trade_calendar import is_trading_day as cal_is_trading_day
+    return cal_is_trading_day()
 
 
 def is_trading_time() -> bool:

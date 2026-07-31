@@ -1459,6 +1459,20 @@ async def feed_status():
     return feed_status()
 
 
+@router.get("/feed/calendar")
+async def feed_calendar():
+    """交易日历状态。没有它就只能按周一到周五判断，节假日会误判成交易日。"""
+    from backend.engine.trade_calendar import status
+    return status()
+
+
+@router.post("/feed/calendar/refresh")
+async def feed_calendar_refresh():
+    """从 Tushare 重新拉取交易日历（接口限 1 次/小时）。"""
+    from backend.engine.trade_calendar import refresh
+    return refresh()
+
+
 @router.post("/feed/reset")
 async def feed_reset():
     """手动解除熔断（确认上游已恢复时用）。"""
