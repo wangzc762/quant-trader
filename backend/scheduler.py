@@ -328,6 +328,15 @@ def run_post_market():
         logger.info("K线库补齐：%s", warmup(years=3).get("message"))
     except Exception as e:
         logger.warning(f"K线库补齐失败（不影响结算）: {e}")
+    # 新闻同理：每天收一次，量是累积的，某天某源抽风也不影响历史
+    try:
+        from backend.engine import news_ingest, news_store
+        r = news_ingest.ingest(force=True)
+        n = news_store.prune()
+        logger.info("新闻汇集：新增 %d 条，清理过期 %d 条，库存 %d 条",
+                    r.get("added", 0), n, r.get("total", 0))
+    except Exception as e:
+        logger.warning(f"新闻汇集失败（不影响结算）: {e}")
     logger.info("盘后结算完成")
 
 

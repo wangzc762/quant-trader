@@ -1459,6 +1459,27 @@ async def feed_status():
     return feed_status()
 
 
+@router.get("/news/stats")
+async def news_stats():
+    """本地新闻库统计。各源单次只给快照，库里的量是累积的。"""
+    from backend.engine.news_store import stats
+    return stats()
+
+
+@router.post("/news/ingest")
+async def news_ingest_now():
+    """立即从各源汇集新闻入库。"""
+    from backend.engine.news_ingest import ingest
+    return ingest(force=True)
+
+
+@router.get("/news/search")
+async def news_search(q: str = "", days: int = 7, limit: int = 30):
+    """按关键词检索本地新闻库。"""
+    from backend.engine.news_store import search
+    return {"query": q, "days": days, "items": search(q, days, limit)}
+
+
 @router.get("/feed/news-relay")
 async def feed_news_relay():
     """第三方新闻中转状态。只用于新闻与公告，行情数据不走这里。"""

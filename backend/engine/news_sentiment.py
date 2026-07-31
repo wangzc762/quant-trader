@@ -121,22 +121,36 @@ _NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
 
 
 def _fetch_from_relay(symbol: str, query: str, instrument_type: str | None) -> list[dict]:
-    """从中转拿行业新闻 + 公告。没配置或没拿到就返回空，交回东财那条路。"""
+    """从中转拿公告（行业新闻已经通过新闻库覆盖，不必再单独过滤一遍）。"""
     try:
         from backend.engine import news_relay
         if not news_relay.enabled():
             return []
-        out = []
-        # ETF：按行业关键词过滤全市场新闻（query 已经是解析好的行业词）
-        if query and query != symbol:
-            out += news_relay.sector_news(query, limit=15)
-        # 个股：自己的公告最相关，补上行业新闻
-        else:
-            out += news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
-            out += news_relay.sector_news(query, limit=8)
-        return out
+        # 公告是中转独有的：东财的新闻接口给不了按标的取的公司公告
+        if query == symbol:
+            return news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
+        return []
     except Exception as e:
-        logger.info("中转新闻不可用 %s: %s", symbol, str(e)[:80])
+        logger.info("中转公告不可用 %s: %s", symbol, str(e)[:80])
+        return []
+
+
+def _from_news_store(query: str) -> list[dict]:
+    """从本地新闻库按关键词检索。
+
+    这是解决「新闻少、不全」的关键：各源单次只给一个快照（东财 10 条、
+    快讯 20 条、中转会静默返空），而库里的量是累积的 —— 跑一周就有一周。
+    顺带触发一次汇集，把新的收进来（15 分钟内重复调用会自动跳过）。
+    """
+    try:
+        from backend.engine import news_ingest, news_store
+        try:
+            news_ingest.ingest()
+        except Exception as e:
+            logger.debug("新闻汇集失败（不影响检索）: %s", e)
+        return news_store.search(query, days=7, limit=25)
+    except Exception as e:
+        logger.info("新闻库检索失败 %s: %s", query, str(e)[:80])
         return []
 
 
@@ -166,11 +180,11 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         if time.time() - ts < _NEWS_CACHE_TTL:
             return headlines
 
-    # ── 中转新闻源（配了才启用）───────────────────────────────
-    # 和东财**合并**而不是二选一：中转给公告和行业新闻（按标题匹配，一个
-    # 关键词通常只命中两三条），东财按关键词能给到十条左右，两边互补。
-    # 只用一边都会漏。
-    relay = _fetch_from_relay(symbol, query, instrument_type)
+    # ── 三路合并：本地新闻库 + 中转公告 + 东财 ─────────────────
+    # 单一来源撑不起「新闻要全」：东财关键词 10 条且常被限流，中转 800 条/天
+    # 但会静默返回空，快讯各源 20 条。所以三路都取、合并去重 ——
+    # 新闻库是累积量（跑越久越全），公告是中转独有，东财补关键词相关度。
+    relay = _from_news_store(query) + _fetch_from_relay(symbol, query, instrument_type)
 
     # 熔断：东财连续失败超阈值就不再打它，但中转的结果照样要用
     if _news_consecutive_fails >= _NEWS_CIRCUIT_THRESHOLD:
@@ -185,18 +199,28 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
 
         results = list(relay)
         seen = {n["title"] for n in results if n.get("title")}
+        fresh = []
         if df is not None and not df.empty:
             for _, row in df.iterrows():
                 title = row.get("新闻标题", "")
-                if title and title in seen:      # 两边可能报同一条
-                    continue
-                seen.add(title)
-                results.append({
+                item = {
                     "title": title,
                     "content": row.get("新闻内容", ""),
                     "time": str(row.get("发布时间", "")),
                     "source": row.get("文章来源", ""),
-                })
+                }
+                fresh.append(item)
+                if title and title in seen:      # 几路可能报同一条
+                    continue
+                seen.add(title)
+                results.append(item)
+        # 东财这次拉到的也存起来 —— 下次它被限流时，这些还在库里
+        if fresh:
+            try:
+                from backend.engine import news_store
+                news_store.save(fresh, source="东财")
+            except Exception as e:
+                logger.debug("东财新闻入库失败: %s", e)
         _news_cache[cache_key] = (results, time.time())
         return results
     except Exception as e:
