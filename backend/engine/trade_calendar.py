@@ -120,6 +120,41 @@ def _ensure():
                     r.get("message", ""), RETRY_AFTER // 60)
 
 
+_local_days: set[str] | None = None
+_local_range: tuple[str, str] | None = None
+_local_at = 0.0
+_LOCAL_TTL = 1800
+
+
+def _local_calendar():
+    """从本地 K线库反推交易日历。
+
+    库里有哪些日期，那天就开市 —— 15000 多根 K 线的日期集合本身就是一份
+    精确的历史日历，不需要任何 API 调用。实测 2026 年 1~7 月 151 个工作日
+    里 138 天有 K 线，差的 13 天正是法定节假日。
+
+    只能覆盖历史：今天盘前那一刻当日 K 线还没出来，未来更没有。
+    """
+    global _local_days, _local_range, _local_at
+    import time
+    if _local_days is not None and time.time() - _local_at < _LOCAL_TTL:
+        return _local_days, _local_range
+    try:
+        from backend.db import get_db
+        from backend.engine.bar_store import COLL as BAR_COLL
+        db = get_db()
+        if db is None:
+            return None, None
+        ds = sorted(str(x)[:10] for x in db[BAR_COLL].distinct("date"))
+        if len(ds) < 60:            # 太少不足以当日历用
+            return None, None
+        _local_days, _local_range, _local_at = set(ds), (ds[0], ds[-1]), time.time()
+        return _local_days, _local_range
+    except Exception as e:
+        logger.debug("从K线库反推日历失败: %s", e)
+        return None, None
+
+
 def covers(d=None) -> bool:
     """日历是否覆盖到这一天。超出范围就不能用它下判断。"""
     _ensure()
@@ -129,14 +164,23 @@ def covers(d=None) -> bool:
 
 
 def is_trading_day(d=None) -> bool:
-    """是不是开市日。日历不可用时退回「周一到周五」，并提示一次。"""
+    """是不是开市日。三级降级：Tushare日历 → 本地K线库 → 周一到周五。
+
+    本地库只能判历史 —— 今天盘前那一刻当日 K 线还没出来，所以「今天开不开市」
+    在没有 Tushare 日历时仍然只能按工作日猜，节假日会误判。
+    """
     global _warned
     day = _d(d)
     if covers(day):
         return day in _days
+
+    ld, lr = _local_calendar()
+    if ld and lr and lr[0] <= day <= lr[1]:
+        return day in ld
+
     if not _warned:
         _warned = True
-        logger.info("交易日历不可用（未配 TUSHARE_TOKEN 或未覆盖该日期），"
+        logger.info("交易日历不可用（未配 TUSHARE_TOKEN / 额度未恢复 / 日期超范围），"
                     "退回按工作日判断 —— 节假日会被当成交易日")
     try:
         return datetime.strptime(day, "%Y-%m-%d").weekday() < 5
@@ -145,24 +189,42 @@ def is_trading_day(d=None) -> bool:
 
 
 def last_trading_day(on_or_before=None) -> str | None:
-    """不晚于给定日期的最近一个开市日。日历不可用返回 None。"""
+    """不晚于给定日期的最近一个开市日。
+
+    Tushare 日历不可用时退回本地 K线库 —— 对 is_fresh 来说这就够了，
+    它问的正是「最近一个开市日是哪天」，而那是历史。
+    """
     day = _d(on_or_before)
-    if not covers(day):
+    days = _days if covers(day) else None
+    if days is None:
+        ld, lr = _local_calendar()
+        # 本地库只到昨天/前天，用它判「最近开市日」时把上界放宽
+        if ld and lr and day >= lr[0]:
+            days = ld
+    if not days:
         return None
     for i in range(0, 30):          # 最长假期也就十来天
         probe = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=i)).strftime("%Y-%m-%d")
-        if probe in _days:
+        if probe in days:
             return probe
     return None
 
 
 def status() -> dict:
     _ensure()
+    ld, lr = _local_calendar()
     return {
         "available": bool(_days),
+        "source": "tushare" if _days else ("本地K线库" if ld else "工作日推断"),
         "days": len(_days) if _days else 0,
         "start": _range[0] if _range else None,
         "end": _range[1] if _range else None,
+        "local_days": len(ld) if ld else 0,
+        "local_range": list(lr) if lr else None,
         "today_is_trading_day": is_trading_day(),
         "last_trading_day": last_trading_day(),
+        # 说清楚当前这一档能做什么：本地库判不了「今天」和未来
+        "note": ("完整日历，可判断未来节假日" if _days else
+                 ("历史日期精确（来自K线库），但「今天是否开市」仍按工作日推断"
+                  if ld else "无日历，全部按周一到周五推断，节假日会误判")),
     }

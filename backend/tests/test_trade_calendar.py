@@ -45,11 +45,18 @@ class CalendarTest(unittest.TestCase):
         self.assertIsNone(tc.last_trading_day("2020-01-01"))
 
     def test_no_calendar_is_safe(self):
-        """完全没有日历（没配 token）也不能崩，退回工作日判断。"""
+        """两级日历都没有时也不能崩，退回工作日判断。"""
         tc._days, tc._range = None, None
-        self.assertFalse(tc.covers())
-        self.assertIsNone(tc.last_trading_day())
-        self.assertIsInstance(tc.is_trading_day("2026-10-01"), bool)
+        # 空集合 = 「查过了，库里没有」；None 是「还没查」，会触发重新查库
+        tc._local_days, tc._local_range = set(), None
+        tc._local_at = float("inf")
+        try:
+            self.assertFalse(tc.covers())
+            self.assertIsNone(tc.last_trading_day())
+            self.assertIsInstance(tc.is_trading_day("2026-10-01"), bool)
+        finally:
+            tc._local_days = tc._local_range = None
+            tc._local_at = 0.0
 
     def test_date_normalisation(self):
         """日期格式统一：20261001 / 2026-10-01 / date 对象都要认。"""
@@ -58,6 +65,47 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(tc._d("2026-10-01"), "2026-10-01")
         self.assertEqual(tc._d(dt.date(2026, 10, 1)), "2026-10-01")
         self.assertFalse(tc.is_trading_day("20261001"))     # 传紧凑格式也要判对
+
+
+class LocalCalendarFallbackTest(unittest.TestCase):
+    """没有 Tushare 日历时，用本地 K线库的日期集合兜底。
+
+    K线库里有哪天，那天就开市 —— 不用任何 API 调用就能得到精确的历史日历。
+    """
+
+    def setUp(self):
+        self._save = (tc._days, tc._range, tc._local_days, tc._local_range,
+                      tc._local_at, tc._warned)
+        tc._days, tc._range = None, None          # 没有 Tushare 日历
+        # 假装 K线库里有这些日期（国庆休市）
+        tc._local_days = {"2026-09-28", "2026-09-29", "2026-09-30", "2026-10-09"}
+        tc._local_range = ("2026-09-28", "2026-10-09")
+        tc._local_at = float("inf")               # 不触发重新查询
+
+    def tearDown(self):
+        (tc._days, tc._range, tc._local_days, tc._local_range,
+         tc._local_at, tc._warned) = self._save
+
+    def test_history_is_exact_from_bars(self):
+        self.assertTrue(tc.is_trading_day("2026-09-30"))
+        self.assertFalse(tc.is_trading_day("2026-10-01"), "国庆，K线库里没有")
+        self.assertFalse(tc.is_trading_day("2026-10-05"))
+        self.assertTrue(tc.is_trading_day("2026-10-09"))
+
+    def test_last_trading_day_from_bars(self):
+        self.assertEqual(tc.last_trading_day("2026-10-05"), "2026-09-30")
+        self.assertEqual(tc.last_trading_day("2026-10-09"), "2026-10-09")
+
+    def test_future_falls_back_to_weekday(self):
+        """本地库判不了未来 —— 超出范围就退回工作日推断，别假装能判。"""
+        self.assertTrue(tc.is_trading_day("2027-10-01"))    # 周五，按工作日算开市
+        self.assertFalse(tc.is_trading_day("2027-10-02"))   # 周六
+
+    def test_status_reports_which_source(self):
+        s = tc.status()
+        self.assertFalse(s["available"])          # Tushare 日历没有
+        self.assertEqual(s["source"], "本地K线库")
+        self.assertIn("今天是否开市", s["note"])   # 说清楚局限
 
 
 class FreshnessWithCalendarTest(unittest.TestCase):
