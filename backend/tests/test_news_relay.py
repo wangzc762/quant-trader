@@ -1,0 +1,120 @@
+"""第三方新闻中转：边界必须守住。
+
+这个中转不受我们控制，实测会静默返回空（HTTP 200 + code 0 + items 空，
+几分钟前还是 800 条）。所以两件事必须有测试保证：
+  1. 它只能取新闻和公告，绝不能被用来取行情 —— 价格被改了不会有征兆
+  2. 它拿不到东西时不能污染系统，东财那条路照常走
+
+跑法：docker exec quant-backend-wsl python -m unittest discover backend/tests -v
+"""
+import unittest
+
+from backend.engine import news_relay as nr
+
+
+class WhitelistTest(unittest.TestCase):
+    """行情接口必须被拒 —— 这是整个设计的底线。"""
+
+    def setUp(self):
+        import os
+        self._save = (os.environ.get("NEWS_RELAY_URL"), os.environ.get("NEWS_RELAY_KEY"))
+        os.environ["NEWS_RELAY_URL"] = "http://example.invalid/x"
+        os.environ["NEWS_RELAY_KEY"] = "k"
+
+    def tearDown(self):
+        import os
+        for k, v in zip(("NEWS_RELAY_URL", "NEWS_RELAY_KEY"), self._save):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_price_apis_rejected(self):
+        for api in ("fund_daily", "moneyflow", "trade_cal", "daily",
+                    "pro_bar", "adj_factor", "stock_basic"):
+            with self.assertRaises(ValueError, msg=f"{api} 必须被拒"):
+                nr._call(api, {})
+
+    def test_news_apis_allowed(self):
+        """新闻接口不该在白名单这一步被拦（网络失败是另一回事）。"""
+        for api in ("news", "major_news", "anns_d"):
+            try:
+                nr._call(api, {})
+            except ValueError:
+                self.fail(f"{api} 不该被白名单拒绝")
+            except Exception:
+                pass          # 连不上 example.invalid，符合预期
+
+
+class CacheTest(unittest.TestCase):
+    """失败/空结果只能短缓存，否则一次抖动会让系统半小时看不见新闻。"""
+
+    def setUp(self):
+        nr._cache.clear()
+
+    def tearDown(self):
+        nr._cache.clear()
+
+    def test_failure_not_cached_long(self):
+        import time
+        calls = []
+
+        def boom():
+            calls.append(1)
+            raise RuntimeError("上游抖了")
+
+        nr._cached("k", boom)
+        self.assertEqual(len(calls), 1)
+        # 立刻再调：还在 FAIL_TTL 内，用缓存
+        nr._cached("k", boom)
+        self.assertEqual(len(calls), 1)
+        # 把时间戳推到 FAIL_TTL 之外：必须重试，而不是记住「没新闻」半小时
+        nr._cache["k"] = ([], time.time() - nr.FAIL_TTL - 1)
+        nr._cached("k", boom)
+        self.assertEqual(len(calls), 2, "空结果过了 FAIL_TTL 就该重试")
+
+    def test_success_cached_long(self):
+        import time
+        calls = []
+
+        def ok():
+            calls.append(1)
+            return [{"title": "x"}]
+
+        nr._cached("k", ok)
+        nr._cache["k"] = ([{"title": "x"}], time.time() - nr.FAIL_TTL - 1)
+        nr._cached("k", ok)
+        self.assertEqual(len(calls), 1, "有结果就该按 CACHE_TTL 长缓存")
+
+
+class HelperTest(unittest.TestCase):
+
+    def test_ts_code(self):
+        self.assertEqual(nr.to_ts_code("600519"), "600519.SH")
+        self.assertEqual(nr.to_ts_code("000858"), "000858.SZ")
+        self.assertEqual(nr.to_ts_code("512690.SH"), "512690.SH")
+        self.assertEqual(nr.to_ts_code("159352"), "159352.SZ")
+
+    def test_sector_news_needs_keyword(self):
+        self.assertEqual(nr.sector_news(""), [])
+        self.assertEqual(nr.sector_news(None), [])
+        self.assertEqual(nr.sector_news("   "), [])
+
+    def test_disabled_returns_empty(self):
+        import os
+        save = (os.environ.pop("NEWS_RELAY_URL", None),
+                os.environ.pop("NEWS_RELAY_KEY", None))
+        try:
+            self.assertFalse(nr.enabled())
+            self.assertEqual(nr._call("news", {}), [])
+            s = nr.status()
+            self.assertFalse(s["enabled"])
+            self.assertFalse(s["healthy"])
+        finally:
+            for k, v in zip(("NEWS_RELAY_URL", "NEWS_RELAY_KEY"), save):
+                if v is not None:
+                    os.environ[k] = v
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

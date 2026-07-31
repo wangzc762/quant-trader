@@ -120,6 +120,26 @@ _NEWS_CIRCUIT_THRESHOLD = 3
 _NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
 
 
+def _fetch_from_relay(symbol: str, query: str, instrument_type: str | None) -> list[dict]:
+    """从中转拿行业新闻 + 公告。没配置或没拿到就返回空，交回东财那条路。"""
+    try:
+        from backend.engine import news_relay
+        if not news_relay.enabled():
+            return []
+        out = []
+        # ETF：按行业关键词过滤全市场新闻（query 已经是解析好的行业词）
+        if query and query != symbol:
+            out += news_relay.sector_news(query, limit=15)
+        # 个股：自己的公告最相关，补上行业新闻
+        else:
+            out += news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
+            out += news_relay.sector_news(query, limit=8)
+        return out
+    except Exception as e:
+        logger.info("中转新闻不可用 %s: %s", symbol, str(e)[:80])
+        return []
+
+
 def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list[dict]:
     """通过 akshare_client 拉取新闻，带熔断+缓存。"""
     import time
@@ -146,27 +166,37 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         if time.time() - ts < _NEWS_CACHE_TTL:
             return headlines
 
-    # 熔断：连续失败超阈值，本轮跳过新闻拉取
+    # ── 中转新闻源（配了才启用）───────────────────────────────
+    # 和东财**合并**而不是二选一：中转给公告和行业新闻（按标题匹配，一个
+    # 关键词通常只命中两三条），东财按关键词能给到十条左右，两边互补。
+    # 只用一边都会漏。
+    relay = _fetch_from_relay(symbol, query, instrument_type)
+
+    # 熔断：东财连续失败超阈值就不再打它，但中转的结果照样要用
     if _news_consecutive_fails >= _NEWS_CIRCUIT_THRESHOLD:
-        return []
+        if relay:
+            _news_cache[cache_key] = (relay, time.time())
+        return relay
 
     try:
         from backend.engine.akshare_client import stock_news_em
         df = stock_news_em(symbol=query)
         _news_consecutive_fails = 0  # 成功，重置
 
-        if df is None or df.empty:
-            _news_cache[cache_key] = ([], time.time())
-            return []
-
-        results = []
-        for _, row in df.iterrows():
-            results.append({
-                "title": row.get("新闻标题", ""),
-                "content": row.get("新闻内容", ""),
-                "time": str(row.get("发布时间", "")),
-                "source": row.get("文章来源", ""),
-            })
+        results = list(relay)
+        seen = {n["title"] for n in results if n.get("title")}
+        if df is not None and not df.empty:
+            for _, row in df.iterrows():
+                title = row.get("新闻标题", "")
+                if title and title in seen:      # 两边可能报同一条
+                    continue
+                seen.add(title)
+                results.append({
+                    "title": title,
+                    "content": row.get("新闻内容", ""),
+                    "time": str(row.get("发布时间", "")),
+                    "source": row.get("文章来源", ""),
+                })
         _news_cache[cache_key] = (results, time.time())
         return results
     except Exception as e:
@@ -177,8 +207,9 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         else:
             logger.info("新闻拉取失败 %s（%d/%d）: %s",
                         symbol, _news_consecutive_fails, _NEWS_CIRCUIT_THRESHOLD, e)
-        _news_cache[cache_key] = ([], time.time())
-        return []
+        # 东财挂了不代表没新闻 —— 中转已经拿到的照样用
+        _news_cache[cache_key] = (relay, time.time())
+        return relay
 
 
 # ═══════════════════════════════════════════════════════════════════════

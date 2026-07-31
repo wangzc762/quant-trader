@@ -1459,6 +1459,13 @@ async def feed_status():
     return feed_status()
 
 
+@router.get("/feed/news-relay")
+async def feed_news_relay():
+    """第三方新闻中转状态。只用于新闻与公告，行情数据不走这里。"""
+    from backend.engine.news_relay import status
+    return status()
+
+
 @router.get("/feed/calendar")
 async def feed_calendar():
     """交易日历状态。没有它就只能按周一到周五判断，节假日会误判成交易日。"""
