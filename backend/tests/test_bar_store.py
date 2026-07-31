@@ -16,7 +16,10 @@ from backend.engine import bar_store as bs
 CODE = "999999"          # 测试用占位代码，每个用例前后都清掉
 
 STALE = bs.FRESH_DAYS + 5      # 铁定过期
-FRESH = 1                      # 铁定新鲜
+# 「新鲜」必须是今天。装了交易日历之后 is_fresh 要求覆盖到最近一个开市日，
+# 昨天的数据在交易日里就是不新鲜的 —— 用 1 会让这些测试的结果取决于
+# 部署机上有没有日历（这正是当初漏掉的：本机没日历时全绿，装上就红）。
+FRESH = 0
 
 
 def _d(days_ago: int) -> str:
@@ -74,6 +77,60 @@ class BarStoreTest(unittest.TestCase):
         self.assertTrue(bs.is_fresh(_d(FRESH)))
         self.assertFalse(bs.is_fresh(_d(STALE)))
         self.assertFalse(bs.is_fresh(None))
+
+    def test_freshness_uses_calendar_when_available(self):
+        """有日历时按「最近开市日」精确判断，而不是「N 天内」的容差。
+
+        差别是实打实的：长假后第一天，昨天的数据其实就是最新的；而节前
+        连着几天不开市时，3 天前的数据反而是过期的。
+        """
+        from backend.engine import trade_calendar as tc
+        orig = tc.last_trading_day
+        tc.last_trading_day = lambda *a, **k: _d(3)
+        try:
+            self.assertTrue(bs.is_fresh(_d(3)), "覆盖到最近开市日就算新鲜")
+            self.assertTrue(bs.is_fresh(_d(0)))
+            self.assertFalse(bs.is_fresh(_d(4)), "差一个开市日就不算")
+        finally:
+            tc.last_trading_day = orig
+
+    def test_freshness_falls_back_without_calendar(self):
+        """没有日历时退回 FRESH_DAYS 容差，不能整个失效。"""
+        from backend.engine import trade_calendar as tc
+        orig = tc.last_trading_day
+        tc.last_trading_day = lambda *a, **k: None
+        try:
+            self.assertTrue(bs.is_fresh(_d(bs.FRESH_DAYS - 1)))
+            self.assertFalse(bs.is_fresh(_d(STALE)))
+        finally:
+            tc.last_trading_day = orig
+
+    def test_settled_amount_rejects_intraday_bar(self):
+        """盘中抓的那根，成交额只是当时的累计，不能当全天总额用。
+
+        实测 000858 的 2026-07-30 那根写于当天 13:30，45.64 亿；全天实际
+        56.81 亿，差 24%。拿它去校验资金流数据，会把正确的数据判成错的 ——
+        而且专挑最近一天，正是实盘决策最依赖的那天。
+        """
+        from backend.db import get_db
+        bs.save_bars(CODE, _frame([(1, 10.0), (0, 10.0)]), src="em")
+        db = get_db()
+        today, ymd = _d(0), _d(0)
+
+        db[bs.COLL].update_one({"_id": f"{CODE}_{ymd}"},
+                               {"$set": {"updated_at": f"{today} 13:30:39"}})
+        self.assertEqual(bs.settled_amount(CODE, ymd), 0.0, "盘中写的不算数")
+
+        db[bs.COLL].update_one({"_id": f"{CODE}_{ymd}"},
+                               {"$set": {"updated_at": f"{today} 15:30:00"}})
+        self.assertGreater(bs.settled_amount(CODE, ymd), 0, "收盘后写的可以用")
+
+        db[bs.COLL].update_one({"_id": f"{CODE}_{ymd}"},
+                               {"$set": {"updated_at": f"{_d(-1)} 09:00:00"}})
+        self.assertGreater(bs.settled_amount(CODE, ymd), 0, "隔天写的当然可以用")
+
+    def test_settled_amount_missing_bar(self):
+        self.assertEqual(bs.settled_amount(CODE, _d(99)), 0.0)
 
     def test_gap_start_keeps_overlap(self):
         """增量起点要往前留重叠，重叠区间是复权校验的依据。"""
@@ -193,7 +250,7 @@ class SourceGuardTest(unittest.TestCase):
         self.assertGreater(bs.stale_days(bs.coverage(CODE)[1]), bs.REBASE_AFTER_DAYS)
 
         # BaoStock 能给出完整历史（价位不同 = 不同复权基准）
-        full = _frame([(d, 7.0) for d in range(1, 60)])
+        full = _frame([(d, 7.0) for d in range(0, 60)])   # 含今天，切换后才算最新
         orig = q._fetch_daily_bars_baostock
         q._fetch_daily_bars_baostock = lambda *a, **k: full
         q._ak_consecutive_fails = q._AK_CIRCUIT_THRESHOLD
@@ -289,7 +346,7 @@ class WarmupCountTest(unittest.TestCase):
     def test_late_listing_counts_as_success(self):
         """已是最新、但历史拉不到 N 年（上市晚）→ 算成功，不是失败。"""
         from backend.engine import qbot_strategies as q
-        bs.save_bars(CODE, _frame([(3, 10.0), (2, 10.0), (1, 10.0)]), src="em")
+        bs.save_bars(CODE, _frame([(2, 10.0), (1, 10.0), (0, 10.0)]), src="em")
         q._fetch_daily_bars_extended = lambda *a, **k: None
         r = bs.warmup(years=3, refresh_stored=False)
         self.assertEqual((r["warmed"], r["failed"]), (1, 0))

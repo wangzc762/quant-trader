@@ -176,6 +176,40 @@ def stored_src(code: str) -> str | None:
         return None
 
 
+CLOSE_TIME = "15:00:00"        # A股收盘
+
+
+def settled_amount(code: str, date: str) -> float:
+    """某日已定稿的成交额（元）。盘中抓的那根返回 0。
+
+    盘中拉的 K 线，成交额只是「到那一刻为止」的累计 —— 实测 000858 的
+    2026-07-30 那根写于当天 13:30，成交额 45.64 亿，全天实际 56.81 亿，
+    差 24%。价格用盘中值是对的（就是要最新价），但成交额当成全天总额
+    就错了，拿它去校验别的数据源更是会反过来误杀正确的数据。
+
+    判据是写入时间晚于当日收盘 —— 只用库里已有的字段，不需要联网。
+    """
+    c = _coll()
+    if c is None:
+        return 0.0
+    try:
+        doc = c.find_one({"_id": f"{_norm(code)}_{date}"},
+                         {"amount": 1, "updated_at": 1})
+    except Exception:
+        return 0.0
+    if not doc:
+        return 0.0
+    at = str(doc.get("updated_at") or "")
+    if at[:10] == date and at[11:] < CLOSE_TIME:
+        return 0.0                     # 当天盘中写的，不算数
+    v = doc.get("amount")
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if v == v and v > 0 else 0.0
+
+
 def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
     """库里数据是否够新。
 

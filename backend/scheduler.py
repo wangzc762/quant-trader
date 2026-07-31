@@ -337,6 +337,15 @@ def run_post_market():
                     r.get("added", 0), n, r.get("total", 0))
     except Exception as e:
         logger.warning(f"新闻汇集失败（不影响结算）: {e}")
+    # 每日指标（资金流/筹码）：按交易日批量取，一次拿回全市场，攒历史给回测用
+    try:
+        from backend.engine import metrics_ingest, metrics_store
+        r = metrics_ingest.ingest_day()
+        metrics_store.prune()
+        metrics_store.prune_irrelevant()   # 关注范围会变（如移出自选池）
+        logger.info("指标汇集：%s", {k: v for k, v in r.items() if k != "date"})
+    except Exception as e:
+        logger.warning(f"指标汇集失败（不影响结算）: {e}")
     logger.info("盘后结算完成")
 
 

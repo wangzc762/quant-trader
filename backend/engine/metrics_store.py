@@ -1,0 +1,271 @@
+"""每日指标落库（资金流、筹码分布）。
+
+为什么要自己存
+────────────
+回测里的资金流因子一直是中性的 —— 历史数据只有东财给，一被限流就没了。
+而这些接口按交易日批量取的话，一次调用能拿回全市场 5000+ 行，攒历史的
+成本极低：每天 1 次调用。
+
+存下来之后：
+- 回测从库里读，不再依赖任何源当天在不在
+- 数据是自己的，不受权限变动、限流、账号状态影响
+- 和 K线库、新闻库是同一个套路
+
+来源标记
+────────
+每条都记 src。这些是数值数据，会进因子评分 —— 万一某天发现某个源的数
+不对，得能查出哪些数据受影响、影响到哪个时间段。
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+COLL = "daily_metrics"
+_index_ready = False
+
+# 各类指标要留下的字段（原始返回几十列，只留用得上的）
+KINDS = {
+    # 大中小单买卖额全存，主力净占比由它们现算。
+    #
+    # 刻意不存 net_mf_amount —— 该字段与同一行的分项自相矛盾，实测：
+    #   601398  分项算出主力净额 -1.65亿，net_mf_amount 却是 +9.73亿（符号都反）
+    #   600519  分项 -0.07亿，net_mf_amount +15.86亿
+    # 而分项本身经得起两道独立检验：sum(buy_*) == sum(sell_*) 分毫不差，
+    # 且等于当日成交额（与K线库吻合到 0.03%）。所以信分项，不信那个字段。
+    # 存下来只会诱使以后又去读它。
+    "fund_flow": ("buy_elg_amount", "buy_lg_amount", "buy_md_amount", "buy_sm_amount",
+                  "sell_elg_amount", "sell_lg_amount", "sell_md_amount", "sell_sm_amount"),
+    "chip": ("winner_rate", "cost_5pct", "cost_15pct", "cost_50pct",
+             "cost_85pct", "cost_95pct", "weight_avg"),
+}
+
+# 算得出结果最少需要哪些字段。回填据此判断某天是不是真的收全了 ——
+# 只看「这天有没有行」是不够的：KINDS 改过之后老行会缺字段，
+# 缺了就永远算不出来，而回填还以为这天已经收过了。
+REQUIRED = {
+    "fund_flow": KINDS["fund_flow"],          # 八项缺一档就算不出成交额
+    "chip": ("winner_rate", "cost_50pct"),
+}
+
+
+def complete(kind: str, row: dict | None) -> bool:
+    return bool(row) and all(f in row for f in REQUIRED.get(kind, ()))
+
+
+def _coll():
+    from backend.db import get_db
+    db = get_db()
+    if db is None:
+        return None
+    global _index_ready
+    c = db[COLL]
+    if not _index_ready:
+        try:
+            c.create_index([("kind", 1), ("code", 1), ("date", 1)])
+            c.create_index([("kind", 1), ("date", -1)])
+            _index_ready = True
+        except Exception as e:
+            logger.debug("daily_metrics 建索引失败: %s", e)
+    return c
+
+
+def _norm_code(code) -> str:
+    return str(code).split(".")[0].zfill(6)
+
+
+def _norm_date(d) -> str:
+    s = str(d or "")[:10]
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and "-" not in s else s
+
+
+def save(kind: str, rows: list[dict], src: str = "") -> int:
+    """写入某类指标。rows 需含 ts_code/trade_date 或 code/date。"""
+    c = _coll()
+    if c is None or not rows or kind not in KINDS:
+        return 0
+    from pymongo import UpdateOne
+    fields = KINDS[kind]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ops = []
+    for r in rows:
+        code = _norm_code(r.get("ts_code") or r.get("code") or "")
+        date = _norm_date(r.get("trade_date") or r.get("date") or "")
+        if not code or code == "000000" or not date:
+            continue
+        doc = {"kind": kind, "code": code, "date": date, "src": src,
+               "updated_at": now}
+        has = False
+        for f in fields:
+            v = r.get(f)
+            if v is None or v != v:          # None / NaN
+                continue
+            try:
+                doc[f] = float(v)
+                has = True
+            except (TypeError, ValueError):
+                continue
+        if not has:
+            continue
+        ops.append(UpdateOne({"_id": f"{kind}_{code}_{date}"},
+                             {"$set": doc}, upsert=True))
+    if not ops:
+        return 0
+    try:
+        r = c.bulk_write(ops, ordered=False)
+        return (r.upserted_count or 0) + (r.modified_count or 0)
+    except Exception as e:
+        logger.warning("写入 daily_metrics 失败 %s: %s", kind, e)
+        return 0
+
+
+def get(kind: str, code: str, as_of_date: str | None = None,
+        max_gap_days: int = 7) -> dict | None:
+    """取某标的在某日（或最近一日）的指标。
+
+    max_gap_days：回测请求很早的日期时，库里可能根本没有那段数据。
+    拿一条差很远的记录冒充会污染回测，所以超出容忍就返回 None。
+    """
+    c = _coll()
+    if c is None:
+        return None
+    q = {"kind": kind, "code": _norm_code(code)}
+    if as_of_date:
+        q["date"] = {"$lte": _norm_date(as_of_date)}
+    try:
+        rows = list(c.find(q, {"_id": 0}).sort("date", -1).limit(1))
+    except Exception as e:
+        logger.debug("读取 daily_metrics 失败: %s", e)
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    if as_of_date:
+        try:
+            gap = (datetime.strptime(_norm_date(as_of_date), "%Y-%m-%d")
+                   - datetime.strptime(row["date"], "%Y-%m-%d")).days
+            if gap > max_gap_days:
+                return None
+        except Exception:
+            return None
+    return row
+
+
+def coverage(kind: str) -> dict:
+    c = _coll()
+    if c is None:
+        return {"available": False}
+    try:
+        n = c.count_documents({"kind": kind})
+        if not n:
+            return {"available": True, "rows": 0}
+        first = c.find({"kind": kind}, {"date": 1}).sort("date", 1).limit(1)[0]["date"]
+        last = c.find({"kind": kind}, {"date": 1}).sort("date", -1).limit(1)[0]["date"]
+        return {"available": True, "rows": n, "oldest": first, "newest": last,
+                "codes": len(c.distinct("code", {"kind": kind}))}
+    except Exception:
+        return {"available": False}
+
+
+def stats() -> dict:
+    out = {k: coverage(k) for k in KINDS}
+    try:
+        from backend.db import get_db
+        out["size_mb"] = round(
+            get_db().command("collStats", COLL).get("size", 0) / 1024 / 1024, 2)
+    except Exception:
+        out["size_mb"] = 0.0
+    return out
+
+
+def prune(keep_days: int = 400) -> int:
+    """回测最多看一两年，更早的没必要留。"""
+    c = _coll()
+    if c is None:
+        return 0
+    cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%Y-%m-%d")
+    try:
+        return c.delete_many({"date": {"$lt": cutoff}}).deleted_count
+    except Exception:
+        return 0
+
+
+def thin_days(kind: str, ratio: float = 0.5) -> list[tuple[str, int]]:
+    """找出「有数据但明显不全」的交易日。
+
+    上游偶尔会把全市场查询截断（实测某天只返回 60 行）。这种天最危险的
+    地方不是数据少，而是它看起来像已完成 —— 回填的判据是探针标的在不在，
+    截断结果里恰好有探针的话，这天就永远补不上了。
+
+    判据用各天完整行数的中位数，而不是当前关注列表的大小 —— 关注范围
+    本来就会随时间变化，拿今天的名单去衡量三个月前的天会误杀。
+    """
+    c = _coll()
+    if c is None or kind not in KINDS:
+        return []
+    req = REQUIRED.get(kind, ())
+    if not req:
+        return []
+    try:
+        rows = c.aggregate([
+            {"$match": {"kind": kind, req[-1]: {"$exists": True}}},
+            {"$group": {"_id": "$date", "n": {"$sum": 1}}},
+        ])
+        counts = sorted((r["_id"], r["n"]) for r in rows)
+    except Exception as e:
+        logger.warning("统计 %s 每日行数失败: %s", kind, e)
+        return []
+    if len(counts) < 5:
+        return []
+    ns = sorted(n for _, n in counts)
+    floor = ns[len(ns) // 2] * ratio
+    return [(d, n) for d, n in counts if n < floor]
+
+
+def prune_thin_days(kind: str, ratio: float = 0.5) -> int:
+    """删掉截断的那些天，让回填下次能重新取。
+
+    删的是可以随时重取的派生数据，且它们本来就算不出完整结果；
+    留着反而会挡住补全。
+    """
+    c = _coll()
+    if c is None:
+        return 0
+    bad = thin_days(kind, ratio)
+    if not bad:
+        return 0
+    logger.info("清理 %s 的 %d 个残缺日：%s", kind, len(bad),
+                [d for d, _ in bad[:8]])
+    try:
+        return c.delete_many({"kind": kind,
+                              "date": {"$in": [d for d, _ in bad]}}).deleted_count
+    except Exception as e:
+        logger.warning("清理残缺日失败: %s", e)
+        return 0
+
+
+def prune_irrelevant() -> int:
+    """清掉不在关注范围内的标的。
+
+    批量接口一次返回全市场 5000+ 只，早期版本全存了 —— 4 个月就 192 MB，
+    折合一年 0.64 GB，其中 99% 永远不会被读到。
+    """
+    c = _coll()
+    if c is None:
+        return 0
+    try:
+        from backend.engine.metrics_ingest import relevant_codes
+        keep, complete = relevant_codes(with_status=True)
+        if not keep:
+            return 0
+        if not complete:
+            # 名单没查全就删「不在名单里的」，等于按一份残缺名单做删除 ——
+            # ETF 成分股查失败那次会顺手把它们全删掉。宁可这次不清。
+            logger.info("关注名单未查全，跳过本次清理")
+            return 0
+        return c.delete_many({"code": {"$nin": list(keep)}}).deleted_count
+    except Exception as e:
+        logger.warning("清理无关标的失败: %s", e)
+        return 0

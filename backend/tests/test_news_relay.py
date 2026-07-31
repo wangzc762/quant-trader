@@ -57,6 +57,63 @@ class WhitelistTest(unittest.TestCase):
                 pass          # 连不上 example.invalid，符合预期
 
 
+class MinRowsTest(unittest.TestCase):
+    """min_rows 必须是硬下限。
+
+    踩过：两个端点都只返回截断结果时，兜底逻辑「采用最多的一份」把截断
+    数据当完整数据返回了 —— 全市场资金流某天只回 60 行，入库 2 行，
+    还报告成功。残缺的一天比缺一天更糟：缺了下次会重取，残缺会被当成
+    已完成，永远补不上。
+    """
+
+    def setUp(self):
+        import os
+        self._save = {k: os.environ.get(k) for k in
+                      ("NEWS_RELAY_URL", "NEWS_RELAY_KEY",
+                       "NEWS_RELAY_URL2", "NEWS_RELAY_KEY2")}
+        os.environ["NEWS_RELAY_URL"] = "http://relay-a.invalid/x"
+        os.environ["NEWS_RELAY_KEY"] = "k"
+        os.environ.pop("NEWS_RELAY_URL2", None)
+        os.environ.pop("NEWS_RELAY_KEY2", None)
+        self._post = nr._get_session().post
+
+    def tearDown(self):
+        import os
+        nr._get_session().post = self._post
+        for k, v in self._save.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def _serve(self, n_rows):
+        class Resp:
+            @staticmethod
+            def json():
+                return {"code": 0, "data": {
+                    "fields": ["ts_code"],
+                    "items": [[f"{i:06d}.SH"] for i in range(n_rows)]}}
+        nr._get_session().post = lambda *a, **kw: Resp()
+
+    def test_truncated_raises_when_min_rows_set(self):
+        self._serve(60)
+        with self.assertRaises(RuntimeError):
+            nr._call("moneyflow", {}, _guarded=True, min_rows=1000)
+
+    def test_enough_rows_returned(self):
+        self._serve(1200)
+        self.assertEqual(len(nr._call("moneyflow", {}, _guarded=True,
+                                      min_rows=1000)), 1200)
+
+    def test_no_min_rows_accepts_any_non_empty(self):
+        """新闻类没有下限，拿到几条算几条。"""
+        self._serve(3)
+        self.assertEqual(len(nr._call("news", {})), 3)
+
+    def test_empty_still_raises(self):
+        """一行都没有时照旧抛错，交给上层的短缓存重试。"""
+        self._serve(0)
+        with self.assertRaises(Exception):
+            nr._call("news", {})
+
+
 class CacheTest(unittest.TestCase):
     """失败/空结果只能短缓存，否则一次抖动会让系统半小时看不见新闻。"""
 

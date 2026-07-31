@@ -1459,6 +1459,21 @@ async def feed_status():
     return feed_status()
 
 
+@router.get("/metrics/stats")
+async def metrics_stats():
+    """每日指标库（资金流、筹码）覆盖情况。"""
+    from backend.engine.metrics_store import stats
+    return stats()
+
+
+@router.post("/metrics/backfill")
+async def metrics_backfill(body: dict | None = None):
+    """回填历史指标。回测的资金流因子需要历史才能生效。"""
+    from backend.engine.metrics_ingest import backfill
+    days = int((body or {}).get("days", 180))
+    return backfill(days=days)
+
+
 @router.get("/market/regime")
 async def market_regime(force: bool = False):
     """大盘择时状态。防御档会暂停新开仓（卖出/止损不受影响）。"""

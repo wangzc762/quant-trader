@@ -69,6 +69,10 @@ services:
     - ./backend:/app/backend
     - ./config.yaml:/app/config/config.yaml:ro
     - D:/lianghua/TradingAgents-CN:/ta
+    env_file:
+    # LLM API Key、TUSHARE_TOKEN、新闻中转配置都在这里。
+    # 缺了它容器里读不到任何 token —— 交易日历、中转新闻、指标汇集全部静默不启用。
+    - .env
     environment:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai

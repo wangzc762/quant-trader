@@ -67,27 +67,42 @@ def _get_session():
     return _session
 
 
-# 大盘指数：走中转是**最后兜底**，而且调用方必须自己做数据校验。
-# 之所以给它开口子：指数只用于「今天开不开仓」这一个开关，被改了不会
-# 悄悄污染个股的因子评分和止损线；而且指数可以和其它源对账、跳变也查得出来。
-# 个股价格仍然绝不走这里 —— 那个没有任何校验手段。
-_GUARDED = {"index_daily"}
+# 受控接口：走中转但调用方必须自己做数据校验/标注。逐个说明为什么能开：
+#
+#   index_daily  大盘指数。只用于「今天开不开仓」这一个开关，且能和新浪/腾讯
+#                对账、跳变查得出来（market_regime._sane 有三道检查）。
+#   moneyflow    资金流。进「主力资金流」因子，但有两道硬校验：分项买边合计
+#                必须等于卖边合计，且必须与本地 K线库的成交额吻合（见
+#                fund_flow._flow_from_row，对不上就整行不采用）。这不是空话
+#                —— 实测该接口的 net_mf_amount 字段与同一行分项矛盾到符号相反，
+#                就是靠这个口径对账查出来的，那个字段现已弃用。
+#   cyq_perf     筹码分布。目前只落库不投票，先攒数据看 IC。
+#
+# 个股 K线/复权因子仍然绝不走这里：价格被改几个点，均线、ATR止损、回测
+# 全跟着错，而且没有任何校验手段。那条链路走东财→新浪→腾讯→同花顺。
+_GUARDED = {"index_daily", "moneyflow", "cyq_perf"}
 
 
-def _raw_call(api: str, params: dict) -> list[dict]:
-    """受控接口（目前只有大盘指数）。调用方负责校验数据合理性。"""
+def _raw_call(api: str, params: dict, min_rows: int = 0) -> list[dict]:
+    """受控接口。调用方负责校验数据合理性或标注来源。
+
+    min_rows：全市场查询用。两个中转能力不同，其中一个会返回截断结果
+    （实测 moneyflow 按交易日取全市场，一家给 60 行、另一家给 5197 行）。
+    不设下限的话「第一个非空就采用」会把截断数据当成完整数据收进来。
+    """
     if api not in _GUARDED:
         raise ValueError(f"_raw_call 只开放 {sorted(_GUARDED)}，拒绝 {api}")
-    return _call(api, params, _guarded=True)
+    return _call(api, params, _guarded=True, min_rows=min_rows)
 
 
-def _call(api: str, params: dict, _guarded: bool = False) -> list[dict]:
+def _call(api: str, params: dict, _guarded: bool = False,
+          min_rows: int = 0) -> list[dict]:
     if not _guarded and api not in _ALLOWED:
         raise ValueError(f"news_relay 只允许新闻/成分股类接口，拒绝 {api}")
     eps = _endpoints()
     if not eps:
         return []
-    last_err = None
+    last_err, best = None, []
     for url, key in eps:
         try:
             r = _get_session().post(
@@ -100,11 +115,25 @@ def _call(api: str, params: dict, _guarded: bool = False) -> list[dict]:
                 continue
             data = d.get("data") or {}
             cols, items = data.get("fields") or [], data.get("items") or []
-            if items:
-                return [dict(zip(cols, it)) for it in items]
-            last_err = last_err or RuntimeError(f"{api}: 返回空")
+            rows = [dict(zip(cols, it)) for it in items]
+            if len(rows) >= max(min_rows, 1):
+                return rows
+            if len(rows) > len(best):
+                best = rows          # 不够但比之前多，先留着
+            last_err = last_err or RuntimeError(
+                f"{api}: 只返回 {len(rows)} 行，少于要求的 {min_rows}")
         except Exception as e:
             last_err = e
+    if best:
+        # min_rows 是硬下限，不退而求其次。全市场批量数据被截断后落库，和
+        # 「这些股票当天本来就没数据」长得一模一样 —— 实测某天只返回 60 行，
+        # 入库 2 行，还报告成功。残缺的一天比缺一天更糟：缺了下次会重取，
+        # 残缺会被判定为已完成，永远补不上。
+        #
+        # 注意 best 只在 min_rows >= 2 时才可能非空（没设下限时阈值是 1，
+        # 任何非空结果都已直接返回）。所以这里必然是「设了下限但没达到」。
+        raise RuntimeError(f"{api}: 所有端点都只返回 {len(best)} 行，"
+                           f"少于要求的 {min_rows} 行，判定为截断结果")
     if last_err:
         raise last_err
     return []
@@ -208,6 +237,11 @@ def etf_constituents(code: str, top: int = 6) -> list[dict]:
         hit = _cache.get(key)
         if hit and time.time() - hit[1] < (HOLDINGS_TTL if hit[0] else FAIL_TTL):
             return hit[0][:top]
+    disk = _holdings_from_db(ts_code)
+    if disk is not None:
+        with _lock:
+            _cache[key] = (disk, time.time())
+        return disk[:top]
     try:
         rows = _call("fund_portfolio", {"ts_code": ts_code})
     except Exception as e:
@@ -227,7 +261,45 @@ def etf_constituents(code: str, top: int = 6) -> list[dict]:
                         "period": latest})
     with _lock:
         _cache[key] = (out, time.time())
+    if out:
+        _holdings_to_db(ts_code, out)
     return out[:top]
+
+
+HOLDINGS_COLL = "etf_holdings"
+
+
+def _holdings_from_db(ts_code: str) -> list[dict] | None:
+    """成分股按季度披露，内存缓存却活不过一次重启。
+
+    进程内缓存在开发期几乎永远是冷的（改一次代码就 reload），而每查一只
+    要 8~12 秒。落库之后重启不用重查，也不至于因为中转当时不通就整批查不到。
+    """
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return None
+        doc = db[HOLDINGS_COLL].find_one({"_id": ts_code})
+        if not doc or not doc.get("holdings"):
+            return None
+        if time.time() - float(doc.get("at") or 0) > HOLDINGS_TTL:
+            return None
+        return doc["holdings"]
+    except Exception:
+        return None
+
+
+def _holdings_to_db(ts_code: str, holdings: list[dict]) -> None:
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is not None:
+            db[HOLDINGS_COLL].update_one(
+                {"_id": ts_code},
+                {"$set": {"holdings": holdings, "at": time.time()}}, upsert=True)
+    except Exception as e:
+        logger.debug("成分股落库失败 %s: %s", ts_code, e)
 
 
 def leader_news(etf_code: str, top: int = 4, per: int = 4) -> list[dict]:

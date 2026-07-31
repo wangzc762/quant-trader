@@ -1,0 +1,227 @@
+"""每日指标汇集：资金流、筹码分布。
+
+按交易日批量取 —— 一次调用拿回全市场 5000+ 行，比按标的逐个取省两三个
+数量级。日常只需每天 1 次；回填历史时按交易日循环。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+APIS = {"fund_flow": "moneyflow", "chip": "cyq_perf"}
+THROTTLE = 0.35
+_codes_cache: tuple | None = None
+_CODES_TTL = 3600
+# 全市场一天至少这么多行。低于这个说明拿到的是截断结果 —— 实测某个中转
+# 对 moneyflow 只返回 60 行，收进来会让大部分标的没有数据而毫无察觉。
+MIN_MARKET_ROWS = 1000
+# 判断某天收没收全用的探针标的。挑贵州茅台：不会退市、不会长期停牌，
+# 任何一份全市场数据里都该有它。
+PROBE = "600519"
+
+
+BASELINE_ID = "relevant_codes"     # 关注名单的落库位置
+
+
+def _baseline() -> set[str]:
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return set()
+        doc = db["metrics_meta"].find_one({"_id": BASELINE_ID}) or {}
+        return set(doc.get("codes") or [])
+    except Exception:
+        return set()
+
+
+def _save_baseline(codes: set[str]) -> None:
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is not None:
+            db["metrics_meta"].update_one(
+                {"_id": BASELINE_ID},
+                {"$set": {"codes": sorted(codes),
+                          "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}},
+                upsert=True)
+    except Exception as e:
+        logger.debug("保存关注名单失败: %s", e)
+
+
+def relevant_codes(with_status: bool = False):
+    """只存我们真的会看的标的。
+
+    批量接口一次返回全市场 5000+ 只，但这套系统实际只分析一百来只
+    （自选池 + 持仓 + K线库里的历次选股候选 + ETF成分股）。全存下来
+    一年要 0.64 GB，其中 99% 永远不会被读到 —— 存这些没有意义。
+
+    K线库是自动扩张的：某只标的一旦被分析过就会进库，之后它的指标也
+    跟着开始收，不用手工维护名单。
+
+    名单会落库。ETF 成分股要向中转查，那一步失败过一次就会让名单缩水
+    几十只，而缩水是完全静默的 —— 实测 7 月因此只收了 147 只（2~6 月
+    都是 187 只），ETF 的资金流因子直接变成「无数据」。所以：查全了就
+    更新基线，没查全就用基线兜底，绝不让一次抖动改变收集范围。
+    """
+    global _codes_cache
+    import time
+    if _codes_cache and time.time() - _codes_cache[1] < _CODES_TTL:
+        return (_codes_cache[0], _codes_cache[2]) if with_status else _codes_cache[0]
+
+    codes: set[str] = set()
+    core: set[str] = set()          # 每天真的要做决策的那些（持仓 + 自选）
+    complete = True                 # 所有来源都答上了才算完整
+    # K线库：包含自选、持仓和历次被分析过的选股候选
+    try:
+        from backend.db import get_db
+        from backend.engine.bar_store import COLL as BAR_COLL
+        db = get_db()
+        if db is not None:
+            codes |= {str(c).zfill(6) for c in db[BAR_COLL].distinct("code")
+                      if str(c).isdigit() and len(str(c)) <= 6}
+    except Exception as e:
+        logger.debug("读取K线库代码失败: %s", e)
+        complete = False
+    try:
+        from backend.config import get_watchlist
+        core |= {str(w.get("code", "")).split(".")[0].zfill(6)
+                 for w in get_watchlist() if w.get("code")}
+    except Exception:
+        complete = False
+    try:
+        from backend.mysql_db import get_holdings
+        core |= {str(h.get("stock_code", "")).zfill(6) for h in get_holdings()
+                 if h.get("stock_code")}
+    except Exception:
+        complete = False
+    codes |= core
+
+    # ETF 成分股：只展开持仓和自选里的 ETF。
+    #
+    # 不能对 K线库里所有 ETF 都展开 —— 选股器历次分析过的候选都在库里，
+    # 实测 90 只标的里 85 只形似 ETF，每只查成分股要 8~12 秒，冷启动就是
+    # 850 秒（还会顺带把八百多只成分股拉进收集范围）。而真正需要成分股
+    # 资金流的是持仓那几只，选股候选只是过一眼。
+    from backend.engine import news_relay
+    if news_relay.enabled():
+        for c in [x for x in core if x[:2] in ("51", "56", "58", "15", "16")]:
+            try:
+                holds = news_relay.etf_constituents(c, top=10)
+            except Exception as e:
+                logger.warning("展开 %s 成分股失败: %s", c, e)
+                complete = False
+                continue
+            if not holds:
+                # 空结果也是没查到，不能当成「这只没成分股」。这条必须显眼：
+                # 它静默发生过一次，结果是 7 月整月的 ETF 资金流因子消失。
+                logger.warning("取不到 %s 的成分股，该 ETF 的资金流因子将缺失", c)
+                complete = False
+                continue
+            codes |= {str(h["code"]).zfill(6) for h in holds
+                      if str(h.get("code", "")).isdigit()}
+
+    codes.discard("000000")
+    base = _baseline()
+    if complete:
+        # 查全了：以这次结果为准，落库成新基线（此时才允许缩小）
+        _save_baseline(codes)
+    elif base - codes:
+        # 没查全：用基线补上缺的，别让一次抖动缩小收集范围
+        logger.warning("关注名单未查全，用基线补回 %d 只", len(base - codes))
+        codes |= base
+    _codes_cache = (codes, time.time(), complete)
+    logger.log(logging.INFO if complete else logging.WARNING,
+               "指标汇集范围：%d 只标的（%s）",
+               len(codes), "完整" if complete else "不完整，本次不清理旧数据")
+    return (codes, complete) if with_status else codes
+
+
+def _fetch_day(api: str, date: str) -> list[dict]:
+    """按交易日拉全市场，只保留关注的标的。
+
+    批量取仍然是 1 次调用（比按标的逐个取省两个数量级），过滤只发生在
+    落库前 —— 省的是硬盘，不是请求数。
+    """
+    from backend.engine import news_relay
+    rows = news_relay._raw_call(api, {"trade_date": date.replace("-", "")},
+                                min_rows=MIN_MARKET_ROWS)
+    keep = relevant_codes()
+    if not keep:
+        return rows
+    return [r for r in rows
+            if str(r.get("ts_code") or "").split(".")[0].zfill(6) in keep]
+
+
+def ingest_day(date: str | None = None) -> dict:
+    """收一个交易日的全部指标。"""
+    from backend.engine import metrics_store
+    from backend.engine.trade_calendar import is_trading_day
+
+    d = date or datetime.now().strftime("%Y-%m-%d")
+    if not is_trading_day(d):
+        return {"skipped": True, "date": d, "reason": "非交易日"}
+
+    out = {"date": d}
+    for kind, api in APIS.items():
+        try:
+            rows = _fetch_day(api, d)
+        except Exception as e:
+            out[kind] = {"error": str(e)[:90]}
+            continue
+        n = metrics_store.save(kind, rows, src="relay")
+        out[kind] = {"取到": len(rows), "入库": n}
+        time.sleep(THROTTLE)
+    return out
+
+
+def backfill(days: int = 180, kinds: list[str] | None = None) -> dict:
+    """回填历史。
+
+    回测的资金流因子一直是中性的 —— 没有历史。回填一次就能用上，之后
+    每天增量。180 个自然日约 120 个交易日，按 0.35s 节流约 1.5 分钟。
+    """
+    from backend.engine import metrics_store
+    from backend.engine.trade_calendar import is_trading_day
+
+    kinds = kinds or list(APIS)
+    today = datetime.now()
+    done = {k: {"days": 0, "rows": 0, "跳过": 0} for k in kinds}
+    errors: list[str] = []
+    streak = 0                 # 连续失败数。个别天取不到很正常，别为此中止整轮
+
+    for i in range(days):
+        d = (today - timedelta(days=i)).strftime("%Y-%m-%d")
+        if not is_trading_day(d):
+            continue
+        for kind in kinds:
+            # 已经收全就跳过，回填可以中断后重跑。判据是「字段齐不齐」而不是
+            # 「有没有这条」—— KINDS 加过字段之后老行是残缺的，光看有没有行
+            # 会把它们当成已完成，那些天就永远补不上。
+            if metrics_store.complete(
+                    kind, metrics_store.get(kind, PROBE, d, max_gap_days=0)):
+                continue
+            try:
+                rows = _fetch_day(APIS[kind], d)
+            except Exception as e:
+                # 某天取不到（含判定为截断）就跳过这天，留着下次重跑再补 ——
+                # 宁可缺一天，也不要往库里塞一天残缺数据冒充完整。
+                errors.append(f"{d} {kind}: {str(e)[:60]}")
+                done[kind]["跳过"] += 1
+                streak += 1
+                if streak >= 10:
+                    logger.warning("回填连续 %d 天失败，中止", streak)
+                    return {"stopped": True, "done": done, "errors": errors[-5:]}
+                time.sleep(THROTTLE)
+                continue
+            streak = 0
+            n = metrics_store.save(kind, rows, src="relay")
+            done[kind]["days"] += 1
+            done[kind]["rows"] += n
+            time.sleep(THROTTLE)
+
+    logger.info("指标回填完成：%s", done)
+    return {"done": done, "errors": errors[-5:], **metrics_store.stats()}

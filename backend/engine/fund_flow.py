@@ -37,6 +37,125 @@ def _fetch_fund_flow(symbol: str):
     return df
 
 
+def _etf_flow_from_constituents(symbol: str, as_of_date: str | None) -> dict | None:
+    """ETF 的资金流由重仓股加权得出。
+
+    moneyflow / 东财个股资金流都是个股接口，不覆盖 ETF —— 实测 5 只 ETF
+    持仓里 4 只拿不到，「主力资金流」因子对 ETF 组合基本等于不存在。
+
+    但 ETF 本来就是一篮子股票，它的重仓股在被主力买还是被卖，就是这只 ETF
+    的资金面。按持仓权重加权各成分股的净占比，得到的是同一量纲的指标。
+    """
+    try:
+        from backend.engine import metrics_store, news_relay
+        if not news_relay.enabled():
+            return None
+        holds = news_relay.etf_constituents(symbol, top=10)
+        if not holds:
+            return None
+        tot_w = pct_sum = amt_sum = 0.0
+        used, latest = 0, ""
+        for h in holds:
+            row = metrics_store.get("fund_flow", h["code"], as_of_date)
+            if not row:
+                continue
+            flow = _flow_from_row(h["code"], row)
+            if not flow:
+                continue
+            w = float(h.get("weight") or 0)
+            if w <= 0:
+                continue
+            pct_sum += flow["net_pct"] * w
+            amt_sum += flow["net_amount"] * w
+            tot_w += w
+            used += 1
+            latest = max(latest, row["date"])
+        # 覆盖太少就别硬凑 —— 两三只股票代表不了一篮子
+        if used < 3 or tot_w <= 0:
+            return None
+        return {"date": latest, "net_amount": amt_sum / tot_w,
+                "net_pct": round(pct_sum / tot_w, 4),
+                "source": f"{used}只重仓股加权"}
+    except Exception as e:
+        logger.debug("ETF %s 成分股资金流失败: %s", symbol, e)
+        return None
+
+
+def _turnover_from_bars(symbol: str, date: str) -> float:
+    """从 K线库取当日**已定稿**的成交额（元）—— 用来校验指标库，不当分母。
+
+    必须是定稿的那根。盘中抓的 K 线成交额只是当时的累计，拿它做基准会
+    反过来把正确的数据判成错的：实测 80 天里 79 天两边分毫不差，唯一
+    对不上的那天，错的是我们自己盘中写的那根 K 线。
+    """
+    try:
+        from backend.engine import bar_store
+        return bar_store.settled_amount(symbol, date)
+    except Exception:
+        return 0.0
+
+
+_SIZES = ("elg", "lg", "md", "sm")     # 超大单 / 大单 / 中单 / 小单
+_MAIN = 2                              # 前两档（超大单+大单）即「主力」
+# 指标库的成交额与 K线库对不上超过这个比例就不采用。实测正常偏差 0.03%，
+# 留 10% 是给不同源的口径差留余量，同时仍能挡住量级级别的错误。
+_MAX_TURNOVER_DEV = 0.10
+# 买边合计与卖边合计的容忍差。实测是分毫不差（每笔成交买卖各记一次），
+# 留 1% 只为容忍浮点与四舍五入。
+_MAX_SIDE_DEV = 0.01
+
+
+def _main_net_and_turnover(row: dict) -> tuple[float, float]:
+    """从分项算出 (主力净额, 当日成交额)，单位元；分项不全返回 (0, 0)。
+
+    两个坑都在这里：
+
+    1. 分母是 sum(buy_*)，**不是**八项相加。每笔成交买卖各记一次，所以
+       买边合计 == 卖边合计 == 全天成交额（实测 600519：买 97.15亿、
+       卖 97.15亿、K线 97.12亿）。八项相加是重复计算，分母会翻一倍。
+    2. 分子自己算，不读 net_mf_amount —— 那个字段和分项对不上（见
+       metrics_store.KINDS 里的实测记录）。
+
+    分子分母都取自同一行同一口径，比例是自洽的；K线成交额留作独立校验。
+    """
+    vals: dict[str, float] = {}
+    for side in ("buy", "sell"):
+        for s in _SIZES:
+            v = row.get(f"{side}_{s}_amount")
+            try:
+                vals[f"{side}_{s}"] = float(v)
+            except (TypeError, ValueError):
+                return 0.0, 0.0          # 缺一档就没法算，宁可没有也别算错
+    net = (sum(vals[f"buy_{s}"] for s in _SIZES[:_MAIN])
+           - sum(vals[f"sell_{s}"] for s in _SIZES[:_MAIN]))
+    buy = sum(vals[f"buy_{s}"] for s in _SIZES)
+    sell = sum(vals[f"sell_{s}"] for s in _SIZES)
+    # 买卖两边不等说明口径不是我们以为的那个（比如换成了主动买/主动卖的
+    # 分类），那样 sum(buy_*) 就不再是成交额，整个占比会错一倍。
+    # 这道检查不花钱、不依赖外部数据，且正是当初查出问题的那一道。
+    if buy <= 0 or abs(buy - sell) / buy > _MAX_SIDE_DEV:
+        logger.warning("资金流口径异常：买边 %.2f亿 != 卖边 %.2f亿，"
+                       "sum(buy_*) 可能已不是成交额", buy / 1e4, sell / 1e4)
+        return 0.0, 0.0
+    return net * 1e4, buy * 1e4          # 原始单位是万元
+
+
+def _flow_from_row(symbol: str, row: dict) -> dict | None:
+    """把指标库的一行算成 {date, net_amount, net_pct}，校验不过返回 None。"""
+    net, turnover = _main_net_and_turnover(row)
+    if not turnover:
+        return None
+    real = _turnover_from_bars(symbol, row.get("date", ""))
+    if real and abs(turnover - real) / real > _MAX_TURNOVER_DEV:
+        # 中转是受控接口，说好了调用方要校验。这里就是那道校验：成交额
+        # 和自己的 K线库差太多，说明这行数据不对，不能拿去投票。
+        logger.info("资金流数据存疑 %s %s：成交额 %.2f亿 vs K线 %.2f亿，不采用",
+                    symbol, row.get("date"), turnover / 1e8, real / 1e8)
+        return None
+    return {"date": row["date"], "net_amount": net,
+            "net_pct": round(net / turnover * 100, 4), "source": ""}
+
+
 def _flow_source(df) -> str:
     """这份数据来自哪个源。东财主力口径 vs 同花顺全单口径不是一回事。"""
     if df is not None and "数据源" in df.columns and len(df):
@@ -62,22 +181,40 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
     完全取不到返回 None。
     """
     symbol = str(code).split(".")[0].zfill(6)
-    df = _get_df(symbol)
-    if df is None or df.empty:
-        return None
-    rows = df if as_of_date is None else df[df["日期"] <= as_of_date]
-    if rows.empty:
-        return None
-    row = rows.iloc[-1]
+
+    # 先查本地指标库。回测尤其依赖这里 —— 历史资金流只有个别源提供，
+    # 一被限流回测的资金流因子就整段变中性；库里的数据是自己攒的，
+    # 不受任何源当天状态影响。
     try:
-        return {
-            "date": str(row["日期"]),
-            "net_amount": float(row.get(_AMT_COL) or 0),
-            "net_pct": float(row.get(_PCT_COL) or 0),
-            "source": _flow_source(df),
-        }
-    except Exception:
-        return None
+        from backend.engine import metrics_store
+        row = metrics_store.get("fund_flow", symbol, as_of_date)
+        if row:
+            flow = _flow_from_row(symbol, row)
+            if flow:
+                return flow
+    except Exception as e:
+        logger.debug("指标库读取资金流失败 %s: %s", symbol, e)
+
+    df = _get_df(symbol)
+    if df is not None and not df.empty:
+        rows = df if as_of_date is None else df[df["日期"] <= as_of_date]
+        if not rows.empty:
+            row = rows.iloc[-1]
+            try:
+                return {
+                    "date": str(row["日期"]),
+                    "net_amount": float(row.get(_AMT_COL) or 0),
+                    "net_pct": float(row.get(_PCT_COL) or 0),
+                    "source": _flow_source(df),
+                }
+            except Exception:
+                pass
+
+    # ETF 兜底：资金流接口都是个股口径，不覆盖 ETF。用重仓股加权算 ——
+    # ETF 本来就是一篮子股票，它的成分股在被主力买还是卖，就是它的资金面。
+    if str(symbol)[:2] in ("51", "56", "58", "15", "16"):
+        return _etf_flow_from_constituents(symbol, as_of_date)
+    return None
 
 
 def fund_flow_vote(net_pct: float) -> tuple[float, str]:
