@@ -277,17 +277,18 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
         logger.info("AkShare %s 返回空数据，走BaoStock", symbol)
         _finish(_fetch_daily_bars_baostock(symbol, start_fmt, end_fmt), "bs")
         return
+    src = df.attrs.get("source", "em")      # 代理可能已换到新浪/腾讯
     col_map = {"日期": "date", "开盘": "open", "收盘": "close",
                "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount"}
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
     needed = ["open", "high", "low", "close"]
     if not set(needed).issubset(df.columns):
-        _finish(None, "em")
+        _finish(None, src)
         return
     for col in needed + ["volume", "amount"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-    _finish(df.dropna(subset=needed).sort_index(), "em")
+    _finish(df.dropna(subset=needed).sort_index(), src)
 
 
 def get_close_price(code: str, date_str: str) -> float | None:
@@ -359,8 +360,9 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     def _pull(from_date: str):
         """联网取一段 K 线，返回 (df, 来源)。AkShare 失败/熔断则走 BaoStock。
 
-        来源必须往外传：东财和 BaoStock 的前复权基准不同，同一天的价格对不上，
-        混写进库会留下接缝，还会让复权校验误判成除权除息。
+        来源必须往外传：各家的前复权基准不同，同一天的价格对不上，混写进库会
+        留下接缝，还会让复权校验误判成除权除息。代理内部会在东财/新浪/腾讯
+        之间换源，实际生效的那个通过 df.attrs["source"] 带回来。
         """
         global _ak_consecutive_fails
 
@@ -399,22 +401,23 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             "成交量": "volume",
             "成交额": "amount",
         }
+        src = df.attrs.get("source", "em")      # 代理换过源就不是 em 了
         df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
         needed = ["open", "high", "low", "close"]
         if not set(needed).issubset(df.columns):
-            return None, "em"
+            return None, src
         for col in needed + ["volume", "amount"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-        return _norm_date_col(df.dropna(subset=needed).sort_index()), "em"
+        return _norm_date_col(df.dropna(subset=needed).sort_index()), src
 
     df_new, src = _pull(start)
     db_src = bar_store.stored_src(symbol) if db_df is not None else None
 
-    if db_src == "bs" and src == "em":
-        # 库里是限流期间用 BaoStock 建的，现在东财恢复了 —— 按首选源重建，
-        # 否则这只标的会永久停在 BaoStock（ETF 的历史还更短）。
-        logger.info("%s 库存为 BaoStock 基准，东财已恢复，重建为首选源", symbol)
+    if db_src and bar_store.better_src(src, db_src):
+        # 库里是降级期间用次选源建的，现在更优的源恢复了 —— 整段重建，
+        # 否则这只标的会永久停在兜底源上。
+        logger.info("%s 库存为 %s 基准，%s 已可用，重建为更优源", symbol, db_src, src)
         db_first, _, _ = bar_store.coverage(symbol)
         bar_store.purge(symbol)
         db_df = None

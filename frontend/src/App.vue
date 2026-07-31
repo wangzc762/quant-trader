@@ -84,8 +84,11 @@
         <div v-if="feedBlocked.length" class="feed-strip" @click="$router.push('/settings')"
              :data-tip="feedTip">
           <span class="fs-icon">⚠</span>
-          <span class="fs-text">行情源限流中</span>
-          <span class="fs-detail">{{ feedBlocked.length }} 个接口熔断 · 最快 {{ feedRetry }}s 后重试</span>
+          <span class="fs-text">{{ feedAltCount ? '已切换备用源' : '行情源限流中' }}</span>
+          <span class="fs-detail">
+            {{ feedBlocked.length }} 个接口熔断 · 最快 {{ feedRetry }}s 后重试
+            <template v-if="feedAltCount"> · {{ feedAltCount }} 类数据走备源</template>
+          </span>
         </div>
       </div>
 
@@ -238,10 +241,19 @@ const feedRetry = computed(() => {
   return Math.min(...feedBlocked.value.map(([, b]) => b.retry_in || 0))
 })
 
+// 有几类数据正在走备用源 —— 换源成功时状态带的措辞要跟着变，
+// 否则会让人以为数据断了，其实分析照常
+const feedAltCount = computed(() =>
+  Object.values(feedStatus.value.active_sources || {}).filter(v => v.src !== 'em').length)
+
 const feedTip = computed(() => {
   const names = feedBlocked.value.map(([n]) => n).join('、')
-  return `${names} 正被行情源限流，已暂停请求以免延长封禁。`
-    + `期间 K 线走 BaoStock 兜底、资金流因子缺失。点击去配置页看详情`
+  const alt = Object.entries(feedStatus.value.active_sources || {})
+    .filter(([, v]) => v.src !== 'em')
+    .map(([k, v]) => `${k}→${v.label}`).join('、')
+  return `${names} 正被限流，已暂停请求以免延长封禁。`
+    + (alt ? `已自动换源：${alt}，分析不受影响。` : '')
+    + `点击去配置页看详情`
 })
 
 async function loadFeedStatus() {

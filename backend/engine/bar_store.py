@@ -142,6 +142,28 @@ def coverage(code: str) -> tuple[str | None, str | None, int]:
         return None, None, 0
 
 
+# 数据源分两档。序列必须单一来源（各家复权基准不同，混写会留价格接缝），
+# 但只有从「有缺陷的源」升到「完整源」才值得整段重建。
+#
+# 完整源：qfq 复权，开高低收量额齐全
+#   em    东财，默认源
+#   sina  新浪，字段与 em 一致
+# 有缺陷：
+#   tx        腾讯，没有成交额
+#   sina_etf  新浪 ETF，不复权，且接口不支持传区间
+#   bs        BaoStock，复权基准与东财不同，ETF 历史短得多
+#
+# em 与 sina 之间不互相重建：两者是否同一复权基准没有验证过
+# （想验的时候东财正被封，跨分红日比不了），所以既不混写也不折腾 ——
+# 假设等价会污染数据，强行重建则是每次东财恢复都全量重下一遍。
+FULL_SRC = {"em", "sina"}
+
+
+def better_src(new: str | None, old: str | None) -> bool:
+    """是否该把库里的基准源从 old 换成 new。"""
+    return old not in FULL_SRC and new in FULL_SRC
+
+
 def stored_src(code: str) -> str | None:
     """库里这只标的的数据来源（看最新那根）。空库返回 None。"""
     c = _coll()

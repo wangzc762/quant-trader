@@ -157,6 +157,34 @@ def _fetch(name: str, fn, *, label: str = ""):
     return df
 
 
+def _fetch_chain(chain, *, what: str):
+    """按顺序尝试多个数据源，返回 (DataFrame, 实际生效的源名)。
+
+    单一数据源被限流时，整条业务链路就断了 —— K线拿不到、因子缺失、
+    分析出不来。东财、新浪、腾讯、同花顺是各自独立的上游，一家被封
+    不影响另一家，所以按顺序换源比干等冷却有意义得多。
+
+    chain: [(源名, 接口名, 可调用), ...]，按优先级排列。
+    熔断中的源直接跳过（不消耗时间），报错的源记账后继续下一个。
+    """
+    errors = []
+    for src, name, fn in chain:
+        try:
+            df = _fetch(name, fn)
+        except UpstreamBlocked as e:
+            errors.append(f"{src}:熔断")
+            continue
+        except Exception as e:
+            errors.append(f"{src}:{type(e).__name__}")
+            continue
+        if df is not None and len(df):
+            if errors:      # 换源成功，留一条记录方便排查
+                logger.info("%s 换源成功：%s（前面失败：%s）", what, src, "、".join(errors))
+            return df, src
+        errors.append(f"{src}:空")
+    raise UpstreamBlocked(f"{what} 所有数据源都不可用（{'、'.join(errors)}）")
+
+
 # ── 内存缓存 ──────────────────────────────────────────────────
 _cache: dict[str, tuple[object, float]] = {}
 CACHE_TTL_HIST = 3600       # K 线缓存 1 小时
@@ -183,7 +211,64 @@ def _df_to_records(df) -> list[dict]:
     return df.to_dict(orient="records")
 
 
+# ── K线归一化 ────────────────────────────────────────────────
+# 各家列名不同，统一成 日期/开盘/收盘/最高/最低/成交量/成交额（东财口径），
+# 调用方只认这一套。
+
+_EM_COLS = ["日期", "开盘", "收盘", "最高", "最低", "成交量", "成交额"]
+
+
+def _norm_kline(df, src: str):
+    """把各源的 K 线列名归一到东财口径。"""
+    if df is None or df.empty:
+        return df
+    if src == "em":
+        return df
+    df = df.copy()
+    if src in ("sina", "sina_etf"):
+        # 新浪：date/open/high/low/close/volume/amount，已是标准英文列
+        df = df.rename(columns={"date": "日期", "open": "开盘", "close": "收盘",
+                                "high": "最高", "low": "最低",
+                                "volume": "成交量", "amount": "成交额"})
+    elif src == "tx":
+        # 腾讯没有成交额，它的 amount 列实际是成交量(手)，别当成金额用
+        df = df.rename(columns={"date": "日期", "open": "开盘", "close": "收盘",
+                                "high": "最高", "low": "最低", "amount": "成交量"})
+        df["成交额"] = None
+    for c in _EM_COLS:
+        if c not in df.columns:
+            df[c] = None
+    df["日期"] = df["日期"].astype(str).str[:10]
+    return df[_EM_COLS]
+
+
+def _slice_dates(df, start_date: str, end_date: str):
+    """按日期区间裁剪（新浪 ETF 接口不支持传区间，返回全历史）。"""
+    if df is None or df.empty or "日期" not in df.columns:
+        return df
+    s = f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:]}" if len(start_date) == 8 else start_date
+    e = f"{end_date[:4]}-{end_date[4:6]}-{end_date[6:]}" if len(end_date) == 8 else end_date
+    d = df["日期"].astype(str).str[:10]
+    return df[(d >= s) & (d <= e)]
+
+
+def _sina_symbol(symbol: str) -> str:
+    """新浪/腾讯要带市场前缀。"""
+    return ("sh" if symbol.startswith(("5", "6", "9")) else "sz") + symbol
+
+
 # ── API 端点 ──────────────────────────────────────────────────
+
+def _with_source(records, src: str, kind: str = ""):
+    """用响应头带上实际生效的数据源。
+
+    K 线尤其重要：各家的前复权基准不同，后端要据此决定能不能和库里
+    已有的历史合并，混写会在价格序列里留下接缝。
+    """
+    if kind:
+        _active_src[kind] = src
+    return ORJSONResponse(content=records, headers={"X-Data-Source": src})
+
 
 def _blocked_response(e: UpstreamBlocked, name: str):
     """熔断中：明确回 503，别用空数组冒充「没数据」。
@@ -217,9 +302,16 @@ def health():
             "cache_size": len(_cache), "open_breakers": open_}
 
 
+SRC_LABEL = {"em": "东方财富", "sina": "新浪", "sina_etf": "新浪(ETF)",
+             "tx": "腾讯", "ths": "同花顺", "bs": "BaoStock"}
+
+# 每类数据最近一次实际生效的源，供界面显示「现在用的是谁」
+_active_src: dict[str, str] = {}
+
+
 @app.get("/status")
 def status():
-    """行情源健康状况：哪个接口正被限流、还要等多久。
+    """行情源健康状况：哪个接口正被限流、还要等多久、现在实际在用哪个源。
 
     没有这个，被限流时界面上完全看不出原因，只能翻容器日志。
     """
@@ -230,6 +322,8 @@ def status():
         "cooldown_max": COOLDOWN_MAX,
         "cache_size": len(_cache),
         "breakers": {n: b.snapshot() for n, b in sorted(_breakers.items())},
+        "active_sources": {k: {"src": v, "label": SRC_LABEL.get(v, v)}
+                           for k, v in sorted(_active_src.items())},
     }
 
 
@@ -306,21 +400,28 @@ def fund_etf_hist_em(
     key = f"etf_hist:{symbol}:{period}:{start_date}:{end_date}:{adjust}"
     cached = _get_cache(key, CACHE_TTL_HIST)
     if cached is not None:
-        return cached
+        return _with_source(cached["records"], cached["src"], "ETF K线")
 
-    try:
-        df = _fetch("fund_etf_hist_em", lambda: ak.fund_etf_hist_em(
+    # 东财 → 新浪。新浪这个接口不支持传区间也不支持复权参数，返回全量不复权
+    # 历史（实测 1757 根，比 BaoStock 兜底的 137 根深得多），拉回来自己裁。
+    chain = [
+        ("em", "fund_etf_hist_em", lambda: ak.fund_etf_hist_em(
             symbol=symbol, period=period,
-            start_date=start_date, end_date=end_date, adjust=adjust))
+            start_date=start_date, end_date=end_date, adjust=adjust)),
+        ("sina_etf", "fund_etf_hist_sina", lambda: ak.fund_etf_hist_sina(
+            symbol=_sina_symbol(symbol))),
+    ]
+    try:
+        df, src = _fetch_chain(chain, what=f"ETF K线 {symbol}")
     except UpstreamBlocked as e:
         return _blocked_response(e, "fund_etf_hist_em")
     except Exception as e:
         logger.warning("fund_etf_hist_em %s 失败: %s", symbol, e)
         return _failed_response("fund_etf_hist_em", e)
-    records = _df_to_records(df)
-    _set_cache(key, records)
-    logger.info("fund_etf_hist_em %s 拉取成功（%d 条）", symbol, len(records))
-    return records
+    records = _df_to_records(_slice_dates(_norm_kline(df, src), start_date, end_date))
+    _set_cache(key, {"records": records, "src": src})
+    logger.info("fund_etf_hist_em %s 拉取成功（%d 条，源=%s）", symbol, len(records), src)
+    return _with_source(records, src, "ETF K线")
 
 
 @app.get("/api/stock_zh_a_hist")
@@ -340,21 +441,32 @@ def stock_zh_a_hist(
     key = f"stock_hist:{symbol}:{period}:{start_date}:{end_date}:{adjust}"
     cached = _get_cache(key, CACHE_TTL_HIST)
     if cached is not None:
-        return cached
+        # 缓存里连源一起存：命中缓存也得把源告诉调用方，否则它无从判断复权基准
+        return _with_source(cached["records"], cached["src"], "个股K线")
 
-    try:
-        df = _fetch("stock_zh_a_hist", lambda: ak.stock_zh_a_hist(
+    # 东财 → 新浪 → 腾讯。新浪列名和内部格式一致、支持 qfq，是最好的备选；
+    # 腾讯没有成交额，只当最后兜底。
+    sym = _sina_symbol(symbol)
+    chain = [
+        ("em", "stock_zh_a_hist", lambda: ak.stock_zh_a_hist(
             symbol=symbol, period=period,
-            start_date=start_date, end_date=end_date, adjust=adjust))
+            start_date=start_date, end_date=end_date, adjust=adjust)),
+        ("sina", "stock_zh_a_daily", lambda: ak.stock_zh_a_daily(
+            symbol=sym, start_date=start_date, end_date=end_date, adjust=adjust)),
+        ("tx", "stock_zh_a_hist_tx", lambda: ak.stock_zh_a_hist_tx(
+            symbol=sym, start_date=start_date, end_date=end_date, adjust=adjust)),
+    ]
+    try:
+        df, src = _fetch_chain(chain, what=f"个股K线 {symbol}")
     except UpstreamBlocked as e:
         return _blocked_response(e, "stock_zh_a_hist")
     except Exception as e:
         logger.warning("stock_zh_a_hist %s 失败: %s", symbol, e)
         return _failed_response("stock_zh_a_hist", e)
-    records = _df_to_records(df)
-    _set_cache(key, records)
-    logger.info("stock_zh_a_hist %s 拉取成功（%d 条）", symbol, len(records))
-    return records
+    records = _df_to_records(_slice_dates(_norm_kline(df, src), start_date, end_date))
+    _set_cache(key, {"records": records, "src": src})
+    logger.info("stock_zh_a_hist %s 拉取成功（%d 条，源=%s）", symbol, len(records), src)
+    return _with_source(records, src, "个股K线")
 
 
 @app.get("/api/stock_news_em")
@@ -389,12 +501,81 @@ def stock_individual_fund_flow(stock: str = Query(...), market: str = Query(defa
     try:
         df = _fetch("stock_individual_fund_flow",
                     lambda: ak.stock_individual_fund_flow(stock=stock, market=market))
-    except UpstreamBlocked as e:
-        return _blocked_response(e, "stock_individual_fund_flow")
+        src = "em"
     except Exception as e:
-        logger.warning("stock_individual_fund_flow %s 失败: %s", stock, e)
-        return _failed_response("stock_individual_fund_flow", e)
+        # 东财这个接口特别容易被限流，而它一挂主力资金流因子就整个缺失。
+        # 同花顺的即时榜是独立上游，能顶上「今天」那一行 —— 回测要的历史
+        # 它给不了，但至少当天的分析能跑完整。
+        if not isinstance(e, UpstreamBlocked):
+            logger.warning("stock_individual_fund_flow %s 失败: %s", stock, e)
+        try:
+            df, src = _ths_fund_flow(stock), "ths"
+        except UpstreamBlocked as e2:
+            return _blocked_response(e2, "stock_individual_fund_flow")
+        except Exception as e2:
+            logger.warning("资金流换源同花顺也失败 %s: %s", stock, e2)
+            return _failed_response("stock_individual_fund_flow", e)
+        if df is None or df.empty:
+            return _failed_response("stock_individual_fund_flow", e)
+        logger.info("资金流 %s 换源成功：同花顺（东财不可用）", stock)
     records = _df_to_records(df)
     _set_cache(key, records)
-    logger.info("stock_individual_fund_flow %s 拉取成功（%d 条）", stock, len(records))
-    return records
+    logger.info("stock_individual_fund_flow %s 拉取成功（%d 条，源=%s）",
+                stock, len(records), src)
+    return _with_source(records, src, "资金流")
+
+
+_THS_CACHE_TTL = 300      # 同花顺是全市场快照，一次拉回来 5000+ 行，缓存着用
+
+
+def _ths_fund_flow(stock: str):
+    """同花顺即时资金流 → 东财单股历史的列格式（只有今天这一行）。
+
+    口径不同要说明白：东财的「主力净流入」只算超大单+大单，同花顺这个
+    即时榜是全单口径的净额。换算出的净占比不能直接和东财的历史比，
+    所以在返回里标出来源，让调用方知道这不是同口径数据。
+    """
+    import pandas as pd
+    from datetime import datetime
+
+    cached = _get_cache("ths_fund_flow_all", _THS_CACHE_TTL)
+    if cached is None:
+        all_df = _fetch("stock_fund_flow_individual",
+                        lambda: ak.stock_fund_flow_individual(symbol="即时"))
+        _set_cache("ths_fund_flow_all", all_df)
+        cached = all_df
+
+    code = str(stock).split(".")[0].zfill(6)
+    hit = cached[cached["股票代码"].astype(str).str.zfill(6) == code]
+    if hit.empty:
+        return pd.DataFrame()
+
+    r = hit.iloc[0]
+    net = _cn_num(r.get("净额"))
+    turnover = _cn_num(r.get("成交额"))
+    if net is None or not turnover:
+        return pd.DataFrame()
+    return pd.DataFrame([{
+        "日期": datetime.now().strftime("%Y-%m-%d"),
+        "主力净流入-净额": net,
+        "主力净流入-净占比": round(net / turnover * 100, 4),
+        "数据源": "同花顺(全单口径)",
+    }])
+
+
+def _cn_num(v):
+    """把「15.85亿」「5439.70万」这类中文计数转成数字。"""
+    if v is None:
+        return None
+    s = str(v).strip().replace(",", "")
+    if not s or s in ("-", "--"):
+        return None
+    mult = 1.0
+    if s.endswith("亿"):
+        mult, s = 1e8, s[:-1]
+    elif s.endswith("万"):
+        mult, s = 1e4, s[:-1]
+    try:
+        return float(s) * mult
+    except ValueError:
+        return None

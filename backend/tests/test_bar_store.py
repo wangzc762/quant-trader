@@ -164,6 +164,26 @@ class SourceGuardTest(unittest.TestCase):
                          "库里价格不该被跨源数据改写")
         self.assertIsNotNone(got, "降级期间仍应返回可用数据（内存合并）")
 
+    def test_source_upgrade_rules(self):
+        """只有「有缺陷的源 → 完整源」才重建。
+
+        em 与 sina 都是完整 qfq 源，互相之间不重建 —— 假设等价会污染数据，
+        强行重建则是每次东财恢复都把所有标的全量重下一遍。
+        """
+        # 有缺陷 → 完整：该升
+        for old in ("bs", "tx", "sina_etf"):
+            for new in ("em", "sina"):
+                self.assertTrue(bs.better_src(new, old), f"{old} → {new} 应重建")
+        # 完整 → 完整：不折腾
+        for old, new in (("em", "sina"), ("sina", "em")):
+            self.assertFalse(bs.better_src(new, old), f"{old} → {new} 不该重建")
+        # 完整 → 有缺陷：绝不降级
+        for new in ("bs", "tx", "sina_etf"):
+            self.assertFalse(bs.better_src(new, "em"), f"em → {new} 不该重建")
+        # 有缺陷 → 有缺陷：也不折腾
+        self.assertFalse(bs.better_src("tx", "bs"))
+        self.assertFalse(bs.better_src(None, "bs"))
+
     def test_rebase_when_preferred_source_down_too_long(self):
         """首选源停摆过久 → 整段切到兜底源，至少保证能落库。"""
         from backend.engine import qbot_strategies as q

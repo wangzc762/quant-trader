@@ -37,6 +37,13 @@ def _fetch_fund_flow(symbol: str):
     return df
 
 
+def _flow_source(df) -> str:
+    """这份数据来自哪个源。东财主力口径 vs 同花顺全单口径不是一回事。"""
+    if df is not None and "数据源" in df.columns and len(df):
+        return str(df.iloc[-1]["数据源"])
+    return ""
+
+
 def _get_df(symbol: str):
     with _cache_lock:
         cached = _cache.get(symbol)
@@ -67,6 +74,7 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
             "date": str(row["日期"]),
             "net_amount": float(row.get(_AMT_COL) or 0),
             "net_pct": float(row.get(_PCT_COL) or 0),
+            "source": _flow_source(df),
         }
     except Exception:
         return None
@@ -105,9 +113,16 @@ def fund_flow_signal(code: str, as_of_date: str | None = None) -> dict | None:
         except Exception:
             return None
     vote, reason = fund_flow_vote(flow["net_pct"])
+    value = {"净占比": flow["net_pct"], "净额(万)": round(flow["net_amount"] / 1e4, 1)}
+    src = flow.get("source") or ""
+    if src:
+        # 备用源是全单口径，投票阈值是按东财主力口径标定的，不能装作同一回事。
+        # 打出来让人看见，而不是悄悄按同一套阈值投票。
+        reason += f"（数据源：{src}，与主力口径不同，仅供参考）"
+        value["数据源"] = src
     return {
         "name": "主力资金流",
         "vote": vote,
         "reason": reason,
-        "value": {"净占比": flow["net_pct"], "净额(万)": round(flow["net_amount"] / 1e4, 1)},
+        "value": value,
     }

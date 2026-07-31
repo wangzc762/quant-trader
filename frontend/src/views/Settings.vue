@@ -333,6 +333,15 @@
         <div class="card-body">
           <div v-if="!feed.available" class="fd-empty">{{ feed.message || '读取中…' }}</div>
           <template v-else>
+            <!-- 当前实际生效的源：东财被限流时会自动换到新浪/腾讯/同花顺，
+                 不显示的话根本不知道数据来自哪里 -->
+            <div class="fd-active" v-if="Object.keys(feed.active_sources || {}).length">
+              <span v-for="(v, k) in feed.active_sources" :key="k" class="fa-item"
+                :class="{ alt: v.src !== 'em' }"
+                :data-tip="v.src === 'em' ? '主源' : '东财不可用，已自动换源'">
+                {{ k }}<b>{{ v.label }}</b>
+              </span>
+            </div>
             <div class="fd-list">
               <div v-for="(b, name) in feed.breakers" :key="name" class="fd-row" :class="b.state">
                 <span class="fd-dot" :class="b.state"></span>
@@ -357,11 +366,13 @@
                 还没有请求过上游，暂无状态
               </div>
             </div>
-            <div style="background:rgba(255,61,110,0.06);border:1px solid rgba(255,61,110,0.2);border-radius:6px;padding:12px 16px;margin:12px 0;font-size:12px;color:var(--text-dim);line-height:1.7">
-              ⚠ <b style="color:var(--red)">限流时会怎样</b>：K 线自动走 BaoStock 兜底（本地库存不会被跨源数据污染），
-              资金流因子暂时缺失。熔断期间不再请求上游 —— 硬扛着重试只会把封禁拖更久。
+            <div style="background:rgba(0,229,160,0.06);border:1px solid rgba(0,229,160,0.2);border-radius:6px;padding:12px 16px;margin:12px 0;font-size:12px;color:var(--text-dim);line-height:1.7">
+              ↻ <b style="color:var(--green)">限流时会怎样</b>：<b>不会断数据</b> —— 自动换到独立上游继续取：
+              个股K线 东财→新浪→腾讯，ETF K线 东财→新浪，资金流 东财→同花顺，最后才是 BaoStock。分析照常跑完。
+              熔断期间不再请求原上游 —— 硬扛着重试只会把封禁拖更久。
               节流 {{ feed.throttle_interval }}s/次，连续失败 {{ feed.fail_threshold }} 次熔断，
               冷却 {{ feed.cooldown_base }}s 起指数增长、上限 {{ Math.round((feed.cooldown_max||0)/60) }} 分钟。
+              <br>各家复权基准不同，换源期间的 K 线只在内存里用，<b>不写入本地库</b>，避免价格序列留接缝。
             </div>
             <div style="display:flex;gap:8px">
               <button class="btn btn-ghost" style="flex:1" :disabled="feedBusy" @click="loadFeed">刷新状态</button>
@@ -876,6 +887,13 @@ async function saveRisk() {
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
 .email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
+.fd-active { display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px; }
+.fa-item { font-size:11px;color:var(--text-dim);background:var(--bg);
+  border:1px solid var(--border);border-radius:5px;padding:4px 9px; }
+.fa-item b { color:var(--green);margin-left:6px;font-family:var(--font-num); }
+/* 换过源的标琥珀色 —— 数据还在，但不是主源，值得看一眼 */
+.fa-item.alt { border-color:rgba(240,165,0,0.35);cursor:help; }
+.fa-item.alt b { color:var(--amber); }
 .fd-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
 .fd-list { display:flex;flex-direction:column;gap:1px; }
 .fd-row { display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--bg);

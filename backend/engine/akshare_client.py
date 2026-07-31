@@ -75,7 +75,11 @@ def _call(endpoint: str, params: dict | None = None) -> pd.DataFrame:
         raise
     if not data:
         return pd.DataFrame()
-    return pd.DataFrame(data)
+    df = pd.DataFrame(data)
+    # 代理会告知实际生效的源（东财限流时可能换成了新浪/腾讯）。
+    # K线的复权基准跟源走，必须传下去，否则会和库里已有历史混写出接缝。
+    df.attrs["source"] = r.headers.get("X-Data-Source", "em")
+    return df
 
 
 def _local_fallback(func_name: str, **kwargs):
