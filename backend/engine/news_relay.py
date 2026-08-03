@@ -242,28 +242,66 @@ def etf_constituents(code: str, top: int = 6) -> list[dict]:
         with _lock:
             _cache[key] = (disk, time.time())
         return disk[:top]
-    try:
-        rows = _call("fund_portfolio", {"ts_code": ts_code})
-    except Exception as e:
-        logger.info("取 %s 成分股失败: %s", ts_code, str(e)[:90])
-        rows = []
-    out = []
-    if rows:
-        latest = max(str(r.get("end_date") or "") for r in rows)
-        cur = [r for r in rows if str(r.get("end_date") or "") == latest]
-        cur.sort(key=lambda r: float(r.get("stk_mkv_ratio") or 0), reverse=True)
-        for r in cur:
-            sym = str(r.get("symbol") or "").strip()
-            if not sym:
-                continue
-            out.append({"ts_code": sym, "code": sym.split(".")[0],
-                        "weight": float(r.get("stk_mkv_ratio") or 0),
-                        "period": latest})
+
+    # 先东财后中转。中转的 token 会过期 —— 2026-08-03 两家同时失效，
+    # ETF 的资金流因子跟着整个消失，而持仓恰好全是 ETF。东财这条是自己的
+    # 链路，和 K线、资金流同一套熔断退避，不依赖任何人的账号。
+    out = _holdings_from_em(code)
+    if not out:
+        try:
+            out = _holdings_from_relay(ts_code)
+        except Exception as e:
+            logger.info("取 %s 成分股失败: %s", ts_code, str(e)[:90])
+            out = []
     with _lock:
         _cache[key] = (out, time.time())
     if out:
         _holdings_to_db(ts_code, out)
     return out[:top]
+
+
+def _holdings_from_em(code: str) -> list[dict]:
+    """东财的基金持仓明细。列名是中文，权重是「占净值比例」（百分数）。"""
+    try:
+        from backend.engine.akshare_client import fund_portfolio_hold_em
+        df = fund_portfolio_hold_em(str(code).split(".")[0].zfill(6))
+    except Exception as e:
+        logger.info("东财成分股 %s 失败: %s", code, str(e)[:90])
+        return []
+    if df is None or not len(df) or "股票代码" not in df.columns:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        sym = str(r.get("股票代码") or "").strip()
+        if not sym.isdigit():
+            continue
+        try:
+            w = float(r.get("占净值比例") or 0)
+        except (TypeError, ValueError):
+            continue
+        out.append({"ts_code": to_ts_code(sym), "code": sym.zfill(6),
+                    "weight": w, "name": str(r.get("股票名称") or ""),
+                    "period": str(r.get("季度") or ""), "src": "东财"})
+    out.sort(key=lambda x: x["weight"], reverse=True)
+    return out
+
+
+def _holdings_from_relay(ts_code: str) -> list[dict]:
+    rows = _call("fund_portfolio", {"ts_code": ts_code})
+    if not rows:
+        return []
+    latest = max(str(r.get("end_date") or "") for r in rows)
+    cur = [r for r in rows if str(r.get("end_date") or "") == latest]
+    cur.sort(key=lambda r: float(r.get("stk_mkv_ratio") or 0), reverse=True)
+    out = []
+    for r in cur:
+        sym = str(r.get("symbol") or "").strip()
+        if not sym:
+            continue
+        out.append({"ts_code": sym, "code": sym.split(".")[0],
+                    "weight": float(r.get("stk_mkv_ratio") or 0),
+                    "period": latest, "src": "中转"})
+    return out
 
 
 HOLDINGS_COLL = "etf_holdings"

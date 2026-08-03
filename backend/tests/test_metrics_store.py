@@ -318,6 +318,68 @@ class RelevantCodesTest(unittest.TestCase):
             self._restore()
 
 
+class SourcePreferenceTest(unittest.TestCase):
+    """指标数据先官方后中转。
+
+    官方是数据源本身，中转是第三方转手 —— 资金流会进因子评分，能走官方
+    就没有理由走中转。实测两个中转的 token 都会过期（2026-08-03 双双失效），
+    而中转的 net_mf_amount 字段本身就和同行分项自相矛盾。
+    """
+
+    def setUp(self):
+        from backend.engine import metrics_ingest as mi
+        mi._codes_cache = ({"600519"}, float("inf"), True)   # 跳过名单查询
+
+    def tearDown(self):
+        from backend.engine import metrics_ingest as mi
+        mi._codes_cache = None
+
+    def _run(self, official, relay):
+        from backend.engine import metrics_ingest as mi, news_relay, tushare_pro
+        saved = (tushare_pro.enabled, tushare_pro.call, news_relay._raw_call)
+        calls = []
+
+        def _off(api, params, fields=""):
+            calls.append("官方")
+            if isinstance(official, Exception):
+                raise official
+            return official
+
+        def _rel(api, params, min_rows=0):
+            calls.append("中转")
+            if isinstance(relay, Exception):
+                raise relay
+            return relay
+
+        tushare_pro.enabled = lambda: True
+        tushare_pro.call = _off
+        news_relay._raw_call = _rel
+        try:
+            rows = mi._fetch_day("moneyflow", "2026-07-30")
+            return calls, rows
+        finally:
+            (tushare_pro.enabled, tushare_pro.call,
+             news_relay._raw_call) = saved
+
+    def _market(self, n):
+        return [{"ts_code": "600519.SH", "trade_date": "20260730"}] * n
+
+    def test_official_first_relay_untouched(self):
+        calls, rows = self._run(self._market(5197), self._market(60))
+        self.assertEqual(calls, ["官方"], "官方给全了就不该再碰中转")
+        self.assertEqual(len(rows), 5197)
+
+    def test_falls_back_to_relay_when_official_fails(self):
+        calls, rows = self._run(RuntimeError("频率超限"), self._market(5197))
+        self.assertEqual(calls, ["官方", "中转"])
+        self.assertEqual(len(rows), 5197)
+
+    def test_official_truncated_also_falls_back(self):
+        """官方返回得太少同样按截断处理，不能当成「今天就这么点」。"""
+        calls, _ = self._run(self._market(60), self._market(5197))
+        self.assertEqual(calls, ["官方", "中转"])
+
+
 class ThinDayTest(unittest.TestCase):
     """截断的天会冒充「已完成」，挡住补全 —— 必须能识别出来。"""
 

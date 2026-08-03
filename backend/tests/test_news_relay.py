@@ -114,6 +114,53 @@ class MinRowsTest(unittest.TestCase):
             nr._call("news", {})
 
 
+class ConstituentSourceTest(unittest.TestCase):
+    """ETF 成分股优先走东财，中转只做兜底。
+
+    踩过：成分股只有中转一条路，2026-08-03 两家 token 同时过期，ETF 的
+    资金流因子整个消失 —— 而持仓恰好全是 ETF，等于 8 因子当场变 7 因子。
+    """
+
+    def setUp(self):
+        nr._cache.clear()
+        self._saved = (nr._holdings_from_db, nr._holdings_to_db,
+                       nr._holdings_from_em, nr._holdings_from_relay)
+        nr._holdings_from_db = lambda ts: None       # 不读库
+        nr._holdings_to_db = lambda ts, h: None      # 不写库
+
+    def tearDown(self):
+        (nr._holdings_from_db, nr._holdings_to_db,
+         nr._holdings_from_em, nr._holdings_from_relay) = self._saved
+        nr._cache.clear()
+
+    def test_em_first_relay_untouched(self):
+        used = []
+        nr._holdings_from_em = lambda c: (used.append("东财") or
+                                          [{"code": "600519", "weight": 17.5}])
+        nr._holdings_from_relay = lambda ts: used.append("中转") or []
+        out = nr.etf_constituents("512690", top=3)
+        self.assertEqual(used, ["东财"], "东财给了就不该再问中转")
+        self.assertEqual(out[0]["code"], "600519")
+
+    def test_relay_fallback_when_em_empty(self):
+        used = []
+        nr._holdings_from_em = lambda c: used.append("东财") or []
+        nr._holdings_from_relay = lambda ts: (used.append("中转") or
+                                              [{"code": "000858", "weight": 15.6}])
+        out = nr.etf_constituents("512690", top=3)
+        self.assertEqual(used, ["东财", "中转"])
+        self.assertEqual(out[0]["code"], "000858")
+
+    def test_relay_failure_is_not_fatal(self):
+        """中转抛错时返回空而不是往上炸 —— 调用方会据此把因子置中性。"""
+        nr._holdings_from_em = lambda c: []
+
+        def boom(ts):
+            raise RuntimeError("token已过期")
+        nr._holdings_from_relay = boom
+        self.assertEqual(nr.etf_constituents("512690"), [])
+
+
 class CacheTest(unittest.TestCase):
     """失败/空结果只能短缓存，否则一次抖动会让系统半小时看不见新闻。"""
 

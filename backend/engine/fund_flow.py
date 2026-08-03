@@ -48,8 +48,8 @@ def _etf_flow_from_constituents(symbol: str, as_of_date: str | None) -> dict | N
     """
     try:
         from backend.engine import metrics_store, news_relay
-        if not news_relay.enabled():
-            return None
+        # 不再用 news_relay.enabled() 把门 —— 那查的是中转有没有配，
+        # 而成分股现在优先走东财，没配中转照样能拿到。
         holds = news_relay.etf_constituents(symbol, top=10)
         if not holds:
             return None

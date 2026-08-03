@@ -190,6 +190,7 @@ _cache: dict[str, tuple[object, float]] = {}
 CACHE_TTL_HIST = 3600       # K 线缓存 1 小时
 CACHE_TTL_SPOT = 120        # 实时行情缓存 2 分钟
 CACHE_TTL_NEWS = 1800       # 新闻缓存 30 分钟
+CACHE_TTL_HOLD = 86400      # 基金持仓按季度披露，缓存一天绰绰有余
 
 
 def _get_cache(key: str, ttl: float):
@@ -380,6 +381,45 @@ def fund_etf_category_sina(symbol: str = Query(default="ETF基金")):
     records = _df_to_records(df)
     _set_cache(key, records)
     logger.info("fund_etf_category_sina 拉取成功（%d 条）", len(records))
+    return records
+
+
+@app.get("/api/fund_portfolio_hold_em")
+def fund_portfolio_hold_em(symbol: str = Query(...), date: str = Query(default="")):
+    """基金（含 ETF）持仓明细 —— ETF 的成分股与权重。
+
+    为什么需要它：moneyflow 一类的资金流接口都是个股口径，不覆盖 ETF。
+    ETF 的资金面只能由重仓股加权得出，而那要先知道重仓的是谁。
+
+    原来这个走第三方中转的 fund_portfolio，但中转的 token 会过期
+    （2026-08-03 两家同时失效），ETF 的资金流因子就跟着整个消失。东财这条
+    路是自己的链路，和 K线、资金流同一套熔断退避，不依赖任何人的账号。
+
+    季度披露的数据，缓存一天。真实请求量是每只 ETF 每天最多 1 次。
+    """
+    year = date or datetime.now().strftime("%Y")
+    key = f"fund_portfolio_hold_em:{symbol}:{year}"
+    cached = _get_cache(key, CACHE_TTL_HOLD)
+    if cached is not None:
+        return cached
+
+    try:
+        df = _fetch("fund_portfolio_hold_em",
+                    lambda: ak.fund_portfolio_hold_em(symbol=symbol, date=year))
+    except UpstreamBlocked as e:
+        return _blocked_response(e, "fund_portfolio_hold_em")
+    except Exception as e:
+        logger.info("fund_portfolio_hold_em %s 失败: %s", symbol, e)
+        return _failed_response("fund_portfolio_hold_em", e)
+
+    records = _df_to_records(df)
+    if records and "季度" in records[0]:
+        # 一年里有多个季度，只要最新那期 —— 混在一起会让同一只股票出现多行，
+        # 加权时被重复计入。
+        latest = max(str(r.get("季度") or "") for r in records)
+        records = [r for r in records if str(r.get("季度") or "") == latest]
+    _set_cache(key, records)
+    logger.info("fund_portfolio_hold_em %s 拉取成功（%d 条）", symbol, len(records))
     return records
 
 

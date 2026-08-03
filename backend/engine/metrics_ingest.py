@@ -106,23 +106,23 @@ def relevant_codes(with_status: bool = False):
     # 实测 90 只标的里 85 只形似 ETF，每只查成分股要 8~12 秒，冷启动就是
     # 850 秒（还会顺带把八百多只成分股拉进收集范围）。而真正需要成分股
     # 资金流的是持仓那几只，选股候选只是过一眼。
+    # 成分股优先走东财，不再取决于中转配没配。
     from backend.engine import news_relay
-    if news_relay.enabled():
-        for c in [x for x in core if x[:2] in ("51", "56", "58", "15", "16")]:
-            try:
-                holds = news_relay.etf_constituents(c, top=10)
-            except Exception as e:
-                logger.warning("展开 %s 成分股失败: %s", c, e)
-                complete = False
-                continue
-            if not holds:
-                # 空结果也是没查到，不能当成「这只没成分股」。这条必须显眼：
-                # 它静默发生过一次，结果是 7 月整月的 ETF 资金流因子消失。
-                logger.warning("取不到 %s 的成分股，该 ETF 的资金流因子将缺失", c)
-                complete = False
-                continue
-            codes |= {str(h["code"]).zfill(6) for h in holds
-                      if str(h.get("code", "")).isdigit()}
+    for c in [x for x in core if x[:2] in ("51", "56", "58", "15", "16")]:
+        try:
+            holds = news_relay.etf_constituents(c, top=10)
+        except Exception as e:
+            logger.warning("展开 %s 成分股失败: %s", c, e)
+            complete = False
+            continue
+        if not holds:
+            # 空结果也是没查到，不能当成「这只没成分股」。这条必须显眼：
+            # 它静默发生过一次，结果是 7 月整月的 ETF 资金流因子消失。
+            logger.warning("取不到 %s 的成分股，该 ETF 的资金流因子将缺失", c)
+            complete = False
+            continue
+        codes |= {str(h["code"]).zfill(6) for h in holds
+                  if str(h.get("code", "")).isdigit()}
 
     codes.discard("000000")
     base = _baseline()
@@ -145,10 +145,21 @@ def _fetch_day(api: str, date: str) -> list[dict]:
 
     批量取仍然是 1 次调用（比按标的逐个取省两个数量级），过滤只发生在
     落库前 —— 省的是硬盘，不是请求数。
+
+    先官方后中转。资金流会进因子评分，官方是数据源本身、中转是第三方转手，
+    能走官方就没有理由走中转 —— 实测中转的 net_mf_amount 字段和同行分项
+    自相矛盾（见 metrics_store.KINDS），而且两个中转的 token 都会过期。
     """
-    from backend.engine import news_relay
-    rows = news_relay._raw_call(api, {"trade_date": date.replace("-", "")},
-                                min_rows=MIN_MARKET_ROWS)
+    from backend.engine import news_relay, tushare_pro
+    params = {"trade_date": date.replace("-", "")}
+    rows: list[dict] = []
+    if tushare_pro.enabled():
+        try:
+            rows = tushare_pro.call(api, params)
+        except Exception as e:
+            logger.debug("官方 %s %s 失败，转中转: %s", api, date, str(e)[:80])
+    if len(rows) < MIN_MARKET_ROWS:
+        rows = news_relay._raw_call(api, params, min_rows=MIN_MARKET_ROWS)
     keep = relevant_codes()
     if not keep:
         return rows
@@ -178,11 +189,20 @@ def ingest_day(date: str | None = None) -> dict:
     return out
 
 
-def backfill(days: int = 180, kinds: list[str] | None = None) -> dict:
+def backfill(days: int = 180, kinds: list[str] | None = None,
+             force: bool = False) -> dict:
     """回填历史。
 
     回测的资金流因子一直是中性的 —— 没有历史。回填一次就能用上，之后
     每天增量。180 个自然日约 120 个交易日，按 0.35s 节流约 1.5 分钟。
+
+    force：跳过「这天收过了吗」的判断，整段重收。
+
+    什么时候需要它：**关注范围扩大之后**。完整性探针只看一只标的
+    （PROBE），它对老日期是齐的，于是整天被跳过 —— 新加进来的标的
+    （比如 ETF 成分股刚能解析出来）在那些日期就永远补不上。实测泸州老窖
+    这批成分股的 07-30 行还停留在只有大单字段的老格式，算不出成交额，
+    导致酒ETF 的成分股加权凑不够 3 只。
     """
     from backend.engine import metrics_store
     from backend.engine.trade_calendar import is_trading_day
@@ -201,7 +221,7 @@ def backfill(days: int = 180, kinds: list[str] | None = None) -> dict:
             # 已经收全就跳过，回填可以中断后重跑。判据是「字段齐不齐」而不是
             # 「有没有这条」—— KINDS 加过字段之后老行是残缺的，光看有没有行
             # 会把它们当成已完成，那些天就永远补不上。
-            if metrics_store.complete(
+            if not force and metrics_store.complete(
                     kind, metrics_store.get(kind, PROBE, d, max_gap_days=0)):
                 continue
             try:

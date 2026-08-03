@@ -159,6 +159,13 @@ def stock_individual_fund_flow(stock: str, market: str = "sh") -> pd.DataFrame:
                            "stock_individual_fund_flow", stock=stock, market=market)
 
 
+def fund_portfolio_hold_em(symbol: str, date: str = "") -> pd.DataFrame:
+    """基金/ETF 持仓明细（成分股与权重）。"""
+    kw = {"symbol": symbol, "date": date} if date else {"symbol": symbol}
+    return _proxy_or_local("fund_portfolio_hold_em", kw,
+                           "fund_portfolio_hold_em", **kw)
+
+
 def feed_status() -> dict:
     """行情源健康状况（熔断状态），供界面展示。"""
     if not _BASE_URL:
