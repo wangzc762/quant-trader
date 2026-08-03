@@ -9,6 +9,13 @@ logger = logging.getLogger(__name__)
 _pool = None
 
 
+# 账本里的时间戳全是 MySQL 的 NOW() 写的，取的是**会话时区**。
+# 服务器上那个 mysql 容器是共享基础设施（还服务着博客、相册），时区是
+# 宿主机的 UTC，改它会动到别的应用；所以只在自己的连接上设。不设的话
+# 「最后更新」会显示成 8 小时前 —— 看盘的人会以为数据停了。
+MYSQL_TZ = os.getenv("MYSQL_TIME_ZONE", "+08:00")
+
+
 def _get_conn():
     import pymysql
     return pymysql.connect(
@@ -20,6 +27,7 @@ def _get_conn():
         charset = "utf8mb4",
         cursorclass=pymysql.cursors.DictCursor,
         connect_timeout=5,
+        init_command=f"SET time_zone = '{MYSQL_TZ}'",
     )
 
 
