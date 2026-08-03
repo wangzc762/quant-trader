@@ -1,4 +1,9 @@
 ﻿.git
+# 密钥不进镜像 —— 运行时由 compose 的 env_file 提供。烤进镜像层的话它会跟着
+# 镜像到处走，docker history 就能翻出来。
+.env
+.env.*
+!.env.example
 .venv
 venv
 __pycache__
