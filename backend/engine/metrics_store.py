@@ -40,7 +40,22 @@ KINDS = {
                   "sell_elg_amount", "sell_lg_amount", "sell_md_amount", "sell_sm_amount"),
     "chip": ("winner_rate", "cost_5pct", "cost_15pct", "cost_50pct",
              "cost_85pct", "cost_95pct", "weight_avg"),
+    # 停牌：停牌股照样能算出八个因子、照样给买入建议，到下单那一步才发现
+    # 挂不进去。卖出同样挂不进去 —— 止损信号更要早知道。
+    "suspend": ("suspend_type",),
+    # 估值：选股时的硬过滤。技术因子看不见「这只 PE 三百倍」。
+    "basic": ("pe", "pe_ttm", "pb", "ps_ttm", "dv_ttm",
+              "total_mv", "circ_mv", "turnover_rate", "volume_ratio"),
 }
+
+# 不做数值转换的字段。suspend_type 是 'S'/'R' 这样的枚举，
+# float() 会把它整行丢掉而且毫无提示。
+TEXT_FIELDS = {"suspend_type"}
+
+# 全市场批量取的行数下限，低于它判定为截断结果。
+# suspend 是 0 —— 没有任何股票停牌的交易日是完全正常的，拿 1000 去卡
+# 会把每一个正常日都当成上游故障。
+MIN_ROWS = {"fund_flow": 1000, "chip": 1000, "basic": 1000, "suspend": 0}
 
 # 算得出结果最少需要哪些字段。回填据此判断某天是不是真的收全了 ——
 # 只看「这天有没有行」是不够的：KINDS 改过之后老行会缺字段，
@@ -48,6 +63,8 @@ KINDS = {
 REQUIRED = {
     "fund_flow": KINDS["fund_flow"],          # 八项缺一档就算不出成交额
     "chip": ("winner_rate", "cost_50pct"),
+    "suspend": ("suspend_type",),
+    "basic": ("pe_ttm", "pb"),
 }
 
 
@@ -101,6 +118,12 @@ def save(kind: str, rows: list[dict], src: str = "") -> int:
         for f in fields:
             v = r.get(f)
             if v is None or v != v:          # None / NaN
+                continue
+            if f in TEXT_FIELDS:
+                s = str(v).strip()
+                if s:
+                    doc[f] = s
+                    has = True
                 continue
             try:
                 doc[f] = float(v)

@@ -1468,10 +1468,31 @@ async def metrics_stats():
 
 @router.post("/metrics/backfill")
 async def metrics_backfill(body: dict | None = None):
-    """回填历史指标。回测的资金流因子需要历史才能生效。"""
+    """回填历史指标。回测的资金流因子需要历史才能生效。
+
+    force：关注范围扩大之后需要它 —— 完整性探针只看一只标的，它对老日期
+    是齐的，新加进来的标的在那些日期就永远补不上。
+    """
     from backend.engine.metrics_ingest import backfill
-    days = int((body or {}).get("days", 180))
-    return backfill(days=days)
+    b = body or {}
+    return backfill(days=int(b.get("days", 180)),
+                    kinds=b.get("kinds"), force=bool(b.get("force", False)))
+
+
+@router.get("/screening/valuation-dist")
+async def screening_valuation_dist():
+    """候选池的 PE/PB 分布。定估值阈值之前先看这个，别拍脑袋设。"""
+    from backend.engine.screener import valuation_distribution
+    return valuation_distribution()
+
+
+@router.get("/tradability/{code}")
+async def tradability(code: str):
+    """这只标的今天能不能交易（停牌检查）。"""
+    from backend.engine.tradability import check_tradable, is_suspended
+    ok, why = check_tradable(code)
+    return {"code": code, "tradable": ok, "suspended": is_suspended(code),
+            "reason": why}
 
 
 @router.get("/market/regime")

@@ -39,7 +39,13 @@ class RiskEngine:
         if mode == "sim" and self._daily_loss_triggered():
             return False, "单日亏损超限，今日停止交易"
 
-        # 4. 大盘择时：市场整体转弱时不开新仓（卖出/止损不受影响）
+        # 4. 停牌：买卖都挡。和大盘择时不同 —— 那个只挡新开仓，停牌是
+        #    根本挂不进单。止损信号尤其要早知道，否则人会以为已经跑掉了。
+        ok, why = self._check_tradable(signal)
+        if not ok:
+            return False, why
+
+        # 5. 大盘择时：市场整体转弱时不开新仓（卖出/止损不受影响）
         if signal.action == Action.BUY:
             ok, why = self._check_market_regime()
             if not ok:
@@ -49,6 +55,15 @@ class RiskEngine:
             return self._check_buy(signal, mode)
         else:
             return self._check_sell(signal, mode)
+
+    def _check_tradable(self, signal: Signal) -> tuple[bool, str | None]:
+        """停牌的标的买卖都做不成。取不到数据时放行 —— 数据缺失不该变成禁令。"""
+        try:
+            from backend.engine.tradability import check_tradable
+            return check_tradable(_norm_code(signal.stock_code))
+        except Exception as e:
+            logger.info("停牌检查不可用，本次放行: %s", str(e)[:80])
+            return True, None
 
     def _check_market_regime(self) -> tuple[bool, str | None]:
         """大盘转弱时不开新仓。
@@ -136,6 +151,16 @@ class RiskEngine:
         # 3. 单日亏损熔断（实盘版）
         if self._daily_loss_triggered_real(summary or {}):
             return False, "实盘单日亏损超限，建议今日停止交易"
+
+        # 4. 停牌：买卖都挡。实盘这条路更要紧 —— 止损被生成、被通知、被记进
+        #    待办，人以为已经跑掉了，实际根本挂不进单。
+        ok, why = self._check_tradable(signal)
+        if not ok:
+            return False, why
+
+        # 注意：这里**没有**大盘择时检查，只有 check_signal（模拟盘）那条有。
+        # 看着像遗漏 —— 那个功能的理由（指数暴跌时照样按个股信号买入）对实盘
+        # 只会更成立。但补上就是改实盘行为，得先确认这是不是有意为之。
 
         if signal.action == Action.BUY:
             return self._check_buy_real(signal, holdings, summary or {})

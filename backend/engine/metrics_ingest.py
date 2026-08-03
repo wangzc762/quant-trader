@@ -11,16 +11,23 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
-APIS = {"fund_flow": "moneyflow", "chip": "cyq_perf"}
+APIS = {"fund_flow": "moneyflow", "chip": "cyq_perf",
+        "suspend": "suspend_d", "basic": "daily_basic"}
 THROTTLE = 0.35
 _codes_cache: tuple | None = None
 _CODES_TTL = 3600
-# 全市场一天至少这么多行。低于这个说明拿到的是截断结果 —— 实测某个中转
-# 对 moneyflow 只返回 60 行，收进来会让大部分标的没有数据而毫无察觉。
+# 全市场一天至少这么多行，低于这个判定为截断 —— 实测某个中转对 moneyflow
+# 只返回 60 行，收进来会让大部分标的没有数据而毫无察觉。
+# 下限按 kind 分别设（见 metrics_store.MIN_ROWS）：停牌那类必须是 0，
+# 没有任何股票停牌的交易日是完全正常的。
 MIN_MARKET_ROWS = 1000
 # 判断某天收没收全用的探针标的。挑贵州茅台：不会退市、不会长期停牌，
 # 任何一份全市场数据里都该有它。
 PROBE = "600519"
+# 能回填的类别。suspend 不在内 —— 探针恰恰是「不会停牌」的股票，
+# 它永远查不到停牌记录，每次回填都会把所有日期重取一遍。
+# 停牌只用于「今天这只还能不能交易」，每日增量收就够了。
+BACKFILL_KINDS = ["fund_flow", "chip", "basic"]
 
 
 BASELINE_ID = "relevant_codes"     # 关注名单的落库位置
@@ -140,7 +147,7 @@ def relevant_codes(with_status: bool = False):
     return (codes, complete) if with_status else codes
 
 
-def _fetch_day(api: str, date: str) -> list[dict]:
+def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
     """按交易日拉全市场，只保留关注的标的。
 
     批量取仍然是 1 次调用（比按标的逐个取省两个数量级），过滤只发生在
@@ -150,16 +157,21 @@ def _fetch_day(api: str, date: str) -> list[dict]:
     能走官方就没有理由走中转 —— 实测中转的 net_mf_amount 字段和同行分项
     自相矛盾（见 metrics_store.KINDS），而且两个中转的 token 都会过期。
     """
-    from backend.engine import news_relay, tushare_pro
+    from backend.engine import metrics_store, news_relay, tushare_pro
     params = {"trade_date": date.replace("-", "")}
+    floor = metrics_store.MIN_ROWS.get(kind, MIN_MARKET_ROWS)
     rows: list[dict] = []
+    got_official = False
     if tushare_pro.enabled():
         try:
             rows = tushare_pro.call(api, params)
+            got_official = True
         except Exception as e:
             logger.debug("官方 %s %s 失败，转中转: %s", api, date, str(e)[:80])
-    if len(rows) < MIN_MARKET_ROWS:
-        rows = news_relay._raw_call(api, params, min_rows=MIN_MARKET_ROWS)
+    # floor 为 0 的类别（停牌）只要官方答应过就采用，哪怕是空的 ——
+    # 「今天没有停牌股」和「没取到数据」必须区分开。
+    if not (got_official and len(rows) >= floor):
+        rows = news_relay._raw_call(api, params, min_rows=floor)
     keep = relevant_codes()
     if not keep:
         return rows
@@ -179,7 +191,7 @@ def ingest_day(date: str | None = None) -> dict:
     out = {"date": d}
     for kind, api in APIS.items():
         try:
-            rows = _fetch_day(api, d)
+            rows = _fetch_day(api, d, kind)
         except Exception as e:
             out[kind] = {"error": str(e)[:90]}
             continue
@@ -207,7 +219,7 @@ def backfill(days: int = 180, kinds: list[str] | None = None,
     from backend.engine import metrics_store
     from backend.engine.trade_calendar import is_trading_day
 
-    kinds = kinds or list(APIS)
+    kinds = kinds or BACKFILL_KINDS
     today = datetime.now()
     done = {k: {"days": 0, "rows": 0, "跳过": 0} for k in kinds}
     errors: list[str] = []
@@ -225,7 +237,7 @@ def backfill(days: int = 180, kinds: list[str] | None = None,
                     kind, metrics_store.get(kind, PROBE, d, max_gap_days=0)):
                 continue
             try:
-                rows = _fetch_day(APIS[kind], d)
+                rows = _fetch_day(APIS[kind], d, kind)
             except Exception as e:
                 # 某天取不到（含判定为截断）就跳过这天，留着下次重跑再补 ——
                 # 宁可缺一天，也不要往库里塞一天残缺数据冒充完整。

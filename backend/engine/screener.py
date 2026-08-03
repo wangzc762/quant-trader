@@ -96,6 +96,15 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         if valid_ratio.any():
             mask &= ~valid_ratio | (df["vol_ratio"] >= min_vol_ratio)
 
+    # ── 估值过滤 ──────────────────────────────────────────────────
+    # 八个技术因子全是价格和成交量的函数，看不见「这只 PE 三百倍」或者
+    # 「这家在亏钱」。数据本来就在实时行情里（市盈率-动态/市净率），
+    # 之前只是映射了没用上。
+    #
+    # 默认全关。阈值该取多少得看实际分布，拍脑袋设一个只会凭空砍掉候选 ——
+    # 用 /api/screening/valuation-dist 看过分布再定。
+    mask &= _valuation_mask(df, cfg)
+
     filtered = df[mask].copy()
     if filtered.empty:
         logger.warning(
@@ -1673,6 +1682,143 @@ def _to_float(v):
         return None if math.isnan(value) else value
     except Exception:
         return None
+
+
+_BASIC_CACHE: tuple | None = None      # (date, {code: {pe_ttm, pb}})
+_BASIC_TTL = 6 * 3600
+
+
+def _basic_valuation() -> dict:
+    """全市场估值（Tushare daily_basic），按天缓存。
+
+    为什么不直接用实时行情里的 PE/PB：那两列只有东财给。东财一被限流，
+    行情就换源到新浪/腾讯，PE/PB 整列消失，估值过滤跟着静默失效 ——
+    实测就是这个状态。Tushare 这条是独立链路，不受换源影响。
+
+    一天 1 次调用拿回全市场 5500 行，不落库（选股只看当天，
+    存全市场一年就是 140 万行）。
+    """
+    global _BASIC_CACHE
+    import time
+    from datetime import datetime
+    today = datetime.now().strftime("%Y-%m-%d")
+    rows: list[dict] = []
+    if _BASIC_CACHE and _BASIC_CACHE[0] == today and \
+            time.time() - _BASIC_CACHE[2] < _BASIC_TTL:
+        return _BASIC_CACHE[1]
+    out: dict[str, dict] = {}
+    try:
+        from datetime import timedelta
+        from backend.engine import tushare_pro
+        from backend.engine.trade_calendar import is_trading_day, last_trading_day
+        # 当日估值收盘后才发布，而选股跑在盘前/盘中 —— 直接要「最近一个开市日」
+        # 会落到今天然后拿到空。往前找最近一个真有数据的交易日；估值变化慢，
+        # 用昨天的 PE 判断今天能不能进候选池没有问题。
+        d = last_trading_day() or today
+        for _ in range(7):
+            rows = tushare_pro.call("daily_basic",
+                                    {"trade_date": d.replace("-", "")})
+            if rows:
+                break
+            prev = datetime.strptime(d, "%Y-%m-%d") - timedelta(days=1)
+            while not is_trading_day(prev.strftime("%Y-%m-%d")):
+                prev -= timedelta(days=1)
+            d = prev.strftime("%Y-%m-%d")
+        for r in rows:
+            code = str(r.get("ts_code") or "").split(".")[0].zfill(6)
+            if code and code != "000000":
+                out[code] = {"pe": _to_float(r.get("pe_ttm")),
+                             "pb": _to_float(r.get("pb"))}
+        if out:
+            logger.info("估值数据（Tushare daily_basic）：%d 只 @ %s", len(out), d)
+    except Exception as e:
+        logger.info("取全市场估值失败，本次不做估值过滤: %s", str(e)[:90])
+    _BASIC_CACHE = (today, out, time.time())
+    return out
+
+
+def _valuation_mask(df, cfg: dict):
+    """估值过滤掩码。全部默认关闭，配了才生效。
+
+    配置项（config.yaml 的 screening 段）：
+      exclude_loss  true 时排除 PE<=0，也就是亏损企业
+      max_pe        市盈率上限（TTM 优先，退回动态），0 表示不限
+      max_pb        市净率上限，0 表示不限
+
+    数据缺失一律放行 —— 拿「查不到」当「不合格」会在换源时把候选池整个清空。
+    """
+    import pandas as pd
+    mask = pd.Series(True, index=df.index)
+    exclude_loss = bool(cfg.get("exclude_loss", False))
+    max_pe = float(cfg.get("max_pe", 0) or 0)
+    max_pb = float(cfg.get("max_pb", 0) or 0)
+    if not (exclude_loss or max_pe > 0 or max_pb > 0):
+        return mask                       # 没配就别去拉数据
+
+    # 实时行情没给 PE/PB 时（东财以外的源都不给），从 Tushare 补
+    if "pe" not in df.columns or df["pe"].isna().all():
+        basic = _basic_valuation()
+        if basic:
+            df = df.copy()
+            df["pe"] = df["code"].map(lambda c: (basic.get(str(c).zfill(6))
+                                                 or {}).get("pe"))
+            df["pb"] = df["code"].map(lambda c: (basic.get(str(c).zfill(6))
+                                                 or {}).get("pb"))
+
+    if "pe" in df.columns and (exclude_loss or max_pe > 0):
+        pe = df["pe"]
+        known = pe.notna()
+        if exclude_loss:
+            mask &= ~known | (pe > 0)
+        if max_pe > 0:
+            # 只卡上限，负值交给 exclude_loss 管 —— 两件事混在一起的话，
+            # 「PE 上限 50」会顺带把所有亏损股也放行（负数 < 50）。
+            mask &= ~known | (pe <= max_pe) | (pe <= 0)
+    if "pb" in df.columns and max_pb > 0:
+        pb = df["pb"]
+        known = pb.notna()
+        mask &= ~known | (pb <= max_pb)
+    return mask
+
+
+def valuation_distribution(sample: int = 0) -> dict:
+    """当前候选池的 PE/PB 分布 —— 定阈值之前先看数据，别拍脑袋。"""
+    from backend.config import get_config
+    cfg = get_config().get("screening", {})
+    types = set(cfg.get("instrument_types") or ["stock"])
+    df = _fetch_spot_data(types)
+    if df is None or df.empty:
+        return {"error": "拉取行情失败"}
+    df = df.rename(columns={"代码": "code", "名称": "name",
+                            "市盈率-动态": "pe", "市净率": "pb"})
+    if "code" not in df.columns:
+        return {"error": "行情缺少代码列"}
+    df["_itype"] = df["code"].apply(_code_to_type)
+    df = df[df["_itype"].isin(types)]
+    basic = _basic_valuation()
+    out = {"样本": len(df), "估值来源": "实时行情" if "pe" in df.columns
+           and df["pe"].notna().any() else f"Tushare daily_basic（{len(basic)} 只）"}
+    for col in ("pe", "pb"):
+        if col in df.columns and df[col].notna().any():
+            series = df[col]
+        elif basic:
+            series = df["code"].map(
+                lambda c: (basic.get(str(c).zfill(6)) or {}).get(col))
+        else:
+            out[col] = "无数据"
+            continue
+        v = sorted(x for x in (_to_float(x) for x in series) if x is not None)
+        if not v:
+            out[col] = "无有效值"
+            continue
+        n = len(v)
+        neg = sum(1 for x in v if x <= 0)
+        pos = [x for x in v if x > 0]
+        q = (lambda p: round(pos[int(len(pos) * p)], 2)) if pos else (lambda p: None)
+        out[col] = {"有效": n, "非正数占比": f"{neg / n * 100:.1f}%",
+                    "P10": q(0.10), "中位": q(0.50), "P75": q(0.75),
+                    "P90": q(0.90), "P99": q(0.99)}
+    return out
 
 
 def _clean_value(value):
