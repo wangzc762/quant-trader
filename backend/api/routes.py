@@ -1479,6 +1479,14 @@ async def metrics_backfill(body: dict | None = None):
                     kinds=b.get("kinds"), force=bool(b.get("force", False)))
 
 
+@router.get("/metrics/chip-ic")
+async def metrics_chip_ic(forward_days: int = 20, step: int = 1):
+    """筹码因子的 IC 检验。只度量，不投票 —— 现有八因子里只有两个有正向
+    预测力，再往投票里塞未经验证的因子只会继续稀释信号。"""
+    from backend.engine.chip_ic import compute
+    return compute(forward_days=forward_days, step=step)
+
+
 @router.get("/screening/valuation-dist")
 async def screening_valuation_dist():
     """候选池的 PE/PB 分布。定估值阈值之前先看这个，别拍脑袋设。"""
