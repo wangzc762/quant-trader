@@ -337,7 +337,7 @@ def run_post_market():
                     r.get("added", 0), n, r.get("total", 0))
     except Exception as e:
         logger.warning(f"新闻汇集失败（不影响结算）: {e}")
-    # 每日指标（资金流/筹码）：按交易日批量取，一次拿回全市场，攒历史给回测用
+    # 每日指标（资金流/停牌/估值）：按交易日批量取，一次拿回全市场
     try:
         from backend.engine import metrics_ingest, metrics_store
         r = metrics_ingest.ingest_day()
@@ -346,6 +346,13 @@ def run_post_market():
         logger.info("指标汇集：%s", {k: v for k, v in r.items() if k != "date"})
     except Exception as e:
         logger.warning(f"指标汇集失败（不影响结算）: {e}")
+    # 筹码单独一条：东财是按标的取（一次回 90 天）而不是按日取全市场，
+    # 所以只刷「最新数据超过 30 天」的那些，摊下来每天几次请求。
+    try:
+        from backend.engine import chip_ingest
+        logger.info("筹码汇集：%s", chip_ingest.refresh())
+    except Exception as e:
+        logger.warning(f"筹码汇集失败（不影响结算）: {e}")
     logger.info("盘后结算完成")
 
 

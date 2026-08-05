@@ -51,8 +51,11 @@ def _factors(row: dict, close: float) -> dict[str, float]:
         out["price_pos"] = (close - c5) / (c95 - c5)
     if wa and close:
         out["premium"] = (close - wa) / wa
-    if c15 is not None and c85 is not None and c50:
-        out["concentration"] = (c85 - c15) / c50
+    # 东财的筹码接口不给中位成本，退到平均成本做分母 —— 两者量纲一致，
+    # 而集中度是个比值，换分母只影响绝对水平，不影响横截面排序（IC 看的是排序）。
+    denom = c50 or wa
+    if c15 is not None and c85 is not None and denom:
+        out["concentration"] = (c85 - c15) / denom
     return out
 
 

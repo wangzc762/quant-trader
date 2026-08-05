@@ -11,7 +11,9 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
-APIS = {"fund_flow": "moneyflow", "chip": "cyq_perf",
+# 筹码不在这里 —— 它改走东财（见 chip_ingest），形状是「按标的取 90 天」
+# 而不是「按日取全市场」。cyq_perf 只有第三方中转有，两家 token 都已失效。
+APIS = {"fund_flow": "moneyflow",
         "suspend": "suspend_d", "basic": "daily_basic"}
 THROTTLE = 0.35
 _codes_cache: tuple | None = None
@@ -27,7 +29,7 @@ PROBE = "600519"
 # 能回填的类别。suspend 不在内 —— 探针恰恰是「不会停牌」的股票，
 # 它永远查不到停牌记录，每次回填都会把所有日期重取一遍。
 # 停牌只用于「今天这只还能不能交易」，每日增量收就够了。
-BACKFILL_KINDS = ["fund_flow", "chip", "basic"]
+BACKFILL_KINDS = ["fund_flow", "basic"]
 
 
 BASELINE_ID = "relevant_codes"     # 关注名单的落库位置
@@ -53,10 +55,26 @@ def _save_baseline(codes: set[str]) -> None:
             db["metrics_meta"].update_one(
                 {"_id": BASELINE_ID},
                 {"$set": {"codes": sorted(codes),
-                          "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}},
+                          "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                 # ever 只增不减：清理数据时按它来，免得关注范围一抖动
+                 # 就把历史删掉（见 metrics_store.prune_irrelevant）
+                 "$addToSet": {"ever": {"$each": sorted(codes)}}},
                 upsert=True)
     except Exception as e:
         logger.debug("保存关注名单失败: %s", e)
+
+
+def ever_relevant() -> set[str]:
+    """曾经关注过的全部标的。只增不减。"""
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return set()
+        doc = db["metrics_meta"].find_one({"_id": BASELINE_ID}) or {}
+        return set(doc.get("ever") or doc.get("codes") or [])
+    except Exception:
+        return set()
 
 
 def relevant_codes(with_status: bool = False):
@@ -171,6 +189,9 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
     # floor 为 0 的类别（停牌）只要官方答应过就采用，哪怕是空的 ——
     # 「今天没有停牌股」和「没取到数据」必须区分开。
     if not (got_official and len(rows) >= floor):
+        if api not in news_relay._GUARDED:
+            # 中转本来就没开放这个接口，别去撞白名单再抛一个看不懂的错
+            raise RuntimeError(f"{api}: 官方未返回足够数据，且中转不提供该接口")
         rows = news_relay._raw_call(api, params, min_rows=floor)
     keep = relevant_codes()
     if not keep:

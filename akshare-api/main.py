@@ -384,6 +384,39 @@ def fund_etf_category_sina(symbol: str = Query(default="ETF基金")):
     return records
 
 
+# 这里刻意没有 stock_cyq_em。akshare 那个函数拉的是普通 K线、在本地用
+# 一段 JS 算筹码 —— 数据源不是「东财筹码接口」，是 K线。我们自己就有一库
+# K线（还有四源兜底），所以筹码改成本地算，见 backend/engine/chip_ingest.py。
+# 另外 akshare 的实现连 User-Agent 都不带，实测被东财直接拒连，而同一台
+# 机器上其他东财接口全通。
+
+
+@app.get("/api/stock_notice_report")
+def stock_notice_report(symbol: str = Query(default="全部"),
+                        date: str = Query(default="")):
+    """东财全市场公告 —— 原来只有中转的 anns_d 能给。
+
+    实测一天 1570 条，带股票代码，本地按关注范围过滤即可。
+    """
+    d = date or datetime.now().strftime("%Y%m%d")
+    key = f"stock_notice_report:{symbol}:{d}"
+    cached = _get_cache(key, CACHE_TTL_NEWS)
+    if cached is not None:
+        return cached
+    try:
+        df = _fetch("stock_notice_report",
+                    lambda: ak.stock_notice_report(symbol=symbol, date=d))
+    except UpstreamBlocked as e:
+        return _blocked_response(e, "stock_notice_report")
+    except Exception as e:
+        logger.info("stock_notice_report %s 失败: %s", d, str(e)[:90])
+        return _failed_response("stock_notice_report", e)
+    records = _df_to_records(df)
+    _set_cache(key, records)
+    logger.info("stock_notice_report %s 拉取成功（%d 条）", d, len(records))
+    return records
+
+
 @app.get("/api/fund_portfolio_hold_em")
 def fund_portfolio_hold_em(symbol: str = Query(...), date: str = Query(default="")):
     """基金（含 ETF）持仓明细 —— ETF 的成分股与权重。

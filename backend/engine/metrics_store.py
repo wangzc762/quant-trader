@@ -279,7 +279,7 @@ def prune_irrelevant() -> int:
     if c is None:
         return 0
     try:
-        from backend.engine.metrics_ingest import relevant_codes
+        from backend.engine.metrics_ingest import ever_relevant, relevant_codes
         keep, complete = relevant_codes(with_status=True)
         if not keep:
             return 0
@@ -288,6 +288,13 @@ def prune_irrelevant() -> int:
             # ETF 成分股查失败那次会顺手把它们全删掉。宁可这次不清。
             logger.info("关注名单未查全，跳过本次清理")
             return 0
+        # 按「曾经关注过的」删，不是「此刻关注的」。
+        #
+        # 这个函数是为了挡住全市场 5000 只的倾泻（一年 0.64 GB），不是为了
+        # 回收前成分股。ETF 持仓按季调整、自选池会变，按此刻的名单删会让
+        # 历史随之抖动 —— 实测一次就删掉 149 只标的、10490 行，而那正是
+        # 筹码 IC 分析用的样本。曾经关注过的一共几百只，留着才几 MB。
+        keep = keep | ever_relevant()
         return c.delete_many({"code": {"$nin": list(keep)}}).deleted_count
     except Exception as e:
         logger.warning("清理无关标的失败: %s", e)

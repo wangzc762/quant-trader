@@ -159,6 +159,12 @@ def stock_individual_fund_flow(stock: str, market: str = "sh") -> pd.DataFrame:
                            "stock_individual_fund_flow", stock=stock, market=market)
 
 
+def stock_notice_report(symbol: str = "全部", date: str = "") -> pd.DataFrame:
+    """东财全市场公告。"""
+    kw = {"symbol": symbol, "date": date} if date else {"symbol": symbol}
+    return _proxy_or_local("stock_notice_report", kw, "stock_notice_report", **kw)
+
+
 def fund_portfolio_hold_em(symbol: str, date: str = "") -> pd.DataFrame:
     """基金/ETF 持仓明细（成分股与权重）。"""
     kw = {"symbol": symbol, "date": date} if date else {"symbol": symbol}
