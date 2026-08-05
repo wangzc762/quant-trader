@@ -1479,6 +1479,20 @@ async def metrics_backfill(body: dict | None = None):
                     kinds=b.get("kinds"), force=bool(b.get("force", False)))
 
 
+@router.get("/signals/flip-stats")
+async def signals_flip_stats(days: int = 30):
+    """结论反转率。改动前基线 11.6%，用它判断「带历史进 prompt」有没有效果。"""
+    from backend.engine.signal_history import flip_stats
+    return flip_stats(days=days)
+
+
+@router.get("/signals/history/{code}")
+async def signals_history(code: str):
+    """某标的最近的分析结论 —— 就是喂给模型的那份。"""
+    from backend.engine.signal_history import last_action, recent
+    return {"code": code, "history": recent(code), "last": last_action(code)}
+
+
 @router.get("/metrics/chip-ic")
 async def metrics_chip_ic(forward_days: int = 20, step: int = 1):
     """筹码因子的 IC 检验。只度量，不投票 —— 现有八因子里只有两个有正向

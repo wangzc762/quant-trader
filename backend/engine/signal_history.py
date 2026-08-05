@@ -1,0 +1,162 @@
+"""把「上次是怎么判的」带进这次分析。
+
+为什么需要
+────────
+每次分析都是独立作答，模型看不到自己上次说过什么。实测 112 对相邻分析
+信号里有 13 次买卖直接反转（11.6%），其中 6 次发生在 3 小时以内 ——
+最短 16 分钟，从「买入 置信0.7」翻成「卖出 置信0.85」。
+
+日线和因子在盘中几乎不变，同一份数据几小时内得出相反结论，那不是行情
+变了，是模型每次独立作答的方差。把历史结论摆到它面前，并要求它在反转时
+说清「什么变了」，是最直接的约束。
+
+不做机械覆盖
+──────────
+这里只提供历史和反转标记，不替模型改结论。真反转是必须允许的 ——
+大盘转向、暴雷、止损线击穿都该立刻改口。压住反转会比反复无常更危险。
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
+
+LOOKBACK = 5              # 带几条历史进 prompt
+MAX_AGE_DAYS = 15         # 太久远的结论没有参考价值
+_MECHANICAL = ("止盈触发", "止损触发")
+_BROKEN = "分析异常"
+
+
+def _is_analysis(reasoning: str) -> bool:
+    """只要模型自己的结论。
+
+    止盈/止损是机械规则，和模型判断不是一回事，混进历史会让它以为
+    自己上次说过卖出；「分析异常」是报错时落的占位记录，更不能算。
+    """
+    t = str(reasoning or "")
+    return not (t.startswith(_BROKEN) or any(m in t for m in _MECHANICAL))
+
+
+def recent(code: str, limit: int = LOOKBACK) -> list[dict]:
+    """该标的最近的分析结论，新的在前。"""
+    try:
+        from backend import storage
+        rows = storage.list_signals(limit=limit * 4,
+                                    stock_code=str(code).zfill(6))
+    except Exception as e:
+        logger.debug("读历史结论失败 %s: %s", code, e)
+        return []
+    out = []
+    now = datetime.now()
+    for r in rows:
+        if not _is_analysis(r.get("reasoning")):
+            continue
+        ts = str(r.get("created_at") or "")[:19]
+        try:
+            age = (now - datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")).days
+        except Exception:
+            continue
+        if age > MAX_AGE_DAYS:
+            continue
+        out.append({
+            "时间": ts[:16], "距今天数": age,
+            "结论": str(r.get("action") or ""),
+            "置信": r.get("confidence"),
+            "理由": str(r.get("reasoning") or "")[:80],
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def for_prompt(code: str) -> list[dict]:
+    """给 prompt 用的精简版。"""
+    return [{k: v for k, v in h.items() if k != "距今天数"} for h in recent(code)]
+
+
+def last_action(code: str) -> tuple[str, float, int] | None:
+    """最近一次分析结论 (动作, 置信, 距今小时)。没有返回 None。"""
+    h = recent(code, limit=1)
+    if not h:
+        return None
+    try:
+        hrs = int((datetime.now()
+                   - datetime.strptime(h[0]["时间"], "%Y-%m-%d %H:%M")
+                   ).total_seconds() // 3600)
+    except Exception:
+        hrs = -1
+    return h[0]["结论"], float(h[0].get("置信") or 0), hrs
+
+
+def reversal_note(code: str, action: str) -> str:
+    """本次结论若与上次相反，给一句可见的提示。空字符串表示没反转。
+
+    只标注不拦截 —— 让人看见「这是 16 小时内的第 2 次改口」，
+    比悄悄把结论改掉更有用。
+    """
+    prev = last_action(code)
+    if not prev:
+        return ""
+    old, conf, hrs = prev
+    if {old, str(action)} != {"买入", "卖出"}:
+        return ""
+    when = f"{hrs} 小时前" if 0 <= hrs < 48 else "上次"
+    return f"（注意：{when}的结论是{old}（置信{conf:.2f}），本次反转）"
+
+
+def flip_stats(days: int = 30) -> dict:
+    """反转率统计。改动前的基线：112 对相邻信号里 13 次反转 = 11.6%。
+
+    留这个函数是为了**能复测**。给模型看历史、要求它解释反转，是不是真的
+    减少了反复，只有过一段时间再量一次才知道 —— 光看着「应该有用」不算数。
+    """
+    from collections import defaultdict
+    from backend import storage
+
+    try:
+        rows = storage.list_signals(limit=5000)
+    except Exception as e:
+        return {"error": str(e)[:80]}
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    by = defaultdict(list)
+    for r in sorted(rows, key=lambda x: x.get("id") or 0):
+        if not _is_analysis(r.get("reasoning")):
+            continue
+        if str(r.get("created_at") or "")[:10] < cutoff:
+            continue
+        by[r["stock_code"]].append(r)
+
+    flips = adj = quick = 0
+    for rs in by.values():
+        for i in range(1, len(rs)):
+            a, b = str(rs[i - 1]["action"]), str(rs[i]["action"])
+            adj += 1
+            if {a, b} != {"买入", "卖出"}:
+                continue
+            flips += 1
+            try:
+                gap = (datetime.strptime(str(rs[i]["created_at"])[:19],
+                                         "%Y-%m-%d %H:%M:%S")
+                       - datetime.strptime(str(rs[i - 1]["created_at"])[:19],
+                                           "%Y-%m-%d %H:%M:%S"))
+                if gap.total_seconds() < 4 * 3600:
+                    quick += 1
+            except Exception:
+                pass
+    return {
+        "统计天数": days, "标的数": len(by), "相邻对": adj,
+        "买卖反转": flips,
+        "反转率": f"{flips / adj * 100:.1f}%" if adj else "-",
+        "其中4小时内": quick,
+        "基线（改动前）": "11.6%（13/112），6 次在 3 小时内",
+    }
+
+
+PROMPT_RULE = (
+    "4. 输入里的「历史结论」是你自己前几次对同一标的的判断。"
+    "本次结论与最近一次不一致时，reasoning 里必须写明**是什么变了**"
+    "（哪个因子翻转、哪条新消息、价格突破了什么位置）。"
+    "说不出具体变化就沿用上次结论并降低置信度 —— "
+    "同一份日线数据不该在几小时内得出相反结论。\n"
+)

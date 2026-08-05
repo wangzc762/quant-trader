@@ -81,11 +81,36 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             base_url=llm_cfg["base_url"],
             api_key=llm_cfg["api_key"],
         )
+        # 把自己前几次的结论附在报告后面再做最终合成。
+        # TradingAgents-CN 是外部项目，改不了它内部的 prompt，但最终这一步
+        # 是我们的 —— 而反转恰恰发生在这里输出的动作上。
+        try:
+            from backend.engine import signal_history
+            hist = signal_history.for_prompt(stock_code)
+            if hist:
+                trader_report += (
+                    "\n\n---\n【本系统对该标的的历史结论】\n"
+                    + json.dumps(hist, ensure_ascii=False, indent=1)
+                    + "\n" + signal_history.PROMPT_RULE.lstrip("4. ")
+                )
+        except Exception as e:
+            logger.debug("附加历史结论失败 %s: %s", stock_code, e)
+
         processor = SignalProcessor(quick_llm)
         decision = processor.process_signal(trader_report, stock_code)
 
         action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
-        action = action_map.get(decision.get("action", "持有"), Action.HOLD)
+        raw_action = decision.get("action", "持有")
+        action = action_map.get(raw_action, Action.HOLD)
+        reasoning = decision.get("reasoning", "")
+        try:
+            from backend.engine import signal_history
+            note = signal_history.reversal_note(stock_code, str(raw_action))
+            if note:
+                reasoning += note
+                logger.info("%s 深度分析结论反转：%s", stock_code, note)
+        except Exception:
+            pass
 
         signal = Signal(
             stock_code=stock_code,
@@ -93,7 +118,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             target_price=decision.get("target_price"),
             confidence=float(decision.get("confidence", 0.5)),
             risk_score=float(decision.get("risk_score", 0.5)),
-            reasoning=decision.get("reasoning", ""),
+            reasoning=reasoning,
         )
         logger.info(f"分析完成 {stock_code}: {action} 置信度={signal.confidence:.2f}")
         return signal
@@ -158,6 +183,16 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
              for s in (tech.get("signals") or [])]
     headlines = [str(h.get("title", ""))[:60] for h in (news.get("headlines") or [])[:6]]
 
+    # ── 4. 自己前几次的结论 ────────────────────────────────
+    # 不带这个的话每次都是独立作答：实测 112 对相邻信号有 13 次买卖反转，
+    # 6 次在 3 小时内，最短 16 分钟从「买入0.7」翻成「卖出0.85」。
+    history = []
+    try:
+        from backend.engine import signal_history
+        history = signal_history.for_prompt(code)
+    except Exception as e:
+        logger.debug("[快速分析] %s 取历史结论失败: %s", code, e)
+
     payload = {
         "代码": code, "名称": name, "类型": instrument_type,
         "日期": analysis_date, "现价": price,
@@ -165,15 +200,18 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         "因子投票": votes,
         "新闻情绪分": news.get("score"), "新闻摘要": news.get("summary"),
         "近期标题": headlines,
+        "历史结论": history,
     }
+    from backend.engine.signal_history import PROMPT_RULE
     prompt = (
         "你是A股/ETF量化交易助手。下面是某标的的技术面因子投票与新闻面摘要，"
         "请据此给出简明的操作建议。只能基于输入JSON判断，不得编造财报、内幕或未来涨跌。\n\n"
         "判断原则：\n"
         "1. 技术评分>0.6 且新闻无重大利空 → 可考虑买入；<0.4 或有重大利空 → 考虑卖出；其余持有。\n"
         "2. 因子分歧大、数据缺失多时，降低置信度并倾向持有。\n"
-        "3. 这是快速巡检，不做深度基本面推演，结论要克制。\n\n"
-        "严格返回一个JSON对象，不要输出解释或代码块：\n"
+        "3. 这是快速巡检，不做深度基本面推演，结论要克制。\n"
+        + PROMPT_RULE +
+        "\n严格返回一个JSON对象，不要输出解释或代码块：\n"
         '{"action":"买入|卖出|持有","target_price":数字或null,'
         '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
         f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
@@ -192,9 +230,20 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         decision = {}
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
-    action = action_map.get(str(decision.get("action", "持有")), Action.HOLD)
+    raw_action = str(decision.get("action", "持有"))
+    action = action_map.get(raw_action, Action.HOLD)
     reasoning = decision.get("reasoning") or (
         f"快速巡检：技术评分 {tech.get('score')}，{tech.get('summary','')}；{news.get('summary','')}")
+    # 反转只标注不拦截 —— 真反转必须允许（大盘转向、止损击穿都该立刻改口），
+    # 但要让人看见「这是 16 小时内的第 2 次改口」。
+    try:
+        from backend.engine import signal_history
+        note = signal_history.reversal_note(code, raw_action)
+        if note:
+            reasoning += note
+            logger.info("[快速分析] %s 结论反转：%s", code, note)
+    except Exception:
+        pass
 
     signal = Signal(
         stock_code=code, action=action,
