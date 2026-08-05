@@ -121,9 +121,11 @@ class RiskEngine:
             return None
         account = storage.get_account()
         total_assets = self._calc_total_assets(account["cash"])
-        risk_amount = total_assets * self.atr_risk_pct
+        scale = self.market_position_scale()      # 四条仓位路径里原来只有一条有
+        risk_amount = total_assets * self.atr_risk_pct * scale
         qty = int(risk_amount / atr / 100) * 100
-        max_by_pct = int(total_assets * self.max_position_pct / price / 100) * 100
+        max_by_pct = int(total_assets * self.max_position_pct * scale
+                         / price / 100) * 100
         return min(qty, max_by_pct)
 
     # ── 实盘风控（使用 MySQL 数据）──────────────────────────────────────────
@@ -158,9 +160,12 @@ class RiskEngine:
         if not ok:
             return False, why
 
-        # 注意：这里**没有**大盘择时检查，只有 check_signal（模拟盘）那条有。
-        # 看着像遗漏 —— 那个功能的理由（指数暴跌时照样按个股信号买入）对实盘
-        # 只会更成立。但补上就是改实盘行为，得先确认这是不是有意为之。
+        # 5. 大盘择时：市场转弱时不开新仓（卖出/止损不受影响）。
+        #    这条原来只在模拟盘那边有，实盘漏了 —— 而实盘才是真金白银。
+        if signal.action == Action.BUY:
+            ok, why = self._check_market_regime()
+            if not ok:
+                return False, why
 
         if signal.action == Action.BUY:
             return self._check_buy_real(signal, holdings, summary or {})
@@ -185,9 +190,11 @@ class RiskEngine:
             from backend.engine.qbot_strategies import calc_atr
             atr = calc_atr(code_norm, instrument_type)
             if atr and atr > 0:
-                risk_amount = total_assets * self.atr_risk_pct
+                scale = self.market_position_scale()
+                risk_amount = total_assets * self.atr_risk_pct * scale
                 atr_qty = int(risk_amount / atr / 100) * 100
-                max_by_pct = int(total_assets * self.max_position_pct / price / 100) * 100
+                max_by_pct = int(total_assets * self.max_position_pct * scale
+                                 / price / 100) * 100
                 qty = min(atr_qty, max_by_pct)
                 holding = _find_holding(holdings, code_norm)
                 if holding:
@@ -197,7 +204,9 @@ class RiskEngine:
                 return min(qty, int(available_cash / price / 100) * 100) if price > 0 else 0
 
         # 百分比模式（默认）
-        max_amount = total_assets * self.max_position_pct
+        # 大盘中性档只用一半仓位 —— 方向不明时别把子弹一次打光。
+        # 这个系数原来只在模拟盘的百分比模式里生效，实盘两个模式都漏了。
+        max_amount = total_assets * self.max_position_pct * self.market_position_scale()
 
         holding = _find_holding(holdings, code_norm)
         if holding:

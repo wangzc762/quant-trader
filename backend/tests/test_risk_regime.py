@@ -1,0 +1,103 @@
+"""大盘择时必须在**实盘**路径上也生效。
+
+原来这个功能只接在 check_signal（模拟盘）上，实盘那条漏了 —— 而实盘
+才是真金白银。仓位系数同理：四条计算路径里原来只有一条应用了它。
+
+跑法：docker exec quant-backend python -m unittest discover backend/tests -v
+"""
+import unittest
+
+from backend.engine import risk as risk_mod
+from backend.engine.risk import RiskEngine
+from backend.models import Action, Signal
+
+
+def _sig(action=Action.BUY):
+    return Signal(stock_code="600519", action=action, confidence=0.99,
+                  risk_score=0.1, reasoning="测试")
+
+
+class RealPathRegimeTest(unittest.TestCase):
+
+    def setUp(self):
+        from backend.engine import market_regime, tradability
+        self._saved = (market_regime.get_regime, tradability.check_tradable,
+                       RiskEngine._daily_loss_triggered_real)
+        # 隔离掉与本用例无关的两道检查
+        tradability.check_tradable = lambda code, as_of=None: (True, None)
+        RiskEngine._daily_loss_triggered_real = lambda self, s: False
+
+    def tearDown(self):
+        from backend.engine import market_regime, tradability
+        (market_regime.get_regime, tradability.check_tradable,
+         RiskEngine._daily_loss_triggered_real) = self._saved
+
+    def _regime(self, allow_buy, scale=1.0, name="防御"):
+        from backend.engine import market_regime
+        market_regime.get_regime = lambda force=False: {
+            "regime": name, "allow_buy": allow_buy, "position_scale": scale,
+            "reason": "测试用"}
+
+    def test_real_buy_blocked_when_defensive(self):
+        self._regime(allow_buy=False)
+        ok, why = RiskEngine().check_signal_real(_sig(Action.BUY), [], {})
+        self.assertFalse(ok, "实盘买入必须被大盘择时拦住")
+        self.assertIn("防御", why)
+
+    def test_real_sell_not_blocked(self):
+        """大盘转熊时更要能卖 —— 拦住卖出会把人锁在下跌里。"""
+        self._regime(allow_buy=False)
+        holdings = [{"stock_code": "600519", "count": 100, "avg_cost": 1300.0}]
+        ok, why = RiskEngine().check_signal_real(_sig(Action.SELL), holdings, {})
+        self.assertTrue(ok, f"卖出不该被大盘择时拦：{why}")
+
+    def test_real_buy_allowed_when_offensive(self):
+        self._regime(allow_buy=True, name="进攻")
+        ok, why = RiskEngine().check_signal_real(
+            _sig(Action.BUY), [], {"available_cash": 100000,
+                                   "total_investment": 100000})
+        self.assertTrue(ok, f"进攻档不该拦买入：{why}")
+
+
+class PositionScaleTest(unittest.TestCase):
+    """仓位系数要在**所有**买入量计算路径上生效，不能只有一条。"""
+
+    def setUp(self):
+        from backend.engine import market_regime
+        self._saved = market_regime.get_regime
+
+    def tearDown(self):
+        from backend.engine import market_regime
+        market_regime.get_regime = self._saved
+
+    def _scale(self, s):
+        from backend.engine import market_regime
+        market_regime.get_regime = lambda force=False: {
+            "regime": "中性", "allow_buy": True, "position_scale": s,
+            "reason": "测试"}
+
+    def test_real_pct_mode_halves_on_neutral(self):
+        eng = RiskEngine()
+        eng.position_mode = "pct"
+        summary = {"available_cash": 1_000_000, "total_investment": 1_000_000}
+        self._scale(1.0)
+        full = eng.calc_buy_quantity_real("600519", 10.0, [], summary)
+        self._scale(0.5)
+        half = eng.calc_buy_quantity_real("600519", 10.0, [], summary)
+        self.assertGreater(full, 0)
+        self.assertAlmostEqual(half / full, 0.5, delta=0.02,
+                               msg="中性档实盘仓位该减半")
+
+    def test_zero_scale_blocks_buying(self):
+        """防御档 position_scale=0，即便信号漏过检查也买不进去。"""
+        eng = RiskEngine()
+        eng.position_mode = "pct"
+        self._scale(0.0)
+        qty = eng.calc_buy_quantity_real(
+            "600519", 10.0, [], {"available_cash": 1_000_000,
+                                 "total_investment": 1_000_000})
+        self.assertEqual(qty, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
