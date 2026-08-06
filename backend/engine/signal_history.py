@@ -153,6 +153,38 @@ def flip_stats(days: int = 30) -> dict:
     }
 
 
+# 判据直接用系统自己的成文规则（analyze_stock_fast 的 prompt 里写着
+# 「技术评分>0.6 可考虑买入；<0.4 考虑卖出；其余持有」），不另编一套。
+# 深度分析走 TradingAgents-CN，它看不到这个规则也看不到这些因子，
+# 所以要在它输出之后对照一次。
+BUY_MIN = 0.6
+SELL_MAX = 0.4
+
+
+def divergence_note(action: str, score: float | None) -> str:
+    """结论不符合系统自己的评分规则时给提示。空字符串表示没问题。
+
+    实测 2026-08-06：三只标的评分 0.483/0.557/0.585 全被深度分析判「买入」，
+    按规则都该是「持有」；理由里写的「均线多头排列」「MACD正值」
+    「RSI接近超卖」与因子数据全都相反。模型看不看证据我们控制不了，
+    但能让人一眼看见「这个买入没有因子支持」。
+    """
+    if score is None:
+        return ""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return ""
+    a = str(action)
+    if a == "买入" and s < BUY_MIN:
+        return (f"（注意：量化因子综合评分 {s:.3f}，未达买入线 {BUY_MIN}，"
+                f"按本系统规则应为持有）")
+    if a == "卖出" and s > SELL_MAX:
+        return (f"（注意：量化因子综合评分 {s:.3f}，高于卖出线 {SELL_MAX}，"
+                f"按本系统规则应为持有）")
+    return ""
+
+
 PROMPT_RULE = (
     "4. 输入里的「历史结论」是你自己前几次对同一标的的判断。"
     "本次结论与最近一次不一致时，reasoning 里必须写明**是什么变了**"

@@ -81,20 +81,16 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             base_url=llm_cfg["base_url"],
             api_key=llm_cfg["api_key"],
         )
-        # 把自己前几次的结论附在报告后面再做最终合成。
-        # TradingAgents-CN 是外部项目，改不了它内部的 prompt，但最终这一步
-        # 是我们的 —— 而反转恰恰发生在这里输出的动作上。
-        try:
-            from backend.engine import signal_history
-            hist = signal_history.for_prompt(stock_code)
-            if hist:
-                trader_report += (
-                    "\n\n---\n【本系统对该标的的历史结论】\n"
-                    + json.dumps(hist, ensure_ascii=False, indent=1)
-                    + "\n" + signal_history.PROMPT_RULE.lstrip("4. ")
-                )
-        except Exception as e:
-            logger.debug("附加历史结论失败 %s: %s", stock_code, e)
+        # TradingAgents-CN 自己取数、自己做技术分析，我们的八因子传不进去
+        # （它只接收代码和日期）。但最终合成这一步是我们的 —— 把因子投票和
+        # 历史结论附在报告后面，让它至少看得见。
+        #
+        # 不附的话会出现今天这种情况：三只标的的综合评分分别是 0.483/0.557/
+        # 0.585（按本系统口径都该「持有」），深度分析全部输出「买入」，
+        # 且理由里写「均线多头排列」而实际是空头排列、写「MACD正值」而实际
+        # 是信号分歧、写「RSI接近超卖」而实际在健康区间。八因子、IC 分析、
+        # 资金流口径修正，全都没影响到真正给出的建议。
+        trader_report += _local_evidence(stock_code, instrument_type)
 
         processor = SignalProcessor(quick_llm)
         decision = processor.process_signal(trader_report, stock_code)
@@ -109,8 +105,16 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             if note:
                 reasoning += note
                 logger.info("%s 深度分析结论反转：%s", stock_code, note)
-        except Exception:
-            pass
+            # 深度分析不吃我们的因子，结论和因子对着干时要让人看见
+            from backend.engine.qbot_strategies import evaluate_symbol
+            score = (evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
+                                     instrument_type or "stock") or {}).get("score")
+            dv = signal_history.divergence_note(str(raw_action), score)
+            if dv:
+                reasoning += dv
+                logger.warning("%s 结论与因子背离：%s %s", stock_code, raw_action, dv)
+        except Exception as e:
+            logger.debug("背离检查失败 %s: %s", stock_code, e)
 
         signal = Signal(
             stock_code=stock_code,
@@ -132,6 +136,43 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             risk_score=1.0,
             reasoning=f"分析异常: {e}",
         )
+
+
+def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
+    """本系统自己的证据：八因子投票 + 历史结论。附在深度报告末尾。
+
+    深度分析走 TradingAgents-CN，它只接收代码和日期，自己去取数、自己做
+    技术分析 —— 我们的因子体系对它是不可见的。最终合成这一步是我们的，
+    在这里把证据摆上去，并要求与之冲突时必须逐条说明。
+    """
+    parts = []
+    try:
+        from backend.engine.qbot_strategies import evaluate_symbol
+        t = evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
+                            instrument_type or "stock")
+        votes = [{"因子": s.get("name"), "投票": s.get("vote"),
+                  "依据": str(s.get("reason", ""))[:60]}
+                 for s in (t.get("signals") or [])]
+        parts.append(
+            "\n\n---\n【本系统的量化因子（与上文的技术分析各自独立）】\n"
+            f"综合评分 {t.get('score')}（0.5 为中性；>0.6 偏多，<0.4 偏空）\n"
+            + json.dumps(votes, ensure_ascii=False, indent=1)
+            + "\n要求：结论与这些因子冲突时，必须在 reasoning 里逐条说明为什么"
+              "不采信（哪个因子被什么证据推翻）。不要复述与因子相反的技术描述"
+              "——「均线多头排列」「MACD金叉」这类话如果因子投票不支持，就是错的。\n")
+    except Exception as e:
+        logger.debug("附加因子证据失败 %s: %s", stock_code, e)
+    try:
+        from backend.engine import signal_history
+        hist = signal_history.for_prompt(stock_code)
+        if hist:
+            parts.append(
+                "\n---\n【本系统对该标的的历史结论】\n"
+                + json.dumps(hist, ensure_ascii=False, indent=1)
+                + "\n" + signal_history.PROMPT_RULE.lstrip("4. "))
+    except Exception as e:
+        logger.debug("附加历史结论失败 %s: %s", stock_code, e)
+    return "".join(parts)
 
 
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,

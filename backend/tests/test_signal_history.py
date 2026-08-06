@@ -100,6 +100,45 @@ class ReversalNoteTest(unittest.TestCase):
             storage.list_signals = real
 
 
+class DivergenceTest(unittest.TestCase):
+    """结论与八因子背离时必须可见。
+
+    实测 2026-08-06：三只标的评分 0.483/0.557/0.585 全被深度分析判「买入」，
+    理由写「均线多头排列」而实际空头排列、「MACD正值」而实际信号分歧、
+    「RSI接近超卖」而实际在健康区间 —— 深度分析走 TradingAgents-CN，
+    它自己取数，我们的因子对它不可见。
+    """
+
+    def test_the_three_real_cases_are_all_flagged(self):
+        """2026-08-06 实际发生的三例，一个都不能漏。"""
+        for score in (0.483, 0.557, 0.585):
+            n = sh.divergence_note("买入", score)
+            self.assertIn("未达买入线", n, f"评分 {score} 的买入该被标出来")
+            self.assertIn(f"{score:.3f}", n)
+
+    def test_sell_above_line_flagged(self):
+        self.assertIn("高于卖出线", sh.divergence_note("卖出", 0.72))
+
+    def test_consistent_not_flagged(self):
+        self.assertEqual(sh.divergence_note("买入", 0.72), "")
+        self.assertEqual(sh.divergence_note("卖出", 0.30), "")
+
+    def test_thresholds_match_the_written_rule(self):
+        """判据必须和 analyze_stock_fast 的 prompt 里那条规则一致，
+        否则就是又编了一套阈值。"""
+        self.assertEqual(sh.BUY_MIN, 0.6)
+        self.assertEqual(sh.SELL_MAX, 0.4)
+
+    def test_hold_never_flagged(self):
+        """持有本来就该在中性区，标它只是噪音。"""
+        self.assertEqual(sh.divergence_note("持有", 0.483), "")
+
+    def test_missing_score_is_silent(self):
+        """取不到因子时别硬标 —— 数据缺失不是背离。"""
+        self.assertEqual(sh.divergence_note("买入", None), "")
+        self.assertEqual(sh.divergence_note("买入", "n/a"), "")
+
+
 class PromptRuleTest(unittest.TestCase):
 
     def test_rule_demands_explanation(self):
