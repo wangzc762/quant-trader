@@ -324,6 +324,49 @@ def gap_start(last_date: str | None, overlap_days: int = 5) -> str | None:
         return None
 
 
+# 跨源写库的判定阈值。实测（2026-08-06，重叠 43~47 天）：
+#   同源比对          中位偏差 0.0000%
+#   ETF 跨源 em↔sina  中位 0.0000%，最差单日 0.39%
+#   个股 000858 跨源  中位 0.1176%，43 天里 25 天超 0.1%
+# 而真正的前复权基准变化（分红送转后重算）通常是 1~3% 量级，所以 0.5%
+# 能把「两家的细微差异」和「基准真的不同」分开。
+CROSS_SRC_TOL = 0.005
+# 重叠不足这么多**交易日**就不敢判。增量拉取只取缺口，gap_start 往前留
+# 5 个日历日 ≈ 3~4 个交易日 —— 定成 5 会让正常的增量永远判不出来
+# （实测 159611 重叠 4 天、中位偏差 0.0000%，却因为差一天被判成基准不同）。
+# 基准差异是整段系统性偏移，3 天配合中位数足够看出 1~3% 的量级。
+MIN_OVERLAP = 3
+
+
+def basis_matches(old_df, new_df, tol: float = CROSS_SRC_TOL) -> tuple[bool, float, int]:
+    """两份数据的前复权基准是否一致。返回 (是否一致, 中位偏差, 重叠天数)。
+
+    用**中位数**而不是最大值：基准真的不同时整段会一起偏移，中位数抓得住；
+    单日的数据毛刺（实测 510880 有一天差 0.39%）不该让整批数据作废。
+    """
+    if old_df is None or new_df is None or len(old_df) == 0 or len(new_df) == 0:
+        return False, 0.0, 0
+    if "date" not in old_df.columns or "date" not in new_df.columns:
+        return False, 0.0, 0
+    old_map = {str(r["date"])[:10]: r["close"] for _, r in old_df.iterrows()}
+    devs = []
+    for _, r in new_df.iterrows():
+        prev = old_map.get(str(r["date"])[:10])
+        if prev is None:
+            continue
+        try:
+            prev, cur = float(prev), float(r["close"])
+        except (TypeError, ValueError):
+            continue
+        if prev > 0:
+            devs.append(abs(cur - prev) / prev)
+    if len(devs) < MIN_OVERLAP:
+        return False, 0.0, len(devs)
+    devs.sort()
+    med = devs[len(devs) // 2]
+    return med <= tol, med, len(devs)
+
+
 def adjust_changed(old_df, new_df, tol: float = 0.005) -> bool:
     """重叠日期的收盘价对不上 → 复权因子变了，库存历史必须重建。
 

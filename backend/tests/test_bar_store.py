@@ -129,6 +129,58 @@ class BarStoreTest(unittest.TestCase):
                                {"$set": {"updated_at": f"{_d(-1)} 09:00:00"}})
         self.assertGreater(bs.settled_amount(CODE, ymd), 0, "隔天写的当然可以用")
 
+    def test_basis_matches_same_data(self):
+        """同一份数据必然一致。实测同源比对就是 0.0000%。"""
+        df = _frame([(i, 10.0 + i * 0.1) for i in range(20)])
+        ok, med, n = bs.basis_matches(df, df)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(med, 0.0, places=6)
+        self.assertEqual(n, 20)
+
+    def test_basis_matches_tolerates_small_drift(self):
+        """两家的细微差异该放行 —— 实测个股跨源中位 0.1176%。"""
+        old = _frame([(i, 100.0) for i in range(20)])
+        new = _frame([(i, 100.12) for i in range(20)])      # 0.12%
+        ok, med, _ = bs.basis_matches(old, new)
+        self.assertTrue(ok, f"0.12% 不该被判成基准不同（实测中位 {med*100:.4f}%）")
+
+    def test_basis_mismatch_rejected(self):
+        """分红送转后的真实重算是 1~3% 量级，必须挡住。"""
+        old = _frame([(i, 100.0) for i in range(20)])
+        new = _frame([(i, 98.0) for i in range(20)])        # 2%
+        ok, med, _ = bs.basis_matches(old, new)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(med, 0.02, places=4)
+
+    def test_single_day_glitch_does_not_reject(self):
+        """用中位数而不是最大值：单日毛刺不该让整批数据作废
+        （实测 510880 有一天差 0.39%，其余 44 天为 0）。"""
+        old = _frame([(i, 100.0) for i in range(20)])
+        rows = [(i, 100.0) for i in range(1, 20)] + [(0, 105.0)]   # 一天差 5%
+        ok, med, _ = bs.basis_matches(old, _frame(rows))
+        self.assertTrue(ok, "只有一天不同就整批拒绝的话，会因噪音停更")
+
+    def test_too_little_overlap_rejected(self):
+        """重叠不足就不敢判 —— 拿一两天去断言基准一致是自欺。"""
+        old = _frame([(i, 100.0) for i in range(20)])
+        new = _frame([(i, 100.0) for i in range(2)])
+        ok, _, n = bs.basis_matches(old, new)
+        self.assertFalse(ok)
+        self.assertLess(n, bs.MIN_OVERLAP)
+
+    def test_overlap_threshold_matches_incremental_pull(self):
+        """阈值必须容得下正常的增量重叠。
+
+        gap_start 往前留 5 个日历日 ≈ 3~4 个交易日。阈值定成 5 的话，
+        每一次正常增量都会被判成「基准不同」而不落库 —— 实测 159611
+        重叠 4 天、中位偏差 0.0000%，却因为差一天被拒。
+        """
+        self.assertLessEqual(bs.MIN_OVERLAP, 4)
+        old = _frame([(i, 100.0) for i in range(20)])
+        new = _frame([(i, 100.0) for i in range(4)])      # 典型增量重叠
+        ok, med, n = bs.basis_matches(old, new)
+        self.assertTrue(ok, f"4 天重叠、偏差 {med*100:.4f}% 该被判为一致")
+
     def test_staleness_reports_stale_symbols(self):
         """首选源熔断时跨源不写库，库会悄悄落后几天 —— 这件事必须能看见。
 

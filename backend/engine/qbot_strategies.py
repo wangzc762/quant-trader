@@ -240,14 +240,30 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
     def _finish(df_new, src):
         """复权校验 → 落库 → 与库存合并 → 写内存缓存。
 
-        跨源时（东财限流降级到 BaoStock）不落库也不校验复权：两家前复权
-        基准不同，价格对不上是必然的，purge 重下会在限流时反复抖动。
+        跨源不是一律不写，而是**先验证再写**：拿重叠区间比对前复权基准，
+        一致才落库。原来一刀切禁止跨源写，后果是首选源一熔断库就不再更新
+        （实测 push2his 拒连期间，7 只核心标的全部停在 3~8 天前，而筹码
+        计算、回测、IC、图表都读库）。
+
+        实测两家的差异远小于「基准不同」：同源比对 0.0000%，ETF 跨源中位
+        0.0000%，个股跨源中位 0.1176%；而分红送转后的真实重算是 1~3%。
+
+        不管验证是否通过，跨源都**不 purge** —— 那是同源专用的重建逻辑，
+        跨源触发它会在限流期间反复清库重下（这个坑踩过）。
         """
         nonlocal db_df
         df_new = _norm_date_col(df_new)
-        if db_src and src != db_src:
-            logger.debug("%s 数据源 %s→%s，本次不落库（避免复权基准混用）",
-                         symbol, db_src, src)
+        cross = bool(db_src and src != db_src)
+        if cross:
+            ok, med, n = bar_store.basis_matches(db_df, df_new)
+            if ok:
+                logger.info("%s 跨源 %s→%s：重叠 %d 天中位偏差 %.4f%%，判定基准一致，落库",
+                            symbol, db_src, src, n, med * 100)
+                if df_new is not None:
+                    bar_store.save_bars(symbol, df_new, src=src)
+            else:
+                logger.info("%s 跨源 %s→%s：重叠 %d 天中位偏差 %.4f%%，基准不一致，不落库",
+                            symbol, db_src, src, n, med * 100)
         else:
             if db_df is not None and bar_store.adjust_changed(db_df, df_new):
                 logger.info("%s 复权因子已变，重建本地K线", symbol)
@@ -427,17 +443,35 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             bar_store.save_bars(symbol, df_new, src=src)
         merged = df_new
     elif db_src and src != db_src:
-        # 东财限流降级到 BaoStock。两家前复权基准不同，这时既不能做复权校验
-        # （必然误判成除权除息），也不能写库（会在序列里留下价格接缝）。
-        if bar_store.stale_days(db_last) > bar_store.REBASE_AFTER_DAYS:
-            # 首选源长期不可用，库存已经冻太久 —— 整段切到兜底源，
+        # 跨源：先验证基准再决定写不写，而不是一律不写。
+        #
+        # 一律不写的后果是首选源一熔断库就冻住 —— 实测 push2his 拒连期间
+        # 7 只核心标的全部停在 3~8 天前，而筹码计算、回测、IC、图表都读库。
+        # 实测两家的差异其实很小：同源比对 0.0000%，ETF 跨源中位 0.0000%，
+        # 个股跨源中位 0.1176%；而分红送转后的真实重算是 1~3% 量级。
+        #
+        # 无论验证是否通过都**不 purge**：那是同源专用的重建逻辑，跨源触发
+        # 它会在限流期间反复清库重下（这个坑踩过）。
+        ok, med, n = bar_store.basis_matches(db_df, df_new)
+        if ok:
+            logger.info("%s 跨源 %s→%s：重叠 %d 天中位偏差 %.4f%%，基准一致，落库",
+                        symbol, db_src, src, n, med * 100)
+            if df_new is not None:
+                bar_store.save_bars(symbol, df_new, src=src)
+            merged = bar_store.merge_bars(db_df, df_new)
+        elif bar_store.stale_days(db_last) > bar_store.REBASE_AFTER_DAYS:
+            # 基准确实不同，且库存已经冻太久 —— 整段切到兜底源，
             # 至少保证能落库；等首选源恢复，上面那个分支会再切回来。
             merged = _rebase_to(symbol, full_start, _pull, db_df)
         else:
-            # 短暂降级：本次只在内存里合并用一下，库里保持单一来源。
+            # 本次只在内存里合并用一下，库里保持单一来源。
+            # 「重叠不够判不了」和「基准确实不同」要说清楚，否则看日志的人
+            # 会以为两家数据对不上，实际可能只是增量区间太短。
+            why = (f"重叠仅 {n} 天，不足 {bar_store.MIN_OVERLAP} 天，无法判定"
+                   if n < bar_store.MIN_OVERLAP
+                   else f"重叠 {n} 天中位偏差 {med * 100:.4f}%，基准不一致")
             # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
-            logger.debug("%s 数据源由 %s 降级为 %s，本次不落库（避免复权基准混用）",
-                         symbol, db_src, src)
+            logger.debug("%s 跨源 %s→%s %s，不落库", symbol, db_src, src, why)
             merged = bar_store.merge_bars(db_df, df_new)
     else:
         # ── 同源才校验复权：重叠区间对不上说明真的除权除息了 ──
