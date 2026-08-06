@@ -99,13 +99,14 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         raw_action = decision.get("action", "持有")
         action = action_map.get(raw_action, Action.HOLD)
         reasoning = decision.get("reasoning", "")
+        confidence = float(decision.get("confidence", 0.5))
         try:
             from backend.engine import signal_history
             note = signal_history.reversal_note(stock_code, str(raw_action))
             if note:
                 reasoning += note
                 logger.info("%s 深度分析结论反转：%s", stock_code, note)
-            # 深度分析不吃我们的因子，结论和因子对着干时要让人看见
+            # 深度分析不吃我们的因子，结论和因子对着干时先标注、再降级
             from backend.engine.qbot_strategies import evaluate_symbol
             score = (evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
                                      instrument_type or "stock") or {}).get("score")
@@ -113,14 +114,20 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             if dv:
                 reasoning += dv
                 logger.warning("%s 结论与因子背离：%s %s", stock_code, raw_action, dv)
+            final, downgrade = signal_history.enforce_floor(str(raw_action), score)
+            if downgrade:
+                action = action_map.get(final, Action.HOLD)
+                reasoning = downgrade + reasoning
+                confidence = min(confidence, 0.5)
+                logger.warning("%s %s", stock_code, downgrade)
         except Exception as e:
-            logger.debug("背离检查失败 %s: %s", stock_code, e)
+            logger.debug("因子对照失败 %s: %s", stock_code, e)
 
         signal = Signal(
             stock_code=stock_code,
             action=action,
             target_price=decision.get("target_price"),
-            confidence=float(decision.get("confidence", 0.5)),
+            confidence=confidence,
             risk_score=float(decision.get("risk_score", 0.5)),
             reasoning=reasoning,
         )
@@ -277,19 +284,28 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         f"快速巡检：技术评分 {tech.get('score')}，{tech.get('summary','')}；{news.get('summary','')}")
     # 反转只标注不拦截 —— 真反转必须允许（大盘转向、止损击穿都该立刻改口），
     # 但要让人看见「这是 16 小时内的第 2 次改口」。
+    confidence = _clamp01(decision.get("confidence"), 0.5)
     try:
         from backend.engine import signal_history
         note = signal_history.reversal_note(code, raw_action)
         if note:
             reasoning += note
             logger.info("[快速分析] %s 结论反转：%s", code, note)
-    except Exception:
-        pass
+        # 这条路径的 prompt 里写着「评分>0.6 才考虑买入」，但模型未必照做，
+        # 所以事后再卡一次 —— 深度分析那边实测就是说一套做一套。
+        final, downgrade = signal_history.enforce_floor(raw_action, tech.get("score"))
+        if downgrade:
+            action = action_map.get(final, Action.HOLD)
+            reasoning = downgrade + reasoning
+            confidence = min(confidence, 0.5)
+            logger.warning("[快速分析] %s %s", code, downgrade)
+    except Exception as e:
+        logger.debug("[快速分析] %s 因子对照失败: %s", code, e)
 
     signal = Signal(
         stock_code=code, action=action,
         target_price=_safe_float(decision.get("target_price")),
-        confidence=_clamp01(decision.get("confidence"), 0.5),
+        confidence=confidence,
         risk_score=_clamp01(decision.get("risk_score"), 0.5),
         reasoning=f"[快速分析] {reasoning}",
     )

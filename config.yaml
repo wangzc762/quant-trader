@@ -29,6 +29,16 @@ schedule:
   post_market: "16:10"        # 盘后结算
   timezone: "Asia/Shanghai"
 
+analysis:
+  # 盘前用快速分析还是深度分析
+  #   true  快速：直接吃本系统的八因子，10~30 秒/只，判断规则写在 prompt 里
+  #   false 深度：走 TradingAgents-CN 多智能体辩论，4.3 分钟/只、7 个 LLM 调用，
+  #         但它只收到代码和日期，自己取数自己算指标 —— 我们的八因子、IC 分析、
+  #         资金流口径它一概看不到。实测会给出与因子相反的结论并编造理由
+  #         （159352 评分 0.483 判买入，称「均线压制已被扭转」而均线仍是空头
+  #         排列，还编了一条系统里根本没有的「北向资金流入」）。
+  pre_market_fast: true
+
 account:
   initial_cash: 1000000       # 初始资金（元）
 

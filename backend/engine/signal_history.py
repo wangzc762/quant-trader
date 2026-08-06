@@ -185,6 +185,36 @@ def divergence_note(action: str, score: float | None) -> str:
     return ""
 
 
+def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
+    """因子不支持时把「买入」降级为「持有」。返回 (最终动作, 降级说明)。
+
+    为什么要机械降级
+    ──────────────
+    先试过软办法：把八因子和历史结论摆到模型面前，要求它冲突时说明理由。
+    实测（2026-08-06 159352，评分 0.483）它确实照做了 —— 但说的是
+    「之前的技术面空头信号（均线压制、MACD负值）已被扭转」，而实际上
+    均线仍是空头排列、因子分毫未动；还顺手编了一条「北向资金流入」，
+    而系统里根本没有北向资金数据。
+
+    给模型更多上下文，换来的是更像样的说辞，不是更好的判断。所以改成硬约束。
+
+    只降级买入
+    ─────────
+    卖出不降级。拦住卖出会把人锁在下跌里 —— 和大盘择时只拦新开仓是同一个
+    道理。买错了少赚，卖不掉是真亏。
+    """
+    if str(action) != "买入" or score is None:
+        return action, ""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return action, ""
+    if s >= BUY_MIN:
+        return action, ""
+    return "持有", (f"［自动降级］量化因子综合评分 {s:.3f} 未达买入线 {BUY_MIN}，"
+                    f"原结论「买入」降为「持有」。")
+
+
 PROMPT_RULE = (
     "4. 输入里的「历史结论」是你自己前几次对同一标的的判断。"
     "本次结论与最近一次不一致时，reasoning 里必须写明**是什么变了**"

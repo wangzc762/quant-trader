@@ -139,6 +139,49 @@ class DivergenceTest(unittest.TestCase):
         self.assertEqual(sh.divergence_note("买入", "n/a"), "")
 
 
+class EnforceFloorTest(unittest.TestCase):
+    """因子不支持就把买入降级为持有。
+
+    软办法试过了：把因子和历史摆到模型面前、要求冲突时说明理由。实测
+    （2026-08-06 159352 评分 0.483）它确实照做，但说的是「之前的空头信号
+    已被扭转」而均线仍是空头排列，还编了一条系统里根本没有的「北向资金流入」。
+    更多上下文换来的是更像样的说辞，不是更好的判断。
+    """
+
+    def test_low_score_buy_downgraded(self):
+        act, note = sh.enforce_floor("买入", 0.483)
+        self.assertEqual(act, "持有")
+        self.assertIn("自动降级", note)
+        self.assertIn("0.483", note)
+
+    def test_the_three_real_cases(self):
+        for s in (0.483, 0.557, 0.585):
+            self.assertEqual(sh.enforce_floor("买入", s)[0], "持有",
+                             f"评分 {s} 的买入该被降级")
+
+    def test_high_score_buy_kept(self):
+        act, note = sh.enforce_floor("买入", 0.72)
+        self.assertEqual(act, "买入")
+        self.assertEqual(note, "")
+
+    def test_sell_never_downgraded(self):
+        """卖出不降级 —— 拦住卖出会把人锁在下跌里。买错了少赚，卖不掉是真亏。"""
+        for s in (0.9, 0.72, 0.5, 0.1, None):
+            self.assertEqual(sh.enforce_floor("卖出", s)[0], "卖出",
+                             f"评分 {s} 时卖出被拦了")
+
+    def test_hold_untouched(self):
+        self.assertEqual(sh.enforce_floor("持有", 0.1)[0], "持有")
+
+    def test_missing_score_keeps_action(self):
+        """取不到因子时不降级 —— 数据缺失不该变成交易禁令。"""
+        self.assertEqual(sh.enforce_floor("买入", None)[0], "买入")
+        self.assertEqual(sh.enforce_floor("买入", "n/a")[0], "买入")
+
+    def test_exactly_at_line_kept(self):
+        self.assertEqual(sh.enforce_floor("买入", sh.BUY_MIN)[0], "买入")
+
+
 class PromptRuleTest(unittest.TestCase):
 
     def test_rule_demands_explanation(self):
