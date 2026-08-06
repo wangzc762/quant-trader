@@ -1454,9 +1454,20 @@ async def analysis_log_clear():
 
 @router.get("/feed/status")
 async def feed_status():
-    """行情源熔断状态。被东财限流时界面上要能看出来，而不是只能翻容器日志。"""
+    """行情源熔断状态。被东财限流时界面上要能看出来，而不是只能翻容器日志。
+
+    带上 K线库的新鲜度：首选源熔断期间是跨源取数、跨源不写库，库会悄悄
+    落后几天。分析不受影响（用内存里的新鲜数据），但筹码计算、回测、IC
+    这些读库的功能会用到旧数据 —— 这件事本来完全没有提示。
+    """
     from backend.engine.akshare_client import feed_status
-    return feed_status()
+    from backend.engine.bar_store import staleness
+    out = feed_status()
+    try:
+        out["bar_store"] = staleness()
+    except Exception as e:
+        out["bar_store"] = {"available": False, "error": str(e)[:80]}
+    return out
 
 
 @router.get("/metrics/stats")
@@ -1621,14 +1632,22 @@ async def bars_detail(code: str, days: int = 120, type: str | None = None,
     itype = type or bar_store.guess_type(symbol)
 
     # 触发一次取数：命中库存就是纯读库，缺了才补今天那几根
+    fetched = None
     try:
-        _fetch_daily_bars(symbol, itype)
+        fetched = _fetch_daily_bars(symbol, itype)
     except Exception as e:
         logger.warning("取 %s K线失败: %s", symbol, e)
 
     # 日历天要放宽，不然 120 个交易日只会取到 ~80 根
     start = (datetime.now() - timedelta(days=int(days * 1.6) + 30)).strftime("%Y-%m-%d")
     df = bar_store.load_bars(symbol, start=start)
+    # 首选源熔断期间是跨源取数，跨源不写库（各家前复权基准不同），于是库里
+    # 会比实际落后几天。图表该显示分析看到的那份 —— 否则图上停在 3 天前，
+    # 而信号是按最新价给的，对不上。
+    if fetched is not None and len(fetched):
+        newest_fetched = str(fetched["date"].iloc[-1])
+        if df is None or not len(df) or newest_fetched > str(df["date"].iloc[-1]):
+            df = fetched[fetched["date"].astype(str) >= start]
     if df is None or len(df) == 0:
         raise HTTPException(404, f"{symbol} 暂无K线数据")
 

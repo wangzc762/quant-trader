@@ -129,6 +129,27 @@ class BarStoreTest(unittest.TestCase):
                                {"$set": {"updated_at": f"{_d(-1)} 09:00:00"}})
         self.assertGreater(bs.settled_amount(CODE, ymd), 0, "隔天写的当然可以用")
 
+    def test_staleness_reports_stale_symbols(self):
+        """首选源熔断时跨源不写库，库会悄悄落后几天 —— 这件事必须能看见。
+
+        分析用的是内存里的新鲜数据不受影响，但筹码计算、回测、IC、图表
+        都读库，它们在用旧数据而没有任何提示。
+        """
+        from backend.engine import trade_calendar as tc
+        bs.save_bars(CODE, _frame([(STALE + 1, 10.0), (STALE, 10.0)]), src="em")
+        orig = tc.last_trading_day
+        tc.last_trading_day = lambda *a, **k: _d(0)
+        try:
+            s = bs.staleness()
+            self.assertTrue(s.get("available"))
+            self.assertGreaterEqual(s.get("stale_count", 0), 1)
+            self.assertIn("跨源", s.get("note", ""))
+            # oldest 必须按日期升序 —— 按代码排的话这个名字就是骗人的
+            dates = [x["last"] for x in s.get("oldest", [])]
+            self.assertEqual(dates, sorted(dates), "oldest 该是最旧的在前")
+        finally:
+            tc.last_trading_day = orig
+
     def test_settled_amount_missing_bar(self):
         self.assertEqual(bs.settled_amount(CODE, _d(99)), 0.0)
 

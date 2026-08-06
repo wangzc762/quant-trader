@@ -176,6 +176,72 @@ def stored_src(code: str) -> str | None:
         return None
 
 
+def staleness() -> dict:
+    """K线库有多旧。首选源熔断期间这件事是完全静默的 —— 分析用的是内存里
+    的新鲜数据，照常出信号，只有读库的那些（筹码计算、回测、IC、图表）在
+    悄悄用旧数据，没有任何提示。
+
+    不写库是设计：各家前复权基准不同，混写会在价格序列里留下接缝。
+    但「按设计沉默」和「让人看得见」是两回事。
+    """
+    c = _coll()
+    if c is None:
+        return {"available": False}
+    try:
+        from backend.engine.trade_calendar import last_trading_day
+        ltd = last_trading_day()
+        rows = list(c.aggregate([
+            {"$group": {"_id": "$code", "last": {"$max": "$date"}}},
+        ]))
+    except Exception as e:
+        logger.debug("统计K线库新鲜度失败: %s", e)
+        return {"available": False}
+    if not rows:
+        return {"available": True, "symbols": 0}
+    # 按日期升序 —— 最旧的排前面。按代码排会让「oldest」这个名字骗人。
+    stale = sorted(((r["last"], r["_id"]) for r in rows
+                    if not is_fresh(r["last"])))
+    # 库里大部分是选股候选，它们只在被分析那天更新，「陈旧」是常态 ——
+    # 全部混在一起这个比例永远是 1.0，等于没有信息。真正该盯的是每天都要
+    # 用到的那些：持仓和自选。
+    core = _core_codes()
+    core_stale = [(d, c) for d, c in stale if c in core] if core else []
+    out = {
+        "available": True,
+        "symbols": len(rows),
+        "last_trading_day": ltd,
+        "stale_count": len(stale),
+        "stale_ratio": round(len(stale) / len(rows), 3),
+        "oldest": [{"code": c, "last": d} for d, c in stale[:8]],
+    }
+    if core:
+        out["core_symbols"] = len(core)
+        out["core_stale"] = [{"code": c, "last": d} for d, c in core_stale]
+    if core_stale or (not core and stale):
+        out["note"] = ("首选源熔断时跨源不写库（前复权基准不同），"
+                       "分析用内存里的新鲜数据，但读库的功能会用到旧数据")
+    return out
+
+
+def _core_codes() -> set[str]:
+    """每天都要用到的标的：持仓 + 自选。取不到返回空集合。"""
+    out: set[str] = set()
+    try:
+        from backend.config import get_watchlist
+        out |= {str(w.get("code", "")).split(".")[0].zfill(6)
+                for w in get_watchlist() if w.get("code")}
+    except Exception:
+        pass
+    try:
+        from backend.mysql_db import get_holdings
+        out |= {str(h.get("stock_code", "")).zfill(6) for h in get_holdings()
+                if h.get("stock_code")}
+    except Exception:
+        pass
+    out.discard("000000")
+    return out
+
+
 CLOSE_TIME = "15:00:00"        # A股收盘
 
 

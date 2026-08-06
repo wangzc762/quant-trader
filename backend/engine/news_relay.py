@@ -206,10 +206,25 @@ def sector_news(keyword: str, days: int = 3, limit: int = 20) -> list[dict]:
 
 
 def announcements(ts_code: str, days: int = 30, limit: int = 10) -> list[dict]:
-    """某只标的的公司公告。ts_code 形如 600519.SH。"""
-    from datetime import datetime, timedelta
+    """某只标的的公司公告。ts_code 形如 600519.SH。
+
+    先东财后中转。中转的 anns_d 在 2026-08-03 随 token 一起失效，但每次分析
+    仍会对每只成分股各调一次再报「token已过期」—— 一轮分析十几次无效请求，
+    每次还担着 45 秒超时的风险。东财的 stock_notice_report 免费、不要权限，
+    一天一次调用拿回全市场 1570 条，本地按代码过滤。
+    """
     if not ts_code:
         return []
+    code = str(ts_code).split(".")[0].zfill(6)
+    out, em_ok = _announcements_from_em(code, days, limit, with_status=True)
+    if out or em_ok:
+        # em_ok 表示全市场数据确实取到了 —— 那么「这只没有公告」是结论，
+        # 不是失败。区分不开的话，任何一只近期没公告的标的都会去撞一次
+        # 必然失败的中转（实测 600519 白等 25 秒）。
+        return out
+    if not enabled():
+        return []
+    from datetime import datetime, timedelta
     end = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
     rows = _cached(f"anns:{ts_code}:{start}",
@@ -219,6 +234,64 @@ def announcements(ts_code: str, days: int = 30, limit: int = 10) -> list[dict]:
              "source": f"{r.get('name', '')}公告", "content": r.get("ann_type", ""),
              "url": ""}
             for r in rows[:limit]]
+
+
+_ANN_DAY_CACHE: dict[str, tuple] = {}     # date -> (按代码分组的公告, ts)
+_ANN_TTL = 3600
+# 往前翻几天。东财接口是「某天全市场」不是「某只标的近N天」，翻一天就是
+# 一次全市场请求（1570 条），所以别翻太多 —— 系统每天跑，3 天足够覆盖。
+ANN_LOOKBACK_DAYS = 3
+
+
+def _announcements_from_em(code: str, days: int, limit: int,
+                           with_status: bool = False):
+    """东财全市场公告，按天取一次、本地按代码过滤。
+
+    接口是「某天全市场」而不是「某只标的近30天」，所以按天缓存：一天的
+    1570 条拿一次，之后所有标的都从内存里查，不再产生请求。
+
+    with_status=True 时返回 (公告列表, 是否真的取到了全市场数据)。
+    第二个值用来区分「这只没有公告」和「取数失败」—— 混为一谈的话，
+    任何一只近期没公告的标的都会去撞一次必然失败的中转。
+    """
+    from datetime import datetime, timedelta
+    import time as _t
+    out: list[dict] = []
+    ok = False
+    for i in range(min(days, ANN_LOOKBACK_DAYS)):
+        day = (datetime.now() - timedelta(days=i)).strftime("%Y%m%d")
+        with _lock:
+            hit = _ANN_DAY_CACHE.get(day)
+        if hit and _t.time() - hit[1] < _ANN_TTL:
+            by_code, day_ok = hit[0], hit[2]
+        else:
+            day_ok = False
+            try:
+                from backend.engine.akshare_client import stock_notice_report
+                df = stock_notice_report(date=day)
+            except Exception as e:
+                logger.debug("东财公告 %s 失败: %s", day, str(e)[:70])
+                df = None
+            by_code = {}
+            if df is not None and len(df) and "代码" in df.columns:
+                day_ok = True
+                for _, r in df.iterrows():
+                    c = str(r.get("代码") or "").zfill(6)
+                    by_code.setdefault(c, []).append({
+                        "title": str(r.get("公告标题") or ""),
+                        "time": str(r.get("公告日期") or "")[:10],
+                        "source": f"{r.get('名称', '')}公告",
+                        "content": str(r.get("公告类型") or ""),
+                        "url": str(r.get("网址") or ""),
+                    })
+            with _lock:
+                _ANN_DAY_CACHE[day] = (by_code, _t.time(), day_ok)
+        ok = ok or day_ok
+        out.extend(by_code.get(code, []))
+        if len(out) >= limit:
+            break
+    out = out[:limit]
+    return (out, ok) if with_status else out
 
 
 HOLDINGS_TTL = 7 * 86400      # 成分股按季度披露，缓存一周足够

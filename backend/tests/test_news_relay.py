@@ -161,6 +161,115 @@ class ConstituentSourceTest(unittest.TestCase):
         self.assertEqual(nr.etf_constituents("512690"), [])
 
 
+class AnnouncementSourceTest(unittest.TestCase):
+    """公告优先走东财。
+
+    中转的 anns_d 随 token 在 2026-08-03 失效，但每次分析仍对每只成分股各调
+    一次再报「token已过期」—— 一轮十几次无效请求，每次担着 45 秒超时。
+    """
+
+    def setUp(self):
+        nr._ANN_DAY_CACHE.clear()
+        self._saved = nr._announcements_from_em
+
+    def tearDown(self):
+        nr._announcements_from_em = self._saved
+        nr._ANN_DAY_CACHE.clear()
+
+    def test_em_first_relay_untouched(self):
+        used = []
+        nr._announcements_from_em = lambda c, d, l, with_status=False: (
+            used.append("东财") or
+            ([{"title": "重大合同", "time": "2026-08-06"}], True))
+        real_call = nr._call
+        nr._call = lambda *a, **kw: used.append("中转") or []
+        try:
+            out = nr.announcements("600519.SH")
+            self.assertEqual(used, ["东财"], "东财给了就不该再问中转")
+            self.assertEqual(out[0]["title"], "重大合同")
+        finally:
+            nr._call = real_call
+
+    def test_no_announcements_is_a_conclusion(self):
+        """东财取到了全市场数据、这只没公告 —— 那是结论不是失败，
+        不该再去撞一次必然失败的中转（实测 600519 白等 25 秒）。"""
+        used = []
+        nr._announcements_from_em = lambda c, d, l, with_status=False: (
+            used.append("东财") or ([], True))     # 取到了，但这只没有
+        real_call = nr._call
+        nr._call = lambda *a, **kw: used.append("中转") or []
+        try:
+            self.assertEqual(nr.announcements("600519.SH"), [])
+            self.assertEqual(used, ["东财"], "不该回落到中转")
+        finally:
+            nr._call = real_call
+
+    def test_em_failure_does_fall_back(self):
+        """东财真失败时才回落 —— 别把降级路径也一起砍掉。"""
+        used = []
+        nr._announcements_from_em = lambda c, d, l, with_status=False: (
+            used.append("东财") or ([], False))    # 没取到
+        real_call = nr._call
+        nr._call = lambda *a, **kw: used.append("中转") or []
+        import os
+        saved = {k: os.environ.get(k) for k in ("NEWS_RELAY_URL", "NEWS_RELAY_KEY")}
+        os.environ["NEWS_RELAY_URL"] = "http://x.invalid/y"
+        os.environ["NEWS_RELAY_KEY"] = "k"
+        try:
+            nr.announcements("600519.SH")
+            self.assertEqual(used, ["东财", "中转"])
+        finally:
+            nr._call = real_call
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_em_parses_and_filters_by_code(self):
+        import pandas as pd
+        from backend.engine import akshare_client
+        df = pd.DataFrame([
+            {"代码": "600519", "名称": "贵州茅台", "公告标题": "分红方案",
+             "公告类型": "利润分配", "公告日期": "2026-08-06", "网址": "http://x"},
+            {"代码": "000858", "名称": "五粮液", "公告标题": "别人的公告",
+             "公告类型": "其他", "公告日期": "2026-08-06", "网址": ""},
+        ])
+        real = akshare_client.stock_notice_report
+        akshare_client.stock_notice_report = lambda **kw: df
+        try:
+            out = nr._announcements_from_em("600519", 30, 10)
+            self.assertTrue(out)
+            self.assertEqual(out[0]["title"], "分红方案")
+            self.assertIn("贵州茅台", out[0]["source"])
+            self.assertTrue(all("别人的" not in x["title"] for x in out),
+                            "必须按代码过滤，不能把全市场都塞进来")
+        finally:
+            akshare_client.stock_notice_report = real
+
+    def test_day_cache_avoids_repeat_fetch(self):
+        """接口是「某天全市场」，同一天只该拉一次，之后所有标的走内存。"""
+        import pandas as pd
+        from backend.engine import akshare_client
+        calls = []
+        real = akshare_client.stock_notice_report
+
+        def fake(**kw):
+            calls.append(kw.get("date"))
+            return pd.DataFrame([{"代码": "600519", "名称": "x",
+                                  "公告标题": "t", "公告类型": "y",
+                                  "公告日期": "2026-08-06", "网址": ""}])
+        akshare_client.stock_notice_report = fake
+        try:
+            nr._announcements_from_em("600519", 30, 10)
+            n1 = len(calls)
+            nr._announcements_from_em("000858", 30, 10)   # 另一只标的
+            self.assertEqual(len(calls), n1, "同一天不该重复拉全市场")
+        finally:
+            akshare_client.stock_notice_report = real
+
+    def test_lookback_is_bounded(self):
+        """翻一天就是一次全市场请求，别翻太多。"""
+        self.assertLessEqual(nr.ANN_LOOKBACK_DAYS, 5)
+
+
 class CacheTest(unittest.TestCase):
     """失败/空结果只能短缓存，否则一次抖动会让系统半小时看不见新闻。"""
 
