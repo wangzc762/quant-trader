@@ -79,6 +79,36 @@ class CalendarTest(unittest.TestCase):
             tc._local_days = tc._local_range = None
             tc._local_at = 0.0
 
+    def test_settled_day_excludes_unclosed_today(self):
+        """盘中当天的日线还没定稿，基准必须退到上一个交易日。
+
+        踩过：拿 last_trading_day() 当基准，盘中每一只标的都判定为不新鲜，
+        每次调用都重新联网 —— 实测 2026-08-07 09:56，库里已是 08-06
+        （上游能给的最新也是它），照样全量重拉。
+        """
+        import datetime as dt
+        # 2026-10-12 是开市日，上一个开市日是 10-09
+        opening = dt.datetime(2026, 10, 12, 9, 56)
+        self.assertEqual(tc.last_settled_trading_day(opening), "2026-10-09")
+        closed = dt.datetime(2026, 10, 12, 15, 30)
+        self.assertEqual(tc.last_settled_trading_day(closed), "2026-10-12")
+
+    def test_settled_day_on_holiday(self):
+        """非交易日当天，最近已收盘的就是上一个开市日，与时刻无关。"""
+        import datetime as dt
+        for hour in (9, 20):
+            d = dt.datetime(2026, 10, 5, hour, 0)      # 国庆休市
+            self.assertEqual(tc.last_settled_trading_day(d), "2026-09-30")
+
+    def test_settled_day_at_close_boundary(self):
+        import datetime as dt
+        self.assertEqual(
+            tc.last_settled_trading_day(dt.datetime(2026, 10, 12, 15, 0)),
+            "2026-10-12", "15:00 整应视为已收盘")
+        self.assertEqual(
+            tc.last_settled_trading_day(dt.datetime(2026, 10, 12, 14, 59)),
+            "2026-10-09")
+
     def test_date_normalisation(self):
         """日期格式统一：20261001 / 2026-10-01 / date 对象都要认。"""
         import datetime as dt

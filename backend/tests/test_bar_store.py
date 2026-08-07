@@ -79,31 +79,31 @@ class BarStoreTest(unittest.TestCase):
         self.assertFalse(bs.is_fresh(None))
 
     def test_freshness_uses_calendar_when_available(self):
-        """有日历时按「最近开市日」精确判断，而不是「N 天内」的容差。
+        """有日历时按「最近已收盘的开市日」精确判断，而不是「N 天内」的容差。
 
         差别是实打实的：长假后第一天，昨天的数据其实就是最新的；而节前
         连着几天不开市时，3 天前的数据反而是过期的。
         """
         from backend.engine import trade_calendar as tc
-        orig = tc.last_trading_day
-        tc.last_trading_day = lambda *a, **k: _d(3)
+        orig = tc.last_settled_trading_day
+        tc.last_settled_trading_day = lambda *a, **k: _d(3)
         try:
-            self.assertTrue(bs.is_fresh(_d(3)), "覆盖到最近开市日就算新鲜")
+            self.assertTrue(bs.is_fresh(_d(3)), "覆盖到最近已收盘的开市日就算新鲜")
             self.assertTrue(bs.is_fresh(_d(0)))
             self.assertFalse(bs.is_fresh(_d(4)), "差一个开市日就不算")
         finally:
-            tc.last_trading_day = orig
+            tc.last_settled_trading_day = orig
 
     def test_freshness_falls_back_without_calendar(self):
         """没有日历时退回 FRESH_DAYS 容差，不能整个失效。"""
         from backend.engine import trade_calendar as tc
-        orig = tc.last_trading_day
-        tc.last_trading_day = lambda *a, **k: None
+        orig = tc.last_settled_trading_day
+        tc.last_settled_trading_day = lambda *a, **k: None
         try:
             self.assertTrue(bs.is_fresh(_d(bs.FRESH_DAYS - 1)))
             self.assertFalse(bs.is_fresh(_d(STALE)))
         finally:
-            tc.last_trading_day = orig
+            tc.last_settled_trading_day = orig
 
     def test_settled_amount_rejects_intraday_bar(self):
         """盘中抓的那根，成交额只是当时的累计，不能当全天总额用。

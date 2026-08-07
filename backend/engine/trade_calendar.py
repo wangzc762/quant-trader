@@ -210,6 +210,31 @@ def last_trading_day(on_or_before=None) -> str | None:
     return None
 
 
+MARKET_CLOSE = "15:00:00"       # A股收盘
+
+
+def last_settled_trading_day(now=None) -> str | None:
+    """最近一个**已收盘**的交易日。
+
+    和 last_trading_day 的区别只在盘中：当天的日线要收盘后才定稿，盘中拿
+    「今天」当基准，会让每一只标的永远判定为不新鲜 —— 实测 2026-08-07
+    09:56，库里已是 08-06（上游能给的最新也是它），却每次调用都重新联网。
+
+    收盘后两者一致。
+    """
+    n = now or datetime.now()
+    today = _d(n)
+    ltd = last_trading_day(today)
+    if not ltd:
+        return None
+    if ltd != today or n.strftime("%H:%M:%S") >= MARKET_CLOSE:
+        return ltd
+    # 今天开市但还没收盘 → 基准是上一个交易日
+    prev = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)
+            ).strftime("%Y-%m-%d")
+    return last_trading_day(prev)
+
+
 def status() -> dict:
     _ensure()
     ld, lr = _local_calendar()

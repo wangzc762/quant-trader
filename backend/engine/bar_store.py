@@ -280,7 +280,11 @@ def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
     """库里数据是否够新。
 
     回测/IC 用 as_of_date 看历史，只要覆盖到那天就够，永远不用联网；
-    实时路径要求已经覆盖到最近一个开市日。
+    实时路径要求已经覆盖到最近一个**已收盘**的交易日。
+
+    强调「已收盘」：当天的日线要收盘后才定稿，盘中拿「今天」当基准会让
+    每一只标的永远判定为不新鲜 —— 实测 2026-08-07 09:56，库里已是 08-06
+    （上游能给的最新也是它），却每次调用都重新联网一遍。
 
     有交易日历时是精确判断；没有则退回「FRESH_DAYS 天内」的容差 ——
     那个容差是为了兜周末，遇上长假会每小时白跑一次增量拉取。
@@ -290,8 +294,8 @@ def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
     if as_of_date:
         return last_date >= as_of_date
     try:
-        from backend.engine.trade_calendar import last_trading_day
-        ltd = last_trading_day()
+        from backend.engine import trade_calendar
+        ltd = trade_calendar.last_settled_trading_day()
         if ltd:
             return last_date >= ltd
     except Exception:
