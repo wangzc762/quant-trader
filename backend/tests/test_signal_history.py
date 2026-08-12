@@ -189,6 +189,31 @@ class PromptRuleTest(unittest.TestCase):
         self.assertIn("什么变了", sh.PROMPT_RULE)
         self.assertIn("沿用上次结论", sh.PROMPT_RULE)
 
+    def test_rule_only_covers_direct_reversal(self):
+        """规则只能管「买入↔卖出」，不能管「持有↔买入」。
+
+        踩过：第一版写成「与最近一次不一致时都要解释」，结果把防反复做成了
+        锁死 —— 持有→买入是评分渐变越线，本来就没有戏剧性的「什么变了」，
+        模型永远说不出来就永远持有。实测 510880 评分升到 0.607（越过买入线）、
+        理由里写着「技术信号偏多」，结论仍是持有，依据是「历史结论显示近期
+        以持有为主」。连续 4 个交易日 5 只标的全部持有。
+        """
+        self.assertIn("持有", sh.PROMPT_RULE)
+        self.assertIn("不算反转", sh.PROMPT_RULE)
+        self.assertIn("不需要额外理由", sh.PROMPT_RULE)
+
+    def test_rule_matches_reversal_note_scope(self):
+        """prompt 的口径必须和 reversal_note 的代码口径一致 ——
+        代码里早就只管买卖互转了，文字却写成了「任何变化」。"""
+        from backend import storage
+        real = storage.list_signals
+        storage.list_signals = lambda **kw: [_row("持有", 20)]
+        try:
+            self.assertEqual(sh.reversal_note("512690", "买入"), "",
+                             "持有→买入在代码里就不是反转，prompt 也不该当成反转")
+        finally:
+            storage.list_signals = real
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
