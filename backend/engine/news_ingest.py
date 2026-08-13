@@ -49,28 +49,42 @@ def _from_relay() -> list[tuple[list[dict], str]]:
     return out
 
 
+# 免费快讯源，都不需要任何账号权限。实测单次返回量（2026-08-06）：
+#   东财 200 条 / 富途 50 / 新浪 20 / 同花顺 20 / 财联社 20 / 新闻联播 15
+# 原来只用了新浪和同花顺两个，一次 40 条；而中转那几个源的 token 早已失效，
+# 每次汇集还要各调一遍再报「token已过期」。
+_AK_SOURCES = [
+    ("stock_info_global_em", "东财快讯"),
+    ("stock_info_global_cls", "财联社电报"),
+    ("stock_info_global_futu", "富途快讯"),
+    ("stock_info_global_sina", "新浪快讯"),
+    ("stock_info_global_ths", "同花顺快讯"),
+]
+
+
 def _from_akshare() -> list[tuple[list[dict], str]]:
-    """新浪/同花顺的全球快讯 —— 和东财是各自独立的上游，东财被封时它们还活着。"""
+    """免费快讯源。各家是彼此独立的上游，一家被封不影响其他。"""
     out = []
     import akshare as ak
-    for fn_name, label, cols in [
-        ("stock_info_global_sina", "新浪快讯", ("时间", "内容")),
-        ("stock_info_global_ths", "同花顺快讯", ("发布时间", "标题", "内容")),
-    ]:
+    for fn_name, label in _AK_SOURCES:
         try:
             fn = getattr(ak, fn_name, None)
             if fn is None:
-                continue
+                continue                      # 不同 akshare 版本函数集不同
             df = fn()
             if df is None or df.empty:
                 continue
             items = []
             for _, r in df.iterrows():
+                # 各家列名不一：标题/内容/摘要、发布时间/时间/发布日期
                 title = str(r.get("标题") or str(r.get("内容", ""))[:60])
-                items.append({"title": title,
-                              "content": str(r.get("内容", "")),
-                              "time": str(r.get("发布时间") or r.get("时间", "")),
-                              "url": str(r.get("链接", ""))})
+                body = str(r.get("内容") or r.get("摘要") or "")
+                ts = str(r.get("发布时间") or r.get("时间")
+                         or r.get("发布日期") or "")
+                if not title.strip():
+                    continue
+                items.append({"title": title, "content": body,
+                              "time": ts, "url": str(r.get("链接", ""))})
             if items:
                 out.append((items, label))
         except Exception as e:

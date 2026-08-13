@@ -161,6 +161,101 @@ class ConstituentSourceTest(unittest.TestCase):
         self.assertEqual(nr.etf_constituents("512690"), [])
 
 
+class AuthBackoffTest(unittest.TestCase):
+    """鉴权失败要长退避。
+
+    token 过期不会自己好，按「瞬时失败」的 60 秒退避反复重试毫无意义 ——
+    实测每次新闻汇集都对 4 个源各调一遍再报「token已过期」，每次还担着
+    45 秒超时。
+    """
+
+    def setUp(self):
+        import os
+        nr._auth_dead_until = 0.0
+        self._save = {k: os.environ.get(k) for k in
+                      ("NEWS_RELAY_URL", "NEWS_RELAY_KEY",
+                       "NEWS_RELAY_URL2", "NEWS_RELAY_KEY2")}
+        os.environ["NEWS_RELAY_URL"] = "http://relay.invalid/x"
+        os.environ["NEWS_RELAY_KEY"] = "k"
+        os.environ.pop("NEWS_RELAY_URL2", None)
+        os.environ.pop("NEWS_RELAY_KEY2", None)
+        self._post = nr._get_session().post
+
+    def tearDown(self):
+        import os
+        nr._get_session().post = self._post
+        nr._auth_dead_until = 0.0
+        for k, v in self._save.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def _serve_error(self, msg):
+        class Resp:
+            @staticmethod
+            def json():
+                return {"code": 40001, "msg": msg}
+        nr._get_session().post = lambda *a, **kw: Resp()
+
+    def test_auth_error_triggers_long_backoff(self):
+        self._serve_error("token已过期")
+        with self.assertRaises(Exception):
+            nr._call("news", {})
+        self.assertGreater(nr._auth_dead_until, 0, "鉴权失败该进入长退避")
+
+    def test_backoff_short_circuits_without_request(self):
+        """退避期内不该再发请求 —— 那正是要省掉的开销。"""
+        self._serve_error("token已过期")
+        try:
+            nr._call("news", {})
+        except Exception:
+            pass
+        calls = []
+        nr._get_session().post = lambda *a, **kw: calls.append(1)
+        with self.assertRaises(Exception):
+            nr._call("news", {})
+        self.assertEqual(calls, [], "退避期内不该发出网络请求")
+
+    def test_non_auth_error_does_not_backoff(self):
+        """普通失败（限流、超时）会自己好，不能一起长退避。"""
+        self._serve_error("系统繁忙，请稍后重试")
+        with self.assertRaises(Exception):
+            nr._call("news", {})
+        self.assertEqual(nr._auth_dead_until, 0.0)
+
+    def test_reset_clears_backoff(self):
+        self._serve_error("token已过期")
+        try:
+            nr._call("news", {})
+        except Exception:
+            pass
+        r = nr.reset_auth_backoff()
+        self.assertTrue(r["cleared"])
+        self.assertEqual(nr._auth_dead_until, 0.0)
+
+
+class NewsSourceTest(unittest.TestCase):
+    """免费快讯源。原来只用了新浪+同花顺（一次 40 条），而实测东财单次
+    就有 200 条，富途 50、财联社 20 —— 都不要权限。"""
+
+    def test_sources_cover_the_free_ones(self):
+        from backend.engine.news_ingest import _AK_SOURCES
+        names = {n for n, _ in _AK_SOURCES}
+        for must in ("stock_info_global_em", "stock_info_global_cls",
+                     "stock_info_global_futu"):
+            self.assertIn(must, names, f"{must} 是免费的，该用上")
+        self.assertGreaterEqual(len(_AK_SOURCES), 5)
+
+    def test_missing_function_is_skipped(self):
+        """不同 akshare 版本函数集不同，缺了要跳过而不是整批失败。"""
+        from backend.engine import news_ingest as ni
+        import akshare as ak
+        saved = ni._AK_SOURCES
+        ni._AK_SOURCES = [("绝不存在的函数名", "假源")]
+        try:
+            self.assertEqual(ni._from_akshare(), [])
+        finally:
+            ni._AK_SOURCES = saved
+
+
 class AnnouncementSourceTest(unittest.TestCase):
     """公告优先走东财。
 

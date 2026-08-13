@@ -95,14 +95,31 @@ def _raw_call(api: str, params: dict, min_rows: int = 0) -> list[dict]:
     return _call(api, params, _guarded=True, min_rows=min_rows)
 
 
+# 鉴权失败不会自己好 —— token 过期就是过期了，按「瞬时失败」的 60 秒退避
+# 反复重试毫无意义：实测每次新闻汇集都对 4 个源各调一遍再报「token已过期」，
+# 每次还担着 45 秒超时。所以鉴权类错误单独长退避。
+AUTH_BACKOFF = 6 * 3600
+_auth_dead_until = 0.0
+_AUTH_HINTS = ("token", "鉴权", "认证", "unauthorized", "forbidden", "过期")
+
+
+def _looks_like_auth_error(msg: str) -> bool:
+    m = str(msg).lower()
+    return any(h in m for h in _AUTH_HINTS)
+
+
 def _call(api: str, params: dict, _guarded: bool = False,
           min_rows: int = 0) -> list[dict]:
+    global _auth_dead_until
     if not _guarded and api not in _ALLOWED:
         raise ValueError(f"news_relay 只允许新闻/成分股类接口，拒绝 {api}")
     eps = _endpoints()
     if not eps:
         return []
-    last_err, best = None, []
+    if time.time() < _auth_dead_until:
+        raise RuntimeError(
+            f"{api}: 中转鉴权失败退避中，还剩 {int(_auth_dead_until - time.time())}s")
+    last_err, best, auth_fail = None, [], 0
     for url, key in eps:
         try:
             r = _get_session().post(
@@ -111,7 +128,9 @@ def _call(api: str, params: dict, _guarded: bool = False,
                 timeout=TIMEOUT)
             d = r.json()
             if d.get("code") != 0:
-                last_err = RuntimeError(f"{api}: {str(d.get('msg'))[:100]}")
+                msg = str(d.get("msg"))
+                last_err = RuntimeError(f"{api}: {msg[:100]}")
+                auth_fail += 1 if _looks_like_auth_error(msg) else 0
                 continue
             data = d.get("data") or {}
             cols, items = data.get("fields") or [], data.get("items") or []
@@ -134,9 +153,24 @@ def _call(api: str, params: dict, _guarded: bool = False,
         # 任何非空结果都已直接返回）。所以这里必然是「设了下限但没达到」。
         raise RuntimeError(f"{api}: 所有端点都只返回 {len(best)} 行，"
                            f"少于要求的 {min_rows} 行，判定为截断结果")
+    if auth_fail >= len(eps):
+        # 所有端点都是鉴权失败 —— 换个接口也不会好，整体退避
+        _auth_dead_until = time.time() + AUTH_BACKOFF
+        logger.warning("中转全部鉴权失败（%s），%d 小时内不再尝试；"
+                       "换了 token 请重启后端或调 /api/news/relay-reset",
+                       str(last_err)[:60], AUTH_BACKOFF // 3600)
     if last_err:
         raise last_err
     return []
+
+
+def reset_auth_backoff() -> dict:
+    """换了 token 之后手动解除退避。"""
+    global _auth_dead_until
+    was = max(0, int(_auth_dead_until - time.time()))
+    _auth_dead_until = 0.0
+    _cache.clear()
+    return {"cleared": True, "was_backing_off_seconds": was}
 
 
 FAIL_TTL = 60             # 失败只短暂记住，别把「这次没拿到」当成「今天没新闻」
