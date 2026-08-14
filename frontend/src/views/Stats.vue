@@ -113,6 +113,28 @@
       </div>
     </div>
 
+    <!-- 持仓相关性 -->
+    <div class="card chart-card" v-if="corr.available">
+      <div class="card-header">
+        持仓相关性（近 {{ corr.days }} 个交易日）
+        <span v-if="corr.warning" class="corr-warn">⚠ 平均两两相关 {{ corr.avg_pairwise_corr }}，实际分散不足</span>
+        <span v-else style="margin-left:auto;font-size:11px;color:var(--text-dim)">平均两两相关 {{ corr.avg_pairwise_corr }}</span>
+      </div>
+      <div class="chart-wrap" style="height:auto">
+        <table class="corr-table">
+          <tr><th></th><th v-for="c in corr.codes" :key="c" class="num">{{ c }}</th></tr>
+          <tr v-for="c1 in corr.codes" :key="c1">
+            <td class="num">{{ c1 }}</td>
+            <td v-for="c2 in corr.codes" :key="c2" class="num"
+                :style="{color: c1===c2 ? 'var(--text-dim)' : corrColor(corr.matrix[c1][c2])}">
+              {{ c1===c2 ? '—' : (corr.matrix[c1]?.[c2] ?? '').toFixed(2) }}
+            </td>
+          </tr>
+        </table>
+        <div class="review-note">口径：日收益的皮尔逊相关（近 60 个交易日交集）。ETF 组合里同涨同跌的持仓多时，分散只是形式上的 —— 平均相关超过 0.85 提示留意。</div>
+      </div>
+    </div>
+
     <!-- 每日盈亏表格 -->
     <div class="card">
       <div class="card-header">
@@ -164,6 +186,7 @@ const days    = ref(90)
 const daily   = ref([])
 const summary = ref({})
 const review  = ref({})
+const corr    = ref({})
 const refreshing = ref(false)
 
 const dailyReversed = computed(() => [...daily.value].reverse())
@@ -184,9 +207,15 @@ async function load() {
     refreshing.value = false
   }
   api.getSignalsReview().then(r => { review.value = r.data || {} }).catch(() => {})
+  api.getCorrelation().then(r => { corr.value = r.data || {} }).catch(() => {})
 }
 
 const pctFmt2 = v => v == null ? '-' : `${(+v).toFixed(1)}%`
+const corrColor = v => {
+  if (v == null) return 'var(--text-dim)'
+  const a = Math.abs(v)
+  return a >= 0.85 ? 'var(--amber)' : a >= 0.6 ? 'var(--red)' : 'var(--text)'
+}
 
 const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'
 const pnlFmt = v => {
@@ -319,6 +348,11 @@ const cumPnlOption = computed(() => {
 .review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
 .review-item small { font-size:11px;font-family:var(--font-num);color:var(--text-dim); }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
+
+.corr-warn { margin-left:auto;font-size:11px;color:var(--amber); }
+.corr-table { width:100%;border-collapse:collapse;font-family:var(--font-num);font-size:12px;margin:8px 0; }
+.corr-table th, .corr-table td { padding:6px 8px;border:1px solid var(--border);text-align:center; }
+.corr-table th { color:var(--text-dim);font-weight:500;font-size:11px; }
 
 .range-select {
   height:32px;padding:0 10px;border:1px solid var(--border);border-radius:6px;

@@ -43,6 +43,9 @@ KINDS = {
     # 停牌：停牌股照样能算出八个因子、照样给买入建议，到下单那一步才发现
     # 挂不进去。卖出同样挂不进去 —— 止损信号更要早知道。
     "suspend": ("suspend_type",),
+    # ETF 份额：申赎直接改变份额，是 ETF 自己的真实资金流入（比个股口径
+    # 的主力资金流更贴 ETF 本体）。上交所+深交所各一次调用拿回全市场。
+    "etf_share": ("share",),
     # 估值：选股时的硬过滤。技术因子看不见「这只 PE 三百倍」。
     "basic": ("pe", "pe_ttm", "pb", "ps_ttm", "dv_ttm",
               "total_mv", "circ_mv", "turnover_rate", "volume_ratio"),
@@ -55,7 +58,8 @@ TEXT_FIELDS = {"suspend_type"}
 # 全市场批量取的行数下限，低于它判定为截断结果。
 # suspend 是 0 —— 没有任何股票停牌的交易日是完全正常的，拿 1000 去卡
 # 会把每一个正常日都当成上游故障。
-MIN_ROWS = {"fund_flow": 1000, "chip": 1000, "basic": 1000, "suspend": 0}
+MIN_ROWS = {"fund_flow": 1000, "chip": 1000, "basic": 1000, "suspend": 0,
+            "etf_share": 0}
 
 # 算得出结果最少需要哪些字段。回填据此判断某天是不是真的收全了 ——
 # 只看「这天有没有行」是不够的：KINDS 改过之后老行会缺字段，
@@ -65,6 +69,7 @@ REQUIRED = {
     "chip": ("winner_rate", "cost_50pct"),
     "suspend": ("suspend_type",),
     "basic": ("pe_ttm", "pb"),
+    "etf_share": ("share",),
 }
 
 

@@ -261,3 +261,45 @@ def fund_flow_signal(code: str, as_of_date: str | None = None) -> dict | None:
         "reason": reason,
         "value": value,
     }
+
+
+def share_change_vote(chg_pct: float) -> float:
+    """份额变化率 → 投票值（纯函数，可单测）。±5% 为满票。"""
+    return max(-1.0, min(1.0, chg_pct / 5.0))
+
+
+def etf_share_signal(code: str, as_of_date: str | None = None) -> dict | None:
+    """「ETF份额变化」因子：近 20 个交易日份额变化率 → 投票。
+
+    份额变化是 ETF 自己的真实资金流入（申赎直接改变份额），比个股口径
+    的主力资金流更贴 ETF 本体。数据由 metrics_ingest.ingest_etf_share
+    盘后收集；不足 5 个交易日的数据不投票。
+    """
+    try:
+        from backend.db import get_db
+        from backend.engine import metrics_store
+        db = get_db()
+        if db is None:
+            return None
+        code = str(code).split(".")[0].zfill(6)
+        rows = list(db[metrics_store.COLL].find(
+            {"kind": "etf_share", "code": code},
+            {"date": 1, "share": 1, "_id": 0}
+        ).sort("date", -1).limit(25))
+        if len(rows) < 5:
+            return None
+        latest = float(rows[0].get("share") or 0)
+        base = float(rows[-1].get("share") or 0)
+        if latest <= 0 or base <= 0:
+            return None
+        chg = (latest / base - 1) * 100
+        vote = share_change_vote(chg)
+        return {
+            "name": "ETF份额变化",
+            "vote": round(vote, 2),
+            "reason": f"近{len(rows) - 1}日份额 {'+' if chg >= 0 else ''}{chg:.1f}%"
+                      f"（申赎口径的真实资金流向）",
+        }
+    except Exception as e:
+        logger.debug("ETF份额信号失败 %s: %s", code, e)
+        return None

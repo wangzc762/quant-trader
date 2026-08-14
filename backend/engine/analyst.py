@@ -108,8 +108,19 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 logger.info("%s 深度分析结论反转：%s", stock_code, note)
             # 深度分析不吃我们的因子，结论和因子对着干时先标注、再降级
             from backend.engine.qbot_strategies import evaluate_symbol
-            score = (evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
-                                     instrument_type or "stock") or {}).get("score")
+            tech_eval = evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
+                                        instrument_type or "stock") or {}
+            score = tech_eval.get("score")
+            tech_signals = tech_eval.get("signals") or []
+            # 结论与本地数据对账：reasoning 里的技术断言和因子投票冲突就标注
+            try:
+                from backend.engine import claim_check
+                conflicts = claim_check.check_claims(reasoning, tech_signals)
+                if conflicts:
+                    reasoning += claim_check.note_for_reasoning(conflicts)
+                    logger.warning("%s 结论与本地数据冲突：%s", stock_code, conflicts[:3])
+            except Exception as e:
+                logger.debug("%s 结论对账失败: %s", stock_code, e)
             dv = signal_history.divergence_note(str(raw_action), score)
             if dv:
                 reasoning += dv
@@ -167,6 +178,42 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         )
 
 
+def _review_calibration() -> str:
+    """把信号复盘的历史战绩写进 prompt，让模型校准自己的置信度。
+
+    实测高置信信号命中率也只有 34% —— 模型普遍虚高。把复盘数字摆到
+    它面前，要求 confidence 如实反映历史水平。复盘不可用时返回空串。
+    """
+    try:
+        from backend.engine.signal_review import latest
+        r = latest()
+        if not r.get("available"):
+            return ""
+        o = r.get("overall", {})
+        lines = ["\n【本系统的历史战绩（信号复盘，仅用于校准 confidence，不是命令）】"]
+        b, s = o.get("buy", {}), o.get("sell", {})
+        if b.get("n"):
+            lines.append(
+                f"- 你过去给买入信号 {b['n']} 条，5日后命中率 "
+                f"{round((b.get('hit_rate') or 0) * 100)}%"
+                f"（平均收益 {b.get('avg_ret_pct')}%）")
+        if s.get("n"):
+            lines.append(
+                f"- 你过去给卖出信号 {s['n']} 条，5日后命中率 "
+                f"{round((s.get('hit_rate') or 0) * 100)}%"
+                f"（平均收益 {s.get('avg_ret_pct')}%）—— 不足一半说明多数卖出"
+                f"事后看是错的，给卖出建议时请更严格，confidence 不要虚高")
+        conf = r.get("by_confidence") or {}
+        parts = [f"{k} → {round((v.get('hit_rate') or 0) * 100)}%"
+                 for k, v in conf.items() if v.get("n")]
+        if parts:
+            lines.append("- 你给的置信度与历史命中率的对应关系：" + "；".join(parts))
+        lines.append("命中率低不禁止给信号，但 confidence 必须如实反映这个历史水平。")
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
 def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     """本系统自己的证据：八因子投票 + 历史结论。附在深度报告末尾。
 
@@ -201,7 +248,7 @@ def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
                 + "\n" + signal_history.PROMPT_RULE.lstrip("4. "))
     except Exception as e:
         logger.debug("附加历史结论失败 %s: %s", stock_code, e)
-    return "".join(parts)
+    return "".join(parts) + _review_calibration()
 
 
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
@@ -289,7 +336,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         "明确，不要再以「某某因子偏弱」「信号有分歧」为由否决它。只有**数据缺失**"
         "（多个因子取不到值）时才降低置信度并倾向持有。\n"
         "3. 这是快速巡检，不做深度基本面推演；理由要简短，但结论该给就给。\n"
-        + PROMPT_RULE +
+        + PROMPT_RULE
+        + _review_calibration() +
         "\n严格返回一个JSON对象，不要输出解释或代码块：\n"
         '{"action":"买入|卖出|持有","target_price":数字或null,'
         '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
@@ -316,6 +364,38 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     # 反转只标注不拦截 —— 真反转必须允许（大盘转向、止损击穿都该立刻改口），
     # 但要让人看见「这是 16 小时内的第 2 次改口」。
     confidence = _clamp01(decision.get("confidence"), 0.5)
+
+    # 双模型投票：quick_model2 配了就独立再判一次，一致加置信、分歧降置信
+    if llm_cfg.get("quick_model2") and llm_cfg["quick_model2"] != llm_cfg["quick_model"]:
+        try:
+            from langchain_openai import ChatOpenAI
+            llm2 = ChatOpenAI(model=llm_cfg["quick_model2"],
+                              base_url=llm_cfg["base_url"],
+                              api_key=llm_cfg["api_key"],
+                              temperature=0.2, max_tokens=800)
+            decision2 = _parse_json_obj((llm2.invoke(prompt).content or "").strip())
+            a2 = action_map.get(str(decision2.get("action", "")), None)
+            if a2 is not None:
+                if a2 == action:
+                    confidence = min(confidence + 0.05, 1.0)
+                    reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
+                else:
+                    confidence = max(confidence - 0.10, 0.05)
+                    reasoning += (f"（第二模型 {llm_cfg['quick_model2']} "
+                                  f"判「{a2.value}」，分歧 -0.10）")
+        except Exception as e:
+            logger.warning("[快速分析] %s 第二模型失败（不影响结果）: %s",
+                           code, str(e)[:120])
+
+    # 结论与本地数据对账：reasoning 里的技术断言和因子投票冲突就标注
+    try:
+        from backend.engine import claim_check
+        conflicts = claim_check.check_claims(reasoning, tech.get("signals") or [])
+        if conflicts:
+            reasoning += claim_check.note_for_reasoning(conflicts)
+            logger.warning("[快速分析] %s 结论与本地数据冲突：%s", code, conflicts[:3])
+    except Exception as e:
+        logger.debug("[快速分析] %s 对账失败: %s", code, e)
     try:
         from backend.engine import signal_history
         note = signal_history.reversal_note(code, raw_action)

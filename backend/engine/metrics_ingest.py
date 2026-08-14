@@ -219,6 +219,111 @@ def ingest_day(date: str | None = None) -> dict:
     return out
 
 
+def _fetch_sse_scale(ds: str):
+    """上交所 ETF 份额：STAT_DATE 未发布时向前翻最多 5 天。
+
+    akshare 的原函数对「当天数据未发布」直接抛 KeyError —— 这里自己
+    实现并向前回溯，拿到最近一个已发布的统计日期。
+    """
+    import requests
+    import pandas as pd
+    day = datetime.strptime(ds, "%Y%m%d")
+    for i in range(5):
+        d = day - timedelta(days=i)
+        try:
+            r = requests.get(
+                "https://query.sse.com.cn/commonQuery.do",
+                params={"isPagination": "true", "pageHelp.pageSize": "10000",
+                        "pageHelp.pageNo": "1", "pageHelp.beginPage": "1",
+                        "pageHelp.cacheSize": "1", "pageHelp.endPage": "1",
+                        "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
+                        "STAT_DATE": d.strftime("%Y-%m-%d")},
+                headers={"Referer": "https://www.sse.com.cn/",
+                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                timeout=30)
+            result = (r.json() or {}).get("result") or []
+            if not result:
+                continue
+            df = pd.DataFrame(result)
+            if "SEC_CODE" not in df.columns or "TOT_VOL" not in df.columns:
+                continue
+            out = df.rename(columns={"SEC_CODE": "基金代码",
+                                     "TOT_VOL": "基金份额",
+                                     "STAT_DATE": "统计日期"})
+            out["_src_date"] = d.strftime("%Y%m%d")
+            return out
+        except Exception as e:
+            logger.debug("SSE 份额 %s 失败: %s", d.date(), str(e)[:60])
+    return None
+
+
+def _fetch_szse_scale():
+    """深交所 ETF 份额：akshare 在 pandas 2.x 下 read_excel(bytes) 会炸，
+    用 BytesIO 包一层。"""
+    import io
+    import requests
+    import pandas as pd
+    try:
+        r = requests.get(
+            "https://fund.szse.cn/api/report/ShowReport",
+            params={"SHOWTYPE": "xlsx", "CATALOGID": "1000_lf",
+                    "TABKEY": "tab1", "random": "0.0761"},
+            headers={"Referer": "https://fund.szse.cn/marketdata/fundslist/index.html",
+                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            timeout=30)
+        df = pd.read_excel(io.BytesIO(r.content), engine="openpyxl",
+                           dtype={"基金代码": str})
+        if "基金代码" not in df.columns:
+            return None
+        return df.rename(columns={"当前规模(份)": "基金份额"})
+    except Exception as e:
+        logger.info("SZSE 份额拉取失败: %s", str(e)[:100])
+        return None
+
+
+def ingest_etf_share(date: str | None = None) -> dict:
+    """ETF 份额：上交所 + 深交所各一次调用拿回全市场，只留关注标的。
+
+    份额变化是 ETF 自己的真实资金流入（申赎直接改变份额），比个股口径
+    的主力资金流更贴 ETF 本体。落 daily_metrics(kind=etf_share)，
+    因子按近 20 日份额变化率投票（见 fund_flow.etf_share_signal）。
+    """
+    ds = (date or datetime.now().strftime("%Y-%m-%d")).replace("-", "")
+    rows: list[dict] = []
+    for fetcher, label in ((_fetch_sse_scale, "sse"),
+                           (_fetch_szse_scale, "szse")):
+        try:
+            df = fetcher(ds) if label == "sse" else fetcher()
+        except Exception as e:
+            logger.info("ETF份额 %s 拉取失败: %s", label, str(e)[:80])
+            continue
+        if df is None or df.empty:
+            continue
+        for _, r in df.iterrows():
+            code = str(r.get("基金代码") or "").split(".")[0].zfill(6)
+            if not code.isdigit():
+                continue
+            try:
+                share = float(str(r.get("基金份额") or "").replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+            if share <= 0:
+                continue
+            d = str(r.get("_src_date") or ds)
+            raw = str(r.get("统计日期") or "").replace("-", "")[:8]
+            if len(raw) == 8:
+                d = raw
+            rows.append({"ts_code": code, "trade_date": d, "share": share})
+    if not rows:
+        return {"取到": 0, "入库": 0}
+    from backend.engine import metrics_store
+    keep = relevant_codes()
+    if keep:
+        rows = [r for r in rows if r["ts_code"] in keep]
+    n = metrics_store.save("etf_share", rows, src="sse_szse")
+    return {"取到": len(rows), "入库": n}
+
+
 def backfill(days: int = 180, kinds: list[str] | None = None,
              force: bool = False) -> dict:
     """回填历史。

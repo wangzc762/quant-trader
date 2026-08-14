@@ -188,10 +188,42 @@ def get_regime(force: bool = False) -> dict:
         reason = (f"沪深300 收盘 {close:.0f}，MA20 {ma_s:.0f} / MA60 {ma_l:.0f} 方向不明，"
                   f"仓位打 {int(NEUTRAL_POSITION_SCALE*100)}%")
 
+    # ── 市场宽度（涨跌家数占比）作为第二输入 ─────────────────────
+    # 指数还在均线上方但大部分标的在跌时，说明是指数成分在扛、市场广度
+    # 恶化 —— 提前降档。只降级不升级：宽度数据坏掉时宁可少买不能乱买。
+    breadth = _breadth()
+    if breadth is not None:
+        if breadth < 0.20 and regime != "防御":
+            regime, allow, scale = "防御", False, 0.0
+            reason += f"；市场宽度极差（上涨标的仅 {breadth*100:.0f}%）—— 暂停新开仓"
+        elif breadth < 0.35 and regime == "进攻":
+            regime, scale = "中性", NEUTRAL_POSITION_SCALE
+            reason += f"；市场宽度偏弱（上涨标的 {breadth*100:.0f}%）—— 仓位打 {int(NEUTRAL_POSITION_SCALE*100)}%"
+
     r = {"regime": regime, "allow_buy": allow, "position_scale": scale,
          "reason": reason, "source": source, "date": bars[-1]["date"],
          "close": round(close, 2), "ma20": round(ma_s, 2), "ma60": round(ma_l, 2),
-         "drawdown_pct": round(drawdown * 100, 2)}
+         "drawdown_pct": round(drawdown * 100, 2),
+         "breadth": round(breadth, 3) if breadth is not None else None}
     with _lock:
         _cache = (r, time.time())
     return r
+
+
+def _breadth() -> float | None:
+    """市场宽度：最近一次选股记录的上涨标的占比（2 天内有效，超期忽略）。"""
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return None
+        doc = db["market_meta"].find_one({"_id": "breadth"})
+        if not doc or not doc.get("breadth"):
+            return None
+        age_days = (time.time() - float(doc.get("at") or 0)) / 86400
+        if age_days > 2:
+            return None
+        b = float(doc["breadth"])
+        return b if 0 < b <= 1 else None
+    except Exception:
+        return None

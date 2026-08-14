@@ -21,6 +21,7 @@ llm:
   provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | opencode | ollama
   deep_model: deepseek-reasoner
   quick_model: deepseek-chat
+  quick_model2: qwen3.8-max   # 可选：快速巡检的第二投票模型（不同家族，结论一致加置信、分歧降置信）；留空关闭
   base_url:                   # 留空则使用 provider 默认 URL；kimi/minimax 等需填写
   max_debate_rounds: 1
   max_risk_discuss_rounds: 1

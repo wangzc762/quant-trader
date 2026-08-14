@@ -5,6 +5,7 @@
 import logging
 import json
 import re
+import time
 from datetime import datetime, date
 from typing import Optional
 
@@ -77,6 +78,22 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     for col in ["price", "pct_chg", "amount", "vol_ratio", "pe", "pb", "total_mv"]:
         if col in df.columns:
             df[col] = df[col].apply(_to_float)
+
+    # ── 市场宽度记录 ─────────────────────────────────────────────
+    # ETF 全市场是市场情绪的代理：上涨标的占比。大盘择时（market_regime）
+    # 读取它做第二输入 —— 指数还在均线上方但六成标的在跌时提前转防御。
+    try:
+        if "pct_chg" in df.columns:
+            up = float((df["pct_chg"] > 0).mean())
+            from backend.db import get_db
+            db = get_db()
+            if db is not None:
+                db["market_meta"].update_one(
+                    {"_id": "breadth"},
+                    {"$set": {"breadth": up, "at": time.time()}}, upsert=True)
+            logger.info("市场宽度（上涨标的占比）：%.1f%%", up * 100)
+    except Exception as e:
+        logger.debug("市场宽度记录失败: %s", e)
 
     # ── 标的类型过滤 ───────────────────────────────────────────────
     df["_itype"] = df["code"].apply(_code_to_type)
@@ -1094,6 +1111,32 @@ def _apply_factor_scores(df):
     return df
 
 
+def _rel_strength_scores(codes: list[str]) -> dict[str, float]:
+    """横截面相对强度：20 日收益在候选池里的分位（0~1）。
+
+    ETF 市场是轮动市场，「比别人强」本身就是信号。现有八因子全是单标的
+    时序因子，看不见横截面排名。数据从 K线库读，零额外网络请求。
+    """
+    from bisect import bisect_right
+    from backend.engine import bar_store
+
+    rets: dict[str, float] = {}
+    for c in codes:
+        try:
+            df = bar_store.load_bars(c)
+            if df is None or len(df) < 21:
+                continue
+            closes = df["close"].astype(float)
+            rets[c] = float(closes.iloc[-1] / closes.iloc[-21] - 1)
+        except Exception:
+            continue
+    if len(rets) < 5:
+        return {}
+    ranked = sorted(rets.values())
+    n = len(ranked)
+    return {c: round(bisect_right(ranked, r) / n, 3) for c, r in rets.items()}
+
+
 def _apply_qbot_strategy_scores(df, max_rows: int):
     """Enrich top candidates with Qbot-inspired technical strategy votes."""
     if df.empty or max_rows <= 0:
@@ -1114,6 +1157,7 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         df["qbot_model_extensions"] = None
 
     top_index = list(df.head(max_rows).index)
+    computed: list = []
     for idx in top_index:
         if isinstance(df.at[idx, "qbot_strategy_signals"], list):
             continue
@@ -1126,8 +1170,24 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
             df.at[idx, "qbot_strategy_summary"] = result.get("summary")
             df.at[idx, "qbot_strategy_signals"] = result.get("signals")
             df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
+            computed.append(idx)
         except Exception as e:
             logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
+
+    # 横截面相对强度并进策略分：策略分 = 八因子 60% + 相对强度 40%
+    # 只在首次计算时做一次（第二轮只重混总分，不再二次稀释）
+    if computed and len(computed) >= 3:
+        rel = _rel_strength_scores([str(df.loc[i].get("code"))
+                                    for i in computed])
+        for i in computed:
+            code = str(df.loc[i].get("code"))
+            rs = float(rel.get(code, 0.5))
+            df.at[i, "_rel_strength"] = rs
+            df.at[i, "qbot_strategy_score"] = min(1.0, max(0.0,
+                float(df.at[i, "qbot_strategy_score"]) * 0.6 + rs * 0.4))
+            fs = dict(df.at[i, "factor_scores"] or {})
+            fs["rel_strength"] = round(rs, 3)
+            df.at[i, "factor_scores"] = fs
 
     # 始终用原始因子分混合，保证策略权重严格为 28%
     df.loc[top_index, "score"] = (
@@ -1357,6 +1417,7 @@ def _factor_reason(row) -> str:
         "liquidity": "流动性",
         "momentum": "动量",
         "value": "估值/规模",
+        "rel_strength": "相对强度",
         "quality": "质量/稳定",
     }
     strong = [label for key, label in labels.items() if float(scores.get(key) or 0) >= 0.72]

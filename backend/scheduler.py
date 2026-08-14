@@ -53,6 +53,12 @@ def start():
         CronTrigger(day_of_week="mon-fri", hour=15, minute=5),
         id="price_sync_close", replace_existing=True,
     )
+    # 筹码因子月检：每月 1 号盘后跑一次 IC，达标自动纳入评分投票
+    _scheduler.add_job(
+        run_chip_monthly_check,
+        CronTrigger(day="1", hour=16, minute=30),
+        id="chip_monthly_check", replace_existing=True,
+    )
     _scheduler.start()
     logger.info("调度器启动：盘前=%s（%s） 盘后=%s 价格同步=每5分钟",
                 pre, "快速分析" if fast_pre else "深度分析", post)
@@ -378,6 +384,22 @@ def run_post_market():
         logger.info("筹码汇集：%s", chip_ingest.refresh())
     except Exception as e:
         logger.warning(f"筹码汇集失败（不影响结算）: {e}")
+    # ETF 份额：申赎口径的真实资金流向，上交所+深交所各一次调用
+    try:
+        from backend.engine import metrics_ingest
+        logger.info("ETF份额汇集：%s", metrics_ingest.ingest_etf_share())
+    except Exception as e:
+        logger.warning(f"ETF份额汇集失败（不影响结算）: {e}")
+    # 持仓相关性：几只 ETF 是否真的分散（纯本地计算）
+    try:
+        from backend.engine import portfolio_corr
+        r = portfolio_corr.update_real()
+        if r.get("available"):
+            logger.info("持仓相关性：平均两两相关 %.3f（%s）",
+                        r.get("avg_pairwise_corr"),
+                        "分散不足，建议留意" if r.get("warning") else "正常")
+    except Exception as e:
+        logger.warning(f"持仓相关性失败（不影响结算）: {e}")
     logger.info("盘后结算完成")
 
 
@@ -404,6 +426,18 @@ def run_price_sync():
 
 # {date_str: {stock_code, ...}} 当日已提醒的标的，防止每 5 分钟重复轰炸
 _stop_alerted: dict[str, set] = {}
+
+
+def run_chip_monthly_check():
+    """筹码因子月检：IC 达标自动纳入评分投票，不达标保持沉默。"""
+    if not is_trading_day():
+        logger.info("今日非交易日，跳过筹码月检")
+        return
+    try:
+        from backend.engine.chip_signal import monthly_check
+        monthly_check()
+    except Exception as e:
+        logger.warning(f"筹码月检失败: {e}")
 
 
 def _check_intraday_stops():

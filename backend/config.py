@@ -133,6 +133,8 @@ def get_llm_config() -> dict:
         "provider": provider,
         "deep_model": cfg["deep_model"],
         "quick_model": cfg["quick_model"],
+        # 可选第二快速模型：双模型投票用（结论一致加置信、分歧降置信）
+        "quick_model2": str(cfg.get("quick_model2") or ""),
         "base_url": base_url,
         "api_key": api_key,
         "max_debate_rounds": cfg.get("max_debate_rounds", 1),

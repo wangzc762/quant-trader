@@ -578,6 +578,7 @@ class LLMUpdate(BaseModel):
     provider: str
     deep_model: str
     quick_model: str
+    quick_model2: Optional[str] = None
     base_url: Optional[str] = None
 
 
@@ -691,6 +692,13 @@ async def mysql_daily_pnl(days: int = 90):
     """实盘每日总市值历史，用于净值曲线。"""
     from backend.mysql_db import get_daily_pnl
     return get_daily_pnl(days=days)
+
+
+@router.get("/mysql/correlation")
+async def mysql_correlation():
+    """持仓相关性：几只 ETF 是否真的分散（盘后任务每天重算）。"""
+    from backend.engine.portfolio_corr import latest
+    return latest()
 
 
 @router.get("/mysql/stats")

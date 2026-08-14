@@ -65,6 +65,19 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
         signals.append(fund_flow_signal(code, as_of_date))
     except Exception:
         pass
+    # ETF 份额变化（申赎口径的真实资金流向，仅 ETF 参与）
+    try:
+        if str(instrument_type or "").startswith("etf"):
+            from backend.engine.fund_flow import etf_share_signal
+            signals.append(etf_share_signal(code, as_of_date))
+    except Exception:
+        pass
+    # 筹码分布（月检 IC 达标才投票，否则沉默）
+    try:
+        from backend.engine.chip_signal import chip_signal
+        signals.append(chip_signal(code, as_of_date))
+    except Exception:
+        pass
     signals = [s for s in signals if s]
 
     # 优先用「策略工坊→应用到选股」的自定义因子权重，未配置则用内置权重
