@@ -10,6 +10,12 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# 跨境品种名称关键词（配合 513 代码前缀一起过滤 QDII/港股/海外指数类）
+_QDII_NAME_PAT = (
+    "纳指|纳斯达克|标普|道琼斯|美国|德国|法国|日经|日本|印度|越南|沙特|"
+    "原油|恒生|香港|港股|中概|全球|海外|欧洲|亚太|东南亚|纽约|亚太低碳"
+)
+
 
 def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False,
                   holdings: list[dict] | None = None):
@@ -77,6 +83,19 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     logger.info("选股：行情类型分布 %s", df["_itype"].value_counts().to_dict())
     df = df[df["_itype"].isin(enabled_types)].copy()
     logger.info("选股：类型过滤后剩余 %s 条", len(df))
+
+    # ── 跨境/QDII 过滤 ───────────────────────────────────────────
+    # 纳指/恒生/日经这类跟踪海外市场的品种：A股大盘择时（沪深300 档位）、
+    # 停牌检查、交易日历对它们全是错位的，且行情源日线口径不同。
+    # 513 开头是上交所跨境 ETF 专用段；深圳的跨境品种靠名称关键词识别。
+    if cfg.get("exclude_qdii", True) and "name" in df.columns:
+        qdii_mask = ~(df["code"].str.startswith("513")
+                      | df["name"].str.contains(_QDII_NAME_PAT, na=False,
+                                                regex=True))
+        n_qdii = int((~qdii_mask).sum())
+        if n_qdii:
+            logger.info("选股：排除 %d 只跨境/QDII 标的", n_qdii)
+        df = df[qdii_mask].copy()
 
     # ── 量化规则过滤 ──────────────────────────────────────────────
     mask = df["price"].notna() & (df["price"] > 0)
@@ -1143,11 +1162,14 @@ def _apply_news_sentiment_scores(df, max_rows: int):
         except Exception as e:
             logger.info("新闻情绪评分失败 %s: %s", df.loc[idx].get("code"), e)
 
-    # 三因子混合：因子 62% + 策略 23% + 新闻 15%
+    # 三因子混合：因子 55% + 策略 40% + 新闻 5%
+    # 新闻分方差极小（实测各标的都在 0.50~0.54 之间），15% 的权重对排序
+    # 几乎不起作用；qbot 策略分与本系统分析口径一致，占比从 23% 提到 40%，
+    # 让选股排名和分析评分对齐，减少「选股说买、AI 判卖」的割裂。
     df.loc[top_index, "score"] = (
-        df.loc[top_index, "_factor_score"].astype(float) * 0.62
-        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.23
-        + df.loc[top_index, "news_sentiment_score"].astype(float) * 0.15
+        df.loc[top_index, "_factor_score"].astype(float) * 0.55
+        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.40
+        + df.loc[top_index, "news_sentiment_score"].astype(float) * 0.05
     ).clip(lower=0, upper=1)
     return df
 

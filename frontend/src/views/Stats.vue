@@ -76,6 +76,43 @@
       </div>
     </div>
 
+    <!-- 信号复盘 -->
+    <div class="card chart-card">
+      <div class="card-header">
+        信号复盘（AI 信号 5 日后表现）
+        <span style="margin-left:auto;font-size:11px;color:var(--text-dim)">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
+      </div>
+      <div class="chart-wrap" v-if="review.available">
+        <div class="review-grid">
+          <div class="review-item">
+            <label>买入信号</label>
+            <strong>{{ review.overall.buy.n }} 条 · 命中 {{ pctFmt2(review.overall.buy.hit_rate) }}</strong>
+            <small>平均5日收益 {{ pctFmt2(review.overall.buy.avg_ret_pct) }}</small>
+          </div>
+          <div class="review-item">
+            <label>卖出信号</label>
+            <strong>{{ review.overall.sell.n }} 条 · 命中 {{ pctFmt2(review.overall.sell.hit_rate) }}</strong>
+            <small>平均5日收益 {{ pctFmt2(review.overall.sell.avg_ret_pct) }}</small>
+          </div>
+          <div class="review-item">
+            <label>持有信号</label>
+            <strong>{{ review.overall.hold.n }} 条</strong>
+            <small>平均5日收益 {{ pctFmt2(review.overall.hold.avg_ret_pct) }}</small>
+          </div>
+          <div class="review-item">
+            <label>全部信号</label>
+            <strong>命中 {{ pctFmt2(review.overall.hit_rate) }}</strong>
+            <small>平均5日收益 {{ pctFmt2(review.overall.avg_ret_pct) }}</small>
+          </div>
+        </div>
+        <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌。仅统计 AI 分析信号，止盈/止损等机械信号不参与。由盘后任务每日自动重算。</div>
+      </div>
+      <div v-else class="empty-state" style="padding:48px">
+        <div class="empty-icon">◷</div>
+        暂无复盘数据，盘后任务会自动计算
+      </div>
+    </div>
+
     <!-- 每日盈亏表格 -->
     <div class="card">
       <div class="card-header">
@@ -126,6 +163,7 @@ const store = usePortfolioStore()
 const days    = ref(90)
 const daily   = ref([])
 const summary = ref({})
+const review  = ref({})
 const refreshing = ref(false)
 
 const dailyReversed = computed(() => [...daily.value].reverse())
@@ -145,7 +183,10 @@ async function load() {
   } catch {} finally {
     refreshing.value = false
   }
+  api.getSignalsReview().then(r => { review.value = r.data || {} }).catch(() => {})
 }
+
+const pctFmt2 = v => v == null ? '-' : `${(+v).toFixed(1)}%`
 
 const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'
 const pnlFmt = v => {
@@ -270,6 +311,14 @@ const cumPnlOption = computed(() => {
 
 .chart-card { margin-bottom:16px; }
 .chart-wrap { height:280px;padding:8px 16px 16px; }
+.chart-wrap .review-grid { height:auto; }
+
+.review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
+.review-item { display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.03); }
+.review-item label { font-size:11px;color:var(--text-dim); }
+.review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
+.review-item small { font-size:11px;font-family:var(--font-num);color:var(--text-dim); }
+.review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 
 .range-select {
   height:32px;padding:0 10px;border:1px solid var(--border);border-radius:6px;

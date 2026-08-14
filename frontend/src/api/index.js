@@ -7,6 +7,7 @@ export const api = {
   getPortfolio:      ()              => http.get('/portfolio'),
   getNav:            (days = 90)     => http.get('/nav', { params: { days } }),
   getSignals:        (limit = 100, stock_code, mode) => http.get('/signals', { params: { limit, stock_code, mode } }),
+  getSignalsReview:  ()              => http.get('/signals/review'),
   getTodayActions:   (mode = 'sim')  => http.get('/today-actions', { params: { mode } }),
   getOrders:         (limit = 200, date)       => http.get('/orders',  { params: { limit, date } }),
   analyzeNow:        (mode = 'sim', fast = false) => http.post(`/analyze?mode=${mode}&fast=${fast}`),

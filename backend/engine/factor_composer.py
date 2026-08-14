@@ -39,15 +39,18 @@ FACTOR_CATALOG = [
 def compose_score(signals: list[dict], weights: dict[str, float]) -> float:
     """按自定义权重组合因子投票，输出 [0,1] 评分（0.5 中性）。
 
-    weights: {因子名: 权重}，权重 <= 0 或缺失的因子不参与。
+    weights: {因子名: 权重}。权重为 0 或缺失的因子不参与；
+    **负权重 = 反着用**：IC 检验显示该因子是反指（因子值越高后续越跌）时，
+    给负权重等于把投票取反 —— 反指也是预测力，扔了可惜。
+    归一化按 |权重| 之和，正负权重地位对等。
     """
     total_w = 0.0
     weighted = 0.0
     for s in signals:
         w = float(weights.get(s.get("name", ""), 0) or 0)
-        if w <= 0:
+        if w == 0:
             continue
-        total_w += w
+        total_w += abs(w)
         weighted += w * float(s.get("vote", 0))
     if total_w <= 0:
         return 0.5

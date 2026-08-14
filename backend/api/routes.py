@@ -645,7 +645,8 @@ async def update_screening_factor_weights(body: FactorWeightsUpdate):
     db = get_db()
     if db is None:
         raise HTTPException(503, "MongoDB 不可用，无法持久化")
-    weights = {k: float(v) for k, v in body.factor_weights.items() if float(v) > 0}
+    # 负权重合法（反指因子反着用），只过滤 0
+    weights = {k: float(v) for k, v in body.factor_weights.items() if float(v) != 0}
     db["user_config"].update_one(
         {"_id": "settings"},
         {"$set": {"screening.factor_weights": weights}},
@@ -1497,6 +1498,20 @@ async def signals_flip_stats(days: int = 30):
     """结论反转率。改动前基线 11.6%，用它判断「带历史进 prompt」有没有效果。"""
     from backend.engine.signal_history import flip_stats
     return flip_stats(days=days)
+
+
+@router.get("/signals/review")
+async def signals_review():
+    """信号复盘：每条 AI 信号 N 日后的实际表现（买入看涨、卖出看跌）。"""
+    from backend.engine.signal_review import latest
+    return latest()
+
+
+@router.post("/signals/review")
+async def signals_review_now(days: int = 5, limit: int = 600):
+    """立即重算信号复盘。"""
+    from backend.engine.signal_review import review
+    return review(days=days, limit=limit)
 
 
 @router.get("/signals/history/{code}")

@@ -15,6 +15,7 @@ screening:
   deploy_cash_pct: 0.70   # 建议买入资金占可用资金比例
   deep_analyze_limit: 5   # 每次盘前分析最多深度分析的选股候选数（按评分取前N，持仓不受限）
   analyze_parallel: 2     # 分析并行数（1=串行，建议2~3，受LLM API并发限制）
+  exclude_qdii: true      # 排除纳指/恒生/日经等跨境QDII（A股择时与交易日历对它们错位）
 
 llm:
   provider: deepseek          # deepseek | kimi | minimax | qwen | siliconflow | openrouter | openai | anthropic | opencode | ollama
@@ -25,7 +26,8 @@ llm:
   max_risk_discuss_rounds: 1
 
 schedule:
-  pre_market: "09:00"         # 盘前触发分析（工作日）
+  pre_market: "08:45"         # 盘前触发分析（工作日）。深度模式约 12~18 分钟，
+                              # 提前到开盘前 45 分钟留足余量（数据是昨收，不受影响）
   post_market: "16:10"        # 盘后结算
   timezone: "Asia/Shanghai"
 
@@ -45,6 +47,10 @@ analysis:
   # 对称硬约束 —— 评分 ≥ 0.6 且新闻无重大利空时，「持有」机械升为「买入」，
   # 与 enforce_floor 的「评分不足时买入降持有」组成完整边界，两条路径都生效。
   pre_market_fast: false
+  # 混合模式：盘前深度分析时，持仓走快速巡检、选股候选走深度分析。
+  # 持仓只是日常巡检（大多判持有，且有盘中止损止盈兜底），候选才是真正
+  # 的决策 —— 每天省 5 只持仓 × 7 次推理模型调用。想全深度就改回 false。
+  holdings_fast: true
 
 account:
   initial_cash: 1000000       # 初始资金（元）

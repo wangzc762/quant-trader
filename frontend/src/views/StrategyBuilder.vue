@@ -20,9 +20,9 @@
               <input type="checkbox" v-model="f.enabled" />
               <span class="factor-name">{{ f.name }}</span>
             </label>
-            <input class="factor-slider" type="range" min="0" max="2" step="0.1"
+            <input class="factor-slider" type="range" min="-1" max="2" step="0.1"
                    v-model.number="f.weight" :disabled="!f.enabled" />
-            <span class="factor-weight num" :class="{dim: !f.enabled}">{{ f.enabled ? f.weight.toFixed(1) : '—' }}</span>
+            <span class="factor-weight num" :class="{dim: !f.enabled, neg: f.enabled && f.weight < 0}">{{ f.enabled ? f.weight.toFixed(1) : '—' }}</span>
           </div>
           <div class="factor-summary">
             启用 <b class="amber num">{{ enabledCount }}</b> / {{ factors.length }} 个因子
@@ -110,7 +110,7 @@
               <div class="preset-item" v-for="p in presets" :key="p._id">
                 <div class="preset-info" @click="loadPreset(p)" :data-tip="p.description || '点击加载此预设'">
                   <span class="preset-name">{{ p.name }}</span>
-                  <span class="preset-meta num">{{ Object.values(p.factor_weights||{}).filter(w=>w>0).length }} 因子 · {{ p.updated_at?.slice(0,10) }}</span>
+                  <span class="preset-meta num">{{ Object.values(p.factor_weights||{}).filter(w=>w!=0).length }} 因子 · {{ p.updated_at?.slice(0,10) }}</span>
                 </div>
                 <button class="btn-del" @click="removePreset(p)" data-tip="删除预设">✕</button>
               </div>
@@ -441,13 +441,13 @@ async function loadAppliedState() {
   try {
     const cfg = (await api.getSettings()).data || {}
     const w = cfg.screening?.factor_weights || {}
-    const entries = Object.entries(w).filter(([, v]) => v > 0)
+    const entries = Object.entries(w).filter(([, v]) => v != 0)
     appliedCount.value = entries.length
     // 若选股已应用自定义权重，把它载入滑块方便微调
     if (entries.length && factors.value.length) {
       for (const f of factors.value) {
         const weight = w[f.name]
-        f.enabled = weight != null && weight > 0
+        f.enabled = weight != null && weight != 0
         if (f.enabled) f.weight = weight
       }
     }
@@ -482,7 +482,7 @@ const enabledCount = computed(() => factors.value.filter(f => f.enabled).length)
 const factorWeights = () => {
   const w = {}
   for (const f of factors.value) {
-    if (f.enabled && f.weight > 0) w[f.name] = f.weight
+    if (f.enabled && f.weight != 0) w[f.name] = f.weight
   }
   return w
 }
@@ -517,7 +517,7 @@ function loadPreset(p) {
   const w = p.factor_weights || {}
   for (const f of factors.value) {
     const weight = w[f.name]
-    f.enabled = weight != null && weight > 0
+    f.enabled = weight != null && weight != 0
     f.weight = f.enabled ? weight : f.default_weight
   }
   if (p.risk_overrides?.stop_loss_pct) form.value.stop_loss_pct = Math.round(p.risk_overrides.stop_loss_pct * 100)
@@ -669,6 +669,7 @@ function applyParams(params) {
 .factor-slider { flex:1;min-width:0;accent-color:var(--amber);cursor:pointer;height:4px; }
 .factor-slider:disabled { opacity:.3;cursor:not-allowed; }
 .factor-weight { width:34px;text-align:right;font-size:13px;color:var(--amber); }
+.factor-weight.neg { color:var(--green, #00e5a0); }
 .factor-weight.dim { color:var(--text-dim);opacity:.5; }
 .factor-summary { margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-dim); }
 .factor-summary .amber { color:var(--amber); }

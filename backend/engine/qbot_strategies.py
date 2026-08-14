@@ -99,7 +99,8 @@ def _get_custom_weights() -> dict | None:
     try:
         from backend.config import get_config
         weights = get_config().get("screening", {}).get("factor_weights")
-        if isinstance(weights, dict) and any(float(v or 0) > 0 for v in weights.values()):
+        # 负权重合法：反指因子反着用（见 factor_composer.compose_score）
+        if isinstance(weights, dict) and any(float(v or 0) != 0 for v in weights.values()):
             return weights
     except Exception:
         pass

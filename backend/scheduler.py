@@ -194,7 +194,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         finish_task(f"[{mode}] 无可分析标的")
         return
     update_total((1 if do_screen else 0) + len(all_stocks))
-    logger.info(f"[{mode}] 分析队列（{'快速巡检' if fast else '深度分析'}）：{all_stocks}")
+    # 混合模式：持仓只是巡检（走快速分析），候选才是决策（走深度分析）。
+    # 每天省 5 只持仓 × 7 次推理模型调用，套餐额度消耗降一大半。
+    holdings_fast = (not fast
+                     and bool(cfg.get("analysis", {}).get("holdings_fast", False)))
+    holding_codes = {_norm_code(c) for c in fixed_stocks}
+    mode_label = ("快速巡检" if fast else
+                  "深度分析（持仓快速巡检）" if holdings_fast else "深度分析")
+    logger.info(f"[{mode}] 分析队列（{mode_label}）：{all_stocks}")
 
     risk  = RiskEngine()
     paper = PaperEngine()
@@ -237,7 +244,11 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         try:
             candidate = candidate_map.get(_norm_code(code))
             itype = (candidate or {}).get("instrument_type")
-            analyzer = analyze_stock_fast if fast else analyze_stock
+            # 混合模式：持仓走快速巡检，候选走深度分析
+            if fast or (holdings_fast and code in holding_codes):
+                analyzer = analyze_stock_fast
+            else:
+                analyzer = analyze_stock
             signal = analyzer(code, instrument_type=itype)
             # 实盘/模拟分路风控
             if mode == "real":
@@ -336,6 +347,12 @@ def run_post_market():
         logger.info("K线库补齐：%s", warmup(years=3).get("message"))
     except Exception as e:
         logger.warning(f"K线库补齐失败（不影响结算）: {e}")
+    # 信号复盘：每条 AI 信号 5 日后的实际表现（纯本地计算，K线补齐之后跑）
+    try:
+        from backend.engine import signal_review
+        signal_review.review()
+    except Exception as e:
+        logger.warning(f"信号复盘失败（不影响结算）: {e}")
     # 新闻同理：每天收一次，量是累积的，某天某源抽风也不影响历史
     try:
         from backend.engine import news_ingest, news_store
