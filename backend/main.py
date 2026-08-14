@@ -38,6 +38,7 @@ def _load_api_keys_from_mongo():
             "openrouter":  "OPENROUTER_API_KEY",
             "openai":      "OPENAI_API_KEY",
             "anthropic":   "ANTHROPIC_API_KEY",
+            "opencode":    "OPENCODE_API_KEY",
         }
         for provider, key in doc.items():
             env_key = env_map.get(provider)

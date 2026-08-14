@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 # OpenAI 兼容厂商列表（用 custom_openai 路由）
 _OPENAI_COMPAT = {"kimi", "minimax", "siliconflow", "openrouter",
-                  "aihubmix", "qianfan", "oneapi"}
+                  "aihubmix", "qianfan", "oneapi", "opencode"}
 
 
 def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
@@ -409,6 +409,7 @@ def _set_env(llm_cfg: dict):
         "qwen":        ("DASHSCOPE_API_KEY", None),
         "kimi":        ("CUSTOM_OPENAI_API_KEY", "CUSTOM_OPENAI_BASE_URL"),
         "minimax":     ("CUSTOM_OPENAI_API_KEY", "CUSTOM_OPENAI_BASE_URL"),
+        "opencode":    ("CUSTOM_OPENAI_API_KEY", "CUSTOM_OPENAI_BASE_URL"),
         "siliconflow": ("SILICONFLOW_API_KEY", None),
         "openrouter":  ("OPENROUTER_API_KEY", None),
         "openai":      ("OPENAI_API_KEY", None),

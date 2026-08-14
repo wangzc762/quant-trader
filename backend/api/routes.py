@@ -1070,7 +1070,7 @@ async def get_api_keys():
     from backend.db import get_db
     import os
     providers = ["deepseek", "kimi", "minimax", "qwen", "siliconflow",
-                 "openrouter", "openai", "anthropic"]
+                 "openrouter", "openai", "anthropic", "opencode"]
     env_map = {
         "deepseek":    "DEEPSEEK_API_KEY",
         "kimi":        "MOONSHOT_API_KEY",
@@ -1080,6 +1080,7 @@ async def get_api_keys():
         "openrouter":  "OPENROUTER_API_KEY",
         "openai":      "OPENAI_API_KEY",
         "anthropic":   "ANTHROPIC_API_KEY",
+        "opencode":    "OPENCODE_API_KEY",
     }
     result = {}
     db = get_db()
@@ -1114,6 +1115,7 @@ async def update_api_key(body: ApiKeyUpdate):
         "openrouter":  "OPENROUTER_API_KEY",
         "openai":      "OPENAI_API_KEY",
         "anthropic":   "ANTHROPIC_API_KEY",
+        "opencode":    "OPENCODE_API_KEY",
     }
     if body.provider in env_map:
         os.environ[env_map[body.provider]] = body.api_key

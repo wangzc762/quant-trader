@@ -117,10 +117,16 @@ def get_llm_config() -> dict:
         "openrouter":  ("https://openrouter.ai/api/v1",       "OPENROUTER_API_KEY"),
         "openai":      ("https://api.openai.com/v1",          "OPENAI_API_KEY"),
         "anthropic":   (None,                                  "ANTHROPIC_API_KEY"),
+        # OpenCode Zen 的 go 中转套餐（OpenAI 兼容协议）
+        "opencode":    ("https://opencode.ai/zen/go/v1",      "OPENCODE_API_KEY"),
     }
 
     default_url, env_key = provider_defaults.get(provider, (None, "OPENAI_API_KEY"))
     base_url = cfg.get("base_url") or default_url
+    # 防呆：有人会把完整 /chat/completions 路径当 base_url 填进来，
+    # LangChain 会再拼一次路径，去掉重复段
+    if base_url and base_url.rstrip("/").endswith("/chat/completions"):
+        base_url = base_url.rstrip("/")[:-len("/chat/completions")]
     api_key = os.getenv(env_key, "")
 
     return {

@@ -607,9 +607,10 @@ const providers = [
   {label:'OpenRouter',        value:'openrouter'},
   {label:'OpenAI',            value:'openai'},
   {label:'Anthropic · Claude',value:'anthropic'},
+  {label:'OpenCode-Go',       value:'opencode'},
   {label:'Ollama · 本地',     value:'ollama'},
 ]
-const needBaseUrl = computed(() => ['kimi','minimax','ollama'].includes(llm.value.provider))
+const needBaseUrl = computed(() => ['kimi','minimax','opencode','ollama'].includes(llm.value.provider))
 const defaults = {
   deepseek:   {deep:'deepseek-reasoner',quick:'deepseek-chat',url:''},
   kimi:       {deep:'moonshot-v1-32k',quick:'moonshot-v1-8k',url:'https://api.moonshot.cn/v1'},
@@ -619,6 +620,7 @@ const defaults = {
   openrouter: {deep:'openai/o3-mini',quick:'openai/gpt-4o-mini',url:''},
   openai:     {deep:'o4-mini',quick:'gpt-4o-mini',url:''},
   anthropic:  {deep:'claude-opus-4-0',quick:'claude-haiku-3-5-latest',url:''},
+  opencode:   {deep:'deepseek-v4-pro',quick:'deepseek-v4-flash',url:'https://opencode.ai/zen/go/v1'},
   ollama:     {deep:'qwen3',quick:'qwen3',url:'http://localhost:11434'},
 }
 function onProviderChange(val) {
