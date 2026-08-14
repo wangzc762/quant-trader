@@ -244,6 +244,28 @@ class EnforceCeilingTest(unittest.TestCase):
         self.assertEqual(self._up("持有", None)[0], "持有")
 
 
+class UpgradeConfidenceTest(unittest.TestCase):
+    """升级为买入时置信度要抬过风控门槛，否则升级会被 min_confidence 拦截。"""
+
+    def test_low_confidence_bumped_above_gate(self):
+        self.assertGreaterEqual(sh.upgrade_confidence(0.60, 0.65), 0.65)
+        self.assertLessEqual(sh.upgrade_confidence(0.60, 0.65), 1.0)
+
+    def test_high_confidence_kept(self):
+        """模型自己给的把握足够时不动它。"""
+        self.assertEqual(sh.upgrade_confidence(0.80, 0.65), 0.80)
+
+    def test_gate_plus_buffer(self):
+        self.assertAlmostEqual(sh.upgrade_confidence(0.5, 0.65), 0.70)
+
+    def test_missing_values_use_defaults(self):
+        self.assertGreaterEqual(sh.upgrade_confidence(None, 0.65), 0.65)
+        self.assertGreaterEqual(sh.upgrade_confidence(0.5, None), 0.65)
+
+    def test_clamped_at_one(self):
+        self.assertLessEqual(sh.upgrade_confidence(0.99, 0.99), 1.0)
+
+
 class PromptRuleTest(unittest.TestCase):
 
     def test_rule_demands_explanation(self):

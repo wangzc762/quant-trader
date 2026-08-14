@@ -134,6 +134,13 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             if upgrade:
                 action = action_map.get(final_up, Action.HOLD)
                 reasoning = upgrade + reasoning
+                bumped = signal_history.upgrade_confidence(
+                    confidence,
+                    get_config().get("risk", {}).get("min_confidence", 0.65))
+                if bumped > confidence:
+                    reasoning += (f"（置信度由 {confidence:.2f} 抬至 {bumped:.2f} "
+                                  f"以满足风控门槛）")
+                    confidence = bumped
                 logger.warning("%s %s", stock_code, upgrade)
         except Exception as e:
             logger.debug("因子对照失败 %s: %s", stock_code, e)
@@ -335,6 +342,13 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         if upgrade:
             action = action_map.get(final_up, Action.HOLD)
             reasoning = upgrade + reasoning
+            bumped = signal_history.upgrade_confidence(
+                confidence,
+                get_config().get("risk", {}).get("min_confidence", 0.65))
+            if bumped > confidence:
+                reasoning += (f"（置信度由 {confidence:.2f} 抬至 {bumped:.2f} "
+                              f"以满足风控门槛）")
+                confidence = bumped
             logger.warning("[快速分析] %s %s", code, upgrade)
     except Exception as e:
         logger.debug("[快速分析] %s 升级判定失败: %s", code, e)

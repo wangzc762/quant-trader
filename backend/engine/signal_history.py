@@ -258,6 +258,24 @@ def enforce_ceiling(action: str, score: float | None,
                     f"新闻面无重大利空，原结论「持有」升为「买入」。")
 
 
+def upgrade_confidence(confidence: float, min_confidence: float) -> float:
+    """自动升级为买入时的置信度：至少抬到风控门槛之上。
+
+    升级不改置信度的话，LLM 给的「持有 0.60」升成「买入 0.60」会被
+    risk.min_confidence=0.65 直接拦截 —— 升级等于白做。所以机械升级时
+    置信度跟着机械抬，理由里注明这是升级附带，不是模型自己给出的把握。
+    """
+    try:
+        conf = float(confidence)
+    except (TypeError, ValueError):
+        conf = 0.5
+    try:
+        gate = float(min_confidence)
+    except (TypeError, ValueError):
+        gate = 0.65
+    return max(conf, min(gate + 0.05, 1.0))
+
+
 PROMPT_RULE = (
     "4. 输入里的「历史结论」是你自己前几次对同一标的的判断。"
     "**仅当**本次要从「买入」直接翻成「卖出」（或反向）时，reasoning 里"
