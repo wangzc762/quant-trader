@@ -26,6 +26,11 @@ CONF_BUCKETS = [(0.75, "高置信 ≥0.75"), (0.65, "中置信 0.65~0.75"),
                 (0.0, "低置信 <0.65")]
 
 
+def _empty_agg() -> dict:
+    return {"n": 0, "hits": 0, "ret_sum": 0.0,
+            "beat": 0, "excess_sum": 0.0, "excess_n": 0}
+
+
 def _is_analysis_signal(sig: dict) -> bool:
     try:
         from backend.engine.signal_history import _is_analysis
@@ -92,6 +97,9 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
                 bars_cache[code] = None
         return bars_cache[code]
 
+    # 基准：沪深300 同期收益。普涨日里「命中」没有信息量，跑赢指数才算数。
+    bench_df = bars("IDX000300")
+
     hits, misses, skipped = [], [], 0
     by_action: dict[str, dict] = {}      # 动作 → 汇总
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
@@ -114,33 +122,61 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             skipped += 1
             continue
         base, fwd, ret = got
+        bench_ret = None
+        if bench_df is not None:
+            bg = _forward_from_bars(bench_df, day, days)
+            bench_ret = bg[2] if bg else None
+        excess = round(ret - bench_ret, 2) if bench_ret is not None else None
         is_hit = _hit(action, ret)
+        # 相对基准：买入要跑赢指数、卖出后要跑输指数
+        is_beat = None
+        if excess is not None and action in ("买入", "卖出"):
+            is_beat = excess > 0 if action == "买入" else excess < 0
         rec = {
             "code": code, "action": action, "confidence": conf,
             "date": day, "ret_pct": ret, "hit": is_hit,
+            "bench_ret_pct": bench_ret, "excess_pct": excess, "beat": is_beat,
             "reasoning": str(r.get("reasoning") or "")[:60],
         }
         if is_hit is True:
             hits.append(rec)
         elif is_hit is False:
             misses.append(rec)
-        for agg in (by_action.setdefault(action, {"n": 0, "hits": 0, "ret_sum": 0.0}),
-                    by_bucket.setdefault(_bucket(conf), {"n": 0, "hits": 0, "ret_sum": 0.0})):
+        for agg in (by_action.setdefault(action, {"n": 0, "hits": 0, "ret_sum": 0.0,
+                                                  "beat": 0, "excess_sum": 0.0,
+                                                  "excess_n": 0}),
+                    by_bucket.setdefault(_bucket(conf), {"n": 0, "hits": 0, "ret_sum": 0.0,
+                                                         "beat": 0, "excess_sum": 0.0,
+                                                         "excess_n": 0})):
             agg["n"] += 1
             agg["hits"] += 1 if is_hit else 0
             agg["ret_sum"] += ret
+            if is_beat is not None:
+                agg["beat"] += 1 if is_beat else 0
+                agg["excess_sum"] += excess
+                agg["excess_n"] += 1
         if len(recent_5d) < 20:
             recent_5d.append(rec)
 
     def summarize(agg: dict) -> dict:
         n = agg["n"]
+        ne = agg.get("excess_n", 0)
         return {
             "n": n,
             "hit_rate": round(agg["hits"] / n, 3) if n else None,
             "avg_ret_pct": round(agg["ret_sum"] / n, 2) if n else None,
+            "beat_rate": round(agg["beat"] / ne, 3) if ne else None,
+            "avg_excess_pct": round(agg["excess_sum"] / ne, 2) if ne else None,
         }
 
     total = len(hits) + len(misses)
+    scored = hits + misses
+    beat_n = sum(1 for r in scored if r.get("beat") is not None)
+    overall_excess = (round(sum(r["excess_pct"] for r in scored
+                                if r.get("excess_pct") is not None) / beat_n, 2)
+                      if beat_n else None)
+    overall_beat = (round(sum(1 for r in scored if r.get("beat")) / beat_n, 3)
+                    if beat_n else None)
     result = {
         "available": True,
         "days": days,
@@ -150,11 +186,14 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         "skipped": skipped,
         "overall": {
             "hit_rate": round(len(hits) / total, 3) if total else None,
-            "avg_ret_pct": round(sum(r["ret_pct"] for r in hits + misses) / total, 2)
+            "avg_ret_pct": round(sum(r["ret_pct"] for r in scored) / total, 2)
                            if total else None,
-            "buy": summarize(by_action.get("买入", {"n": 0, "hits": 0, "ret_sum": 0.0})),
-            "sell": summarize(by_action.get("卖出", {"n": 0, "hits": 0, "ret_sum": 0.0})),
-            "hold": summarize(by_action.get("持有", {"n": 0, "hits": 0, "ret_sum": 0.0})),
+            # 相对沪深300：买入跑赢指数才算、卖出后跑输指数才算
+            "beat_rate": overall_beat,
+            "avg_excess_pct": overall_excess,
+            "buy": summarize(by_action.get("买入", _empty_agg())),
+            "sell": summarize(by_action.get("卖出", _empty_agg())),
+            "hold": summarize(by_action.get("持有", _empty_agg())),
         },
         "by_confidence": {label: summarize(by_bucket[label])
                          for _, label in CONF_BUCKETS if label in by_bucket},

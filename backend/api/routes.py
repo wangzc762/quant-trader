@@ -593,6 +593,7 @@ class RiskUpdate(BaseModel):
     max_position_pct: Optional[float] = None
     max_stocks: Optional[int] = None
     min_confidence: Optional[float] = None
+    sell_min_confidence: Optional[float] = None
     max_daily_loss_pct: Optional[float] = None
     stop_loss_pct: Optional[float] = None
     take_profit_pct: Optional[float] = None

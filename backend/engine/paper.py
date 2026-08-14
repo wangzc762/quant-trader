@@ -39,7 +39,7 @@ class PaperEngine:
             if upper and price >= upper:
                 return self._reject(signal_id, stock_code, action, price, quantity,
                                     f"涨停（{upper}），无法买入")
-            cost = self._calc_cost(price, quantity, is_buy=True)
+            cost = self._calc_cost(stock_code, price, quantity, is_buy=True)
             account = storage.get_account()
             if account["cash"] < cost["total_cost"]:
                 return self._reject(signal_id, stock_code, action, price, quantity,
@@ -55,7 +55,7 @@ class PaperEngine:
                 avail = pos["available"] if pos else 0
                 return self._reject(signal_id, stock_code, action, price, quantity,
                                     f"可卖数量不足（可卖 {avail} 股，请求 {quantity} 股）")
-            cost = self._calc_cost(price, quantity, is_buy=False)
+            cost = self._calc_cost(stock_code, price, quantity, is_buy=False)
             return self._fill_sell(signal_id, stock_code, price, quantity, cost, pos)
 
     # ── 内部方法 ─────────────────────────────────────────────────────────────
@@ -63,10 +63,13 @@ class PaperEngine:
     def _get_exec_price(self, stock_code: str, action: Action) -> Optional[float]:
         return get_realtime_price(stock_code)
 
-    def _calc_cost(self, price: float, quantity: int, is_buy: bool) -> dict:
+    def _calc_cost(self, stock_code: str, price: float, quantity: int,
+                   is_buy: bool) -> dict:
         amount = price * quantity
         commission = max(amount * self.commission_rate, self.commission_min)
-        stamp_duty = amount * self.stamp_duty_rate if not is_buy else 0.0
+        # 印花税按标的类型：ETF/可转债免征，个股 0.05%（统一走 config 口径）
+        from backend.config import stamp_duty_rate_for
+        stamp_duty = amount * stamp_duty_rate_for(stock_code) if not is_buy else 0.0
         total_cost = amount + commission + stamp_duty if is_buy else amount - commission - stamp_duty
         return {
             "amount": round(amount, 2),

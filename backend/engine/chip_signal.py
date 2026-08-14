@@ -121,8 +121,12 @@ def chip_signal(code: str, as_of_date: str | None = None):
         if db is None:
             return None
         code = str(code).split(".")[0].zfill(6)
+        q: dict = {"kind": "chip", "code": code}
+        if as_of_date:
+            # 回测/IC 会传历史日期 —— 绝不能读比它更新的筹码数据（前瞻偏差）
+            q["date"] = {"$lte": as_of_date}
         rows = list(db[metrics_store.COLL].find(
-            {"kind": "chip", "code": code}, {"date": 1, factor: 1, "_id": 0}
+            q, {"date": 1, factor: 1, "_id": 0}
         ).sort("date", -1).limit(60))
         vals = []
         for r in rows:

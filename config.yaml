@@ -59,7 +59,8 @@ account:
 risk:
   max_position_pct: 0.20      # 单股最大仓位 20%
   max_stocks: 5               # 最多同时持仓股票数
-  min_confidence: 0.65        # 信号置信度门槛
+  min_confidence: 0.65        # 买入信号置信度门槛
+  sell_min_confidence: 0.50   # 卖出门槛单独放宽：拦住卖出会把人锁在下跌里
   max_daily_loss_pct: 0.03    # 单日亏损超过 3% 停止交易
   stop_loss_pct: 0.08         # 个股止损线 8%
   take_profit_pct: 0.20       # 个股止盈线 20%
@@ -72,5 +73,5 @@ matching:
   price_mode: ask1            # ask1=卖一价买入/bid1=买一价卖出/last=最新价
   commission_rate: 0.0003     # 佣金万三
   commission_min: 5.0         # 最低佣金 5 元
-  stamp_duty_rate: 0.001      # 印花税千一（仅卖出）
+  stamp_duty_rate: 0.0005     # 个股印花税（2023-08 起 0.05%）；ETF/可转债免征，代码按标的类型处理
   lot_size: 100               # 最小交易单位（手=100股）

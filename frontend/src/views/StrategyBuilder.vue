@@ -186,7 +186,7 @@
                 <td class="num">{{ f.positive_rate }}%</td>
                 <td class="num" :class="icCls(f.spread)">{{ f.spread != null ? (f.spread>0?'+':'')+f.spread : '-' }}</td>
                 <td><span class="ic-grade" :class="gradeCls(f.grade)">{{ f.grade }}</span></td>
-                <td class="num"><b :style="{color: f.suggest_weight > 0 ? 'var(--amber)' : 'var(--text-dim)'}">{{ f.suggest_weight }}</b></td>
+                <td class="num"><b :style="{color: f.suggest_weight > 0 ? 'var(--amber)' : (f.suggest_weight < 0 ? 'var(--green, #00e5a0)' : 'var(--text-dim)')}">{{ f.suggest_weight }}</b></td>
               </tr>
             </tbody>
           </table>
@@ -399,14 +399,14 @@ function applyIcWeights() {
   }
   const map = {}
   for (const f of ic.value.factors || []) map[f.name] = f.suggest_weight
-  let on = 0, off = 0
+  let on = 0, off = 0, neg = 0
   for (const f of factors.value) {
     const w = map[f.name]
     if (w == null) continue          // 本次未评估到的因子保持原样
-    if (w > 0) { f.enabled = true; f.weight = w; on++ }
+    if (w != 0) { f.enabled = true; f.weight = w; on++; if (w < 0) neg++ }
     else { f.enabled = false; off++ }
   }
-  toast.success(`已按 IC 设置：启用 ${on} 个因子，关闭 ${off} 个（噪音/反向）。可继续微调后「应用到选股」`)
+  toast.success(`已按 IC 设置：启用 ${on} 个因子（其中 ${neg} 个反指反号），关闭 ${off} 个（噪音）。可继续微调后「应用到选股」`)
 }
 
 const icCls = v => v == null ? '' : (v > 0 ? 'c-up' : v < 0 ? 'c-down' : '')

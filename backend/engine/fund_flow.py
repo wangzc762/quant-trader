@@ -282,9 +282,12 @@ def etf_share_signal(code: str, as_of_date: str | None = None) -> dict | None:
         if db is None:
             return None
         code = str(code).split(".")[0].zfill(6)
+        q: dict = {"kind": "etf_share", "code": code}
+        if as_of_date:
+            # 回测/IC 会传历史日期 —— 绝不能读比它更新的份额数据（前瞻偏差）
+            q["date"] = {"$lte": as_of_date}
         rows = list(db[metrics_store.COLL].find(
-            {"kind": "etf_share", "code": code},
-            {"date": 1, "share": 1, "_id": 0}
+            q, {"date": 1, "share": 1, "_id": 0}
         ).sort("date", -1).limit(25))
         if len(rows) < 5:
             return None

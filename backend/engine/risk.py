@@ -16,6 +16,11 @@ class RiskEngine:
         self.max_position_pct: float = cfg["max_position_pct"]
         self.max_stocks: int = cfg["max_stocks"]
         self.min_confidence: float = cfg["min_confidence"]
+        # 卖出门槛单独设，比买入低：拦住卖出会把人锁在下跌里（和
+        # enforce_floor「卖出绝不降级」是同一个原则）。止盈止损信号
+        # confidence=1.0，不受任何门槛影响。
+        self.sell_min_confidence: float = float(
+            cfg.get("sell_min_confidence", 0.5))
         self.max_daily_loss_pct: float = cfg["max_daily_loss_pct"]
         self.stop_loss_pct: float = cfg["stop_loss_pct"]
         self.take_profit_pct: float = cfg["take_profit_pct"]
@@ -31,9 +36,12 @@ class RiskEngine:
         if signal.action == Action.HOLD:
             return True, None
 
-        # 2. 置信度检查
-        if signal.confidence < self.min_confidence:
-            return False, f"置信度 {signal.confidence:.2f} 低于阈值 {self.min_confidence}"
+        # 2. 置信度检查（买/卖分开设门槛）
+        gate = (self.sell_min_confidence if signal.action == Action.SELL
+                else self.min_confidence)
+        if signal.confidence < gate:
+            return False, (f"置信度 {signal.confidence:.2f} 低于"
+                           f"{'卖出' if signal.action == Action.SELL else '买入'}阈值 {gate}")
 
         # 3. 单日亏损熔断（仅模拟盘检查账户亏损）
         if mode == "sim" and self._daily_loss_triggered():
@@ -146,9 +154,12 @@ class RiskEngine:
         if signal.action == Action.HOLD:
             return True, None
 
-        # 2. 置信度检查（与 sim 共用阈值）
-        if signal.confidence < self.min_confidence:
-            return False, f"置信度 {signal.confidence:.2f} 低于阈值 {self.min_confidence}"
+        # 2. 置信度检查（买/卖分开设门槛；卖出放宽 —— 拦住卖出会把人锁在下跌里）
+        gate = (self.sell_min_confidence if signal.action == Action.SELL
+                else self.min_confidence)
+        if signal.confidence < gate:
+            return False, (f"置信度 {signal.confidence:.2f} 低于"
+                           f"{'卖出' if signal.action == Action.SELL else '买入'}阈值 {gate}")
 
         # 3. 单日亏损熔断（实盘版）
         if self._daily_loss_triggered_real(summary or {}):

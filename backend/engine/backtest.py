@@ -259,7 +259,9 @@ class BacktestEngine:
         qty = pos["quantity"]
         amount = price * qty
         commission = max(amount * self.commission_rate, self.commission_min)
-        stamp_duty = amount * self.stamp_duty_rate
+        # 印花税按标的类型：ETF/可转债免征，个股 0.05%（统一走 config 口径）
+        from backend.config import stamp_duty_rate_for
+        stamp_duty = amount * stamp_duty_rate_for(code)
         net = amount - commission - stamp_duty
         self.cash += net
 

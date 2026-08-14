@@ -216,6 +216,11 @@ def _review_calibration() -> str:
                  for k, v in conf.items() if v.get("n")]
         if parts:
             lines.append("- 你给的置信度与历史命中率的对应关系：" + "；".join(parts))
+        if o.get("beat_rate") is not None:
+            lines.append(
+                f"- 相对沪深300：你的信号平均超额 {o.get('avg_excess_pct')}%，"
+                f"跑赢指数比例 {round(o['beat_rate'] * 100)}% —— "
+                f"普涨日里涨了不算本事，跑赢指数才算。")
         lines.append("命中率低不禁止给信号，但 confidence 必须如实反映这个历史水平。")
         return "\n".join(lines)
     except Exception:

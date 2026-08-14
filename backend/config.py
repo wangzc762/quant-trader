@@ -170,6 +170,24 @@ def get_instrument_meta(itype: str) -> dict:
     return INSTRUMENT_TYPES.get(itype, INSTRUMENT_TYPES["stock"])
 
 
+def stamp_duty_rate_for(code: str) -> float:
+    """印花税率按标的类型：ETF/可转债免征，个股用配置值（2023-08 起 0.05%）。
+
+    回测和模拟撮合都从这里取 —— 统一口径，别各自硬编码。
+    """
+    try:
+        from backend.engine.screener import _code_to_type
+        itype = _code_to_type(str(code))
+    except Exception:
+        itype = "stock"
+    if itype in ("etf_broad", "etf_sector", "bond_convert"):
+        return 0.0
+    try:
+        return float(get_config().get("matching", {}).get("stamp_duty_rate", 0.0005))
+    except (TypeError, ValueError):
+        return 0.0005
+
+
 def get_ta_path() -> Path:
     path = os.getenv("TRADING_AGENTS_PATH", "/data/quantitative/TradingAgents-CN")
     p = Path(path)

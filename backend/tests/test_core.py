@@ -214,14 +214,15 @@ class TestFactorIC(unittest.TestCase):
         self.assertEqual(_grade(0.005, 0.0), "噪音")
         self.assertIn("反向", _grade(-0.058, -0.17))
 
-    def test_suggest_weight_never_positive_for_reverse_factor(self):
-        """反向因子必须建议 0：投票体系无法反着用，给正权重会起负作用。"""
+    def test_suggest_weight_sign_follows_ic(self):
+        """反指建议负权重（投票取反，compose_score 支持），噪音建议 0。"""
         from backend.engine.factor_ic import _suggest_weight
-        self.assertEqual(_suggest_weight(-0.058), 0.0)
-        self.assertEqual(_suggest_weight(-0.2), 0.0)
-        self.assertEqual(_suggest_weight(0.005), 0.0)      # 噪音
+        self.assertLess(_suggest_weight(-0.058), 0.0)       # 反指 → 负权重
+        self.assertLess(_suggest_weight(-0.2), 0.0)
+        self.assertEqual(_suggest_weight(0.005), 0.0)       # 噪音
         self.assertAlmostEqual(_suggest_weight(0.05), 1.0)  # IC=0.05 → 1.0
         self.assertLessEqual(_suggest_weight(0.5), 2.0)     # 上限 2
+        self.assertGreaterEqual(_suggest_weight(-0.5), -2.0)  # 负向下限 -2
 
     def test_forward_return(self):
         from backend.engine.factor_ic import _forward_return
