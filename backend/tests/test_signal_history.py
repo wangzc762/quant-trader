@@ -182,6 +182,68 @@ class EnforceFloorTest(unittest.TestCase):
         self.assertEqual(sh.enforce_floor("买入", sh.BUY_MIN)[0], "买入")
 
 
+class EnforceCeilingTest(unittest.TestCase):
+    """评分越线、模型却判「持有」时，机械升级为「买入」—— enforce_floor 的对称。
+
+    踩过：2026-08-12 510880 评分 0.607（越过买入线）、理由写「技术信号偏多」，
+    结论仍是持有；512690 同样越线仍持有。连续 4 个交易日 5 只标的全部持有，
+    软约束（prompt 规则）对模型无效。
+    """
+
+    def _up(self, action, score, news_score=0.55, headlines=None):
+        return sh.enforce_ceiling(action, score,
+                                  news_score=news_score, headlines=headlines)
+
+    def test_over_line_hold_upgraded(self):
+        act, note = self._up("持有", 0.607)
+        self.assertEqual(act, "买入")
+        self.assertIn("自动升级", note)
+        self.assertIn("0.607", note)
+
+    def test_exactly_at_line_upgraded(self):
+        self.assertEqual(self._up("持有", sh.BUY_MIN)[0], "买入")
+
+    def test_below_line_never_upgraded(self):
+        for s in (0.599, 0.57, 0.483, 0.3):
+            self.assertEqual(self._up("持有", s)[0], "持有",
+                             f"评分 {s} 不该被升级")
+
+    def test_buy_untouched(self):
+        act, note = self._up("买入", 0.72)
+        self.assertEqual(act, "买入")
+        self.assertEqual(note, "")
+
+    def test_sell_never_upgraded(self):
+        """卖出绝不升级 —— 拦住卖出会把人锁在下跌里。"""
+        for s in (0.9, 0.72, 0.1, None):
+            self.assertEqual(self._up("卖出", s)[0], "卖出",
+                             f"评分 {s} 时卖出被动了")
+
+    def test_bearish_news_blocks_upgrade(self):
+        """新闻面有实质利空时不机械升级 —— 升级不是无条件硬推。"""
+        self.assertEqual(self._up("持有", 0.72, news_score=0.3)[0], "持有",
+                         "新闻情绪分过低不该升级")
+
+    def test_hard_negative_headline_blocks_upgrade(self):
+        for t in ("公司被证监会立案调查", "年报造假被罚", "重大违约公告"):
+            act, _ = self._up("持有", 0.72,
+                              headlines=[{"title": t}])
+            self.assertEqual(act, "持有", f"标题含硬利空（{t}）不该升级")
+
+    def test_neutral_headline_allows_upgrade(self):
+        act, _ = self._up("持有", 0.72,
+                          headlines=[{"title": "机构：行业景气度回升"}])
+        self.assertEqual(act, "买入")
+
+    def test_missing_news_skips_news_check(self):
+        """新闻取不到时不因此拦住升级 —— 数据缺失不该变成永远持有。"""
+        act, _ = self._up("持有", 0.72, news_score=None, headlines=[])
+        self.assertEqual(act, "买入")
+
+    def test_missing_score_keeps_hold(self):
+        self.assertEqual(self._up("持有", None)[0], "持有")
+
+
 class PromptRuleTest(unittest.TestCase):
 
     def test_rule_demands_explanation(self):

@@ -120,6 +120,21 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 reasoning = downgrade + reasoning
                 confidence = min(confidence, 0.5)
                 logger.warning("%s %s", stock_code, downgrade)
+            # 对称兜底：评分过线、新闻无重大利空时，把「持有」升为「买入」。
+            # 深度分析看不到我们的因子，这条和 enforce_floor 一起构成硬边界。
+            news_guard = {}
+            try:
+                from backend.engine.news_sentiment import score_news_sentiment
+                news_guard = score_news_sentiment(stock_code, instrument_type) or {}
+            except Exception:
+                pass
+            final_up, upgrade = signal_history.enforce_ceiling(
+                str(action), score, news_score=news_guard.get("score"),
+                headlines=news_guard.get("headlines"))
+            if upgrade:
+                action = action_map.get(final_up, Action.HOLD)
+                reasoning = upgrade + reasoning
+                logger.warning("%s %s", stock_code, upgrade)
         except Exception as e:
             logger.debug("因子对照失败 %s: %s", stock_code, e)
 
@@ -310,6 +325,19 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             logger.warning("[快速分析] %s %s", code, downgrade)
     except Exception as e:
         logger.debug("[快速分析] %s 因子对照失败: %s", code, e)
+
+    try:
+        from backend.engine import signal_history
+        # 与 enforce_floor 对称：评分过线、新闻无重大利空时，「持有」升「买入」。
+        final_up, upgrade = signal_history.enforce_ceiling(
+            str(action), tech.get("score"),
+            news_score=news.get("score"), headlines=news.get("headlines"))
+        if upgrade:
+            action = action_map.get(final_up, Action.HOLD)
+            reasoning = upgrade + reasoning
+            logger.warning("[快速分析] %s %s", code, upgrade)
+    except Exception as e:
+        logger.debug("[快速分析] %s 升级判定失败: %s", code, e)
 
     signal = Signal(
         stock_code=code, action=action,

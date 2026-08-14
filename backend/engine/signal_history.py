@@ -215,6 +215,49 @@ def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
                     f"原结论「买入」降为「持有」。")
 
 
+BUY_NEWS_MIN = 0.45       # 新闻情绪分低于此值视为有实质利空，不机械升级
+
+
+def enforce_ceiling(action: str, score: float | None,
+                    news_score: float | None = None,
+                    headlines: list | None = None) -> tuple[str, str]:
+    """评分越线但模型判「持有」时，升级为「买入」。与 enforce_floor 对称。
+
+    为什么要机械升级
+    ──────────────
+    enforce_floor 把「评分不够的买入」按回持有，但反向没有兜底 —— 实测
+    模型无视 prompt 里的硬规则：2026-08-12 510880 评分 0.607（越过买入线）、
+    理由里写着「技术信号偏多」，结论仍是持有；512690 评分同样越线，结论
+    也是持有。连续 4 个交易日 5 只标的全部持有，系统一个信号都出不来。
+    软约束对模型无效，所以降级是硬规则，升级也必须是硬规则。
+
+    护栏
+    ────
+    只把「持有」升为「买入」，且必须同时满足：评分 ≥ BUY_MIN、新闻情绪分
+    不低于 BUY_NEWS_MIN、标题里没有暴雷/退市/立案/违规/造假/违约类硬利空。
+    卖出结论绝不升级 —— 拦住卖出会把人锁在下跌里，买错了少赚、卖不掉是真亏。
+    """
+    if str(action) != "持有":
+        return action, ""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return action, ""
+    if s < BUY_MIN:
+        return action, ""
+    if news_score is not None:
+        try:
+            if float(news_score) < BUY_NEWS_MIN:
+                return action, ""
+        except (TypeError, ValueError):
+            pass
+    text = " ".join(str(h.get("title", "")) for h in (headlines or []))
+    if any(k in text for k in ("暴雷", "退市", "立案", "违规", "造假", "违约")):
+        return action, ""
+    return "买入", (f"［自动升级］量化因子综合评分 {s:.3f} 已达买入线 {BUY_MIN}，"
+                    f"新闻面无重大利空，原结论「持有」升为「买入」。")
+
+
 PROMPT_RULE = (
     "4. 输入里的「历史结论」是你自己前几次对同一标的的判断。"
     "**仅当**本次要从「买入」直接翻成「卖出」（或反向）时，reasoning 里"
