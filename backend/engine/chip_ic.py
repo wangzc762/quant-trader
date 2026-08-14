@@ -16,9 +16,9 @@
 
 数据现状
 ───────
-cyq_perf 只有第三方中转提供，官方无此权限。2026-08-03 两个中转 token
-同时失效，这个库停在 2026-07-30 不再增长。所以这里的结论只用于回答
-「值不值得为它去恢复数据源」，不是一个能立刻上线的因子。
+cyq_perf 曾只有第三方中转提供，官方无此权限。2026-08-03 两个中转 token
+同时失效，该库停在 2026-07-30；此后筹码改由本地 K 线自算（chip_ingest）。
+这里的结论只用于回答「筹码因子值不值得投票」，不是一个能立刻上线的因子。
 """
 from __future__ import annotations
 
@@ -195,5 +195,5 @@ def _verdict(factors: dict) -> str:
     if noisy:
         parts.append(f"疑似离群值撑起来的：{'、'.join(noisy)}")
     if not parts:
-        return "没有一个因子的 IC 与 RankIC 同时达标 —— 不值得为筹码数据续中转"
+        return "没有一个因子的 IC 与 RankIC 同时达标 —— 筹码因子暂不值得投票"
     return "；".join(parts)

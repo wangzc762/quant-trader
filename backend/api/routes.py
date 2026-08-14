@@ -1490,17 +1490,6 @@ async def metrics_backfill(body: dict | None = None):
                     kinds=b.get("kinds"), force=bool(b.get("force", False)))
 
 
-@router.post("/news/relay-reset")
-async def news_relay_reset():
-    """换了中转 token 后解除鉴权退避。
-
-    鉴权失败会退避 6 小时 —— token 过期不会自己好，按瞬时失败反复重试
-    只是每次汇集白调一轮再报同样的错。换了新 token 调这个即可，不用重启。
-    """
-    from backend.engine.news_relay import reset_auth_backoff
-    return reset_auth_backoff()
-
-
 @router.get("/signals/flip-stats")
 async def signals_flip_stats(days: int = 30):
     """结论反转率。改动前基线 11.6%，用它判断「带历史进 prompt」有没有效果。"""
@@ -1565,13 +1554,6 @@ async def news_search(q: str = "", days: int = 7, limit: int = 30):
     """按关键词检索本地新闻库。"""
     from backend.engine.news_store import search
     return {"query": q, "days": days, "items": search(q, days, limit)}
-
-
-@router.get("/feed/news-relay")
-async def feed_news_relay():
-    """第三方新闻中转状态。只用于新闻与公告，行情数据不走这里。"""
-    from backend.engine.news_relay import status
-    return status()
 
 
 @router.get("/feed/calendar")

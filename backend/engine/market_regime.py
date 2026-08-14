@@ -9,8 +9,8 @@
   中性  介于两者之间                 —— 减半仓位
   防御  收盘 < MA20 且 < MA60，或深回撤 —— 停止新开仓（卖出/止损不受影响）
 
-数据源：新浪 → 腾讯 → 东财 → 中转。前三个免费，中转是最后兜底，
-而且中转的数据要过一道校验才认（见 _sane）。
+数据源：新浪 → 腾讯 → 东财，全部免费直连，按序换源（第三方中转已于
+2026-08 移除）。每份新数据都要过 _sane 校验才认。
 """
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ NEUTRAL_POSITION_SCALE = 0.5      # 中性档仓位打几折
 def _sane(new_rows: list[dict], known_close: float | None) -> bool:
     """新拿到的指数数据是否可信。
 
-    降级到第三方中转时这一步是必须的：指数被改了不会有任何征兆，而它直接
-    决定「今天还开不开仓」。用库里已知的收盘价对一下，差太多就宁可不用。
+    校验是必须的：指数直接决定「今天还开不开仓」，被改了不会有任何征兆。
+    用库里已知的收盘价对一下，差太多就宁可不用。
     """
     if not new_rows:
         return False
@@ -90,28 +90,6 @@ def _from_em():
     return _norm(df, ("date", "open", "high", "low", "close")), "em"
 
 
-def _from_relay():
-    """中转兜底。数据要过 _sane 校验才会被采用。"""
-    from backend.engine import news_relay
-    if not news_relay.enabled():
-        return [], "relay"
-    # index_daily 不在新闻白名单里，这里单独走一次 —— 指数是择时用的，
-    # 且有校验兜底；个股价格仍然绝不走中转。
-    end = datetime.now().strftime("%Y%m%d")
-    start = (datetime.now() - timedelta(days=400)).strftime("%Y%m%d")
-    rows = news_relay._raw_call("index_daily", {
-        "ts_code": f"{INDEX}.SH", "start_date": start, "end_date": end})
-    out = []
-    for r in rows:
-        d = str(r.get("trade_date") or "")
-        if len(d) == 8:
-            d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
-        out.append({"date": d, "open": r.get("open"), "high": r.get("high"),
-                    "low": r.get("low"), "close": r.get("close")})
-    out.sort(key=lambda x: x["date"])
-    return out, "relay"
-
-
 def _norm(df, cols) -> list[dict]:
     if df is None or len(df) == 0:
         return []
@@ -128,7 +106,7 @@ def _norm(df, cols) -> list[dict]:
 
 
 def _load_bars() -> tuple[list[dict], str]:
-    """按 新浪→腾讯→东财→中转 取指数日线，落库累积。"""
+    """按 新浪→腾讯→东财 取指数日线，落库累积。"""
     from backend.engine import bar_store
 
     stored = bar_store.load_bars(BAR_KEY)
@@ -143,7 +121,7 @@ def _load_bars() -> tuple[list[dict], str]:
                     for _, r in stored.iterrows()], "库存"
 
     for fn, label in ((_from_sina, "新浪"), (_from_tx, "腾讯"),
-                      (_from_em, "东财"), (_from_relay, "中转")):
+                      (_from_em, "东财")):
         try:
             rows, src = fn()
         except Exception as e:
@@ -151,7 +129,7 @@ def _load_bars() -> tuple[list[dict], str]:
             continue
         if not rows:
             continue
-        # 中转是第三方，必须过校验；免费源也顺手查一遍，成本很低
+        # 每个源都过校验 —— 指数直接决定开不开仓，坏数据拦不住就是真事故
         if not _sane(rows[-120:], known):
             logger.warning("指数数据 %s 未通过校验，跳过", label)
             continue

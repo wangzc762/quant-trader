@@ -1,7 +1,6 @@
-"""大盘择时：三档判定，以及降级到第三方时的数据校验。
+"""大盘择时：三档判定，以及换源时的数据校验。
 
-校验那部分是重点 —— 指数直接决定「今天开不开仓」，而降级源是第三方中转，
-数据被改了不会有任何征兆。
+校验那部分是重点 —— 指数直接决定「今天开不开仓」，坏数据拦不住就是真事故。
 
 跑法：docker exec quant-backend-wsl python -m unittest discover backend/tests -v
 """
@@ -21,7 +20,7 @@ def _bars(closes, start_day=1):
 
 
 class SanityCheckTest(unittest.TestCase):
-    """降级到中转时的数据校验 —— 这一步拦不住，坏数据会直接决定开不开仓。"""
+    """换源拿到的数据校验 —— 这一步拦不住，坏数据会直接决定开不开仓。"""
 
     def test_rejects_empty(self):
         self.assertFalse(mr._sane([], None))

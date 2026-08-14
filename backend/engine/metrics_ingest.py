@@ -11,15 +11,15 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
-# 筹码不在这里 —— 它改走东财（见 chip_ingest），形状是「按标的取 90 天」
-# 而不是「按日取全市场」。cyq_perf 只有第三方中转有，两家 token 都已失效。
+# 筹码不在这里 —— 它改由本地 K 线自算（见 chip_ingest），形状是
+# 「按标的取 90 天」而不是「按日取全市场」。
 APIS = {"fund_flow": "moneyflow",
         "suspend": "suspend_d", "basic": "daily_basic"}
 THROTTLE = 0.35
 _codes_cache: tuple | None = None
 _CODES_TTL = 3600
-# 全市场一天至少这么多行，低于这个判定为截断 —— 实测某个中转对 moneyflow
-# 只返回 60 行，收进来会让大部分标的没有数据而毫无察觉。
+# 全市场一天至少这么多行，低于这个判定为截断 —— 实测上游偶发只返回
+# 60 行，收进来会让大部分标的没有数据而毫无察觉。
 # 下限按 kind 分别设（见 metrics_store.MIN_ROWS）：停牌那类必须是 0，
 # 没有任何股票停牌的交易日是完全正常的。
 MIN_MARKET_ROWS = 1000
@@ -87,7 +87,7 @@ def relevant_codes(with_status: bool = False):
     K线库是自动扩张的：某只标的一旦被分析过就会进库，之后它的指标也
     跟着开始收，不用手工维护名单。
 
-    名单会落库。ETF 成分股要向中转查，那一步失败过一次就会让名单缩水
+    名单会落库。ETF 成分股要向东财查，那一步失败过一次就会让名单缩水
     几十只，而缩水是完全静默的 —— 实测 7 月因此只收了 147 只（2~6 月
     都是 187 只），ETF 的资金流因子直接变成「无数据」。所以：查全了就
     更新基线，没查全就用基线兜底，绝不让一次抖动改变收集范围。
@@ -131,11 +131,11 @@ def relevant_codes(with_status: bool = False):
     # 实测 90 只标的里 85 只形似 ETF，每只查成分股要 8~12 秒，冷启动就是
     # 850 秒（还会顺带把八百多只成分股拉进收集范围）。而真正需要成分股
     # 资金流的是持仓那几只，选股候选只是过一眼。
-    # 成分股优先走东财，不再取决于中转配没配。
-    from backend.engine import news_relay
+    # 成分股走东财直连。
+    from backend.engine import company_news
     for c in [x for x in core if x[:2] in ("51", "56", "58", "15", "16")]:
         try:
-            holds = news_relay.etf_constituents(c, top=10)
+            holds = company_news.etf_constituents(c, top=10)
         except Exception as e:
             logger.warning("展开 %s 成分股失败: %s", c, e)
             complete = False
@@ -171,11 +171,10 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
     批量取仍然是 1 次调用（比按标的逐个取省两个数量级），过滤只发生在
     落库前 —— 省的是硬盘，不是请求数。
 
-    先官方后中转。资金流会进因子评分，官方是数据源本身、中转是第三方转手，
-    能走官方就没有理由走中转 —— 实测中转的 net_mf_amount 字段和同行分项
-    自相矛盾（见 metrics_store.KINDS），而且两个中转的 token 都会过期。
+    数据全部走 Tushare 官方。第三方中转已于 2026-08 移除（两家 token
+    过期且不再续），官方给不够就直接报错，不拿残缺数据冒充完整数据。
     """
-    from backend.engine import metrics_store, news_relay, tushare_pro
+    from backend.engine import metrics_store, tushare_pro
     params = {"trade_date": date.replace("-", "")}
     floor = metrics_store.MIN_ROWS.get(kind, MIN_MARKET_ROWS)
     rows: list[dict] = []
@@ -185,14 +184,12 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
             rows = tushare_pro.call(api, params)
             got_official = True
         except Exception as e:
-            logger.debug("官方 %s %s 失败，转中转: %s", api, date, str(e)[:80])
+            logger.debug("官方 %s %s 失败: %s", api, date, str(e)[:80])
     # floor 为 0 的类别（停牌）只要官方答应过就采用，哪怕是空的 ——
     # 「今天没有停牌股」和「没取到数据」必须区分开。
     if not (got_official and len(rows) >= floor):
-        if api not in news_relay._GUARDED:
-            # 中转本来就没开放这个接口，别去撞白名单再抛一个看不懂的错
-            raise RuntimeError(f"{api}: 官方未返回足够数据，且中转不提供该接口")
-        rows = news_relay._raw_call(api, params, min_rows=floor)
+        raise RuntimeError(
+            f"{api}: 官方未返回足够数据（{len(rows)} 行，要求 {floor}）")
     keep = relevant_codes()
     if not keep:
         return rows
@@ -216,7 +213,7 @@ def ingest_day(date: str | None = None) -> dict:
         except Exception as e:
             out[kind] = {"error": str(e)[:90]}
             continue
-        n = metrics_store.save(kind, rows, src="relay")
+        n = metrics_store.save(kind, rows, src="tushare")
         out[kind] = {"取到": len(rows), "入库": n}
         time.sleep(THROTTLE)
     return out
@@ -271,7 +268,7 @@ def backfill(days: int = 180, kinds: list[str] | None = None,
                 time.sleep(THROTTLE)
                 continue
             streak = 0
-            n = metrics_store.save(kind, rows, src="relay")
+            n = metrics_store.save(kind, rows, src="tushare")
             done[kind]["days"] += 1
             done[kind]["rows"] += n
             time.sleep(THROTTLE)

@@ -47,10 +47,9 @@ def _etf_flow_from_constituents(symbol: str, as_of_date: str | None) -> dict | N
     的资金面。按持仓权重加权各成分股的净占比，得到的是同一量纲的指标。
     """
     try:
-        from backend.engine import metrics_store, news_relay
-        # 不再用 news_relay.enabled() 把门 —— 那查的是中转有没有配，
-        # 而成分股现在优先走东财，没配中转照样能拿到。
-        holds = news_relay.etf_constituents(symbol, top=10)
+        from backend.engine import metrics_store, company_news
+        # 成分股走东财直连，不依赖任何第三方中转。
+        holds = company_news.etf_constituents(symbol, top=10)
         if not holds:
             return None
         tot_w = pct_sum = amt_sum = 0.0
@@ -147,8 +146,7 @@ def _flow_from_row(symbol: str, row: dict) -> dict | None:
         return None
     real = _turnover_from_bars(symbol, row.get("date", ""))
     if real and abs(turnover - real) / real > _MAX_TURNOVER_DEV:
-        # 中转是受控接口，说好了调用方要校验。这里就是那道校验：成交额
-        # 和自己的 K线库差太多，说明这行数据不对，不能拿去投票。
+        # 成交额和自己的 K线库差太多，说明这行数据不对，不能拿去投票。
         logger.info("资金流数据存疑 %s %s：成交额 %.2f亿 vs K线 %.2f亿，不采用",
                     symbol, row.get("date"), turnover / 1e8, real / 1e8)
         return None

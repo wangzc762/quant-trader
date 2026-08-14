@@ -144,7 +144,7 @@ class FundFlowPctTest(unittest.TestCase):
                                msg="必须以分项为准")
 
     def test_rejected_when_turnover_disagrees_with_bars(self):
-        """中转是受控接口，成交额和自己的 K线库差太多就不能用。"""
+        """成交额和自己的 K线库差太多就不能用（口径校验）。"""
         self.assertIsNone(self._flow(bars_turnover=300e8),
                           "差 3 倍还采用的话，等于没有校验")
 
@@ -183,7 +183,7 @@ class EtfFlowTest(unittest.TestCase):
     不做这个的话八因子对 ETF 组合永远只有七个。"""
 
     def test_weighted_by_holdings(self):
-        from backend.engine import fund_flow as ff, news_relay, metrics_store
+        from backend.engine import fund_flow as ff, company_news, metrics_store
 
         holds = [{"code": "600519", "weight": 60.0},
                  {"code": "000858", "weight": 30.0},
@@ -197,10 +197,9 @@ class EtfFlowTest(unittest.TestCase):
                            sell_elg_amount=20e4, sell_lg_amount=20e4,
                            sell_md_amount=25e4, sell_sm_amount=35e4),
         }
-        saved = (news_relay.enabled, news_relay.etf_constituents,
+        saved = (company_news.etf_constituents,
                  metrics_store.get, ff._turnover_from_bars)
-        news_relay.enabled = lambda: True
-        news_relay.etf_constituents = lambda code, top=6: holds
+        company_news.etf_constituents = lambda code, top=6: holds
         metrics_store.get = lambda kind, code, as_of=None, **kw: rows.get(code)
         ff._turnover_from_bars = lambda code, date: 0.0
         try:
@@ -210,22 +209,20 @@ class EtfFlowTest(unittest.TestCase):
             self.assertAlmostEqual(r["net_pct"], 6.2, places=1)
             self.assertIn("3只", r["source"])
         finally:
-            (news_relay.enabled, news_relay.etf_constituents,
+            (company_news.etf_constituents,
              metrics_store.get, ff._turnover_from_bars) = saved
 
     def test_too_few_holdings_returns_none(self):
         """只有一两只成分股有数据时不硬凑 —— 代表不了一篮子。"""
-        from backend.engine import fund_flow as ff, news_relay, metrics_store
-        saved = (news_relay.enabled, news_relay.etf_constituents, metrics_store.get)
-        news_relay.enabled = lambda: True
-        news_relay.etf_constituents = lambda code, top=6: [
+        from backend.engine import fund_flow as ff, company_news, metrics_store
+        saved = (company_news.etf_constituents, metrics_store.get)
+        company_news.etf_constituents = lambda code, top=6: [
             {"code": "600519", "weight": 50.0}, {"code": "000858", "weight": 50.0}]
         metrics_store.get = lambda kind, code, as_of=None, **kw: _row()
         try:
             self.assertIsNone(ff._etf_flow_from_constituents("512690", None))
         finally:
-            (news_relay.enabled, news_relay.etf_constituents,
-             metrics_store.get) = saved
+            (company_news.etf_constituents, metrics_store.get) = saved
 
 
 class RelevantCodesTest(unittest.TestCase):
@@ -242,30 +239,29 @@ class RelevantCodesTest(unittest.TestCase):
         mi._codes_cache = None
 
     def _stub(self, etf_ok: bool, baseline: set):
-        from backend.engine import metrics_ingest as mi, news_relay
+        from backend.engine import metrics_ingest as mi, company_news
         import backend.config as cfg
         import backend.mysql_db as mdb
         self._more = (cfg.get_watchlist, mdb.get_holdings,
-                      news_relay.enabled, news_relay.etf_constituents)
+                      company_news.etf_constituents)
         cfg.get_watchlist = lambda: [{"code": "512690"}]
         mdb.get_holdings = lambda *a, **k: []
-        news_relay.enabled = lambda: True
 
         def cons(code, top=6):
             if not etf_ok:
-                raise RuntimeError("中转抖了")
+                raise RuntimeError("东财抖了")
             return [{"code": "600519"}, {"code": "000858"}]
-        news_relay.etf_constituents = cons
+        company_news.etf_constituents = cons
         self.saved_base = list(baseline)
         mi._baseline = lambda: set(self.saved_base)
         mi._save_baseline = lambda c: self.saved_base.clear() or self.saved_base.extend(c)
 
     def _restore(self):
-        from backend.engine import news_relay
+        from backend.engine import company_news
         import backend.config as cfg
         import backend.mysql_db as mdb
         (cfg.get_watchlist, mdb.get_holdings,
-         news_relay.enabled, news_relay.etf_constituents) = self._more
+         company_news.etf_constituents) = self._more
 
     def test_complete_run_updates_baseline(self):
         from backend.engine import metrics_ingest as mi
@@ -318,12 +314,12 @@ class RelevantCodesTest(unittest.TestCase):
             self._restore()
 
 
-class SourcePreferenceTest(unittest.TestCase):
-    """指标数据先官方后中转。
+class OfficialSourceTest(unittest.TestCase):
+    """指标数据只走 Tushare 官方。
 
-    官方是数据源本身，中转是第三方转手 —— 资金流会进因子评分，能走官方
-    就没有理由走中转。实测两个中转的 token 都会过期（2026-08-03 双双失效），
-    而中转的 net_mf_amount 字段本身就和同行分项自相矛盾。
+    第三方中转已于 2026-08 移除（两家 token 过期且不再续）。官方给不够
+    就直接报错，不拿残缺数据冒充完整数据 —— 残缺的一天会被当成已完成，
+    永远补不上。
     """
 
     def setUp(self):
@@ -334,50 +330,38 @@ class SourcePreferenceTest(unittest.TestCase):
         from backend.engine import metrics_ingest as mi
         mi._codes_cache = None
 
-    def _run(self, official, relay):
-        from backend.engine import metrics_ingest as mi, news_relay, tushare_pro
-        saved = (tushare_pro.enabled, tushare_pro.call, news_relay._raw_call)
-        calls = []
+    def _run(self, official):
+        from backend.engine import metrics_ingest as mi, tushare_pro
+        saved = (tushare_pro.enabled, tushare_pro.call)
 
         def _off(api, params, fields=""):
-            calls.append("官方")
             if isinstance(official, Exception):
                 raise official
             return official
 
-        def _rel(api, params, min_rows=0):
-            calls.append("中转")
-            if isinstance(relay, Exception):
-                raise relay
-            return relay
-
         tushare_pro.enabled = lambda: True
         tushare_pro.call = _off
-        news_relay._raw_call = _rel
         try:
-            rows = mi._fetch_day("moneyflow", "2026-07-30")
-            return calls, rows
+            return mi._fetch_day("moneyflow", "2026-07-30")
         finally:
-            (tushare_pro.enabled, tushare_pro.call,
-             news_relay._raw_call) = saved
+            (tushare_pro.enabled, tushare_pro.call) = saved
 
     def _market(self, n):
         return [{"ts_code": "600519.SH", "trade_date": "20260730"}] * n
 
-    def test_official_first_relay_untouched(self):
-        calls, rows = self._run(self._market(5197), self._market(60))
-        self.assertEqual(calls, ["官方"], "官方给全了就不该再碰中转")
+    def test_official_rows_accepted(self):
+        rows = self._run(self._market(5197))
         self.assertEqual(len(rows), 5197)
 
-    def test_falls_back_to_relay_when_official_fails(self):
-        calls, rows = self._run(RuntimeError("频率超限"), self._market(5197))
-        self.assertEqual(calls, ["官方", "中转"])
-        self.assertEqual(len(rows), 5197)
+    def test_official_failure_raises(self):
+        """官方失败就直接报错，让上层按「今天没收到」处理。"""
+        with self.assertRaises(RuntimeError):
+            self._run(RuntimeError("频率超限"))
 
-    def test_official_truncated_also_falls_back(self):
+    def test_official_truncated_raises(self):
         """官方返回得太少同样按截断处理，不能当成「今天就这么点」。"""
-        calls, _ = self._run(self._market(60), self._market(5197))
-        self.assertEqual(calls, ["官方", "中转"])
+        with self.assertRaises(RuntimeError):
+            self._run(self._market(60))
 
 
 class ThinDayTest(unittest.TestCase):

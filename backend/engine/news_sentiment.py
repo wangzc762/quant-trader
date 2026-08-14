@@ -120,22 +120,20 @@ _NEWS_CIRCUIT_THRESHOLD = 3
 _NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
 
 
-def _fetch_from_relay(symbol: str, query: str, instrument_type: str | None) -> list[dict]:
-    """从中转拿公告。行业新闻已经由新闻库覆盖，这里只取库里没有的东西。
+def _fetch_announcements(symbol: str, instrument_type: str | None) -> list[dict]:
+    """取公司公告（东财直连）。行业新闻已经由新闻库覆盖，这里只取库里没有的。
 
     ETF 走「重仓股公告」—— 这才是你要的行业巨头信息。以前只能拿行业关键词
     去搜（酒ETF→搜「酒」），现在能直接查它重仓的茅台/五粮液/泸州老窖的公告。
     """
     try:
-        from backend.engine import news_relay
-        if not news_relay.enabled():
-            return []
+        from backend.engine import company_news
         if instrument_type in ("etf_broad", "etf_sector"):
-            return news_relay.leader_news(symbol, top=4, per=3)
+            return company_news.leader_news(symbol, top=4, per=3)
         # 个股：自己的公告
-        return news_relay.announcements(news_relay.to_ts_code(symbol), limit=8)
+        return company_news.announcements(company_news.to_ts_code(symbol), limit=8)
     except Exception as e:
-        logger.info("中转公告不可用 %s: %s", symbol, str(e)[:80])
+        logger.info("公告不可用 %s: %s", symbol, str(e)[:80])
         return []
 
 
@@ -143,7 +141,7 @@ def _from_news_store(query: str) -> list[dict]:
     """从本地新闻库按关键词检索。
 
     这是解决「新闻少、不全」的关键：各源单次只给一个快照（东财 10 条、
-    快讯 20 条、中转会静默返空），而库里的量是累积的 —— 跑一周就有一周。
+    快讯 20 条），而库里的量是累积的 —— 跑一周就有一周。
     顺带触发一次汇集，把新的收进来（15 分钟内重复调用会自动跳过）。
     """
     try:
@@ -184,24 +182,24 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         if time.time() - ts < _NEWS_CACHE_TTL:
             return headlines
 
-    # ── 三路合并：本地新闻库 + 中转公告 + 东财 ─────────────────
-    # 单一来源撑不起「新闻要全」：东财关键词 10 条且常被限流，中转 800 条/天
-    # 但会静默返回空，快讯各源 20 条。所以三路都取、合并去重 ——
-    # 新闻库是累积量（跑越久越全），公告是中转独有，东财补关键词相关度。
-    relay = _from_news_store(query) + _fetch_from_relay(symbol, query, instrument_type)
+    # ── 三路合并：本地新闻库 + 东财公告 + 东财关键词 ─────────────
+    # 单一来源撑不起「新闻要全」：东财关键词 10 条且常被限流，快讯各源
+    # 20 条。所以三路都取、合并去重 —— 新闻库是累积量（跑越久越全），
+    # 公告按标的从东财拿，东财关键词补相关度。
+    base = _from_news_store(query) + _fetch_announcements(symbol, instrument_type)
 
-    # 熔断：东财连续失败超阈值就不再打它，但中转的结果照样要用
+    # 熔断：东财连续失败超阈值就不再打它，但已拿到的结果照样要用
     if _news_consecutive_fails >= _NEWS_CIRCUIT_THRESHOLD:
-        if relay:
-            _news_cache[cache_key] = (relay, time.time())
-        return relay
+        if base:
+            _news_cache[cache_key] = (base, time.time())
+        return base
 
     try:
         from backend.engine.akshare_client import stock_news_em
         df = stock_news_em(symbol=query)
         _news_consecutive_fails = 0  # 成功，重置
 
-        results = list(relay)
+        results = list(base)
         seen = {n["title"] for n in results if n.get("title")}
         fresh = []
         if df is not None and not df.empty:
@@ -235,9 +233,9 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
         else:
             logger.info("新闻拉取失败 %s（%d/%d）: %s",
                         symbol, _news_consecutive_fails, _NEWS_CIRCUIT_THRESHOLD, e)
-        # 东财挂了不代表没新闻 —— 中转已经拿到的照样用
-        _news_cache[cache_key] = (relay, time.time())
-        return relay
+        # 东财挂了不代表没新闻 —— 新闻库和公告已经拿到的照样用
+        _news_cache[cache_key] = (base, time.time())
+        return base
 
 
 # ═══════════════════════════════════════════════════════════════════════
