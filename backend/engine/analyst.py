@@ -140,7 +140,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             except Exception:
                 pass
             final_up, upgrade = signal_history.enforce_ceiling(
-                str(action), score, news_score=news_guard.get("score"),
+                action.value, score, news_score=news_guard.get("score"),
                 headlines=news_guard.get("headlines"))
             if upgrade:
                 action = action_map.get(final_up, Action.HOLD)
@@ -153,6 +153,14 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                                   f"以满足风控门槛）")
                     confidence = bumped
                 logger.warning("%s %s", stock_code, upgrade)
+            # 评分过线的「买入」置信度保底：复盘校准会让模型诚实压置信度，
+            # 不能因此被风控拦下（与升级规则对称）
+            confidence, guard_note = signal_history.buy_confidence_guard(
+                action.value, score, confidence,
+                get_config().get("risk", {}).get("min_confidence", 0.65))
+            if guard_note:
+                reasoning += guard_note
+                logger.warning("%s %s", stock_code, guard_note.strip("（）"))
         except Exception as e:
             logger.debug("因子对照失败 %s: %s", stock_code, e)
 
@@ -416,8 +424,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     try:
         from backend.engine import signal_history
         # 与 enforce_floor 对称：评分过线、新闻无重大利空时，「持有」升「买入」。
+        # 注意传 action.value（字符串）—— str(action) 是 "Action.HOLD"，永不会匹配。
         final_up, upgrade = signal_history.enforce_ceiling(
-            str(action), tech.get("score"),
+            action.value, tech.get("score"),
             news_score=news.get("score"), headlines=news.get("headlines"))
         if upgrade:
             action = action_map.get(final_up, Action.HOLD)
@@ -432,6 +441,19 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             logger.warning("[快速分析] %s %s", code, upgrade)
     except Exception as e:
         logger.debug("[快速分析] %s 升级判定失败: %s", code, e)
+
+    try:
+        from backend.engine import signal_history
+        # 评分过线的「买入」置信度保底（对称于升级规则）：复盘校准会让
+        # 模型诚实压低置信度，不能因此被风控拦下
+        confidence, guard_note = signal_history.buy_confidence_guard(
+            action.value, tech.get("score"), confidence,
+            get_config().get("risk", {}).get("min_confidence", 0.65))
+        if guard_note:
+            reasoning += guard_note
+            logger.warning("[快速分析] %s %s", code, guard_note.strip("（）"))
+    except Exception as e:
+        logger.debug("[快速分析] %s 买入保底判定失败: %s", code, e)
 
     signal = Signal(
         stock_code=code, action=action,

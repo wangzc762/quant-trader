@@ -266,6 +266,68 @@ class UpgradeConfidenceTest(unittest.TestCase):
         self.assertLessEqual(sh.upgrade_confidence(0.99, 0.99), 1.0)
 
 
+class BuyConfidenceGuardTest(unittest.TestCase):
+    """评分过线的买入置信度保底。
+
+    实测：复盘校准让模型诚实压低置信度（512890 评分 0.637 判买入只给
+    0.55），随后被 min_confidence 拦截 —— 校准的诚实反而把规则支持的
+    买入废掉。评分过线的买入机械抬到门槛之上。
+    """
+
+    def test_over_line_buy_bumped(self):
+        conf, note = sh.buy_confidence_guard("买入", 0.637, 0.55, 0.65)
+        self.assertGreaterEqual(conf, 0.65)
+        self.assertIn("已过买入线", note)
+
+    def test_under_line_buy_untouched(self):
+        """评分没过的买入不动 —— 那本来就该被拦。"""
+        conf, note = sh.buy_confidence_guard("买入", 0.55, 0.55, 0.65)
+        self.assertEqual(conf, 0.55)
+        self.assertEqual(note, "")
+
+    def test_high_conf_untouched(self):
+        conf, note = sh.buy_confidence_guard("买入", 0.7, 0.8, 0.65)
+        self.assertEqual(conf, 0.8)
+        self.assertEqual(note, "")
+
+    def test_sell_and_hold_untouched(self):
+        self.assertEqual(sh.buy_confidence_guard("卖出", 0.7, 0.9, 0.65)[0], 0.9)
+        self.assertEqual(sh.buy_confidence_guard("持有", 0.7, 0.5, 0.65)[0], 0.5)
+
+    def test_missing_score_untouched(self):
+        self.assertEqual(sh.buy_confidence_guard("买入", None, 0.55, 0.65)[0], 0.55)
+
+
+class EnumToleranceTest(unittest.TestCase):
+    """踩过的坑：str(Action.HOLD) 是 'Action.HOLD'，与「持有」永不相等。
+
+    enforce_ceiling 在生产环境因此沉默过 —— 所有接受动作参数的函数
+    必须同时容忍字符串和 Action 枚举。
+    """
+
+    def test_action_str_normalizes_enum(self):
+        from backend.models import Action
+        self.assertEqual(sh._action_str(Action.HOLD), "持有")
+        self.assertEqual(sh._action_str(Action.BUY), "买入")
+        self.assertEqual(sh._action_str("持有"), "持有")
+
+    def test_ceiling_accepts_enum(self):
+        from backend.models import Action
+        act, note = sh.enforce_ceiling(Action.HOLD, 0.72)
+        self.assertEqual(act, "买入")
+        self.assertIn("自动升级", note)
+
+    def test_floor_accepts_enum(self):
+        from backend.models import Action
+        self.assertEqual(sh.enforce_floor(Action.BUY, 0.5)[0], "持有")
+
+    def test_buy_guard_accepts_enum(self):
+        from backend.models import Action
+        conf, note = sh.buy_confidence_guard(Action.BUY, 0.7, 0.55, 0.65)
+        self.assertGreaterEqual(conf, 0.65)
+        self.assertIn("已过买入线", note)
+
+
 class PromptRuleTest(unittest.TestCase):
 
     def test_rule_demands_explanation(self):

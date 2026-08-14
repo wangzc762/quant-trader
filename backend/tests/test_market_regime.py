@@ -49,9 +49,12 @@ class RegimeTest(unittest.TestCase):
     def setUp(self):
         mr._cache = None
         self._load = mr._load_bars
+        self._breadth = mr._breadth
+        mr._breadth = lambda: None     # 隔离真实市场宽度数据
 
     def tearDown(self):
         mr._load_bars = self._load
+        mr._breadth = self._breadth
         mr._cache = None
 
     def _run(self, closes):
@@ -91,6 +94,39 @@ class RegimeTest(unittest.TestCase):
         r = self._run([4000 - i * 8 for i in range(90)])
         self.assertIn("沪深300", r["reason"])
         self.assertIn("MA20", r["reason"])
+
+
+class BreadthTest(unittest.TestCase):
+    """市场宽度只降级不升级：普跌时即便指数走好也要压档或防御。"""
+
+    def setUp(self):
+        mr._cache = None
+        self._load = mr._load_bars
+        self._breadth = mr._breadth
+        mr._load_bars = lambda: (_bars([3000 + i * 8 for i in range(90)]), "测试")
+
+    def tearDown(self):
+        mr._load_bars = self._load
+        mr._breadth = self._breadth
+        mr._cache = None
+
+    def test_extreme_breadth_forces_defense(self):
+        """上涨标的不到 20% —— 指数在涨也必须暂停开仓。"""
+        mr._breadth = lambda: 0.15
+        r = mr.get_regime(force=True)
+        self.assertEqual(r["regime"], "防御")
+        self.assertFalse(r["allow_buy"])
+
+    def test_weak_breadth_caps_at_neutral(self):
+        mr._breadth = lambda: 0.30
+        r = mr.get_regime(force=True)
+        self.assertEqual(r["regime"], "中性")
+        self.assertEqual(r["position_scale"], 0.5)
+
+    def test_healthy_breadth_no_downgrade(self):
+        mr._breadth = lambda: 0.60
+        r = mr.get_regime(force=True)
+        self.assertEqual(r["regime"], "进攻")
 
 
 class RiskIntegrationTest(unittest.TestCase):

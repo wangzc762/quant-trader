@@ -89,6 +89,16 @@ def last_action(code: str) -> tuple[str, float, int] | None:
     return h[0]["结论"], float(h[0].get("置信") or 0), hrs
 
 
+def _action_str(action) -> str:
+    """动作参数归一化。
+
+    踩过坑：调用方传 Action 枚举时 str(Action.HOLD) 是 "Action.HOLD"，
+    和 "持有" 永不相等 —— enforce_ceiling 在生产环境因此沉默过一整天。
+    这里统一取 .value，字符串原样返回。
+    """
+    return getattr(action, "value", str(action or ""))
+
+
 def reversal_note(code: str, action: str) -> str:
     """本次结论若与上次相反，给一句可见的提示。空字符串表示没反转。
 
@@ -99,7 +109,7 @@ def reversal_note(code: str, action: str) -> str:
     if not prev:
         return ""
     old, conf, hrs = prev
-    if {old, str(action)} != {"买入", "卖出"}:
+    if {old, _action_str(action)} != {"买入", "卖出"}:
         return ""
     when = f"{hrs} 小时前" if 0 <= hrs < 48 else "上次"
     return f"（注意：{when}的结论是{old}（置信{conf:.2f}），本次反转）"
@@ -175,7 +185,7 @@ def divergence_note(action: str, score: float | None) -> str:
         s = float(score)
     except (TypeError, ValueError):
         return ""
-    a = str(action)
+    a = _action_str(action)
     if a == "买入" and s < BUY_MIN:
         return (f"（注意：量化因子综合评分 {s:.3f}，未达买入线 {BUY_MIN}，"
                 f"按本系统规则应为持有）")
@@ -203,7 +213,8 @@ def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
     卖出不降级。拦住卖出会把人锁在下跌里 —— 和大盘择时只拦新开仓是同一个
     道理。买错了少赚，卖不掉是真亏。
     """
-    if str(action) != "买入" or score is None:
+    action = _action_str(action)
+    if action != "买入" or score is None:
         return action, ""
     try:
         s = float(score)
@@ -237,7 +248,8 @@ def enforce_ceiling(action: str, score: float | None,
     不低于 BUY_NEWS_MIN、标题里没有暴雷/退市/立案/违规/造假/违约类硬利空。
     卖出结论绝不升级 —— 拦住卖出会把人锁在下跌里，买错了少赚、卖不掉是真亏。
     """
-    if str(action) != "持有":
+    action = _action_str(action)
+    if action != "持有":
         return action, ""
     try:
         s = float(score)
@@ -274,6 +286,32 @@ def upgrade_confidence(confidence: float, min_confidence: float) -> float:
     except (TypeError, ValueError):
         gate = 0.65
     return max(conf, min(gate + 0.05, 1.0))
+
+
+def buy_confidence_guard(action: str, score: float | None,
+                         confidence: float, min_confidence: float
+                         ) -> tuple[float, str]:
+    """评分过线的「买入」不该因置信度被风控拦下。
+
+    实测暴露：复盘校准 prompt 让模型诚实压低置信度（512890 评分 0.637
+    判买入、只给 0.55），随后被 min_confidence=0.65 拦截 —— 校准的诚实
+    反而把规则支持的买入废掉了。评分过线的买入机械抬到门槛之上，与
+    enforce_ceiling 的升级逻辑对称；理由里注明抬升是机械保底。
+    """
+    action = _action_str(action)
+    if action != "买入":
+        return confidence, ""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return confidence, ""
+    if s < BUY_MIN:
+        return confidence, ""
+    bumped = upgrade_confidence(confidence, min_confidence)
+    if bumped > confidence:
+        return bumped, (f"（评分 {s:.3f} 已过买入线，置信度由 {confidence:.2f} "
+                        f"抬至 {bumped:.2f} 以满足风控门槛）")
+    return confidence, ""
 
 
 PROMPT_RULE = (
