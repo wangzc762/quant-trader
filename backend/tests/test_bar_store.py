@@ -191,6 +191,11 @@ class BarStoreTest(unittest.TestCase):
         bs.save_bars(CODE, _frame([(STALE + 1, 10.0), (STALE, 10.0)]), src="em")
         orig = tc.last_trading_day
         tc.last_trading_day = lambda *a, **k: _d(0)
+        # 隔离 core 集合：依赖服务器真实持仓/自选的话，测试结果会随
+        # 环境漂移（新服务器有持仓但 K线库为空 → 提示被抑制）。固定为
+        # 测试代码本身，保证任何环境都走到「核心标的陈旧」分支。
+        orig_core = bs._core_codes
+        bs._core_codes = lambda: {CODE}
         try:
             s = bs.staleness()
             self.assertTrue(s.get("available"))
@@ -200,6 +205,7 @@ class BarStoreTest(unittest.TestCase):
             dates = [x["last"] for x in s.get("oldest", [])]
             self.assertEqual(dates, sorted(dates), "oldest 该是最旧的在前")
         finally:
+            bs._core_codes = orig_core
             tc.last_trading_day = orig
 
     def test_settled_amount_missing_bar(self):
