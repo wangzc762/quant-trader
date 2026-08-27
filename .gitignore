@@ -50,3 +50,6 @@ config/config.yaml
 
 # 鏁版嵁澶囦唤
 backups/
+
+# 服务器本地覆盖（端口/数据库凭证，含敏感信息）
+docker-compose.override.yml
