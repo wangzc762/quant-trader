@@ -482,6 +482,38 @@ class MultiRoundAllocationTest(unittest.TestCase):
         doc = {"candidates": out}
         screener._check_screening_invariants(doc, _ctx(), 0.2, 5, 0.7, 100)
 
+    def test_ai_veto_syncs_top_conclusion(self):
+        """P2-3：AI 否决后，顶部 stable_codes / 执行顺序不再包含被否决标的。"""
+        from backend.engine.screener import _multi_round_conclusion
+        rows = [
+            _row("600001", 10.0, score=.9, qty=2000, amount=20000.0, can_buy=True),
+            _row("600002", 10.0, score=.8, qty=1000, amount=10000.0, can_buy=True),
+        ]
+        for r in rows:
+            r["multi_round"] = {"decision": "优先买入", "reason": "多轮稳定",
+                                "ai_decision": None, "ai_reason": None}
+        ai = {
+            "ai_summary": "综合结论",
+            "execution_order": ["600001", "600002"],   # AI 原样列了两个
+            "candidate_reviews": [
+                {"code": "600001", "ai_decision": "暂不采用", "ai_reason": "基本面转弱"},
+                {"code": "600002", "ai_decision": "优先买入", "ai_reason": "趋势完好"},
+            ],
+        }
+        comparison, vetoed = _merge_ai_multi_round_review(
+            {"conclusion": "程序结论"}, rows, ai)
+        self.assertEqual(vetoed, {"600001"})
+        # 执行顺序只保留最终可买的标的
+        self.assertEqual(comparison["execution_order"], ["600002"])
+        # 顶部结论分组以最终可执行状态为准：600001 不进 stable，归入观察组
+        final = _multi_round_conclusion(rows, 3, 3)
+        self.assertNotIn("600001", final["stable_codes"])
+        self.assertNotIn("600001", final["watch_codes"])
+        self.assertIn("600001", final["cautious_codes"])
+        self.assertIn("600002", final["stable_codes"])
+        # 分组后文本与分组一致：有 stable 时 lead 文案能体现
+        self.assertTrue(final["stable_codes"])
+
 
 class _FakeFindOne:
     def __init__(self, doc):
@@ -647,15 +679,77 @@ class TaskTruthTest(unittest.TestCase):
         finally:
             progress._current = None
 
+    def test_screen_and_deep_exclusive_same_mode(self):
+        """P1：普通选股 → 深度选股 → 普通选股（同模式）只允许第一个。
+
+        任务槽位按模式统一互斥，任何 stage 组合都不能互相覆盖进度。
+        """
+        from backend.engine import progress
+        progress._current = None
+        progress._history.clear()
+        try:
+            self.assertIsNotNone(progress.start_task(
+                "normal-1", "screening", "sim", 1, "普通选股"))
+            # 深度选股：同一模式 → 拒绝
+            self.assertIsNone(progress.start_task(
+                "deep-1", "screen-deep", "sim", 3, "深度选股"))
+            # 再次普通选股：仍然拒绝
+            self.assertIsNone(progress.start_task(
+                "normal-2", "screening", "sim", 1, "普通选股再触发"))
+            # 不同模式互不影响
+            self.assertIsNotNone(progress.start_task(
+                "normal-real", "screening", "real", 1, "实盘选股"))
+            self.assertEqual(progress.get_current()["task_id"], "normal-real")
+        finally:
+            progress._current = None
+
+    def test_finish_broadcasts_done_snapshot_not_null(self):
+        """P2：任务完成/失败时广播已结束任务的快照，而不是 data:null。
+
+        前端收不到 done/error 会导致完成通知与实时历史更新失效。
+        """
+        from unittest import mock as _mock
+        from backend.engine import progress
+        progress._current = None
+        progress._history.clear()
+        messages = []
+        real_broadcast = None
+        try:
+            import backend.ws as ws_mod
+            real_broadcast = ws_mod.broadcast
+            ws_mod.broadcast = lambda msg: messages.append(msg)
+            progress.start_task("screen", "screening", "sim", 1, "go")
+            progress.finish_task("选股完成", task_id="screen")
+            self.assertEqual(len(messages), 2)             # start + done
+            done = messages[-1]
+            self.assertIsNotNone(done["data"])
+            self.assertEqual(done["data"]["status"], "done")
+            self.assertEqual(done["data"]["task_id"], "screen")
+            self.assertIsNone(progress.get_current())      # 槽位已释放
+            # 失败路径同样广播 error 快照
+            progress.start_task("screen2", "screen-deep", "sim", 3, "go2")
+            progress.fail_task("失败了", task_id="screen2")
+            last = messages[-1]
+            self.assertIsNotNone(last["data"])
+            self.assertEqual(last["data"]["status"], "error")
+            self.assertEqual(last["data"]["task_id"], "screen2")
+        finally:
+            progress._current = None
+            if real_broadcast is not None:
+                import backend.ws as ws_mod
+                ws_mod.broadcast = real_broadcast
+
     def test_finish_with_task_id_does_not_clear_newer_task(self):
         from backend.engine import progress
         progress._current = None
         progress._history.clear()
         try:
+            # 同模式互斥后，可并存的只有跨模式任务；
+            # 旧任务（sim 选股）收尾不得误清新任务（real 分析）
             self.assertIsNotNone(
                 progress.start_task("old", "screening", "sim", 1, "a"))
             self.assertIsNotNone(
-                progress.start_task("new", "analyzing", "sim", 1, "b"))
+                progress.start_task("new", "analyzing", "real", 1, "b"))
             progress.finish_task("旧任务收尾", task_id="old")
             cur = progress.get_current()
             self.assertIsNotNone(cur)              # 旧任务收尾不误清新任务

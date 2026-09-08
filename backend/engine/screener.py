@@ -794,15 +794,12 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
 
     codes = [r.get("code") for r in final_out if r.get("code")]
     conclusion = _multi_round_conclusion(final_out, len(snapshots), rounds)
-    if failed_rounds:
-        conclusion["failed_rounds"] = failed_rounds
-        conclusion["conclusion"] = (
-            f"有 {len(failed_rounds)} 轮执行失败（第 {'、'.join(map(str, failed_rounds))} 轮），"
-            f"以下结论基于剩余 {len(snapshots)} 轮。{conclusion.get('conclusion', '')}")
     ai_review = _llm_multi_round_review(final_out, conclusion, mode, len(snapshots), rounds)
     vetoed: set[str] = set()
+    has_ai_summary = False
     if ai_review:
         conclusion, vetoed = _merge_ai_multi_round_review(conclusion, final_out, ai_review)
+        has_ai_summary = bool(conclusion.get("ai_summary"))
     else:
         conclusion["ai_reviewed"] = False
         conclusion["ai_degraded"] = True
@@ -816,6 +813,20 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                                            lot_size=lot_size)
         codes = [r.get("code") for r in final_out if r.get("code")]
         conclusion["ai_vetoed_codes"] = sorted(vetoed)
+    # P2-3：复核（含 AI 否决/重分配）结束后，以最终可执行状态刷新顶部结论分组，
+    # 保证「优先买入/重点观察/执行顺序」里不会出现数量金额已清零的标的；
+    # AI 给过总结文本时保留 AI 文本，否则用程序分组文案
+    regroup = _multi_round_conclusion(final_out, len(snapshots), rounds)
+    conclusion["stable_codes"] = regroup["stable_codes"]
+    conclusion["watch_codes"] = regroup["watch_codes"]
+    conclusion["cautious_codes"] = regroup["cautious_codes"]
+    if not has_ai_summary:
+        conclusion["conclusion"] = regroup["conclusion"]
+    if failed_rounds:
+        conclusion["failed_rounds"] = failed_rounds
+        conclusion["conclusion"] = (
+            f"有 {len(failed_rounds)} 轮执行失败（第 {'、'.join(map(str, failed_rounds))} 轮），"
+            f"以下结论基于剩余 {len(snapshots)} 轮。{conclusion.get('conclusion', '')}")
     extra = {
         "analysis_type": "multi_round",
         "rounds": rounds,
@@ -960,9 +971,25 @@ def _multi_round_decision(stability_score: float, appear_count: int, valid_round
 
 
 def _multi_round_conclusion(rows: list[dict], valid_rounds: int, requested_rounds: int) -> dict:
-    stable = [r for r in rows if r.get("multi_round", {}).get("decision") == "优先买入"]
-    watch = [r for r in rows if r.get("multi_round", {}).get("decision") == "重点观察"]
-    cautious = [r for r in rows if r.get("multi_round", {}).get("decision") in ("谨慎观察", "冲突观察")]
+    """顶部结论分组（P2-3：必须以最终可执行状态为准）。
+
+    - 优先买入组：程序判定优先买入 且 最终 can_buy=True
+      （AI 复核否决的标的 can_buy 已归零，绝不能继续出现在「优先买入」里）；
+    - 重点观察组：判定重点观察 且 can_buy=True；
+    - 谨慎/冲突观察组：判定谨慎/冲突，或程序判定可执行但被 AI 复核否决 / 未放行
+      （这些行数量金额为零，归入观察组并如实呈现）。
+    """
+    stable = [r for r in rows
+              if r.get("multi_round", {}).get("decision") == "优先买入"
+              and r.get("can_buy")]
+    watch = [r for r in rows
+             if r.get("multi_round", {}).get("decision") == "重点观察"
+             and r.get("can_buy")]
+    cautious = [r for r in rows
+                if r.get("multi_round", {}).get("decision") in ("谨慎观察", "冲突观察")
+                or r.get("multi_round", {}).get("ai_vetoed")
+                or (r.get("multi_round", {}).get("decision") in ("优先买入", "重点观察")
+                    and not r.get("can_buy"))]
     if stable:
         lead = "多轮结果存在稳定候选，建议优先关注高频出现且排名靠前的标的。"
     elif watch:
@@ -1145,14 +1172,6 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict],
     risk_notes = ai_review.get("risk_notes")
     if isinstance(risk_notes, list):
         comparison["risk_notes"] = [str(x)[:120] for x in risk_notes[:5] if str(x).strip()]
-    execution_order = ai_review.get("execution_order")
-    if isinstance(execution_order, list):
-        known_codes = {str(r.get("code")) for r in rows}
-        comparison["execution_order"] = [
-            str(code).split(".")[0].zfill(6)
-            for code in execution_order
-            if str(code).split(".")[0].zfill(6) in known_codes
-        ][:8]
 
     # AI 否决级结论：低于可执行线（优先买入/重点观察）都算否决
     VETO_LEVELS = ("暂不采用", "谨慎观察", "冲突观察")
@@ -1194,6 +1213,18 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict],
             if ai_reason and not row.get("multi_round", {}).get("ai_vetoed"):
                 mr["ai_reason"] = ai_reason[:180]
                 row["recommend_reason"] = f"{mr.get('reason', '')} AI复核：{mr['ai_reason']}".strip()
+
+    # P2-3：AI 执行顺序只保留最终可买（未被否决/未放行）的标的；
+    # 必须在 candidate_reviews 处理之后过滤，才能看到被否决后的 can_buy
+    execution_order = ai_review.get("execution_order")
+    if isinstance(execution_order, list):
+        buyable_codes = {str(r.get("code")) for r in rows if r.get("can_buy")}
+        comparison["execution_order"] = [
+            str(code).split(".")[0].zfill(6)
+            for code in execution_order
+            if str(code).split(".")[0].zfill(6) in buyable_codes
+        ][:8]
+
     comparison["ai_reviewed"] = True
     return comparison, vetoed
 

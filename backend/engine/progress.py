@@ -48,14 +48,17 @@ def start_task(task_id: str, stage: str, mode: str, total: int,
                message: str = "") -> Optional[TaskProgress]:
     """原子占用任务槽位。
 
-    P2-1：检查+登记在同一把锁内完成。同 (stage, mode) 已有任务在运行时
-    返回 None（未登记、不覆盖他人进度），调用方应拒绝本次启动。
+    P2-1/P1：检查+登记在同一把锁内完成。同一模式下任何任务（普通选股、
+    深度选股、盘前分析共用一条进度条/一档内存进度）都互斥 —— 普通 → 深度
+    → 普通 连续启动只会第一个成功。占用失败返回 None（未登记、不覆盖他人
+    进度），调用方应拒绝本次启动。
     """
     global _current
     with _lock:
-        if _current is not None and _current.stage == stage and _current.mode == mode:
-            logger.warning("同模式任务已在运行（%s/%s），拒绝重复占用",
-                           stage, mode)
+        if _current is not None and _current.mode == mode:
+            logger.warning(
+                "同模式任务已在运行（%s/%s），拒绝重复占用（当前任务 %s/%s）",
+                stage, mode, _current.stage, _current.mode)
             return None
         _current = TaskProgress(task_id=task_id, stage=stage, mode=mode,
                                 total=total, message=message)
@@ -113,7 +116,8 @@ def finish_task(message: str = "完成", task_id: Optional[str] = None):
         if len(_history) > 10:
             _history.pop(0)
         _current = None
-    _push()
+        snapshot = _asdict(done)   # P2：广播已结束任务的快照，而不是 null
+    _push(snapshot=snapshot)
 
 
 def fail_task(message: str = "失败", task_id: Optional[str] = None):
@@ -132,7 +136,8 @@ def fail_task(message: str = "失败", task_id: Optional[str] = None):
         if len(_history) > 10:
             _history.pop(0)
         _current = None
-    _push()
+        snapshot = _asdict(done)   # P2：广播已结束任务的快照，而不是 null
+    _push(snapshot=snapshot)
 
 
 def screen_task_busy(mode: str) -> bool:
@@ -169,10 +174,17 @@ def _asdict(t: TaskProgress) -> dict:
     }
 
 
-def _push():
-    """通过 WS 推送当前进度。"""
+def _push(snapshot: Optional[dict] = None):
+    """通过 WS 推送当前进度。
+
+    snapshot 用于任务结束瞬间：清空 _current 后仍要把已结束任务的
+    done/error 快照发给前端（否则前端只收到 data:null，完成通知/历史
+    更新全部丢失）。
+    """
     try:
         from backend.ws import broadcast
-        broadcast({"type": "progress", "data": _asdict(_current) if _current else None})
+        data = snapshot if snapshot is not None \
+            else (_asdict(_current) if _current else None)
+        broadcast({"type": "progress", "data": data})
     except Exception as e:
         logger.debug(f"progress push 失败: {e}")
