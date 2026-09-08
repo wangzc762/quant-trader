@@ -286,6 +286,17 @@ async function loadFeedStatus() {
   } catch {}
 }
 
+// 加载指定模式的进度/历史（按请求发起时的模式保存：结果归属发起模式，
+// 快速连续切换时不会被旧响应污染其他模式的分桶）
+async function loadProgressFor(mode) {
+  try {
+    const res = await fetch('/api/progress?mode=' + mode)
+    const data = await res.json()
+    if (data.current) progressStore.update(data.current)
+    progressStore.loadHistory(data.history || [], mode)
+  } catch {}
+}
+
 let timer = null
 let feedTimer = null
 onMounted(async () => {
@@ -293,13 +304,9 @@ onMounted(async () => {
   loadFeedStatus()
   loadRegime()
   feedTimer = setInterval(() => { loadFeedStatus(); loadRegime() }, 30000)
-  // 加载历史进度（按当前模式：sim/real 任务互相隔离）
-  try {
-    const res = await fetch('/api/progress?mode=' + modeStore.mode)
-    const data = await res.json()
-    if (data.current) progressStore.update(data.current)
-    progressStore.loadHistory(data.history || [], modeStore.mode)
-  } catch {}
+  loadProgressFor(modeStore.mode)
+  // 切换模式立即补查该模式的任务进度，而不是一直显示空闲直到下一条 WS 消息
+  watch(() => modeStore.mode, m => loadProgressFor(m))
 
   const ws = createWS(msg => {
     if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') {
