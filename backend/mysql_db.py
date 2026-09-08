@@ -175,10 +175,18 @@ def update_account_summary(total_cost: float, total_value: float):
 
 
 def deposit_cash(amount: float):
-    """入金：增加可用资金和累计入金。"""
+    """入金：增加可用资金和累计入金。
+
+    与买卖成交共享同一把账户行锁（账先行 FOR UPDATE），先锁后改，
+    避免与并发出金/成交互相覆盖。
+    """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT available_cash FROM account_summary WHERE id=1 FOR UPDATE")
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError("账户汇总不存在，请先初始化实盘账户")
                 cur.execute("""
                     UPDATE account_summary SET
                         available_cash = available_cash + %s,
@@ -193,11 +201,15 @@ def deposit_cash(amount: float):
 
 
 def withdraw_cash(amount: float):
-    """出金：减少可用资金和累计入金。"""
+    """出金：减少可用资金和累计入金。
+
+    修复“先查后扣”竞态：出金与入金、成交在同一把账户行锁下串行，
+    SELECT ... FOR UPDATE 之后余额不会再被并发成交/出金改写。
+    """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT available_cash FROM account_summary WHERE id=1")
+                cur.execute("SELECT available_cash FROM account_summary WHERE id=1 FOR UPDATE")
                 row = cur.fetchone()
                 cash = float(row["available_cash"] or 0) if row else 0
                 if amount > cash:
@@ -216,7 +228,11 @@ def withdraw_cash(amount: float):
 
 
 def adjust_cash_for_trade(amount: float):
-    """交易时调整可用资金：买入传负数，卖出传正数。"""
+    """交易时调整可用资金：买入传负数，卖出传正数。
+
+    已废弃：实盘成交请走 backend.engine.real_account（同事务原子写入）。
+    本函数独立开一个事务，单独使用会破坏成交原子性，仅保留给旧调用方。
+    """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:

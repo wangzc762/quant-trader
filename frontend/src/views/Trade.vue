@@ -225,7 +225,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { useToastStore } from '../stores/toast'
@@ -243,6 +243,24 @@ const sell= ref({ code:'', price:null, quantity:100, result:null })
 const buying  = ref(false)
 const selling = ref(false)
 const trades  = ref([])
+
+// ── 成交幂等键（A）：同一笔成交重试复用同一键，服务器只记一次；
+//    新成交（成功或改了参数）生成新键
+let buyIdemKey = null
+let sellIdemKey = null
+
+function newIdemKey() {
+  return (crypto?.randomUUID?.()
+    || `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`)
+}
+
+watch(() => [buy.value.code, buy.value.quantity, buy.value.price, buy.value.purchaseDate],
+  () => { buyIdemKey = null })
+watch(() => [sell.value.code, sell.value.quantity, sell.value.price],
+  () => { sellIdemKey = null })
+
+function buyKey() { if (!buyIdemKey) buyIdemKey = newIdemKey(); return buyIdemKey }
+function sellKey() { if (!sellIdemKey) sellIdemKey = newIdemKey(); return sellIdemKey }
 
 // 持仓列表（买/卖用）
 const simPositions  = computed(() => store.portfolio?.positions || [])
@@ -356,10 +374,12 @@ async function executeBuy() {
         price: buy.value.price,
         mode: modeStore.mode,
         purchase_date: buy.value.purchaseDate || undefined,
+        idempotency_key: buyKey(),          // 同笔重试复用，成功后自动换新键
       })
     })
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')
+    buyIdemKey = null                       // 成交成功 → 下一笔是新成交
     const amount = buy.value.price * buy.value.quantity
     trades.value.unshift({
       id: Date.now(), time: new Date().toLocaleTimeString('zh-CN'),
@@ -389,10 +409,12 @@ async function executeSell() {
         quantity: sell.value.quantity,
         price: sell.value.price,
         mode: modeStore.mode,
+        idempotency_key: sellKey(),         // 同笔重试复用，成功后自动换新键
       })
     })
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')
+    sellIdemKey = null                      // 成交成功 → 下一笔是新成交
     const price = sell.value.price || 0
     const amount = price * sell.value.quantity
     trades.value.unshift({

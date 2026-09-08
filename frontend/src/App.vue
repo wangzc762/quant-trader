@@ -170,7 +170,7 @@ async function notifyDone(data) {
   if (data.task_id && data.task_id === _notifiedTask) return   // 防重复
   _notifiedTask = data.task_id
   const modeLabel = data.mode === 'real' ? '实盘' : '模拟'
-  const stageLabel = data.stage === 'screening' ? '选股' : '分析'
+  const stageLabel = (data.stage === 'screening' || data.stage === 'screen-deep') ? '选股' : '分析'
   let body = data.message || `${data.total || 0} 只标的已完成`
   try {
     const t = (await api.getTodayActions(data.mode)).data
@@ -206,7 +206,7 @@ const stripStageLabel = computed(() => {
   const c = progressStore.current
   if (!c) return ''
   const m = c.mode === 'real' ? '实盘' : '模拟'
-  return c.stage === 'screening' ? `${m}·选股中` : `${m}·分析中`
+  return (c.stage === 'screening' || c.stage === 'screen-deep') ? `${m}·选股中` : `${m}·分析中`
 })
 
 const stripCurrentStock = computed(() => {

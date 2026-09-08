@@ -177,7 +177,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     if do_screen:
         update_step("全市场选股", "running", "拉取全市场实时行情...")
         try:
-            screened = run_screening(mode=mode, holdings=real_holdings if mode == "real" else None)
+            screened = run_screening(mode=mode)
             candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
             update_step("全市场选股", "done",
                         f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只")

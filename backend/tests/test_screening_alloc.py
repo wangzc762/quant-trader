@@ -1,0 +1,528 @@
+"""B/C/D/E/F 修复的确定性回归测试（屏蔽行情/LLM/Mongo/MySQL 外网调用）。
+
+覆盖：
+- C：统一账户上下文、预算/单标上限/新开仓名额口径、读取失败降级、跨模块持仓聚合；
+- D：统一评分口径稳定重排、信号冲突先于资金分配并重新分配、组合不变量；
+- B：多轮最终结果统一分配（不机械平均、并集不超预算、观察标的零资金、全部失败显式化）；
+- E：历史快照与当前现金分离，历史记录不被实时账户改写；
+- F：保存失败不伪装成功、任务失败态、重复启动保护。
+"""
+import unittest
+from datetime import datetime
+from unittest import mock
+
+import pandas as pd
+
+from backend.engine import screener
+from backend.engine.screener import (
+    AccountContext, ScreeningInvariantError, ScreeningSaveError,
+    _attach_recommendations, _build_multi_round_doc, _load_account_context,
+    _merge_ai_multi_round_review, _insert_screening_doc, get_latest_screening,
+)
+
+
+def _ctx(**kw) -> AccountContext:
+    base = dict(mode="sim", ok=True, available_cash=100_000.0,
+                total_assets=100_000.0, market_value=0.0, holdings=[], held_count=0)
+    base.update(kw)
+    return AccountContext(**base)
+
+
+def _row(code, price, score=0.8, qty=0, amount=0.0, can_buy=None, detail=None,
+         name="", **extra):
+    """can_buy 默认 None = 不在行里出现（选股新行本来就没有该字段）。"""
+    row = {"code": code, "name": name or code, "price": price, "score": score,
+           "recommend_quantity": qty, "recommend_amount": amount,
+           "detail": detail or {}}
+    if can_buy is not None:
+        row["can_buy"] = can_buy
+    row.update(extra)
+    return row
+
+
+def _df(codes: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(codes)
+
+
+class AccountContextTest(unittest.TestCase):
+
+    def test_real_context_aggregates_modules_and_assets(self):
+        summary = {"available_cash": 12345.0, "total_current_value": 54321.0}
+        holdings = [
+            {"stock_code": "512690", "module": "手动", "count": 100,
+             "current_amount": 1000.0},
+            {"stock_code": "512690", "module": "ETF", "count": 50,
+             "current_amount": 500.0},
+            {"stock_code": "600519", "module": "手动", "count": 10,
+             "current_amount": 15000.0},
+        ]
+        with mock.patch("backend.mysql_db.is_available", return_value=True), \
+             mock.patch("backend.mysql_db.get_account_summary", return_value=summary), \
+             mock.patch("backend.mysql_db.get_holdings", return_value=holdings):
+            ctx = _load_account_context("real")
+        self.assertTrue(ctx.ok)
+        self.assertEqual(ctx.available_cash, 12345.0)
+        self.assertEqual(ctx.total_assets, 66666.0)          # 现金 + 市值，不重复加
+        self.assertEqual(ctx.market_value, 54321.0)
+        by_code = {h["code"]: h for h in ctx.holdings}
+        self.assertEqual(by_code["512690"]["quantity"], 150)  # 跨模块组合口径汇总
+        self.assertEqual(by_code["512690"]["market_value"], 1500.0)
+        self.assertEqual(ctx.held_count, 2)
+
+    def test_real_context_unavailable_fails_fast(self):
+        with mock.patch("backend.mysql_db.is_available", return_value=False):
+            ctx = _load_account_context("real")
+        self.assertFalse(ctx.ok)
+        self.assertIn("不可用", ctx.error)
+
+    def test_sim_context_falls_back_to_cost_when_quotes_fail(self):
+        with mock.patch("backend.storage.get_account",
+                        return_value={"cash": 5000.0, "initial_cash": 10000.0}), \
+             mock.patch("backend.storage.list_positions",
+                        return_value=[{"stock_code": "512690", "quantity": 100,
+                                       "cost_price": 10.0}]), \
+             mock.patch("backend.engine.portfolio.get_portfolio",
+                        side_effect=RuntimeError("行情源断")):
+            ctx = _load_account_context("sim")
+        self.assertTrue(ctx.ok)                               # 现金是权威值，仍算可读
+        self.assertEqual(ctx.total_assets, 6000.0)            # 5000 + 100×10（成本口径）
+        self.assertEqual(ctx.held_count, 1)
+
+    def test_sim_context_no_account_is_degraded(self):
+        with mock.patch("backend.storage.get_account", return_value={}):
+            ctx = _load_account_context("sim")
+        self.assertFalse(ctx.ok)
+
+
+class AllocationCapiTest(unittest.TestCase):
+    """C：预算、单标总上限（按总资产）、新开仓名额、读取失败降级。"""
+
+    def test_budget_and_position_cap(self):
+        # 现金 10 万、总资产 10 万；预算 70% = 7 万；
+        # 单标总持仓上限 = 总资产 × 20% = 2 万 → 价格 10 元/手 1000 元 → 单标最多 20 手
+        df = _df([_row("600001", 10.0, score=0.9),
+                  _row("600002", 10.0, score=0.8),
+                  _row("600003", 10.0, score=0.7)])
+        out = _attach_recommendations(df, _ctx(), max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        by_code = {r["code"]: r for _, r in out.iterrows()}
+        self.assertEqual(by_code["600001"]["recommend_quantity"], 2000)   # 单标上限 20 手
+        self.assertEqual(by_code["600001"]["recommend_amount"], 20000.0)
+        self.assertEqual(by_code["600002"]["recommend_quantity"], 2000)
+        self.assertEqual(by_code["600002"]["recommend_amount"], 20000.0)
+        self.assertEqual(by_code["600003"]["recommend_quantity"], 2000)
+        self.assertEqual(by_code["600003"]["recommend_amount"], 20000.0)
+        total = sum(float(r["recommend_amount"]) for _, r in out.iterrows())
+        self.assertLessEqual(total, 70000.0 + 0.01)                       # 不超本轮预算
+
+    def test_held_stock_addable_only_above_cap(self):
+        # 已持有 A：市值 1.9 万（先加到单标上限 2.98 万 → 可加 1 万）；
+        # B：市值 3 万（已超上限 2.98 万 → 不加仓）
+        holdings = [{"code": "600001", "quantity": 1900, "market_value": 19000.0},
+                    {"code": "600002", "quantity": 3000, "market_value": 30000.0}]
+        ctx = _ctx(holdings=holdings, held_count=2, market_value=49000.0,
+                   total_assets=149000.0)      # 现金 10 万 + 持仓 4.9 万 → 上限 2.98 万
+        df = _df([_row("600001", 10.0, score=0.9),
+                  _row("600002", 10.0, score=0.8),
+                  _row("600003", 10.0, score=0.7)])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        by_code = {r["code"]: r for _, r in out.iterrows()}
+        self.assertEqual(by_code["600001"]["recommend_quantity"], 1000)     # 可加 1 万
+        self.assertTrue(by_code["600001"]["_is_held"])
+        self.assertEqual(by_code["600002"]["recommend_quantity"], 0)       # 超配不加仓
+        self.assertIn("已占仓位达到单标总上限", by_code["600002"]["recommend_reason"])
+        self.assertEqual(by_code["600003"]["recommend_quantity"], 2900)    # 新标的按上限
+
+    def test_new_slots_limited_by_all_held_count(self):
+        # 已持有 2 只（非候选），最多 3 只 → 只剩 1 个新开仓名额
+        holdings = [{"code": "ZZZ1", "quantity": 100, "market_value": 3000.0},
+                    {"code": "ZZZ2", "quantity": 100, "market_value": 3000.0}]
+        ctx = _ctx(holdings=holdings, held_count=2, market_value=6000.0,
+                   total_assets=106000.0)
+        df = _df([_row("600001", 10.0, score=.9), _row("600002", 10.0, score=.8),
+                  _row("600003", 10.0, score=.7), _row("600004", 10.0, score=.6)])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=3, deploy_cash_pct=0.7, lot_size=100)
+        buys = {r["code"]: r for _, r in out.iterrows() if r["can_buy"]}
+        self.assertEqual(len(buys), 1)
+        self.assertEqual(list(buys)[0], "600001")           # 只有评分最高的得分名额
+        blocked = {r["code"]: r for _, r in out.iterrows() if not r["can_buy"]}
+        self.assertIn("达到最多持仓数上限", blocked["600002"]["recommend_reason"])
+
+    def test_context_failure_degrades_entire_pool(self):
+        ctx = AccountContext("sim", False, error="MySQL 不可用")
+        df = _df([_row("600001", 10.0, score=0.9), _row("600002", 10.0, score=0.8)])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        for _, r in out.iterrows():
+            self.assertFalse(r["can_buy"])
+            self.assertEqual(r["recommend_quantity"], 0)
+            self.assertEqual(r["recommend_amount"], 0)
+            self.assertIn("账户数据读取失败", r["recommend_reason"])
+
+    def test_no_mechanical_lot_text_uses_assets_cap(self):
+        ctx = _ctx(total_assets=500000.0)
+        df = _df([_row("600001", 10.0, score=0.9)])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        rule = out.iloc[0]["detail"]["money_rule"]
+        self.assertIn("单标总持仓上限", rule)
+        self.assertIn("按总资产", rule)
+
+
+class RankingAndConflictTest(unittest.TestCase):
+    """D：可比评分重排 + 冲突先于资金分配。"""
+
+    def test_finalize_scores_reorders_by_news(self):
+        df = pd.DataFrame([
+            {"code": "A", "_factor_score": 0.8, "qbot_strategy_score": 0.2,
+             "news_sentiment_score": 0.6, "price": 10.0},
+            {"code": "B", "_factor_score": 0.5, "qbot_strategy_score": 0.8,
+             "news_sentiment_score": 0.9, "price": 10.0},
+        ])
+        out = screener._finalize_comparable_scores(df)
+        # B: 0.55*0.5 + 0.40*0.8 + 0.05*0.9 = 0.275+0.32+0.045 = 0.64
+        # A: 0.55*0.8 + 0.40*0.2 + 0.05*0.6 = 0.44+0.08+0.03 = 0.55
+        self.assertEqual(list(out["code"]), ["B", "A"])
+        self.assertAlmostEqual(out.iloc[0]["score"], 0.64, places=6)
+        self.assertAlmostEqual(out.iloc[1]["score"], 0.55, places=6)
+
+    def _conflict_map_for(self, codes: list[str]):
+        def fake_list_signals(limit=300, mode=None, **kw):
+            return [{"stock_code": c, "action": "卖出", "passed_risk": True,
+                     "confidence": 0.9, "created_at": datetime.now().isoformat(),
+                     "id": i} for i, c in enumerate(codes)]
+        return fake_list_signals
+
+    def test_conflict_before_allocation_frees_budget(self):
+        df = _df([_row("600001", 10.0, score=0.9), _row("600002", 10.0, score=0.8)])
+        with mock.patch("backend.storage.list_signals",
+                        self._conflict_map_for(["600001"])):
+            df2 = screener._apply_recent_signal_conflicts(df, "sim")
+        self.assertFalse(df2.iloc[0]["can_buy"])            # 冲突标的前置清零
+        out = _attach_recommendations(df2, _ctx(), max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        by_code = {r["code"]: r for _, r in out.iterrows()}
+        self.assertFalse(by_code["600001"]["can_buy"])
+        self.assertEqual(by_code["600001"]["recommend_amount"], 0)
+        self.assertIn("降级为观察", by_code["600001"]["recommend_reason"])
+        # 释放的额度按同样约束分给其他合格标的（单标上限 20 手 = 2000 股）
+        self.assertEqual(by_code["600002"]["recommend_quantity"], 2000)
+        self.assertEqual(by_code["600002"]["recommend_amount"], 20000.0)
+
+    def test_all_conflicted_yields_zero_buy(self):
+        df = _df([_row("600001", 10.0, score=0.9), _row("600002", 10.0, score=0.8)])
+        with mock.patch("backend.storage.list_signals",
+                        self._conflict_map_for(["600001", "600002"])):
+            df2 = screener._apply_recent_signal_conflicts(df, "sim")
+        out = _attach_recommendations(df2, _ctx(), max_position_pct=0.2,
+                                      max_stocks=5, deploy_cash_pct=0.7, lot_size=100)
+        self.assertEqual(sum(bool(r["can_buy"]) for _, r in out.iterrows()), 0)
+        self.assertEqual(sum(float(r["recommend_amount"]) for _, r in out.iterrows()), 0)
+
+    def test_invariants_catch_amount_mismatch(self):
+        doc = {"candidates": [_row("600001", 10.0, qty=100, amount=1234.0, can_buy=True)]}
+        with self.assertRaises(ScreeningInvariantError):
+            screener._check_screening_invariants(doc, _ctx(), 0.2, 5, 0.7, 100)
+
+    def test_invariants_catch_budget_overflow(self):
+        doc = {"candidates": [{"code": "600001", "price": 10.0, "can_buy": True,
+                               "recommend_quantity": 8000, "recommend_amount": 80000.0}]}
+        with self.assertRaises(ScreeningInvariantError):
+            screener._check_screening_invariants(doc, _ctx(available_cash=100000.0),
+                                                 0.2, 5, 0.7, 100)   # 预算 7 万 < 8 万
+
+    def test_invariants_pass_healthy_doc(self):
+        doc = {"candidates": [
+            {"code": "600001", "price": 10.0, "can_buy": True,
+             "recommend_quantity": 100, "recommend_amount": 1000.0},
+            {"code": "600002", "price": 10.0, "can_buy": False,
+             "recommend_quantity": 0, "recommend_amount": 0.0},
+        ]}
+        screener._check_screening_invariants(doc, _ctx(), 0.2, 5, 0.7, 100)  # 不抛
+
+
+def _snap(cands: list[dict], round_index: int, screened_at=None) -> dict:
+    return {"candidates": cands, "round_index": round_index,
+            "screened_at": screened_at or datetime.now()}
+
+
+class MultiRoundAllocationTest(unittest.TestCase):
+    """B：多轮统一分配。"""
+
+    def setUp(self):
+        self.no_ai = mock.patch.object(screener, "_llm_multi_round_review",
+                                       return_value=None)
+        self.no_ai.start()
+        self.addCleanup(self.no_ai.stop)
+
+    def _ctx(self, **kw):
+        return _ctx(**kw)
+
+    def test_no_mechanical_average_of_quantities(self):
+        # 第 1 轮建议 100 股、第 2 轮建议 200 股：最终必须是统一分配的结果，
+        # 绝不能机械平均成 150 股
+        snapshots = [
+            _snap([_row("600001", 10.0, score=0.9, qty=100, amount=1000.0,
+                        can_buy=True, name="A")], 1),
+            _snap([_row("600001", 10.0, score=0.9, qty=200, amount=2000.0,
+                        can_buy=True, name="A")], 2),
+        ]
+        doc = _build_multi_round_doc("sim", 2, snapshots, self._ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[])
+        cand = doc["candidates"][0]
+        # 统一分配：单标上限 2 万 / 价格 10 = 2000 股（20 手），不是机械平均 150 股
+        self.assertEqual(cand["recommend_quantity"], 2000)
+        self.assertEqual(cand["recommend_amount"], 20000.0)  # = 价格 × 最终数量
+        self.assertNotEqual(cand["recommend_quantity"], 150)
+        # 逐轮金额只留在 multi_round 比较证据里
+        self.assertEqual(cand["multi_round"]["avg_recommend_quantity"], 150)
+        self.assertEqual(cand["multi_round"]["avg_recommend_amount"], 1500.0)
+        self.assertEqual(doc["summary"]["total_recommend_amount"], 20000.0)
+
+    def test_union_of_round_different_codes_within_budget(self):
+        snapshots = [
+            _snap([_row("600001", 10.0, score=0.9),
+                   _row("600002", 10.0, score=0.8),
+                   _row("600003", 10.0, score=0.7)], 1),
+            _snap([_row("600002", 10.0, score=0.8),
+                   _row("600003", 10.0, score=0.7),
+                   _row("600001", 10.0, score=0.9)], 2),
+            _snap([_row("600001", 10.0, score=0.9),
+                   _row("600002", 10.0, score=0.8),
+                   _row("600003", 10.0, score=0.7)], 3),
+        ]
+        doc = _build_multi_round_doc("sim", 3, snapshots, self._ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[])
+        codes = {c["code"]: c for c in doc["candidates"]}
+        self.assertEqual(set(codes), {"600001", "600002", "600003"})
+        total = sum(float(c["recommend_amount"]) for c in doc["candidates"])
+        self.assertLessEqual(total, 70000.0 + 0.01)
+        for c in doc["candidates"]:
+            self.assertEqual(c["recommend_amount"],
+                             round(c["recommend_quantity"] * c["price"], 2))
+
+    def test_observation_codes_get_zero(self):
+        # A：3/3 轮出现、排名靠前 → 优先买入（可分配）；
+        # Y：3/3 轮出现但排名靠后、qbot=0 → 重点观察（程序许可，可分配）；
+        # B：只出现 1/3 轮 → 稳定分 0.55 → 谨慎观察 → 数量金额恒为零
+        def cand(code, score, qbot):
+            return _row(code, 10.0, score=score, can_buy=True,
+                        qbot_strategy_score=qbot, news_sentiment_score=0.5,
+                        factor_scores={})
+        snapshots = [
+            _snap([cand("600001", .9, .9), cand("600002", .7, .0)], 1),
+            _snap([cand("600004", .8, .0), cand("600001", .9, .9),
+                   cand("600002", .7, .0)], 2),
+            _snap([cand("600001", .9, .9), cand("600002", .7, .0)], 3),
+        ]
+        doc = _build_multi_round_doc("sim", 3, snapshots, self._ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[])
+        by_code = {c["code"]: c for c in doc["candidates"]}
+        # A：优先买入 → 有分配
+        self.assertEqual(by_code["600001"]["multi_round"]["decision"], "优先买入")
+        self.assertTrue(by_code["600001"]["can_buy"])
+        self.assertGreater(by_code["600001"]["recommend_quantity"], 0)
+        # Y：重点观察 → 程序许可，有分配
+        self.assertEqual(by_code["600002"]["multi_round"]["decision"], "重点观察")
+        self.assertTrue(by_code["600002"]["can_buy"])
+        # B：谨慎观察 → 数量金额恒为零，且原因明确
+        self.assertEqual(by_code["600004"]["multi_round"]["decision"], "谨慎观察")
+        self.assertFalse(by_code["600004"]["can_buy"])
+        self.assertEqual(by_code["600004"]["recommend_quantity"], 0)
+        self.assertEqual(by_code["600004"]["recommend_amount"], 0)
+        self.assertIn("谨慎观察", by_code["600004"]["recommend_reason"])
+
+    def test_all_rounds_failed_is_explicit(self):
+        doc = _build_multi_round_doc("sim", 3, [], self._ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[1, 2, 3])
+        self.assertEqual(doc["result_status"], "all_rounds_failed")
+        self.assertEqual(doc["candidates"], [])
+        self.assertIn("失败", doc["result_message"])
+
+    def test_ai_cannot_override_program_block(self):
+        rows = [_row("600001", 10.0, score=.9, can_buy=False,
+                     detail={"signal_conflict": {"action": "卖出"}}),
+                _row("600002", 10.0, score=.8, can_buy=True)]
+        for r in rows:
+            r["multi_round"] = {"decision": "重点观察", "reason": "程序判定",
+                                "ai_decision": None, "ai_reason": None}
+        comparison = {"conclusion": "多轮结果有可观察候选"}
+        ai = {
+            "ai_summary": "总结",
+            "candidate_reviews": [
+                {"code": "600001", "ai_decision": "优先买入", "ai_reason": "很看好"},
+                {"code": "600002", "ai_decision": "重点观察", "ai_reason": "还行"},
+            ],
+        }
+        out = _merge_ai_multi_round_review(comparison, rows, ai)
+        self.assertTrue(out["ai_reviewed"])
+        self.assertEqual(rows[0]["multi_round"]["ai_decision"], "冲突观察")
+        self.assertIn("不建议直接买入", rows[0]["multi_round"]["ai_reason"])
+        self.assertEqual(rows[0]["recommend_amount"], 0)     # 数量金额保持零
+        self.assertFalse(rows[0]["can_buy"])
+
+    def test_ai_cannot_convert_unfunded_to_buy(self):
+        rows = [_row("600001", 10.0, score=.9, can_buy=False)]
+        rows[0]["multi_round"] = {"decision": "谨慎观察", "reason": "资金约束",
+                                  "ai_decision": None, "ai_reason": None}
+        ai = {"candidate_reviews": [{"code": "600001", "ai_decision": "优先买入",
+                                     "ai_reason": "强烈推荐"}]}
+        _merge_ai_multi_round_review({"conclusion": ""}, rows, ai)
+        self.assertEqual(rows[0]["multi_round"]["ai_decision"], "谨慎观察")
+        self.assertIn("未放行买入", rows[0]["multi_round"]["ai_reason"])
+
+
+class _FakeFindOne:
+    def __init__(self, doc):
+        self.doc = doc
+
+    def sort(self, *a, **k):
+        return self
+
+
+class _FakeScreeningDB:
+    """模拟 MongoDB screening_results 的 find_one 语义。"""
+
+    def __init__(self, doc=None):
+        self.doc = doc
+        self.inserted = []
+
+    def __getitem__(self, name):
+        if name == "screening_results":
+            return self
+        raise KeyError(name)
+
+    def find_one(self, query, sort=None, projection=None):
+        return self.doc
+
+    def insert_one(self, doc):
+        self.inserted.append(doc)
+        return type("R", (), {"inserted_id": "objid-1"})()
+
+
+class HistorySnapshotTest(unittest.TestCase):
+    """E：历史快照不被实时账户改写，当前现金独立字段。"""
+
+    def _doc(self, avail=10000.0):
+        return {
+            "screened_at": datetime(2026, 9, 1, 8, 0, 0),
+            "date": "2026-09-01", "mode": "real", "total": 1,
+            "analysis_type": "single",
+            "candidates": [_row("600001", 10.0, qty=100, amount=1000.0,
+                                can_buy=True, available_cash=avail)],
+            "summary": {"available_cash": avail,
+                        "total_recommend_amount": 1000.0,
+                        "remaining_cash": avail - 1000.0,
+                        "usage_pct": 10.0, "buy_count": 1, "total_count": 1,
+                        "snapshot": True},
+        }
+
+    def test_latest_keeps_snapshot_and_reports_current_cash(self):
+        fake = _FakeScreeningDB(self._doc(avail=10000.0))
+        with mock.patch("backend.db.get_db", return_value=fake), \
+             mock.patch("backend.mysql_db.get_account_summary",
+                        return_value={"available_cash": 321.0,
+                                      "update_time": "2026-09-08 10:00:00"}):
+            result = get_latest_screening("real")
+        # 快照不被实时账户改写
+        self.assertEqual(result["summary"]["available_cash"], 10000.0)
+        self.assertEqual(result["candidates"][0]["available_cash"], 10000.0)
+        self.assertEqual(result["summary"]["remaining_cash"], 9000.0)
+        self.assertEqual(result["summary"]["usage_pct"], 10.0)
+        # 当前现金单独字段
+        self.assertEqual(result["current_cash"], 321.0)
+        self.assertEqual(result["current_cash_at"], "2026-09-08 10:00:00")
+
+    def test_old_doc_without_summary_reports_compat_without_fabrication(self):
+        doc = self._doc(avail=10000.0)
+        del doc["summary"]
+        fake = _FakeScreeningDB(doc)
+        with mock.patch("backend.db.get_db", return_value=fake), \
+             mock.patch("backend.mysql_db.get_account_summary",
+                        return_value={"available_cash": 777.0}):
+            result = get_latest_screening("real")
+        # 兼容换算来自候选携带的生成时数据，属于落库内容而非实时覆盖
+        self.assertEqual(result["summary"]["available_cash"], 10000.0)
+        self.assertTrue(result["summary"].get("snapshot"))
+        self.assertEqual(result["current_cash"], 777.0)
+
+    def test_history_result_missing_db_is_empty(self):
+        with mock.patch("backend.db.get_db", return_value=None):
+            result = get_latest_screening("sim")
+        self.assertEqual(result, {"candidates": [], "summary": {}})
+
+
+class TaskTruthTest(unittest.TestCase):
+    """F：保存失败不伪装成功、任务失败态、重复启动保护。"""
+
+    def test_data_error_raises_not_empty_result(self):
+        """行情断开：抛 ScreeningDataError，绝不当成空结果。"""
+        from backend.engine.screener import ScreeningDataError, run_screening
+        with mock.patch.object(screener, "_fetch_spot_data", return_value=None), \
+             mock.patch("backend.config.get_config",
+                        return_value={"screening": {"enabled": True}}):
+            with self.assertRaises(ScreeningDataError):
+                run_screening("sim", return_result=True)
+
+    def test_legit_zero_candidates_is_explicit_doc(self):
+        """筛选条件下合法零候选：返回明确状态文档，不伪装成功、不抛异常。"""
+        from backend.engine.screener import run_screening
+        import pandas as pd
+        df = pd.DataFrame([
+            {"code": "600001", "name": "X", "price": 10.0, "pct_chg": 5.0,
+             "amount": 1000.0, "vol_ratio": 0.1, "pe": 20.0, "pb": 2.0,
+             "total_mv": 1e9},
+        ])
+        with mock.patch.object(screener, "_fetch_spot_data", return_value=df), \
+             mock.patch.object(screener, "_load_account_context", return_value=_ctx()), \
+             mock.patch("backend.config.get_config",
+                        return_value={"screening": {"enabled": True,
+                                                    "min_amount": 50_000_000}}):
+            doc = run_screening("sim", return_result=True)
+            self.assertEqual(doc["result_status"], "no_candidates")
+            self.assertEqual(doc["candidates"], [])
+            self.assertIn("零候选", doc["result_message"])
+            codes = run_screening("sim", return_result=False)
+        self.assertEqual(codes, [])
+
+    def test_strict_insert_raises_when_mongo_down(self):
+        with mock.patch("backend.db.get_db", return_value=None):
+            with self.assertRaises(ScreeningSaveError):
+                _insert_screening_doc({"candidates": []}, strict=True)
+            self.assertIsNone(_insert_screening_doc({"candidates": []}))
+
+    def test_strict_insert_ok_returns_id(self):
+        fake = _FakeScreeningDB()
+        with mock.patch("backend.db.get_db", return_value=fake):
+            self.assertEqual(_insert_screening_doc({"a": 1}, strict=True),
+                             "objid-1")
+            self.assertEqual(len(fake.inserted), 1)
+
+    def test_fail_task_marks_error_and_clears(self):
+        from backend.engine import progress
+        progress._current = None
+        progress._history.clear()
+        try:
+            progress.start_task("screen", "screening", "sim", 1, "go")
+            self.assertTrue(progress.screen_task_busy("sim"))
+            self.assertFalse(progress.screen_task_busy("real"))
+            progress.fail_task("选股失败")
+            self.assertIn("error", [t.status for t in progress._history])
+            self.assertIsNone(progress.get_current())
+            self.assertFalse(progress.screen_task_busy("sim"))
+        finally:
+            progress._current = None
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

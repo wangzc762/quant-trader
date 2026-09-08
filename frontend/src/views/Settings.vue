@@ -145,7 +145,7 @@
               </div>
             </div>
             <div class="cfg-group">
-              <label class="cfg-label" data-tip="最终建议买入金额占可用资金的目标比例，例如 70% 表示建议总买入金额围绕可用资金的 70% 分配">建议资金占比</label>
+              <label class="cfg-label" data-tip="本轮预算 = 可用现金 × 此比例。单标总持仓上限 = 账户总资产 × 「单标最大仓位」（风控页），不再是按可用现金">建议资金占比（本轮预算）</label>
               <div class="risk-row">
                 <input class="cfg-input" type="number" v-model.number="screening.deploy_cash_pct_pct" min="5" max="100" step="5" />
                 <span class="unit">%</span>
@@ -266,7 +266,7 @@
           <div class="card-header" data-tip="风控规则实时生效，保护模拟账户资金安全">风控参数</div>
           <div class="card-body">
             <div class="cfg-group">
-              <label class="cfg-label" data-tip="单标的持仓市值不超过总资产的此比例">单标最大仓位</label>
+              <label class="cfg-label" data-tip="单标的持仓总市值上限 = 账户总资产 × 此比例（2026-09 起按总资产口径，不再按可用现金）">单标最大仓位（按总资产）</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.max_position_pct_pct" min="5" max="100" step="5" /><span class="unit">%</span></div>
             </div>
             <div class="cfg-group">

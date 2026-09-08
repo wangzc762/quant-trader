@@ -98,6 +98,30 @@ def finish_task(message: str = "完成"):
     _current = None
 
 
+def fail_task(message: str = "失败"):
+    """任务异常结束：状态标记为 error 并结束进度（F：异常必须结束进度状态）。"""
+    global _current
+    if not _current:
+        return
+    _current.status     = "error"
+    _current.message    = message
+    _current.finished_at = datetime.now().strftime("%H:%M:%S")
+    _push()
+    _history.append(_current)
+    if len(_history) > 10:
+        _history.pop(0)
+    _current = None
+
+
+def screen_task_busy(mode: str) -> bool:
+    """同模式已有选股任务在运行（/screen 与 /screen/deep 互斥，防进度互相覆盖）。"""
+    if _current is None:
+        return False
+    if _current.mode != mode:
+        return False
+    return _current.stage in ("screening", "screen-deep")
+
+
 def get_current() -> Optional[dict]:
     return _asdict(_current) if _current else None
 

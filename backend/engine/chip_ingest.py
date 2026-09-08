@@ -46,7 +46,11 @@ def _calculator():
         return _js
     import inspect
     import akshare as ak
-    from py_mini_racer import py_mini_racer
+    try:
+        from py_mini_racer import py_mini_racer
+    except ImportError:
+        # 新版包把 MiniRacer 直接挂在 py_mini_racer 顶层；老版才有同名子模块
+        import py_mini_racer
 
     src = inspect.getsource(ak.stock_cyq_em)
     i = src.find('html_str = """')

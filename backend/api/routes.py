@@ -1,4 +1,5 @@
 """FastAPI 路由。"""
+import asyncio
 import logging
 from typing import Optional
 
@@ -13,7 +14,6 @@ from backend.scheduler import trigger_now
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-MANUAL_MODULE = "\u624b\u52a8"
 MYSQL_UNAVAILABLE = "MySQL \u4e0d\u53ef\u7528"
 
 
@@ -226,23 +226,40 @@ async def analyze_now(mode: str = "sim", fast: bool = False):
 
 @router.post("/screen")
 async def screen_now(mode: str = "sim"):
-    """手动触发一次选股。"""
+    """手动触发一次选股。同模式已有选股任务时拒绝重复启动。"""
     import threading
-    from backend.engine.screener import run_screening
-    from backend.engine.progress import start_task, update_step, finish_task
+    from backend.engine.screener import run_screening, ScreeningError
+    from backend.engine.progress import start_task, update_step, finish_task, fail_task, screen_task_busy
     from backend.engine.analysis_logger import start_run, end_run
+    if screen_task_busy(mode):
+        raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
     def _run():
         log_id = start_run(mode, "manual", stage="screen")
         status = "done"
         try:
-            start_task("screen", "analyzing", mode, 1, "扫描全市场...")
+            start_task("screen", "screening", mode, 1, "扫描全市场...")
             update_step("全市场选股", "running", "拉取全市场行情...")
-            result = run_screening(mode=mode)
-            update_step("全市场选股", "done", f"选出 {len(result)} 只", f"+{len(result)} 只")
-            finish_task(f"选股完成，{len(result)} 只候选")
-        except Exception as e:
+            result = run_screening(mode=mode, return_result=True)
+            n = len(result.get("candidates", []))
+            if result.get("result_status") == "no_candidates":
+                msg = "选股完成：筛选条件下无候选标的（合法零候选）"
+                update_step("全市场选股", "done", msg, "0 只")
+                finish_task(msg)
+            else:
+                update_step("全市场选股", "done", f"选出 {n} 只", f"+{n} 只")
+                finish_task(f"选股完成，{n} 只候选（结果已保存）"
+                            if result.get("save_status") == "saved"
+                            else f"选股完成，{n} 只候选")
+        except ScreeningError as e:
             status = "error"
             logger.error(f"手动选股失败: {e}")
+            update_step("全市场选股", "error", str(e)[:100])
+            fail_task(f"选股失败：{str(e)[:80]}")
+        except Exception as e:
+            status = "error"
+            logger.error(f"手动选股失败: {e}", exc_info=True)
+            update_step("全市场选股", "error", str(e)[:100])
+            fail_task(f"选股异常：{str(e)[:80]}")
         finally:
             end_run(log_id, status)
     threading.Thread(target=_run, daemon=True).start()
@@ -254,29 +271,48 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
     """执行多轮选股并保存最终综合结论；中间轮次不落库。"""
     import threading
     from backend.config import get_config
-    from backend.engine.screener import run_multi_round_screening
-    from backend.engine.progress import start_task, update_step, finish_task
+    from backend.engine.screener import run_multi_round_screening, ScreeningError
+    from backend.engine.progress import start_task, update_step, finish_task, fail_task, screen_task_busy
 
     configured_rounds = get_config().get("screening", {}).get("deep_rounds", 3)
     rounds = max(2, min(int(rounds or configured_rounds or 3), 10))
+    if screen_task_busy(mode):
+        raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
 
     def _run():
         from backend.engine.analysis_logger import start_run, end_run
         log_id = start_run(mode, "manual", stage="screen_deep")
         status = "done"
+
+        def on_round(idx, phase, label, message):
+            # F：每轮进度在实际开始/结束时更新，不再预先全部标为运行
+            status = {"start": "running", "end": "done", "error": "error"}.get(phase, phase)
+            update_step(label, status, message or "")
+
         try:
-            start_task("screen-deep", "screening", mode, rounds + 1, f"多轮深度选股启动，共 {rounds} 轮...")
-            for i in range(rounds):
-                update_step(f"第 {i + 1} 轮选股", "running", "执行中间轮次，不落库...")
-            result = run_multi_round_screening(mode=mode, rounds=rounds)
-            for i in range(rounds):
-                update_step(f"第 {i + 1} 轮选股", "done", "中间轮次完成，未落库")
+            start_task("screen-deep", "screen-deep", mode, rounds + 1,
+                       f"多轮深度选股启动，共 {rounds} 轮...")
+            result = run_multi_round_screening(mode=mode, rounds=rounds,
+                                               round_callback=on_round)
             count = len(result.get("candidates", []))
             update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只", f"{count} 只")
-            finish_task(f"多轮深度选股完成，最终候选 {count} 只")
+            if result.get("result_status") == "all_rounds_failed":
+                msg = "多轮选股全部失败，无有效候选"
+                fail_task(msg)
+            else:
+                finish_task(f"多轮深度选股完成，最终候选 {count} 只（结果已保存）"
+                            if result.get("save_status") == "saved"
+                            else f"多轮深度选股完成，最终候选 {count} 只")
+        except ScreeningError as e:
+            status = "error"
+            logger.error(f"多轮深度选股失败: {e}")
+            update_step("深度对比", "error", str(e)[:100])
+            fail_task(f"多轮深度选股失败：{str(e)[:80]}")
         except Exception as e:
             status = "error"
             logger.error(f"多轮深度选股失败: {e}", exc_info=True)
+            update_step("深度对比", "error", str(e)[:100])
+            fail_task(f"多轮深度选股异常：{str(e)[:80]}")
         finally:
             end_run(log_id, status)
 
@@ -312,13 +348,32 @@ class TradeRequest(BaseModel):
     code:     str
     quantity: int
     price:    Optional[float] = None   # 买入时可指定价格，None 则用市价
-    mode:     str = "sim"              # sim | real
+    mode:     str = "sim"              # sim | real（其他值一律拒绝）
     purchase_date: Optional[str] = None  # 实盘买入日期，格式 YYYY-MM-DD，默认今天
+    idempotency_key: Optional[str] = None  # 前端重试复用同一键；新成交生成新键
+
+
+def _require_trade_mode(mode: str):
+    if mode not in ("sim", "real"):
+        raise HTTPException(400, "mode 必须为 sim 或 real")
+
+
+def _require_finite_positive(price: float, name: str = "价格") -> float:
+    """显式价格必须是有限正数（拒绝 0/负数/NaN/Infinity）。"""
+    import math
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{name}必须是有限正数") from None
+    if not math.isfinite(p) or p <= 0:
+        raise HTTPException(400, f"{name}必须是有限正数（拒绝 0、负数、NaN、Infinity）")
+    return p
 
 
 @router.post("/trade/buy")
 async def trade_buy(body: TradeRequest):
-    """手动买入。sim 模式走纸上交易，real 模式更新 MySQL。"""
+    """手动买入。sim 模式走纸上交易，real 模式原子更新 MySQL。"""
+    _require_trade_mode(body.mode)
     if body.quantity <= 0:
         raise HTTPException(400, "数量必须大于 0")
     price = body.price
@@ -329,6 +384,7 @@ async def trade_buy(body: TradeRequest):
         price = prices.get(pure)
         if not price:
             raise HTTPException(400, "获取现价失败，请手动填写价格")
+    price = _require_finite_positive(price)
 
     if body.mode == "sim":
         from backend import storage
@@ -343,13 +399,20 @@ async def trade_buy(body: TradeRequest):
         result = paper.place_order(sig_id, body.code, Action.BUY, body.quantity)
         return {"mode": "sim", "result": result}
     else:
-        # 实盘：更新 MySQL holdings + 记录 transactions
-        return await _real_buy(body.code, body.quantity, price, body.purchase_date)
+        # 实盘：原子事务更新 MySQL（同一事务内完成校验/持仓/流水/现金/汇总）
+        from backend.engine.real_account import trade_buy as do_real_buy, TradeError
+        try:
+            return await asyncio.to_thread(
+                do_real_buy, body.code, body.quantity, price,
+                body.purchase_date, body.idempotency_key)
+        except TradeError as e:
+            raise HTTPException(e.status_code, str(e)) from e
 
 
 @router.post("/trade/sell")
 async def trade_sell(body: TradeRequest):
-    """手动卖出。"""
+    """手动卖出。sim 模式走纸上交易，real 模式原子更新 MySQL。"""
+    _require_trade_mode(body.mode)
     if body.quantity <= 0:
         raise HTTPException(400, "数量必须大于 0")
 
@@ -370,122 +433,27 @@ async def trade_sell(body: TradeRequest):
         result = paper.place_order(sig_id, body.code, Action.SELL, body.quantity)
         return {"mode": "sim", "result": result}
     else:
+        from backend.engine.real_account import trade_sell as do_real_sell, TradeError
         price = body.price
-        if not price:
+        if price is None:
             from backend.feed import get_batch_prices
             pure = body.code.split(".")[0]
             prices = get_batch_prices([pure])
             price = prices.get(pure)
-        return await _real_sell(body.code, body.quantity, price or 0)
-
-
-async def _real_buy(code: str, quantity: int, price: float, purchase_date: Optional[str] = None) -> dict:
-    """Update MySQL holdings and transactions for a real buy, deduct available cash."""
-    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade, recalc_account_summary, get_account_summary
-    import datetime
-
-    if not is_available():
-        raise HTTPException(503, MYSQL_UNAVAILABLE)
-
-    code = _normalize_trade_code(code)
-    amount = round(price * quantity, 2)
-    summary = get_account_summary() or {}
-    cash = float(summary.get("available_cash") or 0)
-    if amount > cash:
-        raise HTTPException(400, f"可用资金不足（需 {amount:.2f}，当前 {cash:.2f}）")
-    # 使用指定的购买日期，默认今天
-    trade_date = purchase_date or datetime.date.today().isoformat()
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM holdings WHERE stock_code=%s LIMIT 1", (code,))
-                row = cur.fetchone()
-                if row:
-                    old_qty = row["count"] or 0
-                    old_cost = float(row["avg_cost"] or 0)
-                    new_qty = old_qty + quantity
-                    new_cost = round((old_cost * old_qty + price * quantity) / new_qty, 4)
-                    cur.execute(
-                        """UPDATE holdings SET count=%s, avg_cost=%s,
-                        cost_amount=ROUND(%s*%s,2), current_price=%s,
-                        current_amount=ROUND(%s*%s,2), last_update=NOW()
-                        WHERE stock_code=%s""",
-                        (new_qty, new_cost, new_cost, new_qty, price, price, new_qty, code),
-                    )
-                else:
-                    cur.execute(
-                        """INSERT INTO holdings
-                        (module,stock_code,stock_name,count,avg_cost,cost_amount,current_price,current_amount)
-                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                        (MANUAL_MODULE, code, code, quantity, price, amount, price, amount),
-                    )
-                cur.execute(
-                    """INSERT INTO transactions
-                    (purchase_date,module,trans_type,stock_code,stock_name,amount,price,quantity)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (trade_date, MANUAL_MODULE, "buy", code, code, amount, price, quantity),
-                )
-        adjust_cash_for_trade(-amount)
-        recalc_account_summary()
-        logger.info("real buy succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
-        return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
-    except Exception as e:
-        logger.exception("real buy failed: code=%s quantity=%s price=%s", code, quantity, price)
-        raise HTTPException(500, str(e))
-
-
-async def _real_sell(code: str, quantity: int, price: float) -> dict:
-    """Update MySQL holdings and transactions for a real sell, add proceeds to available cash."""
-    from backend.mysql_db import get_conn, is_available, adjust_cash_for_trade, recalc_account_summary
-    import datetime
-
-    if not is_available():
-        raise HTTPException(503, MYSQL_UNAVAILABLE)
-
-    code = _normalize_trade_code(code)
-    if price <= 0:
-        raise HTTPException(400, "卖出价格必须大于 0")
-    amount = round(price * quantity, 2)
-    today = datetime.date.today().isoformat()
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT count FROM holdings WHERE stock_code=%s LIMIT 1", (code,))
-                row = cur.fetchone()
-                if not row or (row["count"] or 0) < quantity:
-                    raise HTTPException(400, f"insufficient holdings: current {row['count'] if row else 0}")
-                new_qty = (row["count"] or 0) - quantity
-                if new_qty == 0:
-                    cur.execute("DELETE FROM holdings WHERE stock_code=%s", (code,))
-                else:
-                    cur.execute(
-                        "UPDATE holdings SET count=%s, cost_amount=ROUND(avg_cost*%s,2), current_amount=ROUND(current_price*%s,2), last_update=NOW() WHERE stock_code=%s",
-                        (new_qty, new_qty, new_qty, code),
-                    )
-                cur.execute(
-                    """INSERT INTO transactions
-                    (purchase_date,module,trans_type,stock_code,stock_name,amount,price,quantity)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (today, MANUAL_MODULE, "sell", code, code, amount, price, quantity),
-                )
-        adjust_cash_for_trade(amount)
-        recalc_account_summary()
-        logger.info("real sell succeeded: code=%s quantity=%s price=%s amount=%s", code, quantity, price, amount)
-        return {"mode": "real", "status": "filled", "code": code, "quantity": quantity, "price": price, "amount": amount}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("real sell failed: code=%s quantity=%s price=%s", code, quantity, price)
-        raise HTTPException(500, str(e))
+            if not price:
+                raise HTTPException(400, "获取现价失败，请手动填写价格")
+        price = _require_finite_positive(price)
+        try:
+            return await asyncio.to_thread(
+                do_real_sell, body.code, body.quantity, price, body.idempotency_key)
+        except TradeError as e:
+            raise HTTPException(e.status_code, str(e)) from e
 
 
 def _normalize_trade_code(code: str) -> str:
     """Normalize A-share codes while preserving suffixes such as .HK."""
-    code = str(code).strip().upper()
-    if "." in code:
-        pure, suffix = code.split(".", 1)
-        return f"{pure.zfill(6) if pure.isdigit() else pure}.{suffix}"
-    return code.zfill(6) if code.isdigit() else code
+    from backend.engine.real_account import normalize_code
+    return normalize_code(code)
 
 
 @router.get("/screening")

@@ -6,6 +6,7 @@ import logging
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, date
 from typing import Optional
 
@@ -18,12 +19,55 @@ _QDII_NAME_PAT = (
 )
 
 
+class ScreeningError(Exception):
+    """选股流程异常基类（对外可区分，不允许伪装成成功）。"""
+
+
+class ScreeningDataError(ScreeningError):
+    """行情/数据获取失败：本轮无法选股，与「合法零候选」严格区分。"""
+
+
+class ScreeningSaveError(ScreeningError):
+    """最终结果保存失败（Mongo 不可用等）：不得显示「结果已保存」。"""
+
+
+class ScreeningInvariantError(ScreeningError):
+    """落库前组合不变量检查失败：金额/数量/名额等出现矛盾。"""
+
+
+@dataclass
+class AccountContext:
+    """选股时用的账户上下文（普通/深度/定时选股统一入口）。
+
+    口径（2026-09-08 起）：
+    - 本轮预算 = 可用现金 × deploy_cash_pct
+    - 单标总持仓上限 = 账户总资产 × max_position_pct
+    - 单标可新增额度 = max(单标总上限 - 该标的已有市值, 0)
+    - 新开仓名额 = max(max_stocks - 全部有效已持有标的数, 0)
+    ok=False 表示资金/持仓读取失败：必须降级为不可执行推荐，不能当成空仓继续分配。
+    """
+    mode: str
+    ok: bool
+    available_cash: float = 0.0
+    total_assets: float = 0.0
+    market_value: float = 0.0
+    holdings: list = field(default_factory=list)   # [{code, quantity, market_value}]
+    held_count: int = 0
+    error: str = ""
+
+
 def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False,
                   holdings: list[dict] | None = None):
     """
     执行选股，返回候选股代码列表。
     默认将结果写入 MongoDB quant_trader.screening_results。
     save=False 时只返回本轮结果，不落库；用于多轮深度对比的中间轮次。
+
+    结果真实性：
+    - 行情拉取失败 → 抛 ScreeningDataError（不是空结果）；
+    - 过滤后合法零候选 → 返回空列表（doc status=no_candidates）；
+    - 落库失败 → 抛 ScreeningSaveError（不得显示「结果已保存」）。
+    holdings 参数仅保留兼容，账户上下文一律由 _load_account_context(mode) 统一读取。
     """
     from backend.config import get_config
     # 每轮选股重置 AkShare 熔断计数
@@ -37,7 +81,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     cfg = get_config().get("screening", {})
     if not cfg.get("enabled", True):
         logger.info("选股功能已关闭")
-        return []
+        return [] if not return_result else _empty_doc(mode, "disabled", "选股功能已关闭")
 
     top_n           = cfg.get("top_n", 15)
     min_amount      = cfg.get("min_amount", 50_000_000)
@@ -47,7 +91,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     exclude_st      = cfg.get("exclude_st", True)
     # 标的类型过滤，默认只选 A 股个股
     enabled_types   = set(cfg.get("instrument_types") or ["stock"])
-    available_cash  = _get_available_cash(mode)
+    ctx = _load_account_context(mode)
     max_position_pct = _get_max_position_pct()
     max_stocks = _get_max_stocks()
     deploy_cash_pct = _get_deploy_cash_pct()
@@ -55,13 +99,13 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     strategy_pool_size = int(cfg.get("strategy_pool_size", max(top_n * 3, top_n)))
 
     logger.info(
-        "选股开始，标的类型=%s，可用资金=%.2f，单标上限=%.1f%%，拉取全市场实时行情...",
-        enabled_types, available_cash, max_position_pct * 100,
+        "选股开始，标的类型=%s，可用资金=%.2f，总资产=%.2f，单标上限=%.1f%%，本轮预算=%.2f",
+        enabled_types, ctx.available_cash, ctx.total_assets, max_position_pct * 100,
+        ctx.available_cash * deploy_cash_pct,
     )
     df = _fetch_spot_data(enabled_types)
     if df is None or df.empty:
-        logger.error("拉取行情失败，无法选股")
-        return []
+        raise ScreeningDataError("行情获取失败，无法选股")
 
     # 列名标准化
     col_map = {
@@ -147,37 +191,47 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             "选股：过滤后无候选股，当前条件 types=%s min_amount=%s pct=[%s,%s] min_vol_ratio=%s",
             sorted(enabled_types), min_amount, min_pct_chg, max_pct_chg, min_vol_ratio,
         )
-        return []
+        return [] if not return_result else _empty_doc(
+            mode, "no_candidates", "筛选条件下无满足条件的标的（合法零候选）",
+            conditions={
+                "instrument_types": sorted(enabled_types),
+                "min_amount": min_amount, "min_volume_ratio": min_vol_ratio,
+                "pct_chg_range": [min_pct_chg, max_pct_chg],
+                "exclude_st": exclude_st,
+            })
 
     # ── Qbot 风格多因子评分：先量化打分，再交给 AI 深度确认 ────────
     filtered = _apply_factor_scores(filtered)
     filtered = filtered.sort_values("score", ascending=False)
     filtered = _apply_qbot_strategy_scores(filtered, strategy_pool_size)
-    filtered = filtered.sort_values("score", ascending=False)
     filtered = _apply_qbot_strategy_scores(filtered, top_n)
-
     # ── 新闻情绪分析 ─────────────────────────────────────────────
     # 第 1 层：关键词情绪（无 LLM，快速）
     filtered = _apply_news_sentiment_scores(filtered, top_n)
-
+    # D：所有参与最终比较的标的使用同一评分口径（因子55%+策略40%+新闻5%，
+    # 池外标的用中性默认分补齐），评分完成后稳定排序再选取候选。
+    filtered = _finalize_comparable_scores(filtered)
     candidates = filtered.head(top_n)
-    # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选）
+    # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选，不改分数，只做信息增强）
     candidates = _apply_llm_news_assessment(candidates)
+    # D：硬风险/近期信号冲突先于资金分配；被拦截标的资金按同样约束重新分配
+    candidates = _apply_recent_signal_conflicts(candidates, mode)
     candidates = _attach_recommendations(
-        candidates, available_cash=available_cash,
+        candidates, ctx=ctx,
         max_position_pct=max_position_pct,
         max_stocks=max_stocks,
         deploy_cash_pct=deploy_cash_pct,
         lot_size=lot_size,
-        holdings=holdings,
     )
-    candidates = _apply_recent_signal_conflicts(candidates, mode)
     codes = candidates["code"].tolist()
 
     # ── 写入 MongoDB ───────────────────────────────────────────────
-    result_doc = _build_screening_doc(candidates, codes, mode)
+    result_doc = _build_screening_doc(candidates, codes, mode, ctx=ctx)
+    _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
+                                deploy_cash_pct, lot_size)
     if save:
-        _insert_screening_doc(result_doc)
+        inserted = _insert_screening_doc(result_doc, strict=True)
+        result_doc["save_status"] = "saved" if inserted else "failed"
 
     logger.info(f"选股完成，候选股 {len(codes)} 只: {codes}")
     if return_result:
@@ -185,22 +239,27 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     return codes
 
 
-def _overlay_real_cash(summary: dict, cands: list[dict], mode: Optional[str]) -> None:
-    """实盘模式下用 MySQL 实时可用资金覆盖存储值，保持 summary 一致。"""
-    if mode != "real":
-        return
+def _current_cash(mode: Optional[str]) -> tuple[Optional[float], Optional[str]]:
+    """当前实时可用资金（只读，不写库）。
+
+    与生成时快照分离：历史记录的 available_cash/summary 永不因实时账户变化改写。
+    返回 (cash, 读取时间戳)。
+    """
     try:
-        from backend.mysql_db import get_account_summary
-        live_cash = float((get_account_summary() or {}).get("available_cash") or 0)
-    except Exception:
-        return
-    summary["available_cash"] = round(live_cash, 2)
-    total_rec = float(summary.get("total_recommend_amount") or 0)
-    summary["remaining_cash"] = round(live_cash - total_rec, 2)
-    summary["usage_pct"] = round(total_rec / live_cash * 100, 2) if live_cash else 0
-    # 同步每条候选的 available_cash 字段
-    for c in cands:
-        c["available_cash"] = round(live_cash, 2)
+        if mode == "real":
+            from backend.mysql_db import get_account_summary
+            summary = get_account_summary()
+            if not summary:
+                return None, None
+            return float(summary.get("available_cash") or 0), str(summary.get("update_time") or "")
+        from backend import storage
+        account = storage.get_account()
+        if not account:
+            return None, None
+        return float(account.get("cash") or 0), str(account.get("updated_at") or "")
+    except Exception as e:
+        logger.warning("读取当前可用资金失败: %s", e)
+        return None, None
 
 
 def get_latest_screening(mode: Optional[str] = None) -> dict:
@@ -208,6 +267,8 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
     读取最近一次选股结果（供 API 查询）。mode=None 时不过滤。
 
     返回 ``{"candidates": [...], "summary": {...}, "screened_at": ..., "date": ...}``。
+    summary 是生成时快照（E：历史数据不随实时账户漂移）；实盘模式的当前可用
+    资金放在独立的 current_cash / current_cash_at 字段里。
     """
     from backend.db import get_db
     db = get_db()
@@ -225,7 +286,8 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
         cands = doc.get("candidates", [])
         summary = doc.get("summary")
 
-        # 兼容旧文档：没有 summary 时从 candidates 动态计算
+        # 兼容旧文档：没有 summary 时从候选携带的生成时 available_cash 计算，
+        # 这是落库的数据，不是实时覆盖（E）
         if not summary and cands:
             total_rec = sum(float(c.get("recommend_amount") or 0) for c in cands)
             avail = float(cands[0].get("available_cash") or 0) if cands else 0
@@ -236,12 +298,10 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
                 "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
                 "buy_count":              sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
+                "snapshot": True,
             }
 
-        # 实盘模式：用 MySQL 实时可用资金覆盖存储值
-        _overlay_real_cash(summary, cands, mode or doc.get("mode"))
-
-        return {
+        result = {
             "candidates": cands,
             "summary":    summary or {},
             "screened_at": str(doc.get("screened_at", "")),
@@ -252,6 +312,13 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
             "valid_rounds": doc.get("valid_rounds"),
             "comparison": doc.get("comparison"),
         }
+        # E：当前现金单独字段，不复用历史 available_cash，历史记录不被改写
+        eff_mode = mode or doc.get("mode")
+        current_cash, current_cash_at = _current_cash(eff_mode)
+        if current_cash is not None:
+            result["current_cash"] = round(current_cash, 2)
+            result["current_cash_at"] = current_cash_at or ""
+        return result
     except Exception as e:
         logger.warning(f"读取选股结果失败: {e}")
         return {"candidates": [], "summary": {}}
@@ -319,12 +386,10 @@ def get_screening_by_id(screening_id: str) -> dict:
                 "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
                 "buy_count":              sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
+                "snapshot": True,
             }
 
-        # 实盘模式：用 MySQL 实时可用资金覆盖存储值
-        _overlay_real_cash(summary, cands, doc.get("mode"))
-
-        return {
+        result = {
             "candidates": cands,
             "summary":    summary or {},
             "screened_at": str(doc.get("screened_at", "")),
@@ -335,31 +400,70 @@ def get_screening_by_id(screening_id: str) -> dict:
             "valid_rounds": doc.get("valid_rounds"),
             "comparison": doc.get("comparison"),
         }
+        # E：当前现金单独字段；历史快照永不随实时账户改写
+        current_cash, current_cash_at = _current_cash(doc.get("mode"))
+        if current_cash is not None:
+            result["current_cash"] = round(current_cash, 2)
+            result["current_cash_at"] = current_cash_at or ""
+        return result
     except Exception as e:
         logger.warning(f"按ID读取选股结果失败: {e}")
         return {"candidates": [], "summary": {}}
 
 
-def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None) -> dict:
+def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
+                              round_callback=None) -> dict:
     """
     连续执行多轮选股，中间轮次不落库，只将最终综合结果写入 MongoDB。
 
-    最终结果会把多轮候选按出现频率、平均排名、评分稳定性、策略共振和资金建议一致性排序。
+    最终结果会把多轮候选按出现频率、平均排名、评分稳定性、策略共振排序，
+    然后使用一次一致的资金/持仓/价格输入做统一分配（B 节：逐轮金额/数量只作
+    内存中的比较证据，不直接充当最终可执行数量）。
+
+    round_callback(i, phase, label, message)：每轮实际开始/结束/失败时回调，
+    供前端进度真实更新（phase ∈ start | end | error）。
+    任何一轮失败都会如实记录；全部轮次失败时返回明确的失败文档，不伪装成功。
+    最终保存失败抛 ScreeningSaveError。
     """
     if rounds is None:
         from backend.config import get_config
         rounds = get_config().get("screening", {}).get("deep_rounds", 3)
     rounds = max(2, min(int(rounds or 3), 10))
     snapshots = []
+    failed_rounds = []
     for idx in range(rounds):
-        logger.info("多轮深度选股：开始第 %s/%s 轮（不落库）", idx + 1, rounds)
-        doc = run_screening(mode=mode, save=False, return_result=True)
+        label = f"第 {idx + 1} 轮选股"
+        if round_callback:
+            round_callback(idx, "start", label, "执行中间轮次，不落库...")
+        try:
+            doc = run_screening(mode=mode, save=False, return_result=True)
+        except Exception as e:
+            logger.warning("多轮深度选股：%s 失败：%s", label, e)
+            failed_rounds.append(idx + 1)
+            if round_callback:
+                round_callback(idx, "error", label, f"本轮失败：{str(e)[:80]}")
+            continue
         if doc and doc.get("candidates"):
             doc["round_index"] = idx + 1
             snapshots.append(doc)
+        if round_callback:
+            picked = len(doc.get("candidates", [])) if doc else 0
+            round_callback(idx, "end" if not failed_rounds or failed_rounds[-1] != idx + 1 else "error",
+                           label, f"选出 {picked} 只候选（未落库）")
 
-    final_doc = _build_multi_round_doc(mode, rounds, snapshots)
-    _insert_screening_doc(final_doc)
+    ctx = _load_account_context(mode)
+    final_doc = _build_multi_round_doc(
+        mode, rounds, snapshots, ctx,
+        max_position_pct=_get_max_position_pct(), max_stocks=_get_max_stocks(),
+        deploy_cash_pct=_get_deploy_cash_pct(), lot_size=_get_lot_size(),
+        failed_rounds=failed_rounds,
+    )
+    if final_doc.get("candidates"):
+        _check_screening_invariants(final_doc, ctx, _get_max_position_pct(),
+                                    _get_max_stocks(), _get_deploy_cash_pct(),
+                                    _get_lot_size())
+    _insert_screening_doc(final_doc, strict=True)
+    final_doc["save_status"] = "saved"
     logger.info(
         "多轮深度选股完成：有效轮次 %s/%s，最终候选 %s 只",
         len(snapshots), rounds, final_doc.get("total", 0),
@@ -369,7 +473,9 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None) -
 
 # ── 私有辅助 ──────────────────────────────────────────────────────
 
-def _build_screening_doc(df, codes: list[str], mode: str = "sim") -> dict:
+def _build_screening_doc(df, codes: list[str], mode: str = "sim",
+                         ctx: Optional[AccountContext] = None,
+                         deploy_cash_pct: Optional[float] = None) -> dict:
     records = []
     for _, row in df.iterrows():
         records.append(_clean_value({
@@ -407,45 +513,81 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim") -> dict:
             "detail": row.get("detail"),
         }))
 
-    return _screening_doc_from_records(records, codes, mode)
+    return _screening_doc_from_records(records, codes, mode, ctx=ctx,
+                                       deploy_cash_pct=deploy_cash_pct)
 
 
 def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str,
-                                extra: Optional[dict] = None) -> dict:
+                                extra: Optional[dict] = None,
+                                ctx: Optional[AccountContext] = None,
+                                deploy_cash_pct: Optional[float] = None) -> dict:
+    """汇总字段：生成时快照口径。
+
+    - available_cash / total_recommend_amount / remaining_cash / usage_pct
+      全部按生成时的账户上下文计算并落库（历史查询不得改写，见 get_latest_screening）；
+    - ctx 提供时附 deploy_budget / budget_used_pct / snapshot=true。
+    """
     total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
     avail = float(records[0].get("available_cash") or 0) if records else 0
-    remaining = avail - total_recommend
+    if ctx is not None and ctx.ok:
+        avail = round(ctx.available_cash, 2)
+    remaining = round(avail - total_recommend, 2)
     buy_count = sum(1 for r in records if r.get("can_buy"))
+    summary = {
+        "available_cash":         round(avail, 2),
+        "total_recommend_amount": round(total_recommend, 2),
+        "remaining_cash":         remaining,
+        "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
+        "buy_count":              buy_count,
+        "total_count":            len(records),
+        "snapshot":               True,   # E：本 summary 是生成时快照，不再被实时资金覆盖
+    }
+    if ctx is not None and ctx.ok and deploy_cash_pct:
+        budget = round(ctx.available_cash * deploy_cash_pct, 2)
+        summary["deploy_budget"] = budget
+        summary["budget_used_pct"] = round(total_recommend / budget * 100, 2) if budget else 0
+        summary["total_assets_snapshot"] = round(ctx.total_assets, 2)
     doc = {
         "screened_at": datetime.now(),
         "date":        date.today().isoformat(),
         "mode":        mode,
         "total":       len(codes),
         "candidates":  _clean_value(records),
-        "summary": {
-            "available_cash":         round(avail, 2),
-            "total_recommend_amount": round(total_recommend, 2),
-            "remaining_cash":         round(remaining, 2),
-            "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
-            "buy_count":              buy_count,
-            "total_count":            len(records),
-        },
+        "summary":     summary,
     }
     if extra:
         doc.update(_clean_value(extra))
     return doc
 
 
-def _insert_screening_doc(doc: dict):
+def _empty_doc(mode: str, status: str, message: str,
+               conditions: Optional[dict] = None) -> dict:
+    """明确的状态文档：行情失败/合法零候选/选股关闭都不伪装成正常成功。"""
+    extra = {
+        "analysis_type": "single",
+        "result_status": status,
+        "result_message": message,
+    }
+    if conditions:
+        extra["conditions"] = conditions
+    return _screening_doc_from_records([], [], mode, extra)
+
+
+def _insert_screening_doc(doc: dict, strict: bool = False):
+    """落库选股结果。strict=True 时失败抛 ScreeningSaveError（保存才算成功）。"""
     from backend.db import get_db
     db = get_db()
     if db is None:
+        if strict:
+            raise ScreeningSaveError("MongoDB 不可用，选股结果保存失败")
         return None
     try:
         result = db["screening_results"].insert_one(_clean_value(doc))
         return result.inserted_id
     except Exception as e:
         logger.warning(f"写入 MongoDB 失败: {e}")
+        if strict:
+            raise ScreeningSaveError(f"选股结果保存失败: {e}")
         return None
 
 
@@ -453,19 +595,38 @@ def _save_to_mongo(df, codes: list[str], mode: str = "sim"):
     return _insert_screening_doc(_build_screening_doc(df, codes, mode))
 
 
-def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict]) -> dict:
+def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
+                           ctx: AccountContext, *, max_position_pct: float,
+                           max_stocks: int, deploy_cash_pct: float,
+                           lot_size: int,
+                           failed_rounds: Optional[list[int]] = None) -> dict:
+    """多轮综合文档：比较证据 + 一次一致输入的统一资金分配。
+
+    - 逐轮金额/数量只保留在 multi_round.avg_recommend_* 里作为比较证据，
+      不机械平均成最终可执行数量（100/200 股不可能平均成 150）。
+    - 最终数量只由 _allocate 用一次一致的资金/持仓/价格输入决定，
+      金额 = 价格 × 最终数量并按手数舍入，can_buy/手数/占比/剩余全部同源。
+    - 观察/禁止买入标的数量和金额恒为零；AI 复核无法把禁止买入翻成正数建议。
+    - 全部轮次失败 → 明确的失败文档（all_rounds_failed），不显示正常成功推荐。
+    """
+    failed_rounds = failed_rounds or []
     if not snapshots:
-        return _screening_doc_from_records([], [], mode, {
-            "analysis_type": "multi_round",
-            "rounds": rounds,
-            "valid_rounds": 0,
-            "comparison": {
-                "conclusion": "多轮选股未获得有效候选，建议检查行情源、筛选条件或稍后重试。",
-                "stable_codes": [],
-                "watch_codes": [],
-                "dropped_codes": [],
-            },
-        })
+        message = (
+            f"多轮选股没有获得有效候选（{len(failed_rounds)}/{rounds} 轮全部失败），"
+            "请检查行情源、筛选条件或稍后重试")
+        doc = _empty_doc(
+            mode, "all_rounds_failed", message,
+            conditions={"rounds": rounds, "failed_rounds": failed_rounds})
+        doc["analysis_type"] = "multi_round"
+        # 让前端深选股面板能直接展示失败结论，而不是假装正常成功
+        doc["comparison"] = {
+            "conclusion": message,
+            "stable_codes": [], "watch_codes": [], "cautious_codes": [],
+            "requested_rounds": rounds, "valid_rounds": 0,
+            "failed_rounds": failed_rounds,
+            "ai_reviewed": False,
+        }
+        return doc
 
     buckets = {}
     max_rank = max((len(s.get("candidates", [])) for s in snapshots), default=1) or 1
@@ -503,6 +664,7 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict]) -> dic
         avg_qbot = sum(qbot_scores) / len(qbot_scores) if qbot_scores else 0
         news_scores = [_to_float(i.get("news_sentiment_score")) for i in items if _to_float(i.get("news_sentiment_score")) is not None]
         avg_news = sum(news_scores) / len(news_scores) if news_scores else None
+        # 比较证据：逐轮建议只用于解释稳定性，绝不充当最终可执行数量（B）
         rec_amounts = [_to_float(i.get("recommend_amount")) or 0 for i in items]
         rec_qtys = [int(i.get("recommend_quantity") or 0) for i in items]
         avg_recommend_amount = sum(rec_amounts) / len(rec_amounts) if rec_amounts else 0
@@ -528,14 +690,13 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict]) -> dic
                 "score_consistency": round(score_consistency * 100, 1),
                 "avg_qbot_strategy_score": round(avg_qbot, 4) if qbot_scores else None,
                 "avg_news_sentiment_score": round(avg_news, 4) if avg_news is not None else None,
+                # 以下两项只作「比较证据」，最终数量由统一分配决定，不从这里取
                 "avg_recommend_amount": round(avg_recommend_amount, 2),
                 "avg_recommend_quantity": avg_recommend_quantity,
                 "stability_score": round(stability_score, 4),
                 "decision": decision["label"],
                 "reason": decision["reason"],
             },
-            "recommend_amount": round(avg_recommend_amount, 2),
-            "recommend_quantity": avg_recommend_quantity,
             "recommend_reason": decision["reason"],
         })
         rows.append(representative)
@@ -546,19 +707,104 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict]) -> dic
         -(r.get("multi_round", {}).get("avg_rank", 99)),
     ), reverse=True)
     final_rows = rows[:max_rank]
-    codes = [r.get("code") for r in final_rows if r.get("code")]
-    conclusion = _multi_round_conclusion(final_rows, len(snapshots), rounds)
-    ai_review = _llm_multi_round_review(final_rows, conclusion, mode, len(snapshots), rounds)
+
+    # ── B：统一分配（一次一致的资金/持仓/价格输入）──────────────────
+    held_by_code = {h.get("code"): h for h in ctx.holdings if h.get("quantity", 0) > 0}
+    prepared = []
+    for r in final_rows:
+        price = _to_float(r.get("price")) or 0
+        lot_amount = price * lot_size if price > 0 else 0
+        code = _norm_code(str(r.get("code", "")))
+        held = held_by_code.get(code)
+        decision = r.get("multi_round", {}).get("decision", "暂不采用")
+        executable = decision in ("优先买入", "重点观察")
+        it = {
+            "rank": len(prepared) + 1, "row": r, "code": code,
+            "score_norm": 1.0 - len(prepared) / max(len(final_rows), 1),
+            "price": price, "lot_amount": lot_amount, "lot_size": lot_size,
+            "quantity": 0, "_is_held": bool(held),
+            "_pre_blocked": not executable,
+            "held_mv": float(held.get("market_value") or 0) if held else 0.0,
+            "allocation_note": (f"多轮判定：{decision}，不分配资金"
+                                if not executable else ""),
+        }
+        prepared.append(it)
+
+    alloc = _allocate(prepared, ctx_ok=ctx.ok,
+                      available_cash=float(getattr(ctx, "available_cash", 0) or 0),
+                      total_assets=float(getattr(ctx, "total_assets", 0) or 0),
+                      held_by_code=held_by_code,
+                      max_position_pct=max_position_pct, max_stocks=max_stocks,
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+    deploy_budget = alloc["deploy_budget"]
+    budget_remaining = alloc["budget_remaining"]
+    held_count = alloc["held_count"]
+    new_slots = alloc["new_slots"]
+    available_cash = float(getattr(ctx, "available_cash", 0) or 0)
+    total_assets = float(getattr(ctx, "total_assets", 0) or 0)
+    money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
+                                  max_position_pct, max_stocks, lot_size,
+                                  held_count, new_slots, deploy_budget)
+
+    final_out = []
+    for r, it in zip(final_rows, prepared):
+        row = dict(r)
+        decision = (row.get("multi_round") or {}).get("decision", "暂不采用")
+        qty = it["quantity"]
+        price = it["price"]
+        note = it["allocation_note"] or ""
+        can_buy = bool(qty > 0)
+        if not ctx.ok:
+            note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
+        amount = round(qty * price, 2) if qty > 0 else 0.0
+        weight_pct = round(amount / total_assets * 100, 2) if total_assets else 0.0
+        row["recommend_amount"] = amount
+        row["recommend_quantity"] = qty
+        row["recommend_lots"] = qty // lot_size if lot_size else 0
+        row["recommend_weight_pct"] = weight_pct
+        row["available_cash"] = round(available_cash, 2)
+        row["can_buy"] = can_buy
+        row["_is_held"] = it["_is_held"]
+        base_reason = (row.get("recommend_reason") or "") + (
+            f" 资金测算：{note}。" if note else " 资金测算：按统一口径分配。")
+        row["recommend_reason"] = base_reason
+        detail = dict(row.get("detail") if isinstance(row.get("detail"), dict) else {})
+        detail["money_rule"] = money_rule
+        detail["deploy_budget"] = round(deploy_budget, 2)
+        detail["remaining_plan_cash"] = round(budget_remaining, 2)
+        detail["account_snapshot"] = {
+            "available_cash": round(available_cash, 2),
+            "total_assets": round(total_assets, 2),
+            "held_count": held_count,
+        }
+        row["detail"] = detail
+        final_out.append(row)
+
+    codes = [r.get("code") for r in final_out if r.get("code")]
+    conclusion = _multi_round_conclusion(final_out, len(snapshots), rounds)
+    if failed_rounds:
+        conclusion["failed_rounds"] = failed_rounds
+        conclusion["conclusion"] = (
+            f"有 {len(failed_rounds)} 轮执行失败（第 {'、'.join(map(str, failed_rounds))} 轮），"
+            f"以下结论基于剩余 {len(snapshots)} 轮。{conclusion.get('conclusion', '')}")
+    ai_review = _llm_multi_round_review(final_out, conclusion, mode, len(snapshots), rounds)
     if ai_review:
-        conclusion = _merge_ai_multi_round_review(conclusion, final_rows, ai_review)
+        conclusion = _merge_ai_multi_round_review(conclusion, final_out, ai_review)
+    else:
+        conclusion["ai_reviewed"] = False
+        conclusion["ai_degraded"] = True
+        conclusion["ai_degraded_note"] = "AI 复核不可用，以上为程序结论。"
     extra = {
         "analysis_type": "multi_round",
         "rounds": rounds,
         "valid_rounds": len(snapshots),
+        "failed_rounds": failed_rounds,
+        "result_status": ("partial_failed" if failed_rounds else "ok"),
         "source_screened_at": [s.get("screened_at") for s in snapshots],
         "comparison": conclusion,
     }
-    return _screening_doc_from_records(final_rows, codes, mode, extra)
+    return _screening_doc_from_records(final_out, codes, mode, extra,
+                                       ctx=ctx, deploy_cash_pct=deploy_cash_pct)
 
 
 def _multi_round_decision(stability_score: float, appear_count: int, valid_rounds: int, item: dict) -> dict:
@@ -782,9 +1028,14 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: 
             mr = row.setdefault("multi_round", {})
             ai_decision = str(review.get("ai_decision") or "").strip()
             ai_reason = str(review.get("ai_reason") or "").strip()
+            # 程序掌管硬约束：信号冲突 / 未放行买入的标的，AI 不能翻成买入建议
             if (row.get("detail") or {}).get("signal_conflict") and ai_decision == "优先买入":
                 ai_decision = "冲突观察"
                 ai_reason = f"近期存在卖出信号，本轮不建议直接买入。{ai_reason}".strip()
+            if not row.get("can_buy") and ai_decision in ("优先买入", "重点观察"):
+                ai_decision = "谨慎观察"
+                ai_reason = (f"程序未放行买入（资金/风控/名额约束），AI 意见只能作解释，"
+                             f"不能绕过执行许可。{ai_reason}").strip()
             if ai_decision:
                 mr["ai_decision"] = ai_decision[:20]
             if ai_reason:
@@ -794,24 +1045,204 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: 
     return comparison
 
 
-def _attach_recommendations(df, available_cash: float, max_position_pct: float,
-                            max_stocks: int, deploy_cash_pct: float, lot_size: int,
-                            holdings: list[dict] | None = None):
-    """Add buy amount/share suggestions based on available cash, ranking score,
-    and existing holdings (used in real mode to avoid double-counting)."""
+def _load_account_context(mode: str) -> AccountContext:
+    """统一入口：按模式读取权威账户接口的资金与持仓（普通/深度/定时选股共用）。
+
+    - real：MySQL account_summary + holdings（同一标的跨模块按组合口径汇总）；
+    - sim：SQLite account + 组合现值；
+    - 任一读取失败 → ok=False + error，调用方必须降级为不可执行推荐。
+    """
+    try:
+        if mode == "real":
+            from backend.mysql_db import get_account_summary, get_holdings, is_available
+            if not is_available():
+                return AccountContext(mode, False, error="MySQL 不可用，无法读取实盘账户")
+            summary = get_account_summary()
+            if not summary:
+                return AccountContext(mode, False, error="实盘账户汇总缺失（account_summary 为空）")
+            cash = float(summary.get("available_cash") or 0)
+            market_value = float(summary.get("total_current_value") or 0)
+            total_assets = round(cash + market_value, 2)   # 与 /mysql/stats 同口径
+            by_code: dict[str, dict] = {}
+            for h in get_holdings():
+                code = _norm_code(h.get("stock_code"))
+                if not code:
+                    continue
+                qty = int(h.get("count") or 0)
+                mv = float(h.get("current_amount") or 0)
+                if not mv:
+                    mv = qty * float(h.get("current_price") or h.get("avg_cost") or 0)
+                agg = by_code.setdefault(code, {"code": code, "quantity": 0, "market_value": 0.0})
+                agg["quantity"] += qty
+                agg["market_value"] += mv
+            holdings = list(by_code.values())
+            held_count = len([h for h in holdings if h["quantity"] > 0])
+            return AccountContext(mode, True, available_cash=cash,
+                                  total_assets=total_assets, market_value=market_value,
+                                  holdings=holdings, held_count=held_count)
+
+        from backend import storage
+        account = storage.get_account()
+        if not account:
+            return AccountContext(mode, False, error="模拟账户不存在（SQLite account 表为空）")
+        cash = float(account.get("cash") or 0)
+        try:
+            from backend.engine.portfolio import get_portfolio
+            pf = get_portfolio()
+            market_value = float(pf.market_value)
+            total_assets = float(pf.total_assets)
+            holdings = [{"code": _norm_code(p.stock_code),
+                         "quantity": int(p.quantity or 0),
+                         "market_value": float(p.market_value or 0)}
+                        for p in pf.positions]
+        except Exception as e:
+            # 行情源不可用时退回成本口径（cash 是权威值，仍算读取成功）
+            positions = storage.list_positions()
+            holdings = [{"code": _norm_code(p.get("stock_code")),
+                         "quantity": int(p.get("quantity") or 0),
+                         "market_value": float(p.get("cost_price") or 0) * int(p.get("quantity") or 0)}
+                        for p in positions]
+            market_value = sum(h["market_value"] for h in holdings)
+            total_assets = round(cash + market_value, 2)
+            logger.info("模拟账户现价读取失败，按成本价估值：%s", e)
+        held_count = len([h for h in holdings if h["quantity"] > 0])
+        return AccountContext(mode, True, available_cash=cash,
+                              total_assets=round(total_assets, 2),
+                              market_value=round(market_value, 2),
+                              holdings=holdings, held_count=held_count)
+    except Exception as e:
+        logger.warning("读取账户上下文失败：%s", e)
+        return AccountContext(mode, False, error=str(e)[:120])
+
+
+def _finalize_comparable_scores(df):
+    """统一最终评分口径（因子55% + 策略40% + 新闻5%）并稳定排序。
+
+    池外标的用中性默认分补齐 qbot/news 列，保证「参与最终比较的标的」都使用
+    同一公式的可比分数；随后排序再取 top_n，新闻分改变名次才会生效。
+    """
+    df = df.copy()
+    for col, default in (("qbot_strategy_score", 0.5), ("news_sentiment_score", 0.5)):
+        if col not in df.columns:
+            df[col] = default
+        df[col] = df[col].fillna(default).astype(float)
+    df["score"] = (
+        df["_factor_score"].astype(float) * 0.55
+        + df["qbot_strategy_score"] * 0.40
+        + df["news_sentiment_score"] * 0.05
+    ).clip(lower=0, upper=1)
+    return df.sort_values("score", ascending=False)
+
+
+def _money_rule_text(total_assets, available_cash, deploy_cash_pct, max_position_pct,
+                     max_stocks, lot_size, held_count, new_slots, deploy_budget) -> str:
+    return (
+        f"本轮预算 = 可用现金 {available_cash:.2f} × {deploy_cash_pct*100:.0f}% ≈ {deploy_budget:.2f} 元；"
+        f"单标总持仓上限 = 账户总资产 {total_assets:.2f} × {max_position_pct*100:.0f}% = "
+        f"{total_assets * max_position_pct:.2f} 元（2026-09 起按总资产口径，不再是按现金）；"
+        f"最多 {max_stocks} 只（已持有 {held_count} 只，可新开仓 {new_slots} 只）；"
+        f"每手 {lot_size} 股/份"
+    )
+
+
+def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
+              total_assets: float, held_by_code: dict,
+              max_position_pct: float, max_stocks: int,
+              deploy_cash_pct: float, lot_size: int) -> dict:
+    """统一资金分配（单轮 / 多轮共用同一份预算算法）。
+
+    口径（C）：本轮预算 = 可用现金 × deploy_cash_pct；
+    单标总持仓上限 = 账户总资产 × max_position_pct；
+    单标可新增额度 = max(上限 - 已有市值, 0)；新开仓名额 = max(max_stocks - 已持有数, 0)。
+    只修改 prepared 各 item 的 quantity / allocation_note；返回预算摘要。
+    账户读取失败（ctx_ok=False）→ 全部不可执行，绝不按空仓分配。
+    """
+    stock_cap = total_assets * max_position_pct
+    budget_total = available_cash * deploy_cash_pct
+    deploy_budget = budget_total
+    held_count = len(held_by_code)
+    new_slots = max(max_stocks - held_count, 0)
+    if not ctx_ok:
+        for it in prepared:
+            it["quantity"] = 0
+        return {"deploy_budget": budget_total, "budget_remaining": budget_total,
+                "held_count": held_count, "new_slots": 0}
+
+    for it in prepared:
+        it["_addable"] = max(stock_cap - it["held_mv"], 0)
+        if it["lot_amount"] > 0:
+            it["_max_qty"] = int(it["_addable"] // it["lot_amount"]) * lot_size
+        else:
+            it["_max_qty"] = 0
+        it["_needs_slot"] = bool(not it["_is_held"] and not it["_pre_blocked"])
+
+    # 第一轮：每个合格标的最少一手（预算/名额内，按传入顺序=评分序）
+    for it in prepared:
+        if it["_pre_blocked"]:
+            continue
+        if it["lot_amount"] <= 0:
+            it["allocation_note"] = "价格数据不足，无法计算一手金额"
+            continue
+        if it["_max_qty"] < lot_size:
+            it["allocation_note"] = ("已持有，已占仓位达到单标总上限（按总资产），暂不加仓"
+                                     if it["_is_held"] else "一手金额超过单标总仓位上限")
+            continue
+        if it["lot_amount"] > deploy_budget:
+            it["allocation_note"] = "一手金额超过本轮预算（可用现金×动用比例）"
+            continue
+        if it["_needs_slot"] and new_slots <= 0:
+            it["allocation_note"] = f"已持有 {held_count} 只，达到最多持仓数上限，不新开仓"
+            continue
+        it["quantity"] = lot_size
+        deploy_budget -= it["lot_amount"]
+        if it["_needs_slot"]:
+            new_slots -= 1
+
+    # 第二轮：预算与新开仓名额内，按顺序继续加仓（加仓不新增名额）
+    changed = True
+    while changed:
+        changed = False
+        for it in prepared:
+            if it["quantity"] <= 0 or it["_pre_blocked"] or it["lot_amount"] <= 0:
+                continue
+            if it["quantity"] + lot_size > it["_max_qty"]:
+                continue
+            if it["lot_amount"] > deploy_budget:
+                continue
+            it["quantity"] += lot_size
+            deploy_budget -= it["lot_amount"]
+            changed = True
+
+    return {"deploy_budget": budget_total,
+            "budget_remaining": deploy_budget,
+            "held_count": held_count, "new_slots": new_slots}
+
+
+def _attach_recommendations(df, ctx: AccountContext,
+                            max_position_pct: float, max_stocks: int,
+                            deploy_cash_pct: float, lot_size: int):
+    """按统一口径生成建议数量/金额（单轮选股）。
+
+    口径见 AccountContext docstring 与 _allocate。资金/持仓读取失败时所有标的
+    降级为不可执行（ctx.ok=False 时 can_buy 恒 False 且有明确原因）。
+    命中近期信号冲突/风控拦截的标的（can_buy 已被前置清零）不参与资金分配。
+    """
     if df.empty:
         return df
-
     df = df.copy()
-    available_cash = max(float(available_cash or 0), 0.0)
     max_position_pct = max(float(max_position_pct or 0.2), 0.01)
     max_stocks = max(int(max_stocks or len(df)), 1)
     deploy_cash_pct = min(max(float(deploy_cash_pct or 0.7), 0.05), 1.0)
     lot_size = max(int(lot_size or 100), 1)
+
+    ctx_ok = bool(getattr(ctx, "ok", True))
+    available_cash = float(getattr(ctx, "available_cash", 0) or 0)
+    total_assets = float(getattr(ctx, "total_assets", 0) or 0)
+    held_by_code = {h.get("code"): h for h in (getattr(ctx, "holdings", None) or [])
+                    if h.get("quantity", 0) > 0}
+
     score_min = df["score"].min() if "score" in df.columns else 0
     score_max = df["score"].max() if "score" in df.columns else 1
-    deploy_budget = available_cash * deploy_cash_pct
-    max_single_amount = available_cash * max_position_pct
 
     prepared = []
     for rank, (_, row) in enumerate(df.iterrows(), start=1):
@@ -822,112 +1253,80 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             score_norm = 1.0
         price = _to_float(row.get("price")) or 0
         lot_amount = price * lot_size if price > 0 else 0
+        code = _norm_code(str(row.get("code", "")))
+        held = held_by_code.get(code)
+        detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+        raw_can_buy = row.get("can_buy")
+        # 注意：np.bool_(False) is False 不成立，必须走 bool() 转换
+        pre_blocked = (raw_can_buy is not None and not bool(raw_can_buy)) \
+            or bool(detail.get("signal_conflict"))
         prepared.append({
-            "rank": rank,
-            "row": row,
-            "score_norm": score_norm,
-            "weight": 0.5 + score_norm,
-            "price": price,
-            "lot_amount": lot_amount,
-            "quantity": 0,
+            "rank": rank, "row": row, "code": code,
+            "score_norm": score_norm, "price": price,
+            "lot_amount": lot_amount, "lot_size": lot_size,
+            "quantity": 0, "_is_held": bool(held), "_pre_blocked": pre_blocked,
+            "held_mv": float(held.get("market_value") or 0) if held else 0.0,
             "allocation_note": "",
         })
 
-    # 构建已持有标的映射
-    held_map = {}
-    if holdings:
-        for h in holdings:
-            code = _norm_code(str(h.get("stock_code", "")))
-            cnt = h.get("count") or 0
-            price = float(h.get("current_price") or h.get("avg_cost") or 0)
-            held_map[code] = {
-                "quantity": cnt,
-                "market_value": round(price * cnt, 2),
-            }
-    for item in prepared:
-        code = _norm_code(str(item["row"].get("code", "")))
-        held = held_map.get(code)
-        item["_is_held"] = bool(held)
-        item["_stock_max"] = max(max_single_amount - (held.get("market_value", 0) if held else 0), 0)
-
-    held_items = [i for i in prepared if i["_is_held"]]
-    new_items  = [i for i in prepared if not i["_is_held"]]
-    selected_held = [
-        i for i in held_items
-        if i["lot_amount"] > 0
-        and i["lot_amount"] <= i["_stock_max"]
-    ]
-    slots_remaining = max_stocks - len(selected_held)
-    selected_new = [
-        i for i in new_items
-        if i["lot_amount"] > 0
-        and i["lot_amount"] <= max_single_amount
-        and i["lot_amount"] <= deploy_budget
-    ][:slots_remaining]
-    selected = selected_held + selected_new
-    # original filtering block replaced above
-    selected_ids = {id(item) for item in selected}
-    for item in prepared:
-        if item["lot_amount"] <= 0:
-            item["allocation_note"] = "价格数据不足，无法计算一手金额"
-        elif item["lot_amount"] > item["_stock_max"]:
-            if item["_is_held"]:
-                item["allocation_note"] = "已持有，已占仓位超过上限，暂不建议加仓"
-            else:
-                item["allocation_note"] = "一手金额超过单标仓位上限"
-        elif item["lot_amount"] > deploy_budget:
-            item["allocation_note"] = "一手金额超过本次计划动用资金"
-        elif id(item) not in selected_ids:
-            if item["_is_held"]:
-                item["allocation_note"] = f"已持有，但一手金额超过可加仓额度，暂不分配资金"
-            else:
-                item["allocation_note"] = f"超过最多持仓数 {max_stocks} 只，本轮不分配资金"
-
-    remaining = deploy_budget
-    selected_weight_sum = sum(item["weight"] for item in selected) or 1
-    for item in selected:
-        item["target_budget"] = min(item["_stock_max"], deploy_budget * item["weight"] / selected_weight_sum)
-        if remaining >= item["lot_amount"]:
-            item["quantity"] = lot_size
-            remaining -= item["lot_amount"]
-
-    while selected:
-        eligible = [
-            item for item in selected
-            if item["lot_amount"] <= remaining
-            and (item["quantity"] + lot_size) * item["price"] <= item["_stock_max"]
-        ]
-        if not eligible:
-            break
-        eligible.sort(
-            key=lambda item: (
-                max((item.get("target_budget", 0) - item["quantity"] * item["price"]) / item["lot_amount"], 0),
-                item["score_norm"],
-                -item["rank"],
-            ),
-            reverse=True,
-        )
-        chosen = eligible[0]
-        chosen["quantity"] += lot_size
-        remaining -= chosen["lot_amount"]
+    alloc = _allocate(prepared, ctx_ok=ctx_ok, available_cash=available_cash,
+                      total_assets=total_assets, held_by_code=held_by_code,
+                      max_position_pct=max_position_pct, max_stocks=max_stocks,
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+    deploy_budget = alloc["deploy_budget"]
+    budget_remaining = alloc["budget_remaining"]
+    held_count = alloc["held_count"]
+    new_slots = alloc["new_slots"]
 
     rows = []
     for item in prepared:
         rank = item["rank"]
         row = item["row"]
-        score_norm = item["score_norm"]
+        quantity = item["quantity"]
         price = item["price"]
         lot_amount = item["lot_amount"]
-        quantity = item["quantity"]
         recommend_amount = round(quantity * price, 2) if quantity > 0 else 0.0
-        weight_pct = round(recommend_amount / available_cash * 100, 2) if available_cash else 0.0
+        weight_pct = round(recommend_amount / total_assets * 100, 2) if total_assets else 0.0
         can_buy = bool(quantity > 0)
-        is_held = item.get("_is_held", False)
+        is_held = item["_is_held"]
 
-        reasons = _recommend_reason(row, rank, score_norm, can_buy, lot_amount, available_cash, item["allocation_note"])
+        note = item["allocation_note"] or ""
+        if not ctx_ok:
+            note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
+        elif item["_pre_blocked"]:
+            note = "命中近期卖出信号/风控拦截，不分配资金"
+
+        money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
+                                      max_position_pct, max_stocks, lot_size,
+                                      held_count, new_slots, deploy_budget)
+        if item["_pre_blocked"]:
+            # 保留冲突函数写好的 reason/detail（含信号冲突信息），只补齐快照字段
+            old_detail = dict(row.get("detail") if isinstance(row.get("detail"), dict) else {})
+            old_detail["money_rule"] = money_rule
+            old_detail["deploy_budget"] = round(deploy_budget, 2)
+            old_detail["remaining_plan_cash"] = round(budget_remaining, 2)
+            old_detail["account_snapshot"] = {
+                "available_cash": round(available_cash, 2),
+                "total_assets": round(total_assets, 2),
+                "held_count": held_count,
+            }
+            row = row.copy()
+            row["recommend_amount"] = 0.0
+            row["recommend_quantity"] = 0
+            row["recommend_lots"] = 0
+            row["recommend_weight_pct"] = 0.0
+            row["available_cash"] = round(available_cash, 2)
+            row["can_buy"] = False
+            row["_is_held"] = is_held
+            row["detail"] = old_detail
+            rows.append(row)
+            continue
+
+        reasons = _recommend_reason(row, rank, item["score_norm"], can_buy,
+                                    lot_amount, available_cash, note)
         detail = {
             "rank": rank,
-            "score_level": _score_level(score_norm),
+            "score_level": _score_level(item["score_norm"]),
             "factor_scores": row.get("factor_scores"),
             "score_reason": _factor_reason(row),
             "qbot_strategy_score": row.get("qbot_strategy_score"),
@@ -944,10 +1343,15 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
             "momentum": _momentum_label(row.get("pct_chg")),
             "volume": _volume_label(row.get("vol_ratio")),
             "risk_note": _risk_note(row, weight_pct),
-            "money_rule": f"按可用资金 {available_cash:.2f} 元、计划动用约 {deploy_cash_pct*100:.0f}%、单标上限 {max_position_pct*100:.0f}%、最多 {max_stocks} 只、每手 {lot_size} 股/份估算",
+            "money_rule": money_rule,
             "min_lot_amount": round(lot_amount, 2) if lot_amount else None,
             "deploy_budget": round(deploy_budget, 2),
-            "remaining_plan_cash": round(remaining, 2),
+            "remaining_plan_cash": round(budget_remaining, 2),
+            "account_snapshot": {
+                "available_cash": round(available_cash, 2),
+                "total_assets": round(total_assets, 2),
+                "held_count": held_count,
+            },
         }
 
         row = row.copy()
@@ -963,6 +1367,40 @@ def _attach_recommendations(df, available_cash: float, max_position_pct: float,
         rows.append(row)
 
     return type(df)(rows)
+
+
+def _check_screening_invariants(result_doc: dict, ctx: Optional[AccountContext],
+                                max_position_pct: float, max_stocks: int,
+                                deploy_cash_pct: float, lot_size: int) -> None:
+    """落库前组合不变量：不透支、禁止标的不分资金、金额=价格×数量、名额受限。"""
+    records = result_doc.get("candidates", [])
+    total = 0.0
+    buy_count = 0
+    for r in records:
+        qty = int(r.get("recommend_quantity") or 0)
+        amount = float(r.get("recommend_amount") or 0)
+        can_buy = bool(r.get("can_buy"))
+        price = _to_float(r.get("price")) or 0
+        code = r.get("code")
+        if can_buy != (qty > 0):
+            raise ScreeningInvariantError(f"can_buy 与数量矛盾：{code}")
+        if not can_buy and (qty or amount):
+            raise ScreeningInvariantError(f"禁止买入标的不应有数量/金额：{code}")
+        if can_buy:
+            expect = round(qty * price, 2)
+            if abs(amount - expect) > 0.01:
+                raise ScreeningInvariantError(
+                    f"金额与 价格×数量 不一致：{code} {amount} vs {expect}")
+            total += amount
+            buy_count += 1
+    if ctx is not None and ctx.ok:
+        budget = round(ctx.available_cash * deploy_cash_pct, 2)
+        if total > budget + 0.01:
+            raise ScreeningInvariantError(
+                f"建议金额合计 {total:.2f} 超过本轮预算 {budget:.2f}")
+        if buy_count > max(int(max_stocks or 1), 1):
+            raise ScreeningInvariantError(
+                f"可买标的数 {buy_count} 超过最大持仓数 {max_stocks}")
 
 
 def _apply_recent_signal_conflicts(df, mode: str):
@@ -1056,20 +1494,6 @@ def _action_value(action) -> str:
 
 def _norm_code(code) -> str:
     return str(code or "").split(".")[0].zfill(6)
-
-
-def _get_available_cash(mode: str) -> float:
-    try:
-        if mode == "real":
-            from backend.mysql_db import get_account_summary
-            summary = get_account_summary() or {}
-            return float(summary.get("available_cash") or 0)
-        from backend import storage
-        account = storage.get_account()
-        return float(account.get("cash") or 0)
-    except Exception as e:
-        logger.warning("获取可用资金失败: %s", e)
-        return 0.0
 
 
 def _get_deploy_cash_pct() -> float:

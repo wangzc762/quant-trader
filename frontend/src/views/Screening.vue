@@ -38,8 +38,8 @@
         </select>
         <div v-if="selectedHistory" class="history-meta">
           <span>候选 {{ selectedHistory.total }} 只</span>
-          <span>建议买入 {{ selectedHistory.summary?.total_recommend_amount ? fmt(selectedHistory.summary.total_recommend_amount) : '-' }}</span>
-          <span>资金使用率 {{ selectedHistory.summary?.usage_pct != null ? selectedHistory.summary.usage_pct.toFixed(1) + '%' : '-' }}</span>
+          <span>建议买入 {{ selectedHistory.summary?.total_recommend_amount ? fmt(selectedHistory.summary.total_recommend_amount) : '-' }}（生成时）</span>
+          <span>资金使用率 {{ selectedHistory.summary?.usage_pct != null ? selectedHistory.summary.usage_pct.toFixed(1) + '%' : '-' }}（生成时）</span>
         </div>
       </div>
     </div>
@@ -91,27 +91,34 @@
       </div>
     </div>
 
-    <!-- 资金汇总 -->
+    <!-- 资金汇总（生成时快照口径，历史记录不被实时账户改写） -->
     <div v-if="summary.available_cash" class="card summary-card">
       <div class="summary-grid">
         <div class="summary-item">
-          <label>可用资金</label>
+          <label data-tip="本次选股执行时的可用资金快照，不随之后账户变化改写">生成时可用资金</label>
           <strong>{{ fmt(summary.available_cash) }}</strong>
+          <small v-if="summary.snapshot">快照口径</small>
         </div>
         <div class="summary-item highlight">
-          <label>建议买入合计</label>
+          <label>建议买入合计（本轮预算内）</label>
           <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
           <small>{{ summary.buy_count }}/{{ summary.total_count }} 只可买</small>
         </div>
         <div class="summary-item">
           <label>买入后剩余</label>
           <strong>{{ fmt(summary.remaining_cash) }}</strong>
+          <small v-if="summary.deploy_budget">本轮预算 ¥{{ fmt(summary.deploy_budget) }} · 已用 {{ summary.budget_used_pct?.toFixed(1) }}%</small>
         </div>
         <div class="summary-item">
-          <label>资金使用率</label>
+          <label>资金使用率（对可用资金）</label>
           <strong class="usage-pct" :class="usageLevel">{{ summary.usage_pct?.toFixed(1) }}%</strong>
           <div class="usage-bar"><span :style="{width: `${Math.min(summary.usage_pct || 0, 100)}%`}"></span></div>
         </div>
+      </div>
+      <div v-if="currentCash != null" class="snapshot-note">
+        当前可用资金 <strong>{{ fmt(currentCash) }}</strong>
+        <span v-if="currentCashAt" class="num">（读取于 {{ currentCashAt }}）</span>
+        —— 与选股时点的快照不同属正常：历史建议按生成时资金解释，不做实时改写
       </div>
     </div>
 
@@ -139,7 +146,7 @@
             <th data-tip="当日涨跌幅百分比">涨跌幅</th>
             <th data-tip="成交额（元），反映市场活跃度">成交额</th>
             <th data-tip="量比 = 当日成交量 / 近5日平均成交量，大于1表示放量">量比</th>
-            <th data-tip="根据当前可用资金、单标仓位上限和最小交易单位估算">建议买入</th>
+            <th data-tip="本轮预算 = 可用资金×动用比例；单标总持仓上限 = 账户总资产×单标最大仓位（2026-09 口径）">建议买入</th>
             <th data-tip="市盈率（动态），反映估值水平。越低相对越便宜，但需结合行业判断">市盈率</th>
             <th data-tip="市净率，股价与每股净资产的比值。越低越接近净资产价值">市净率</th>
             <th data-tip="总市值（元），反映公司规模">总市值</th>
@@ -189,11 +196,11 @@
                     <div v-if="c.detail?.score_reason" class="factor-summary">{{ c.detail.score_reason }}</div>
                     <div class="metric-grid">
                       <div class="metric">
-                        <label>可用资金</label>
+                        <label>生成时可用资金</label>
                         <strong>{{ fmt(c.available_cash) }}</strong>
                       </div>
                       <div class="metric">
-                        <label>建议金额</label>
+                        <label>建议金额（本轮预算内）</label>
                         <strong>{{ fmt(c.recommend_amount || 0) }}</strong>
                       </div>
                       <div class="metric">
@@ -201,7 +208,7 @@
                         <strong>{{ c.recommend_quantity || 0 }}</strong>
                       </div>
                       <div class="metric">
-                        <label>资金占比</label>
+                        <label>占总资产</label>
                         <strong>{{ c.recommend_weight_pct?.toFixed(2) ?? '0.00' }}%</strong>
                       </div>
                     </div>
@@ -279,6 +286,8 @@ import { useModeStore } from '../stores/mode'
 
 const candidates = ref([])
 const summary    = ref({})
+const currentCash = ref(null)
+const currentCashAt = ref('')
 const screenedAt = ref('')
 const screenedAtRaw = ref('')
 const running    = ref(false)
@@ -329,6 +338,8 @@ function _applyResult(data) {
   if (Array.isArray(data)) {
     candidates.value = data
     summary.value = {}
+    currentCash.value = null
+    currentCashAt.value = ''
     screenedAt.value = ''
     screenedAtRaw.value = ''
     analysisType.value = 'single'
@@ -338,6 +349,8 @@ function _applyResult(data) {
   } else {
     candidates.value = data.candidates || []
     summary.value = data.summary || {}
+    currentCash.value = data.current_cash ?? null
+    currentCashAt.value = data.current_cash_at || ''
     screenedAtRaw.value = data.screened_at || ''
     screenedAt.value = data.screened_at ? formatTime(data.screened_at) : ''
     analysisType.value = data.analysis_type || 'single'
@@ -544,6 +557,8 @@ function sentimentTag(s) {
 
 /* ── 资金汇总卡片 ─────────────────────────────────── */
 .summary-card { margin-bottom:16px;padding:18px 22px; }
+.snapshot-note { margin-top:10px;padding:8px 12px;border-radius:6px;background:rgba(0,229,160,0.05);border:1px solid rgba(0,229,160,0.18);font-size:11px;color:var(--text-dim);line-height:1.7; }
+.snapshot-note strong { color:var(--green,#22c55e);font-family:var(--font-num); }
 .comparison-card { margin-bottom:16px; }
 .comparison-body { padding:16px 20px; }
 .comparison-conclusion { margin:0 0 14px;color:var(--text);font-size:13px;line-height:1.7; }
