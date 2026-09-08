@@ -226,57 +226,70 @@ async def analyze_now(mode: str = "sim", fast: bool = False):
 
 @router.post("/screen")
 async def screen_now(mode: str = "sim"):
-    """手动触发一次选股。同模式已有选股任务时拒绝重复启动。"""
+    """手动触发一次选股。
+
+    P2-1：任务槽位在请求入口原子占用（start_task 内部加锁，检查+登记不可分割），
+    两个并发请求只有一个能拿到槽位，另一个直接 409。
+    """
     import threading
     from backend.engine.screener import run_screening, ScreeningError
-    from backend.engine.progress import start_task, update_step, finish_task, fail_task, screen_task_busy
+    from backend.engine.progress import start_task, update_step, finish_task, fail_task
     from backend.engine.analysis_logger import start_run, end_run
-    if screen_task_busy(mode):
+
+    prog = start_task("screen", "screening", mode, 1, "扫描全市场...")
+    if prog is None:
         raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
+
     def _run():
         log_id = start_run(mode, "manual", stage="screen")
         status = "done"
         try:
-            start_task("screen", "screening", mode, 1, "扫描全市场...")
             update_step("全市场选股", "running", "拉取全市场行情...")
             result = run_screening(mode=mode, return_result=True)
             n = len(result.get("candidates", []))
             if result.get("result_status") == "no_candidates":
                 msg = "选股完成：筛选条件下无候选标的（合法零候选）"
                 update_step("全市场选股", "done", msg, "0 只")
-                finish_task(msg)
+                finish_task(msg, task_id="screen")
             else:
                 update_step("全市场选股", "done", f"选出 {n} 只", f"+{n} 只")
                 finish_task(f"选股完成，{n} 只候选（结果已保存）"
                             if result.get("save_status") == "saved"
-                            else f"选股完成，{n} 只候选")
+                            else f"选股完成，{n} 只候选",
+                            task_id="screen")
         except ScreeningError as e:
             status = "error"
             logger.error(f"手动选股失败: {e}")
             update_step("全市场选股", "error", str(e)[:100])
-            fail_task(f"选股失败：{str(e)[:80]}")
+            fail_task(f"选股失败：{str(e)[:80]}", task_id="screen")
         except Exception as e:
             status = "error"
             logger.error(f"手动选股失败: {e}", exc_info=True)
             update_step("全市场选股", "error", str(e)[:100])
-            fail_task(f"选股异常：{str(e)[:80]}")
+            fail_task(f"选股异常：{str(e)[:80]}", task_id="screen")
         finally:
             end_run(log_id, status)
+
     threading.Thread(target=_run, daemon=True).start()
     return {"message": "选股任务已启动"}
 
 
 @router.post("/screen/deep")
 async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
-    """执行多轮选股并保存最终综合结论；中间轮次不落库。"""
+    """执行多轮选股并保存最终综合结论；中间轮次不落库。
+
+    P2-1：任务槽位在请求入口原子占用，防止「先检查后登记」的并发竞态。
+    """
     import threading
     from backend.config import get_config
     from backend.engine.screener import run_multi_round_screening, ScreeningError
-    from backend.engine.progress import start_task, update_step, finish_task, fail_task, screen_task_busy
+    from backend.engine.progress import start_task, update_step, finish_task, fail_task
 
     configured_rounds = get_config().get("screening", {}).get("deep_rounds", 3)
     rounds = max(2, min(int(rounds or configured_rounds or 3), 10))
-    if screen_task_busy(mode):
+    prog = start_task("screen-deep", "screen-deep", mode, rounds + 1,
+                      f"多轮深度选股启动，共 {rounds} 轮...")
+    if prog is None:
         raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
 
     def _run():
@@ -290,29 +303,33 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
             update_step(label, status, message or "")
 
         try:
-            start_task("screen-deep", "screen-deep", mode, rounds + 1,
-                       f"多轮深度选股启动，共 {rounds} 轮...")
             result = run_multi_round_screening(mode=mode, rounds=rounds,
                                                round_callback=on_round)
             count = len(result.get("candidates", []))
             update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只", f"{count} 只")
-            if result.get("result_status") == "all_rounds_failed":
+            rs = result.get("result_status")
+            if rs == "all_rounds_failed":
                 msg = "多轮选股全部失败，无有效候选"
-                fail_task(msg)
+                fail_task(msg, task_id="screen-deep")
+            elif rs == "no_candidates":
+                # P2-2：合法零候选 ≠ 失败：每一轮都正常跑完、只是没有符合条件标的
+                msg = "多轮选股完成：各轮均无符合筛选条件的标的（合法零候选）"
+                finish_task(msg, task_id="screen-deep")
             else:
                 finish_task(f"多轮深度选股完成，最终候选 {count} 只（结果已保存）"
                             if result.get("save_status") == "saved"
-                            else f"多轮深度选股完成，最终候选 {count} 只")
+                            else f"多轮深度选股完成，最终候选 {count} 只",
+                            task_id="screen-deep")
         except ScreeningError as e:
             status = "error"
             logger.error(f"多轮深度选股失败: {e}")
             update_step("深度对比", "error", str(e)[:100])
-            fail_task(f"多轮深度选股失败：{str(e)[:80]}")
+            fail_task(f"多轮深度选股失败：{str(e)[:80]}", task_id="screen-deep")
         except Exception as e:
             status = "error"
             logger.error(f"多轮深度选股失败: {e}", exc_info=True)
             update_step("深度对比", "error", str(e)[:100])
-            fail_task(f"多轮深度选股异常：{str(e)[:80]}")
+            fail_task(f"多轮深度选股异常：{str(e)[:80]}", task_id="screen-deep")
         finally:
             end_run(log_id, status)
 

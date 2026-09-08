@@ -431,6 +431,7 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
     rounds = max(2, min(int(rounds or 3), 10))
     snapshots = []
     failed_rounds = []
+    empty_rounds = 0
     for idx in range(rounds):
         label = f"第 {idx + 1} 轮选股"
         if round_callback:
@@ -446,17 +447,23 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
         if doc and doc.get("candidates"):
             doc["round_index"] = idx + 1
             snapshots.append(doc)
+        elif doc and doc.get("result_status") in ("no_candidates", "disabled"):
+            # P2-2：合法零候选/选股关闭 ≠ 失败 —— 正常跑完，只是没有符合条件的标的
+            empty_rounds += 1
+        elif doc is None or not doc.get("candidates"):
+            failed_rounds.append(idx + 1)
         if round_callback:
             picked = len(doc.get("candidates", [])) if doc else 0
-            round_callback(idx, "end" if not failed_rounds or failed_rounds[-1] != idx + 1 else "error",
-                           label, f"选出 {picked} 只候选（未落库）")
+            round_callback(idx, "end",
+                           label,
+                           f"选出 {picked} 只候选（未落库）")
 
     ctx = _load_account_context(mode)
     final_doc = _build_multi_round_doc(
         mode, rounds, snapshots, ctx,
         max_position_pct=_get_max_position_pct(), max_stocks=_get_max_stocks(),
         deploy_cash_pct=_get_deploy_cash_pct(), lot_size=_get_lot_size(),
-        failed_rounds=failed_rounds,
+        failed_rounds=failed_rounds, empty_rounds=empty_rounds,
     )
     if final_doc.get("candidates"):
         _check_screening_invariants(final_doc, ctx, _get_max_position_pct(),
@@ -465,8 +472,9 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
     _insert_screening_doc(final_doc, strict=True)
     final_doc["save_status"] = "saved"
     logger.info(
-        "多轮深度选股完成：有效轮次 %s/%s，最终候选 %s 只",
-        len(snapshots), rounds, final_doc.get("total", 0),
+        "多轮深度选股完成：有效轮次 %s/%s，零候选轮 %s，失败轮 %s，最终候选 %s 只",
+        len(snapshots), rounds, empty_rounds, len(failed_rounds),
+        final_doc.get("total", 0),
     )
     return final_doc
 
@@ -599,7 +607,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                            ctx: AccountContext, *, max_position_pct: float,
                            max_stocks: int, deploy_cash_pct: float,
                            lot_size: int,
-                           failed_rounds: Optional[list[int]] = None) -> dict:
+                           failed_rounds: Optional[list[int]] = None,
+                           empty_rounds: int = 0) -> dict:
     """多轮综合文档：比较证据 + 一次一致输入的统一资金分配。
 
     - 逐轮金额/数量只保留在 multi_round.avg_recommend_* 里作为比较证据，
@@ -607,25 +616,52 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
     - 最终数量只由 _allocate 用一次一致的资金/持仓/价格输入决定，
       金额 = 价格 × 最终数量并按手数舍入，can_buy/手数/占比/剩余全部同源。
     - 观察/禁止买入标的数量和金额恒为零；AI 复核无法把禁止买入翻成正数建议。
-    - 全部轮次失败 → 明确的失败文档（all_rounds_failed），不显示正常成功推荐。
+    - 全部轮次失败 → 明确的失败文档（all_rounds_failed），不显示正常成功推荐；
+    - P2-2：所有轮次都是合法零候选（无异常）→ result_status=no_candidates
+      （正常空结果），与「全部失败」严格区分。
     """
     failed_rounds = failed_rounds or []
     if not snapshots:
-        message = (
-            f"多轮选股没有获得有效候选（{len(failed_rounds)}/{rounds} 轮全部失败），"
-            "请检查行情源、筛选条件或稍后重试")
-        doc = _empty_doc(
-            mode, "all_rounds_failed", message,
-            conditions={"rounds": rounds, "failed_rounds": failed_rounds})
-        doc["analysis_type"] = "multi_round"
-        # 让前端深选股面板能直接展示失败结论，而不是假装正常成功
-        doc["comparison"] = {
-            "conclusion": message,
-            "stable_codes": [], "watch_codes": [], "cautious_codes": [],
-            "requested_rounds": rounds, "valid_rounds": 0,
-            "failed_rounds": failed_rounds,
-            "ai_reviewed": False,
-        }
+        doc = None
+        if not failed_rounds and empty_rounds >= rounds:
+            # 每轮都正常跑完、只是没有符合筛选条件的标的 —— 合法零候选
+            message = (
+                f"多轮选股均无满足筛选条件的标的（{rounds}/{rounds} 轮合法零候选），"
+                "建议放宽筛选条件或稍后重试")
+            doc = _empty_doc(
+                mode, "no_candidates", message,
+                conditions={"rounds": rounds, "empty_rounds": empty_rounds,
+                            "failed_rounds": []})
+            doc["analysis_type"] = "multi_round"
+            doc["comparison"] = {
+                "conclusion": message,
+                "stable_codes": [], "watch_codes": [], "cautious_codes": [],
+                "requested_rounds": rounds, "valid_rounds": 0,
+                "empty_rounds": empty_rounds,
+                "ai_reviewed": False,
+            }
+        else:
+            message = (
+                f"多轮选股没有获得有效候选（{len(failed_rounds)}/{rounds} 轮失败，"
+                f"{empty_rounds} 轮零候选），请检查行情源、筛选条件或稍后重试")
+            doc = _empty_doc(
+                mode, "all_rounds_failed", message,
+                conditions={"rounds": rounds, "failed_rounds": failed_rounds,
+                            "empty_rounds": empty_rounds})
+            doc["analysis_type"] = "multi_round"
+            # 让前端深选股面板能直接展示失败结论，而不是假装正常成功
+            doc["comparison"] = {
+                "conclusion": message,
+                "stable_codes": [], "watch_codes": [], "cautious_codes": [],
+                "requested_rounds": rounds, "valid_rounds": 0,
+                "failed_rounds": failed_rounds,
+                "empty_rounds": empty_rounds,
+                "ai_reviewed": False,
+            }
+        # 顶层字段与正常多轮文档对齐，前端面板依赖
+        doc["rounds"] = rounds
+        doc["valid_rounds"] = 0
+        doc["empty_rounds"] = empty_rounds
         return doc
 
     buckets = {}
@@ -749,35 +785,11 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
     final_out = []
     for r, it in zip(final_rows, prepared):
         row = dict(r)
-        decision = (row.get("multi_round") or {}).get("decision", "暂不采用")
-        qty = it["quantity"]
-        price = it["price"]
-        note = it["allocation_note"] or ""
-        can_buy = bool(qty > 0)
-        if not ctx.ok:
-            note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
-        amount = round(qty * price, 2) if qty > 0 else 0.0
-        weight_pct = round(amount / total_assets * 100, 2) if total_assets else 0.0
-        row["recommend_amount"] = amount
-        row["recommend_quantity"] = qty
-        row["recommend_lots"] = qty // lot_size if lot_size else 0
-        row["recommend_weight_pct"] = weight_pct
-        row["available_cash"] = round(available_cash, 2)
-        row["can_buy"] = can_buy
-        row["_is_held"] = it["_is_held"]
-        base_reason = (row.get("recommend_reason") or "") + (
-            f" 资金测算：{note}。" if note else " 资金测算：按统一口径分配。")
-        row["recommend_reason"] = base_reason
-        detail = dict(row.get("detail") if isinstance(row.get("detail"), dict) else {})
-        detail["money_rule"] = money_rule
-        detail["deploy_budget"] = round(deploy_budget, 2)
-        detail["remaining_plan_cash"] = round(budget_remaining, 2)
-        detail["account_snapshot"] = {
-            "available_cash": round(available_cash, 2),
-            "total_assets": round(total_assets, 2),
-            "held_count": held_count,
-        }
-        row["detail"] = detail
+        _fill_alloc_row(row, it, available_cash=available_cash,
+                        total_assets=total_assets, lot_size=lot_size,
+                        money_rule=money_rule, deploy_budget=deploy_budget,
+                        budget_remaining=budget_remaining, held_count=held_count,
+                        new_slots=new_slots, ctx_ok=ctx.ok, ctx_error=ctx.error)
         final_out.append(row)
 
     codes = [r.get("code") for r in final_out if r.get("code")]
@@ -788,23 +800,137 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
             f"有 {len(failed_rounds)} 轮执行失败（第 {'、'.join(map(str, failed_rounds))} 轮），"
             f"以下结论基于剩余 {len(snapshots)} 轮。{conclusion.get('conclusion', '')}")
     ai_review = _llm_multi_round_review(final_out, conclusion, mode, len(snapshots), rounds)
+    vetoed: set[str] = set()
     if ai_review:
-        conclusion = _merge_ai_multi_round_review(conclusion, final_out, ai_review)
+        conclusion, vetoed = _merge_ai_multi_round_review(conclusion, final_out, ai_review)
     else:
         conclusion["ai_reviewed"] = False
         conclusion["ai_degraded"] = True
         conclusion["ai_degraded_note"] = "AI 复核不可用，以上为程序结论。"
+    if vetoed:
+        # P1-3：AI 否决后按同一约束重新分配释放的额度，再落库校验
+        final_out = _reallocate_after_veto(final_out, ctx, vetoed,
+                                           max_position_pct=max_position_pct,
+                                           max_stocks=max_stocks,
+                                           deploy_cash_pct=deploy_cash_pct,
+                                           lot_size=lot_size)
+        codes = [r.get("code") for r in final_out if r.get("code")]
+        conclusion["ai_vetoed_codes"] = sorted(vetoed)
     extra = {
         "analysis_type": "multi_round",
         "rounds": rounds,
         "valid_rounds": len(snapshots),
         "failed_rounds": failed_rounds,
+        "empty_rounds": empty_rounds,
         "result_status": ("partial_failed" if failed_rounds else "ok"),
         "source_screened_at": [s.get("screened_at") for s in snapshots],
         "comparison": conclusion,
     }
     return _screening_doc_from_records(final_out, codes, mode, extra,
                                        ctx=ctx, deploy_cash_pct=deploy_cash_pct)
+
+
+def _fill_alloc_row(row: dict, it: dict, *, available_cash: float, total_assets: float,
+                    lot_size: int, money_rule: str, deploy_budget: float,
+                    budget_remaining: float, held_count: int, new_slots: int,
+                    ctx_ok: bool, ctx_error: str = "") -> dict:
+    """统一回填：数量 → 金额/手数/占比/can_buy/资金测算文案/账户快照。
+
+    单轮与多轮共用同一回填口径，保证「股数→金额→手数→占比→can_buy→剩余」
+    全部同源一致。
+    """
+    qty = it["quantity"]
+    price = it["price"]
+    note = it["allocation_note"] or ""
+    if not ctx_ok:
+        note = f"账户数据读取失败（{ctx_error}），本轮不给出可执行建议"
+    amount = round(qty * price, 2) if qty > 0 else 0.0
+    weight_pct = round(amount / total_assets * 100, 2) if total_assets else 0.0
+    row["recommend_amount"] = amount
+    row["recommend_quantity"] = qty
+    row["recommend_lots"] = qty // lot_size if lot_size else 0
+    row["recommend_weight_pct"] = weight_pct
+    row["available_cash"] = round(available_cash, 2)
+    row["can_buy"] = bool(qty > 0)
+    row["_is_held"] = it["_is_held"]
+    base_reason = (row.get("recommend_reason") or "") + (
+        f" 资金测算：{note}。" if note else " 资金测算：按统一口径分配。")
+    row["recommend_reason"] = base_reason
+    detail = dict(row.get("detail") if isinstance(row.get("detail"), dict) else {})
+    detail["money_rule"] = money_rule
+    detail["deploy_budget"] = round(deploy_budget, 2)
+    detail["remaining_plan_cash"] = round(budget_remaining, 2)
+    detail["account_snapshot"] = {
+        "available_cash": round(available_cash, 2),
+        "total_assets": round(total_assets, 2),
+        "held_count": held_count,
+    }
+    row["detail"] = detail
+    return row
+
+
+def _reallocate_after_veto(final_out: list[dict], ctx: AccountContext,
+                           vetoed: set, *, max_position_pct: float,
+                           max_stocks: int, deploy_cash_pct: float,
+                           lot_size: int) -> list[dict]:
+    """AI 复核否决后重新分配（P1-3）。
+
+    被否决的标的屏蔽出分配池，释放的额度按同一约束（本轮预算、单标总持仓
+    上限、新开仓名额）重新分配到其余合格标的；被否决行保持
+    can_buy=False、数量金额为 0。
+    """
+    if not vetoed:
+        return final_out
+    held_by_code = {h.get("code"): h for h in ctx.holdings if h.get("quantity", 0) > 0}
+    prepared = []
+    for i, r in enumerate(final_out):
+        price = _to_float(r.get("price")) or 0
+        lot_amount = price * lot_size if price > 0 else 0
+        code = _norm_code(str(r.get("code", "")))
+        held = held_by_code.get(code)
+        decision = (r.get("multi_round") or {}).get("decision", "暂不采用")
+        executable = decision in ("优先买入", "重点观察")
+        blocked = code in vetoed or not executable
+        note = ("AI 复核否决，不分配资金" if code in vetoed
+                else (f"多轮判定：{decision}，不分配资金" if not executable else ""))
+        prepared.append({
+            "rank": i + 1, "row": r, "code": code, "score_norm": 0.0,
+            "price": price, "lot_amount": lot_amount, "lot_size": lot_size,
+            "quantity": 0, "_is_held": bool(held), "_pre_blocked": blocked,
+            "held_mv": float(held.get("market_value") or 0) if held else 0.0,
+            "allocation_note": note,
+        })
+
+    alloc = _allocate(prepared, ctx_ok=ctx.ok,
+                      available_cash=float(getattr(ctx, "available_cash", 0) or 0),
+                      total_assets=float(getattr(ctx, "total_assets", 0) or 0),
+                      held_by_code=held_by_code,
+                      max_position_pct=max_position_pct, max_stocks=max_stocks,
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+    deploy_budget = alloc["deploy_budget"]
+    budget_remaining = alloc["budget_remaining"]
+    held_count = alloc["held_count"]
+    new_slots = alloc["new_slots"]
+    available_cash = float(getattr(ctx, "available_cash", 0) or 0)
+    total_assets = float(getattr(ctx, "total_assets", 0) or 0)
+    money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
+                                  max_position_pct, max_stocks, lot_size,
+                                  held_count, new_slots, deploy_budget)
+
+    out = []
+    for r, it in zip(final_out, prepared):
+        row = dict(r)
+        prev_qty = int(row.get("recommend_quantity") or 0)
+        _fill_alloc_row(row, it, available_cash=available_cash,
+                        total_assets=total_assets, lot_size=lot_size,
+                        money_rule=money_rule, deploy_budget=deploy_budget,
+                        budget_remaining=budget_remaining, held_count=held_count,
+                        new_slots=new_slots, ctx_ok=ctx.ok, ctx_error=ctx.error)
+        if it["quantity"] != prev_qty and row.get("can_buy"):
+            row["recommend_reason"] = row["recommend_reason"] + "（AI 复核后重新分配）"
+        out.append(row)
+    logger.info("AI 复核否决 %d 只标的，已按统一口径重新分配释放额度", len(vetoed))
+    return out
 
 
 def _multi_round_decision(stability_score: float, appear_count: int, valid_rounds: int, item: dict) -> dict:
@@ -996,8 +1122,19 @@ def _candidate_for_llm(row: dict) -> dict:
     }
 
 
-def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: dict) -> dict:
+def _merge_ai_multi_round_review(comparison: dict, rows: list[dict],
+                                 ai_review: dict) -> tuple[dict, set]:
+    """合并 AI 复核，返回 (comparison, 被 AI 否决的代码集合)。
+
+    AI 结论是解释层，程序掌握硬约束（P1-3）：
+    - 程序已否决（can_buy=False / 信号冲突）的标的，AI 不能翻成买入建议；
+    - 程序已放行的标的，若 AI 给出否决级结论（暂不采用/谨慎观察/冲突观察），
+      立即取消其执行字段（can_buy=False、数量/金额清零），并交由调用方
+      按同一约束重新分配释放的额度 —— 绝不允许「AI 说别买，建议里却仍有
+      正数买入」的矛盾输出。
+    """
     comparison = dict(comparison or {})
+    vetoed: set[str] = set()
     ai_summary = str(ai_review.get("ai_summary") or "").strip()
     if ai_summary:
         comparison["ai_summary"] = ai_summary[:180]
@@ -1016,6 +1153,9 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: 
             for code in execution_order
             if str(code).split(".")[0].zfill(6) in known_codes
         ][:8]
+
+    # AI 否决级结论：低于可执行线（优先买入/重点观察）都算否决
+    VETO_LEVELS = ("暂不采用", "谨慎观察", "冲突观察")
 
     reviews = ai_review.get("candidate_reviews")
     if isinstance(reviews, list):
@@ -1036,35 +1176,65 @@ def _merge_ai_multi_round_review(comparison: dict, rows: list[dict], ai_review: 
                 ai_decision = "谨慎观察"
                 ai_reason = (f"程序未放行买入（资金/风控/名额约束），AI 意见只能作解释，"
                              f"不能绕过执行许可。{ai_reason}").strip()
+            # 程序已放行但 AI 给出否决级结论：取消执行字段，交给重分配（P1-3）
+            if row.get("can_buy") and ai_decision in VETO_LEVELS:
+                vetoed.add(code)
+                row["can_buy"] = False
+                row["recommend_quantity"] = 0
+                row["recommend_amount"] = 0.0
+                row["recommend_lots"] = 0
+                row["recommend_weight_pct"] = 0.0
+                note = (f"AI 复核否决（{ai_decision}），已取消本标的买入建议，"
+                        f"其额度将按统一口径重新分配。")
+                row["recommend_reason"] = (
+                    f"{mr.get('reason', '')} {note} AI复核：{ai_reason}").strip()
+                mr["ai_vetoed"] = True
             if ai_decision:
                 mr["ai_decision"] = ai_decision[:20]
-            if ai_reason:
+            if ai_reason and not row.get("multi_round", {}).get("ai_vetoed"):
                 mr["ai_reason"] = ai_reason[:180]
                 row["recommend_reason"] = f"{mr.get('reason', '')} AI复核：{mr['ai_reason']}".strip()
     comparison["ai_reviewed"] = True
-    return comparison
+    return comparison, vetoed
 
 
 def _load_account_context(mode: str) -> AccountContext:
     """统一入口：按模式读取权威账户接口的资金与持仓（普通/深度/定时选股共用）。
 
-    - real：MySQL account_summary + holdings（同一标的跨模块按组合口径汇总）；
-    - sim：SQLite account + 组合现值；
+    - real：MySQL account_summary + holdings（同一标的跨模块按组合口径汇总）。
+      holdings 用直连 SQL 读取，异常即 ok=False —— 绝不把「读取失败」当成
+      「空仓」：mysql_db.get_holdings() 在异常时静默返回 []，用它会把有持仓
+      的账户当成 0 持仓，绕过已有持仓与仓位限制（本次修复重点）。
+    - sim：SQLite account + 组合现值（列表读取抛异常同样被外层捕获降级）；
     - 任一读取失败 → ok=False + error，调用方必须降级为不可执行推荐。
     """
     try:
         if mode == "real":
-            from backend.mysql_db import get_account_summary, get_holdings, is_available
-            if not is_available():
-                return AccountContext(mode, False, error="MySQL 不可用，无法读取实盘账户")
-            summary = get_account_summary()
-            if not summary:
-                return AccountContext(mode, False, error="实盘账户汇总缺失（account_summary 为空）")
-            cash = float(summary.get("available_cash") or 0)
-            market_value = float(summary.get("total_current_value") or 0)
+            from backend.mysql_db import get_conn
+            try:
+                with get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT available_cash, total_current_value "
+                            "FROM account_summary WHERE id=1")
+                        summary = cur.fetchone()
+                        if not summary:
+                            return AccountContext(
+                                mode, False,
+                                error="实盘账户汇总缺失（account_summary 为空）")
+                        cash = float(summary.get("available_cash") or 0)
+                        market_value = float(summary.get("total_current_value") or 0)
+                        cur.execute(
+                            "SELECT stock_code, count, avg_cost, current_price, "
+                            "current_amount FROM holdings")
+                        holdings_raw = cur.fetchall()
+            except Exception as e:
+                logger.warning("读取实盘账户/持仓失败（降级为不可执行）: %s", e)
+                return AccountContext(mode, False,
+                                      error=f"读取实盘账户/持仓失败: {str(e)[:100]}")
             total_assets = round(cash + market_value, 2)   # 与 /mysql/stats 同口径
             by_code: dict[str, dict] = {}
-            for h in get_holdings():
+            for h in holdings_raw:
                 code = _norm_code(h.get("stock_code"))
                 if not code:
                     continue

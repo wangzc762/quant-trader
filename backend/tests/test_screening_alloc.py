@@ -44,6 +44,47 @@ def _df(codes: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(codes)
 
 
+class _FakeMySqlCur:
+    """模拟 mysql_db.get_conn 的双查询（summary → holdings）。"""
+
+    def __init__(self, summary=None, holdings=None, fail_on=0):
+        self.summary = summary
+        self.holdings = holdings or []
+        self.n = 0
+        self.fail_on = fail_on   # 第几次 execute 抛异常（1=账户查询, 2=持仓查询）
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, *args):
+        self.n += 1
+        if self.fail_on and self.n == self.fail_on:
+            raise RuntimeError("注入：MySQL 查询中断")
+
+    def fetchone(self):
+        return self.summary
+
+    def fetchall(self):
+        return self.holdings
+
+
+class _FakeMySqlConn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def cursor(self):
+        return self.cur
+
+
 class AccountContextTest(unittest.TestCase):
 
     def test_real_context_aggregates_modules_and_assets(self):
@@ -56,9 +97,9 @@ class AccountContextTest(unittest.TestCase):
             {"stock_code": "600519", "module": "手动", "count": 10,
              "current_amount": 15000.0},
         ]
-        with mock.patch("backend.mysql_db.is_available", return_value=True), \
-             mock.patch("backend.mysql_db.get_account_summary", return_value=summary), \
-             mock.patch("backend.mysql_db.get_holdings", return_value=holdings):
+        with mock.patch("backend.mysql_db.get_conn",
+                        return_value=_FakeMySqlConn(
+                            _FakeMySqlCur(summary, holdings))):
             ctx = _load_account_context("real")
         self.assertTrue(ctx.ok)
         self.assertEqual(ctx.available_cash, 12345.0)
@@ -69,11 +110,31 @@ class AccountContextTest(unittest.TestCase):
         self.assertEqual(by_code["512690"]["market_value"], 1500.0)
         self.assertEqual(ctx.held_count, 2)
 
-    def test_real_context_unavailable_fails_fast(self):
-        with mock.patch("backend.mysql_db.is_available", return_value=False):
+    def test_real_context_connection_failure_degrades(self):
+        """P1-2：连接失败 → ok=False，绝不能当空仓继续分配。"""
+        with mock.patch("backend.mysql_db.get_conn",
+                        side_effect=RuntimeError("MySQL 断开")):
             ctx = _load_account_context("real")
         self.assertFalse(ctx.ok)
-        self.assertIn("不可用", ctx.error)
+        self.assertIn("读取实盘账户/持仓失败", ctx.error)
+
+    def test_real_context_holdings_query_failure_degrades(self):
+        """P1-2：持仓查询中途失败 → ok=False（此前 get_holdings 吞异常返回 []，
+        会把有持仓的账户当成空仓、绕过仓位限制 —— 故障注入复现点）。"""
+        cur = _FakeMySqlCur({"available_cash": 1000.0, "total_current_value": 500.0},
+                            fail_on=2)
+        with mock.patch("backend.mysql_db.get_conn",
+                        return_value=_FakeMySqlConn(cur)):
+            ctx = _load_account_context("real")
+        self.assertFalse(ctx.ok)
+        self.assertIn("读取实盘账户/持仓失败", ctx.error)
+
+    def test_real_context_missing_summary_degrades(self):
+        with mock.patch("backend.mysql_db.get_conn",
+                        return_value=_FakeMySqlConn(_FakeMySqlCur(summary=None))):
+            ctx = _load_account_context("real")
+        self.assertFalse(ctx.ok)
+        self.assertIn("account_summary 为空", ctx.error)
 
     def test_sim_context_falls_back_to_cost_when_quotes_fail(self):
         with mock.patch("backend.storage.get_account",
@@ -364,12 +425,13 @@ class MultiRoundAllocationTest(unittest.TestCase):
                 {"code": "600002", "ai_decision": "重点观察", "ai_reason": "还行"},
             ],
         }
-        out = _merge_ai_multi_round_review(comparison, rows, ai)
+        out, vetoed = _merge_ai_multi_round_review(comparison, rows, ai)
         self.assertTrue(out["ai_reviewed"])
         self.assertEqual(rows[0]["multi_round"]["ai_decision"], "冲突观察")
         self.assertIn("不建议直接买入", rows[0]["multi_round"]["ai_reason"])
         self.assertEqual(rows[0]["recommend_amount"], 0)     # 数量金额保持零
         self.assertFalse(rows[0]["can_buy"])
+        self.assertNotIn("600001", vetoed)                   # 程序已否决，不算 AI 新否决
 
     def test_ai_cannot_convert_unfunded_to_buy(self):
         rows = [_row("600001", 10.0, score=.9, can_buy=False)]
@@ -377,9 +439,48 @@ class MultiRoundAllocationTest(unittest.TestCase):
                                   "ai_decision": None, "ai_reason": None}
         ai = {"candidate_reviews": [{"code": "600001", "ai_decision": "优先买入",
                                      "ai_reason": "强烈推荐"}]}
-        _merge_ai_multi_round_review({"conclusion": ""}, rows, ai)
+        _, vetoed = _merge_ai_multi_round_review({"conclusion": ""}, rows, ai)
         self.assertEqual(rows[0]["multi_round"]["ai_decision"], "谨慎观察")
         self.assertIn("未放行买入", rows[0]["multi_round"]["ai_reason"])
+        self.assertEqual(vetoed, set())
+
+    def test_ai_veto_zeroes_buy_and_frees_budget_for_others(self):
+        """P1-3：AI 否决后执行字段清零，释放额度按同一约束重新分配。"""
+        from backend.engine.screener import _reallocate_after_veto
+        rows = [
+            _row("600001", 10.0, score=.9, qty=2000, amount=20000.0, can_buy=True),
+            _row("600002", 10.0, score=.8, qty=1000, amount=10000.0, can_buy=True),
+        ]
+        for r in rows:
+            r["multi_round"] = {"decision": "优先买入", "reason": "多轮稳定",
+                                "ai_decision": None, "ai_reason": None}
+        ai = {"candidate_reviews": [{"code": "600001", "ai_decision": "暂不采用",
+                                     "ai_reason": "基本面转弱"}]}
+        comparison, vetoed = _merge_ai_multi_round_review(
+            {"conclusion": "多轮结果存在稳定候选"}, rows, ai)
+        self.assertEqual(vetoed, {"600001"})
+        self.assertFalse(rows[0]["can_buy"])
+        self.assertEqual(rows[0]["recommend_quantity"], 0)
+        self.assertEqual(rows[0]["recommend_amount"], 0)
+        self.assertIn("已取消本标的买入建议", rows[0]["recommend_reason"])
+        self.assertTrue(rows[0]["multi_round"]["ai_vetoed"])
+
+        out = _reallocate_after_veto(rows, _ctx(), vetoed,
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100)
+        by_code = {r["code"]: r for r in out}
+        # 被否决标的一律零分配
+        self.assertFalse(by_code["600001"]["can_buy"])
+        self.assertEqual(by_code["600001"]["recommend_quantity"], 0)
+        self.assertEqual(by_code["600001"]["recommend_amount"], 0)
+        # 释放的额度按同一预算/上限约束吸收：600002 补到单标上限 2000 股
+        self.assertTrue(by_code["600002"]["can_buy"])
+        self.assertEqual(by_code["600002"]["recommend_quantity"], 2000)
+        self.assertEqual(by_code["600002"]["recommend_amount"], 20000.0)
+        self.assertIn("AI 复核后重新分配", by_code["600002"]["recommend_reason"])
+        # 复核后文档仍满足组合不变量
+        doc = {"candidates": out}
+        screener._check_screening_invariants(doc, _ctx(), 0.2, 5, 0.7, 100)
 
 
 class _FakeFindOne:
@@ -522,6 +623,88 @@ class TaskTruthTest(unittest.TestCase):
             self.assertFalse(progress.screen_task_busy("sim"))
         finally:
             progress._current = None
+
+    def test_start_task_atomic_occupies_slot(self):
+        """P2-1：并发启动同 (stage, mode) 只有一个能拿到槽位（检查+登记原子）。"""
+        import threading
+        from backend.engine import progress
+        progress._current = None
+        progress._history.clear()
+        try:
+            barrier = threading.Barrier(2)
+            results = []
+
+            def worker():
+                barrier.wait()
+                results.append(progress.start_task(
+                    "s1", "screening", "sim", 1, "a") is not None)
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+            self.assertEqual(sorted(results), [False, True])
+            self.assertEqual(progress.get_current()["task_id"], "s1")
+        finally:
+            progress._current = None
+
+    def test_finish_with_task_id_does_not_clear_newer_task(self):
+        from backend.engine import progress
+        progress._current = None
+        progress._history.clear()
+        try:
+            self.assertIsNotNone(
+                progress.start_task("old", "screening", "sim", 1, "a"))
+            self.assertIsNotNone(
+                progress.start_task("new", "analyzing", "sim", 1, "b"))
+            progress.finish_task("旧任务收尾", task_id="old")
+            cur = progress.get_current()
+            self.assertIsNotNone(cur)              # 旧任务收尾不误清新任务
+            self.assertEqual(cur["task_id"], "new")
+            progress.finish_task("新任务完成", task_id="new")
+            self.assertIsNone(progress.get_current())
+        finally:
+            progress._current = None
+
+    def test_multi_round_all_empty_is_not_failure(self):
+        """P2-2：每轮都合法零候选 → no_candidates，不是 all_rounds_failed。"""
+        from backend.engine.screener import _build_multi_round_doc
+        doc = _build_multi_round_doc("sim", 3, [], _ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[], empty_rounds=3)
+        self.assertEqual(doc["result_status"], "no_candidates")
+        self.assertIn("零候选", doc["result_message"])
+        self.assertEqual(doc["comparison"]["empty_rounds"], 3)
+
+    def test_multi_round_mixed_failure_still_failed(self):
+        """P2-2：有轮次真的失败时仍是 all_rounds_failed（不把失败洗白成零候选）。"""
+        from backend.engine.screener import _build_multi_round_doc
+        doc = _build_multi_round_doc("sim", 3, [], _ctx(),
+                                     max_position_pct=0.2, max_stocks=5,
+                                     deploy_cash_pct=0.7, lot_size=100,
+                                     failed_rounds=[1], empty_rounds=2)
+        self.assertEqual(doc["result_status"], "all_rounds_failed")
+        self.assertIn("1/3 轮失败", doc["result_message"])
+
+    def test_deep_run_all_empty_rounds_saved_as_no_candidates(self):
+        """P2-2：run_multi_round_screening 全部合法零候选 → 保存 no_candidates 文档。"""
+        from backend.engine.screener import run_multi_round_screening
+
+        def _empty_round(mode="sim", save=True, return_result=False, **kw):
+            doc = screener._empty_doc(mode, "no_candidates", "零候选")
+            if return_result:
+                return doc
+            return []
+        fake = _FakeScreeningDB()
+        with mock.patch.object(screener, "run_screening", side_effect=_empty_round), \
+             mock.patch.object(screener, "_load_account_context", return_value=_ctx()), \
+             mock.patch("backend.db.get_db", return_value=fake):
+            doc = run_multi_round_screening("sim", rounds=3)
+        self.assertEqual(doc["result_status"], "no_candidates")
+        self.assertEqual(doc["total"], 0)
+        self.assertEqual(len(fake.inserted), 1)
+        self.assertEqual(fake.inserted[0].get("result_status"), "no_candidates")
+        self.assertEqual(doc["valid_rounds"], 0)
 
 
 if __name__ == "__main__":

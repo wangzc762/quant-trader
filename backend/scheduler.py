@@ -167,8 +167,11 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     # ── 启动统一任务（选股+分析 合并为一个进度条，避免中间 "已完成" 闪烁）──
     est_total = (1 if do_screen else 0) + len(fixed_stocks)
-    start_task(task_id, "analyzing", mode, est_total,
-               f"[{mode}] 准备分析 {len(fixed_stocks)} 只标的...")
+    if start_task(task_id, "analyzing", mode, est_total,
+                  f"[{mode}] 准备分析 {len(fixed_stocks)} 只标的...") is None:
+        # P2-1：同模式任务已在运行（手动选股/分析占用中），不覆盖他人进度
+        logger.warning(f"[{mode}] 已有同模式任务在运行，本次启动跳过")
+        return
     logger.info(f"[{mode}] 盘前流程开始：选股={do_screen}，固定={fixed_stocks}")
 
     # ── 选股（作为任务的第一步，不单独 finish）────────────────────
@@ -197,7 +200,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     # ── 更新真实总步骤数 ──────────────────────────────────────────
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))
     if not all_stocks:
-        finish_task(f"[{mode}] 无可分析标的")
+        finish_task(f"[{mode}] 无可分析标的", task_id=task_id)
         return
     update_total((1 if do_screen else 0) + len(all_stocks))
     # 混合模式：持仓只是巡检（走快速分析），候选才是决策（走深度分析）。
@@ -318,7 +321,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="analyze") as pool:
             list(pool.map(_analyze_one, all_stocks))
 
-    finish_task(f"[{mode}] {'快速巡检' if fast else '分析'}完成，共 {len(all_stocks)} 只标的")
+    finish_task(f"[{mode}] {'快速巡检' if fast else '分析'}完成，共 {len(all_stocks)} 只标的",
+                     task_id=task_id)
     broadcast({"type": "refresh", "data": {}})
 
     # ── 冲突回写：今天 AI 说卖的，抑制选股结果中的买入建议 ──────

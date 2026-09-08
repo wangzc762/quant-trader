@@ -1,4 +1,5 @@
 """全局任务进度管理，通过 WebSocket 推送给前端。"""
+import threading
 import time
 import logging
 from dataclasses import dataclass, field, asdict
@@ -36,15 +37,28 @@ class TaskProgress:
         return int(self.current / self.total * 100) if self.total else 0
 
 
-# 全局当前任务（同时只跑一个）
+# 全局当前任务（同一时刻只允许一个；start/finish 全部走锁，防止
+# 「先检查忙碌 → 后台线程再登记」的竞态，重复启动在入口原子占用）
 _current: Optional[TaskProgress] = None
 _history: list[TaskProgress] = []
+_lock = threading.Lock()
 
 
-def start_task(task_id: str, stage: str, mode: str, total: int, message: str = "") -> TaskProgress:
+def start_task(task_id: str, stage: str, mode: str, total: int,
+               message: str = "") -> Optional[TaskProgress]:
+    """原子占用任务槽位。
+
+    P2-1：检查+登记在同一把锁内完成。同 (stage, mode) 已有任务在运行时
+    返回 None（未登记、不覆盖他人进度），调用方应拒绝本次启动。
+    """
     global _current
-    _current = TaskProgress(task_id=task_id, stage=stage, mode=mode,
-                            total=total, message=message)
+    with _lock:
+        if _current is not None and _current.stage == stage and _current.mode == mode:
+            logger.warning("同模式任务已在运行（%s/%s），拒绝重复占用",
+                           stage, mode)
+            return None
+        _current = TaskProgress(task_id=task_id, stage=stage, mode=mode,
+                                total=total, message=message)
     _push()
     return _current
 
@@ -84,42 +98,51 @@ def update_total(new_total: int):
     _push()
 
 
-def finish_task(message: str = "完成"):
+def finish_task(message: str = "完成", task_id: Optional[str] = None):
     global _current
-    if not _current:
-        return
-    _current.status     = "done"
-    _current.message    = message
-    _current.finished_at = datetime.now().strftime("%H:%M:%S")
+    with _lock:
+        if _current is None:
+            return
+        if task_id is not None and _current.task_id != task_id:
+            return   # 旧任务收尾时已有新任务占用，不清掉别人的进度
+        _current.status     = "done"
+        _current.message    = message
+        _current.finished_at = datetime.now().strftime("%H:%M:%S")
+        done = _current
+        _history.append(done)
+        if len(_history) > 10:
+            _history.pop(0)
+        _current = None
     _push()
-    _history.append(_current)
-    if len(_history) > 10:
-        _history.pop(0)
-    _current = None
 
 
-def fail_task(message: str = "失败"):
+def fail_task(message: str = "失败", task_id: Optional[str] = None):
     """任务异常结束：状态标记为 error 并结束进度（F：异常必须结束进度状态）。"""
     global _current
-    if not _current:
-        return
-    _current.status     = "error"
-    _current.message    = message
-    _current.finished_at = datetime.now().strftime("%H:%M:%S")
+    with _lock:
+        if _current is None:
+            return
+        if task_id is not None and _current.task_id != task_id:
+            return
+        _current.status     = "error"
+        _current.message    = message
+        _current.finished_at = datetime.now().strftime("%H:%M:%S")
+        done = _current
+        _history.append(done)
+        if len(_history) > 10:
+            _history.pop(0)
+        _current = None
     _push()
-    _history.append(_current)
-    if len(_history) > 10:
-        _history.pop(0)
-    _current = None
 
 
 def screen_task_busy(mode: str) -> bool:
     """同模式已有选股任务在运行（/screen 与 /screen/deep 互斥，防进度互相覆盖）。"""
-    if _current is None:
-        return False
-    if _current.mode != mode:
-        return False
-    return _current.stage in ("screening", "screen-deep")
+    with _lock:
+        if _current is None:
+            return False
+        if _current.mode != mode:
+            return False
+        return _current.stage in ("screening", "screen-deep")
 
 
 def get_current() -> Optional[dict]:

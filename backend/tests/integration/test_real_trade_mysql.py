@@ -1,21 +1,35 @@
 """实盘成交 MySQL 集成测试（隔离数据库，不连生产）。
 
 验证「SQL 行锁 + 单事务原子性」这一组行为 —— 单纯 mock 不算证明，这里全部
-跑在独立 MySQL 8 容器上（与生产彻底隔离）。
+跑在独立 MySQL 容器上（与生产彻底隔离）。
 
-运行方式（需先准备好隔离 MySQL 并对齐 backend/mysql/docker 内 schema 与
+运行方式（需先准备好隔离 MySQL，执行 docker/mysql/init.sql 与
 backend/migrations/20260908_01_trade_idempotency.sql）：
 
-    $env:QT_INTEGRATION = "1"
     python -m unittest discover -s backend/tests/integration -v
 
-连接参数默认指向本地测试容器（127.0.0.1:33306 root/qt_test_root_pw），
-可用 QT_MYSQL_TEST_HOST/PORT/USER/PASSWORD/DATABASE 覆盖。
+必须显式提供隔离测试库的全部连接参数（缺任一即跳过，绝不回退到
+环境里已有的 MYSQL_* 生产变量）：
 
-注意：本文件默认被 unittest discover 跳过（QT_INTEGRATION 未设置时），
-避免在无隔离库的环境误连生产数据库。
+    QT_INTEGRATION=1
+    QT_MYSQL_TEST_HOST/PORT/USER/PASSWORD/DATABASE  ← 全部必填
+
+三重防误清保护：
+1. 不 setdefault：QT_MYSQL_TEST_* 缺失 → 整模块跳过，不会悄悄沿用生产变量；
+2. 库名校验：目标库必须含 "test" 且不以生产常见前缀开头，否则拒绝运行；
+3. 落库校验：连接后核对 SELECT DATABASE() 与迁移表，全部通过才允许清表。
+
+服务器示例（隔离容器 qt-test-mysql，禁止指向生产 mysql/mongodb_container）：
+    docker exec -e QT_INTEGRATION=1 \
+      -e QT_MYSQL_TEST_HOST=qt-test-mysql -e QT_MYSQL_TEST_PORT=3306 \
+      -e QT_MYSQL_TEST_USER=root -e QT_MYSQL_TEST_PASSWORD=qt_test_root_pw \
+      -e QT_MYSQL_TEST_DATABASE=qt_test_home \
+      quant-backend python -m unittest discover backend/tests/integration
+
+本文件默认被 unittest discover 跳过（QT_INTEGRATION 未设置时）。
 """
 import os
+import re
 import threading
 import unittest
 
@@ -23,35 +37,109 @@ import pymysql
 
 _RUN = os.getenv("QT_INTEGRATION") == "1"
 
-if _RUN:
-    # 必须先于 backend.mysql_db 首次连接设置环境
-    os.environ.setdefault("MYSQL_HOST", "127.0.0.1")
-    os.environ.setdefault("MYSQL_PORT", os.getenv("QT_MYSQL_TEST_PORT", "33306"))
-    os.environ.setdefault("MYSQL_USER", os.getenv("QT_MYSQL_TEST_USER", "root"))
-    os.environ.setdefault("MYSQL_PASSWORD", os.getenv("QT_MYSQL_TEST_PASSWORD", "qt_test_root_pw"))
-    os.environ.setdefault("MYSQL_DATABASE", os.getenv("QT_MYSQL_TEST_DATABASE", "home"))
+# ── 测试库连接参数：必须全部显式提供 ────────────────────────────────────────
+_TEST_ENV_KEYS = ("QT_MYSQL_TEST_HOST", "QT_MYSQL_TEST_PORT", "QT_MYSQL_TEST_USER",
+                  "QT_MYSQL_TEST_PASSWORD", "QT_MYSQL_TEST_DATABASE")
+_TEST_HOST = os.getenv("QT_MYSQL_TEST_HOST", "").strip()
+_TEST_PORT = os.getenv("QT_MYSQL_TEST_PORT", "").strip()
+_TEST_USER = os.getenv("QT_MYSQL_TEST_USER", "").strip()
+_TEST_PASSWORD = os.getenv("QT_MYSQL_TEST_PASSWORD", "")
+_TEST_DATABASE = os.getenv("QT_MYSQL_TEST_DATABASE", "").strip()
 
-    from backend import mysql_db
-    from backend.engine import real_account as ra
+# 生产库常见前缀：目标是 home/quant/prod 等一律拒绝（即使名字里恰好带 test）
+_PROD_PREFIXES = ("home", "quant", "prod", "production", "bak", "backup", "mysql", "core")
 
-INITIAL_CASH = 50_000.0
+_configured = bool(_RUN and _TEST_HOST and _TEST_PORT and _TEST_USER
+                   and _TEST_DATABASE and _TEST_PASSWORD != "")
+
+
+def _validate_test_target() -> str:
+    """库名规范校验。返回 ""=通过；返回原因字符串=拒绝（整模块跳过）。"""
+    low = _TEST_DATABASE.lower()
+    if not re.search(r"test", _TEST_DATABASE):
+        return f"目标库名 {_TEST_DATABASE!r} 不含 'test'，疑似生产库，拒绝运行"
+    for p in _PROD_PREFIXES:
+        if low == p or low.startswith(p + "_") or low.startswith(p + "."):
+            return f"目标库名 {_TEST_DATABASE!r} 命中生产前缀 {p!r}，拒绝运行"
+    return ""
 
 
 def _raw_conn():
-    import pymysql as _pm
-    return _pm.connect(
-        host=os.getenv("MYSQL_HOST", "127.0.0.1"),
-        port=int(os.getenv("MYSQL_PORT", "33306")),
-        user=os.getenv("MYSQL_USER", "root"),
-        password=os.getenv("MYSQL_PASSWORD", "qt_test_root_pw"),
-        database=os.getenv("MYSQL_DATABASE", "home"),
+    return pymysql.connect(
+        host=_TEST_HOST,
+        port=int(_TEST_PORT),
+        user=_TEST_USER,
+        password=_TEST_PASSWORD,
+        database=_TEST_DATABASE,
         charset="utf8mb4",
         cursorclass=pymysql.cursors.DictCursor,
+        connect_timeout=3,
         autocommit=True,
     )
 
 
-@unittest.skipUnless(_RUN, "隔离集成测试需要 QT_INTEGRATION=1（默认跳过，防误连生产）")
+def _check_target_reachable() -> str:
+    """连接目标库确认：DATABASE() 一致 + 结构完整（init.sql + 迁移），才能清表。
+
+    不要求表为空 —— 测试中断可能留下残留数据，阻塞后续运行反而不利于回归；
+    防误清生产的责任由「库名规范 + 连接一致性 + 结构校验」共同承担。
+    """
+    try:
+        conn = _raw_conn()
+    except Exception as e:
+        return f"无法连接目标库 {_TEST_DATABASE}: {e}"
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DATABASE() AS db")
+            row = cur.fetchone()
+            if not row or str(row["db"]) != _TEST_DATABASE:
+                return f"连接的库 {row and row['db']} 与配置 {_TEST_DATABASE} 不一致"
+            cur.execute("SHOW TABLES LIKE 'holdings'")
+            if cur.fetchone() is None:
+                return f"目标库 {_TEST_DATABASE} 缺少 holdings 表（未执行 init.sql），疑似连错"
+            cur.execute("SHOW TABLES LIKE 'trade_idempotency'")
+            if cur.fetchone() is None:
+                return f"目标库 {_TEST_DATABASE} 缺少 trade_idempotency（迁移未执行），疑似连错"
+    except Exception as e:
+        return f"目标库校验失败: {e}"
+    finally:
+        conn.close()
+    return ""
+
+
+if _RUN:
+    # 只允许在“全部参数显式提供 + 目标校验通过”时执行；
+    # 此处是强制覆盖（不是 setdefault）：防止沿用环境里残留的 MYSQL_* 生产变量
+    if not _configured:
+        _RUN = False
+    else:
+        reject = _validate_test_target()
+        if reject:
+            _RUN = False
+        else:
+            reach = _check_target_reachable()
+            if reach:
+                _RUN = False
+    if _RUN:
+        os.environ["MYSQL_HOST"] = _TEST_HOST
+        os.environ["MYSQL_PORT"] = _TEST_PORT
+        os.environ["MYSQL_USER"] = _TEST_USER
+        os.environ["MYSQL_PASSWORD"] = _TEST_PASSWORD
+        os.environ["MYSQL_DATABASE"] = _TEST_DATABASE
+
+        from backend import mysql_db
+        from backend.engine import real_account as ra
+
+INITIAL_CASH = 50_000.0
+
+_SKIP_REASON = (
+    "隔离集成测试需要显式配置 QT_INTEGRATION=1 且 QT_MYSQL_TEST_HOST/PORT/USER/"
+    "PASSWORD/DATABASE 全部提供，并通过测试库名校验与落库校验"
+    "（防止误清生产数据）"
+)
+
+
+@unittest.skipUnless(_RUN, _SKIP_REASON)
 class RealTradeIntegrationTest(unittest.TestCase):
     """每个用例从干净账本开始：清空持仓/流水/幂等表，重置账户汇总。"""
 
