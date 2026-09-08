@@ -30,9 +30,17 @@ export const useProgressStore = defineStore('progress', () => {
     if (mode && Array.isArray(h)) historyByMode.value[mode] = h
   }
 
+  // 服务器确认某模式没有任务（/api/progress 返回 current: null）时清空其分桶。
+  // 用于错过结束推送后切换模式补查：陈旧缓存若不清，页面会一直显示“运行中”。
+  // 短暂的竞态误清（null 响应与新的 running 推送交错）会随下一条 WS 推送自愈。
+  function clear(mode) {
+    if (mode) byMode.value[mode] = null
+  }
+
   const current = computed(() => byMode.value[modeStore.mode])
   const isActive = computed(() => !!current.value && current.value.status === 'running')
   const pct      = computed(() => current.value?.pct ?? 0)
 
-  return { byMode, historyByMode, expanded, update, loadHistory, current, isActive, pct }
+  return { byMode, historyByMode, expanded, update, loadHistory, clear,
+           current, isActive, pct }
 })

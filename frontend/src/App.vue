@@ -292,7 +292,13 @@ async function loadProgressFor(mode) {
   try {
     const res = await fetch('/api/progress?mode=' + mode)
     const data = await res.json()
-    if (data.current) progressStore.update(data.current)
+    if (data.current) {
+      progressStore.update(data.current)
+    } else {
+      // 服务器确认该模式无任务：清掉之前缓存的陈旧运行状态，
+      // 避免「错过结束推送 → 切换模式补查为 null → 页面仍显示运行中」
+      progressStore.clear(mode)
+    }
     progressStore.loadHistory(data.history || [], mode)
   } catch {}
 }
