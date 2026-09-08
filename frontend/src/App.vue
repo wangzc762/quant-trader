@@ -293,12 +293,12 @@ onMounted(async () => {
   loadFeedStatus()
   loadRegime()
   feedTimer = setInterval(() => { loadFeedStatus(); loadRegime() }, 30000)
-  // 加载历史进度
+  // 加载历史进度（按当前模式：sim/real 任务互相隔离）
   try {
-    const res = await fetch('/api/progress')
+    const res = await fetch('/api/progress?mode=' + modeStore.mode)
     const data = await res.json()
     if (data.current) progressStore.update(data.current)
-    progressStore.loadHistory(data.history || [])
+    progressStore.loadHistory(data.history || [], modeStore.mode)
   } catch {}
 
   const ws = createWS(msg => {

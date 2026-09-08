@@ -178,14 +178,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     screened = []
     candidate_map: dict[str, dict] = {}
     if do_screen:
-        update_step("全市场选股", "running", "拉取全市场实时行情...")
+        update_step("全市场选股", "running", "拉取全市场实时行情...", mode=mode)
         try:
             screened = run_screening(mode=mode)
             candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
             update_step("全市场选股", "done",
-                        f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只")
+                        f"选出 {len(screened)} 只候选股", f"+{len(screened)} 只", mode=mode)
         except Exception as e:
-            update_step("全市场选股", "error", str(e)[:80])
+            update_step("全市场选股", "error", str(e)[:80], mode=mode)
             logger.error(f"选股失败: {e}")
     else:
         candidate_map = _build_candidate_map(get_latest_screening(mode).get("candidates", []))
@@ -200,9 +200,9 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     # ── 更新真实总步骤数 ──────────────────────────────────────────
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))
     if not all_stocks:
-        finish_task(f"[{mode}] 无可分析标的", task_id=task_id)
+        finish_task(f"[{mode}] 无可分析标的", task_id=task_id, mode=mode)
         return
-    update_total((1 if do_screen else 0) + len(all_stocks))
+    update_total((1 if do_screen else 0) + len(all_stocks), mode=mode)
     # 混合模式：持仓只是巡检（走快速分析），候选才是决策（走深度分析）。
     # 每天省 5 只持仓 × 7 次推理模型调用，套餐额度消耗降一大半。
     holdings_fast = (not fast
@@ -249,7 +249,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     def _analyze_one(code: str):
         ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
-        update_step(code, "running", f"正在分析 {code}...")
+        update_step(code, "running", f"正在分析 {code}...", mode=mode)
         try:
             candidate = candidate_map.get(_norm_code(code))
             itype = (candidate or {}).get("instrument_type")
@@ -306,10 +306,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             else:
                 result = f"{signal.action.value} 置信度{int(signal.confidence*100)}%"
             broadcast({"type": "signal", "data": sig_dict})
-            update_step(code, "done", result, result)
+            update_step(code, "done", result, result, mode=mode)
         except Exception as e:
             logger.error(f"处理 {code} 异常: {e}", exc_info=True)
-            update_step(code, "error", str(e)[:60])
+            update_step(code, "error", str(e)[:60], mode=mode)
 
     parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 4))
     if parallel <= 1 or len(all_stocks) <= 1:
@@ -322,7 +322,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             list(pool.map(_analyze_one, all_stocks))
 
     finish_task(f"[{mode}] {'快速巡检' if fast else '分析'}完成，共 {len(all_stocks)} 只标的",
-                     task_id=task_id)
+                     task_id=task_id, mode=mode)
     broadcast({"type": "refresh", "data": {}})
 
     # ── 冲突回写：今天 AI 说卖的，抑制选股结果中的买入建议 ──────

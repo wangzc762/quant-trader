@@ -1,8 +1,14 @@
-"""全局任务进度管理，通过 WebSocket 推送给前端。"""
+"""任务进度管理（按模式隔离），通过 WebSocket 推送给前端。
+
+每个模式（sim/real）拥有独立的任务槽、进度与历史：
+- 实盘选股运行中启动模拟选股，两者并存、互不覆盖进度；
+- 实盘任务结束只结束实盘槽位，不会把仍在运行的模拟任务标成完成；
+- 同一模式内任何任务（普通选股/深度选股/盘前分析）仍然互斥。
+"""
 import threading
 import time
 import logging
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime
 
@@ -37,125 +43,147 @@ class TaskProgress:
         return int(self.current / self.total * 100) if self.total else 0
 
 
-# 全局当前任务（同一时刻只允许一个；start/finish 全部走锁，防止
-# 「先检查忙碌 → 后台线程再登记」的竞态，重复启动在入口原子占用）
-_current: Optional[TaskProgress] = None
-_history: list[TaskProgress] = []
+# 每模式一个当前任务槽 + 每模式历史；start/finish 全部走锁，
+# 防止「先检查忙碌 → 后台线程再登记」的竞态与跨模式误操作
+_tasks: dict[str, TaskProgress] = {}
+_history: dict[str, list[TaskProgress]] = {}
 _lock = threading.Lock()
 
 
 def start_task(task_id: str, stage: str, mode: str, total: int,
                message: str = "") -> Optional[TaskProgress]:
-    """原子占用任务槽位。
+    """原子占用指定模式的任务槽位。
 
-    P2-1/P1：检查+登记在同一把锁内完成。同一模式下任何任务（普通选股、
-    深度选股、盘前分析共用一条进度条/一档内存进度）都互斥 —— 普通 → 深度
-    → 普通 连续启动只会第一个成功。占用失败返回 None（未登记、不覆盖他人
-    进度），调用方应拒绝本次启动。
+    检查+登记在同一把锁内完成。该模式已有任何任务在运行时返回 None
+    （未登记、不覆盖他人进度）；其他模式的任务不受影响。
     """
-    global _current
     with _lock:
-        if _current is not None and _current.mode == mode:
+        if mode in _tasks:
+            cur = _tasks[mode]
             logger.warning(
-                "同模式任务已在运行（%s/%s），拒绝重复占用（当前任务 %s/%s）",
-                stage, mode, _current.stage, _current.mode)
+                "任务槽被占用（%s/%s 运行中），拒绝重复占用（%s/%s）",
+                cur.stage, cur.mode, stage, mode)
             return None
-        _current = TaskProgress(task_id=task_id, stage=stage, mode=mode,
-                                total=total, message=message)
-    _push()
-    return _current
+        task = TaskProgress(task_id=task_id, stage=stage, mode=mode,
+                            total=total, message=message)
+        _tasks[mode] = task
+    _push(mode=mode)
+    return task
 
 
-def update_step(stock: str, status: str, message: str = "", result: str = ""):
-    """更新当前步骤状态并推送。"""
-    global _current
-    if not _current:
+def update_step(stock: str, status: str, message: str = "", result: str = "",
+                mode: Optional[str] = None):
+    """更新指定模式当前任务的步骤状态并推送。mode 缺失时直接忽略。"""
+    if not mode:
         return
-    # 找到或创建该股票的 step
-    for s in _current.steps:
-        if s["stock"] == stock:
-            s["status"]  = status
-            s["message"] = message
-            s["result"]  = result
-            if status in ("done", "error", "skipped"):
-                s["elapsed"] = round(time.time() - s["started"], 1)
-            break
-    else:
-        _current.steps.append({
-            "stock": stock, "status": status,
-            "message": message, "result": result,
-            "started": time.time(), "elapsed": 0,
-        })
-    if status in ("done", "error", "skipped"):
-        _current.current += 1
-    _current.message = message
-    _push()
-
-
-def update_total(new_total: int):
-    """动态更新任务总步骤数（例如选股完后知道分析数量）。"""
-    global _current
-    if not _current:
-        return
-    _current.total = new_total
-    _push()
-
-
-def finish_task(message: str = "完成", task_id: Optional[str] = None):
-    global _current
     with _lock:
-        if _current is None:
+        task = _tasks.get(mode)
+        if task is None:
             return
-        if task_id is not None and _current.task_id != task_id:
-            return   # 旧任务收尾时已有新任务占用，不清掉别人的进度
-        _current.status     = "done"
-        _current.message    = message
-        _current.finished_at = datetime.now().strftime("%H:%M:%S")
-        done = _current
-        _history.append(done)
-        if len(_history) > 10:
-            _history.pop(0)
-        _current = None
-        snapshot = _asdict(done)   # P2：广播已结束任务的快照，而不是 null
-    _push(snapshot=snapshot)
+        for s in task.steps:
+            if s["stock"] == stock:
+                s["status"]  = status
+                s["message"] = message
+                s["result"]  = result
+                if status in ("done", "error", "skipped"):
+                    s["elapsed"] = round(time.time() - s["started"], 1)
+                break
+        else:
+            task.steps.append({
+                "stock": stock, "status": status,
+                "message": message, "result": result,
+                "started": time.time(), "elapsed": 0,
+            })
+        if status in ("done", "error", "skipped"):
+            task.current += 1
+        task.message = message
+        snapshot = _asdict(task)
+    _push(snapshot=snapshot, mode=mode)
 
 
-def fail_task(message: str = "失败", task_id: Optional[str] = None):
+def update_total(new_total: int, mode: Optional[str] = None):
+    """动态更新指定模式任务的总步骤数（例如选股完后知道分析数量）。"""
+    if not mode:
+        return
+    with _lock:
+        task = _tasks.get(mode)
+        if task is None:
+            return
+        task.total = new_total
+        snapshot = _asdict(task)
+    _push(snapshot=snapshot, mode=mode)
+
+
+def finish_task(message: str = "完成", task_id: Optional[str] = None,
+                mode: Optional[str] = None):
+    """结束指定模式的任务。跨模式绝不误结束：只操作 _tasks[mode]。"""
+    with _lock:
+        task = _tasks.get(mode or "")
+        if task is None:
+            return
+        if task_id is not None and task.task_id != task_id:
+            return   # 旧任务收尾时该模式已有新任务占用，不清掉别人的进度
+        task.status     = "done"
+        task.message    = message
+        task.finished_at = datetime.now().strftime("%H:%M:%S")
+        _history.setdefault(mode, []).append(task)
+        if len(_history[mode]) > 10:
+            _history[mode].pop(0)
+        del _tasks[mode]
+        snapshot = _asdict(task)   # P2：广播已结束任务的快照，而不是 null
+    _push(snapshot=snapshot, mode=mode)
+
+
+def fail_task(message: str = "失败", task_id: Optional[str] = None,
+              mode: Optional[str] = None):
     """任务异常结束：状态标记为 error 并结束进度（F：异常必须结束进度状态）。"""
-    global _current
     with _lock:
-        if _current is None:
+        task = _tasks.get(mode or "")
+        if task is None:
             return
-        if task_id is not None and _current.task_id != task_id:
+        if task_id is not None and task.task_id != task_id:
             return
-        _current.status     = "error"
-        _current.message    = message
-        _current.finished_at = datetime.now().strftime("%H:%M:%S")
-        done = _current
-        _history.append(done)
-        if len(_history) > 10:
-            _history.pop(0)
-        _current = None
-        snapshot = _asdict(done)   # P2：广播已结束任务的快照，而不是 null
-    _push(snapshot=snapshot)
+        task.status     = "error"
+        task.message    = message
+        task.finished_at = datetime.now().strftime("%H:%M:%S")
+        _history.setdefault(mode, []).append(task)
+        if len(_history[mode]) > 10:
+            _history[mode].pop(0)
+        del _tasks[mode]
+        snapshot = _asdict(task)
+    _push(snapshot=snapshot, mode=mode)
 
 
 def screen_task_busy(mode: str) -> bool:
-    """同模式已有选股任务在运行（/screen 与 /screen/deep 互斥，防进度互相覆盖）。"""
+    """指定模式已有选股任务在运行（/screen 与 /screen/deep 互斥）。"""
     with _lock:
-        if _current is None:
+        task = _tasks.get(mode)
+        if task is None:
             return False
-        if _current.mode != mode:
-            return False
-        return _current.stage in ("screening", "screen-deep")
+        return task.stage in ("screening", "screen-deep")
 
 
-def get_current() -> Optional[dict]:
-    return _asdict(_current) if _current else None
+def get_current(mode: Optional[str] = None) -> Optional[dict]:
+    """指定模式的当前任务；mode=None 时返回任意一个（兼容旧调用，优先模拟）。"""
+    with _lock:
+        if mode:
+            task = _tasks.get(mode)
+            return _asdict(task) if task else None
+        if not _tasks:
+            return None
+        m = "sim" if "sim" in _tasks else next(iter(_tasks))
+        return _asdict(_tasks[m])
 
 
-def get_history() -> list[dict]:
-    return [_asdict(t) for t in _history]
+def get_history(mode: Optional[str] = None) -> list[dict]:
+    """指定模式的历史；mode=None 时合并各模式最近 10 条。"""
+    with _lock:
+        if mode:
+            return [_asdict(t) for t in _history.get(mode, [])]
+        merged: list[TaskProgress] = []
+        for lst in _history.values():
+            merged.extend(lst)
+        return [_asdict(t) for t in merged[-10:]]
 
 
 def _asdict(t: TaskProgress) -> dict:
@@ -174,17 +202,20 @@ def _asdict(t: TaskProgress) -> dict:
     }
 
 
-def _push(snapshot: Optional[dict] = None):
-    """通过 WS 推送当前进度。
+def _push(snapshot: Optional[dict] = None, mode: Optional[str] = None):
+    """通过 WS 推送指定模式的进度。
 
-    snapshot 用于任务结束瞬间：清空 _current 后仍要把已结束任务的
-    done/error 快照发给前端（否则前端只收到 data:null，完成通知/历史
-    更新全部丢失）。
+    snapshot 用于任务结束瞬间：槽位清空后仍要把已结束任务的 done/error
+    快照发给前端（否则前端只收到 data:null，完成通知/历史更新全部丢失）。
     """
     try:
         from backend.ws import broadcast
-        data = snapshot if snapshot is not None \
-            else (_asdict(_current) if _current else None)
+        if snapshot is not None:
+            data = snapshot
+        elif mode and mode in _tasks:
+            data = _asdict(_tasks[mode])
+        else:
+            data = None
         broadcast({"type": "progress", "data": data})
     except Exception as e:
         logger.debug(f"progress push 失败: {e}")

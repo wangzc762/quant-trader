@@ -1,33 +1,38 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
+import { useModeStore } from './mode'
 
+// 任务进度按模式（sim/real）分桶：实盘任务结束/运行不会影响模拟模式显示。
+// 后端 WS 推送与 /api/progress 均带 mode 字段；展示层 current 始终是
+// 当前界面模式的任务。
 export const useProgressStore = defineStore('progress', () => {
-  const current   = ref(null)
-  const history   = ref([])
-  const expanded  = ref(false)
+  const byMode  = ref({ sim: null, real: null })
+  const historyByMode = ref({ sim: [], real: [] })
+  const expanded = ref(false)
+
+  const modeStore = useModeStore()
 
   function update(data) {
-    if (data === null || data === undefined) {
-      current.value = null
-      return
-    }
-    // 任务完成时，推入历史（避免刷新才能看到历史）
-    if (data.status === 'done' && current.value?.task_id !== data.task_id) {
-      // 不重复添加
-    }
-    current.value = data
-    if (data.status === 'done') {
-      const idx = history.value.findIndex(h => h.task_id === data.task_id)
-      if (idx === -1) history.value.unshift(data)
-      else history.value[idx] = data
-      if (history.value.length > 10) history.value.pop()
+    if (!data || !data.mode) return          // 空推送/null 不误清其他模式
+    const m = data.mode
+    const prev = byMode.value[m]
+    byMode.value[m] = data
+    if (data.status === 'done' || data.status === 'error') {
+      const h = historyByMode.value[m]
+      const idx = h.findIndex(x => x.task_id === data.task_id)
+      if (idx === -1) h.unshift(data)
+      else h[idx] = data
+      if (h.length > 10) h.pop()
     }
   }
 
-  function loadHistory(h) { history.value = h }
+  function loadHistory(h, mode) {
+    if (mode && Array.isArray(h)) historyByMode.value[mode] = h
+  }
 
+  const current = computed(() => byMode.value[modeStore.mode])
   const isActive = computed(() => !!current.value && current.value.status === 'running')
   const pct      = computed(() => current.value?.pct ?? 0)
 
-  return { current, history, expanded, update, loadHistory, isActive, pct }
+  return { byMode, historyByMode, expanded, update, loadHistory, current, isActive, pct }
 })

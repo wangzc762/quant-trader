@@ -236,7 +236,7 @@ async def screen_now(mode: str = "sim"):
     from backend.engine.progress import start_task, update_step, finish_task, fail_task
     from backend.engine.analysis_logger import start_run, end_run
 
-    prog = start_task("screen", "screening", mode, 1, "扫描全市场...")
+    prog = start_task(f"screen-{mode}", "screening", mode, 1, "扫描全市场...")
     if prog is None:
         raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
 
@@ -244,29 +244,29 @@ async def screen_now(mode: str = "sim"):
         log_id = start_run(mode, "manual", stage="screen")
         status = "done"
         try:
-            update_step("全市场选股", "running", "拉取全市场行情...")
+            update_step("全市场选股", "running", "拉取全市场行情...", mode=mode)
             result = run_screening(mode=mode, return_result=True)
             n = len(result.get("candidates", []))
             if result.get("result_status") == "no_candidates":
                 msg = "选股完成：筛选条件下无候选标的（合法零候选）"
-                update_step("全市场选股", "done", msg, "0 只")
-                finish_task(msg, task_id="screen")
+                update_step("全市场选股", "done", msg, "0 只", mode=mode)
+                finish_task(msg, task_id=f"screen-{mode}", mode=mode)
             else:
-                update_step("全市场选股", "done", f"选出 {n} 只", f"+{n} 只")
+                update_step("全市场选股", "done", f"选出 {n} 只", f"+{n} 只", mode=mode)
                 finish_task(f"选股完成，{n} 只候选（结果已保存）"
                             if result.get("save_status") == "saved"
                             else f"选股完成，{n} 只候选",
-                            task_id="screen")
+                            task_id=f"screen-{mode}", mode=mode)
         except ScreeningError as e:
             status = "error"
             logger.error(f"手动选股失败: {e}")
-            update_step("全市场选股", "error", str(e)[:100])
-            fail_task(f"选股失败：{str(e)[:80]}", task_id="screen")
+            update_step("全市场选股", "error", str(e)[:100], mode=mode)
+            fail_task(f"选股失败：{str(e)[:80]}", task_id=f"screen-{mode}", mode=mode)
         except Exception as e:
             status = "error"
             logger.error(f"手动选股失败: {e}", exc_info=True)
-            update_step("全市场选股", "error", str(e)[:100])
-            fail_task(f"选股异常：{str(e)[:80]}", task_id="screen")
+            update_step("全市场选股", "error", str(e)[:100], mode=mode)
+            fail_task(f"选股异常：{str(e)[:80]}", task_id=f"screen-{mode}", mode=mode)
         finally:
             end_run(log_id, status)
 
@@ -287,7 +287,7 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
 
     configured_rounds = get_config().get("screening", {}).get("deep_rounds", 3)
     rounds = max(2, min(int(rounds or configured_rounds or 3), 10))
-    prog = start_task("screen-deep", "screen-deep", mode, rounds + 1,
+    prog = start_task(f"screen-deep-{mode}", "screen-deep", mode, rounds + 1,
                       f"多轮深度选股启动，共 {rounds} 轮...")
     if prog is None:
         raise HTTPException(409, f"[{mode}] 已有选股任务在运行，请等待完成后再试")
@@ -300,36 +300,39 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
         def on_round(idx, phase, label, message):
             # F：每轮进度在实际开始/结束时更新，不再预先全部标为运行
             status = {"start": "running", "end": "done", "error": "error"}.get(phase, phase)
-            update_step(label, status, message or "")
+            update_step(label, status, message or "", mode=mode)
 
         try:
             result = run_multi_round_screening(mode=mode, rounds=rounds,
                                                round_callback=on_round)
             count = len(result.get("candidates", []))
-            update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只", f"{count} 只")
+            update_step("深度对比", "done", f"完成多轮对比，最终候选 {count} 只",
+                        f"{count} 只", mode=mode)
             rs = result.get("result_status")
             if rs == "all_rounds_failed":
                 msg = "多轮选股全部失败，无有效候选"
-                fail_task(msg, task_id="screen-deep")
+                fail_task(msg, task_id=f"screen-deep-{mode}", mode=mode)
             elif rs == "no_candidates":
                 # P2-2：合法零候选 ≠ 失败：每一轮都正常跑完、只是没有符合条件标的
                 msg = "多轮选股完成：各轮均无符合筛选条件的标的（合法零候选）"
-                finish_task(msg, task_id="screen-deep")
+                finish_task(msg, task_id=f"screen-deep-{mode}", mode=mode)
             else:
                 finish_task(f"多轮深度选股完成，最终候选 {count} 只（结果已保存）"
                             if result.get("save_status") == "saved"
                             else f"多轮深度选股完成，最终候选 {count} 只",
-                            task_id="screen-deep")
+                            task_id=f"screen-deep-{mode}", mode=mode)
         except ScreeningError as e:
             status = "error"
             logger.error(f"多轮深度选股失败: {e}")
-            update_step("深度对比", "error", str(e)[:100])
-            fail_task(f"多轮深度选股失败：{str(e)[:80]}", task_id="screen-deep")
+            update_step("深度对比", "error", str(e)[:100], mode=mode)
+            fail_task(f"多轮深度选股失败：{str(e)[:80]}",
+                      task_id=f"screen-deep-{mode}", mode=mode)
         except Exception as e:
             status = "error"
             logger.error(f"多轮深度选股失败: {e}", exc_info=True)
-            update_step("深度对比", "error", str(e)[:100])
-            fail_task(f"多轮深度选股异常：{str(e)[:80]}", task_id="screen-deep")
+            update_step("深度对比", "error", str(e)[:100], mode=mode)
+            fail_task(f"多轮深度选股异常：{str(e)[:80]}",
+                      task_id=f"screen-deep-{mode}", mode=mode)
         finally:
             end_run(log_id, status)
 
@@ -340,9 +343,10 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
 # ── 进度查询 ───────────────────────────────────────────────────────────────────
 
 @router.get("/progress")
-async def get_progress():
+async def get_progress(mode: Optional[str] = None):
+    """进度查询。mode=sim|real 时返回该模式的当前任务与历史（两模式互相隔离）。"""
     from backend.engine.progress import get_current, get_history
-    return {"current": get_current(), "history": get_history()}
+    return {"current": get_current(mode), "history": get_history(mode)}
 
 
 # ── 价格查询 ───────────────────────────────────────────────────────────────────

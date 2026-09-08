@@ -643,24 +643,94 @@ class TaskTruthTest(unittest.TestCase):
 
     def test_fail_task_marks_error_and_clears(self):
         from backend.engine import progress
-        progress._current = None
+        progress._tasks.clear()
         progress._history.clear()
         try:
-            progress.start_task("screen", "screening", "sim", 1, "go")
+            progress.start_task("screen-sim", "screening", "sim", 1, "go")
             self.assertTrue(progress.screen_task_busy("sim"))
             self.assertFalse(progress.screen_task_busy("real"))
-            progress.fail_task("选股失败")
-            self.assertIn("error", [t.status for t in progress._history])
-            self.assertIsNone(progress.get_current())
+            progress.fail_task("选股失败", task_id="screen-sim", mode="sim")
+            self.assertIn("error", [t.status for t in progress._history.get("sim", [])])
+            self.assertIsNone(progress.get_current("sim"))
             self.assertFalse(progress.screen_task_busy("sim"))
         finally:
-            progress._current = None
+            progress._tasks.clear()
+            progress._history.clear()
+
+    def test_cross_mode_tasks_are_isolated(self):
+        """P1：模拟与实盘任务互相隔离 —— 不覆盖进度、不误结束。
+
+        评审复现场景：
+        - 实盘选股运行时启动模拟选股：两者并存，模拟任务不覆盖实盘进度；
+        - 实盘任务结束：只结束实盘槽位，仍在运行的模拟任务保持 running。
+        """
+        from backend.engine import progress
+        progress._tasks.clear()
+        progress._history.clear()
+        try:
+            self.assertIsNotNone(progress.start_task(
+                "screen-real", "screening", "real", 1, "实盘选股开始"))
+            # 实盘运行中启动模拟选股：允许并存（各自模式独立槽位）
+            self.assertIsNotNone(progress.start_task(
+                "screen-sim", "screening", "sim", 1, "模拟选股开始"))
+            # 各自进度独立：更新实盘步骤不影响模拟任务
+            progress.update_step("全市场选股", "done", "实盘 8 只", "+8 只", mode="real")
+            sim = progress.get_current("sim")
+            real = progress.get_current("real")
+            self.assertEqual(sim["message"], "模拟选股开始")
+            self.assertEqual(real["message"], "实盘 8 只")
+            self.assertEqual(len(sim["steps"]), 0)
+            # 实盘任务结束：只释放实盘槽位，模拟任务保持运行
+            progress.finish_task("实盘选股完成", task_id="screen-real", mode="real")
+            self.assertIsNone(progress.get_current("real"))
+            still = progress.get_current("sim")
+            self.assertIsNotNone(still)
+            self.assertEqual(still["task_id"], "screen-sim")
+            self.assertEqual(still["status"], "running")
+            self.assertTrue(progress.screen_task_busy("sim"))
+            # 模拟任务随后正常结束
+            progress.finish_task("模拟选股完成", task_id="screen-sim", mode="sim")
+            self.assertIsNone(progress.get_current("sim"))
+        finally:
+            progress._tasks.clear()
+            progress._history.clear()
+
+    def test_cross_mode_done_broadcast_does_not_touch_other_mode(self):
+        """P1：跨模式结束事件的广播只携带被结束模式的任务快照。"""
+        from unittest import mock as _mock
+        from backend.engine import progress
+        progress._tasks.clear()
+        progress._history.clear()
+        messages = []
+        real_broadcast = None
+        try:
+            import backend.ws as ws_mod
+            real_broadcast = ws_mod.broadcast
+            ws_mod.broadcast = lambda msg: messages.append(msg)
+            progress.start_task("screen-sim", "screening", "sim", 1, "a")
+            progress.start_task("screen-real", "screening", "real", 1, "b")
+            progress.finish_task("实盘完成", task_id="screen-real", mode="real")
+            last = messages[-1]
+            self.assertEqual(last["data"]["mode"], "real")
+            self.assertEqual(last["data"]["status"], "done")
+            self.assertEqual(last["data"]["task_id"], "screen-real")
+            # 模拟任务的 broadcasting 记录仍在（最后一条是实盘的，但模拟任务未结束）
+            sim_data = [m["data"] for m in messages
+                        if m["data"] and m["data"].get("mode") == "sim"]
+            self.assertTrue(sim_data)
+            self.assertEqual(sim_data[-1]["status"], "running")
+        finally:
+            progress._tasks.clear()
+            progress._history.clear()
+            if real_broadcast is not None:
+                import backend.ws as ws_mod
+                ws_mod.broadcast = real_broadcast
 
     def test_start_task_atomic_occupies_slot(self):
         """P2-1：并发启动同 (stage, mode) 只有一个能拿到槽位（检查+登记原子）。"""
         import threading
         from backend.engine import progress
-        progress._current = None
+        progress._tasks.clear()
         progress._history.clear()
         try:
             barrier = threading.Barrier(2)
@@ -675,9 +745,10 @@ class TaskTruthTest(unittest.TestCase):
             for t in threads: t.start()
             for t in threads: t.join()
             self.assertEqual(sorted(results), [False, True])
-            self.assertEqual(progress.get_current()["task_id"], "s1")
+            self.assertEqual(progress.get_current("sim")["task_id"], "s1")
         finally:
-            progress._current = None
+            progress._tasks.clear()
+            progress._history.clear()
 
     def test_screen_and_deep_exclusive_same_mode(self):
         """P1：普通选股 → 深度选股 → 普通选股（同模式）只允许第一个。
@@ -685,7 +756,7 @@ class TaskTruthTest(unittest.TestCase):
         任务槽位按模式统一互斥，任何 stage 组合都不能互相覆盖进度。
         """
         from backend.engine import progress
-        progress._current = None
+        progress._tasks.clear()
         progress._history.clear()
         try:
             self.assertIsNotNone(progress.start_task(
@@ -699,9 +770,10 @@ class TaskTruthTest(unittest.TestCase):
             # 不同模式互不影响
             self.assertIsNotNone(progress.start_task(
                 "normal-real", "screening", "real", 1, "实盘选股"))
-            self.assertEqual(progress.get_current()["task_id"], "normal-real")
+            self.assertEqual(progress.get_current("real")["task_id"], "normal-real")
         finally:
-            progress._current = None
+            progress._tasks.clear()
+            progress._history.clear()
 
     def test_finish_broadcasts_done_snapshot_not_null(self):
         """P2：任务完成/失败时广播已结束任务的快照，而不是 data:null。
@@ -718,46 +790,47 @@ class TaskTruthTest(unittest.TestCase):
             import backend.ws as ws_mod
             real_broadcast = ws_mod.broadcast
             ws_mod.broadcast = lambda msg: messages.append(msg)
-            progress.start_task("screen", "screening", "sim", 1, "go")
-            progress.finish_task("选股完成", task_id="screen")
+            progress.start_task("screen-sim", "screening", "sim", 1, "go")
+            progress.finish_task("选股完成", task_id="screen-sim", mode="sim")
             self.assertEqual(len(messages), 2)             # start + done
             done = messages[-1]
             self.assertIsNotNone(done["data"])
             self.assertEqual(done["data"]["status"], "done")
-            self.assertEqual(done["data"]["task_id"], "screen")
-            self.assertIsNone(progress.get_current())      # 槽位已释放
+            self.assertEqual(done["data"]["task_id"], "screen-sim")
+            self.assertIsNone(progress.get_current("sim")) # 槽位已释放
             # 失败路径同样广播 error 快照
-            progress.start_task("screen2", "screen-deep", "sim", 3, "go2")
-            progress.fail_task("失败了", task_id="screen2")
+            progress.start_task("deep-sim", "screen-deep", "sim", 3, "go2")
+            progress.fail_task("失败了", task_id="deep-sim", mode="sim")
             last = messages[-1]
             self.assertIsNotNone(last["data"])
             self.assertEqual(last["data"]["status"], "error")
-            self.assertEqual(last["data"]["task_id"], "screen2")
+            self.assertEqual(last["data"]["task_id"], "deep-sim")
         finally:
-            progress._current = None
+            progress._tasks.clear()
+            progress._history.clear()
             if real_broadcast is not None:
                 import backend.ws as ws_mod
                 ws_mod.broadcast = real_broadcast
 
     def test_finish_with_task_id_does_not_clear_newer_task(self):
         from backend.engine import progress
-        progress._current = None
+        progress._tasks.clear()
         progress._history.clear()
         try:
-            # 同模式互斥后，可并存的只有跨模式任务；
-            # 旧任务（sim 选股）收尾不得误清新任务（real 分析）
+            # 跨模式任务可并存；旧任务（sim）收尾不得误清新任务（real）
             self.assertIsNotNone(
                 progress.start_task("old", "screening", "sim", 1, "a"))
             self.assertIsNotNone(
                 progress.start_task("new", "analyzing", "real", 1, "b"))
-            progress.finish_task("旧任务收尾", task_id="old")
-            cur = progress.get_current()
+            progress.finish_task("旧任务收尾", task_id="old", mode="sim")
+            cur = progress.get_current("real")
             self.assertIsNotNone(cur)              # 旧任务收尾不误清新任务
             self.assertEqual(cur["task_id"], "new")
-            progress.finish_task("新任务完成", task_id="new")
-            self.assertIsNone(progress.get_current())
+            progress.finish_task("新任务完成", task_id="new", mode="real")
+            self.assertIsNone(progress.get_current("real"))
         finally:
-            progress._current = None
+            progress._tasks.clear()
+            progress._history.clear()
 
     def test_multi_round_all_empty_is_not_failure(self):
         """P2-2：每轮都合法零候选 → no_candidates，不是 all_rounds_failed。"""
