@@ -374,14 +374,20 @@ class ThinDayTest(unittest.TestCase):
         _cleanup_days()
 
     def test_finds_truncated_day(self):
-        for i, n in enumerate([100, 100, 100, 100, 100, 3]):
-            for k in range(n):
-                ms.save("fund_flow", [{"ts_code": f"{MARK}{k:03d}.SH",
-                                       "trade_date": f"2099010{i + 1}",
-                                       **{f: 1.0 for f in ms.KINDS["fund_flow"]}}],
-                        src="测试")
+        # 注入高密度块（31 天 × 100 行）使中位数由注入数据主导，不受库里
+        # 既有的稀疏探针数据（实测生产环境仅 2 行/天）干扰 —— 否则中位数 2、
+        # 阈值 1，截断日根本不会被识别出来（基线 0834136 在稀疏库上同样失败）。
+        fields = {f: 1.0 for f in ms.KINDS["fund_flow"]}
+        for i in range(31):
+            rows = [{"ts_code": f"{MARK}{k:03d}.SH",
+                     "trade_date": f"209900{i + 1:02d}", **fields}
+                    for k in range(100)]
+            ms.save("fund_flow", rows, src="测试")
+        rows = [{"ts_code": f"{MARK}{k:03d}.SH", "trade_date": "20990301", **fields}
+                for k in range(3)]
+        ms.save("fund_flow", rows, src="测试")
         bad = [d for d, _ in ms.thin_days("fund_flow")]
-        self.assertIn("2099-01-06", bad, "3 行 vs 中位 100 行，明显是截断")
+        self.assertIn("2099-03-01", bad, "3 行 vs 中位 100 行，明显是截断")
         self.assertNotIn("2099-01-01", bad)
 
 
