@@ -149,16 +149,19 @@ def send_analysis_email(signals: list, mode: str = "sim"):
 
 def _llm_html(actionable: list, all_sigs: list, mode: str,
                mode_label: str, today: str) -> str:
-    from backend.config import get_config, get_opencode_session as _opencode_session
+    from backend.config import get_config, get_llm_config
     from langchain_openai import ChatOpenAI
     import os
 
     cfg     = get_config()
-    llm_cfg = cfg.get("llm", {})
-    provider = llm_cfg.get("provider", "deepseek")
-    model    = llm_cfg.get("quick_model", "deepseek-chat")
-    base_url = llm_cfg.get("base_url") or _base_url(provider)
-    api_key  = os.getenv(_env_key(provider), "no-key")
+    # LLM 配置统一走 get_llm_config()：provider/base_url/api_key 与全站一致，
+    # key 优先吃 Mongo api_keys 注入的进程 env（.env 里不存 key）；
+    # opencode 自动带 x-opencode-session 头。
+    llm_cfg = get_llm_config()
+    provider = llm_cfg["provider"]
+    model    = llm_cfg["quick_model"]
+    base_url = llm_cfg["base_url"]
+    api_key  = llm_cfg["api_key"] or "no-key"
 
     sigs_for_prompt = []
     for s in actionable:
@@ -206,8 +209,7 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
     llm = ChatOpenAI(
         model=model, base_url=base_url, api_key=api_key,
         temperature=0.7, max_tokens=4000,
-        default_headers=({"x-opencode-session": _opencode_session()}
-                         if provider == "opencode" else None),
+        default_headers=llm_cfg.get("extra_headers"),
     )
     content = _sanitize_llm_html(llm.invoke(prompt).content)
 
@@ -267,6 +269,7 @@ def _base_url(provider: str) -> str:
         "siliconflow": "https://api.siliconflow.cn/v1",
         "openrouter":  "https://openrouter.ai/api/v1",
         "openai":      "https://api.openai.com/v1",
+        "opencode":    "https://opencode.ai/zen/go/v1",
     }.get(provider, "https://api.deepseek.com/v1")
 
 
@@ -280,6 +283,7 @@ def _env_key(provider: str) -> str:
         "openrouter":  "OPENROUTER_API_KEY",
         "openai":      "OPENAI_API_KEY",
         "anthropic":   "ANTHROPIC_API_KEY",
+        "opencode":    "OPENCODE_API_KEY",
     }.get(provider, "DEEPSEEK_API_KEY")
 
 
