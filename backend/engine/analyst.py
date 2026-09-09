@@ -529,3 +529,10 @@ def _set_env(llm_cfg: dict):
     os.environ[key_env] = key
     if url_env and url:
         os.environ[url_env] = url
+    # opencode Console Go 要求 x-opencode-session 头；TradingAgents 的
+    # OpenAIClient 不透传 default_headers，靠补丁读取进程 env 注入
+    # （scripts/patch_ta_opencode_session.sh）。与后端共享同一 session，
+    # 同一分析进程内路由亲和。
+    if provider == "opencode":
+        from backend.config import get_opencode_session
+        os.environ["OPENCODE_SESSION_ID"] = get_opencode_session()
