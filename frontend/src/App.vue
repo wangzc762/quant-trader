@@ -289,16 +289,19 @@ async function loadFeedStatus() {
 // 加载指定模式的进度/历史（按请求发起时的模式保存：结果归属发起模式，
 // 快速连续切换时不会被旧响应污染其他模式的分桶）
 async function loadProgressFor(mode) {
-  const expectRev = progressStore.revOf(mode)   // 请求发起时的版本
+  const seq = progressStore.nextReq(mode)          // 本轮请求序号（最后发起者优先）
+  const expectWsRev = progressStore.wsRevOf(mode)  // 请求发起时的 WS 版本
   try {
     const res = await fetch('/api/progress?mode=' + mode)
     const data = await res.json()
-    // 旧响应保护：请求期间若有更新的 WS 推送（版本已变化）则丢弃本响应，
-    // 避免「旧空响应清除新任务」「旧 running 响应把完成态改回运行中」。
-    // 任务结束后未必再有推送，不能依赖“后续自动恢复”。
-    if (progressStore.revOf(mode) !== expectRev) return
+    // 双通道旧响应保护：
+    // 1) 期间有更新的 WS 推送（版本变化）→ 丢弃，WS 是实时权威；
+    // 2) 已有更新的 HTTP 补查（序号过期）→ 丢弃，只有最后发起者能应用。
+    // 两个条件都满足才应用，绝不把状态倒退到更旧的时间点。
+    if (progressStore.wsRevOf(mode) !== expectWsRev) return
+    if (seq !== progressStore.reqSeqOf(mode)) return
     if (data.current) {
-      progressStore.update(data.current)
+      progressStore.update(data.current, { fromWs: false })
     } else {
       // 服务器确认该模式无任务：清掉之前缓存的陈旧运行状态，
       // 避免「错过结束推送 → 切换模式补查为 null → 页面仍显示运行中」
