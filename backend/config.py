@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from dotenv import load_dotenv
@@ -104,6 +105,26 @@ def reload_config() -> dict:
     return get_config()
 
 
+# opencode Console Go（zen/go）自 2026-09-05 起强制要求每个请求带
+# x-opencode-session 头，缺失返回 400 MissingSessionID（"cannot be routed
+# efficiently"）。值用于会话路由亲和：默认按进程生成一个稳定 UUID（同进程
+# 多次调用复用，利于路由到同一后端）；可用 OPENCODE_SESSION_ID 显式指定
+# 一个固定值（跨进程复用同一会话）。
+_opencode_session: Optional[str] = None
+
+
+def get_opencode_session() -> str:
+    """opencode 请求的 x-opencode-session 值：env 可覆盖，否则进程级稳定 UUID。"""
+    global _opencode_session
+    if _opencode_session is None:
+        s = os.getenv("OPENCODE_SESSION_ID", "").strip()
+        if not s:
+            import uuid
+            s = uuid.uuid4().hex
+        _opencode_session = s
+    return _opencode_session
+
+
 def get_llm_config() -> dict:
     cfg = get_config()["llm"]
     provider = cfg["provider"].lower()
@@ -129,6 +150,11 @@ def get_llm_config() -> dict:
         base_url = base_url.rstrip("/")[:-len("/chat/completions")]
     api_key = os.getenv(env_key, "")
 
+    # opencode 需要 x-opencode-session 头（go 套餐强制），统一在此注入
+    extra_headers = None
+    if provider == "opencode":
+        extra_headers = {"x-opencode-session": get_opencode_session()}
+
     return {
         "provider": provider,
         "deep_model": cfg["deep_model"],
@@ -137,6 +163,7 @@ def get_llm_config() -> dict:
         "quick_model2": str(cfg.get("quick_model2") or ""),
         "base_url": base_url,
         "api_key": api_key,
+        "extra_headers": extra_headers,
         "max_debate_rounds": cfg.get("max_debate_rounds", 1),
         "max_risk_discuss_rounds": cfg.get("max_risk_discuss_rounds", 1),
     }

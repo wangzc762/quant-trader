@@ -311,6 +311,7 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
             api_key=llm_cfg["api_key"],
             temperature=0.3,
             max_tokens=2000,
+            default_headers=llm_cfg.get("extra_headers"),
         )
 
         content = llm.invoke(prompt).content.strip()

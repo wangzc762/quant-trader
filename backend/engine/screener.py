@@ -1056,6 +1056,7 @@ def _llm_multi_round_review(rows: list[dict], comparison: dict, mode: str,
             api_key=llm_cfg["api_key"],
             temperature=0.2,
             max_tokens=3000,
+            default_headers=llm_cfg.get("extra_headers"),
         )
         response = llm.invoke(prompt)
         content = _llm_content_to_text(response.content)

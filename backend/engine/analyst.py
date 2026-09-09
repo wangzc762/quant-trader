@@ -80,6 +80,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             model=llm_cfg["quick_model"],
             base_url=llm_cfg["base_url"],
             api_key=llm_cfg["api_key"],
+            default_headers=llm_cfg.get("extra_headers"),
         )
         # TradingAgents-CN 自己取数、自己做技术分析，我们的八因子传不进去
         # （它只接收代码和日期）。但最终合成这一步是我们的 —— 把因子投票和
@@ -362,7 +363,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     try:
         from langchain_openai import ChatOpenAI
         llm = ChatOpenAI(model=llm_cfg["quick_model"], base_url=llm_cfg["base_url"],
-                         api_key=llm_cfg["api_key"], temperature=0.2, max_tokens=800)
+                         api_key=llm_cfg["api_key"], temperature=0.2, max_tokens=800,
+                         default_headers=llm_cfg.get("extra_headers"))
         content = (llm.invoke(prompt).content or "").strip()
         decision = _parse_json_obj(content)
     except Exception as e:
@@ -385,7 +387,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             llm2 = ChatOpenAI(model=llm_cfg["quick_model2"],
                               base_url=llm_cfg["base_url"],
                               api_key=llm_cfg["api_key"],
-                              temperature=0.2, max_tokens=800)
+                              temperature=0.2, max_tokens=800,
+                              default_headers=llm_cfg.get("extra_headers"))
             decision2 = _parse_json_obj((llm2.invoke(prompt).content or "").strip())
             a2 = action_map.get(str(decision2.get("action", "")), None)
             if a2 is not None:

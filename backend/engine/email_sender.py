@@ -149,7 +149,7 @@ def send_analysis_email(signals: list, mode: str = "sim"):
 
 def _llm_html(actionable: list, all_sigs: list, mode: str,
                mode_label: str, today: str) -> str:
-    from backend.config import get_config
+    from backend.config import get_config, get_opencode_session as _opencode_session
     from langchain_openai import ChatOpenAI
     import os
 
@@ -206,6 +206,8 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
     llm = ChatOpenAI(
         model=model, base_url=base_url, api_key=api_key,
         temperature=0.7, max_tokens=4000,
+        default_headers=({"x-opencode-session": _opencode_session()}
+                         if provider == "opencode" else None),
     )
     content = _sanitize_llm_html(llm.invoke(prompt).content)
 
