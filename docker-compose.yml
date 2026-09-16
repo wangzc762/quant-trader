@@ -32,19 +32,24 @@ services:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai
       LOG_LEVEL: INFO
-      # 服务器上 Mongo 的容器名是 mongodb_container，不是 mongodb ——
-      # 写错了不会报错，只会「数据库不可用」然后一路静默降级。
-      MONGODB_HOST: mongodb_container
-      MONGODB_PORT: 27017
-      MONGODB_USERNAME: root
-      MONGODB_PASSWORD: example
-      MONGODB_DATABASE: quant_trader
-      MONGODB_AUTH_SOURCE: admin
-      MYSQL_HOST: mysql
-      MYSQL_PORT: 3306
-      MYSQL_USER: root
-      MYSQL_PASSWORD: root
-      MYSQL_DATABASE: home
+      # 调度领导权归 quant-scheduler；API 容器不注册任务，避免多 worker/重启重复注册。
+      SCHEDULER_ENABLED: "false"
+      # 凭据一律走 .env（已被 .gitignore 忽略）。用 ${VAR:?} 形式：缺失时
+      # compose 直接报错退出，而不是拿一个硬编码的 example 值连上去。
+      # 稳定服务名优先；写错的容器名只会「静默降级」—— 见 QUANT_..._SPEC §5 P0-1。
+      MONGODB_HOST: ${MONGODB_HOST:?MONGODB_HOST 未设置，请在 .env 中配置}
+      MONGODB_PORT: ${MONGODB_PORT:-27017}
+      MONGODB_USERNAME: ${MONGODB_USERNAME:?MONGODB_USERNAME 未设置，请在 .env 中配置}
+      MONGODB_PASSWORD: ${MONGODB_PASSWORD:?MONGODB_PASSWORD 未设置，请在 .env 中配置}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-quant_trader}
+      MONGODB_AUTH_SOURCE: ${MONGODB_AUTH_SOURCE:-admin}
+      MONGODB_HOST_STRICT: "true"
+      MONGODB_REQUIRED: "true"
+      MYSQL_HOST: ${MYSQL_HOST:?MYSQL_HOST 未设置，请在 .env 中配置}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER 未设置，请在 .env 中配置}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中配置}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-home}
       AKSHARE_API_URL: http://akshare-api:8079
     depends_on:
       akshare-api:
@@ -54,7 +59,8 @@ services:
       - mongodb_default    # 接入现有 MongoDB 网络
       - mysql_default      # 接入现有 MySQL 网络
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8888/')"]
+      # readiness 必须覆盖正式账本和 MongoDB，不能只证明进程还活着。
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8888/health/ready')"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -106,6 +112,66 @@ services:
     logging:
       driver: json-file
       options: { max-size: "20m", max-file: "2" }
+
+  # ── 独立调度容器（规格书 §6.1）─────────────────────────────────
+  # 复用后端镜像/代码/配置/卷，但只由它持有调度领导权。
+  # 即使误起第二个副本，也会因领导锁 + 运行台账唯一约束而无法执行任务。
+  # 不发布端口：管理接口只在内网由 quant-backend 访问。
+  quant-scheduler:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: quant-scheduler
+    restart: unless-stopped
+    command: ["python", "-m", "backend.scheduler_service"]
+    volumes:
+      - ./data:/app/data                        # SQLite：模拟盘 + 调度运行台账
+      - ./backend:/app/backend
+      - ./config.yaml:/app/config/config.yaml:ro
+      - /home/wzc/data/TradingAgents-CN:/ta
+    env_file:
+      - .env
+    environment:
+      TRADING_AGENTS_PATH: /ta
+      PYTHONPATH: /app:/ta
+      TZ: Asia/Shanghai
+      LOG_LEVEL: INFO
+      SCHEDULER_ENABLED: "true"
+      SCHEDULER_HEARTBEAT_FILE: /app/data/scheduler.heartbeat
+      MONGODB_HOST: ${MONGODB_HOST:?MONGODB_HOST 未设置，请在 .env 中配置}
+      MONGODB_PORT: ${MONGODB_PORT:-27017}
+      MONGODB_USERNAME: ${MONGODB_USERNAME:?MONGODB_USERNAME 未设置，请在 .env 中配置}
+      MONGODB_PASSWORD: ${MONGODB_PASSWORD:?MONGODB_PASSWORD 未设置，请在 .env 中配置}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-quant_trader}
+      MONGODB_AUTH_SOURCE: ${MONGODB_AUTH_SOURCE:-admin}
+      MONGODB_HOST_STRICT: "true"
+      MONGODB_REQUIRED: "true"
+      MYSQL_HOST: ${MYSQL_HOST:?MYSQL_HOST 未设置，请在 .env 中配置}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER 未设置，请在 .env 中配置}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中配置}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-home}
+      AKSHARE_API_URL: http://akshare-api:8079
+    depends_on:
+      akshare-api:
+        condition: service_healthy
+    networks:
+      - quant-net
+      - mongodb_default
+      - mysql_default
+    # 只允许一个副本：单实例是架构前提，不是性能调优
+    deploy:
+      replicas: 1
+    healthcheck:
+      # 自杀检测：进程活着且最近心跳正常
+      test: ["CMD", "python", "-m", "backend.scheduler_service", "--healthcheck"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
 
 networks:
   quant-net:

@@ -1,0 +1,227 @@
+"""P0-3 / P0-1 回归：健康探针分级 + MongoDB 主机解析。
+
+规格书 §5 P0-3、§5 P0-1、§11.4：
+- `/health/live` 不碰外部依赖；
+- `/health/ready` 关键依赖故障 → 失败，非关键故障 → degraded；
+- 响应不得含连接串、用户名、密码、Token；
+- MongoDB 写出正确主机名才能连接，不能再因写死容器名静默降级。
+"""
+import json
+import os
+import unittest
+from unittest import mock
+
+from backend import db as qdb
+from backend import health
+
+
+class LiveProbeTest(unittest.TestCase):
+    """存活探针必须与外部依赖彻底解耦。"""
+
+    def setUp(self):
+        os.environ["SCHEDULER_ENABLED"] = "false"
+        from fastapi.testclient import TestClient
+        from backend.main import app
+        self.client = TestClient(app)
+
+    def test_live_ok_even_when_all_deps_down(self):
+        """所有依赖都挂掉时，live 仍必须是 200 —— 它只证明进程活着。"""
+        broken = mock.Mock(side_effect=RuntimeError("依赖全挂"))
+        with mock.patch("backend.health.check_mysql", broken), \
+             mock.patch("backend.health.check_mongodb", broken), \
+             mock.patch("backend.health.check_akshare", broken):
+            r = self.client.get("/health/live")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "ok")
+
+
+class ReadyProbeTest(unittest.TestCase):
+    """就绪探针的分级语义。"""
+
+    @staticmethod
+    def _probe(ok):
+        return lambda: (True, "stub ok") if ok else (False, "stub down")
+
+    def _ready(self, critical_ok=True, non_critical_ok=True):
+        os.environ["SCHEDULER_ENABLED"] = "false"
+        from fastapi.testclient import TestClient
+        from backend.main import app
+        client = TestClient(app)
+        patcher = mock.patch.multiple(
+            "backend.health",
+            check_config=self._probe(critical_ok),
+            check_sqlite=self._probe(critical_ok),
+            check_mysql=self._probe(critical_ok),
+            check_mongodb=self._probe(non_critical_ok),
+            check_akshare=self._probe(non_critical_ok),
+        )
+        patcher.start()
+        try:
+            return client.get("/health/ready")
+        finally:
+            patcher.stop()
+
+    def test_all_ok(self):
+        r = self._ready()
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "ok")
+
+    def test_non_critical_failure_is_degraded_not_failed(self):
+        """MongoDB 挂掉是 degraded —— 查询类接口还能服务，但不该显示全绿。"""
+        r = self._ready(critical_ok=True, non_critical_ok=False)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "degraded")
+        self.assertIn("mongodb", r.json()["non_critical_failed"])
+
+    def test_critical_failure_fails_readiness(self):
+        r = self._ready(critical_ok=False)
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["status"], "unavailable")
+        self.assertIn("mysql", r.json()["critical_failed"])
+
+    def test_reports_per_dependency_status_and_latency(self):
+        r = self._ready()
+        deps = r.json()["dependencies"]
+        for name in ("config", "sqlite", "mysql", "mongodb", "akshare"):
+            self.assertIn(name, deps)
+            self.assertIn("ok", deps[name])
+            self.assertIn("elapsed_ms", deps[name])
+            self.assertIn("critical", deps[name])
+        self.assertTrue(deps["mysql"]["critical"])
+        self.assertFalse(deps["mongodb"]["critical"])
+
+    def test_mongodb_can_be_required_in_production(self):
+        os.environ["MONGODB_REQUIRED"] = "true"
+        try:
+            r = self._ready(critical_ok=True, non_critical_ok=False)
+            self.assertEqual(r.status_code, 503)
+            self.assertTrue(r.json()["dependencies"]["mongodb"]["critical"])
+        finally:
+            os.environ.pop("MONGODB_REQUIRED", None)
+
+
+class HealthScrubTest(unittest.TestCase):
+    """错误信息脱敏：连接串、密码、Token 不得出现在响应里。"""
+
+    def test_scrub_removes_password_kv(self):
+        out = health._scrub("connect failed password=hunter2 host=db")
+        self.assertNotIn("hunter2", out)
+
+    def test_scrub_removes_uri_credentials(self):
+        out = health._scrub("mongodb://root:example@mongo:27017 timeout")
+        self.assertNotIn("example", out)
+        self.assertNotIn("root:", out)
+
+    def test_scrub_removes_bearer_token(self):
+        out = health._scrub("401 from Bearer sk-abcdef1234567890")
+        self.assertNotIn("sk-abcdef1234567890", out)
+
+    def test_scrub_truncates_long_text(self):
+        self.assertLessEqual(len(health._scrub("x" * 5000)), 300)
+
+    def test_probe_exception_is_scrubbed(self):
+        """探测函数抛出的异常里夹带密码 → 也不能漏出去。"""
+        def boom():
+            raise RuntimeError("auth failed password=SuperSecret123")
+        ok, detail, ms = health._timed(boom)
+        self.assertFalse(ok)
+        self.assertNotIn("SuperSecret123", detail)
+        self.assertIsInstance(ms, float)
+
+    def test_ready_body_has_no_connection_strings(self):
+        os.environ["SCHEDULER_ENABLED"] = "false"
+        from fastapi.testclient import TestClient
+        from backend.main import app
+        with TestClient(app) as client:
+            body = json.dumps(client.get("/health/ready").json())
+        for bad in ("mongodb://", "mysql://", "password=", "root:", "Bearer "):
+            self.assertNotIn(bad, body)
+
+
+class MongoTargetTest(unittest.TestCase):
+    """P0-1：Mongo 目标解析与回退。"""
+
+    def setUp(self):
+        qdb.reset_client()
+        self._saved = {k: os.environ.get(k)
+                       for k in ("MONGODB_HOST", "MONGODB_PORT",
+                                 "MONGODB_HOST_STRICT")}
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        qdb.reset_client()
+
+    def test_target_reads_env(self):
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MONGODB_PORT"] = "27018"
+        self.assertEqual(qdb.mongo_target(), ("quant-mongo", 27018))
+
+    def test_target_defaults_to_stable_service_name(self):
+        """没配时默认稳定服务名，而不是历史临时容器名。"""
+        os.environ.pop("MONGODB_HOST", None)
+        host, port = qdb.mongo_target()
+        self.assertEqual(host, "quant-mongo")
+        self.assertEqual(port, 27017)
+
+    def test_target_survives_garbage_port(self):
+        os.environ["MONGODB_PORT"] = "not-a-port"
+        self.assertEqual(qdb.mongo_target()[1], 27017)
+
+    def test_candidates_put_configured_host_first(self):
+        os.environ["MONGODB_HOST"] = "custom-mongo"
+        os.environ.pop("MONGODB_HOST_STRICT", None)
+        cands = qdb._candidate_hosts()
+        self.assertEqual(cands[0], "custom-mongo")
+        self.assertIn("quant-mongo", cands)
+
+    def test_strict_mode_disables_fallback(self):
+        """显式 strict 时只认配置主机，不做回退。"""
+        os.environ["MONGODB_HOST"] = "custom-mongo"
+        os.environ["MONGODB_HOST_STRICT"] = "true"
+        self.assertEqual(qdb._candidate_hosts(), ["custom-mongo"])
+
+    def test_status_reports_host_without_credentials(self):
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        st = qdb.mongo_status()
+        self.assertEqual(st["host"], "quant-mongo")
+        self.assertIn("available", st)
+        blob = json.dumps(st)
+        self.assertNotIn("password", blob.lower())
+        self.assertNotIn("root", blob)
+
+    def test_all_hosts_unresolvable_returns_none_not_raise(self):
+        """P0-1 场景：所有候选主机都解析不了 → 返回 None 并记录错误。"""
+        os.environ["MONGODB_HOST"] = "no-such-host-xyz"
+        os.environ.pop("MONGODB_HOST_STRICT", None)
+        with mock.patch.object(qdb, "_host_resolvable", return_value=False):
+            self.assertIsNone(qdb.get_mongo_client())
+        st = qdb.mongo_status()
+        self.assertFalse(st["available"])
+        self.assertIsNotNone(st["last_error"])
+
+    def test_resolution_failure_message_names_the_host(self):
+        """错误信息要点出主机名，否则又回到「静默降级」查不出原因。"""
+        os.environ["MONGODB_HOST"] = "no-such-host-xyz"
+        os.environ.pop("MONGODB_HOST_STRICT", None)
+        with mock.patch.object(qdb, "_host_resolvable", return_value=False):
+            qdb.get_mongo_client()
+        self.assertIn("no-such-host-xyz", qdb.mongo_status()["last_error"] or "")
+
+    def test_falls_back_when_configured_host_unresolvable(self):
+        """配置主机解析失败 → 回退到可解析的候选主机。"""
+        os.environ["MONGODB_HOST"] = "dead-container-name"
+        os.environ.pop("MONGODB_HOST_STRICT", None)
+        fake_client = mock.MagicMock()
+        with mock.patch.object(qdb, "_host_resolvable",
+                               side_effect=lambda h: h != "dead-container-name"), \
+             mock.patch("pymongo.MongoClient", return_value=fake_client):
+            client = qdb.get_mongo_client()
+        self.assertIsNotNone(client)
+
+
+if __name__ == "__main__":
+    unittest.main()

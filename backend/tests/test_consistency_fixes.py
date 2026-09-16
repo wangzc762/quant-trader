@@ -47,6 +47,9 @@ class SellGateTest(unittest.TestCase):
         from backend.models import Signal, Action
         from backend.engine import risk as risk_mod
         r = risk_mod.RiskEngine()
+        # 本组只验证买卖置信度门槛；日亏损依赖已初始化的模拟盘 SQLite，
+        # 在全套测试的执行顺序里不应成为这个单元测试的隐式前置条件。
+        r._daily_loss_triggered = lambda: False
         r._check_tradable = lambda s: (True, None)
         r._check_sell = lambda s, m: (True, None)
         r._check_market_regime = lambda: (True, None)

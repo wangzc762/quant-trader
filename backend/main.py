@@ -3,11 +3,12 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend import storage, ws as wsm
+from backend import health, storage, ws as wsm
 from backend.api.routes import router
+from backend.api.scheduler_routes import router as scheduler_router
 from backend.config import get_config
 from backend import scheduler
 
@@ -82,10 +83,16 @@ async def lifespan(app: FastAPI):
     threading.Thread(target=_warm_trade_calendar, name="trade-calendar",
                      daemon=True).start()
     logger.info("启动调度器...")
-    scheduler.start()
+    # 生产模式用独立 quant-scheduler 容器持有调度领导权；API 容器默认不注册任务，
+    # 否则多 worker / 重启都会重复注册（规格书 §6.1）。
+    if scheduler.enabled():
+        scheduler.start()
+    else:
+        logger.info("SCHEDULER_ENABLED=false，本进程不启动调度器（由 quant-scheduler 负责）")
     yield
-    logger.info("关闭调度器...")
-    scheduler.stop()
+    if scheduler.enabled():
+        logger.info("关闭调度器...")
+        scheduler.stop()
 
 
 app = FastAPI(title="Quant Trader", version="1.0.0", lifespan=lifespan)
@@ -98,6 +105,7 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix="/api")
+app.include_router(scheduler_router, prefix="/api")
 
 
 @app.websocket("/ws")
@@ -113,3 +121,32 @@ async def websocket_endpoint(websocket: WebSocket):
 @app.get("/")
 async def root():
     return {"status": "ok", "service": "quant-trader"}
+
+
+# ── 健康检查（P0-3）────────────────────────────────────────────────────────
+# 原来的健康检查只请求 `/`，进程活着就报 healthy —— 数据库全挂了它还是绿的。
+
+@app.get("/health/live")
+async def health_live():
+    """进程存活探针：不访问任何外部依赖，永远只反映进程本身。"""
+    return {"status": "ok", "service": "quant-trader"}
+
+
+@app.get("/health/ready")
+async def health_ready(response: Response):
+    """就绪探针：逐项检查配置、SQLite、MySQL、MongoDB、AkShare。
+
+    关键依赖（配置/SQLite/MySQL）故障 → 503，让编排器停止转发流量；
+    非关键依赖（MongoDB/AkShare）故障 → 200 但 status=degraded。
+    响应只含脱敏后的状态与耗时，不含连接串、用户名、密码、Token。
+    """
+    report = health.check_all()
+    if report["status"] == "unavailable":
+        response.status_code = 503
+    return report
+
+
+@app.get("/health")
+async def health_alias(response: Response):
+    """兼容旧调用：等价于 /health/ready。"""
+    return await health_ready(response)

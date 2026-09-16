@@ -11,6 +11,7 @@ import Backtest   from '../views/Backtest.vue'
 import StrategyBuilder from '../views/StrategyBuilder.vue'
 import Logs       from '../views/Logs.vue'
 import Settings   from '../views/Settings.vue'
+import TaskCenter from '../views/TaskCenter.vue'
 
 export default createRouter({
   history: createWebHistory(),
@@ -26,6 +27,7 @@ export default createRouter({
     { path: '/backtest',   component: Backtest,  meta: { title: '回测' } },
     { path: '/strategy',   component: StrategyBuilder, meta: { title: '策略' } },
     { path: '/logs',       component: Logs,      meta: { title: '日志' } },
+    { path: '/scheduler',  component: TaskCenter, meta: { title: '任务中心' } },
     { path: '/settings',   component: Settings,  meta: { title: '配置' } },
   ]
 })

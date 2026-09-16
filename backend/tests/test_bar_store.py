@@ -261,12 +261,19 @@ class SourceGuardTest(unittest.TestCase):
 
     def setUp(self):
         from backend.engine import qbot_strategies as q
+        from backend.engine import trade_calendar as tc
         _purge()
         q._bars_cache.pop(CODE, None)
         q._ak_consecutive_fails = 0
+        # 不允许测试库里其它标的的历史上界改变“新鲜”语义。这里构造的
+        # 首选源数据最多到昨天，因此把最近已结算交易日固定为昨天。
+        self._orig_last_settled = tc.last_settled_trading_day
+        tc.last_settled_trading_day = lambda *a, **k: _d(1)
 
     def tearDown(self):
         from backend.engine import qbot_strategies as q
+        from backend.engine import trade_calendar as tc
+        tc.last_settled_trading_day = self._orig_last_settled
         _purge()
         q._bars_cache.pop(CODE, None)
         q._ak_consecutive_fails = 0
@@ -410,8 +417,11 @@ class WarmupCountTest(unittest.TestCase):
         import backend.config as cfg
         import backend.mysql_db as mdb
         from backend.engine import qbot_strategies as q
+        from backend.engine import trade_calendar as tc
         _purge()
         self._orig = (cfg.get_watchlist, mdb.get_holdings, q._fetch_daily_bars_extended)
+        self._orig_last_settled = tc.last_settled_trading_day
+        tc.last_settled_trading_day = lambda *a, **k: _d(1)
         cfg.get_watchlist = lambda: [{"code": CODE, "name": "测试", "type": "stock"}]
         mdb.get_holdings = lambda *a, **k: []
 
@@ -419,7 +429,9 @@ class WarmupCountTest(unittest.TestCase):
         import backend.config as cfg
         import backend.mysql_db as mdb
         from backend.engine import qbot_strategies as q
+        from backend.engine import trade_calendar as tc
         cfg.get_watchlist, mdb.get_holdings, q._fetch_daily_bars_extended = self._orig
+        tc.last_settled_trading_day = self._orig_last_settled
         _purge()
 
     def test_late_listing_counts_as_success(self):

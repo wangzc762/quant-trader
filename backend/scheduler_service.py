@@ -1,0 +1,359 @@
+"""独立调度服务入口（规格书 §6.1）。
+
+    python -m backend.scheduler_service
+
+职责：
+1. 用 SQLite 租约竞争领导权，**只有一个实例**能注册并执行任务；
+2. 把 §7.1 的任务表注册进 APScheduler，统一 max_instances=1 / coalesce=True；
+3. 每次执行都写运行台账，occurrence 幂等由唯一约束兜底；
+4. 定期续约 + 回收僵尸运行记录；
+5. 优雅停机时释放租约。
+
+即使误起第二个副本，它也会因为拿不到租约而只做旁观，不会重复执行任务。
+"""
+import argparse
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.combining import OrTrigger
+from apscheduler.triggers.cron import CronTrigger
+
+logger = logging.getLogger(__name__)
+SHANGHAI = timezone(timedelta(hours=8))
+
+LEASE_TTL_SECONDS = int(os.getenv("SCHEDULER_LEASE_TTL", "90"))
+LEASE_RENEW_SECONDS = max(10, LEASE_TTL_SECONDS // 3)
+HEARTBEAT_FILE = os.getenv("SCHEDULER_HEARTBEAT_FILE", "")
+
+# 任务表（§7.1）：默认时间全部可配置
+DEFAULT_SCHEDULE = {
+    "calendar_refresh":      {"hour": 7,  "minute": 30, "days": "*"},
+    "dependency_preflight":  {"hour": 8,  "minute": 20, "days": "*"},
+    "pre_market_sim":        {"hour": 8,  "minute": 40, "days": "mon-fri"},
+    "pre_market_real":       {"hour": 9,  "minute": 0,  "days": "mon-fri"},
+    "close_price_sync":      {"hour": 15, "minute": 5,  "days": "mon-fri"},
+    "post_market_core":      {"hour": 15, "minute": 15, "days": "mon-fri"},
+    "post_market_data":      {"hour": 15, "minute": 25, "days": "mon-fri"},
+    "signal_review":         {"hour": 16, "minute": 20, "days": "mon-fri"},
+    "portfolio_review":      {"hour": 16, "minute": 30, "days": "mon-fri"},
+    "daily_report":          {"hour": 17, "minute": 0,  "days": "*"},
+    "backup_verify":         {"hour": 2,  "minute": 0,  "days": "*"},
+}
+
+
+def _schedule_for(job_id: str) -> dict:
+    """从配置读任务时间；配置里没有就用默认值。"""
+    default = DEFAULT_SCHEDULE.get(job_id)
+    try:
+        from backend.config import get_config
+        cfg = (get_config().get("schedule_jobs") or {})
+        entry = cfg.get(job_id)
+        if isinstance(entry, dict) and "hour" in entry:
+            return {
+                "hour": int(entry["hour"]),
+                "minute": int(entry.get("minute", 0)),
+                "days": str(entry.get("days", default.get("days", "*") if default else "*")),
+            }
+    except Exception as e:
+        logger.debug("读取 %s 调度配置失败，用默认值: %s", job_id, e)
+    return dict(default) if default else {}
+
+
+def _job_enabled(job_id: str) -> bool:
+    """运行时读取启停状态，让独立 API 容器的启停操作无需重启 scheduler。"""
+    try:
+        from backend.config import reload_config
+        entry = (reload_config().get("schedule_jobs") or {}).get(job_id)
+        return not (isinstance(entry, dict) and entry.get("enabled") is False)
+    except Exception:
+        return True
+
+
+def trigger_for_job(job_id: str):
+    """构造任务触发器；供 scheduler 与 API 使用同一份计划逻辑。"""
+    sched = _schedule_for(job_id)
+    if job_id == "chip_monthly_check":
+        return CronTrigger(hour=16, minute=30, timezone="Asia/Shanghai")
+    if job_id == "intraday_sync_am":
+        return OrTrigger([
+            CronTrigger(day_of_week="mon-fri", hour=9, minute="30-55/5",
+                        timezone="Asia/Shanghai"),
+            CronTrigger(day_of_week="mon-fri", hour=10, minute="*/5",
+                        timezone="Asia/Shanghai"),
+            CronTrigger(day_of_week="mon-fri", hour=11, minute="0-30/5",
+                        timezone="Asia/Shanghai"),
+        ])
+    if job_id == "intraday_sync_pm":
+        return OrTrigger([
+            CronTrigger(day_of_week="mon-fri", hour="13-14", minute="*/5",
+                        timezone="Asia/Shanghai"),
+            CronTrigger(day_of_week="mon-fri", hour=15, minute=0,
+                        timezone="Asia/Shanghai"),
+        ])
+    if not sched:
+        return None
+    return CronTrigger(
+        day_of_week=(None if sched["days"] == "*" else sched["days"]),
+        hour=sched["hour"], minute=sched["minute"], timezone="Asia/Shanghai",
+    )
+
+
+class SchedulerService:
+    """持有领导权的调度服务。"""
+
+    def __init__(self, owner_id: str | None = None):
+        self.owner_id = owner_id or f"{os.getenv('HOSTNAME', 'sched')}-{uuid.uuid4().hex[:8]}"
+        self.scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+        self._stop = threading.Event()
+        self._is_leader = False
+        self._renew_thread: threading.Thread | None = None
+        self._alert_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    # ── 领导权 ──────────────────────────────────────────────────────────
+    def is_leader(self) -> bool:
+        return self._is_leader
+
+    def try_acquire(self) -> bool:
+        from backend import scheduler_store as st
+        acquired = st.acquire_lease(self.owner_id, ttl_seconds=LEASE_TTL_SECONDS)
+        with self._lock:
+            self._is_leader = acquired
+        return acquired
+
+    def _renew_loop(self):
+        """定期续约；续不上就停下本实例的任务（避免脑裂双跑）。"""
+        from backend import scheduler_store as st
+        while not self._stop.wait(LEASE_RENEW_SECONDS):
+            try:
+                if st.acquire_lease(self.owner_id, ttl_seconds=LEASE_TTL_SECONDS):
+                    with self._lock:
+                        was = self._is_leader
+                        self._is_leader = True
+                    if not was:
+                        logger.warning("重新获得调度领导权")
+                else:
+                    with self._lock:
+                        was = self._is_leader
+                        self._is_leader = False
+                    if was:
+                        logger.error("丢失调度领导权 —— 另一个实例接管，本实例停止执行任务")
+                        # 规格书 §10.3：检测到重复调度实例必须告警
+                        try:
+                            from backend import alerts
+                            alerts.emit([alerts.Alert(
+                                key="sched:leadership_lost",
+                                severity=alerts.SEV_CRITICAL,
+                                title="调度领导权被其他实例接管",
+                                detail=f"本实例 {self.owner_id} 失去领导权，可能启动了第二个 scheduler",
+                                context={"owner_id": self.owner_id},
+                            )])
+                        except Exception:
+                            logger.exception("领导权丢失告警发送失败")
+                self._touch_heartbeat()
+            except Exception:
+                logger.exception("续约异常")
+
+    def _alert_loop(self):
+        """定期评估告警规则（§10.3）。
+
+        间隔刻意放长 —— 规格书明确禁止每 5 分钟发「正常运行」消息，
+        告警本身也只在「上升沿」发送（见 backend/alerts.py）。
+        """
+        from backend import alerts
+        interval = int(os.getenv("SCHEDULER_ALERT_INTERVAL", "300"))
+        while not self._stop.wait(interval):
+            if not self._is_leader:
+                continue        # 只有领导实例负责告警，避免重复通知
+            try:
+                result = alerts.evaluate()
+                if result.get("raised"):
+                    logger.warning("本轮新增告警 %d 条", len(result["raised"]))
+            except Exception:
+                logger.exception("告警评估异常")
+
+    def _touch_heartbeat(self):
+        if not HEARTBEAT_FILE:
+            return
+        try:
+            with open(HEARTBEAT_FILE, "w", encoding="utf-8") as f:
+                f.write(datetime.now(SHANGHAI).isoformat())
+        except OSError as e:
+            logger.debug("写心跳文件失败: %s", e)
+
+    # ── 任务注册 ────────────────────────────────────────────────────────
+    def _wrap(self, job_id: str):
+        """把任务包成 APScheduler 可调用的函数，只在本实例持锁时执行。"""
+        def _runner():
+            if not self._is_leader:
+                logger.info("[%s] 本实例无领导权，跳过执行", job_id)
+                return
+            if not _job_enabled(job_id):
+                logger.info("[%s] 任务已禁用，跳过执行", job_id)
+                return
+            from backend import jobs
+            result = jobs.run_job(job_id, {"fast": self._fast_pre()},
+                                  trigger_type="schedule")
+            level = logging.INFO if result["status"] in ("succeeded", "skipped") \
+                else logging.WARNING
+            logger.log(level, "[%s] 调度执行完成: %s (run_id=%s)",
+                       job_id, result["status"], result["run_id"])
+        return _runner
+
+    @staticmethod
+    def _fast_pre() -> bool:
+        try:
+            from backend.config import get_config
+            return bool(get_config().get("analysis", {}).get("pre_market_fast", True))
+        except Exception:
+            return True
+
+    def register_jobs(self):
+        """按 §7.1 注册任务。全部 max_instances=1 + coalesce=True。"""
+        from backend import job_defs, jobs
+
+        job_defs.register_all()
+
+        for job in jobs.all_jobs():
+            trigger = trigger_for_job(job.job_id)
+
+            if trigger is None:
+                logger.info("[%s] 未配置 cron 表达式，仅支持手动/CLI 触发", job.job_id)
+                continue
+
+            self.scheduler.add_job(
+                self._wrap(job.job_id),
+                trigger,
+                id=job.job_id,
+                name=job.description or job.job_id,
+                replace_existing=True,
+                max_instances=1,                      # §7.5
+                coalesce=True,                        # 堆积只补跑一次
+                misfire_grace_time=job.misfire_grace_seconds,
+            )
+            logger.info("[%s] 已注册：%s", job.job_id, job.schedule_hint)
+
+    # ── 生命周期 ────────────────────────────────────────────────────────
+    def start(self) -> bool:
+        """注册任务并竞争租约。旁观实例持续待命，可在租约过期后接管。"""
+        from backend import scheduler_store as st
+
+        st.init_db()
+        st.reclaim_running()
+
+        # 所有实例都注册并启动 APScheduler；真正执行前由 _runner 再检查领导权。
+        # 这样旁观实例以后抢到租约时无需重启即可接管。
+        self.register_jobs()
+        self.scheduler.start()
+
+        acquired = self.try_acquire()
+        if not acquired:
+            holder = st.lease_holder() or {}
+            logger.warning(
+                "未获得调度领导权（当前持有者 %s，到期 %s）—— 本实例只旁观，不执行任务",
+                holder.get("owner_id"), holder.get("expires_at"),
+            )
+        else:
+            logger.info("已获得调度领导权: owner=%s ttl=%ss",
+                        self.owner_id, LEASE_TTL_SECONDS)
+        self._renew_thread = threading.Thread(
+            target=self._renew_loop, name="lease-renew", daemon=True)
+        self._renew_thread.start()
+        self._touch_heartbeat()
+        self._alert_thread = threading.Thread(
+            target=self._alert_loop, name="alert-eval", daemon=True)
+        self._alert_thread.start()
+        logger.info("调度服务已启动：owner=%s，任务数=%d",
+                    self.owner_id, len(self.scheduler.get_jobs()))
+        return acquired
+
+    def stop(self):
+        logger.info("调度服务停止中...")
+        self._stop.set()
+        try:
+            self.scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        try:
+            from backend import scheduler_store as st
+            if self._is_leader and st.release_lease(self.owner_id):
+                logger.info("已释放调度领导权")
+        except Exception:
+            logger.exception("释放租约失败")
+        self._is_leader = False
+
+
+def _run_healthcheck() -> int:
+    """容器 healthcheck：进程能读台账且心跳新鲜。"""
+    try:
+        from backend import scheduler_store as st
+        st.init_db()
+        if not HEARTBEAT_FILE or not os.path.exists(HEARTBEAT_FILE):
+            return 0        # 没配心跳文件时只验证台账可读
+        with open(HEARTBEAT_FILE, encoding="utf-8") as f:
+            ts = datetime.fromisoformat(f.read().strip())
+        age = (datetime.now(SHANGHAI) - ts).total_seconds()
+        if age > LEASE_TTL_SECONDS * 4:
+            print(f"心跳过期 {age:.0f}s", file=sys.stderr)
+            return 1
+        return 0
+    except Exception as e:
+        print(f"healthcheck 失败: {e}", file=sys.stderr)
+        return 1
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m backend.scheduler_service")
+    parser.add_argument("--healthcheck", action="store_true",
+                        help="容器健康检查模式")
+    parser.add_argument("--once", metavar="JOB_ID",
+                        help="只跑一个任务然后退出（调试用）")
+    parser.add_argument("--dry-run", action="store_true", help="配合 --once 使用")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    if args.healthcheck:
+        return _run_healthcheck()
+
+    if args.once:
+        from backend import jobs, scheduler_store as st
+        import backend.job_defs  # noqa: F401  触发注册
+        st.init_db()
+        result = jobs.run_job(args.once, trigger_type="manual", dry_run=args.dry_run)
+        return 0 if result["status"] in ("succeeded", "partial", "skipped") else 1
+
+    service = SchedulerService()
+
+    def _on_signal(signum, _frame):
+        logger.info("收到信号 %s，准备退出", signum)
+        service.stop()
+        sys.exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass     # 非主线程或平台不支持
+
+    service.start()
+    try:
+        while True:
+            time.sleep(5)
+    except (KeyboardInterrupt, SystemExit):
+        service.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -199,6 +199,7 @@ const navItems = [
   { path: '/backtest',  icon: '◱', label: '回测' },
   { path: '/strategy',  icon: '⚙', label: '策略' },
   { path: '/logs',      icon: '≣', label: '日志' },
+  { path: '/scheduler', icon: '◷', label: '任务' },
   { path: '/settings',  icon: '◐', label: '配置' },
 ]
 

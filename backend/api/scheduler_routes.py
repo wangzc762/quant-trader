@@ -1,0 +1,409 @@
+"""调度管理 API（规格书 §9.1）。
+
+    GET  /api/scheduler/status
+    GET  /api/scheduler/jobs
+    GET  /api/scheduler/runs?job_id=&status=&limit=
+    GET  /api/scheduler/runs/{run_id}
+    POST /api/scheduler/jobs/{job_id}/run
+    POST /api/scheduler/jobs/{job_id}/enable
+    POST /api/scheduler/jobs/{job_id}/disable
+
+安全约束（§9.1）：
+- GET 不返回密钥、连接串和完整异常堆栈；
+- POST 必须受管理认证保护；**项目暂无可靠认证 → POST 默认关闭**，
+  只允许通过服务器本机 CLI 执行（`python -m backend.jobs run ...`）；
+- 手动触发必须显式传 dry_run，并生成新的审计记录；
+- 绝不提供「手动触发自动实盘成交」接口。
+"""
+import logging
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
+
+from backend import jobs, scheduler_store as st
+
+logger = logging.getLogger(__name__)
+SHANGHAI = timezone(timedelta(hours=8))
+
+router = APIRouter(prefix="/scheduler", tags=["scheduler"])
+
+
+def management_api_enabled() -> bool:
+    """POST 管理接口是否开放。
+
+    默认 **关闭** —— 项目当前没有可靠的管理认证，开放写接口等于把
+    「手动触发任务」暴露给局域网。需要时显式设置
+    `SCHEDULER_ADMIN_API=true` 并自行确保前置认证（反向代理 + 鉴权）。
+    """
+    return os.getenv("SCHEDULER_ADMIN_API", "false").strip().lower() in \
+        ("1", "true", "yes", "on")
+
+
+def _require_admin_api():
+    if not management_api_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail=("写操作接口未启用（项目当前无可靠管理认证）。"
+                    "请在服务器本机使用 CLI：python -m backend.jobs run <job_id> --dry-run"),
+        )
+
+
+def _ensure_registry():
+    from backend import job_defs
+    job_defs.register_all()
+
+
+# ── 状态 ────────────────────────────────────────────────────────────────────
+
+@router.get("/status")
+def scheduler_status():
+    """调度器整体状态：领导权、当前/下次运行、最近结果、依赖健康。"""
+    _ensure_registry()
+
+    holder = st.lease_holder()
+    now = datetime.now(SHANGHAI)
+
+    # 调度器是否持有领导权（本进程视角）
+    scheduler_running = False
+    try:
+        from backend import scheduler
+        scheduler_running = bool(getattr(scheduler, "_scheduler", None)
+                                 and scheduler._scheduler.running)
+    except Exception:
+        pass
+
+    from backend import health
+    try:
+        deps = health.check_all(only=["mysql", "mongodb"])
+        dep_view = {k: {"ok": v["ok"], "critical": v["critical"],
+                        "elapsed_ms": v["elapsed_ms"]}
+                    for k, v in deps["dependencies"].items()}
+        dep_status = deps["status"]
+    except Exception as e:
+        logger.warning("依赖健康检查失败: %s", e)
+        dep_view, dep_status = {}, "unknown"
+
+    leader_active = bool(holder and not holder.get("expired"))
+
+    try:
+        from backend import alerts as al
+        active_alert_count = len(al.active_alerts())
+    except Exception:
+        active_alert_count = 0
+
+    return {
+        "server_time": now.isoformat(),
+        "timezone": "Asia/Shanghai",
+        "scheduler_enabled": _scheduler_enabled(),
+        "leader": {
+            "active": leader_active,
+            "owner_id": holder.get("owner_id") if holder else None,
+            "acquired_at": holder.get("acquired_at") if holder else None,
+            "expires_at": holder.get("expires_at") if holder else None,
+            "expired": holder.get("expired") if holder else None,
+        },
+        "in_process_scheduler_running": scheduler_running,
+        "code_version": jobs.current_code_version(),
+        "job_count": len(jobs.all_jobs()),
+        "running_runs": len(st.list_runs(status="running", limit=50)),
+        "dependencies": dep_view,
+        "dependency_status": dep_status,
+        "admin_api_enabled": management_api_enabled(),
+        "active_alert_count": active_alert_count,
+        "execution_policy": "实盘任务只分析，不自动成交",
+        "ledger_schema_version": st.schema_version(),
+    }
+
+
+def _scheduler_enabled() -> bool:
+    try:
+        from backend import scheduler
+        return scheduler.enabled()
+    except Exception:
+        return os.getenv("SCHEDULER_ENABLED", "true").strip().lower() not in \
+            ("0", "false", "no", "off")
+
+
+def _disabled_jobs() -> set:
+    """从配置读被禁用的任务集合（/enable 与 /disable 写入这里）。"""
+    try:
+        from backend.config import get_config
+        raw = (get_config().get("schedule_jobs") or {})
+        return {jid for jid, cfg in raw.items()
+                if isinstance(cfg, dict) and cfg.get("enabled") is False}
+    except Exception:
+        return set()
+
+
+@router.get("/jobs")
+def list_jobs():
+    """任务清单：是否启用、计划表达、上一次与下一次执行。"""
+    _ensure_registry()
+
+    disabled = _disabled_jobs()
+    next_runs = _next_run_map()
+
+    out = []
+    for job in sorted(jobs.all_jobs(), key=lambda j: j.job_id):
+        last = st.latest_run(job.job_id)
+        out.append({
+            "job_id": job.job_id,
+            "mode": job.mode,
+            "description": job.description,
+            "schedule_hint": job.schedule_hint,
+            "enabled": job.job_id not in disabled,
+            "timeout_seconds": job.timeout_seconds,
+            "read_only": job.read_only,
+            "requires_trading_day": job.requires_trading_day,
+            "supports_dry_run": job.supports_dry_run,
+            "next_run_time": next_runs.get(job.job_id),
+            "last_run": _run_brief(last),
+        })
+    return {"jobs": out, "count": len(out)}
+
+
+def _next_run_map() -> dict:
+    """从 APScheduler 实例取下次执行时间（本进程持有调度器时才有）。"""
+    try:
+        from backend import scheduler
+        sched = getattr(scheduler, "_scheduler", None)
+        if sched is not None and sched.running:
+            result = {}
+            for j in sched.get_jobs():
+                nrt = getattr(j, "next_run_time", None)
+                result[j.id] = nrt.isoformat() if nrt else None
+            return result
+    except Exception:
+        pass
+
+    # 生产 API 与 scheduler 是两个容器，API 进程没有正在运行的 APScheduler。
+    # 使用同一触发器工厂计算计划，避免任务中心永远显示“—”。
+    try:
+        from backend.scheduler_service import trigger_for_job
+        now = datetime.now(SHANGHAI)
+        disabled = _disabled_jobs()
+        result = {}
+        for job in jobs.all_jobs():
+            if job.job_id in disabled:
+                result[job.job_id] = None
+                continue
+            trigger = trigger_for_job(job.job_id)
+            nxt = trigger.get_next_fire_time(None, now) if trigger else None
+            result[job.job_id] = nxt.isoformat() if nxt else None
+        return result
+    except Exception:
+        logger.exception("计算下一次任务时间失败")
+        return {}
+
+
+def _run_brief(run: Optional[dict]) -> Optional[dict]:
+    if not run:
+        return None
+    return {
+        "run_id": run["run_id"],
+        "status": run["status"],
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "duration_ms": run.get("duration_ms"),
+        "trigger_type": run.get("trigger_type"),
+    }
+
+
+@router.get("/runs")
+def list_runs(
+    job_id: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    mode: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """运行历史。GET 接口只返回脱敏摘要。"""
+    runs = st.list_runs(job_id=job_id, status=status, mode=mode,
+                        limit=limit, offset=offset)
+    return {
+        "runs": [_run_view(r, include_summary=False) for r in runs],
+        "count": len(runs),
+        "counts_by_status": st.count_runs_by_status(job_id=job_id),
+    }
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str):
+    """单次运行详情，含阶段轨迹。错误信息已脱敏，不含堆栈。"""
+    run = st.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    view = _run_view(run, include_summary=True)
+    view["events"] = [
+        {"stage": e.get("stage"), "level": e.get("level"),
+         "message": e.get("message"), "duration_ms": e.get("duration_ms"),
+         "created_at": e.get("created_at")}
+        for e in st.list_events(run_id)
+    ]
+    return view
+
+
+def _run_view(run: dict, include_summary: bool) -> dict:
+    """统一脱敏视图。不回显原始异常堆栈。"""
+    view = {
+        "run_id": run["run_id"],
+        "job_id": run["job_id"],
+        "mode": run["mode"],
+        "status": run["status"],
+        "trigger_type": run.get("trigger_type"),
+        "occurrence_key": run.get("occurrence_key"),
+        "scheduled_for": run.get("scheduled_for"),
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "duration_ms": run.get("duration_ms"),
+        "attempt": run.get("attempt"),
+        "code_version": run.get("code_version"),
+        "heartbeat_at": run.get("heartbeat_at"),
+    }
+    if run.get("error_type"):
+        view["error_type"] = run["error_type"]
+        view["error_message"] = run.get("error_message")
+    if include_summary:
+        view["summary"] = run.get("summary")
+    else:
+        summary = run.get("summary") or {}
+        view["summary"] = {"stages": summary.get("stages")} if summary else None
+    return view
+
+
+# ── 写操作（默认关闭）──────────────────────────────────────────────────────
+
+class RunRequest(BaseModel):
+    dry_run: bool = True                 # 默认 dry_run —— 必须显式关闭
+    mode: Optional[str] = None
+    date: Optional[str] = None
+    fast: Optional[bool] = None
+
+
+@router.post("/jobs/{job_id}/run")
+def trigger_job(job_id: str, body: RunRequest):
+    """手动触发任务。
+
+    默认关闭（无可靠认证）；开放时也强制 dry_run=True 为默认值，
+    且实盘任务只生成建议、绝不成交。
+    """
+    _require_admin_api()
+    _ensure_registry()
+
+    job = jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"未注册的任务: {job_id}")
+
+    if body.dry_run and not job.supports_dry_run:
+        raise HTTPException(status_code=400,
+                            detail=f"任务 {job_id} 不支持 dry_run")
+
+    ctx = {}
+    if body.date:
+        ctx["date"] = body.date
+    if body.fast is not None:
+        ctx["fast"] = body.fast
+    if body.mode:
+        ctx["requested_mode"] = body.mode
+
+    # 手动触发使用独立 occurrence，避免与计划实例互相顶掉，同时保留审计
+    occ = f"{job_id}:manual:{datetime.now(SHANGHAI).isoformat()}"
+    result = jobs.run_job(job_id, ctx, trigger_type="manual",
+                          dry_run=body.dry_run, occurrence_key=occ)
+
+    return {
+        "job_id": job_id,
+        "run_id": result.get("run_id"),
+        "status": result.get("status"),
+        "dry_run": body.dry_run,
+        "duplicate": result.get("duplicate", False),
+        "warnings": result.get("warnings", []),
+        "error": result.get("error"),
+        "execution_allowed": False,
+        "note": "实盘任务只分析，不自动成交",
+    }
+
+
+@router.post("/jobs/{job_id}/enable")
+def enable_job(job_id: str):
+    _require_admin_api()
+    return _set_enabled(job_id, True)
+
+
+@router.post("/jobs/{job_id}/disable")
+def disable_job(job_id: str):
+    _require_admin_api()
+    return _set_enabled(job_id, False)
+
+
+def _set_enabled(job_id: str, enabled: bool):
+    _ensure_registry()
+    if jobs.get_job(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"未注册的任务: {job_id}")
+
+    try:
+        from backend.config import get_config, save_config
+    except Exception:
+        raise HTTPException(status_code=503, detail="配置模块不可用，无法持久化启用状态")
+
+    current = (get_config().get("schedule_jobs") or {})
+    entry = dict(current.get(job_id) or {})
+    entry["enabled"] = enabled
+
+    try:
+        save_config({"schedule_jobs": {job_id: entry}})
+    except Exception as e:
+        # 配置持久化依赖 MongoDB；失败要明确报错而不是假装成功
+        logger.error("持久化任务启用状态失败: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="配置持久化失败（MongoDB 不可用），启用状态未生效",
+        )
+
+    logger.info("任务 %s 已%s", job_id, "启用" if enabled else "禁用")
+    return {"job_id": job_id, "enabled": enabled}
+
+
+# ── 指标与告警（§10.2 / §10.3）─────────────────────────────────────────────
+
+@router.get("/alerts")
+def scheduler_alerts():
+    """当前激活的调度告警。
+
+    只读接口，不触发发送 —— 发送由 quant-scheduler 的评估循环负责，
+    避免 GET 产生副作用。
+    """
+    from backend import alerts as al
+    active = al.active_alerts()
+    return {"active": active, "count": len(active)}
+
+
+@router.get("/metrics")
+def scheduler_metrics():
+    """第一阶段用 API + SQLite 提供指标，不强制上 Prometheus。"""
+    _ensure_registry()
+    counts = st.count_runs_by_status()
+
+    per_job = {}
+    for job in jobs.all_jobs():
+        last = st.latest_run(job.job_id)
+        success = st.list_runs(job_id=job.job_id, status="succeeded", limit=1)
+        per_job[job.job_id] = {
+            "counts": st.count_runs_by_status(job_id=job.job_id),
+            "last_status": last["status"] if last else None,
+            "last_finished_at": last.get("finished_at") if last else None,
+            "last_duration_ms": last.get("duration_ms") if last else None,
+            "last_success_at": (success[0].get("finished_at")
+                                if success else None),
+        }
+
+    return {
+        "generated_at": datetime.now(SHANGHAI).isoformat(),
+        "counts_by_status": counts,
+        "total_runs": sum(counts.values()),
+        "jobs": per_job,
+    }

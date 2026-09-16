@@ -1,8 +1,9 @@
 """定时任务：盘前分析 + 盘后结算 + 盘中价格同步。"""
 import logging
+import os
 import threading
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -11,6 +12,9 @@ from backend.config import get_config
 from backend.feed import is_trading_day
 
 logger = logging.getLogger(__name__)
+
+# 全项目统一使用上海时区；服务器 TZ 不可依赖（P0-2 冲突窗口计算依赖它）
+SHANGHAI = timezone(timedelta(hours=8))
 _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
 
 
@@ -67,6 +71,16 @@ def start():
 def stop():
     if _scheduler.running:
         _scheduler.shutdown(wait=False)
+
+
+def enabled() -> bool:
+    """本进程是否应该持有调度领导权（规格书 §6.1）。
+
+    生产：quant-backend 设 false，quant-scheduler 设 true，避免 API 多 worker
+    或重启时重复注册任务。本地单进程开发默认 true，保持既有行为不变。
+    """
+    raw = os.getenv("SCHEDULER_ENABLED", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 # ── 核心流程 ──────────────────────────────────────────────────────────────────
@@ -509,7 +523,22 @@ def _build_candidate_map(candidates: list[dict]) -> dict[str, dict]:
 
 
 def _norm_code(code) -> str:
-    return str(code or "").split(".")[0].zfill(6)
+    """归一化股票代码：去掉市场前缀和后缀，补足 6 位。
+
+    600000 / sh600000 / SH.600000 / 600000.SH 都是同一只标的。
+    冲突比对和持仓匹配都依赖它 —— 前缀没剥干净会导致同一只股票
+    被当成两个标的，风控门就会漏拦。
+    """
+    text = str(code or "").strip().upper()
+    for suffix in (".SH", ".SZ", ".BJ", ".SS", ".HK"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    if "." in text:
+        text = text.split(".")[0]
+    for prefix in ("SH", "SZ", "BJ", "SS"):
+        if text.startswith(prefix) and len(text) > len(prefix):
+            text = text[len(prefix):]
+    return text.strip().zfill(6)
 
 
 _name_cache: dict[str, str] = {}   # code -> name，避免重复查行情
@@ -796,17 +825,72 @@ def _action_value(action) -> str:
     return getattr(action, "value", str(action or ""))
 
 
-def _suppress_sold_candidates(signals: list[dict], mode: str):
-    """AI 给出卖出信号的标的，标注选股冲突但不抑制，保留双方观点供人工判断。
+def _conflict_confidence_threshold() -> float:
+    """卖出冲突硬阻断的置信度阈值，可配置，默认 0.6。"""
+    try:
+        cfg = get_config().get("risk", {}) or {}
+        return float(cfg.get("sell_conflict_confidence", 0.6))
+    except (TypeError, ValueError, KeyError):
+        return 0.6
 
-    选股偏技术面+量价，AI 偏基本面+多智能体辩论，分歧本身是信号。
+
+def _signal_is_fresh(sig: dict, max_age_days: int | None = None) -> bool:
+    """卖出信号是否仍在有效窗口内。无时间戳的历史信号视为新鲜（向后兼容）。"""
+    if max_age_days is None:
+        try:
+            max_age_days = int(
+                (get_config().get("risk", {}) or {}).get("sell_conflict_max_age_days", 3)
+            )
+        except (TypeError, ValueError, KeyError):
+            max_age_days = 3
+
+    raw = sig.get("signal_date") or sig.get("date") or sig.get("created_at") or sig.get("time")
+    if raw is None:
+        return True
+    try:
+        if isinstance(raw, datetime):
+            ts = raw
+        elif isinstance(raw, date):
+            ts = datetime(raw.year, raw.month, raw.day)
+        else:
+            text = str(raw).strip().replace("/", "-")
+            ts = datetime.fromisoformat(text[:19])
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=SHANGHAI)
+        age = (datetime.now(SHANGHAI) - ts).days
+        return age <= max_age_days
+    except Exception:
+        # 解析不了就不阻断，避免误伤；宁可漏拦也不能凭坏数据冻结交易建议
+        logger.debug("卖出信号时间戳无法解析，按新鲜处理: %r", raw)
+        return True
+
+
+def _suppress_sold_candidates(signals: list[dict], mode: str):
+    """AI 给出有效卖出信号的标的，硬阻断选股结果中的买入建议（P0-2）。
+
+    风控否决优先级最高：AI 只能解释或进一步否决，不能覆盖程序化决定。
+    命中的标的强制 can_buy=false、recommend_quantity=0、recommend_amount=0，
+    并把双方理由保留在 detail 里供人工查看。
     """
+    threshold = _conflict_confidence_threshold()
+
     sell_sigs: dict[str, dict] = {}
     for sig in signals:
         action = _action_value(sig.get("action"))
-        if action == "卖出" and sig.get("passed_risk"):
-            code = _norm_code(sig.get("stock_code"))
-            sell_sigs[code] = sig
+        if action != "卖出" or not sig.get("passed_risk"):
+            continue
+        try:
+            conf = float(sig.get("confidence") or 0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        # 置信度未达阈值：只提示不阻断
+        if conf < threshold:
+            continue
+        if not _signal_is_fresh(sig):
+            logger.info("卖出信号已过期，不再阻断买入: %s", sig.get("stock_code"))
+            continue
+        code = _norm_code(sig.get("stock_code"))
+        sell_sigs[code] = sig
 
     if not sell_sigs:
         return
@@ -831,42 +915,58 @@ def _suppress_sold_candidates(signals: list[dict], mode: str):
 
             old_qty = candidate.get("recommend_quantity", 0)
             old_reason = candidate.get("recommend_reason", "")
+            old_amount = candidate.get("recommend_amount", 0)
             cand_score = candidate.get("score", 0)
             ai_conf = sig.get("confidence", 0)
             ai_reason = (sig.get("reasoning") or "")[:200]
 
             # 构建冲突分析
             conflict_note = (
-                f"⚠️ 信号分歧：选股引擎评分 {float(cand_score):.2f}（技术面偏多），"
-                f"但 AI 多智能体分析置信度 {int(ai_conf*100)}% 给出卖出。"
+                f"⛔ 冲突阻断：选股引擎评分 {float(cand_score):.2f}（技术面偏多），"
+                f"但 AI 多智能体分析置信度 {int(ai_conf*100)}% 给出卖出（阈值 "
+                f"{int(threshold*100)}%）。买入建议已由程序化风控强制归零。"
                 f"AI 理由：{ai_reason}"
             )
 
-            # 保留原有买入建议（不归零），但在推荐理由前加冲突标注
+            # 硬约束：数量与金额归零，禁止 AI 或前端恢复
+            candidate["can_buy"] = False
+            candidate["recommend_quantity"] = 0
+            candidate["recommend_amount"] = 0
+            candidate["decision_stage"] = "conflict_blocked"
+            candidate["decision_status"] = "冲突观察"
             candidate["recommend_reason"] = (
-                f"{conflict_note}\n原选股建议：{old_reason}"
+                f"{conflict_note}\n原选股建议（已阻断）：{old_reason}"
                 if old_reason else conflict_note
             )
 
-            # 标注冲突但不抑制
             detail = candidate.get("detail") or {}
             if isinstance(detail, dict):
                 detail["signal_conflict"] = {
                     "action": "卖出",
                     "confidence": ai_conf,
-                    "policy": "ai_sell_vs_screener_buy",
+                    "threshold": threshold,
+                    "policy": "hard_block_ai_sell_vs_screener_buy",
                     "screener_score": cand_score,
                     "ai_reasoning": ai_reason,
-                    "resolution": "保留双方信号，建议人工判断。技术面看多但AI看空，可能意味着短期强势但基本面/情绪转弱。",
+                    "original_quantity": old_qty,
+                    "original_amount": old_amount,
+                    "resolution": (
+                        "程序化硬阻断：有效卖出信号存在时买入数量强制为 0。"
+                        "双方理由保留供人工查看，AI 与前端均不得恢复非零数量。"
+                    ),
                 }
                 # 冲突风险提示
                 old_risk = detail.get("risk_note") or ""
                 detail["risk_note"] = (
-                    f"{old_risk}；AI 卖出 vs 选股买入冲突，建议人工复核"
-                    if old_risk else "AI 卖出 vs 选股买入冲突，建议人工复核"
+                    f"{old_risk}；AI 卖出 vs 选股买入冲突，已强制阻断买入"
+                    if old_risk else "AI 卖出 vs 选股买入冲突，已强制阻断买入"
                 )
                 candidate["detail"] = detail
             modified += 1
+            logger.warning(
+                "冲突硬阻断：%s 买入建议 %s 股 / %s 元 → 0（卖出置信度 %d%%）",
+                code, old_qty, old_amount, int(float(ai_conf) * 100),
+            )
 
         if modified:
             db["screening_results"].update_one(
@@ -874,12 +974,13 @@ def _suppress_sold_candidates(signals: list[dict], mode: str):
                 {"$set": {"candidates": doc["candidates"]}},
             )
             logger.info(
-                "冲突标注完成：%d 只标的出现 AI 卖出 vs 选股买入分歧 %s",
+                "冲突硬阻断完成：%d 只标的买入建议归零 %s",
                 modified,
-                {c: int(sell_sigs[c].get("confidence", 0) * 100) for c in sell_sigs},
+                {c: int(float(sell_sigs[c].get("confidence", 0)) * 100) for c in sell_sigs},
             )
     except Exception as e:
-        logger.warning("冲突标注失败（不影响分析结果）: %s", e)
+        logger.exception("冲突阻断失败，终止本次分析结果发布: %s", e)
+        raise RuntimeError("卖出/买入冲突安全门执行失败") from e
 
 
 def _get_real_available_qty(stock_code: str) -> int:

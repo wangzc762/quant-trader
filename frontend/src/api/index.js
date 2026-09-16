@@ -79,6 +79,19 @@ export const api = {
   createAlert:       (data)          => http.post('/alerts', data),
   deleteAlert:       (id)            => http.delete(`/alerts/${id}`),
   toggleAlert:       (id, enabled)   => http.put(`/alerts/${id}/toggle`, null, { params: { enabled } }),
+
+  // 调度任务中心（规格书 §9.1）
+  getSchedulerStatus:  ()            => http.get('/scheduler/status'),
+  getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
+  getSchedulerRuns:    (params = {}) => http.get('/scheduler/runs', { params }),
+  getSchedulerRun:     (runId)       => http.get(`/scheduler/runs/${runId}`),
+  getSchedulerMetrics: ()            => http.get('/scheduler/metrics'),
+  getSchedulerAlerts:  ()            => http.get('/scheduler/alerts'),
+  // 写接口默认被后端关闭（项目暂无可靠认证）；仅在显式启用时才可用
+  triggerSchedulerJob: (jobId, dryRun = true) =>
+    http.post(`/scheduler/jobs/${jobId}/run`, { dry_run: dryRun }),
+  enableSchedulerJob:  (jobId)       => http.post(`/scheduler/jobs/${jobId}/enable`),
+  disableSchedulerJob: (jobId)       => http.post(`/scheduler/jobs/${jobId}/disable`),
 }
 
 export function createWS(onMessage) {
