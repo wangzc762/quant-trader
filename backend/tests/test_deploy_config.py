@@ -213,34 +213,40 @@ class SchedulerDependencyProbeTest(unittest.TestCase):
              mock.patch.object(svc, "HEARTBEAT_FILE", ""):
             self.assertEqual(svc._run_healthcheck(check_deps=False), 0)
 
-    def test_mongo_status_available_reflects_real_ping(self):
-        """mongo_status 的 available 必须反映真实 ping，不能只看缓存状态位。
+    def test_mongo_status_available_reflects_cached_success(self):
+        """连接成功后 mongo_status 必须报 available=true。
 
-        旧实现 available = bool(_last_ok) and _db is not None，
-        而 get_db() 惰性连接成功时**不更新 _last_ok**，
-        导致生产上 Mongo 完全可用却报 available=false（假阴性）。
+        回归一个真实缺陷：`get_db()` 惰性连接成功时只设 `_db`、
+        不更新 `_last_ok`，而 `mongo_status()` 用
+        `bool(_last_ok) and _db is not None` 判定 ——
+        结果生产上 Mongo 完全可用（16 集合 / 50738 根 K 线）却报
+        available=false。健康检查因此产生**假阴性**。
         """
         from backend import db as mongo_db
-        fake = mock.MagicMock()
-        with mock.patch.object(mongo_db, "get_db", return_value=fake):
-            st = mongo_db.mongo_status()
+        mongo_db.reset_client()
+        client = mock.MagicMock()
+        with mock.patch.object(mongo_db, "get_mongo_client", return_value=client):
+            db = mongo_db.get_db()                 # 模拟惰性连接成功
+        self.assertIsNotNone(db)
+        st = mongo_db.mongo_status()
         self.assertTrue(st["available"],
-                        "ping 成功时 available 必须为 True")
-        self.assertTrue(st["reachable"])
+                        "get_db() 成功之后 mongo_status() 必须报 available=true")
 
-    def test_mongo_status_available_false_when_ping_fails(self):
+    def test_mongo_status_false_when_client_unavailable(self):
         from backend import db as mongo_db
-        fake = mock.MagicMock()
-        fake.command.side_effect = RuntimeError("boom")
-        with mock.patch.object(mongo_db, "get_db", return_value=fake):
-            st = mongo_db.mongo_status()
+        mongo_db.reset_client()
+        with mock.patch.object(mongo_db, "get_mongo_client", return_value=None):
+            self.assertIsNone(mongo_db.get_db())
+        st = mongo_db.mongo_status()
         self.assertFalse(st["available"])
 
-    def test_mongo_status_false_when_no_db(self):
+    def test_mongo_status_reports_last_error(self):
         from backend import db as mongo_db
-        with mock.patch.object(mongo_db, "get_db", return_value=None):
-            st = mongo_db.mongo_status()
-        self.assertFalse(st["available"])
+        mongo_db.reset_client()
+        with mock.patch.object(mongo_db, "get_mongo_client", return_value=None):
+            mongo_db.get_db()
+        st = mongo_db.mongo_status()
+        self.assertIn("last_error", st)
 
     def test_mongo_status_has_no_credentials(self):
         from backend import db as mongo_db

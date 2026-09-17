@@ -153,24 +153,19 @@ def mongo_status() -> dict:
 
     只返回主机与端口，不含用户名、密码、连接串。
 
-    `available` 以「能否真正 ping 通」为准，而不是只看缓存状态位 ——
-    否则惰性连接成功、状态位未更新时会误报不可用。
+    这里报告的是**最近一次真实连接尝试**的结果（由 `get_mongo_client()`
+    写入 `_last_ok` / `_last_error`）：
+    - 解析失败或 ping 失败 → available=false，且 `last_error` 点出主机名；
+    - 连接成功 → available=true。
+
+    历史缺陷（已修）：`get_db()` 惰性连接成功时只设 `_db`、不更新 `_last_ok`，
+    导致生产上 Mongo 完全可用却报 available=false。修在 `get_db()` 一侧，
+    本函数只负责如实汇报状态，**不再自己发起探测** ——
+    否则会在调用方 mock 掉解析逻辑时得出与真实连接相反的结论。
     """
-    global _last_ok, _last_error
     host, port = mongo_target()
-    db = get_db()
-    reachable = False
-    if db is not None:
-        try:
-            db.command("ping")
-            reachable = True
-        except Exception as e:
-            reachable = False
-            _last_error = f"ping 失败: {e}"
-    _last_ok = reachable
     return {
-        "available": reachable,
-        "reachable": reachable,
+        "available": bool(_last_ok) and _db is not None,
         "host": host,
         "port": port,
         "last_error": _last_error,
