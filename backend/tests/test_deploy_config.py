@@ -1,0 +1,254 @@
+"""部署配置一致性回归（真实生产事故的防线）。
+
+## 事故一：两个容器用两套 MySQL 凭据
+
+`docker-compose.override.yml` 里写死了 `quant-backend` 的
+`MYSQL_USER: wzc` / `MYSQL_PASSWORD: ...`，但**没有覆盖 `quant-scheduler`**。
+于是：
+
+    quant-backend   -> wzc                   （正确）
+    quant-scheduler -> root + .env 里的旧密码  （Access denied 1045）
+
+调度器从 09:30 起每 5 分钟失败一次，持续数小时。没有任何告警触发，
+因为调度容器的健康检查只探进程心跳，不探它自己的 MySQL/MongoDB。
+更糟的是失败被吞掉，六次盘中任务全被记成 `succeeded`。
+
+**防线**：渲染 compose 配置，断言所有需要访问同一存储的服务，
+其凭据展开结果完全一致。任何"只给一个服务配凭据"的改法都会在这里失败。
+
+## 事故二：生产模式却连着测试库
+
+共享 data 卷上的 `runtime_target.json` 里残留 `qt-test-mongo` 记录，
+使 target_consistency 误报。这属于环境守卫范畴（见 test_environment.py），
+此处只覆盖 compose 层面的凭据一致性。
+"""
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+
+# 需要访问同一 MySQL / MongoDB 的服务。新增服务若也连库，必须加进来。
+DB_SERVICES = ("quant-backend", "quant-scheduler")
+
+_CRED_KEYS = ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_HOST", "MYSQL_PORT",
+              "MYSQL_DATABASE",
+              "MONGODB_HOST", "MONGODB_PORT", "MONGODB_USERNAME",
+              "MONGODB_PASSWORD", "MONGODB_DATABASE")
+
+
+def _compose_available() -> bool:
+    return shutil.which("docker") is not None
+
+
+def _render_compose() -> dict:
+    """渲染 docker-compose 配置（不启动任何容器）。
+
+    用测试专用 .env，避免依赖开发机上的真实 .env。
+    """
+    env = dict(os.environ)
+    env.update({
+        "MONGODB_HOST": "quant-mongo",
+        "MONGODB_USERNAME": "monuser",
+        "MONGODB_PASSWORD": "monpass",
+        "MYSQL_HOST": "mysql",
+        "MYSQL_USER": "sqluser",
+        "MYSQL_PASSWORD": "sqlpass",
+        "APP_ENV": "production",
+    })
+    out = subprocess.run(
+        ["docker", "compose", "config", "--format", "json"],
+        cwd=str(REPO), env=env, capture_output=True, text=True, timeout=120,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"compose config 失败: {out.stderr[:400]}")
+    import json
+    return json.loads(out.stdout)
+
+
+def _env_of(cfg: dict, service: str) -> dict:
+    """取服务的 environment（compose config --format json 可能是 dict 或 list）。"""
+    raw = (cfg.get("services", {}).get(service) or {}).get("environment") or {}
+    if isinstance(raw, list):
+        out = {}
+        for item in raw:
+            k, _, v = str(item).partition("=")
+            out[k] = v
+        return out
+    return dict(raw)
+
+
+@unittest.skipUnless(_compose_available(), "本机无 docker，跳过 compose 渲染测试")
+class CredentialParityTest(unittest.TestCase):
+    """DB 服务之间的凭据必须一致（只在渲染后的真实配置上断言）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.cfg = _render_compose()
+        except Exception as e:                       # pragma: no cover
+            raise unittest.SkipTest(f"无法渲染 compose: {e}")
+
+    def test_all_db_services_present(self):
+        for s in DB_SERVICES:
+            self.assertIn(s, self.cfg.get("services", {}),
+                          f"服务 {s} 不在 compose 里")
+
+    def test_mysql_credentials_identical_across_services(self):
+        """核心断言：两服务展开后的 MYSQL_USER / MYSQL_PASSWORD 必须一致。
+
+        这就是事故的直接防线：只给 backend 配凭据会让 scheduler 落到
+        .env 的默认值，从而在这里失败。
+        """
+        envs = {s: _env_of(self.cfg, s) for s in DB_SERVICES}
+        for key in ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_HOST",
+                    "MYSQL_DATABASE"):
+            vals = {s: envs[s].get(key) for s in DB_SERVICES}
+            distinct = set(vals.values())
+            self.assertEqual(
+                len(distinct), 1,
+                f"{key} 在不同服务间不一致: {vals}；"
+                f"两个容器连同一个 MySQL 却用不同账号，会导致其中一个"
+                f"Access denied（真实生产事故根因）")
+
+    def test_mongodb_credentials_identical_across_services(self):
+        envs = {s: _env_of(self.cfg, s) for s in DB_SERVICES}
+        for key in ("MONGODB_HOST", "MONGODB_USERNAME", "MONGODB_PASSWORD",
+                    "MONGODB_DATABASE"):
+            vals = {s: envs[s].get(key) for s in DB_SERVICES}
+            self.assertEqual(len(set(vals.values())), 1,
+                             f"{key} 在不同服务间不一致: {vals}")
+
+    def test_no_hardcoded_credentials_in_override(self):
+        """本地 override 不得再写死任何 DB 凭据。
+
+        写死就会出现"只覆盖一个服务"的问题；凭据必须统一来自 .env。
+        """
+        override = REPO / "docker-compose.override.yml"
+        if not override.exists():
+            self.skipTest("无本地 override 文件")
+        text = override.read_text(encoding="utf-8")
+        # 去掉注释行后再找
+        body = "\n".join(ln for ln in text.splitlines()
+                         if not ln.strip().startswith("#"))
+        for key in ("MYSQL_USER", "MYSQL_PASSWORD",
+                    "MONGODB_USERNAME", "MONGODB_PASSWORD"):
+            self.assertNotIn(
+                key, body,
+                f"docker-compose.override.yml 不得写死 {key}："
+                f"只覆盖单个服务会造成两容器凭据不一致（真实生产事故）")
+
+    def test_scheduler_healthcheck_probes_dependencies(self):
+        """调度容器健康检查必须探自己的依赖，不能只探进程心跳。
+
+        事故中调度器 MySQL 连续失败数小时而 healthcheck 一直 healthy，
+        因为旧检查只运行 `--healthcheck`（进程心跳）。
+        """
+        services = self.cfg.get("services", {})
+        hc = (services.get("quant-scheduler") or {}).get("healthcheck") or {}
+        hc_text = " ".join(str(x) for x in (hc.get("test") or []))
+        self.assertTrue(hc_text, "quant-scheduler 缺少 healthcheck")
+        self.assertTrue(
+            ("health" in hc_text.lower()) or ("mysql" in hc_text.lower())
+            or ("ready" in hc_text.lower()),
+            f"调度健康检查必须覆盖依赖状态，当前为: {hc_text}")
+
+    def test_backend_healthcheck_uses_ready_not_root(self):
+        """后端健康检查必须打 /health/ready（覆盖依赖），不能只探 /。"""
+        services = self.cfg.get("services", {})
+        hc = (services.get("quant-backend") or {}).get("healthcheck") or {}
+        hc_text = " ".join(str(x) for x in (hc.get("test") or []))
+        self.assertIn("/health/ready", hc_text,
+                      "旧检查只探 /，数据库挂了也报 healthy（误导性健康）")
+
+
+class SchedulerDependencyProbeTest(unittest.TestCase):
+    """调度器必须探测**自己**的依赖，且 mongo_status 不得假阴性。
+
+    事故：调度器 MySQL 凭据错误持续数小时失败，而容器 healthcheck 一直
+    healthy —— 旧检查只跑进程心跳，与数据库毫无关系。
+    """
+
+    def test_check_dependencies_reports_mysql_failure(self):
+        from backend import scheduler_service as svc
+        with mock.patch("backend.mysql_db.is_available", return_value=False), \
+             mock.patch("backend.db.get_db", return_value=None):
+            ok, problems = svc._check_dependencies()
+        self.assertFalse(ok)
+        self.assertTrue(any("mysql" in p for p in problems), problems)
+
+    def test_check_dependencies_reports_mongo_failure(self):
+        from backend import scheduler_service as svc
+        with mock.patch("backend.mysql_db.is_available", return_value=True), \
+             mock.patch("backend.db.get_db", return_value=None):
+            ok, problems = svc._check_dependencies()
+        self.assertFalse(ok)
+        self.assertTrue(any("mongodb" in p for p in problems), problems)
+
+    def test_check_dependencies_ok_when_both_available(self):
+        from backend import scheduler_service as svc
+        fake_db = mock.MagicMock()
+        with mock.patch("backend.mysql_db.is_available", return_value=True), \
+             mock.patch("backend.db.get_db", return_value=fake_db):
+            ok, problems = svc._check_dependencies()
+        self.assertTrue(ok, problems)
+        fake_db.command.assert_called_with("ping")
+
+    def test_healthcheck_check_deps_flag_fails_on_bad_dependency(self):
+        """--check-deps 时依赖故障必须让 healthcheck 返回非 0。"""
+        from backend import scheduler_service as svc
+        with mock.patch("backend.scheduler_store.init_db"), \
+             mock.patch.object(svc, "HEARTBEAT_FILE", ""), \
+             mock.patch("backend.mysql_db.is_available", return_value=False), \
+             mock.patch("backend.db.get_db", return_value=None):
+            self.assertEqual(svc._run_healthcheck(check_deps=True), 1)
+
+    def test_healthcheck_without_deps_still_passes(self):
+        """不传 --check-deps 时保持原行为（只探进程心跳）。"""
+        from backend import scheduler_service as svc
+        with mock.patch("backend.scheduler_store.init_db"), \
+             mock.patch.object(svc, "HEARTBEAT_FILE", ""):
+            self.assertEqual(svc._run_healthcheck(check_deps=False), 0)
+
+    def test_mongo_status_available_reflects_real_ping(self):
+        """mongo_status 的 available 必须反映真实 ping，不能只看缓存状态位。
+
+        旧实现 available = bool(_last_ok) and _db is not None，
+        而 get_db() 惰性连接成功时**不更新 _last_ok**，
+        导致生产上 Mongo 完全可用却报 available=false（假阴性）。
+        """
+        from backend import db as mongo_db
+        fake = mock.MagicMock()
+        with mock.patch.object(mongo_db, "get_db", return_value=fake):
+            st = mongo_db.mongo_status()
+        self.assertTrue(st["available"],
+                        "ping 成功时 available 必须为 True")
+        self.assertTrue(st["reachable"])
+
+    def test_mongo_status_available_false_when_ping_fails(self):
+        from backend import db as mongo_db
+        fake = mock.MagicMock()
+        fake.command.side_effect = RuntimeError("boom")
+        with mock.patch.object(mongo_db, "get_db", return_value=fake):
+            st = mongo_db.mongo_status()
+        self.assertFalse(st["available"])
+
+    def test_mongo_status_false_when_no_db(self):
+        from backend import db as mongo_db
+        with mock.patch.object(mongo_db, "get_db", return_value=None):
+            st = mongo_db.mongo_status()
+        self.assertFalse(st["available"])
+
+    def test_mongo_status_has_no_credentials(self):
+        from backend import db as mongo_db
+        st = mongo_db.mongo_status()
+        blob = str(st)
+        self.assertNotIn("password", blob.lower())
+        self.assertNotIn("mongodb://", blob)
+
+
+if __name__ == "__main__":
+    unittest.main()

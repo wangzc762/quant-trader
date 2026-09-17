@@ -53,3 +53,10 @@ backups/
 
 # 服务器本地覆盖（端口/数据库凭证，含敏感信息）
 docker-compose.override.yml
+
+# 保留文件：不进版本库（规格书 §4.1 要求不纳入提交）
+# 说明：这三份曾于 f556d6d 被 git add -A 误提交，现已从索引移除，
+# 本地文件保持不动。此处显式忽略，避免再次被批量 add 带入。
+MIMO_APPLICATION.md
+MIMO_DESKTOP_*.md
+QUANT_TRADER_PHASE2_PRODUCTION_HARDENING_SPEC.md

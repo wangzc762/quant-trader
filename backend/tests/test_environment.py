@@ -448,5 +448,110 @@ class HealthIntegrationTest(_EnvCase):
         self.assertNotIn("mongodb://", blob)
 
 
+class ConsistencyMissingRoleTest(_EnvCase):
+    """生产模式下缺少任一角色记录必须判失败（真实生产事故回归）。
+
+    事故经过：API 只在启动时 record_target("api") 写一次，记录时效 900s；
+    scheduler 每 30s 刷新自己那份。部署约 15 分钟后 api 记录过期，
+    比对退化成「只有 scheduler」，而老实现返回 consistent=None、
+    consistency_ok() 又把非 False 当通过 —— readiness 依旧全绿，
+    双容器一致性检查**永久静默失效**。
+    """
+
+    def _write(self, roles):
+        import json
+        from datetime import datetime
+        from backend.environment import SHANGHAI, target_fingerprint, target_summary
+        data = {}
+        for role, fp in roles.items():
+            data[role] = {
+                "role": role,
+                "fingerprint": fp,
+                "summary": target_summary(),
+                "recorded_at": datetime.now(SHANGHAI).isoformat(),
+            }
+        with open(self._tmp.name, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def test_production_missing_api_role_fails(self):
+        """只剩 scheduler 记录 → 生产必须失败（这就是线上发生的情形）。"""
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({"scheduler": "fp-sched"})
+        result = env.consistency_check()
+        self.assertIs(result["consistent"], False,
+                      "生产缺 api 记录必须是 False，不能是 None")
+        self.assertIn("api", result["detail"])
+        ok, detail = env.consistency_ok()
+        self.assertFalse(ok, "consistency_ok 不得把「无法比对」当通过")
+        self.assertIn("api", detail)
+
+    def test_production_missing_scheduler_role_fails(self):
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({"api": "fp-api"})
+        ok, _ = env.consistency_ok()
+        self.assertFalse(ok)
+
+    def test_production_no_records_at_all_fails(self):
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({})
+        ok, _ = env.consistency_ok()
+        self.assertFalse(ok, "生产下完全没有记录必须失败")
+
+    def test_development_missing_role_does_not_fail(self):
+        """非生产（单容器开发）不应因此失败 —— 避免本地误报。"""
+        os.environ["APP_ENV"] = "development"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({"scheduler": "fp-sched"})
+        result = env.consistency_check()
+        self.assertIsNone(result["consistent"])
+        ok, _ = env.consistency_ok()
+        self.assertTrue(ok)
+
+    def test_both_roles_same_fingerprint_passes(self):
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({"api": "same-fp", "scheduler": "same-fp"})
+        ok, detail = env.consistency_ok()
+        self.assertTrue(ok, detail)
+
+    def test_both_roles_different_fingerprint_fails(self):
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        self._write({"api": "fp-a", "scheduler": "fp-b"})
+        ok, detail = env.consistency_ok()
+        self.assertFalse(ok)
+        self.assertIn("不同", detail)
+
+    def test_stale_record_is_ignored(self):
+        """过期记录等同不存在：生产下必须失败，而非回退成「暂无法比对」。"""
+        import json
+        from datetime import datetime, timedelta
+        from backend.environment import SHANGHAI, target_summary
+        os.environ["APP_ENV"] = "production"
+        os.environ["MONGODB_HOST"] = "quant-mongo"
+        os.environ["MYSQL_HOST"] = "mysql"
+        old = (datetime.now(SHANGHAI) - timedelta(hours=2)).isoformat()
+        data = {
+            "api": {"role": "api", "fingerprint": "fp",
+                    "summary": target_summary(), "recorded_at": old},
+            "scheduler": {"role": "scheduler", "fingerprint": "fp",
+                          "summary": target_summary(),
+                          "recorded_at": datetime.now(SHANGHAI).isoformat()},
+        }
+        with open(self._tmp.name, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        ok, detail = env.consistency_ok()
+        self.assertFalse(ok, "api 记录已过期 2 小时，应视同缺失并判失败")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,21 +37,57 @@ def _stage(stages: dict, name: str, fn, *, critical: bool, dry_run: bool = False
 
     返回 (ok, detail)。任何异常都被捕获成该阶段失败 —— 但**不会**被悄悄
     吞掉：调用方必须根据 critical 决定整体状态。
+
+    另外：函数**返回的结构化结果**若自报失败，也必须判为失败。
+    只看「有没有抛异常」是不够的 —— 真实生产事故里 `run_price_sync()`
+    吞掉异常后返回 None，阶段被记成 succeeded，六次盘中任务全部假成功。
+    现在约定：返回 dict 且其中出现 `"failed"` 值（或在 `errors` 里非空），
+    即视为该阶段失败。
     """
     if dry_run:
         stages[name] = {"status": "dry_run", "critical": critical}
         return True, "dry_run"
     try:
         detail = fn()
-        stages[name] = {"status": "succeeded", "critical": critical,
-                        "detail": _brief(detail)}
-        return True, detail
     except Exception as e:
         logger.warning("[阶段失败] %s (%s): %s", name,
                        "core" if critical else "non-core", e)
         stages[name] = {"status": "failed", "critical": critical,
                         "error": f"{type(e).__name__}: {e}"[:300]}
         return False, e
+
+    reported = _self_reported_failure(detail)
+    if reported:
+        logger.warning("[阶段自报失败] %s (%s): %s", name,
+                       "core" if critical else "non-core", reported)
+        stages[name] = {"status": "failed", "critical": critical,
+                        "error": reported[:300],
+                        "detail": _brief(detail)}
+        return False, detail
+
+    stages[name] = {"status": "succeeded", "critical": critical,
+                    "detail": _brief(detail)}
+    return True, detail
+
+
+def _self_reported_failure(detail) -> str | None:
+    """检测阶段函数返回的结构化结果里是否自报失败。
+
+    支持两种约定（`run_price_sync` 用第一种）：
+      {"price_sync": "failed", "errors": ["..."]}
+      {"ok": False, "error": "..."}
+    """
+    if not isinstance(detail, dict):
+        return None
+    errs = detail.get("errors")
+    if isinstance(errs, (list, tuple)) and len(errs) > 0:
+        return "；".join(str(e) for e in errs)
+    if detail.get("ok") is False:
+        return str(detail.get("error") or "阶段自报失败")
+    for k, v in detail.items():
+        if v == "failed":
+            return f"{k} 失败"
+    return None
 
 
 def _brief(detail):
@@ -241,7 +277,11 @@ def _job_intraday_sync(ctx, session: str):
                          warnings=[])
 
     stages = {}
-    _stage(stages, "price_sync", run_price_sync, critical=False,
+    # price_sync 是**核心**阶段：它失败意味着持仓价格没有更新，
+    # 而这正是这个任务存在的唯一目的。标成 non-core 会让整体只报
+    # partial（甚至在被吞异常时报 succeeded）—— 真实事故中六次盘中任务
+    # 就是因此被记成成功的。核心阶段失败必须 failed。
+    _stage(stages, "price_sync", run_price_sync, critical=True,
            dry_run=ctx.get("dry_run"))
     return JobResult(status=_overall(stages), summary={"stages": stages,
                                                        "session": session})

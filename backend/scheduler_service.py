@@ -321,29 +321,71 @@ class SchedulerService:
         self._is_leader = False
 
 
-def _run_healthcheck() -> int:
-    """容器 healthcheck：进程能读台账且心跳新鲜。"""
+def _check_dependencies() -> tuple[bool, list[str]]:
+    """探测调度器**自己**的依赖（MySQL / MongoDB）。
+
+    真实生产事故：量化后端与调度器连同一个 MySQL 却用了两套凭据，
+    调度器那套 Access denied，从 09:30 起每 5 分钟失败一次，持续数小时。
+    容器 healthcheck 全程报 `healthy` —— 因为旧检查只跑 `--healthcheck`，
+    那是**进程心跳**，跟数据库通不通毫无关系。
+
+    依赖状态必须由调度器自己探（不能复用 API 容器的 /health/ready：
+    那是另一个容器的凭据与网络，正是这次事故里"全绿假象"的来源）。
+    """
+    problems: list[str] = []
+
+    try:
+        from backend.mysql_db import is_available
+        if not is_available():
+            problems.append("mysql 不可用")
+    except Exception as e:
+        problems.append(f"mysql 探测异常: {type(e).__name__}: {e}")
+
+    try:
+        from backend import db as mongo_db
+        # 不能只看 mongo_status()：它反映的是**缓存**状态，
+        # 而连接是惰性的 —— 实测生产里 Mongo 完全可用（16 集合/50738 根 K 线），
+        # mongo_status() 却报 available=false、checked_at=null。
+        # 用它做健康判定会产生**假阴性**，所以这里主动发一次真实查询。
+        db = mongo_db.get_db()
+        db.command("ping")
+    except Exception as e:
+        problems.append(f"mongodb 不可用: {type(e).__name__}: {e}")
+
+    return (not problems), problems
+
+
+def _run_healthcheck(check_deps: bool = False) -> int:
+    """容器 healthcheck：进程能读台账且心跳新鲜（可选：探测依赖）。"""
     try:
         from backend import scheduler_store as st
         st.init_db()
-        if not HEARTBEAT_FILE or not os.path.exists(HEARTBEAT_FILE):
-            return 0        # 没配心跳文件时只验证台账可读
-        with open(HEARTBEAT_FILE, encoding="utf-8") as f:
-            ts = datetime.fromisoformat(f.read().strip())
-        age = (datetime.now(SHANGHAI) - ts).total_seconds()
-        if age > LEASE_TTL_SECONDS * 4:
-            print(f"心跳过期 {age:.0f}s", file=sys.stderr)
-            return 1
-        return 0
+        if HEARTBEAT_FILE and os.path.exists(HEARTBEAT_FILE):
+            with open(HEARTBEAT_FILE, encoding="utf-8") as f:
+                ts = datetime.fromisoformat(f.read().strip())
+            age = (datetime.now(SHANGHAI) - ts).total_seconds()
+            if age > LEASE_TTL_SECONDS * 4:
+                print(f"心跳过期 {age:.0f}s", file=sys.stderr)
+                return 1
     except Exception as e:
         print(f"healthcheck 失败: {e}", file=sys.stderr)
         return 1
+
+    if check_deps:
+        ok, problems = _check_dependencies()
+        if not ok:
+            print("依赖不可用: " + "；".join(problems), file=sys.stderr)
+            return 1
+
+    return 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.scheduler_service")
     parser.add_argument("--healthcheck", action="store_true",
                         help="容器健康检查模式")
+    parser.add_argument("--check-deps", action="store_true",
+                        help="健康检查时同时探测 MySQL/MongoDB（容器 healthcheck 用）")
     parser.add_argument("--once", metavar="JOB_ID",
                         help="只跑一个任务然后退出（调试用）")
     parser.add_argument("--dry-run", action="store_true", help="配合 --once 使用")
@@ -355,7 +397,7 @@ def main(argv=None) -> int:
     )
 
     if args.healthcheck:
-        return _run_healthcheck()
+        return _run_healthcheck(check_deps=args.check_deps)
 
     if args.once:
         from backend import jobs, scheduler_store as st

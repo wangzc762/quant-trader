@@ -57,8 +57,20 @@ def is_available() -> bool:
 
 # ── 读取现有持仓 ─────────────────────────────────────────────────
 
-def get_holdings(module: Optional[str] = None) -> list[dict]:
-    """读取 holdings 表（含可选 module 过滤）。"""
+def get_holdings(module: Optional[str] = None,
+                 strict: bool = False) -> list[dict]:
+    """读取 holdings 表（含可选 module 过滤）。
+
+    `strict=True` 时**查询失败必须抛异常**，不得返回空列表。
+
+    为什么需要这个开关（真实生产事故）：
+    老实现吞掉异常返回 `[]`，调用方无法区分「没有持仓」与「数据库连不上」。
+    调度器用 `wzc`/`root` 两套凭据连同一个库，scheduler 那套 Access denied，
+    于是 `get_holdings()` 返回空 → 价格同步直接返回 → 六次盘中任务
+    全部被台账记成 `succeeded`。**「任务成功」不代表价格真的同步了。**
+
+    默认 `strict=False` 保持既有调用方行为；调度/任务路径必须显式传 True。
+    """
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -73,6 +85,8 @@ def get_holdings(module: Optional[str] = None) -> list[dict]:
                 return [_fix_decimal(r) for r in rows]
     except Exception as e:
         logger.error(f"读取 holdings 失败: {e}")
+        if strict:
+            raise
         return []
 
 

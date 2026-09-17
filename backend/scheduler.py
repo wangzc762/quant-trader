@@ -422,24 +422,54 @@ def run_post_market():
 
 
 def run_price_sync():
+    """盘中/收盘价格同步。
+
+    **返回结构化结果**，不能再吞掉异常后 `return None`。
+
+    真实生产事故：正式账本（MySQL）不可用时，`sync_realtime_prices()` 内部
+    先 `get_holdings()` 拿到空列表、随后静默返回；本函数又用裸 `except`
+    把一切异常吞掉并返回 None，调度层的 `_stage` 只看到「函数正常跑完」，
+    于是 `intraday_sync_am` 连续 6 次被记成 `succeeded`。
+    台账上的「成功」与实际「什么都没同步」完全脱节。
+
+    现在把每个子步骤的结果显式返回，由 `_stage`/`_overall` 判定
+    failed / partial。价格同步本身失败属于**核心失败**。
+    """
     from backend.engine.price_sync import sync_realtime_prices
     from backend.ws import broadcast
+
+    result = {"price_sync": "skipped", "stops": "skipped", "alerts": "skipped",
+              "errors": []}
+
     try:
         sync_realtime_prices()
         broadcast({"type": "price_update", "data": {}})
+        result["price_sync"] = "ok"
     except Exception as e:
         logger.error(f"价格同步失败: {e}")
+        result["price_sync"] = "failed"
+        result["errors"].append(f"价格同步失败: {e}")
+
     # 价格已更新，顺带做盘中止损/止盈监控（独立 try，同步失败不阻断）
     try:
         _check_intraday_stops()
+        result["stops"] = "ok"
     except Exception as e:
         logger.error(f"盘中止损监控异常: {e}")
+        result["stops"] = "failed"
+        result["errors"].append(f"盘中止损监控异常: {e}")
+
     # 到价条件提醒
     try:
         from backend.engine.price_alerts import check_alerts
         check_alerts()
+        result["alerts"] = "ok"
     except Exception as e:
         logger.error(f"到价提醒检查异常: {e}")
+        result["alerts"] = "failed"
+        result["errors"].append(f"到价提醒检查异常: {e}")
+
+    return result
 
 
 # {date_str: {stock_code, ...}} 当日已提醒的标的，防止每 5 分钟重复轰炸
@@ -459,7 +489,14 @@ def run_chip_monthly_check():
 
 
 def _check_intraday_stops():
-    """盘中止损/止盈监控：检查实盘持仓，触发即存信号 + 邮件提醒（每日每股一次）。"""
+    """盘中止损/止盈监控：检查实盘持仓，触发即存信号 + 邮件提醒（每日每股一次）。
+
+    账本不可用时**必须抛异常**（由 `run_price_sync` 记为 failed），
+    不能像老实现那样 `return` —— 那会让「连不上数据库」看起来像
+    「没有持仓需要监控」，进而让整个盘中任务报 succeeded。
+    「没有持仓」（空列表）是合法业务状态，静默返回；
+    「查不到」（连接失败）是故障，抛出。
+    """
     from datetime import date
     from backend import storage
     from backend.engine.risk import RiskEngine
@@ -467,10 +504,10 @@ def _check_intraday_stops():
     from backend.ws import broadcast
 
     if not is_available():
-        return
-    holdings = get_holdings()
+        raise RuntimeError("正式账本（MySQL）不可用，无法执行盘中止损监控")
+    holdings = get_holdings(strict=True)
     if not holdings:
-        return
+        return                          # 合法：确实没有持仓
 
     signals = RiskEngine().generate_stop_signals_real(holdings)
     if not signals:

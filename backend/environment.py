@@ -279,8 +279,15 @@ def refresh_target_record(role: str, store_path=None) -> dict:
 def consistency_check() -> dict:
     """比对 API 与 scheduler 记录的目标是否一致。
 
-    两者都记录过（且记录新鲜）且指纹不同 → 不一致
-    （§8.2：不允许一个连这个 Mongo、另一个连那个）。
+    - 两者都记录过（且记录新鲜）且指纹相同 → 一致
+    - 两者都记录过但指纹不同 → 不一致（§8.2）
+    - **只剩一个角色记录** → 生产模式下判**失败**
+
+    第三点是一次真实生产事故的教训：API 只在启动时 `record_target("api")`
+    写一次，而记录时效是 900s；scheduler 每 30s 刷新自己那份。
+    于是部署约 15 分钟后 api 记录必然过期，比对退化成「只有 scheduler」，
+    而老实现返回 `consistent=None`，`consistency_ok()` 又把非 False 都当通过
+    —— 双容器一致性检查**永久静默失效**，readiness 依旧全绿。
     """
     data = read_recorded_targets()
     api = data.get("api")
@@ -293,8 +300,21 @@ def consistency_check() -> dict:
     }
     if not api or not sched:
         missing = [r for r, v in (("api", api), ("scheduler", sched)) if not v]
-        out["detail"] = ("仅有一个角色记录过目标（缺失: " + ",".join(missing) +
-                         "），暂无法比对")
+        out["missing_roles"] = missing
+        # 生产模式下必须两个新鲜记录同时在：缺任何一个都意味着
+        # 「另一个角色连的是什么」这件事当前不可验证，不能算通过。
+        if current_env() == "production":
+            out["consistent"] = False
+            out["detail"] = (
+                "生产模式下无法完成目标比对（缺失新鲜记录: " +
+                ",".join(missing) + "）；该角色可能未启动或记录已过期，"
+                "无法排除数据分裂风险")
+            logger.error("[严重] %s", out["detail"])
+        else:
+            out["detail"] = ("仅有一个角色记录过目标（缺失: " +
+                             ",".join(missing) + "），暂无法比对"
+                             "（非生产环境不判失败）")
+            logger.warning("%s", out["detail"])
         return out
 
     if api.get("fingerprint") == sched.get("fingerprint"):
@@ -308,11 +328,22 @@ def consistency_check() -> dict:
 
 
 def consistency_ok() -> tuple[bool, str]:
-    """健康检查用的一致性判定。未比对过时不判失败（避免单容器部署误报）。"""
+    """健康检查用的一致性判定。
+
+    - `True`  → 通过；
+    - `False` → 失败（不一致，或**生产下缺失记录**）；
+    - `None`  → 信息不足。**生产下判失败**（不能把「无法比对」当没问题，
+      那正是真实生产事故的成因）；非生产下放宽，避免单容器开发误报。
+
+    环境判断集中在 consistency_check()，这里只做一次幂等的兜底，
+    保证任何调用路径都不会把 None 当成通过。
+    """
     result = consistency_check()
-    if result["consistent"] is False:
-        return False, result["detail"]
-    return True, result["detail"] or "目标一致"
+    if result["consistent"] is True:
+        return True, result["detail"] or "目标一致"
+    if result["consistent"] is None and current_env() != "production":
+        return True, result["detail"] or "目标一致性不适用（非生产）"
+    return False, result["detail"] or "目标一致性无法确认"
 
 
 # ── 数据一致性快照（§8.3）──────────────────────────────────────────────────

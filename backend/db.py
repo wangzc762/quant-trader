@@ -128,7 +128,7 @@ def get_mongo_client():
 
 def get_db():
     """返回 quant_trader 数据库实例，失败返回 None。"""
-    global _db
+    global _db, _last_ok, _last_error, _last_checked_at
     if _db is not None:
         return _db
     client = get_mongo_client()
@@ -136,6 +136,11 @@ def get_db():
         return None
     db_name = os.getenv("MONGODB_DATABASE", "quant_trader")
     _db = client[db_name]
+    # 惰性连接成功也要更新状态位。
+    # 旧实现只设 _db、不设 _last_ok，导致 mongo_status() 永远报
+    # available=false —— 实测生产 Mongo 完全可用（16 集合 / 50738 根 K 线），
+    # 状态却显示不可用。用状态位做健康判定会产生**假阴性**。
+    _last_ok, _last_error, _last_checked_at = True, None, time.time()
     return _db
 
 
@@ -147,10 +152,25 @@ def mongo_status() -> dict:
     """最近一次 Mongo 连接状态，供 /health/ready 和任务结果使用。
 
     只返回主机与端口，不含用户名、密码、连接串。
+
+    `available` 以「能否真正 ping 通」为准，而不是只看缓存状态位 ——
+    否则惰性连接成功、状态位未更新时会误报不可用。
     """
+    global _last_ok, _last_error
     host, port = mongo_target()
+    db = get_db()
+    reachable = False
+    if db is not None:
+        try:
+            db.command("ping")
+            reachable = True
+        except Exception as e:
+            reachable = False
+            _last_error = f"ping 失败: {e}"
+    _last_ok = reachable
     return {
-        "available": bool(_last_ok) and _db is not None,
+        "available": reachable,
+        "reachable": reachable,
         "host": host,
         "port": port,
         "last_error": _last_error,

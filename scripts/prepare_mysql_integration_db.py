@@ -139,14 +139,81 @@ def _find_dir(rel: str):
     return None
 
 
-def connect(cfg: dict, database: str | None = None):
+_NO_DATABASE = object()          # 哨兵：明确表示「连接时不指定库」
+
+
+def connect(cfg: dict, database=_NO_DATABASE):
+    """连接 MySQL。
+
+    `database=None` 表示**不指定数据库**（用于 CREATE/DROP DATABASE）。
+    旧签名是 `database: str | None = None` 且内部写成
+    `database if database is not None else cfg["database"]`，
+    于是**根本无法表达"不指定库"** —— 传 None 反而会去连 cfg 里的库，
+    库不存在时直接 `1049 Unknown database`，
+    导致 `main()` 里那句 `connect(cfg, database=None)` 永远走不通、
+    `--recreate` 永远建不出库。这里改用哨兵对象把两种语义分开。
+    """
     import pymysql
+    if database is _NO_DATABASE:
+        database = cfg["database"]
     return pymysql.connect(
         host=cfg["host"], port=cfg["port"], user=cfg["user"],
         password=cfg["password"],
-        database=database if database is not None else cfg["database"],
+        database=database,
         charset="utf8mb4", autocommit=True, connect_timeout=5,
     )
+
+
+def _is_sqlite_migration(path: Path) -> bool:
+    """判断迁移文件是不是 SQLite 方言（不能送进 MySQL）。
+
+    旧实现维护的是**单文件黑名单**
+    （`if mig.name.startswith("20260916_01_scheduler_ledger")`），
+    新增 `20260916_02_research_ledger.sql` 后立刻失效：
+    那个文件同样是 SQLite 台账，却被送进 MySQL，报 1064 语法错误，
+    整个集成测试**无法开始**。
+
+    现在改成按内容判定（文件名只作兜底），新增 SQLite 迁移不会再漏。
+    判定依据都是 SQLite 独有、MySQL 必然报错的写法。
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return True                       # 读不到就跳过，宁可不跑也不能误入库
+
+    # SQLite 专有语句：PRAGMA（MySQL 完全不认，必然 1064）
+    if "pragma " in text:
+        return True
+    # SQLite 专有：AUTOINCREMENT（MySQL 用 AUTO_INCREMENT）
+    if "autoincrement" in text:
+        return True
+    # SQLite 类型亲和：INTEGER PRIMARY KEY / TEXT PRIMARY KEY
+    if "integer primary key" in text or "text primary key" in text:
+        return True
+    # STRICT 表（SQLite 3.37+ 专有）
+    if ") strict" in text or "strict;" in text:
+        return True
+    # 兜底：只按注释里的方言声明判断，且要求**没有** MySQL 建表特征
+    mysql_markers = ("auto_increment", "engine=innodb", "engine = innodb",
+                     "datetime default current_timestamp")
+    if "sqlite" in text and not any(m in text for m in mysql_markers):
+        return True
+    return False
+
+
+def select_mysql_migrations(mig_dir: Path) -> tuple[list, list]:
+    """挑出应当送进 MySQL 的迁移，返回 (mysql_migrations, skipped)。
+
+    约定：`backend/migrations/*.sql` 里可能混有 SQLite 台账 DDL 留档
+    （见各文件头部注释）。判断依据是**内容方言**，不是文件名前缀。
+    """
+    mysql_ones, skipped = [], []
+    for mig in sorted(mig_dir.glob("*.sql")):
+        if _is_sqlite_migration(mig):
+            skipped.append(mig)
+        else:
+            mysql_ones.append(mig)
+    return mysql_ones, skipped
 
 
 def verify_target(conn, cfg: dict) -> None:
@@ -267,11 +334,14 @@ def main(argv=None) -> int:
             if mig_dir is None:
                 print("  警告：找不到 backend/migrations，跳过迁移")
             else:
-                for mig in sorted(mig_dir.glob("*.sql")):
-                    # SCHEDULER 台账是 SQLite，不是 MySQL，跳过
-                    if mig.name.startswith("20260916_01_scheduler_ledger"):
-                        print(f"  跳过 {mig.name}（SQLite 台账，非 MySQL）")
-                        continue
+                mysql_migs, skipped_migs = select_mysql_migrations(mig_dir)
+                for mig in skipped_migs:
+                    # 这些是 SQLite 台账 DDL（调度台账/研究台账），
+                    # 送进 MySQL 必然 1064。按**内容方言**识别，不靠文件名。
+                    print(f"  跳过 {mig.name}（SQLite 方言，非 MySQL）")
+                if not mysql_migs:
+                    print("  警告：没有任何 MySQL 迁移被选中，请检查方言判定")
+                for mig in mysql_migs:
                     apply_sql_file(conn, mig, cfg["database"])
 
         # 结构校验：测试模块依赖这些表

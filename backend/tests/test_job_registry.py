@@ -379,10 +379,112 @@ class IntradaySessionGateTest(unittest.TestCase):
 
     def test_runs_inside_session(self):
         with mock.patch("backend.jobs.in_trading_session", return_value=True), \
-             mock.patch("backend.scheduler.run_price_sync") as sync:
+             mock.patch("backend.scheduler.run_price_sync",
+                        return_value={"price_sync": "ok", "stops": "ok",
+                                      "alerts": "ok", "errors": []}):
             result = job_defs._job_intraday_sync_am({"dry_run": False})
-        self.assertTrue(sync.called)
         self.assertEqual(result.status, "succeeded")
+
+
+class IntradayFailurePropagationTest(unittest.TestCase):
+    """真实生产事故回归：数据库故障不得被记成盘中任务成功。
+
+    事故经过：scheduler 的 MySQL 凭据错误 → `get_holdings()` 吞掉异常返回 `[]`
+    → `run_price_sync()` 裸 except 吞掉异常返回 None → `_stage` 只看有没有抛异常
+    → 六次 `intraday_sync_am` 全部记成 `succeeded`。
+    台账上的「成功」与「价格根本没同步」完全脱节。
+
+    这组测试锁死整条链路的失败语义。
+    """
+
+    def test_price_sync_exception_fails_job(self):
+        """阶段抛异常 → failed（且是核心阶段，不能降级成 partial）。"""
+        with mock.patch("backend.jobs.in_trading_session", return_value=True), \
+             mock.patch("backend.scheduler.run_price_sync",
+                        side_effect=RuntimeError("MySQL Access denied")):
+            result = job_defs._job_intraday_sync_am({"dry_run": False})
+        self.assertEqual(result.status, "failed",
+                         "价格同步抛异常必须 failed，不能是 succeeded/partial")
+        self.assertEqual(result.summary["stages"]["price_sync"]["status"],
+                         "failed")
+
+    def test_price_sync_self_reported_failure_fails_job(self):
+        """阶段**没抛异常**但在返回值里自报失败 → 同样必须 failed。
+
+        这是事故的真正入口：run_price_sync 吞掉异常后正常返回。
+        """
+        with mock.patch("backend.jobs.in_trading_session", return_value=True), \
+             mock.patch("backend.scheduler.run_price_sync",
+                        return_value={"price_sync": "failed",
+                                      "stops": "skipped", "alerts": "skipped",
+                                      "errors": ["价格同步失败: Access denied"]}):
+            result = job_defs._job_intraday_sync_am({"dry_run": False})
+        self.assertEqual(result.status, "failed",
+                         "返回值自报失败必须被判为 failed，不能只看有没有抛异常")
+        self.assertEqual(result.summary["stages"]["price_sync"]["status"],
+                         "failed")
+
+    def test_price_sync_is_critical_stage(self):
+        """price_sync 必须是核心阶段：失败即 failed，不得降级为 partial。"""
+        with mock.patch("backend.jobs.in_trading_session", return_value=True), \
+             mock.patch("backend.scheduler.run_price_sync",
+                        return_value={"price_sync": "failed", "errors": ["x"]}):
+            result = job_defs._job_intraday_sync_am({"dry_run": False})
+        self.assertTrue(result.summary["stages"]["price_sync"]["critical"],
+                        "价格同步失败意味着持仓价格没更新，这是任务存在的唯一目的，"
+                        "必须标为核心阶段")
+
+    def test_self_reported_failure_detector(self):
+        """_self_reported_failure 的三种约定。"""
+        f = job_defs._self_reported_failure
+        self.assertIsNotNone(f({"errors": ["boom"]}))
+        self.assertIsNotNone(f({"ok": False, "error": "boom"}))
+        self.assertIsNotNone(f({"price_sync": "failed"}))
+        self.assertIsNone(f({"price_sync": "ok", "errors": []}))
+        self.assertIsNone(f(None))
+        self.assertIsNone(f("text"))
+        self.assertIsNone(f({"ok": True}))
+
+    def test_holdings_strict_raises_instead_of_empty(self):
+        """get_holdings(strict=True) 连接失败必须抛，不能返回空列表。"""
+        from backend import mysql_db
+        with mock.patch.object(mysql_db, "get_conn",
+                               side_effect=RuntimeError("Access denied")):
+            with self.assertRaises(RuntimeError):
+                mysql_db.get_holdings(strict=True)
+            # 默认行为保持兼容：不抛，返回空
+            self.assertEqual(mysql_db.get_holdings(), [])
+
+    def test_check_intraday_stops_raises_when_ledger_down(self):
+        """账本不可用时止损监控必须抛，而不是静默 return。"""
+        from backend import scheduler as sch
+        with mock.patch("backend.mysql_db.is_available", return_value=False):
+            with self.assertRaises(RuntimeError):
+                sch._check_intraday_stops()
+
+    def test_run_price_sync_returns_structured_result(self):
+        """run_price_sync 必须返回结构化结果，不能返回 None。"""
+        from backend import scheduler as sch
+        import backend.engine.price_sync as ps
+        with mock.patch.object(ps, "sync_realtime_prices"), \
+             mock.patch.object(sch, "_check_intraday_stops"), \
+             mock.patch("backend.ws.broadcast"):
+            out = sch.run_price_sync()
+        self.assertIsInstance(out, dict, "必须返回结构化结果供调度层判定")
+        self.assertEqual(out["price_sync"], "ok")
+        self.assertEqual(out.get("errors"), [])
+
+    def test_run_price_sync_reports_failure_without_raising(self):
+        """内部失败要体现在返回值里（而不是抛出去被外层再吞一次）。"""
+        from backend import scheduler as sch
+        import backend.engine.price_sync as ps
+        with mock.patch.object(ps, "sync_realtime_prices",
+                               side_effect=RuntimeError("Access denied")), \
+             mock.patch.object(sch, "_check_intraday_stops"), \
+             mock.patch("backend.ws.broadcast"):
+            out = sch.run_price_sync()
+        self.assertEqual(out["price_sync"], "failed")
+        self.assertTrue(out["errors"], "失败必须出现在 errors 里")
 
 
 class ClockTest(unittest.TestCase):

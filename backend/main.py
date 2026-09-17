@@ -1,6 +1,7 @@
 """FastAPI 应用入口。"""
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
@@ -94,7 +95,6 @@ async def lifespan(app: FastAPI):
     start_keepalive()
     # 交易日历：静态数据，后台装载一次。没有它就只能按周一到周五判断，
     # 节假日会照常跑盘前分析、白烧 LLM token
-    import threading
     threading.Thread(target=_warm_trade_calendar, name="trade-calendar",
                      daemon=True).start()
     logger.info("启动调度器...")
@@ -104,7 +104,28 @@ async def lifespan(app: FastAPI):
         scheduler.start()
     else:
         logger.info("SCHEDULER_ENABLED=false，本进程不启动调度器（由 quant-scheduler 负责）")
-    yield
+    # API 目标记录必须**周期刷新**，不能只在启动时写一次。
+    # 记录时效默认 900s，而 scheduler 每 30s 刷自己那份；
+    # 若 API 只写一次，约 15 分钟后 api 记录必然过期，
+    # target_consistency 就退化成「只有 scheduler」，一致性检查形同虚设
+    # （真实生产事故：部署 15 分钟后 readiness 的双容器比对静默失效）。
+    _target_refresh_stop = threading.Event()
+
+    def _target_refresh_loop():
+        from backend import environment
+        interval = max(30, int(os.getenv("TARGET_RECORD_REFRESH_SECONDS", "300")))
+        while not _target_refresh_stop.wait(interval):
+            try:
+                environment.refresh_target_record("api")
+            except Exception:
+                logger.debug("刷新 API 目标指纹失败（不影响运行）")
+
+    threading.Thread(target=_target_refresh_loop, name="target-refresh",
+                     daemon=True).start()
+    try:
+        yield
+    finally:
+        _target_refresh_stop.set()
     if scheduler.enabled():
         logger.info("关闭调度器...")
         scheduler.stop()

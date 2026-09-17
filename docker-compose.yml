@@ -198,8 +198,13 @@ services:
           cpus: "${QUANT_SCHEDULER_CPUS:-8}"
           memory: ${QUANT_SCHEDULER_MEMORY:-12g}
     healthcheck:
-      # 自杀检测：进程活着且最近心跳正常
-      test: ["CMD", "python", "-m", "backend.scheduler_service", "--healthcheck"]
+      # 必须探**自己的依赖**，不能只探进程心跳。
+      # 真实生产事故：调度器 MySQL 凭据错误，从 09:30 起每 5 分钟 Access denied
+      # 持续数小时，而 healthcheck 一直报 healthy（旧检查只跑 --healthcheck，
+      # 那是进程心跳，与数据库完全无关）。
+      # `--healthcheck` 保留（进程自杀检测），但增加了依赖探测。
+      test: ["CMD", "python", "-m", "backend.scheduler_service", "--healthcheck",
+             "--check-deps"]
       interval: 60s
       timeout: 15s
       retries: 3
