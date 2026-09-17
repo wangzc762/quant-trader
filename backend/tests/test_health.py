@@ -54,6 +54,11 @@ class ReadyProbeTest(unittest.TestCase):
             check_mysql=self._probe(critical_ok),
             check_mongodb=self._probe(non_critical_ok),
             check_akshare=self._probe(non_critical_ok),
+            # 第二阶段新增的关键探针：本机环境（无生产配置）会失败，
+            # 这里一并打桩，聚焦验证 readiness 的分级语义本身。
+            check_admin_auth=self._probe(True),
+            check_environment=self._probe(critical_ok),
+            check_target_consistency=self._probe(True),
         )
         patcher.start()
         try:

@@ -17,14 +17,15 @@
 """
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from backend import jobs, scheduler_store as st
+from backend import admin_auth, jobs, scheduler_store as st
 
 logger = logging.getLogger(__name__)
 SHANGHAI = timezone(timedelta(hours=8))
@@ -33,23 +34,25 @@ router = APIRouter(prefix="/scheduler", tags=["scheduler"])
 
 
 def management_api_enabled() -> bool:
-    """POST 管理接口是否开放。
+    """POST 管理接口是否开放。默认关闭（规格书 §7.1）。"""
+    return admin_auth.admin_api_enabled()
 
-    默认 **关闭** —— 项目当前没有可靠的管理认证，开放写接口等于把
-    「手动触发任务」暴露给局域网。需要时显式设置
-    `SCHEDULER_ADMIN_API=true` 并自行确保前置认证（反向代理 + 鉴权）。
+
+def _require_admin(request: Request, job_id: Optional[str] = None,
+                   action: str = "write") -> admin_auth.AuthDecision:
+    """统一的管理写接口判定（§7.1 / §7.2 / §7.4）。
+
+    403=接口关闭；503=开启但认证未配置（绝不放行）；429=限速；401=Token 错。
     """
-    return os.getenv("SCHEDULER_ADMIN_API", "false").strip().lower() in \
-        ("1", "true", "yes", "on")
+    decision = admin_auth.check_auth(request, job_id=job_id, action=action)
+    if decision.allowed:
+        return decision
 
-
-def _require_admin_api():
-    if not management_api_enabled():
-        raise HTTPException(
-            status_code=403,
-            detail=("写操作接口未启用（项目当前无可靠管理认证）。"
-                    "请在服务器本机使用 CLI：python -m backend.jobs run <job_id> --dry-run"),
-        )
+    headers = {}
+    if decision.retry_after:
+        headers["Retry-After"] = str(decision.retry_after)
+    raise HTTPException(status_code=decision.http_status,
+                        detail=decision.detail, headers=headers or None)
 
 
 def _ensure_registry():
@@ -95,6 +98,15 @@ def scheduler_status():
     except Exception:
         active_alert_count = 0
 
+    # 环境与存储目标（§8.2）：只给脱敏摘要，不含用户名/连接串
+    try:
+        from backend import environment as envmod
+        target = envmod.target_summary()
+        consistency = envmod.consistency_check()
+        env_problems = envmod.environment_violations()
+    except Exception:
+        target, consistency, env_problems = {}, {}, []
+
     return {
         "server_time": now.isoformat(),
         "timezone": "Asia/Shanghai",
@@ -113,7 +125,24 @@ def scheduler_status():
         "dependencies": dep_view,
         "dependency_status": dep_status,
         "admin_api_enabled": management_api_enabled(),
+        "admin_auth": {
+            "enabled": management_api_enabled(),
+            "configured": admin_auth.auth_configured(),
+            # 只给指纹，绝不回显 Token 或哈希全文
+            "fingerprint": (admin_auth.token_fingerprint(
+                admin_auth.configured_token_hash() or "")
+                if management_api_enabled() else None),
+            "requires_https": True,
+            "manual_jobs": list(admin_auth.MANUAL_SAFE_JOBS),
+        },
         "active_alert_count": active_alert_count,
+        # §8.2：环境与目标只暴露安全摘要（host/port/database），不含凭据
+        "environment": {
+            "app_env": target.get("app_env"),
+            "targets": {"mongo": target.get("mongo"), "mysql": target.get("mysql")},
+            "violations": env_problems,
+        },
+        "target_consistency": consistency,
         "execution_policy": "实盘任务只分析，不自动成交",
         "ledger_schema_version": st.schema_version(),
     }
@@ -275,45 +304,61 @@ def _run_view(run: dict, include_summary: bool) -> dict:
     return view
 
 
-# ── 写操作（默认关闭）──────────────────────────────────────────────────────
+# ── 写操作（默认关闭 + Bearer 认证）────────────────────────────────────────
 
 class RunRequest(BaseModel):
     dry_run: bool = True                 # 默认 dry_run —— 必须显式关闭
     mode: Optional[str] = None
     date: Optional[str] = None
     fast: Optional[bool] = None
+    reason: Optional[str] = None         # 审计用短理由（§7.5）
 
 
 @router.post("/jobs/{job_id}/run")
-def trigger_job(job_id: str, body: RunRequest):
-    """手动触发任务。
+def trigger_job(job_id: str, body: RunRequest, request: Request):
+    """手动触发任务（仅白名单任务，默认 dry_run）。
 
-    默认关闭（无可靠认证）；开放时也强制 dry_run=True 为默认值，
-    且实盘任务只生成建议、绝不成交。
+    权限边界（§7.4）：只允许白名单任务的 dry_run；禁止传函数名/命令/路径/SQL；
+    禁止通过请求体覆盖数据库连接、API Key 或台账路径；`mode=real` 不意味着成交。
     """
-    _require_admin_api()
     _ensure_registry()
 
     job = jobs.get_job(job_id)
     if job is None:
+        # 未知任务也要走认证，避免用 404/403 差异探测任务是否存在
+        _require_admin(request, job_id=job_id, action="run")
         raise HTTPException(status_code=404, detail=f"未注册的任务: {job_id}")
+
+    decision = _require_admin(request, job_id=job_id, action="run")
 
     if body.dry_run and not job.supports_dry_run:
         raise HTTPException(status_code=400,
                             detail=f"任务 {job_id} 不支持 dry_run")
 
+    # 只接受明确允许的上下文字段，杜绝请求体注入调度/连接配置（§7.4）
     ctx = {}
     if body.date:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", body.date):
+            raise HTTPException(status_code=400, detail="date 格式必须为 YYYY-MM-DD")
         ctx["date"] = body.date
     if body.fast is not None:
-        ctx["fast"] = body.fast
+        ctx["fast"] = bool(body.fast)
+    # mode 仅作为展示/审计标注；**不会**被解释为允许真实成交
     if body.mode:
+        if body.mode not in ("sim", "real", "system"):
+            raise HTTPException(status_code=400, detail="mode 非法")
         ctx["requested_mode"] = body.mode
 
-    # 手动触发使用独立 occurrence，避免与计划实例互相顶掉，同时保留审计
     occ = f"{job_id}:manual:{datetime.now(SHANGHAI).isoformat()}"
     result = jobs.run_job(job_id, ctx, trigger_type="manual",
                           dry_run=body.dry_run, occurrence_key=occ)
+
+    admin_auth.record_audit(
+        action="run", job_id=job_id,
+        result=result.get("status") or "unknown",
+        decision=decision, reason=body.reason or "",
+        run_id=result.get("run_id"),
+    )
 
     return {
         "job_id": job_id,
@@ -329,18 +374,28 @@ def trigger_job(job_id: str, body: RunRequest):
 
 
 @router.post("/jobs/{job_id}/enable")
-def enable_job(job_id: str):
-    _require_admin_api()
-    return _set_enabled(job_id, True)
+def enable_job(job_id: str, request: Request,
+               body: Optional["ToggleRequest"] = None):
+    _ensure_registry()
+    decision = _require_admin(request, job_id=job_id, action="enable")
+    return _set_enabled(job_id, True, decision, body)
 
 
 @router.post("/jobs/{job_id}/disable")
-def disable_job(job_id: str):
-    _require_admin_api()
-    return _set_enabled(job_id, False)
+def disable_job(job_id: str, request: Request,
+                body: Optional["ToggleRequest"] = None):
+    _ensure_registry()
+    decision = _require_admin(request, job_id=job_id, action="disable")
+    return _set_enabled(job_id, False, decision, body)
 
 
-def _set_enabled(job_id: str, enabled: bool):
+class ToggleRequest(BaseModel):
+    reason: Optional[str] = None         # 审计用短理由（§7.5）
+
+
+def _set_enabled(job_id: str, enabled: bool,
+                 decision: Optional[admin_auth.AuthDecision] = None,
+                 body: Optional["ToggleRequest"] = None):
     _ensure_registry()
     if jobs.get_job(job_id) is None:
         raise HTTPException(status_code=404, detail=f"未注册的任务: {job_id}")
@@ -359,10 +414,21 @@ def _set_enabled(job_id: str, enabled: bool):
     except Exception as e:
         # 配置持久化依赖 MongoDB；失败要明确报错而不是假装成功
         logger.error("持久化任务启用状态失败: %s", e)
+        if decision is not None:
+            admin_auth.record_audit(
+                action="enable" if enabled else "disable", job_id=job_id,
+                result="failed", decision=decision,
+                reason=(body.reason if body else "") or "")
         raise HTTPException(
             status_code=503,
             detail="配置持久化失败（MongoDB 不可用），启用状态未生效",
         )
+
+    if decision is not None:
+        admin_auth.record_audit(
+            action="enable" if enabled else "disable", job_id=job_id,
+            result="ok", decision=decision,
+            reason=(body.reason if body else "") or "")
 
     logger.info("任务 %s 已%s", job_id, "启用" if enabled else "禁用")
     return {"job_id": job_id, "enabled": enabled}

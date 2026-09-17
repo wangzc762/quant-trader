@@ -18,7 +18,8 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # 关键依赖：挂了就不该接流量 / 不该跑交易类任务
-CRITICAL = ("config", "sqlite", "mysql")
+CRITICAL = ("config", "sqlite", "mysql", "admin_auth", "environment",
+            "target_consistency")
 # MongoDB 是否是 readiness 硬依赖由部署配置决定；生产 Compose 明确设为 true。
 NON_CRITICAL = ("mongodb", "akshare")
 
@@ -29,23 +30,10 @@ def _is_critical(name: str) -> bool:
             ("1", "true", "yes", "on")
     return name in CRITICAL
 
-# 脱敏：URL 里的凭据、Authorization 头、password=xxx 之类的键值、长 token。
-# 顺序有意义：先处理 URL 和 Authorization（它们是「值本身敏感」），再处理
-# key=value（否则 `Bearer sk-xxx` 会被 kv 规则误伤成 `Bearer sk-xxx=***`）。
-_SCRUB_PATTERNS = (
-    re.compile(r"(?i)\b(mongodb(?:\+srv)?|mysql|redis|postgres(?:ql)?)://[^\s\"']+"),
-    re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+"),
-    re.compile(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)\b\s*[=:]\s*\S+"),
-)
-
-
 def _scrub(text: str) -> str:
-    """抹掉错误信息里可能夹带的凭据。"""
-    out = str(text or "")
-    out = _SCRUB_PATTERNS[0].sub("***", out)              # 连接串整体替换
-    out = _SCRUB_PATTERNS[1].sub(lambda m: m.group(1) + " ***", out)
-    out = _SCRUB_PATTERNS[2].sub(lambda m: m.group(1) + "=***", out)
-    return out[:300]
+    """抹掉错误信息里可能夹带的凭据。统一走 backend.redaction。"""
+    from backend.redaction import scrub_for_log
+    return scrub_for_log(text, max_length=300)
 
 
 def _timed(fn):
@@ -125,12 +113,54 @@ def check_akshare():
         return False, _scrub(f"AkShare 检查失败: {type(e).__name__}: {e}")
 
 
+def check_admin_auth():
+    """管理写接口认证配置（规格书 §7.1）。
+
+    `SCHEDULER_ADMIN_API=true` 但 Token 哈希未配置或格式非法时必须失败 ——
+    绝不允许以「认证未配置」为由退化成无认证访问。
+    """
+    try:
+        from backend import admin_auth
+        st = admin_auth.auth_health()
+    except Exception as e:
+        return False, _scrub(f"认证配置检查失败: {type(e).__name__}: {e}")
+    return bool(st.get("ok")), str(st.get("detail") or "")
+
+
+def check_environment():
+    """运行环境与目标守卫（规格书 §8.2）。
+
+    生产环境误连测试实例、或测试环境连到真实库 → 必须失败。
+    这是「系统照常运行但数据全写错地方」这类事故的唯一防线。
+    """
+    try:
+        from backend import environment
+        return environment.environment_ok()
+    except Exception as e:
+        return False, _scrub(f"环境检查失败: {type(e).__name__}: {e}")
+
+
+def check_target_consistency():
+    """API 与 scheduler 的目标一致性（§8.2 第 3、4 条）。
+
+    两者都记录过且目标不同 → 失败；只有一个记录过 → 通过（单容器部署场景）。
+    """
+    try:
+        from backend import environment
+        return environment.consistency_ok()
+    except Exception as e:
+        return False, _scrub(f"目标一致性检查失败: {type(e).__name__}: {e}")
+
+
 _PROBES = {
     "config": "check_config",
     "sqlite": "check_sqlite",
     "mysql": "check_mysql",
     "mongodb": "check_mongodb",
     "akshare": "check_akshare",
+    "admin_auth": "check_admin_auth",
+    "environment": "check_environment",
+    "target_consistency": "check_target_consistency",
 }
 
 

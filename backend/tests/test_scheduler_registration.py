@@ -88,6 +88,47 @@ class RegistrationParamsTest(unittest.TestCase):
     def test_scheduler_timezone_shanghai(self):
         self.assertEqual(str(self.svc.scheduler.timezone), "Asia/Shanghai")
 
+    def test_every_registered_job_is_scheduled(self):
+        """回归：job_defs 里注册的任务必须都能被 scheduler 排期。
+
+        曾出现 nightly_backtest / weekly_report 注册了但 DEFAULT_SCHEDULE
+        没有对应条目 → _schedule_for 返回 {} → 静默不排期，
+        任务永远不会按计划运行。
+        """
+        from backend import jobs
+        scheduled = {j.id for j in self.svc.scheduler.get_jobs()}
+        for job in jobs.all_jobs():
+            self.assertIn(job.job_id, scheduled,
+                          f"{job.job_id} 已注册但未被排期")
+
+    def test_research_jobs_scheduled_at_expected_times(self):
+        """夜间回测 02:10、周报周六 09:00（规格书 §9.3 / §9.6）。"""
+        by_id = {j.id: j for j in self.svc.scheduler.get_jobs()}
+        self.assertIn("nightly_backtest", by_id)
+        self.assertIn("weekly_report", by_id)
+        nb = str(by_id["nightly_backtest"].trigger).replace('"', "'")
+        wr = str(by_id["weekly_report"].trigger).replace('"', "'")
+        self.assertIn("hour='2'", nb)
+        self.assertIn("minute='10'", nb)
+        self.assertIn("day_of_week='sat'", wr)
+        self.assertIn("hour='9'", wr)
+
+    def test_nightly_backtest_does_not_collide_with_backup(self):
+        """回测不得与备份并发（§9.3 / §10.3）。"""
+        nb = _schedule_for("nightly_backtest")
+        bk = _schedule_for("backup_verify")
+        nb_min = nb["hour"] * 60 + nb["minute"]
+        bk_min = bk["hour"] * 60 + bk["minute"]
+        self.assertGreaterEqual(abs(nb_min - bk_min), 10,
+                                "夜间回测与备份至少错开 10 分钟")
+
+    def test_nightly_backtest_outside_post_market_window(self):
+        """回测不得落在盘后补数窗口内（§9.3）。"""
+        nb = _schedule_for("nightly_backtest")
+        nb_min = nb["hour"] * 60 + nb["minute"]
+        self.assertFalse(15 * 60 + 25 <= nb_min <= 18 * 60,
+                         "夜间回测不应落在盘后数据窗口")
+
     def test_intraday_jobs_use_minute_occurrences(self):
         from backend import jobs as registry
         self.assertEqual(registry.get_job("intraday_sync_am").occurrence_granularity,

@@ -45,6 +45,13 @@ DEFAULT_SCHEDULE = {
     "portfolio_review":      {"hour": 16, "minute": 30, "days": "mon-fri"},
     "daily_report":          {"hour": 17, "minute": 0,  "days": "*"},
     "backup_verify":         {"hour": 2,  "minute": 0,  "days": "*"},
+    # ── 第二阶段研究任务（规格书 §9.3 / §9.6）──────────────────────────
+    # 夜间回测放在 02:10：备份（02:00）之后，且不在盘后补数窗口内（§9.3）。
+    "nightly_backtest":      {"hour": 2,  "minute": 10, "days": "*"},
+    # 周报每周六 09:00，汇总上一自然周（§9.6）。
+    "weekly_report":         {"hour": 9,  "minute": 0,  "days": "sat"},
+    # 保留清理（§10.1）：放在 03:30，避开备份(02:00)与回测(02:10)。
+    "retention_maintenance": {"hour": 3,  "minute": 30, "days": "*"},
 }
 
 
@@ -158,6 +165,13 @@ class SchedulerService:
                         except Exception:
                             logger.exception("领导权丢失告警发送失败")
                 self._touch_heartbeat()
+                # 周期性重录目标指纹（§8.2）：启动时记一次不够 ——
+                # 配置修正后重启，旧记录会留在共享文件里导致一致性误报。
+                try:
+                    from backend import environment
+                    environment.refresh_target_record("scheduler")
+                except Exception:
+                    logger.debug("重录目标指纹失败（不影响运行）")
             except Exception:
                 logger.exception("续约异常")
 
@@ -247,6 +261,23 @@ class SchedulerService:
 
         st.init_db()
         st.reclaim_running()
+
+        # 环境与存储目标守卫（§8.2）：记录本进程目标，供与 API 比对一致性。
+        # 生产误连测试实例时明确报错，不静默继续跑任务。
+        try:
+            from backend import environment
+            problems = environment.environment_violations()
+            environment.record_target("scheduler")
+            if problems:
+                logger.error("调度器环境配置违规（readiness 将失败）: %s",
+                             "；".join(problems))
+            else:
+                t = environment.mongo_summary()
+                logger.info("调度器环境=%s，MongoDB 目标=%s:%s/%s",
+                            environment.current_env(), t["host"], t["port"],
+                            t["database"])
+        except Exception as e:
+            logger.warning("调度器环境守卫初始化失败: %s", e)
 
         # 所有实例都注册并启动 APScheduler；真正执行前由 _runner 再检查领导权。
         # 这样旁观实例以后抢到租约时无需重启即可接管。

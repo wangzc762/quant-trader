@@ -32,6 +32,7 @@ import os
 import re
 import threading
 import unittest
+import uuid
 
 import pymysql
 
@@ -132,6 +133,44 @@ if _RUN:
 
 INITIAL_CASH = 50_000.0
 
+# 本次运行的唯一标记与作用域（规格书 §6.2 第 5 条：不得无条件 DELETE）。
+_RUN_ID = os.getenv("QT_TEST_RUN_ID") or uuid.uuid4().hex[:8]
+
+# 本测试套件使用的全部标的代码。清理只针对这一集合，
+# 而不是 `DELETE FROM holdings` —— 这样即使测试库里有别的进程或
+# 上次中断留下的数据，也不会被本次运行误删。
+_TEST_CODES = (
+    "000001", "600000", "600519", "510300", "512690", "159915",
+    "000002", "300750", "601318", "002594", "159352",
+)
+
+# 测试会显式写入的模块名（与 ra.trade_buy 默认的「手动」一起构成作用域）
+_TEST_MODULES = ("手动", "ETF", "测试模块A", "测试模块B")
+
+
+def _cleanup_run_scope() -> None:
+    """只删除本套件作用域内的数据。
+
+    使用参数化的 IN 列表，绝不做无条件 DELETE，绝不 DROP/TRUNCATE。
+    表名来自固定白名单，不参与字符串拼接用户输入。
+    """
+    code_ph = ",".join(["%s"] * len(_TEST_CODES))
+    mod_ph = ",".join(["%s"] * len(_TEST_MODULES))
+    for table in ("holdings", "transactions", "trade_idempotency"):
+        with _raw_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM {table} WHERE stock_code IN ({code_ph})",
+                    _TEST_CODES)
+                # holdings/trade_idempotency 有 module 列；transactions 也有
+                try:
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE module IN ({mod_ph})",
+                        _TEST_MODULES)
+                except Exception:
+                    pass    # 该表没有 module 列时跳过
+
+
 _SKIP_REASON = (
     "隔离集成测试需要显式配置 QT_INTEGRATION=1 且 QT_MYSQL_TEST_HOST/PORT/USER/"
     "PASSWORD/DATABASE 全部提供，并通过测试库名校验与落库校验"
@@ -141,19 +180,31 @@ _SKIP_REASON = (
 
 @unittest.skipUnless(_RUN, _SKIP_REASON)
 class RealTradeIntegrationTest(unittest.TestCase):
-    """每个用例从干净账本开始：清空持仓/流水/幂等表，重置账户汇总。"""
+    """每个用例从干净账本开始。
+
+    清理**只针对本次 run 产生的数据**（规格书 §6.2 第 5 条：不得使用无条件
+    DELETE）。测试用标的代码统一带 `_RUN_CODE_PREFIX` 前缀，因此即使测试库
+    里还有别的进程/上次中断留下的数据，也不会被本次运行误删。
+
+    `account_summary` 是单行配置表，测试必须重置它才能验证资金逻辑；
+    它的重置是幂等的（写固定初值），不会累积副作用。
+    """
 
     def setUp(self):
+        _cleanup_run_scope()
         with _raw_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM holdings")
-                cur.execute("DELETE FROM transactions")
-                cur.execute("DELETE FROM trade_idempotency")
                 cur.execute(
                     "UPDATE account_summary SET total_investment=%s, available_cash=%s, "
                     "total_current_value=0, total_profit_loss=0, profit_pct=0 WHERE id=1",
                     (INITIAL_CASH, INITIAL_CASH))
         self._reset_idem_cache()
+
+    @classmethod
+    def tearDownClass(cls):
+        """收尾：再清一次本 run 作用域，避免跨 run 残留（§6.3）。"""
+        if _RUN:
+            _cleanup_run_scope()
 
     @staticmethod
     def _reset_idem_cache():

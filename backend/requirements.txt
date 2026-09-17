@@ -5,6 +5,8 @@ pydantic-settings>=2.2.0
 python-dotenv>=1.0.0
 pyyaml>=6.0.1
 apscheduler>=3.10.0
+# 研究任务资源门（§10.3）：Linux 优先 /proc/meminfo，其他平台退回 psutil
+psutil>=5.9.0
 
 # 行情数据
 akshare>=1.17.86

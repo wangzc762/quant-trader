@@ -64,7 +64,7 @@ class Job:
     requires_trading_day: bool = False
     misfire_grace_seconds: int = 3600
     max_retries: int = 0
-    occurrence_granularity: str = "daily"       # daily | minute | monthly
+    occurrence_granularity: str = "daily"       # daily | minute | monthly | weekly
     # 可重试的异常类型名（规格书 §7.5：网络读取可重试，配置/认证类不重试）
     retry_on: tuple = ("ConnectionError", "TimeoutError", "ReadTimeout",
                        "ConnectTimeout", "ServerSelectionTimeoutError",
@@ -73,7 +73,8 @@ class Job:
     def __post_init__(self):
         if self.mode not in (MODE_SIM, MODE_REAL, MODE_SYSTEM):
             raise ValueError(f"非法任务模式: {self.mode}")
-        if self.occurrence_granularity not in ("daily", "minute", "monthly"):
+        if self.occurrence_granularity not in ("daily", "minute", "monthly",
+                                               "weekly"):
             raise ValueError(f"非法 occurrence 粒度: {self.occurrence_granularity}")
 
 
@@ -187,9 +188,13 @@ def occurrence_key_for(job_id: str, when: Optional[datetime] = None,
     """
     when = when or datetime.now(SHANGHAI)
     if granularity == "minute":
+        # 盘中 5 分钟任务：每个时间片一个独立 occurrence（验收标准 §12.3）
         stamp = when.strftime("%Y%m%dT%H%M")
     elif granularity == "monthly":
         stamp = when.strftime("%Y%m")
+    elif granularity == "weekly":
+        iso = when.isocalendar()
+        stamp = f"{iso[0]}W{iso[1]:02d}"
     else:
         stamp = when.strftime("%Y%m%d")
     return f"{job_id}:{stamp}:{mode}"
@@ -462,18 +467,39 @@ def _normalize_result(result) -> JobResult:
 
 
 def current_code_version() -> str:
-    """当前代码版本（Git commit 或镜像标签），写进运行台账便于追溯。"""
+    """当前代码版本（Git commit 或镜像标签），写进运行台账便于追溯。
+
+    解析顺序（容器里通常**没有** .git，也没有 git 命令，必须靠前两项）：
+    1. `CODE_VERSION` 环境变量 —— 部署/构建时注入，最可靠；
+    2. 仓库根的 `CODE_VERSION` 文件 —— 镜像构建时写入；
+    3. `git rev-parse` —— 仅在开发机上有效。
+
+    规格书 §12.3 要求「日报、周报和回测的提交号/策略版本正确」，
+    所以这里绝不能安静地返回 unknown 而不给部署方留注入点。
+    """
     env = os.getenv("CODE_VERSION", "").strip()
     if env:
         return env
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    for candidate in (os.path.join(repo, "CODE_VERSION"),
+                      "/app/CODE_VERSION"):
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                text = f.read().strip()
+            if text:
+                return text[:40]
+        except OSError:
+            continue
+
     try:
         import subprocess
         out = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            capture_output=True, text=True, timeout=5,
+            cwd=repo, capture_output=True, text=True, timeout=5,
         )
-        if out.returncode == 0:
+        if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()[:40]
     except Exception:
         pass

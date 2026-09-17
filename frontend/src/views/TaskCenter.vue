@@ -1,4 +1,4 @@
-<template>
+﻿<template>
   <div>
     <div class="page-header">
       <div>
@@ -6,9 +6,50 @@
         <div class="page-subtitle">任务中心 · 调度状态、下一次执行、运行历史与失败原因</div>
       </div>
       <div style="display:flex;gap:8px">
+        <button v-if="canOfferAdmin" class="btn btn-ghost"
+                :class="{ 'btn-active': adminMode }" @click="toggleAdminMode">
+          {{ adminMode ? '退出管理' : '管理模式' }}
+        </button>
         <button class="btn btn-ghost" @click="loadAll" :disabled="loading">
           {{ loading ? '加载中…' : '↻ 刷新' }}
         </button>
+      </div>
+    </div>
+
+    <!-- 管理认证（规格书 §7.3）：Token 只存内存，刷新即失效 -->
+    <div v-if="canOfferAdmin" class="card" style="margin-bottom:14px">
+      <div class="card-header">
+        管理模式
+        <span class="status-chip" :class="adminMode ? 'succeeded' : 'none'">
+          {{ adminMode ? '已进入' : '未进入' }}
+        </span>
+      </div>
+      <div class="admin-panel">
+        <p class="admin-hint">
+          管理操作需要 Bearer Token。Token <b>只保存在本页内存</b>，
+          不写入 localStorage / sessionStorage / Cookie / URL，刷新页面后需重新输入。
+        </p>
+        <div v-if="adminMode" class="admin-row">
+          <input class="admin-token" type="password" v-model="adminToken"
+                 placeholder="粘贴管理 Token" autocomplete="off"
+                 @keyup.enter="loadAll" />
+          <button class="btn btn-ghost btn-xs" @click="loadAll"
+                  :disabled="!adminToken">应用</button>
+          <button class="btn btn-ghost btn-xs" @click="clearToken">清除</button>
+        </div>
+        <p class="admin-hint" v-if="!httpsOk">
+          ⚠️ 当前连接不安全（非 HTTPS）。管理写操作已隐藏，
+          请使用服务器本机 CLI：<code>python -m backend.jobs run &lt;job_id&gt; --dry-run</code>
+        </p>
+      </div>
+    </div>
+
+    <!-- 非安全连接提示（无条件显示，不依赖管理开关）-->
+    <div v-if="!httpsOk && status.admin_api_enabled" class="card"
+         style="margin-bottom:14px">
+      <div class="sched-policy">
+        🔒 当前通过 HTTP 访问，未配置 HTTPS 前不允许在浏览器使用管理 Token。
+        请改用服务器本机 CLI。
       </div>
     </div>
 
@@ -226,6 +267,36 @@ const jobs      = ref([])
 const runs      = ref([])
 const counts    = ref({})
 const alerts    = ref([])
+
+// ── 管理模式（规格书 §7.3）────────────────────────────────────────────────
+// Token 只存内存（ref），不写 localStorage / sessionStorage / Cookie / URL。
+const adminMode  = ref(false)
+const adminToken = ref('')
+
+/** 当前是否通过安全入口访问。HTTP 下禁止在浏览器使用 Token。 */
+const httpsOk = computed(() =>
+  location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))
+
+/** 是否展示管理入口：后端声明启用 + 安全连接。 */
+const canOfferAdmin = computed(() => !!status.value.admin_api_enabled && httpsOk.value)
+
+/** 真正显示写操作按钮：还需用户主动进入管理模式且 Token 在内存中。 */
+const adminEnabled = computed(() =>
+  canOfferAdmin.value && adminMode.value && !!adminToken.value.trim())
+
+function toggleAdminMode () {
+  adminMode.value = !adminMode.value
+  if (!adminMode.value) adminToken.value = ''   // 退出即清空内存中的 Token
+}
+
+function clearToken () {
+  adminToken.value = ''
+}
+
+function authHeaders () {
+  const t = adminToken.value.trim()
+  return t ? { Authorization: `Bearer ${t}` } : {}
+}
 const loading   = ref(false)
 const busy      = ref('')
 const statusFilter = ref('')
@@ -240,7 +311,6 @@ const statusFilters = [
   { key: 'skipped',   label: '跳过' },
 ]
 
-const adminEnabled = computed(() => !!status.value.admin_api_enabled)
 const leaderActive = computed(() => !!status.value.leader?.active)
 const depOk        = computed(() => status.value.dependency_status === 'ok')
 const depLabel     = computed(() => ({
@@ -337,9 +407,14 @@ async function toggleRun (runId) {
 }
 
 async function trigger (job) {
+  if (!adminEnabled.value) {
+    toast?.error?.('请先进入管理模式并填入 Token')
+    return
+  }
   busy.value = job.job_id
   try {
-    const r = await api.triggerSchedulerJob(job.job_id, true)
+    const r = await api.triggerSchedulerJob(job.job_id, true,
+                                            { headers: authHeaders() })
     toast?.success?.(`${job.job_id} 试运行完成：${statusLabel(r.data.status)}`)
     await loadAll()
   } catch (e) {
@@ -350,10 +425,15 @@ async function trigger (job) {
 }
 
 async function toggle (job) {
+  if (!adminEnabled.value) {
+    toast?.error?.('请先进入管理模式并填入 Token')
+    return
+  }
   busy.value = job.job_id
   try {
-    if (job.enabled) await api.disableSchedulerJob(job.job_id)
-    else             await api.enableSchedulerJob(job.job_id)
+    const opts = { headers: authHeaders() }
+    if (job.enabled) await api.disableSchedulerJob(job.job_id, opts)
+    else             await api.enableSchedulerJob(job.job_id, opts)
     await loadAll()
   } catch (e) {
     toast?.error?.(e?.response?.data?.detail || '操作失败')
@@ -450,6 +530,17 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .event-msg { flex: 1; word-break: break-all; }
 
 .btn-xs { padding: 2px 8px; font-size: 11px; }
+
+/* 管理模式（规格书 §7.3）：Token 只存内存 */
+.admin-panel { padding: 10px 14px; }
+.admin-hint { font-size: 12px; color: var(--text-dim); margin: 0 0 8px; line-height: 1.6; }
+.admin-row { display: flex; gap: 8px; align-items: center; }
+.admin-token {
+  flex: 1; max-width: 420px; padding: 5px 10px; font-size: 12px;
+  border-radius: 4px; border: 1px solid rgba(148,163,184,.35);
+  background: transparent; color: var(--text, inherit);
+}
+.btn-active { border-color: #f59e0b !important; color: #f59e0b !important; }
 
 /* 告警（§10.3）：按严重度着色，避免与任务状态混淆 */
 .alert-list { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; }

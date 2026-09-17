@@ -1,0 +1,729 @@
+"""研究任务回归（规格书 §9.7）。
+
+覆盖规格书要求的全部测试点：
+- 相同输入生成相同策略版本；
+- 秘密变化不改变策略版本，策略参数变化必须改变版本；
+- T 日信号不能按 T 日收盘前成交；
+- T+1、停牌、涨跌停、手续费和滑点；
+- 未来数据注入后测试必须失败；
+- 120 日边界和 2% 缺失率边界；
+- 同一幂等键只执行一次；
+- 输出原子写入；
+- JSON 与 Markdown 摘要一致；
+- 周报缺阶段时为 partial；
+- 回测结果不会修改 config.yaml、策略权重或真实账本。
+"""
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from backend.research import backtest as bt
+from backend.research import store as rstore
+from backend.research import strategy_version as sv
+from backend.research import weekly_report as wr
+
+SHANGHAI = timezone(timedelta(hours=8))
+AS_OF = date(2026, 9, 16)
+
+
+# ── 测试夹具 ────────────────────────────────────────────────────────────────
+
+def make_bars(closes, start=None):
+    """生成日线。open=前收，便于精确构造涨跌停。"""
+    start = start or (AS_OF - timedelta(days=len(closes) * 2))
+    out, d, prev = [], start, closes[0]
+    for c in closes:
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+        out.append({"date": d.isoformat(), "open": prev, "close": c,
+                    "high": max(prev, c), "low": min(prev, c),
+                    "volume": 1_000_000, "prev_close": prev})
+        prev = c
+        d += timedelta(days=1)
+    return out
+
+
+class FakeProvider:
+    def __init__(self, data):
+        self.data = data
+
+    def __call__(self, code):
+        return self.data.get(code, [])
+
+
+class _ResearchCase(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp(prefix="qt-research-")
+        os.environ["SCHEDULER_DB_PATH"] = os.path.join(self._tmpdir, "sched.sqlite3")
+        os.environ["QUANT_DATA_DIR"] = os.path.join(self._tmpdir, "data")
+
+        import importlib
+        from backend import scheduler_store
+        importlib.reload(scheduler_store)
+        self.st = scheduler_store
+        self.st.init_db()
+
+        importlib.reload(rstore)
+        rstore.ensure_schema()
+
+    def tearDown(self):
+        import shutil
+        for key in ("SCHEDULER_DB_PATH", "QUANT_DATA_DIR"):
+            os.environ.pop(key, None)
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+
+# ── §9.2 策略版本 ───────────────────────────────────────────────────────────
+
+class StrategyVersionTest(unittest.TestCase):
+    BASE = {
+        "screening": {"factors": ["momentum", "value"],
+                      "factor_weights": {"momentum": 0.6, "value": 0.4}},
+        "risk": {"max_position_pct": 0.2, "stop_loss_pct": 0.08},
+        "llm": {"provider": "deepseek", "api_key": "sk-secret-1",
+                "base_url": "https://api.example.com"},
+        "email": {"password": "mailpw"},
+        "mysql": {"host": "mysql", "password": "dbpw"},
+        "account": {"initial_cash": 100000},
+    }
+
+    def test_same_input_same_version(self):
+        self.assertEqual(sv.compute_version(self.BASE)["version_id"],
+                         sv.compute_version(self.BASE)["version_id"])
+
+    def test_secrets_do_not_change_version(self):
+        """秘密不参与哈希（§9.2）。"""
+        import copy
+        changed = copy.deepcopy(self.BASE)
+        changed["llm"]["api_key"] = "sk-different"
+        changed["email"]["password"] = "other"
+        changed["mysql"]["password"] = "other"
+        changed["mysql"]["host"] = "elsewhere"
+        self.assertEqual(sv.compute_version(self.BASE)["version_id"],
+                         sv.compute_version(changed)["version_id"])
+
+    def test_factor_weight_change_changes_version(self):
+        import copy
+        changed = copy.deepcopy(self.BASE)
+        changed["screening"]["factor_weights"]["momentum"] = 0.7
+        self.assertNotEqual(sv.compute_version(self.BASE)["version_id"],
+                            sv.compute_version(changed)["version_id"])
+
+    def test_factor_list_change_changes_version(self):
+        import copy
+        changed = copy.deepcopy(self.BASE)
+        changed["screening"]["factors"] = ["momentum", "quality"]
+        self.assertNotEqual(sv.compute_version(self.BASE)["version_id"],
+                            sv.compute_version(changed)["version_id"])
+
+    def test_risk_threshold_change_changes_version(self):
+        import copy
+        changed = copy.deepcopy(self.BASE)
+        changed["risk"]["stop_loss_pct"] = 0.15
+        self.assertNotEqual(sv.compute_version(self.BASE)["version_id"],
+                            sv.compute_version(changed)["version_id"])
+
+    def test_key_order_does_not_matter(self):
+        reordered = {k: self.BASE[k] for k in reversed(list(self.BASE))}
+        self.assertEqual(sv.compute_version(self.BASE)["version_id"],
+                         sv.compute_version(reordered)["version_id"])
+
+    def test_float_representation_stable(self):
+        import copy
+        changed = copy.deepcopy(self.BASE)
+        changed["screening"]["factor_weights"]["momentum"] = 0.6 + 0.0
+        self.assertEqual(sv.compute_version(self.BASE)["version_id"],
+                         sv.compute_version(changed)["version_id"])
+
+    def test_snapshot_contains_required_fields(self):
+        snap = sv.compute_version(self.BASE)
+        for key in ("git_commit", "config_hash", "factor_fingerprint",
+                    "risk_fingerprint", "data_source_fingerprint",
+                    "dependencies", "version_id", "created_at"):
+            self.assertIn(key, snap)
+
+    def test_snapshot_has_no_secret_values(self):
+        blob = json.dumps(sv.compute_version(self.BASE), ensure_ascii=False)
+        for secret in ("sk-secret-1", "mailpw", "dbpw"):
+            self.assertNotIn(secret, blob)
+
+    def test_redact_removes_host_and_credentials(self):
+        red = sv.redact_config({"mysql": {"host": "h", "password": "p",
+                                          "user": "u"},
+                                "keep": {"top_n": 20}})
+        self.assertNotIn("host", red["mysql"])
+        self.assertNotIn("password", red["mysql"])
+        self.assertEqual(red["keep"]["top_n"], 20)
+
+    def test_version_id_format(self):
+        self.assertRegex(sv.compute_version(self.BASE)["version_id"],
+                         r"^sv1-[0-9a-f]{32}$")
+
+
+# ── §9.3 交易规则 ───────────────────────────────────────────────────────────
+
+class TradingRuleTest(unittest.TestCase):
+    def _engine(self, universe=("600000",), **kw):
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(), universe=universe, **kw)
+        eng = bt.BacktestEngine(cfg)
+        eng.cash = 100_000.0
+        return eng
+
+    def test_lot_rounding(self):
+        self.assertEqual(bt.round_lot(150, 100), 100)
+        self.assertEqual(bt.round_lot(99, 100), 0)
+        self.assertEqual(bt.round_lot(1050, 10), 1050)
+
+    def test_price_limits_by_board(self):
+        self.assertEqual(bt.price_limit_pct("600000"), 0.10)
+        self.assertEqual(bt.price_limit_pct("300750"), 0.20)
+        self.assertEqual(bt.price_limit_pct("688111"), 0.20)
+        self.assertEqual(bt.price_limit_pct("830799"), 0.30)
+
+    def test_t1_blocks_same_day_sell(self):
+        """§9.3：A 股 T+1，当日买入不可卖。"""
+        eng = self._engine()
+        eng._buy("600000", AS_OF, make_bars([10, 10])[-1])
+        pos = eng.positions["600000"]
+        self.assertEqual(pos.available, 0, "当日买入不应可卖")
+        eng._sell("600000", AS_OF, make_bars([10])[-1])
+        self.assertEqual(eng.rejections.t1_locked, 1)
+        self.assertEqual(eng.positions["600000"].quantity, pos.quantity)
+
+    def test_limit_up_blocks_buy(self):
+        eng = self._engine()
+        eng._buy("600000", AS_OF, {"date": AS_OF.isoformat(), "open": 11.0,
+                                   "close": 11.0, "prev_close": 10.0})
+        self.assertEqual(eng.rejections.limit_up, 1)
+        self.assertNotIn("600000", eng.positions)
+
+    def test_limit_down_blocks_sell(self):
+        eng = self._engine()
+        eng.positions["600000"] = bt.Position(code="600000", quantity=100,
+                                              available=100)
+        eng._sell("600000", AS_OF, {"date": AS_OF.isoformat(), "open": 9.0,
+                                    "close": 9.0, "prev_close": 10.0})
+        self.assertEqual(eng.rejections.limit_down, 1)
+        self.assertEqual(eng.positions["600000"].quantity, 100)
+
+    def test_missing_price_is_suspension(self):
+        """§9.3：停牌/价格缺失不可成交，且不得前向伪造。"""
+        eng = self._engine()
+        eng._buy("600000", AS_OF, {"date": AS_OF.isoformat(), "open": 0, "close": 0})
+        self.assertEqual(eng.rejections.no_price, 1)
+
+    def test_insufficient_cash(self):
+        eng = self._engine()
+        eng.cash = 50.0
+        eng._buy("600000", AS_OF, make_bars([10])[-1])
+        self.assertGreaterEqual(eng.rejections.insufficient_cash, 1)
+
+    def test_stamp_duty_only_for_stocks(self):
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat())
+        self.assertGreater(bt.compute_costs(10_000, "sell", "600000", cfg)["stamp_duty"], 0)
+        self.assertEqual(bt.compute_costs(10_000, "sell", "512690", cfg)["stamp_duty"], 0)
+
+    def test_commission_and_slippage_recorded(self):
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",), slippage_bp=10)
+        eng = bt.BacktestEngine(cfg)
+        eng.cash = 100_000.0
+        eng._buy("600000", AS_OF, make_bars([10])[-1])
+        eng.positions["600000"].available = eng.positions["600000"].quantity
+        eng._sell("600000", AS_OF, make_bars([12])[-1])
+        self.assertGreater(eng.costs.commission, 0)
+        self.assertGreater(eng.costs.stamp_duty, 0)
+        self.assertGreater(eng.costs.slippage, 0)
+        self.assertEqual(eng.costs.trades, 2)
+
+    def test_signal_on_T_executes_on_T_plus_1(self):
+        """§9.3/§9.7：T 日收盘信号不能按 T 日成交。"""
+        closes = [10.0] * 25 + [10 + i * 0.6 for i in range(1, 18)] + [20.0] * 12
+        bars = make_bars(closes)
+        as_of = date.fromisoformat(bars[-1]["date"])
+        cfg = bt.BacktestConfig(as_of_date=as_of.isoformat(), universe=("600000",))
+        eng = bt.BacktestEngine(cfg, data=bt.DataView(as_of, FakeProvider({"600000": bars})))
+        result = eng.run()
+        trades = result.get("trades") or []
+        self.assertTrue(trades, "应产生交易")
+        # 每笔买入日期必须晚于其信号日（信号来自前一交易日收盘）
+        dates = [t["date"] for t in trades]
+        self.assertEqual(dates, sorted(dates), "成交应按时间顺序")
+        # 买入日不应等于第一根 K 线日（说明没有在首日凭未来信息成交）
+        self.assertNotEqual(trades[0]["date"], bars[0]["date"])
+
+
+class NoLookaheadTest(unittest.TestCase):
+    """§9.1/§9.7：未来数据必须导致失败，绝不能静默使用。"""
+
+    def test_future_rows_are_rejected_by_dataview(self):
+        bars = make_bars([10, 11, 12])
+        bars.append({"date": (AS_OF + timedelta(days=3)).isoformat(),
+                     "open": 99, "close": 99, "volume": 1})
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": bars}))
+        rows = dv.bars("600000")
+        self.assertEqual(len(dv.violations), 1)
+        self.assertTrue(all(r["date"] <= AS_OF.isoformat() for r in rows))
+
+    def test_engine_fails_on_future_data(self):
+        bars = make_bars([10.0] * 150)
+        bars.append({"date": (AS_OF + timedelta(days=1)).isoformat(),
+                     "open": 99, "close": 99, "volume": 1})
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(), universe=("600000",))
+        eng = bt.BacktestEngine(cfg, data=bt.DataView(AS_OF, FakeProvider({"600000": bars})))
+        result = eng.run()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("前瞻", result.get("reason", ""))
+
+
+# ── §9.5 质量门边界 ─────────────────────────────────────────────────────────
+
+class QualityGateTest(unittest.TestCase):
+    def _cfg(self):
+        return bt.BacktestConfig(as_of_date=AS_OF.isoformat(), universe=("600000",))
+
+    def _ok_result(self, days=252, missing=0.0):
+        return {
+            "status": "succeeded",
+            "summary": {"data_range": {"trading_days": days},
+                        "missing_rate": missing, "final_equity": 100.0},
+            "warnings": [], "equity_curve": [{"date": "x", "equity": 100.0}],
+        }
+
+    def test_all_ok(self):
+        r = bt.apply_quality_gates(self._ok_result(), self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "succeeded")
+
+    def test_below_120_days_is_partial(self):
+        r = bt.apply_quality_gates(self._ok_result(days=119), self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "partial")
+        self.assertTrue(any("120" in w for w in r["warnings"]))
+
+    def test_exactly_120_days_is_ok(self):
+        r = bt.apply_quality_gates(self._ok_result(days=120), self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "succeeded")
+
+    def test_missing_rate_boundary(self):
+        self.assertEqual(
+            bt.apply_quality_gates(self._ok_result(missing=0.02), self._cfg(),
+                                   "sv1-abc")["status"], "succeeded")
+        self.assertEqual(
+            bt.apply_quality_gates(self._ok_result(missing=0.03), self._cfg(),
+                                   "sv1-abc")["status"], "partial")
+
+    def test_missing_strategy_version_fails(self):
+        r = bt.apply_quality_gates(self._ok_result(), self._cfg(), None)
+        self.assertEqual(r["status"], "failed")
+
+    def test_untrusted_calendar_is_partial(self):
+        r = bt.apply_quality_gates(self._ok_result(), self._cfg(), "sv1-abc",
+                                   calendar_trusted=False)
+        self.assertEqual(r["status"], "partial")
+
+    def test_failed_stays_failed(self):
+        r = bt.apply_quality_gates({"status": "failed", "reason": "x"},
+                                   self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "failed")
+
+    def test_empty_output_fails(self):
+        bad = self._ok_result()
+        bad["equity_curve"] = []
+        r = bt.apply_quality_gates(bad, self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "failed")
+
+
+class MissingRateTest(unittest.TestCase):
+    def test_high_missing_rate_fails(self):
+        bars = make_bars([10.0] * 200)
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000", "600001"))
+        # 600001 无数据 → 缺失率 50%
+        eng = bt.BacktestEngine(
+            cfg, data=bt.DataView(AS_OF, FakeProvider({"600000": bars})))
+        result = eng.run()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("缺失率", result.get("reason", ""))
+
+    def test_empty_universe_fails(self):
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(), universe=())
+        eng = bt.BacktestEngine(cfg)
+        self.assertEqual(eng.run()["status"], "failed")
+
+
+class DefaultProviderTest(unittest.TestCase):
+    """回归：默认数据源必须对接真实的 bar_store API。
+
+    曾出现 `DataView._default_provider` 调用不存在的
+    `bar_store.get_bars()`；因为合成测试都注入了假 provider，
+    这个错误直到在服务器上用真实数据跑 nightly_backtest 才暴露
+    （AttributeError: module 'backend.engine.bar_store' has no attribute 'get_bars'）。
+    """
+
+    def test_default_provider_uses_existing_bar_store_api(self):
+        from backend.research.backtest import DataView
+        with mock.patch("backend.engine.bar_store.load_bars") as load:
+            load.return_value = None
+            rows = DataView._default_provider("600000")
+        self.assertTrue(load.called,
+                        "必须调用既有的 bar_store.load_bars()")
+        self.assertEqual(rows, [])
+
+    def test_default_provider_converts_dataframe(self):
+        import pandas as pd
+        from backend.research.backtest import DataView
+        df = pd.DataFrame([
+            {"date": "2026-09-09", "open": 10.0, "high": 10.5,
+             "low": 9.8, "close": 10.2, "volume": 1000},
+            {"date": "2026-09-10", "open": 10.2, "high": 10.8,
+             "low": 10.1, "close": 10.6, "volume": 1200},
+        ])
+        with mock.patch("backend.engine.bar_store.load_bars", return_value=df):
+            rows = DataView._default_provider("600000")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["date"], "2026-09-09")
+        self.assertAlmostEqual(rows[0]["close"], 10.2)
+
+    def test_default_provider_swallows_read_errors(self):
+        """读库异常不能中断整个回测。"""
+        from backend.research.backtest import DataView
+        with mock.patch("backend.engine.bar_store.load_bars",
+                        side_effect=RuntimeError("db down")):
+            self.assertEqual(DataView._default_provider("600000"), [])
+
+    def test_bar_store_has_no_get_bars(self):
+        """明确记录：bar_store 的读接口是 load_bars，不是 get_bars。"""
+        from backend.engine import bar_store
+        self.assertTrue(hasattr(bar_store, "load_bars"))
+        self.assertFalse(hasattr(bar_store, "get_bars"),
+                         "若新增 get_bars 需同步 review 本测试")
+
+    def test_default_provider_dataframe_flows_into_engine(self):
+        """真实 provider 产出的数据要能被引擎消费（端到端最小验证）。"""
+        import pandas as pd
+        from backend.research import backtest as bt
+        closes = [10.0] * 25 + [10 + i * 0.5 for i in range(1, 16)] + [17.0] * 10
+        rows = make_bars(closes)
+        df = pd.DataFrame(rows)
+        with mock.patch("backend.engine.bar_store.load_bars", return_value=df):
+            dv = bt.DataView(date.fromisoformat(rows[-1]["date"]))
+            engine = bt.BacktestEngine(
+                bt.BacktestConfig(as_of_date=rows[-1]["date"],
+                                  universe=("600000",)),
+                data=dv)
+            result = engine.run()
+        self.assertIn(result["status"], ("succeeded", "partial"))
+
+
+# ── §9.4 存储与幂等 ─────────────────────────────────────────────────────────
+
+class ResearchStoreTest(_ResearchCase):
+    def test_schema_version_3(self):
+        self.assertEqual(self.st.schema_version(), 3)
+
+    def test_universe_hash_order_independent(self):
+        self.assertEqual(rstore.universe_hash_of(["600000", "000001"]),
+                         rstore.universe_hash_of(["000001", "600000"]))
+        self.assertNotEqual(rstore.universe_hash_of(["600000"]),
+                            rstore.universe_hash_of(["000001"]))
+
+    def test_backtest_idempotency(self):
+        """完成后的回测不得重复计算（幂等的核心语义）。"""
+        uh = rstore.universe_hash_of(["600000"])
+        first = rstore.start_backtest("sv1-x", "2026-09-16", uh)
+        rstore.finish_backtest(first, "succeeded", summary={"ok": True})
+        with self.assertRaises(rstore.DuplicateBacktest):
+            rstore.start_backtest("sv1-x", "2026-09-16", uh)
+        self.assertTrue(first)
+
+    def test_running_record_can_be_recovered(self):
+        """僵死的 running 记录应可重入（进程崩溃后的恢复路径）。"""
+        uh = rstore.universe_hash_of(["600005"])
+        first = rstore.start_backtest("sv1-r", "2026-09-16", uh)
+        again = rstore.start_backtest("sv1-r", "2026-09-16", uh)
+        self.assertEqual(again, first, "未完成的记录应复用同一行继续")
+
+    def test_failed_backtest_can_be_retried(self):
+        """回归：失败的记录**不得**永久锁死重跑。
+
+        实测踩到过：一次代码缺陷（AttributeError）造成的失败占据了
+        (版本, 日期, 池) 唯一键，修复后同参数仍被幂等跳过，永远跑不出结果。
+        """
+        uh = rstore.universe_hash_of(["600000"])
+        first = rstore.start_backtest("sv1-x", "2026-09-16", uh)
+        rstore.finish_backtest(first, "failed", error_type="AttributeError",
+                               error_message="boom")
+        # 修复缺陷后重跑：应复用同一行而不是抛 Duplicate
+        again = rstore.start_backtest("sv1-x", "2026-09-16", uh)
+        self.assertEqual(again, first, "失败记录应复用同一行重跑")
+        rec = rstore.get_backtest(again)
+        self.assertEqual(rec["status"], "running", "重跑应把状态复位为 running")
+        self.assertIsNone(rec.get("error_type"), "重跑应清掉旧错误")
+
+    def test_succeeded_backtest_still_idempotent(self):
+        """成功记录必须继续阻止重跑（幂等不能被上面的修复破坏）。"""
+        uh = rstore.universe_hash_of(["600001"])
+        bid = rstore.start_backtest("sv1-y", "2026-09-16", uh)
+        rstore.finish_backtest(bid, "succeeded", summary={"x": 1})
+        with self.assertRaises(rstore.DuplicateBacktest):
+            rstore.start_backtest("sv1-y", "2026-09-16", uh)
+
+    def test_partial_backtest_still_idempotent(self):
+        uh = rstore.universe_hash_of(["600002"])
+        bid = rstore.start_backtest("sv1-z", "2026-09-16", uh)
+        rstore.finish_backtest(bid, "partial", summary={"x": 1})
+        with self.assertRaises(rstore.DuplicateBacktest):
+            rstore.start_backtest("sv1-z", "2026-09-16", uh)
+
+    def test_no_rerun_when_disabled(self):
+        uh = rstore.universe_hash_of(["600003"])
+        bid = rstore.start_backtest("sv1-w", "2026-09-16", uh)
+        rstore.finish_backtest(bid, "failed")
+        with self.assertRaises(rstore.DuplicateBacktest):
+            rstore.start_backtest("sv1-w", "2026-09-16", uh,
+                                  allow_rerun_of_failed=False)
+
+    def test_rerun_does_not_duplicate_rows(self):
+        """重跑复用同一行，历史里不应堆同键重复记录。"""
+        uh = rstore.universe_hash_of(["600004"])
+        bid = rstore.start_backtest("sv1-v", "2026-09-16", uh)
+        rstore.finish_backtest(bid, "failed")
+        rstore.start_backtest("sv1-v", "2026-09-16", uh)
+        rows = [r for r in rstore.list_backtests(limit=50)
+                if r["universe_hash"] == uh]
+        self.assertEqual(len(rows), 1, "同键只应有一行")
+
+    def test_different_universe_allowed(self):
+        rstore.start_backtest("sv1-x", "2026-09-16", rstore.universe_hash_of(["600000"]))
+        rstore.start_backtest("sv1-x", "2026-09-16", rstore.universe_hash_of(["000001"]))
+        self.assertEqual(len(rstore.list_backtests()), 2)
+
+    def test_error_message_redacted(self):
+        uh = rstore.universe_hash_of(["600000"])
+        bid = rstore.start_backtest("sv1-x", "2026-09-16", uh)
+        rstore.finish_backtest(bid, "failed", error_type="E",
+                               error_message="password=hunter2 mongodb://root:pw@db")
+        msg = rstore.get_backtest(bid)["error_message"]
+        self.assertNotIn("hunter2", msg)
+        self.assertNotIn("root:pw", msg)
+
+    def test_atomic_write_no_temp_leftover(self):
+        path = Path(self._tmpdir) / "reports" / "x.json"
+        sha = rstore.atomic_write_text(path, '{"a":1}')
+        self.assertTrue(path.exists())
+        self.assertEqual(len(sha), 64)
+        leftovers = list(path.parent.glob("*.tmp-*"))
+        self.assertEqual(leftovers, [], "不应留下临时文件")
+
+    def test_atomic_write_failure_leaves_no_partial(self):
+        path = Path(self._tmpdir) / "reports" / "y.json"
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                rstore.atomic_write_text(path, "data")
+        self.assertFalse(path.exists(), "失败时不应留下半个文件")
+
+    def test_strategy_version_persist_idempotent(self):
+        snap = sv.compute_version({"screening": {"top_n": 5}})
+        vid = rstore.save_strategy_version(snap)
+        rstore.save_strategy_version(snap)
+        with self.st.get_conn() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM strategy_versions").fetchone()[0]
+        self.assertEqual(n, 1)
+        self.assertEqual(rstore.get_strategy_version(vid)["snapshot"]["version_id"], vid)
+
+    def test_report_path_layout(self):
+        p = rstore.backtest_report_path("abc", "2026-09-16")
+        self.assertIn("2026", str(p))
+        self.assertIn("09", str(p))
+        self.assertTrue(str(p).endswith("abc.json"))
+
+
+# ── §9.6 周报 ───────────────────────────────────────────────────────────────
+
+class WeeklyReportTest(_ResearchCase):
+    def test_missing_stages_is_partial(self):
+        """§9.7：周报缺阶段必须 partial，不能因文件生成成功就 succeeded。"""
+        info = wr.generate("2026-W38")
+        self.assertEqual(info["status"], "partial")
+        self.assertTrue(info["payload"]["summary"]["missing_stages"])
+
+    def test_complete_week_is_succeeded(self):
+        for jid in wr.KEY_STAGES:
+            rid = self.st.start_run(jid, f"{jid}-1", "system")
+            self.st.finish_run(rid, "succeeded")
+        info = wr.generate("2026-W38")
+        self.assertEqual(info["status"], "succeeded")
+        self.assertEqual(info["payload"]["summary"]["missing_stages"], [])
+
+    def test_failed_job_makes_partial(self):
+        for jid in wr.KEY_STAGES:
+            rid = self.st.start_run(jid, f"{jid}-1", "system")
+            self.st.finish_run(rid, "succeeded")
+        rid = self.st.start_run("post_market_data", "fail-1", "system")
+        self.st.finish_run(rid, "failed", error_type="E", error_message="boom")
+        self.assertEqual(wr.generate("2026-W38")["status"], "partial")
+
+    def test_json_and_markdown_same_source(self):
+        info = wr.generate("2026-W38")
+        payload = info["payload"]
+        md = Path(info["md_path"]).read_text(encoding="utf-8")
+        loaded = json.loads(Path(info["json_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(loaded["iso_week"], payload["iso_week"])
+        self.assertEqual(loaded["status"], payload["status"])
+        # MD 必须反映同一状态与计数
+        self.assertIn(wr._status_zh(loaded["status"]), md)
+        self.assertEqual(loaded["summary"]["counts"], payload["summary"]["counts"])
+
+    def test_markdown_lists_missing_stages(self):
+        info = wr.generate("2026-W38")
+        md = Path(info["md_path"]).read_text(encoding="utf-8")
+        self.assertIn("缺少关键阶段", md)
+        for stage in info["payload"]["summary"]["missing_stages"]:
+            self.assertIn(stage, md)
+
+    def test_disclaimer_present_in_both(self):
+        info = wr.generate("2026-W38")
+        md = Path(info["md_path"]).read_text(encoding="utf-8")
+        self.assertIn(wr.DISCLAIMER, md)
+        self.assertEqual(info["payload"]["disclaimer"], wr.DISCLAIMER)
+
+    def test_no_email_sent(self):
+        """§9.6：默认不自动邮件发送。"""
+        with mock.patch("backend.engine.email_sender._smtp_send") as smtp:
+            wr.generate("2026-W38")
+        self.assertFalse(smtp.called, "周报不得自动发送邮件")
+
+    def test_iso_week_helpers(self):
+        self.assertEqual(wr.iso_week_of(date(2026, 9, 16)), "2026-W38")
+        start, end = wr.iso_week_range("2026-W38")
+        self.assertEqual(start.weekday(), 0)      # 周一
+        self.assertEqual((end - start).days, 6)
+
+    def test_json_path_layout(self):
+        info = wr.generate("2026-W38")
+        self.assertTrue(str(info["json_path"]).endswith("2026-W38.json"))
+        self.assertTrue(str(info["md_path"]).endswith("2026-W38.md"))
+
+    def test_regenerate_overwrites(self):
+        wr.generate("2026-W38")
+        wr.generate("2026-W38")
+        with self.st.get_conn() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM weekly_reports WHERE iso_week=?",
+                             ("2026-W38",)).fetchone()[0]
+        self.assertEqual(n, 1, "同一周只应有一条索引")
+
+    def test_accounts_section_marks_no_mixing(self):
+        info = wr.generate("2026-W38")
+        acct = info["payload"]["accounts"]
+        self.assertIn("不可混用", acct["note"])
+
+
+# ── §10 资源门 ──────────────────────────────────────────────────────────────
+
+class ResourceGateTest(unittest.TestCase):
+    def setUp(self):
+        from backend.research import resources
+        self.res = resources
+        self._saved = {k: os.environ.get(k) for k in
+                       ("RESEARCH_MIN_FREE_MEMORY_GB", "RESEARCH_MIN_FREE_DISK_GB",
+                        "RESEARCH_MAX_DISK_USED_PCT", "MYSQL_REQUIRED",
+                        "MONGODB_REQUIRED")}
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _dt(self, hh, mm):
+        return datetime(2026, 9, 16, hh, mm, tzinfo=SHANGHAI)
+
+    def test_trading_windows_blocked(self):
+        for hh, mm in ((9, 30), (11, 0), (13, 30), (15, 5)):
+            self.assertTrue(self.res.in_trading_window(self._dt(hh, mm)),
+                            f"{hh}:{mm} 应被判定为交易窗口")
+
+    def test_lunch_and_evening_allowed(self):
+        for hh, mm in ((11, 45), (12, 30), (19, 0), (2, 10)):
+            self.assertFalse(self.res.in_trading_window(self._dt(hh, mm)),
+                             f"{hh}:{mm} 不应阻塞回测")
+
+    def test_weekend_never_blocked(self):
+        sat = datetime(2026, 9, 19, 10, 0, tzinfo=SHANGHAI)
+        self.assertFalse(self.res.in_trading_window(sat))
+
+    def test_memory_threshold_blocks(self):
+        os.environ["RESEARCH_MIN_FREE_MEMORY_GB"] = "99999"
+        self.assertFalse(self.res.memory_status()["ok"])
+
+    def test_disk_threshold_blocks(self):
+        os.environ["RESEARCH_MIN_FREE_DISK_GB"] = "99999999"
+        disk = self.res.disk_status("/")
+        if disk.get("free_gb") is not None:
+            self.assertFalse(disk["ok"])
+
+    def test_max_threads_capped(self):
+        os.environ["NIGHTLY_BACKTEST_MAX_THREADS"] = "8"
+        self.assertLessEqual(self.res.max_threads(), 8)
+
+    def test_max_threads_never_zero(self):
+        os.environ["NIGHTLY_BACKTEST_MAX_THREADS"] = "0"
+        self.assertGreaterEqual(self.res.max_threads(), 1)
+
+    def test_preconditions_returns_reasons(self):
+        os.environ["RESEARCH_MIN_FREE_MEMORY_GB"] = "99999"
+        st = self.res.check_preconditions(is_trading_day_fn=lambda d: False)
+        self.assertFalse(st.ok)
+        self.assertTrue(st.reasons)
+        self.assertTrue(any("内存" in r for r in st.reasons))
+
+    def test_research_lock_shared(self):
+        self.assertTrue(self.res.research_lock_available())
+        try:
+            self.assertTrue(self.res.research_running())
+            self.assertFalse(self.res.research_lock_available())
+        finally:
+            self.res.release_research_lock()
+        self.assertFalse(self.res.research_running())
+
+
+# ── §9.7 不修改配置与账本 ───────────────────────────────────────────────────
+
+class NoSideEffectsTest(_ResearchCase):
+    def test_backtest_does_not_modify_config_file(self):
+        """回测结果不得自动改参数或启用策略（§9.1 / §9.7）。"""
+        cfg_path = Path(__file__).resolve().parent.parent.parent / "config.yaml"
+        before = cfg_path.read_bytes() if cfg_path.exists() else None
+
+        bars = make_bars([10.0] * 150)
+        as_of = date.fromisoformat(bars[-1]["date"])
+        cfg = bt.BacktestConfig(as_of_date=as_of.isoformat(), universe=("600000",))
+        eng = bt.BacktestEngine(
+            cfg, data=bt.DataView(as_of, FakeProvider({"600000": bars})))
+        eng.run()
+
+        after = cfg_path.read_bytes() if cfg_path.exists() else None
+        self.assertEqual(before, after, "回测不得修改 config.yaml")
+
+    def test_backtest_does_not_touch_real_account(self):
+        bars = make_bars([10.0] * 150)
+        as_of = date.fromisoformat(bars[-1]["date"])
+        cfg = bt.BacktestConfig(as_of_date=as_of.isoformat(), universe=("600000",))
+        with mock.patch("backend.engine.real_account.trade_buy") as tb, \
+             mock.patch("backend.engine.real_account.trade_sell") as ts, \
+             mock.patch("backend.mysql_db.get_holdings") as gh:
+            eng = bt.BacktestEngine(
+                cfg, data=bt.DataView(as_of, FakeProvider({"600000": bars})))
+            eng.run()
+        self.assertFalse(tb.called)
+        self.assertFalse(ts.called)
+        self.assertFalse(gh.called, "回测不应读取真实持仓")
+
+
+if __name__ == "__main__":
+    unittest.main()

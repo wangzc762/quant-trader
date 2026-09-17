@@ -6,6 +6,7 @@
 - 手动触发必须带 dry_run 并生成审计记录；
 - 不存在「触发自动实盘成交」的接口。
 """
+import hashlib
 import json
 import os
 import tempfile
@@ -13,6 +14,9 @@ import unittest
 from unittest import mock
 
 from fastapi.testclient import TestClient
+
+RAW_ADMIN_TOKEN = "t" * 32
+ADMIN_TOKEN_HASH = hashlib.sha256(RAW_ADMIN_TOKEN.encode()).hexdigest()
 
 
 class _ApiTestCase(unittest.TestCase):
@@ -23,15 +27,32 @@ class _ApiTestCase(unittest.TestCase):
         os.environ["SCHEDULER_ENABLED"] = "false"
 
         import importlib
-        from backend import job_defs, jobs, scheduler_store
+        from backend import admin_auth, job_defs, jobs, scheduler_store
         importlib.reload(scheduler_store)
         scheduler_store.init_db()
         jobs.clear_registry()
         job_defs.register_all()
+        admin_auth.reset_rate_limiter()
+
+        self.admin_auth = admin_auth
+        os.environ.pop("SCHEDULER_ADMIN_API", None)
+        os.environ.pop("SCHEDULER_ADMIN_TOKEN_SHA256", None)
 
         from backend.main import app
         self.client = TestClient(app)
         self.st = scheduler_store
+
+    def _enable_admin(self, with_token: bool = True):
+        """开启管理接口；with_token=False 用于验证「开启但未配置」的 503 语义。"""
+        os.environ["SCHEDULER_ADMIN_API"] = "true"
+        if with_token:
+            os.environ["SCHEDULER_ADMIN_TOKEN_SHA256"] = ADMIN_TOKEN_HASH
+        else:
+            os.environ.pop("SCHEDULER_ADMIN_TOKEN_SHA256", None)
+        self.admin_auth.reset_rate_limiter()
+
+    def _auth(self, token: str = RAW_ADMIN_TOKEN):
+        return {"Authorization": f"Bearer {token}"}
 
     def tearDown(self):
         from backend import job_defs, jobs
@@ -42,8 +63,9 @@ class _ApiTestCase(unittest.TestCase):
                 os.unlink(self._tmp.name + suffix)
             except OSError:
                 pass
-        os.environ.pop("SCHEDULER_DB_PATH", None)
-        os.environ.pop("SCHEDULER_ADMIN_API", None)
+        for key in ("SCHEDULER_DB_PATH", "SCHEDULER_ADMIN_API",
+                    "SCHEDULER_ADMIN_TOKEN_SHA256"):
+            os.environ.pop(key, None)
 
 
 class StatusEndpointTest(_ApiTestCase):
@@ -161,33 +183,51 @@ class AdminApiGatingTest(_ApiTestCase):
         self.assertEqual(r.status_code, 403)
 
     def test_trigger_works_when_explicitly_enabled(self):
-        os.environ["SCHEDULER_ADMIN_API"] = "true"
+        """开启开关**并且**配置了 Token 后，带 Token 才能触发（§7.2）。"""
+        self._enable_admin()
         r = self.client.post("/api/scheduler/jobs/daily_report/run",
-                             json={"dry_run": True})
+                             json={"dry_run": True}, headers=self._auth())
         self.assertEqual(r.status_code, 200)
         d = r.json()
         self.assertFalse(d["execution_allowed"])
         self.assertTrue(d["dry_run"])
         self.assertTrue(d["run_id"], "手动触发必须生成审计记录")
 
+    def test_enabled_without_token_hash_is_503_not_200(self):
+        """开启但未配 Token → 503，绝不放行（§7.1）。"""
+        os.environ["SCHEDULER_ADMIN_API"] = "true"
+        os.environ.pop("SCHEDULER_ADMIN_TOKEN_SHA256", None)
+        r = self.client.post("/api/scheduler/jobs/daily_report/run",
+                             json={"dry_run": True})
+        self.assertEqual(r.status_code, 503)
+        self.assertNotEqual(r.status_code, 200)
+
     def test_dry_run_defaults_to_true(self):
         """请求体不传 dry_run 时默认 dry_run —— 安全默认值。"""
-        os.environ["SCHEDULER_ADMIN_API"] = "true"
-        r = self.client.post("/api/scheduler/jobs/daily_report/run", json={})
+        self._enable_admin()
+        r = self.client.post("/api/scheduler/jobs/daily_report/run", json={},
+                             headers=self._auth())
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["dry_run"])
 
-    def test_unknown_job_404(self):
-        os.environ["SCHEDULER_ADMIN_API"] = "true"
-        r = self.client.post("/api/scheduler/jobs/nope/run", json={"dry_run": True})
-        self.assertEqual(r.status_code, 404)
+    def test_unknown_job_not_triggerable(self):
+        """未知任务先走认证与白名单，不泄露任务是否存在（§7.4）。
+
+        关键断言是它不被执行；状态码 403/404 都可接受。
+        """
+        self._enable_admin()
+        with mock.patch("backend.jobs.run_job") as run:
+            r = self.client.post("/api/scheduler/jobs/nope/run",
+                                 json={"dry_run": True}, headers=self._auth())
+        self.assertIn(r.status_code, (403, 404))
+        self.assertFalse(run.called, "未知任务绝不能被触发")
 
     def test_manual_trigger_creates_new_audit_record(self):
-        os.environ["SCHEDULER_ADMIN_API"] = "true"
+        self._enable_admin()
         r1 = self.client.post("/api/scheduler/jobs/daily_report/run",
-                              json={"dry_run": True})
+                              json={"dry_run": True}, headers=self._auth())
         r2 = self.client.post("/api/scheduler/jobs/daily_report/run",
-                              json={"dry_run": True})
+                              json={"dry_run": True}, headers=self._auth())
         self.assertNotEqual(r1.json()["run_id"], r2.json()["run_id"],
                             "每次手动触发都要有独立审计记录")
         self.assertEqual(len(self.st.list_runs(job_id="daily_report")), 2)

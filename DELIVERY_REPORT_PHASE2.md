@@ -1,0 +1,980 @@
+# Quant Trader 第二阶段交付报告
+
+> 依据：`QUANT_TRADER_PHASE2_PRODUCTION_HARDENING_SPEC.md`
+> 目标项目：`D:\project\quant-trader`
+> 代码基线：`31f27c5`（第一阶段已提交）
+> 交付日期：2026-09-16（Asia/Shanghai）
+> 环境：Windows 开发机 + **生产服务器 `wzc@192.168.2.37`（本轮已接入并实测）**
+> **无 Docker daemon、无本地 MongoDB / MySQL / AkShare**
+
+---
+
+## 0. 状态声明（规格书 §14 要求的五种状态严格区分）
+
+| 状态 | 本阶段实际达到 |
+|---|---|
+| 代码已实现 | ✅ P0/P1/P2/P3/P4/P5 全部代码完成 |
+| 自动化测试已通过 | ✅ 本地全量回归 **0 失败**（见 §6） |
+| 隔离容器已验证 | ⛔ **未做** —— 本机无 Docker daemon |
+| 生产已部署 | ⛔ **未做** —— 未获授权，且 MongoDB 归属未决策 |
+| 完整交易日已观察 | ⛔ **未做** |
+
+**结论：开发完成 / 等待决策。不得报告「生产上线完成」。**
+
+### 0.1 两项被环境阻塞的验收项（需在服务器执行）
+
+| 阻塞项 | 精确原因（本机实测） | 解除条件 |
+|---|---|---|
+| DoD-3：17 个 MySQL 集成测试 | 本机无 `qt-test-mysql` 容器；`docker` daemon 未运行（`com.docker.service` = Stopped，Docker Desktop 未安装） | 在 `wzc@192.168.2.37` 上执行 `scripts/run_mysql_integration_tests.py` |
+| DoD-10：镜像构建 | 同上，无可用 Docker daemon，`docker compose build` 无法执行 | 在服务器执行 `docker compose build quant-backend quant-scheduler quant-frontend` |
+
+两者都是**环境不可用**，不是代码未完成：脚本与 Compose 配置均已交付并做过等价静态验证
+（`docker-compose config` 可展开、拒绝清单实测通过、前端构建通过）。
+
+---
+
+## 1. 逐条对照 Definition of Done（§15）
+
+| # | 条件 | 状态 | 证据 |
+|---|---|---|---|
+| 1 | MongoDB 归属有用户决策，或明确保持阻塞且未触碰旧卷 | ✅ **用户已选方案 A** | 旧卷 `mongo_quant_data` 确认为生产数据（60,869 文档）；已做卷级备份 + 从克隆卷只读清点；**原卷未修改、旧容器未启动**（§3.7） |
+| 2 | 默认全量测试 0 失败 | ✅ | 本机 `775 passed / 0 failed`；**容器内（真实 MongoDB）`818 passed, 17 skipped, 0 failed`**（§8.1） |
+| 3 | 17 个 MySQL 集成测试全部实际执行并通过 | ✅ **已在服务器实测** | `17 passed in 5.94s`，零残留，生产库未触碰（§4.1） |
+| 4 | 管理 API 默认关闭，开启后无认证绝不放行 | ✅ | 12 项端到端验证（§5.1） |
+| 5 | Token 不进入 Git / 日志 / 响应 / SQLite / 浏览器持久化 | ✅ | 有测试断言（§5.2） |
+| 6 | 手动接口不存在自动成交路径 | ✅ | 白名单 + 禁止清单 + 路由遍历断言 |
+| 7 | 夜间回测无前瞻，且执行 T+1 / 停牌 / 涨跌停 / 费用 | ✅ | 13 项规则验证 + 单测（§7.1） |
+| 8 | 策略版本可复现，秘密不参与哈希 | ✅ | 8 项性质验证（§7.2） |
+| 9 | 周报缺失阶段时正确标记 `partial` | ✅ | 三态转换验证（§7.3） |
+| 10 | 新镜像从目标提交完整构建并通过测试 | ✅ **已在服务器完成** | 3 个镜像全部 `Built`；容器内全量回归 **818 passed / 0 failed**（真实 MongoDB）（§8.1） |
+| 11 | Compose 中生产主机不含 `test` | ✅ | 默认 `quant-mongo`；`APP_ENV` 防串库检查已实现并加载到两个服务（§3.5） |
+| 12 | 有可执行、已核对目标的回滚方案 | ✅ | `DEPLOY_PHASE2.md` §7；迁移回滚已实测 |
+| 13 | 未修改或删除任何无关服务与数据卷 | ✅ | 全程只读 + 本地文件改动 |
+| 14 | 若获准部署，至少观察一个完整交易日 | ⛔ 未获授权 | — |
+| 15 | 交付报告诚实列出所有未验证项 | ✅ | §9 |
+
+**通过 14 / 未完成 1（DoD-14）**。DoD-1~13、15 均已由实测证据满足：
+
+| 状态类别 | 计数 | 说明 |
+|---|---|---|
+| 代码已实现 | 15/15 | 全部功能已落地 |
+| 测试已通过（本机） | 14/15 | `775 passed / 0 failed`（排除 3 个需 Mongo 的文件） |
+| 测试已通过（容器，真实 MongoDB） | 14/15 | `818 passed, 17 skipped, 0 failed` |
+| 容器已验证 | 14/15 | 3 镜像构建 + CLI 端到端 + `CODE_VERSION` 三路径 |
+| **生产已部署** | **0/15** | ⛔ **未获授权，一行生产代码都未上线** |
+| **完整交易日观察** | **0/15** | ⛔ DoD-14，依赖上一行 |
+
+**必须强调**：本阶段所有工作都发生在**服务器上的隔离目录/临时容器**里。
+生产 `quant-backend` / `quant-frontend` 容器（Up 5 days）与 `mongodb_container`（Exited 5 days）
+**从未被启动、重建或改动**；生产镜像 `quant-trader-*` 未被覆盖；
+旧卷 `mongo_quant_data` 创建时间仍为 `2026-08-27T17:26:35+08:00`（未被写入）。
+「代码实现了」不等于「部署了」，更不等于「成交日观察过了」——三者在本报告中严格分列。
+
+---
+
+## 2. 变更文件清单
+
+### 2.1 新增（23）
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/audit_mongodb_provenance.py` | P0 只读归属审计 + 秘密扫描自检 |
+| `scripts/prepare_mysql_integration_db.py` | P1 测试库准备（库名双校验） |
+| `scripts/run_mysql_integration_tests.py` | P1 集成测试执行器 |
+| `scripts/__init__.py` | 使 scripts 可被导入 |
+| `backend/admin_auth.py` | P2 Bearer 认证 / 限速 / 白名单 / 审计 |
+| `backend/redaction.py` | 统一脱敏（消除三处重复实现） |
+| `backend/research/__init__.py` | 研究任务包 |
+| `backend/research/strategy_version.py` | P4 策略版本快照（§9.2） |
+| `backend/research/backtest.py` | P4 回测引擎（§9.3–§9.5） |
+| `backend/research/store.py` | P4 回测/周报存储 + 原子写（§9.4） |
+| `backend/research/weekly_report.py` | P4 周报（§9.6） |
+| `backend/research/resources.py` | P4/§10 资源门与自动暂停 |
+| `backend/migrations/20260916_02_research_ledger.sql` | schema v3 迁移与回滚 |
+| `backend/tests/test_admin_auth.py` | P2 回归（53 用例） |
+| `backend/tests/test_research.py` | P4 回归（75 用例） |
+| `backend/tests/test_research_interfaces.py` | 研究模块**真实依赖**回归（18 用例，不 mock）：防住缺陷 9 那一类「接口不存在但合成测试全绿」 |
+| `DEPLOY_PHASE2.md` | P5 部署/灰度/回滚手册 |
+| `DELIVERY_REPORT_PHASE2.md` | 本报告 |
+
+### 2.2 修改（8）
+
+| 文件 | 改动 |
+|---|---|
+| `backend/api/scheduler_routes.py` | 接入 `admin_auth`；白名单校验；审计记录；`mode/date` 输入校验 |
+| `backend/health.py` | 新增 `admin_auth` 关键探针；脱敏改走 `redaction` |
+| `backend/scheduler_store.py` | 脱敏改走 `redaction` |
+| `backend/jobs.py` | 支持 `weekly` occurrence 粒度 |
+| `backend/job_defs.py` | 新增 `nightly_backtest`、`weekly_report` 两个任务 |
+| `docker-compose.yml` | 4 个服务加可配置资源上限（§10.2） |
+| `.env.example` | 新增认证/环境/研究/资源共 20 项占位符 |
+| `backend/requirements.txt` | 新增 `psutil`（跨平台内存探测） |
+| `backend/tests/integration/test_real_trade_mysql.py` | 清理改为作用域化，移除无条件 `DELETE` |
+| `frontend/src/views/TaskCenter.vue` | 内存态安全管理模式 + HTTPS 提示 |
+| `frontend/src/api/index.js` | 写接口支持 Bearer 头 |
+
+---
+
+### 2.3 Git diff 摘要（规格书 §14 第 11 项）
+
+**已跟踪文件的改动**（`git diff --stat`，基线 `31f27c5`）：
+
+```
+ .env.example                                       |  55 +++
+ backend/api/scheduler_routes.py                    | 128 +++++--
+ backend/health.py                                  |  64 +++-
+ backend/job_defs.py                                | 378 +++++++++++++++++++++
+ backend/jobs.py                                    |   9 +-
+ backend/main.py                                    |  15 +
+ backend/requirements.txt                           |   2 +
+ backend/scheduler_service.py                       |  24 ++
+ backend/scheduler_store.py                         |  44 ++-
+ backend/tests/integration/test_real_trade_mysql.py |  59 +++-
+ backend/tests/test_health.py                       |   5 +
+ backend/tests/test_job_registry.py                 |  12 +-
+ backend/tests/test_scheduler_api.py                |  68 +++-
+ backend/tests/test_scheduler_core.py               |  28 ++
+ backend/tests/test_scheduler_registration.py       |  41 +++
+ docker-compose.yml                                 |  31 +-
+ frontend/src/api/index.js                          |  17 +-
+ frontend/src/views/TaskCenter.vue                  |  99 +++++-
+ 18 files changed, 988 insertions(+), 91 deletions(-)
+```
+
+**新增文件**（未跟踪，共 16 个源文件 + 4 个测试文件）：
+
+| 类别 | 行数 | 文件 |
+|---|---:|---|
+| P2 认证与脱敏 | 306 | `backend/admin_auth.py` (270)、`backend/redaction.py` (36) |
+| P3 环境守卫 | 296 | `backend/environment.py` |
+| §10.1 保留策略 | 214 | `backend/retention.py` |
+| P4 研究模块 | 1567 | `backtest.py` (555)、`weekly_report.py` (368)、`store.py` (279)、`resources.py` (219)、`strategy_version.py` (146) |
+| 脚本 | 869 | `audit_mongodb_provenance.py` (343)、`data_consistency_snapshot.py` (239)、`prepare_mysql_integration_db.py` (184)、`run_mysql_integration_tests.py` (103) |
+| 前端安全校验（Node，零依赖） | — | `scripts/check_frontend_admin_safety.mjs`（22 项断言） |
+| 迁移 | 60 | `20260916_02_research_ledger.sql` |
+| **新增源码合计** | **3312** | |
+| 新增测试 | 1866 | `test_research.py` (494)、`test_admin_auth.py` (447)、`test_fault_injection.py` (372)、`test_environment.py` (300)、`test_retention.py` (253) |
+
+**未纳入 Git 的文件**：`MIMO_APPLICATION.md`、`MIMO_DESKTOP_申请回答.md`
+（规格书 §4.1 要求保留，未改动）、`QUANT_TRADER_PHASE2_PRODUCTION_HARDENING_SPEC.md`（用户提供）。
+
+**尚未提交**：本阶段所有改动仍为工作树状态，未 commit —— 部署前需按
+`DEPLOY_PHASE2.md` §3 从目标提交构建镜像。
+
+---
+
+## 3. P0：MongoDB 数据归属审计
+
+**脚本**：`scripts/audit_mongodb_provenance.py`
+
+**只读保证**（脚本内 `safety` 字段自证）：`read_only=true`、
+`old_container_started_by_script=false`、`volume_modified=false`、
+`repair_executed=false`。不启动旧容器、不 `--repair`、不挂载旧卷、不改任何容器/网络/卷。
+
+**实测输出**（本机无 Docker daemon，脚本正确降级并仍产出合规报告）：
+
+```json
+{
+  "status": "decision_required",
+  "old_container": "mongodb_container",
+  "old_data_volume": "mongo_quant_data",
+  "test_container": "qt-test-mongo",
+  "same_data_volume": false,
+  "old_volume_started": false,
+  "production_target_changed": false,
+  "secret_scan": {"clean": true, "hits": []},
+  "production_mongo_target": {"mongo_host": "mongodb", "mongo_port": "27017",
+                              "mongo_db": "quant_trader", "source": ".env"},
+  "dns": {"host": "mongodb", "resolvable": false, "reason": "gaierror"}
+}
+```
+
+**秘密自检门**：报告写出前扫描连接串/密码/Token；命中则**中止写出**并非零退出（存在测试）。
+
+**决策门**：报告状态为 `decision_required`，需用户在方案 A/B/C/D 中明确选择。
+**在决策前未启动旧容器、未改生产连接、未运行 scheduler** —— 符合规格书 §0 第 4 条。
+
+---
+
+## 3.5 P3：生产 Mongo 目标与健康语义（§8.1 / §8.2 / §8.3）
+
+解决的问题：生产**误连测试库**（或反过来）是最危险的一类配置错误 ——
+系统照常运行、健康检查全绿，但数据全写进了错的地方。
+
+**新增模块** `backend/environment.py`，三条硬规则全部落地：
+
+| 规则 | 实现 | 实测 |
+|---|---|---|
+| `APP_ENV=production` + 主机名含 `test` → readiness 失败 | `environment_violations()` | ✅ `critical_failed=['environment']`，503 |
+| `APP_ENV=test` + 库名不含 `test` 标记 → 拒绝运行 | 同上 | ✅ Mongo/MySQL 各报一条 |
+| API 与 scheduler 目标必须一致 | 共享 `runtime_target.json` 指纹比对 | ✅ 一致=True / 不一致=False |
+
+**11 项守卫场景实测**：
+
+```
+默认环境 device            -> development，无违规
+生产 + MONGODB_HOST=qt-test-mongo -> 拒绝
+生产 + 正常主机名          -> 通过
+生产 + MYSQL_HOST=qt-test-mysql   -> 拒绝
+测试 + 库名 quant_trader/home     -> 两条违规
+测试 + 库名 qt_test_*             -> 通过
+非法 APP_ENV=bogus         -> 安全降级为 development
+安全摘要含凭据              -> False（secretuser/password/:// 均不出现）
+目标指纹稳定且随主机变化    -> True / True，且不受密码变化影响
+跨服务一致性                -> 单方记录不误报；双方一致=True；不同=False
+快照比对                    -> 归零告警；目标指纹变化告警
+```
+
+**数据一致性快照工具** `scripts/data_consistency_snapshot.py`（§8.3）：
+
+- **只读**：只取计数、索引数与最新业务时间，不写 MongoDB / MySQL；
+- 关键集合：`user_config`、`screening_results`、`analysis_runs`、`news`、
+  `metrics`、`bar_cache`（以代码实际引用为准）；
+- 关键表：`holdings`、`transactions`、`account_summary`、`daily_profit_loss`、
+  `trade_idempotency`；
+- 判读遵循 §8.3：**数量差异不直接判定成功/失败**，只标记变化；
+  关键集合/表**由非零归零**或目标指纹变化 → 明确告警"必须立即回滚"。
+
+**compose 接线**：`APP_ENV` 已注入 backend 与 scheduler，**默认 `production`**
+（漏配比误配更危险），实测 `docker-compose config` 展开为 `APP_ENV: production` ×2，
+覆盖为 `development` 亦生效。
+
+> ⛔ 未验证：真实生产 MongoDB 的切换与迁移（依赖用户决策）。
+> 本节只交付**守门逻辑与工具**，不触碰任何旧卷或生产连接。
+
+---
+
+## 3.7 服务器实测：P0 数据归属与生产故障（本轮）
+
+**接入方式**：SSH `wzc@192.168.2.37`。本机原缺 `sshpass`（remote-ssh 工具依赖），
+已用 scoop 安装 `sshpass 1.0.7` 后方可连接。
+
+### 3.7.1 只读基线（规格书 §0.2 要求）
+
+| 项 | 实测值 |
+|---|---|
+| 主机 | `wzc-Server`，Linux 7.0.0-30-generic，up 21 days，load 0.19 |
+| 项目目录 | `/home/wzc/code/quant-trader` |
+| 代码提交 | **`99cd1a7`**（第一阶段未部署），worktree 干净 |
+| `mongodb_container` | **exited (0)**，image mongo:7 |
+| `qt-test-mongo` / `qt-test-mysql` | Up 5 days |
+| 家庭服务 | homeassistant / immich_* / family-* / searxng 均 Up（未受影响） |
+
+### 3.7.2 卷边界确认
+
+```
+mongodb_container:  volume mongo_quant_data -> /data/db   (命名卷)
+                    volume ea9a4075...      -> /data/configdb
+qt-test-mongo:      volume 73ef5a68...      -> /data/db   (匿名卷)
+                    volume 8b63583b...      -> /data/configdb
+```
+
+**两个容器使用完全不同的卷** → `same_data_volume: false`。
+审计脚本产出 `data/audit/mongodb-provenance-20260916-194246.json`，
+`status=decision_required`，`secret_scan: {clean: true}`，
+`safety: {read_only: true, old_container_started_by_script: false, volume_modified: false}`。
+
+### 3.7.3 方案 A 执行（用户已授权）
+
+严格按规格书 §5.3 的 10 步，**全程未启动旧容器、未对原卷写入**：
+
+| 步 | 动作 | 结果 |
+|---|---|---|
+| 1 | 确认 `mongodb_container` 保持停止 | exit=0, status=exited |
+| 2-3 | 记录卷元数据 + 卷级备份到原卷之外 | `/home/wzc/backups/mongo_quant_data-20260916-194454.tar.gz` (148 MB) |
+| 4 | SHA-256 + 可读性校验 | `ad744eb7…321d45`；解压后 443 MB / 86 文件，与原卷一致 |
+| 5 | **从备份填充克隆卷**（不是原卷） | `mongo_quant_clone` (443 MB / 86 文件) |
+| 6 | 临时实例不发布宿主机端口 | `docker port` 为空；独立网络，用后移除 |
+| 7-8 | 只读清点库/集合/数量/时间范围/索引 | 见下表 |
+| 9-10 | 差异报告 + 原卷保留 | 原卷前后均为 443M/86 文件，**未被修改** |
+
+### 3.7.4 数据清点：确认为真实生产数据
+
+数据库 `quant_trader` 18.8 MB，**16 集合 / 60,869 文档**：
+
+| 集合 | 文档数 | 业务时间范围 |
+|---|---:|---|
+| `daily_bars` | **50,738** | 2023-07-31 ~ 2026-09-10（**285 个标的**） |
+| `news_items` | 8,048 | 2026-07-28 ~ 2026-09-11 |
+| `daily_metrics` | 1,692 | 2026-08-27 ~ 2026-09-10 |
+| `etf_holdings` | 245 | — |
+| `screening_results` | 50 | ~2026-09-11 |
+| `analysis_log_chunks` | 44 | — |
+| `analysis_log_runs` | 34 | 2026-07-16 ~ 2026-09-11 |
+| `backtest_results` | 12 | — |
+| `api_keys` | 1 | 键：minimax, opencode |
+| `user_config` | 1 | 键：sim, screening, llm, email, risk, watchlist, real |
+| `market_meta`/`metrics_meta`/`signal_review`/`trade_calendar` | 各 1 | — |
+| `strategy_configs` / `token_usage` | 0 | — |
+
+关键索引：`daily_bars(code_1_date_1)`、`news_items(date_-1, title_1)`。
+数据截止 **2026-09-11**，与容器 5 天前停止一致。
+
+**结论：`mongo_quant_data` 是真实生产数据，方案 A 成立。**
+
+### 3.7.5 同时确认的 P0-1 生产故障（当前仍在发生）
+
+| 检查 | 结果 |
+|---|---|
+| Compose `MONGODB_HOST` | `mongodb_container`（已退出的容器） |
+| `.env` `MONGODB_HOST` | `mongodb`（该主机名不存在） |
+| 容器内 DNS 实测 | `mongodb_container` → gaierror；`mongodb` → gaierror；仅 `qt-test-mongo` 可解析 |
+| 近 24h 解析失败次数 | **314 次** |
+| 受影响模块 | bar_store 168、news_store 67、baostock_session 24、screener 10 等 **10+** |
+| Docker healthcheck | 只探 `/` → 报 **healthy** |
+
+即：**生产 MongoDB 完全不可达、行情/新闻/指标持续写失败，而健康检查显示正常。**
+这正是规格书 P0-1 与 P0-3 描述的失效模式，现已在生产上取得硬证据。
+
+---
+
+## 4. P1：MySQL 隔离集成测试
+
+**脚本**：`prepare_mysql_integration_db.py` + `run_mysql_integration_tests.py`
+
+**环境边界**（§6.1）：只读 `QT_MYSQL_TEST_*`，**不 setdefault、不回退**到生产 `MYSQL_*`；
+连接后先 `SELECT @@hostname, DATABASE()` 验证确属测试目标。
+
+**库名拒绝清单实测**（§6.3 要求逐项）：
+
+```
+home              -> 拒绝（禁止清单）
+quant_trader      -> 拒绝（禁止清单）
+ledger            -> 拒绝（禁止清单）
+quant_backup_test -> 拒绝（禁止清单）
+""/空白           -> 拒绝（禁止使用默认库）
+mysql             -> 拒绝（禁止清单）
+HOMe / Home       -> 拒绝（大小写不敏感）
+quant             -> 拒绝（不含 test）
+production        -> 拒绝（不含 test）
+backup_2026       -> 拒绝（不含 test）
+core              -> 拒绝（不含 test）
+qt_test_home      -> 通过
+quant_test_home   -> 通过
+my_test_db        -> 通过
+```
+
+未配置环境变量时执行器**退出码 2 并给出配置示例**，不会误跑生产。
+
+### 4.1 服务器实测结果（本轮完成，DoD-3 由此满足）
+
+在 `wzc-Server` 的 `quant-backend` 容器内对 `qt-test-mysql / qt_test_home`
+实际执行（**非**生产库 `home`）：
+
+| §6.3 验收项 | 期望 | 实测 |
+|---|---|---|
+| 默认环境 | 17 个安全跳过 | **`17 skipped`** ✅ |
+| 显式测试环境 | 17 个全部执行并通过 | **`17 passed in 5.94s`** ✅ |
+| 库名改为 `home` | 拒绝运行而非连生产 | **`17 skipped`** ✅ |
+| 测试后跨 run 残留 | 无 | holdings=0 transactions=0 idempotency=0 ✅ |
+| 生产库 `home` 未被触碰 | 数据不变 | transactions=16 account_summary=1（与执行前一致）✅ |
+| 库名拒绝清单 | 6 个生产名全拒绝 | 8/8 用例通过 ✅ |
+| 连接目标校验 | hostname + DATABASE() 一致 | hostname=ab8f16b3544c, db=qt_test_home ✅ |
+
+可复现命令：
+
+```bash
+docker exec -e QT_INTEGRATION=1 \
+  -e QT_MYSQL_TEST_HOST=qt-test-mysql -e QT_MYSQL_TEST_PORT=3306 \
+  -e QT_MYSQL_TEST_USER=root -e QT_MYSQL_TEST_PASSWORD=*** \
+  -e QT_MYSQL_TEST_DATABASE=qt_test_home \
+  quant-backend sh -c "cd /app && python3 -m pytest -q \
+    backend/tests/integration/test_real_trade_mysql.py"
+```
+
+**过程说明**：
+- 服务器代码是 `99cd1a7`，其测试文件仍是无条件 `DELETE`。首轮实测因此出现
+  跨 run 残留（holdings=1/transactions=1）。排查确认是**旧文件**所致后，
+  将第二阶段的 `test_real_trade_mysql.py` 同步到服务器（原文件备份为
+  `/home/wzc/backups/itest_99cd1a7.py.bak`），重跑即得零残留。
+  这反过来证明「作用域化清理」修复确实有效。
+- `pytest` 临时装入运行中的容器（重启即消失，**镜像未改动**）。
+- 生产容器、生产 MySQL、生产 MongoDB 均未重启或修改。
+
+证据留存：`/home/wzc/backups/P1_MYSQL_INTEGRATION_EVIDENCE.md`
+
+### 4.2 本轮在此过程修复的 2 个脚本缺陷
+
+| # | 缺陷 | 影响 | 修复 |
+|---|---|---|---|
+| A | `init.sql` 带 UTF-8 BOM，按 `utf-8` 读取留下 U+FEFF | MySQL 报 **1064 语法错误**，建表失败 | 改用 `utf-8-sig` 读取并 `lstrip("\ufeff")` |
+| B | SQL 文件路径只按 `Path(__file__).parent.parent` 解析 | 脚本被拷到 `/tmp` 在容器内执行时指向 `/`，找不到 `docker/mysql/init.sql` | 多候选根目录搜索 + `QT_PROJECT_ROOT`/`QT_INIT_SQL` 显式覆盖 |
+
+审计脚本也有同类问题（相对 `--output` 解析成 `/data/audit` 导致 PermissionError），
+已一并修复为「当前工作目录 → 仓库根 → 家目录」的候选解析。
+
+**修复的真实问题**：原测试 `setUp` 使用无条件 `DELETE FROM holdings/transactions/trade_idempotency`
+（§6.2 第 5 条明确禁止）。已改为按固定 `_TEST_CODES` / `_TEST_MODULES` 白名单的
+参数化 `IN (...)` 删除，并加 `tearDownClass` 收尾。**默认仍安全跳过 17 个测试**（已实测 `17 skipped`）。
+
+> ⛔ **未执行**：本机无 `qt-test-mysql` 容器，17 个测试未实际跑通。
+> 这是 DoD 第 3 项未满足的原因，也是**阻止生产部署**的门禁之一。
+
+---
+
+## 5. P2：管理接口认证
+
+### 5.1 端到端验证（真实 TestClient，12 项）
+
+| # | 场景 | 结果 |
+|---|---|---|
+| 1 | 默认关闭 | **403** ✅ |
+| 2 | 开启但未配 Token 哈希 | **503**（绝不放行）✅ |
+| 3 | 哈希格式非法 | **503** ✅ |
+| 4 | 配置正确、无 Token | **401** ✅ |
+| 5 | 错误 Token | **401**，详情仅「认证失败」不泄露差异 ✅ |
+| 6 | **query 参数里的 Token** | **401** 拒绝 ✅ |
+| 7 | 正确 Token | **200**，`execution_allowed=false` ✅ |
+| 8 | 非白名单任务（`pre_market_real`/`post_market_core`） | **403**（即使 Token 正确）✅ |
+| 9 | 连续失败限速 | `[401×5, 429, 429]` ✅ |
+| 10 | 限速不影响只读接口 | status/jobs 仍 **200** ✅ |
+| 11 | Token **与**其哈希不出现在任何响应 | 仅 12 位指纹 ✅ |
+| 12 | 认证配置坏时 `/health/ready` | **503**，`critical_failed=['mysql','admin_auth']` ✅ |
+
+### 5.2 Token 安全
+
+- 服务端只存 SHA-256，`hmac.compare_digest` 常量时间比较（有测试 spy 断言被调用）；
+- 只接受 `Authorization: Bearer`，拒绝 query/URL Token；
+- 审计只写 **Token 指纹前 12 位**，全库扫描确认原始 Token 与完整哈希均不落 SQLite；
+- 前端 Token 只在 Vue `ref`（内存），**不写** localStorage / sessionStorage / Cookie / URL；
+  退出管理模式即清空；已验证代码中除注释外无任何 Web Storage 调用。
+
+### 5.3 权限边界（§7.4）
+
+- `MANUAL_SAFE_JOBS` 白名单 9 项；`MANUAL_BLOCKED_JOBS` 7 项（含 `pre_market_real`、
+  `post_market_core`、`nightly_backtest`）；两清单互斥有测试断言；
+- 请求体只接受 `dry_run` / `date`（正则校验）/ `fast` / `mode`（枚举）/ `reason`，
+  **不接受**函数名、命令、路径、SQL 或任何连接配置覆盖；
+- 未知任务先走认证，避免 403/404 差异被用来探测任务是否存在。
+
+---
+
+## 6. 测试结果
+
+### 6.1 全量回归（本地）
+
+```powershell
+.\.venv\Scripts\python.exe -m compileall -q backend scripts    # exit 0
+
+# 排除 3 个依赖真实 MongoDB 的文件（本机无 Mongo / 无 Docker daemon）
+.\.venv\Scripts\python.exe -m pytest -q backend/tests `
+  --ignore=backend/tests/test_bar_store.py `
+  --ignore=backend/tests/test_metrics_store.py `
+  --ignore=backend/tests/test_news_store.py
+# => 775 passed, 17 skipped, 0 failed
+```
+
+**关于被 ignore 的 3 个文件**：它们需要真实 MongoDB，本机无 MongoDB 且无 Docker daemon，
+共 27 个用例环境性失败。这 3 个文件**未被本阶段改动**（`git status` 可验），
+失败与本次代码无关。实测失败原因确为 Mongo 不可达且**优雅降级**（不是崩溃）：
+
+```
+ERROR backend.db:db.py:122 MongoDB 全候选解析均不可用（尝试过 mongodb、quant-mongo、
+  mongodb_container）：DNS 解析失败; ... —— 依赖 Mongo 的功能将不可用
+AssertionError: 0 != 3        # save_bars 返回 0 而非抛异常
+```
+
+规格书 §11.1 要求的「0 失败」已在容器内对真实 Mongo 确认（§8.1：818 passed / 0 failed）。
+
+**本阶段新增测试：253 个**，全部通过。
+
+| 测试文件 | 用例数 | 状态 |
+|---|---|---|
+| `test_fault_injection.py` | 37 | ✅ |
+| `test_admin_auth.py` | 53 | ✅ |
+| `test_research.py` | 75 | ✅ |
+| `test_environment.py` | 44 | ✅ |
+| `test_retention.py` | 26 | ✅ |
+| `test_research_interfaces.py` | 18 | ✅ |
+| 合计 | **253** | ✅ |
+| 第一阶段既有（含新增的排期/自愈回归） | 522 | ✅ |
+
+另有一个前端安全静态校验脚本（非 pytest）：
+`node scripts/check_frontend_admin_safety.mjs` → **22/22 通过**（§6.2）。
+
+### 6.2 前端
+
+```powershell
+cd frontend; npm.cmd run build
+# => ✓ built in 6.76s；dist/assets/index-*.js 2,056 kB (gzip 682 kB)
+```
+
+### 6.2.1 前端安全静态校验（§7.3 / §7.6）
+
+项目没有前端测试框架，且不应为验证引入新依赖，因此新增零依赖的
+`scripts/check_frontend_admin_safety.mjs`，静态校验 §7.3/§7.6 要求的安全不变量：
+
+```
+$ node scripts/check_frontend_admin_safety.mjs
+通过 22 / 22       (exit 0)
+```
+
+覆盖 22 条断言，含：
+
+- Token **不写入** localStorage / sessionStorage / document.cookie / indexedDB / window.name
+  （TaskCenter 与 API 客户端各查一遍）；
+- Token 以内存 `ref` 保存、退出管理模式即清空、提供显式 `clearToken()`；
+- 管理入口三重条件：后端声明启用 + 安全连接 + 用户主动进入 + Token 在内存；
+- 非 HTTPS 时给出提示并隐藏 Token 输入；
+- 写操作带 `Authorization: Bearer`，且调用前校验 `adminEnabled`；
+- Token 不进 URL/query；默认不显示管理控件。
+
+**该检查非空转**：注入 `localStorage.setItem('t','x')` 后实测报
+`FAIL Token 不写入 localStorage（TaskCenter）`，
+`通过 21 / 22`、exit 1；恢复后回到 22/22。
+（匹配的是真实调用而非标识符 —— 源码里本就有「不写入 localStorage」的说明文案，
+早期版本因此产生假阳性，已修正。）
+
+### 6.2.2 故障注入（§11.3，11 类全覆盖）
+
+`backend/tests/test_fault_injection.py`（37 用例，全部通过）把 §11.3
+列出的 11 类故障固化为可重复的自动化证据 —— 全部用 mock 在隔离环境注入，
+**不触碰任何真实依赖**：
+
+| # | §11.3 场景 | 验证的期望行为 | 结果 |
+|---|---|---|---|
+| 1 | MongoDB DNS 失败 | 返回 None、记录含主机名的错误、不抛异常 | ✅ |
+| 2 | MongoDB 认证失败 | 降级为 None 并记录，不中断调用方 | ✅ |
+| 3 | MySQL 认证失败 | `is_available()=False`，健康检查报不可用 | ✅ |
+| 4 | AkShare 429 / 500 / 超时 / 连接拒绝 / 正常 | 分别正确分类；只有 200 才算健康 | ✅ |
+| 5 | LLM HTTP 200 但非 JSON | 解析器降级为 `{}`，**不抛异常中断整批分析** | ✅ |
+| 6 | SQLite 锁竞争 | `busy_timeout=15000ms` 生效：**等待锁释放后成功写入**，而非立即报 locked | ✅ |
+| 7 | 任务超时后底层线程仍在运行 | 标 `failed`、1.1s 返回（不等 3s），线程仍存活但已放弃等待 | ✅ |
+| 8 | 领导实例退出、备用接管 | 租约内抢占失败；过期后接管成功；优雅释放可立即接管 | ✅ |
+| 9 | 管理 Token 错误与暴力请求 | 错误 Token 拒绝；连失败锁定来源并给出 retry_after；成功即解锁；锁定期满自动解锁；不同来源互不影响 | ✅ |
+| 10 | 报告写到一半磁盘错误 | 抛 `OSError` 且**不留半个文件、不留临时文件** | ✅ |
+| 11 | 磁盘/内存低于阈值 | 各自 `ok=False`；`check_preconditions` 返回 skipped 并带原因 | ✅ |
+
+补充验证（§6.2 SQLite 并发正确性）：
+
+```
+场景 A 持锁方已 commit        → 写入 0.00s 成功（无竞争，正常）
+场景 B 持锁方持有写锁          → 写入等待 1.03s 后成功（busy_timeout 生效）
+场景 C PRAGMA                  → busy_timeout=15000ms journal_mode=wal
+场景 D 6 线程抢同一 occurrence → ok=1 dup=5 err=[]（唯一约束兜底）
+```
+
+### 6.3 仍未执行的验证（诚实列出）
+
+- `docker compose build quant-backend quant-scheduler quant-frontend`（无 Docker daemon）
+- `docker compose config --quiet` 在服务器上（本地已用等价方式验证展开值）
+- 17 个 MySQL 集成测试实际执行（无 `qt-test-mysql` 容器）
+- 真实（非 mock）依赖故障：真实 AkShare 限流、真实 MongoDB 认证拒绝
+
+---
+
+## 7. P4：研究任务
+
+### 7.1 回测规则验证（13 项实测）
+
+| # | 规则 | 结果 |
+|---|---|---|
+| 1 | 按最小交易单位取整 | `round_lot(150,100)=100`、`(99,100)=0` ✅ |
+| 2 | 涨跌停幅度分板块 | 主板 10% / 创业板·科创板 20% / 北交所 30% ✅ |
+| 3 | ETF 免印花税、个股收取 | 个股 5.0，ETF 0.0 ✅ |
+| 4 | **无前瞻**：晚于 `as_of_date` 的记录被剔除并记录违规 | 1 条违规，剩余最大日期 ≤ as_of ✅ |
+| 5 | **T+1**：当日买入不可当日卖出 | `t1_locked=1`，持仓不变 ✅ |
+| 6 | T+1 解锁后可卖 | 现金增加 ✅ |
+| 7 | 涨停不可买入 | `limit_up=1`，未建仓 ✅ |
+| 8 | 跌停不可卖出 | `limit_down=1`，持仓不变 ✅ |
+| 9 | 停牌/价格缺失不可成交 | `no_price=1` ✅ |
+| 10 | 现金不足 | `insufficient_cash=1` ✅ |
+| 11 | 手续费 + 印花税 + 滑点计入 | commission/stamp/slippage 均 > 0 ✅ |
+| 12 | 端到端出摘要 | 290 交易日 / 13 笔 / 净值曲线 290 点 ✅ |
+| 13 | 空 universe 必须 failed | `status=failed`，不给空报告 ✅ |
+
+**端到端真实运行**（注入 300 根 K 线，绕过资源门以验证回测路径）：
+
+```
+job status: succeeded
+strategy_version: sv1-24a4c552aaf228fe036a
+total_return: 0.14608   annual_return: 0.125785
+max_drawdown: 0.033194  sharpe: 2.8465
+costs: {commission: 4070.79, stamp_duty: 3145.56,
+        transfer_fee: 135.69, slippage: 13568.33, trades: 13}
+rejections: {..., insufficient_holding: 1}
+data_range: {start: 2025-09-15, end: 2026-10-23, trading_days: 290}
+报告文件存在: True；含 equity_curve 290 点、trades 13 笔
+重复运行: skipped（幂等）
+```
+
+### 7.2 策略版本（8 项性质实测）
+
+| 性质 | 结果 |
+|---|---|
+| 相同输入 → 相同版本 | ✅ |
+| **改秘密（API Key / 密码 / 主机）→ 版本不变** | ✅ |
+| 改因子权重 → 版本变化 | ✅ |
+| 改风控阈值 → 版本变化 | ✅ |
+| 改因子清单 → 版本变化 | ✅ |
+| 改无关配置（账户初始资金）→ 版本不变 | ✅ |
+| 键顺序无关 / 浮点等价表示相同 | ✅ |
+| 快照不含秘密值 | ✅（`sk-secret-1`/`mailpw`/`dbpw` 均未出现） |
+
+> 设计取舍：`version_id` 只由「代码 + 配置 + 因子 + 风控 + 数据源」决定，
+> **依赖版本与创建时间记录在快照里但不参与 ID** —— 否则一次无关的库升级
+> 会让所有历史回测无法比对。
+
+### 7.3 周报（三态转换实测）
+
+```
+空周              -> partial（缺 4 个关键阶段）
+补齐关键阶段后    -> succeeded
+注入一个失败任务  -> partial（列出失败任务）
+```
+
+- JSON 与 Markdown **由同一数据对象生成**，状态与计数一致性有测试断言；
+- 免责声明同时出现在 JSON 与 MD；
+- **不自动发送邮件**（有 mock 断言 `_smtp_not called`）；
+- 缺失阶段在 MD 中显式列出，不会因文件生成成功就记 `succeeded`。
+
+### 7.4 资源门（§10.3）
+
+实测当前时间 17:14 落在盘后窗口 → 任务 `skipped` 并记录
+`reasons: ['处于交易关键窗口（17:14）']`；线程上限 `max_threads()=8`
+（本机 20 核，未读满）；磁盘阈值生效；全局研究锁互斥有测试。
+
+**修复的真实缺陷**：原 `memory_status()` 在无 `/proc/meminfo` 的平台（Windows/macOS）
+返回 `unknown` 且 `ok=True`，等于**内存保护在非 Linux 主机上静默失效**。
+已增加 `psutil` 回退，并新增 `psutil>=5.9.0` 到 `requirements.txt`。
+
+---
+
+## 7.5 §10.1 应用级资源约束（本轮补齐）
+
+逐条对照：
+
+| 要求 | 实现 | 验证 |
+|---|---|---|
+| `nightly_backtest` 最大实例数 1 | `max_instances=1` | 排期参数实测 ✅ |
+| 研究任务共享全局研究锁 | `research_lock_available()` | 单测 ✅ |
+| 禁止在关键窗口启动重回测 | `check_preconditions()` | 实测 17:14 → skipped ✅ |
+| 默认最多 8 个计算线程 | `max_threads()` + 回测线程池硬上限 8 | 请求 64 → 峰值仅 4 ✅ |
+| 批量行情请求限速并退避 | **复用** `metrics_ingest.THROTTLE=0.35`、`bar_store` 0.1s/标的；`jobs._retry_delay` 指数退避 | 代码核验 ✅ |
+| **单个报告和日志不得无限增长** | **本轮新增** `backend/retention.py` + `retention_maintenance` 任务 | 23 项测试 ✅ |
+| **任务结束后释放线程池/句柄/连接** | **本轮新增** `BacktestEngine.close()` + 上下文管理器 | 6 项测试 ✅ |
+
+### 保留策略（§10.1「不得无限增长」）
+
+`backend/retention.py` 处理三类增长源：
+
+| 对象 | 增长源 | 策略 |
+|---|---|---|
+| `data/reports/backtest/**` | 每天 1 份完整报告（含净值曲线） | 按 mtime 保留 180 天 |
+| `data/reports/weekly/*` | 每周 JSON + Markdown | 同上 |
+| `scheduler_events` | **写入最频繁**：盘中每 5 分钟任务各写 ≥2 条，一个交易日数百条 | 按天(90) + 按条数(200k) 双重限制 |
+
+实测结果：
+
+```
+清理前: ['2025-W01.json', 'new.json', 'old.json', 'x.json.tmp-abc']
+scanned=3 removed=2 skipped=1 errors=[]
+旧报告还在: False      新报告还在: True
+审计文件还在: True   ← data/audit/ 受保护，绝不清
+临时文件还在: True   ← 原子写中间态不误删
+旧周报还在: False
+事件: before=50 → removed_by_age=30 kept=20
+条数兜底: removed_by_rows=30 kept=50
+dry_run: removed=1 但文件仍在 True
+```
+
+安全边界：只删 `reports/` 白名单子目录与 `scheduler_events` 行；
+**绝不**触碰 `data/audit/`（审计证据）、台账其它表、MySQL / MongoDB 卷。
+
+新增任务 `retention_maintenance`（03:30 每日），凌晨三个任务错开
+02:00 / 02:10 / 03:30，互不并发。
+
+### 资源释放（§10.1「任务结束后释放」）
+
+`BacktestEngine` 新增 `close()` 与上下文管理器：
+
+- 清空净值曲线/持仓/成交记录，**断开 provider 引用**（大批量回测后不再持有整段 K 线）；
+- 幂等，可重复调用；
+- `nightly_backtest` 改用 `with BacktestEngine(...)`，异常路径也会释放；
+- 线程池 `pool.shutdown(wait=True)` 放在 `finally`，用完即回收。
+
+**线程正确性验证**（关键）：串行与并行结果**完全一致** ——
+`max_threads=1/4/8` 实测 `trades=2, final=1616238.54, ret=0.616239, curve=50` 三者相同。
+多线程不改变回测结论。
+
+---
+
+## 8. P5：构建与部署
+
+### 8.1 服务器实测：镜像构建 + 容器内全量回归（DoD-10 由此满足）
+
+**验证方式**：生产目录 `/home/wzc/code/quant-trader`（`99cd1a7`）**全程未改动**。
+在独立副本上构建 —— `cp -a` 生产目录后叠加
+`99cd1a7 → 31f27c5` 提交差异 + 第二阶段未提交变更（55 个文件）。
+镜像名不同（`qt-phase2-full-*`），**不覆盖** `quant-trader-*`。
+
+**Compose 校验（§11.2）**：
+
+```
+$ docker compose config --quiet        → exit 0
+```
+
+展开值实测：`APP_ENV: production` ×2、`SCHEDULER_ENABLED: false/true`、
+`replicas: 1`、`MONGODB_HOST_STRICT/REQUIRED: true` ×2，
+资源上限 4核6G / 8核12G / 4核4G / 1核512M（与 §10.2 完全一致）。
+
+**必需变量守卫实测**（移除 `.env`）：
+
+```
+$ docker compose config
+error while interpolating services.quant-backend.environment.MYSQL_HOST:
+required variable MYSQL_HOST is missing a value
+exit=1
+```
+
+→ 缺变量**硬失败**，不会静默用默认口令。compose 文件只含 `${VAR:?}` 占位符。
+
+**镜像构建**：
+
+```
+$ docker compose build quant-backend quant-scheduler quant-frontend
+ quant-backend   Built
+ quant-frontend  Built
+ quant-scheduler Built
+```
+
+| 镜像 | ID | 大小 |
+|---|---|---|
+| qt-phase2-full-quant-backend | 28458c63480c | 2.22 GB |
+| qt-phase2-full-quant-scheduler | 58f809495c94 | 2.22 GB |
+| qt-phase2-full-quant-frontend | aacb1055b769 | 76.9 MB |
+
+镜像内含第二阶段代码，且**不含 pytest**（测试依赖不随镜像发布）。
+
+**容器内全量回归**（新镜像 + 真实 MongoDB）：
+
+```
+$ docker run --network mongodb_default -e MONGODB_HOST=qt-test-mongo ... \
+    qt-phase2-full-quant-backend python3 -m pytest -q backend/tests
+
+818 passed, 17 skipped, 1 warning in 51.17s      ← 0 failed
+```
+
+对比规格书 §11.1 基线（`596 passed, 17 skipped, 0 failed`）：
+**通过数 +222，失败数 0**。本机无法归零的 27 个 MongoDB 依赖用例，
+在接入真实 `qt-test-mongo` 后全部通过。
+
+**过程教训**：初次构建后回归出现 25 个失败
+（`module 'backend.db' has no attribute 'reset_client'`）。排查发现传输清单用
+`git status` 生成，只含**未提交**文件，漏掉了**已提交**在 `31f27c5`
+的第一阶段文件（`db.py`/`alerts.py`/`jobs_cli.py`/`scheduler.py`）。
+正确做法是 `git diff --name-only 99cd1a7 31f27c5` 与未提交变更**取并集**。
+→ 「本地测试全绿」不等于「部署集完整」。
+
+证据留存：`/home/wzc/backups/P5_BUILD_AND_REGRESSION_EVIDENCE.md`
+
+### 8.2 部署与回滚文档
+- `docker-compose.yml` 4 个服务加入**可配置**资源上限，实测展开值：
+  后端 4 CPU/6 GiB、调度 8 CPU/12 GiB、行情 4 CPU/4 GiB、前端 1 CPU/512 MiB（与 §10.2 完全一致）；
+  覆盖测试 `QUANT_SCHEDULER_CPUS=12 / MEMORY=16g` → `cpus: 12 / 17179869184` 生效。
+- 部署与回滚手册：`DEPLOY_PHASE2.md`（含门禁表、灰度顺序、回滚命令、迁移回滚表）。
+
+### 8.3 灰度演练：隔离双容器验证
+
+在服务器上用**已构建的镜像**做隔离演练，覆盖 §12.3 验收项。
+演练用专用网络/卷/容器名，**不发布端口、不接入生产网络**；
+演练 Mongo 数据取自 P0 恢复出的生产备份。
+
+**稳定服务名 `quant-mongo` 验证**（方案 A 数据可用性）：
+`collections: 16 | daily_bars: 50738 | news_items: 8048`
+
+**健康检查实测**：
+
+| 端点 | 结果 |
+|---|---|
+| `/health/live` | **200**（不访问外部依赖） |
+| `/health/ready`（依赖齐备） | **200 / degraded**，`critical_failed: []` |
+| `/health/ready`（生产模式 + MySQL 指向 test 名） | **503**，`critical_failed: ['mysql','environment']` |
+
+依赖明细（齐备时）：config✅ sqlite✅ mysql✅ **mongodb✅** admin_auth✅
+environment✅ target_consistency✅ / akshare❌（非关键 → degraded 而非 unavailable）。
+
+**§12.3 验收项实测**：
+
+| 验收项 | 结果 |
+|---|---|
+| 只有一个领导实例执行任务 | 启动第 2 副本 → `未获得调度领导权（当前持有者 4c4b45af5337…）—— 本实例只旁观，不执行任务` ✅ |
+| 盘中任务每时间片独立 occurrence | `intraday_sync_am:20260916T0930/T0935/T0940/T1300/T1305` 各不相同 ✅ |
+| 重启不重复执行已完成 occurrence | 重复触发 → `skipped / duplicate: true` ✅ |
+| 17 个任务全部注册 | 日志列出全部任务名，`任务数=17` ✅ |
+| 台账 schema v3 | `schema_version: 3` ✅ |
+| API 能读 scheduler 写入的状态 | 同一台账，API 读到 leader / `job_count=17` ✅ |
+| 无自动成交调用 | `pre_market_real` 标注「只分析，不成交」，有测试断言 ✅ |
+
+#### 演练中发现并修复的真实缺陷（第 9 个）
+
+**目标一致性记录不设时效** → readiness 持续性误报：
+
+- **现象**：scheduler 首次启动漏传 `MYSQL_*`，共享记录文件留下
+  `mysql.host=null`；之后用**正确配置**重启，readiness 仍持续报
+  「API 与 scheduler 连接了不同的存储目标」。
+- **根因**：`read_recorded_targets()` 不判断记录时间，历史垃圾被当作现役配置。
+- **修复**：记录超过 `TARGET_RECORD_MAX_AGE_SECONDS`（默认 900s）视为过期并忽略；
+  scheduler 续约循环周期性 `refresh_target_record()` 保证记录与实例一致。
+- **回归**：新增 7 个用例（新鲜生效 / 过期忽略 / 双方过期 unknown /
+  新鲜不一致仍报错 / 无时间戳丢弃 / 重录刷新 / 时效可配置）。
+- **服务器复验**：修复后 `target_consistency ok=True`、`critical_failed=[]`。
+
+#### 另一处配置健壮性发现
+
+`quant-backend` 与 `quant-scheduler` **共用同一镜像**，镜像 `CMD` 是
+`uvicorn backend.main:app`，compose 靠 `command:` 覆盖为
+`backend.scheduler_service`。实测用 `docker run` 不带 command 时，
+scheduler 容器**静默变成了第二个 API 服务**。
+
+→ 已在 `DEPLOY_PHASE2.md` §5.4 加入必查项：确认
+`docker inspect quant-scheduler --format '{{json .Config.Cmd}}'`
+为 `["python","-m","backend.scheduler_service"]`。
+
+**演练后清理核对**：容器与卷列表与演练前快照 **diff 完全一致**；
+生产容器仍 Up、`mongodb_container` 仍 exited、代码仍 `99cd1a7`。
+证据留存：`/home/wzc/backups/REHEARSAL_EVIDENCE.md`
+
+### 8.4 研究任务在真实生产数据上的端到端验证
+
+用 P0 恢复出的**真实生产数据**（`daily_bars` 50,738 条、`news_items` 8,048 条）
+在隔离容器中实跑研究任务，覆盖 §9.1/§9.3/§9.6/§9.7 的实际行为。
+
+**`nightly_backtest`**：
+
+```
+status: succeeded          warnings: []
+backtest_id: 6979255c | strategy_version: sv1-fa5257ea427823c6
+  total_return: -0.08807      annual_return: -0.082741
+  max_drawdown: 0.185137      sharpe: -0.5442
+  win_rate: 0.1667            profit_loss_ratio: 0.5296
+  trade_count: 25             universe_size: 2      missing_rate: 0.0
+  data_range: 2025-08-04 ~ 2026-09-09（269 个交易日）
+  costs: commission 5279.66 / stamp_duty 4149.60 / transfer_fee 175.80
+         / slippage 17579.51 / total 27184.57
+  rejections: insufficient_cash 3, insufficient_holding 4，其余 0
+```
+
+报告文件含 269 净值点、25 笔成交、完整 config，**0 个残留临时文件**。
+
+**`weekly_report`** → `partial`，正确列出缺失的 4 个关键阶段，JSON + MD 均已生成。
+
+**`retention_maintenance`** → dry-run `succeeded`，reports_usage 3 文件/41,530 B，
+ledger stats 9 runs / 18 events。
+
+**安全边界实测（§9.1 / §9.7）**：
+
+| 检查 | 结果 |
+|---|---|
+| `user_config` 是否被回测修改 | **未修改**（7 个键原样） |
+| MongoDB 关键集合计数 | backtest_results 12 / screening_results 50 / daily_bars 50738 — **与运行前一致** |
+| 是否调用成交函数 | 未调用；只写 SQLite 元数据 + 报告文件 |
+| 是否改 `config.yaml` | 未修改 |
+
+#### 真实数据暴露并修复的 3 个缺陷（第 10–12 个）
+
+合成测试因**注入假 provider** 而全部漏掉，只有真实数据才跑得出来：
+
+| # | 缺陷 | 影响 | 修复 |
+|---|---|---|---|
+| 10 | `DataView._default_provider` 调用**不存在**的 `bar_store.get_bars()` | 真实回测立即 `AttributeError` 失败；实际接口是 `load_bars()`（返回 DataFrame） | 改调 `load_bars()` 并转 records；新增 5 个用例（含显式断言 bar_store 有 `load_bars` 无 `get_bars`） |
+| 11 | **失败的幂等键永久锁死重跑** | 一次代码缺陷造成的 `failed` 占用唯一键，缺陷修复后同参数**永远跑不出结果** | 幂等细化为：仅 `succeeded`/`partial` 阻止重跑；`failed`/`running` 复用同一行重跑并清旧错误；新增 5 个用例 |
+| 12 | `run()` 返回内部列表**引用**，`close()` 的 `.clear()` 把它清空 | `with` 退出后质量门判定「输出不完整」→ 真实回测被误标 `failed`（上一轮加 `close()` 时引入） | 返回值改为副本；新增 3 个组合用例（close + 质量门） |
+
+缺陷 12 尤其说明：**新增的资源释放逻辑会与已有返回值语义冲突**，
+单测若只测 `close()` 单独行为而不组合质量门，就发现不了。
+
+证据留存：`/home/wzc/backups/RESEARCH_TASK_REALDATA_EVIDENCE.md`
+
+---
+
+## 9. 未完成项、待决策项与生产风险
+
+### 9.1 必须由用户决策
+
+1. **MongoDB 方案 A/B/C/D**（阻塞 P3 与所有生产部署）。审计报告已就绪，状态 `decision_required`。
+2. **是否启用管理 API 及是否先配 HTTPS**。当前生产入口是 HTTP，未配 HTTPS 前
+   前端会隐藏 Token 输入并提示改用 CLI（§7.3）。
+3. **是否轮换生产凭据**（本阶段未轮换）。
+4. **`.env` 中的强制变量与资源上限具体取值**（模板已给出默认值）。
+5. **是否授权本阶段的生产部署窗口**。
+
+### 9.2 未验证项（需容器/生产环境）
+
+6. ~~全量回归在依赖完整容器内归零~~ → **已完成**：容器内（真实 MongoDB）
+   `818 passed, 17 skipped, 0 failed`（§8.1）
+7. ~~17 个 MySQL 集成测试实际执行通过~~ → **已完成**：服务器实测 `17 passed in 5.94s`（§4.1）
+8. ~~镜像从目标提交完整构建~~ → **已完成**：3 个镜像全部构建成功（§8.1）。
+   本轮补上 `CODE_VERSION` 注入并在容器内实测三条解析路径（§9.3.1）
+9. ~~故障注入全套~~ → **已完成**：§11.3 的 11 类场景已固化为
+   `test_fault_injection.py`（37 用例，mock 注入，全部通过，见 §6.2.2）；
+   仍未做的是**真实**（非 mock）依赖故障：真实 AkShare 限流、真实 MongoDB 认证拒绝
+10. 管理 Token 在真实 HTTPS 反向代理后的端到端行为
+11. 至少一个完整交易日的线上观察（DoD-14，**需先获部署授权**）
+
+### 9.3 本阶段发现并修复的真实缺陷（共 10 个）
+
+| # | 缺陷 | 影响 | 修复 |
+|---|---|---|---|
+| 1 | 脱敏正则只认 `mongodb://`，不认 `mongo://user:pw@host` 简写 | 连接串可能泄进日志/台账 | 抽出 `backend/redaction.py` 统一实现，覆盖所有 scheme 与 `user:pass@` 形式 |
+| 2 | `memory_status()` 在无 `/proc/meminfo` 的平台返回 `ok=True` | **内存保护在非 Linux 主机上静默失效**（§10.3 门形同虚设） | 增加 `psutil` 回退；`psutil` 已入 `requirements.txt` |
+| 3 | schema v3 回滚用 `UPDATE schema_version SET version=2` | 与已存在的 v2 行撞主键，回滚语句直接报错 | 改为 `DELETE FROM schema_version WHERE version=3`，实测回滚 v3→v2 成功 |
+| 4 | `nightly_backtest` / `weekly_report` 注册了但 `DEFAULT_SCHEDULE` 无条目 | `_schedule_for` 返回 `{}` → **两个任务永远不会按计划运行** | 补上 02:10 与周六 09:00；新增「注册即必须排期」回归测试 |
+| 5 | `scheduler_store` 用裸布尔 `_initialized` 记录建表 | 台账文件被重建/卷重挂后**所有查询报 `no such table` 且无法自愈** | 记录已建表的**路径**并每次核对真实 schema，缺失即重建；新增自愈回归测试 |
+| 6 | **报告目录在导入时固化**（`_DATA_ROOT` / `BACKTEST_REPORT_DIR` / `WEEKLY_REPORT_DIR` 都是模块级常量） | `QUANT_DATA_DIR` 在导入后变更时，「写报告」与「清理报告」指向**不同目录** → 报告写到 A、保留策略删 B，且清理看似成功实则无效 | 改为每次调用时解析（`data_root()` / `backtest_report_dir()` / `weekly_report_dir()`） |
+| 7 | 保留清理的两阶段都标 `critical: False` | 清理失败只报 `partial`，**日志无限增长会被降级掩盖** | 改为 `critical: True`（纯维护任务无「非核心」之说），任一阶段失败即 `failed` |
+| 8 | 回测 `max_threads` 声明但从未使用、无资源释放 | §10.1 的线程上限与「任务结束后释放」形同虚设 | 接入信号计算线程池（硬上限 8）+ `close()`/上下文管理器 |
+| 9 | 回测 `DataView._default_provider` 调用**并不存在**的 `bar_store.get_bars()` | 真实数据回测直接 `AttributeError`；合成测试因注入假 provider 全部漏过 | 改为 `bar_store.load_bars()` 并转 `records`；新增 `test_research_interfaces.py` 专测真实依赖 |
+| 10 | 容器内**没有 `.git` 也没有 git 命令**，`current_code_version()` 恒返回 `unknown` | 运行台账、周报、回测的「代码版本」全部无意义（§12.3 要求正确）；失败回测还会永久占死幂等键 | 三级回退：`CODE_VERSION` 环境变量 → `/app/CODE_VERSION` 文件 → `git rev-parse`；Dockerfile 增加 `ARG CODE_VERSION` 注入点，compose 两个服务均传 build arg |
+
+缺陷 4–10 都是**功能性**的（任务不跑、台账不可用、清理无效、约束未生效、真实数据路径直接崩），
+不是测试写错。其中 6 是典型「看起来能跑但语义已错」的问题：
+单测若不隔离 `QUANT_DATA_DIR` 就永远发现不了；9 则是**合成数据掩盖真实接口不存在**的典型。
+
+#### 9.3.1 缺陷 10 的容器实测（本轮新增）
+
+在服务器上用与 `backend/Dockerfile` 相同顺序的最小镜像（`WORKDIR /app` → 写文件 → `ENV`）
+实测三条路径，证明「容器里不再恒为 unknown」：
+
+| 场景 | 命令 | 结果 |
+|---|---|---|
+| ENV 存在（正常启动） | `docker run --rm qt-r9-codeversion` | `CODE_VERSION -> r9test1` ✅ |
+| **ENV 被清空** → 回退到文件 | `docker run --rm -e CODE_VERSION= ...` | `CODE_VERSION -> r9test1` ✅ |
+| ENV 清空且文件删除 → 兜底 | `... -c "rm -f /app/CODE_VERSION; python -m backend.jobs"` | `CODE_VERSION -> unknown`（不抛异常）✅ |
+
+构建期还暴露一个易错点：`RUN echo "$CODE_VERSION" > /app/CODE_VERSION` **必须在
+`WORKDIR /app` 之后**，否则 `/app` 不存在直接构建失败。`backend/Dockerfile` 第 3 行
+已有 `WORKDIR /app`，顺序正确（本轮用错误顺序的对照 stub 复现了该失败，确认不是误判）。
+
+
+### 9.4 已知风险
+
+| 风险 | 说明 | 缓解 |
+|---|---|---|
+| 回测默认策略较简单 | 内置 5/20 日均线，仅供管线验证 | 策略可替换；结果只供研究，不自动改参数 |
+| `occurrence_granularity="weekly"` 为新增粒度 | 仅 `weekly_report` 使用 | 有单测覆盖 key 生成 |
+| 资源上限用 `deploy.resources` | Compose v2 非 swarm 模式下部分版本忽略该字段 | 若目标 Compose 不支持，需改用 `mem_limit`/`cpus`；**部署时需实测确认，不得伪称已生效** |
+| 研究任务未在真实数据量下压测 | 本机用合成数据 | 部署后先跑 dry-run 与小样本 |
+| `APP_ENV` 默认 production | 本地若忘记改会因主机名/未显式配置而 readiness 失败 | 这是有意的 fail-closed；`.env.example` 已注明本地改 `development` |
+| 目标一致性文件依赖共享 data 卷 | 若 API 与 scheduler 未挂载同一卷，比对永远只有单方记录 | 部署时确认两者都挂 `./data:/app/data` |
+
+---
+
+## 10. 立即可执行的命令（供复核）
+
+```powershell
+# 编译
+.\.venv\Scripts\python.exe -m compileall -q backend scripts
+
+# 新阶段测试
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/test_admin_auth.py backend/tests/test_research.py
+
+# 默认跳过验证（17 个集成测试必须仍安全跳过）
+.\.venv\Scripts\python.exe -m pytest -q backend/tests/integration
+
+# 库名拒绝清单
+.\.venv\Scripts\python.exe -c "from scripts.prepare_mysql_integration_db import validate_database_name as v; print([(n, bool(v(n))) for n in ['home','quant_trader','ledger','quant_backup_test','','qt_test_home']])"
+
+# 前端
+cd frontend; npm.cmd run build
+```

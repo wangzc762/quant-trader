@@ -71,6 +71,21 @@ async def lifespan(app: FastAPI):
     storage.init_db()
     cfg = get_config()
     storage.init_account(cfg["account"]["initial_cash"])
+    # 环境与存储目标守卫（规格书 §8.2）：生产误连测试实例必须立刻可见，
+    # 而不是等数据写错地方才发现。
+    try:
+        from backend import environment
+        env = environment.current_env()
+        problems = environment.environment_violations()
+        environment.record_target("api")
+        if problems:
+            logger.error("环境配置违规（readiness 将失败）: %s", "；".join(problems))
+        else:
+            target = environment.mongo_summary()
+            logger.info("运行环境=%s，MongoDB 目标=%s:%s/%s",
+                        env, target["host"], target["port"], target["database"])
+    except Exception as e:
+        logger.warning("环境守卫初始化失败: %s", e)
     _load_api_keys_from_mongo()
     from backend.engine.analysis_logger import mark_stale_runs
     mark_stale_runs()   # 上个进程遗留的 running 日志运行标记为已中断

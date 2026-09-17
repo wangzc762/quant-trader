@@ -14,6 +14,10 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        # 代码版本写进镜像（§12.3：日报/周报/回测要带正确提交号）。
+        # 部署时用：QT_CODE_VERSION=$(git rev-parse --short HEAD) docker compose build
+        CODE_VERSION: ${QT_CODE_VERSION:-unknown}
     container_name: quant-backend
     restart: unless-stopped
     ports:
@@ -32,6 +36,9 @@ services:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai
       LOG_LEVEL: INFO
+      # 运行环境守卫（规格书 §8.2）：production 下主机名含 test 会让 readiness 失败。
+      # 默认 production —— 生产 Compose 必须显式声明，漏配比误配更危险。
+      APP_ENV: ${APP_ENV:-production}
       # 调度领导权归 quant-scheduler；API 容器不注册任务，避免多 worker/重启重复注册。
       SCHEDULER_ENABLED: "false"
       # 凭据一律走 .env（已被 .gitignore 忽略）。用 ${VAR:?} 形式：缺失时
@@ -68,6 +75,14 @@ services:
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "3" }
+    # 资源上限（规格书 §10.2）：首次灰度上限，不是性能目标。
+    # 全部可配置 —— 服务器同时跑着 Home Assistant / Immich 等家庭服务，
+    # 量化任务不得独占 CPU、内存或磁盘 I/O。
+    deploy:
+      resources:
+        limits:
+          cpus: "${QUANT_BACKEND_CPUS:-4}"
+          memory: ${QUANT_BACKEND_MEMORY:-6g}
 
   # ── 行情代理：所有上游请求都从这里出去 ──────────────────────────
   # 熔断退避、按接口换源都在这一层，后端只管调它。
@@ -94,6 +109,12 @@ services:
     logging:
       driver: json-file
       options: { max-size: "20m", max-file: "2" }
+    # 资源上限（§10.2）：行情代理只做转发，4 核 4 GiB 足够
+    deploy:
+      resources:
+        limits:
+          cpus: "${QUANT_AKSHARE_CPUS:-4}"
+          memory: ${QUANT_AKSHARE_MEMORY:-4g}
 
   # ── Vue 3 前端（nginx 静态服务 + 反向代理）─────────────────────
   quant-frontend:
@@ -112,6 +133,12 @@ services:
     logging:
       driver: json-file
       options: { max-size: "20m", max-file: "2" }
+    # 资源上限（§10.2）：前端只是 nginx 静态服务
+    deploy:
+      resources:
+        limits:
+          cpus: "${QUANT_FRONTEND_CPUS:-1}"
+          memory: ${QUANT_FRONTEND_MEMORY:-512m}
 
   # ── 独立调度容器（规格书 §6.1）─────────────────────────────────
   # 复用后端镜像/代码/配置/卷，但只由它持有调度领导权。
@@ -121,6 +148,8 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        CODE_VERSION: ${QT_CODE_VERSION:-unknown}
     container_name: quant-scheduler
     restart: unless-stopped
     command: ["python", "-m", "backend.scheduler_service"]
@@ -136,6 +165,7 @@ services:
       PYTHONPATH: /app:/ta
       TZ: Asia/Shanghai
       LOG_LEVEL: INFO
+      APP_ENV: ${APP_ENV:-production}
       SCHEDULER_ENABLED: "true"
       SCHEDULER_HEARTBEAT_FILE: /app/data/scheduler.heartbeat
       MONGODB_HOST: ${MONGODB_HOST:?MONGODB_HOST 未设置，请在 .env 中配置}
@@ -159,9 +189,14 @@ services:
       - quant-net
       - mongodb_default
       - mysql_default
-    # 只允许一个副本：单实例是架构前提，不是性能调优
+    # 只允许一个副本：单实例是架构前提，不是性能调优。
+    # 资源上限（§10.2）：调度容器要跑夜间回测，给到 8 核 12 GiB。
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "${QUANT_SCHEDULER_CPUS:-8}"
+          memory: ${QUANT_SCHEDULER_MEMORY:-12g}
     healthcheck:
       # 自杀检测：进程活着且最近心跳正常
       test: ["CMD", "python", "-m", "backend.scheduler_service", "--healthcheck"]

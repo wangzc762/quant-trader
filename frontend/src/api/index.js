@@ -87,11 +87,18 @@ export const api = {
   getSchedulerRun:     (runId)       => http.get(`/scheduler/runs/${runId}`),
   getSchedulerMetrics: ()            => http.get('/scheduler/metrics'),
   getSchedulerAlerts:  ()            => http.get('/scheduler/alerts'),
-  // 写接口默认被后端关闭（项目暂无可靠认证）；仅在显式启用时才可用
-  triggerSchedulerJob: (jobId, dryRun = true) =>
-    http.post(`/scheduler/jobs/${jobId}/run`, { dry_run: dryRun }),
-  enableSchedulerJob:  (jobId)       => http.post(`/scheduler/jobs/${jobId}/enable`),
-  disableSchedulerJob: (jobId)       => http.post(`/scheduler/jobs/${jobId}/disable`),
+  // 写接口默认被后端关闭（规格书 §7.1）；开启时需要 Bearer 认证。
+  // Token 由调用方从**内存**传入，不在此模块持久化。
+  triggerSchedulerJob: (jobId, dryRun = true, opts = {}) =>
+    http.post(`/scheduler/jobs/${jobId}/run`,
+              { dry_run: dryRun, ...(opts.reason ? { reason: opts.reason } : {}) },
+              { headers: opts.headers || {} }),
+  enableSchedulerJob:  (jobId, opts = {}) =>
+    http.post(`/scheduler/jobs/${jobId}/enable`, {},
+              { headers: opts.headers || {} }),
+  disableSchedulerJob: (jobId, opts = {}) =>
+    http.post(`/scheduler/jobs/${jobId}/disable`, {},
+              { headers: opts.headers || {} }),
 }
 
 export function createWS(onMessage) {

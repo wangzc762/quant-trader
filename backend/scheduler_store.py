@@ -162,11 +162,35 @@ def get_conn():
     """连接台账数据库。WAL + busy timeout，短事务。
 
     首次调用会自动建表 —— 所有公开函数都走这里，调用方不需要记得先 init_db。
+
+    `_initialized` 记录的是**哪个路径**已经建过表，而不是一个裸布尔：
+    数据库文件被重建（卷重挂、测试换路径）时布尔仍为 True，
+    于是 `no such table` 会一直报下去。这里每次都核对实际 schema。
     """
-    if not _initialized:
-        init_db()
+    _ensure_ready()
     with _raw_conn() as conn:
         yield conn
+
+
+def _ensure_ready() -> None:
+    """确保当前 DB_PATH 的表已存在。路径变化或表缺失时重新建表。"""
+    global _initialized_path
+    if _initialized_path != str(DB_PATH):
+        init_db()
+        return
+
+    # 同一路径也可能被外部重建（删文件、换卷），核对一次真实 schema
+    try:
+        with _raw_conn() as conn:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+                " AND name='scheduled_job_runs'").fetchone()
+            if row is None:
+                logger.warning("台账表缺失（文件被重建？），重新建表: %s", DB_PATH)
+                init_db()
+    except sqlite3.Error as e:
+        logger.warning("台账 schema 核对失败，尝试重建: %s", e)
+        init_db()
 
 
 @contextmanager
@@ -188,7 +212,8 @@ def _raw_conn():
         conn.close()
 
 
-_initialized = False
+# 已建表的 DB 路径（不是布尔：路径变了就必须重建）
+_initialized_path: str | None = None
 _init_lock = __import__("threading").Lock()
 
 
@@ -199,7 +224,7 @@ def ensure_initialized() -> None:
 
 def init_db() -> None:
     """建表（幂等）。用 _raw_conn，避免与 get_conn 的自动建表递归。"""
-    global _initialized
+    global _initialized_path
     with _raw_conn() as conn:
         conn.executescript(_SCHEMA)
         row = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
@@ -209,7 +234,7 @@ def init_db() -> None:
                 "INSERT OR REPLACE INTO schema_version(version, applied_at) VALUES (?,?)",
                 (SCHEMA_VERSION, _now_iso()),
             )
-    _initialized = True
+    _initialized_path = str(DB_PATH)
     logger.debug("调度台账就绪: %s (schema v%s)", DB_PATH, SCHEMA_VERSION)
 
 
@@ -310,13 +335,8 @@ def _redact(text: Optional[str]) -> Optional[str]:
     """错误信息脱敏：不允许密码/Token/连接串落库（规格书 §10.1）。"""
     if not text:
         return text
-    import re
-    out = str(text)
-    out = re.sub(r"(?i)\b(mongodb(?:\+srv)?|mysql|redis|postgres(?:ql)?)://[^\s\"']+", "***", out)
-    out = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+", r"\1 ***", out)
-    out = re.sub(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)\b\s*[=:]\s*\S+",
-                 r"\1=***", out)
-    return out[:2000]
+    from backend.redaction import redact
+    return redact(text, max_length=2000)
 
 
 def get_run(run_id: str) -> Optional[dict]:

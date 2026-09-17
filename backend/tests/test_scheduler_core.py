@@ -50,6 +50,34 @@ class LedgerSchemaTest(_LedgerTestCase):
     def test_schema_version_recorded(self):
         self.assertEqual(self.st.schema_version(), self.st.SCHEMA_VERSION)
 
+    def test_recreates_tables_when_db_file_deleted(self):
+        """回归：台账文件被删除/重建后必须自动重新建表。
+
+        曾用裸布尔 _initialized 记录「已建表」，文件被重建后布尔仍为 True，
+        于是所有查询报 `no such table` 且无法自愈 ——
+        卷重挂、测试换路径、运维误删都会踩到。
+        """
+        import os as _os
+        self.st.start_run("j1", "o1", "system")   # 确保表已建
+        # 删除文件（含 WAL/SHM），模拟卷重挂或误删
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                _os.unlink(self._tmp.name + suffix)
+            except OSError:
+                pass
+        # 再次使用：应自动重建，而不是抛 no such table
+        run_id = self.st.start_run("j1", "o2", "system")
+        self.assertTrue(run_id)
+        self.assertIsNotNone(self.st.get_run(run_id))
+
+    def test_schema_check_does_not_lose_data(self):
+        """核对 schema 不应清空已有数据。"""
+        run_id = self.st.start_run("j1", "keep", "system")
+        self.st.finish_run(run_id, "succeeded")
+        with self.st.get_conn() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM scheduled_job_runs").fetchone()[0]
+        self.assertEqual(n, 1)
+
     def test_wal_mode_enabled(self):
         """WAL 是并发读写的前提（§6.2）。"""
         with self.st.get_conn() as conn:

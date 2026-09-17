@@ -12,14 +12,24 @@
 实盘边界（§7.3 / §8.4）：实盘任务只生成建议，**绝不**调用 trade_buy/trade_sell，
 输出里显式带 `execution_allowed=False`。
 """
+import json
 import logging
+import os
 from datetime import datetime, timezone, timedelta
 
+from backend.config import get_config
 from backend.jobs import (MODE_REAL, MODE_SIM, MODE_SYSTEM, Job, JobResult,
                           register)
 
 logger = logging.getLogger(__name__)
 SHANGHAI = timezone(timedelta(hours=8))
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _stage(stages: dict, name: str, fn, *, critical: bool, dry_run: bool = False):
@@ -462,6 +472,358 @@ def _job_chip_monthly_check(ctx):
                      summary={"stages": stages, "date": str(today)})
 
 
+# ── 夜间回测（规格书 §9.3）─────────────────────────────────────────────────
+
+def _default_universe() -> tuple:
+    """标的池：**执行日前已经存在的快照**（§9.3）。
+
+    必须是自选/持仓等「当下就存在」的来源，禁止拿今天筛出的股票回填过去。
+    返回 (codes, source_label)。
+    """
+    codes: list[str] = []
+    source = "unknown"
+    try:
+        from backend.config import get_watch_codes
+        codes = [str(c) for c in (get_watch_codes() or [])]
+        source = "watchlist"
+    except Exception as e:
+        logger.debug("读取自选池失败: %s", e)
+
+    if not codes:
+        try:
+            from backend.mysql_db import get_holdings
+            codes = [str(h.get("stock_code")) for h in (get_holdings() or [])
+                     if h.get("stock_code")]
+            source = "holdings"
+        except Exception as e:
+            logger.debug("读取持仓失败: %s", e)
+
+    return tuple(dict.fromkeys(c for c in codes if c)), source
+
+
+def _job_nightly_backtest(ctx):
+    """夜间回测（§9.3）。
+
+    只有前一已结算交易日的数据完整时才执行；资源不足或处于交易窗口则
+    **跳过并记录原因**（§10.3），不算失败也不静默消失。
+    """
+    from backend.research import resources as res
+    from backend.research import store as rstore
+    from backend.research import strategy_version as sv
+    from backend.research.backtest import (BacktestConfig, BacktestEngine,
+                                           DataView, apply_quality_gates)
+
+    dry_run = bool(ctx.get("dry_run"))
+    stages: dict = {}
+
+    if not _truthy_env("NIGHTLY_BACKTEST_ENABLED", True):
+        return JobResult(status="skipped",
+                         summary={"reason": "NIGHTLY_BACKTEST_ENABLED=false"})
+
+    if dry_run:
+        stages["preconditions"] = {"status": "dry_run", "critical": True}
+        stages["backtest"] = {"status": "dry_run", "critical": True}
+        return JobResult(
+            status="succeeded",
+            summary={"stages": stages, "dry_run": True,
+                     "note": "dry_run：未实际回测"},
+            warnings=["dry_run：未实际回测"])
+
+    # 资源与前置条件门（§10.3）
+    gate = res.check_preconditions(
+        store=None, is_trading_day_fn=_safe_is_trading_day)
+    if not gate.ok:
+        logger.info("夜间回测跳过：%s", "；".join(gate.reasons))
+        return JobResult(
+            status="skipped",
+            summary={"reason": "资源或前置条件不满足", "reasons": gate.reasons,
+                     "details": gate.details},
+            warnings=gate.reasons)
+
+    if not res.research_lock_available():
+        return JobResult(status="skipped",
+                         summary={"reason": "未能获取全局研究锁"})
+    entered = True
+    try:
+        stages["preconditions"] = {"status": "succeeded", "critical": True,
+                                   "detail": gate.to_dict()}
+
+        cfg = _build_backtest_config(ctx)
+        snapshot = sv.compute_version()
+        rstore.save_strategy_version(snapshot)
+        version = snapshot["version_id"]
+
+        codes = cfg.universe
+        if not codes:
+            stages["backtest"] = {"status": "skipped", "critical": True,
+                                  "detail": "标的池为空"}
+            return JobResult(
+                status="skipped",
+                summary={"stages": stages, "reason": "标的池为空（无自选也无持仓）",
+                         "strategy_version": version},
+                warnings=["标的池为空：未执行回测"])
+
+        uh = rstore.universe_hash_of(codes)
+
+        # 幂等：同一 (版本, as_of, 池) 只跑一次（§9.1）
+        try:
+            backtest_id = rstore.start_backtest(version, cfg.as_of_date, uh)
+        except rstore.DuplicateBacktest as e:
+            stages["backtest"] = {"status": "skipped", "critical": True,
+                                  "detail": f"已存在回测 {e.backtest_id[:8]}"}
+            return JobResult(
+                status="skipped",
+                summary={"stages": stages, "backtest_id": e.backtest_id,
+                         "reason": "同一策略版本/日期/标的池已完成，幂等跳过",
+                         "strategy_version": version})
+
+        started = datetime.now(SHANGHAI).isoformat()
+        try:
+            # with 保证任务结束后释放线程池与数据引用（§10.1）
+            with BacktestEngine(cfg, data=DataView(_as_date(cfg.as_of_date))) as engine:
+                result = engine.run()
+            result = apply_quality_gates(
+                result, cfg, strategy_version_id=version,
+                calendar_trusted=_calendar_trusted())
+
+            # 大结果写文件，SQLite 只存元数据与摘要（§9.1）
+            report_path = None
+            report_sha = None
+            if result.get("summary") is not None or result.get("status") == "failed":
+                try:
+                    report = {
+                        "backtest_id": backtest_id,
+                        "strategy_version": version,
+                        "as_of_date": cfg.as_of_date,
+                        "config": {
+                            "lookback_days": cfg.lookback_days,
+                            "initial_cash": cfg.initial_cash,
+                            "slippage_bp": cfg.slippage_bp,
+                            "commission_rate": cfg.commission_rate,
+                            "stamp_duty_rate": cfg.stamp_duty_rate,
+                            "universe_source": cfg.universe_source,
+                            "universe_size": len(codes),
+                        },
+                        "status": result["status"],
+                        "summary": result.get("summary"),
+                        "warnings": result.get("warnings") or [],
+                        "reason": result.get("reason"),
+                        "equity_curve": result.get("equity_curve") or [],
+                        "trades": result.get("trades") or [],
+                    }
+                    path = rstore.backtest_report_path(backtest_id, cfg.as_of_date)
+                    text = json.dumps(report, ensure_ascii=False, indent=2,
+                                      default=str)
+                    report_sha = rstore.atomic_write_text(path, text)
+                    report_path = str(path)
+                except Exception as e:
+                    logger.warning("回测报告写出失败: %s", e)
+                    result["status"] = "failed"
+                    result["reason"] = f"报告写出失败: {type(e).__name__}"
+
+            rstore.finish_backtest(
+                backtest_id, result["status"], report_path=report_path,
+                report_sha256=report_sha, summary=result.get("summary"),
+                error_type=None if result["status"] != "failed" else "BacktestError",
+                error_message=result.get("reason"))
+
+            stages["backtest"] = {
+                "status": result["status"], "critical": True,
+                "detail": {"backtest_id": backtest_id,
+                           "report": report_path,
+                           "strategy_version": version},
+            }
+            if result.get("reason"):
+                stages["backtest"]["error"] = str(result["reason"])[:300]
+
+            return JobResult(
+                status=_overall(stages),
+                summary={"stages": stages, "backtest_id": backtest_id,
+                         "strategy_version": version,
+                         "as_of_date": cfg.as_of_date,
+                         "metrics": result.get("summary")},
+                warnings=result.get("warnings") or [],
+                metrics={"trades": (result.get("summary") or {}).get("trade_count", 0)})
+        except Exception as e:
+            logger.exception("回测执行异常")
+            rstore.finish_backtest(backtest_id, "failed",
+                                   error_type=type(e).__name__,
+                                   error_message=str(e))
+            raise
+    finally:
+        if entered:
+            res.release_research_lock()
+
+
+def _build_backtest_config(ctx):
+    """从环境与自选池构造回测配置。初始资金只用于模拟（§9.3）。"""
+    from backend.research.backtest import DEFAULT_SLIPPAGE_BP, BacktestConfig
+
+    today = datetime.now(SHANGHAI).date()
+    as_of = ctx.get("date") or _last_settled_date() or today.isoformat()
+    codes, source = _default_universe()
+
+    try:
+        cfg = get_config()
+        matching = cfg.get("matching") or {}
+        commission = float(matching.get("commission_rate", 0.00025))
+        stamp = float(matching.get("stamp_duty_rate", 0.0005))
+    except Exception:
+        commission, stamp = 0.00025, 0.0005
+
+    return BacktestConfig(
+        as_of_date=str(as_of),
+        lookback_days=_env_int("NIGHTLY_BACKTEST_LOOKBACK_DAYS", 252),
+        initial_cash=float(_env_int("NIGHTLY_BACKTEST_INITIAL_CASH", 1_000_000)),
+        slippage_bp=_env_int("NIGHTLY_BACKTEST_SLIPPAGE_BP", DEFAULT_SLIPPAGE_BP),
+        max_threads=_env_int("NIGHTLY_BACKTEST_MAX_THREADS", 8),
+        timeout_seconds=_env_int("NIGHTLY_BACKTEST_TIMEOUT_SECONDS", 7200),
+        universe=codes,
+        universe_source=source,
+        commission_rate=commission,
+        stamp_duty_rate=stamp,
+    )
+
+
+def _last_settled_date() -> str | None:
+    try:
+        from backend.engine.trade_calendar import last_settled_trading_day
+        return last_settled_trading_day()
+    except Exception:
+        return None
+
+
+def _as_date(value):
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return datetime.now(SHANGHAI).date()
+
+
+def _calendar_trusted() -> bool:
+    try:
+        from backend.jobs import calendar_trusted
+        return calendar_trusted()
+    except Exception:
+        return False
+
+
+def _safe_is_trading_day(day) -> bool:
+    try:
+        from backend.jobs import is_trading_day
+        return bool(is_trading_day(day))
+    except Exception:
+        return True
+
+
+def _truthy_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+# ── 周报（规格书 §9.6）─────────────────────────────────────────────────────
+
+def _job_weekly_report(ctx):
+    """每周报告。缺关键阶段必须 partial（§9.6）。"""
+    from backend.research import weekly_report as wr
+
+    dry_run = bool(ctx.get("dry_run"))
+    if not _truthy_env("WEEKLY_REPORT_ENABLED", True):
+        return JobResult(status="skipped",
+                         summary={"reason": "WEEKLY_REPORT_ENABLED=false"})
+
+    if dry_run:
+        return JobResult(status="succeeded",
+                         summary={"stages": {"report": {"status": "dry_run"}},
+                                  "dry_run": True},
+                         warnings=["dry_run：未生成报告"])
+
+    stages: dict = {}
+    try:
+        info = wr.generate(ctx.get("week"))
+    except Exception as e:
+        logger.exception("周报生成失败")
+        stages["report"] = {"status": "failed", "critical": True,
+                            "error": f"{type(e).__name__}: {e}"[:300]}
+        return JobResult(status="failed", summary={"stages": stages},
+                         warnings=["周报生成失败"])
+
+    payload = info["payload"]
+    status = payload["status"]          # succeeded / partial
+    stages["report"] = {"status": status, "critical": True,
+                        "detail": {"iso_week": info["iso_week"],
+                                   "json": info["json_path"],
+                                   "md": info["md_path"]}}
+
+    return JobResult(
+        status=status,
+        summary={"stages": stages, "iso_week": info["iso_week"],
+                 "json_path": info["json_path"], "md_path": info["md_path"],
+                 "missing_stages": payload["summary"]["missing_stages"],
+                 "note": "未自动发送邮件（§9.6）"},
+        warnings=payload.get("warnings") or [],
+    )
+
+
+# ── 保留清理（规格书 §10.1）───────────────────────────────────────────────
+
+def _job_retention_maintenance(ctx):
+    """报告与台账的保留清理。
+
+    规格书 §10.1：「单个报告和日志不得无限增长」。
+    `scheduler_events` 写入最频繁（盘中任务每次至少 2 条），
+    必须定期清理，否则一年累积数十万行。
+    """
+    from backend import retention
+
+    dry_run = bool(ctx.get("dry_run"))
+    stages: dict = {}
+
+    if dry_run:
+        preview = retention.prune_all(dry_run=True)
+        stages["retention"] = {"status": "dry_run", "critical": False,
+                               "detail": {"reports_removed":
+                                          preview["reports"]["removed"],
+                                          "events_would_keep":
+                                          preview["events"]["kept"]}}
+        return JobResult(status="succeeded",
+                         summary={"stages": stages, "dry_run": True,
+                                  "preview": preview},
+                         warnings=["dry_run：未实际删除"])
+
+    result = retention.prune_all()
+    # 保留清理是纯维护任务，没有「非核心」之说：两个阶段任一失败，
+    # 整体就是 failed —— 否则日志无限增长会被 partial 掩盖（§10.1）。
+    stages["reports"] = {
+        "status": "succeeded", "critical": True,
+        "detail": {"removed": result["reports"]["removed"],
+                   "freed_mb": round(result["reports"]["freed_bytes"] / 1024 / 1024, 2)},
+    }
+    if result["reports"].get("errors"):
+        stages["reports"]["status"] = "failed"
+        stages["reports"]["error"] = "; ".join(result["reports"]["errors"])[:300]
+
+    stages["events"] = {
+        "status": "succeeded", "critical": True,
+        "detail": {"removed_by_age": result["events"]["removed_by_age"],
+                   "removed_by_rows": result["events"]["removed_by_rows"],
+                   "kept": result["events"]["kept"]},
+    }
+    if result["events"].get("error"):
+        stages["events"]["status"] = "failed"
+        stages["events"]["error"] = result["events"]["error"]
+
+    return JobResult(
+        status=_overall(stages),
+        summary={"stages": stages, "ledger": result.get("ledger"),
+                 "reports_usage": result.get("reports_usage")},
+        metrics={"events_kept": result["events"]["kept"],
+                 "reports_removed": result["reports"]["removed"]},
+    )
+
+
 # ── 注册 ────────────────────────────────────────────────────────────────────
 
 def register_all():
@@ -524,6 +886,22 @@ def register_all():
             mode=MODE_SYSTEM, description="筹码因子月检（当月首个交易日）",
             schedule_hint="当月首个交易日 16:30", timeout_seconds=1800,
             misfire_grace_seconds=86400, occurrence_granularity="monthly"),
+        # ── 第二阶段：研究任务（规格书 §9）──────────────────────────────
+        Job(job_id="nightly_backtest", func=_job_nightly_backtest,
+            mode=MODE_SYSTEM, description="夜间回测（只供研究，不自动改参数）",
+            schedule_hint="02:10 每日检查", timeout_seconds=7200,
+            read_only=False, misfire_grace_seconds=3600,
+            occurrence_granularity="daily"),
+        Job(job_id="weekly_report", func=_job_weekly_report,
+            mode=MODE_SYSTEM, description="周报（JSON+Markdown，不自动发送）",
+            schedule_hint="周六 09:00", timeout_seconds=900,
+            read_only=True, misfire_grace_seconds=21600,
+            occurrence_granularity="weekly"),
+        # 规格书 §10.1：报告与日志不得无限增长
+        Job(job_id="retention_maintenance", func=_job_retention_maintenance,
+            mode=MODE_SYSTEM, description="报告与台账保留清理",
+            schedule_hint="03:30 每日", timeout_seconds=1200,
+            read_only=False, misfire_grace_seconds=7200),
     ]
 
     for job in specs:
