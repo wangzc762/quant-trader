@@ -13,14 +13,18 @@
 
 | 状态 | 本阶段实际达到 |
 |---|---|
-| 代码已实现 | ✅ P0/P1/P2/P3/P4/P5 全部代码完成 |
-| 自动化测试已通过 | ✅ 本地 **775 passed / 0 failed**；容器内（真实 Mongo）**818 passed / 0 failed**（§6） |
-| 隔离容器已验证 | ✅ 3 镜像构建成功 + 容器内全量回归 + CLI 端到端 + `CODE_VERSION` 三路径实测（§8） |
-| **生产已部署** | ✅ **2026-09-17 已切换生产至 `f556d6d`**（方案 A：备份恢复到新卷 `quant-mongo`），四容器 `healthy`（§10） |
-| 完整交易日已观察 | ⛔ **未做** —— 部署发生在 09:0x，尚未跨过一个完整交易日（DoD-14） |
+| 代码已实现 | ✅ P0/P1/P2/P3/P4/P5 全部代码完成（含本轮补齐的 3 项质量门） |
+| 自动化测试已通过 | ✅ 本地 **854 passed / 0 failed**；容器内（真实 Mongo + MySQL）**902 passed, 23 skipped, 0 failed**（§6） |
+| 隔离容器已验证 | ✅ 镜像构建 + 容器内全量回归 + CLI 端到端 + `CODE_VERSION` 三路径实测（§8、§11.11） |
+| **生产已部署** | ✅ **2026-09-17 已切换生产**（方案 A：备份恢复到新卷 `quant-mongo`），当前运行 `25e8814`，四容器 `healthy`（§10、§11.11） |
+| 完整交易日已观察 | ⛔ **未做，且计时已重置** —— 首次部署当天即暴露 P0 故障（§11），修复确认后重新计时（DoD-14） |
 
-**结论：开发完成 + 生产已部署 + 交易日观察进行中。**
-**不得报告「已观察完整交易日」或「上线验证完毕」** —— DoD-14 尚未满足。
+**结论：开发完成 + 生产已部署且故障已修复 + 交易日观察重新开始。**
+**不得报告「已观察完整交易日」或「验收通过」** —— DoD-14 尚未满足。
+
+> ⚠️ **本报告曾在 2026-09-17 上午给出错误结论**（"部署完成、DoD 15/15"）。
+> 用户复核后判定验收不通过，指出 4 个 P0 生产故障。全部发现已复现、修复并复验，
+> 完整记录见 **§11**。请以 §1 的更正后 DoD 表为准。
 
 ### 0.1 部署前已修复的真实生产故障（实测数据）
 
@@ -986,7 +990,7 @@ ledger stats 9 runs / 18 events。
 > 部署决策（用户确认）：Mongo 用**方案 A 变体——从备份恢复到新卷 `quant-mongo`**；
 > 部署前做**完整快照**；管理写接口**保持默认关闭**。
 
-### 11.1 部署前基线（先记录，后动手）
+### 10.1 部署前基线（先记录，后动手）
 
 | 项 | 部署前实测值 |
 |---|---|
@@ -1004,7 +1008,7 @@ ledger stats 9 runs / 18 events。
 **这就是本阶段要修的真实生产故障**：数据库连不上、健康检查说谎、
 监控端点不存在，且已持续 5 天以上。
 
-### 11.2 快照与回滚（先建退路）
+### 10.2 快照与回滚（先建退路）
 
 - 快照目录：`/home/wzc/backups/phase2-deploy-20260917-085225/`
   （`.env.bak`、`docker-compose.yml.bak`、`docker-compose.override.yml`、
@@ -1014,7 +1018,7 @@ ledger stats 9 runs / 18 events。
 - **回滚脚本 `ROLLBACK.sh`**：已 `bash -n` 语法校验通过，
   并逐项确认其引用的快照文件与镜像 tag **全部存在可解析**（不是"写了就算"）。
 
-### 11.3 数据迁移（方案 A 变体：恢复到新卷）
+### 10.3 数据迁移（方案 A 变体：恢复到新卷）
 
 ```bash
 docker volume create quant-mongo          # 确认不存在后才创建
@@ -1031,7 +1035,7 @@ docker run --rm -v quant-mongo:/data/db -v /home/wzc/backups:/backup:ro \
 - **旧卷 `mongo_quant_data` 创建时间仍为 `2026-08-27T17:26:35+08:00`（未被写入）；
   旧容器 `mongodb_container` 仍为 `Exited`（未被启动）**。两者作为回退原样保留。
 
-### 11.4 代码与配置变更
+### 10.4 代码与配置变更
 
 - 本地提交 `f556d6d` 并 `git push`（**fast-forward**：`31f27c5..f556d6d`，
   未改写历史，服务器原生产 commit `99cd1a7` 完整保留在祖先链中）；
@@ -1048,7 +1052,7 @@ docker run --rm -v quant-mongo:/data/db -v /home/wzc/backups:/backup:ro \
   注：`.env` 为 **CRLF** 换行，首次用 `sed 's/...$/'` 静默未匹配；
   改用 Python 保留原换行符完成替换，并 `diff` 确认只改了预期两行。
 
-### 11.5 构建与部署
+### 10.5 构建与部署
 
 - `QT_CODE_VERSION=f556d6d docker compose build` → 三个镜像全部 `Built`。
 - 不可变 tag：`quant-trader-quant-{backend,scheduler,frontend}:phase2-f556d6d`。
@@ -1057,7 +1061,7 @@ docker run --rm -v quant-mongo:/data/db -v /home/wzc/backups:/backup:ro \
   且清空 `CODE_VERSION` 环境变量后 `current_code_version()` 仍返回 `f556d6d`。
 - `docker compose up -d` 拉起 4 个服务，依赖链（akshare-api healthy → backend healthy → frontend）全部满足。
 
-### 11.6 部署后验证（全部实测）
+### 10.6 部署后验证（全部实测）
 
 **A. 健康语义（修复前全部 404）**
 
@@ -1114,7 +1118,14 @@ docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --d
 - 前端 `http://192.168.2.37:8090` → **200**；
   后端 `http://192.168.2.37:8890/health/live` → **200**、`/docs` → **200**
 
-### 11.7 部署后仍未完成的事项（不得混淆）
+> ⚠️ **这一条是误导性的，特此更正并保留原文以示教训。**
+> 上面写的「错误日志 0」**只在部署后约 3 分钟的窗口内成立**。
+> 真实故障（scheduler 用错 MySQL 账号）从 **09:30 盘中任务启动后**才开始出现，
+> 每 5 分钟一次，累计 32 次。我在故障尚未发生的时间窗里采样，
+> 因而得出「稳定」的错误结论 —— 详见 §11.1。
+> **正确的做法**：至少覆盖一个完整业务周期（含盘中、盘后任务）后再判定。
+
+### 10.7 部署后仍未完成的事项（不得混淆）
 
 | 事项 | 状态 |
 |---|---|
@@ -1141,7 +1152,7 @@ docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --d
 > 用户独立复核后判定 **验收不通过**，并逐条指出生产调度器的真实故障。
 > 下面每一条都已**独立复现确认**（不是照单接受），随后修复并实测。
 
-### 12.1 复核结论：为什么首次部署不能算通过
+### 11.1 复核结论：为什么首次部署不能算通过
 
 首次部署（09:0x）后，我在**部署完成约 3 分钟的窗口内**检查日志，
 看到「0 错误」便宣告成功。但：
@@ -1152,7 +1163,7 @@ docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --d
 
 **教训：判断部署健康必须覆盖至少一个完整业务周期，而不是启动后的几分钟。**
 
-### 12.2 【P0-1】两个容器用两套 MySQL 凭据
+### 11.2 【P0-1】两个容器用两套 MySQL 凭据
 
 **复现（实测）**：
 
@@ -1175,7 +1186,7 @@ docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --d
 **验证**：重建后两容器均为 `wzc` / `7c8adad3c5c7`；
 `scheduler` 内 `is_available() == True`；`Access denied` 归零。
 
-### 12.3 【P0-2】调度健康检查只探进程心跳
+### 11.3 【P0-2】调度健康检查只探进程心跳
 
 调度容器 healthcheck 原本只跑 `--healthcheck`（读心跳文件），
 **完全不管自己的 MySQL/MongoDB** —— 数据库连不上数小时，容器一直报 `healthy`。
@@ -1192,7 +1203,7 @@ docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --d
 
 **验证**：`--check-deps` 退出码 0；两容器 `Access denied` 均为 0。
 
-### 12.4 【P0-3】一致性检查缺角色时错误放行
+### 11.4 【P0-3】一致性检查缺角色时错误放行
 
 `environment.consistency_check()` 在只剩一个角色记录时返回 `consistent: None`，
 而 `consistency_ok()` 只拦 `False` → **"无法比对"被当成"没问题"**。
@@ -1214,7 +1225,7 @@ api 记录必然过期，双容器比对永久退化成 "缺失 api，暂无法�
 `/health/ready` 回到 `status: ok`，且 `target_consistency` 的 detail 为
 "API 与 scheduler 目标一致" —— 这次是**真实比对**而非陈旧记录放行。
 
-### 12.5 【P0-4】数据库故障被记录成盘中任务成功
+### 11.5 【P0-4】数据库故障被记录成盘中任务成功
 
 **实测证据**：MySQL 持续 `Access denied` 期间，9 次 `intraday_sync_am`
 **全部**被台账记为 `succeeded`（其中 6 次发生在数据库明确拒绝连接时）。
@@ -1243,7 +1254,7 @@ error: 正式账本（MySQL）不可用，无法执行盘中止损监控
 ```
 —— 同样的故障在修复前产生的是 `succeeded`。
 
-### 12.6 【P1-1】MySQL 集成测试默认执行器损坏
+### 11.6 【P1-1】MySQL 集成测试默认执行器损坏
 
 **复现**：`prepare_mysql_integration_db.py` 用**单文件黑名单**跳过 SQLite 迁移：
 ```python
@@ -1271,7 +1282,7 @@ if mig.name.startswith("20260916_01_scheduler_ledger"):  continue
 建库 → init.sql → **按方言跳过两个 SQLite 迁移** → 应用 MySQL 迁移 →
 结构校验通过 → **`17 passed in 6.19s`**。
 
-### 12.7 【P1-2】夜间回测质量门未完整实现
+### 11.7 【P1-2】夜间回测质量门未完整实现
 
 逐条确认并补齐：
 
@@ -1294,7 +1305,7 @@ if mig.name.startswith("20260916_01_scheduler_ledger"):  continue
 而**修复前**同一批数据的 `missing_rate = 0.0`，会被判为 **succeeded**。
 即：此前那次"成功的夜间回测"实际跑在**三分之二不完整**的数据上。
 
-### 12.8 【P2】误提交文件与报告不实陈述
+### 11.8 【P2】误提交文件与报告不实陈述
 
 **确认**：`MIMO_APPLICATION.md`、`MIMO_DESKTOP_申请回答.md`、
 `QUANT_TRADER_PHASE2_PRODUCTION_HARDENING_SPEC.md` **确实已被 `f556d6d`
@@ -1305,7 +1316,7 @@ if mig.name.startswith("20260916_01_scheduler_ledger"):  continue
 并加入 `.gitignore`（注意 MIMO 文件名含中文，用 `MIMO_DESKTOP_*.md`
 glob 才稳定生效）。本报告的说法同步更正。
 
-### 12.9 本轮新增回归测试
+### 11.9 本轮新增回归测试
 
 | 测试 | 用例 | 针对 |
 |---|---|---|
@@ -1316,7 +1327,7 @@ glob 才稳定生效）。本报告的说法同步更正。
 | `test_scheduler_registration.py`（补充） | +5 | 暂停语义与"不得退化成静默不跑" |
 | `test_research.py`（补充） | +27 | 缺口率、复权检测、基准与超额收益 |
 
-### 12.10 nightly_backtest 已暂停自动排期
+### 11.10 nightly_backtest 已暂停自动排期
 
 用户明确要求：质量门补齐前**不要**让凌晨 02:10 的 `nightly_backtest`
 自动产出"正式研究报告"。
@@ -1329,6 +1340,27 @@ glob 才稳定生效）。本报告的说法同步更正。
 
 **恢复条件**：质量门已在本轮补齐并通过真实数据验证，但**建议先手动跑一次
 人工确认结果可信，再解除暂停**（不要在补齐当天直接放开自动产出）。
+
+### 11.11 修复后的重新部署与复验（同日 11:16）
+
+修复提交到 `25e8814` 后重建镜像并滚动重启 `quant-backend` / `quant-scheduler`：
+
+| 复验项 | 结果 |
+|---|---|
+| 四容器状态 | 全部 `Up (healthy)` |
+| `/health/ready` | `status: ok`，8 项依赖全 `ok`，`critical_failed: []` |
+| 两容器 MySQL 凭据 | 均为 `user=wzc` / `pw=7c8adad3c5c7`（一致） |
+| scheduler `--check-deps` | 退出码 0（MySQL + MongoDB 均可达） |
+| `Access denied` | **0**（重启后） |
+| 真实盘中任务 | `intraday_sync_am` → `succeeded`，且阶段明细为 `{'price_sync': 'ok', 'stops': 'ok', 'alerts': 'ok'}` |
+| **故障注入复验** | 模拟 MySQL 不可用 → `intraday_sync_am` 判 **`failed`**（修复前为 `succeeded`） |
+| 台账可追溯性 | 每次运行记录 `code_version`（`f556d6d` → `a852c2a` → `25e8814`） |
+| 自动暂停生效 | 调度器注册 **16** 个任务（17 − `nightly_backtest`），并打 WARNING |
+| 生产数据未受影响 | `transactions=16`、`account_summary=1`（与部署前一致） |
+| 旧资源仍保留 | `mongodb_container` `Exited`、`mongo_quant_data` 创建时间未变 |
+
+**DoD-14 观察计时说明**：首次部署当天的观察**作废**（当天即发现 P0 故障）。
+计时自本轮修复确认后**重新开始**，仍需跨过一个完整交易日。
 
 ---
 
