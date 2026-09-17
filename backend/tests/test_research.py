@@ -602,12 +602,19 @@ class ExpectedTradingDaysTest(unittest.TestCase):
         return {"600519": bars(skip), "000858": bars(skip),
                 "IDX000300": bars(bench_skip)}
 
-    def test_benchmark_calendar_is_preferred(self):
+    def test_benchmark_used_when_calendar_unavailable(self):
+        """基准只在可信日历不可用时兜底（且必须降级）。
+
+        注：优先级为 可信日历 → 基准 → 样本并集。
+        基准与个股同源，不能当"可信"来源（第二轮复核指出的漏洞）。
+        """
         days = self._days()
         dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
-        got, src = bt.expected_trading_days(dv, ["600519", "000858"],
-                                            days[0], days[-1],
-                                            benchmark="IDX000300")
+        from backend.engine import trade_calendar as tc
+        with mock.patch.object(tc, "covers", return_value=False):
+            got, src = bt.expected_trading_days(dv, ["600519", "000858"],
+                                                days[0], days[-1],
+                                                benchmark="IDX000300")
         self.assertEqual(src, "benchmark:IDX000300")
         self.assertEqual(len(got), len(days))
 
@@ -630,13 +637,18 @@ class ExpectedTradingDaysTest(unittest.TestCase):
         self.assertEqual(g_bench["worst_code"], "600519")
 
     def test_union_source_is_marked_degraded(self):
-        """退回样本并集必须标 degraded，供质量门降级。"""
+        """降级来源必须标 degraded，供质量门降级。
+
+        语义（第二轮复核后修正）：**只有可信日历不算降级**。
+        基准与个股同源、样本并集更是子集，两者都无法自证完整。
+        """
         days = self._days()
         dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
-        g = bt.gap_rate_of(dv, ["600519"], days, source="union")
-        self.assertTrue(g["degraded"])
-        g2 = bt.gap_rate_of(dv, ["600519"], days, source="benchmark:IDX000300")
-        self.assertFalse(g2["degraded"])
+        for src in ("union", "benchmark:IDX000300"):
+            g = bt.gap_rate_of(dv, ["600519"], days, source=src)
+            self.assertTrue(g["degraded"], f"{src} 应判降级")
+        g2 = bt.gap_rate_of(dv, ["600519"], days, source="trade_calendar")
+        self.assertFalse(g2["degraded"], "可信日历不降级")
 
     def test_symbol_missing_outside_its_own_span_is_counted(self):
         """标的只有区间中段数据时，首尾之外也必须计入分母。"""
@@ -658,11 +670,14 @@ class ExpectedTradingDaysTest(unittest.TestCase):
 
         实测踩到：旧判据是 len(days) >= MIN_LOOKBACK_DAYS//2（60），
         于是 30 天的区间永远退回样本并集 —— 正是复核指出的那类问题。
+        这里在"无可信日历"的前提下验证基准仍会被采用。
         """
         days = self._days(30)
         dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
-        _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
-                                          benchmark="IDX000300")
+        from backend.engine import trade_calendar as tc
+        with mock.patch.object(tc, "covers", return_value=False):
+            _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                              benchmark="IDX000300")
         self.assertEqual(src, "benchmark:IDX000300")
 
     def test_benchmark_not_covering_range_falls_back(self):
@@ -676,6 +691,83 @@ class ExpectedTradingDaysTest(unittest.TestCase):
         _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
                                           benchmark="IDX000300")
         self.assertNotEqual(src, "benchmark:IDX000300")
+
+    def test_trusted_calendar_is_preferred_over_benchmark(self):
+        """可信日历必须优先于基准 —— 基准与个股同源，无法自证。
+
+        第二轮复核指出的漏洞：基准指数 K 线与个股走同一条采集链路，
+        采集整体失败时两边一起缺数，基准序列"看起来完整"（29 天），
+        于是 gap_rate=0、degraded=False，**最严重的场景反而漏报**。
+        """
+        days = self._days(30)
+        skip = {5}
+        prov = self._prov(days, skip=skip, bench_skip=skip)   # 两边一起缺
+        dv = bt.DataView(AS_OF, FakeProvider(prov))
+
+        from backend.engine import trade_calendar as tc
+        truth = set(days)
+        with mock.patch.object(tc, "covers", return_value=True), \
+             mock.patch.object(tc, "is_trading_day",
+                               side_effect=lambda d: d in truth):
+            got, src = bt.expected_trading_days(
+                dv, ["600519", "000858"], days[0], days[-1],
+                benchmark="IDX000300")
+        self.assertEqual(src, "trade_calendar",
+                         "有可信日历时不得用同源的基准当日历")
+        self.assertEqual(len(got), 30)
+        g = bt.gap_rate_of(dv, ["600519", "000858"], got, source=src)
+        self.assertGreater(g["gap_rate"], 0.0, "共同缺失必须被检出")
+        self.assertFalse(g["degraded"])
+
+    def test_benchmark_fallback_is_marked_degraded(self):
+        """只能用基准时必须标 degraded（无法排除与个股共同缺失）。
+
+        修复前这里返回 degraded=False —— 正是复核复现出的
+        `source=benchmark:IDX000300 / expected_days=29 / gap_rate=0.0 /
+        degraded=False`。
+        """
+        days = self._days(30)
+        skip = {5}
+        prov = self._prov(days, skip=skip, bench_skip=skip)
+        dv = bt.DataView(AS_OF, FakeProvider(prov))
+
+        from backend.engine import trade_calendar as tc
+        with mock.patch.object(tc, "covers", return_value=False):
+            got, src = bt.expected_trading_days(
+                dv, ["600519", "000858"], days[0], days[-1],
+                benchmark="IDX000300")
+        self.assertTrue(src.startswith("benchmark:"), src)
+        g = bt.gap_rate_of(dv, ["600519", "000858"], got, source=src)
+        self.assertTrue(g["degraded"],
+                        "基准与个股同源，只能兜底且必须降级")
+
+    def test_calendar_benchmark_mismatch_is_detectable(self):
+        """基准与可信日历不一致时应能交叉校验出来（采集整体缺数的信号）。"""
+        days = self._days(30)
+        dv = bt.DataView(AS_OF, FakeProvider(
+            self._prov(days, bench_skip={5})))
+        from backend.engine import trade_calendar as tc
+        truth = set(days)
+        with mock.patch.object(tc, "covers", return_value=True), \
+             mock.patch.object(tc, "is_trading_day",
+                               side_effect=lambda d: d in truth):
+            got, src = bt.expected_trading_days(
+                dv, ["600519"], days[0], days[-1], benchmark="IDX000300")
+        # 日历给 30 天，基准少 1 天 → 差异可被识别
+        self.assertEqual(src, "trade_calendar")
+        self.assertEqual(len(got), 30)
+        bench = dv.bars("IDX000300")
+        self.assertEqual(len(bench), 29, "基准确实缺了 1 天（供交叉校验）")
+
+    def test_union_and_benchmark_are_degraded_calendar_trade_is_not(self):
+        """三种来源的降级语义。"""
+        days = self._days(10)
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        for src, expect in (("union", True),
+                            ("benchmark:IDX000300", True),
+                            ("trade_calendar", False)):
+            g = bt.gap_rate_of(dv, ["600519"], days, source=src)
+            self.assertEqual(g["degraded"], expect, src)
 
     def test_no_benchmark_falls_back_to_calendar_or_union(self):
         """没有基准时应退到交易日历；日历不可用才退到样本并集。

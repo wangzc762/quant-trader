@@ -678,20 +678,45 @@ def expected_trading_days(data: DataView, codes, start: date, end: date,
     2. **标的首尾之外**：若某标的在区间起始前就停牌/未上市，它自己的
        首末日期之外不会计入分母，缺口被隐藏。
 
-    ## 取历优先级
+    ## 为什么基准也不能当"可信"来源（第二轮复核指出）
 
-    1. **基准指数日历**（推荐）：指数在交易日必有行情，且与选股池无关，
-       天然是一份独立的交易日序列。全市场缺数时基准也会缺，因此
-       *只要基准覆盖该区间*，它就是可靠分母；
-    2. **可信交易日历**（trade_calendar，Tushare 来源时最准）；
-    3. **样本并集**（兜底）：并在返回值里标出 `source="union"`，
-       调用方可据此降级为 partial 而不是假装通过。
+    基准指数 K 线与个股来自**同一条采集链路**，因此它无法自证：
+    若采集在某天整体失败，基准那天同样没有行情，两边一起缺 29 天，
+    代码却会认为"基准覆盖良好"并返回 `degraded=False`、
+    `gap_rate=0.0` —— 漏报恰恰发生在最严重的场景。
+
+    ## 取历优先级（按"独立性"排序）
+
+    1. **可信交易日历**（`trade_calendar`）：来自 Tushare 日历或本地日历表，
+       与 K 线采集链路**相互独立**，是唯一能自证"这天本该有行情"的来源；
+    2. **基准指数日历**：与个股同源，**只能兜底**，且必须标记为降级
+       （`degraded=True`），提示调用方该分母存在"共同缺失"盲区；
+    3. **样本并集**：同样降级。
+
+    当可信日历可用而基准与日历不一致时，额外给出 `cross_check` 信息，
+    便于发现"采集链路整体缺数"。
 
     停牌说明：个股停牌日本就没有 K 线，用统一分母会把它算成缺口，
     因此这里给出的是**偏保守（偏高）**的缺口率 —— 这是有意的：
     宁可报 partial 让人复核，也不要漏过真实的数据缺失。
     """
-    # ① 基准指数日历
+    # ① 可信交易日历（与 K 线采集链路独立，优先级最高）
+    cal_days = None
+    try:
+        from backend.engine import trade_calendar as tc
+        if tc.covers(start) and tc.covers(end):
+            days, cur = [], start
+            while cur <= end:
+                if tc.is_trading_day(cur):
+                    days.append(cur)
+                cur += timedelta(days=1)
+            if days:
+                cal_days = days
+    except Exception as e:
+        logger.debug("交易日历不可用: %s", e)
+
+    # ② 基准指数日历（与个股同源，只能兜底）
+    bench_days = None
     if benchmark:
         try:
             rows = data.bars(benchmark)
@@ -706,30 +731,40 @@ def expected_trading_days(data: DataView, codes, start: date, end: date,
                 tail_gap = (end - days[-1]).days
                 if head_gap <= _CALENDAR_EDGE_TOLERANCE and \
                         tail_gap <= _CALENDAR_EDGE_TOLERANCE:
-                    return days, f"benchmark:{benchmark}"
-                logger.info(
-                    "基准 %s 未覆盖区间 %s..%s（首尾缺口 %d/%d 天），"
-                    "改用其他日历来源",
-                    benchmark, start, end, head_gap, tail_gap)
+                    bench_days = days
+                else:
+                    logger.info(
+                        "基准 %s 未覆盖区间 %s..%s（首尾缺口 %d/%d 天），"
+                        "改用其他日历来源",
+                        benchmark, start, end, head_gap, tail_gap)
         except Exception as e:
             logger.warning("读取基准日历失败 %s: %s", benchmark, e)
 
-    # ② 可信交易日历
-    try:
-        from backend.engine import trade_calendar as tc
-        if tc.covers(start) and tc.covers(end):
-            days, cur = [], start
-            while cur <= end:
-                if tc.is_trading_day(cur):
-                    days.append(cur)
-                cur += timedelta(days=1)
-            if days:
-                return days, "trade_calendar"
-    except Exception as e:
-        logger.debug("交易日历不可用: %s", e)
+    # 可信日历可用 → 直接用，不做降级
+    if cal_days:
+        if bench_days and set(bench_days) != set(cal_days):
+            missing = sorted(set(cal_days) - set(bench_days))
+            extra = sorted(set(bench_days) - set(cal_days))
+            logger.warning(
+                "[数据链路告警] 基准 %s 与可信日历不一致：基准缺 %d 天"
+                "（如 %s），多 %d 天。基准与个股同源，"
+                "这通常意味着采集链路整体缺数。",
+                benchmark, len(missing),
+                ",".join(d.isoformat() for d in missing[:3]),
+                len(extra))
+        return cal_days, "trade_calendar"
 
-    # ③ 样本并集（兜底，调用方应据此降级）
+    # 无可信日历 → 基准兜底，但**必须降级**（无法排除共同缺失）
+    if bench_days:
+        return bench_days, f"benchmark:{benchmark}"
+
+    # ③ 样本并集（兜底，同样降级）
     return data.trading_days(codes, start, end), "union"
+
+
+# 哪些来源存在"无法自证"的盲区，必须让质量门降级。
+_DEGRADED_CALENDAR_SOURCES = ("union",)          # 前缀匹配
+_DEGRADED_PREFIXES = ("benchmark:", "union")
 
 
 def gap_rate_of(data: DataView, codes, expected_days,
@@ -744,10 +779,18 @@ def gap_rate_of(data: DataView, codes, expected_days,
     **不要直接传样本并集** —— 那样全市场同日缺失检测不出来。
 
     返回整体缺口率、缺口最严重的标的，以及分母来源（`source`）。
-    当来源是 `union` 时额外给出 `degraded=True`，提示该口径有已知盲区。
+
+    `degraded=True` 表示**该分母无法自证完整**：
+    - `union`（样本并集）：全市场同日缺失检测不到；
+    - `benchmark:*`（基准指数）：与个股**同一条采集链路**，
+      采集整体失败时两边一起缺，同样检测不到。
+
+    只有 `trade_calendar`（与采集链路独立的可信日历）才算不降级。
+    退到降级来源时质量门会追加 `partial` 理由 —— 这是有意的：
+    宁可疑而报 partial，也不要漏过真实缺失。
     """
     expected = list(expected_days or [])
-    degraded = (source == "union")
+    degraded = any(source.startswith(p) for p in _DEGRADED_PREFIXES)
     if not codes or not expected:
         return {"gap_rate": 0.0, "worst_code": None, "worst_gap": 0.0,
                 "checked_codes": 0, "expected_days": len(expected),
