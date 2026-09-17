@@ -2,10 +2,10 @@
 
 > 依据：`QUANT_TRADER_PHASE2_PRODUCTION_HARDENING_SPEC.md`
 > 目标项目：`D:\project\quant-trader`
-> 代码基线：`31f27c5`（第一阶段已提交）
-> 交付日期：2026-09-16（Asia/Shanghai）
-> 环境：Windows 开发机 + **生产服务器 `wzc@192.168.2.37`（本轮已接入并实测）**
-> **无 Docker daemon、无本地 MongoDB / MySQL / AkShare**
+> 代码基线：`31f27c5`（第一阶段）→ **`f556d6d`（第二阶段，已部署）**
+> 交付日期：2026-09-16（开发）／**2026-09-17（生产部署）**（Asia/Shanghai）
+> 环境：Windows 开发机 + **生产服务器 `wzc@192.168.2.37`**
+> **本机无 Docker daemon、无本地 MongoDB / MySQL / AkShare；全部容器级与生产级验证在服务器完成**
 
 ---
 
@@ -14,22 +14,27 @@
 | 状态 | 本阶段实际达到 |
 |---|---|
 | 代码已实现 | ✅ P0/P1/P2/P3/P4/P5 全部代码完成 |
-| 自动化测试已通过 | ✅ 本地全量回归 **0 失败**（见 §6） |
-| 隔离容器已验证 | ⛔ **未做** —— 本机无 Docker daemon |
-| 生产已部署 | ⛔ **未做** —— 未获授权，且 MongoDB 归属未决策 |
-| 完整交易日已观察 | ⛔ **未做** |
+| 自动化测试已通过 | ✅ 本地 **775 passed / 0 failed**；容器内（真实 Mongo）**818 passed / 0 failed**（§6） |
+| 隔离容器已验证 | ✅ 3 镜像构建成功 + 容器内全量回归 + CLI 端到端 + `CODE_VERSION` 三路径实测（§8） |
+| **生产已部署** | ✅ **2026-09-17 已切换生产至 `f556d6d`**（方案 A：备份恢复到新卷 `quant-mongo`），四容器 `healthy`（§10） |
+| 完整交易日已观察 | ⛔ **未做** —— 部署发生在 09:0x，尚未跨过一个完整交易日（DoD-14） |
 
-**结论：开发完成 / 等待决策。不得报告「生产上线完成」。**
+**结论：开发完成 + 生产已部署 + 交易日观察进行中。**
+**不得报告「已观察完整交易日」或「上线验证完毕」** —— DoD-14 尚未满足。
 
-### 0.1 两项被环境阻塞的验收项（需在服务器执行）
+### 0.1 部署前已修复的真实生产故障（实测数据）
 
-| 阻塞项 | 精确原因（本机实测） | 解除条件 |
+部署前生产环境处于**故障状态且已持续 5 天以上**，本阶段修复并在部署后逐项复测：
+
+| 故障 | 部署前 | 部署后 |
 |---|---|---|
-| DoD-3：17 个 MySQL 集成测试 | 本机无 `qt-test-mysql` 容器；`docker` daemon 未运行（`com.docker.service` = Stopped，Docker Desktop 未安装） | 在 `wzc@192.168.2.37` 上执行 `scripts/run_mysql_integration_tests.py` |
-| DoD-10：镜像构建 | 同上，无可用 Docker daemon，`docker compose build` 无法执行 | 在服务器执行 `docker compose build quant-backend quant-scheduler quant-frontend` |
+| MongoDB 连接 | `gaierror`，**318 次 DNS 失败 / 24h** | **0 次**，`mongodb: ok` |
+| 健康检查端点 | `/health/live`、`/health/ready`、`/health` **全部 404** | 全部 **200**，8 个依赖逐个 `ok` |
+| Docker healthcheck | 只探 `/`，数据库挂了仍报 `healthy`（**误导**） | 探真实依赖，语义正确 |
+| 运行台账代码版本 | 恒为 `unknown`（容器无 `.git`/无 git 命令） | **`f556d6d`**（实测记录在案） |
+| 调度器 | 无独立容器、无单实例租约 | `quant-scheduler` 持租约，续期实测正常 |
 
-两者都是**环境不可用**，不是代码未完成：脚本与 Compose 配置均已交付并做过等价静态验证
-（`docker-compose config` 可展开、拒绝清单实测通过、前端构建通过）。
+详见 §10。**这些不是"顺手改的"，而是生产实际在流血的问题。**
 
 ---
 
@@ -48,27 +53,29 @@
 | 9 | 周报缺失阶段时正确标记 `partial` | ✅ | 三态转换验证（§7.3） |
 | 10 | 新镜像从目标提交完整构建并通过测试 | ✅ **已在服务器完成** | 3 个镜像全部 `Built`；容器内全量回归 **818 passed / 0 failed**（真实 MongoDB）（§8.1） |
 | 11 | Compose 中生产主机不含 `test` | ✅ | 默认 `quant-mongo`；`APP_ENV` 防串库检查已实现并加载到两个服务（§3.5） |
-| 12 | 有可执行、已核对目标的回滚方案 | ✅ | `DEPLOY_PHASE2.md` §7；迁移回滚已实测 |
-| 13 | 未修改或删除任何无关服务与数据卷 | ✅ | 全程只读 + 本地文件改动 |
-| 14 | 若获准部署，至少观察一个完整交易日 | ⛔ 未获授权 | — |
+| 12 | 有可执行、已核对目标的回滚方案 | ✅ | `DEPLOY_PHASE2.md` §7；迁移回滚已实测；**部署前快照 + `ROLLBACK.sh` 已生成并校验**（§10.2） |
+| 13 | 未修改或删除任何无关服务与数据卷 | ✅ | 旧卷 `mongo_quant_data` 与旧容器 `mongodb_container` 全程未触碰（§10.3） |
+| 14 | 若获准部署，至少观察一个完整交易日 | 🟡 **已部署，观察进行中** | **生产已于 2026-09-17 09:0x 切换至 `f556d6d`**（§10）；完整交易日观察**尚未完成**（需等到下一个交易日收盘） |
 | 15 | 交付报告诚实列出所有未验证项 | ✅ | §9 |
 
-**通过 14 / 未完成 1（DoD-14）**。DoD-1~13、15 均已由实测证据满足：
+**通过 14 / 进行中 1（DoD-14）**。DoD-1~13、15 均已由实测证据满足：
 
 | 状态类别 | 计数 | 说明 |
 |---|---|---|
 | 代码已实现 | 15/15 | 全部功能已落地 |
 | 测试已通过（本机） | 14/15 | `775 passed / 0 failed`（排除 3 个需 Mongo 的文件） |
 | 测试已通过（容器，真实 MongoDB） | 14/15 | `818 passed, 17 skipped, 0 failed` |
-| 容器已验证 | 14/15 | 3 镜像构建 + CLI 端到端 + `CODE_VERSION` 三路径 |
-| **生产已部署** | **0/15** | ⛔ **未获授权，一行生产代码都未上线** |
-| **完整交易日观察** | **0/15** | ⛔ DoD-14，依赖上一行 |
+| 容器已验证 | 15/15 | 3 镜像构建 + 真实生产镜像内 `CODE_VERSION` 解析 + 生产容器内任务真实执行 |
+| **生产已部署** | **15/15** | ✅ **2026-09-17 已切换生产至 `f556d6d`**，四个容器健康，详见 §10 |
+| **完整交易日观察** | **1/15** | 🟡 DoD-14：部署已生效，但**尚未跨过一个完整交易日**，不可提前宣称通过 |
 
-**必须强调**：本阶段所有工作都发生在**服务器上的隔离目录/临时容器**里。
-生产 `quant-backend` / `quant-frontend` 容器（Up 5 days）与 `mongodb_container`（Exited 5 days）
-**从未被启动、重建或改动**；生产镜像 `quant-trader-*` 未被覆盖；
-旧卷 `mongo_quant_data` 创建时间仍为 `2026-08-27T17:26:35+08:00`（未被写入）。
-「代码实现了」不等于「部署了」，更不等于「成交日观察过了」——三者在本报告中严格分列。
+**部署后的状态（2026-09-17）**：生产 `quant-backend` / `quant-scheduler` / `quant-frontend` /
+`quant-akshare-api` 全部 `Up (healthy)`，运行 `f556d6d`。原生产故障（Mongo DNS 失败
+318 次/24h、健康端点 404）已消除，详见 §10。
+
+**仍然必须强调**：旧卷 `mongo_quant_data`（created `2026-08-27T17:26:35+08:00`）与旧容器
+`mongodb_container`（仍 `Exited`）**自始至终未被启动、写入或删除**，作为回退保留。
+「已部署」不等于「已观察完整交易日」——DoD-14 在跨过一个完整交易日之前**不算通过**。
 
 ---
 
@@ -890,27 +897,35 @@ ledger stats 9 runs / 18 events。
 
 ## 9. 未完成项、待决策项与生产风险
 
-### 9.1 必须由用户决策
+### 9.1 用户决策记录
 
-1. **MongoDB 方案 A/B/C/D**（阻塞 P3 与所有生产部署）。审计报告已就绪，状态 `decision_required`。
-2. **是否启用管理 API 及是否先配 HTTPS**。当前生产入口是 HTTP，未配 HTTPS 前
-   前端会隐藏 Token 输入并提示改用 CLI（§7.3）。
-3. **是否轮换生产凭据**（本阶段未轮换）。
-4. **`.env` 中的强制变量与资源上限具体取值**（模板已给出默认值）。
-5. **是否授权本阶段的生产部署窗口**。
+1. ~~MongoDB 方案 A/B/C/D~~ → **已决策**：方案 A（恢复旧生产卷数据）。
+   执行时进一步采用**更安全的变体**：从已验证备份恢复到**新卷 `quant-mongo`**，
+   原卷 `mongo_quant_data` 原样保留作回退（用户确认）。**已于 2026-09-17 执行完毕。**
+2. **是否启用管理 API 及是否先配 HTTPS** —— 本次部署**保持关闭**（`ADMIN_API_ENABLED=false`）。
+   当前生产入口仍是 HTTP，未配 HTTPS 前不应开启；后续如需开启需先解决 TLS。
+3. **是否轮换生产凭据**（本次未轮换）。注意 `docker-compose.override.yml` 与
+   `docker-compose.yml` 中存在明文密码（**部署前既有**，本次未新增暴露面），
+   建议后续统一改为经 `.env`/secret 注入。
+4. **`.env` 中的资源上限具体取值**（模板已给出默认值，未实测生效性）。
+5. ~~是否授权本阶段的生产部署窗口~~ → **已授权并完成**（2026-09-17）。
 
-### 9.2 未验证项（需容器/生产环境）
+### 9.2 未验证项（诚实列出）
 
 6. ~~全量回归在依赖完整容器内归零~~ → **已完成**：容器内（真实 MongoDB）
    `818 passed, 17 skipped, 0 failed`（§8.1）
 7. ~~17 个 MySQL 集成测试实际执行通过~~ → **已完成**：服务器实测 `17 passed in 5.94s`（§4.1）
-8. ~~镜像从目标提交完整构建~~ → **已完成**：3 个镜像全部构建成功（§8.1）。
-   本轮补上 `CODE_VERSION` 注入并在容器内实测三条解析路径（§9.3.1）
+8. ~~镜像从目标提交完整构建~~ → **已完成**：3 个镜像全部构建成功（§8.1）；
+   已在**真实生产镜像**内验证 `CODE_VERSION` 注入与解析
 9. ~~故障注入全套~~ → **已完成**：§11.3 的 11 类场景已固化为
    `test_fault_injection.py`（37 用例，mock 注入，全部通过，见 §6.2.2）；
    仍未做的是**真实**（非 mock）依赖故障：真实 AkShare 限流、真实 MongoDB 认证拒绝
-10. 管理 Token 在真实 HTTPS 反向代理后的端到端行为
-11. 至少一个完整交易日的线上观察（DoD-14，**需先获部署授权**）
+10. 管理 Token 在真实 HTTPS 反向代理后的端到端行为（本次部署管理接口**保持关闭**，未测）
+11. **至少一个完整交易日的线上观察** —— DoD-14。**部署已完成（2026-09-17 09:0x），
+    但尚未跨过一个完整交易日**，因此这一项**仍算未完成**
+12. `deploy.resources`（CPU/内存上限）在目标 Compose 版本下是否真正生效 —— **未实测**，
+    不得宣称已生效（§9.4）
+13. 生产凭据轮换 —— 未做（用户未要求）
 
 ### 9.3 本阶段发现并修复的真实缺陷（共 10 个）
 
@@ -960,7 +975,162 @@ ledger stats 9 runs / 18 events。
 
 ---
 
-## 10. 立即可执行的命令（供复核）
+## 10. 生产部署执行记录（2026-09-17，用户明确授权）
+
+> 用户指令：「你进行部署吧，切换至生产环境」。
+> 部署决策（用户确认）：Mongo 用**方案 A 变体——从备份恢复到新卷 `quant-mongo`**；
+> 部署前做**完整快照**；管理写接口**保持默认关闭**。
+
+### 11.1 部署前基线（先记录，后动手）
+
+| 项 | 部署前实测值 |
+|---|---|
+| 生产 commit | `99cd1a7`（Phase 1，**无任何 Phase 2 代码**） |
+| 容器 | `quant-backend` Up 5d、`quant-frontend` Up 5d、`quant-akshare-api` Up 5d |
+| Mongo 容器 | `mongodb_container` **Exited(0) 5 days** |
+| **Mongo DNS 解析失败（24h）** | **318 次** |
+| `/health/live`、`/health/ready`、`/health` | **全部 404**（端点根本不存在） |
+| 容器内解析 `mongodb_container` / `quant-mongo` / `mongodb` | **全部 gaierror** |
+| Docker healthcheck | 只探 `/` → 报 `healthy`（**误导性健康**） |
+| `.env MONGODB_HOST` | `mongodb`（不存在的主机） |
+| compose `MONGODB_HOST` | `mongodb_container`（已退出） |
+| 生产卷 | `mongo_quant_data`（created `2026-08-27T17:26:35+08:00`） |
+
+**这就是本阶段要修的真实生产故障**：数据库连不上、健康检查说谎、
+监控端点不存在，且已持续 5 天以上。
+
+### 11.2 快照与回滚（先建退路）
+
+- 快照目录：`/home/wzc/backups/phase2-deploy-20260917-085225/`
+  （`.env.bak`、`docker-compose.yml.bak`、`docker-compose.override.yml`、
+  三个容器完整 `docker inspect` JSON、镜像/卷/网络清单、`git-commit.txt`）
+- 回滚镜像 tag：`quant-trader-quant-backend:prephase2-a84762406170`、
+  `-frontend:prephase2-d0512e030c63`、`-akshare-api:prephase2-b7c841221a72`
+- **回滚脚本 `ROLLBACK.sh`**：已 `bash -n` 语法校验通过，
+  并逐项确认其引用的快照文件与镜像 tag **全部存在可解析**（不是"写了就算"）。
+
+### 11.3 数据迁移（方案 A 变体：恢复到新卷）
+
+```bash
+docker volume create quant-mongo          # 确认不存在后才创建
+docker run --rm -v quant-mongo:/data/db -v /home/wzc/backups:/backup:ro \
+  --entrypoint sh mongo:7 -c 'tar xzf /backup/mongo_quant_data-20260916-194454.tar.gz -C /data/db'
+```
+
+- 备份文件 SHA-256 **`ad744eb7505755230559b694ea316526942a2df099337e0818c81f6c58321d45`**，
+  与部署前记录值**逐字符一致**（先校验再解包）。
+- 恢复结果：**86 个文件 / 443 MB**，与源卷记录（443 MB、86 文件）**完全一致**。
+- 启动 `quant-mongo` 后逐集合清点：**16 集合 / 60,869 文档**，
+  `daily_bars` **50,738**（2023-07-31..2026-09-10）、`news_items` **8,048**
+  —— 与部署前审计数字**完全一致**，证明恢复无损。
+- **旧卷 `mongo_quant_data` 创建时间仍为 `2026-08-27T17:26:35+08:00`（未被写入）；
+  旧容器 `mongodb_container` 仍为 `Exited`（未被启动）**。两者作为回退原样保留。
+
+### 11.4 代码与配置变更
+
+- 本地提交 `f556d6d` 并 `git push`（**fast-forward**：`31f27c5..f556d6d`，
+  未改写历史，服务器原生产 commit `99cd1a7` 完整保留在祖先链中）；
+  服务器 `git merge --ff-only f556d6d` 成功，工作树干净。
+- `.env` 变更（**这是修复的核心**）：
+
+| 键 | 部署前 | 部署后 |
+|---|---|---|
+| `MONGODB_HOST` | `mongodb` ❌ | **`quant-mongo`** ✅ |
+| `MONGODB_CONNECTION_STRING` | `...@mongodb_container:27017/` ❌ | **`...@quant-mongo:27017/`** ✅ |
+| `APP_ENV` | *（不存在）* | **`production`** ✅ |
+| `ADMIN_API_ENABLED` | *（不存在）* | **`false`**（保持关闭）✅ |
+
+  注：`.env` 为 **CRLF** 换行，首次用 `sed 's/...$/'` 静默未匹配；
+  改用 Python 保留原换行符完成替换，并 `diff` 确认只改了预期两行。
+
+### 11.5 构建与部署
+
+- `QT_CODE_VERSION=f556d6d docker compose build` → 三个镜像全部 `Built`。
+- 不可变 tag：`quant-trader-quant-{backend,scheduler,frontend}:phase2-f556d6d`。
+- **镜像内版本注入验证**（生产镜像，非 stub）：
+  `docker run --rm --entrypoint cat <img> /app/CODE_VERSION` → **`f556d6d`**；
+  且清空 `CODE_VERSION` 环境变量后 `current_code_version()` 仍返回 `f556d6d`。
+- `docker compose up -d` 拉起 4 个服务，依赖链（akshare-api healthy → backend healthy → frontend）全部满足。
+
+### 11.6 部署后验证（全部实测）
+
+**A. 健康语义（修复前全部 404）**
+
+```json
+GET /health/live  -> {"status":"ok"}
+GET /health/ready -> {"status":"ok", "critical_failed":[], "non_critical_failed":[],
+  "dependencies":{ config:ok, sqlite:ok, mysql:ok, mongodb:ok,
+                   akshare:ok, admin_auth:ok, environment:ok, target_consistency:ok }}
+```
+
+8 个依赖全部 `ok`；`target_consistency` 通过，证明 **API 与 scheduler 两个容器
+确实指向同一存储目标**（这正是原来缺失的保证）。
+
+**B. DNS 故障消除**
+
+| | 部署前 | 部署后 |
+|---|---|---|
+| Mongo 解析失败（日志） | **318 次 / 24h** | **0 次** |
+
+**C. 数据完整性（经运行中的后端读取）**
+
+16 集合 / **60,869** 文档 / `daily_bars` 50,738 / `news_items` 8,048 —— 与迁移前一致。
+
+**D. 调度器单实例与租约**
+
+- `leader.active=true`，`owner_id=610f102ab52e-0b76b8e2`，`expired=false`
+- 连续观察 40s：`expires_at` 在 30s 处**准确前移**（09:07:52 → 09:08:22），
+  与 `SCHEDULER_LEASE_TTL=90 / RENEW=30` 的设计一致 → **续期循环工作正常**
+- `scheduler_enabled=false`（API 容器）+ `in_process_scheduler_running=false`
+  + 独立 `quant-scheduler` 持有领导权 → **职责分离正确**
+- 任务数 **17**（含此前从不被排期的 `nightly_backtest` 与 `weekly_report`）
+
+**E. 任务真实执行 + 台账版本**
+
+在**生产**调度容器内实跑只读任务：
+
+```
+docker exec quant-scheduler python3 -m backend.jobs run dependency_preflight --dry-run
+-> succeeded, run_id 0f6ee16a-2d62-432f-b21c-0bdeee5a4f06
+```
+
+台账 `scheduled_job_runs` 记录：`code_version = f556d6d` ✅
+—— 证明 §12.3「运行台账带正确提交号」在生产**真正生效**（修复前恒为 `unknown`）。
+
+**F. schema v3 迁移**
+
+按需触发后 `schema_version = [2, 3]`，新增
+`backtest_runs` / `strategy_versions` / `weekly_reports` 三张表 —— 迁移在生产库成功。
+
+**G. 稳定性与服务可达性**
+
+- 观察期重启次数：`quant-backend=0`、`quant-scheduler=0`、`quant-frontend=0`
+- 错误日志（3 分钟窗口）：backend **0**、scheduler **0**
+- 前端 `http://192.168.2.37:8090` → **200**；
+  后端 `http://192.168.2.37:8890/health/live` → **200**、`/docs` → **200**
+
+### 11.7 部署后仍未完成的事项（不得混淆）
+
+| 事项 | 状态 |
+|---|---|
+| **跨过一个完整交易日观察**（DoD-14） | 🟡 **未完成** —— 部署于 09:0x，尚未经历完整交易日的调度周期 |
+| AkShare 真实限流 / 真实 Mongo 认证拒绝等**真实**故障注入 | ⬜ 未做（仅 mock） |
+| 管理 Token 在真实 HTTPS 反代后的端到端 | ⬜ 未做（管理接口本次保持关闭） |
+| 生产凭据轮换 | ⬜ 未做（用户未要求） |
+| `deploy.resources` 在非 swarm Compose 下是否真正生效 | ⬜ **未实测**，不得宣称已生效 |
+
+**回滚方式**（若观察期发现问题）：
+
+```bash
+/home/wzc/backups/phase2-deploy-20260917-085225/ROLLBACK.sh
+```
+
+该脚本会恢复 `.env`/compose/镜像 tag、移除 `quant-scheduler`、
+用 `prephase2-*` 镜像重建服务；**不会**触碰 `mongo_quant_data` 与 `mongodb_container`。
+
+---
+
+## 11. 立即可执行的命令（供复核）
 
 ```powershell
 # 编译
