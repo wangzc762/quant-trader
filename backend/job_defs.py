@@ -620,11 +620,14 @@ def _job_nightly_backtest(ctx):
         started = datetime.now(SHANGHAI).isoformat()
         try:
             # with 保证任务结束后释放线程池与数据引用（§10.1）
-            with BacktestEngine(cfg, data=DataView(_as_date(cfg.as_of_date))) as engine:
+            data_view = DataView(_as_date(cfg.as_of_date))
+            with BacktestEngine(cfg, data=data_view) as engine:
                 result = engine.run()
+            # 把 data 传进质量门：缺口率/复权口径/基准收益都需要原始行情，
+            # 只看 summary 无法校验（§9.5）。
             result = apply_quality_gates(
                 result, cfg, strategy_version_id=version,
-                calendar_trusted=_calendar_trusted())
+                calendar_trusted=_calendar_trusted(), data=data_view)
 
             # 大结果写文件，SQLite 只存元数据与摘要（§9.1）
             report_path = None

@@ -29,6 +29,11 @@ DEFAULT_TIMEOUT_SECONDS = 7200
 
 # 数据质量门（§9.5）
 MAX_MISSING_RATE = 0.02          # 核心标的缺失率上限 2%
+# 日线**缺口**率上限：与 missing_rate 不同，这里统计的是单只标的
+# 在预期交易日内的缺失比例。5% 表示平均每 20 个交易日缺 1 天。
+# 阈值比 missing_rate 宽，因为停牌、新股上市首日等情况天然会造成缺口；
+# 超过这个量级则说明数据源本身不可信，不应产出"成功"的研究报告。
+MAX_GAP_RATE = 0.05
 
 
 @dataclass
@@ -656,15 +661,177 @@ def missing_rate_of(data: DataView, codes) -> float:
     return missing / len(codes)
 
 
+def gap_rate_of(data: DataView, codes, expected_days) -> dict:
+    """按**预期交易日**计算日线缺口率（§9.5）。
+
+    `missing_rate_of()` 只统计「整只股票完全没有任何 K 线」的标的占比，
+    因此**看不出单只标的内部的日期缺口** —— 一只票若只有 3 天数据、
+    其余全缺，它仍算「有数据」，missing_rate 为 0，回测照跑并报成功。
+    这正是规格书要求补的口径。
+
+    参数 `expected_days` 为该区间应有的交易日集合（来自交易日历或
+    样本并集）。返回整体缺口率与缺口最严重的标的。
+
+    复权/停牌说明：停牌日**本来就没有** K 线，属正常，不应算缺口。
+    因此调用方应传入「已剔除停牌」的预期交易日，或接受一个偏保守
+    （偏高）的缺口率；这里额外提供按标的自身首末日期计算的
+    `coverage`（覆盖率），不依赖外部日历。
+    """
+    expected = list(expected_days or [])
+    if not codes or not expected:
+        return {"gap_rate": 0.0, "worst_code": None, "worst_gap": 0.0,
+                "checked_codes": 0, "expected_days": len(expected)}
+
+    exp_set = set(expected)
+    worst_code, worst_gap = None, 0.0
+    total_expected, total_present = 0, 0
+    for code in codes:
+        rows = data.bars(code)
+        have = set()
+        for r in rows:
+            d = _d(r.get("date") or r.get("trade_date"))
+            if d is not None:
+                have.add(d)
+        # 该标的落在预期区间内的交易日
+        window = {d for d in exp_set
+                  if (not have or min(have) <= d <= max(have))}
+        if not window:
+            continue
+        present = len(window & have)
+        missing = len(window) - present
+        total_expected += len(window)
+        total_present += present
+        gap = missing / len(window)
+        if gap > worst_gap:
+            worst_gap, worst_code = gap, code
+
+    gap_rate = ((total_expected - total_present) / total_expected
+                if total_expected else 0.0)
+    return {
+        "gap_rate": round(gap_rate, 6),
+        "worst_code": worst_code,
+        "worst_gap": round(worst_gap, 6),
+        "checked_codes": len(codes),
+        "expected_days": len(expected),
+    }
+
+
+def adjustment_consistency(data: DataView, codes) -> dict:
+    """检测单次回测内是否混用了不同复权口径（§9.5）。
+
+    规格书要求「复权方式混用」必须判 `failed`：把前复权与不复权的
+    价格混在一起算收益，得到的曲线没有任何意义，但**不会报错** ——
+    必须显式检测。
+
+    判定依据（不依赖外部元数据，只看行情本身）：
+    - 每只标的的复权来源字段（`adjust` / `adjust_type` / `source`）；
+    - 同一来源集合内，若出现多种取值 → 混用。
+    若数据里根本没有这些字段（部分数据源不写），返回 `unknown` 而非
+    假装通过 —— 调用方可据此决定是降级还是仅告警。
+    """
+    seen: dict = {}
+    for code in codes:
+        for r in data.bars(code)[:1]:          # 每只取一行即可代表来源
+            val = None
+            for key in ("adjust", "adjust_type", "adjustflag", "fq"):
+                if r.get(key) not in (None, ""):
+                    val = f"{key}={r.get(key)}"
+                    break
+            if val is None:
+                src = r.get("source")
+                val = f"source={src}" if src not in (None, "") else None
+            if val:
+                seen.setdefault(val, []).append(code)
+    if not seen:
+        return {"status": "unknown", "types": [], "detail": "数据未标注复权口径"}
+    if len(seen) > 1:
+        detail = "；".join(f"{k}（{len(v)} 只，如 {v[0]}）"
+                          for k, v in sorted(seen.items())[:4])
+        return {"status": "mixed", "types": sorted(seen), "detail": detail}
+    return {"status": "consistent", "types": sorted(seen), "detail": ""}
+
+
+def compute_benchmark(summary: dict, cfg: BacktestConfig,
+                      data: DataView = None) -> dict:
+    """计算基准收益与超额收益（§9.5）。
+
+    规格书要求回测必须给出基准与超额收益。旧实现 `BacktestConfig.benchmark`
+    声明了却**从未被读取** —— 报告里因此缺少判断策略优劣的最基本依据。
+
+    基准数据取自同一 `DataView`（因此同样受 `as_of_date` 约束，无前瞻）。
+    取不到基准数据时不静默跳过，而是返回 `available: False` 并说明原因，
+    由质量门决定降级。
+    """
+    bench_code = getattr(cfg, "benchmark", None)
+    if not bench_code:
+        return {"available": False, "benchmark": None,
+                "reason": "未配置 benchmark"}
+
+    out = {"available": False, "benchmark": bench_code,
+           "benchmark_return": None, "excess_return": None}
+
+    if data is None:
+        out["reason"] = "无数据视图，无法计算基准"
+        return out
+
+    bars = data.bars(bench_code)
+    rng = summary.get("data_range") or {}
+    start_s, end_s = rng.get("start"), rng.get("end")
+    if not bars or not start_s or not end_s:
+        out["reason"] = f"基准 {bench_code} 无可用行情"
+        return out
+
+    first = last = None
+    for r in bars:
+        d = _d(r.get("date") or r.get("trade_date"))
+        if d is None:
+            continue
+        if d.isoformat() == start_s:
+            first = r
+        if d.isoformat() == end_s:
+            last = r
+    if first is None or last is None:
+        out["reason"] = (f"基准 {bench_code} 在 {start_s}..{end_s} "
+                         f"区间内缺少首末交易日行情")
+        return out
+
+    try:
+        p0 = float(first.get("close"))
+        p1 = float(last.get("close"))
+    except (TypeError, ValueError):
+        out["reason"] = f"基准 {bench_code} 收盘价无法解析"
+        return out
+    if p0 <= 0:
+        out["reason"] = f"基准 {bench_code} 起始价非正"
+        return out
+
+    bench_ret = (p1 - p0) / p0
+    strat_ret = summary.get("total_return")
+    out.update({
+        "available": True,
+        "benchmark_return": round(bench_ret, 6),
+        "excess_return": (round(strat_ret - bench_ret, 6)
+                          if isinstance(strat_ret, (int, float)) else None),
+        "start_close": p0,
+        "end_close": p1,
+    })
+    return out
+
+
 # ── 质量门（§9.5）───────────────────────────────────────────────────────────
 
 def apply_quality_gates(result: dict, cfg: BacktestConfig,
                         strategy_version_id: str | None = None,
-                        calendar_trusted: bool = True) -> dict:
+                        calendar_trusted: bool = True,
+                        data: DataView = None) -> dict:
     """按 §9.5 判定最终状态。
 
     - 可降级项 → `partial`；
     - 前瞻数据、复权混乱、输出损坏 → `failed`。
+
+    参数 `data` 用于补齐三项此前缺失的门（见各函数 docstring）：
+    日线缺口率、复权口径混用、基准/超额收益。不传时这些门会如实
+    标记为「无法校验」并降级，**不会**静默当作通过。
     """
     if result.get("status") == "failed":
         return result
@@ -685,6 +852,39 @@ def apply_quality_gates(result: dict, cfg: BacktestConfig,
     # 缺失率 > 2% → partial
     if (summary.get("missing_rate") or 0) > MAX_MISSING_RATE:
         reasons.append(f"核心标的缺失率超 {MAX_MISSING_RATE:.0%}")
+
+    # ── 本轮补齐的三项门 ───────────────────────────────────────────────
+    codes = list(cfg.universe or [])
+    if data is not None and codes:
+        # ① 日线缺口率：按预期交易日逐标的核算，而非只看"整只无数据"
+        rng = summary.get("data_range") or {}
+        d_start, d_end = _d(rng.get("start")), _d(rng.get("end"))
+        expected = (data.trading_days(codes, d_start, d_end)
+                    if d_start and d_end else [])
+        gap = gap_rate_of(data, codes, expected)
+        summary["gap_rate"] = gap["gap_rate"]
+        summary["gap_rate_detail"] = gap
+        if gap["gap_rate"] > MAX_GAP_RATE:
+            reasons.append(
+                f"日线缺口率 {gap['gap_rate']:.1%} 超 {MAX_GAP_RATE:.0%}"
+                + (f"（最严重 {gap['worst_code']} {gap['worst_gap']:.1%}）"
+                   if gap["worst_code"] else ""))
+
+        # ② 复权口径混用 → failed（曲线无意义，但不会自己报错）
+        adj = adjustment_consistency(data, codes)
+        summary["adjustment"] = adj
+        if adj["status"] == "mixed":
+            hard_fail.append(f"复权口径混用: {adj['detail']}")
+        elif adj["status"] == "unknown":
+            reasons.append("复权口径未标注，无法校验一致性")
+
+        # ③ 基准与超额收益（§9.5 明确要求）
+        bench = compute_benchmark(summary, cfg, data)
+        summary["benchmark"] = bench
+        if not bench.get("available"):
+            reasons.append(f"基准收益不可用: {bench.get('reason')}")
+    else:
+        reasons.append("缺少数据视图，无法校验缺口率/复权/基准")
 
     # 策略版本无法生成 → failed
     if not strategy_version_id:

@@ -284,37 +284,91 @@ class NoLookaheadTest(unittest.TestCase):
 # ── §9.5 质量门边界 ─────────────────────────────────────────────────────────
 
 class QualityGateTest(unittest.TestCase):
-    def _cfg(self):
-        return bt.BacktestConfig(as_of_date=AS_OF.isoformat(), universe=("600000",))
+    """§9.5 质量门。
 
-    def _ok_result(self, days=252, missing=0.0):
+    本轮补齐三项此前缺失的门（用户复核发现）：
+      - 基准收益/超额收益（benchmark 声明后从未被使用）
+      - 复权口径混用检测（只写在 docstring 里，没实现）
+      - 真实的日线缺口率（旧 missing_rate 只统计"整只股票完全无数据"，
+        看不出单只标的内部的日期缺口）
+    因此 `apply_quality_gates` 现在需要传 `data`；不传会判 partial
+    （"无法校验"不等于"校验通过"）。
+    """
+
+    def _cfg(self, benchmark=None):
+        return bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                 universe=("600000",), benchmark=benchmark)
+
+    def _ok_result(self, days=252, missing=0.0, start=None, end=None):
         return {
             "status": "succeeded",
-            "summary": {"data_range": {"trading_days": days},
-                        "missing_rate": missing, "final_equity": 100.0},
+            "summary": {"data_range": {"trading_days": days,
+                                       "start": start, "end": end},
+                        "missing_rate": missing, "final_equity": 100.0,
+                        "total_return": 0.10},
             "warnings": [], "equity_curve": [{"date": "x", "equity": 100.0}],
         }
 
+    def _clean_data(self):
+        """完整、无缺口、复权口径一致的数据视图（含基准标的）。
+
+        刻意带上 `adjust` 字段：没有复权标注时质量门会判 partial
+        （"无法校验"不等于"通过"），这是预期行为，不是测试瑕疵。
+        """
+        bars = [dict(b, adjust="qfq") for b in make_bars([10.0] * 150)]
+        bench = [dict(b, adjust="qfq") for b in make_bars([100.0] * 150)]
+        return bt.DataView(AS_OF, FakeProvider({"600000": bars,
+                                                "000300": bench}))
+
+    def _cfg_full(self, benchmark="000300"):
+        return bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                 universe=("600000",), benchmark=benchmark)
+
+    def _result_with_range(self, days=252, missing=0.0):
+        """带真实起止日期的结果，缺口率与基准才可计算。"""
+        bars = make_bars([10.0] * 150)
+        start = bars[0]["date"]
+        end = bars[-1]["date"]
+        return self._ok_result(days=days, missing=missing,
+                               start=start, end=end)
+
     def test_all_ok(self):
-        r = bt.apply_quality_gates(self._ok_result(), self._cfg(), "sv1-abc")
-        self.assertEqual(r["status"], "succeeded")
+        r = bt.apply_quality_gates(self._result_with_range(), self._cfg_full(),
+                                   "sv1-abc", data=self._clean_data())
+        self.assertEqual(r["status"], "succeeded", r.get("warnings"))
 
     def test_below_120_days_is_partial(self):
-        r = bt.apply_quality_gates(self._ok_result(days=119), self._cfg(), "sv1-abc")
+        r = bt.apply_quality_gates(self._result_with_range(days=119),
+                                   self._cfg_full(), "sv1-abc",
+                                   data=self._clean_data())
         self.assertEqual(r["status"], "partial")
         self.assertTrue(any("120" in w for w in r["warnings"]))
 
     def test_exactly_120_days_is_ok(self):
-        r = bt.apply_quality_gates(self._ok_result(days=120), self._cfg(), "sv1-abc")
-        self.assertEqual(r["status"], "succeeded")
+        r = bt.apply_quality_gates(self._result_with_range(days=120),
+                                   self._cfg_full(), "sv1-abc",
+                                   data=self._clean_data())
+        self.assertEqual(r["status"], "succeeded", r.get("warnings"))
 
     def test_missing_rate_boundary(self):
         self.assertEqual(
-            bt.apply_quality_gates(self._ok_result(missing=0.02), self._cfg(),
-                                   "sv1-abc")["status"], "succeeded")
+            bt.apply_quality_gates(self._result_with_range(missing=0.02),
+                                   self._cfg_full(), "sv1-abc",
+                                   data=self._clean_data())["status"], "succeeded")
         self.assertEqual(
-            bt.apply_quality_gates(self._ok_result(missing=0.03), self._cfg(),
-                                   "sv1-abc")["status"], "partial")
+            bt.apply_quality_gates(self._result_with_range(missing=0.03),
+                                   self._cfg_full(), "sv1-abc",
+                                   data=self._clean_data())["status"], "partial")
+
+    def test_without_data_is_partial_not_succeeded(self):
+        """不传 data 时无法校验缺口/复权/基准 → 必须 partial。
+
+        关键点：**"无法校验"不等于"校验通过"**。旧实现因为压根没有这些门，
+        不完整数据也会被标成 succeeded。
+        """
+        r = bt.apply_quality_gates(self._ok_result(), self._cfg(), "sv1-abc")
+        self.assertEqual(r["status"], "partial")
+        self.assertTrue(any("无法校验" in w for w in r["warnings"]))
 
     def test_missing_strategy_version_fails(self):
         r = bt.apply_quality_gates(self._ok_result(), self._cfg(), None)
@@ -331,10 +385,165 @@ class QualityGateTest(unittest.TestCase):
         self.assertEqual(r["status"], "failed")
 
     def test_empty_output_fails(self):
+        """输出损坏必须是 failed（硬失败，不受新增门影响）。"""
         bad = self._ok_result()
         bad["equity_curve"] = []
         r = bt.apply_quality_gates(bad, self._cfg(), "sv1-abc")
         self.assertEqual(r["status"], "failed")
+
+
+class GapRateTest(unittest.TestCase):
+    """日线缺口率：必须能发现**单只标的内部**的日期缺口。
+
+    旧 missing_rate 只统计"整只股票完全没有 K 线"的占比，因此一只票
+    若只有零星几天数据，missing_rate 仍是 0，回测照跑并报成功。
+    """
+
+    def _days(self, n):
+        return [AS_OF - timedelta(days=n - 1 - i) for i in range(n)]
+
+    def test_no_gap_when_complete(self):
+        days = self._days(10)
+        bars = [{"date": d.isoformat(), "close": 10.0} for d in days]
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": bars}))
+        g = bt.gap_rate_of(dv, ["600000"], days)
+        self.assertEqual(g["gap_rate"], 0.0)
+        self.assertEqual(g["worst_gap"], 0.0)
+
+    def test_detects_internal_gap(self):
+        """缺中间几天必须被算出缺口（这正是旧口径漏掉的）。"""
+        days = self._days(10)
+        present = [d for i, d in enumerate(days) if i not in (3, 4)]
+        bars = [{"date": d.isoformat(), "close": 10.0} for d in present]
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": bars}))
+        g = bt.gap_rate_of(dv, ["600000"], days)
+        self.assertAlmostEqual(g["gap_rate"], 0.2, places=6)
+        self.assertEqual(g["worst_code"], "600000")
+
+    def test_single_sparse_symbol_not_hidden_by_others(self):
+        """一只票稀疏、另一只完整：整体缺口率必须体现出来。
+
+        旧 missing_rate 对这两只都算"有数据" → 0%，完全看不出问题。
+        """
+        days = self._days(10)
+        full = [{"date": d.isoformat(), "close": 10.0} for d in days]
+        sparse = [{"date": days[0].isoformat(), "close": 10.0},
+                  {"date": days[-1].isoformat(), "close": 10.0}]
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": full,
+                                              "600001": sparse}))
+        old = bt.missing_rate_of(dv, ["600000", "600001"])
+        self.assertEqual(old, 0.0, "旧口径看不到稀疏标的（这正是缺陷）")
+        g = bt.gap_rate_of(dv, ["600000", "600001"], days)
+        self.assertGreater(g["gap_rate"], 0.0,
+                           "新口径必须发现稀疏标的的缺口")
+        self.assertEqual(g["worst_code"], "600001")
+
+    def test_empty_inputs_are_safe(self):
+        dv = bt.DataView(AS_OF, FakeProvider({}))
+        self.assertEqual(bt.gap_rate_of(dv, [], []).get("gap_rate"), 0.0)
+        self.assertEqual(bt.gap_rate_of(dv, ["600000"], []).get("gap_rate"), 0.0)
+
+
+class AdjustmentConsistencyTest(unittest.TestCase):
+    """复权口径混用必须被判 failed（旧实现只写在 docstring 里）。"""
+
+    def _dv(self, rows):
+        return bt.DataView(AS_OF, FakeProvider(rows))
+
+    def test_consistent_single_type(self):
+        dv = self._dv({"600000": [{"date": AS_OF.isoformat(), "adjust": "qfq"}],
+                       "600001": [{"date": AS_OF.isoformat(), "adjust": "qfq"}]})
+        r = bt.adjustment_consistency(dv, ["600000", "600001"])
+        self.assertEqual(r["status"], "consistent")
+
+    def test_detects_mixed_types(self):
+        dv = self._dv({"600000": [{"date": AS_OF.isoformat(), "adjust": "qfq"}],
+                       "600001": [{"date": AS_OF.isoformat(), "adjust": "none"}]})
+        r = bt.adjustment_consistency(dv, ["600000", "600001"])
+        self.assertEqual(r["status"], "mixed")
+        self.assertIn("qfq", r["detail"])
+
+    def test_unknown_when_unlabelled(self):
+        dv = self._dv({"600000": [{"date": AS_OF.isoformat(), "close": 10.0}]})
+        self.assertEqual(bt.adjustment_consistency(dv, ["600000"])["status"],
+                         "unknown")
+
+    def test_mixed_adjustment_fails_quality_gate(self):
+        """混用复权口径必须让整个回测 failed（不是 partial）。"""
+        bars = [dict(b, adjust="qfq") for b in make_bars([10.0] * 150)]
+        other = [dict(b, adjust="none") for b in make_bars([10.0] * 150)]
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": bars,
+                                              "600001": other}))
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000", "600001"))
+        res = {"status": "succeeded",
+               "summary": {"data_range": {"trading_days": 252,
+                                          "start": bars[0]["date"],
+                                          "end": bars[-1]["date"]},
+                           "missing_rate": 0.0, "final_equity": 100.0,
+                           "total_return": 0.1},
+               "warnings": [], "equity_curve": [{"date": "x", "equity": 100.0}]}
+        out = bt.apply_quality_gates(res, cfg, "sv1-abc", data=dv)
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("复权", out.get("reason", ""))
+
+
+class BenchmarkTest(unittest.TestCase):
+    """基准收益与超额收益：`benchmark` 曾被声明却从未使用。"""
+
+    def _dv(self, closes, code="000300"):
+        bars = [{"date": (AS_OF - timedelta(days=len(closes) - 1 - i)).isoformat(),
+                 "close": c, "adjust": "qfq"} for i, c in enumerate(closes)]
+        return bt.DataView(AS_OF, FakeProvider({code: bars})), bars
+
+    def test_computes_benchmark_and_excess(self):
+        dv, bars = self._dv([100.0, 110.0])
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",), benchmark="000300")
+        summary = {"data_range": {"start": bars[0]["date"], "end": bars[-1]["date"]},
+                   "total_return": 0.15}
+        b = bt.compute_benchmark(summary, cfg, dv)
+        self.assertTrue(b["available"], b.get("reason"))
+        self.assertAlmostEqual(b["benchmark_return"], 0.10, places=6)
+        self.assertAlmostEqual(b["excess_return"], 0.05, places=6)
+
+    def test_unavailable_without_benchmark_config(self):
+        dv, bars = self._dv([100.0, 110.0])
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",))
+        b = bt.compute_benchmark({"data_range": {}}, cfg, dv)
+        self.assertFalse(b["available"])
+        self.assertIn("未配置", b["reason"])
+
+    def test_unavailable_when_benchmark_has_no_data(self):
+        dv = bt.DataView(AS_OF, FakeProvider({}))
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",), benchmark="000300")
+        b = bt.compute_benchmark(
+            {"data_range": {"start": AS_OF.isoformat(),
+                            "end": AS_OF.isoformat()}}, cfg, dv)
+        self.assertFalse(b["available"])
+        self.assertIn("无可用行情", b["reason"])
+
+    def test_benchmark_recorded_in_summary(self):
+        bars = [dict(b, adjust="qfq") for b in make_bars([10.0] * 150)]
+        bench = [dict(b, adjust="qfq") for b in make_bars([100.0] * 150)]
+        dv = bt.DataView(AS_OF, FakeProvider({"600000": bars,
+                                              "000300": bench}))
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",), benchmark="000300")
+        res = {"status": "succeeded",
+               "summary": {"data_range": {"trading_days": 252,
+                                          "start": bars[0]["date"],
+                                          "end": bars[-1]["date"]},
+                           "missing_rate": 0.0, "final_equity": 100.0,
+                           "total_return": 0.05},
+               "warnings": [], "equity_curve": [{"date": "x", "equity": 100.0}]}
+        out = bt.apply_quality_gates(res, cfg, "sv1-abc", data=dv)
+        self.assertIn("benchmark", out["summary"])
+        self.assertTrue(out["summary"]["benchmark"]["available"])
+        self.assertIn("benchmark_return",
+                      out["summary"]["benchmark"])
 
 
 class MissingRateTest(unittest.TestCase):
