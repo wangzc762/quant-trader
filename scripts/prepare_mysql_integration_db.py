@@ -216,8 +216,14 @@ def select_mysql_migrations(mig_dir: Path) -> tuple[list, list]:
     return mysql_ones, skipped
 
 
-def verify_target(conn, cfg: dict) -> None:
-    """连接后验证：确属测试容器 + 目标库名一致（§6.2 第 2 条）。"""
+def verify_target(conn, cfg: dict, allow_no_database: bool = False) -> None:
+    """连接后验证：确属测试容器 + 目标库名一致（§6.2 第 2 条）。
+
+    `allow_no_database=True` 用于**建库前**的引导连接：那时 `DATABASE()`
+    必然是 NULL，因为库还没建出来。旧实现在这里一律要求
+    `current == cfg["database"]`，于是引导连接永远被拒 ——
+    配合 `connect(database=None)` 的语义缺陷，`--recreate` 从未真正建出过库。
+    """
     with conn.cursor() as cur:
         cur.execute("SELECT @@hostname AS h, DATABASE() AS d")
         row = cur.fetchone()
@@ -225,7 +231,9 @@ def verify_target(conn, cfg: dict) -> None:
     current = row[1] if not isinstance(row, dict) else row["d"]
     print(f"  已连接: hostname={hostname} database={current}")
 
-    if current != cfg["database"]:
+    if allow_no_database and current is None:
+        pass                            # 引导连接：库尚未创建，属预期
+    elif current != cfg["database"]:
         raise SystemExit(
             f"错误：实际库 {current!r} 与配置 {cfg['database']!r} 不一致，拒绝继续")
 
@@ -294,7 +302,7 @@ def main(argv=None) -> int:
         return 3
 
     try:
-        verify_target(root, cfg)
+        verify_target(root, cfg, allow_no_database=True)
 
         with root.cursor() as cur:
             if args.recreate:

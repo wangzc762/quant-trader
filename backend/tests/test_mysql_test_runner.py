@@ -159,5 +159,50 @@ class ConnectSentinelTest(unittest.TestCase):
         self.assertEqual(captured.get("database"), "other")
 
 
+class VerifyTargetBootstrapTest(unittest.TestCase):
+    """建库前的引导连接必须被允许（DATABASE() 为 NULL 是预期的）。
+
+    旧实现一律要求 current == cfg["database"]，于是引导连接永远被拒；
+    配合 connect(database=None) 的语义缺陷，`--recreate` 从未建出过库。
+    """
+
+    def _conn_returning(self, hostname, database):
+        cur = mock.MagicMock()
+        cur.fetchone.return_value = {"h": hostname, "d": database}
+        cm = mock.MagicMock()
+        cm.__enter__ = mock.Mock(return_value=cur)
+        cm.__exit__ = mock.Mock(return_value=False)
+        conn = mock.MagicMock()
+        conn.cursor.return_value = cm
+        return conn
+
+    def test_bootstrap_connection_allowed_when_no_database(self):
+        conn = self._conn_returning("qt-test-mysql", None)
+        # 不应抛异常
+        prep.verify_target(conn, {"host": "qt-test-mysql",
+                                  "database": "qt_test_x"},
+                           allow_no_database=True)
+
+    def test_bootstrap_still_rejects_wrong_database(self):
+        """引导连接若连到了别的库，仍必须拒绝。"""
+        conn = self._conn_returning("qt-test-mysql", "some_other_db")
+        with self.assertRaises(SystemExit):
+            prep.verify_target(conn, {"host": "qt-test-mysql",
+                                      "database": "qt_test_x"},
+                               allow_no_database=True)
+
+    def test_normal_connection_rejects_null_database(self):
+        """非引导场景下 DATABASE() 为 NULL 仍应拒绝（防止误连）。"""
+        conn = self._conn_returning("qt-test-mysql", None)
+        with self.assertRaises(SystemExit):
+            prep.verify_target(conn, {"host": "qt-test-mysql",
+                                      "database": "qt_test_x"})
+
+    def test_normal_connection_accepts_matching_database(self):
+        conn = self._conn_returning("qt-test-mysql", "qt_test_x")
+        prep.verify_target(conn, {"host": "qt-test-mysql",
+                                  "database": "qt_test_x"})
+
+
 if __name__ == "__main__":
     unittest.main()
