@@ -35,6 +35,11 @@ def _safe(msg: str) -> str:
     return str(msg).replace(pw, "***") if pw else str(msg)
 
 
+def _pytest_available() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pytest") is not None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="在隔离测试库上执行 MySQL 集成测试")
@@ -45,6 +50,21 @@ def main(argv=None) -> int:
     ap.add_argument("pytest_args", nargs="*",
                     help="透传给 pytest 的额外参数（放在 -- 之后）")
     args = ap.parse_args(argv)
+
+    # pytest 缺失时**提前**报清楚，不要等到做完准备才在最后一步失败。
+    # 生产镜像（backend/Dockerfile）按最小化原则不装 pytest，
+    # 因此直接在容器里跑这个执行器会走到这里。
+    if not _pytest_available():
+        print("错误：当前解释器没有安装 pytest，无法执行集成测试。",
+              file=sys.stderr)
+        print(f"  解释器: {sys.executable}", file=sys.stderr)
+        print("生产镜像不含测试依赖（有意为之，保持镜像精简）。请任选其一：",
+              file=sys.stderr)
+        print("  1) 在开发/CI 环境执行（已装 requirements-dev）；", file=sys.stderr)
+        print("  2) 临时安装：python -m pip install pytest pymysql", file=sys.stderr)
+        print("  3) 用带测试依赖的镜像：QT_RUNNER_IMAGE=<img> 后再执行本脚本。",
+              file=sys.stderr)
+        return 5
 
     missing = [k for k in TEST_ENV_KEYS if not os.getenv(k)]
     if missing:
