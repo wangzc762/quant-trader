@@ -546,6 +546,43 @@ class BenchmarkTest(unittest.TestCase):
                       out["summary"]["benchmark"])
 
 
+class BenchmarkConfigTest(unittest.TestCase):
+    """`_build_backtest_config` 必须真的设置 benchmark。
+
+    这是缺陷的根源：`BacktestConfig.benchmark` 声明了，但构造它的地方
+    从来不传值，于是 compute_benchmark 永远返回"未配置"，
+    报告里根本没有基准与超额收益 —— 声明了却从不使用，比没写更危险。
+    """
+
+    def setUp(self):
+        self._saved = os.environ.get("NIGHTLY_BACKTEST_BENCHMARK")
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop("NIGHTLY_BACKTEST_BENCHMARK", None)
+        else:
+            os.environ["NIGHTLY_BACKTEST_BENCHMARK"] = self._saved
+
+    def test_default_benchmark_is_set(self):
+        from backend import job_defs
+        os.environ.pop("NIGHTLY_BACKTEST_BENCHMARK", None)
+        cfg = job_defs._build_backtest_config({})
+        self.assertTrue(cfg.benchmark,
+                        "benchmark 必须有默认值，否则永远算不出超额收益")
+        self.assertEqual(cfg.benchmark, "IDX000300")
+
+    def test_benchmark_overridable_by_env(self):
+        from backend import job_defs
+        os.environ["NIGHTLY_BACKTEST_BENCHMARK"] = "000905"
+        self.assertEqual(job_defs._build_backtest_config({}).benchmark, "000905")
+
+    def test_empty_env_disables_benchmark_explicitly(self):
+        """显式留空可关闭基准（此时质量门会判 partial 并说明原因）。"""
+        from backend import job_defs
+        os.environ["NIGHTLY_BACKTEST_BENCHMARK"] = " "
+        self.assertIsNone(job_defs._build_backtest_config({}).benchmark)
+
+
 class MissingRateTest(unittest.TestCase):
     def test_high_missing_rate_fails(self):
         bars = make_bars([10.0] * 200)

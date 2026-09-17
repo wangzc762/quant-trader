@@ -714,6 +714,13 @@ def _build_backtest_config(ctx):
     except Exception:
         commission, stamp = 0.00025, 0.0005
 
+    # 基准标的（§9.5 要求给出基准与超额收益）。
+    # 旧实现从不设置这个字段，`BacktestConfig.benchmark` 声明后一直是 None，
+    # 于是 compute_benchmark 永远走"未配置"分支，报告里没有超额收益。
+    # 默认用沪深300；K 线库里指数以 `IDX` 前缀存储（实测 IDX000300），
+    # 因此允许用环境变量覆盖以适配不同数据源命名。
+    benchmark = os.getenv("NIGHTLY_BACKTEST_BENCHMARK", "IDX000300").strip() or None
+
     return BacktestConfig(
         as_of_date=str(as_of),
         lookback_days=_env_int("NIGHTLY_BACKTEST_LOOKBACK_DAYS", 252),
@@ -725,6 +732,7 @@ def _build_backtest_config(ctx):
         universe_source=source,
         commission_rate=commission,
         stamp_duty_rate=stamp,
+        benchmark=benchmark,
     )
 
 
