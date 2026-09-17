@@ -389,7 +389,14 @@ def _check_dependencies() -> tuple[bool, list[str]]:
         # mongo_status() 却报 available=false、checked_at=null。
         # 用它做健康判定会产生**假阴性**，所以这里主动发一次真实查询。
         db = mongo_db.get_db()
-        db.command("ping")
+        if db is None:
+            # get_db() 失败时返回 None。不先判空会抛
+            # `AttributeError: 'NoneType' object has no attribute 'command'`，
+            # 让"连不上数据库"看起来像"代码有 bug"，掩盖真实原因。
+            host, _port = mongo_db.mongo_target()
+            problems.append(f"mongodb 不可用（目标 {host} 无法解析或连接）")
+        else:
+            db.command("ping")
     except Exception as e:
         problems.append(f"mongodb 不可用: {type(e).__name__}: {e}")
 
@@ -421,16 +428,43 @@ def _run_healthcheck(check_deps: bool = False) -> int:
     return 0
 
 
+def _validate_args(parser: argparse.ArgumentParser, args) -> str | None:
+    """校验参数组合，返回错误信息（None 表示合法）。
+
+    真实踩坑：`--check-deps` 原本只被 `--healthcheck` 分支消费，
+    **单独传入时不会报错，而是继续往下走到启动调度服务主流程**。
+    复核时因此意外拉起了两个「观察者」调度进程 —— 虽然租约机制
+    阻止了重复执行任务（架构上是安全的），但这是明显的 CLI 陷阱：
+    一个看起来像"只做检查"的开关，实际会把服务跑起来。
+
+    CLI 必须做到「要么按预期做事，要么明确报错」，不能静默错义。
+    """
+    if args.check_deps and not args.healthcheck:
+        return ("--check-deps 只能与 --healthcheck 一起使用"
+                "（它用于容器 healthcheck 的依赖探测，本身不是独立动作）")
+    if args.dry_run and not args.once:
+        return "--dry-run 只能与 --once <JOB_ID> 一起使用"
+    if args.once and args.healthcheck:
+        return "--once 与 --healthcheck 不能同时使用"
+    return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.scheduler_service")
     parser.add_argument("--healthcheck", action="store_true",
-                        help="容器健康检查模式")
+                        help="容器健康检查模式（只检查后退出，不启动调度服务）")
     parser.add_argument("--check-deps", action="store_true",
-                        help="健康检查时同时探测 MySQL/MongoDB（容器 healthcheck 用）")
+                        help="配合 --healthcheck：同时探测 MySQL/MongoDB")
     parser.add_argument("--once", metavar="JOB_ID",
                         help="只跑一个任务然后退出（调试用）")
     parser.add_argument("--dry-run", action="store_true", help="配合 --once 使用")
     args = parser.parse_args(argv)
+
+    problem = _validate_args(parser, args)
+    if problem:
+        # argparse 的 error() 会打印用法并以退出码 2 结束 —— 与「检查失败」
+        # （退出码 1）区分开，便于容器与脚本判断。
+        parser.error(problem)
 
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),

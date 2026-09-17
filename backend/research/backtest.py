@@ -34,6 +34,9 @@ MAX_MISSING_RATE = 0.02          # 核心标的缺失率上限 2%
 # 阈值比 missing_rate 宽，因为停牌、新股上市首日等情况天然会造成缺口；
 # 超过这个量级则说明数据源本身不可信，不应产出"成功"的研究报告。
 MAX_GAP_RATE = 0.05
+# 日历来源被认为"覆盖该区间"的首尾容差（天）。周末/节假日在区间边界
+# 之外属正常，因此允许几天偏差；超过就说明这份日历盖不住该区间。
+_CALENDAR_EDGE_TOLERANCE = 7
 
 
 @dataclass
@@ -661,26 +664,94 @@ def missing_rate_of(data: DataView, codes) -> float:
     return missing / len(codes)
 
 
-def gap_rate_of(data: DataView, codes, expected_days) -> dict:
+def expected_trading_days(data: DataView, codes, start: date, end: date,
+                          benchmark: str | None = None) -> tuple[list, str]:
+    """求区间内的**预期交易日**，返回 (days, source)。
+
+    ## 为什么不能直接用样本并集（用户复核指出）
+
+    `DataView.trading_days()` 取的是**全部标的已有 K 线的日期并集**。
+    用它当分母有两个盲区：
+
+    1. **全市场同日缺失**：若某天所有标的都没有 K 线，那天根本不进并集，
+       缺口率仍是 0 —— 而"整个市场那天都没数据"恰恰是最严重的情况；
+    2. **标的首尾之外**：若某标的在区间起始前就停牌/未上市，它自己的
+       首末日期之外不会计入分母，缺口被隐藏。
+
+    ## 取历优先级
+
+    1. **基准指数日历**（推荐）：指数在交易日必有行情，且与选股池无关，
+       天然是一份独立的交易日序列。全市场缺数时基准也会缺，因此
+       *只要基准覆盖该区间*，它就是可靠分母；
+    2. **可信交易日历**（trade_calendar，Tushare 来源时最准）；
+    3. **样本并集**（兜底）：并在返回值里标出 `source="union"`，
+       调用方可据此降级为 partial 而不是假装通过。
+
+    停牌说明：个股停牌日本就没有 K 线，用统一分母会把它算成缺口，
+    因此这里给出的是**偏保守（偏高）**的缺口率 —— 这是有意的：
+    宁可报 partial 让人复核，也不要漏过真实的数据缺失。
+    """
+    # ① 基准指数日历
+    if benchmark:
+        try:
+            rows = data.bars(benchmark)
+            days = sorted({d for d in (_d(r.get("date") or r.get("trade_date"))
+                                       for r in rows)
+                           if d and start <= d <= end})
+            # 判据是**覆盖面**，不是绝对天数：基准只要覆盖了所请求区间
+            # （首末都落在区间附近）就足以当分母。用"天数 >= 某阈值"是错的
+            # ——短区间的回测会被误判为"基准不可用"而退回样本并集。
+            if days:
+                head_gap = (days[0] - start).days
+                tail_gap = (end - days[-1]).days
+                if head_gap <= _CALENDAR_EDGE_TOLERANCE and \
+                        tail_gap <= _CALENDAR_EDGE_TOLERANCE:
+                    return days, f"benchmark:{benchmark}"
+                logger.info(
+                    "基准 %s 未覆盖区间 %s..%s（首尾缺口 %d/%d 天），"
+                    "改用其他日历来源",
+                    benchmark, start, end, head_gap, tail_gap)
+        except Exception as e:
+            logger.warning("读取基准日历失败 %s: %s", benchmark, e)
+
+    # ② 可信交易日历
+    try:
+        from backend.engine import trade_calendar as tc
+        if tc.covers(start) and tc.covers(end):
+            days, cur = [], start
+            while cur <= end:
+                if tc.is_trading_day(cur):
+                    days.append(cur)
+                cur += timedelta(days=1)
+            if days:
+                return days, "trade_calendar"
+    except Exception as e:
+        logger.debug("交易日历不可用: %s", e)
+
+    # ③ 样本并集（兜底，调用方应据此降级）
+    return data.trading_days(codes, start, end), "union"
+
+
+def gap_rate_of(data: DataView, codes, expected_days,
+                *, source: str = "union") -> dict:
     """按**预期交易日**计算日线缺口率（§9.5）。
 
     `missing_rate_of()` 只统计「整只股票完全没有任何 K 线」的标的占比，
     因此**看不出单只标的内部的日期缺口** —— 一只票若只有 3 天数据、
     其余全缺，它仍算「有数据」，missing_rate 为 0，回测照跑并报成功。
-    这正是规格书要求补的口径。
 
-    参数 `expected_days` 为该区间应有的交易日集合（来自交易日历或
-    样本并集）。返回整体缺口率与缺口最严重的标的。
+    `expected_days` 应由 `expected_trading_days()` 提供（基准/日历优先），
+    **不要直接传样本并集** —— 那样全市场同日缺失检测不出来。
 
-    复权/停牌说明：停牌日**本来就没有** K 线，属正常，不应算缺口。
-    因此调用方应传入「已剔除停牌」的预期交易日，或接受一个偏保守
-    （偏高）的缺口率；这里额外提供按标的自身首末日期计算的
-    `coverage`（覆盖率），不依赖外部日历。
+    返回整体缺口率、缺口最严重的标的，以及分母来源（`source`）。
+    当来源是 `union` 时额外给出 `degraded=True`，提示该口径有已知盲区。
     """
     expected = list(expected_days or [])
+    degraded = (source == "union")
     if not codes or not expected:
         return {"gap_rate": 0.0, "worst_code": None, "worst_gap": 0.0,
-                "checked_codes": 0, "expected_days": len(expected)}
+                "checked_codes": 0, "expected_days": len(expected),
+                "source": source, "degraded": degraded}
 
     exp_set = set(expected)
     worst_code, worst_gap = None, 0.0
@@ -692,9 +763,9 @@ def gap_rate_of(data: DataView, codes, expected_days) -> dict:
             d = _d(r.get("date") or r.get("trade_date"))
             if d is not None:
                 have.add(d)
-        # 该标的落在预期区间内的交易日
-        window = {d for d in exp_set
-                  if (not have or min(have) <= d <= max(have))}
+        # 用**统一分母**（预期交易日），而不是按标的自身首末裁剪 ——
+        # 后者会把"标的首尾之外缺数"排除在分母外，隐藏缺口。
+        window = exp_set
         if not window:
             continue
         present = len(window & have)
@@ -713,6 +784,8 @@ def gap_rate_of(data: DataView, codes, expected_days) -> dict:
         "worst_gap": round(worst_gap, 6),
         "checked_codes": len(codes),
         "expected_days": len(expected),
+        "source": source,
+        "degraded": degraded,
     }
 
 
@@ -853,17 +926,28 @@ def apply_quality_gates(result: dict, cfg: BacktestConfig,
     if (summary.get("missing_rate") or 0) > MAX_MISSING_RATE:
         reasons.append(f"核心标的缺失率超 {MAX_MISSING_RATE:.0%}")
 
-    # ── 本轮补齐的三项门 ───────────────────────────────────────────────
+    # ── 补齐的三项门 ───────────────────────────────────────────────────
     codes = list(cfg.universe or [])
     if data is not None and codes:
-        # ① 日线缺口率：按预期交易日逐标的核算，而非只看"整只无数据"
+        # ① 日线缺口率：分**母必须来自可信日历/基准指数**，不能用样本并集
+        #    （样本并集检测不出"全市场同日缺失"，见 expected_trading_days）
         rng = summary.get("data_range") or {}
         d_start, d_end = _d(rng.get("start")), _d(rng.get("end"))
-        expected = (data.trading_days(codes, d_start, d_end)
-                    if d_start and d_end else [])
-        gap = gap_rate_of(data, codes, expected)
+        if d_start and d_end:
+            expected, cal_src = expected_trading_days(
+                data, codes, d_start, d_end,
+                benchmark=getattr(cfg, "benchmark", None))
+        else:
+            expected, cal_src = [], "union"
+        gap = gap_rate_of(data, codes, expected, source=cal_src)
         summary["gap_rate"] = gap["gap_rate"]
         summary["gap_rate_detail"] = gap
+        summary["gap_rate_calendar"] = cal_src
+        if gap.get("degraded"):
+            # 退回样本并集 → 有已知盲区，不能当作"校验通过"
+            reasons.append(
+                "缺口率分母来自样本并集（无可用基准/日历），"
+                "无法检测全市场同日缺失")
         if gap["gap_rate"] > MAX_GAP_RATE:
             reasons.append(
                 f"日线缺口率 {gap['gap_rate']:.1%} 超 {MAX_GAP_RATE:.0%}"

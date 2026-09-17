@@ -583,6 +583,127 @@ class BenchmarkConfigTest(unittest.TestCase):
         self.assertIsNone(job_defs._build_backtest_config({}).benchmark)
 
 
+class ExpectedTradingDaysTest(unittest.TestCase):
+    """缺口率的分母必须来自可信日历/基准，不能用样本并集。
+
+    用户复核指出的盲区：样本并集 = 全部标的已有 K 线的日期并集，因此
+      ① 若所有标的在同一天都缺数，那天不进分母 → 检测不到；
+      ② 若标的首尾之外缺数，同样不进分母。
+    这组测试锁死"分母优先取基准指数日历"的行为。
+    """
+
+    def _days(self, n=30, start=date(2026, 1, 1)):
+        return [start + timedelta(days=i) for i in range(n)]
+
+    def _prov(self, days, skip=(), bench_skip=()):
+        def bars(sk):
+            return [{"date": d.isoformat(), "close": 10.0, "adjust": "qfq"}
+                    for i, d in enumerate(days) if i not in sk]
+        return {"600519": bars(skip), "000858": bars(skip),
+                "IDX000300": bars(bench_skip)}
+
+    def test_benchmark_calendar_is_preferred(self):
+        days = self._days()
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        got, src = bt.expected_trading_days(dv, ["600519", "000858"],
+                                            days[0], days[-1],
+                                            benchmark="IDX000300")
+        self.assertEqual(src, "benchmark:IDX000300")
+        self.assertEqual(len(got), len(days))
+
+    def test_market_wide_missing_day_is_detected(self):
+        """全体个股同一天缺数时，样本并集漏报，基准日历必须报出来。"""
+        days = self._days()
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days, skip={5})))
+        codes = ["600519", "000858"]
+
+        union = dv.trading_days(codes, days[0], days[-1])
+        g_union = bt.gap_rate_of(dv, codes, union, source="union")
+        self.assertEqual(g_union["gap_rate"], 0.0,
+                         "样本并集确实检测不到（这就是盲区）")
+
+        bench, src = bt.expected_trading_days(dv, codes, days[0], days[-1],
+                                              benchmark="IDX000300")
+        g_bench = bt.gap_rate_of(dv, codes, bench, source=src)
+        self.assertGreater(g_bench["gap_rate"], 0.0,
+                           "基准日历必须检出全市场同日缺失")
+        self.assertEqual(g_bench["worst_code"], "600519")
+
+    def test_union_source_is_marked_degraded(self):
+        """退回样本并集必须标 degraded，供质量门降级。"""
+        days = self._days()
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        g = bt.gap_rate_of(dv, ["600519"], days, source="union")
+        self.assertTrue(g["degraded"])
+        g2 = bt.gap_rate_of(dv, ["600519"], days, source="benchmark:IDX000300")
+        self.assertFalse(g2["degraded"])
+
+    def test_symbol_missing_outside_its_own_span_is_counted(self):
+        """标的只有区间中段数据时，首尾之外也必须计入分母。"""
+        days = self._days()
+        prov = {"600519": [{"date": days[i].isoformat(), "close": 10.0}
+                           for i in range(10, 20)],
+                "IDX000300": [{"date": d.isoformat(), "close": 100.0}
+                              for d in days]}
+        dv = bt.DataView(AS_OF, FakeProvider(prov))
+        bench, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                              benchmark="IDX000300")
+        g = bt.gap_rate_of(dv, ["600519"], bench, source=src)
+        # 只有 10/30 有数据 → 缺口约 66.7%
+        self.assertGreater(g["gap_rate"], 0.6,
+                           "首尾之外缺数必须计入（旧实现按自身首末裁剪，会漏）")
+
+    def test_short_range_still_uses_benchmark(self):
+        """短区间不能被"天数阈值"误判成基准不可用。
+
+        实测踩到：旧判据是 len(days) >= MIN_LOOKBACK_DAYS//2（60），
+        于是 30 天的区间永远退回样本并集 —— 正是复核指出的那类问题。
+        """
+        days = self._days(30)
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                          benchmark="IDX000300")
+        self.assertEqual(src, "benchmark:IDX000300")
+
+    def test_benchmark_not_covering_range_falls_back(self):
+        """基准盖不住区间时要退回，并如实标注来源。"""
+        days = self._days(30)
+        prov = self._prov(days)
+        # 基准只有前 3 天
+        prov["IDX000300"] = [{"date": days[i].isoformat(), "close": 100.0}
+                             for i in range(3)]
+        dv = bt.DataView(AS_OF, FakeProvider(prov))
+        _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                          benchmark="IDX000300")
+        self.assertNotEqual(src, "benchmark:IDX000300")
+
+    def test_no_benchmark_falls_back_to_calendar_or_union(self):
+        """没有基准时应退到交易日历；日历不可用才退到样本并集。
+
+        顺序是 基准 → 可信日历 → 样本并集。这里断言"不是基准"，
+        并允许 trade_calendar / union 两种结果（取决于运行环境是否有日历）。
+        """
+        days = self._days()
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                          benchmark=None)
+        self.assertNotEqual(src, "benchmark")
+        self.assertIn(src, ("trade_calendar", "union"))
+
+    def test_union_fallback_marks_degraded(self):
+        """真退到样本并集时必须 degraded=True（供质量门降级）。"""
+        days = self._days()
+        dv = bt.DataView(AS_OF, FakeProvider(self._prov(days)))
+        from backend.engine import trade_calendar as tc
+        with mock.patch.object(tc, "covers", return_value=False):
+            _, src = bt.expected_trading_days(dv, ["600519"], days[0], days[-1],
+                                              benchmark=None)
+        self.assertEqual(src, "union")
+        g = bt.gap_rate_of(dv, ["600519"], days, source=src)
+        self.assertTrue(g["degraded"],
+                        "样本并集分母有盲区，必须标 degraded")
+
+
 class MissingRateTest(unittest.TestCase):
     def test_high_missing_rate_fails(self):
         bars = make_bars([10.0] * 200)

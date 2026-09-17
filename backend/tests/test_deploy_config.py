@@ -29,6 +29,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from backend import scheduler_service as svc
+from backend.scheduler_service import SchedulerService
+
 REPO = Path(__file__).resolve().parents[2]
 
 # 需要访问同一 MySQL / MongoDB 的服务。新增服务若也连库，必须加进来。
@@ -254,6 +257,84 @@ class SchedulerDependencyProbeTest(unittest.TestCase):
         blob = str(st)
         self.assertNotIn("password", blob.lower())
         self.assertNotIn("mongodb://", blob)
+
+
+class SchedulerCliArgsTest(unittest.TestCase):
+    """CLI 参数组合必须「要么按预期做事，要么明确报错」。
+
+    真实踩坑：`--check-deps` 原本只被 `--healthcheck` 分支消费，
+    单独传入时**不报错，而是继续走到启动调度服务主流程**。
+    复核时因此意外拉起了两个调度进程（租约机制阻止了重复执行任务，
+    所以没有造成数据问题，但这是明显的 CLI 陷阱）。
+    """
+
+    def _run(self, argv):
+        return svc.main(argv)
+
+    def test_standalone_check_deps_is_rejected(self):
+        """单独 --check-deps 必须报错退出，绝不能启动服务。"""
+        with mock.patch.object(SchedulerService, "start") as start:
+            with self.assertRaises(SystemExit) as cm:
+                self._run(["--check-deps"])
+        self.assertEqual(cm.exception.code, 2, "应以用法错误码 2 退出")
+        self.assertFalse(start.called,
+                         "单独 --check-deps 绝不能启动调度服务（复核时踩到过）")
+
+    def test_standalone_dry_run_is_rejected(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run(["--dry-run"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_once_with_healthcheck_is_rejected(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run(["--once", "daily_report", "--healthcheck"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_healthcheck_alone_is_accepted(self):
+        with mock.patch.object(svc, "_run_healthcheck", return_value=0) as hc:
+            self.assertEqual(self._run(["--healthcheck"]), 0)
+        hc.assert_called_once_with(check_deps=False)
+
+    def test_healthcheck_with_check_deps_is_accepted(self):
+        with mock.patch.object(svc, "_run_healthcheck", return_value=0) as hc:
+            self.assertEqual(self._run(["--healthcheck", "--check-deps"]), 0)
+        hc.assert_called_once_with(check_deps=True)
+
+    def test_validate_args_helper(self):
+        import argparse
+        from backend import scheduler_service as svc
+        p = argparse.ArgumentParser()
+        mk = lambda **kw: argparse.Namespace(
+            healthcheck=kw.get("healthcheck", False),
+            check_deps=kw.get("check_deps", False),
+            once=kw.get("once"), dry_run=kw.get("dry_run", False))
+        self.assertIsNotNone(svc._validate_args(p, mk(check_deps=True)))
+        self.assertIsNotNone(svc._validate_args(p, mk(dry_run=True)))
+        self.assertIsNotNone(svc._validate_args(
+            p, mk(healthcheck=True, once="daily_report")))
+        self.assertIsNone(svc._validate_args(p, mk()))
+        self.assertIsNone(svc._validate_args(p, mk(healthcheck=True)))
+        self.assertIsNone(svc._validate_args(
+            p, mk(healthcheck=True, check_deps=True)))
+        self.assertIsNone(svc._validate_args(
+            p, mk(once="daily_report", dry_run=True)))
+
+    def test_mongo_none_does_not_leak_attributeerror(self):
+        """get_db() 返回 None 时必须给"不可用"，而不是 AttributeError。
+
+        旧实现直接 `db.command("ping")`，None 会抛
+        `AttributeError: 'NoneType' object has no attribute 'command'`，
+        让"连不上数据库"看起来像"代码有 bug"，掩盖真实原因。
+        """
+        from backend import scheduler_service as svc
+        with mock.patch("backend.mysql_db.is_available", return_value=True), \
+             mock.patch("backend.db.get_db", return_value=None):
+            ok, problems = svc._check_dependencies()
+        self.assertFalse(ok)
+        blob = " ".join(problems)
+        self.assertIn("mongodb", blob)
+        self.assertNotIn("AttributeError", blob,
+                         "不得把连接失败报成 AttributeError")
 
 
 if __name__ == "__main__":
