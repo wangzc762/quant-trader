@@ -14,7 +14,7 @@
 | 状态 | 本阶段实际达到 |
 |---|---|
 | 代码已实现 | ✅ P0/P1/P2/P3/P4/P5 全部代码完成（含本轮补齐的 3 项质量门） |
-| 自动化测试已通过 | ✅ 本地 **854 passed / 0 failed**；容器内（真实 Mongo + MySQL）**902 passed, 23 skipped, 0 failed**（§6） |
+| 自动化测试已通过 | ✅ 本地 **854 passed / 0 failed**；容器内（真实 Mongo + MySQL）**918 passed, 23 skipped, 0 failed**（§6） |
 | 隔离容器已验证 | ✅ 镜像构建 + 容器内全量回归 + CLI 端到端 + `CODE_VERSION` 三路径实测（§8、§11.11） |
 | **生产已部署** | ✅ **2026-09-17 已切换生产**（方案 A：备份恢复到新卷 `quant-mongo`），当前运行 `25e8814`，四容器 `healthy`（§10、§11.11） |
 | 完整交易日已观察 | ⛔ **未做，且计时已重置** —— 首次部署当天即暴露 P0 故障（§11），修复确认后重新计时（DoD-14） |
@@ -51,15 +51,15 @@
 | # | 条件 | 状态 | 证据 |
 |---|---|---|---|
 | 1 | MongoDB 归属有用户决策，或明确保持阻塞且未触碰旧卷 | ✅ **用户已选方案 A** | 旧卷 `mongo_quant_data` 确认为生产数据（60,869 文档）；卷级备份 + 从克隆卷只读清点；**原卷未修改、旧容器未启动**（§10.3） |
-| 2 | 默认全量测试 0 失败 | ✅ | 容器内（真实 MongoDB + MySQL）**`902 passed, 23 skipped, 0 failed`**；本机排除 3 个需 Mongo 的文件后 `0 failed`（§6.1） |
-| 3 | 17 个 MySQL 集成测试全部实际执行并通过 | ⚠️ **原先不成立，已修复** | **原默认执行器是坏的**（SQLite 迁移被当 MySQL 执行 → 1064），只有手工跳过准备步骤才能跑通。修复后默认执行器实测 **`17 passed in 6.19s`**（§11.6） |
+| 2 | 默认全量测试 0 失败 | ✅ | 容器内（真实 MongoDB + MySQL）**`918 passed, 23 skipped, 0 failed`**；本机排除 3 个需 Mongo 的文件后 `0 failed`（§6.1、§11.11） |
+| 3 | 17 个 MySQL 集成测试全部实际执行并通过 | ⚠️ **原先不成立，已修复** | **原默认执行器是坏的**（SQLite 迁移被当 MySQL 执行 → 1064），只有手工跳过准备步骤才能跑通。修复后默认执行器实测 **`17 passed in 5.93s`**（独立复验） |
 | 4 | 管理 API 默认关闭，开启后无认证绝不放行 | ✅ | 12 项端到端验证（§5.1）；生产实测 `admin_api_enabled: false` |
 | 5 | Token 不进入 Git / 日志 / 响应 / SQLite / 浏览器持久化 | ✅ | 有测试断言（§5.2） |
 | 6 | 手动接口不存在自动成交路径 | ✅ | 白名单 + 禁止清单 + 路由遍历断言 |
 | 7 | 夜间回测无前瞻，且执行 T+1 / 停牌 / 涨跌停 / 费用 | ✅ | 13 项规则验证 + 单测（§7.1） |
 | 8 | 策略版本可复现，秘密不参与哈希 | ✅ | 8 项性质验证（§7.2） |
 | 9 | 周报缺失阶段时正确标记 `partial` | ✅ | 三态转换验证（§7.3） |
-| 10 | 新镜像从目标提交完整构建并通过测试 | ✅ | 镜像构建成功；容器内 **902 passed / 0 failed**（§8.1、§11.9） |
+| 10 | 新镜像从目标提交完整构建并通过测试 | ✅ | 镜像构建成功；容器内 **918 passed / 0 failed**（§8.1、§11.9） |
 | 11 | Compose 中生产主机不含 `test` | ✅ | 默认 `quant-mongo`；`APP_ENV` 防串库检查已加载到两个服务（§3.5） |
 | 12 | 有可执行、已核对目标的回滚方案 | ✅ | `DEPLOY_PHASE2.md` §7；**部署前快照 + `ROLLBACK.sh` 已生成并校验**（§10.2） |
 | 13 | 未修改或删除任何无关服务与数据卷 | ✅ | 旧卷 `mongo_quant_data` 与旧容器 `mongodb_container` 全程未触碰（§10.3） |
@@ -71,7 +71,7 @@
 | 状态类别 | 真实情况 |
 |---|---|
 | 代码已实现 | ✅ 全部功能已落地，且本轮补齐了 3 项此前**声明但未实现**的质量门 |
-| 测试已通过（容器，真实 MongoDB + MySQL） | ✅ **902 passed, 23 skipped, 0 failed** |
+| 测试已通过（容器，真实 MongoDB + MySQL） | ✅ **918 passed, 23 skipped, 0 failed** |
 | 容器已验证 | ✅ 镜像构建 + 容器内全量回归 + 生产容器内任务真实执行 |
 | **生产已部署** | ✅ 已切换至 `d200677`（含本轮全部修复），四容器 healthy |
 | **完整交易日观察** | ⛔ **未通过，且计数已重置** —— 首次部署当天即暴露 P0 故障，不能算"观察通过" |
@@ -1318,14 +1318,26 @@ glob 才稳定生效）。本报告的说法同步更正。
 
 ### 11.9 本轮新增回归测试
 
-| 测试 | 用例 | 针对 |
-|---|---|---|
-| `test_deploy_config.py` | 15 | 凭据一致性、健康检查覆盖依赖、`mongo_status` 假阴性 |
-| `test_mysql_test_runner.py` | 16 | 迁移方言筛选、`connect()` 哨兵、引导连接 |
-| `test_environment.py`（补充） | +7 | 生产缺角色即失败、过期记录视同缺失 |
-| `test_job_registry.py`（补充） | +9 | 盘中任务失败传播全链路 |
-| `test_scheduler_registration.py`（补充） | +5 | 暂停语义与"不得退化成静默不跑" |
-| `test_research.py`（补充） | +27 | 缺口率、复权检测、基准与超额收益 |
+数字由 `pytest --collect-only` 在修复前基线 `4255fa9` 与当前提交上**实测对比**得出
+（不是估算）：
+
+| 测试 | 修复前 | 修复后 | 新增 | 针对 |
+|---|---|---|---|---|
+| `test_deploy_config.py` | — | 15 | **+15（新文件）** | 凭据一致性、健康检查覆盖依赖、`mongo_status` 假阴性 |
+| `test_mysql_test_runner.py` | — | 16 | **+16（新文件）** | 迁移方言筛选、`connect()` 哨兵、引导连接 |
+| `test_environment.py` | 44 | 51 | **+7** | 生产缺角色即失败、过期记录视同缺失 |
+| `test_job_registry.py` | 41 | 49 | **+8** | 盘中任务失败传播全链路 |
+| `test_scheduler_registration.py` | 21 | 26 | **+5** | 暂停语义与"不得退化成静默不跑" |
+| `test_scheduler_alerts.py` | 50 | 54 | **+4** | **依赖故障必须由真实探测驱动出告警**（端到端，非注入字典） |
+| `test_research.py` | 75 | 91 | **+16** | 缺口率、复权检测、基准与超额收益、benchmark 配置 |
+| **合计** | | | **+71** | |
+
+其中 `test_scheduler_alerts.py` 的 4 个用例是**本轮复验时补上的**：
+原有测试只是把**手工构造的** health report 字典喂给告警规则，
+规则本身看着没问题，但**没有任何测试证明「调度器自己环境里 MySQL 真的挂了」
+会走到那条规则** —— 这正是事故漏网之处。新增用例不注入字典，
+而是 mock 掉 `mysql_db.is_available` / `db.get_db`，走**真实探测路径**，
+并额外断言 healthcheck 与告警两侧结论不割裂。
 
 ### 11.10 nightly_backtest 已暂停自动排期
 
@@ -1358,6 +1370,70 @@ glob 才稳定生效）。本报告的说法同步更正。
 | 自动暂停生效 | 调度器注册 **16** 个任务（17 − `nightly_backtest`），并打 WARNING |
 | 生产数据未受影响 | `transactions=16`、`account_summary=1`（与部署前一致） |
 | 旧资源仍保留 | `mongodb_container` `Exited`、`mongo_quant_data` 创建时间未变 |
+
+### 11.12 独立复验（本轮，不依赖上一次的结论）
+
+上述修复完成后，我对**每一项结论重新做了一次独立验证**（重跑而非引用旧输出），
+并纠正了报告中两个不准确的数字。
+
+**A. 代码层面逐项核对**（确认修复确实在位，而非只写在报告里）
+
+| 项 | 核对方式 | 结果 |
+|---|---|---|
+| P0-1 | 去掉注释后扫描 `docker-compose.override.yml` | 无任何写死凭据 ✓ |
+| P0-2 | `grep check-deps`（compose）+ `_check_dependencies` 定义与调用点 | 均已接线 ✓ |
+| P0-3 | 核对 `consistency_check` 生产分支与 `consistency_ok` 兜底 | 两处均不再把 `None` 当通过 ✓ |
+| P0-3 | `main.py` 周期刷新线程 | 存在且默认 300s ✓ |
+| P0-4 | `get_holdings(strict=...)`、`_self_reported_failure`、`price_sync critical=True` | 均在位 ✓ |
+| P1-2 | `gap_rate_of` / `adjustment_consistency` / `compute_benchmark` | 三个函数均存在 ✓ |
+| P1-2 | `NIGHTLY_BACKTEST_BENCHMARK` 默认值 | 真正传入 `BacktestConfig` ✓ |
+| P2 | `git ls-files` 过滤 MIMO/规格书 | 已从索引移除，本地文件完好 ✓ |
+
+**B. 变异检验（确认回归测试真的能拦住回退）**
+
+把 `consistency_check()` 的生产分支从 `False` 改回旧的 `None` 行为，
+`test_production_missing_api_role_fails` **立即失败** → 测试有效。
+（同时验证了 `consistency_ok` 的兜底独立生效：即使 `consistency_check`
+被改坏，`consistency_ok` 仍返回 `False` —— 两层防线互相独立。）
+
+**C. 告警端到端复验**（本轮新补，P0-2 的"告警"要求此前无测试覆盖）
+
+在**生产调度容器内**直接 mock `mysql_db.is_available` 为 False 后调用
+`alerts.rule_dependencies()`（不注入字典，走真实探测路径）：
+
+```
+告警条数: 1
+  key=dep:critical:mysql   severity=critical
+  title=关键依赖不可用：mysql
+  detail=MySQL 不可用
+```
+
+**D. MySQL 集成测试默认执行器复验**（独立重跑，非引用旧结果）
+
+```
+prepare --recreate → 跳过两个 SQLite 迁移 → 应用 MySQL 迁移 → 结构校验通过
+run（含自动 prepare） → 17 passed in 5.93s
+```
+测试库 `qt_test_reverify` 用后已 DROP。
+
+**E. 全量回归复验（当前提交）**
+
+- 容器内（真实 MongoDB + MySQL）：**`918 passed, 23 skipped, 0 failed`**
+- 本机：**`854 passed, 23 skipped, 0 failed`**（排除 3 个需真实 Mongo 的文件；
+  加上本轮新补的 4 个告警用例后为 858）
+
+**F. 修正的两个数字（诚实记录）**
+
+上一版报告中 §11.9 的两项计数有误，已按 `pytest --collect-only` 实测更正：
+
+| 项 | 原报告 | 实测 |
+|---|---|---|
+| `test_job_registry.py` 新增 | +9 | **+8** |
+| `test_research.py` 新增 | +27 | **+16** |
+
+同时容器全量回归数由 `902` 更正为 **`918`**（原数字取自较早一次运行，
+其后 `test_research.py` 又增加了用例）。
+**教训：报告中的测试计数必须来自当次实测输出，不能沿用旧数字。**
 
 **DoD-14 观察计时说明**：首次部署当天的观察**作废**（当天即发现 P0 故障）。
 计时自本轮修复确认后**重新开始**，仍需跨过一个完整交易日。

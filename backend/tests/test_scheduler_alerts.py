@@ -468,5 +468,60 @@ class AlertSecretsTest(unittest.TestCase):
             self.assertNotIn(bad, blob)
 
 
+class DependencyAlertEndToEndTest(unittest.TestCase):
+    """告警必须由**真实探测**驱动，不能只在注入的字典上成立。
+
+    真实生产事故（P0-1/P0-2）：调度器用错的 MySQL 账号，
+    `Access denied` 每 5 分钟一次持续数小时。而容器 healthcheck 只探
+    进程心跳，所以从外部看一直是 healthy。
+    已有的 `test_critical_dependency_alerts` 只是把一个**手工构造的**
+    report 字典喂给规则 —— 规则本身看起来没问题，但没有任何测试证明
+    「调度器自己环境里 MySQL 真的挂了」会走到那条规则。
+    这里补上端到端断言。
+    """
+
+    def test_mysql_failure_in_own_env_raises_critical_alert(self):
+        """调度器自身 MySQL 不可用 → 必须产生 dep:critical:mysql 告警。"""
+        with mock.patch("backend.mysql_db.is_available", return_value=False):
+            got = al.rule_dependencies()          # 不传 report，走真实探测
+        keys = {a.key for a in got}
+        self.assertIn("dep:critical:mysql", keys,
+                      "MySQL 故障必须产生关键依赖告警（这正是事故中缺失的信号）")
+        mysql_alerts = [a for a in got if a.key == "dep:critical:mysql"]
+        self.assertEqual(mysql_alerts[0].severity, al.SEV_CRITICAL)
+
+    def test_mongo_failure_in_own_env_raises_alert(self):
+        """Mongo 不可用同样要有告警（按 critical/non-critical 分级）。"""
+        with mock.patch("backend.db.get_db", return_value=None):
+            got = al.rule_dependencies()
+        self.assertTrue(any(a.key.startswith("dep:") for a in got),
+                        "MongoDB 不可用必须产生依赖告警")
+
+    def test_probe_exception_does_not_silently_pass(self):
+        """探测本身抛异常也必须告警，不能 quietly 返回空列表。"""
+        with mock.patch("backend.health.check_all",
+                        side_effect=RuntimeError("probe boom")):
+            got = al.rule_dependencies()
+        self.assertTrue(any(a.key == "dep:probe_failed" for a in got),
+                        "探测失败必须告警，否则又是『静默降级』")
+
+    def test_scheduler_dependency_probe_matches_alert_probe(self):
+        """调度器 healthcheck 的依赖探测与告警用的探测必须结论一致。
+
+        两者若用不同口径，就会出现「healthcheck 说好、告警说坏」
+        或反之的割裂（事故里正是 healthcheck 说好、实际在坏）。
+        """
+        from backend import scheduler_service as svc
+        fake_db = mock.MagicMock()
+        with mock.patch("backend.mysql_db.is_available", return_value=False), \
+             mock.patch("backend.db.get_db", return_value=fake_db):
+            ok, problems = svc._check_dependencies()
+            alerts_got = al.rule_dependencies()
+        self.assertFalse(ok, "healthcheck 必须判定依赖不可用")
+        self.assertTrue(any("mysql" in p for p in problems))
+        self.assertTrue(any(a.key == "dep:critical:mysql" for a in alerts_got),
+                        "同一故障也必须产生告警，两侧结论不能割裂")
+
+
 if __name__ == "__main__":
     unittest.main()
