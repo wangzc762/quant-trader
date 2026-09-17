@@ -54,6 +54,35 @@ DEFAULT_SCHEDULE = {
     "retention_maintenance": {"hour": 3,  "minute": 30, "days": "*"},
 }
 
+# 默认**暂停自动排期**的任务。
+#
+# 用户复核结论：回测质量门当时未补齐（benchmark 未使用、无超额收益、
+# 未检测复权混用、missing_rate 只统计"整只股票无数据"而不看日线缺口），
+# 不完整数据可能仍被标记为成功或 partial。在质量门补齐之前，
+# 不允许它自动产出"正式研究报告"。
+#
+# 暂停的是**自动排期**，不是能力：任务仍可手动触发
+# （`python -m backend.jobs run nightly_backtest`），
+# 便于补齐后先手动验证，再恢复自动。
+#
+# 恢复方式：把任务 ID 从这里删掉，或设环境变量
+#   SCHEDULER_ENABLE_PAUSED_JOBS=nightly_backtest   （逗号分隔）
+DEFAULT_PAUSED_JOBS = ("nightly_backtest",)
+
+
+def _paused_jobs() -> set:
+    """当前应暂停自动排期的任务集合。
+
+    环境变量 `SCHEDULER_ENABLE_PAUSED_JOBS` 可临时解除暂停（逗号分隔），
+    便于灰度验证；默认仍按 DEFAULT_PAUSED_JOBS 暂停。
+    """
+    paused = set(DEFAULT_PAUSED_JOBS)
+    override = os.getenv("SCHEDULER_ENABLE_PAUSED_JOBS", "")
+    for job_id in (j.strip() for j in override.split(",")):
+        if job_id:
+            paused.discard(job_id)
+    return paused
+
 
 def _schedule_for(job_id: str) -> dict:
     """从配置读任务时间；配置里没有就用默认值。"""
@@ -235,7 +264,19 @@ class SchedulerService:
 
         job_defs.register_all()
 
+        paused = _paused_jobs()
         for job in jobs.all_jobs():
+            if job.job_id in paused:
+                # 默认暂停自动排期（见 DEFAULT_PAUSED_JOBS 的说明）：
+                # 质量门未补齐前，不允许夜间回测自动产出"正式研究报告"。
+                # 显式打日志，避免又变成"注册了但从不排期"这种静默状态
+                # （这正是第一阶段 nightly_backtest 的真实缺陷）。
+                logger.warning(
+                    "[%s] 自动排期已暂停（质量门未补齐或显式暂停）；"
+                    "仍可手动触发：python -m backend.jobs run %s",
+                    job.job_id, job.job_id)
+                continue
+
             trigger = trigger_for_job(job.job_id)
 
             if trigger is None:

@@ -94,24 +94,41 @@ class RegistrationParamsTest(unittest.TestCase):
         曾出现 nightly_backtest / weekly_report 注册了但 DEFAULT_SCHEDULE
         没有对应条目 → _schedule_for 返回 {} → 静默不排期，
         任务永远不会按计划运行。
+
+        例外：**显式暂停**（DEFAULT_PAUSED_JOBS）的任务不在此列 ——
+        那是有意为之且会打 WARNING 日志，不是静默不跑。
         """
-        from backend import jobs
+        from backend import jobs, scheduler_service as svc
         scheduled = {j.id for j in self.svc.scheduler.get_jobs()}
+        paused = svc._paused_jobs()
         for job in jobs.all_jobs():
+            if job.job_id in paused:
+                continue
             self.assertIn(job.job_id, scheduled,
                           f"{job.job_id} 已注册但未被排期")
 
     def test_research_jobs_scheduled_at_expected_times(self):
-        """夜间回测 02:10、周报周六 09:00（规格书 §9.3 / §9.6）。"""
-        by_id = {j.id: j for j in self.svc.scheduler.get_jobs()}
-        self.assertIn("nightly_backtest", by_id)
-        self.assertIn("weekly_report", by_id)
-        nb = str(by_id["nightly_backtest"].trigger).replace('"', "'")
-        wr = str(by_id["weekly_report"].trigger).replace('"', "'")
-        self.assertIn("hour='2'", nb)
-        self.assertIn("minute='10'", nb)
-        self.assertIn("day_of_week='sat'", wr)
-        self.assertIn("hour='9'", wr)
+        """周报周六 09:00（规格书 §9.6）；夜间回测在解除暂停后为 02:10（§9.3）。
+
+        nightly_backtest 目前因质量门未补齐而**默认暂停自动排期**，
+        因此这里显式解除暂停后再校验它的时间，确保排期配置本身是对的。
+        """
+        os.environ["SCHEDULER_ENABLE_PAUSED_JOBS"] = "nightly_backtest"
+        try:
+            svc = SchedulerService(owner_id="test-research-schedule")
+            svc.register_jobs()
+            by_id = {j.id: j for j in svc.scheduler.get_jobs()}
+            self.assertIn("nightly_backtest", by_id,
+                          "解除暂停后必须能正常排期")
+            self.assertIn("weekly_report", by_id)
+            nb = str(by_id["nightly_backtest"].trigger).replace('"', "'")
+            wr = str(by_id["weekly_report"].trigger).replace('"', "'")
+            self.assertIn("hour='2'", nb)
+            self.assertIn("minute='10'", nb)
+            self.assertIn("day_of_week='sat'", wr)
+            self.assertIn("hour='9'", wr)
+        finally:
+            os.environ.pop("SCHEDULER_ENABLE_PAUSED_JOBS", None)
 
     def test_nightly_backtest_does_not_collide_with_backup(self):
         """回测不得与备份并发（§9.3 / §10.3）。"""
@@ -217,6 +234,52 @@ class NonLeaderTest(unittest.TestCase):
              mock.patch("backend.jobs.run_job") as run:
             svc._wrap("pre_market_sim")()
         self.assertFalse(run.called)
+
+
+class PausedJobTest(unittest.TestCase):
+    """质量门未补齐前，夜间回测不得自动排期（用户复核决定）。
+
+    注意这与第一阶段那个缺陷形状相似但原因相反：
+    那次是「注册了但 DEFAULT_SCHEDULE 没条目」→ 静默不跑（缺陷）；
+    这次是「确认实现不完整，主动暂停并显式打日志」→ 有意为之。
+    所以必须有测试固定住这个意图：既避免有人"顺手"把它加回排期，
+    也避免暂停被无声移除。
+    """
+
+    def tearDown(self):
+        os.environ.pop("SCHEDULER_ENABLE_PAUSED_JOBS", None)
+
+    def test_nightly_backtest_paused_by_default(self):
+        from backend import scheduler_service as svc
+        self.assertIn("nightly_backtest", svc.DEFAULT_PAUSED_JOBS,
+                      "质量门补齐前，nightly_backtest 必须默认暂停自动排期")
+        self.assertIn("nightly_backtest", svc._paused_jobs())
+
+    def test_pause_can_be_overridden_by_env(self):
+        """灰度时需要能临时解除暂停。"""
+        from backend import scheduler_service as svc
+        os.environ["SCHEDULER_ENABLE_PAUSED_JOBS"] = "nightly_backtest"
+        self.assertNotIn("nightly_backtest", svc._paused_jobs())
+
+    def test_paused_job_still_registered(self):
+        """暂停的是自动排期，不是任务本身：任务仍须注册（可手动触发）。"""
+        from backend import jobs, job_defs
+        job_defs.register_all()
+        ids = {j.job_id for j in jobs.all_jobs()}
+        self.assertIn("nightly_backtest", ids,
+                      "任务本身必须仍可用，只是不自动排期")
+
+    def test_schedule_entry_kept(self):
+        """排期条目要保留：暂停由 DEFAULT_PAUSED_JOBS 表达，
+        不应靠删掉 DEFAULT_SCHEDULE 条目实现（那会退化成静默不跑）。"""
+        from backend import scheduler_service as svc
+        self.assertIn("nightly_backtest", svc.DEFAULT_SCHEDULE,
+                      "不应删除排期条目；暂停应通过 DEFAULT_PAUSED_JOBS 表达")
+
+    def test_only_intended_jobs_paused(self):
+        """只暂停确实有质量问题的任务，不要顺手停掉别的。"""
+        from backend import scheduler_service as svc
+        self.assertEqual(set(svc.DEFAULT_PAUSED_JOBS), {"nightly_backtest"})
 
 
 if __name__ == "__main__":
