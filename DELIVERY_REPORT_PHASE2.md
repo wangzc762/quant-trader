@@ -2185,7 +2185,7 @@ esac
 | `scan_secrets.sh` | `42629fb5951474fb` | 700 | 13123 |
 | `fault_injection.sh` | `1c6a723680f4c00b` | 700 | 5035 |
 | `exception_exit.sh` | `44c35eaa0538f68d` | 700 | 9205 |
-| `run_all_checks.sh` | `218b77765ead639d` | 700 | 7139 |
+| `run_all_checks.sh` | `218b77765ead639d` | 700 | 7369 |
 
 > 与 §11.17.8 的差异即本轮修改：`scan_secrets.sh`、`test_env_next.sh`、
 > `run_all_checks.sh` 三个文件被改动，其余 10 个哈希保持一致。
