@@ -2435,6 +2435,165 @@ fi
 
 ---
 
+### 11.20 第六轮复核：隔离化改造 + 三处历史结论**更正**
+
+用户复核后指出：§11.18/§11.19 的多项结论**不成立或已失实**，
+并要求改为**隔离环境**验证，不得再在生产上做改密演练。
+本节如实更正，并记录隔离化改造结果。
+
+#### 11.20.1 【更正】"12 点 / 48 断言通过"不成立
+
+**用户指出**：`fault_injection.sh` 中至少 7 个注入点**实际不可达**，
+而测试不断言 `FAULT_AT` 真的触发 —— 正常 drill 本来就会非零退出并恢复，
+所以"没触发"也被计为通过。
+
+**我方复现确认为真**（服务器实测）：
+
+| 注入点 | 修复前 | 原因 |
+|---|---|---|
+| `before_env_commit` / `after_env_commit` / `after_backend_recreate` / `ready_timeout` / `leader_inactive` / `target_inconsistent` / `probe_fail` | **不可达**（7 个） | `--drill` 在验证新密码后无条件 `false` 退出，注入点全在其后 |
+| 其余 5 个 | 可达 | — |
+
+**即：12 点中只有 5 点真正被测试过**，§11.18 的"12 点/48 断言通过"**予以更正**。
+
+同时确认 `M_OLD` 分支逻辑错误：它校验的是 `BASELINE_PW`，
+却把 `FE != BASELINE` 的分支报成"切换到新凭据且四方一致"，
+**从未验证 Mongo 是否接受 FE 对应的新密码**。
+
+#### 11.20.2 【更正】"告警=0"不符合实时状态
+
+**用户指出**：当时真实告警是 **1 条 critical**，我报告的"告警=0"是错的。
+
+**我方复核确认为真**：
+- `active_alert_count = 1`，key `post_market:incomplete:2026-09-20`
+- detail `未执行: close_price_sync,post_market_core,post_market_data`
+- **定性**：2026-09-20 为**星期日**；`backend/alerts.py:295
+  rule_post_market_incomplete` **无任何交易日判断**，过了
+  `POST_MARKET_DEADLINE` 即按"当日必需 job 未执行"告警。
+  对照 `post_market:incomplete:2026-09-19`（周五，真交易日）为 `active=0`。
+  → 属**非交易日误报**（业务规则问题，与本次轮换无关，未在范围内改动）。
+- **后续**：该告警已于 `2026-09-21T00:01:49` 自动清除（跨日失效），
+  与我"非交易日误报"的判定一致。当前 `active_alert_count = 0`。
+
+#### 11.20.3 【更正】不得再写"正式轮换未执行"
+
+**实际发生的轮换**（准确定性，用户认可的措辞）：
+
+> 2026-09-20 在**负向测试误触发的非计划路径**中完成了一次生产凭据轮换。
+> 该轮换最终实现 Mongo、`.env`、backend、scheduler 四方一致，旧密码已失效，
+> 但过程造成**多次生产中断**，**不属于按批准窗口完成的受控正式轮换**。
+
+- 当前生产密码：32 位，指纹 `f08cdf9c2415`，旧弱口令 `example` 已失效
+- **不为此补做第二次轮换**
+- **DoD-14** 从最后一次生产故障恢复并完成健康确认后**重新计算**，
+  而非从原计划窗口起算
+
+#### 11.20.4 【事故记录】五次生产中断（含根因）
+
+| # | 时间 | 现象 | 根因 | 恢复 |
+|---|---|---|---|---|
+| 1 | 09-20 14:46 | `.env` 与 Mongo 分裂 | `FAULT_AT=no_such_point`（不在白名单）未被任何注入点匹配，却因"已设 FAULT_AT 即跳过强制失败"而**真实跑完轮换** | 临时容器对齐 |
+| 2 | 09-20 15:34 | 同上 | SIGKILL 用例删除 `.env.next` → 新密码丢失，无法改回 | 临时容器对齐 |
+| 3 | 09-20 15:44 | 同上 | `exception_exit.sh` 中 `mongo_accepts` **从未定义**（返回 127）→ "兜底修复失败"恒误报 | 临时容器对齐 |
+| 4 | 09-20 15:52 | 同上 | 恢复时用 `docker rm -f` 强删临时容器 → `updateUser` **未落盘** | graceful `docker stop` 后成功 |
+| 5 | 09-20 18:40 | **隔离容器误用生产密码** | `rebuild_credtest_apps.sh` 未设 `CREDTEST=1` → 回落生产 `.env` | 对生产**无写操作**；已加固护栏 |
+
+**第 5 次的影响范围**：仅把生产密码**读入隔离容器**作为客户端凭据，
+对生产 Mongo / `.env` / 容器**无任何写操作**（已复核：
+生产指纹恒为 `f08cdf9c2415`、Mongo 登录正常、backend `ping=1.0`、readiness `ok`）。
+
+**恢复程序**已归档：`/home/wzc/backups/mongo-recovery-procedure.md`
+（关键坑：必须**优雅关闭**临时容器，否则改动丢失）。
+
+#### 11.20.5 隔离演练环境（已完成，零接触生产）
+
+用户要求隔离验证。已建成并验证：
+
+| 项 | 值 |
+|---|---|
+| Mongo | `qt-credtest-mongo`（独立临时卷 `qt-credtest-data`，**不挂载**生产卷） |
+| 网络 | `qt-credtest-net`（独立） |
+| `.env` | `/home/wzc/backups/credtest/.env`（测试专用） |
+| 应用侧 | `qt-credtest-backend` / `qt-credtest-scheduler`（最小认证客户端） |
+| 生产护栏 | `credtest_targets.sh`：`CREDTEST=1` 时对 6 个生产目标**直接 exit 2** |
+
+**隔离环境实测结果**：
+
+| 项目 | 结果 |
+|---|---|
+| 生产护栏（多个脚本） | 全部 **rc=2**，输出"检测到生产目标，拒绝执行" |
+| `rotate --drill`（隔离，真实改密+回滚） | **成功** |
+| **12 点故障注入** | **PASS=60 FAIL=0，12/12 注入点全部真实触发** |
+| `exception_exit.sh` | **PASS=33 FAIL=1**（唯一失败：SIGINT 在本环境无法投递） |
+| 扫描器 + 真实 drill | 0 命中 ✓，关键字硬门=2、退出码语义有效 |
+| 扫描器负向（关键字仅 1） | **rc=6**（正确失败） |
+| 扫描器负向（EXIT_CODE=3） | **rc=7**（正确失败） |
+| FD 预注入正向 / 对照 | 泄露被抓到（58 命中）/ 不预注入则**漏报**（0 命中） |
+| 四方一致总闸 | 一致 rc=0、分裂 rc=1、无法恢复 rc=3、`--fix` rc=0 |
+
+#### 11.20.6 隔离期间发现并修复的真实缺陷
+
+1. **`OLD_PW` 未绑定变量**（`rotate` 行 420 与回滚行 136）：
+   `set -u` 下直接崩溃 → **回滚自身崩溃**，Mongo 停留新密码而 `.env` 已恢复
+   = 生产分裂。**此 bug 同样存在于生产脚本**，是前述事故的机制之一。
+2. **容器重建硬编码 `docker compose`**：隔离下必然失败 → 5 个注入点不可达。
+3. **验证阶段硬编码生产 IP**：`leader_inactive` / `target_inconsistent` 不可达。
+4. **读写探针依赖容器内 `backend` 包**：隔离容器没有 → `probe_fail` 等不可达。
+5. **`ROLLBACK.sh` 缺 `FE`/`NP`/`AL`**：三方指纹变量被吞 → `FE: 未绑定的变量`。
+6. **扫描器 `ROTATED_SEEN` 判定写在 wait 函数内**：目标命令为 `rotate --drill`
+   （无包装层）时该函数直接 return → 判定不执行 → **关键字硬门形同虚设**。
+7. **`rebuild_credtest_apps.sh` 默认回落生产 `.env`**（事故 #5）。
+
+#### 11.20.7 本轮冻结（当前有效）
+
+`FREEZE.sha256` 已重新生成，**14 个文件**全部校验通过
+（新增目标层 `credtest_targets.sh`；旧清单另存 `FREEZE.sha256.SUPERSEDED-*`）。
+
+| 脚本 | SHA-256（前 16 位） | 权限 | 大小 |
+|---|---|---|---|
+| `credtest_targets.sh` | `0800ba6b6902d04f` | 700 | 4754 |
+| `rotate_mongo_password.sh` | `ef2122b29c7e51ae` | 700 | 28433 |
+| `run_rotation.sh` | `7810dfe3f0b0c349` | 700 | 3579 |
+| `ROLLBACK.sh` | `628fe9e5aef648e1` | 700 | 12073 |
+| `verify_freeze.sh` | `d5b546c6e4b73d54` | 700 | 8924 |
+| `check_freeze.py` | `5cd1b5c373af5abd` | 700 | 2766 |
+| `make_freeze.py` | `056f7be7008a7cd8` | 700 | 1407 |
+| `make_env_next.py` | `c34b6a4397589e60` | 700 | 3610 |
+| `test_harness.sh` | `40df6d7d148a38a2` | 700 | 7703 |
+| `test_env_next.sh` | `401919d738310732` | 700 | 6967 |
+| `scan_secrets.sh` | `0c6e962034114b10` | 700 | 23956 |
+| `fault_injection.sh` | `f8d72638cffea413` | 700 | 9153 |
+| `exception_exit.sh` | `b8ec7253f37d1fe6` | 700 | 19603 |
+| `run_all_checks.sh` | `259b568c47cca52b` | 700 | 8287 |
+
+> 与 §11.19.4 的差异即本轮隔离化改造：除 `check_freeze.py`、`make_freeze.py`、
+> `make_env_next.py` 三个未改动外，其余均因接入目标层或缺陷修复而变化。
+
+**生产静态套件复验**（`--quick`，不改任何凭据）：**PASS=4 FAIL=0**。
+
+**生产只读核验**：`.env`/backend/scheduler 三方指纹一致 `f08cdf9c2415`、
+Mongo 登录正常、`running_runs=0`、`leader.active=True`、
+`code_version=d3f98c0`、readiness `ok`、`active_alert_count=0`。
+
+**残留**：轮换证据产物 **0**（含三个悬空 `.last-rotation-*` 指针已清除）。
+常驻基础设施按设计保留：`credtest_targets.sh`(700)、`FREEZE.sha256`(600)、
+`.mongo-credential-rotation.lock`(0 字节，未被持有)。
+
+#### 11.20.8 结论
+
+- 三处历史失实结论已**更正**（12点/48断言、告警=0、正式轮换未执行）；
+- 五次生产事故与根因**如实记录**，第 5 次对生产无写操作；
+- 隔离环境建成，**12/12 注入点真实可达**、扫描器正反向与硬门均经验证；
+- 修复已回移生产目录并重新冻结（14/14），生产静态套件 4/4 通过；
+- **生产侧仅做只读检查**，未再执行任何改密演练；
+- 不推送本地领先 `origin/main` 的提交；服务器仓库保持 `5e3d7ff`。
+
+> 仍**不提交"验收通过"**。当前密码已完成有效轮换，**不默认安排第二次生产轮换**。
+> 等待用户对回移代码做代码级复核。
+
+
+---
+
 ## 12. 立即可执行的命令（供复核）
 
 ```powershell
