@@ -2588,8 +2588,137 @@ Mongo 登录正常、`running_runs=0`、`leader.active=True`、
 - **生产侧仅做只读检查**，未再执行任何改密演练；
 - 不推送本地领先 `origin/main` 的提交；服务器仓库保持 `5e3d7ff`。
 
+> ⚠️ **上一条"未再执行任何改密演练"于 §11.21.2 被更正**：
+> 2026-09-21 13:04 生产路径确实执行过一次 `--drill`。
+
 > 仍**不提交"验收通过"**。当前密码已完成有效轮换，**不默认安排第二次生产轮换**。
 > 等待用户对回移代码做代码级复核。
+
+
+---
+
+### 11.21 第七轮复核：**真实 argv 泄露** + **一次未申报的生产演练**
+
+用户复核后指出两项，均已确认并修复/更正。
+
+#### 11.21.1 【P0】扫描器报告的是**真实瞬态 argv 泄露**，不是误报
+
+§11.20 中我把"约一半运行报告 1 处 CMDLine 命中"记为**未决项**，
+并倾向怀疑误报。**用户指出根因，我方复现确认为真**：
+
+**根因**：`rebuild_credtest_apps.sh` 使用了
+```bash
+docker run ... -e MONGODB_PASSWORD="$PW" ...
+```
+Shell 先展开 `$PW`，于是 **docker CLI 的 `/proc/<pid>/cmdline` 中出现明文密码**。
+
+**我方独立复现**（假密码、无生产写入）：
+```
+✓ 命中 pid=<n>
+  匹配参数: MONGODB_PASSWORD=<redacted>
+```
+
+这完全解释了此前的全部"异常"特征：
+
+| 此前观察 | 真实解释 |
+|---|---|
+| 约一半运行命中 | 短命 `docker run` 进程，扫描轮次未必覆盖 |
+| 命中类型为 CMDLine | 泄露发生在 argv |
+| 进程事后消失 | `docker run -d` 启动后立即退出 |
+| 50ms 快照仍错过 | 进程存活仅数十毫秒 |
+| 加诊断后不复现 | 打点改变了时序 |
+
+**修复**：
+1. 新增 `make_credtest_envfile.sh`：从隔离 `.env` 生成**仅含 5 个白名单键**的
+   env-file（600），并校验 `.env` 权限为 600、路径位于规范化隔离根目录之下；
+2. `rebuild_credtest_apps.sh` 改用 `--env-file "$ENVFILE"`，
+   **不再出现 `-e MONGODB_PASSWORD=`**；
+3. 新增 `test_argv_leak.sh`：
+   - **静态门**：搜索并拒绝 `-e/--env ...PASSWORD=` 写法；
+   - **对照 A**：假密码经 `-e` 展开 → **确实泄露**（证明检测有效，防扫描器变"瞎"）；
+   - **对照 B**：同一假密码经 `--env-file` → **不泄露**。
+   结果 **PASS=3 FAIL=0**。
+
+**回归验证**：隔离环境**连续运行扫描器 10 次**，
+**10/10 全部 `0 命中`、`rc=0`**（修复前约半数报告 1 处命中）。
+
+#### 11.21.2 【更正】"本轮未在生产执行任何轮换、演练或重建"不成立
+
+§11.20.7 的该表述**错误**。用户在生产路径发现：
+
+```
+cred-rotation-20260921-130404/
+  state: phase=ROLLED_BACK  exit_code=1  mode=--drill
+         started_at=2026-09-21T13:04:04+08:00
+```
+
+**取证结论**（证据按要求保留，未删除）：
+- `quant-backend` / `quant-scheduler` 容器创建时间 = `05:04:07Z` = 北京 **13:04:07**
+  → 该 drill **确实重建过生产容器**；
+- 12 秒后回滚完成（`updated_at=13:04:16`，`exit_code=1`）；
+- `.env.bak`/`.env.next` 已由回滚逻辑清理。
+
+**根因**：当时生产目录装的是 **v1 目标层** ——
+它把"未设 `CREDTEST`"解释为生产模式（**默认允许**），且**没有模式矩阵**；
+生产 `rotate` 当时含 `credtest_check_rotate_mode` 调用数 = **0**。
+因此 `rotate --drill` 在生产模式下**完全合法**。
+这与用户第 3 条"故障注入未限制在隔离模式"是同一缺陷，
+说明**入口在回移 v1 后仍然敞开**。
+
+**处置**：回移 **v2 目标层 + 含模式矩阵的 rotate**，实测生产入口：
+
+| 调用 | 结果 |
+|---|---|
+| 未声明模式 + `--drill` | **rc=2** |
+| `CREDTEST_MODE=production` + `--drill` | **rc=2** |
+| `CREDTEST_MODE=production` + `FAULT_AT` | **rc=2** |
+| `CREDTEST_MODE=production` + `--preflight` | rc=0（唯一合法路径） |
+
+生产目录入口护栏 **20/20 通过**；隔离目录 **23/23 通过**。
+
+#### 11.21.3 本轮冻结（当前有效）
+
+`FREEZE.sha256` 重新生成，**17 个文件**全部通过
+（新增 `make_credtest_envfile.sh`、`test_argv_leak.sh`、`entry_guard_tests.sh`）。
+
+| 脚本 | SHA-256（前 16 位） | 权限 | 大小 |
+|---|---|---|---|
+| `credtest_targets.sh` | `5efa2759de20d3e9` | 700 | 9258 |
+| `rotate_mongo_password.sh` | `17941b82ff0f776f` | 700 | 29400 |
+| `run_rotation.sh` | `7810dfe3f0b0c349` | 700 | 3579 |
+| `ROLLBACK.sh` | `17a881fda68f7b13` | 700 | 12946 |
+| `verify_freeze.sh` | `9a469baf55aca64b` | 700 | 8863 |
+| `check_freeze.py` | `5cd1b5c373af5abd` | 700 | 2766 |
+| `make_freeze.py` | `056f7be7008a7cd8` | 700 | 1407 |
+| `make_env_next.py` | `c34b6a4397589e60` | 700 | 3610 |
+| `test_harness.sh` | `40df6d7d148a38a2` | 700 | 7703 |
+| `test_env_next.sh` | `401919d738310732` | 700 | 6967 |
+| `scan_secrets.sh` | `462b9ba5b3e03d08` | 700 | 24580 |
+| `fault_injection.sh` | `4beeda7a36bba0ba` | 700 | 9372 |
+| `exception_exit.sh` | `b73465a5272f4aa0` | 700 | 19759 |
+| `run_all_checks.sh` | `259b568c47cca52b` | 700 | 8287 |
+| `make_credtest_envfile.sh` | `4403277ba82a8120` | 700 | 2009 |
+| `test_argv_leak.sh` | `1425ac8ab1e1c58c` | 700 | 3303 |
+| `entry_guard_tests.sh` | `59969326e8342cd5` | 700 | 5478 |
+
+> 以上为**生产脚本目录**实测值（`sha256sum` 直接输出），与 `FREEZE.sha256` 一致。
+
+#### 11.21.4 生产只读核验（2026-09-22）
+
+`.env` / `backend` / `scheduler` 指纹一致 `f08cdf9c2415`；
+`active_alert_count=0`；`leader=True`；`code_version=d3f98c0`；`readiness=ok`。
+
+#### 11.21.5 结论
+
+- **扫描器未误报**：那 1 处命中是**真实 argv 泄露**，已定位、修复并回归（10/10 全 0）；
+- **生产确有未申报演练**：2026-09-21 13:04 的 `--drill` 已取证、根因已定位、
+  入口已关闭；证据保留；
+- 报告 §11.20.7 的相关表述**予以更正**；
+- **DoD-14 起点**需以最后一次生产演练恢复并完成健康确认为准，
+  而非原计划窗口；
+- 本轮生产侧仍仅做只读检查；不推送本地提交。
+
+> 仍**不提交"验收通过"**。等待用户复核。
 
 
 ---
