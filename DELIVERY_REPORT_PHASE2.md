@@ -2723,6 +2723,139 @@ cred-rotation-20260921-130404/
 
 ---
 
+### 11.22 第八轮复核：运行目录架构补完 + 隔离套件首次全绿
+
+用户指出上一轮的三项"收尾问题"实为**同一个未完成的运行目录架构**，
+并另发现两个安全缺口。已按用户给定的 7 步顺序补完。
+
+#### 11.22.1 模式解析：区分「未设置」与「显式空值」
+
+原实现 `[ -z "${CREDTEST_MODE:-}" ] && [ "${CREDTEST:-}" = "1" ]`
+无法区分二者，于是 `CREDTEST=1 CREDTEST_MODE=`（**显式空值**）
+被静默当作 isolation 放行。
+
+**修复**：改用 `[ -n "${CREDTEST_MODE+set}" ]` 判定变量是否**已设置**；
+显式空值一律 `rc=2`，不参与兼容回退。
+测试侧同步改为 `env -u CREDTEST -u CREDTEST_MODE CREDTEST_MODE=""`。
+
+#### 11.22.2 完成 `SCRIPT_DIR` / `ARTIFACT_DIR` / `LOCK_PATH` 三者分离
+
+新增 `credtest_dirs.sh`：
+
+| 概念 | 语义 |
+|---|---|
+| `SCRIPT_DIR` | 脚本位置（只读语义） |
+| `ARTIFACT_DIR` | 本轮**唯一**产物目录；创建/检查/清理/残留断言统一使用 |
+| `LOCK_PATH` | **所有隔离运行共享**的锁，**不随** RUNDIR 变化 |
+
+**期间发现并修复一个真实缺陷**：`ARTIFACT_DIR` 原先默认落在 `/tmp`，
+而 `/tmp` 是 **tmpfs（独立文件系统）**。`rotate` 用 `os.replace()`
+把 `.env.next` **原子重命名**为 `.env`，跨文件系统直接抛：
+
+```
+OSError: [Errno 18] Invalid cross-device link
+```
+
+这会让 6 个晚期注入点（`after_env_commit` 及之后）全部不可达。
+现将 `ARTIFACT_DIR` 固定在与 `ENV` **同一文件系统**，并加设备号硬校验。
+
+#### 11.22.3 移除全部全局通配删除
+
+`exception_exit.sh:237` 的 `rm -rf "$SNAP"/cred-rotation-* "$SNAP"/rotation-*`
+（用户第 4 条指出）已移除；所有脚本的通配删除改为 `$ARTIFACT_DIR` 限定。
+生产证据 `cred-rotation-20260921-130404` **保留未删**。
+
+#### 11.22.4 扫描器显式生命周期 + 唯一 token（**未放宽** `BG_UNVERIFIED`）
+
+新增 `SCAN_LIFECYCLE`：
+
+| 取值 | 语义 |
+|---|---|
+| `foreground` | 目标进程返回即生命周期结束，**不读取** `.last-rotation-*` |
+| `background-wrapper` | **强制**观察 `FINISHED_AT + EXIT_CODE`，且 status 文件必须**晚于**本轮扫描开始（拒绝陈旧指针） |
+
+非法取值直接 `rc=2`；`BG_UNVERIFIED` 判定**保持不变**，
+仅改为按生命周期正确适用（原失败根因是前台 `rotate` 被误读陈旧指针）。
+
+#### 11.22.5 roster 记录 `PID|PGID|SCRIPT_DIR|RUN_ID|START_EPOCH`
+
+新增 `roster_util.sh`：
+
+- 杀前核验 `/proc/<pid>/cmdline`（须为 rotate 且属本轮 `SCRIPT_DIR`）
+  与 `/proc/<pid>/environ`（须含 `CREDTEST_MODE=isolation`）；
+- 向**进程组**发信号；`TERM` → 有界等待 → `KILL` → **强制确认消失**；
+- `sig_driver.py` 的子进程也登记入 roster，异常退出时清理自己的进程组；
+- 清理/归属核验**任一失败即终止套件**（不再 `|| true`）。
+
+#### 11.22.6 SIGINT 用 Python 独立进程组驱动器（用户方案）
+
+新增 `sig_driver.py`：`Popen(start_new_session=True)` →
+等 `MONGO_ROTATED` → 确认存活 → `os.killpg(pgid, SIGINT)` →
+有界等待 → 强制断言。
+
+**实测通过**：`收到信号 INT → 触发回滚`、`phase=ROLLED_BACK`、
+无 `FAULT_AT`、四方一致。**证实此前 `FAIL=1` 是测试方式无效，非产品缺陷**。
+
+#### 11.22.7 隔离套件首次全绿
+
+```
+RESULT 1-入口护栏: PASS              (PASS=23 FAIL=0)
+RESULT 2-argv泄露回归: PASS          (PASS=3  FAIL=0)
+RESULT 3-故障注入12点: PASS          (PASS=60 FAIL=0，12/12 全触发)
+RESULT 4-异常退出: PASS              (SIGTERM/SIGINT/SIGKILL)
+RESULT 5-扫描器前台生命周期: PASS
+RESULT 6-扫描器后台包装层: PASS
+RESULT 总闸: PASS
+RESULT ARTIFACT_DIR 无残留: PASS
+隔离汇总: PASS=7 FAIL=0
+```
+
+#### 11.22.8 用户最终验收条件逐项核验
+
+| 条件 | 结果 |
+|---|---|
+| 入口护栏全通过 | **23/23** ✓ |
+| 12/12 注入全通过 | **60/60**，12/12 触发 ✓ |
+| argv 扫描连续 10/10 零命中 | ✓（另含正反对照 3/3） |
+| SIGTERM/SIGINT/SIGKILL | **全通过** ✓ |
+| 前台与后台-wrapper 生命周期 | **各自通过** ✓ |
+| 本轮 ARTIFACT_DIR 无残留 | ✓ |
+| 历史证据未被删除 | ✓（生产证据保留） |
+| 生产容器创建时间未变化 | ✓ 仍为 `2026-09-21T05:04:07Z` |
+| 生产凭据指纹未变化 | ✓ `f08cdf9c2415` |
+| 运行器无 pkill/killall | ✓ **0 条** |
+
+#### 11.22.9 回移生产目录后的核验
+
+`FREEZE.sha256` 重新生成，**20 个文件**全部通过
+（新增 `credtest_dirs.sh`、`roster_util.sh`、`sig_driver.py`）。
+
+生产入口护栏（**全部默认拒绝**，仅合法路径放行）：
+
+| 调用 | 结果 |
+|---|---|
+| 未声明 + `--drill` | **rc=2** |
+| `CREDTEST_MODE=production` + `--drill` | **rc=2** |
+| `CREDTEST_MODE=production` + `FAULT_AT` | **rc=2** |
+| 显式空值 | **rc=2** |
+| `CREDTEST_MODE=production` + `--preflight` | rc=0（唯一合法路径） |
+
+生产目录入口用例 **20/20**；argv 回归 **3/3**。
+
+#### 11.22.10 结论
+
+- 用户指出的**运行目录架构**已按 7 步补完，并暴露/修复了
+  一个会导致晚期注入点全不可达的真实缺陷（跨文件系统原子 rename）；
+- **两个安全缺口**（全局 pkill、SIGINT 编排）均已修复并验证；
+- **隔离套件首次全绿**（PASS=7 FAIL=0），用户列出的 10 项验收条件全部满足；
+- 生产容器创建时间与凭据指纹**均未变化**；历史证据保留；
+- 本轮生产侧仅只读检查；**不推送**本地提交。
+
+> 仍**不提交"验收通过"**。等待用户复核本节证据。
+
+
+---
+
 ## 12. 立即可执行的命令（供复核）
 
 ```powershell
