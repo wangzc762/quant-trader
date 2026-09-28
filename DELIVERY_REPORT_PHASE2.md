@@ -3308,6 +3308,92 @@ compose 网络名，实际生产网络实测为 `quant-net` —— 隔离护栏�
 `git log origin/main` 与远端为准；提交前已确认 `git diff --check` 通过、
 diff 仅含两份文档、无密码/连接串/私钥。
 
+> **2026-09-28 追记**：该次推送成功（`5e3d7ff..e76a214`）。随后用户第二轮
+> 复核发现隔离凭据治理仍有遗漏与提交格式问题，处置见 **§11.24.11**
+> （追加修复提交，不改写既有历史）。
+
+#### 11.24.11 追加修复：隔离凭据治理漏网点（用户第二轮复核，2026-09-28）
+
+用户以「隔离根精确秘密库存」扫描证伪了两处表述：**"明文凭据已全部脱敏"**
+与 **"全库 `.env*` 为 0"**（§11.24.9 的该句当时只检查了
+`.credtest-run.*`，`snap/` 与 `.ct-*` 未覆盖——**按全库口径不成立，予以更正**）。
+当前隔离密码精确命中 5 处：受控根 `.env`（合法）+ 4 处越界。
+
+**四处越界与处置**：
+
+| # | 位置 | 处置 |
+|---|---|---|
+| 1 | `snap/cred-rotation-20260920-182204/.env.bak` | 前置校验（state=ROLLED_BACK/exit=1/--drill、fuser 空、final_gate rc=0）后**删除**；state 保留；审计追加第二轮小节 |
+| 2 | `.ct-d.if7m4n/cred-rotation-20260923-091307/.env.bak` | 同上；ROLLBACK.sh 哈希 == 已验证无凭据副本（`c6c5b7e4…`）后保留 |
+| 3 | `reset_credtest_env.sh`（5 处硬编码弱口令，且 mongo 登录 URI 经 `docker exec` 进 **argv**） | **重写**：每次运行 `secrets` 随机生成 **32 位**；Mongo 初始化经 `--env-file`（600 临时文件，trap 删除）；mongosh 认证一律 **stdin**（JS 内构造 `Mongo(uri)`）；结束只打印长度+指纹 |
+| 4 | `ISOLATION_VALIDATION.md` | 明文替换为 **长度+指纹**（旧值已轮换失效）+ "现值以运行时 `.env` 为准" 说明 |
+
+**连带修复**：
+
+- `test_argv_leak.sh` 移除对 `reset_credtest_env.sh` 的静态门豁免
+  （豁免正是硬编码的藏身处；新实现无 `-e …PASSWORD=`，纳入统一扫描）；
+- `rebuild_credtest_apps.sh:60` 引用已移除 `$PW` 的 P3（打出空串哈希
+  `e3b0c44298fc`）一并修正——重建就绪信息不再附带 fp；
+- **保留策略 v2**：候选覆盖扩展为 `.credtest-run.*` + `.ct-*` +
+  `snap/cred-rotation-*` 三类（每类独立 realpath 前缀复核）；
+- **秘密库存硬门（failgate [F]，新增 `secret_inventory.py`）**：对当前
+  密码做全树字节匹配，**预期只命中受控根 `.env`**，任何其他路径命中即
+  计 FAIL（套件判红）；脚本内部读密码、只输出路径，密码不经 argv。
+
+**密码链路轮换验证（本轮实测）**：
+
+```text
+reset：随机 32 位生成 → Mongo 认证 4s 通过 → .env 600 → 种子 → 客户端重建 12s，rc=0
+four-way final_gate：.env=backend=scheduler=317ebd0e718e + Mongo 真实接受 → rc=0
+secret_inventory（新口令）：命中 1 处（仅受控 .env），越界 0 → rc=0
+旧 9 位口令全库终检：隔离根 0 命中、生产冻结目录 0 命中
+ISOLATION_FREEZE：31 个测试资产（+secret_inventory/两份脱敏脚本），600，rc=0
+PROD FREEZE：20 项 rc=0（test_argv_leak 变更，SUPERSEDED-20260928-172924）
+双份 test_argv_leak 哈希一致
+```
+
+**P2 提交格式**：`git show --check e76a214` 指出交接文档 3–5 行尾随空格、
+文件末尾多余空行——**不改写已发布提交**，在本追加提交中修复（3 行去尾随
+空白 + 去 EOF 多余空行；`git diff --check` 通过）。
+
+**完整隔离套件复跑（新密码链路 + 31 项冻结 + 全部第二轮改动）**：
+
+第一次复跑（`172936.log`，PASS=8 FAIL=0）**暴露了保留策略 v2 自身的一个真
+缺陷**并当场修复：数组赋值 `"$ISO_ROOT"/.credtest-run.*` 中星号未加引号，
+glob 在赋值处被展开拍平，三元素与前缀错位 → 2 个"越界路径（跳过）"（**安全
+方向失败：跳过而非误删**；保留策略非致命，套件继续）。修复为整体引号模式、
+循环处展开，单独复验 `清理 0 / 近期待留 51 / 含凭据待决 5 / 失败 0`。
+
+随后以**全部最终资产**重跑干净套件（日志
+`/home/wzc/backups/credtest/.suite-review-20260928-175126.log`）：
+
+```text
+第 0 步 ISOLATION_FREEZE（31 项/600）校验: 通过，清单自身 600 wzc:wzc ✓
+保留策略（修复版，套件内实测）: 清理 0 / 近期待留 53 / 含凭据待决 4 / 失败 0
+RESULT 1-入口护栏: PASS              (PASS=25 FAIL=0，含网络负向 ×2)
+RESULT 2-argv泄露回归: PASS          (PASS=3  FAIL=0，豁免已移除后仍 0 命中)
+RESULT 3-故障注入12点: PASS          (PASS=60 FAIL=0，12/12 真实触发)
+RESULT 4-异常退出: PASS              (PASS=33 FAIL=0，SIGINT 收到信号 ✓)
+RESULT 5-扫描器前台生命周期: PASS    (0 命中)
+RESULT 6-扫描器后台包装层: PASS      (0 命中，FINISHED_AT+EXIT_CODE 已观察)
+RESULT 7-负向failgate: PASS          (PASS=28 FAIL=0，新增 [F] 秘密库存门)
+RESULT 总闸: PASS
+RESULT 本轮凭据证据无残留（cred-rotation-*/rotation-*）: PASS
+############ 隔离汇总: PASS=8 FAIL=0 ############   （全篇 0 ✗）
+```
+
+关键新证据：`SIGINT 收到信号 ✓`（新密码链路）、`[F] 仅受控根 .env 持有
+当前密码（命中 1 处、越界 0）✓`、`清单自身权限校验 600 wzc:wzc ✓`。
+
+**生产前后不变性（决定性核验）**：容器 Created 不变、生产 `.env` sha256
+不变、readiness `ok`、告警 0、演练证据完好、双锁释放、无残留进程、
+服务器 Git 干净（`5e3d7ff`）。**卷清单唯一差异**：新增匿名卷
+`691a1ad0…`（创建于 reset 时刻 17:26:58）——查实为 `mongo:7` 镜像声明的
+第二个 `VOLUME` 在仅显式挂载 `/data/db` 时由 Docker 自动创建，
+**仅挂载于隔离容器 `qt-credtest-mongo`，全部生产卷逐项未变**。
+属隔离栈预期行为、非生产影响；后续如再改 reset，建议给该路径显式挂
+命名卷以稳定卷清单（本轮为避免改动冻结基线、不追加变更）。
+
 ---
 
 ## 12. 立即可执行的命令（供复核）

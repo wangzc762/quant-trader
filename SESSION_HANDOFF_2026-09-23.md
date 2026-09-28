@@ -1,8 +1,8 @@
 # Quant Trader / 192.168.2.37 新会话交接文档
 
-> 更新时间：2026-09-23 20:11（Asia/Shanghai）  
-> 用途：供新的 Codex/DeepSeek 会话接手复核、验收和后续开发。  
-> 信息来源：本地 Git 仓库、`DELIVERY_REPORT_PHASE2.md`、服务器只读检查和服务器冻结清单。  
+> 更新时间：2026-09-23 20:11（Asia/Shanghai）
+> 用途：供新的 Codex/DeepSeek 会话接手复核、验收和后续开发。
+> 信息来源：本地 Git 仓库、`DELIVERY_REPORT_PHASE2.md`、服务器只读检查和服务器冻结清单。
 > 安全说明：本文不包含任何密码、API Key、连接串或 SSH 凭据。不要把服务器 `.env`、备份 `.env` 或密码指纹对应的明文写入 Git、聊天或日志。
 
 ## 1. 新会话首先要知道的结论
@@ -534,4 +534,3 @@ qt-credtest-data。最后只读验收 2026-09-22 完整交易日的 DoD-14。
 - `docker-compose.yml`、`docker-compose.override.yml`：生产容器定义；
 - 服务器 `/home/wzc/backups/phase2-deploy-20260917-085225/FREEZE.sha256`：当前冻结清单；
 - 服务器 `/home/wzc/backups/mongo-recovery-procedure.md`：紧急恢复程序。
-
