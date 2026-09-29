@@ -3404,6 +3404,58 @@ RESULT 本轮凭据证据无残留（cred-rotation-*/rotation-*）: PASS
 
 ---
 
+### 11.25 事故：前端反代断链 `/api` 全 502 达 7.8 天 + WS 无自动重连（2026-09-29）
+
+#### 11.25.1 现象与诊断（用户实测 + 服务器只读取证）
+
+用户从工作站实测：`8090/` 200（静态页正常）、`8890/health` 200（后端正常）、
+`8090/api/*` 全 **502**、`ws://8090/ws` 握手 **502** → 故障链路锁定
+`nginx → quant-backend:8888`。
+
+服务器只读取证：
+
+- 两容器**都在** `quant-net`（frontend `.5`、backend `.3`）✓ 排除"不同网络"假设；
+- `getent hosts quant-backend` 解析到**当前** IP `172.25.0.3` ✓；
+- `docker exec quant-frontend wget http://quant-backend:8888/health/live` **200** ✓；
+- **nginx 日志实锤**：上游为 `http://172.25.0.4:8888` —— 09-17 nginx 启动时
+  解析并**缓存**的旧 IP；09-21 后端重建换到 `.3`，`.4` 现归 **scheduler**
+  （其 8888 无监听）→ `Connection refused`；
+- `docker logs` 显示该 502 自 09-21 持续至当日，用户浏览器每 30s 的
+  `feed/status`、`market/regime` 全部 502。
+
+**根因**：静态 `proxy_pass http://quant-backend:8888` 的主机名只在 nginx
+启动时解析一次；后端重建换 IP 后缓存失效。**次生缺陷**：
+`App.vue:336` 的 `ws.onclose = () => {...}` **覆盖**了 `api/index.js:108`
+的重连闭包——即使后端恢复，WS 也永不重连，页面 `OFF` 直到手动刷新。
+
+#### 11.25.2 恢复（按用户决策树第一分支）
+
+`docker restart quant-frontend`（刷新 DNS 缓存；restart 不改容器 Created，
+证据链连续）→ 实测 `/api/feed/status` **200**、`/api/progress` **200**、
+`/ws` 握手 **101 Switching Protocols**。断链时长 **09-21 13:04 → 09-29 09:11
+（约 7.8 天）**；期间调度任务不受影响（直连数据库，不经 nginx），
+DoD-14 证据不受影响。
+
+#### 11.25.3 代码与配置修复（commit `c4d7f63`，已部署验证）
+
+| 项 | 内容 |
+|---|---|
+| `createWS` 重写 | 重连由函数**单点持有**（指数退避 3s→6→12→24→30s 封顶，成功归零），调用方经 `onStatus` 回调观察状态、`close()` 显式停止；`App.vue` 不再覆盖 `onclose`，卸载时统一关闭防幽灵重连 |
+| `nginx.conf` 动态解析 | `resolver 127.0.0.11 valid=10s` + 变量 upstream——每个请求按 TTL 重新解析，容器重建换 IP 后**自动跟随**，根治本类故障 |
+| compose 健康检查 | `quant-frontend` 新增 healthcheck（`wget http://127.0.0.1/api/feed/status`，**打穿 nginx→backend 全链路**）——本次 7.8 天 502 无任何告警的缺口由此闭合，此类故障将直接反映为容器 `unhealthy` |
+
+部署：服务器 `git pull`（`5e3d7ff→c4d7f63`，工作树干净）→
+`docker compose build && up -d quant-frontend`。验证：容器
+`Up (healthy)`（healthcheck 3×0）、`feed_status=200`、`progress=200`、
+`/ws 101`、静态页 200、新镜像内 `resolver` 配置就位；
+**backend/scheduler/mongo Created 未变**，仅前端容器按计划重建
+（Created 更新为 2026-09-29T01:25:05Z）。
+
+> 浏览器侧复核（用户执行）：刷新页面后 `OFF` 应变 `LIVE`；此后后端再
+> 恢复时无需刷新页面（自动重连 + 状态回调已修复）。
+
+---
+
 ## 12. 立即可执行的命令（供复核）
 
 ```powershell
