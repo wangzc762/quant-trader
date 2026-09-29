@@ -314,6 +314,8 @@ async function loadProgressFor(mode) {
 
 let timer = null
 let feedTimer = null
+// WS 句柄提升到 setup 作用域：卸载时统一关闭，防止幽灵重连
+let sock = null
 onMounted(async () => {
   store.fetch()
   loadFeedStatus()
@@ -323,7 +325,9 @@ onMounted(async () => {
   // 切换模式立即补查该模式的任务进度，而不是一直显示空闲直到下一条 WS 消息
   watch(() => modeStore.mode, m => loadProgressFor(m))
 
-  const ws = createWS(msg => {
+  // 【2026-09-29 P1 修复】重连由 createWS 内部持有（指数退避），
+  // 这里只通过 onStatus 观察状态——不得再覆盖 onclose（正是 OFF 不恢复的根因）
+  sock = createWS(msg => {
     if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') {
       store.fetch()
       if (msg.type === 'price_update') store.triggerPriceUpdate()
@@ -332,15 +336,14 @@ onMounted(async () => {
       progressStore.update(msg.data)
       if (msg.data?.status === 'done') notifyDone(msg.data)
     }
-  })
-  ws.onopen  = () => { wsConnected.value = true }
-  ws.onclose = () => { wsConnected.value = false }
+  }, ok => { wsConnected.value = ok })
   const tick = () => { currentTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }) }
   tick(); timer = setInterval(tick, 1000)
 })
 onUnmounted(() => {
   clearInterval(timer)
   clearInterval(feedTimer)
+  sock && sock.close()
 })
 </script>
 

@@ -101,10 +101,28 @@ export const api = {
               { headers: opts.headers || {} }),
 }
 
-export function createWS(onMessage) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${proto}://${location.host}/ws`)
-  ws.onmessage = e => { try { onMessage(JSON.parse(e.data)) } catch {} }
-  ws.onclose   = () => setTimeout(() => createWS(onMessage), 3000)
-  return ws
+// WS 生命周期由本函数**单点持有**：重连逻辑不能被调用方覆盖。
+// 【2026-09-29 P1 修复】App.vue 原先直接 `ws.onclose = () => {...}` 把这里
+// 的重连闭包整体覆盖，断线后永不重连（页面 OFF 直到手动刷新）。
+// 现改为：重连在本闭包内实现（指数退避 3s→30s 封顶），调用方通过
+// onStatus 回调观察连接状态、通过 close() 显式停止（组件卸载防幽灵重连）。
+export function createWS(onMessage, onStatus) {
+  let ws = null
+  let disposed = false
+  let retry = 0
+  const connect = () => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+    ws = new WebSocket(`${proto}://${location.host}/ws`)
+    ws.onopen    = () => { retry = 0; onStatus && onStatus(true) }
+    ws.onmessage = e => { try { onMessage(JSON.parse(e.data)) } catch {} }
+    ws.onclose   = () => {
+      onStatus && onStatus(false)
+      if (disposed) return
+      retry += 1
+      // 3s、6s、12s、24s、之后封顶 30s；连接恢复后 retry 归零立即回到 3s
+      setTimeout(connect, Math.min(3000 * 2 ** Math.min(retry - 1, 4), 30000))
+    }
+  }
+  connect()
+  return { close: () => { disposed = true; ws && ws.close() } }
 }
