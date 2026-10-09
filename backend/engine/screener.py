@@ -2215,7 +2215,7 @@ def _fetch_stock_spot_em():
 def _fetch_via_akshare_etf():
     """拉取 ETF 专用实时行情，作为东方财富全市场失败后的 ETF 备用源。"""
     import pandas as pd
-    from backend.engine.akshare_client import fund_etf_spot_em, fund_etf_category_sina
+    from backend.engine.akshare_client import fund_etf_spot_em
 
     try:
         df = fund_etf_spot_em()
@@ -2227,20 +2227,15 @@ def _fetch_via_akshare_etf():
     except Exception as e:
         logger.warning("AkShare ETF 行情失败: %s，尝试新浪 ETF 行情", e)
 
-    try:
-        df = fund_etf_category_sina(symbol="ETF基金")
-        if df is None or df.empty:
-            return None
-        df = df.copy()
-        df["代码"] = df["代码"].astype(str).str.replace(r"^(sh|sz)", "", regex=True)
-        if "成交额" not in df.columns and {"最新价", "成交量"}.issubset(df.columns):
-            df["成交额"] = pd.to_numeric(df["最新价"], errors="coerce") * pd.to_numeric(df["成交量"], errors="coerce")
-        df = _normalize_etf_spot(df)
-        logger.info("新浪 ETF 行情拉取成功，共 %s 条", len(df))
-        return df
-    except Exception as e:
-        logger.warning("新浪 ETF 行情失败: %s", e)
-        return None
+    from backend.engine.etf_spot import sina_spot, tencent_spot
+    for source, fetch in (("新浪 JSON", sina_spot), ("腾讯/同花顺代码表", tencent_spot)):
+        try:
+            df = _normalize_etf_spot(fetch())
+            logger.info("ETF 实时行情备源 %s 成功，共 %s 条", source, len(df))
+            return df
+        except Exception as e:
+            logger.warning("ETF 实时行情备源 %s 失败: %s", source, e)
+    return None
 
 
 def _normalize_etf_spot(df):
