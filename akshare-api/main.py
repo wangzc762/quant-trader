@@ -232,10 +232,16 @@ def _norm_kline(df, src: str):
                                 "high": "最高", "low": "最低",
                                 "volume": "成交量", "amount": "成交额"})
     elif src == "tx":
-        # 腾讯没有成交额，它的 amount 列实际是成交量(手)，别当成金额用
+        # 新版 AKShare 同时提供 volume/amount；旧版 amount 是成交量。
+        # 必须依据列结构区分，不能把新版成交额误当成成交量。
+        modern = "volume" in df.columns
         df = df.rename(columns={"date": "日期", "open": "开盘", "close": "收盘",
-                                "high": "最高", "low": "最低", "amount": "成交量"})
-        df["成交额"] = None
+                                "high": "最高", "low": "最低",
+                                "volume" if modern else "amount": "成交量"})
+        if modern:
+            df = df.rename(columns={"amount": "成交额"})
+        else:
+            df["成交额"] = None
     for c in _EM_COLS:
         if c not in df.columns:
             df[c] = None
@@ -475,7 +481,7 @@ def fund_etf_hist_em(
     if cached is not None:
         return _with_source(cached["records"], cached["src"], "ETF K线")
 
-    # 东财 → 新浪。新浪这个接口不支持传区间也不支持复权参数，返回全量不复权
+    # 东财 → 新浪 → 腾讯（日线）。新浪不支持传区间或复权参数，返回全量不复权
     # 历史（实测 1757 根，比 BaoStock 兜底的 137 根深得多），拉回来自己裁。
     chain = [
         ("em", "fund_etf_hist_em", lambda: ak.fund_etf_hist_em(
@@ -484,6 +490,13 @@ def fund_etf_hist_em(
         ("sina_etf", "fund_etf_hist_sina", lambda: ak.fund_etf_hist_sina(
             symbol=_sina_symbol(symbol))),
     ]
+    if period == "daily":
+        chain.append(("tx", "stock_zh_a_hist_tx", lambda: ak.stock_zh_a_hist_tx(
+            symbol=_sina_symbol(symbol), start_date=start_date,
+            end_date=end_date, adjust=adjust)))
+    # 在选择备源前先裁日期；返回全历史却没有请求区间的数据不能视为成功。
+    chain = [(src, name, lambda fn=fn, src=src: _slice_dates(
+        _norm_kline(fn(), src), start_date, end_date)) for src, name, fn in chain]
     try:
         df, src = _fetch_chain(chain, what=f"ETF K线 {symbol}")
     except UpstreamBlocked as e:
@@ -491,7 +504,7 @@ def fund_etf_hist_em(
     except Exception as e:
         logger.warning("fund_etf_hist_em %s 失败: %s", symbol, e)
         return _failed_response("fund_etf_hist_em", e)
-    records = _df_to_records(_slice_dates(_norm_kline(df, src), start_date, end_date))
+    records = _df_to_records(df)
     _set_cache(key, {"records": records, "src": src})
     logger.info("fund_etf_hist_em %s 拉取成功（%d 条，源=%s）", symbol, len(records), src)
     return _with_source(records, src, "ETF K线")

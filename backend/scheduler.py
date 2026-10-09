@@ -123,7 +123,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     from backend.engine.paper import PaperEngine
     from backend.engine.risk import RiskEngine
     from backend.engine.screener import run_screening, get_latest_screening
-    from backend.engine.progress import start_task, update_step, update_total, finish_task
+    from backend.engine.progress import start_task, update_step, update_total, finish_task, fail_task
     from backend.ws import broadcast
     from backend.config import get_watch_codes
     from backend.models import Action
@@ -229,6 +229,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     risk  = RiskEngine()
     paper = PaperEngine()
     collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
+    analysis_errors: list[str] = []
     # 本次分析批次标识：同一次 run_pre_market 的所有信号共享，前端据此分组
     batch_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -273,6 +274,19 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             else:
                 analyzer = analyze_stock
             signal = analyzer(code, instrument_type=itype)
+            if signal.reasoning.startswith("分析异常:"):
+                signal.passed_risk = False
+                signal.reject_reason = "分析失败，禁止作为交易建议"
+                sig_dict = signal.model_dump()
+                sig_dict.update(mode=mode, batch=batch_id,
+                                decision_stage="error", decision_status="分析失败",
+                                decision_reason=signal.reject_reason)
+                storage.save_signal(sig_dict)
+                collected_signals.append(sig_dict)
+                analysis_errors.append(code)
+                update_step(code, "error", "模型分析失败，请查看日志", mode=mode)
+                broadcast({"type": "signal", "data": sig_dict})
+                return
             # 实盘/模拟分路风控
             if mode == "real":
                 passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)
@@ -322,6 +336,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             broadcast({"type": "signal", "data": sig_dict})
             update_step(code, "done", result, result, mode=mode)
         except Exception as e:
+            analysis_errors.append(code)
+            collected_signals.append({"stock_code": code, "action": "持有",
+                                      "reasoning": "分析异常: 标的处理失败",
+                                      "passed_risk": False})
             logger.error(f"处理 {code} 异常: {e}", exc_info=True)
             update_step(code, "error", str(e)[:60], mode=mode)
 
@@ -335,7 +353,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         with ThreadPoolExecutor(max_workers=parallel, thread_name_prefix="analyze") as pool:
             list(pool.map(_analyze_one, all_stocks))
 
-    finish_task(f"[{mode}] {'快速巡检' if fast else '分析'}完成，共 {len(all_stocks)} 只标的",
+    complete_task = fail_task if analysis_errors else finish_task
+    complete_task(f"[{mode}] 分析{'不完整' if analysis_errors else '完成'}，共 {len(all_stocks)} 只标的，失败 {len(analysis_errors)} 只",
                      task_id=task_id, mode=mode)
     broadcast({"type": "refresh", "data": {}})
 
@@ -352,6 +371,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             daemon=True,
         ).start()
     logger.info(f"[{mode}] 盘前分析完成")
+    if analysis_errors:
+        raise RuntimeError(f"分析不完整：{len(analysis_errors)}/{len(all_stocks)} 只标的失败")
 
 
 def run_post_market():

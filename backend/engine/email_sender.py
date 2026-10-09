@@ -125,7 +125,10 @@ def send_analysis_email(signals: list, mode: str = "sim"):
     all_sigs   = signals  # 全部用于统计
 
     try:
-        html = _llm_html(actionable, all_sigs, mode, mode_label, today)
+        if any((s.get("reasoning") or "").startswith("分析异常:") for s in all_sigs):
+            html = _template_html(actionable, all_sigs, mode, mode_label, today)
+        else:
+            html = _llm_html(actionable, all_sigs, mode, mode_label, today)
     except Exception as e:
         logger.warning(f"LLM 生成邮件失败，使用模板: {e}")
         html = _template_html(actionable, all_sigs, mode, mode_label, today)
@@ -293,6 +296,23 @@ def _template_html(actionable: list, all_sigs: list,
                    mode: str, mode_label: str, today: str) -> str:
     total  = len(all_sigs)
     pass_n = sum(1 for s in all_sigs if s.get("passed_risk"))
+
+    failed = [s for s in all_sigs if (s.get("reasoning") or "").startswith("分析异常:")]
+    if failed:
+        from html import escape
+        details = "".join(f"<li>{escape(str(s.get('stock_code', '')))}：分析失败</li>"
+                          for s in failed)
+        body = (f"<h2>分析异常：报告不完整</h2><p>共 {total} 只标的，"
+                f"{len(failed)} 只分析失败，{len(actionable)} 个买卖信号。"
+                "不能将分析失败理解为市场没有机会。请检查分析日志和模型配置。</p>"
+                f"<ul>{details}</ul>")
+        # 保留成功标的的建议，并明确说明整体报告不完整。
+        if actionable:
+            body += "<h3>其余标的的买卖信号</h3><ul>" + "".join(
+                f"<li>{escape(str(s.get('stock_code', '')))}：{escape(str(s.get('action', '')))}"
+                f"（{'风控通过' if s.get('passed_risk') else '风控拦截'}）</li>"
+                for s in actionable) + "</ul>"
+        return _wrap(body, mode_label, today)
 
     if not actionable:
         body = """

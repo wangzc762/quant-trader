@@ -149,6 +149,17 @@ def get_llm_config() -> dict:
     if base_url and base_url.rstrip("/").endswith("/chat/completions"):
         base_url = base_url.rstrip("/")[:-len("/chat/completions")]
     api_key = os.getenv(env_key, "")
+    # API 与 scheduler 是不同进程；页面保存只更新 API 的环境变量。
+    # 每次构造客户端读取持久化密钥，让独立调度器也立即使用最新配置。
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is not None:
+            keys = db["api_keys"].find_one({}, {provider: 1, "_id": 0}) or {}
+            if provider in keys:
+                api_key = keys[provider] or ""
+    except Exception:
+        logger.warning("读取最新模型密钥失败，使用进程配置")
 
     # opencode 需要 x-opencode-session 头（go 套餐强制），统一在此注入
     extra_headers = None

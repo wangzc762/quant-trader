@@ -46,6 +46,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     try:
         from tradingagents.graph.trading_graph import TradingAgentsGraph
         from tradingagents.graph.signal_processing import SignalProcessor
+        from backend.engine import ta_data_bridge
+        ta_data_bridge.install()
+        if ta_data_bridge.is_etf(stock_code):
+            ta_data_bridge.market_data(stock_code, analysis_date, analysis_date)
 
         provider = llm_cfg["provider"]
         # kimi/minimax 等通过 custom_openai 接入
@@ -69,7 +73,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         logger.info(f"开始分析 {stock_code} @ {analysis_date}，类型={instrument_type}，"
                     f"分析师={selected_analysts}，LLM={provider}/{llm_cfg['deep_model']}")
         ta = TradingAgentsGraph(selected_analysts=selected_analysts, debug=False, config=config)
-        result, _ = ta.propagate(stock_code, analysis_date)
+        # TA 无回调分支请求 values 流，却按节点 updates 合并，会在 messages
+        # 列表处抛 dictionary update sequence 异常；回调分支使用正确的 updates 流。
+        result, _ = ta.propagate(stock_code, analysis_date,
+                                 progress_callback=lambda *args, **kwargs: None)
 
         trader_report = result.get("trader_investment_plan", "")
         if not trader_report:
@@ -95,6 +102,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
 
         processor = SignalProcessor(quick_llm)
         decision = processor.process_signal(trader_report, stock_code)
+        if not isinstance(decision, dict) or decision.get("action") not in ("买入", "卖出", "持有"):
+            raise ValueError("模型未返回有效交易决策")
 
         action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
         raw_action = decision.get("action", "持有")
@@ -367,9 +376,12 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                          default_headers=llm_cfg.get("extra_headers"))
         content = (llm.invoke(prompt).content or "").strip()
         decision = _parse_json_obj(content)
+        if decision.get("action") not in ("买入", "卖出", "持有"):
+            raise ValueError("模型未返回有效交易决策")
     except Exception as e:
         logger.error(f"[快速分析] {code} LLM 失败: {e}")
-        decision = {}
+        return Signal(stock_code=code, action=Action.HOLD, confidence=0.0,
+                      risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {e}")
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
     raw_action = str(decision.get("action", "持有"))
@@ -526,6 +538,8 @@ def _set_env(llm_cfg: dict):
         "anthropic":   ("ANTHROPIC_API_KEY", None),
     }
     key_env, url_env = env_map.get(provider, ("OPENAI_API_KEY", None))
+    if provider in _OPENAI_COMPAT:
+        key_env, url_env = "CUSTOM_OPENAI_API_KEY", "CUSTOM_OPENAI_BASE_URL"
     os.environ[key_env] = key
     if url_env and url:
         os.environ[url_env] = url
