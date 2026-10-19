@@ -118,7 +118,13 @@ def check_akshare():
             body = r.json() or {}
         except Exception:
             body = {}
-        breakers = [str(b) for b in (body.get("open_breakers") or [])]
+        if not isinstance(body, dict):
+            body = {}
+        raw_breakers = body.get("open_breakers")
+        if isinstance(raw_breakers, (list, tuple, set)):
+            breakers = [str(b) for b in raw_breakers if b]
+        else:
+            breakers = []
         if breakers or str(body.get("status") or "") == "degraded":
             names = "、".join(breakers) or "未知接口"
             return True, (f"AkShare 代理可达，但上游接口熔断中: {names}"

@@ -151,6 +151,26 @@ class AkshareBreakerDetailTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(detail, "AkShare 可用")
 
+    def test_non_dict_json_body_does_not_fail_the_check(self):
+        """JSON 是合法数组/字符串时也不能把可达的代理判成不可用。
+
+        生产回归（2026-10-19）：初版实现直接迭代 body.get("open_breakers")，
+        代理换一种响应形状就会抛 TypeError，被外层 except 吞成
+        「AkShare 检查失败」—— 明明可达却报依赖故障。
+        """
+        for body in (["oops"], "ok", 3):
+            with self.subTest(body=body):
+                ok, detail = self._call(self._resp(body=body))
+                self.assertTrue(ok, f"body={body!r} 时不应判为不可用")
+                self.assertIn("AkShare", detail)
+
+    def test_breakers_field_of_wrong_type_is_ignored(self):
+        """`open_breakers` 不是列表（协议漂移/半截响应）时不能炸。"""
+        ok, detail = self._call(self._resp(
+            body={"status": "ok", "open_breakers": "fund_etf_spot_em"}))
+        self.assertTrue(ok)
+        self.assertEqual(detail, "AkShare 可用")
+
     def test_http_error_is_still_a_failure(self):
         ok, _ = self._call(self._resp(status_code=503))
         self.assertFalse(ok)
