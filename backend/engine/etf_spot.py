@@ -12,15 +12,18 @@ logger = logging.getLogger(__name__)
 SINA_URL = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/'
             'json_v2.php/Market_Center.getHQNodeData')
 SINA_PAGE_SIZE = 100
-# 空页重试次数：上游偶发空响应不能让分页提前结束（实测 09:00 后被限流成
-# 第一页只回 5 条、第二页就空，整轮只拿到 5 条还报「成功」）。
+# 可疑空页的重试次数：上一页满页却突然空页时，先重试再判定为截断。
 SINA_EMPTY_RETRY = 3
 
 
-def _sina_page(page: int, num: int = SINA_PAGE_SIZE) -> list:
-    """取新浪某一页；空页短暂重试，仍为空才认为列表结束。"""
+def _sina_page(page: int, num: int = SINA_PAGE_SIZE, retry_empty: bool = False) -> list:
+    """取新浪某一页；retry_empty 时对空页短暂重试，用于区分限流与列表真正结束。
+
+    只有「上一页正好满页」或「第一页」才值得重试：上一页不满页时空页就是正常结束，
+    多打两次请求既无意义也会拖慢盘前流程。
+    """
     last = []
-    for attempt in range(SINA_EMPTY_RETRY):
+    for attempt in range(SINA_EMPTY_RETRY if retry_empty else 1):
         response = requests.get(SINA_URL, params={
             'page': page, 'num': num, 'node': 'etf_hq_fund',
             'sort': 'symbol', 'asc': 1}, timeout=12)
@@ -41,12 +44,15 @@ def sina_spot():
     seen = set()
     truncated = False
     for page in range(1, 41):
-        batch = _sina_page(page)
+        # 上一页正好满页（或第一页）时，空页可疑：可能是被限流提前掐断。
+        # 上一页不满页时空页就是列表正常结束，不重试、也不算截断
+        # （截断成「不满页但非零」的情形由调用方按全市场高水位判定）。
+        suspicious = page == 1 or len(rows) % SINA_PAGE_SIZE == 0
+        batch = _sina_page(page, retry_empty=suspicious)
         if not batch:
-            # 上一页是满页却突然空了 = 分页被提前掐断，不是「列表已结束」。
+            # 满页之后突然空了 = 分页被提前掐断，不是「列表已结束」。
             # 第一页就空同理（全市场不可能只有 0 条）。
-            if page == 1 or len(rows) % SINA_PAGE_SIZE == 0:
-                truncated = True
+            truncated = suspicious
             break
         codes = {r.get('code') for r in batch}
         if seen & codes:
