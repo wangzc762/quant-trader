@@ -276,6 +276,55 @@ def settled_amount(code: str, date: str) -> float:
     return v if v == v and v > 0 else 0.0
 
 
+def latest_settled_amounts(as_of: str | None = None) -> dict[str, float]:
+    """最近一个已定稿交易日的全市场成交额 {6位代码: 元}，一次查询取全。
+
+    存在理由（2026-10-19 实盘选股连续 5 个交易日 0 候选的根因）：
+    新浪 ETF 行情在 09:00 交易日翻转后会把当日「成交额」全部重置为 0，
+    而盘前选股的流动性门槛是 `成交额 >= 5000 万`，于是整个市场被 100% 砍掉，
+    并被误判成「合法零候选」。盘前本来就还没有当日成交额，用上一交易日的
+    定稿成交额做流动性口径才是对的（不是编造数据，是换一个正确的时间口径）。
+
+    判据与 settled_amount() 一致：当天盘中写入的成交额只是「到那一刻为止」
+    的累计值，不算定稿（实测 000858 那道差 24%）。
+    """
+    c = _coll()
+    if c is None:
+        return {}
+    day = as_of or datetime.now().strftime("%Y-%m-%d")
+    try:
+        row = c.find_one({"date": {"$lt": day}, "amount": {"$gt": 0}},
+                         {"date": 1}, sort=[("date", -1)])
+    except Exception as e:
+        logger.debug("读取最近定稿交易日失败: %s", e)
+        return {}
+    if not row:
+        return {}
+    last = str(row.get("date") or "")[:10]
+    if not last:
+        return {}
+    out: dict[str, float] = {}
+    try:
+        for doc in c.find({"date": last, "amount": {"$gt": 0}},
+                          {"code": 1, "amount": 1, "updated_at": 1}):
+            code = doc.get("code")
+            if not code:
+                continue
+            at = str(doc.get("updated_at") or "")
+            if at[:10] == last and at[11:] < CLOSE_TIME:
+                continue                      # 盘中写的，未定稿
+            try:
+                amt = float(doc.get("amount"))
+            except (TypeError, ValueError):
+                continue
+            if amt == amt and amt > 0:
+                out[str(code).zfill(6)] = amt
+    except Exception as e:
+        logger.warning("批量读取定稿成交额失败: %s", e)
+        return {}
+    return out
+
+
 def is_fresh(last_date: str | None, as_of_date: str | None = None) -> bool:
     """库里数据是否够新。
 

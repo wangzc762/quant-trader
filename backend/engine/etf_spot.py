@@ -2,6 +2,7 @@
 import logging
 import math
 import re
+import time
 from datetime import datetime
 
 import pandas as pd
@@ -10,20 +11,42 @@ import requests
 logger = logging.getLogger(__name__)
 SINA_URL = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/'
             'json_v2.php/Market_Center.getHQNodeData')
+SINA_PAGE_SIZE = 100
+# 空页重试次数：上游偶发空响应不能让分页提前结束（实测 09:00 后被限流成
+# 第一页只回 5 条、第二页就空，整轮只拿到 5 条还报「成功」）。
+SINA_EMPTY_RETRY = 3
 
 
-def sina_spot():
-    rows = []
-    seen = set()
-    for page in range(1, 41):
+def _sina_page(page: int, num: int = SINA_PAGE_SIZE) -> list:
+    """取新浪某一页；空页短暂重试，仍为空才认为列表结束。"""
+    last = []
+    for attempt in range(SINA_EMPTY_RETRY):
         response = requests.get(SINA_URL, params={
-            'page': page, 'num': 100, 'node': 'etf_hq_fund',
+            'page': page, 'num': num, 'node': 'etf_hq_fund',
             'sort': 'symbol', 'asc': 1}, timeout=12)
         response.raise_for_status()
         batch = response.json()
         if not isinstance(batch, list):
             raise ValueError('新浪 ETF 返回非列表')
+        if batch:
+            return batch
+        last = batch
+        if attempt < SINA_EMPTY_RETRY - 1:
+            time.sleep(0.5)
+    return last
+
+
+def sina_spot():
+    rows = []
+    seen = set()
+    truncated = False
+    for page in range(1, 41):
+        batch = _sina_page(page)
         if not batch:
+            # 上一页是满页却突然空了 = 分页被提前掐断，不是「列表已结束」。
+            # 第一页就空同理（全市场不可能只有 0 条）。
+            if page == 1 or len(rows) % SINA_PAGE_SIZE == 0:
+                truncated = True
             break
         codes = {r.get('code') for r in batch}
         if seen & codes:
@@ -32,6 +55,9 @@ def sina_spot():
         rows.extend(batch)
     else:
         raise ValueError('新浪 ETF 分页超过上限')
+    if truncated:
+        raise ValueError(
+            f'新浪 ETF 分页被提前掐断（只取到 {len(rows)} 条），拒绝不完整市场数据')
     df = pd.DataFrame(rows).rename(columns={
         'code': '代码', 'name': '名称', 'trade': '最新价',
         'changepercent': '涨跌幅', 'amount': '成交额', 'settlement': '昨收'})

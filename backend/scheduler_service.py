@@ -37,7 +37,17 @@ DEFAULT_SCHEDULE = {
     "calendar_refresh":      {"hour": 7,  "minute": 30, "days": "*"},
     "dependency_preflight":  {"hour": 8,  "minute": 20, "days": "*"},
     "pre_market_sim":        {"hour": 8,  "minute": 40, "days": "mon-fri"},
-    "pre_market_real":       {"hour": 9,  "minute": 0,  "days": "mon-fri"},
+    # 实盘盘前放在 08:50，不是 09:00。
+    #
+    # 存在理由（2026-10-12~10-16 实盘选股连续 5 个交易日 0 候选的根因）：
+    # 新浪 ETF 行情在 09:00:00~09:00:05 之间做交易日翻转，翻转后当日
+    # 「成交额」整列归零、分页还会被限流（实测全量 1706 条 → 翻转瞬间 946 条
+    # → 09:00:18 只有 401 条且成交额全 0 → 09:00:40 只剩 5 条）。
+    # 流动性门槛是「成交额 >= 5000 万」，于是整个市场被砍光，还被记成
+    # 「合法零候选」。10-19 那次侥幸早触发 0.16 秒才躲过，属于巧合。
+    # 08:50 拿到的仍是上一个完整交易日的全量行情（口径本来就是盘前该用的），
+    # 距翻转点有 10 分钟余量。
+    "pre_market_real":       {"hour": 8,  "minute": 50, "days": "mon-fri"},
     "close_price_sync":      {"hour": 15, "minute": 5,  "days": "mon-fri"},
     "post_market_core":      {"hour": 15, "minute": 15, "days": "mon-fri"},
     "post_market_data":      {"hour": 15, "minute": 25, "days": "mon-fri"},

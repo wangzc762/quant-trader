@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import date
 from typing import Optional
 
@@ -369,19 +370,11 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
 
     llm_cfg = get_llm_config()
     _set_env(llm_cfg)
-    try:
-        from langchain_openai import ChatOpenAI
-        llm = ChatOpenAI(model=llm_cfg["quick_model"], base_url=llm_cfg["base_url"],
-                         api_key=llm_cfg["api_key"], temperature=0.2, max_tokens=800,
-                         default_headers=llm_cfg.get("extra_headers"))
-        content = (llm.invoke(prompt).content or "").strip()
-        decision = _parse_json_obj(content)
-        if decision.get("action") not in ("买入", "卖出", "持有"):
-            raise ValueError("模型未返回有效交易决策")
-    except Exception as e:
-        logger.error(f"[快速分析] {code} LLM 失败: {e}")
+    decision, used_model, llm_err = _invoke_quick_llm(prompt, llm_cfg)
+    if decision is None:
+        logger.error(f"[快速分析] {code} LLM 失败: {llm_err}")
         return Signal(stock_code=code, action=Action.HOLD, confidence=0.0,
-                      risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {e}")
+                      risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {llm_err}")
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
     raw_action = str(decision.get("action", "持有"))
@@ -393,7 +386,10 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     confidence = _clamp01(decision.get("confidence"), 0.5)
 
     # 双模型投票：quick_model2 配了就独立再判一次，一致加置信、分歧降置信
-    if llm_cfg.get("quick_model2") and llm_cfg["quick_model2"] != llm_cfg["quick_model"]:
+    # （若上面就是靠 quick_model2 兜底才出结果的，跳过投票 —— 否则等于自己
+    #   和自己一致，白送 +0.05）
+    if (llm_cfg.get("quick_model2") and llm_cfg["quick_model2"] != llm_cfg["quick_model"]
+            and used_model != llm_cfg["quick_model2"]):
         try:
             from langchain_openai import ChatOpenAI
             llm2 = ChatOpenAI(model=llm_cfg["quick_model2"],
@@ -484,6 +480,52 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     )
     logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
     return signal
+
+
+# 快速分析的单次 LLM 调用会间歇性返回空正文 / 非 JSON。上游网关抖动时若一次
+# 就判死，一只标的当天就没有结论 —— 实测 2026-10-12~10-16 五粮液(000858)
+# 连续 4 个交易日的邮件因此变成「分析异常：报告不完整」，而同期手动重跑同一
+# prompt 一次就正常。一次抖动不该等于「这只标的今天没有可判断的结论」。
+QUICK_LLM_RETRY = 2          # 主模型尝试次数（含首次）
+
+
+def _invoke_quick_llm(prompt: str, llm_cfg: dict):
+    """调快速分析用的 LLM，返回 (决策 dict | None, 实际使用的模型, 错误文本)。
+
+    重试策略：主模型 2 次 → 配了第二模型再退一次。全部失败才交出 None，
+    由调用方写成「分析异常」。
+    """
+    models = [llm_cfg["quick_model"]]
+    second = llm_cfg.get("quick_model2")
+    if second and second != llm_cfg["quick_model"]:
+        models.append(second)
+    attempts = [models[0]] * QUICK_LLM_RETRY + models[1:]
+
+    last_err = ""
+    for i, model in enumerate(attempts):
+        try:
+            from langchain_openai import ChatOpenAI
+            llm = ChatOpenAI(model=model, base_url=llm_cfg["base_url"],
+                             api_key=llm_cfg["api_key"], temperature=0.2,
+                             max_tokens=800,
+                             default_headers=llm_cfg.get("extra_headers"))
+            content = (llm.invoke(prompt).content or "").strip()
+            if not content:
+                raise ValueError("模型返回空正文")
+            decision = _parse_json_obj(content)
+            if decision.get("action") not in ("买入", "卖出", "持有"):
+                raise ValueError("模型未返回有效交易决策")
+            if i:
+                logger.warning("[快速分析] LLM 第 %d/%d 次尝试成功（模型 %s）",
+                               i + 1, len(attempts), model)
+            return decision, model, ""
+        except Exception as e:
+            last_err = str(e)[:200]
+            logger.warning("[快速分析] LLM 第 %d/%d 次尝试失败（模型 %s）: %s",
+                           i + 1, len(attempts), model, str(e)[:120])
+            if i < len(attempts) - 1:
+                time.sleep(1.0)
+    return None, "", last_err or "未知错误"
 
 
 def _parse_json_obj(text: str) -> dict:

@@ -365,9 +365,13 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     # ── 邮件推送（后台线程，不阻塞主流程）─────────────────────────
     if collected_signals:
         from backend.engine.email_sender import send_analysis_email
+        # scope：把「本次有没有做全市场选股」带进邮件。模拟任务默认
+        # sim.auto_screen=false，每天只巡检自选股那几只；不说清楚的话，
+        # 「今日无买卖信号」会被读成「今天全市场没有机会」（实测如此）。
+        scope = {"screened": bool(do_screen), "queued": len(all_stocks)}
         threading.Thread(
             target=send_analysis_email,
-            args=(collected_signals, mode),
+            args=(collected_signals, mode, scope),
             daemon=True,
         ).start()
     logger.info(f"[{mode}] 盘前分析完成")

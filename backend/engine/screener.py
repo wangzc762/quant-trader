@@ -18,6 +18,9 @@ _QDII_NAME_PAT = (
     "原油|恒生|香港|港股|中概|全球|海外|欧洲|亚太|东南亚|纽约|亚太低碳"
 )
 
+# 行情源条数相对「历史高水位」低于这个比例，判为分页截断（不完整的市场）
+UNIVERSE_MIN_RATIO = 0.8
+
 
 class ScreeningError(Exception):
     """选股流程异常基类（对外可区分，不允许伪装成成功）。"""
@@ -123,6 +126,11 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         if col in df.columns:
             df[col] = df[col].apply(_to_float)
 
+    # ── 成交额兜底 ───────────────────────────────────────────────
+    # 必须在流动性门槛之前：行情源在 09:00 交易日翻转后会把当日成交额整体
+    # 归零，而门槛是 `成交额 >= 5000 万`，会让整个市场变成 0 候选。
+    df = _backfill_amount_from_bars(df)
+
     # ── 市场宽度记录 ─────────────────────────────────────────────
     # ETF 全市场是市场情绪的代理：上涨标的占比。大盘择时（market_regime）
     # 读取它做第二输入 —— 指数还在均线上方但六成标的在跌时提前转防御。
@@ -160,21 +168,29 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
 
     # ── 量化规则过滤 ──────────────────────────────────────────────
     mask = df["price"].notna() & (df["price"] > 0)
+    # 逐级剩余数量：唯一能让「整个市场被某个门槛一刀砍光」立刻可见的证据。
+    # 2026-10-12~10-16 连续 5 个交易日 0 候选，日志里只有一句「过滤后无候选股」，
+    # 分不清是「今天没机会」还是「行情数据坏了」。
+    gates: list[tuple[str, int]] = [("价格有效", int(mask.sum()))]
 
     if exclude_st and "name" in df.columns:
         mask &= ~df["name"].str.contains("ST|退|N|C", na=False)
+        gates.append(("非ST/退市", int(mask.sum())))
 
     if "pct_chg" in df.columns:
         mask &= df["pct_chg"].between(min_pct_chg, max_pct_chg)
+        gates.append((f"涨跌幅∈[{min_pct_chg:g},{max_pct_chg:g}]", int(mask.sum())))
 
     if "amount" in df.columns:
         mask &= df["amount"] >= min_amount
+        gates.append((f"成交额≥{min_amount:g}", int(mask.sum())))
 
     if "vol_ratio" in df.columns:
         # 腾讯备用方案时 vol_ratio=None，跳过量比过滤（数据缺失时宁可多选不少选）
         valid_ratio = df["vol_ratio"].notna()
         if valid_ratio.any():
             mask &= ~valid_ratio | (df["vol_ratio"] >= min_vol_ratio)
+            gates.append((f"量比≥{min_vol_ratio:g}", int(mask.sum())))
 
     # ── 估值过滤 ──────────────────────────────────────────────────
     # 八个技术因子全是价格和成交量的函数，看不见「这只 PE 三百倍」或者
@@ -184,21 +200,34 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 默认全关。阈值该取多少得看实际分布，拍脑袋设一个只会凭空砍掉候选 ——
     # 用 /api/screening/valuation-dist 看过分布再定。
     mask &= _valuation_mask(df, cfg)
+    gates.append(("估值过滤", int(mask.sum())))
 
     filtered = df[mask].copy()
     if filtered.empty:
         logger.warning(
-            "选股：过滤后无候选股，当前条件 types=%s min_amount=%s pct=[%s,%s] min_vol_ratio=%s",
+            "选股：过滤后无候选股，当前条件 types=%s min_amount=%s pct=[%s,%s] "
+            "min_vol_ratio=%s；逐级剩余 %s（起始 %d 条）",
             sorted(enabled_types), min_amount, min_pct_chg, max_pct_chg, min_vol_ratio,
+            " → ".join(f"{name}:{n}" for name, n in gates), len(df),
         )
-        return [] if not return_result else _empty_doc(
-            mode, "no_candidates", "筛选条件下无满足条件的标的（合法零候选）",
-            conditions={
-                "instrument_types": sorted(enabled_types),
-                "min_amount": min_amount, "min_volume_ratio": min_vol_ratio,
-                "pct_chg_range": [min_pct_chg, max_pct_chg],
-                "exclude_st": exclude_st,
-            })
+        conditions = {
+            "instrument_types": sorted(enabled_types),
+            "min_amount": min_amount, "min_volume_ratio": min_vol_ratio,
+            "pct_chg_range": [min_pct_chg, max_pct_chg],
+            "exclude_st": exclude_st,
+            "universe_rows": int(len(df)),
+            "gate_funnel": [{"gate": name, "remaining": n} for name, n in gates],
+        }
+        # 零候选也必须落库：以前这里直接 return，一个文档都不写，
+        # 于是连续 5 个交易日 0 候选在 screening_results 里毫无痕迹。
+        doc = _empty_doc(mode, "no_candidates",
+                         "筛选条件下无满足条件的标的（零候选）",
+                         conditions=conditions)
+        if save:
+            inserted = _insert_screening_doc(doc, strict=False)
+            doc["save_status"] = "saved" if inserted else "failed"
+        _alert_no_candidates(mode, gates, len(df))
+        return [] if not return_result else doc
 
     # ── Qbot 风格多因子评分：先量化打分，再交给 AI 深度确认 ────────
     filtered = _apply_factor_scores(filtered)
@@ -234,6 +263,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         result_doc["save_status"] = "saved" if inserted else "failed"
 
     logger.info(f"选股完成，候选股 {len(codes)} 只: {codes}")
+    _resolve_no_candidates(mode)
     if return_result:
         return result_doc
     return codes
@@ -566,6 +596,43 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     if extra:
         doc.update(_clean_value(extra))
     return doc
+
+
+def _alert_no_candidates(mode: str, gates: list[tuple[str, int]], universe_rows: int):
+    """选股零候选告警（上升沿：未恢复前只发一次）。
+
+    零候选意味着这套策略今天完全无法动作 —— 和「任务跑成功了」是两件事。
+    以前它只在日志里留一行 warning，于是 2026-10-12~10-16 连续 5 个交易日
+    零候选、一个文档都没落库，没有任何人发现。
+    """
+    try:
+        from backend import alerts as alerts_mod
+    except Exception as e:
+        logger.warning("选股零候选告警通道不可用: %s", e)
+        return
+    funnel = " → ".join(f"{name}:{n}" for name, n in gates)
+    try:
+        alerts_mod.emit([alerts_mod.Alert(
+            key=f"screening:no_candidates:{mode}",
+            severity=alerts_mod.SEV_WARNING,
+            title=f"选股零候选（{mode}）",
+            detail=(f"{mode} 模式选股在全部过滤条件后剩余 0 只"
+                    f"（起始行情 {universe_rows} 条）。逐级剩余 {funnel}。"
+                    "若某一级直接归零，先查行情源，再怀疑市场。"),
+            context={"mode": mode, "universe_rows": universe_rows,
+                     "gate_funnel": [{"gate": n, "remaining": c} for n, c in gates]},
+        )])
+    except Exception as e:
+        logger.warning("选股零候选告警发送失败: %s", e)
+
+
+def _resolve_no_candidates(mode: str):
+    """选股重新产出候选后撤销零候选告警。"""
+    try:
+        from backend import alerts as alerts_mod
+        alerts_mod.resolve([f"screening:no_candidates:{mode}"])
+    except Exception as e:
+        logger.debug("撤销选股零候选告警失败: %s", e)
 
 
 def _empty_doc(mode: str, status: str, message: str,
@@ -2212,6 +2279,42 @@ def _fetch_stock_spot_em():
     return None
 
 
+def _universe_plausible(n: int, source: str) -> bool:
+    """行情条数与「历史高水位」比较，明显偏少就判为分页截断。
+
+    存在理由（2026-10-12~10-16 根因之一）：分页行情源被限流时会静默返回
+    残缺市场 —— 实测同一接口全量 1706 条，盘前降到 858 条，被限流后只有
+    5 条，而调用方全部当成「完整的全市场」。只靠「某页返回空」判断列表
+    结束抓不住这种截断（残缺的最后一页看起来就是正常的最后一页）。
+    高水位按源分别记录：不同源的全集大小不一样，混用会互相误杀。
+    """
+    from backend.db import get_db
+    db = get_db()
+    key = f"etf_universe:{source}"
+    mark = 0
+    if db is not None:
+        try:
+            doc = db["market_meta"].find_one({"_id": key}) or {}
+            mark = int(doc.get("max_rows") or 0)
+        except Exception as e:
+            logger.debug("读取 ETF 全市场高水位失败: %s", e)
+    if mark and n < mark * UNIVERSE_MIN_RATIO:
+        logger.warning(
+            "ETF 行情源 %s 只返回 %d 条，低于历史高水位 %d 条的 %.0f%% —— "
+            "判定为分页截断，不当作完整市场使用",
+            source, n, mark, UNIVERSE_MIN_RATIO * 100)
+        return False
+    if db is not None and n > mark:
+        try:
+            db["market_meta"].update_one(
+                {"_id": key},
+                {"$set": {"max_rows": n, "at": time.time(), "source": source}},
+                upsert=True)
+        except Exception as e:
+            logger.debug("更新 ETF 全市场高水位失败: %s", e)
+    return True
+
+
 def _fetch_via_akshare_etf():
     """拉取 ETF 专用实时行情，作为东方财富全市场失败后的 ETF 备用源。"""
     import pandas as pd
@@ -2222,6 +2325,8 @@ def _fetch_via_akshare_etf():
         if df is None or df.empty:
             raise RuntimeError("fund_etf_spot_em returned empty data")
         df = _normalize_etf_spot(df)
+        if not _universe_plausible(len(df), "AkShare"):
+            raise RuntimeError(f"行情条数异常（{len(df)} 条），疑似截断")
         logger.info("AkShare ETF 行情拉取成功，共 %s 条", len(df))
         return df
     except Exception as e:
@@ -2231,6 +2336,8 @@ def _fetch_via_akshare_etf():
     for source, fetch in (("新浪 JSON", sina_spot), ("腾讯/同花顺代码表", tencent_spot)):
         try:
             df = _normalize_etf_spot(fetch())
+            if not _universe_plausible(len(df), source):
+                continue
             logger.info("ETF 实时行情备源 %s 成功，共 %s 条", source, len(df))
             return df
         except Exception as e:
@@ -2386,6 +2493,72 @@ def _to_float(v):
         return None if math.isnan(value) else value
     except Exception:
         return None
+
+
+def _backfill_amount_from_bars(df):
+    """当日成交额缺失/为 0 时，用上一交易日「已定稿」成交额兜底。
+
+    存在理由（2026-10-12~10-16 实盘选股连续 5 个交易日 0 候选的根因）：
+    新浪 ETF 行情在 09:00 交易日翻转后会把当日「成交额」整列重置为 0，
+    而量化规则里的流动性门槛是 `成交额 >= min_amount`（5000 万），
+    于是整个市场 100% 被砍掉，还被归类成「合法零候选」——
+    真实的信号是「行情源在盘前没有成交额」，不是「今天没有机会」。
+
+    盘前本来就不存在当日成交额，用上一交易日定稿成交额做流动性口径才是
+    正确的（不是编造：同一标的、同一个指标，只是换到最近一个完整交易日）。
+    兜底过的行标记 amount_is_proxy=True，便于日志和前端区分口径。
+    """
+    import pandas as pd
+    if df is None or df.empty or "amount" not in df.columns or "code" not in df.columns:
+        return df
+    df = df.copy()
+
+    amount = pd.to_numeric(df["amount"], errors="coerce")
+    need = amount.isna() | (amount <= 0)
+    n_need = int(need.sum())
+    if n_need == 0:
+        return df
+
+    prev: dict = {}
+    try:
+        from backend.engine import bar_store
+        prev = bar_store.latest_settled_amounts()
+    except Exception as e:
+        logger.warning("选股：读取上一交易日成交额失败: %s", e)
+
+    if not prev:
+        logger.warning(
+            "选股：%d 只标的当日成交额为 0/缺失，且本地 K 线库里没有可用的"
+            "上一交易日成交额 —— 流动性门槛会把它们全部排除", n_need)
+        return df
+
+    codes = df["code"].astype(str).str.split(".").str[0].str.zfill(6)
+    filled = codes.map(prev)
+    use = need & filled.notna()
+    if not use.any():
+        logger.warning(
+            "选股：%d 只标的当日成交额为 0/缺失，但都没有对应的上一交易日"
+            "成交额可用", n_need)
+        return df
+
+    df.loc[use, "amount"] = pd.to_numeric(filled[use], errors="coerce")
+    if "amount_is_proxy" not in df.columns:
+        df["amount_is_proxy"] = False
+    df["amount_is_proxy"] = df["amount_is_proxy"].fillna(False).astype(bool)
+    df.loc[use, "amount_is_proxy"] = True
+    logger.warning(
+        "选股：%d/%d 只标的当日成交额=0 或缺失，已用上一交易日定稿成交额兜底"
+        "（行情源交易日翻转后归零；另有 %d 只无历史成交额可兜底）",
+        int(use.sum()), len(df), n_need - int(use.sum()))
+    if n_need >= len(df) * 0.8:
+        # 整个市场都归零不是个股问题，是行情源翻到了新交易日 / 分页被限流。
+        # 这种天气下「成交额」这一列完全不可信，必须留下显式痕迹，
+        # 否则又会被读成「今天全市场都没有机会」。
+        logger.warning(
+            "选股：全市场 %.0f%% 的标的当日成交额为 0 —— 判定为行情源"
+            "交易日翻转（或分页限流），本次流动性门槛使用的是上一交易日口径",
+            100.0 * n_need / max(1, len(df)))
+    return df
 
 
 _BASIC_CACHE: tuple | None = None      # (date, {code: {pe_ttm, pb}})

@@ -110,8 +110,14 @@ def send_price_alert(alerts: list[dict]):
         logger.error("到价提醒邮件发送失败: %s", e)
 
 
-def send_analysis_email(signals: list, mode: str = "sim"):
-    """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。"""
+def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = None):
+    """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。
+
+    scope 描述本次分析的覆盖范围（`{"screened": bool, "queued": int}`）：
+    模拟任务每天 08:40 只巡检自选股那几只（sim.auto_screen=false，全市场选股
+    根本没跑），但邮件正文读起来像「今天全市场没有机会」。实测用户就是据此
+    误判的 —— 所以覆盖范围必须写进邮件。
+    """
     if not is_enabled():
         return
 
@@ -126,12 +132,12 @@ def send_analysis_email(signals: list, mode: str = "sim"):
 
     try:
         if any((s.get("reasoning") or "").startswith("分析异常:") for s in all_sigs):
-            html = _template_html(actionable, all_sigs, mode, mode_label, today)
+            html = _template_html(actionable, all_sigs, mode, mode_label, today, scope)
         else:
-            html = _llm_html(actionable, all_sigs, mode, mode_label, today)
+            html = _llm_html(actionable, all_sigs, mode, mode_label, today, scope)
     except Exception as e:
         logger.warning(f"LLM 生成邮件失败，使用模板: {e}")
-        html = _template_html(actionable, all_sigs, mode, mode_label, today)
+        html = _template_html(actionable, all_sigs, mode, mode_label, today, scope)
 
     try:
         _smtp_send(
@@ -151,7 +157,7 @@ def send_analysis_email(signals: list, mode: str = "sim"):
 # ── LLM 生成正文 ──────────────────────────────────────────────────────────────
 
 def _llm_html(actionable: list, all_sigs: list, mode: str,
-               mode_label: str, today: str) -> str:
+               mode_label: str, today: str, scope: dict | None = None) -> str:
     from backend.config import get_config, get_llm_config
     from langchain_openai import ChatOpenAI
     import os
@@ -190,7 +196,7 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
 
 今天（{today}）的{mode_label}分析已完成：
 - 共分析了 {total} 只标的，买入信号 {buy_n} 个，卖出信号 {sell_n} 个，持有 {hold_n} 个，通过风控 {pass_n} 个
-
+{_scope_prompt_line(scope)}
 有操作意义的信号（买入/卖出）如下：
 {json.dumps(sigs_for_prompt, ensure_ascii=False, indent=2)}
 
@@ -216,7 +222,7 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
     )
     content = _sanitize_llm_html(llm.invoke(prompt).content)
 
-    return _wrap(content, mode_label, today)
+    return _wrap(content, mode_label, today, scope)
 
 
 def _sanitize_llm_html(content: str) -> str:
@@ -293,7 +299,8 @@ def _env_key(provider: str) -> str:
 # ── 模板降级 ──────────────────────────────────────────────────────────────────
 
 def _template_html(actionable: list, all_sigs: list,
-                   mode: str, mode_label: str, today: str) -> str:
+                   mode: str, mode_label: str, today: str,
+                   scope: dict | None = None) -> str:
     total  = len(all_sigs)
     pass_n = sum(1 for s in all_sigs if s.get("passed_risk"))
 
@@ -312,14 +319,14 @@ def _template_html(actionable: list, all_sigs: list,
                 f"<li>{escape(str(s.get('stock_code', '')))}：{escape(str(s.get('action', '')))}"
                 f"（{'风控通过' if s.get('passed_risk') else '风控拦截'}）</li>"
                 for s in actionable) + "</ul>"
-        return _wrap(body, mode_label, today)
+        return _wrap(body, mode_label, today, scope)
 
     if not actionable:
         body = """
         <div style="text-align:center;padding:48px 0;color:#666">
           <div style="font-size:56px">📊</div>
           <p style="font-size:20px;color:#333;font-weight:600;margin-top:12px">今日无买卖信号</p>
-          <p style="line-height:1.8">AI 分析完成，当前市场条件下没有达标的买入或卖出机会。<br>
+          <p style="line-height:1.8">AI 分析完成，本次分析范围内没有达标的买入或卖出机会。<br>
           <b>保持观望也是一种策略</b>——不冲动操作，等待更明确的机会，是优秀投资者的习惯。</p>
         </div>"""
     else:
@@ -392,10 +399,31 @@ def _template_html(actionable: list, all_sigs: list,
           </p>
         </div>"""
 
-    return _wrap(body, mode_label, today)
+    return _wrap(body, mode_label, today, scope)
 
 
-def _wrap(body: str, mode_label: str, today: str) -> str:
+def _scope_prompt_line(scope: dict | None) -> str:
+    """给 LLM 正文的覆盖范围提示（没做全市场选股时必须说清楚）。"""
+    if not scope or scope.get("screened"):
+        return ""
+    return (f"\n⚠️ 重要：本次**没有做全市场选股**，只巡检了自选股里固定的 "
+            f"{int(scope.get('queued') or 0)} 只标的。所以「没有信号」只代表这"
+            f"几只标的，**不能**写成「今天全市场没有机会」，也不要做全市场涨跌判断。\n")
+
+
+def _scope_banner(scope: dict | None) -> str:
+    """邮件里显式声明本次分析的覆盖范围（写在正文最上方）。"""
+    if not scope or scope.get("screened"):
+        return ""
+    queued = int(scope.get("queued") or 0)
+    return (f'<div style="margin-bottom:20px;padding:12px 16px;background:#f5f5f5;'
+            f'border-radius:8px;font-size:13px;color:#666;line-height:1.7">'
+            f'本次仅巡检自选股里的 <b>{queued}</b> 只标的，'
+            f'<b>未做全市场选股</b>。「无买卖信号」只说明这几只标的没有机会，'
+            f'不代表全市场没有机会。</div>')
+
+
+def _wrap(body: str, mode_label: str, today: str, scope: dict | None = None) -> str:
     return f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -406,6 +434,7 @@ def _wrap(body: str, mode_label: str, today: str) -> str:
     <div style="font-size:13px;color:rgba(255,255,255,.55);margin-top:6px;letter-spacing:1px">{today} · {mode_label}账户</div>
   </div>
   <div style="padding:32px 40px">
+    {_scope_banner(scope)}
     {body}
   </div>
   <div style="background:#f8f9fa;padding:18px 40px;border-top:1px solid #eee;text-align:center;font-size:12px;color:#aaa;line-height:1.6">
