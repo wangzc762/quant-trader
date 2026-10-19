@@ -105,6 +105,57 @@ class ReadyProbeTest(unittest.TestCase):
             os.environ.pop("MONGODB_REQUIRED", None)
 
 
+class AkshareBreakerDetailTest(unittest.TestCase):
+    """代理进程活着、但上游接口已熔断时必须看得出来。
+
+    2026-10-19 体检：`http://akshare-api:8079/health` 返回
+    `{"status": "degraded", "open_breakers": ["fund_etf_spot_em"]}`，
+    而我们的 `/health/ready` 仍显示 akshare 一切正常 ——
+    于是「成交额整列归零 → 全市场选股零候选」只能靠人翻日志发现。
+    """
+
+    @staticmethod
+    def _resp(status_code=200, body=None, broken_json=False):
+        r = mock.Mock()
+        r.status_code = status_code
+        if broken_json:
+            r.json.side_effect = ValueError("not json")
+        else:
+            r.json.return_value = body if body is not None else {}
+        return r
+
+    def _call(self, resp):
+        with mock.patch("requests.get", return_value=resp):
+            return health.check_akshare()
+
+    def test_healthy_proxy_reports_plain_ok(self):
+        ok, detail = self._call(self._resp(body={"status": "ok",
+                                                 "open_breakers": []}))
+        self.assertTrue(ok)
+        self.assertEqual(detail, "AkShare 可用")
+
+    def test_open_breaker_is_named_in_detail(self):
+        ok, detail = self._call(self._resp(
+            body={"status": "degraded", "open_breakers": ["fund_etf_spot_em"]}))
+        self.assertTrue(ok, "代理可达，不该把依赖判为不可用（会误触发其它告警）")
+        self.assertIn("熔断", detail)
+        self.assertIn("fund_etf_spot_em", detail)
+
+    def test_degraded_without_breaker_list_still_reported(self):
+        ok, detail = self._call(self._resp(body={"status": "degraded"}))
+        self.assertTrue(ok)
+        self.assertIn("熔断", detail)
+
+    def test_non_json_body_does_not_break_the_probe(self):
+        ok, detail = self._call(self._resp(broken_json=True))
+        self.assertTrue(ok)
+        self.assertEqual(detail, "AkShare 可用")
+
+    def test_http_error_is_still_a_failure(self):
+        ok, _ = self._call(self._resp(status_code=503))
+        self.assertFalse(ok)
+
+
 class HealthScrubTest(unittest.TestCase):
     """错误信息脱敏：连接串、密码、Token 不得出现在响应里。"""
 

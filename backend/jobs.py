@@ -62,6 +62,12 @@ class Job:
     supports_dry_run: bool = True
     read_only: bool = False
     requires_trading_day: bool = False
+    # 当月首个交易日门（§7.2）。**必须在前置条件里判，不能在任务体里判**：
+    # occurrence 在 start_run 时就落唯一键，任务体里返回 skipped 等于把
+    # 本月/本周的实例名额用掉，真正的首个交易日反而会被判成重复。
+    # 2026-10 的 chip_monthly_check 就是这么被整月吞掉的
+    # （10-01 假日 skipped 占掉 202610，10-08 首个交易日进不来）。
+    requires_first_trading_day: bool = False
     misfire_grace_seconds: int = 3600
     max_retries: int = 0
     occurrence_granularity: str = "daily"       # daily | minute | monthly | weekly
@@ -240,6 +246,22 @@ def run_job(job_id: str, context: Optional[dict] = None, *,
                         "metrics": {}, "duplicate": False, "error": None}
         except Exception as e:
             logger.warning("[%s] 交易日判断失败: %s", job_id, e)
+
+    # 前置条件：当月首个交易日门（§7.2）。
+    # 刻意放在 start_run 之前：不满足就**不占用** occurrence，
+    # 否则本月剩下的日子全被判成重复触发（见 Job.requires_first_trading_day）。
+    # 手动触发同样受此约束 —— 月检跑在错的日期上只会产出错的口径。
+    if job.requires_first_trading_day and not dry_run:
+        today = datetime.now(SHANGHAI).date()
+        try:
+            if not is_first_trading_day_of_month(today):
+                return {"run_id": None, "job_id": job_id, "status": "skipped",
+                        "summary": {"reason": "今天不是当月首个交易日（不占用本月实例）",
+                                    "date": str(today)},
+                        "warnings": [], "metrics": {}, "duplicate": False,
+                        "error": None}
+        except Exception as e:
+            logger.warning("[%s] 当月首个交易日判断失败: %s", job_id, e)
 
     occ = occurrence_key or occurrence_key_for(
         job_id, mode=job.mode, granularity=job.occurrence_granularity)

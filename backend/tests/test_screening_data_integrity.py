@@ -48,6 +48,59 @@ class AmountBackfillTest(unittest.TestCase):
         self.assertTrue(bool(by_code.loc["510050", "amount_is_proxy"]))
         self.assertTrue(bool(by_code.loc["588000", "amount_is_proxy"]))
 
+    def test_backfilled_rows_carry_the_previous_session_kind(self):
+        """口径必须可区分：上一交易日成交额 ≠ 市值/份额代理。"""
+        from backend.engine import bar_store, screener
+        with patch.object(bar_store, "latest_settled_amounts",
+                          return_value={"510050": 5.4e9, "588000": 3.1e8}):
+            out = screener._backfill_amount_from_bars(self._df())
+        by_code = out.set_index("code")
+        self.assertEqual(by_code.loc["510050", "amount_proxy_kind"],
+                         "prev_settled_amount")
+        self.assertEqual(by_code.loc["159915", "amount_proxy_kind"], "")
+
+    def test_source_level_market_cap_fallback_keeps_its_own_kind(self):
+        """源侧已经用市值顶过的行，不能被标成「上一交易日成交额」。"""
+        from backend.engine import bar_store, screener
+        df = self._df()
+        df["amount_is_proxy"] = [True, False, False]
+        df["amount_proxy_kind"] = ["market_cap", "", ""]
+        with patch.object(bar_store, "latest_settled_amounts",
+                          return_value={"588000": 3.1e8}):
+            out = screener._backfill_amount_from_bars(df)
+        by_code = out.set_index("code")
+        self.assertEqual(by_code.loc["588000", "amount_proxy_kind"],
+                         "prev_settled_amount")
+        self.assertEqual(by_code.loc["510050", "amount_proxy_kind"], "market_cap")
+
+    def test_recommend_reason_says_which_amount_it_used(self):
+        """推荐理由不能把「市值顶替成交额」和「昨日成交额兜底」说成一回事。"""
+        from backend.engine import screener
+        prev = screener._recommend_reason(
+            {"amount": 6.0e8, "amount_is_proxy": True,
+             "amount_proxy_kind": "prev_settled_amount"}, 1, 0.8, True, 1.0, 1.0)
+        self.assertIn("上一交易日成交额", prev)
+        cap = screener._recommend_reason(
+            {"amount": 6.0e8, "amount_is_proxy": True,
+             "amount_proxy_kind": "market_cap"}, 1, 0.8, True, 1.0, 1.0)
+        self.assertIn("规模/份额", cap)
+        real = screener._recommend_reason(
+            {"amount": 6.0e8, "amount_is_proxy": False}, 1, 0.8, True, 1.0, 1.0)
+        self.assertIn("成交额充足", real)
+
+    def test_etf_spot_normalizer_labels_the_source_fallback(self):
+        """`_normalize_etf_spot` 用「流通市值」补 NaN 时要标 market_cap。"""
+        from backend.engine import screener
+        df = pd.DataFrame({
+            "代码": ["510050"], "名称": ["50ETF"], "最新价": ["3.0"],
+            "涨跌幅": ["0.1"], "成交额": [float("nan")],
+            "流通市值": [5.0e9],
+        })
+        out = screener._normalize_etf_spot(df)
+        row = out.iloc[0]
+        self.assertTrue(bool(row["amount_is_proxy"]))
+        self.assertEqual(row["amount_proxy_kind"], "market_cap")
+
     def test_real_amount_is_untouched_and_not_marked(self):
         """同一批里既有兜底行也有真实行情行：真实行不得被改写或标记。"""
         from backend.engine import bar_store, screener

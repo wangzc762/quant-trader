@@ -8,7 +8,9 @@
 - 检测到重复调度实例；
 - 实盘建议被安全门强制归零；
 - 备份或备份验证失败；
-- 选股连续零候选（过滤链把整个市场砍光时必须看得见，而不是只留一行日志）。
+- 选股连续零候选（过滤链把整个市场砍光时必须看得见，而不是只留一行日志）；
+- 上游行情接口持续熔断（代理自己 degraded 时，依赖检查仍会报 ok）；
+- 月度任务在当月执行窗口内始终没有成功运行（漏一次就是整月无覆盖）。
 
 明确**禁止**：每 5 分钟发「正常运行」消息。因此这里用「上升沿」语义 ——
 同一个告警在未恢复前只发一次，恢复后发送一条恢复通知，然后重置。
@@ -33,6 +35,13 @@ DEFAULT_CONSECUTIVE_FAILURES = 3
 
 # 盘后数据截止时间（超过这个点仍不完整 → 告警）
 POST_MARKET_DEADLINE = (17, 30)
+
+# 上游熔断的「持续」判据：同一接口连续 N 轮评估都在熔断才算数。
+# 代理的熔断冷却只有 900 秒，一次失败就发信会变成噪音（规格书禁止闲聊式告警）。
+BREAKER_STREAK_THRESHOLD = 3        # 3 × SCHEDULER_ALERT_INTERVAL(默认 300s) ≈ 15 分钟
+
+# 进程内的熔断持续时间计数（只有领导实例在评估，不需要跨进程共享）
+_breaker_streak: dict = {}
 
 
 @dataclass
@@ -474,6 +483,112 @@ def rule_backup_failure(store=None) -> list[Alert]:
     )]
 
 
+def _probe_upstream_breakers() -> dict:
+    """问 akshare 代理：哪些上游接口正处于熔断状态。
+
+    用的是我们自己用的同一个代理（`AKSHARE_API_URL`），不额外引入依赖。
+    """
+    base = os.getenv("AKSHARE_API_URL", "http://akshare-api:8079").rstrip("/")
+    import json
+    import urllib.request
+    with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:   # nosec B310
+        body = json.loads((resp.read() or b"{}").decode("utf-8") or "{}")
+    return body if isinstance(body, dict) else {}
+
+
+def rule_upstream_breakers(probe=None) -> list[Alert]:
+    """上游行情接口**持续**熔断（akshare 代理的 open_breakers）。
+
+    为什么需要这条规则：熔断只是代理内部的降级策略，代理进程照样返回 200，
+    `check_akshare` 照样通过 —— 于是「成交额整列归零 → 全市场选股零候选」
+    这类事故只能靠人翻日志发现（2026-10-19 的教训）。
+    这里按「连续 N 轮评估都在熔断」判持续，单次抖动不打扰人。
+    """
+    getter = probe or _probe_upstream_breakers
+    try:
+        body = getter() or {}
+    except Exception as e:
+        logger.debug("上游熔断探测失败（不影响其他告警规则）: %s", e)
+        return []
+
+    breakers = [str(b).strip() for b in (body.get("open_breakers") or [])
+                if str(b).strip()]
+    if not breakers:
+        _breaker_streak.clear()
+        return []
+
+    seen = set(breakers)
+    for name in list(_breaker_streak):
+        if name not in seen:        # 已恢复的接口立刻清零，重新计数
+            _breaker_streak.pop(name, None)
+
+    alerts = []
+    for name in breakers:
+        streak = _breaker_streak.get(name, 0) + 1
+        _breaker_streak[name] = streak
+        if streak < BREAKER_STREAK_THRESHOLD:
+            continue
+        alerts.append(Alert(
+            key=f"upstream:breaker:{name}",
+            severity=SEV_WARNING,
+            title=f"上游行情接口持续熔断：{name}",
+            detail=(f"akshare 代理连续 {streak} 轮探测报告 {name} 处于熔断，"
+                    "相关行情已降级到备源，成交额/成交量口径可能不完整。"
+                    "先确认上游可用性，再相信任何「无信号 / 零候选」的结论。"),
+            context={"endpoint": name, "streak": streak,
+                     "proxy_status": str(body.get("status") or "")},
+        ))
+    return alerts
+
+
+# 需要「本月至少成功一次」的月度任务。这类任务一个月只有一个执行窗口，
+# 漏掉一次就是整月无覆盖，而台账里可能只有一条 skipped，没有任何失败信号。
+MONTHLY_JOBS = ("chip_monthly_check",)
+
+
+def rule_monthly_job_missed(store=None, now=None) -> list[Alert]:
+    """月度任务过了当月首个交易日仍未成功运行（2026-10 chip 月检漏跑）。
+
+    与 `Job.requires_first_trading_day` 是配套的：任务侧保证「首个交易日一定
+    有机会跑」，这条规则保证「万一没跑，人要知道」。
+    """
+    from backend import jobs as jobs_mod
+    from backend import scheduler_store as st
+    st = store or st
+
+    today = (now or datetime.now(SHANGHAI)).date()
+    try:
+        first = jobs_mod.first_trading_day_of_month(today.year, today.month)
+    except Exception as e:
+        logger.debug("当月首个交易日不可知（交易日历降级），跳过月检告警: %s", e)
+        return []
+    if not first or today <= first:
+        return []       # 首个交易日当天 16:30 才执行，不算漏
+
+    month = f"{today.year:04d}-{today.month:02d}"
+    alerts = []
+    for job_id in MONTHLY_JOBS:
+        try:
+            runs = st.list_runs(job_id=job_id, limit=50)
+        except Exception:
+            continue
+        if any(r.get("status") == "succeeded"
+               and str(r.get("started_at") or "").startswith(month)
+               for r in runs):
+            continue
+        alerts.append(Alert(
+            key=f"job:monthly_missed:{job_id}:{today.year:04d}{today.month:02d}",
+            severity=SEV_WARNING,
+            title=f"月度任务本月未成功运行：{job_id}",
+            detail=(f"{month} 的首个交易日是 {first}，今天已是 {today}，"
+                    f"{job_id} 本月仍没有一次成功运行。月度任务一个月只有一个"
+                    "执行窗口，漏掉即整月无覆盖。"),
+            context={"job_id": job_id, "first_trading_day": str(first),
+                     "date": str(today)},
+        ))
+    return alerts
+
+
 # ── 统一评估 ────────────────────────────────────────────────────────────────
 
 ALL_RULES = (
@@ -484,6 +599,8 @@ ALL_RULES = (
     rule_duplicate_scheduler,
     rule_safety_gate_zeroing,
     rule_backup_failure,
+    rule_upstream_breakers,
+    rule_monthly_job_missed,
 )
 
 

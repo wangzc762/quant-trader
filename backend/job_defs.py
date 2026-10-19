@@ -493,7 +493,13 @@ def _job_backup_verify(ctx):
 # ── 筹码月检（当月首个交易日）──────────────────────────────────────────────
 
 def _job_chip_monthly_check(ctx):
-    """月检必须在当月首个有效交易日执行，不能只在 1 日跑一次（§7.2）。"""
+    """月检必须在当月首个有效交易日执行，不能只在 1 日跑一次（§7.2）。
+
+    注意：调度路径的日子门已经提到 `run_job` 的前置条件里（Job.
+    requires_first_trading_day）。这里保留自检是为了手动/CLI 触发也走同一口径 ——
+    但**调度路径绝不能再依赖这里返回 skipped**：任务体一返回就说明 occurrence
+    已经落库，本月再也不会重试（2026-10 整整一个月没跑就是这么来的）。
+    """
     from backend.jobs import is_first_trading_day_of_month
     from backend.scheduler import run_chip_monthly_check
 
@@ -936,7 +942,12 @@ def register_all():
         Job(job_id="chip_monthly_check", func=_job_chip_monthly_check,
             mode=MODE_SYSTEM, description="筹码因子月检（当月首个交易日）",
             schedule_hint="当月首个交易日 16:30", timeout_seconds=1800,
-            misfire_grace_seconds=86400, occurrence_granularity="monthly"),
+            misfire_grace_seconds=86400, occurrence_granularity="monthly",
+            # 2026-10 事故：10-01 是假日，16:30 那轮被任务体判成 skipped，
+            # 却已经把 202610 这个 occurrence 名额用掉了；10-08 真正的首个
+            # 交易日一触发就被判「计划实例已执行过」，整个月一次没跑。
+            # 门必须放在 start_run 之前（见 Job.requires_first_trading_day）。
+            requires_first_trading_day=True),
         # ── 第二阶段：研究任务（规格书 §9）──────────────────────────────
         Job(job_id="nightly_backtest", func=_job_nightly_backtest,
             mode=MODE_SYSTEM, description="夜间回测（只供研究，不自动改参数）",

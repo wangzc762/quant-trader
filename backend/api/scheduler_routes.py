@@ -174,6 +174,7 @@ def list_jobs():
     _ensure_registry()
 
     disabled = _disabled_jobs()
+    paused = _paused_jobs_safe()
     next_runs = _next_run_map()
 
     out = []
@@ -185,6 +186,9 @@ def list_jobs():
             "description": job.description,
             "schedule_hint": job.schedule_hint,
             "enabled": job.job_id not in disabled,
+            # 暂停（DEFAULT_PAUSED_JOBS）与「被配置禁用」是两件事：
+            # 暂停的任务仍可手动触发，但不会自动排期、没有下次执行时间。
+            "paused": job.job_id in paused,
             "timeout_seconds": job.timeout_seconds,
             "read_only": job.read_only,
             "requires_trading_day": job.requires_trading_day,
@@ -193,6 +197,15 @@ def list_jobs():
             "last_run": _run_brief(last),
         })
     return {"jobs": out, "count": len(out)}
+
+
+def _paused_jobs_safe() -> set:
+    """暂停任务集合；取不到时返回空集（展示层不该因此 500）。"""
+    try:
+        from backend.scheduler_service import paused_jobs
+        return set(paused_jobs())
+    except Exception:
+        return set()
 
 
 def _next_run_map() -> dict:
@@ -211,8 +224,10 @@ def _next_run_map() -> dict:
 
     # 生产 API 与 scheduler 是两个容器，API 进程没有正在运行的 APScheduler。
     # 使用同一触发器工厂计算计划，避免任务中心永远显示“—”。
+    # 必须走 scheduler_service.next_fire_time：它同时排除**暂停**的任务，
+    # 否则任务中心会给 nightly_backtest 显示一个永远不会发生的执行时间。
     try:
-        from backend.scheduler_service import trigger_for_job
+        from backend.scheduler_service import next_fire_time
         now = datetime.now(SHANGHAI)
         disabled = _disabled_jobs()
         result = {}
@@ -220,8 +235,7 @@ def _next_run_map() -> dict:
             if job.job_id in disabled:
                 result[job.job_id] = None
                 continue
-            trigger = trigger_for_job(job.job_id)
-            nxt = trigger.get_next_fire_time(None, now) if trigger else None
+            nxt = next_fire_time(job.job_id, now)
             result[job.job_id] = nxt.isoformat() if nxt else None
         return result
     except Exception:

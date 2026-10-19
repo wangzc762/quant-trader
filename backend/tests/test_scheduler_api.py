@@ -106,9 +106,24 @@ class JobsEndpointTest(_ApiTestCase):
     def test_job_fields(self):
         jobs = self.client.get("/api/scheduler/jobs").json()["jobs"]
         for j in jobs:
-            for key in ("job_id", "mode", "enabled", "schedule_hint",
+            for key in ("job_id", "mode", "enabled", "paused", "schedule_hint",
                         "next_run_time", "last_run", "timeout_seconds"):
                 self.assertIn(key, j)
+
+    def test_paused_job_has_no_next_run_time(self):
+        """暂停的任务不能显示一个永远不会发生的「下次执行」。
+
+        2026-10-19 体检：任务中心给 nightly_backtest 显示「明天 02:10」，
+        而它默认暂停、调度器根本没注册 —— 用户看到的是假计划。
+        """
+        jobs = {j["job_id"]: j
+                for j in self.client.get("/api/scheduler/jobs").json()["jobs"]}
+        paused = {jid: j for jid, j in jobs.items() if j["paused"]}
+        self.assertIn("nightly_backtest", paused, "夜间回测应处于暂停状态")
+        for jid, j in paused.items():
+            self.assertIsNone(j["next_run_time"], f"{jid} 暂停却给了下次执行时间")
+        self.assertIsNotNone(jobs["daily_report"]["next_run_time"])
+        self.assertFalse(jobs["daily_report"]["paused"])
 
     def test_no_secrets_in_jobs(self):
         body = json.dumps(self.client.get("/api/scheduler/jobs").json())

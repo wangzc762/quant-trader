@@ -94,6 +94,26 @@ def _paused_jobs() -> set:
     return paused
 
 
+def paused_jobs() -> set:
+    """暂停集合的公开读法（任务中心展示用，避免外部依赖私有名）。"""
+    return _paused_jobs()
+
+
+def next_fire_time(job_id: str, now=None):
+    """按**生产排期**算某任务的下一次执行时间；暂停或未排期返回 None。
+
+    存在的意义：任务中心的「下次执行」必须和调度器真实行为一致。
+    生产环境 API 进程里没有活的 APScheduler，回退计算时如果只调
+    trigger_for_job，会把已暂停的任务（默认 nightly_backtest）算出一个
+    永远等不到的时间点 —— 用户看到的是「明天 02:10 会跑」，而调度器
+    根本没注册它。
+    """
+    if job_id in _paused_jobs():
+        return None
+    trigger = trigger_for_job(job_id)
+    return trigger.get_next_fire_time(None, now) if trigger else None
+
+
 def _schedule_for(job_id: str) -> dict:
     """从配置读任务时间；配置里没有就用默认值。"""
     default = DEFAULT_SCHEDULE.get(job_id)

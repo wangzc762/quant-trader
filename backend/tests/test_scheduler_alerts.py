@@ -523,5 +523,53 @@ class DependencyAlertEndToEndTest(unittest.TestCase):
                         "同一故障也必须产生告警，两侧结论不能割裂")
 
 
+class UpstreamBreakerRuleTest(unittest.TestCase):
+    """上游接口持续熔断必须告警 —— 代理自己 degraded 时依赖检查仍报 ok。
+
+    判据是「连续 N 轮评估」，单次抖动不发信：代理的熔断冷却只有 900 秒，
+    一开一关就发一封邮件会变成刷屏（与规格书禁止闲聊式告警冲突）。
+    """
+
+    def setUp(self):
+        al._breaker_streak.clear()
+        self.addCleanup(al._breaker_streak.clear)
+
+    @staticmethod
+    def _probe(*endpoints, status="degraded"):
+        def _get():
+            return {"status": status, "open_breakers": list(endpoints)}
+        return _get
+
+    def test_healthy_proxy_produces_nothing(self):
+        self.assertEqual(
+            al.rule_upstream_breakers(probe=self._probe(status="ok")), [])
+
+    def test_single_blip_does_not_alert(self):
+        probe = self._probe("fund_etf_spot_em")
+        for _ in range(al.BREAKER_STREAK_THRESHOLD - 1):
+            self.assertEqual(al.rule_upstream_breakers(probe=probe), [])
+        got = al.rule_upstream_breakers(probe=probe)
+        self.assertEqual(len(got), 1, "持续熔断必须最终浮出来")
+        self.assertEqual(got[0].key, "upstream:breaker:fund_etf_spot_em")
+        self.assertEqual(got[0].severity, al.SEV_WARNING)
+        self.assertIn("fund_etf_spot_em", got[0].title)
+        self.assertGreaterEqual(got[0].context["streak"], al.BREAKER_STREAK_THRESHOLD)
+
+    def test_recovery_clears_the_streak(self):
+        probe = self._probe("fund_etf_spot_em")
+        for _ in range(al.BREAKER_STREAK_THRESHOLD):
+            al.rule_upstream_breakers(probe=probe)
+        al.rule_upstream_breakers(probe=self._probe(status="ok"))
+        self.assertEqual(al._breaker_streak, {}, "恢复后必须清零，重新从头计数")
+
+    def test_probe_failure_is_silent_but_not_fatal(self):
+        def boom():
+            raise RuntimeError("代理挂了")
+        self.assertEqual(al.rule_upstream_breakers(probe=boom), [])
+
+    def test_rule_is_wired_into_all_rules(self):
+        self.assertIn(al.rule_upstream_breakers, al.ALL_RULES)
+
+
 if __name__ == "__main__":
     unittest.main()

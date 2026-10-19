@@ -281,6 +281,38 @@ class PausedJobTest(unittest.TestCase):
         from backend import scheduler_service as svc
         self.assertEqual(set(svc.DEFAULT_PAUSED_JOBS), {"nightly_backtest"})
 
+    def test_paused_job_has_no_next_fire_time(self):
+        """任务中心的「下次执行」不能给暂停任务编一个永远等不到的时间。
+
+        生产 API 进程里没有活着的 APScheduler，会回退到触发器工厂算时间。
+        回退路径若只看 trigger_for_job，nightly_backtest 会显示
+        「明天 02:10」—— 而调度器根本没注册它（2026-10-19 体检发现）。
+        """
+        from backend import scheduler_service as svc
+        self.assertIsNone(svc.next_fire_time("nightly_backtest"))
+
+    def test_next_fire_time_is_none_without_schedule_entry(self):
+        from backend import scheduler_service as svc
+        self.assertIsNone(svc.next_fire_time("job_without_schedule"))
+
+    def test_running_job_still_gets_a_next_fire_time(self):
+        from datetime import datetime
+        from backend import scheduler_service as svc
+        nxt = svc.next_fire_time("daily_report", datetime(2026, 10, 19, 9, 0))
+        self.assertIsNotNone(nxt, "未被暂停的任务必须照常显示下次执行时间")
+
+    def test_resuming_pause_restores_next_fire_time(self):
+        from datetime import datetime
+        from backend import scheduler_service as svc
+        os.environ["SCHEDULER_ENABLE_PAUSED_JOBS"] = "nightly_backtest"
+        nxt = svc.next_fire_time("nightly_backtest", datetime(2026, 10, 19, 9, 0))
+        self.assertIsNotNone(nxt, "临时解除暂停后必须重新出现下次执行时间")
+
+    def test_paused_jobs_is_public(self):
+        """展示层不该依赖私有名 —— 有公开读法才不会被反射式调用绕过。"""
+        from backend import scheduler_service as svc
+        self.assertEqual(set(svc.paused_jobs()), set(svc._paused_jobs()))
+
 
 if __name__ == "__main__":
     unittest.main()

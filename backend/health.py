@@ -101,14 +101,29 @@ def check_mongodb():
 
 
 def check_akshare():
-    """AkShare 代理健康。"""
+    """AkShare 代理健康。
+
+    只探代理进程存活是不够的：2026-10-19 体检发现代理 200 可达，但它对东财
+    ETF 现货接口的连续失败已累积到熔断（`open_breakers` 非空），全市场选股
+    因此整条降级到备源 —— 而 /health 仍一片 ok，运维看不到。
+    这里把熔断状态带进 detail：代理自己说 degraded，我们就必须显示出来。
+    """
     try:
         import requests
         base = os.getenv("AKSHARE_API_URL", "http://akshare-api:8079").rstrip("/")
         r = requests.get(f"{base}/health", timeout=5)
-        if r.status_code == 200:
-            return True, "AkShare 可用"
-        return False, f"AkShare 返回 HTTP {r.status_code}"
+        if r.status_code != 200:
+            return False, f"AkShare 返回 HTTP {r.status_code}"
+        try:
+            body = r.json() or {}
+        except Exception:
+            body = {}
+        breakers = [str(b) for b in (body.get("open_breakers") or [])]
+        if breakers or str(body.get("status") or "") == "degraded":
+            names = "、".join(breakers) or "未知接口"
+            return True, (f"AkShare 代理可达，但上游接口熔断中: {names}"
+                          "（相关行情已降级到备源；先查上游可用性，再看行情结论）")
+        return True, "AkShare 可用"
     except Exception as e:
         return False, _scrub(f"AkShare 检查失败: {type(e).__name__}: {e}")
 

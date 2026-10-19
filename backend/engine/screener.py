@@ -524,6 +524,10 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "pct_chg":   row.get("pct_chg"),
             "amount":    row.get("amount"),
             "amount_is_proxy": row.get("amount_is_proxy"),
+            # 口径来源：prev_settled_amount（上一交易日定稿成交额）/
+            # market_cap（市值）/ shares（最新份额）。前端与推荐理由据此措辞，
+            # 避免把「用市值顶替成交额」和「用昨日成交额兜底」说成一回事。
+            "amount_proxy_kind": row.get("amount_proxy_kind"),
             "vol_ratio": row.get("vol_ratio"),
             "pe":        row.get("pe"),
             "pb":        row.get("pb"),
@@ -2082,10 +2086,20 @@ def _recommend_reason(row, rank: int, score_norm: float, can_buy: bool,
     amount = _to_float(row.get("amount"))
     vol_ratio = _to_float(row.get("vol_ratio"))
     pct = _to_float(row.get("pct_chg"))
+    # 成交额可能是代理口径（见 amount_proxy_kind），措辞必须说清是哪种，
+    # 否则「规模/份额」会被读成真实成交额。
+    kind = str(row.get("amount_proxy_kind") or "")
+    is_proxy = bool(row.get("amount_is_proxy"))
+    if kind == "prev_settled_amount":
+        big, gate = "上一交易日成交额充足，流动性较好", "上一交易日成交额达到筛选门槛"
+    elif is_proxy:
+        big, gate = "规模/份额充足，流动性代理指标较好", "规模/份额达到筛选门槛"
+    else:
+        big, gate = "成交额充足，流动性较好", "成交额达到筛选门槛"
     if amount and amount >= 500_000_000:
-        parts.append("规模/份额充足，流动性代理指标较好" if row.get("amount_is_proxy") else "成交额充足，流动性较好")
+        parts.append(big)
     elif amount:
-        parts.append("规模/份额达到筛选门槛" if row.get("amount_is_proxy") else "成交额达到筛选门槛")
+        parts.append(gate)
     if vol_ratio and vol_ratio >= 1.5:
         parts.append("量比放大，短线关注度提升")
     if pct is not None:
@@ -2369,19 +2383,24 @@ def _normalize_etf_spot(df):
     if "成交额" in df.columns:
         df["amount"] = pd.to_numeric(df["成交额"], errors="coerce")
     df["amount_is_proxy"] = False
+    df["amount_proxy_kind"] = ""
     for fallback in ("流通市值", "总市值", "最新份额"):
         if fallback in df.columns:
             fallback_value = pd.to_numeric(df[fallback], errors="coerce")
             amount = df.get("amount", fallback_value)
             missing_amount = amount.isna()
             df["amount"] = amount.fillna(fallback_value)
-            df.loc[missing_amount & fallback_value.notna(), "amount_is_proxy"] = True
+            filled = missing_amount & fallback_value.notna()
+            df.loc[filled, "amount_is_proxy"] = True
+            kind = "shares" if fallback == "最新份额" else "market_cap"
+            df.loc[filled, "amount_proxy_kind"] = kind
             break
     if "总市值" in df.columns:
         df["total_mv"] = pd.to_numeric(df["总市值"], errors="coerce")
     elif "流通市值" in df.columns:
         df["total_mv"] = pd.to_numeric(df["流通市值"], errors="coerce")
-    cols = ["code", "name", "price", "pct_chg", "amount", "amount_is_proxy", "vol_ratio", "total_mv"]
+    cols = ["code", "name", "price", "pct_chg", "amount", "amount_is_proxy",
+            "amount_proxy_kind", "vol_ratio", "total_mv"]
     return df[[c for c in cols if c in df.columns]].copy()
 
 
@@ -2546,6 +2565,12 @@ def _backfill_amount_from_bars(df):
         df["amount_is_proxy"] = False
     df["amount_is_proxy"] = df["amount_is_proxy"].fillna(False).astype(bool)
     df.loc[use, "amount_is_proxy"] = True
+    if "amount_proxy_kind" not in df.columns:
+        df["amount_proxy_kind"] = ""
+    df["amount_proxy_kind"] = df["amount_proxy_kind"].fillna("").astype(str)
+    # 只有真正用上一交易日成交额顶上的行才改口径标签；
+    # 源侧用市值/份额顶过的行保留原 kind，不要被这里覆盖。
+    df.loc[use, "amount_proxy_kind"] = "prev_settled_amount"
     logger.warning(
         "选股：%d/%d 只标的当日成交额=0 或缺失，已用上一交易日定稿成交额兜底"
         "（行情源交易日翻转后归零；另有 %d 只无历史成交额可兜底）",

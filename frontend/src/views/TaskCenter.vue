@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div>
     <div class="page-header">
       <div>
@@ -140,7 +140,10 @@
                 <span class="mode-chip" :class="j.mode">{{ modeLabel(j.mode) }}</span>
               </td>
               <td class="num sched-hint">{{ j.schedule_hint || '—' }}</td>
-              <td class="num">{{ fmtTime(j.next_run_time) }}</td>
+              <td class="num">
+                <span v-if="j.paused" class="job-id">已暂停自动排期</span>
+                <span v-else>{{ fmtTime(j.next_run_time) }}</span>
+              </td>
               <td>
                 <span v-if="j.last_run" class="status-chip" :class="j.last_run.status">
                   {{ statusLabel(j.last_run.status) }}
@@ -151,8 +154,8 @@
                 </div>
               </td>
               <td>
-                <span class="dot" :class="j.enabled ? 'ok' : 'off'"></span>
-                {{ j.enabled ? '启用' : '停用' }}
+                <span class="dot" :class="j.paused ? 'off' : (j.enabled ? 'ok' : 'off')"></span>
+                {{ j.paused ? '暂停' : (j.enabled ? '启用' : '停用') }}
               </td>
               <td v-if="adminEnabled">
                 <button class="btn btn-ghost btn-xs" :disabled="busy === j.job_id"
