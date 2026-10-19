@@ -1011,20 +1011,25 @@ class WeeklyReportTest(_ResearchCase):
         self.assertTrue(info["payload"]["summary"]["missing_stages"])
 
     def test_complete_week_is_succeeded(self):
+        # 运行记录是按「现在」落库的，周报只统计目标周区间内的记录：
+        # 写死 "2026-W38" 会让这条断言只在 2026-09-14~09-20 当周成立（已腐坏），
+        # 所以目标周必须由运行时刻推导。
+        week = wr.iso_week_of(date.today())
         for jid in wr.KEY_STAGES:
             rid = self.st.start_run(jid, f"{jid}-1", "system")
             self.st.finish_run(rid, "succeeded")
-        info = wr.generate("2026-W38")
+        info = wr.generate(week)
         self.assertEqual(info["status"], "succeeded")
         self.assertEqual(info["payload"]["summary"]["missing_stages"], [])
 
     def test_failed_job_makes_partial(self):
+        week = wr.iso_week_of(date.today())
         for jid in wr.KEY_STAGES:
             rid = self.st.start_run(jid, f"{jid}-1", "system")
             self.st.finish_run(rid, "succeeded")
         rid = self.st.start_run("post_market_data", "fail-1", "system")
         self.st.finish_run(rid, "failed", error_type="E", error_message="boom")
-        self.assertEqual(wr.generate("2026-W38")["status"], "partial")
+        self.assertEqual(wr.generate(week)["status"], "partial")
 
     def test_json_and_markdown_same_source(self):
         info = wr.generate("2026-W38")

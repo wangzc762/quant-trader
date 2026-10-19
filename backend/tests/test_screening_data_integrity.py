@@ -1,0 +1,352 @@
+"""2026-10-19 盘前选股事故回归：行情口径、分页完整性、零候选可见性、
+快速分析重试、邮件覆盖范围。
+
+事故事实（生产实测，10-12~10-16）：
+- real 模式盘前选股连续 5 个交易日 0 候选：新浪 ETF 行情在 09:00 交易日
+  翻转后把当日「成交额」整列置 0，而流动性门槛是 `成交额 >= 5000 万`，
+  于是整个市场 100% 被砍掉，还被归类成「合法零候选」；
+- 分页源被限流时会静默返回残缺市场（实测全量 1706 条 → 盘前 858 条 →
+  限流后 5 条），全部被当成「完整的全市场」；
+- 零候选既不落库也不告警，连续 5 个交易日无人发现；
+- 同期 000858 连续 4 天「分析异常: 快速分析失败: 模型未返回有效交易决策」；
+- 邮件只说「今日无买卖信号」，看不出结论只覆盖 2 只自选股。
+"""
+import sys
+import types
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pandas as pd
+
+
+def _sina_row(i: int) -> dict:
+    return {"code": f"51{i:04d}", "name": f"ETF{i}", "trade": "1.0",
+            "changepercent": "0.1", "amount": "1000000", "settlement": "1.0"}
+
+
+class AmountBackfillTest(unittest.TestCase):
+    """修复 1：当日成交额为 0/缺失时，用上一交易日已定稿成交额兜底。"""
+
+    def _df(self):
+        return pd.DataFrame({
+            "code": ["510050", "588000", "159915"],
+            "name": ["50ETF", "科创50", "创业板"],
+            "price": [3.0, 1.0, 2.0],
+            "pct_chg": [0.1, -0.2, 0.3],
+            "amount": [0.0, float("nan"), 9.0e8],
+        })
+
+    def test_zero_and_missing_fall_back_to_previous_session(self):
+        from backend.engine import bar_store, screener
+        with patch.object(bar_store, "latest_settled_amounts",
+                          return_value={"510050": 5.4e9, "588000": 3.1e8}):
+            out = screener._backfill_amount_from_bars(self._df())
+        by_code = out.set_index("code")
+        self.assertEqual(by_code.loc["510050", "amount"], 5.4e9)
+        self.assertEqual(by_code.loc["588000", "amount"], 3.1e8)
+        self.assertTrue(bool(by_code.loc["510050", "amount_is_proxy"]))
+        self.assertTrue(bool(by_code.loc["588000", "amount_is_proxy"]))
+
+    def test_real_amount_is_untouched_and_not_marked(self):
+        """同一批里既有兜底行也有真实行情行：真实行不得被改写或标记。"""
+        from backend.engine import bar_store, screener
+        with patch.object(bar_store, "latest_settled_amounts",
+                          return_value={"510050": 5.4e9, "588000": 3.1e8}):
+            out = screener._backfill_amount_from_bars(self._df())
+        row = out.set_index("code").loc["159915"]
+        self.assertEqual(row["amount"], 9.0e8)
+        self.assertFalse(bool(row["amount_is_proxy"]))
+
+    def test_no_history_does_not_invent_numbers(self):
+        from backend.engine import bar_store, screener
+        with patch.object(bar_store, "latest_settled_amounts", return_value={}):
+            out = screener._backfill_amount_from_bars(self._df())
+        self.assertEqual(out.set_index("code").loc["510050", "amount"], 0.0)
+
+    def test_backfill_keeps_liquidity_gate_alive(self):
+        """事故核心：成交额归零时门槛会把全市场砍光，兜底后必须还有标的能过。"""
+        from backend.engine import bar_store, screener
+        df = self._df()
+        df["amount"] = 0.0
+        with patch.object(bar_store, "latest_settled_amounts",
+                          return_value={"510050": 5.4e9, "588000": 3.1e8}):
+            out = screener._backfill_amount_from_bars(df)
+        self.assertEqual(int((out["amount"] >= 5e7).sum()), 2)
+
+
+class SinaPaginationTest(unittest.TestCase):
+    """修复 2：分页完整性 —— 可疑空页重试，掐断判定为失败而不是残缺市场。"""
+
+    def test_full_page_then_empty_is_truncation(self):
+        from backend.engine import etf_spot
+
+        def fake(page, **kw):
+            return [_sina_row(i) for i in range(100)] if page == 1 else []
+
+        with patch.object(etf_spot, "_sina_page", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "掐断"):
+                etf_spot.sina_spot()
+
+    def test_normal_final_partial_page_is_not_truncation(self):
+        from backend.engine import etf_spot
+
+        def fake(page, **kw):
+            return [_sina_row(i) for i in range(5)] if page == 1 else []
+
+        with patch.object(etf_spot, "_sina_page", side_effect=fake) as page:
+            out = etf_spot.sina_spot()
+        self.assertEqual(len(out), 5)
+        # 上一页不满页 → 空页就是列表结束，不得要求重试（事故前这里多打两次请求）
+        self.assertFalse(page.call_args_list[1].kwargs.get("retry_empty"))
+
+    def test_suspicious_empty_page_is_retried(self):
+        from backend.engine import etf_spot
+        seq = {"n": 0}
+
+        class _Resp:
+            def __init__(self, payload):
+                self._p = payload
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._p
+
+        def fake_get(url, params=None, timeout=None):
+            seq["n"] += 1
+            if seq["n"] == 2:            # 第一页首次为空，重试后拿到数据
+                return _Resp([_sina_row(1)])
+            return _Resp([])
+
+        with patch.object(etf_spot.requests, "get", side_effect=fake_get), \
+                patch.object(etf_spot.time, "sleep"):
+            out = etf_spot.sina_spot()
+        self.assertEqual(len(out), 1)
+        self.assertGreaterEqual(seq["n"], 2)
+
+
+class _FakeCollection:
+    def __init__(self, docs):
+        self.docs = docs
+        self.updates = []
+
+    def find_one(self, query):
+        return self.docs.get(query.get("_id"))
+
+    def update_one(self, query, update, upsert=False):
+        self.updates.append((query, update, upsert))
+        return SimpleNamespace(modified_count=1)
+
+
+class _FakeDB:
+    def __init__(self, docs=None):
+        self.coll = _FakeCollection(docs or {})
+
+    def __getitem__(self, name):
+        return self.coll
+
+
+class UniverseHighWaterTest(unittest.TestCase):
+    """修复 2 的第二道闸：条数明显少于历史高水位 → 判定截断，换源。"""
+
+    def test_throttled_partial_listing_is_rejected(self):
+        from backend.engine import screener
+        db = _FakeDB({"etf_universe:sina": {"_id": "etf_universe:sina", "max_rows": 1706}})
+        with patch("backend.db.get_db", return_value=db):
+            self.assertFalse(screener._universe_plausible(5, "sina"))
+            self.assertFalse(screener._universe_plausible(858, "sina"))
+
+    def test_full_listing_is_accepted_and_raises_the_mark(self):
+        from backend.engine import screener
+        db = _FakeDB({"etf_universe:sina": {"_id": "etf_universe:sina", "max_rows": 1000}})
+        with patch("backend.db.get_db", return_value=db):
+            self.assertTrue(screener._universe_plausible(1706, "sina"))
+        self.assertTrue(db.coll.updates, "新高水位必须写回")
+
+    def test_marks_are_per_source(self):
+        """不同源的全集大小不同，混用会互相误杀。"""
+        from backend.engine import screener
+        db = _FakeDB({"etf_universe:sina": {"_id": "etf_universe:sina", "max_rows": 1706}})
+        with patch("backend.db.get_db", return_value=db):
+            self.assertTrue(screener._universe_plausible(200, "tencent"))
+
+    def test_without_db_does_not_block(self):
+        from backend.engine import screener
+        with patch("backend.db.get_db", return_value=None):
+            self.assertTrue(screener._universe_plausible(3, "sina"))
+
+
+class ZeroCandidateVisibilityTest(unittest.TestCase):
+    """修复 3：零候选必须落库 + 告警，不再静默。"""
+
+    def _stub_df(self):
+        return pd.DataFrame({
+            "code": ["510050", "510300"],
+            "name": ["50ETF", "300ETF"],
+            "price": [3.0, 4.0],
+            "pct_chg": [0.1, -0.2],
+            "amount": [0.0, 0.0],
+        })
+
+    def test_no_candidates_is_persisted_and_alerted(self):
+        from backend.engine import bar_store, screener
+        saved, emitted = [], []
+
+        with patch.object(screener, "_fetch_spot_data", return_value=self._stub_df()), \
+                patch.object(screener, "_load_account_context",
+                             return_value=SimpleNamespace(available_cash=0.0,
+                                                          total_assets=0.0)), \
+                patch.object(screener, "_insert_screening_doc",
+                             side_effect=lambda doc, strict=False: saved.append(doc) or "id"), \
+                patch.object(bar_store, "latest_settled_amounts", return_value={}), \
+                patch("backend.db.get_db", return_value=None), \
+                patch("backend.config.get_config",
+                      return_value={"screening": {"instrument_types": ["etf_broad", "etf_sector"],
+                                                  "min_amount": 5e7, "enabled": True}}), \
+                patch("backend.alerts.emit", side_effect=lambda alerts: emitted.extend(alerts)):
+            doc = screener.run_screening(mode="real", save=True, return_result=True)
+
+        self.assertEqual(doc["result_status"], "no_candidates")
+        self.assertEqual(doc["save_status"], "saved")
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["result_status"], "no_candidates")
+        # 逐级剩余必须写进文档：只盯着「零候选」分不清是没机会还是行情坏了
+        funnel = {g["gate"]: g["remaining"] for g in doc["conditions"]["gate_funnel"]}
+        self.assertEqual(funnel.get("成交额≥5e+07"), 0)
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].key, "screening:no_candidates:real")
+        self.assertEqual(emitted[0].severity, "warning")
+        self.assertIn("成交额≥5e+07:0", emitted[0].detail)
+
+    def test_alert_is_rising_edge_and_resolved_on_success(self):
+        from backend.engine import screener
+        emitted, resolved = [], []
+        with patch("backend.alerts.emit", side_effect=lambda a: emitted.extend(a)), \
+                patch("backend.alerts.resolve", side_effect=lambda keys: resolved.extend(keys)):
+            screener._alert_no_candidates("sim", [("成交额≥5e+07", 0)], 100)
+            screener._resolve_no_candidates("sim")
+        self.assertEqual(emitted[0].key, "screening:no_candidates:sim")
+        self.assertEqual(resolved, ["screening:no_candidates:sim"])
+
+
+class QuickAnalysisRetryTest(unittest.TestCase):
+    """修复 4：一次 LLM 抖动不等于这只标的今天没有结论。"""
+
+    def _llm(self, reply):
+        class _L:
+            def __init__(self, model, **kw):
+                self.model = model
+
+            def invoke(self, prompt):
+                return SimpleNamespace(content=reply(self.model))
+        return _L
+
+    @staticmethod
+    def _patch_llm(factory):
+        # analyst.py 里是函数内局部导入（`from langchain_openai import ChatOpenAI`），
+        # 所以只能整模块替换 sys.modules；这样本地没装 langchain_openai 也能跑。
+        mod = types.ModuleType("langchain_openai")
+        mod.ChatOpenAI = factory
+        return patch.dict(sys.modules, {"langchain_openai": mod})
+
+    def test_empty_first_response_is_retried(self):
+        from backend.engine import analyst
+        calls = []
+
+        def reply(model):
+            calls.append(model)
+            return "" if len(calls) == 1 else '{"action": "持有", "confidence": 0.5}'
+
+        cfg = {"quick_model": "m1", "base_url": "u", "api_key": "k"}
+        with self._patch_llm(self._llm(reply)), patch("time.sleep"):
+            decision, model, err = analyst._invoke_quick_llm("p", cfg)
+        self.assertEqual(decision.get("action"), "持有")
+        self.assertEqual(model, "m1")
+        self.assertEqual(err, "")
+        self.assertEqual(len(calls), 2)
+
+    def test_garbage_first_response_is_retried(self):
+        from backend.engine import analyst
+        calls = []
+
+        def reply(model):
+            calls.append(model)
+            return "抱歉，我无法判断。" if len(calls) == 1 else '{"action": "卖出"}'
+
+        cfg = {"quick_model": "m1", "base_url": "u", "api_key": "k"}
+        with self._patch_llm(self._llm(reply)), patch("time.sleep"):
+            decision, model, err = analyst._invoke_quick_llm("p", cfg)
+        self.assertEqual(decision.get("action"), "卖出")
+        self.assertEqual(len(calls), 2)
+
+    def test_second_model_is_used_before_giving_up(self):
+        from backend.engine import analyst
+        calls = []
+
+        def reply(model):
+            calls.append(model)
+            return '{"action": "持有"}' if model == "m2" else ""
+
+        cfg = {"quick_model": "m1", "quick_model2": "m2",
+               "base_url": "u", "api_key": "k"}
+        with self._patch_llm(self._llm(reply)), patch("time.sleep"):
+            decision, model, err = analyst._invoke_quick_llm("p", cfg)
+        self.assertEqual(model, "m2")
+        self.assertEqual(calls, ["m1", "m1", "m2"])
+
+    def test_all_attempts_failing_still_reports_analysis_failure(self):
+        from backend.engine import analyst
+        cfg = {"quick_model": "m1", "base_url": "u", "api_key": "k"}
+        with self._patch_llm(self._llm(lambda m: "")), patch("time.sleep"):
+            decision, model, err = analyst._invoke_quick_llm("p", cfg)
+        self.assertIsNone(decision)
+        self.assertTrue(err)
+
+
+class EmailScopeTest(unittest.TestCase):
+    """修复 5：邮件必须写清「本次有没有做全市场选股」。"""
+
+    def test_no_scope_keeps_old_behaviour(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "sim", "模拟", "today")
+        self.assertIn("今日无买卖信号", html)
+        self.assertNotIn("未做全市场选股", html)
+
+    def test_screened_run_has_no_banner(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "real", "实盘", "today",
+                              {"screened": True, "queued": 15})
+        self.assertNotIn("未做全市场选股", html)
+
+    def test_watchlist_only_run_states_its_scope(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "sim", "模拟", "today",
+                              {"screened": False, "queued": 2})
+        self.assertIn("未做全市场选股", html)
+        self.assertIn("<b>2</b> 只标的", html)
+        self.assertIn("今日无买卖信号", html)
+
+    def test_llm_prompt_is_told_the_scope(self):
+        from backend.engine.email_sender import _scope_prompt_line
+        self.assertEqual(_scope_prompt_line(None), "")
+        self.assertEqual(_scope_prompt_line({"screened": True, "queued": 15}), "")
+        line = _scope_prompt_line({"screened": False, "queued": 2})
+        self.assertIn("没有做全市场选股", line)
+        self.assertIn("2 只标的", line)
+
+    def test_send_analysis_email_accepts_scope(self):
+        from backend.engine import email_sender
+        with patch.object(email_sender, "is_enabled", return_value=True), \
+                patch.object(email_sender, "_cfg", return_value={
+                    "sender": "s", "password": "p", "receiver": "r"}), \
+                patch.object(email_sender, "_smtp_send") as smtp:
+            email_sender.send_analysis_email(
+                [{"stock_code": "600519", "action": "持有", "reasoning": "综合评分" * 10}],
+                "sim", {"screened": False, "queued": 2})
+        self.assertIn("未做全市场选股", smtp.call_args.kwargs["html"])
+
+
+if __name__ == "__main__":
+    unittest.main()
