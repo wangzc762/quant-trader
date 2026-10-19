@@ -350,6 +350,18 @@ class PausedJobTest(unittest.TestCase):
         self.assertIsNone(svc._gate_for("daily_report"))
         self.assertIsNotNone(svc._gate_for("chip_monthly_check"))
 
+    def test_default_now_does_not_crash(self):
+        """省掉 now 时必须自己补当前时刻。
+
+        APScheduler 的 get_next_fire_time(start_date=None) 会直接
+        AttributeError: 'NoneType' object has no attribute 'microsecond'
+        —— 2026-10-19 生产验证时被这个默认路径绊到。
+        """
+        from backend import scheduler_service as svc
+        nxt = svc.next_fire_time("daily_report")
+        self.assertIsNotNone(nxt)
+        self.assertIsNone(svc.next_fire_time("nightly_backtest"))
+
 
 if __name__ == "__main__":
     unittest.main()

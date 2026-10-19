@@ -138,6 +138,10 @@ def next_fire_time(job_id: str, now=None):
     trigger = trigger_for_job(job_id)
     if trigger is None:
         return None
+    if now is None:
+        # APScheduler 的 get_next_fire_time 不接受 start_date=None（会 AttributeError），
+        # 调用方省掉 now 时在这里补一个当前时刻。
+        now = datetime.now(SHANGHAI)
     nxt = trigger.get_next_fire_time(None, now)
     gate = _gate_for(job_id)
     if gate is None or nxt is None:
