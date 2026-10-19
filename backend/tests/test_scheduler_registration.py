@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from backend.scheduler_service import SchedulerService, _job_enabled, _schedule_for
+from backend.jobs import SHANGHAI
 
 
 class RegistrationParamsTest(unittest.TestCase):
@@ -312,6 +313,42 @@ class PausedJobTest(unittest.TestCase):
         """展示层不该依赖私有名 —— 有公开读法才不会被反射式调用绕过。"""
         from backend import scheduler_service as svc
         self.assertEqual(set(svc.paused_jobs()), set(svc._paused_jobs()))
+
+    def test_gated_job_skips_to_the_day_it_will_really_run(self):
+        """带前置门的任务必须显示真正会执行的那一天。
+
+        chip_monthly_check 排期每天 16:30，但只在当月首个交易日执行；
+        2026-10-19 体检时任务中心显示「今天 16:30」，而今天是当月第 12 天。
+        """
+        from datetime import datetime
+        from backend import scheduler_service as svc
+        now = datetime(2026, 10, 19, 9, 0, tzinfo=SHANGHAI)
+        nxt = svc.next_fire_time("chip_monthly_check", now)
+        self.assertIsNotNone(nxt)
+        self.assertNotEqual(nxt.date(), now.date(),
+                            "非首个交易日不能显示当天执行")
+        from backend.jobs import is_first_trading_day_of_month
+        self.assertTrue(is_first_trading_day_of_month(nxt.date()),
+                        f"应跳到当月首个交易日，实得 {nxt}")
+
+    def test_gated_job_shows_today_when_today_is_the_first_trading_day(self):
+        from datetime import datetime
+        from backend import jobs, scheduler_service as svc
+        first = jobs.first_trading_day_of_month(2026, 11)
+        self.assertIsNotNone(first)
+        now = datetime(first.year, first.month, first.day, 9, 0, tzinfo=SHANGHAI)
+        nxt = svc.next_fire_time("chip_monthly_check", now)
+        self.assertEqual(nxt.date(), first, "首个交易日当天应显示当天 16:30")
+
+    def test_gate_does_not_leak_into_other_jobs(self):
+        """前置门只作用于声明它的任务，别把别人的展示也往后推。"""
+        from datetime import datetime
+        from backend import scheduler_service as svc
+        now = datetime(2026, 10, 19, 9, 0, tzinfo=SHANGHAI)
+        self.assertEqual(svc.next_fire_time("daily_report", now).date(),
+                         now.date())
+        self.assertIsNone(svc._gate_for("daily_report"))
+        self.assertIsNotNone(svc._gate_for("chip_monthly_check"))
 
 
 if __name__ == "__main__":

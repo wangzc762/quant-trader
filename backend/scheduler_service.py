@@ -99,19 +99,64 @@ def paused_jobs() -> set:
     return _paused_jobs()
 
 
+MAX_GATE_HOPS = 45
+
+
+def _gate_for(job_id: str):
+    """任务的前置执行条件；展示「下次执行」时必须一并满足。
+
+    chip_monthly_check 的排期是每天 16:30，但只在当月首个交易日真正执行。
+    只算 cron 的话，任务中心会一直显示一个会被前置门跳过的时刻
+    （2026-10-19 体检发现：显示「今天 16:30」，而今天不是当月首个交易日）。
+    """
+    try:
+        from backend import jobs as jobs_mod
+        job = jobs_mod.get_job(job_id)
+    except Exception as e:
+        logger.debug("读取任务 %s 前置条件失败: %s", job_id, e)
+        return None
+    if job is None or not getattr(job, "requires_first_trading_day", False):
+        return None
+    from backend.jobs import is_first_trading_day_of_month
+    return is_first_trading_day_of_month
+
+
 def next_fire_time(job_id: str, now=None):
-    """按**生产排期**算某任务的下一次执行时间；暂停或未排期返回 None。
+    """按**生产排期 + 前置门**算某任务的下一次执行时间；暂停或未排期返回 None。
 
     存在的意义：任务中心的「下次执行」必须和调度器真实行为一致。
     生产环境 API 进程里没有活的 APScheduler，回退计算时如果只调
     trigger_for_job，会把已暂停的任务（默认 nightly_backtest）算出一个
     永远等不到的时间点 —— 用户看到的是「明天 02:10 会跑」，而调度器
     根本没注册它。
+
+    同样的道理适用于带前置门的任务：排期命中但前置条件不满足时任务会
+    skipped（且不占用实例），所以展示必须往后跳到真正会执行的那一次。
     """
     if job_id in _paused_jobs():
         return None
     trigger = trigger_for_job(job_id)
-    return trigger.get_next_fire_time(None, now) if trigger else None
+    if trigger is None:
+        return None
+    nxt = trigger.get_next_fire_time(None, now)
+    gate = _gate_for(job_id)
+    if gate is None or nxt is None:
+        return nxt
+    hops = 0
+    while hops < MAX_GATE_HOPS and nxt is not None:
+        try:
+            if gate(nxt.date()):
+                return nxt
+        except Exception as e:
+            logger.debug("[%s] 前置条件判断失败，按排期原值展示: %s", job_id, e)
+            return nxt
+        nxt = trigger.get_next_fire_time(nxt, nxt)
+        hops += 1
+    if nxt is None:
+        return None
+    logger.warning("[%s] 向前推算 %d 次仍不满足前置条件，按排期原值展示",
+                   job_id, MAX_GATE_HOPS)
+    return nxt
 
 
 def _schedule_for(job_id: str) -> dict:
