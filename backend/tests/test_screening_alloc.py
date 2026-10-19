@@ -616,8 +616,13 @@ class TaskTruthTest(unittest.TestCase):
              "amount": 1000.0, "vol_ratio": 0.1, "pe": 20.0, "pb": 2.0,
              "total_mv": 1e9},
         ])
+        # 零候选文档自 2026-10-19 起会被落库（这正是那次事故的修复点），
+        # 而本用例只关心返回值语义 —— 必须掐掉写入，否则每跑一次测试套件
+        # 都会往生产的 screening_results 里塞两条夹具数据。
         with mock.patch.object(screener, "_fetch_spot_data", return_value=df), \
              mock.patch.object(screener, "_load_account_context", return_value=_ctx()), \
+             mock.patch.object(screener, "_insert_screening_doc",
+                               return_value="test-not-persisted"), \
              mock.patch("backend.config.get_config",
                         return_value={"screening": {"enabled": True,
                                                     "min_amount": 50_000_000}}):

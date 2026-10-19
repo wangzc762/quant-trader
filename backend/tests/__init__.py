@@ -1,0 +1,54 @@
+"""测试包：导入时切断一切**真实外发副作用**。
+
+为什么必须放在这里
+------------------
+套件本身不保证 hermetic，历史上已经真的漏出去过：
+
+1. `backend/alerts.py` 的 `_sender` 默认就是 `_send_email`（真 SMTP），而
+   `alerts.emit()` 在上升沿会真的发信。只要某个用例忘了打桩，跑一次测试就会
+   给用户发一封告警邮件（例如 `screener` 的「选股零候选」告警）。
+2. `backend/engine/screener.run_screening()` 默认 `save=True`，而「零候选也要
+   落库」的修复让以前「什么都没写」的路径开始写文档 —— 忘了打桩的用例会把
+   夹具文档写进生产 `screening_results`。
+
+`unittest discover` 会先导入本包，所以这里打的桩在整个测试进程里长期有效：
+`alerts.reset_state()` 只清告警状态，不会把 `_sender` 换回真发送函数。
+用例里显式 `set_sender(...)` / `patch.object(email_sender, "_smtp_send")`
+仍然照常生效 —— 本桩只保证「忘了打桩时不会打到真实通道」。
+
+已知限制：这里只拦邮件通道，**不拦 Mongo/SQLite 写入**。涉及落库的用例必须
+自己打桩（见 `test_screening_alloc.py::TaskTruthTest` 对 `_insert_screening_doc`
+的处理）。
+"""
+import os
+
+# 显式标记，便于在测试里断言「当前处于禁止外发模式」
+os.environ.setdefault("QUANT_TEST_NO_OUTBOUND_EMAIL", "1")
+
+
+def _noop_send(*_args, **_kwargs) -> bool:
+    """替代真实发送：一律返回成功，不做任何网络动作。"""
+    return True
+
+
+def _install_no_outbound_guard() -> None:
+    # 导入失败不能反过来弄坏测试收集（例如本地没装 langchain_openai）。
+    try:
+        from backend import alerts as alerts_mod
+        from backend.engine import email_sender as email_sender_mod
+    except Exception:  # pragma: no cover - 环境缺依赖时静默降级
+        return
+
+    # 1) 邮件底层：直连与 IPv4 兜底两条路都改成空实现
+    email_sender_mod._smtp_send = _noop_send
+    fallback = getattr(email_sender_mod, "_smtp_send_ipv4_fallback", None)
+    if fallback is not None:
+        email_sender_mod._smtp_send_ipv4_fallback = _noop_send
+
+    # 2) 告警通道：默认发送函数与默认 _sender 都指向空实现，
+    #    这样 `set_sender(None)`「恢复默认」也不会发信。
+    alerts_mod._send_email = _noop_send
+    alerts_mod._sender = _noop_send
+
+
+_install_no_outbound_guard()
