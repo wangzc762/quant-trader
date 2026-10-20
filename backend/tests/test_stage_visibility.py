@@ -144,6 +144,7 @@ class WarmupHonestyTest(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertEqual(out["failed"], 1)
         self.assertIn("没能补到最新", out["error"])
+        self.assertEqual(out["failed_codes"], ["600519(行情源限流)"][:10])
 
     def test_all_targets_fresh_reports_ok(self):
         with mock.patch("backend.config.get_watchlist",

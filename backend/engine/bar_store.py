@@ -522,6 +522,7 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     end = datetime.now().strftime("%Y-%m-%d")
     start = (datetime.now() - timedelta(days=365 * max(1, years) + 30)).strftime("%Y-%m-%d")
     done = failed = 0
+    failures: list[str] = []
     for code, itype in targets.items():
         try:
             first, last, _ = coverage(code)
@@ -537,9 +538,15 @@ def warmup(years: int = 3, refresh_stored: bool = True,
                 done += 1                       # 没变化但已是最新（多为上市不满 years 年）
             else:
                 failed += 1                     # 该更新却没更新
+                failures.append(f"{code}(停在 {new_last or '空'})")
+                # 这一步以前没有任何日志：台账只看到「N 只失败」，查不出是哪只、
+                # 停在哪天（2026-10-20 实测 000858 就这样被记成失败）。
+                logger.warning("预热 %s 未更新：库存仍停在 %s（行情源限流降级或"
+                               "跨源基准校验未通过都可能）", code, new_last or "空")
         except Exception as e:
             logger.warning("预热 %s 失败: %s", code, e)
             failed += 1
+            failures.append(f"{code}({str(e)[:40]})")
         time.sleep(0.1)          # 控速，别把行情源打限流
 
     # 库里其它标的（历次选股候选、图表按需拉的）只需补到最新，不用回填多年
@@ -584,8 +591,10 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     result = {"ok": ok, "warmed": done, "failed": failed,
               "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
     if not ok:
+        result["failed_codes"] = failures[:10]
         result["error"] = (f"{failed} 只跟踪标的的日线没能补到最新"
-                           f"（{done} 只成功；行情源限流/停牌/退市都可能）")
+                           f"（{done} 只成功；{'、'.join(failures[:3])}"
+                           f"{' 等' if len(failures) > 3 else ''}）")
     return result
 
 
