@@ -332,20 +332,21 @@ class RiskEngine:
         return True, None
 
     def _daily_loss_triggered_real(self, summary: dict) -> bool:
-        """基于「昨日 vs 今日账户权益」判断是否触发单日亏损熔断。
+        """用「最近一个已收盘交易日」的账户权益判断是否触发单日亏损熔断。
 
-        基准优先用 `account_equity_history`（现金 + 市值，空仓也有值），
-        退回 `daily_profit_loss`（只覆盖当前持仓，空仓时没有当日行）。
+        语义是「昨天亏超阈值 → 今天不新开仓」。为什么不用「今天 vs 昨天」：
+        盘前 08:50 出买入建议时，今天还没有任何市值/权益数据；要求「今天
+        有记录」等于让这道闸在盘前永远失效（fail-open）。
 
-        数据时效是这里的关键。`get_daily_pnl(days=2)` 的 days 是「取最近
-        两条记录」而不是「最近两天」；而 `price_sync.record_today_pnl` 只给
-        **当前持仓**写当天的行 —— 实盘空仓后一条也不写。于是表里最后两条
-        会停在很久以前：2026-10-20 实测取到 2026-07-17(2888.8) 与
-        2026-08-28(1632.4)，算出 -43.5% 的假单日亏损，把之后所有实盘买入
-        永久挡掉，连「未持有」这种真原因都被它的理由掩盖。
+        基准按优先级取两个来源：
+        1. `account_equity_history`：现金 + 市值，空仓也有值，2026-10-20 起
+           盘后写入；
+        2. `daily_profit_loss`：只覆盖当前持仓，实盘空仓后一行都没有 ——
+           这正是 2026-10-20 那次假熔断的来源（最后两条停在 07-17 与
+           08-28，算出 -43.5%），所以只作回退，且必须校验数据新鲜度。
 
-        所以只在「今天确有权益/市值记录」且「上一条记录在 4 天内（跨周末）」
-        时才判定；没有当日数据就说明没有依据，宁可不动熔断也不误杀。
+        最后一条记录必须够新（≤4 个自然日，跨周末/小长假），并与上一条
+        相邻；否则视为没有基准，宁可不熔断也不误杀。
         """
         try:
             from datetime import date as _date
@@ -353,43 +354,49 @@ class RiskEngine:
             from backend.mysql_db import get_daily_equity, get_daily_pnl
 
             today = _date.today()
-            for label, loader in (("账户权益快照", get_daily_equity),
-                                  ("daily_profit_loss", get_daily_pnl)):
+            for label, loader in (("账户权益", get_daily_equity),
+                                  ("持仓市值", get_daily_pnl)):
                 try:
                     records = loader(days=2)
                 except Exception:
                     continue
                 if len(records) < 2:
                     continue
-                today_row = records[-1]
-                prev_row = records[-2]
+                last_row, prev_row = records[-1], records[-2]
                 try:
-                    today_date = _date.fromisoformat(
-                        str(today_row.get("record_date"))[:10])
+                    last_date = _date.fromisoformat(
+                        str(last_row.get("record_date"))[:10])
                     prev_date = _date.fromisoformat(
                         str(prev_row.get("record_date"))[:10])
                 except (TypeError, ValueError):
                     logger.warning("实盘单日亏损熔断：%s 的日期无法解析，跳过", label)
                     continue
-                if today_date != today:
+                age = (today - last_date).days
+                if age < 0 or age > 4:
                     logger.warning(
-                        "实盘单日亏损熔断：%s 最新一条是 %s（不是今天），"
-                        "没有当日基准就不判当日亏损", label, today_date)
+                        "实盘单日亏损熔断：%s 最新一条是 %s（距今 %d 天），"
+                        "数据太旧，本次不判定", label, last_date, age)
                     continue
-                gap = (today_date - prev_date).days
-                if gap > 4:
+                if (last_date - prev_date).days > 4:
                     logger.warning(
-                        "实盘单日亏损熔断：%s 上一条是 %s，距今天 %d 天，"
-                        "不是相邻交易日，本次不触发", label, prev_date, gap)
+                        "实盘单日亏损熔断：%s 上一条是 %s，与 %s 不相邻，"
+                        "本次不判定", label, prev_date, last_date)
                     continue
-                today_val = float(today_row.get("total_assets")
-                                  or today_row.get("total_value") or 0)
+                last_val = float(last_row.get("total_assets")
+                                 or last_row.get("total_value") or 0)
                 prev_val = float(prev_row.get("total_assets")
                                  or prev_row.get("total_value") or 0)
                 if prev_val <= 0:
                     continue
-                daily_return = (today_val - prev_val) / prev_val
-                return daily_return <= -self.max_daily_loss_pct
+                daily_return = (last_val - prev_val) / prev_val
+                if daily_return <= -self.max_daily_loss_pct:
+                    logger.warning(
+                        "实盘单日亏损熔断触发：%s %s 由 %.2f 变为 %.2f"
+                        "（%.2f%% ≤ -%.2f%%），今日不新开仓",
+                        label, last_date, prev_val, last_val,
+                        daily_return * 100, self.max_daily_loss_pct * 100)
+                    return True
+                return False
             logger.debug("实盘单日亏损熔断：今日无可用权益基准，本次不触发")
             return False
         except Exception:

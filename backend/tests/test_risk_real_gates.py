@@ -133,6 +133,20 @@ class DailyEquityBasisTest(unittest.TestCase):
                _pnl(today, 9500.0)]
         self.assertTrue(self._triggered(equity=eq, pnl=pnl))
 
+    def test_yesterday_crash_blocks_today_without_today_row(self):
+        # 盘前 08:50 出买入建议时，今天不可能已有权益记录；
+        # 这时必须按「最近一个已收盘交易日」判断，否则这道闸永远失效。
+        today = date.today()
+        eq = [_equity(today - timedelta(days=2), 10000.0),
+              _equity(today - timedelta(days=1), 8000.0)]
+        self.assertTrue(self._triggered(equity=eq))
+
+    def test_yesterday_mild_drop_does_not_block(self):
+        today = date.today()
+        eq = [_equity(today - timedelta(days=2), 10000.0),
+              _equity(today - timedelta(days=1), 9900.0)]
+        self.assertFalse(self._triggered(equity=eq))
+
     def test_no_basis_at_all_does_not_trigger(self):
         self.assertFalse(self._triggered())
 
