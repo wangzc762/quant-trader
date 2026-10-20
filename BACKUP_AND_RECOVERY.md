@@ -1,0 +1,132 @@
+# 备份与恢复手册
+
+这份手册对应的是一次真实事故：**2026-09-16 之后一个月没有产生任何新备份，
+而系统每天只记一条 `backup_verify: skipped`，没有任何告警。** 现在的设计目标是
+「备份停跑或损坏时，一定有东西会响」，而不是「备份目录里有一个看起来很新的文件」。
+
+---
+
+## 1. 数据都在哪儿
+
+| 数据 | 位置 | 丢了会怎样 |
+| --- | --- | --- |
+| 实盘账本（持仓、成交、每日盈亏、账户汇总） | MySQL `home` 库（容器 `mysql`） | 实盘历史不可恢复 |
+| 配置、选股结果、日线缓存、新闻、回测结果、分析日志 | MongoDB `quant_trader`（容器 `quant-mongo`） | 选股/回测口径丢失，需重建 |
+| 模拟盘账本（信号、持仓、订单、净值） | SQLite `data/quant.db` | 模拟盘历史丢失 |
+| 调度台账（运行记录、告警状态、事件） | SQLite `data/scheduler.sqlite3` | 「任务跑没跑过」无法追溯 |
+| 生效配置（覆盖 config.yaml） | Mongo `user_config._id="settings"` | 见上一行（在 Mongo 备份里） |
+| 仓库内配置文件 | `config.yaml`、`docker-compose.yml`、`.env` | `.env` **不在备份包里**（只存键名清单） |
+
+> `.env` 装的是密钥，刻意不进备份包 —— 备份包可能被复制到别处。
+> 它需要你自己另存一份（密码管理器 / 离线介质）。
+
+---
+
+## 2. 每天自动发生什么
+
+| 时间 | 动作 | 失败时会怎样 |
+| --- | --- | --- |
+| 01:30（宿主 cron） | `scripts/backup.sh` 产出 `data/backups/<日期>/quant-<时间戳>.tar.gz` + `.sha256` | 写 `data/backups/backup.log`；第二天 02:00 校验会用「备份过期」判失败 |
+| 02:00（调度器） | 任务 `backup_verify`：找最新**数据文件**、比对 `.sha256`、检查时效 | 记 `failed` → `rule_backup_failure` 发 **CRITICAL** 告警邮件 |
+| 每月 1 日 04:00（宿主 cron） | `scripts/restore_drill.sh` 把最新包恢复到临时库并对照行数 | 写 `data/backups/restore_drill.log`，退出码非 0 |
+
+`backup_verify` 的三个关键判据（都是踩过的坑）：
+
+1. **只认数据文件**（`.tar.gz` / `.sql` / `.db` / `.archive` …）。备份目录里还有
+   `.sha256` 边车和 `manifest.json`，按 mtime 取「最新文件」会取到边车 ——
+   验证就变成验证一个几百字节的文本。
+2. **有边车就比对摘要**，能发现「文件还在但内容坏了」。
+3. **时效**：最新备份超过 `BACKUP_MAX_AGE_HOURS`（默认 48 小时）直接判失败。
+   这条是用来抓「备份脚本悄悄停了」的，也是这次事故的核心。
+
+保留策略：`scripts/backup.sh` 保留最近 **14 天**，且**只有本次成功才清理**历史
+（失败时绝不动旧备份）。
+
+---
+
+## 3. 手工操作
+
+```bash
+# 立刻做一次备份（大约 3 秒，产出 ~8MB）
+cd /home/wzc/code/quant-trader && bash scripts/backup.sh
+
+# 看看包里有什么
+tar -tzf data/backups/<日期>/quant-<时间戳>.tar.gz
+tar -xzOf data/backups/<日期>/quant-<时间戳>.tar.gz ./manifest.json | head -40
+
+# 校验摘要
+cd data/backups/<日期> && sha256sum -c quant-<时间戳>.tar.gz.sha256
+
+# 手工跑一次 backup_verify（会写一条台账，便于确认闭环）
+docker exec -w /app quant-backend python -c "
+from backend import job_defs; job_defs.register_all()
+from backend.jobs import run_job
+print(run_job('backup_verify', {'dry_run': False}, trigger_type='manual', allow_rerun=True))"
+
+# 恢复演练（安全：只恢复进 <db>_restorecheck，跑完自动删临时库）
+bash scripts/restore_drill.sh
+```
+
+---
+
+## 4. 真的需要恢复时
+
+> 原则：**先在临时库恢复、核对无误，再动生产。** 直接往生产库灌包是不可逆的。
+
+### 4.1 解包
+
+```bash
+mkdir -p /tmp/restore && cd /tmp/restore
+tar -xzf /home/wzc/code/quant-trader/data/backups/<日期>/quant-<时间戳>.tar.gz
+ls -l     # mysql.sql / mongo-quant_trader.archive.gz / quant.db / scheduler.sqlite3 / manifest.json
+```
+
+### 4.2 MySQL（`home` 库）
+
+`mysql.sql` 是用 `--databases` 导出的，**内含 `CREATE DATABASE home` + `USE home`
+与逐表 `DROP TABLE IF EXISTS`** —— 直接灌会覆盖生产库。两种用法：
+
+```bash
+# (a) 先灌到临时库核对（推荐）
+sed 's/`home`/`home_restorecheck`/g' mysql.sql > restore.sql
+docker cp restore.sql mysql:/tmp/restore.sql
+docker exec mysql sh -c 'exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD" < /tmp/restore.sql'
+# 核对行数后再决定是否切换…
+
+# (b) 直接恢复生产（确认过才做）
+docker cp mysql.sql mysql:/tmp/home.sql
+docker exec mysql sh -c 'exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD" < /tmp/home.sql'
+```
+
+### 4.3 MongoDB（`quant_trader`）
+
+```bash
+docker cp mongo-quant_trader.archive.gz quant-mongo:/tmp/r.archive.gz
+set -a; . <(tr -d '\r' < .env); set +a        # .env 是 CRLF，必须去掉 \r
+docker exec quant-mongo sh -c 'exec mongorestore --drop -u "$MONGODB_USERNAME" \
+  -p "$MONGODB_PASSWORD" --authenticationDatabase admin \
+  --nsFrom "quant_trader.*" --nsTo "quant_trader.*" --archive=/tmp/r.archive.gz --gzip'
+```
+`--drop` 会删掉目标库里同名集合里的旧数据；不想覆盖就先恢复成
+`--nsTo "quant_trader_restorecheck.*"` 再核对。
+
+### 4.4 SQLite（`quant.db` / `scheduler.sqlite3`）
+
+```bash
+docker stop quant-backend quant-scheduler
+cp data/quant.db /tmp/quant.db.bak
+cp /tmp/restore/quant.db data/quant.db
+rm -f data/quant.db-wal data/quant.db-shm        # 旧 WAL 必须一起删，否则回滚污染
+docker start quant-backend quant-scheduler
+```
+
+---
+
+## 5. 出问题时的排查顺序
+
+1. `data/backups/backup.log` 有没有今天的记录？没有 → cron 没跑（`crontab -l`、
+   `systemctl is-active cron`）。
+2. 有记录但失败 → 看日志里那一步（脚本会打印捕获到的 stderr）。
+3. `backup_verify` 报「超过阈值」→ 脚本停了，别只看文件在不在。
+4. `backup_verify` 报「摘要不匹配」→ 文件损坏（磁盘/拷贝问题），换一份旧包并查盘。
+5. 告警邮件没收到 → `GET /api/scheduler/alerts` 看是否有 active；`docker logs quant-scheduler | grep 告警`。
