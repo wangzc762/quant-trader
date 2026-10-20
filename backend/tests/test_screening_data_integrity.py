@@ -401,5 +401,39 @@ class EmailScopeTest(unittest.TestCase):
         self.assertIn("未做全市场选股", smtp.call_args.kwargs["html"])
 
 
+class QuietSignalsTest(unittest.TestCase):
+    """「无买卖信号」时不能把持有/被降级的观点一起吞掉。"""
+
+    def test_downgraded_sell_is_disclosed(self):
+        from backend.engine.email_sender import _template_html
+        sigs = [{"stock_code": "511130", "action": "持有",
+                 "reasoning": "［自动降级］该标的无持仓，卖出建议降级为持有"}]
+        html = _template_html([], sigs, "real", "实盘", "today")
+        self.assertIn("今日无买卖信号", html)
+        self.assertIn("511130", html)
+        self.assertIn("没有该持仓", html)
+
+    def test_plain_hold_is_listed_as_observation(self):
+        from backend.engine.email_sender import _template_html
+        sigs = [{"stock_code": "600519", "action": "持有",
+                 "reasoning": "技术综合评分 0.47，位于中性区间"}]
+        html = _template_html([], sigs, "sim", "模拟", "today")
+        self.assertIn("600519", html)
+        self.assertIn("未到买卖点", html)
+
+    def test_no_signals_at_all_has_no_section(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "sim", "模拟", "today")
+        self.assertIn("今日无买卖信号", html)
+        self.assertNotIn("观察记录", html)
+
+    def test_code_is_escaped(self):
+        from backend.engine.email_sender import _quiet_signals_html
+        html = _quiet_signals_html([{"stock_code": "<script>x</script>",
+                                     "action": "持有", "reasoning": ""}])
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+
 if __name__ == "__main__":
     unittest.main()

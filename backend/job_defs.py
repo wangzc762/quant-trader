@@ -526,10 +526,14 @@ def _job_backup_verify(ctx):
 
     stages = {}
     if not dst:
-        stages["backup"] = {"status": "skipped", "critical": False,
-                            "detail": "未配置 BACKUP_TARGET，跳过"}
-        return JobResult(status="skipped", summary={"stages": stages},
-                         warnings=["BACKUP_TARGET 未配置"])
+        # 「没配 = 跳过」正是这件事能藏一个月的原因：一个每天 skipped 的任务
+        # 在台账里跟健康长一个样，没人会去看。没有备份目标等于没有备份，
+        # 所以这里报 partial（非 critical，但会让 backup_failure 规则发告警），
+        # 让配置漂移立刻变成看得见的红灯。
+        stages["backup"] = {"status": "failed", "critical": False,
+                            "detail": "未配置 BACKUP_TARGET：无法验证备份，等于没有备份"}
+        return JobResult(status="partial", summary={"stages": stages},
+                         warnings=["BACKUP_TARGET 未配置：备份验证无法进行"])
 
     if dry_run:
         return JobResult(status="succeeded",

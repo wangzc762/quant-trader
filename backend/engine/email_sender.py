@@ -329,6 +329,9 @@ def _template_html(actionable: list, all_sigs: list,
           <p style="line-height:1.8">AI 分析完成，本次分析范围内没有达标的买入或卖出机会。<br>
           <b>保持观望也是一种策略</b>——不冲动操作，等待更明确的机会，是优秀投资者的习惯。</p>
         </div>"""
+        # 「无买卖信号」不等于「什么都没发生」：被自动降级的卖出观点、
+        # 以及明确给出持有判断的标的，都应该让用户看见，否则信息被吞掉。
+        body += _quiet_signals_html(all_sigs)
     else:
         cards = ""
         for s in actionable:
@@ -400,6 +403,41 @@ def _template_html(actionable: list, all_sigs: list,
         </div>"""
 
     return _wrap(body, mode_label, today, scope)
+
+
+def _quiet_signals_html(all_sigs: list) -> str:
+    """「无买卖信号」时，把持有/被降级的观察也列出来。
+
+    空仓时模型给出的卖出会被自动降级为持有（没有东西可卖）。如果只按
+    买卖动作筛选，用户看到的就只有「今日无买卖信号」，而实际上模型对这
+    几只标的是有明确观点的 —— 信息被吞掉了，这才会有「为什么没有信号」。
+    """
+    from html import escape
+
+    items = []
+    for s in all_sigs:
+        action = str(s.get("action") or "")
+        reason = str(s.get("reasoning") or "")
+        if action not in ("持有", "卖出"):
+            continue
+        if "自动降级" in reason:
+            note = "模型给出卖出观点，但账户没有该持仓，已自动降级为持有"
+        elif action == "卖出":
+            note = "卖出观点，风控拦截：%s" % (s.get("reject_reason") or "未通过风控")
+        else:
+            note = "持有，未到买卖点"
+        code = escape(str(s.get("stock_code", "")))
+        name = escape(str(s.get("candidate_name") or s.get("holding_name") or ""))
+        label = f"{name} {code}".strip() if name else code
+        items.append(f"<li><b>{label}</b>：{escape(note)}</li>")
+
+    if not items:
+        return ""
+    return ('<div style="margin-top:8px;padding:16px 20px;background:#f8f9fa;'
+            'border-radius:8px;border-left:4px solid #b2bec3">'
+            '<b style="color:#636e72">其余标的的观察记录</b>'
+            '<ul style="margin:10px 0 0;color:#555;font-size:14px;line-height:1.9">'
+            + "".join(items) + "</ul></div>")
 
 
 def _scope_prompt_line(scope: dict | None) -> str:

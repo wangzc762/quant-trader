@@ -61,11 +61,17 @@ class BackupVerifyTest(unittest.TestCase):
             return _job_backup_verify({"dry_run": False})
 
     # ── 基础 ────────────────────────────────────────────────────────────
-    def test_skips_without_target(self):
+    def test_unconfigured_target_is_visible_not_skipped(self):
+        # 「没配就跳过」会让漏配看起来像健康状态（2026-09 藏了一个月），
+        # 所以必须报 partial，让 backup_failure 告警规则抓到。
         with patch.dict(os.environ, {**self.env, "BACKUP_TARGET": ""}, clear=False):
             result = _job_backup_verify({"dry_run": False})
-        self.assertEqual(result.status, "skipped")
+        self.assertEqual(result.status, "partial")
+        self.assertNotEqual(result.status, "skipped")
         self.assertIn("BACKUP_TARGET 未配置", result.warnings[0])
+        stage = result.summary["stages"]["backup"]
+        self.assertEqual(stage["status"], "failed")
+        self.assertIn("等于没有备份", stage["detail"])
 
     def test_missing_dir_fails(self):
         with patch.dict(os.environ, {**self.env, "BACKUP_TARGET": os.path.join(self.tmp, "nope")},
