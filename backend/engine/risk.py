@@ -161,27 +161,38 @@ class RiskEngine:
             return False, (f"置信度 {signal.confidence:.2f} 低于"
                            f"{'卖出' if signal.action == Action.SELL else '买入'}阈值 {gate}")
 
-        # 3. 单日亏损熔断（实盘版）
-        if self._daily_loss_triggered_real(summary or {}):
-            return False, "实盘单日亏损超限，建议今日停止交易"
+        # 3. 卖出：先问「有没有东西可卖」，再查停牌，然后放行。
+        #    这个顺序很要紧。单日亏损熔断原来排在「未持有」检查之前，于是
+        #    空仓卖出被记成「实盘单日亏损超限」—— 原因和事实不符（2026-10-20
+        #    511130/511090 两笔就是这样被误记的）。而熔断本身也只该拦新开仓：
+        #    拦住卖出会把人锁在下跌里（与 enforce_floor「卖出绝不降级」、
+        #    大盘择时只拦买入同一个原则）。
+        if signal.action == Action.SELL:
+            ok, why = self._check_sell_real(signal, holdings)
+            if not ok:
+                return False, why
+            ok, why = self._check_tradable(signal)
+            if not ok:
+                return False, why
+            return True, None
 
-        # 4. 停牌：买卖都挡。实盘这条路更要紧 —— 止损被生成、被通知、被记进
+        # 4. 单日亏损熔断（实盘版）：只拦新开仓
+        if self._daily_loss_triggered_real(summary or {}):
+            return False, "实盘单日亏损超限，建议今日停止买入"
+
+        # 5. 停牌：买入也要挡。实盘这条路更要紧 —— 止损被生成、被通知、被记进
         #    待办，人以为已经跑掉了，实际根本挂不进单。
         ok, why = self._check_tradable(signal)
         if not ok:
             return False, why
 
-        # 5. 大盘择时：市场转弱时不开新仓（卖出/止损不受影响）。
+        # 6. 大盘择时：市场转弱时不开新仓。
         #    这条原来只在模拟盘那边有，实盘漏了 —— 而实盘才是真金白银。
-        if signal.action == Action.BUY:
-            ok, why = self._check_market_regime()
-            if not ok:
-                return False, why
+        ok, why = self._check_market_regime()
+        if not ok:
+            return False, why
 
-        if signal.action == Action.BUY:
-            return self._check_buy_real(signal, holdings, summary or {})
-        else:
-            return self._check_sell_real(signal, holdings)
+        return self._check_buy_real(signal, holdings, summary or {})
 
     def calc_buy_quantity_real(self, code: str, price: float,
                                 holdings: list[dict],
@@ -321,15 +332,47 @@ class RiskEngine:
         return True, None
 
     def _daily_loss_triggered_real(self, summary: dict) -> bool:
-        """基于 MySQL 昨日 vs 今日市值判断是否触发单日亏损熔断。"""
+        """基于 MySQL 昨日 vs 今日市值判断是否触发单日亏损熔断。
+
+        数据时效是这里的关键。`get_daily_pnl(days=2)` 的 days 是「取最近
+        两条记录」而不是「最近两天」；而 `price_sync.record_today_pnl` 只给
+        **当前持仓**写当天的行 —— 实盘空仓后一条也不写。于是表里最后两条
+        会停在很久以前：2026-10-20 实测取到 2026-07-17(2888.8) 与
+        2026-08-28(1632.4)，算出 -43.5% 的假单日亏损，把之后所有实盘买入
+        永久挡掉，连「未持有」这种真原因都被它的理由掩盖。
+
+        所以只在「今天确有市值记录」且「上一条记录在 4 天内（跨周末）」时
+        才判定；没有当日数据就说没有依据，宁可不动熔断也不误杀。
+        """
         try:
+            from datetime import date as _date
+
             from backend.mysql_db import get_daily_pnl
+
             records = get_daily_pnl(days=2)
             if len(records) < 2:
                 return False
             # records 按日期升序排列（get_daily_pnl 返回 reversed）
             yesterday_row = records[-2]
             today_row = records[-1]
+            today = _date.today()
+            try:
+                today_date = _date.fromisoformat(str(today_row.get("record_date"))[:10])
+                prev_date = _date.fromisoformat(str(yesterday_row.get("record_date"))[:10])
+            except (TypeError, ValueError):
+                logger.warning("实盘单日亏损熔断：盈亏记录日期无法解析，跳过判定")
+                return False
+            if today_date != today:
+                logger.warning(
+                    "实盘单日亏损熔断：daily_profit_loss 最新一条是 %s（不是今天），"
+                    "没有当日市值就不判当日亏损，本次不触发", today_date)
+                return False
+            gap = (today_date - prev_date).days
+            if gap > 4:
+                logger.warning(
+                    "实盘单日亏损熔断：上一条盈亏记录是 %s，距今天 %d 天，"
+                    "不是相邻交易日，本次不触发", prev_date, gap)
+                return False
             yesterday_val = float(yesterday_row.get("total_value") or 0)
             today_val = float(today_row.get("total_value") or 0)
             if yesterday_val <= 0:

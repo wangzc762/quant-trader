@@ -1,0 +1,162 @@
+"""实盘风控的两条硬边界：熔断的数据时效、空仓卖出的降级。
+
+背景（2026-10-20）：一封实盘邮件里出现两个「卖出」信号，而账户当时空仓。
+追下去发现两件事：
+
+1. 单日亏损熔断拿 `daily_profit_loss` 的最后两条记录当「昨日 / 今日」，
+   但 `get_daily_pnl(days=2)` 的 days 是「取几条」不是「取几天」；实盘
+   空仓后 `price_sync.record_today_pnl` 不再写行，最后两条停在
+   2026-07-17(2888.8) 与 2026-08-28(1632.4)，算出 -43.5% 的假单日亏损，
+   把之后所有实盘**买入**永久挡掉。
+2. 「未持有」检查排在熔断之后，于是空仓卖出被记成「实盘单日亏损超限」，
+   原因与事实不符，用户看到的提示是错的。
+
+修法：熔断只在「今天确有市值记录」且「上一条在相邻交易日内」时判定；
+卖出先验「有没有东西可卖」，熔断只拦新开仓；空仓卖出在信号层降为持有。
+
+跑法：docker exec quant-backend python -m unittest discover backend/tests -v
+"""
+import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
+
+from backend.engine import signal_history
+from backend.engine.risk import RiskEngine
+from backend.models import Action, Signal
+
+
+def _sig(action=Action.BUY, code="511130", conf=0.9):
+    return Signal(stock_code=code, action=action, confidence=conf,
+                  risk_score=0.5, reasoning="测试")
+
+
+def _pnl(day, value):
+    return {"record_date": day, "total_value": value}
+
+
+class DailyLossFreshnessTest(unittest.TestCase):
+    """没有当日数据就不判当日亏损 —— 宁可不熔断，也不误杀。"""
+
+    def setUp(self):
+        self.engine = RiskEngine()
+
+    def _triggered(self, records):
+        with patch("backend.mysql_db.get_daily_pnl", return_value=records):
+            return self.engine._daily_loss_triggered_real({})
+
+    def test_stale_records_do_not_trigger(self):
+        # 生产实际的两条记录：两个月前，中间还断了 42 天
+        recs = [_pnl(date(2026, 7, 17), 2888.8), _pnl(date(2026, 8, 28), 1632.4)]
+        self.assertFalse(self._triggered(recs), "陈旧记录不能算成单日亏损")
+
+    def test_today_vs_yesterday_triggers(self):
+        today = date.today()
+        recs = [_pnl(today - timedelta(days=1), 10000.0), _pnl(today, 9500.0)]
+        self.assertTrue(self._triggered(recs))
+
+    def test_small_drop_does_not_trigger(self):
+        today = date.today()
+        recs = [_pnl(today - timedelta(days=1), 10000.0), _pnl(today, 9950.0)]
+        self.assertFalse(self._triggered(recs))
+
+    def test_weekend_gap_still_triggers(self):
+        # 周一 vs 上周五：间隔 3 天，仍是相邻交易日
+        today = date.today()
+        recs = [_pnl(today - timedelta(days=3), 10000.0), _pnl(today, 9000.0)]
+        self.assertTrue(self._triggered(recs))
+
+    def test_big_gap_does_not_trigger(self):
+        today = date.today()
+        recs = [_pnl(today - timedelta(days=10), 10000.0), _pnl(today, 5000.0)]
+        self.assertFalse(self._triggered(recs), "中间缺了 10 天，不是相邻交易日")
+
+    def test_single_record_does_not_trigger(self):
+        self.assertFalse(self._triggered([_pnl(date.today(), 10000.0)]))
+
+    def test_unparseable_date_does_not_trigger(self):
+        recs = [_pnl("坏日期", 1.0), _pnl(date.today(), 10000.0)]
+        self.assertFalse(self._triggered(recs))
+
+    def test_zero_yesterday_value_does_not_trigger(self):
+        today = date.today()
+        recs = [_pnl(today - timedelta(days=1), 0.0), _pnl(today, 10000.0)]
+        self.assertFalse(self._triggered(recs))
+
+
+class SellBeforeBreakerTest(unittest.TestCase):
+    """空仓卖出的理由必须说真话；熔断只拦新开仓。"""
+
+    def setUp(self):
+        self.engine = RiskEngine()
+        self._saved = (RiskEngine._check_tradable,
+                       RiskEngine._check_market_regime,
+                       RiskEngine._daily_loss_triggered_real)
+        RiskEngine._check_tradable = lambda self, s: (True, None)
+        RiskEngine._check_market_regime = lambda self: (True, None)
+
+    def tearDown(self):
+        (RiskEngine._check_tradable,
+         RiskEngine._check_market_regime,
+         RiskEngine._daily_loss_triggered_real) = self._saved
+
+    def test_unheld_sell_reason_is_truthful_even_if_breaker_armed(self):
+        RiskEngine._daily_loss_triggered_real = lambda self, s: True
+        ok, why = self.engine.check_signal_real(_sig(Action.SELL), [], {})
+        self.assertFalse(ok)
+        self.assertIn("未持有", why)
+        self.assertNotIn("单日亏损", why,
+                         "空仓卖出不能被记成单日亏损超限")
+
+    def test_breaker_blocks_buy(self):
+        RiskEngine._daily_loss_triggered_real = lambda self, s: True
+        ok, why = self.engine.check_signal_real(
+            _sig(Action.BUY), [],
+            {"available_cash": 1e6, "total_investment": 1e6})
+        self.assertFalse(ok)
+        self.assertIn("停止买入", why)
+
+    def test_breaker_does_not_block_held_sell(self):
+        """熔断拦住卖出会把人锁在下跌里。"""
+        RiskEngine._daily_loss_triggered_real = lambda self, s: True
+        holdings = [{"stock_code": "511130", "count": 100, "avg_cost": 100.0}]
+        ok, why = self.engine.check_signal_real(_sig(Action.SELL), holdings, {})
+        self.assertTrue(ok, f"熔断不该拦卖出：{why}")
+
+    def test_held_sell_passes(self):
+        RiskEngine._daily_loss_triggered_real = lambda self, s: False
+        holdings = [{"stock_code": "511130", "count": 100, "avg_cost": 100.0}]
+        ok, why = self.engine.check_signal_real(_sig(Action.SELL), holdings, {})
+        self.assertTrue(ok, why)
+
+    def test_hold_signal_always_passes(self):
+        RiskEngine._daily_loss_triggered_real = lambda self, s: True
+        ok, why = self.engine.check_signal_real(_sig(Action.HOLD, conf=0.1), [], {})
+        self.assertTrue(ok, why)
+
+
+class UnheldSellDowngradeTest(unittest.TestCase):
+    """空仓卖出在信号层降为持有：不再进邮件的买卖信号区。"""
+
+    def test_unheld_sell_becomes_hold(self):
+        action, note = signal_history.downgrade_unheld_sell("卖出", False)
+        self.assertEqual(action, "持有")
+        self.assertIn("未持有", note)
+
+    def test_held_sell_kept(self):
+        self.assertEqual(signal_history.downgrade_unheld_sell("卖出", True),
+                         ("卖出", ""))
+
+    def test_buy_and_hold_untouched(self):
+        for a in ("买入", "持有"):
+            self.assertEqual(signal_history.downgrade_unheld_sell(a, False),
+                             (a, ""))
+
+    def test_enum_action_supported(self):
+        """踩过坑：传 Action 枚举时 str() 是 "Action.SELL"。"""
+        action, note = signal_history.downgrade_unheld_sell(Action.SELL, False)
+        self.assertEqual(action, "持有")
+        self.assertTrue(note)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -124,6 +124,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     from backend.engine.risk import RiskEngine
     from backend.engine.screener import run_screening, get_latest_screening
     from backend.engine.progress import start_task, update_step, update_total, finish_task, fail_task
+    from backend.engine import signal_history
     from backend.ws import broadcast
     from backend.config import get_watch_codes
     from backend.models import Action
@@ -287,6 +288,17 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                 update_step(code, "error", "模型分析失败，请查看日志", mode=mode)
                 broadcast({"type": "signal", "data": sig_dict})
                 return
+            # 空仓标的没有「卖出」可言 —— 卖出是「这只标的值不值得持有」的
+            # 观点，不是处置指令。留着它只会在邮件里生成一条永远无法执行的
+            # 卖出（2026-10-20 511130/511090 空仓卖出还被风控记成
+            # 「实盘单日亏损超限」）。未持有时降为持有，判断留在理由里。
+            if mode == "real" and signal.action == Action.SELL:
+                final_action, note = signal_history.downgrade_unheld_sell(
+                    signal.action.value, _norm_code(code) in holding_codes)
+                if note:
+                    signal.action = Action.HOLD
+                    signal.reasoning = note + signal.reasoning
+                    logger.warning(f"[real] {code} {note}")
             # 实盘/模拟分路风控
             if mode == "real":
                 passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)
