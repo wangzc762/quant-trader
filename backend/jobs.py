@@ -250,8 +250,12 @@ def run_job(job_id: str, context: Optional[dict] = None, *,
     # 前置条件：当月首个交易日门（§7.2）。
     # 刻意放在 start_run 之前：不满足就**不占用** occurrence，
     # 否则本月剩下的日子全被判成重复触发（见 Job.requires_first_trading_day）。
-    # 手动触发同样受此约束 —— 月检跑在错的日期上只会产出错的口径。
-    if job.requires_first_trading_day and not dry_run:
+    #
+    # 例外：调用方**显式给了 occurrence_key** 时视为运维补跑（catch-up）。
+    # 11-02 那次如果因为数据库抖动失败了，11-03 必须还能手工重试 ——
+    # 否则整月又失去覆盖，而这正是这个门要防的事。
+    catchup = bool(occurrence_key)
+    if job.requires_first_trading_day and not dry_run and not catchup:
         today = datetime.now(SHANGHAI).date()
         try:
             if not is_first_trading_day_of_month(today):
@@ -266,7 +270,7 @@ def run_job(job_id: str, context: Optional[dict] = None, *,
     occ = occurrence_key or occurrence_key_for(
         job_id, mode=job.mode, granularity=job.occurrence_granularity)
     ctx.update({"job_id": job_id, "mode": job.mode, "occurrence_key": occ,
-                "trigger_type": trigger_type})
+                "catchup": catchup, "trigger_type": trigger_type})
 
     try:
         run_id = st.start_run(

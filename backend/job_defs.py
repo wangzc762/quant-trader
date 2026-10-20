@@ -617,12 +617,15 @@ def _job_chip_monthly_check(ctx):
     requires_first_trading_day）。这里保留自检是为了手动/CLI 触发也走同一口径 ——
     但**调度路径绝不能再依赖这里返回 skipped**：任务体一返回就说明 occurrence
     已经落库，本月再也不会重试（2026-10 整整一个月没跑就是这么来的）。
+    运维补跑（`ctx["catchup"]`，即显式指定 occurrence_key）允许在任何交易日执行，
+    否则首个交易日跑失败后整月就没人能补。
     """
     from backend.jobs import is_first_trading_day_of_month
     from backend.scheduler import run_chip_monthly_check
 
     today = datetime.now(SHANGHAI).date()
-    if not ctx.get("dry_run") and not is_first_trading_day_of_month(today):
+    if (not ctx.get("dry_run") and not ctx.get("catchup")
+            and not is_first_trading_day_of_month(today)):
         return JobResult(
             status="skipped",
             summary={"reason": "今天不是当月首个交易日", "date": str(today)},

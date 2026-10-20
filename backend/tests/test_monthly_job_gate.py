@@ -108,6 +108,46 @@ class MonthlyGateTest(unittest.TestCase):
                         "否则又会走回「任务体 skipped 吞掉整月」的老路")
         self.assertEqual(job.occurrence_granularity, "monthly")
 
+    def test_explicit_occurrence_is_a_catchup_and_bypasses_the_gate(self):
+        """显式指定 occurrence_key = 运维补跑：首个交易日跑挂了，隔天还能重试。"""
+        when = datetime(2026, 10, 9, 10, 0, tzinfo=SHANGHAI)
+        caught = {}
+
+        def _func(ctx):
+            caught.update(ctx)
+            return JobResult(status="succeeded", summary={"ran": True})
+
+        with mock.patch.dict(jobs._REGISTRY,
+                             {TEST_JOB_ID: Job(job_id=TEST_JOB_ID, func=_func,
+                                               occurrence_granularity="monthly",
+                                               requires_first_trading_day=True)}), \
+             mock.patch.object(jobs, "is_first_trading_day_of_month", return_value=False), \
+             mock.patch.object(jobs, "datetime") as dt:
+            dt.now.return_value = when
+            result = jobs.run_job(TEST_JOB_ID, {}, trigger_type="manual",
+                                  occurrence_key=f"{TEST_JOB_ID}:202610:catchup",
+                                  store=self.store)
+
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(len(self.store.started), 1)
+        self.assertEqual(self.store.started[0][1], f"{TEST_JOB_ID}:202610:catchup")
+        self.assertTrue(caught.get("catchup"), "补跑必须在 ctx 里标记出来，任务体才能放行")
+
+    def test_scheduled_run_is_not_a_catchup(self):
+        caught = {}
+
+        def _func(ctx):
+            caught.update(ctx)
+            return JobResult(status="succeeded", summary={"ran": True})
+
+        with mock.patch.dict(jobs._REGISTRY,
+                             {TEST_JOB_ID: Job(job_id=TEST_JOB_ID, func=_func,
+                                               occurrence_granularity="monthly",
+                                               requires_first_trading_day=True)}):
+            self._run(first=True)
+        self.assertFalse(caught.get("catchup", False),
+                         "调度触发不得被当成补跑，否则日子门形同虚设")
+
 
 class MonthlyMissedRuleTest(unittest.TestCase):
     """漏跑一个月的兜底告警（与上面的门配套）。"""
