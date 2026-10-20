@@ -432,13 +432,31 @@ def _job_daily_report(ctx):
 # ── 备份校验 ────────────────────────────────────────────────────────────────
 
 def _job_backup_verify(ctx):
-    """必须验证备份可读，而不只是创建了文件（§7.1）。"""
-    import os
+    """必须验证备份可读，而不只是创建了文件（§7.1）。
+
+    2026-10 的教训：`BACKUP_TARGET` 一直没配，这个任务每天 02:00 记一条
+    skipped；而真正的备份脚本（scripts/backup.sh）也从没进过 crontab ——
+    一个月没有新备份，却没有任何告警。所以除了「文件存在且非空」，这里
+    还要做三件事：
+
+    1. 只认数据文件（.tar.gz / .archive / .sql / .db …）：备份目录里还有
+       .sha256 边车、manifest、日志，按 mtime 取「最新文件」会取到边车，
+       验证就变成验证一个几百字节的文本。
+    2. 有 .sha256 边车就比对摘要 —— 能发现「文件还在但内容坏了」。
+    3. 检查时效：最新备份超过 BACKUP_MAX_AGE_HOURS（默认 48h）说明备份
+       已经停了，直接判失败（backup_failure 告警规则会把它变成 CRITICAL）。
+    """
     import hashlib
+    import os
+    import re
+    import time
 
     dry_run = ctx.get("dry_run")
     src = os.getenv("BACKUP_SOURCE", "/app/data")
     dst = os.getenv("BACKUP_TARGET", "")
+    max_age_hours = float(os.getenv("BACKUP_MAX_AGE_HOURS", "48") or 48)
+    data_exts = (".tar.gz", ".tgz", ".tar", ".gz", ".zip",
+                 ".sql", ".archive", ".db", ".dump")
 
     stages = {}
     if not dst:
@@ -463,31 +481,65 @@ def _job_backup_verify(ctx):
             for name in files:
                 path = os.path.join(root, name)
                 try:
-                    candidates.append((os.path.getmtime(path), path))
+                    stat = os.stat(path)
                 except OSError:
                     continue
+                if stat.st_size <= 0:
+                    continue
+                candidates.append((stat.st_mtime, stat.st_size, path))
         if not candidates:
             raise FileNotFoundError("备份目标中没有可验证的备份文件")
-        _mtime, latest = max(candidates)
+
+        data_files = [c for c in candidates if c[2].lower().endswith(data_exts)]
+        _mtime, size, latest = max(data_files or candidates)
+
         digest = hashlib.sha256()
-        size = 0
         with open(latest, "rb") as fh:
             while True:
                 chunk = fh.read(1024 * 1024)
                 if not chunk:
                     break
                 digest.update(chunk)
-                size += len(chunk)
-        if size == 0:
-            raise ValueError(f"最新备份文件为空: {latest}")
+        hexdigest = digest.hexdigest()
+
+        digest_checked = False
+        sidecar = latest + ".sha256"
+        if os.path.isfile(sidecar):
+            expected = ""
+            with open(sidecar, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if parts and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                        expected = parts[0].lower()
+                        break
+            if expected:
+                if hexdigest != expected:
+                    raise ValueError(
+                        f"备份摘要不匹配（文件可能已损坏）: {os.path.basename(latest)}")
+                digest_checked = True
+
+        age_hours = (time.time() - _mtime) / 3600.0
+        if age_hours > max_age_hours:
+            raise ValueError(
+                f"最新备份是 {age_hours:.1f} 小时前（{os.path.basename(latest)}），"
+                f"超过 {max_age_hours:.0f} 小时阈值 —— 备份可能已经停止运行")
+
         return {
             "verified_file": os.path.basename(latest),
             "bytes": size,
-            "sha256": digest.hexdigest(),
+            "sha256": hexdigest,
+            "digest_checked": digest_checked,
+            "age_hours": round(age_hours, 1),
         }
 
     _stage(stages, "backup", _do, critical=False)
-    return JobResult(status=_overall(stages), summary={"stages": stages})
+    warnings = []
+    detail = stages["backup"].get("detail") or {}
+    if stages["backup"].get("status") == "succeeded" and isinstance(detail, dict):
+        if not detail.get("digest_checked"):
+            warnings.append("最新备份没有 .sha256 边车，只验证了文件可读")
+    return JobResult(status=_overall(stages), summary={"stages": stages},
+                     warnings=warnings)
 
 
 # ── 筹码月检（当月首个交易日）──────────────────────────────────────────────

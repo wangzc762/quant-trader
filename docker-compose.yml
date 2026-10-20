@@ -58,6 +58,12 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中配置}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-home}
       AKSHARE_API_URL: http://akshare-api:8079
+      # 备份校验（02:00 的 backup_verify）：data/ 挂在 /app/data，脚本把包写到
+      # data/backups，这里指过去才「看得见」。BACKUP_MAX_AGE_HOURS 是时效阈值 ——
+      # 2026-10 曾出现「一个月没有新备份、没人发现」，现在超过它就判失败。
+      BACKUP_SOURCE: ${BACKUP_SOURCE:-/app/data}
+      BACKUP_TARGET: ${BACKUP_TARGET:-/app/data/backups}
+      BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-48}
     depends_on:
       akshare-api:
         condition: service_healthy
@@ -191,6 +197,12 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中配置}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-home}
       AKSHARE_API_URL: http://akshare-api:8079
+      # 备份校验（02:00 的 backup_verify）：data/ 挂在 /app/data，脚本把包写到
+      # data/backups，这里指过去才「看得见」。BACKUP_MAX_AGE_HOURS 是时效阈值 ——
+      # 2026-10 曾出现「一个月没有新备份、没人发现」，现在超过它就判失败。
+      BACKUP_SOURCE: ${BACKUP_SOURCE:-/app/data}
+      BACKUP_TARGET: ${BACKUP_TARGET:-/app/data/backups}
+      BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-48}
     depends_on:
       akshare-api:
         condition: service_healthy

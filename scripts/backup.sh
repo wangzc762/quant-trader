@@ -1,29 +1,158 @@
 #!/usr/bin/env bash
-# 每日数据备份：MySQL(实盘) + MongoDB(配置/回测/日志) + SQLite(模拟盘) + 裁判模型
-# 用法: bash scripts/backup.sh   （在项目根目录执行；Git Bash / WSL 均可）
-# 定时: Windows 任务计划程序每日运行，或 WSL crontab
+# 每日数据备份（生产：192.168.2.37，由宿主机 cron 调用）
+#
+# 为什么要有这个脚本
+# ──────────────────
+# `backup_verify` 任务只「验证」备份文件，不生产备份；旧版本的这个脚本写的是
+# 开发机拓扑（quant-mysql / quant-mongodb 容器名、quant_trader 库名），在生产
+# 上跑不起来，也从来没有进过 crontab —— 于是 2026-09-16 之后再也没有新备份，
+# 而 backup_verify 每天 02:00 记一条 skipped，没人察觉。
+#
+# 备份什么（按数据丢失时的恢复顺序）
+# ────────────────────────────────
+# 1. MySQL  home 库         实盘账户、持仓、daily_profit_loss（最不可重建）
+# 2. MongoDB quant_trader   配置、选股结果、回测、用户设置
+# 3. SQLite quant.db        模拟盘账户 / 信号（走 sqlite3 在线备份 API，避免拷到 WAL 中间态）
+# 4. SQLite scheduler.sqlite3  调度台账 / 告警状态
+# 5. config.yaml + 提交号 + .env 的键名清单
+#
+# 刻意**不**备份 .env 的值：里面是 LLM / 数据源密钥，备份包不该成为新的密钥副本。
+# 恢复时按 env-keys.txt 重新填入即可（密钥可从各平台重新签发）。
+#
+# 产物
+# ────
+# data/backups/<YYYY-MM-DD>/quant-<STAMP>.tar.gz
+# 同名 .sha256 校验文件（`cd <目录> && sha256sum -c *.sha256` 可验）
+#
+# data/ 已挂载进容器（/app/data），所以 BACKUP_TARGET=/app/data/backups 时，
+# 02:00 的 backup_verify 能看到并**真正校验**这个包。
+#
+# 用法
+# ────
+#   bash scripts/backup.sh              # 立即备份一次
+#   BACKUP_KEEP=30 bash scripts/backup.sh
+#
+# 定时（宿主机 crontab，见 crontab -l）：
+#   30 1 * * * cd /home/wzc/code/quant-trader && bash scripts/backup.sh >> data/backups/backup.log 2>&1
 set -euo pipefail
+umask 077   # 备份包含账户数据，只给属主读
 
-cd "$(dirname "$0")/.."
-STAMP=$(date +%Y-%m-%d)
-DEST="backups/$STAMP"
-KEEP=14   # 保留最近 N 份
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
 
-mkdir -p "$DEST"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+DAY="$(date +%F)"
+DEST_ROOT="${BACKUP_DIR:-data/backups}"
+KEEP="${BACKUP_KEEP:-14}"
+OUT_DIR="$DEST_ROOT/$DAY"
+ARCHIVE="$OUT_DIR/quant-$STAMP.tar.gz"
 
-echo "[1/4] MySQL (home 库) ..."
-docker exec quant-mysql mysqldump -uroot -proot --single-transaction home > "$DEST/mysql_home.sql"
+log() { echo "[$(date '+%F %T')] $*"; }
 
-echo "[2/4] MongoDB (quant_trader 库) ..."
-docker exec quant-mongodb mongodump --quiet -u root -p example \
-  --authenticationDatabase admin --db quant_trader --archive > "$DEST/mongo_quant_trader.archive"
+command -v docker >/dev/null || { log "缺少 docker"; exit 1; }
+command -v tar >/dev/null || { log "缺少 tar"; exit 1; }
+command -v sha256sum >/dev/null || { log "缺少 sha256sum"; exit 1; }
 
-echo "[3/4] SQLite + 裁判模型 ..."
-cp data/quant.db "$DEST/quant.db"
-[ -f data/umpire_model.joblib ] && cp data/umpire_model.joblib "$DEST/" || true
+# .env 在 Windows 上编辑过（CRLF），直接 source 会把 \r 混进密码里 —— 表现为
+# 「凭据明明对却认证失败」，所以统一去掉 \r 再读。
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . <(tr -d '\r' < .env)
+  set +a
+fi
 
-echo "[4/4] 清理超过 $KEEP 份的旧备份 ..."
-ls -1d backups/*/ 2>/dev/null | sort | head -n -$KEEP | xargs -r rm -rf
+MONGO_CONTAINER="${BACKUP_MONGO_CONTAINER:-quant-mongo}"
+MYSQL_CONTAINER="${BACKUP_MYSQL_CONTAINER:-mysql}"
+APP_CONTAINER="${BACKUP_APP_CONTAINER:-quant-backend}"
+MONGO_DB="${MONGODB_DATABASE:-quant_trader}"
+MONGO_AUTH_DB="${MONGODB_AUTH_SOURCE:-admin}"
 
-echo "备份完成 → $DEST"
-ls -lh "$DEST"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$OUT_DIR"
+
+log "开始备份 → $ARCHIVE"
+
+# ── 1/5 MySQL（实盘）───────────────────────────────────────────────────────
+# 容器里已有 MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE，不必在宿主机上碰密码。
+docker exec "$MYSQL_CONTAINER" sh -c \
+  'exec mysqldump -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" --single-transaction --databases "$MYSQL_DATABASE"' \
+  > "$WORK/mysql.sql"
+[ -s "$WORK/mysql.sql" ] || { log "MySQL 备份为空，中止"; exit 1; }
+log "  MySQL  ${MYSQL_DATABASE:-home} -> $(du -h "$WORK/mysql.sql" | cut -f1)"
+
+# ── 2/5 MongoDB（配置/选股/回测）────────────────────────────────────────────
+docker exec "$MONGO_CONTAINER" sh -c \
+  "exec mongodump --quiet -u \"\$MONGO_INITDB_ROOT_USERNAME\" -p \"\$MONGO_INITDB_ROOT_PASSWORD\" \
+   --authenticationDatabase '$MONGO_AUTH_DB' --db '$MONGO_DB' --archive --gzip" \
+  > "$WORK/mongo-$MONGO_DB.archive.gz"
+[ -s "$WORK/mongo-$MONGO_DB.archive.gz" ] || { log "MongoDB 备份为空，中止"; exit 1; }
+log "  MongoDB  $MONGO_DB -> $(du -h "$WORK/mongo-$MONGO_DB.archive.gz" | cut -f1)"
+
+# ── 3/5 SQLite（模拟盘 + 调度台账）──────────────────────────────────────────
+# 直接 cp 可能拷到 WAL 中间态；用 sqlite3 的在线备份 API 拿一致性快照。
+snapshot_sqlite() {
+  local name="$1" out="$2"
+  [ -f "data/$name" ] || return 0
+  if docker exec "$APP_CONTAINER" python -c "
+import sqlite3
+src = sqlite3.connect('/app/data/$name')
+dst = sqlite3.connect('/app/data/.backup-$name')
+try:
+    src.backup(dst)
+finally:
+    dst.close(); src.close()
+" >/dev/null 2>&1; then
+    docker cp "$APP_CONTAINER:/app/data/.backup-$name" "$out" >/dev/null 2>&1 \
+      || cp -f "data/$name" "$out"
+    docker exec "$APP_CONTAINER" rm -f "/app/data/.backup-$name" >/dev/null 2>&1 || true
+  else
+    cp -f "data/$name" "$out"
+  fi
+}
+snapshot_sqlite quant.db "$WORK/quant.db"
+snapshot_sqlite scheduler.sqlite3 "$WORK/scheduler.sqlite3"
+log "  SQLite   quant.db / scheduler.sqlite3 -> $(du -ch "$WORK"/quant.db "$WORK"/scheduler.sqlite3 2>/dev/null | tail -1 | cut -f1)"
+
+# ── 4/5 配置与口径（复现所需）───────────────────────────────────────────────
+[ -f config.yaml ] && cp -f config.yaml "$WORK/config.yaml"
+git rev-parse --short HEAD > "$WORK/CODE_VERSION" 2>/dev/null || echo unknown > "$WORK/CODE_VERSION"
+# 只留键名，不留值 —— 备份包不承担密钥副本的职责。
+grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' .env 2>/dev/null | tr -d '=' | sort > "$WORK/env-keys.txt" || true
+
+# ── 5/5 清单 + 打包 + 校验 ─────────────────────────────────────────────────
+STAMP="$STAMP" MONGO_DB="$MONGO_DB" python3 - "$WORK" <<'PY'
+import hashlib, json, os, sys
+from datetime import datetime
+
+root = sys.argv[1]
+files = {}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    if name == "manifest.json" or not os.path.isfile(path):
+        continue
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    files[name] = {"bytes": os.path.getsize(path), "sha256": digest.hexdigest()}
+
+manifest = {
+    "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    "stamp": os.environ.get("STAMP", ""),
+    "mongo_db": os.environ.get("MONGO_DB", ""),
+    "files": files,
+}
+with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
+PY
+
+tar -czf "$ARCHIVE" -C "$WORK" .
+[ -s "$ARCHIVE" ] || { log "备份包为空，中止"; exit 1; }
+( cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256" )
+
+log "完成：$ARCHIVE（$(du -h "$ARCHIVE" | cut -f1)，$(tar -tzf "$ARCHIVE" | wc -l) 个成员）"
+
+# 保留最近 KEEP 天。**只在本次成功后**才清理：失败时绝不动历史备份。
+ls -1d "$DEST_ROOT"/*/ 2>/dev/null | sort | head -n "-$KEEP" | xargs -r rm -rf
