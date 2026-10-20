@@ -344,6 +344,90 @@ def get_daily_pnl(module: Optional[str] = None, days: int = 90) -> list[dict]:
         return []
 
 
+# ── 账户权益日快照（单日亏损熔断的基准）────────────────────────────────────
+
+EQUITY_TABLE = "account_equity_history"
+
+
+def ensure_equity_table() -> bool:
+    """建账户权益快照表（幂等）。
+
+    为什么需要它：`daily_profit_loss` 只给**当前持仓**写行 —— 实盘空仓后
+    一行也不写，于是「单日亏损熔断」永远拿不到当日基准（fail-open：该拦的
+    时候不拦）。而账户权益 = 可用资金 + 持仓市值，空仓时依然有值，且它才是
+    「今天亏了多少」的正确定义。
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS {EQUITY_TABLE} (
+                        record_date    DATE NOT NULL PRIMARY KEY,
+                        total_assets   DECIMAL(18,2) NOT NULL DEFAULT 0,
+                        available_cash DECIMAL(18,2) NOT NULL DEFAULT 0,
+                        market_value   DECIMAL(18,2) NOT NULL DEFAULT 0,
+                        holdings_count INT NOT NULL DEFAULT 0,
+                        created_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
+        return True
+    except Exception as e:
+        logger.error(f"创建账户权益表失败: {e}")
+        return False
+
+
+def upsert_daily_equity(total_assets: float, available_cash: float,
+                        market_value: float, holdings_count: int = 0,
+                        record_date: Optional[str] = None) -> bool:
+    """写入当日账户权益快照（同一天重复调用会覆盖）。"""
+    from datetime import date as _date
+    day = record_date or _date.today().isoformat()
+    try:
+        if not ensure_equity_table():
+            return False
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    INSERT INTO {EQUITY_TABLE}
+                        (record_date, total_assets, available_cash, market_value,
+                         holdings_count)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        total_assets=VALUES(total_assets),
+                        available_cash=VALUES(available_cash),
+                        market_value=VALUES(market_value),
+                        holdings_count=VALUES(holdings_count)
+                """, (day, round(float(total_assets), 2),
+                      round(float(available_cash), 2),
+                      round(float(market_value), 2), int(holdings_count)))
+        return True
+    except Exception as e:
+        logger.error(f"写入账户权益快照失败: {e}")
+        return False
+
+
+def get_daily_equity(days: int = 2) -> list[dict]:
+    """取最近 N 个交易日的账户权益快照（按日期升序）。
+
+    `days` 是**行数**上限（与 `get_daily_pnl` 一致），调用方据此判断
+    「是否有当日基准」，不要把它当成自然日窗口。
+    """
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    SELECT record_date, total_assets, available_cash,
+                           market_value, holdings_count
+                    FROM {EQUITY_TABLE}
+                    ORDER BY record_date DESC LIMIT %s
+                """, (max(2, int(days)),))
+                return [_fix_decimal(r) for r in reversed(cur.fetchall())]
+    except Exception as e:
+        # 表还没建（首次上线）时不该刷错误日志
+        logger.debug(f"读取账户权益快照失败: {e}")
+        return []
+
+
 def get_daily_pnl_detail(days: int = 90) -> list[dict]:
     """获取每日盈亏明细（按股票分，不聚合），用于精确计算日盈亏。"""
     try:

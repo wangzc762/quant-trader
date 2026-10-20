@@ -35,6 +35,10 @@ def _pnl(day, value):
     return {"record_date": day, "total_value": value}
 
 
+def _equity(day, value):
+    return {"record_date": day, "total_assets": value}
+
+
 class DailyLossFreshnessTest(unittest.TestCase):
     """没有当日数据就不判当日亏损 —— 宁可不熔断，也不误杀。"""
 
@@ -42,7 +46,9 @@ class DailyLossFreshnessTest(unittest.TestCase):
         self.engine = RiskEngine()
 
     def _triggered(self, records):
-        with patch("backend.mysql_db.get_daily_pnl", return_value=records):
+        # 权益快照是首选基准，这里让它在本地测试里「不存在」，专门验旧口径
+        with patch("backend.mysql_db.get_daily_equity", return_value=[]), \
+             patch("backend.mysql_db.get_daily_pnl", return_value=records):
             return self.engine._daily_loss_triggered_real({})
 
     def test_stale_records_do_not_trigger(self):
@@ -82,6 +88,91 @@ class DailyLossFreshnessTest(unittest.TestCase):
         today = date.today()
         recs = [_pnl(today - timedelta(days=1), 0.0), _pnl(today, 10000.0)]
         self.assertFalse(self._triggered(recs))
+
+
+class DailyEquityBasisTest(unittest.TestCase):
+    """空仓期也要有当日基准：账户权益优先于「逐股市值」。
+
+    实盘空仓时 `daily_profit_loss` 一行都不写，熔断因此永远拿不到当日
+    基准 —— 这是 fail-open。权益快照（现金 + 市值）在空仓时仍有值。
+    """
+
+    def setUp(self):
+        self.engine = RiskEngine()
+
+    def _triggered(self, equity=(), pnl=()):
+        with patch("backend.mysql_db.get_daily_equity", return_value=list(equity)), \
+             patch("backend.mysql_db.get_daily_pnl", return_value=list(pnl)):
+            return self.engine._daily_loss_triggered_real({})
+
+    def test_flat_account_equity_is_judged(self):
+        today = date.today()
+        eq = [_equity(today - timedelta(days=1), 5582.36),
+              _equity(today, 5582.36)]
+        self.assertFalse(self._triggered(equity=eq), "空仓 + 权益不变 = 没亏")
+
+    def test_equity_drop_triggers_without_holdings_rows(self):
+        today = date.today()
+        eq = [_equity(today - timedelta(days=1), 10000.0),
+              _equity(today, 9000.0)]
+        self.assertTrue(self._triggered(equity=eq, pnl=[]),
+                        "权益基准不依赖「当前持仓」行")
+
+    def test_equity_preferred_over_stale_pnl(self):
+        today = date.today()
+        eq = [_equity(today - timedelta(days=1), 10000.0),
+              _equity(today, 9950.0)]
+        stale = [_pnl(date(2026, 7, 17), 2888.8), _pnl(today, 1632.4)]
+        self.assertFalse(self._triggered(equity=eq, pnl=stale),
+                         "有新鲜权益时不能回退到旧市值算法")
+
+    def test_missing_today_equity_falls_back_to_pnl(self):
+        today = date.today()
+        eq = [_equity(today - timedelta(days=2), 10000.0)]  # 没有今天
+        pnl = [_pnl(today - timedelta(days=1), 10000.0),
+               _pnl(today, 9500.0)]
+        self.assertTrue(self._triggered(equity=eq, pnl=pnl))
+
+    def test_no_basis_at_all_does_not_trigger(self):
+        self.assertFalse(self._triggered())
+
+
+class EquitySnapshotTest(unittest.TestCase):
+    """盘后写快照：空仓也必须写，否则熔断又没基准。"""
+
+    def test_flat_account_still_writes_equity(self):
+        from backend.engine import price_sync
+
+        with patch("backend.mysql_db.get_holdings", return_value=[]), \
+             patch("backend.mysql_db.get_account_summary",
+                   return_value={"available_cash": 5582.36,
+                                 "total_current_value": 0}), \
+             patch("backend.mysql_db.upsert_daily_equity",
+                   return_value=True) as up, \
+             patch("backend.mysql_db.upsert_daily_pnl") as pnl:
+            price_sync.record_today_pnl()
+        up.assert_called_once()
+        kwargs = up.call_args.kwargs
+        self.assertAlmostEqual(kwargs["total_assets"], 5582.36)
+        self.assertAlmostEqual(kwargs["market_value"], 0.0)
+        self.assertEqual(kwargs["holdings_count"], 0)
+        pnl.assert_not_called()
+
+    def test_holdings_equity_equals_cash_plus_value(self):
+        from backend.engine import price_sync
+
+        holding = {"stock_code": "600519", "module": "手动", "current_price": 1500.0,
+                   "count": 100, "current_amount": 150000.0, "cost_amount": 140000.0}
+        with patch("backend.mysql_db.get_holdings", return_value=[holding]), \
+             patch("backend.mysql_db.get_account_summary",
+                   return_value={"available_cash": 5000.0,
+                                 "total_current_value": 150000.0}), \
+             patch("backend.mysql_db.upsert_daily_equity",
+                   return_value=True) as up, \
+             patch("backend.mysql_db.upsert_daily_pnl"):
+            price_sync.record_today_pnl()
+        kwargs = up.call_args.kwargs
+        self.assertAlmostEqual(kwargs["total_assets"], 155000.0)
 
 
 class SellBeforeBreakerTest(unittest.TestCase):

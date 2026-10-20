@@ -104,6 +104,30 @@ def record_today_pnl():
         upsert_daily_pnl(records)
         logger.info(f"今日盈亏记录写入完成：{len(records)} 条")
 
+    # 无论有没有持仓都写一条账户权益快照。
+    # daily_profit_loss 只覆盖「当前持仓」，空仓时一行都没有 —— 单日亏损熔断
+    # 因此拿不到当日基准（fail-open）。权益 = 可用资金 + 持仓市值，空仓也有值。
+    try:
+        _record_equity_snapshot(len(holdings))
+    except Exception as e:
+        logger.warning(f"写账户权益快照失败（不影响盈亏记录）: {e}")
+
+
+def _record_equity_snapshot(holdings_count: int) -> None:
+    """把「现金 + 市值」记成当日权益，供单日亏损熔断使用。"""
+    from backend.mysql_db import get_account_summary, upsert_daily_equity
+
+    summary = get_account_summary() or {}
+    available_cash = float(summary.get("available_cash") or 0)
+    market_value = float(summary.get("total_current_value") or 0)
+    total_assets = available_cash + market_value
+    if upsert_daily_equity(total_assets=total_assets,
+                           available_cash=available_cash,
+                           market_value=market_value,
+                           holdings_count=holdings_count):
+        logger.info("账户权益快照已写入：总资产=%.2f（现金 %.2f + 市值 %.2f，持仓 %d 只）",
+                    total_assets, available_cash, market_value, holdings_count)
+
 
 # ── 历史价格补全 ──────────────────────────────────────────────────
 
