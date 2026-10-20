@@ -223,6 +223,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     holdings_fast = (not fast
                      and bool(cfg.get("analysis", {}).get("holdings_fast", False)))
     holding_codes = {_norm_code(c) for c in fixed_stocks}
+    # 「有没有持仓」必须看真实仓位：real 用券商回报，sim 用本地持仓表。
+    # 不能用 holding_codes —— sim 的 fixed_stocks 是自选股，不是持仓。
+    if mode == "real":
+        position_codes = {_norm_code(h.get("stock_code")) for h in (real_holdings or [])}
+    else:
+        position_codes = {_norm_code(p.get("stock_code")) for p in storage.list_positions()}
     mode_label = ("快速巡检" if fast else
                   "深度分析（持仓快速巡检）" if holdings_fast else "深度分析")
     logger.info(f"[{mode}] 分析队列（{mode_label}）：{all_stocks}")
@@ -292,13 +298,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             # 观点，不是处置指令。留着它只会在邮件里生成一条永远无法执行的
             # 卖出（2026-10-20 511130/511090 空仓卖出还被风控记成
             # 「实盘单日亏损超限」）。未持有时降为持有，判断留在理由里。
-            if mode == "real" and signal.action == Action.SELL:
+            # 实盘与模拟同口径：模拟账户空仓时，「卖出 xxx」同样没有执行含义。
+            if signal.action == Action.SELL:
                 final_action, note = signal_history.downgrade_unheld_sell(
-                    signal.action.value, _norm_code(code) in holding_codes)
+                    signal.action.value, _norm_code(code) in position_codes)
                 if note:
                     signal.action = Action.HOLD
                     signal.reasoning = note + signal.reasoning
-                    logger.warning(f"[real] {code} {note}")
+                    logger.warning(f"[{mode}] {code} {note}")
             # 实盘/模拟分路风控
             if mode == "real":
                 passed, reason = risk.check_signal_real(signal, real_holdings, real_summary)

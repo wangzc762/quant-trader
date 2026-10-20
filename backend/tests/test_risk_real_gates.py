@@ -18,6 +18,7 @@
 """
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 from backend.engine import signal_history
@@ -156,6 +157,21 @@ class UnheldSellDowngradeTest(unittest.TestCase):
         action, note = signal_history.downgrade_unheld_sell(Action.SELL, False)
         self.assertEqual(action, "持有")
         self.assertTrue(note)
+
+    # ── 接线：调度器必须按真实仓位判定，且实盘/模拟同口径 ──────────
+    def test_scheduler_uses_real_positions_not_watchlist(self):
+        """sim 的 fixed_stocks 是自选股，不是持仓 —— 拿它判持仓会永远「持有」。"""
+        src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
+        self.assertIn("position_codes", src)
+        self.assertIn("storage.list_positions()", src)
+        self.assertIn("_norm_code(code) in position_codes", src)
+        self.assertNotIn("_norm_code(code) in holding_codes", src)
+
+    def test_scheduler_applies_downgrade_to_both_modes(self):
+        """实盘与模拟都该降级：模拟空仓时「卖出」同样没有执行含义。"""
+        src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
+        self.assertNotIn('mode == "real" and signal.action == Action.SELL', src)
+        self.assertIn("if signal.action == Action.SELL:", src)
 
 
 if __name__ == "__main__":
