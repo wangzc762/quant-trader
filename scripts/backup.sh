@@ -75,19 +75,35 @@ mkdir -p "$OUT_DIR"
 log "开始备份 → $ARCHIVE"
 
 # ── 1/5 MySQL（实盘）───────────────────────────────────────────────────────
-# 容器里已有 MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE，不必在宿主机上碰密码。
-docker exec "$MYSQL_CONTAINER" sh -c \
-  'exec mysqldump -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" --single-transaction --databases "$MYSQL_DATABASE"' \
-  > "$WORK/mysql.sql"
-[ -s "$WORK/mysql.sql" ] || { log "MySQL 备份为空，中止"; exit 1; }
-log "  MySQL  ${MYSQL_DATABASE:-home} -> $(du -h "$WORK/mysql.sql" | cut -f1)"
+# 用宿主机 .env 的凭据（与后端保持一致），通过位置参数传进容器：既不让密码
+# 出现在宿主机命令行里，也不依赖容器内 env —— 实测 mysql 容器的 MYSQL_PASSWORD
+# 与 .env 里的现用密码并不是同一个值，用它认证会失败。
+# --no-tablespaces：非 root 账号没有 PROCESS 权限，不加这条会报
+#   「Access denied; you need the PROCESS privilege(s) ... dumping tablespaces」。
+MYSQL_USER_="${MYSQL_USER:?MYSQL_USER 未设置}"
+MYSQL_PASS_="${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置}"
+MYSQL_DB_="${MYSQL_DATABASE:-home}"
+if ! docker exec "$MYSQL_CONTAINER" sh -c \
+    'exec mysqldump -u"$1" -p"$2" --single-transaction --no-tablespaces --databases "$3"' \
+    _ "$MYSQL_USER_" "$MYSQL_PASS_" "$MYSQL_DB_" \
+    > "$WORK/mysql.sql" 2> "$WORK/mysql.err"; then
+  log "MySQL 备份失败："; sed 's/^/    /' "$WORK/mysql.err" >&2; exit 1
+fi
+[ -s "$WORK/mysql.sql" ] || { log "MySQL 备份为空，中止"; sed 's/^/    /' "$WORK/mysql.err" >&2; exit 1; }
+log "  MySQL  $MYSQL_DB_ -> $(du -h "$WORK/mysql.sql" | cut -f1)"
 
 # ── 2/5 MongoDB（配置/选股/回测）────────────────────────────────────────────
-docker exec "$MONGO_CONTAINER" sh -c \
-  "exec mongodump --quiet -u \"\$MONGO_INITDB_ROOT_USERNAME\" -p \"\$MONGO_INITDB_ROOT_PASSWORD\" \
-   --authenticationDatabase '$MONGO_AUTH_DB' --db '$MONGO_DB' --archive --gzip" \
-  > "$WORK/mongo-$MONGO_DB.archive.gz"
-[ -s "$WORK/mongo-$MONGO_DB.archive.gz" ] || { log "MongoDB 备份为空，中止"; exit 1; }
+# 同理用 .env 的凭据。mongodump 的 --archive --gzip 是单文件流式归档，
+# 恢复用 mongorestore --archive --gzip（不需要先解包）。
+MONGO_USER_="${MONGODB_USERNAME:?MONGODB_USERNAME 未设置}"
+MONGO_PASS_="${MONGODB_PASSWORD:?MONGODB_PASSWORD 未设置}"
+if ! docker exec "$MONGO_CONTAINER" sh -c \
+    'exec mongodump --quiet -u "$1" -p "$2" --authenticationDatabase "$3" --db "$4" --archive --gzip' \
+    _ "$MONGO_USER_" "$MONGO_PASS_" "$MONGO_AUTH_DB" "$MONGO_DB" \
+    > "$WORK/mongo-$MONGO_DB.archive.gz" 2> "$WORK/mongo.err"; then
+  log "MongoDB 备份失败："; sed 's/^/    /' "$WORK/mongo.err" >&2; exit 1
+fi
+[ -s "$WORK/mongo-$MONGO_DB.archive.gz" ] || { log "MongoDB 备份为空，中止"; sed 's/^/    /' "$WORK/mongo.err" >&2; exit 1; }
 log "  MongoDB  $MONGO_DB -> $(du -h "$WORK/mongo-$MONGO_DB.archive.gz" | cut -f1)"
 
 # ── 3/5 SQLite（模拟盘 + 调度台账）──────────────────────────────────────────
@@ -148,7 +164,9 @@ with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
 PY
 
-tar -czf "$ARCHIVE" -C "$WORK" .
+# 打包时排除 *.err：那是排障用的中间产物（含密码告警之类的噪声），
+# 不属于备份内容，留在包里只会让人误以为备份坏了。
+tar -czf "$ARCHIVE" -C "$WORK" --exclude='*.err' .
 [ -s "$ARCHIVE" ] || { log "备份包为空，中止"; exit 1; }
 ( cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE")" > "$(basename "$ARCHIVE").sha256" )
 
