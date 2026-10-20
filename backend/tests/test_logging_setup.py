@@ -76,6 +76,14 @@ class LoggingWiringTest(unittest.TestCase):
                / "scheduler_service.py").read_text(encoding="utf-8")
         self.assertIn('logging_setup.configure("scheduler")', src)
 
+    def test_healthcheck_process_does_not_write_the_shared_file(self):
+        """健康检查每 30 秒一次：它写同一个文件就会和主进程抢 rotation。"""
+        src = (Path(__file__).resolve().parent.parent
+               / "scheduler_service.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("if args.healthcheck:"),
+                        src.index('logging_setup.configure("scheduler")'),
+                        "健康检查必须在挂文件 handler 之前返回")
+
     def test_roles_do_not_share_one_file(self):
         """两个进程写同一个文件会在滚动时互相踩。"""
         src = (Path(__file__).resolve().parent.parent

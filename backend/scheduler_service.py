@@ -549,11 +549,15 @@ def main(argv=None) -> int:
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    from backend import logging_setup      # 在 basicConfig 之后挂文件 handler
-    logging_setup.configure("scheduler")
 
     if args.healthcheck:
+        # 健康检查是每 30 秒一次的短命进程：让它也往 scheduler.log 里写，
+        # 就变成两个进程抢同一个滚动文件（rotation 时会互相踩），而它的输出
+        # 本来就由 docker healthcheck 收集，不落盘没关系。
         return _run_healthcheck(check_deps=args.check_deps)
+
+    from backend import logging_setup      # 在 basicConfig 之后挂文件 handler
+    logging_setup.configure("scheduler")
 
     if args.once:
         from backend import jobs, scheduler_store as st
