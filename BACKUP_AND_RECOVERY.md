@@ -129,4 +129,21 @@ docker start quant-backend quant-scheduler
 2. 有记录但失败 → 看日志里那一步（脚本会打印捕获到的 stderr）。
 3. `backup_verify` 报「超过阈值」→ 脚本停了，别只看文件在不在。
 4. `backup_verify` 报「摘要不匹配」→ 文件损坏（磁盘/拷贝问题），换一份旧包并查盘。
-5. 告警邮件没收到 → `GET /api/scheduler/alerts` 看是否有 active；`docker logs quant-scheduler | grep 告警`。
+5. 告警邮件没收到 → `GET /api/scheduler/alerts` 看是否有 active；
+   `data/logs/scheduler.log` 里搜「告警」。告警邮件发送失败会进重试队列
+   （每 10 分钟一次，最多 5 次），日志里能看到「告警邮件未发出，已进入重试队列」。
+
+---
+
+## 6. 日志在哪儿
+
+`docker logs` 会随容器重建清空，所以两个进程都会同时写一份文件（滚动：
+单文件 20MB、保留 5 份）：
+
+| 文件 | 写入方 | 内容 |
+|---|---|---|
+| `data/logs/scheduler.log` | `quant-scheduler` | 盘前/盘后任务、告警、上游熔断 |
+| `data/logs/api.log` | `quant-backend` | HTTP、健康检查、告警评估 |
+
+排查时优先看这两个文件（历史上几次事故复盘就卡在「容器重启后日志没了」）。
+`data/logs/` 不进备份包，避免日志把备份体积撑起来。

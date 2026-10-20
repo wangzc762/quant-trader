@@ -17,6 +17,9 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+from backend import logging_setup        # noqa: E402  (必须在 basicConfig 之后)
+
+logging_setup.configure("api")
 logger = logging.getLogger(__name__)
 
 

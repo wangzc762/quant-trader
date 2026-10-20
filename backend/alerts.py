@@ -132,6 +132,62 @@ _sender: Callable[[list[Alert]], bool] = _send_email
 # 已激活告警：key -> Alert。用于上升沿去重（禁止重复刷屏）
 _active: dict[str, Alert] = {}
 
+# 发送失败待重试：key -> (Alert, 已尝试次数)。
+# 告警的唯一出口是邮件，发失败就丢等于「告警中心里红着、人却永远不知道」。
+# 评估循环每 300 秒跑一次，正好当作重试节拍。
+_pending_emails: dict[str, tuple[Alert, int]] = {}
+MAX_EMAIL_ATTEMPTS = 5
+
+
+def _queue_emails(alerts: list[Alert]) -> None:
+    for a in alerts:
+        _pending_emails[a.key] = (a, 0)
+
+
+def flush_pending_emails() -> int:
+    """重发上一次失败的告警邮件，返回成功发出的条数。
+
+    送不出去的告警会一直留在队列里，直到发成功或超过 `MAX_EMAIL_ATTEMPTS`
+    次（超限打 ERROR 日志，避免一个坏配置把循环拖死）。
+    """
+    if not _pending_emails:
+        return 0
+
+    # 已经恢复的告警没必要再补发
+    for key in [k for k in _pending_emails if k not in _active]:
+        _pending_emails.pop(key, None)
+    if not _pending_emails:
+        return 0
+
+    batch = [a for a, _attempts in _pending_emails.values()]
+    try:
+        ok = _sender(batch)
+    except Exception:
+        logger.exception("告警重发通道异常")
+        ok = False
+
+    if ok:
+        logger.info("告警邮件重发成功（%d 条，第 %d 次尝试）",
+                    len(batch), min(n for _a, n in _pending_emails.values()) + 1)
+        for a in batch:
+            _pending_emails.pop(a.key, None)
+        return len(batch)
+
+    for key, (alert, attempts) in list(_pending_emails.items()):
+        attempts += 1
+        if attempts >= MAX_EMAIL_ATTEMPTS:
+            logger.error("告警邮件连续 %d 次发送失败，放弃补发：%s",
+                         attempts, alert.title)
+            _pending_emails.pop(key, None)
+        else:
+            _pending_emails[key] = (alert, attempts)
+    return 0
+
+
+def pending_email_count() -> int:
+    """待补发的告警邮件条数（供健康检查/测试观察）。"""
+    return len(_pending_emails)
+
 
 def set_sender(fn: Optional[Callable[[list[Alert]], bool]]):
     """替换发送通道（测试用）。传 None 恢复默认。"""
@@ -142,6 +198,7 @@ def set_sender(fn: Optional[Callable[[list[Alert]], bool]]):
 def reset_state():
     """清空告警状态（测试用）。"""
     _active.clear()
+    _pending_emails.clear()
     try:
         from backend import scheduler_store as st
         st.clear_alerts()
@@ -193,10 +250,16 @@ def emit(alerts: list[Alert]) -> list[Alert]:
         logger.debug("告警均已在激活状态，不重复发送（%d 条）", len(alerts))
         return []
 
+    flush_pending_emails()
+    sent_fresh = False
     try:
-        _sender(fresh)
+        sent_fresh = bool(_sender(fresh))
     except Exception:
         logger.exception("告警发送通道异常")
+    if not sent_fresh:
+        _queue_emails(fresh)
+        logger.warning("告警邮件未发出，已进入重试队列（%d 条待补发）",
+                       pending_email_count())
     for a in fresh:
         logger.warning("[告警·%s] %s — %s", a.severity, a.title, a.detail)
     return fresh
@@ -655,6 +718,7 @@ def evaluate(store=None, rules=None, now: Optional[datetime] = None) -> dict:
     返回 {"raised": [...], "active": [...], "recovered": [...], "checked": n}
     """
     _load_persisted_into_memory()
+    flush_pending_emails()      # 上一轮没发出去的告警先补发
     alerts: list[Alert] = []
     errors: list[str] = []
 
@@ -666,6 +730,16 @@ def evaluate(store=None, rules=None, now: Optional[datetime] = None) -> dict:
             # 单条规则出错不能拖垮整个告警评估
             errors.append(f"{getattr(rule, '__name__', rule)}: {type(e).__name__}: {e}")
             logger.warning("告警规则执行失败: %s", errors[-1])
+            # 规则自己坏掉也是一种故障：它本该发现的问题会永久沉默，
+            # 所以把「规则执行失败」本身变成一条告警（下一轮恢复即自动消除）。
+            alerts.append(Alert(
+                key=f"alerts:rule_error:{getattr(rule, '__name__', rule)}",
+                severity=SEV_WARNING,
+                title=f"告警规则执行失败：{getattr(rule, '__name__', rule)}",
+                detail=(f"规则 {getattr(rule, '__name__', rule)} 抛异常，"
+                        f"它负责的那类故障目前无人看守：{errors[-1][:300]}"),
+                context={"rule": getattr(rule, "__name__", str(rule))},
+            ))
 
     raised = emit(alerts)
 

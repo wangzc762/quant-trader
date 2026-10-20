@@ -21,9 +21,14 @@
 的处理）。
 """
 import os
+import tempfile
 
 # 显式标记，便于在测试里断言「当前处于禁止外发模式」
 os.environ.setdefault("QUANT_TEST_NO_OUTBOUND_EMAIL", "1")
+
+# 日志文件别写进仓库：测试会导入 backend.main，那里会挂文件 handler。
+os.environ.setdefault(
+    "APP_LOG_DIR", os.path.join(tempfile.gettempdir(), "quant-trader-test-logs"))
 
 
 def _noop_send(*_args, **_kwargs) -> bool:

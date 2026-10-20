@@ -608,5 +608,112 @@ class UpstreamBreakerRuleTest(unittest.TestCase):
         self.assertIn(al.rule_upstream_breakers, al.ALL_RULES)
 
 
+class AlertEmailRetryTest(_LedgerCase):
+    """告警邮件发不出去时不能「发一次就丢」。
+
+    告警的唯一出口是邮件：SMTP 抖一下（QQ/163 的限流、IPv6 被拒）就把
+    一条 critical 永久丢掉，等于告警中心里红着而人永远不知道。
+    """
+
+    @staticmethod
+    def _alert(key="test:retry", severity=al.SEV_WARNING):
+        return al.Alert(key=key, severity=severity, title="测试告警", detail="细节")
+
+    def test_failed_send_is_queued_not_lost(self):
+        al.set_sender(lambda alerts: False)
+        al.emit([self._alert()])
+        self.assertEqual(al.pending_email_count(), 1, "发失败必须进重试队列")
+        # 告警本身仍是激活状态：人能在任务中心看到
+        self.assertEqual([a["key"] for a in al.active_alerts()], ["test:retry"])
+
+    def test_sender_returning_false_is_treated_as_failure(self):
+        al.set_sender(lambda alerts: True)
+        al.emit([self._alert()])
+        self.assertEqual(al.pending_email_count(), 0, "发成功不该进队列")
+
+    def test_sender_raising_is_treated_as_failure(self):
+        def boom(_alerts):
+            raise RuntimeError("SMTP 挂了")
+        al.set_sender(boom)
+        al.emit([self._alert()])
+        self.assertEqual(al.pending_email_count(), 1)
+
+    def test_pending_is_retried_and_cleared(self):
+        calls = []
+        al.set_sender(lambda alerts: (calls.append([a.key for a in alerts]), False)[1])
+        al.emit([self._alert()])
+        self.assertEqual(al.pending_email_count(), 1)
+
+        al.set_sender(lambda alerts: (calls.append([a.key for a in alerts]), True)[1])
+        self.assertEqual(al.flush_pending_emails(), 1)
+        self.assertEqual(al.pending_email_count(), 0)
+        self.assertIn(["test:retry"], calls, "补发时必须带上原来那条")
+
+    def test_retry_stops_after_max_attempts(self):
+        al.set_sender(lambda alerts: False)
+        al.emit([self._alert()])
+        for _ in range(al.MAX_EMAIL_ATTEMPTS):
+            al.flush_pending_emails()
+        self.assertEqual(al.pending_email_count(), 0,
+                         "坏配置不能把重试队列拖成永久循环")
+
+    def test_resolved_alert_is_not_retried(self):
+        al.set_sender(lambda alerts: False)
+        al.emit([self._alert()])
+        al.resolve(["test:retry"])
+
+        sent = []
+        al.set_sender(lambda alerts: (sent.append(1), True)[1])
+        al.flush_pending_emails()
+        self.assertEqual(al.pending_email_count(), 0)
+        self.assertEqual(sent, [], "已经恢复的告警不该再补发")
+
+    def test_reset_state_clears_pending(self):
+        al.set_sender(lambda alerts: False)
+        al.emit([self._alert()])
+        al.reset_state()
+        self.assertEqual(al.pending_email_count(), 0)
+
+
+class RuleErrorIsVisibleTest(_LedgerCase):
+    """告警规则自己坏掉时必须留下痕迹。
+
+    规则抛异常时 `evaluate` 只记一条 warning；如果它恰好负责「上游熔断」或
+    「备份失败」，那类故障就永久沉默 —— 需要一条元告警把「看守者坏了」说出来。
+    """
+
+    def test_crashing_rule_raises_meta_alert(self):
+        def broken_rule():
+            raise RuntimeError("数据形状变了")
+
+        got = al.evaluate(rules=[broken_rule])
+        keys = [a["key"] for a in got["raised"]]
+        self.assertIn("alerts:rule_error:broken_rule", keys)
+        self.assertTrue(got["rule_errors"], "原始异常仍要留在返回值里排障")
+
+    def test_meta_alert_recovers_when_rule_works_again(self):
+        def broken_rule():
+            raise RuntimeError("数据形状变了")
+
+        al.evaluate(rules=[broken_rule])
+        self.assertIn("alerts:rule_error:broken_rule",
+                      [a["key"] for a in al.active_alerts()])
+
+        def healthy_rule():
+            return []
+
+        got = al.evaluate(rules=[healthy_rule])
+        self.assertIn("alerts:rule_error:broken_rule", got["recovered"])
+        self.assertEqual(al.active_alerts(), [])
+
+    def test_meta_alert_is_not_sent_twice(self):
+        def broken_rule():
+            raise RuntimeError("数据形状变了")
+
+        al.evaluate(rules=[broken_rule])
+        got = al.evaluate(rules=[broken_rule])
+        self.assertEqual(got["raised"], [], "同一条故障不该每轮刷屏")
+
+
 if __name__ == "__main__":
     unittest.main()

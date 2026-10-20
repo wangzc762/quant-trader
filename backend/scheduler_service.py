@@ -549,6 +549,8 @@ def main(argv=None) -> int:
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    from backend import logging_setup      # 在 basicConfig 之后挂文件 handler
+    logging_setup.configure("scheduler")
 
     if args.healthcheck:
         return _run_healthcheck(check_deps=args.check_deps)
