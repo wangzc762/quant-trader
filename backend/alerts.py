@@ -138,6 +138,20 @@ _active: dict[str, Alert] = {}
 _pending_emails: dict[str, tuple[Alert, int]] = {}
 MAX_EMAIL_ATTEMPTS = 5
 
+# 哪些 key 是「规则产出的」——只有它们才允许由规则评估自动判定为已恢复。
+#
+# 反过来会出事：`screening:no_candidates:*`（选股零候选）和
+# `email:daily_failed:*`（日报没发出去）是由业务代码直接 emit 的，规则集里
+# 没有对应规则。评估循环每 5 分钟跑一次，如果无差别回收 `_active` 里所有
+# 「本轮没出现」的 key，这些告警会在 5 分钟后自己「恢复」并给用户发一封
+# 假的「已恢复」邮件 —— 看起来像自愈，其实故障一直在。
+RULE_KEY_PREFIXES = ("dep:", "job:", "post_market:", "env:", "sched:",
+                     "safety:", "backup:", "upstream:", "alerts:rule_error:")
+
+
+def _is_rule_key(key: str) -> bool:
+    return any(str(key).startswith(p) for p in RULE_KEY_PREFIXES)
+
 
 def _queue_emails(alerts: list[Alert]) -> None:
     for a in alerts:
@@ -743,9 +757,12 @@ def evaluate(store=None, rules=None, now: Optional[datetime] = None) -> dict:
 
     raised = emit(alerts)
 
-    # 回收：本次没有再次出现的告警视为已恢复
+    # 回收：本次没有再次出现的**规则类**告警视为已恢复。
+    # 业务代码直接 emit 的告警（选股零候选、日报没发出去）不归规则评估管，
+    # 必须由 emit 它的地方显式 resolve（见 RULE_KEY_PREFIXES 的注释）。
     current_keys = {a.key for a in alerts}
-    stale = [k for k in list(_active) if k not in current_keys]
+    stale = [k for k in list(_active)
+             if k not in current_keys and _is_rule_key(k)]
     recovered = resolve(stale)
 
     result = {

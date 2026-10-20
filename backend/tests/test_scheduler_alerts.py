@@ -715,5 +715,40 @@ class RuleErrorIsVisibleTest(_LedgerCase):
         self.assertEqual(got["raised"], [], "同一条故障不该每轮刷屏")
 
 
+class NonRuleAlertIsNotAutoResolvedTest(_LedgerCase):
+    """规则评估不能回收「不是它管的」告警。
+
+    `screening:no_candidates:*`、`email:daily_failed:*` 由业务代码 emit，
+    规则集里没有对应规则。旧逻辑每 5 分钟把 `_active` 里没出现的 key 全当
+    已恢复，于是这些告警会自动「痊愈」并给用户发一封假的恢复邮件。
+    """
+
+    def test_business_alert_survives_rule_evaluation(self):
+        al.set_sender(lambda batch: True)
+        al.emit([al.Alert(key="screening:no_candidates:sim",
+                          severity=al.SEV_WARNING, title="选股零候选（sim）")])
+        self.assertEqual(len(al.active_alerts()), 1)
+
+        got = al.evaluate(rules=[lambda: []])
+        self.assertEqual(got["recovered"], [], "不是规则产的告警不该被回收")
+        self.assertEqual([a["key"] for a in al.active_alerts()],
+                         ["screening:no_candidates:sim"])
+
+    def test_rule_alert_still_recovers(self):
+        al.set_sender(lambda batch: True)
+        al.emit([al.Alert(key="dep:critical:mysql", severity=al.SEV_CRITICAL,
+                          title="MySQL 不可用")])
+        got = al.evaluate(rules=[lambda: []])
+        self.assertIn("dep:critical:mysql", got["recovered"])
+
+    def test_owner_can_resolve_its_own_alert(self):
+        al.set_sender(lambda batch: True)
+        al.emit([al.Alert(key="email:daily_failed:real",
+                          severity=al.SEV_WARNING, title="邮件没发出去")])
+        al.evaluate(rules=[lambda: []])
+        al.resolve(["email:daily_failed:real"])
+        self.assertEqual(al.active_alerts(), [], "emit 方显式 resolve 仍然有效")
+
+
 if __name__ == "__main__":
     unittest.main()
