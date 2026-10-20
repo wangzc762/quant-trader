@@ -383,28 +383,93 @@ def _job_portfolio_review(ctx):
     return JobResult(status=_overall(stages), summary={"stages": stages})
 
 
+# 日报依赖的阶段时点。正常情况下从 scheduler_service.DEFAULT_SCHEDULE 读，
+# 但那个模块会拉起 apscheduler（本地/轻量环境不一定装），所以留一份兜底，
+# 并有一条测试在容器里断言两者一致 —— 避免悄悄漂移。
+_EXPECTED_STAGE_TIMES = {
+    "pre_market_sim": (8, 40),
+    "pre_market_real": (8, 50),
+    "close_price_sync": (15, 5),
+    "post_market_core": (15, 15),
+    "post_market_data": (15, 25),
+    "signal_review": (16, 20),
+}
+
+
+def _stage_due(job_id: str, now: datetime, grace_min: int = 30) -> bool:
+    """这个阶段此刻是否「本该已经跑完」了。
+
+    日报在 17:00 跑，但同一份代码也可能被手动在 11:00 触发：那时盘后阶段
+    （15:15/15:25/16:20）还没到点，把没到点的阶段记成「缺失」是误报。
+    """
+    hour = minute = None
+    try:
+        from backend.scheduler_service import DEFAULT_SCHEDULE
+        spec = DEFAULT_SCHEDULE.get(job_id) or {}
+        hour, minute = int(spec["hour"]), int(spec["minute"])
+    except Exception:
+        pair = _EXPECTED_STAGE_TIMES.get(job_id)
+        if pair:
+            hour, minute = pair
+    if hour is None:
+        return True          # 不知道排期就按旧口径（要求跑过）
+    scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return now >= scheduled + timedelta(minutes=grace_min)
+
+
 def _job_daily_report(ctx):
-    """汇总当日各任务状态，明确列出缺失阶段（§7.1）。"""
+    """汇总当日各任务状态，明确列出缺失阶段（§7.1）。
+
+    两个曾经把日报变成「每天一条 partial」的口径问题：
+
+    1. 非交易日（周末/节假日）盘前盘后任务本来就不排期，却把它们全记成
+       missing → 周末连续 partial，人就会开始忽略日报。现在非交易日直接
+       skipped，并写明原因。
+    2. 只要求「此刻本该跑完」的阶段（按 DEFAULT_SCHEDULE + 30 分钟宽限），
+       手动在盘后阶段之前触发时不再误报缺失。
+
+    另外日报不汇总自己：它自己的运行记录此刻必然还是 running，
+    出现在 jobs 里只会让人以为卡住了。
+    """
     from backend import scheduler_store as st
 
-    dry_run = ctx.get("dry_run")
-    today = datetime.now(SHANGHAI).strftime("%Y-%m-%d")
+    now = datetime.now(SHANGHAI)
+    today_d = now.date()
+    today = today_d.strftime("%Y-%m-%d")
+    trusted = _calendar_trusted()
+    try:
+        trading_day = _safe_is_trading_day(today_d)
+    except Exception:
+        trading_day = True
 
     runs = st.list_runs(limit=200)
     today_runs = [r for r in runs
                   if (r.get("started_at") or "").startswith(today)
                   or (r.get("created_at") or "").startswith(today)]
+    metrics = {"runs_today": len(today_runs)}
+
+    if trusted and not trading_day:
+        return JobResult(
+            status="skipped",
+            summary={"date": today, "trading_day": False, "calendar_trusted": trusted,
+                     "reason": "非交易日（周末/休市），盘前盘后阶段不排期，不生成日报"},
+            warnings=[],
+            metrics=metrics,
+        )
 
     by_job: dict[str, dict] = {}
     for r in today_runs:
         jid = r["job_id"]
+        if jid == "daily_report":      # 不汇总自己
+            continue
         prev = by_job.get(jid)
         if prev is None or (r.get("started_at") or "") > (prev.get("started_at") or ""):
             by_job[jid] = r
 
     expected = ["pre_market_sim", "pre_market_real", "close_price_sync",
                 "post_market_core", "post_market_data", "signal_review"]
-    missing = [j for j in expected if j not in by_job]
+    due = [j for j in expected if _stage_due(j, now)]
+    missing = [j for j in due if j not in by_job]
     failed = [j for j, r in by_job.items() if r["status"] == "failed"]
 
     warnings = []
@@ -416,16 +481,17 @@ def _job_daily_report(ctx):
     status = "succeeded"
     if failed or missing:
         status = "partial"
-    if missing and not today_runs:
-        status = "skipped"
 
     return JobResult(
         status=status,
         summary={"date": today,
+                 "trading_day": trading_day,
+                 "calendar_trusted": trusted,
                  "jobs": {j: r["status"] for j, r in by_job.items()},
+                 "due_stages": due,
                  "missing": missing, "failed": failed},
         warnings=warnings,
-        metrics={"runs_today": len(today_runs)},
+        metrics=metrics,
     )
 
 
