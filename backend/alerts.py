@@ -302,9 +302,28 @@ def rule_consecutive_failures(threshold: int = DEFAULT_CONSECUTIVE_FAILURES,
     return alerts
 
 
+def _is_trading_day(day) -> Optional[bool]:
+    """当天是否交易日。None = 日历不可信，调用方不要据此下结论。
+
+    交易日历不可用时宁可继续报（漏报比误报更贵），所以这里不返回 False。
+    """
+    try:
+        from backend.jobs import calendar_trusted, is_trading_day
+        if not calendar_trusted():
+            return None
+        return bool(is_trading_day(day))
+    except Exception:
+        return None
+
+
 def rule_post_market_incomplete(now: Optional[datetime] = None,
                                 store=None) -> list[Alert]:
-    """盘后数据到预定截止时间仍不完整。"""
+    """盘后数据到预定截止时间仍不完整。
+
+    只在**交易日**判断。周末与节假日根本没有盘后任务，「没排期」不是
+    「数据不完整」—— 2026-09-19 起这个规则在 16 个非交易日连续发 CRITICAL，
+    这种噪音会训练人忽略告警本身（和日报周末误报 partial 是同一类错误）。
+    """
     from backend import scheduler_store as st
     st = store or st
 
@@ -314,6 +333,9 @@ def rule_post_market_incomplete(now: Optional[datetime] = None,
                            second=0, microsecond=0)
     if now < deadline:
         return []          # 还没到截止时间，不吵
+
+    if _is_trading_day(now.date()) is False:
+        return []          # 非交易日：盘后任务本来就不排期
 
     today = now.strftime("%Y-%m-%d")
     try:

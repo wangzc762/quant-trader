@@ -352,6 +352,43 @@ class AlertPostMarketTest(_LedgerCase):
         self.assertTrue(got)
         self.assertIn("post_market_data", got[0].context["partial"])
 
+    def test_weekend_no_alert(self):
+        """周末根本没有盘后任务，「没排期」不是「数据不完整」。
+
+        2026-09-19 起这条规则在 16 个非交易日连续发 CRITICAL——
+        没有任何一条是真的，噪音会训练人忽略告警。
+        """
+        from unittest import mock
+        saturday = datetime(2026, 10, 17, 18, 0, tzinfo=SHANGHAI)
+        with mock.patch("backend.jobs.calendar_trusted", return_value=True), \
+             mock.patch("backend.jobs.is_trading_day", return_value=False):
+            got = al.rule_post_market_incomplete(now=saturday, store=self.st)
+        self.assertEqual(got, [])
+
+    def test_holiday_no_alert(self):
+        from unittest import mock
+        holiday = datetime(2026, 10, 1, 18, 0, tzinfo=SHANGHAI)   # 国庆
+        with mock.patch("backend.jobs.calendar_trusted", return_value=True), \
+             mock.patch("backend.jobs.is_trading_day", return_value=False):
+            got = al.rule_post_market_incomplete(now=holiday, store=self.st)
+        self.assertEqual(got, [])
+
+    def test_trading_day_still_alerts(self):
+        from unittest import mock
+        day = datetime(2026, 10, 16, 18, 0, tzinfo=SHANGHAI)      # 周五
+        with mock.patch("backend.jobs.calendar_trusted", return_value=True), \
+             mock.patch("backend.jobs.is_trading_day", return_value=True):
+            got = al.rule_post_market_incomplete(now=day, store=self.st)
+        self.assertTrue(got, "交易日缺数据必须继续告警")
+
+    def test_untrusted_calendar_keeps_alerting(self):
+        """日历不可信时宁可误报，不能静默不报（漏报比误报贵）。"""
+        from unittest import mock
+        day = datetime(2026, 10, 17, 18, 0, tzinfo=SHANGHAI)
+        with mock.patch("backend.jobs.calendar_trusted", return_value=False):
+            got = al.rule_post_market_incomplete(now=day, store=self.st)
+        self.assertTrue(got)
+
 
 class AlertEdgeTest(_LedgerCase):
     """上升沿语义：禁止重复刷屏（§10.3）。"""
