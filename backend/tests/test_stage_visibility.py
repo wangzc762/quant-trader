@@ -1,0 +1,171 @@
+"""阶段可见性：数据阶段不许「什么都没做也记成功」。
+
+背景（2026-10-20 生产实测）：
+
+* `post_market_data` 的台账里 `bar_warmup` 写着 0 只成功、2 只失败，状态却是
+  succeeded —— `bar_store.warmup` 永远返回 `ok: True`。
+* `metrics` 阶段只留下 {"date": "2026-10-20"} —— `_brief` 把嵌套字典整个过滤掉，
+  三种指标一起失败也看不出异常，而 `metrics_ingest.ingest_day` 本身也不抛异常。
+
+这些用例锁住两条约定：阶段返回值必须能表达失败（`ok: False` + `error`），
+而台账摘要必须把嵌套证据保留下来（压成字符串，不撑库）。
+"""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from backend import job_defs
+from backend.engine import bar_store, metrics_ingest
+
+
+class BriefTest(unittest.TestCase):
+    """_brief：小摘要要留证据，不能把嵌套结果整段丢掉。"""
+
+    def test_keeps_nested_dict_as_compact_string(self):
+        detail = {"date": "2026-10-20",
+                  "fund_flow": {"取到": 1200, "入库": 1180},
+                  "basic": {"error": "官方未返回足够数据（0 行，要求 1000）"}}
+        brief = job_defs._brief(detail)
+        self.assertEqual(brief["date"], "2026-10-20")
+        self.assertIsInstance(brief["fund_flow"], str)
+        self.assertIn("入库", brief["fund_flow"])
+        self.assertIn("fund_flow", brief)
+
+    def test_long_nested_value_is_truncated(self):
+        brief = job_defs._brief({"rows": [{"i": i} for i in range(200)]})
+        self.assertLessEqual(len(brief["rows"]), 180)
+
+    def test_key_count_is_bounded(self):
+        brief = job_defs._brief({f"k{i}": i for i in range(40)})
+        self.assertLessEqual(len(brief), 14)
+
+    def test_none_and_scalar_unchanged(self):
+        self.assertIsNone(job_defs._brief(None))
+        self.assertEqual(job_defs._brief({"a": 1, "b": "x", "c": True}),
+                         {"a": 1, "b": "x", "c": True})
+        self.assertEqual(job_defs._brief("boom")[:4], "boom")
+
+
+class SelfReportedFailureTest(unittest.TestCase):
+    """阶段自报失败必须能变成 stage failed / 任务 partial。"""
+
+    def test_ok_false_becomes_failure(self):
+        reason = job_defs._self_reported_failure(
+            {"ok": False, "error": "两行都没入库"})
+        self.assertEqual(reason, "两行都没入库")
+
+    def test_errors_list_becomes_failure(self):
+        reason = job_defs._self_reported_failure(
+            {"errors": ["价格同步失败: 连接被拒"]})
+        self.assertIn("价格同步失败", reason)
+
+    def test_ok_true_is_not_a_failure(self):
+        self.assertIsNone(
+            job_defs._self_reported_failure({"ok": True, "warmed": 0}))
+
+    def test_stage_failed_makes_job_partial(self):
+        stages = {}
+        job_defs._stage(stages, "bar_warmup",
+                        lambda: {"ok": False, "error": "2 只标的没补到最新"},
+                        critical=False, dry_run=False)
+        self.assertEqual(stages["bar_warmup"]["status"], "failed")
+        self.assertEqual(job_defs._overall(stages), "partial")
+
+
+class MetricsIngestTest(unittest.TestCase):
+    """ingest_day：三种指标一起失败时必须自报失败。"""
+
+    def _run(self, fetch_side_effect, save_side_effect):
+        with mock.patch("backend.engine.trade_calendar.is_trading_day",
+                        return_value=True), \
+             mock.patch.object(metrics_ingest, "_fetch_day",
+                               side_effect=fetch_side_effect), \
+             mock.patch("backend.engine.metrics_store.save",
+                        side_effect=save_side_effect), \
+             mock.patch("backend.engine.metrics_ingest.time.sleep"):
+            return metrics_ingest.ingest_day("2026-10-20")
+
+    def test_all_kinds_failing_reports_not_ok(self):
+        out = self._run(RuntimeError("tushare 未启用"), lambda *a, **k: 0)
+        self.assertFalse(out["ok"])
+        self.assertIn("拉取失败", out["error"])
+
+    def test_zero_rows_reports_not_ok(self):
+        out = self._run(lambda *a, **k: [], lambda *a, **k: 0)
+        self.assertFalse(out["ok"])
+        self.assertIn("一行都没入库", out["error"])
+        for kind in metrics_ingest.APIS:
+            self.assertIn(kind, out)
+
+    def test_suspend_zero_is_allowed(self):
+        def save(kind, rows, src=None):
+            return 0 if kind == "suspend" else 500
+        out = self._run(lambda *a, **k: [{"ts_code": "600519.SH"}], save)
+        self.assertTrue(out["ok"])
+        self.assertNotIn("error", out)
+        self.assertEqual(out["fund_flow"]["入库"], 500)
+
+    def test_success_reports_ok(self):
+        out = self._run(lambda *a, **k: [{"ts_code": "600519.SH"}],
+                        lambda *a, **k: 600)
+        self.assertTrue(out["ok"])
+
+    def test_partial_failure_keeps_per_kind_detail(self):
+        def fetch(api, date, kind=""):
+            if kind == "suspend":
+                raise RuntimeError("接口超时")
+            return [{"ts_code": "600519.SH"}]
+        out = self._run(fetch, lambda *a, **k: 300)
+        self.assertFalse(out["ok"])
+        self.assertIn("suspend", out["error"])
+        self.assertIn("error", out["suspend"])
+
+
+class WarmupHonestyTest(unittest.TestCase):
+    """warmup：跟踪标的补不上时必须 ok=False（它以前永远 True）。"""
+
+    def _warmup(self, fetch_effect):
+        watchlist = [{"code": "600519", "type": "stock"}]
+        with mock.patch("backend.config.get_watchlist", return_value=watchlist), \
+             mock.patch("backend.mysql_db.get_holdings", return_value=[]), \
+             mock.patch.object(bar_store, "coverage",
+                               return_value=("2020-01-01", "2026-10-17", 100)), \
+             mock.patch.object(bar_store, "is_fresh", return_value=False), \
+             mock.patch.object(bar_store, "stats", return_value={"bars": 1}), \
+             mock.patch.object(bar_store, "_coll", return_value=None), \
+             mock.patch("backend.engine.qbot_strategies."
+                        "_fetch_daily_bars_extended",
+                        side_effect=fetch_effect):
+            return bar_store.warmup(years=1, refresh_stored=False)
+
+    def test_failed_target_reports_not_ok(self):
+        out = self._warmup(RuntimeError("行情源限流"))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["failed"], 1)
+        self.assertIn("没能补到最新", out["error"])
+
+    def test_all_targets_fresh_reports_ok(self):
+        with mock.patch("backend.config.get_watchlist",
+                        return_value=[{"code": "600519", "type": "stock"}]), \
+             mock.patch("backend.mysql_db.get_holdings", return_value=[]), \
+             mock.patch.object(bar_store, "coverage",
+                               return_value=("2020-01-01", "2026-10-20", 100)), \
+             mock.patch.object(bar_store, "is_fresh", return_value=True), \
+             mock.patch.object(bar_store, "stats", return_value={"bars": 1}), \
+             mock.patch.object(bar_store, "_coll", return_value=None):
+            out = bar_store.warmup(years=1, refresh_stored=False)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["failed"], 0)
+        self.assertNotIn("error", out)
+
+    def test_empty_watchlist_is_not_a_failure(self):
+        with mock.patch("backend.config.get_watchlist", return_value=[]), \
+             mock.patch("backend.mysql_db.get_holdings", return_value=[]):
+            out = bar_store.warmup(years=1)
+        self.assertFalse(out["ok"])
+        self.assertIn("无标的可预热", out["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

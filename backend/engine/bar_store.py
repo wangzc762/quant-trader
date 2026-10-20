@@ -576,8 +576,17 @@ def warmup(years: int = 3, refresh_stored: bool = True,
         msg += f"，另补齐 {refreshed} 只候选"
     if stalled:
         msg += f"（{stalled} 只未更新，常见原因：行情源限流降级、停牌或已退市）"
-    return {"ok": True, "warmed": done, "failed": failed,
-            "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
+
+    # ok 必须反映「跟踪的标的里有没有补不上」：以前永远返回 True，于是
+    # 2026-10-20 那次「0 只成功、2 只失败」在台账里照样是 succeeded，
+    # 数据缺口被记成健康。refreshed/stalled 只是顺带补的候选，不计入判定。
+    ok = failed == 0
+    result = {"ok": ok, "warmed": done, "failed": failed,
+              "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
+    if not ok:
+        result["error"] = (f"{failed} 只跟踪标的的日线没能补到最新"
+                           f"（{done} 只成功；行情源限流/停牌/退市都可能）")
+    return result
 
 
 def stats() -> dict:

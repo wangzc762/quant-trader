@@ -91,12 +91,25 @@ def _self_reported_failure(detail) -> str | None:
 
 
 def _brief(detail):
-    """把阶段返回值压成可入库的小摘要，避免把行情/回测结果塞进调度库。"""
+    """把阶段返回值压成可入库的小摘要，避免把行情/回测结果塞进调度库。
+
+    嵌套字典**不能直接丢掉**：`metrics_ingest.ingest_day` 的每个类别结果都在
+    嵌套里，以前被过滤掉，台账只剩一个 `{"date": ...}`，三种指标全失败也
+    看不出异常。现在把嵌套压成一段 JSON 字符串（截断），既留证据又不撑大库。
+    """
     if detail is None:
         return None
     if isinstance(detail, dict):
-        return {k: v for k, v in list(detail.items())[:12]
-                if isinstance(v, (int, float, str, bool, type(None)))}
+        out = {}
+        for k, v in list(detail.items())[:14]:
+            if isinstance(v, (int, float, str, bool, type(None))):
+                out[k] = v
+            else:
+                try:
+                    out[k] = json.dumps(v, ensure_ascii=False, default=str)[:180]
+                except Exception:
+                    out[k] = str(v)[:180]
+        return out
     return str(detail)[:200]
 
 

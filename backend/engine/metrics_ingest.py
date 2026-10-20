@@ -207,15 +207,39 @@ def ingest_day(date: str | None = None) -> dict:
         return {"skipped": True, "date": d, "reason": "非交易日"}
 
     out = {"date": d}
+    errors = []
+    empty = []
     for kind, api in APIS.items():
         try:
             rows = _fetch_day(api, d, kind)
         except Exception as e:
             out[kind] = {"error": str(e)[:90]}
+            errors.append(f"{kind} 拉取失败: {str(e)[:60]}")
             continue
         n = metrics_store.save(kind, rows, src="tushare")
         out[kind] = {"取到": len(rows), "入库": n}
+        # 停牌允许 0 行（今天没人停牌是正常的），其余类别 0 行就是没数据
+        if n == 0 and kind != "suspend":
+            empty.append(kind)
         time.sleep(THROTTLE)
+
+    # 三个类别全挂在指标库上都不会抛异常，阶段却会显示 succeeded ——
+    # 以前台账里只剩一个 {"date": ...}，看不出任何异常（见 _brief 的修复）。
+    if errors:
+        out["ok"] = False
+        out["error"] = "；".join(errors)[:200]
+    elif empty:
+        out["ok"] = False
+        out["error"] = (f"{'、'.join(empty)} 一行都没入库"
+                        f"（上游返回空或全是关注名单外的标的）")
+    else:
+        out["ok"] = True
+    if out["ok"]:
+        logger.info("指标汇集完成 %s: %s", d,
+                    {k: v for k, v in out.items()
+                     if isinstance(v, dict) and "入库" in v})
+    else:
+        logger.warning("指标汇集不完整 %s: %s", d, out["error"])
     return out
 
 
