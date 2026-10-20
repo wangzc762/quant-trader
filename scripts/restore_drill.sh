@@ -149,9 +149,30 @@ else
   log "  MySQL    备份包里没有 mysql.sql ✗"; RC=1
 fi
 
+# ── 告警接线：演练失败必须有人看得见 ────────────────────────────────────────
+# cron 的日志没人会主动看，所以走系统自己的告警通道（告警中心 + 邮件）。
+# key 固定、成功后 resolve，靠 alerts 的上升沿语义避免反复轰炸。
+notify_alert() {
+  local action="$1" title="$2" detail="$3"
+  docker exec -i -w /app "$APP_CONTAINER" python - "$action" "$title" "$detail" <<'PY' >/dev/null 2>&1 || true
+import sys
+from backend import alerts as a
+
+action, title, detail = sys.argv[1], sys.argv[2], sys.argv[3]
+if action == "resolve":
+    a.resolve(["backup:restore_drill:failed"])
+else:
+    a.emit([a.Alert(key="backup:restore_drill:failed", severity=a.SEV_CRITICAL,
+                    title=title, detail=detail)])
+PY
+}
+
 if [ "$RC" -eq 0 ]; then
   log "演练通过：这份备份可以恢复到临时库（已自动删除临时库）。"
+  notify_alert resolve "" ""
 else
   log "演练失败：备份包不可用或与生产数据不符，请立即排查。"
+  notify_alert emit "恢复演练失败：备份可能不可恢复" \
+    "备份包 $ARCHIVE 未能完整恢复到临时库，请立即排查（见 data/backups/restore_drill.log）。"
 fi
 exit "$RC"
