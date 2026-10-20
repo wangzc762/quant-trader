@@ -110,16 +110,19 @@ def send_price_alert(alerts: list[dict]):
         logger.error("到价提醒邮件发送失败: %s", e)
 
 
-def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = None):
+def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = None) -> bool:
     """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。
 
     scope 描述本次分析的覆盖范围（`{"screened": bool, "queued": int}`）：
     模拟任务每天 08:40 只巡检自选股那几只（sim.auto_screen=false，全市场选股
     根本没跑），但邮件正文读起来像「今天全市场没有机会」。实测用户就是据此
     误判的 —— 所以覆盖范围必须写进邮件。
+
+    返回值：True 表示真的发出去了。调用方（`backend.scheduler._send_daily_email`）
+    据此决定要不要把「今天没发出去」升级成告警 —— 邮件是唯一外发通道。
     """
     if not is_enabled():
-        return
+        return False
 
     c = _cfg()
     today = datetime.now().strftime("%Y年%m月%d日 %H:%M")
@@ -150,8 +153,10 @@ def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = N
             port     = int(c.get("smtp_port", 465)),
         )
         logger.info(f"邮件已发送 → {c['receiver']}，共 {len(actionable)} 个信号")
+        return True
     except Exception as e:
         logger.error(f"邮件发送失败: {e}")
+        return False
 
 
 # ── LLM 生成正文 ──────────────────────────────────────────────────────────────

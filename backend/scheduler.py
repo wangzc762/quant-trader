@@ -5,9 +5,6 @@ import threading
 import uuid
 from datetime import date, datetime, timezone, timedelta
 
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
-
 from backend.config import get_config
 from backend.feed import is_trading_day
 
@@ -15,7 +12,19 @@ logger = logging.getLogger(__name__)
 
 # 全项目统一使用上海时区；服务器 TZ 不可依赖（P0-2 冲突窗口计算依赖它）
 SHANGHAI = timezone(timedelta(hours=8))
-_scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+
+# apscheduler 只在「进程内自调度」这一条路径上需要（生产用独立的
+# scheduler_service 进程，API 进程根本不启动它）。放在模块级 import 会让
+# 任何 import backend.scheduler 的地方（包括 local 单测）都被这个可选依赖绑住。
+_scheduler = None
+
+
+def _get_scheduler():
+    global _scheduler
+    if _scheduler is None:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    return _scheduler
 
 
 def start():
@@ -32,44 +41,46 @@ def start():
     # 已被扭转」而均线仍是空头排列，还编了一条系统里根本没有的「北向资金流入」）。
     # 而且它一只要 4.3 分钟、7 个 LLM 智能体，快速分析 10~30 秒。
     fast_pre = bool(cfg.get("analysis", {}).get("pre_market_fast", True))
-    _scheduler.add_job(
+    from apscheduler.triggers.cron import CronTrigger
+    sched = _get_scheduler()
+    sched.add_job(
         lambda: run_pre_market("sim", fast=fast_pre),
         CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
         id="pre_market_sim", replace_existing=True,
     )
-    _scheduler.add_job(
+    sched.add_job(
         lambda: run_pre_market("real", fast=fast_pre),
         CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
         id="pre_market_real", replace_existing=True,
     )
-    _scheduler.add_job(
+    sched.add_job(
         run_post_market,
         CronTrigger(day_of_week="mon-fri", hour=post_h, minute=post_m),
         id="post_market", replace_existing=True,
     )
-    _scheduler.add_job(
+    sched.add_job(
         run_price_sync,
         CronTrigger(day_of_week="mon-fri", hour="9-14", minute="*/5"),
         id="price_sync", replace_existing=True,
     )
-    _scheduler.add_job(
+    sched.add_job(
         run_price_sync,
         CronTrigger(day_of_week="mon-fri", hour=15, minute=5),
         id="price_sync_close", replace_existing=True,
     )
     # 筹码因子月检：每月 1 号盘后跑一次 IC，达标自动纳入评分投票
-    _scheduler.add_job(
+    sched.add_job(
         run_chip_monthly_check,
         CronTrigger(day="1", hour=16, minute=30),
         id="chip_monthly_check", replace_existing=True,
     )
-    _scheduler.start()
+    sched.start()
     logger.info("调度器启动：盘前=%s（%s） 盘后=%s 价格同步=每5分钟",
                 pre, "快速分析" if fast_pre else "深度分析", post)
 
 
 def stop():
-    if _scheduler.running:
+    if _scheduler is not None and _scheduler.running:
         _scheduler.shutdown(wait=False)
 
 
@@ -84,6 +95,40 @@ def enabled() -> bool:
 
 
 # ── 核心流程 ──────────────────────────────────────────────────────────────────
+
+def _send_daily_email(signals: list, mode: str, scope: dict | None = None) -> None:
+    """发日报邮件，并把「到底发没发出去」变成可观测状态。
+
+    邮件是这个系统唯一的外发通道；SMTP 抖一晚上，日志里只会多一行，
+    而用户那边就是「今天没收到，明天也没收到」。发失败必须进告警中心。
+    """
+    from backend.engine.email_sender import send_analysis_email
+    try:
+        ok = send_analysis_email(signals, mode, scope)
+    except Exception as e:            # 发送函数自身抛异常也不能静默
+        logger.exception("日报邮件发送异常: %s", e)
+        ok = False
+    _report_email_result(bool(ok), mode)
+
+
+def _report_email_result(ok: bool, mode: str) -> None:
+    key = f"email:daily_failed:{mode}"
+    try:
+        from backend import alerts as alerts_mod
+        if ok:
+            alerts_mod.resolve([key])
+            return
+        alerts_mod.emit([alerts_mod.Alert(
+            key=key,
+            severity=alerts_mod.SEV_WARNING,
+            title=f"每日分析邮件未发出（{mode}）",
+            detail=("今天的分析邮件没能发出去（SMTP 失败或邮件未启用）。"
+                    "邮件是唯一的外发通道，收不到就等于系统静默。"),
+            context={"mode": mode},
+        )])
+    except Exception:
+        logger.exception("邮件状态告警失败")
+
 
 def run_pre_market(mode: str = "sim", manual: bool = False, fast: bool = False):
     """盘前主流程入口：全程捕获控制台日志到 MongoDB（日志页展示）。
@@ -383,13 +428,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     # ── 邮件推送（后台线程，不阻塞主流程）─────────────────────────
     if collected_signals:
-        from backend.engine.email_sender import send_analysis_email
         # scope：把「本次有没有做全市场选股」带进邮件。模拟任务默认
         # sim.auto_screen=false，每天只巡检自选股那几只；不说清楚的话，
         # 「今日无买卖信号」会被读成「今天全市场没有机会」（实测如此）。
         scope = {"screened": bool(do_screen), "queued": len(all_stocks)}
         threading.Thread(
-            target=send_analysis_email,
+            target=_send_daily_email,
             args=(collected_signals, mode, scope),
             daemon=True,
         ).start()
