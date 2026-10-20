@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 from backend import job_defs
-from backend.engine import bar_store, metrics_ingest
+from backend.engine import bar_store, chip_ingest, metrics_ingest
 
 
 class BriefTest(unittest.TestCase):
@@ -166,6 +166,44 @@ class WarmupHonestyTest(unittest.TestCase):
             out = bar_store.warmup(years=1)
         self.assertFalse(out["ok"])
         self.assertIn("无标的可预热", out["message"])
+
+
+class ChipVisibilityTest(unittest.TestCase):
+    """筹码汇集：一只都算不出来时必须报失败并给出补救办法。
+
+    实测 2026-10-20：台账连续多天 `标的3 / 算出0 / 入库0` 全绿，因为
+    换手率历史只有 11 天（metrics 回填从没跑过），而阶段不知道这是失败。
+    """
+
+    def _refresh(self, rows):
+        with mock.patch("backend.engine.metrics_ingest.relevant_codes",
+                        return_value={"600519"}), \
+             mock.patch.object(chip_ingest, "compute_for", return_value=rows), \
+             mock.patch.object(chip_ingest, "_turnover_map",
+                               return_value={"2026-10-20": 0.58}), \
+             mock.patch("backend.engine.bar_store.load_bars",
+                        return_value=[{"date": "2026-10-20"}] * 70), \
+             mock.patch("backend.engine.metrics_store.save", return_value=3):
+            return chip_ingest.refresh()
+
+    def test_no_rows_reports_not_ok_with_hint(self):
+        out = self._refresh([])
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["算出"], 0)
+        self.assertIn("backfill", out["error"])
+        self.assertIn("换手率历史 1 天", out["error"])
+
+    def test_rows_reports_ok(self):
+        out = self._refresh([{"date": "2026-10-20", "winner_rate": 50.0}])
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["算出"], 1)
+
+    def test_no_relevant_codes_is_not_a_failure(self):
+        with mock.patch("backend.engine.metrics_ingest.relevant_codes",
+                        return_value=set()):
+            out = chip_ingest.refresh()
+        self.assertNotIn("ok", out)
+        self.assertEqual(out["标的"], 0)
 
 
 if __name__ == "__main__":

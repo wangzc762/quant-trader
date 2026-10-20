@@ -166,4 +166,32 @@ def refresh(codes: list[str] | None = None, limit: int = 0) -> dict:
 
     out = {"标的": len(codes), "算出": done, "跳过": skipped, "入库": saved}
     logger.info("筹码汇集（本地）：%s", out)
+    # 一只都没算出来却记 succeeded 是假绿：筹码输入是「K线 + 换手率」，
+    # 换手率来自 metrics 的 basic 类。实测 2026-10-20 之前库里只有 11 天
+    # 换手率（回填从没跑过、管理写接口默认关闭），筹码因此连续多天
+    # 标的3/算出0/入库0 全绿。判据和补救办法都写进 error，别让人再猜。
+    if codes and done == 0:
+        sample = codes[0]
+        try:
+            from backend.engine import bar_store
+            bars = len(bar_store.load_bars(sample) or [])
+        except Exception:
+            bars = 0
+        try:
+            hsl_days = len(_turnover_map(sample))
+        except Exception:
+            hsl_days = 0
+        out["ok"] = False
+        out["sample"] = sample
+        out["bars"] = bars
+        out["hsl_days"] = hsl_days
+        out["error"] = (
+            f"{len(codes)} 只标的全部算不出筹码：换手率历史 {hsl_days} 天、"
+            f"K线 {bars} 根（需要 ≥{MIN_BARS} 根且换手率覆盖 ≥{int(MIN_HSL_COVER * 100)}%）。"
+            f"换手率来自 metrics basic 类，先回填："
+            f"metrics_ingest.backfill(days=180, kinds=['basic'])"
+        )
+        logger.warning("筹码汇集无结果：%s", out["error"])
+    elif codes:
+        out["ok"] = True
     return out
