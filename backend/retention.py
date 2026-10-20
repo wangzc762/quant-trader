@@ -7,15 +7,19 @@
 2. `data/reports/weekly/*` —— 每周两份（JSON + Markdown）；
 3. `scheduler_events` —— **写入最频繁**：盘中每 5 分钟一次任务，每次至少
    写 start/finish 两条事件；一个交易日的盘中任务就是数百条，
-   一年累积数十万行。
+   一年累积数十万行；
+4. `scheduled_job_runs` —— 每次运行一条台账（含 summary_json），
+   每天约 300 条，一年十余万行。
 
 策略：
 - 报告文件按**天数**保留（默认 180 天），按 mtime 删除；
 - 台账事件按**条数 + 天数**双重保留，先按天数删，再按条数兜底；
+- 运行台账同理，但保留期更长（默认 365 天），因为告警规则要读它；
 - 删除后执行 `VACUUM`（可选）回收空间；
 - 只在**领导实例**的维护任务里跑，避免多实例并发删同一批文件。
 
-安全边界：只删除 `data/reports/` 下的文件与 `scheduler_events` 表行。
+安全边界：只删除 `data/reports/` 下的文件与 `scheduler_events` /
+`scheduled_job_runs` 两张表里的过期行。
 **绝不**触碰 `data/audit/`（审计证据）、`scheduler.sqlite3` 的其它表、
 MySQL / MongoDB 卷。
 """
@@ -33,6 +37,9 @@ SHANGHAI = timezone(timedelta(hours=8))
 DEFAULT_REPORT_KEEP_DAYS = 180
 DEFAULT_EVENT_KEEP_DAYS = 90
 DEFAULT_EVENT_KEEP_ROWS = 200_000
+# 运行台账比事件留得久：它是「任务跑没跑过」的审计依据，告警规则也要读它
+DEFAULT_RUN_KEEP_DAYS = 365
+DEFAULT_RUN_KEEP_ROWS = 100_000
 
 # 允许清理的报告子目录（白名单，避免误删）
 CLEANABLE_REPORT_SUBDIRS = ("backtest", "weekly")
@@ -63,6 +70,14 @@ def event_keep_days() -> int:
 
 def event_keep_rows() -> int:
     return max(1000, _env_int("EVENT_KEEP_ROWS", DEFAULT_EVENT_KEEP_ROWS))
+
+
+def run_keep_days() -> int:
+    return max(30, _env_int("RETENTION_RUN_DAYS", DEFAULT_RUN_KEEP_DAYS))
+
+
+def run_keep_rows() -> int:
+    return max(5000, _env_int("RETENTION_RUN_ROWS", DEFAULT_RUN_KEEP_ROWS))
 
 
 # ── 报告文件 ────────────────────────────────────────────────────────────────
@@ -220,6 +235,65 @@ def prune_events(keep_days: int | None = None, keep_rows: int | None = None,
     return result
 
 
+def prune_runs(keep_days: int | None = None, keep_rows: int | None = None,
+               dry_run: bool = False, store=None) -> dict:
+    """清理 `scheduled_job_runs`（运行台账），按天数 + 条数双重保留。
+
+    台账每天新增约 300 条（盘中 5 分钟任务各写一条运行记录），一年十余万行。
+    保留期比 `scheduler_events` 宽松得多（默认 365 天）：它是「任务跑没跑过」
+    的审计依据，月度任务漏跑、连续失败等告警规则都要读它。
+
+    正在运行的行（`finished_at IS NULL`）永远不删。
+    """
+    from backend import scheduler_store as st
+    st = store or st
+
+    keep_days = keep_days if keep_days is not None else run_keep_days()
+    keep_rows = keep_rows if keep_rows is not None else run_keep_rows()
+    cutoff = (datetime.now(SHANGHAI) - timedelta(days=keep_days)).isoformat()
+
+    result = {"removed_by_age": 0, "removed_by_rows": 0, "kept": 0,
+              "keep_days": keep_days, "keep_rows": keep_rows}
+
+    try:
+        with st.get_conn() as conn:
+            result["kept"] = conn.execute(
+                "SELECT COUNT(*) FROM scheduled_job_runs").fetchone()[0]
+            if dry_run:
+                return result
+
+            cur = conn.execute(
+                "DELETE FROM scheduled_job_runs "
+                "WHERE started_at < ? AND finished_at IS NOT NULL", (cutoff,))
+            result["removed_by_age"] = cur.rowcount or 0
+
+            total = conn.execute(
+                "SELECT COUNT(*) FROM scheduled_job_runs").fetchone()[0]
+            if total > keep_rows:
+                excess = total - keep_rows
+                cur = conn.execute(
+                    "DELETE FROM scheduled_job_runs WHERE finished_at IS NOT NULL "
+                    "AND run_id IN (SELECT run_id FROM scheduled_job_runs "
+                    "  WHERE finished_at IS NOT NULL "
+                    "  ORDER BY started_at ASC LIMIT ?)",
+                    (excess,))
+                result["removed_by_rows"] = cur.rowcount or 0
+
+            result["kept"] = conn.execute(
+                "SELECT COUNT(*) FROM scheduled_job_runs").fetchone()[0]
+    except sqlite3.Error as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+        logger.warning("运行台账清理失败: %s", e)
+        return result
+
+    removed = result["removed_by_age"] + result["removed_by_rows"]
+    if removed:
+        logger.info("台账运行记录清理：删除 %d 条（按龄 %d / 按量 %d），保留 %d 条",
+                    removed, result["removed_by_age"],
+                    result["removed_by_rows"], result["kept"])
+    return result
+
+
 def vacuum(store=None) -> dict:
     """回收 SQLite 空间。返回删除前后的页数。
 
@@ -275,6 +349,7 @@ def prune_all(store=None, dry_run: bool = False,
     result = {
         "reports": prune_reports(dry_run=dry_run),
         "events": prune_events(dry_run=dry_run, store=store),
+        "runs": prune_runs(dry_run=dry_run, store=store),
     }
     if do_vacuum and not dry_run:
         result["vacuum"] = vacuum(store=store)

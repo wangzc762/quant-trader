@@ -965,7 +965,9 @@ def _job_retention_maintenance(ctx):
                                "detail": {"reports_removed":
                                           preview["reports"]["removed"],
                                           "events_would_keep":
-                                          preview["events"]["kept"]}}
+                                          preview["events"]["kept"],
+                                          "runs_would_keep":
+                                          preview["runs"]["kept"]}}
         return JobResult(status="succeeded",
                          summary={"stages": stages, "dry_run": True,
                                   "preview": preview},
@@ -993,11 +995,22 @@ def _job_retention_maintenance(ctx):
         stages["events"]["status"] = "failed"
         stages["events"]["error"] = result["events"]["error"]
 
+    stages["runs"] = {
+        "status": "succeeded", "critical": True,
+        "detail": {"removed_by_age": result["runs"]["removed_by_age"],
+                   "removed_by_rows": result["runs"]["removed_by_rows"],
+                   "kept": result["runs"]["kept"]},
+    }
+    if result["runs"].get("error"):
+        stages["runs"]["status"] = "failed"
+        stages["runs"]["error"] = result["runs"]["error"]
+
     return JobResult(
         status=_overall(stages),
         summary={"stages": stages, "ledger": result.get("ledger"),
                  "reports_usage": result.get("reports_usage")},
         metrics={"events_kept": result["events"]["kept"],
+                 "runs_kept": result["runs"]["kept"],
                  "reports_removed": result["reports"]["removed"]},
     )
 

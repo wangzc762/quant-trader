@@ -179,6 +179,75 @@ class EventPruneTest(_RetentionCase):
         self.assertGreater(stats["db_bytes"], 0)
 
 
+class RunPruneTest(_RetentionCase):
+    """§10.1：运行台账也不能无限增长（每天约 300 条）。"""
+
+    _seq = 0
+
+    def _seed(self, n: int, finish: bool = True) -> list[str]:
+        runs = []
+        for _ in range(n):
+            # occurrence_key 有唯一约束，每次调用都要用新的键
+            RunPruneTest._seq += 1
+            rid = self.st.start_run("j1", f"occ-{RunPruneTest._seq}", "system")
+            runs.append(rid)
+            if finish:
+                self.st.finish_run(rid, "succeeded")
+        return runs
+
+    def test_prune_by_age(self):
+        self._seed(30)
+        with self.st.get_conn() as c:
+            c.execute(
+                "UPDATE scheduled_job_runs SET started_at=?, finished_at=? "
+                "WHERE run_id IN (SELECT run_id FROM scheduled_job_runs "
+                "                 ORDER BY started_at LIMIT 20)",
+                ("2020-01-01T09:00:00+08:00", "2020-01-01T09:01:00+08:00"))
+        r = self.ret.prune_runs(keep_days=365, keep_rows=100000)
+        self.assertEqual(r["removed_by_age"], 20)
+        self.assertEqual(r["kept"], 10)
+
+    def test_prune_by_row_cap(self):
+        self._seed(100)
+        r = self.ret.prune_runs(keep_days=3650, keep_rows=30)
+        self.assertEqual(r["removed_by_rows"], 70)
+        self.assertEqual(r["kept"], 30)
+
+    def test_running_rows_survive(self):
+        """正在运行的行（没有 finished_at）绝不能被删。"""
+        running = self._seed(1, finish=False)[0]
+        self._seed(5)
+        r = self.ret.prune_runs(keep_days=1, keep_rows=1)
+        self.assertIsNotNone(self.st.get_run(running), "运行中的记录必须保留")
+        self.assertGreaterEqual(r["kept"], 1)
+
+    def test_recent_runs_survive(self):
+        self._seed(10)
+        r = self.ret.prune_runs(keep_days=365, keep_rows=100000)
+        self.assertEqual(r["removed_by_age"], 0)
+        self.assertEqual(r["kept"], 10)
+
+    def test_dry_run_keeps_rows(self):
+        self._seed(20)
+        with self.st.get_conn() as c:
+            c.execute("UPDATE scheduled_job_runs SET started_at=?",
+                      ("2020-01-01T09:00:00+08:00",))
+        r = self.ret.prune_runs(keep_days=1, dry_run=True)
+        self.assertEqual(r["removed_by_age"], 0)
+        self.assertEqual(r["kept"], 20)
+
+    def test_other_tables_untouched(self):
+        """清理运行台账不得影响事件、租约与告警状态。"""
+        self._seed(20)
+        self.st.log_event("r1", "j1", "stage", "m", mode="system")
+        self.st.acquire_lease("A", ttl_seconds=60)
+        self.ret.prune_runs(keep_days=1, keep_rows=1)
+        self.assertIsNotNone(self.st.lease_holder())
+        with self.st.get_conn() as c:
+            self.assertEqual(
+                c.execute("SELECT COUNT(*) FROM scheduler_events").fetchone()[0], 1)
+
+
 class BacktestResourceTest(unittest.TestCase):
     """§10.1：线程受限、结果一致、资源释放。"""
 
@@ -309,7 +378,8 @@ class RetentionJobTest(unittest.TestCase):
         from backend import job_defs
         with mock.patch("backend.retention.prune_all") as prune:
             prune.return_value = {"reports": {"removed": 3},
-                                  "events": {"kept": 100}}
+                                  "events": {"kept": 100},
+                                  "runs": {"kept": 50}}
             result = job_defs._job_retention_maintenance({"dry_run": True})
         self.assertEqual(result.status, "succeeded")
         prune.assert_called_once_with(dry_run=True)
@@ -320,6 +390,7 @@ class RetentionJobTest(unittest.TestCase):
             prune.return_value = {
                 "reports": {"removed": 2, "freed_bytes": 4096},
                 "events": {"removed_by_age": 10, "removed_by_rows": 5, "kept": 200},
+                "runs": {"removed_by_age": 1, "removed_by_rows": 2, "kept": 300},
                 "ledger": {"events": 200}, "reports_usage": {"file_count": 1},
             }
             result = job_defs._job_retention_maintenance({"dry_run": False})
@@ -335,6 +406,7 @@ class RetentionJobTest(unittest.TestCase):
                 "reports": {"removed": 0, "freed_bytes": 0},
                 "events": {"removed_by_age": 0, "removed_by_rows": 0, "kept": 0,
                            "error": "database is locked"},
+                "runs": {"removed_by_age": 0, "removed_by_rows": 0, "kept": 0},
                 "ledger": {}, "reports_usage": {},
             }
             result = job_defs._job_retention_maintenance({"dry_run": False})
