@@ -129,6 +129,9 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # ── 成交额兜底 ───────────────────────────────────────────────
     # 必须在流动性门槛之前：行情源在 09:00 交易日翻转后会把当日成交额整体
     # 归零，而门槛是 `成交额 >= 5000 万`，会让整个市场变成 0 候选。
+    # 先按行情源原样留一份全市场成交额快照（兜底前！否则存下去的是兜底值）
+    if save:
+        _save_universe_amounts(df)
     df = _backfill_amount_from_bars(df)
 
     # ── 市场宽度记录 ─────────────────────────────────────────────
@@ -2514,6 +2517,83 @@ def _to_float(v):
         return None
 
 
+UNIVERSE_AMOUNTS_COLL = "universe_amounts"
+UNIVERSE_SNAPSHOT_MIN_ROWS = 100
+UNIVERSE_SNAPSHOT_MIN_RATIO = 0.5
+
+
+def _save_universe_amounts(df, day: str | None = None) -> int:
+    """把本次行情的全市场成交额存一份快照，供下一交易日盘前兜底。
+
+    为什么需要：`bar_store.latest_settled_amounts()` 只覆盖 K 线库里那几百只
+    （关注名单 + 历次候选），ETF 选股池有 1600+ 只。2026-10-12~16 的事故是
+    行情源在 09:00 交易日翻转时把整列成交额置 0 —— 只有 K 线兜底的话，
+    整个 ETF 池照样会被 `成交额 >= min_amount` 一次性砍光。
+
+    只存“看起来像真实行情”的快照：成交额 > 0 的行数必须达到
+    `max(MIN_ROWS, MIN_RATIO * 总行数)`，否则不写 —— 否则 09:00 那一刻
+    抓到的一整列 0 会把前一天的好快照覆盖掉。
+    """
+    import pandas as pd
+    if df is None or df.empty or "amount" not in df.columns or "code" not in df.columns:
+        return 0
+    amounts = pd.to_numeric(df["amount"], errors="coerce")
+    ok = amounts > 0
+    n_ok = int(ok.sum())
+    floor = max(UNIVERSE_SNAPSHOT_MIN_ROWS,
+                int(len(df) * UNIVERSE_SNAPSHOT_MIN_RATIO))
+    if n_ok < floor:
+        logger.warning(
+            "选股：本次行情只有 %d/%d 条成交额>0，低于快照门槛 %d，"
+            "不覆盖上一交易日的成交额快照（疑似行情源交易日翻转）",
+            n_ok, len(df), floor)
+        return 0
+
+    from datetime import datetime
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    payload = {
+        str(c).split(".")[0].zfill(6): float(a)
+        for c, a in zip(df.loc[ok, "code"], amounts[ok])
+    }
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return 0
+        db[UNIVERSE_AMOUNTS_COLL].update_one(
+            {"_id": day},
+            {"$set": {"amounts": payload, "rows": len(payload),
+                      "at": datetime.now().isoformat(timespec="seconds")}},
+            upsert=True)
+        return len(payload)
+    except Exception as e:
+        logger.warning("选股：保存成交额快照失败: %s", e)
+        return 0
+
+
+def _latest_universe_amounts(before: str | None = None) -> dict:
+    """取 `before`（默认今天）之前最近一份成交额快照：{code: amount}。
+
+    盘前用它补齐 K 线库覆盖不到的标的，口径同样是“上一交易日成交额”。
+    """
+    from datetime import datetime
+    before = before or datetime.now().strftime("%Y-%m-%d")
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return {}
+        doc = db[UNIVERSE_AMOUNTS_COLL].find_one(
+            {"_id": {"$lt": before}}, sort=[("_id", -1)])
+        if not doc:
+            return {}
+        amounts = doc.get("amounts") or {}
+        return {str(k).zfill(6): float(v) for k, v in amounts.items()}
+    except Exception as e:
+        logger.warning("选股：读取成交额快照失败: %s", e)
+        return {}
+
+
 def _backfill_amount_from_bars(df):
     """当日成交额缺失/为 0 时，用上一交易日「已定稿」成交额兜底。
 
@@ -2544,6 +2624,13 @@ def _backfill_amount_from_bars(df):
         prev = bar_store.latest_settled_amounts()
     except Exception as e:
         logger.warning("选股：读取上一交易日成交额失败: %s", e)
+    # K 线库只覆盖几百只，ETF 全市场靠上一交易日的整表快照补齐
+    try:
+        snapshot = _latest_universe_amounts()
+        if snapshot:
+            prev = {**snapshot, **prev}
+    except Exception as e:
+        logger.warning("选股：读取成交额快照失败: %s", e)
 
     if not prev:
         logger.warning(

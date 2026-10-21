@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from backend.research import backtest as bt
@@ -411,6 +412,57 @@ class RetentionJobTest(unittest.TestCase):
             }
             result = job_defs._job_retention_maintenance({"dry_run": False})
         self.assertEqual(result.status, "failed")
+
+
+class UniverseSnapshotRetentionTest(unittest.TestCase):
+    """成交额快照也要有保留期：每天新增一份，不管它就是只增不减的集合。"""
+
+    def _db(self, days):
+        state = {"ids": [f"2026-09-{d:02d}" for d in days]}
+
+        class _Coll:
+            def find(self, flt, proj=None):
+                cut = flt["_id"]["$lt"]
+                return [{"_id": i} for i in state["ids"] if i < cut]
+
+            def count_documents(self, flt):
+                return len(state["ids"])
+
+            def delete_many(self, flt):
+                gone = [i for i in flt["_id"]["$in"] if i in state["ids"]]
+                state["ids"] = [i for i in state["ids"] if i not in gone]
+                return SimpleNamespace(deleted_count=len(gone))
+
+        class _DB:
+            def __getitem__(self, name):
+                return _Coll()
+
+        return _DB(), state
+
+    def test_prune_removes_only_stale_days(self):
+        from backend import retention
+        db, state = self._db([1, 2, 3])
+        with mock.patch("backend.db.get_db", return_value=db):
+            out = retention.prune_universe_amounts(keep_days=0)
+        self.assertEqual(out["removed"], 3)
+        self.assertEqual(out["kept"], 0)
+        self.assertEqual(state["ids"], [])
+
+    def test_dry_run_deletes_nothing(self):
+        from backend import retention
+        db, state = self._db([1, 2])
+        with mock.patch("backend.db.get_db", return_value=db):
+            out = retention.prune_universe_amounts(keep_days=0, dry_run=True)
+        self.assertEqual(out["removed"], 0)
+        self.assertEqual(out["would_remove"], 2)
+        self.assertEqual(len(state["ids"]), 2)
+
+    def test_mongo_unavailable_is_not_fatal(self):
+        from backend import retention
+        with mock.patch("backend.db.get_db", return_value=None):
+            out = retention.prune_universe_amounts()
+        self.assertEqual(out["removed"], 0)
+        self.assertIn("skipped", out)
 
 
 if __name__ == "__main__":

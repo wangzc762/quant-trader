@@ -41,6 +41,9 @@ DEFAULT_EVENT_KEEP_ROWS = 200_000
 DEFAULT_RUN_KEEP_DAYS = 365
 DEFAULT_RUN_KEEP_ROWS = 100_000
 
+# 全市场成交额快照（选股兜底用）：每个交易日一份，留一个月足够跨长假
+DEFAULT_UNIVERSE_KEEP_DAYS = 30
+
 # 允许清理的报告子目录（白名单，避免误删）
 CLEANABLE_REPORT_SUBDIRS = ("backtest", "weekly")
 
@@ -81,6 +84,39 @@ def run_keep_rows() -> int:
 
 
 # ── 报告文件 ────────────────────────────────────────────────────────────────
+
+def universe_keep_days() -> int:
+    return _env_int("UNIVERSE_SNAPSHOT_KEEP_DAYS", DEFAULT_UNIVERSE_KEEP_DAYS)
+
+
+def prune_universe_amounts(keep_days: int | None = None,
+                           dry_run: bool = False) -> dict:
+    """清理 `universe_amounts` 成交额快照，只保留最近 keep_days 天。
+
+    快照是"上一交易日成交额"的来源（选股兜底），容量很小（1700 只 ≈ 40KB/天），
+    但它是每天新增一份的，长期不管就是一个只增不减的集合。
+    """
+    keep_days = keep_days if keep_days is not None else universe_keep_days()
+    cutoff = (datetime.now(SHANGHAI) - timedelta(days=keep_days)).strftime("%Y-%m-%d")
+    result = {"removed": 0, "kept": 0, "keep_days": keep_days}
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            result["skipped"] = "MongoDB 不可用"
+            return result
+        coll = db["universe_amounts"]
+        stale = [d["_id"] for d in coll.find({"_id": {"$lt": cutoff}}, {"_id": 1})]
+        result["kept"] = coll.count_documents({}) - len(stale)
+        if stale and not dry_run:
+            result["removed"] = coll.delete_many({"_id": {"$in": stale}}).deleted_count
+        elif stale:
+            result["would_remove"] = len(stale)
+        return result
+    except Exception as e:
+        result["error"] = str(e)[:200]
+        return result
+
 
 def prune_reports(keep_days: int | None = None, dry_run: bool = False) -> dict:
     """删除过期报告文件。返回 {removed, freed_bytes, scanned, skipped}。
@@ -350,6 +386,7 @@ def prune_all(store=None, dry_run: bool = False,
         "reports": prune_reports(dry_run=dry_run),
         "events": prune_events(dry_run=dry_run, store=store),
         "runs": prune_runs(dry_run=dry_run, store=store),
+        "universe_amounts": prune_universe_amounts(dry_run=dry_run),
     }
     if do_vacuum and not dry_run:
         result["vacuum"] = vacuum(store=store)

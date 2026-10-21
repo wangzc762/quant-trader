@@ -1022,6 +1022,19 @@ def _job_retention_maintenance(ctx):
         stages["runs"]["status"] = "failed"
         stages["runs"]["error"] = result["runs"]["error"]
 
+    universe = result.get("universe_amounts") or {}
+    stages["universe_amounts"] = {
+        "status": "succeeded", "critical": False,
+        "detail": {"removed": universe.get("removed", 0),
+                   "kept": universe.get("kept", 0),
+                   "keep_days": universe.get("keep_days")},
+    }
+    if universe.get("error") or universe.get("skipped"):
+        # 快照清理失败不致命（容量很小），但要让它在台账里看得见
+        stages["universe_amounts"]["status"] = "failed"
+        stages["universe_amounts"]["error"] = (
+            universe.get("error") or universe.get("skipped"))
+
     return JobResult(
         status=_overall(stages),
         summary={"stages": stages, "ledger": result.get("ledger"),

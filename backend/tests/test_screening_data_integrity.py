@@ -435,5 +435,81 @@ class QuietSignalsTest(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html)
 
 
+class UniverseSnapshotTest(unittest.TestCase):
+    """成交额兜底的第二个来源：上一交易日的全市场成交额快照。
+
+    K 线库只覆盖关注名单 + 历次候选（几百只），ETF 选股池有 1600+ 只。
+    真实事故里行情源把整列成交额置 0，只靠 K 线兜底，ETF 池仍会被清空。
+    """
+
+    def _df(self, amounts):
+        return pd.DataFrame({
+            "code": ["510050", "588000", "159915", "511090"],
+            "name": ["50ETF", "科创50", "创业板", "国债ETF"],
+            "price": [3.0, 1.0, 2.0, 100.0],
+            "pct_chg": [0.1, -0.2, 0.3, 0.0],
+            "amount": amounts,
+        })
+
+    def test_zero_amounts_do_not_overwrite_snapshot(self):
+        from backend.engine import screener
+        df = self._df([0.0, 0.0, 0.0, 0.0])
+        with patch.object(screener, "UNIVERSE_SNAPSHOT_MIN_ROWS", 1):
+            self.assertEqual(screener._save_universe_amounts(df), 0)
+
+    def test_healthy_fetch_is_saved(self):
+        from backend.engine import screener
+        saved = {}
+
+        class _Coll:
+            def update_one(self, flt, update, upsert=False):
+                saved[flt["_id"]] = update["$set"]
+
+        class _DB:
+            def __getitem__(self, name):
+                return _Coll()
+
+        df = self._df([1e8, 2e8, 3e8, 1.5e8])
+        with patch.object(screener, "UNIVERSE_SNAPSHOT_MIN_ROWS", 1), \
+             patch("backend.db.get_db", return_value=_DB()):
+            n = screener._save_universe_amounts(df, day="2026-10-20")
+        self.assertEqual(n, 4)
+        self.assertEqual(saved["2026-10-20"]["rows"], 4)
+        self.assertAlmostEqual(saved["2026-10-20"]["amounts"]["511090"], 1.5e8)
+
+    def test_backfill_uses_snapshot_when_bars_are_missing(self):
+        from backend.engine import screener
+        df = self._df([0.0, 0.0, 0.0, 0.0])
+        with patch("backend.engine.bar_store.latest_settled_amounts",
+                   return_value={}), \
+             patch.object(screener, "_latest_universe_amounts",
+                          return_value={"510050": 5.2e8, "511090": 9.1e8}):
+            out = screener._backfill_amount_from_bars(df)
+        got = dict(zip(out["code"], out["amount"]))
+        self.assertAlmostEqual(got["510050"], 5.2e8)
+        self.assertAlmostEqual(got["511090"], 9.1e8)
+        # 快照里没有的标的不会被凭空造数
+        self.assertEqual(got["588000"], 0.0)
+        kinds = dict(zip(out["code"], out["amount_proxy_kind"]))
+        self.assertEqual(kinds["510050"], "prev_settled_amount")
+        self.assertEqual(kinds["588000"], "")
+
+    def test_bars_take_precedence_over_snapshot(self):
+        from backend.engine import screener
+        df = self._df([0.0, 0.0, 0.0, 0.0])
+        with patch("backend.engine.bar_store.latest_settled_amounts",
+                   return_value={"510050": 6.0e8}), \
+             patch.object(screener, "_latest_universe_amounts",
+                          return_value={"510050": 1.0e8}):
+            out = screener._backfill_amount_from_bars(df)
+        got = dict(zip(out["code"], out["amount"]))
+        self.assertAlmostEqual(got["510050"], 6.0e8)
+
+    def test_no_db_means_empty_snapshot(self):
+        from backend.engine import screener
+        with patch("backend.db.get_db", return_value=None):
+            self.assertEqual(screener._latest_universe_amounts(), {})
+
+
 if __name__ == "__main__":
     unittest.main()
