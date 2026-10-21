@@ -157,27 +157,37 @@ def _parse_date(stamp: str):
 
 
 def _brief_reports(st, start, end) -> dict:
-    """模拟/实盘分析摘要 —— 明确两者不可混用（§9.6 第 4 项）。"""
+    """模拟/实盘分析摘要 —— 明确两者不可混用（§9.6 第 4 项）。
+
+    必须取「本周区间内」的最后一次运行，不能用 `latest_run`：周报在周六早上
+    生成、报的是上一个完整周，那时最新一次运行已经是本周的了，落在区间之外，
+    两个模式会永远显示「未运行」（2026-10-17 生成的 W41 就是这样，实际那周
+    盘前任务每天都在跑）。
+    """
     out = {"sim": None, "real": None,
            "note": "模拟与实盘账户口径不同，不可混用或相加。"}
     for mode, job_id in (("sim", "pre_market_sim"), ("real", "pre_market_real")):
+        last = None
         try:
-            last = st.latest_run(job_id)
+            for cand in st.list_runs(job_id=job_id, limit=200):
+                stamp = _parse_date(cand.get("started_at")
+                                    or cand.get("created_at") or "")
+                if stamp and start <= stamp <= end:
+                    last = cand          # 列表新→旧，第一个命中就是本周最后一次
+                    break
         except Exception:
             last = None
         if not last:
             continue
-        stamp = _parse_date(last.get("started_at") or last.get("created_at") or "")
-        if stamp and start <= stamp <= end:
-            summary = last.get("summary") or {}
-            out[mode] = {
-                "status": last.get("status"),
-                "finished_at": last.get("finished_at"),
-                "execution_allowed": summary.get("execution_allowed", False),
-                "calendar_trusted": summary.get("calendar_trusted"),
-                "conflicts_blocked": summary.get("conflicts_blocked"),
-                "quantity_forced_zero": summary.get("quantity_forced_zero"),
-            }
+        summary = last.get("summary") or {}
+        out[mode] = {
+            "status": last.get("status"),
+            "finished_at": last.get("finished_at"),
+            "execution_allowed": summary.get("execution_allowed", False),
+            "calendar_trusted": summary.get("calendar_trusted"),
+            "conflicts_blocked": summary.get("conflicts_blocked"),
+            "quantity_forced_zero": summary.get("quantity_forced_zero"),
+        }
     return out
 
 
@@ -341,7 +351,7 @@ def render_markdown(payload: dict) -> str:
             lines.append(f"| `{item['job_id']}` | {item['max_duration_ms']} ms |")
         lines.append("")
 
-    lines += ["## 3. 数据新鲜度", "", "| 数据 | 最近完成 |", "|---|---|"]
+    lines += ["## 3. 数据新鲜度（截至目前，不限本周）", "", "| 数据 | 最近完成 |", "|---|---|"]
     for k, v in (payload.get("data_freshness") or {}).items():
         lines.append(f"| `{k}` | {v or '—'} |")
     lines.append("")

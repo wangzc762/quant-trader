@@ -1067,6 +1067,41 @@ class WeeklyReportTest(_ResearchCase):
         self.assertEqual(start.weekday(), 0)      # 周一
         self.assertEqual((end - start).days, 6)
 
+
+class WeeklyAccountSectionTest(_ResearchCase):
+    """§9.6 账户摘要：必须取本周内的运行，不能取「最新一次」。
+
+    事故：周报在周六生成、报上一个完整周，那时 latest_run 已经是本周的了，
+    区间判断落空，模拟与实盘两栏永远显示「未运行」（W37~W41 全都是这样）。
+    """
+
+    def test_picks_last_run_inside_the_week(self):
+        runs = [
+            {"started_at": "2026-10-16T08:40:00", "status": "succeeded",
+             "finished_at": "2026-10-16T08:41:00", "summary": {}},   # 本周（窗外）
+            {"started_at": "2026-10-07T08:40:00", "status": "succeeded",
+             "finished_at": "2026-10-07T08:45:00",
+             "summary": {"execution_allowed": False, "calendar_trusted": True,
+                         "conflicts_blocked": 2}},
+        ]
+        with mock.patch.object(self.st, "list_runs", return_value=runs):
+            out = wr._brief_reports(self.st, date(2026, 10, 5), date(2026, 10, 11))
+        self.assertIsNotNone(out["sim"], "本周内明明跑过，不能报未运行")
+        self.assertEqual(out["sim"]["finished_at"], "2026-10-07T08:45:00")
+        self.assertEqual(out["sim"]["conflicts_blocked"], 2)
+
+    def test_only_out_of_window_runs_stay_empty(self):
+        runs = [{"started_at": "2026-10-16T08:40:00", "status": "succeeded",
+                 "finished_at": "2026-10-16T08:41:00", "summary": {}}]
+        with mock.patch.object(self.st, "list_runs", return_value=runs):
+            out = wr._brief_reports(self.st, date(2026, 10, 5), date(2026, 10, 11))
+        self.assertIsNone(out["sim"])
+
+    def test_markdown_labels_freshness_as_of_now(self):
+        info = wr.generate(wr.iso_week_of(date.today()))
+        md = Path(info["md_path"]).read_text(encoding="utf-8")
+        self.assertIn("截至目前，不限本周", md)
+
     def test_json_path_layout(self):
         info = wr.generate("2026-W38")
         self.assertTrue(str(info["json_path"]).endswith("2026-W38.json"))
