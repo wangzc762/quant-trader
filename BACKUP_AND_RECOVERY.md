@@ -262,3 +262,79 @@ rm -rf /tmp/esc
 - 归档目录可用 `ESCROW_DIR` 覆盖，例如放到挂载的 U 盘或同步盘。
 - 归档不进 git（`backups/` 已在 `.gitignore`），也不进每日备份包。
 
+
+---
+
+## 10. 对外暴露面：只留「回环 + 局域网」
+
+**2026-10-21 的发现**：服务器 `enp4s0` 上有公网 IPv6（`240e:390:494d:1db0::5b`），
+而 `docker-compose.yml` 里的 `ports:` 写的是 `"8890:8888"` / `"8090:80"` /
+`"8079:8079"` —— 这种写法 docker 会同时监听 `0.0.0.0` **和 `[::]`**。实测从另一个
+运营商的 IPv6 地址可以直接连上这三个端口，等于把 API、前端、行情代理暴露给了全网。
+（IPv4 侧有 NAT，反而是安全的。）
+
+已改为在服务器本地 `docker-compose.override.yml`（不进 git）里显式指定绑定地址：
+
+```yaml
+services:
+  quant-backend:
+    ports: !override
+      - "127.0.0.1:8890:8888"      # 宿主机健康检查 / 看门狗 / 运维脚本
+      - "192.168.2.37:8890:8888"   # 局域网
+  quant-frontend:
+    ports: !override
+      - "127.0.0.1:8090:80"
+      - "192.168.2.37:8090:80"
+  akshare-api:
+    ports: !override
+      - "127.0.0.1:8079:8079"      # 只给同机脚本用，容器间走 quant-net 内网
+```
+
+改完 `docker compose up -d --no-deps quant-backend quant-frontend akshare-api`，
+用 `ss -ltn | grep -E ':(8890|8090|8079)\b'` 确认只剩 `127.0.0.1` 与 `192.168.2.37`。
+
+需要远程看前端时用端口转发，别再开公网：
+
+```bash
+ssh -L 8090:127.0.0.1:8090 wzc@100.107.75.15   # 然后本机开 http://127.0.0.1:8090
+```
+
+> 注意：**新增任何发布端口都要显式写绑定地址**。只写 `"8080:80"` 就等于对全网开放，
+> 因为这台机器是双栈且有公网 IPv6。
+
+## 11. SSH 加固：fail2ban + 只监听 IPv4
+
+两条入口都要堵：IPv4 靠防火墙 NAT 挡住，但 **IPv6 是直通的**，`[::]:22` 会直接吃到
+全网的暴力破解（实测 24 小时 1.3 万次失败登录，来源 `62.60.130.193` 等）。
+
+执行一次即可（需要 root）：
+
+```bash
+sudo bash scripts/ssh_harden.sh
+```
+
+它做三件事，每步都写进 `/tmp/ssh_harden_report.txt`：
+
+1. **修 fail2ban 抓不到日志**。Ubuntu 26.04 的 `/etc/fail2ban/filter.d/sshd.conf`
+   写的是 `journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session`，
+   而 fail2ban 对同一个字段只取**一个**值，最终只匹配 `_COMM=sshd`；可这台机器的
+   认证失败日志全部来自 `_COMM=sshd-session`（systemd socket 激活后 sshd 派生出的子进程）。
+   症状是 jail 正常启动、`Total failed: 0`、永远不封人。脚本把 jail 的 `journalmatch`
+   收紧成 `_SYSTEMD_UNIT=ssh.service`。
+2. **sshd 只监听 IPv4**：写入 `/etc/systemd/system/ssh.socket.d/10-ipv4-only.conf`
+   （`ListenStream=` 清空后只留 `0.0.0.0:22`）。这台机器是 systemd socket 激活，
+   光改 `sshd_config` 的 `AddressFamily` 不生效，必须改 socket。脚本会自检监听地址，
+   不符合预期就自动回滚 drop-in，避免把自己关在门外。
+3. **封禁自测**：起一个一次性 `alpine` 容器，用 `sshpass` 连续发 6 次错密码，
+   期望 `fail2ban-client status sshd` 里出现被封的 IP，然后立刻解封。
+
+验证：
+
+```bash
+sudo fail2ban-client status sshd      # 看 Total failed / Banned IP list
+sudo ss -ltn | grep ':22'             # 应该只有 0.0.0.0:22，没有 [::]:22
+```
+
+可选加固（未默认做，怕把自己锁在外）：`PasswordAuthentication no`（只用密钥）。
+如果哪天真要关密码登录，**先确认 `~/.ssh/authorized_keys` 能登**，再改
+`/etc/ssh/sshd_config.d/10-no-password.conf` 并 `systemctl reload ssh`。
