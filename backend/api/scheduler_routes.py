@@ -462,7 +462,7 @@ def trigger_job(job_id: str, body: RunRequest, request: Request):
 
 @router.post("/jobs/{job_id}/enable")
 def enable_job(job_id: str, request: Request,
-               body: Optional["ToggleRequest"] = None):
+               body: Optional[ToggleRequest] = None):
     _ensure_registry()
     decision = _require_admin(request, job_id=job_id, action="enable")
     return _set_enabled(job_id, True, decision, body)
@@ -470,7 +470,7 @@ def enable_job(job_id: str, request: Request,
 
 @router.post("/jobs/{job_id}/disable")
 def disable_job(job_id: str, request: Request,
-                body: Optional["ToggleRequest"] = None):
+                body: Optional[ToggleRequest] = None):
     _ensure_registry()
     decision = _require_admin(request, job_id=job_id, action="disable")
     return _set_enabled(job_id, False, decision, body)
@@ -478,7 +478,7 @@ def disable_job(job_id: str, request: Request,
 
 def _set_enabled(job_id: str, enabled: bool,
                  decision: Optional[admin_auth.AuthDecision] = None,
-                 body: Optional["ToggleRequest"] = None):
+                 body: Optional[ToggleRequest] = None):
     _ensure_registry()
     if jobs.get_job(job_id) is None:
         raise HTTPException(status_code=404, detail=f"未注册的任务: {job_id}")
