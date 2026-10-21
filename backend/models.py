@@ -57,6 +57,10 @@ class Position(BaseModel):
     profit: float = 0.0
     profit_pct: float = 0.0
     buy_date: Optional[str] = None
+    # 现价取不到时用的估算价：quote_missing=实时行情没给、stale_close=用上一交易日
+    # 定稿收盘价、cost=连收盘价都没有只能按成本价。后者会让浮盈恒为 0，必须让
+    # 调用方看得出这是估算值而不是「刚好不赚不亏」。
+    price_source: str = "quote"
 
 
 class Portfolio(BaseModel):
@@ -70,6 +74,10 @@ class Portfolio(BaseModel):
     daily_profit_pct: float
     positions: list[Position] = []
     updated_at: datetime = Field(default_factory=datetime.now)
+    # 估算价涉及的标的（空 = 全部实时）
+    stale_prices: list[str] = []
+    # 完全取不到价格、只能拿成本价顶着的标的（净值不可信）
+    unpriced: list[str] = []
 
 
 class NavRecord(BaseModel):
