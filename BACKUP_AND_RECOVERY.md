@@ -147,3 +147,66 @@ docker start quant-backend quant-scheduler
 
 排查时优先看这两个文件（历史上几次事故复盘就卡在「容器重启后日志没了」）。
 `data/logs/` 不进备份包，避免日志把备份体积撑起来。
+
+---
+
+## 7. 宿主 cron 一览
+
+这台机器上「系统的系统」全靠这三条宿主 cron（不在容器里，容器全挂了它们还在）：
+
+```cron
+# 每天备份一次（约 3 秒，产出 ~8MB），保留最近 14 天
+30 1 * * * cd /home/wzc/code/quant-trader && bash scripts/backup.sh >> data/backups/backup.log 2>&1
+
+# 每月 1 日验证「备份真的能恢复」（只恢复到临时库，跑完自动删）
+0 4 1 * * cd /home/wzc/code/quant-trader && bash scripts/restore_drill.sh >> data/backups/restore_drill.log 2>&1
+
+# 每 20 分钟看一次「该发生的事有没有真的发生」
+*/20 8-16 * * 1-5 cd /home/wzc/code/quant-trader && bash scripts/watchdog.sh
+```
+
+安装：`crontab -e` 粘贴上面三行（已安装的话 `crontab -l` 能看到）。
+
+---
+
+## 8. 看门狗：为什么健康检查不够
+
+`/health/ready` 只回答「依赖连得上吗」。下面这些故障它一样全绿：
+
+- 调度线程停摆、领导租约还握在手里 → 页面正常、告警中心空、**当天什么任务都没跑**；
+- 盘前任务连续失败但只在台账里留一行；
+- 盘中同步卡住（本该每 5 分钟一次）。
+
+2026-10 的两次静默事故（选股零候选 5 个交易日、备份停跑 34 天）都属于这一类：
+**没有任何人在看「该发生的事有没有发生」**。进程内的告警循环救不了自己 ——
+它得先活着。
+
+所以有一个容器外的看门狗（`backend/watchdog.py` + `scripts/watchdog.sh`），
+由宿主 cron 每 20 分钟调一次。它只看三件事：
+
+| 判据 | 什么时候算异常 |
+|---|---|
+| 依赖 | `health.check_all()` 不是 `ok` |
+| 盘前 | 交易日 09:45 之后，`pre_market_real` 今天没有运行记录，或状态是 `failed` |
+| 盘中 | 盘中时段（09:35–11:35 / 13:05–15:05）最近一次成功的 `intraday_sync_*` 超过 30 分钟 |
+
+非交易日不判盘前/盘中，**也不解析**它们的告警（说不清的时段不动状态，
+否则周五的失败会被周六一条假的「已恢复」盖掉）。
+
+告警 key：`watchdog:health_degraded`、`watchdog:pre_market_missing`、
+`watchdog:pre_market_failed`、`watchdog:intraday_stale`。
+
+```bash
+# 现在就跑一次（会真的发告警）
+docker exec -w /app quant-backend python -m backend.watchdog --check
+
+# 只看判定，不发告警
+docker exec -w /app quant-backend python -m backend.watchdog --dry-run
+
+# 宿主的执行记录
+tail -20 data/watchdog.log
+```
+
+> 它仍然在**这台机器**上。整机断电/断网时没人会知道 —— 那需要机器之外的
+> 监控（另一台机器或云监控）。这一条一直挂在待决事项里。
+

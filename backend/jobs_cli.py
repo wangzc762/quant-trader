@@ -197,6 +197,45 @@ def cmd_metrics(args):
     return 0
 
 
+def cmd_backfill(args):
+    """回填指标历史（换手率/资金流等）。
+
+    为什么放进 CLI：管理写接口默认关闭（`SCHEDULER_ADMIN_API=false`，这是
+    有意的安全取舍），所以这类「一次性写库」操作过去只能靠手敲
+    `docker exec ... python -c`。2026-10 就是没人知道要这么敲，换手率
+    历史只有 11 天，筹码因子连着几个月算不出东西。
+
+    写库操作必须显式 `--yes`；`--dry-run` 只报告会做什么。
+    """
+    kinds = [k.strip() for k in (args.kinds or "").split(",") if k.strip()]
+    if args.dry_run:
+        _emit({"action": "backfill", "days": args.days,
+               "kinds": kinds or "全部（fund_flow/basic）",
+               "force": bool(args.force), "write": False}, args.json)
+        return 0
+    if not args.yes:
+        print("这是写库操作：确认后加 --yes 再执行（先用 --dry-run 看看会做什么）")
+        return 2
+    from backend.engine import metrics_ingest
+    out = metrics_ingest.backfill(days=args.days, kinds=kinds or None,
+                                  force=bool(args.force))
+    _emit(out, args.json)
+    return 0
+
+
+def cmd_chip(args):
+    """重算筹码因子（依赖换手率历史，缺失会明确报出来）。"""
+    if not args.yes and not args.dry_run:
+        print("这是写库操作：确认后加 --yes 再执行（先用 --dry-run 看看会做什么）")
+        return 2
+    if args.dry_run:
+        _emit({"action": "chip_refresh", "write": False}, args.json)
+        return 0
+    from backend.engine import chip_ingest
+    _emit(chip_ingest.refresh(), args.json)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m backend.jobs",
@@ -239,6 +278,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("metrics", help="运行指标汇总")
     sp.add_argument("--job-id", dest="job_id", help="按任务过滤")
     sp.set_defaults(func=cmd_metrics)
+
+    sp = sub.add_parser("backfill", help="回填指标历史（写库，需要 --yes）")
+    sp.add_argument("--days", type=int, default=180, help="回填自然日数（默认 180）")
+    sp.add_argument("--kinds", help="逗号分隔，如 basic,fund_flow（默认全部）")
+    sp.add_argument("--force", action="store_true", help="跳过「这天收过了吗」的判断")
+    sp.add_argument("--dry-run", action="store_true", help="只报告会做什么")
+    sp.add_argument("--yes", action="store_true", help="确认写库")
+    sp.add_argument("--json", action="store_true", help="以 JSON 输出")
+    sp.set_defaults(func=cmd_backfill)
+
+    sp = sub.add_parser("chip", help="重算筹码因子（写库，需要 --yes）")
+    sp.add_argument("--dry-run", action="store_true", help="只报告会做什么")
+    sp.add_argument("--yes", action="store_true", help="确认写库")
+    sp.add_argument("--json", action="store_true", help="以 JSON 输出")
+    sp.set_defaults(func=cmd_chip)
 
     return p
 
