@@ -48,6 +48,7 @@ KEY_PRE_MISSING = "watchdog:pre_market_missing"
 KEY_PRE_FAILED = "watchdog:pre_market_failed"
 KEY_INTRADAY = "watchdog:intraday_stale"
 KEY_POST_MARKET = "watchdog:post_market_missing"
+KEY_REGIME = "watchdog:regime_degraded"
 
 _LAST_CHECK = "data/watchdog_last_check.json"
 
@@ -164,6 +165,18 @@ def take_snapshot(now: datetime | None = None, store=None) -> dict:
         snap["post_market"] = post
     except Exception as e:
         snap["post_market"] = {"error": str(e)[:120]}
+
+    try:
+        from backend.engine import market_regime
+        reg = market_regime.get_regime() or {}
+        snap["regime"] = {
+            "regime": reg.get("regime"),
+            "degraded": bool(reg.get("degraded")),
+            "source": reg.get("source"),
+            "reason": reg.get("reason"),
+        }
+    except Exception as e:
+        snap["regime"] = {"error": str(e)[:120]}
     return snap
 
 
@@ -250,6 +263,20 @@ def evaluate(snap: dict) -> list[dict]:
                 "context": {"at": at, "age_minutes": age},
             })
 
+    # 大盘择时降级：指数数据不足时 regime 为「未知」，allow_buy 仍为 True ——
+    # 也就是防御信号（跌破均线/深回撤）全部失效，却没有任何人知道。
+    reg = snap.get("regime") or {}
+    if reg.get("degraded"):
+        out.append({
+            "key": KEY_REGIME,
+            "severity": "warning",
+            "title": "看门狗：大盘择时降级（不做大盘过滤）",
+            "detail": (f"指数数据不足，regime=未知（来源 {reg.get('source')}）："
+                       f"{reg.get('reason') or '未说明'}。防御信号在这段时间不会生效，"
+                       "买入不受大盘限制。"),
+            "context": {"at": at, "source": reg.get("source")},
+        })
+
     # 盘后链路：15:05 收盘价 → 15:15 结算 → 15:25 数据/新闻/指标/筹码。
     # 进程内规则 `post_market:incomplete:*` 只在 17:30 之后才判，而且调度器自己
     # 挂了就没人判 —— 宿主 cron 必须覆盖到这个时段（`*/20 8-17`）。
@@ -302,7 +329,7 @@ def evaluated_keys(snap: dict) -> set[str]:
     """
     keys = {KEY_HEALTH}
     if snap.get("trading_day"):
-        keys |= {KEY_PRE_MISSING, KEY_PRE_FAILED, KEY_INTRADAY}
+        keys |= {KEY_PRE_MISSING, KEY_PRE_FAILED, KEY_INTRADAY, KEY_REGIME}
         if snap.get("post_due"):
             keys.add(KEY_POST_MARKET)
     return keys

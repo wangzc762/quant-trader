@@ -198,9 +198,10 @@ class RunCheckTest(unittest.TestCase):
         result, calls = self._run(snap)
         self.assertEqual(result["findings"], [])
         self.assertEqual(calls["emit"], [])
-        # 四条告警（含健康）都评估过且都正常 → 全部解析
+        # 五条告警（含健康与大盘择时）都评估过且都正常 → 全部解析
         self.assertEqual(sorted(calls["resolve"][0]), sorted(
-            [wd.KEY_HEALTH, wd.KEY_PRE_MISSING, wd.KEY_PRE_FAILED, wd.KEY_INTRADAY]))
+            [wd.KEY_HEALTH, wd.KEY_PRE_MISSING, wd.KEY_PRE_FAILED, wd.KEY_INTRADAY,
+             wd.KEY_REGIME]))
 
     def test_emits_missing_pre_market_alert(self):
         result, calls = self._run(_snap(at="2026-10-21T10:00:00"))
@@ -340,6 +341,37 @@ class StatePathTest(unittest.TestCase):
     def test_default_path_stays_relative(self):
         # 不设环境变量时仍用默认相对路径，方便容器里进入仓库目录直接跑
         self.assertEqual(wd._LAST_CHECK, "data/watchdog_last_check.json")
+
+
+class RegimeDegradedTest(unittest.TestCase):
+    """大盘择时降级必须被看见：未知 regime 时 allow_buy 仍是 True。"""
+
+    def _snap(self, degraded=True, trading=True):
+        snap = _snap(trading=trading,
+                     pre={"status": "succeeded"}, intra={"age_minutes": 3.0})
+        snap["regime"] = {"regime": "未知" if degraded else "中性",
+                          "degraded": degraded, "source": "无",
+                          "reason": "指数数据不足，不做大盘过滤"}
+        return snap
+
+    def test_degraded_regime_is_reported(self):
+        findings = wd.evaluate(self._snap())
+        keys = [f["key"] for f in findings]
+        self.assertIn(wd.KEY_REGIME, keys)
+        detail = [f for f in findings if f["key"] == wd.KEY_REGIME][0]["detail"]
+        self.assertIn("不做大盘过滤", detail)
+        self.assertIn("不受大盘限制", detail)
+
+    def test_healthy_regime_is_silent_but_resolvable(self):
+        snap = self._snap(degraded=False)
+        self.assertEqual(wd.evaluate(snap), [])
+        self.assertIn(wd.KEY_REGIME, wd.evaluated_keys(snap))
+
+    def test_non_trading_day_does_not_judge_regime(self):
+        snap = self._snap(degraded=True, trading=False)
+        keys = [f["key"] for f in wd.evaluate(snap)]
+        self.assertNotIn(wd.KEY_REGIME, keys)
+        self.assertNotIn(wd.KEY_REGIME, wd.evaluated_keys(snap))
 
 
 if __name__ == "__main__":

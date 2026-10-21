@@ -30,6 +30,7 @@ CACHE_TTL = 1800
 
 _lock = threading.Lock()
 _cache: tuple | None = None       # (regime dict, ts)
+_degraded_warned = False          # 指数数据缺失的 warning 只打一次
 
 # 判定阈值
 MA_SHORT, MA_LONG = 20, 60
@@ -157,15 +158,16 @@ def _ma(closes: list[float], n: int) -> float | None:
 
 def get_regime(force: bool = False) -> dict:
     """当前市场状态。"""
-    global _cache
+    global _cache, _degraded_warned
     with _lock:
         if not force and _cache and time.time() - _cache[1] < CACHE_TTL:
             return _cache[0]
 
     bars, source = _load_bars()
     if len(bars) < MA_LONG:
+        _warn_degraded(len(bars), source)
         r = {"regime": "未知", "source": source, "reason": "指数数据不足，不做大盘过滤",
-             "allow_buy": True, "position_scale": 1.0}
+             "allow_buy": True, "position_scale": 1.0, "degraded": True}
         with _lock:
             _cache = (r, time.time())
         return r
@@ -206,11 +208,26 @@ def get_regime(force: bool = False) -> dict:
     r = {"regime": regime, "allow_buy": allow, "position_scale": scale,
          "reason": reason, "source": source, "date": bars[-1]["date"],
          "close": round(close, 2), "ma20": round(ma_s, 2), "ma60": round(ma_l, 2),
-         "drawdown_pct": round(drawdown * 100, 2),
+         "drawdown_pct": round(drawdown * 100, 2), "degraded": False,
          "breadth": round(breadth, 3) if breadth is not None else None}
     with _lock:
         _cache = (r, time.time())
+    _degraded_warned = False
     return r
+
+
+def _warn_degraded(rows: int, source: str) -> None:
+    """指数数据不足时只提醒一次，避免每 5 分钟刷一行。
+
+    这条很重要：拿不到指数就等于「不做大盘过滤」，防御信号（跌破均线/回撤）
+    会全部失效，而下游看到的只是一句「未知」，不会拦任何买入。
+    """
+    global _degraded_warned
+    if _degraded_warned:
+        return
+    _degraded_warned = True
+    logger.warning("大盘择时降级：指数数据不足（来源 %s，只有 %d 根，需要 %d 根），"
+                   "本轮不做大盘过滤 —— 防御信号不会生效", source, rows, MA_LONG)
 
 
 def _breadth() -> float | None:
