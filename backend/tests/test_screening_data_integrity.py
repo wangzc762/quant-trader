@@ -587,25 +587,28 @@ class ValuationDistributionTest(unittest.TestCase):
         cfg = {"screening": {"instrument_types": types}}
         with patch("backend.config.get_config", return_value=cfg), \
                 patch.object(screener, "_fetch_spot_data", return_value=df), \
-                patch.object(screener, "_basic_valuation", return_value=basic or {}):
-            return screener.valuation_distribution()
+                patch.object(screener, "_basic_valuation", return_value=basic or {}) as basic_mock:
+            out = screener.valuation_distribution()
+        return out, basic_mock
 
     def test_etf_universe_says_not_applicable(self):
         df = pd.DataFrame({"代码": ["511090", "511130"], "名称": ["国债ETF", "国债ETF2"],
                            "最新价": [100.0, 101.0], "涨跌幅": [0.1, 0.2]})
-        out = self._run(df, ["etf_sector", "etf_broad"])
+        out, basic_mock = self._run(df, ["etf_sector", "etf_broad"])
         self.assertEqual(out["样本"], 2)
         self.assertEqual(out["标的类型"], ["etf_broad", "etf_sector"])
-        self.assertEqual(out["估值来源"], "无")
+        self.assertEqual(out["估值来源"], "不适用（ETF 无 PE/PB）")
         self.assertIn("ETF 没有 PE/PB", str(out["pe"]))
         self.assertIn("ETF 没有 PE/PB", str(out["pb"]))
+        # ETF 池不该为了一个用不上的字段去拉全市场估值
+        basic_mock.assert_not_called()
 
     def test_stock_quotes_still_report_quantiles(self):
         df = pd.DataFrame({"代码": ["600519", "000858", "600036"], "名称": ["茅台", "五粮液", "招行"],
                            "最新价": [1500.0, 130.0, 35.0], "涨跌幅": [0.1, 0.2, 0.3],
                            "市盈率-动态": [20.0, 30.0, 10.0],
                            "市净率": [8.0, 5.0, 1.2]})
-        out = self._run(df, ["stock"])
+        out, _ = self._run(df, ["stock"])
         self.assertEqual(out["样本"], 3)
         self.assertEqual(out["估值来源"], "实时行情")
         self.assertEqual(out["pe"]["有效"], 3)

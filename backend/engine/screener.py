@@ -2830,11 +2830,13 @@ def valuation_distribution(sample: int = 0) -> dict:
         return {"error": "行情缺少代码列"}
     df["_itype"] = df["code"].apply(_code_to_type)
     df = df[df["_itype"].isin(types)]
-    basic = _basic_valuation()
     has_quote_pe = ("pe" in df.columns and df["pe"].notna().any()
                     or "pb" in df.columns and df["pb"].notna().any())
+    basic = {} if (only_etf and not has_quote_pe) else _basic_valuation()
     if has_quote_pe:
         source = "实时行情"
+    elif only_etf:
+        source = "不适用（ETF 无 PE/PB）"
     elif basic:
         source = f"Tushare daily_basic（{len(basic)} 只）"
     else:
