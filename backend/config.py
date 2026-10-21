@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -15,15 +16,32 @@ _CONFIG_CANDIDATES = (
     _PROJECT_ROOT / "config.yaml",
 )
 _cached: dict | None = None
+_cached_at: float = 0.0
+# 配置缓存的有效期（秒）。API 与 scheduler 是两个进程，各自持有一份内存缓存：
+# 在页面上改一个开关，API 进程自己清了缓存，调度进程却还拿着旧值 —— 用户看到
+# 「已保存」，实际要重启容器才生效。2026-10-21 排查盘前开关时踩到：库里已经
+# 是 auto_analyze=true，scheduler 进程里还是 false，第二天照样跳过。
+# 30 秒的 TTL 让改动最迟半分钟内跨进程生效，而 _load() 只是一次 YAML+一次
+# Mongo 查询，对每 5 分钟的调度循环完全无压力。
+CACHE_TTL_SECONDS = 30.0
 logger = logging.getLogger(__name__)
 
 
 def get_config() -> dict:
     """返回配置：YAML 提供默认值，MongoDB user_config 覆盖用户自定义部分。"""
-    global _cached
-    if _cached is None:
+    global _cached, _cached_at
+    now = time.monotonic()
+    if _cached is None or (now - _cached_at) > CACHE_TTL_SECONDS:
         _cached = _load()
+        _cached_at = now
     return _cached
+
+
+def invalidate_cache():
+    """丢弃本进程的配置缓存（下一次 get_config 重新读库）。"""
+    global _cached, _cached_at
+    _cached = None
+    _cached_at = 0.0
 
 
 def _load() -> dict:
@@ -96,12 +114,11 @@ def save_config(updates: dict):
         logger.error(f"MongoDB 保存失败: {e}，配置可能在重启后丢失")
         raise
     finally:
-        _cached = None   # 无论成功失败都清缓存，下次读取最新状态
+        invalidate_cache()   # 无论成功失败都清缓存，下次读取最新状态
 
 
 def reload_config() -> dict:
-    global _cached
-    _cached = None
+    invalidate_cache()
     return get_config()
 
 
