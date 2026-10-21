@@ -8,6 +8,7 @@
 """
 import json
 import os
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -342,6 +343,28 @@ class TimezoneGuardTest(unittest.TestCase):
             ok, detail = health.check_environment()
         self.assertTrue(ok)
         self.assertEqual(detail, "环境 production")
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "本地无 time.tzset（非 Unix）")
+    def test_default_path_reads_system_timezone(self):
+        """不传参数时按系统本地时区判定 —— 不能对 naive 值直接取 utcoffset。
+
+        第一版就是这么错的：`datetime.now().utcoffset()` 恒为 None，于是在所有
+        正常环境里报「naive datetime」，把 /health/ready 直接判成 unavailable。
+        """
+        old = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "UTC"
+            time.tzset()
+            self.assertIn("+0 分钟", health._timezone_problem())
+            os.environ["TZ"] = "Asia/Shanghai"
+            time.tzset()
+            self.assertEqual(health._timezone_problem(), "")
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
 
 
 if __name__ == "__main__":

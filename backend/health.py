@@ -158,7 +158,11 @@ def _timezone_problem(now=None) -> str:
     盘前/盘后时间窗全部整体偏移 8 小时，而且**没有任何报错** —— 通常第二天才发现
     「昨天那个任务没跑」。
     """
-    now = now or datetime.now()
+    if now is None:
+        # 注意：`datetime.now()` 本身是 naive 的（tzinfo 为空），直接对它调用
+        # `utcoffset()` 恒为 None —— 必须先 `astimezone()` 按系统本地时区补偏移，
+        # 否则这条守卫会在所有正常环境里误报（第一版就是这么错的）。
+        now = datetime.now().astimezone()
     off = now.utcoffset()
     if off is None:
         return "本地时间是 naive datetime（没有时区信息），任务键与日期会漂移"
