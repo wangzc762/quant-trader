@@ -39,6 +39,9 @@ PRE_MARKET_DEADLINE = (9, 45)      # 这个点之后还没有盘前实盘运行�
 INTRADAY_STALE_MIN = 30            # 盘中同步超过这么久没成功就算停摆
 INTRADAY_WINDOWS = ((9, 35, 11, 35), (13, 5, 15, 5))   # 上午/下午两个时段
 POST_MARKET_DEADLINE = (16, 30)    # 这个点之后还没有盘后数据任务就算异常
+# 盘后链路的三个任务：收盘价（结算/估值靠它）→ 结算与当日盈亏 → 新闻/指标/筹码。
+# 只盯最后一个是不够的：core 失败了 data 仍可能成功，而 core 管的是钱。
+POST_MARKET_JOBS = ("close_price_sync", "post_market_core", "post_market_data")
 
 KEY_HEALTH = "watchdog:health_degraded"
 KEY_PRE_MISSING = "watchdog:pre_market_missing"
@@ -150,15 +153,15 @@ def take_snapshot(now: datetime | None = None, store=None) -> dict:
         snap["intraday"] = {"error": str(e)[:120]}
 
     try:
-        runs = _runs_today(store, "post_market_data", today)
-        if runs:
-            latest = runs[0]
-            snap["post_market"] = {
+        post = {}
+        for job_id in POST_MARKET_JOBS:
+            runs = _runs_today(store, job_id, today, limit=4)
+            latest = runs[0] if runs else {}
+            post[job_id] = {
                 "status": latest.get("status"),
                 "started_at": latest.get("started_at"),
             }
-        else:
-            snap["post_market"] = {"status": None, "started_at": None}
+        snap["post_market"] = post
     except Exception as e:
         snap["post_market"] = {"error": str(e)[:120]}
     return snap
@@ -251,7 +254,7 @@ def evaluate(snap: dict) -> list[dict]:
     # 进程内规则 `post_market:incomplete:*` 只在 17:30 之后才判，而且调度器自己
     # 挂了就没人判 —— 宿主 cron 必须覆盖到这个时段（`*/20 8-17`）。
     post = snap.get("post_market") or {}
-    if snap.get("post_due"):
+    if snap.get("post_due") and post:
         if post.get("error"):
             out.append({
                 "key": KEY_POST_MARKET,
@@ -260,27 +263,33 @@ def evaluate(snap: dict) -> list[dict]:
                 "detail": f"读取运行台账失败：{post['error']}",
                 "context": {"at": at},
             })
-        elif post.get("status") is None:
-            out.append({
-                "key": KEY_POST_MARKET,
-                "severity": "critical",
-                "title": "看门狗：今天没有盘后数据任务",
-                "detail": (f"交易日 {snap.get('trade_date')} 已过 "
-                           f"{POST_MARKET_DEADLINE[0]:02d}:{POST_MARKET_DEADLINE[1]:02d}，"
-                           "台账里没有 post_market_data 的运行记录。"
-                           "收盘价同步/结算/新闻/指标/筹码这一天都没写进库，"
-                           "第二天的选股与因子会建立在旧数据上。"),
-                "context": {"at": at},
-            })
-        elif post.get("status") == "failed":
-            out.append({
-                "key": KEY_POST_MARKET,
-                "severity": "warning",
-                "title": "看门狗：盘后数据任务失败",
-                "detail": (f"post_market_data 今天的状态是 failed"
-                           f"（开始于 {post.get('started_at')}），详情见任务中心。"),
-                "context": {"at": at, "started_at": post.get("started_at")},
-            })
+        else:
+            missing = [j for j in POST_MARKET_JOBS
+                       if (post.get(j) or {}).get("status") is None]
+            failed = [j for j in POST_MARKET_JOBS
+                      if (post.get(j) or {}).get("status") == "failed"]
+            deadline = f"{POST_MARKET_DEADLINE[0]:02d}:{POST_MARKET_DEADLINE[1]:02d}"
+            if missing:
+                out.append({
+                    "key": KEY_POST_MARKET,
+                    "severity": "critical",
+                    "title": "看门狗：今天没有盘后数据任务",
+                    "detail": (f"交易日 {snap.get('trade_date')} 已过 {deadline}，"
+                               f"台账里没有这些任务的运行记录：{'、'.join(missing)}。"
+                               "收盘价/结算/新闻/指标/筹码这一天都没写进库，"
+                               "第二天的选股与因子会建立在旧数据上。"),
+                    "context": {"at": at, "missing": missing},
+                })
+            elif failed:
+                out.append({
+                    "key": KEY_POST_MARKET,
+                    "severity": "warning",
+                    "title": "看门狗：盘后数据任务失败",
+                    "detail": (f"这些任务今天的状态是 failed：{'、'.join(failed)}"
+                               f"（开始于 {post.get(failed[0], {}).get('started_at')}），"
+                               "详情见任务中心。"),
+                    "context": {"at": at, "failed": failed},
+                })
     return out
 
 

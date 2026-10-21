@@ -31,7 +31,8 @@ def _snap(at="2026-10-21T10:30:00", trading=True, health="ok",
         "health_detail": "" if health == "ok" else "失败项：mysql",
         "pre_market": pre if pre is not None else {"status": None, "started_at": None},
         "intraday": intra if intra is not None else {"last_ok_at": None, "age_minutes": None},
-        "post_market": post if post is not None else {"status": None, "started_at": None},
+        "post_market": post if post is not None else {
+            j: {"status": None, "started_at": None} for j in wd.POST_MARKET_JOBS},
         "post_due": hm >= wd.POST_MARKET_DEADLINE,
     }
 
@@ -243,17 +244,36 @@ class PostMarketWatchTest(unittest.TestCase):
         snap = _snap(at="2026-10-21T16:40:00")
         finding = next(f for f in wd.evaluate(snap) if f["key"] == wd.KEY_POST_MARKET)
         self.assertEqual(finding["severity"], "critical")
-        self.assertIn("post_market_data", finding["detail"])
+        # 三个任务都要点名，否则「哪一环没跑」还得再查一遍台账
+        for job_id in wd.POST_MARKET_JOBS:
+            self.assertIn(job_id, finding["detail"])
 
     def test_failed_after_deadline_is_warning(self):
-        snap = _snap(at="2026-10-21T16:40:00",
-                     post={"status": "failed", "started_at": "2026-10-21T15:25:00"})
+        snap = _snap(at="2026-10-21T16:40:00", post={
+            "close_price_sync": {"status": "succeeded", "started_at": "2026-10-21T15:05:00"},
+            "post_market_core": {"status": "failed", "started_at": "2026-10-21T15:15:00"},
+            "post_market_data": {"status": "succeeded", "started_at": "2026-10-21T15:25:00"},
+        })
         finding = next(f for f in wd.evaluate(snap) if f["key"] == wd.KEY_POST_MARKET)
         self.assertEqual(finding["severity"], "warning")
+        self.assertIn("post_market_core", finding["detail"])
+
+    def test_core_failure_is_caught_even_when_data_succeeds(self):
+        """data 成功不代表这条链没问题：core 管的是结算与当日盈亏。"""
+        snap = _snap(at="2026-10-21T16:40:00", post={
+            "close_price_sync": {"status": "succeeded", "started_at": "2026-10-21T15:05:00"},
+            "post_market_core": {"status": "failed", "started_at": "2026-10-21T15:15:00"},
+            "post_market_data": {"status": "succeeded", "started_at": "2026-10-21T15:25:00"},
+        })
+        keys = [f["key"] for f in wd.evaluate(snap)]
+        self.assertIn(wd.KEY_POST_MARKET, keys)
 
     def test_succeeded_is_quiet_but_resolvable(self):
-        snap = _snap(at="2026-10-21T16:40:00",
-                     post={"status": "succeeded", "started_at": "2026-10-21T15:25:00"})
+        snap = _snap(at="2026-10-21T16:40:00", post={
+            "close_price_sync": {"status": "succeeded", "started_at": "2026-10-21T15:05:00"},
+            "post_market_core": {"status": "succeeded", "started_at": "2026-10-21T15:15:00"},
+            "post_market_data": {"status": "succeeded", "started_at": "2026-10-21T15:25:00"},
+        })
         self.assertNotIn(wd.KEY_POST_MARKET, self._keys(snap))
         self.assertIn(wd.KEY_POST_MARKET, wd.evaluated_keys(snap))
 
