@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -289,10 +290,14 @@ def run_check(now: datetime | None = None, store=None, emit=None, resolve=None) 
 
 
 def _remember(result: dict) -> None:
-    """留一份最近检查结果，方便人肉排查（失败不影响主流程）。"""
+    """留一份最近检查结果，方便人肉排查（失败不影响主流程）。
+
+    路径可用 `WATCHDOG_STATE_PATH` 覆盖：测试套件会构造任意日期的快照，
+    写进 `data/` 会让人以为真有一次未来时间的检查。
+    """
     try:
         from pathlib import Path
-        path = Path(_LAST_CHECK)
+        path = Path(os.getenv("WATCHDOG_STATE_PATH") or _LAST_CHECK)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({k: v for k, v in result.items()
                                     if k != "snapshot"}, ensure_ascii=False,

@@ -5,6 +5,8 @@
 所以要有宿主 cron 驱动的外部节拍检查。
 """
 import json
+import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -216,6 +218,32 @@ class RunCheckTest(unittest.TestCase):
             result = wd.run_check()
         self.assertIn(wd.KEY_PRE_MISSING, result["findings"])
         self.assertEqual(result["emitted"], [])
+
+
+class StatePathTest(unittest.TestCase):
+    """「最近一次检查」状态文件必须可重定向。
+
+    事故：用例构造 2026-10-24（周末）的快照跑 `run_check()`，把状态文件写进了
+    生产 `data/watchdog_last_check.json`，人工排查时会看到一个未来时间的检查。
+    """
+
+    def test_state_file_follows_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "nested", "wd.json")
+            with mock.patch.dict(os.environ, {"WATCHDOG_STATE_PATH": path}), \
+                    mock.patch.object(wd, "take_snapshot", return_value=_snap()), \
+                    mock.patch("backend.alerts.emit", return_value=[]), \
+                    mock.patch("backend.alerts.resolve", return_value=[]):
+                wd.run_check()
+            self.assertTrue(os.path.exists(path), "状态文件没写到 WATCHDOG_STATE_PATH 指定的位置")
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data["at"], "2026-10-21T10:30:00")
+            self.assertNotIn("snapshot", data)
+
+    def test_default_path_stays_relative(self):
+        # 不设环境变量时仍用默认相对路径，方便容器里进入仓库目录直接跑
+        self.assertEqual(wd._LAST_CHECK, "data/watchdog_last_check.json")
 
 
 if __name__ == "__main__":

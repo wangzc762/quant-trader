@@ -16,9 +16,9 @@
 用例里显式 `set_sender(...)` / `patch.object(email_sender, "_smtp_send")`
 仍然照常生效 —— 本桩只保证「忘了打桩时不会打到真实通道」。
 
-已知限制：这里只拦邮件通道，**不拦 Mongo/SQLite 写入**。涉及落库的用例必须
-自己打桩（见 `test_screening_alloc.py::TaskTruthTest` 对 `_insert_screening_doc`
-的处理）。
+已知限制：这里只拦邮件通道与「顺带写的遥测/状态文件」（市场宽度、看门狗状态、
+调度台账路径）。**Mongo/MySQL 的业务写入不拦**，涉及落库的用例必须自己打桩
+（见 `test_screening_alloc.py::TaskTruthTest` 对 `_insert_screening_doc` 的处理）。
 """
 import os
 import tempfile
@@ -29,6 +29,19 @@ os.environ.setdefault("QUANT_TEST_NO_OUTBOUND_EMAIL", "1")
 # 日志文件别写进仓库：测试会导入 backend.main，那里会挂文件 handler。
 os.environ.setdefault(
     "APP_LOG_DIR", os.path.join(tempfile.gettempdir(), "quant-trader-test-logs"))
+
+# 看门狗的「最近一次检查」状态文件同样要挪走：用例会构造任意日期（例如周末
+# 2026-10-24）的快照，写进 data/ 之后，人肉排查时会看到一个未来时间的检查记录。
+os.environ.setdefault(
+    "WATCHDOG_STATE_PATH",
+    os.path.join(tempfile.gettempdir(), "quant-trader-test-watchdog.json"))
+
+# 调度台账（SQLite）默认落 data/scheduler.sqlite3。个别用例已在 setUp 里改
+# 环境变量并 reload 模块，但漏掉的用例会直接写生产台账。统一指到临时目录，
+# 靠 reload 生效的那些用例仍然按自己的路径工作。
+os.environ.setdefault(
+    "SCHEDULER_DB_PATH",
+    os.path.join(tempfile.gettempdir(), "quant-trader-test-scheduler.sqlite3"))
 
 
 def _noop_send(*_args, **_kwargs) -> bool:
