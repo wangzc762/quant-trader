@@ -474,6 +474,19 @@ class AuditTest(_AuthTestCase):
         self.assertEqual(admin_auth._mask_ip("192.168.2.37"), "192.168.2.x")
         self.assertNotIn("37", admin_auth._mask_ip("192.168.2.37"))
 
+    def test_secret_mask_reveals_nothing(self):
+        """读接口里的密钥必须只表示「有没有配」，不能露出任何字符。
+
+        原来是前 4 后 4（16 位 SMTP 授权码会暴露一半），而这些读接口没有鉴权。
+        """
+        from backend.api.routes import _mask
+        secret = "cgbdbkmhlietdjed"
+        masked = _mask(secret)
+        self.assertEqual(masked, "******")
+        for i in range(len(secret) - 3):
+            self.assertNotIn(secret[i:i + 4], masked)
+        self.assertEqual(_mask(""), "")
+
     def test_trust_proxy_disabled_by_default(self):
         """默认不信任 X-Forwarded-For，否则可伪造来源绕过限速（§7.5）。"""
         self.assertFalse(admin_auth.trust_proxy_enabled())

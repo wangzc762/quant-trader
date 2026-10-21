@@ -1134,9 +1134,14 @@ async def update_api_key(body: ApiKeyUpdate):
 
 
 def _mask(key: str) -> str:
-    if not key or len(key) < 8:
+    """只表示「有没有配」，不泄露任何字符。
+
+    原来是 `key[:4] + "****" + key[-4:]`：一个 16 位的 SMTP 授权码会暴露 8 位，
+    而这些读接口没有鉴权、端口又是对 0.0.0.0 发布的 —— 属于不必要的泄露。
+    """
+    if not key:
         return ""
-    return key[:4] + "****" + key[-4:]
+    return "******"
 
 
 # ── 邮件配置 ──────────────────────────────────────────────────────────────────
