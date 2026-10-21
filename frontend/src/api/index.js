@@ -11,6 +11,8 @@ export const api = {
   getTodayActions:   (mode = 'sim')  => http.get('/today-actions', { params: { mode } }),
   getOrders:         (limit = 200, date)       => http.get('/orders',  { params: { limit, date } }),
   analyzeNow:        (mode = 'sim', fast = false) => http.post(`/analyze?mode=${mode}&fast=${fast}`),
+  // 大盘择时：防御档会拦掉所有新开仓，首页必须能看见
+  getMarketRegime:   (force = false) => http.get('/market/regime', { params: { force } }),
 
   // 实盘（MySQL）
   getRealPortfolio:  ()              => http.get('/mysql/real-portfolio'),
@@ -81,8 +83,7 @@ export const api = {
   toggleAlert:       (id, enabled)   => http.put(`/alerts/${id}/toggle`, null, { params: { enabled } }),
 
   // 调度任务中心（规格书 §9.1）
-  getSchedulerStatus:  ()            => http.get('/scheduler/status'),
-  getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
+  getSchedulerStatus:  ()            => http.get('/scheduler/status'),  getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
   getSchedulerRuns:    (params = {}) => http.get('/scheduler/runs', { params }),
   getSchedulerRun:     (runId)       => http.get(`/scheduler/runs/${runId}`),
   getSchedulerMetrics: ()            => http.get('/scheduler/metrics'),

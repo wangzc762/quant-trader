@@ -28,6 +28,21 @@
     <!-- 今日待办（AI 决策清单）-->
     <TodayActions />
 
+    <!-- 大盘状态：防御档会拦掉所有新开仓，必须能在这里看见 -->
+    <div v-if="regime" class="card" :style="{ marginBottom:'16px', padding:'12px 16px',
+        borderLeft:`4px solid ${regimeColor}`, display:'flex', alignItems:'center', gap:'12px' }">
+      <span :style="{ color: regimeColor, fontWeight:700, whiteSpace:'nowrap' }">
+        大盘：{{ regime.regime }}
+      </span>
+      <span style="color:#666;font-size:13px;flex:1">{{ regime.reason }}</span>
+      <span v-if="regime.regime==='防御'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
+        所有新开仓都会被风控拦下
+      </span>
+      <span v-else-if="regime.regime==='未知'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
+        未做大盘过滤
+      </span>
+    </div>
+
     <!-- 统计卡 -->
     <div class="grid-4" :style="{ marginBottom:'16px', gridTemplateColumns: isSim ? '' : 'repeat(5,1fr)' }">
       <template v-if="isSim && sim">
@@ -155,6 +170,10 @@ const analyzing = ref(false)
 const screening = ref(false)
 const syncing   = ref(false)
 const statusMsg = ref('')
+const regime    = ref(null)
+const regimeColor = computed(() => ({
+  进攻:'#00b894', 中性:'#f0a500', 防御:'#e17055',
+})[regime.value?.regime] || '#636e72')
 // 资金管理
 const showCashModal = ref(false)
 useEscClose(showCashModal, () => { showCashModal.value = false })
@@ -178,6 +197,7 @@ onMounted(async () => {
   if (sigs.status === 'fulfilled') recentSignals.value = sigs.value.data
   if (rp.status === 'fulfilled')   real.value = rp.value.data
   if (dpnl.status === 'fulfilled') realDailyPnl.value = dpnl.value.data
+  try { regime.value = (await api.getMarketRegime()).data } catch {}
 })
 
 watch(() => modeStore.mode, loadSignals)
