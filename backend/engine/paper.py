@@ -5,7 +5,7 @@ from typing import Optional
 
 from backend import storage
 from backend.config import get_config
-from backend.feed import get_price_limits, get_realtime_price
+from backend.feed import get_price_limits, get_quote, get_realtime_price
 from backend.models import Action, OrderStatus
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,7 @@ class PaperEngine:
         self.stamp_duty_rate: float = m["stamp_duty_rate"]
         self.lot_size: int = m["lot_size"]
         self.price_mode: str = m.get("price_mode", "last")
+        self._price_mode_warned = False
 
     # ── 下单入口 ──────────────────────────────────────────────────────────────
 
@@ -61,7 +62,32 @@ class PaperEngine:
     # ── 内部方法 ─────────────────────────────────────────────────────────────
 
     def _get_exec_price(self, stock_code: str, action: Action) -> Optional[float]:
-        return get_realtime_price(stock_code)
+        """按 `matching.price_mode` 取成交价。
+
+        - `ask1`（配置默认）：买入吃卖一、卖出砸买一 —— 模拟市价单；
+        - `bid1`：买入挂买一、卖出挂卖一 —— 模拟被动挂单；
+        - `last`：最新价。
+        取不到对应档位就退回最新价（只在 debug 里说明），不能因为缺一档就拒单。
+        """
+        info = get_quote(stock_code) or {}
+        last = info.get("price")
+        bid1 = info.get("bid1")
+        ask1 = info.get("ask1")
+        mode = (self.price_mode or "last").strip().lower()
+        want = None
+        if mode == "ask1":
+            want = ask1 if action == Action.BUY else bid1
+        elif mode == "bid1":
+            want = bid1 if action == Action.BUY else ask1
+        elif mode != "last":
+            if not self._price_mode_warned:
+                logger.warning("matching.price_mode=%s 不认识（可用 ask1/bid1/last），按最新价成交", mode)
+                self._price_mode_warned = True
+        if want and want > 0:
+            return float(want)
+        if mode in ("ask1", "bid1") and last:
+            logger.debug("[%s] %s 缺对应档位价，退回最新价 %.2f", stock_code, mode, last)
+        return float(last) if last else None
 
     def _calc_cost(self, stock_code: str, price: float, quantity: int,
                    is_buy: bool) -> dict:

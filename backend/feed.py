@@ -134,6 +134,8 @@ def _fetch_quote_fields(code: str) -> Optional[dict]:
         if hit:
             return {"price": _to_float(hit.get("price")),
                     "prev_close": _to_float(hit.get("prev_close")),
+                    "bid1": _to_float(hit.get("bid1")),
+                    "ask1": _to_float(hit.get("ask1")),
                     "name": str(hit.get("name") or "")}
     try:
         row = _spot_row(code)      # 东财直连 / AkShare 兜底（容器里通常不可用）
@@ -163,6 +165,16 @@ def _quote(stock_code: str) -> Optional[dict]:
         return None
     _quote_cache[code] = (now, info)
     return info
+
+
+def get_quote(stock_code: str) -> Optional[dict]:
+    """一只标的的完整报价：price / prev_close / bid1 / ask1 / name（30 秒缓存）。
+
+    模拟撮合要用买一/卖一价，不能只看最新价：`matching.price_mode` 是
+    ask1/bid1 时，按最新价成交会把买卖价差算错（实测茅台买一 1309.59、
+    卖一 1309.69，一进一出差 0.1 元）。
+    """
+    return _quote(stock_code)
 
 
 def get_realtime_price(stock_code: str) -> Optional[float]:
@@ -421,9 +433,25 @@ def _try_tencent_quotes(stock_codes: list[str]) -> dict[str, dict]:
                             prev_close = float(parts[4])
                         except Exception:
                             prev_close = None
+                    # 买一价(9) / 卖一价(19)：模拟撮合按档位成交才真实。
+                    # 实测字段序：0 市场 1 名称 2 代码 3 最新 4 昨收 5 今开
+                    # 6 成交量 7 外盘 8 内盘 9 买一价 10 买一量 … 19 卖一价 20 卖一量
+                    bid1 = ask1 = None
+                    for idx, key in ((9, "bid1"), (19, "ask1")):
+                        if len(parts) > idx:
+                            try:
+                                val = float(parts[idx])
+                            except Exception:
+                                val = None
+                            if val and val > 0:
+                                if key == "bid1":
+                                    bid1 = val
+                                else:
+                                    ask1 = val
                     if price > 0:
                         result[code] = {"price": price, "name": name,
-                                        "prev_close": prev_close}
+                                        "prev_close": prev_close,
+                                        "bid1": bid1, "ask1": ask1}
             if result:
                 logger.info(f"Tencent quotes fetch succeeded: {len(result)} symbols")
                 return result
