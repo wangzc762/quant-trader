@@ -54,11 +54,17 @@ def _norm(code: str) -> str:
 
 
 def load_bars(code: str, start: str | None = None, end: str | None = None):
-    """从库里读 K 线，返回按日期升序的 DataFrame；无数据返回 None。"""
+    """从库里读 K 线，返回按日期升序的 DataFrame；无数据返回 None。
+
+    **不返回 `partial=True` 的盘中快照**：因子、筹码、复盘都建立在「已定稿
+    日线」上，把盘中写到一半的收盘价/成交额喂进去，算出来的信号没有任何意义
+    （2026-10-21 盘中选股就写进过 40 根这种 bar，收盘后还被 `is_fresh` 当成
+    最新数据跳过修复）。
+    """
     c = _coll()
     if c is None:
         return None
-    q = {"code": _norm(code)}
+    q = {"code": _norm(code), "partial": {"$ne": True}}
     if start or end:
         rng = {}
         if start:

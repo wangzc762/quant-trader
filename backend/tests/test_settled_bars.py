@@ -102,5 +102,108 @@ class WarmupRepairTest(unittest.TestCase):
         self.assertIn('"partial"', src)
 
 
+class _Cursor:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def sort(self, *_args, **_kwargs):
+        return self._rows
+
+
+class _FindColl:
+    """够用的假集合：记录查询条件，并按 partial 条件过滤。"""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.query = None
+
+    def find(self, query, _projection=None):
+        self.query = query
+        rows = list(self.rows)
+        if query.get("partial") == {"$ne": True}:
+            rows = [r for r in rows if r.get("partial") is not True]
+        return _Cursor(rows)
+
+
+class LoadBarsSkipsPartialTest(unittest.TestCase):
+    """读路径也必须挡住盘中快照 —— 否则因子/筹码/复盘照样吃脏数据。"""
+
+    def test_query_excludes_partial(self):
+        coll = _FindColl([])
+        with mock.patch.object(bar_store, "_coll", return_value=coll):
+            bar_store.load_bars("600519")
+        self.assertEqual(coll.query.get("partial"), {"$ne": True})
+
+    def test_partial_row_is_not_returned(self):
+        coll = _FindColl([
+            {"date": "2026-10-20", "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.5, "volume": 10, "amount": 100},
+            {"date": "2026-10-21", "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.6, "volume": 5, "amount": 50, "partial": True},
+        ])
+        with mock.patch.object(bar_store, "_coll", return_value=coll):
+            df = bar_store.load_bars("600519")
+        self.assertIsNotNone(df)
+        self.assertEqual(list(df["date"]), ["2026-10-20"])
+
+    def test_settled_rows_still_returned(self):
+        coll = _FindColl([
+            {"date": "2026-10-20", "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.5, "volume": 10, "amount": 100},
+            {"date": "2026-10-21", "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.7, "volume": 12, "amount": 120},
+        ])
+        with mock.patch.object(bar_store, "_coll", return_value=coll):
+            df = bar_store.load_bars("600519")
+        self.assertEqual(len(df), 2)
+
+
+class RefreshMetricsTargetTest(unittest.TestCase):
+    """指标汇集必须抓「最近已收盘交易日」：15:25 抓今天永远是 0 行。"""
+
+    def _run(self, ingest_result, backfill_result=None, calendar="2026-10-20",
+             calendar_raises=False):
+        from backend import job_defs
+        from backend.engine import metrics_ingest, metrics_store
+        calls = {}
+
+        def _ingest(day):
+            calls["day"] = day
+            return dict(ingest_result)
+
+        cal = mock.MagicMock(side_effect=RuntimeError("no calendar")) \
+            if calendar_raises else mock.MagicMock(return_value=calendar)
+        with mock.patch("backend.engine.trade_calendar.last_settled_trading_day", cal), \
+                mock.patch.object(metrics_ingest, "ingest_day", side_effect=_ingest), \
+                mock.patch.object(metrics_ingest, "backfill",
+                                  return_value=backfill_result or {"errors": []}) as bf, \
+                mock.patch.object(metrics_store, "prune"), \
+                mock.patch.object(metrics_store, "prune_irrelevant"):
+            out = job_defs._refresh_metrics()
+        return out, calls, bf
+
+    def test_uses_last_settled_trading_day(self):
+        out, calls, _ = self._run({"ok": True, "date": "2026-10-20"})
+        self.assertEqual(calls["day"], "2026-10-20")
+        self.assertTrue(out["ok"])
+
+    def test_calendar_failure_falls_back_to_today(self):
+        out, calls, _ = self._run({"ok": True}, calendar_raises=True)
+        self.assertIsNone(calls["day"])      # ingest_day(None) = 今天
+
+    def test_empty_day_falls_back_to_backfill(self):
+        out, _, bf = self._run({"ok": False, "errors": ["0 行"]},
+                               backfill_result={"errors": []})
+        bf.assert_called_once()
+        self.assertEqual(bf.call_args.kwargs.get("days"), 7)
+        self.assertEqual(bf.call_args.kwargs.get("kinds"), ["fund_flow", "basic"])
+        self.assertTrue(out["ok"], "回补成功就不该把任务打成 partial")
+
+    def test_backfill_errors_keep_failure(self):
+        out, _, _ = self._run({"ok": False, "errors": ["0 行"]},
+                              backfill_result={"errors": ["tushare 超时"]})
+        self.assertFalse(out["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

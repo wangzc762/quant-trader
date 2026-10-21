@@ -362,6 +362,37 @@ def _job_post_market_core(ctx):
     return JobResult(status=_overall(stages), summary={"stages": stages})
 
 
+def _refresh_metrics() -> dict:
+    """汇集上一交易日的基础指标（换手率/资金流/停牌）。
+
+    取「最近一个已收盘交易日」而不是今天：Tushare 的 daily_basic/moneyflow
+    当天要傍晚才发布，15:25 抓今天必然是 0 行（2026-10-21 实测：basic 与
+    fund_flow 都是「官方未返回足够数据（0 行，要求 1000）」）。以前这种空结果
+    被当成成功，换手率长期只有零星几天，筹码因子一直算不出来。
+    """
+    from backend.engine import metrics_ingest, metrics_store
+    target = None
+    try:
+        from backend.engine.trade_calendar import last_settled_trading_day
+        target = last_settled_trading_day()
+    except Exception as e:      # 日历不可用时退回今天（宁可空跑也别乱写）
+        logger.warning("指标汇集取不到最近交易日，按今天处理: %s", e)
+    r = metrics_ingest.ingest_day(target)
+    if not r.get("ok"):
+        # 仍然不完整就回补最近几天：宁可多抓，别让一天的空数据把任务打成 partial
+        try:
+            r["backfill"] = metrics_ingest.backfill(days=7,
+                                                    kinds=["fund_flow", "basic"])
+            if not r["backfill"].get("errors"):
+                r["ok"] = True
+                r["note"] = "当日数据未发布，已回补最近 7 个交易日"
+        except Exception as e:
+            r["backfill_error"] = str(e)[:200]
+    metrics_store.prune()
+    metrics_store.prune_irrelevant()
+    return r
+
+
 def _job_post_market_data(ctx):
     """数据阶段：K线、新闻、指标、筹码、ETF份额。非核心，失败记 partial。"""
     dry_run = ctx.get("dry_run")
@@ -378,13 +409,7 @@ def _job_post_market_data(ctx):
         return r
     _stage(stages, "news", _news, critical=False, dry_run=dry_run)
 
-    def _metrics():
-        from backend.engine import metrics_ingest, metrics_store
-        r = metrics_ingest.ingest_day()
-        metrics_store.prune()
-        metrics_store.prune_irrelevant()
-        return r
-    _stage(stages, "metrics", _metrics, critical=False, dry_run=dry_run)
+    _stage(stages, "metrics", _refresh_metrics, critical=False, dry_run=dry_run)
 
     _stage(stages, "chip",
            lambda: __import__("backend.engine.chip_ingest", fromlist=["x"]).refresh(),
