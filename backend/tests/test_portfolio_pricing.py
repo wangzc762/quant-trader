@@ -88,5 +88,52 @@ class RecordNavTest(_Case):
         self.assertTrue(any("估算价" in line for line in logs.output))
 
 
+class DailyBaselineTest(_Case):
+    """今日盈亏的基线：库里已有今天这条时，不能拿它当昨天。
+
+    `list_nav` 是 date DESC（新→旧）。原实现取 `nav_records[-2]`：收盘结算后
+    库里已有今天的记录，`[-2]` 就变成了今天自己 —— 今日盈亏在收盘后突然归零。
+    """
+
+    def _portfolio(self, nav_records):
+        with mock.patch.object(pf.storage, "list_nav", return_value=nav_records), \
+                mock.patch.object(pf, "get_batch_quotes", return_value={}), \
+                mock.patch.object(pf, "_last_settled_close", return_value=12.0):
+            return pf.get_portfolio()
+
+    def test_after_settlement_uses_yesterday_not_today(self):
+        from datetime import date
+        today = date.today().isoformat()
+        p = self._portfolio([
+            {"date": today, "total_assets": 10100.0},        # 今天已结算
+            {"date": "2026-10-20", "total_assets": 10000.0},  # 昨天
+        ])
+        self.assertEqual(p.daily_profit, 200.0)   # 9000 + 1200 - 10000
+
+    def test_before_settlement_uses_latest_record(self):
+        p = self._portfolio([
+            {"date": "2026-10-20", "total_assets": 10000.0},
+            {"date": "2026-10-19", "total_assets": 9900.0},
+        ])
+        self.assertEqual(p.daily_profit, 200.0)
+
+    def test_no_records_uses_initial_cash(self):
+        p = self._portfolio([])
+        self.assertEqual(p.daily_profit, 200.0)
+
+    def test_rerun_of_daily_nav_does_not_zero_return(self):
+        from datetime import date
+        today = date.today().isoformat()
+        with mock.patch.object(pf, "get_batch_quotes", return_value={}), \
+                mock.patch.object(pf, "_last_settled_close", return_value=12.0), \
+                mock.patch.object(pf.storage, "list_nav",
+                                  return_value=[{"date": today, "total_assets": 99999.0},
+                                                {"date": "2026-10-20", "total_assets": 10000.0}]), \
+                mock.patch.object(pf.storage, "save_nav") as save:
+            pf.record_daily_nav()
+        args = save.call_args[0]
+        self.assertAlmostEqual(args[3], 0.02, places=4)   # 与昨天比 +2%，不是 0
+
+
 if __name__ == "__main__":
     unittest.main()

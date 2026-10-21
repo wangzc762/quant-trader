@@ -10,7 +10,11 @@ logger = logging.getLogger(__name__)
 
 
 def _last_settled_close(code: str) -> float | None:
-    """上一交易日定稿收盘价（现价取不到时的次优估算）。"""
+    """最近一个已定稿交易日的收盘价（现价取不到时的次优估算）。
+
+    注意收盘后 `load_bars` 返回的最后一根就是当日收盘价 —— 所以这里拿到的是
+    「最近定稿价」，不一定是「上一交易日」。
+    """
     try:
         from backend.engine import bar_store
         bars = bar_store.load_bars(code)
@@ -80,16 +84,16 @@ def get_portfolio() -> Portfolio:
     total_profit = total_assets - initial
     total_profit_pct = total_profit / initial if initial else 0
 
+    # `list_nav` 是 date DESC（新→旧）。基线要取「今天之前的最后一条」：
+    # 收盘结算（15:15）之后库里已经有今天的记录了，不能再拿它当昨天 ——
+    # 那会让「今日盈亏」在收盘后突然变成 0，正好把当天的涨跌藏起来。
+    today = date.today().isoformat()
     nav_records = storage.list_nav(2)
-    if len(nav_records) >= 2:
-        yesterday_total = nav_records[-2]["total_assets"]
-    elif len(nav_records) == 1:
-        yesterday_total = nav_records[0]["total_assets"]
-    else:
-        yesterday_total = initial
+    prior = [r for r in nav_records if str(r.get("date")) != today]
+    baseline_total = prior[0]["total_assets"] if prior else initial
 
-    daily_profit = total_assets - yesterday_total
-    daily_profit_pct = daily_profit / yesterday_total if yesterday_total else 0
+    daily_profit = total_assets - baseline_total
+    daily_profit_pct = daily_profit / baseline_total if baseline_total else 0
 
     return Portfolio(
         initial_cash=initial,
@@ -118,11 +122,13 @@ def record_daily_nav():
     initial = portfolio.initial_cash
     nav = portfolio.total_assets / initial if initial else 1.0
 
-    nav_records = storage.list_nav(1)
-    yesterday_total = nav_records[0]["total_assets"] if nav_records else initial
-    daily_return = (portfolio.total_assets - yesterday_total) / yesterday_total if yesterday_total else 0
-
     today = date.today().isoformat()
+    # 同 get_portfolio：库里有今天这条（重跑/补跑）时不能拿它当基线，
+    # 否则重算出来的 daily_return 会变成 0，把当天真实涨跌抹掉。
+    prior = [r for r in storage.list_nav(2) if str(r.get("date")) != today]
+    baseline_total = prior[0]["total_assets"] if prior else initial
+    daily_return = (portfolio.total_assets - baseline_total) / baseline_total if baseline_total else 0
+
     storage.save_nav(today, round(nav, 6), round(portfolio.total_assets, 2), round(daily_return, 6))
     if portfolio.stale_prices:
         logger.warning("净值记录用了估算价（%s），当日净值标的是估算值", "、".join(portfolio.stale_prices[:5]))
