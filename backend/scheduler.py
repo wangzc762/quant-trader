@@ -536,7 +536,7 @@ def run_price_sync():
     from backend.ws import broadcast
 
     result = {"price_sync": "skipped", "stops": "skipped", "alerts": "skipped",
-              "stops_scan": None, "errors": []}
+              "stops_scan": None, "alerts_scan": None, "errors": []}
 
     try:
         sync_realtime_prices()
@@ -559,7 +559,7 @@ def run_price_sync():
     # 到价条件提醒
     try:
         from backend.engine.price_alerts import check_alerts
-        check_alerts()
+        result["alerts_scan"] = check_alerts()
         result["alerts"] = "ok"
     except Exception as e:
         logger.error(f"到价提醒检查异常: {e}")

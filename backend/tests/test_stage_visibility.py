@@ -373,5 +373,62 @@ class PriceSyncHonestyTest(unittest.TestCase):
         self.assertEqual(calls["summary"], (0.0, 0.0))
 
 
+class PriceAlertsHonestyTest(unittest.TestCase):
+    """启用中的到价提醒必须真被检查；行情缺失不能静默跳过。"""
+
+    class _Coll:
+        def __init__(self, docs):
+            self.docs = docs
+            self.updated = []
+
+        def find(self, *_a, **_k):
+            return list(self.docs)
+
+        def update_one(self, flt, update):
+            self.updated.append((flt, update))
+            return mock.Mock(modified_count=1)
+
+    class _DB:
+        def __init__(self, coll):
+            self.coll = coll
+
+        def __getitem__(self, _name):
+            return self.coll
+
+    def _alerts(self):
+        return [{"_id": "a1", "stock_code": "510050", "condition": "below",
+                 "target_price": 3.4, "enabled": True, "note": ""},
+                {"_id": "a2", "stock_code": "510300", "condition": "above",
+                 "target_price": 5.0, "enabled": True, "note": ""}]
+
+    def _run(self, prices):
+        from backend.engine import price_alerts
+        coll = self._Coll(self._alerts())
+        with mock.patch("backend.db.get_db", return_value=self._DB(coll)), \
+             mock.patch("backend.feed.get_batch_prices", return_value=prices), \
+             mock.patch("backend.engine.email_sender.send_price_alert"):
+            return price_alerts.check_alerts(), coll
+
+    def test_no_prices_reports_unpriced_instead_of_silent_return(self):
+        scan, coll = self._run({})
+        self.assertEqual(scan["active"], 2)
+        self.assertEqual(scan["priced"], 0)
+        self.assertEqual(scan["fired"], 0)
+        self.assertEqual(scan["unpriced"], ["510050", "510300"])
+        self.assertEqual(coll.updated, [])
+
+    def test_trigger_fires_and_marks_disabled(self):
+        scan, coll = self._run({"510050": 3.1, "510300": 5.2})
+        self.assertEqual(scan["fired"], 2)
+        self.assertEqual(len(coll.updated), 2)
+        self.assertEqual(scan["unpriced"], [])
+
+    def test_partial_prices_report_the_missing_code(self):
+        scan, _ = self._run({"510050": 3.9})
+        self.assertEqual(scan["fired"], 0)
+        self.assertEqual(scan["unpriced"], ["510300"])
+        self.assertEqual(scan["priced"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
