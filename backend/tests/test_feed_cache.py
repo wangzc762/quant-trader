@@ -93,5 +93,24 @@ class QuoteChainTest(unittest.TestCase):
             self.assertEqual(feed.get_realtime_price("600519.SH"), 1500.0)
 
 
+class FeedContractTest(unittest.TestCase):
+    """对外函数一个都不能少。
+
+    事故：一次「重写整个 feed.py」把 `get_batch_prices` / `get_batch_quotes`
+    弄丢了，`backend/engine/portfolio.py` 导入失败 → API 容器上岸即崩、不停重启，
+    而测试套件当时只跑过 feed 自己的用例，没覆盖「谁在 import 我」。
+    """
+
+    def test_public_functions_exist(self):
+        for name in ("get_realtime_price", "get_price_limits", "get_stock_name",
+                     "get_batch_prices", "get_batch_quotes",
+                     "is_trading_day", "is_trading_time"):
+            self.assertTrue(callable(getattr(feed, name, None)), f"feed.{name} 不见了")
+
+    def test_portfolio_imports_feed_names(self):
+        import backend.engine.portfolio as portfolio      # noqa: F401 导入即验证
+        self.assertTrue(callable(portfolio.get_portfolio))
+
+
 if __name__ == "__main__":
     unittest.main()
