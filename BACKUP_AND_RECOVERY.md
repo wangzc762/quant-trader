@@ -217,3 +217,48 @@ tail -20 data/watchdog.log
 > 它仍然在**这台机器**上。整机断电/断网时没人会知道 —— 那需要机器之外的
 > 监控（另一台机器或云监控）。这一条一直挂在待决事项里。
 
+---
+
+## 9. 密钥的另一份：加密归档
+
+每天那份备份包**故意不含 `.env`**（只留 `env-keys.txt`，只有键名）。所以
+`.env` 里的 LLM key、Tushare token、SMTP 授权码、Mongo/MySQL 密码在这台机器
+上是**唯一一份** —— 盘坏掉就得挨个重新申请。这一节就是补这个缺口。
+
+```bash
+# 1) 生成一个口令文件（只生成一次；权限 600）
+mkdir -p ~/.secrets && chmod 700 ~/.secrets
+[ -s ~/.secrets/escrow_passphrase.txt ] || \
+  openssl rand -base64 24 | tr -d '\n' > ~/.secrets/escrow_passphrase.txt
+chmod 600 ~/.secrets/escrow_passphrase.txt
+
+# 2) 归档（AES-256-CBC + PBKDF2；脚本会立刻解一遍验证逐字节一致）
+ESCROW_PASS_FILE=$HOME/.secrets/escrow_passphrase.txt bash scripts/escrow_secrets.sh
+
+# 3) 看一眼归档（默认 /home/wzc/backups/secrets）
+ls -l /home/wzc/backups/secrets/
+```
+
+恢复（换机器时）：
+
+```bash
+mkdir -p /tmp/esc
+ESCROW_PW=$(cat ~/.secrets/escrow_passphrase.txt) \
+  openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ESCROW_PW \
+  -in /home/wzc/backups/secrets/quant-secrets-YYYYMMDD-HHMMSS.tar.gz.enc \
+  | tar -xzf - -C /tmp/esc
+ls -l /tmp/esc/.env /tmp/esc/config.yaml
+mv /tmp/esc/.env /tmp/esc/config.yaml <新机器仓库目录>/
+rm -rf /tmp/esc
+```
+
+要点：
+
+- **口令别和归档放在同一台机器上**。`~/.secrets/escrow_passphrase.txt` 里那份
+  必须再抄一份进密码管理器（或纸上锁起来）。丢了口令，归档等于一个随机字节块。
+- 脚本支持三种口令来源：`ESCROW_PASS_FILE`（推荐，无人值守）、
+  `ESCROW_PASSPHRASE`（会进 shell 历史，不推荐）、交互输入。
+- 换口令（轮换）时：改口令文件 → 重跑脚本 → `shred -u` 旧归档。
+- 归档目录可用 `ESCROW_DIR` 覆盖，例如放到挂载的 U 盘或同步盘。
+- 归档不进 git（`backups/` 已在 `.gitignore`），也不进每日备份包。
+

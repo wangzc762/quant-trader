@@ -69,4 +69,8 @@ echo "大小: $(du -h "$ARCHIVE" | cut -f1)"
 echo "sha256: $(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
 echo "校验: 解包后的 .env 与原文件逐字节一致"
 echo
-echo "⚠️  口令没有存在任何地方，请立刻存进密码管理器。丢了口令这个归档就打不开。"
+if [ -n "$PASS_FILE" ]; then
+  echo "ℹ️  口令来自文件 $PASS_FILE —— 请确认它本身在密码管理器/离线介质里也有一份。"
+else
+  echo "⚠️  口令没有存在任何地方，请立刻存进密码管理器。丢了口令这个归档就打不开。"
+fi
