@@ -155,10 +155,24 @@ class TestUmpireFeatureConsistency(unittest.TestCase):
             self.assertIn(key, FEATURE_NAMES)
 
     def test_factor_catalog_matches_vote_keys(self):
+        """目录必须覆盖裁判建模的投票因子；不建模的必须显式登记。
+
+        以前这里断言「完全相等」，等价于「目录只能是裁判的那 8 个特征」——
+        结果引擎已经在投的 ETF 份额与筹码两个因子没法出现在目录里，用户开
+        自定义权重时它们权重恒为 0（等于静默关掉）。
+
+        现在改成双向但明确：裁判建模的因子必须在目录里；目录里多出来的因子
+        必须列在 _NOT_MODELLED_BY_UMPIRE 里，加因子的人要显式表个态。
+        """
         from backend.engine.factor_composer import FACTOR_CATALOG
         from backend.engine.qbot_strategies import _VOTE_KEYS
         catalog_names = {f["name"] for f in FACTOR_CATALOG}
-        self.assertEqual(catalog_names, set(_VOTE_KEYS.keys()))
+        modelled = set(_VOTE_KEYS.keys())
+        self.assertLessEqual(modelled, catalog_names,
+                             "裁判建模的因子必须能在因子目录里被加权")
+        # 这两个只在 ETF / 月检达标时才有信号，裁判不建模，但不能悄悄多出别的
+        not_modelled = {"ETF份额变化", "筹码分布"}
+        self.assertEqual(catalog_names - modelled, not_modelled)
 
 
 class TestFundFlowVote(unittest.TestCase):
