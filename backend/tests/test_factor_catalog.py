@@ -86,5 +86,49 @@ class CombineVotesUsesCatalogTest(unittest.TestCase):
                                0.5 + 0.35)
 
 
+class CustomWeightsMergeTest(unittest.TestCase):
+    """用户自定义权重必须补齐目录里没写的因子（否则新因子被静默关掉）。
+
+    生产事故：2026-10-21 配置里只有 9 项、缺「筹码分布」，
+    `compose_score` 按 `weights.get(name, 0)` 取权重 → 筹码权重恒 0。
+    """
+
+    def _weights(self, saved):
+        from unittest import mock
+        from backend.engine import qbot_strategies
+        cfg = {"screening": {"factor_weights": saved}}
+        with mock.patch("backend.config.get_config", return_value=cfg):
+            return qbot_strategies._get_custom_weights()
+
+    def test_missing_factor_gets_default_weight(self):
+        out = self._weights({"布林线均值回归": 2.0})
+        self.assertAlmostEqual(out["布林线均值回归"], 2.0, "用户改过的必须保留")
+        self.assertAlmostEqual(out["筹码分布"], 1.0, "没写的因子要用默认权重")
+        self.assertEqual(set(out), set(builtin_weights()))
+
+    def test_explicit_zero_still_disables(self):
+        out = self._weights({"筹码分布": 0, "布林线均值回归": 1.0})
+        self.assertEqual(out["筹码分布"], 0.0, "显式 0 是「关掉」，不能被默认值覆盖")
+
+    def test_negative_weight_preserved(self):
+        out = self._weights({"RSI/StochRSI": -1.3})
+        self.assertAlmostEqual(out["RSI/StochRSI"], -1.3)
+
+    def test_unknown_name_is_ignored(self):
+        out = self._weights({"momentum": 0.8, "布林线均值回归": 1.0})
+        self.assertNotIn("momentum", out)
+        self.assertAlmostEqual(out["布林线均值回归"], 1.0)
+
+    def test_empty_or_all_zero_means_no_custom(self):
+        self.assertIsNone(self._weights({}))
+        self.assertIsNone(self._weights({"筹码分布": 0}))
+        self.assertIsNone(self._weights({"momentum": 1.0}), "全是未知因子 → 回到内置路径")
+
+    def test_bad_value_does_not_break(self):
+        out = self._weights({"布林线均值回归": "abc", "均线/EMA": 1.2})
+        self.assertAlmostEqual(out["均线/EMA"], 1.2)
+        self.assertAlmostEqual(out["布林线均值回归"], 1.1, "坏值按默认权重处理")
+
+
 if __name__ == "__main__":
     unittest.main()

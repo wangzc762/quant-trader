@@ -108,15 +108,42 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
 
 
 def _get_custom_weights() -> dict | None:
-    """读取选股配置里的自定义因子权重（策略工坊「应用到选股」写入）。"""
+    """读取选股配置里的自定义因子权重，缺失的因子按内置权重补齐。
+
+    为什么必须补齐：`compose_score()` 把「字典里没有」当成权重 0（不参与），
+    而配置里只存用户真正应用过的因子。因子目录后来加了「ETF份额变化」与
+    「筹码分布」，老配置里没有它们 —— 于是一开自定义权重，这两个因子就被
+    静默关掉（2026-10-21 生产配置只有 9 项、缺筹码分布，筹码权重 1.0 形同
+    不存在）。少配一个因子应当是「用默认权重」，不是「把它关掉」。
+
+    显式写 0 仍然表示关闭（负权重表示反着用，都要保留原样）。
+    """
     try:
         from backend.config import get_config
+        from backend.engine.factor_composer import builtin_weights
+
         weights = get_config().get("screening", {}).get("factor_weights")
-        # 负权重合法：反指因子反着用（见 factor_composer.compose_score）
-        if isinstance(weights, dict) and any(float(v or 0) != 0 for v in weights.values()):
-            return weights
-    except Exception:
-        pass
+        if not isinstance(weights, dict) or not weights:
+            return None
+        merged = builtin_weights()
+        applied: dict = {}
+        for name, value in weights.items():
+            try:
+                w = float(value or 0)
+            except (TypeError, ValueError):
+                logger.warning("因子权重 %s 不是数字（%r），按默认值处理", name, value)
+                continue
+            if name not in merged:
+                logger.warning("因子权重 %s 不在因子目录里（拼写或版本差异），已忽略", name)
+                continue
+            applied[name] = w
+        # 全是 0 或全是不认识的因子 → 视为「没有自定义」，回到内置组合路径
+        if not any(w != 0 for w in applied.values()):
+            return None
+        merged.update(applied)
+        return merged
+    except Exception as e:
+        logger.warning("读取自定义因子权重失败，按内置权重处理: %s", e)
     return None
 
 
