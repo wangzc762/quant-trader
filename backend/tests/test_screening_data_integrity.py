@@ -574,5 +574,43 @@ class BreadthGuardTest(unittest.TestCase):
             screener._record_breadth(pd.DataFrame({"code": ["510050"]}))
 
 
+class ValuationDistributionTest(unittest.TestCase):
+    """`valuation_distribution` 的说法要诚实：ETF 没有 PE/PB，不能报「无有效值」。
+
+    2026-10-21 生产实测：样本 1645 只全是 ETF，接口返回
+    `{"pe": "无有效值", "pb": "无有效值"}` —— 看起来像数据链断了，实际是
+    标的类型天然没有这两个字段。
+    """
+
+    def _run(self, df, types, basic=None):
+        from backend.engine import screener
+        cfg = {"screening": {"instrument_types": types}}
+        with patch("backend.config.get_config", return_value=cfg), \
+                patch.object(screener, "_fetch_spot_data", return_value=df), \
+                patch.object(screener, "_basic_valuation", return_value=basic or {}):
+            return screener.valuation_distribution()
+
+    def test_etf_universe_says_not_applicable(self):
+        df = pd.DataFrame({"代码": ["511090", "511130"], "名称": ["国债ETF", "国债ETF2"],
+                           "最新价": [100.0, 101.0], "涨跌幅": [0.1, 0.2]})
+        out = self._run(df, ["etf_sector", "etf_broad"])
+        self.assertEqual(out["样本"], 2)
+        self.assertEqual(out["标的类型"], ["etf_broad", "etf_sector"])
+        self.assertEqual(out["估值来源"], "无")
+        self.assertIn("ETF 没有 PE/PB", str(out["pe"]))
+        self.assertIn("ETF 没有 PE/PB", str(out["pb"]))
+
+    def test_stock_quotes_still_report_quantiles(self):
+        df = pd.DataFrame({"代码": ["600519", "000858", "600036"], "名称": ["茅台", "五粮液", "招行"],
+                           "最新价": [1500.0, 130.0, 35.0], "涨跌幅": [0.1, 0.2, 0.3],
+                           "市盈率-动态": [20.0, 30.0, 10.0],
+                           "市净率": [8.0, 5.0, 1.2]})
+        out = self._run(df, ["stock"])
+        self.assertEqual(out["样本"], 3)
+        self.assertEqual(out["估值来源"], "实时行情")
+        self.assertEqual(out["pe"]["有效"], 3)
+        self.assertAlmostEqual(out["pe"]["中位"], 20.0)
+
+
 if __name__ == "__main__":
     unittest.main()

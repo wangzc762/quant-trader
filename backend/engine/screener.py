@@ -2812,10 +2812,15 @@ def _valuation_mask(df, cfg: dict):
 
 
 def valuation_distribution(sample: int = 0) -> dict:
-    """当前候选池的 PE/PB 分布 —— 定阈值之前先看数据，别拍脑袋。"""
+    """当前候选池的 PE/PB 分布 —— 定阈值之前先看数据，别拍脑袋。
+
+    注意：ETF（债/宽基/行业）没有 PE/PB，配成纯 ETF 时这两个字段天然无值。
+    这时要明确说「不适用」，而不是回一个「无有效值」让人以为数据断了。
+    """
     from backend.config import get_config
     cfg = get_config().get("screening", {})
     types = set(cfg.get("instrument_types") or ["stock"])
+    only_etf = "stock" not in types
     df = _fetch_spot_data(types)
     if df is None or df.empty:
         return {"error": "拉取行情失败"}
@@ -2826,8 +2831,15 @@ def valuation_distribution(sample: int = 0) -> dict:
     df["_itype"] = df["code"].apply(_code_to_type)
     df = df[df["_itype"].isin(types)]
     basic = _basic_valuation()
-    out = {"样本": len(df), "估值来源": "实时行情" if "pe" in df.columns
-           and df["pe"].notna().any() else f"Tushare daily_basic（{len(basic)} 只）"}
+    has_quote_pe = ("pe" in df.columns and df["pe"].notna().any()
+                    or "pb" in df.columns and df["pb"].notna().any())
+    if has_quote_pe:
+        source = "实时行情"
+    elif basic:
+        source = f"Tushare daily_basic（{len(basic)} 只）"
+    else:
+        source = "无"
+    out = {"样本": len(df), "标的类型": sorted(types), "估值来源": source}
     for col in ("pe", "pb"):
         if col in df.columns and df[col].notna().any():
             series = df[col]
@@ -2835,11 +2847,13 @@ def valuation_distribution(sample: int = 0) -> dict:
             series = df["code"].map(
                 lambda c: (basic.get(str(c).zfill(6)) or {}).get(col))
         else:
-            out[col] = "无数据"
+            out[col] = ("ETF 没有 PE/PB，估值筛选只对股票有意义"
+                        if only_etf else "无数据")
             continue
         v = sorted(x for x in (_to_float(x) for x in series) if x is not None)
         if not v:
-            out[col] = "无有效值"
+            out[col] = ("ETF 没有 PE/PB，估值筛选只对股票有意义"
+                        if only_etf else "无有效值")
             continue
         n = len(v)
         neg = sum(1 for x in v if x <= 0)
