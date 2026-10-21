@@ -17,8 +17,12 @@ logger = logging.getLogger(__name__)
 
 _cache: dict = {}  # 简单内存缓存，key=(code, date_str)
 
+# 单标的报价缓存：一次卖出要同时看价格与涨跌停，30 秒内复用同一份报价。
+_QUOTE_TTL = 30.0
+_quote_cache: dict[str, tuple] = {}      # code -> (ts, {"price","prev_close","name"})
+
 _SPOT_TTL = 30.0
-_spot_cache: Optional[tuple] = None      # (ts, DataFrame)
+_spot_cache: Optional[tuple] = None      # (ts, DataFrame) 整市场快照（东财/AkShare）
 
 _EM_URLS = (
     "http://push2.eastmoney.com/api/qt/clist/get",
@@ -118,47 +122,79 @@ def _to_float(value) -> Optional[float]:
         return None
 
 
+def _fetch_quote_fields(code: str) -> Optional[dict]:
+    """按「腾讯 → 新浪 → 东财/AkShare 快照」取一只标的的报价。"""
+    for fn in (_try_tencent_quotes, _try_sina_quotes):
+        try:
+            got = fn([code]) or {}
+        except Exception as e:
+            logger.warning("批量报价源 %s 失败: %s", getattr(fn, "__name__", fn), e)
+            got = {}
+        hit = got.get(code)
+        if hit:
+            return {"price": _to_float(hit.get("price")),
+                    "prev_close": _to_float(hit.get("prev_close")),
+                    "name": str(hit.get("name") or "")}
+    try:
+        row = _spot_row(code)      # 东财直连 / AkShare 兜底（容器里通常不可用）
+    except Exception as e:
+        logger.warning("快照源失败 %s: %s", code, e)
+        row = None
+    if row is None:
+        return None
+    return {"price": _to_float(row.get("最新价")),
+            "prev_close": _to_float(row.get("昨收")),
+            "name": str(row.get("名称") or "")}
+
+
+def _quote(stock_code: str) -> Optional[dict]:
+    """取一只标的的报价（带 30 秒缓存）。失败返回 None，且不缓存失败。"""
+    code = str(stock_code).split(".")[0]
+    now = time.time()
+    hit = _quote_cache.get(code)
+    if hit and now - hit[0] < _QUOTE_TTL:
+        return hit[1]
+    try:
+        info = _fetch_quote_fields(code)
+    except Exception as e:
+        logger.warning(f"获取报价失败 {stock_code}: {e}")
+        return None
+    if not info:
+        return None
+    _quote_cache[code] = (now, info)
+    return info
+
+
 def get_realtime_price(stock_code: str) -> Optional[float]:
     """获取最新价，失败返回 None。"""
-    try:
-        row = _spot_row(stock_code)
-        if row is None:
-            return None
-        return _to_float(row["最新价"])
-    except Exception as e:
-        logger.warning(f"获取实时价格失败 {stock_code}: {e}")
+    info = _quote(stock_code)
+    if not info:
         return None
+    return info.get("price")
 
 
 def get_price_limits(stock_code: str) -> tuple[Optional[float], Optional[float]]:
     """返回 (涨停价, 跌停价)，ST 股 ±5%，普通股 ±10%。"""
-    try:
-        row = _spot_row(stock_code)
-        if row is None:
-            return None, None
-        name = str(row.get("名称", "") or "")
-        close = _to_float(row.get("昨收"))
-        if close is None:
-            return None, None
-        pct = 0.05 if "ST" in name.upper() else 0.10
-        upper = round(close * (1 + pct), 2)
-        lower = round(close * (1 - pct), 2)
-        return upper, lower
-    except Exception as e:
-        logger.warning(f"获取涨跌停价失败 {stock_code}: {e}")
+    info = _quote(stock_code)
+    if not info:
         return None, None
+    name = info.get("name") or ""
+    close = info.get("prev_close")
+    if not close:
+        return None, None
+    pct = 0.05 if "ST" in name.upper() else 0.10
+    upper = round(close * (1 + pct), 2)
+    lower = round(close * (1 - pct), 2)
+    return upper, lower
 
 
 def get_stock_name(stock_code: str) -> str:
     """获取股票名称。"""
-    try:
-        row = _spot_row(stock_code)
-        if row is not None:
-            name = str(row.get("名称") or "").strip()
-            if name:
-                return name
-    except Exception:
-        pass
+    info = _quote(stock_code)
+    if info:
+        name = str(info.get("name") or "").strip()
+        if name:
+            return name
     return stock_code
 
 
@@ -379,8 +415,15 @@ def _try_tencent_quotes(stock_codes: list[str]) -> dict[str, dict]:
                         price = float(parts[3])
                     except Exception:
                         continue
+                    prev_close = None
+                    if len(parts) > 4:
+                        try:
+                            prev_close = float(parts[4])
+                        except Exception:
+                            prev_close = None
                     if price > 0:
-                        result[code] = {"price": price, "name": name}
+                        result[code] = {"price": price, "name": name,
+                                        "prev_close": prev_close}
             if result:
                 logger.info(f"Tencent quotes fetch succeeded: {len(result)} symbols")
                 return result
@@ -425,8 +468,14 @@ def _try_sina_quotes(stock_codes: list[str]) -> dict[str, dict]:
                             price = float(fields[3])
                         except Exception:
                             continue
+                        prev_close = None
+                        try:
+                            prev_close = float(fields[2])      # 新浪：0 名称 1 今开 2 昨收 3 现价
+                        except Exception:
+                            prev_close = None
                         if price > 0:
-                            result[code] = {"price": price, "name": name}
+                            result[code] = {"price": price, "name": name,
+                                            "prev_close": prev_close}
             if result:
                 logger.info(f"Sina quotes fetch succeeded: {len(result)} symbols")
                 return result

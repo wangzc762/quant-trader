@@ -1,130 +1,95 @@
-"""`backend/feed.py` 的整市场快照与缓存。
+"""`backend/feed.py` 单标的报价的取数链路与缓存。
 
-动机与两件事实：
-1. 容器里 `akshare.stock_zh_a_spot_em()` 实测一直 `RemoteDisconnected`（出网被限），
-   而东财 `push2.eastmoney.com` 的 HTTP 接口可用（选股的股票路径一直在用）——
-   所以主源必须是东财直连，AkShare 只作兜底。
-2. 一次快照是全市场 5000+ 行，而价格 / 涨跌停 / 名称三个查询都建立在它之上；
-   卖出要同时看价格和涨跌停，旧实现各拉一次，行情源一抖就一起失败。
+事实依据（生产实测）：
+- 容器里 `akshare.stock_zh_a_spot_em()` 一直 `RemoteDisconnected`（出网被限）；
+- 东财 `push2.eastmoney.com` 在容器里同样连不上；
+- 腾讯/新浪的行情 IP 端点可用（批量取价一直在用），且腾讯第 5 段、新浪第 3 段
+  就是昨收，正好够算涨跌停。
+
+所以单标的报价走「腾讯 → 新浪 → 快照」三级，并缓存 30 秒：一次卖出要同时看
+价格与涨跌停，旧实现各拉一遍全市场（且拉的是连不上的源）。
 """
 import sys
-import types
 import unittest
 from unittest import mock
-
-import pandas as pd
 
 from backend import feed
 
 
-def _em_payload(*rows):
-    """构造东财 push2 clist 的返回结构。"""
-    return {"data": {"total": len(rows),
-                     "diff": [{"f12": c, "f14": n, "f2": p, "f18": pc}
-                              for c, n, p, pc in rows]}}
-
-
-class _FakeResp:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._payload
-
-
-class _FakeRequests:
-    """记录调用次数的 requests 替身（按 pages 依次返回）。"""
-
-    def __init__(self, payloads=None, error=None):
-        self.calls = 0
-        self.payloads = payloads or [_em_payload(("600519", "贵州茅台", 1500.0, 1480.0),
-                                                 ("000858", "五粮液", 140.0, 138.0),
-                                                 ("600001", "ST测试", 3.0, 3.0))]
-        self.error = error
-
-    def get(self, url, params=None, headers=None, timeout=None):
-        self.calls += 1
-        if self.error is not None:
-            raise self.error
-        idx = min(self.calls - 1, len(self.payloads) - 1)
-        return _FakeResp(self.payloads[idx])
-
-
-class SpotCacheTest(unittest.TestCase):
+class QuoteChainTest(unittest.TestCase):
     def setUp(self):
-        feed._spot_cache = None
-        self._ttl = feed._SPOT_TTL
+        feed._quote_cache.clear()
+        self._ttl = feed._QUOTE_TTL
 
     def tearDown(self):
-        feed._spot_cache = None
-        feed._SPOT_TTL = self._ttl
+        feed._quote_cache.clear()
+        feed._QUOTE_TTL = self._ttl
 
-    def _with_requests(self, fake):
-        return mock.patch.dict(sys.modules, {"requests": fake})
+    def test_tencent_hit_is_used_and_cached(self):
+        calls = []
 
-    def test_two_price_lookups_share_one_fetch(self):
-        fake = _FakeRequests()
-        with self._with_requests(fake):
+        def _tencent(codes):
+            calls.append(list(codes))
+            return {"600519": {"price": 1309.69, "name": "贵州茅台", "prev_close": 1296.0}}
+
+        with mock.patch.object(feed, "_try_tencent_quotes", side_effect=_tencent):
+            self.assertEqual(feed.get_realtime_price("600519"), 1309.69)
+            self.assertEqual(feed.get_price_limits("600519"), (1425.6, 1166.4))
+            self.assertEqual(feed.get_stock_name("600519"), "贵州茅台")
+        self.assertEqual(len(calls), 1, "价格/涨跌停/名称应共用一份 30 秒缓存")
+
+    def test_sina_is_the_second_source(self):
+        with mock.patch.object(feed, "_try_tencent_quotes", return_value={}), \
+                mock.patch.object(feed, "_try_sina_quotes",
+                                  return_value={"600519": {"price": 1500.0,
+                                                           "name": "贵州茅台",
+                                                           "prev_close": 1480.0}}):
             self.assertEqual(feed.get_realtime_price("600519"), 1500.0)
-            self.assertEqual(feed.get_realtime_price("000858"), 140.0)
-        self.assertEqual(fake.calls, 1, "同一 TTL 内不该重复拉全市场")
+            self.assertEqual(feed.get_price_limits("600519"), (1628.0, 1332.0))
 
-    def test_price_and_limits_share_one_fetch(self):
-        fake = _FakeRequests()
-        with self._with_requests(fake):
-            feed.get_realtime_price("600519")
-            upper, lower = feed.get_price_limits("600519")
-        self.assertEqual(fake.calls, 1, "卖出要同时看价格和涨跌停，只该拉一次")
-        self.assertEqual((upper, lower), (1628.0, 1332.0))
-
-    def test_st_limit_is_five_percent(self):
-        fake = _FakeRequests()
-        with self._with_requests(fake):
-            upper, lower = feed.get_price_limits("600001")
-        self.assertEqual((upper, lower), (3.15, 2.85))
-
-    def test_cache_expires(self):
-        fake = _FakeRequests()
-        feed._SPOT_TTL = 0
-        with self._with_requests(fake):
-            feed.get_realtime_price("600519")
-            feed.get_realtime_price("600519")
-        self.assertEqual(fake.calls, 2, "TTL 过期后必须重新拉取")
+    def test_snapshot_is_the_last_resort(self):
+        import pandas as pd
+        row = pd.Series({"代码": "600001", "名称": "ST测试", "最新价": 3.0, "昨收": 3.0})
+        with mock.patch.object(feed, "_try_tencent_quotes", return_value={}), \
+                mock.patch.object(feed, "_try_sina_quotes", return_value={}), \
+                mock.patch.object(feed, "_spot_row", return_value=row):
+            self.assertEqual(feed.get_realtime_price("600001"), 3.0)
+            self.assertEqual(feed.get_price_limits("600001"), (3.15, 2.85))
 
     def test_failure_is_not_cached(self):
-        broken = _FakeRequests(error=RuntimeError("限流"))
-        with self._with_requests(broken):
+        with mock.patch.object(feed, "_fetch_quote_fields", return_value=None):
             self.assertIsNone(feed.get_realtime_price("600519"))
-        self.assertEqual(broken.calls, 2, "两个东财域名都试过")
-        good = _FakeRequests()
-        with self._with_requests(good):
+        with mock.patch.object(feed, "_fetch_quote_fields",
+                               return_value={"price": 1500.0, "prev_close": 1480.0, "name": ""}):
             self.assertEqual(feed.get_realtime_price("600519"), 1500.0,
                              "上一次失败不能把缓存写死")
 
-    def test_akshare_is_the_fallback(self):
-        """东财挂了要回退 AkShare（本地开发常走这条路）。"""
-        feed._spot_cache = None
-        fake_ak = types.ModuleType("akshare")
-        fake_ak.stock_zh_a_spot_em = lambda: pd.DataFrame(
-            [{"代码": "600519", "名称": "贵州茅台", "最新价": 1501.0, "昨收": 1490.0}])
-        broken = _FakeRequests(error=RuntimeError("不通"))
-        with self._with_requests(broken), \
-                mock.patch.dict(sys.modules, {"akshare": fake_ak}):
-            self.assertEqual(feed.get_realtime_price("600519"), 1501.0)
+    def test_cache_expires(self):
+        calls = []
 
-    def test_unknown_code_and_name_fallback(self):
-        fake = _FakeRequests()
-        with self._with_requests(fake):
-            self.assertIsNone(feed.get_realtime_price("999999"))
-            self.assertEqual(feed.get_stock_name("999999"), "999999")
-            self.assertEqual(feed.get_stock_name("600519"), "贵州茅台")
+        def _fetch(code):
+            calls.append(code)
+            return {"price": 1500.0, "prev_close": 1480.0, "name": ""}
+
+        feed._QUOTE_TTL = 0
+        with mock.patch.object(feed, "_fetch_quote_fields", side_effect=_fetch):
+            feed.get_realtime_price("600519")
+            feed.get_realtime_price("600519")
+        self.assertEqual(len(calls), 2, "TTL 过期后必须重新取")
+
+    def test_name_falls_back_to_code(self):
+        with mock.patch.object(feed, "_fetch_quote_fields",
+                               return_value={"price": 1.0, "prev_close": 1.0, "name": ""}):
+            self.assertEqual(feed.get_stock_name("600519"), "600519")
+
+    def test_limits_need_prev_close(self):
+        with mock.patch.object(feed, "_fetch_quote_fields",
+                               return_value={"price": 1.0, "prev_close": None, "name": "X"}):
+            self.assertEqual(feed.get_price_limits("600519"), (None, None))
 
     def test_suffix_code_is_accepted(self):
-        fake = _FakeRequests()
-        with self._with_requests(fake):
+        with mock.patch.object(feed, "_fetch_quote_fields",
+                               return_value={"price": 1500.0, "prev_close": 1480.0, "name": ""}):
             self.assertEqual(feed.get_realtime_price("600519.SH"), 1500.0)
 
 
