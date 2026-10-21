@@ -47,15 +47,17 @@ ARCHIVE="$DEST/quant-secrets-$STAMP.tar.gz.enc"
 FILES=(".env")
 [ -f "$REPO/config.yaml" ] && FILES+=("config.yaml")
 
-# -pass stdin：口令不进 argv，ps 里看不到
-printf '%s' "$PASS" | tar -czf - -C "$REPO" "${FILES[@]}" \
-  | openssl enc -aes-256-cbc -pbkdf2 -salt -pass stdin -out "$ARCHIVE"
+# 口令走环境变量交给 openssl（-pass env:）：既不进 argv（ps 看不到），
+# 也不和管道里的数据抢 stdin（用 -pass stdin 会把 tar 流的头几个字节
+# 当成口令读掉，加密出一个永远解不开的包 —— 踩过）。
+ESCROW_PW="$PASS" tar -czf - -C "$REPO" "${FILES[@]}" \
+  | ESCROW_PW="$PASS" openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ESCROW_PW -out "$ARCHIVE"
 chmod 600 "$ARCHIVE"
 
 # 立刻验证一次：解出来必须和原文件逐字节一致，否则这个归档等于没有
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-printf '%s' "$PASS" | openssl enc -d -aes-256-cbc -pbkdf2 -pass stdin \
+ESCROW_PW="$PASS" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ESCROW_PW \
   -in "$ARCHIVE" | tar -xzf - -C "$TMP"
 if ! cmp -s "$ENV_FILE" "$TMP/.env"; then
   echo "校验失败：解出来的 .env 与原文件不一致，归档不可用" >&2
