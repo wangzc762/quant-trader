@@ -281,6 +281,29 @@ def _summary_brief(summary: dict) -> str:
     return ""
 
 
+def _stages_digest(stages) -> Optional[dict]:
+    """列表里只保留阶段的状态/是否关键/错误，丢掉嵌套 detail。
+
+    完整 detail（新闻来源明细、各类指标计数）在 `/runs/{id}` 里能拿到；
+    列表一次 30 条，把这些整包带上纯属浪费带宽。
+    """
+    if not isinstance(stages, dict):
+        return None
+    out: dict = {}
+    for name, info in stages.items():
+        if not isinstance(info, dict):
+            out[name] = info
+            continue
+        item = {"status": info.get("status"), "critical": info.get("critical")}
+        if info.get("error"):
+            item["error"] = info["error"]
+        detail = info.get("detail")
+        if isinstance(detail, str) and len(detail) <= 120:
+            item["detail"] = detail
+        out[name] = item
+    return out
+
+
 def _run_brief(run: Optional[dict]) -> Optional[dict]:
     if not run:
         return None
@@ -358,7 +381,7 @@ def _run_view(run: dict, include_summary: bool) -> dict:
             # 列表只给「阶段 + 一句话」：整包嵌套 detail（新闻来源明细、
             # 各类指标计数）在 30 条列表里太重，但不能因为没 stages 就抹成空。
             view["summary"] = {
-                "stages": summary.get("stages"),
+                "stages": _stages_digest(summary.get("stages")),
                 "brief": _summary_brief(summary),
             }
     return view
