@@ -73,10 +73,17 @@ def load_bars(code: str, start: str | None = None, end: str | None = None):
             rng["$lte"] = end
         q["date"] = rng
     try:
-        rows = list(c.find(q, {"_id": 0, "code": 0, "updated_at": 0, "src": 0}).sort("date", 1))
+        # updated_at 要保留：老数据没有 partial 字段，只能靠写入时间判断定稿。
+        rows = list(c.find(q, {"_id": 0, "code": 0, "src": 0}).sort("date", 1))
     except Exception as e:
         logger.warning("读取 daily_bars 失败 %s: %s", code, e)
         return None
+    # 老数据没有 `partial` 字段（修复前的盘中写入就是这样），只能靠写入时间判断：
+    # 当天、且 updated_at 在收盘之前 → 这根仍是盘中快照，不能当定稿用。
+    today = datetime.now().strftime("%Y-%m-%d")
+    rows = [d for d in rows if _row_settled(d, today)]
+    for d in rows:
+        d.pop("updated_at", None)      # 只是判据，不进 DataFrame
     if not rows:
         return None
     import pandas as pd
@@ -94,6 +101,17 @@ def _is_partial_bar(date_str: str, now: datetime | None = None) -> bool:
     now = now or datetime.now()
     return str(date_str)[:10] == now.strftime("%Y-%m-%d") and \
         now.strftime("%H:%M:%S") < CLOSE_TIME
+
+
+def _row_settled(doc: dict, today: str) -> bool:
+    """一行 K 线是否已定稿（供读路径使用，兼容没有 `partial` 字段的老数据）。"""
+    if doc.get("partial") is True:
+        return False
+    if str(doc.get("date") or "")[:10] == today:
+        at = str(doc.get("updated_at") or "")
+        if at[:10] == today and at[11:] and at[11:] < CLOSE_TIME:
+            return False
+    return True
 
 
 def save_bars(code: str, df, src: str = "em") -> int:

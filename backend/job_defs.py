@@ -145,6 +145,13 @@ def _job_calendar_refresh(ctx):
 
     ok, detail = _stage(stages, "refresh", lambda: trade_calendar.refresh(),
                         critical=True, dry_run=ctx.get("dry_run"))
+
+    # 07:30 顺手把上一交易日的指标补齐：Tushare 当天数据傍晚才发布，15:25 盘后
+    # 阶段抓不到当天，只能抓前一天；而 08:40/08:50 的盘前分析要用的换手率/资金流
+    # 必须是「昨天」的 —— 在这里补一次，盘前就不会拿两天前的数据做判断。
+    _stage(stages, "metrics", _refresh_metrics, critical=False,
+           dry_run=ctx.get("dry_run"))
+
     status = _overall(stages)
     st = {}
     try:
@@ -362,35 +369,62 @@ def _job_post_market_core(ctx):
     return JobResult(status=_overall(stages), summary={"stages": stages})
 
 
-def _refresh_metrics() -> dict:
-    """汇集上一交易日的基础指标（换手率/资金流/停牌）。
+def _previous_trading_day(day: str | None) -> str | None:
+    """`day` 之前最近的一个交易日（不含 day 本身）。"""
+    if not day:
+        return None
+    try:
+        from backend.engine.trade_calendar import is_trading_day
+        cursor = datetime.strptime(day, "%Y-%m-%d").date()
+        for _ in range(15):                 # 最长春节/国庆连休
+            cursor -= timedelta(days=1)
+            if is_trading_day(cursor):
+                return cursor.strftime("%Y-%m-%d")
+    except Exception as e:
+        logger.warning("回推上一交易日失败（%s）: %s", day, e)
+    return None
 
-    取「最近一个已收盘交易日」而不是今天：Tushare 的 daily_basic/moneyflow
-    当天要傍晚才发布，15:25 抓今天必然是 0 行（2026-10-21 实测：basic 与
-    fund_flow 都是「官方未返回足够数据（0 行，要求 1000）」）。以前这种空结果
-    被当成成功，换手率长期只有零星几天，筹码因子一直算不出来。
+
+def _refresh_metrics(day: str | None = None) -> dict:
+    """汇集基础指标（换手率/资金流/停牌）。
+
+    时点是这里最容易搞错的地方，踩过两次：
+
+    1. Tushare 的 daily_basic/moneyflow 当天要傍晚才发布，15:25 抓今天必然是
+       0 行（2026-10-21 实测：basic 与 fund_flow 都是「官方未返回足够数据
+       （0 行，要求 1000）」）。所以盘后阶段抓的是 **上一个交易日**，07:30 的
+       日历刷新抓 `last_settled_trading_day()`（那时昨天的数据已经发布）。
+    2. 以前空结果被当成成功，换手率长期只有零星几天，筹码因子一直算不出来。
+
+    抓不到目标日时再回退一天（只退一次，避免把很久以前的数据当今天写）。
     """
     from backend.engine import metrics_ingest, metrics_store
-    target = None
-    try:
-        from backend.engine.trade_calendar import last_settled_trading_day
-        target = last_settled_trading_day()
-    except Exception as e:      # 日历不可用时退回今天（宁可空跑也别乱写）
-        logger.warning("指标汇集取不到最近交易日，按今天处理: %s", e)
+    target = day
+    if not target:
+        try:
+            from backend.engine.trade_calendar import last_settled_trading_day
+            target = last_settled_trading_day()
+        except Exception as e:      # 日历不可用时退回今天（宁可空跑也别乱写）
+            logger.warning("指标汇集取不到最近交易日，按今天处理: %s", e)
     r = metrics_ingest.ingest_day(target)
     if not r.get("ok"):
-        # 仍然不完整就回补最近几天：宁可多抓，别让一天的空数据把任务打成 partial
-        try:
-            r["backfill"] = metrics_ingest.backfill(days=7,
-                                                    kinds=["fund_flow", "basic"])
-            if not r["backfill"].get("errors"):
-                r["ok"] = True
-                r["note"] = "当日数据未发布，已回补最近 7 个交易日"
-        except Exception as e:
-            r["backfill_error"] = str(e)[:200]
+        prev = _previous_trading_day(target)
+        if prev:
+            r2 = metrics_ingest.ingest_day(prev)
+            if r2.get("ok"):
+                r.update({"ok": True, "fallback_date": prev,
+                          "note": f"{target} 的上游数据尚未发布，已补 {prev}"})
+            else:
+                r["fallback"] = {"date": prev, "error": r2.get("error")}
     metrics_store.prune()
     metrics_store.prune_irrelevant()
     return r
+
+
+def _metrics_after_close() -> dict:
+    """盘后 15:25：抓上一个交易日（当天数据还没发布）。"""
+    from backend.engine.trade_calendar import last_settled_trading_day
+    return _refresh_metrics(_previous_trading_day(last_settled_trading_day()))
 
 
 def _job_post_market_data(ctx):
@@ -409,7 +443,7 @@ def _job_post_market_data(ctx):
         return r
     _stage(stages, "news", _news, critical=False, dry_run=dry_run)
 
-    _stage(stages, "metrics", _refresh_metrics, critical=False, dry_run=dry_run)
+    _stage(stages, "metrics", _metrics_after_close, critical=False, dry_run=dry_run)
 
     _stage(stages, "chip",
            lambda: __import__("backend.engine.chip_ingest", fromlist=["x"]).refresh(),

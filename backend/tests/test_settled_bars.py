@@ -125,6 +125,30 @@ class _FindColl:
         return _Cursor(rows)
 
 
+class RowSettledTest(unittest.TestCase):
+    """读路径的定稿判据（兼容没有 partial 字段的存量数据）。"""
+
+    def test_partial_flag_is_unsettled(self):
+        self.assertFalse(bar_store._row_settled(
+            {"date": "2026-10-21", "partial": True,
+             "updated_at": "2026-10-21 15:30:00"}, "2026-10-21"))
+
+    def test_legacy_intraday_write_is_unsettled(self):
+        self.assertFalse(bar_store._row_settled(
+            {"date": "2026-10-21", "updated_at": "2026-10-21 13:19:40"},
+            "2026-10-21"))
+
+    def test_legacy_after_close_write_is_settled(self):
+        self.assertTrue(bar_store._row_settled(
+            {"date": "2026-10-21", "updated_at": "2026-10-21 15:25:03"},
+            "2026-10-21"))
+
+    def test_previous_day_is_always_settled(self):
+        self.assertTrue(bar_store._row_settled(
+            {"date": "2026-10-20", "updated_at": "2026-10-21 09:00:00"},
+            "2026-10-21"))
+
+
 class LoadBarsSkipsPartialTest(unittest.TestCase):
     """读路径也必须挡住盘中快照 —— 否则因子/筹码/复盘照样吃脏数据。"""
 
@@ -146,6 +170,21 @@ class LoadBarsSkipsPartialTest(unittest.TestCase):
         self.assertIsNotNone(df)
         self.assertEqual(list(df["date"]), ["2026-10-20"])
 
+    def test_legacy_intraday_row_is_filtered_out(self):
+        """存量数据没有 partial 字段，只能靠写入时间挡住（2026-10-21 的 40 根）。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        coll = _FindColl([
+            {"date": "2026-10-20", "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.5, "volume": 10, "amount": 100,
+             "updated_at": f"{today} 15:25:00"},
+            {"date": today, "open": 1.0, "high": 2.0, "low": 0.5,
+             "close": 1.6, "volume": 5, "amount": 50,
+             "updated_at": f"{today} 13:19:40"},
+        ])
+        with mock.patch.object(bar_store, "_coll", return_value=coll):
+            df = bar_store.load_bars("600519")
+        self.assertEqual(list(df["date"]), ["2026-10-20"])
+
     def test_settled_rows_still_returned(self):
         coll = _FindColl([
             {"date": "2026-10-20", "open": 1.0, "high": 2.0, "low": 0.5,
@@ -159,50 +198,82 @@ class LoadBarsSkipsPartialTest(unittest.TestCase):
 
 
 class RefreshMetricsTargetTest(unittest.TestCase):
-    """指标汇集必须抓「最近已收盘交易日」：15:25 抓今天永远是 0 行。"""
+    """指标汇集必须抓「上游已发布」的交易日：15:25 抓今天永远是 0 行。"""
 
-    def _run(self, ingest_result, backfill_result=None, calendar="2026-10-20",
-             calendar_raises=False):
+    def _run(self, results, calendar="2026-10-20", calendar_raises=False,
+             day=None):
         from backend import job_defs
         from backend.engine import metrics_ingest, metrics_store
-        calls = {}
+        calls = []
 
-        def _ingest(day):
-            calls["day"] = day
-            return dict(ingest_result)
+        def _ingest(d):
+            calls.append(d)
+            idx = min(len(calls) - 1, len(results) - 1)
+            return dict(results[idx])
 
         cal = mock.MagicMock(side_effect=RuntimeError("no calendar")) \
             if calendar_raises else mock.MagicMock(return_value=calendar)
+        is_td = lambda d: d.weekday() < 5       # noqa: E731  2026-10-19 是周一
         with mock.patch("backend.engine.trade_calendar.last_settled_trading_day", cal), \
+                mock.patch("backend.engine.trade_calendar.is_trading_day",
+                           side_effect=is_td), \
                 mock.patch.object(metrics_ingest, "ingest_day", side_effect=_ingest), \
-                mock.patch.object(metrics_ingest, "backfill",
-                                  return_value=backfill_result or {"errors": []}) as bf, \
                 mock.patch.object(metrics_store, "prune"), \
                 mock.patch.object(metrics_store, "prune_irrelevant"):
-            out = job_defs._refresh_metrics()
-        return out, calls, bf
+            out = job_defs._refresh_metrics(day)
+        return out, calls
 
     def test_uses_last_settled_trading_day(self):
-        out, calls, _ = self._run({"ok": True, "date": "2026-10-20"})
-        self.assertEqual(calls["day"], "2026-10-20")
+        out, calls = self._run([{"ok": True, "date": "2026-10-20"}])
+        self.assertEqual(calls, ["2026-10-20"])
         self.assertTrue(out["ok"])
 
+    def test_explicit_day_wins(self):
+        _, calls = self._run([{"ok": True}], day="2026-10-21")
+        self.assertEqual(calls, ["2026-10-21"])
+
     def test_calendar_failure_falls_back_to_today(self):
-        out, calls, _ = self._run({"ok": True}, calendar_raises=True)
-        self.assertIsNone(calls["day"])      # ingest_day(None) = 今天
+        _, calls = self._run([{"ok": True}], calendar_raises=True)
+        self.assertEqual(calls, [None])      # ingest_day(None) = 今天
 
-    def test_empty_day_falls_back_to_backfill(self):
-        out, _, bf = self._run({"ok": False, "errors": ["0 行"]},
-                               backfill_result={"errors": []})
-        bf.assert_called_once()
-        self.assertEqual(bf.call_args.kwargs.get("days"), 7)
-        self.assertEqual(bf.call_args.kwargs.get("kinds"), ["fund_flow", "basic"])
-        self.assertTrue(out["ok"], "回补成功就不该把任务打成 partial")
+    def test_empty_day_falls_back_to_previous_trading_day(self):
+        out, calls = self._run([{"ok": False, "errors": ["0 行"]},
+                                {"ok": True, "date": "2026-10-19"}])
+        self.assertEqual(calls, ["2026-10-20", "2026-10-19"])
+        self.assertTrue(out["ok"], "补到上一交易日就不该把任务打成 partial")
+        self.assertEqual(out["fallback_date"], "2026-10-19")
 
-    def test_backfill_errors_keep_failure(self):
-        out, _, _ = self._run({"ok": False, "errors": ["0 行"]},
-                              backfill_result={"errors": ["tushare 超时"]})
+    def test_both_days_failing_keeps_failure(self):
+        out, calls = self._run([{"ok": False, "errors": ["0 行"]},
+                                {"ok": False, "errors": ["还是 0 行"]}])
+        self.assertEqual(len(calls), 2)
         self.assertFalse(out["ok"])
+        self.assertIn("fallback", out)
+
+
+class MetricsAfterCloseTest(unittest.TestCase):
+    """盘后 15:25 显式抓上一交易日（当天的 daily_basic 还没发布）。"""
+
+    def test_targets_previous_trading_day(self):
+        from backend import job_defs
+        with mock.patch("backend.engine.trade_calendar.last_settled_trading_day",
+                        return_value="2026-10-21"), \
+                mock.patch.object(job_defs, "_previous_trading_day",
+                                  return_value="2026-10-20"), \
+                mock.patch.object(job_defs, "_refresh_metrics",
+                                  return_value={"ok": True}) as rm:
+            job_defs._metrics_after_close()
+        rm.assert_called_once_with("2026-10-20")
+
+    def test_previous_trading_day_skips_weekend(self):
+        from backend import job_defs
+        with mock.patch("backend.engine.trade_calendar.is_trading_day",
+                        side_effect=lambda d: d.weekday() < 5):
+            self.assertEqual(job_defs._previous_trading_day("2026-10-19"),
+                             "2026-10-16")
+            self.assertEqual(job_defs._previous_trading_day("2026-10-21"),
+                             "2026-10-20")
+            self.assertIsNone(job_defs._previous_trading_day(None))
 
 
 if __name__ == "__main__":
