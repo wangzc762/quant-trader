@@ -55,5 +55,16 @@ def _install_no_outbound_guard() -> None:
     alerts_mod._send_email = _noop_send
     alerts_mod._sender = _noop_send
 
+    # 3) 选股顺带写的「市场宽度」：`run_screening()` 里直接写 Mongo
+    #    `market_meta._id="breadth"`，而大盘择时会读它。夹具行情（3 只全涨）
+    #    会写成 100% 并影响真实的 regime 判断。
+    try:
+        from backend.engine import screener as screener_mod
+        # 留一份原始实现：少数用例需要验证它自己的行为（如样本门槛）。
+        screener_mod._record_breadth_original = screener_mod._record_breadth
+        screener_mod._record_breadth = lambda *_a, **_k: None
+    except Exception:  # pragma: no cover - 环境缺依赖时静默降级
+        pass
+
 
 _install_no_outbound_guard()

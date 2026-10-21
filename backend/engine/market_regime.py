@@ -21,6 +21,9 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
+# 市场宽度至少要这么多只标的的样本才可信（与 screener.BREADTH_MIN_ROWS 对齐）
+MIN_BREADTH_ROWS = 200
+
 INDEX = "000300"                  # 沪深300
 BAR_KEY = "IDX000300"             # 存进 K线库时的键，避开和个股代码撞车
 CACHE_TTL = 1800
@@ -211,7 +214,12 @@ def get_regime(force: bool = False) -> dict:
 
 
 def _breadth() -> float | None:
-    """市场宽度：最近一次选股记录的上涨标的占比（2 天内有效，超期忽略）。"""
+    """市场宽度：最近一次选股记录的上涨标的占比（2 天内有效，超期忽略）。
+
+    `rows` 缺失或过小的文档一律不用：那是行情源被限流时算出来的残缺样本
+    （实测出现过 5 条样本给出 100% 的情况），拿它判 regime 会直接把仓位
+    关死或放开。
+    """
     try:
         from backend.db import get_db
         db = get_db()
@@ -219,6 +227,9 @@ def _breadth() -> float | None:
             return None
         doc = db["market_meta"].find_one({"_id": "breadth"})
         if not doc or not doc.get("breadth"):
+            return None
+        rows = doc.get("rows")
+        if rows is None or int(rows) < MIN_BREADTH_ROWS:
             return None
         age_days = (time.time() - float(doc.get("at") or 0)) / 86400
         if age_days > 2:

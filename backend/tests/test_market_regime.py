@@ -4,7 +4,9 @@
 
 跑法：docker exec quant-backend-wsl python -m unittest discover backend/tests -v
 """
+import time
 import unittest
+from unittest import mock
 
 from backend.engine import market_regime as mr
 
@@ -127,6 +129,45 @@ class BreadthTest(unittest.TestCase):
         mr._breadth = lambda: 0.60
         r = mr.get_regime(force=True)
         self.assertEqual(r["regime"], "进攻")
+
+
+class BreadthSampleGuardTest(unittest.TestCase):
+    """`_breadth()` 必须拒绝残缺样本写出的宽度值。
+
+    2026-10-21 生产里 `breadth=1.0`（100% 上涨）来自几十条的残缺样本；
+    如果方向相反（全跌 → 0.0），大盘择时会直接判「防御」并停掉所有新开仓。
+    """
+
+    def setUp(self):
+        mr._cache = None
+
+    def _read(self, doc):
+        class _Coll:
+            def find_one(self, *_a, **_k):
+                return doc
+
+        class _Db:
+            def __getitem__(self, _n):
+                return _Coll()
+
+        with mock.patch("backend.db.get_db", return_value=_Db()):
+            return mr._breadth()
+
+    def test_small_sample_is_rejected(self):
+        self.assertIsNone(self._read({"breadth": 0.0, "rows": 3,
+                                      "at": time.time()}))
+
+    def test_missing_rows_is_rejected(self):
+        # 旧文档没有 rows 字段：无法判断样本大小，宁可不采信
+        self.assertIsNone(self._read({"breadth": 0.1, "at": time.time()}))
+
+    def test_credible_sample_is_accepted(self):
+        got = self._read({"breadth": 0.42, "rows": 1700, "at": time.time()})
+        self.assertAlmostEqual(got, 0.42)
+
+    def test_stale_sample_is_rejected(self):
+        self.assertIsNone(self._read({"breadth": 0.42, "rows": 1700,
+                                      "at": time.time() - 3 * 86400}))
 
 
 class RiskIntegrationTest(unittest.TestCase):

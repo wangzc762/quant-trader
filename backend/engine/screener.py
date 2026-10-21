@@ -21,6 +21,10 @@ _QDII_NAME_PAT = (
 # 行情源条数相对「历史高水位」低于这个比例，判为分页截断（不完整的市场）
 UNIVERSE_MIN_RATIO = 0.8
 
+# 市场宽度（上涨标的占比）只在样本足够时记录：绝对下限 + 相对历史全量的下限
+BREADTH_MIN_ROWS = 200
+BREADTH_MIN_RATIO = 0.5
+
 
 class ScreeningError(Exception):
     """选股流程异常基类（对外可区分，不允许伪装成成功）。"""
@@ -135,20 +139,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     df = _backfill_amount_from_bars(df)
 
     # ── 市场宽度记录 ─────────────────────────────────────────────
-    # ETF 全市场是市场情绪的代理：上涨标的占比。大盘择时（market_regime）
-    # 读取它做第二输入 —— 指数还在均线上方但六成标的在跌时提前转防御。
-    try:
-        if "pct_chg" in df.columns:
-            up = float((df["pct_chg"] > 0).mean())
-            from backend.db import get_db
-            db = get_db()
-            if db is not None:
-                db["market_meta"].update_one(
-                    {"_id": "breadth"},
-                    {"$set": {"breadth": up, "at": time.time()}}, upsert=True)
-            logger.info("市场宽度（上涨标的占比）：%.1f%%", up * 100)
-    except Exception as e:
-        logger.debug("市场宽度记录失败: %s", e)
+    _record_breadth(df)
 
     # ── 标的类型过滤 ───────────────────────────────────────────────
     df["_itype"] = df["code"].apply(_code_to_type)
@@ -2330,6 +2321,56 @@ def _universe_plausible(n: int, source: str) -> bool:
         except Exception as e:
             logger.debug("更新 ETF 全市场高水位失败: %s", e)
     return True
+
+
+def _universe_reference_rows() -> int:
+    """历史见过的最大全量（各源高水位取最大）。没有记录就返回 0。"""
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return 0
+        mark = 0
+        for doc in db["market_meta"].find({"max_rows": {"$gt": 0}}, {"max_rows": 1}):
+            try:
+                mark = max(mark, int(doc.get("max_rows") or 0))
+            except (TypeError, ValueError):
+                continue
+        return mark
+    except Exception:
+        return 0
+
+
+def _record_breadth(df) -> None:
+    """记录「上涨标的占比」，供大盘择时（market_regime）做第二输入。
+
+    必须只写可信样本：行情源分页被掐断时（新浪限流实测出现过 5 条和 401 条），
+    这个比例毫无意义，而它会把 regime 直接推成「防御」或「进攻」，
+    进而影响第二天的开仓决策。样本不够宁可不记录。
+    """
+    try:
+        if df is None or "pct_chg" not in getattr(df, "columns", ()):
+            return
+        rows = int(len(df))
+        reference = _universe_reference_rows()
+        floor = max(BREADTH_MIN_ROWS, int(reference * BREADTH_MIN_RATIO))
+        if rows < floor:
+            logger.warning(
+                "市场宽度不记录：样本只有 %d 条（历史全量 %d 条，至少要 %d 条）"
+                " —— 残缺样本算出来的上涨占比会把大盘择时带偏",
+                rows, reference, floor)
+            return
+        up = float((df["pct_chg"] > 0).mean())
+        from backend.db import get_db
+        db = get_db()
+        if db is not None:
+            db["market_meta"].update_one(
+                {"_id": "breadth"},
+                {"$set": {"breadth": up, "rows": rows, "at": time.time()}},
+                upsert=True)
+        logger.info("市场宽度（上涨标的占比）：%.1f%%（样本 %d 条）", up * 100, rows)
+    except Exception as e:
+        logger.debug("市场宽度记录失败: %s", e)
 
 
 def _fetch_via_akshare_etf():

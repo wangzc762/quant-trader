@@ -511,5 +511,68 @@ class UniverseSnapshotTest(unittest.TestCase):
             self.assertEqual(screener._latest_universe_amounts(), {})
 
 
+class BreadthGuardTest(unittest.TestCase):
+    """市场宽度只能写可信样本。
+
+    2026-10-21 生产 `market_meta._id="breadth"` 被写成 1.0（100% 上涨），
+    来源是残缺样本（分页被限流后只剩几十条，或测试夹具的 3 只全涨）。
+    这个值会进大盘择时：<0.20 直接判「防御」并停掉新开仓。
+    """
+
+    class _FakeColl:
+        def __init__(self):
+            self.written = []
+
+        def update_one(self, flt, update, upsert=False):
+            self.written.append((flt, update))
+
+        def find(self, *_a, **_k):
+            return []
+
+    class _FakeDb:
+        def __init__(self, coll):
+            self._coll = coll
+
+        def __getitem__(self, _name):
+            return self._coll
+
+    def _record(self, n_rows: int, reference: int, pct: float = 0.1):
+        from backend.engine import screener
+        # 测试包在导入时把 `_record_breadth` 换成了空实现（防止夹具写生产
+        # Mongo），这里要验的正是它本身，所以取原始引用。
+        record = getattr(screener, "_record_breadth_original", screener._record_breadth)
+        coll = self._FakeColl()
+        db = self._FakeDb(coll)
+        df = pd.DataFrame({"code": [f"51{i:04d}" for i in range(n_rows)],
+                           "pct_chg": [pct] * n_rows})
+        with patch.object(screener, "_universe_reference_rows",
+                          return_value=reference), \
+             patch("backend.db.get_db", return_value=db):
+            record(df)
+        return coll.written
+
+    def test_truncated_sample_is_not_recorded(self):
+        self.assertEqual(self._record(5, reference=1700), [])
+
+    def test_sample_below_absolute_floor_is_not_recorded(self):
+        self.assertEqual(self._record(120, reference=0), [])
+
+    def test_credible_sample_is_recorded_with_rows(self):
+        written = self._record(900, reference=1700)
+        self.assertEqual(len(written), 1)
+        _flt, update = written[0]
+        self.assertAlmostEqual(update["$set"]["breadth"], 1.0)
+        self.assertEqual(update["$set"]["rows"], 900)
+
+    def test_relative_floor_uses_history(self):
+        # 历史全量 1700 → 至少 850 条；800 条仍算残缺
+        self.assertEqual(self._record(800, reference=1700), [])
+
+    def test_missing_pct_column_is_ignored(self):
+        from backend.engine import screener
+        with patch("backend.db.get_db", return_value=None):
+            screener._record_breadth(pd.DataFrame({"code": ["510050"]}))
+
+
 if __name__ == "__main__":
     unittest.main()
