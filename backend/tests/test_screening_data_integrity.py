@@ -615,5 +615,40 @@ class ValuationDistributionTest(unittest.TestCase):
         self.assertAlmostEqual(out["pe"]["中位"], 20.0)
 
 
+class EmailRegimeTest(unittest.TestCase):
+    """邮件必须写清大盘状态：防御档会拦掉所有买入，不能只说「无信号」。"""
+
+    REGIME_DEFENSE = {"regime": "防御", "reason": "沪深300 跌破 MA20 与 MA60，暂停新开仓",
+                      "allow_buy": False, "degraded": False}
+
+    def test_defensive_regime_explains_blocked_buys(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "real", "实盘", "today",
+                              {"screened": True, "queued": 15}, self.REGIME_DEFENSE)
+        self.assertIn("大盘状态：防御", html)
+        self.assertIn("所有新开仓都会被风控拦下", html)
+        self.assertIn("不是个股没机会", html)
+
+    def test_unknown_regime_says_filter_is_off(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "real", "实盘", "today", None,
+                              {"regime": "未知", "reason": "指数数据不足",
+                               "degraded": True})
+        self.assertIn("大盘状态：未知", html)
+        self.assertIn("没有做大盘过滤", html)
+
+    def test_without_regime_no_banner(self):
+        from backend.engine.email_sender import _template_html
+        html = _template_html([], [], "sim", "模拟", "today")
+        self.assertNotIn("大盘状态", html)
+
+    def test_llm_prompt_is_told_to_attribute_blocked_buys_to_the_market(self):
+        from backend.engine.email_sender import _regime_prompt_line
+        self.assertEqual(_regime_prompt_line(None), "")
+        line = _regime_prompt_line(self.REGIME_DEFENSE)
+        self.assertIn("防御", line)
+        self.assertIn("大盘层面", line)
+
+
 if __name__ == "__main__":
     unittest.main()

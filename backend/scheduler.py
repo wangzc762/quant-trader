@@ -103,8 +103,14 @@ def _send_daily_email(signals: list, mode: str, scope: dict | None = None) -> No
     而用户那边就是「今天没收到，明天也没收到」。发失败必须进告警中心。
     """
     from backend.engine.email_sender import send_analysis_email
+    regime = None
     try:
-        ok = send_analysis_email(signals, mode, scope)
+        from backend.engine.market_regime import get_regime
+        regime = get_regime()
+    except Exception as e:            # 拿不到大盘状态不该挡住日报
+        logger.warning("日报邮件取大盘状态失败: %s", e)
+    try:
+        ok = send_analysis_email(signals, mode, scope, regime)
     except Exception as e:            # 发送函数自身抛异常也不能静默
         logger.exception("日报邮件发送异常: %s", e)
         ok = False

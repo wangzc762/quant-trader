@@ -110,13 +110,18 @@ def send_price_alert(alerts: list[dict]):
         logger.error("到价提醒邮件发送失败: %s", e)
 
 
-def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = None) -> bool:
+def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = None,
+                        regime: dict | None = None) -> bool:
     """分析完成后发送邮件。signals 是 Signal.model_dump() 列表。
 
     scope 描述本次分析的覆盖范围（`{"screened": bool, "queued": int}`）：
     模拟任务每天 08:40 只巡检自选股那几只（sim.auto_screen=false，全市场选股
     根本没跑），但邮件正文读起来像「今天全市场没有机会」。实测用户就是据此
     误判的 —— 所以覆盖范围必须写进邮件。
+
+    regime 是大盘择时结果（`market_regime.get_regime()`）。必须写进邮件：
+    大盘防御时所有买入都会被风控拦掉，邮件却只说「今日无买卖信号」，读者会
+    以为是个股没机会，实际是大盘层面禁止新开仓。
 
     返回值：True 表示真的发出去了。调用方（`backend.scheduler._send_daily_email`）
     据此决定要不要把「今天没发出去」升级成告警 —— 邮件是唯一外发通道。
@@ -135,12 +140,15 @@ def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = N
 
     try:
         if any((s.get("reasoning") or "").startswith("分析异常:") for s in all_sigs):
-            html = _template_html(actionable, all_sigs, mode, mode_label, today, scope)
+            html = _template_html(actionable, all_sigs, mode, mode_label, today,
+                                  scope, regime)
         else:
-            html = _llm_html(actionable, all_sigs, mode, mode_label, today, scope)
+            html = _llm_html(actionable, all_sigs, mode, mode_label, today,
+                             scope, regime)
     except Exception as e:
         logger.warning(f"LLM 生成邮件失败，使用模板: {e}")
-        html = _template_html(actionable, all_sigs, mode, mode_label, today, scope)
+        html = _template_html(actionable, all_sigs, mode, mode_label, today,
+                              scope, regime)
 
     try:
         _smtp_send(
@@ -162,7 +170,8 @@ def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = N
 # ── LLM 生成正文 ──────────────────────────────────────────────────────────────
 
 def _llm_html(actionable: list, all_sigs: list, mode: str,
-               mode_label: str, today: str, scope: dict | None = None) -> str:
+               mode_label: str, today: str, scope: dict | None = None,
+               regime: dict | None = None) -> str:
     from backend.config import get_config, get_llm_config
     from langchain_openai import ChatOpenAI
     import os
@@ -201,7 +210,7 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
 
 今天（{today}）的{mode_label}分析已完成：
 - 共分析了 {total} 只标的，买入信号 {buy_n} 个，卖出信号 {sell_n} 个，持有 {hold_n} 个，通过风控 {pass_n} 个
-{_scope_prompt_line(scope)}
+{_scope_prompt_line(scope)}{_regime_prompt_line(regime)}
 有操作意义的信号（买入/卖出）如下：
 {json.dumps(sigs_for_prompt, ensure_ascii=False, indent=2)}
 
@@ -305,9 +314,11 @@ def _env_key(provider: str) -> str:
 
 def _template_html(actionable: list, all_sigs: list,
                    mode: str, mode_label: str, today: str,
-                   scope: dict | None = None) -> str:
+                   scope: dict | None = None,
+                   regime: dict | None = None) -> str:
     total  = len(all_sigs)
     pass_n = sum(1 for s in all_sigs if s.get("passed_risk"))
+    regime_html = _regime_banner(regime)
 
     failed = [s for s in all_sigs if (s.get("reasoning") or "").startswith("分析异常:")]
     if failed:
@@ -324,7 +335,7 @@ def _template_html(actionable: list, all_sigs: list,
                 f"<li>{escape(str(s.get('stock_code', '')))}：{escape(str(s.get('action', '')))}"
                 f"（{'风控通过' if s.get('passed_risk') else '风控拦截'}）</li>"
                 for s in actionable) + "</ul>"
-        return _wrap(body, mode_label, today, scope)
+        return _wrap(regime_html + body, mode_label, today, scope)
 
     if not actionable:
         body = """
@@ -336,8 +347,9 @@ def _template_html(actionable: list, all_sigs: list,
         </div>"""
         # 「无买卖信号」不等于「什么都没发生」：被自动降级的卖出观点、
         # 以及明确给出持有判断的标的，都应该让用户看见，否则信息被吞掉。
-        body += _quiet_signals_html(all_sigs)
+        body = regime_html + body + _quiet_signals_html(all_sigs)
     else:
+        body = regime_html
         cards = ""
         for s in actionable:
             action  = s.get("action", "")
@@ -391,7 +403,7 @@ def _template_html(actionable: list, all_sigs: list,
               </div>
             </div>"""
 
-        body = f"""
+        body = regime_html + f"""
         <div style="margin-bottom:20px;padding:16px 20px;background:#f0f7ff;border-radius:8px;border-left:4px solid #4a90e2">
           <b style="color:#2c7be5">📈 今日概况</b>&nbsp;&nbsp;
           共分析 <b>{total}</b> 只标的，产生买卖信号 <b>{len(actionable)}</b> 个，通过风控 <b>{pass_n}</b> 个
@@ -464,6 +476,45 @@ def _scope_banner(scope: dict | None) -> str:
             f'本次仅巡检自选股里的 <b>{queued}</b> 只标的，'
             f'<b>未做全市场选股</b>。「无买卖信号」只说明这几只标的没有机会，'
             f'不代表全市场没有机会。</div>')
+
+
+def _regime_banner(regime: dict | None) -> str:
+    """大盘状态条。防御时买入会被整体拦掉，正文必须说明原因。"""
+    if not regime:
+        return ""
+    name = str(regime.get("regime") or "未知")
+    reason = escape_text(regime.get("reason") or "")
+    color = {"进攻": "#00b894", "中性": "#f0a500", "防御": "#e17055"}.get(name, "#636e72")
+    hint = ""
+    if name == "防御":
+        hint = ("<div style='margin-top:6px;color:#c0392b'>"
+                "当前大盘处于防御档：<b>所有新开仓都会被风控拦下</b>，"
+                "所以「没有买入信号」是大盘层面的决定，不是个股没机会。</div>")
+    elif name == "未知":
+        hint = ("<div style='margin-top:6px;color:#c0392b'>"
+                "指数数据不足，本次<b>没有做大盘过滤</b>（防御信号不会生效）。</div>")
+    return (f'<div style="margin-bottom:18px;padding:14px 18px;background:#fbfbfb;'
+            f'border-left:4px solid {color};border-radius:0 8px 8px 0">'
+            f'<b style="color:{color}">大盘状态：{name}</b>'
+            f'<span style="color:#666;font-size:13px">　{reason}</span>{hint}</div>')
+
+
+def _regime_prompt_line(regime: dict | None) -> str:
+    if not regime:
+        return ""
+    name = regime.get("regime") or "未知"
+    reason = regime.get("reason") or ""
+    if name == "防御":
+        return (f"\n- 大盘状态：**防御**（{reason}）。今天所有买入都会被风控拦下，"
+                f"必须在正文里说明「不新开仓是大盘层面决定的」，不要归因于个股没机会。\n")
+    if name == "未知":
+        return (f"\n- 大盘状态：**未知**（{reason}）。必须在正文里说明本次没有做大盘过滤。\n")
+    return f"\n- 大盘状态：{name}（{reason}）。\n"
+
+
+def escape_text(value) -> str:
+    from html import escape
+    return escape(str(value))
 
 
 def _wrap(body: str, mode_label: str, today: str, scope: dict | None = None) -> str:
