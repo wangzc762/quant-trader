@@ -101,6 +101,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     bench_df = bars("IDX000300")
 
     hits, misses, skipped = [], [], 0
+    hold_excluded = 0                    # 持有信号：不进置信度分档
     by_action: dict[str, dict] = {}      # 动作 → 汇总
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
@@ -142,12 +143,16 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             hits.append(rec)
         elif is_hit is False:
             misses.append(rec)
-        for agg in (by_action.setdefault(action, {"n": 0, "hits": 0, "ret_sum": 0.0,
-                                                  "beat": 0, "excess_sum": 0.0,
-                                                  "excess_n": 0}),
-                    by_bucket.setdefault(_bucket(conf), {"n": 0, "hits": 0, "ret_sum": 0.0,
-                                                         "beat": 0, "excess_sum": 0.0,
-                                                         "excess_n": 0})):
+        by_action.setdefault(action, _empty_agg())
+        aggs = [by_action[action]]
+        # 置信度分档只统计判过命中的动作（买入/卖出）。持有不判命中，
+        # 把它塞进分档会让「低置信」一栏被持有信号灌满：命中率恒为 0、
+        # 平均收益只是大盘漂移，看起来像「低置信反而更准」。
+        if is_hit is not None:
+            aggs.append(by_bucket.setdefault(_bucket(conf), _empty_agg()))
+        else:
+            hold_excluded += 1
+        for agg in aggs:
             agg["n"] += 1
             agg["hits"] += 1 if is_hit else 0
             agg["ret_sum"] += ret
@@ -197,6 +202,11 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         },
         "by_confidence": {label: summarize(by_bucket[label])
                          for _, label in CONF_BUCKETS if label in by_bucket},
+        # 分档的口径必须写进结果里：看到 n 变小的时候，要能解释清楚
+        # 是因为「持有信号不判命中」被排除，而不是数据丢了。
+        "by_confidence_basis": "仅买入/卖出（持有不判命中，不计入分档）",
+        "by_confidence_scored": total,
+        "hold_excluded": hold_excluded,
         "recent": recent_5d,
     }
 

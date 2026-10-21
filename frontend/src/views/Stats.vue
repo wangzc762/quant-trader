@@ -106,7 +106,7 @@
             <small v-if="review.overall.beat_rate != null">相对沪深300：跑赢 {{ pctFmt2(review.overall.beat_rate) }}（平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}）</small>
           </div>
         </div>
-        <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与。由盘后任务每日自动重算。</div>
+        <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
       <div v-else class="empty-state" style="padding:48px">
         <div class="empty-icon">◷</div>

@@ -90,5 +90,55 @@ class FilterTest(unittest.TestCase):
         self.assertTrue(_is_analysis_signal({"reasoning": "[快速分析] 技术评分 0.6"}))
 
 
+class ReviewBucketingTest(unittest.TestCase):
+    """置信度分档只统计买入/卖出。
+
+    事故背景：持有信号曾经也被塞进分档，于是「低置信」一栏被持有灌满 ——
+    命中率恒为 0（持有不判命中）、平均收益只是大盘漂移，看板上像是
+    「低置信反而更准」。分档口径必须和 by_action 的「持有」分开。
+    """
+
+    def _review(self, rows):
+        from unittest import mock
+
+        from backend.engine import bar_store, signal_review
+        bars = pd.DataFrame({
+            "date": [f"2026-08-{d:02d}" for d in range(1, 21)],
+            "close": [10 + i * 0.1 for i in range(20)],
+        })
+        with mock.patch("backend.storage.list_signals", return_value=rows), \
+                mock.patch.object(bar_store, "load_bars", return_value=bars):
+            return signal_review.review(days=5, limit=100, save=False)
+
+    @staticmethod
+    def _row(code, action, conf):
+        return {"stock_code": code, "action": action, "confidence": conf,
+                "created_at": "2026-08-05 09:00:00",
+                "reasoning": "[快速分析] 技术评分 0.6"}
+
+    def test_holds_do_not_pollute_confidence_buckets(self):
+        out = self._review([
+            self._row("600000", "买入", 0.80),
+            self._row("600001", "卖出", 0.60),
+            self._row("600002", "持有", 0.50),
+            self._row("600003", "持有", 0.90),
+        ])
+        buckets = out["by_confidence"]
+        self.assertEqual(buckets["高置信 ≥0.75"]["n"], 1)   # 只有那条买入
+        self.assertEqual(buckets["低置信 <0.65"]["n"], 1)   # 只有那条卖出
+        self.assertEqual(out["by_confidence_scored"], 2)
+        self.assertEqual(out["hold_excluded"], 2)
+        self.assertIn("持有不判命中", out["by_confidence_basis"])
+        # 持有仍留在 by_action 里（平均收益还有意义，只是不算命中率）
+        self.assertEqual(out["overall"]["hold"]["n"], 2)
+
+    def test_all_hold_means_no_buckets(self):
+        out = self._review([self._row("600002", "持有", 0.50),
+                            self._row("600003", "持有", 0.62)])
+        self.assertEqual(out["by_confidence"], {})
+        self.assertEqual(out["by_confidence_scored"], 0)
+        self.assertEqual(out["hold_excluded"], 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
