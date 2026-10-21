@@ -337,5 +337,29 @@ class SchedulerCliArgsTest(unittest.TestCase):
                          "不得把连接失败报成 AttributeError")
 
 
+class ProductionRuntimeHygieneTest(unittest.TestCase):
+    """生产运行时的几条硬约束（纯读文件，不需要 docker）。
+
+    背景：backend/ 与 scheduler 都是**源码挂载**。若 API 的 CMD 带 --reload，
+    uvicorn 会在文件一变化时自己重启进程 —— `git pull` 之后 API 立刻跑新代码，
+    而 scheduler 容器还在跑旧代码，`CODE_VERSION`（构建期烘进去的提交号）与实际
+    运行的代码从此对不上，正是「版本号写着 A、跑着 B」的来源。
+    """
+
+    def test_api_container_does_not_enable_reload(self):
+        text = (REPO / "backend" / "Dockerfile").read_text(encoding="utf-8")
+        cmd_lines = [ln for ln in text.splitlines() if ln.startswith("CMD")]
+        self.assertTrue(cmd_lines, "Dockerfile 里找不到 CMD")
+        self.assertNotIn("--reload", cmd_lines[0])
+
+    def test_scheduler_and_api_share_the_same_image(self):
+        text = (REPO / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("dockerfile: backend/Dockerfile", text)
+        self.assertIn('command: ["python", "-m", "backend.scheduler_service"]',
+                      text)
+        # CODE_VERSION 必须是构建参数（写进 /app/CODE_VERSION），不能在运行时随便覆盖
+        self.assertIn("QT_CODE_VERSION", text)
+
+
 if __name__ == "__main__":
     unittest.main()

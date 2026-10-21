@@ -26,4 +26,8 @@ ARG CODE_VERSION=unknown
 RUN echo "$CODE_VERSION" > /app/CODE_VERSION
 ENV CODE_VERSION=${CODE_VERSION}
 
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8888", "--reload"]
+# 不启用 --reload：生产环境 backend/ 是源码挂载，带上 --reload 会让 uvicorn 在
+# 文件一变化时自己重启进程（git pull 之后 API 立刻换成新代码，而 scheduler 容器
+# 还在跑旧代码），CODE_VERSION 与实际运行的代码从此对不上。
+# 改代码 → 重建/重启容器，是这里唯一该走的路。
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8888"]
