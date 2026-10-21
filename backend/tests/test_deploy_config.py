@@ -361,5 +361,28 @@ class ProductionRuntimeHygieneTest(unittest.TestCase):
         self.assertIn("QT_CODE_VERSION", text)
 
 
+@unittest.skipUnless(_compose_available(), "本机无 docker，跳过 compose 渲染测试")
+class ServiceTimezoneTest(unittest.TestCase):
+    """每个跑我们代码的服务都必须显式声明 Asia/Shanghai。
+
+    镜像里 `/etc/localtime` 是 UTC，只有 compose 的 `TZ` 在起作用。少一个服务，
+    它的 `datetime.now()` 就是 UTC —— 任务实例键与「今天」整体偏 8 小时，
+    而且不会报错。`/health/ready` 的 environment 探针会兜底，但更该在配置层拦住。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.cfg = _render_compose()
+        except Exception as e:                       # pragma: no cover
+            raise unittest.SkipTest(f"无法渲染 compose: {e}")
+
+    def test_app_services_use_shanghai_timezone(self):
+        for svc in ("quant-backend", "quant-scheduler", "quant-akshare-api"):
+            env = _env_of(self.cfg, svc)
+            self.assertEqual(env.get("TZ"), "Asia/Shanghai",
+                             f"{svc} 未声明 TZ=Asia/Shanghai（镜像 /etc/localtime 是 UTC）")
+
+
 if __name__ == "__main__":
     unittest.main()

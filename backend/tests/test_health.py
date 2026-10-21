@@ -9,6 +9,7 @@
 import json
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from backend import db as qdb
@@ -297,6 +298,50 @@ class MongoTargetTest(unittest.TestCase):
              mock.patch("pymongo.MongoClient", return_value=fake_client):
             client = qdb.get_mongo_client()
         self.assertIsNotNone(client)
+
+
+class TimezoneGuardTest(unittest.TestCase):
+    """时区守卫：容器缺 TZ 就退回 UTC，日期键全部错位而表面正常。
+
+    实测：镜像里 `/etc/localtime` → `Etc/UTC`，全靠 compose 的 `TZ=Asia/Shanghai`
+    把本地时间拨到 CST。用 `docker run` 起、或新服务忘抄 TZ，`datetime.now()`
+    就是 UTC，任务实例键（`YYYYMMDD`）与「今天」整体偏移 8 小时且不报错。
+    """
+    SH = timezone(timedelta(hours=8))
+
+    def test_shanghai_offset_passes(self):
+        self.assertEqual(
+            health._timezone_problem(datetime(2026, 10, 21, 9, 0, tzinfo=self.SH)), "")
+
+    def test_utc_is_reported(self):
+        msg = health._timezone_problem(datetime(2026, 10, 21, 1, 0, tzinfo=timezone.utc))
+        self.assertIn("+0 分钟", msg)
+        self.assertIn("Asia/Shanghai", msg)
+
+    def test_naive_datetime_is_reported(self):
+        self.assertIn("naive", health._timezone_problem(datetime(2026, 10, 21, 9, 0)))
+
+    def test_negative_offset_is_reported(self):
+        msg = health._timezone_problem(
+            datetime(2026, 10, 21, 9, 0, tzinfo=timezone(timedelta(hours=-5))))
+        self.assertIn("-300 分钟", msg)
+
+    def test_environment_probe_fails_on_wrong_timezone(self):
+        with mock.patch("backend.environment.environment_ok",
+                        return_value=(True, "环境 production")), \
+                mock.patch.object(health, "_timezone_problem", return_value="时区不对"):
+            ok, detail = health.check_environment()
+        self.assertFalse(ok)
+        self.assertIn("时区不对", detail)
+        self.assertIn("production", detail)
+
+    def test_environment_probe_passes_on_right_timezone(self):
+        with mock.patch("backend.environment.environment_ok",
+                        return_value=(True, "环境 production")), \
+                mock.patch.object(health, "_timezone_problem", return_value=""):
+            ok, detail = health.check_environment()
+        self.assertTrue(ok)
+        self.assertEqual(detail, "环境 production")
 
 
 if __name__ == "__main__":

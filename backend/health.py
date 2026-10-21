@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -148,17 +149,43 @@ def check_admin_auth():
     return bool(st.get("ok")), str(st.get("detail") or "")
 
 
+def _timezone_problem(now=None) -> str:
+    """本地时区必须是 Asia/Shanghai（+08:00），否则返回问题描述。
+
+    为什么值得当成依赖故障：镜像里的 `/etc/localtime` 是 UTC，只有 compose 的
+    `TZ` 环境变量把本地时间拨到 CST。一旦有人用 `docker run` 起、或新加的服务
+    忘了抄 `TZ`，`datetime.now()` 就退回 UTC：任务实例键（`YYYYMMDD`）、「今天」、
+    盘前/盘后时间窗全部整体偏移 8 小时，而且**没有任何报错** —— 通常第二天才发现
+    「昨天那个任务没跑」。
+    """
+    now = now or datetime.now()
+    off = now.utcoffset()
+    if off is None:
+        return "本地时间是 naive datetime（没有时区信息），任务键与日期会漂移"
+    if off != timedelta(hours=8):
+        minutes = int(off.total_seconds() // 60)
+        return (f"本地时区偏移 {minutes:+d} 分钟，应为 +480（Asia/Shanghai）；"
+                "容器缺 TZ 时会退回镜像里的 UTC，任务键与时间窗会整体偏移")
+    return ""
+
+
 def check_environment():
     """运行环境与目标守卫（规格书 §8.2）。
 
     生产环境误连测试实例、或测试环境连到真实库 → 必须失败。
     这是「系统照常运行但数据全写错地方」这类事故的唯一防线。
+    另外把「本地时区不是 +08:00」也判为失败：那等于所有日期键都错位，
+    但表面上一切正常。
     """
     try:
         from backend import environment
-        return environment.environment_ok()
+        ok, detail = environment.environment_ok()
     except Exception as e:
         return False, _scrub(f"环境检查失败: {type(e).__name__}: {e}")
+    tz = _timezone_problem()
+    if tz:
+        return False, _scrub(f"{detail}；{tz}")
+    return ok, detail
 
 
 def check_target_consistency():
