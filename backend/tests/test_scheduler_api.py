@@ -347,6 +347,31 @@ class MetricsEndpointTest(_ApiTestCase):
             self.assertNotIn(bad, body)
 
 
+class OpenApiSchemaTest(_ApiTestCase):
+    """`/openapi.json` 必须能生成。
+
+    事故背景（2026-10-21 生产）：`enable_job`/`disable_job` 的 body 注解写成
+    `Optional["ToggleRequest"]`，而类定义在路由之后 —— FastAPI 装饰时解析不到，
+    整个 schema 生成抛 PydanticUserError，`/openapi.json` 直接 500。
+    文档、客户端生成、以及任何按 schema 校验的调用方全部失效。
+    """
+
+    def test_openapi_builds(self):
+        r = self.client.get("/openapi.json")
+        self.assertEqual(r.status_code, 200, r.text[:200])
+
+    def test_openapi_has_scheduler_paths(self):
+        spec = self.client.get("/openapi.json").json()
+        self.assertIn("/api/scheduler/jobs", spec["paths"])
+        self.assertIn("/api/scheduler/jobs/{job_id}/enable", spec["paths"])
+
+    def test_toggle_body_schema_is_resolved(self):
+        spec = self.client.get("/openapi.json").json()
+        op = spec["paths"]["/api/scheduler/jobs/{job_id}/enable"]["post"]
+        body = json.dumps(op)
+        self.assertNotIn("ForwardRef", body)
+
+
 class RunSummaryVisibilityTest(_ApiTestCase):
     """列表接口不能把「缺了哪一环」丢掉。
 

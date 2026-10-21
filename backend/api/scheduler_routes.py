@@ -397,6 +397,10 @@ class RunRequest(BaseModel):
     reason: Optional[str] = None         # 审计用短理由（§7.5）
 
 
+class ToggleRequest(BaseModel):
+    reason: Optional[str] = None         # 审计用短理由（§7.5）
+
+
 @router.post("/jobs/{job_id}/run")
 def trigger_job(job_id: str, body: RunRequest, request: Request):
     """手动触发任务（仅白名单任务，默认 dry_run）。
@@ -470,10 +474,6 @@ def disable_job(job_id: str, request: Request,
     _ensure_registry()
     decision = _require_admin(request, job_id=job_id, action="disable")
     return _set_enabled(job_id, False, decision, body)
-
-
-class ToggleRequest(BaseModel):
-    reason: Optional[str] = None         # 审计用短理由（§7.5）
 
 
 def _set_enabled(job_id: str, enabled: bool,

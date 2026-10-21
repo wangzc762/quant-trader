@@ -1,0 +1,9 @@
+fix: /openapi.json 500 —— ToggleRequest 前向引用未解析
+
+生产实测：GET /openapi.json 返回 500，容器内复现为
+PydanticUserError: ToggleRequest is not fully defined。
+原因是 enable/disable 两条路由的 body 注解写成 Optional[ToggleRequest]，
+而类定义在路由之后，FastAPI 装饰时就解析不到。
+
+把类移到 RunRequest 旁边（所有用到它的路由之前），并补三条回归：
+schema 能生成、调度路径在 schema 里、body 里不再出现 ForwardRef。
