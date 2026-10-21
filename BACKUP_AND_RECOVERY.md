@@ -325,8 +325,17 @@ sudo bash scripts/ssh_harden.sh
    （`ListenStream=` 清空后只留 `0.0.0.0:22`）。这台机器是 systemd socket 激活，
    光改 `sshd_config` 的 `AddressFamily` 不生效，必须改 socket。脚本会自检监听地址，
    不符合预期就自动回滚 drop-in，避免把自己关在门外。
-3. **封禁自测**：起一个一次性 `alpine` 容器，用 `sshpass` 连续发 6 次错密码，
-   期望 `fail2ban-client status sshd` 里出现被封的 IP，然后立刻解封。
+3. **封禁自测**：给 `lo` 临时挂一个测试来源 IP（默认 `10.199.199.1`，不在 `ignoreip`
+   里），用 `sshpass` 对 `wzc@127.0.0.1` 连发 6 次错密码，期望
+   `fail2ban-client status sshd` 里**新增**这个 IP 的封禁，然后立刻解封并删掉临时地址。
+
+   > 这一步有两次翻车记录，原因都写进脚本注释了：
+   > ① 第一版拿「名单里的第一个 IP」当结果——那其实早就在封禁名单里，于是显示成
+   > 「自测 OK」，还顺手把真正的攻击者 `62.60.130.193` 解封了。所以必须比较
+   > **测试前后**的名单差异，只解封新增项。
+   > ② 第二版改用 `docker run alpine` 造失败登录，但本机 docker 拉不到镜像
+   > （镜像站 DNS 解析失败），自测被静默跳过，又因为 ① 显示成 OK。
+   > 现在不依赖 docker，也不依赖外网。
 
 验证：
 

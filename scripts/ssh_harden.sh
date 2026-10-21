@@ -70,22 +70,65 @@ else
   log "  回滚后监听：$(listeners)"
 fi
 
-log "=== 3/3 封禁自测：一次性容器发 6 次错密码 ==="
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  docker run --rm alpine:3.20 sh -c "apk add --no-cache openssh-client sshpass >/dev/null 2>&1; for i in 1 2 3 4 5 6; do sshpass -p \"wrong\$i\" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=3 root@${HOST_IP} true >/dev/null 2>&1; done; echo tried" >/dev/null 2>&1
+log "=== 3/3 封禁自测：从一个临时测试来源发 6 次错密码 ==="
+# 两个坑（2026-10-21 都真的踩到了）：
+#  1) 拿「名单里的第一个 IP」当结果，会把早已存在的封禁误判成自测成功，
+#     还会顺手解封真正的攻击者 → 必须比较测试前后的名单差异，只解封新增的。
+#  2) 用 `docker run alpine` 造失败登录：本机 docker 拉不到镜像（镜像站 DNS 不通），
+#     自测被静默跳过，又因为 (1) 显示成 OK。改成不依赖镜像：
+#     给 lo 临时挂一个测试来源 IP，用 sshpass 连本机发 6 次错密码，测完删掉。
+KNOWN_ATTACKERS=${KNOWN_ATTACKERS:-"62.60.130.193 201.79.24.32"}
+TEST_SRC=${TEST_SRC:-10.199.199.1}
+TEST_USER=${TEST_USER:-wzc}
+banned_ips() {
+  fail2ban-client status sshd 2>/dev/null \
+    | sed -n 's/.*Banned IP list:[[:space:]]*//p' \
+    | tr ' ' '\n' | sed '/^$/d' | sort -u
+}
+cleanup_test_src() {
+  fail2ban-client set sshd unbanip "$TEST_SRC" >/dev/null 2>&1 || true
+  ip addr del "$TEST_SRC/32" dev lo >/dev/null 2>&1 || true
+}
+trap cleanup_test_src EXIT
+
+BEFORE="$(banned_ips)"
+log "  自测前封禁：${BEFORE:-<无>}"
+
+command -v sshpass >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y sshpass >/dev/null 2>&1 || true
+if command -v sshpass >/dev/null 2>&1; then
+  ip -o addr show dev lo 2>/dev/null | grep -qw "$TEST_SRC" || ip addr add "$TEST_SRC/32" dev lo
+  log "  测试来源：$TEST_SRC → 127.0.0.1（用户 $TEST_USER，6 次错密码）"
+  for i in 1 2 3 4 5 6; do
+    sshpass -p "wrong$i" ssh -b "$TEST_SRC" \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+      -o NumberOfPasswordPrompts=1 -o ConnectTimeout=3 \
+      "${TEST_USER}@127.0.0.1" true >/dev/null 2>&1
+  done
   sleep 8
-  BANNED="$(fail2ban-client status sshd 2>/dev/null | grep -i 'Banned IP list' || true)"
-  log "  $BANNED"
-  IP="$(echo "$BANNED" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1)"
-  if [[ -n ${IP:-} ]]; then
-    log "  OK：自测来源 ${IP} 已被自动封禁 → 策略生效"
-    fail2ban-client set sshd unbanip "$IP" >/dev/null 2>&1 && log "  已解封自测来源 ${IP}（避免影响容器网络）"
+  AFTER="$(banned_ips)"
+  NEW="$(comm -13 <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") | sed '/^$/d')"
+  log "  自测后封禁：${AFTER:-<无>}"
+  if [[ -n ${NEW:-} ]]; then
+    log "  OK：自测产生的新增封禁 -> $(echo "$NEW" | tr '\n' ' ')"
   else
-    log "  !! 没看到封禁：看 /var/log/fail2ban.log 里 'Found' 与 'Ban' 行"
+    log "  !! 没有产生新的封禁：查 /var/log/fail2ban.log 里的 'Found' 与 'Ban' 行"
+    log "     （也可手动复核：journalctl -u ssh --since '2 min ago' | grep -i 'failed password'）"
   fi
 else
-  log "  !! docker 不可用，跳过自测"
+  log "  !! sshpass 装不上，跳过自测（前两步不受影响）"
 fi
+
+# 自测可能误伤既有封禁，这里把已知攻击者补回去（不存在才补，避免刷日志）
+for ip in $KNOWN_ATTACKERS; do
+  if fail2ban-client status sshd 2>/dev/null | grep -q "$ip"; then
+    log "  已知攻击者 $ip 仍在封禁中"
+  else
+    fail2ban-client set sshd banip "$ip" >/dev/null 2>&1 \
+      && log "  已补封已知攻击者 $ip" \
+      || log "  !! 补封 $ip 失败"
+  fi
+done
 
 log "=== 汇总 ==="
 log "  sshd 监听：$(listeners)"
