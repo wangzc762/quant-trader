@@ -491,6 +491,18 @@ async def get_screening_history(mode: Optional[str] = None, limit: int = 50):
     return _get_history(mode, limit)
 
 
+@router.get("/screening/valuation-dist")
+async def screening_valuation_dist():
+    """候选池的 PE/PB 分布。定估值阈值之前先看这个，别拍脑袋设。
+
+    必须声明在 `/screening/{screening_id}` **之前**：FastAPI 按声明顺序匹配，
+    否则 "valuation-dist" 会被当成 screening_id 去查 ObjectId，接口永远 404
+    （2026-10-21 日志里那条 `'valuation-dist' is not a valid ObjectId` 就是它）。
+    """
+    from backend.engine.screener import valuation_distribution
+    return valuation_distribution()
+
+
 @router.get("/screening/{screening_id}")
 async def get_screening_detail(screening_id: str):
     """按 ID 查询某一次选股的完整结果。"""
@@ -1525,13 +1537,6 @@ async def metrics_chip_ic(forward_days: int = 20, step: int = 1):
     预测力，再往投票里塞未经验证的因子只会继续稀释信号。"""
     from backend.engine.chip_ic import compute
     return compute(forward_days=forward_days, step=step)
-
-
-@router.get("/screening/valuation-dist")
-async def screening_valuation_dist():
-    """候选池的 PE/PB 分布。定估值阈值之前先看这个，别拍脑袋设。"""
-    from backend.engine.screener import valuation_distribution
-    return valuation_distribution()
 
 
 @router.get("/tradability/{code}")
