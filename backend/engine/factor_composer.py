@@ -33,7 +33,20 @@ FACTOR_CATALOG = [
      "description": "高低价回归斜率标准分择时"},
     {"name": "主力资金流",     "key": "fund_flow", "default_weight": 1.0,
      "description": "东财主力净流入净占比（约120交易日内有效，更早回测中性）"},
+    {"name": "ETF份额变化",   "key": "etf_share", "default_weight": 1.0,
+     "description": "近 20 个交易日份额变化率（申赎口径的真实资金流向，仅 ETF 参与）"},
+    {"name": "筹码分布",      "key": "chip",      "default_weight": 1.0,
+     "description": "获利盘/价格位置/溢价/集中度，月检 RankIC 达标才参与投票（否则沉默）"},
 ]
+
+
+def builtin_weights() -> dict[str, float]:
+    """内置权重（唯一来源：上面的目录）。
+
+    `qbot_strategies._combine_votes` 以前自己抄了一份 8 项的表；因子目录加了
+    ETF 份额与筹码之后，抄来的那份不会跟着变，两边就会悄悄分叉。
+    """
+    return {f["name"]: float(f.get("default_weight") or 1.0) for f in FACTOR_CATALOG}
 
 
 def compose_score(signals: list[dict], weights: dict[str, float]) -> float:

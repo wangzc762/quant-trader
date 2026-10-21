@@ -572,16 +572,13 @@ def _combine_votes(signals: list[dict]) -> float:
         return 0.5
     total_weight = 0
     weighted = 0
-    weights = {
-        "布林线均值回归": 1.1,
-        "均线/EMA": 1.0,
-        "KDJ+MACD": 1.1,
-        "RSI/StochRSI": 1.0,
-        "ARBR情绪": 0.8,
-        "Aroon趋势": 0.9,
-        "RSRS择时": 1.0,
-        "主力资金流": 1.0,
-    }
+    # 内置权重统一从因子目录取（单一来源）。这里以前抄了一份 8 项的表，
+    # 目录后来增补了 ETF 份额与筹码，抄来的那份就悄悄落后了。
+    try:
+        from backend.engine.factor_composer import builtin_weights
+        weights = builtin_weights()
+    except Exception:                      # 目录不可用时退回等权
+        weights = {}
     for s in signals:
         w = weights.get(s["name"], 1.0)
         total_weight += w
