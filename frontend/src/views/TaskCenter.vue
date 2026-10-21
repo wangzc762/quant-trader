@@ -352,13 +352,27 @@ function jobName (id) {
 }
 
 function detailStages (r) {
-  const stages = r.summary?.stages || details.value[r.run_id]?.summary?.stages || {}
-  return Object.entries(stages).map(([name, info]) => ({
+  const summary = details.value[r.run_id]?.summary || r.summary || {}
+  const stages = summary.stages || {}
+  const list = Object.entries(stages).map(([name, info]) => ({
     name, status: info?.status, error: info?.error,
   }))
+  if (list.length) return list
+  // daily_report 这类任务没有 stages，只有「每个子任务的结果」——
+  // 展开时同样要能看出是哪一个环节出问题。
+  const jobs = summary.jobs
+  if (jobs && typeof jobs === 'object') {
+    return Object.entries(jobs).map(([name, info]) => ({
+      name,
+      status: typeof info === 'string' ? info : info?.status,
+      error: typeof info === 'object' ? info?.detail || info?.error : undefined,
+    }))
+  }
+  return []
 }
 
 function stageSummary (r) {
+  if (r.summary?.brief) return r.summary.brief
   const stages = r.summary?.stages
   if (!stages) return '—'
   const list = Object.values(stages)

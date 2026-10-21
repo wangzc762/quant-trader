@@ -243,6 +243,44 @@ def _next_run_map() -> dict:
         return {}
 
 
+def _summary_brief(summary: dict) -> str:
+    """把不同任务的 summary 压成一句话，供任务中心列表展示。
+
+    列表过去只保留 `{"stages": ...}`，而 `daily_report` 的 summary 结构里
+    根本没有 stages（它是 jobs/missing/failed/due_stages），于是任务中心
+    永远显示「—」——「今天缺了哪一环」这条最该看见的信息被接口丢掉了。
+    """
+    if not isinstance(summary, dict):
+        return ""
+    stages = summary.get("stages")
+    if isinstance(stages, dict) and stages:
+        bad = [
+            name for name, info in stages.items()
+            if isinstance(info, dict) and info.get("status") == "failed"
+        ]
+        if bad:
+            return f"{len(stages)} 个阶段，失败：{'、'.join(bad[:3])}"
+        return f"{len(stages)} 个阶段全部完成"
+    if "missing" in summary or "failed" in summary or "jobs" in summary:
+        parts = []
+        jobs = summary.get("jobs")
+        if isinstance(jobs, dict) and jobs:
+            parts.append(f"{len(jobs)} 个任务")
+        failed = summary.get("failed") or []
+        missing = summary.get("missing") or []
+        due = summary.get("due_stages") or []
+        if failed:
+            parts.append(f"失败 {len(failed)} 项：{'、'.join(map(str, failed[:3]))}")
+        elif missing:
+            parts.append(f"缺 {len(missing)} 项：{'、'.join(map(str, missing[:3]))}")
+        elif due:
+            parts.append("应跑的都已跑完")
+        else:
+            parts.append("无需运行的阶段")
+        return "，".join(parts)
+    return ""
+
+
 def _run_brief(run: Optional[dict]) -> Optional[dict]:
     if not run:
         return None
@@ -314,7 +352,15 @@ def _run_view(run: dict, include_summary: bool) -> dict:
         view["summary"] = run.get("summary")
     else:
         summary = run.get("summary") or {}
-        view["summary"] = {"stages": summary.get("stages")} if summary else None
+        if not summary:
+            view["summary"] = None
+        else:
+            # 列表只给「阶段 + 一句话」：整包嵌套 detail（新闻来源明细、
+            # 各类指标计数）在 30 条列表里太重，但不能因为没 stages 就抹成空。
+            view["summary"] = {
+                "stages": summary.get("stages"),
+                "brief": _summary_brief(summary),
+            }
     return view
 
 

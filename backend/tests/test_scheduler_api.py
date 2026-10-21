@@ -347,5 +347,63 @@ class MetricsEndpointTest(_ApiTestCase):
             self.assertNotIn(bad, body)
 
 
+class RunSummaryVisibilityTest(_ApiTestCase):
+    """列表接口不能把「缺了哪一环」丢掉。
+
+    事故背景：`daily_report` 的 summary 是 jobs/missing/failed，没有 stages；
+    旧实现只保留 `{"stages": null}`，任务中心那一列永远显示「—」，于是连续
+    几个月的周末 partial 没人看出来。
+    """
+
+    def _insert(self, job_id, summary, status="succeeded"):
+        rid = self.st.start_run(job_id, f"occ-{job_id}", "system")
+        self.st.finish_run(rid, status, summary=summary)
+        return rid
+
+    def test_daily_report_brief_shows_missing(self):
+        from backend.api.scheduler_routes import _summary_brief
+        brief = _summary_brief({
+            "date": "2026-10-17", "jobs": {"a": "succeeded", "b": "succeeded"},
+            "missing": ["pre_market_sim", "signal_review"], "failed": [],
+            "due_stages": ["pre_market_sim"],
+        })
+        self.assertIn("2 个任务", brief)
+        self.assertIn("缺 2 项", brief)
+        self.assertIn("pre_market_sim", brief)
+
+    def test_daily_report_brief_shows_failed(self):
+        from backend.api.scheduler_routes import _summary_brief
+        brief = _summary_brief({
+            "jobs": {"a": "failed"}, "failed": ["pre_market_sim"], "missing": [],
+        })
+        self.assertIn("失败 1 项", brief)
+        self.assertIn("pre_market_sim", brief)
+
+    def test_stage_brief_still_works(self):
+        from backend.api.scheduler_routes import _summary_brief
+        brief = _summary_brief({"stages": {
+            "a": {"status": "failed"}, "b": {"status": "succeeded"}}})
+        self.assertIn("2 个阶段", brief)
+        self.assertIn("a", brief)
+
+    def test_list_keeps_brief_for_daily_report(self):
+        self._insert("daily_report", {
+            "date": "2026-10-17", "jobs": {"x": "succeeded"},
+            "missing": ["pre_market_sim"], "failed": [],
+        }, status="partial")
+        r = self.client.get("/api/scheduler/runs", params={"job_id": "daily_report"})
+        self.assertEqual(r.status_code, 200)
+        run = r.json()["runs"][0]
+        self.assertIsNone(run["summary"]["stages"])
+        self.assertIn("缺 1 项", run["summary"]["brief"])
+
+    def test_list_does_not_dump_nested_detail(self):
+        self._insert("post_market_data", {"stages": {"news": {
+            "status": "succeeded", "detail": {"sources": {"x": "y" * 500}}}}})
+        run = self.client.get("/api/scheduler/runs",
+                              params={"job_id": "post_market_data"}).json()["runs"][0]
+        self.assertNotIn("sources", json.dumps(run["summary"]))
+
+
 if __name__ == "__main__":
     unittest.main()
