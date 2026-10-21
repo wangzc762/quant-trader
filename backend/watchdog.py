@@ -38,11 +38,13 @@ SHANGHAI = timezone(timedelta(hours=8))
 PRE_MARKET_DEADLINE = (9, 45)      # 这个点之后还没有盘前实盘运行就算异常
 INTRADAY_STALE_MIN = 30            # 盘中同步超过这么久没成功就算停摆
 INTRADAY_WINDOWS = ((9, 35, 11, 35), (13, 5, 15, 5))   # 上午/下午两个时段
+POST_MARKET_DEADLINE = (16, 30)    # 这个点之后还没有盘后数据任务就算异常
 
 KEY_HEALTH = "watchdog:health_degraded"
 KEY_PRE_MISSING = "watchdog:pre_market_missing"
 KEY_PRE_FAILED = "watchdog:pre_market_failed"
 KEY_INTRADAY = "watchdog:intraday_stale"
+KEY_POST_MARKET = "watchdog:post_market_missing"
 
 _LAST_CHECK = "data/watchdog_last_check.json"
 
@@ -101,6 +103,8 @@ def take_snapshot(now: datetime | None = None, store=None) -> dict:
         "health_detail": "",
         "pre_market": None,
         "intraday": None,
+        "post_market": None,
+        "post_due": (now.hour, now.minute) >= POST_MARKET_DEADLINE,
     }
     try:
         from backend import health
@@ -144,6 +148,19 @@ def take_snapshot(now: datetime | None = None, store=None) -> dict:
         }
     except Exception as e:
         snap["intraday"] = {"error": str(e)[:120]}
+
+    try:
+        runs = _runs_today(store, "post_market_data", today)
+        if runs:
+            latest = runs[0]
+            snap["post_market"] = {
+                "status": latest.get("status"),
+                "started_at": latest.get("started_at"),
+            }
+        else:
+            snap["post_market"] = {"status": None, "started_at": None}
+    except Exception as e:
+        snap["post_market"] = {"error": str(e)[:120]}
     return snap
 
 
@@ -229,6 +246,41 @@ def evaluate(snap: dict) -> list[dict]:
                            f"（阈值 {INTRADAY_STALE_MIN} 分钟）。"),
                 "context": {"at": at, "age_minutes": age},
             })
+
+    # 盘后链路：15:05 收盘价 → 15:15 结算 → 15:25 数据/新闻/指标/筹码。
+    # 进程内规则 `post_market:incomplete:*` 只在 17:30 之后才判，而且调度器自己
+    # 挂了就没人判 —— 宿主 cron 必须覆盖到这个时段（`*/20 8-17`）。
+    post = snap.get("post_market") or {}
+    if snap.get("post_due"):
+        if post.get("error"):
+            out.append({
+                "key": KEY_POST_MARKET,
+                "severity": "warning",
+                "title": "看门狗：盘后数据任务状态查不到",
+                "detail": f"读取运行台账失败：{post['error']}",
+                "context": {"at": at},
+            })
+        elif post.get("status") is None:
+            out.append({
+                "key": KEY_POST_MARKET,
+                "severity": "critical",
+                "title": "看门狗：今天没有盘后数据任务",
+                "detail": (f"交易日 {snap.get('trade_date')} 已过 "
+                           f"{POST_MARKET_DEADLINE[0]:02d}:{POST_MARKET_DEADLINE[1]:02d}，"
+                           "台账里没有 post_market_data 的运行记录。"
+                           "收盘价同步/结算/新闻/指标/筹码这一天都没写进库，"
+                           "第二天的选股与因子会建立在旧数据上。"),
+                "context": {"at": at},
+            })
+        elif post.get("status") == "failed":
+            out.append({
+                "key": KEY_POST_MARKET,
+                "severity": "warning",
+                "title": "看门狗：盘后数据任务失败",
+                "detail": (f"post_market_data 今天的状态是 failed"
+                           f"（开始于 {post.get('started_at')}），详情见任务中心。"),
+                "context": {"at": at, "started_at": post.get("started_at")},
+            })
     return out
 
 
@@ -242,6 +294,8 @@ def evaluated_keys(snap: dict) -> set[str]:
     keys = {KEY_HEALTH}
     if snap.get("trading_day"):
         keys |= {KEY_PRE_MISSING, KEY_PRE_FAILED, KEY_INTRADAY}
+        if snap.get("post_due"):
+            keys.add(KEY_POST_MARKET)
     return keys
 
 

@@ -162,7 +162,8 @@ docker start quant-backend quant-scheduler
 0 4 1 * * cd /home/wzc/code/quant-trader && bash scripts/restore_drill.sh >> data/backups/restore_drill.log 2>&1
 
 # 每 20 分钟看一次「该发生的事有没有真的发生」
-*/20 8-16 * * 1-5 cd /home/wzc/code/quant-trader && bash scripts/watchdog.sh
+# 时段到 17 点是刻意的：盘后链路（15:05/15:15/15:25）要在 16:30 之后才判得了
+*/20 8-17 * * 1-5 cd /home/wzc/code/quant-trader && bash scripts/watchdog.sh
 ```
 
 安装：`crontab -e` 粘贴上面三行（已安装的话 `crontab -l` 能看到）。
@@ -182,19 +183,25 @@ docker start quant-backend quant-scheduler
 它得先活着。
 
 所以有一个容器外的看门狗（`backend/watchdog.py` + `scripts/watchdog.sh`），
-由宿主 cron 每 20 分钟调一次。它只看三件事：
+由宿主 cron 每 20 分钟调一次。它看四件事：
 
 | 判据 | 什么时候算异常 |
 |---|---|
 | 依赖 | `health.check_all()` 不是 `ok` |
 | 盘前 | 交易日 09:45 之后，`pre_market_real` 今天没有运行记录，或状态是 `failed` |
 | 盘中 | 盘中时段（09:35–11:35 / 13:05–15:05）最近一次成功的 `intraday_sync_*` 超过 30 分钟 |
+| 盘后 | 交易日 16:30 之后，`post_market_data` 今天没有运行记录（critical），或状态是 `failed` |
 
-非交易日不判盘前/盘中，**也不解析**它们的告警（说不清的时段不动状态，
+盘后这条为什么必须由外部进程判：进程内规则 `post_market:incomplete:*` 要到
+17:30 才判，而「调度器自己死了」正是它判不了的情形。cron 的时段因此写到 17 点
+（17:40 还会跑一次），覆盖盘后链路可能出问题的整段时间。
+
+非交易日不判盘前/盘中/盘后，**也不解析**它们的告警（说不清的时段不动状态，
 否则周五的失败会被周六一条假的「已恢复」盖掉）。
 
 告警 key：`watchdog:health_degraded`、`watchdog:pre_market_missing`、
-`watchdog:pre_market_failed`、`watchdog:intraday_stale`。
+`watchdog:pre_market_failed`、`watchdog:intraday_stale`、
+`watchdog:post_market_missing`。
 
 ```bash
 # 现在就跑一次（会真的发告警）

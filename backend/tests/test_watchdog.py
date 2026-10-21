@@ -21,7 +21,8 @@ def _at(text: str) -> datetime:
 
 
 def _snap(at="2026-10-21T10:30:00", trading=True, health="ok",
-          pre=None, intra=None) -> dict:
+          pre=None, intra=None, post=None) -> dict:
+    hm = (int(at[11:13]), int(at[14:16]))
     return {
         "at": at,
         "trade_date": at[:10],
@@ -30,6 +31,8 @@ def _snap(at="2026-10-21T10:30:00", trading=True, health="ok",
         "health_detail": "" if health == "ok" else "失败项：mysql",
         "pre_market": pre if pre is not None else {"status": None, "started_at": None},
         "intraday": intra if intra is not None else {"last_ok_at": None, "age_minutes": None},
+        "post_market": post if post is not None else {"status": None, "started_at": None},
+        "post_due": hm >= wd.POST_MARKET_DEADLINE,
     }
 
 
@@ -218,6 +221,45 @@ class RunCheckTest(unittest.TestCase):
             result = wd.run_check()
         self.assertIn(wd.KEY_PRE_MISSING, result["findings"])
         self.assertEqual(result["emitted"], [])
+
+
+class PostMarketWatchTest(unittest.TestCase):
+    """盘后链路也要被看着。
+
+    进程内规则 `post_market:incomplete:*` 只在 17:30 后才判，调度器自己挂了就
+    没人判 —— 而宿主 cron 原先只覆盖到 16:xx。盘后任务缺失意味着收盘价、结算、
+    新闻、指标、筹码这一天全没入库，第二天的选股建立在旧数据上。
+    """
+
+    def _keys(self, snap):
+        return [f["key"] for f in wd.evaluate(snap)]
+
+    def test_before_deadline_not_judged(self):
+        snap = _snap(at="2026-10-21T15:00:00")
+        self.assertNotIn(wd.KEY_POST_MARKET, self._keys(snap))
+        self.assertNotIn(wd.KEY_POST_MARKET, wd.evaluated_keys(snap))
+
+    def test_missing_after_deadline_is_critical(self):
+        snap = _snap(at="2026-10-21T16:40:00")
+        finding = next(f for f in wd.evaluate(snap) if f["key"] == wd.KEY_POST_MARKET)
+        self.assertEqual(finding["severity"], "critical")
+        self.assertIn("post_market_data", finding["detail"])
+
+    def test_failed_after_deadline_is_warning(self):
+        snap = _snap(at="2026-10-21T16:40:00",
+                     post={"status": "failed", "started_at": "2026-10-21T15:25:00"})
+        finding = next(f for f in wd.evaluate(snap) if f["key"] == wd.KEY_POST_MARKET)
+        self.assertEqual(finding["severity"], "warning")
+
+    def test_succeeded_is_quiet_but_resolvable(self):
+        snap = _snap(at="2026-10-21T16:40:00",
+                     post={"status": "succeeded", "started_at": "2026-10-21T15:25:00"})
+        self.assertNotIn(wd.KEY_POST_MARKET, self._keys(snap))
+        self.assertIn(wd.KEY_POST_MARKET, wd.evaluated_keys(snap))
+
+    def test_non_trading_day_not_judged(self):
+        snap = _snap(at="2026-10-24T16:40:00", trading=False)
+        self.assertNotIn(wd.KEY_POST_MARKET, wd.evaluated_keys(snap))
 
 
 class StatePathTest(unittest.TestCase):
