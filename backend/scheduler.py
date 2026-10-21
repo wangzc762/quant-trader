@@ -134,16 +134,21 @@ def run_pre_market(mode: str = "sim", manual: bool = False, fast: bool = False):
     """盘前主流程入口：全程捕获控制台日志到 MongoDB（日志页展示）。
 
     fast=True → 快速巡检模式：跳过多智能体辩论，单次 LLM 合成技术/新闻信号。
+
+    返回值统一是 dict（早期返回也带 {"skipped": True, "reason": ...}）：
+    调度侧要靠它把「配置关掉了分析」如实记成 skipped，而不是记成一次
+    什么都没做的 succeeded。以前这里返回 None，于是 sim.auto_analyze=false
+    也照样每天跑、每天发邮件，而界面上那个开关其实从来没生效过。
     """
     if not manual and not is_trading_day():
         logger.info("今日非交易日，跳过分析")
-        return
+        return {"skipped": True, "reason": "非交易日"}
     from backend.engine.analysis_logger import start_run, end_run
     run_id = start_run(mode, ("manual_fast" if fast else "manual") if manual else "auto",
                        stage="analysis_fast" if fast else "analysis")
     status = "done"
     try:
-        _run_pre_market_impl(mode, manual, fast)
+        return _run_pre_market_impl(mode, manual, fast)
     except Exception:
         status = "error"
         raise
@@ -223,7 +228,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     if not do_analyze:
         logger.info(f"[{mode}] 未开启自动分析，跳过")
-        return
+        return {"skipped": True,
+                "reason": f"配置未开启自动分析（{mode}.auto_analyze=false）"}
 
     # ── 启动统一任务（选股+分析 合并为一个进度条，避免中间 "已完成" 闪烁）──
     est_total = (1 if do_screen else 0) + len(fixed_stocks)
@@ -231,7 +237,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                   f"[{mode}] 准备分析 {len(fixed_stocks)} 只标的...") is None:
         # P2-1：同模式任务已在运行（手动选股/分析占用中），不覆盖他人进度
         logger.warning(f"[{mode}] 已有同模式任务在运行，本次启动跳过")
-        return
+        return {"skipped": True, "reason": "同模式任务已在运行"}
     logger.info(f"[{mode}] 盘前流程开始：选股={do_screen}，固定={fixed_stocks}")
 
     # ── 选股（作为任务的第一步，不单独 finish）────────────────────
@@ -261,7 +267,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     all_stocks = list(dict.fromkeys(fixed_stocks + screened))
     if not all_stocks:
         finish_task(f"[{mode}] 无可分析标的", task_id=task_id, mode=mode)
-        return
+        return {"skipped": True, "reason": "无可分析标的"}
     update_total((1 if do_screen else 0) + len(all_stocks), mode=mode)
     # 混合模式：持仓只是巡检（走快速分析），候选才是决策（走深度分析）。
     # 每天省 5 只持仓 × 7 次推理模型调用，套餐额度消耗降一大半。
@@ -440,6 +446,9 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     logger.info(f"[{mode}] 盘前分析完成")
     if analysis_errors:
         raise RuntimeError(f"分析不完整：{len(analysis_errors)}/{len(all_stocks)} 只标的失败")
+    return {"skipped": False, "analyzed": len(all_stocks),
+            "failed": len(analysis_errors), "signals": len(collected_signals),
+            "screened": bool(do_screen)}
 
 
 def run_post_market():

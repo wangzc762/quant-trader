@@ -65,6 +65,15 @@ def _stage(stages: dict, name: str, fn, *, critical: bool, dry_run: bool = False
                         "detail": _brief(detail)}
         return False, detail
 
+    # 阶段主动声明「按配置/时段跳过」：既不是成功也不是失败，必须单独记，
+    # 否则「配置关掉了分析」会和「跑完了」在台账里长得一模一样。
+    if isinstance(detail, dict) and detail.get("skipped"):
+        stages[name] = {"status": "skipped", "critical": critical,
+                        "reason": str(detail.get("reason") or "跳过"),
+                        "detail": _brief(detail)}
+        logger.info("[阶段跳过] %s: %s", name, detail.get("reason") or "跳过")
+        return True, detail
+
     stages[name] = {"status": "succeeded", "critical": critical,
                     "detail": _brief(detail)}
     return True, detail
@@ -244,9 +253,19 @@ def _pre_market_common(ctx, mode: str):
             warnings=["交易日历不可信：未运行实盘分析，任何既有建议均不可执行"],
         )
 
-    ok, _ = _stage(stages, "analysis",
-                   lambda: run_pre_market(mode, manual=True, fast=fast),
-                   critical=True)
+    ok, analysis = _stage(stages, "analysis",
+                          lambda: run_pre_market(mode, manual=False, fast=fast),
+                          critical=True)
+
+    # 配置把分析关掉了（sim.auto_analyze=false 之类）：这次调度什么都没做，
+    # 必须整条运行记成 skipped —— 记成 succeeded 等于谎报「今天分析过了」。
+    if isinstance(analysis, dict) and analysis.get("skipped"):
+        reason = str(analysis.get("reason") or "跳过")
+        stages["analysis"]["status"] = "skipped"
+        summary = {"stages": stages, "mode": mode, "reason": reason,
+                   "calendar_trusted": trusted, "execution_allowed": False}
+        return JobResult(status="skipped", summary=summary,
+                         warnings=[f"本次未执行分析：{reason}"], metrics={})
 
     if mode == MODE_REAL:
         # 实盘只分析不成交（§7.3）
