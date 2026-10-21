@@ -8,6 +8,7 @@
 # 用法：
 #   bash scripts/escrow_secrets.sh                     # 交互输入口令
 #   ESCROW_PASSPHRASE='...' bash scripts/escrow_secrets.sh
+#   ESCROW_PASS_FILE=~/.secrets/pw bash scripts/escrow_secrets.sh   # 从文件读（无人值守）
 #   ESCROW_DIR=/mnt/usb/secrets bash scripts/escrow_secrets.sh
 #
 # 口令不会落盘、不会出现在命令行参数里（openssl 走 stdin）。恢复见
@@ -19,8 +20,14 @@ REPO="$(pwd)"
 ENV_FILE="$REPO/.env"
 DEST="${ESCROW_DIR:-/home/wzc/backups/secrets}"
 PASS="${ESCROW_PASSPHRASE:-}"
+PASS_FILE="${ESCROW_PASS_FILE:-}"
 
 [ -f "$ENV_FILE" ] || { echo "找不到 $ENV_FILE" >&2; exit 2; }
+
+if [ -n "$PASS_FILE" ]; then
+  [ -f "$PASS_FILE" ] || { echo "找不到口令文件 $PASS_FILE" >&2; exit 2; }
+  PASS="$(cat "$PASS_FILE")"
+fi
 
 if [ -z "$PASS" ]; then
   read -rsp "口令（不回显，至少 16 位）: " PASS
