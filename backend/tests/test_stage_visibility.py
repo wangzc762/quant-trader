@@ -206,5 +206,116 @@ class ChipVisibilityTest(unittest.TestCase):
         self.assertEqual(out["标的"], 0)
 
 
+class NewsVisibilityTest(unittest.TestCase):
+    """新闻汇集：五个源全军覆没不能记成功。
+
+    以前只打一行 info 并返回 `{"added": 0, "sources": {}}`，台账照记
+    succeeded —— 新闻因子可以这样静默饿死整天。
+    """
+
+    def test_all_sources_empty_reports_failure(self):
+        from backend.engine import news_ingest
+        with mock.patch.object(news_ingest, "_from_akshare", return_value=[]), \
+             mock.patch("backend.engine.news_store.stats", return_value={"total": 1}):
+            out = news_ingest.ingest(force=True)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["added"], 0)
+        self.assertIn("所有新闻源", out["error"])
+
+    def test_some_source_ok_reports_success(self):
+        from backend.engine import news_ingest
+        items = [{"title": "T", "content": "", "time": "", "url": ""}]
+        with mock.patch.object(news_ingest, "_from_akshare",
+                               return_value=[(items, "东财快讯")]), \
+             mock.patch("backend.engine.news_store.save", return_value=1), \
+             mock.patch("backend.engine.news_store.stats", return_value={"total": 1}):
+            out = news_ingest.ingest(force=True)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["added"], 1)
+
+    def test_throttled_call_is_skipped(self):
+        from backend.engine import news_ingest
+        news_ingest._last_run = 0.0
+        with mock.patch.object(news_ingest, "_from_akshare",
+                               return_value=[([{"title": "T"}], "东财快讯")]):
+            news_ingest.ingest(force=True)          # 第一次真正跑
+            second = news_ingest.ingest(force=False)
+        self.assertTrue(second.get("skipped"))
+        self.assertIn("已汇集过", second["reason"])
+
+
+class EtfShareVisibilityTest(unittest.TestCase):
+    """ETF 份额：两个交易所都抛异常时不能只报 0 行。"""
+
+    def test_both_exchanges_fail_reports_error(self):
+        with mock.patch.object(metrics_ingest, "_fetch_sse_scale",
+                               side_effect=RuntimeError("sse 502")), \
+             mock.patch.object(metrics_ingest, "_fetch_szse_scale",
+                               side_effect=RuntimeError("szse timeout")):
+            out = metrics_ingest.ingest_etf_share("2026-10-21")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["取到"], 0)
+        self.assertIn("sse 502", out["error"])
+        self.assertIn("szse timeout", out["error"])
+
+    def test_empty_without_error_is_not_a_failure(self):
+        with mock.patch.object(metrics_ingest, "_fetch_sse_scale", return_value=None), \
+             mock.patch.object(metrics_ingest, "_fetch_szse_scale", return_value=None):
+            out = metrics_ingest.ingest_etf_share("2026-10-21")
+        self.assertNotIn("ok", out)
+        self.assertIn("尚未发布", out["reason"])
+
+    def test_partial_exchange_failure_is_visible(self):
+        import pandas as pd
+        df = pd.DataFrame([{"基金代码": "510050", "基金份额": "1,000",
+                            "统计日期": "2026-10-21"}])
+        with mock.patch.object(metrics_ingest, "_fetch_sse_scale",
+                               side_effect=RuntimeError("sse 502")), \
+             mock.patch.object(metrics_ingest, "_fetch_szse_scale", return_value=df), \
+             mock.patch("backend.engine.metrics_ingest.relevant_codes",
+                        return_value={"510050"}), \
+             mock.patch("backend.engine.metrics_store.save", return_value=1):
+            out = metrics_ingest.ingest_etf_share("2026-10-21")
+        self.assertEqual(out["入库"], 1)
+        self.assertEqual(out["errors"], ["sse: sse 502"])
+
+
+class PortfolioCorrVisibilityTest(unittest.TestCase):
+    """持仓相关性：读持仓/落库失败要说出来，不能静默返回 available=False。"""
+
+    def test_holdings_read_failure_is_reported(self):
+        from backend.engine import portfolio_corr
+        with mock.patch("backend.mysql_db.get_holdings",
+                        side_effect=RuntimeError("mysql down")):
+            out = portfolio_corr.update_real()
+        self.assertFalse(out["ok"])
+        self.assertIn("mysql down", out["error"])
+
+    def test_save_failure_is_reported(self):
+        import pandas as pd
+        from backend.engine import portfolio_corr
+
+        def fake_bars(code):
+            dates = pd.date_range("2026-06-01", periods=40, freq="D")
+            return pd.DataFrame({"date": [d.strftime("%Y-%m-%d") for d in dates],
+                                 "close": [1.0 + i * 0.01 for i in range(40)]})
+
+        with mock.patch("backend.mysql_db.get_holdings",
+                        return_value=[{"stock_code": "510050"}, {"stock_code": "510300"}]), \
+             mock.patch("backend.engine.bar_store.load_bars", side_effect=fake_bars), \
+             mock.patch("backend.db.get_db", side_effect=RuntimeError("mongo down")):
+            out = portfolio_corr.update_real()
+        self.assertTrue(out["available"])
+        self.assertFalse(out["ok"])
+        self.assertIn("mongo down", out["error"])
+
+    def test_too_few_holdings_is_not_a_failure(self):
+        from backend.engine import portfolio_corr
+        with mock.patch("backend.mysql_db.get_holdings", return_value=[]):
+            out = portfolio_corr.update_real()
+        self.assertFalse(out["available"])
+        self.assertNotIn("ok", out)
+
+
 if __name__ == "__main__":
     unittest.main()

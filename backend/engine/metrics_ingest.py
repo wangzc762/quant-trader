@@ -314,12 +314,14 @@ def ingest_etf_share(date: str | None = None) -> dict:
     """
     ds = (date or datetime.now().strftime("%Y-%m-%d")).replace("-", "")
     rows: list[dict] = []
+    errors: list[str] = []
     for fetcher, label in ((_fetch_sse_scale, "sse"),
                            (_fetch_szse_scale, "szse")):
         try:
             df = fetcher(ds) if label == "sse" else fetcher()
         except Exception as e:
-            logger.info("ETF份额 %s 拉取失败: %s", label, str(e)[:80])
+            errors.append(f"{label}: {str(e)[:80]}")
+            logger.warning("ETF份额 %s 拉取失败: %s", label, str(e)[:80])
             continue
         if df is None or df.empty:
             continue
@@ -339,13 +341,24 @@ def ingest_etf_share(date: str | None = None) -> dict:
                 d = raw
             rows.append({"ts_code": code, "trade_date": d, "share": share})
     if not rows:
-        return {"取到": 0, "入库": 0}
+        out = {"取到": 0, "入库": 0}
+        if errors:
+            # 两个交易所都抛异常 → 不是「今天没数据」，是取数坏了。份额因子
+            # 会停在旧值上，必须让台账看见（以前这里只 return 0 行，记成功）。
+            out["ok"] = False
+            out["error"] = ("ETF 份额两个交易所都没取到：" + "；".join(errors))
+        else:
+            out["reason"] = "两个交易所都返回空（可能当日份额尚未发布）"
+        return out
     from backend.engine import metrics_store
     keep = relevant_codes()
     if keep:
         rows = [r for r in rows if r["ts_code"] in keep]
     n = metrics_store.save("etf_share", rows, src="sse_szse")
-    return {"取到": len(rows), "入库": n}
+    out = {"取到": len(rows), "入库": n, "ok": True}
+    if errors:
+        out["errors"] = errors
+    return out
 
 
 def backfill(days: int = 180, kinds: list[str] | None = None,

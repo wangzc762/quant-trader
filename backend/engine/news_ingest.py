@@ -78,8 +78,12 @@ def ingest(force: bool = False) -> dict:
         detail[label] = {"取到": len(items), "新增": n}
 
     if not detail:
-        logger.info("新闻汇集：所有源都没拿到数据")
-    else:
-        logger.info("新闻汇集：新增 %d 条（%s）", added,
-                    "、".join(f"{k} {v['新增']}/{v['取到']}" for k, v in detail.items()))
-    return {"added": added, "sources": detail, **news_store.stats()}
+        # 五个源全都空手而归 ≠ 「今天没有新闻」。以前这里只打一行 info，
+        # 台账照样记 succeeded —— 新闻因子可以这样静默饿死一整天。
+        logger.warning("新闻汇集：所有源都没拿到数据")
+        return {"ok": False, "added": 0, "sources": detail,
+                "error": "所有新闻源都没拿到数据（网络失败或接口变更），新闻因子本日没有新料",
+                **news_store.stats()}
+    logger.info("新闻汇集：新增 %d 条（%s）", added,
+                "、".join(f"{k} {v['新增']}/{v['取到']}" for k, v in detail.items()))
+    return {"ok": True, "added": added, "sources": detail, **news_store.stats()}
