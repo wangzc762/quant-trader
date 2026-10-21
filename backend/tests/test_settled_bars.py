@@ -65,11 +65,37 @@ class UnsettledLatestTest(unittest.TestCase):
             self.assertFalse(bar_store._unsettled_latest("600519"))
 
 
+class UnsettledTodayTest(unittest.TestCase):
+    def _call(self, docs):
+        coll = mock.MagicMock()
+        coll.find.return_value = docs
+        with mock.patch.object(bar_store, "_coll", return_value=coll):
+            return bar_store._unsettled_today(datetime(2026, 10, 21, 15, 30))
+
+    def test_collects_partial_and_intraday_written(self):
+        out = self._call([
+            {"code": "600519", "updated_at": "2026-10-21 13:19:40"},
+            {"code": "000858", "updated_at": "2026-10-21 15:25:00"},
+            {"code": "510300", "partial": True, "updated_at": "2026-10-21 15:25:00"},
+        ])
+        self.assertEqual(out, {"600519", "510300"})
+
+    def test_store_unavailable_returns_empty(self):
+        with mock.patch.object(bar_store, "_coll", return_value=None):
+            self.assertEqual(bar_store._unsettled_today(), set())
+
+
 class WarmupRepairTest(unittest.TestCase):
     def test_warmup_refreshes_unsettled_latest(self):
         src = inspect.getsource(bar_store.warmup)
         # 跟踪标的与候选两条路径都必须看「写的时候是不是盘中」
         self.assertEqual(src.count("_unsettled_latest"), 2)
+
+    def test_warmup_prioritises_unsettled_codes(self):
+        # max_refresh 是硬上限：未定稿的必须排前面，否则会被截掉
+        src = inspect.getsource(bar_store.warmup)
+        self.assertIn("_unsettled_today", src)
+        self.assertIn("others.sort", src)
 
     def test_save_bars_marks_partial(self):
         src = inspect.getsource(bar_store.save_bars)

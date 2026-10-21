@@ -156,6 +156,26 @@ def coverage(code: str) -> tuple[str | None, str | None, int]:
         return None, None, 0
 
 
+def _unsettled_today(now: datetime | None = None) -> set[str]:
+    """今天已落库、但还没定稿的代码集合（一次查询，供预热排优先级）。"""
+    c = _coll()
+    if c is None:
+        return set()
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    try:
+        docs = list(c.find({"date": today},
+                           {"code": 1, "partial": 1, "updated_at": 1}))
+    except Exception:
+        return set()
+    out = set()
+    for d in docs:
+        at = str(d.get("updated_at") or "")
+        if d.get("partial") is True or (at and at[11:] < CLOSE_TIME):
+            out.add(d.get("code"))
+    return out
+
+
 def _unsettled_latest(code: str) -> bool:
     """库里最新那根是不是「盘中写的、还没定稿」的 K 线。
 
@@ -597,7 +617,12 @@ def warmup(years: int = 3, refresh_stored: bool = True,
         c = _coll()
         try:
             others = [x for x in (c.distinct("code") if c is not None else [])
-                      if x not in targets][:max_refresh]
+                      if x not in targets]
+            # 未定稿的排前面：max_refresh 是硬上限，库里 300+ 只候选时
+            # 排在后面的会被截掉。盘中写坏的那几根是最该优先重抓的。
+            hot = _unsettled_today()
+            others.sort(key=lambda x: (0 if x in hot else 1, x))
+            others = others[:max_refresh]
         except Exception:
             others = []
         for code in others:
