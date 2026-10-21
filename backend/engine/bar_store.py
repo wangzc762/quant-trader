@@ -83,11 +83,23 @@ def load_bars(code: str, start: str | None = None, end: str | None = None):
     return df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
 
 
+def _is_partial_bar(date_str: str, now: datetime | None = None) -> bool:
+    """这根 K 线是不是「当天盘中」写的（收盘前写的一律不算定稿）。"""
+    now = now or datetime.now()
+    return str(date_str)[:10] == now.strftime("%Y-%m-%d") and \
+        now.strftime("%H:%M:%S") < CLOSE_TIME
+
+
 def save_bars(code: str, df, src: str = "em") -> int:
     """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。
 
     src 记录数据来源（em=东财 / bs=BaoStock）。两家的前复权基准不一样，
     混在一条序列里会留下价格接缝，所以必须存下来以便区分。
+
+    同时标记 `partial`：当天收盘前写的这根，成交额只是「到那一刻为止」的
+    累计（实测 000858 的 07-30 那根写于 13:30，成交额比全天少 24%）。
+    盘前选股会用上一交易日的已定稿成交额兜底，靠的就是能分辨哪根未定稿；
+    收盘后 `warmup` 会把带 `partial` 的那根重抓一遍覆盖掉。
     """
     if df is None or len(df) == 0 or "date" not in df.columns:
         return 0
@@ -95,14 +107,16 @@ def save_bars(code: str, df, src: str = "em") -> int:
     if c is None:
         return 0
     symbol = _norm(code)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_dt = datetime.now()
+    now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     from pymongo import UpdateOne
     ops = []
     for _, r in df.iterrows():
         d = str(r.get("date"))[:10]
         if not d:
             continue
-        doc = {"code": symbol, "date": d, "src": src, "updated_at": now}
+        doc = {"code": symbol, "date": d, "src": src, "updated_at": now,
+               "partial": _is_partial_bar(d, now_dt)}
         ok = True
         for col in _COLS[1:]:
             v = r.get(col)
@@ -140,6 +154,33 @@ def coverage(code: str) -> tuple[str | None, str | None, int]:
         return first, last, n
     except Exception:
         return None, None, 0
+
+
+def _unsettled_latest(code: str) -> bool:
+    """库里最新那根是不是「盘中写的、还没定稿」的 K 线。
+
+    为什么不能只看 `is_fresh(last)`：选股在盘中也会读 K 线（qbot 因子会顺手
+    把候选落库），那根是 13:19 的价格与累计成交额。`is_fresh` 只看日期，
+    于是「今天已有那根」= 新鲜，收盘后的预热跳过它，盘中值就被当成定稿值
+    永久留在库里（回测、IC、信号复盘全都会读到）。
+
+    判据两条：新写入的带 `partial` 标记；历史存量没有这个字段，就退回
+    「写入时间早于当日收盘」—— 与 `settled_amount` 保持同一口径。
+    """
+    c = _coll()
+    if c is None:
+        return False
+    try:
+        doc = c.find_one({"code": _norm(code)}, sort=[("date", -1)])
+    except Exception:
+        return False
+    if not doc:
+        return False
+    if doc.get("partial") is True:
+        return True
+    at = str(doc.get("updated_at") or "")
+    d = str(doc.get("date") or "")
+    return bool(at[:10] == d and at[11:] < CLOSE_TIME)
 
 
 # 数据源分两档。序列必须单一来源（各家复权基准不同，混写会留价格接缝），
@@ -526,7 +567,8 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     for code, itype in targets.items():
         try:
             first, last, _ = coverage(code)
-            if first and last and first <= start and is_fresh(last):
+            if first and last and first <= start and is_fresh(last) \
+                    and not _unsettled_latest(code):
                 done += 1                       # 已经够全够新，不用动
                 continue
             _fetch_daily_bars_extended(code, start, end, itype or guess_type(code))
@@ -560,7 +602,8 @@ def warmup(years: int = 3, refresh_stored: bool = True,
             others = []
         for code in others:
             _, last, _ = coverage(code)
-            if is_fresh(last):
+            # 日期够新还不够：盘中写的那根成交额是累计值，收盘后必须重抓覆盖
+            if is_fresh(last) and not _unsettled_latest(code):
                 continue
             try:
                 _fetch_daily_bars(code, guess_type(code))
