@@ -360,6 +360,25 @@ class ProductionRuntimeHygieneTest(unittest.TestCase):
         # CODE_VERSION 必须是构建参数（写进 /app/CODE_VERSION），不能在运行时随便覆盖
         self.assertIn("QT_CODE_VERSION", text)
 
+    def test_every_app_service_declares_shanghai_timezone(self):
+        """镜像里 `/etc/localtime` 是 UTC，全靠 compose 的 `TZ` 把本地时间拨到 CST。
+
+        少一个服务，它的 `datetime.now()` 就是 UTC：任务实例键、日期、盘前/盘后
+        时间窗整体偏 8 小时，而且不报错。这里用 yaml 解析（而不是数 `TZ:` 出现
+        次数），新增服务时漏配才会真的失败。
+        """
+        try:
+            import yaml
+        except ImportError:                          # pragma: no cover
+            self.skipTest("未安装 PyYAML")
+        cfg = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+        services = (cfg or {}).get("services") or {}
+        # 注意用 compose 里的**服务名**（`akshare-api`），不是容器名（`quant-akshare-api`）。
+        for name in ("quant-backend", "quant-scheduler", "akshare-api"):
+            env = (services.get(name) or {}).get("environment") or {}
+            self.assertEqual(env.get("TZ"), "Asia/Shanghai",
+                             f"{name} 未声明 TZ=Asia/Shanghai（镜像本地时区是 UTC）")
+
 
 @unittest.skipUnless(_compose_available(), "本机无 docker，跳过 compose 渲染测试")
 class ServiceTimezoneTest(unittest.TestCase):
@@ -378,7 +397,7 @@ class ServiceTimezoneTest(unittest.TestCase):
             raise unittest.SkipTest(f"无法渲染 compose: {e}")
 
     def test_app_services_use_shanghai_timezone(self):
-        for svc in ("quant-backend", "quant-scheduler", "quant-akshare-api"):
+        for svc in ("quant-backend", "quant-scheduler", "akshare-api"):
             env = _env_of(self.cfg, svc)
             self.assertEqual(env.get("TZ"), "Asia/Shanghai",
                              f"{svc} 未声明 TZ=Asia/Shanghai（镜像 /etc/localtime 是 UTC）")
