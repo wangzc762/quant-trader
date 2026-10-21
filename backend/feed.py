@@ -1,5 +1,6 @@
 """AkShare 行情数据封装，提供实时价格和涨跌停价。"""
 import logging
+import time
 from datetime import date, datetime
 from typing import Optional
 
@@ -7,18 +8,43 @@ logger = logging.getLogger(__name__)
 
 _cache: dict = {}  # 简单内存缓存，key=(code, date_str)
 
+# 整市场快照的缓存：`stock_zh_a_spot_em()` 一次拉全市场 5000+ 行（约 1 秒、数 MB），
+# 而下面三个单标的查询都建立在它之上。之前每个标的各拉一次 —— 一次卖出要拉两遍
+# （价格 + 涨跌停），行情源一限流就一起失败，报成「获取价格失败」。30 秒足够新：
+# 盘中止损是 5 分钟一轮，成交按最新价也允许这点延迟。
+_SPOT_TTL = 30.0
+_spot_cache: Optional[tuple] = None      # (ts, DataFrame)
+
+
+def _spot_snapshot():
+    """取整市场快照（带 TTL 缓存）。失败抛出，由调用方决定返回值。"""
+    global _spot_cache
+    now = time.time()
+    if _spot_cache is not None and now - _spot_cache[0] < _SPOT_TTL:
+        return _spot_cache[1]
+    import akshare as ak
+    df = ak.stock_zh_a_spot_em()
+    _spot_cache = (now, df)
+    return df
+
+
+def _spot_row(stock_code: str):
+    """在快照里定位一只标的，返回一行 DataFrame 或 None。"""
+    df = _spot_snapshot()
+    code = stock_code.split(".")[0]
+    row = df[df["代码"] == code]
+    if row.empty:
+        return None
+    return row.iloc[0]
+
 
 def get_realtime_price(stock_code: str) -> Optional[float]:
     """获取最新价，失败返回 None。"""
     try:
-        import akshare as ak
-        # 同时支持 6位纯数字 和 带交易所后缀
-        code = stock_code.split(".")[0]
-        df = ak.stock_zh_a_spot_em()
-        row = df[df["代码"] == code]
-        if row.empty:
+        row = _spot_row(stock_code)
+        if row is None:
             return None
-        return float(row.iloc[0]["最新价"])
+        return float(row["最新价"])
     except Exception as e:
         logger.warning(f"获取实时价格失败 {stock_code}: {e}")
         return None
@@ -27,14 +53,11 @@ def get_realtime_price(stock_code: str) -> Optional[float]:
 def get_price_limits(stock_code: str) -> tuple[Optional[float], Optional[float]]:
     """返回 (涨停价, 跌停价)，ST 股 ±5%，普通股 ±10%。"""
     try:
-        import akshare as ak
-        code = stock_code.split(".")[0]
-        df = ak.stock_zh_a_spot_em()
-        row = df[df["代码"] == code]
-        if row.empty:
+        row = _spot_row(stock_code)
+        if row is None:
             return None, None
-        name = str(row.iloc[0].get("名称", ""))
-        close = float(row.iloc[0]["昨收"])
+        name = str(row.get("名称", ""))
+        close = float(row["昨收"])
         pct = 0.05 if "ST" in name.upper() else 0.10
         upper = round(close * (1 + pct), 2)
         lower = round(close * (1 - pct), 2)
@@ -47,12 +70,9 @@ def get_price_limits(stock_code: str) -> tuple[Optional[float], Optional[float]]
 def get_stock_name(stock_code: str) -> str:
     """获取股票名称。"""
     try:
-        import akshare as ak
-        code = stock_code.split(".")[0]
-        df = ak.stock_zh_a_spot_em()
-        row = df[df["代码"] == code]
-        if not row.empty:
-            return str(row.iloc[0]["名称"])
+        row = _spot_row(stock_code)
+        if row is not None:
+            return str(row["名称"])
     except Exception:
         pass
     return stock_code
