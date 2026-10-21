@@ -1,9 +1,0 @@
-﻿fix: ToggleRequest 前向引用去掉内层引号（/openapi.json 500）
-
-上一版只把类挪到路由之前，问题依旧：注解写成 Optional["ToggleRequest"]，
-在 `from __future__ import annotations` 下 eval 之后得到的是
-Optional[ForwardRef('ToggleRequest')]，FastAPI 不再解析这个嵌套
-ForwardRef，TypeAdapter 永远「未完全定义」，/openapi.json 继续 500。
-
-改成 Optional[ToggleRequest]（整个注解仍被 future 转成字符串，
-get_type_hints 能一次解析到底）。顺带删掉误提交的 _commit_msg.txt。
