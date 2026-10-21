@@ -21,6 +21,13 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+
+def _fake_ws():
+    """本地没装 fastapi，`backend.ws` 导入会失败；给个假模块顶上。"""
+    import sys
+    from unittest import mock
+    return mock.patch.dict(sys.modules, {"backend.ws": mock.MagicMock()})
+
 from backend.engine import signal_history
 from backend.engine.risk import RiskEngine
 from backend.models import Action, Signal
@@ -277,6 +284,87 @@ class UnheldSellDowngradeTest(unittest.TestCase):
         src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
         self.assertNotIn('mode == "real" and signal.action == Action.SELL', src)
         self.assertIn("if signal.action == Action.SELL:", src)
+
+
+class StopScanTest(unittest.TestCase):
+    """止损扫描必须记账：既有持仓又取不到现价时，等于那只没在监控。"""
+
+    def _holdings(self):
+        return [
+            {"stock_code": "600519", "avg_cost": 1500.0, "count": 100},
+            {"stock_code": "000858", "avg_cost": 150.0, "count": 200},
+        ]
+
+    def test_unpriced_holding_is_recorded(self):
+        with patch("backend.engine.risk.get_batch_prices",
+                   return_value={"600519": 1400.0}):
+            engine = RiskEngine()
+            engine.generate_stop_signals_real(self._holdings())
+        scan = engine.stop_scan
+        self.assertEqual(scan["holdings"], 2)
+        self.assertEqual(scan["priced"], 1)
+        self.assertEqual(scan["unpriced"], ["000858"])
+
+    def test_all_priced_leaves_no_unpriced(self):
+        with patch("backend.engine.risk.get_batch_prices",
+                   return_value={"600519": 1600.0, "000858": 160.0}):
+            engine = RiskEngine()
+            engine.generate_stop_signals_real(self._holdings())
+        self.assertEqual(engine.stop_scan["unpriced"], [])
+        self.assertEqual(engine.stop_scan["priced"], 2)
+
+    def test_cost_missing_is_separated_from_unpriced(self):
+        holdings = [{"stock_code": "600519", "avg_cost": 0, "count": 100}]
+        with patch("backend.engine.risk.get_batch_prices", return_value={}):
+            engine = RiskEngine()
+            engine.generate_stop_signals_real(holdings)
+        self.assertEqual(engine.stop_scan["cost_missing"], ["600519"])
+        self.assertEqual(engine.stop_scan["unpriced"], [])
+
+    def test_empty_holdings_scans_nothing(self):
+        engine = RiskEngine()
+        self.assertEqual(engine.generate_stop_signals_real([]), [])
+        self.assertEqual(engine.stop_scan["holdings"], 0)
+
+    def test_run_price_sync_records_the_scan(self):
+        """扫描账本要进阶段明细，否则台账里只看到 stops=ok。"""
+        src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
+        self.assertIn('result["stops_scan"] = _check_intraday_stops()', src)
+
+    def test_intraday_stops_reports_unpriced_alert(self):
+        """有持仓取不到现价 → `risk:stop_unpriced:real` 告警。"""
+        from backend import scheduler as sch
+        emitted = []
+        with _fake_ws(), \
+                patch("backend.mysql_db.is_available", return_value=True), \
+                patch("backend.mysql_db.get_holdings",
+                      return_value=[{"stock_code": "600519", "avg_cost": 1500.0,
+                                     "count": 100}]), \
+                patch("backend.engine.risk.get_batch_prices", return_value={}), \
+                patch("backend.alerts.emit",
+                      side_effect=lambda a: emitted.extend(a) or a), \
+                patch("backend.alerts.resolve", return_value=[]):
+            scan = sch._check_intraday_stops()
+        self.assertEqual(scan["unpriced"], ["600519"])
+        self.assertTrue(emitted, "取不到现价必须告警")
+        self.assertEqual(emitted[0].key, "risk:stop_unpriced:real")
+
+    def test_intraday_stops_resolves_when_all_priced(self):
+        from backend import scheduler as sch
+        resolved = []
+        with _fake_ws(), \
+                patch("backend.mysql_db.is_available", return_value=True), \
+                patch("backend.mysql_db.get_holdings",
+                      return_value=[{"stock_code": "600519", "avg_cost": 1500.0,
+                                     "count": 100}]), \
+                patch("backend.engine.risk.get_batch_prices",
+                      return_value={"600519": 1700.0}), \
+                patch("backend.alerts.emit", return_value=[]), \
+                patch("backend.alerts.resolve",
+                      side_effect=lambda k: resolved.extend(k) or k):
+            scan = sch._check_intraday_stops()
+        self.assertEqual(scan["unpriced"], [])
+        self.assertIn("risk:stop_unpriced:real", resolved)
 
 
 if __name__ == "__main__":

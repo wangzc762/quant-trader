@@ -536,7 +536,7 @@ def run_price_sync():
     from backend.ws import broadcast
 
     result = {"price_sync": "skipped", "stops": "skipped", "alerts": "skipped",
-              "errors": []}
+              "stops_scan": None, "errors": []}
 
     try:
         sync_realtime_prices()
@@ -549,7 +549,7 @@ def run_price_sync():
 
     # 价格已更新，顺带做盘中止损/止盈监控（独立 try，同步失败不阻断）
     try:
-        _check_intraday_stops()
+        result["stops_scan"] = _check_intraday_stops()
         result["stops"] = "ok"
     except Exception as e:
         logger.error(f"盘中止损监控异常: {e}")
@@ -585,7 +585,7 @@ def run_chip_monthly_check():
         logger.warning(f"筹码月检失败: {e}")
 
 
-def _check_intraday_stops():
+def _check_intraday_stops() -> dict:
     """盘中止损/止盈监控：检查实盘持仓，触发即存信号 + 邮件提醒（每日每股一次）。
 
     账本不可用时**必须抛异常**（由 `run_price_sync` 记为 failed），
@@ -593,6 +593,9 @@ def _check_intraday_stops():
     「没有持仓需要监控」，进而让整个盘中任务报 succeeded。
     「没有持仓」（空列表）是合法业务状态，静默返回；
     「查不到」（连接失败）是故障，抛出。
+
+    返回扫描账本：`{holdings, priced, triggered, unpriced, cost_missing}`。
+    有持仓却取不到现价时，止损等于没在监控 —— 这条要进告警中心，不能只留日志。
     """
     from datetime import date
     from backend import storage
@@ -604,11 +607,18 @@ def _check_intraday_stops():
         raise RuntimeError("正式账本（MySQL）不可用，无法执行盘中止损监控")
     holdings = get_holdings(strict=True)
     if not holdings:
-        return                          # 合法：确实没有持仓
+        _report_stop_scan({"holdings": 0, "priced": 0, "unpriced": [],
+                           "cost_missing": []})
+        return {"holdings": 0, "priced": 0, "triggered": 0,
+                "unpriced": [], "cost_missing": []}
 
-    signals = RiskEngine().generate_stop_signals_real(holdings)
+    engine = RiskEngine()
+    signals = engine.generate_stop_signals_real(holdings)
+    scan = dict(engine.stop_scan or {})
+    scan["triggered"] = 0
+    _report_stop_scan(scan)
     if not signals:
-        return
+        return scan
 
     today = date.today().isoformat()
     _stop_alerted.setdefault(today, set())
@@ -617,7 +627,7 @@ def _check_intraday_stops():
 
     fresh = [s for s in signals if s.stock_code not in _stop_alerted[today]]
     if not fresh:
-        return
+        return scan
 
     fresh_dicts = []
     for sig in fresh:
@@ -630,11 +640,37 @@ def _check_intraday_stops():
         storage.save_signal(d)
         fresh_dicts.append(d)
         broadcast({"type": "signal", "data": d})
+    scan["triggered"] = len(fresh_dicts)
     logger.warning(f"[盘中监控] {len(fresh_dicts)} 只持仓触发止损/止盈: "
                    f"{[d['stock_code'] for d in fresh_dicts]}")
 
     from backend.engine.email_sender import send_stop_alert
     send_stop_alert(fresh_dicts)
+    return scan
+
+
+def _report_stop_scan(scan: dict) -> None:
+    """「有持仓却取不到现价」= 止损没在监控，必须上升沿告警（恢复即解析）。"""
+    key = "risk:stop_unpriced:real"
+    unpriced = scan.get("unpriced") or []
+    try:
+        from backend import alerts as alerts_mod
+        if not unpriced:
+            alerts_mod.resolve([key])
+            return
+        alerts_mod.emit([alerts_mod.Alert(
+            key=key,
+            severity=alerts_mod.SEV_WARNING,
+            title="盘中止损无法判断：部分持仓取不到现价",
+            detail=(f"{len(unpriced)}/{scan.get('holdings')} 只持仓取不到现价，"
+                    f"这些标的的止损/止盈本次没有判断：{'、'.join(unpriced[:6])}。"
+                    "行情源抖动时会出现，持续出现要查行情链路。"),
+            context={"unpriced": unpriced[:20],
+                     "holdings": scan.get("holdings"),
+                     "priced": scan.get("priced")},
+        )])
+    except Exception:
+        logger.exception("止损扫描状态告警失败")
 
 
 # ── 手动触发 ──────────────────────────────────────────────────────────────────

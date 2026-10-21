@@ -13,6 +13,10 @@ logger = logging.getLogger(__name__)
 class RiskEngine:
     def __init__(self):
         cfg = get_config()["risk"]
+        # 上一次实盘止损扫描的账本（holdings/priced/unpriced/cost_missing），
+        # 由 `generate_stop_signals_real` 填写，调用方写进阶段明细。
+        self.stop_scan: dict = {"holdings": 0, "priced": 0,
+                                "unpriced": [], "cost_missing": []}
         self.max_position_pct: float = cfg["max_position_pct"]
         self.max_stocks: int = cfg["max_stocks"]
         self.min_confidence: float = cfg["min_confidence"]
@@ -242,7 +246,13 @@ class RiskEngine:
         return int(max_amount / price / 100) * 100
 
     def generate_stop_signals_real(self, holdings: list[dict]) -> list[Signal]:
-        """扫描 MySQL 持仓，生成止损/止盈信号。"""
+        """扫描 MySQL 持仓，生成止损/止盈信号。
+
+        取不到现价的持仓**不能静默跳过**：那等于「这只不监控了」，而盘中任务
+        照样报 ok。扫描账本记在 `self.stop_scan` 里，由调用方写进阶段明细。
+        """
+        self.stop_scan = {"holdings": len(holdings or []), "priced": 0,
+                          "unpriced": [], "cost_missing": []}
         if not holdings:
             return []
 
@@ -256,11 +266,14 @@ class RiskEngine:
                 continue
             cost = float(h.get("avg_cost") or 0)
             if cost <= 0:
+                self.stop_scan["cost_missing"].append(code)
                 continue
             cnt = h.get("count") or 0
             price = prices_live.get(code) or h.get("current_price")
             if not price or price <= 0:
+                self.stop_scan["unpriced"].append(code)
                 continue
+            self.stop_scan["priced"] += 1
 
             pnl_pct = (price - cost) / cost
             stop_line = self._get_stop_line(code, cost)
@@ -291,6 +304,11 @@ class RiskEngine:
                     confidence=1.0, risk_score=0.2,
                     reasoning=reason, passed_risk=True,
                 ))
+        if self.stop_scan["unpriced"]:
+            logger.warning("[REAL STOP] %d/%d 只持仓取不到现价，本次无法判断止损/止盈：%s",
+                           len(self.stop_scan["unpriced"]),
+                           self.stop_scan["holdings"],
+                           "、".join(self.stop_scan["unpriced"][:6]))
         return signals
 
     # ── 实盘内部 ────────────────────────────────────────────────────────────
