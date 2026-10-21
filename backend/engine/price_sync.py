@@ -17,13 +17,22 @@ logger = logging.getLogger(__name__)
 # ── 盘中实时同步 ──────────────────────────────────────────────────
 
 def sync_realtime_prices():
-    """拉取所有 MySQL 持仓的实时价格并回写（优先 AkShare，失败则用 BaoStock 估算）。"""
+    """拉取所有 MySQL 持仓的实时价格并回写（优先 AkShare，失败则用 BaoStock 估算）。
+
+    两条不能静默的线：
+    1. 一只都取不到报价时**必须抛异常**。老实现会带着空 `updates` 继续走
+       `update_account_summary(0, 0)`，把市值写成 0、盈亏写成「亏掉全部成本」，
+       而任务照样 succeeded —— 行情源抖一下，账户页和单日亏损熔断就都被污染。
+    2. 部分取不到时保留上一次已知市值（`current_amount`），并 warning 点名标的，
+       否则账户汇总会凭空缩水。
+    """
     from backend.mysql_db import (
         get_holdings, sync_holdings_prices, update_account_summary
     )
 
     holdings = get_holdings()
     if not holdings:
+        update_account_summary(0.0, 0.0)
         return
 
     codes = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
@@ -31,15 +40,18 @@ def sync_realtime_prices():
 
     updates = []
     name_fixes = []  # [(code, name)] 需要修正名称的持仓
+    missing = []     # 取不到报价的持仓
     total_cost = total_value = 0.0
 
     for h in holdings:
         code = str(h["stock_code"]).zfill(6)
+        total_cost += float(h.get("cost_amount") or 0)
         q = quotes.get(code)
-        if q is None:
-            continue
-        price = q.get("price")
+        price = (q or {}).get("price")
         if price is None:
+            missing.append(code)
+            # 保留上一次已知市值，避免「取不到价」被当成「跌到 0」
+            total_value += float(h.get("current_amount") or 0)
             continue
         cnt   = h.get("count") or 0
         cost  = float(h.get("avg_cost") or 0)
@@ -52,7 +64,6 @@ def sync_realtime_prices():
             "current_amount":value,
             "change_pct":   chg,
         })
-        total_cost += float(h.get("cost_amount") or 0)
         total_value += value
         # 检查名称是否需要修正
         api_name = q.get("name", "")
@@ -60,12 +71,20 @@ def sync_realtime_prices():
         if api_name and (not db_name or db_name == h["stock_code"]):
             name_fixes.append((h["stock_code"], api_name))
 
+    if holdings and not updates:
+        raise RuntimeError(
+            f"行情源没有返回任何持仓的报价（共 {len(holdings)} 只），"
+            "本次不更新账户汇总，避免把市值写成 0")
+
     sync_holdings_prices(updates)
 
     # 自动修正空/错名称
     if name_fixes:
         _fix_stock_names(name_fixes)
     update_account_summary(total_cost, total_value)
+    if missing:
+        logger.warning("[价格同步] %d/%d 只持仓取不到报价，市值沿用上次已知值：%s",
+                       len(missing), len(holdings), "、".join(missing[:6]))
     logger.info(f"实时价格同步完成：{len(updates)} 条，总市值={total_value:.2f}")
 
     # 同步完价格后立即写入当日盈亏快照

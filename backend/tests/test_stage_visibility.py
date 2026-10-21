@@ -317,5 +317,61 @@ class PortfolioCorrVisibilityTest(unittest.TestCase):
         self.assertNotIn("ok", out)
 
 
+class PriceSyncHonestyTest(unittest.TestCase):
+    """行情全挂时不能把账户市值写成 0（会把熔断和账户页一起污染）。"""
+
+    HOLDINGS = [
+        {"stock_code": "510050", "module": "手动", "count": 100,
+         "avg_cost": 3.0, "cost_amount": 300.0, "current_amount": 320.0,
+         "stock_name": "50ETF"},
+        {"stock_code": "510300", "module": "手动", "count": 200,
+         "avg_cost": 4.0, "cost_amount": 800.0, "current_amount": 820.0,
+         "stock_name": "300ETF"},
+    ]
+
+    def _run(self, quotes):
+        from backend.engine import price_sync
+        calls = {}
+        with mock.patch("backend.mysql_db.get_holdings", return_value=self.HOLDINGS), \
+             mock.patch("backend.engine.price_sync._get_quotes_with_fallback",
+                        return_value=quotes), \
+             mock.patch("backend.mysql_db.sync_holdings_prices",
+                        side_effect=lambda u: calls.setdefault("updates", u)), \
+             mock.patch("backend.mysql_db.update_account_summary",
+                        side_effect=lambda c, v: calls.setdefault("summary", (c, v))), \
+             mock.patch("backend.engine.price_sync.record_today_pnl"):
+            price_sync.sync_realtime_prices()
+        return calls
+
+    def test_no_quotes_raises_and_does_not_touch_summary(self):
+        from backend.engine import price_sync
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run({})
+        self.assertIn("没有返回任何持仓的报价", str(ctx.exception))
+
+    def test_partial_quotes_keep_last_known_market_value(self):
+        calls = self._run({"510050": {"price": 3.5, "name": "50ETF"}})
+        cost, value = calls["summary"]
+        self.assertAlmostEqual(cost, 1100.0)     # 两只成本都算上
+        self.assertAlmostEqual(value, 350.0 + 820.0)   # 缺报价那只沿用上次市值
+        self.assertEqual(len(calls["updates"]), 1)
+
+    def test_all_quotes_updates_both(self):
+        calls = self._run({"510050": {"price": 3.5, "name": "50ETF"},
+                           "510300": {"price": 4.2, "name": "300ETF"}})
+        self.assertEqual(len(calls["updates"]), 2)
+        cost, value = calls["summary"]
+        self.assertAlmostEqual(value, 350.0 + 840.0)
+
+    def test_no_holdings_writes_zero_value_without_raising(self):
+        from backend.engine import price_sync
+        calls = {}
+        with mock.patch("backend.mysql_db.get_holdings", return_value=[]), \
+             mock.patch("backend.mysql_db.update_account_summary",
+                        side_effect=lambda c, v: calls.setdefault("summary", (c, v))):
+            price_sync.sync_realtime_prices()
+        self.assertEqual(calls["summary"], (0.0, 0.0))
+
+
 if __name__ == "__main__":
     unittest.main()
