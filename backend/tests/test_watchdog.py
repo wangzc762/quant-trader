@@ -282,6 +282,40 @@ class PostMarketWatchTest(unittest.TestCase):
         self.assertNotIn(wd.KEY_POST_MARKET, wd.evaluated_keys(snap))
 
 
+class ShellScriptTest(unittest.TestCase):
+    """宿主脚本的降级路径是最后一道防线，文本级钉住。
+
+    老版本在「两个应用容器都没起来」时只写一行日志就退出 —— 而那正是最需要
+    告警的时刻。这条路径没法在容器里跑单测（要 stop 生产容器），所以用文本断言
+    防止它在以后的重构里被顺手删掉。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from pathlib import Path
+        cls.path = Path(__file__).resolve().parents[2] / "scripts" / "watchdog.sh"
+        cls.text = cls.path.read_text(encoding="utf-8")
+
+    def test_has_one_off_container_fallback(self):
+        self.assertIn("run_oneoff", self.text)
+        self.assertIn("docker network connect", self.text)
+        self.assertIn("docker start -a", self.text)
+
+    def test_one_off_sets_timezone(self):
+        # 镜像 /etc/localtime 是 UTC，缺 TZ 会让 environment 探针正确地失败
+        self.assertIn("-e TZ=Asia/Shanghai", self.text)
+
+    def test_one_off_reads_env_and_mounts_data(self):
+        self.assertIn("--env-file .env", self.text)
+        self.assertIn("/app/data", self.text)
+
+    def test_no_early_exit_when_containers_are_down(self):
+        self.assertNotIn("无法检查", self.text)
+
+    def test_cron_comment_covers_post_market(self):
+        self.assertIn("*/20 8-17", self.text)
+
+
 class StatePathTest(unittest.TestCase):
     """「最近一次检查」状态文件必须可重定向。
 
