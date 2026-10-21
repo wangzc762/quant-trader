@@ -27,9 +27,14 @@ llm:
   max_risk_discuss_rounds: 1
 
 schedule:
-  pre_market: "08:45"         # 盘前触发分析（工作日）。深度模式约 12~18 分钟，
-                              # 提前到开盘前 45 分钟留足余量（数据是昨收，不受影响）
-  post_market: "16:10"        # 盘后结算
+  # 真正的调度时刻在 backend/scheduler_service.py 的 DEFAULT_SCHEDULE：
+  #   sim 08:40 / real 08:50（避开 09:00 新浪行情翻转）/ 收盘链 15:05·15:15·15:25
+  #   / 复盘 16:20·16:30 / 日报 17:00 / 备份 02:00 / retention 03:30 …
+  # 这里只留展示用摘要。**不要靠改这里来调时间** —— 老代码曾读这两个值，
+  # 已于 2026-10-21 删除（它会和任务注册表形成两套调度）。
+  pre_market: "08:40"         # 模拟盘前（实盘盘前 08:50）
+  pre_market_real: "08:50"    # 实盘盘前
+  post_market: "15:15"        # 盘后核心
   timezone: "Asia/Shanghai"
 
 analysis:

@@ -32,52 +32,9 @@ LEASE_TTL_SECONDS = int(os.getenv("SCHEDULER_LEASE_TTL", "90"))
 LEASE_RENEW_SECONDS = max(10, LEASE_TTL_SECONDS // 3)
 HEARTBEAT_FILE = os.getenv("SCHEDULER_HEARTBEAT_FILE", "")
 
-# 任务表（§7.1）：默认时间全部可配置
-DEFAULT_SCHEDULE = {
-    "calendar_refresh":      {"hour": 7,  "minute": 30, "days": "*"},
-    "dependency_preflight":  {"hour": 8,  "minute": 20, "days": "*"},
-    "pre_market_sim":        {"hour": 8,  "minute": 40, "days": "mon-fri"},
-    # 实盘盘前放在 08:50，不是 09:00。
-    #
-    # 存在理由（2026-10-12~10-16 实盘选股连续 5 个交易日 0 候选的根因）：
-    # 新浪 ETF 行情在 09:00:00~09:00:05 之间做交易日翻转，翻转后当日
-    # 「成交额」整列归零、分页还会被限流（实测全量 1706 条 → 翻转瞬间 946 条
-    # → 09:00:18 只有 401 条且成交额全 0 → 09:00:40 只剩 5 条）。
-    # 流动性门槛是「成交额 >= 5000 万」，于是整个市场被砍光，还被记成
-    # 「合法零候选」。10-19 那次侥幸早触发 0.16 秒才躲过，属于巧合。
-    # 08:50 拿到的仍是上一个完整交易日的全量行情（口径本来就是盘前该用的），
-    # 距翻转点有 10 分钟余量。
-    "pre_market_real":       {"hour": 8,  "minute": 50, "days": "mon-fri"},
-    "close_price_sync":      {"hour": 15, "minute": 5,  "days": "mon-fri"},
-    "post_market_core":      {"hour": 15, "minute": 15, "days": "mon-fri"},
-    "post_market_data":      {"hour": 15, "minute": 25, "days": "mon-fri"},
-    "signal_review":         {"hour": 16, "minute": 20, "days": "mon-fri"},
-    "portfolio_review":      {"hour": 16, "minute": 30, "days": "mon-fri"},
-    "daily_report":          {"hour": 17, "minute": 0,  "days": "*"},
-    "backup_verify":         {"hour": 2,  "minute": 0,  "days": "*"},
-    # ── 第二阶段研究任务（规格书 §9.3 / §9.6）──────────────────────────
-    # 夜间回测放在 02:10：备份（02:00）之后，且不在盘后补数窗口内（§9.3）。
-    "nightly_backtest":      {"hour": 2,  "minute": 10, "days": "*"},
-    # 周报每周六 09:00，汇总上一自然周（§9.6）。
-    "weekly_report":         {"hour": 9,  "minute": 0,  "days": "sat"},
-    # 保留清理（§10.1）：放在 03:30，避开备份(02:00)与回测(02:10)。
-    "retention_maintenance": {"hour": 3,  "minute": 30, "days": "*"},
-}
-
-# 默认**暂停自动排期**的任务。
-#
-# 用户复核结论：回测质量门当时未补齐（benchmark 未使用、无超额收益、
-# 未检测复权混用、missing_rate 只统计"整只股票无数据"而不看日线缺口），
-# 不完整数据可能仍被标记为成功或 partial。在质量门补齐之前，
-# 不允许它自动产出"正式研究报告"。
-#
-# 暂停的是**自动排期**，不是能力：任务仍可手动触发
-# （`python -m backend.jobs run nightly_backtest`），
-# 便于补齐后先手动验证，再恢复自动。
-#
-# 恢复方式：把任务 ID 从这里删掉，或设环境变量
-#   SCHEDULER_ENABLE_PAUSED_JOBS=nightly_backtest   （逗号分隔）
-DEFAULT_PAUSED_JOBS = ("nightly_backtest",)
+# 时刻表与默认暂停集合的唯一真相在 backend/schedule_spec.py（那边不依赖 APScheduler）。
+# 这里再导出一次，保持既有 `from backend.scheduler_service import DEFAULT_SCHEDULE` 可用。
+from backend.schedule_spec import DEFAULT_PAUSED_JOBS, DEFAULT_SCHEDULE  # noqa: E402,F401
 
 
 def _paused_jobs() -> set:

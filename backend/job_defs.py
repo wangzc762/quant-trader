@@ -1143,7 +1143,7 @@ def register_all():
             requires_trading_day=True, misfire_grace_seconds=1800),
         Job(job_id="pre_market_real", func=_job_pre_market_real,
             mode=MODE_REAL, description="盘前实盘分析（只分析，不成交）",
-            schedule_hint="09:00 交易日", timeout_seconds=3600,
+            schedule_hint="08:50 交易日", timeout_seconds=3600,
             requires_trading_day=True, misfire_grace_seconds=1800),
         Job(job_id="intraday_sync_am", func=_job_intraday_sync_am,
             mode=MODE_SYSTEM, description="上午盘中价格同步",

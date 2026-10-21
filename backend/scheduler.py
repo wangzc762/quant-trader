@@ -15,73 +15,18 @@ SHANGHAI = timezone(timedelta(hours=8))
 
 # apscheduler 只在「进程内自调度」这一条路径上需要（生产用独立的
 # scheduler_service 进程，API 进程根本不启动它）。放在模块级 import 会让
-# 任何 import backend.scheduler 的地方（包括 local 单测）都被这个可选依赖绑住。
+# 老实现：用 APScheduler 直接 add_job，时刻读 config.yaml 的 schedule.pre_market
+# （08:45）。这条路径有两个致命问题，已于 2026-10-21 删除：
+#   1) sim 与 real 排在同一分钟，丢掉「实盘盘前必须提前到 08:50、避开 09:00
+#      新浪行情交易日翻转」的结论（2026-10-12~10-16 实盘连续 0 候选的根因）；
+#   2) 与 backend.scheduler_service 的任务注册表形成两套调度（重复执行、台账
+#      对不上）。现在调度**只**由 `backend/scheduler_service.py` +
+#      `backend/job_defs.py` 负责，时刻的唯一来源是 DEFAULT_SCHEDULE。
 _scheduler = None
 
 
-def _get_scheduler():
-    global _scheduler
-    if _scheduler is None:
-        from apscheduler.schedulers.background import BackgroundScheduler
-        _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-    return _scheduler
-
-
-def start():
-    cfg  = get_config()
-    pre  = cfg["schedule"]["pre_market"]
-    post = cfg["schedule"]["post_market"]
-    pre_h, pre_m   = pre.split(":")
-    post_h, post_m = post.split(":")
-
-    # 盘前用哪条分析路径。默认快速 —— 它直接吃本系统的八因子，规则也在
-    # prompt 里；深度分析走 TradingAgents-CN，只收到代码和日期，自己去取数
-    # 自己算指标，我们的因子、IC 分析、资金流口径它一概看不到。实测它会给
-    # 出与因子相反的结论并编造理由（159352 评分 0.483 判买入，称「均线压制
-    # 已被扭转」而均线仍是空头排列，还编了一条系统里根本没有的「北向资金流入」）。
-    # 而且它一只要 4.3 分钟、7 个 LLM 智能体，快速分析 10~30 秒。
-    fast_pre = bool(cfg.get("analysis", {}).get("pre_market_fast", True))
-    from apscheduler.triggers.cron import CronTrigger
-    sched = _get_scheduler()
-    sched.add_job(
-        lambda: run_pre_market("sim", fast=fast_pre),
-        CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
-        id="pre_market_sim", replace_existing=True,
-    )
-    sched.add_job(
-        lambda: run_pre_market("real", fast=fast_pre),
-        CronTrigger(day_of_week="mon-fri", hour=pre_h, minute=pre_m),
-        id="pre_market_real", replace_existing=True,
-    )
-    sched.add_job(
-        run_post_market,
-        CronTrigger(day_of_week="mon-fri", hour=post_h, minute=post_m),
-        id="post_market", replace_existing=True,
-    )
-    sched.add_job(
-        run_price_sync,
-        CronTrigger(day_of_week="mon-fri", hour="9-14", minute="*/5"),
-        id="price_sync", replace_existing=True,
-    )
-    sched.add_job(
-        run_price_sync,
-        CronTrigger(day_of_week="mon-fri", hour=15, minute=5),
-        id="price_sync_close", replace_existing=True,
-    )
-    # 筹码因子月检：每月 1 号盘后跑一次 IC，达标自动纳入评分投票
-    sched.add_job(
-        run_chip_monthly_check,
-        CronTrigger(day="1", hour=16, minute=30),
-        id="chip_monthly_check", replace_existing=True,
-    )
-    sched.start()
-    logger.info("调度器启动：盘前=%s（%s） 盘后=%s 价格同步=每5分钟",
-                pre, "快速分析" if fast_pre else "深度分析", post)
-
-
 def stop():
-    if _scheduler is not None and _scheduler.running:
-        _scheduler.shutdown(wait=False)
+    """保留接口：老的 APScheduler 实例已不再创建，这里恒为空操作。"""
 
 
 def enabled() -> bool:

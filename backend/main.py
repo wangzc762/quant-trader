@@ -103,8 +103,15 @@ async def lifespan(app: FastAPI):
     logger.info("启动调度器...")
     # 生产模式用独立 quant-scheduler 容器持有调度领导权；API 容器默认不注册任务，
     # 否则多 worker / 重启都会重复注册（规格书 §6.1）。
+    #
+    # 2026-10-21：老的 APScheduler 写法（scheduler.start）已删除 —— 它把 sim / real
+    # 排在同一分钟、时刻读的是 config.yaml 里过时的 08:45，会和 backend/scheduler_service
+    # 的任务注册表形成两套调度。调度进程请用 `python -m backend.scheduler_service`。
     if scheduler.enabled():
-        scheduler.start()
+        logger.warning(
+            "SCHEDULER_ENABLED=true，但本进程不再注册任务；"
+            "调度请用 `python -m backend.scheduler_service`（quant-scheduler 容器即如此）"
+        )
     else:
         logger.info("SCHEDULER_ENABLED=false，本进程不启动调度器（由 quant-scheduler 负责）")
     # API 目标记录必须**周期刷新**，不能只在启动时写一次。
@@ -130,7 +137,7 @@ async def lifespan(app: FastAPI):
     finally:
         _target_refresh_stop.set()
     if scheduler.enabled():
-        logger.info("关闭调度器...")
+        logger.info("关闭调度器（本进程不持有调度实例，空操作）")
         scheduler.stop()
 
 
