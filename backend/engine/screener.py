@@ -225,14 +225,22 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
 
     # ── Qbot 风格多因子评分：先量化打分，再交给 AI 深度确认 ────────
     filtered = _apply_factor_scores(filtered)
-    filtered = filtered.sort_values("score", ascending=False)
-    filtered = _apply_qbot_strategy_scores(filtered, strategy_pool_size)
-    filtered = _apply_qbot_strategy_scores(filtered, top_n)
+    # 横截面相对强度先算全池：它既是复核池的挑选择优键，也是最终分的独立一项。
+    # 以前只对「已算过技术分的 45 只」算，再灌进技术分里 —— 池子按成交额挑，
+    # 涨得最好的标的根本没机会被看见。
+    filtered = _apply_rel_strength(filtered)
+    # 复核池按「相对强度 60% + 因子 40%」挑，池子取 top_n×8（默认 120）：
+    # 技术分单次约 70ms，120 只 ≈ 8s，换掉的是一整天的「候选不可买」。
+    pool = max(strategy_pool_size, top_n * 8)
+    filtered = filtered.assign(
+        _pool_rank=filtered["_rel_strength"] * 0.6 + filtered["score"] * 0.4
+    ).sort_values("_pool_rank", ascending=False)
+    filtered = _apply_qbot_strategy_scores(filtered, pool)
     # ── 新闻情绪分析 ─────────────────────────────────────────────
     # 第 1 层：关键词情绪（无 LLM，快速）
     filtered = _apply_news_sentiment_scores(filtered, top_n)
-    # D：所有参与最终比较的标的使用同一评分口径（因子55%+策略40%+新闻5%，
-    # 池外标的用中性默认分补齐），评分完成后稳定排序再选取候选。
+    # 最终评分唯一口径：技术分 50% + 因子 25% + 相对强度 20% + 新闻 5%，
+    # 与分析层的买入线（BUY_MIN）同源，避免「选出来的全部低于买入线」。
     filtered = _finalize_comparable_scores(filtered)
     candidates = filtered.head(top_n)
     # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选，不改分数，只做信息增强）
@@ -248,8 +256,34 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     )
     codes = candidates["code"].tolist()
 
+    # ── 结构性零买入必须说出来 ─────────────────────────────────────
+    # 分析层的买入线判的是同一个技术分：如果候选里一只都没过线，那么无论
+    # 行情好坏，这一轮都只可能产出「持有」。这种「选股成功但注定零买入」
+    # 以前完全不可见（只会在邮件里看到「今日无买卖信号」）。
+    try:
+        from backend.engine.signal_history import BUY_MIN
+    except Exception:  # pragma: no cover - 极端情况下的兜底
+        BUY_MIN = 0.6
+    tech = candidates.get("qbot_strategy_score")
+    if tech is not None:
+        above_buy_line = int((tech.fillna(0).astype(float) >= BUY_MIN).sum())
+        tech_max = float(tech.max()) if len(tech) else 0.0
+    else:
+        above_buy_line, tech_max = 0, 0.0
+    if above_buy_line == 0:
+        logger.warning(
+            "选股：%d 只候选没有一只技术分达到买入线 %.2f（最高 %.3f），"
+            "本轮分析只可能产出「持有」；请检查复核池/评分口径",
+            len(codes), BUY_MIN, tech_max,
+        )
+    else:
+        logger.info("选股：%d/%d 只候选技术分≥买入线 %.2f（最高 %.3f）",
+                    above_buy_line, len(codes), BUY_MIN, tech_max)
+
     # ── 写入 MongoDB ───────────────────────────────────────────────
     result_doc = _build_screening_doc(candidates, codes, mode, ctx=ctx)
+    result_doc["buy_line"] = BUY_MIN
+    result_doc["above_buy_line"] = above_buy_line
     _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
                                 deploy_cash_pct, lot_size)
     if save:
@@ -1383,22 +1417,57 @@ def _load_account_context(mode: str) -> AccountContext:
 
 
 def _finalize_comparable_scores(df):
-    """统一最终评分口径（因子55% + 策略40% + 新闻5%）并稳定排序。
+    """统一最终评分口径：技术分 50% + 因子 25% + 相对强度 20% + 新闻 5%。
 
-    池外标的用中性默认分补齐 qbot/news 列，保证「参与最终比较的标的」都使用
-    同一公式的可比分数；随后排序再取 top_n，新闻分改变名次才会生效。
+    设计原则：**排名口径必须和分析层的买入线同源**。
+    分析层判买卖用的是 Qbot 技术分（`signal_history.BUY_MIN=0.6` /
+    `SELL_MAX=0.4`，见 analyst 的 enforce_floor/enforce_ceiling），所以技术分
+    必须在排序里占主导。旧口径（因子 55% + 策略 40% + 新闻 5%，而策略分里
+    又只有 60% 是技术分）实测效果是：实盘连续多日选出的 15 只候选技术分只有
+    0.35~0.45 —— 全部低于买入线，每天必然全被闸成「持有」；而同一时刻池子里
+    有 66 只流动性达标、技术分 ≥0.6 的 ETF 从没进过候选。这不是行情问题，
+    是「选股尺子」和「分析闸门」量的是两个不同的东西。
+
+    未进技术复核池的标的没有技术分（NaN）：旧版填中性 0.5，于是「没被评估」
+    反而能压过「评估了但不好」；现在填 0.30，确保只有真正算过技术分的标的
+    才可能进候选。
     """
     df = df.copy()
-    for col, default in (("qbot_strategy_score", 0.5), ("news_sentiment_score", 0.5)):
-        if col not in df.columns:
-            df[col] = default
-        df[col] = df[col].fillna(default).astype(float)
+    if "_factor_score" not in df.columns:
+        df["_factor_score"] = df["score"].astype(float)
+    if "news_sentiment_score" not in df.columns:
+        df["news_sentiment_score"] = 0.5
+    df["news_sentiment_score"] = df["news_sentiment_score"].fillna(0.5).astype(float)
+    if "qbot_strategy_score" not in df.columns:
+        df["qbot_strategy_score"] = float("nan")
+    df["qbot_strategy_score"] = df["qbot_strategy_score"].astype(float)
+    if "_rel_strength" not in df.columns:
+        df["_rel_strength"] = 0.5
+    df["_rel_strength"] = df["_rel_strength"].fillna(0.5).astype(float)
+
+    unscored = 0.30  # 没算过技术分：排序压到真正评估过的标的之下
+    technical = df["qbot_strategy_score"].where(df["qbot_strategy_score"].notna(), unscored)
+    df["_technical_for_rank"] = technical
     df["score"] = (
-        df["_factor_score"].astype(float) * 0.55
-        + df["qbot_strategy_score"] * 0.40
+        technical * 0.50
+        + df["_factor_score"].astype(float) * 0.25
+        + df["_rel_strength"] * 0.20
         + df["news_sentiment_score"] * 0.05
     ).clip(lower=0, upper=1)
-    return df.sort_values("score", ascending=False)
+
+    # 两级排序：先按「过不过买入线」，再按综合分。
+    # 只调权重是不够的 —— 综合分里仍有 45% 不是技术分，一个成交额/轮动都拉满
+    # 但技术分 0.35 的标的仍能压过技术分 0.65 的标的，于是候选里又全是
+    # 「结构上不可能买」的名字。买入线是分析层的硬闸门，排名必须尊重它。
+    try:
+        from backend.engine.signal_history import BUY_MIN
+    except Exception:  # pragma: no cover
+        BUY_MIN = 0.6
+    df["_buyable"] = technical >= BUY_MIN
+    # 落库/前端只看 qbot_strategy_score：把 NaN 补成同一档兜底值，
+    # 「是否真的复核过」由 qbot_strategy_summary 文案与 _technical_for_rank 区分。
+    df["qbot_strategy_score"] = technical
+    return df.sort_values(["_buyable", "score"], ascending=[False, False])
 
 
 def _money_rule_text(total_assets, available_cash, deploy_cash_pct, max_position_pct,
@@ -1828,18 +1897,43 @@ def _rel_strength_scores(codes: list[str]) -> dict[str, float]:
     return {c: round(bisect_right(ranked, r) / n, 3) for c, r in rets.items()}
 
 
+def _apply_rel_strength(df):
+    """给整池算横截面相对强度（20 日收益分位）并单独成列。
+
+    它是独立的评分项（最终分 20%），也是复核池的挑选择优键，
+    不再灌进技术分（那会让「技术分」这个名字名不副实）。
+    """
+    if df.empty:
+        return df
+    df = df.copy()
+    codes = [str(c).split(".")[0].zfill(6) for c in df["code"].tolist()]
+    rel = _rel_strength_scores(codes)
+    df["_rel_strength"] = [float(rel.get(c, 0.5)) for c in codes]
+    df["factor_scores"] = df.apply(lambda r: {
+        **(r.get("factor_scores") or {}),
+        "rel_strength": round(float(r.get("_rel_strength") or 0.5), 3),
+    }, axis=1)
+    return df
+
+
 def _apply_qbot_strategy_scores(df, max_rows: int):
-    """Enrich top candidates with Qbot-inspired technical strategy votes."""
+    """为复核池内的标的计算 Qbot 技术策略分（纯技术分，0~1）。
+
+    这个分数不是「排名装饰」：分析层的买入/卖出线（`signal_history.BUY_MIN`
+    0.6 / `SELL_MAX` 0.4）判的就是它。所以它必须原样进入最终排序 ——
+    旧版先拿横截面相对强度给它灌水（0.6×技术 + 0.4×相对强度），再只按 40%
+    权重混进总分，于是「排名靠前」和「够不够买入线」成了两个不同的数。
+    """
     if df.empty or max_rows <= 0:
         return df
     df = df.copy()
 
-    # 保存原始因子分，避免两轮混合导致策略权重膨胀
+    # 保存原始因子分（后续 _finalize_comparable_scores 用）
     if "_factor_score" not in df.columns:
         df["_factor_score"] = df["score"].copy()
 
     if "qbot_strategy_score" not in df.columns:
-        df["qbot_strategy_score"] = 0.5
+        df["qbot_strategy_score"] = float("nan")
     if "qbot_strategy_summary" not in df.columns:
         df["qbot_strategy_summary"] = "未进入Qbot策略复核池"
     if "qbot_strategy_signals" not in df.columns:
@@ -1848,7 +1942,6 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         df["qbot_model_extensions"] = None
 
     top_index = list(df.head(max_rows).index)
-    computed: list = []
     for idx in top_index:
         if isinstance(df.at[idx, "qbot_strategy_signals"], list):
             continue
@@ -1856,35 +1949,15 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
             from backend.engine.qbot_strategies import evaluate_symbol
             row = df.loc[idx]
             result = evaluate_symbol(row.get("code"), row.get("_itype"))
-            strategy_score = float(result.get("score", 0.5))
-            df.at[idx, "qbot_strategy_score"] = strategy_score
+            df.at[idx, "qbot_strategy_score"] = float(result.get("score", 0.5))
             df.at[idx, "qbot_strategy_summary"] = result.get("summary")
             df.at[idx, "qbot_strategy_signals"] = result.get("signals")
             df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
-            computed.append(idx)
         except Exception as e:
             logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
 
-    # 横截面相对强度并进策略分：策略分 = 八因子 60% + 相对强度 40%
-    # 只在首次计算时做一次（第二轮只重混总分，不再二次稀释）
-    if computed and len(computed) >= 3:
-        rel = _rel_strength_scores([str(df.loc[i].get("code"))
-                                    for i in computed])
-        for i in computed:
-            code = str(df.loc[i].get("code"))
-            rs = float(rel.get(code, 0.5))
-            df.at[i, "_rel_strength"] = rs
-            df.at[i, "qbot_strategy_score"] = min(1.0, max(0.0,
-                float(df.at[i, "qbot_strategy_score"]) * 0.6 + rs * 0.4))
-            fs = dict(df.at[i, "factor_scores"] or {})
-            fs["rel_strength"] = round(rs, 3)
-            df.at[i, "factor_scores"] = fs
-
-    # 始终用原始因子分混合，保证策略权重严格为 28%
-    df.loc[top_index, "score"] = (
-        df.loc[top_index, "_factor_score"].astype(float) * 0.72
-        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.28
-    ).clip(lower=0, upper=1)
+    # 不在这里混分：最终分只在 _finalize_comparable_scores 算一次，
+    # 避免「三个地方各自定义 score」的历史包袱。
     return df
 
 
@@ -1913,15 +1986,8 @@ def _apply_news_sentiment_scores(df, max_rows: int):
         except Exception as e:
             logger.info("新闻情绪评分失败 %s: %s", df.loc[idx].get("code"), e)
 
-    # 三因子混合：因子 55% + 策略 40% + 新闻 5%
-    # 新闻分方差极小（实测各标的都在 0.50~0.54 之间），15% 的权重对排序
-    # 几乎不起作用；qbot 策略分与本系统分析口径一致，占比从 23% 提到 40%，
-    # 让选股排名和分析评分对齐，减少「选股说买、AI 判卖」的割裂。
-    df.loc[top_index, "score"] = (
-        df.loc[top_index, "_factor_score"].astype(float) * 0.55
-        + df.loc[top_index, "qbot_strategy_score"].astype(float) * 0.40
-        + df.loc[top_index, "news_sentiment_score"].astype(float) * 0.05
-    ).clip(lower=0, upper=1)
+    # 不再在本函数内改 score：新闻分只作为 _finalize_comparable_scores 的
+    # 一个 5% 输入项，避免「三个地方各自定义总分」。
     return df
 
 
@@ -1966,29 +2032,29 @@ def _rank_pct(df, col: str, ascending: bool = True):
 
 
 def _momentum_score(pct) -> float:
+    """当日涨跌幅 → 0~1 的连续分，峰值在 +1.5% 左右。
+
+    旧版是阶梯函数：-2%~+4% 一律给 0.95 —— 0.00% 和 +4.00% 同分、跌 2% 也算
+    「涨得好」。ETF 池里绝大多数标的都落在 -2%~+4%，这一档恒等于常数，等于
+    把 22% 的因子权重直接扔掉，最终排序只剩成交额一个变量。
+    """
     pct = _to_float(pct)
     if pct is None:
         return 0.5
-    if -2 <= pct <= 4:
-        return 0.95
-    if 4 < pct <= 6:
-        return 0.72
-    if -5 <= pct < -2:
-        return 0.62
-    if pct > 6:
-        return 0.35
-    return 0.25
+    if -4.0 <= pct <= 6.0:
+        return round(0.95 - 0.08 * abs(pct - 1.5), 4)
+    if pct > 6.0:
+        return max(0.15, round(0.59 - 0.06 * (pct - 6.0), 4))
+    return max(0.15, round(0.51 - 0.06 * (-4.0 - pct), 4))
 
 
 def _value_score(row) -> float:
     itype = row.get("_itype")
     if itype in ("etf_broad", "etf_sector"):
-        amount = _to_float(row.get("amount")) or 0
-        if amount >= 1_000_000_000:
-            return 0.9
-        if amount >= 300_000_000:
-            return 0.72
-        return 0.55
+        # ETF 没有 PE/PB，快照里也没有折溢价率。旧版拿「成交额」当估值分，
+        # 与 liquidity 因子完全同源（28%+16%+12% 三份权重都在数成交额），
+        # 结果就是「谁成交大谁赢」。这里给中性分，把判断权交回技术分与轮动。
+        return 0.5
 
     pe = _to_float(row.get("pe"))
     pb = _to_float(row.get("pb"))
@@ -2018,10 +2084,9 @@ def _quality_score(row) -> float:
     amount = _to_float(row.get("amount")) or 0
     total_mv = _to_float(row.get("total_mv")) or 0
     if itype in ("etf_broad", "etf_sector"):
-        base = 0.72 if itype == "etf_broad" else 0.62
-        if amount >= 500_000_000:
-            base += 0.12
-        return min(base, 0.9)
+        # 宽基天然分散（个股黑天鹅影响小），给一点结构性加分；
+        # 不再按成交额加档 —— 那是流动性因子的职责，重复计分只会放大单一变量。
+        return 0.55 if itype == "etf_broad" else 0.50
     if total_mv >= 100_000_000_000:
         return 0.82
     if total_mv >= 20_000_000_000:

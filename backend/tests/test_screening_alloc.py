@@ -243,11 +243,15 @@ class RankingAndConflictTest(unittest.TestCase):
              "news_sentiment_score": 0.9, "price": 10.0},
         ])
         out = screener._finalize_comparable_scores(df)
-        # B: 0.55*0.5 + 0.40*0.8 + 0.05*0.9 = 0.275+0.32+0.045 = 0.64
-        # A: 0.55*0.8 + 0.40*0.2 + 0.05*0.6 = 0.44+0.08+0.03 = 0.55
+        # 2026-10-22 起口径：技术分 50% + 因子 25% + 相对强度 20% + 新闻 5%，
+        # 且「过不过买入线」优先于综合分（B 技术分 0.8 ≥ 0.6，A 只有 0.2）。
+        # B: 0.50*0.8 + 0.25*0.5 + 0.20*0.5 + 0.05*0.9 = 0.40+0.125+0.10+0.045
+        # A: 0.50*0.2 + 0.25*0.8 + 0.20*0.5 + 0.05*0.6 = 0.10+0.20+0.10+0.03
         self.assertEqual(list(out["code"]), ["B", "A"])
-        self.assertAlmostEqual(out.iloc[0]["score"], 0.64, places=6)
-        self.assertAlmostEqual(out.iloc[1]["score"], 0.55, places=6)
+        self.assertAlmostEqual(out.iloc[0]["score"], 0.67, places=6)
+        self.assertAlmostEqual(out.iloc[1]["score"], 0.43, places=6)
+        self.assertTrue(bool(out.iloc[0]["_buyable"]))
+        self.assertFalse(bool(out.iloc[1]["_buyable"]))
 
     def _conflict_map_for(self, codes: list[str]):
         def fake_list_signals(limit=300, mode=None, **kw):
