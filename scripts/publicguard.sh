@@ -2,12 +2,13 @@
 # publicguard.sh — 关闭公网到本机的 IPv6 入站（TCP），只放行内网 / Tailscale / WireGuard / 本机。
 #
 # 用法：
-#   sudo bash scripts/publicguard.sh install    # 立即生效（带 15 分钟自动回滚保险）
-#   sudo bash scripts/publicguard.sh keep       # 外部验证通过后固化（取消保险）
+#   sudo bash scripts/publicguard.sh install --keep   # 一条命令装完并固化（推荐）
+#   sudo bash scripts/publicguard.sh install          # 立即生效（带 30 分钟自动回滚保险）
+#   sudo bash scripts/publicguard.sh keep             # 外部验证通过后固化（取消保险）
 #   sudo bash scripts/publicguard.sh status
-#   sudo bash scripts/publicguard.sh rollback   # 立刻撤掉，回到安装前
-#   sudo bash scripts/publicguard.sh test       # 只做语法检查，不落规则
-#   bash scripts/publicguard.sh render [文件]    # 只看规则内容（不需要 root）
+#   sudo bash scripts/publicguard.sh rollback         # 立刻撤掉，回到安装前
+#   sudo bash scripts/publicguard.sh test             # 只做语法检查，不落规则
+#   bash scripts/publicguard.sh render [文件]          # 只看规则内容（不需要 root）
 #
 # 背景：docker 短语法 "8890:8888" 会同时绑 0.0.0.0 和 [::]；家宽 IPv6 是公网可
 #       路由且路由器默认不做入站过滤，于是 11080/13128/8123/2283/8888/3000/5600
@@ -23,7 +24,7 @@
 #     `flush ruleset` 把 docker 运行时规则一起清掉。
 set -euo pipefail
 
-ROLLBACK_SECONDS="${PUBLICGUARD_ROLLBACK_SECONDS:-900}"
+ROLLBACK_SECONDS="${PUBLICGUARD_ROLLBACK_SECONDS:-1800}"
 # 家宽 IPv6 前缀；换宽带/重新拨号导致 PD 前缀变了就重跑 install（或传环境变量覆盖）
 LAN_V6="${PUBLICGUARD_LAN_V6:-240e:390:494d:1db0::/64}"
 TS_V6="${PUBLICGUARD_TS_V6:-fd7a:115c:a1e0::/48}"
@@ -116,6 +117,8 @@ UNIT
 
 do_install() {
   need_root "$@"; require_nft
+  local keep_now=0
+  for a in "$@"; do [ "$a" = "--keep" ] && keep_now=1; done
 
   echo "== 1/6 生成规则并做语法检查 =="
   gen_nft
@@ -166,7 +169,14 @@ $(nft list table inet publicguard 2>/dev/null)
 REPORT
   echo
   echo "完成。报告：/tmp/publicguard_report.txt"
-  echo "外部验证通过后执行：sudo bash $0 keep"
+  if [ "$keep_now" -eq 1 ]; then
+    echo
+    echo "== --keep：跳过人工确认，立即固化 =="
+    do_keep
+  else
+    echo "外部验证通过后执行：sudo bash $0 keep"
+    echo "（也可以下次直接用：sudo bash $0 install --keep，一条命令装完即固化）"
+  fi
 }
 
 do_keep() {
