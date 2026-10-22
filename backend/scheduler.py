@@ -6,7 +6,7 @@ import uuid
 from datetime import date, datetime, timezone, timedelta
 
 from backend.config import get_config
-from backend.feed import is_trading_day
+from backend.feed import get_realtime_price, is_trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -343,9 +343,18 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             if mode == "sim" and passed and signal.action != Action.HOLD:
                 with order_lock:
                     if signal.action == Action.BUY:
-                        price = signal.target_price or 1.0
-                        qty = risk.calc_buy_quantity(code, price, itype)
-                        paper.place_order(sig_id, code, signal.action, qty)
+                        # 模型不一定会给 target_price。原来这里回落到 1.0 —— 那是
+                        # 按「每份 1 元」算数量，再用真实价成交，实际占用资金会是
+                        # 仓位上限的若干倍（ETF 越贵倍数越大）。宁可不下单，也不
+                        # 能用假价格算出一个假数量。
+                        price = signal.target_price or get_realtime_price(code) or 0
+                        qty = risk.calc_buy_quantity(code, price, itype) if price > 0 else 0
+                        if qty > 0:
+                            paper.place_order(sig_id, code, signal.action, qty)
+                        else:
+                            logger.warning(
+                                "[%s] %s 没有可用价格（target_price=%s，现价=%s），本次不下单",
+                                mode, code, signal.target_price, price)
                     elif signal.action == Action.SELL:
                         qty = _get_available_qty(code)
                         paper.place_order(sig_id, code, signal.action, qty)

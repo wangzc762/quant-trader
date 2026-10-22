@@ -140,6 +140,36 @@ class SimBuySizingTest(unittest.TestCase):
             qty = eng.calc_buy_quantity("600519", 10.0)
         self.assertEqual(qty, int(1_000_000 * 0.2 / 10.0 / 100) * 100)
 
+    def test_zero_price_returns_zero_instead_of_dividing(self):
+        """没有价格时返回 0 股，而不是抛 ZeroDivisionError。
+
+        调用方（scheduler）以前会在模型没给 target_price 时回落到 1.0 元，
+        按 1 元算数量、按真实价成交 —— 实际占用资金是仓位上限的数倍。
+        现在两边都堵上了：这里返回 0，调用方也不再用假价格。
+        """
+        eng = RiskEngine()
+        eng.position_mode = "pct"
+        for bad in (0, 0.0, None, -1.0):
+            self.assertEqual(eng.calc_buy_quantity("600519", bad), 0,
+                             f"价格 {bad!r} 时不该算出数量")
+
+    def test_atr_mode_zero_price_falls_through_to_zero(self):
+        from unittest.mock import patch
+        eng = RiskEngine()
+        eng.position_mode = "atr"
+        with patch("backend.engine.risk.storage.get_account",
+                   return_value={"cash": 1_000_000.0}), \
+                patch.object(RiskEngine, "_calc_total_assets", return_value=1_000_000.0):
+            self.assertEqual(eng.calc_buy_quantity("600519", 0.0), 0)
+
+    def test_scheduler_never_sizes_with_placeholder_price(self):
+        """钉住调用方：不允许再出现 `target_price or 1.0` 这种假价格兜底。"""
+        from pathlib import Path
+        src = Path(__file__).resolve().parents[1] / "scheduler.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("signal.target_price or 1.0", text)
+        self.assertIn("get_realtime_price(code)", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

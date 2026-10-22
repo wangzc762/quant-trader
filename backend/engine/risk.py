@@ -105,6 +105,13 @@ class RiskEngine:
     def calc_buy_quantity(self, stock_code: str, price: float,
                           instrument_type: str | None = None) -> int:
         """计算在仓位限制内最多可买多少股（取整到手）。"""
+        if not price or float(price) <= 0:
+            # 没有价格就没有数量。以前这里会直接除，价格 0 抛 ZeroDivisionError
+            # 把整轮分析打成「分析异常」；价格缺失时更要命的是没人发现。
+            logger.warning("calc_buy_quantity: %s 没有有效价格（%s），按 0 股处理",
+                           stock_code, price)
+            return 0
+
         if self.position_mode == "atr":
             qty = self._calc_buy_qty_atr(stock_code, price, instrument_type)
             if qty is not None:
@@ -133,6 +140,8 @@ class RiskEngine:
                            instrument_type: str | None = None) -> int | None:
         """ATR 模式仓位：每笔风险 = capital × atr_risk_pct，quantity = risk / ATR。"""
         from backend.engine.qbot_strategies import calc_atr
+        if not price or float(price) <= 0:
+            return None                     # 交给调用方按 0 股处理
         code = stock_code.split(".")[0].zfill(6)
         atr = calc_atr(code, instrument_type)
         if not atr or atr <= 0:
