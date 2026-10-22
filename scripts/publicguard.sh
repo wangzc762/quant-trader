@@ -38,13 +38,22 @@ need_root() { [ "$(id -u)" -eq 0 ] || { echo "需要 root：sudo bash $0 $*" >&2
 require_nft() { command -v nft >/dev/null || { echo "找不到 nft，先装 nftables" >&2; exit 1; }; }
 
 gen_nft() {
+  # nft 的 interval 集合不允许元素互为子集（会报 "conflicting intervals"），
+  # 而 Tailscale 的 fd7a::/48 本来就在 fc00::/7（ULA）里面。所以只有当地址
+  # 不属于 ULA 时才额外加进去。
+  local elems="::1/128, fe80::/10, fc00::/7, ${LAN_V6}"
+  case "$TS_V6" in
+    fc*|fd*) : ;;                    # ULA，已被 fc00::/7 覆盖
+    *) elems="${elems}, ${TS_V6}" ;;
+  esac
+
   cat > "$NFT_FILE" <<NFT
 # 由 scripts/publicguard.sh 生成，请勿手改（前缀变了重跑 install）
 table inet ${TABLE} {
   set trusted_v6 {
     type ipv6_addr
     flags interval
-    elements = { ::1/128, fe80::/10, fc00::/7, ${LAN_V6}, ${TS_V6} }
+    elements = { ${elems} }
   }
 
   chain prerouting {
@@ -53,10 +62,11 @@ table inet ${TABLE} {
   }
 
   chain v6_inbound {
-    # 内网 / 链路本地 / ULA / Tailscale 放行
+    # 内网 / 链路本地 / ULA（含 Tailscale）放行
     ip6 saddr @trusted_v6 accept
-    # ICMPv6 必需（NDP、PMTU）
-    icmpv6 accept
+    # ICMPv6 必需（NDP、PMTU）。不能写成 `icmpv6 accept`——icmpv6 是
+    # 需要字段比较的表达式，裸用会报 "syntax error, unexpected accept"。
+    meta l4proto ipv6-icmp accept
     # 已建立的连接（本机发起的出站回包）
     ct state established,related accept
     # 其余公网来源的 TCP 入站一律丢弃；UDP 不动，避免切断 VPN 直连
@@ -109,7 +119,11 @@ do_install() {
 
   echo "== 1/6 生成规则并做语法检查 =="
   gen_nft
-  nft -c -f "$NFT_FILE"
+  if ! nft -c -f "$NFT_FILE"; then
+    echo "语法检查失败，未做任何改动。规则文件内容如下（$NFT_FILE）：" >&2
+    cat "$NFT_FILE" >&2
+    exit 1
+  fi
   echo "   OK：$NFT_FILE"
 
   echo "== 2/6 生成应用脚本与 systemd 单元 =="
