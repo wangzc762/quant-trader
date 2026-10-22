@@ -64,7 +64,7 @@ table inet ${TABLE} {
   chain v6_inbound {
     # 内网 / 链路本地 / ULA（含 Tailscale）放行
     ip6 saddr @trusted_v6 accept
-    # ICMPv6 必需（NDP、PMTU）。不能写成 `icmpv6 accept`——icmpv6 是
+    # ICMPv6 必需（NDP、PMTU）。不能写成裸的 icmpv6 accept —— icmpv6 是
     # 需要字段比较的表达式，裸用会报 "syntax error, unexpected accept"。
     meta l4proto ipv6-icmp accept
     # 已建立的连接（本机发起的出站回包）
