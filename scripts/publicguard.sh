@@ -171,15 +171,22 @@ REPORT
 
 do_keep() {
   need_root "$@" || true
-  systemctl stop "${TIMER_UNIT}.timer" >/dev/null 2>&1 || true
+  # systemd-run --on-active 会同时造出 .timer 和 .service 两个 transient 单元，
+  # 只 stop timer 有时留不住（服务已经在队列里），两个都停才稳妥。
+  systemctl stop "${TIMER_UNIT}.timer" "${TIMER_UNIT}.service" >/dev/null 2>&1 || true
   systemctl reset-failed "${TIMER_UNIT}.service" "${TIMER_UNIT}.timer" >/dev/null 2>&1 || true
   systemctl enable publicguard.service >/dev/null 2>&1 || true
-  echo "已固化：回滚保险取消，publicguard.service = $(systemctl is-active publicguard.service)"
+  if nft list table inet "${TABLE}" >/dev/null 2>&1; then
+    echo "已固化：回滚保险取消，规则在位，publicguard.service = $(systemctl is-active publicguard.service)"
+  else
+    echo "警告：规则表 inet ${TABLE} 不存在（可能已被回滚），请重新执行 install" >&2
+    exit 1
+  fi
 }
 
 do_rollback() {
   need_root "$@" || true
-  systemctl stop "${TIMER_UNIT}.timer" >/dev/null 2>&1 || true
+  systemctl stop "${TIMER_UNIT}.timer" "${TIMER_UNIT}.service" >/dev/null 2>&1 || true
   systemctl reset-failed "${TIMER_UNIT}.service" "${TIMER_UNIT}.timer" >/dev/null 2>&1 || true
   systemctl disable --now publicguard.service >/dev/null 2>&1 || true
   nft delete table inet "${TABLE}" 2>/dev/null || true
