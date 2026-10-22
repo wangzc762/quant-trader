@@ -397,9 +397,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     logger.info(f"[{mode}] 盘前分析完成")
     if analysis_errors:
         raise RuntimeError(f"分析不完整：{len(analysis_errors)}/{len(all_stocks)} 只标的失败")
+    # 止损/止盈扫描账本一并带回：模拟盘与实盘同口径，缺价/缺成本要能被看见，
+    # 否则「今天没触发止损」和「今天压根没扫到」在台账里长得一样。
     return {"skipped": False, "analyzed": len(all_stocks),
             "failed": len(analysis_errors), "signals": len(collected_signals),
-            "screened": bool(do_screen)}
+            "screened": bool(do_screen),
+            "stop_scan": dict(getattr(risk, "stop_scan", {}) or {})}
 
 
 def run_post_market():

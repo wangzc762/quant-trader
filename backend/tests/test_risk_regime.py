@@ -99,5 +99,47 @@ class PositionScaleTest(unittest.TestCase):
         self.assertEqual(qty, 0)
 
 
+class SimBuySizingTest(unittest.TestCase):
+    """模拟盘买入量：仓位上限之外还要受现金约束。
+
+    仓位上限是「占总资产多少」，满仓时总资产看起来依然很多，但现金已经不够。
+    实盘 `calc_buy_quantity_real` 有 min(max_amount, available_cash)，模拟盘
+    原来漏了 —— 会下一笔必被「资金不足」拒掉的大单，而信号上写着「买入」。
+    """
+
+    def setUp(self):
+        from backend.engine import market_regime
+        self._regime = market_regime.get_regime
+        market_regime.get_regime = lambda force=False: {
+            "regime": "进攻", "allow_buy": True, "position_scale": 1.0,
+            "reason": "测试"}
+
+    def tearDown(self):
+        from backend.engine import market_regime
+        market_regime.get_regime = self._regime
+
+    def test_cash_cap_applies_when_fully_invested(self):
+        from unittest.mock import patch
+        eng = RiskEngine()
+        eng.position_mode = "pct"
+        eng.max_position_pct = 0.2
+        with patch("backend.engine.risk.storage.get_account",
+                   return_value={"cash": 0.0}), \
+                patch.object(RiskEngine, "_calc_total_assets", return_value=1_000_000.0):
+            self.assertEqual(eng.calc_buy_quantity("600519", 10.0), 0,
+                             "现金为 0 时不能再算出一笔买单")
+
+    def test_normal_case_uses_position_cap(self):
+        from unittest.mock import patch
+        eng = RiskEngine()
+        eng.position_mode = "pct"
+        eng.max_position_pct = 0.2
+        with patch("backend.engine.risk.storage.get_account",
+                   return_value={"cash": 1_000_000.0}), \
+                patch.object(RiskEngine, "_calc_total_assets", return_value=1_000_000.0):
+            qty = eng.calc_buy_quantity("600519", 10.0)
+        self.assertEqual(qty, int(1_000_000 * 0.2 / 10.0 / 100) * 100)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

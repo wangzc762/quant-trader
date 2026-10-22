@@ -120,6 +120,12 @@ class RiskEngine:
             already = pos["quantity"] * pos["cost_price"]
             max_amount = max(max_amount - already, 0)
 
+        # 仓位上限是「占总资产多少」，不是「能拿多少钱买」：满仓时总资产还很大，
+        # 但现金已经不够了。实盘 `calc_buy_quantity_real` 有 min(max_amount,
+        # available_cash) 这一步，模拟盘原来漏了 —— 于是会下一笔必被资金不足
+        # 拒掉的大单，信号上却显示「买入」。
+        max_amount = min(max_amount, float(account.get("cash") or 0))
+
         quantity = int(max_amount / price / 100) * 100
         return quantity
 
@@ -423,22 +429,39 @@ class RiskEngine:
     # ── 模拟盘：止损止盈 ─────────────────────────────────────────────────────
 
     def generate_stop_signals(self) -> list[Signal]:
-        """检查所有持仓，生成止损/止盈信号。"""
+        """检查所有持仓，生成止损/止盈信号（模拟盘）。
+
+        与实盘 `generate_stop_signals_real` 同口径：取不到现价或成本异常不静默
+        跳过（那意味着「这只不监控了」，而盘中任务照样报 ok），扫描账本记在
+        `self.stop_scan` 里，由调用方写进阶段明细。
+        """
         positions = storage.list_positions()
+        self.stop_scan = {"holdings": len(positions or []), "priced": 0,
+                          "unpriced": [], "cost_missing": []}
         if not positions:
             return []
 
-        codes = [p["stock_code"] for p in positions]
-        prices = get_batch_prices(codes)
+        codes = [str(p.get("stock_code", "")) for p in positions if p.get("stock_code")]
+        prices = get_batch_prices(codes) if codes else {}
         signals = []
 
         for pos in positions:
-            code = pos["stock_code"]
-            price = prices.get(code.split(".")[0])
-            if not price:
+            code = str(pos.get("stock_code", ""))
+            if not code:
                 continue
+            try:
+                cost = float(pos.get("cost_price") or 0)
+            except (TypeError, ValueError):
+                cost = 0.0
+            if cost <= 0:
+                self.stop_scan["cost_missing"].append(code)
+                continue
+            price = prices.get(code.split(".")[0])
+            if not price or price <= 0:
+                self.stop_scan["unpriced"].append(code)
+                continue
+            self.stop_scan["priced"] += 1
 
-            cost = pos["cost_price"]
             pnl_pct = (price - cost) / cost
 
             stop_line = self._get_stop_line(code, cost)
@@ -461,6 +484,15 @@ class RiskEngine:
                     confidence=1.0, risk_score=0.2,
                     reasoning=reason, passed_risk=True,
                 ))
+        if self.stop_scan["unpriced"]:
+            logger.warning("[STOP] %d/%d 只持仓取不到现价，本次无法判断止损/止盈：%s",
+                           len(self.stop_scan["unpriced"]),
+                           self.stop_scan["holdings"],
+                           "、".join(self.stop_scan["unpriced"][:6]))
+        if self.stop_scan["cost_missing"]:
+            logger.warning("[STOP] %d 只持仓成本价异常，已跳过止损/止盈判断：%s",
+                           len(self.stop_scan["cost_missing"]),
+                           "、".join(self.stop_scan["cost_missing"][:6]))
         return signals
 
     def _get_stop_line(self, code: str, cost_price: float) -> float:

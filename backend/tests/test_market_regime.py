@@ -98,6 +98,53 @@ class RegimeTest(unittest.TestCase):
         self.assertIn("MA20", r["reason"])
 
 
+class StaleSourceTest(unittest.TestCase):
+    """指数源全挂时沿用过期库存 —— 结论可以给，但必须自曝其短。
+
+    过期三天的库存算出来的「防御」和今天真实的大盘是两件事。原来的实现只
+    打一行 info，`degraded` 仍是 False，看门狗与前端都看不见。
+    """
+
+    def setUp(self):
+        mr._cache = None
+        mr._degraded_warned = False
+        mr._stale_warned = False
+        self._load = mr._load_bars
+        self._breadth = mr._breadth
+        mr._breadth = lambda: None
+
+    def tearDown(self):
+        mr._load_bars = self._load
+        mr._breadth = self._breadth
+        mr._cache = None
+        mr._stale_warned = False
+
+    def test_stale_source_marks_degraded(self):
+        mr._load_bars = lambda: (_bars([4000 - i * 8 for i in range(90)]), "库存(过期)")
+        r = mr.get_regime(force=True)
+        self.assertTrue(r["degraded"], "过期库存必须标记 degraded")
+        self.assertTrue(r["stale"])
+        self.assertIn("过期库存", r["reason"])
+        # 档位本身不改：数据坏了就乱改闸门比不改更危险
+        self.assertEqual(r["regime"], "防御")
+        self.assertFalse(r["allow_buy"])
+
+    def test_fresh_source_is_not_degraded(self):
+        mr._load_bars = lambda: (_bars([4000 - i * 8 for i in range(90)]), "新浪")
+        r = mr.get_regime(force=True)
+        self.assertFalse(r["degraded"])
+        self.assertNotIn("stale", r)
+
+    def test_stale_warning_only_once(self):
+        mr._load_bars = lambda: (_bars([4000 - i * 8 for i in range(90)]), "库存(过期)")
+        with self.assertLogs("backend.engine.market_regime", level="WARNING") as cm:
+            mr.get_regime(force=True)
+            mr._cache = None
+            mr.get_regime(force=True)
+        hits = [line for line in cm.output if "过期指数库存" in line]
+        self.assertEqual(len(hits), 1, f"应只提醒一次，实际 {len(hits)} 次")
+
+
 class BreadthTest(unittest.TestCase):
     """市场宽度只降级不升级：普跌时即便指数走好也要压档或防御。"""
 

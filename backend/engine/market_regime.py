@@ -31,6 +31,7 @@ CACHE_TTL = 1800
 _lock = threading.Lock()
 _cache: tuple | None = None       # (regime dict, ts)
 _degraded_warned = False          # 指数数据缺失的 warning 只打一次
+_stale_warned = False             # 「用的过期库存」warning 也只打一次
 
 # 判定阈值
 MA_SHORT, MA_LONG = 20, 60
@@ -210,10 +211,29 @@ def get_regime(force: bool = False) -> dict:
          "close": round(close, 2), "ma20": round(ma_s, 2), "ma60": round(ma_l, 2),
          "drawdown_pct": round(drawdown * 100, 2), "degraded": False,
          "breadth": round(breadth, 3) if breadth is not None else None}
+    # 「顺着过期库存算出来的防御/进攻」和「今天真实的大盘」是两件事：前者可能
+    # 已经失真三天，但下游只看到一个 allow_buy。标成 degraded 让看门狗与前端
+    # 都能看见，同时不改 allow_buy —— 数据坏掉时乱改闸门比不改更危险。
+    if source == "库存(过期)":
+        r["degraded"] = True
+        r["stale"] = True
+        r["reason"] += (f"；注意：指数行情取自过期库存（最后 {bars[-1]['date']}），"
+                        f"大盘判断可能已失真")
+        _warn_stale(bars[-1]["date"])
     with _lock:
         _cache = (r, time.time())
     _degraded_warned = False
     return r
+
+
+def _warn_stale(last_date: str) -> None:
+    """过期库存只提醒一次，避免每轮缓存刷新刷一行 warning。"""
+    global _stale_warned
+    if _stale_warned:
+        return
+    _stale_warned = True
+    logger.warning("大盘择时用了过期指数库存（最后 %s）：所有指数源都不可用，"
+                   "按均线/回撤算出的档位可能已失真，务必检查 000300 行情源", last_date)
 
 
 def _warn_degraded(rows: int, source: str) -> None:

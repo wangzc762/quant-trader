@@ -367,5 +367,75 @@ class StopScanTest(unittest.TestCase):
         self.assertIn("risk:stop_unpriced:real", resolved)
 
 
+class SimStopScanTest(unittest.TestCase):
+    """模拟盘的止损扫描也要记账 —— 与实盘同口径。
+
+    原来的模拟盘 `if not price: continue` 静默跳过：那只持仓既不会被止损，
+    也不会在台账里留下任何痕迹，等于「今天没触发止损」和「今天没扫到」长得
+    一模一样。
+    """
+
+    def _positions(self):
+        return [
+            {"stock_code": "600519", "cost_price": 1500.0, "quantity": 100},
+            {"stock_code": "000858", "cost_price": 150.0, "quantity": 200},
+        ]
+
+    def test_unpriced_position_is_recorded(self):
+        with patch("backend.engine.risk.storage.list_positions",
+                   return_value=self._positions()), \
+                patch("backend.engine.risk.get_batch_prices",
+                      return_value={"600519": 1400.0}):
+            engine = RiskEngine()
+            engine.generate_stop_signals()
+        self.assertEqual(engine.stop_scan["holdings"], 2)
+        self.assertEqual(engine.stop_scan["priced"], 1)
+        self.assertEqual(engine.stop_scan["unpriced"], ["000858"])
+
+    def test_cost_missing_is_recorded(self):
+        positions = [{"stock_code": "600519", "cost_price": 0, "quantity": 100}]
+        with patch("backend.engine.risk.storage.list_positions", return_value=positions), \
+                patch("backend.engine.risk.get_batch_prices", return_value={}):
+            engine = RiskEngine()
+            engine.generate_stop_signals()
+        self.assertEqual(engine.stop_scan["cost_missing"], ["600519"])
+        self.assertEqual(engine.stop_scan["unpriced"], [])
+
+    def test_garbage_cost_does_not_crash(self):
+        """成本价是字符串垃圾时不能把整轮扫描炸掉（原来会 TypeError）。"""
+        positions = [{"stock_code": "600519", "cost_price": "abc", "quantity": 100}]
+        with patch("backend.engine.risk.storage.list_positions", return_value=positions), \
+                patch("backend.engine.risk.get_batch_prices",
+                      return_value={"600519": 1500.0}):
+            engine = RiskEngine()
+            self.assertEqual(engine.generate_stop_signals(), [])
+        self.assertEqual(engine.stop_scan["cost_missing"], ["600519"])
+
+    def test_stop_loss_still_fires(self):
+        """加了账本不能改变行为：跌破止损线照样出卖出信号。"""
+        positions = [{"stock_code": "600519", "cost_price": 100.0, "quantity": 100}]
+        with patch("backend.engine.risk.storage.list_positions", return_value=positions), \
+                patch("backend.engine.risk.get_batch_prices",
+                      return_value={"600519": 80.0}):
+            engine = RiskEngine()
+            engine.stop_loss_mode = "pct"
+            engine.stop_loss_pct = 0.08
+            sigs = engine.generate_stop_signals()
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0].action, Action.SELL)
+        self.assertEqual(engine.stop_scan["priced"], 1)
+
+    def test_empty_positions_scans_nothing(self):
+        with patch("backend.engine.risk.storage.list_positions", return_value=[]):
+            engine = RiskEngine()
+            self.assertEqual(engine.generate_stop_signals(), [])
+        self.assertEqual(engine.stop_scan["holdings"], 0)
+
+    def test_pre_market_result_carries_the_scan(self):
+        """扫描账本要回到 run_pre_market 的返回值里，否则只存在日志里。"""
+        src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
+        self.assertIn('"stop_scan": dict(getattr(risk, "stop_scan", {}) or {})', src)
+
+
 if __name__ == "__main__":
     unittest.main()
