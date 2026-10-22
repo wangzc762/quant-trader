@@ -17,6 +17,65 @@ _OPENAI_COMPAT = {"kimi", "minimax", "siliconflow", "openrouter",
                   "aihubmix", "qianfan", "oneapi", "opencode"}
 
 
+class _NoopSituationMemory:
+    """TradingAgents 长期记忆的空实现。
+
+    记忆依赖 embeddings：bull/bear 反思每轮辩论都会 ``get_memories()`` 一次、
+    ``add_situations()`` 一次。当前 LLM 网关（opencode zen）没有 ``/embeddings``
+    （实测 403），真实现每次都要发一个注定失败的 HTTP 请求，再打一条 ERROR 和
+    一条 WARNING，最后返回零向量 —— 结果本来就是「没有记忆」。
+
+    这里直接把「没有记忆」实现出来：行为等价，但省掉一次深度分析里十几次失败
+    调用和日志噪音。网关哪天提供 embeddings 了，把 ``analysis.ta_memory`` 打开
+    就能用回真实现。
+    """
+
+    disabled_reason = "analysis.ta_memory=false"
+
+    def __init__(self, name: str = "memory", config: Optional[dict] = None):
+        self.name = name
+        self.config = config or {}
+
+    def get_memories(self, current_situation, n_matches: int = 1) -> list:
+        return []
+
+    def add_situations(self, situations_and_advice) -> None:
+        return None
+
+    def get_embedding_config_status(self) -> dict:
+        return {"enabled": False, "reason": self.disabled_reason}
+
+    def get_cache_info(self) -> dict:
+        return {"collection_count": 0, "enabled": False}
+
+
+def _install_noop_memory(module) -> bool:
+    """把模块里的 FinancialSituationMemory 换成空实现（幂等）。"""
+    if getattr(module, "_quant_noop_memory", False):
+        return False
+    module.FinancialSituationMemory = _NoopSituationMemory
+    module._quant_noop_memory = True
+    return True
+
+
+def _maybe_disable_ta_memory(module) -> bool:
+    """按配置决定是否关掉 TradingAgents 的长期记忆。
+
+    默认关：网关没有 embeddings，开着只会产出空记忆 + 满屏 ERROR。
+    返回是否真的做了替换。
+    """
+    enabled = bool(get_config().get("analysis", {}).get("ta_memory", False))
+    if enabled:
+        return False
+    installed = _install_noop_memory(module)
+    if installed:
+        logger.info(
+            "TradingAgents 长期记忆已关闭（analysis.ta_memory=false）："
+            "当前 LLM 网关不提供 /embeddings，开着只会得到空记忆和 ERROR 噪音"
+        )
+    return installed
+
+
 def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                   instrument_type: Optional[str] = None) -> Signal:
     """
@@ -47,6 +106,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     try:
         from tradingagents.graph.trading_graph import TradingAgentsGraph
         from tradingagents.graph.signal_processing import SignalProcessor
+        # 记忆开关必须在构造 Graph 之前决定：构造时就会建 bull/bear memory。
+        # 用 sys.modules 取已加载的模块，避免再写一次 livereload 之外的 import 路径
+        # （测试里 tradingagents 是打桩进 sys.modules 的）。
+        _tg_module = sys.modules.get("tradingagents.graph.trading_graph")
+        if _tg_module is not None:
+            _maybe_disable_ta_memory(_tg_module)
         from backend.engine import ta_data_bridge
         ta_data_bridge.install()
         if ta_data_bridge.is_etf(stock_code):

@@ -242,50 +242,88 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
 #  第 2 层 ─ LLM 批量新闻研判
 # ═══════════════════════════════════════════════════════════════════════
 
-def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
-    """
-    把所有 top_n 候选的新闻标题打包成 **一个** prompt 发给 LLM，
-    返回 ``{code: {"sentiment", "risk_flag", "summary"}}``。
+# 一次 LLM 调用覆盖多少只标的。15 只挤在一个 prompt 时，模型输出会被截断
+# （2026-10-22 实测「Unterminated string starting at: line 4 column 72」），
+# 整批研判直接作废、当天所有候选都没有舆情因子。拆小 + 逐块容错更可靠。
+_NEWS_BATCH_SIZE = 8
+_NEWS_BATCH_ATTEMPTS = 2
 
-    如果 LLM 不可用或调用失败，返回空 dict（不影响选股流程）。
-    """
-    if not candidates:
-        return {}
 
-    # ── 拼装新闻块 ──────────────────────────────────────────────
-    news_blocks: list[str] = []
-    valid_codes: list[str] = []
+def _strip_json_fence(text: str) -> str:
+    """去掉模型习惯性加的 ```json ... ``` 包裹。"""
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text or "")
+    if fence:
+        return fence.group(1).strip()
+    return (text or "").strip()
 
-    for c in candidates:
-        code = str(c.get("code", "")).split(".")[0].zfill(6)
-        name = c.get("name", code)
-        headlines = c.get("news_headlines") or []
 
-        # 如果候选里没有预先拉好的标题，现拉
-        if not headlines:
-            try:
-                result = score_news_sentiment(code, c.get("instrument_type"))
-                headlines = result.get("headlines", [])
-            except Exception:
-                pass
-
-        if not headlines:
+def _iter_json_objects(text: str):
+    """从可能被截断的 JSON 文本里逐个抠出完整的 ``{...}``（正确处理字符串内的括号）。"""
+    depth = 0
+    start = -1
+    in_str = False
+    escape = False
+    for i, ch in enumerate(text):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
             continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            if depth:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    yield text[start:i + 1]
+                    start = -1
 
-        titles = "\n".join(
-            f"  - {h['title']}（{h.get('time', '')[:16]}）"
-            for h in headlines[:5]
-        )
-        news_blocks.append(f"【{code} {name}】\n{titles}")
-        valid_codes.append(code)
 
-    if not news_blocks:
-        return {}
+def _parse_news_items(content: str) -> list[dict]:
+    """把 LLM 输出解析成 item 列表，容忍 markdown 包裹与整体截断。
 
+    截断时不是整批作废，而是把已经完整的那些对象救回来 —— 15 只里救回 10 只，
+    好过一只都没有。
+    """
+    import json as _json
+
+    text = _strip_json_fence(content)
+    if not text:
+        return []
+
+    try:
+        data = _json.loads(text)
+    except (ValueError, TypeError):
+        data = None
+
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("data") or [data]
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+
+    recovered: list[dict] = []
+    for chunk in _iter_json_objects(text):
+        try:
+            obj = _json.loads(chunk)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            recovered.append(obj)
+    return recovered
+
+
+def _build_news_prompt(news_blocks: list[str], codes: list[str]) -> str:
     news_text = "\n\n".join(news_blocks)
-    prompt = (
+    return (
         f"你是一位专业的 A 股 / ETF 基金舆情分析师。\n"
-        f"以下是 {len(valid_codes)} 只候选标的的近期新闻标题，"
+        f"以下是 {len(codes)} 只候选标的的近期新闻标题，"
         f"请对每只做简短舆情判断。\n\n"
         f"{news_text}\n\n"
         f"请严格按以下 JSON 数组格式返回，不要输出其他内容：\n"
@@ -296,44 +334,109 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
         f"规则：\n"
         f"- sentiment 只能是「偏多」、「中性」或「偏空」\n"
         f"- risk_flag 仅在出现暴雷/退市/违规/重大利空时设 true\n"
-        f"- summary 聚焦核心判断，不超过 30 字"
+        f"- summary 聚焦核心判断，不超过 30 字\n"
+        f"- 每只标的必须输出一行，不要省略、不要加解释"
     )
 
-    try:
-        from backend.config import get_llm_config
-        from langchain_openai import ChatOpenAI
-        import json as _json
 
-        llm_cfg = get_llm_config()
-        llm = ChatOpenAI(
-            model=llm_cfg["quick_model"],
-            base_url=llm_cfg["base_url"],
-            api_key=llm_cfg["api_key"],
-            temperature=0.3,
-            max_tokens=2000,
-            default_headers=llm_cfg.get("extra_headers"),
+def _call_news_llm(prompt: str) -> str:
+    """跑一次新闻研判 LLM，返回原始文本（抽出来便于测试打桩）。"""
+    from backend.config import get_llm_config
+    from langchain_openai import ChatOpenAI
+
+    llm_cfg = get_llm_config()
+    llm = ChatOpenAI(
+        model=llm_cfg["quick_model"],
+        base_url=llm_cfg["base_url"],
+        api_key=llm_cfg["api_key"],
+        temperature=0.3,
+        max_tokens=2000,
+        default_headers=llm_cfg.get("extra_headers"),
+    )
+    return (llm.invoke(prompt).content or "")
+
+
+def _collect_news_blocks(candidates: list[dict]) -> list[tuple[str, str]]:
+    """把候选整理成 ``[(code, 新闻块)]``，没新闻的跳过。"""
+    blocks: list[tuple[str, str]] = []
+    for c in candidates:
+        code = str(c.get("code", "")).split(".")[0].zfill(6)
+        name = c.get("name", code)
+        headlines = c.get("news_headlines") or []
+
+        # 如果候选里没有预先拉好的标题，现拉
+        if not headlines:
+            try:
+                headlines = score_news_sentiment(
+                    code, c.get("instrument_type")).get("headlines", [])
+            except Exception:
+                pass
+
+        if not headlines:
+            continue
+
+        titles = "\n".join(
+            f"  - {h['title']}（{h.get('time', '')[:16]}）"
+            for h in headlines[:5]
         )
+        blocks.append((code, f"【{code} {name}】\n{titles}"))
+    return blocks
 
-        content = llm.invoke(prompt).content.strip()
 
-        # 去掉可能的 markdown ```json ... ``` 包裹
-        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", content)
-        if fence:
-            content = fence.group(1).strip()
+def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
+    """分批把所有候选的新闻标题发给 LLM，返回 ``{code: 研判}``。
 
-        items = _json.loads(content)
-        result: dict[str, dict] = {}
+    每批最多 ``_NEWS_BATCH_SIZE`` 只，失败重试一次；某批彻底失败只丢那几只，
+    不影响其他批次。全部失败返回空 dict（不影响选股流程）。
+    """
+    if not candidates:
+        return {}
+
+    blocks = _collect_news_blocks(candidates)
+    if not blocks:
+        return {}
+
+    result: dict[str, dict] = {}
+    failed_codes: list[str] = []
+
+    for i in range(0, len(blocks), _NEWS_BATCH_SIZE):
+        chunk = blocks[i:i + _NEWS_BATCH_SIZE]
+        codes = [code for code, _ in chunk]
+        prompt = _build_news_prompt([blk for _, blk in chunk], codes)
+
+        items: list[dict] = []
+        for attempt in range(1, _NEWS_BATCH_ATTEMPTS + 1):
+            try:
+                items = _parse_news_items(_call_news_llm(prompt))
+            except Exception as e:
+                logger.warning(
+                    "新闻批量研判调用失败（第 %d/%d 次，%d 只）: %s",
+                    attempt, _NEWS_BATCH_ATTEMPTS, len(codes), e)
+                items = []
+            if items:
+                break
+            logger.warning(
+                "新闻批量研判解析为空（第 %d/%d 次，%d 只：%s）",
+                attempt, _NEWS_BATCH_ATTEMPTS, len(codes), ",".join(codes))
+
+        if not items:
+            failed_codes.extend(codes)
+            continue
+
         for item in items:
-            c = str(item.get("code", "")).split(".")[0].zfill(6)
-            result[c] = {
+            code = str(item.get("code", "")).split(".")[0].zfill(6)
+            if code not in codes:
+                continue
+            result[code] = {
                 "sentiment": item.get("sentiment", "中性"),
                 "risk_flag": bool(item.get("risk_flag", False)),
                 "summary": str(item.get("summary", ""))[:60],
             }
 
-        logger.info("LLM 新闻研判完成，%d 只标的", len(result))
-        return result
-
-    except Exception as e:
-        logger.warning("LLM 新闻批量研判失败（不影响选股流程）: %s", e)
-        return {}
+    if failed_codes:
+        logger.warning(
+            "LLM 新闻研判未覆盖 %d/%d 只标的（%s），这些标的按无舆情处理",
+            len(failed_codes), len(blocks), ",".join(failed_codes[:10]))
+    if result:
+        logger.info("LLM 新闻研判完成，%d/%d 只标的", len(result), len(blocks))
+    return result

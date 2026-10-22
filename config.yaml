@@ -58,6 +58,14 @@ analysis:
   # 的决策 —— 每天省 5 只持仓 × 7 次推理模型调用。想全深度就改回 false。
   holdings_fast: true
 
+  # TradingAgents-CN 的长期记忆（bull/bear 的历史反思库）。
+  # 它靠 embeddings 检索：每轮辩论读一次、写一次。当前 LLM 网关（opencode zen）
+  # 没有 /embeddings 接口（实测 403），真实现每次分析会打十几条
+  # 「custom_openai embedding异常: 404」+「记忆功能降级，返回空向量」，
+  # 每次还白等一个失败请求 —— 结果本来就是空记忆，所以默认关掉。
+  # 以后换成带 embeddings 的厂商（或自建 embedding 服务）时改成 true 即可。
+  ta_memory: false
+
 account:
   initial_cash: 1000000       # 初始资金（元）
 
