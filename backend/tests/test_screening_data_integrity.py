@@ -28,6 +28,22 @@ def _sina_row(i: int) -> dict:
 class AmountBackfillTest(unittest.TestCase):
     """修复 1：当日成交额为 0/缺失时，用上一交易日已定稿成交额兜底。"""
 
+    def setUp(self):
+        """单测不许读生产 Mongo。
+
+        `_backfill_amount_from_bars` 有两个数据来源：bar_store 的定稿成交额、
+        以及每次选股落库的 `universe_amounts` 快照。两者都打桩成空，需要数据
+        的用例自己再 patch（内层 patch 覆盖外层），否则容器里跑测试会读到当天
+        真实的快照数据，用例时绿时红。
+        """
+        from backend.engine import bar_store, screener
+        for p in (patch.object(bar_store, "latest_settled_amounts",
+                               return_value={}),
+                  patch.object(screener, "_latest_universe_amounts",
+                               return_value={})):
+            p.start()
+            self.addCleanup(p.stop)
+
     def _df(self):
         return pd.DataFrame({
             "code": ["510050", "588000", "159915"],
