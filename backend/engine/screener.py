@@ -1029,8 +1029,88 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         "source_screened_at": [s.get("screened_at") for s in snapshots],
         "comparison": conclusion,
     }
+    # ── 门槛口径：多轮路径也必须带出去 ────────────────────────────
+    # 生产 `screening.deep_rounds=5`，实际走的就是这条多轮路径；而 buy_line /
+    # above_buy_line / min_factor_coverage / conditions 原来只在单轮路径里写。
+    # 结果就是页面永远拿不到「这一轮有没有一只可买」「哪条门槛被跳过」，
+    # 前端只能显示「15 只候选」这种看起来正常的数字。
+    stats = _gate_stats(final_out)
+    extra.update({
+        "buy_line": stats["buy_line"],
+        "above_buy_line": stats["above_buy_line"],
+        "min_factor_coverage": stats["min_factor_coverage"],
+        "blocked_by_coverage": stats["blocked_by_coverage"],
+    })
+    inherited = _inherit_screening_conditions(snapshots)
+    if inherited:
+        inherited["rounds"] = rounds
+        extra["conditions"] = inherited
+    if stats["no_tech"]:
+        logger.warning("选股（多轮）：%d 只候选没有技术分，无法判断是否越过买入线 %.2f",
+                       len(final_out), stats["buy_line"])
+    elif stats["above_buy_line"] == 0:
+        if stats["blocked_by_coverage"]:
+            logger.warning(
+                "选股（多轮）：%d 只候选里 %d 只技术分≥%.2f 但因子覆盖不足（<%.0f%%）；"
+                "最高技术分 %.3f",
+                len(final_out), stats["blocked_by_coverage"], stats["buy_line"],
+                stats["min_factor_coverage"] * 100, stats["tech_max"])
+        else:
+            logger.warning(
+                "选股（多轮）：%d 只候选没有一只技术分达到买入线 %.2f（最高 %.3f），"
+                "本轮分析只可能产出「持有」", len(final_out), stats["buy_line"],
+                stats["tech_max"])
     return _screening_doc_from_records(final_out, codes, mode, extra,
                                        ctx=ctx, deploy_cash_pct=deploy_cash_pct)
+
+
+def _gate_stats(rows: list[dict]) -> dict:
+    """从候选行算出「有几只可买 / 几只被覆盖率挡下 / 最高技术分」。
+
+    与单轮路径同一判据：技术分 ≥ BUY_MIN，且因子覆盖 ≥ MIN_FACTOR_COVERAGE。
+    """
+    try:
+        from backend.engine.signal_history import BUY_MIN
+    except Exception:  # pragma: no cover - 极端情况下的兜底
+        BUY_MIN = 0.6
+    above = 0
+    blocked = 0
+    techs = []
+    missing_cov = 0
+    for r in rows or []:
+        tech = _to_float(r.get("qbot_strategy_score"))
+        if tech is None:
+            continue
+        techs.append(tech)
+        if tech < BUY_MIN:
+            continue
+        cov = _to_float(r.get("qbot_factor_coverage"))
+        if cov is None:
+            # 没有覆盖率就别假装它覆盖够：按证据不足处理
+            missing_cov += 1
+            blocked += 1
+        elif cov < MIN_FACTOR_COVERAGE:
+            blocked += 1
+        else:
+            above += 1
+    return {
+        "buy_line": BUY_MIN,
+        "above_buy_line": above,
+        "blocked_by_coverage": blocked,
+        "min_factor_coverage": MIN_FACTOR_COVERAGE,
+        "tech_max": max(techs) if techs else 0.0,
+        "no_tech": not techs,
+        "missing_coverage": missing_cov,
+    }
+
+
+def _inherit_screening_conditions(snapshots: list[dict]) -> dict:
+    """把最后一轮有效快照的门槛条件（跳过的门槛/漏斗/universe 规模）带上来。"""
+    for snap in reversed(snapshots or []):
+        cond = snap.get("conditions")
+        if isinstance(cond, dict) and cond:
+            return dict(cond)
+    return {}
 
 
 def _fill_alloc_row(row: dict, it: dict, *, available_cash: float, total_assets: float,
