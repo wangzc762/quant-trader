@@ -56,6 +56,14 @@ class DailyReportAlertTest(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0].title, "今日日报没有运行")
 
+    def test_failed_run_is_critical_immediately(self):
+        store = _Store([_run("failed")])
+        got = rule_daily_report_incomplete(now=self._at(18, 0), store=store)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].title, "今日日报运行失败")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].title, "今日日报没有运行")
+
     def test_missing_run_at_1700_has_grace(self):
         got = rule_daily_report_incomplete(now=self._at(17, 5), store=_Store([]))
         self.assertEqual(got, [])

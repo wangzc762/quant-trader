@@ -500,6 +500,17 @@ def rule_daily_report_incomplete(now: Optional[datetime] = None,
             detail="%s 17:00 的 daily_report 没有任何运行记录" % today,
             context={"date": today, "missing": ["daily_report"], "failed": []},
         )]
+    if latest.get("status") == "failed":
+        # 单日失败此前要等 job:consecutive_failures 连续 3 天才出声。
+        return [Alert(
+            key="report:daily_incomplete",
+            severity=SEV_CRITICAL,
+            title="今日日报运行失败",
+            detail="%s 的 daily_report 状态 failed: %s" % (
+                today, (latest.get("error") or "")[:200]),
+            context={"date": today, "missing": [], "failed": ["daily_report"],
+                     "run_id": latest.get("run_id")},
+        )]
     if latest.get("status") != "partial":
         return []
 
