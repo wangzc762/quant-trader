@@ -463,6 +463,51 @@ def rule_post_market_incomplete(now: Optional[datetime] = None,
     )]
 
 
+def rule_daily_report_incomplete(now: Optional[datetime] = None,
+                                 store=None) -> list[Alert]:
+    """17:00 日报自己报 partial 时升一条告警。
+
+    日报把结论写进台账就结束了：没有对外查询接口，partial 也不会触发
+    `job:consecutive_failures`（那条只看 failed，且要连续 3 天）。结果就是
+    「今天某个阶段没跑」这件事实，只有主动点开运行记录才看得到 —— 和前面
+    修过的那些「证据生成了但没送到人手上」是同一类问题。
+    """
+    from backend import scheduler_store as st
+    st = store or st
+
+    now = now or datetime.now(SHANGHAI)
+    if now.hour < 17:
+        return []          # 日报 17:00 才跑，之前不判
+
+    today = now.strftime("%Y-%m-%d")
+    try:
+        runs = st.list_runs(job_id="daily_report", limit=5)
+    except Exception:
+        return []
+
+    latest = None
+    for r in runs:
+        started = r.get("started_at") or r.get("created_at") or ""
+        if started.startswith(today):
+            latest = r
+            break
+    if not latest or latest.get("status") != "partial":
+        return []
+
+    summary = latest.get("summary") or {}
+    missing = summary.get("missing") or []
+    failed = summary.get("failed") or []
+    return [Alert(
+        key="report:daily_incomplete",
+        severity=SEV_WARNING,
+        title="今日日报不完整：有阶段没跑或没跑成",
+        detail="缺失阶段: %s；失败阶段: %s" % (
+            "、".join(missing) or "无", "、".join(failed) or "无"),
+        context={"date": today, "missing": missing, "failed": failed,
+                 "run_id": latest.get("run_id")},
+    )]
+
+
 def rule_wrong_environment() -> list[Alert]:
     """MongoDB / 正式 MySQL 指向错误环境。
 
@@ -711,6 +756,7 @@ ALL_RULES = (
     rule_backup_failure,
     rule_upstream_breakers,
     rule_monthly_job_missed,
+    rule_daily_report_incomplete,
 )
 
 
