@@ -79,7 +79,7 @@ class BucketTest(unittest.TestCase):
         self.assertIn("低置信", _bucket(0.5))
 
 
-class FilterTest(unittest.TestCase):
+class ReviewFilterTest(unittest.TestCase):
 
     def test_mechanical_and_broken_excluded(self):
         self.assertFalse(_is_analysis_signal({"reasoning": "止损触发：跌破 ATR 线"}))

@@ -62,7 +62,7 @@ class SuspendTest(unittest.TestCase):
             metrics_store.get = real
 
 
-class RiskIntegrationTest(unittest.TestCase):
+class TradabilityRiskIntegrationTest(unittest.TestCase):
     """停牌要挡住买**和**卖 —— 这跟大盘择时不同，那个只挡新开仓。"""
 
     def _check(self, action):
