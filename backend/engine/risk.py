@@ -679,11 +679,51 @@ class RiskEngine:
         return daily_loss <= -self.max_daily_loss_pct
 
     def _calc_total_assets(self, cash: float) -> float:
+        """总资产 = 现金 + 持仓市值。市值三级取值，并且把「用的是哪一级」记下来。
+
+        原来只有一级：取不到现价就用 `cost_price` —— 成本价冒充市价，仓位上限
+        会因此偏大或偏小，而且一声不响（和 portfolio.get_portfolio 修过的是
+        同一类错误，那条路径修了，这条没修）。
+
+        另外原来看批价时传的是 `510050.SH` 这种带后缀的代码，而批量接口按 6 位
+        数字取键。一旦对不上，所有持仓都会退到成本价 —— 账面看起来完全正常。
+        """
         positions = storage.list_positions()
-        codes = [p["stock_code"] for p in positions]
-        prices = get_batch_prices(codes) if codes else {}
-        market_val = sum(p["quantity"] * prices.get(p["stock_code"].split(".")[0], p["cost_price"])
-                         for p in positions)
+        if not positions:
+            self.total_assets_basis = {"quote": [], "close": [], "cost": []}
+            return cash
+
+        codes = [_norm_code(p.get("stock_code")) for p in positions]
+        try:
+            prices = get_batch_prices(codes) or {}
+        except Exception as e:
+            logger.warning("总资产计算：批量行情失败（%s），改用历史收盘价", str(e)[:80])
+            prices = {}
+
+        basis = {"quote": [], "close": [], "cost": []}
+        market_val = 0.0
+        for p in positions:
+            code = _norm_code(p.get("stock_code"))
+            qty = float(p.get("quantity") or 0)
+            px = float(prices.get(code) or 0)
+            if px > 0:
+                market_val += qty * px
+                basis["quote"].append(code)
+                continue
+            close = _last_settled_close(code)
+            if close:
+                market_val += qty * close
+                basis["close"].append(code)
+                continue
+            market_val += qty * float(p.get("cost_price") or 0)
+            basis["cost"].append(code)
+        self.total_assets_basis = basis
+        if basis["close"] or basis["cost"]:
+            logger.warning(
+                "总资产计算：%d 只按最新定稿收盘计（%s），%d 只只能按成本价计（%s）"
+                " —— 仓位上限会因此偏差",
+                len(basis["close"]), basis["close"][:6],
+                len(basis["cost"]), basis["cost"][:6])
         return cash + market_val
 
     def _get_position(self, stock_code: str) -> Optional[dict]:
@@ -697,6 +737,18 @@ class RiskEngine:
 
 def _norm_code(code) -> str:
     return str(code or "").split(".")[0].zfill(6)
+
+
+def _last_settled_close(code: str) -> float | None:
+    """最近一个已定稿交易日的收盘价（现价取不到时的次优估值）。"""
+    try:
+        from backend.engine import bar_store
+        bars = bar_store.load_bars(code)
+        if bars is not None and len(bars):
+            return float(bars["close"].iloc[-1])
+    except Exception as e:
+        logger.debug("读 %s 的定稿收盘价失败: %s", code, e)
+    return None
 
 
 def _find_holding(holdings: list[dict], code_norm: str) -> dict | None:
