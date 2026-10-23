@@ -419,6 +419,15 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
             "rounds": doc.get("rounds"),
             "valid_rounds": doc.get("valid_rounds"),
             "comparison": doc.get("comparison"),
+            # 门槛口径必须随结果一起出去：只写进库不返回，前端就只能靠猜，
+            # 「15 只全可买」和「15 只全在买入线下面」在页面上长得一模一样。
+            "buy_line":            doc.get("buy_line"),
+            "above_buy_line":      doc.get("above_buy_line"),
+            "min_factor_coverage": doc.get("min_factor_coverage"),
+            "blocked_by_coverage": doc.get("blocked_by_coverage"),
+            "conditions":          doc.get("conditions") or {},
+            "result_status":       doc.get("result_status"),
+            "result_message":      doc.get("result_message"),
         }
         # E：当前现金单独字段，不复用历史 available_cash，历史记录不被改写
         eff_mode = mode or doc.get("mode")
@@ -507,6 +516,15 @@ def get_screening_by_id(screening_id: str) -> dict:
             "rounds": doc.get("rounds"),
             "valid_rounds": doc.get("valid_rounds"),
             "comparison": doc.get("comparison"),
+            # 门槛口径必须随结果一起出去：只写进库不返回，前端就只能靠猜，
+            # 「15 只全可买」和「15 只全在买入线下面」在页面上长得一模一样。
+            "buy_line":            doc.get("buy_line"),
+            "above_buy_line":      doc.get("above_buy_line"),
+            "min_factor_coverage": doc.get("min_factor_coverage"),
+            "blocked_by_coverage": doc.get("blocked_by_coverage"),
+            "conditions":          doc.get("conditions") or {},
+            "result_status":       doc.get("result_status"),
+            "result_message":      doc.get("result_message"),
         }
         # E：当前现金单独字段；历史快照永不随实时账户改写
         current_cash, current_cash_at = _current_cash(doc.get("mode"))
