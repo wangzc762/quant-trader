@@ -750,5 +750,53 @@ class NonRuleAlertIsNotAutoResolvedTest(_LedgerCase):
         self.assertEqual(al.active_alerts(), [], "emit 方显式 resolve 仍然有效")
 
 
+class ResolveAcrossProcessTest(_LedgerCase):
+    """告警恢复不能只认「本进程内存」。
+
+    2026-10-23 生产实测：`screening:no_candidates:real` 是探活进程抛出的，
+    调度进程调 resolve 时本进程 `_active` 里没有它，于是返回 []、库里状态不变，
+    面板上那条告警永远挂着。恢复判据必须同时看持久化状态。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._orig_sender = al._sender
+        al.set_sender(lambda batch: True)
+
+    def tearDown(self):
+        al.set_sender(self._orig_sender)
+        super().tearDown()
+
+    def _seed(self, key="screening:no_candidates:real"):
+        self.st.upsert_alerts([{
+            "key": key, "severity": al.SEV_WARNING, "title": "选股零候选（real）",
+            "detail": "全部过滤条件后剩余 0 只", "context": {"mode": "real"},
+            "created_at": "2026-10-23T09:18:45+08:00",
+        }])
+        return key
+
+    def test_resolve_clears_alert_only_persisted_by_another_process(self):
+        key = self._seed()
+        al._active.clear()
+        self.assertEqual([a["key"] for a in self.st.list_active_alerts()], [key])
+        self.assertEqual(al.resolve([key]), [key])
+        self.assertEqual(self.st.list_active_alerts(), [],
+                         "恢复必须落到持久化状态，否则告警永不消失")
+
+    def test_resolve_unknown_key_is_noop(self):
+        al._active.clear()
+        self.assertEqual(al.resolve(["nothing:here"]), [])
+
+    def test_resolve_leaves_other_alerts_alone(self):
+        key = self._seed()
+        other = "job:monthly_missed:chip_monthly_check:202610"
+        self.st.upsert_alerts([{"key": other, "severity": al.SEV_WARNING,
+                                "title": "月度任务漏跑", "detail": "",
+                                "context": {}, "created_at": ""}])
+        al._active.clear()
+        self.assertEqual(al.resolve([key]), [key])
+        self.assertEqual([a["key"] for a in self.st.list_active_alerts()], [other])
+
+
 if __name__ == "__main__":
     unittest.main()

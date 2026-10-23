@@ -283,8 +283,19 @@ def resolve(keys: list[str]) -> list[str]:
     """标记告警已恢复，返回被清除的 key。
 
     恢复也走一次通知，但不重复发「正常」消息 —— 只在确实有告警激活时发。
+
+    不能用「本进程内存里有没有」当唯一判据：告警可能是别的进程、或上一次启动
+    发出去的，那个进程内存里当然没有它。只看 `_active` 会让恢复变成静默空操作，
+    面板上那条告警永远不消失（2026-10-23 实测：零候选告警由探活进程抛出，调度
+    进程调 resolve 返回空列表、库里状态没变）。所以先按持久化状态对齐。
     """
-    recovered = [k for k in keys if k in _active]
+    _load_persisted_into_memory()
+    try:
+        from backend import scheduler_store as st
+        persisted = {a.get("key") for a in st.list_active_alerts()}
+    except Exception:
+        persisted = set()
+    recovered = [k for k in keys if k in _active or k in persisted]
     for k in recovered:
         _active.pop(k, None)
     try:
