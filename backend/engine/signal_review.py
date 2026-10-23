@@ -87,6 +87,19 @@ def _bucket(conf: float) -> str:
     return CONF_BUCKETS[-1][1]
 
 
+_EXEC_LABELS = ("filled", "rejected", "not_executed")
+
+
+def _exec_label(raw) -> str:
+    """成交状态归一：filled / rejected / not_executed / unknown。
+
+    unknown 是历史遗留（台账一开始没有 exec_status 列），不能当成「没成交」，
+    也不能当成「成交了」。
+    """
+    v = str(raw or "").strip().lower()
+    return v if v in _EXEC_LABELS else "unknown"
+
+
 def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
            save: bool = True) -> dict:
     """复盘最近 limit 条信号，返回统计并落库。"""
@@ -117,6 +130,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     by_action: dict[str, dict] = {}      # 动作 → 汇总
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
     by_mode: dict[str, dict] = {}        # 模式 → 汇总（模拟盘与实盘口径不同）
+    by_exec: dict[str, dict] = {}        # 成交状态 → 汇总（命中率是否代表真实战绩）
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
 
     for r in analyzed:
@@ -152,12 +166,16 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "bench_ret_pct": bench_ret, "excess_pct": excess, "beat": is_beat,
             "reasoning": str(r.get("reasoning") or "")[:60],
             "mode": str(r.get("mode") or "unknown"),
+            "exec_status": _exec_label(r.get("exec_status")),
         }
         m = by_mode.setdefault(rec["mode"], {"n": 0, "scored": 0, "hits": 0})
         m["n"] += 1
         if is_hit is not None:
             m["scored"] += 1
             m["hits"] += 1 if is_hit else 0
+            e = by_exec.setdefault(rec["exec_status"], {"scored": 0, "hits": 0})
+            e["scored"] += 1
+            e["hits"] += 1 if is_hit else 0
         if is_hit is True:
             hits.append(rec)
         elif is_hit is False:
@@ -195,6 +213,24 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
 
     total = len(hits) + len(misses)
     scored = hits + misses
+
+    def _ex(label: str):
+        agg = by_exec.get(label, {"scored": 0, "hits": 0})
+        n = agg["scored"]
+        return n, (round(agg["hits"] / n, 3) if n else None)
+
+    n_filled, hr_filled = _ex("filled")
+    n_rejected, hr_rejected = _ex("rejected")
+    n_never, hr_never = _ex("not_executed")
+    n_unknown, hr_unknown = _ex("unknown")
+    unexecuted = n_rejected + n_never
+    exec_caveat = None
+    if total and unexecuted:
+        exec_caveat = (
+            f"命中率按「信号日开盘价全额成交」计算；计入的 {total} 条里有 "
+            f"{unexecuted} 条实际未成交（模拟盘被拒 {n_rejected} 条、"
+            f"实盘根本没下单 {n_never} 条），这些条目既没有费用也没有滑点，"
+            f"命中率不代表真实战绩")
     beat_n = sum(1 for r in scored if r.get("beat") is not None)
     overall_excess = (round(sum(r["excess_pct"] for r in scored
                                 if r.get("excess_pct") is not None) / beat_n, 2)
@@ -236,6 +272,21 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         "by_confidence_basis": "仅买入/卖出（持有不判命中，不计入分档）",
         "by_confidence_scored": total,
         "hold_excluded": hold_excluded,
+        # 命中率是「假设全部成交」算出来的：实盘当前只出建议、模拟盘也会因资金/
+        # 可卖为 0 被拒。不把这些条目单独拆出来，「买入胜率 52%」就会被读成
+        # 真实战绩。
+        "execution": {
+            "filled": n_filled,
+            "rejected": n_rejected,
+            "not_executed": n_never,
+            "unknown": n_unknown,
+            "filled_hit_rate": hr_filled,
+            "rejected_hit_rate": hr_rejected,
+            "not_executed_hit_rate": hr_never,
+            "unexecuted": unexecuted,
+            "basis": "命中率按「信号日开盘价全额成交」计算，未成交条目不含费用与滑点",
+        },
+        "execution_caveat": exec_caveat,
         "recent": recent_5d,
     }
 

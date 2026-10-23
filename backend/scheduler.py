@@ -281,7 +281,11 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             sig_dict["mode"] = mode
             sig_dict["batch"] = batch_id
             _enrich_signal_decision(sig_dict, None, mode, portfolio_ctx)
-            storage.save_signal(sig_dict)
+            stop_sig_id = storage.save_signal(sig_dict)
+            # 实盘只出建议：止损卖出也必须在台账里写明「没有下单」。
+            _record_execution(sig_dict, stop_sig_id, None,
+                              "实盘模式不下单（仅生成建议）",
+                              status="not_executed")
             broadcast({"type": "signal", "data": sig_dict})
             collected_signals.append(sig_dict)
 
@@ -384,6 +388,13 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                         else:
                             logger.warning("[%s] %s 可卖数量为 0，本次不下单", mode, code)
                     _record_execution(sig_dict, sig_id, order, fallback)
+            elif mode == "real" and passed and signal.action != Action.HOLD:
+                # 实盘当前只出建议、不下单（execution_guard 里也是这么声明的）。
+                # 但「不下单」必须写进台账：否则复盘会把从未发生的交易
+                # 当成真实战绩算命中率。
+                _record_execution(sig_dict, sig_id, None,
+                                  "实盘模式不下单（仅生成建议）",
+                                  status="not_executed")
 
             if not passed:
                 result = f"风控拦截: {reason}"
@@ -692,7 +703,7 @@ def _get_available_qty(stock_code: str) -> int:
 
 
 def _record_execution(sig_dict: dict, sig_id: int, order: dict | None,
-                      fallback_reason: str) -> None:
+                      fallback_reason: str, status: str | None = None) -> None:
     """把撮合结果写回信号台账（风控通过 ≠ 成交）。
 
     `PaperEngine.place_order` 遇到涨停、资金不足、可卖为 0 时只返回 rejected，
@@ -701,7 +712,7 @@ def _record_execution(sig_dict: dict, sig_id: int, order: dict | None,
     """
     if not order:
         order = {"status": "rejected", "reason": fallback_reason}
-    status = order.get("status") or "unknown"
+    status = status or order.get("status") or "unknown"
     sig_dict["exec_status"] = status
     sig_dict["exec_reason"] = order.get("reason")
     if sig_id:
