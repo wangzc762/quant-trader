@@ -272,6 +272,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     from backend.engine.analysis_logger import ensure_attached
     order_lock = threading.Lock()   # 撮合下单串行化，防止并行时资金竞态
 
+    def _error_signal(code: str, reason: str) -> dict:
+        """分析失败也要进台账：否则邮件/复盘里这只标的凭空消失。"""
+        return _build_error_signal(code, reason, mode, batch_id)
+
     def _analyze_one(code: str):
         ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
         update_step(code, "running", f"正在分析 {code}...", mode=mode)
@@ -285,12 +289,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                 analyzer = analyze_stock
             signal = analyzer(code, instrument_type=itype)
             if signal.reasoning.startswith("分析异常:"):
-                signal.passed_risk = False
-                signal.reject_reason = "分析失败，禁止作为交易建议"
-                sig_dict = signal.model_dump()
-                sig_dict.update(mode=mode, batch=batch_id,
-                                decision_stage="error", decision_status="分析失败",
-                                decision_reason=signal.reject_reason)
+                sig_dict = _error_signal(
+                    code, signal.reasoning.split(":", 1)[-1].strip())
                 storage.save_signal(sig_dict)
                 collected_signals.append(sig_dict)
                 analysis_errors.append(code)
@@ -368,10 +368,17 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             update_step(code, "done", result, result, mode=mode)
         except Exception as e:
             analysis_errors.append(code)
-            collected_signals.append({"stock_code": code, "action": "持有",
-                                      "reasoning": "分析异常: 标的处理失败",
-                                      "passed_risk": False})
             logger.error(f"处理 {code} 异常: {e}", exc_info=True)
+            # 异常也要落台账：原来只往 collected_signals 塞一个最小 dict，
+            # 库里没有记录、复盘看不到，邮件里也只能显示成一次 0% 的持有。
+            try:
+                sig_dict = _error_signal(code, f"标的处理失败: {e}")
+                storage.save_signal(sig_dict)
+            except Exception as e2:   # 落库失败不能再炸一次
+                logger.error(f"写入异常信号失败 {code}: {e2}")
+                sig_dict = _error_signal(code, f"标的处理失败: {e}")
+            collected_signals.append(sig_dict)
+            broadcast({"type": "signal", "data": sig_dict})
             update_step(code, "error", str(e)[:60], mode=mode)
 
     parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 4))
@@ -709,6 +716,25 @@ def _resolve_stock_name(code: str, candidate: dict | None, ctx: dict | None) -> 
         return name
     except Exception:
         return ""
+
+
+def _build_error_signal(code: str, reason: str, mode: str, batch_id: str) -> dict:
+    """构造「分析失败」的信号记录（字段齐全，能进台账与邮件）。
+
+    原来异常分支只往 collected_signals 塞一个 `{stock_code, action, reasoning,
+    passed_risk}` 的最小 dict：库里没有记录、复盘/校准看不到这只标的，邮件里
+    也只能显示成一次 0% 置信度的持有。
+    """
+    from backend.models import Action as _Action, Signal
+
+    sig = Signal(stock_code=code, action=_Action.HOLD, confidence=0.0,
+                 risk_score=1.0, reasoning=f"分析异常: {reason}")
+    sig.passed_risk = False
+    sig.reject_reason = "分析失败，禁止作为交易建议"
+    d = sig.model_dump()
+    d.update(mode=mode, batch=batch_id, decision_stage="error",
+             decision_status="分析失败", decision_reason=sig.reject_reason)
+    return d
 
 
 def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
