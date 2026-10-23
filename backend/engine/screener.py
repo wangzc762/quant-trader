@@ -953,11 +953,7 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         })
         rows.append(representative)
 
-    rows.sort(key=lambda r: (
-        r.get("multi_round", {}).get("stability_score", 0),
-        r.get("multi_round", {}).get("appear_count", 0),
-        -(r.get("multi_round", {}).get("avg_rank", 99)),
-    ), reverse=True)
+    rows.sort(key=_multi_round_sort_key, reverse=True)
     final_rows = rows[:max_rank]
 
     # ── B：统一分配（一次一致的资金/持仓/价格输入）──────────────────
@@ -970,15 +966,15 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         held = held_by_code.get(code)
         decision = r.get("multi_round", {}).get("decision", "暂不采用")
         executable = decision in ("优先买入", "重点观察")
+        block_note = _multi_round_block_reason(r, executable)
         it = {
             "rank": len(prepared) + 1, "row": r, "code": code,
             "score_norm": 1.0 - len(prepared) / max(len(final_rows), 1),
             "price": price, "lot_amount": lot_amount, "lot_size": lot_size,
             "quantity": 0, "_is_held": bool(held),
-            "_pre_blocked": not executable,
+            "_pre_blocked": bool(block_note),
             "held_mv": float(held.get("market_value") or 0) if held else 0.0,
-            "allocation_note": (f"多轮判定：{decision}，不分配资金"
-                                if not executable else ""),
+            "allocation_note": block_note,
         }
         prepared.append(it)
 
@@ -1108,6 +1104,43 @@ def _row_buyable(row: dict) -> bool:
     if cov is None:
         return False
     return cov >= MIN_FACTOR_COVERAGE
+
+
+def _multi_round_sort_key(row: dict):
+    """多轮候选的排序口径：先「能不能买」，再「多轮一致性」。
+
+    原来只按 stability_score 排，与买入线/覆盖率完全脱钩 —— 低于买入线的
+    标的可以排在越线标的前面，先拿到资金和名额。
+    """
+    mr = row.get("multi_round") or {}
+    return (
+        bool(row.get("buyable", True)),
+        mr.get("stability_score", 0),
+        mr.get("appear_count", 0),
+        -(mr.get("avg_rank", 99)),
+    )
+
+
+def _multi_round_block_reason(row: dict, executable: bool) -> str:
+    """多轮候选拿不到资金的原因（空字符串=可以分配）。与选股侧同一口径。"""
+    try:
+        from backend.engine.signal_history import BUY_MIN
+    except Exception:  # pragma: no cover
+        BUY_MIN = 0.6
+    if not _row_buyable(row):
+        tech = _to_float(row.get("qbot_strategy_score"))
+        cov = _to_float(row.get("qbot_factor_coverage"))
+        if tech is None:
+            return "技术分缺失，按证据不足不分配资金"
+        if tech < BUY_MIN:
+            return f"技术分 {tech:.3f} 未达买入线 {BUY_MIN:.2f}，不分配资金"
+        if cov is None:
+            return "因子覆盖率缺失，不分配资金"
+        return f"因子覆盖 {cov * 100:.0f}% 低于 {MIN_FACTOR_COVERAGE * 100:.0f}%，不分配资金"
+    if not executable:
+        label = (row.get("multi_round") or {}).get("decision", "暂不采用")
+        return f"多轮判定：{label}，不分配资金"
+    return ""
 
 
 def _gate_stats(rows: list[dict]) -> dict:
