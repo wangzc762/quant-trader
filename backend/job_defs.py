@@ -283,6 +283,17 @@ def _pre_market_common(ctx, mode: str):
         if not trusted:
             warnings.append("交易日历不可信：实盘建议数量应视为 0")
 
+    # 买入前的 ML 二次审查缺席时必须说话：裁判没训练/没加载，台账上
+    # 「审查通过」和「根本没有审查」长得一样，这是本系统反复出现的失效形态。
+    gaps = int((analysis or {}).get("umpire_unavailable") or 0) if isinstance(analysis, dict) else 0
+    if gaps:
+        stages["umpire"] = {
+            "status": "skipped", "critical": False,
+            "detail": f"{gaps} 条买入信号没有经过 ML 二次审查（裁判模型不可用）",
+        }
+        warnings.append(f"ML 裁判未生效：{gaps} 条买入信号未做二次审查，"
+                        f"这些信号的「通过」只代表规则风控通过")
+
     status = _overall(stages)
     summary = {
         "stages": stages,

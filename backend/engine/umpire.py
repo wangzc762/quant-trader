@@ -35,7 +35,18 @@ class UmpireFilter:
     def available(self) -> bool:
         return self._bundle is not None
 
+    @property
+    def reason(self) -> str:
+        """不可用时的原因。这条「二次审查」缺席必须能说明白，否则台账上
+        「审查通过」和「根本没有审查」没有区别。"""
+        if self._bundle is not None:
+            return ""
+        if not MODEL_PATH.exists():
+            return f"裁判模型未训练（{MODEL_PATH} 不存在）"
+        return self._load_error or "裁判模型加载失败"
+
     def _load(self):
+        self._load_error = ""
         if not MODEL_PATH.exists():
             return
         try:
@@ -46,6 +57,7 @@ class UmpireFilter:
         except Exception as e:
             logger.error("Umpire 模型加载失败: %s", e)
             self._bundle = None
+            self._load_error = f"裁判模型加载失败：{e}"
 
     # ── 训练 ─────────────────────────────────────────────────────────
 

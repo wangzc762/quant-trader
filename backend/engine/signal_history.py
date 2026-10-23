@@ -228,11 +228,37 @@ def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
 
 
 BUY_NEWS_MIN = 0.45       # 新闻情绪分低于此值视为有实质利空，不机械升级
+MIN_BUY_COVERAGE = 0.6    # 核心因子覆盖低于此值时，不允许机械升级成买入
+
+
+def _coverage_value(coverage) -> float | None:
+    try:
+        c = float(coverage)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(c) else c
+
+
+def ceiling_coverage_note(score, coverage) -> str:
+    """评分过线但因因子覆盖不足没有升级时，给理由文本；无需说明时返回空串。"""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return ""
+    if s < BUY_MIN:
+        return ""
+    cov = _coverage_value(coverage)
+    if cov is None or cov >= MIN_BUY_COVERAGE:
+        return ""
+    return (f"⚠️ 技术分 {s:.3f} 越过买入线，但该标的核心因子覆盖只有 "
+            f"{cov:.0%}（低于 {MIN_BUY_COVERAGE:.0%}），按「覆盖不足不算可买」"
+            f"保持持有：少数因子全多头不等于趋势成立，不升级为买入。")
 
 
 def enforce_ceiling(action: str, score: float | None,
                     news_score: float | None = None,
-                    headlines: list | None = None) -> tuple[str, str]:
+                    headlines: list | None = None,
+                    coverage: float | None = None) -> tuple[str, str]:
     """评分越线但模型判「持有」时，升级为「买入」。与 enforce_floor 对称。
 
     为什么要机械升级
@@ -247,6 +273,8 @@ def enforce_ceiling(action: str, score: float | None,
     ────
     只把「持有」升为「买入」，且必须同时满足：评分 ≥ BUY_MIN、新闻情绪分
     不低于 BUY_NEWS_MIN、标题里没有暴雷/退市/立案/违规/造假/违约类硬利空。
+    核心因子覆盖不足 MIN_BUY_COVERAGE 时同样不升级：分母小了分数天然偏高，
+    「只算出 3 个因子」不能被当成趋势成立。
     新闻分缺失时不拦升级，但理由里必须写明「没有新闻确认」——不许把没取到的
     数据说成「无重大利空」。
     卖出结论绝不升级 —— 拦住卖出会把人锁在下跌里，买错了少赚、卖不掉是真亏。
@@ -259,6 +287,11 @@ def enforce_ceiling(action: str, score: float | None,
     except (TypeError, ValueError):
         return action, ""
     if s < BUY_MIN:
+        return action, ""
+    # 覆盖不足不许升级：选股侧已经把「核心因子没算全」的标的排除在可买档之外，
+    # 审批侧如果只看分数，就会把同一只标的又升回买入 —— 两边画像必须一致。
+    cov = _coverage_value(coverage)
+    if cov is not None and cov < MIN_BUY_COVERAGE:
         return action, ""
     # 新闻分可能来自「未获取到新闻」的占位值：None 与 NaN 都算「未知」，
     # 不能因为一个占位值就认为新闻确认通过。

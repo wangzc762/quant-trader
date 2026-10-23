@@ -255,6 +255,9 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         paper.t1_unlock()
     collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
     analysis_errors: list[str] = []
+    # ML 裁判没生效时记在这里：这条「二次审查」是买入前的最后一道，
+    # 它静默缺席的话，台账上看起来和「审查通过」完全一样。
+    umpire_gaps: list[str] = []
     # 本次分析批次标识：同一次 run_pre_market 的所有信号共享，前端据此分组
     batch_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -340,6 +343,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
             # ML 裁判：对通过风控的买入信号做二次审查
             umpire_verdict = None
+            umpire_state = None
             if passed and signal.action == Action.BUY:
                 try:
                     from backend.engine.umpire import get_umpire
@@ -350,14 +354,28 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                             signal.passed_risk = False
                             signal.reject_reason = f"ML裁判否决：{umpire_verdict['reason']}"
                             passed = False
+                    else:
+                        # 裁判没训练/没加载：这条买入没有二次审查。写进台账，
+                        # 否则「审查通过」和「根本没有审查」长得一模一样。
+                        umpire_state = {
+                            "available": False,
+                            "verdict": "unavailable",
+                            "reason": getattr(umpire, "reason", "") or "裁判模型不可用",
+                        }
+                        umpire_gaps.append(code)
                 except Exception as e:
                     logger.warning(f"Umpire 裁判异常 {code}: {e}")
+                    umpire_state = {"available": False, "verdict": "error",
+                                    "reason": f"裁判异常：{e}"}
+                    umpire_gaps.append(code)
 
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
             sig_dict["batch"] = batch_id     # 分析批次，前端据此分组
             if umpire_verdict:
                 sig_dict["umpire"] = umpire_verdict
+            elif umpire_state:
+                sig_dict["umpire"] = umpire_state
             _enrich_signal_decision(sig_dict, candidate, mode, portfolio_ctx)
             sig_id = storage.save_signal(sig_dict)
             collected_signals.append(sig_dict)
@@ -462,6 +480,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     return {"skipped": False, "analyzed": len(all_stocks),
             "failed": len(analysis_errors), "signals": len(collected_signals),
             "screened": bool(do_screen),
+            "umpire_unavailable": len(umpire_gaps),
             "stop_scan": dict(getattr(risk, "stop_scan", {}) or {})}
 
 

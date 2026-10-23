@@ -217,7 +217,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 pass
             final_up, upgrade = signal_history.enforce_ceiling(
                 action.value, score, news_score=news_guard.get("score"),
-                headlines=news_guard.get("headlines"))
+                headlines=news_guard.get("headlines"),
+                coverage=tech_eval.get("coverage"))
             if upgrade:
                 action = action_map.get(final_up, Action.HOLD)
                 reasoning = upgrade + reasoning
@@ -227,6 +228,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 if bumped > confidence:
                     reasoning += (f"（置信度由 {confidence:.2f} 抬至 {bumped:.2f} "
                                   f"以满足风控门槛）")
+            else:
+                cov_note = signal_history.ceiling_coverage_note(
+                    score, tech_eval.get("coverage"))
+                if cov_note:
+                    reasoning = cov_note + reasoning
+                    logger.warning("%s 因子覆盖不足，未升级为买入", stock_code)
                     confidence = bumped
                 logger.warning("%s %s", stock_code, upgrade)
             # 评分过线的「买入」置信度保底：复盘校准会让模型诚实压置信度，
@@ -553,7 +560,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         # 注意传 action.value（字符串）—— str(action) 是 "Action.HOLD"，永不会匹配。
         final_up, upgrade = signal_history.enforce_ceiling(
             action.value, tech.get("score"),
-            news_score=news.get("score"), headlines=news.get("headlines"))
+            news_score=news.get("score"), headlines=news.get("headlines"),
+            coverage=tech.get("coverage"))
         if upgrade:
             action = action_map.get(final_up, Action.HOLD)
             reasoning = upgrade + reasoning
@@ -565,6 +573,12 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                               f"以满足风控门槛）")
                 confidence = bumped
             logger.warning("[快速分析] %s %s", code, upgrade)
+        else:
+            cov_note = signal_history.ceiling_coverage_note(
+                tech.get("score"), tech.get("coverage"))
+            if cov_note:
+                reasoning = cov_note + reasoning
+                logger.warning("[快速分析] %s 因子覆盖不足，未升级为买入", code)
     except Exception as e:
         logger.debug("[快速分析] %s 升级判定失败: %s", code, e)
 
