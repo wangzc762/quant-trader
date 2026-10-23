@@ -397,7 +397,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         # scope：把「本次有没有做全市场选股」带进邮件。模拟任务默认
         # sim.auto_screen=false，每天只巡检自选股那几只；不说清楚的话，
         # 「今日无买卖信号」会被读成「今天全市场没有机会」（实测如此）。
-        scope = {"screened": bool(do_screen), "queued": len(all_stocks)}
+        # candidates/deep_limit：选股出 15 只、只深度分析前 5 只，邮件里得写出来，
+        # 否则「只有 5 只标的」看起来像全市场只有 5 只。
+        scope = {
+            "screened": bool(do_screen),
+            "queued": len(all_stocks),
+            "candidates": len(screened),
+            "deep_limit": deep_limit,
+        }
         threading.Thread(
             target=_send_daily_email,
             args=(collected_signals, mode, scope),

@@ -457,25 +457,54 @@ def _quiet_signals_html(all_sigs: list) -> str:
             + "".join(items) + "</ul></div>")
 
 
+def _scope_deep_line(scope: dict | None) -> str:
+    """「选股出了 N 只、只深度分析前 M 只」这一句（做全市场选股时才用）。
+
+    不写出来，读者会把「邮件里 5 只」理解成「全市场只有 5 只可买」。
+    """
+    if not scope or not scope.get("screened"):
+        return ""
+    cand = int(scope.get("candidates") or 0)
+    deep = int(scope.get("deep_limit") or 0)
+    if cand <= 0 or deep <= 0 or deep >= cand:
+        return ""
+    return (f"今日选出 <b>{cand}</b> 只候选，按综合分只深度分析了前 <b>{deep}</b> 只"
+            f"（其余 {cand - deep} 只仅入池未分析）。")
+
+
 def _scope_prompt_line(scope: dict | None) -> str:
     """给 LLM 正文的覆盖范围提示（没做全市场选股时必须说清楚）。"""
-    if not scope or scope.get("screened"):
+    if not scope:
         return ""
-    return (f"\n⚠️ 重要：本次**没有做全市场选股**，只巡检了自选股里固定的 "
-            f"{int(scope.get('queued') or 0)} 只标的。所以「没有信号」只代表这"
-            f"几只标的，**不能**写成「今天全市场没有机会」，也不要做全市场涨跌判断。\n")
+    if not scope.get("screened"):
+        return (f"\n⚠️ 重要：本次**没有做全市场选股**，只巡检了自选股里固定的 "
+                f"{int(scope.get('queued') or 0)} 只标的。所以「没有信号」只代表这"
+                f"几只标的，**不能**写成「今天全市场没有机会」，也不要做全市场涨跌判断。\n")
+    cand = int(scope.get("candidates") or 0)
+    deep = int(scope.get("deep_limit") or 0)
+    if cand > 0 and 0 < deep < cand:
+        return (f"\n⚠️ 重要：今天选出 {cand} 只候选，但只深度分析了前 {deep} 只，"
+                f"其余 {cand - deep} 只未分析。**不能**把「没有信号」写成全市场没有机会。\n")
+    return ""
 
 
 def _scope_banner(scope: dict | None) -> str:
     """邮件里显式声明本次分析的覆盖范围（写在正文最上方）。"""
-    if not scope or scope.get("screened"):
+    if not scope:
         return ""
-    queued = int(scope.get("queued") or 0)
+    if not scope.get("screened"):
+        queued = int(scope.get("queued") or 0)
+        return (f'<div style="margin-bottom:20px;padding:12px 16px;background:#f5f5f5;'
+                f'border-radius:8px;font-size:13px;color:#666;line-height:1.7">'
+                f'本次仅巡检自选股里的 <b>{queued}</b> 只标的，'
+                f'<b>未做全市场选股</b>。「无买卖信号」只说明这几只标的没有机会，'
+                f'不代表全市场没有机会。</div>')
+    deep_line = _scope_deep_line(scope)
+    if not deep_line:
+        return ""
     return (f'<div style="margin-bottom:20px;padding:12px 16px;background:#f5f5f5;'
             f'border-radius:8px;font-size:13px;color:#666;line-height:1.7">'
-            f'本次仅巡检自选股里的 <b>{queued}</b> 只标的，'
-            f'<b>未做全市场选股</b>。「无买卖信号」只说明这几只标的没有机会，'
-            f'不代表全市场没有机会。</div>')
+            f'{deep_line}</div>')
 
 
 def _regime_banner(regime: dict | None) -> str:

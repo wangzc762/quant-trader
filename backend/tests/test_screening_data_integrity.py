@@ -416,6 +416,83 @@ class EmailScopeTest(unittest.TestCase):
                 "sim", {"screened": False, "queued": 2})
         self.assertIn("未做全市场选股", smtp.call_args.kwargs["html"])
 
+    def test_deep_limit_is_disclosed_when_fewer_analysed(self):
+        """选出 15 只、只分析 5 只：邮件必须写出来，否则像全市场只有 5 只。"""
+        from backend.engine.email_sender import _scope_banner, _scope_prompt_line
+        scope = {"screened": True, "queued": 5, "candidates": 15, "deep_limit": 5}
+        banner = _scope_banner(scope)
+        self.assertIn("<b>15</b> 只候选", banner)
+        self.assertIn("前 <b>5</b> 只", banner)
+        self.assertIn("只深度分析了前 5 只", _scope_prompt_line(scope))
+
+    def test_no_deep_limit_line_when_all_analysed(self):
+        from backend.engine.email_sender import _scope_banner
+        self.assertEqual(
+            _scope_banner({"screened": True, "queued": 15,
+                           "candidates": 15, "deep_limit": 15}), "")
+        self.assertEqual(
+            _scope_banner({"screened": True, "queued": 15,
+                           "candidates": 15, "deep_limit": 0}), "")
+
+
+class GateLedgerTest(unittest.TestCase):
+    """配了但跑不起来的门槛必须留痕，不能看起来像已经筛过。"""
+
+    def _df(self, with_vol_ratio: bool):
+        cols = {
+            "code": ["510050"],
+            "name": ["50ETF"],
+            "price": [3.0],
+            "pct_chg": [0.1],
+            "amount": [8.0e8],
+        }
+        if with_vol_ratio:
+            cols["vol_ratio"] = [None]
+        return pd.DataFrame(cols)
+
+    def _run(self, df):
+        from backend.engine import bar_store, screener
+        saved = []
+        ctx = screener.AccountContext(mode="real", ok=False)
+        with patch.object(screener, "_fetch_spot_data", return_value=df), \
+                patch.object(screener, "_load_account_context", return_value=ctx), \
+                patch.object(screener, "_insert_screening_doc",
+                             side_effect=lambda doc, strict=False: saved.append(doc) or "id"), \
+                patch.object(bar_store, "latest_settled_amounts", return_value={}), \
+                patch.object(screener, "_latest_universe_amounts", return_value={}), \
+                patch.object(screener, "_apply_llm_news_assessment", side_effect=lambda d: d), \
+                patch.object(screener, "_apply_recent_signal_conflicts", side_effect=lambda d, m: d), \
+                patch("backend.db.get_db", return_value=None), \
+                patch("backend.config.get_config",
+                      return_value={"screening": {"instrument_types": ["etf_broad"],
+                                                  "min_amount": 5e7, "enabled": True,
+                                                  "top_n": 1}}):
+            doc = screener.run_screening(mode="real", save=True, return_result=True)
+        return doc, saved
+
+    def test_missing_vol_ratio_is_recorded_as_skipped(self):
+        doc, saved = self._run(self._df(with_vol_ratio=False))
+        self.assertTrue(saved)
+        cond = saved[0]["conditions"]
+        skipped = [g["gate"] for g in cond["skipped_gates"]]
+        self.assertTrue(any("量比" in g for g in skipped))
+        applied = [g["gate"] for g in cond["gate_funnel"]]
+        self.assertFalse(any("量比" in g for g in applied))
+
+    def test_all_nan_vol_ratio_is_recorded_as_skipped(self):
+        doc, saved = self._run(self._df(with_vol_ratio=True))
+        skipped = [g["gate"] for g in saved[0]["conditions"]["skipped_gates"]]
+        self.assertTrue(any("量比" in g for g in skipped))
+
+    def test_success_doc_carries_the_gate_funnel(self):
+        """正常出候选时也要记条件 —— 以前只有零候选分支才记。"""
+        doc, saved = self._run(self._df(with_vol_ratio=False))
+        funnel = {g["gate"]: g["remaining"] for g in saved[0]["conditions"]["gate_funnel"]}
+        self.assertIn("价格有效", funnel)
+        self.assertIn("成交额≥5e+07", funnel)
+        self.assertEqual(funnel["成交额≥5e+07"], 1)
+        self.assertEqual(saved[0]["total"], 1)
+
 
 class QuietSignalsTest(unittest.TestCase):
     """「无买卖信号」时不能把持有/被降级的观点一起吞掉。"""

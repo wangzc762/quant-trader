@@ -166,6 +166,9 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 2026-10-12~10-16 连续 5 个交易日 0 候选，日志里只有一句「过滤后无候选股」，
     # 分不清是「今天没机会」还是「行情数据坏了」。
     gates: list[tuple[str, int]] = [("价格有效", int(mask.sum()))]
+    # 配了门槛但本轮跑不起来的，单独记账：否则「配置里写着 量比≥1.2」而它一天都
+    # 没执行过，看结果的人会以为候选已经过了这道筛子。
+    skipped_gates: list[dict] = []
 
     if exclude_st and "name" in df.columns:
         mask &= ~df["name"].str.contains("ST|退|N|C", na=False)
@@ -180,11 +183,24 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         gates.append((f"成交额≥{min_amount:g}", int(mask.sum())))
 
     if "vol_ratio" in df.columns:
-        # 腾讯备用方案时 vol_ratio=None，跳过量比过滤（数据缺失时宁可多选不少选）
+        # 腾讯/新浪备用方案没有量比字段；盘前也没有当日成交量，量比本来就无从算起。
+        # 以前这里静默跳过：配置里的「量比≥1.2」一次都没执行过，结果里也看不出来。
         valid_ratio = df["vol_ratio"].notna()
         if valid_ratio.any():
             mask &= ~valid_ratio | (df["vol_ratio"] >= min_vol_ratio)
             gates.append((f"量比≥{min_vol_ratio:g}", int(mask.sum())))
+        else:
+            skipped_gates.append({
+                "gate": f"量比≥{min_vol_ratio:g}",
+                "reason": "行情源未提供量比（盘前没有当日成交量）",
+            })
+            logger.info("选股：本轮行情无量比数据，`量比≥%s` 未生效（不参与筛选）", min_vol_ratio)
+    else:
+        skipped_gates.append({
+            "gate": f"量比≥{min_vol_ratio:g}",
+            "reason": "行情源无量比字段（备用源不带该列）",
+        })
+        logger.info("选股：行情源无量比字段，`量比≥%s` 未生效（不参与筛选）", min_vol_ratio)
 
     # ── 估值过滤 ──────────────────────────────────────────────────
     # 八个技术因子全是价格和成交量的函数，看不见「这只 PE 三百倍」或者
@@ -204,14 +220,12 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             sorted(enabled_types), min_amount, min_pct_chg, max_pct_chg, min_vol_ratio,
             " → ".join(f"{name}:{n}" for name, n in gates), len(df),
         )
-        conditions = {
-            "instrument_types": sorted(enabled_types),
-            "min_amount": min_amount, "min_volume_ratio": min_vol_ratio,
-            "pct_chg_range": [min_pct_chg, max_pct_chg],
-            "exclude_st": exclude_st,
-            "universe_rows": int(len(df)),
-            "gate_funnel": [{"gate": name, "remaining": n} for name, n in gates],
-        }
+        conditions = _screening_conditions(
+            enabled_types=enabled_types, min_amount=min_amount,
+            min_pct_chg=min_pct_chg, max_pct_chg=max_pct_chg,
+            min_vol_ratio=min_vol_ratio, exclude_st=exclude_st,
+            universe_rows=len(df), gates=gates, skipped_gates=skipped_gates,
+        )
         # 零候选也必须落库：以前这里直接 return，一个文档都不写，
         # 于是连续 5 个交易日 0 候选在 screening_results 里毫无痕迹。
         doc = _empty_doc(mode, "no_candidates",
@@ -281,7 +295,15 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
                     above_buy_line, len(codes), BUY_MIN, tech_max)
 
     # ── 写入 MongoDB ───────────────────────────────────────────────
-    result_doc = _build_screening_doc(candidates, codes, mode, ctx=ctx)
+    result_doc = _build_screening_doc(
+        candidates, codes, mode, ctx=ctx,
+        conditions=_screening_conditions(
+            enabled_types=enabled_types, min_amount=min_amount,
+            min_pct_chg=min_pct_chg, max_pct_chg=max_pct_chg,
+            min_vol_ratio=min_vol_ratio, exclude_st=exclude_st,
+            universe_rows=int(len(df)), gates=gates, skipped_gates=skipped_gates,
+        ),
+    )
     result_doc["buy_line"] = BUY_MIN
     result_doc["above_buy_line"] = above_buy_line
     _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
@@ -539,9 +561,30 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
 
 # ── 私有辅助 ──────────────────────────────────────────────────────
 
+def _screening_conditions(*, enabled_types, min_amount, min_pct_chg, max_pct_chg,
+                          min_vol_ratio, exclude_st, universe_rows, gates,
+                          skipped_gates) -> dict:
+    """本次选股实际执行了哪些门槛、哪些没执行 —— 跟着结果一起落库。
+
+    以前只有「零候选」分支才记条件；正常出候选时，谁也看不出某条门槛根本没跑
+    （例：备用行情源没有量比字段，配置里的 量比≥1.2 是空的）。
+    """
+    return {
+        "instrument_types": sorted(enabled_types),
+        "min_amount": min_amount,
+        "min_volume_ratio": min_vol_ratio,
+        "pct_chg_range": [min_pct_chg, max_pct_chg],
+        "exclude_st": exclude_st,
+        "universe_rows": int(universe_rows),
+        "gate_funnel": [{"gate": name, "remaining": n} for name, n in gates],
+        "skipped_gates": list(skipped_gates),
+    }
+
+
 def _build_screening_doc(df, codes: list[str], mode: str = "sim",
                          ctx: Optional[AccountContext] = None,
-                         deploy_cash_pct: Optional[float] = None) -> dict:
+                         deploy_cash_pct: Optional[float] = None,
+                         conditions: Optional[dict] = None) -> dict:
     records = []
     for _, row in df.iterrows():
         records.append(_clean_value({
@@ -583,8 +626,10 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "detail": row.get("detail"),
         }))
 
-    return _screening_doc_from_records(records, codes, mode, ctx=ctx,
-                                       deploy_cash_pct=deploy_cash_pct)
+    return _screening_doc_from_records(
+        records, codes, mode, ctx=ctx, deploy_cash_pct=deploy_cash_pct,
+        extra={"conditions": conditions} if conditions else None,
+    )
 
 
 def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str,
