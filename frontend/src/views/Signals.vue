@@ -92,6 +92,11 @@
                     :data-tip="s.passed_risk ? '已通过风控' : (s.reject_reason||'风控拦截')">
                     {{ s.passed_risk ? '通过' : '拦截' }}
                   </span>
+                  <span v-if="s.passed_risk && s.exec_status && s.exec_status !== 'filled'"
+                    class="tag tag-block"
+                    :data-tip="`风控放行但撮合被拒：${s.exec_reason||'原因未记录'}`">
+                    未成交
+                  </span>
                   <span v-if="s.umpire" class="tag" :class="s.umpire.verdict === 'pass' ? 'tag-umpire-pass' : 'tag-umpire-veto'"
                     :data-tip="`ML裁判：${s.umpire.reason}`">
                     ⚖ {{ (s.umpire.probability*100).toFixed(0) }}%
