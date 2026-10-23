@@ -116,6 +116,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     hold_excluded = 0                    # 持有信号：不进置信度分档
     by_action: dict[str, dict] = {}      # 动作 → 汇总
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
+    by_mode: dict[str, dict] = {}        # 模式 → 汇总（模拟盘与实盘口径不同）
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
 
     for r in analyzed:
@@ -150,7 +151,13 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "date": day, "ret_pct": ret, "hit": is_hit,
             "bench_ret_pct": bench_ret, "excess_pct": excess, "beat": is_beat,
             "reasoning": str(r.get("reasoning") or "")[:60],
+            "mode": str(r.get("mode") or "unknown"),
         }
+        m = by_mode.setdefault(rec["mode"], {"n": 0, "scored": 0, "hits": 0})
+        m["n"] += 1
+        if is_hit is not None:
+            m["scored"] += 1
+            m["hits"] += 1 if is_hit else 0
         if is_hit is True:
             hits.append(rec)
         elif is_hit is False:
@@ -214,6 +221,16 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         },
         "by_confidence": {label: summarize(by_bucket[label])
                          for _, label in CONF_BUCKETS if label in by_bucket},
+        # 模拟盘与实盘的标的池/仓位口径完全不同，混在一个命中率里会互相污染：
+        # 至少让数字能按口径拆开看。
+        "by_mode": {
+            mode: {
+                "n": v["n"],
+                "scored": v["scored"],
+                "hit_rate": round(v["hits"] / v["scored"], 3) if v["scored"] else None,
+            }
+            for mode, v in by_mode.items()
+        },
         # 分档的口径必须写进结果里：看到 n 变小的时候，要能解释清楚
         # 是因为「持有信号不判命中」被排除，而不是数据丢了。
         "by_confidence_basis": "仅买入/卖出（持有不判命中，不计入分档）",
