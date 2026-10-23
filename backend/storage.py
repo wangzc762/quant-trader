@@ -1,11 +1,15 @@
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
-DB_PATH = Path(__file__).parent.parent / "data" / "quant.db"
+# 默认仍是生产库；`QUANT_DB_PATH` 只给「在临时库上演练一次真实路径」和测试用。
+# 有它才能在不碰生产数据的前提下验证「第一次真实成交会不会炸」。
+DB_PATH = Path(os.getenv("QUANT_DB_PATH")
+               or (Path(__file__).parent.parent / "data" / "quant.db"))
 DB_PATH.parent.mkdir(exist_ok=True)
 
 
