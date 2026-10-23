@@ -622,14 +622,16 @@ class RiskEngine:
             try:
                 from backend.mysql_db import get_holdings
                 code = str(signal.stock_code).zfill(6)
-                holdings = get_holdings()
+                holdings = get_holdings(strict=True)
                 for h in holdings:
                     if str(h.get("stock_code", "")).zfill(6) == code and (h.get("count") or 0) > 0:
                         return True, None
                 return False, "无实盘可卖持仓（MySQL 未持有该股）"
             except Exception as e:
-                logger.warning(f"实盘持仓查询失败: {e}")
-                return True, None  # 查询失败时放行，让用户自行判断
+                # 查不到持仓时不能放行：放行等于把「不知道有没有」当成「有」。
+                # 卖出建议仍然会出现在邮件里（action 保留），只是不标记为可执行。
+                logger.warning(f"实盘持仓查询失败，本次不放行卖出: {e}")
+                return False, "实盘持仓查询失败，无法确认可卖数量（本次不放行）"
 
         # 模拟盘：检查 SQLite 仓位
         pos = self._get_position(signal.stock_code)

@@ -142,8 +142,17 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     if mode == "real":
         from backend.mysql_db import get_holdings, get_account_summary
-        real_holdings = get_holdings()
-        real_summary  = get_account_summary()
+        # 读不到持仓 ≠ 空仓。老实现用非 strict 版本，MySQL 抛错时静默返回 []，
+        # 于是「有持仓」被当成「没持仓」继续分析：卖出被降级成持有、仓位按
+        # 空账户算成 0，整批信号看起来一切正常（2026-10 真实发生过：
+        # 六次盘中任务被记成 succeeded）。宁可整轮失败，也不要输出一批
+        # 基于空账户的判断。
+        real_holdings = get_holdings(strict=True)
+        real_summary = get_account_summary()
+        if real_summary is None:
+            raise RuntimeError(
+                "实盘账户数据不可用（account_summary 读取失败）—— 不能用空账户继续分析，"
+                "否则仓位/成本/可卖数量会全部按 0 计算")
         fixed_stocks = [str(h["stock_code"]).zfill(6) for h in real_holdings if h.get("stock_code")]
         do_screen    = real_cfg.get("auto_screen", True) if not manual else True
         do_analyze   = True if manual else real_cfg.get("auto_analyze", False)
