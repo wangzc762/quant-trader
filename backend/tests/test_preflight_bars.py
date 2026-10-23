@@ -166,6 +166,16 @@ class PreflightBarsStageTest(_Base):
         self.assertEqual(al.severity, "warning")
         self.assertIn("510880", al.detail)
 
+    def test_repair_attempt_is_reported_in_warning_and_alert(self):
+        """补过还是缺，报警里必须写清楚"试过了" —— 否则看图的人会以为是没去补。"""
+        result, calls = self._run({"status": "missing", "target": self.target, "checked": 3,
+                                   "missing": ["510880"], "missing_total": 1,
+                                   "repaired": [], "repair_attempted": True})
+        self.assertEqual(result.status, "partial")
+        self.assertTrue(any("已当场尝试补拉" in w for w in result.warnings))
+        self.assertIn("已尝试自动补拉", calls["emit"][0].detail)
+        self.assertTrue(result.summary["stages"]["bars"]["detail"]["repair_attempted"])
+
     def test_critical_failure_stays_failed(self):
         result, _ = self._run({"status": "missing", "target": self.target, "checked": 3,
                                "missing": ["510880"], "missing_total": 1},

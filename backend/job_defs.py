@@ -269,14 +269,17 @@ def _bars_freshness(limit_report: int = 8, auto_repair: bool = True) -> dict:
         if last != target:
             missing.append(code)
     repaired: list[str] = []
+    repair_attempted = False
     if missing and auto_repair:
+        repair_attempted = True
         repaired, missing = _repair_bars(missing, target)
         if repaired:
             logger.info("预检：补齐 %d 只标的的 %s 日线（%s）",
                         len(repaired), target, ",".join(repaired[:5]))
     return {"status": "missing" if missing else "ok", "target": target,
             "checked": len(codes), "missing": missing[:limit_report],
-            "missing_total": len(missing), "repaired": repaired}
+            "missing_total": len(missing), "repaired": repaired,
+            "repair_attempted": repair_attempted}
 
 
 def _job_dependency_preflight(ctx):
@@ -329,7 +332,8 @@ def _job_dependency_preflight(ctx):
                           "detail": {"target": bars["target"], "checked": bars["checked"],
                                      "missing": bars["missing"],
                                      "missing_total": bars.get("missing_total", 0),
-                                     "repaired": bars.get("repaired") or []}}
+                                     "repaired": bars.get("repaired") or [],
+                                     "repair_attempted": bool(bars.get("repair_attempted"))}}
         if bars.get("repaired"):
             warnings.append(f"预检自动补齐 {len(bars['repaired'])} 只标的的 {bars['target']} 日线")
         key = f"data:bars_missing:{bars['target']}"
@@ -338,14 +342,20 @@ def _job_dependency_preflight(ctx):
             if bars["status"] == "missing":
                 if status == "succeeded":
                     status = "partial"
+                retry_note = ""
+                if bars.get("repair_attempted"):
+                    retry_note = (f"（已当场尝试补拉，补上 {len(bars.get('repaired') or [])} 只，"
+                                  f"其余仍未取到）")
                 warnings.append(
                     f"{bars.get('missing_total', 0)} 只标的缺 {bars['target']} 日线"
-                    f"（上一交易日数据未到齐）：{'、'.join(bars['missing'][:6])}")
+                    f"（上一交易日数据未到齐{retry_note}）：{'、'.join(bars['missing'][:6])}")
                 alerts_mod.emit([alerts_mod.Alert(
                     key=key, severity=alerts_mod.SEV_WARNING,
                     title=f"上一交易日（{bars['target']}）日线未到齐",
                     detail=(f"检查 {bars['checked']} 只，缺 {bars.get('missing_total', 0)} 只："
-                            f"{'、'.join(bars['missing'][:8])}。选股/因子/复盘会用旧数据。"),
+                            f"{'、'.join(bars['missing'][:8])}。选股/因子/复盘会用旧数据。"
+                            + (f" 已尝试自动补拉，补上 {len(bars.get('repaired') or [])} 只。"
+                               if bars.get("repair_attempted") else "")),
                     context={"target": bars["target"], "checked": bars["checked"],
                              "missing": bars["missing"]})])
             else:
