@@ -166,9 +166,24 @@ class RiskEngine:
         scale = self.market_position_scale()      # 四条仓位路径里原来只有一条有
         risk_amount = total_assets * self.atr_risk_pct * scale
         qty = int(risk_amount / atr / 100) * 100
+        # 单标的上限要扣掉已经持有的市值（否则 19% 的仓位还能再加 20%），
+        # 并且要扣掉现金与手续费 —— ATR 路径原来既不看持仓也不看现金，
+        # 只在 position_mode=atr 时才暴露，换配置就会下出必被拒的单。
         max_by_pct = int(total_assets * self.max_position_pct * scale
                          / price / 100) * 100
-        return min(qty, max_by_pct)
+        pos = self._get_position(stock_code)
+        if pos:
+            held_lots = int(float(pos["quantity"]) * price / 100) * 100
+            max_by_pct = max(max_by_pct - held_lots, 0)
+        qty = min(qty, max_by_pct)
+        cash = float(account.get("cash") or 0)
+        while qty > 0:
+            amount = qty * price
+            commission = max(amount * self.commission_rate, self.commission_min)
+            if amount + commission <= cash + 1e-6:
+                break
+            qty -= 100
+        return max(qty, 0)
 
     # ── 实盘风控（使用 MySQL 数据）──────────────────────────────────────────
 
