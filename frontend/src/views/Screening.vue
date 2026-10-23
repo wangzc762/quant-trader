@@ -102,7 +102,12 @@
         <div class="summary-item highlight">
           <label>建议买入合计（本轮预算内）</label>
           <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
-          <small>{{ summary.buy_count }}/{{ summary.total_count }} 只可买</small>
+          <small>
+            {{ summary.buy_count }}/{{ summary.total_count }} 只可买
+            <template v-if="summary.allocatable_count != null && summary.allocatable_count !== summary.buy_count">
+              （分得出钱 {{ summary.allocatable_count }} 只）
+            </template>
+          </small>
         </div>
         <div class="summary-item">
           <label>买入后剩余</label>
@@ -328,22 +333,38 @@ const gateNotice = computed(() => {
       text: `${latestDoc.value.blocked_by_coverage} 只因子覆盖不足 ${(minCoverage.value * 100).toFixed(0)}%，不计入可买`
     })
   }
+  // 分得出钱 ≠ 能买：两者不一致时必须说清楚，否则「N 只可买」会被读成「有 N 个机会」
+  const alloc = summary.value.allocatable_count
+  const buy = summary.value.buy_count
+  if (alloc != null && buy != null && alloc > 0 && buy === 0) {
+    out.push({
+      level: 'warn',
+      text: `分得出资金的候选有 ${alloc} 只，但没有一只同时越过买入线且覆盖达标——今天不该下单`
+    })
+  }
   for (const g of skippedGates.value) {
     out.push({ level: 'warn', text: `门槛未生效：${g.gate} —— ${g.reason}` })
   }
   return out
 })
 
-// 单行标记：低于买入线 / 覆盖不足
+// 单行标记：低于买入线 / 覆盖不足 / 缺技术分
+// 以服务端算好的 buyable 为准（它同时看了买入线与因子覆盖），
+// 前端只在字段缺失时才自己推算，避免两处口径漂移。
 function rowFlag(c) {
   const tech = c.qbot_strategy_score
   const cov = c.detail?.qbot_factor_coverage ?? c.qbot_factor_coverage
-  if (cov != null && Number.isFinite(Number(cov)) && Number(cov) < minCoverage.value) {
-    return { text: `覆盖${(Number(cov) * 100).toFixed(0)}%`, level: 'bad' }
+  const covLow = cov != null && Number.isFinite(Number(cov)) && Number(cov) < minCoverage.value
+  const techLow = tech != null && Number.isFinite(Number(tech)) && Number(tech) < buyLine.value
+  if (c.buyable === true) return null
+  if (c.buyable === false) {
+    if (covLow) return { text: `覆盖${(Number(cov) * 100).toFixed(0)}%`, level: 'bad' }
+    if (techLow) return { text: `低于买入线${Number(tech).toFixed(2)}`, level: 'warn' }
+    if (tech == null || !Number.isFinite(Number(tech))) return { text: '缺技术分', level: 'warn' }
+    return { text: '不可买', level: 'warn' }
   }
-  if (tech != null && Number.isFinite(Number(tech)) && Number(tech) < buyLine.value) {
-    return { text: '低于买入线', level: 'warn' }
-  }
+  if (covLow) return { text: `覆盖${(Number(cov) * 100).toFixed(0)}%`, level: 'bad' }
+  if (techLow) return { text: '低于买入线', level: 'warn' }
   return null
 }
 
