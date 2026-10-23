@@ -614,6 +614,7 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "total_mv":  row.get("total_mv"),
             "score":     row.get("score"),
             "factor_scores": row.get("factor_scores"),
+            "rel_strength": _to_float(row.get("rel_strength")),
             "qbot_strategy_score": row.get("qbot_strategy_score"),
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
@@ -1721,6 +1722,7 @@ def _attach_recommendations(df, ctx: AccountContext,
             "rank": rank,
             "score_level": _score_level(item["score_norm"]),
             "factor_scores": row.get("factor_scores"),
+            "rel_strength": _to_float(row.get("rel_strength")),
             "score_reason": _factor_reason(row),
             "qbot_strategy_score": row.get("qbot_strategy_score"),
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
@@ -1966,6 +1968,9 @@ def _apply_rel_strength(df):
     codes = [str(c).split(".")[0].zfill(6) for c in df["code"].tolist()]
     rel = _rel_strength_scores(codes)
     df["_rel_strength"] = [float(rel.get(c, 0.5)) for c in codes]
+    # 对外字段：选股结果、邮件、前端都要能看见相对强度。原先只写进 factor_scores
+    # 里，候选记录的 `rel_strength` 一直是 None。
+    df["rel_strength"] = df["_rel_strength"]
     df["factor_scores"] = df.apply(lambda r: {
         **(r.get("factor_scores") or {}),
         "rel_strength": round(float(r.get("_rel_strength") or 0.5), 3),

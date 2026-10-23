@@ -141,6 +141,28 @@ class RelStrengthColumnTest(unittest.TestCase):
         self.assertEqual(out["factor_scores"].iloc[0]["liquidity"], 0.9)
         self.assertEqual(out["factor_scores"].iloc[1]["rel_strength"], 0.2)
 
+    def test_persists_public_rel_strength_column(self):
+        """对外字段要落库：候选记录的 `rel_strength` 曾一直是 None。
+
+        2026-10-23 实测生产候选 15 只：factor_scores 里有 rel_strength，
+        记录字段 `rel_strength` 却全为 None，前端列和邮件据此都看不见。
+        """
+        df = pd.DataFrame([{"code": "600519", "score": 0.5,
+                            "factor_scores": {"liquidity": 0.9}}])
+        original = screener._rel_strength_scores
+        screener._rel_strength_scores = lambda codes: {"600519": 0.87}
+        try:
+            out = screener._apply_rel_strength(df)
+        finally:
+            screener._rel_strength_scores = original
+        self.assertAlmostEqual(float(out["rel_strength"].iloc[0]), 0.87, places=4)
+
+    def test_doc_builder_records_rel_strength(self):
+        src = _screener_source()
+        marker = '"rel_strength": _to_float(row.get("rel_strength"))'
+        self.assertGreaterEqual(src.count(marker), 2,
+                                "候选列表与 detail 两处都要带 rel_strength")
+
 
 class RankingUsesGateScoreTest(unittest.TestCase):
     """源码级不变量：技术分不再被灌水，且最终分只用一处定义。"""
