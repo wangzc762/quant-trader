@@ -153,6 +153,21 @@ def save_signal(s: dict) -> int:
         return cur.lastrowid
 
 
+def update_signal_execution(signal_id: int, status: str,
+                            reason: Optional[str] = None) -> None:
+    """记录「这条信号到底有没有成交」。
+
+    `passed_risk=True` 只代表风控放行，不代表成交：涨停、资金不足、可卖数量
+    为零都会被撮合层拒掉（`PaperEngine.place_order` 返回 rejected）。原来调度
+    器不看返回值，台账和邮件照旧显示「买入」，看起来像已经买了。
+    """
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE signals SET exec_status=?, exec_reason=? WHERE id=?",
+            (status, reason, signal_id))
+
+
+
 def list_signals(limit: int = 100, stock_code: Optional[str] = None,
                  mode: Optional[str] = None) -> list[dict]:
     with get_conn() as conn:
@@ -284,6 +299,8 @@ def _ensure_signal_columns(conn):
         "decision_reason": "TEXT",
         "umpire": "TEXT",
         "batch": "TEXT",
+        "exec_status": "TEXT",
+        "exec_reason": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

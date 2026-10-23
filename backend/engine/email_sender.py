@@ -377,6 +377,15 @@ def _template_html(actionable: list, all_sigs: list,
                 action_label = f"{action}（未执行）"
             rstatus  = "#27ae60" if passed else "#e67e22"
             rtext    = "✓ 风控通过" if passed else f"✗ 风控拦截：{reject}"
+            # 风控通过 ≠ 成交：撮合阶段还可能因为涨停/资金不足/可卖为 0 被拒。
+            # 卡片必须显示这条信号的实际结果，否则「买入 置信度70%」会被读成
+            # 「已经买了 70% 仓位的买入」。
+            exec_status = s.get("exec_status")
+            if passed and exec_status and exec_status != "filled":
+                acolor = "#8e8e93"
+                action_label = f"{action}（未成交）"
+                rstatus = "#e67e22"
+                rtext = f"✗ 下单被拒：{s.get('exec_reason') or '原因未记录'}"
             conf_tip = "非常可靠，建议重点关注" if conf >= 80 else "可靠性中等，需结合自身判断" if conf >= 65 else "可靠性偏低，谨慎参考"
             risk_tip = "风险较高，仓位要控制" if risk > 60 else "风险中等，正常参考" if risk > 30 else "风险较低，相对安全"
             target_s = f"¥{target:.2f}" if target else "未设定"
