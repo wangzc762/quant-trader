@@ -47,3 +47,33 @@ def check_tradable(code: str, as_of_date: str | None = None
     if is_suspended(code, as_of_date):
         return False, "该标的停牌中，今日无法成交"
     return True, None
+
+
+def status() -> dict:
+    """停牌保护到底有没有在生效。
+
+    为什么需要这个函数
+    ──────────────────
+    `is_suspended` 查不到就放行，这在数据源正常时是对的；但实测 2026-10-22
+    起 `suspend_d` 连续多个交易日返回 0 行 —— 「今天没人停牌」和「没有权限、
+    永远查不到」在库里的样子一模一样（都是空）。于是「停牌挡买卖」这个保护
+    是空转的，而任何台账上都看不出来。
+
+    这里把「保护是否真的在工作」变成可读的状态，供盘后阶段/台账打印。
+    """
+    try:
+        from backend.engine import metrics_store
+        cov = metrics_store.coverage("suspend")
+    except Exception as e:
+        return {"active": False, "rows": 0, "newest": None,
+                "reason": f"停牌数据不可读: {str(e)[:60]}"}
+    rows = int(cov.get("rows") or 0)
+    newest = cov.get("newest")
+    if rows == 0:
+        return {"active": False, "rows": 0, "newest": None,
+                "reason": ("suspend 数据从未入库（上游返回空，无法区分「无停牌」与"
+                           "「无权限」），停牌保护当前未生效")}
+    if metrics_store.is_live_stale(newest):
+        return {"active": False, "rows": rows, "newest": newest,
+                "reason": f"停牌数据最新只到 {newest}，已过期，停牌保护当前未生效"}
+    return {"active": True, "rows": rows, "newest": newest, "reason": ""}

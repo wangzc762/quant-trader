@@ -9,6 +9,9 @@ from backend.models import Action, Signal
 
 logger = logging.getLogger(__name__)
 
+# 停牌保护「没在工作」这句话每次进程只提示一次（风控每分钟都在跑）
+_TRADABILITY_WARNED = False
+
 
 class RiskEngine:
     def __init__(self):
@@ -76,8 +79,16 @@ class RiskEngine:
 
     def _check_tradable(self, signal: Signal) -> tuple[bool, str | None]:
         """停牌的标的买卖都做不成。取不到数据时放行 —— 数据缺失不该变成禁令。"""
+        global _TRADABILITY_WARNED
         try:
-            from backend.engine.tradability import check_tradable
+            from backend.engine.tradability import check_tradable, status
+            if not _TRADABILITY_WARNED:
+                _TRADABILITY_WARNED = True
+                st = status()
+                if not st.get("active"):
+                    # 放行是设计，但「保护没在工作」必须有人说一声：
+                    # 以前这条保护从 10-22 起就是空转，日志里一句都没有。
+                    logger.warning("停牌保护未生效：%s", st.get("reason") or "未知原因")
             return check_tradable(_norm_code(signal.stock_code))
         except Exception as e:
             logger.info("停牌检查不可用，本次放行: %s", str(e)[:80])

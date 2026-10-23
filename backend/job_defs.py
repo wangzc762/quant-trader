@@ -418,6 +418,19 @@ def _refresh_metrics(day: str | None = None) -> dict:
                 r["fallback"] = {"date": prev, "error": r2.get("error")}
     metrics_store.prune()
     metrics_store.prune_irrelevant()
+    # 数据汇完之后顺手报一次「依赖这些数据的保护/因子到底有没有在工作」。
+    # 停牌保护从 2026-10-22 起一直是空转的（suspend_d 连续返回 0 行），
+    # 台账上完全看不出来 —— 这类「保护看起来在跑、其实是空的」必须自己说话。
+    try:
+        from backend.engine import tradability
+        st = tradability.status()
+        r["guards"] = {"suspend": st}
+        if not st.get("active"):
+            warns = list(r.get("warnings") or [])
+            warns.append(f"停牌保护未生效：{st.get('reason')}")
+            r["warnings"] = warns
+    except Exception as e:
+        logger.debug("停牌保护状态读取失败: %s", e)
     return r
 
 

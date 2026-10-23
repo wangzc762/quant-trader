@@ -227,6 +227,27 @@ def _unsettled_latest(code: str) -> bool:
     return bool(at[:10] == d and at[11:] < CLOSE_TIME)
 
 
+# 当日日线的发布截止：盘后 15:25 跑预热时，上游常常只到昨天。缺今天这一根
+# 是「还没发布」，不是「补不到」—— 以前两者都记 failed，于是一个正常时序
+# 让整条盘后阶段每天都是 partial（2026-10-22 实测 600519/000858）。
+BARS_PUBLISH_DEADLINE = (16, 30)
+
+
+def _today_bars_pending(last_date: str | None) -> bool:
+    """只差今天这根、且还没到发布截止时间 → 视为「等待发布」。"""
+    now = datetime.now()
+    if (now.hour, now.minute) >= BARS_PUBLISH_DEADLINE:
+        return False
+    try:
+        from backend.engine import trade_calendar
+        if not trade_calendar.is_trading_day(now.strftime("%Y-%m-%d")):
+            return False
+    except Exception:
+        return False
+    # 只落后 0~1 天 = 缺的就是今天这根；落后更多天是真缺口
+    return 0 <= stale_days(last_date) <= 1
+
+
 # 数据源分两档。序列必须单一来源（各家复权基准不同，混写会留价格接缝），
 # 但只有从「有缺陷的源」升到「完整源」才值得整段重建。
 #
@@ -606,8 +627,9 @@ def warmup(years: int = 3, refresh_stored: bool = True,
 
     end = datetime.now().strftime("%Y-%m-%d")
     start = (datetime.now() - timedelta(days=365 * max(1, years) + 30)).strftime("%Y-%m-%d")
-    done = failed = 0
+    done = failed = pending = 0
     failures: list[str] = []
+    pending_codes: list[str] = []
     for code, itype in targets.items():
         try:
             first, last, _ = coverage(code)
@@ -622,6 +644,13 @@ def warmup(years: int = 3, refresh_stored: bool = True,
                 done += 1                       # 确实补到了新数据
             elif is_fresh(new_last):
                 done += 1                       # 没变化但已是最新（多为上市不满 years 年）
+            elif _today_bars_pending(new_last):
+                # 上游还没发布今天这根：15:25 的盘后阶段缺当日日线是常态，
+                # 收盘价同步稍后会补上。这不是缺口，不该让整条阶段变 partial。
+                pending += 1
+                pending_codes.append(code)
+                logger.info("预热 %s：今日日线尚未发布（停在 %s），等收盘价同步补齐",
+                            code, new_last or "空")
             else:
                 failed += 1                     # 该更新却没更新
                 failures.append(f"{code}(停在 {new_last or '空'})")
@@ -668,9 +697,11 @@ def warmup(years: int = 3, refresh_stored: bool = True,
             time.sleep(0.1)
 
     s = stats()
-    logger.info("K线预热完成：%d 成功 %d 失败，候选补齐 %d 只（%d 只未更新），库存 %d 条",
-                done, failed, refreshed, stalled, s.get("bars", 0))
+    logger.info("K线预热完成：%d 成功 %d 失败 %d 待发布，候选补齐 %d 只（%d 只未更新），库存 %d 条",
+                done, failed, pending, refreshed, stalled, s.get("bars", 0))
     msg = f"预热完成：{done} 只成功，{failed} 只失败"
+    if pending:
+        msg += f"，{pending} 只等今日日线发布（16:30 前属正常）"
     if refreshed:
         msg += f"，另补齐 {refreshed} 只候选"
     if stalled:
@@ -680,8 +711,10 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     # 2026-10-20 那次「0 只成功、2 只失败」在台账里照样是 succeeded，
     # 数据缺口被记成健康。refreshed/stalled 只是顺带补的候选，不计入判定。
     ok = failed == 0
-    result = {"ok": ok, "warmed": done, "failed": failed,
+    result = {"ok": ok, "warmed": done, "failed": failed, "pending": pending,
               "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
+    if pending:
+        result["pending_codes"] = pending_codes[:10]
     if not ok:
         result["failed_codes"] = failures[:10]
         result["error"] = (f"{failed} 只跟踪标的的日线没能补到最新"
