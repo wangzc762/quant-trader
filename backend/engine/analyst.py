@@ -430,7 +430,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         "日期": analysis_date, "现价": price,
         "技术综合评分": tech.get("score"), "技术摘要": tech.get("summary"),
         "因子投票": votes,
-        "新闻情绪分": news.get("score"), "新闻摘要": news.get("summary"),
+        "新闻情绪分": (news.get("score") if news.get("score") is not None
+                       else "未获取（没有新闻数据，不要当成中性偏正面）"),
+        "新闻摘要": news.get("summary"),
         "近期标题": headlines,
         "历史结论": history,
     }

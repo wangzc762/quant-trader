@@ -55,13 +55,18 @@ def score_news_sentiment(code: str, instrument_type: str | None = None) -> dict:
 
     Returns
     -------
-    dict  {"score": float 0-1, "summary": str, "headlines": list,
+    dict  {"score": float 0-1 | None, "summary": str, "headlines": list,
            "positive_count": int, "negative_count": int}
+
+    ``score`` 为 None 表示**没有新闻数据**，不是「中性」。2026-10-23 审计：
+    这里原先把「一条新闻都没有」直接写成 0.5，于是它被当成「情绪中性偏正面」
+    喂进买入升级的新闻确认（BUY_NEWS_MIN=0.45），而升级理由还会写「新闻面无
+    重大利空」—— 缺失的数据被当成正面证据。
     """
     headlines = _fetch_news_headlines(code, instrument_type)
     if not headlines:
         return {
-            "score": 0.5,
+            "score": None,
             "summary": "未获取到近期新闻",
             "headlines": [],
             "positive_count": 0,

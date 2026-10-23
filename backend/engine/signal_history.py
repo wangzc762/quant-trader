@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -259,21 +260,28 @@ def enforce_ceiling(action: str, score: float | None,
         return action, ""
     if s < BUY_MIN:
         return action, ""
-    news_known = news_score is not None
-    if news_known:
+    # 新闻分可能来自「未获取到新闻」的占位值：None 与 NaN 都算「未知」，
+    # 不能因为一个占位值就认为新闻确认通过。
+    news_known = False
+    news_value = None
+    if news_score is not None:
         try:
-            if float(news_score) < BUY_NEWS_MIN:
-                return action, ""
+            news_value = float(news_score)
+            if math.isnan(news_value):
+                news_value = None
+            else:
+                news_known = True
         except (TypeError, ValueError):
-            news_known = False
+            news_value = None
+    if news_known and news_value < BUY_NEWS_MIN:
+        return action, ""
     text = " ".join(str(h.get("title", "")) for h in (headlines or []))
     if any(k in text for k in ("暴雷", "退市", "立案", "违规", "造假", "违约")):
         return action, ""
     # 新闻分拿不到时，升级照旧（否则 ETF 几乎永远没有新闻、等于禁掉整个升级
     # 路径），但**不能**在理由里写「新闻面无重大利空」——那是没验证过的事。
     # 2026-10-23 审计：缺数据被当成「无利空」正是本系统一类反复出错的形态。
-    news_note = ("新闻面情绪 {:.2f} ≥ {:.2f}，无重大利空".format(
-                     float(news_score), BUY_NEWS_MIN)
+    news_note = (f"新闻面情绪 {news_value:.2f} ≥ {BUY_NEWS_MIN:.2f}，无重大利空"
                  if news_known else
                  "新闻面未取到情绪分（本条买入没有新闻确认）")
     return "买入", (f"［自动升级］量化因子综合评分 {s:.3f} 已达买入线 {BUY_MIN}，"

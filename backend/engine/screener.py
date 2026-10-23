@@ -618,7 +618,7 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
-            "news_sentiment_score": row.get("news_sentiment_score"),
+            "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
             "news_llm_sentiment": row.get("news_llm_sentiment"),
@@ -1490,8 +1490,11 @@ def _finalize_comparable_scores(df):
     if "_factor_score" not in df.columns:
         df["_factor_score"] = df["score"].astype(float)
     if "news_sentiment_score" not in df.columns:
-        df["news_sentiment_score"] = 0.5
-    df["news_sentiment_score"] = df["news_sentiment_score"].fillna(0.5).astype(float)
+        df["news_sentiment_score"] = float("nan")
+    df["news_sentiment_score"] = df["news_sentiment_score"].astype(float)
+    # 排序用中性 0.5 补缺，但**保留原始列**（NaN = 没取到新闻），因为这一列
+    # 还会传给分析层做买入升级的新闻确认：填成 0.5 就等于替缺失数据作证。
+    news_for_score = df["news_sentiment_score"].fillna(0.5)
     if "qbot_strategy_score" not in df.columns:
         df["qbot_strategy_score"] = float("nan")
     df["qbot_strategy_score"] = df["qbot_strategy_score"].astype(float)
@@ -1506,7 +1509,7 @@ def _finalize_comparable_scores(df):
         technical * 0.50
         + df["_factor_score"].astype(float) * 0.25
         + df["_rel_strength"] * 0.20
-        + df["news_sentiment_score"] * 0.05
+        + news_for_score * 0.05
     ).clip(lower=0, upper=1)
 
     # 两级排序：先按「过不过买入线」，再按综合分。
@@ -1723,7 +1726,7 @@ def _attach_recommendations(df, ctx: AccountContext,
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
-            "news_sentiment_score": row.get("news_sentiment_score"),
+            "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
             "news_llm_sentiment": row.get("news_llm_sentiment"),
@@ -2016,13 +2019,18 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
 
 
 def _apply_news_sentiment_scores(df, max_rows: int):
-    """第 1 层：关键词新闻情绪评分，融入总分。"""
+    """第 1 层：关键词新闻情绪评分，融入总分。
+
+    `news_sentiment_score` 为 NaN 表示「没取到新闻」，不是中性分。取不到就留
+    NaN：排序时按 0.5 中性参与，但传给分析层的值仍是 NaN，买入升级的新闻确认
+    会把它当「未知」而不是「通过了」（2026-10-23 审计）。
+    """
     if df.empty or max_rows <= 0:
         return df
     df = df.copy()
 
     if "news_sentiment_score" not in df.columns:
-        df["news_sentiment_score"] = 0.5
+        df["news_sentiment_score"] = float("nan")
     if "news_sentiment_summary" not in df.columns:
         df["news_sentiment_summary"] = ""
     if "news_headlines" not in df.columns:
@@ -2034,7 +2042,9 @@ def _apply_news_sentiment_scores(df, max_rows: int):
             from backend.engine.news_sentiment import score_news_sentiment
             row = df.loc[idx]
             result = score_news_sentiment(row.get("code"), row.get("_itype"))
-            df.at[idx, "news_sentiment_score"] = float(result.get("score", 0.5))
+            raw = result.get("score")
+            df.at[idx, "news_sentiment_score"] = (
+                float("nan") if raw is None else float(raw))
             df.at[idx, "news_sentiment_summary"] = result.get("summary", "")
             df.at[idx, "news_headlines"] = result.get("headlines")
         except Exception as e:
