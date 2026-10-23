@@ -167,8 +167,17 @@ def get_regime(force: bool = False) -> dict:
     bars, source = _load_bars()
     if len(bars) < MA_LONG:
         _warn_degraded(len(bars), source)
-        r = {"regime": "未知", "source": source, "reason": "指数数据不足，不做大盘过滤",
-             "allow_buy": True, "position_scale": 1.0, "degraded": True}
+        # 「数据不够」不等于「大盘没有风险」。这里原先 allow_buy=True 且
+        # position_scale=1.0：指数源一挂、或库存被重建，唯一那道择时闸门就
+        # 悄悄失效，而且是以「满仓」的方式失效 —— 与本模块宽度分支的原则
+        # （宁可少买不能乱买）正好相反。保留放行（数据缺失不该变成交易禁令），
+        # 但仓位降到中性档，并向看门狗暴露 degraded。
+        r = {"regime": "未知", "source": source,
+             "reason": (f"指数数据不足（{len(bars)} 根，需 {MA_LONG} 根），无法判断大盘"
+                        f"趋势：不做方向过滤，但仓位降到 "
+                        f"{int(NEUTRAL_POSITION_SCALE * 100)}%"),
+             "allow_buy": True, "position_scale": NEUTRAL_POSITION_SCALE,
+             "degraded": True}
         with _lock:
             _cache = (r, time.time())
         return r

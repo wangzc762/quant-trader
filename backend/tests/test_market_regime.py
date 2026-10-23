@@ -90,7 +90,24 @@ class RegimeTest(unittest.TestCase):
         r = self._run([3000 + i for i in range(10)])
         self.assertEqual(r["regime"], "未知")
         self.assertTrue(r["allow_buy"], "取不到数据不能拦住交易")
-        self.assertEqual(r["position_scale"], 1.0)
+        self.assertEqual(r["position_scale"], 0.5)
+
+    def test_insufficient_data_does_not_grant_full_size(self):
+        """放行 ≠ 满仓：判断不了大盘时仓位必须降到中性档。
+
+        原实现 allow_buy=True 且 position_scale=1.0，于是「指数源挂了」这件事
+        会让唯一的择时闸门以「满仓」的方式失效。
+        """
+        r = self._run([3000 + i for i in range(10)])
+        self.assertTrue(r["degraded"])
+        self.assertLess(r["position_scale"], 1.0)
+        self.assertIn("仓位", r["reason"])
+
+    def test_no_index_data_at_all_still_capped(self):
+        r = self._run([])
+        self.assertEqual(r["regime"], "未知")
+        self.assertEqual(r["position_scale"], 0.5)
+        self.assertTrue(r["degraded"])
 
     def test_reason_is_explanatory(self):
         r = self._run([4000 - i * 8 for i in range(90)])

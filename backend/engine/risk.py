@@ -101,12 +101,16 @@ class RiskEngine:
         return True, None
 
     def market_position_scale(self) -> float:
-        """大盘状态对应的仓位系数 —— 中性档减半，取不到就按 1.0。"""
+        """大盘状态对应的仓位系数 —— 中性/未知档减半。
+
+        取不到时**不能按 1.0**：判断不了大盘就按中性档下手，否则「指数数据坏了」
+        会以「满仓」的方式影响每一笔买入（与 market_regime 的未知档同口径）。
+        """
         try:
             from backend.engine.market_regime import get_regime
-            return float(get_regime().get("position_scale", 1.0))
+            return float(get_regime().get("position_scale", 0.5))
         except Exception:
-            return 1.0
+            return 0.5
 
     def calc_buy_quantity(self, stock_code: str, price: float,
                           instrument_type: str | None = None) -> int:

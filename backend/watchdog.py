@@ -263,8 +263,9 @@ def evaluate(snap: dict) -> list[dict]:
                 "context": {"at": at, "age_minutes": age},
             })
 
-    # 大盘择时降级：指数数据不足时 regime 为「未知」，allow_buy 仍为 True ——
-    # 也就是防御信号（跌破均线/深回撤）全部失效，却没有任何人知道。
+    # 大盘择时降级：指数数据不足时 regime 为「未知」—— 防御判断（跌破均线/
+    # 深回撤）全部失效。仓位已被压到中性档（不是满仓），但「今天到底该不该买」
+    # 这个判断仍然缺席，必须有人知道。
     reg = snap.get("regime") or {}
     if reg.get("degraded"):
         out.append({
@@ -273,7 +274,8 @@ def evaluate(snap: dict) -> list[dict]:
             "title": "看门狗：大盘择时降级（不做大盘过滤）",
             "detail": (f"指数数据不足，regime=未知（来源 {reg.get('source')}）："
                        f"{reg.get('reason') or '未说明'}。防御信号在这段时间不会生效，"
-                       "买入不受大盘限制。"),
+                       "买入不再受大盘限制（仓位已按中性档压到 "
+                       f"{reg.get('position_scale')}）。"),
             "context": {"at": at, "source": reg.get("source")},
         })
 
