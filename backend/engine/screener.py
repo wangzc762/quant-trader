@@ -619,6 +619,7 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
+            "qbot_factor_coverage": _to_float(row.get("qbot_factor_coverage")),
             "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
@@ -1725,6 +1726,7 @@ def _attach_recommendations(df, ctx: AccountContext,
             "rel_strength": _to_float(row.get("rel_strength")),
             "score_reason": _factor_reason(row),
             "qbot_strategy_score": row.get("qbot_strategy_score"),
+            "qbot_factor_coverage": _to_float(row.get("qbot_factor_coverage")),
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
@@ -2002,6 +2004,8 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         df["qbot_strategy_signals"] = None
     if "qbot_model_extensions" not in df.columns:
         df["qbot_model_extensions"] = None
+    if "qbot_factor_coverage" not in df.columns:
+        df["qbot_factor_coverage"] = float("nan")
 
     top_index = list(df.head(max_rows).index)
     for idx in top_index:
@@ -2015,6 +2019,9 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
             df.at[idx, "qbot_strategy_summary"] = result.get("summary")
             df.at[idx, "qbot_strategy_signals"] = result.get("signals")
             df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
+            cov = result.get("coverage")
+            df.at[idx, "qbot_factor_coverage"] = (float(cov) if cov is not None
+                                                  else float("nan"))
         except Exception as e:
             logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
 

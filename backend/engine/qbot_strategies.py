@@ -25,6 +25,14 @@ MODEL_STRATEGIES = [
 ]
 
 
+# 评分由哪些因子投票组成。核心七个是纯价格因子（只要有 K 线就该算得出来），
+# 缺哪个都说明计算链路出了问题；可选的三个依赖独立数据源（资金流/份额/筹码），
+# 缺了是常态，但必须让人能区分「没参与」和「算出来是中性」。
+CORE_FACTOR_NAMES = ("布林线均值回归", "均线/EMA", "KDJ+MACD", "RSI/StochRSI",
+                     "ARBR情绪", "Aroon趋势", "RSRS择时")
+OPTIONAL_FACTOR_NAMES = ("主力资金流", "ETF份额变化", "筹码分布")
+
+
 def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
              *, as_of_date: str | None = None) -> float | None:
     """计算最新 ATR（Average True Range），失败返回 None。"""
@@ -99,10 +107,25 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     else:
         summary = f"{'、'.join(neutral[:3])} 未形成明确信号"
 
+    # 参与投票的因子覆盖率：`compose_score` 只对「实际出现」的因子做加权平均，
+    # 所以两个标的即便都叫 0.7 分，依据的证据分量也可能完全不同。不记下来，
+    # 排名和买入线看起来就像同一个口径。
+    used = {s.get("name") for s in signals}
+    missing_core = [n for n in CORE_FACTOR_NAMES if n not in used]
+    optional_missing = [n for n in OPTIONAL_FACTOR_NAMES if n not in used]
+    coverage = round((len(CORE_FACTOR_NAMES) - len(missing_core))
+                     / len(CORE_FACTOR_NAMES), 3)
+    if missing_core:
+        summary += (f"（核心因子缺失 {len(missing_core)}/{len(CORE_FACTOR_NAMES)}："
+                    f"{'、'.join(missing_core)}，评分代表性不足）")
+
     return {
         "score": round(score, 3),
         "summary": summary,
         "signals": signals,
+        "coverage": coverage,
+        "missing_factors": missing_core,
+        "optional_missing": optional_missing,
         "model_extensions": MODEL_STRATEGIES,
     }
 
