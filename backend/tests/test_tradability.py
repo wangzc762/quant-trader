@@ -135,5 +135,87 @@ class ValuationMaskTest(unittest.TestCase):
         self.assertIn("002594", keep)
 
 
+class SuspendStatusTest(unittest.TestCase):
+    """「保护有没有在工作」不能靠「库里有没有行」来判断。
+
+    停牌只存关注名单，正常日子入库 0 行才是对的。2026-10-24 实测
+    `suspend_d(trade_date=20261022)` 全市场 8 行、关注名单 0 行，旧逻辑却
+    报「停牌保护未生效」并写进台账 warnings —— 假警报和真漏报一样有害。
+    """
+
+    def _status(self, *, rows=0, newest=None, stale=None, marker=None):
+        from backend.engine import metrics_store
+        real_cov, real_stale = metrics_store.coverage, metrics_store.is_live_stale
+        metrics_store.coverage = lambda kind: {"rows": rows, "newest": newest}
+        metrics_store.is_live_stale = lambda d: bool(stale)
+        real_marker = td._fetch_marker
+        td._fetch_marker = lambda: (marker or {})
+        try:
+            return td.status()
+        finally:
+            metrics_store.coverage = real_cov
+            metrics_store.is_live_stale = real_stale
+            td._fetch_marker = real_marker
+
+    def test_zero_rows_with_fresh_fetch_is_active(self):
+        """今天拉过、关注名单没人停牌 → 保护是有效的，不是「未生效」。"""
+        st = self._status(rows=0, marker={"date": "2026-10-24", "fetched": 8,
+                                          "stored": 0}, stale=False)
+        self.assertTrue(st["active"], st)
+        self.assertEqual(st["fetched"], 8)
+        self.assertEqual(st["last_fetch"], "2026-10-24")
+
+    def test_zero_rows_without_marker_is_inactive(self):
+        """从没拉过、库里也空 → 这才是「无法区分没停牌与没权限」。"""
+        st = self._status(rows=0, marker={}, stale=False)
+        self.assertFalse(st["active"])
+        self.assertIn("从未成功拉取", st["reason"])
+
+    def test_stale_marker_is_inactive_and_says_when(self):
+        st = self._status(rows=0, marker={"date": "2026-10-20", "fetched": 3},
+                          stale=True)
+        self.assertFalse(st["active"])
+        self.assertIn("2026-10-20", st["reason"])
+
+    def test_fresh_rows_still_active(self):
+        st = self._status(rows=12, newest="2026-10-24", marker={"date": "2026-10-24"},
+                          stale=False)
+        self.assertTrue(st["active"])
+        self.assertEqual(st["rows"], 12)
+
+    def test_ingest_records_suspend_marker(self):
+        """采集成功（哪怕入库 0 行）必须留下「问过上游」的痕迹。"""
+        from backend.engine import metrics_ingest as mi
+        written = {}
+
+        class _Coll:
+            def update_one(self, flt, upd, upsert=False):
+                written["filter"] = flt
+                written["set"] = upd["$set"]
+
+        class _DB:
+            def __getitem__(self, name):
+                self.name = name
+                return _Coll()
+
+        import sys
+        import types
+        fake = types.ModuleType("backend.db")
+        fake.get_db = lambda: _DB()
+        real = sys.modules.get("backend.db")
+        sys.modules["backend.db"] = fake
+        try:
+            mi._record_suspend_fetch("2026-10-24", 8, 0)
+        finally:
+            if real is not None:
+                sys.modules["backend.db"] = real
+            else:
+                sys.modules.pop("backend.db", None)
+        self.assertEqual(written["filter"], {"_id": mi.SUSPEND_FETCH_ID})
+        self.assertEqual(written["set"]["date"], "2026-10-24")
+        self.assertEqual(written["set"]["fetched"], 8)
+        self.assertEqual(written["set"]["stored"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -49,31 +49,53 @@ def check_tradable(code: str, as_of_date: str | None = None
     return True, None
 
 
+def _fetch_marker() -> dict:
+    """最近一次停牌数据拉取的标记（metrics_ingest 写入）。"""
+    try:
+        from backend.db import get_db
+        return get_db()["market_meta"].find_one({"_id": "suspend_fetch"}) or {}
+    except Exception as e:
+        logger.debug("停牌拉取标记读取失败: %s", e)
+        return {}
+
+
 def status() -> dict:
     """停牌保护到底有没有在生效。
 
     为什么需要这个函数
     ──────────────────
-    `is_suspended` 查不到就放行，这在数据源正常时是对的；但实测 2026-10-22
-    起 `suspend_d` 连续多个交易日返回 0 行 —— 「今天没人停牌」和「没有权限、
-    永远查不到」在库里的样子一模一样（都是空）。于是「停牌挡买卖」这个保护
-    是空转的，而任何台账上都看不出来。
+    `is_suspended` 查不到就放行，这在数据源正常时是对的；但「今天没人停牌」
+    和「没有权限、永远查不到」在库里长得一模一样（都是空）。
 
-    这里把「保护是否真的在工作」变成可读的状态，供盘后阶段/台账打印。
+    2026-10-24 复查发现前一次判断本身也是错的：库里 0 行并不代表数据源坏。
+    `suspend_d(trade_date=20261022)` 全市场返回 8 行，而关注名单（ETF + 两只
+    自选股）里没人停牌，所以入库 0 行是正常结果 —— 却把「今天没人停牌」误报
+    成「停牌保护未生效」。真正的判据是「数据源今天有没有应答」，也就是
+    metrics_ingest 落下的拉取标记。
     """
+    marker = _fetch_marker()
+    fetched = int(marker.get("fetched") or 0)
+    mark_date = marker.get("date")
     try:
         from backend.engine import metrics_store
         cov = metrics_store.coverage("suspend")
     except Exception as e:
-        return {"active": False, "rows": 0, "newest": None,
+        return {"active": False, "rows": 0, "newest": None, "fetched": fetched,
                 "reason": f"停牌数据不可读: {str(e)[:60]}"}
     rows = int(cov.get("rows") or 0)
     newest = cov.get("newest")
-    if rows == 0:
-        return {"active": False, "rows": 0, "newest": None,
-                "reason": ("suspend 数据从未入库（上游返回空，无法区分「无停牌」与"
-                           "「无权限」），停牌保护当前未生效")}
-    if metrics_store.is_live_stale(newest):
+    if rows > 0 and newest and not metrics_store.is_live_stale(newest):
+        return {"active": True, "rows": rows, "newest": newest,
+                "fetched": fetched, "reason": ""}
+    # 库里只存关注名单的停牌记录；真正的判据是「今天拉取过」。
+    if mark_date and not metrics_store.is_live_stale(mark_date):
+        return {"active": True, "rows": rows, "newest": newest,
+                "fetched": fetched, "last_fetch": mark_date, "reason": ""}
+    if mark_date:
         return {"active": False, "rows": rows, "newest": newest,
-                "reason": f"停牌数据最新只到 {newest}，已过期，停牌保护当前未生效"}
-    return {"active": True, "rows": rows, "newest": newest, "reason": ""}
+                "fetched": fetched, "last_fetch": mark_date,
+                "reason": f"停牌数据最后一次拉取是 {mark_date}，已过期，"
+                          f"停牌保护当前未生效"}
+    return {"active": False, "rows": rows, "newest": newest, "fetched": fetched,
+            "reason": ("从未成功拉取过停牌数据（suspend_d 没被调用或全部失败），"
+                       "无法区分「今天没人停牌」与「没权限」，停牌保护当前未生效")}

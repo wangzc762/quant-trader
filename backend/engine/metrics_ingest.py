@@ -33,6 +33,9 @@ BACKFILL_KINDS = ["fund_flow", "basic"]
 
 
 BASELINE_ID = "relevant_codes"     # 关注名单的落库位置
+# 停牌数据「拉取过」的标记。停牌只存关注名单，正常日子入库 0 行才是对的；
+# 不记拉取结果，就永远分不清「今天没人停牌」和「接口/权限坏了」。
+SUSPEND_FETCH_ID = "suspend_fetch"
 
 
 def _baseline() -> set[str]:
@@ -197,6 +200,27 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
             if str(r.get("ts_code") or "").split(".")[0].zfill(6) in keep]
 
 
+def _record_suspend_fetch(day: str, fetched: int, stored: int) -> None:
+    """记下「停牌数据源在这一天确实被问过、并且回来了多少」。
+
+    2026-10-24 实测：`suspend_d(trade_date=20261022)` 全市场返回 8 行，
+    但关注名单（ETF + 两只自选股）里没人停牌 → 入库 0 行。而
+    `tradability.status()` 用「库里有几行」判断保护是否在工作，于是把
+    「今天没人停牌」误报成「停牌保护未生效」，还写进了台账 warnings。
+    这里把拉取结果落一条标记，让判断依据变成「数据源是否真的应答」。
+    """
+    try:
+        from backend.db import get_db
+        get_db()["market_meta"].update_one(
+            {"_id": SUSPEND_FETCH_ID},
+            {"$set": {"date": day, "fetched": int(fetched),
+                      "stored": int(stored),
+                      "at": datetime.now().isoformat(timespec="seconds")}},
+            upsert=True)
+    except Exception as e:
+        logger.debug("停牌拉取标记写入失败: %s", e)
+
+
 def ingest_day(date: str | None = None) -> dict:
     """收一个交易日的全部指标。"""
     from backend.engine import metrics_store
@@ -218,6 +242,8 @@ def ingest_day(date: str | None = None) -> dict:
             continue
         n = metrics_store.save(kind, rows, src="tushare")
         out[kind] = {"取到": len(rows), "入库": n}
+        if kind == "suspend":
+            _record_suspend_fetch(d, len(rows), n)
         # 停牌允许 0 行（今天没人停牌是正常的），其余类别 0 行就是没数据
         if n == 0 and kind != "suspend":
             empty.append(kind)
