@@ -126,13 +126,17 @@ class PaperEngine:
         today = date.today().isoformat()
         if pos:
             total_qty = pos["quantity"] + quantity
-            avg_cost = (pos["cost_price"] * pos["quantity"] + price * quantity) / total_qty
+            # 成本价口径：含买入费用（A 股券商「摊薄成本」的算法）。
+            # 原来只记成交价，持仓盈亏里永远看不到手续费，卖出时也要等亏到
+            # 手续费之外才显示亏损 —— 小仓位高频时这个误差能吃掉整年的收益。
+            avg_cost = (pos["cost_price"] * pos["quantity"] + cost["total_cost"]) / total_qty
             # buy_date 记「最新一笔买入日」：加仓后老仓当晚已解锁（盘前已跑过
             # t1_unlock），若继续沿用老的 buy_date，盘后 t1_unlock 会把今天
             # 新买的这批一起解锁成可卖，等于当天买入当天可卖，违反 T+1。
             storage.upsert_position(stock_code, total_qty, pos["available"], avg_cost, today)
         else:
-            storage.upsert_position(stock_code, quantity, 0, price, today)
+            storage.upsert_position(stock_code, quantity, 0,
+                                    cost["total_cost"] / quantity, today)
 
         logger.info(f"[BUY FILLED] {stock_code} x{quantity} @ {price:.2f}, 费用={cost['total_cost']:.2f}")
         return {"order_id": order_id, "status": "filled", "price": price, "quantity": quantity}
