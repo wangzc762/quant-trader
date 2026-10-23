@@ -40,7 +40,12 @@ def _is_analysis_signal(sig: dict) -> bool:
 
 
 def _forward_from_bars(df, signal_date: str, n: int):
-    """返回 (基准收盘, N 交易日后收盘, 收益%)；K线不足返回 None。"""
+    """返回 (基准价, N 交易日后收盘, 收益%)；K线不足返回 None。
+
+    基准用**信号日开盘价**：盘前信号在开盘前后就该成交，用当日收盘当基准
+    等于把信号当天那一段涨跌整个丢掉（盘前看多、当天就涨的信号会被记成
+    「没赚到」）。开盘价缺失时退回最近一根 ≤ 信号日的收盘，保持旧行为。
+    """
     if df is None or len(df) == 0 or "date" not in df.columns:
         return None
     dates = df["date"].astype(str)
@@ -52,7 +57,14 @@ def _forward_from_bars(df, signal_date: str, n: int):
     j = idx + n
     if j >= len(df):
         return None
-    base = float(df.iloc[idx]["close"])
+    base = None
+    if dates.iloc[idx] == signal_date and "open" in df.columns:
+        try:
+            base = float(df.iloc[idx]["open"])
+        except (TypeError, ValueError):
+            base = None
+    if not base or base <= 0:
+        base = float(df.iloc[idx]["close"])
     fwd = float(df.iloc[j]["close"])
     if base <= 0:
         return None
