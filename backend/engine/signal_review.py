@@ -315,13 +315,24 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
 
 
 def latest() -> dict:
+    """读最近一次落库的复盘结果。
+
+    口径字段追加之后，旧落库文档里没有 `execution` 分块 —— 如果直接返回，
+    看板会拿旧口径的数字冒充新口径。这里检测到缺字段就现场重算一次并覆盖，
+    宁可多算一秒，也不让「不知道是否成交」的数据看起来是成交口径。
+    """
     try:
         from backend.db import get_db
         db = get_db()
         if db is None:
             return {"available": False}
         doc = db[COLL].find_one({"_id": "latest"}, {"_id": 0})
-        return doc or {"available": False}
+        if not doc:
+            return {"available": False}
+        if doc.get("available") and "execution" not in doc:
+            logger.info("信号复盘落库为旧口径（缺 execution 分块），现场重算")
+            return review()
+        return doc
     except Exception as e:
         logger.warning("读信号复盘失败: %s", e)
         return {"available": False}

@@ -108,5 +108,32 @@ class RealModeLedgerTest(unittest.TestCase):
         self.assertIn('elif mode == "real" and passed', src)
 
 
+class LatestSchemaTest(unittest.TestCase):
+    """落库的复盘可能是旧口径，读的时候不能直接返回。"""
+
+    def _latest_with(self, doc):
+        from backend.engine import signal_review
+        fake = mock.Mock()
+        fake.find_one.return_value = doc
+        db = {"signal_review": fake}
+        with mock.patch("backend.db.get_db", return_value=db), \
+                mock.patch.object(signal_review, "review",
+                                  return_value={"available": True,
+                                                "execution": {}}) as rv:
+            out = signal_review.latest()
+        return out, rv
+
+    def test_old_payload_is_recomputed(self):
+        out, rv = self._latest_with({"available": True, "scored": 24})
+        rv.assert_called_once()
+        self.assertIn("execution", out)
+
+    def test_new_payload_is_returned_as_is(self):
+        out, rv = self._latest_with({"available": True, "execution": {},
+                                     "scored": 24})
+        rv.assert_not_called()
+        self.assertEqual(out["scored"], 24)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
