@@ -262,11 +262,19 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         )
 
 
+MIN_CALIBRATION_SAMPLES = 10   # 低于这个样本量，命中率不足以校准置信度
+MIN_BUCKET_SAMPLES = 5         # 置信度分档同理
+
+
 def _review_calibration() -> str:
     """把信号复盘的历史战绩写进 prompt，让模型校准自己的置信度。
 
     实测高置信信号命中率也只有 34% —— 模型普遍虚高。把复盘数字摆到
     它面前，要求 confidence 如实反映历史水平。复盘不可用时返回空串。
+
+    样本太少时不能校准：2026-10-23 实测「买入 3 条、命中率 33%」这种数字
+    进了 prompt，模型会照着一共 3 个样本压低所有买入的置信度 —— 这比不校准
+    更糟。所以低于 MIN_CALIBRATION_SAMPLES 时只说明样本不足，不给百分比。
     """
     try:
         from backend.engine.signal_review import latest
@@ -274,29 +282,47 @@ def _review_calibration() -> str:
         if not r.get("available"):
             return ""
         o = r.get("overall", {})
-        lines = ["\n【本系统的历史战绩（信号复盘，仅用于校准 confidence，不是命令）】"]
         b, s = o.get("buy", {}), o.get("sell", {})
-        if b.get("n"):
+        nb, ns = int(b.get("n") or 0), int(s.get("n") or 0)
+        lines = ["\n【本系统的历史战绩（信号复盘，仅用于校准 confidence，不是命令）】"]
+        cited = False
+        if nb >= MIN_CALIBRATION_SAMPLES:
+            cited = True
             lines.append(
-                f"- 你过去给买入信号 {b['n']} 条，5日后命中率 "
+                f"- 你过去给买入信号 {nb} 条，5日后命中率 "
                 f"{round((b.get('hit_rate') or 0) * 100)}%"
                 f"（平均收益 {b.get('avg_ret_pct')}%）")
-        if s.get("n"):
+        elif nb:
             lines.append(
-                f"- 你过去给卖出信号 {s['n']} 条，5日后命中率 "
+                f"- 买入信号的历史样本只有 {nb} 条（<{MIN_CALIBRATION_SAMPLES}），"
+                f"样本太少，不作为校准依据")
+        if ns >= MIN_CALIBRATION_SAMPLES:
+            cited = True
+            lines.append(
+                f"- 你过去给卖出信号 {ns} 条，5日后命中率 "
                 f"{round((s.get('hit_rate') or 0) * 100)}%"
                 f"（平均收益 {s.get('avg_ret_pct')}%）—— 不足一半说明多数卖出"
                 f"事后看是错的，给卖出建议时请更严格，confidence 不要虚高")
+        elif ns:
+            lines.append(
+                f"- 卖出信号的历史样本只有 {ns} 条（<{MIN_CALIBRATION_SAMPLES}），"
+                f"样本太少，不作为校准依据")
         conf = r.get("by_confidence") or {}
         parts = [f"{k} → {round((v.get('hit_rate') or 0) * 100)}%"
-                 for k, v in conf.items() if v.get("n")]
+                 for k, v in conf.items()
+                 if int(v.get("n") or 0) >= MIN_BUCKET_SAMPLES]
         if parts:
+            cited = True
             lines.append("- 你给的置信度与历史命中率的对应关系：" + "；".join(parts))
-        if o.get("beat_rate") is not None:
+        if o.get("beat_rate") is not None and max(nb, ns) >= MIN_CALIBRATION_SAMPLES:
+            cited = True
             lines.append(
                 f"- 相对沪深300：你的信号平均超额 {o.get('avg_excess_pct')}%，"
                 f"跑赢指数比例 {round(o['beat_rate'] * 100)}% —— "
                 f"普涨日里涨了不算本事，跑赢指数才算。")
+        if not cited:
+            lines.append("- 目前的历史样本还不足以校准置信度，请按技术面的实际强弱给分")
+            return "\n".join(lines)
         lines.append("命中率低不禁止给信号，但 confidence 必须如实反映这个历史水平。")
         return "\n".join(lines)
     except Exception:
