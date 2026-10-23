@@ -183,6 +183,46 @@ class RankingUsesGateScoreTest(unittest.TestCase):
         self.assertIn("top_n * 8", src)
 
 
+class CoverageGateTest(unittest.TestCase):
+    """因子证据不足的标的，技术分过线也不算「可买」。
+
+    典型场景：某只 ETF 的 7 个核心因子里只有 3 个算得出来（fund_flow 只有
+    个股、chip 未过月检、etf_share 只对 ETF）。综合分是这 3 个的加权平均，
+    全多头就能拿高分；但这和「7 个因子一致偏多」不是同一件事。
+    """
+
+    def _df(self, cov):
+        row = {"code": "X", "_factor_score": 0.9, "_rel_strength": 0.9,
+               "qbot_strategy_score": 0.70, "news_sentiment_score": 0.5}
+        if cov is not None:
+            row["qbot_factor_coverage"] = cov
+        return pd.DataFrame([row])
+
+    def test_full_coverage_stays_buyable(self):
+        out = screener._finalize_comparable_scores(self._df(1.0))
+        self.assertTrue(bool(out["_buyable"].iloc[0]))
+        self.assertFalse(bool(out["_low_coverage"].iloc[0]))
+
+    def test_low_coverage_blocks_buyable(self):
+        out = screener._finalize_comparable_scores(self._df(0.43))
+        self.assertFalse(bool(out["_buyable"].iloc[0]))
+        self.assertTrue(bool(out["_low_coverage"].iloc[0]))
+
+    def test_nan_coverage_counts_as_insufficient(self):
+        out = screener._finalize_comparable_scores(self._df(float("nan")))
+        self.assertFalse(bool(out["_buyable"].iloc[0]))
+
+    def test_missing_column_keeps_previous_behaviour(self):
+        # 旧数据/单测里没有覆盖率列时，行为与修复前一致（只看技术分）
+        out = screener._finalize_comparable_scores(self._df(None))
+        self.assertTrue(bool(out["_buyable"].iloc[0]))
+
+    def test_doc_records_coverage_gate(self):
+        src = _screener_source()
+        self.assertIn("MIN_FACTOR_COVERAGE", src)
+        self.assertIn("blocked_by_coverage", src)
+
+
 def _gap(a, b):
     return abs(float(a) - float(b))
 

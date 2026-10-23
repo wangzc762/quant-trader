@@ -20,6 +20,10 @@ _QDII_NAME_PAT = (
 
 # 行情源条数相对「历史高水位」低于这个比例，判为分页截断（不完整的市场）
 UNIVERSE_MIN_RATIO = 0.8
+# 因子覆盖率低于这条线 = 「证据不足」：即使技术分过买入线，也不当可买。
+# 综合分是已算出的因子的加权平均，3 个因子全多头能拿高分，和 7 个因子一致
+# 偏多不是同一件事 —— 前者是「只看得到一部分」，后者才是「都看过了」。
+MIN_FACTOR_COVERAGE = 0.6
 
 # 市场宽度（上涨标的占比）只在样本足够时记录：绝对下限 + 相对历史全量的下限
 BREADTH_MIN_ROWS = 200
@@ -288,20 +292,33 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     except Exception:  # pragma: no cover - 极端情况下的兜底
         BUY_MIN = 0.6
     tech = candidates.get("qbot_strategy_score")
+    buyable = candidates.get("_buyable")
+    low_cov = candidates.get("_low_coverage")
     if tech is not None:
-        above_buy_line = int((tech.fillna(0).astype(float) >= BUY_MIN).sum())
+        tech_pass = tech.fillna(0).astype(float) >= BUY_MIN
+        above_buy_line = int(buyable.fillna(False).astype(bool).sum()) if buyable is not None else int(tech_pass.sum())
         tech_max = float(tech.max()) if len(tech) else 0.0
     else:
-        above_buy_line, tech_max = 0, 0.0
+        tech_pass, above_buy_line, tech_max = None, 0, 0.0
+    blocked_by_coverage = 0
+    if tech_pass is not None and low_cov is not None:
+        blocked_by_coverage = int((tech_pass & low_cov.fillna(False).astype(bool)).sum())
     if above_buy_line == 0:
-        logger.warning(
-            "选股：%d 只候选没有一只技术分达到买入线 %.2f（最高 %.3f），"
-            "本轮分析只可能产出「持有」；请检查复核池/评分口径",
-            len(codes), BUY_MIN, tech_max,
-        )
+        if blocked_by_coverage:
+            logger.warning(
+                "选股：%d 只候选里 %d 只技术分≥%.2f 但因子覆盖不足（<%.0f%%），"
+                "按证据不足不计入可买；最高技术分 %.3f",
+                len(codes), blocked_by_coverage, BUY_MIN, MIN_FACTOR_COVERAGE * 100, tech_max,
+            )
+        else:
+            logger.warning(
+                "选股：%d 只候选没有一只技术分达到买入线 %.2f（最高 %.3f），"
+                "本轮分析只可能产出「持有」；请检查复核池/评分口径",
+                len(codes), BUY_MIN, tech_max,
+            )
     else:
-        logger.info("选股：%d/%d 只候选技术分≥买入线 %.2f（最高 %.3f）",
-                    above_buy_line, len(codes), BUY_MIN, tech_max)
+        logger.info("选股：%d/%d 只候选技术分≥买入线 %.2f 且因子覆盖≥%.0f%%（最高 %.3f）",
+                    above_buy_line, len(codes), BUY_MIN, MIN_FACTOR_COVERAGE * 100, tech_max)
 
     # ── 写入 MongoDB ───────────────────────────────────────────────
     result_doc = _build_screening_doc(
@@ -315,6 +332,8 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     )
     result_doc["buy_line"] = BUY_MIN
     result_doc["above_buy_line"] = above_buy_line
+    result_doc["min_factor_coverage"] = MIN_FACTOR_COVERAGE
+    result_doc["blocked_by_coverage"] = blocked_by_coverage
     _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
                                 deploy_cash_pct, lot_size)
     if save:
@@ -1523,6 +1542,17 @@ def _finalize_comparable_scores(df):
     except Exception:  # pragma: no cover
         BUY_MIN = 0.6
     df["_buyable"] = technical >= BUY_MIN
+    # 覆盖率门槛：因子证据不足的标的即使技术分过线，也不算「可买」。
+    # 每只 ETF 的 7 个核心因子里通常有 3~4 个因数据源限制算不出来
+    # （fund_flow 只有个股、chip 未过月检、etf_share 只对 ETF），综合分只是
+    # 这些「能算的」的加权平均，覆盖率低时高分并不等于强信号。
+    cov = df["qbot_factor_coverage"] if "qbot_factor_coverage" in df.columns else None
+    if cov is not None:
+        cov = df["qbot_factor_coverage"].astype(float).fillna(0.0)
+        df["_buyable"] = df["_buyable"] & (cov >= MIN_FACTOR_COVERAGE)
+        df["_low_coverage"] = cov < MIN_FACTOR_COVERAGE
+    else:
+        df["_low_coverage"] = False
     # 落库/前端只看 qbot_strategy_score：把 NaN 补成同一档兜底值，
     # 「是否真的复核过」由 qbot_strategy_summary 文案与 _technical_for_rank 区分。
     df["qbot_strategy_score"] = technical
