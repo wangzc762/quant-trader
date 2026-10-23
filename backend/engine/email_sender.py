@@ -227,6 +227,11 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
 4. 结尾写「今日投资小课堂」：选一个今天报告中出现的术语（如MACD、量比、均线等），用100字左右通俗解释
 5. 最后加免责声明：本报告由 AI 自动生成，仅供学习参考，不构成投资建议
 
+**关于风控**（必须遵守）：
+- 风控状态不是「通过」的信号，一律写成「AI 的观点，本次未执行」，不能写成建议你去买/卖。
+- 如果**所有**信号都被风控拦截，开头第一句必须明确写「今日没有可执行的操作」，再解释为什么被拦（是保护，不是机会被浪费）。
+- 不要在标题或卡片大字里把被拦截的信号渲染成可执行的买入/卖出。
+
 输出纯 HTML 片段（只输出 <body> 的内容，不要 ```html 包裹），使用内联 CSS，字体用系统默认，整体风格简洁专业。"""
 
     llm = ChatOpenAI(
@@ -362,7 +367,14 @@ def _template_html(actionable: list, all_sigs: list,
             reject  = s.get("reject_reason") or ""
             target  = s.get("target_price")
 
-            acolor   = "#00b894" if action == "买入" else "#e17055"
+            # 被风控拦截的观点不能按「可执行信号」的样子渲染：标题用灰色、
+            # 动作后面标「未执行」，否则扫一眼就是一串绿色的「买入」。
+            if passed:
+                acolor = "#00b894" if action == "买入" else "#e17055"
+                action_label = action
+            else:
+                acolor = "#8e8e93"
+                action_label = f"{action}（未执行）"
             rstatus  = "#27ae60" if passed else "#e67e22"
             rtext    = "✓ 风控通过" if passed else f"✗ 风控拦截：{reject}"
             conf_tip = "非常可靠，建议重点关注" if conf >= 80 else "可靠性中等，需结合自身判断" if conf >= 65 else "可靠性偏低，谨慎参考"
@@ -373,7 +385,7 @@ def _template_html(actionable: list, all_sigs: list,
             <div style="border:1px solid #e0e0e0;border-radius:10px;margin-bottom:24px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.06)">
               <div style="background:{acolor};padding:16px 24px;color:#fff;display:flex;justify-content:space-between;align-items:center">
                 <div>
-                  <span style="font-size:22px;font-weight:700">{action}</span>
+                  <span style="font-size:22px;font-weight:700">{action_label}</span>
                   <span style="font-size:18px;margin-left:10px;opacity:.9">{name + ' ' if name else ''}{code}</span>
                 </div>
                 <span style="background:rgba(255,255,255,.2);padding:4px 14px;border-radius:20px;font-size:13px">{rtext}</span>
@@ -403,10 +415,23 @@ def _template_html(actionable: list, all_sigs: list,
               </div>
             </div>"""
 
-        body = regime_html + f"""
+        blocked_n = len(actionable) - pass_n
+        blocked_note = (f"，被风控拦截 <b>{blocked_n}</b> 个" if blocked_n else "")
+        # 全部被拦时，必须先说清楚「今天没有可执行操作」，否则整页绿色的
+        # 买入卡片会被读成操作建议（2026-10-23 实盘就是这样：5 个买入全被
+        # 大盘防御拦下，邮件却大字写着「买入」）。
+        all_blocked_html = ""
+        if actionable and pass_n == 0:
+            all_blocked_html = f"""
+        <div style="margin-bottom:20px;padding:16px 20px;background:#fff4e5;border-radius:8px;border-left:4px solid #e67e22">
+          <b style="color:#b35c00">⚠️ 今日没有可执行的操作</b><br>
+          <span style="color:#555;font-size:14px;line-height:1.7">下面 {len(actionable)} 个观点是 AI 的分析结论，但<b>全部被风控拦下</b>，不构成买入/卖出建议。拦截原因见每张卡片的标注 —— 拦下是保护，不是机会被浪费。</span>
+        </div>"""
+
+        body = regime_html + all_blocked_html + f"""
         <div style="margin-bottom:20px;padding:16px 20px;background:#f0f7ff;border-radius:8px;border-left:4px solid #4a90e2">
           <b style="color:#2c7be5">📈 今日概况</b>&nbsp;&nbsp;
-          共分析 <b>{total}</b> 只标的，产生买卖信号 <b>{len(actionable)}</b> 个，通过风控 <b>{pass_n}</b> 个
+          共分析 <b>{total}</b> 只标的，产生买卖观点 <b>{len(actionable)}</b> 个，其中可执行 <b>{pass_n}</b> 个{blocked_note}
         </div>
         {cards}
         <div style="background:#fffbf0;border-left:4px solid #f0a500;padding:18px 20px;border-radius:0 8px 8px 0;margin-top:8px">
