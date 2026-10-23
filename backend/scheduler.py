@@ -600,6 +600,95 @@ def run_chip_monthly_check():
 
 
 def _check_intraday_stops() -> dict:
+    """盘中止损/止盈监控总入口：模拟盘真平仓，实盘只出建议。
+
+    **为什么模拟盘必须盘中扫**：`PaperEngine` 是这套系统里唯一真正会成交的
+    通道。如果止损只在 08:40 盘前判断一次，那么盘中跌破 -8% 的仓位要等到
+    第二天早上才可能被处理 —— 所谓「止损」变成「隔夜再看」。而盘前那次用的
+    还是昨天的收盘价，等于用旧数据判断新风险。
+
+    实盘仍只生成信号 + 邮件（实盘不下单是既定设计），账本不可用时实盘部分
+    必须抛异常（由 `run_price_sync` 记 failed），但模拟盘不受 MySQL 影响。
+    """
+    sim_scan = None
+    try:
+        sim_scan = _check_intraday_stops_sim()
+    except Exception as e:
+        logger.error(f"模拟盘盘中止损监控异常: {e}")
+        sim_scan = {"error": str(e)[:200]}
+
+    real_scan = _check_intraday_stops_real()
+    merged = dict(real_scan)
+    merged["sim"] = sim_scan
+    return merged
+
+
+def _check_intraday_stops_sim() -> dict:
+    """模拟盘盘中止损：取不到现价要记账，触发即按 PaperEngine 实际卖出。"""
+    from datetime import date
+    from backend import storage
+    from backend.engine.paper import PaperEngine
+    from backend.engine.risk import RiskEngine
+    from backend.ws import broadcast
+
+    scan = {"holdings": 0, "priced": 0, "triggered": 0,
+            "unpriced": [], "cost_missing": []}
+    positions = storage.list_positions()
+    scan["holdings"] = len(positions)
+    if not positions:
+        _report_stop_scan(scan, mode="sim")
+        return scan
+
+    engine = RiskEngine()
+    signals = engine.generate_stop_signals()
+    book = dict(engine.stop_scan or {})
+    for k in ("holdings", "priced", "unpriced", "cost_missing"):
+        if k in book:
+            scan[k] = book[k]
+    _report_stop_scan(scan, mode="sim")
+    if not signals:
+        return scan
+
+    paper = PaperEngine()
+    today = date.today().isoformat()
+    alerted = _stop_alerted.setdefault(f"sim:{today}", set())
+    for stale in [k for k in _stop_alerted if not k.endswith(today)]:
+        _stop_alerted.pop(stale, None)
+
+    fresh = [s for s in signals if s.stock_code not in alerted]
+    if not fresh:
+        return scan
+
+    placed = []
+    for sig in fresh:
+        alerted.add(sig.stock_code)
+        sig_dict = sig.model_dump()
+        sig_dict["mode"] = "sim"
+        sig_dict["batch"] = "盘中监控 " + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sig_dict["decision_stage"] = "executable"
+        sig_dict["decision_status"] = "盘中风控触发"
+        _enrich_signal_decision(sig_dict, None, "sim", {})
+        sig_id = storage.save_signal(sig_dict)
+        qty = _get_available_qty(sig.stock_code)
+        order = (paper.place_order(sig_id, sig.stock_code, sig.action, qty)
+                 if qty > 0 else None)
+        _record_execution(sig_dict, sig_id, order,
+                          "可卖数量为 0（无持仓或 T+1 未解禁），未下单")
+        broadcast({"type": "signal", "data": sig_dict})
+        placed.append(sig_dict)
+
+    scan["triggered"] = len(placed)
+    logger.warning(f"[盘中监控·模拟盘] {len(placed)} 只持仓触发止损/止盈: "
+                   f"{[d['stock_code'] for d in placed]}")
+    try:
+        from backend.engine.email_sender import send_stop_alert
+        send_stop_alert(placed)
+    except Exception as e:
+        logger.warning(f"模拟盘止损邮件发送失败: {e}")
+    return scan
+
+
+def _check_intraday_stops_real() -> dict:
     """盘中止损/止盈监控：检查实盘持仓，触发即存信号 + 邮件提醒（每日每股一次）。
 
     账本不可用时**必须抛异常**（由 `run_price_sync` 记为 failed），
@@ -663,9 +752,9 @@ def _check_intraday_stops() -> dict:
     return scan
 
 
-def _report_stop_scan(scan: dict) -> None:
+def _report_stop_scan(scan: dict, mode: str = "real") -> None:
     """「有持仓却取不到现价」= 止损没在监控，必须上升沿告警（恢复即解析）。"""
-    key = "risk:stop_unpriced:real"
+    key = f"risk:stop_unpriced:{mode}"
     unpriced = scan.get("unpriced") or []
     try:
         from backend import alerts as alerts_mod
@@ -675,7 +764,8 @@ def _report_stop_scan(scan: dict) -> None:
         alerts_mod.emit([alerts_mod.Alert(
             key=key,
             severity=alerts_mod.SEV_WARNING,
-            title="盘中止损无法判断：部分持仓取不到现价",
+            title=("盘中止损无法判断：部分持仓取不到现价" if mode == "real"
+                   else "盘中模拟盘止损无法判断：部分持仓取不到现价"),
             detail=(f"{len(unpriced)}/{scan.get('holdings')} 只持仓取不到现价，"
                     f"这些标的的止损/止盈本次没有判断：{'、'.join(unpriced[:6])}。"
                     "行情源抖动时会出现，持续出现要查行情链路。"),
