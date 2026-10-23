@@ -76,6 +76,13 @@ class ExecutionAwarenessTest(unittest.TestCase):
         self.assertIsNone(out["execution_caveat"])
         self.assertEqual(out["execution"]["unexecuted"], 0)
 
+    def test_caveat_when_ledger_missing(self):
+        """早期记录没有 exec_status：不能默认算成交。"""
+        out = _review([_row("600000", "买入"), _row("600001", "卖出")])
+        self.assertEqual(out["execution"]["unknown"], 2)
+        self.assertIn("没有成交台账", out["execution_caveat"])
+        self.assertIn("不代表真实战绩", out["execution_caveat"])
+
     def test_recent_rows_carry_exec_status(self):
         out = _review([_row("600000", "买入", exec_status="filled")])
         self.assertEqual(out["recent"][0]["exec_status"], "filled")
