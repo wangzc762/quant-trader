@@ -344,13 +344,14 @@ class StatePathTest(unittest.TestCase):
 
 
 class RegimeDegradedTest(unittest.TestCase):
-    """大盘择时降级必须被看见：未知 regime 时 allow_buy 仍是 True。"""
+    """大盘择时降级必须被看见：未知 regime 时防御判断失效（仓位已压到中性档）。"""
 
     def _snap(self, degraded=True, trading=True):
         snap = _snap(trading=trading,
                      pre={"status": "succeeded"}, intra={"age_minutes": 3.0})
         snap["regime"] = {"regime": "未知" if degraded else "中性",
                           "degraded": degraded, "source": "无",
+                          "position_scale": 0.5,
                           "reason": "指数数据不足，不做大盘过滤"}
         return snap
 
@@ -360,7 +361,7 @@ class RegimeDegradedTest(unittest.TestCase):
         self.assertIn(wd.KEY_REGIME, keys)
         detail = [f for f in findings if f["key"] == wd.KEY_REGIME][0]["detail"]
         self.assertIn("不做大盘过滤", detail)
-        self.assertIn("不受大盘限制", detail)
+        self.assertIn("中性档", detail)
 
     def test_healthy_regime_is_silent_but_resolvable(self):
         snap = self._snap(degraded=False)
