@@ -268,9 +268,13 @@ class RiskEngine:
 
         取不到现价的持仓**不能静默跳过**：那等于「这只不监控了」，而盘中任务
         照样报 ok。扫描账本记在 `self.stop_scan` 里，由调用方写进阶段明细。
+
+        实时行情取不到时会退到持仓表里的 `current_price`（盘中同步任务写入）。
+        这个回退值可能是几分钟前、也可能停在上一个交易日 —— 决策照做（总比不
+        监控好），但要在账本和理由里标明「非实时价」，不能让陈旧价冒充实时价。
         """
         self.stop_scan = {"holdings": len(holdings or []), "priced": 0,
-                          "unpriced": [], "cost_missing": []}
+                          "unpriced": [], "cost_missing": [], "stale": []}
         if not holdings:
             return []
 
@@ -287,19 +291,26 @@ class RiskEngine:
                 self.stop_scan["cost_missing"].append(code)
                 continue
             cnt = h.get("count") or 0
-            price = prices_live.get(code) or h.get("current_price")
+            price = prices_live.get(code)
+            stale = False
+            if not price or price <= 0:
+                price = h.get("current_price")
+                stale = bool(price and price > 0)
             if not price or price <= 0:
                 self.stop_scan["unpriced"].append(code)
                 continue
+            if stale:
+                self.stop_scan["stale"].append(code)
             self.stop_scan["priced"] += 1
 
             pnl_pct = (price - cost) / cost
             stop_line = self._get_stop_line(code, cost)
+            price_label = "现价（非实时，持仓表回退）" if stale else "现价"
 
             if price <= stop_line:
                 reason = (
                     f"止损触发（{self.stop_loss_mode}）：成本 ¥{cost:.2f}，"
-                    f"现价 ¥{price:.2f}，止损线 ¥{stop_line:.2f}，"
+                    f"{price_label} ¥{price:.2f}，止损线 ¥{stop_line:.2f}，"
                     f"亏损 {pnl_pct:.1%}，持仓 {cnt} 股"
                 )
                 logger.warning(f"[REAL STOP LOSS] {code} {reason}")
@@ -311,7 +322,7 @@ class RiskEngine:
                 ))
             elif pnl_pct >= self.take_profit_pct:
                 reason = (
-                    f"止盈触发：成本 ¥{cost:.2f}，现价 ¥{price:.2f}，"
+                    f"止盈触发：成本 ¥{cost:.2f}，{price_label} ¥{price:.2f}，"
                     f"盈利 {pnl_pct:.1%}（线 +{self.take_profit_pct:.1%}），"
                     f"持仓 {cnt} 股"
                 )
@@ -322,6 +333,12 @@ class RiskEngine:
                     confidence=1.0, risk_score=0.2,
                     reasoning=reason, passed_risk=True,
                 ))
+        if self.stop_scan["stale"]:
+            logger.warning(
+                "[REAL STOP] %d/%d 只持仓没有实时行情，用持仓表里的非实时价判断"
+                "止损/止盈：%s",
+                len(self.stop_scan["stale"]), self.stop_scan["holdings"],
+                "、".join(self.stop_scan["stale"][:6]))
         if self.stop_scan["unpriced"]:
             logger.warning("[REAL STOP] %d/%d 只持仓取不到现价，本次无法判断止损/止盈：%s",
                            len(self.stop_scan["unpriced"]),

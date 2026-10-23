@@ -326,6 +326,35 @@ class StopScanTest(unittest.TestCase):
         self.assertEqual(engine.generate_stop_signals_real([]), [])
         self.assertEqual(engine.stop_scan["holdings"], 0)
 
+    def test_stale_fallback_price_is_labelled(self):
+        """实时行情缺失、退回持仓表价格时：照做决策，但要说清是非实时价。
+
+        2026-10-23 审计：回退值可能是几分钟前，也可能停在上一个交易日，原先
+        理由里统一写「现价」，让陈旧价冒充实时价。
+        """
+        holdings = [{"stock_code": "600519", "avg_cost": 1500.0, "count": 100,
+                     "current_price": 1300.0}]
+        with patch("backend.engine.risk.get_batch_prices", return_value={}):
+            engine = RiskEngine()
+            sigs = engine.generate_stop_signals_real(holdings)
+        self.assertEqual(engine.stop_scan["stale"], ["600519"])
+        self.assertEqual(engine.stop_scan["unpriced"], [])
+        self.assertEqual(engine.stop_scan["priced"], 1)
+        self.assertEqual(len(sigs), 1)
+        self.assertIn("非实时", sigs[0].reasoning)
+
+    def test_live_price_is_not_marked_stale(self):
+        holdings = [{"stock_code": "600519", "avg_cost": 1500.0, "count": 100,
+                     "current_price": 999.0}]
+        with patch("backend.engine.risk.get_batch_prices",
+                   return_value={"600519": 1300.0}):
+            engine = RiskEngine()
+            sigs = engine.generate_stop_signals_real(holdings)
+        self.assertEqual(engine.stop_scan["stale"], [])
+        self.assertEqual(len(sigs), 1)
+        self.assertIn("1300.00", sigs[0].reasoning)
+        self.assertNotIn("999.00", sigs[0].reasoning)
+
     def test_run_price_sync_records_the_scan(self):
         """扫描账本要进阶段明细，否则台账里只看到 stops=ok。"""
         src = (Path(__file__).resolve().parents[1] / "scheduler.py").read_text(encoding="utf-8")
