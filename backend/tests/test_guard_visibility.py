@@ -14,16 +14,21 @@ from backend.engine import bar_store, tradability
 
 class TradabilityStatusTest(unittest.TestCase):
     def test_no_rows_means_inactive(self):
+        # 生产库里有历史拉取标记，必须一起打成空，否则用例依赖线上状态
         with mock.patch("backend.engine.metrics_store.coverage",
-                        return_value={"available": True, "rows": 0}):
+                        return_value={"available": True, "rows": 0}), \
+                mock.patch.object(tradability, "_fetch_marker", return_value={}):
             st = tradability.status()
         self.assertFalse(st["active"])
-        self.assertIn("从未入库", st["reason"])
+        self.assertIn("从未成功拉取过停牌数据", st["reason"])
 
     def test_stale_rows_mean_inactive(self):
+        # 标记过期同样要判未生效（标记是「拉过没」，不是「拉的数据新不新」）
         with mock.patch("backend.engine.metrics_store.coverage",
                         return_value={"available": True, "rows": 12, "newest": "2026-09-01"}), \
-                mock.patch("backend.engine.metrics_store.is_live_stale", return_value=True):
+                mock.patch("backend.engine.metrics_store.is_live_stale", return_value=True), \
+                mock.patch.object(tradability, "_fetch_marker",
+                                  return_value={"date": "2026-09-01", "fetched": 12}):
             st = tradability.status()
         self.assertFalse(st["active"])
         self.assertIn("已过期", st["reason"])

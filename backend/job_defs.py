@@ -187,6 +187,15 @@ def _bars_freshness(limit_report: int = 8) -> dict:
     from backend.engine import bar_store, trade_calendar
 
     target = trade_calendar.last_settled_trading_day()
+    # 今天收盘后、16:30 之前手动触发时，target 就是今天，而这根日线本来就还没
+    # 发布 —— 按「缺失」报会吓人（01:30/02:00 那套 pending 语义已经承认这点）。
+    try:
+        if target and bar_store._today_bars_pending(target):
+            return {"status": "pending", "target": target, "checked": 0,
+                    "missing": [], "missing_total": 0,
+                    "reason": f"{target} 的日线尚未发布（16:30 前属正常）"}
+    except Exception as e:
+        logger.debug("pending 判定失败: %s", e)
     codes = set()
     try:
         codes.update(str(c).split(".")[0].zfill(6) for c in (get_watch_codes() or []))
@@ -267,6 +276,11 @@ def _job_dependency_preflight(ctx):
         stages["bars"] = {"status": "skipped", "critical": False,
                           "detail": {"reason": "交易日历不可用，无法判定应有哪些日线"}}
         warnings.append("交易日历不可用：无法校验上一交易日日线是否到齐")
+    elif bars["status"] == "pending":
+        stages["bars"] = {"status": "skipped", "critical": False,
+                          "detail": {"target": bars["target"],
+                                     "reason": bars.get("reason")}}
+        warnings.append(f"{bars['target']} 的日线尚未发布（16:30 前属正常），本次不判定")
     else:
         stages["bars"] = {"status": "ok" if bars["status"] == "ok" else "failed",
                           "critical": False,

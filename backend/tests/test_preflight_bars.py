@@ -33,6 +33,9 @@ class _Base(unittest.TestCase):
                        return_value={"candidates": [{"code": "510880"}, {"code": "512890"}]}),
             mock.patch("backend.storage.list_positions",
                        return_value=[{"stock_code": "159915.SZ"}]),
+            # 今天这根日线是否「还没发布」取决于机器时钟，这里固定成「已发布」
+            mock.patch("backend.engine.bar_store._today_bars_pending",
+                       return_value=False),
         ]
         for p in stack:
             p.start()
