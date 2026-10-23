@@ -234,7 +234,6 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 if cov_note:
                     reasoning = cov_note + reasoning
                     logger.warning("%s 因子覆盖不足，未升级为买入", stock_code)
-                    confidence = bumped
                 logger.warning("%s %s", stock_code, upgrade)
             # 评分过线的「买入」置信度保底：复盘校准会让模型诚实压置信度，
             # 不能因此被风控拦下（与升级规则对称）
@@ -245,7 +244,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 reasoning += guard_note
                 logger.warning("%s %s", stock_code, guard_note.strip("（）"))
         except Exception as e:
-            logger.debug("因子对照失败 %s: %s", stock_code, e)
+            # 这一段是「机械硬约束」：撞到异常就意味着后面的 floor/ceiling/置信度保底
+            # 可能没跑完，结论里会少一层约束。2026-10-23 这里曾藏着一个
+            # name error（else 分支误用 bumped），debug 级别下没人看得见 ——
+            # 所以改成 warning 带栈，宁可日志吵，也不能让约束静默缺席。
+            logger.warning("因子对照失败 %s（硬约束可能未全部生效）: %s",
+                           stock_code, e, exc_info=True)
 
         signal = Signal(
             stock_code=stock_code,
