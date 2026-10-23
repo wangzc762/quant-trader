@@ -130,7 +130,10 @@ class RiskEngine:
 
         pos = self._get_position(stock_code)
         if pos:
-            already = pos["quantity"] * pos["cost_price"]
+            # 上限是「市值占总资产多少」，所以已经持有的部分也要按市价（就用
+            # 这次要买的 price）折成金额再扣，而不是用成本价 —— 盈利的持仓按
+            # 成本扣会低估占用、把仓位买超。
+            already = float(pos["quantity"] or 0) * float(price)
             max_amount = max(max_amount - already, 0)
 
         # 仓位上限是「占总资产多少」，不是「能拿多少钱买」：满仓时总资产还很大，
@@ -169,12 +172,16 @@ class RiskEngine:
         # 单标的上限要扣掉已经持有的市值（否则 19% 的仓位还能再加 20%），
         # 并且要扣掉现金与手续费 —— ATR 路径原来既不看持仓也不看现金，
         # 只在 position_mode=atr 时才暴露，换配置就会下出必被拒的单。
+        #
+        # 注意这里是「股数」减法，两边必须同单位。原写法
+        # `held_lots = int(qty * price / 100) * 100` 算出来是金额（元），
+        # 却拿去减股数：1000 股 × ¥10 会被当成 10000 股，上限直接归零。
         max_by_pct = int(total_assets * self.max_position_pct * scale
                          / price / 100) * 100
         pos = self._get_position(stock_code)
         if pos:
-            held_lots = int(float(pos["quantity"]) * price / 100) * 100
-            max_by_pct = max(max_by_pct - held_lots, 0)
+            held_qty = int(float(pos["quantity"] or 0))
+            max_by_pct = max(max_by_pct - held_qty, 0)
         qty = min(qty, max_by_pct)
         cash = float(account.get("cash") or 0)
         while qty > 0:

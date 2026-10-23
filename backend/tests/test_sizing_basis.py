@@ -65,5 +65,47 @@ class TotalAssetsBasisTest(unittest.TestCase):
         self.assertEqual(basis, {"quote": [], "close": [], "cost": []})
 
 
+class ExistingPositionDeductionTest(unittest.TestCase):
+    """已有持仓在仓位上限里怎么扣：市值扣减 + 单位一致。
+
+    两个坑都在 `position_mode=atr` 与「加仓」路径上，平时配置（pct）不走到，
+    一旦换配置就会下出 0 股或超仓的单。
+    """
+
+    def _engine(self, positions, total_assets=100000.0, cash=100000.0):
+        eng = RiskEngine()
+        eng.max_position_pct = 0.2
+        patches = [
+            mock.patch.object(risk.storage, "list_positions", return_value=positions),
+            mock.patch.object(risk.storage, "get_account",
+                              return_value={"cash": cash, "initial_cash": cash}),
+            mock.patch.object(eng, "_calc_total_assets", return_value=total_assets),
+            mock.patch.object(eng, "market_position_scale", return_value=1.0),
+            mock.patch.object(eng, "_get_position",
+                              side_effect=lambda c: positions[0] if positions else None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return eng
+
+    def test_market_value_used_for_existing_position(self):
+        """成本 8 元、现价 10 元的持仓，按市价 10000 占用扣，剩 10000 元 ≈ 1000 股。"""
+        pos = _pos("510050", qty=1000, cost=8.0)
+        eng = self._engine([pos], total_assets=100000.0)
+        self.assertEqual(eng.calc_buy_quantity("510050", 10.0), 1000)
+
+    def test_atr_path_subtracts_shares_not_amount(self):
+        """ATR 路径：上限 2000 股（20% × 10 万 / 10 元），已持 1000 股 → 还能买 1000。"""
+        pos = _pos("510050", qty=1000, cost=10.0)
+        eng = self._engine([pos], total_assets=100000.0)
+        eng.position_mode = "atr"
+        eng.atr_risk_pct = 0.01
+        with mock.patch("backend.engine.qbot_strategies.calc_atr", return_value=0.2):
+            qty = eng.calc_buy_quantity("510050", 10.0, "etf_broad")
+        # 风险预算 100000×0.01=1000 元 / ATR 0.2 = 5000 股 → 被单标的上限压到 1000
+        self.assertEqual(qty, 1000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
