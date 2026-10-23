@@ -695,6 +695,9 @@ _EXPECTED_STAGE_TIMES = {
     "post_market_core": (15, 15),
     "post_market_data": (15, 25),
     "signal_review": (16, 20),
+    # 组合复盘 16:30 —— 不列进来的话，它哪天悄悄不再排期，17:00 的日报依然
+    # 会说「没有缺失阶段」，因为日报只看这张表。
+    "portfolio_review": (16, 30),
 }
 
 

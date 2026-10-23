@@ -35,7 +35,8 @@ class StageDueTest(unittest.TestCase):
 
     def test_all_due_in_the_evening(self):
         for job_id in ("pre_market_sim", "pre_market_real", "close_price_sync",
-                       "post_market_core", "post_market_data", "signal_review"):
+                       "post_market_core", "post_market_data", "signal_review",
+                       "portfolio_review"):
             self.assertTrue(_stage_due(job_id, _at(17, 0)), job_id)
 
     def test_grace_window(self):
@@ -90,7 +91,8 @@ class DailyReportStatusTest(unittest.TestCase):
 
     def test_complete_trading_day_succeeds(self):
         rows = [_run(j) for j in ("pre_market_sim", "pre_market_real", "close_price_sync",
-                                  "post_market_core", "post_market_data", "signal_review")]
+                                  "post_market_core", "post_market_data", "signal_review",
+                                  "portfolio_review")]
         result = self._run(rows, due=lambda *a, **k: True)
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(result.summary["missing"], [])
