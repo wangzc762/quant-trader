@@ -404,7 +404,12 @@ def get_latest_screening(mode: Optional[str] = None) -> dict:
                 "total_recommend_amount": round(total_rec, 2),
                 "remaining_cash":         round(avail - total_rec, 2),
                 "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
-                "buy_count":              sum(1 for c in cands if c.get("can_buy")),
+                "buy_count":              sum(1 for c in cands
+                                             if c.get("can_buy")
+                                             and c.get("buyable", True)),
+                "buyable_count":          sum(1 for c in cands
+                                             if c.get("buyable", True)),
+                "allocatable_count":      sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
                 "snapshot": True,
             }
@@ -501,7 +506,12 @@ def get_screening_by_id(screening_id: str) -> dict:
                 "total_recommend_amount": round(total_rec, 2),
                 "remaining_cash":         round(avail - total_rec, 2),
                 "usage_pct":              round(total_rec / avail * 100, 2) if avail else 0,
-                "buy_count":              sum(1 for c in cands if c.get("can_buy")),
+                "buy_count":              sum(1 for c in cands
+                                             if c.get("can_buy")
+                                             and c.get("buyable", True)),
+                "buyable_count":          sum(1 for c in cands
+                                             if c.get("buyable", True)),
+                "allocatable_count":      sum(1 for c in cands if c.get("can_buy")),
                 "total_count":            len(cands),
                 "snapshot": True,
             }
@@ -695,16 +705,30 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     if ctx is not None and ctx.ok:
         avail = round(ctx.available_cash, 2)
     remaining = round(avail - total_recommend, 2)
-    buy_count = sum(1 for r in records if r.get("can_buy"))
+    # 「可买」= 真能买（技术分过买入线 + 因子覆盖够）且仓位分得出钱。
+    # 以前这里只数 can_buy（分到仓位就算「可买」），于是「0 只越过买入线」的
+    # 日子里页面照样显示「15/15 只可买」—— 和真正可买的一天长得一样。
+    for r in records:
+        r["buyable"] = _row_buyable(r)
+    allocatable = [r for r in records if r.get("can_buy")]
+    buyable = [r for r in records if r.get("buyable")]
+    buy_count = len([r for r in allocatable if r.get("buyable")])
     summary = {
         "available_cash":         round(avail, 2),
         "total_recommend_amount": round(total_recommend, 2),
         "remaining_cash":         remaining,
         "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
         "buy_count":              buy_count,
+        "buyable_count":          len(buyable),
+        "allocatable_count":      len(allocatable),
         "total_count":            len(records),
         "snapshot":               True,   # E：本 summary 是生成时快照，不再被实时资金覆盖
     }
+    if allocatable and not buy_count:
+        logger.warning(
+            "选股：%d 只候选分得出仓位，但没有一只越过买入线（技术分≥%.2f 且因子覆盖≥%.0f%%），"
+            "本轮分析不可能产出「买入」", len(allocatable), _buy_line_value(),
+            MIN_FACTOR_COVERAGE * 100)
     if ctx is not None and ctx.ok and deploy_cash_pct:
         budget = round(ctx.available_cash * deploy_cash_pct, 2)
         summary["deploy_budget"] = budget
@@ -1062,6 +1086,28 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                 stats["tech_max"])
     return _screening_doc_from_records(final_out, codes, mode, extra,
                                        ctx=ctx, deploy_cash_pct=deploy_cash_pct)
+
+
+def _buy_line_value() -> float:
+    try:
+        from backend.engine.signal_history import BUY_MIN
+        return float(BUY_MIN)
+    except Exception:  # pragma: no cover
+        return 0.6
+
+
+def _row_buyable(row: dict) -> bool:
+    """这一行是否「真能买」：技术分 ≥ 买入线，且因子覆盖 ≥ MIN_FACTOR_COVERAGE。
+
+    覆盖率缺失按「证据不足」处理（False），不能因为没算出来就当成覆盖够。
+    """
+    tech = _to_float(row.get("qbot_strategy_score"))
+    if tech is None or tech < _buy_line_value():
+        return False
+    cov = _to_float(row.get("qbot_factor_coverage"))
+    if cov is None:
+        return False
+    return cov >= MIN_FACTOR_COVERAGE
 
 
 def _gate_stats(rows: list[dict]) -> dict:
