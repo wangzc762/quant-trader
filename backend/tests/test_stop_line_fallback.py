@@ -47,6 +47,23 @@ class AtrFallbackTest(unittest.TestCase):
         self.assertAlmostEqual(line, 4.0 * 0.92, places=4)
         self.assertFalse(called.called)
 
+    def test_calc_atr_receives_instrument_type(self):
+        """ETF 必须把 etf_* 传下去，否则 calc_atr 会走个股接口。"""
+        with patch("backend.engine.qbot_strategies.calc_atr",
+                   return_value=0.02) as called:
+            self.engine._get_stop_line("510300", 4.0)
+        self.assertEqual(called.call_args[0][1], "etf_broad")
+
+    def test_explicit_instrument_type_wins(self):
+        with patch("backend.engine.qbot_strategies.calc_atr",
+                   return_value=0.02) as called:
+            self.engine._get_stop_line("600519", 1500.0, "stock")
+        self.assertEqual(called.call_args[0][1], "stock")
+
+    def test_infer_instrument_type_by_code(self):
+        self.assertEqual(self.engine._infer_instrument_type("510880"), "etf_broad")
+        self.assertEqual(self.engine._infer_instrument_type("600519"), "stock")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -320,7 +320,7 @@ class RiskEngine:
             self.stop_scan["priced"] += 1
 
             pnl_pct = (price - cost) / cost
-            stop_line = self._get_stop_line(code, cost)
+            stop_line = self._get_stop_line(code, cost, h.get("instrument_type"))
             price_label = "现价（非实时，持仓表回退）" if stale else "现价"
 
             if price <= stop_line:
@@ -515,7 +515,8 @@ class RiskEngine:
 
             pnl_pct = (price - cost) / cost
 
-            stop_line = self._get_stop_line(code, cost)
+            stop_line = self._get_stop_line(
+                code, cost, (pos or {}).get("instrument_type"))
             if price <= stop_line:
                 loss_pct = (price - cost) / cost
                 reason = (f"止损触发（{self.stop_loss_mode}）："
@@ -551,18 +552,23 @@ class RiskEngine:
                            "、".join(self.stop_scan["atr_fallback"][:6]))
         return signals
 
-    def _get_stop_line(self, code: str, cost_price: float) -> float:
+    def _get_stop_line(self, code: str, cost_price: float,
+                       instrument_type: str | None = None) -> float:
         """计算止损线：pct 模式用固定百分比，atr 模式用 N×ATR。
 
         ATR 模式取不到 ATR 时退回固定百分比 —— 决策上有兜底，但**不能悄悄换
         口径**：`stop_loss_mode=atr` 的人以为自己拿到的是波动自适应止损，实际
         可能是 8% 固定线（或反过来）。退回时记进扫描账本并打 warning。
+
+        `instrument_type` 必须往下传：`calc_atr` 靠它选行情接口，传 None 时
+        ETF 会走个股接口（取不到就用备源），止损线就悄悄换了一条来源。
         """
         if self.stop_loss_mode == "atr":
             atr = None
+            itype = instrument_type or self._infer_instrument_type(code)
             try:
                 from backend.engine.qbot_strategies import calc_atr
-                atr = calc_atr(code.split(".")[0].zfill(6))
+                atr = calc_atr(code.split(".")[0].zfill(6), itype)
             except Exception as e:
                 logger.warning("[STOP] %s 取 ATR 失败: %s", code, e)
             if atr and atr > 0:
@@ -575,6 +581,15 @@ class RiskEngine:
                 "本次按固定止损 %.1f%% 计算（成本 ¥%.2f）",
                 code, self.atr_stop_multiplier, self.stop_loss_pct * 100, cost_price)
         return round(cost_price * (1 - self.stop_loss_pct), 4)
+
+    @staticmethod
+    def _infer_instrument_type(code: str) -> str | None:
+        """持仓表不一定存标的类型，取 ATR 时按代码前缀补一下（ETF/个股）。"""
+        try:
+            from backend.engine.screener import _code_to_type
+            return _code_to_type(str(code).split(".")[0].zfill(6))
+        except Exception:
+            return None
 
     # ── 内部 ──────────────────────────────────────────────────────────────────
 
