@@ -15,10 +15,18 @@ DB_PATH.parent.mkdir(exist_ok=True)
 
 @contextmanager
 def get_conn():
+    global _SCHEMA_READY
     conn = sqlite3.connect(DB_PATH, detect_types=sqlite3.PARSE_DECLTYPES)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     try:
+        # 第一次连接就把表建好：以前只有 main.py 启动时调 init_db()，于是
+        # 「库文件是新的/路径被指到空文件」时所有读表操作都报 no such table。
+        # 盘前流程里那句 `读取当前可用资金失败: no such table: account` 就是
+        # 被 WARNING 吞掉的现场，紧接着 list_positions 才把整轮打崩。
+        if not _SCHEMA_READY:
+            _apply_schema(conn)
+            _SCHEMA_READY = True
         yield conn
         conn.commit()
     except Exception:
@@ -28,9 +36,12 @@ def get_conn():
         conn.close()
 
 
-def init_db():
-    with get_conn() as conn:
-        conn.executescript("""
+_SCHEMA_READY = False
+
+
+def _apply_schema(conn):
+    """建表 + 补列。幂等，可重复调用。"""
+    conn.executescript("""
         CREATE TABLE IF NOT EXISTS signals (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             stock_code  TEXT NOT NULL,
@@ -102,7 +113,14 @@ def init_db():
             updated_at  TEXT NOT NULL
         );
         """)
-        _ensure_signal_columns(conn)
+    _ensure_signal_columns(conn)
+
+
+def init_db():
+    global _SCHEMA_READY
+    with get_conn() as conn:
+        _apply_schema(conn)
+    _SCHEMA_READY = True
 
 
 # ── Account ──────────────────────────────────────────────────────────────────
