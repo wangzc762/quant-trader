@@ -25,6 +25,20 @@ def _last_settled_close(code: str) -> float | None:
     return None
 
 
+def prior_nav_total(initial: float) -> float:
+    """「今天之前」最后一条净值记录的总资产；没有历史就退回初始资金。
+
+    基线只能取非今天的记录：收盘结算（15:15）之后库里已经有今天这条了，
+    拿它当昨天会让今日盈亏、单日亏损熔断在收盘后同时变成 0 —— 正好把当天的
+    涨跌藏起来。原先 `portfolio` 里各写了一遍这个过滤，`risk` 里漏了一份。
+    """
+    today = date.today().isoformat()
+    prior = [r for r in storage.list_nav(2) if str(r.get("date")) != today]
+    if prior:
+        return float(prior[0].get("total_assets") or 0)
+    return float(initial or 0)
+
+
 def get_portfolio() -> Portfolio:
     account = storage.get_account()
     if not account:
@@ -87,10 +101,7 @@ def get_portfolio() -> Portfolio:
     # `list_nav` 是 date DESC（新→旧）。基线要取「今天之前的最后一条」：
     # 收盘结算（15:15）之后库里已经有今天的记录了，不能再拿它当昨天 ——
     # 那会让「今日盈亏」在收盘后突然变成 0，正好把当天的涨跌藏起来。
-    today = date.today().isoformat()
-    nav_records = storage.list_nav(2)
-    prior = [r for r in nav_records if str(r.get("date")) != today]
-    baseline_total = prior[0]["total_assets"] if prior else initial
+    baseline_total = prior_nav_total(initial)
 
     daily_profit = total_assets - baseline_total
     daily_profit_pct = daily_profit / baseline_total if baseline_total else 0
@@ -125,8 +136,7 @@ def record_daily_nav():
     today = date.today().isoformat()
     # 同 get_portfolio：库里有今天这条（重跑/补跑）时不能拿它当基线，
     # 否则重算出来的 daily_return 会变成 0，把当天真实涨跌抹掉。
-    prior = [r for r in storage.list_nav(2) if str(r.get("date")) != today]
-    baseline_total = prior[0]["total_assets"] if prior else initial
+    baseline_total = prior_nav_total(initial)
     daily_return = (portfolio.total_assets - baseline_total) / baseline_total if baseline_total else 0
 
     storage.save_nav(today, round(nav, 6), round(portfolio.total_assets, 2), round(daily_return, 6))

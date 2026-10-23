@@ -685,19 +685,15 @@ class RiskEngine:
         if initial <= 0:
             logger.debug("风控：账户无初始资金基准，跳过单日亏损熔断")
             return False
-        positions = storage.list_positions()
-        codes = [p["stock_code"] for p in positions]
-        prices = get_batch_prices(codes) if codes else {}
-        market_val = sum(p["quantity"] * prices.get(p["stock_code"].split(".")[0], p["cost_price"])
-                         for p in positions)
-        total = cash + market_val
-        nav_records = storage.list_nav(1)
-        if not nav_records:
+        # 总资产走 `_calc_total_assets`：三级取值（现价 → 定稿收盘 → 成本价）
+        # 并留下口径账本。原来这里自己拼了一遍「取不到现价就用成本价」，
+        # 与仓位上限那条路径分叉，一处修了另一处没修。
+        total = self._calc_total_assets(cash)
+        from backend.engine.portfolio import prior_nav_total
+        baseline = prior_nav_total(initial)
+        if baseline <= 0:
             return False
-        yesterday_total = nav_records[0]["total_assets"] if nav_records else initial
-        if yesterday_total == 0:
-            return False
-        daily_loss = (total - yesterday_total) / yesterday_total
+        daily_loss = (total - baseline) / baseline
         return daily_loss <= -self.max_daily_loss_pct
 
     def _calc_total_assets(self, cash: float) -> float:
