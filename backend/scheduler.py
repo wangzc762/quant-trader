@@ -247,6 +247,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
 
     risk  = RiskEngine()
     paper = PaperEngine()
+    # T+1 解锁必须发生在「今天第一笔卖出判断」之前。原先它只在盘后
+    # run_post_market() 里跑，于是昨天买的仓位今天盘前仍是「可卖 0」，
+    # 止损卖单被记成「T+1 未解禁」跳过 —— 实际把 T+1 拖成了 T+2。
+    # 今天新买的仓位 buy_date=今天，不会被这次解锁放开，规则不变。
+    if mode == "sim":
+        paper.t1_unlock()
     collected_signals: list[dict] = []   # 收集本次所有信号，用于邮件推送
     analysis_errors: list[str] = []
     # 本次分析批次标识：同一次 run_pre_market 的所有信号共享，前端据此分组

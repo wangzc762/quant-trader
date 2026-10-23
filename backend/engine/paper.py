@@ -127,7 +127,10 @@ class PaperEngine:
         if pos:
             total_qty = pos["quantity"] + quantity
             avg_cost = (pos["cost_price"] * pos["quantity"] + price * quantity) / total_qty
-            storage.upsert_position(stock_code, total_qty, pos["available"], avg_cost, pos.get("buy_date", today))
+            # buy_date 记「最新一笔买入日」：加仓后老仓当晚已解锁（盘前已跑过
+            # t1_unlock），若继续沿用老的 buy_date，盘后 t1_unlock 会把今天
+            # 新买的这批一起解锁成可卖，等于当天买入当天可卖，违反 T+1。
+            storage.upsert_position(stock_code, total_qty, pos["available"], avg_cost, today)
         else:
             storage.upsert_position(stock_code, quantity, 0, price, today)
 
