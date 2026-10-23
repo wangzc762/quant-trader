@@ -314,6 +314,23 @@ def _review_calibration() -> str:
         if parts:
             cited = True
             lines.append("- 你给的置信度与历史命中率的对应关系：" + "；".join(parts))
+
+        # 命中率的统计口径：复盘把没成交的信号也按「假设全额成交」算了前向收益。
+        # 如果直接把百分比摆给模型，它会把「从未发生的交易」当成自己的战绩。
+        ex = r.get("execution") or {}
+        n_filled = int(ex.get("filled") or 0)
+        hit_filled = ex.get("filled_hit_rate")
+        n_unfilled = int(ex.get("unexecuted") or 0) + int(ex.get("unknown") or 0)
+        if n_filled >= MIN_CALIBRATION_SAMPLES and hit_filled is not None:
+            cited = True
+            lines.append(
+                f"- 只算真实成交的 {n_filled} 条信号，5 日后命中率 "
+                f"{round(hit_filled * 100)}%（这是账面口径，优先按它校准）")
+        elif n_unfilled:
+            lines.append(
+                f"- 注意：上面的命中率是「假设信号日开盘价全额成交」的结果，"
+                f"其中 {n_unfilled} 条实际没有成交（实盘不下单、风控拦下或早期无台账），"
+                f"只能说明策略假设，不等于账面战绩，不要据此过度自信。")
         if o.get("beat_rate") is not None and max(nb, ns) >= MIN_CALIBRATION_SAMPLES:
             cited = True
             lines.append(
