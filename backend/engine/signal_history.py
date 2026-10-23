@@ -246,6 +246,8 @@ def enforce_ceiling(action: str, score: float | None,
     ────
     只把「持有」升为「买入」，且必须同时满足：评分 ≥ BUY_MIN、新闻情绪分
     不低于 BUY_NEWS_MIN、标题里没有暴雷/退市/立案/违规/造假/违约类硬利空。
+    新闻分缺失时不拦升级，但理由里必须写明「没有新闻确认」——不许把没取到的
+    数据说成「无重大利空」。
     卖出结论绝不升级 —— 拦住卖出会把人锁在下跌里，买错了少赚、卖不掉是真亏。
     """
     action = _action_str(action)
@@ -257,17 +259,25 @@ def enforce_ceiling(action: str, score: float | None,
         return action, ""
     if s < BUY_MIN:
         return action, ""
-    if news_score is not None:
+    news_known = news_score is not None
+    if news_known:
         try:
             if float(news_score) < BUY_NEWS_MIN:
                 return action, ""
         except (TypeError, ValueError):
-            pass
+            news_known = False
     text = " ".join(str(h.get("title", "")) for h in (headlines or []))
     if any(k in text for k in ("暴雷", "退市", "立案", "违规", "造假", "违约")):
         return action, ""
+    # 新闻分拿不到时，升级照旧（否则 ETF 几乎永远没有新闻、等于禁掉整个升级
+    # 路径），但**不能**在理由里写「新闻面无重大利空」——那是没验证过的事。
+    # 2026-10-23 审计：缺数据被当成「无利空」正是本系统一类反复出错的形态。
+    news_note = ("新闻面情绪 {:.2f} ≥ {:.2f}，无重大利空".format(
+                     float(news_score), BUY_NEWS_MIN)
+                 if news_known else
+                 "新闻面未取到情绪分（本条买入没有新闻确认）")
     return "买入", (f"［自动升级］量化因子综合评分 {s:.3f} 已达买入线 {BUY_MIN}，"
-                    f"新闻面无重大利空，原结论「持有」升为「买入」。")
+                    f"{news_note}，原结论「持有」升为「买入」。")
 
 
 def downgrade_unheld_sell(action: str, has_position: bool) -> tuple[str, str]:

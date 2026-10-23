@@ -361,5 +361,31 @@ class PromptRuleTest(unittest.TestCase):
             storage.list_signals = real
 
 
+class CeilingNoteHonestyTest(unittest.TestCase):
+    """升级理由不能把「没取到新闻」写成「无重大利空」。
+
+    2026-10-23 审计：`enforce_ceiling` 在 news_score=None 时跳过新闻检查（合理，
+    否则 ETF 几乎没有新闻、升级路径等于废掉），但理由里照样写「新闻面无重大
+    利空」—— 一句没验证过的断言被写进信号理由，还进了邮件。
+    """
+
+    def test_missing_news_note_admits_no_confirmation(self):
+        act, note = sh.enforce_ceiling("持有", 0.72, news_score=None)
+        self.assertEqual(act, "买入")
+        self.assertNotIn("无重大利空", note)
+        self.assertIn("没有新闻确认", note)
+
+    def test_known_news_note_quotes_the_score(self):
+        act, note = sh.enforce_ceiling("持有", 0.72, news_score=0.62)
+        self.assertEqual(act, "买入")
+        self.assertIn("0.62", note)
+        self.assertIn("无重大利空", note)
+
+    def test_unparseable_news_is_treated_as_missing(self):
+        act, note = sh.enforce_ceiling("持有", 0.72, news_score="n/a")
+        self.assertEqual(act, "买入")
+        self.assertIn("没有新闻确认", note)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
