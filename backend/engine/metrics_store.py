@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 COLL = "daily_metrics"
 _index_ready = False
+# 实时路径的最大容忍：指标是盘后采集的，次日早上就该有最新一日；
+# 跨周末给到 4 天。超过这个滞后还拿去投票，就是拿「上周的资金流」当今天的证据。
+MAX_LIVE_AGE_DAYS = 4
 
 # 各类指标要留下的字段（原始返回几十列，只留用得上的）
 KINDS = {
@@ -149,12 +152,40 @@ def save(kind: str, rows: list[dict], src: str = "") -> int:
         return 0
 
 
+def live_age_days(date_str) -> int:
+    """指标日期相对「最近一个已收盘交易日」落后多少天。
+
+    用已收盘交易日做基准而不是自然日：盘中/周末时基准不动，不会因为
+    「今天还没收盘」就把昨天的数据误判成过期。
+    """
+    ref = None
+    try:
+        from backend.engine import trade_calendar
+        ref = trade_calendar.last_settled_trading_day()
+    except Exception:
+        ref = None
+    ref = ref or datetime.now().strftime("%Y-%m-%d")
+    try:
+        return (datetime.strptime(ref, "%Y-%m-%d")
+                - datetime.strptime(_norm_date(date_str), "%Y-%m-%d")).days
+    except Exception:
+        return 10 ** 6
+
+
+def is_live_stale(date_str) -> bool:
+    """实时场景下这份指标是否已经旧到不该继续投票。"""
+    return live_age_days(date_str) > MAX_LIVE_AGE_DAYS
+
+
 def get(kind: str, code: str, as_of_date: str | None = None,
         max_gap_days: int = 7) -> dict | None:
     """取某标的在某日（或最近一日）的指标。
 
     max_gap_days：回测请求很早的日期时，库里可能根本没有那段数据。
     拿一条差很远的记录冒充会污染回测，所以超出容忍就返回 None。
+
+    实时（as_of_date=None）也要查新鲜度：采集管道停了一天，库里最新的
+    那条就是「上周的数据」，不查就会拿它当今天的证据去投票。
     """
     c = _coll()
     if c is None:
@@ -178,6 +209,10 @@ def get(kind: str, code: str, as_of_date: str | None = None,
                 return None
         except Exception:
             return None
+    elif is_live_stale(row.get("date")):
+        logger.info("%s %s 指标最新一日 %s 已落后 %d 天，实时投票时不再采用",
+                    kind, code, row.get("date"), live_age_days(row.get("date")))
+        return None
     return row
 
 

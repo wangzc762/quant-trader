@@ -138,6 +138,11 @@ def chip_signal(code: str, as_of_date: str | None = None):
                 continue
         if len(vals) < 20:
             return None
+        if not as_of_date and metrics_store.is_live_stale(rows[0].get("date")):
+            # 筹码快照断了：这份「历史分位」不是当前的，不能继续投票
+            logger.info("筹码 %s 最新一日 %s 已落后，本次不投票",
+                        code, rows[0].get("date"))
+            return None
         latest = vals[0]
         hist = vals[1:]             # 用自身历史做基准，避免绝对阈值
         below = sum(1 for v in hist if v <= latest)

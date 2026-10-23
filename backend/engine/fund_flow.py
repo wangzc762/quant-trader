@@ -291,6 +291,11 @@ def etf_share_signal(code: str, as_of_date: str | None = None) -> dict | None:
         ).sort("date", -1).limit(25))
         if len(rows) < 5:
             return None
+        if not as_of_date and metrics_store.is_live_stale(rows[0].get("date")):
+            # 份额采集断了：这份「近 20 日变化」可能是几周前的，不能当今天的证据
+            logger.info("ETF份额 %s 最新一日 %s 已落后，本次不投票",
+                        code, rows[0].get("date"))
+            return None
         latest = float(rows[0].get("share") or 0)
         base = float(rows[-1].get("share") or 0)
         if latest <= 0 or base <= 0:
