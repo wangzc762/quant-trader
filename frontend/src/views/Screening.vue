@@ -131,6 +131,10 @@
         <button v-if="selectedHistoryId" class="btn-link" style="margin-left:auto" @click="backToLatest">返回最新</button>
       </div>
 
+      <div v-if="gateNotice.length" class="gate-notice">
+        <span v-for="(n, i) in gateNotice" :key="i" class="gate-chip" :class="n.level">{{ n.text }}</span>
+      </div>
+
       <div v-if="running || deepRunning" style="padding:48px;text-align:center;color:var(--amber);font-family:var(--font-num);letter-spacing:2px">
         <div style="font-size:28px;animation:pulse 1s infinite">◈</div>
         <div style="margin-top:12px;font-size:12px">{{ deepRunning ? '正在多轮选股并做深度对比...' : '正在扫描全市场...' }}</div>
@@ -156,14 +160,14 @@
           <template v-for="(c, i) in candidates" :key="c.code">
             <tr class="screen-row" :class="{ active: expandedCode === c.code }" @click="toggle(c.code)">
               <td class="num" style="color:var(--text-dim)">{{ String(i+1).padStart(2,'0') }}</td>
-              <td class="num amber">{{ c.code }}</td>
+              <td class="num amber">{{ c.code }}<span v-if="rowFlag(c)" class="row-flag" :class="rowFlag(c).level">{{ rowFlag(c).text }}</span></td>
               <td>{{ c.name }}</td>
               <td class="num">{{ c.price?.toFixed(3) ?? '-' }}</td>
               <td class="num" :class="c.pct_chg > 0 ? 'profit' : c.pct_chg < 0 ? 'loss' : 'neutral'">
                 {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}
               </td>
               <td class="num" data-tip="单位：万元">{{ c.amount != null ? (c.amount/10000).toFixed(0)+'万' : '-' }}</td>
-              <td class="num" :class="c.vol_ratio >= 2 ? 'profit' : ''">{{ c.vol_ratio?.toFixed(2) ?? '-' }}</td>
+              <td class="num" :class="c.vol_ratio >= 2 ? 'profit' : ''" :data-tip="volRatioSkipped ? '本次行情源未提供量比，该门槛未生效' : ''">{{ volRatioSkipped ? '未提供' : (c.vol_ratio?.toFixed(2) ?? '-') }}</td>
               <td class="num recommend" :class="{ disabled: !c.can_buy }">
                 <div>{{ c.recommend_amount ? fmt(c.recommend_amount) : '暂不买' }}</div>
                 <small>{{ c.recommend_quantity ? `${c.recommend_quantity} 股/份` : minLotText(c) }}</small>
@@ -298,6 +302,50 @@ const analysisType = ref('single')
 const rounds = ref(null)
 const validRounds = ref(null)
 const comparison = ref(null)
+const latestDoc  = ref({})
+
+// ── 门槛透明：哪些门槛真的跑了、哪些因为数据缺失没跑 ──────────
+const buyLine = computed(() => Number(latestDoc.value.buy_line ?? 0.6))
+const minCoverage = computed(() => Number(latestDoc.value.min_factor_coverage ?? 0.6))
+const skippedGates = computed(() => (latestDoc.value.conditions?.skipped_gates) || [])
+const volRatioSkipped = computed(() => skippedGates.value.some(g => String(g.gate || '').includes('量比')))
+
+const gateNotice = computed(() => {
+  const out = []
+  const above = latestDoc.value.above_buy_line
+  const total = latestDoc.value.total
+  if (above != null && total != null) {
+    out.push({
+      level: above === 0 ? 'warn' : 'ok',
+      text: above === 0
+        ? `技术分没有一只越过买入线 ${buyLine.value.toFixed(2)}——本轮全部只能观察`
+        : `技术分越过买入线 ${buyLine.value.toFixed(2)}：${above}/${total} 只`
+    })
+  }
+  if (latestDoc.value.blocked_by_coverage > 0) {
+    out.push({
+      level: 'warn',
+      text: `${latestDoc.value.blocked_by_coverage} 只因子覆盖不足 ${(minCoverage.value * 100).toFixed(0)}%，不计入可买`
+    })
+  }
+  for (const g of skippedGates.value) {
+    out.push({ level: 'warn', text: `门槛未生效：${g.gate} —— ${g.reason}` })
+  }
+  return out
+})
+
+// 单行标记：低于买入线 / 覆盖不足
+function rowFlag(c) {
+  const tech = c.qbot_strategy_score
+  const cov = c.detail?.qbot_factor_coverage ?? c.qbot_factor_coverage
+  if (cov != null && Number.isFinite(Number(cov)) && Number(cov) < minCoverage.value) {
+    return { text: `覆盖${(Number(cov) * 100).toFixed(0)}%`, level: 'bad' }
+  }
+  if (tech != null && Number.isFinite(Number(tech)) && Number(tech) < buyLine.value) {
+    return { text: '低于买入线', level: 'warn' }
+  }
+  return null
+}
 
 // ── 历史相关 ────────────────────────────────
 const showHistory = ref(false)
@@ -335,6 +383,7 @@ async function load() {
 
 function _applyResult(data) {
   if (!data) data = {}
+  latestDoc.value = Array.isArray(data) ? {} : (data || {})
   if (Array.isArray(data)) {
     candidates.value = data
     summary.value = {}
@@ -658,4 +707,12 @@ function sentimentTag(s) {
   .comparison-groups,
   .multi-round-grid { grid-template-columns:1fr; }
 }
+.gate-notice { display:flex; flex-wrap:wrap; gap:8px; padding:10px 14px 0; }
+.gate-chip { font-size:11px; padding:3px 8px; border-radius:3px; font-family:var(--font-num);
+             border:1px solid var(--line); color:var(--text-dim); }
+.gate-chip.ok   { border-color:var(--green); color:var(--green); }
+.gate-chip.warn { border-color:var(--amber); color:var(--amber); }
+.row-flag { margin-left:6px; font-size:10px; padding:1px 5px; border-radius:2px;
+            border:1px solid var(--amber); color:var(--amber); }
+.row-flag.bad { border-color:var(--red); color:var(--red); }
 </style>
