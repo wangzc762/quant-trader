@@ -173,7 +173,43 @@ def _job_calendar_refresh(ctx):
 
 # ── dependency_preflight ────────────────────────────────────────────────────
 
-def _bars_freshness(limit_report: int = 8) -> dict:
+def _repair_bars(codes: list[str], target: str, limit: int = 20) -> tuple[list[str], list[str]]:
+    """发现自己缺上一交易日日线，就当场补一次再报警。
+
+    只测不修会出一种假警报：这根日线在 Mongo 里没有，通常是因为它要等到
+    08:50 选股拉因子时才落库 —— 预检 08:20 跑在前面，于是每天都能"发现"
+    一个白天自己就会好的缺口。补齐失败的才值得叫人。
+    """
+    from datetime import date as _date, timedelta as _td
+
+    from backend.engine import bar_store, qbot_strategies, screener
+
+    try:
+        start = (_date.fromisoformat(target) - _td(days=10)).isoformat()
+    except Exception:
+        return [], list(codes)
+    repaired: list[str] = []
+    still: list[str] = []
+    for code in codes[:limit]:
+        try:
+            itype = screener._code_to_type(code)
+            qbot_strategies._fetch_daily_bars_extended(code, start, target, itype)
+        except Exception as e:
+            logger.warning("预检补日线失败 %s: %s", code, e)
+            still.append(code)
+            continue
+        last = ""
+        try:
+            bars = bar_store.load_bars(code)
+            if bars is not None and len(bars):
+                last = str(bars["date"].iloc[-1])[:10]
+        except Exception as e:
+            logger.debug("预检补完重读 %s 失败: %s", code, e)
+        (repaired if last == target else still).append(code)
+    return repaired, still + list(codes[limit:])
+
+
+def _bars_freshness(limit_report: int = 8, auto_repair: bool = True) -> dict:
     """上一交易日的日线到底到齐了没有。
 
     盘后 15:25 那次 `bar_warmup` 允许「今天这根还没发布」（`BARS_PUBLISH_DEADLINE`
@@ -232,9 +268,15 @@ def _bars_freshness(limit_report: int = 8) -> dict:
             logger.debug("preflight 读 %s 日线失败: %s", code, e)
         if last != target:
             missing.append(code)
+    repaired: list[str] = []
+    if missing and auto_repair:
+        repaired, missing = _repair_bars(missing, target)
+        if repaired:
+            logger.info("预检：补齐 %d 只标的的 %s 日线（%s）",
+                        len(repaired), target, ",".join(repaired[:5]))
     return {"status": "missing" if missing else "ok", "target": target,
             "checked": len(codes), "missing": missing[:limit_report],
-            "missing_total": len(missing)}
+            "missing_total": len(missing), "repaired": repaired}
 
 
 def _job_dependency_preflight(ctx):
@@ -286,7 +328,10 @@ def _job_dependency_preflight(ctx):
                           "critical": False,
                           "detail": {"target": bars["target"], "checked": bars["checked"],
                                      "missing": bars["missing"],
-                                     "missing_total": bars.get("missing_total", 0)}}
+                                     "missing_total": bars.get("missing_total", 0),
+                                     "repaired": bars.get("repaired") or []}}
+        if bars.get("repaired"):
+            warnings.append(f"预检自动补齐 {len(bars['repaired'])} 只标的的 {bars['target']} 日线")
         key = f"data:bars_missing:{bars['target']}"
         try:
             from backend import alerts as alerts_mod

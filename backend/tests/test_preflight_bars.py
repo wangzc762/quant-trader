@@ -60,17 +60,68 @@ class BarsFreshnessCollectTest(_Base):
 
     def test_missing_last_trading_day_is_reported(self):
         with mock.patch("backend.engine.bar_store.load_bars",
-                        side_effect=self._bars_side_effect({"510880": "2026-10-21"})):
+                        side_effect=self._bars_side_effect({"510880": "2026-10-21"})), \
+             mock.patch("backend.engine.qbot_strategies._fetch_daily_bars_extended",
+                        return_value=None), \
+             mock.patch("backend.engine.screener._code_to_type", return_value="etf_broad"):
             r = job_defs._bars_freshness()
         self.assertEqual(r["status"], "missing")
         self.assertEqual(r["missing"], ["510880"])
         self.assertEqual(r["missing_total"], 1)
+        self.assertEqual(r["repaired"], [])
 
     def test_unknown_calendar(self):
         with mock.patch("backend.engine.trade_calendar.last_settled_trading_day",
                         return_value=None):
             r = job_defs._bars_freshness()
         self.assertEqual(r["status"], "unknown")
+
+
+class BarsAutoRepairTest(_Base):
+    """缺了就补，补上了就不再报警 —— 否则每天 08:20 都会"发现"一个 08:50 自己会好的缺口。"""
+
+    def test_gap_is_repaired_before_reporting(self):
+        state = {"fixed": False}
+
+        def _load(code):
+            if code == "510880" and not state["fixed"]:
+                return _bars("2026-10-21")
+            return _bars(self.target)
+
+        def _fetch(code, start, end, instrument_type=None):
+            state["fixed"] = True
+            return _bars(self.target)
+
+        with mock.patch("backend.engine.bar_store.load_bars", side_effect=_load), \
+             mock.patch("backend.engine.qbot_strategies._fetch_daily_bars_extended",
+                        side_effect=_fetch), \
+             mock.patch("backend.engine.screener._code_to_type", return_value="etf_broad"):
+            r = job_defs._bars_freshness()
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["repaired"], ["510880"])
+        self.assertEqual(r["missing"], [])
+
+    def test_unrepairable_gap_still_reported(self):
+        def _fetch(code, start, end, instrument_type=None):
+            raise RuntimeError("upstream down")
+
+        with mock.patch("backend.engine.bar_store.load_bars",
+                        side_effect=self._bars_side_effect({"510880": "2026-10-21"})), \
+             mock.patch("backend.engine.qbot_strategies._fetch_daily_bars_extended",
+                        side_effect=_fetch), \
+             mock.patch("backend.engine.screener._code_to_type", return_value="etf_broad"):
+            r = job_defs._bars_freshness()
+        self.assertEqual(r["status"], "missing")
+        self.assertEqual(r["missing"], ["510880"])
+        self.assertEqual(r["repaired"], [])
+
+    def test_no_repair_when_disabled(self):
+        with mock.patch("backend.engine.bar_store.load_bars",
+                        side_effect=self._bars_side_effect({"510880": "2026-10-21"})), \
+             mock.patch("backend.engine.qbot_strategies._fetch_daily_bars_extended") as fetch:
+            r = job_defs._bars_freshness(auto_repair=False)
+        self.assertEqual(r["status"], "missing")
+        fetch.assert_not_called()
 
 
 class PreflightBarsStageTest(_Base):
