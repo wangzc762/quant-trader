@@ -183,6 +183,23 @@ class SuspendStatusTest(unittest.TestCase):
         self.assertTrue(st["active"])
         self.assertEqual(st["rows"], 12)
 
+    def test_fetch_day_remembers_market_rows(self):
+        """过滤掉全部行时也要留下「上游回了多少」，否则 0 行会被误读成没数据。"""
+        from backend.engine import metrics_ingest as mi, tushare_pro
+        real_call, real_rel = tushare_pro.call, mi.relevant_codes
+        tushare_pro.call = lambda api, params, fields="": [
+            {"ts_code": "002731.SZ", "suspend_type": "S"},
+            {"ts_code": "000016.SZ", "suspend_type": "S"},
+            {"ts_code": "600000.SH", "suspend_type": "S"},
+        ]
+        mi.relevant_codes = lambda: {"600519", "000858"}
+        try:
+            kept = mi._fetch_day("suspend_d", "2026-10-22", "suspend")
+        finally:
+            tushare_pro.call, mi.relevant_codes = real_call, real_rel
+        self.assertEqual(kept, [])
+        self.assertEqual(mi._RAW_MARKET.get("suspend"), 3)
+
     def test_ingest_records_suspend_marker(self):
         """采集成功（哪怕入库 0 行）必须留下「问过上游」的痕迹。"""
         from backend.engine import metrics_ingest as mi

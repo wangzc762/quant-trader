@@ -36,6 +36,9 @@ BASELINE_ID = "relevant_codes"     # 关注名单的落库位置
 # 停牌数据「拉取过」的标记。停牌只存关注名单，正常日子入库 0 行才是对的；
 # 不记拉取结果，就永远分不清「今天没人停牌」和「接口/权限坏了」。
 SUSPEND_FETCH_ID = "suspend_fetch"
+# 每个类别「上游返回了多少行」（过滤前）。停牌只存关注名单，过滤后常见的 0
+# 行并不等于数据源没应答，判断保护是否生效要用这个数。
+_RAW_MARKET: dict[str, int] = {}
 
 
 def _baseline() -> set[str]:
@@ -195,9 +198,14 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
             f"{api}: 官方未返回足够数据（{len(rows)} 行，要求 {floor}）")
     keep = relevant_codes()
     if not keep:
+        _RAW_MARKET[kind] = len(rows)
         return rows
-    return [r for r in rows
+    kept = [r for r in rows
             if str(r.get("ts_code") or "").split(".")[0].zfill(6) in keep]
+    # 上游到底回了多少行，过滤前先记下来：过滤后为 0 只说明「关注名单里没有」，
+    # 不代表数据源没应答（2026-10-24 就是被这个混淆误导过一次）。
+    _RAW_MARKET[kind] = len(rows)
+    return kept
 
 
 def _record_suspend_fetch(day: str, fetched: int, stored: int) -> None:
@@ -243,7 +251,7 @@ def ingest_day(date: str | None = None) -> dict:
         n = metrics_store.save(kind, rows, src="tushare")
         out[kind] = {"取到": len(rows), "入库": n}
         if kind == "suspend":
-            _record_suspend_fetch(d, len(rows), n)
+            _record_suspend_fetch(d, _RAW_MARKET.get(kind, len(rows)), n)
         # 停牌允许 0 行（今天没人停牌是正常的），其余类别 0 行就是没数据
         if n == 0 and kind != "suspend":
             empty.append(kind)
