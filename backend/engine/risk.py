@@ -224,7 +224,10 @@ class RiskEngine:
         """
         code_norm = _norm_code(code)
         available_cash = float((summary or {}).get("available_cash") or 0)
-        total_assets = float((summary or {}).get("total_investment") or available_cash) or available_cash
+        # 总资产口径：现金 + 持仓市值。`total_investment` 是净投入，用它当总资产
+        # 会让仓位上限随盈亏漂移（亏损时算大、盈利时算小）—— 见 mysql_db.account_equity。
+        from backend.mysql_db import account_equity
+        total_assets = account_equity(summary, holdings) or available_cash
 
         # ATR 模式：先用 ATR 计算理想仓位
         if self.position_mode == "atr":
@@ -341,8 +344,9 @@ class RiskEngine:
         if is_new and len(held_codes) >= self.max_stocks:
             return False, f"实盘持仓数已达上限 {self.max_stocks}，无法开新仓"
 
-        # 单股仓位上限
-        total_assets = float(summary.get("total_investment") or summary.get("available_cash") or 0)
+        # 单股仓位上限（分母用「现金+持仓市值」，不是净投入）
+        from backend.mysql_db import account_equity
+        total_assets = account_equity(summary, holdings)
         if holding and total_assets > 0:
             current_val = (holding.get("count") or 0) * (holding.get("avg_cost") or signal.target_price or 0)
             if current_val / total_assets >= self.max_position_pct:

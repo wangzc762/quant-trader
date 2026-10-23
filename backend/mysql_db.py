@@ -135,6 +135,64 @@ def get_account_summary() -> Optional[dict]:
         return None
 
 
+def _num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def account_equity(summary: Optional[dict] = None,
+                   holdings: Optional[list[dict]] = None) -> float:
+    """实盘账户总资产 = 可用现金 + 持仓市值。
+
+    为什么不用 `total_investment`：那是**净投入**（买入加、卖出减），不是总资产。
+    2026-10-23 实测：total_investment=5893.06、available_cash=5582.36、持仓为空
+    —— 真实的累计亏损 310.70（-5.27%）。旧代码把它当总资产去算单标的仓位上限
+    和持仓权重，仓位上限就比真实资产大 5.3%；`total_profit_loss` 那列只统计
+    **当前持仓**的浮盈浮亏（`recalc_account_summary` 用 SUM(cost_amount) 算的），
+    空仓时必然是 0，于是展示层把「累计亏损 310 元」显示成「累计盈亏 0」。
+
+    持仓市值优先用 holdings 行（`sync_holdings_prices` 会更新），拿不到再看
+    summary 的 total_current_value 快照。
+    """
+    s = summary or {}
+    cash = _num(s.get("available_cash"))
+    if holdings is None:
+        holdings = get_holdings() or []
+    market_value = 0.0
+    for h in holdings:
+        amt = _num(h.get("current_amount"))
+        if amt <= 0:
+            amt = _num(h.get("count")) * _num(h.get("current_price"))
+        market_value += amt
+    if market_value <= 0 and holdings:
+        market_value = _num(s.get("total_current_value"))
+    return round(cash + market_value, 2)
+
+
+def account_cumulative_pnl(summary: Optional[dict] = None,
+                           holdings: Optional[list[dict]] = None) -> dict:
+    """账户累计盈亏（含已实现）= 总资产 − 净投入。
+
+    返回 {"total_assets", "total_investment", "pnl", "pnl_pct", "source"}。
+    `source` 说明这个数是从哪来的，方便前端/日志区分口径。
+    """
+    s = summary or {}
+    invested = _num(s.get("total_investment"))
+    assets = account_equity(s, holdings)
+    if invested > 0:
+        pnl = round(assets - invested, 2)
+        return {"total_assets": assets, "total_investment": round(invested, 2),
+                "pnl": pnl, "pnl_pct": round(pnl / invested * 100, 4),
+                "source": "现金+持仓市值-净投入"}
+    # 净投入缺失（新账户/字段没填）：退回汇总表里的持仓浮盈
+    pnl = round(_num(s.get("total_profit_loss")), 2)
+    return {"total_assets": assets, "total_investment": 0.0,
+            "pnl": pnl, "pnl_pct": round(_num(s.get("profit_pct")), 4),
+            "source": "账户汇总表（净投入缺失）"}
+
+
 # ── 同步持仓到 holdings（更新现价和盈亏）──────────────────────────
 
 def sync_holdings_prices(updates: list[dict]):

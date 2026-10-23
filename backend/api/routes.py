@@ -719,8 +719,13 @@ async def mysql_stats(days: int = 90):
     total_investment = float(summary.get("total_investment") or 0)
     available_cash = float(summary.get("available_cash") or 0)
     total_value = float(summary.get("total_current_value") or 0)
-    total_pnl = float(summary.get("total_profit_loss") or 0)
-    total_pnl_pct = float(summary.get("profit_pct") or 0)
+    # account_summary 的 total_profit_loss 只统计**当前持仓**的浮盈浮亏
+    # （recalc_account_summary 用 SUM(cost_amount) 算），空仓时恒为 0；
+    # 而前端这个卡片叫「累计盈亏」。所以这里给的是真·累计：
+    #   总资产（现金+持仓市值）− 净投入
+    from backend.mysql_db import account_cumulative_pnl
+    cum = account_cumulative_pnl(summary, holdings)
+    holding_pnl = float(summary.get("total_profit_loss") or 0)
 
     return {
         "daily": daily,
@@ -728,9 +733,11 @@ async def mysql_stats(days: int = 90):
             "total_investment": round(total_investment, 2),
             "available_cash":   round(available_cash, 2),
             "total_value":      round(total_value, 2),
-            "total_assets":     round(available_cash + total_value, 2),
-            "total_pnl":        round(total_pnl, 2),
-            "total_pnl_pct":    round(total_pnl_pct, 2),
+            "total_assets":     round(cum["total_assets"], 2),
+            "total_pnl":        cum["pnl"],
+            "total_pnl_pct":    cum["pnl_pct"],
+            "holding_pnl":      round(holding_pnl, 2),
+            "pnl_source":       cum["source"],
             "holding_count":    len(holdings),
         },
     }

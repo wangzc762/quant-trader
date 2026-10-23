@@ -148,7 +148,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         do_screen    = real_cfg.get("auto_screen", True) if not manual else True
         do_analyze   = True if manual else real_cfg.get("auto_analyze", False)
         # 构建每只持仓的上下文快照
-        total_assets = float((real_summary or {}).get("total_investment") or 0)
+        from backend.mysql_db import account_equity
+        total_assets = account_equity(real_summary, real_holdings)
         for h in real_holdings:
             code = _norm_code(str(h.get("stock_code", "")))
             if not code:
