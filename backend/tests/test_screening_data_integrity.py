@@ -438,16 +438,17 @@ class EmailScopeTest(unittest.TestCase):
 class GateLedgerTest(unittest.TestCase):
     """配了但跑不起来的门槛必须留痕，不能看起来像已经筛过。"""
 
-    def _df(self, with_vol_ratio: bool):
+    def _df(self, with_vol_ratio: bool, values=None):
+        codes = [f"51005{i}" for i in range(len(values))] if values else ["510050"]
         cols = {
-            "code": ["510050"],
-            "name": ["50ETF"],
-            "price": [3.0],
-            "pct_chg": [0.1],
-            "amount": [8.0e8],
+            "code": codes,
+            "name": ["50ETF"] * len(codes),
+            "price": [3.0] * len(codes),
+            "pct_chg": [0.1] * len(codes),
+            "amount": [8.0e8] * len(codes),
         }
         if with_vol_ratio:
-            cols["vol_ratio"] = [None]
+            cols["vol_ratio"] = values if values is not None else [None]
         return pd.DataFrame(cols)
 
     def _run(self, df):
@@ -483,6 +484,28 @@ class GateLedgerTest(unittest.TestCase):
         doc, saved = self._run(self._df(with_vol_ratio=True))
         skipped = [g["gate"] for g in saved[0]["conditions"]["skipped_gates"]]
         self.assertTrue(any("量比" in g for g in skipped))
+
+    def test_all_zero_vol_ratio_does_not_zero_the_pool(self):
+        """字段在、整列是 0（源刚翻新交易日）：量比没有意义，不能拿来清零候选。"""
+        doc, saved = self._run(self._df(with_vol_ratio=True, values=[0.0]))
+        self.assertEqual(saved[0]["total"], 1)
+        cond = saved[0]["conditions"]
+        self.assertTrue(any("量比" in g["gate"] for g in cond["skipped_gates"]))
+        self.assertFalse(any("量比" in g["gate"] for g in cond["gate_funnel"]))
+
+    def test_usable_vol_ratio_is_applied(self):
+        doc, saved = self._run(self._df(with_vol_ratio=True, values=[2.0]))
+        cond = saved[0]["conditions"]
+        funnel = {g["gate"]: g["remaining"] for g in cond["gate_funnel"]}
+        self.assertEqual(funnel.get("量比≥1.2"), 1)
+        self.assertEqual(cond["skipped_gates"], [])
+
+    def test_mostly_zero_vol_ratio_is_skipped(self):
+        doc, saved = self._run(
+            self._df(with_vol_ratio=True, values=[0.0, 0.0, 0.0, 1.8]))
+        cond = saved[0]["conditions"]
+        self.assertTrue(any("量比" in g["gate"] for g in cond["skipped_gates"]))
+        self.assertGreater(saved[0]["total"], 0)
 
     def test_success_doc_carries_the_gate_funnel(self):
         """正常出候选时也要记条件 —— 以前只有零候选分支才记。"""

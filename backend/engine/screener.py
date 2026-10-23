@@ -185,16 +185,25 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     if "vol_ratio" in df.columns:
         # 腾讯/新浪备用方案没有量比字段；盘前也没有当日成交量，量比本来就无从算起。
         # 以前这里静默跳过：配置里的「量比≥1.2」一次都没执行过，结果里也看不出来。
-        valid_ratio = df["vol_ratio"].notna()
-        if valid_ratio.any():
-            mask &= ~valid_ratio | (df["vol_ratio"] >= min_vol_ratio)
+        #
+        # 还有一种更坑的形态：字段在、但整列是 0（行情源刚翻到新的交易日、
+        # 全天还没有成交量）。这时量比不是「小」，是「没有意义」，直接拿去
+        # 比 1.2 会把整个候选池清零 —— 2026-10-23 09:18 实测就是这么归零的。
+        ratio = df["vol_ratio"].apply(_to_float)
+        valid_ratio = ratio.notna() & (ratio > 0)
+        usable = bool(len(ratio)) and float(valid_ratio.mean()) >= 0.5
+        if usable:
+            mask &= ~valid_ratio | (ratio >= min_vol_ratio)
             gates.append((f"量比≥{min_vol_ratio:g}", int(mask.sum())))
         else:
             skipped_gates.append({
                 "gate": f"量比≥{min_vol_ratio:g}",
-                "reason": "行情源未提供量比（盘前没有当日成交量）",
+                "reason": "量比不可用（盘前无成交或行情源刚翻新交易日，整列为 0/空）",
             })
-            logger.info("选股：本轮行情无量比数据，`量比≥%s` 未生效（不参与筛选）", min_vol_ratio)
+            logger.info(
+                "选股：量比列有效占比 %.0f%%，`量比≥%s` 未生效（不参与筛选）",
+                float(valid_ratio.mean()) * 100 if len(ratio) else 0.0, min_vol_ratio,
+            )
     else:
         skipped_gates.append({
             "gate": f"量比≥{min_vol_ratio:g}",
