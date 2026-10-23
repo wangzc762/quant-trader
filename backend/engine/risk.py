@@ -33,6 +33,11 @@ class RiskEngine:
         self.stop_loss_mode: str = cfg.get("stop_loss_mode", "pct")
         self.atr_risk_pct: float = cfg.get("atr_risk_pct", 0.01)
         self.atr_stop_multiplier: float = cfg.get("atr_stop_multiplier", 2.0)
+        # 手续费也吃现金：算「最多能买多少股」时必须把它算进去，否则最后一笔
+        # 会算出一个「金额刚好等于现金」的数量，下单时再被资金不足拒掉。
+        mcfg = get_config().get("matching", {}) or {}
+        self.commission_rate: float = float(mcfg.get("commission_rate", 0.0003))
+        self.commission_min: float = float(mcfg.get("commission_min", 5.0))
 
     def check_signal(self, signal: Signal, mode: str = "sim") -> tuple[bool, Optional[str]]:
         """返回 (通过, 拒绝原因)。mode='real' 时用 MySQL 实盘持仓校验。"""
@@ -134,8 +139,17 @@ class RiskEngine:
         # 拒掉的大单，信号上却显示「买入」。
         max_amount = min(max_amount, float(account.get("cash") or 0))
 
+        cash = float(account.get("cash") or 0)
         quantity = int(max_amount / price / 100) * 100
-        return quantity
+        # 扣掉手续费再确认一次：amount + commission 必须放得进现金。满仓最后一笔
+        # 最容易踩这个，台账上写着「可执行」，下单却因资金不足被拒。
+        while quantity > 0:
+            amount = quantity * price
+            commission = max(amount * self.commission_rate, self.commission_min)
+            if amount + commission <= cash + 1e-6:
+                break
+            quantity -= 100
+        return max(quantity, 0)
 
     def _calc_buy_qty_atr(self, stock_code: str, price: float,
                            instrument_type: str | None = None) -> int | None:
