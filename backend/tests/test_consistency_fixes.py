@@ -108,29 +108,38 @@ class LookAheadGuardTest(unittest.TestCase):
     """份额/筹码信号必须尊重 as_of_date —— 回测不能读到未来数据。"""
 
     def _share_rows(self):
+        # 日期相对「今天」构造：实时读取要过新鲜度检查（指标过期就不投票），
+        # 固定写 2026-08 的夹具会过期，测的就不是前瞻过滤了
+        from datetime import datetime, timedelta
+        today = datetime.now().date()
         rows = []
         for i in range(1, 14):
+            d = (today - timedelta(days=15 - i)).strftime("%Y-%m-%d")
             rows.append({"kind": "etf_share", "code": "512690",
-                         "date": f"2026-08-{i:02d}", "share": float(100 + 0.1 * i)})
+                         "date": d, "share": float(100 + 0.1 * i)})
         rows.append({"kind": "etf_share", "code": "512690",
-                     "date": "2026-08-14", "share": 1e9})   # 未来巨量份额
+                     "date": (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+                     "share": 1e9})   # 未来巨量份额
         return rows
 
     def test_share_signal_respects_as_of_date(self):
         import backend.db as db_mod
+        from datetime import datetime, timedelta
         from backend.engine import fund_flow
+        today = datetime.now().date()
+        cutoff = (today - timedelta(days=7)).strftime("%Y-%m-%d")
         real = db_mod.get_db
         db_mod.get_db = lambda: _FakeDB(self._share_rows())
         try:
             sig_now = fund_flow.etf_share_signal("512690")
-            sig_past = fund_flow.etf_share_signal("512690", as_of_date="2026-08-10")
+            sig_past = fund_flow.etf_share_signal("512690", as_of_date=cutoff)
         finally:
             db_mod.get_db = real
         self.assertIsNotNone(sig_past)
         # 含未来数据的现时信号会被 1e9 巨量份额撑爆到满票；历史口径不该受影响
         self.assertNotEqual(sig_now["vote"], sig_past["vote"])
         self.assertLess(abs(sig_past["vote"]), 0.5,
-                        "8-10 之前份额只涨 8%，不该给出极端投票")
+                        "窗口内份额只涨 0.7%，不该给出极端投票")
 
     def test_chip_signal_respects_as_of_date(self):
         import backend.db as db_mod
