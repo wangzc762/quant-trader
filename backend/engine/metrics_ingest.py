@@ -208,6 +208,32 @@ def _fetch_day(api: str, date: str, kind: str = "") -> list[dict]:
     return kept
 
 
+def ingest_suspend_today(day: str | None = None) -> dict:
+    """盘前单独拉一次「今天哪些标的停牌」。
+
+    15:25 的数据阶段抓的是上一个交易日（PE/资金流当天还没发布），但停牌名单
+    当天开盘前就有 —— 实测 suspend_d(trade_date=20261023) 在 10-23 当天返回 8
+    行。不单独拉这一枪，盘前用的就是昨天的名单：今天停牌的标的照样会被买进或
+    卖出，停牌保护等于按旧名单在工作。
+    """
+    from backend.engine import metrics_store
+    from backend.engine.trade_calendar import is_trading_day
+
+    d = day or datetime.now().strftime("%Y-%m-%d")
+    if not is_trading_day(d):
+        return {"skipped": True, "date": d, "reason": "非交易日"}
+    try:
+        rows = _fetch_day("suspend_d", d, "suspend")
+    except Exception as e:
+        logger.warning("当日停牌名单抓取失败 %s: %s", d, str(e)[:80])
+        return {"date": d, "ok": False, "error": str(e)[:120]}
+    n = metrics_store.save("suspend", rows, src="tushare")
+    raw = _RAW_MARKET.get("suspend", len(rows))
+    _record_suspend_fetch(d, raw, n)
+    logger.info("当日停牌名单 %s：上游 %d 条，关注名单 %d 条", d, raw, n)
+    return {"date": d, "ok": True, "取到": raw, "关注": len(rows), "入库": n}
+
+
 def _record_suspend_fetch(day: str, fetched: int, stored: int) -> None:
     """记下「停牌数据源在这一天确实被问过、并且回来了多少」。
 

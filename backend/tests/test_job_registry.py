@@ -311,7 +311,9 @@ class DependencyPreflightTest(unittest.TestCase):
                   "dependencies": {"mysql": {"ok": True, "critical": True,
                                              "elapsed_ms": 1.0}}}
         with mock.patch("backend.health.check_all", return_value=report), \
-             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN), \
+             mock.patch("backend.engine.metrics_ingest.ingest_suspend_today",
+                        return_value={"ok": True, "date": "2026-10-22", "取到": 0, "入库": 0}):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "succeeded")
 
@@ -321,7 +323,9 @@ class DependencyPreflightTest(unittest.TestCase):
                   "dependencies": {"mysql": {"ok": False, "critical": True,
                                              "elapsed_ms": 1.0}}}
         with mock.patch("backend.health.check_all", return_value=report), \
-             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN), \
+             mock.patch("backend.engine.metrics_ingest.ingest_suspend_today",
+                        return_value={"ok": True, "date": "2026-10-22", "取到": 0, "入库": 0}):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "failed")
         self.assertTrue(any("关键依赖" in w for w in result.warnings))
@@ -333,7 +337,9 @@ class DependencyPreflightTest(unittest.TestCase):
                   "dependencies": {"mongodb": {"ok": False, "critical": False,
                                                "elapsed_ms": 1.0}}}
         with mock.patch("backend.health.check_all", return_value=report), \
-             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN), \
+             mock.patch("backend.engine.metrics_ingest.ingest_suspend_today",
+                        return_value={"ok": True, "date": "2026-10-22", "取到": 0, "入库": 0}):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "partial")
         self.assertTrue(any("mongodb" in w for w in result.warnings))

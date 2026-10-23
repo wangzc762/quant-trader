@@ -300,6 +300,30 @@ def _job_dependency_preflight(ctx):
         except Exception as e:
             logger.warning("日线完整性告警失败: %s", e)
 
+    # 停牌名单当天就可得（实测 suspend_d(trade_date=今天) 开盘前已有记录），而
+    # 15:25 的数据阶段为了 PE/资金流只能抓上一个交易日。不单独补这一枪，盘前用的
+    # 就是昨天的停牌名单 —— 今天停牌的标的照样会被买进/卖出。
+    try:
+        from backend.engine import metrics_ingest
+        sus = metrics_ingest.ingest_suspend_today()
+        if sus.get("skipped"):
+            stages["suspend"] = {"status": "skipped", "critical": False,
+                                 "detail": {"reason": sus.get("reason")}}
+        else:
+            stages["suspend"] = {"status": "ok" if sus.get("ok") else "failed",
+                                 "critical": False,
+                                 "detail": {k: v for k, v in sus.items() if k != "ok"}}
+            if not sus.get("ok"):
+                if status == "succeeded":
+                    status = "partial"
+                warnings.append(f"当日停牌名单抓取失败：{sus.get('error')}")
+    except Exception as e:
+        stages["suspend"] = {"status": "failed", "critical": False,
+                             "detail": {"error": str(e)[:120]}}
+        if status == "succeeded":
+            status = "partial"
+        warnings.append(f"当日停牌名单抓取失败：{str(e)[:80]}")
+
     return JobResult(
         status=status,
         summary={"stages": stages,

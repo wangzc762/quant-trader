@@ -87,6 +87,8 @@ class PreflightBarsStageTest(_Base):
 
         with mock.patch("backend.health.check_all", return_value=health or self.HEALTH_OK), \
              mock.patch.object(job_defs, "_bars_freshness", return_value=freshness), \
+             mock.patch("backend.engine.metrics_ingest.ingest_suspend_today",
+                        return_value={"ok": True, "date": self.target, "取到": 0, "入库": 0}), \
              mock.patch("backend.alerts.emit", side_effect=_emit), \
              mock.patch("backend.alerts.resolve", side_effect=_resolve), \
              mock.patch("backend.alerts.active_alerts", return_value=[]):
