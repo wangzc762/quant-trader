@@ -50,8 +50,21 @@ class DailyReportAlertTest(unittest.TestCase):
         got = rule_daily_report_incomplete(now=self._at(16, 30), store=store)
         self.assertEqual(got, [])
 
+    def test_missing_run_after_1730_is_critical(self):
+        store = _Store([])          # 今天日报根本没跑
+        got = rule_daily_report_incomplete(now=self._at(17, 45), store=store)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].title, "今日日报没有运行")
+
+    def test_missing_run_at_1700_has_grace(self):
+        got = rule_daily_report_incomplete(now=self._at(17, 5), store=_Store([]))
+        self.assertEqual(got, [])
+
     def test_yesterdays_partial_does_not_fire_today(self):
-        store = _Store([_run("partial", day="2026-10-22", missing=["signal_review"])])
+        store = _Store([
+            _run("partial", day="2026-10-22", missing=["signal_review"]),
+            _run("succeeded", day="2026-10-23"),
+        ])
         self.assertEqual(rule_daily_report_incomplete(now=self._at(), store=store), [])
 
     def test_store_failure_is_swallowed(self):

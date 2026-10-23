@@ -476,8 +476,8 @@ def rule_daily_report_incomplete(now: Optional[datetime] = None,
     st = store or st
 
     now = now or datetime.now(SHANGHAI)
-    if now.hour < 17:
-        return []          # 日报 17:00 才跑，之前不判
+    if now.hour < 17 or (now.hour == 17 and now.minute < 30):
+        return []          # 日报 17:00 跑，留 30 分钟余量避免误报
 
     today = now.strftime("%Y-%m-%d")
     try:
@@ -491,7 +491,16 @@ def rule_daily_report_incomplete(now: Optional[datetime] = None,
         if started.startswith(today):
             latest = r
             break
-    if not latest or latest.get("status") != "partial":
+    if latest is None:
+        # 日报自己没跑：这一格之前是完全静音的（partial 至少还留了台账）。
+        return [Alert(
+            key="report:daily_incomplete",
+            severity=SEV_CRITICAL,
+            title="今日日报没有运行",
+            detail="%s 17:00 的 daily_report 没有任何运行记录" % today,
+            context={"date": today, "missing": ["daily_report"], "failed": []},
+        )]
+    if latest.get("status") != "partial":
         return []
 
     summary = latest.get("summary") or {}
