@@ -16,7 +16,8 @@ class RiskEngine:
         # 上一次实盘止损扫描的账本（holdings/priced/unpriced/cost_missing），
         # 由 `generate_stop_signals_real` 填写，调用方写进阶段明细。
         self.stop_scan: dict = {"holdings": 0, "priced": 0,
-                                "unpriced": [], "cost_missing": []}
+                                "unpriced": [], "cost_missing": [],
+                                "atr_fallback": []}
         self.max_position_pct: float = cfg["max_position_pct"]
         self.max_stocks: int = cfg["max_stocks"]
         self.min_confidence: float = cfg["min_confidence"]
@@ -274,7 +275,8 @@ class RiskEngine:
         监控好），但要在账本和理由里标明「非实时价」，不能让陈旧价冒充实时价。
         """
         self.stop_scan = {"holdings": len(holdings or []), "priced": 0,
-                          "unpriced": [], "cost_missing": [], "stale": []}
+                          "unpriced": [], "cost_missing": [], "stale": [],
+                          "atr_fallback": []}
         if not holdings:
             return []
 
@@ -344,6 +346,11 @@ class RiskEngine:
                            len(self.stop_scan["unpriced"]),
                            self.stop_scan["holdings"],
                            "、".join(self.stop_scan["unpriced"][:6]))
+        if self.stop_scan.get("atr_fallback"):
+            logger.warning(
+                "[REAL STOP] %d 只持仓的 ATR 取不到，止损线退回固定 %.1f%%：%s",
+                len(self.stop_scan["atr_fallback"]), self.stop_loss_pct * 100,
+                "、".join(self.stop_scan["atr_fallback"][:6]))
         return signals
 
     # ── 实盘内部 ────────────────────────────────────────────────────────────
@@ -467,7 +474,7 @@ class RiskEngine:
         """
         positions = storage.list_positions()
         self.stop_scan = {"holdings": len(positions or []), "priced": 0,
-                          "unpriced": [], "cost_missing": []}
+                          "unpriced": [], "cost_missing": [], "atr_fallback": []}
         if not positions:
             return []
 
@@ -523,15 +530,36 @@ class RiskEngine:
             logger.warning("[STOP] %d 只持仓成本价异常，已跳过止损/止盈判断：%s",
                            len(self.stop_scan["cost_missing"]),
                            "、".join(self.stop_scan["cost_missing"][:6]))
+        if self.stop_scan.get("atr_fallback"):
+            logger.warning("[STOP] %d 只持仓的 ATR 取不到，止损线退回固定 %.1f%%：%s",
+                           len(self.stop_scan["atr_fallback"]),
+                           self.stop_loss_pct * 100,
+                           "、".join(self.stop_scan["atr_fallback"][:6]))
         return signals
 
     def _get_stop_line(self, code: str, cost_price: float) -> float:
-        """计算止损线：pct 模式用固定百分比，atr 模式用 N×ATR。"""
+        """计算止损线：pct 模式用固定百分比，atr 模式用 N×ATR。
+
+        ATR 模式取不到 ATR 时退回固定百分比 —— 决策上有兜底，但**不能悄悄换
+        口径**：`stop_loss_mode=atr` 的人以为自己拿到的是波动自适应止损，实际
+        可能是 8% 固定线（或反过来）。退回时记进扫描账本并打 warning。
+        """
         if self.stop_loss_mode == "atr":
-            from backend.engine.qbot_strategies import calc_atr
-            atr = calc_atr(code.split(".")[0].zfill(6))
+            atr = None
+            try:
+                from backend.engine.qbot_strategies import calc_atr
+                atr = calc_atr(code.split(".")[0].zfill(6))
+            except Exception as e:
+                logger.warning("[STOP] %s 取 ATR 失败: %s", code, e)
             if atr and atr > 0:
                 return round(cost_price - self.atr_stop_multiplier * atr, 4)
+            scan = getattr(self, "stop_scan", None)
+            if isinstance(scan, dict):
+                scan.setdefault("atr_fallback", []).append(code)
+            logger.warning(
+                "[STOP] %s 配置的是 ATR 止损（%.1f×ATR），但取不到 ATR，"
+                "本次按固定止损 %.1f%% 计算（成本 ¥%.2f）",
+                code, self.atr_stop_multiplier, self.stop_loss_pct * 100, cost_price)
         return round(cost_price * (1 - self.stop_loss_pct), 4)
 
     # ── 内部 ──────────────────────────────────────────────────────────────────
