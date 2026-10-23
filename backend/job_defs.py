@@ -689,6 +689,9 @@ def _job_portfolio_review(ctx):
 # 但那个模块会拉起 apscheduler（本地/轻量环境不一定装），所以留一份兜底，
 # 并有一条测试在容器里断言两者一致 —— 避免悄悄漂移。
 _EXPECTED_STAGE_TIMES = {
+    # 08:20 的预检是盘前第一道门：它哪天不再排期，盘前的"一切正常"就没有人
+    # 真的查过（日线齐不齐、停牌保护、依赖健康都靠它）。所以也算必需阶段。
+    "dependency_preflight": (8, 20),
     "pre_market_sim": (8, 40),
     "pre_market_real": (8, 50),
     "close_price_sync": (15, 5),
