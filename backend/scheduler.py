@@ -262,8 +262,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             _enrich_signal_decision(sig_dict, None, mode, {})
             sig_id = storage.save_signal(sig_dict)
             qty = _get_available_qty(sig.stock_code)
-            if qty > 0:
-                paper.place_order(sig_id, sig.stock_code, sig.action, qty)
+            order = (paper.place_order(sig_id, sig.stock_code, sig.action, qty)
+                     if qty > 0 else None)
+            _record_execution(sig_dict, sig_id, order,
+                              "可卖数量为 0（无持仓或 T+1 未解禁），未下单")
             broadcast({"type": "signal", "data": sig_dict})
             collected_signals.append(sig_dict)
     elif mode == "real" and real_holdings:
@@ -353,6 +355,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             if mode == "sim" and passed and signal.action != Action.HOLD:
                 with order_lock:
                     order = None
+                    fallback = "未下单"
                     if signal.action == Action.BUY:
                         # 模型不一定会给 target_price。原来这里回落到 1.0 —— 那是
                         # 按「每份 1 元」算数量，再用真实价成交，实际占用资金会是
@@ -360,35 +363,21 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                         # 能用假价格算出一个假数量。
                         price = signal.target_price or get_realtime_price(code) or 0
                         qty = risk.calc_buy_quantity(code, price, itype) if price > 0 else 0
+                        fallback = "没有可用价格，未下单"
                         if qty > 0:
                             order = paper.place_order(sig_id, code, signal.action, qty)
                         else:
                             logger.warning(
-                                "[%s] %s 没有可用价格（target_price=%s，现价=%s），本次不下单",
+                                "[%s] %s 没有可用价格或可用数量（target_price=%s，现价=%s），本次不下单",
                                 mode, code, signal.target_price, price)
-                            order = {"status": "rejected",
-                                     "reason": "没有可用价格，未下单"}
                     elif signal.action == Action.SELL:
                         qty = _get_available_qty(code)
-                        if qty <= 0:
-                            order = {"status": "rejected",
-                                     "reason": "可卖数量为 0（无持仓或 T+1 未解禁），未下单"}
-                            logger.warning("[%s] %s 可卖数量为 0，本次不下单", mode, code)
-                        else:
+                        fallback = "可卖数量为 0（无持仓或 T+1 未解禁），未下单"
+                        if qty > 0:
                             order = paper.place_order(sig_id, code, signal.action, qty)
-                    # 撮合结果是「这条信号到底有没有成交」的唯一证据。原来这
-                    # 里不看返回值：涨停/资金不足/可卖为 0 都会被静默拒掉，而
-                    # 台账与邮件照旧显示「买入 置信度70%」，看起来像已经买了。
-                    if order:
-                        status = order.get("status") or "unknown"
-                        sig_dict["exec_status"] = status
-                        sig_dict["exec_reason"] = order.get("reason")
-                        storage.update_signal_execution(
-                            sig_id, status, order.get("reason"))
-                        if status != "filled":
-                            logger.warning(
-                                "[%s] %s %s 未成交：%s", mode, code,
-                                signal.action.value, order.get("reason"))
+                        else:
+                            logger.warning("[%s] %s 可卖数量为 0，本次不下单", mode, code)
+                    _record_execution(sig_dict, sig_id, order, fallback)
 
             if not passed:
                 result = f"风控拦截: {reason}"
@@ -694,6 +683,28 @@ def _get_available_qty(stock_code: str) -> int:
         if p["stock_code"] == stock_code:
             return p["available"]
     return 0
+
+
+def _record_execution(sig_dict: dict, sig_id: int, order: dict | None,
+                      fallback_reason: str) -> None:
+    """把撮合结果写回信号台账（风控通过 ≠ 成交）。
+
+    `PaperEngine.place_order` 遇到涨停、资金不足、可卖为 0 时只返回 rejected，
+    不抛异常。不记录它就等于「台账说买了/卖了，账户没动」——2026-10-23 之前
+    台账与邮件都只写「风控通过」，读起来像已经成交。
+    """
+    if not order:
+        order = {"status": "rejected", "reason": fallback_reason}
+    status = order.get("status") or "unknown"
+    sig_dict["exec_status"] = status
+    sig_dict["exec_reason"] = order.get("reason")
+    if sig_id:
+        from backend import storage
+        storage.update_signal_execution(sig_id, status, order.get("reason"))
+    if status != "filled":
+        logger.warning("[%s] %s %s 未成交：%s", sig_dict.get("mode"),
+                       sig_dict.get("stock_code"), sig_dict.get("action"),
+                       order.get("reason"))
 
 
 def _build_candidate_map(candidates: list[dict]) -> dict[str, dict]:
