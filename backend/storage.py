@@ -114,6 +114,7 @@ def _apply_schema(conn):
         );
         """)
     _ensure_signal_columns(conn)
+    _ensure_order_columns(conn)
 
 
 def init_db():
@@ -235,11 +236,11 @@ def save_order(o: dict) -> int:
     with get_conn() as conn:
         cur = conn.execute("""
             INSERT INTO orders(signal_id,stock_code,action,price,quantity,amount,
-                               commission,stamp_duty,status,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
+                               commission,stamp_duty,status,realized_pnl,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)
         """, (o.get("signal_id"), o["stock_code"], o["action"], o["price"],
               o["quantity"], o["amount"], o["commission"], o["stamp_duty"],
-              o.get("status", "pending"), _now()))
+              o.get("status", "pending"), o.get("realized_pnl"), _now()))
         return cur.lastrowid
 
 
@@ -339,6 +340,18 @@ def _ensure_signal_columns(conn):
     for name, ddl in columns.items():
         if name not in existing:
             conn.execute(f"ALTER TABLE signals ADD COLUMN {name} {ddl}")
+
+
+def _ensure_order_columns(conn):
+    """orders 表补列（幂等）。
+
+    `realized_pnl`：卖出时的已实现盈亏（毛额 - 费用 - 成本）。原来订单只记
+    成交价/数量/费用，成交之后**没有任何一列能回答「这笔卖出赚了多少」**，
+    台账只能靠「现金变化」间接倒推，混着别的订单就数不清了。
+    """
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if "realized_pnl" not in existing:
+        conn.execute("ALTER TABLE orders ADD COLUMN realized_pnl REAL")
 
 
 def _json_or_none(value):

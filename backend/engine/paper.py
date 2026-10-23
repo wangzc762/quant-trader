@@ -142,6 +142,11 @@ class PaperEngine:
         return {"order_id": order_id, "status": "filled", "price": price, "quantity": quantity}
 
     def _fill_sell(self, signal_id, stock_code, price, quantity, cost, pos) -> dict:
+        # 已实现盈亏：扣除卖出费用后的到账 - 这批股票的摊薄成本。
+        # 成本是含买入费用的（见 _fill_buy），所以这里算出来就是真实净盈亏，
+        # 不用再单独扣一次买入佣金。
+        cost_basis = float(pos.get("cost_price") or 0) * quantity
+        realized = round(cost["total_cost"] - cost_basis, 2)
         order_id = storage.save_order({
             "signal_id": signal_id,
             "stock_code": stock_code,
@@ -151,6 +156,7 @@ class PaperEngine:
             "amount": cost["amount"],
             "commission": cost["commission"],
             "stamp_duty": cost["stamp_duty"],
+            "realized_pnl": realized,
             "status": "filled",
         })
         storage.update_order_status(order_id, "filled")
@@ -162,8 +168,10 @@ class PaperEngine:
         new_avail = max(pos["available"] - quantity, 0)
         storage.upsert_position(stock_code, new_qty, new_avail, pos["cost_price"], pos.get("buy_date"))
 
-        logger.info(f"[SELL FILLED] {stock_code} x{quantity} @ {price:.2f}, 到账={cost['total_cost']:.2f}")
-        return {"order_id": order_id, "status": "filled", "price": price, "quantity": quantity}
+        logger.info(f"[SELL FILLED] {stock_code} x{quantity} @ {price:.2f}, "
+                    f"到账={cost['total_cost']:.2f}, 已实现盈亏={realized:+.2f}")
+        return {"order_id": order_id, "status": "filled", "price": price,
+                "quantity": quantity, "realized_pnl": realized}
 
     def _reject(self, signal_id, stock_code, action, price, quantity, reason) -> dict:
         order_id = storage.save_order({
