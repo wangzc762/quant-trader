@@ -1,0 +1,134 @@
+"""盘前 08:20 要替 15:25 的 pending 结账。
+
+盘后预热允许「今天这根日线还没发布」（`BARS_PUBLISH_DEADLINE` 前算 pending，
+不算失败）。可是 pending 只是先记账 —— 如果上游那天根本没发数据，第二天早上
+没有第二道关卡去验，这天的选股、因子、复盘就会全部悄悄用旧数据，台账上还是
+「过」。
+
+所以 `dependency_preflight`（08:20，盘前分析之前）追加一道数据侧预检：
+上一交易日的日线在「自选股 + 上一轮实盘候选 + 模拟盘持仓」里是否齐全。
+"""
+
+import unittest
+from unittest import mock
+
+import pandas as pd
+
+from backend import job_defs
+
+
+def _bars(last_date):
+    return pd.DataFrame({"date": [last_date], "close": [1.0]})
+
+
+class _Base(unittest.TestCase):
+    target = "2026-10-22"
+
+    def setUp(self):
+        stack = [
+            mock.patch("backend.engine.trade_calendar.last_settled_trading_day",
+                       return_value=self.target),
+            mock.patch("backend.config.get_watch_codes", return_value=["600519", "000858"]),
+            mock.patch("backend.engine.screener.get_latest_screening",
+                       return_value={"candidates": [{"code": "510880"}, {"code": "512890"}]}),
+            mock.patch("backend.storage.list_positions",
+                       return_value=[{"stock_code": "159915.SZ"}]),
+        ]
+        for p in stack:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bars_side_effect(self, mapping):
+        def fn(code):
+            if code in mapping:
+                return _bars(mapping[code])
+            return _bars(self.target)
+        return fn
+
+
+class BarsFreshnessCollectTest(_Base):
+    def test_checks_watchlist_candidates_and_positions(self):
+        with mock.patch("backend.engine.bar_store.load_bars",
+                        side_effect=self._bars_side_effect({})):
+            r = job_defs._bars_freshness()
+        self.assertEqual(r["checked"], 5)      # 2 自选 + 2 候选 + 1 持仓（去重后）
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["missing"], [])
+
+    def test_missing_last_trading_day_is_reported(self):
+        with mock.patch("backend.engine.bar_store.load_bars",
+                        side_effect=self._bars_side_effect({"510880": "2026-10-21"})):
+            r = job_defs._bars_freshness()
+        self.assertEqual(r["status"], "missing")
+        self.assertEqual(r["missing"], ["510880"])
+        self.assertEqual(r["missing_total"], 1)
+
+    def test_unknown_calendar(self):
+        with mock.patch("backend.engine.trade_calendar.last_settled_trading_day",
+                        return_value=None):
+            r = job_defs._bars_freshness()
+        self.assertEqual(r["status"], "unknown")
+
+
+class PreflightBarsStageTest(_Base):
+    HEALTH_OK = {"status": "ok", "critical_failed": [], "non_critical_failed": [],
+                 "dependencies": {}}
+    HEALTH_DEGRADED = {"status": "degraded", "critical_failed": [],
+                       "non_critical_failed": ["mongodb"], "dependencies": {}}
+
+    def _run(self, freshness, health=None):
+        calls = {"emit": [], "resolve": []}
+
+        def _emit(items):
+            calls["emit"].extend(items)
+
+        def _resolve(keys):
+            calls["resolve"].extend(keys)
+
+        with mock.patch("backend.health.check_all", return_value=health or self.HEALTH_OK), \
+             mock.patch.object(job_defs, "_bars_freshness", return_value=freshness), \
+             mock.patch("backend.alerts.emit", side_effect=_emit), \
+             mock.patch("backend.alerts.resolve", side_effect=_resolve), \
+             mock.patch("backend.alerts.active_alerts", return_value=[]):
+            result = job_defs._job_dependency_preflight({"dry_run": False})
+        return result, calls
+
+    def test_clean_bars_keep_status_and_resolve(self):
+        result, calls = self._run({"status": "ok", "target": self.target, "checked": 3,
+                                   "missing": [], "missing_total": 0})
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.summary["stages"]["bars"]["status"], "ok")
+        self.assertIn(f"data:bars_missing:{self.target}", calls["resolve"])
+
+    def test_missing_bars_downgrade_to_partial_and_alert(self):
+        result, calls = self._run({"status": "missing", "target": self.target, "checked": 3,
+                                   "missing": ["510880"], "missing_total": 1})
+        self.assertEqual(result.status, "partial")
+        self.assertTrue(any("缺 2026-10-22 日线" in w for w in result.warnings))
+        al = calls["emit"][0]
+        self.assertEqual(al.key, f"data:bars_missing:{self.target}")
+        self.assertEqual(al.severity, "warning")
+        self.assertIn("510880", al.detail)
+
+    def test_critical_failure_stays_failed(self):
+        result, _ = self._run({"status": "missing", "target": self.target, "checked": 3,
+                               "missing": ["510880"], "missing_total": 1},
+                              health={"status": "unavailable", "critical_failed": ["mysql"],
+                                      "non_critical_failed": [], "dependencies": {}})
+        self.assertEqual(result.status, "failed")
+
+    def test_unknown_calendar_is_skipped_with_warning(self):
+        result, calls = self._run({"status": "unknown", "target": None, "checked": 0,
+                                   "missing": []})
+        self.assertEqual(result.summary["stages"]["bars"]["status"], "skipped")
+        self.assertTrue(any("交易日历不可用" in w for w in result.warnings))
+        self.assertEqual(calls["emit"], [])
+
+    def test_dry_run_skips_everything(self):
+        result = job_defs._job_dependency_preflight({"dry_run": True})
+        self.assertEqual(result.status, "succeeded")
+        self.assertNotIn("bars", result.summary["stages"])
+
+
+if __name__ == "__main__":
+    unittest.main()

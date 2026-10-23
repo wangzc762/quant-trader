@@ -303,11 +303,15 @@ class RealJobNoTradeTest(unittest.TestCase):
 
 
 class DependencyPreflightTest(unittest.TestCase):
+    CLEAN = {"status": "ok", "target": "2026-10-22", "checked": 3,
+             "missing": [], "missing_total": 0}
+
     def test_all_ok(self):
         report = {"status": "ok", "critical_failed": [], "non_critical_failed": [],
                   "dependencies": {"mysql": {"ok": True, "critical": True,
                                              "elapsed_ms": 1.0}}}
-        with mock.patch("backend.health.check_all", return_value=report):
+        with mock.patch("backend.health.check_all", return_value=report), \
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "succeeded")
 
@@ -316,7 +320,8 @@ class DependencyPreflightTest(unittest.TestCase):
                   "non_critical_failed": [],
                   "dependencies": {"mysql": {"ok": False, "critical": True,
                                              "elapsed_ms": 1.0}}}
-        with mock.patch("backend.health.check_all", return_value=report):
+        with mock.patch("backend.health.check_all", return_value=report), \
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "failed")
         self.assertTrue(any("关键依赖" in w for w in result.warnings))
@@ -327,7 +332,8 @@ class DependencyPreflightTest(unittest.TestCase):
                   "non_critical_failed": ["mongodb"],
                   "dependencies": {"mongodb": {"ok": False, "critical": False,
                                                "elapsed_ms": 1.0}}}
-        with mock.patch("backend.health.check_all", return_value=report):
+        with mock.patch("backend.health.check_all", return_value=report), \
+             mock.patch.object(job_defs, "_bars_freshness", return_value=self.CLEAN):
             result = job_defs._job_dependency_preflight({"dry_run": False})
         self.assertEqual(result.status, "partial")
         self.assertTrue(any("mongodb" in w for w in result.warnings))

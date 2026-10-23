@@ -173,6 +173,61 @@ def _job_calendar_refresh(ctx):
 
 # ── dependency_preflight ────────────────────────────────────────────────────
 
+def _bars_freshness(limit_report: int = 8) -> dict:
+    """上一交易日的日线到底到齐了没有。
+
+    盘后 15:25 那次 `bar_warmup` 允许「今天这根还没发布」（`BARS_PUBLISH_DEADLINE`
+    之前算 pending，不算失败）。但 pending 只是"先记账"，第二天早上开盘前必须
+    有人验证它真的到了 —— 否则「上游一直没发」会被 pending 一路掩盖到下次选股，
+    而那天的选股/因子/复盘全用的是旧数据。
+
+    检查对象是真正会进入决策的标的：自选股 + 上一轮实盘候选 + 模拟盘持仓。
+    """
+    from backend.config import get_watch_codes
+    from backend.engine import bar_store, trade_calendar
+
+    target = trade_calendar.last_settled_trading_day()
+    codes = set()
+    try:
+        codes.update(str(c).split(".")[0].zfill(6) for c in (get_watch_codes() or []))
+    except Exception as e:
+        logger.debug("preflight 取自选股失败: %s", e)
+    try:
+        from backend.engine import screener
+        doc = screener.get_latest_screening("real") or {}
+        for c in doc.get("candidates") or []:
+            code = str(c.get("code") or "").split(".")[0].zfill(6)
+            if code.strip("0"):
+                codes.add(code)
+    except Exception as e:
+        logger.debug("preflight 取最近选股失败: %s", e)
+    try:
+        from backend import storage
+        for p in storage.list_positions():
+            code = str(p.get("stock_code") or "").split(".")[0].zfill(6)
+            if code.strip("0"):
+                codes.add(code)
+    except Exception as e:
+        logger.debug("preflight 取模拟盘持仓失败: %s", e)
+
+    if not target:
+        return {"status": "unknown", "target": None, "checked": 0, "missing": []}
+    missing = []
+    for code in sorted(codes):
+        last = ""
+        try:
+            bars = bar_store.load_bars(code)
+            if bars is not None and len(bars):
+                last = str(bars["date"].iloc[-1])[:10]
+        except Exception as e:
+            logger.debug("preflight 读 %s 日线失败: %s", code, e)
+        if last != target:
+            missing.append(code)
+    return {"status": "missing" if missing else "ok", "target": target,
+            "checked": len(codes), "missing": missing[:limit_report],
+            "missing_total": len(missing)}
+
+
 def _job_dependency_preflight(ctx):
     """关键依赖预检：任一关键依赖失败则后续任务不应继续（§7.1）。"""
     from backend import health
@@ -205,6 +260,45 @@ def _job_dependency_preflight(ctx):
         warnings.append("非关键依赖不可用: " + ",".join(non_critical_failed))
     if critical_failed:
         warnings.append("关键依赖不可用: " + ",".join(critical_failed))
+
+    # 数据侧预检：上一交易日日线是否真的到齐（15:25 的 pending 在这里结账）
+    bars = _bars_freshness()
+    if bars["status"] == "unknown":
+        stages["bars"] = {"status": "skipped", "critical": False,
+                          "detail": {"reason": "交易日历不可用，无法判定应有哪些日线"}}
+        warnings.append("交易日历不可用：无法校验上一交易日日线是否到齐")
+    else:
+        stages["bars"] = {"status": "ok" if bars["status"] == "ok" else "failed",
+                          "critical": False,
+                          "detail": {"target": bars["target"], "checked": bars["checked"],
+                                     "missing": bars["missing"],
+                                     "missing_total": bars.get("missing_total", 0)}}
+        key = f"data:bars_missing:{bars['target']}"
+        try:
+            from backend import alerts as alerts_mod
+            if bars["status"] == "missing":
+                if status == "succeeded":
+                    status = "partial"
+                warnings.append(
+                    f"{bars.get('missing_total', 0)} 只标的缺 {bars['target']} 日线"
+                    f"（上一交易日数据未到齐）：{'、'.join(bars['missing'][:6])}")
+                alerts_mod.emit([alerts_mod.Alert(
+                    key=key, severity=alerts_mod.SEV_WARNING,
+                    title=f"上一交易日（{bars['target']}）日线未到齐",
+                    detail=(f"检查 {bars['checked']} 只，缺 {bars.get('missing_total', 0)} 只："
+                            f"{'、'.join(bars['missing'][:8])}。选股/因子/复盘会用旧数据。"),
+                    context={"target": bars["target"], "checked": bars["checked"],
+                             "missing": bars["missing"]})])
+            else:
+                # 顺手清掉历史日期的同类告警（键里带日期，不清会一直挂着）
+                stale = [a.get("key") for a in alerts_mod.active_alerts()
+                         if str(a.get("key") or "").startswith("data:bars_missing:")
+                         and a.get("key") != key]
+                if stale:
+                    alerts_mod.resolve(stale)
+                alerts_mod.resolve([key])
+        except Exception as e:
+            logger.warning("日线完整性告警失败: %s", e)
 
     return JobResult(
         status=status,
