@@ -45,13 +45,14 @@ class BlockReasonTest(unittest.TestCase):
         note = _multi_round_block_reason(_row("A", 0.70, MIN_FACTOR_COVERAGE - 0.1, False), True)
         self.assertIn("因子覆盖", note)
 
-    def test_missing_coverage_blocked(self):
+    def test_missing_coverage_does_not_zero_out_money(self):
+        """字段缺失（老文档/模拟盘某轮没算因子）不能变成「缺数据 = 不能买」。"""
         note = _multi_round_block_reason(_row("A", 0.70, None, False), True)
-        self.assertIn("覆盖率缺失", note)
+        self.assertEqual(note, "")
 
-    def test_missing_tech_blocked(self):
+    def test_missing_tech_does_not_zero_out_money(self):
         note = _multi_round_block_reason(_row("A", None, 1.0, False), True)
-        self.assertIn("技术分缺失", note)
+        self.assertEqual(note, "")
 
     def test_buyable_but_not_executable_blocked(self):
         note = _multi_round_block_reason(_row("A", 0.70, 1.0, True, decision="暂不采用"), False)

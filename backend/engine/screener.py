@@ -1122,21 +1122,24 @@ def _multi_round_sort_key(row: dict):
 
 
 def _multi_round_block_reason(row: dict, executable: bool) -> str:
-    """多轮候选拿不到资金的原因（空字符串=可以分配）。与选股侧同一口径。"""
+    """多轮候选拿不到资金的原因（空字符串=可以分配）。与选股侧同一口径。
+
+    只有「明确不达标」才拦。字段缺失（老文档没有技术分/覆盖率、模拟盘某些
+    轮次没算因子）不能因此清零资金 —— 那会变成「缺数据 = 不能买」的新失效
+    模式，正是这一类问题反复被修掉的那一面。
+    """
     try:
         from backend.engine.signal_history import BUY_MIN
     except Exception:  # pragma: no cover
         BUY_MIN = 0.6
-    if not _row_buyable(row):
-        tech = _to_float(row.get("qbot_strategy_score"))
-        cov = _to_float(row.get("qbot_factor_coverage"))
-        if tech is None:
-            return "技术分缺失，按证据不足不分配资金"
-        if tech < BUY_MIN:
-            return f"技术分 {tech:.3f} 未达买入线 {BUY_MIN:.2f}，不分配资金"
-        if cov is None:
-            return "因子覆盖率缺失，不分配资金"
-        return f"因子覆盖 {cov * 100:.0f}% 低于 {MIN_FACTOR_COVERAGE * 100:.0f}%，不分配资金"
+    tech = _to_float(row.get("qbot_strategy_score"))
+    cov = _to_float(row.get("qbot_factor_coverage"))
+    if tech is not None and tech < BUY_MIN:
+        return f"技术分 {tech:.3f} 未达买入线 {BUY_MIN:.2f}，不分配资金"
+    if (tech is not None and tech >= BUY_MIN
+            and cov is not None and cov < MIN_FACTOR_COVERAGE):
+        return (f"因子覆盖 {cov * 100:.0f}% 低于 "
+                f"{MIN_FACTOR_COVERAGE * 100:.0f}%，不分配资金")
     if not executable:
         label = (row.get("multi_round") or {}).get("decision", "暂不采用")
         return f"多轮判定：{label}，不分配资金"

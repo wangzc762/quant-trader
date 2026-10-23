@@ -381,10 +381,12 @@ class MultiRoundAllocationTest(unittest.TestCase):
                         qbot_strategy_score=qbot, news_sentiment_score=0.5,
                         factor_scores={})
         snapshots = [
-            _snap([cand("600001", .9, .9), cand("600002", .7, .0)], 1),
+            _snap([cand("600001", .9, .9), cand("600002", .7, .66),
+                   cand("600003", .6, .0)], 1),
             _snap([cand("600004", .8, .0), cand("600001", .9, .9),
-                   cand("600002", .7, .0)], 2),
-            _snap([cand("600001", .9, .9), cand("600002", .7, .0)], 3),
+                   cand("600002", .7, .66), cand("600003", .6, .0)], 2),
+            _snap([cand("600001", .9, .9), cand("600002", .7, .66),
+                   cand("600003", .6, .0)], 3),
         ]
         doc = _build_multi_round_doc("sim", 3, snapshots, self._ctx(),
                                      max_position_pct=0.2, max_stocks=5,
@@ -395,9 +397,14 @@ class MultiRoundAllocationTest(unittest.TestCase):
         self.assertEqual(by_code["600001"]["multi_round"]["decision"], "优先买入")
         self.assertTrue(by_code["600001"]["can_buy"])
         self.assertGreater(by_code["600001"]["recommend_quantity"], 0)
-        # Y：重点观察 → 程序许可，有分配
-        self.assertEqual(by_code["600002"]["multi_round"]["decision"], "重点观察")
+        # Y：技术分 0.66 过线 → 可分配（多轮标签不参与「能不能买」）
         self.assertTrue(by_code["600002"]["can_buy"])
+        self.assertGreater(by_code["600002"]["recommend_quantity"], 0)
+        # Z：技术分 0.0 → 明确低于买入线，不给资金，且原因写清楚
+        self.assertFalse(by_code["600003"]["can_buy"])
+        self.assertEqual(by_code["600003"]["recommend_quantity"], 0)
+        self.assertIn("未达买入线", by_code["600003"]["recommend_reason"]
+                      + str(by_code["600003"].get("detail") or ""))
         # B：谨慎观察 → 数量金额恒为零，且原因明确
         self.assertEqual(by_code["600004"]["multi_round"]["decision"], "谨慎观察")
         self.assertFalse(by_code["600004"]["can_buy"])
