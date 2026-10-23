@@ -133,7 +133,23 @@ def init_account(initial_cash: float):
         """, (initial_cash, initial_cash, _now()))
 
 
+def _default_initial_cash() -> float:
+    """配置里的初始资金；配置取不到就按 100 万（与 config.yaml 一致）。"""
+    try:
+        from backend.config import get_config
+        return float(get_config()["account"]["initial_cash"])
+    except Exception:
+        return 1_000_000.0
+
+
 def get_account() -> dict:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
+        if row:
+            return dict(row)
+    # 只会发生在 `main.py` 启动初始化之前（例如 scheduler 进程先起、或换了新库）：
+    # 这里补一次初始化，避免调用方撞 KeyError('initial_cash')。
+    init_account(_default_initial_cash())
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
         return dict(row) if row else {}

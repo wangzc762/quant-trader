@@ -656,8 +656,13 @@ class RiskEngine:
 
     def _daily_loss_triggered(self) -> bool:
         account = storage.get_account()
-        initial = account["initial_cash"]
-        cash = account["cash"]
+        # 空库/新路径时 account 可能还没有行：以前这里直接 KeyError，会把每个
+        # 信号都变成「分析异常」，比风控失效更糟。取不到基准就当「无法判断」放行。
+        initial = account.get("initial_cash") or 0
+        cash = account.get("cash") or 0
+        if initial <= 0:
+            logger.debug("风控：账户无初始资金基准，跳过单日亏损熔断")
+            return False
         positions = storage.list_positions()
         codes = [p["stock_code"] for p in positions]
         prices = get_batch_prices(codes) if codes else {}

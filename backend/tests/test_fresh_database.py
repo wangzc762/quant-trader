@@ -51,6 +51,25 @@ class FreshDatabaseTest(unittest.TestCase):
         finally:
             mod._SCHEMA_READY = False
 
+    def test_account_lazily_initialised(self):
+        """scheduler 进程先起时没有 main.py 的初始化，读账户不能返回空 dict。"""
+        tmp = Path(tempfile.mkdtemp()) / "fresh3.db"
+        mod = self._reload_with(tmp)
+        try:
+            acct = mod.get_account()
+            self.assertIn("initial_cash", acct)
+            self.assertEqual(acct["initial_cash"], 1_000_000)
+            self.assertEqual(acct["cash"], 1_000_000)
+        finally:
+            mod._SCHEMA_READY = False
+
+    def test_daily_loss_guard_without_baseline(self):
+        """账户缺 initial_cash 时熔断不能抛 KeyError（会把信号全变分析异常）。"""
+        from backend.engine.risk import RiskEngine
+        with patch("backend.storage.get_account",
+                   return_value={"cash": 0.0}):
+            self.assertFalse(RiskEngine()._daily_loss_triggered())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
