@@ -201,7 +201,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             if dv:
                 reasoning += dv
                 logger.warning("%s 结论与因子背离：%s %s", stock_code, raw_action, dv)
-            final, downgrade = signal_history.enforce_floor(str(raw_action), score)
+            final, downgrade = signal_history.enforce_floor(
+                str(raw_action), score, coverage=tech_eval.get("coverage"))
             if downgrade:
                 action = action_map.get(final, Action.HOLD)
                 reasoning = downgrade + reasoning
@@ -549,7 +550,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             logger.info("[快速分析] %s 结论反转：%s", code, note)
         # 这条路径的 prompt 里写着「评分>0.6 才考虑买入」，但模型未必照做，
         # 所以事后再卡一次 —— 深度分析那边实测就是说一套做一套。
-        final, downgrade = signal_history.enforce_floor(raw_action, tech.get("score"))
+        final, downgrade = signal_history.enforce_floor(
+            raw_action, tech.get("score"), coverage=tech.get("coverage"))
         if downgrade:
             action = action_map.get(final, Action.HOLD)
             reasoning = downgrade + reasoning

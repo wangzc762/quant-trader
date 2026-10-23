@@ -196,7 +196,8 @@ def divergence_note(action: str, score: float | None) -> str:
     return ""
 
 
-def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
+def enforce_floor(action: str, score: float | None,
+                  coverage: float | None = None) -> tuple[str, str]:
     """因子不支持时把「买入」降级为「持有」。返回 (最终动作, 降级说明)。
 
     为什么要机械降级
@@ -213,6 +214,12 @@ def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
     ─────────
     卖出不降级。拦住卖出会把人锁在下跌里 —— 和大盘择时只拦新开仓是同一个
     道理。买错了少赚，卖不掉是真亏。
+
+    覆盖率对称
+    ──────────
+    升级侧（enforce_ceiling）早就要求「核心因子覆盖 ≥ 60%，否则不升级」；
+    降级侧原来只比分数，于是「模型直接给出买入 + 覆盖率只有 43%」照样通过。
+    分母小了分数天然偏高，同一份证据在选股、升级、降级三处必须是同一把尺。
     """
     action = _action_str(action)
     if action != "买入" or score is None:
@@ -221,10 +228,15 @@ def enforce_floor(action: str, score: float | None) -> tuple[str, str]:
         s = float(score)
     except (TypeError, ValueError):
         return action, ""
-    if s >= BUY_MIN:
-        return action, ""
-    return "持有", (f"［自动降级］量化因子综合评分 {s:.3f} 未达买入线 {BUY_MIN}，"
-                    f"原结论「买入」降为「持有」。")
+    if s < BUY_MIN:
+        return "持有", (f"［自动降级］量化因子综合评分 {s:.3f} 未达买入线 {BUY_MIN}，"
+                        f"原结论「买入」降为「持有」。")
+    cov = _coverage_value(coverage)
+    if cov is not None and cov < MIN_BUY_COVERAGE:
+        return "持有", (f"［自动降级］技术分 {s:.3f} 越过买入线，但核心因子覆盖只有 "
+                        f"{cov:.0%}（低于 {MIN_BUY_COVERAGE:.0%}），"
+                        f"少数因子全多头不等于趋势成立，原结论「买入」降为「持有」。")
+    return action, ""
 
 
 BUY_NEWS_MIN = 0.45       # 新闻情绪分低于此值视为有实质利空，不机械升级
