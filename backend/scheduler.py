@@ -776,6 +776,40 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
             is_held = candidate.get("_is_held") or ctx.get("holding")
             label = "加仓" if is_held else "新开仓"
             holding_note = "（已持有，此为加仓量）" if is_held else ""
+            plan_qty = qty
+            # 模拟盘会按 `RiskEngine.calc_buy_quantity` 真正下单（把仓位上限一次
+            # 用满），而选股计划是把可用资金分摊给多只候选 —— 两者不是一个数。
+            # 台账记计划、实际成交是另一个数，事后没法评估策略，所以这里直接按
+            # 下单口径重算，并把选股计划留在 candidate_quantity 里对比。
+            if mode == "sim":
+                try:
+                    from backend.engine.risk import RiskEngine
+                    px = float(sig.get("target_price")
+                               or ctx.get("current_price")
+                               or candidate.get("price") or 0)
+                    exec_qty = RiskEngine().calc_buy_quantity(
+                        code, px, candidate.get("instrument_type")) if px > 0 else 0
+                    if exec_qty > 0:
+                        qty, amount = exec_qty, round(px * exec_qty, 2)
+                    else:
+                        # 计算不出数量就不会下单，台账不能写「建议买入 N 股」
+                        sig.update({
+                            "final_amount": 0,
+                            "final_quantity": 0,
+                            "decision_stage": "blocked",
+                            "decision_status": "模拟盘算不出可买数量",
+                            "decision_reason": (
+                                f"选股计划给出 {plan_qty} 股，但按模拟盘仓位上限"
+                                f"计算的可买数量为 0（现价 {px or 0:.3f}）。"),
+                        })
+                        return
+                except Exception as e:
+                    logger.warning("[%s] %s 重算模拟盘下单量失败，沿用选股计划: %s",
+                                   mode, code, e)
+            size_note = ""
+            if mode == "sim" and qty != plan_qty:
+                size_note = (f"（选股计划 {plan_qty} 股，模拟盘按单只仓位上限"
+                             f"实际下单 {qty} 股）")
             sig.update({
                 "final_amount": amount,
                 "final_quantity": qty,
@@ -783,7 +817,7 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
                 "decision_status": f"AI确认，建议{label}",
                 "decision_reason": (
                     f"该标的先通过选股池，再获得 AI 买入信号，"
-                    f"按持仓感知后的资金计划给出可执行买入数量{holding_note}。"
+                    f"按持仓感知后的资金计划给出可执行买入数量{holding_note}{size_note}。"
                 ),
             })
             return
