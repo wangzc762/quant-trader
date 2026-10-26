@@ -211,7 +211,10 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
 
     # ETF 兜底：资金流接口都是个股口径，不覆盖 ETF。用重仓股加权算 ——
     # ETF 本来就是一篮子股票，它的成分股在被主力买还是卖，就是它的资金面。
-    if str(symbol)[:2] in ("51", "56", "58", "15", "16"):
+    # 前缀判定与 metrics_ingest 共用一份（含 52/50/57/18 段），否则 520870
+    # 这类新段 ETF 会被当成个股，永远取不到资金流也不报错。
+    from backend.engine.metrics_ingest import is_etf_code
+    if is_etf_code(symbol):
         flow = _etf_flow_from_constituents(symbol, as_of_date)
         if flow is None:
             # 这条以前完全静默：ETF 的资金流因子对绝大多数候选都取不到，

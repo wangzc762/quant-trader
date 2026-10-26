@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -40,20 +41,34 @@ SUSPEND_FETCH_ID = "suspend_fetch"
 # 行并不等于数据源没应答，判断保护是否生效要用这个数。
 _RAW_MARKET: dict[str, int] = {}
 
-# ETF 代码前缀（场内基金）。
-ETF_PREFIXES = ("51", "56", "58", "15", "16")
+# ETF 代码前缀（场内基金）。与 screener._code_to_type / sector_news.is_etf
+# 的判定范围保持一致：52 段（如 520870 中证A50ETF）也是 ETF，漏掉它会让
+# 「应覆盖的个股」永远多 1 只（Tushare 个股口径查不到 ETF，覆盖率恒差 1）。
+ETF_PREFIXES = ("50", "51", "52", "56", "57", "15", "16", "18", "58")
 # 为「要下决策的 ETF」展开成分股的上限。每只冷启动要 8~12 秒（有 Mongo
 # 缓存后是毫秒级），一期选股候选通常 15 只，留这个上限是为了防止某次候选
 # 异常膨胀时把 07:30 的任务拖成十几分钟。
 MAX_CANDIDATE_ETFS = 25
+# 候选只认最近这么多天的：模拟盘的 screening_results 实测停在 2026-09-08，
+# 拿它的候选去展开成分股只会把一堆早就没在看的标的拉进收集范围。
+CANDIDATE_MAX_AGE_DAYS = 7
+# 没有股票持仓的 ETF（债券/货币/商品期货类）：东财持仓明细返回空是正常的，
+# 不能当成「上游没应答」。这类 ETF 的资金流本来就算不出来，跳过展开即可。
+_NO_EQUITY_ETF_PAT = re.compile(
+    r"黄金|白银|上海金|金ETF|原油|豆粕|期货|能源化工|国债|债|货币|现金")
 
 
 def is_etf_code(code) -> bool:
     return str(code or "").split(".")[0].zfill(6)[:2] in ETF_PREFIXES
 
 
-def _analysis_etf_codes(limit: int = MAX_CANDIDATE_ETFS) -> set[str]:
-    """最近一期选股候选里的 ETF。
+def is_no_equity_etf(name: str) -> bool:
+    """按名称判断这只 ETF 是否持有股票（债券/商品类返回 False）。"""
+    return bool(_NO_EQUITY_ETF_PAT.search(str(name or "")))
+
+
+def _analysis_etf_codes(limit: int = MAX_CANDIDATE_ETFS) -> dict[str, str]:
+    """最近一期选股候选里的 ETF：{代码: 名称}。
 
     这批才是真的要下决策的标的。以前成分股只按「持仓 + 自选」展开，而
     实盘/模拟盘的候选全是 ETF（2026-10 实测 15 只候选 15 只 ETF）、持仓
@@ -61,22 +76,37 @@ def _analysis_etf_codes(limit: int = MAX_CANDIDATE_ETFS) -> set[str]:
     「主力资金流」因子（`fund_flow._etf_flow_from_constituents`，要求至少
     3 只有数据的成分股）对每一只候选都返回 None，整条因子等于不存在。
 
-    这里只读库、不发请求；拿不到候选就返回空集，不影响原有名单。
+    只读库、不发请求；拿不到候选就返回空字典，不影响原有名单。
     """
-    out: set[str] = set()
+    out: dict[str, str] = {}
     try:
         from backend.db import get_db
         db = get_db()
         if db is None:
             return out
+        cutoff = datetime.now() - timedelta(days=CANDIDATE_MAX_AGE_DAYS)
         for mode in ("sim", "real"):
             doc = db["screening_results"].find_one(
                 {"mode": mode}, sort=[("screened_at", -1)])
-            for c in (doc or {}).get("candidates") or []:
+            if not doc:
+                continue
+            try:
+                ts = datetime.fromisoformat(
+                    str(doc.get("screened_at") or "").replace("Z", "+00:00"))
+                if ts.tzinfo is not None:
+                    ts = ts.replace(tzinfo=None)
+                if ts < cutoff:
+                    logger.info("%s 选股候选已过期（%s），不展开成分股",
+                                mode, doc.get("screened_at"))
+                    continue
+            except (TypeError, ValueError):
+                pass          # 时间戳解析不了就不拦，与旧行为一致
+            for c in doc.get("candidates") or []:
                 code = str(c.get("code") or "").split(".")[0].zfill(6)
                 itype = str(c.get("instrument_type") or "")
-                if code.isdigit() and (itype.startswith("etf") or is_etf_code(code)):
-                    out.add(code)
+                if code.isdigit() and (itype.startswith("etf")
+                                       or is_etf_code(code)):
+                    out[code] = str(c.get("name") or "")
                 if len(out) >= limit:
                     return out
     except Exception as e:
@@ -183,12 +213,16 @@ def relevant_codes(with_status: bool = False):
     # 成分股走东财直连 + Mongo 缓存。
     from backend.engine import company_news
     expand = {c for c in core if is_etf_code(c)}
-    extra = _analysis_etf_codes() - expand
+    cand = _analysis_etf_codes()          # {代码: 名称}
+    # 债券/货币/商品期货 ETF 没有股票持仓，东财明细返回空是正常的：跳过展开，
+    # 既不算「没查全」，也不再刷那条吓人的告警（511090/511130 就在当期候选里）。
+    no_equity = {c for c, name in cand.items() if is_no_equity_etf(name)}
+    extra = set(cand) - expand - no_equity
     if extra:
         logger.info("为选股候选 ETF 展开成分股：%d 只（%s）",
                     len(extra), "、".join(sorted(extra)[:8]))
     expand |= extra
-    codes |= expand             # 要分析的 ETF 本身也在名单里
+    codes |= set(cand)          # 要分析的 ETF 本身也在名单里
     for c in sorted(expand):
         try:
             holds = company_news.etf_constituents(c, top=10)

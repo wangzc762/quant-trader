@@ -17,6 +17,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -174,19 +175,45 @@ class _FakeDB:
 
 
 class AnalysisEtfCodesTest(unittest.TestCase):
+    def _db(self, doc):
+        return _FakeDB({"screening_results": doc})
+
     def test_reads_latest_candidates_per_mode(self):
-        db = _FakeDB({"screening_results": {"candidates": [
-            {"code": "510880", "instrument_type": "etf_broad"},
-            {"code": "512890", "instrument_type": "etf_sector"},
-            {"code": "600519", "instrument_type": "stock"},
-        ]}})
+        db = self._db({"screened_at": datetime.now().isoformat(),
+                       "candidates": [
+                           {"code": "510880", "name": "红利ETF",
+                            "instrument_type": "etf_broad"},
+                           {"code": "512890", "name": "红利低波ETF",
+                            "instrument_type": "etf_sector"},
+                           {"code": "600519", "name": "贵州茅台",
+                            "instrument_type": "stock"},
+                       ]})
         with patch("backend.db.get_db", return_value=db):
             codes = metrics_ingest._analysis_etf_codes()
-        self.assertEqual(codes, {"510880", "512890"})
+        self.assertEqual(set(codes), {"510880", "512890"})
+        self.assertEqual(codes["512890"], "红利低波ETF")
+
+    def test_stale_candidates_are_ignored(self):
+        # 模拟盘的 screening_results 实测停在 2026-09-08，拿它的候选展开
+        # 成分股只会把早就没在看的标的拉进收集范围。
+        db = self._db({"screened_at": "2026-09-08 18:44:54",
+                       "candidates": [
+                           {"code": "159937", "instrument_type": "etf_sector"},
+                       ]})
+        with patch("backend.db.get_db", return_value=db):
+            self.assertEqual(metrics_ingest._analysis_etf_codes(), {})
 
     def test_db_unavailable_returns_empty(self):
         with patch("backend.db.get_db", return_value=None):
-            self.assertEqual(metrics_ingest._analysis_etf_codes(), set())
+            self.assertEqual(metrics_ingest._analysis_etf_codes(), {})
+
+    def test_no_equity_etf_detected_by_name(self):
+        self.assertTrue(metrics_ingest.is_no_equity_etf("30年国债ETF鹏扬"))
+        self.assertTrue(metrics_ingest.is_no_equity_etf("能源化工ETF建信"))
+        self.assertTrue(metrics_ingest.is_no_equity_etf("黄金ETF博时"))
+        self.assertFalse(metrics_ingest.is_no_equity_etf("红利低波ETF易方达"))
+        self.assertFalse(metrics_ingest.is_no_equity_etf("银行ETF华宝"))
+        self.assertFalse(metrics_ingest.is_no_equity_etf(""))
 
 
 class CandidateEtfConstituentsInUniverseTest(unittest.TestCase):
@@ -208,7 +235,7 @@ class CandidateEtfConstituentsInUniverseTest(unittest.TestCase):
                 patch("backend.config.get_watchlist", return_value=[]), \
                 patch("backend.mysql_db.get_holdings", return_value=[]), \
                 patch.object(metrics_ingest, "_analysis_etf_codes",
-                             return_value={"512890"}), \
+                             return_value={"512890": "红利低波ETF"}), \
                 patch("backend.engine.company_news.etf_constituents",
                       side_effect=fake_constituents):
             codes = metrics_ingest.relevant_codes()
@@ -217,6 +244,29 @@ class CandidateEtfConstituentsInUniverseTest(unittest.TestCase):
         self.assertIn("512890", codes)
         self.assertIn("600036", codes)
         self.assertIn("601318", codes)
+
+    def test_no_equity_candidate_is_not_expanded_and_not_a_failure(self):
+        # 511090/511130（30 年国债 ETF）每期都在候选里，但它们没有股票持仓：
+        # 既不该去查成分股，也不该因此把名单标成「没查全」。
+        calls = []
+
+        def fake_constituents(code, top=6):
+            calls.append(code)
+            return []
+
+        metrics_ingest._codes_cache = None
+        with patch("backend.db.get_db", return_value=None), \
+                patch("backend.config.get_watchlist", return_value=[]), \
+                patch("backend.mysql_db.get_holdings", return_value=[]), \
+                patch.object(metrics_ingest, "_analysis_etf_codes",
+                             return_value={"511090": "30年国债ETF鹏扬"}), \
+                patch("backend.engine.company_news.etf_constituents",
+                      side_effect=fake_constituents):
+            codes, complete = metrics_ingest.relevant_codes(with_status=True)
+
+        self.assertNotIn("511090", calls)      # 不查成分股
+        self.assertIn("511090", codes)         # 但仍要在收集名单里（份额因子要用）
+        self.assertTrue(complete)
 
 
 class MetricsCoverageWarningTest(unittest.TestCase):
