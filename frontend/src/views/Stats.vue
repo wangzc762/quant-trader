@@ -82,7 +82,7 @@
         信号复盘（AI 信号 5 日后表现）
         <span style="margin-left:auto;font-size:11px;color:var(--text-dim)">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
       </div>
-      <div class="chart-wrap" v-if="review.available">
+      <div class="chart-wrap" style="height:auto" v-if="review.available">
         <div class="review-grid">
           <div class="review-item">
             <label>买入信号</label>
