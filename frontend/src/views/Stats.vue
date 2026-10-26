@@ -120,7 +120,10 @@
         <div class="blocked-box" v-if="review.blocked?.n">
           <div class="blocked-head">
             <span class="blocked-title">风控拦截复盘</span>
-            <span class="blocked-total">{{ review.blocked.n }} 条被拦 · 拦对 <b>{{ rateFmt(review.blocked.correct_rate) }}</b></span>
+            <span class="blocked-total">共 {{ review.blocked.n }} 条</span>
+            <span class="blocked-chip" v-for="a in blockedActions" :key="a.action">
+              {{ a.action }} {{ a.n }} 条 · 拦对 {{ rateFmt(a.correct_rate) }}
+            </span>
             <span class="blocked-side" v-if="review.blocked.avoided_loss_pct != null">躲过下跌 {{ pctFmt2(review.blocked.avoided_loss_pct) }}</span>
             <span class="blocked-side warn" v-if="review.blocked.missed_upside_pct != null">错过上涨 {{ pctFmt2(review.blocked.missed_upside_pct) }}</span>
           </div>
@@ -250,6 +253,13 @@ const blockedRows = computed(() => {
   return BLOCK_ORDER
     .filter(k => br[k] && br[k].n)
     .map(k => ({ label: k, ...br[k] }))
+})
+// 买入与卖出的「拦对」方向相反，必须分开显示，不能合成一个总数。
+const blockedActions = computed(() => {
+  const ba = review.value.blocked?.by_action || {}
+  return ['买入', '卖出']
+    .filter(k => ba[k] && ba[k].n)
+    .map(k => ({ action: k, ...ba[k] }))
 })
 
 onMounted(load)
@@ -424,6 +434,7 @@ const cumPnlOption = computed(() => {
 .blocked-title { font-size:12px;font-weight:600;color:var(--amber); }
 .blocked-total { font-size:12px;color:var(--text-dim); }
 .blocked-total b { color:var(--text);font-family:var(--font-num); }
+.blocked-chip { font-size:11px;padding:1px 8px;border-radius:6px;background:rgba(255,255,255,0.05);color:var(--text-dim);font-family:var(--font-num); }
 .blocked-side { font-size:11px;padding:1px 7px;border-radius:6px;background:rgba(0,229,160,0.10);color:var(--green); }
 .blocked-side.warn { background:rgba(255,176,32,0.12);color:var(--amber); }
 .blocked-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px; }

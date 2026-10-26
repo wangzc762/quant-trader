@@ -117,6 +117,20 @@ class BlockedReviewTest(unittest.TestCase):
         self.assertEqual(blocked["recent"][0]["type_label"], "行业ETF")
         self.assertIn("拦对", blocked["basis"])
 
+    def test_by_action_keeps_opposite_directions_apart(self):
+        # 买被拦后跌=拦对、卖被拦后涨=拦对：方向相反，不能合成一个拦对率。
+        out = self._review(
+            [self._row("600000", "买入"),
+             self._row("600002", "卖出",
+                       reason="实盘单日亏损超限，建议今日停止买入")],
+            {"600000": _bars_desc(), "600002": _bars_asc()},
+        )
+        ba = out["blocked"]["by_action"]
+        self.assertEqual(ba["买入"]["n"], 1)
+        self.assertEqual(ba["买入"]["correct_rate"], 1.0)
+        self.assertEqual(ba["卖出"]["n"], 1)
+        self.assertEqual(ba["卖出"]["correct_rate"], 1.0)
+
     def test_passed_signal_is_not_blocked(self):
         out = self._review(
             [self._row("600000", "买入", status="AI确认，建议新开仓",

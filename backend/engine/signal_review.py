@@ -388,6 +388,15 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
                if b["action"] == "买入" and b["ret_pct"] < 0]
     missed = [b["ret_pct"] for b in blocked_recs
               if b["action"] == "买入" and b["ret_pct"] > 0]
+    # 买入和卖出的「拦对」是反方向的（买被拦后跌才算对、卖被拦后涨才算对），
+    # 混在一起算一个总拦对率没有意义，必须分开报。
+    blocked_by_action: dict[str, dict] = {}
+    for b in blocked_recs:
+        a = blocked_by_action.setdefault(
+            b["action"], {"n": 0, "correct": 0, "ret_sum": 0.0})
+        a["n"] += 1
+        a["ret_sum"] += b["ret_pct"]
+        a["correct"] += 1 if b["correct"] else 0
     blocked_block = {
         "n": blocked_n,
         "correct": blocked_correct,
@@ -395,6 +404,16 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
                          if blocked_n else None),
         "avg_ret_pct": (round(blocked_ret_sum / blocked_n, 2)
                         if blocked_n else None),
+        "by_action": {
+            a: {
+                "n": agg["n"],
+                "correct_rate": (round(agg["correct"] / agg["n"], 3)
+                                 if agg["n"] else None),
+                "avg_ret_pct": (round(agg["ret_sum"] / agg["n"], 2)
+                                if agg["n"] else None),
+            }
+            for a, agg in blocked_by_action.items()
+        },
         # 被拦买入的两个方向分开看：躲过的跌幅（拦对时）与错过的涨幅（拦错时）。
         # 只看平均收益会把「躲了 -8%」和「错过 +8%」抵成 0。
         "avoided_loss_pct": (round(sum(avoided) / len(avoided), 2)
