@@ -237,6 +237,27 @@ def day_coverage(kind: str, date: str, codes) -> int:
         return 0
 
 
+def missing_codes(kind: str, date: str, codes) -> list[str]:
+    """这一天在名单里缺了哪些标的。
+
+    预检要按名单点名，而不是「探针标的有这行就算齐」：探针（600519）在老
+    日期上一直是齐的，但关注名单扩到 62 只之后，昨天的资金流可能只入库了
+    探针那两行 —— 阶段照样 succeeded，盘前却拿不到数据。
+    """
+    c = _coll()
+    if c is None:
+        return []
+    codes = [_norm_code(x) for x in codes]
+    if not codes:
+        return []
+    try:
+        have = set(c.distinct("code", {"kind": kind, "date": _norm_date(date),
+                                       "code": {"$in": codes}}))
+    except Exception:
+        return []
+    return [x for x in codes if x not in have]
+
+
 def coverage(kind: str) -> dict:
     c = _coll()
     if c is None:

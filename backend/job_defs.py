@@ -282,6 +282,67 @@ def _bars_freshness(limit_report: int = 8, auto_repair: bool = True) -> dict:
             "repair_attempted": repair_attempted}
 
 
+def _metrics_freshness(limit_report: int = 8, auto_repair: bool = True) -> dict:
+    """上一交易日的资金流/基本面到底入库了没有。
+
+    15:25 的盘后阶段抓不了当天（Tushare 的 moneyflow/daily_basic 傍晚才发布，
+    当天只能回退到上一交易日），真正把「昨天」的指标补进来的是 07:30
+    `calendar_refresh` 的 metrics 阶段。它一旦静默落空（阶段还是 succeeded，
+    只是抓的是更早的日期），08:50 的盘前分析就会拿旧数据算因子，而台账上
+    看不出任何异常 —— 「数据没传到下游」的典型形态。
+
+    这里按关注名单点名：上一交易日缺一只都算缺，先当场补一次再报警。
+    ETF 不计入：ETF 的资金流是由成分股加权出来的，本来就没有自己的行。
+    """
+    from backend.engine import metrics_ingest, metrics_store, trade_calendar
+
+    target = trade_calendar.last_settled_trading_day()
+    if not target:
+        return {"status": "unknown", "target": None, "checked": 0, "missing": []}
+
+    # 今天收盘后、傍晚发布前手动触发：今天的数据本来就还没发布，不判失败
+    now = datetime.now(SHANGHAI)
+    if target == now.date().isoformat() and now.hour < 18:
+        return {"status": "pending", "target": target, "checked": 0,
+                "missing": [], "missing_total": 0,
+                "reason": f"{target} 的资金流/基本面尚未发布（18:00 前属正常）"}
+
+    try:
+        codes = [c for c in (metrics_ingest.relevant_codes() or [])
+                 if not metrics_ingest.is_etf_code(c)]
+    except Exception as e:
+        logger.debug("preflight 取指标名单失败: %s", e)
+        codes = []
+    if not codes:
+        return {"status": "unknown", "target": target, "checked": 0, "missing": []}
+
+    missing = []
+    for kind in ("fund_flow", "basic"):
+        missing.extend(metrics_store.missing_codes(kind, target, codes))
+    missing = sorted(set(missing))
+
+    repaired: list[str] = []
+    repair_attempted = False
+    if missing and auto_repair:
+        repair_attempted = True
+        try:
+            metrics_ingest.ingest_day(target)
+        except Exception as e:
+            logger.warning("预检补指标失败（%s）: %s", target, e)
+        still: set[str] = set()
+        for kind in ("fund_flow", "basic"):
+            still.update(metrics_store.missing_codes(kind, target, codes))
+        repaired = [c for c in missing if c not in still]
+        missing = sorted(still)
+        if repaired:
+            logger.info("预检：补齐 %d 只标的的 %s 资金流/基本面", len(repaired), target)
+
+    return {"status": "missing" if missing else "ok", "target": target,
+            "checked": len(codes), "missing": missing[:limit_report],
+            "missing_total": len(missing), "repaired": repaired,
+            "repair_attempted": repair_attempted}
+
+
 def _job_dependency_preflight(ctx):
     """关键依赖预检：任一关键依赖失败则后续任务不应继续（§7.1）。"""
     from backend import health
@@ -368,6 +429,65 @@ def _job_dependency_preflight(ctx):
                 alerts_mod.resolve([key])
         except Exception as e:
             logger.warning("日线完整性告警失败: %s", e)
+
+    # 指标侧预检：上一交易日的资金流/基本面是否真的到齐。
+    # 07:30 的 calendar_refresh 负责把昨天的指标补进来，这里结账：它静默失败
+    # （阶段 succeeded、但抓的是更早日期）时，08:50 的分析会用旧数据算因子。
+    try:
+        met = _metrics_freshness()
+    except Exception as e:
+        logger.warning("指标完整性预检失败: %s", e)
+        met = {"status": "unknown", "target": None, "checked": 0, "missing": []}
+
+    if met["status"] in ("unknown", "pending"):
+        stages["metrics"] = {"status": "skipped", "critical": False,
+                             "detail": {"target": met.get("target"),
+                                        "reason": met.get("reason") or "无法判定"}}
+        if met["status"] == "unknown":
+            warnings.append("指标完整性无法校验（交易日历或名单不可用）")
+    else:
+        stages["metrics"] = {"status": "ok" if met["status"] == "ok" else "failed",
+                             "critical": False,
+                             "detail": {"target": met["target"], "checked": met["checked"],
+                                        "missing": met["missing"],
+                                        "missing_total": met.get("missing_total", 0),
+                                        "repaired": met.get("repaired") or [],
+                                        "repair_attempted": bool(met.get("repair_attempted"))}}
+        if met.get("repaired"):
+            warnings.append(f"预检自动补齐 {len(met['repaired'])} 只标的的 "
+                            f"{met['target']} 资金流/基本面")
+        key = f"data:metrics_missing:{met['target']}"
+        try:
+            from backend import alerts as alerts_mod
+            if met["status"] == "missing":
+                if status == "succeeded":
+                    status = "partial"
+                retry_note = ""
+                if met.get("repair_attempted"):
+                    retry_note = (f"（已当场补拉，补上 {len(met.get('repaired') or [])} 只，"
+                                  f"其余仍未取到）")
+                warnings.append(
+                    f"{met.get('missing_total', 0)} 只标的缺 {met['target']} 资金流/基本面"
+                    f"（盘前分析会用更旧的数据{retry_note}）："
+                    f"{'、'.join(met['missing'][:6])}")
+                alerts_mod.emit([alerts_mod.Alert(
+                    key=key, severity=alerts_mod.SEV_WARNING,
+                    title=f"上一交易日（{met['target']}）资金流/基本面未到齐",
+                    detail=(f"检查 {met['checked']} 只，缺 {met.get('missing_total', 0)} 只："
+                            f"{'、'.join(met['missing'][:8])}。盘前评分会用到更旧的数据。"
+                            + (f" 已尝试自动补拉，补上 {len(met.get('repaired') or [])} 只。"
+                               if met.get("repair_attempted") else "")),
+                    context={"target": met["target"], "checked": met["checked"],
+                             "missing": met["missing"]})])
+            else:
+                stale = [a.get("key") for a in alerts_mod.active_alerts()
+                         if str(a.get("key") or "").startswith("data:metrics_missing:")
+                         and a.get("key") != key]
+                if stale:
+                    alerts_mod.resolve(stale)
+                alerts_mod.resolve([key])
+        except Exception as e:
+            logger.warning("指标完整性告警失败: %s", e)
 
     # 停牌名单当天就可得（实测 suspend_d(trade_date=今天) 开盘前已有记录），而
     # 15:25 的数据阶段为了 PE/资金流只能抓上一个交易日。不单独补这一枪，盘前用的
