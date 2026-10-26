@@ -325,8 +325,8 @@ def _ensure_signal_columns(conn):
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()}
     columns = {
         "mode": "TEXT DEFAULT 'sim'",
-        # 标的类型（stock / etf_broad / etf_sector / bond_convert）。
-        # 风控的「防御档只放行宽基 ETF」例外就靠它判断，但它原来只活在内存里：
+        # 标的类型（stock / etf_broad / etf_strategy / etf_sector / bond_convert）。
+        # 风控的「防御档只放行宽基/策略 ETF」例外就靠它判断，但它原来只活在内存里：
         # `save_signal` 的 INSERT 没有这一列，台账/API/复盘读回来永远是 NULL，
         # 事后无法回答「这条买入信号当时按什么类型判的」。
         "instrument_type": "TEXT",

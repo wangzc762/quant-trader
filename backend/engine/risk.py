@@ -103,11 +103,16 @@ class RiskEngine:
         相关性高，大盘转熊时再好的个股信号胜率也会塌。取不到指数数据时放行
         —— 数据缺失不该变成交易禁令。
 
-        防御档例外（2026-10-26 用户决定）：防御时**允许买宽基指数 ETF**，
-        仓位按 position_scale（防御档 0.5）打折；行业/主题 ETF 与个股仍然禁
-        新开仓。理由是一刀切会让组合在下跌年里彻底空转（10-12~10-23 实盘
-        连续「选出 15 只、可买 15 只、零成交」），而宽基 ETF 本身就是对市场
-        整体的暴露，挡它等于挡掉「半仓跟随指数」这条最低限度的配置路径。
+        防御档例外（2026-10-26 用户决定）：防御时**允许买宽基指数 ETF 与分散型
+        策略 ETF（红利/低波/股息/价值/现金流）**，仓位按 position_scale（防御档
+        0.5）打折；行业/主题 ETF、债券/商品/跨境 ETF 与个股仍然禁新开仓。理由是
+        一刀切会让组合在下跌年里彻底空转（10-12~10-23 实盘连续「选出 15 只、可买
+        15 只、零成交」），而宽基与红利/低波本身就是对市场整体的分散暴露，挡它等于
+        挡掉「半仓跟随指数」这条最低限度的配置路径。
+
+        2026-10-26 复核：原实现只放行白名单里的 etf_broad，而白名单混进了 512010
+        医药、512880 证券、510810 上海国企，真正的红利 ETF（510880）又被标成宽基。
+        现在 etf_broad / etf_strategy 由 screener._classify_etf 按名称+白名单区分。
         """
         try:
             from backend.engine.market_regime import get_regime
@@ -117,7 +122,7 @@ class RiskEngine:
             return True, None
         if not r.get("allow_buy", True):
             broad_only = bool(r.get("allow_buy_broad"))
-            if broad_only and (instrument_type or "") == "etf_broad":
+            if broad_only and (instrument_type or "") in ("etf_broad", "etf_strategy"):
                 return True, None
             return False, f"大盘{r['regime']}：{r['reason']}"
         return True, None

@@ -1,7 +1,10 @@
-"""防御档例外：只放行宽基指数 ETF，仓位按 0.5 打折。
+"""防御档例外：放行宽基指数 ETF 与分散型策略 ETF，仓位按 0.5 打折。
 
 2026-10-26 用户决定：大盘防御不再一刀切禁止所有新开仓，宽基指数 ETF 可以
-半仓买入，行业/主题 ETF 与个股仍然禁新开仓。
+半仓买入，行业/主题 ETF 与个股仍然禁新开仓。随后用户把判断权全部交给实现方，
+复核时发现原白名单混进了医药/证券/上海国企 ETF，而红利 ETF 被错标成宽基，
+于是新增 etf_strategy（红利/低波/股息/价值/现金流），防御档对 broad+strategy
+放行、对 sector/债/商品/跨境不放行。
 """
 import unittest
 from unittest import mock
@@ -35,6 +38,11 @@ class DefenseBroadEtfTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIsNone(why)
 
+    def test_strategy_etf_allowed_in_defense(self):
+        ok, why = self._check(DEFENSE, "etf_strategy")
+        self.assertTrue(ok)
+        self.assertIsNone(why)
+
     def test_sector_etf_blocked_in_defense(self):
         ok, why = self._check(DEFENSE, "etf_sector")
         self.assertFalse(ok)
@@ -53,7 +61,7 @@ class DefenseBroadEtfTest(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_attack_regime_allows_everything(self):
-        for itype in ("etf_broad", "etf_sector", "stock", None):
+        for itype in ("etf_broad", "etf_strategy", "etf_sector", "stock", None):
             ok, _ = self._check(ATTACK, itype)
             self.assertTrue(ok, itype)
 

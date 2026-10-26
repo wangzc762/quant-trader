@@ -133,7 +133,7 @@ def _fetch_announcements(symbol: str, instrument_type: str | None) -> list[dict]
     """
     try:
         from backend.engine import company_news
-        if instrument_type in ("etf_broad", "etf_sector"):
+        if (instrument_type or "") in ("etf_broad", "etf_strategy", "etf_sector"):
             return company_news.leader_news(symbol, top=4, per=3)
         # 个股：自己的公告
         return company_news.announcements(company_news.to_ts_code(symbol), limit=8)

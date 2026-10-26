@@ -215,6 +215,7 @@ def get_watch_codes() -> list[str]:
 INSTRUMENT_TYPES = {
     "stock":       {"label": "A股个股",  "lot": 100,  "stamp_duty": True,  "has_fundamental": True},
     "etf_broad":   {"label": "宽基ETF",  "lot": 100,  "stamp_duty": False, "has_fundamental": False},
+    "etf_strategy":{"label": "策略ETF",  "lot": 100,  "stamp_duty": False, "has_fundamental": False},
     "etf_sector":  {"label": "行业ETF",  "lot": 100,  "stamp_duty": False, "has_fundamental": False},
     "bond_convert":{"label": "可转债",   "lot": 10,   "stamp_duty": False, "has_fundamental": False},
     "hk":          {"label": "港股通",   "lot": 100,  "stamp_duty": True,  "has_fundamental": True},
@@ -235,7 +236,7 @@ def stamp_duty_rate_for(code: str) -> float:
         itype = _code_to_type(str(code))
     except Exception:
         itype = "stock"
-    if itype in ("etf_broad", "etf_sector", "bond_convert"):
+    if itype in ("etf_broad", "etf_strategy", "etf_sector", "bond_convert"):
         return 0.0
     try:
         return float(get_config().get("matching", {}).get("stamp_duty_rate", 0.0005))

@@ -542,6 +542,7 @@ const currentKeyMasked = computed(() => apiKeys.value[llm.value.provider] || '')
 const typeOptions = [
   { value:'stock',        label:'A股个股', color:'#4d9fff' },
   { value:'etf_broad',   label:'宽基ETF', color:'#00e5a0' },
+  { value:'etf_strategy',label:'策略ETF', color:'#d4a017' },
   { value:'etf_sector',  label:'行业ETF', color:'#f0a500' },
   { value:'bond_convert',label:'可转债',  color:'#c77dff' },
   { value:'hk',          label:'港股通',  color:'#ff9f43' },
@@ -554,6 +555,7 @@ const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
 const screenTypeOptions = [
   { value:'stock',        label:'A股个股', desc:'沪深两市普通股',   color:'#4d9fff' },
   { value:'etf_broad',   label:'宽基ETF', desc:'沪深300/中证500等', color:'#00e5a0' },
+  { value:'etf_strategy',label:'策略ETF', desc:'红利/低波/价值等',  color:'#d4a017' },
   { value:'etf_sector',  label:'行业ETF', desc:'半导体/新能源等',   color:'#f0a500' },
   { value:'bond_convert',label:'可转债',  desc:'交易所上市可转债',  color:'#c77dff' },
 ]
@@ -572,23 +574,46 @@ function toggleType(val) {
   screening.value.instrument_types = [...types]
 }
 
-// 代码自动识别
-const BROAD_ETF = new Set(['510300','510500','510050','512010','159919','159915',
-  '159949','159922','159920','588000','588080','159673','510180','512880','159901'])
-function detectType(code) {
+// 代码自动识别（与 backend/engine/screener.py 的 _BROAD_ETF/_STRATEGY_ETF 保持一致）
+const BROAD_ETF = new Set([
+  '510300','510330','159300','159919','510500','512500','159922',
+  '512100','159633','159845','560010','159552','563300','563220','159361',
+  '510050','510180','510210','510760','159915','159949','159952',
+  '588000','588080','588030','588220','159673','159901'])
+const STRATEGY_ETF = new Set([
+  '510880','512890','563020','515450','515100','515300',
+  '515080','515180','561580','159307','159207','159201','159221','159263'])
+const STRATEGY_NAME_KEYS = ['红利','低波','股息','现金流','价值']
+const BROAD_NAME_KEYS = ['沪深300','中证300','中证500','中证1000','中证2000','中证A500',
+  'A500','上证50','上证180','上证指数','创业板','科创50','科创100','深证100','中证100','中证800']
+const OPAQUE_NAME_KEYS = ['债','货币','现金','黄金','白银','上海金','原油','石油','油气',
+  '豆粕','期货','能源化工','有色','商品','巴西','美国','纳指','标普','日经','德国','法国',
+  '恒生','港股','中概','海外']
+function classifyEtf(pure, name) {
+  const text = String(name || '')
+  if (text) {
+    if (OPAQUE_NAME_KEYS.some(k => text.includes(k))) return 'etf_sector'
+    if (STRATEGY_NAME_KEYS.some(k => text.includes(k))) return 'etf_strategy'
+    if (BROAD_NAME_KEYS.some(k => text.includes(k))) return 'etf_broad'
+  }
+  if (BROAD_ETF.has(pure)) return 'etf_broad'
+  if (STRATEGY_ETF.has(pure)) return 'etf_strategy'
+  return 'etf_sector'
+}
+function detectType(code, name) {
   const c = code.trim().toUpperCase()
   if (c.endsWith('.HK')) return 'hk'
   const pure = c.split('.')[0]
   if (!/^\d{6}$/.test(pure)) return 'stock'
   if (['11','12'].includes(pure.slice(0,2))) return 'bond_convert'
-  if (['50','51','52','15','16','18','58'].includes(pure.slice(0,2)))
-    return BROAD_ETF.has(pure) ? 'etf_broad' : 'etf_sector'
+  if (['50','51','52','56','57','15','16','18','58'].includes(pure.slice(0,2)))
+    return classifyEtf(pure, name)
   return 'stock'
 }
 async function autoDetect(i) {
   const item = watchlist.value[i]
   if (!item?.code?.trim()) return
-  item.type = detectType(item.code)
+  item.type = detectType(item.code, item.name)
   try {
     const res = await fetch(`/api/detect/${item.code}`)
     const data = await res.json()

@@ -1034,12 +1034,6 @@ def _safe_float(v):
 
 # ── 代码自动识别 ──────────────────────────────────────────────────────────────
 
-_BROAD_ETF = {
-    '510300','510500','510050','512010','159919','159915',
-    '159949','159922','159920','588000','588080','159673',
-    '510180','512880','159901','510810','510760',
-}
-
 @router.get("/detect/{code}")
 async def detect_code(code: str):
     """自动识别代码类型，并尝试查询名称。"""
@@ -1058,9 +1052,14 @@ def _detect_type(code: str) -> str:
         return "stock"
     if pure[:2] in ("11", "12"):
         return "bond_convert"
-    if pure[:2] in ("50", "51", "52", "15", "16", "18", "58"):
-        return "etf_broad" if pure in _BROAD_ETF else "etf_sector"
-    return "stock"
+    # 统一走 screener 的分类（宽基/策略型/行业主题），避免这里再维护一份白名单
+    try:
+        from backend.engine.screener import _code_to_type
+        return _code_to_type(pure)
+    except Exception:
+        if pure[:2] in ("50", "51", "52", "15", "16", "18", "58"):
+            return "etf_sector"
+        return "stock"
 
 
 async def _lookup_name(code: str, itype: str) -> str:

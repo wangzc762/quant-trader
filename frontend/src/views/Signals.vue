@@ -292,6 +292,7 @@ const scoreText = v => Number(v).toFixed(3)
 const typeLabel = t => ({
   stock: 'A股',
   etf_broad: '宽基ETF',
+  etf_strategy: '策略ETF',
   etf_sector: '行业ETF',
   bond_convert: '可转债',
   hk: '港股通'

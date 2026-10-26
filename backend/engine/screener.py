@@ -146,9 +146,15 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     _record_breadth(df)
 
     # ── 标的类型过滤 ───────────────────────────────────────────────
-    df["_itype"] = df["code"].apply(_code_to_type)
+    if "name" in df.columns:
+        df["_itype"] = [
+            _code_to_type(c, n) for c, n in zip(df["code"], df["name"])
+        ]
+    else:
+        df["_itype"] = df["code"].apply(_code_to_type)
     logger.info("选股：行情类型分布 %s", df["_itype"].value_counts().to_dict())
-    df = df[df["_itype"].isin(enabled_types)].copy()
+    keep = df["_itype"].map(lambda t: _type_enabled(t, enabled_types))
+    df = df[keep].copy()
     logger.info("选股：类型过滤后剩余 %s 条", len(df))
 
     # ── 跨境/QDII 过滤 ───────────────────────────────────────────
@@ -2336,7 +2342,7 @@ def _momentum_score(pct) -> float:
 
 def _value_score(row) -> float:
     itype = row.get("_itype")
-    if itype in ("etf_broad", "etf_sector"):
+    if itype in ETF_TYPES:
         # ETF 没有 PE/PB，快照里也没有折溢价率。旧版拿「成交额」当估值分，
         # 与 liquidity 因子完全同源（28%+16%+12% 三份权重都在数成交额），
         # 结果就是「谁成交大谁赢」。这里给中性分，把判断权交回技术分与轮动。
@@ -2369,10 +2375,13 @@ def _quality_score(row) -> float:
     itype = row.get("_itype")
     amount = _to_float(row.get("amount")) or 0
     total_mv = _to_float(row.get("total_mv")) or 0
-    if itype in ("etf_broad", "etf_sector"):
+    if itype in ETF_TYPES:
         # 宽基天然分散（个股黑天鹅影响小），给一点结构性加分；
+        # 红利/低波类分散度也高，略低于纯宽基；行业 ETF 不加。
         # 不再按成交额加档 —— 那是流动性因子的职责，重复计分只会放大单一变量。
-        return 0.55 if itype == "etf_broad" else 0.50
+        if itype == "etf_broad":
+            return 0.55
+        return 0.52 if itype == "etf_strategy" else 0.50
     if total_mv >= 100_000_000_000:
         return 0.82
     if total_mv >= 20_000_000_000:
@@ -2535,16 +2544,89 @@ def _risk_note(row, weight_pct: float) -> str:
         notes.append("建议仓位接近单标上限")
     if pct is not None and pct > 5:
         notes.append("涨幅较大，避免一次性重仓")
-    if row.get("_itype") in ("etf_sector", "etf_broad"):
+    itype = row.get("_itype")
+    if itype == "etf_broad":
+        notes.append("宽基随大盘波动，单边下跌时同样会亏")
+    elif itype == "etf_strategy":
+        notes.append("红利/低波策略在成长行情里可能阶段性跑输")
+    elif itype == "etf_sector":
         notes.append("ETF 仍有行业/主题波动风险")
     return "；".join(notes) or "按小仓位试探，后续结合 AI 深度分析再决定是否加仓"
 
 
+# ── ETF 类别 ───────────────────────────────────────────────────────
+# 2026-10 之前这里只有一张「宽基」白名单，混进了 512010 医药、512880 证券、
+# 510810 上海国企这类行业/主题 ETF，而真正的红利/低波 ETF（510880、512890…）
+# 又被当成宽基 —— 防御档「只放行宽基半仓」于是放行了错误的标的。
+# 现在拆成三类：
+#   etf_broad    纯宽基指数（沪深300/中证500/1000/A500/科创50…），防御档放行
+#   etf_strategy 分散型策略（红利/低波/股息/价值/现金流），防御档放行
+#   etf_sector   行业/主题/债券/商品/跨境，防御档不放行
+ETF_TYPES = ("etf_broad", "etf_strategy", "etf_sector")
+_DEFENSE_ETF_TYPES = ("etf_broad", "etf_strategy")
+
 _BROAD_ETF = {
-    '510300','510500','510050','512010','159919','159915',
-    '159949','159922','159920','588000','588080','159673',
-    '510180','512880','159901','510810','510760','510880',
+    # 沪深300 / 中证500 / 中证1000 / 中证2000 / A500 / 上证系列 / 创业板 / 科创 / 深证100
+    '510300', '510330', '159300', '159919',
+    '510500', '512500', '159922',
+    '512100', '159633', '159845', '560010',
+    '159552', '563300',
+    '563220', '159361',
+    '510050', '510180', '510210', '510760',
+    '159915', '159949', '159952',
+    '588000', '588080', '588030', '588220',
+    '159673', '159901',
 }
+
+_STRATEGY_ETF = {
+    # 红利 / 低波 / 高股息 / 价值 / 自由现金流
+    '510880', '512890', '563020', '515450', '515100', '515300',
+    '515080', '515180', '561580', '159307', '159207',
+    '159201', '159221', '159263',
+}
+
+# 名称关键字：先判「策略型」，再判宽基（否则「300红利低波」会被沪深300 抢走）
+_ETF_STRATEGY_NAME_KEYS = ("红利", "低波", "股息", "现金流", "价值")
+_ETF_BROAD_NAME_KEYS = (
+    "沪深300", "中证300", "中证500", "中证1000", "中证2000", "中证A500",
+    "A500", "上证50", "上证180", "上证指数", "创业板", "科创50", "科创100",
+    "深证100", "中证100", "中证800",
+)
+# 债券/货币/商品/跨境：本质不是权益敞口，即便名字里带「红利」也不按策略型放行
+_ETF_OPAQUE_NAME_KEYS = (
+    "债", "货币", "现金", "黄金", "白银", "上海金", "原油", "石油", "油气",
+    "豆粕", "期货", "能源化工", "有色", "商品", "巴西", "美国", "纳指",
+    "标普", "日经", "德国", "法国", "恒生", "港股", "中概", "海外",
+)
+
+
+def _classify_etf(code: str, name: str | None = None) -> str:
+    """识别 ETF 类别：宽基 / 策略型 / 行业主题。名称优先，代码表兜底。
+
+    顺序：债券/商品/跨境 → 策略型 → 宽基。债券商品先判，避免「科创债价值
+    ETF」这种名字里带「价值」的债基被当成权益策略型放行。
+    """
+    text = str(name or "")
+    if text:
+        if any(k in text for k in _ETF_OPAQUE_NAME_KEYS):
+            return "etf_sector"
+        if any(k in text for k in _ETF_STRATEGY_NAME_KEYS):
+            return "etf_strategy"
+        if any(k in text for k in _ETF_BROAD_NAME_KEYS):
+            return "etf_broad"
+    if code in _BROAD_ETF:
+        return "etf_broad"
+    if code in _STRATEGY_ETF:
+        return "etf_strategy"
+    # 未知 ETF 一律按行业/主题处理：宁可防御档不放行，也不误放行
+    return "etf_sector"
+
+
+def _type_enabled(itype: str, enabled_types) -> bool:
+    """策略型 ETF 跟着「任一 ETF 类型」一起启用（配置里通常没有单独的 strategy 选项）。"""
+    if itype == "etf_strategy":
+        return bool(set(enabled_types) & {"etf_broad", "etf_strategy", "etf_sector"})
+    return itype in set(enabled_types)
 
 def _fetch_spot_data(enabled_types: set[str] | None = None):
     """
@@ -2566,7 +2648,7 @@ def _fetch_spot_data(enabled_types: set[str] | None = None):
         if stock_df is not None and not stock_df.empty:
             frames.append(stock_df)
 
-    if enabled_types & {"etf_broad", "etf_sector"}:
+    if enabled_types & set(ETF_TYPES):
         etf_df = _fetch_via_akshare_etf()
         if etf_df is not None and not etf_df.empty:
             frames.append(etf_df)
@@ -2888,15 +2970,15 @@ def _fetch_via_baostock_tencent():
     return df
 
 
-def _code_to_type(code: str) -> str:
-    """根据代码规则识别标的类型。"""
+def _code_to_type(code: str, name: str | None = None) -> str:
+    """根据代码规则识别标的类型；ETF 再按名称/白名单细分宽基、策略型、行业主题。"""
     c = str(code).strip()
     if len(c) != 6 or not c.isdigit():
         return "stock"
     if c[:2] in ("11", "12"):
         return "bond_convert"
     if c[:2] in ("50", "51", "52", "56", "57", "15", "16", "18", "58"):
-        return "etf_broad" if c in _BROAD_ETF else "etf_sector"
+        return _classify_etf(c, name)
     return "stock"
 
 
@@ -3179,8 +3261,14 @@ def valuation_distribution(sample: int = 0) -> dict:
                             "市盈率-动态": "pe", "市净率": "pb"})
     if "code" not in df.columns:
         return {"error": "行情缺少代码列"}
-    df["_itype"] = df["code"].apply(_code_to_type)
-    df = df[df["_itype"].isin(types)]
+    if "name" in df.columns:
+        df["_itype"] = [
+            _code_to_type(c, n) for c, n in zip(df["code"], df["name"])
+        ]
+    else:
+        df["_itype"] = df["code"].apply(_code_to_type)
+    keep = df["_itype"].map(lambda t: _type_enabled(t, types))
+    df = df[keep]
     has_quote_pe = ("pe" in df.columns and df["pe"].notna().any()
                     or "pb" in df.columns and df["pb"].notna().any())
     basic = {} if (only_etf and not has_quote_pe) else _basic_valuation()

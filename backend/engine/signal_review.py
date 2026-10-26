@@ -134,6 +134,7 @@ def _bucket(conf: float) -> str:
 _TYPE_LABELS = {
     "stock": "个股",
     "etf_broad": "宽基ETF",
+    "etf_strategy": "策略ETF",
     "etf_sector": "行业ETF",
     "bond_convert": "可转债",
 }
@@ -347,7 +348,8 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         # 按标的类型拆：防御档「宽基 ETF 半仓放行」这条例外的价值，全看
         # 宽基 ETF 的买入信号到底赢不赢，行业 ETF 与个股混在一起算不出来。
         "by_type": {label: summarize(by_type[label])
-                    for label in ("个股", "宽基ETF", "行业ETF", "可转债", "类型未知")
+                    for label in ("个股", "宽基ETF", "策略ETF", "行业ETF",
+                                  "可转债", "类型未知")
                     if label in by_type},
         # 模拟盘与实盘的标的池/仓位口径完全不同，混在一个命中率里会互相污染：
         # 至少让数字能按口径拆开看。

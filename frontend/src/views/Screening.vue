@@ -545,6 +545,7 @@ function minLotText(c) {
 
 function typeLabel(t) {
   if (t === 'etf_broad') return '宽基ETF'
+  if (t === 'etf_strategy') return '策略ETF'
   if (t === 'etf_sector') return '行业ETF'
   if (t === 'stock') return '股票'
   return t || '标的'

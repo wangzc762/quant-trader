@@ -24,14 +24,14 @@ _COMPANY_RE = re.compile(
 
 
 def is_etf(code: str, instrument_type: str | None = None) -> bool:
-    if instrument_type in ("etf_broad", "etf_sector"):
+    if (instrument_type or "") in ("etf_broad", "etf_strategy", "etf_sector"):
         return True
     try:
         from backend.engine.screener import _code_to_type
-        return _code_to_type(code) in ("etf_broad", "etf_sector")
+        return _code_to_type(code) in ("etf_broad", "etf_strategy", "etf_sector")
     except Exception:
         c = str(code).split(".")[0].zfill(6)
-        return c[:2] in ("51", "56", "58", "15", "16", "52")
+        return c[:2] in ("50", "51", "56", "58", "15", "16", "52")
 
 
 def sector_keyword_from_name(name: str | None) -> str | None:

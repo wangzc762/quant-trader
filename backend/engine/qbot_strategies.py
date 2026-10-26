@@ -13,6 +13,13 @@ from backend.engine import bar_store
 
 logger = logging.getLogger(__name__)
 
+_ETF_TYPE_NAMES = ("etf_broad", "etf_strategy", "etf_sector")
+
+
+def _is_etf_type(instrument_type: str | None) -> bool:
+    """宽基 / 策略型 / 行业 ETF 都用 ETF 口径取数（口径来自 screener._classify_etf）。"""
+    return (instrument_type or "") in _ETF_TYPE_NAMES
+
 
 MODEL_STRATEGIES = [
     "LightGBM 预测",
@@ -451,7 +458,7 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
 
         try:
             from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
-            if instrument_type in ("etf_broad", "etf_sector"):
+            if _is_etf_type(instrument_type):
                 df = fund_etf_hist_em(symbol=symbol, period="daily",
                                       start_date=from_date, end_date=end, adjust="qfq")
             else:

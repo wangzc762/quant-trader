@@ -2,7 +2,7 @@
 watchlist:
   - code: "600519"
     name: "贵州茅台"
-    type: "stock"       # stock | etf_broad | etf_sector | bond_convert | hk
+    type: "stock"       # stock | etf_broad | etf_strategy | etf_sector | bond_convert | hk
   - code: "000858"
     name: "五粮液"
     type: "stock"
@@ -22,7 +22,8 @@ screening:
   max_pct_chg: 8.0       # 涨幅上限（过滤涨停板，避免追高）
   min_pct_chg: -8.0      # 跌幅下限（过滤跌停）
   exclude_st: true       # 排除 ST 股
-  # 参与选股的标的类型（多选）：stock | etf_broad | etf_sector | bond_convert
+  # 参与选股的标的类型（多选）：stock | etf_broad | etf_strategy | etf_sector | bond_convert
+  # etf_strategy（红利/低波/股息/价值/现金流）跟着任一 ETF 类型一起启用，不用单列
   instrument_types:
     - stock
     - etf_sector

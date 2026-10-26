@@ -61,7 +61,9 @@ class AtrFallbackTest(unittest.TestCase):
         self.assertEqual(called.call_args[0][1], "stock")
 
     def test_infer_instrument_type_by_code(self):
-        self.assertEqual(self.engine._infer_instrument_type("510880"), "etf_broad")
+        # 510880 是红利ETF → 策略型（2026-10-26 从 etf_broad 里拆出来）
+        self.assertEqual(self.engine._infer_instrument_type("510880"), "etf_strategy")
+        self.assertEqual(self.engine._infer_instrument_type("510300"), "etf_broad")
         self.assertEqual(self.engine._infer_instrument_type("600519"), "stock")
 
 

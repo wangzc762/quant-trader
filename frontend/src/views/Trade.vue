@@ -438,6 +438,7 @@ async function executeSell() {
 const typeOptions = [
   { value:'stock',        label:'A股个股', color:'#4d9fff' },
   { value:'etf_broad',   label:'宽基ETF', color:'#00e5a0' },
+  { value:'etf_strategy',label:'策略ETF', color:'#d4a017' },
   { value:'etf_sector',  label:'行业ETF', color:'#f0a500' },
   { value:'bond_convert',label:'可转债',  color:'#c77dff' },
   { value:'hk',          label:'港股通',  color:'#ff9f43' },
