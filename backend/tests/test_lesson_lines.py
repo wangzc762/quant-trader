@@ -72,6 +72,16 @@ class LessonLinesTest(unittest.TestCase):
         self.assertIn("错过上涨 3.2%", line["text"])
         self.assertIn("卖出被拦 2 条", line["text"])
 
+    def test_positive_avg_sell_is_called_early(self):
+        # 卖出命中率过半、但平均收益为正：说明涨的那几次幅度更大，止损偏早。
+        out = _lesson_lines(_result(overall={
+            "buy": {"n": 0}, "sell": {"n": 21, "hit_rate": 0.524,
+                                      "avg_ret_pct": 0.7},
+            "hold": {"n": 0},
+        }))
+        line = [l for l in out if "卖出信号" in l["text"]][0]
+        self.assertIn("止损偏早", line["text"])
+
     def test_unknown_type_high_share_is_called_out(self):
         out = _lesson_lines(_result(by_type={
             "类型未知": {"n": 40, "hit_rate": 0.4},

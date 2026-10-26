@@ -257,10 +257,16 @@ def _lesson_lines(result: dict) -> list[dict]:
                 f"买入信号 {n_buy} 条，5 日命中 {_pct(hr)}、平均 {ar:+.1f}%")})
 
     n_sell = sell.get("n") or 0
-    if n_sell and isinstance(sell.get("hit_rate"), (int, float)):
+    if n_sell and isinstance(sell.get("hit_rate"), (int, float)) \
+            and isinstance(sell.get("avg_ret_pct"), (int, float)):
+        ar = sell["avg_ret_pct"]
+        # 命中率过半但平均收益为正，说明「跌的那几次跌得少、涨的那几次涨得
+        # 多」——止损偏早，别用「跌得多」的措辞糊过去。
+        tail = ("涨的少数把平均值拉回正数，止损偏早"
+                if ar > 0 else "跌得越多说明卖得越及时")
         out.append({"tone": "info", "text": (
             f"卖出信号 {n_sell} 条，{_pct(sell['hit_rate'])} 之后确实在跌、"
-            f"平均 {sell['avg_ret_pct']:+.1f}%（跌得多说明卖得及时）")})
+            f"平均 {ar:+.1f}%（{tail}）")})
 
     # 按类型拆分只覆盖 instrument_type 落库之后的新信号，旧行会让「类型未知」虚高。
     unknown = (result.get("by_type") or {}).get("类型未知") or {}
