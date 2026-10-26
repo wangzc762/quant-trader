@@ -28,6 +28,10 @@ class Signal(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now)
     passed_risk: bool = False
     reject_reason: Optional[str] = None
+    # 标的类型（stock / etf_broad / etf_sector / convertible ...）。风控判断
+    # 「防御档能不能开仓」要用它，但这个字段此前不存在 —— getattr(signal,
+    # "instrument_type") 永远拿到 None，于是「防御档放行宽基 ETF」的例外从未生效。
+    instrument_type: Optional[str] = None
 
 
 class Order(BaseModel):

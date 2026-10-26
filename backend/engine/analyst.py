@@ -254,6 +254,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
 
         signal = Signal(
             stock_code=stock_code,
+            instrument_type=instrument_type,
             action=action,
             target_price=decision.get("target_price"),
             confidence=confidence,
@@ -267,6 +268,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         logger.error(f"分析 {stock_code} 失败: {e}", exc_info=True)
         return Signal(
             stock_code=stock_code,
+            instrument_type=instrument_type if instrument_type else None,
             action=Action.HOLD,
             confidence=0.0,
             risk_score=1.0,
@@ -512,7 +514,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     decision, used_model, llm_err = _invoke_quick_llm(prompt, llm_cfg)
     if decision is None:
         logger.error(f"[快速分析] {code} LLM 失败: {llm_err}")
-        return Signal(stock_code=code, action=Action.HOLD, confidence=0.0,
+        return Signal(stock_code=code, instrument_type=_code_to_type(code),
+                      action=Action.HOLD, confidence=0.0,
                       risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {llm_err}")
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
@@ -619,7 +622,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         logger.debug("[快速分析] %s 买入保底判定失败: %s", code, e)
 
     signal = Signal(
-        stock_code=code, action=action,
+        stock_code=code, instrument_type=_code_to_type(code), action=action,
         target_price=_safe_float(decision.get("target_price")),
         confidence=confidence,
         risk_score=_clamp01(decision.get("risk_score"), 0.5),
