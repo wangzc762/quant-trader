@@ -1,0 +1,78 @@
+"""落库快照缺分块/过期时必须现算，不能让看板拿旧口径冒充。"""
+import unittest
+from unittest import mock
+
+from backend.engine import signal_review
+
+
+class _FakeColl:
+    def __init__(self, doc):
+        self.doc = doc
+        self.written = []
+
+    def find_one(self, *a, **kw):
+        return self.doc
+
+    def update_one(self, *a, **kw):
+        self.written.append(kw)
+
+
+class _FakeDB:
+    def __init__(self, doc):
+        self.coll = _FakeColl(doc)
+
+    def __getitem__(self, name):
+        return self.coll
+
+
+def _run(doc):
+    db = _FakeDB(doc)
+    fresh = {"available": True, "recomputed": True}
+    with mock.patch("backend.db.get_db", return_value=db), \
+            mock.patch.object(signal_review, "review", return_value=fresh) as rev:
+        out = signal_review.latest()
+    return out, rev, db
+
+
+class LatestSnapshotGuardTest(unittest.TestCase):
+    def test_missing_by_regime_triggers_recompute(self):
+        out, rev, _ = _run({"available": True, "execution": {}})
+        rev.assert_called_once()
+        self.assertTrue(out.get("recomputed"))
+
+    def test_missing_execution_triggers_recompute(self):
+        out, rev, _ = _run({"available": True, "by_regime": {}})
+        rev.assert_called_once()
+
+    def test_complete_fresh_doc_is_returned_as_is(self):
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "generated_at": "2999-01-01T00:00:00+08:00"}
+        out, rev, _ = _run(doc)
+        rev.assert_not_called()
+        self.assertNotIn("recomputed", out)
+
+    def test_expired_doc_triggers_recompute(self):
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "generated_at": "2020-01-01T00:00:00+08:00"}
+        out, rev, _ = _run(doc)
+        rev.assert_called_once()
+
+    def test_unparsable_timestamp_is_treated_as_fresh(self):
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "generated_at": "not-a-date"}
+        _, rev, _ = _run(doc)
+        rev.assert_not_called()
+
+    def test_no_doc_returns_unavailable(self):
+        out, rev, _ = _run(None)
+        self.assertFalse(out.get("available"))
+        rev.assert_not_called()
+
+    def test_unavailable_doc_is_not_recomputed(self):
+        out, rev, _ = _run({"available": False})
+        rev.assert_not_called()
+        self.assertFalse(out.get("available"))
+
+
+if __name__ == "__main__":
+    unittest.main()

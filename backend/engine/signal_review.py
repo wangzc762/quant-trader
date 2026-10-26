@@ -368,6 +368,31 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     return result
 
 
+REQUIRED_BLOCKS = ("execution", "by_regime")
+REFRESH_AFTER_DAYS = 2
+
+
+def _snapshot_expired(doc: dict) -> bool:
+    """落库快照是否过期。
+
+    时效判断不能用「有没有这个字段」顶替：抓不到时间戳就当它新鲜（宁可少算
+    一次，也不因为解析失败天天重算）；能解析出来才比较天数。
+    """
+    raw = (doc.get("generated_at") or doc.get("reviewed_at")
+           or doc.get("updated_at") or "")
+    if not raw:
+        return False
+    try:
+        from datetime import datetime, timedelta, timezone
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone(timedelta(hours=8)))
+        age = datetime.now(ts.tzinfo) - ts
+        return age > timedelta(days=REFRESH_AFTER_DAYS)
+    except Exception:
+        return False
+
+
 def latest() -> dict:
     """读最近一次落库的复盘结果。
 
@@ -383,8 +408,13 @@ def latest() -> dict:
         doc = db[COLL].find_one({"_id": "latest"}, {"_id": 0})
         if not doc:
             return {"available": False}
-        if doc.get("available") and "execution" not in doc:
-            logger.info("信号复盘落库为旧口径（缺 execution 分块），现场重算")
+        missing = [k for k in REQUIRED_BLOCKS if k not in doc]
+        if doc.get("available") and missing:
+            logger.info("信号复盘落库缺分块 %s，现场重算", missing)
+            return review()
+        if doc.get("available") and _snapshot_expired(doc):
+            logger.info("信号复盘落库已过期（>%s 天），现场重算",
+                        REFRESH_AFTER_DAYS)
             return review()
         return doc
     except Exception as e:
