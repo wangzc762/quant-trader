@@ -1,9 +1,9 @@
-# 交接说明（2026-10-26 18:3x 更新）
+# 交接说明（2026-10-26 18:4x 更新）
 
 ## 现状
-- 生产：`192.168.2.37`，HEAD `efedf57`；镜像版本：`quant-backend`/`quant-scheduler` = `f230b97`，
-  `quant-frontend` = `efedf57`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
-- 本轮已上线 16 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
+- 生产：`192.168.2.37`，HEAD `1b7fcc2`；镜像版本：`quant-backend`/`quant-scheduler` = `1d82d2f`，
+  `quant-frontend` = `1b7fcc2`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
+- 本轮已上线 18 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
   `63588b8`（qbot 另一条 K 线取数路径漏改，策略 ETF 会走个股接口），
@@ -13,8 +13,10 @@
   `7f5c365` + `aba3d1b` + `f230b97`（日报把盘后数据缺口升成 `data_quality`、解析二次编码、
   翻译成 `stages` 供任务中心展开），
   统计页那批：`54be9a8`（按标的类型的命中率拆分）、`05fe4e4`（命中率是 0~1 比例，别当百分数渲染）、
-  `efedf57`（类型卡片自适应 + 说明「类型未知」来历）。
-- 全量测试（容器内）：`Ran 1787 tests … OK (skipped=24)`。
+  `efedf57`（类型卡片自适应 + 说明「类型未知」来历），
+  `1d82d2f`（模拟 tab 不再读实盘 MySQL，新增 `/api/paper/stats` 走 SQLite 台账）、
+  `1b7fcc2`（零盈亏时不出 0~1 的假坐标系，给空态）。
+- 全量测试（容器内）：`Ran 1790 tests … OK (skipped=24)`。
 - 用户交代：**判断权全部托管给实现方**（“以后都需要你自己判断，你自己做主，全部托管于你”），
   所以原「优先级 4 等用户拍板」的事项已自行决定并落地，见下。
 
@@ -144,6 +146,23 @@
 - 来源：逐页截图时发现的显示异常——**只看接口数字看不出错，必须看渲染**。
   这类「比例/百分数混用」以后新增指标时还会再来，模板里凡是 `_rate` 结尾的字段都该走 `rateFmt`。
 
+### 2.6 统计页在模拟 tab 下读的是实盘账户（`1d82d2f`、`1b7fcc2`）
+
+模拟 tab 顶栏写「模拟账户 · 数据来源：内部 SQLite」，但页面数字来自 `/mysql/stats`
+（实盘 MySQL 账户：总资产 69,341、累计 -30,658），模拟账户实际是 100 万本金、零持仓、零成交。
+`Stats.vue` 只有一条 `api.getRealStats()`，从来没有按模式分支。
+
+- 后端新增 `GET /api/paper/stats?days=N`：`summary` 用 `storage.get_account()` 的初始资金 +
+  `portfolio.get_portfolio()` 的现金/持仓市值，`daily` 用 `storage.list_nav()` 推当日盈亏
+  （首日无前值记 0，不能把一百万当成一天赚的）；字段与 `/mysql/stats` 同构。
+- 前端 `Stats.vue` 按 `modeStore.mode` 选数据源；模拟模式隐藏「持仓市值/持仓成本」两列
+  （台账只存每日总资产，拆不出来）、隐藏实盘持仓相关性卡片、汇总卡改「初始资金」、副标题标来源。
+- 零成交时三条盈亏曲线全是 0，ECharts 会给出 0~1 的假纵轴、曲线压在 0 轴上像坏图 ——
+  改为没有非零盈亏就出空态「账户尚无盈亏变动（没有成交，曲线是一条零线）」。
+- 新增 `backend/tests/test_paper_stats_api.py`（3 条：净值推当日盈亏、summary 与初始资金一致、空台账不除零）。
+- 生产实测：`/api/paper/stats` → 初始 1,000,000 / 总资产 1,000,000 / 0 只；页面上模拟 tab 显示 1,000,000，
+  切实盘仍是 MySQL 的 5,893（且「持仓市值/持仓成本」两列只在实盘出现）。
+
 ## 待续
 1. **盯 10-27 08:52 盘前**：`signals` 应首次出现非空 `instrument_type`；有持仓时才有 `holding_*`。
    复盘 `by_type` 会开始出现「策略ETF」桶。
@@ -152,14 +171,17 @@
    `candidates[*].instrument_type`（不是 `type`，候选里也没有 `sector`）和 `orders` 当天新行。
    如果 510880/512890/563020 出现在候选但仍 `decision_status=风控拦截`，先确认
    `_check_market_regime` 收到的 `instrument_type` 不是 None（old 进程/旧快照）。
-3. **前端视觉 QA（暗色 + 亮色都已核）**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，
-   构建产物已核、镜像已重建）。`tokens.css` 带两套主题值：暗色与原终端配色逐值对齐（观感不变），
-   亮色跟随基座。用 headless Chrome 对生产 8090 逐页截过两套主题：总览 / 信号 / 选股 /
-   任务中心 / 配置 / 交易 / 统计 页均正常（path 路由：`/signals`、`/screening`、`/scheduler`、
-   `/settings`、`/trade`、`/stats`；`/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip；
-   任务中心顶栏的代码版本取的是镜像构建参数（当前 frontend `efedf57`、后端 `f230b97`），
-   与 `git log` 的 HEAD 可能差一个 docs 提交，属正常。亮色的复现方式：`--user-data-dir=<临时目录>` 保持同一 profile，
-   先访问一个同源的 `_theme.html`（`localStorage.setItem('theme','light');location.replace('/scheduler')`），
+3. **前端视觉 QA**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，构建产物已核、镜像已重建）。
+   `tokens.css` 带两套主题值：暗色与原终端配色逐值对齐（观感不变），亮色跟随基座。
+   暗色与亮色都已逐页截过：总览 / 信号 / 选股 / 任务中心 / 配置 / 交易 / 统计 页均正常
+   （path 路由：`/signals`、`/screening`、`/scheduler`、`/settings`、`/trade`、`/stats`；
+   `/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip；任务中心顶栏的代码版本取的是
+   镜像构建参数（当前 frontend `1b7fcc2`、后端 `1d82d2f`）。
+   **截图方法已换**：Chrome 的 `--headless=new --screenshot` 这两天开始把页面裁成 720×470 的一角
+   （DOM 正常、纯 CLI 截图伪影，真实浏览器无此问题），改用 `puppeteer-core` + 系统 Chrome
+   （脚本在本地 `D:\project\quant-trader\.shots\probe\shot.js`，`node shot.js /stats /signals`）：
+   能设 viewport、能点模式按钮、能抓 console error。亮色的复现方式：`--user-data-dir=<临时目录>`
+   保持同一 profile，先访问一个同源的 `_theme.html`（`localStorage.setItem('theme','light');location.replace('/scheduler')`），
    再截各页——用完把那个文件删掉，别留在 nginx 目录里。
    遗留观感：`App.vue` 的全局样式还是老的 `--bg/--text` 体系，没跟着 tokens 走；亮色下
    `.btn` 原本落到浏览器默认按钮色（浅灰，与白卡片几乎同色，像禁用），已在 App.vue 补
@@ -214,6 +236,10 @@ PY
   同理，「今日待办：分析于 10-23 08:40」是模拟盘的，实盘每天 08:50 正常在跑（10-26 分析 5 只 / 5 条信号）。
 - 容器跑的是**镜像里的代码**，不是工作区；改完必须提交→推送→服务器拉取→重建镜像，
   否则 `docker exec` 里验证到的还是旧代码。
+- **同一类缺陷反复出现：后端算得对，但「读侧」用错了口径或数据源**。已抓到四次：
+  信号类型没落库（`9ed860b`）、ETF 资金流没数据（`e86567f`）、日报看不见缺口（`7f5c365`）、
+  统计页模拟 tab 读实盘账户（`1d82d2f`）。以后每加一个字段/接口，先问三句：
+  谁写它、谁读它、读的是不是同一个模式（sim/real）与同一个库（SQLite/MySQL/Mongo）。
 - 本地跑前端构建用 node 20：`npm run build`（`frontend/node_modules` 已装）。
 - 别用 PowerShell 的 `Get-Content -Raw | Set-Content -Encoding utf8` 改源码，会把 UTF-8 中文写坏；
   用编辑器/`edit` 工具。`git pull` 遇脚本 mode 变更会中止，先 `git checkout -- scripts/`。
