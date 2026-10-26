@@ -1,0 +1,111 @@
+/* 设计基座（2026-10-26）：全局 token —— 组件只准用 var()，不再各写一遍颜色和间距。
+   这里同时覆盖 Element Plus 的基础变量，让表格/卡片/按钮天然统一。 */
+:root {
+  /* 间距 */
+  --qt-space-1: 4px;
+  --qt-space-2: 8px;
+  --qt-space-3: 12px;
+  --qt-space-4: 16px;
+  --qt-space-5: 24px;
+  --qt-space-6: 32px;
+
+  /* 圆角 / 阴影 */
+  --qt-radius-sm: 6px;
+  --qt-radius-md: 10px;
+  --qt-radius-lg: 14px;
+  --qt-shadow-1: 0 1px 2px rgba(16, 24, 40, .06);
+  --qt-shadow-2: 0 4px 16px rgba(16, 24, 40, .08);
+
+  /* 字号 */
+  --qt-fs-xs: 12px;
+  --qt-fs-sm: 13px;
+  --qt-fs-md: 14px;
+  --qt-fs-lg: 16px;
+  --qt-fs-xl: 20px;
+  --qt-fs-num: 15px;
+
+  /* 文字 / 背景 / 描边 */
+  --qt-text-1: #1f2329;
+  --qt-text-2: #5b6472;
+  --qt-text-3: #8a94a6;
+  --qt-bg-page: #f6f7f9;
+  --qt-bg-card: #ffffff;
+  --qt-line: #e6e8eb;
+
+  /* 涨跌（A 股口径：红涨绿跌；美股口径不要复用这两个变量） */
+  --qt-up: #d9363e;
+  --qt-up-bg: #fdeceb;
+  --qt-down: #12a150;
+  --qt-down-bg: #eaf7ef;
+  --qt-flat: #6b7280;
+
+  /* 状态语义：ok=正常 / info=提示 / warn=要人看 / block=被拦 / muted=不参与 */
+  --qt-ok: #12a150;
+  --qt-ok-bg: #eaf7ef;
+  --qt-info: #2563eb;
+  --qt-info-bg: #eaf1fe;
+  --qt-warn: #d97706;
+  --qt-warn-bg: #fef6e7;
+  --qt-block: #7c3aed;
+  --qt-block-bg: #f1ebfe;
+  --qt-muted: #8a94a6;
+  --qt-muted-bg: #f2f3f5;
+
+  /* Element Plus 基础变量对齐 */
+  --el-color-primary: #2563eb;
+  --el-border-radius-base: var(--qt-radius-sm);
+  --el-font-size-base: var(--qt-fs-md);
+  --el-text-color-primary: var(--qt-text-1);
+  --el-text-color-regular: var(--qt-text-2);
+  --el-text-color-secondary: var(--qt-text-3);
+  --el-border-color-lighter: var(--qt-line);
+}
+
+body {
+  margin: 0;
+  background: var(--qt-bg-page);
+  color: var(--qt-text-1);
+  font-size: var(--qt-fs-md);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 通用卡片：页面里不要再手写 box-shadow + border-radius 组合 */
+.qt-card {
+  background: var(--qt-bg-card);
+  border: 1px solid var(--qt-line);
+  border-radius: var(--qt-radius-md);
+  box-shadow: var(--qt-shadow-1);
+  padding: var(--qt-space-4);
+}
+
+/* 数字列：等宽数字，避免刷新时跳动 */
+.qt-num {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--qt-fs-num);
+}
+
+.qt-up { color: var(--qt-up); }
+.qt-down { color: var(--qt-down); }
+.qt-flat { color: var(--qt-flat); }
+
+/* 状态标签：组件统一用这三个 class，别再用零散的 el-tag type 拼语义 */
+.qt-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--qt-space-1);
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: var(--qt-fs-xs);
+  line-height: 20px;
+  white-space: nowrap;
+}
+.qt-tag-ok { color: var(--qt-ok); background: var(--qt-ok-bg); }
+.qt-tag-info { color: var(--qt-info); background: var(--qt-info-bg); }
+.qt-tag-warn { color: var(--qt-warn); background: var(--qt-warn-bg); }
+.qt-tag-block { color: var(--qt-block); background: var(--qt-block-bg); }
+.qt-tag-muted { color: var(--qt-muted); background: var(--qt-muted-bg); }
+
+/* 表格：统一行高与数字对齐；不要逐页改 el-table 内部样式 */
+.el-table { font-variant-numeric: tabular-nums; }
+.el-table .cell { line-height: 1.45; }
+.el-table--small .cell { padding: 0 8px; }
