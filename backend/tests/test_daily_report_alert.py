@@ -7,7 +7,8 @@
 import unittest
 from datetime import datetime
 
-from backend.alerts import (SEV_WARNING, SHANGHAI, rule_daily_report_incomplete)
+from backend.alerts import (SEV_CRITICAL, SEV_WARNING, SHANGHAI,
+                            rule_daily_report_incomplete)
 
 
 class _Store:
@@ -73,6 +74,14 @@ class DailyReportAlertTest(unittest.TestCase):
                 raise RuntimeError("db down")
 
         self.assertEqual(rule_daily_report_incomplete(now=self._at(), store=_Boom()), [])
+
+    def test_failed_report_is_critical(self):
+        # 单日失败此前要等 job:consecutive_failures 连续 3 天才出声。
+        store = _Store([_run("failed", day="2026-10-23")])
+        got = rule_daily_report_incomplete(now=self._at(18, 0), store=store)
+        self.assertEqual(len(got), 1, got)
+        self.assertEqual(got[0].title, "今日日报运行失败")
+        self.assertEqual(got[0].severity, SEV_CRITICAL)
 
 
 if __name__ == "__main__":
