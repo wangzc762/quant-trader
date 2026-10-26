@@ -244,7 +244,7 @@ const typeRows = computed(() => {
 })
 
 // 风控拦截复盘：按拦截理由分桶（大盘防御档 / 资金仓位不足 / T+1 …）。
-const BLOCK_ORDER = ['大盘防御档', '资金/仓位不足', 'T+1 可卖为 0', '集中度超限', '已有持仓', '涨跌停', '其他']
+const BLOCK_ORDER = ['大盘防御档', '单日亏损超限', 'T+1 可卖为 0', '未持有', '置信度低于阈值', '资金/仓位不足', '集中度超限', '已有持仓', '涨跌停', '其他']
 const blockedRows = computed(() => {
   const br = review.value.blocked?.by_reason || {}
   return BLOCK_ORDER

@@ -159,8 +159,11 @@ _EXEC_LABELS = ("filled", "rejected", "not_executed")
 # 跌破 MA20(4296) 与 MA60(4497)…」），按关键字聚成几类才看得出拦得对不对。
 _BLOCK_REASONS = (
     ("大盘防御", "大盘防御档"),
-    ("仓位", "资金/仓位不足"),
+    ("亏损超限", "单日亏损超限"),
     ("可卖", "T+1 可卖为 0"),
+    ("未持有", "未持有"),
+    ("置信度", "置信度低于阈值"),
+    ("仓位", "资金/仓位不足"),
     ("集中", "集中度超限"),
     ("持仓", "已有持仓"),
     ("涨跌停", "涨跌停"),
@@ -407,8 +410,9 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
                                 if agg["n"] else None),
             }
             for label, agg in by_block_reason.items()
-            if label in ("大盘防御档", "资金/仓位不足", "T+1 可卖为 0",
-                         "集中度超限", "已有持仓", "涨跌停", "其他")
+            if label in ("大盘防御档", "单日亏损超限", "T+1 可卖为 0", "未持有",
+                         "置信度低于阈值", "资金/仓位不足", "集中度超限",
+                         "已有持仓", "涨跌停", "其他")
         },
         "recent": sorted(blocked_recs, key=lambda x: x["date"],
                          reverse=True)[:8],

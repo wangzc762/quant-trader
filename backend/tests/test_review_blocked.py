@@ -45,6 +45,17 @@ class BlockReasonLabelTest(unittest.TestCase):
         self.assertEqual(_block_reason_label(""), "其他")
         self.assertEqual(_block_reason_label(None), "其他")
 
+    def test_reasons_seen_in_production(self):
+        # 生产台账里真实存在的措辞（2026-10-26 统计「其他」占 13/15，说明
+        # 归一化漏了这些大类）。
+        self.assertEqual(_block_reason_label("实盘单日亏损超限，建议今日停止交易"),
+                         "单日亏损超限")
+        self.assertEqual(_block_reason_label("无可卖持仓（T+1 限制或未持有）"),
+                         "T+1 可卖为 0")
+        self.assertEqual(_block_reason_label("实盘未持有 511090，无法卖出"), "未持有")
+        self.assertEqual(_block_reason_label("置信度 0.62 低于阈值 0.65"),
+                         "置信度低于阈值")
+
 
 class BlockCorrectTest(unittest.TestCase):
 
