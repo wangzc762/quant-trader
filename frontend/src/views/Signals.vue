@@ -63,7 +63,7 @@
             <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
               <td class="num" style="color:var(--qt-text-2);font-size:var(--qt-fs-2xs)">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
-              <td style="max-width:80px">{{ s.candidate_name || '-' }}</td>
+              <td style="max-width:80px" :data-tip="`${s.candidate_name || s.holding_name || ''}${s.instrument_type ? ' · ' + typeLabel(s.instrument_type) : ''}`">{{ s.candidate_name || s.holding_name || '-' }}</td>
               <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
               <td>
                 <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
@@ -144,7 +144,7 @@
                       <p>{{ s.candidate_reason || '暂无候选说明' }}</p>
                       <div class="detail-tags">
                         <span v-if="s.candidate_score" class="tag tag-hold">评分 {{ scoreText(s.candidate_score) }}</span>
-                        <span v-if="s.candidate_type" class="tag tag-pass">{{ typeLabel(s.candidate_type) }}</span>
+                        <span v-if="s.instrument_type || s.candidate_type" class="tag tag-pass">{{ typeLabel(s.instrument_type || s.candidate_type) }}</span>
                         <span v-if="s.candidate_detail?.rank" class="tag tag-pending">排名 #{{ s.candidate_detail.rank }}</span>
                         <span v-if="s.candidate_detail?.liquidity" class="tag tag-pass">流动性 {{ s.candidate_detail.liquidity }}</span>
                         <span v-if="s.candidate_detail?.momentum" class="tag tag-pending">{{ s.candidate_detail.momentum }}</span>
@@ -185,6 +185,19 @@
                       <label>风控状态</label>
                       <strong :style="{ color: s.passed_risk ? 'var(--qt-ok)' : 'var(--qt-danger)' }">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
                       <small>{{ s.passed_risk ? actionAdvice(s.action) : '先不要执行，检查拦截原因' }}</small>
+                    </div>
+                    <div class="metric">
+                      <label>标的类型</label>
+                      <strong>{{ typeLabel(s.instrument_type || s.candidate_type) }}</strong>
+                      <small>{{ s.instrument_type ? '台账已落库' : (s.candidate_type ? '来自选股候选' : '历史信号，未记录类型') }}</small>
+                    </div>
+                    <div class="metric" v-if="s.holding_quantity">
+                      <label>当前持仓</label>
+                      <strong>{{ s.holding_name || String(s.stock_code) }} · {{ s.holding_quantity }} 份</strong>
+                      <small class="holding-line">
+                        成本 ¥{{ Number(s.holding_cost || 0).toFixed(3) }}<template v-if="s.holding_pnl_pct != null"> · 浮动
+                        <span :style="{ color: s.holding_pnl_pct >= 0 ? 'var(--qt-up)' : 'var(--qt-down)' }">{{ s.holding_pnl_pct >= 0 ? '+' : '' }}{{ Number(s.holding_pnl_pct).toFixed(2) }}%</span></template><template v-if="s.holding_weight_pct != null"> · 占比 {{ Number(s.holding_weight_pct).toFixed(1) }}%</template>
+                      </small>
                     </div>
                     <div class="metric" v-if="s.umpire">
                       <label>ML 裁判</label>
