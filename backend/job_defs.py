@@ -725,6 +725,76 @@ def _stage_due(job_id: str, now: datetime, grace_min: int = 30) -> bool:
     return now >= scheduled + timedelta(minutes=grace_min)
 
 
+def _run_stage_detail(run: dict | None, stage: str) -> dict:
+    """从台账的一条运行记录里取出某个阶段的 detail。
+
+    summary_json 在 SQLite 里是字符串，detail 里的 coverage 之类也可能被
+    json.dumps 成字符串再塞回去（DoubleEncoded），这里一并解开。
+    """
+    if not run:
+        return {}
+    try:
+        summary = run.get("summary_json") or run.get("summary") or {}
+        if isinstance(summary, str):
+            summary = json.loads(summary)
+        st = (summary.get("stages") or {}).get(stage)
+        if not st:
+            return {}
+        detail = st.get("detail") or {}
+        if isinstance(detail, str):
+            detail = json.loads(detail)
+        if not isinstance(detail, dict):
+            detail = {"detail": detail}
+        return {"status": st.get("status"), **detail}
+    except Exception as e:
+        logger.debug("解析 %s 阶段明细失败: %s", stage, e)
+        return {}
+
+
+def _data_quality_from_run(run: dict | None) -> tuple[dict, list[str]]:
+    """把盘后数据阶段的「覆盖到没到齐」提升成日报里的一等字段。
+
+    这些数字以前只活在各阶段的 detail 里：15:25 那次 bar_warmup「367 只 stalled」
+    在台账里只是 partial，没人点开就看不见；metrics 只剩 2 行也照样 succeeded。
+    日报是唯一每天被看的汇总，所以在这里把缺口翻译成人能读的一行。
+    """
+    quality: dict = {}
+    warnings: list[str] = []
+    bars = _run_stage_detail(run, "bar_warmup")
+    if bars:
+        quality["bars"] = {k: bars.get(k) for k in
+                           ("status", "ok", "failed", "pending", "stalled", "newest")}
+        if bars.get("failed"):
+            quality["bars"]["failed_codes"] = bars.get("failed_codes") or []
+            warnings.append(f"日线未补齐 {bars['failed']} 只")
+        elif bars.get("stalled"):
+            warnings.append(f"日线源停滞 {bars['stalled']} 只（多为停牌/退市）")
+    metrics = _run_stage_detail(run, "metrics")
+    if metrics:
+        cov = metrics.get("coverage")
+        if isinstance(cov, str):
+            try:
+                cov = json.loads(cov)
+            except Exception:
+                cov = None
+        quality["metrics"] = {"date": metrics.get("date"),
+                              "coverage": cov,
+                              "warnings": metrics.get("warnings")}
+        if isinstance(cov, dict):
+            for kind, v in cov.items():
+                if not isinstance(v, dict):
+                    continue
+                expected = v.get("expected") or 0
+                stored = v.get("stored") or 0
+                if expected and stored < expected:
+                    warnings.append(f"{kind} 指标覆盖 {stored}/{expected}")
+    for st in ("news", "chip", "etf_share"):
+        d = _run_stage_detail(run, st)
+        if d and d.get("status") not in (None, "succeeded", "skipped"):
+            warnings.append(f"{st} 阶段 {d.get('status')}")
+    return quality, warnings
+
+
 def _job_daily_report(ctx):
     """汇总当日各任务状态，明确列出缺失阶段（§7.1）。
 
@@ -786,8 +856,14 @@ def _job_daily_report(ctx):
     if failed:
         warnings.append("当日失败任务: " + ",".join(failed))
 
+    quality, quality_warnings = _data_quality_from_run(by_job.get("post_market_data"))
+    warnings.extend(quality_warnings)
+
     status = "succeeded"
     if failed or missing:
+        status = "partial"
+    elif quality.get("bars", {}).get("failed") or any("覆盖" in w for w in quality_warnings):
+        # 数据缺口也是 partial：日线/指标没到齐，选股与复盘用的就是旧数
         status = "partial"
 
     return JobResult(
@@ -797,7 +873,8 @@ def _job_daily_report(ctx):
                  "calendar_trusted": trusted,
                  "jobs": {j: r["status"] for j, r in by_job.items()},
                  "due_stages": due,
-                 "missing": missing, "failed": failed},
+                 "missing": missing, "failed": failed,
+                 "data_quality": quality},
         warnings=warnings,
         metrics=metrics,
     )
