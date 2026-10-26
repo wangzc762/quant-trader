@@ -61,5 +61,25 @@ class EtfHistPreferredTest(unittest.TestCase):
             self.assertIsNone(qs._etf_hist_preferred("510300", "20261001", "20261026"))
 
 
+class CrossSourceActionTest(unittest.TestCase):
+    def test_short_overlap_is_skipped_whatever_the_type(self):
+        self.assertEqual(qs._cross_source_action(is_etf=True, overlap_days=1,
+                                                 stale_days=99), "skip")
+        self.assertEqual(qs._cross_source_action(is_etf=False, overlap_days=1,
+                                                 stale_days=99), "skip")
+
+    def test_etf_rebases_as_soon_as_the_basis_differs(self):
+        # 510180 实测：重叠 5 天中位偏差 0.776%，库存停在上一交易日
+        self.assertEqual(qs._cross_source_action(is_etf=True, overlap_days=5,
+                                                 stale_days=1), "rebase")
+
+    def test_stock_waits_until_the_store_is_long_frozen(self):
+        self.assertEqual(qs._cross_source_action(is_etf=False, overlap_days=5,
+                                                 stale_days=1), "memory")
+        self.assertEqual(qs._cross_source_action(
+            is_etf=False, overlap_days=5,
+            stale_days=qs.bar_store.REBASE_AFTER_DAYS + 1), "rebase")
+
+
 if __name__ == "__main__":
     unittest.main()

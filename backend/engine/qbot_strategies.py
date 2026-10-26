@@ -568,20 +568,25 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             if df_new is not None:
                 bar_store.save_bars(symbol, df_new, src=src)
             merged = bar_store.merge_bars(db_df, df_new)
-        elif bar_store.stale_days(db_last) > bar_store.REBASE_AFTER_DAYS:
-            # 基准确实不同，且库存已经冻太久 —— 整段切到兜底源，
-            # 至少保证能落库；等首选源恢复，上面那个分支会再切回来。
-            merged = _rebase_to(symbol, full_start, _pull, db_df)
         else:
-            # 本次只在内存里合并用一下，库里保持单一来源。
-            # 「重叠不够判不了」和「基准确实不同」要说清楚，否则看日志的人
-            # 会以为两家数据对不上，实际可能只是增量区间太短。
-            why = (f"重叠仅 {n} 天，不足 {bar_store.MIN_OVERLAP} 天，无法判定"
-                   if n < bar_store.MIN_OVERLAP
-                   else f"重叠 {n} 天中位偏差 {med * 100:.4f}%，基准不一致")
-            # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
-            logger.debug("%s 跨源 %s→%s %s，不落库", symbol, db_src, src, why)
-            merged = bar_store.merge_bars(db_df, df_new)
+            action = _cross_source_action(
+                is_etf=_is_etf_type(instrument_type), overlap_days=n,
+                stale_days=bar_store.stale_days(db_last))
+            if action == "rebase":
+                logger.warning("%s 跨源 %s→%s 基准不一致（重叠 %d 天中位偏差 %.4f%%），"
+                               "库存停在 %s —— 整段切到 %s",
+                               symbol, db_src, src, n, med * 100, db_last, src)
+                merged = _rebase_to(symbol, full_start, _pull, db_df)
+            else:
+                # 本次只在内存里合并用一下，库里保持单一来源。
+                # 「重叠不够判不了」和「基准确实不同」要说清楚，否则看日志的人
+                # 会以为两家数据对不上，实际可能只是增量区间太短。
+                why = (f"重叠仅 {n} 天，不足 {bar_store.MIN_OVERLAP} 天，无法判定"
+                       if n < bar_store.MIN_OVERLAP
+                       else f"重叠 {n} 天中位偏差 {med * 100:.4f}%，基准不一致")
+                # 降到 debug：限流时会成批出现，逐只打会把日志刷满，由调用方汇总
+                logger.debug("%s 跨源 %s→%s %s，不落库", symbol, db_src, src, why)
+                merged = bar_store.merge_bars(db_df, df_new)
     else:
         # ── 同源才校验复权：重叠区间对不上说明真的除权除息了 ──
         if db_df is not None and bar_store.adjust_changed(db_df, df_new):
@@ -600,6 +605,25 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     if as_of_date and "date" in merged.columns:
         return merged[merged["date"] <= as_of_date].tail(180)
     return merged.tail(180)
+
+
+def _cross_source_action(*, is_etf: bool, overlap_days: int,
+                         stale_days: float) -> str:
+    """跨源且重叠校验没过时怎么办。
+
+    - ``"skip"``：重叠不足（< MIN_OVERLAP），判不了基准，多半是增量窗口太短
+    - ``"rebase"``：确实基准不同，整段切到新源（有深度守卫，见 _rebase_to）
+    - ``"memory"``：判不了或先不动库，只在内存里合并本次结果
+
+    ETF 与个股不同：ETF 的前复权差异基本来自分红口径，不像个股那样累积多年
+    送转历史；实测 510180 两源重叠 5 天中位偏差 0.776%，若守旧源，库存会永远
+    停在上一交易日（盘中分析靠内存合并还能看，但筹码/回测/复盘读库全是旧值）。
+    """
+    if overlap_days < bar_store.MIN_OVERLAP:
+        return "skip"
+    if is_etf or stale_days > bar_store.REBASE_AFTER_DAYS:
+        return "rebase"
+    return "memory"
 
 
 def _rebase_to(symbol: str, full_start: str, pull, db_df):
