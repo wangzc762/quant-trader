@@ -743,6 +743,52 @@ async def mysql_stats(days: int = 90):
     }
 
 
+@router.get("/paper/stats")
+async def paper_stats(days: int = 90):
+    """模拟账户统计（内部 SQLite 台账）：与 /mysql/stats 同结构。
+
+    统计页原来不分模式，模拟 tab 下也去读 `/mysql/stats`（实盘 MySQL 账户），
+    于是顶栏写着「模拟账户 · 数据来源：内部 SQLite」，显示的是实盘的钱。
+    这里按模拟台账（Portfolio + nav_records）出一份同构数据，前端按模式切换。
+    """
+    pf = get_portfolio()
+    initial = float(pf.initial_cash or 0)
+
+    daily = []
+    prev_assets = None
+    for row in storage.list_nav(days):
+        assets = float(row.get("total_assets") or 0)
+        day_pnl = round(assets - prev_assets, 2) if prev_assets is not None else 0.0
+        daily.append({
+            "date": row.get("date"),
+            "day_pnl": day_pnl,
+            "day_pnl_pct": round(float(row.get("daily_return") or 0) * 100, 2),
+            "cum_pnl": round(assets - initial, 2),
+            "cum_pnl_pct": round((assets - initial) / initial * 100, 2) if initial else 0,
+            # 模拟台账只存每日总资产，拆不出「当日持仓市值/成本」，前端按模式隐藏这两列
+            "total_assets": round(assets, 2),
+        })
+        prev_assets = assets
+
+    positions = [p for p in pf.positions if p.quantity]
+    holding_pnl = round(sum(float(p.profit or 0) for p in positions), 2)
+    total_assets = float(pf.total_assets or 0)
+    return {
+        "daily": daily,
+        "summary": {
+            "total_investment": round(initial, 2),
+            "available_cash":   round(float(pf.cash or 0), 2),
+            "total_value":      round(float(pf.market_value or 0), 2),
+            "total_assets":     round(total_assets, 2),
+            "total_pnl":        round(total_assets - initial, 2),
+            "total_pnl_pct":    round((total_assets - initial) / initial * 100, 4) if initial else 0,
+            "holding_pnl":      holding_pnl,
+            "pnl_source":       "SQLite 模拟台账（初始资金口径）",
+            "holding_count":    len(positions),
+        },
+    }
+
+
 @router.get("/mysql/real-portfolio")
 async def mysql_real_portfolio():
     """实盘完整组合数据（汇总 + 持仓明细）。"""

@@ -6,6 +6,8 @@ export const api = {
   // 模拟账户
   getPortfolio:      ()              => http.get('/portfolio'),
   getNav:            (days = 90)     => http.get('/nav', { params: { days } }),
+  // 模拟账户统计（SQLite 台账），与 getRealStats 同结构；统计页按模式选
+  getPaperStats:     (days = 90)     => http.get('/paper/stats', { params: { days } }),
   getSignals:        (limit = 100, stock_code, mode) => http.get('/signals', { params: { limit, stock_code, mode } }),
   getSignalsReview:  ()              => http.get('/signals/review'),
   getTodayActions:   (mode = 'sim')  => http.get('/today-actions', { params: { mode } }),

@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <div class="page-title">STATISTICS</div>
-        <div class="page-subtitle">实盘每日盈亏统计</div>
+        <div class="page-subtitle">{{ isReal ? '实盘每日盈亏统计（MySQL 账户）' : '模拟账户每日盈亏统计（内部 SQLite 台账）' }}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <select class="range-select" v-model.number="days" @change="load">
@@ -21,7 +21,7 @@
     <div class="card summary-card" v-if="summary.total_investment">
       <div class="summary-grid">
         <div class="summary-item">
-          <label>总投入</label>
+          <label>{{ isReal ? '总投入' : '初始资金' }}</label>
           <strong>{{ fmt(summary.total_investment) }}</strong>
         </div>
         <div class="summary-item">
@@ -126,7 +126,7 @@
     </div>
 
     <!-- 持仓相关性 -->
-    <div class="card chart-card" v-if="corr.available">
+    <div class="card chart-card" v-if="isReal && corr.available">
       <div class="card-header">
         持仓相关性（近 {{ corr.days }} 个交易日）
         <span v-if="corr.warning" class="corr-warn">⚠ 平均两两相关 {{ corr.avg_pairwise_corr }}，实际分散不足</span>
@@ -157,8 +157,9 @@
         <thead>
           <tr>
             <th>日期</th>
-            <th>持仓市值</th>
-            <th>持仓成本</th>
+            <th v-if="isReal">持仓市值</th>
+            <th v-if="isReal">持仓成本</th>
+            <th v-if="!isReal">总资产</th>
             <th>当日盈亏</th>
             <th>当日涨跌</th>
             <th>累计盈亏</th>
@@ -168,8 +169,11 @@
         <tbody>
           <tr v-for="d in dailyReversed" :key="d.date">
             <td class="num">{{ d.date }}</td>
-            <td class="num">{{ fmt(d.total_value) }}</td>
-            <td class="num" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
+            <template v-if="isReal">
+              <td class="num">{{ fmt(d.total_value) }}</td>
+              <td class="num" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
+            </template>
+            <td v-else class="num">{{ fmt(d.total_assets) }}</td>
             <td class="num" :class="d.day_pnl > 0 ? 'profit' : d.day_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.day_pnl) }}</td>
             <td class="num" :class="d.day_pnl_pct > 0 ? 'profit' : d.day_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.day_pnl_pct) }}</td>
             <td class="num" :class="d.cum_pnl > 0 ? 'profit' : d.cum_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.cum_pnl) }}</td>
@@ -185,6 +189,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
 import { usePortfolioStore } from '../stores/portfolio'
+import { useModeStore } from '../stores/mode'
 import { use } from 'echarts/core'
 import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/components'
@@ -194,6 +199,8 @@ import VChart from 'vue-echarts'
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
 const store = usePortfolioStore()
+const modeStore = useModeStore()
+const isReal  = computed(() => modeStore.mode === 'real')
 const days    = ref(90)
 const daily   = ref([])
 const summary = ref({})
@@ -217,11 +224,15 @@ onMounted(load)
 
 // 后端价格同步后自动刷新
 watch(() => store.priceUpdateTs, () => { load() })
+// 切换模拟/实盘时换数据源（模拟读 SQLite 台账，实盘读 MySQL 账户）
+watch(() => modeStore.mode, () => { load() })
 
 async function load() {
   refreshing.value = true
   try {
-    const res = await api.getRealStats(days.value)
+    const res = isReal.value
+      ? await api.getRealStats(days.value)     // 实盘：MySQL 账户
+      : await api.getPaperStats(days.value)    // 模拟：SQLite 台账
     const data = res.data || {}
     daily.value = data.daily || []
     summary.value = data.summary || {}
