@@ -106,6 +106,13 @@
             <small v-if="review.overall.beat_rate != null">相对沪深300：跑赢 {{ pctFmt2(review.overall.beat_rate) }}（平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}）</small>
           </div>
         </div>
+        <div class="type-grid" v-if="typeRows.length">
+          <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
+            <label>{{ t.label }}</label>
+            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · 命中 {{ pctFmt2(t.hit_rate) }}</template></strong>
+            <small>平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}<template v-if="t.beat_rate != null"> · 跑赢 {{ pctFmt2(t.beat_rate) }}</template></small>
+          </div>
+        </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
@@ -192,6 +199,16 @@ const corr    = ref({})
 const refreshing = ref(false)
 
 const dailyReversed = computed(() => [...daily.value].reverse())
+
+// 按标的类型拆的复盘：宽基/策略/行业 ETF 的三分类到底哪类更准，
+// 这里直接看（后端 signal_review.by_type 已经算好）。
+const TYPE_ORDER = ['宽基ETF', '策略ETF', '行业ETF', '个股', '可转债', '类型未知']
+const typeRows = computed(() => {
+  const bt = review.value.by_type || {}
+  return TYPE_ORDER
+    .filter(k => bt[k] && bt[k].n)
+    .map(k => ({ label: k, ...bt[k] }))
+})
 
 onMounted(load)
 
@@ -349,6 +366,9 @@ const cumPnlOption = computed(() => {
 .review-item label { font-size:11px;color:var(--text-dim); }
 .review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
 .review-item small { font-size:11px;font-family:var(--font-num);color:var(--text-dim); }
+.type-grid { display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;padding:0 4px 10px; }
+.type-grid .type-item { padding:10px 12px;background:rgba(255,255,255,0.02); }
+.type-grid .type-item strong { font-size:13px;color:var(--text); }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 .review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid rgba(255,176,32,0.35);border-radius:8px;background:rgba(255,176,32,0.08);font-size:11px;line-height:1.6;color:var(--amber); }
 
@@ -370,6 +390,7 @@ td.loss   { color:var(--green); }
 
 @media (max-width:900px) {
   .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .type-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .chart-wrap { height:220px; }
 }
 </style>
