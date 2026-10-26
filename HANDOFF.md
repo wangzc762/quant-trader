@@ -1,9 +1,9 @@
-# 交接说明（2026-10-26 18:4x 更新）
+# 交接说明（2026-10-26 19:0x 更新）
 
 ## 现状
-- 生产：`192.168.2.37`，HEAD `1b7fcc2`；镜像版本：`quant-backend`/`quant-scheduler` = `1d82d2f`，
+- 生产：`192.168.2.37`，HEAD `82dbac8`；镜像版本：`quant-backend`/`quant-scheduler` = `82dbac8`，
   `quant-frontend` = `1b7fcc2`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
-- 本轮已上线 18 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
+- 本轮已上线 19 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
   `63588b8`（qbot 另一条 K 线取数路径漏改，策略 ETF 会走个股接口），
@@ -15,8 +15,9 @@
   统计页那批：`54be9a8`（按标的类型的命中率拆分）、`05fe4e4`（命中率是 0~1 比例，别当百分数渲染）、
   `efedf57`（类型卡片自适应 + 说明「类型未知」来历），
   `1d82d2f`（模拟 tab 不再读实盘 MySQL，新增 `/api/paper/stats` 走 SQLite 台账）、
-  `1b7fcc2`（零盈亏时不出 0~1 的假坐标系，给空态）。
-- 全量测试（容器内）：`Ran 1790 tests … OK (skipped=24)`。
+  `1b7fcc2`（零盈亏时不出 0~1 的假坐标系，给空态），
+  `82dbac8`（盘前预检核对上一交易日的资金流/基本面是否到齐）。
+- 全量测试（容器内）：`Ran 1800 tests … OK (skipped=24)`。
 - 用户交代：**判断权全部托管给实现方**（“以后都需要你自己判断，你自己做主，全部托管于你”），
   所以原「优先级 4 等用户拍板」的事项已自行决定并落地，见下。
 
@@ -163,20 +164,44 @@
 - 生产实测：`/api/paper/stats` → 初始 1,000,000 / 总资产 1,000,000 / 0 只；页面上模拟 tab 显示 1,000,000，
   切实盘仍是 MySQL 的 5,893（且「持仓市值/持仓成本」两列只在实盘出现）。
 
+### 2.7 指标「永远晚一天」是误会；真正缺的是「没人核对它到没到」（`82dbac8`）
+
+排查 18:40 前后一度以为「盘前分析用的是两天前的资金流」，实测推翻了：
+
+- 15:25 的 `post_market_data` 确实抓不到当天 —— Tushare 的 moneyflow/daily_basic 傍晚才发布，
+  当天只能回退到上一交易日（10-26 15:25 抓 10-26 得 0 行，18:52 手工再抓就有 62 行）。
+  这是**设计**，不是缺陷。
+- 真正补「昨天」指标的地方是 **07:30 `calendar_refresh`** 的 metrics 阶段
+  （`_refresh_metrics(None)` 用 `last_settled_trading_day()`）。生产 `scheduled_job_runs` 实测：
+  10-24/10-25/10-26 07:30 三轮都 ingested `2026-10-23`（周末与周一早上的「最近结算日」都是周五），
+  周二 07:30 会 ingested 周一 —— 所以 08:50 的盘前分析拿到的是**昨天**的数据，不缺。
+- 我一度加了 `metrics_evening_sync`（18:40 再补一次当天），写完测试后确认它与 07:30 完全重复
+  （只是早 13 小时），**已整体回退**，不新增任务、不多打 Tushare 配额。
+- 留下的真问题：07:30 那轮**静默失败**时没人知道 —— 阶段照样 `succeeded`，只是 `detail.date`
+  更旧，08:50 的分析就会拿更旧的数据算因子。于是给 `dependency_preflight` 加了
+  `_metrics_freshness()`：按 `relevant_codes` 里的非 ETF 点名核对上一交易日的 `fund_flow`/`basic`
+  是否到齐（ETF 不计入分母，它的资金流由成分股加权），缺就先当场 `ingest_day` 补一次，
+  补不上才发告警 `data:metrics_missing:<date>`（恢复后自动清），并把预检判 partial。
+- 生产实测（`82dbac8`）：`_metrics_freshness()` → `ok / 2026-10-26 / checked 62 / missing 0`；
+  完整预检 → `succeeded`，stages = preflight ok、bars ok（17 只）、metrics ok（62 只）、
+  suspend ok（全市场 8 只停牌、关注名单 0 只）。新增 `backend/tests/test_preflight_metrics.py`（10 条）。
+
 ## 待续
-1. **盯 10-27 08:52 盘前**：`signals` 应首次出现非空 `instrument_type`；有持仓时才有 `holding_*`。
+1. **盯 10-27 08:20 预检的新指标阶段**：应为 `ok / 62 只 / missing 0`；若显示 `failed`，先看
+   `detail.missing` 是不是全名单都缺（07:30 那轮没抓到）——预检会自动补拉一次再报。
+2. **盯 10-27 08:52 盘前**：`signals` 应首次出现非空 `instrument_type`；有持仓时才有 `holding_*`。
    复盘 `by_type` 会开始出现「策略ETF」桶。
-2. **盯宽基/策略 ETF 是否进池并成交**：10-23 的 510880/510050/510760 当时被旧口径拦下；
+3. **盯宽基/策略 ETF 是否进池并成交**：10-23 的 510880/510050/510760 当时被旧口径拦下；
    现在防御档对 `etf_broad`+`etf_strategy` 放行（半仓）。核对 `screening_results` 最新文档的
    `candidates[*].instrument_type`（不是 `type`，候选里也没有 `sector`）和 `orders` 当天新行。
    如果 510880/512890/563020 出现在候选但仍 `decision_status=风控拦截`，先确认
    `_check_market_regime` 收到的 `instrument_type` 不是 None（old 进程/旧快照）。
-3. **前端视觉 QA**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，构建产物已核、镜像已重建）。
+4. **前端视觉 QA**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，构建产物已核、镜像已重建）。
    `tokens.css` 带两套主题值：暗色与原终端配色逐值对齐（观感不变），亮色跟随基座。
    暗色与亮色都已逐页截过：总览 / 信号 / 选股 / 任务中心 / 配置 / 交易 / 统计 页均正常
    （path 路由：`/signals`、`/screening`、`/scheduler`、`/settings`、`/trade`、`/stats`；
    `/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip；任务中心顶栏的代码版本取的是
-   镜像构建参数（当前 frontend `1b7fcc2`、后端 `1d82d2f`）。
+   镜像构建参数（当前 frontend `1b7fcc2`、后端 `82dbac8`）。
    **截图方法已换**：Chrome 的 `--headless=new --screenshot` 这两天开始把页面裁成 720×470 的一角
    （DOM 正常、纯 CLI 截图伪影，真实浏览器无此问题），改用 `puppeteer-core` + 系统 Chrome
    （脚本在本地 `D:\project\quant-trader\.shots\probe\shot.js`，`node shot.js /stats /signals`）：
@@ -186,25 +211,25 @@
    遗留观感：`App.vue` 的全局样式还是老的 `--bg/--text` 体系，没跟着 tokens 走；亮色下
    `.btn` 原本落到浏览器默认按钮色（浅灰，与白卡片几乎同色，像禁用），已在 App.vue 补
    `[data-theme="light"] .btn:not(.btn-primary){background:var(--bg3)}`（暗色不受影响）。
-4. **ETF 分类的后续维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
+5. **ETF 分类的后续维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
    需要把代码追加到 `screener._STRATEGY_ETF`；新增纯宽基同理追加 `_BROAD_ETF`。
    未知 ETF 默认 `etf_sector`（防御档不放行），这是故意保守的方向。
-5. **资金流因子的行为影响（继续盯）**：因子复活后候选评分普遍下移，10-23 回放里
+6. **资金流因子的行为影响（继续盯）**：因子复活后候选评分普遍下移，10-23 回放里
    512700 0.666→0.597（跌破 0.6 买入线）、563020 0.685→0.580；若候选骤降先看
    metrics 阶段 `coverage` 是否又掉了。
-6. **盯 10-27 15:25 的 `post_market_data`**：`bar_warmup` 应该 `failed=0`、`pending` 只剩极少数
+7. **盯 10-27 15:25 的 `post_market_data`**：`bar_warmup` 应该 `failed=0`、`pending` 只剩极少数
    （ETF 现在走 `tx` 源，当日这根收盘后就能拿到）；`stalled` 若又出现，看日志里有没有
    「跨源 … 基准不一致」——那说明又有 ETF 两源复权口径不同，会被整段切源（深度守卫会拦）。
-7. **chip 那条链要定夺**：现在是死链（月检从未通过、ETF 无 K 线/换手率）。两条路二选一：
+8. **chip 那条链要定夺**：现在是死链（月检从未通过、ETF 无 K 线/换手率）。两条路二选一：
    给 ETF 补 K 线 + 换手率（`fund_daily` 有 turnover_rate）再跑月检；或者把「筹码分布」从
    评分口径里显式摘掉、只留指标展示。任何一条都要先看 `chip_signal_meta` 与
    `screening.factor_weights.筹码分布` 的实际值，别只看 `chip_ingest` 的「算出 N 只」。
-8. **日报 partial 的含义变了**：`daily_report` 现在会因「任务跑完但数据没到齐」判 partial。
+9. **日报 partial 的含义变了**：`daily_report` 现在会因「任务跑完但数据没到齐」判 partial。
    看到它 partial 先读 `summary.data_quality`：`bars.failed_codes` / `metrics.coverage`。
    例：10-26 是 600519/000858 停在 10-23（自选股那个冷门源没回补），不影响 ETF 口径，
    但按新判据就该显示 partial —— 这是有意为之，不是回归。
    任务中心「最近一次」展开里，日报的 `stages` 就是 `data_quality` 的逐项翻译（日线/指标/新闻/筹码/份额）。
-9. **复盘分桶名不够准**：`signal_review._TYPE_LABELS` 把 `etf_sector` 显示成「行业ETF」，
+10. **复盘分桶名不够准**：`signal_review._TYPE_LABELS` 把 `etf_sector` 显示成「行业ETF」，
    但这一档实际还含债券（511090/511130 30年国债）、商品、跨境 ETF。样本多了以后看「行业ETF」
    命中率时记得这一桶是混合的；要拆的话得先有二级 `theme` 字段（当前信号只存 instrument_type）。
 
@@ -236,10 +261,14 @@ PY
   同理，「今日待办：分析于 10-23 08:40」是模拟盘的，实盘每天 08:50 正常在跑（10-26 分析 5 只 / 5 条信号）。
 - 容器跑的是**镜像里的代码**，不是工作区；改完必须提交→推送→服务器拉取→重建镜像，
   否则 `docker exec` 里验证到的还是旧代码。
-- **同一类缺陷反复出现：后端算得对，但「读侧」用错了口径或数据源**。已抓到四次：
+- **同一类缺陷反复出现：后端算得对，但「读侧」用错了口径或数据源**。已抓到五次：
   信号类型没落库（`9ed860b`）、ETF 资金流没数据（`e86567f`）、日报看不见缺口（`7f5c365`）、
-  统计页模拟 tab 读实盘账户（`1d82d2f`）。以后每加一个字段/接口，先问三句：
+  统计页模拟 tab 读实盘账户（`1d82d2f`）、盘前没人核对昨天指标到没到（`82dbac8`）。
+  以后每加一个字段/接口，先问三句：
   谁写它、谁读它、读的是不是同一个模式（sim/real）与同一个库（SQLite/MySQL/Mongo）。
+- **15:25 抓不到当天的资金流/基本面是设计**：Tushare 傍晚才发布，盘后阶段只能抓上一交易日；
+  补「昨天」的是次日 07:30 的 `calendar_refresh`。别再为这件事加第二轮盘后任务
+  （18:40 的 `metrics_evening_sync` 试过，与 07:30 完全重复，已整体回退）。
 - 本地跑前端构建用 node 20：`npm run build`（`frontend/node_modules` 已装）。
 - 别用 PowerShell 的 `Get-Content -Raw | Set-Content -Encoding utf8` 改源码，会把 UTF-8 中文写坏；
   用编辑器/`edit` 工具。`git pull` 遇脚本 mode 变更会中止，先 `git checkout -- scripts/`。
