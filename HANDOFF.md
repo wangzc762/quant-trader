@@ -96,8 +96,9 @@
    顶栏显示 `代码版本 63588b8`。亮色的复现方式：`--user-data-dir=<临时目录>` 保持同一 profile，
    先访问一个同源的 `_theme.html`（`localStorage.setItem('theme','light');location.replace('/scheduler')`），
    再截各页——用完把那个文件删掉，别留在 nginx 目录里。
-   遗留观感（不是 bug，未改）：亮色下顶栏 `.btn` 的浅灰底几乎与页面同色，`App.vue` 的全局样式
-   还是老的 `--bg/--text` 体系，没跟着 tokens 走。
+   遗留观感：`App.vue` 的全局样式还是老的 `--bg/--text` 体系，没跟着 tokens 走；亮色下
+   `.btn` 原本落到浏览器默认按钮色（浅灰，与白卡片几乎同色，像禁用），已在 App.vue 补
+   `[data-theme="light"] .btn:not(.btn-primary){background:var(--bg3)}`（暗色不受影响）。
 4. **ETF 分类的后续维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
    需要把代码追加到 `screener._STRATEGY_ETF`；新增纯宽基同理追加 `_BROAD_ETF`。
    未知 ETF 默认 `etf_sector`（防御档不放行），这是故意保守的方向。
