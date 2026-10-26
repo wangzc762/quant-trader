@@ -43,36 +43,36 @@
     <!-- 每日盈亏金额折线图 -->
     <div class="card chart-card">
       <div class="card-header">每日盈亏金额</div>
-      <div class="chart-wrap" v-if="daily.length">
+      <div class="chart-wrap" v-if="daily.length && hasPnl">
         <v-chart :option="dayPnlOption" autoresize />
       </div>
       <div v-else class="empty-state" style="padding:48px">
         <div class="empty-icon">◷</div>
-        暂无每日盈亏数据，请先执行价格同步
+        {{ daily.length ? '账户尚无盈亏变动（没有成交，曲线是一条零线）' : '暂无每日盈亏数据，请先执行价格同步' }}
       </div>
     </div>
 
     <!-- 每日盈亏百分比折线图 -->
     <div class="card chart-card">
       <div class="card-header">每日盈亏百分比</div>
-      <div class="chart-wrap" v-if="daily.length">
+      <div class="chart-wrap" v-if="daily.length && hasPnl">
         <v-chart :option="dayPnlPctOption" autoresize />
       </div>
       <div v-else class="empty-state" style="padding:48px">
         <div class="empty-icon">◷</div>
-        暂无数据
+        {{ daily.length ? '账户尚无盈亏变动' : '暂无数据' }}
       </div>
     </div>
 
     <!-- 累计盈亏曲线 -->
     <div class="card chart-card">
       <div class="card-header">累计盈亏</div>
-      <div class="chart-wrap" v-if="daily.length">
+      <div class="chart-wrap" v-if="daily.length && hasPnl">
         <v-chart :option="cumPnlOption" autoresize />
       </div>
       <div v-else class="empty-state" style="padding:48px">
         <div class="empty-icon">◷</div>
-        暂无数据
+        {{ daily.length ? '账户尚无盈亏变动' : '暂无数据' }}
       </div>
     </div>
 
@@ -209,6 +209,12 @@ const corr    = ref({})
 const refreshing = ref(false)
 
 const dailyReversed = computed(() => [...daily.value].reverse())
+
+// 全部为 0 时画出来是一条压在 0 轴上的直线 + 0~1 的假坐标，看着像坏了；
+// 这种情况直接给「尚无盈亏变动」的空态。
+const hasPnl = computed(() =>
+  daily.value.some(d => Math.abs(d.day_pnl) > 1e-9 || Math.abs(d.day_pnl_pct) > 1e-9 || Math.abs(d.cum_pnl) > 1e-9)
+)
 
 // 按标的类型拆的复盘：宽基/策略/行业 ETF 的三分类到底哪类更准，
 // 这里直接看（后端 signal_review.by_type 已经算好）。
