@@ -129,9 +129,11 @@ class LatestSchemaTest(unittest.TestCase):
         self.assertIn("execution", out)
 
     def test_new_payload_is_returned_as_is(self):
-        # 新口径要求 execution 与 by_regime 两个分块都在（2026-10-26 加的守卫）
+        # 新口径要求 execution / by_regime / by_type 三个分块都在
+        # （by_type 是 2026-10-26 加的类型分桶）
         out, rv = self._latest_with({"available": True, "execution": {},
-                                     "by_regime": {}, "scored": 24})
+                                     "by_regime": {}, "by_type": {},
+                                     "scored": 24})
         rv.assert_not_called()
         self.assertEqual(out["scored"], 24)
 

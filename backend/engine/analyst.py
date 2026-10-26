@@ -425,12 +425,18 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         analysis_date = date.today().isoformat()
     code = str(stock_code).split(".")[0].zfill(6)
 
+    # 类型判定这个函数里要用好几处（LLM 失败返回、正常返回都带 instrument_type）。
+    # 原来只在「instrument_type 为空」分支里 import，于是调用方带了类型时
+    # 照样把它标成函数局部名却从未赋值 —— 快速分析一失败就 UnboundLocalError，
+    # 报错路径本身再报错。提到最前面导入。
+    try:
+        from backend.engine.screener import _code_to_type
+    except Exception:  # pragma: no cover - screener 是底层依赖，理应可用
+        def _code_to_type(_code: str) -> str:  # type: ignore[misc]
+            return "stock"
+
     if instrument_type is None:
-        try:
-            from backend.engine.screener import _code_to_type
-            instrument_type = _code_to_type(code)
-        except Exception:
-            instrument_type = "stock"
+        instrument_type = _code_to_type(code)
 
     # ── 1. 技术面（8 因子投票，含资金流）──────────────────
     tech = {"score": 0.5, "summary": "", "signals": []}
