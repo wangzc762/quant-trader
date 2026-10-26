@@ -327,6 +327,23 @@ def _review_calibration() -> str:
             cited = True
             lines.append("- 你给的置信度与历史命中率的对应关系：" + "；".join(parts))
 
+        # 大盘档位拆分：同一套判断在防御日/非防御日的成绩可能反向。
+        # 不拆开，模型会把「防御日里普遍下跌」的差成绩归因到自己身上。
+        by_regime = r.get("by_regime") or {}
+        rd = by_regime.get("防御日") or {}
+        rn = by_regime.get("非防御日") or {}
+        if (int(rd.get("n") or 0) >= MIN_BUCKET_SAMPLES
+                and rd.get("hit_rate") is not None):
+            cited = True
+            line = (f"- 信号当日大盘处于**防御档**时，你给过的 "
+                    f"{int(rd.get('n') or 0)} 条买卖信号 5 日后命中率 "
+                    f"{round((rd.get('hit_rate') or 0) * 100)}%")
+            if (int(rn.get("n") or 0) >= MIN_BUCKET_SAMPLES
+                    and rn.get("hit_rate") is not None):
+                line += (f"；**非防御档** {int(rn.get('n') or 0)} 条命中率 "
+                         f"{round((rn.get('hit_rate') or 0) * 100)}%")
+            lines.append(line)
+
         # 命中率的统计口径：复盘把没成交的信号也按「假设全额成交」算了前向收益。
         # 如果直接把百分比摆给模型，它会把「从未发生的交易」当成自己的战绩。
         ex = r.get("execution") or {}

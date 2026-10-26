@@ -24,6 +24,11 @@ FORWARD_DAYS = 5           # 默认看 5 个交易日（一周）
 LOOKBACK_LIMIT = 600       # 最多复盘最近多少条信号
 CONF_BUCKETS = [(0.75, "高置信 ≥0.75"), (0.65, "中置信 0.65~0.75"),
                 (0.0, "低置信 <0.65")]
+REGIME_LABELS = {"defense": "防御日", "normal": "非防御日", "unknown": "档位未知"}
+
+
+def _regime_label(key: str) -> str:
+    return REGIME_LABELS.get(key, REGIME_LABELS["unknown"])
 
 
 def _empty_agg() -> dict:
@@ -69,6 +74,45 @@ def _forward_from_bars(df, signal_date: str, n: int):
     if base <= 0:
         return None
     return base, fwd, round((fwd / base - 1) * 100, 2)
+
+
+def _regime_map(df):
+    """沪深300 每根的「大盘档位」：收盘同时低于 MA20/MA60 记为防御日。
+
+    返回 (dates, flags)。用信号日当天及之前的数据算，不偷看未来。
+    """
+    if df is None or len(df) == 0 or "date" not in df.columns:
+        return [], []
+    dates = [str(x)[:10] for x in df["date"].tolist()]
+    closes = []
+    for v in df["close"].tolist():
+        try:
+            closes.append(float(v))
+        except (TypeError, ValueError):
+            closes.append(None)
+    flags = []
+    for i, c in enumerate(closes):
+        if c is None or i < 19:
+            flags.append(None)
+            continue
+        ma20 = sum(closes[i - 19:i + 1]) / 20
+        if i < 59:
+            flags.append(c < ma20)
+            continue
+        ma60 = sum(closes[i - 59:i + 1]) / 60
+        flags.append(c < ma20 and c < ma60)
+    return dates, flags
+
+
+def _regime_at(dates, flags, day: str) -> str:
+    """信号日所处档位；该日及之前没有可用 K 线时返回 unknown。"""
+    best = "unknown"
+    for d, f in zip(dates, flags):
+        if d > day:
+            break
+        if f is not None:
+            best = "defense" if f else "normal"
+    return best
 
 
 def _hit(action: str, ret_pct: float) -> bool | None:
@@ -124,6 +168,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
 
     # 基准：沪深300 同期收益。普涨日里「命中」没有信息量，跑赢指数才算数。
     bench_df = bars("IDX000300")
+    regime_dates, regime_flags = _regime_map(bench_df)
 
     hits, misses, skipped = [], [], 0
     hold_excluded = 0                    # 持有信号：不进置信度分档
@@ -131,6 +176,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
     by_mode: dict[str, dict] = {}        # 模式 → 汇总（模拟盘与实盘口径不同）
     by_exec: dict[str, dict] = {}        # 成交状态 → 汇总（命中率是否代表真实战绩）
+    by_regime: dict[str, dict] = {}      # 信号日大盘档位 → 汇总（防御日的买入到底值不值）
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
 
     for r in analyzed:
@@ -187,6 +233,9 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         # 平均收益只是大盘漂移，看起来像「低置信反而更准」。
         if is_hit is not None:
             aggs.append(by_bucket.setdefault(_bucket(conf), _empty_agg()))
+            aggs.append(by_regime.setdefault(
+                _regime_label(_regime_at(regime_dates, regime_flags, day)),
+                _empty_agg()))
         else:
             hold_excluded += 1
         for agg in aggs:
@@ -262,6 +311,11 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         },
         "by_confidence": {label: summarize(by_bucket[label])
                          for _, label in CONF_BUCKETS if label in by_bucket},
+        # 信号当日的大盘档位：同一个模型在防御日和非防御日的成绩可能完全不同，
+        # 混成一个命中率会把「防御日拦对了」和「选股没边际」混在一起看不清。
+        "by_regime": {label: summarize(by_regime[label])
+                      for label in ("防御日", "非防御日", "档位未知")
+                      if label in by_regime},
         # 模拟盘与实盘的标的池/仓位口径完全不同，混在一个命中率里会互相污染：
         # 至少让数字能按口径拆开看。
         "by_mode": {
