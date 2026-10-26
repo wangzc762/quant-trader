@@ -611,6 +611,9 @@ a { text-decoration:none; color:inherit; }
 .amber   { color:var(--amber); }
 
 .btn { display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:6px;font-size:13px;font-family:var(--font-ui);cursor:pointer;border:none;transition:all .2s;font-weight:500;letter-spacing:.3px; }
+/* 亮色下 `.btn` 没有自己的底色，会落到浏览器默认按钮色（浅灰），与白卡片几乎同色；
+   这里只补亮色的底，暗色仍走原生按钮色（tokens.css 里 color-scheme: dark） */
+[data-theme="light"] .btn:not(.btn-primary) { background: var(--bg3); }
 .btn-primary { background:var(--amber);color:#000; }
 .btn-primary:hover { filter:brightness(1.1);transform:translateY(-1px); }
 .btn-primary:disabled { opacity:.5;cursor:not-allowed;transform:none; }

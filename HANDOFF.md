@@ -88,13 +88,16 @@
    `candidates[*].instrument_type`（不是 `type`，候选里也没有 `sector`）和 `orders` 当天新行。
    如果 510880/512890/563020 出现在候选但仍 `decision_status=风控拦截`，先确认
    `_check_market_regime` 收到的 `instrument_type` 不是 None（old 进程/旧快照）。
-3. **前端视觉 QA（暗色已核，亮色未核）**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，
+3. **前端视觉 QA（暗色 + 亮色都已核）**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，
    构建产物已核、镜像已重建）。`tokens.css` 带两套主题值：暗色与原终端配色逐值对齐（观感不变），
-   亮色跟随基座。用 headless Chrome 对生产 8090 逐页截过：总览 / 信号 / 选股 / 任务中心 /
-   配置 / 交易 六页暗色渲染正常（路径路由，`/signals`、`/screening`、`/scheduler`、`/settings`、
-   `/trade`；`/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip，任务中心顶栏显示
-   `代码版本 63588b8`。**亮色主题只能在浏览器里手点灯泡切换后人工看**（headless 默认跟随
-   `localStorage.theme`，新 profile 必是暗色）。
+   亮色跟随基座。用 headless Chrome 对生产 8090 逐页截过两套主题：总览 / 信号 / 选股 /
+   任务中心 / 配置 / 交易 六页均正常（path 路由：`/signals`、`/screening`、`/scheduler`、
+   `/settings`、`/trade`；`/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip，任务中心
+   顶栏显示 `代码版本 63588b8`。亮色的复现方式：`--user-data-dir=<临时目录>` 保持同一 profile，
+   先访问一个同源的 `_theme.html`（`localStorage.setItem('theme','light');location.replace('/scheduler')`），
+   再截各页——用完把那个文件删掉，别留在 nginx 目录里。
+   遗留观感（不是 bug，未改）：亮色下顶栏 `.btn` 的浅灰底几乎与页面同色，`App.vue` 的全局样式
+   还是老的 `--bg/--text` 体系，没跟着 tokens 走。
 4. **ETF 分类的后续维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
    需要把代码追加到 `screener._STRATEGY_ETF`；新增纯宽基同理追加 `_BROAD_ETF`。
    未知 ETF 默认 `etf_sector`（防御档不放行），这是故意保守的方向。
