@@ -295,6 +295,46 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         logger.info("K线预取：%d/%d 只直接读库，未联网", hits, len(codes))
 
 
+def _etf_hist_preferred(symbol: str, start_fmt: str, end_fmt: str):
+    """ETF 日线：ETF 专用接口与通用 A 股接口各取一次，用日期更新的那支。
+
+    2026-10-26 实测：`fund_etf_hist_em` 对 510300/512890/159915/511090 全部
+    退到新浪（src=sina_etf），**当天这根永远缺**（17:35 还停在 10-23）；而通用
+    `stock_zh_a_hist` 走腾讯（src=tx）当天就有 10-26，重叠 33 天前复权中位偏差
+    0.0000%。K线晚一天会让次日盘前分析读到昨天的收盘，也会让盘后 warmup 把
+    三百多只 ETF 记成「今日K线未发布」、整个任务判 partial。
+    """
+    from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+
+    etf_df = stock_df = None
+    try:
+        etf_df = fund_etf_hist_em(symbol=symbol, period="daily",
+                                  start_date=start_fmt, end_date=end_fmt, adjust="qfq")
+    except Exception as e:
+        logger.info("ETF 专用K线失败 %s: %s", symbol, str(e)[:80])
+    try:
+        stock_df = stock_zh_a_hist(symbol=symbol, period="daily",
+                                   start_date=start_fmt, end_date=end_fmt, adjust="qfq")
+    except Exception as e:
+        logger.info("A股通用K线失败 %s: %s", symbol, str(e)[:80])
+
+    def _last(df) -> str:
+        if df is None or getattr(df, "empty", True) or "日期" not in getattr(df, "columns", ()):
+            return ""
+        try:
+            return str(df["日期"].iloc[-1])[:10]
+        except Exception:
+            return ""
+
+    last_etf, last_stock = _last(etf_df), _last(stock_df)
+    if last_stock and last_stock > last_etf:
+        logger.debug("%s 通用接口更新（%s > %s），用通用接口", symbol, last_stock, last_etf)
+        return stock_df
+    if last_etf:
+        return etf_df
+    return stock_df
+
+
 def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
                                instrument_type: str | None = None):
     """获取指定日期范围的完整K线并写入缓存。"""
@@ -346,10 +386,9 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
 
     df = None
     try:
-        from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+        from backend.engine.akshare_client import stock_zh_a_hist
         if _is_etf_type(instrument_type):
-            df = fund_etf_hist_em(symbol=symbol, period="daily",
-                                  start_date=start_fmt, end_date=end_fmt, adjust="qfq")
+            df = _etf_hist_preferred(symbol, start_fmt, end_fmt)
         else:
             df = stock_zh_a_hist(symbol=symbol, period="daily",
                                  start_date=start_fmt, end_date=end_fmt, adjust="qfq")
@@ -457,10 +496,9 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             return _norm_date_col(_fetch_daily_bars_baostock(symbol, from_date, end)), "bs"
 
         try:
-            from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+            from backend.engine.akshare_client import stock_zh_a_hist
             if _is_etf_type(instrument_type):
-                df = fund_etf_hist_em(symbol=symbol, period="daily",
-                                      start_date=from_date, end_date=end, adjust="qfq")
+                df = _etf_hist_preferred(symbol, from_date, end)
             else:
                 df = stock_zh_a_hist(symbol=symbol, period="daily",
                                      start_date=from_date, end_date=end, adjust="qfq")
