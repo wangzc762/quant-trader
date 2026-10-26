@@ -1,15 +1,16 @@
 # 交接说明（2026-10-26 18:1x 更新）
 
 ## 现状
-- 生产：`192.168.2.37`，代码 `5a14dcf`，四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
-- 本轮已上线 10 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
+- 生产：`192.168.2.37`，代码 `aba3d1b`，四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
+- 本轮已上线 12 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
   `63588b8`（qbot 另一条 K 线取数路径漏改，策略 ETF 会走个股接口），
   以及盘后流水线那批：`8d2cda5`（预热按交易日判「今天没发布」，回填按当前名单判齐）、
   `9bee1dd`（测试跟随新判据）、`999754e`（ETF 日线用日期更新的源）、
-  `5a14dcf`（ETF 跨源基准不一致时整段切源）。
-- 全量测试（容器内）：`Ran 1777 tests … OK (skipped=24)`。
+  `5a14dcf`（ETF 跨源基准不一致时整段切源）、
+  `7f5c365` + `aba3d1b`（日报把盘后数据缺口升成 `data_quality` 字段并据此判 partial）。
+- 全量测试（容器内）：`Ran 1785 tests … OK (skipped=24)`。
 - 用户交代：**判断权全部托管给实现方**（“以后都需要你自己判断，你自己做主，全部托管于你”），
   所以原「优先级 4 等用户拍板」的事项已自行决定并落地，见下。
 
@@ -111,7 +112,23 @@
 - 结论：要么给 ETF 换成手率来源、要么明确摘掉这把尺子；本轮只记录，不擅自加功能。
 - 已回填 basic（122 个日期 × 62 只）与 chip 现算的 122 行；`relevant_codes` 429 只（367 ETF + 62 非 ETF）。
 
-## 待续
+### 2.4 日报把「数据缺口」翻译成人话并判 partial（`7f5c365`、`aba3d1b`）
+以前 `daily_report` 只看任务状态：15:25 的 `post_market_data` 记一条 partial 就过去了，
+`bar_warmup` 的「122 只 stalled / 2 只 failed」、metrics 只剩 2 行这些数字只活在阶段 detail 里，
+没人点开就看不见。现在日报 summary 多一个 `data_quality`：
+
+- `bars`：{status,ok,failed,pending,stalled,newest,failed_codes}，失败名单会从二次编码的字符串解开；
+- `metrics`：{date, coverage, warnings}，`coverage` 里任一 kind `stored<expected` 会写一条
+  「xxx 指标覆盖 a/b」；
+- news/chip/etf_share 阶段非 succeeded 会写「{stage} 阶段 {status}」。
+- 判级：原来只有任务失败/缺失才 partial；现在日线 `failed>0` 或任一「覆盖」告警也判 partial。
+  即「任务都跑完了但数据没到齐」不再伪装成 succeeded。
+- 生产实测（10-26 17:xx 直接调 `job_defs._job_daily_report({})`）：status partial，
+  warnings `['日线未补齐 2 只']`，bars 的 `failed_codes` 是
+  `['600519(停在 2026-10-23)', '000858(停在 2026-10-23)']`。
+- 测试：`backend/tests/test_daily_report_quality.py` 8 条（二次编码、缺块、覆盖不足、健康态、
+  日报 partial/succeeded 边界）。
+
 
 1. **盯 10-27 08:52 盘前**：`signals` 应首次出现非空 `instrument_type`；有持仓时才有 `holding_*`。
    复盘 `by_type` 会开始出现「策略ETF」桶。
@@ -144,6 +161,10 @@
    给 ETF 补 K 线 + 换手率（`fund_daily` 有 turnover_rate）再跑月检；或者把「筹码分布」从
    评分口径里显式摘掉、只留指标展示。任何一条都要先看 `chip_signal_meta` 与
    `screening.factor_weights.筹码分布` 的实际值，别只看 `chip_ingest` 的「算出 N 只」。
+8. **日报 partial 的含义变了**：`daily_report` 现在会因「任务跑完但数据没到齐」判 partial。
+   看到它 partial 先读 `summary.data_quality`：`bars.failed_codes` / `metrics.coverage`。
+   例：10-26 是 600519/000858 停在 10-23（自选股那个冷门源没回补），不影响 ETF 口径，
+   但按新判据就该显示 partial —— 这是有意为之，不是回归。
 
 ## 常用操作
 ```bash
