@@ -72,11 +72,12 @@ class RegimeTest(unittest.TestCase):
         self.assertEqual(r["position_scale"], 1.0)
 
     def test_downtrend_is_defensive(self):
-        """持续下跌：跌破两条均线，应停止新开仓。"""
+        """持续下跌：跌破两条均线，禁止新开仓（宽基指数 ETF 例外，半仓）。"""
         r = self._run([4000 - i * 8 for i in range(90)])
         self.assertEqual(r["regime"], "防御")
         self.assertFalse(r["allow_buy"], "大盘转熊必须停开仓")
-        self.assertEqual(r["position_scale"], 0.0)
+        self.assertTrue(r["allow_buy_broad"], "防御档仍放行宽基指数 ETF")
+        self.assertEqual(r["position_scale"], 0.5)
 
     def test_deep_drawdown_is_defensive(self):
         """先涨后急跌：即便还没跌破均线，深回撤也要转防御。"""

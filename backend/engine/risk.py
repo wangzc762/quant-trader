@@ -68,7 +68,8 @@ class RiskEngine:
 
         # 5. 大盘择时：市场整体转弱时不开新仓（卖出/止损不受影响）
         if signal.action == Action.BUY:
-            ok, why = self._check_market_regime()
+            ok, why = self._check_market_regime(
+                getattr(signal, "instrument_type", None))
             if not ok:
                 return False, why
 
@@ -94,12 +95,19 @@ class RiskEngine:
             logger.info("停牌检查不可用，本次放行: %s", str(e)[:80])
             return True, None
 
-    def _check_market_regime(self) -> tuple[bool, str | None]:
+    def _check_market_regime(self,
+                             instrument_type: str | None = None) -> tuple[bool, str | None]:
         """大盘转弱时不开新仓。
 
         八个技术因子都是个股维度的，看不到「整个市场在跌」。A股个股与大盘
         相关性高，大盘转熊时再好的个股信号胜率也会塌。取不到指数数据时放行
         —— 数据缺失不该变成交易禁令。
+
+        防御档例外（2026-10-26 用户决定）：防御时**允许买宽基指数 ETF**，
+        仓位按 position_scale（防御档 0.5）打折；行业/主题 ETF 与个股仍然禁
+        新开仓。理由是一刀切会让组合在下跌年里彻底空转（10-12~10-23 实盘
+        连续「选出 15 只、可买 15 只、零成交」），而宽基 ETF 本身就是对市场
+        整体的暴露，挡它等于挡掉「半仓跟随指数」这条最低限度的配置路径。
         """
         try:
             from backend.engine.market_regime import get_regime
@@ -108,6 +116,9 @@ class RiskEngine:
             logger.info("大盘择时不可用，本次不做市场过滤: %s", str(e)[:80])
             return True, None
         if not r.get("allow_buy", True):
+            broad_only = bool(r.get("allow_buy_broad"))
+            if broad_only and (instrument_type or "") == "etf_broad":
+                return True, None
             return False, f"大盘{r['regime']}：{r['reason']}"
         return True, None
 
@@ -259,7 +270,9 @@ class RiskEngine:
 
         # 6. 大盘择时：市场转弱时不开新仓。
         #    这条原来只在模拟盘那边有，实盘漏了 —— 而实盘才是真金白银。
-        ok, why = self._check_market_regime()
+        #    与模拟盘同口径：防御档仍允许宽基指数 ETF 半仓（2026-10-26）。
+        ok, why = self._check_market_regime(
+            getattr(signal, "instrument_type", None))
         if not ok:
             return False, why
 
