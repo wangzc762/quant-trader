@@ -31,11 +31,25 @@ class LessonLinesTest(unittest.TestCase):
     def test_empty_result_has_no_lessons(self):
         self.assertEqual(_lesson_lines(_result()), [])
 
-    def test_skipped_samples_come_first(self):
-        out = _lesson_lines(_result(skipped=12))
+    def test_missing_bars_come_first(self):
+        out = _lesson_lines(_result(missing=12, skipped=12))
         self.assertEqual(out[0]["tone"], "warn")
-        self.assertIn("缺 K 线被跳过", out[0]["text"])
+        self.assertIn("缺 K 线", out[0]["text"])
         self.assertIn("12", out[0]["text"])
+
+    def test_pending_signals_are_not_a_data_defect(self):
+        # 最近几天发的信号本来就没走满 5 个交易日 —— 要说「等数据齐」，
+        # 不能说「缺 K 线」，否则看板上会长期挂一条假的数据缺陷。
+        out = _lesson_lines(_result(pending=30, missing=0, skipped=30))
+        self.assertEqual(out[0]["tone"], "info")
+        self.assertIn("还没走满 5 个交易日", out[0]["text"])
+        self.assertNotIn("缺 K 线", out[0]["text"])
+
+    def test_old_snapshot_without_split_still_warns(self):
+        # 旧快照只有 skipped 没有 missing/pending：按数据缺陷处理，别静默。
+        out = _lesson_lines(_result(skipped=8))
+        self.assertEqual(out[0]["tone"], "warn")
+        self.assertIn("8", out[0]["text"])
 
     def test_bad_buy_hit_rate_is_not_dressed_up(self):
         # 命中率不到一半时必须说「没显出边际」，不能只说「平均收益是正的」。

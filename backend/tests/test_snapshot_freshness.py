@@ -65,9 +65,19 @@ class LatestSnapshotGuardTest(unittest.TestCase):
                             "by_regime": {}, "by_type": {}, "blocked": {}})
         rev.assert_called_once()
 
+    def test_old_schema_version_triggers_recompute(self):
+        # 分块都在、也没过期，但口径版本旧：skipped 还没拆成 pending/missing，
+        # 那时候的结论会把「信号发得太近」说成「K 线缺失」。
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 1,
+               "generated_at": "2999-01-01T00:00:00+08:00"}
+        out, rev, _ = _run(doc)
+        rev.assert_called_once()
+        self.assertTrue(out.get("recomputed"))
+
     def test_complete_fresh_doc_is_returned_as_is(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {}, "lessons": [],
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
                "generated_at": "2999-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_not_called()
@@ -75,14 +85,14 @@ class LatestSnapshotGuardTest(unittest.TestCase):
 
     def test_expired_doc_triggers_recompute(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {}, "lessons": [],
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
                "generated_at": "2020-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_called_once()
 
     def test_unparsable_timestamp_is_treated_as_fresh(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {}, "lessons": [],
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
                "generated_at": "not-a-date"}
         _, rev, _ = _run(doc)
         rev.assert_not_called()

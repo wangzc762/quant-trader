@@ -9,8 +9,8 @@ import unittest
 
 import pandas as pd
 
-from backend.engine.signal_review import (_forward_from_bars, _hit, _bucket,
-                                          _is_analysis_signal)
+from backend.engine.signal_review import (_forward_from_bars, _forward_gap, _hit,
+                                          _bucket, _is_analysis_signal)
 
 
 def _bars(closes):
@@ -53,6 +53,67 @@ class ForwardReturnTest(unittest.TestCase):
     def test_empty_bars(self):
         self.assertIsNone(_forward_from_bars(None, "2026-08-01", 5))
         self.assertIsNone(_forward_from_bars(_bars([]), "2026-08-01", 5))
+
+
+class ForwardGapTest(unittest.TestCase):
+    """复盘 skipped 的原因要拆开：还没走满 N 日 ≠ K 线缺失。
+
+    2026-10-26 生产实测：38 条被跳过的信号里 35 条是最近两三天才发的
+    （没走满 5 个交易日），只有 3 条是真的没有 K 线（7 月的信号，标的已退市）。
+    混成一句「缺 K 线」会让人以为数据链又断了。
+    """
+
+    def test_recent_signal_is_pending(self):
+        # 库里最后一根就是信号日：未来 0 根，还需等 5 个交易日
+        df = _bars([10, 11, 12])
+        self.assertEqual(_forward_gap(df, "2026-08-03", 5), "pending")
+
+    def test_no_bars_is_missing(self):
+        self.assertEqual(_forward_gap(None, "2026-08-01", 5), "missing")
+        self.assertEqual(_forward_gap(_bars([]), "2026-08-01", 5), "missing")
+
+    def test_signal_before_first_bar_with_short_history_is_pending(self):
+        # 信号日早于库里第一根、且库里只有 2 根：仍属于「没走满」
+        self.assertEqual(_forward_gap(_bars([10, 11]), "2026-01-01", 5), "pending")
+
+    def test_enough_history_is_not_pending(self):
+        self.assertEqual(_forward_gap(_bars(list(range(1, 21))), "2026-08-01", 5), "missing")
+
+
+class ReviewSkipSplitTest(unittest.TestCase):
+    """review 层面把 skipped 拆成 pending / missing。"""
+
+    def test_recent_signal_counts_as_pending(self):
+        from unittest import mock
+
+        from backend.engine import bar_store, signal_review
+        bars = pd.DataFrame({
+            "date": [f"2026-08-{d:02d}" for d in range(1, 21)],
+            "close": [10 + i * 0.1 for i in range(20)],
+        })
+        rows = [{"stock_code": "600000", "action": "买入", "confidence": 0.8,
+                 "created_at": "2026-08-20 09:00:00",
+                 "reasoning": "[快速分析] 技术评分 0.6"}]
+        with mock.patch("backend.storage.list_signals", return_value=rows), \
+                mock.patch.object(bar_store, "load_bars", return_value=bars):
+            out = signal_review.review(days=5, limit=100, save=False)
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(out["pending"], 1)
+        self.assertEqual(out["missing"], 0)
+
+    def test_no_bars_counts_as_missing(self):
+        from unittest import mock
+
+        from backend.engine import bar_store, signal_review
+        rows = [{"stock_code": "600000", "action": "买入", "confidence": 0.8,
+                 "created_at": "2026-08-05 09:00:00",
+                 "reasoning": "[快速分析] 技术评分 0.6"}]
+        with mock.patch("backend.storage.list_signals", return_value=rows), \
+                mock.patch.object(bar_store, "load_bars", return_value=None):
+            out = signal_review.review(days=5, limit=100, save=False)
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(out["pending"], 0)
+        self.assertEqual(out["missing"], 1)
 
 
 class HitTest(unittest.TestCase):

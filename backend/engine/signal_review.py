@@ -76,6 +76,20 @@ def _forward_from_bars(df, signal_date: str, n: int):
     return base, fwd, round((fwd / base - 1) * 100, 2)
 
 
+def _forward_gap(df, signal_date: str, n: int) -> str:
+    """`_forward_from_bars` 返回 None 的原因：pending 还是 missing。
+
+    盘后复盘跑在收盘后，最近几天发出的信号本来就没走满 N 个交易日；把它们
+    和「K 线根本没有」（新股、退市、ETF 没历史）混成一个 skipped，会让
+    覆盖率看起来比实际更差，也把「等几天就会自动计入」说成数据缺陷。
+    """
+    if df is None or len(df) == 0 or "date" not in df.columns:
+        return "missing"
+    dates = df["date"].astype(str)
+    after = int((dates > signal_date).sum())
+    return "pending" if after < n else "missing"
+
+
 def _regime_map(df):
     """沪深300 每根的「大盘档位」：收盘同时低于 MA20/MA60 记为防御日。
 
@@ -218,11 +232,22 @@ def _lesson_lines(result: dict) -> list[dict]:
     hold = overall.get("hold") or {}
     analyzed = result.get("analyzed") or 0
     skipped = result.get("skipped") or 0
+    pending = result.get("pending") or 0
+    missing = result.get("missing")
+    if missing is None:                  # 旧快照没有拆分，按整体 skipped 处理
+        missing = skipped
 
-    if skipped and analyzed and skipped >= 3:
-        out.append({"tone": "warn", "text": (
-            f"{skipped} 条信号缺 K 线被跳过（多为新上市 ETF），"
-            f"统计只覆盖 {max(analyzed - skipped, 0)} 条，结论要打折看")})
+    if analyzed and (pending + missing) >= 3:
+        covered = max(analyzed - pending - missing, 0)
+        if missing >= 3:
+            out.append({"tone": "warn", "text": (
+                f"{missing} 条信号缺 K 线（新股/退市/无历史），"
+                f"统计只覆盖 {covered} 条，结论要打折看")})
+        elif pending:
+            n_days = result.get("days") or 5
+            out.append({"tone": "info", "text": (
+                f"{pending} 条信号还没走满 {n_days} 个交易日（最近几天发的），"
+                f"走满后自动计入；当前覆盖 {covered} 条")})
 
     blocked = result.get("blocked") or {}
     if blocked.get("n"):
@@ -317,6 +342,8 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     regime_dates, regime_flags = _regime_map(bench_df)
 
     hits, misses, skipped = [], [], 0
+    pending = 0                          # 还没走满 N 个交易日（不是数据缺陷）
+    missing = 0                          # K 线缺失/太短（数据缺陷）
     hold_excluded = 0                    # 持有信号：不进置信度分档
     by_action: dict[str, dict] = {}      # 动作 → 汇总
     by_bucket: dict[str, dict] = {}      # 置信度档 → 汇总
@@ -343,6 +370,10 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         got = _forward_from_bars(bars(code), day, days)
         if got is None:
             skipped += 1
+            if _forward_gap(bars(code), day, days) == "pending":
+                pending += 1
+            else:
+                missing += 1
             continue
         base, fwd, ret = got
         bench_ret = None
@@ -530,11 +561,14 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
 
     result = {
         "available": True,
+        "schema_version": SCHEMA_VERSION,
         "days": days,
         "computed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "analyzed": len(analyzed),
         "scored": total,
         "skipped": skipped,
+        "pending": pending,      # 还没走满 days 个交易日（会自动计入）
+        "missing": missing,      # K 线缺失/太短（数据缺陷）
         "overall": {
             "hit_rate": round(len(hits) / total, 3) if total else None,
             "avg_ret_pct": round(sum(r["ret_pct"] for r in scored) / total, 2)
@@ -617,6 +651,9 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
 
 
 REQUIRED_BLOCKS = ("execution", "by_regime", "by_type", "blocked", "lessons")
+# 口径版本：字段含义变了（而不只是多了个分块）就自增，逼旧快照重算一次。
+# 2 = skipped 拆成 pending（没走满 N 日）/ missing（K 线缺失）。
+SCHEMA_VERSION = 2
 REFRESH_AFTER_DAYS = 2
 
 
@@ -659,6 +696,10 @@ def latest() -> dict:
         missing = [k for k in REQUIRED_BLOCKS if k not in doc]
         if doc.get("available") and missing:
             logger.info("信号复盘落库缺分块 %s，现场重算", missing)
+            return review()
+        if doc.get("available") and int(doc.get("schema_version") or 0) < SCHEMA_VERSION:
+            logger.info("信号复盘快照口径过旧（v%s < v%s），现场重算",
+                        doc.get("schema_version"), SCHEMA_VERSION)
             return review()
         if doc.get("available") and _snapshot_expired(doc):
             logger.info("信号复盘落库已过期（>%s 天），现场重算",
