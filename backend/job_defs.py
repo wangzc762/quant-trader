@@ -883,7 +883,8 @@ def _data_quality_from_run(run: dict | None) -> tuple[dict, list[str]]:
     bars = _run_stage_detail(run, "bar_warmup")
     if bars:
         quality["bars"] = {k: bars.get(k) for k in
-                           ("status", "ok", "failed", "pending", "stalled", "newest")}
+                           ("status", "ok", "failed", "pending", "waiting",
+                            "stalled", "newest")}
         if bars.get("failed"):
             failed_codes = bars.get("failed_codes") or []
             if isinstance(failed_codes, str):

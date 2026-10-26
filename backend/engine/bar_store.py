@@ -676,7 +676,7 @@ def warmup(years: int = 3, refresh_stored: bool = True,
         time.sleep(0.1)          # 控速，别把行情源打限流
 
     # 库里其它标的（历次选股候选、图表按需拉的）只需补到最新，不用回填多年
-    refreshed = stalled = 0
+    refreshed = stalled = waiting = 0
     if refresh_stored:
         c = _coll()
         try:
@@ -703,27 +703,36 @@ def warmup(years: int = 3, refresh_stored: bool = True,
             _, now_last, _ = coverage(code)
             if now_last != last:
                 refreshed += 1
+            elif _today_bars_pending(now_last):
+                # 15:25 跑盘后时，库里的候选十有八九都停在上一交易日 ——
+                # 这是等发布，不是行情源卡住。以前全记 stalled，日报于是
+                # 每天显示「122 只停滞」，真正的停滞反而看不出来。
+                waiting += 1
             else:
                 stalled += 1
             time.sleep(0.1)
 
     s = stats()
-    logger.info("K线预热完成：%d 成功 %d 失败 %d 待发布，候选补齐 %d 只（%d 只未更新），库存 %d 条",
-                done, failed, pending, refreshed, stalled, s.get("bars", 0))
+    logger.info("K线预热完成：%d 成功 %d 失败 %d 待发布，候选补齐 %d 只"
+                "（%d 只等发布 / %d 只未更新），库存 %d 条",
+                done, failed, pending, refreshed, waiting, stalled, s.get("bars", 0))
     msg = f"预热完成：{done} 只成功，{failed} 只失败"
     if pending:
         msg += f"，{pending} 只等今日日线发布（16:30 前属正常）"
     if refreshed:
         msg += f"，另补齐 {refreshed} 只候选"
+    if waiting:
+        msg += f"（{waiting} 只候选等今日日线发布）"
     if stalled:
         msg += f"（{stalled} 只未更新，常见原因：行情源限流降级、停牌或已退市）"
 
     # ok 必须反映「跟踪的标的里有没有补不上」：以前永远返回 True，于是
     # 2026-10-20 那次「0 只成功、2 只失败」在台账里照样是 succeeded，
-    # 数据缺口被记成健康。refreshed/stalled 只是顺带补的候选，不计入判定。
+    # 数据缺口被记成健康。refreshed/waiting/stalled 只是顺带补的候选，不计入判定。
     ok = failed == 0
     result = {"ok": ok, "warmed": done, "failed": failed, "pending": pending,
-              "refreshed": refreshed, "stalled": stalled, "message": msg, **s}
+              "refreshed": refreshed, "waiting": waiting, "stalled": stalled,
+              "message": msg, **s}
     if pending:
         result["pending_codes"] = pending_codes[:10]
     if not ok:

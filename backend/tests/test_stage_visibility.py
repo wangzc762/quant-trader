@@ -168,6 +168,39 @@ class WarmupHonestyTest(unittest.TestCase):
         self.assertIn("无标的可预热", out["message"])
 
 
+class WarmupWaitingTest(unittest.TestCase):
+    """15:25 盘后跑预热：候选停在上一交易日是「等发布」，不是「停滞」。
+
+    2026-10-26 实测：bar_warmup 报「122 只未更新」，日报据此写「日线源停滞
+    122 只（多为停牌/退市）」—— 其实那 122 只只是当天的日线还没发布。
+    """
+
+    def test_candidate_stuck_on_prev_close_is_waiting_not_stalled(self):
+        class _Coll:
+            def distinct(self, key):
+                return ["510880"]
+
+        with mock.patch("backend.config.get_watchlist",
+                        return_value=[{"code": "600519", "type": "stock"}]), \
+             mock.patch("backend.mysql_db.get_holdings", return_value=[]), \
+             mock.patch.object(bar_store, "coverage",
+                               return_value=("2020-01-01", "2026-10-23", 100)), \
+             mock.patch.object(bar_store, "is_fresh", return_value=False), \
+             mock.patch.object(bar_store, "stats", return_value={"bars": 1}), \
+             mock.patch.object(bar_store, "_coll", return_value=_Coll()), \
+             mock.patch.object(bar_store, "_unsettled_today", return_value=[]), \
+             mock.patch.object(bar_store, "_today_bars_pending",
+                               return_value=True), \
+             mock.patch("backend.engine.qbot_strategies."
+                        "_fetch_daily_bars", return_value=None), \
+             mock.patch("backend.engine.qbot_strategies."
+                        "_fetch_daily_bars_extended", return_value=None):
+            out = bar_store.warmup(years=1, max_refresh=5)
+        self.assertEqual((out["waiting"], out["stalled"]), (1, 0))
+        self.assertIn("等今日日线发布", out["message"])
+        self.assertTrue(out["ok"])
+
+
 class ChipVisibilityTest(unittest.TestCase):
     """筹码汇集：一只都算不出来时必须报失败并给出补救办法。
 
