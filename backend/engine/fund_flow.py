@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 _cache: dict[str, tuple] = {}     # symbol -> (df | None, ts)
 _cache_lock = threading.Lock()
 _CACHE_TTL = 3600                 # 资金流数据缓存 1 小时
+_ETF_WARNED: set[str] = set()      # 已经报过「ETF 无资金流」的代码（每次进程一次）
 
 _PCT_COL = "主力净流入-净占比"
 _AMT_COL = "主力净流入-净额"
@@ -211,7 +212,16 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
     # ETF 兜底：资金流接口都是个股口径，不覆盖 ETF。用重仓股加权算 ——
     # ETF 本来就是一篮子股票，它的成分股在被主力买还是卖，就是它的资金面。
     if str(symbol)[:2] in ("51", "56", "58", "15", "16"):
-        return _etf_flow_from_constituents(symbol, as_of_date)
+        flow = _etf_flow_from_constituents(symbol, as_of_date)
+        if flow is None:
+            # 这条以前完全静默：ETF 的资金流因子对绝大多数候选都取不到，
+            # 组合分里就少了一票，而台账上看不出任何异常。每只 ETF 只报一次。
+            if symbol not in _ETF_WARNED:
+                _ETF_WARNED.add(symbol)
+                logger.warning(
+                    "ETF %s 无主力资金流数据（东财个股口径不覆盖 ETF，成分股也"
+                    "不在指标库里）—— 该因子不参与投票", symbol)
+        return flow
     return None
 
 

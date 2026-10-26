@@ -169,20 +169,28 @@ def save_signal(s: dict) -> int:
         cur = conn.execute("""
             INSERT INTO signals(stock_code,action,target_price,confidence,
                                 risk_score,reasoning,passed_risk,reject_reason,
+                                instrument_type,
                                 candidate_name,candidate_type,candidate_score,candidate_price,
                                 candidate_reason,candidate_detail,candidate_amount,
                                 candidate_quantity,candidate_weight_pct,available_cash,
+                                holding_cost,holding_quantity,holding_pnl_pct,
+                                holding_weight_pct,holding_name,
                                 final_amount,final_quantity,decision_stage,decision_status,
                                 decision_reason,umpire,batch,mode,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
+              s.get("instrument_type"),
               s.get("candidate_name"), s.get("candidate_type"), s.get("candidate_score"),
               s.get("candidate_price"), s.get("candidate_reason"),
               _json_or_none(s.get("candidate_detail")), s.get("candidate_amount"),
               s.get("candidate_quantity"), s.get("candidate_weight_pct"),
-              s.get("available_cash"), s.get("final_amount"), s.get("final_quantity"),
+              s.get("available_cash"),
+              s.get("holding_cost"), s.get("holding_quantity"),
+              s.get("holding_pnl_pct"), s.get("holding_weight_pct"),
+              s.get("holding_name"),
+              s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
               _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"), _now()))
         return cur.lastrowid
@@ -317,6 +325,11 @@ def _ensure_signal_columns(conn):
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()}
     columns = {
         "mode": "TEXT DEFAULT 'sim'",
+        # 标的类型（stock / etf_broad / etf_sector / bond_convert）。
+        # 风控的「防御档只放行宽基 ETF」例外就靠它判断，但它原来只活在内存里：
+        # `save_signal` 的 INSERT 没有这一列，台账/API/复盘读回来永远是 NULL，
+        # 事后无法回答「这条买入信号当时按什么类型判的」。
+        "instrument_type": "TEXT",
         "candidate_name": "TEXT",
         "candidate_type": "TEXT",
         "candidate_score": "REAL",
@@ -336,6 +349,14 @@ def _ensure_signal_columns(conn):
         "batch": "TEXT",
         "exec_status": "TEXT",
         "exec_reason": "TEXT",
+        # 实盘信号携带的持仓上下文。`_enrich_signal_decision` 一直在往里写，
+        # 但表里没有这些列、INSERT 也没有它们 —— routes.py 里
+        # `s.get("holding_name")` 这个兜底从来没取到过值。
+        "holding_cost": "REAL",
+        "holding_quantity": "INTEGER",
+        "holding_pnl_pct": "REAL",
+        "holding_weight_pct": "REAL",
+        "holding_name": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

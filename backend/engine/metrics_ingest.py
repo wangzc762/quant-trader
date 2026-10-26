@@ -40,6 +40,49 @@ SUSPEND_FETCH_ID = "suspend_fetch"
 # 行并不等于数据源没应答，判断保护是否生效要用这个数。
 _RAW_MARKET: dict[str, int] = {}
 
+# ETF 代码前缀（场内基金）。
+ETF_PREFIXES = ("51", "56", "58", "15", "16")
+# 为「要下决策的 ETF」展开成分股的上限。每只冷启动要 8~12 秒（有 Mongo
+# 缓存后是毫秒级），一期选股候选通常 15 只，留这个上限是为了防止某次候选
+# 异常膨胀时把 07:30 的任务拖成十几分钟。
+MAX_CANDIDATE_ETFS = 25
+
+
+def is_etf_code(code) -> bool:
+    return str(code or "").split(".")[0].zfill(6)[:2] in ETF_PREFIXES
+
+
+def _analysis_etf_codes(limit: int = MAX_CANDIDATE_ETFS) -> set[str]:
+    """最近一期选股候选里的 ETF。
+
+    这批才是真的要下决策的标的。以前成分股只按「持仓 + 自选」展开，而
+    实盘/模拟盘的候选全是 ETF（2026-10 实测 15 只候选 15 只 ETF）、持仓
+    与自选里一只 ETF 都没有 —— 于是成分股从来没进过指标库，ETF 的
+    「主力资金流」因子（`fund_flow._etf_flow_from_constituents`，要求至少
+    3 只有数据的成分股）对每一只候选都返回 None，整条因子等于不存在。
+
+    这里只读库、不发请求；拿不到候选就返回空集，不影响原有名单。
+    """
+    out: set[str] = set()
+    try:
+        from backend.db import get_db
+        db = get_db()
+        if db is None:
+            return out
+        for mode in ("sim", "real"):
+            doc = db["screening_results"].find_one(
+                {"mode": mode}, sort=[("screened_at", -1)])
+            for c in (doc or {}).get("candidates") or []:
+                code = str(c.get("code") or "").split(".")[0].zfill(6)
+                itype = str(c.get("instrument_type") or "")
+                if code.isdigit() and (itype.startswith("etf") or is_etf_code(code)):
+                    out.add(code)
+                if len(out) >= limit:
+                    return out
+    except Exception as e:
+        logger.debug("读取选股候选 ETF 失败: %s", e)
+    return out
+
 
 def _baseline() -> set[str]:
     try:
@@ -131,15 +174,22 @@ def relevant_codes(with_status: bool = False):
         complete = False
     codes |= core
 
-    # ETF 成分股：只展开持仓和自选里的 ETF。
+    # ETF 成分股：展开持仓、自选，以及**最近一期选股候选**里的 ETF。
     #
     # 不能对 K线库里所有 ETF 都展开 —— 选股器历次分析过的候选都在库里，
     # 实测 90 只标的里 85 只形似 ETF，每只查成分股要 8~12 秒，冷启动就是
-    # 850 秒（还会顺带把八百多只成分股拉进收集范围）。而真正需要成分股
-    # 资金流的是持仓那几只，选股候选只是过一眼。
-    # 成分股走东财直连。
+    # 850 秒（还会顺带把八百多只成分股拉进收集范围）。但「一期候选」是有界
+    # 的（15 只左右）：它们才是真要买的那批，成分股资金流只为它们准备。
+    # 成分股走东财直连 + Mongo 缓存。
     from backend.engine import company_news
-    for c in [x for x in core if x[:2] in ("51", "56", "58", "15", "16")]:
+    expand = {c for c in core if is_etf_code(c)}
+    extra = _analysis_etf_codes() - expand
+    if extra:
+        logger.info("为选股候选 ETF 展开成分股：%d 只（%s）",
+                    len(extra), "、".join(sorted(extra)[:8]))
+    expand |= extra
+    codes |= expand             # 要分析的 ETF 本身也在名单里
+    for c in sorted(expand):
         try:
             holds = company_news.etf_constituents(c, top=10)
         except Exception as e:
@@ -294,6 +344,28 @@ def ingest_day(date: str | None = None) -> dict:
                         f"（上游返回空或全是关注名单外的标的）")
     else:
         out["ok"] = True
+    # 覆盖率：fund_flow / basic 都是 Tushare 个股口径，ETF 永远不会出现在
+    # 返回里。关注名单里 369 只有 366 只是 ETF，于是每天「取到 2 入库 2」也
+    # 判 succeeded —— 台账上完全看不出 99% 的标的没有任何指标。ETF 的资金流
+    # 靠成分股加权（fund_flow._etf_flow_from_constituents），所以这里只拿
+    # 非 ETF 标的当分母。
+    coverage: dict[str, dict] = {}
+    try:
+        universe = {c for c in relevant_codes() if not is_etf_code(c)}
+        for kind in ("fund_flow", "basic"):
+            item = out.get(kind)
+            if not isinstance(item, dict) or "入库" not in item:
+                continue
+            got = int(item["入库"])
+            coverage[kind] = {"stored": got, "expected": len(universe)}
+            if universe and got < len(universe) * 0.5:
+                out.setdefault("warnings", []).append(
+                    f"{kind} 只覆盖 {got}/{len(universe)} 只个股"
+                    f"（ETF 不在 Tushare 个股口径内，其资金流靠成分股加权）")
+    except Exception as e:
+        logger.debug("指标覆盖率统计失败: %s", e)
+    if coverage:
+        out["coverage"] = coverage
     if out["ok"]:
         logger.info("指标汇集完成 %s: %s", d,
                     {k: v for k, v in out.items()

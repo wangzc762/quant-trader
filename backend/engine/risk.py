@@ -370,7 +370,8 @@ class RiskEngine:
             self.stop_scan["priced"] += 1
 
             pnl_pct = (price - cost) / cost
-            stop_line = self._get_stop_line(code, cost, h.get("instrument_type"))
+            itype = h.get("instrument_type") or self._infer_instrument_type(code)
+            stop_line = self._get_stop_line(code, cost, itype)
             price_label = "现价（非实时，持仓表回退）" if stale else "现价"
 
             if price <= stop_line:
@@ -385,6 +386,7 @@ class RiskEngine:
                     target_price=price,
                     confidence=1.0, risk_score=1.0,
                     reasoning=reason, passed_risk=True,
+                    instrument_type=itype,
                 ))
             elif pnl_pct >= self.take_profit_pct:
                 reason = (
@@ -398,6 +400,7 @@ class RiskEngine:
                     target_price=price,
                     confidence=1.0, risk_score=0.2,
                     reasoning=reason, passed_risk=True,
+                    instrument_type=itype,
                 ))
         if self.stop_scan["stale"]:
             logger.warning(
@@ -565,8 +568,8 @@ class RiskEngine:
 
             pnl_pct = (price - cost) / cost
 
-            stop_line = self._get_stop_line(
-                code, cost, (pos or {}).get("instrument_type"))
+            itype = (pos or {}).get("instrument_type") or self._infer_instrument_type(code)
+            stop_line = self._get_stop_line(code, cost, itype)
             if price <= stop_line:
                 loss_pct = (price - cost) / cost
                 reason = (f"止损触发（{self.stop_loss_mode}）："
@@ -577,6 +580,7 @@ class RiskEngine:
                     stock_code=code, action=Action.SELL,
                     confidence=1.0, risk_score=1.0,
                     reasoning=reason, passed_risk=True,
+                    instrument_type=itype,
                 ))
             elif pnl_pct >= self.take_profit_pct:
                 reason = f"止盈触发：盈利 {pnl_pct:.1%}（线 +{self.take_profit_pct:.1%}）"
@@ -585,6 +589,7 @@ class RiskEngine:
                     stock_code=code, action=Action.SELL,
                     confidence=1.0, risk_score=0.2,
                     reasoning=reason, passed_risk=True,
+                    instrument_type=itype,
                 ))
         if self.stop_scan["unpriced"]:
             logger.warning("[STOP] %d/%d 只持仓取不到现价，本次无法判断止损/止盈：%s",

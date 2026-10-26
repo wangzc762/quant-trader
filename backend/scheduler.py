@@ -894,8 +894,16 @@ def _build_error_signal(code: str, reason: str, mode: str, batch_id: str) -> dic
     """
     from backend.models import Action as _Action, Signal
 
+    # 类型要一起记：这条是「分析失败」而不是「没有类型」，台账里空着会让
+    # 复盘把它们和早期没有该列的旧记录混成同一类。
+    try:
+        from backend.engine.screener import _code_to_type as _ctt
+        _itype = _ctt(_norm_code(code))
+    except Exception:
+        _itype = None
     sig = Signal(stock_code=code, action=_Action.HOLD, confidence=0.0,
-                 risk_score=1.0, reasoning=f"分析异常: {reason}")
+                 risk_score=1.0, reasoning=f"分析异常: {reason}",
+                 instrument_type=_itype)
     sig.passed_risk = False
     sig.reject_reason = "分析失败，禁止作为交易建议"
     d = sig.model_dump()

@@ -131,6 +131,27 @@ def _bucket(conf: float) -> str:
     return CONF_BUCKETS[-1][1]
 
 
+_TYPE_LABELS = {
+    "stock": "个股",
+    "etf_broad": "宽基ETF",
+    "etf_sector": "行业ETF",
+    "bond_convert": "可转债",
+}
+
+
+def _type_label(raw) -> str:
+    """标的类型 → 复盘用的分桶名。
+
+    历史行可能没有 instrument_type（该列 2026-10-26 才落库），退回到
+    candidate_type —— 选股候选那一路本来就是带类型的，能救回大部分旧记录。
+    两条都没有才归「类型未知」，不能悄悄混进个股桶。
+    """
+    key = str(raw or "").strip().lower()
+    if not key:
+        return "类型未知"
+    return _TYPE_LABELS.get(key, key)
+
+
 _EXEC_LABELS = ("filled", "rejected", "not_executed")
 
 
@@ -177,6 +198,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     by_mode: dict[str, dict] = {}        # 模式 → 汇总（模拟盘与实盘口径不同）
     by_exec: dict[str, dict] = {}        # 成交状态 → 汇总（命中率是否代表真实战绩）
     by_regime: dict[str, dict] = {}      # 信号日大盘档位 → 汇总（防御日的买入到底值不值）
+    by_type: dict[str, dict] = {}        # 标的类型 → 汇总（宽基 ETF 与行业 ETF 的胜率不是一回事）
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
 
     for r in analyzed:
@@ -213,6 +235,11 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "reasoning": str(r.get("reasoning") or "")[:60],
             "mode": str(r.get("mode") or "unknown"),
             "exec_status": _exec_label(r.get("exec_status")),
+            # 标的类型：防御档「只放行宽基 ETF」这条规则的对错，只能靠
+            # 「宽基 ETF 的实际命中率」来判，不分类型就永远看不到。
+            "instrument_type": (r.get("instrument_type") or r.get("candidate_type")),
+            "type_label": _type_label(r.get("instrument_type")
+                                      or r.get("candidate_type")),
         }
         m = by_mode.setdefault(rec["mode"], {"n": 0, "scored": 0, "hits": 0})
         m["n"] += 1
@@ -236,6 +263,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             aggs.append(by_regime.setdefault(
                 _regime_label(_regime_at(regime_dates, regime_flags, day)),
                 _empty_agg()))
+            aggs.append(by_type.setdefault(rec["type_label"], _empty_agg()))
         else:
             hold_excluded += 1
         for agg in aggs:
@@ -316,6 +344,11 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         "by_regime": {label: summarize(by_regime[label])
                       for label in ("防御日", "非防御日", "档位未知")
                       if label in by_regime},
+        # 按标的类型拆：防御档「宽基 ETF 半仓放行」这条例外的价值，全看
+        # 宽基 ETF 的买入信号到底赢不赢，行业 ETF 与个股混在一起算不出来。
+        "by_type": {label: summarize(by_type[label])
+                    for label in ("个股", "宽基ETF", "行业ETF", "可转债", "类型未知")
+                    if label in by_type},
         # 模拟盘与实盘的标的池/仓位口径完全不同，混在一个命中率里会互相污染：
         # 至少让数字能按口径拆开看。
         "by_mode": {
@@ -368,7 +401,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     return result
 
 
-REQUIRED_BLOCKS = ("execution", "by_regime")
+REQUIRED_BLOCKS = ("execution", "by_regime", "by_type")
 REFRESH_AFTER_DAYS = 2
 
 
