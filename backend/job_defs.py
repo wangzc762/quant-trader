@@ -865,6 +865,31 @@ def _job_daily_report(ctx):
     quality, quality_warnings = _data_quality_from_run(by_job.get("post_market_data"))
     warnings.extend(quality_warnings)
 
+    # 任务中心展开一条运行记录时读的是 summary.stages（daily_report 原本没有
+    # stages，于是「日线缺 2 只」「指标覆盖 12/62」这些缺口在界面上完全不可见）。
+    # 把数据质量翻译成两个阶段视图，status/error 就是界面上那两列。
+    stages: dict[str, dict] = {}
+    bars_q = quality.get("bars")
+    if bars_q:
+        bars_bad = bool(bars_q.get("failed")) or bool(bars_q.get("stalled"))
+        stages["bar_warmup"] = {
+            "status": "failed" if bars_q.get("failed") else (
+                "partial" if bars_q.get("stalled") else "succeeded"),
+            "detail": bars_q,
+            "error": (f"failed={bars_q.get('failed')} stalled={bars_q.get('stalled')}"
+                      if bars_bad else None),
+        }
+    metrics_q = quality.get("metrics")
+    if metrics_q:
+        cov = metrics_q.get("coverage") or {}
+        short = {k: v for k, v in cov.items()
+                 if isinstance(v, dict) and (v.get("stored") or 0) < (v.get("expected") or 0)}
+        stages["metrics"] = {
+            "status": "failed" if short else "succeeded",
+            "detail": metrics_q,
+            "error": (f"覆盖不足 {short}" if short else None),
+        }
+
     status = "succeeded"
     if failed or missing:
         status = "partial"
@@ -880,6 +905,7 @@ def _job_daily_report(ctx):
                  "jobs": {j: r["status"] for j, r in by_job.items()},
                  "due_stages": due,
                  "missing": missing, "failed": failed,
+                 "stages": stages,
                  "data_quality": quality},
         warnings=warnings,
         metrics=metrics,

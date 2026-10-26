@@ -96,6 +96,29 @@ class DailyReportTest(unittest.TestCase):
         self.assertEqual(r.status, "succeeded")
         self.assertEqual(r.warnings, [])
 
+    def test_report_exposes_quality_as_stages_for_ui(self):
+        """任务中心展开日报时只看 summary.stages，缺口必须在这里露出来。"""
+        run = _run({"stages": {
+            "bar_warmup": {"status": "failed", "detail": {"failed": 2, "stalled": 122}},
+            "metrics": {"status": "succeeded", "detail": {
+                "date": "2026-10-23",
+                "coverage": {"fund_flow": {"stored": 2, "expected": 62}}}},
+        }})
+        r = self._report([run])
+        stages = r.summary["stages"]
+        self.assertEqual(stages["bar_warmup"]["status"], "failed")
+        self.assertIn("failed=2", stages["bar_warmup"]["error"])
+        self.assertEqual(stages["metrics"]["status"], "failed")
+        self.assertIn("覆盖不足", stages["metrics"]["error"])
+
+    def test_stalled_bars_show_as_partial_stage_without_warning_blame(self):
+        run = _run({"stages": {"bar_warmup": {"status": "succeeded",
+                                              "detail": {"failed": 0, "stalled": 3}}}},
+                   status="succeeded")
+        r = self._report([run])
+        self.assertEqual(r.summary["stages"]["bar_warmup"]["status"], "partial")
+        self.assertEqual(r.status, "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()
