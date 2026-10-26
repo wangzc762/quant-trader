@@ -347,7 +347,7 @@ def _fetch_daily_bars_extended(symbol: str, start: str, end: str,
     df = None
     try:
         from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
-        if instrument_type in ("etf_broad", "etf_sector"):
+        if _is_etf_type(instrument_type):
             df = fund_etf_hist_em(symbol=symbol, period="daily",
                                   start_date=start_fmt, end_date=end_fmt, adjust="qfq")
         else:
