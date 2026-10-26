@@ -113,6 +113,9 @@
             <small>平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}<template v-if="t.beat_rate != null"> · 跑赢 {{ rateFmt(t.beat_rate) }}</template></small>
           </div>
         </div>
+        <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
+          按标的类型分桶：{{ review.by_type['类型未知'].n }} 条「类型未知」是 instrument_type 落库之前的历史信号，新信号都会带类型。
+        </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
@@ -368,9 +371,10 @@ const cumPnlOption = computed(() => {
 .review-item label { font-size:11px;color:var(--text-dim); }
 .review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
 .review-item small { font-size:11px;font-family:var(--font-num);color:var(--text-dim); }
-.type-grid { display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;padding:0 4px 10px; }
+.type-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;padding:0 4px 6px; }
 .type-grid .type-item { padding:10px 12px;background:rgba(255,255,255,0.02); }
 .type-grid .type-item strong { font-size:13px;color:var(--text); }
+.type-note { padding:0 4px 10px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 .review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid rgba(255,176,32,0.35);border-radius:8px;background:rgba(255,176,32,0.08);font-size:11px;line-height:1.6;color:var(--amber); }
 
@@ -392,7 +396,6 @@ td.loss   { color:var(--green); }
 
 @media (max-width:900px) {
   .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .type-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .chart-wrap { height:220px; }
 }
 </style>
