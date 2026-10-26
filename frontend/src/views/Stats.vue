@@ -86,12 +86,12 @@
         <div class="review-grid">
           <div class="review-item">
             <label>买入信号</label>
-            <strong>{{ review.overall.buy.n }} 条 · 命中 {{ pctFmt2(review.overall.buy.hit_rate) }}</strong>
+            <strong>{{ review.overall.buy.n }} 条 · 命中 {{ rateFmt(review.overall.buy.hit_rate) }}</strong>
             <small>平均5日收益 {{ pctFmt2(review.overall.buy.avg_ret_pct) }}</small>
           </div>
           <div class="review-item">
             <label>卖出信号</label>
-            <strong>{{ review.overall.sell.n }} 条 · 命中 {{ pctFmt2(review.overall.sell.hit_rate) }}</strong>
+            <strong>{{ review.overall.sell.n }} 条 · 命中 {{ rateFmt(review.overall.sell.hit_rate) }}</strong>
             <small>平均5日收益 {{ pctFmt2(review.overall.sell.avg_ret_pct) }}</small>
           </div>
           <div class="review-item">
@@ -101,16 +101,16 @@
           </div>
           <div class="review-item">
             <label>全部信号</label>
-            <strong>命中 {{ pctFmt2(review.overall.hit_rate) }}</strong>
+            <strong>命中 {{ rateFmt(review.overall.hit_rate) }}</strong>
             <small>平均5日收益 {{ pctFmt2(review.overall.avg_ret_pct) }}</small>
-            <small v-if="review.overall.beat_rate != null">相对沪深300：跑赢 {{ pctFmt2(review.overall.beat_rate) }}（平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}）</small>
+            <small v-if="review.overall.beat_rate != null">相对沪深300：跑赢 {{ rateFmt(review.overall.beat_rate) }}（平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}）</small>
           </div>
         </div>
         <div class="type-grid" v-if="typeRows.length">
           <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
             <label>{{ t.label }}</label>
-            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · 命中 {{ pctFmt2(t.hit_rate) }}</template></strong>
-            <small>平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}<template v-if="t.beat_rate != null"> · 跑赢 {{ pctFmt2(t.beat_rate) }}</template></small>
+            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · 命中 {{ rateFmt(t.hit_rate) }}</template></strong>
+            <small>平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}<template v-if="t.beat_rate != null"> · 跑赢 {{ rateFmt(t.beat_rate) }}</template></small>
           </div>
         </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
@@ -230,6 +230,8 @@ async function load() {
 }
 
 const pctFmt2 = v => v == null ? '-' : `${(+v).toFixed(1)}%`
+// hit_rate / beat_rate 是 0~1 的比例（后端算出来的），别直接当百分数渲染
+const rateFmt = v => v == null ? '-' : `${((+v) * 100).toFixed(1)}%`
 const corrColor = v => {
   if (v == null) return 'var(--text-dim)'
   const a = Math.abs(v)
