@@ -201,6 +201,89 @@ def _exec_label(raw) -> str:
     return v if v in _EXEC_LABELS else "unknown"
 
 
+def _pct(v) -> str:
+    return f"{v * 100:.1f}%" if isinstance(v, (int, float)) else "—"
+
+
+def _lesson_lines(result: dict) -> list[dict]:
+    """把复盘数字翻成几句人话。
+
+    复盘卡上分块一多，读者各看各的、很难自己下结论；这里只保留「下一步该看
+    什么」的判断，按重要性排序、最多 5 条。tone 交给前端配色：ok/warn/info。
+    """
+    out: list[dict] = []
+    overall = result.get("overall") or {}
+    buy = overall.get("buy") or {}
+    sell = overall.get("sell") or {}
+    hold = overall.get("hold") or {}
+    analyzed = result.get("analyzed") or 0
+    skipped = result.get("skipped") or 0
+
+    if skipped and analyzed and skipped >= 3:
+        out.append({"tone": "warn", "text": (
+            f"{skipped} 条信号缺 K 线被跳过（多为新上市 ETF），"
+            f"统计只覆盖 {max(analyzed - skipped, 0)} 条，结论要打折看")})
+
+    blocked = result.get("blocked") or {}
+    if blocked.get("n"):
+        ba = blocked.get("by_action") or {}
+        parts = []
+        b = ba.get("买入") or {}
+        if b.get("n"):
+            seg = f"买入被拦 {b['n']} 条、拦对 {_pct(b.get('correct_rate'))}"
+            if blocked.get("avoided_loss_pct") is not None:
+                seg += f"、躲过下跌 {abs(blocked['avoided_loss_pct']):.1f}%"
+            if blocked.get("missed_upside_pct") is not None:
+                seg += f"、错过上涨 {blocked['missed_upside_pct']:.1f}%"
+            parts.append(seg)
+        s = ba.get("卖出") or {}
+        if s.get("n"):
+            parts.append(f"卖出被拦 {s['n']} 条、拦对 {_pct(s.get('correct_rate'))}")
+        rate = blocked.get("correct_rate")
+        out.append({
+            "tone": "warn" if (isinstance(rate, (int, float)) and rate < 0.5) else "info",
+            "text": f"风控共拦下 {blocked['n']} 条" + ("：" + "；".join(parts) if parts else ""),
+        })
+
+    n_buy = buy.get("n") or 0
+    if n_buy:
+        hr, ar = buy.get("hit_rate"), buy.get("avg_ret_pct")
+        if n_buy >= 3 and isinstance(hr, (int, float)) and hr < 0.5:
+            out.append({"tone": "warn", "text": (
+                f"买入信号 {n_buy} 条只 {_pct(hr)} 方向对、平均 {ar:+.1f}%，"
+                f"选股在这一段还没显出边际")})
+        elif isinstance(hr, (int, float)):
+            out.append({"tone": "ok" if (hr >= 0.5 and (ar or 0) > 0) else "info", "text": (
+                f"买入信号 {n_buy} 条，5 日命中 {_pct(hr)}、平均 {ar:+.1f}%")})
+
+    n_sell = sell.get("n") or 0
+    if n_sell and isinstance(sell.get("hit_rate"), (int, float)):
+        out.append({"tone": "info", "text": (
+            f"卖出信号 {n_sell} 条，{_pct(sell['hit_rate'])} 之后确实在跌、"
+            f"平均 {sell['avg_ret_pct']:+.1f}%（跌得多说明卖得及时）")})
+
+    # 按类型拆分只覆盖 instrument_type 落库之后的新信号，旧行会让「类型未知」虚高。
+    unknown = (result.get("by_type") or {}).get("类型未知") or {}
+    n_unknown = unknown.get("n") or 0
+    if n_unknown and analyzed and n_unknown / analyzed >= 0.3:
+        out.append({"tone": "warn", "text": (
+            f"{n_unknown} 条历史信号没有标的类型（instrument_type 落库前），"
+            f"按类型拆分暂时只代表新信号")})
+
+    execu = result.get("execution") or {}
+    if execu.get("unexecuted"):
+        out.append({"tone": "info", "text": (
+            f"{execu['unexecuted']} 条分析信号从未真实成交，命中率是纸面口径")})
+
+    n_hold = hold.get("n") or 0
+    if n_hold and isinstance(hold.get("avg_ret_pct"), (int, float)) and len(out) < 5:
+        out.append({"tone": "info", "text": (
+            f"持有信号 {n_hold} 条，5 日平均 {hold['avg_ret_pct']:+.1f}%"
+            f"（没下单，只反映「拿着不动」这一侧）")})
+
+    return out[:5]
+
+
 def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
            save: bool = True) -> dict:
     """复盘最近 limit 条信号，返回统计并落库。"""
@@ -505,6 +588,8 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         "blocked": blocked_block,
         "recent": recent_5d,
     }
+    # 数字之外给几句结论：卡片上分块再多，读者还是想先知道「这说明什么」。
+    result["lessons"] = _lesson_lines(result)
 
     if save:
         try:
@@ -525,7 +610,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     return result
 
 
-REQUIRED_BLOCKS = ("execution", "by_regime", "by_type", "blocked")
+REQUIRED_BLOCKS = ("execution", "by_regime", "by_type", "blocked", "lessons")
 REFRESH_AFTER_DAYS = 2
 
 

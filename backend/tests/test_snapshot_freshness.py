@@ -59,9 +59,15 @@ class LatestSnapshotGuardTest(unittest.TestCase):
                             "by_regime": {}, "by_type": {}})
         rev.assert_called_once()
 
+    def test_missing_lessons_triggers_recompute(self):
+        # 「几句结论」是同日加的第五块：缺它说明快照是旧代码算的，得现算。
+        out, rev, _ = _run({"available": True, "execution": {},
+                            "by_regime": {}, "by_type": {}, "blocked": {}})
+        rev.assert_called_once()
+
     def test_complete_fresh_doc_is_returned_as_is(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {},
+               "by_type": {}, "blocked": {}, "lessons": [],
                "generated_at": "2999-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_not_called()
@@ -69,14 +75,14 @@ class LatestSnapshotGuardTest(unittest.TestCase):
 
     def test_expired_doc_triggers_recompute(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {},
+               "by_type": {}, "blocked": {}, "lessons": [],
                "generated_at": "2020-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_called_once()
 
     def test_unparsable_timestamp_is_treated_as_fresh(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {}, "blocked": {},
+               "by_type": {}, "blocked": {}, "lessons": [],
                "generated_at": "not-a-date"}
         _, rev, _ = _run(doc)
         rev.assert_not_called()

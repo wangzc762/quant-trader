@@ -83,6 +83,12 @@
         <span style="margin-left:auto;font-size:11px;color:var(--text-dim)">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
       </div>
       <div class="chart-wrap" style="height:auto" v-if="review.available">
+        <!-- 几句结论：数字再多，读者也是先想知道「这说明什么」 -->
+        <ul class="lessons" v-if="(review.lessons || []).length">
+          <li v-for="(l, i) in review.lessons" :key="i" :class="'lesson-' + (l.tone || 'info')">
+            <span class="lesson-dot"></span>{{ l.text }}
+          </li>
+        </ul>
         <div class="review-grid">
           <div class="review-item">
             <label>买入信号</label>
@@ -420,6 +426,14 @@ const cumPnlOption = computed(() => {
 .chart-wrap .review-grid { height:auto; }
 
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
+/* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
+.lessons { list-style:none;margin:0;padding:14px 4px 0;display:flex;flex-direction:column;gap:6px; }
+.lessons li { display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.65;color:var(--text-dim); }
+.lesson-dot { flex:none;width:6px;height:6px;border-radius:50%;margin-top:6px;background:var(--text-dim); }
+.lesson-warn { color:var(--text) !important; }
+.lesson-warn .lesson-dot { background:var(--amber); }
+.lesson-ok .lesson-dot { background:var(--green); }
+.lesson-info .lesson-dot { background:var(--text-dim); }
 .review-item { display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.03); }
 .review-item label { font-size:11px;color:var(--text-dim); }
 .review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
