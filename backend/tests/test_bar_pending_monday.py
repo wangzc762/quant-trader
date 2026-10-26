@@ -14,7 +14,7 @@ from backend.engine import bar_store
 MON = datetime(2026, 10, 26, 15, 25)
 
 
-class TodayBarsPendingTest(unittest.TestCase):
+class MondayBarsPendingTest(unittest.TestCase):
 
     def _pending(self, last, now=MON, trading=True, prev="2026-10-23"):
         with mock.patch("backend.engine.trade_calendar.is_trading_day",

@@ -48,15 +48,18 @@ class TodayBarsPendingTest(unittest.TestCase):
             self.assertFalse(bar_store._today_bars_pending("2026-10-21"))
 
     def test_one_day_behind_before_deadline_is_pending(self):
+        # 判据是「上一交易日」：库里停在上一交易日 = 只差今天这根
         with mock.patch.object(bar_store, "BARS_PUBLISH_DEADLINE", (23, 59)), \
                 mock.patch("backend.engine.trade_calendar.is_trading_day", return_value=True), \
-                mock.patch.object(bar_store, "stale_days", return_value=1):
+                mock.patch("backend.engine.trade_calendar.last_trading_day",
+                           return_value="2026-10-21"):
             self.assertTrue(bar_store._today_bars_pending("2026-10-21"))
 
     def test_many_days_behind_is_a_real_gap(self):
         with mock.patch.object(bar_store, "BARS_PUBLISH_DEADLINE", (23, 59)), \
                 mock.patch("backend.engine.trade_calendar.is_trading_day", return_value=True), \
-                mock.patch.object(bar_store, "stale_days", return_value=5):
+                mock.patch("backend.engine.trade_calendar.last_trading_day",
+                           return_value="2026-10-23"):
             self.assertFalse(bar_store._today_bars_pending("2026-10-10"))
 
     def test_non_trading_day_is_not_pending(self):
