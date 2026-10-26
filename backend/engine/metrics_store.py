@@ -216,6 +216,27 @@ def get(kind: str, code: str, as_of_date: str | None = None,
     return row
 
 
+def day_coverage(kind: str, date: str, codes) -> int:
+    """这一天在给定关注名单里到底落了多少行。
+
+    回填的判据过去是「探针标的有这行就算这天收完了」，而探针（600519）在
+    老日期上一直是齐的 —— 于是关注名单扩大之后（2026-10 把 ETF 成分股并进
+    来），新标的在这些日期永远补不上，`chip_ingest` 连 60 天换手率都凑不齐，
+    筹码因子对 61/63 只标的直接缺席。判据换成按当前名单点人数。
+    """
+    c = _coll()
+    if c is None:
+        return 0
+    codes = [_norm_code(x) for x in codes]
+    if not codes:
+        return 0
+    try:
+        return c.count_documents({"kind": kind, "date": _norm_date(date),
+                                  "code": {"$in": codes}})
+    except Exception:
+        return 0
+
+
 def coverage(kind: str) -> dict:
     c = _coll()
     if c is None:

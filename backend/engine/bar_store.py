@@ -233,19 +233,30 @@ def _unsettled_latest(code: str) -> bool:
 BARS_PUBLISH_DEADLINE = (16, 30)
 
 
-def _today_bars_pending(last_date: str | None) -> bool:
-    """只差今天这根、且还没到发布截止时间 → 视为「等待发布」。"""
-    now = datetime.now()
-    if (now.hour, now.minute) >= BARS_PUBLISH_DEADLINE:
+def _today_bars_pending(last_date: str | None, now: datetime | None = None) -> bool:
+    """只差今天这根、且还没到发布截止时间 → 视为「等待发布」。
+
+    判据必须是「上一交易日」而不是「日历日」：`stale_days` 按日历日算，
+    于是每周一（以及长假后第一天）库里停在周五的标的都会被算成落后 3 天，
+    被判成「该更新却没更新」—— 2026-10-26 15:25 的盘后阶段就因此把
+    600519/000858 记成 failed，让整条 post_market_data 变成 partial，
+    实际只是「今天的日线还没发布」。
+    """
+    n = now or datetime.now()
+    if (n.hour, n.minute) >= BARS_PUBLISH_DEADLINE:
         return False
     try:
         from backend.engine import trade_calendar
-        if not trade_calendar.is_trading_day(now.strftime("%Y-%m-%d")):
+        if not trade_calendar.is_trading_day(n.strftime("%Y-%m-%d")):
             return False
+        prev = trade_calendar.last_trading_day(
+            (n - timedelta(days=1)).strftime("%Y-%m-%d"))
+        if prev:
+            return last_date == prev
+        # 交易日历不可用时退回旧口径：落后 0~1 个日历日
+        return 0 <= stale_days(last_date) <= 1
     except Exception:
         return False
-    # 只落后 0~1 天 = 缺的就是今天这根；落后更多天是真缺口
-    return 0 <= stale_days(last_date) <= 1
 
 
 # 数据源分两档。序列必须单一来源（各家复权基准不同，混写会留价格接缝），

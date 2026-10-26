@@ -551,17 +551,34 @@ def backfill(days: int = 180, kinds: list[str] | None = None,
     errors: list[str] = []
     streak = 0                 # 连续失败数。个别天取不到很正常，别为此中止整轮
 
+    # 判据：这一天在「当前关注名单」里是否已经齐了。
+    # 以前看的是单个探针标的（PROBE）—— 探针在老日期上是齐的，于是关注范围
+    # 扩大之后新标的在这些日期被永久跳过（2026-10 把 ETF 成分股并进来之后，
+    # chip 只有 2/63 只标的能算出筹码，就是这条导致的）。
+    try:
+        expected = [c for c in relevant_codes() if not is_etf_code(c)]
+    except Exception as e:
+        logger.warning("回填取关注名单失败，退回探针判据: %s", e)
+        expected = []
+    need = max(1, (len(expected) * 9 + 9) // 10) if expected else 0
+
     for i in range(days):
         d = (today - timedelta(days=i)).strftime("%Y-%m-%d")
         if not is_trading_day(d):
             continue
         for kind in kinds:
-            # 已经收全就跳过，回填可以中断后重跑。判据是「字段齐不齐」而不是
-            # 「有没有这条」—— KINDS 加过字段之后老行是残缺的，光看有没有行
-            # 会把它们当成已完成，那些天就永远补不上。
-            if not force and metrics_store.complete(
-                    kind, metrics_store.get(kind, PROBE, d, max_gap_days=0)):
-                continue
+            # 已经收全就跳过，回填可以中断后重跑。判据是「关注名单里有几行」，
+            # 而不是「探针有没有这条」—— KINDS 加过字段之后老行是残缺的，光看
+            # 有没有行会把它们当成已完成，那些天就永远补不上。
+            covered = (metrics_store.day_coverage(kind, d, expected)
+                       if expected else 0)
+            if not force:
+                if need and covered >= need:
+                    continue
+                # 拿不到关注范围时才退回老口径：探针齐了就算齐
+                if not need and metrics_store.complete(
+                        kind, metrics_store.get(kind, PROBE, d, max_gap_days=0)):
+                    continue
             try:
                 rows = _fetch_day(APIS[kind], d, kind)
             except Exception as e:
