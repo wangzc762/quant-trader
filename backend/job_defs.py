@@ -765,7 +765,13 @@ def _data_quality_from_run(run: dict | None) -> tuple[dict, list[str]]:
         quality["bars"] = {k: bars.get(k) for k in
                            ("status", "ok", "failed", "pending", "stalled", "newest")}
         if bars.get("failed"):
-            quality["bars"]["failed_codes"] = bars.get("failed_codes") or []
+            failed_codes = bars.get("failed_codes") or []
+            if isinstance(failed_codes, str):
+                try:
+                    failed_codes = json.loads(failed_codes)
+                except Exception:
+                    failed_codes = [failed_codes]
+            quality["bars"]["failed_codes"] = failed_codes
             warnings.append(f"日线未补齐 {bars['failed']} 只")
         elif bars.get("stalled"):
             warnings.append(f"日线源停滞 {bars['stalled']} 只（多为停牌/退市）")

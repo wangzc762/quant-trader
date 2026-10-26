@@ -39,6 +39,14 @@ class DataQualityTest(unittest.TestCase):
         self.assertEqual(quality["bars"]["failed"], 2)
         self.assertTrue(any("日线未补齐 2 只" in w for w in warnings))
 
+    def test_failed_codes_are_decoded_from_string(self):
+        run = _run({"stages": {"bar_warmup": {"status": "failed", "detail": {
+            "failed": 2, "stalled": 122,
+            "failed_codes": '["600519(停在 2026-10-23)", "000858(停在 2026-10-23)"]'}}}})
+        quality, _ = job_defs._data_quality_from_run(run)
+        self.assertEqual(len(quality["bars"]["failed_codes"]), 2)
+        self.assertIn("600519", quality["bars"]["failed_codes"][0])
+
     def test_metrics_coverage_shortfall_becomes_a_warning(self):
         cov = json.dumps({"fund_flow": {"stored": 1, "expected": 3}})
         run = _run({"stages": {"metrics": {"status": "succeeded",
