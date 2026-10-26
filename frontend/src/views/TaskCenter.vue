@@ -5,7 +5,7 @@
         <div class="page-title">SCHEDULER</div>
         <div class="page-subtitle">任务中心 · 调度状态、下一次执行、运行历史与失败原因</div>
       </div>
-      <div style="display:flex;gap:8px">
+      <div style="display:flex;gap:var(--qt-space-2)">
         <button v-if="canOfferAdmin" class="btn btn-ghost"
                 :class="{ 'btn-active': adminMode }" @click="toggleAdminMode">
           {{ adminMode ? '退出管理' : '管理模式' }}
@@ -57,7 +57,7 @@
     <div class="card" style="margin-bottom:14px">
       <div class="card-header">
         调度器状态
-        <span class="num" style="color:var(--text-dim)">{{ status.server_time || '—' }}</span>
+        <span class="num" style="color:var(--qt-text-2)">{{ status.server_time || '—' }}</span>
       </div>
       <div class="sched-status-grid">
         <div class="sched-stat">
@@ -98,7 +98,7 @@
     <!-- 告警（规格书 §10.3）-->
     <div class="card" style="margin-bottom:14px" v-if="alerts.length">
       <div class="card-header">
-        告警 <span class="num" style="color:var(--text-dim)">{{ alerts.length }}</span>
+        告警 <span class="num" style="color:var(--qt-text-2)">{{ alerts.length }}</span>
       </div>
       <div class="alert-list">
         <div v-for="a in alerts" :key="a.key" class="alert-item" :class="a.severity">
@@ -115,7 +115,7 @@
     <!-- 任务清单 -->
     <div class="card" style="margin-bottom:14px">
       <div class="card-header">
-        任务计划 <span class="num" style="color:var(--text-dim)">{{ jobs.length }}</span>
+        任务计划 <span class="num" style="color:var(--qt-text-2)">{{ jobs.length }}</span>
       </div>
       <div class="table-wrap">
         <table class="data-table sched-table">
@@ -471,109 +471,109 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .sched-status-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
+  gap: var(--qt-space-3);
   padding: 12px 14px;
 }
-.sched-stat-label { font-size: 11px; color: var(--text-dim); letter-spacing: .06em; }
-.sched-stat-value { font-size: 15px; margin-top: 3px; display: flex; align-items: center; gap: 6px; }
-.sched-stat-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.sched-stat-label { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); letter-spacing: .06em; }
+.sched-stat-value { font-size: var(--qt-fs-num); margin-top: 3px; display: flex; align-items: center; gap: 6px; }
+.sched-stat-sub { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); margin-top: 2px; }
 
 .sched-policy {
   margin: 0 14px 12px;
   padding: 7px 10px;
-  font-size: 12px;
-  border-radius: 4px;
-  background: rgba(255, 176, 32, .10);
-  border: 1px solid rgba(255, 176, 32, .28);
-  color: var(--text, inherit);
+  font-size: var(--qt-fs-xs);
+  border-radius: var(--qt-radius-xs);
+  background: var(--qt-accent-bg);
+  border: 1px solid var(--qt-accent-border);
+  color: var(--qt-text-1);
 }
 
 .dot {
   width: 8px; height: 8px; border-radius: 50%; display: inline-block;
-  background: var(--text-dim);
+  background: var(--qt-text-2);
 }
-.dot.ok   { background: #22c55e; }
-.dot.bad  { background: #ef4444; }
-.dot.warn { background: #f59e0b; }
-.dot.off  { background: #6b7280; }
+.dot.ok   { background: var(--qt-ok); }
+.dot.bad  { background: var(--qt-danger); }
+.dot.warn { background: var(--qt-warn); }
+.dot.off  { background: var(--qt-muted); }
 
 .table-wrap { overflow-x: auto; }
 .sched-table { width: 100%; }
 .sched-hint { white-space: nowrap; }
-.job-name { font-size: 13px; }
-.job-id { font-size: 11px; color: var(--text-dim); }
+.job-name { font-size: var(--qt-fs-sm); }
+.job-id { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); }
 
 .mode-chip, .status-chip {
-  display: inline-block; padding: 1px 7px; border-radius: 3px;
-  font-size: 11px; white-space: nowrap;
+  display: inline-block; padding: 1px 7px; border-radius: var(--qt-radius-2xs);
+  font-size: var(--qt-fs-2xs); white-space: nowrap;
 }
-.mode-chip.sim    { background: rgba(59,130,246,.16); }
-.mode-chip.real   { background: rgba(239,68,68,.16); }
-.mode-chip.system { background: rgba(148,163,184,.16); }
+.mode-chip.sim    { background: var(--qt-info-bg); }
+.mode-chip.real   { background: var(--qt-danger-bg); }
+.mode-chip.system { background: var(--qt-muted-bg); }
 
 /* 四种终态必须视觉可区分 —— 不能用单一绿色掩盖部分失败（§9.2） */
-.status-chip.succeeded { background: rgba(34,197,94,.18);  color: #22c55e; }
-.status-chip.partial   { background: rgba(245,158,11,.20); color: #f59e0b; }
-.status-chip.failed    { background: rgba(239,68,68,.20);  color: #ef4444; }
-.status-chip.skipped   { background: rgba(148,163,184,.16); color: #94a3b8; }
-.status-chip.running   { background: rgba(59,130,246,.20); color: #3b82f6; }
-.status-chip.dry_run   { background: rgba(168,85,247,.18); color: #a855f7; }
-.status-chip.none      { background: rgba(148,163,184,.10); color: var(--text-dim); }
+.status-chip.succeeded { background: var(--qt-ok-bg);  color: var(--qt-ok); }
+.status-chip.partial   { background: var(--qt-warn-bg); color: var(--qt-warn); }
+.status-chip.failed    { background: var(--qt-danger-bg-strong);  color: var(--qt-danger); }
+.status-chip.skipped   { background: var(--qt-muted-bg); color: var(--qt-muted); }
+.status-chip.running   { background: var(--qt-info-bg); color: var(--qt-info); }
+.status-chip.dry_run   { background: var(--qt-block-bg); color: var(--qt-block); }
+.status-chip.none      { background: var(--qt-muted-bg); color: var(--qt-text-2); }
 
 .run-row { cursor: pointer; }
-.run-row:hover { background: rgba(148,163,184,.06); }
-.stage-cell { font-size: 11px; color: var(--text-dim); }
+.run-row:hover { background: var(--qt-surface-2); }
+.stage-cell { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); }
 
-.detail-row td { background: rgba(148,163,184,.05); }
-.run-detail { padding: 8px 4px; font-size: 12px; }
-.detail-meta { color: var(--text-dim); font-size: 11px; margin-bottom: 6px; }
+.detail-row td { background: var(--qt-surface); }
+.run-detail { padding: 8px 4px; font-size: var(--qt-fs-xs); }
+.detail-meta { color: var(--qt-text-2); font-size: var(--qt-fs-2xs); margin-bottom: 6px; }
 .detail-error {
-  color: #ef4444; background: rgba(239,68,68,.08);
-  padding: 6px 8px; border-radius: 4px; margin-bottom: 6px;
+  color: var(--qt-danger); background: var(--qt-danger-bg);
+  padding: 6px 8px; border-radius: var(--qt-radius-xs); margin-bottom: 6px;
   word-break: break-all;
 }
-.stage-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
-.stage-item { display: flex; align-items: center; gap: 8px; }
+.stage-list { display: flex; flex-direction: column; gap: var(--qt-space-1); margin-bottom: 6px; }
+.stage-item { display: flex; align-items: center; gap: var(--qt-space-2); }
 .stage-name { min-width: 110px; }
-.stage-err { color: #ef4444; font-size: 11px; }
+.stage-err { color: var(--qt-danger); font-size: var(--qt-fs-2xs); }
 
 .event-list {
-  border-top: 1px dashed rgba(148,163,184,.25);
+  border-top: 1px dashed var(--qt-muted-border);
   padding-top: 6px; display: flex; flex-direction: column; gap: 2px;
 }
-.event-item { display: flex; gap: 10px; font-size: 11px; }
-.event-time { color: var(--text-dim); }
-.event-stage { min-width: 70px; color: var(--text-dim); }
+.event-item { display: flex; gap: 10px; font-size: var(--qt-fs-2xs); }
+.event-time { color: var(--qt-text-2); }
+.event-stage { min-width: 70px; color: var(--qt-text-2); }
 .event-msg { flex: 1; word-break: break-all; }
 
-.btn-xs { padding: 2px 8px; font-size: 11px; }
+.btn-xs { padding: 2px 8px; font-size: var(--qt-fs-2xs); }
 
 /* 管理模式（规格书 §7.3）：Token 只存内存 */
 .admin-panel { padding: 10px 14px; }
-.admin-hint { font-size: 12px; color: var(--text-dim); margin: 0 0 8px; line-height: 1.6; }
-.admin-row { display: flex; gap: 8px; align-items: center; }
+.admin-hint { font-size: var(--qt-fs-xs); color: var(--qt-text-2); margin: 0 0 8px; line-height: 1.6; }
+.admin-row { display: flex; gap: var(--qt-space-2); align-items: center; }
 .admin-token {
-  flex: 1; max-width: 420px; padding: 5px 10px; font-size: 12px;
-  border-radius: 4px; border: 1px solid rgba(148,163,184,.35);
-  background: transparent; color: var(--text, inherit);
+  flex: 1; max-width: 420px; padding: 5px 10px; font-size: var(--qt-fs-xs);
+  border-radius: var(--qt-radius-xs); border: 1px solid var(--qt-muted-border);
+  background: transparent; color: var(--qt-text-1);
 }
-.btn-active { border-color: #f59e0b !important; color: #f59e0b !important; }
+.btn-active { border-color: var(--qt-warn) !important; color: var(--qt-warn) !important; }
 
 /* 告警（§10.3）：按严重度着色，避免与任务状态混淆 */
-.alert-list { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; }
+.alert-list { display: flex; flex-direction: column; gap: var(--qt-space-2); padding: 12px 14px; }
 .alert-item {
-  display: flex; gap: 10px; padding: 10px 12px; border-radius: 6px;
-  border-left: 4px solid #888; background: rgba(148,163,184,.08);
+  display: flex; gap: 10px; padding: 10px 12px; border-radius: var(--qt-radius-sm);
+  border-left: 4px solid var(--qt-muted); background: var(--qt-surface-3);
 }
-.alert-item.critical { border-left-color: #ef4444; background: rgba(239,68,68,.08); }
-.alert-item.warning  { border-left-color: #f59e0b; background: rgba(245,158,11,.08); }
-.alert-item.info     { border-left-color: #3b82f6; background: rgba(59,130,246,.08); }
-.alert-sev { font-size: 15px; line-height: 1.2; }
+.alert-item.critical { border-left-color: var(--qt-danger); background: var(--qt-danger-bg); }
+.alert-item.warning  { border-left-color: var(--qt-warn); background: var(--qt-warn-bg); }
+.alert-item.info     { border-left-color: var(--qt-info); background: var(--qt-info-bg); }
+.alert-sev { font-size: var(--qt-fs-num); line-height: 1.2; }
 .alert-body { flex: 1; }
-.alert-title { font-size: 13px; font-weight: 600; }
-.alert-detail { font-size: 12px; color: var(--text-dim); margin-top: 3px; word-break: break-all; }
-.alert-time { font-size: 11px; color: var(--text-dim); margin-top: 3px; }
+.alert-title { font-size: var(--qt-fs-sm); font-weight: 600; }
+.alert-detail { font-size: var(--qt-fs-xs); color: var(--qt-text-2); margin-top: 3px; word-break: break-all; }
+.alert-time { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); margin-top: 3px; }
 
-.empty-state { text-align: center; color: var(--text-dim); }
+.empty-state { text-align: center; color: var(--qt-text-2); }
 .empty-icon { font-size: 26px; margin-bottom: 6px; }
 </style>

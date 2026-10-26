@@ -1,5 +1,7 @@
 /* 设计基座（2026-10-26）：全局 token —— 组件只准用 var()，不再各写一遍颜色和间距。
-   这里同时覆盖 Element Plus 的基础变量，让表格/卡片/按钮天然统一。 */
+   这里同时覆盖 Element Plus 的基础变量，让表格/卡片/按钮天然统一。
+   两套主题：:root 是亮色值，[data-theme="dark"] 覆盖成终端暗色值（默认主题由 stores/theme.js 挂到 <html>）。
+   语义提示：颜色 token 只表达“语义”（ok/warn/danger/up/down…），不要在组件里再写死色值。 */
 :root {
   /* 间距 */
   --qt-space-1: 4px;
@@ -10,27 +12,42 @@
   --qt-space-6: 32px;
 
   /* 圆角 / 阴影 */
+  --qt-radius-2xs: 3px;
+  --qt-radius-xs: 4px;
   --qt-radius-sm: 6px;
   --qt-radius-md: 10px;
   --qt-radius-lg: 14px;
   --qt-shadow-1: 0 1px 2px rgba(16, 24, 40, .06);
   --qt-shadow-2: 0 4px 16px rgba(16, 24, 40, .08);
 
-  /* 字号 */
+  /* 字号 / 字体 */
+  --qt-fs-2xs: 11px;
   --qt-fs-xs: 12px;
   --qt-fs-sm: 13px;
   --qt-fs-md: 14px;
   --qt-fs-lg: 16px;
   --qt-fs-xl: 20px;
   --qt-fs-num: 15px;
+  --qt-font-ui: 'Outfit', sans-serif;
+  --qt-font-num: 'DM Mono', monospace;
+  --qt-font-ttl: 'Bebas Neue', sans-serif;
 
   /* 文字 / 背景 / 描边 */
   --qt-text-1: #1f2329;
   --qt-text-2: #5b6472;
   --qt-text-3: #8a94a6;
+  --qt-text-on-accent: #ffffff;
   --qt-bg-page: #f6f7f9;
   --qt-bg-card: #ffffff;
+  --qt-bg-elev: #f8fafc;
   --qt-line: #e6e8eb;
+
+  /* 叠在页面上的半透明块：卡片内嵌区 / 悬停 / 分隔线 */
+  --qt-surface-weak: rgba(0, 0, 0, .02);
+  --qt-surface: rgba(0, 0, 0, .03);
+  --qt-surface-2: rgba(0, 0, 0, .05);
+  --qt-surface-3: rgba(0, 0, 0, .07);
+  --qt-hold-bg: rgba(107, 114, 128, .08);
 
   /* 涨跌（A 股口径：红涨绿跌；美股口径不要复用这两个变量） */
   --qt-up: #d9363e;
@@ -39,17 +56,36 @@
   --qt-down-bg: #eaf7ef;
   --qt-flat: #6b7280;
 
-  /* 状态语义：ok=正常 / info=提示 / warn=要人看 / block=被拦 / muted=不参与 */
+  /* 状态语义：ok=正常 / info=提示 / warn=要人看 / block=被拦 / danger=失败 / muted=不参与 */
   --qt-ok: #12a150;
   --qt-ok-bg: #eaf7ef;
+  --qt-ok-bg-soft: #f3fbf6;
+  --qt-ok-border: rgba(18, 161, 80, .25);
+  --qt-ok-border-strong: rgba(18, 161, 80, .45);
   --qt-info: #2563eb;
   --qt-info-bg: #eaf1fe;
   --qt-warn: #d97706;
   --qt-warn-bg: #fef6e7;
   --qt-block: #7c3aed;
   --qt-block-bg: #f1ebfe;
+  --qt-danger: #d9363e;
+  --qt-danger-bg: #fdeceb;
+  --qt-danger-bg-strong: rgba(217, 54, 62, .16);
+  --qt-danger-border: rgba(217, 54, 62, .3);
+  --qt-danger-border-strong: rgba(217, 54, 62, .45);
   --qt-muted: #8a94a6;
   --qt-muted-bg: #f2f3f5;
+  --qt-muted-border: rgba(138, 148, 166, .3);
+
+  /* 品牌强调色（终端页的琥珀色） */
+  --qt-accent: #c47d00;
+  --qt-accent-dim: #e09000;
+  --qt-accent-bg: rgba(196, 125, 0, .08);
+  --qt-accent-bg-weak: rgba(196, 125, 0, .04);
+  --qt-accent-bg-strong: rgba(196, 125, 0, .1);
+  --qt-accent-border: rgba(196, 125, 0, .35);
+  --qt-accent-border-soft: rgba(196, 125, 0, .28);
+  --qt-accent-border-strong: rgba(196, 125, 0, .5);
 
   /* Element Plus 基础变量对齐 */
   --el-color-primary: #2563eb;
@@ -58,6 +94,73 @@
   --el-text-color-primary: var(--qt-text-1);
   --el-text-color-regular: var(--qt-text-2);
   --el-text-color-secondary: var(--qt-text-3);
+  --el-border-color-lighter: var(--qt-line);
+}
+
+/* 暗色主题：数值与 App.vue 的原终端配色保持一致，保证迁移后的页面观感不变 */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --qt-text-1: #c8d4e8;
+  --qt-text-2: #5a6a84;
+  --qt-text-3: #7d8ba8;
+  --qt-text-on-accent: #000000;
+  --qt-bg-page: #070b14;
+  --qt-bg-card: #0d1424;
+  --qt-bg-elev: #121a2e;
+  --qt-line: rgba(240, 165, 0, .15);
+
+  --qt-surface-weak: rgba(255, 255, 255, .02);
+  --qt-surface: rgba(255, 255, 255, .03);
+  --qt-surface-2: rgba(255, 255, 255, .06);
+  --qt-surface-3: rgba(255, 255, 255, .08);
+  --qt-hold-bg: rgba(200, 212, 232, .06);
+
+  --qt-up: #ff3d6e;
+  --qt-up-bg: rgba(255, 61, 110, .14);
+  --qt-down: #00e5a0;
+  --qt-down-bg: rgba(0, 229, 160, .12);
+  --qt-flat: #8a94a6;
+
+  --qt-ok: #22c55e;
+  --qt-ok-bg: rgba(0, 229, 160, .1);
+  --qt-ok-bg-soft: rgba(0, 229, 160, .06);
+  --qt-ok-border: rgba(0, 229, 160, .18);
+  --qt-ok-border-strong: rgba(39, 174, 96, .4);
+  --qt-info: #3b82f6;
+  --qt-info-bg: rgba(59, 130, 246, .16);
+  --qt-warn: #f59e0b;
+  --qt-warn-bg: rgba(245, 158, 11, .16);
+  --qt-block: #a855f7;
+  --qt-block-bg: rgba(168, 85, 247, .16);
+  --qt-danger: #ef4444;
+  --qt-danger-bg: rgba(239, 68, 68, .14);
+  --qt-danger-bg-strong: rgba(239, 68, 68, .2);
+  --qt-danger-border: rgba(255, 61, 110, .3);
+  --qt-danger-border-strong: rgba(255, 61, 110, .4);
+  --qt-muted: #94a3b8;
+  --qt-muted-bg: rgba(148, 163, 184, .14);
+  --qt-muted-border: rgba(148, 163, 184, .28);
+
+  --qt-accent: #f0a500;
+  --qt-accent-dim: #a06e00;
+  --qt-accent-bg: rgba(240, 165, 0, .06);
+  --qt-accent-bg-weak: rgba(240, 165, 0, .04);
+  --qt-accent-bg-strong: rgba(240, 165, 0, .08);
+  --qt-accent-border: rgba(240, 165, 0, .28);
+  --qt-accent-border-soft: rgba(240, 165, 0, .24);
+  --qt-accent-border-strong: rgba(240, 165, 0, .45);
+
+  --qt-shadow-1: 0 1px 2px rgba(0, 0, 0, .5);
+  --qt-shadow-2: 0 4px 24px rgba(0, 0, 0, .45);
+
+  --el-color-primary: #4d9fff;
+  --el-bg-color: var(--qt-bg-card);
+  --el-bg-color-overlay: var(--qt-bg-elev);
+  --el-fill-color-blank: var(--qt-bg-card);
+  --el-text-color-primary: var(--qt-text-1);
+  --el-text-color-regular: var(--qt-text-2);
+  --el-text-color-secondary: var(--qt-text-3);
+  --el-border-color: var(--qt-line);
   --el-border-color-lighter: var(--qt-line);
 }
 
@@ -103,6 +206,7 @@ body {
 .qt-tag-info { color: var(--qt-info); background: var(--qt-info-bg); }
 .qt-tag-warn { color: var(--qt-warn); background: var(--qt-warn-bg); }
 .qt-tag-block { color: var(--qt-block); background: var(--qt-block-bg); }
+.qt-tag-danger { color: var(--qt-danger); background: var(--qt-danger-bg); }
 .qt-tag-muted { color: var(--qt-muted); background: var(--qt-muted-bg); }
 
 /* 表格：统一行高与数字对齐；不要逐页改 el-table 内部样式 */

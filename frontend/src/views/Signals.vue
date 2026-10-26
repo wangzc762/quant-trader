@@ -61,14 +61,14 @@
         <tbody>
           <template v-for="s in g.signals" :key="s.id">
             <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
-              <td class="num" style="color:var(--text-dim);font-size:11px">{{ s.created_at }}</td>
+              <td class="num" style="color:var(--qt-text-2);font-size:var(--qt-fs-2xs)">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
               <td style="max-width:80px">{{ s.candidate_name || '-' }}</td>
               <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
               <td>
                 <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
                   <div class="mini-bar"><div class="mini-fill" :style="{width:(s.confidence*100)+'%',background:confColor(s.confidence)}"></div></div>
-                  <span class="num" style="font-size:12px">{{ (s.confidence*100).toFixed(0) }}%</span>
+                  <span class="num" style="font-size:var(--qt-fs-xs)">{{ (s.confidence*100).toFixed(0) }}%</span>
                 </div>
               </td>
               <td>
@@ -183,12 +183,12 @@
                     </div>
                     <div class="metric">
                       <label>风控状态</label>
-                      <strong :style="{ color: s.passed_risk ? 'var(--green)' : 'var(--red)' }">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
+                      <strong :style="{ color: s.passed_risk ? 'var(--qt-ok)' : 'var(--qt-danger)' }">{{ s.passed_risk ? '通过' : '拦截' }}</strong>
                       <small>{{ s.passed_risk ? actionAdvice(s.action) : '先不要执行，检查拦截原因' }}</small>
                     </div>
                     <div class="metric" v-if="s.umpire">
                       <label>ML 裁判</label>
-                      <strong :style="{color: s.umpire.verdict === 'pass' ? 'var(--green)' : 'var(--red)'}">
+                      <strong :style="{color: s.umpire.verdict === 'pass' ? 'var(--qt-ok)' : 'var(--qt-danger)'}">
                         {{ s.umpire.verdict === 'pass' ? '放行' : '否决' }} · {{ (s.umpire.probability*100).toFixed(0) }}%
                       </strong>
                       <small>{{ s.umpire.reason }}</small>
@@ -275,7 +275,7 @@ const groups = computed(() => {
 function toggleBatch(key) { collapsed.value[key] = !collapsed.value[key] }
 
 const actionTag = a => ({ '买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold' }[a]||'tag-hold')
-const confColor = v => v>=.8?'var(--green)':v>=.65?'var(--amber)':'var(--red)'
+const confColor = v => v>=.8?'var(--qt-ok)':v>=.65?'var(--qt-accent)':'var(--qt-danger)'
 const confHint  = v => v>=.8?'信号可靠性高':v>=.65?'信号可靠性中等':'信号可靠性较低'
 const riskTag   = v => v<=.3?'tag-pass':v<=.6?'tag-pending':'tag-rejected'
 const riskLabel = v => v<=.3?'低':v<=.6?'中':'高'
@@ -304,73 +304,73 @@ const actionAdvice = a => {
 </script>
 
 <style scoped>
-.search-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 14px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;width:180px;transition:border-color .2s; }
+.search-input { background:var(--qt-bg-card);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:8px 14px;color:var(--qt-text-1);font-family:var(--qt-font-num);font-size:var(--qt-fs-sm);outline:none;width:180px;transition:border-color .2s; }
 
 /* 筛选栏 */
-.filter-bar { display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-bottom:16px;padding:12px 18px;background:var(--bg2);border:1px solid var(--border);border-radius:8px; }
-.filter-group { display:flex;align-items:center;gap:8px; }
-.filter-label { font-size:11px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px; }
-.filter-pill { padding:4px 14px;border-radius:14px;border:1px solid var(--border);background:transparent;color:var(--text-dim);font-size:12px;cursor:pointer;transition:all .15s;font-family:var(--font-ui); }
-.filter-pill:hover { border-color:var(--amber);color:var(--text); }
-.filter-pill.on { background:var(--amber);border-color:var(--amber);color:#000;font-weight:600; }
-.filter-summary { margin-left:auto;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
+.filter-bar { display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-bottom:16px;padding:12px 18px;background:var(--qt-bg-card);border:1px solid var(--qt-line);border-radius:var(--qt-radius-md); }
+.filter-group { display:flex;align-items:center;gap:var(--qt-space-2); }
+.filter-label { font-size:var(--qt-fs-2xs);color:var(--qt-text-2);font-family:var(--qt-font-num);letter-spacing:1px; }
+.filter-pill { padding:4px 14px;border-radius:14px;border:1px solid var(--qt-line);background:transparent;color:var(--qt-text-2);font-size:var(--qt-fs-xs);cursor:pointer;transition:all .15s;font-family:var(--qt-font-ui); }
+.filter-pill:hover { border-color:var(--qt-accent);color:var(--qt-text-1); }
+.filter-pill.on { background:var(--qt-accent);border-color:var(--qt-accent);color:var(--qt-text-on-accent);font-weight:600; }
+.filter-summary { margin-left:auto;font-size:var(--qt-fs-xs);color:var(--qt-text-2);font-family:var(--qt-font-num); }
 
 /* 批次头 */
 .batch-card { margin-bottom:14px; }
-.batch-header { display:flex;align-items:center;justify-content:space-between;padding:12px 18px;cursor:pointer;border-bottom:1px solid var(--border);transition:background .15s;gap:12px;flex-wrap:wrap; }
-.batch-header:hover { background:rgba(240,165,0,0.04); }
+.batch-header { display:flex;align-items:center;justify-content:space-between;padding:12px 18px;cursor:pointer;border-bottom:1px solid var(--qt-line);transition:background .15s;gap:var(--qt-space-3);flex-wrap:wrap; }
+.batch-header:hover { background:var(--qt-accent-bg-weak); }
 .bh-left { display:flex;align-items:center;gap:10px;min-width:0; }
-.bh-caret { color:var(--amber);font-size:11px;width:12px;flex-shrink:0; }
-.bh-title { font-size:13px;color:var(--text);font-weight:600;letter-spacing:.5px; }
-.bh-time { font-size:12px;color:var(--text-dim); }
-.bh-counts { display:flex;align-items:center;gap:10px;font-size:12px;flex-wrap:wrap; }
-.bh-n { color:var(--text-dim); }
-.bh-dot { color:var(--text-dim);opacity:.4; }
-.bhc { padding:1px 8px;border-radius:4px; }
-.bhc.buy  { color:var(--red);background:rgba(255,61,110,0.1); }
-.bhc.sell { color:var(--green);background:rgba(0,229,160,0.1); }
-.bhc.hold { color:var(--text-dim);background:rgba(200,212,232,0.06); }
-.bhc.pass { color:var(--green); }
-.bhc.block{ color:var(--amber); }
-.search-input:focus { border-color:var(--amber); }
-.search-input::placeholder { color:var(--text-dim); }
-.conf-wrap { display:flex;align-items:center;gap:8px; }
-.mini-bar  { width:60px;height:3px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden; }
+.bh-caret { color:var(--qt-accent);font-size:var(--qt-fs-2xs);width:12px;flex-shrink:0; }
+.bh-title { font-size:var(--qt-fs-sm);color:var(--qt-text-1);font-weight:600;letter-spacing:.5px; }
+.bh-time { font-size:var(--qt-fs-xs);color:var(--qt-text-2); }
+.bh-counts { display:flex;align-items:center;gap:10px;font-size:var(--qt-fs-xs);flex-wrap:wrap; }
+.bh-n { color:var(--qt-text-2); }
+.bh-dot { color:var(--qt-text-2);opacity:.4; }
+.bhc { padding:1px 8px;border-radius:var(--qt-radius-xs); }
+.bhc.buy  { color:var(--qt-danger);background:var(--qt-danger-bg); }
+.bhc.sell { color:var(--qt-ok);background:var(--qt-ok-bg); }
+.bhc.hold { color:var(--qt-text-2);background:var(--qt-hold-bg); }
+.bhc.pass { color:var(--qt-ok); }
+.bhc.block{ color:var(--qt-accent); }
+.search-input:focus { border-color:var(--qt-accent); }
+.search-input::placeholder { color:var(--qt-text-2); }
+.conf-wrap { display:flex;align-items:center;gap:var(--qt-space-2); }
+.mini-bar  { width:60px;height:3px;background:var(--qt-surface-3);border-radius:2px;overflow:hidden; }
 .mini-fill { height:100%;border-radius:2px;transition:width .4s; }
-.text-clip { font-size:12px;color:var(--text-dim);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;cursor:default; }
-.final-cell { display:flex;flex-direction:column;gap:4px;align-items:flex-start; }
-.risk-tags { display:flex;gap:4px;flex-wrap:wrap; }
-.tag-umpire-pass { color:var(--green);border:1px solid rgba(39,174,96,0.4);background:rgba(39,174,96,0.08); }
-.tag-umpire-veto { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.08); }
-.final-cell small { color:var(--text-dim);font-size:11px;font-family:var(--font-num);white-space:nowrap; }
+.text-clip { font-size:var(--qt-fs-xs);color:var(--qt-text-2);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;cursor:default; }
+.final-cell { display:flex;flex-direction:column;gap:var(--qt-space-1);align-items:flex-start; }
+.risk-tags { display:flex;gap:var(--qt-space-1);flex-wrap:wrap; }
+.tag-umpire-pass { color:var(--qt-ok);border:1px solid var(--qt-ok-border-strong);background:var(--qt-ok-bg); }
+.tag-umpire-veto { color:var(--qt-danger);border:1px solid var(--qt-danger-border-strong);background:var(--qt-danger-bg); }
+.final-cell small { color:var(--qt-text-2);font-size:var(--qt-fs-2xs);font-family:var(--qt-font-num);white-space:nowrap; }
 .signal-row { cursor:pointer;transition:background .15s ease; }
 .signal-row:hover,
-.signal-row.active { background:rgba(240,165,0,0.06); }
-.detail-row td { padding:0;border-top:none;background:rgba(255,255,255,0.02); }
-.detail-panel { display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;padding:18px 20px;border-top:1px solid var(--border);border-bottom:1px solid var(--border); }
+.signal-row.active { background:var(--qt-accent-bg); }
+.detail-row td { padding:0;border-top:none;background:var(--qt-surface-weak); }
+.detail-panel { display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;padding:18px 20px;border-top:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line); }
 .detail-title { display:flex;align-items:center;gap:10px;margin-bottom:12px;font-weight:700; }
-.detail-title .time { margin-left:auto;color:var(--text-dim);font-family:var(--font-num);font-size:11px;font-weight:400; }
-.section-label { margin-bottom:8px;color:var(--text-dim);font-size:11px;font-family:var(--font-num);letter-spacing:1px;text-transform:uppercase; }
+.detail-title .time { margin-left:auto;color:var(--qt-text-2);font-family:var(--qt-font-num);font-size:var(--qt-fs-2xs);font-weight:400; }
+.section-label { margin-bottom:8px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs);font-family:var(--qt-font-num);letter-spacing:1px;text-transform:uppercase; }
 .decision-box,
 .candidate-box,
 .kline-box,
 .reason-box,
-.reject-box { border:1px solid var(--border);border-radius:6px;padding:12px 14px;background:rgba(255,255,255,0.03); }
+.reject-box { border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:12px 14px;background:var(--qt-surface); }
 .kline-box { margin-bottom:12px; }
-.decision-box { margin-bottom:12px;background:rgba(240,165,0,0.05); }
+.decision-box { margin-bottom:12px;background:var(--qt-accent-bg); }
 .decision-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px; }
 .candidate-box { margin-bottom:12px; }
-.candidate-box p { margin:0 0 10px;line-height:1.7;color:var(--text);font-size:13px; }
+.candidate-box p { margin:0 0 10px;line-height:1.7;color:var(--qt-text-1);font-size:var(--qt-fs-sm); }
 .detail-tags { display:flex;flex-wrap:wrap;gap:6px; }
-.money-rule { margin-top:10px;color:var(--text-dim);font-size:12px;line-height:1.6; }
-.reject-box { margin-top:12px;background:rgba(255,61,110,0.08); }
+.money-rule { margin-top:10px;color:var(--qt-text-2);font-size:var(--qt-fs-xs);line-height:1.6; }
+.reject-box { margin-top:12px;background:var(--qt-danger-bg); }
 .reason-box p,
-.reject-box p { margin:0;white-space:pre-wrap;line-height:1.75;color:var(--text);font-size:13px; }
+.reject-box p { margin:0;white-space:pre-wrap;line-height:1.75;color:var(--qt-text-1);font-size:var(--qt-fs-sm); }
 .detail-side { display:grid;grid-template-columns:1fr;gap:10px; }
-.metric { border:1px solid var(--border);border-radius:6px;padding:10px 12px;background:rgba(255,255,255,0.03); }
-.metric label { display:block;margin-bottom:5px;color:var(--text-dim);font-size:11px; }
-.metric strong { display:block;font-family:var(--font-num);font-size:17px; }
-.metric small { display:block;margin-top:4px;color:var(--text-dim);font-size:11px;line-height:1.4; }
+.metric { border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:10px 12px;background:var(--qt-surface); }
+.metric label { display:block;margin-bottom:5px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs); }
+.metric strong { display:block;font-family:var(--qt-font-num);font-size:17px; }
+.metric small { display:block;margin-top:4px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs);line-height:1.4; }
 @media (max-width:900px) {
   .detail-panel { grid-template-columns:1fr; }
   .decision-grid { grid-template-columns:1fr; }
