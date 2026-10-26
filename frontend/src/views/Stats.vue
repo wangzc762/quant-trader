@@ -116,6 +116,23 @@
         <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
           按标的类型分桶：{{ review.by_type['类型未知'].n }} 条「类型未知」是 instrument_type 落库之前的历史信号，新信号都会带类型。
         </div>
+        <!-- 风控拦截复盘：防御档连续拦截时，要回答「是躲过下跌还是错过反弹」 -->
+        <div class="blocked-box" v-if="review.blocked?.n">
+          <div class="blocked-head">
+            <span class="blocked-title">风控拦截复盘</span>
+            <span class="blocked-total">{{ review.blocked.n }} 条被拦 · 拦对 <b>{{ rateFmt(review.blocked.correct_rate) }}</b></span>
+            <span class="blocked-side" v-if="review.blocked.avoided_loss_pct != null">躲过下跌 {{ pctFmt2(review.blocked.avoided_loss_pct) }}</span>
+            <span class="blocked-side warn" v-if="review.blocked.missed_upside_pct != null">错过上涨 {{ pctFmt2(review.blocked.missed_upside_pct) }}</span>
+          </div>
+          <div class="blocked-grid">
+            <div class="review-item blocked-item" v-for="b in blockedRows" :key="b.label">
+              <label>{{ b.label }}</label>
+              <strong>{{ b.n }} 条<template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
+              <small>平均5日收益 {{ pctFmt2(b.avg_ret_pct) }}</small>
+            </div>
+          </div>
+          <div class="blocked-note">口径：买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。</div>
+        </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
@@ -224,6 +241,15 @@ const typeRows = computed(() => {
   return TYPE_ORDER
     .filter(k => bt[k] && bt[k].n)
     .map(k => ({ label: k, ...bt[k] }))
+})
+
+// 风控拦截复盘：按拦截理由分桶（大盘防御档 / 资金仓位不足 / T+1 …）。
+const BLOCK_ORDER = ['大盘防御档', '资金/仓位不足', 'T+1 可卖为 0', '集中度超限', '已有持仓', '涨跌停', '其他']
+const blockedRows = computed(() => {
+  const br = review.value.blocked?.by_reason || {}
+  return BLOCK_ORDER
+    .filter(k => br[k] && br[k].n)
+    .map(k => ({ label: k, ...br[k] }))
 })
 
 onMounted(load)
@@ -392,6 +418,18 @@ const cumPnlOption = computed(() => {
 .type-grid .type-item { padding:10px 12px;background:rgba(255,255,255,0.02); }
 .type-grid .type-item strong { font-size:13px;color:var(--text); }
 .type-note { padding:0 4px 10px;font-size:11px;color:var(--text-dim);line-height:1.6; }
+/* 风控拦截复盘：拦对/错过两个方向分开显示，别只看一个「平均收益」 */
+.blocked-box { margin:0 4px 10px;padding:12px;border:1px solid rgba(255,176,32,0.22);border-radius:10px;background:rgba(255,176,32,0.05); }
+.blocked-head { display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px; }
+.blocked-title { font-size:12px;font-weight:600;color:var(--amber); }
+.blocked-total { font-size:12px;color:var(--text-dim); }
+.blocked-total b { color:var(--text);font-family:var(--font-num); }
+.blocked-side { font-size:11px;padding:1px 7px;border-radius:6px;background:rgba(0,229,160,0.10);color:var(--green); }
+.blocked-side.warn { background:rgba(255,176,32,0.12);color:var(--amber); }
+.blocked-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px; }
+.blocked-item { padding:8px 10px;background:rgba(255,255,255,0.02); }
+.blocked-item strong { font-size:13px;color:var(--text); }
+.blocked-note { margin-top:8px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
 .review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid rgba(255,176,32,0.35);border-radius:8px;background:rgba(255,176,32,0.08);font-size:11px;line-height:1.6;color:var(--amber); }
 

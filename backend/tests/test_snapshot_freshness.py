@@ -53,9 +53,15 @@ class LatestSnapshotGuardTest(unittest.TestCase):
                             "by_regime": {}})
         rev.assert_called_once()
 
+    def test_missing_blocked_triggers_recompute(self):
+        # 风控拦截复盘是同日加的第四块：旧快照没有它，同样要现算。
+        out, rev, _ = _run({"available": True, "execution": {},
+                            "by_regime": {}, "by_type": {}})
+        rev.assert_called_once()
+
     def test_complete_fresh_doc_is_returned_as_is(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {},
+               "by_type": {}, "blocked": {},
                "generated_at": "2999-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_not_called()
@@ -63,14 +69,14 @@ class LatestSnapshotGuardTest(unittest.TestCase):
 
     def test_expired_doc_triggers_recompute(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {},
+               "by_type": {}, "blocked": {},
                "generated_at": "2020-01-01T00:00:00+08:00"}
         out, rev, _ = _run(doc)
         rev.assert_called_once()
 
     def test_unparsable_timestamp_is_treated_as_fresh(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
-               "by_type": {},
+               "by_type": {}, "blocked": {},
                "generated_at": "not-a-date"}
         _, rev, _ = _run(doc)
         rev.assert_not_called()

@@ -155,6 +155,38 @@ def _type_label(raw) -> str:
 
 _EXEC_LABELS = ("filled", "rejected", "not_executed")
 
+# 风控拦截的理由归一：台账里的原文很长（「大盘防御：沪深300 收盘 4105 同时
+# 跌破 MA20(4296) 与 MA60(4497)…」），按关键字聚成几类才看得出拦得对不对。
+_BLOCK_REASONS = (
+    ("大盘防御", "大盘防御档"),
+    ("仓位", "资金/仓位不足"),
+    ("可卖", "T+1 可卖为 0"),
+    ("集中", "集中度超限"),
+    ("持仓", "已有持仓"),
+    ("涨跌停", "涨跌停"),
+)
+
+
+def _block_reason_label(reason: str) -> str:
+    text = str(reason or "")
+    for key, label in _BLOCK_REASONS:
+        if key in text:
+            return label
+    return "其他"
+
+
+def _block_correct(action: str, ret_pct: float) -> bool | None:
+    """风控拦截判得对不对。
+
+    买入被拦：之后跌了才算拦对（避免亏损），涨了是错过；
+    卖出被拦：之后涨了才算拦对（没卖飞），跌了是少赚了止损。
+    """
+    if action == "买入":
+        return ret_pct < 0
+    if action == "卖出":
+        return ret_pct > 0
+    return None
+
 
 def _exec_label(raw) -> str:
     """成交状态归一：filled / rejected / not_executed / unknown。
@@ -201,6 +233,8 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     by_regime: dict[str, dict] = {}      # 信号日大盘档位 → 汇总（防御日的买入到底值不值）
     by_type: dict[str, dict] = {}        # 标的类型 → 汇总（宽基 ETF 与行业 ETF 的胜率不是一回事）
     recent_5d: list[dict] = []           # 最近 20 条的明细（前端展示）
+    by_block_reason: dict[str, dict] = {}   # 风控拦截理由 → 拦得对不对
+    blocked_recs: list[dict] = []        # 被拦截的买入/卖出明细
 
     for r in analyzed:
         code = str(r.get("stock_code") or "").zfill(6)
@@ -242,6 +276,30 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "type_label": _type_label(r.get("instrument_type")
                                       or r.get("candidate_type")),
         }
+        # 风控拦截复盘：被拦下的买入/卖出，事后看是「拦对了」还是「错过」。
+        # 这些条目在台账里 passed_risk=0、decision_status=「风控拦截」，过去
+        # 只混在买入/卖出的命中率里（按「假设成交」算），看不出风控本身的价值：
+        # 大盘防御连续拦截时，真正要判断的是「不买到底躲过了多少跌幅」。
+        status_text = str(r.get("decision_status") or "")
+        reason_text = str(r.get("reject_reason") or "")
+        is_blocked = ("风控拦截" in status_text
+                      or (str(r.get("passed_risk") or "") == "0" and reason_text
+                          and "分析失败" not in status_text))
+        if is_blocked and action in ("买入", "卖出"):
+            br_label = _block_reason_label(reason_text)
+            bcorrect = _block_correct(action, ret)
+            bagg = by_block_reason.setdefault(
+                br_label, {"n": 0, "correct": 0, "ret_sum": 0.0})
+            bagg["n"] += 1
+            bagg["ret_sum"] += ret
+            bagg["correct"] += 1 if bcorrect else 0
+            blocked_recs.append({
+                "code": code, "action": action, "date": day,
+                "ret_pct": ret, "correct": bcorrect, "reason": br_label,
+                "type_label": rec["type_label"],
+                "detail": reason_text[:80],
+            })
+
         m = by_mode.setdefault(rec["mode"], {"n": 0, "scored": 0, "hits": 0})
         m["n"] += 1
         if is_hit is not None:
@@ -320,6 +378,44 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
                       if beat_n else None)
     overall_beat = (round(sum(1 for r in scored if r.get("beat")) / beat_n, 3)
                     if beat_n else None)
+    blocked_n = len(blocked_recs)
+    blocked_correct = sum(1 for b in blocked_recs if b["correct"])
+    blocked_ret_sum = sum(b["ret_pct"] for b in blocked_recs)
+    avoided = [b["ret_pct"] for b in blocked_recs
+               if b["action"] == "买入" and b["ret_pct"] < 0]
+    missed = [b["ret_pct"] for b in blocked_recs
+              if b["action"] == "买入" and b["ret_pct"] > 0]
+    blocked_block = {
+        "n": blocked_n,
+        "correct": blocked_correct,
+        "correct_rate": (round(blocked_correct / blocked_n, 3)
+                         if blocked_n else None),
+        "avg_ret_pct": (round(blocked_ret_sum / blocked_n, 2)
+                        if blocked_n else None),
+        # 被拦买入的两个方向分开看：躲过的跌幅（拦对时）与错过的涨幅（拦错时）。
+        # 只看平均收益会把「躲了 -8%」和「错过 +8%」抵成 0。
+        "avoided_loss_pct": (round(sum(avoided) / len(avoided), 2)
+                             if avoided else None),
+        "missed_upside_pct": (round(sum(missed) / len(missed), 2)
+                              if missed else None),
+        "by_reason": {
+            label: {
+                "n": agg["n"],
+                "correct_rate": (round(agg["correct"] / agg["n"], 3)
+                                 if agg["n"] else None),
+                "avg_ret_pct": (round(agg["ret_sum"] / agg["n"], 2)
+                                if agg["n"] else None),
+            }
+            for label, agg in by_block_reason.items()
+            if label in ("大盘防御档", "资金/仓位不足", "T+1 可卖为 0",
+                         "集中度超限", "已有持仓", "涨跌停", "其他")
+        },
+        "recent": sorted(blocked_recs, key=lambda x: x["date"],
+                         reverse=True)[:8],
+        "basis": ("被风控拦下的买入/卖出：买入被拦后跌=拦对、卖出被拦后涨=拦对；"
+                  "收益按信号日开盘价起算 5 个交易日"),
+    }
+
     result = {
         "available": True,
         "days": days,
@@ -381,6 +477,9 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "basis": "命中率按「信号日开盘价全额成交」计算，未成交条目不含费用与滑点",
         },
         "execution_caveat": exec_caveat,
+        # 风控拦截的「事后对错」：连拦了几天的时候，最需要回答的就是
+        # 「是躲过了下跌，还是错过了反弹」。
+        "blocked": blocked_block,
         "recent": recent_5d,
     }
 
@@ -403,7 +502,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     return result
 
 
-REQUIRED_BLOCKS = ("execution", "by_regime", "by_type")
+REQUIRED_BLOCKS = ("execution", "by_regime", "by_type", "blocked")
 REFRESH_AFTER_DAYS = 2
 
 
