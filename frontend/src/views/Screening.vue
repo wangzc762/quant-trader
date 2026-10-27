@@ -748,6 +748,8 @@ function sentimentTag(s) {
   /* 两列指标卡在 320px 屏上撑出表格宽度，单列排 */
   .metric-grid { grid-template-columns:1fr !important; }
   .detail-panel { padding:10px; }
+  /* 名称列限宽，长名字省略号，否则它一项就能把表顶出屏 */
+  .data-table th:nth-child(2), .data-table td:nth-child(2) { max-width:96px; overflow:hidden; text-overflow:ellipsis; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
   .detail-title { flex-wrap:wrap; }
