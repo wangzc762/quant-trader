@@ -17,7 +17,7 @@
       <div class="card-body q-quick">
         <button v-for="q in quick" :key="q.code" class="q-chip"
           :class="{ on: code === q.code }" @click="code = q.code">
-          <span class="qc-name">{{ q.name }}</span>
+          <span class="qc-name" v-if="q.name && q.name !== q.code">{{ q.name }}</span>
           <span class="qc-code">{{ q.code }}</span>
           <span class="qc-src">{{ q.src }}</span>
         </button>

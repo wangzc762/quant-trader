@@ -109,6 +109,11 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 </script>
 
 <style scoped>
-.date-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
+.date-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer;color-scheme:dark; }
 .date-input:focus { border-color:var(--amber); }
+/* 原生 date 控件在暗色下默认是白底小日历图标，跟主题对不上 */
+.date-input::-webkit-datetime-edit { color:var(--text); }
+.date-input::-webkit-datetime-edit-fields-wrapper { color:var(--text); }
+.date-input::-webkit-calendar-picker-indicator { filter:invert(.65);cursor:pointer;opacity:.8; }
+.date-input::-webkit-calendar-picker-indicator:hover { opacity:1; }
 </style>

@@ -64,6 +64,13 @@
             </div>
           </div>
 
+          <div v-if="isSim && simCash != null" class="cash-hint">
+            可用资金 <span class="num">{{ fmtMoney(simCash) }}</span>
+            <span v-if="buy.price && buy.quantity && buy.price * buy.quantity > simCash" class="cash-over">
+              这笔要 {{ fmtMoney(buy.price * buy.quantity) }}，超出可用
+            </span>
+          </div>
+
           <button class="trade-btn buy-btn" :disabled="!canBuy || buying"
             @click="executeBuy">
             {{ buying ? '提交中...' : `确认买入${buy.quantity ? ' '+buy.quantity+'股' : ''}` }}
@@ -141,7 +148,13 @@
             </div>
           </div>
 
-          <button class="trade-btn sell-btn" :disabled="!canSell || selling"
+          <div v-if="!sellHoldings.length" class="sell-empty">
+            <div class="se-icon">◫</div>
+            <div>当前没有可卖持仓</div>
+            <div class="se-tip">模拟盘还没有成交过；等信号成交或用左侧买入建仓后，这里会出现可卖标的。</div>
+          </div>
+
+          <button v-else class="trade-btn sell-btn" :disabled="!canSell || selling"
             @click="executeSell">
             {{ selling ? '提交中...' : `确认卖出${sell.quantity ? ' '+sell.quantity+'股' : ''}` }}
           </button>
@@ -286,6 +299,10 @@ const sellHoldings = computed(() => {
 const selectedHolding = computed(() =>
   sellHoldings.value.find(h => h.code === sell.value.code)
 )
+
+// 模拟盘直接读台账里的可用资金；实盘以券商账户为准，不在这里显示
+const simCash = computed(() => isSim.value ? (store.portfolio?.cash ?? null) : null)
+const fmtMoney = v => '¥' + (+v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })
 
 const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
 const canSell = computed(() => sell.value.code && sell.value.quantity > 0 &&
@@ -511,4 +528,14 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid rgba(240,165,0,0.05);color:var(--text-dim); }
 .holding-row:last-child { border-bottom:none; }
 .holding-row strong { color:var(--text); }
+
+.cash-hint { display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 4px;font-size:12px;color:var(--qt-text-2); }
+.cash-hint .num { color:var(--qt-text); }
+.cash-over { color:var(--red);font-size:11px; }
+.sell-empty {
+  margin-top:14px;padding:26px 16px;border:1px dashed var(--qt-line);border-radius:8px;
+  text-align:center;color:var(--qt-text-2);font-size:13px;
+}
+.sell-empty .se-icon { font-size:22px;opacity:.45;margin-bottom:6px; }
+.sell-empty .se-tip { margin-top:6px;font-size:11px;color:var(--qt-text-3);line-height:1.6; }
 </style>
