@@ -763,15 +763,18 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     logger.info("K线预热完成：%d 成功 %d 失败 %d 待发布，候选补齐 %d 只"
                 "（%d 只等发布 / %d 只未更新），库存 %d 条",
                 done, failed, pending, refreshed, waiting, stalled, s.get("bars", 0))
-    msg = f"预热完成：{done} 只成功，{failed} 只失败"
-    if pending:
-        msg += f"，{pending} 只等今日日线发布（16:30 前属正常）"
+    # pending（核心跟踪的标的）与 waiting（其余候选）是同一件事：今日日线还没到
+    # 发布时点。分开数会把日志写成「1 只等…（291 只候选等…）」，直接合并成一句。
+    deferred = pending + waiting
+    msg = f"预热完成：{done} 只更新"
+    if failed:
+        msg += f"，{failed} 只失败"
     if refreshed:
         msg += f"，另补齐 {refreshed} 只候选"
-    if waiting:
-        msg += f"（{waiting} 只候选等今日日线发布）"
+    if deferred:
+        msg += f"；{deferred} 只等今日日线发布（16:30 前属正常）"
     if stalled:
-        msg += f"（{stalled} 只未更新，常见原因：行情源限流降级、停牌或已退市）"
+        msg += f"；{stalled} 只未更新（常见原因：行情源限流降级、停牌或已退市）"
 
     # ok 必须反映「跟踪的标的里有没有补不上」：以前永远返回 True，于是
     # 2026-10-20 那次「0 只成功、2 只失败」在台账里照样是 succeeded，
