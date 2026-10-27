@@ -284,7 +284,7 @@ const execRows = computed(() => {
   const rows = [
     { label: '已成交', n: e.filled || 0, hit_rate: e.filled_hit_rate },
     { label: '未成交', n: e.not_executed || 0, hit_rate: e.not_executed_hit_rate },
-    { label: '拦截未下单', n: e.blocked || 0, hit_rate: e.blocked_hit_rate },
+    { label: '拦截未下单', n: e.blocked || 0, hit_rate: null },
     { label: '无台账', n: e.unknown || 0, hit_rate: null },
   ]
   return rows.filter(r => r.n > 0)
