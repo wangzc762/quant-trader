@@ -1,0 +1,9 @@
+fix: 测试套件改跑隔离库，别再把假数据写进生产 Mongo
+
+跑一次全量测试就会改生产的 market_meta.suspend_fetch（被写成夹具里的 10-20）、
+覆盖 metrics_meta 的关注名单基线、往 news_items 塞一条标题为「T」的假新闻。
+停牌保护靠 suspend_fetch 判断「数据源是否应答过」，被改错就等于今天没跑。
+
+tests/__init__.py 里把测试进程的 MONGODB_DATABASE 切到 quant_trader_test，
+全套读写落在一个隔离库；新增 test_hermetic_env.py 守住这层重定向。
+生产里被污染的 suspend_fetch 已用真实数据重新拉取，假新闻已删。

@@ -309,6 +309,19 @@
 「风控拦截」，`execution.blocked` 单独计数，页面「成交状态」多一个「拦截未下单」chip，
 caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无台账从 18 降到 3。
 
+### 2.17 跑一次测试会往生产 Mongo 写东西（`c4f6b2c`）
+
+`backend/tests/__init__.py` 早就有「禁止外发」的桩（邮件、市场宽度、调度台账路径），
+但**业务落库一直没拦**。10-27 实测：把库名换成空库跑全量，空库里多出 8 条
+`daily_metrics`、1 条假 `news_items`（标题「T」）、被改写的 `metrics_meta.relevant_codes`
+和 `market_meta.suspend_fetch`（日期被写成夹具里的 `2026-10-20`）。生产里 `suspend_fetch`
+是停牌保护「数据源是否应答过」的唯一凭据，被改成 10-20 就会让今天的停牌保护看起来没跑。
+
+修法不是把 `get_db()` 打成 None（会有 30+ 个存储层用例失去真库、全部报错），
+而是在 `backend/tests/__init__.py` 里把整个测试进程的 `MONGODB_DATABASE` 改成
+`quant_trader_test`：读写都落在同一个隔离库，生产库一点不碰；配套
+`backend/tests/test_hermetic_env.py` 断言这层重定向。
+
 ## 待续
 1. **盯 10-28 08:20 预检的 bars 阶段**：修完 `8cdfe55` 后应为 `ok / 17 只 / missing 0`；
    10-27 那轮因为 pending 判据误用整段 `skipped`，这次要确认不再是 `skipped`。

@@ -80,4 +80,21 @@ def _install_no_outbound_guard() -> None:
         pass
 
 
+def _install_mongo_guard() -> None:
+    """测试默认读写的是**测试库**，不是生产库。
+
+    2026-10-27 实测：套件跑一次就会往生产 Mongo 写东西 —— `test_stage_visibility`
+    里 `ingest_day("2026-10-20")` 只打了 `_fetch_day`/`metrics_store.save` 的桩，
+    没拦 `_record_suspend_fetch`，于是把 `market_meta.suspend_fetch.date` 改成
+    10-20；`relevant_codes` 的单测把基线覆盖成夹具里的 2 只；`news_store.save`
+    的单测往 `news_items` 塞了一条标题为「T」的假新闻。生产上这些都会被当真。
+
+    这些单测本身需要一个真 Mongo 来验证读写，所以不能简单地返回 None（会把
+    30+ 个存储层用例打挂）。改成把整个测试进程的库名切成 `quant_trader_test`：
+    读写都落在同一个隔离库里，生产 `quant_trader` 一点都碰不到。
+    """
+    os.environ["MONGODB_DATABASE"] = "quant_trader_test"
+
+
 _install_no_outbound_guard()
+_install_mongo_guard()
