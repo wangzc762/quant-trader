@@ -268,15 +268,15 @@
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th>区间</th><th class="c-opt">标的数</th><th>总收益</th><th>最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
+          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th class="hide-xs">区间</th><th class="c-opt">标的数</th><th>总收益</th><th class="hide-xs">最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in history" :key="h.task_id">
               <td><input type="checkbox" class="cmp-check" :checked="compareSel.includes(h.task_id)" @change="toggleCompare(h.task_id)" /></td>
               <td class="mono">{{ fmtShort(h.created_at) }}</td>
-              <td class="mono">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
+              <td class="mono hide-xs">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
               <td class="c-opt">{{ h.config?.universe?.length || 0 }}</td>
               <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ h.metrics?.total_return }}%</td>
-              <td class="mono">{{ h.metrics?.max_drawdown }}%</td>
+              <td class="mono hide-xs">{{ h.metrics?.max_drawdown }}%</td>
               <td class="mono c-opt">{{ h.metrics?.sharpe }}</td>
               <td><button class="btn btn-ghost btn-sm" @click="loadResult(h.task_id)">查看</button></td>
             </tr>
