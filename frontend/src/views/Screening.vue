@@ -159,8 +159,8 @@
             <th class="hide-sm">#</th>
             <th data-tip="股票代码">代码</th>
             <th data-tip="股票名称">名称</th>
-            <th data-tip="最新成交价格（元）">现价</th>
-            <th data-tip="当日涨跌幅百分比">涨跌幅</th>
+            <th class="hide-sm" data-tip="最新成交价格（元）">现价</th>
+            <th class="hide-sm" data-tip="当日涨跌幅百分比">涨跌幅</th>
             <th class="hide-sm" data-tip="成交额（元），反映市场活跃度">成交额</th>
             <th class="hide-sm" data-tip="量比 = 当日成交量 / 近5日平均成交量，大于1表示放量">量比</th>
             <th data-tip="本轮预算 = 可用资金×动用比例；单标总持仓上限 = 账户总资产×单标最大仓位（2026-09 口径）">建议买入</th>
@@ -175,8 +175,8 @@
               <td class="num hide-sm" style="color:var(--qt-text-2)">{{ String(i+1).padStart(2,'0') }}</td>
               <td class="num amber">{{ c.code }}<span v-if="rowFlag(c)" class="row-flag" :class="rowFlag(c).level">{{ rowFlag(c).text }}</span></td>
               <td>{{ c.name }}</td>
-              <td class="num">{{ c.price?.toFixed(3) ?? '-' }}</td>
-              <td class="num" :class="c.pct_chg > 0 ? 'profit' : c.pct_chg < 0 ? 'loss' : 'neutral'">
+              <td class="num hide-sm">{{ c.price?.toFixed(3) ?? '-' }}</td>
+              <td class="num hide-sm" :class="c.pct_chg > 0 ? 'profit' : c.pct_chg < 0 ? 'loss' : 'neutral'">
                 {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}
               </td>
               <td class="num hide-sm" data-tip="单位：万元">{{ c.amount != null ? (c.amount/10000).toFixed(0)+'万' : '-' }}</td>
@@ -196,6 +196,7 @@
                     <div class="detail-title">
                       <span class="amber">{{ c.code }}</span>
                       <span>{{ c.name }}</span>
+                      <span class="m-only num">{{ c.price?.toFixed(3) ?? '-' }} · {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}</span>
                       <span class="tag tag-hold">{{ typeLabel(c.instrument_type) }}</span>
                     </div>
                     <p class="reason">{{ c.recommend_reason || '暂无推荐理由' }}</p>
@@ -687,6 +688,8 @@ function sentimentTag(s) {
 .detail-row td { padding:0;border-top:none;background:var(--qt-surface-weak); }
 .detail-panel { display:grid;grid-template-columns:minmax(0,1.35fr) minmax(260px,.65fr);gap:18px;padding:18px 20px;border-top:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line); }
 .detail-title { display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:10px; }
+/* 手机上表格隐藏了现价/涨跌幅列，改在详情标题里给 */
+.m-only { display:none;color:var(--qt-text-2);font-weight:400;font-size:var(--qt-fs-xs); }
 .reason { margin:0 0 14px;color:var(--qt-text-1);line-height:1.7;font-size:var(--qt-fs-sm); }
 .factor-summary { margin:-4px 0 14px;color:var(--qt-accent);font-size:var(--qt-fs-xs);line-height:1.6; }
 .metric-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px; }
@@ -740,6 +743,7 @@ function sentimentTag(s) {
 }
 /* 手机上展开行不再把整张表撑宽：列宽只按表头算，详情在窄列里自己换行 */
 @media (max-width:640px) {
+  .m-only { display:inline; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
   .detail-title { flex-wrap:wrap; }

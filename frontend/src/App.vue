@@ -660,6 +660,9 @@ a { text-decoration:none; color:inherit; }
   .hide-sm { display:none !important; }
   /* 列变少后别再按桌面内边距撑宽，否则 4 列也放不进 324px */
   .data-table th, .data-table td { padding:8px 10px; }
+  /* 窄屏按百分比分列，内容超宽就省略，不再靠内容撑列宽 */
+  .data-table { table-layout:fixed; width:100%; }
+  .data-table th, .data-table td { overflow:hidden; text-overflow:ellipsis; }
   /* 状态条上的长说明在手机上截断，完整内容看悬停/详情 */
   .rs-detail, .fs-detail { max-width:46vw; }
 }
