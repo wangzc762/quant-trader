@@ -338,15 +338,19 @@ def data_freshness():
         "status": run.get("status"),
         "run_id": run.get("run_id"),
         "checked_at": run.get("started_at"),
-        "stages": {name: _freshness_stage(stages.get(name))
+        "stages": {name: _freshness_stage(stages.get(name), name)
                    for name in ("bars", "metrics", "suspend")},
         "warnings": [w.get("text") for w in (summary.get("warnings") or [])
                      if isinstance(w, dict) and w.get("text")][:3],
     }
 
 
-def _freshness_stage(info) -> dict:
-    """把一个预检阶段压成 {status, note}；detail 允许是二次编码的 JSON 串。"""
+def _freshness_stage(info, kind: str | None = None) -> dict:
+    """把一个预检阶段压成 {status, note}；detail 允许是二次编码的 JSON 串。
+
+    `kind` 决定措辞：同样是 `checked`，日线说「N 只日线到哪天」，指标说
+    「N 只已对到哪天」—— 两者口径不同，混用会让人以为日线是「只」还是「天」。
+    """
     if not isinstance(info, dict):
         return {"status": None, "note": "未检查"}
     status = info.get("status")
@@ -358,23 +362,31 @@ def _freshness_stage(info) -> dict:
             detail = {"note": detail}
     if not isinstance(detail, dict):
         detail = {}
+    target = detail.get("target")
+    checked = detail.get("checked")
     if status == "failed":
         note = detail.get("error") or detail.get("reason") or "检查未通过"
         if detail.get("missing_total"):
-            target = detail.get("target")
             note += (f"（{target} 缺 {detail['missing_total']} 只）" if target
                      else f"（缺 {detail['missing_total']} 只）")
     elif detail.get("reason"):
         note = str(detail["reason"])
-    elif detail.get("missing_total"):
-        note = f"缺 {detail['missing_total']} 只（{detail.get('target') or '—'}）"
-    elif "checked" in detail:                      # metrics
-        note = f"{detail['checked']} 只已对到 {detail.get('target') or '—'}"
-    elif "ok" in detail and "target" in detail:    # bars
-        note = f"{detail['ok']} 只日线到 {detail['target']}"
-    elif "date" in detail:                         # suspend
-        note = (f"{detail['date']} 停牌 {detail.get('取到') or 0} 只，"
+    elif kind == "bars" and checked is not None:
+        if detail.get("missing_total"):
+            note = f"{checked} 只已核对，缺 {detail['missing_total']} 只（{target or '—'}）"
+        else:
+            note = f"{checked} 只日线都到 {target or '—'}"
+    elif kind == "metrics" and checked is not None:
+        note = f"{checked} 只已对到 {target or '—'}"
+        if detail.get("missing_total"):
+            note += f"，缺 {detail['missing_total']} 只"
+    elif kind == "suspend" and ("date" in detail or detail.get("取到") is not None):
+        note = (f"{detail.get('date') or '今日'} 停牌 {detail.get('取到') or 0} 只，"
                 f"关注名单 {detail.get('关注') or 0} 只")
+    elif checked is not None:
+        note = f"{checked} 只（{target or '—'}）"
+    elif detail.get("missing_total"):
+        note = f"缺 {detail['missing_total']} 只（{target or '—'}）"
     else:
         note = ""
     return {"status": status, "note": note}

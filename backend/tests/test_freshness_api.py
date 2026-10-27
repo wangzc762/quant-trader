@@ -57,9 +57,17 @@ class FreshnessApiTest(unittest.TestCase):
 
     def test_bars_ok_after_close(self):
         out = self._call([_run({
-            "bars": _stage("ok", {"target": "2026-10-26", "ok": 17, "failed": 0}),
+            "bars": _stage("ok", {"target": "2026-10-26", "checked": 17,
+                                  "missing": [], "missing_total": 0}),
         })])
-        self.assertEqual(out["stages"]["bars"]["note"], "17 只日线到 2026-10-26")
+        self.assertEqual(out["stages"]["bars"]["note"], "17 只日线都到 2026-10-26")
+
+    def test_bars_missing_after_close(self):
+        out = self._call([_run({
+            "bars": _stage("missing", {"target": "2026-10-26", "checked": 17,
+                                       "missing": ["512890"], "missing_total": 1}),
+        }, status="partial")])
+        self.assertIn("缺 1 只", out["stages"]["bars"]["note"])
 
     def test_failed_metrics_reports_count(self):
         out = self._call([_run({
