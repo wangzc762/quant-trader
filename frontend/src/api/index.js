@@ -85,7 +85,9 @@ export const api = {
   toggleAlert:       (id, enabled)   => http.put(`/alerts/${id}/toggle`, null, { params: { enabled } }),
 
   // 调度任务中心（规格书 §9.1）
-  getSchedulerStatus:  ()            => http.get('/scheduler/status'),  getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
+  getSchedulerStatus:  ()            => http.get('/scheduler/status'),
+  getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
+  getFreshness:        ()            => http.get('/scheduler/freshness'),
   getSchedulerRuns:    (params = {}) => http.get('/scheduler/runs', { params }),
   getSchedulerRun:     (runId)       => http.get(`/scheduler/runs/${runId}`),
   getSchedulerMetrics: ()            => http.get('/scheduler/metrics'),

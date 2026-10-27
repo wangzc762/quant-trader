@@ -43,6 +43,20 @@
       </span>
     </div>
 
+    <!-- 数据体检：分析用的数据齐不齐（取 08:20 预检的结论） -->
+    <div v-if="freshness && freshness.available" class="card" :style="{ marginBottom:'16px',
+        padding:'10px 16px', display:'flex', alignItems:'center', gap:'12px', fontSize:'13px',
+        borderLeft:`4px solid ${freshness.ok ? 'var(--qt-ok)' : 'var(--qt-warn)'}` }">
+      <span style="font-weight:700;whiteSpace:'nowrap'">数据体检</span>
+      <span :style="{ color: healthTone, flex:1 }">{{ healthText }}</span>
+      <span v-if="freshness.warnings && freshness.warnings.length"
+            style="color:var(--qt-warn);font-size:12px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+            :title="freshness.warnings.join('；')">{{ freshness.warnings[0] }}</span>
+      <span style="color:var(--qt-text-3);font-size:12px;whiteSpace:'nowrap'">
+        {{ (freshness.checked_at || '').slice(5, 16).replace('T', ' ') }} 预检
+      </span>
+    </div>
+
     <!-- 统计卡 -->
     <div class="grid-4" :style="{ marginBottom:'16px', gridTemplateColumns: isSim ? '' : 'repeat(5,1fr)' }">
       <template v-if="isSim && sim">
@@ -171,6 +185,19 @@ const screening = ref(false)
 const syncing   = ref(false)
 const statusMsg = ref('')
 const regime    = ref(null)
+const freshness = ref(null)
+const healthText = computed(() => {
+  const stages = freshness.value?.stages || {}
+  return [['bars', '日线'], ['metrics', '指标'], ['suspend', '停牌']].map(([key, label]) => {
+    const s = stages[key] || {}
+    const mark = s.status === 'ok' ? '✓' : s.status === 'skipped' ? '·' : s.status === 'failed' ? '✗' : '?'
+    return `${label} ${mark}${s.note ? ' ' + s.note : ''}`
+  }).join('　')
+})
+const healthTone = computed(() => {
+  if (!freshness.value?.available) return 'var(--qt-text-3)'
+  return freshness.value.ok ? 'var(--qt-text-2)' : 'var(--qt-warn)'
+})
 const regimeColor = computed(() => ({
   进攻:'#00b894', 中性:'#f0a500', 防御:'#e17055',
 })[regime.value?.regime] || '#636e72')
@@ -198,6 +225,7 @@ onMounted(async () => {
   if (rp.status === 'fulfilled')   real.value = rp.value.data
   if (dpnl.status === 'fulfilled') realDailyPnl.value = dpnl.value.data
   try { regime.value = (await api.getMarketRegime()).data } catch {}
+  try { freshness.value = (await api.getFreshness()).data } catch {}
 })
 
 watch(() => modeStore.mode, loadSignals)

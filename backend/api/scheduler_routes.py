@@ -15,6 +15,7 @@
 - 手动触发必须显式传 dry_run，并生成新的审计记录；
 - 绝不提供「手动触发自动实盘成交」接口。
 """
+import json
 import logging
 import os
 import re
@@ -315,6 +316,68 @@ def _run_brief(run: Optional[dict]) -> Optional[dict]:
         "duration_ms": run.get("duration_ms"),
         "trigger_type": run.get("trigger_type"),
     }
+
+
+@router.get("/freshness")
+def data_freshness():
+    """数据体检：最近一次盘前预检 —— 「今天的分析到底用的是哪天的数据」。
+
+    首页只需要三句话：日线到没到、指标对到哪天、停牌抓没抓到。预检本身在
+    08:20 跑（`dependency_preflight`），结论已经在它的阶段 detail 里；这里把
+    detail 摊平成一句人话，免得每次要去任务中心翻运行记录。
+    """
+    runs = st.list_runs(job_id="dependency_preflight", limit=1)
+    if not runs:
+        return {"available": False, "reason": "还没有跑过数据预检"}
+    run = runs[0]
+    summary = run.get("summary") or {}
+    stages = summary.get("stages") or {}
+    return {
+        "available": True,
+        "ok": run.get("status") == "succeeded",
+        "status": run.get("status"),
+        "run_id": run.get("run_id"),
+        "checked_at": run.get("started_at"),
+        "stages": {name: _freshness_stage(stages.get(name))
+                   for name in ("bars", "metrics", "suspend")},
+        "warnings": [w.get("text") for w in (summary.get("warnings") or [])
+                     if isinstance(w, dict) and w.get("text")][:3],
+    }
+
+
+def _freshness_stage(info) -> dict:
+    """把一个预检阶段压成 {status, note}；detail 允许是二次编码的 JSON 串。"""
+    if not isinstance(info, dict):
+        return {"status": None, "note": "未检查"}
+    status = info.get("status")
+    detail = info.get("detail")
+    if isinstance(detail, str):
+        try:
+            detail = json.loads(detail)
+        except ValueError:
+            detail = {"note": detail}
+    if not isinstance(detail, dict):
+        detail = {}
+    if status == "failed":
+        note = detail.get("error") or detail.get("reason") or "检查未通过"
+        if detail.get("missing_total"):
+            target = detail.get("target")
+            note += (f"（{target} 缺 {detail['missing_total']} 只）" if target
+                     else f"（缺 {detail['missing_total']} 只）")
+    elif detail.get("reason"):
+        note = str(detail["reason"])
+    elif detail.get("missing_total"):
+        note = f"缺 {detail['missing_total']} 只（{detail.get('target') or '—'}）"
+    elif "checked" in detail:                      # metrics
+        note = f"{detail['checked']} 只已对到 {detail.get('target') or '—'}"
+    elif "ok" in detail and "target" in detail:    # bars
+        note = f"{detail['ok']} 只日线到 {detail['target']}"
+    elif "date" in detail:                         # suspend
+        note = (f"{detail['date']} 停牌 {detail.get('取到') or 0} 只，"
+                f"关注名单 {detail.get('关注') or 0} 只")
+    else:
+        note = ""
+    return {"status": status, "note": note}
 
 
 @router.get("/runs")
