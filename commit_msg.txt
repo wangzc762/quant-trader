@@ -1,0 +1,6 @@
+fix: 被风控拦下的信号不再算「无成交台账」
+
+exec_status 只有模拟盘撮合会写，实盘被风控拦下的信号这一列是空的，复盘把它们
+算进「无台账 18 条」，读起来像数据丢了。拦下的从来没打算下单，单独记 blocked：
+_exec_label 空值时会看 decision_stage=blocked 或 decision_status 含「风控拦截」，
+execution.blocked 单独计数，页面「成交状态」多一个「拦截未下单」chip，caveat 分开说。

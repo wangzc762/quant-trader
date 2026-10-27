@@ -17,12 +17,17 @@ def _bars():
     })
 
 
-def _row(code, action, exec_status=None, mode="sim", conf=0.8):
+def _row(code, action, exec_status=None, mode="sim", conf=0.8, decision_stage=None,
+         decision_status=None):
     r = {"stock_code": code, "action": action, "confidence": conf,
          "created_at": "2026-08-05 09:00:00", "mode": mode,
          "reasoning": "[快速分析] 技术评分 0.7"}
     if exec_status is not None:
         r["exec_status"] = exec_status
+    if decision_stage is not None:
+        r["decision_stage"] = decision_stage
+    if decision_status is not None:
+        r["decision_status"] = decision_status
     return r
 
 
@@ -34,6 +39,17 @@ def _review(rows):
 
 
 class ExecutionAwarenessTest(unittest.TestCase):
+    def test_blocked_signal_is_not_counted_as_unknown(self):
+        """风控拦下的信号从来没打算下单，不该混进「无法判断是否成交」。"""
+        out = _review([
+            _row("600010", "买入", decision_stage="blocked", mode="real"),
+            _row("600011", "卖出", decision_status="风控拦截：大盘防御", mode="real"),
+            _row("600012", "买入"),                      # 真的没有台账
+        ])
+        ex = out["execution"]
+        self.assertEqual(ex["blocked"], 2)
+        self.assertEqual(ex["unknown"], 1)
+
     def test_label_normalisation(self):
         from backend.engine.signal_review import _exec_label
         self.assertEqual(_exec_label("Filled "), "filled")

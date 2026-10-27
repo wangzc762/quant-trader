@@ -167,7 +167,7 @@ def _type_label(raw) -> str:
     return _TYPE_LABELS.get(key, key)
 
 
-_EXEC_LABELS = ("filled", "rejected", "not_executed")
+_EXEC_LABELS = ("filled", "rejected", "not_executed", "blocked")
 
 # 风控拦截的理由归一：台账里的原文很长（「大盘防御：沪深300 收盘 4105 同时
 # 跌破 MA20(4296) 与 MA60(4497)…」），按关键字聚成几类才看得出拦得对不对。
@@ -205,14 +205,21 @@ def _block_correct(action: str, ret_pct: float) -> bool | None:
     return None
 
 
-def _exec_label(raw) -> str:
-    """成交状态归一：filled / rejected / not_executed / unknown。
+def _exec_label(raw, row: dict | None = None) -> str:
+    """成交状态归一：filled / rejected / not_executed / blocked / unknown。
 
     unknown 是历史遗留（台账一开始没有 exec_status 列），不能当成「没成交」，
-    也不能当成「成交了」。
+    也不能当成「成交了」。被风控拦下的信号从来没打算下单，单独记 blocked，
+    不然全算进「无法判断是否成交」会把统计搅浑。
     """
     v = str(raw or "").strip().lower()
-    return v if v in _EXEC_LABELS else "unknown"
+    if v in _EXEC_LABELS:
+        return v
+    if row is not None:
+        if str(row.get("decision_stage") or "") == "blocked" or \
+           "风控拦截" in str(row.get("decision_status") or ""):
+            return "blocked"
+    return "unknown"
 
 
 def _pct(v) -> str:
@@ -401,7 +408,7 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "bench_ret_pct": bench_ret, "excess_pct": excess, "beat": is_beat,
             "reasoning": str(r.get("reasoning") or "")[:60],
             "mode": str(r.get("mode") or "unknown"),
-            "exec_status": _exec_label(r.get("exec_status")),
+            "exec_status": _exec_label(r.get("exec_status"), r),
             # 标的类型：防御档「只放行宽基 ETF」这条规则的对错，只能靠
             # 「宽基 ETF 的实际命中率」来判，不分类型就永远看不到。
             "instrument_type": (r.get("instrument_type") or r.get("candidate_type")),
@@ -490,14 +497,16 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     n_filled, hr_filled = _ex("filled")
     n_rejected, hr_rejected = _ex("rejected")
     n_never, hr_never = _ex("not_executed")
+    n_blocked, hr_blocked = _ex("blocked")
     n_unknown, hr_unknown = _ex("unknown")
     unexecuted = n_rejected + n_never
     parts = []
-    if total and (unexecuted or n_unknown):
-        # 三个桶（已成交/未成交/无台账）页面已经单独摆出来了，这里只说影响：
-        # 命中率是「假设全额成交」的纸面口径，别当真实战绩。
+    if total and (unexecuted or n_unknown or n_blocked):
+        # 分桶页面已经单独摆出来了，这里只说影响：命中率是「假设全额成交」的纸面口径。
         parts.append(f"命中率按「信号日开盘价全额成交」计算；计入的 {total} 条里 "
-                     f"已成交 {total - unexecuted - n_unknown} 条")
+                     f"已成交 {n_filled} 条")
+        if n_blocked:
+            parts.append(f"风控拦下未下单 {n_blocked} 条")
         if unexecuted:
             parts.append(f"未成交 {unexecuted} 条（模拟盘被拒 {n_rejected}、"
                          f"实盘根本没下单 {n_never}）")
@@ -627,10 +636,12 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
             "filled": n_filled,
             "rejected": n_rejected,
             "not_executed": n_never,
+            "blocked": n_blocked,
             "unknown": n_unknown,
             "filled_hit_rate": hr_filled,
             "rejected_hit_rate": hr_rejected,
             "not_executed_hit_rate": hr_never,
+            "blocked_hit_rate": hr_blocked,
             "unexecuted": unexecuted,
             "basis": "命中率按「信号日开盘价全额成交」计算，未成交条目不含费用与滑点",
         },
