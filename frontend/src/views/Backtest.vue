@@ -296,10 +296,12 @@ import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, DataZoomComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
+import { useChartPalette } from '../composables/useChartPalette'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer])
 
 const toast = useToastStore()
+const pal = useChartPalette()
 
 const today = new Date()
 const threeMonthsAgo = new Date(today)
@@ -504,11 +506,11 @@ const compareOption = computed(() => {
   }))
   return {
     tooltip: { trigger: 'axis', valueFormatter: v => Number(v).toFixed(4) },
-    legend: { textStyle: { color: '#8b96a8', fontSize: 11 }, top: 4, type: 'scroll' },
+    legend: { textStyle: { color: pal.value.axis, fontSize: 11 }, top: 4, type: 'scroll' },
     grid: { left: 60, right: 20, top: 40, bottom: 30 },
-    xAxis: { type: 'time', axisLabel: { color: '#888', fontSize: 10 } },
-    yAxis: { type: 'value', scale: true, axisLabel: { color: '#888', formatter: v => v.toFixed(2) },
-             splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)' } } },
+    xAxis: { type: 'time', axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    yAxis: { type: 'value', scale: true, axisLabel: { color: pal.value.axis, formatter: v => v.toFixed(2) },
+             splitLine: { lineStyle: { color: pal.value.split } } },
     series,
   }
 })
@@ -519,13 +521,13 @@ const navOption = computed(() => {
   return {
     tooltip: { trigger: 'axis', formatter: p => `${p[0].axisValue}<br/>净值: ${p[0].value}` },
     grid: { left: 60, right: 20, top: 20, bottom: 60 },
-    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: '#888', fontSize: 10 } },
-    yAxis: { type: 'value', min: d => Math.floor(d.min * 100) / 100, axisLabel: { color: '#888' }, splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)' } } },
+    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    yAxis: { type: 'value', min: d => Math.floor(d.min * 100) / 100, axisLabel: { color: pal.value.axis }, splitLine: { lineStyle: { color: pal.value.split } } },
     dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 5 }],
     series: [{
       type: 'line', data: curve.map(p => p.nav), smooth: true, symbol: 'none',
-      lineStyle: { color: '#f0a500', width: 2 },
-      areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: 'rgba(240,165,0,0.25)' }, { offset: 1, color: 'rgba(240,165,0,0.02)' }] } },
+      lineStyle: { color: pal.value.accent, width: 2 },
+      areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: pal.value.areaTop }, { offset: 1, color: pal.value.areaBottom }] } },
     }],
   }
 })
@@ -542,13 +544,13 @@ const drawdownOption = computed(() => {
   return {
     tooltip: { trigger: 'axis', formatter: p => `${p[0].axisValue}<br/>回撤: ${p[0].value.toFixed(2)}%` },
     grid: { left: 60, right: 20, top: 20, bottom: 60 },
-    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: '#888', fontSize: 10 } },
-    yAxis: { type: 'value', axisLabel: { color: '#888', formatter: v => v + '%' }, splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)' } } },
+    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    yAxis: { type: 'value', axisLabel: { color: pal.value.axis, formatter: v => v + '%' }, splitLine: { lineStyle: { color: pal.value.split } } },
     dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 5 }],
     series: [{
       type: 'line', data: dd.map(v => Math.round(v * 100) / 100), smooth: true, symbol: 'none',
-      lineStyle: { color: '#00e5a0', width: 1.5 },
-      areaStyle: { color: 'rgba(0,229,160,0.12)' },
+      lineStyle: { color: pal.value.down, width: 1.5 },
+      areaStyle: { color: pal.value.downArea },
     }],
   }
 })

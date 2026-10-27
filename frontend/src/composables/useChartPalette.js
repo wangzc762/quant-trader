@@ -19,6 +19,7 @@ export function useChartPalette() {
         accent: '#f0a500',
         areaTop: 'rgba(240,165,0,0.2)',
         areaBottom: 'rgba(240,165,0,0.01)',
+        downArea: 'rgba(0,229,160,0.12)',
       }
     : {
         axis: '#6b7482',
@@ -33,5 +34,6 @@ export function useChartPalette() {
         accent: '#b7791f',
         areaTop: 'rgba(183,121,31,0.16)',
         areaBottom: 'rgba(183,121,31,0.01)',
+        downArea: 'rgba(15,157,104,0.10)',
       })
 }
