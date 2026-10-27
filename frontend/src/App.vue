@@ -593,7 +593,7 @@ a { text-decoration:none; color:inherit; }
   .page-header { flex-wrap:wrap; gap:10px; }
   .mode-hint { display:none; }        /* 窄屏放不下，模式徽标已经说明了来源 */
   .feed-strip { margin-left:0; }      /* 换行后不该再被推到最右 */
-  .main-area > :last-child { padding:12px; }
+  .main-area > :last-child { padding:12px 12px 76px; }
 }
 
 /* 页面内容区 */

@@ -160,8 +160,7 @@ watch(() => route.path, () => { panelOpen.value = false })
   box-shadow: 0 6px 22px rgba(0,0,0,0.4), 0 0 18px rgba(240,165,0,0.25);
 }
 .help-bubble.dragging { cursor: grabbing; transform: scale(1.12); transition: none; }
-.help-bubble.open { border-color: var(--amber); background: rgba(240,165,0,0.22); }
-.help-q {
+.help-bubble.open { border-color: var(--amber); background: rgba(240,165,0,0.22); }.help-q {
   font-family: var(--font-ttl), var(--font-num), monospace;
   font-size: 20px; font-weight: 700;
   color: var(--amber);
