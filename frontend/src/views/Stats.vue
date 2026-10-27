@@ -226,6 +226,7 @@ import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
+import { useChartPalette } from '../composables/useChartPalette'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
@@ -330,24 +331,25 @@ const pctFmt = v => {
 }
 
 // ── 公共样式 ────────────────────────────
-const axisStyle = {
-  axisLabel: { color: '#3a4a64', fontSize: 10, fontFamily: 'DM Mono' },
-  axisLine:  { lineStyle: { color: 'rgba(240,165,0,0.1)' } },
-  splitLine: { lineStyle: { color: 'rgba(240,165,0,0.06)', type: 'dashed' } },
-}
+const pal = useChartPalette()
+const axisStyle = () => ({
+  axisLabel: { color: pal.value.axis, fontSize: 10, fontFamily: 'DM Mono' },
+  axisLine:  { lineStyle: { color: pal.value.axisLine } },
+  splitLine: { lineStyle: { color: pal.value.split, type: 'dashed' } },
+})
 
 function tooltipBase(unit) {
   return {
     trigger: 'axis',
-    backgroundColor: '#0d1424',
-    borderColor: 'rgba(240,165,0,0.2)',
-    textStyle: { color: '#c8d4e8', fontFamily: 'DM Mono', fontSize: 12 },
+    backgroundColor: pal.value.tipBg,
+    borderColor: pal.value.tipBorder,
+    textStyle: { color: pal.value.tipText, fontFamily: 'DM Mono', fontSize: 12 },
     formatter: params => {
       const p = params[0]
       const v = +p.value
-      const color = v >= 0 ? '#ff3d6e' : '#00e5a0'   // 红涨绿跌
+      const color = v >= 0 ? pal.value.up : pal.value.down   // 红涨绿跌
       const prefix = v > 0 ? '+' : ''
-      return `<div style="font-size:11px;color:#5a6a84;margin-bottom:4px">${p.name}</div>
+      return `<div style="font-size:11px;color:${pal.value.tipSub};margin-bottom:4px">${p.name}</div>
               <div style="color:${color};font-weight:600">${prefix}${v.toFixed(2)}${unit}</div>`
     }
   }
@@ -358,8 +360,8 @@ const dayPnlOption = computed(() => ({
   backgroundColor: 'transparent',
   tooltip: tooltipBase(''),
   grid: { left: 65, right: 20, top: 20, bottom: 30 },
-  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
-  yAxis: { type: 'value', ...axisStyle },
+  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle(), splitLine: { show: false } },
+  yAxis: { type: 'value', ...axisStyle() },
   series: [{
     type: 'bar',
     data: daily.value.map(d => ({
@@ -379,8 +381,8 @@ const dayPnlPctOption = computed(() => ({
   backgroundColor: 'transparent',
   tooltip: tooltipBase('%'),
   grid: { left: 55, right: 20, top: 20, bottom: 30 },
-  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
-  yAxis: { type: 'value', ...axisStyle, axisLabel: { ...axisStyle.axisLabel, formatter: v => v.toFixed(1) + '%' } },
+  xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle(), splitLine: { show: false } },
+  yAxis: { type: 'value', ...axisStyle(), axisLabel: { ...axisStyle()().axisLabel, formatter: v => v.toFixed(1) + '%' } },
   series: [{
     type: 'bar',
     data: daily.value.map(d => ({
@@ -407,8 +409,8 @@ const cumPnlOption = computed(() => {
     backgroundColor: 'transparent',
     tooltip: tooltipBase(''),
     grid: { left: 65, right: 20, top: 20, bottom: 30 },
-    xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle, splitLine: { show: false } },
-    yAxis: { type: 'value', ...axisStyle },
+    xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle(), splitLine: { show: false } },
+    yAxis: { type: 'value', ...axisStyle() },
     series: [{
       type: 'line',
       data: vals,

@@ -15,10 +15,12 @@ import { LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
+import { useChartPalette } from '../../composables/useChartPalette'
 
 use([LineChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
 const props = defineProps({ data: { type: Array, default: () => [] } })
+const pal = useChartPalette()
 
 const hasData = computed(() => props.data.length >= 2)
 const emptyText = computed(() => props.data.length
@@ -39,18 +41,20 @@ const yRange = computed(() => {
   return { min: +(lo - pad).toFixed(4), max: +(hi + pad).toFixed(4) }
 })
 
-const option = computed(() => ({
+const option = computed(() => {
+  const c = pal.value
+  return {
   backgroundColor: 'transparent',
   tooltip: {
     trigger: 'axis',
-    backgroundColor: '#0d1424',
-    borderColor: 'rgba(240,165,0,0.2)',
-    textStyle: { color: '#c8d4e8', fontFamily: 'DM Mono', fontSize: 12 },
+    backgroundColor: c.tipBg,
+    borderColor: c.tipBorder,
+    textStyle: { color: c.tipText, fontFamily: 'DM Mono', fontSize: 12 },
     formatter: params => {
       const p = params[0]
       const v = +p.value
-      const color = v >= 1 ? '#ff3d6e' : '#00e5a0'
-      return `<div style="font-size:11px;color:#5a6a84;margin-bottom:4px">${p.name}</div>
+      const color = v >= 1 ? c.up : c.down
+      return `<div style="font-size:11px;color:${c.tipSub};margin-bottom:4px">${p.name}</div>
               <div>净值 <span style="color:${color};font-weight:600">${v.toFixed(4)}</span></div>`
     }
   },
@@ -58,39 +62,40 @@ const option = computed(() => ({
   xAxis: {
     type: 'category',
     data: props.data.map(d => d.date),
-    axisLabel: { color: '#3a4a64', fontSize: 10, fontFamily: 'DM Mono' },
-    axisLine: { lineStyle: { color: 'rgba(240,165,0,0.1)' } },
+    axisLabel: { color: c.axis, fontSize: 10, fontFamily: 'DM Mono' },
+    axisLine: { lineStyle: { color: c.axisLine } },
     splitLine: { show: false },
   },
   yAxis: {
     type: 'value',
     min: yRange.value.min,
     max: yRange.value.max,
-    axisLabel: { color: '#3a4a64', fontSize: 10, fontFamily: 'DM Mono', formatter: v => v.toFixed(3) },
-    splitLine: { lineStyle: { color: 'rgba(240,165,0,0.06)', type: 'dashed' } },
+    axisLabel: { color: c.axis, fontSize: 10, fontFamily: 'DM Mono', formatter: v => v.toFixed(3) },
+    splitLine: { lineStyle: { color: c.split, type: 'dashed' } },
   },
   series: [{
     type: 'line',
     data: props.data.map(d => d.nav),
     smooth: 0.3,
     symbol: 'none',
-    lineStyle: { width: 2, color: '#f0a500' },
+    lineStyle: { width: 2, color: c.accent },
     areaStyle: {
       color: {
         type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
         colorStops: [
-          { offset: 0, color: 'rgba(240,165,0,0.2)' },
-          { offset: 1, color: 'rgba(240,165,0,0.01)' }
+          { offset: 0, color: c.areaTop },
+          { offset: 1, color: c.areaBottom }
         ]
       }
     },
     markLine: {
       silent: true,
       symbol: 'none',
-      data: [{ yAxis: 1, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+      data: [{ yAxis: 1, lineStyle: { color: c.split, type: 'dashed', width: 1 } }]
     }
   }]
-}))
+  }
+})
 </script>
 
 <style scoped>
