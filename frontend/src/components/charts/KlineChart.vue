@@ -4,7 +4,7 @@
     <div v-else-if="error" class="kline-state kline-err">{{ error }}</div>
     <template v-else>
       <div class="kline-head">
-        <span class="kh-name">{{ meta.name }}</span>
+        <span v-if="meta.name && meta.name !== meta.code" class="kh-name">{{ meta.name }}</span>
         <span class="kh-code">{{ meta.code }}</span>
         <span class="kh-price" :class="lastChg >= 0 ? 'up' : 'down'">
           {{ lastClose.toFixed(precision) }}
@@ -231,9 +231,9 @@ const option = computed(() => {
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
-      { left: 52, right: 14, top: 18, height: chartH - 46 - volH },
+      { left: 52, right: 30, top: 18, height: chartH - 46 - volH },
       ...(props.showVolume
-        ? [{ left: 52, right: 14, top: chartH - 20 - volH, height: volH - 16 }]
+        ? [{ left: 52, right: 30, top: chartH - 20 - volH, height: volH - 16 }]
         : []),
     ],
     xAxis: [
