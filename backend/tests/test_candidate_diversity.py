@@ -81,5 +81,19 @@ class ThemeLimitTest(unittest.TestCase):
         self.assertEqual(list(out["code"]), ["512800", "516310"])
 
 
+class RegimeBlockTest(unittest.TestCase):
+    def test_defense_blocks_sector_and_stock(self):
+        self.assertTrue(screener._blocked_by_regime("etf_sector", True))
+        self.assertTrue(screener._blocked_by_regime("stock", True))
+
+    def test_defense_passes_broad_and_strategy(self):
+        self.assertFalse(screener._blocked_by_regime("etf_broad", True))
+        self.assertFalse(screener._blocked_by_regime("etf_strategy", True))
+
+    def test_other_regime_blocks_nothing(self):
+        self.assertFalse(screener._blocked_by_regime("etf_sector", False))
+        self.assertFalse(screener._blocked_by_regime("stock", False))
+
+
 if __name__ == "__main__":
     unittest.main()

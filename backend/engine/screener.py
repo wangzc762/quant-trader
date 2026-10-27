@@ -349,6 +349,35 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     result_doc["min_factor_coverage"] = MIN_FACTOR_COVERAGE
     result_doc["blocked_by_coverage"] = blocked_by_coverage
     result_doc["theme_dedup"] = theme_dedup
+    # 防御档在风控那一步还会再拦一次：把「真能买」的只数提前算出来，
+    # 否则页面显示「6 只可买」，实际下单只可能成交 2 只。
+    try:
+        from backend.engine import market_regime
+        regime_info = market_regime.get_regime() or {}
+    except Exception as e:
+        logger.debug("选股取大盘档位失败（不影响结果）: %s", e)
+        regime_info = {}
+    allow_broad = bool(regime_info.get("allow_buy_broad"))
+    itypes = candidates.get("_itype")
+    regime_blocked = 0
+    blocked_buyable = 0
+    if itypes is not None:
+        blocked_mask = itypes.map(lambda t: _blocked_by_regime(t, allow_broad))
+        regime_blocked = int(blocked_mask.sum())
+        buyable_mask = candidates.get("_buyable")
+        if buyable_mask is not None:
+            blocked_buyable = int(
+                (buyable_mask.fillna(False).astype(bool) & blocked_mask).sum())
+    summary = result_doc["summary"]
+    summary["regime"] = regime_info.get("regime")
+    summary["regime_allow_broad_only"] = allow_broad
+    summary["regime_blocked_count"] = regime_blocked
+    summary["buyable_in_regime_count"] = max(0, summary.get("buy_count", 0) - blocked_buyable)
+    if regime_blocked:
+        logger.info("选股：当前 %s，风控将再拦 %d 只（宽基/策略 ETF 才放行）",
+                    regime_info.get("regime"), regime_blocked)
+    for row in result_doc.get("candidates") or []:
+        row["regime_blocked"] = _blocked_by_regime(row.get("instrument_type"), allow_broad)
     if theme_dedup["replaced"]:
         logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
                     max_per_theme, theme_dedup["replaced"])
@@ -2677,6 +2706,18 @@ def _etf_theme(name: str) -> str:
         if kw in plain:
             return kw
     return plain[:4] or raw[:4]
+
+
+def _blocked_by_regime(itype: str, allow_buy_broad: bool) -> bool:
+    """防御档会不会把这一类标的拦在门外。
+
+    风控 `risk._check_market_regime` 的口径：防御档只放行宽基/策略型 ETF，
+    个股与行业主题 ETF 一律「暂停新开仓」。选股侧先把这条算出来，
+    页面上的「N 只可买」才不会把注定买不了的也算进去。
+    """
+    if not allow_buy_broad:
+        return False
+    return str(itype or "") not in ("etf_broad", "etf_strategy")
 
 
 def _diversify_by_theme(frame, top_n: int, max_per_theme: int):

@@ -107,6 +107,10 @@
             <template v-if="summary.allocatable_count != null && summary.allocatable_count !== summary.buy_count">
               （分得出钱 {{ summary.allocatable_count }} 只）
             </template>
+            <template v-if="summary.regime_blocked_count > 0">
+              · {{ summary.regime }}档再拦 {{ summary.regime_blocked_count }} 只
+              <em v-if="summary.buyable_in_regime_count != null">（真能买 {{ summary.buyable_in_regime_count }} 只）</em>
+            </template>
           </small>
         </div>
         <div class="summary-item">
