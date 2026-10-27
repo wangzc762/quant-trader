@@ -55,7 +55,7 @@
           <th class="hide-sm" data-tip="风险评分（0-1），越低风险越小">风险</th>
           <th class="hide-sm" data-tip="AI 预测的合理目标价格">目标价</th>
           <th data-tip="结合选股、AI和资金风控后的最终执行建议">最终建议</th>
-          <th data-tip="是否通过风控规则（仓位/置信度/熔断等）">风控</th>
+          <th class="hide-sm" data-tip="是否通过风控规则（仓位/置信度/熔断等）">风控</th>
           <th class="hide-sm" data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
         </tr></thead>
         <tbody>
@@ -86,7 +86,7 @@
                   <small v-if="s.final_quantity">{{ s.final_quantity }} 股/份 · {{ money(s.final_amount) }}</small>
                 </div>
               </td>
-              <td>
+              <td class="hide-sm">
                 <div class="risk-tags">
                   <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag"
                     :data-tip="s.passed_risk ? '已通过风控' : (s.reject_reason||'风控拦截')">

@@ -658,6 +658,10 @@ a { text-decoration:none; color:inherit; }
   .grid-2, .grid-3, .grid-4 { grid-template-columns:1fr !important; gap:12px; }
   /* 手机上只留能一眼看懂的列，其余在详情里看；避免每行都要横向拖 */
   .hide-sm { display:none !important; }
+  /* 列变少后别再按桌面内边距撑宽，否则 4 列也放不进 324px */
+  .data-table th, .data-table td { padding:8px 10px; }
+  /* 状态条上的长说明在手机上截断，完整内容看悬停/详情 */
+  .rs-detail, .fs-detail { max-width:46vw; }
 }
 /* 表格在窄屏放不下，让它自己横向滚，而不是把整页撑宽 */
 @media (max-width:1000px) {

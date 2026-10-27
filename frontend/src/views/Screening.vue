@@ -155,7 +155,7 @@
       <table class="data-table" v-else-if="candidates.length">
         <thead>
           <tr>
-            <th>#</th>
+            <th class="hide-sm">#</th>
             <th data-tip="股票代码">代码</th>
             <th data-tip="股票名称">名称</th>
             <th data-tip="最新成交价格（元）">现价</th>
@@ -171,7 +171,7 @@
         <tbody>
           <template v-for="(c, i) in candidates" :key="c.code">
             <tr class="screen-row" :class="{ active: expandedCode === c.code }" @click="toggle(c.code)">
-              <td class="num" style="color:var(--qt-text-2)">{{ String(i+1).padStart(2,'0') }}</td>
+              <td class="num hide-sm" style="color:var(--qt-text-2)">{{ String(i+1).padStart(2,'0') }}</td>
               <td class="num amber">{{ c.code }}<span v-if="rowFlag(c)" class="row-flag" :class="rowFlag(c).level">{{ rowFlag(c).text }}</span></td>
               <td>{{ c.name }}</td>
               <td class="num">{{ c.price?.toFixed(3) ?? '-' }}</td>
