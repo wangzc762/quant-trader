@@ -275,7 +275,15 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 最终评分唯一口径：技术分 50% + 因子 25% + 相对强度 20% + 新闻 5%，
     # 与分析层的买入线（BUY_MIN）同源，避免「选出来的全部低于买入线」。
     filtered = _finalize_comparable_scores(filtered)
-    candidates = filtered.head(top_n)
+    # 同题材限流：15 个候选名额不该被 3 只银行 / 3 只红利低波占掉，
+    # 否则深度分析会把同一件事重复推演，真正不同的机会反而进不来。
+    max_per_theme = int(cfg.get("max_per_theme", 2))
+    before_theme = list(filtered.head(top_n).index)
+    candidates = _diversify_by_theme(filtered, top_n, max_per_theme)
+    theme_dedup = {
+        "max_per_theme": max_per_theme,
+        "replaced": len([i for i in before_theme if i not in set(candidates.index)]),
+    }
     # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选，不改分数，只做信息增强）
     candidates = _apply_llm_news_assessment(candidates)
     # D：硬风险/近期信号冲突先于资金分配；被拦截标的资金按同样约束重新分配
@@ -340,6 +348,10 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     result_doc["above_buy_line"] = above_buy_line
     result_doc["min_factor_coverage"] = MIN_FACTOR_COVERAGE
     result_doc["blocked_by_coverage"] = blocked_by_coverage
+    result_doc["theme_dedup"] = theme_dedup
+    if theme_dedup["replaced"]:
+        logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
+                    max_per_theme, theme_dedup["replaced"])
     _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
                                 deploy_cash_pct, lot_size)
     if save:
@@ -2627,6 +2639,68 @@ def _type_enabled(itype: str, enabled_types) -> bool:
     if itype == "etf_strategy":
         return bool(set(enabled_types) & {"etf_broad", "etf_strategy", "etf_sector"})
     return itype in set(enabled_types)
+
+
+# 同题材归并用的关键词，按「越具体越靠前」排。
+# 10-27 的 15 只候选里有 3 只银行、3 只红利低波、3 只国债、2 只红利 ——
+# 挤占名额不说，深度分析会把同一件事重复推演三遍。
+_THEME_KEYWORDS = (
+    "红利低波", "红利", "高股息", "股息", "价值", "现金流",
+    "国债", "政金债", "公司债", "信用债", "转债", "债券", "货币", "现金", "保证金",
+    "黄金", "白银", "有色", "原油", "能源化工",
+    "银行", "证券", "保险", "医药", "消费", "白酒", "食品",
+    "科技", "半导体", "芯片", "计算机", "软件", "人工智能", "通信", "新能源",
+    "光伏", "军工", "地产", "基建", "煤炭", "钢铁",
+    "恒生", "港股", "纳指", "标普", "中概", "日经", "德国", "法国",
+    "沪深300", "上证50", "中证500", "中证1000", "创业板", "科创",
+)
+
+
+def _etf_theme(name: str) -> str:
+    """把同一题材的 ETF 归成一个键（用于选股结果去重）。
+
+    「红利低波50ETF南方」与「红利低波ETF易方达」是同一件事，先把名字里的数字去掉
+    再按关键词取题材；认不出来的用基名（ETF 之前的部分）前 4 个字，退而求其次。
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    base = raw.split("ETF")[0] if "ETF" in raw.upper() else raw
+    plain = re.sub(r"\s+", "", base)
+    plain = re.sub(r"\d+", "", plain)
+    for kw in _THEME_KEYWORDS:
+        if kw in plain:
+            return kw
+    return plain[:4] or raw[:4]
+
+
+def _diversify_by_theme(frame, top_n: int, max_per_theme: int):
+    """同一题材最多留 max_per_theme 只，空出来的名额用其他题材的高分标的补。
+
+    只调整「选了谁」，不调整分数：最终清单仍按原顺序（分数从高到低）排列。
+    题材认不出来（返回空）的标的不过滤，避免把普通个股误合并。
+    """
+    if frame is None or len(frame) == 0:
+        return frame
+    if top_n <= 0 or max_per_theme <= 0:
+        return frame.head(top_n)
+    counts: dict[str, int] = {}
+    picked: list = []
+    overflow: list = []
+    for idx, row in frame.iterrows():
+        theme = _etf_theme(row.get("name"))
+        if theme and counts.get(theme, 0) >= max_per_theme:
+            overflow.append(idx)
+            continue
+        if theme:
+            counts[theme] = counts.get(theme, 0) + 1
+        picked.append(idx)
+        if len(picked) >= top_n:
+            break
+    if len(picked) < top_n and overflow:
+        picked.extend(overflow[: top_n - len(picked)])
+    return frame.loc[picked]
+
 
 def _fetch_spot_data(enabled_types: set[str] | None = None):
     """
