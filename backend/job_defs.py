@@ -152,6 +152,13 @@ def _job_calendar_refresh(ctx):
     _stage(stages, "metrics", _refresh_metrics, critical=False,
            dry_run=ctx.get("dry_run"))
 
+    # ETF 份额：15:25 抓的那次交易所只发布了一半（2026-10-26 实测 173/361），
+    # 而份额变化因子要看 20 个交易日。第二天早上数据已齐，在这里补全。
+    _stage(stages, "etf_share_catchup",
+           lambda: __import__("backend.engine.metrics_ingest",
+                              fromlist=["x"]).catchup_etf_share(),
+           critical=False, dry_run=ctx.get("dry_run"))
+
     status = _overall(stages)
     st = {}
     try:

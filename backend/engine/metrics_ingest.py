@@ -471,6 +471,27 @@ def _fetch_szse_scale():
         return None
 
 
+def _share_rows_from(df, ds: str) -> list[dict]:
+    """把交易所份额表整理成 daily_metrics 的行（日期优先取表里的统计日期）。"""
+    rows: list[dict] = []
+    for _, r in df.iterrows():
+        code = str(r.get("基金代码") or "").split(".")[0].zfill(6)
+        if not code.isdigit() or code == "000000":
+            continue
+        try:
+            share = float(str(r.get("基金份额") or "").replace(",", ""))
+        except (TypeError, ValueError):
+            continue
+        if share <= 0:
+            continue
+        d = str(r.get("_src_date") or ds)
+        raw = str(r.get("统计日期") or "").replace("-", "")[:8]
+        if len(raw) == 8:
+            d = raw.replace(raw, f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
+        rows.append({"ts_code": code, "trade_date": d, "share": share})
+    return rows
+
+
 def ingest_etf_share(date: str | None = None) -> dict:
     """ETF 份额：上交所 + 深交所各一次调用拿回全市场，只留关注标的。
 
@@ -491,21 +512,7 @@ def ingest_etf_share(date: str | None = None) -> dict:
             continue
         if df is None or df.empty:
             continue
-        for _, r in df.iterrows():
-            code = str(r.get("基金代码") or "").split(".")[0].zfill(6)
-            if not code.isdigit():
-                continue
-            try:
-                share = float(str(r.get("基金份额") or "").replace(",", ""))
-            except (TypeError, ValueError):
-                continue
-            if share <= 0:
-                continue
-            d = str(r.get("_src_date") or ds)
-            raw = str(r.get("统计日期") or "").replace("-", "")[:8]
-            if len(raw) == 8:
-                d = raw
-            rows.append({"ts_code": code, "trade_date": d, "share": share})
+        rows.extend(_share_rows_from(df, ds))
     if not rows:
         out = {"取到": 0, "入库": 0}
         if errors:
@@ -525,6 +532,74 @@ def ingest_etf_share(date: str | None = None) -> dict:
     if errors:
         out["errors"] = errors
     return out
+
+
+# 份额补全：交易所 15:25 只发布了一半（2026-10-26 实测 173/361），而份额
+# 变化因子要看 20 个交易日，缺口会把窗口拉长、把变化率算歪。15:25 那次抓完，
+# 第二天早上数据已经齐了 —— 由 07:30 的日历刷新补一次（深交所接口没有日期
+# 参数、只能拿最新快照，所以这里补的是上交所那一半；深交所的次日会随快照落到新日期）。
+ETF_SHARE_CATCHUP_DAYS = 3
+ETF_SHARE_MIN_RATIO = 0.8
+
+
+def _etf_share_day_counts(limit_days: int = 10) -> dict:
+    """最近几天各自存了多少条 ETF 份额（按日期倒序）."""
+    from backend.engine import metrics_store
+    c = metrics_store._coll()
+    if c is None:
+        return {}
+    try:
+        rows = c.aggregate([
+            {"$match": {"kind": "etf_share"}},
+            {"$group": {"_id": "$date", "n": {"$sum": 1}}},
+            {"$sort": {"_id": -1}},
+            {"$limit": limit_days},
+        ])
+        return {str(r["_id"]): int(r["n"]) for r in rows if r.get("_id")}
+    except Exception as e:
+        logger.debug("读取 ETF 份额日期分布失败: %s", e)
+        return {}
+
+
+def catchup_etf_share(days: int = ETF_SHARE_CATCHUP_DAYS) -> dict:
+    """把最近几天「只发布了一半」的 ETF 份额补全。
+
+    判据：某天的条数 < 最近最全那天的 80% → 认为交易所当天发布不全。
+    今天的跳过（15:25 刚抓，等明天再补），避免把半天的数据反复写。
+    """
+    from backend.engine import metrics_store
+    counts = _etf_share_day_counts(limit_days=days + 5)
+    if not counts:
+        return {"checked": 0, "filled": [], "ok": True}
+    full = max(counts.values())
+    today = datetime.now().strftime("%Y-%m-%d")
+    filled: list[dict] = []
+    for d in sorted(counts, reverse=True)[:days]:
+        if d == today:
+            continue
+        before = counts[d]
+        if before >= full * ETF_SHARE_MIN_RATIO:
+            continue
+        try:
+            df = _fetch_sse_scale(d.replace("-", ""))
+        except Exception as e:
+            logger.warning("ETF 份额补全 %s 失败: %s", d, str(e)[:80])
+            filled.append({"date": d, "before": before, "added": 0,
+                           "error": str(e)[:120]})
+            continue
+        if df is None or getattr(df, "empty", True):
+            filled.append({"date": d, "before": before, "added": 0,
+                           "error": "上交所当日无数据"})
+            continue
+        rows = _share_rows_from(df, d.replace("-", ""))
+        keep = relevant_codes()
+        if keep:
+            rows = [r for r in rows if r["ts_code"] in keep]
+        n = metrics_store.save("etf_share", rows, src="sse_catchup")
+        filled.append({"date": d, "before": before, "after": before + n,
+                       "added": n})
+        logger.info("ETF 份额补全 %s：%d → %d", d, before, before + n)
+    return {"checked": len(counts), "filled": filled, "ok": True}
 
 
 def backfill(days: int = 180, kinds: list[str] | None = None,
