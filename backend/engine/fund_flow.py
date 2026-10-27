@@ -203,12 +203,20 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
         flow = _etf_flow_from_constituents(symbol, as_of_date)
         if flow is None:
             # 这条以前完全静默：ETF 的资金流因子对绝大多数候选都取不到，
-            # 组合分里就少了一票，而台账上看不出任何异常。每只 ETF 只报一次。
+            # 组合分里就少了一票，而台账上看不出任何异常。每只 ETF 只报一次，
+            # 但全名单 367 只 ETF 里只有 50 只算得出来（2026-10-27 实测），
+            # 逐只 warning 会把日志刷屏，所以只对前 20 只报 warning，其余降到 debug。
             if symbol not in _ETF_WARNED:
                 _ETF_WARNED.add(symbol)
-                logger.warning(
+                n = len(_ETF_WARNED)
+                logger.log(
+                    logging.WARNING if n <= 20 else logging.DEBUG,
                     "ETF %s 无主力资金流数据（东财个股口径不覆盖 ETF，成分股也"
                     "不在指标库里）—— 该因子不参与投票", symbol)
+                if n == 21:
+                    logger.info(
+                        "ETF 资金流缺失已超过 20 只，相同情况后续按 debug 记录"
+                        "（覆盖口径见 metrics_ingest / 交接说明）")
         return flow
 
     df = _get_df(symbol)
