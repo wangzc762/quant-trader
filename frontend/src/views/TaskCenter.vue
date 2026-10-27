@@ -514,6 +514,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   /* 窄屏只留「任务 / 下一次执行 / 启用 / 操作」，模式与计划收起来 */
   .c-opt { display: none; }
   .sched-table th, .sched-table td { padding: 6px 8px; }
+  /* 全局 .data-table td 是 nowrap，长任务名会把列撑到 250px */
+  .sched-table td { white-space: normal; }
   .job-id { display: none; }
   .btn-xs { padding: 2px 6px; font-size: 11px; }
 }
