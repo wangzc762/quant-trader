@@ -74,7 +74,7 @@
     <div class="card chart-card">
       <div class="card-header">
         信号复盘（AI 信号 5 日后表现）
-        <span style="margin-left:auto;font-size:11px;color:var(--text-dim)">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
+        <span class="review-stamp">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
       </div>
       <div class="chart-wrap" style="height:auto" v-if="review.available">
         <!-- 几句结论：数字再多，读者也是先想知道「这说明什么」 -->
@@ -443,6 +443,7 @@ const cumPnlOption = computed(() => {
 .chart-wrap { height:280px;padding:8px 16px 16px; }
 .chart-wrap .review-grid { height:auto; }
 .empty-sub { margin-top:10px;font-size:11.5px;color:var(--text-dim);letter-spacing:.5px;opacity:.8; }
+.review-stamp { margin-left:auto;font-size:11px;color:var(--text-dim);white-space:nowrap; }
 
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
 /* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
@@ -513,5 +514,8 @@ td.loss   { color:var(--green); }
   .review-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   /* 空态卡在手机上 48px 内边距太高，一屏只放得下空话 */
   .chart-card .empty-state { padding:28px 16px !important; }
+  /* 复盘标题 + 数据时间：手机上别挤在一行里折行 */
+  .card-header { flex-wrap:wrap; gap:4px 8px; }
+  .review-stamp { margin-left:0;white-space:normal; }
 }
 </style>
