@@ -744,6 +744,7 @@ function sentimentTag(s) {
 /* 手机上展开行不再把整张表撑宽：列宽只按表头算，详情在窄列里自己换行 */
 @media (max-width:640px) {
   .m-only { display:inline; }
+  .recommend { min-width:0; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
   .detail-title { flex-wrap:wrap; }
