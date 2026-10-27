@@ -111,6 +111,16 @@ class SyncRealExecutionsTest(unittest.TestCase):
         self.assertFalse(stats["ok"])
         self.assertEqual(stats["checked"], 1)
 
+    def test_blocked_signal_is_not_reconciled(self):
+        old = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d 08:52:00")
+        blocked = _sig(1, "600519", "买入", old)
+        blocked.update({"passed_risk": 0, "decision_stage": "blocked"})
+        p1, p2, p3 = self._patches([blocked], [])
+        with p1, p2, p3 as upd:
+            stats = es.sync_real_executions()
+        self.assertEqual(stats["checked"], 0)
+        self.assertFalse(upd.called)
+
     def test_not_executed_requires_settled_window(self):
         # 窗口内（3 天）不判未执行；超过窗口+1 天才判
         for days, expect in ((2, "pending"), (10, "not_executed")):

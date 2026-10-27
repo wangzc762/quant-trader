@@ -80,6 +80,17 @@ def match_signals(signals: list[dict], txs: list[dict]) -> list[tuple[int, str, 
     return out
 
 
+def _is_actionable(s: dict) -> bool:
+    """被风控拦下、或分析失败的「买入/卖出」根本不会下单，不该拿来对账。"""
+    if s.get("passed_risk") in (0, "0", False):
+        return False
+    if str(s.get("decision_status") or "").find("风控拦截") >= 0:
+        return False
+    if str(s.get("decision_stage") or "") == "blocked":
+        return False
+    return True
+
+
 def sync_real_executions(days: int = 45, dry_run: bool = False) -> dict:
     """把最近 `days` 天内还没判定执行状态的实盘建议对一遍账。"""
     from backend import mysql_db, storage
@@ -89,6 +100,7 @@ def sync_real_executions(days: int = 45, dry_run: bool = False) -> dict:
         signals = [s for s in storage.list_signals(limit=3000, mode="real")
                    if s.get("exec_status") is None
                    and s.get("action") in (BUY, SELL)
+                   and _is_actionable(s)
                    and (_day(s.get("created_at")) or cutoff) >= cutoff]
     except Exception as e:                     # SQLite 不可用不该拖垮复盘
         logger.warning("执行对账读信号失败: %s", e)
