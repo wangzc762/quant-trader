@@ -115,9 +115,15 @@
         </div>
         <div v-else class="umpire-hint">
           裁判模型从回测交易记录中学习「什么样的买入信号最终赚钱」。
-          当前可用训练样本：<b class="amber">{{ umpire.available_samples ?? 0 }}</b> 笔
-          （建议 ≥ 30 笔，先多跑几次长区间回测积累数据）。
+          当前可用训练样本：<b class="amber">{{ umpire.available_samples ?? 0 }}</b> 笔，
+          其中盈利 <b class="amber">{{ umpire.available_positives ?? 0 }}</b> 笔。
+          <template v-if="!canTrain">
+            训练至少需要 <b>{{ umpire.min_positives ?? 20 }}</b> 笔盈利样本 ——
+            胜率这么低时训出来的模型会把<b>所有</b>买入都判成低概率，那不是裁判，是停牌。
+            请先多跑几次<span class="amber">盈利样本更多</span>的长区间回测。
+          </template>
         </div>
+        <div v-if="!umpire.trained && umpire.reason" class="umpire-warn">{{ umpire.reason }}</div>
         <div class="umpire-importance" v-if="umpire.trained && topFeatures.length">
           <label class="cfg-label" style="margin-bottom:6px">特征重要性 TOP5</label>
           <div class="imp-bars">
@@ -128,8 +134,9 @@
             </div>
           </div>
         </div>
-        <button class="btn btn-primary" style="width:100%;margin-top:12px" :disabled="training" @click="trainUmpire">
-          {{ training ? '训练中...' : (umpire.trained ? '重新训练裁判' : '训练裁判模型') }}
+        <button class="btn btn-primary" style="width:100%;margin-top:12px"
+                :disabled="training || !canTrain" @click="trainUmpire">
+          {{ training ? '训练中...' : (umpire.trained ? '重新训练裁判' : (canTrain ? '训练裁判模型' : '盈利样本不足，暂不训练')) }}
         </button>
       </div>
     </div>
@@ -321,6 +328,9 @@ const result   = ref(null)
 const history  = ref([])
 const umpire   = ref({ trained: false })
 const training = ref(false)
+// 盈利样本不够时不许训：胜率 12% 的数据训出来只会「永久停牌」，按钮先禁掉。
+const canTrain = computed(() => umpire.value.trained
+  || (umpire.value.available_positives ?? 0) >= (umpire.value.min_positives ?? 20))
 let pollTimer  = null
 
 onMounted(() => { loadHistory(); loadUmpire() })
@@ -555,6 +565,8 @@ const drawdownOption = computed(() => {
 .umpire-stat label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
 .umpire-stat strong { font-size:16px;font-family:var(--font-num); }
 .umpire-hint { color:var(--text-dim);font-size:13px;line-height:1.7;padding:8px 4px; }
+.umpire-warn { margin:0 4px 8px;font-size:12px;line-height:1.6;color:var(--amber);
+  border-left:2px solid var(--amber);padding:6px 10px;background:rgba(245,158,11,0.06);border-radius:0 6px 6px 0; }
 .umpire-hint .amber { color:var(--amber);font-family:var(--font-num); }
 .umpire-importance { margin-top:12px; }
 .imp-bars { display:flex;flex-direction:column;gap:6px; }
