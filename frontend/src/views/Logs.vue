@@ -356,4 +356,14 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   border-top:1px solid var(--border);font-size:11px;color:var(--text-dim);letter-spacing:.5px;
 }
 .c-live { color:var(--amber);animation:pulse 1.2s infinite; }
+
+@media (max-width:640px) {
+  .console-toolbar { gap:8px; }
+  .toolbar-right { flex-wrap:wrap; gap:8px; }
+  .console-search { width:120px; }
+  .console { height:calc(100vh - 300px); font-size:11px; }
+  .log-line { padding:0 10px; }
+  .l-level { min-width:44px; margin-right:6px; }
+  .l-time { margin-right:6px; }
+}
 </style>

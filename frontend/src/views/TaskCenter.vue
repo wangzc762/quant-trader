@@ -127,7 +127,7 @@
               <th>下一次执行</th>
               <th class="c-opt">最近一次</th>
               <th>启用</th>
-              <th v-if="adminEnabled">操作</th>
+              <th v-if="adminEnabled" class="c-opt">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -157,7 +157,7 @@
                 <span class="dot" :class="j.paused ? 'off' : (j.enabled ? 'ok' : 'off')"></span>
                 {{ j.paused ? '暂停' : (j.enabled ? '启用' : '停用') }}
               </td>
-              <td v-if="adminEnabled">
+              <td v-if="adminEnabled" class="c-opt">
                 <button class="btn btn-ghost btn-xs" :disabled="busy === j.job_id"
                         @click="trigger(j)">
                   {{ busy === j.job_id ? '…' : 'dry-run' }}
@@ -193,10 +193,10 @@
             <tr>
               <th>开始时间</th>
               <th>任务</th>
-              <th>触发</th>
+              <th class="c-opt">触发</th>
               <th>状态</th>
-              <th>耗时</th>
-              <th>阶段</th>
+              <th class="c-opt">耗时</th>
+              <th class="c-opt">阶段</th>
             </tr>
           </thead>
           <tbody>
@@ -207,12 +207,12 @@
                   <div class="job-name">{{ jobName(r.job_id) }}</div>
                   <div class="job-id num">{{ r.job_id }}</div>
                 </td>
-                <td class="num">{{ triggerLabel(r.trigger_type) }}</td>
+                <td class="num c-opt">{{ triggerLabel(r.trigger_type) }}</td>
                 <td>
                   <span class="status-chip" :class="r.status">{{ statusLabel(r.status) }}</span>
                 </td>
-                <td class="num">{{ r.duration_ms != null ? r.duration_ms + ' ms' : '—' }}</td>
-                <td class="num stage-cell">{{ stageSummary(r) }}</td>
+                <td class="num c-opt">{{ r.duration_ms != null ? r.duration_ms + ' ms' : '—' }}</td>
+                <td class="num stage-cell c-opt">{{ stageSummary(r) }}</td>
               </tr>
               <tr v-if="expanded === r.run_id" class="detail-row">
                 <td colspan="6">

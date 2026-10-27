@@ -514,5 +514,7 @@ td.loss   { color:var(--green); }
   .c-opt { display:none; }
   .data-table { font-size:11px; }
   .data-table th, .data-table td { padding:6px 8px; }
+  /* 复盘四宫格固定 4 列会把「买入信号 3 条」挤成竖排 */
+  .review-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 </style>
