@@ -477,7 +477,7 @@ a { text-decoration:none; color:inherit; }
 .rs-text { font-weight:600;letter-spacing:.5px;flex-shrink:0; }
 .regime-strip.defensive .rs-text { color:var(--red); }
 .regime-strip.neutral   .rs-text { color:var(--amber); }
-.rs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap; }
+.rs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0; }
 /* 两条状态带同时出现时挨着排 */
 .regime-strip + .feed-strip { margin-left:10px; }
 
@@ -493,7 +493,7 @@ a { text-decoration:none; color:inherit; }
 .feed-strip:hover { background:rgba(255,61,110,0.15);border-color:var(--red); }
 .fs-icon { color:var(--red);font-size:12px;flex-shrink:0; }
 .fs-text { color:var(--red);font-weight:600;letter-spacing:.5px;flex-shrink:0; }
-.fs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap; }
+.fs-detail { color:var(--text-dim);font-family:var(--font-num);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0; }
 /* 分析中和限流同时出现时，两条带子挨着排 */
 .analysis-strip + .feed-strip { margin-left:10px; }
 
@@ -588,6 +588,9 @@ a { text-decoration:none; color:inherit; }
   .nav-toggle:hover { color:var(--amber); border-color:var(--amber); }
 
   .mode-banner { flex-wrap:wrap; gap:8px; padding:8px 12px; }
+  /* 窄屏：两条状态带各占整行，长说明截断（完整内容在 data-tip 里） */
+  .regime-strip, .feed-strip, .analysis-strip { width:100%; margin-left:0; min-width:0; }
+  .page-header { flex-wrap:wrap; gap:10px; }
   .mode-hint { display:none; }        /* 窄屏放不下，模式徽标已经说明了来源 */
   .feed-strip { margin-left:0; }      /* 换行后不该再被推到最右 */
   .main-area > :last-child { padding:12px; }

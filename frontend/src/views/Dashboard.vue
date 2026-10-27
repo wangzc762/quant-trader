@@ -29,34 +29,30 @@
     <TodayActions />
 
     <!-- 大盘状态：防御档会拦掉所有新开仓，必须能在这里看见 -->
-    <div v-if="regime" class="card" :style="{ marginBottom:'16px', padding:'12px 16px',
-        borderLeft:`4px solid ${regimeColor}`, display:'flex', alignItems:'center', gap:'12px' }">
-      <span :style="{ color: regimeColor, fontWeight:700, whiteSpace:'nowrap' }">
+    <div v-if="regime" class="card regime-card" :style="{ borderLeftColor: regimeColor }">
+      <span class="rc-label" :style="{ color: regimeColor }">
         大盘：{{ regime.regime }}
       </span>
-      <span style="color:#666;font-size:13px;flex:1">{{ regime.reason }}</span>
-      <span v-if="regime.regime==='防御'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
+      <span class="rc-reason">{{ regime.reason }}</span>
+      <span v-if="regime.regime==='防御'" class="rc-note">
         {{ regime.allow_buy_broad ? '个股/行业 ETF 停新开仓，宽基/策略型 ETF 可半仓' : '所有新开仓都会被风控拦下' }}
       </span>
-      <span v-else-if="regime.regime==='未知'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
+      <span v-else-if="regime.regime==='未知'" class="rc-note">
         未做大盘过滤
       </span>
     </div>
 
     <!-- 数据体检：分析用的数据齐不齐（取 08:20 预检的结论） -->
-    <div v-if="freshness && freshness.available" class="card" :style="{ marginBottom:'16px',
-        padding:'10px 16px', display:'flex', alignItems:'center', gap:'12px', fontSize:'13px',
-        borderLeft:`4px solid ${freshness.ok && !freshness.stale ? 'var(--qt-ok)' : 'var(--qt-warn)'}` }">
-      <span style="font-weight:700;whiteSpace:'nowrap'">数据体检</span>
-      <span :style="{ color: healthTone, flex:1 }">{{ healthText }}</span>
+    <div v-if="freshness && freshness.available" class="card fresh-card"
+         :style="{ borderLeftColor: freshness.ok && !freshness.stale ? 'var(--qt-ok)' : 'var(--qt-warn)' }">
+      <span class="fc-label">数据体检</span>
+      <span class="fc-text" :style="{ color: healthTone }">{{ healthText }}</span>
       <span v-if="freshness.warnings && freshness.warnings.length"
-            style="color:var(--qt-warn);font-size:12px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-            :title="freshness.warnings.join('；')">{{ freshness.warnings[0] }}</span>
-      <span v-if="freshness.stale" style="color:var(--qt-warn);font-size:12px;whiteSpace:'nowrap'"
-            :title="'最近一次预检：' + (freshness.checked_at || '—')">
+            class="fc-warn" :title="freshness.warnings.join('；')">{{ freshness.warnings[0] }}</span>
+      <span v-if="freshness.stale" class="fc-time" :title="'最近一次预检：' + (freshness.checked_at || '—')">
         预检已 {{ Math.round(freshness.age_hours || 0) }} 小时未更新
       </span>
-      <span v-else style="color:var(--qt-text-3);font-size:12px;whiteSpace:'nowrap'">
+      <span v-else class="fc-time">
         {{ (freshness.checked_at || '').slice(5, 16).replace('T', ' ') }} 预检
       </span>
     </div>
@@ -292,6 +288,23 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 </script>
 
 <style scoped>
+/* 大盘/数据体检两条状态卡：宽屏一行，窄屏纵向堆叠（以前是内联 flex，手机上会被压成一列字） */
+.regime-card { display:flex;align-items:center;gap:12px;padding:12px 16px;margin-bottom:16px;border-left:4px solid transparent; }
+.rc-label  { font-weight:700;white-space:nowrap;flex-shrink:0; }
+.rc-reason { color:var(--qt-text-2);font-size:13px;flex:1;min-width:0; }
+.rc-note   { color:var(--qt-danger);font-size:12px;white-space:nowrap;flex-shrink:0; }
+.fresh-card { display:flex;align-items:center;gap:12px;padding:10px 16px;margin-bottom:16px;font-size:13px;border-left:4px solid transparent; }
+.fc-label { font-weight:700;white-space:nowrap;flex-shrink:0; }
+.fc-text  { flex:1;min-width:0; }
+.fc-warn  { color:var(--qt-warn);font-size:12px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.fc-time  { color:var(--qt-text-3);font-size:12px;white-space:nowrap;flex-shrink:0; }
+
+@media (max-width:640px) {
+  .regime-card, .fresh-card { flex-direction:column;align-items:flex-start;gap:6px; }
+  .rc-note { white-space:normal; }
+  .fc-warn { max-width:100%;white-space:normal; }
+}
+
 .status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;margin-bottom:16px;font-size:13px;font-family:var(--font-num);color:var(--amber); }
 /* 快速巡检按钮：与深度分析区分（青色=快，琥珀=深）*/
 .btn-fast { color:#4dd0c7;border-color:rgba(77,208,199,0.45); }
