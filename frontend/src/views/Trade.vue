@@ -514,7 +514,11 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
   font-size:15px;font-family:var(--font-ui);font-weight:600;
   cursor:pointer;transition:all .2s;letter-spacing:.5px;margin-top:4px;
 }
-.trade-btn:disabled { opacity:.4;cursor:not-allowed; }
+/* 禁用态：红/绿底 + 0.4 透明度在亮色主题下是「粉底粉字」，改成中性灰 */
+.trade-btn:disabled {
+  background: var(--qt-surface-2); color: var(--qt-text-3);
+  border-color: var(--qt-line); opacity: 1; cursor: not-allowed;
+}
 .buy-btn  { background:rgba(255,61,110,0.15);color:var(--red);border:1px solid rgba(255,61,110,0.3); }
 .buy-btn:not(:disabled):hover { background:var(--red);color:#fff; }
 .sell-btn { background:rgba(0,229,160,0.12);color:var(--green);border:1px solid rgba(0,229,160,0.3); }

@@ -6,7 +6,9 @@
         <div class="page-subtitle">{{ isSim ? '模拟成交记录' : '实盘交易记录 · MySQL transactions' }}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
-        <input v-if="isSim" type="date" class="date-input" v-model="filterDate" @change="load" />
+        <input v-if="isSim" type="date" class="date-input" v-model="filterDate"
+               title="留空显示全部，选日期只看当天" @change="load" />
+        <button v-if="isSim && filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
         <select v-else class="date-input" v-model="filterModule" @change="load">
           <option value="">全部</option>
           <option v-for="m in modules" :key="m" :value="m">{{ m }}</option>
