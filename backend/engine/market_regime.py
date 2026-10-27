@@ -195,11 +195,11 @@ def get_regime(force: bool = False) -> dict:
     elif close < ma_s and close < ma_l:
         regime, allow, scale = "防御", False, DEFENSE_POSITION_SCALE
         reason = (f"沪深300 收盘 {close:.0f} 同时跌破 MA20({ma_s:.0f}) 与 MA60({ma_l:.0f})，"
-                  f"距60日高点回撤 {drawdown*100:.1f}% —— 暂停新开仓（仅允许宽基指数 ETF 半仓）")
+                  f"距60日高点回撤 {drawdown*100:.1f}% —— 暂停新开仓（仅允许宽基/策略型 ETF 半仓）")
     elif drawdown >= DEEP_DRAWDOWN:
         regime, allow, scale = "防御", False, DEFENSE_POSITION_SCALE
         reason = (f"沪深300 距60日高点回撤 {drawdown*100:.1f}%，超过 {DEEP_DRAWDOWN*100:.0f}% "
-                  f"—— 暂停新开仓（仅允许宽基指数 ETF 半仓）")
+                  f"—— 暂停新开仓（仅允许宽基/策略型 ETF 半仓）")
     else:
         regime, allow, scale = "中性", True, NEUTRAL_POSITION_SCALE
         reason = (f"沪深300 收盘 {close:.0f}，MA20 {ma_s:.0f} / MA60 {ma_l:.0f} 方向不明，"
@@ -218,9 +218,10 @@ def get_regime(force: bool = False) -> dict:
             reason += f"；市场宽度偏弱（上涨标的 {breadth*100:.0f}%）—— 仓位打 {int(NEUTRAL_POSITION_SCALE*100)}%"
 
     r = {"regime": regime, "allow_buy": allow, "position_scale": scale,
-         # 防御档不禁止「宽基指数 ETF」新开仓（2026-10-26 用户决定），
-         # 由风控按下单标的类型放行，仓位用 position_scale 打折。
-         "allow_buy_broad": regime == "防御",
+         # 防御档不禁止「宽基指数 ETF / 分散型策略 ETF」新开仓（2026-10-26 用户决定），
+         # 由风控按下单标的类型放行，仓位用 position_scale 打折。scale=0 时
+         # （市场宽度极差）这类也一并不开 —— 否则会出现「风控放行、但只能买 0 股」。
+         "allow_buy_broad": regime == "防御" and scale > 0,
          "reason": reason, "source": source, "date": bars[-1]["date"],
          "close": round(close, 2), "ma20": round(ma_s, 2), "ma60": round(ma_l, 2),
          "drawdown_pct": round(drawdown * 100, 2), "degraded": False,

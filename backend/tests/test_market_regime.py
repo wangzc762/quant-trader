@@ -86,6 +86,19 @@ class RegimeTest(unittest.TestCase):
         self.assertEqual(r["regime"], "防御")
         self.assertFalse(r["allow_buy"])
 
+    def test_extreme_breadth_overrides_broad_exception(self):
+        """市场宽度极差时 scale=0：此时还放行宽基/策略 ETF 就是「放行但买 0 股」。
+
+        2026-10-27 复核：`allow_buy_broad` 原本只看 regime 是不是「防御」，
+        而宽度极差那条分支正好把 regime 改成防御、scale 改成 0 ——
+        风控会放行，仓位却算出来 0 股，信号上是一条看得见、执行不了的买入。
+        """
+        mr._breadth = lambda: 0.10
+        r = self._run([3000 + i * 8 for i in range(90)])   # 本应是「进攻」
+        self.assertEqual(r["regime"], "防御")
+        self.assertEqual(r["position_scale"], 0.0)
+        self.assertFalse(r["allow_buy_broad"])
+
     def test_insufficient_data_does_not_block(self):
         """数据不够时放行 —— 数据缺失不该变成交易禁令。"""
         r = self._run([3000 + i for i in range(10)])
