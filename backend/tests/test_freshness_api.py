@@ -88,6 +88,30 @@ class FreshnessApiTest(unittest.TestCase):
                                warnings=[{"text": "12 只标的缺 2026-10-26 资金流", "level": "warn"}])])
         self.assertEqual(out["warnings"], ["12 只标的缺 2026-10-26 资金流"])
 
+    def test_stale_run_is_flagged(self):
+        run = _run({"bars": _stage("ok", {"target": "2026-10-26", "checked": 17})})
+        run["started_at"] = "2026-10-20T08:20:00+08:00"
+        out = self._call([run])
+        self.assertTrue(out["stale"])
+        self.assertGreater(out["age_hours"], 26)
+
+    def test_fresh_run_is_not_stale(self):
+        from datetime import datetime
+        now = datetime.now().astimezone().isoformat()
+        run = _run({"bars": _stage("ok", {"target": "2026-10-26", "checked": 17})})
+        run["started_at"] = now
+        out = self._call([run])
+        self.assertFalse(out["stale"])
+        self.assertLess(out["age_hours"], 1)
+
+    def test_unparsable_timestamp_is_not_stale(self):
+        run = _run({"bars": _stage("ok", {"target": "2026-10-26", "checked": 17})})
+        run["started_at"] = "garbage"
+        out = self._call([run])
+        self.assertFalse(out["stale"])
+        self.assertIsNone(out["age_hours"])
+        self.assertFalse(scheduler_routes._freshness_stage(None)["status"])
+
     def test_stage_missing(self):
         self.assertEqual(scheduler_routes._freshness_stage(None)["note"], "未检查")
         self.assertEqual(scheduler_routes._freshness_stage({})["note"], "")

@@ -46,13 +46,17 @@
     <!-- 数据体检：分析用的数据齐不齐（取 08:20 预检的结论） -->
     <div v-if="freshness && freshness.available" class="card" :style="{ marginBottom:'16px',
         padding:'10px 16px', display:'flex', alignItems:'center', gap:'12px', fontSize:'13px',
-        borderLeft:`4px solid ${freshness.ok ? 'var(--qt-ok)' : 'var(--qt-warn)'}` }">
+        borderLeft:`4px solid ${freshness.ok && !freshness.stale ? 'var(--qt-ok)' : 'var(--qt-warn)'}` }">
       <span style="font-weight:700;whiteSpace:'nowrap'">数据体检</span>
       <span :style="{ color: healthTone, flex:1 }">{{ healthText }}</span>
       <span v-if="freshness.warnings && freshness.warnings.length"
             style="color:var(--qt-warn);font-size:12px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
             :title="freshness.warnings.join('；')">{{ freshness.warnings[0] }}</span>
-      <span style="color:var(--qt-text-3);font-size:12px;whiteSpace:'nowrap'">
+      <span v-if="freshness.stale" style="color:var(--qt-warn);font-size:12px;whiteSpace:'nowrap'"
+            :title="'最近一次预检：' + (freshness.checked_at || '—')">
+        预检已 {{ Math.round(freshness.age_hours || 0) }} 小时未更新
+      </span>
+      <span v-else style="color:var(--qt-text-3);font-size:12px;whiteSpace:'nowrap'">
         {{ (freshness.checked_at || '').slice(5, 16).replace('T', ' ') }} 预检
       </span>
     </div>
@@ -196,6 +200,7 @@ const healthText = computed(() => {
 })
 const healthTone = computed(() => {
   if (!freshness.value?.available) return 'var(--qt-text-3)'
+  if (freshness.value.stale) return 'var(--qt-warn)'
   return freshness.value.ok ? 'var(--qt-text-2)' : 'var(--qt-warn)'
 })
 const regimeColor = computed(() => ({

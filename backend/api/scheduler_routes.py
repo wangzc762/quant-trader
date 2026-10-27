@@ -332,17 +332,34 @@ def data_freshness():
     run = runs[0]
     summary = run.get("summary") or {}
     stages = summary.get("stages") or {}
+    age_hours = _hours_since(run.get("started_at"))
     return {
         "available": True,
         "ok": run.get("status") == "succeeded",
         "status": run.get("status"),
         "run_id": run.get("run_id"),
         "checked_at": run.get("started_at"),
+        "age_hours": None if age_hours is None else round(age_hours, 1),
+        # 超过 26 小时没更新 = 今天的预检没跑（任务被禁用/整体失败），
+        # 页面上不能继续把上一轮的绿色当今天的数据体检。
+        "stale": age_hours is not None and age_hours > 26,
         "stages": {name: _freshness_stage(stages.get(name), name)
                    for name in ("bars", "metrics", "suspend")},
         "warnings": [w.get("text") for w in (summary.get("warnings") or [])
                      if isinstance(w, dict) and w.get("text")][:3],
     }
+
+
+def _hours_since(ts) -> Optional[float]:
+    """`ts` 距今多少小时；解析不了返回 None（不当成过期，宁可少报）。"""
+    if not ts:
+        return None
+    try:
+        when = datetime.fromisoformat(str(ts))
+    except ValueError:
+        return None
+    now = datetime.now(when.tzinfo) if when.tzinfo else datetime.now()
+    return max(0.0, (now - when).total_seconds() / 3600.0)
 
 
 def _freshness_stage(info, kind: str | None = None) -> dict:
