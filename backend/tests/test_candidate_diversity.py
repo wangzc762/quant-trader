@@ -95,5 +95,23 @@ class RegimeBlockTest(unittest.TestCase):
         self.assertFalse(screener._blocked_by_regime("stock", False))
 
 
+class AmountBreakdownTest(unittest.TestCase):
+    def test_three_layers(self):
+        rows = [
+            {"recommend_amount": 100.0, "buyable": True, "regime_blocked": False},
+            {"recommend_amount": 200.0, "buyable": True, "regime_blocked": True},
+            {"recommend_amount": 300.0, "buyable": False, "regime_blocked": False},
+            {"recommend_amount": None, "buyable": True, "regime_blocked": False},
+        ]
+        total, buyable, in_regime = screener._amount_breakdown(rows)
+        self.assertEqual(total, 600.0)
+        self.assertEqual(buyable, 300.0)
+        self.assertEqual(in_regime, 100.0)
+
+    def test_empty(self):
+        self.assertEqual(screener._amount_breakdown([]), (0.0, 0.0, 0.0))
+        self.assertEqual(screener._amount_breakdown(None), (0.0, 0.0, 0.0))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,9 @@
         <div class="summary-item highlight">
           <label>建议买入合计（本轮预算内）</label>
           <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
+          <small v-if="summary.total_recommend_amount_in_regime != null && summary.total_recommend_amount_in_regime !== summary.total_recommend_amount">
+            其中真能下手 {{ fmt(summary.total_recommend_amount_in_regime) }}
+          </small>
           <small>
             {{ summary.buy_count }}/{{ summary.total_count }} 只可买
             <template v-if="summary.allocatable_count != null && summary.allocatable_count < summary.buy_count">

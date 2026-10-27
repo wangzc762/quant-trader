@@ -378,6 +378,13 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
                     regime_info.get("regime"), regime_blocked)
     for row in result_doc.get("candidates") or []:
         row["regime_blocked"] = _blocked_by_regime(row.get("instrument_type"), allow_broad)
+    # 顶部「建议买入合计」是分到仓位的金额，含未过买入线与防御档会拦的标的；
+    # 再给两个更窄的口径，页面才能说清「这堆钱里真能下手的是多少」。
+    amount_total, amount_buyable, amount_in_regime = _amount_breakdown(
+        result_doc["candidates"])
+    summary["total_recommend_amount_allocated"] = amount_total
+    summary["total_recommend_amount_buyable"] = amount_buyable
+    summary["total_recommend_amount_in_regime"] = amount_in_regime
     if theme_dedup["replaced"]:
         logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
                     max_per_theme, theme_dedup["replaced"])
@@ -2718,6 +2725,16 @@ def _blocked_by_regime(itype: str, allow_buy_broad: bool) -> bool:
     if not allow_buy_broad:
         return False
     return str(itype or "") not in ("etf_broad", "etf_strategy")
+
+
+def _amount_breakdown(rows) -> tuple[float, float, float]:
+    """把「分配到的钱」拆成三层：全部分配 / 过了买入线 / 再扣掉防御档会拦的。"""
+    def _sum(rs):
+        return round(sum(float(r.get("recommend_amount") or 0) for r in rs), 2)
+    rows = list(rows or [])
+    buyable = [r for r in rows if r.get("buyable")]
+    in_regime = [r for r in buyable if not r.get("regime_blocked")]
+    return _sum(rows), _sum(buyable), _sum(in_regime)
 
 
 def _diversify_by_theme(frame, top_n: int, max_per_theme: int):
