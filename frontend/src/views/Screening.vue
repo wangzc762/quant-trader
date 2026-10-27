@@ -152,7 +152,8 @@
         <div style="margin-top:12px;font-size:var(--qt-fs-xs)">{{ deepRunning ? '正在多轮选股并做深度对比...' : '正在扫描全市场...' }}</div>
       </div>
 
-      <table class="data-table" v-else-if="candidates.length">
+      <div class="table-wrap" v-else-if="candidates.length">
+      <table class="data-table">
         <thead>
           <tr>
             <th class="hide-sm">#</th>
@@ -286,6 +287,7 @@
           </template>
         </tbody>
       </table>
+      </div>
 
       <div v-else class="empty-state">
         <div class="empty-icon">◈</div>

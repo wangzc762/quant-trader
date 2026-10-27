@@ -45,7 +45,8 @@
           <span v-if="g.block" class="bhc block">拦截 {{ g.block }}</span>
         </div>
       </div>
-      <table class="data-table" v-show="!collapsed[g.key]">
+      <div class="table-wrap" v-show="!collapsed[g.key]">
+      <table class="data-table">
         <thead><tr>
           <th class="hide-sm" data-tip="信号产生时间">时间</th>
           <th data-tip="股票代码">代码</th>
@@ -213,6 +214,7 @@
           </template>
         </tbody>
       </table>
+      </div>
     </div>
   </div>
 </template>

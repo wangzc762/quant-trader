@@ -663,9 +663,11 @@ a { text-decoration:none; color:inherit; }
   /* 状态条上的长说明在手机上截断，完整内容看悬停/详情 */
   .rs-detail, .fs-detail { max-width:46vw; }
 }
-/* 表格在窄屏放不下，让它自己横向滚，而不是把整页撑宽 */
+/* 表格在窄屏放不下，让它自己横向滚，而不是把整页撑宽。
+   注意：别给 <table> 设 display:block —— 那会让列宽计算失效（代码列会被撑到半屏）。 */
 @media (max-width:1000px) {
-  .data-table { display:block; overflow-x:auto; white-space:nowrap; }
+  .table-wrap { overflow-x:auto; }
+  .data-table { white-space:nowrap; }
 }
 
 /* 页头：标题 + 一排操作按钮，窄屏必须换行，否则会把整页顶宽 */
