@@ -943,5 +943,12 @@ async function saveRisk() {
 .bar-unit { font-size:12px;color:var(--text-dim);margin-left:2px; }
 .bar-stat-label { font-size:11px;color:var(--text-dim);margin-top:5px; }
 @media (max-width:900px) { .bar-stats { grid-template-columns:repeat(2,1fr); } }
+/* 手机端：标的行四个控件排不下，拆成两行 */
+@media (max-width:640px) {
+  .watch-row { flex-wrap: wrap; }
+  .code-input { width:100% !important; }
+  .name-input { flex:1 1 100%; }
+  .type-select { flex:1; width:auto !important; }
+}
 @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 </style>
