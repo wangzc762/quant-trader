@@ -188,34 +188,36 @@
         每日盈亏明细
         <span class="num" style="color:var(--text-dim)">{{ daily.length }} 天</span>
       </div>
-      <table class="data-table" v-if="daily.length">
-        <thead>
-          <tr>
-            <th>日期</th>
-            <th v-if="isReal">持仓市值</th>
-            <th v-if="isReal">持仓成本</th>
-            <th v-if="!isReal">总资产</th>
-            <th>当日盈亏</th>
-            <th>当日涨跌</th>
-            <th>累计盈亏</th>
-            <th>累计收益率</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="d in dailyReversed" :key="d.date">
-            <td class="num">{{ d.date }}</td>
-            <template v-if="isReal">
-              <td class="num">{{ fmt(d.total_value) }}</td>
-              <td class="num" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
-            </template>
-            <td v-else class="num">{{ fmt(d.total_assets) }}</td>
-            <td class="num" :class="d.day_pnl > 0 ? 'profit' : d.day_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.day_pnl) }}</td>
-            <td class="num" :class="d.day_pnl_pct > 0 ? 'profit' : d.day_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.day_pnl_pct) }}</td>
-            <td class="num" :class="d.cum_pnl > 0 ? 'profit' : d.cum_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.cum_pnl) }}</td>
-            <td class="num" :class="d.cum_pnl_pct > 0 ? 'profit' : d.cum_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.cum_pnl_pct) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="data-table" v-if="daily.length">
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th v-if="isReal">持仓市值</th>
+              <th v-if="isReal" class="c-opt">持仓成本</th>
+              <th v-if="!isReal">总资产</th>
+              <th>当日盈亏</th>
+              <th class="c-opt">当日涨跌</th>
+              <th>累计盈亏</th>
+              <th class="c-opt">累计收益率</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="d in dailyReversed" :key="d.date">
+              <td class="num">{{ d.date }}</td>
+              <template v-if="isReal">
+                <td class="num">{{ fmt(d.total_value) }}</td>
+                <td class="num c-opt" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
+              </template>
+              <td v-else class="num">{{ fmt(d.total_assets) }}</td>
+              <td class="num" :class="d.day_pnl > 0 ? 'profit' : d.day_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.day_pnl) }}</td>
+              <td class="num c-opt" :class="d.day_pnl_pct > 0 ? 'profit' : d.day_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.day_pnl_pct) }}</td>
+              <td class="num" :class="d.cum_pnl > 0 ? 'profit' : d.cum_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.cum_pnl) }}</td>
+              <td class="num c-opt" :class="d.cum_pnl_pct > 0 ? 'profit' : d.cum_pnl_pct < 0 ? 'loss' : ''">{{ pctFmt(d.cum_pnl_pct) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </template>
@@ -505,5 +507,12 @@ td.loss   { color:var(--green); }
 @media (max-width:900px) {
   .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .chart-wrap { height:220px; }
+}
+.table-wrap { overflow-x:auto; }
+@media (max-width:640px) {
+  /* 手机上只留「日期 / 资产 / 当日盈亏 / 累计盈亏」，其余列收进横向滚动或隐藏 */
+  .c-opt { display:none; }
+  .data-table { font-size:11px; }
+  .data-table th, .data-table td { padding:6px 8px; }
 }
 </style>

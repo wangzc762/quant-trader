@@ -122,10 +122,10 @@
           <thead>
             <tr>
               <th>任务</th>
-              <th>模式</th>
-              <th>计划</th>
+              <th class="c-opt">模式</th>
+              <th class="c-opt">计划</th>
               <th>下一次执行</th>
-              <th>最近一次</th>
+              <th class="c-opt">最近一次</th>
               <th>启用</th>
               <th v-if="adminEnabled">操作</th>
             </tr>
@@ -136,15 +136,15 @@
                 <div class="job-name">{{ j.description || j.job_id }}</div>
                 <div class="job-id num">{{ j.job_id }}</div>
               </td>
-              <td>
+              <td class="c-opt">
                 <span class="mode-chip" :class="j.mode">{{ modeLabel(j.mode) }}</span>
               </td>
-              <td class="num sched-hint">{{ j.schedule_hint || '—' }}</td>
+              <td class="num sched-hint c-opt">{{ j.schedule_hint || '—' }}</td>
               <td class="num">
                 <span v-if="j.paused" class="job-id">已暂停自动排期</span>
                 <span v-else>{{ fmtTime(j.next_run_time) }}</span>
               </td>
-              <td>
+              <td class="c-opt">
                 <span v-if="j.last_run" class="status-chip" :class="j.last_run.status">
                   {{ statusLabel(j.last_run.status) }}
                 </span>
@@ -502,6 +502,14 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .sched-hint { white-space: nowrap; }
 .job-name { font-size: var(--qt-fs-sm); }
 .job-id { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); }
+
+@media (max-width: 640px) {
+  /* 窄屏只留「任务 / 下一次执行 / 启用 / 操作」，模式与计划收起来 */
+  .c-opt { display: none; }
+  .sched-table th, .sched-table td { padding: 6px 8px; }
+  .job-id { display: none; }
+  .btn-xs { padding: 2px 6px; font-size: 11px; }
+}
 
 .mode-chip, .status-chip {
   display: inline-block; padding: 1px 7px; border-radius: var(--qt-radius-2xs);

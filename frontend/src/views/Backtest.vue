@@ -205,7 +205,7 @@
             <thead>
               <tr>
                 <th>日期</th><th>代码</th><th>方向</th><th>价格</th>
-                <th>数量</th><th>金额</th><th>盈亏</th><th>持仓天数</th><th>原因</th>
+                <th>数量</th><th>金额</th><th>盈亏</th><th class="c-opt">持仓天数</th><th class="c-opt">原因</th>
               </tr>
             </thead>
             <tbody>
@@ -218,8 +218,8 @@
                 <td class="mono">{{ o.quantity }}</td>
                 <td class="mono">{{ o.amount?.toLocaleString() }}</td>
                 <td class="mono" :class="o.pnl > 0 ? 'c-up' : o.pnl < 0 ? 'c-down' : ''">{{ o.pnl != null ? o.pnl.toFixed(2) : '' }}</td>
-                <td class="mono">{{ o.hold_days ?? '' }}</td>
-                <td>{{ o.reason || (o.score ? `评分${o.score}` : '') }}</td>
+                <td class="mono c-opt">{{ o.hold_days ?? '' }}</td>
+                <td class="c-opt">{{ o.reason || (o.score ? `评分${o.score}` : '') }}</td>
               </tr>
             </tbody>
           </table>
@@ -238,17 +238,17 @@
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th></th><th>区间 · 参数</th><th>总收益</th><th>年化</th><th>最大回撤</th><th>夏普</th><th>胜率</th><th>交易数</th></tr></thead>
+          <thead><tr><th></th><th>区间 · 参数</th><th>总收益</th><th class="c-opt">年化</th><th>最大回撤</th><th class="c-opt">夏普</th><th class="c-opt">胜率</th><th class="c-opt">交易数</th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in compare.runs" :key="r.task_id" :class="{ 'best-row': i === compare.bestIdx }">
               <td><span class="cmp-dot" :style="{background: CMP_COLORS[i % CMP_COLORS.length]}"></span></td>
               <td class="mono">{{ r.label }}<span v-if="i === compare.bestIdx"> 🏆</span></td>
               <td class="mono" :class="(r.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ r.metrics?.total_return }}%</td>
-              <td class="mono">{{ r.metrics?.annual_return }}%</td>
+              <td class="mono c-opt">{{ r.metrics?.annual_return }}%</td>
               <td class="mono">{{ r.metrics?.max_drawdown }}%</td>
-              <td class="mono">{{ r.metrics?.sharpe }}</td>
-              <td class="mono">{{ r.metrics?.win_rate }}%</td>
-              <td class="mono">{{ r.metrics?.total_trades }}</td>
+              <td class="mono c-opt">{{ r.metrics?.sharpe }}</td>
+              <td class="mono c-opt">{{ r.metrics?.win_rate }}%</td>
+              <td class="mono c-opt">{{ r.metrics?.total_trades }}</td>
             </tr>
           </tbody>
         </table>
@@ -268,16 +268,16 @@
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th>区间</th><th>标的数</th><th>总收益</th><th>最大回撤</th><th>夏普</th><th>操作</th></tr></thead>
+          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th>区间</th><th class="c-opt">标的数</th><th>总收益</th><th>最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in history" :key="h.task_id">
               <td><input type="checkbox" class="cmp-check" :checked="compareSel.includes(h.task_id)" @change="toggleCompare(h.task_id)" /></td>
               <td class="mono">{{ h.created_at?.slice(0,16) }}</td>
               <td class="mono">{{ h.config?.start_date }} ~ {{ h.config?.end_date }}</td>
-              <td>{{ h.config?.universe?.length || 0 }}</td>
+              <td class="c-opt">{{ h.config?.universe?.length || 0 }}</td>
               <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ h.metrics?.total_return }}%</td>
               <td class="mono">{{ h.metrics?.max_drawdown }}%</td>
-              <td class="mono">{{ h.metrics?.sharpe }}</td>
+              <td class="mono c-opt">{{ h.metrics?.sharpe }}</td>
               <td><button class="btn btn-ghost btn-sm" @click="loadResult(h.task_id)">查看</button></td>
             </tr>
           </tbody>
@@ -590,6 +590,12 @@ const drawdownOption = computed(() => {
 }
 
 .table-wrap { overflow-x:auto;max-height:500px;overflow-y:auto; }
+@media (max-width:640px) {
+  /* 手机上回测三种表都只留核心列，避免 600~800px 的横向拖动 */
+  .c-opt { display:none; }
+  .data-table th, .data-table td { padding:6px 8px; }
+  .table-wrap { max-height:none; }
+}
 .data-table { width:100%;border-collapse:collapse;font-size:12px;font-family:var(--font-num); }
 .data-table th { position:sticky;top:0;background:var(--bg-card);padding:8px 10px;text-align:left;color:var(--text-dim);font-weight:500;border-bottom:1px solid var(--border); }
 .data-table td { padding:6px 10px;border-bottom:1px solid var(--border); }
