@@ -205,7 +205,7 @@
             <thead>
               <tr>
                 <th>日期</th><th>代码</th><th>方向</th><th>价格</th>
-                <th>数量</th><th>金额</th><th>盈亏</th><th class="c-opt">持仓天数</th><th class="c-opt">原因</th>
+                <th class="c-opt">数量</th><th>金额</th><th>盈亏</th><th class="c-opt">持仓天数</th><th class="c-opt">原因</th>
               </tr>
             </thead>
             <tbody>
@@ -215,7 +215,7 @@
                 <td class="mono">{{ o.code }}</td>
                 <td>{{ o.action }}</td>
                 <td class="mono">{{ o.price }}</td>
-                <td class="mono">{{ o.quantity }}</td>
+                <td class="mono c-opt">{{ o.quantity }}</td>
                 <td class="mono">{{ o.amount?.toLocaleString() }}</td>
                 <td class="mono" :class="o.pnl > 0 ? 'c-up' : o.pnl < 0 ? 'c-down' : ''">{{ o.pnl != null ? o.pnl.toFixed(2) : '' }}</td>
                 <td class="mono c-opt">{{ o.hold_days ?? '' }}</td>
@@ -272,8 +272,8 @@
           <tbody>
             <tr v-for="h in history" :key="h.task_id">
               <td><input type="checkbox" class="cmp-check" :checked="compareSel.includes(h.task_id)" @change="toggleCompare(h.task_id)" /></td>
-              <td class="mono">{{ h.created_at?.slice(0,16) }}</td>
-              <td class="mono">{{ h.config?.start_date }} ~ {{ h.config?.end_date }}</td>
+              <td class="mono">{{ fmtShort(h.created_at) }}</td>
+              <td class="mono">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
               <td class="c-opt">{{ h.config?.universe?.length || 0 }}</td>
               <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ h.metrics?.total_return }}%</td>
               <td class="mono">{{ h.metrics?.max_drawdown }}%</td>
@@ -305,6 +305,12 @@ const today = new Date()
 const threeMonthsAgo = new Date(today)
 threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3)
 const fmtDate = d => d.toISOString().slice(0, 10)
+/* 手机上把「2026-07-17T21:31」和「2026-01-05 ~ 2026-06-30」压短，避免历史表被顶出屏 */
+const fmtShort = t => (t ? String(t).slice(5, 16).replace('T', ' ') : '—')
+const fmtRange = (a, b) => {
+  if (!a || !b) return '—'
+  return `${String(a).slice(5)} ~ ${String(b).slice(5)}`
+}
 
 const form = ref({
   start_date: fmtDate(threeMonthsAgo),
