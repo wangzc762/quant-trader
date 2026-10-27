@@ -23,9 +23,13 @@ class ThemeKeyTest(unittest.TestCase):
     def test_plain_keywords(self):
         self.assertEqual(screener._etf_theme("红利ETF华泰柏瑞"), "红利")
         self.assertEqual(screener._etf_theme("银行ETF华宝"), "银行")
-        self.assertEqual(screener._etf_theme("30年国债ETF鹏扬"), "国债")
-        self.assertEqual(screener._etf_theme("保证金"), "保证金")
         self.assertEqual(screener._etf_theme("高股息"), "高股息")
+
+    def test_cash_like_merged(self):
+        # 国债/公司债/货币/保证金本质相同：防御档一只都买不了，不该各占一个名额
+        for name in ("30年国债ETF鹏扬", "国债ETF华夏", "公司债ETF易方达",
+                     "保证金", "华宝添益", "短融ETF", "银华日利"):
+            self.assertEqual(screener._etf_theme(name), "债券货币", name)
 
     def test_unknown_falls_back_to_prefix(self):
         self.assertEqual(screener._etf_theme("某某主题ETF"), "某某主题")
