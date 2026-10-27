@@ -321,6 +321,15 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     from backend import storage
     from backend.engine import bar_store
 
+    # 先对一遍「实盘建议到底有没有成交」：只有等 MySQL 流水落库后才知道，
+    # 而复盘本身又按 exec_status 分桶，所以必须在读信号之前做。
+    sync_stats = {}
+    try:
+        from backend.engine.execution_sync import sync_real_executions
+        sync_stats = sync_real_executions()
+    except Exception as e:
+        logger.debug("执行对账失败（不影响复盘）: %s", e)
+
     rows = storage.list_signals(limit=limit)
     analyzed = [r for r in rows if _is_analysis_signal(r)]
     if not analyzed:
@@ -628,6 +637,8 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
         "blocked": blocked_block,
         "recent": recent_5d,
     }
+    if sync_stats:
+        result["execution_sync"] = sync_stats
     # 数字之外给几句结论：卡片上分块再多，读者还是想先知道「这说明什么」。
     result["lessons"] = _lesson_lines(result)
 
