@@ -225,6 +225,35 @@ class EtfFlowTest(unittest.TestCase):
             (company_news.etf_constituents, metrics_store.get) = saved
 
 
+class EtfFlowSkipsIndividualApiTest(unittest.TestCase):
+    """ETF 不该再去请求个股资金流接口。
+
+    2026-10-27 实测：ETF 每调用一次个股资金流接口都要白等约 10 秒（口径不
+    覆盖 ETF，永远返回空），选股池上百只时盘前 40 分钟里一大半耗在这上面
+    （前一天 19 分钟）。ETF 的取数路径只该是「重仓股加权」。
+    """
+
+    def test_etf_does_not_call_individual_api(self):
+        from backend.engine import fund_flow as ff, company_news, metrics_store
+        calls = []
+        saved = (company_news.etf_constituents, metrics_store.get, ff._fetch_fund_flow)
+        holds = [{"code": "600519", "weight": 50.0},
+                 {"code": "000858", "weight": 30.0},
+                 {"code": "000568", "weight": 20.0}]
+        company_news.etf_constituents = lambda code, top=6: holds
+        metrics_store.get = lambda kind, code, as_of=None, **kw: (
+            None if code == "512690" else _row())
+        ff._fetch_fund_flow = lambda code: calls.append(code) or None
+        try:
+            flow = ff.get_fund_flow("512690", "2026-10-26")
+            self.assertIsNotNone(flow, "ETF 应该能由成分股加权拿到资金流")
+            self.assertEqual(calls, [], "ETF 不应对个股资金流接口发起请求")
+            self.assertIn("3只", flow["source"])
+        finally:
+            (company_news.etf_constituents, metrics_store.get,
+             ff._fetch_fund_flow) = saved
+
+
 class RelevantCodesTest(unittest.TestCase):
     """关注名单不能因为一次上游抖动就缩水 —— 缩水是完全静默的。"""
 

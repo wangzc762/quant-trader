@@ -194,6 +194,23 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
     except Exception as e:
         logger.debug("指标库读取资金流失败 %s: %s", symbol, e)
 
+    # ETF 没有个股资金流：东财个股口径不覆盖，直接走重仓股加权。
+    # 这一步必须放在 `_get_df` 之前 —— 否则每只 ETF 都要请求一次注定失败的
+    # 个股接口（实测每次 ~10 秒），选股池上百只时能把盘前跑成四十分钟
+    # （2026-10-27 实测：盘前 08:50→09:30 共 40 分钟，前一日 19 分钟）。
+    from backend.engine.metrics_ingest import is_etf_code
+    if is_etf_code(symbol):
+        flow = _etf_flow_from_constituents(symbol, as_of_date)
+        if flow is None:
+            # 这条以前完全静默：ETF 的资金流因子对绝大多数候选都取不到，
+            # 组合分里就少了一票，而台账上看不出任何异常。每只 ETF 只报一次。
+            if symbol not in _ETF_WARNED:
+                _ETF_WARNED.add(symbol)
+                logger.warning(
+                    "ETF %s 无主力资金流数据（东财个股口径不覆盖 ETF，成分股也"
+                    "不在指标库里）—— 该因子不参与投票", symbol)
+        return flow
+
     df = _get_df(symbol)
     if df is not None and not df.empty:
         rows = df if as_of_date is None else df[df["日期"] <= as_of_date]
@@ -209,22 +226,6 @@ def get_fund_flow(code: str, as_of_date: str | None = None) -> dict | None:
             except Exception:
                 pass
 
-    # ETF 兜底：资金流接口都是个股口径，不覆盖 ETF。用重仓股加权算 ——
-    # ETF 本来就是一篮子股票，它的成分股在被主力买还是卖，就是它的资金面。
-    # 前缀判定与 metrics_ingest 共用一份（含 52/50/57/18 段），否则 520870
-    # 这类新段 ETF 会被当成个股，永远取不到资金流也不报错。
-    from backend.engine.metrics_ingest import is_etf_code
-    if is_etf_code(symbol):
-        flow = _etf_flow_from_constituents(symbol, as_of_date)
-        if flow is None:
-            # 这条以前完全静默：ETF 的资金流因子对绝大多数候选都取不到，
-            # 组合分里就少了一票，而台账上看不出任何异常。每只 ETF 只报一次。
-            if symbol not in _ETF_WARNED:
-                _ETF_WARNED.add(symbol)
-                logger.warning(
-                    "ETF %s 无主力资金流数据（东财个股口径不覆盖 ETF，成分股也"
-                    "不在指标库里）—— 该因子不参与投票", symbol)
-        return flow
     return None
 
 
