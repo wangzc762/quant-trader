@@ -78,6 +78,49 @@ class BarsFreshnessCollectTest(_Base):
         self.assertEqual(r["status"], "unknown")
 
 
+class BarsRepairDepthTest(_Base):
+    """补洞时不能只补 10 天。
+
+    2026-10-27 实测：库里 13 只标的只剩 6~37 根 K 线，全部出自这条补洞路径
+    （`_repair_bars` 原来固定从 target-10 天拉）。均线/区间类因子随后就在残缺
+    序列上算出一个看起来正常的数字，比缺数据更危险。
+    """
+
+    def _run_with_depth(self, have):
+        seen = {}
+        state = {"fixed": False}
+
+        def _load(code):
+            if not state["fixed"]:
+                return _bars("2026-10-21")
+            return _bars(self.target)
+
+        def _fetch(code, start, end, instrument_type=None):
+            state["fixed"] = True
+            seen["start"] = start
+            return _bars(self.target)
+
+        with mock.patch("backend.engine.bar_store.load_bars", side_effect=_load), \
+             mock.patch("backend.engine.bar_store.coverage",
+                        return_value=("2026-09-01", "2026-10-21", have)), \
+             mock.patch("backend.engine.qbot_strategies._fetch_daily_bars_extended",
+                        side_effect=_fetch), \
+             mock.patch("backend.engine.screener._code_to_type", return_value="etf_broad"):
+            r = job_defs._bars_freshness()
+        return r, seen
+
+    def test_shallow_history_is_backfilled_deep(self):
+        r, seen = self._run_with_depth(have=8)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(seen["start"], "2026-02-04")   # target - 260 天
+        self.assertLessEqual(seen["start"], "2026-02-10")
+
+    def test_normal_history_only_fills_the_gap(self):
+        r, seen = self._run_with_depth(have=200)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(seen["start"], "2026-10-12")   # target - 10 天
+
+
 class BarsAutoRepairTest(_Base):
     """缺了就补，补上了就不再报警 —— 否则每天 08:20 都会"发现"一个 08:50 自己会好的缺口。"""
 

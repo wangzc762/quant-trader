@@ -459,6 +459,28 @@ class WarmupCountTest(unittest.TestCase):
         r = bs.warmup(years=3, refresh_stored=False)
         self.assertEqual((r["warmed"], r["failed"]), (1, 0))
 
+    def test_shallow_history_is_deepened_even_when_fresh(self):
+        """库里的候选只有 3 根（预检补洞留下的），日期是新的也不算完整。
+
+        `is_fresh(last)` 为真就跳过的话，它们会永远停在十几根 K 线上，
+        均线/区间类因子会在残缺序列上悄悄算出一个看着正常的数字。
+        """
+        from backend.engine import qbot_strategies as q
+        import backend.config as cfg
+        cfg.get_watchlist = lambda: [{"code": "888888", "name": "别的", "type": "stock"}]
+        bs.save_bars(CODE, _frame([(2, 10.0), (1, 10.0), (0, 10.0)]), src="em")
+        seen = {}
+
+        def _fetch(code, start, end, instrument_type=None):
+            seen["code"], seen["start"] = code, start
+            return None
+
+        q._fetch_daily_bars_extended = _fetch
+        r = bs.warmup(years=3, refresh_stored=True)
+        self.assertEqual(seen.get("code"), CODE, "历史太短的候选应被补深")
+        self.assertLessEqual(seen.get("start"), _d(365), "补深至少要拉一年以上")
+        self.assertGreaterEqual(r["refreshed"], 0)      # 计数不崩即可
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -193,14 +193,23 @@ def _repair_bars(codes: list[str], target: str, limit: int = 20) -> tuple[list[s
 
     try:
         start = (_date.fromisoformat(target) - _td(days=10)).isoformat()
+        deep_start = (_date.fromisoformat(target) - _td(days=260)).isoformat()
     except Exception:
         return [], list(codes)
     repaired: list[str] = []
     still: list[str] = []
     for code in codes[:limit]:
         try:
+            _, _, have = bar_store.coverage(code)
+        except Exception:
+            have = 0
+        # 只补 10 天会把「从没进过库」的标的留成十几天历史：均线/区间类
+        # 因子随后就在残缺序列上算出个数字（2026-10-27 实测库里 13 只有
+        # 6~37 根，来源正是这条补洞路径）。历史太短时按整段补。
+        begin = start if have >= bar_store.MIN_BARS else deep_start
+        try:
             itype = screener._code_to_type(code)
-            qbot_strategies._fetch_daily_bars_extended(code, start, target, itype)
+            qbot_strategies._fetch_daily_bars_extended(code, begin, target, itype)
         except Exception as e:
             logger.warning("预检补日线失败 %s: %s", code, e)
             still.append(code)

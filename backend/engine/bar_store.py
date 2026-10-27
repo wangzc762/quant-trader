@@ -720,7 +720,24 @@ def warmup(years: int = 3, refresh_stored: bool = True,
         except Exception:
             others = []
         for code in others:
-            _, last, _ = coverage(code)
+            first, last, have = coverage(code)
+            # 历史太短的先补深：这类标的多半是「只在预检里补过 10 天」进来的，
+            # `is_fresh(last)` 为真就让它们永远停在十几根 K 线上，均线/区间
+            # 类因子随后会在残缺序列上算出个看着正常的数字。
+            if have < MIN_BARS:
+                try:
+                    from backend.engine.qbot_strategies import _fetch_daily_bars_extended
+                    deep = (datetime.now() - timedelta(days=365 * 2)).strftime("%Y-%m-%d")
+                    _fetch_daily_bars_extended(code, deep,
+                                               datetime.now().strftime("%Y-%m-%d"),
+                                               guess_type(code))
+                except Exception as e:
+                    logger.debug("补深 %s 失败: %s", code, e)
+                _, _, now_have = coverage(code)
+                if now_have > have:
+                    refreshed += 1
+                time.sleep(0.1)
+                continue
             # 日期够新还不够：盘中写的那根成交额是累计值，收盘后必须重抓覆盖
             if is_fresh(last) and not _unsettled_latest(code):
                 continue

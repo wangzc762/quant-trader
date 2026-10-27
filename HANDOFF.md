@@ -1,7 +1,7 @@
 # 交接说明（2026-10-27 10:0x 更新）
 
 ## 现状
-- 生产：`192.168.2.37`，HEAD `0cb962d`；镜像版本：`quant-backend`/`quant-scheduler` = `0cb962d`，
+- 生产：`192.168.2.37`，HEAD `f1e702a`（仅文档）；镜像版本：`quant-backend`/`quant-scheduler` = `0cb962d`，
   `quant-frontend` = `c1430a1`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
 - 本轮自 `0bfb83f` 起共 53 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
