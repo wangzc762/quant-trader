@@ -104,8 +104,8 @@
           <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
           <small>
             {{ summary.buy_count }}/{{ summary.total_count }} 只可买
-            <template v-if="summary.allocatable_count != null && summary.allocatable_count !== summary.buy_count">
-              （分得出钱 {{ summary.allocatable_count }} 只）
+            <template v-if="summary.allocatable_count != null && summary.allocatable_count < summary.buy_count">
+              （其中分得出钱 {{ summary.allocatable_count }} 只）
             </template>
             <template v-if="summary.regime_blocked_count > 0">
               · {{ summary.regime }}档再拦 {{ summary.regime_blocked_count }} 只
