@@ -98,7 +98,7 @@ def sync_real_executions(days: int = 45, dry_run: bool = False) -> dict:
     cutoff = datetime.now().date() - timedelta(days=max(1, days))
     try:
         signals = [s for s in storage.list_signals(limit=3000, mode="real")
-                   if s.get("exec_status") is None
+                   if s.get("exec_status") in (None, "not_executed")
                    and s.get("action") in (BUY, SELL)
                    and _is_actionable(s)
                    and (_day(s.get("created_at")) or cutoff) >= cutoff]
@@ -123,6 +123,9 @@ def sync_real_executions(days: int = 45, dry_run: bool = False) -> dict:
         if sid in by_id:
             status, reason = by_id[sid]
             filled += 1
+        elif s.get("exec_status") == "not_executed":
+            unmatched += 1
+            continue                           # 调度器已按「只出建议」记过，等流水到了再升级
         elif today - (_day(s.get("created_at")) or today) > timedelta(days=SETTLE_DAYS):
             status, reason = "not_executed", "MySQL 流水里没有对应成交（自动对账）"
             unmatched += 1

@@ -111,6 +111,15 @@ class SyncRealExecutionsTest(unittest.TestCase):
         self.assertFalse(stats["ok"])
         self.assertEqual(stats["checked"], 1)
 
+    def test_not_executed_can_be_upgraded_to_filled(self):
+        old = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d 08:52:00")
+        sig = _sig(1, "563020", "买入", old, status="not_executed")
+        p1, p2, p3 = self._patches([sig], [_tx("563020", "buy", old[:10])])
+        with p1, p2, p3 as upd:
+            stats = es.sync_real_executions()
+        self.assertEqual(stats["filled"], 1)
+        self.assertEqual(upd.call_args.args[:2], (1, "filled"))
+
     def test_blocked_signal_is_not_reconciled(self):
         old = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d 08:52:00")
         blocked = _sig(1, "600519", "买入", old)
