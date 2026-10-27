@@ -385,8 +385,9 @@ a { text-decoration:none; color:inherit; }
   background-size:40px 40px;
 }
 [data-theme="light"] .bg-grid {
-  background-image: linear-gradient(rgba(30,60,120,0.04) 1px,transparent 1px),
-                    linear-gradient(90deg,rgba(30,60,120,0.04) 1px,transparent 1px);
+  /* 亮色下 0.04 的蓝线在白底上像方格纸，压到 0.02 并换成中性灰 */
+  background-image: linear-gradient(rgba(15,23,42,0.022) 1px,transparent 1px),
+                    linear-gradient(90deg,rgba(15,23,42,0.022) 1px,transparent 1px);
 }
 
 /* ── 侧边栏 ──────────────────────────────────────────────── */

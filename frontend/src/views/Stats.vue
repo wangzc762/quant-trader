@@ -49,30 +49,24 @@
       <div v-else class="empty-state" style="padding:48px">
         <div class="empty-icon">◷</div>
         {{ daily.length ? '账户尚无盈亏变动（没有成交，曲线是一条零线）' : '暂无每日盈亏数据，请先执行价格同步' }}
+        <!-- 尚无盈亏时三条曲线都是平线，合成一张卡说明，别占三屏 -->
+        <div v-if="daily.length" class="empty-sub">下方便捷曲线（盈亏百分比 / 累计盈亏）在有成交后自动出现</div>
       </div>
     </div>
 
     <!-- 每日盈亏百分比折线图 -->
-    <div class="card chart-card">
+    <div class="card chart-card" v-if="daily.length && hasPnl">
       <div class="card-header">每日盈亏百分比</div>
-      <div class="chart-wrap" v-if="daily.length && hasPnl">
+      <div class="chart-wrap">
         <v-chart :option="dayPnlPctOption" autoresize />
-      </div>
-      <div v-else class="empty-state" style="padding:48px">
-        <div class="empty-icon">◷</div>
-        {{ daily.length ? '账户尚无盈亏变动' : '暂无数据' }}
       </div>
     </div>
 
     <!-- 累计盈亏曲线 -->
-    <div class="card chart-card">
+    <div class="card chart-card" v-if="daily.length && hasPnl">
       <div class="card-header">累计盈亏</div>
-      <div class="chart-wrap" v-if="daily.length && hasPnl">
+      <div class="chart-wrap">
         <v-chart :option="cumPnlOption" autoresize />
-      </div>
-      <div v-else class="empty-state" style="padding:48px">
-        <div class="empty-icon">◷</div>
-        {{ daily.length ? '账户尚无盈亏变动' : '暂无数据' }}
       </div>
     </div>
 
@@ -448,6 +442,7 @@ const cumPnlOption = computed(() => {
 .chart-card { margin-bottom:16px; }
 .chart-wrap { height:280px;padding:8px 16px 16px; }
 .chart-wrap .review-grid { height:auto; }
+.empty-sub { margin-top:10px;font-size:11.5px;color:var(--text-dim);letter-spacing:.5px;opacity:.8; }
 
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
 /* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
@@ -516,5 +511,7 @@ td.loss   { color:var(--green); }
   .data-table th, .data-table td { padding:6px 8px; }
   /* 复盘四宫格固定 4 列会把「买入信号 3 条」挤成竖排 */
   .review-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  /* 空态卡在手机上 48px 内边距太高，一屏只放得下空话 */
+  .chart-card .empty-state { padding:28px 16px !important; }
 }
 </style>
