@@ -87,7 +87,9 @@
           <span class="rs-dot"></span>
           <span class="rs-text">大盘{{ regime.regime }}</span>
           <span class="rs-detail">
-            {{ regime.allow_buy ? `仓位 ${Math.round(regime.position_scale * 100)}%` : '暂停新开仓' }}
+            {{ regime.allow_buy ? `仓位 ${Math.round(regime.position_scale * 100)}%`
+               : regime.allow_buy_broad ? '个股/行业 ETF 停开仓 · 宽基/策略 ETF 半仓'
+               : '暂停新开仓' }}
             · 沪深300 {{ regime.close }}
           </span>
         </div>

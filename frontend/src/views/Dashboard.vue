@@ -36,7 +36,7 @@
       </span>
       <span style="color:#666;font-size:13px;flex:1">{{ regime.reason }}</span>
       <span v-if="regime.regime==='防御'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
-        所有新开仓都会被风控拦下
+        {{ regime.allow_buy_broad ? '个股/行业 ETF 停新开仓，宽基/策略型 ETF 可半仓' : '所有新开仓都会被风控拦下' }}
       </span>
       <span v-else-if="regime.regime==='未知'" style="color:#c0392b;font-size:12px;whiteSpace:'nowrap'">
         未做大盘过滤

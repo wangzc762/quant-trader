@@ -195,11 +195,11 @@ def get_regime(force: bool = False) -> dict:
     elif close < ma_s and close < ma_l:
         regime, allow, scale = "防御", False, DEFENSE_POSITION_SCALE
         reason = (f"沪深300 收盘 {close:.0f} 同时跌破 MA20({ma_s:.0f}) 与 MA60({ma_l:.0f})，"
-                  f"距60日高点回撤 {drawdown*100:.1f}% —— 暂停新开仓（仅允许宽基/策略型 ETF 半仓）")
+                  f"距60日高点回撤 {drawdown*100:.1f}% —— 暂停新开仓（宽基/策略型 ETF 例外：半仓）")
     elif drawdown >= DEEP_DRAWDOWN:
         regime, allow, scale = "防御", False, DEFENSE_POSITION_SCALE
         reason = (f"沪深300 距60日高点回撤 {drawdown*100:.1f}%，超过 {DEEP_DRAWDOWN*100:.0f}% "
-                  f"—— 暂停新开仓（仅允许宽基/策略型 ETF 半仓）")
+                  f"—— 暂停新开仓（宽基/策略型 ETF 例外：半仓）")
     else:
         regime, allow, scale = "中性", True, NEUTRAL_POSITION_SCALE
         reason = (f"沪深300 收盘 {close:.0f}，MA20 {ma_s:.0f} / MA60 {ma_l:.0f} 方向不明，"
@@ -212,7 +212,8 @@ def get_regime(force: bool = False) -> dict:
     if breadth is not None:
         if breadth < 0.20 and regime != "防御":
             regime, allow, scale = "防御", False, 0.0
-            reason += f"；市场宽度极差（上涨标的仅 {breadth*100:.0f}%）—— 暂停新开仓"
+            reason += (f"；市场宽度极差（上涨标的仅 {breadth*100:.0f}%）—— 全市场暂停新开仓"
+                       f"（宽基/策略型 ETF 的半仓例外也取消）")
         elif breadth < 0.35 and regime == "进攻":
             regime, scale = "中性", NEUTRAL_POSITION_SCALE
             reason += f"；市场宽度偏弱（上涨标的 {breadth*100:.0f}%）—— 仓位打 {int(NEUTRAL_POSITION_SCALE*100)}%"
