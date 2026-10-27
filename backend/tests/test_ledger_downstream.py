@@ -211,6 +211,10 @@ class AnalysisEtfCodesTest(unittest.TestCase):
         self.assertTrue(metrics_ingest.is_no_equity_etf("30年国债ETF鹏扬"))
         self.assertTrue(metrics_ingest.is_no_equity_etf("能源化工ETF建信"))
         self.assertTrue(metrics_ingest.is_no_equity_etf("黄金ETF博时"))
+        # 货币基金在候选名里只显示「保证金」（159001）—— 东财明细同样为空，
+        # 不能因为名字里没写「货币」就当成上游没应答（会让名单判不完整）
+        self.assertTrue(metrics_ingest.is_no_equity_etf("保证金"))
+        self.assertTrue(metrics_ingest.is_no_equity_etf("短融ETF"))
         self.assertFalse(metrics_ingest.is_no_equity_etf("红利低波ETF易方达"))
         self.assertFalse(metrics_ingest.is_no_equity_etf("银行ETF华宝"))
         self.assertFalse(metrics_ingest.is_no_equity_etf(""))
