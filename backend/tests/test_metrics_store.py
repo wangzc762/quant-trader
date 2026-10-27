@@ -236,7 +236,8 @@ class EtfFlowSkipsIndividualApiTest(unittest.TestCase):
     def test_etf_does_not_call_individual_api(self):
         from backend.engine import fund_flow as ff, company_news, metrics_store
         calls = []
-        saved = (company_news.etf_constituents, metrics_store.get, ff._fetch_fund_flow)
+        saved = (company_news.etf_constituents, metrics_store.get,
+                 ff._fetch_fund_flow, ff._turnover_from_bars)
         holds = [{"code": "600519", "weight": 50.0},
                  {"code": "000858", "weight": 30.0},
                  {"code": "000568", "weight": 20.0}]
@@ -244,6 +245,7 @@ class EtfFlowSkipsIndividualApiTest(unittest.TestCase):
         metrics_store.get = lambda kind, code, as_of=None, **kw: (
             None if code == "512690" else _row())
         ff._fetch_fund_flow = lambda code: calls.append(code) or None
+        ff._turnover_from_bars = lambda code, date: 0.0
         try:
             flow = ff.get_fund_flow("512690", "2026-10-26")
             self.assertIsNotNone(flow, "ETF 应该能由成分股加权拿到资金流")
@@ -251,7 +253,7 @@ class EtfFlowSkipsIndividualApiTest(unittest.TestCase):
             self.assertIn("3只", flow["source"])
         finally:
             (company_news.etf_constituents, metrics_store.get,
-             ff._fetch_fund_flow) = saved
+             ff._fetch_fund_flow, ff._turnover_from_bars) = saved
 
 
 class RelevantCodesTest(unittest.TestCase):
