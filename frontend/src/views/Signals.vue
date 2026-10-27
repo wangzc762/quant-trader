@@ -47,37 +47,37 @@
       </div>
       <table class="data-table" v-show="!collapsed[g.key]">
         <thead><tr>
-          <th data-tip="信号产生时间">时间</th>
+          <th class="hide-sm" data-tip="信号产生时间">时间</th>
           <th data-tip="股票代码">代码</th>
           <th data-tip="股票/基金名称">名称</th>
           <th data-tip="AI 给出的操作建议">信号</th>
-          <th data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
-          <th data-tip="风险评分（0-1），越低风险越小">风险</th>
-          <th data-tip="AI 预测的合理目标价格">目标价</th>
+          <th class="hide-sm" data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
+          <th class="hide-sm" data-tip="风险评分（0-1），越低风险越小">风险</th>
+          <th class="hide-sm" data-tip="AI 预测的合理目标价格">目标价</th>
           <th data-tip="结合选股、AI和资金风控后的最终执行建议">最终建议</th>
           <th data-tip="是否通过风控规则（仓位/置信度/熔断等）">风控</th>
-          <th data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
+          <th class="hide-sm" data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
         </tr></thead>
         <tbody>
           <template v-for="s in g.signals" :key="s.id">
             <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
-              <td class="num" style="color:var(--qt-text-2);font-size:var(--qt-fs-2xs)">{{ s.created_at }}</td>
+              <td class="num hide-sm" style="color:var(--qt-text-2);font-size:var(--qt-fs-2xs)">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
               <td style="max-width:80px" :data-tip="`${s.candidate_name || s.holding_name || ''}${s.instrument_type ? ' · ' + typeLabel(s.instrument_type) : ''}`">{{ s.candidate_name || s.holding_name || '-' }}</td>
               <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
-              <td>
+              <td class="hide-sm">
                 <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
                   <div class="mini-bar"><div class="mini-fill" :style="{width:(s.confidence*100)+'%',background:confColor(s.confidence)}"></div></div>
                   <span class="num" style="font-size:var(--qt-fs-xs)">{{ (s.confidence*100).toFixed(0) }}%</span>
                 </div>
               </td>
-              <td>
+              <td class="hide-sm">
                 <span class="tag" :class="riskTag(s.risk_score)"
                   :data-tip="`风险 ${(s.risk_score*100).toFixed(0)}：${riskHint(s.risk_score)}`">
                   {{ riskLabel(s.risk_score) }}
                 </span>
               </td>
-              <td class="num" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
+              <td class="num hide-sm" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
                 {{ s.target_price ? `¥${s.target_price.toFixed(2)}` : '-' }}
               </td>
               <td>
@@ -103,7 +103,7 @@
                   </span>
                 </div>
               </td>
-              <td style="max-width:260px">
+              <td class="hide-sm" style="max-width:260px">
                 <div class="text-clip" :data-tip="s.reasoning">
                   {{ s.reject_reason || s.reasoning || '-' }}
                 </div>
