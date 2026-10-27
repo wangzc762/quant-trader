@@ -142,7 +142,7 @@
               <td class="num sched-hint c-opt">{{ j.schedule_hint || '—' }}</td>
               <td class="num">
                 <span v-if="j.paused" class="job-id">已暂停自动排期</span>
-                <span v-else>{{ fmtTime(j.next_run_time) }}</span>
+                <span v-else>{{ fmtShort(j.next_run_time) }}</span>
               </td>
               <td class="c-opt">
                 <span v-if="j.last_run" class="status-chip" :class="j.last_run.status">
@@ -347,6 +347,13 @@ function fmtTime (t) {
   } catch { return String(t) }
 }
 
+/* 窄屏只显示「10-28 08:50」，年份与秒在手机上省掉 */
+function fmtShort (t) {
+  const s = fmtTime(t)
+  if (!s || s === '—') return s
+  return s.slice(5, 16)
+}
+
 function jobName (id) {
   return jobs.value.find(j => j.job_id === id)?.description || id
 }
@@ -500,7 +507,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .table-wrap { overflow-x: auto; }
 .sched-table { width: 100%; }
 .sched-hint { white-space: nowrap; }
-.job-name { font-size: var(--qt-fs-sm); }
+.job-name { font-size: var(--qt-fs-sm); word-break: break-word; }
 .job-id { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); }
 
 @media (max-width: 640px) {
