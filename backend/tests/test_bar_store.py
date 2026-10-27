@@ -472,13 +472,14 @@ class WarmupCountTest(unittest.TestCase):
         seen = {}
 
         def _fetch(code, start, end, instrument_type=None):
-            seen["code"], seen["start"] = code, start
+            seen[code] = start
             return None
 
         q._fetch_daily_bars_extended = _fetch
         r = bs.warmup(years=3, refresh_stored=True)
-        self.assertEqual(seen.get("code"), CODE, "历史太短的候选应被补深")
-        self.assertLessEqual(seen.get("start"), _d(365), "补深至少要拉一年以上")
+        # 线上库里本来就还有别的浅历史标的，不能假设 CODE 第一个被处理
+        self.assertIn(CODE, seen, "历史太短的候选应被补深")
+        self.assertLessEqual(seen[CODE], _d(365), "补深至少要拉一年以上")
         self.assertGreaterEqual(r["refreshed"], 0)      # 计数不崩即可
 
 
