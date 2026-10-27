@@ -493,17 +493,20 @@ def review(days: int = FORWARD_DAYS, limit: int = LOOKBACK_LIMIT,
     n_unknown, hr_unknown = _ex("unknown")
     unexecuted = n_rejected + n_never
     parts = []
-    if total and unexecuted:
-        parts.append(
-            f"命中率按「信号日开盘价全额成交」计算；计入的 {total} 条里有 "
-            f"{unexecuted} 条实际未成交（模拟盘被拒 {n_rejected} 条、"
-            f"实盘根本没下单 {n_never} 条）")
-    if total and n_unknown:
-        parts.append(f"{n_unknown} 条历史记录没有成交台账，无法判断是否真的成交")
+    if total and (unexecuted or n_unknown):
+        # 三个桶（已成交/未成交/无台账）页面已经单独摆出来了，这里只说影响：
+        # 命中率是「假设全额成交」的纸面口径，别当真实战绩。
+        parts.append(f"命中率按「信号日开盘价全额成交」计算；计入的 {total} 条里 "
+                     f"已成交 {total - unexecuted - n_unknown} 条")
+        if unexecuted:
+            parts.append(f"未成交 {unexecuted} 条（模拟盘被拒 {n_rejected}、"
+                         f"实盘根本没下单 {n_never}）")
+        if n_unknown:
+            parts.append(f"无成交台账 {n_unknown} 条")
     exec_caveat = None
     if parts:
         exec_caveat = ("；".join(parts) +
-                       "。这些条目既没有费用也没有滑点，命中率不代表真实战绩")
+                       "。未成交与无台账条目既没有费用也没有滑点，命中率不代表真实战绩")
     beat_n = sum(1 for r in scored if r.get("beat") is not None)
     overall_excess = (round(sum(r["excess_pct"] for r in scored
                                 if r.get("excess_pct") is not None) / beat_n, 2)
