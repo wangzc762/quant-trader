@@ -162,11 +162,11 @@
             <th class="hide-sm" data-tip="最新成交价格（元）">现价</th>
             <th class="hide-sm" data-tip="当日涨跌幅百分比">涨跌幅</th>
             <th class="hide-sm" data-tip="成交额（元），反映市场活跃度">成交额</th>
-            <th class="hide-sm" data-tip="量比 = 当日成交量 / 近5日平均成交量，大于1表示放量">量比</th>
+            <th class="hide-sm hide-md" data-tip="量比 = 当日成交量 / 近5日平均成交量，大于1表示放量">量比</th>
             <th data-tip="本轮预算 = 可用资金×动用比例；单标总持仓上限 = 账户总资产×单标最大仓位（2026-09 口径）">建议买入</th>
-            <th class="hide-sm" data-tip="市盈率（动态），反映估值水平。越低相对越便宜，但需结合行业判断">市盈率</th>
-            <th class="hide-sm" data-tip="市净率，股价与每股净资产的比值。越低越接近净资产价值">市净率</th>
-            <th class="hide-sm" data-tip="总市值（元），反映公司规模">总市值</th>
+            <th class="hide-sm hide-md" data-tip="市盈率（动态），反映估值水平。越低相对越便宜，但需结合行业判断">市盈率</th>
+            <th class="hide-sm hide-md" data-tip="市净率，股价与每股净资产的比值。越低越接近净资产价值">市净率</th>
+            <th class="hide-sm hide-md" data-tip="总市值（元），反映公司规模">总市值</th>
           </tr>
         </thead>
         <tbody>
@@ -180,14 +180,14 @@
                 {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}
               </td>
               <td class="num hide-sm" data-tip="单位：万元">{{ c.amount != null ? (c.amount/10000).toFixed(0)+'万' : '-' }}</td>
-              <td class="num hide-sm" :class="c.vol_ratio >= 2 ? 'profit' : ''" :data-tip="volRatioSkipped ? '本次行情源未提供量比，该门槛未生效' : ''">{{ volRatioSkipped ? '未提供' : (c.vol_ratio?.toFixed(2) ?? '-') }}</td>
+              <td class="num hide-sm hide-md" :class="c.vol_ratio >= 2 ? 'profit' : ''" :data-tip="volRatioSkipped ? '本次行情源未提供量比，该门槛未生效' : ''">{{ volRatioSkipped ? '未提供' : (c.vol_ratio?.toFixed(2) ?? '-') }}</td>
               <td class="num recommend" :class="{ disabled: !c.can_buy }">
                 <div>{{ c.recommend_amount ? fmt(c.recommend_amount) : '暂不买' }}</div>
                 <small>{{ c.recommend_quantity ? `${c.recommend_quantity} 股/份` : minLotText(c) }}</small>
               </td>
-              <td class="num hide-sm" :data-tip="peHint(c.pe)">{{ c.pe?.toFixed(1) ?? '-' }}</td>
-              <td class="num hide-sm">{{ c.pb?.toFixed(2) ?? '-' }}</td>
-              <td class="num hide-sm" style="color:var(--qt-text-2)">{{ c.total_mv != null ? (c.total_mv/1e8).toFixed(1)+'亿' : '-' }}</td>
+              <td class="num hide-sm hide-md" :data-tip="peHint(c.pe)">{{ c.pe?.toFixed(1) ?? '-' }}</td>
+              <td class="num hide-sm hide-md">{{ c.pb?.toFixed(2) ?? '-' }}</td>
+              <td class="num hide-sm hide-md" style="color:var(--qt-text-2)">{{ c.total_mv != null ? (c.total_mv/1e8).toFixed(1)+'亿' : '-' }}</td>
             </tr>
             <tr v-if="expandedCode === c.code" class="detail-row">
               <td colspan="11">
