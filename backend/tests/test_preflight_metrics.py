@@ -75,13 +75,13 @@ class MetricsFreshnessTest(unittest.TestCase):
         self.assertEqual(out["status"], "unknown")
 
     def test_today_before_1800_is_pending(self):
-        today = datetime.now(job_defs.SHANGHAI).date().isoformat()
-        with patch("backend.engine.trade_calendar.last_settled_trading_day",
-                   return_value=today), \
-             patch.object(job_defs, "datetime") as fake_dt:
+        # 时钟是注入的，target 必须跟着注入的时间走；以前用真实「今天」
+        # 配一个写死的 2026-10-26，换一天跑就必然失败。
+        with patch.object(job_defs, "datetime") as fake_dt:
             fake_dt.now.return_value = datetime(2026, 10, 26, 9, 0)
-            fake_dt.now.return_value = fake_dt.now.return_value.replace(tzinfo=None)
-            out = job_defs._metrics_freshness()
+            with patch("backend.engine.trade_calendar.last_settled_trading_day",
+                       return_value="2026-10-26"):
+                out = job_defs._metrics_freshness()
         self.assertEqual(out["status"], "pending")
         self.assertIn("18:00", out["reason"])
 

@@ -233,6 +233,30 @@ def _unsettled_latest(code: str) -> bool:
 BARS_PUBLISH_DEADLINE = (16, 30)
 
 
+def bars_publish_pending(target: str | None, now: datetime | None = None) -> bool:
+    """`target` 这一天的日线，现在是否还处在「尚未发布」的时间窗里。
+
+    与 `_today_bars_pending` 的分工（两者常被混用，2026-10-27 08:20 的
+    预检就因此把 10-26 的日线报成「尚未发布」而整段 skipped）：
+
+    - `_today_bars_pending(last_date)`：问「库里停在上一交易日算不算正常」，
+      给盘后预热分 `waiting` / `stalled` 用。
+    - `bars_publish_pending(target)`：问「`target` 这天到底能不能有数据」。
+      盘后 15:25 结算当天时 target 就是今天、还没到 16:30 → 待发布；
+      次日 08:20 target 已经是昨天，昨晚就该发布，缺了就是真缺。
+    """
+    n = now or datetime.now()
+    if not target or target != n.strftime("%Y-%m-%d"):
+        return False
+    if (n.hour, n.minute) >= BARS_PUBLISH_DEADLINE:
+        return False
+    try:
+        from backend.engine import trade_calendar
+        return bool(trade_calendar.is_trading_day(target))
+    except Exception:
+        return False
+
+
 def _today_bars_pending(last_date: str | None, now: datetime | None = None) -> bool:
     """只差今天这根、且还没到发布截止时间 → 视为「等待发布」。
 
@@ -253,8 +277,14 @@ def _today_bars_pending(last_date: str | None, now: datetime | None = None) -> b
             (n - timedelta(days=1)).strftime("%Y-%m-%d"))
         if prev:
             return last_date == prev
-        # 交易日历不可用时退回旧口径：落后 0~1 个日历日
-        return 0 <= stale_days(last_date) <= 1
+        # 交易日历不可用时退回旧口径：落后 0~1 个日历日。
+        # 必须按传入的 now 算，不能用 stale_days（它取系统时钟，
+        # 回放/测试注入的基准日后会让判据漂移）。
+        try:
+            gap = (n - datetime.strptime(last_date, "%Y-%m-%d")).days
+        except Exception:
+            return False
+        return 0 <= gap <= 1
     except Exception:
         return False
 

@@ -224,9 +224,10 @@ def _bars_freshness(limit_report: int = 8, auto_repair: bool = True) -> dict:
 
     target = trade_calendar.last_settled_trading_day()
     # 今天收盘后、16:30 之前手动触发时，target 就是今天，而这根日线本来就还没
-    # 发布 —— 按「缺失」报会吓人（01:30/02:00 那套 pending 语义已经承认这点）。
+    # 发布 —— 按「缺失」报会吓人。注意判据是「target 是不是今天」：次日早上
+    # target 已经是昨天，昨晚就该发布，缺了必须报出来（别再拿 pending 掩盖）。
     try:
-        if target and bar_store._today_bars_pending(target):
+        if bar_store.bars_publish_pending(target):
             return {"status": "pending", "target": target, "checked": 0,
                     "missing": [], "missing_total": 0,
                     "reason": f"{target} 的日线尚未发布（16:30 前属正常）"}

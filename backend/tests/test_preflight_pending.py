@@ -44,16 +44,26 @@ class BarsPendingNotMissingTest(unittest.TestCase):
         self.assertEqual(result.status, "partial")
         self.assertTrue(emit.called)
 
-    def test_today_bars_pending_reuses_deadline(self):
+    def test_only_today_target_is_pending(self):
+        """2026-10-27 08:20 的真实 bug：target 是昨天，却被判成「尚未发布」。
+
+        当时 `_bars_freshness` 复用 `_today_bars_pending(target)`，那个函数问的是
+        「库里停在上一交易日算不算正常」，对昨天的 target 恒为 True —— 于是
+        10-26 的日线明明已经到了，预检仍整段 skipped，等于这道关卡没生效。
+        """
+        from datetime import datetime, timedelta
+
         from backend.engine import bar_store
+
+        now = datetime.now().replace(hour=8, minute=20)
+        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        today = now.strftime("%Y-%m-%d")
         with mock.patch.object(bar_store, "BARS_PUBLISH_DEADLINE", (23, 59)), \
              mock.patch("backend.engine.trade_calendar.is_trading_day",
-                        return_value=True), \
-             mock.patch.object(bar_store, "stale_days", return_value=1), \
-             mock.patch("backend.engine.trade_calendar.last_settled_trading_day",
-                        return_value="2026-10-23"):
-            out = job_defs._bars_freshness()
-        self.assertEqual(out["status"], "pending")
+                        return_value=True):
+            self.assertFalse(bar_store.bars_publish_pending(yesterday, now=now))
+            self.assertTrue(bar_store.bars_publish_pending(today, now=now))
+            self.assertFalse(bar_store.bars_publish_pending(None, now=now))
 
 
 if __name__ == "__main__":
