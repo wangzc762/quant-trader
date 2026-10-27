@@ -103,7 +103,7 @@
           </tbody>
         </table>
 
-        <div v-else class="empty-state" style="padding:32px"><div class="empty-icon">◫</div>暂无持仓</div>
+        <div v-else class="empty-state" style="padding:32px"><div class="empty-icon">▣</div>暂无持仓</div>
       </div>
 
       <!-- 右侧 -->

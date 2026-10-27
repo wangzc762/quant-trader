@@ -130,7 +130,7 @@
           </tr>
         </tbody>
       </table>
-      <div v-else class="empty-state" style="padding:24px"><div class="empty-icon">◫</div>暂无实盘持仓</div>
+      <div v-else class="empty-state" style="padding:24px"><div class="empty-icon">▣</div>暂无实盘持仓</div>
     </div>
 
     <!-- 入金/出金弹窗 -->

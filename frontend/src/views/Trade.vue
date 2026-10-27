@@ -149,7 +149,7 @@
           </div>
 
           <div v-if="!sellHoldings.length" class="sell-empty">
-            <div class="se-icon">◫</div>
+            <div class="se-icon">▣</div>
             <div>当前没有可卖持仓</div>
             <div class="se-tip">模拟盘还没有成交过；等信号成交或用左侧买入建仓后，这里会出现可卖标的。</div>
           </div>

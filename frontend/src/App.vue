@@ -191,7 +191,7 @@ async function notifyDone(data) {
 
 const navItems = [
   { path: '/',          icon: '◎', label: '总览' },
-  { path: '/positions', icon: '◫', label: '持仓' },
+  { path: '/positions', icon: '▣', label: '持仓' },
   { path: '/quote',     icon: '◪', label: '行情' },
   { path: '/signals',   icon: '◉', label: '信号' },
   { path: '/orders',    icon: '◳', label: '订单' },
