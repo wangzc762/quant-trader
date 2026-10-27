@@ -510,12 +510,14 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .job-name { font-size: var(--qt-fs-sm); word-break: break-word; }
 .job-id { font-size: var(--qt-fs-2xs); color: var(--qt-text-2); }
 
-@media (max-width: 640px) {
+@media (max-width: 900px) {
   /* 窄屏只留「任务 / 下一次执行 / 启用 / 操作」，模式与计划收起来 */
   .c-opt { display: none; }
   .sched-table th, .sched-table td { padding: 6px 8px; }
   /* 全局 .data-table td 是 nowrap，长任务名会把列撑到 250px */
   .sched-table td { white-space: normal; }
+  /* 表格在手机/平板上放不进卡片时，整表自己横向滚而不撑破布局 */
+  .table-wrap { overflow-x: auto; }
   .job-id { display: none; }
   .btn-xs { padding: 2px 6px; font-size: 11px; }
 }
