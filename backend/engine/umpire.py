@@ -61,20 +61,33 @@ class UmpireFilter:
 
     # ── 训练 ─────────────────────────────────────────────────────────
 
-    def train(self, min_samples: int = 30, veto_threshold: float = 0.4) -> dict:
+    def train(self, min_samples: int = 30, veto_threshold: float = 0.4,
+              min_positives: int = 20) -> dict:
         """从 MongoDB 回测结果构建训练集并训练 LightGBM。
 
         Returns:
             {n_samples, accuracy, win_ratio, feature_importance, trained_at}
 
         Raises:
-            ValueError: 样本不足
+            ValueError: 样本不足（总数或盈利样本不足）
         """
         X, y = self._build_dataset()
         if len(X) < min_samples:
             raise ValueError(
                 f"训练样本不足：当前 {len(X)} 笔已平仓交易（含特征），"
                 f"至少需要 {min_samples} 笔。请先多跑几次长区间回测。")
+        pos = int(sum(y))
+        neg = len(y) - pos
+        # 盈利样本太少时，模型学到的只是「绝大多数交易不赚钱」的先验：
+        # 概率全落在 base_rate 附近，任何固定阈值（0.4）都会把买入全否决。
+        # 2026-10-27 生产实测：95 笔里只有 12 笔盈利（12.6%），这种模型
+        # 训练出来的效果是「永久停牌」，比没有裁判更糟 —— 宁可继续说
+        # 「证据不足」，也不要给一个假裁判。
+        if pos < min_positives:
+            raise ValueError(
+                f"盈利样本不足：当前 {len(X)} 笔里只有 {pos} 笔盈利"
+                f"（胜率 {pos / len(X):.1%}），至少需要 {min_positives} 笔盈利样本。"
+                "样本这么偏时训出的模型会把所有买入都判成低概率 —— 那不是裁判，是停牌。")
 
         import numpy as np
         import pandas as pd
@@ -84,11 +97,15 @@ class UmpireFilter:
 
         X_arr = pd.DataFrame(X, columns=FEATURE_NAMES).astype(float)
         y_arr = np.array(y, dtype=int)
+        base_rate = float(y_arr.mean())
 
         model = LGBMClassifier(
             n_estimators=120, max_depth=4, learning_rate=0.08,
             num_leaves=15, min_child_samples=5,
             subsample=0.9, colsample_bytree=0.9,
+            # 类别极不均衡时把正例权重抬起来，否则输出概率被先验压死，
+            # predict() 的阈值再合理也没用。
+            scale_pos_weight=min(max(neg / max(pos, 1), 1.0), 20.0),
             verbose=-1, random_state=42,
         )
         # 交叉验证估计泛化准确率（样本少时折数取 3）
@@ -108,7 +125,9 @@ class UmpireFilter:
             "model": model,
             "feature_names": FEATURE_NAMES,
             "n_samples": len(X),
-            "win_ratio": round(float(y_arr.mean()), 3),
+            "positives": pos,
+            "win_ratio": round(base_rate, 3),
+            "base_rate": round(base_rate, 4),
             "accuracy": round(accuracy, 3),
             "veto_threshold": veto_threshold,
             "feature_importance": importance,
@@ -158,7 +177,10 @@ class UmpireFilter:
             names = self._bundle["feature_names"]
             X = pd.DataFrame([[float(features.get(n, 0)) for n in names]], columns=names)
             proba = float(self._bundle["model"].predict_proba(X)[0, 1])
-            threshold = self._bundle.get("veto_threshold", 0.4)
+            # 阈值不能低于无条件胜率：低于「什么都不看就买」的水平才该否决。
+            # 只写死 0.4 时，样本胜率 12.6% 的模型会把所有买入都否决掉。
+            base_rate = float(self._bundle.get("base_rate") or 0.0)
+            threshold = max(float(self._bundle.get("veto_threshold", 0.4)), base_rate)
             if proba < threshold:
                 verdict, reason = "veto", f"预测盈利概率 {proba:.0%}，低于阈值 {threshold:.0%}"
             else:
@@ -181,21 +203,27 @@ class UmpireFilter:
     # ── 状态 ─────────────────────────────────────────────────────────
 
     def status(self) -> dict:
-        n_available = 0
+        n_available, positives = 0, 0
         try:
-            X, _ = self._build_dataset()
+            X, y = self._build_dataset()
             n_available = len(X)
+            positives = int(sum(y))
         except Exception:
             pass
         if not self.available:
-            return {"trained": False, "available_samples": n_available}
+            return {"trained": False, "available_samples": n_available,
+                    "available_positives": positives,
+                    "reason": self.reason,
+                    "min_positives": 20}
         b = self._bundle
         return {
             "trained": True,
             "n_samples": b.get("n_samples"),
+            "positives": b.get("positives"),
             "available_samples": n_available,
             "new_samples": max(n_available - (b.get("n_samples") or 0), 0),
             "win_ratio": b.get("win_ratio"),
+            "base_rate": b.get("base_rate"),
             "accuracy": b.get("accuracy"),
             "veto_threshold": b.get("veto_threshold"),
             "feature_importance": b.get("feature_importance"),
