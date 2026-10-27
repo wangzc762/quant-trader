@@ -745,6 +745,9 @@ function sentimentTag(s) {
 @media (max-width:640px) {
   .m-only { display:inline; }
   .recommend { min-width:0; }
+  /* 两列指标卡在 320px 屏上撑出表格宽度，单列排 */
+  .metric-grid { grid-template-columns:1fr !important; }
+  .detail-panel { padding:10px; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
   .detail-title { flex-wrap:wrap; }
