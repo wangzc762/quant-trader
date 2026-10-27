@@ -122,6 +122,15 @@
         <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
           按标的类型分桶：{{ review.by_type['类型未知'].n }} 条「类型未知」是 instrument_type 落库之前的历史信号，新信号都会带类型。
         </div>
+        <!-- 成交状态：实盘建议按 MySQL 流水自动对账，命中率才有真实战绩的含义 -->
+        <div class="exec-line" v-if="execRows.length">
+          <span class="exec-title">成交状态</span>
+          <span class="exec-chip" v-for="e in execRows" :key="e.label"
+                :class="{ on: e.label === '已成交' }">
+            {{ e.label }} {{ e.n }} 条<template v-if="e.hit_rate != null"> · 命中 {{ rateFmt(e.hit_rate) }}</template>
+          </span>
+          <span class="exec-hint">实盘建议与 MySQL 成交流水按「代码 + 方向 + 3 日内」自动对账；「无台账」是 exec_status 落库之前的历史行。</span>
+        </div>
         <!-- 风控拦截复盘：防御档连续拦截时，要回答「是躲过下跌还是错过反弹」 -->
         <div class="blocked-box" v-if="review.blocked?.n">
           <div class="blocked-head">
@@ -266,6 +275,18 @@ const blockedActions = computed(() => {
   return ['买入', '卖出']
     .filter(k => ba[k] && ba[k].n)
     .map(k => ({ action: k, ...ba[k] }))
+})
+
+// 成交状态：backend 已经算好 filled / not_executed / unknown 三桶，
+// 以前只在 caveat 里说「无法判断」，现在直接把三桶摆出来。
+const execRows = computed(() => {
+  const e = review.value.execution || {}
+  const rows = [
+    { label: '已成交', n: e.filled || 0, hit_rate: e.filled_hit_rate },
+    { label: '未成交', n: e.not_executed || 0, hit_rate: e.not_executed_hit_rate },
+    { label: '无台账', n: e.unknown || 0, hit_rate: null },
+  ]
+  return rows.filter(r => r.n > 0)
 })
 
 onMounted(load)
@@ -442,6 +463,12 @@ const cumPnlOption = computed(() => {
 .type-grid .type-item { padding:10px 12px;background:rgba(255,255,255,0.02); }
 .type-grid .type-item strong { font-size:13px;color:var(--text); }
 .type-note { padding:0 4px 10px;font-size:11px;color:var(--text-dim);line-height:1.6; }
+.exec-line { display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:2px 4px 10px; }
+.exec-title { font-size:11px;letter-spacing:1px;color:var(--text-dim);text-transform:uppercase; }
+.exec-chip { font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);
+             color:var(--text-dim);font-family:var(--font-num); }
+.exec-chip.on { color:var(--green);border-color:rgba(96,226,168,.4);background:rgba(96,226,168,.08); }
+.exec-hint { font-size:10px;color:var(--text-dim);opacity:.75; }
 /* 风控拦截复盘：拦对/错过两个方向分开显示，别只看一个「平均收益」 */
 .blocked-box { margin:0 4px 10px;padding:12px;border:1px solid rgba(255,176,32,0.22);border-radius:10px;background:rgba(255,176,32,0.05); }
 .blocked-head { display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px; }
