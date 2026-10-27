@@ -731,12 +731,20 @@ function sentimentTag(s) {
 .headline-time { color:var(--qt-text-2);font-family:var(--qt-font-num);white-space:nowrap;min-width:72px; }
 .headline-title { color:var(--qt-text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 @media (max-width:900px) {
-  .detail-panel { grid-template-columns:1fr; }
+  .detail-panel { grid-template-columns:1fr; display:block; padding:14px; }
   .detail-side { border-left:0;border-top:1px solid var(--qt-line);padding-left:0;padding-top:14px; }
   .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .factor-grid { grid-template-columns:1fr; }
   .comparison-groups,
   .multi-round-grid { grid-template-columns:1fr; }
+}
+/* 手机上展开行不再把整张表撑宽：列宽只按表头算，详情在窄列里自己换行 */
+@media (max-width:640px) {
+  .detail-row > td { white-space:normal; }
+  .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
+  .detail-title { flex-wrap:wrap; }
+  .news-headlines, .headline-item { min-width:0; }
+  .headline-title { white-space:normal; }
 }
 .gate-notice { display:flex; flex-wrap:wrap; gap:var(--qt-space-2); padding:10px 14px 0; }
 .gate-chip { font-size:var(--qt-fs-2xs); padding:3px 8px; border-radius:var(--qt-radius-2xs); font-family:var(--qt-font-num);
