@@ -514,6 +514,7 @@ td.loss   { color:var(--green); }
   .review-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   /* auto-fit 在 330px 上退化成单列，每张卡只放一行字，太浪费竖屏 */
   .type-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .blocked-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   /* 空态卡在手机上 48px 内边距太高，一屏只放得下空话 */
   .chart-card .empty-state { padding:28px 16px !important; }
   /* 复盘标题 + 数据时间：手机上别挤在一行里折行 */
