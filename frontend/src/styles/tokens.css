@@ -1,7 +1,7 @@
-/* 设计基座（2026-10-26）：全局 token —— 组件只准用 var()，不再各写一遍颜色和间距。
-   这里同时覆盖 Element Plus 的基础变量，让表格/卡片/按钮天然统一。
-   两套主题：:root 是亮色值，[data-theme="dark"] 覆盖成终端暗色值（默认主题由 stores/theme.js 挂到 <html>）。
-   语义提示：颜色 token 只表达“语义”（ok/warn/danger/up/down…），不要在组件里再写死色值。 */
+/* 设计基座 v2（2026-10-28）：全局 token —— 组件只准用 var()，不再各写一遍颜色和间距。
+   两套主题：:root 是亮色值，[data-theme="dark"] 覆盖成暗色值（默认暗色由 stores/theme.js 挂到 <html>）。
+   v2 的变化：暗色底从"琥珀描边的终端感"改成中性石板灰，琥珀只留给强调与激活态；
+   卡片改大圆角 + 柔和阴影；表格、标签、按钮的尺寸与层级统一到这一套 token。 */
 :root {
   /* 间距 */
   --qt-space-1: 4px;
@@ -10,15 +10,18 @@
   --qt-space-4: 16px;
   --qt-space-5: 24px;
   --qt-space-6: 32px;
+  --qt-space-7: 48px;
 
   /* 圆角 / 阴影 */
   --qt-radius-2xs: 3px;
-  --qt-radius-xs: 4px;
-  --qt-radius-sm: 6px;
-  --qt-radius-md: 10px;
-  --qt-radius-lg: 14px;
-  --qt-shadow-1: 0 1px 2px rgba(16, 24, 40, .06);
-  --qt-shadow-2: 0 4px 16px rgba(16, 24, 40, .08);
+  --qt-radius-xs: 5px;
+  --qt-radius-sm: 8px;
+  --qt-radius-md: 12px;
+  --qt-radius-lg: 16px;
+  --qt-radius-xl: 22px;
+  --qt-shadow-1: 0 1px 2px rgba(16, 24, 40, .05);
+  --qt-shadow-2: 0 12px 32px -14px rgba(16, 24, 40, .18);
+  --qt-shadow-card: 0 1px 2px rgba(16, 24, 40, .04), 0 14px 34px -22px rgba(16, 24, 40, .22);
 
   /* 字号 / 字体 */
   --qt-fs-2xs: 11px;
@@ -27,65 +30,69 @@
   --qt-fs-md: 14px;
   --qt-fs-lg: 16px;
   --qt-fs-xl: 20px;
+  --qt-fs-2xl: 26px;
   --qt-fs-num: 15px;
-  --qt-font-ui: 'Outfit', sans-serif;
-  --qt-font-num: 'DM Mono', monospace;
-  --qt-font-ttl: 'Bebas Neue', sans-serif;
+  --qt-font-ui: 'Outfit', -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --qt-font-num: 'DM Mono', ui-monospace, monospace;
+  --qt-font-ttl: 'Bebas Neue', 'Outfit', sans-serif;
 
   /* 文字 / 背景 / 描边 */
-  --qt-text-1: #1f2329;
-  --qt-text-2: #5b6472;
-  --qt-text-3: #8a94a6;
+  --qt-text-1: #111a28;
+  --qt-text-2: #55647a;
+  --qt-text-3: #8391a4;
   --qt-text-on-accent: #ffffff;
-  --qt-bg-page: #f6f7f9;
+  --qt-bg-page: #f4f6fa;
   --qt-bg-card: #ffffff;
   --qt-bg-elev: #f8fafc;
-  --qt-line: #e6e8eb;
+  --qt-line: #e4e9f1;
+  --qt-line-soft: #edf1f7;
 
   /* 叠在页面上的半透明块：卡片内嵌区 / 悬停 / 分隔线 */
-  --qt-surface-weak: rgba(0, 0, 0, .02);
-  --qt-surface: rgba(0, 0, 0, .03);
-  --qt-surface-2: rgba(0, 0, 0, .05);
-  --qt-surface-3: rgba(0, 0, 0, .07);
+  --qt-surface-weak: rgba(16, 24, 40, .018);
+  --qt-surface: rgba(16, 24, 40, .035);
+  --qt-surface-2: rgba(16, 24, 40, .055);
+  --qt-surface-3: rgba(16, 24, 40, .08);
+  --qt-hover: rgba(16, 24, 40, .04);
   --qt-hold-bg: rgba(107, 114, 128, .08);
 
   /* 涨跌（A 股口径：红涨绿跌；美股口径不要复用这两个变量） */
-  --qt-up: #d9363e;
-  --qt-up-bg: #fdeceb;
-  --qt-down: #12a150;
-  --qt-down-bg: #eaf7ef;
+  --qt-up: #d92b41;
+  --qt-up-bg: #fdeef0;
+  --qt-down: #0f9d68;
+  --qt-down-bg: #eaf7f1;
   --qt-flat: #6b7280;
 
   /* 状态语义：ok=正常 / info=提示 / warn=要人看 / block=被拦 / danger=失败 / muted=不参与 */
-  --qt-ok: #12a150;
-  --qt-ok-bg: #eaf7ef;
-  --qt-ok-bg-soft: #f3fbf6;
-  --qt-ok-border: rgba(18, 161, 80, .25);
-  --qt-ok-border-strong: rgba(18, 161, 80, .45);
+  --qt-ok: #0f9d68;
+  --qt-ok-bg: #e8f6f0;
+  --qt-ok-bg-soft: #f2fbf7;
+  --qt-ok-border: rgba(15, 157, 104, .22);
+  --qt-ok-border-strong: rgba(15, 157, 104, .42);
   --qt-info: #2563eb;
   --qt-info-bg: #eaf1fe;
-  --qt-warn: #d97706;
-  --qt-warn-bg: #fef6e7;
+  --qt-warn: #c77405;
+  --qt-warn-bg: #fdf3e3;
   --qt-block: #7c3aed;
-  --qt-block-bg: #f1ebfe;
-  --qt-danger: #d9363e;
-  --qt-danger-bg: #fdeceb;
-  --qt-danger-bg-strong: rgba(217, 54, 62, .16);
-  --qt-danger-border: rgba(217, 54, 62, .3);
-  --qt-danger-border-strong: rgba(217, 54, 62, .45);
-  --qt-muted: #8a94a6;
-  --qt-muted-bg: #f2f3f5;
-  --qt-muted-border: rgba(138, 148, 166, .3);
+  --qt-block-bg: #f2ecfe;
+  --qt-danger: #d92b41;
+  --qt-danger-bg: #fdeef0;
+  --qt-danger-bg-strong: rgba(217, 43, 65, .14);
+  --qt-danger-border: rgba(217, 43, 65, .26);
+  --qt-danger-border-strong: rgba(217, 43, 65, .42);
+  --qt-muted: #8391a4;
+  --qt-muted-bg: #f1f3f7;
+  --qt-muted-border: rgba(131, 145, 164, .28);
 
-  /* 品牌强调色（终端页的琥珀色） */
-  --qt-accent: #c47d00;
-  --qt-accent-dim: #e09000;
-  --qt-accent-bg: rgba(196, 125, 0, .08);
-  --qt-accent-bg-weak: rgba(196, 125, 0, .04);
-  --qt-accent-bg-strong: rgba(196, 125, 0, .1);
-  --qt-accent-border: rgba(196, 125, 0, .35);
-  --qt-accent-border-soft: rgba(196, 125, 0, .28);
-  --qt-accent-border-strong: rgba(196, 125, 0, .5);
+  /* 品牌强调色 */
+  --qt-accent: #a86400;
+  --qt-accent-dim: #c47d00;
+  --qt-accent-bg: rgba(168, 100, 0, .07);
+  --qt-accent-bg-weak: rgba(168, 100, 0, .04);
+  --qt-accent-bg-strong: rgba(168, 100, 0, .1);
+  --qt-accent-border: rgba(168, 100, 0, .26);
+  --qt-accent-border-soft: rgba(168, 100, 0, .18);
+  --qt-accent-border-strong: rgba(168, 100, 0, .42);
+  --qt-accent-grad: linear-gradient(135deg, #c07a10 0%, #92580a 100%);
 
   /* Element Plus 基础变量对齐 */
   --el-color-primary: #2563eb;
@@ -97,63 +104,67 @@
   --el-border-color-lighter: var(--qt-line);
 }
 
-/* 暗色主题：数值与 App.vue 的原终端配色保持一致，保证迁移后的页面观感不变 */
+/* 暗色主题 */
 [data-theme="dark"] {
   color-scheme: dark;
-  --qt-text-1: #c8d4e8;
-  --qt-text-2: #5a6a84;
-  --qt-text-3: #7d8ba8;
-  --qt-text-on-accent: #000000;
-  --qt-bg-page: #070b14;
-  --qt-bg-card: #0d1424;
-  --qt-bg-elev: #121a2e;
-  --qt-line: rgba(240, 165, 0, .15);
+  --qt-text-1: #e8edf5;
+  --qt-text-2: #9aa7bb;
+  --qt-text-3: #6d7c93;
+  --qt-text-on-accent: #0a0d13;
+  --qt-bg-page: #070a11;
+  --qt-bg-card: #0d1420;
+  --qt-bg-elev: #121a28;
+  --qt-line: rgba(148, 163, 184, .16);
+  --qt-line-soft: rgba(148, 163, 184, .09);
 
   --qt-surface-weak: rgba(255, 255, 255, .02);
-  --qt-surface: rgba(255, 255, 255, .03);
+  --qt-surface: rgba(255, 255, 255, .04);
   --qt-surface-2: rgba(255, 255, 255, .06);
-  --qt-surface-3: rgba(255, 255, 255, .08);
+  --qt-surface-3: rgba(255, 255, 255, .09);
+  --qt-hover: rgba(255, 255, 255, .05);
   --qt-hold-bg: rgba(200, 212, 232, .06);
 
-  --qt-up: #ff3d6e;
-  --qt-up-bg: rgba(255, 61, 110, .14);
-  --qt-down: #00e5a0;
-  --qt-down-bg: rgba(0, 229, 160, .12);
+  --qt-up: #ff4d6a;
+  --qt-up-bg: rgba(255, 77, 106, .14);
+  --qt-down: #12d99a;
+  --qt-down-bg: rgba(18, 217, 154, .12);
   --qt-flat: #8a94a6;
 
-  --qt-ok: #22c55e;
-  --qt-ok-bg: rgba(0, 229, 160, .1);
-  --qt-ok-bg-soft: rgba(0, 229, 160, .06);
-  --qt-ok-border: rgba(0, 229, 160, .18);
-  --qt-ok-border-strong: rgba(39, 174, 96, .4);
-  --qt-info: #3b82f6;
-  --qt-info-bg: rgba(59, 130, 246, .16);
-  --qt-warn: #f59e0b;
-  --qt-warn-bg: rgba(245, 158, 11, .16);
-  --qt-block: #a855f7;
-  --qt-block-bg: rgba(168, 85, 247, .16);
-  --qt-danger: #ef4444;
-  --qt-danger-bg: rgba(239, 68, 68, .14);
-  --qt-danger-bg-strong: rgba(239, 68, 68, .2);
-  --qt-danger-border: rgba(255, 61, 110, .3);
-  --qt-danger-border-strong: rgba(255, 61, 110, .4);
-  --qt-muted: #94a3b8;
-  --qt-muted-bg: rgba(148, 163, 184, .14);
-  --qt-muted-border: rgba(148, 163, 184, .28);
+  --qt-ok: #12d99a;
+  --qt-ok-bg: rgba(18, 217, 154, .12);
+  --qt-ok-bg-soft: rgba(18, 217, 154, .07);
+  --qt-ok-border: rgba(18, 217, 154, .2);
+  --qt-ok-border-strong: rgba(18, 217, 154, .4);
+  --qt-info: #5b9dff;
+  --qt-info-bg: rgba(91, 157, 255, .16);
+  --qt-warn: #f5a623;
+  --qt-warn-bg: rgba(245, 166, 35, .14);
+  --qt-block: #b083ff;
+  --qt-block-bg: rgba(176, 131, 255, .16);
+  --qt-danger: #ff4d6a;
+  --qt-danger-bg: rgba(255, 77, 106, .14);
+  --qt-danger-bg-strong: rgba(255, 77, 106, .2);
+  --qt-danger-border: rgba(255, 77, 106, .28);
+  --qt-danger-border-strong: rgba(255, 77, 106, .42);
+  --qt-muted: #8ea0b8;
+  --qt-muted-bg: rgba(142, 160, 184, .13);
+  --qt-muted-border: rgba(142, 160, 184, .26);
 
-  --qt-accent: #f0a500;
-  --qt-accent-dim: #a06e00;
-  --qt-accent-bg: rgba(240, 165, 0, .06);
-  --qt-accent-bg-weak: rgba(240, 165, 0, .04);
-  --qt-accent-bg-strong: rgba(240, 165, 0, .08);
-  --qt-accent-border: rgba(240, 165, 0, .28);
-  --qt-accent-border-soft: rgba(240, 165, 0, .24);
-  --qt-accent-border-strong: rgba(240, 165, 0, .45);
+  --qt-accent: #f2a900;
+  --qt-accent-dim: #b57c00;
+  --qt-accent-bg: rgba(242, 169, 0, .09);
+  --qt-accent-bg-weak: rgba(242, 169, 0, .05);
+  --qt-accent-bg-strong: rgba(242, 169, 0, .12);
+  --qt-accent-border: rgba(242, 169, 0, .26);
+  --qt-accent-border-soft: rgba(242, 169, 0, .18);
+  --qt-accent-border-strong: rgba(242, 169, 0, .45);
+  --qt-accent-grad: linear-gradient(135deg, #ffc247 0%, #d99400 100%);
 
-  --qt-shadow-1: 0 1px 2px rgba(0, 0, 0, .5);
-  --qt-shadow-2: 0 4px 24px rgba(0, 0, 0, .45);
+  --qt-shadow-1: 0 1px 2px rgba(0, 0, 0, .45);
+  --qt-shadow-2: 0 16px 40px -18px rgba(0, 0, 0, .8);
+  --qt-shadow-card: 0 1px 0 rgba(255, 255, 255, .035) inset, 0 20px 44px -28px rgba(0, 0, 0, .85);
 
-  --el-color-primary: #4d9fff;
+  --el-color-primary: #5b9dff;
   --el-bg-color: var(--qt-bg-card);
   --el-bg-color-overlay: var(--qt-bg-elev);
   --el-fill-color-blank: var(--qt-bg-card);
@@ -172,13 +183,13 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* 通用卡片：页面里不要再手写 box-shadow + border-radius 组合 */
+/* 通用卡片 */
 .qt-card {
   background: var(--qt-bg-card);
   border: 1px solid var(--qt-line);
-  border-radius: var(--qt-radius-md);
-  box-shadow: var(--qt-shadow-1);
-  padding: var(--qt-space-4);
+  border-radius: var(--qt-radius-lg);
+  box-shadow: var(--qt-shadow-card);
+  padding: var(--qt-space-5);
 }
 
 /* 数字列：等宽数字，避免刷新时跳动 */
@@ -191,15 +202,16 @@ body {
 .qt-down { color: var(--qt-down); }
 .qt-flat { color: var(--qt-flat); }
 
-/* 状态标签：组件统一用这三个 class，别再用零散的 el-tag type 拼语义 */
+/* 状态标签 */
 .qt-tag {
   display: inline-flex;
   align-items: center;
   gap: var(--qt-space-1);
-  padding: 1px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: var(--qt-fs-xs);
-  line-height: 20px;
+  font-size: var(--qt-fs-2xs);
+  line-height: 18px;
+  letter-spacing: .02em;
   white-space: nowrap;
 }
 .qt-tag-ok { color: var(--qt-ok); background: var(--qt-ok-bg); }
@@ -209,7 +221,7 @@ body {
 .qt-tag-danger { color: var(--qt-danger); background: var(--qt-danger-bg); }
 .qt-tag-muted { color: var(--qt-muted); background: var(--qt-muted-bg); }
 
-/* 表格：统一行高与数字对齐；不要逐页改 el-table 内部样式 */
+/* 表格 */
 .el-table { font-variant-numeric: tabular-nums; }
 .el-table .cell { line-height: 1.45; }
 .el-table--small .cell { padding: 0 8px; }

@@ -91,6 +91,7 @@ const option = computed(() => {
     markLine: {
       silent: true,
       symbol: 'none',
+      label: { show: false },   /* 默认会把 1.000 标在右端，看起来像多出来一个数字 */
       data: [{ yAxis: 1, lineStyle: { color: c.split, type: 'dashed', width: 1 } }]
     }
   }]
