@@ -499,7 +499,7 @@ a { text-decoration:none; color:inherit; }
 .ws-time { margin-left:auto;color:var(--qt-text-2);opacity:.8;font-size:10.5px; }
 .theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:4px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center; }
 .theme-btn svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round; }
-.theme-btn svg .slash { stroke:var(--qt-up); }
+.theme-btn svg .slash { stroke: currentColor; opacity:.55; }
 .theme-btn:hover { color:var(--qt-accent); background:var(--qt-accent-bg-weak); }
 
 /* ── 主内容 ──────────────────────────────────────────────── */
