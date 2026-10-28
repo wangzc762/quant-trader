@@ -58,10 +58,19 @@
         <span class="ws-time">{{ currentTime }}</span>
         <button class="theme-btn" @click="toggleNotify"
                 :title="notifyEnabled ? '分析完成桌面通知：开' : '分析完成桌面通知：关'">
-          {{ notifyEnabled ? '🔔' : '🔕' }}
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 8a6 6 0 1 0-12 0c0 7-2 8-2 8h16s-2-1-2-8M10.3 20a2 2 0 0 0 3.4 0" />
+            <path v-if="!notifyEnabled" class="slash" d="M4 4l16 16" />
+          </svg>
         </button>
         <button class="theme-btn" @click="theme.toggle()" :title="theme.isDark ? '切换亮色' : '切换暗色'">
-          {{ theme.isDark ? '☀' : '☾' }}
+          <svg v-if="theme.isDark" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" />
+          </svg>
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 13.2A8.6 8.6 0 1 1 10.8 3a6.8 6.8 0 0 0 10.2 10.2z" />
+          </svg>
         </button>
       </div>
     </aside>
@@ -488,7 +497,9 @@ a { text-decoration:none; color:inherit; }
 .ws-dot.dead { background:var(--qt-up); }
 .ws-text { color:var(--qt-text-3);letter-spacing:1.2px;font-size:10px; }
 .ws-time { margin-left:auto;color:var(--qt-text-2);opacity:.8;font-size:10.5px; }
-.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);font-size:13px;padding:3px 5px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0; }
+.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:4px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center; }
+.theme-btn svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round; }
+.theme-btn svg .slash { stroke:var(--qt-up); }
 .theme-btn:hover { color:var(--qt-accent); background:var(--qt-accent-bg-weak); }
 
 /* ── 主内容 ──────────────────────────────────────────────── */
@@ -499,7 +510,8 @@ a { text-decoration:none; color:inherit; }
   display:flex;align-items:center;gap:10px;
   padding:10px 36px; min-height:56px;
   border-bottom:1px solid var(--qt-line-soft);
-  background:var(--qt-bg-page);
+  background:color-mix(in srgb, var(--qt-bg-page) 88%, transparent);
+  backdrop-filter:blur(10px);
   position:sticky; top:0; z-index:20; flex-shrink:0;
   transition:background .25s;
 }
@@ -540,6 +552,7 @@ a { text-decoration:none; color:inherit; }
   background:var(--qt-up-bg);
   border:1px solid var(--qt-danger-border);
   cursor:pointer;transition:all .18s;font-size:11.5px;
+  min-width:0;max-width:min(46vw, 520px);
 }
 .feed-strip:hover { border-color:var(--qt-danger-border-strong); }
 .fs-icon { color:var(--qt-up);font-size:12px;flex-shrink:0; }
