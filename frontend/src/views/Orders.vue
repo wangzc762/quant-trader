@@ -5,7 +5,8 @@
         <div class="page-title">ORDERS</div>
         <div class="page-subtitle">{{ isSim ? '模拟成交记录' : '实盘交易记录 · MySQL transactions' }}</div>
       </div>
-      <div style="display:flex;gap:8px;align-items:center">
+      <div class="filter-row">
+        <label class="filter-label">日期</label>
         <input v-if="isSim" type="date" class="date-input" v-model="filterDate"
                title="留空显示全部，选日期只看当天" @change="load" />
         <button v-if="isSim && filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
@@ -111,11 +112,12 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 </script>
 
 <style scoped>
-.date-input { background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:8px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer;color-scheme:dark; }
-.date-input:focus { border-color:var(--amber); }
-/* 原生 date 控件在暗色下默认是白底小日历图标，跟主题对不上 */
-.date-input::-webkit-datetime-edit { color:var(--text); }
-.date-input::-webkit-datetime-edit-fields-wrapper { color:var(--text); }
-.date-input::-webkit-calendar-picker-indicator { filter:invert(.65);cursor:pointer;opacity:.8; }
+.filter-row { display:flex;gap:8px;align-items:center; }
+.filter-label { font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--qt-text-3);font-family:var(--font-num); }
+.date-input { background:var(--qt-surface-2);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:0 12px;height:36px;color:var(--qt-text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
+.date-input:focus { border-color:var(--qt-accent); }
+.date-input::-webkit-datetime-edit { color:var(--qt-text); }
+.date-input::-webkit-datetime-edit-fields-wrapper { color:var(--qt-text); }
+.date-input::-webkit-calendar-picker-indicator { cursor:pointer;opacity:.7; }
 .date-input::-webkit-calendar-picker-indicator:hover { opacity:1; }
 </style>

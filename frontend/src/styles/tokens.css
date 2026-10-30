@@ -239,3 +239,8 @@ body {
 .el-table { font-variant-numeric: tabular-nums; }
 .el-table .cell { line-height: 1.45; }
 .el-table--small .cell { padding: 0 8px; }
+
+/* 原生 date 控件跟随主题（暗色下日历图标白、浅色下保持深色） */
+input[type="date"] { color-scheme: light; }
+[data-theme="dark"] input[type="date"] { color-scheme: dark; }
+[data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(.72); }
