@@ -83,6 +83,12 @@
   --qt-muted: #8391a4;
   --qt-muted-bg: #f1f3f7;
   --qt-muted-border: rgba(131, 145, 164, .28);
+  /* 日志控制台（浅色下也给浅底，别在浅色页面里嵌一块纯黑板） */
+  --qt-console-bg: #f6f8fb;
+  --qt-console-text: #334155;
+  --qt-console-dim: #94a3b8;
+  --qt-console-info: #2563eb;
+  --qt-console-module: #0f766e;
 
   /* 品牌强调色 */
   --qt-accent: #a86400;
@@ -151,6 +157,12 @@
   --qt-muted: #8ea0b8;
   --qt-muted-bg: rgba(142, 160, 184, .13);
   --qt-muted-border: rgba(142, 160, 184, .26);
+  /* 深色下日志控制台保持终端黑，信息色用亮蓝 */
+  --qt-console-bg: #080a0e;
+  --qt-console-text: #d7dde7;
+  --qt-console-dim: #66748c;
+  --qt-console-info: #6fa8ff;
+  --qt-console-module: #56b6c2;
 
   --qt-accent: #f2a900;
   --qt-accent-dim: #b57c00;
