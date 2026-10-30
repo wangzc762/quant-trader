@@ -46,10 +46,10 @@
       <div class="chart-wrap" v-if="daily.length && hasPnl">
         <v-chart :option="dayPnlOption" autoresize />
       </div>
-      <div v-else class="empty-state" style="padding:48px">
+      <div v-else class="empty-state">
         <div class="empty-icon">◷</div>
-        {{ daily.length ? '账户尚无盈亏变动（没有成交，曲线是一条零线）' : '暂无每日盈亏数据，请先执行价格同步' }}
-        <!-- 尚无盈亏时三条曲线都是平线，合成一张卡说明，别占三屏 -->
+        <p class="empty-title">还没有盈亏曲线</p>
+        <p class="empty-hint">{{ daily.length ? '账户尚无盈亏变动（没有成交，曲线是一条零线）' : '暂无每日盈亏数据，请先执行价格同步' }}</p>
         <div v-if="daily.length" class="empty-sub">下方便捷曲线（盈亏百分比 / 累计盈亏）在有成交后自动出现</div>
       </div>
     </div>
@@ -148,9 +148,10 @@
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
-      <div v-else class="empty-state" style="padding:48px">
+      <div v-else class="empty-state">
         <div class="empty-icon">◷</div>
-        暂无复盘数据，盘后任务会自动计算
+        <p class="empty-title">暂无复盘数据</p>
+        <p class="empty-hint">盘后任务（16:20 复算）会自动把最近 5 个交易日的信号结果算出来</p>
       </div>
     </div>
 
