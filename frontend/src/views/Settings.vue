@@ -50,7 +50,7 @@
                 </span>
               </div>
             </div>
-            <button class="btn btn-primary" style="width:100%;margin-top:4px"
+            <button class="btn btn-primary btn-save" style="margin-top:12px"
               :disabled="saving.modeConfig" @click="saveModeConfig(m)">
               {{ saving.modeConfig ? '保存中...' : `保存${m==='sim'?'模拟':'实盘'}配置` }}
             </button>
@@ -87,7 +87,7 @@
               + {{ t.label }}
             </button>
           </div>
-          <button class="btn btn-primary" style="margin-top:14px;width:100%"
+          <button class="btn btn-primary btn-save" style="margin-top:14px"
             :disabled="saving.watchlist" @click="saveWatchlist">
             {{ saving.watchlist ? '保存中...' : '保存监控列表' }}
           </button>
@@ -210,7 +210,7 @@
             </div>
           </div>
 
-          <button class="btn btn-primary" style="width:100%;margin-top:4px"
+          <button class="btn btn-primary btn-save" style="margin-top:12px"
             :disabled="saving.screening" @click="saveScreening">
             {{ saving.screening ? '保存中...' : '保存选股配置' }}
           </button>
@@ -314,7 +314,7 @@
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.atr_stop_multiplier" min="1" max="5" step="0.5" /><span class="unit">×ATR</span></div>
             </div>
 
-            <button class="btn btn-primary" style="width:100%" :disabled="saving.risk" @click="saveRisk">
+            <button class="btn btn-primary btn-save" style="margin-top:12px" :disabled="saving.risk" @click="saveRisk">
               {{ saving.risk ? '保存中...' : '保存风控参数' }}
             </button>
           </div>
@@ -909,7 +909,10 @@ async function saveRisk() {
 .btn-eye { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--text-dim);transition:border-color .2s; }
 .btn-eye:hover { border-color:var(--amber); }
 .risk-row { display:flex;align-items:center;gap:8px; }
-.risk-row .cfg-input { flex:1; }
+.risk-row .cfg-input { flex:0 0 112px; width:112px; }
+/* 数字字段不该铺满整列：输入框和单位贴在一起才好读 */
+.screening-grid .cfg-group > .cfg-input { width:112px; }
+.btn-save { min-width:140px; align-self:flex-start; }
 .unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
