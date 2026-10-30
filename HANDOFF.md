@@ -1,10 +1,9 @@
-# 交接说明（2026-10-28 08:4x 更新）
+# 交接说明（2026-10-30 13:5x 更新）
 
 ## 现状
 - 生产：`192.168.2.37`，HEAD 以服务器 `git rev-parse HEAD` 为准（本文档提交后还会前移）；
-  镜像 backend/scheduler = `4201bd7`，frontend = `dd16659`
-  （10-28 早上只合并了界面改版，之后全是文档提交）。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
-- 本轮自 `0bfb83f` 起共 125 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
+  镜像 backend/scheduler/frontend 都是 `eace088`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
+- 本轮自 `0bfb83f` 起共 127 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
   `63588b8`（qbot 另一条 K 线取数路径漏改，策略 ETF 会走个股接口），
@@ -37,9 +36,10 @@
   `e9c5f45`（「建议买入合计」拆成 分配/过线/真能买 三层）、
   `818cd07` + `f0a8f57` + `5aac55e`（实盘建议与 MySQL 流水自动对账，拦下的不参与）、
   `aa23571`（统计页显示成交状态三桶）、`c6f1713`（caveat 不再复述三桶计数）、
-  `4201bd7`（预热消息把 pending/waiting 合并成一句）。
-- 全量测试（容器内）：`Ran 1896 tests … OK (skipped=24)`（`941398b` 部署后跑；
-  `4201bd7` 只动一行消息拼接，本地 `test_stage_visibility` 36 条已复跑通过）。
+  `4201bd7`（预热消息把 pending/waiting 合并成一句）、
+  `e36af1f`（债券/货币/商品 ETF 在打分前剔掉，不再占深度分析名额）、
+  `eace088`（总览指标改成一整条带分隔的指标带）。
+- 全量测试（容器内）：`Ran 1901 tests … OK (skipped=24)`（`eace088` 部署后跑）。
 - 用户交代：**判断权全部托管给实现方**（“以后都需要你自己判断，你自己做主，全部托管于你”），
   所以原「优先级 4 等用户拍板」的事项已自行决定并落地，见下。
 
@@ -478,6 +478,11 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
     「全市场暂停新开仓（半仓例外也取消）」；前端顶栏与首页右侧也跟着按 `allow_buy_broad`
     显示「个股/行业 ETF 停开仓 · 宽基/策略 ETF 半仓」。之前「暂停新开仓（仅允许…半仓）」
     自相矛盾，帮助页也补了这条口子。
+19. **盯 10-31 08:50 的选股候选**：`e36af1f` 之后，`screening_results` 的 `conditions.gate_funnel`
+    里应出现「非债/货币/商品ETF」这一级（10-30 的候选里有 4 只债券 ETF，它们占满 6 个买入名额
+    却必被防御档拦下）。判据是 `screener._is_no_equity_etf`：名称含 债/国债/公司债/短融/货币/
+    保证金/黄金/白银/原油/能源化工/期货 的 ETF 在打分前剔除；个股永远不剔。
+    想临时关掉：配置 `screening.exclude_no_equity_etf = false`。
 
 ## 常用操作
 ```bash
@@ -516,6 +521,13 @@ PY
   补「昨天」的是次日 07:30 的 `calendar_refresh`。别再为这件事加第二轮盘后任务
   （18:40 的 `metrics_evening_sync` 试过，与 07:30 完全重复，已整体回退）。
 - 本地跑前端构建用 node 20：`npm run build`（`frontend/node_modules` 已装）。
-- 别用 PowerShell 的 `Get-Content -Raw | Set-Content -Encoding utf8` 改源码，会把 UTF-8 中文写坏；
+- **本机可能不在内网，页面要走隧道**（10-28 起）：开发机主 IPv4 是 Tailscale `100.95.73.117`，
+  `192.168.2.37` 只是 ssh config 里的别名（HostName=`100.107.75.15`）。前端 8090/8091 只绑在
+  `127.0.0.1` 与 `192.168.2.37` 上，Tailscale 侧访问不到，截图前先开
+  `ssh -N -L 18090:127.0.0.1:8090 192.168.2.37`，再用 `UI_HOST=127.0.0.1 node ui.js 18090 <theme> <routes>`。
+- **Gitee 会间歇性拒绝推送 / 拉取**（10-28 遇到 429、408、Gitee 自家 502）：不要把「推送失败」
+  当成代码问题。可先用 `scp` 把改动送到服务器、在服务器上临时提交（只为本机打包镜像，
+  事后必须 `git reset --hard origin/main` 回到同构状态），等 Gitee 恢复再推。
+- **别用 PowerShell 的 `Get-Content -Raw | Set-Content -Encoding utf8` 改源码**，会把 UTF-8 中文写坏；
   用编辑器/`edit` 工具。`git pull` 遇脚本 mode 变更会中止，先 `git checkout -- scripts/`。
 - `frontend` 的 `data/` 在 `.dockerignore` 里。
