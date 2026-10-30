@@ -81,9 +81,11 @@
               <input class="cfg-input" type="text" v-model="form.universe_str" placeholder="例如: 600519,000858,512480" />
             </div>
           </div>
-          <button class="btn btn-primary" style="width:100%;margin-top:8px" :disabled="running" @click="startBacktest">
-            {{ running ? `回测中 ${progress.pct||0}%...` : '开始回测' }}
-          </button>
+          <div class="cfg-actions">
+            <button class="btn btn-primary" :disabled="running" @click="startBacktest">
+              {{ running ? `回测中 ${progress.pct||0}%...` : '开始回测' }}
+            </button>
+          </div>
           <div v-if="running" class="bt-progress">
             <div class="bt-progress-bar"><div class="bt-progress-fill" :style="{width: (progress.pct||0)+'%'}"></div></div>
             <span class="bt-progress-text">{{ progress.message || '运行中...' }}</span>
@@ -134,10 +136,11 @@
             </div>
           </div>
         </div>
-        <button class="btn btn-primary" style="width:100%;margin-top:12px"
-                :disabled="training || !canTrain" @click="trainUmpire">
-          {{ training ? '训练中...' : (umpire.trained ? '重新训练裁判' : (canTrain ? '训练裁判模型' : '盈利样本不足，暂不训练')) }}
-        </button>
+        <div class="cfg-actions">
+          <button class="btn btn-primary" :disabled="training || !canTrain" @click="trainUmpire">
+            {{ training ? '训练中...' : (umpire.trained ? '重新训练裁判' : (canTrain ? '训练裁判模型' : '盈利样本不足，暂不训练')) }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -563,6 +566,9 @@ const drawdownOption = computed(() => {
 
 .bt-form { display:flex;flex-direction:column;gap:12px; }
 .bt-row { display:grid;grid-template-columns:repeat(3, 1fr);gap:12px; }
+/* 主操作按钮收窄右对齐：通栏大按钮像落地页，不像控制台 */
+.cfg-actions { display:flex;justify-content:flex-end;margin-top:4px; }
+.cfg-actions .btn { min-width:168px; }
 .bt-progress { margin-top:8px; }
 .bt-progress-bar { height:4px;border-radius:2px;background:var(--border);overflow:hidden; }
 .bt-progress-fill { height:100%;background:var(--amber);transition:width .3s; }
