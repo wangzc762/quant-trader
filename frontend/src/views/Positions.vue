@@ -103,7 +103,12 @@
           </tbody>
         </table>
 
-        <div v-else class="empty-state" style="padding:32px"><div class="empty-icon">▣</div>暂无持仓</div>
+        <div v-else class="empty-state">
+          <div class="empty-icon">▣</div>
+          <p class="empty-title">暂无持仓</p>
+          <p class="empty-hint">下单成交后，这里会显示成本、浮动盈亏与仓位占比</p>
+          <button class="btn btn-ghost" @click="$router.push('/screening')">去看选股结果</button>
+        </div>
       </div>
 
       <!-- 右侧 -->

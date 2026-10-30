@@ -775,6 +775,9 @@ a { text-decoration:none; color:inherit; }
 
 .empty-state { padding:52px 24px;text-align:center;color:var(--qt-text-3);font-family:var(--font-num);font-size:12px;letter-spacing:1px; }
 .empty-state .empty-icon { font-size:30px;margin-bottom:12px;opacity:.3; }
+.empty-state .empty-title { margin:0 0 6px;color:var(--qt-text);font-size:14px;letter-spacing:1px; }
+.empty-state .empty-hint { margin:0 0 16px;font-family:var(--font-ui);font-size:12px;letter-spacing:0;line-height:1.65;color:var(--qt-text-3); }
+.empty-state .btn { display:inline-flex;margin:0 auto; }
 
 ::-webkit-scrollbar { width:6px;height:6px; }
 ::-webkit-scrollbar-track { background:transparent; }
