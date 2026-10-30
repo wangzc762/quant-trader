@@ -56,6 +56,7 @@
         <div class="ws-dot" :class="wsConnected ? 'live' : 'dead'"></div>
         <span class="ws-text">{{ wsConnected ? 'LIVE' : 'OFF' }}</span>
         <span class="ws-time">{{ currentTime }}</span>
+        <div class="ws-actions">
         <button class="theme-btn" @click="toggleNotify"
                 :title="notifyEnabled ? '分析完成桌面通知：开' : '分析完成桌面通知：关'">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -72,6 +73,7 @@
             <path d="M21 13.2A8.6 8.6 0 1 1 10.8 3a6.8 6.8 0 0 0 10.2 10.2z" />
           </svg>
         </button>
+        </div>
       </div>
     </aside>
 
@@ -496,9 +498,10 @@ a { text-decoration:none; color:inherit; }
 .ws-dot.live { background:var(--qt-down);box-shadow:0 0 0 3px var(--qt-down-bg);animation:blink 2.4s infinite; }
 .ws-dot.dead { background:var(--qt-up); }
 .ws-text { color:var(--qt-text-3);letter-spacing:1.2px;font-size:10px; }
-.ws-time { margin-left:auto;color:var(--qt-text-2);opacity:.8;font-size:10.5px; }
-.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:4px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center; }
-.theme-btn svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round; }
+.ws-time { color:var(--qt-text-2);opacity:.8;font-size:10.5px; }
+.ws-actions { margin-left:auto;display:flex;align-items:center;gap:2px; }
+.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:6px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center; }
+.theme-btn svg { width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round; }
 .theme-btn svg .slash { stroke: currentColor; opacity:.55; }
 .theme-btn:hover { color:var(--qt-accent); background:var(--qt-accent-bg-weak); }
 
