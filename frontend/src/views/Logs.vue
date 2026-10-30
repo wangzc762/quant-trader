@@ -317,7 +317,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .level-chip b { font-weight:400;opacity:.7; }
 .level-chip:hover { border-color:var(--amber); }
 .level-chip.on { color:var(--text);border-color:var(--amber);background:rgba(240,165,0,0.08); }
-.level-chip.on.info    { color:#58a6ff;border-color:rgba(88,166,255,0.5);background:rgba(88,166,255,0.08); }
+.level-chip.on.info    { color:var(--qt-info);border-color:var(--qt-info-border);background:var(--qt-info-bg); }
 .level-chip.on.warning { color:var(--amber); }
 .level-chip.on.error   { color:var(--red);border-color:rgba(255,61,110,0.5);background:rgba(255,61,110,0.08); }
 .toolbar-right { display:flex;align-items:center;gap:12px; }

@@ -70,6 +70,7 @@
   --qt-ok-border-strong: rgba(15, 157, 104, .42);
   --qt-info: #2563eb;
   --qt-info-bg: #eaf1fe;
+  --qt-info-border: rgba(37, 99, 235, .26);
   --qt-warn: #c77405;
   --qt-warn-bg: #fdf3e3;
   --qt-block: #7c3aed;
@@ -137,6 +138,7 @@
   --qt-ok-border-strong: rgba(18, 217, 154, .4);
   --qt-info: #5b9dff;
   --qt-info-bg: rgba(91, 157, 255, .16);
+  --qt-info-border: rgba(91, 157, 255, .34);
   --qt-warn: #f5a623;
   --qt-warn-bg: rgba(245, 166, 35, .14);
   --qt-block: #b083ff;
