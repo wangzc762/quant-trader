@@ -343,7 +343,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .l-level.error,.l-level.critical { color:var(--qt-danger); }
 .l-level.debug   { color:var(--qt-console-dim); }
 .l-name  { color:var(--qt-console-module);margin-right:10px; }
-.l-msg   { color:#c8d4e8; }
+.l-msg   { color:var(--qt-console-text);overflow-wrap:anywhere;word-break:break-all; }
 .l-raw   { color:#8b96a8; }
 .console-notice { padding:4px 16px;color:var(--text-dim);font-size:11px;border-bottom:1px dashed var(--border);margin-bottom:6px; }
 .console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-dim);font-size:13px;letter-spacing:1px; }
