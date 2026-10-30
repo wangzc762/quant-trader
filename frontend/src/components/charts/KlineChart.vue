@@ -239,7 +239,7 @@ const option = computed(() => {
     xAxis: [
       {
         type: 'category', data: dates, boundaryGap: true,
-        axisLabel: props.showVolume ? { show: false } : axisLabel,
+        axisLabel: props.showVolume ? { show: false } : { ...axisLabel, rotate: 0, hideOverlap: true, interval: 'auto' },
         axisLine: { lineStyle: { color: p.border } },
         splitLine: { show: false },
       },
