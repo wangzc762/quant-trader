@@ -170,12 +170,27 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             logger.info("选股：排除 %d 只跨境/QDII 标的", n_qdii)
         df = df[qdii_mask].copy()
 
+    # ── 非权益 ETF 过滤（债/货币/商品）────────────────────────────
+    # 2026-10-30 实测：15 个候选里 4 只是债券 ETF（科创债/公司债/短融/货币），
+    # 它们在防御档一律被拦，却照样吃掉深度分析名额。默认剔掉，可用配置关掉。
+    n_no_equity = 0
+    if cfg.get("exclude_no_equity_etf", True) and "name" in df.columns:
+        ne_mask = ~df.apply(
+            lambda r: _is_no_equity_etf(r["_itype"], r["name"]), axis=1
+        )
+        n_no_equity = int((~ne_mask).sum())
+        if n_no_equity:
+            logger.info("选股：排除 %d 只非权益 ETF（债/货币/商品）", n_no_equity)
+            df = df[ne_mask].copy()
+
     # ── 量化规则过滤 ──────────────────────────────────────────────
     mask = df["price"].notna() & (df["price"] > 0)
     # 逐级剩余数量：唯一能让「整个市场被某个门槛一刀砍光」立刻可见的证据。
     # 2026-10-12~10-16 连续 5 个交易日 0 候选，日志里只有一句「过滤后无候选股」，
     # 分不清是「今天没机会」还是「行情数据坏了」。
     gates: list[tuple[str, int]] = [("价格有效", int(mask.sum()))]
+    if n_no_equity:
+        gates.insert(0, ("非债/货币/商品ETF", int(len(df))))
     # 配了门槛但本轮跑不起来的，单独记账：否则「配置里写着 量比≥1.2」而它一天都
     # 没执行过，看结果的人会以为候选已经过了这道筛子。
     skipped_gates: list[dict] = []
@@ -2646,6 +2661,25 @@ _ETF_OPAQUE_NAME_KEYS = (
     "豆粕", "期货", "能源化工", "有色", "商品", "巴西", "美国", "纳指",
     "标普", "日经", "德国", "法国", "恒生", "港股", "中概", "海外",
 )
+
+# 非权益 ETF（债券/货币/商品）：风控里一律是 etf_sector（防御档一只都买不了），
+# 八个技术因子对它们也基本没有意义。唯一的作用是占掉深度分析名额
+# （每只约 4 分钟），把它们从候选池里剔掉。
+# 跨境/QDII 不在这里处理 —— 上面已经有独立的 `exclude_qdii` 开关。
+_NO_EQUITY_ETF_KEYS = (
+    "债", "货币", "现金", "保证金", "添益", "日利", "理财", "存单", "短融",
+    "黄金", "白银", "上海金", "原油", "石油", "油气", "豆粕", "期货",
+    "能源化工", "商品",
+)
+_NO_EQUITY_ETF_PAT = re.compile("|".join(_NO_EQUITY_ETF_KEYS))
+
+
+def _is_no_equity_etf(itype: str, name: str | None) -> bool:
+    """非权益 ETF：按类别前缀判断（stock 永不算），再看名称关键字。"""
+    if itype == "stock":
+        return False
+    return bool(_NO_EQUITY_ETF_PAT.search(str(name or "")))
+
 
 
 def _classify_etf(code: str, name: str | None = None) -> str:
