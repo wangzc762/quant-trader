@@ -361,7 +361,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   .console-toolbar { gap:8px; }
   .toolbar-right { flex-wrap:wrap; gap:8px; }
   .console-search { width:120px; }
-  .console { height:calc(100vh - 300px); font-size:11px; }
+  .console { height:calc(100vh - 300px); font-size:11px; overflow-x:auto; }
   .log-line { padding:0 10px; }
   .l-level { min-width:44px; margin-right:6px; }
   .l-time { margin-right:6px; }
