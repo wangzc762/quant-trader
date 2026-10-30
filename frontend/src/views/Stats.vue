@@ -28,7 +28,7 @@
           <label>总资产</label>
           <strong>{{ fmt(summary.total_assets) }}</strong>
         </div>
-        <div class="summary-item" :class="summary.total_pnl >= 0 ? 'profit' : 'loss'">
+        <div class="summary-item" :class="+summary.total_pnl > 0 ? 'profit' : +summary.total_pnl < 0 ? 'loss' : 'neutral'">
           <label>累计盈亏</label>
           <strong>{{ pnlFmt(summary.total_pnl) }}</strong>
           <small>{{ pctFmt(summary.total_pnl_pct) }}</small>
