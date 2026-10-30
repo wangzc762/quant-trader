@@ -143,6 +143,53 @@ class TestBacktestMetrics(unittest.TestCase):
         self.assertEqual(e.pending_sells, [])
 
 
+class TestBacktestFinalLiquidation(unittest.TestCase):
+    """回测结束强制平仓：否则 orders 里只有买入、没有已实现盈亏。"""
+
+    def _engine(self):
+        from backend.engine.backtest import BacktestEngine
+        return BacktestEngine({
+            "start_date": "2026-01-01", "end_date": "2026-06-30",
+            "initial_cash": 1_000_000, "universe": ["600519"],
+        })
+
+    def test_closes_positions_at_last_close(self):
+        from unittest.mock import patch
+        e = self._engine()
+        e.cash = 200_000.0
+        e.positions = {"600519": {
+            "code": "600519", "quantity": 100, "cost_price": 1500.0,
+            "current_price": 1600.0, "buy_date": "2026-06-01", "stop_line": 1400.0,
+        }}
+        e.nav_curve = [
+            {"date": "2026-06-29", "nav": 1.0, "total_assets": 1_000_000, "daily_return": 0},
+            {"date": "2026-06-30", "nav": 1.01, "total_assets": 1_010_000,
+             "daily_return": 0.01, "cash": 200_000.0, "position_count": 1},
+        ]
+        with patch("backend.engine.qbot_strategies.get_close_price", return_value=1600.0):
+            e._close_all_positions("2026-06-30")
+
+        self.assertEqual(e.positions, {})
+        sells = [o for o in e.orders if o["action"] == "卖出"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]["code"], "600519")
+        self.assertIn("回测结束平仓", sells[0]["reason"])
+        self.assertGreater(sells[0]["pnl"], 0)  # 1600 > 1500，扣费后仍盈利
+        # 最后一天 NAV 改按全现金重算，不再和 cash 打架
+        last = e.nav_curve[-1]
+        self.assertAlmostEqual(last["total_assets"], round(e.cash, 2))
+        self.assertAlmostEqual(last["nav"], round(e.cash / 1_000_000, 6))
+        self.assertEqual(last["position_count"], 0)
+
+    def test_no_positions_is_noop(self):
+        e = self._engine()
+        e.nav_curve = [{"date": "2026-06-30", "nav": 1.0,
+                        "total_assets": 1_000_000, "daily_return": 0}]
+        e._close_all_positions("2026-06-30")
+        self.assertEqual(e.orders, [])
+        self.assertEqual(e.nav_curve[0]["nav"], 1.0)
+
+
 class TestUmpireFeatureConsistency(unittest.TestCase):
     """裁判特征列定义一致性。"""
 

@@ -85,6 +85,10 @@ class BacktestEngine:
                 self._update_progress(pct, f"回测进度 {i+1}/{total} ({day})")
 
         self._update_progress(95, "计算回测指标...")
+        # 回测结束必须把还拿着的仓位按最后一天收盘价平掉。否则这些盈亏只停在
+        # nav_curve 的市值里，orders 全是「买入」：胜率/盈亏比算成 0，
+        # ML 裁判也永远凑不齐「已平仓交易」样本（生产 12 篇回测全是 0 卖出）。
+        self._close_all_positions(trading_days[-1])
         result = self._build_result("done")
         self._update_progress(100, "回测完成")
         return result
@@ -251,6 +255,36 @@ class BacktestEngine:
         except Exception:
             pass
         self.orders.append(order)
+
+    def _close_all_positions(self, date_str: str, reason: str = "回测结束平仓"):
+        """按 date_str 收盘价平掉全部持仓，并回写当日 NAV。
+
+        卖出会扣佣金/印花税，所以最后一天的 nav 要按「全部换成现金」重算，
+        否则 nav_curve 里还留着按持仓市值算的数、和 cash 对不上。
+        """
+        if not self.positions:
+            return
+        from backend.engine.qbot_strategies import get_close_price
+
+        for code in list(self.positions.keys()):
+            price = get_close_price(code, date_str)
+            if not price or price <= 0:
+                continue
+            self._execute_sell(code, price, date_str, reason)
+            self.positions.pop(code, None)
+
+        if self.nav_curve and self.nav_curve[-1].get("date") == date_str:
+            total_assets = self.cash
+            nav = total_assets / self.initial_cash if self.initial_cash else 0
+            prev_nav = (self.nav_curve[-2]["nav"] if len(self.nav_curve) > 1
+                        else self.nav_curve[-1]["nav"])
+            self.nav_curve[-1].update({
+                "nav": round(nav, 6),
+                "total_assets": round(total_assets, 2),
+                "daily_return": round((nav - prev_nav) / prev_nav, 6) if prev_nav else 0,
+                "cash": round(self.cash, 2),
+                "position_count": 0,
+            })
 
     def _execute_sell(self, code: str, price: float, date_str: str, reason: str):
         pos = self.positions.get(code)
