@@ -231,9 +231,9 @@ const option = computed(() => {
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
-      { left: 52, right: 30, top: 18, height: chartH - 46 - volH },
+      { left: 52, right: 46, top: 18, height: chartH - 46 - volH },
       ...(props.showVolume
-        ? [{ left: 52, right: 30, top: chartH - 20 - volH, height: volH - 16 }]
+        ? [{ left: 52, right: 46, top: chartH - 20 - volH, height: volH - 16 }]
         : []),
     ],
     xAxis: [
