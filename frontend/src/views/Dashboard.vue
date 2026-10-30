@@ -57,8 +57,9 @@
       </span>
     </div>
 
-    <!-- 统计卡 -->
-    <div class="grid-4" :style="{ marginBottom:'16px', gridTemplateColumns: isSim ? '' : 'repeat(5,1fr)' }">
+    <!-- 统计卡：一条带分隔的指标带，而不是四张漂浮的卡 -->
+    <div class="card stat-strip"
+         :style="{ gridTemplateColumns: isSim ? 'repeat(4,1fr)' : 'repeat(5,1fr)' }">
       <template v-if="isSim && sim">
         <StatCard label="总资产"   :value="fmt(sim.total_assets)"      tip="账户总资产 = 持仓市值 + 可用资金" />
         <StatCard label="可用资金" :value="fmt(sim.cash)"               tip="可立即用于买入的现金余额"
@@ -81,7 +82,7 @@
           :sub="`仓位 ${realPosRatio}%`" clickable @click="showCashModal=true" />
       </template>
       <template v-else>
-        <div v-for="i in 4" :key="i" class="card" style="padding:20px;height:90px"></div>
+        <div v-for="i in 4" :key="i" class="stat-skel"></div>
       </template>
     </div>
 
@@ -288,6 +289,21 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 </script>
 
 <style scoped>
+/* 指标带：一张卡里用分隔线切开，比四张浮卡更像"一组数" */
+.stat-strip {
+  display:grid; gap:0; padding:0; margin-bottom:16px; overflow:hidden;
+}
+.stat-strip > * + * { border-left:1px solid var(--qt-line); }
+.stat-strip :deep(.stat-card) {
+  border:0; border-radius:0; background:transparent; box-shadow:none;
+  padding:14px 18px;
+}
+.stat-strip :deep(.stat-label) { margin-bottom:8px; font-size:10px; letter-spacing:1.6px; }
+.stat-strip :deep(.stat-value) { font-size:23px; }
+.stat-strip :deep(.stat-card:hover) { background:var(--qt-hover); }
+.stat-strip :deep(.stat-card.clickable:hover) { border-color:transparent; }
+.stat-skel { height:74px; }
+
 /* 大盘/数据体检两条状态卡：宽屏一行，窄屏纵向堆叠（以前是内联 flex，手机上会被压成一列字） */
 .regime-card { display:flex;align-items:center;gap:12px;padding:12px 16px;margin-bottom:16px;border-left:4px solid transparent; }
 .rc-label  { font-weight:700;white-space:nowrap;flex-shrink:0; }
@@ -300,6 +316,13 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .fc-time  { color:var(--qt-text-3);font-size:12px;white-space:nowrap;flex-shrink:0; }
 
 @media (max-width:640px) {
+  .stat-strip { grid-template-columns:repeat(2,1fr) !important; }
+  .stat-strip > * + * { border-left:0; }
+  .stat-strip > * { border-top:1px solid var(--qt-line); }
+  .stat-strip > *:nth-child(-n+2) { border-top:0; }
+  .stat-strip > *:nth-child(even) { border-left:1px solid var(--qt-line); }
+  .stat-strip :deep(.stat-card) { padding:12px 14px; }
+  .stat-strip :deep(.stat-value) { font-size:19px; }
   .regime-card, .fresh-card { flex-direction:column;align-items:flex-start;gap:6px; }
   .rc-note { white-space:normal; }
   .fc-warn { max-width:100%;white-space:normal; }
