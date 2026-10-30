@@ -511,7 +511,7 @@ const compareOption = computed(() => {
     tooltip: { trigger: 'axis', valueFormatter: v => Number(v).toFixed(4) },
     legend: { textStyle: { color: pal.value.axis, fontSize: 11 }, top: 4, type: 'scroll' },
     grid: { left: 60, right: 20, top: 40, bottom: 30 },
-    xAxis: { type: 'time', axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    xAxis: { type: 'time', axisLabel: { color: pal.value.axis, fontSize: 10, hideOverlap: true } },
     yAxis: { type: 'value', scale: true, axisLabel: { color: pal.value.axis, formatter: v => v.toFixed(2) },
              splitLine: { lineStyle: { color: pal.value.split } } },
     series,
@@ -524,7 +524,7 @@ const navOption = computed(() => {
   return {
     tooltip: { trigger: 'axis', formatter: p => `${p[0].axisValue}<br/>净值: ${p[0].value}` },
     grid: { left: 60, right: 20, top: 20, bottom: 60 },
-    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10, hideOverlap: true } },
     yAxis: { type: 'value', min: d => Math.floor(d.min * 100) / 100, axisLabel: { color: pal.value.axis }, splitLine: { lineStyle: { color: pal.value.split } } },
     dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 5 }],
     series: [{
@@ -547,7 +547,7 @@ const drawdownOption = computed(() => {
   return {
     tooltip: { trigger: 'axis', formatter: p => `${p[0].axisValue}<br/>回撤: ${p[0].value.toFixed(2)}%` },
     grid: { left: 60, right: 20, top: 20, bottom: 60 },
-    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10 } },
+    xAxis: { type: 'category', data: curve.map(p => p.date), axisLabel: { color: pal.value.axis, fontSize: 10, hideOverlap: true } },
     yAxis: { type: 'value', axisLabel: { color: pal.value.axis, formatter: v => v + '%' }, splitLine: { lineStyle: { color: pal.value.split } } },
     dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 5 }],
     series: [{
