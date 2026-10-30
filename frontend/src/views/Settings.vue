@@ -851,7 +851,7 @@ async function saveRisk() {
 
 .type-legend  { display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px; }
 .type-badge   { padding:3px 10px;border-radius:4px;font-size:11px;font-family:var(--font-num);letter-spacing:.5px;border:1px solid; }
-.watch-list   { display:flex;flex-direction:column;gap:8px;margin-bottom:12px; }
+.watch-list   { display:flex;flex-direction:column;gap:8px;margin-bottom:12px;max-width:860px; }
 .watch-row    { display:flex;align-items:center;gap:8px; }
 .watch-type-dot { width:10px;height:10px;border-radius:50%;flex-shrink:0; }
 .code-input   { width:160px!important;flex-shrink:0; }
