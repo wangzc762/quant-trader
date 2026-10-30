@@ -138,9 +138,9 @@
               </div>
             </div>
             <div class="cfg-group">
-              <label class="cfg-label" data-tip="同时分析几只标的（1=串行）。并行越多越快，但受 LLM API 并发限制，建议 2~3">分析并行数</label>
+              <label class="cfg-label" data-tip="同时分析几只标的（1=串行）。单只 ETF 深度分析约 7 分钟，15 只候选 2 路要 50 分钟、会跨过开盘；上限 8 路">分析并行数</label>
               <div class="risk-row">
-                <input class="cfg-input" type="number" v-model.number="screening.analyze_parallel" min="1" max="4" />
+                <input class="cfg-input" type="number" v-model.number="screening.analyze_parallel" min="1" max="8" />
                 <span class="unit">路</span>
               </div>
             </div>
@@ -776,7 +776,7 @@ async function saveScreening() {
       top_n:            sc.top_n,
       deep_rounds:      Math.max(2, Math.min(sc.deep_rounds || 3, 10)),
       deep_analyze_limit: Math.max(1, Math.min(sc.deep_analyze_limit || 5, 20)),
-      analyze_parallel: Math.max(1, Math.min(sc.analyze_parallel || 2, 4)),
+      analyze_parallel: Math.max(1, Math.min(sc.analyze_parallel || 2, 8)),
       deploy_cash_pct:  Math.max(5, Math.min(sc.deploy_cash_pct_pct || 70, 100)) / 100,
       min_amount:       (sc.min_amount_wan || 5000) * 10000,
       min_volume_ratio: sc.min_volume_ratio,

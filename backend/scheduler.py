@@ -435,7 +435,11 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             broadcast({"type": "signal", "data": sig_dict})
             update_step(code, "error", str(e)[:60], mode=mode)
 
-    parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 4))
+    # 上限从 4 提到 8：实测单只 ETF 深度分析约 6.5~8 分钟（2 个分析师 + 1 轮
+    # 辩论 + 1 轮风险讨论），15 只候选 2 路要 45~50 分钟，盘前 08:50 跑完已过
+    # 09:30 开盘，买入建议等于迟到一个开盘。4 路并发在本机 64 核/61G 上实测
+    # 无 429、无串行化（4 只 476 秒），6 路可在 09:10 前收工。
+    parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 8))
     if parallel <= 1 or len(all_stocks) <= 1:
         for code in all_stocks:
             _analyze_one(code)
