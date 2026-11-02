@@ -52,7 +52,18 @@
             </span>
           </div>
           <div class="toolbar-right">
-            <input class="console-search" v-model="search" placeholder="搜索日志..." />
+            <div class="search-wrap">
+              <input class="console-search" v-model="search" placeholder="搜索日志..."
+                     @keydown.enter.prevent="onSearchEnter" />
+              <span v-if="search.trim()" class="search-count num">
+                <template v-if="hitLines.length">第 {{ hitPos + 1 }} / 共 {{ hitLines.length }} 处</template>
+                <template v-else>共 0 处</template>
+              </span>
+              <button type="button" class="search-nav" title="上一处（Shift+Enter）"
+                      :disabled="!hitLines.length" @click="jumpHit(-1)">↑</button>
+              <button type="button" class="search-nav" title="下一处（Enter）"
+                      :disabled="!hitLines.length" @click="jumpHit(1)">↓</button>
+            </div>
             <label class="auto-scroll" data-tip="有新日志时自动滚到底部">
               <input type="checkbox" v-model="autoScroll" /> 自动滚动
             </label>
@@ -64,14 +75,15 @@
             <div v-if="hiddenCount > 0" class="console-notice">
               ↑ 已省略前 {{ hiddenCount }} 行（仅展示最近 {{ MAX_RENDER }} 行，可用搜索过滤）
             </div>
-            <div v-for="(l, i) in displayLines" :key="i" class="log-line" :class="l.level.toLowerCase()">
+            <div v-for="(l, i) in displayLines" :key="i" class="log-line" :data-i="i"
+                 :class="[l.level.toLowerCase(), { 'hit-current': hitLines[hitPos] === i }]">
               <template v-if="l.parsed">
                 <span class="l-time">{{ l.time }}</span>
                 <span class="l-level" :class="l.level.toLowerCase()">{{ l.level }}</span>
                 <span class="l-name">{{ l.name }}</span>
-                <span class="l-msg">{{ l.msg }}</span>
+                <span class="l-msg"><template v-for="(seg, si) in highlightSegments(l.msg)" :key="si"><mark v-if="seg.hit" class="hl">{{ seg.t }}</mark><template v-else>{{ seg.t }}</template></template></span>
               </template>
-              <span v-else class="l-raw">{{ l.raw }}</span>
+              <span v-else class="l-raw"><template v-for="(seg, si) in highlightSegments(l.raw)" :key="si"><mark v-if="seg.hit" class="hl">{{ seg.t }}</mark><template v-else>{{ seg.t }}</template></template></span>
             </div>
             <div v-if="isRunning" class="log-line cursor-line">
               <span class="blink-cursor">▌</span>
@@ -111,6 +123,7 @@ const search     = ref('')
 const levelFilter = ref('')
 const autoScroll = ref(true)
 const consoleEl  = ref(null)
+const hitIndex   = ref(0)       // 当前命中在 hitLines 中的下标（displayLines 的行号）
 
 let tailTimer = null
 let listTimer = null
@@ -143,6 +156,89 @@ const filteredLines = computed(() => {
 
 const displayLines = computed(() => filteredLines.value.slice(-MAX_RENDER))
 const hiddenCount  = computed(() => Math.max(filteredLines.value.length - MAX_RENDER, 0))
+
+/* ---------- 搜索高亮 / 命中计数 / 跳转 ---------- */
+const searchQuery = computed(() => search.value.trim())
+
+/** 按字面量匹配：转义正则元字符（搜索 "("、"[0]" 等不会抛错或误匹配） */
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const searchRe = computed(() => {
+  const q = searchQuery.value
+  // gi：既忽略大小写又便于逐段切分；每次使用前重置 lastIndex
+  return q ? new RegExp(escapeRegExp(q), 'gi') : null
+})
+
+/** 参与高亮的正文：解析行只高亮 msg（保持时间/级别/模块分列不动），原始行高亮 raw */
+function lineBody(l) {
+  return l.parsed ? (l.msg || '') : (l.raw || '')
+}
+
+/** 命中行下标（相对 displayLines）——计数与跳转都以它为准，保证“第 n / 共 m 处”和跳转一致 */
+const hitLines = computed(() => {
+  const needle = searchQuery.value.toLowerCase()
+  if (!needle) return []
+  const lines = displayLines.value
+  const out = []
+  for (let i = 0; i < lines.length; i++) {
+    if (lineBody(lines[i]).toLowerCase().includes(needle)) out.push(i)
+  }
+  return out
+})
+
+/** 当前聚焦命中位置：日志滚动导致命中集合变化时收敛到有效范围，避免越界/跑飞 */
+const hitPos = computed(() => {
+  const n = hitLines.value.length
+  if (!n) return 0
+  return Math.min(Math.max(hitIndex.value, 0), n - 1)
+})
+
+/**
+ * 把一行文本按命中切成 [{ t, hit }]，模板用 v-for 渲染纯文本与 <mark>。
+ * 不走 v-html，日志内容里的 <script>/<img onerror> 只会作为文本渲染（防 XSS）。
+ */
+function highlightSegments(text) {
+  const re = searchRe.value
+  if (!re || !text) return [{ t: text || '', hit: false }]
+  const segs = []
+  let last = 0
+  let m
+  re.lastIndex = 0
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length === 0) { re.lastIndex++; continue }   // 空匹配兜底，避免死循环
+    if (m.index > last) segs.push({ t: text.slice(last, m.index), hit: false })
+    segs.push({ t: m[0], hit: true })
+    last = m.index + m[0].length
+  }
+  if (last < text.length) segs.push({ t: text.slice(last), hit: false })
+  return segs.length ? segs : [{ t: text, hit: false }]
+}
+
+/** 回车 = 下一处，Shift+回车 = 上一处 */
+function onSearchEnter(e) {
+  if (e.isComposing) return          // 中文输入法选词时的回车不跳转
+  jumpHit(e.shiftKey ? -1 : 1)
+}
+
+function jumpHit(dir) {
+  const hits = hitLines.value
+  if (!hits.length) return
+  const n = hits.length
+  hitIndex.value = ((hitPos.value + dir) % n + n) % n   // 循环跳转
+  scrollToHit(hits[hitIndex.value])
+}
+
+function scrollToHit(idx) {
+  nextTick(() => {
+    const box = consoleEl.value
+    if (!box) return
+    const el = box.querySelector(`.log-line[data-i="${idx}"]`)
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+
 
 onMounted(async () => {
   await loadRuns()
@@ -282,6 +378,7 @@ function duration(r) {
   return `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`
 }
 
+watch(searchQuery, () => { hitIndex.value = 0 })
 watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 </script>
 
@@ -323,6 +420,11 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .toolbar-right { display:flex;align-items:center;gap:12px; }
 .console-search { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:5px;padding:5px 10px;color:var(--qt-text-1);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
 .console-search:focus { border-color:var(--qt-accent); }
+.search-wrap { display:flex;align-items:center;gap:6px; }
+.search-count { font-size:11px;color:var(--qt-text-2);letter-spacing:.5px;white-space:nowrap; }
+.search-nav { display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;line-height:1;font-size:11px;border:1px solid var(--qt-line);border-radius:5px;background:transparent;color:var(--qt-text-2);cursor:pointer;transition:all .15s;font-family:var(--font-num); }
+.search-nav:hover:not(:disabled) { border-color:var(--qt-accent);color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
+.search-nav:disabled { opacity:.35;cursor:not-allowed; }
 .auto-scroll { display:flex;align-items:center;gap:5px;font-size:11px;color:var(--qt-text-2);cursor:pointer;font-family:var(--font-num);letter-spacing:.5px;text-transform:none; }
 .auto-scroll input { accent-color:var(--qt-accent);cursor:pointer; }
 
@@ -336,6 +438,8 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .log-line:hover { background:var(--qt-hover); }
 .log-line.error   { background:var(--qt-danger-bg); }
 .log-line.warning { background:var(--qt-warn-bg); }
+/* 当前聚焦的命中行：描边 + 淡底（放在 .error/.warning 之后，优先级相同则后者生效） */
+.log-line.hit-current { background:color-mix(in srgb, var(--qt-warn) 12%, transparent); outline:1px solid var(--qt-warn); outline-offset:-1px; border-radius:2px; }
 .l-time  { color:var(--qt-console-dim);margin-right:10px; }
 .l-level { display:inline-block;min-width:52px;margin-right:10px;font-weight:600; }
 .l-level.info    { color:var(--qt-console-info); }
@@ -345,6 +449,8 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .l-name  { color:var(--qt-console-module);margin-right:10px; }
 .l-msg   { color:var(--qt-console-text);overflow-wrap:anywhere;word-break:break-all; }
 .l-raw   { color:#8b96a8; }
+/* 搜索命中片段（文本由模板插值渲染，非 v-html） */
+.hl { background:color-mix(in srgb, var(--qt-warn) 32%, transparent); color:inherit; border-radius:2px; padding:0 1px; }
 .console-notice { padding:4px 16px;color:var(--qt-text-2);font-size:11px;border-bottom:1px dashed var(--qt-line);margin-bottom:6px; }
 .console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--qt-text-2);font-size:13px;letter-spacing:1px; }
 .cursor-line { color:var(--qt-accent); }
@@ -361,6 +467,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   .console-toolbar { gap:8px; }
   .toolbar-right { flex-wrap:wrap; gap:8px; }
   .console-search { width:120px; }
+  .search-wrap { flex-wrap:wrap; gap:4px; }
   .console { height:calc(100vh - 300px); font-size:11px; overflow-x:auto; }
   .log-line { padding:0 10px; content-visibility:auto; contain-intrinsic-size:auto 19px; }
   .l-level { min-width:44px; margin-right:6px; }

@@ -220,10 +220,31 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
 import { api } from '../api'
-import KlineChart from '../components/charts/KlineChart.vue'
 import { useModeStore } from '../stores/mode'
+
+// ── KlineChart 懒加载 ────────────────────────────────────────────────
+// KlineChart 内部 import 了 echarts/core（≈491KB）。静态 import 会把它绑进本页
+// 路由 chunk 的依赖图，等于首屏就下载 ECharts；改成 defineAsyncComponent 后，
+// 只有当某条信号的 detail-row 真的展开（v-if 为真）时才去拉图表 chunk。
+// 占位必须与图表等高：:height="280" 是 KlineChart 的组件总高（含 29px 头部），
+// 所以占位也是 280px（border-box，1px 虚线框算在内），展开瞬间就占住高度，
+// chunk 到位后换成图表不会引起面板跳动。
+const KlineLoading = { render: () => h('div', { class: 'kline-loading' }, '加载走势图…') }
+// 发版后旧 hash 的 chunk 404 时兜底，别在详情里留一块空白。
+// inheritAttrs:false 是为了不让 errorComponent 收到的 error prop 落到 DOM 属性上。
+const KlineLoadError = {
+  inheritAttrs: false,
+  render: () => h('div', { class: 'kline-loading is-err' }, '走势图加载失败'),
+}
+const KlineChart = defineAsyncComponent({
+  loader: () => import('../components/charts/KlineChart.vue'),
+  loadingComponent: KlineLoading,
+  errorComponent: KlineLoadError,
+  delay: 0,        // 不排定时器（Vue 内部 delayed = !!delay），首帧直接渲染占位
+  timeout: 15000,
+})
 
 const signals    = ref([])
 const filterCode = ref('')
@@ -375,6 +396,13 @@ const actionAdvice = a => {
 .reason-box,
 .reject-box { border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:12px 14px;background:var(--qt-surface); }
 .kline-box { margin-bottom:12px; }
+/* 异步 KlineChart 的加载占位：必须与 :height="280" 严格等高，否则展开 / chunk 到位
+   的瞬间面板会跳 280px。border-box + 1px 虚线边框合计仍是 280px。 */
+.kline-loading { box-sizing:border-box;height:280px;width:100%;display:flex;
+  align-items:center;justify-content:center;
+  border:1px dashed var(--qt-line);border-radius:var(--qt-radius-sm);
+  color:var(--qt-text-3);font-size:var(--qt-fs-xs);letter-spacing:.5px; }
+.kline-loading.is-err { color:var(--qt-text-2);border-style:solid; }
 .decision-box { margin-bottom:12px;background:var(--qt-accent-bg); }
 .decision-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px; }
 .candidate-box { margin-bottom:12px; }

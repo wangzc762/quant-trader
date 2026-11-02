@@ -86,31 +86,33 @@
         <div class="review-grid">
           <div class="review-item">
             <label>买入信号</label>
-            <strong>{{ review.overall.buy.n }} 条 · 命中 {{ rateFmt(review.overall.buy.hit_rate) }}</strong>
-            <small>平均5日收益 {{ pctFmt2(review.overall.buy.avg_ret_pct) }}</small>
+            <strong>{{ review.overall.buy.n }} 条 · <span :title="TIP_HIT">命中 {{ rateFmt(review.overall.buy.hit_rate) }}</span></strong>
+            <small :title="TIP_RET">平均5日收益 {{ pctFmt2(review.overall.buy.avg_ret_pct) }}</small>
           </div>
           <div class="review-item">
             <label>卖出信号</label>
-            <strong>{{ review.overall.sell.n }} 条 · 命中 {{ rateFmt(review.overall.sell.hit_rate) }}</strong>
-            <small>平均5日收益 {{ pctFmt2(review.overall.sell.avg_ret_pct) }}</small>
+            <strong>{{ review.overall.sell.n }} 条 · <span :title="TIP_HIT">命中 {{ rateFmt(review.overall.sell.hit_rate) }}</span></strong>
+            <small :title="TIP_RET">平均5日收益 {{ pctFmt2(review.overall.sell.avg_ret_pct) }}</small>
           </div>
           <div class="review-item">
             <label>持有信号</label>
-            <strong>{{ review.overall.hold.n }} 条</strong>
-            <small>平均5日收益 {{ pctFmt2(review.overall.hold.avg_ret_pct) }}</small>
+            <strong :title="TIP_SAMPLE">{{ review.overall.hold.n }} 条</strong>
+            <small :title="TIP_RET">平均5日收益 {{ pctFmt2(review.overall.hold.avg_ret_pct) }}</small>
           </div>
           <div class="review-item">
             <label>全部信号</label>
-            <strong>命中 {{ rateFmt(review.overall.hit_rate) }}</strong>
-            <small>平均5日收益 {{ pctFmt2(review.overall.avg_ret_pct) }}</small>
-            <small v-if="review.overall.beat_rate != null">相对沪深300：跑赢 {{ rateFmt(review.overall.beat_rate) }}（平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}）</small>
+            <strong :title="TIP_SAMPLE"><span :title="TIP_HIT">命中 {{ rateFmt(review.overall.hit_rate) }}</span></strong>
+            <small :title="TIP_RET">平均5日收益 {{ pctFmt2(review.overall.avg_ret_pct) }}</small>
+            <small v-if="review.overall.beat_rate != null">
+              相对沪深300：<span :title="TIP_BEAT">跑赢 {{ rateFmt(review.overall.beat_rate) }}</span>（<span :title="TIP_EXCESS">平均超额 {{ pctFmt2(review.overall.avg_excess_pct) }}</span>）
+            </small>
           </div>
         </div>
         <div class="type-grid" v-if="typeRows.length">
           <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
             <label>{{ t.label }}</label>
-            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · 命中 {{ rateFmt(t.hit_rate) }}</template></strong>
-            <small>平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}<template v-if="t.beat_rate != null"> · 跑赢 {{ rateFmt(t.beat_rate) }}</template></small>
+            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
+            <small><span :title="TIP_RET">平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}</span><template v-if="t.beat_rate != null"> · <span :title="TIP_BEAT">跑赢 {{ rateFmt(t.beat_rate) }}</span></template></small>
           </div>
         </div>
         <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
@@ -121,7 +123,7 @@
           <span class="exec-title">成交状态</span>
           <span class="exec-chip" v-for="e in execRows" :key="e.label"
                 :class="{ on: e.label === '已成交' }">
-            {{ e.label }} {{ e.n }} 条<template v-if="e.hit_rate != null"> · 命中 {{ rateFmt(e.hit_rate) }}</template>
+            {{ e.label }} {{ e.n }} 条<template v-if="e.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(e.hit_rate) }}</span></template>
           </span>
           <span class="exec-hint">实盘建议与 MySQL 成交流水按「代码 + 方向 + 3 日内」自动对账；「无台账」是 exec_status 落库之前的历史行。</span>
         </div>
@@ -146,6 +148,23 @@
           <div class="blocked-note">口径：买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。</div>
         </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
+        <!-- 口径就地解释：数字在上一屏，先给三条短句，别逼人读一整段 -->
+        <div class="review-help">
+          <button type="button" class="help-btn" :aria-expanded="helpOpen ? 'true' : 'false'" aria-controls="metric-help"
+                  @click.stop="toggleHelp">
+            口径<span class="help-q">?</span>
+          </button>
+          <transition name="help-fade">
+            <div class="metric-help" id="metric-help" role="dialog" aria-label="指标口径" v-if="helpOpen" @click.stop>
+              <div class="metric-help-title">三个口径</div>
+              <ul>
+                <li><b>命中</b>：买入看 5 个交易日后是否上涨，卖出看是否下跌。</li>
+                <li><b>跑赢</b>：相对沪深300 的超额收益为正（买入）/为负（卖出）的比例。</li>
+                <li><b>样本</b>：只看 AI 分析信号，止盈/止损等机械信号不参与；持有不计命中。</li>
+              </ul>
+            </div>
+          </transition>
+        </div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
       <div v-else class="empty-state">
@@ -218,7 +237,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { api } from '../api'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
@@ -240,6 +259,21 @@ const summary = ref({})
 const review  = ref({})
 const corr    = ref({})
 const refreshing = ref(false)
+
+// 「口径 ?」浮层：展开/收起 + 点外部关闭 + Esc 关闭。
+// 按钮与浮层都用 @click.stop，否则冒泡到 document 会立刻被同一次点击关掉。
+const helpOpen = ref(false)
+const toggleHelp = () => { helpOpen.value = !helpOpen.value }
+const closeHelp  = () => { helpOpen.value = false }
+const onHelpDocClick = () => { if (helpOpen.value) closeHelp() }
+const onHelpKeydown  = e => { if (e.key === 'Escape' && helpOpen.value) closeHelp() }
+
+// 原生 title 兜底：桌面悬停、移动端长按都能读到同一份口径（浮层只是更显眼的那层）
+const TIP_HIT    = '命中：买入看信号后 5 个交易日是否上涨，卖出看是否下跌。'
+const TIP_RET    = '平均5日收益：信号后 5 个交易日的平均涨跌幅。'
+const TIP_BEAT   = '跑赢：相对沪深300 的超额收益为正（买入）/为负（卖出）的比例。'
+const TIP_EXCESS = '平均超额：信号后 5 个交易日相对沪深300 的平均超额收益。'
+const TIP_SAMPLE = '样本：仅统计 AI 分析信号，止盈/止损等机械信号不参与；持有不判命中，只统计平均收益。'
 
 const dailyReversed = computed(() => [...daily.value].reverse())
 
@@ -288,7 +322,15 @@ const execRows = computed(() => {
   return rows.filter(r => r.n > 0)
 })
 
-onMounted(load)
+onMounted(() => {
+  load()
+  document.addEventListener('click', onHelpDocClick)
+  document.addEventListener('keydown', onHelpKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onHelpDocClick)
+  document.removeEventListener('keydown', onHelpKeydown)
+})
 
 // 后端价格同步后自动刷新
 watch(() => store.priceUpdateTs, () => { load() })
@@ -487,6 +529,42 @@ const cumPnlOption = computed(() => {
 .blocked-item strong { font-size:13px;color:var(--qt-text-1); }
 .blocked-note { margin-top:8px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
+/* 口径就地解释：小按钮 + 浮层。颜色全部走 v3 令牌，亮/暗自动跟随 */
+.review-help { position:relative;display:flex;align-items:center;padding:0 4px 8px; }
+.help-btn {
+  display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 10px 0 9px;
+  border:1px solid var(--qt-accent-border);border-radius:999px;
+  background:var(--qt-accent-bg);color:var(--qt-accent);
+  font-family:var(--qt-font-ui);font-size:11px;letter-spacing:.4px;line-height:1;
+  cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease;
+}
+.help-btn:hover { background:var(--qt-accent-bg-strong);border-color:var(--qt-accent-border-strong); }
+.help-btn:focus-visible { outline:none;box-shadow:var(--qt-focus); }
+.help-q {
+  display:inline-grid;place-items:center;width:13px;height:13px;border-radius:50%;
+  background:var(--qt-accent);color:var(--qt-text-on-accent);
+  font-family:var(--qt-font-num);font-size:9px;font-weight:600;
+}
+/* 绝对定位在 .review-help 上，向上展开：按钮就在卡片底部，向上永远不会被视口底边切掉 */
+.metric-help {
+  position:absolute;z-index:30;bottom:calc(100% + 8px);left:0;
+  width:max-content;max-width:min(320px, calc(100vw - 32px));
+  padding:12px 14px;border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);
+  background:var(--qt-bg-elev);box-shadow:var(--qt-shadow-2);
+  color:var(--qt-text-1);font-size:11.5px;line-height:1.65;text-align:left;white-space:normal;
+}
+.metric-help::before {
+  content:'';position:absolute;bottom:-5px;left:14px;width:8px;height:8px;
+  background:var(--qt-bg-elev);border-right:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line);
+  transform:rotate(45deg);
+}
+.metric-help-title { margin-bottom:6px;font-size:10px;letter-spacing:1px;color:var(--qt-text-2);text-transform:uppercase; }
+.metric-help ul { list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px; }
+.metric-help li { position:relative;padding-left:10px;color:var(--qt-text-1); }
+.metric-help li::before { content:'';position:absolute;left:0;top:7px;width:4px;height:4px;border-radius:50%;background:var(--qt-accent); }
+.metric-help b { font-weight:600;color:var(--qt-accent); }
+.help-fade-enter-active, .help-fade-leave-active { transition:opacity .14s ease, transform .14s ease; }
+.help-fade-enter-from, .help-fade-leave-to { opacity:0;transform:translateY(4px); }
 .review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid color-mix(in srgb, var(--qt-warn) 35%, transparent);border-radius:8px;background:color-mix(in srgb, var(--qt-warn) 8%, transparent);font-size:11px;line-height:1.6;color:var(--qt-warn); }
 
 .corr-warn { margin-left:auto;font-size:11px;color:var(--qt-warn); }
@@ -525,5 +603,7 @@ td.loss   { color:var(--qt-down); }
   /* 复盘标题 + 数据时间：手机上别挤在一行里折行 */
   .card-header { flex-wrap:wrap; gap:4px 8px; }
   .review-stamp { margin-left:0;white-space:normal; }
+  /* 口径浮层：小屏改成 left/right 贴齐内容区，宽度交给 min() 卡死 —— 390px 也不出视口 */
+  .metric-help { left:0;right:0;width:auto;max-width:min(320px, calc(100vw - 32px)); }
 }
 </style>

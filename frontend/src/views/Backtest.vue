@@ -92,6 +92,7 @@
             </div>
           </div>
           <div class="cfg-actions">
+            <span v-if="showHiddenHint" class="bt-hint">有其他模式下的参数不合法，切回对应模式可修改</span>
             <button class="btn btn-primary" :disabled="running || hasError" @click="startBacktest">
               {{ running ? `回测中 ${progress.pct||0}%...` : '开始回测' }}
             </button>
@@ -351,7 +352,8 @@ const inRange = (v, min, max) => {
   return Number.isFinite(n) && n >= min && n <= max
 }
 
-const errors = computed(() => {
+// 第一层：全量校验。隐藏字段照常算，值留在 rawErrors 里，切回对应模式时提示不会丢
+const rawErrors = computed(() => {
   const f = form.value
   const e = {}
 
@@ -378,7 +380,33 @@ const errors = computed(() => {
   return e
 })
 
+// 第二层：可见性。必须和模板里的 v-if/v-else 一一对齐，
+// 否则又会出现「红字看不见、按钮却被按灰」
+const visibleKeys = computed(() => {
+  const f = form.value
+  const keys = new Set([
+    'start_date', 'end_date',          // 日期永远可见
+    'initial_cash', 'top_n', 'max_stocks', 'max_position_pct', 'take_profit_pct',
+  ])
+  // 止损线(pct 支) 与 ATR 止损倍数(else 支) 二选一
+  if (f.stop_loss_mode === 'pct') keys.add('stop_loss_pct')
+  else keys.add('atr_stop_multiplier')
+  // ATR 单笔风险只在 atr 仓位模式下渲染
+  if (f.position_mode === 'atr') keys.add('atr_risk_pct')
+  return keys
+})
+
+// 对外只暴露可见项：hasError / 按钮禁用 / startBacktest 拦截都看这一层
+const errors = computed(() => Object.fromEntries(
+  Object.entries(rawErrors.value).filter(([k]) => visibleKeys.value.has(k))
+))
+
 const hasError = computed(() => Object.keys(errors.value).length > 0)
+
+// 隐藏字段有错但当前看不见时，按钮旁补一句原因，避免「灰着但没理由」
+const hiddenErrorCount = computed(() =>
+  Object.keys(rawErrors.value).filter(k => !visibleKeys.value.has(k)).length)
+const showHiddenHint = computed(() => hiddenErrorCount.value > 0 && !hasError.value)
 
 const running  = ref(false)
 const progress = ref({})
@@ -431,6 +459,7 @@ const topFeatures = computed(() => {
 })
 
 async function startBacktest() {
+  // 只拦当前可见字段；隐藏模式下的非法值不阻止提交，原样发给后端由其兜底/取默认
   if (hasError.value) return   // 按钮已 disabled，这里再兜一道（脚本/回车触发）
   running.value = true
   result.value = null
@@ -634,8 +663,10 @@ const drawdownOption = computed(() => {
   letter-spacing:.01em;pointer-events:none;
 }
 /* 主操作按钮收窄右对齐：通栏大按钮像落地页，不像控制台 */
-.cfg-actions { display:flex;justify-content:flex-end;margin-top:4px; }
+.cfg-actions { display:flex;justify-content:flex-end;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px; }
 .cfg-actions .btn { min-width:168px; }
+/* 隐藏模式参数非法时的就地说明：按钮仍可点，只是提醒切回去能改，故用警示色而非错误红 */
+.bt-hint { font-size:11px;line-height:1.5;color:var(--qt-warn);text-align:right;max-width:34ch; }
 .bt-progress { margin-top:8px; }
 .bt-progress-bar { height:4px;border-radius:2px;background:var(--qt-line);overflow:hidden; }
 .bt-progress-fill { height:100%;background:var(--qt-accent);transition:width .3s; }
