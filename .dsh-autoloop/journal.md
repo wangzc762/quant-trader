@@ -1056,3 +1056,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 **我 · 首屏拆包（`frontend/src/components/TodayActions.vue`，`06a7318`）**：Dashboard 静态 import TodayActions，而 TodayActions 静态 import KlineChart → 首页路由 chunk 里带着图表组件。改 `defineAsyncComponent` + 260px 等高占位后，入口 JS 201KB→190KB。**注意口径**：首页自己的净值曲线（NavChart）仍需要 ECharts，chunk 仍会在 242ms 被请求（`NavChart` 先于 `useChartPalette`），这次省掉的是 KlineChart 那 39KB 被塞进首页 chunk 的浪费，不是「首页不再下载 ECharts」。
 
 **下一轮优先级**：①`/stats` 类型卡与拦截卡的「样本量」提示（拦截里 15 条有 14 条是同一桶）②`/screening` 详情面板 390 性能与展开逻辑 ③`/logs` 载入更早（目前只能看最近 1500 行）④vitest 基建（instrumentType/格式化函数）⑤首屏 `NavChart` 用轻量 SVG 替代（省 475KB，但要与图表观感权衡）。
+
+
+### 第 27 轮 · optimize + test（2026-11-02 18:58）
+**先补了上一轮漏掉的平板档（641–1000px 从来没测过）**：实测 768 下首页统计带第 4 张卡右缘 854、侧栏仍是 248px（内容区只剩 520），而 1000px 以下的「图标栏」规则被 v3 覆盖层压掉了。
+
+**我 · App.vue（`bc6e03c`）**：根因是 v3 覆盖层写在所有媒体查询之后且不带断点，`.sidebar{width:248px}` 与 `.main-area > :last-child{padding:30px 40px}` 盖掉了 ≤1000 的 68px 图标栏 / 20px 留白。在文件末尾按 `(min-width:641px) and (max-width:1000px)` 重新声明图标栏（logo 居中、mode 竖排、nav-label 飞出、footer 竖排、留白 20px），并给 ≤640 把抽屉宽度从 248 收回 236。实测：768/900 → 侧栏 68、内容 700/832；1024 → 宽侧栏 248；390 → 抽屉 236。
+
+**W1 · Dashboard 统计带（`b570726`）**：根因是模板内联 `gridTemplateColumns: repeat(4|5,1fr)`（`1fr` = `minmax(auto,1fr)`，下界是「¥1,234,567.89」的 min-content ≈140px）。新增 `@media (max-width:1024px)`：`repeat(2, minmax(0,1fr)) !important` + 分隔线按 2 列重排 + 数值 23→20px 省略号；`@media (max-width:900px)` 图表行纵排（信号行固定列最少要 252px）；`.card:has(> .data-table)` 让持仓表在卡片内横滚。实测列数：768/900/1024 均两列（219/285/347px），1600 四列。
+
+**W2 · Logs 载入更早（`b570726`）**：`renderLimit` 初始 1500、按钮每次 +1500，keep-scroll 用「点击前后 scrollHeight 差」补 `scrollTop` 并在 `.console` 关掉 `overflow-anchor`；切换运行才重置翻页窗口，搜索不重置。实测：`已显示最近 1500 / 共 10730 行` → 点一次 `3000 / 10730`，行数 1500→3000，`scrollTop 29383→29485`（视口基本原位）。
+
+**W3 · Stats 小样本标记（`b570726`）**：`n<5` 的桶加「样本少」胶囊 + n 数字 title；拦截头部只在最大桶占比 ≥70% 时才说「主要来自」。实测当前生产 `blocked.n=22`、单日亏损超限 11/22=50% → 归因句正确**不显示**；胶囊落在 T+1(2)、未持有(1)、置信度低于阈值(3)，类型卡落在宽基ETF(1)。
+
+**回归**：13 路由 × 暗/亮 × 1600/390 = 52 组合全过；768 逐页 `docW=768`（screening/signals 的宽表在容器内横滚，不顶页）；新增 768 暗/亮首页截图（`.shots/round27_dash_768_*.png`）目视正常。
+
+**下一轮优先级**：①实盘 5 列统计带在 1025–1150 仍会被裁（要把内联 `gridTemplateColumns` 从 Dashboard 模板搬到 CSS，按模式加 class）②vitest 基建（instrumentType/金额格式化）③`/screening` 390 展开性能与「详情面板未自动展开」的探针口径 ④`/logs` 顶部省略提示的语义统一。
