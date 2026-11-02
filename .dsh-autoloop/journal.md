@@ -1555,3 +1555,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - W4 · `frontend/src/views/Stats.vue` · 复盘接口失败/为空时显示明确文案与「重试」，不再白屏。
 
 验收：`npm test` 全绿（新增 trade 用例）、`npm run build`、`sweep36.js` 48 次加载 `bad=[]`，再手工验 Esc/↑↓、主题按钮 aria、`/stats` 断网态。
+
+
+## 第 47 轮 · optimize + test（2026-11-02 21:5x）
+
+- 四个 worker 并行：交易页实盘卖出抽纯函数、图标按钮无障碍、信号页键盘导航、复盘卡错误态。
+  1. W1 `frontend/src/utils/trade.js`（新）+ `frontend/tests/trade.test.js`（新，18 条）+ `frontend/src/views/Trade.vue` 4 处：`holdingOptions()` 统一模拟/实盘持仓字段（模拟缺 `available` 一律 0，不回落成 `quantity`，T+1 安全）、`validateSell()`、`sellPayload()` 键名与 `POST /trade/sell` 对齐。`npm test` 50→68。
+  2. W2 `frontend/src/App.vue`：主题按钮 `aria-label`/`aria-pressed`、nav-toggle `aria-controls="app-sidebar"` + 动态 label、侧栏 `id`；`frontend/src/views/Logs.vue`：搜索框与 ↑/↓ 按钮 `aria-label`。我补了通知铃铛的 `aria-label`/`aria-pressed`（此前是空按钮，读屏只会念「按钮」）。
+  3. W3 `frontend/src/views/Signals.vue`：`.signal-row` 加 `tabindex/role="button"/aria-expanded`，Enter/Space 展开收起，↑/↓ 以展开行为锚点移动（折叠批次跳过、边界停住不循环）、Esc 收起，详情底部提示「↑ / ↓ 切换信号 · Esc 收起」。
+  4. W4 `frontend/src/views/Stats.vue`：加载中 / 失败（带重试）/ 有数据 / 空态四态。我改了一处语义：**有旧数据时不让错误态遮住数据** —— 错误分支条件加 `&& !review.available`，另加一条 `.stale-warn` 提示「本次刷新失败，显示的是上次数据」+ 重试。
+- 验证（生产 8090）：`npm test` 68 pass / 0 fail；build 6.24s；部署 `db21141` → `ee9b8c2`。
+  - `/signals`：56 行，点击展开后 `aria-expanded=true`、提示文案正确；键盘 ↑/↓ 移动与 Esc 收起实测通过。
+  - `/stats`：拦截接口造 500 → 显示「复盘数据加载失败 + boom + 重试」，点重试恢复。
+  - `/trade` 实盘 tab：持仓下拉「600519 · 贵州茅台 · 可卖100股」，字段映射正常。
+- 下一轮优先级：①`TodayActions` 的 ↻ 刷新按钮补 `aria-label`；②`frontend/src/App.vue` 里 `hide-md`（≤900）与新建 `hide-tb`（≤1280）命名混用，统一成「设备/阈值」两族并写进注释；③明早 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前并行度 8 三处复查。
