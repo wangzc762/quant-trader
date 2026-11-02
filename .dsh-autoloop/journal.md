@@ -459,3 +459,22 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 **教训（写进下一轮）**：1）「栅格不收缩」只是表象，真正的宽来源是绝对定位的 tooltip 伪元素 —— 以后量 scrollWidth 超宽要先查 `[data-tip]::after`；2）子代理给的自测若基于「注入 CSS 复刻页」，一定要落生产再量一遍，本轮 A/B 的预测与实测都一致，但这次是运气好。
 
 **下一轮候选**：①`/signals` 与 `/screening` 详情面板在 390 的可读性（`decision-grid`/`metric-grid` 密度）；②`/logs` 控制台的 `.l-msg` 字号与换行；③`/stats` 复盘卡在 390 的「拦截 → 类型」两段间距；④把 tooltip 溢出做成全站样式防护（放在 App.vue，需单独一轮验证）。
+
+## 第 18 轮 · 测试（真实命令与输出）
+
+1. **容器全量**：`docker exec -w /app quant-scheduler python -m unittest discover -s backend/tests -t .` → `Ran 1944 tests in 295.778s` / `OK (skipped=24)`（本轮新增 9 条 chip 测试，上一轮 1935）。
+2. **13 页窄屏回归**（`.shots/probe/pages-m.js`，390×844）→ 全部 `scrollW 390 / body 390 ok`；只有 `/logs` 的 `.l-msg` 在 console 内部 482 宽（容器内横滑，页面不滚，属预期）。
+3. **本轮修复点复测**（`round18.js`）→ `backtest.formSw 320 / formCw 320`、`overflow []`；`settings.bad []`、`doc 390`；1600 两页 `doc 1600`；亮色 `--qt-accent=#635bff`；`pageErrors []`。
+4. **tooltip 边界**（`tip18.js`，hover 一个 `[data-tip]` 标签）→ 气泡 `width 320px / maxWidth 100% / whiteSpace normal / transform none / boxSizing border-box`，`formSw 320`，气泡不再越出卡片（修复前 380–400 宽、居中溢出）。截图 `.shots/r18/m_backtest_hover.png`。
+5. **后端口径**（容器内）→ `FACTOR_CATALOG` 9 项、`builtin_weights()` 9 项不含「筹码」，`OPTIONAL_FACTOR_NAMES == ('主力资金流','ETF份额变化')`，`evaluate_symbol` 源码不含 `chip_signal`，`chip_signal._set_factor_weight` 已删除。
+6. **接口与评测冒烟**（容器 / curl）→ `GET /api/factors` 200、9 项；`evaluate_symbol('510300','etf_broad','2026-10-30')` 0.7s、score 0.595、9 个信号、`optional_missing []`。
+7. **亮色 390 目视**：`.shots/r18/l_backtest.png` —— 单列表单、单位在框内（元/%）、无溢出、卡片圆角与浅底正常。
+
+**本轮结论**：四项改动全部可复现地生效，无回归；唯一遗留是 `/logs` 的日志行在 390 需要横滑（设计内，未改）。
+
+### 下一轮优先级（第 19 轮）
+1. **全站 tooltip 防护（App.vue，我串行改）**：本轮证明 `[data-tip]::after` 是窄屏溢出的系统性来源（label 整列宽 + absolute + nowrap + 居中）。把 ≤900 的「贴左 + 换行 + border-box」提到 App.vue 全局，并在 3 个典型页（backtest/settings/screening）量 scrollWidth 确认无回归；这是唯一动共享文件的任务，必须单独占一轮的串行改。
+2. **`/signals` 详情面板 390 可读性**（`Signals.vue`）：展开一条信号，量 `.detail-panel/.decision-grid` 在 640 断点下的列宽与文字截断。
+3. **`/screening` 候选卡 390 密度**（`Screening.vue`）：`.metric-grid`(4 列)/`.factor-grid`(3 列)/`.comparison-groups`(3 列) 在 390 的实际列宽与可读性。
+4. **`/logs` 控制台**（`Logs.vue`）：`.l-msg` 482 宽的处理（字号、换行、复制按钮位置）。
+5. **数据链路复查（11-03 早）**：07:30 `etf_share_catchup`（应为空转）、08:20 预检 `bars` ok、08:50 盘前 8 路并行的耗时与 429。
