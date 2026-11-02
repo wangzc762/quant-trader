@@ -864,7 +864,10 @@ async function saveRisk() {
 .cfg-divider { border-top:1px solid var(--border);margin:8px 0;opacity:.5; }
 
 /* 选股配置 */
-.screening-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:4px; }
+/* 3 列必须写 minmax(0,1fr)：`1fr` 的隐含最小值是 min-content，而一列内容的下限
+   被 `.risk-row`（112px 数字框 + 8px gap + 单位）和 `.toggle-row`（44px 开关 + 文案）
+   顶到 ~135px，三列 ≈430px；390px 手机上卡片内容区只有 ~330px，多出来的就顶到卡片外。 */
+.screening-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:4px; }
 
 .type-checkboxes { display:flex;flex-wrap:wrap;gap:10px; }
 .type-checkbox {
@@ -899,24 +902,28 @@ async function saveRisk() {
 }
 .toggle-btn.on .toggle-knob { left:23px; }
 
-.cfg-group { margin-bottom:12px; }
-.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default; }
-.cfg-input { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-group { margin-bottom:12px;min-width:0; }
+.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default;
+  white-space:normal;overflow-wrap:anywhere; }  /* 长标签在窄列里换行，而不是把列顶宽 */
+.cfg-input { width:100%;max-width:100%;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
 .cfg-input:focus { border-color:var(--amber); }
 .cfg-select { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
-.apikey-row { display:flex;gap:6px; }
-.apikey-row .cfg-input { flex:1; }
-.btn-eye { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--text-dim);transition:border-color .2s; }
+.apikey-row { display:flex;gap:6px;min-width:0; }
+.apikey-row .cfg-input { flex:1 1 0;min-width:0; }
+.btn-eye { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--text-dim);transition:border-color .2s;flex-shrink:0; }
 .btn-eye:hover { border-color:var(--amber); }
-.risk-row { display:flex;align-items:center;gap:8px; }
-.risk-row .cfg-input { flex:0 0 112px; width:112px; }
+.risk-row { display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0; }
+/* 能缩到 112px 以下：写死 112 + 单位在窄列里会顶出列（390px 下就是这一条在撑卡片） */
+.risk-row .cfg-input { flex:0 1 112px; width:112px; min-width:0; }
 /* 数字字段不该铺满整列：输入框和单位贴在一起才好读 */
 .screening-grid .cfg-group > .cfg-input { width:112px; }
 .btn-save { min-width:140px; align-self:flex-start; }
 .unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
 .btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
 .btn-del:hover { background:rgba(255,61,110,0.1); }
-.email-grid { display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0; }
+/* 邮件三列同理：`.cfg-input` 是 width:100%，但 input 的 min-content 是浏览器默认尺寸
+   （size 属性 ~20 字符），三列同样会把卡片顶破。 */
+.email-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0; }
 .fd-active { display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px; }
 .fa-item { font-size:11px;color:var(--text-dim);background:var(--bg);
   border:1px solid var(--border);border-radius:5px;padding:4px 9px; }
@@ -953,6 +960,13 @@ async function saveRisk() {
   .code-input, .name-input { grid-column:1 / -1; width:100% !important; }
   .type-select { grid-column:1; width:100% !important; }
   .btn-del { grid-column:2; align-self:center; }
+
+  /* 390px 下内容区 ~330px，三列分下来每列只剩 ~100px，而一列内容的下限 ~135px：
+     收成单列，标签也不用再挤成两行 */
+  .screening-grid, .email-grid { grid-template-columns:minmax(0,1fr); gap:10px; }
+  /* 单列后一行的宽度是够的，数字框回到固定 112px，不要被拉满整列 */
+  .risk-row .cfg-input { flex:0 0 112px; }
+  .cfg-label { letter-spacing:1px; }
 }
 @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
 </style>

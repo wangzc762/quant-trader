@@ -76,7 +76,7 @@
               <label class="cfg-label" data-tip="每笔交易愿意承担的风险占总资产比例">ATR 单笔风险</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_risk_pct" min="0.5" max="5" step="0.5" /><span class="unit">%</span></div>
             </div>
-            <div class="cfg-group" :style="form.position_mode === 'atr' ? '' : 'grid-column: span 2'">
+            <div class="cfg-group" :class="{ 'span-2': form.position_mode !== 'atr' }">
               <label class="cfg-label">回测标的（逗号分隔，留空用监控列表）</label>
               <input class="cfg-input" type="text" v-model="form.universe_str" placeholder="例如: 600519,000858,512480" />
             </div>
@@ -565,7 +565,13 @@ const drawdownOption = computed(() => {
 .chart-wrap { height:300px;padding:12px; }
 
 .bt-form { display:flex;flex-direction:column;gap:12px; }
-.bt-row { display:grid;grid-template-columns:repeat(3, 1fr);gap:12px; }
+/* 1fr 的隐含下限是 auto（= min-content），日期/下拉的固有宽度会把轨道顶宽；minmax(0,1fr) 才允许列被压缩 */
+.bt-row { display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:12px; }
+/* 栅格项默认 min-width:auto，会把 input 的 min-content 传成轨道下限；归零后列宽只由容器决定 */
+.bt-form .cfg-group { min-width:0; }
+.bt-form .cfg-input { min-width:0;max-width:100%; }
+/* 「回测标的」桌面占 2 列；用类而不是行内样式，窄屏才能整行铺满 */
+.bt-form .cfg-group.span-2 { grid-column:span 2; }
 /* 数字输入的单位做成「框内后缀」：全局 .risk-row 的 flex:1 会把 .unit 挤到框外 8px 的列边距里 */
 .bt-form .risk-row { position:relative; }
 .bt-form .risk-row .cfg-input { flex:1 1 auto;width:auto;min-width:0;padding-right:58px; }
@@ -609,6 +615,14 @@ const drawdownOption = computed(() => {
   .umpire-row { grid-template-columns:repeat(2,1fr); }
   .summary-grid { grid-template-columns:repeat(2,1fr); }
   .bt-row { grid-template-columns:1fr; }
+  /* 单列时 .cfg-label 宽=整列，而 data-tip 气泡是 nowrap 的绝对定位盒，居中后有一半落到列外，
+     给 .bt-form 平白加了 ~30px scrollWidth（390 下实测）。改成贴列左、可换行，宽高都算在列宽内 */
+  .bt-form .cfg-label[data-tip]::after {
+    left:0;transform:none;white-space:normal;
+    max-width:100%;box-sizing:border-box;
+  }
+  /* 单列时 span 2 会多造一条 0px 隐式列，把同行的下拉压窄一个 gap */
+  .bt-form .cfg-group.span-2 { grid-column:auto; }
 }
 
 .table-wrap { overflow-x:auto;max-height:500px;overflow-y:auto; }

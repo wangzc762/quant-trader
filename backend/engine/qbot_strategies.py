@@ -33,11 +33,12 @@ MODEL_STRATEGIES = [
 
 
 # 评分由哪些因子投票组成。核心七个是纯价格因子（只要有 K 线就该算得出来），
-# 缺哪个都说明计算链路出了问题；可选的三个依赖独立数据源（资金流/份额/筹码），
+# 缺哪个都说明计算链路出了问题；可选的两个依赖独立数据源（资金流/份额），
 # 缺了是常态，但必须让人能区分「没参与」和「算出来是中性」。
+# 「筹码分布」已退出评分口径（2026-11），不再出现在这里，也不再调用 chip_signal。
 CORE_FACTOR_NAMES = ("布林线均值回归", "均线/EMA", "KDJ+MACD", "RSI/StochRSI",
                      "ARBR情绪", "Aroon趋势", "RSRS择时")
-OPTIONAL_FACTOR_NAMES = ("主力资金流", "ETF份额变化", "筹码分布")
+OPTIONAL_FACTOR_NAMES = ("主力资金流", "ETF份额变化")
 
 
 def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
@@ -85,12 +86,6 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
         if str(instrument_type or "").startswith("etf"):
             from backend.engine.fund_flow import etf_share_signal
             signals.append(etf_share_signal(code, as_of_date))
-    except Exception:
-        pass
-    # 筹码分布（月检 IC 达标才投票，否则沉默）
-    try:
-        from backend.engine.chip_signal import chip_signal
-        signals.append(chip_signal(code, as_of_date))
     except Exception:
         pass
     signals = [s for s in signals if s]
@@ -141,10 +136,13 @@ def _get_custom_weights() -> dict | None:
     """读取选股配置里的自定义因子权重，缺失的因子按内置权重补齐。
 
     为什么必须补齐：`compose_score()` 把「字典里没有」当成权重 0（不参与），
-    而配置里只存用户真正应用过的因子。因子目录后来加了「ETF份额变化」与
-    「筹码分布」，老配置里没有它们 —— 于是一开自定义权重，这两个因子就被
-    静默关掉（2026-10-21 生产配置只有 9 项、缺筹码分布，筹码权重 1.0 形同
-    不存在）。少配一个因子应当是「用默认权重」，不是「把它关掉」。
+    而配置里只存用户真正应用过的因子。因子目录后来加了「ETF份额变化」，
+    老配置里没有它 —— 于是一开自定义权重，这个因子就被静默关掉（2026-10-21
+    生产配置只有 9 项）。少配一个因子应当是「用默认权重」，不是「把它关掉」。
+
+    「筹码分布」已退出评分口径（2026-11）：ETF 没有换手率、个股的月检 IC 从未
+    通过，该因子在生产上一直返回 None，留在目录里只会让权重表与目录分叉。
+    老配置若仍存着它的权重，会走下面的「不在因子目录里」告警并忽略。
 
     显式写 0 仍然表示关闭（负权重表示反着用，都要保留原样）。
     """

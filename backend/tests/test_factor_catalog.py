@@ -19,8 +19,9 @@ _ROOT = Path(__file__).resolve().parents[1]          # backend/
 _FACTOR_MODULES = (
     "engine/qbot_strategies.py",
     "engine/fund_flow.py",
-    "engine/chip_signal.py",
 )
+# chip_signal.py 仍会计算「筹码分布」，但该因子 2026-11 起已退出评分口径
+# （目录里没有它），所以不再扫描这个模块。
 _NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
 # qbot_strategies 里不走 "name" 字面量，而是 _sig("因子名", vote, ...)
 _SIG_RE = re.compile(r'_sig\(\s*"([^"]+)"')
@@ -45,7 +46,7 @@ class FactorCatalogCoverageTest(unittest.TestCase):
         """防止扫描失效变成永远通过的空断言。"""
         found = self._emitted_names()
         for name in ("布林线均值回归", "均线/EMA", "主力资金流",
-                     "ETF份额变化", "筹码分布"):
+                     "ETF份额变化"):
             self.assertIn(name, found, f"扫描没抓到 {name}，守卫形同虚设")
 
     def test_keys_and_names_are_unique(self):
@@ -103,12 +104,12 @@ class CustomWeightsMergeTest(unittest.TestCase):
     def test_missing_factor_gets_default_weight(self):
         out = self._weights({"布林线均值回归": 2.0})
         self.assertAlmostEqual(out["布林线均值回归"], 2.0, "用户改过的必须保留")
-        self.assertAlmostEqual(out["筹码分布"], 1.0, "没写的因子要用默认权重")
+        self.assertAlmostEqual(out["ETF份额变化"], 1.0, "没写的因子要用默认权重")
         self.assertEqual(set(out), set(builtin_weights()))
 
     def test_explicit_zero_still_disables(self):
-        out = self._weights({"筹码分布": 0, "布林线均值回归": 1.0})
-        self.assertEqual(out["筹码分布"], 0.0, "显式 0 是「关掉」，不能被默认值覆盖")
+        out = self._weights({"ETF份额变化": 0, "布林线均值回归": 1.0})
+        self.assertEqual(out["ETF份额变化"], 0.0, "显式 0 是「关掉」，不能被默认值覆盖")
 
     def test_negative_weight_preserved(self):
         out = self._weights({"RSI/StochRSI": -1.3})
@@ -121,7 +122,7 @@ class CustomWeightsMergeTest(unittest.TestCase):
 
     def test_empty_or_all_zero_means_no_custom(self):
         self.assertIsNone(self._weights({}))
-        self.assertIsNone(self._weights({"筹码分布": 0}))
+        self.assertIsNone(self._weights({"ETF份额变化": 0}))
         self.assertIsNone(self._weights({"momentum": 1.0}), "全是未知因子 → 回到内置路径")
 
     def test_bad_value_does_not_break(self):

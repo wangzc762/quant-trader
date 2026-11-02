@@ -217,8 +217,9 @@ class TestUmpireFeatureConsistency(unittest.TestCase):
         modelled = set(_VOTE_KEYS.keys())
         self.assertLessEqual(modelled, catalog_names,
                              "裁判建模的因子必须能在因子目录里被加权")
-        # 这两个只在 ETF / 月检达标时才有信号，裁判不建模，但不能悄悄多出别的
-        not_modelled = {"ETF份额变化", "筹码分布"}
+        # ETF份额只在 ETF 上才有信号，裁判不建模，但不能悄悄多出别的
+        # （筹码分布 2026-11 起已退出评分口径，不在目录里）
+        not_modelled = {"ETF份额变化"}
         self.assertEqual(catalog_names - modelled, not_modelled)
 
 

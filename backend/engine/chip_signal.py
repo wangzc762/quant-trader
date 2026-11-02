@@ -20,7 +20,7 @@ _CHIP_KINDS = ("winner_rate", "price_pos", "premium", "concentration")
 
 
 def monthly_check(save: bool = True) -> dict:
-    """月度筹码 IC 检验：达标则记录「最优因子 + 方向」，并纳入权重。"""
+    """月度筹码 IC 检验：达标则记录「最优因子 + 方向」，仅度量、不参与评分。"""
     from backend.engine import chip_ic
     r = chip_ic.compute()
     if not isinstance(r, dict) or "因子" not in r:
@@ -44,9 +44,11 @@ def monthly_check(save: bool = True) -> dict:
         "结论": r.get("结论", ""),
     }
     if best_name:
-        logger.info("筹码月检通过：%s RankIC=%+.3f，纳入评分投票",
+        # 「筹码分布」2026-11 起已退出评分口径：月检只记录度量结果，
+        # 不再往 screening.factor_weights 里塞一个目录外的键（塞了也会被
+        # _get_custom_weights 告警并忽略）。
+        logger.info("筹码月检通过：%s RankIC=%+.3f（仅度量，不参与评分）",
                     best_name, best_ric)
-        _set_factor_weight(best_name, 0.6)
     else:
         logger.info("筹码月检未通过（%s），筹码因子继续只度量不投票",
                     r.get("结论", "")[:60])
@@ -61,25 +63,6 @@ def monthly_check(save: bool = True) -> dict:
         except Exception as e:
             logger.warning("筹码月检落库失败: %s", e)
     return verdict
-
-
-def _set_factor_weight(name: str, weight: float) -> None:
-    """把筹码因子加进选股评分权重（0.6 起步，可在策略页再调）。"""
-    try:
-        from backend.config import get_config, reload_config
-        from backend.db import get_db
-        db = get_db()
-        if db is None:
-            return
-        factor_name = f"筹码分布"
-        db["user_config"].update_one(
-            {"_id": "settings"},
-            {"$set": {f"screening.factor_weights.{factor_name}": weight}},
-            upsert=True)
-        reload_config()
-        logger.info("筹码因子已纳入评分权重：%s = %s", factor_name, weight)
-    except Exception as e:
-        logger.warning("写入筹码因子权重失败: %s", e)
 
 
 def _validated() -> dict | None:

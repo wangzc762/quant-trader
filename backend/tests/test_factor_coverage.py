@@ -63,8 +63,10 @@ class FactorCoverageTest(unittest.TestCase):
     def test_optional_missing_does_not_lower_coverage(self):
         r = self._eval()
         self.assertEqual(r["coverage"], 1.0)
-        # 资金流/份额/筹码 都是可选的独立数据源（本地取不到就缺席）
-        self.assertIn("筹码分布", r["optional_missing"] or [])
+        # 资金流/份额都是可选的独立数据源（本地取不到就缺席）
+        # 筹码分布 2026-11 起已退出评分口径，不再出现在 optional_missing 里
+        self.assertIn("ETF份额变化", r["optional_missing"] or [])
+        self.assertNotIn("筹码分布", r["optional_missing"] or [])
 
     def test_no_bars_still_marks_neutral_without_coverage_claim(self):
         with mock.patch.object(qs, "_fetch_daily_bars", return_value=None):
