@@ -184,10 +184,10 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 .cell-note { font-size:12px;color:var(--qt-text-3);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 /* 桌面端名称是独立列；手机上该列收起，名称改挂在代码下方 */
 .name-inline { display:none; }
-.date-input { background:var(--qt-surface-2);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:0 12px;height:36px;color:var(--qt-text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
+.date-input { background:var(--qt-surface-2);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:0 12px;height:36px;color:var(--qt-text-1);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
 .date-input:focus { border-color:var(--qt-accent); }
-.date-input::-webkit-datetime-edit { color:var(--qt-text); }
-.date-input::-webkit-datetime-edit-fields-wrapper { color:var(--qt-text); }
+.date-input::-webkit-datetime-edit { color:var(--qt-text-1); }
+.date-input::-webkit-datetime-edit-fields-wrapper { color:var(--qt-text-1); }
 .date-input::-webkit-calendar-picker-indicator { cursor:pointer;opacity:.7; }
 .date-input::-webkit-calendar-picker-indicator:hover { opacity:1; }
 

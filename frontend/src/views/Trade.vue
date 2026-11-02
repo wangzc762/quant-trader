@@ -594,10 +594,10 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
   background:var(--qt-bg-sunken);font-size:12px;
 }
 .fee-row { display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:2px 0;color:var(--qt-text-2); }
-.fee-row .num { color:var(--qt-text);font-size:12.5px; }
+.fee-row .num { color:var(--qt-text-1);font-size:12.5px; }
 .fee-row.fee-total {
   margin-top:4px;padding-top:6px;border-top:1px dashed var(--qt-line);
-  color:var(--qt-text);font-weight:600;
+  color:var(--qt-text-1);font-weight:600;
 }
 .fee-row.fee-total .num { font-size:14px;color:var(--qt-accent); }
 .fee-row.fee-zero .num { color:var(--qt-text-3);font-weight:400; }
@@ -630,7 +630,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .holding-row strong { color:var(--qt-text-1); }
 
 .cash-hint { display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 4px;font-size:12px;color:var(--qt-text-2); }
-.cash-hint .num { color:var(--qt-text); }
+.cash-hint .num { color:var(--qt-text-1); }
 .cash-over { color:var(--qt-up);font-size:11px; }
 .sell-empty {
   margin-top:14px;padding:26px 16px;border:1px dashed var(--qt-line);border-radius:8px;

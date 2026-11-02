@@ -414,8 +414,8 @@
               <div class="bar-stat-label">最新日期</div>
             </div>
           </div>
-          <div style="background:rgba(0,200,220,0.06);border:1px solid rgba(0,200,220,0.18);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--qt-text-2);line-height:1.7">
-            💾 <b style="color:var(--cyan,#22d3ee)">为什么要建库</b>：历史日线是不变的数据，以前只存在内存里，后端一重启就全量重拉，同一批数据反复请求几百次 —— 这正是被行情源限流的原因。建库后每天最多补一根当日 K 线，实测冷启动取数从 0.88s 降到 0.01s。一只标的 3 年约 0.08 MB，几十只标的十年也就十几 MB。
+          <div style="background:color-mix(in srgb, var(--qt-accent-2) 6%, transparent);border:1px solid color-mix(in srgb, var(--qt-accent-2) 18%, transparent);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--qt-text-2);line-height:1.7">
+            💾 <b style="color:var(--qt-accent-2)">为什么要建库</b>：历史日线是不变的数据，以前只存在内存里，后端一重启就全量重拉，同一批数据反复请求几百次 —— 这正是被行情源限流的原因。建库后每天最多补一根当日 K 线，实测冷启动取数从 0.88s 降到 0.01s。一只标的 3 年约 0.08 MB，几十只标的十年也就十几 MB。
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <select class="cfg-input" v-model.number="barYears" style="width:120px">

@@ -651,7 +651,7 @@ function sentimentTag(s) {
 /* ── 资金汇总卡片 ─────────────────────────────────── */
 .summary-card { margin-bottom:16px;padding:18px 22px; }
 .snapshot-note { margin-top:10px;padding:8px 12px;border-radius:var(--qt-radius-sm);background:var(--qt-ok-bg-soft);border:1px solid var(--qt-ok-border);font-size:var(--qt-fs-2xs);color:var(--qt-text-2);line-height:1.7; }
-.snapshot-note strong { color:var(--green,var(--qt-ok));font-family:var(--qt-font-num); }
+.snapshot-note strong { color:var(--qt-ok);font-family:var(--qt-font-num); }
 .comparison-card { margin-bottom:16px; }
 .comparison-body { padding:16px 20px; }
 .comparison-conclusion { margin:0 0 14px;color:var(--qt-text-1);font-size:var(--qt-fs-sm);line-height:1.7; }
