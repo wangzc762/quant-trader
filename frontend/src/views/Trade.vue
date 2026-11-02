@@ -453,12 +453,12 @@ async function executeSell() {
 
 // 标的类型
 const typeOptions = [
-  { value:'stock',        label:'A股个股', color:'#4d9fff' },
-  { value:'etf_broad',   label:'宽基ETF', color:'#00e5a0' },
-  { value:'etf_strategy',label:'策略ETF', color:'#d4a017' },
-  { value:'etf_sector',  label:'行业ETF', color:'#f0a500' },
-  { value:'bond_convert',label:'可转债',  color:'#c77dff' },
-  { value:'hk',          label:'港股通',  color:'#ff9f43' },
+  { value:'stock',        label:'A股个股', color:'#5b8def' },
+  { value:'etf_broad',   label:'宽基ETF', color:'#12b981' },
+  { value:'etf_strategy',label:'策略ETF', color:'#e0a02a' },
+  { value:'etf_sector',  label:'行业ETF', color:'#ff8a4c' },
+  { value:'bond_convert',label:'可转债',  color:'#a98bff' },
+  { value:'hk',          label:'港股通',  color:'#ff8a4c' },
 ]
 const typeStyle = val => { const t=typeOptions.find(x=>x.value===val); return t?{color:t.color,borderColor:t.color+'44',background:t.color+'11',border:'1px solid'}:{} }
 const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
@@ -529,7 +529,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .trade-result.fail { background:rgba(255,61,110,0.1);color:var(--red);border:1px solid rgba(255,61,110,0.3); }
 
 .holding-info { margin-top:10px;border:1px solid var(--border);border-radius:6px;overflow:hidden; }
-.holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid rgba(240,165,0,0.05);color:var(--text-dim); }
+.holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);color:var(--text-dim); }
 .holding-row:last-child { border-bottom:none; }
 .holding-row strong { color:var(--text); }
 

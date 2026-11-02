@@ -476,7 +476,7 @@
               </div>
             </div>
           </div>
-          <div style="background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
+          <div style="background:color-mix(in srgb, var(--qt-accent) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-accent) 20%, transparent);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
             📬 <b style="color:var(--amber)">邮件内容说明</b>：每次分析完成后，AI 会将所有信号汇总，用通俗语言解释每个操作建议的含义、置信度/风险评分的意思，并附上投资小课堂。内容由配置的大模型生成，适合投资小白阅读。
           </div>
           <div style="display:flex;gap:8px">
@@ -540,12 +540,12 @@ const currentKeyMasked = computed(() => apiKeys.value[llm.value.provider] || '')
 
 // 监控列表标的类型
 const typeOptions = [
-  { value:'stock',        label:'A股个股', color:'#4d9fff' },
-  { value:'etf_broad',   label:'宽基ETF', color:'#00e5a0' },
-  { value:'etf_strategy',label:'策略ETF', color:'#d4a017' },
-  { value:'etf_sector',  label:'行业ETF', color:'#f0a500' },
-  { value:'bond_convert',label:'可转债',  color:'#c77dff' },
-  { value:'hk',          label:'港股通',  color:'#ff9f43' },
+  { value:'stock',        label:'A股个股', color:'#5b8def' },
+  { value:'etf_broad',   label:'宽基ETF', color:'#12b981' },
+  { value:'etf_strategy',label:'策略ETF', color:'#e0a02a' },
+  { value:'etf_sector',  label:'行业ETF', color:'#ff8a4c' },
+  { value:'bond_convert',label:'可转债',  color:'#a98bff' },
+  { value:'hk',          label:'港股通',  color:'#ff8a4c' },
 ]
 const typeColor = val => typeOptions.find(x=>x.value===val)?.color || '#5a6a84'
 const typeStyle = val => { const t=typeOptions.find(x=>x.value===val); return t?{color:t.color,borderColor:t.color+'44',background:t.color+'11'}:{} }
@@ -553,11 +553,11 @@ const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
 
 // 选股标的类型（比监控列表少"港股通"，因为 AkShare A 股接口不含港股）
 const screenTypeOptions = [
-  { value:'stock',        label:'A股个股', desc:'沪深两市普通股',   color:'#4d9fff' },
-  { value:'etf_broad',   label:'宽基ETF', desc:'沪深300/中证500等', color:'#00e5a0' },
-  { value:'etf_strategy',label:'策略ETF', desc:'红利/低波/价值等',  color:'#d4a017' },
-  { value:'etf_sector',  label:'行业ETF', desc:'半导体/新能源等',   color:'#f0a500' },
-  { value:'bond_convert',label:'可转债',  desc:'交易所上市可转债',  color:'#c77dff' },
+  { value:'stock',        label:'A股个股', desc:'沪深两市普通股',   color:'#5b8def' },
+  { value:'etf_broad',   label:'宽基ETF', desc:'沪深300/中证500等', color:'#12b981' },
+  { value:'etf_strategy',label:'策略ETF', desc:'红利/低波/价值等',  color:'#e0a02a' },
+  { value:'etf_sector',  label:'行业ETF', desc:'半导体/新能源等',   color:'#ff8a4c' },
+  { value:'bond_convert',label:'可转债',  desc:'交易所上市可转债',  color:'#a98bff' },
 ]
 
 const selectedTypeLabels = computed(() =>
@@ -846,7 +846,7 @@ async function saveRisk() {
 
 <style scoped>
 .mode-dot-sm { width:8px;height:8px;border-radius:50%;flex-shrink:0;display:inline-block; }
-.mode-dot-sm.sim  { background:#4d9fff;box-shadow:0 0 5px #4d9fff; }
+.mode-dot-sm.sim  { background:#5b8def;box-shadow:0 0 5px #5b8def; }
 .mode-dot-sm.real { background:var(--green);box-shadow:0 0 5px var(--green); }
 
 .type-legend  { display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px; }
@@ -922,7 +922,7 @@ async function saveRisk() {
   border:1px solid var(--border);border-radius:5px;padding:4px 9px; }
 .fa-item b { color:var(--green);margin-left:6px;font-family:var(--font-num); }
 /* 换过源的标琥珀色 —— 数据还在，但不是主源，值得看一眼 */
-.fa-item.alt { border-color:rgba(240,165,0,0.35);cursor:help; }
+.fa-item.alt { border-color:color-mix(in srgb, var(--qt-accent) 35%, transparent);cursor:help; }
 .fa-item.alt b { color:var(--amber); }
 .fd-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
 .fd-list { display:flex;flex-direction:column;gap:1px; }

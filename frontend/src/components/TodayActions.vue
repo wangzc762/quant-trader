@@ -264,11 +264,11 @@ defineExpose({ load })
 .act-col-head b { font-family:var(--font-num); }
 .act-col-head.sell    { color:var(--green);border-bottom-color:rgba(0,229,160,0.3); }
 .act-col-head.buy     { color:var(--red);border-bottom-color:rgba(255,61,110,0.3); }
-.act-col-head.watch   { color:var(--amber);border-bottom-color:rgba(240,165,0,0.3); }
+.act-col-head.watch   { color:var(--amber);border-bottom-color:color-mix(in srgb, var(--qt-accent) 30%, transparent); }
 .act-col-head.blocked { color:var(--text-dim); }
 
 .act-item { padding:8px 10px;margin-bottom:8px;border-radius:7px;background:rgba(255,255,255,0.02);border:1px solid var(--border);transition:border-color .15s,background .15s;cursor:pointer;position:relative; }
-.act-item:hover { border-color:rgba(240,165,0,0.5);background:rgba(240,165,0,0.04); }
+.act-item:hover { border-color:color-mix(in srgb, var(--qt-accent) 50%, transparent);background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .act-more { font-size:10px;color:var(--amber);opacity:0;transition:opacity .15s;margin-top:4px;font-family:var(--font-num); }
 .act-item:hover .act-more { opacity:.85; }
 .act-line1 { display:flex;align-items:center;gap:7px;margin-bottom:4px;flex-wrap:wrap; }
@@ -276,7 +276,7 @@ defineExpose({ load })
 .act-name { font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:96px; }
 .act-kind { font-size:10px;padding:1px 7px;border-radius:4px;font-family:var(--font-num);margin-left:auto;flex-shrink:0; }
 .act-kind.sell  { color:var(--green);border:1px solid rgba(0,229,160,0.4);background:rgba(0,229,160,0.08); }
-.act-kind.watch { color:var(--amber);border:1px solid rgba(240,165,0,0.4);background:rgba(240,165,0,0.08); }
+.act-kind.watch { color:var(--amber);border:1px solid color-mix(in srgb, var(--qt-accent) 40%, transparent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .act-umpire { font-size:10px;padding:1px 6px;border-radius:4px;font-family:var(--font-num);margin-left:auto;flex-shrink:0; }
 .act-umpire.pass { color:var(--green);border:1px solid rgba(0,229,160,0.4); }
 .act-umpire.veto { color:var(--red);border:1px solid rgba(255,61,110,0.4); }
@@ -300,7 +300,7 @@ defineExpose({ load })
 .tmh-tag { font-size:11px;padding:2px 10px;border-radius:5px;font-family:var(--font-num); }
 .tmh-tag.sell  { color:var(--green);border:1px solid rgba(0,229,160,0.4);background:rgba(0,229,160,0.08); }
 .tmh-tag.buy   { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.08); }
-.tmh-tag.watch { color:var(--amber);border:1px solid rgba(240,165,0,0.4);background:rgba(240,165,0,0.08); }
+.tmh-tag.watch { color:var(--amber);border:1px solid color-mix(in srgb, var(--qt-accent) 40%, transparent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .tmh-tag.blocked { color:var(--text-dim);border:1px solid var(--border); }
 .ta-close { background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:15px;width:28px;height:28px;border-radius:6px;transition:all .15s; }
 .ta-close:hover { color:var(--text);background:rgba(255,255,255,0.06); }
@@ -312,7 +312,7 @@ defineExpose({ load })
 .tm-metric strong { font-size:15px;font-family:var(--font-num);color:var(--text); }
 .tm-section { margin-bottom:16px; }
 .tm-label { font-size:11px;font-family:var(--font-num);letter-spacing:1px;color:var(--amber);text-transform:uppercase;margin-bottom:7px; }
-.tm-why { margin:0;font-size:13.5px;line-height:1.8;color:var(--text);padding:12px 14px;background:rgba(240,165,0,0.06);border-left:3px solid var(--amber);border-radius:0 7px 7px 0; }
+.tm-why { margin:0;font-size:13.5px;line-height:1.8;color:var(--text);padding:12px 14px;background:color-mix(in srgb, var(--qt-accent) 6%, transparent);border-left:3px solid var(--amber);border-radius:0 7px 7px 0; }
 .tm-text { margin:0;font-size:13px;line-height:1.8;color:var(--text-dim);white-space:pre-wrap; }
 .tm-umpire { margin:0;font-size:13px;font-family:var(--font-num);padding:10px 12px;border-radius:7px; }
 .tm-umpire.pass { color:var(--green);background:rgba(0,229,160,0.06);border:1px solid rgba(0,229,160,0.25); }

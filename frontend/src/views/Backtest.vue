@@ -450,7 +450,7 @@ async function loadResult(taskId) {
 const compareSel = ref([])
 const compare = ref(null)
 const comparing = ref(false)
-const CMP_COLORS = ['#f0a500', '#58a6ff', '#c77dff', '#26de81']
+const CMP_COLORS = ['#ff8a4c', '#5b8def', '#a98bff', '#12b981']
 
 function toggleCompare(taskId) {
   const i = compareSel.value.indexOf(taskId)
@@ -618,7 +618,7 @@ const drawdownOption = computed(() => {
 .row-loss { background:rgba(0,229,160,0.05); }
 .cmp-check { accent-color:var(--amber);cursor:pointer;width:14px;height:14px; }
 .cmp-dot { display:inline-block;width:10px;height:10px;border-radius:50%; }
-.best-row td { background:rgba(240,165,0,0.06); }
+.best-row td { background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }
 .c-up { color:var(--red); }
 .c-down { color:var(--green); }
 .btn-sm { padding:3px 10px;font-size:11px; }

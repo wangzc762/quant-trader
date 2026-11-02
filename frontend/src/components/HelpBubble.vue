@@ -143,13 +143,13 @@ watch(() => route.path, () => { panelOpen.value = false })
   position: fixed;
   width: 44px; height: 44px;
   border-radius: 50%;
-  background: linear-gradient(135deg, rgba(240,165,0,0.16), rgba(240,165,0,0.06));
-  border: 1px solid rgba(240,165,0,0.45);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--qt-accent) 16%, transparent), color-mix(in srgb, var(--qt-accent) 6%, transparent));
+  border: 1px solid color-mix(in srgb, var(--qt-accent) 45%, transparent);
   backdrop-filter: blur(6px);
   display: flex; align-items: center; justify-content: center;
   cursor: grab;
   z-index: 320;
-  box-shadow: 0 4px 18px rgba(0,0,0,0.35), 0 0 12px rgba(240,165,0,0.12);
+  box-shadow: 0 4px 18px rgba(0,0,0,0.35), 0 0 12px color-mix(in srgb, var(--qt-accent) 12%, transparent);
   transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
   user-select: none;
   touch-action: none;
@@ -157,14 +157,14 @@ watch(() => route.path, () => { panelOpen.value = false })
 .help-bubble:hover {
   transform: scale(1.08);
   border-color: var(--amber);
-  box-shadow: 0 6px 22px rgba(0,0,0,0.4), 0 0 18px rgba(240,165,0,0.25);
+  box-shadow: 0 6px 22px rgba(0,0,0,0.4), 0 0 18px color-mix(in srgb, var(--qt-accent) 25%, transparent);
 }
 .help-bubble.dragging { cursor: grabbing; transform: scale(1.12); transition: none; }
-.help-bubble.open { border-color: var(--amber); background: rgba(240,165,0,0.22); }.help-q {
+.help-bubble.open { border-color: var(--amber); background: color-mix(in srgb, var(--qt-accent) 22%, transparent); }.help-q {
   font-family: var(--font-ttl), var(--font-num), monospace;
   font-size: 20px; font-weight: 700;
   color: var(--amber);
-  text-shadow: 0 0 8px rgba(240,165,0,0.4);
+  text-shadow: 0 0 8px color-mix(in srgb, var(--qt-accent) 40%, transparent);
   pointer-events: none;
 }
 
@@ -174,7 +174,7 @@ watch(() => route.path, () => { panelOpen.value = false })
   background: var(--bg2);
   border: 1px solid var(--border);
   border-radius: 12px;
-  box-shadow: 0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px rgba(240,165,0,0.06);
+  box-shadow: 0 12px 48px rgba(0,0,0,0.5), 0 0 0 1px color-mix(in srgb, var(--qt-accent) 6%, transparent);
   overflow: hidden;
   max-height: min(70vh, 640px);
   display: flex; flex-direction: column;
@@ -213,7 +213,7 @@ watch(() => route.path, () => { panelOpen.value = false })
   color: var(--text);
   font-size: 13px; line-height: 1.7;
   padding: 10px 12px;
-  background: rgba(240,165,0,0.06);
+  background: color-mix(in srgb, var(--qt-accent) 6%, transparent);
   border-left: 2px solid var(--amber);
   border-radius: 0 6px 6px 0;
 }
@@ -228,7 +228,7 @@ watch(() => route.path, () => { panelOpen.value = false })
 }
 .hp-section-title::after {
   content: ''; flex: 1; height: 1px;
-  background: linear-gradient(90deg, rgba(240,165,0,0.25), transparent);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--qt-accent) 25%, transparent), transparent);
 }
 .hp-list { margin: 0; padding: 0 0 0 4px; list-style: none; }
 .hp-list li {

@@ -43,7 +43,7 @@ const icon = t => ({ success: '✓', error: '✕', info: 'ℹ' }[t] || 'ℹ')
 }
 .toast-item.success { border-color: rgba(0,229,160,0.5); }
 .toast-item.error   { border-color: rgba(255,61,110,0.5); }
-.toast-item.info    { border-color: rgba(240,165,0,0.45); }
+.toast-item.info    { border-color: color-mix(in srgb, var(--qt-accent) 45%, transparent); }
 .toast-icon { flex-shrink: 0; font-weight: 700; }
 .toast-item.success .toast-icon { color: var(--green); }
 .toast-item.error   .toast-icon { color: var(--red); }

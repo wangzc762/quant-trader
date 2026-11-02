@@ -14,18 +14,18 @@ use([PieChart, TooltipComponent, LegendComponent, CanvasRenderer])
 
 const props = defineProps({ data: { type: Array, default: () => [] } })
 
-const COLORS = ['#f0a500','#00e5a0','#ff3d6e','#4d9fff','#c77dff','#ff9f43','#26de81']
+const COLORS = ['#ff8a4c','#12b981','#ff5c6c','#5b8def','#a98bff','#ff8a4c','#12b981']
 
 const option = computed(() => ({
   backgroundColor: 'transparent',
   tooltip: {
     trigger: 'item',
     backgroundColor: '#0d1424',
-    borderColor: 'rgba(240,165,0,0.2)',
+    borderColor: 'color-mix(in srgb, var(--qt-accent) 20%, transparent)',
     textStyle: { color: '#c8d4e8', fontFamily: 'DM Mono', fontSize: 12 },
     formatter: ({ name, value, percent }) =>
       `<div style="font-size:11px;color:#5a6a84">${name}</div>
-       <div style="color:#f0a500">¥${value.toLocaleString('zh-CN',{minimumFractionDigits:2})} &nbsp; <b>${percent}%</b></div>`
+       <div style="color:#ff8a4c">¥${value.toLocaleString('zh-CN',{minimumFractionDigits:2})} &nbsp; <b>${percent}%</b></div>`
   },
   legend: {
     orient: 'vertical', right: 8, top: 'center',
@@ -38,7 +38,7 @@ const option = computed(() => ({
     center: ['38%', '50%'],
     data: props.data.map((d, i) => ({ ...d, itemStyle: { color: COLORS[i % COLORS.length] } })),
     label: { show: false },
-    emphasis: { itemStyle: { shadowBlur: 12, shadowColor: 'rgba(240,165,0,0.3)' } },
+    emphasis: { itemStyle: { shadowBlur: 12, shadowColor: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)' } },
     borderWidth: 2,
     borderColor: '#070b14',
   }]

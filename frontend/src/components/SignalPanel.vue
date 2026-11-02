@@ -68,7 +68,7 @@ const fmtTime = t => {
   align-items: center;
   gap: 10px;
   padding: 8px 20px;
-  border-bottom: 1px solid rgba(240,165,0,0.05);
+  border-bottom: 1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);
 }
 .signal-row:last-child { border-bottom: none; }
 .signal-id { display:flex; flex-direction:column; min-width:0; gap:1px; }

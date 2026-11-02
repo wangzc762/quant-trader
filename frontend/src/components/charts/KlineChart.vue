@@ -73,13 +73,13 @@ const css = (name, fallback) => {
 const palette = computed(() => {
   theme.isDark    // 依赖主题，切换时重算
   return {
-    up:    css('--red', '#ff3d6e'),      // A股习惯：红涨绿跌
-    down:  css('--green', '#00e5a0'),
-    amber: css('--amber', '#f0a500'),
+    up:    css('--red', '#ff5c6c'),      // A股习惯：红涨绿跌
+    down:  css('--green', '#12b981'),
+    amber: css('--amber', '#ff8a4c'),
     text:  css('--text', '#c8d4e8'),
     dim:   css('--text-dim', '#5a6a84'),
     bg2:   css('--bg2', '#0d1424'),
-    border: css('--border', 'rgba(240,165,0,0.15)'),
+    border: css('--border', 'color-mix(in srgb, var(--qt-accent) 15%, transparent)'),
   }
 })
 
@@ -339,5 +339,5 @@ const option = computed(() => {
   border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;transition:all .15s;
   font-family:var(--font-num); }
 .kh-range:hover { color:var(--amber); }
-.kh-range.on { background:rgba(240,165,0,0.12);border-color:var(--amber);color:var(--amber); }
+.kh-range.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--amber);color:var(--amber); }
 </style>

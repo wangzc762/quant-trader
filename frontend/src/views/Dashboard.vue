@@ -360,7 +360,7 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .cash-tabs { display:flex;gap:4px; }
 .cash-tab { flex:1;padding:8px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text-dim);font-size:13px;cursor:pointer;font-family:var(--font-ui);transition:all .2s; }
 .cash-tab:hover { border-color:var(--amber);color:var(--text); }
-.cash-tab.active { background:rgba(240,165,0,0.1);border-color:var(--amber);color:var(--amber);font-weight:600; }
+.cash-tab.active { background:color-mix(in srgb, var(--qt-accent) 10%, transparent);border-color:var(--amber);color:var(--amber);font-weight:600; }
 
 .field-label { display:block;font-size:11px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px;margin-bottom:6px; }
 .field-input { width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }

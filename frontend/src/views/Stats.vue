@@ -372,7 +372,7 @@ const dayPnlOption = computed(() => ({
     barMaxWidth: 16,
     markLine: {
       silent: true, symbol: 'none',
-      data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+      data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
     }
   }]
 }))
@@ -393,7 +393,7 @@ const dayPnlPctOption = computed(() => ({
     barMaxWidth: 16,
     markLine: {
       silent: true, symbol: 'none',
-      data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+      data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
     }
   }]
 }))
@@ -402,7 +402,7 @@ const dayPnlPctOption = computed(() => ({
 const cumPnlOption = computed(() => {
   const vals = daily.value.map(d => d.cum_pnl)
   const isProfit = vals.length ? vals[vals.length - 1] >= 0 : true
-  const lineColor = isProfit ? '#ff3d6e' : '#00e5a0'   // 红盈绿亏
+  const lineColor = isProfit ? '#ff5c6c' : '#12b981'   // 红盈绿亏
   const areaTop = isProfit ? 'rgba(255,61,110,0.2)' : 'rgba(0,229,160,0.2)'
   const areaBot = isProfit ? 'rgba(255,61,110,0.01)' : 'rgba(0,229,160,0.01)'
 
@@ -423,7 +423,7 @@ const cumPnlOption = computed(() => {
       },
       markLine: {
         silent: true, symbol: 'none',
-        data: [{ yAxis: 0, lineStyle: { color: 'rgba(240,165,0,0.3)', type: 'dashed', width: 1 } }]
+        data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
       }
     }]
   }

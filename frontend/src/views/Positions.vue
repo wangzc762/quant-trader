@@ -228,13 +228,13 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 </script>
 
 <style scoped>
-.fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid rgba(240,165,0,0.05);font-size:13px;color:var(--text-dim);cursor:default; }
+.fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);font-size:13px;color:var(--text-dim);cursor:default; }
 .fund-row:last-child { border-bottom:none; }
 .fund-row strong { color:var(--text);font-weight:500; }
 .mini-select { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;color:var(--text-dim);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
 .row-click { cursor:pointer;transition:background .15s; }
-.row-click:hover { background:rgba(240,165,0,0.04); }
-.row-click.open { background:rgba(240,165,0,0.07); }
+.row-click:hover { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
+.row-click.open { background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
 .row-caret { display:inline-block;width:12px;color:var(--text-dim);font-size:10px; }
 .row-chart > td { padding:10px 16px 14px !important;background:var(--bg); }
 /* 窄屏下表格自身要横滚，图会跟着被拉到表格那么宽（900px+），得侧滑才看得见。

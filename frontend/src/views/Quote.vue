@@ -142,7 +142,7 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
   border:1px solid var(--border);border-radius:6px;padding:6px 11px;cursor:pointer;
   transition:all .15s;color:var(--text); }
 .q-chip:hover { border-color:var(--amber); }
-.q-chip.on { background:rgba(240,165,0,0.12);border-color:var(--amber); }
+.q-chip.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--amber); }
 .qc-name { font-size:12px;font-weight:600; }
 .qc-code { font-size:11px;color:var(--text-dim);font-family:var(--font-num); }
 .qc-src  { font-size:10px;color:var(--text-dim);border:1px solid var(--border);
@@ -164,5 +164,5 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .down { color:var(--green); } .qf-bar-fill.down { background:var(--green); }
 .flat { color:var(--text-dim); } .qf-bar-fill.flat { background:var(--text-dim); }
 .q-note { margin-top:12px;font-size:11px;color:var(--text-dim);line-height:1.6;
-  background:rgba(240,165,0,0.05);border:1px solid var(--border);border-radius:6px;padding:9px 12px; }
+  background:color-mix(in srgb, var(--qt-accent) 5%, transparent);border:1px solid var(--border);border-radius:6px;padding:9px 12px; }
 </style>
