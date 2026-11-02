@@ -1030,7 +1030,14 @@ def _enrich_signal_decision(sig: dict, candidate: dict | None, mode: str,
         # 路径 B：来自选股池但资金不足以成手（可能因为已持仓占用仓位上限）
         if candidate:
             is_held = candidate.get("_is_held") or ctx.get("holding")
-            status = "仓位已满，暂不建议加仓" if is_held else "资金不足或低于一手"
+            if is_held:
+                status = "仓位已满，暂不建议加仓"
+            elif not (candidate.get("recommend_quantity") or 0):
+                # 选股那一步就没分到额度（名额/预算用满、或一手超单标上限），
+                # 写成「资金不足或低于一手」会让人误以为账户没钱
+                status = "选股未分配买入额度"
+            else:
+                status = "资金不足或低于一手"
             sig.update({
                 "decision_stage": "blocked",
                 "decision_status": status,

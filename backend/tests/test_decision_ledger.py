@@ -63,5 +63,20 @@ class SimSizingLedgerTest(unittest.TestCase):
         self.assertFalse(called.called)
 
 
+    def test_unfunded_candidate_is_not_called_cash_short(self):
+        """选股那一步就没分到额度时，别写成「资金不足或低于一手」。"""
+        cand = _candidate()
+        cand.update({
+            "recommend_quantity": 0,
+            "recommend_amount": 0.0,
+            "recommend_reason": "本轮新开仓名额已排满（最多持仓 5 只，已持有 0 只），不新开仓",
+        })
+        sig = _sig()
+        scheduler._enrich_signal_decision(sig, cand, "real")
+        self.assertEqual(sig["decision_stage"], "blocked")
+        self.assertEqual(sig["decision_status"], "选股未分配买入额度")
+        self.assertIn("名额已排满", sig["decision_reason"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

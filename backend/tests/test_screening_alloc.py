@@ -209,7 +209,21 @@ class AllocationCapiTest(unittest.TestCase):
         self.assertEqual(len(buys), 1)
         self.assertEqual(list(buys)[0], "600001")           # 只有评分最高的得分名额
         blocked = {r["code"]: r for _, r in out.iterrows() if not r["can_buy"]}
-        self.assertIn("达到最多持仓数上限", blocked["600002"]["recommend_reason"])
+        # 名额是被评分最高的 600001 本轮占掉的，不能说成「已持有 2 只达到上限」
+        self.assertIn("本轮新开仓名额已排满", blocked["600002"]["recommend_reason"])
+
+    def test_slot_message_distinguishes_held_from_round(self):
+        # 已持有 3 只、最多 3 只：名额确实是被持仓占满的
+        holdings = [{"code": f"ZZZ{i}", "quantity": 100, "market_value": 3000.0}
+                    for i in (1, 2, 3)]
+        ctx = _ctx(holdings=holdings, held_count=3, market_value=9000.0,
+                   total_assets=109000.0)
+        df = _df([_row("600001", 10.0, score=.9)])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=3, deploy_cash_pct=0.7, lot_size=100)
+        row = out.iloc[0]
+        self.assertEqual(row["recommend_quantity"], 0)
+        self.assertIn("达到最多持仓数上限", row["recommend_reason"])
 
     def test_context_failure_degrades_entire_pool(self):
         ctx = AccountContext("sim", False, error="MySQL 不可用")

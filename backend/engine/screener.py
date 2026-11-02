@@ -1865,7 +1865,14 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
             it["allocation_note"] = "一手金额超过本轮预算（可用现金×动用比例）"
             continue
         if it["_needs_slot"] and new_slots <= 0:
-            it["allocation_note"] = f"已持有 {held_count} 只，达到最多持仓数上限，不新开仓"
+            if held_count >= max_stocks:
+                it["allocation_note"] = (
+                    f"已持有 {held_count} 只，达到最多持仓数上限（{max_stocks} 只），不新开仓")
+            else:
+                # 名额是被本轮排在前面的候选占掉的，说成「已持有 N 只」会误导
+                it["allocation_note"] = (
+                    f"本轮新开仓名额已排满（最多持仓 {max_stocks} 只，已持有 {held_count} 只），"
+                    f"不新开仓")
             continue
         it["quantity"] = lot_size
         deploy_budget -= it["lot_amount"]
