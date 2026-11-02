@@ -132,3 +132,30 @@ pm run build 通过（6.2s）。
 验证：puppeteer 填代码 + 数量，读取三行文本，与手算对照（含边界：数量为 0、无报价、超出可用资金变红提示）。
 
 次要候选：①手机端帮助浮钮会压住「开始回测」等主操作（fixed 按钮与底栏重叠）；②统计页 KPI 与卡片层级偏平；③任务中心表格信息密度。
+
+## 第 3 轮（2026-11-02 13:4x）：交易页下单缺「钱」的预览
+
+### 本轮选择
+/trade 填完代码和数量，界面只有一行「可用资金」，看不到这笔要花多少、手续费多少、下完还剩多少。
+下单是不可逆动作，最该在点按钮前把这些数摆出来。
+
+### 证据（代码 + 生产页面）
+- Trade.vue:305 只定义了 mtMoney；executeBuy 里金额是下单后才 price*quantity 算的，界面上没有预览。
+- 后端已有精确口径，前端可直接对齐：ackend/engine/paper.py:92 _calc_cost ——
+  mount = price*qty、commission = max(amount*rate, min)、卖出再按 config.stamp_duty_rate_for(code) 收印花税（ETF/可转债免征）。
+  GET /api/settings 返回 matching（commission_rate 默认 0.0003、commission_min 5.0、stamp_duty_rate 0.0005）。
+- 标的类型可从 GET /api/detect/{code} 拿（Trade.vue 的 etchBuyPrice 已经会调，存进 uy.stockInfo.type）；
+  卖出侧持仓没有类型字段，选中持仓时需自己调一次 detect。
+
+### 本轮做法
+1. Trade.vue 挂载时 pi.getSettings() 取 matching，存 ees（拿不到就用 0.0003/5/0.0005 兜底）。
+2. 新增两个 computed：uyCost、sellCost（金额 / 佣金 / 印花税 / 合计或净额 / 下单后现金）；
+   卖出印花税仅当类型是 stock 时计，类型未知按 0 处理并在文案里注明「按 ETF 口径」。
+3. 模板在「可用资金」下方插入「费用预估」三行：预计金额、预计费用（佣金 + 印花税分项）、下单后可用；
+   超出可用资金时最后一行变红并附差额。实盘（没有台账现金）隐藏「下单后可用」。
+4. 卖出选中持仓时补一次 /api/detect 以拿到类型。
+
+### 验证方式
+puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的真实价），读三行文本与手算对照：
+mount=price*100、commission=max(amount*0.0003, 5)、	otal=amount+commission、cashAfter=1000000-total；
+再切数量到 100000 触发超预算标红；ETF（如 512480）卖出无印花税。截图 1600/390。
