@@ -184,3 +184,22 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
 1. 模拟盘建仓路径的空态与首笔成交之后的卖出表单（目前 0 持仓，无法在生产上走完整卖出流程）——可以在前端用一次「模拟买入 100 股 512480」造真实持仓后验证（会改模拟台账，需先记下来）。
 2. /orders 页面在无订单时的空态与筛选条（同属交易链路，尚未看过）。
 3. 主页「今日待办」卡片在盘后（18:00 后）的文案与链接。
+
+### 测试结果（第 3 轮，test 相位）
+- 后端费用相关单测（容器内）：python -m unittest backend.tests.test_sizing_fees backend.tests.test_paper_engine backend.tests.test_paper_cost_basis
+  → Ran 15 tests in 0.175s / OK，说明前端对齐的口径没有和引擎漂移。
+- 生产接口：GET /api/settings 的 matching = {price_mode: ask1, commission_rate: 0.0003, commission_min: 5.0, stamp_duty_rate: 0.0005, lot_size: 100}，前端读的就是这份。
+- 产物：8090 bundle index-BfecIhJN.js 里含「下单后可用」（grep 命中 1 次），确认部署的是新前端。
+- 边界（ee_edge.js，原生 setter 驱动 v-model）：
+  - 手填 1.05 × 100 股：成交金额 ¥105.00 / 佣金 ¥5.00（最低佣金）/ 合计 ¥110.00 / 下单后 ¥999,890.00。
+  - 清空价格：.fee-block 消失（hidden=true），不会留一个 0 元预估。
+- 配置接口异常（ee_fallback.js，拦截 /api/settings 返回 500）：仍能算出 ¥1,000 → 佣金 ¥5.00 → 合计 ¥1,005.00，pageerror 为空 —— 兜底默认值生效。
+- 主题/尺寸：亮色 1600 截图中 .fee-block 用 --qt-bg-sunken 的浅灰底、合计用强调色，层级清楚；390 窄屏四行数字完整换行，document.scrollWidth=390 无横向滚动。
+- 截图：.shots/fee_light.png、ee_m390b.png、ee_buy.png、ee_sell_stock.png、ee_sell_etf.png。
+
+### 遗留与下一轮优先级
+1. **卖出链路还没有在真实台账上走通过**：生产模拟盘 0 持仓，卖出表单只在拦截造的假持仓下验过。
+   下一轮用模拟盘真实买 100 股 512480（约 ¥105），拿到持仓后完整走一次「选持仓 → 预估 → 提交 → 台账余额/费用核对」，这样能同时验证预估与真实成交一致。
+   （会在模拟台账留下这笔测试持仓，记在 HANDOFF 里，不做隐藏。）
+2. /orders 页在零订单下的空态与筛选条没看过（交易链路的另一半）。
+3. 主页「今日待办」卡在 18:00 之后的文案（现在写的是「分析于 …」）。
