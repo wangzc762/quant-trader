@@ -25,7 +25,7 @@
             </div>
             <div v-if="buy.stockInfo" class="stock-info">
               <span class="num amber">{{ buy.code }}</span>
-              <span class="stock-type-tag" :style="typeStyle(buy.stockInfo.type)">{{ typeLabel(buy.stockInfo.type) }}</span>
+              <span class="stock-type-tag" :style="typeStyleOf(buy.stockInfo.type, true)">{{ typeLabelOf(buy.stockInfo.type) }}</span>
             </div>
           </div>
 
@@ -265,6 +265,7 @@ import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { useToastStore } from '../stores/toast'
 import { api } from '../api'
+import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
 
 const toast = useToastStore()
 
@@ -538,17 +539,8 @@ async function executeSell() {
   }
 }
 
-// 标的类型
-const typeOptions = [
-  { value:'stock',        label:'A股个股', color:'#5b8def' },
-  { value:'etf_broad',   label:'宽基ETF', color:'#12b981' },
-  { value:'etf_strategy',label:'策略ETF', color:'#e0a02a' },
-  { value:'etf_sector',  label:'行业ETF', color:'#ff8a4c' },
-  { value:'bond_convert',label:'可转债',  color:'#a98bff' },
-  { value:'hk',          label:'港股通',  color:'#ff8a4c' },
-]
-const typeStyle = val => { const t=typeOptions.find(x=>x.value===val); return t?{color:t.color,borderColor:t.color+'44',background:t.color+'11',border:'1px solid'}:{} }
-const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
+// 标的类型标签/颜色统一来自 utils/instrumentType.js（tag 用 typeStyleOf(val, true) 补 1px 实边）
+
 const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 </script>
 

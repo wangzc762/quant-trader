@@ -765,6 +765,8 @@ function sentimentTag(s) {
   .data-table th:nth-child(2), .data-table td:nth-child(2) { max-width:96px; overflow:hidden; text-overflow:ellipsis; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
+  /* 标签是 nowrap 胶囊：窄屏 max-width 把盒子压窄、文字却不换行，内部溢出 30~60px */
+  .strategy-tags .tag { white-space:normal; overflow-wrap:anywhere; }
   .detail-title { flex-wrap:wrap; }
   .news-headlines, .headline-item { min-width:0; }
   .headline-title { white-space:normal; }

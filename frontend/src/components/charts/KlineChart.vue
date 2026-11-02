@@ -35,6 +35,7 @@ import {
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
+import { useChartPalette } from '../../composables/useChartPalette'
 import { useThemeStore } from '../../stores/theme'
 
 use([CandlestickChart, LineChart, BarChart, GridComponent, TooltipComponent,
@@ -85,6 +86,7 @@ function watchHead(el) {
 }
 
 const theme   = useThemeStore()
+const pal     = useChartPalette()   // 涨跌色走调色板（v3 令牌），不再读 CSS 变量
 const days    = ref(120)
 const bars    = ref([])
 const trades  = ref([])
@@ -92,20 +94,22 @@ const meta    = ref({ code: props.code, name: props.code })
 const loading = ref(true)
 const error   = ref('')
 
-// 主题色从 CSS 变量读，亮/暗两套自动跟随
+// 主题色：涨跌跟 useChartPalette（v3 令牌，亮/暗各有一套 hex），其余仍读 CSS 变量
 const css = (name, fallback) => {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
   return v || fallback
 }
+// 透明度只能拼在 6 位 hex 后面；css() 可能回 rgb(...)/color-mix(...)，非 hex 时原样返回
+const withAlpha = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? c + a : c)
 const palette = computed(() => {
-  theme.isDark    // 依赖主题，切换时重算
+  theme.isDark    // 依赖主题，切换时重算（pal 同源，data-theme 换完后 CSS 变量也是新值）
   return {
-    up:    css('--red', '#ff5c6c'),      // A股习惯：红涨绿跌
-    down:  css('--green', '#12b981'),
-    amber: css('--amber', '#ff8a4c'),
-    text:  css('--text', '#c8d4e8'),
-    dim:   css('--text-dim', '#5a6a84'),
-    bg2:   css('--bg2', '#0d1424'),
+    up:    pal.value.up,                 // A股习惯：红涨绿跌
+    down:  pal.value.down,
+    amber: css('--amber', '#635bff'),
+    text:  css('--text', '#e9edf6'),
+    dim:   css('--text-dim', '#8b95a7'),
+    bg2:   css('--bg2', '#10151f'),
     border: css('--border', 'color-mix(in srgb, var(--qt-accent) 15%, transparent)'),
   }
 })
@@ -184,7 +188,7 @@ const option = computed(() => {
   const candles = bars.value.map(b => [b.open, b.close, b.low, b.high])
   const vols = bars.value.map((b, i) => ({
     value: b.volume,
-    itemStyle: { color: b.close >= b.open ? p.up + '66' : p.down + '66' },
+    itemStyle: { color: withAlpha(b.close >= b.open ? p.up : p.down, '66') },
   }))
   const volH = props.showVolume ? 58 : 0
   // 画布高度见外层 chartH（随 .kline-head 实测高度变化）
@@ -310,7 +314,7 @@ const option = computed(() => {
       {
         type: 'slider', xAxisIndex: props.showVolume ? [0, 1] : [0],
         bottom: 2, height: 14, start: 40, end: 100,
-        borderColor: p.border, fillerColor: p.amber + '22',
+        borderColor: p.border, fillerColor: withAlpha(p.amber, '22'),
         handleStyle: { color: p.amber }, moveHandleSize: 3,
         textStyle: { color: p.dim, fontSize: 9, fontFamily: 'DM Mono' },
         dataBackground: { lineStyle: { color: p.dim, opacity: .4 }, areaStyle: { color: p.dim, opacity: .15 } },

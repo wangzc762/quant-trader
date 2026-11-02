@@ -244,7 +244,7 @@
           <thead><tr><th></th><th>区间 · 参数</th><th>总收益</th><th class="c-opt">年化</th><th>最大回撤</th><th class="c-opt">夏普</th><th class="c-opt">胜率</th><th class="c-opt">交易数</th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in compare.runs" :key="r.task_id" :class="{ 'best-row': i === compare.bestIdx }">
-              <td><span class="cmp-dot" :style="{background: CMP_COLORS[i % CMP_COLORS.length]}"></span></td>
+              <td><span class="cmp-dot" :style="{background: cmpColor(i)}"></span></td>
               <td class="mono">{{ r.label }}<span v-if="i === compare.bestIdx"> 🏆</span></td>
               <td class="mono" :class="(r.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ r.metrics?.total_return }}%</td>
               <td class="mono c-opt">{{ r.metrics?.annual_return }}%</td>
@@ -450,7 +450,12 @@ async function loadResult(taskId) {
 const compareSel = ref([])
 const compare = ref(null)
 const comparing = ref(false)
-const CMP_COLORS = ['#ff8a4c', '#5b8def', '#a98bff', '#12b981']
+// 对比曲线配色：跟随主题（accent / up / down 取自 palette，青蓝为两套主题通用的补充色），保证 4 色两两不同
+const cmpColors = computed(() => {
+  const p = pal.value
+  return [p.accent, p.up, '#22c3dd', p.down]
+})
+const cmpColor = i => cmpColors.value[i % cmpColors.value.length]
 
 function toggleCompare(taskId) {
   const i = compareSel.value.indexOf(taskId)
@@ -503,8 +508,8 @@ const compareOption = computed(() => {
     type: 'line',
     smooth: true,
     symbol: 'none',
-    lineStyle: { width: 2, color: CMP_COLORS[i % CMP_COLORS.length] },
-    itemStyle: { color: CMP_COLORS[i % CMP_COLORS.length] },
+    lineStyle: { width: 2, color: cmpColors.value[i % cmpColors.value.length] },
+    itemStyle: { color: cmpColors.value[i % cmpColors.value.length] },
     data: r.nav_curve.map(p => [p.date, p.nav]),
   }))
   return {

@@ -66,24 +66,24 @@
         </div>
         <div class="card-body">
           <div class="type-legend">
-            <span v-for="t in typeOptions" :key="t.value" class="type-badge" :style="typeStyle(t.value)">{{ t.label }}</span>
+            <span v-for="t in typeOptions()" :key="t.value" class="type-badge" :style="typeStyleOf(t.value)">{{ t.label }}</span>
           </div>
           <div class="watch-list">
             <div v-for="(item, i) in watchlist" :key="i" class="watch-row">
-              <div class="watch-type-dot" :style="{ background: typeColor(item.type) }" :title="typeLabel(item.type)"></div>
+              <div class="watch-type-dot" :style="{ background: typeColorOf(item.type) }" :title="typeLabelOf(item.type)"></div>
               <input class="cfg-input code-input" v-model="watchlist[i].code"
                 placeholder="代码（输入后自动识别）"
                 @blur="autoDetect(i)" @keyup.enter="autoDetect(i)" />
               <input class="cfg-input name-input" v-model="watchlist[i].name" placeholder="名称" />
               <select class="cfg-select type-select" v-model="watchlist[i].type">
-                <option v-for="t in typeOptions" :key="t.value" :value="t.value">{{ t.label }}</option>
+                <option v-for="t in typeOptions()" :key="t.value" :value="t.value">{{ t.label }}</option>
               </select>
               <button class="btn-del" @click="watchlist.splice(i,1)">✕</button>
             </div>
           </div>
           <div class="quick-add">
-            <button v-for="t in typeOptions" :key="t.value"
-              class="btn-add-type" :style="typeStyle(t.value)" @click="addItem(t.value)">
+            <button v-for="t in typeOptions()" :key="t.value"
+              class="btn-add-type" :style="typeStyleOf(t.value)" @click="addItem(t.value)">
               + {{ t.label }}
             </button>
           </div>
@@ -184,10 +184,10 @@
               参与选股的标的类型（多选）
             </label>
             <div class="type-checkboxes">
-              <div v-for="t in screenTypeOptions" :key="t.value"
+              <div v-for="t in screenTypeOptions()" :key="t.value"
                 class="type-checkbox"
                 :class="{ active: (screening.instrument_types||[]).includes(t.value) }"
-                :style="(screening.instrument_types||[]).includes(t.value) ? typeStyle(t.value) : {}"
+                :style="(screening.instrument_types||[]).includes(t.value) ? typeStyleOf(t.value) : {}"
                 @click="toggleType(t.value)">
                 <span class="check-mark">{{ (screening.instrument_types||[]).includes(t.value) ? '✓' : '' }}</span>
                 <span>{{ t.label }}</span>
@@ -498,6 +498,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
 import { useToastStore } from '../stores/toast'
+import { typeOptions, screenTypeOptions, typeColorOf, typeLabelOf, typeStyleOf } from '../utils/instrumentType'
 
 const toastStore = useToastStore()
 
@@ -538,31 +539,12 @@ const showKey   = ref(false)
 
 const currentKeyMasked = computed(() => apiKeys.value[llm.value.provider] || '')
 
-// 监控列表标的类型
-const typeOptions = [
-  { value:'stock',        label:'A股个股', color:'#5b8def' },
-  { value:'etf_broad',   label:'宽基ETF', color:'#12b981' },
-  { value:'etf_strategy',label:'策略ETF', color:'#e0a02a' },
-  { value:'etf_sector',  label:'行业ETF', color:'#ff8a4c' },
-  { value:'bond_convert',label:'可转债',  color:'#a98bff' },
-  { value:'hk',          label:'港股通',  color:'#ff8a4c' },
-]
-const typeColor = val => typeOptions.find(x=>x.value===val)?.color || '#5a6a84'
-const typeStyle = val => { const t=typeOptions.find(x=>x.value===val); return t?{color:t.color,borderColor:t.color+'44',background:t.color+'11'}:{} }
-const typeLabel = val => typeOptions.find(x=>x.value===val)?.label || val
-
-// 选股标的类型（比监控列表少"港股通"，因为 AkShare A 股接口不含港股）
-const screenTypeOptions = [
-  { value:'stock',        label:'A股个股', desc:'沪深两市普通股',   color:'#5b8def' },
-  { value:'etf_broad',   label:'宽基ETF', desc:'沪深300/中证500等', color:'#12b981' },
-  { value:'etf_strategy',label:'策略ETF', desc:'红利/低波/价值等',  color:'#e0a02a' },
-  { value:'etf_sector',  label:'行业ETF', desc:'半导体/新能源等',   color:'#ff8a4c' },
-  { value:'bond_convert',label:'可转债',  desc:'交易所上市可转债',  color:'#a98bff' },
-]
+// 监控列表 / 选股标的类型：标签与颜色统一来自 utils/instrumentType.js
+// （选股列表比监控列表少"港股通"，因为 AkShare A 股接口不含港股）
 
 const selectedTypeLabels = computed(() =>
   (screening.value.instrument_types || [])
-    .map(v => screenTypeOptions.find(t=>t.value===v)?.label || v)
+    .map(v => screenTypeOptions().find(t=>t.value===v)?.label || v)
     .join('、')
 )
 
