@@ -143,6 +143,8 @@
                 </strong>
               </div>
             </div>
+            <!-- 还没选持仓：按钮是灰的，先说明原因（首屏 sellTouched=false 不显示） -->
+            <div v-if="sellTouched && !sell.code" class="field-err">{{ sellHint }}</div>
           </div>
 
           <div class="form-group" v-if="sell.code">
@@ -164,6 +166,8 @@
                 <button class="qty-btn" @click="sell.quantity = Math.floor((selectedHolding?.available||0)/2/100)*100">半仓</button>
               </div>
             </div>
+            <!-- 数量侧「为什么不能卖」：T+1 冻结 / 空值 / 非整手 / 超过可卖，动过表单才出现 -->
+            <div v-if="sellTouched && sellHint" class="field-err">{{ sellHint }}</div>
             <div v-if="sellCost" class="fee-block" :class="{ 'fee-collapsed': isNarrow && !sellFeeOpen }">
               <div v-if="isNarrow" class="fee-head">
                 <span v-if="!sellFeeOpen" class="fee-summary">预估费用 ≈ <span class="num">{{ fmtMoney(r2(sellCost.commission + sellCost.stamp)) }}</span> · 到账 <span class="num fee-sum-strong green">{{ fmtMoney(sellCost.net) }}</span></span>
@@ -445,6 +449,40 @@ const sellCheck = computed(() => validateSell({
   price: sell.value.price,
 }))
 const canSell = computed(() => !!sell.value.code && sellCheck.value.ok)
+
+// 卖出侧「为什么不能卖」：和买入同一条思路——别只把按钮变灰，把原因写在数量框下面。
+// 首屏保持安静：用户动过卖出表单（任一字段非空）之后才展示第一条提示。
+const sellTouched = ref(false)
+watch(
+  [() => sell.value.code, () => sell.value.price, () => sell.value.quantity],
+  () => { if (sell.value.code || sell.value.price || sell.value.quantity) sellTouched.value = true },
+)
+
+// 文案优先级：没选持仓 → 可卖 0（T+1 冻结，最常见）→ 数量空/非正 → 非整手
+// → 超过可卖 → 其余原因（价格等）。除两处定制文案外一律复用 validateSell 原文案。
+const sellHint = computed(() => {
+  if (!sell.value.code || !selectedHolding.value) return '请先选择要卖出的持仓'
+
+  // 今日买入的股份 T+1 才解锁：可卖为 0 时填多少都过不了校验，先解释原因
+  const available = selectedHolding.value.available || 0
+  if (available === 0) return '可卖 0 股：今日买入的股份 T+1 后才能卖出'
+
+  // 空值 / 0 / 负数：沿用 validateSell 的原文案（frontend/src/utils/trade.js:135-136）
+  const qty = +sell.value.quantity
+  if (!sell.value.quantity || !Number.isFinite(qty) || qty <= 0) return sellCheck.value.reason
+
+  // 模拟盘 place_order 会按整手向下取整（backend/engine/paper.py:33/211-212），非整手是「静默少卖」；
+  // 实盘允许零股卖出（real_account.validate_quantity 只要求正整数），所以只在模拟盘提示。
+  if (isSim.value && qty % 100 !== 0) {
+    return `模拟盘按整手成交：${qty} 股只会成交 ${Math.floor(qty / 100) * 100} 股`
+  }
+
+  // 超过可卖：把上限写进文案，省得回上面持仓行看「可卖 N 股」
+  if (qty > available) return `可卖 ${available} 股，最多卖这么多`
+
+  // 兜底：价格没填等剩余原因，仍用 validateSell 原文案
+  return sellCheck.value.reason
+})
 
 onMounted(async () => {
   narrowMq = window.matchMedia('(max-width: 640px)')

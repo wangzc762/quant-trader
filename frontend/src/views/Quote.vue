@@ -42,6 +42,7 @@
         </div>
         <div class="card-body">
           <div v-if="evLoading" class="q-empty">评估中…</div>
+          <div v-else-if="evError" class="q-empty q-err">因子评估失败：{{ evError }}</div>
           <div v-else-if="!ev.signals?.length" class="q-empty">暂无因子数据</div>
           <div v-else class="q-factors">
             <div v-for="s in ev.signals" :key="s.name" class="q-factor">
@@ -61,6 +62,7 @@
             票值 −1（强烈看空）～ +1（强烈看多）。IC 分析显示只有 RSRS、ARBR
             有正向预测力，Aroon 是反指 —— 别只看总分。
           </div>
+          <div v-if="loadedAt" class="q-updated">更新于 {{ fmtTime(loadedAt) }}</div>
         </div>
       </div>
     </div>
@@ -80,6 +82,8 @@ const input = ref('')
 const quick = ref([])
 const ev    = ref({})
 const evLoading = ref(false)
+const evError   = ref('')
+const loadedAt  = ref(null)
 
 function go() {
   const c = input.value.trim()
@@ -101,13 +105,26 @@ function barStyle(v) {
   return v >= 0 ? { left: '50%', width: pct + '%' } : { right: '50%', width: pct + '%' }
 }
 
+function fmtTime(d) {
+  return d ? new Date(d).toLocaleTimeString('zh-CN', { hour12: false }) : ''
+}
+
 async function loadFactors() {
   evLoading.value = true
+  evError.value = ''
   ev.value = {}
+  loadedAt.value = null
   try {
     const r = await fetch(`/api/bars/${code.value}?days=60&with_signals=true`)
-    if (r.ok) ev.value = await r.json()
-  } catch {} finally { evLoading.value = false }
+    if (r.ok) {
+      ev.value = await r.json()
+      loadedAt.value = new Date()
+    } else {
+      evError.value = `HTTP ${r.status}`
+    }
+  } catch (e) {
+    evError.value = e?.message || '评估请求失败'
+  } finally { evLoading.value = false }
 }
 
 onMounted(async () => {
@@ -151,6 +168,7 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .q-grid { display:grid;grid-template-columns:1.55fr 1fr;gap:14px;align-items:start; }
 @media (max-width:1100px) { .q-grid { grid-template-columns:1fr; } }
 .q-empty { color:var(--qt-text-2);font-size:12px;text-align:center;padding:24px 0; }
+.q-err { color:var(--qt-up); }
 .q-factors { display:flex;flex-direction:column;gap:11px; }
 .q-factor { border-bottom:1px solid var(--qt-line);padding-bottom:9px; }
 .q-factor:last-child { border-bottom:none;padding-bottom:0; }
@@ -166,4 +184,5 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .flat { color:var(--qt-text-2); } .qf-bar-fill.flat { background:var(--qt-text-2); }
 .q-note { margin-top:12px;font-size:11px;color:var(--qt-text-2);line-height:1.6;
   background:color-mix(in srgb, var(--qt-accent) 5%, transparent);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px; }
+.q-updated { margin-top:8px;font-size:11px;color:var(--qt-text-2);text-align:right;font-family:var(--font-num); }
 </style>

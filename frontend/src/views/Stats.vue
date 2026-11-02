@@ -75,6 +75,13 @@
       <div class="card-header">
         信号复盘（AI 信号 5 日后表现）
         <span class="review-stamp">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
+        <!-- 快照时效：computed_at 是后端落库时算好存下来的，这里只把它换算成相对时间，
+             不参与任何统计口径；超过 2 天（REFRESH_AFTER_DAYS）转 warn 色并追加「建议重算」，
+             没有 computed_at 时不渲染这一行 -->
+        <span class="review-ago" :class="{ stale: reviewStale }" v-if="computedAgo"
+              :title="'快照时间 ' + review.computed_at">
+          快照 {{ computedAgo }}<template v-if="reviewStale">（超过 2 天，建议重算）· 16:20 盘后任务自动重算</template>
+        </span>
         <!-- 口径入口统一到标题行：只有一枚 62×24 小胶囊，右对齐贴着标题行，不再单独占一整行 -->
         <span class="help-anchor" v-if="review.available">
           <button type="button" class="help-btn" :aria-expanded="helpOpen === 'review' ? 'true' : 'false'" aria-controls="metric-help"
@@ -466,6 +473,40 @@ const execRows = computed(() => {
   return rows.filter(r => r.n > 0)
 })
 
+// ── 复盘快照时效 ────────────────────────
+// computed_at 由后端落库时写成「%Y-%m-%d %H:%M:%S」（naive，服务器本地时间）。
+// 与 backend/engine/signal_review.py::_snapshot_expired 同一口径：不带时区的一律按 +08:00 解析。
+// 这里只换算「快照是多久之前算的」这一行小字，不参与任何统计 / 折叠逻辑。
+const SNAPSHOT_TZ = '+08:00'
+const REFRESH_AFTER_DAYS = 2   // 对齐 backend/engine/signal_review.py 的 REFRESH_AFTER_DAYS
+// 空值 / 解析失败返回 null：宁可整行不显示，也不渲染「快照 NaN 天前」
+const snapshotTs = iso => {
+  const s = String(iso || '').trim()
+  if (!s) return null
+  let norm = s.replace(' ', 'T')
+  if (!norm.includes('T')) norm += 'T00:00:00'                              // 只给了日期的兜底
+  if (!/(?:z|[+-]\d{2}:?\d{2})$/i.test(norm)) norm += SNAPSHOT_TZ           // 无时区按东八区
+  const t = Date.parse(norm)
+  return Number.isNaN(t) ? null : t
+}
+// 相对时间：<1 分钟「刚刚」、<60 分钟「N 分钟前」、<24 小时「N 小时前」，再往上「N 天前」
+const agoText = iso => {
+  const t = snapshotTs(iso)
+  if (t == null) return ''
+  // 时钟偏差导致时间戳在未来时按 0 处理，别显示「-3 分钟前」
+  const mins = Math.floor(Math.max(0, Date.now() - t) / 60000)
+  if (mins < 1) return '刚刚'
+  if (mins < 60) return `${mins} 分钟前`
+  const hours = Math.floor(mins / 60)
+  return hours < 24 ? `${hours} 小时前` : `${Math.floor(hours / 24)} 天前`
+}
+const computedAgo = computed(() => agoText(review.value.computed_at))
+// 严格「超过 2 天」才提示重算，与后端 _snapshot_expired 的 age > timedelta(days=2) 一致
+const reviewStale = computed(() => {
+  const t = snapshotTs(review.value.computed_at)
+  return t != null && Date.now() - t > REFRESH_AFTER_DAYS * 86400000
+})
+
 onMounted(() => {
   load()
   // 点浮层外部关闭（Esc 交给 useEscClose，不再自己挂 keydown）
@@ -660,6 +701,13 @@ const cumPnlOption = computed(() => {
 .chart-wrap .review-grid { height:auto; }
 .empty-sub { margin-top:10px;font-size:11.5px;color:var(--qt-text-2);letter-spacing:.5px;opacity:.8; }
 .review-stamp { font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
+/* 快照时效：11px 小字，挂在标题行右端、紧挨「口径 ?」胶囊。
+   .review-ago 自己吃掉标题与右端之间的空隙；它后面紧跟口径按钮时把 auto 边距让出去，
+   否则两处 margin-left:auto 会平分空白、把这一行挤到标题行中间。
+   超过 2 天（REFRESH_AFTER_DAYS）整行转 warn 色；文字允许折行，窄屏不撑出横向滚动 */
+.review-ago { margin-left:auto;font-size:11px;color:var(--qt-text-2);line-height:1.6;letter-spacing:.2px; }
+.review-ago.stale { color:var(--qt-warn); }
+.review-ago + .help-anchor { margin-left:0; }
 
 /* 复盘卡三态：全局 .empty-state 已给内边距 / 居中 / 灰字，这里只补错误态的配色与换行约束。
    错误摘要可能是 axios 的「Request failed with status code 500」或后端 detail，
