@@ -2,7 +2,7 @@
 
 ## 现状
 - 生产：`192.168.2.37`，HEAD 以服务器 `git rev-parse HEAD` 为准（本文档提交后还会前移）；
-  镜像 backend/scheduler = `347a1d9`，frontend = `f6ca52b`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
+  镜像 backend/scheduler = `1d3a8bf`，frontend = `f6ca52b`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
 - 本轮自 `0bfb83f` 起共 150 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
@@ -435,7 +435,39 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
 - 待验（11-03 08:50）：盘前信号里应当**不再出现**「个股/行业 ETF 拿到额度再被拦」，
   且「资金不足或低于一手」只出现在真正超预算的标的上。
 
-## 待续
+## 2.24 跑一次测试会把生产 readiness 打成 503（`12c7815`、`fd5973b`）
+
+- 现场（11-02 09:42）：在 `quant-scheduler` 容器里跑全量测试，120 秒后 `/health/ready`
+  变成 503，`dependencies.target_consistency` 报「API 与 scheduler 连接了不同的存储目标」：
+  `runtime_target.json` 里 api 指纹的库名是 `quant_trader_test`、scheduler 是 `quant_trader`。
+- 根因：`backend/tests/__init__.py` 早先只把 `MONGODB_DATABASE` / `SCHEDULER_DB_PATH` 挪到
+  测试库；但有的用例会起 FastAPI 的 lifespan，那里 `environment.record_target("api")`
+  写的是 API 与调度器共享的 `data/runtime_target.json` —— 测试进程的库名顺手盖掉了线上指纹。
+  300 秒一次的刷新线程不会改回库名（它只写自己进程看到的值）。
+- 处置：测试入口把 `TARGET_RECORD_PATH` 也指到临时目录；新增
+  `backend/tests/test_test_isolation.py` 锁住这条规则（三条：路径在临时目录、
+  库名是 `quant_trader_test`、`record_target` 不写生产文件）。
+- 实测：重启 backend 后 09:42 指纹恢复 `quant_trader`；再跑一次全量（1915 tests OK），
+  指纹文件哈希变了但两个角色仍是 `quant_trader`、readiness 保持 ok —— 变化来自 API 自己的
+  300 秒刷新线程，不是测试。
+- 教训（与 2.17 同一类）：测试进程只要和线上进程共享「有副作用的文件/Mongo 集合」，
+  跑一次就会污染一次；隔离要按「这项测试会写什么」逐个覆盖，不能只盯着数据库连接串。
+
+## 2.25 盘前失败没有任何兜底（`1d3a8bf` 之后）
+
+- 现场：`pre_market_real` 只在 08:50 跑一次，失败就是「今天没有候选、没有信号」，
+  而且没人知道——09:00 之后前端仍显示昨天的候选。
+- 处置：
+  - `backend/scheduler_service.py` 新增 `RETRYABLE_JOBS`（pre_market_real / pre_market_sim /
+    screening_*），失败时由 `job_defs._retry_delayed(job_id, delay=600)` 注册一次性重跑。
+    非交易日的数据缺失（预检的 `code == "no_trading_day"`、`excluded`）不重跑。
+  - `backend/api/scheduler_routes.py` 新增 `GET /api/scheduler/data-status`（admin key）：
+    返回 `pre_market` / `screening` 的最新运行，`data_status` 按 ok / no_trading_day / 待运行 /
+    no_job_day / failed / 过期 归一，页面不用自己解析 `summary`。
+  - 首页「数据体检」在没有预检运行、或预检早于今天盘前时，改用 `pre_market/analyzed_count`
+    与 `screening/candidate_count` 拼原因，不再写成「预检还没跑过」。
+
+
 1. **预检 bars 阶段的 pending 误判已修并实测**：10-27 08:20 那轮跑在 `f9d5b69`（旧构建）上，
    把 10-26 的日线误报成「尚未发布」整段 `skipped`；11:57 用 `01478a2` 手工重跑
    `dependency_preflight`，结果 `bars ok / 17 只 / missing 0`、`metrics ok / 63 只`、
@@ -557,6 +589,16 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
     10-30 补跑的两篇：09-01～10-23（3 只）−1.32%、胜率 50%、4 笔卖出；
     05-06～10-23（10 只）**+4.15%、回撤 9.35%、夏普 0.677、胜率 57.1%、盈亏比 1.67**，
     14 笔订单里 7 笔卖出（3 笔是「回测结束平仓」）—— 这就是修复前后的差别。
+22. **首页体检现在能回答「为什么没有数据」**：`GET /api/scheduler/data-status` 返回
+    `pre_market` / `screening` 的 `data_status`（ok / no_trading_day / 待运行 / no_job_day /
+    failed / 过期）与一句话原因；前端随后接到这条上（`1d3a8bf` 之后）。
+    要验的时机是「哪天 08:50 失败」或「节假日」—— 现在这两种都会显示对应的原因，不再空着。
+    同时 `pre_market_real/sim`、`screening_*` 失败会 10 分钟后自动重试一次；**重试**本身就是
+    新路径，第一次真失败时要看 `scheduled_job_runs` 里是否出现第二条 `attempt=2` 的记录。
+23. **跑测试不再污染生产的 readiness 指纹**（`fd5973b`）：`TARGET_RECORD_PATH` 和
+    `SCHEDULER_DB_PATH` 一样在 `backend/tests/__init__.py` 里指到临时目录；跑完全量后
+    `/health/ready` 应保持 ok。若哪天又 503 且提示「连接了不同的存储目标」，先看
+    `runtime_target.json` 里哪个角色的库名是 `quant_trader_test`。
 
 ## 常用操作
 ```bash
