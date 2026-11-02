@@ -84,7 +84,7 @@
             <td class="num amber">{{ t.stock_code || '-' }}<span v-if="t.stock_name" class="name-inline">{{ t.stock_name }}</span></td>
             <td class="c-opt" style="font-size:13px">{{ t.stock_name || '-' }}</td>
             <td><span :class="t.trans_type==='buy'?'tag-buy':'tag-sell'" class="tag">{{ t.trans_type==='buy'?'买入':'卖出' }}</span></td>
-            <td class="num">{{ t.price ? `¥${t.price.toFixed(4)}` : '-' }}</td>
+            <td class="num">{{ t.price ? fmtPrice(t.price, digitsOf(t.stock_code)) : '-' }}</td>
             <td class="num">{{ t.quantity ?? '-' }}</td>
             <td class="num c-opt">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
             <td class="num" style="color:var(--qt-text-2)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
