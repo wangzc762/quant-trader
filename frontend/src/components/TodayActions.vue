@@ -4,7 +4,7 @@
       <span>◆ 今日待办 · AI 决策清单</span>
       <span class="today-meta">
         <span v-if="data?.analyzed_at" class="num">分析于 {{ data.analyzed_at?.slice(5,16) }}</span>
-        <button class="today-refresh" @click="load" :disabled="loading" data-tip="刷新待办">↻</button>
+        <button class="today-refresh" @click="load" :disabled="loading" :aria-label="loading ? '正在刷新待办' : '刷新待办'" :aria-busy="loading ? 'true' : 'false'" data-tip="刷新待办">↻</button>
       </span>
     </div>
 
@@ -100,7 +100,7 @@
               <span class="tmh-name">{{ selected.item.name }}</span>
               <span class="tmh-tag" :class="selected.cat">{{ catLabel(selected.cat, selected.item) }}</span>
             </div>
-            <button class="ta-close" @click="selected = null">✕</button>
+            <button class="ta-close" @click="selected = null" aria-label="关闭详情">✕</button>
           </div>
 
           <div class="ta-modal-body">

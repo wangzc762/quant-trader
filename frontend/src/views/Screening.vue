@@ -171,7 +171,9 @@
         </thead>
         <tbody>
           <template v-for="(c, i) in candidates" :key="c.code">
-            <tr class="screen-row" :class="{ active: expandedCode === c.code }" @click="toggle(c.code)">
+            <tr class="screen-row" :class="{ active: expandedCode === c.code }" @click="toggle(c.code)"
+                tabindex="0" role="button" :aria-expanded="expandedCode === c.code"
+                @keydown.enter.prevent="toggle(c.code)" @keydown.space.prevent="toggle(c.code)">
               <td class="num hide-sm" style="color:var(--qt-text-2)">{{ String(i+1).padStart(2,'0') }}</td>
               <td class="num amber">{{ c.code }}<span v-if="rowFlag(c)" class="row-flag" :class="rowFlag(c).level">{{ rowFlag(c).text }}</span></td>
               <td>{{ c.name }}</td>
@@ -601,7 +603,10 @@ function onKeydown(e) {
   // 等展开行渲染完再滚，只滚到「能看见」为止，不把页面顶走
   nextTick(() => {
     const row = activeRowEl()
-    if (row) row.scrollIntoView({ block: 'nearest' })
+    if (!row) return
+    // 焦点跟着走：行本身可聚焦（tabindex=0），这里不抢滚动，紧接着用 scrollIntoView 统一保证可见
+    row.focus({ preventScroll: true })
+    row.scrollIntoView({ block: 'nearest' })
   })
 }
 
@@ -740,6 +745,9 @@ function sentimentTag(s) {
 .screen-row { cursor:pointer; transition:background .15s ease; }
 .screen-row:hover,
 .screen-row.active { background:var(--qt-accent-bg); }
+/* 键盘聚焦必须看得见：行可 tabindex 聚焦，光有 aria 不够 */
+.screen-row:focus { outline:none; }
+.screen-row:focus-visible { outline:2px solid var(--qt-accent); outline-offset:-2px; background:var(--qt-accent-bg); }
 .recommend { min-width:112px; }
 .recommend small { display:block;margin-top:2px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs); }
 .recommend.disabled { color:var(--qt-text-2); }

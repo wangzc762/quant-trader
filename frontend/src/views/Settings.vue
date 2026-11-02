@@ -122,6 +122,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.top_n" min="1" max="50" />
                 <span class="unit">只</span>
               </div>
+              <p v-if="numErrors.top_n" class="num-err">{{ numErrors.top_n }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="点击深度选股时连续执行几轮，轮数越多越稳但耗时越长；中间轮次不落库">深度分析轮数</label>
@@ -129,6 +130,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.deep_rounds" min="2" max="10" />
                 <span class="unit">轮</span>
               </div>
+              <p v-if="numErrors.deep_rounds" class="num-err">{{ numErrors.deep_rounds }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="每次盘前分析最多对多少只选股候选做 AI 深度分析（按评分取前 N；持仓标的不受限制、全部分析）">深度分析上限</label>
@@ -136,6 +138,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.deep_analyze_limit" min="1" max="20" />
                 <span class="unit">只</span>
               </div>
+              <p v-if="numErrors.deep_analyze_limit" class="num-err">{{ numErrors.deep_analyze_limit }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="同时分析几只标的（1=串行）。单只 ETF 深度分析约 7 分钟，15 只候选 2 路要 50 分钟、会跨过开盘；上限 8 路">分析并行数</label>
@@ -143,6 +146,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.analyze_parallel" min="1" max="8" />
                 <span class="unit">路</span>
               </div>
+              <p v-if="numErrors.analyze_parallel" class="num-err">{{ numErrors.analyze_parallel }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="本轮预算 = 可用现金 × 此比例。单标总持仓上限 = 账户总资产 × 「单标最大仓位」（风控页），不再是按可用现金">建议资金占比（本轮预算）</label>
@@ -150,6 +154,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.deploy_cash_pct_pct" min="5" max="100" step="5" />
                 <span class="unit">%</span>
               </div>
+              <p v-if="numErrors.deploy_cash_pct_pct" class="num-err">{{ numErrors.deploy_cash_pct_pct }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="成交额门槛（万元），过滤交投不活跃的标的">成交额门槛</label>
@@ -157,10 +162,12 @@
                 <input class="cfg-input" type="number" v-model.number="screening.min_amount_wan" min="100" step="100" />
                 <span class="unit">万</span>
               </div>
+              <p v-if="numErrors.min_amount_wan" class="num-err">{{ numErrors.min_amount_wan }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="量比 = 当日成交量 / 近5日均量，大于1表示放量">量比门槛</label>
               <input class="cfg-input" type="number" v-model.number="screening.min_volume_ratio" min="0.5" max="10" step="0.1" />
+              <p v-if="numErrors.min_volume_ratio" class="num-err">{{ numErrors.min_volume_ratio }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="涨幅上限，过滤涨停板，避免追高">涨幅上限</label>
@@ -168,6 +175,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.max_pct_chg" min="0" max="10" step="0.5" />
                 <span class="unit">%</span>
               </div>
+              <p v-if="numErrors.max_pct_chg" class="num-err">{{ numErrors.max_pct_chg }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="跌幅下限，过滤深跌标的">跌幅下限</label>
@@ -175,6 +183,7 @@
                 <input class="cfg-input" type="number" v-model.number="screening.min_pct_chg" min="-20" max="0" step="0.5" />
                 <span class="unit">%</span>
               </div>
+              <p v-if="numErrors.min_pct_chg" class="num-err">{{ numErrors.min_pct_chg }}</p>
             </div>
           </div>
 
@@ -538,6 +547,55 @@ const currentApiKey = ref('')
 const showKey   = ref(false)
 
 const currentKeyMasked = computed(() => apiKeys.value[llm.value.provider] || '')
+
+// 数字字段就地校验：后端 routes.py 的 settings 模型只有 Optional[int/float]，
+// 没有 Field(ge=, le=) 约束，所以范围对齐「页面既有 input min/max」与后端
+// 实际夹取（scheduler.py:442 把 analyze_parallel 夹在 1–8）；没有上下限的
+// 字段（min_amount_wan）只要求 > 0。返回 {字段: 中文提示}，空对象即全部合法。
+const numErrors = computed(() => {
+  const err = {}
+  const sc = screening.value
+  const rk = risk.value
+  const isNum = v => typeof v === 'number' && Number.isFinite(v)
+  const intRange = (v, min, max) => {
+    if (!isNum(v)) return '请填写有效数字'
+    if (!Number.isInteger(v)) return `需为 ${min}–${max} 的整数`
+    if (v < min || v > max) return `需在 ${min}–${max} 之间`
+    return ''
+  }
+  const range = (v, min, max) => {
+    if (!isNum(v)) return '请填写有效数字'
+    if (v < min || v > max) return `需在 ${min}–${max} 之间`
+    return ''
+  }
+  const positive = v => {
+    if (!isNum(v)) return '请填写有效数字'
+    if (v <= 0) return '需大于 0'
+    return ''
+  }
+  const check = (field, msg) => { if (msg) err[field] = msg }
+
+  check('top_n',              intRange(sc.top_n, 1, 50))
+  check('deep_rounds',        intRange(sc.deep_rounds, 2, 10))
+  check('deep_analyze_limit', intRange(sc.deep_analyze_limit, 1, 20))
+  check('analyze_parallel',   intRange(sc.analyze_parallel, 1, 8))
+  check('deploy_cash_pct_pct', range(sc.deploy_cash_pct_pct, 5, 100))
+  check('min_amount_wan',     positive(sc.min_amount_wan))
+  check('min_volume_ratio',   range(sc.min_volume_ratio, 0.5, 10))
+  check('max_pct_chg',        range(sc.max_pct_chg, 0, 10))
+  check('min_pct_chg',        range(sc.min_pct_chg, -20, 0))
+
+  check('max_position_pct_pct',   range(rk.max_position_pct_pct, 5, 100))
+  check('max_stocks',             intRange(rk.max_stocks, 1, 30))
+  check('min_confidence_pct',     range(rk.min_confidence_pct, 50, 99))
+  check('max_daily_loss_pct_pct', range(rk.max_daily_loss_pct_pct, 1, 20))
+  check('stop_loss_pct_pct',      range(rk.stop_loss_pct_pct, 3, 30))
+  check('take_profit_pct_pct',    range(rk.take_profit_pct_pct, 5, 200))
+  // ATR 字段只在对应模式展开时才校验：隐藏起来的旧值不该拦住保存
+  if (rk.position_mode === 'atr')  check('atr_risk_pct_pct', range(rk.atr_risk_pct_pct, 0.5, 5))
+  if (rk.stop_loss_mode === 'atr') check('atr_stop_multiplier', range(rk.atr_stop_multiplier, 1, 5))
+  return err
+})
 
 // 监控列表 / 选股标的类型：标签与颜色统一来自 utils/instrumentType.js
 // （选股列表比监控列表少"港股通"，因为 AkShare A 股接口不含港股）
