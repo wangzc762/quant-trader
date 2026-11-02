@@ -58,6 +58,8 @@
         <span class="ws-time">{{ currentTime }}</span>
         <div class="ws-actions">
         <button class="theme-btn" @click="toggleNotify"
+                :aria-label="notifyEnabled ? '分析完成桌面通知：已开启' : '分析完成桌面通知：已关闭'"
+                :aria-pressed="notifyEnabled ? 'true' : 'false'"
                 :title="notifyEnabled ? '分析完成桌面通知：开' : '分析完成桌面通知：关'">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M18 8a6 6 0 1 0-12 0c0 7-2 8-2 8h16s-2-1-2-8M10.3 20a2 2 0 0 0 3.4 0" />
