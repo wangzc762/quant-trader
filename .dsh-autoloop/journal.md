@@ -1350,3 +1350,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 未发现需要当场修的问题；`sweep36.js` 留作后续轮次的通用回归探针（比逐页截图快，覆盖暗亮两套）。
 - 下一轮优先级：①`/backtest` 指标卡与历史表的 `%` 仍手拼，统一到 `fmtPct`；②`TodayActions` 余额文案与 `format.js` 口径对齐；
   ③`fmtPct` 默认参数补单测（当前只测显式 1 位）；④`/orders` 成交价与 `/positions` 现价小数位统一（ETF 3 位、股票 2 位）。
+
+
+## 第 37 轮 · analyze（2026-11-02 20:2x）
+
+- 目标：把第 35/36 轮留下的「百分比手拼、价格位数不一致」收干净。只读扫描结论（`.tmp_ops/scan37.txt`）：
+  1. **`frontend/src/components/TodayActions.vue`（344 行）手拼最多**：`:33` `{{ a.pnl_pct }}%`（原样输出，可能是 `-6.93` 也可能是 `-6.930000000000001`）、`:47` `Math.round(probability*100)%`、`:50` `Math.round(confidence*100)%`、`:52` `money(final_amount)`（本地函数用 `maximumFractionDigits:0`，无千分位、四舍五入到元）、`:69` `现价 ¥{{ a.price }} · 止损线 ¥{{ a.stop_line }}`（无精度、无千分位）、`:70` `{{ a.gap_pct }}%`、`metrics()` 里 `:235/:236` `Math.round(confidence*100)+'%'` 与 `risk_score*100+'/100'`、`:243/:249` `a.pnl_pct+'%'`、`:248` `a.gap_pct+'%'`、`:238/:244/:246/:247` 手拼 `'¥' + 数值`。
+  2. **`frontend/src/views/Positions.vue`（284 行）**：`:51/:52` 成本价/现价 `toFixed(2)`（ETF 应 3 位）、`:91/:92` 实盘 `toFixed(4)`、`:96/:97` 成本价与涨跌幅手拼、`:248` 本地又写了一份 `fmtPct`（`toFixed(2)`），与 `utils/format.js` 重复。
+  3. **`frontend/src/views/Backtest.vue`（736 行）**：`:550/:551` 规则提示 `Math.round(stop_loss_pct*100)%`、止盈同理；图表轴/提示（`:631/:634/:594/:598`）是 canvas 内的数字，保持不动。
+  4. **`frontend/src/views/Orders.vue`（200 行）**：价格已用 `fmtPrice(o.price, digitsOf(code))`；剩 `:60/:61/:90` 佣金/印花税 `toFixed(2)` 手拼 `¥`。
+- 单位陷阱（务必保留语义）：`confidence`、`umpire.probability`、`win_ratio` 是 **0~1 比例**；`pnl_pct`、`gap_pct`、`change_pct`、`stop_loss_pct`、`take_profit_pct` 是 **百分数数值**（-6.93 表示 -6.93%）。格式化时前者直接 `fmtPct(v)`，后者 `fmtPct(v/100)`。
+- 并行拆分（4 个 worker，文件互不重叠，均只改自己文件、不跑 git/构建）：
+  - W1 · `frontend/src/components/TodayActions.vue` · 全部手拼换成 `fmtPct/fmtSignedPct/fmtMoney/fmtPrice/fmtNum`（价格用 `fmtPrice(v, digitsOf(a.code))`，金额用 `fmtMoney(v, 0)` 保留「到元」口径）。
+  - W2 · `frontend/src/views/Positions.vue` · 两处价格走 `fmtPrice(..., digitsOf(code))`、实盘行同样按代码位数、`change_pct` 用 `fmtSignedPct(v/100)`、删除本地 `fmtPct` 改导入。
+  - W3 · `frontend/src/views/Backtest.vue` · `:550/:551` 改 `fmtPct(stop_loss_pct, 1)` / `fmtPct(take_profit_pct, 1)`，并复查同文件其它 `+'%'`。
+  - W4 · `frontend/src/views/Orders.vue` + `frontend/tests/format.test.js` · 佣金/印花税改 `fmtMoney`；补 3 条用例（`fmtPct` 默认 2 位、`digitsOf` 未知代码回落 2、`fmtSignedPct` 正负号）。
+- 验收口径：`npm test` 全绿；`sweep36.js` 48 次加载 `bad=[]`；`/` 与 `/positions` 的浮层/表格里不出现 `-6.930000000000001` 这类长小数。
