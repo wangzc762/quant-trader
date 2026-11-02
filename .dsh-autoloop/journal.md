@@ -727,3 +727,41 @@ ERRORS none
 | 我 · 交易/日志页 | `frontend/src/views/Trade.vue`、`frontend/src/views/Logs.vue` | 12 处 v2 rgba → token；首页之外统一构建/部署/截图 |
 
 **下一轮候选**：①`Reconcile.vue`/`ToastHost.vue`/`Backtest.vue`/`Dashboard.vue` 剩余 10 处 v2 rgba ②`/screening` 390 详情面板探测 ③`package.json` 删 EP 依赖 ④App.vue 兼容垫片瘦身（等上面迁移完）。
+
+## 第 21 轮 · 优化（首页图表异步化 + 5 个页面换色，commit `32bb057`）
+
+**1. 首页图表异步（A · `frontend/src/views/Dashboard.vue`）**
+- `NavChart`/`RealChart` 改 `defineAsyncComponent({ loader, loadingComponent, delay:150, timeout:15000 })`；
+  外层 div 加 `.chart-box{height:232px}`（200 内容 + 上下 16 padding）防异步期塌陷；`ChartLoading` 是 `h('div',{class:'chart-loading'},'加载图表…')`。
+- 构建：入口 `index-*.js 199.68KB`；ECharts 变成独立 `index-*.js 480KB`（不再进入口）。
+- 生产实测 waterfall（`timing21.js`）：
+  `
+  86→125   40ms index-CS1PnEx9.js      ← 入口
+  86→746  660ms css2?family=…          ← Google Fonts CSS（阻塞！）
+  785→817  32ms Dashboard-CurRkiId.js  ← 路由 chunk
+  785→885 100ms index-DdI9ZgFN.js      ← ECharts（异步，DOMContentLoaded 之后才拉）
+  NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
+  `
+  → 首屏不再阻塞在 ECharts；但**新发现**：`fonts.googleapis.com` 的 CSS 是 render-blocking 的，
+  本次 660ms、之前几次偶然到 3s（国内网络抖动）——**这是下一个真正该修的瓶颈**（下一轮：`media="print" onload` 或自托管字体）。
+
+**2. 换色（B/C/D + 我）：5 个文件、217 处旧引用**
+| 文件 | 旧变量名 | v2 硬编码 | 备注 |
+|---|---|---|---|
+| `Settings.vue` | 60 | 6 → color-mix | green→`--qt-ok`（健康语义），amber 中 3 处预警→`--qt-warn` |
+| `Stats.vue` | 48 | CSS 1 → color-mix | **script 里 8 处 ECharts option 颜色保留**（改调色板属另一单）；顺带修 `var(--line)` 未定义导致 `.exec-chip` 边框被整条丢弃 |
+| `StrategyBuilder.vue` | 49 | 6 → color-mix | `.ic-blocked` 红→`--qt-warn`；`.btn-del:hover`→`--qt-danger` |
+| `Trade.vue` | — | 8 → color-mix | 买红/卖绿走 `--qt-up/--qt-down` |
+| `Logs.vue` | — | 4 + sim 蓝 `#5b8def` | 模拟徽标改 `--qt-info` |
+
+- 五个文件改完 grep：`--text-dim|--amber|--border|--green|--red|--text\\b` 全 0；CSS 内 v2 rgba 全 0。
+- 亮色 390 `/`、`/settings`、`/stats` 均 `docW=390`、`pageErrors=0`；暗色 1600 三页截图目视正常（图表、按钮、开关都在）。
+
+**3. 剩余 v2 硬编码（下一轮清）**
+`Stats.vue` script 8 处（ECharts option，需改走 `useChartPalette`）、`TodayActions.vue` 14、`Reconcile.vue` 4、`ToastHost.vue` 2、`Backtest.vue` 2、`Dashboard.vue` 2。
+
+**下一轮优先级**
+1. **Google Fonts 阻塞首屏**（660ms~3s 抖动）：`index.html` 改成非阻塞加载或自托管 woff2。
+2. 剩余 v2 硬编码 32 处（含 Stats 图表 option 走 palette）。
+3. `/screening` 390 详情面板探测。
+4. `package.json` 删 EP 依赖；`App.vue` 兼容垫片在全部迁移完后瘦身。
