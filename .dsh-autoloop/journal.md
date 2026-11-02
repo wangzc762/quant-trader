@@ -1655,3 +1655,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/trade` 拦截 `/api/portfolio` 造「512480 300 股 available=0」→ 选中后显示「可卖 0 股：今日买入的股份 T+1 后才能卖出」。
 - 回归：`npm test` 78 pass / 0 fail；build 7.22s。
 - 下一轮优先级：①`/trade` 卖出成功后的提示重置（现在卖完 `sell.code` 清空、提示会回到「请先选择要卖出的持仓」，略吵）；②把「宽度矩阵 + 三态」这些探针整理成一份 `docs/dev-notes.md`（探针不入库，但口径值得记）；③明早 07:30/08:20/08:50 三处数据链路复查。
+
+
+## 第 53 轮 · optimize + test（2026-11-02 22:5x）
+
+- 四路并行（上线 `8413b52`）：
+  1. W1 `frontend/src/views/Trade.vue`：成交后把 `buyTouched/sellTouched` 复位，表单回到「安静」态。**关键细节**：两个 watch 必须加 `flush:'sync'`，否则 pre-flush 回调会在复位后同一 tick 再把它置回 true（worker 用 vue 运行时验证过两条路径）。
+  2. W2 新建 `docs/dev-notes.md`（307 行）：三条硬规矩（edit 不用 Set-Content、format.js 唯一口径、instrumentType.js 唯一色表）、断点实测表、验收手法、三处误判（/logs、ECharts canvas、Element Plus）、测试与部署。核对时发现 **`hide-xs` 实际是 ≤640、与 `hide-sm` 完全等价**（`frontend/src/App.vue:750-751`），全仓没有 480 档 —— 这是下一轮该清的重复。
+  3. W3 新增 `frontend/src/components/ErrorBoundary.vue`（149 行，`onErrorCaptured` 返回 false 截断冒泡 + 卡片 + 重新加载），`App.vue` 包住 `<router-view>`，`main.js` 加 `app.config.errorHandler` 只记录。
+  4. W4 把 Stats 的快照相对时间抽到 `frontend/src/utils/time.js`（`agoText/isStale/snapshotTs`），配 15 条单测（注入 `now`，覆盖 59.999s、整 60 分钟、23:59:59、恰好 2 天 vs 2 天零 1 分钟、Z/±hh:mm/纯日期/未来/垃圾串）；差分测试 4044 组 `diffs=0`，行为与旧内联实现完全一致。
+- 生产验证（8090）：
+  - `/stats` 重构后仍显示「快照 6 小时前」（`.review-ago` 中性色）。
+  - **ErrorBoundary 真的能兜住**：拦截 `/api/orders` 返回 `{"orders":123}`（对象当数组用）→ 页面只替换出「这个模块渲染出错」卡片，顶栏/侧栏/其它模块照常可用；`/logs`、`/screening`、`/stats` 喂脏数据则被各自的空值保护吃掉，不崩 —— 说明兜底层没误伤。
+- 回归：`npm test` **93 pass**（78 + 15）；`npm run build` 6.86s。
+- 下一轮优先级：①`hide-xs`(≤640) 与 `hide-sm` 重复，统一或补真实 480 档（先 grep 使用点）；②ECharts canvas 里的 `color-mix(..., var(--qt-*))` 是无效值（`Stats.vue:629/650/680`、`PieChart.vue:42`），canvas 不解析 CSS 变量，要换成 `#RRGGBBAA`；③明早 07:30/08:20/08:50 三处数据链路复查。
