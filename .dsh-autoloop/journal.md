@@ -1139,3 +1139,31 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 2. `/trade` 手机端：费用块在 390 下可折叠，减少首屏滚动。
 3. `frontend/tests` 再补 2–3 个纯函数用例（日期格式化、金额格式化）。
 4. 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
+
+## 第 30 轮 · test（2026-11-02 19:22）
+
+### 真实输出
+- **60 次整页加载**（15 条路由 × 暗/亮 × 390/1600，生产 8090 `c40a3ff`）：`sweep bad= []` ——
+  无横向溢出、无 `NaN`/`undefined` 文案、`pageerror` 为 0（含 404 页）。
+- **首页统计带**：`390 → 2 列 / 19px`、`768 → 2 列 / 20px`、`1100 → 4 列 / 19px`、`1600 → 4 列 / 23px`，
+  `docW` 均等于视口。列数确实由 CSS 的 `.stat-strip--real` 与 `@media (1025–1280)` 决定（内联样式已删）。
+- **日志跳转**：搜索 `INFO` 命中 10 处，点「下一处」后计数 `第 1 / 共 10 处` → `第 2 / 共 10 处`，
+  `.console` 的 `scrollTop 0 → 6980`，**100ms 内完成**（改前 smooth 要约 1.2s）。
+- **选股标签**：Range 测量 7 个标签 `textW == 内宽`（如 `布林线均值回归` 75/75、`RSI/StochRSI` 64/64），
+  `allFit: true`，`docW=390`。
+- 前端单测 `npm test`：`tests 9 / pass 9 / fail 0`；`npm run build` 2.94s。
+
+### 未做（有意）
+- 后端容器全量测试本轮没跑：本轮只改前端 4 个文件 + package.json，后端零改动；上一轮（`e4f6b99`）跑过 1944 tests OK。
+
+### 一处测量坑（第三次遇到，记下来）
+- 找滚动容器要从 `.log-line` 往上走，直到 `scrollHeight > clientHeight`；`/logs` 的滚动容器是 `.console`，
+  不是 `body` 或包住日志的 `div`。
+- 判断「文字被裁」看文本 Range 的宽度（`document.createRange().getBoundingClientRect()`），
+  不要信 flex 容器的 `scrollWidth`。
+
+### 下一轮优先级
+1. `/stats`：小样本胶囊与口径浮层联动（点胶囊展开对应说明）。
+2. `/trade` 手机端：费用块可折叠，缩短首屏。
+3. `frontend/tests` 再补纯函数用例（日期/金额格式化）。
+4. 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
