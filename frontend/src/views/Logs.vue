@@ -54,14 +54,15 @@
           <div class="toolbar-right">
             <div class="search-wrap">
               <input class="console-search" v-model="search" placeholder="搜索日志..."
+                     aria-label="搜索日志"
                      @keydown.enter.prevent="onSearchEnter" />
               <span v-if="search.trim()" class="search-count num">
                 <template v-if="hitLines.length">第 {{ hitPos + 1 }} / 共 {{ hitLines.length }} 处</template>
                 <template v-else>共 0 处</template>
               </span>
-              <button type="button" class="search-nav" title="上一处（Shift+Enter）"
+              <button type="button" class="search-nav" aria-label="上一处命中" title="上一处命中"
                       :disabled="!hitLines.length" @click="jumpHit(-1)">↑</button>
-              <button type="button" class="search-nav" title="下一处（Enter）"
+              <button type="button" class="search-nav" aria-label="下一处命中" title="下一处命中"
                       :disabled="!hitLines.length" @click="jumpHit(1)">↓</button>
             </div>
             <label class="auto-scroll" data-tip="有新日志时自动滚到底部">

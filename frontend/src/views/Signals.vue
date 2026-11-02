@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div ref="rootEl">
     <div class="page-header">
       <div>
         <div class="page-title">信号<span class="page-kicker">SIGNALS</span></div>
@@ -61,7 +61,9 @@
         </tr></thead>
         <tbody>
           <template v-for="s in g.signals" :key="s.id">
-            <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)">
+            <tr class="signal-row" :class="{ active: expandedId === s.id }" @click="toggle(s.id)"
+                tabindex="0" role="button" :aria-expanded="expandedId === s.id"
+                @keydown.enter.prevent="toggle(s.id)" @keydown.space.prevent="toggle(s.id)">
               <td class="num hide-sm" style="color:var(--qt-text-2);font-size:var(--qt-fs-2xs)">{{ s.created_at }}</td>
               <td class="num amber">{{ s.stock_code }}</td>
               <td style="max-width:80px" :data-tip="`${s.candidate_name || s.holding_name || ''}${s.instrument_type ? ' · ' + typeLabel(s.instrument_type) : ''}`">{{ s.candidate_name || s.holding_name || '-' }}</td>
@@ -208,6 +210,7 @@
                       <small>{{ s.umpire.reason }}</small>
                     </div>
                   </div>
+                  <div class="detail-hint">↑ / ↓ 切换信号 · Esc 收起</div>
                 </div>
               </td>
             </tr>
@@ -220,7 +223,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, defineAsyncComponent, h } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 
@@ -259,6 +262,7 @@ const filterRisk   = ref('')   // '' | pass | block
 const modeStore  = useModeStore()
 const expandedId = ref(null)
 const collapsed  = ref({})     // { batchKey: true } 折叠状态
+const rootEl     = ref(null)   // 页面根节点，键盘导航只在它里面找 .signal-row
 
 // 裁判标签：老台账里 probability 可能缺失（只有 verdict/reason），
 // 之前直接乘 100 会渲染成「⚖ NaN%」
@@ -283,7 +287,14 @@ const riskOpts = [
   { v: '', l: '全部' }, { v: 'pass', l: '通过' }, { v: 'block', l: '拦截' },
 ]
 
-onMounted(load)
+onMounted(() => {
+  load()
+  // 键盘导航只在本页挂载期间生效：onUnmounted 里就摘掉，不泄漏到其它路由
+  window.addEventListener('keydown', onKeydown)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
 watch(() => modeStore.mode, load)
 
 async function load() {
@@ -331,6 +342,65 @@ const groups = computed(() => {
 })
 
 function toggleBatch(key) { collapsed.value[key] = !collapsed.value[key] }
+
+// ── 键盘导航：↑/↓ 在可见信号行之间移动焦点（详情开着时详情跟随），Esc 收起 ──
+// 遍历顺序 = 批次分组后的 DOM 顺序；折叠批次跳过，与页面看到的行一致
+const visibleSignals = computed(() => groups.value
+  .filter(g => !collapsed.value[g.key])
+  .flatMap(g => g.signals))
+
+function isTypingTarget(el) {
+  return !!(el && typeof el.closest === 'function' && el.closest('input, select, textarea, [contenteditable]'))
+}
+
+// 折叠批次靠 v-show 隐藏、行还留在 DOM 里，只取真的渲染出来的行
+function visibleRows() {
+  if (!rootEl.value) return []
+  return [...rootEl.value.querySelectorAll('.signal-row')].filter(el => el.offsetParent !== null)
+}
+
+// 锚点：有展开详情就用展开行，否则用焦点所在行；两者都没有就把方向键留给页面滚动
+function currentRowIndex(rows) {
+  if (expandedId.value != null) {
+    const i = visibleSignals.value.findIndex(s => s.id === expandedId.value)
+    if (i !== -1) return i
+  }
+  const el = document.activeElement
+  const row = el && typeof el.closest === 'function' ? el.closest('.signal-row') : null
+  return row ? rows.indexOf(row) : -1
+}
+
+function onKeydown(e) {
+  // Ctrl/⌘/Alt 组合键留给浏览器
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  // 输入框、下拉、可编辑区域里的按键不抢（含 Esc，和选股页一致）
+  if (isTypingTarget(e.target)) return
+
+  if (e.key === 'Escape') {
+    if (expandedId.value == null) return
+    expandedId.value = null
+    return
+  }
+
+  const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0
+  if (!step) return
+  const rows = visibleRows()
+  const i = currentRowIndex(rows)
+  if (i === -1) return
+  const next = i + step
+  // 边界（第一条再↑ / 最后一条再↓）停住：按键照样吃掉，免得整页跟着滚
+  e.preventDefault()
+  if (next < 0 || next >= rows.length) return
+
+  const target = rows[next]
+  // 详情开着就跟着走；没开就只移动焦点，回车/空格再展开
+  if (expandedId.value != null) expandedId.value = visibleSignals.value[next]?.id ?? null
+  // 等展开行换完再定位：只滚到「能看见」为止，不把页面顶走
+  nextTick(() => {
+    target.focus({ preventScroll: true })
+    target.scrollIntoView({ block: 'nearest' })
+  })
+}
 
 const actionTag = a => ({ '买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold' }[a]||'tag-hold')
 // 置信度只是「模型有多确定」，低分不是危险信号，用红色会和涨色撞
@@ -409,6 +479,8 @@ const actionAdvice = a => {
 .signal-row.active { background:var(--qt-accent-bg); }
 .detail-row td { padding:0;border-top:none;background:var(--qt-surface-weak); }
 .detail-panel { display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;padding:18px 20px;border-top:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line); }
+/* 键盘提示：放详情内容末尾，颜色/字号走现有 token，不新增全局样式 */
+.detail-hint { grid-column:1 / -1;color:var(--qt-text-3);font-size:var(--qt-fs-2xs);line-height:1.5; }
 .detail-title { display:flex;align-items:center;gap:10px;margin-bottom:12px;font-weight:700; }
 .detail-title .time { margin-left:auto;color:var(--qt-text-2);font-family:var(--qt-font-num);font-size:var(--qt-fs-2xs);font-weight:400; }
 .section-label { margin-bottom:8px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs);font-family:var(--qt-font-num);letter-spacing:1px;text-transform:uppercase; }

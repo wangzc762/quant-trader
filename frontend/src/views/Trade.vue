@@ -286,6 +286,7 @@ import { useToastStore } from '../stores/toast'
 import { api } from '../api'
 import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
 import { fmtMoney, fmtPrice, fmtSignedMoney, fmtSignedPct } from '../utils/format.js'
+import { holdingOptions, sellPayload, validateSell } from '../utils/trade.js'
 
 const toast = useToastStore()
 
@@ -360,22 +361,14 @@ function sellKey() { if (!sellIdemKey) sellIdemKey = newIdemKey(); return sellId
 const simPositions  = computed(() => store.portfolio?.positions || [])
 const realHoldings  = ref([])
 
-const sellHoldings = computed(() => {
-  if (isSim.value) {
-    return simPositions.value.map(p => ({
-      code: p.stock_code, name: p.stock_name || p.stock_code,
-      quantity: p.quantity, available: p.available,
-      cost: p.cost_price, price: p.current_price,
-      pnlPct: p.profit_pct * 100,
-    }))
-  }
-  return realHoldings.value.map(h => ({
-    code: String(h.stock_code), name: h.stock_name || h.stock_code,
-    quantity: h.count || 0, available: h.count || 0,
-    cost: h.avg_cost || 0, price: h.current_price,
-    pnlPct: h.change_pct || 0,
-  }))
-})
+// 模拟盘 cost_price/available 与实盘 avg_cost/count 的字段差异收在 utils/trade.js，
+// 这里只决定数据源；映射口径与单测在同一个文件里，改一处就能一起验。
+const sellHoldings = computed(() =>
+  holdingOptions(
+    isSim.value ? simPositions.value : realHoldings.value,
+    isSim.value ? 'sim' : 'real',
+  )
+)
 
 const selectedHolding = computed(() =>
   sellHoldings.value.find(h => h.code === sell.value.code)
@@ -429,8 +422,13 @@ const sellCost = computed(() => {
 })
 
 const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
-const canSell = computed(() => sell.value.code && sell.value.quantity > 0 &&
-  sell.value.price > 0 && (selectedHolding.value?.available || 0) >= sell.value.quantity)
+// 禁用条件不变：先选了持仓，再校验数量（非空/正数/不超可卖）与价格
+const sellCheck = computed(() => validateSell({
+  quantity: sell.value.quantity,
+  available: selectedHolding.value?.available || 0,
+  price: sell.value.price,
+}))
+const canSell = computed(() => !!sell.value.code && sellCheck.value.ok)
 
 onMounted(async () => {
   narrowMq = window.matchMedia('(max-width: 640px)')
@@ -573,13 +571,13 @@ async function executeSell() {
     const res = await fetch('/api/trade/sell', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: JSON.stringify(sellPayload({
         code: sell.value.code,
         quantity: sell.value.quantity,
         price: sell.value.price,
         mode: modeStore.mode,
-        idempotency_key: sellKey(),         // 同笔重试复用，成功后自动换新键
-      })
+        idempotencyKey: sellKey(),          // 同笔重试复用，成功后自动换新键
+      }))
     })
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')

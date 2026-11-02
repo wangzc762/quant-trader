@@ -93,7 +93,25 @@
           </transition>
         </span>
       </div>
-      <div class="chart-wrap" style="height:auto" v-if="review.available">
+      <!-- 三态按顺序判定：加载中 → 失败（带重试）→ 有数据 / 空态。
+           以前失败被 catch 吞掉，卡片只剩「暂无复盘数据」一片空白，读者无法自救 -->
+      <div v-if="loading" class="empty-state state-loading">
+        <div class="empty-icon">◷</div>
+        <p class="empty-title">加载中…</p>
+        <p class="empty-hint">正在拉取信号复盘数据</p>
+      </div>
+      <div v-else-if="loadError && !review.available" class="empty-state state-error" role="alert">
+        <div class="empty-icon">!</div>
+        <p class="empty-title">复盘数据加载失败</p>
+        <p class="empty-hint state-error-msg" :title="loadError">{{ loadError }}</p>
+        <button type="button" class="btn btn-ghost btn-sm state-retry" @click="load">重试</button>
+      </div>
+      <!-- 有旧数据但本次刷新失败：不遮数据，只在上方提示，给一条自救路径 -->
+      <p v-if="loadError && review.available" class="stale-warn" role="status">
+        本次刷新失败，显示的是上次数据（{{ loadError }}）
+        <button type="button" class="btn btn-ghost btn-sm" @click="load">重试</button>
+      </p>
+      <div class="chart-wrap" style="height:auto" v-else-if="review.available">
         <!-- 几句结论：数字再多，读者也是先想知道「这说明什么」 -->
         <ul class="lessons" v-if="(review.lessons || []).length">
           <li v-for="(l, i) in review.lessons" :key="i" :class="'lesson-' + (l.tone || 'info')">
@@ -318,6 +336,11 @@ const summary = ref({})
 const review  = ref({})
 const corr    = ref({})
 const refreshing = ref(false)
+// 复盘卡的三态：loading（整轮拉取中）/ loadError（失败）/ 无数据。
+// loadError 只存一行摘要（e.message 或后端 detail），不存堆栈 —— 错误块要能塞进 390px 卡片。
+// loading 初始为 true：组件挂载就 load()，先显示「加载中…」比先闪一下「暂无复盘数据」更诚实。
+const loading   = ref(true)
+const loadError = ref('')
 
 // 「口径 ?」浮层：全页只有一个开关，helpOpen 存的是「当前展开的是哪一块口径」——
 // 'review'（信号复盘卡）/ 'blocked'（风控拦截块，它是复盘卡里的子块，口径文案不同）/ ''（全关）。
@@ -457,8 +480,20 @@ watch(() => store.priceUpdateTs, () => { load() })
 // 切换模拟/实盘时换数据源（模拟读 SQLite 台账，实盘读 MySQL 账户）
 watch(() => modeStore.mode, () => { load() })
 
+// 错误摘要：优先后端 detail（FastAPI 的 detail 有时是对象），否则 e.message；
+// 压成一行并截断，错误块里只放「为什么失败」，不把整段响应体 / 堆栈铺进卡片。
+const errBrief = e => {
+  const d = e && e.response && e.response.data && e.response.data.detail
+  const raw = typeof d === 'string' && d.trim() ? d : ((e && e.message) || '')
+  const line = String(raw).replace(/\s+/g, ' ').trim()
+  if (!line) return '请求失败（未返回错误信息）'
+  return line.length > 120 ? `${line.slice(0, 120)}…` : line
+}
+
 async function load() {
   refreshing.value = true
+  loading.value = true
+  loadError.value = ''
   try {
     const res = isReal.value
       ? await api.getRealStats(days.value)     // 实盘：MySQL 账户
@@ -466,10 +501,24 @@ async function load() {
     const data = res.data || {}
     daily.value = data.daily || []
     summary.value = data.summary || {}
-  } catch {} finally {
+  } catch (e) {
+    // 失败不清空已有数据：错误态由复盘卡统一展示，图表保留上一次成功的结果
+    loadError.value = errBrief(e)
+  } finally {
     refreshing.value = false
   }
-  api.getSignalsReview().then(r => { review.value = r.data || {} }).catch(() => {})
+  // 复盘数据是这张卡的主角：以前 .catch(() => {}) 把失败静默吞掉，
+  // 卡片只会一直停在「暂无复盘数据」，读者分不清「真的没数据」和「接口挂了」。
+  // 现在等它落地：失败写进 loadError（stats 已失败时保留先到的错误），卡片走错误态。
+  try {
+    const r = await api.getSignalsReview()
+    review.value = r.data || {}
+  } catch (e) {
+    review.value = {}
+    if (!loadError.value) loadError.value = errBrief(e)
+  } finally {
+    loading.value = false
+  }
   api.getCorrelation().then(r => { corr.value = r.data || {} }).catch(() => {})
 }
 
@@ -611,6 +660,28 @@ const cumPnlOption = computed(() => {
 .chart-wrap .review-grid { height:auto; }
 .empty-sub { margin-top:10px;font-size:11.5px;color:var(--qt-text-2);letter-spacing:.5px;opacity:.8; }
 .review-stamp { font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
+
+/* 复盘卡三态：全局 .empty-state 已给内边距 / 居中 / 灰字，这里只补错误态的配色与换行约束。
+   错误摘要可能是 axios 的「Request failed with status code 500」或后端 detail，
+   一律允许在任意位置断行（overflow-wrap:anywhere），390px 下不撑出横向滚动 */
+.state-error .empty-icon { color:var(--qt-warn);font-size:15px;font-weight:700; }
+.state-error .empty-title { color:var(--qt-warn); }
+.state-error .state-error-msg {
+  margin:0 auto 14px;padding:0 2px;
+  font-family:var(--qt-font-ui);font-size:12px;line-height:1.7;letter-spacing:0;
+  color:var(--qt-text-2);
+  white-space:normal;overflow-wrap:anywhere;word-break:break-word;
+}
+.state-retry { margin:0 auto; }
+/* 有旧数据但刷新失败：一行提示，不遮数据 */
+.stale-warn {
+  margin:0 0 10px;padding:8px 12px;border-radius:var(--qt-radius-md);
+  border:1px solid color-mix(in srgb, var(--qt-warn) 30%, transparent);
+  background:color-mix(in srgb, var(--qt-warn) 8%, transparent);
+  font-family:var(--qt-font-ui);font-size:12px;line-height:1.6;color:var(--qt-text-2);
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+}
+.stale-warn .btn { padding:2px 10px;font-size:11.5px; }
 
 /* 分块折叠：标题行本身就是开关（button），默认全展开 —— 口径、截图观感与折叠前一致。
    390px 下靠 flex + min-width:0 让标题自己换行，▾/▸ 用 flex:none 永远贴右，不撑出横向滚动 */

@@ -5,7 +5,7 @@
     <!-- 抽屉遮罩：仅窄屏出现 -->
     <div class="nav-scrim" @click="navOpen = false"></div>
 
-    <aside class="sidebar">
+    <aside class="sidebar" id="app-sidebar">
       <div class="logo">
         <span class="logo-icon">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -64,7 +64,10 @@
             <path v-if="!notifyEnabled" class="slash" d="M4 4l16 16" />
           </svg>
         </button>
-        <button class="theme-btn" @click="theme.toggle()" :title="theme.isDark ? '切换亮色' : '切换暗色'">
+        <button class="theme-btn" @click="theme.toggle()"
+                :aria-label="theme.isDark ? '切换到浅色主题' : '切换到深色主题'"
+                :title="theme.isDark ? '切换到浅色主题' : '切换到深色主题'"
+                :aria-pressed="theme.isDark ? 'false' : 'true'">
           <svg v-if="theme.isDark" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="4" />
             <path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" />
@@ -82,7 +85,8 @@
       <div class="topbar" :class="modeStore.mode">
         <!-- 抽屉开关：仅窄屏出现 -->
         <button class="nav-toggle" :aria-expanded="navOpen ? 'true' : 'false'"
-          aria-label="导航菜单" @click="navOpen = !navOpen">☰</button>
+          :aria-label="navOpen ? '关闭导航' : '打开导航'"
+          aria-controls="app-sidebar" @click="navOpen = !navOpen">☰</button>
         <span class="mode-badge">
           <span class="mode-dot" :class="modeStore.mode"></span>
           {{ modeStore.mode === 'sim' ? '模拟账户' : '实盘账户' }}
