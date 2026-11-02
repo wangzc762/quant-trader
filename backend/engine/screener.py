@@ -668,6 +668,7 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
         max_position_pct=_get_max_position_pct(), max_stocks=_get_max_stocks(),
         deploy_cash_pct=_get_deploy_cash_pct(), lot_size=_get_lot_size(),
         failed_rounds=failed_rounds, empty_rounds=empty_rounds,
+        regime_allow_broad=bool(_current_regime().get("allow_buy_broad")),
     )
     if final_doc.get("candidates"):
         _check_screening_invariants(final_doc, ctx, _get_max_position_pct(),
@@ -892,7 +893,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                            max_stocks: int, deploy_cash_pct: float,
                            lot_size: int,
                            failed_rounds: Optional[list[int]] = None,
-                           empty_rounds: int = 0) -> dict:
+                           empty_rounds: int = 0,
+                           regime_allow_broad: Optional[bool] = None) -> dict:
     """多轮综合文档：比较证据 + 一次一致输入的统一资金分配。
 
     - 逐轮金额/数量只保留在 multi_round.avg_recommend_* 里作为比较证据，
@@ -1026,7 +1028,7 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
 
     # ── B：统一分配（一次一致的资金/持仓/价格输入）──────────────────
     held_by_code = {h.get("code"): h for h in ctx.holdings if h.get("quantity", 0) > 0}
-    allow_broad = bool(_current_regime().get("allow_buy_broad"))
+    allow_broad = bool(regime_allow_broad)
     prepared = []
     for r in final_rows:
         price = _to_float(r.get("price")) or 0
