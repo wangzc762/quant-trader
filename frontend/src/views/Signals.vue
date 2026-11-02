@@ -99,8 +99,8 @@
                     未成交
                   </span>
                   <span v-if="s.umpire" class="tag" :class="s.umpire.verdict === 'pass' ? 'tag-umpire-pass' : 'tag-umpire-veto'"
-                    :data-tip="`ML裁判：${s.umpire.reason}`">
-                    ⚖ {{ (s.umpire.probability*100).toFixed(0) }}%
+                    :data-tip="`ML裁判：${s.umpire.reason || '原因未记录'}`">
+                    ⚖ {{ umpireText(s.umpire) }}
                   </span>
                 </div>
               </td>
@@ -259,6 +259,14 @@ const filterRisk   = ref('')   // '' | pass | block
 const modeStore  = useModeStore()
 const expandedId = ref(null)
 const collapsed  = ref({})     // { batchKey: true } 折叠状态
+
+// 裁判标签：老台账里 probability 可能缺失（只有 verdict/reason），
+// 之前直接乘 100 会渲染成「⚖ NaN%」
+function umpireText(u) {
+  const p = u && u.probability
+  if (p == null || Number.isNaN(Number(p))) return u?.verdict === 'pass' ? '放行' : '否决'
+  return `${Math.round(Number(p) * 100)}%`
+}
 
 const actionOpts = [
   { v: '', l: '全部' }, { v: '买入', l: '买入' }, { v: '卖出', l: '卖出' }, { v: '持有', l: '持有' },
