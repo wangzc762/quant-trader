@@ -973,5 +973,15 @@ a { text-decoration:none; color:inherit; }
   .page-kicker { display: none; }
   .main-area > :last-child { padding: 18px 14px 80px; }
   .card-header { font-size: 11.5px; }
+
+  /* 状态带（大盘防御 / 行情源熔断 / 分析进度）在窄屏要独占整行：
+     上面的 v3 覆盖块把 width 改回了收缩宽度，这里用更高特异性压回来，
+     否则 nowrap 的明细会把 390px 的顶栏撑到 560px。 */
+  .topbar .regime-strip,
+  .topbar .feed-strip,
+  .topbar .analysis-strip { flex: 1 1 100%; width: auto; max-width: 100%; margin-left: 0; overflow: hidden; }
+  .topbar .rs-detail,
+  .topbar .fs-detail,
+  .topbar .as-current { flex: 1 1 auto; min-width: 0; }
 }
 </style>
