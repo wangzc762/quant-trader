@@ -593,3 +593,36 @@ SUMMARY pass=14 fail=0 chunksLoaded=20 pageErrors=0
 3. 筛癣条统一规范：`Signals` pill radius 14 → 17（与订单页一致），顺便定高度/激活色规则。
 4. `KlineChart` 的 `HEAD_H` 按实测头部高度算，而不是写死 29。
 5. 数据链路（明日）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
+
+## 第 20 轮 · 解读（Element Plus 是纯死代码；样式债盘点）
+
+**证据 1：Element Plus 与图标库在业务代码里**零引用**。**
+- 递归扫 `frontend/src` 全部 37 个 .vue/.js：`element-plus` 只出现在 `main.js:3-7`；
+- 模板里 `<el-` 标签 **0** 个；`ElMessage/ElMessageBox/ElNotification/ElLoading` 等 API **0** 处；
+- `<el-icon>` / `<Search/>` 一类图标组件 **0** 处（项目自己的图标是 6 个内联 `<svg>`）。
+  但 `main.js` 仍然 `import ElementPlus from 'element-plus'` + 全量 `index.css` + `import * as ElementPlusIconsVue`
+  并把**整个图标库**（上千个组件）逐个 `app.component() 注册 —— 纯死代码，只是把包撑大。
+
+**证据 2：去掉后实测（本地临时改 main.js 跑 `npm run build`，已还原）**
+| 指标 | 现在 | 去掉 EP 后 |
+|---|---|---|
+| 首屏入口 JS | `1,294KB + 491KB` | `204KB + 481KB` |
+| 首屏 CSS | `388KB`（EP 全量） | `123KB`（含全部页面样式） |
+| 构建耗时 | 6.6s | 3.1s |
+- `491KB` 那个 chunk 不是 EP，是 **ECharts**（grep 命中 `echarts`），只在图表页按需加载，`dist/index.html` 也只 preload 了 `index-*.js`；
+- 所以去掉 EP 后**首屏 JS 从 1.8MB 降到约 0.7MB、CSS 从 388KB 降到 ~50KB**（首屏 CSS 只有 tokens+App）。这是目前最大的一笔性能收益。
+
+**证据 3：样式债 —— 旧色变量仍散落在 12 个组件里（合计约 300 处）**
+`--amber` / `--bg2` / `--text-dim` / `--border` 这些 App.vue 的旧变量在 v3 里已「语义过期」（--amber 是旧的琥珀品牌色），
+用得最多的：`Settings.vue` 45、`StrategyBuilder.vue` 38、`TodayActions.vue` 34、`Stats.vue` 33、`Logs.vue` 25。
+→ 这些页面在亮色/暗色下会出现与 v3 靛紫品牌不一致的琥珀高亮，也解释了个别页面的「旧皮肤残留」观感。
+
+**本轮任务与文件范围（4 路并行，互不重叠）**
+| worker | 文件 | 交付物 |
+|---|---|---|
+| 我 · 去掉 Element Plus | `frontend/src/main.js` | 删 EP/图标/locale 引入与注册；构建后首屏 JS/CSS 按下表下降；全站截图无回归（EP 从未被使用，风险只在「EP 的全局 CSS 是否提供过基础样式」——已验证项目自带 `* { box-sizing }` 重置） |
+| B · 筛癣条统一 | `frontend/src/views/Signals.vue` | `.filter-pill` radius 14→17（与订单页一致，34px 高才是真胶囊）、检查 `.on` 状态 |
+| C · K 线头部高度 | `frontend/src/components/charts/KlineChart.vue` | `const HEAD_H = 29` 改成运行时量 `.kline-head` 高度（ResizeObserver 或 mounted 时取），画布不再少算 ~10px |
+| D · 今日待办换色 | `frontend/src/components/TodayActions.vue` | 34 处旧变量换成 `--qt-*`：`--amber→--qt-accent`、`--border→--qt-line`、`--text-dim→--qt-text-3`、`--green→--qt-down`、`--red→--qt-up`、`--bg2→--qt-surface-2`；暗/亮双主题截图对比 |
+
+**下一轮候选**：①`Settings.vue`（45 处旧变量）②`StrategyBuilder.vue`（38 处）③`Stats.vue`（33 处）④`/screening` 移动端详情面板探测。
