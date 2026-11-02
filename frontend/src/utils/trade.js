@@ -140,3 +140,60 @@ export function validateSell({ quantity, available, price } = {}) {
 
   return { ok: true, reason: '' }
 }
+
+// 买入费用口径：与 Trade.vue 的 buyCost（默认值见 Trade.vue:390-392）及
+// backend/engine/paper.py:92-105 一致——佣金 = max(金额 × 0.0003, 5)，买入无印花税。
+const BUY_COMMISSION_RATE = 0.0003
+const BUY_COMMISSION_MIN = 5
+
+/** 金额按分四舍五入，与后端 _calc_cost 的 round(..., 2) / 视图 r2 同口径 */
+function round2(v) {
+  return Math.round(v * 100) / 100
+}
+
+/**
+ * 买入表单校验（纯函数，按钮禁用与提交前共用）。
+ *
+ * 规则：
+ *   · 代码必须是 6 位数字（[0-9]，不含空格/小数点）；
+ *   · 价格必须是有限正数；
+ *   · 数量必须是正整数且为 lot（默认 100）的整数倍。后端模拟撮合按
+ *     paper.py:33 的 _round_lot 向下取整到手（不足一手在 paper.py:34-35 拒单），
+ *     前端提前拦下，避免用户填 150 股却只成交 100 股；
+ *   · 金额 + 佣金（仅买入，无印花税）不能超过可用资金 cash。
+ *     cash 为 null/undefined 时不校验（实盘账户没有前端可读的可用资金）。
+ *
+ * @param {{code?: string|number|null, price?: number|string|null,
+ *          qty?: number|string|null, cash?: number|string|null,
+ *          lot?: number|string}} [form]
+ * @returns {{ok: boolean, error: string}} ok=true 时 error 为空串
+ */
+export function validateBuy({ code, price, qty, cash, lot = 100 } = {}) {
+  // 数字型代码（部分接口给 number）转字符串再判长度，600519 也当合法
+  const codeStr = code === null || code === undefined ? '' : String(code).trim()
+  if (!/^\d{6}$/.test(codeStr)) return { ok: false, error: '请填写 6 位股票代码' }
+
+  const px = toNumber(price)
+  if (px === null || px <= 0) return { ok: false, error: '价格需大于 0' }
+
+  const lotNum = toNumber(lot)
+  const unit = lotNum !== null && lotNum > 0 ? lotNum : 100
+  const q = toNumber(qty)
+  if (q === null || q <= 0 || !Number.isInteger(q) || q % unit !== 0) {
+    return { ok: false, error: `数量需为 ${unit} 的整数倍` }
+  }
+
+  // 实盘没有可读的可用资金（Trade.vue 的 simCash 在 real 模式为 null），不拦
+  const available = toNumber(cash)
+  if (available === null) return { ok: true, error: '' }
+
+  const amount = px * q
+  const commission = Math.max(amount * BUY_COMMISSION_RATE, BUY_COMMISSION_MIN)
+  const total = round2(amount + commission)
+  // 1e-6 容差：0.812 × 300 这类浮点乘积不能因为末位误差误判「恰好够」
+  if (total > available + 1e-6) {
+    return { ok: false, error: `超出可用资金（还差 ¥${round2(total - available).toFixed(2)}）` }
+  }
+
+  return { ok: true, error: '' }
+}

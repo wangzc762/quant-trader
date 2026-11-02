@@ -731,15 +731,18 @@ a { text-decoration:none; color:inherit; }
 @media (max-width:1000px) {
   .grid-3, .grid-4 { grid-template-columns:repeat(2,1fr) !important; }
 }
+/* 640 / 900 / 1280 三档：数字就是阈值宽度，新增列按同一体系起名 */
 /* 平板上先收一层：估值/量比这类"详情里也看得到"的列让位，免得卡片内横向拖 */
 @media (max-width:900px) {
   .hide-md { display:none !important; }
 }
+/* 640 / 900 / 1280 三档：数字就是阈值宽度，新增列按同一体系起名 */
 /* 笔记本一档（≤1280）：/screening、/signals 这类十列以上的宽表先收次要列，
    否则 1024–1280 要在卡片里横向拖（实测 852px 表塞进 694px 容器） */
 @media (max-width:1280px) {
-  .hide-tb { display:none !important; }
+  .hide-lg { display:none !important; }
 }
+/* 640 / 900 / 1280 三档：数字就是阈值宽度，新增列按同一体系起名 */
 @media (max-width:640px) {
   .grid-2, .grid-3, .grid-4 { grid-template-columns:1fr !important; gap:12px; }
   /* 手机上只留能一眼看懂的列，其余在详情里看；避免每行都要横向拖 */

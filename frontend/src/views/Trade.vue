@@ -61,6 +61,7 @@
                 <button v-for="n in [100,200,500,1000]" :key="n" class="qty-btn" @click="buy.quantity=n">{{ n }}</button>
               </div>
             </div>
+            <div v-if="buyError && buyTouched" class="field-err">{{ buyError }}</div>
             <div v-if="buyCost" class="fee-block" :class="{ 'fee-collapsed': isNarrow && !buyFeeOpen }">
               <div v-if="isNarrow" class="fee-head">
                 <span v-if="!buyFeeOpen" class="fee-summary">预估费用 ≈ <span class="num">{{ fmtMoney(buyCost.commission) }}</span> · 合计 <span class="num fee-sum-strong">{{ fmtMoney(buyCost.total) }}</span></span>
@@ -286,7 +287,7 @@ import { useToastStore } from '../stores/toast'
 import { api } from '../api'
 import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
 import { fmtMoney, fmtPrice, fmtSignedMoney, fmtSignedPct } from '../utils/format.js'
-import { holdingOptions, sellPayload, validateSell } from '../utils/trade.js'
+import { holdingOptions, sellPayload, validateBuy, validateSell } from '../utils/trade.js'
 
 const toast = useToastStore()
 
@@ -421,7 +422,22 @@ const sellCost = computed(() => {
   return { amount, commission, stamp, net, cashAfter: cash != null ? r2(cash + net) : null }
 })
 
-const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
+// 买入校验：按钮禁用与 executeBuy 提交前共用同一个 validateBuy 结果
+// （代码 6 位 / 价格 > 0 / 整手 / 金额 + 佣金 ≤ 可用资金）
+const buyCheck = computed(() => validateBuy({
+  code: buy.value.code,
+  price: buy.value.price,
+  qty: buy.value.quantity,
+  cash: simCash.value,
+}))
+const buyError = computed(() => buyCheck.value.ok ? '' : buyCheck.value.error)
+const canBuy   = computed(() => buyCheck.value.ok)
+// 首屏不该先报错：用户碰过买入表单（或点过提交）之后才展示第一条提示
+const buyTouched = ref(false)
+watch(
+  [() => buy.value.code, () => buy.value.price, () => buy.value.quantity],
+  () => { if (buy.value.code || buy.value.price || buy.value.quantity) buyTouched.value = true },
+)
 // 禁用条件不变：先选了持仓，再校验数量（非空/正数/不超可卖）与价格
 const sellCheck = computed(() => validateSell({
   quantity: sell.value.quantity,
@@ -521,7 +537,8 @@ async function fetchBuyPrice() {
 }
 
 async function executeBuy() {
-  if (!canBuy.value) return
+  // 提交前再走一次校验（buyCheck 就是 validateBuy），防止按钮状态与表单不同步
+  if (!buyCheck.value.ok) return
   buying.value = true
   buy.value.result = null
   try {
@@ -647,6 +664,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .quick-qty   { display:flex;gap:4px;flex-wrap:wrap; }
 .qty-btn     { padding:5px 10px;border-radius:5px;border:1px solid var(--qt-line);background:var(--qt-bg-page);color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);cursor:pointer;transition:all .15s; }
 .qty-btn:hover { border-color:var(--qt-accent);color:var(--qt-accent); }
+.field-err   { margin-top:6px;font-size:12px;font-family:var(--font-num);color:var(--qt-up); }
 
 .amount-preview { margin-top:5px;font-size:12px;color:var(--qt-text-2);font-family:var(--font-num); }
 .green { color:var(--qt-down); }
