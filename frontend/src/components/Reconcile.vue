@@ -153,13 +153,13 @@ defineExpose({ load })
 
 .rc-issues { display:flex;flex-direction:column;gap:8px;margin-bottom:12px; }
 .rc-issue { border:1px solid var(--border);border-radius:6px;padding:10px 12px; }
-.rc-issue.error { background:rgba(255,61,110,0.07);border-color:rgba(255,61,110,0.28); }
+.rc-issue.error { background:color-mix(in srgb, var(--qt-up) 7%, transparent);border-color:color-mix(in srgb, var(--qt-up) 28%, transparent); }
 .rc-issue.warn  { background:color-mix(in srgb, var(--qt-accent) 6%, transparent);border-color:color-mix(in srgb, var(--qt-accent) 25%, transparent); }
 .rci-head { display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:5px; }
 .rci-badge { font-size:10px;padding:1px 6px;border-radius:3px;font-weight:600; }
 /* 用描边不用填色：同色系的底会把文字对比度吃掉（实测亮色主题下
    琥珀字压琥珀底只有 2.99，发虚）。描边后对比度回到全站既有水平 */
-.rci-badge.error { border:1px solid rgba(255,61,110,0.45);color:var(--red); }
+.rci-badge.error { border:1px solid color-mix(in srgb, var(--qt-up) 45%, transparent);color:var(--red); }
 .rci-badge.warn  { border:1px solid color-mix(in srgb, var(--qt-accent) 50%, transparent);color:var(--amber); }
 .rci-code { font-family:var(--font-num);font-size:12px;color:var(--amber); }
 .rci-name { font-size:12px;color:var(--text); }
@@ -173,7 +173,7 @@ defineExpose({ load })
 .rc-toggle:hover { color:var(--amber); }
 .rc-table-wrap { overflow-x:auto; }
 .rc-table { font-size:12px; }
-.rc-row-error { background:rgba(255,61,110,0.05); }
+.rc-row-error { background:color-mix(in srgb, var(--qt-up) 5%, transparent); }
 .rc-row-warn  { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .rc-time { font-size:10px;color:var(--text-dim);text-align:right;margin-top:8px;
   font-family:var(--font-num); }

@@ -636,8 +636,8 @@ const drawdownOption = computed(() => {
 .data-table th { position:sticky;top:0;background:var(--bg-card);padding:8px 10px;text-align:left;color:var(--text-dim);font-weight:500;border-bottom:1px solid var(--border); }
 .data-table td { padding:6px 10px;border-bottom:1px solid var(--border); }
 .data-table .mono { font-family:var(--font-num); }
-.row-profit { background:rgba(255,61,110,0.05); }
-.row-loss { background:rgba(0,229,160,0.05); }
+.row-profit { background:color-mix(in srgb, var(--qt-up) 5%, transparent); }
+.row-loss { background:color-mix(in srgb, var(--qt-down) 5%, transparent); }
 .cmp-check { accent-color:var(--amber);cursor:pointer;width:14px;height:14px; }
 .cmp-dot { display:inline-block;width:10px;height:10px;border-radius:50%; }
 .best-row td { background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }

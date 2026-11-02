@@ -333,6 +333,8 @@ const pctFmt = v => {
 
 // ── 公共样式 ────────────────────────────
 const pal = useChartPalette()
+// palette 给的是 6 位 hex；原图的柱/面积带透明度，这里补成 8 位 hex（#RRGGBBAA），zrender 原生支持
+const tint = (hex, a) => `${hex}${Math.round(a * 255).toString(16).padStart(2, '0')}`
 const axisStyle = () => ({
   axisLabel: { color: pal.value.axis, fontSize: 10, fontFamily: 'DM Mono' },
   axisLine:  { lineStyle: { color: pal.value.axisLine } },
@@ -367,7 +369,7 @@ const dayPnlOption = computed(() => ({
     type: 'bar',
     data: daily.value.map(d => ({
       value: d.day_pnl,
-      itemStyle: { color: d.day_pnl >= 0 ? 'rgba(255,61,110,0.7)' : 'rgba(0,229,160,0.7)' }
+      itemStyle: { color: tint(d.day_pnl >= 0 ? pal.value.up : pal.value.down, 0.7) }
     })),
     barMaxWidth: 16,
     markLine: {
@@ -388,7 +390,7 @@ const dayPnlPctOption = computed(() => ({
     type: 'bar',
     data: daily.value.map(d => ({
       value: d.day_pnl_pct,
-      itemStyle: { color: d.day_pnl_pct >= 0 ? 'rgba(255,61,110,0.7)' : 'rgba(0,229,160,0.7)' }
+      itemStyle: { color: tint(d.day_pnl_pct >= 0 ? pal.value.up : pal.value.down, 0.7) }
     })),
     barMaxWidth: 16,
     markLine: {
@@ -402,9 +404,9 @@ const dayPnlPctOption = computed(() => ({
 const cumPnlOption = computed(() => {
   const vals = daily.value.map(d => d.cum_pnl)
   const isProfit = vals.length ? vals[vals.length - 1] >= 0 : true
-  const lineColor = isProfit ? '#ff5c6c' : '#12b981'   // 红盈绿亏
-  const areaTop = isProfit ? 'rgba(255,61,110,0.2)' : 'rgba(0,229,160,0.2)'
-  const areaBot = isProfit ? 'rgba(255,61,110,0.01)' : 'rgba(0,229,160,0.01)'
+  const lineColor = isProfit ? pal.value.up : pal.value.down   // 红盈绿亏
+  const areaTop = tint(lineColor, 0.2)
+  const areaBot = tint(lineColor, 0.01)
 
   return {
     backgroundColor: 'transparent',

@@ -372,8 +372,8 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .field-input::placeholder { color:var(--text-dim);font-size:13px; }
 
 .cash-msg { padding:8px 12px;border-radius:6px;font-size:12px;font-family:var(--font-num); }
-.cash-msg.ok  { background:rgba(0,229,160,0.1);color:var(--green); }
-.cash-msg.err { background:rgba(255,61,110,0.1);color:var(--red); }
+.cash-msg.ok  { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--green); }
+.cash-msg.err { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--red); }
 
 /* 图表区高度固定：内容高 200px + 上下 padding 16px（全局 * { box-sizing:border-box }）。
    异步 chunk 还没到时，Vue 前 150ms 只渲染一个注释节点，若容器不定高这张卡会先塌下去再弹回。 */
