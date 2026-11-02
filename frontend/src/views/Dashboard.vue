@@ -214,8 +214,8 @@ const healthTone = computed(() => {
   return freshness.value.ok ? 'var(--qt-text-2)' : 'var(--qt-warn)'
 })
 const regimeColor = computed(() => ({
-  进攻:'#00b894', 中性:'#f0a500', 防御:'#e17055',
-})[regime.value?.regime] || '#636e72')
+  进攻:'var(--qt-ok)', 中性:'var(--qt-warn)', 防御:'var(--qt-danger)',
+})[regime.value?.regime] || 'var(--qt-text-3)')
 // 资金管理
 const showCashModal = ref(false)
 useEscClose(showCashModal, () => { showCashModal.value = false })
@@ -344,11 +344,11 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
   .fc-warn { max-width:100%;white-space:normal; }
 }
 
-.status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:rgba(240,165,0,0.07);border:1px solid rgba(240,165,0,0.2);border-radius:6px;margin-bottom:16px;font-size:13px;font-family:var(--font-num);color:var(--amber); }
-/* 快速巡检按钮：与深度分析区分（青色=快，琥珀=深）*/
-.btn-fast { color:#4dd0c7;border-color:rgba(77,208,199,0.45); }
-.btn-fast:not(:disabled):hover { border-color:#4dd0c7;color:#4dd0c7;background:rgba(77,208,199,0.08); }
-.status-dot { width:6px;height:6px;border-radius:50%;background:var(--amber);animation:blink 1s infinite;flex-shrink:0; }
+.status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:var(--qt-accent-bg);border:1px solid var(--qt-accent-border-soft);border-radius:12px;margin-bottom:16px;font-size:12.5px;font-family:var(--qt-font-ui);color:var(--qt-accent); }
+/* 快速巡检按钮：与深度分析区分（青=快，靛紫=深）*/
+.btn-fast { color:var(--qt-accent-2);border-color:color-mix(in srgb, var(--qt-accent-2) 45%, transparent); }
+.btn-fast:not(:disabled):hover { border-color:var(--qt-accent-2);color:var(--qt-accent-2);background:color-mix(in srgb, var(--qt-accent-2) 10%, transparent); }
+.status-dot { width:6px;height:6px;border-radius:50%;background:var(--qt-accent);animation:blink 1s infinite;flex-shrink:0; }
 
 /* 弹窗 */
 .modal-overlay { position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:9999; }
