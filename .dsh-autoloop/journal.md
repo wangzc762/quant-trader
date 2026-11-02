@@ -983,3 +983,23 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 
 **验证计划**：build + 部署 8090；`/logs` 量 DOM 节点数（应 <7k）与滚动定位；`/backtest` 用脚本填非法值确认按钮禁用与红字；横幅用请求拦截造 `retry_in=343` 确认显示「约 6 分钟」；全站 13 路由 sweep + 暗亮双主题；`grep` 旧名必须 0。
 **下一轮候选**：①`/logs` 搜索命中高亮与跳转 ②`/stats`「相对沪深300」说明浮层 ③`/signals` 详情面板的图表懒加载 ④前端单测基建（vitest）给 `utils/instrumentType.js` 与 `screener` 摘要函数补测试。
+
+
+### 第 25 轮 · optimize + test（2026-11-02 18:26）
+**改动（commit `5e7898e`，12 files / +114 −64）**
+- `frontend/src/views/Logs.vue`：`MAX_RENDER` 5000→1500；`.log-line` 桌面/手机两个断点加 `content-visibility:auto; contain-intrinsic-size:auto 20px`（worker 实测行高 19.8/18.15px，`0 17px` 会低估滚动高度，我改成 `auto 20px`）；本文件 4 处 `--bg/--text` 迁走。
+- `frontend/src/views/Backtest.vue`：新增 `errors` computed（9 条规则，10 个 input 加 `has-err` + 红字）、`:disabled="running || hasError"`、`startBacktest` 首行再兜一道。
+- `frontend/src/App.vue`：4 处旧名迁移；熔断横幅 `feedRetry`→`feedRetryText`（<60 秒给秒，否则「约 N 分钟」）；**删除垫片里 10 个旧变量定义**（`--bg/--bg2/--bg3/--border/--amber/--amber-dim/--green/--red/--text/--text-dim`），保留 `--bg-card/--shadow/--font-*/--radius`。
+- 9 个文件 34 处 `var(--bg)/var(--text)` 与 `KlineChart.vue` 的 JS `css('--text')` 全部迁到 `--qt-*`（worker C）。
+
+**验证（部署 `5e7898e` 后打 8090）**
+- `grep` 旧名（`var(--bg/--text/--amber/--border/--red/--green/--bg2/--bg3/--text-dim)`）在 `frontend/src` **0 命中**。
+- 兼容层删除后的底色/文字/卡片色（自动取值）：暗 `body rgb(10,13,19)`/`text rgb(233,237,246)`/`card rgb(16,21,31)`；亮 `rgb(245,246,249)`/`rgb(13,18,32)`/`rgb(255,255,255)`；三页 × 两主题 `docW=1600`、`pageerror=0`。
+- `/logs`：选中运行后 `.log-line` **1500**（原来 5000）、`contentVisibility=auto`、`containIntrinsicSize=auto 20px`、console 滚动高度 30,411px（原来 96,884px）。
+- `/backtest`：初始资金填 1 → 红字「至少 10000 元」、按钮「开始回测」禁用、input 带 `has-err`；改回 100000 → 红字 0、按钮可用（唯一禁用项是「盈利样本不足，暂不训练」）。
+- 熔断横幅：拦截 `/api/feed/status` 造 `retry_in=343` → 文案「1 个接口熔断 · 最快 约 6 分钟后重试」。
+- 构建：`npm run build` 2.90s；入口 JS 190.44KB（删 EP 前 2093KB 单 chunk）。
+
+**已知边界**：`/backtest` 的隐藏字段仍参与校验（ATR 模式下看不到 `stop_loss_pct` 的红字但按钮会禁用）；这些值确实会进 `risk_overrides`，暂按「无条件校验」保留。
+
+**下一轮候选**：①`/logs` 搜索命中高亮与「跳到下一处」②`/stats` 的「相对沪深300」口径浮层说明 ③`/signals` 详情面板的 K 线懒加载（现在选中即拉）④前端单测基建（vitest）覆盖 `utils/instrumentType.js` 与工具函数。
