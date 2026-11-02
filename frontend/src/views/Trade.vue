@@ -58,17 +58,25 @@
                 <button v-for="n in [100,200,500,1000]" :key="n" class="qty-btn" @click="buy.quantity=n">{{ n }}</button>
               </div>
             </div>
-            <div v-if="buy.price && buy.quantity" class="amount-preview">
-              预计金额：<span class="num amber">¥{{ (buy.price * buy.quantity).toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</span>
-              <span style="color:var(--text-dim);font-size:11px">（+佣金万三）</span>
+            <div v-if="buyCost" class="fee-block">
+              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">¥{{ fmtMoney(buyCost.amount) }}</span></div>
+              <div class="fee-row">
+                <span data-tip="佣金 = max(金额 × 佣金率, 最低佣金)">佣金</span>
+                <span class="num">¥{{ fmtMoney(buyCost.commission) }}</span>
+              </div>
+              <div class="fee-row fee-total"><span>合计支出</span><span class="num">¥{{ fmtMoney(buyCost.total) }}</span></div>
+              <div v-if="isSim && simCash != null" class="fee-row" :class="{ 'fee-over': buyCost.over }">
+                <span>下单后可用</span>
+                <span class="num">¥{{ fmtMoney(buyCost.cashAfter) }}</span>
+              </div>
+              <div v-if="buyCost.over" class="fee-warn">
+                还差 {{ fmtMoney(buyCost.total - simCash) }}，请减少数量
+              </div>
             </div>
           </div>
 
           <div v-if="isSim && simCash != null" class="cash-hint">
             可用资金 <span class="num">{{ fmtMoney(simCash) }}</span>
-            <span v-if="buy.price && buy.quantity && buy.price * buy.quantity > simCash" class="cash-over">
-              这笔要 {{ fmtMoney(buy.price * buy.quantity) }}，超出可用
-            </span>
           </div>
 
           <button class="trade-btn buy-btn" :disabled="!canBuy || buying"
@@ -140,11 +148,21 @@
                 <button class="qty-btn" @click="sell.quantity = Math.floor((selectedHolding?.available||0)/2/100)*100">半仓</button>
               </div>
             </div>
-            <div v-if="sell.quantity && sell.price" class="amount-preview">
-              预计到账：<span class="num green">
-                ¥{{ (sell.price * sell.quantity * 0.999).toLocaleString('zh-CN',{minimumFractionDigits:2}) }}
-              </span>
-              <span style="color:var(--text-dim);font-size:11px">（扣印花税千一+佣金）</span>
+            <div v-if="sellCost" class="fee-block">
+              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">¥{{ fmtMoney(sellCost.amount) }}</span></div>
+              <div class="fee-row"><span>佣金</span><span class="num">-¥{{ fmtMoney(sellCost.commission) }}</span></div>
+              <div class="fee-row" :class="{ 'fee-zero': !sellCost.stamp }">
+                <span data-tip="个股 0.05%；ETF、可转债免征">印花税</span>
+                <span class="num">{{ sellCost.stamp ? '-¥' + fmtMoney(sellCost.stamp) : '免征' }}</span>
+              </div>
+              <div class="fee-row fee-total">
+                <span>预计到账</span>
+                <span class="num green">¥{{ fmtMoney(sellCost.net) }}</span>
+              </div>
+              <div v-if="isSim && simCash != null" class="fee-row">
+                <span>卖出后可用</span>
+                <span class="num">¥{{ fmtMoney(sellCost.cashAfter) }}</span>
+              </div>
             </div>
           </div>
 
@@ -304,12 +322,56 @@ const selectedHolding = computed(() =>
 const simCash = computed(() => isSim.value ? (store.portfolio?.cash ?? null) : null)
 const fmtMoney = v => '¥' + (+v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })
 
+// ── 费用预估：与后端 paper._calc_cost 同口径 ──────────────
+// 佣金 = max(金额 × 佣金率, 最低佣金)；印花税只对个股卖出收（ETF/可转债免征）。
+const fees = ref({ rate: 0.0003, min: 5, stamp: 0.0005 })
+const sellType = ref('stock')   // 卖出标的类型，决定印花税免不免
+async function loadFees() {
+  try {
+    const { data } = await api.getSettings()
+    const m = data?.matching || {}
+    fees.value = {
+      rate:  Number(m.commission_rate  ?? 0.0003),
+      min:   Number(m.commission_min   ?? 5),
+      stamp: Number(m.stamp_duty_rate  ?? 0.0005),
+    }
+  } catch { /* 拿不到配置就用默认口径，预估仍比原来准 */ }
+}
+
+const buyCost = computed(() => {
+  const price = +buy.value.price || 0
+  const qty   = +buy.value.quantity || 0
+  if (price <= 0 || qty <= 0) return null
+  const amount     = price * qty
+  const commission = Math.max(amount * fees.value.rate, fees.value.min)
+  const total      = amount + commission
+  const cash       = simCash.value
+  return {
+    amount, commission, total,
+    cashAfter: cash != null ? cash - total : null,
+    over:      cash != null && total > cash + 1e-6,
+  }
+})
+
+const sellCost = computed(() => {
+  const price = +sell.value.price || 0
+  const qty   = +sell.value.quantity || 0
+  if (price <= 0 || qty <= 0) return null
+  const amount     = price * qty
+  const commission = Math.max(amount * fees.value.rate, fees.value.min)
+  const stamp      = sellType.value === 'stock' ? amount * fees.value.stamp : 0
+  const net        = amount - commission - stamp
+  const cash       = simCash.value
+  return { amount, commission, stamp, net, cashAfter: cash != null ? cash + net : null }
+})
+
 const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
 const canSell = computed(() => sell.value.code && sell.value.quantity > 0 &&
   sell.value.price > 0 && (selectedHolding.value?.available || 0) >= sell.value.quantity)
 
 onMounted(async () => {
   store.fetch()
+  loadFees()
   try {
     realHoldings.value = (await api.getMysqlHoldings()).data
   } catch {}
@@ -355,6 +417,18 @@ function onSelectHolding() {
   sell.value.quantity = 100
   sell.value.price = selectedHolding.value?.price || null
   sell.value.result = null
+  sellType.value = selectedHolding.value?.type || 'stock'
+  if (sell.value.code) detectSellType(sell.value.code)
+}
+
+// 卖出侧持仓没有类型字段，单独问一次（印花税要靠它判断免不免）
+async function detectSellType(code) {
+  try {
+    const res = await fetch(`/api/detect/${code}`)
+    if (!res.ok) return
+    const data = await res.json()
+    if (sell.value.code === code && data?.type) sellType.value = data.type
+  } catch { /* 拿不到就按个股口径，印花税多条提示而已 */ }
 }
 
 async function fetchBuyPrice() {
@@ -508,6 +582,22 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 
 .amount-preview { margin-top:5px;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
 .green { color:var(--green); }
+
+/* 费用预估：金额 / 佣金 / 印花税 / 合计，右对齐等宽数字 */
+.fee-block {
+  margin-top:8px;padding:9px 11px;border:1px solid var(--qt-line-soft);border-radius:9px;
+  background:var(--qt-bg-sunken);font-size:12px;
+}
+.fee-row { display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:2px 0;color:var(--qt-text-2); }
+.fee-row .num { color:var(--qt-text);font-size:12.5px; }
+.fee-row.fee-total {
+  margin-top:4px;padding-top:6px;border-top:1px dashed var(--qt-line);
+  color:var(--qt-text);font-weight:600;
+}
+.fee-row.fee-total .num { font-size:14px;color:var(--qt-accent); }
+.fee-row.fee-zero .num { color:var(--qt-text-3);font-weight:400; }
+.fee-row.fee-over .num { color:var(--red); }
+.fee-warn { margin-top:5px;font-size:11.5px;color:var(--red); }
 
 .trade-btn {
   width:100%;padding:14px;border-radius:8px;border:none;
