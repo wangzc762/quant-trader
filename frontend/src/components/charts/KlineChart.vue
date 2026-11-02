@@ -336,7 +336,8 @@ const option = computed(() => {
   border:1px solid var(--border);border-radius:4px;padding:1px 6px;cursor:help; }
 .kh-spacer { flex:1; }
 .kh-range { background:transparent;border:1px solid var(--border);color:var(--text-dim);
-  border-radius:4px;padding:2px 8px;font-size:11px;cursor:pointer;transition:all .15s;
+  border-radius:4px;min-height:30px;display:inline-flex;align-items:center;padding:0 12px;
+  font-size:11px;cursor:pointer;transition:all .15s;
   font-family:var(--font-num); }
 .kh-range:hover { color:var(--amber); }
 .kh-range.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--amber);color:var(--amber); }

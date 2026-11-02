@@ -888,19 +888,21 @@ async function saveRisk() {
 /* 开关 */
 .toggle-row { display:flex;align-items:center;gap:10px; }
 .toggle-btn {
-  width:44px; height:24px; border-radius:12px;
+  width:44px; min-width:44px; min-height:34px; border-radius:17px;
   background:var(--bg3); border:1px solid var(--border);
   position:relative; cursor:pointer;
   transition:background .2s,border-color .2s;
 }
 .toggle-btn.on { background:var(--amber); border-color:var(--amber); }
+/* 轨道 34px 高（border-box，1px 边框 → 内高 32）；圆点沿用原设计的 3px 内缩：
+   26 = 32 - 3*2，top 仍是 3，垂直居中。横向 on 位移 = 42 - 26 - 3 = 13。 */
 .toggle-knob {
   position:absolute; top:3px; left:3px;
-  width:16px; height:16px; border-radius:50%;
+  width:26px; height:26px; border-radius:50%;
   background:#fff; transition:left .2s;
   display:block;
 }
-.toggle-btn.on .toggle-knob { left:23px; }
+.toggle-btn.on .toggle-knob { left:13px; }
 
 .cfg-group { margin-bottom:12px;min-width:0; }
 .cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default;

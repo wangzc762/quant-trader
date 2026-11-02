@@ -500,7 +500,7 @@ a { text-decoration:none; color:inherit; }
 .ws-text { color:var(--qt-text-3);letter-spacing:1.2px;font-size:10px; }
 .ws-time { color:var(--qt-text-2);opacity:.8;font-size:10.5px; }
 .ws-actions { margin-left:auto;display:flex;align-items:center;gap:2px; }
-.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:6px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center; }
+.theme-btn { background:none;border:none;cursor:pointer;color:var(--qt-text-3);padding:6px;border-radius:var(--qt-radius-xs);transition:all .18s;flex-shrink:0;display:grid;place-items:center;min-width:34px;min-height:34px; }
 .theme-btn svg { width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round; }
 .theme-btn svg .slash { stroke: currentColor; opacity:.55; }
 .theme-btn:hover { color:var(--qt-accent); background:var(--qt-accent-bg-weak); }
@@ -653,7 +653,9 @@ a { text-decoration:none; color:inherit; }
   .nav-open .nav-scrim { opacity:1; pointer-events:auto; }
 
   .nav-toggle {
-    display:block; background:none; border:1px solid var(--qt-line);
+    display:inline-flex; align-items:center; justify-content:center;
+    min-width:34px; min-height:34px;
+    background:none; border:1px solid var(--qt-line);
     border-radius:var(--qt-radius-sm); color:var(--qt-text-2); font-size:15px; line-height:1;
     padding:5px 9px; cursor:pointer; flex-shrink:0; transition:all .2s;
   }

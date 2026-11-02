@@ -172,6 +172,9 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 .filter-row { display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end; }
 .filter-gap { width:6px; }
 .filter-label { font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--qt-text-3);font-family:var(--font-num); }
+/* 390px 下 pill 只有 ~23px 高，指头点不中：抬到 34px 触控高度。
+   只加尺寸，不写 padding / 颜色，水平留白与 .on 状态色沿用既有定义。 */
+.filter-pill { display:inline-flex;align-items:center;min-height:34px; }
 .cell-time { color:var(--qt-text-3);font-size:12px;white-space:nowrap; }
 .cell-dim { font-size:11px;color:var(--qt-text-3); }
 .cell-note { font-size:12px;color:var(--qt-text-3);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }

@@ -327,7 +327,7 @@ const actionAdvice = a => {
 .filter-bar { display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-bottom:16px;padding:12px 18px;background:var(--qt-bg-card);border:1px solid var(--qt-line);border-radius:var(--qt-radius-md); }
 .filter-group { display:flex;align-items:center;gap:var(--qt-space-2); }
 .filter-label { font-size:var(--qt-fs-2xs);color:var(--qt-text-2);font-family:var(--qt-font-num);letter-spacing:1px; }
-.filter-pill { padding:4px 14px;border-radius:14px;border:1px solid var(--qt-line);background:transparent;color:var(--qt-text-2);font-size:var(--qt-fs-xs);cursor:pointer;transition:all .15s;font-family:var(--qt-font-ui); }
+.filter-pill { padding:4px 14px;border-radius:14px;border:1px solid var(--qt-line);background:transparent;color:var(--qt-text-2);font-size:var(--qt-fs-xs);cursor:pointer;transition:all .15s;font-family:var(--qt-font-ui);min-height:34px;display:inline-flex;align-items:center; }
 .filter-pill:hover { border-color:var(--qt-accent);color:var(--qt-text-1); }
 .filter-pill.on { background:var(--qt-accent);border-color:var(--qt-accent);color:var(--qt-text-on-accent);font-weight:600; }
 .filter-summary { margin-left:auto;font-size:var(--qt-fs-xs);color:var(--qt-text-2);font-family:var(--qt-font-num); }
