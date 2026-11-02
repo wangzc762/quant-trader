@@ -372,7 +372,9 @@ def upgrade_confidence(confidence: float, min_confidence: float) -> float:
         gate = float(min_confidence)
     except (TypeError, ValueError):
         gate = 0.65
-    return max(conf, min(gate + 0.05, 1.0))
+    # 0.65 + 0.05 在浮点里是 0.7000000000000001，会原样出现在信号与理由里
+    # （2026-11-02 实测 515650 的 confidence 就是 0.7000000000000001）。
+    return round(max(conf, min(gate + 0.05, 1.0)), 2)
 
 
 def buy_confidence_guard(action: str, score: float | None,

@@ -227,8 +227,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                     confidence,
                     get_config().get("risk", {}).get("min_confidence", 0.65))
                 if bumped > confidence:
+                    # 必须真的把置信度改掉：只写进理由、变量还是旧值的话，
+                    # 紧接着的 buy_confidence_guard 会用旧值再抬一次，
+                    # 结论里就出现两句几乎一样的「置信度由 0.58 抬至 0.70」。
                     reasoning += (f"（置信度由 {confidence:.2f} 抬至 {bumped:.2f} "
                                   f"以满足风控门槛）")
+                    confidence = bumped
             else:
                 cov_note = signal_history.ceiling_coverage_note(
                     score, tech_eval.get("coverage"))
