@@ -913,3 +913,23 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 容器全量：`Ran 1944 tests in 105.279s / OK (skipped=24)`（后端本轮未改，作为回归确认）。
 - 真实 DOM 断言：设置页 6 个 `.type-badge` 颜色两两不同；交易页 `512480` → 「行业ETF」`#ff8a4c` 1px 实边；行情页 K 线 canvas 723×564 有像素。
 - 下一轮优先级不变：①`App.vue` 垫片分批下线 ②`package.json` 删 element-plus ②`/logs` 大日志虚拟滚动 ③`/backtest` 表单越界提示。
+
+### 第 24 轮 · analyze（2026-11-02 18:05）
+**诊断（只读）**
+- 垫片变量（App.vue 定义、映射到 v3 令牌）仍被 11 个文件使用共 **180 处**：`--amber`/`--amber-dim`/`--text-dim`/`--border`/`--red`/`--green`/`--bg2`/`--bg3`。分布：Trade 30、Logs 29、Backtest 22、Reconcile 22、Quote 18、Dashboard 16、HelpBubble 16、KlineChart 12、Positions 6、ToastHost 5、Orders 4；App.vue 自身 4 处。
+  映射（App.vue:400-409 的定义即真值）：`--amber→--qt-accent`、`--amber-dim→--qt-accent-dim`、`--text-dim→--qt-text-2`、`--border→--qt-line`、`--red→--qt-up`、`--green→--qt-down`、`--bg2→--qt-bg-elev`、`--bg3→--qt-surface-2`。
+- `frontend/package.json` 仍列 `element-plus`/`@element-plus/icons-vue`，但源码已 0 引用（第 20 轮删了 main.js 的注册）；lock 文件 65KB 里仍有整棵子树。
+- `/logs` 已有 `MAX_RENDER` 截断，不是性能问题；`/backtest` 有 HTML `min/max` 但无即时越界提示（只在提交后 toast 报错）。
+- 基线截图已抓：`.shots/round24/before/{dark,light}{trade,logs,backtest,quote,dashboard,positions,orders,stats}.png`（1600×1300），供垫片迁移后做像素级回归。
+
+**本轮拆分（4 个 worker + 我串行，文件互不重叠）**
+| worker | 文件范围 | 交付 |
+|---|---|---|
+| A · 依赖清理 | `frontend/package.json`、`frontend/package-lock.json` | 删 element-plus 两个包；`npm install` 后锁文件同步；构建通过且 dist 无 element-plus 字样 |
+| B · 垫片迁移 1 | `src/views/Trade.vue`、`src/views/Logs.vue`、`src/views/Backtest.vue` | 81 处 `var(--old)` 换 v3 令牌，语义不变 |
+| C · 垫片迁移 2 | `src/components/Reconcile.vue`、`src/views/Quote.vue`、`src/views/Dashboard.vue` | 56 处替换 |
+| D · 垫片迁移 3 | `src/components/HelpBubble.vue`、`src/components/charts/KlineChart.vue`、`src/views/Positions.vue`、`src/components/ToastHost.vue`、`src/views/Orders.vue` | 43 处替换（KlineChart 的 JS `css('--x')` 一并改，palette 键名保持） |
+| 我 · App.vue | `src/App.vue` 自身 4 处 + 保留垫片定义 | 迁移自身用法；**定义先不删**，等下一轮全站确认无引用后再删 |
+
+**验证计划**：`npm run build` + 部署 8090 + 用同一脚本抓 `after/` 截图，和 `before/` 逐张比像素差（允许 0 差异；若主色有可见变化需说明理由）；再做 13 路由 × 暗亮 × 1600/390 的 docW/pageError sweep。
+**下一轮候选**：①删掉 App.vue 的垫片定义与 `:root` 里的 `--text/--bg/--bg2` 旧名 ②Signals.vue、Screening.vue 本地 `typeLabel` 收敛到 `utils/instrumentType.js` ③`/backtest` 表单越界即时提示。
