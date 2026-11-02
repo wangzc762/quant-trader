@@ -125,23 +125,36 @@
             </small>
           </div>
         </div>
-        <div class="type-grid" v-if="typeRows.length">
-          <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
-            <label>{{ t.label }}</label>
-            <strong><span :title="isSmallN(t.n) ? TIP_SMALL_N : null">{{ t.n }} 条</span><span
-                  class="small-n" v-if="isSmallN(t.n)"
-                  role="button" tabindex="0"
-                  :aria-expanded="helpOpen === 'review' ? 'true' : 'false'"
-                  :aria-pressed="helpOpen === 'review' ? 'true' : 'false'"
-                  aria-controls="metric-help" aria-label="样本少：展开或收起本卡口径说明" title="点击查看口径说明"
-                  @click.stop="toggleHelp('review')"
-                  @keydown.enter.prevent.stop="toggleHelp('review')"
-                  @keydown.space.prevent.stop="toggleHelp('review')">样本少</span><template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
-            <small><span :title="TIP_RET">平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}</span><template v-if="t.beat_rate != null"> · <span :title="TIP_BEAT">跑赢 {{ rateFmt(t.beat_rate) }}</span></template></small>
+        <!-- 按类型：标题行本身就是折叠开关（默认展开）。折叠只切 v-show，不动任何数字 -->
+        <div class="sec" v-if="typeRows.length || review.by_type?.['类型未知']?.n">
+          <button type="button" class="sec-head" aria-controls="review-type-body"
+                  :aria-expanded="secOpen.type ? 'true' : 'false'"
+                  :title="secOpen.type ? '收起按类型' : '展开按类型'"
+                  @click="toggleSect('type')">
+            <span class="sec-title">按类型</span>
+            <span class="sec-meta">{{ typeRows.length }} 类</span>
+            <span class="sec-mark" aria-hidden="true">{{ secOpen.type ? '▾' : '▸' }}</span>
+          </button>
+          <div class="sec-body" id="review-type-body" v-show="secOpen.type">
+            <div class="type-grid" v-if="typeRows.length">
+              <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
+                <label>{{ t.label }}</label>
+                <strong><span :title="isSmallN(t.n) ? TIP_SMALL_N : null">{{ t.n }} 条</span><span
+                      class="small-n" v-if="isSmallN(t.n)"
+                      role="button" tabindex="0"
+                      :aria-expanded="helpOpen === 'review' ? 'true' : 'false'"
+                      :aria-pressed="helpOpen === 'review' ? 'true' : 'false'"
+                      aria-controls="metric-help" aria-label="样本少：展开或收起本卡口径说明" title="点击查看口径说明"
+                      @click.stop="toggleHelp('review')"
+                      @keydown.enter.prevent.stop="toggleHelp('review')"
+                      @keydown.space.prevent.stop="toggleHelp('review')">样本少</span><template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
+                <small><span :title="TIP_RET">平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}</span><template v-if="t.beat_rate != null"> · <span :title="TIP_BEAT">跑赢 {{ rateFmt(t.beat_rate) }}</span></template></small>
+              </div>
+            </div>
+            <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
+              按标的类型分桶：{{ review.by_type['类型未知'].n }} 条「类型未知」是 instrument_type 落库之前的历史信号，新信号都会带类型。
+            </div>
           </div>
-        </div>
-        <div class="type-note" v-if="review.by_type?.['类型未知']?.n">
-          按标的类型分桶：{{ review.by_type['类型未知'].n }} 条「类型未知」是 instrument_type 落库之前的历史信号，新信号都会带类型。
         </div>
         <!-- 成交状态：实盘建议按 MySQL 流水自动对账，命中率才有真实战绩的含义 -->
         <div class="exec-line" v-if="execRows.length">
@@ -155,7 +168,14 @@
         <!-- 风控拦截复盘：防御档连续拦截时，要回答「是躲过下跌还是错过反弹」 -->
         <div class="blocked-box" v-if="review.blocked?.n">
           <div class="blocked-head">
-            <span class="blocked-title">风控拦截复盘</span>
+            <!-- 折叠按钮放最左，口径 ? 胶囊仍在行末（margin-left:auto），两者不抢位置 -->
+            <button type="button" class="blocked-toggle" aria-controls="review-blocked-body"
+                    :aria-expanded="secOpen.blocked ? 'true' : 'false'"
+                    :title="secOpen.blocked ? '收起风控拦截复盘' : '展开风控拦截复盘'"
+                    @click="toggleSect('blocked')">
+              <span class="blocked-title">风控拦截复盘</span>
+              <span class="sec-mark" aria-hidden="true">{{ secOpen.blocked ? '▾' : '▸' }}</span>
+            </button>
             <span class="blocked-total">共 {{ review.blocked.n }} 条</span>
             <span class="blocked-top" v-if="blockedTop" title="多数来自同一类拦截">其中主要来自「{{ blockedTop.label }}」，占 {{ blockedTop.pct }}%（{{ blockedTop.n }}/{{ blockedTop.total }}）</span>
             <span class="blocked-chip" v-for="a in blockedActions" :key="a.action">
@@ -177,22 +197,24 @@
               </transition>
             </span>
           </div>
-          <div class="blocked-grid">
-            <div class="review-item blocked-item" v-for="b in blockedRows" :key="b.label">
-              <label>{{ b.label }}</label>
-              <strong><span :title="isSmallN(b.n) ? TIP_SMALL_N : null">{{ b.n }} 条</span><span
-                    class="small-n" v-if="isSmallN(b.n)"
-                    role="button" tabindex="0"
-                    :aria-expanded="helpOpen === 'blocked' ? 'true' : 'false'"
-                    :aria-pressed="helpOpen === 'blocked' ? 'true' : 'false'"
-                    aria-controls="blocked-help" aria-label="样本少：展开或收起拦截复盘口径" title="点击查看拦截复盘口径"
-                    @click.stop="toggleHelp('blocked')"
-                    @keydown.enter.prevent.stop="toggleHelp('blocked')"
-                    @keydown.space.prevent.stop="toggleHelp('blocked')">样本少</span><template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
-              <small>平均5日收益 {{ pctFmt2(b.avg_ret_pct) }}</small>
+          <div class="sec-body blocked-body" id="review-blocked-body" v-show="secOpen.blocked">
+            <div class="blocked-grid">
+              <div class="review-item blocked-item" v-for="b in blockedRows" :key="b.label">
+                <label>{{ b.label }}</label>
+                <strong><span :title="isSmallN(b.n) ? TIP_SMALL_N : null">{{ b.n }} 条</span><span
+                      class="small-n" v-if="isSmallN(b.n)"
+                      role="button" tabindex="0"
+                      :aria-expanded="helpOpen === 'blocked' ? 'true' : 'false'"
+                      :aria-pressed="helpOpen === 'blocked' ? 'true' : 'false'"
+                      aria-controls="blocked-help" aria-label="样本少：展开或收起拦截复盘口径" title="点击查看拦截复盘口径"
+                      @click.stop="toggleHelp('blocked')"
+                      @keydown.enter.prevent.stop="toggleHelp('blocked')"
+                      @keydown.space.prevent.stop="toggleHelp('blocked')">样本少</span><template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
+                <small>平均5日收益 {{ pctFmt2(b.avg_ret_pct) }}</small>
+              </div>
             </div>
+            <div class="blocked-note">口径：{{ BLOCKED_NOTE }}</div>
           </div>
-          <div class="blocked-note">口径：{{ BLOCKED_NOTE }}</div>
         </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
@@ -226,13 +248,19 @@
       </div>
     </div>
 
-    <!-- 每日盈亏表格 -->
+    <!-- 每日盈亏表格（统计页最后一段「最近明细」长块）：标题行即折叠开关，默认展开 -->
     <div class="card">
       <div class="card-header">
-        每日盈亏明细
-        <span class="num" style="color:var(--qt-text-2)">{{ daily.length }} 天</span>
+        <button type="button" class="sec-head-flat" aria-controls="stats-detail-body"
+                :aria-expanded="secOpen.detail ? 'true' : 'false'"
+                :title="secOpen.detail ? '收起每日盈亏明细' : '展开每日盈亏明细'"
+                @click="toggleSect('detail')">
+          <span class="sec-title">每日盈亏明细</span>
+          <span class="num" style="color:var(--qt-text-2)">{{ daily.length }} 天</span>
+          <span class="sec-mark" aria-hidden="true">{{ secOpen.detail ? '▾' : '▸' }}</span>
+        </button>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" id="stats-detail-body" v-show="secOpen.detail">
         <table class="data-table" v-if="daily.length">
           <thead>
             <tr>
@@ -301,6 +329,12 @@ const closeHelp  = () => { helpOpen.value = '' }
 const onHelpDocClick = () => { if (helpOpen.value) closeHelp() }
 // Esc 关闭复用项目里的 useEscClose（只在浮层打开时挂 window 监听，关掉即摘）
 useEscClose(() => !!helpOpen.value, closeHelp)
+
+// 复盘区三个长分块（按类型 / 风控拦截复盘 / 每日盈亏明细）各配一个折叠开关：
+// 默认全部展开 —— 首屏观感、截图和统计口径都与折叠前一致。
+// 折叠只用 v-show 切显示，不动任何 computed、不动 lessons 句子条，也不落 localStorage。
+const secOpen = ref({ type: true, blocked: true, detail: true })
+const toggleSect = key => { secOpen.value[key] = !secOpen.value[key] }
 
 // 原生 title 兜底：桌面悬停、移动端长按都能读到同一份口径（浮层只是更显眼的那层）
 const TIP_HIT    = '命中：买入看信号后 5 个交易日是否上涨，卖出看是否下跌。'
@@ -551,6 +585,38 @@ const cumPnlOption = computed(() => {
 .empty-sub { margin-top:10px;font-size:11.5px;color:var(--qt-text-2);letter-spacing:.5px;opacity:.8; }
 .review-stamp { font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
 
+/* 分块折叠：标题行本身就是开关（button），默认全展开 —— 口径、截图观感与折叠前一致。
+   390px 下靠 flex + min-width:0 让标题自己换行，▾/▸ 用 flex:none 永远贴右，不撑出横向滚动 */
+.sec { margin:0 0 10px; }
+.sec-head {
+  display:flex;align-items:center;gap:8px;
+  width:100%;min-width:0;box-sizing:border-box;
+  padding:8px 4px;border:0;border-bottom:1px solid var(--qt-line);
+  background:transparent;color:var(--qt-text-2);
+  font-family:var(--qt-font-ui);font-size:11.5px;font-weight:600;letter-spacing:.5px;
+  text-align:left;cursor:pointer;
+  transition:color .15s ease,border-color .15s ease;
+}
+.sec-head:hover { color:var(--qt-text-1);border-color:var(--qt-accent-border); }
+.sec-head:focus-visible { outline:none;box-shadow:var(--qt-focus); }
+.sec-title { flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere; }
+.sec-meta { flex:none;font-family:var(--qt-font-num);font-size:11px;font-weight:400;color:var(--qt-text-2); }
+.sec-mark { flex:none;font-family:var(--qt-font-num);font-size:12px;line-height:1;color:var(--qt-text-2); }
+.sec-head:hover .sec-mark { color:var(--qt-accent); }
+.sec-body { min-width:0; }
+.sec-head + .sec-body { padding-top:8px; }
+/* 「每日盈亏明细」的标题行：不碰 .card-header 的内边距/描边（手机端仍是 12px 14px），只把整行内容做成按钮 */
+.sec-head-flat {
+  display:flex;align-items:center;gap:10px;
+  flex:1 1 auto;min-width:0;
+  margin:0;padding:0;border:0;background:transparent;
+  font:inherit;color:inherit;letter-spacing:inherit;text-transform:inherit;
+  text-align:left;cursor:pointer;
+}
+.sec-head-flat:hover .sec-title,
+.sec-head-flat:hover .sec-mark { color:var(--qt-accent); }
+.sec-head-flat:focus-visible { outline:none;box-shadow:var(--qt-focus);border-radius:4px; }
+
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
 /* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
 .lessons { list-style:none;margin:0;padding:14px 4px 0;display:flex;flex-direction:column;gap:6px; }
@@ -591,8 +657,21 @@ const cumPnlOption = computed(() => {
 .exec-hint { font-size:10px;color:var(--qt-text-2);opacity:.75; }
 /* 风控拦截复盘：拦对/错过两个方向分开显示，别只看一个「平均收益」 */
 .blocked-box { margin:0 4px 10px;padding:12px;border:1px solid color-mix(in srgb, var(--qt-warn) 22%, transparent);border-radius:10px;background:color-mix(in srgb, var(--qt-warn) 5%, transparent); }
-.blocked-head { display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px; }
-.blocked-title { font-size:12px;font-weight:600;color:var(--qt-warn); }
+.blocked-head { display:flex;flex-wrap:wrap;align-items:center;gap:10px; }
+/* 拦截块的标题行自带 warn 配色：折叠按钮只包「标题 + 指示符」并放在最左，
+   右侧仍是「主要来自」/动作胶囊/躲过-错过/口径 ?（help-anchor 的 margin-left:auto 保持不变） */
+.blocked-toggle {
+  display:inline-flex;align-items:center;gap:6px;min-width:0;
+  margin-left:-6px;padding:2px 6px;border:1px solid transparent;border-radius:6px;
+  background:transparent;cursor:pointer;text-align:left;
+  transition:background .15s ease,border-color .15s ease;
+}
+.blocked-toggle:hover { background:color-mix(in srgb, var(--qt-warn) 10%, transparent);border-color:color-mix(in srgb, var(--qt-warn) 28%, transparent); }
+.blocked-toggle:focus-visible { outline:none;box-shadow:var(--qt-focus); }
+.blocked-toggle .sec-mark { color:var(--qt-warn);opacity:.85; }
+/* 折叠态的间距交给 body 的 margin-top，收起时 .blocked-head 不再留一截空底 */
+.blocked-body { margin-top:10px; }
+.blocked-title { font-size:12px;font-weight:600;color:var(--qt-warn);min-width:0;white-space:normal;overflow-wrap:anywhere; }
 .blocked-total { font-size:12px;color:var(--qt-text-2); }
 .blocked-total b { color:var(--qt-text-1);font-family:var(--qt-font-num); }
 /* 拦截集中度：多数拦截来自同一个理由时先点破，否则读者会以为 15 条是 15 种原因各拦一次 */

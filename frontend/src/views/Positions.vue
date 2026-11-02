@@ -155,7 +155,7 @@ import KlineChart from '../components/charts/KlineChart.vue'
 import Reconcile from '../components/Reconcile.vue'
 import { t1Locked, t1IsToday, t1Note } from '../utils/position.js'
 // 价格/百分比统一口径：ETF 3 位、个股 2 位；change_pct 是百分数数值，传比例给 fmtSignedPct
-import { fmtMoney, fmtPct, fmtPrice, fmtSignedMoney, fmtSignedPct, digitsOf } from '../utils/format.js'
+import { fmtMoney, fmtNum, fmtPct, fmtPrice, fmtSignedMoney, fmtSignedPct, digitsOf } from '../utils/format.js'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -230,7 +230,7 @@ const summaryRows = computed(() => {
       { label:'总资产', value:fmt(p.value.total_assets), tip:'账户总资产 = 持仓市值 + 可用资金' },
       { label:'持仓市值', value:fmt(p.value.market_value), tip:'所有持仓股票的当前总市值' },
       { label:'可用资金', value:fmt(p.value.cash), tip:'可立即用于买入的现金' },
-      { label:'仓位比', value:`${p.value.total_assets>0?((p.value.market_value/p.value.total_assets)*100).toFixed(1):0}%`, tip:'持仓市值 / 总资产' },
+      { label:'仓位比', value:`${p.value.total_assets>0 ? fmtNum((p.value.market_value/p.value.total_assets)*100, 1) : '0.0'}%`, tip:'持仓市值 / 总资产' },
       { label:'累计盈亏', value:fmtPnl(p.value.total_profit), cls:pnlCls(p.value.total_profit), tip:'累计总盈亏（含浮动）' },
     ]
   }

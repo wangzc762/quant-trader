@@ -138,7 +138,7 @@
               <div class="holding-row">
                 <span>浮动盈亏</span>
                 <strong class="num" :class="pnlCls(selectedHolding.pnlPct)">
-                  {{ selectedHolding.pnlPct >= 0 ? '+' : '' }}{{ selectedHolding.pnlPct?.toFixed(2) }}%
+                  {{ selectedHolding.pnlPct != null ? fmtSignedPct(selectedHolding.pnlPct / 100) : '—' }}
                 </strong>
               </div>
             </div>
@@ -285,7 +285,7 @@ import { useModeStore } from '../stores/mode'
 import { useToastStore } from '../stores/toast'
 import { api } from '../api'
 import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
-import { fmtMoney, fmtPrice, fmtSignedMoney } from '../utils/format.js'
+import { fmtMoney, fmtPrice, fmtSignedMoney, fmtSignedPct } from '../utils/format.js'
 
 const toast = useToastStore()
 

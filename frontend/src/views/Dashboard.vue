@@ -289,7 +289,7 @@ async function submitCash() {
     const fn = cashAction.value === 'deposit' ? api.depositCash : api.withdrawCash
     await fn(cashAmount.value)
     cashMsgOk.value = true
-    cashMsg.value = `${cashAction.value === 'deposit' ? '入金' : '出金'} ¥${cashAmount.value.toLocaleString()} 成功`
+    cashMsg.value = `${cashAction.value === 'deposit' ? '入金' : '出金'} ${fmtMoney(cashAmount.value)} 成功`
     cashAmount.value = null
     // 刷新数据
     real.value = (await api.getRealPortfolio()).data

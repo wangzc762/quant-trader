@@ -153,7 +153,7 @@
       </div>
 
       <div class="table-wrap" v-else-if="candidates.length">
-      <table class="data-table">
+      <table class="data-table" ref="tableEl">
         <thead>
           <tr>
             <th class="hide-sm">#</th>
@@ -198,6 +198,7 @@
                       <span>{{ c.name }}</span>
                       <span class="m-only num">{{ fmtPrice(c.price, digitsOf(c.code)) }} · {{ c.pct_chg != null ? fmtSignedPct(c.pct_chg / 100) : '-' }}</span>
                       <span class="tag tag-hold">{{ typeLabel(c.instrument_type) }}</span>
+                      <span class="detail-hint">↑ / ↓ 切换候选 · Esc 收起</span>
                     </div>
                     <p class="reason">{{ c.recommend_reason || '暂无推荐理由' }}</p>
                     <div v-if="c.multi_round" class="multi-round-box">
@@ -299,7 +300,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 import { digitsOf, fmtMoney, fmtPct, fmtPrice, fmtSignedPct } from '../utils/format'
@@ -314,6 +315,7 @@ const running    = ref(false)
 const deepRunning = ref(false)
 const modeStore  = useModeStore()
 const expandedCode = ref('')
+const tableEl = ref(null)          // 候选表，用来找当前展开行做 scrollIntoView
 const analysisType = ref('single')
 const rounds = ref(null)
 const validRounds = ref(null)
@@ -411,10 +413,15 @@ const customWeightCount = ref(0)
 
 onMounted(() => {
   load()
+  // 键盘导航只在本页挂载期间生效：onUnmounted 里就摘掉，不泄漏到其它路由
+  window.addEventListener('keydown', onKeydown)
   api.getSettings().then(res => {
     const w = res.data?.screening?.factor_weights || {}
     customWeightCount.value = Object.values(w).filter(v => v > 0).length
   }).catch(() => {})
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
 })
 watch(() => modeStore.mode, () => { selectedHistoryId.value = ''; load() })
 
@@ -557,6 +564,45 @@ function peHint(pe) {
 
 function toggle(code) {
   expandedCode.value = expandedCode.value === code ? '' : code
+}
+
+// ── 键盘导航：有展开候选时 ↑/↓ 换一只（按 candidates 顺序，到边界停住不循环），Esc 收起 ──
+function isTypingTarget(el) {
+  return !!(el && typeof el.closest === 'function' && el.closest('input, select, textarea, [contenteditable]'))
+}
+
+function activeRowEl() {
+  return tableEl.value ? tableEl.value.querySelector('.screen-row.active') : null
+}
+
+function onKeydown(e) {
+  // 没展开候选时这个页面不接受方向键，保持原有滚动行为
+  if (!expandedCode.value) return
+  // Ctrl/⌘/Alt 组合键留给浏览器
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  // 输入框、下拉、可编辑区域里的按键不抢
+  if (isTypingTarget(e.target)) return
+
+  if (e.key === 'Escape') {
+    expandedCode.value = ''
+    return
+  }
+
+  const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0
+  if (!step) return
+  const list = candidates.value || []
+  const i = list.findIndex(c => c.code === expandedCode.value)
+  if (i === -1) return
+  const next = i + step
+  // 边界（第一只再↑ / 最后一只再↓）停住：按键照样吃掉，免得整页跟着滚
+  e.preventDefault()
+  if (next < 0 || next >= list.length) return
+  expandedCode.value = list[next].code
+  // 等展开行渲染完再滚，只滚到「能看见」为止，不把页面顶走
+  nextTick(() => {
+    const row = activeRowEl()
+    if (row) row.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function minLotText(c) {
@@ -702,6 +748,9 @@ function sentimentTag(s) {
 .detail-title { display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:10px; }
 /* 手机上表格隐藏了现价/涨跌幅列，改在详情标题里给 */
 .m-only { display:none;color:var(--qt-text-2);font-weight:400;font-size:var(--qt-fs-xs); }
+/* 键盘提示：放在详情标题行里，跟着 .detail-title 一起换行。
+   不用 nowrap（390 宽会把面板撑出横向滚动），min-width:0 让它能被 flex 压缩。 */
+.detail-hint { min-width:0;color:var(--qt-text-3);font-size:11px;font-weight:400;letter-spacing:0;line-height:1.5;white-space:normal; }
 .reason { margin:0 0 14px;color:var(--qt-text-1);line-height:1.7;font-size:var(--qt-fs-sm); }
 .factor-summary { margin:-4px 0 14px;color:var(--qt-accent);font-size:var(--qt-fs-xs);line-height:1.6; }
 .metric-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px; }
