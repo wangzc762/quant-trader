@@ -1461,3 +1461,10 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 回归：`npm test` 50 pass / 0 fail；`npm run build` 6.74s；`sweep36.js` 48 次整页加载 `bad=[]`。
 - 教训（写进 journal 供后续轮参考）：接口注入验证前先确认组件真正调的是哪个 endpoint（`stores/portfolio.js` 与 `api/index.js` 各看一遍），不要按名字猜；`paper`/`mysql` 两套持仓字段也不同（`stock_code+quantity+available+cost_price` vs `stock_code+count+avg_cost`）。
 - 下一轮优先级：①`/trade` 卖出面板在「实盘模式」下的取数与字段映射（`count/avg_cost`）还没在真实数据下验过（生产 MySQL 无持仓）；②`/screening` 键盘导航的排序假设（当前按渲染顺序，加排序后要跟 `candidates` 同步）；③`/stats` 折叠状态切 tab 后是否保留（现在是组件重建即复位）。
+
+
+## 第 42 轮 · 补充：实盘模式卖出面板只读核对（2026-11-02 21:2x）
+
+- 生产 MySQL 无持仓，实盘卖出下拉只能靠代码路径核对：`frontend/src/views/Trade.vue:372-377` 把 `realHoldings` 映射成 `{code: stock_code, name: stock_name||code, quantity: count, available: count, cost: avg_cost, price: current_price, pnlPct: change_pct||0}`，字段与 `backend/api/routes.py` 的 `/mysql/real-portfolio` 返回一致（`holdings[*].stock_code/count/avg_cost/current_price/change_pct`）。
+- 因此第 42 轮发现的那处 `name` 缺陷只影响模拟盘（实盘本来就用 `stock_name`）。
+- 下一轮优先级保持：①实盘卖出路径有真实持仓后再验；②选股键盘导航的排序假设；③统计页折叠状态是否跨 tab 保留。
