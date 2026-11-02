@@ -44,7 +44,7 @@
         <thead><tr>
           <th data-tip="订单创建时间">时间</th><th data-tip="股票代码">代码</th>
           <th data-tip="买入或卖出">方向</th><th data-tip="成交价格（保留原始精度）">成交价</th>
-          <th data-tip="成交股数">数量</th><th data-tip="成交金额">金额</th>
+          <th data-tip="成交股数">数量</th><th class="c-opt" data-tip="成交金额">金额</th>
           <th class="c-opt" data-tip="佣金+印花税">费用</th><th data-tip="订单状态">状态</th>
           <th class="c-opt">备注</th>
         </tr></thead>
@@ -55,7 +55,7 @@
             <td><span :class="o.action==='买入'?'tag-buy':'tag-sell'" class="tag">{{ o.action }}</span></td>
             <td class="num" :title="`¥${o.price}`">{{ fmtPrice(o.price) }}</td>
             <td class="num">{{ o.quantity }}</td>
-            <td class="num">¥{{ o.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
+            <td class="num c-opt">¥{{ o.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
             <td class="num c-opt cell-dim"
               :data-tip="`佣金 ¥${o.commission.toFixed(2)} + 印花税 ¥${o.stamp_duty.toFixed(2)}`">
               ¥{{ (o.commission+o.stamp_duty).toFixed(2) }}
@@ -74,7 +74,7 @@
           <th data-tip="交易日期">日期</th><th class="c-opt">分类</th><th data-tip="股票/ETF代码">代码</th>
           <th class="c-opt" data-tip="名称">名称</th><th data-tip="交易方向">方向</th>
           <th data-tip="交易价格（元/份）">价格</th><th data-tip="交易数量">数量</th>
-          <th data-tip="交易金额（元）">金额</th><th data-tip="手续费（元）">手续费</th>
+          <th class="c-opt" data-tip="交易金额（元）">金额</th><th class="c-opt" data-tip="手续费（元）">手续费</th>
           <th class="c-opt" data-tip="备注">备注</th>
         </tr></thead>
         <tbody>
@@ -86,7 +86,7 @@
             <td><span :class="t.trans_type==='buy'?'tag-buy':'tag-sell'" class="tag">{{ t.trans_type==='buy'?'买入':'卖出' }}</span></td>
             <td class="num">{{ t.price ? `¥${t.price.toFixed(4)}` : '-' }}</td>
             <td class="num">{{ t.quantity ?? '-' }}</td>
-            <td class="num">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
+            <td class="num c-opt">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
             <td class="num" style="color:var(--text-dim)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
             <td class="c-opt" style="font-size:12px;color:var(--text-dim)">{{ t.notes || '-' }}</td>
           </tr>
@@ -197,5 +197,7 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
     color:var(--qt-text-3);
   }
   .cell-time { font-size:11px; }
+  /* 金额=价格×数量（可派生）、手续费是小钱：手机上先让位给「时间/代码/方向/价格/数量/状态」 */
+  .data-table th, .data-table td { padding:5px 6px; }
 }
 </style>
