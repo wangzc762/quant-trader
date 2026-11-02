@@ -5,47 +5,60 @@
         <div class="page-title">订单<span class="page-kicker">ORDERS</span></div>
         <div class="page-subtitle">{{ isSim ? '模拟成交记录' : '实盘交易记录 · MySQL transactions' }}</div>
       </div>
-      <div class="filter-row">
-        <label class="filter-label">日期</label>
-        <input v-if="isSim" type="date" class="date-input" v-model="filterDate"
-               title="留空显示全部，选日期只看当天" @change="load" />
-        <button v-if="isSim && filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
-        <select v-else class="date-input" v-model="filterModule" @change="load">
-          <option value="">全部</option>
-          <option v-for="m in modules" :key="m" :value="m">{{ m }}</option>
-        </select>
+      <div class="filter-stack">
+        <div class="filter-row">
+          <label class="filter-label">日期</label>
+          <input v-if="isSim" type="date" class="date-input" v-model="filterDate"
+                 title="留空显示全部，选日期只看当天" @change="load" />
+          <button v-if="isSim && filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
+          <select v-else class="date-input" v-model="filterModule" @change="load">
+            <option value="">全部</option>
+            <option v-for="m in modules" :key="m" :value="m">{{ m }}</option>
+          </select>
+        </div>
+        <div v-if="isSim" class="filter-row">
+          <label class="filter-label">方向</label>
+          <button v-for="d in dirOptions" :key="d" class="filter-pill"
+                  :class="{ on: dirFilter === d }" @click="dirFilter = d">{{ d }} {{ dirCount(d) }}</button>
+          <span class="filter-gap" />
+          <label class="filter-label">状态</label>
+          <button v-for="s in statusOptions" :key="s.v" class="filter-pill"
+                  :class="{ on: statusFilter === s.v }" @click="statusFilter = s.v">{{ s.t }}</button>
+        </div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header">
         {{ isSim ? '模拟订单记录' : '实盘交易记录' }}
-        <span class="num" style="color:var(--text-dim)">{{ items.length }} 条</span>
+        <span class="num" style="color:var(--text-dim)">
+          {{ isSim && (dirFilter || statusFilter) ? `${shown.length} / ${items.length} 条` : `${items.length} 条` }}
+        </span>
       </div>
 
       <!-- 模拟订单 -->
-      <table class="data-table" v-if="isSim && items.length">
+      <table class="data-table" v-if="isSim && shown.length">
         <thead><tr>
           <th data-tip="订单创建时间">时间</th><th data-tip="股票代码">代码</th>
-          <th data-tip="买入或卖出">方向</th><th data-tip="成交价格">成交价</th>
+          <th data-tip="买入或卖出">方向</th><th data-tip="成交价格（保留原始精度）">成交价</th>
           <th data-tip="成交股数">数量</th><th data-tip="成交金额">金额</th>
-          <th data-tip="佣金+印花税">费用</th><th data-tip="订单状态">状态</th>
-          <th>备注</th>
+          <th class="c-opt" data-tip="佣金+印花税">费用</th><th data-tip="订单状态">状态</th>
+          <th class="c-opt">备注</th>
         </tr></thead>
         <tbody>
-          <tr v-for="o in items" :key="o.id">
-            <td class="num" style="color:var(--text-dim);font-size:11px">{{ o.created_at }}</td>
+          <tr v-for="o in shown" :key="o.id">
+            <td class="num cell-time" :title="o.created_at">{{ fmtTime(o.created_at) }}</td>
             <td class="num amber">{{ o.stock_code }}</td>
             <td><span :class="o.action==='买入'?'tag-buy':'tag-sell'" class="tag">{{ o.action }}</span></td>
-            <td class="num">¥{{ o.price.toFixed(2) }}</td>
+            <td class="num" :title="`¥${o.price}`">{{ fmtPrice(o.price) }}</td>
             <td class="num">{{ o.quantity }}</td>
             <td class="num">¥{{ o.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
-            <td class="num" style="font-size:11px;color:var(--text-dim)"
+            <td class="num c-opt cell-dim"
               :data-tip="`佣金 ¥${o.commission.toFixed(2)} + 印花税 ¥${o.stamp_duty.toFixed(2)}`">
               ¥{{ (o.commission+o.stamp_duty).toFixed(2) }}
             </td>
             <td><span :class="statusTag(o.status)" class="tag" :data-tip="statusHint(o.status)">{{ statusLabel(o.status) }}</span></td>
-            <td style="font-size:12px;color:var(--text-dim)">{{ o.reject_reason || '-' }}</td>
+            <td class="c-opt cell-note">{{ o.reject_reason || '-' }}</td>
           </tr>
         </tbody>
       </table>
@@ -75,7 +88,10 @@
         </tbody>
       </table>
 
-      <div v-else class="empty-state"><div class="empty-icon">◳</div>暂无记录</div>
+      <div v-else class="empty-state">
+        <div class="empty-icon">◳</div>
+        {{ isSim && (dirFilter || statusFilter) ? '没有符合筛选条件的订单' : '暂无记录' }}
+      </div>
     </div>
   </div>
 </template>
@@ -91,6 +107,36 @@ const items        = ref([])
 const filterDate   = ref('')
 const filterModule = ref('')
 const modules      = ref([])
+const dirFilter    = ref('')
+const statusFilter = ref('')
+
+const dirOptions = ['全部', '买入', '卖出']
+const statusOptions = [
+  { v: '', t: '全部' }, { v: 'filled', t: '已成交' }, { v: 'pending', t: '待成交' },
+  { v: 'rejected', t: '已拒绝' }, { v: 'cancelled', t: '已撤单' },
+]
+
+const shown = computed(() => items.value.filter(o => {
+  if (dirFilter.value && dirFilter.value !== '全部' && o.action !== dirFilter.value) return false
+  if (statusFilter.value && o.status !== statusFilter.value) return false
+  return true
+}))
+
+const dirCount = d => (d === '全部' ? items.value.length : items.value.filter(o => o.action === d).length)
+
+// 成交价按原始精度显示：ETF 三位小数不能被四舍五入成 0.75
+function fmtPrice(p) {
+  if (p === null || p === undefined) return '-'
+  const s = Number(p).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
+  return '¥' + s
+}
+
+// 列表只需要 月-日 时:分，完整时间进 title
+function fmtTime(t) {
+  if (!t) return '-'
+  const m = String(t).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/)
+  return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : t
+}
 
 onMounted(async () => {
   modules.value = (await api.getMysqlModules()).data
@@ -112,12 +158,25 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 </script>
 
 <style scoped>
-.filter-row { display:flex;gap:8px;align-items:center; }
+.filter-stack { display:flex;flex-direction:column;gap:8px;align-items:flex-end; }
+.filter-row { display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end; }
+.filter-gap { width:6px; }
 .filter-label { font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--qt-text-3);font-family:var(--font-num); }
+.cell-time { color:var(--qt-text-3);font-size:12px;white-space:nowrap; }
+.cell-dim { font-size:11px;color:var(--qt-text-3); }
+.cell-note { font-size:12px;color:var(--qt-text-3);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .date-input { background:var(--qt-surface-2);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:0 12px;height:36px;color:var(--qt-text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
 .date-input:focus { border-color:var(--qt-accent); }
 .date-input::-webkit-datetime-edit { color:var(--qt-text); }
 .date-input::-webkit-datetime-edit-fields-wrapper { color:var(--qt-text); }
 .date-input::-webkit-calendar-picker-indicator { cursor:pointer;opacity:.7; }
 .date-input::-webkit-calendar-picker-indicator:hover { opacity:1; }
+
+@media (max-width: 640px) {
+  .filter-stack { align-items:stretch; }
+  .filter-row { justify-content:flex-start; }
+  /* 手机上备注/费用两列没有信息量，藏掉让表格正好放下 */
+  .c-opt { display:none; }
+  .cell-time { font-size:11px; }
+}
 </style>
