@@ -65,7 +65,8 @@
   docW=390, topbar.scrollWidth=390, clientWidth=390 全部通过；状态带宽度 362（= 390 − 28 内边距），
   .rs-detail 179px 且 	ext-overflow=ellipsis，不再外溢。
 - 1600px 回归（shot.js / + 3check.js）：无 JS 报错、token/圆角不变，总览截图与改动前一致。
-- 遗留噪声：mobile.js 仍会报 s-detail:334/179 一类 —— 那是 [data-tip]::after 提示气泡的 scrollWidth
+- 遗留噪声：mobile.js 仍会报 
+s-detail:334/179 一类 —— 那是 [data-tip]::after 提示气泡的 scrollWidth
   （绝对定位、不可见），不是真实溢出。判「真溢出」要看 document.scrollWidth 与 	opbar.scrollWidth，
   或只看 getBoundingClientRect().width > vw。
 
@@ -213,7 +214,8 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
 ### 证据
 - ackend/api/routes.py:395 trade_buy：sim 分支只把 code/quantity 传给 PaperEngine.place_order，**ody.price 被忽略**；
   ackend/engine/paper.py 的 place_order 用 _get_exec_price 按 matching.price_mode（生产是 sk1）从行情取价。
-  实盘分支则把 price 交给 eal_account.trade_buy —— 两边对「买入价格」的语义不一致。
+  实盘分支则把 price 交给 
+eal_account.trade_buy —— 两边对「买入价格」的语义不一致。
 - 前端 Trade.vue 把这个价格当成交价用：executeBuy 里 mount = buy.value.price * quantity 写进「本次会话成交记录」，
   成功提示也是 @ ¥；上一轮刚加的费用预估同样按这个价算。→ 模拟盘下这是**假成交价**。
 - T+1：paper._fill_buy 里当天买入 vailable=0（	oday = date.today()），所以「今天买、今天卖」在模拟盘不可能；
@@ -221,7 +223,8 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
 
 ### 本轮做法（optimize 相位执行）
 1. 前端按模式区分价格语义：模拟盘价格标签改「参考价（按卖一价成交）」，实盘保持「买入价格（元）」；
-   成交后用接口返回的 esult.price 显示/记录，而不是用户填的值；费用预估在模拟盘注明「按参考价估算，实际以卖一价成交」。
+   成交后用接口返回的 
+esult.price 显示/记录，而不是用户填的值；费用预估在模拟盘注明「按参考价估算，实际以卖一价成交」。
 2. 端到端验卖出：模拟盘买 100 份 512480（现价 ¥0.744，约 ¥79.40 含 5 元最低佣金）→ 读 orders/ccount 核对
    成交价、佣金、现金；再把该持仓 vailable 置 100（模拟 T+1 次日），用界面卖出 100 份，核对 orders（ETF 印花税应为 0）、
    现金回补与界面「预计到账」是否一致。
@@ -234,7 +237,8 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
 ### 执行（optimize）
 - Trade.vue 价格语义按模式分开：
   - 模拟盘标签「参考价（元）」，提示「成交价以卖一价为准」，费用块底部加一行「按参考价估算；模拟盘实际按卖一价成交」；实盘仍叫「买入价格（元）」。
-  - executeBuy/executeSell 改用接口返回的 esult.price 作为成交价：写进「本次会话成交记录」、成功提示带 @ ¥x，
+  - executeBuy/executeSell 改用接口返回的 
+esult.price 作为成交价：写进「本次会话成交记录」、成功提示带 @ ¥x，
     模拟盘成交价与填的值不同时提示「（填的 x，模拟盘按卖一价成交）」；买入成功后把输入框回填成真实成交价。
 - commit d126e96，已推送并部署 8090。
 
@@ -267,11 +271,13 @@ pm run build → ✓ built in 6.79s（仅 rontend/src/views/Trade.vue 改动，
   - 模拟：表单项 ["股票代码", "参考价（元）", "买入数量（股）", "选择持仓"]，.fee-note = 「按参考价估算；模拟盘实际按卖一价成交」。
   - 实盘：["股票代码", "买入价格（元）", …]，.fee-note 不存在 —— 两种模式文案确实分开了。
 - 端到端（上一相位实录，此处复核）：买 100 份 512480 预估 ¥79.30、台账 commission 5.0 / stamp 0 / cash 999,920.70；卖 100 份预估到账 ¥69.30、台账 stamp 0 / realized -10.00 / cash 999,990.00 —— 预估与台账逐项一致。
-- 主题：亮色 1600 下「参考价（元）」与提示行齐全，.fee-note 计算色 gb(139, 149, 167)（--qt-text-3），不喧宾夺主；截图 .shots/light1600_trade2.png。
+- 主题：亮色 1600 下「参考价（元）」与提示行齐全，.fee-note 计算色 
+gb(139, 149, 167)（--qt-text-3），不喧宾夺主；截图 .shots/light1600_trade2.png。
 - 尺寸：390 宽 document.scrollWidth = 390，无元素宽于视口。
 
 ### 本轮失败/遗留
-- 无失败。唯一没验的是「实盘提交」路径（需要真钱），只能靠 eal_account.trade_buy 单测兜底。
+- 无失败。唯一没验的是「实盘提交」路径（需要真钱），只能靠 
+eal_account.trade_buy 单测兜底。
 
 ### 下一轮优先级
 1. /orders 页：现在台账里有两笔真实测试订单，可以核对筛选条（日期/方向/状态）、金额与佣金列、390 下的列裁剪。
@@ -288,7 +294,8 @@ pm run build → ✓ built in 6.79s（仅 rontend/src/views/Trade.vue 改动，
   1. 第一次点「确认买入」没成交，是因为我把代码填进了价格框（input[placeholder="如 512480"] 才是代码框），按钮当时是 disabled —— 不是提交 bug。
   2. 页面没有 toast 浮层：成交结果走的是按钮旁的 .result 内联条（ToastHost 存在但本轮没有任何调用触发它）。
 - 390 宽：.fee-note 自身 scrollWidth=296 <= width=296，document.scrollWidth=390；截图 .shots/m390_trade_fee.png。
-- 亮色 1600：.fee-note 颜色 gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
+- 亮色 1600：.fee-note 颜色 
+gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
 
 ### 模拟台账现状（测试副作用，需在 HANDOFF 记一笔）
 - 订单 5 笔：13:56 买 100@0.743、13:57 卖 100@0.743、14:03 买 100@0.749、14:04 买 100@0.749、14:05 买 100@0.749。
@@ -346,7 +353,8 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 - 桌面/亮色/暗色截图：.shots/orders_sim.png、.shots/light1600_orders.png、.shots/light390_orders2.png。
 
 ### 失败/教训
-- 无功能失败。中途 eal390.js 报错是我自己的脚本问题（先取 element handle 再逐次 evaluate，页面切模式后句柄失效），改成 page.evaluate 里按文本点按钮即通过 —— 记一笔，免得下次误判成页面 bug。
+- 无功能失败。中途 
+eal390.js 报错是我自己的脚本问题（先取 element handle 再逐次 evaluate，页面切模式后句柄失效），改成 page.evaluate 里按文本点按钮即通过 —— 记一笔，免得下次误判成页面 bug。
 
 ### 下一轮优先级
 1. 持仓页：300 股 512480 vailable=0 却没有一句「今日买入，T+1 才可卖」，像是被冻结 —— 加解释 + 可卖数量 tooltip。
@@ -690,7 +698,9 @@ LIGHT390 /stats    docW=390
 ERRORS none
 `
 - 信号页 pill：34px 高、17px 半径、激活态靛紫 —— 与订单页一致。
-- 今日待办内：gba(240,165,0) / gba(255,61,110) **0 命中**，v2 琥珀/洋红已清。
+- 今日待办内：
+gba(240,165,0) / 
+gba(255,61,110) **0 命中**，v2 琥珀/洋红已清。
 - 亮色 390 三页 docW=390 无横向溢出；全程 pageErrors=0。
 
 **下一轮优先级**
@@ -1419,7 +1429,7 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `npm test` **34 pass / 0 fail**；`npm run build` 5.98s 通过；部署 `00e91e9` 到 8090。
   - `/screening` 实盘首行：`¥1.163`（ETF 3 位）、`+0.43%`（带符号）、权重 `14.53%`。
   - `/trade`：参考现价 `¥0.7380`（无重复 ¥），费用块 `成交金额¥73.80 / 佣金¥5.00 / 合计支出¥78.80 / 下单后可用¥999,921.20`。
-  - `/quote`：因子评分 `55 分`（此前会渲染 `55 分` 但}`(score*100).toFixed(0)` 对空值会出 NaN，现在走 fmtNum 兜底 `—`）。
+  - `/quote`：因子评分 `55 分`（评分是 0~1 的比例，改走 fmtNum 并保留「分」，空值兜底 `—`）。
   - `/`（模拟）：统计卡 `¥1,000,000.00`、`仓位 0.0%`、`净值 1.0000`。
   - `sweep36.js` 48 次整页加载 `bad=[]`；`pageErrors=0`。
 - 约定说明：`format.js` 的空值统一 `—`(U+2014)，与 Positions/Orders/Reconcile 一致；表格里个别列（如持仓名称）仍显式 `-`，属既有写法，未动。
