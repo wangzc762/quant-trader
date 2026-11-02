@@ -688,8 +688,8 @@ def _snapshot_expired(doc: dict) -> bool:
     时效判断不能用「有没有这个字段」顶替：抓不到时间戳就当它新鲜（宁可少算
     一次，也不因为解析失败天天重算）；能解析出来才比较天数。
     """
-    raw = (doc.get("generated_at") or doc.get("reviewed_at")
-           or doc.get("updated_at") or "")
+    raw = (doc.get("computed_at") or doc.get("generated_at")
+           or doc.get("reviewed_at") or doc.get("updated_at") or "")
     if not raw:
         return False
     try:

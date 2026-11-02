@@ -90,6 +90,22 @@ class LatestSnapshotGuardTest(unittest.TestCase):
         out, rev, _ = _run(doc)
         rev.assert_called_once()
 
+    def test_computed_at_is_honoured_for_expiry(self):
+        # 生产落库的键名是 computed_at（review 写入时用它），不是 generated_at：
+        # 只认后者会让旧快照永远判不出过期，16:20 那次失败时页面一直显示旧结论。
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
+               "computed_at": "2020-01-01T00:00:00+08:00"}
+        out, rev, _ = _run(doc)
+        rev.assert_called_once()
+
+    def test_fresh_computed_at_is_returned_as_is(self):
+        doc = {"available": True, "execution": {}, "by_regime": {},
+               "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
+               "computed_at": "2999-01-01T00:00:00+08:00"}
+        out, rev, _ = _run(doc)
+        rev.assert_not_called()
+
     def test_unparsable_timestamp_is_treated_as_fresh(self):
         doc = {"available": True, "execution": {}, "by_regime": {},
                "by_type": {}, "blocked": {}, "lessons": [], "schema_version": 2,
