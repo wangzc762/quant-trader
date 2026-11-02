@@ -188,7 +188,11 @@ const statusMsg = ref('')
 const regime    = ref(null)
 const freshness = ref(null)
 const healthText = computed(() => {
-  const stages = freshness.value?.stages || {}
+  const f = freshness.value
+  // 没有预检（或预检过期）时，别让首页只显示三个「?」——用盘前/选股的状态顶上。
+  if (!f?.available) return f?.fallback_reason || f?.reason || '数据体检未知'
+  if (f.stale && f.fallback_reason) return `预检已过期 · ${f.fallback_reason}`
+  const stages = f.stages || {}
   return [['bars', '日线'], ['metrics', '指标'], ['suspend', '停牌']].map(([key, label]) => {
     const s = stages[key] || {}
     const mark = s.status === 'ok' ? '✓' : s.status === 'skipped' ? '·' : s.status === 'failed' ? '✗' : '?'

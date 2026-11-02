@@ -180,6 +180,11 @@ def trigger_for_job(job_id: str):
 class SchedulerService:
     """持有领导权的调度服务。"""
 
+    # 这些任务失败一次，当天的「候选/信号」就没有了；失败后 10 分钟补跑一次。
+    RETRYABLE_JOBS = ("pre_market_real", "pre_market_sim",
+                      "screening_real", "screening_sim")
+    RETRY_DELAY_MINUTES = 10
+
     def __init__(self, owner_id: str | None = None):
         self.owner_id = owner_id or f"{os.getenv('HOSTNAME', 'sched')}-{uuid.uuid4().hex[:8]}"
         self.scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
@@ -188,6 +193,7 @@ class SchedulerService:
         self._renew_thread: threading.Thread | None = None
         self._alert_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._retried: set = set()
 
     # ── 领导权 ──────────────────────────────────────────────────────────
     def is_leader(self) -> bool:
@@ -284,7 +290,54 @@ class SchedulerService:
                 else logging.WARNING
             logger.log(level, "[%s] 调度执行完成: %s (run_id=%s)",
                        job_id, result["status"], result["run_id"])
+            if self._should_retry(job_id, result):
+                self._schedule_retry(job_id)
         return _runner
+
+    def _should_retry(self, job_id: str, result: dict) -> bool:
+        """盘前/选股失败要不要补跑一次：非交易日不补、同一天只补一次。"""
+        if job_id not in self.RETRYABLE_JOBS:
+            return False
+        if (result or {}).get("status") != "failed":
+            return False
+        summary = (result or {}).get("summary") or {}
+        reason = f"{summary.get('reason') or ''}{result.get('error') or ''}"
+        if "非交易日" in reason:
+            return False
+        return job_id not in self._retried
+
+    def _schedule_retry(self, job_id: str):
+        """失败后 10 分钟补跑一次（一次性 job，不进周期表）。"""
+        from datetime import timedelta
+
+        self._retried.add(job_id)
+        run_at = datetime.now(SHANGHAI) + timedelta(minutes=self.RETRY_DELAY_MINUTES)
+
+        def _go():
+            if not self._is_leader:
+                logger.warning("[%s] 补跑时本实例已无领导权，放弃", job_id)
+                return
+            from backend import jobs as jobs_mod
+            try:
+                occ = jobs_mod.occurrence_key_for(job_id) + ":retry"
+                r = jobs_mod.run_job(job_id, {"fast": self._fast_pre(), "retry": True},
+                                     trigger_type="retry", occurrence_key=occ,
+                                     allow_rerun=True)
+                logger.log(logging.INFO if r["status"] in ("succeeded", "skipped")
+                           else logging.WARNING,
+                           "[%s] 自动补跑完成: %s (run_id=%s)",
+                           job_id, r["status"], r["run_id"])
+            except Exception:
+                logger.exception("[%s] 自动补跑失败", job_id)
+
+        try:
+            self.scheduler.add_job(
+                _go, "date", run_date=run_at,
+                id=f"{job_id}:retry", replace_existing=True,
+                misfire_grace_time=600, coalesce=True, max_instances=1)
+            logger.warning("[%s] 失败，已安排 %s 自动补跑一次", job_id, run_at.isoformat())
+        except Exception:
+            logger.exception("[%s] 安排自动补跑失败", job_id)
 
     @staticmethod
     def _fast_pre() -> bool:

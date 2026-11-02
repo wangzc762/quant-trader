@@ -318,6 +318,118 @@ def _run_brief(run: Optional[dict]) -> Optional[dict]:
     }
 
 
+@router.get("/data-status")
+def data_status():
+    """盘前到底「有没有数据可用」—— 一句话回答，页面不用自己解析 summary。
+
+    预检（08:20）只覆盖数据齐不齐；这里覆盖的是「盘前/选股今天跑没跑、成没成」：
+    08:50 失败时首页仍显示昨天的候选，用户只能看到「没信号」，看不出是失败。
+    返回 `data_status`：ok / no_trading_day / 待运行 / no_job_day / failed / 过期。
+    """
+    return _data_status_payload()
+
+
+def _data_status_payload() -> dict:
+    today = datetime.now(SHANGHAI).date()
+    pre = _latest_run(("pre_market_real", "pre_market_sim"))
+    scr = _latest_run(("screening_real", "screening_sim"))
+    out = {"date": str(today), "is_trading_day": None}
+    try:
+        from backend.engine.trade_calendar import is_trading_day
+        out["is_trading_day"] = bool(is_trading_day(today))
+    except Exception:
+        pass
+    out["pre_market"] = _run_bucket(pre, today, out["is_trading_day"],
+                                    count_keys=("analyzed_count", "signals_count"))
+    out["screening"] = _run_bucket(scr, today, out["is_trading_day"],
+                                   count_keys=("candidate_count",))
+    out["data_status"] = _combine_status(out, today)
+    out["reason"] = _status_reason(out)
+    return out
+
+
+def _latest_run(job_ids: tuple) -> Optional[dict]:
+    best = None
+    for jid in job_ids:
+        for run in st.list_runs(job_id=jid, limit=1):
+            if best is None or str(run.get("started_at") or "") > str(best.get("started_at") or ""):
+                best = run
+    return best
+
+
+def _run_bucket(run: Optional[dict], today, trading_day, count_keys=()) -> dict:
+    if not run:
+        return {"available": False, "status": "none", "data_status": "待运行",
+                "at": None}
+    summary = run.get("summary") or {}
+    status = str(run.get("status") or "")
+    at = run.get("started_at")
+    bucket = {
+        "available": True, "status": status, "at": at,
+        "job_id": run.get("job_id"),
+        "counts": {k: summary.get(k) for k in count_keys if summary.get(k) is not None},
+    }
+    if status == "failed":
+        bucket["data_status"] = "failed"
+    elif "非交易日" in str(summary.get("reason") or ""):
+        bucket["data_status"] = "no_trading_day"
+    elif status == "skipped":
+        bucket["data_status"] = "no_job_day"
+    elif _is_stale(at, today):
+        bucket["data_status"] = "过期"
+    elif status in ("succeeded", "partial"):
+        bucket["data_status"] = "ok" if status == "succeeded" else "partial"
+    else:
+        bucket["data_status"] = "待运行"
+    return bucket
+
+
+def _is_stale(at, today) -> bool:
+    try:
+        when = datetime.fromisoformat(str(at)).date()
+    except (TypeError, ValueError):
+        return False
+    return when < today
+
+
+def _combine_status(out: dict, today) -> str:
+    if out.get("is_trading_day") is False:
+        return "no_trading_day"
+    buckets = [b for b in (out.get("pre_market"), out.get("screening")) if b]
+    # 没跑过的那个不算「坏消息」：盘前跑成功、选股当天没跑，也不该把结论压成「待运行」。
+    live = [b for b in buckets if b.get("available")]
+    if not live:
+        return "待运行"
+    states = {b.get("data_status") for b in live}
+    for want in ("failed", "过期", "partial", "待运行", "no_job_day"):
+        if want in states:
+            return want
+    return "ok"
+
+
+def _status_reason(out: dict) -> str:
+    status = out.get("data_status")
+    pre = out.get("pre_market") or {}
+    scr = out.get("screening") or {}
+    if status == "no_trading_day":
+        return "今天不是交易日，不会有盘前信号"
+    if status == "failed":
+        which = "盘前分析" if pre.get("data_status") == "failed" else "选股"
+        return f"{which}失败；10 分钟后会自动重试一次，也可在任务中心手动重跑"
+    if status == "过期":
+        which = "盘前分析" if pre.get("data_status") == "过期" else "选股"
+        return f"{which}今天还没跑（最近一次是 {pre.get('at') or scr.get('at')}）"
+    if status == "待运行":
+        return "今天的盘前还没跑（08:50 开始）"
+    if status == "partial":
+        return "盘前跑完了但有阶段失败，先看任务中心的阶段明细"
+    n = (pre.get("counts") or {}).get("analyzed_count")
+    m = (scr.get("counts") or {}).get("candidate_count")
+    if n or m:
+        return f"今天已分析 {n or '?'} 只、候选 {m or '?'} 只"
+    return "盘前与选股今天都跑完了"
+
+
 @router.get("/freshness")
 def data_freshness():
     """数据体检：最近一次盘前预检 —— 「今天的分析到底用的是哪天的数据」。
@@ -327,8 +439,11 @@ def data_freshness():
     detail 摊平成一句人话，免得每次要去任务中心翻运行记录。
     """
     runs = st.list_runs(job_id="dependency_preflight", limit=1)
+    fallback = _status_reason(_data_status_payload())
     if not runs:
-        return {"available": False, "reason": "还没有跑过数据预检"}
+        # 没有预检运行不代表「今天没有数据」——盘前可能已经跑过。
+        return {"available": False, "reason": "还没有跑过数据预检",
+                "fallback_reason": fallback}
     run = runs[0]
     summary = run.get("summary") or {}
     stages = summary.get("stages") or {}
@@ -347,6 +462,7 @@ def data_freshness():
                    for name in ("bars", "metrics", "suspend")},
         "warnings": [w.get("text") for w in (summary.get("warnings") or [])
                      if isinstance(w, dict) and w.get("text")][:3],
+        "fallback_reason": fallback,
     }
 
 
