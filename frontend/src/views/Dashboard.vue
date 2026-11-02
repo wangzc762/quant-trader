@@ -42,8 +42,16 @@
       </span>
     </div>
 
+    <!-- 今天盘前没跑成：演练里出现过「自动化开、任务却 failed」，没有横幅时首页只能靠翻任务中心 -->
+    <div v-if="dataStatus && dataStatus.failed" class="card fresh-card" style="border-left-color:var(--qt-danger)">
+      <span class="fc-label" style="color:var(--qt-danger)">盘前分析失败</span>
+      <span class="fc-text" style="color:var(--qt-danger)">{{ dataStatus.reason || '今天的盘前信号没产出来' }}</span>
+      <router-link to="/scheduler" class="fc-link">去任务中心看原因 →</router-link>
+      <span class="fc-time">{{ (dataStatus.checked_at || '').slice(5, 16).replace('T', ' ') }}</span>
+    </div>
+
     <!-- 数据体检：分析用的数据齐不齐（取 08:20 预检的结论） -->
-    <div v-if="freshness && freshness.available" class="card fresh-card"
+    <div v-else-if="freshness && freshness.available" class="card fresh-card"
          :style="{ borderLeftColor: freshness.ok && !freshness.stale ? 'var(--qt-ok)' : 'var(--qt-warn)' }">
       <span class="fc-label">数据体检</span>
       <span class="fc-text" :style="{ color: healthTone }">{{ healthText }}</span>
@@ -187,6 +195,7 @@ const syncing   = ref(false)
 const statusMsg = ref('')
 const regime    = ref(null)
 const freshness = ref(null)
+const dataStatus = ref(null)
 const healthText = computed(() => {
   const f = freshness.value
   // 没有预检（或预检过期）时，别让首页只显示三个「?」——用盘前/选股的状态顶上。
@@ -232,6 +241,7 @@ onMounted(async () => {
   if (dpnl.status === 'fulfilled') realDailyPnl.value = dpnl.value.data
   try { regime.value = (await api.getMarketRegime()).data } catch {}
   try { freshness.value = (await api.getFreshness()).data } catch {}
+  try { dataStatus.value = (await api.getDataStatus()).data } catch {}
 })
 
 watch(() => modeStore.mode, loadSignals)
@@ -318,6 +328,8 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .fc-text  { flex:1;min-width:0; }
 .fc-warn  { color:var(--qt-warn);font-size:12px;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .fc-time  { color:var(--qt-text-3);font-size:12px;white-space:nowrap;flex-shrink:0; }
+.fc-link  { color:var(--qt-accent);font-size:12px;text-decoration:none;white-space:nowrap;flex-shrink:0; }
+.fc-link:hover { text-decoration:underline; }
 
 @media (max-width:640px) {
   .stat-strip { grid-template-columns:repeat(2,1fr) !important; }

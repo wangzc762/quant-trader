@@ -88,6 +88,7 @@ export const api = {
   getSchedulerStatus:  ()            => http.get('/scheduler/status'),
   getSchedulerJobs:    ()            => http.get('/scheduler/jobs'),
   getFreshness:        ()            => http.get('/scheduler/freshness'),
+  getDataStatus:       ()            => http.get('/scheduler/data-status'),
   getSchedulerRuns:    (params = {}) => http.get('/scheduler/runs', { params }),
   getSchedulerRun:     (runId)       => http.get(`/scheduler/runs/${runId}`),
   getSchedulerMetrics: ()            => http.get('/scheduler/metrics'),
