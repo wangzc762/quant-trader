@@ -220,7 +220,7 @@
           </div>
 
           <button class="btn btn-primary btn-save" style="margin-top:12px"
-            :disabled="saving.screening" @click="saveScreening">
+            :disabled="saving.screening || Object.keys(numErrors).length > 0" @click="saveScreening">
             {{ saving.screening ? '保存中...' : '保存选股配置' }}
           </button>
         </div>
@@ -277,26 +277,32 @@
             <div class="cfg-group">
               <label class="cfg-label" data-tip="单标的持仓总市值上限 = 账户总资产 × 此比例（2026-09 起按总资产口径，不再按可用现金）">单标最大仓位（按总资产）</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.max_position_pct_pct" min="5" max="100" step="5" /><span class="unit">%</span></div>
+              <p v-if="numErrors.max_position_pct_pct" class="num-err">{{ numErrors.max_position_pct_pct }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="同时持有的标的数量上限">最大持仓数</label>
               <input class="cfg-input" type="number" v-model.number="risk.max_stocks" min="1" max="30" />
+              <p v-if="numErrors.max_stocks" class="num-err">{{ numErrors.max_stocks }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="AI置信度低于此值的信号被自动过滤">最低置信度</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.min_confidence_pct" min="50" max="99" step="5" /><span class="unit">%</span></div>
+              <p v-if="numErrors.min_confidence_pct" class="num-err">{{ numErrors.min_confidence_pct }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="当日总亏损超过此比例时停止所有新交易">单日亏损熔断</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.max_daily_loss_pct_pct" min="1" max="20" /><span class="unit">%</span></div>
+              <p v-if="numErrors.max_daily_loss_pct_pct" class="num-err">{{ numErrors.max_daily_loss_pct_pct }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="个别标的亏损超过此比例自动止损">个股止损</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.stop_loss_pct_pct" min="3" max="30" /><span class="unit">%</span></div>
+              <p v-if="numErrors.stop_loss_pct_pct" class="num-err">{{ numErrors.stop_loss_pct_pct }}</p>
             </div>
             <div class="cfg-group">
               <label class="cfg-label" data-tip="个别标的盈利超过此比例自动止盈">个股止盈</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.take_profit_pct_pct" min="5" max="200" /><span class="unit">%</span></div>
+              <p v-if="numErrors.take_profit_pct_pct" class="num-err">{{ numErrors.take_profit_pct_pct }}</p>
             </div>
 
             <div class="cfg-divider"></div>
@@ -317,13 +323,15 @@
             <div class="cfg-group" v-show="risk.position_mode==='atr'">
               <label class="cfg-label" data-tip="ATR仓位模式下，每笔交易承担的风险占总资产的比例">ATR 单笔风险</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.atr_risk_pct_pct" min="0.5" max="5" step="0.5" /><span class="unit">%</span></div>
+              <p v-if="numErrors.atr_risk_pct_pct" class="num-err">{{ numErrors.atr_risk_pct_pct }}</p>
             </div>
             <div class="cfg-group" v-show="risk.stop_loss_mode==='atr'">
               <label class="cfg-label" data-tip="ATR止损模式下，止损线 = 成本价 - N × ATR">ATR 止损倍数</label>
               <div class="risk-row"><input class="cfg-input" type="number" v-model.number="risk.atr_stop_multiplier" min="1" max="5" step="0.5" /><span class="unit">×ATR</span></div>
+              <p v-if="numErrors.atr_stop_multiplier" class="num-err">{{ numErrors.atr_stop_multiplier }}</p>
             </div>
 
-            <button class="btn btn-primary btn-save" style="margin-top:12px" :disabled="saving.risk" @click="saveRisk">
+            <button class="btn btn-primary btn-save" style="margin-top:12px" :disabled="saving.risk || Object.keys(numErrors).length > 0" @click="saveRisk">
               {{ saving.risk ? '保存中...' : '保存风控参数' }}
             </button>
           </div>
@@ -902,6 +910,9 @@ async function saveRisk() {
 .btn-add-type:hover { opacity:.7; }
 
 .cfg-divider { border-top:1px solid var(--qt-line);margin:8px 0;opacity:.5; }
+
+/* 数字字段的非法提示：红=涨色，项目里错误态一贯用 --qt-up */
+.num-err { color:var(--qt-up); font-size:11px; margin:2px 0 0; }
 
 /* 选股配置 */
 /* 3 列必须写 minmax(0,1fr)：`1fr` 的隐含最小值是 min-content，而一列内容的下限
