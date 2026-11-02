@@ -1088,3 +1088,29 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 **结论**：本轮改动全部可复现验证通过；唯一的观感待办是日志跳转动画 1.2s 偏长（可改 `behavior:'auto'` 或 `scrollIntoView({block:'nearest'})`），以及 5 列统计带在窄平板上字号 20px 偏挤。
 
 **下一轮优先级**：①日志命中跳转改成即时（`block:'center', behavior:'auto'`）并复测 ②`/screening` 390 详情面板布局实测（用了两次探针都没展开，先修探针口径）③vitest 基建（instrumentType + 金额格式化纯函数）④实盘 5 列统计带把内联 grid 搬到 CSS（按 `isSim` 加 class），顺手解决 1025–1200 字号挤。
+
+
+### 第 28 轮 · analyze（2026-11-02 19:12）
+只读诊断，四项定位完成，可拆成 3 个 worker + 我 1 项（文件互不重叠）。
+
+**A · 日志跳转 1.2s（`frontend/src/views/Logs.vue:249`）**
+`el.scrollIntoView({ block: 'center', behavior: 'smooth' })` —— 平滑动画在 194 行/ACI 高的容器里跑满约 1.2s。改成 `behavior:'auto'`（或 `block:'nearest'`）即瞬时到位。文件单点，1 行改动。
+
+**B · 选股页详情标签被压扁（`frontend/src/views/Screening.vue`）**
+实测 390：`.strategy-tags` 宽 310px，标签被 flex 压到 65–70px，而内容 `scrollWidth` 是 100–134px —— 文字溢出标签底色，读起来像乱码。根因：`.tag` 是 `display:inline-flex` 且没设 `flex-shrink:0`，在 `display:flex` 的 `.strategy-tags` 里被压缩；`.strategy-tags .tag{white-space:normal}` 只在 ≤640 生效，桌面仍 nowrap。
+修法：`.detail-panel .tag { flex:0 0 auto; }`（不被压缩，放不下就换行）+ 390 下把标签内边距/字号微调；顺带把 390 面板 1589px 的高度压一压（`.detail-panel` padding 14→12、`.strategy-tags` gap 6→5）。
+
+**C · 首页统计带内联 grid（`frontend/src/views/Dashboard.vue:69-70`）**
+`:style="{ gridTemplateColumns: isSim ? 'repeat(4,1fr)' : 'repeat(5,1fr)' }"` 写死在模板里，CSS 无法按模式区分，只能靠 `!important` 在 ≤1024 覆盖成两列；1025–1200 实盘 5 列每列仅 154–193px、字号仍 20px（当前金额不裁，但 8 位金额会 ellipsis）。
+修法：删内联 style，改 `:class="{ 'stat-strip--real': !isSim }"`，CSS 里 `.stat-strip{grid-template-columns:repeat(4,minmax(0,1fr))}` / `.stat-strip--real{repeat(5,minmax(0,1fr))}`，并给 `@media (1025–1280)` 一个 `font-size:19px` 档。
+
+**D · 前端单测基建（`frontend/package.json` + 新 `frontend/tests/`）**
+现状：零测试。设备上有 Node v24（`--experimental-default-type=module` 已被移除），frontend 没有 `"type":"module"`，而 `vite.config.js` 已是 ESM、`src` 里 0 处 `require(` —— 可以加 `"type":"module"` + `"scripts.test": "node --test tests/"`，用内置 `node:test` 写纯函数测试，**不引入 vitest，不加依赖、不改 lock**。测试对象：`src/utils/instrumentType.js`（typeOptions/typeColorOf/typeLabelOf/typeStyleOf 的 6 类映射与 fallback）。
+
+**并行拆分（文件不重叠）**
+- W1 · `frontend/src/views/Screening.vue` · 标签不被压缩 + 390 面板密度 → 交付：改后 390 下 `.detail-panel .tag` 的 `w==sw`、页面 `docW=390`。
+- W2 · `frontend/src/views/Dashboard.vue` · 内联 grid 搬进 CSS（按模式加 class）+ 1025–1280 字号档 → 交付：实盘 5 卡在 1100 下 5 列且 `.stat-value` 不 ellipsis（用长金额 fixture 验证）。
+- W3 · `frontend/package.json` + `frontend/tests/*` · Node 内置 test 基建 + instrumentType 用例 → 交付：`npm test` 输出 `pass N / fail 0`，且 `npm run build` 仍通过。
+- 我 · `frontend/src/views/Logs.vue` · 跳转改即时 → 交付：点「下一处」后 ≤200ms `curVisible=true`。
+
+**风险**：W3 给 package.json 加 `"type":"module"` 会影响 vite 解析（需当场 `npm run build` 复验）；W1 改 `.tag` 的 flex 可能让长标签撑高面板，需量高度。
