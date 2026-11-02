@@ -439,6 +439,32 @@ def _price_snapshot(stock_code: str, instrument_type: Optional[str] = None) -> s
             + "\n".join(f"- {ln}" for ln in lines))
 
 
+def _market_context() -> str:
+    """当前大盘状态（本系统的择时口径）。
+
+    深度分析读不到这一层：它不知道今天处在防御档、个股会被风控拦下，
+    于是经常给出「买入」而实际根本不会执行。把档位摆到它面前，
+    让它至少在建议里对齐「能不能买」这件事。
+    """
+    try:
+        from backend.engine.market_regime import get_regime
+
+        r = get_regime() or {}
+        if not r.get("regime"):
+            return ""
+        allow = "可以新开仓" if r.get("allow_buy") else (
+            "暂停新开仓（只有宽基/策略型 ETF 例外，且半仓）")
+        scale = r.get("position_scale")
+        line = f"- 当前 {r.get('regime')}档：{r.get('reason')}"
+        line += f"\n- 本档{allow}"
+        if scale is not None:
+            line += f"；仓位系数 {scale}"
+        return "\n\n---\n【当前大盘状态（本系统择时口径）】\n" + line
+    except Exception as e:  # pragma: no cover
+        logger.debug("大盘状态附加失败: %s", e)
+        return ""
+
+
 def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     """本系统自己的证据：八因子投票 + 历史结论。附在深度报告末尾。
 
@@ -451,6 +477,10 @@ def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
         parts.append(_price_snapshot(stock_code, instrument_type))
     except Exception as e:
         logger.debug("附加行情快照失败 %s: %s", stock_code, e)
+    try:
+        parts.append(_market_context())
+    except Exception as e:
+        logger.debug("附加大盘状态失败 %s: %s", stock_code, e)
     try:
         from backend.engine.qbot_strategies import evaluate_symbol
         t = evaluate_symbol(str(stock_code).split(".")[0].zfill(6),

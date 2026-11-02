@@ -55,7 +55,18 @@ class PriceSnapshotTest(unittest.TestCase):
         with mock.patch("backend.engine.bar_store.load_bars", return_value=_bars(n=3)):
             text = analyst._price_snapshot("563360", "etf_broad")
         self.assertIn("收盘", text)
-        self.assertIn("份额" if False else "收盘", text)
+
+    def test_market_context_in_evidence(self):
+        regime = {"regime": "防御", "reason": "沪深300 跌破 MA20 与 MA60",
+                  "allow_buy": False, "position_scale": 0.5}
+        with mock.patch("backend.engine.bar_store.load_bars", return_value=_bars()), \
+             mock.patch("backend.engine.market_regime.get_regime", return_value=regime), \
+             mock.patch("backend.engine.qbot_strategies.evaluate_symbol",
+                        return_value={"score": 0.5, "signals": []}):
+            text = analyst._local_evidence("600519", "stock")
+        self.assertIn("当前大盘状态", text)
+        self.assertIn("暂停新开仓", text)
+        self.assertIn("仓位系数 0.5", text)
 
 
 if __name__ == "__main__":
