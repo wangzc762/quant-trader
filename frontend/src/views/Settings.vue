@@ -858,7 +858,7 @@ async function saveRisk() {
 .name-input   { flex:1; }
 .type-select  { width:100px!important;flex-shrink:0;font-size:12px;padding:8px 6px; }
 .quick-add    { display:flex;gap:8px;flex-wrap:wrap;padding-top:4px; }
-.btn-add-type { padding:5px 12px;border-radius:5px;font-size:12px;font-family:var(--font-num);cursor:pointer;border:1px solid;background:transparent;transition:opacity .2s; }
+.btn-add-type { padding:5px 12px;border-radius:5px;font-size:12px;font-family:var(--font-num);cursor:pointer;border:1px solid;background:transparent;transition:opacity .2s;min-height:30px;display:inline-flex;align-items:center; }
 .btn-add-type:hover { opacity:.7; }
 
 .cfg-divider { border-top:1px solid var(--border);margin:8px 0;opacity:.5; }

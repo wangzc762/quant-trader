@@ -250,7 +250,7 @@ defineExpose({ load })
 .today-card { margin-bottom:16px; }
 .today-head { display:flex;align-items:center;justify-content:space-between; }
 .today-meta { display:flex;align-items:center;gap:10px;color:var(--text-dim);font-size:11px;text-transform:none;letter-spacing:0; }
-.today-refresh { background:transparent;border:1px solid var(--border);border-radius:5px;color:var(--text-dim);cursor:pointer;width:24px;height:24px;transition:all .15s; }
+.today-refresh { background:transparent;border:1px solid var(--border);border-radius:5px;color:var(--text-dim);cursor:pointer;width:30px;height:30px;transition:all .15s; }
 .today-refresh:hover { border-color:var(--amber);color:var(--amber); }
 
 .today-body { padding:16px 20px; }
