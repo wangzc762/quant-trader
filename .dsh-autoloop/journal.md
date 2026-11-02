@@ -1323,3 +1323,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
     - `/`、`/positions` 的 canvas 都在（1 个）、`/stats` 空态 0 个 canvas、三页 `pageerror=[]`、`docW=1600` 无溢出；
     - `/backtest` 正常渲染结果表，无 500。
 - **下一轮优先级**：①`/backtest` 指标卡与历史表仍手拼 `%`（本轮范围外）；②`/dashboard` 的 `TodayActions` 余额文案与 `format.js` 口径再对一遍；③`/orders` 表头「成交价」与 `/positions` 的「现价」是否统一 3 位小数；④给 `format.js` 的 `fmtPct` 默认参数补一条单测（当前只测了显式 1 位）。
+
+
+## 第 35 轮 · test（2026-11-02 20:0x，相位复核）
+
+- `cd frontend && npm test` → `tests 31 / pass 31 / fail 0`；`npm run build` → `✓ built in 7.22s`（entry 190.49 kB）。
+- 提交 `eba8652` 已部署 8090（`QT_CODE_VERSION=eba8652 docker compose build quant-frontend` + `up -d`）。
+- 浏览器复核（`shot35b.js`，拦截 `/api/portfolio` 注入持仓，字段用真实结构 `stock_code/stock_name/current_price/profit`）：
+  - 今日买入（buy_date 2026-11-02）：行内「今日买入 400 股，明日可卖」，悬浮「买入日 2026-11-02，这 400 股按 T+1 明日才可卖」；
+  - 7 天前（2026-10-26）：行内「T+1 冻结中」，悬浮「买入日 2026-10-26，可卖 600/1000 股，T+1 解锁尚未生效」；
+  - 390 下 `docW=390`、无 pageerror；截图 `.shots/r35/positions_today.png`、`positions_old.png`、`positions_today390.png`；
+  - `/backtest` 1600 正常渲染，截图 `.shots/r35/backtest_1600.png`。
+- 说明：第一次截图用错字段（`code/name/pnl`）导致表格空行、`t1Notes=[]`，按 `frontend/src/views/Positions.vue:37-57` 的真实字段重投后才渲染 —— 这本身也验证了「字段名不一致会静默空表」。
+- 下一轮优先级（承接上一段）：①`/backtest` 指标卡与历史表的 `%` 仍手拼；②`TodayActions` 余额文案与 `format.js` 口径对齐；③`fmtPct` 默认参数补单测；④`/orders` 与 `/positions` 现价小数位统一。
