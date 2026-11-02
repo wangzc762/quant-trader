@@ -1114,3 +1114,28 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 我 · `frontend/src/views/Logs.vue` · 跳转改即时 → 交付：点「下一处」后 ≤200ms `curVisible=true`。
 
 **风险**：W3 给 package.json 加 `"type":"module"` 会影响 vite 解析（需当场 `npm run build` 复验）；W1 改 `.tag` 的 flex 可能让长标签撑高面板，需量高度。
+
+## 第 29 轮 · optimize + test（2026-11-02 19:10）
+
+### 做了什么
+- **选股详情标签不再被压扁**（`frontend/src/views/Screening.vue`）：`.detail-panel .tag{flex:0 0 auto}` 覆盖全局 `.tag` 默认的 `flex-shrink:1`；≤900 面板 padding 收一档、≤640 标签 gap 5px。
+- **首页统计带按模式分列**（`frontend/src/views/Dashboard.vue`）：删掉模板内联 `gridTemplateColumns`，改 `:class="{'stat-strip--real': !isSim}"` + CSS `.stat-strip`(4) / `.stat-strip--real`(5) / `@media (1025–1280){ .stat-value 19px }`；≤1024 的两列 `!important` 原样保留。
+- **日志命中即时跳转**（`frontend/src/views/Logs.vue:249`）：`scrollIntoView` 的 `behavior:'smooth'` → `'auto'`（长列表 smooth 要跑 1.2s 才稳定）。
+- **前端第一个单测**（`frontend/package.json` + `frontend/tests/instrumentType.test.js`）：`"type":"module"`、`"test":"node --test "tests/**/*.test.js""`（Node 24 下 `node --test tests/` 会 MODULE_NOT_FOUND）；9 条用例覆盖类型映射/fallback/样式派生；无新依赖、lock 未动。
+
+### 验证（生产 8090，`c40a3ff`）
+- `npm test` → pass 9 / fail 0；`npm run build` 2.94s 通过。
+- `/logs` 点「下一处」：`scrollTop` 29737 → 6980，**60ms 内**完成（原来 smooth 要 ~1.2s）。
+- `/screening` 390：8 个标签全部 `textW ≤ 内宽`（`allFit:true`，例 `布林线均值回归` 75/75、`RSI/StochRSI` 64/64），`docW=390`；截图 `.shots/r29/panel_390.png` 可见标签成胶囊、两行排布。
+  - 注意：`scrollWidth` 在 flex + 文本节点上会报「内容宽 132」的假值（Chrome 的已知怪异行为），判定要用 Range 的 `getBoundingClientRect` 或 `clientWidth`，这条已写进经验。
+- `/dashboard` 390/768 两列、1100/1600 模拟四列，`@media(1025–1280)` 的 19px 生效（`fontRule:true`），`docW` 等于视口。
+
+### 结论/教训
+- 量「文字有没有被裁」不能只看 `scrollWidth`，要看文本 Range 的宽度；同一个坑已经第二次踩到（上次是 `[data-tip]::after`）。
+- Dashboard 列数从内联挪进 CSS 后，实盘 5 列在 1025–1280 仍贴边界（列 177px、文本盒 141px），8 位金额可能裁 1–2px；这是已知取舍，真出问题再把窗口下界抬到 1100。
+
+### 下一轮优先级
+1. `/stats` 的「样本少」胶囊与口径浮层联动（点胶囊直接展开对应说明）。
+2. `/trade` 手机端：费用块在 390 下可折叠，减少首屏滚动。
+3. `frontend/tests` 再补 2–3 个纯函数用例（日期格式化、金额格式化）。
+4. 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
