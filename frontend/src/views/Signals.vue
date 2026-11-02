@@ -444,5 +444,9 @@ const actionAdvice = a => {
   .decision-grid { grid-template-columns:1fr; }
   .detail-title { flex-wrap:wrap; }
   .detail-title .time { margin-left:0;width:100%; }
+  /* 全局 .data-table 在 ≤1000 是 nowrap，展开行里的摘要会撑宽整张表 */
+  .detail-row > td { white-space:normal; }
+  .detail-panel { white-space:normal; }
+  .detail-panel .tag { white-space:nowrap; }
 }
 </style>

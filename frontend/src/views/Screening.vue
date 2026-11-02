@@ -805,6 +805,11 @@ function sentimentTag(s) {
   .factor-grid { grid-template-columns:1fr; }
   .comparison-groups,
   .multi-round-grid { grid-template-columns:1fr; }
+  /* 全局 .data-table 在 ≤1000 是 nowrap，会把展开行里的长句子撑成一千多像素宽，
+     连带整张表超出卡片（768 实测表宽 1150 / 容器 658）。详情行自己换行，胶囊保持 nowrap。 */
+  .detail-row > td { white-space:normal; }
+  .detail-panel { white-space:normal; }
+  .detail-panel .tag { white-space:nowrap; }
 }
 /* 手机上展开行不再把整张表撑宽：列宽只按表头算，详情在窄列里自己换行 */
 @media (max-width:640px) {
