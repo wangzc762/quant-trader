@@ -102,3 +102,15 @@ measured：input 右缘 1517 / 单位 1525..1539 / 列右缘 1539）—— 改�
 1600 暗色 + 390 移动端截图；量「单位右缘 − 输入框右缘 = 0，且单位在框内」（tunit.js 扩展一列 inBox）；
 
 pm run build 通过 → 部署 8090 → HANDOFF 里不用新开条目（属于视觉收口，记日志即可）。
+
+### 执行（commit 976cbb）
+rontend/src/views/Backtest.vue 作用域样式新增：
+
+`css
+.bt-form .risk-row { position:relative; }
+.bt-form .risk-row .cfg-input { flex:1 1 auto;width:auto;min-width:0;padding-right:58px; }
+.bt-form .risk-row .unit { position:absolute;right:14px;top:50%;transform:translateY(-50%);
+  font-family:var(--qt-font-num);font-size:12px;color:var(--qt-text-3);pointer-events:none; }
+`
+并把 .umpire-hint 加 max-width:88ch。自检 
+pm run build 通过（6.2s）。
