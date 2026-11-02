@@ -77,3 +77,28 @@ measured：input 右缘 1517 / 单位 1525..1539 / 列右缘 1539）—— 改�
 顺手把「ML 交易裁判」的长段落限宽到 ~80ch，避免 1600 宽下一行 280 字。
 
 验证方式同上：建 → 部署 8090 → 1600 暗/亮 + 390 截图 → 记录 measured 值。
+
+## 第 2 轮（2026-11-02 13:4x）：回测配置表单「单位脱框」
+
+### 本轮选择
+/backtest 的配置表单里，带单位的数字输入（初始资金 元 / 单股仓位上限 % / 止损线 % / 止盈线 % / ATR 倍数 ×ATR）
+单位文字浮在输入框右侧的列边距里，和输入框本体脱开 —— 这是这个页面最常用的控件，视觉上像「框没画完」。
+
+### 证据（生产 8090，1600px）
+- 逐字段量：初始资金 列 1137–1539，输入框 1137–1517，单位「元」1525–1539 —— 单位在框外 8px 处。
+- 根因（全局样式，App.vue:769-771）：.risk-row { display:flex } + .risk-row .cfg-input { flex:1 }，
+  而 .cfg-input { width:100% }；flex 子项按 width 撑满后，.unit 被挤到 flex 剩余空间里，等于「框外后缀」。
+- 同类：ML 交易裁判 未训练时的说明段落在 1600 宽下量到 1230px 宽（13px 字号），一行 ~50 个汉字，读起来累。
+
+### 本轮做法
+1. Backtest.vue 作用域内把 .risk-row 改成「输入框 + 框内后缀」：
+   .bt-form .risk-row { position:relative }、
+   .bt-form .risk-row .cfg-input { flex:1 1 auto; width:auto; min-width:0; padding-right:58px }、
+   .bt-form .risk-row .unit { position:absolute; right:14px; top:50%; transform:translateY(-50%); color:var(--qt-text-3); font-size:12px; pointer-events:none }。
+2. .umpire-hint { max-width:88ch }（中文约 45–50 字/行），保留 13px/1.7。
+3. 不动 Settings 的同名 .risk-row（那里输入框是固定 112px、单位本来就在框右手边，观感正常）。
+
+### 验证方式
+1600 暗色 + 390 移动端截图；量「单位右缘 − 输入框右缘 = 0，且单位在框内」（tunit.js 扩展一列 inBox）；
+
+pm run build 通过 → 部署 8090 → HANDOFF 里不用新开条目（属于视觉收口，记日志即可）。
