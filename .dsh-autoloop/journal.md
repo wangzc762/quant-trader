@@ -1499,3 +1499,22 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - `cd frontend && npm test` 全绿、`npm run build` 通过；`sweep36.js` 48 次加载 `bad=[]`。
 - `/stats` 折叠后路由切走再回来，`#review-type-body` 仍为 `display:none`（sessionStorage 生效）；新开 tab 则默认全展开。
 - `/backtest` 指标卡不再出现长小数（如 `4.152345%`），统一两位。
+
+
+## 第 44 轮 · optimize（2026-11-02 21:2x）
+
+- 4 个 worker + 我串行改 `frontend/src/App.vue`，共 5 文件 / 59+ 27−，提交 `819d03c` 并部署 8090。
+- 改动：
+  1. `frontend/src/App.vue`：新增 `@media (max-width:1280px){ .hide-tb{display:none!important} }`（与 `hide-sm/hide-md/hide-xs` 同套命名）。
+  2. `frontend/src/views/Screening.vue`：成交额/量比/市盈率/市净率/总市值五列的 th+td 加 `hide-tb`（10 处）。
+  3. `frontend/src/views/Signals.vue`：目标价/摘要两列 th+td 加 `hide-tb`（4 处）；风险列保留（单个字 + tag，约 60px，收掉信息损失大、收益小）。
+  4. `frontend/src/views/Stats.vue`：折叠状态落 `sessionStorage['qt.stats.sec']`，读取/写入都包 try/catch，非法值回退全展开；`aria-expanded` 与 `v-show` 未动。
+  5. `frontend/src/views/Backtest.vue`：指标卡与对比/历史表的裸 `%` 改 `fmtPct(x/100)`；先核实后端 `backend/engine/backtest.py:385-389` 四个指标都已 ×100（含 `win_rate`），所以统一 /100，不做特例。
+- 验证（真实测量，1024/1100/1280）：
+  - `/screening`：可见列宽合计 = 表格宽（1024 下 694=694，1100 下 770=770，1280 下 950=950）→ 不再有真实横向溢出。
+  - `/signals`：同样合计等于表宽（8 列：时间/代码/名称/信号/置信度/风险/最终建议/风控）。
+  - **重要口径纠正**：`table.scrollWidth` 比 `clientWidth` 大 86–190px 是 `[data-tip]::after` 气泡（绝对定位、不可见）撑出来的，不代表内容真的溢出；判定要看「可见列宽之和 vs 表格宽」或 `document.scrollWidth`。这一条与之前 `rs-detail` 的教训同源，写进 journal 防止再误判。
+- 验证（其余）：
+  - `/stats`：点「按类型」收起 → 路由切到 `/` 再回 `/stats`，`#review-type-body` 仍 `display:none`（sessionStorage 生效）。
+  - `/backtest` 历史表：`104.15%`、`9.35%`（两位小数，不再裸抛长小数）。
+- 遗留（下一轮）：1600 宽下 `/screening` 仍然「可见列合计 1301 vs 表格 1270」差 31px（桌面档本来就有，`hide-tb` 到 1280 才生效）；要彻底不横滑得在 ≥1440 档再收一列或压内边距。
