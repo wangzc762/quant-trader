@@ -477,6 +477,9 @@ const actionAdvice = a => {
 .signal-row { cursor:pointer;transition:background .15s ease; }
 .signal-row:hover,
 .signal-row.active { background:var(--qt-accent-bg); }
+/* 键盘聚焦必须看得见：行可 tabindex 聚焦，光有 aria 不够 */
+.signal-row:focus { outline:none; }
+.signal-row:focus-visible { outline:2px solid var(--qt-accent); outline-offset:-2px; background:var(--qt-accent-bg); }
 .detail-row td { padding:0;border-top:none;background:var(--qt-surface-weak); }
 .detail-panel { display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;padding:18px 20px;border-top:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line); }
 /* 键盘提示：放详情内容末尾，颜色/字号走现有 token，不新增全局样式 */
