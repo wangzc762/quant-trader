@@ -513,3 +513,42 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 路由懒加载是**体感最强**的性能改动（2MB 单包 → 分包），只动一个文件、可量化（首包字节数 + 首屏 DOMContentLoaded）。
 
 **下一轮候选**：①`/screening` 详情面板的 390 探测（要先修探测脚本的点击）；②`/stats` 复盘卡「拦截 → 类型」间距；③、、/help 、、/quote 的深色对比度抽样；④`etf_share` 台账 detail 按日期拆分（后端，诊断已有方案）。
+
+## 第 19 轮 · 优化 + 测试（4 路并行落地，2 个提交上线）
+
+**提交**：`46dd663`（路由懒加载 + 五处触控尺寸）、`da565b9`（首页刷新钮 30、配置页新增按钮 30）、`7d0da1b`（订单页 pill 皮肤）。
+生产 frontend = `7d0da1b`，6 容器 healthy。
+
+**A · 路由懒加载（`frontend/src/router/index.js`，-14 行 import，14 个 `() => import(...)`）**
+- 构建产物对比：改前单 chunk **2093KB**；改后入口两段 `index-Dqa231OE.js 1294KB`（Element Plus 等 vendor）
+  + `index-vEO2SzoL.js 491KB`（App 壳）= **1785KB 首屏**，比之前少 ~308KB；
+  14 个视图各自成 chunk（7–38KB），ECharts 变成 `install-Dl4x05OA.js 33KB` + `installMarkLine-*.js 18KB`，
+  只被 `/backtest`、`/stats`、`/quote` 拉取 —— 首屏不再下载图表库。
+- 侧证：`node --check` 通过；静态 view import 归零；路由 path/meta 逐条未变；无 `@/` 别名混用（项目无 alias）。
+
+**B/C/D + 我 · 触控尺寸（390 实测，改前 → 改后）**
+| 控件 | 改前 | 改后 |
+|---|---|---|
+| 顶栏 `.theme-btn` | 28×28 | **34×34** |
+| `.nav-toggle` | 33×27 | **34×34** |
+| `/signals` `.filter-pill` | 54×26 | **54×34**（radius 保持 14 → 端部略直，见下） |
+| `/orders` `.filter-pill` | 42×23 | **64×34**，并补胶囊皮肤（radius 17、`.on` 紫底） |
+| `/settings` `.toggle-btn` | 44×24 | **44×34**，圆点 16→26、on 位移 23→13、radius 12→17 |
+| `/quote` `.kh-range` | 36×20 | **44×30** |
+| 首页 `.today-refresh` | 24×24 | 30×30 |
+| 配置页 `.btn-add-type` | 84×28 | 84×30 |
+
+- 验证脚本 `round19.js`：6 个路由 390 下「<30px 可点元素」**全部归零**，`docW=390`。
+- 开关几何实测：`btn 44×34, knob 26×26, off left-inset 4 / right 14, on 14 / 4` —— 对称、圆点在轨道内。
+- 1600 桌面：`/orders` `/settings` `/quote` `scrollW=1600` 无回归；订单页 pill 在桌面也变成有边框/有激活色的胶囊（改前是裸文字按钮）。
+
+**顺手修的真问题**：订单页 `.filter-pill` 原来**没有任何皮肤规则**（不是被覆盖，是从来没写过），
+390 下是裸 `<button>` 42×23；已补与信号页一致的胶囊样式（`var(--qt-line)` 边框、`.on` 用 `--qt-accent` 填充、radius 17）。
+
+**已知小瑕疵（未改，写进下一轮候选）**
+- `Signals.vue` pill 的 radius 仍是 14，34px 高时端部会出现 ~3px 直线段 —— 要纯胶囊需 17，但会牵动 26px 的旧口径，留给「筛癣条统一规范」一并处理。
+- `KlineChart.vue` 的 `const HEAD_H = 29` 是按 20px chip 实测的，chip 抬到 30px 后头部在移动端约 38px，画布少 ~10px；
+  实测 grid 底边 535 < 画布 ~560、滑块仍在画布内 → 无可见裁切，但底部留白变紧，可后续改成按 `.kline-head` 实测高度算。
+- 首包仍有 1294KB 的 vendor：`main.js` 全量 `Element Plus` + 全部图标全局注册是下一个大目标（按需引入）。
+
+**下一轮候选**：①Element Plus 按需引入（首包再降）②`/screening` 详情面板 390 探测（上一轮没展开，探针要改）③筛癣条统一规范（radius/高度/激活色）④`/help`、`/quote` 深色对比度抽样。
