@@ -377,6 +377,68 @@ def _review_calibration() -> str:
         return ""
 
 
+def _price_snapshot(stock_code: str, instrument_type: Optional[str] = None) -> str:
+    """最近行情的量化快照。
+
+    为什么要有：深度分析由 TradingAgents-CN 自己取数，新上市的 ETF/个股它取不到，
+    报告里就会写「净值、跟踪指数、折溢价、技术面与估值数据全部缺失」——而本地
+    `daily_bars` 里其实有收盘序列。不给它，模型只能空转或编一个「名义锚」。
+    这里只摆已结算的事实，不做判断。
+    """
+    code = str(stock_code).split(".")[0].zfill(6)
+    lines: list[str] = []
+    try:
+        from backend.engine import bar_store
+
+        df = bar_store.load_bars(code)
+        if df is not None and len(df) >= 2 and "close" in df.columns:
+            close = df["close"].astype(float)
+            last = float(close.iloc[-1])
+            day = str(df["date"].iloc[-1])[:10] if "date" in df.columns else ""
+            bits = [f"最近交易日 {day}，收盘 {last:.3f}" if day else f"最新收盘 {last:.3f}"]
+
+            def _pct(n: int) -> Optional[float]:
+                if len(close) <= n:
+                    return None
+                base = float(close.iloc[-1 - n])
+                return (last / base - 1) * 100 if base else None
+
+            for label, n in (("5 日", 5), ("20 日", 20), ("60 日", 60)):
+                v = _pct(n)
+                if v is not None:
+                    bits.append(f"{label} {v:+.2f}%")
+            if len(close) >= 20 and "high" in df.columns:
+                hi = float(df["high"].astype(float).iloc[-60:].max())
+                if hi > 0:
+                    bits.append(f"距 60 日高点 {(last / hi - 1) * 100:+.1f}%")
+            if "amount" in df.columns:
+                amt = df["amount"].astype(float).iloc[-20:]
+                amt = amt[amt > 0]
+                if len(amt):
+                    bits.append(f"20 日均成交额 {float(amt.mean()) / 1e8:.2f} 亿")
+            lines.append("；".join(bits))
+    except Exception as e:  # pragma: no cover - 快照失败不该挡住分析
+        logger.debug("行情快照失败 %s: %s", code, e)
+
+    if str(instrument_type or "").startswith("etf"):
+        try:
+            from backend.engine import fund_flow
+
+            flow = fund_flow.get_fund_flow(code)
+            if flow and flow.get("net_pct") is not None:
+                lines.append(f"主力资金（成分股加权）净占比 {float(flow['net_pct']):+.2f}%")
+            share = fund_flow.etf_share_signal(code)
+            if share and share.get("reason"):
+                lines.append(f"ETF 份额：{str(share.get('reason'))[:80]}")
+        except Exception as e:  # pragma: no cover
+            logger.debug("ETF 快照失败 %s: %s", code, e)
+
+    if not lines:
+        return ""
+    return ("\n\n---\n【本系统的行情快照（已结算数据，供你核对上述报告里的价格/涨跌描述）】\n"
+            + "\n".join(f"- {ln}" for ln in lines))
+
+
 def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     """本系统自己的证据：八因子投票 + 历史结论。附在深度报告末尾。
 
@@ -385,6 +447,10 @@ def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     在这里把证据摆上去，并要求与之冲突时必须逐条说明。
     """
     parts = []
+    try:
+        parts.append(_price_snapshot(stock_code, instrument_type))
+    except Exception as e:
+        logger.debug("附加行情快照失败 %s: %s", stock_code, e)
     try:
         from backend.engine.qbot_strategies import evaluate_symbol
         t = evaluate_symbol(str(stock_code).split(".")[0].zfill(6),
