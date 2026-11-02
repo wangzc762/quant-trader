@@ -333,3 +333,22 @@ pm run build → ✓ built in 6.79s（仅 rontend/src/views/Trade.vue 改动，
 - 亮色 1600 与 390 截图：.shots/light1600_orders.png、.shots/light390_orders2.png。
 
 下一轮优先级（写入待办）：①持仓页「今日买入 T+1 不可卖」提示（300 股 available=0 就在生产里）②实盘订单表在 390 下的列裁剪（10 列，多半要横滑）③HANDOFF 记模拟台账里的 5 笔测试订单。
+
+### 第 13 轮 · 测试（订单页）
+- 构建：
+pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，mtPrice 里补了两位小数与千分位）。
+- DOM 断言（真实 5 笔订单，脚本 ordtest.js）：
+  - prices = ["¥0.749","¥0.749","¥0.749","¥0.743","¥0.743"]；
+  - 	imes = ["11-02 14:05","11-02 14:04","11-02 14:03","11-02 13:57","11-02 13:56"]；
+  - 点「卖出」→ sellRows=1、表头 1 / 5 条；点「已拒绝」→ ◳ 没有符合筛选条件的订单；pageerror=[]。
+- 格式化边界（用请求拦截注入合成价格，验证的是线上 bundle）：[1439.98, 1, 0.7, 12.3456] → ["¥1,439.98","¥1.00","¥0.70","¥12.3456"]（mtinject.js）。
+- 实盘 tab（390）：16 行，document.scrollWidth=390、card 362 / wrap 360 / 表格 scrollWidth 773 —— 页面不横滚，10 列表格在容器内横滑。截图 .shots/m390_orders_real.png。
+- 桌面/亮色/暗色截图：.shots/orders_sim.png、.shots/light1600_orders.png、.shots/light390_orders2.png。
+
+### 失败/教训
+- 无功能失败。中途 eal390.js 报错是我自己的脚本问题（先取 element handle 再逐次 evaluate，页面切模式后句柄失效），改成 page.evaluate 里按文本点按钮即通过 —— 记一笔，免得下次误判成页面 bug。
+
+### 下一轮优先级
+1. 持仓页：300 股 512480 vailable=0 却没有一句「今日买入，T+1 才可卖」，像是被冻结 —— 加解释 + 可卖数量 tooltip。
+2. 实盘订单表 390：10 列里「分类/代码/名称」可合并、「备注」全空可隐藏，先把宽度压到 ~600 以内。
+3. HANDOFF 记 5 笔测试订单与 cash 变动（约 ¥999,750），避免下次看台账误判。
