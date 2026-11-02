@@ -138,9 +138,9 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .q-search { display:flex;gap:8px;align-items:center; }
 .q-search .cfg-input { width:220px; }
 .q-quick { display:flex;flex-wrap:wrap;gap:8px; }
-.q-chip { display:flex;align-items:center;gap:7px;background:var(--bg);
+.q-chip { display:flex;align-items:center;gap:7px;background:var(--qt-bg-page);
   border:1px solid var(--qt-line);border-radius:6px;padding:6px 11px;cursor:pointer;
-  transition:all .15s;color:var(--text); }
+  transition:all .15s;color:var(--qt-text-1); }
 .q-chip:hover { border-color:var(--qt-accent); }
 .q-chip.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--qt-accent); }
 .qc-name { font-size:12px;font-weight:600; }
@@ -154,9 +154,9 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .q-factor { border-bottom:1px solid var(--qt-line);padding-bottom:9px; }
 .q-factor:last-child { border-bottom:none;padding-bottom:0; }
 .qf-top { display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px; }
-.qf-name { font-size:12px;color:var(--text); }
+.qf-name { font-size:12px;color:var(--qt-text-1); }
 .qf-vote { font-size:11px;font-family:var(--font-num); }
-.qf-bar { position:relative;height:4px;background:var(--bg);border-radius:2px;overflow:hidden; }
+.qf-bar { position:relative;height:4px;background:var(--qt-bg-page);border-radius:2px;overflow:hidden; }
 .qf-bar-mid { position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--qt-line); }
 .qf-bar-fill { position:absolute;top:0;bottom:0;border-radius:2px; }
 .qf-reason { font-size:11px;color:var(--qt-text-2);margin-top:4px;line-height:1.5; }

@@ -120,7 +120,7 @@
           <span class="fs-icon">⚠</span>
           <span class="fs-text">{{ feedAltCount ? '已切换备用源' : '行情源限流中' }}</span>
           <span class="fs-detail">
-            {{ feedBlocked.length }} 个接口熔断 · 最快 {{ feedRetry }}s 后重试
+            {{ feedBlocked.length }} 个接口熔断 · 最快 {{ feedRetryText }}后重试
             <template v-if="feedAltCount"> · {{ feedAltCount }} 类数据走备源</template>
           </span>
         </div>
@@ -309,6 +309,13 @@ const feedRetry = computed(() => {
   if (!feedBlocked.value.length) return 0
   return Math.min(...feedBlocked.value.map(([, b]) => b.retry_in || 0))
 })
+// 343s 这种原始秒数读着费劲：超过一分钟说「约 N 分钟」
+const feedRetryText = computed(() => {
+  const s = feedRetry.value
+  if (!s) return ''
+  const m = Math.round(s / 60)
+  return m >= 1 ? `约 ${m} 分钟` : `${Math.round(s)} 秒`
+})
 
 // 有几类数据正在走备用源 —— 换源成功时状态带的措辞要跟着变，
 // 否则会让人以为数据断了，其实分析照常
@@ -394,19 +401,10 @@ onUnmounted(() => {
 
 <style>
 /* ── CSS 变量 ─────────────────────────────────────────────── */
-/* 旧变量名保留（大量组件在用），值统一映射到 tokens.css 的 v2 token，改一处全站生效 */
+/* 组件历史引用的短名（字体/圆角/阴影/卡底）在这里映射到 tokens.css；
+   品牌色/文本色/背景色的旧名已在 11-02 全量迁走（--amber/--text/--bg… 归零），不再保留兼容层 */
 :root, [data-theme="dark"] {
-  --bg: var(--qt-bg-page);
-  --bg2: var(--qt-bg-elev);
-  --bg3: var(--qt-surface-2);
   --bg-card: var(--qt-bg-card);
-  --border: var(--qt-line);
-  --amber: var(--qt-accent);
-  --amber-dim: var(--qt-accent-dim);
-  --green: var(--qt-down);
-  --red: var(--qt-up);
-  --text: var(--qt-text-1);
-  --text-dim: var(--qt-text-2);
   --shadow: var(--qt-shadow-card);
   --font-num: var(--qt-font-num);
   --font-ui: var(--qt-font-ui);
@@ -415,7 +413,7 @@ onUnmounted(() => {
 }
 
 * { margin:0; padding:0; box-sizing:border-box; }
-body { background:var(--bg); color:var(--text); font-family:var(--font-ui); transition:background .25s,color .25s; }
+body { background:var(--qt-bg-page); color:var(--qt-text-1); font-family:var(--font-ui); transition:background .25s,color .25s; }
 a { text-decoration:none; color:inherit; }
 
 /* dvh 而不是 vh：手机浏览器地址栏收放时 vh 不变，页面会被顶出去一截 */
@@ -766,7 +764,7 @@ a { text-decoration:none; color:inherit; }
 /* 通用表单（各页面共享） */
 .cfg-group { margin-bottom:12px; }
 .cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-2);text-transform:uppercase;margin-bottom:6px;cursor:default; }
-.cfg-input { width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-input { width:100%;background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
 .cfg-input:focus { border-color:var(--qt-accent); }
 .risk-row { display:flex;align-items:center;gap:8px; }
 .risk-row .cfg-input { flex:1; }

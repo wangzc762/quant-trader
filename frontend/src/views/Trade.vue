@@ -215,7 +215,7 @@
           </tr></thead>
           <tbody>
             <tr v-for="a in alerts" :key="a._id">
-              <td class="num amber">{{ a.stock_code }}<span v-if="a.name" style="color:var(--text);margin-left:6px">{{ a.name }}</span></td>
+              <td class="num amber">{{ a.stock_code }}<span v-if="a.name" style="color:var(--qt-text-1);margin-left:6px">{{ a.name }}</span></td>
               <td><span class="tag" :class="a.condition === 'above' ? 'tag-buy' : 'tag-sell'">{{ a.condition === 'above' ? '≥ 涨到' : '≤ 跌到' }}</span></td>
               <td class="num">¥{{ a.target_price }}</td>
               <td>
@@ -549,8 +549,8 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .form-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-2);text-transform:uppercase;margin-bottom:8px;cursor:default; }
 
 .trade-input {
-  background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
-  padding:10px 14px;color:var(--text);font-family:var(--font-num);font-size:14px;
+  background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;
+  padding:10px 14px;color:var(--qt-text-1);font-family:var(--font-num);font-size:14px;
   outline:none;transition:border-color .2s;width:100%;
 }
 .trade-input:focus { border-color:var(--qt-accent); }
@@ -562,8 +562,8 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .trade-select {
-  width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
-  padding:10px 14px;color:var(--text);font-family:var(--font-ui);font-size:13px;
+  width:100%;background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;
+  padding:10px 14px;color:var(--qt-text-1);font-family:var(--font-ui);font-size:13px;
   outline:none;cursor:pointer;transition:border-color .2s;
 }
 .trade-select:focus { border-color:var(--qt-accent); }
@@ -582,7 +582,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .qty-row     { display:flex;gap:8px;align-items:center; }
 .qty-row .trade-input { width:120px;flex-shrink:0; }
 .quick-qty   { display:flex;gap:4px;flex-wrap:wrap; }
-.qty-btn     { padding:5px 10px;border-radius:5px;border:1px solid var(--qt-line);background:var(--bg);color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);cursor:pointer;transition:all .15s; }
+.qty-btn     { padding:5px 10px;border-radius:5px;border:1px solid var(--qt-line);background:var(--qt-bg-page);color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);cursor:pointer;transition:all .15s; }
 .qty-btn:hover { border-color:var(--qt-accent);color:var(--qt-accent); }
 
 .amount-preview { margin-top:5px;font-size:12px;color:var(--qt-text-2);font-family:var(--font-num); }
@@ -627,7 +627,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .holding-info { margin-top:10px;border:1px solid var(--qt-line);border-radius:6px;overflow:hidden; }
 .holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);color:var(--qt-text-2); }
 .holding-row:last-child { border-bottom:none; }
-.holding-row strong { color:var(--text); }
+.holding-row strong { color:var(--qt-text-1); }
 
 .cash-hint { display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 4px;font-size:12px;color:var(--qt-text-2); }
 .cash-hint .num { color:var(--qt-text); }

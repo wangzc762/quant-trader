@@ -858,7 +858,7 @@ async function saveRisk() {
   border:1px solid var(--qt-line);
   cursor:pointer; font-size:13px;
   color:var(--qt-text-2);
-  background:var(--bg);
+  background:var(--qt-bg-page);
   transition:all .18s;
   user-select:none;
 }
@@ -889,12 +889,12 @@ async function saveRisk() {
 .cfg-group { margin-bottom:12px;min-width:0; }
 .cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-3);text-transform:uppercase;margin-bottom:6px;cursor:default;
   white-space:normal;overflow-wrap:anywhere; }  /* 长标签在窄列里换行，而不是把列顶宽 */
-.cfg-input { width:100%;max-width:100%;min-width:0;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-input { width:100%;max-width:100%;min-width:0;background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
 .cfg-input:focus { border-color:var(--qt-accent); }
-.cfg-select { width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
+.cfg-select { width:100%;background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
 .apikey-row { display:flex;gap:6px;min-width:0; }
 .apikey-row .cfg-input { flex:1 1 0;min-width:0; }
-.btn-eye { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--qt-text-2);transition:border-color .2s;flex-shrink:0; }
+.btn-eye { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--qt-text-2);transition:border-color .2s;flex-shrink:0; }
 .btn-eye:hover { border-color:var(--qt-accent); }
 .risk-row { display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0; }
 /* 能缩到 112px 以下：写死 112 + 单位在窄列里会顶出列（390px 下就是这一条在撑卡片） */
@@ -909,7 +909,7 @@ async function saveRisk() {
    （size 属性 ~20 字符），三列同样会把卡片顶破。 */
 .email-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0; }
 .fd-active { display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px; }
-.fa-item { font-size:11px;color:var(--qt-text-2);background:var(--bg);
+.fa-item { font-size:11px;color:var(--qt-text-2);background:var(--qt-bg-page);
   border:1px solid var(--qt-line);border-radius:5px;padding:4px 9px; }
 .fa-item b { color:var(--qt-ok);margin-left:6px;font-family:var(--font-num); }
 /* 换过源的标琥珀色 —— 数据还在，但不是主源，值得看一眼 */
@@ -917,7 +917,7 @@ async function saveRisk() {
 .fa-item.alt b { color:var(--qt-warn); }
 .fd-empty { color:var(--qt-text-3);font-size:12px;text-align:center;padding:16px 0; }
 .fd-list { display:flex;flex-direction:column;gap:1px; }
-.fd-row { display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--bg);
+.fd-row { display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--qt-bg-page);
   border:1px solid var(--qt-line);border-radius:6px;font-size:12px;flex-wrap:wrap; }
 .fd-row.open { background:color-mix(in srgb, var(--qt-up) 6%, transparent);border-color:color-mix(in srgb, var(--qt-up) 22%, transparent); }
 .fd-dot { width:7px;height:7px;border-radius:50%;background:var(--qt-ok);flex-shrink:0; }
@@ -931,7 +931,7 @@ async function saveRisk() {
 .fd-err { font-size:10px;color:var(--qt-text-3);font-family:var(--font-num);
   border:1px solid var(--qt-line);border-radius:3px;padding:0 5px;cursor:help; }
 .bar-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
-.bar-stat { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:12px 10px;text-align:center; }
+.bar-stat { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;padding:12px 10px;text-align:center; }
 .bar-stat-val { font-family:var(--font-num);font-size:20px;font-weight:600;color:var(--qt-accent);line-height:1.2; }
 .bar-stat-date { font-size:13px;color:var(--qt-text-1); }
 .bar-unit { font-size:12px;color:var(--qt-text-3);margin-left:2px; }

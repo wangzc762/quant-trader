@@ -258,8 +258,8 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 <style scoped>
 .fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);font-size:13px;color:var(--qt-text-2);cursor:default; }
 .fund-row:last-child { border-bottom:none; }
-.fund-row strong { color:var(--text);font-weight:500; }
-.mini-select { background:var(--bg);border:1px solid var(--qt-line);border-radius:5px;padding:6px 10px;color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
+.fund-row strong { color:var(--qt-text-1);font-weight:500; }
+.mini-select { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:5px;padding:6px 10px;color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
 .row-click { cursor:pointer;transition:background .15s; }
 .row-click:hover { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .row-click.open { background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
@@ -274,7 +274,7 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
   line-height:1.35;letter-spacing:0;color:var(--qt-text-3);font-variant-numeric:tabular-nums;
 }
 .t1-note.t1-frozen { color:var(--qt-warn); }
-.row-chart > td { padding:10px 16px 14px !important;background:var(--bg); }
+.row-chart > td { padding:10px 16px 14px !important;background:var(--qt-bg-page); }
 /* 窄屏下表格自身要横滚，图会跟着被拉到表格那么宽（900px+），得侧滑才看得见。
    用 sticky 把图钉在视口内，随表格横滚保持可见。 */
 @media (max-width:1000px) {

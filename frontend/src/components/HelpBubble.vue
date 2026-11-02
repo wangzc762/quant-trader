@@ -205,12 +205,12 @@ watch(() => route.path, () => { panelOpen.value = false })
   width: 26px; height: 26px; border-radius: 6px;
   transition: all .15s;
 }
-.hp-close:hover { color: var(--text); background: rgba(255,255,255,0.06); }
+.hp-close:hover { color: var(--qt-text-1); background: rgba(255,255,255,0.06); }
 
 .hp-body { padding: 14px 18px 12px; overflow-y: auto; }
 .hp-intro {
   margin: 0 0 14px;
-  color: var(--text);
+  color: var(--qt-text-1);
   font-size: 13px; line-height: 1.7;
   padding: 10px 12px;
   background: color-mix(in srgb, var(--qt-accent) 6%, transparent);

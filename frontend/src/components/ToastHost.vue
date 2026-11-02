@@ -37,7 +37,7 @@ const icon = t => ({ success: '✓', error: '✕', info: 'ℹ' }[t] || 'ℹ')
   font-family: var(--font-num);
   font-size: 13px; line-height: 1.5;
   letter-spacing: .3px;
-  color: var(--text);
+  color: var(--qt-text-1);
   cursor: pointer;
   backdrop-filter: blur(6px);
 }

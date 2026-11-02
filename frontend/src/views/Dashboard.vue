@@ -363,11 +363,11 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 
 .cash-tabs { display:flex;gap:4px; }
 .cash-tab { flex:1;padding:8px;border:1px solid var(--qt-line);border-radius:6px;background:transparent;color:var(--qt-text-2);font-size:13px;cursor:pointer;font-family:var(--font-ui);transition:all .2s; }
-.cash-tab:hover { border-color:var(--qt-accent);color:var(--text); }
+.cash-tab:hover { border-color:var(--qt-accent);color:var(--qt-text-1); }
 .cash-tab.active { background:color-mix(in srgb, var(--qt-accent) 10%, transparent);border-color:var(--qt-accent);color:var(--qt-accent);font-weight:600; }
 
 .field-label { display:block;font-size:11px;color:var(--qt-text-2);font-family:var(--font-num);letter-spacing:1px;margin-bottom:6px; }
-.field-input { width:100%;padding:10px 12px;border:1px solid var(--qt-line);border-radius:6px;background:var(--bg);color:var(--text);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }
+.field-input { width:100%;padding:10px 12px;border:1px solid var(--qt-line);border-radius:6px;background:var(--qt-bg-page);color:var(--qt-text-1);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }
 .field-input:focus { border-color:var(--qt-accent); }
 .field-input::placeholder { color:var(--qt-text-2);font-size:13px; }
 

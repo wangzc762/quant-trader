@@ -110,7 +110,7 @@ const palette = computed(() => {
     red:   pal.value.up,
     green: pal.value.down,
     amber: css('--qt-accent', '#635bff'),
-    text:  css('--text', '#e9edf6'),
+    text:  css('--qt-text-1', '#e9edf6'),
     dim:   css('--qt-text-2', '#8b95a7'),
     bg2:   css('--qt-bg-elev', '#10151f'),
     border: css('--qt-line', 'color-mix(in srgb, var(--qt-accent) 15%, transparent)'),
@@ -372,7 +372,7 @@ const option = computed(() => {
   color:var(--qt-text-2);font-size:12px;font-family:var(--font-num); }
 .kline-err { color:var(--qt-text-2); }
 .kline-head { display:flex;align-items:baseline;gap:8px;padding:0 4px 6px;flex-wrap:wrap; }
-.kh-name { font-size:13px;font-weight:600;color:var(--text); }
+.kh-name { font-size:13px;font-weight:600;color:var(--qt-text-1); }
 .kh-code { font-size:11px;color:var(--qt-text-2);font-family:var(--font-num); }
 .kh-price { font-size:16px;font-weight:600;font-family:var(--font-num); }
 .kh-chg { font-size:12px;font-family:var(--font-num); }

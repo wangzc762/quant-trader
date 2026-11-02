@@ -99,7 +99,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { api } from '../api'
 
-const MAX_RENDER = 5000
+const MAX_RENDER = 1500
 
 const runs       = ref([])
 const selectedId = ref(null)
@@ -306,7 +306,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .run-status.error   { color:var(--qt-up); }
 .run-status.interrupted { color:var(--qt-text-2); }
 .live-dot { width:6px;height:6px;border-radius:50%;background:var(--qt-accent);animation:pulse 1s infinite; }
-.run-time { font-size:12px;color:var(--text);margin-bottom:3px; }
+.run-time { font-size:12px;color:var(--qt-text-1);margin-bottom:3px; }
 .run-meta { font-size:10px;color:var(--qt-text-2); }
 
 /* 控制台 */
@@ -316,12 +316,12 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .level-chip { display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:5px;border:1px solid var(--qt-line);font-size:11px;font-family:var(--font-num);cursor:pointer;color:var(--qt-text-2);letter-spacing:.5px;transition:all .15s;text-transform:none; }
 .level-chip b { font-weight:400;opacity:.7; }
 .level-chip:hover { border-color:var(--qt-accent); }
-.level-chip.on { color:var(--text);border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
+.level-chip.on { color:var(--qt-text-1);border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .level-chip.on.info    { color:var(--qt-info);border-color:var(--qt-info-border);background:var(--qt-info-bg); }
 .level-chip.on.warning { color:var(--qt-accent); }
 .level-chip.on.error   { color:var(--qt-up);border-color:color-mix(in srgb, var(--qt-up) 50%, transparent);background:color-mix(in srgb, var(--qt-up) 8%, transparent); }
 .toolbar-right { display:flex;align-items:center;gap:12px; }
-.console-search { background:var(--bg);border:1px solid var(--qt-line);border-radius:5px;padding:5px 10px;color:var(--text);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
+.console-search { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:5px;padding:5px 10px;color:var(--qt-text-1);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
 .console-search:focus { border-color:var(--qt-accent); }
 .auto-scroll { display:flex;align-items:center;gap:5px;font-size:11px;color:var(--qt-text-2);cursor:pointer;font-family:var(--font-num);letter-spacing:.5px;text-transform:none; }
 .auto-scroll input { accent-color:var(--qt-accent);cursor:pointer; }
@@ -332,7 +332,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   font-family:var(--font-num),'Cascadia Mono',Consolas,monospace;
   font-size:12px;line-height:1.65;
 }
-.log-line { padding:0 16px;white-space:pre-wrap;word-break:break-all; }
+.log-line { padding:0 16px;white-space:pre-wrap;word-break:break-all;content-visibility:auto;contain-intrinsic-size:auto 20px; }
 .log-line:hover { background:var(--qt-hover); }
 .log-line.error   { background:var(--qt-danger-bg); }
 .log-line.warning { background:var(--qt-warn-bg); }
@@ -362,7 +362,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   .toolbar-right { flex-wrap:wrap; gap:8px; }
   .console-search { width:120px; }
   .console { height:calc(100vh - 300px); font-size:11px; overflow-x:auto; }
-  .log-line { padding:0 10px; }
+  .log-line { padding:0 10px; content-visibility:auto; contain-intrinsic-size:auto 19px; }
   .l-level { min-width:44px; margin-right:6px; }
   .l-time { margin-right:6px; }
 }

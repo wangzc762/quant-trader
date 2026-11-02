@@ -18,29 +18,35 @@
           <div class="bt-row">
             <div class="cfg-group">
               <label class="cfg-label">开始日期</label>
-              <input class="cfg-input" type="date" v-model="form.start_date" />
+              <input class="cfg-input" type="date" v-model="form.start_date" :class="{ 'has-err': errors.start_date }" />
+              <div v-if="errors.start_date" class="field-err">{{ errors.start_date }}</div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">结束日期</label>
-              <input class="cfg-input" type="date" v-model="form.end_date" />
+              <input class="cfg-input" type="date" v-model="form.end_date" :class="{ 'has-err': errors.end_date }" />
+              <div v-if="errors.end_date" class="field-err">{{ errors.end_date }}</div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">初始资金</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.initial_cash" min="10000" step="100000" /><span class="unit">元</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.initial_cash" min="10000" step="100000" :class="{ 'has-err': errors.initial_cash }" /><span class="unit">元</span></div>
+              <div v-if="errors.initial_cash" class="field-err">{{ errors.initial_cash }}</div>
             </div>
           </div>
           <div class="bt-row">
             <div class="cfg-group">
               <label class="cfg-label">每日买入上限</label>
-              <input class="cfg-input" type="number" v-model.number="form.top_n" min="1" max="10" />
+              <input class="cfg-input" type="number" v-model.number="form.top_n" min="1" max="10" :class="{ 'has-err': errors.top_n }" />
+              <div v-if="errors.top_n" class="field-err">{{ errors.top_n }}</div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">最大持仓数</label>
-              <input class="cfg-input" type="number" v-model.number="form.max_stocks" min="1" max="20" />
+              <input class="cfg-input" type="number" v-model.number="form.max_stocks" min="1" max="20" :class="{ 'has-err': errors.max_stocks }" />
+              <div v-if="errors.max_stocks" class="field-err">{{ errors.max_stocks }}</div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">单股仓位上限</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.max_position_pct" min="5" max="100" step="5" /><span class="unit">%</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.max_position_pct" min="5" max="100" step="5" :class="{ 'has-err': errors.max_position_pct }" /><span class="unit">%</span></div>
+              <div v-if="errors.max_position_pct" class="field-err">{{ errors.max_position_pct }}</div>
             </div>
           </div>
           <div class="bt-row">
@@ -53,15 +59,18 @@
             </div>
             <div class="cfg-group" v-if="form.stop_loss_mode === 'pct'">
               <label class="cfg-label">止损线</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.stop_loss_pct" min="3" max="30" /><span class="unit">%</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.stop_loss_pct" min="3" max="30" :class="{ 'has-err': errors.stop_loss_pct }" /><span class="unit">%</span></div>
+              <div v-if="errors.stop_loss_pct" class="field-err">{{ errors.stop_loss_pct }}</div>
             </div>
             <div class="cfg-group" v-else>
               <label class="cfg-label" data-tip="止损线 = 买入价 - N × 入场日ATR">ATR 止损倍数</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_stop_multiplier" min="1" max="5" step="0.5" /><span class="unit">×ATR</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_stop_multiplier" min="1" max="5" step="0.5" :class="{ 'has-err': errors.atr_stop_multiplier }" /><span class="unit">×ATR</span></div>
+              <div v-if="errors.atr_stop_multiplier" class="field-err">{{ errors.atr_stop_multiplier }}</div>
             </div>
             <div class="cfg-group">
               <label class="cfg-label">止盈线</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.take_profit_pct" min="5" max="200" /><span class="unit">%</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.take_profit_pct" min="5" max="200" :class="{ 'has-err': errors.take_profit_pct }" /><span class="unit">%</span></div>
+              <div v-if="errors.take_profit_pct" class="field-err">{{ errors.take_profit_pct }}</div>
             </div>
           </div>
           <div class="bt-row">
@@ -74,7 +83,8 @@
             </div>
             <div class="cfg-group" v-if="form.position_mode === 'atr'">
               <label class="cfg-label" data-tip="每笔交易愿意承担的风险占总资产比例">ATR 单笔风险</label>
-              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_risk_pct" min="0.5" max="5" step="0.5" /><span class="unit">%</span></div>
+              <div class="risk-row"><input class="cfg-input" type="number" v-model.number="form.atr_risk_pct" min="0.5" max="5" step="0.5" :class="{ 'has-err': errors.atr_risk_pct }" /><span class="unit">%</span></div>
+              <div v-if="errors.atr_risk_pct" class="field-err">{{ errors.atr_risk_pct }}</div>
             </div>
             <div class="cfg-group" :class="{ 'span-2': form.position_mode !== 'atr' }">
               <label class="cfg-label">回测标的（逗号分隔，留空用监控列表）</label>
@@ -82,7 +92,7 @@
             </div>
           </div>
           <div class="cfg-actions">
-            <button class="btn btn-primary" :disabled="running" @click="startBacktest">
+            <button class="btn btn-primary" :disabled="running || hasError" @click="startBacktest">
               {{ running ? `回测中 ${progress.pct||0}%...` : '开始回测' }}
             </button>
           </div>
@@ -333,6 +343,43 @@ const form = ref({
   universe_str: '',
 })
 
+// ── 客户端即时校验（与控件 min/max 对齐）────────────────
+// min/max 只是 HTML 提示，脚本改值或粘贴能绕过，提交前必须自己再拦一次
+const toNum = v => (v === '' || v === null || v === undefined) ? NaN : Number(v)
+const inRange = (v, min, max) => {
+  const n = toNum(v)
+  return Number.isFinite(n) && n >= min && n <= max
+}
+
+const errors = computed(() => {
+  const f = form.value
+  const e = {}
+
+  // 1) 初始资金：整数且 ≥ 10000
+  const cash = toNum(f.initial_cash)
+  if (Number.isNaN(cash)) e.initial_cash = '请填写初始资金'
+  else if (!Number.isInteger(cash)) e.initial_cash = '需为整数'
+  else if (cash < 10000) e.initial_cash = '至少 10000 元'
+
+  // 2~8) 数字区间，与各自控件的 min/max 一致
+  if (!inRange(f.top_n, 1, 10)) e.top_n = '范围 1–10'
+  if (!inRange(f.max_stocks, 1, 20)) e.max_stocks = '范围 1–20'
+  if (!inRange(f.max_position_pct, 5, 100)) e.max_position_pct = '范围 5–100'
+  if (!inRange(f.stop_loss_pct, 3, 30)) e.stop_loss_pct = '范围 3–30'
+  if (!inRange(f.atr_stop_multiplier, 1, 5)) e.atr_stop_multiplier = '范围 1–5'
+  if (!inRange(f.take_profit_pct, 5, 200)) e.take_profit_pct = '范围 5–200'
+  if (!inRange(f.atr_risk_pct, 0.5, 5)) e.atr_risk_pct = '范围 0.5–5'
+
+  // 9) 区间：两端必填且 start ≤ end（日期是 YYYY-MM-DD，字符串比较即时间序）
+  if (!f.start_date) e.start_date = '请选择开始日期'
+  if (!f.end_date) e.end_date = '请选择结束日期'
+  else if (f.start_date && f.start_date > f.end_date) e.end_date = '结束日期不能早于开始日期'
+
+  return e
+})
+
+const hasError = computed(() => Object.keys(errors.value).length > 0)
+
 const running  = ref(false)
 const progress = ref({})
 const result   = ref(null)
@@ -384,6 +431,7 @@ const topFeatures = computed(() => {
 })
 
 async function startBacktest() {
+  if (hasError.value) return   // 按钮已 disabled，这里再兜一道（脚本/回车触发）
   running.value = true
   result.value = null
   progress.value = { pct: 0, message: '提交中...' }
@@ -592,6 +640,10 @@ const drawdownOption = computed(() => {
 .bt-progress-bar { height:4px;border-radius:2px;background:var(--qt-line);overflow:hidden; }
 .bt-progress-fill { height:100%;background:var(--qt-accent);transition:width .3s; }
 .bt-progress-text { font-size:11px;color:var(--qt-text-2);margin-top:4px;display:block; }
+
+/* 字段级校验：红字提示 + 输入框红边（--qt-up 在本文件即红色） */
+.field-err { color:var(--qt-up); font-size:11px; margin-top:4px; }
+input.has-err { border-color:var(--qt-up) !important; }
 
 .umpire-row { display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:12px; }
 .umpire-stat { text-align:center;border:1px solid var(--qt-line);border-radius:6px;padding:10px;background:rgba(255,255,255,0.02); }

@@ -140,9 +140,9 @@ defineExpose({ load })
 .rc-empty, .rc-ok { color:var(--qt-text-2);font-size:12px;text-align:center;padding:18px 0; }
 .rc-ok { color:var(--qt-down); }
 .rc-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
-.rc-stat { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
+.rc-stat { background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px;
   padding:11px 10px;text-align:center; }
-.rcs-val { font-family:var(--font-num);font-size:19px;font-weight:600;color:var(--text);line-height:1.2; }
+.rcs-val { font-family:var(--font-num);font-size:19px;font-weight:600;color:var(--qt-text-1);line-height:1.2; }
 .rcs-lab { font-size:10px;color:var(--qt-text-2);margin-top:5px; }
 .rcs-val.good { color:var(--qt-down); }
 .rcs-val.warn { color:var(--qt-accent); }
@@ -162,11 +162,11 @@ defineExpose({ load })
 .rci-badge.error { border:1px solid color-mix(in srgb, var(--qt-up) 45%, transparent);color:var(--qt-up); }
 .rci-badge.warn  { border:1px solid color-mix(in srgb, var(--qt-accent) 50%, transparent);color:var(--qt-accent); }
 .rci-code { font-family:var(--font-num);font-size:12px;color:var(--qt-accent); }
-.rci-name { font-size:12px;color:var(--text); }
+.rci-name { font-size:12px;color:var(--qt-text-1); }
 .rci-type { font-size:11px;color:var(--qt-text-2);margin-left:auto; }
-.rci-detail { margin:0;font-size:12px;line-height:1.65;color:var(--text); }
+.rci-detail { margin:0;font-size:12px;line-height:1.65;color:var(--qt-text-1); }
 .rc-note { font-size:11px;color:var(--qt-text-2);line-height:1.6;padding:8px 12px;
-  background:var(--bg);border:1px solid var(--qt-line);border-radius:6px; }
+  background:var(--qt-bg-page);border:1px solid var(--qt-line);border-radius:6px; }
 
 .rc-toggle { background:none;border:none;color:var(--qt-text-2);cursor:pointer;font-size:12px;
   padding:6px 0;font-family:var(--font-ui); }
