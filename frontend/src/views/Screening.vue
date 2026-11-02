@@ -728,6 +728,10 @@ function sentimentTag(s) {
 .strategy-summary { display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:var(--qt-fs-sm);line-height:1.6; }
 .strategy-summary strong { color:var(--qt-accent);font-family:var(--qt-font-num);font-size:18px; }
 .strategy-tags { display:flex;flex-wrap:wrap;gap:6px; }
+/* 详情面板内的标签不参与 flex 压缩：全局 .tag 是 inline-flex 但没设 flex-shrink，
+   .strategy-tags 放不下时会把 .tag 压到 65~70px，而文字仍占 100~134px，溢出胶囊底色。
+   scoped 编译后为 .detail-panel .tag[data-v-x]（0,3,0），稳过全局 .tag（0,1,0）。 */
+.detail-panel .tag { flex:0 0 auto; }
 .detail-side { border-left:1px solid var(--qt-line);padding-left:18px;display:flex;flex-direction:column;gap:var(--qt-space-2); }
 .detail-line { display:flex;justify-content:space-between;gap:var(--qt-space-4);font-size:var(--qt-fs-xs);color:var(--qt-text-2); }
 .detail-line b { color:var(--qt-text-1);font-weight:600;text-align:right; }
@@ -747,7 +751,7 @@ function sentimentTag(s) {
 .headline-time { color:var(--qt-text-2);font-family:var(--qt-font-num);white-space:nowrap;min-width:72px; }
 .headline-title { color:var(--qt-text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 @media (max-width:900px) {
-  .detail-panel { grid-template-columns:1fr; display:block; padding:14px; }
+  .detail-panel { grid-template-columns:1fr; display:block; padding:var(--qt-space-3); }
   .detail-side { border-left:0;border-top:1px solid var(--qt-line);padding-left:0;padding-top:14px; }
   .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .factor-grid { grid-template-columns:1fr; }
@@ -765,8 +769,10 @@ function sentimentTag(s) {
   .data-table th:nth-child(2), .data-table td:nth-child(2) { max-width:96px; overflow:hidden; text-overflow:ellipsis; }
   .detail-row > td { white-space:normal; }
   .detail-panel, .detail-panel * { min-width:0; max-width:100%; box-sizing:border-box; }
-  /* 标签是 nowrap 胶囊：窄屏 max-width 把盒子压窄、文字却不换行，内部溢出 30~60px */
-  .strategy-tags .tag { white-space:normal; overflow-wrap:anywhere; }
+  /* 标签是 nowrap 胶囊，窄屏靠 max-width 收窄：再配合 .detail-panel .tag 的
+     flex:0 0 auto，盒子不再被压到文字宽度以下，放不下就换行，不会内部溢出 */
+  .strategy-tags { gap:5px; }
+  .strategy-tags .tag { white-space:normal; overflow-wrap:anywhere; max-width:100%; }
   .detail-title { flex-wrap:wrap; }
   .news-headlines, .headline-item { min-width:0; }
   .headline-title { white-space:normal; }

@@ -66,8 +66,7 @@
     </div>
 
     <!-- 统计卡：一条带分隔的指标带，而不是四张漂浮的卡 -->
-    <div class="card stat-strip"
-         :style="{ gridTemplateColumns: isSim ? 'repeat(4,1fr)' : 'repeat(5,1fr)' }">
+    <div class="card stat-strip" :class="{ 'stat-strip--real': !isSim }">
       <template v-if="isSim && sim">
         <StatCard label="总资产"   :value="fmt(sim.total_assets)"      tip="账户总资产 = 持仓市值 + 可用资金" />
         <StatCard label="可用资金" :value="fmt(sim.cash)"               tip="可立即用于买入的现金余额"
@@ -310,7 +309,14 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 /* 指标带：一张卡里用分隔线切开，比四张浮卡更像"一组数" */
 .stat-strip {
   display:grid; gap:0; padding:0; margin-bottom:16px; overflow:hidden;
+  /* 列数按模式写在 CSS 里（原来挂在模板内联 style 上，CSS 无法按模式区分，只能靠 !important 强压）。
+     用 minmax(0,1fr) 而不是 1fr：1fr 的下界是 min-content，.stat-value 里「¥1,234,567.89」
+     不可断行，会先把列顶住、再把卡片挤出视口。 */
+  grid-template-columns: repeat(4, minmax(0,1fr));
 }
+/* 实盘多一张卡（总资产/今日盈亏/累计盈亏/当前市值/可用资金）。与基础规则同特异性，
+   靠书写顺序生效；窄屏由下面 max-width:1024 的 !important 无条件压回两列。 */
+.stat-strip--real { grid-template-columns: repeat(5, minmax(0,1fr)); }
 .stat-strip > * + * { border-left:1px solid var(--qt-line); }
 .stat-strip :deep(.stat-card) {
   border:0; border-radius:0; background:transparent; box-shadow:none;
@@ -321,6 +327,15 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .stat-strip :deep(.stat-card:hover) { background:var(--qt-hover); }
 .stat-strip :deep(.stat-card.clickable:hover) { border-color:transparent; }
 .stat-skel { height:74px; }
+
+/* 1025–1280：实盘 5 列时每列只有 ~154–193px，23px 的数值放不下「¥12,345,678.90」，
+   会走省略号。这里只降字号、不动列数（列数仍由 .stat-strip--real 决定）：
+   ¥12,345,678.90 共 14 字符，19px tabular-nums 下文本宽约 141px，卡片左右 18px padding
+   后需要 ~177px 的列；1100 时内容区约 960px、单列约 192px，够用（1025 那头仍贴着边界）。
+   区间与下面 max-width:1024 不相交，两种模式的列数规则不会互相打。 */
+@media (min-width:1025px) and (max-width:1280px) {
+  .stat-strip :deep(.stat-value) { font-size:19px; }
+}
 
 /* 大盘/数据体检两条状态卡：宽屏一行，窄屏纵向堆叠（以前是内联 flex，手机上会被压成一列字） */
 .regime-card { display:flex;align-items:center;gap:12px;padding:12px 16px;margin-bottom:16px;border-left:4px solid transparent; }
@@ -335,14 +350,14 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .fc-link  { color:var(--qt-accent);font-size:12px;text-decoration:none;white-space:nowrap;flex-shrink:0; }
 .fc-link:hover { text-decoration:underline; }
 
-/* 平板 641–1024：统计带收成两列。
-   根因不在本文件的网格定义，而在模板上那句内联
-   `:style="{ gridTemplateColumns: repeat(4|5,1fr) }"`：1fr 等价 minmax(auto,1fr)，
-   这个 auto 下界取的是卡片 min-content —— .stat-value 里「¥1,234,567.89」不可断行，
-   加上卡片左右 18px padding / 边框，单列下界约 140~150px。1080 下 4~5 列还能挤进，
-   768 下内容区只剩 ~440px，列宽被内容顶住收不回来，第 4/5 张卡就冲出视口。
-   所以：①!important 压内联样式；②minmax(0,1fr) 把下界归零；③卡片 min-width:0；
-   ④数值降一档，保证 4 位数（¥12,345.67）在 220px 列里不换行。 */
+/* 平板 641–1024：统计带收成两列，模拟 4 张、实盘 5 张一样两列。
+   列数已从模板内联 style 挪到上面的 .stat-strip / .stat-strip--real，这一层仍保留
+   !important：它是「窄屏一律两列」的硬闸，!important 天然压过 .stat-strip--real 的 5 列，
+   不需要再叠一层选择器，也不怕以后有人把列数写回内联样式。
+   其余几行是配套：①minmax(0,1fr) 把列下界归零（1fr 的 auto 下界会被 .stat-value 的
+   不可断行金额顶到 140~150px，768 下内容区只剩 ~440px，第 4/5 张卡就冲出视口）；
+   ②卡片 min-width:0 允许收缩；③数值降一档 + nowrap/ellipsis，
+   保证 4 位数（¥12,345.67）在 220px 列里不换行。 */
 @media (max-width:1024px) {
   .stat-strip { grid-template-columns:repeat(2, minmax(0,1fr)) !important; }
   .stat-strip > * + * { border-left:0; }

@@ -246,7 +246,8 @@ function scrollToHit(idx) {
     const box = consoleEl.value
     if (!box) return
     const el = box.querySelector(`.log-line[data-i="${idx}"]`)
-    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    // 即时定位：smooth 在长列表里要跑 1 秒以上，翻找命中时体感像卡住
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'auto' })
   })
 }
 
