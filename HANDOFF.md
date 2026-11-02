@@ -17,9 +17,12 @@
   改新页面时统一用 token。
 
 ## 现状
-- 生产：`192.168.2.37`，HEAD 以服务器 `git rev-parse HEAD` 为准（本文档提交后还会前移）；
-  镜像 backend/scheduler = `60ee0ca`，frontend = `ff2ece3`（v3 改版）。四容器 healthy，`/health/ready` 全 ok。
-- 本轮自 `0bfb83f` 起共 150 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
+- 生产：`192.168.2.37`。部署目录 `/home/wzc/quant-trader` **不是** git 仓库；仓库在
+  `/home/wzc/code/quant-trader`，HEAD 以那里的 `git rev-parse HEAD` 为准（本文档提交后还会前移）。
+  当前：HEAD `9abd54c`，backend/scheduler 镜像 `9abd54c`（15:17 重建，以容器
+  `/app/CODE_VERSION` 为准），frontend 镜像 `3729dca`（15:13 构建）。**6 个 quant 容器** healthy
+  （frontend / frontend-ui3 / backend / scheduler / akshare-api / mongo），`/health/ready` 全 ok。
+- 本轮自 `0bfb83f` 起共 216 个提交（含本文档）：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
   `63588b8`（qbot 另一条 K 线取数路径漏改，策略 ETF 会走个股接口），
@@ -63,7 +66,14 @@
   `2bd76e5`（订单页筛选加「日期」标签、原生日期控件跟随主题）、
   `1ee29a6`（日志控制台窄屏允许横向滑动，长行不再被裁）、
   `502ef51`（盘前分析并行上限 4→8，生产调 6 路：15 只候选从 50 分钟压到约 20 分钟）。
-- 全量测试（容器内）：`Ran 1903 tests … OK (skipped=24)`（`5678edc` 部署后重跑）。
+  10-30 之后：`5678edc`（回测结束强制平仓，不再留「只有买入、没有卖单」的持仓）、
+  `e7f5344`（名额耗尽与「资金不足」分开报）、`b539217` + `347a1d9`（防御档必拦的标的先跳过资金分配，
+  把名额留给真能买的）、`fa1a266`（盘前行情快照落库）、`12c7815`（档位感知回测路径）、
+  `fd5973b`（测试不再写生产 readiness 记录）、`48fceff`（置信度只抬一次、取整两位）……
+  再到 v3 改版（`5041a8b` 起的 28 个提交，合并为 `ff2ece3`），以及窄屏收口 20 个提交
+  （`c1df6ef`…`ecae3b3`：404 页、净值图坐标、信号去重、行情价签、K 线表头、价格格式、费用预估、
+  模拟盘成交价回填、5 路并行：持仓 T+1 说明/订单表手机列/回测 4 列）。
+- 全量测试（容器内）：`Ran 1935 tests … OK (skipped=24)`（`9abd54c` 部署后重跑）。
 - 用户交代：**判断权全部托管给实现方**（“以后都需要你自己判断，你自己做主，全部托管于你”），
   所以原「优先级 4 等用户拍板」的事项已自行决定并落地，见下。
 
@@ -486,137 +496,78 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
     「数据体检」在没有预检/预检过期时改显示这句话，不再是三个「?」。
 
 ## 待续
-1. **预检 bars 阶段的 pending 误判已修并实测**：10-27 08:20 那轮跑在 `f9d5b69`（旧构建）上，
-   把 10-26 的日线误报成「尚未发布」整段 `skipped`；11:57 用 `01478a2` 手工重跑
-   `dependency_preflight`，结果 `bars ok / 17 只 / missing 0`、`metrics ok / 63 只`、
-   `suspend ok`。10-28 08:20 自动那轮应保持 `ok`，若又变 `skipped` 说明判据被改回去了。
-2. **10-27 15:25 的 `bar_warmup` 已验证通过（本条已完成，留作样本）**：`failed=0`、
-   `stalled=0`、`waiting=291`、`pending=1`、`refreshed=0`、`warmed=1`，整段 `succeeded`，
-   消息是「1 只更新；292 只等今日日线发布（16:30 前属正常）」（旧文案会写成
-   「1 只等…（291 只候选等…）」，已由 `4201bd7` 合并成一句）。同日 17:00 的日报
-   `data_quality.bars` 为 `{ok: true, failed: 0, waiting: 291, stalled: 0, newest: 2026-10-27}`，
-   日报判 `succeeded`。若以后 `stalled` 又回到几十只，再看 `detail.failed_codes`
-   是不是行情源限流（`availability` 为 false 表示整个源都不可用）。
-3. **10-27 08:52 盘前已验证通过（本条已完成，留作样本）**：15 条信号全部带非空 `instrument_type`；
-   159207 高股息、563020 红利低波（`etf_strategy`）在防御档下 `AI确认，建议新开仓`
-   （800 股 / 917.6 元、800 股 / 952.8 元，`exec_status=not_executed`，裁判模型不可用）；
-   512200 房地产ETF南方（`etf_sector`）如预期被「大盘防御」拦下。这是本轮修复第一次在生产闭环。
-4. **盯宽基/策略 ETF 是否进池并成交**：10-23 的 510880/510050/510760 当时被旧口径拦下；
-   现在防御档对 `etf_broad`+`etf_strategy` 放行（半仓）。核对 `screening_results` 最新文档的
-   `candidates[*].instrument_type`（不是 `type`，候选里也没有 `sector`）和 `orders` 当天新行。
-   如果 510880/512890/563020 出现在候选但仍 `decision_status=风控拦截`，先确认
-   `_check_market_regime` 收到的 `instrument_type` 不是 None（old 进程/旧快照）。
-   10-27 的候选里已出现 `etf_strategy`（510880/515450/512890/159207/563020），类型链路已通。
-5. **前端视觉 QA（已完成，界面 v2 见上一节）**：三页已全部换成 `--qt-*`（51 个 token 全部有定义，构建产物已核、镜像已重建）。
-   `tokens.css` 带两套主题值：暗色与原终端配色逐值对齐（观感不变），亮色跟随基座。
-   暗色与亮色都已逐页截过：总览 / 信号 / 选股 / 任务中心 / 配置 / 交易 / 统计 页均正常
-   （path 路由：`/signals`、`/screening`、`/scheduler`、`/settings`、`/trade`、`/stats`；
-   `/#/xxx` 会落回首页）。配置页能看到新的「策略ETF」chip；任务中心顶栏的代码版本取的是
-   镜像构建参数（当前 frontend `c1430a1`、后端 `0cb962d`）。
-   **盘前耗时**：10-27 08:50→09:30 跑了 40 分钟（前一天 19 分钟），根因是 ETF 每只都去
-   请求一次注定失败的个股资金流接口（每次 ~10 秒），`07b5283` 已去掉这条路；再跑一轮
-   确认回到 20 分钟内。
-   **截图方法已换**：Chrome 的 `--headless=new --screenshot` 这两天开始把页面裁成 720×470 的一角
-   （DOM 正常、纯 CLI 截图伪影，真实浏览器无此问题），改用 `puppeteer-core` + 系统 Chrome
-   （脚本在本地 `D:\project\quant-trader\.shots\probe\shot.js`，`node shot.js /stats /signals`）：
-   能设 viewport、能点模式按钮、能抓 console error。亮色的复现方式：`--user-data-dir=<临时目录>`
-   保持同一 profile，先访问一个同源的 `_theme.html`（`localStorage.setItem('theme','light');location.replace('/scheduler')`），
-   再截各页——用完把那个文件删掉，别留在 nginx 目录里。
-   遗留观感：`App.vue` 的全局样式还是老的 `--bg/--text` 体系，没跟着 tokens 走；亮色下
-   `.btn` 原本落到浏览器默认按钮色（浅灰，与白卡片几乎同色，像禁用），已在 App.vue 补
-   `[data-theme="light"] .btn:not(.btn-primary){background:var(--bg3)}`（暗色不受影响）。
-6. **ETF 分类的后续维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
-   需要把代码追加到 `screener._STRATEGY_ETF`；新增纯宽基同理追加 `_BROAD_ETF`。
-   未知 ETF 默认 `etf_sector`（防御档不放行），这是故意保守的方向。
-7. **资金流因子的行为影响（继续盯）**：因子复活后候选评分普遍下移，10-23 回放里
-   512700 0.666→0.597（跌破 0.6 买入线）、563020 0.685→0.580；若候选骤降先看
-   metrics 阶段 `coverage` 是否又掉了。
-8. **盯 10-27 15:25 的 `post_market_data`**：`bar_warmup` 应该 `failed=0`、`pending` 只剩极少数
-   （ETF 现在走 `tx` 源，当日这根收盘后就能拿到）；`stalled` 若又出现，看日志里有没有
-   「跨源 … 基准不一致」——那说明又有 ETF 两源复权口径不同，会被整段切源（深度守卫会拦）。
-9. **chip 那条链要定夺**：现在是死链（月检从未通过、ETF 无 K 线/换手率）。两条路二选一：
-   给 ETF 补 K 线 + 换手率（`fund_daily` 有 turnover_rate）再跑月检；或者把「筹码分布」从
-   评分口径里显式摘掉、只留指标展示。任何一条都要先看 `chip_signal_meta` 与
-   `screening.factor_weights.筹码分布` 的实际值，别只看 `chip_ingest` 的「算出 N 只」。
-10. **日报 partial 的含义变了**：`daily_report` 现在会因「任务跑完但数据没到齐」判 partial。
-   看到它 partial 先读 `summary.data_quality`：`bars.failed_codes` / `metrics.coverage`。
-   例：10-26 是 600519/000858 停在 10-23（自选股那个冷门源没回补），不影响 ETF 口径，
-   但按新判据就该显示 partial —— 这是有意为之，不是回归。
-   任务中心「最近一次」展开里，日报的 `stages` 就是 `data_quality` 的逐项翻译（日线/指标/新闻/筹码/份额）。
-11. **复盘分桶名不够准**：`signal_review._TYPE_LABELS` 把 `etf_sector` 显示成「行业ETF」，
-   但这一档实际还含债券（511090/511130 30年国债）、商品、跨境 ETF。样本多了以后看「行业ETF」
-   命中率时记得这一桶是混合的；要拆的话得先有二级 `theme` 字段（当前信号只存 instrument_type）。
-12. **拦截复盘的首次真实读数**：10-23 与 10-26 被风控拦下的 9 条买入，满 5 个交易日后才进 `blocked`
-    分块（10-23 那批的 5 日窗口到 10-30 才齐）。当前 `blocked` 的 15 条几乎全是卖出的历史记录
-    （卖出 14 条、拦对 42.9%），别把「卖出拦对率」当成防御档的成绩单；等买入样本进来再看
-    `avoided_loss_pct` 与 `missed_upside_pct` 的对比。
-    另外 07 月那批「单日亏损超限」的卖出是 10-20 之前「空仓也发卖出信号」的 bug 留下的（当日
-    亏损 0 却被拦），读历史时要知道这一段不是现行逻辑。
-13. **盯 10-28 07:30 的 `etf_share_catchup`**：正常应为 `filled=0`（当天数据在 15:25 就齐了）；
-    若 `filled>0`，先看 `detail.days` 补的是哪一天、`codes` 有多少只，再看那天 15:25 的
-    `etf_share` 是不是又只发布了一半。名字/前缀判据（`is_no_equity_etf`、`ETF_PREFIXES`）
-    改动后请留意 `metrics_meta.relevant_codes` 的 `complete` 是否仍为 True。
-14. **ETF 资金流覆盖 50/367 是设计，不是缺陷**：只有「核心标的（自选/持仓）里的 ETF + 最近一期
-    选股候选里的 ETF」会展开成分股并入库它们的资金流，其余 ETF 的该因子本来就取不到
-    （东财个股口径不覆盖 ETF），评分时按中性处理。实测 10-26：367 只里 50 只有值，
-    这 50 只正好是候选 ETF。`fund_flow` 里逐只 warning 已在前 20 只后降为 debug
-    （`9daa212`），再看到「ETF 无主力资金流数据」不必紧张。
-    若将来要把覆盖拉到全池，得先把几百只成分股的资金流入库（Tushare moneyflow 全市场
-    一次就有，只是名单要扩），属于「扩名单」而不是「修 bug」。
-15. **候选同题材限流**：`screening.max_per_theme` 默认 2，题材由 `screener._etf_theme`
-    从名称关键词取（红利低波 / 红利 / 银行 / 科创 / 债券货币 …），认不出的用基名前 4 字，
-    所以普通个股不会被误合并。10-27 实测把 3 银行 + 3 红利低波 + 3 国债 收敛成各 2 只
-    （`theme_dedup.replaced=6`），候选从「九只讲同一件事」变成 11 个不同题材。
-    要是发现两个真正不同的指数被合到一起，把区分关键词加进 `_THEME_KEYWORDS`（越靠前越优先），
-    或把不想合并的代码加进关键词之前的白名单。
-16. **选股页的「可买」现在分两层**：`screening_results` 文档的 `summary` 多了
-    `regime` / `regime_allow_broad_only` / `regime_blocked_count` / `buyable_in_regime_count`，
-    候选也多了 `regime_blocked`。口径与风控一致：防御档只放行宽基/策略 ETF，行业 ETF 与个股
-    一律算「再拦」。10-27 实盘正好印证——页面原来写「3/15 只可买」，实际有 10 只注定被
-    「大盘防御」拦下，真能买只有 2 只；现在汇总行会显示「防御档再拦 10 只（真能买 2 只）」。
-    老文档没有这四个字段，页面按 `>0` 判断，不会误报；今天（10-27 08:51）那篇已手工补过。
-    同一个「别把注定买不了的算进去」还有金额那一层：顶部「建议买入合计」是**分到仓位**的钱，
-    含未过买入线与防御档会拦的标的。`summary` 另有 `total_recommend_amount_allocated` /
-    `_buyable` / `_in_regime` 三个口径，页面在金额下面补一行「其中真能下手 ¥…」。
-    10-27 实例：4,159.40 分配 / 2,705.50 过线 / **1,870.40 真能买**。
-17. **首页「数据体检」条读的是最近一次 `dependency_preflight`**（`/api/scheduler/freshness`），
-    显示日线/指标/停牌三个阶段的状态和一句人话。它只跟着**预检跑过才更新**：超过 26 小时
-    没更新时条会变黄并显示「预检已 N 小时未更新」（`stale` 字段，`941398b` 加的），
-    免得把上一轮的绿色当成今天的数据体检。
-18. **防御档的措辞已统一（10-27 12:0x）**：`market_regime` 的理由文案改成
-    「暂停新开仓（宽基/策略型 ETF 例外：半仓）」，市场宽度极差触发时补一句
-    「全市场暂停新开仓（半仓例外也取消）」；前端顶栏与首页右侧也跟着按 `allow_buy_broad`
-    显示「个股/行业 ETF 停开仓 · 宽基/策略 ETF 半仓」。之前「暂停新开仓（仅允许…半仓）」
-    自相矛盾，帮助页也补了这条口子。
-19. **盯 10-31 08:50 的选股候选**：`e36af1f` 之后，`screening_results` 的 `conditions.gate_funnel`
-    里应出现「非债/货币/商品ETF」这一级（10-30 的候选里有 4 只债券 ETF，它们占满 6 个买入名额
-    却必被防御档拦下）。判据是 `screener._is_no_equity_etf`：名称含 债/国债/公司债/短融/货币/
-    保证金/黄金/白银/原油/能源化工/期货 的 ETF 在打分前剔除；个股永远不剔。
-    想临时关掉：配置 `screening.exclude_no_equity_etf = false`。
-    **11-02 08:50 已验证**：日志「排除 128 只非权益 ETF（债/货币/商品）」，15 只候选里 0 只债券 ETF。
-20. **盘前耗时（11-02 已验证，本条已完成）**：`502ef51` + `analyze_parallel=6` 之后
-    `pre_market_real` 的 `duration_ms` = **1,249,679（20.8 分钟）**，原 40～50 分钟；信号 09:11 落库。
-    11-02 09:2x 把 `screening.analyze_parallel` 从 6 调到 **8**（上限就是 8，15 只候选 3 波→2 波，
-    预期 14 分钟量级、09:04 前出信号）。**11-03 要核对**：`duration_ms` 是否进一步下降、
-    `failed` 是否为 0、日志有没有 `429`/`rate limit`；若出现失败或限流，调回 6。
-21. **ML 裁判现在能攒样本了，但要重跑回测**：`5678edc` 修的是「回测结束不平仓」。
-    当前 `available_samples=106 / positives=18`（阈值 30 样本 + 20 正样本），历史 12 篇旧文档
-    没有卖出订单、贡献不了样本。要训练就在回测页跑几组不同区间（区间越长越好，让止损/止盈
-    真的触发），累计到 20 个盈利样本后点「训练裁判」；训练后 `umpire_model.joblib` 才有内容，
-    裁决才会真的 VETO（现在 `available=false`，一律放行）。
-    10-30 补跑的两篇：09-01～10-23（3 只）−1.32%、胜率 50%、4 笔卖出；
-    05-06～10-23（10 只）**+4.15%、回撤 9.35%、夏普 0.677、胜率 57.1%、盈亏比 1.67**，
-    14 笔订单里 7 笔卖出（3 笔是「回测结束平仓」）—— 这就是修复前后的差别。
-22. **首页体检现在能回答「为什么没有数据」**：`GET /api/scheduler/data-status` 返回
-    `pre_market` 的 `data_status`（ok / no_trading_day / 待运行 / no_job_day / failed / 过期）
-    与一句话原因；`/freshness` 永远带 `fallback_reason`，前端在无预检/预检过期时显示它。
-    要验的时机是「哪天 08:50 失败」或「节假日」—— 现在这两种都会显示对应的原因，不再空着。
-    同时 `pre_market_real/sim` 失败会 10 分钟后自动补跑一次；**补跑**本身是新路径，
-    第一次真失败时要看 `scheduled_job_runs` 里是否出现第二条 `trigger_type=retry` 的记录。
-23. **跑测试不再污染生产的 readiness 指纹**（`fd5973b`）：`TARGET_RECORD_PATH` 和
-    `SCHEDULER_DB_PATH` 一样在 `backend/tests/__init__.py` 里指到临时目录；跑完全量后
-    `/health/ready` 应保持 ok。若哪天又 503 且提示「连接了不同的存储目标」，先看
-    `runtime_target.json` 里哪个角色的库名是 `quant_trader_test`。
+
+> 数字都是写作时点（2026-11-02 15:2x）的；下次改前用
+> `git rev-list --count 0bfb83f..HEAD` 与 `grep -rc 'def test_' backend/tests | awk -F: '{s+=$2} END{print s}'` 重取。
+
+1. **盘前链路基线（已验证，不用再逐条验）**：08:20 依赖预检 `bars`/`metrics` 连续 6 天 `ok`、
+   `missing=0`；10-27 15:25 的 `bar_warmup` `failed=0/stalled=0`；11-02 08:50 盘前 20.8 分钟、
+   15 条信号 `instrument_type` 全部非空、候选 0 只债券 ETF。**只盯变化**：`bars` 变 `skipped`、
+   盘前又超过 30 分钟、候选里重新出现 511xxx/518xxx。
+2. **ETF 分类维护**：新增红利/低波 ETF 若名称不带「红利/低波/股息/现金流/价值」，
+   把代码追加到 `screener._STRATEGY_ETF`；纯宽基追加 `_BROAD_ETF`；未知 ETF 默认
+   `etf_sector`（防御档不放行），这是故意保守的方向。
+3. **资金流因子的行为影响（继续盯）**：因子复活后候选评分普遍下移（10-23 回放：512700
+   0.666→0.597 跌破买入线、563020 0.685→0.580）。若候选骤降先看 metrics 阶段
+   `coverage` 是否又掉了，而不是先怀疑评分权重。
+4. **chip 已决定摘掉评分口径（待改代码）**：生产 `chip_signal_meta` 不存在、
+   `factor_weights` 9 项里没有「筹码分布」、chip 阶段 64 标的/2 算出/62 跳过，
+   `chip_ingest.py:148` 明确「ETF 不是股票，没有筹码分布」。用户已授权自行决定 →
+   **从评分口径里显式删掉「筹码分布」项、`default_weight` 1.0→0；股票筹码与页面展示保留。**
+   改完看 `screening.factor_weights` 是否变成 8 项、评分是否无变化（该项本来就恒 None）。
+5. **日报 partial 读法**：`summary.data_quality` 只有 `bars`、`metrics` 两个键；`stages` 也只有
+   日线/指标两段，news/chip/etf_share 只在非 succeeded 时进 `warnings`。看到 partial 先读
+   `bars.failed_codes` 与 `metrics.coverage`。10-26 那次 partial 是 600519/000858 停在 10-23
+   （自选股冷门源），属有意为之。
+6. **复盘分桶名不够准**：`signal_review._TYPE_LABELS` 把 `etf_sector` 显示成「行业ETF」，
+   但这一档还含债券（511090/511130 30年国债）、商品、跨境 ETF。样本多了以后看这一桶的
+   命中率时记得是混合口径；要拆得先有二级 `theme` 字段。
+7. **拦截复盘的数字与时间线**：10-23/10-26 被拦买入是 **8 条**（5+3；加 10-27 的 512200 共 9 条），
+   不是「9 条在 10-23/10-26」。当前 `blocked` 是 **17 条（卖出 16 + 买入 1）、拦对 47.1%**，
+   几乎全是卖出记录，别把「卖出拦对率」当防御档成绩单。按 16:20 复盘、16:30 日线发布推算：
+   **11-02 16:20 进 10-23 的 5 条 → 11-03 进 10-26 的 3 条 → 11-04 进 10-27 的 1 条**；
+   真正的读数是 `avoided_loss_pct` vs `missed_upside_pct`。07 月那批「单日亏损超限」卖出是
+   10-20 之前「空仓也发卖出信号」的 bug 留下的，读历史时要知道不是现行逻辑。
+8. **`etf_share` 链路自身有个矛盾要查**：10-28～10-31 的 `calendar_refresh` 每天都是
+   `{"date": ..., "before": 174, "after": 364, "added": 190}`（补前一天），11-01/02 才是
+   `filled: "[]"`（正常）。但 10-27 15:25 的 `post_market_data.etf_share` 报「取到 364/入库 364」，
+   次日 catchup 对同一天却读到 `before=174` —— 要么 upsert 键含日期问题、要么有重复行。
+   注意 `filled` 永远是 JSON 字符串（非空也是），前端要二次 `JSON.parse`。
+   代码上限是 `ETF_SHARE_CATCHUP_DAYS=3`（不是 5）。
+9. **ETF 资金流覆盖 50/367 是设计，不是缺陷**：只有「核心标的里的 ETF + 最近一期候选 ETF」
+   会展开成分股并入库它们的资金流，其余 ETF 该因子本来就取不到（东财个股口径不覆盖 ETF），
+   评分按中性处理。逐只 warning 已在前 20 只后降为 debug（`9daa212`）。
+   要把覆盖拉到全池，得先把几百只成分股的资金流入库——属于「扩名单」不是「修 bug」。
+10. **同题材限流**：`screening.max_per_theme` 默认 2，题材由 `_etf_theme` 从名称关键词取。
+    实测 `theme_dedup.replaced`：10-28=7、10-29=3、10-30=5、11-02=4（10-27 那篇该字段为 null，
+    字段是 10-28 才落库的）。若两个真正不同的指数被合并，把区分关键词加进 `_THEME_KEYWORDS`。
+11. **选股页的「可买」分两层、金额分三层**：`summary` 有 `regime` / `regime_allow_broad_only` /
+    `regime_blocked_count` / `buyable_in_regime_count`，候选有 `regime_blocked`；
+    金额有 `total_recommend_amount_allocated` / `_buyable` / `_in_regime`。
+    10-27 实例：4,159.40 分配 / 2,705.50 过线 / **1,870.40 真能买**（3 可买、2 真能买）；
+    11-02 是 12 可买 / 0 真能买（防御档把个股与行业 ETF 全拦）。
+12. **首页「数据体检」条**（`/api/scheduler/freshness` + `/api/scheduler/data-status`）：
+    读最近一次 `dependency_preflight`，超过 26 小时没更新会变黄并显示「预检已 N 小时未更新」；
+    `data-status` 会给出 `pre_market` 的 ok / no_trading_day / 待运行 / failed / 过期与原因。
+    **仍待验**：第一次真失败时，`pre_market_real/sim` 是否 10 分钟后出现第二条
+    `trigger_type=retry` 的记录；节假日是否显示 `no_trading_day` 而不是空白。
+13. **8 路并行首测（11-03 08:50）**：11-02 的 20.8 分钟是 `analyze_parallel=6` 跑出来的；
+    09:2x 调到 8（代码上限也是 8）。核对 `duration_ms` 是否进一步下降、`failed` 是否为 0、
+    日志有没有 `429`/`rate limit`；出现失败或限流就调回 6。
+14. **ML 裁判攒样本**：`5678edc` 修了「回测结束不平仓」，样本从 95/12 涨到 106/18，阈值是
+    30 样本 + 20 正样本。要训练就多跑长区间回测让止损/止盈触发（10-30 的 05-06～10-23
+    那篇 +4.15%、回撤 9.35%、7 笔卖出就是样本）。训练后 `umpire_model.joblib` 才有内容，
+    裁决才会真的 VETO。
+
+## 已处理（免得再翻旧账）
+- 模拟台账里的 5 笔测试单（11-02 13:56–14:05、512480、净 300 股、现金 999,750）已连同
+  对应的 5 条 sim 信号一起清掉，`account.cash` 复位到 1,000,000；`signal_review` 不过滤 mode，
+  不清会把 16:20 的 `execution` 读数带偏。
+- `_snapshot_expired` 只认 `generated_at/reviewed_at/updated_at`、而生产写的是 `computed_at`
+  → 旧快照永远判不出过期；已在 `9abd54c` 修（现在优先认 `computed_at`）并补了 2 条用例。
+- `/app/CODE_VERSION` 曾落后仓库 10 个提交（bind mount 跑新代码、台账记旧版本）；
+  15:17 已用 `9abd54c` 重建 backend/scheduler，容器内 `CODE_VERSION` 与 HEAD 一致。
+
 
 ## 常用操作
 ```bash
