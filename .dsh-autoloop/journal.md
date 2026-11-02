@@ -1628,3 +1628,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - `/trade` 390：首屏无 `.field-err`（`buyTouched` 生效），`docW=390` 无横滚。
 - 结论：`hide-lg` 改名没有回归；上一轮的「行可聚焦 + 焦点可见」也仍生效。
 - 下一轮优先级：①`/trade` 卖出侧补「T+1 不可卖」的说明（现在只用 available=0 拦住、不解释）；②把这套宽度矩阵固化成可重复跑的探针（`frontend/.shots/probe/matrix.js` 思路），以后改列先跑它；③明早 07:30/08:20/08:50 三处数据链路复查。
+
+
+## 第 52 轮 · analyze（2026-11-02 22:4x）
+
+- 只读定位三处「用户看不懂为什么」的地方：
+  1. `frontend/src/views/Trade.vue`：卖出侧只有 `canSell` 禁用按钮，没有任何错误文案；`available=0`（今日买入、T+1 未解冻）时用户只看到灰按钮。`validateSell` 早就会返回 `{ok,error}`，但模板没用。
+  2. `frontend/src/views/Quote.vue:105-110`：`loadFactors` 的 `catch {}` 是空的，接口失败与「真的没有因子数据」在界面上无法区分（都显示「暂无因子数据」）。
+  3. `frontend/src/views/Stats.vue`：复盘是后端快照（`computed_at`），`REFRESH_AFTER_DAYS=2`，但页面不显示快照时间；快照过期时读者会把旧结论当成今天的。
+- 并行拆分（3 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/views/Trade.vue` · 卖出侧补 `sellError` + `sellTouched`，`available===0` 时明说「今日买入的股份 T+1 后才能卖出」。
+  - W2 · `frontend/src/views/Quote.vue` · 失败态 `evError` + 「更新于 hh:mm:ss」。
+  - W3 · `frontend/src/views/Stats.vue` · 复盘快照相对时间，超过 2 天标黄提示重算。
+- 验收口径：`npm test` 78 基线 + build；生产 8090 上用 puppeteer 分别造「可卖 0」「接口 500」「快照过期」三种状态。
