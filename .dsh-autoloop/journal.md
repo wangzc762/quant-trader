@@ -1392,3 +1392,20 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 生产验证（8090，`01cfbdb`）：`/signals` sim `nan=0`、real `nan=0`，标签为「⚖ 否决」；`pageErrors=0`；`npm test` 34 pass / 0 fail；`npm run build` 7.34s。
 - 结论：NaN 清零，且把「未训练」与「否决」在语义上分开（此前同一颜色同一措辞，没法区分）。
 - 下一轮优先级：①后端 `umpire_result` 落库时补 `probability: null` 显式字段，前端就不用靠 verdict 猜；②`Stats.vue`/`Screening.vue` 本地 `fmt` 与 `format.js` 重复；③`Trade.vue:272` 的最后一处 `toLocaleString` 金额；④`Dashboard.vue:301-302` 同款 fmt/fmtPnl。
+
+
+## 第 40 轮 · analyze（2026-11-02 20:5x）
+
+- 目的：第 38/39 轮把「显眼处」的格式化收进了 `frontend/src/utils/format.js`，这轮清剩下的重复与手拼。
+- 只读扫描（`Select-String` 抓 `toLocaleString|toFixed(|'¥' +|+ '%'`）后，仍值得收的四处：
+  1. `frontend/src/components/HoldingsTable.vue:24-26`：`cost_price/current_price.toFixed(2)`（ETF 应是 3 位）、`market_value` 用 `toLocaleString` 且没有 `maximumFractionDigits`（3 位小数会漏）。
+  2. `frontend/src/views/Dashboard.vue:301-303`：本地 `fmt/fmtPnl/fmtPct` 与 `format.js` 重复；`:126-136` 持仓预览价格 `toFixed(4)`、涨跌手拼正号；`:281/:305` 仓位比另写一份。
+  3. `frontend/src/views/Screening.vue:561`：本地 `fmt`；`:178/:199` 价格 `toFixed(3)`（个股会显示 3 位）、`:180` 涨跌手拼正负号、`:230` 权重手拼。
+  4. `frontend/src/components/SignalPanel.vue:20`（confidence 手乘 100）、`frontend/src/views/Trade.vue:385`（本地 `fmtMoney` 缺 `maximumFractionDigits`）、`frontend/src/views/Quote.vue:40`（score 手乘 100）。
+- 语义提醒：`confidence/umpire.probability/score/change_pct` 这类是 0~1 比例；`pct_chg/pnl_pct/day_pnl_pct/recommend_weight_pct` 是已经乘过 100 的百分数 —— 用 `fmtPct(x)` vs `fmtPct(x/100)` 要分清。
+- 并行拆分（4 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/components/HoldingsTable.vue` · 价格按代码位数、金额走 `fmtMoney`。
+  - W2 · `frontend/src/views/Dashboard.vue` · 删本地 fmt 三件套，统一 import；价格 `fmtPrice`。
+  - W3 · `frontend/src/views/Screening.vue` · 删本地 `fmt`，价格/涨跌/权重统一。
+  - W4 · `frontend/src/components/SignalPanel.vue` + `frontend/src/views/Trade.vue` + `frontend/src/views/Quote.vue` · 置信度/金额/评分统一。
+- 验收口径：`npm test` 34 全绿、`npm run build` 通过、`sweep36.js` 48 次加载 `bad=[]`；再抽查 `/positions`（实盘表字段名）、`/screening`、`/trade`、`/quote` 390 与 1600 两个宽度。
