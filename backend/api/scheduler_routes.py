@@ -332,18 +332,17 @@ def data_status():
 def _data_status_payload() -> dict:
     today = datetime.now(SHANGHAI).date()
     pre = _latest_run(("pre_market_real", "pre_market_sim"))
-    scr = _latest_run(("screening_real", "screening_sim"))
     out = {"date": str(today), "is_trading_day": None}
     try:
         from backend.engine.trade_calendar import is_trading_day
         out["is_trading_day"] = bool(is_trading_day(today))
     except Exception:
         pass
+    # 选股不是独立任务：它是盘前的一个阶段（`stages.analysis.detail.screened`），
+    # 所以这里只有「盘前跑没跑成」，没有第二个桶可以单独失败。
     out["pre_market"] = _run_bucket(pre, today, out["is_trading_day"],
                                     count_keys=("analyzed_count", "signals_count",
                                                 "analyzed", "signals"))
-    out["screening"] = _run_bucket(scr, today, out["is_trading_day"],
-                                   count_keys=("candidate_count", "candidates"))
     out["data_status"] = _combine_status(out, today)
     out["reason"] = _status_reason(out)
     return out
@@ -421,47 +420,36 @@ def _is_stale(at, today) -> bool:
 def _combine_status(out: dict, today) -> str:
     if out.get("is_trading_day") is False:
         return "no_trading_day"
-    buckets = [b for b in (out.get("pre_market"), out.get("screening")) if b]
-    # 没跑过的那个不算「坏消息」：盘前跑成功、选股当天没跑，也不该把结论压成「待运行」。
-    live = [b for b in buckets if b.get("available")]
-    if not live:
+    pre = out.get("pre_market") or {}
+    if not pre.get("available"):
         return "待运行"
-    states = {b.get("data_status") for b in live}
-    for want in ("failed", "过期", "partial", "待运行", "no_job_day"):
-        if want in states:
-            return want
-    return "ok"
+    status = pre.get("data_status")
+    return status if status in ("failed", "过期", "partial", "no_job_day", "ok") else "待运行"
 
 
 def _status_reason(out: dict) -> str:
     status = out.get("data_status")
     pre = out.get("pre_market") or {}
-    scr = out.get("screening") or {}
     if status == "no_trading_day":
         return "今天不是交易日，不会有盘前信号"
     if status == "failed":
-        which = "盘前分析" if pre.get("data_status") == "failed" else "选股"
-        return f"{which}失败；10 分钟后会自动重试一次，也可在任务中心手动重跑"
+        return "盘前分析失败；10 分钟后会自动重试一次，也可在任务中心手动重跑"
     if status == "过期":
-        which = "盘前分析" if pre.get("data_status") == "过期" else "选股"
-        return f"{which}今天还没跑（最近一次是 {pre.get('at') or scr.get('at')}）"
+        return f"盘前分析今天还没跑（最近一次是 {pre.get('at')}）"
     if status == "待运行":
         return "今天的盘前还没跑（08:50 开始）"
     if status == "partial":
         return "盘前跑完了但有阶段失败，先看任务中心的阶段明细"
     n = (pre.get("counts") or {}).get("analyzed_count") or (pre.get("counts") or {}).get("analyzed")
     m = (pre.get("counts") or {}).get("signals_count") or (pre.get("counts") or {}).get("signals")
-    c = (scr.get("counts") or {}).get("candidate_count") or (scr.get("counts") or {}).get("candidates")
-    if n or m or c:
+    if n or m:
         bits = []
         if n:
             bits.append(f"已分析 {n} 只")
         if m:
             bits.append(f"出信号 {m} 条")
-        if c:
-            bits.append(f"候选 {c} 只")
         return "今天" + "、".join(bits)
-    return "盘前与选股今天都跑完了"
+    return "盘前今天跑完了"
 
 
 @router.get("/freshness")
