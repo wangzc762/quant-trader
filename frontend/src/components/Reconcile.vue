@@ -28,7 +28,7 @@
             <div class="rcs-lab">待确认</div>
           </div>
           <div class="rc-stat" :data-tip="realizedTip">
-            <div class="rcs-val" :class="pnlCls(d.realized_total)">{{ money(d.realized_total) }}</div>
+            <div class="rcs-val" :class="pnlCls(d.realized_total)">{{ fmtSignedMoney(d.realized_total) }}</div>
             <div class="rcs-lab">已实现盈亏（{{ d.realized_count }} 只清仓）</div>
           </div>
         </div>
@@ -77,7 +77,7 @@
                 <td class="num" :class="{ bad: r.tx_qty !== r.holding_qty }">{{ r.tx_qty }}</td>
                 <td class="num" :class="{ bad: r.tx_qty !== r.holding_qty }">{{ r.holding_qty }}</td>
                 <td class="num" :class="pnlCls(r.realized)">
-                  {{ r.realized == null ? '-' : money(r.realized) }}
+                  {{ r.realized == null ? '-' : fmtSignedMoney(r.realized) }}
                 </td>
                 <td>
                   <span class="tag" :class="statusTag(r.status)">
@@ -96,6 +96,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { fmtSignedMoney } from '../utils/format.js'
 
 const d = ref({})
 const loading = ref(false)
@@ -113,8 +114,6 @@ const realizedTip = computed(() => {
   return u.length ? `${base}。${u.join('、')} 数据不一致，未计入` : base
 })
 
-const money = v => v == null ? '-'
-  : `${+v >= 0 ? '+' : '−'}¥${Math.abs(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`
 // A股习惯：红盈绿亏
 const pnlCls = v => v == null || +v === 0 ? '' : (+v > 0 ? 'up' : 'down')
 const statusTag = s => s === 'ok' ? 'tag-pass' : s === 'warn' ? 'tag-hold' : 'tag-veto'

@@ -10,7 +10,7 @@
     <div class="grid-2">
 
       <!-- ── 买入 ──────────────────────────────────────────────── -->
-      <div class="card">
+      <div class="card" @focusin="onFeeFocus('buy')">
         <div class="card-header" style="color:var(--qt-up)">买入下单</div>
         <div class="card-body">
 
@@ -61,21 +61,32 @@
                 <button v-for="n in [100,200,500,1000]" :key="n" class="qty-btn" @click="buy.quantity=n">{{ n }}</button>
               </div>
             </div>
-            <div v-if="buyCost" class="fee-block">
-              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(buyCost.amount) }}</span></div>
-              <div class="fee-row">
-                <span data-tip="佣金 = max(金额 × 佣金率, 最低佣金)">佣金</span>
-                <span class="num">{{ fmtMoney(buyCost.commission) }}</span>
+            <div v-if="buyCost" class="fee-block" :class="{ 'fee-collapsed': isNarrow && !buyFeeOpen }">
+              <div v-if="isNarrow" class="fee-head">
+                <span v-if="!buyFeeOpen" class="fee-summary">预估费用 ≈ <span class="num">{{ fmtMoney(buyCost.commission) }}</span> · 合计 <span class="num fee-sum-strong">{{ fmtMoney(buyCost.total) }}</span></span>
+                <span v-else class="fee-summary fee-summary-title">费用明细</span>
+                <button type="button" class="fee-toggle" :aria-expanded="buyFeeOpen ? 'true' : 'false'"
+                  aria-controls="buy-fee-detail" @click="toggleFee('buy')">{{ buyFeeOpen ? '收起' : '明细' }}</button>
               </div>
-              <div class="fee-row fee-total"><span>合计支出</span><span class="num">{{ fmtMoney(buyCost.total) }}</span></div>
-              <div v-if="isSim && simCash != null" class="fee-row" :class="{ 'fee-over': buyCost.over }">
-                <span>下单后可用</span>
-                <span class="num">{{ fmtMoney(buyCost.cashAfter) }}</span>
+              <div v-show="!isNarrow || buyFeeOpen" id="buy-fee-detail" class="fee-detail">
+                <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(buyCost.amount) }}</span></div>
+                <div class="fee-row">
+                  <span data-tip="佣金 = max(金额 × 佣金率, 最低佣金)">佣金</span>
+                  <span class="num">{{ fmtMoney(buyCost.commission) }}</span>
+                </div>
+                <div class="fee-row fee-total"><span>合计支出</span><span class="num">{{ fmtMoney(buyCost.total) }}</span></div>
+                <div v-if="isSim && simCash != null" class="fee-row" :class="{ 'fee-over': buyCost.over }">
+                  <span>下单后可用</span>
+                  <span class="num">{{ fmtMoney(buyCost.cashAfter) }}</span>
+                </div>
+                <div v-if="buyCost.over" class="fee-warn">
+                  还差 {{ fmtMoney(buyCost.total - simCash) }}，请减少数量
+                </div>
+                <div v-if="isSim" class="fee-note">按参考价估算；模拟盘实际按卖一价成交</div>
               </div>
-              <div v-if="buyCost.over" class="fee-warn">
+              <div v-if="isNarrow && !buyFeeOpen && buyCost.over" class="fee-warn">
                 还差 {{ fmtMoney(buyCost.total - simCash) }}，请减少数量
               </div>
-              <div v-if="isSim" class="fee-note">按参考价估算；模拟盘实际按卖一价成交</div>
             </div>
           </div>
 
@@ -95,7 +106,7 @@
       </div>
 
       <!-- ── 卖出 ──────────────────────────────────────────────── -->
-      <div class="card">
+      <div class="card" @focusin="onFeeFocus('sell')">
         <div class="card-header" style="color:var(--qt-down)">卖出下单</div>
         <div class="card-body">
 
@@ -152,20 +163,28 @@
                 <button class="qty-btn" @click="sell.quantity = Math.floor((selectedHolding?.available||0)/2/100)*100">半仓</button>
               </div>
             </div>
-            <div v-if="sellCost" class="fee-block">
-              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(sellCost.amount) }}</span></div>
-              <div class="fee-row"><span>佣金</span><span class="num">-{{ fmtMoney(sellCost.commission) }}</span></div>
-              <div class="fee-row" :class="{ 'fee-zero': !sellCost.stamp }">
-                <span data-tip="个股 0.05%；ETF、可转债免征">印花税</span>
-                <span class="num">{{ sellCost.stamp ? '-' + fmtMoney(sellCost.stamp) : '免征' }}</span>
+            <div v-if="sellCost" class="fee-block" :class="{ 'fee-collapsed': isNarrow && !sellFeeOpen }">
+              <div v-if="isNarrow" class="fee-head">
+                <span v-if="!sellFeeOpen" class="fee-summary">预估费用 ≈ <span class="num">{{ fmtMoney(r2(sellCost.commission + sellCost.stamp)) }}</span> · 到账 <span class="num fee-sum-strong green">{{ fmtMoney(sellCost.net) }}</span></span>
+                <span v-else class="fee-summary fee-summary-title">费用明细</span>
+                <button type="button" class="fee-toggle" :aria-expanded="sellFeeOpen ? 'true' : 'false'"
+                  aria-controls="sell-fee-detail" @click="toggleFee('sell')">{{ sellFeeOpen ? '收起' : '明细' }}</button>
               </div>
-              <div class="fee-row fee-total">
-                <span>预计到账</span>
-                <span class="num green">{{ fmtMoney(sellCost.net) }}</span>
-              </div>
-              <div v-if="isSim && simCash != null" class="fee-row">
-                <span>卖出后可用</span>
-                <span class="num">{{ fmtMoney(sellCost.cashAfter) }}</span>
+              <div v-show="!isNarrow || sellFeeOpen" id="sell-fee-detail" class="fee-detail">
+                <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(sellCost.amount) }}</span></div>
+                <div class="fee-row"><span>佣金</span><span class="num">-{{ fmtMoney(sellCost.commission) }}</span></div>
+                <div class="fee-row" :class="{ 'fee-zero': !sellCost.stamp }">
+                  <span data-tip="个股 0.05%；ETF、可转债免征">印花税</span>
+                  <span class="num">{{ sellCost.stamp ? '-' + fmtMoney(sellCost.stamp) : '免征' }}</span>
+                </div>
+                <div class="fee-row fee-total">
+                  <span>预计到账</span>
+                  <span class="num green">{{ fmtMoney(sellCost.net) }}</span>
+                </div>
+                <div v-if="isSim && simCash != null" class="fee-row">
+                  <span>卖出后可用</span>
+                  <span class="num">{{ fmtMoney(sellCost.cashAfter) }}</span>
+                </div>
               </div>
             </div>
           </div>
@@ -260,7 +279,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { useToastStore } from '../stores/toast'
@@ -272,6 +291,44 @@ const toast = useToastStore()
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
 const isSim     = computed(() => modeStore.mode === 'sim')
+
+// ── 窄屏（≤640）：费用块默认收成一行摘要，桌面保持全量展开 ──────
+// 初始值同步 matchMedia，避免首屏先渲染全量明细再折叠闪一下。
+const isNarrow   = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches)
+const buyFeeOpen = ref(false)
+const sellFeeOpen = ref(false)
+let narrowMq = null
+let activeFeeSide = 'buy'
+
+function onNarrowChange(e) {
+  isNarrow.value = e.matches
+  // 回到桌面宽度时一并收起，下次再缩窄时从折叠态开始
+  if (!e.matches) {
+    buyFeeOpen.value = false
+    sellFeeOpen.value = false
+  }
+}
+
+// 买入/卖出是同一页的两张卡：焦点切到另一侧时把已展开的费用明细收回，
+// 满足「切换买入/卖出时重置为折叠」。
+function onFeeFocus(side) {
+  if (!isNarrow.value || activeFeeSide === side) return
+  activeFeeSide = side
+  buyFeeOpen.value = false
+  sellFeeOpen.value = false
+}
+
+// 同一时间只展开一侧；再点一次收起
+function toggleFee(side) {
+  activeFeeSide = side
+  if (side === 'buy') {
+    buyFeeOpen.value = !buyFeeOpen.value
+    if (buyFeeOpen.value) sellFeeOpen.value = false
+  } else {
+    sellFeeOpen.value = !sellFeeOpen.value
+    if (sellFeeOpen.value) buyFeeOpen.value = false
+  }
+}
 
 const todayStr = new Date().toISOString().slice(0,10)
 const buy = ref({ code:'', price:null, quantity:100, loading:false, result:null, stockInfo:null, purchaseDate:'' })
@@ -376,12 +433,20 @@ const canSell = computed(() => sell.value.code && sell.value.quantity > 0 &&
   sell.value.price > 0 && (selectedHolding.value?.available || 0) >= sell.value.quantity)
 
 onMounted(async () => {
+  narrowMq = window.matchMedia('(max-width: 640px)')
+  isNarrow.value = narrowMq.matches
+  narrowMq.addEventListener('change', onNarrowChange)
   store.fetch()
   loadFees()
   try {
     realHoldings.value = (await api.getMysqlHoldings()).data
   } catch {}
   loadAlerts()
+})
+
+onBeforeUnmount(() => {
+  narrowMq?.removeEventListener('change', onNarrowChange)
+  narrowMq = null
 })
 
 // ── 到价提醒 ──────────────────────────────────────────
@@ -604,6 +669,25 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .fee-row.fee-over .num { color:var(--qt-up); }
 .fee-warn { margin-top:5px;font-size:11.5px;color:var(--qt-up); }
 .fee-note { margin-top:4px;font-size:11px;color:var(--qt-text-3);line-height:1.5; }
+
+/* 窄屏折叠态：左侧一行「预估费用 ≈ ¥5.00 · 合计 ¥79.30」，右侧「明细」 */
+.fee-head { display:flex;align-items:center;justify-content:space-between;gap:7px;min-height:24px; }
+.fee-summary {
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:11px;line-height:1.45;letter-spacing:-.1px;color:var(--qt-text-2);font-family:var(--font-num);
+}
+.fee-summary .num { color:var(--qt-text-1); }
+.fee-summary .fee-sum-strong { color:var(--qt-accent);font-weight:600; }
+.fee-summary-title { color:var(--qt-text-1);letter-spacing:.3px; }
+.fee-toggle {
+  display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;
+  min-height:24px;padding:0 7px;border:1px solid var(--qt-line);border-radius:5px;
+  background:var(--qt-bg-page);color:var(--qt-text-2);font-family:var(--font-ui);
+  font-size:11px;line-height:1;cursor:pointer;transition:border-color .15s,color .15s;
+}
+.fee-toggle:hover, .fee-toggle:focus-visible { border-color:var(--qt-accent);color:var(--qt-accent); }
+.fee-block.fee-collapsed { padding:7px 10px; }
+.fee-block.fee-collapsed .fee-head { min-height:20px; }
 
 .trade-btn {
   width:100%;padding:14px;border-radius:8px;border:none;

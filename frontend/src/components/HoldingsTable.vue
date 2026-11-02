@@ -25,7 +25,7 @@
           <td class="num">{{ pos.current_price.toFixed(2) }}</td>
           <td class="num">¥{{ pos.market_value.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
           <td>
-            <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
+            <div class="num" :class="pnlCls(pos.profit)">{{ fmtSignedMoney(pos.profit) }}</div>
             <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
           </td>
         </tr>
@@ -45,8 +45,8 @@
 </template>
 
 <script setup>
+import { fmtSignedMoney, fmtPct } from '../utils/format.js'
+
 defineProps({ positions: { type: Array, default: () => [] }, title: { type: String, default: '持仓' } })
-const fmtPnl = v => `${+v>=0?'+':''}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}`
-const fmtPct = v => `${(+v*100).toFixed(2)}%`
 const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 </script>

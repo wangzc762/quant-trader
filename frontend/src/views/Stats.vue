@@ -75,6 +75,23 @@
       <div class="card-header">
         信号复盘（AI 信号 5 日后表现）
         <span class="review-stamp">{{ review.computed_at ? '数据时间 ' + review.computed_at.slice(0,16) : '' }}</span>
+        <!-- 口径入口统一到标题行：只有一枚 62×24 小胶囊，右对齐贴着标题行，不再单独占一整行 -->
+        <span class="help-anchor" v-if="review.available">
+          <button type="button" class="help-btn" :aria-expanded="helpOpen === 'review' ? 'true' : 'false'" aria-controls="metric-help"
+                  @click.stop="toggleHelp('review')">
+            口径<span class="help-q">?</span>
+          </button>
+          <transition name="help-fade">
+            <div class="metric-help" id="metric-help" role="dialog" aria-label="指标口径" v-if="helpOpen === 'review'" @click.stop>
+              <div class="metric-help-title">三个口径</div>
+              <ul>
+                <li><b>命中</b>：买入看 5 个交易日后是否上涨，卖出看是否下跌。</li>
+                <li><b>跑赢</b>：相对沪深300 的超额收益为正（买入）/为负（卖出）的比例。</li>
+                <li><b>样本</b>：只看 AI 分析信号，止盈/止损等机械信号不参与；持有不计命中。</li>
+              </ul>
+            </div>
+          </transition>
+        </span>
       </div>
       <div class="chart-wrap" style="height:auto" v-if="review.available">
         <!-- 几句结论：数字再多，读者也是先想知道「这说明什么」 -->
@@ -111,7 +128,15 @@
         <div class="type-grid" v-if="typeRows.length">
           <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
             <label>{{ t.label }}</label>
-            <strong><span :title="isSmallN(t.n) ? TIP_SMALL_N : null">{{ t.n }} 条</span><span class="small-n" v-if="isSmallN(t.n)">样本少</span><template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
+            <strong><span :title="isSmallN(t.n) ? TIP_SMALL_N : null">{{ t.n }} 条</span><span
+                  class="small-n" v-if="isSmallN(t.n)"
+                  role="button" tabindex="0"
+                  :aria-expanded="helpOpen === 'review' ? 'true' : 'false'"
+                  :aria-pressed="helpOpen === 'review' ? 'true' : 'false'"
+                  aria-controls="metric-help" aria-label="样本少：展开或收起本卡口径说明" title="点击查看口径说明"
+                  @click.stop="toggleHelp('review')"
+                  @keydown.enter.prevent.stop="toggleHelp('review')"
+                  @keydown.space.prevent.stop="toggleHelp('review')">样本少</span><template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
             <small><span :title="TIP_RET">平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}</span><template v-if="t.beat_rate != null"> · <span :title="TIP_BEAT">跑赢 {{ rateFmt(t.beat_rate) }}</span></template></small>
           </div>
         </div>
@@ -138,34 +163,38 @@
             </span>
             <span class="blocked-side" v-if="review.blocked.avoided_loss_pct != null">躲过下跌 {{ pctFmt2(review.blocked.avoided_loss_pct) }}</span>
             <span class="blocked-side warn" v-if="review.blocked.missed_upside_pct != null">错过上涨 {{ pctFmt2(review.blocked.missed_upside_pct) }}</span>
+            <!-- 拦截桶同样把「口径 ?」收进本块标题行右端：分桶旁的「样本少」胶囊点开的正是这一层 -->
+            <span class="help-anchor">
+              <button type="button" class="help-btn" :aria-expanded="helpOpen === 'blocked' ? 'true' : 'false'" aria-controls="blocked-help"
+                      @click.stop="toggleHelp('blocked')">
+                口径<span class="help-q">?</span>
+              </button>
+              <transition name="help-fade">
+                <div class="metric-help" id="blocked-help" role="dialog" aria-label="风控拦截口径" v-if="helpOpen === 'blocked'" @click.stop>
+                  <div class="metric-help-title">拦截复盘口径</div>
+                  <p class="metric-help-text">{{ BLOCKED_NOTE }}</p>
+                </div>
+              </transition>
+            </span>
           </div>
           <div class="blocked-grid">
             <div class="review-item blocked-item" v-for="b in blockedRows" :key="b.label">
               <label>{{ b.label }}</label>
-              <strong><span :title="isSmallN(b.n) ? TIP_SMALL_N : null">{{ b.n }} 条</span><span class="small-n" v-if="isSmallN(b.n)">样本少</span><template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
+              <strong><span :title="isSmallN(b.n) ? TIP_SMALL_N : null">{{ b.n }} 条</span><span
+                    class="small-n" v-if="isSmallN(b.n)"
+                    role="button" tabindex="0"
+                    :aria-expanded="helpOpen === 'blocked' ? 'true' : 'false'"
+                    :aria-pressed="helpOpen === 'blocked' ? 'true' : 'false'"
+                    aria-controls="blocked-help" aria-label="样本少：展开或收起拦截复盘口径" title="点击查看拦截复盘口径"
+                    @click.stop="toggleHelp('blocked')"
+                    @keydown.enter.prevent.stop="toggleHelp('blocked')"
+                    @keydown.space.prevent.stop="toggleHelp('blocked')">样本少</span><template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
               <small>平均5日收益 {{ pctFmt2(b.avg_ret_pct) }}</small>
             </div>
           </div>
-          <div class="blocked-note">口径：买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。按理由分桶后每桶独立统计，样本小的桶仅供参考。</div>
+          <div class="blocked-note">口径：{{ BLOCKED_NOTE }}</div>
         </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
-        <!-- 口径就地解释：数字在上一屏，先给三条短句，别逼人读一整段 -->
-        <div class="review-help">
-          <button type="button" class="help-btn" :aria-expanded="helpOpen ? 'true' : 'false'" aria-controls="metric-help"
-                  @click.stop="toggleHelp">
-            口径<span class="help-q">?</span>
-          </button>
-          <transition name="help-fade">
-            <div class="metric-help" id="metric-help" role="dialog" aria-label="指标口径" v-if="helpOpen" @click.stop>
-              <div class="metric-help-title">三个口径</div>
-              <ul>
-                <li><b>命中</b>：买入看 5 个交易日后是否上涨，卖出看是否下跌。</li>
-                <li><b>跑赢</b>：相对沪深300 的超额收益为正（买入）/为负（卖出）的比例。</li>
-                <li><b>样本</b>：只看 AI 分析信号，止盈/止损等机械信号不参与；持有不计命中。</li>
-              </ul>
-            </div>
-          </transition>
-        </div>
         <div class="review-note">口径：买入命中 = 信号后 5 个交易日上涨；卖出命中 = 下跌；跑赢 = 相对沪深300 超额为正（买入）/为负（卖出）。仅统计 AI 分析信号，止盈/止损等机械信号不参与；「全部信号」也只算买入/卖出 —— 持有不判命中，只统计平均收益。由盘后任务每日自动重算。</div>
       </div>
       <div v-else class="empty-state">
@@ -248,6 +277,7 @@ import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/comp
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../composables/useChartPalette'
+import { useEscClose } from '../composables/useEscClose'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
@@ -261,13 +291,16 @@ const review  = ref({})
 const corr    = ref({})
 const refreshing = ref(false)
 
-// 「口径 ?」浮层：展开/收起 + 点外部关闭 + Esc 关闭。
-// 按钮与浮层都用 @click.stop，否则冒泡到 document 会立刻被同一次点击关掉。
-const helpOpen = ref(false)
-const toggleHelp = () => { helpOpen.value = !helpOpen.value }
-const closeHelp  = () => { helpOpen.value = false }
+// 「口径 ?」浮层：全页只有一个开关，helpOpen 存的是「当前展开的是哪一块口径」——
+// 'review'（信号复盘卡）/ 'blocked'（风控拦截块，它是复盘卡里的子块，口径文案不同）/ ''（全关）。
+// 分桶旁的「样本少」胶囊调同一个 toggleHelp(key)，所以点胶囊 == 点该分桶所属卡片标题旁的「口径 ?」。
+// 按钮、胶囊、浮层都 @click.stop，否则冒泡到 document 会立刻被同一次点击关掉。
+const helpOpen = ref('')
+const toggleHelp = key => { helpOpen.value = helpOpen.value === key ? '' : key }
+const closeHelp  = () => { helpOpen.value = '' }
 const onHelpDocClick = () => { if (helpOpen.value) closeHelp() }
-const onHelpKeydown  = e => { if (e.key === 'Escape' && helpOpen.value) closeHelp() }
+// Esc 关闭复用项目里的 useEscClose（只在浮层打开时挂 window 监听，关掉即摘）
+useEscClose(() => !!helpOpen.value, closeHelp)
 
 // 原生 title 兜底：桌面悬停、移动端长按都能读到同一份口径（浮层只是更显眼的那层）
 const TIP_HIT    = '命中：买入看信号后 5 个交易日是否上涨，卖出看是否下跌。'
@@ -279,6 +312,9 @@ const TIP_SAMPLE = '样本：仅统计 AI 分析信号，止盈/止损等机械�
 // 所以小桶必须显式打标，别让读者把 n=1 的 100% 当成结论。
 const SMALL_N     = 5
 const TIP_SMALL_N = 'n<5 时比例波动很大，别据此下结论'
+// 拦截复盘的字段口径：正文常驻在 .blocked-note，拦截块的「口径 ?」浮层复用同一份文案 ——
+// 只写一处，避免「常驻一段、浮层再改写成另一段」的走样。
+const BLOCKED_NOTE = '买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。按理由分桶后每桶独立统计，样本小的桶仅供参考。'
 // 分桶卡片（类型 / 拦截理由）共用：只有真实存在且 <5 的桶才算小样本
 const isSmallN = n => n != null && +n > 0 && +n < SMALL_N
 
@@ -348,12 +384,11 @@ const execRows = computed(() => {
 
 onMounted(() => {
   load()
+  // 点浮层外部关闭（Esc 交给 useEscClose，不再自己挂 keydown）
   document.addEventListener('click', onHelpDocClick)
-  document.addEventListener('keydown', onHelpKeydown)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('click', onHelpDocClick)
-  document.removeEventListener('keydown', onHelpKeydown)
 })
 
 // 后端价格同步后自动刷新
@@ -514,7 +549,7 @@ const cumPnlOption = computed(() => {
 .chart-wrap { height:280px;padding:8px 16px 16px; }
 .chart-wrap .review-grid { height:auto; }
 .empty-sub { margin-top:10px;font-size:11.5px;color:var(--qt-text-2);letter-spacing:.5px;opacity:.8; }
-.review-stamp { margin-left:auto;font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
+.review-stamp { font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
 
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
 /* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
@@ -529,7 +564,8 @@ const cumPnlOption = computed(() => {
 .review-item label { font-size:11px;color:var(--qt-text-2); }
 .review-item strong { font-family:var(--qt-font-num);font-size:14px;color:var(--qt-accent); }
 .review-item small { font-size:11px;font-family:var(--qt-font-num);color:var(--qt-text-2); }
-/* 小样本：n<5 的桶，比例几乎由一两条信号决定 —— 胶囊打标，别让 100% 看起来像结论 */
+/* 小样本：n<5 的桶，比例几乎由一两条信号决定 —— 胶囊打标，别让 100% 看起来像结论。
+   胶囊同时是「展开本卡口径」的开关（role=button），所以要有 pointer、hover 反馈和焦点环 */
 .small-n {
   display:inline-block;margin-left:6px;padding:0 6px;
   font-family:var(--qt-font-ui);font-size:11px;font-weight:500;line-height:16px;
@@ -537,7 +573,12 @@ const cumPnlOption = computed(() => {
   background:color-mix(in srgb, var(--qt-warn) 12%, transparent);
   border:1px solid color-mix(in srgb, var(--qt-warn) 30%, transparent);
   border-radius:999px;white-space:nowrap;vertical-align:1px;letter-spacing:.2px;
+  cursor:pointer;user-select:none;transition:background .15s ease,border-color .15s ease;
 }
+.small-n:hover { background:color-mix(in srgb, var(--qt-warn) 22%, transparent);border-color:color-mix(in srgb, var(--qt-warn) 48%, transparent); }
+.small-n:focus-visible { outline:none;box-shadow:var(--qt-focus); }
+/* 展开时保持高亮：读者能看出是「这一枚」打开了哪一块口径 */
+.small-n[aria-pressed="true"] { background:color-mix(in srgb, var(--qt-warn) 22%, transparent);border-color:var(--qt-warn); }
 .type-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;padding:0 4px 6px; }
 .type-grid .type-item { padding:10px 12px;background:var(--qt-surface-weak); }
 .type-grid .type-item strong { font-size:13px;color:var(--qt-text-1); }
@@ -566,8 +607,10 @@ const cumPnlOption = computed(() => {
 .blocked-item strong { font-size:13px;color:var(--qt-text-1); }
 .blocked-note { margin-top:8px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
 .review-note { padding:4px 4px 12px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
-/* 口径就地解释：小按钮 + 浮层。颜色全部走 v3 令牌，亮/暗自动跟随 */
-.review-help { position:relative;display:flex;align-items:center;padding:0 4px 8px; }
+/* 口径就地解释：小按钮 + 浮层。颜色全部走 v3 令牌，亮/暗自动跟随。
+   入口只有 .help-btn 一枚 62×24 胶囊，挂在卡片标题行末（margin-left:auto）；
+   原来的 .review-help 整行容器已删除，不再出现「宽 328 的行里塞一个小胶囊」。 */
+.help-anchor { position:relative;display:inline-flex;align-items:center;margin-left:auto; }
 .help-btn {
   display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 10px 0 9px;
   border:1px solid var(--qt-accent-border);border-radius:999px;
@@ -582,19 +625,23 @@ const cumPnlOption = computed(() => {
   background:var(--qt-accent);color:var(--qt-text-on-accent);
   font-family:var(--qt-font-num);font-size:9px;font-weight:600;
 }
-/* 绝对定位在 .review-help 上，向上展开：按钮就在卡片底部，向上永远不会被视口底边切掉 */
+/* 锚在 .help-anchor（标题行右端）上向下展开：right:0 从胶囊右缘往左长，
+   宽度由 min(320px, 100vw - 32px) 卡死 —— 390px 竖屏也不会把页面撑出横向滚动 */
 .metric-help {
-  position:absolute;z-index:30;bottom:calc(100% + 8px);left:0;
+  position:absolute;z-index:30;top:calc(100% + 8px);right:0;
   width:max-content;max-width:min(320px, calc(100vw - 32px));
   padding:12px 14px;border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);
   background:var(--qt-bg-elev);box-shadow:var(--qt-shadow-2);
   color:var(--qt-text-1);font-size:11.5px;line-height:1.65;text-align:left;white-space:normal;
+  /* 浮层现在挂在 .card-header 内部，显式挡掉标题行的大写 / 1.6px 字距 / 数字字体，观感与原先一致 */
+  font-family:var(--qt-font-ui);letter-spacing:normal;text-transform:none;
 }
 .metric-help::before {
-  content:'';position:absolute;bottom:-5px;left:14px;width:8px;height:8px;
-  background:var(--qt-bg-elev);border-right:1px solid var(--qt-line);border-bottom:1px solid var(--qt-line);
+  content:'';position:absolute;top:-5px;right:14px;width:8px;height:8px;
+  background:var(--qt-bg-elev);border-left:1px solid var(--qt-line);border-top:1px solid var(--qt-line);
   transform:rotate(45deg);
 }
+.metric-help-text { margin:0; }
 .metric-help-title { margin-bottom:6px;font-size:10px;letter-spacing:1px;color:var(--qt-text-2);text-transform:uppercase; }
 .metric-help ul { list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px; }
 .metric-help li { position:relative;padding-left:10px;color:var(--qt-text-1); }
@@ -640,7 +687,7 @@ td.loss   { color:var(--qt-down); }
   /* 复盘标题 + 数据时间：手机上别挤在一行里折行 */
   .card-header { flex-wrap:wrap; gap:4px 8px; }
   .review-stamp { margin-left:0;white-space:normal; }
-  /* 口径浮层：小屏改成 left/right 贴齐内容区，宽度交给 min() 卡死 —— 390px 也不出视口 */
-  .metric-help { left:0;right:0;width:auto;max-width:min(320px, calc(100vw - 32px)); }
+  /* 口径浮层：390px 下依旧从胶囊右缘向左展开，宽度由 min() 卡死 —— 不出视口、不撑横向滚动 */
+  .metric-help { left:auto;right:0;width:max-content;max-width:min(320px, calc(100vw - 32px)); }
 }
 </style>

@@ -53,7 +53,7 @@
             <td class="num cell-time" :title="o.created_at">{{ fmtTime(o.created_at) }}</td>
             <td class="num amber">{{ o.stock_code }}</td>
             <td><span :class="o.action==='买入'?'tag-buy':'tag-sell'" class="tag">{{ o.action }}</span></td>
-            <td class="num" :title="`¥${o.price}`">{{ fmtPrice(o.price) }}</td>
+            <td class="num" :title="`¥${o.price}`">{{ fmtPrice(o.price, digitsOf(o.stock_code)) }}</td>
             <td class="num">{{ o.quantity }}</td>
             <td class="num c-opt">¥{{ o.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
             <td class="num c-opt cell-dim"
@@ -106,6 +106,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
+import { fmtPrice, digitsOf } from '../utils/format.js'
 
 const modeStore    = useModeStore()
 const isSim        = computed(() => modeStore.mode === 'sim')
@@ -129,17 +130,6 @@ const shown = computed(() => items.value.filter(o => {
 }))
 
 const dirCount = d => (d === '全部' ? items.value.length : items.value.filter(o => o.action === d).length)
-
-// 成交价按原始精度显示：ETF 三位小数不能被四舍五入成 0.75；整数价至少保留两位
-function fmtPrice(p) {
-  if (p === null || p === undefined) return '-'
-  let s = Number(p).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
-  const dot = s.indexOf('.')
-  if (dot === -1) s += '.00'
-  else if (s.length - dot - 1 < 2) s += '0'.repeat(2 - (s.length - dot - 1))
-  const [i, f] = s.split('.')
-  return '¥' + Number(i).toLocaleString('zh-CN') + '.' + f
-}
 
 // 列表只需要 月-日 时:分，完整时间进 title
 function fmtTime(t) {
