@@ -1265,3 +1265,43 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 2. `/logs` 390 长行「换行」开关（现在只能横向滑）。
 3. `/positions` 有持仓时的 T+1 提示 —— 需要真实持仓，可用接口 mock 走通渲染。
 4. 数据链路（明早）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
+
+## 第 34 轮 · analyze（2026-11-02 19:58）
+
+### 只读诊断（修正两条待办）
+- `/logs` 的 `.log-line` 已经是 `white-space:pre-wrap; word-break:break-all`（`frontend/src/views/Logs.vue:485`），
+  `.l-msg` 还有 `overflow-wrap:anywhere` —— **长行本来就会换行**，上一轮「加换行开关」的待办不成立，撤掉。
+- `/positions` 的 T+1 说明已经实现（`frontend/src/views/Positions.vue:174-192`：`t1Locked`/`t1IsToday`/`t1Note`，
+  文案区分「今日买入 N 股，明日可卖」与「T+1 冻结中」）—— 但要真正验收得让页面拿到一条持仓，空台账看不到。
+- 剩余的本地格式化集中在三处：
+  - `frontend/src/components/charts/PieChart.vue:45` tooltip `¥${value.toLocaleString('zh-CN',{minimumFractionDigits:2})}`；
+  - `frontend/src/components/charts/RealChart.vue:32-33,48` 市值/成本与轴标签各自 `toLocaleString`；
+  - `frontend/src/views/Backtest.vue:124-126,233-234,439` 胜率/准确率 `(x*100).toFixed(1)`、金额 `toLocaleString()`（无 ¥）、盈亏内联 `toFixed(2)`。
+
+### 本轮选定
+1. **图表格式化收口**（`PieChart.vue` + `RealChart.vue`）→ `utils/format.js`（`fmtMoney`；轴标签用 `fmtNum`）。
+2. **回测页格式化收口**（`Backtest.vue`）→ `fmtPct(x, 1)`（胜率/准确率/否决阈值）、`fmtNum`（金额）、`fmtSignedMoney`/`fmtMoney`（盈亏，按现有是否带符号决定）。
+3. **T+1 判定抽成纯函数**：新建 `frontend/src/utils/position.js`（`t1Locked(pos)`、`t1IsToday(pos, today)`、`t1Note(pos, today)`），
+   `Positions.vue` 改调用它；新增 `frontend/tests/position.test.js` 覆盖：全部可卖、今日买入部分冻结、历史买入冻结、无 buy_date、`quantity<available` 兜底。
+   这样 T+1 文案第一次有了可单测的出口，空台账也能验证行为（而不是靠造持仓）。
+
+### 共享文件处理（主代理串行）
+- `utils/format.js` 需要新增一个不带货币符号的 `fmtNum(v, digits=2)`（Backtest 的金额列现在没有 ¥，不能强行加）。
+  由我在派发 worker **之前**先改这个文件，避免多 worker 同时写它。
+
+### 并行拆分（optimize 相位）
+- 我 · `frontend/src/utils/format.js`（加 `fmtNum`）· 先做，随后派发。
+- worker A · `frontend/src/components/charts/PieChart.vue` + `frontend/src/components/charts/RealChart.vue` · tooltip/轴标签改用 `fmtMoney`/`fmtNum`，不改图表结构与配色。
+- worker B · `frontend/src/views/Backtest.vue` · 胜率/准确率/金额/盈亏改用 `fmtPct`/`fmtNum`/`fmtSignedMoney`，保留原有 `c-up/c-down` class 判断。
+- worker C · `frontend/src/utils/position.js`（新建）+ `frontend/tests/position.test.js`（新建）+ `frontend/src/views/Positions.vue`（改调用）· T+1 纯函数 + 单测。
+
+### 验证计划（test 相位）
+- `npm test`（预期 20 + position 新增用例全过）、`npm run build`。
+- 图表：`/`、`/positions`、`/quote` 的 canvas 存在；`/backtest` 跑一次短回测看成交明细的金额/盈亏列不再出现裸 `toLocaleString` 格式差异。
+- T+1：用 puppeteer 拦截 `/api/positions` 返回一条 `quantity:1000, available:600, buy_date:今天`，断言页面出现「今日买入 400 股，明日可卖」；再返回 `buy_date: 上周`，断言「T+1 冻结中」。
+- 60 次整页 sweep 回归。
+
+### 下一轮候选
+- `/logs` 的 `content-visibility` 与搜索高亮在 5000 行窗口下的滚动精度（现在 1500 行一页，翻页后才到 3000+）。
+- `/backtest` 回测结果表在 1100 宽下的列宽分布（目前只在 390/1600 验过）。
+- 数据链路（明早）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前并行度 8 的耗时与 429。
