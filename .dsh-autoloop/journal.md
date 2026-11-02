@@ -1409,3 +1409,18 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · `frontend/src/views/Screening.vue` · 删本地 `fmt`，价格/涨跌/权重统一。
   - W4 · `frontend/src/components/SignalPanel.vue` + `frontend/src/views/Trade.vue` + `frontend/src/views/Quote.vue` · 置信度/金额/评分统一。
 - 验收口径：`npm test` 34 全绿、`npm run build` 通过、`sweep36.js` 48 次加载 `bad=[]`；再抽查 `/positions`（实盘表字段名）、`/screening`、`/trade`、`/quote` 390 与 1600 两个宽度。
+
+
+## 第 40 轮 · optimize + test（2026-11-02 20:5x）
+
+- 4 个 worker 并行（文件互不重叠）：W1 `frontend/src/components/HoldingsTable.vue`、W2 `frontend/src/views/Dashboard.vue`、W3 `frontend/src/views/Screening.vue`、W4 `frontend/src/components/SignalPanel.vue` + `frontend/src/views/Trade.vue` + `frontend/src/views/Quote.vue`。
+- 改动内容（6 文件 / 54+ 55−，提交 `00e91e9`）：删掉 Dashboard 本地 `fmt/fmtPnl/fmtPct`、Screening 本地 `fmt`、Trade 本地 `fmtMoney`（缺 `maximumFractionDigits` 的那份）；价格统一 `fmtPrice(v, digitsOf(code))`（ETF 3 位、个股 2 位）；金额/带符号金额 `fmtMoney/fmtSignedMoney`；百分数分两类——`confidence/score/change_pct` 是比例用 `fmtPct`，`pct_chg/day_pnl_pct/recommend_weight_pct` 已是百分数先 `/100`；`/quote` 评分改 `fmtNum(score*100,0)`（保留「分」不叠 %）。
+- 验证：
+  - `npm test` **34 pass / 0 fail**；`npm run build` 5.98s 通过；部署 `00e91e9` 到 8090。
+  - `/screening` 实盘首行：`¥1.163`（ETF 3 位）、`+0.43%`（带符号）、权重 `14.53%`。
+  - `/trade`：参考现价 `¥0.7380`（无重复 ¥），费用块 `成交金额¥73.80 / 佣金¥5.00 / 合计支出¥78.80 / 下单后可用¥999,921.20`。
+  - `/quote`：因子评分 `55 分`（此前会渲染 `55 分` 但}`(score*100).toFixed(0)` 对空值会出 NaN，现在走 fmtNum 兜底 `—`）。
+  - `/`（模拟）：统计卡 `¥1,000,000.00`、`仓位 0.0%`、`净值 1.0000`。
+  - `sweep36.js` 48 次整页加载 `bad=[]`；`pageErrors=0`。
+- 约定说明：`format.js` 的空值统一 `—`(U+2014)，与 Positions/Orders/Reconcile 一致；表格里个别列（如持仓名称）仍显式 `-`，属既有写法，未动。
+- 明确留下的三处（写进下一轮优先级）：①`Trade.vue:141` 的浮动盈亏 `pnlPct`（百分点）未迁；②`Trade.vue` 价格统一按 4 位显示，未跟 `digitsOf`；③`Dashboard.vue:292` 入金成功提示仍是手拼 `toLocaleString`。
