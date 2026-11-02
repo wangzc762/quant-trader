@@ -1,0 +1,79 @@
+# autoloop 日志 · quant-trader 前端/数据链路持续迭代
+
+## 当前状态（截至第 1 轮开始，2026-11-02 13:2x）
+
+- 仓库 `D:\project\quant-trader`，分支 `main`，HEAD `9f361bc`（交接文档），代码版本以 `git rev-parse --short HEAD` 为准。
+- 生产：`192.168.2.37`（Tailscale SSH，用户 wzc），目录 `/home/wzc/code/quant-trader`；
+  容器 `quant-backend`（宿主 8890→8888）、`quant-scheduler`、`quant-frontend`（8090→80）；
+  预览容器 `quant-frontend-ui3`（8091→80，改版 staging，可随时重建）。
+- 前端：v3「墨蓝工作台」已合并上生产（`ff2ece3`）。设计令牌 `--qt-*` 在 `frontend/src/styles/tokens.css`；
+  `App.vue` 末尾有一层 v3 覆盖块（改全局样式时要小心和前面旧规则打架）。
+- 后端：全量 `Ran 1933 tests / OK (skipped=24)`；盘前并行度 `screening.analyze_parallel` 已调到 8（11-03 08:50 首测）。
+- 工具：puppeteer-core + 系统 Chrome，探针在 `.shots/probe/`：
+  `shot.js <route…>`（1600×1100 暗色整页）、`mobile.js <route> <w> <h>`（isMobile、量 scrollW/溢出）、
+  `light.js`/`shot_light.js`（亮色）、`v3check.js`（量 token/圆角）。截图输出到 `.shots/`。
+- 坑：PowerShell 改含中文的源码会写坏编码 —— 用 `edit` 工具；`Get-Content` 读中文也可能乱码，读用 `read`。
+
+## 第 1 轮（2026-11-02 13:3x）：移动端顶栏状态带
+
+### 本轮选择
+修「窄屏（≤640px）顶栏的状态带撑破整行」—— 这是**每一页**都会撞到的外壳问题，不是某页的局部瑕疵。
+
+### 证据（生产 8090，390px，isMobile）
+- `/backtest`：`topbar` scrollWidth 565 / clientWidth 390；`.regime-strip` 实际宽 326（不是整行 366），
+  内部 `.rs-detail` 179px 且 `white-space:nowrap`，把内容撑到 532 → 整条状态带肉眼可见地冲出屏幕右侧。
+- 计算样式：`.regime-strip` 的 `width` 是 `326px`、`flex: 0 1 auto` —— 说明 `@media (max-width:640px)` 里的
+  `.regime-strip, .feed-strip, .analysis-strip { width:100%; }` 被**后面**的 v3 覆盖块用同等选择器改回了收缩宽度
+  （后写优先），且 `.rs-detail` 的 nowrap 让 content 继续外溢。
+- 同类风险：`.feed-strip`（行情源熔断时出现）、`.analysis-strip`（分析进行中）结构一样，都会撑破。
+
+### 本轮做法（已执行，commit `bf4ce3f`）
+在 `App.vue` **末尾**追加一段 `@media (max-width:640px)` 高特异性覆盖：
+
+```css
+.topbar .regime-strip,
+.topbar .feed-strip,
+.topbar .analysis-strip { flex: 1 1 100%; width: auto; max-width: 100%; margin-left: 0; overflow: hidden; }
+.topbar .rs-detail,
+.topbar .fs-detail,
+.topbar .as-current { flex: 1 1 auto; min-width: 0; }
+```
+
+理由：前面的 v3 覆盖块用同等选择器把 `width:100%` 改回收缩宽度（后写优先），这里靠 `.topbar .xxx`
+多一层特异性压回来；明细行保留 ellipsis 截断，全文仍在 `data-tip` 里。桌面端（>640）不受影响。
+
+自检：`npm run build` 通过（6.2s，只有既有的 chunk 体积提示）。部署与浏览器量尺寸放到 test 相位。
+
+### 下一轮候选（按价值排序）
+1. 回测配置表单：数字输入的单位「元/%/×ATR」现在浮在列右缘、和输入框脱开（`.risk-row` 里 `.cfg-input{flex:1}` 把单位挤出框外）→ 改成框内后缀（suffix）样式；`ML 裁判` 的长说明行宽限制到 ~80ch。
+2. 交易页 `/trade`：1600 宽下左卡表单过窄、页面下方大片空白 —— 改成两列自适应 + 下单预览（金额/费用）摘要。
+3. 统计页 `/stats`：KPI 条与「信号复盘」内的小卡层级扁平，数字层级可再拉开；亮色下 lessons 圆点对比度。
+4. 任务中心 `/scheduler`：17 个任务的表格在 1600 宽下信息密度偏低，卡片化摘要（成功/跳过/耗时）更易扫。
+5. 移动端逐页：`/stats` 图表高度 300 在手机上偏矮、`/logs` 控制台行高；高分屏字号。
+6. 登录/空态/加载骨架：全站统一 loading 态（目前多为空白）。
+
+### 待观察（数据链路）
+- 11-03 08:50 盘前：并行度 8 的耗时（目标 ≤20 分钟）、`failed=0`、日志无 429；候选应不含债券 ETF。
+- 11-03 07:30 `etf_share_catchup`：应只补 10-27 一天、filled 0～少数。
+- 11-03 08:20 预检：`bars` 应为 `ok`（不是 skipped）。
+- 15:25 盘后 `bar_warmup`：`failed=0`、`waiting` 有值、`stalled≈0`。
+
+## 第 1 轮 · 测试相位结果（2026-11-02 13:3x）
+
+- 部署：服务器 reset 到 f4ce3f → 重建 quant-frontend → 8090；补完 6049313（顶栏内边距 32→14）后再重建一次。
+- 390px 实测（stripm.js，5 页 / /signals /backtest /settings /stats）：
+  docW=390, topbar.scrollWidth=390, clientWidth=390 全部通过；状态带宽度 362（= 390 − 28 内边距），
+  .rs-detail 179px 且 	ext-overflow=ellipsis，不再外溢。
+- 1600px 回归（shot.js / + 3check.js）：无 JS 报错、token/圆角不变，总览截图与改动前一致。
+- 遗留噪声：mobile.js 仍会报 s-detail:334/179 一类 —— 那是 [data-tip]::after 提示气泡的 scrollWidth
+  （绝对定位、不可见），不是真实溢出。判「真溢出」要看 document.scrollWidth 与 	opbar.scrollWidth，
+  或只看 getBoundingClientRect().width > vw。
+
+## 下一轮（第 2 轮）计划
+
+**回测配置表单的「单位脱框」**：/backtest 里「初始资金 元」「单股仓位上限 %」「止损线 %」「止盈线 %」
+的输入框右侧，单位文字浮在列右缘（.risk-row 全局 lex:1 + input width:100% 把 .unit 挤出框外，
+measured：input 右缘 1517 / 单位 1525..1539 / 列右缘 1539）—— 改成输入框内后缀（suffix chip），
+顺手把「ML 交易裁判」的长段落限宽到 ~80ch，避免 1600 宽下一行 280 字。
+
+验证方式同上：建 → 部署 8090 → 1600 暗/亮 + 390 截图 → 记录 measured 值。
