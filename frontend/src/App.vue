@@ -999,6 +999,29 @@ a { text-decoration:none; color:inherit; }
   .topbar .as-current { flex: 1 1 auto; min-width: 0; }
 }
 
+/* 侧栏两档响应式：v3 覆盖层写在所有媒体查询之后且不带断点，
+   `.sidebar{width:248px}` 会盖掉 ≤1000 的 68px 图标栏与 ≤640 的 236px 抽屉。
+   这里在更后面按同样的两档重新声明，只覆盖宽度/留白，不新增交互。 */
+@media (min-width: 641px) and (max-width: 1024px) {
+  .sidebar { width: 68px; }
+  .sidebar .logo { justify-content: center; padding: 16px 0 12px; gap: 0; }
+  .sidebar .logo-text { display: none; }
+  .sidebar .mode-switcher { flex-direction: column; gap: 4px; margin: 0 10px 10px; padding: 3px; }
+  .sidebar .mode-label { display: none; }
+  .sidebar .nav-menu { padding: 4px 10px 12px; }
+  .sidebar .nav-group-label { display: none; }
+  .sidebar .nav-item { justify-content: center; padding: 0; gap: 0; height: 40px; }
+  .sidebar .sidebar-footer { flex-direction: column; gap: 6px; padding: 10px 4px; }
+  .sidebar .ws-text, .sidebar .ws-time, .sidebar .sp-text { display: none; }
+  .main-area > :last-child { padding: 20px 20px 56px; }
+  .topbar { padding: 8px 16px; }
+}
+
+@media (max-width: 640px) {
+  /* 抽屉宽度：v3 的 248px 会盖掉原来的 236px */
+  .sidebar { width: 236px; }
+}
+
 /* v3 覆盖块在第 928 行，源序晚于 640px 媒体查询，同特异性把手机端单元格
    内边距压回 13px 16px —— 全站表格因此在 390px 下各多出 16px。用更晚的
    源序把它修正回来。 */
