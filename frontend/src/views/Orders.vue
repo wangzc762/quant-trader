@@ -33,7 +33,7 @@
     <div class="card">
       <div class="card-header">
         {{ isSim ? '模拟订单记录' : '实盘交易记录' }}
-        <span class="num" style="color:var(--text-dim)">
+        <span class="num" style="color:var(--qt-text-2)">
           {{ isSim && (dirFilter || statusFilter) ? `${shown.length} / ${items.length} 条` : `${items.length} 条` }}
         </span>
       </div>
@@ -79,7 +79,7 @@
         </tr></thead>
         <tbody>
           <tr v-for="t in items" :key="t.id">
-            <td class="num" style="font-size:12px;color:var(--text-dim)">{{ t.purchase_date }}</td>
+            <td class="num" style="font-size:12px;color:var(--qt-text-2)">{{ t.purchase_date }}</td>
             <td class="c-opt"><span class="tag tag-hold" style="font-size:10px">{{ t.module }}</span></td>
             <td class="num amber">{{ t.stock_code || '-' }}<span v-if="t.stock_name" class="name-inline">{{ t.stock_name }}</span></td>
             <td class="c-opt" style="font-size:13px">{{ t.stock_name || '-' }}</td>
@@ -87,8 +87,8 @@
             <td class="num">{{ t.price ? `¥${t.price.toFixed(4)}` : '-' }}</td>
             <td class="num">{{ t.quantity ?? '-' }}</td>
             <td class="num c-opt">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
-            <td class="num" style="color:var(--text-dim)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
-            <td class="c-opt" style="font-size:12px;color:var(--text-dim)">{{ t.notes || '-' }}</td>
+            <td class="num" style="color:var(--qt-text-2)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
+            <td class="c-opt" style="font-size:12px;color:var(--qt-text-2)">{{ t.notes || '-' }}</td>
           </tr>
         </tbody>
       </table>

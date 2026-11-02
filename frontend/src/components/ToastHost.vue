@@ -31,8 +31,8 @@ const icon = t => ({ success: '✓', error: '✕', info: 'ℹ' }[t] || 'ℹ')
   max-width: 420px;
   padding: 12px 16px;
   border-radius: 9px;
-  background: var(--bg2);
-  border: 1px solid var(--border);
+  background: var(--qt-bg-elev);
+  border: 1px solid var(--qt-line);
   box-shadow: 0 8px 28px rgba(0,0,0,0.4);
   font-family: var(--font-num);
   font-size: 13px; line-height: 1.5;
@@ -45,9 +45,9 @@ const icon = t => ({ success: '✓', error: '✕', info: 'ℹ' }[t] || 'ℹ')
 .toast-item.error   { border-color: color-mix(in srgb, var(--qt-up) 50%, transparent); }
 .toast-item.info    { border-color: color-mix(in srgb, var(--qt-accent) 45%, transparent); }
 .toast-icon { flex-shrink: 0; font-weight: 700; }
-.toast-item.success .toast-icon { color: var(--green); }
-.toast-item.error   .toast-icon { color: var(--red); }
-.toast-item.info    .toast-icon { color: var(--amber); }
+.toast-item.success .toast-icon { color: var(--qt-down); }
+.toast-item.error   .toast-icon { color: var(--qt-up); }
+.toast-item.info    .toast-icon { color: var(--qt-accent); }
 .toast-msg { white-space: pre-line; word-break: break-word; }
 
 .toast-anim-enter-active { transition: all .25s cubic-bezier(.2,.8,.2,1); }

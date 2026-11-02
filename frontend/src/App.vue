@@ -765,12 +765,12 @@ a { text-decoration:none; color:inherit; }
 
 /* 通用表单（各页面共享） */
 .cfg-group { margin-bottom:12px; }
-.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default; }
-.cfg-input { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
-.cfg-input:focus { border-color:var(--amber); }
+.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-2);text-transform:uppercase;margin-bottom:6px;cursor:default; }
+.cfg-input { width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-input:focus { border-color:var(--qt-accent); }
 .risk-row { display:flex;align-items:center;gap:8px; }
 .risk-row .cfg-input { flex:1; }
-.unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
+.unit { font-family:var(--font-num);font-size:13px;color:var(--qt-accent);flex-shrink:0; }
 
 .fade-enter-active,.fade-leave-active { transition:opacity .18s ease; }
 .fade-enter-from,.fade-leave-to { opacity:0; }

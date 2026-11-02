@@ -109,11 +109,11 @@ const palette = computed(() => {
     // Signals.vue 传 color:'red' 画目标价线；缺这两个键会静默落到 amber（靛紫）
     red:   pal.value.up,
     green: pal.value.down,
-    amber: css('--amber', '#635bff'),
+    amber: css('--qt-accent', '#635bff'),
     text:  css('--text', '#e9edf6'),
-    dim:   css('--text-dim', '#8b95a7'),
-    bg2:   css('--bg2', '#10151f'),
-    border: css('--border', 'color-mix(in srgb, var(--qt-accent) 15%, transparent)'),
+    dim:   css('--qt-text-2', '#8b95a7'),
+    bg2:   css('--qt-bg-elev', '#10151f'),
+    border: css('--qt-line', 'color-mix(in srgb, var(--qt-accent) 15%, transparent)'),
   }
 })
 
@@ -369,22 +369,22 @@ const option = computed(() => {
 .kline-wrap { position:relative;width:100%;display:flex;flex-direction:column; }
 .kline-chart { flex:1;min-height:0; }
 .kline-state { flex:1;display:flex;align-items:center;justify-content:center;
-  color:var(--text-dim);font-size:12px;font-family:var(--font-num); }
-.kline-err { color:var(--text-dim); }
+  color:var(--qt-text-2);font-size:12px;font-family:var(--font-num); }
+.kline-err { color:var(--qt-text-2); }
 .kline-head { display:flex;align-items:baseline;gap:8px;padding:0 4px 6px;flex-wrap:wrap; }
 .kh-name { font-size:13px;font-weight:600;color:var(--text); }
-.kh-code { font-size:11px;color:var(--text-dim);font-family:var(--font-num); }
+.kh-code { font-size:11px;color:var(--qt-text-2);font-family:var(--font-num); }
 .kh-price { font-size:16px;font-weight:600;font-family:var(--font-num); }
 .kh-chg { font-size:12px;font-family:var(--font-num); }
-.up { color:var(--red); }
-.down { color:var(--green); }
-.kh-trades { font-size:11px;font-family:var(--font-num);color:var(--text-dim);
-  border:1px solid var(--border);border-radius:4px;padding:1px 6px;cursor:help; }
+.up { color:var(--qt-up); }
+.down { color:var(--qt-down); }
+.kh-trades { font-size:11px;font-family:var(--font-num);color:var(--qt-text-2);
+  border:1px solid var(--qt-line);border-radius:4px;padding:1px 6px;cursor:help; }
 .kh-spacer { flex:1; }
-.kh-range { background:transparent;border:1px solid var(--border);color:var(--text-dim);
+.kh-range { background:transparent;border:1px solid var(--qt-line);color:var(--qt-text-2);
   border-radius:4px;min-height:30px;display:inline-flex;align-items:center;padding:0 12px;
   font-size:11px;cursor:pointer;transition:all .15s;
   font-family:var(--font-num); }
-.kh-range:hover { color:var(--amber); }
-.kh-range.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--amber);color:var(--amber); }
+.kh-range:hover { color:var(--qt-accent); }
+.kh-range.on { background:color-mix(in srgb, var(--qt-accent) 12%, transparent);border-color:var(--qt-accent);color:var(--qt-accent); }
 </style>

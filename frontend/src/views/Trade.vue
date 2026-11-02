@@ -11,7 +11,7 @@
 
       <!-- ── 买入 ──────────────────────────────────────────────── -->
       <div class="card">
-        <div class="card-header" style="color:var(--red)">买入下单</div>
+        <div class="card-header" style="color:var(--qt-up)">买入下单</div>
         <div class="card-body">
 
           <div class="form-group">
@@ -96,7 +96,7 @@
 
       <!-- ── 卖出 ──────────────────────────────────────────────── -->
       <div class="card">
-        <div class="card-header" style="color:var(--green)">卖出下单</div>
+        <div class="card-header" style="color:var(--qt-down)">卖出下单</div>
         <div class="card-body">
 
           <div class="form-group">
@@ -193,7 +193,7 @@
     <div class="card" style="margin-top:16px">
       <div class="card-header" data-tip="交易时段每 5 分钟检查一次价格，触发后邮件通知（一次性，可重新启用）">
         ⏰ 到价提醒
-        <span class="num" style="color:var(--text-dim)">{{ alerts.length }} 条</span>
+        <span class="num" style="color:var(--qt-text-2)">{{ alerts.length }} 条</span>
       </div>
       <div class="card-body">
         <div class="alert-form">
@@ -223,7 +223,7 @@
                 <span v-else-if="a.enabled" class="tag tag-pending">监控中</span>
                 <span v-else class="tag tag-hold">已停用</span>
               </td>
-              <td style="color:var(--text-dim);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.note || '-' }}</td>
+              <td style="color:var(--qt-text-2);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.note || '-' }}</td>
               <td>
                 <button v-if="!a.enabled" class="btn btn-ghost btn-sm" @click="toggleAlert(a, true)">重新启用</button>
                 <button v-else class="btn btn-ghost btn-sm" @click="toggleAlert(a, false)">停用</button>
@@ -245,7 +245,7 @@
         </tr></thead>
         <tbody>
           <tr v-for="t in trades" :key="t.id">
-            <td class="num" style="font-size:11px;color:var(--text-dim)">{{ t.time }}</td>
+            <td class="num" style="font-size:11px;color:var(--qt-text-2)">{{ t.time }}</td>
             <td class="num amber">{{ t.code }}</td>
             <td><span :class="t.side==='买入'?'tag-buy':'tag-sell'" class="tag">{{ t.side }}</span></td>
             <td class="num">¥{{ t.price.toFixed(4) }}</td>
@@ -546,27 +546,27 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 
 <style scoped>
 .form-group { margin-bottom:20px; }
-.form-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:8px;cursor:default; }
+.form-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-2);text-transform:uppercase;margin-bottom:8px;cursor:default; }
 
 .trade-input {
-  background:var(--bg);border:1px solid var(--border);border-radius:6px;
+  background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
   padding:10px 14px;color:var(--text);font-family:var(--font-num);font-size:14px;
   outline:none;transition:border-color .2s;width:100%;
 }
-.trade-input:focus { border-color:var(--amber); }
+.trade-input:focus { border-color:var(--qt-accent); }
 
 /* 到价提醒 */
 .alert-form { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
 .alert-form .trade-input { width:auto;padding:8px 12px;font-size:13px; }
-.alert-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:18px 0;letter-spacing:.5px; }
+.alert-empty { color:var(--qt-text-2);font-size:12px;text-align:center;padding:18px 0;letter-spacing:.5px; }
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .trade-select {
-  width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;
+  width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
   padding:10px 14px;color:var(--text);font-family:var(--font-ui);font-size:13px;
   outline:none;cursor:pointer;transition:border-color .2s;
 }
-.trade-select:focus { border-color:var(--amber); }
+.trade-select:focus { border-color:var(--qt-accent); }
 
 .code-row  { display:flex;gap:8px; }
 .code-row .trade-input { flex:1; }
@@ -576,17 +576,17 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .stock-info { display:flex;align-items:center;gap:8px;margin-top:6px; }
 .stock-type-tag { padding:2px 8px;border-radius:4px;font-size:11px;font-family:var(--font-num); }
 
-.price-hint  { margin-top:5px;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
-.date-hint   { margin-top:5px;font-size:12px;color:var(--amber);font-family:var(--font-num); }
+.price-hint  { margin-top:5px;font-size:12px;color:var(--qt-text-2);font-family:var(--font-num); }
+.date-hint   { margin-top:5px;font-size:12px;color:var(--qt-accent);font-family:var(--font-num); }
 
 .qty-row     { display:flex;gap:8px;align-items:center; }
 .qty-row .trade-input { width:120px;flex-shrink:0; }
 .quick-qty   { display:flex;gap:4px;flex-wrap:wrap; }
-.qty-btn     { padding:5px 10px;border-radius:5px;border:1px solid var(--border);background:var(--bg);color:var(--text-dim);font-size:12px;font-family:var(--font-num);cursor:pointer;transition:all .15s; }
-.qty-btn:hover { border-color:var(--amber);color:var(--amber); }
+.qty-btn     { padding:5px 10px;border-radius:5px;border:1px solid var(--qt-line);background:var(--bg);color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);cursor:pointer;transition:all .15s; }
+.qty-btn:hover { border-color:var(--qt-accent);color:var(--qt-accent); }
 
-.amount-preview { margin-top:5px;font-size:12px;color:var(--text-dim);font-family:var(--font-num); }
-.green { color:var(--green); }
+.amount-preview { margin-top:5px;font-size:12px;color:var(--qt-text-2);font-family:var(--font-num); }
+.green { color:var(--qt-down); }
 
 /* 费用预估：金额 / 佣金 / 印花税 / 合计，右对齐等宽数字 */
 .fee-block {
@@ -601,8 +601,8 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 }
 .fee-row.fee-total .num { font-size:14px;color:var(--qt-accent); }
 .fee-row.fee-zero .num { color:var(--qt-text-3);font-weight:400; }
-.fee-row.fee-over .num { color:var(--red); }
-.fee-warn { margin-top:5px;font-size:11.5px;color:var(--red); }
+.fee-row.fee-over .num { color:var(--qt-up); }
+.fee-warn { margin-top:5px;font-size:11.5px;color:var(--qt-up); }
 .fee-note { margin-top:4px;font-size:11px;color:var(--qt-text-3);line-height:1.5; }
 
 .trade-btn {
@@ -615,23 +615,23 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
   background: var(--qt-surface-2); color: var(--qt-text-3);
   border-color: var(--qt-line); opacity: 1; cursor: not-allowed;
 }
-.buy-btn  { background:color-mix(in srgb, var(--qt-up) 15%, transparent);color:var(--red);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
-.buy-btn:not(:disabled):hover { background:var(--red);color:#fff; }
-.sell-btn { background:color-mix(in srgb, var(--qt-down) 12%, transparent);color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
-.sell-btn:not(:disabled):hover { background:var(--green);color:#000; }
+.buy-btn  { background:color-mix(in srgb, var(--qt-up) 15%, transparent);color:var(--qt-up);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
+.buy-btn:not(:disabled):hover { background:var(--qt-up);color:#fff; }
+.sell-btn { background:color-mix(in srgb, var(--qt-down) 12%, transparent);color:var(--qt-down);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
+.sell-btn:not(:disabled):hover { background:var(--qt-down);color:#000; }
 
 .trade-result { margin-top:10px;padding:10px 14px;border-radius:6px;font-size:13px;font-family:var(--font-num); }
-.trade-result.ok   { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
-.trade-result.fail { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--red);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
+.trade-result.ok   { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--qt-down);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
+.trade-result.fail { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--qt-up);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
 
-.holding-info { margin-top:10px;border:1px solid var(--border);border-radius:6px;overflow:hidden; }
-.holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);color:var(--text-dim); }
+.holding-info { margin-top:10px;border:1px solid var(--qt-line);border-radius:6px;overflow:hidden; }
+.holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);color:var(--qt-text-2); }
 .holding-row:last-child { border-bottom:none; }
 .holding-row strong { color:var(--text); }
 
 .cash-hint { display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 0 4px;font-size:12px;color:var(--qt-text-2); }
 .cash-hint .num { color:var(--qt-text); }
-.cash-over { color:var(--red);font-size:11px; }
+.cash-over { color:var(--qt-up);font-size:11px; }
 .sell-empty {
   margin-top:14px;padding:26px 16px;border:1px dashed var(--qt-line);border-radius:8px;
   text-align:center;color:var(--qt-text-2);font-size:13px;

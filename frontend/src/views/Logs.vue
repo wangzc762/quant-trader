@@ -14,7 +14,7 @@
     <div class="logs-grid">
       <!-- 运行列表 -->
       <div class="card runs-card">
-        <div class="card-header">分析记录 <span class="num" style="color:var(--text-dim)">{{ runs.length }}</span></div>
+        <div class="card-header">分析记录 <span class="num" style="color:var(--qt-text-2)">{{ runs.length }}</span></div>
         <div class="runs-list" v-if="runs.length">
           <div v-for="r in runs" :key="r.run_id" class="run-item"
                :class="{ active: r.run_id === selectedId }" @click="selectRun(r.run_id)">
@@ -292,39 +292,39 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 /* 运行列表 */
 .runs-card { position:sticky;top:16px; }
 .runs-list { max-height:calc(100vh - 220px);overflow-y:auto;padding:8px; }
-.run-item { border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer;transition:all .15s;background:rgba(255,255,255,0.015); }
+.run-item { border:1px solid var(--qt-line);border-radius:8px;padding:10px 12px;margin-bottom:8px;cursor:pointer;transition:all .15s;background:rgba(255,255,255,0.015); }
 .run-item:hover { border-color:color-mix(in srgb, var(--qt-accent) 40%, transparent); }
-.run-item.active { border-color:var(--amber);background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }
+.run-item.active { border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }
 .run-top { display:flex;justify-content:space-between;align-items:center;margin-bottom:6px; }
 .run-mode { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num); }
 .run-mode.sim  { color:var(--qt-info);border:1px solid color-mix(in srgb, var(--qt-info) 35%, transparent);background:color-mix(in srgb, var(--qt-info) 8%, transparent); }
-.run-mode.real { color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 35%, transparent);background:color-mix(in srgb, var(--qt-down) 8%, transparent); }
-.run-stage { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num);color:var(--amber);border:1px solid color-mix(in srgb, var(--qt-accent) 35%, transparent);background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
+.run-mode.real { color:var(--qt-down);border:1px solid color-mix(in srgb, var(--qt-down) 35%, transparent);background:color-mix(in srgb, var(--qt-down) 8%, transparent); }
+.run-stage { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num);color:var(--qt-accent);border:1px solid color-mix(in srgb, var(--qt-accent) 35%, transparent);background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
 .run-status { font-size:11px;font-family:var(--font-num);display:flex;align-items:center;gap:5px; }
-.run-status.running { color:var(--amber); }
-.run-status.done    { color:var(--green); }
-.run-status.error   { color:var(--red); }
-.run-status.interrupted { color:var(--text-dim); }
-.live-dot { width:6px;height:6px;border-radius:50%;background:var(--amber);animation:pulse 1s infinite; }
+.run-status.running { color:var(--qt-accent); }
+.run-status.done    { color:var(--qt-down); }
+.run-status.error   { color:var(--qt-up); }
+.run-status.interrupted { color:var(--qt-text-2); }
+.live-dot { width:6px;height:6px;border-radius:50%;background:var(--qt-accent);animation:pulse 1s infinite; }
 .run-time { font-size:12px;color:var(--text);margin-bottom:3px; }
-.run-meta { font-size:10px;color:var(--text-dim); }
+.run-meta { font-size:10px;color:var(--qt-text-2); }
 
 /* 控制台 */
 .console-card { display:flex;flex-direction:column;overflow:hidden; }
 .console-toolbar { display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap; }
 .toolbar-left { display:flex;gap:6px; }
-.level-chip { display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:5px;border:1px solid var(--border);font-size:11px;font-family:var(--font-num);cursor:pointer;color:var(--text-dim);letter-spacing:.5px;transition:all .15s;text-transform:none; }
+.level-chip { display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:5px;border:1px solid var(--qt-line);font-size:11px;font-family:var(--font-num);cursor:pointer;color:var(--qt-text-2);letter-spacing:.5px;transition:all .15s;text-transform:none; }
 .level-chip b { font-weight:400;opacity:.7; }
-.level-chip:hover { border-color:var(--amber); }
-.level-chip.on { color:var(--text);border-color:var(--amber);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
+.level-chip:hover { border-color:var(--qt-accent); }
+.level-chip.on { color:var(--text);border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .level-chip.on.info    { color:var(--qt-info);border-color:var(--qt-info-border);background:var(--qt-info-bg); }
-.level-chip.on.warning { color:var(--amber); }
-.level-chip.on.error   { color:var(--red);border-color:color-mix(in srgb, var(--qt-up) 50%, transparent);background:color-mix(in srgb, var(--qt-up) 8%, transparent); }
+.level-chip.on.warning { color:var(--qt-accent); }
+.level-chip.on.error   { color:var(--qt-up);border-color:color-mix(in srgb, var(--qt-up) 50%, transparent);background:color-mix(in srgb, var(--qt-up) 8%, transparent); }
 .toolbar-right { display:flex;align-items:center;gap:12px; }
-.console-search { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:5px 10px;color:var(--text);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
-.console-search:focus { border-color:var(--amber); }
-.auto-scroll { display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-dim);cursor:pointer;font-family:var(--font-num);letter-spacing:.5px;text-transform:none; }
-.auto-scroll input { accent-color:var(--amber);cursor:pointer; }
+.console-search { background:var(--bg);border:1px solid var(--qt-line);border-radius:5px;padding:5px 10px;color:var(--text);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
+.console-search:focus { border-color:var(--qt-accent); }
+.auto-scroll { display:flex;align-items:center;gap:5px;font-size:11px;color:var(--qt-text-2);cursor:pointer;font-family:var(--font-num);letter-spacing:.5px;text-transform:none; }
+.auto-scroll input { accent-color:var(--qt-accent);cursor:pointer; }
 
 .console {
   height:calc(100vh - 320px);min-height:360px;overflow-y:auto;overflow-x:hidden;
@@ -345,17 +345,17 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .l-name  { color:var(--qt-console-module);margin-right:10px; }
 .l-msg   { color:var(--qt-console-text);overflow-wrap:anywhere;word-break:break-all; }
 .l-raw   { color:#8b96a8; }
-.console-notice { padding:4px 16px;color:var(--text-dim);font-size:11px;border-bottom:1px dashed var(--border);margin-bottom:6px; }
-.console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-dim);font-size:13px;letter-spacing:1px; }
-.cursor-line { color:var(--amber); }
-.blink-cursor { animation:blink 1s step-start infinite;color:var(--amber);margin-left:16px; }
+.console-notice { padding:4px 16px;color:var(--qt-text-2);font-size:11px;border-bottom:1px dashed var(--qt-line);margin-bottom:6px; }
+.console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--qt-text-2);font-size:13px;letter-spacing:1px; }
+.cursor-line { color:var(--qt-accent); }
+.blink-cursor { animation:blink 1s step-start infinite;color:var(--qt-accent);margin-left:16px; }
 @keyframes blink { 50% { opacity:0; } }
 
 .console-status {
   display:flex;justify-content:space-between;padding:8px 16px;
-  border-top:1px solid var(--border);font-size:11px;color:var(--text-dim);letter-spacing:.5px;
+  border-top:1px solid var(--qt-line);font-size:11px;color:var(--qt-text-2);letter-spacing:.5px;
 }
-.c-live { color:var(--amber);animation:pulse 1.2s infinite; }
+.c-live { color:var(--qt-accent);animation:pulse 1.2s infinite; }
 
 @media (max-width:640px) {
   .console-toolbar { gap:8px; }

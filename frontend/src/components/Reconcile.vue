@@ -134,48 +134,48 @@ defineExpose({ load })
 </script>
 
 <style scoped>
-.rc-refresh { float:right;background:none;border:none;color:var(--text-dim);cursor:pointer;
+.rc-refresh { float:right;background:none;border:none;color:var(--qt-text-2);cursor:pointer;
   font-size:13px;padding:0 4px;transition:color .2s; }
-.rc-refresh:hover { color:var(--amber); }
-.rc-empty, .rc-ok { color:var(--text-dim);font-size:12px;text-align:center;padding:18px 0; }
-.rc-ok { color:var(--green); }
+.rc-refresh:hover { color:var(--qt-accent); }
+.rc-empty, .rc-ok { color:var(--qt-text-2);font-size:12px;text-align:center;padding:18px 0; }
+.rc-ok { color:var(--qt-down); }
 .rc-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
-.rc-stat { background:var(--bg);border:1px solid var(--border);border-radius:6px;
+.rc-stat { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;
   padding:11px 10px;text-align:center; }
 .rcs-val { font-family:var(--font-num);font-size:19px;font-weight:600;color:var(--text);line-height:1.2; }
-.rcs-lab { font-size:10px;color:var(--text-dim);margin-top:5px; }
-.rcs-val.good { color:var(--green); }
-.rcs-val.warn { color:var(--amber); }
-.rcs-val.bad  { color:var(--red); }
-.up   { color:var(--red); }
-.down { color:var(--green); }
-.num.bad { color:var(--red);font-weight:600; }
+.rcs-lab { font-size:10px;color:var(--qt-text-2);margin-top:5px; }
+.rcs-val.good { color:var(--qt-down); }
+.rcs-val.warn { color:var(--qt-accent); }
+.rcs-val.bad  { color:var(--qt-up); }
+.up   { color:var(--qt-up); }
+.down { color:var(--qt-down); }
+.num.bad { color:var(--qt-up);font-weight:600; }
 
 .rc-issues { display:flex;flex-direction:column;gap:8px;margin-bottom:12px; }
-.rc-issue { border:1px solid var(--border);border-radius:6px;padding:10px 12px; }
+.rc-issue { border:1px solid var(--qt-line);border-radius:6px;padding:10px 12px; }
 .rc-issue.error { background:color-mix(in srgb, var(--qt-up) 7%, transparent);border-color:color-mix(in srgb, var(--qt-up) 28%, transparent); }
 .rc-issue.warn  { background:color-mix(in srgb, var(--qt-accent) 6%, transparent);border-color:color-mix(in srgb, var(--qt-accent) 25%, transparent); }
 .rci-head { display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:5px; }
 .rci-badge { font-size:10px;padding:1px 6px;border-radius:3px;font-weight:600; }
 /* 用描边不用填色：同色系的底会把文字对比度吃掉（实测亮色主题下
    琥珀字压琥珀底只有 2.99，发虚）。描边后对比度回到全站既有水平 */
-.rci-badge.error { border:1px solid color-mix(in srgb, var(--qt-up) 45%, transparent);color:var(--red); }
-.rci-badge.warn  { border:1px solid color-mix(in srgb, var(--qt-accent) 50%, transparent);color:var(--amber); }
-.rci-code { font-family:var(--font-num);font-size:12px;color:var(--amber); }
+.rci-badge.error { border:1px solid color-mix(in srgb, var(--qt-up) 45%, transparent);color:var(--qt-up); }
+.rci-badge.warn  { border:1px solid color-mix(in srgb, var(--qt-accent) 50%, transparent);color:var(--qt-accent); }
+.rci-code { font-family:var(--font-num);font-size:12px;color:var(--qt-accent); }
 .rci-name { font-size:12px;color:var(--text); }
-.rci-type { font-size:11px;color:var(--text-dim);margin-left:auto; }
+.rci-type { font-size:11px;color:var(--qt-text-2);margin-left:auto; }
 .rci-detail { margin:0;font-size:12px;line-height:1.65;color:var(--text); }
-.rc-note { font-size:11px;color:var(--text-dim);line-height:1.6;padding:8px 12px;
-  background:var(--bg);border:1px solid var(--border);border-radius:6px; }
+.rc-note { font-size:11px;color:var(--qt-text-2);line-height:1.6;padding:8px 12px;
+  background:var(--bg);border:1px solid var(--qt-line);border-radius:6px; }
 
-.rc-toggle { background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;
+.rc-toggle { background:none;border:none;color:var(--qt-text-2);cursor:pointer;font-size:12px;
   padding:6px 0;font-family:var(--font-ui); }
-.rc-toggle:hover { color:var(--amber); }
+.rc-toggle:hover { color:var(--qt-accent); }
 .rc-table-wrap { overflow-x:auto; }
 .rc-table { font-size:12px; }
 .rc-row-error { background:color-mix(in srgb, var(--qt-up) 5%, transparent); }
 .rc-row-warn  { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
-.rc-time { font-size:10px;color:var(--text-dim);text-align:right;margin-top:8px;
+.rc-time { font-size:10px;color:var(--qt-text-2);text-align:right;margin-top:8px;
   font-family:var(--font-num); }
 @media (max-width:900px) { .rc-stats { grid-template-columns:repeat(2,1fr); } }
 </style>

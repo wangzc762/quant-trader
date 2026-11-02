@@ -91,12 +91,12 @@
                 <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
                 <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
                 <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
-                <td class="num" style="color:var(--text-dim)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
+                <td class="num" style="color:var(--qt-text-2)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
                 <td class="num" :class="pnlCls(h.change_pct)"
                   :data-tip="`成本价 ${h.avg_cost?.toFixed(4)}，当前盈亏 ${h.change_pct?.toFixed(2)}%`">
                   {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
                 </td>
-                <td style="font-size:11px;color:var(--text-dim)">{{ h.last_update?.slice(0,16)||'-' }}</td>
+                <td style="font-size:11px;color:var(--qt-text-2)">{{ h.last_update?.slice(0,16)||'-' }}</td>
               </tr>
               <tr v-if="expanded === h.stock_code" class="row-chart">
                 <td colspan="10">
@@ -256,14 +256,14 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 </script>
 
 <style scoped>
-.fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);font-size:13px;color:var(--text-dim);cursor:default; }
+.fund-row { display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);font-size:13px;color:var(--qt-text-2);cursor:default; }
 .fund-row:last-child { border-bottom:none; }
 .fund-row strong { color:var(--text);font-weight:500; }
-.mini-select { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:6px 10px;color:var(--text-dim);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
+.mini-select { background:var(--bg);border:1px solid var(--qt-line);border-radius:5px;padding:6px 10px;color:var(--qt-text-2);font-size:12px;font-family:var(--font-num);outline:none;cursor:pointer; }
 .row-click { cursor:pointer;transition:background .15s; }
 .row-click:hover { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .row-click.open { background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
-.row-caret { display:inline-block;width:12px;color:var(--text-dim);font-size:10px; }
+.row-caret { display:inline-block;width:12px;color:var(--qt-text-2);font-size:10px; }
 /* 「可卖」下面的 T+1 说明：今日买入按规则明日才可卖，是正常规则不是异常，
    所以走三级文字色、不上红；只有买日更早却还没解锁（调度/数据异常）才用 warn。 */
 .t1-note {

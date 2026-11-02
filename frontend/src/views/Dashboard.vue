@@ -356,24 +356,24 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 
 /* 弹窗 */
 .modal-overlay { position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:9999; }
-.modal-box { background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:380px;box-shadow:0 8px 40px rgba(0,0,0,0.5); }
-.modal-header { padding:16px 20px;border-bottom:1px solid var(--border);font-family:var(--font-num);font-size:12px;letter-spacing:2px;color:var(--text-dim);text-transform:uppercase; }
+.modal-box { background:var(--qt-bg-elev);border:1px solid var(--qt-line);border-radius:10px;width:380px;box-shadow:0 8px 40px rgba(0,0,0,0.5); }
+.modal-header { padding:16px 20px;border-bottom:1px solid var(--qt-line);font-family:var(--font-num);font-size:12px;letter-spacing:2px;color:var(--qt-text-2);text-transform:uppercase; }
 .modal-body { padding:16px 20px; }
-.modal-footer { padding:12px 20px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px; }
+.modal-footer { padding:12px 20px;border-top:1px solid var(--qt-line);display:flex;justify-content:flex-end;gap:8px; }
 
 .cash-tabs { display:flex;gap:4px; }
-.cash-tab { flex:1;padding:8px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text-dim);font-size:13px;cursor:pointer;font-family:var(--font-ui);transition:all .2s; }
-.cash-tab:hover { border-color:var(--amber);color:var(--text); }
-.cash-tab.active { background:color-mix(in srgb, var(--qt-accent) 10%, transparent);border-color:var(--amber);color:var(--amber);font-weight:600; }
+.cash-tab { flex:1;padding:8px;border:1px solid var(--qt-line);border-radius:6px;background:transparent;color:var(--qt-text-2);font-size:13px;cursor:pointer;font-family:var(--font-ui);transition:all .2s; }
+.cash-tab:hover { border-color:var(--qt-accent);color:var(--text); }
+.cash-tab.active { background:color-mix(in srgb, var(--qt-accent) 10%, transparent);border-color:var(--qt-accent);color:var(--qt-accent);font-weight:600; }
 
-.field-label { display:block;font-size:11px;color:var(--text-dim);font-family:var(--font-num);letter-spacing:1px;margin-bottom:6px; }
-.field-input { width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }
-.field-input:focus { border-color:var(--amber); }
-.field-input::placeholder { color:var(--text-dim);font-size:13px; }
+.field-label { display:block;font-size:11px;color:var(--qt-text-2);font-family:var(--font-num);letter-spacing:1px;margin-bottom:6px; }
+.field-input { width:100%;padding:10px 12px;border:1px solid var(--qt-line);border-radius:6px;background:var(--bg);color:var(--text);font-size:16px;font-family:var(--font-num);outline:none;transition:border-color .2s; }
+.field-input:focus { border-color:var(--qt-accent); }
+.field-input::placeholder { color:var(--qt-text-2);font-size:13px; }
 
 .cash-msg { padding:8px 12px;border-radius:6px;font-size:12px;font-family:var(--font-num); }
-.cash-msg.ok  { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--green); }
-.cash-msg.err { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--red); }
+.cash-msg.ok  { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--qt-down); }
+.cash-msg.err { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--qt-up); }
 
 /* 图表区高度固定：内容高 200px + 上下 padding 16px（全局 * { box-sizing:border-box }）。
    异步 chunk 还没到时，Vue 前 150ms 只渲染一个注释节点，若容器不定高这张卡会先塌下去再弹回。 */
