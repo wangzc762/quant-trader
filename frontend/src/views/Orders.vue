@@ -37,6 +37,7 @@
       </div>
 
       <!-- 模拟订单 -->
+      <div class="table-wrap">
       <table class="data-table" v-if="isSim && shown.length">
         <thead><tr>
           <th data-tip="订单创建时间">时间</th><th data-tip="股票代码">代码</th>
@@ -62,8 +63,10 @@
           </tr>
         </tbody>
       </table>
+      </div>
 
       <!-- 实盘交易 -->
+      <div class="table-wrap">
       <table class="data-table" v-else-if="!isSim && items.length">
         <thead><tr>
           <th data-tip="交易日期">日期</th><th>分类</th><th data-tip="股票/ETF代码">代码</th>
@@ -87,6 +90,7 @@
           </tr>
         </tbody>
       </table>
+      </div>
 
       <div v-else class="empty-state">
         <div class="empty-icon">◳</div>
