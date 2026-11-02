@@ -1167,3 +1167,44 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 2. `/trade` 手机端：费用块可折叠，缩短首屏。
 3. `frontend/tests` 再补纯函数用例（日期/金额格式化）。
 4. 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
+
+## 第 31 轮 · analyze（2026-11-02 19:30）
+
+### 只读诊断（生产 8090，390×844）
+- `/stats`：「口径?」有两种形态 —— `.review-help` 被拉成整行（328×32，top 2122），而 `.help-btn` 是 62×24 的小胶囊；
+  「样本少」胶囊 4 个（各 48×18，top 1201/1766×2/1866）是纯文字，点了没反应，读者看不出它指哪一段口径。
+  `.blocked-note` / `.review-note` 里已有完整口径文字，只是被放在卡片底部当小字。
+- `/trade`：390 下三张卡 428/320/262px，费用块只在填了代码后才出现（`.fee-note` 296px 宽）；
+  金额/费用/下单后现金三行是常驻的，提交按钮被推到第二屏。
+- `/positions`：当前空仓，页面里没有 T+1 文案（提示只在有持仓时渲染）——无法用空台账验收，跳过。
+- `/settings`：390 下单组 54–57px，密度已经合适，不再动。
+- 代码里格式化逻辑重复严重：`toLocaleString('zh-CN',{minimumFractionDigits:2})` 出现在
+  `HoldingsTable.vue`、`Reconcile.vue`、`PieChart.vue`、`RealChart.vue`、`Orders.vue` 等 5+ 处，
+  各自实现 `fmtPnl`/`fmtPct`/`fmtPrice`，小数位口径已经出现分叉（`toFixed(2)` vs `minimumFractionDigits`）。
+
+### 本轮选定（三项，文件互不重叠）
+1. **`/stats` 口径可点**（`frontend/src/views/Stats.vue`）
+   - `.review-help` 不再整行：改成与标题同行的 inline 小胶囊（和 `.help-btn` 同一套尺寸/样式，统一为 `.help-btn`）。
+   - 「样本少」胶囊改成可点：点它展开/收起该分桶所属卡片的「口径」浮层，并加 `aria-pressed`、`title`。
+   - 桶说明沿用现有 `.blocked-note` 文案，不新造口径。
+   - 验收：390 下 4 个胶囊可点后浮层出现、`Esc` 可关、`docW=390`；1600 下不回归。
+2. **格式化收口**（新建 `frontend/src/utils/format.js` + `frontend/tests/format.test.js`，
+   并让 `frontend/src/components/HoldingsTable.vue`、`frontend/src/views/Orders.vue`、`frontend/src/components/Reconcile.vue` 改用它）
+   - 导出：`fmtMoney(v, digits=2)`、`fmtSignedMoney(v)`、`fmtPct(v, digits=2)`、`fmtSignedPct(v)`、`fmtPrice(v, digits=2|3)`。
+   - 口径统一为：金额 `¥1,234.56`；带符号 `+¥1,234.56` / `−¥1,234.56`；百分比两位小数；价格 ETF 三位、个股两位（沿用现有 `fmtPrice` 的规则）。
+   - 测试覆盖：0 值、负数、四舍五入（0.005）、大数千分位、`null/undefined` 兜底。
+   - 注意：只允许这 3 个组件改调用点，其余文件（PieChart/RealChart/Backtest）留给下一轮，避免一次动太多。
+3. **`/trade` 手机端费用块折叠**（`frontend/src/views/Trade.vue`）
+   - 390 下费用块默认只显示一行「预估费用 ≈ ¥5.00 · 合计 ¥79.30」+「明细」按钮；点开后显示三行明细。
+   - 1600 保持现在的三行常驻。提交按钮在 390 首屏内可见（`getBoundingClientRect().bottom <= 844 + 标题高度` 以实测为准）。
+
+### 并行拆分（optimize 相位）
+- worker A · `frontend/src/views/Stats.vue` · 口径胶囊统一 + 「样本少」可点展开对应口径。
+- worker B · `frontend/src/utils/format.js` + `frontend/tests/format.test.js` + `HoldingsTable.vue` / `Orders.vue` / `Reconcile.vue` 三处调用点 · 格式化单一来源 + 单测。
+- worker C · `frontend/src/views/Trade.vue` · 390 费用块折叠、提交按钮回首屏。
+- 我 · 集成、`npm test` + `npm run build`、部署 `c40a3ff` 之后的新构建、390/1600 × 暗亮验收（含 stats 浮层与 trade 折叠交互）、journal。
+
+### 下一轮候选（本轮不做）
+- PieChart / RealChart / Backtest 的格式化改为调用 `utils/format.js`。
+- `/logs` 长行在 390 下的横向阅读（可加「换行」开关）。
+- 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）。
