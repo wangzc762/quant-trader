@@ -659,3 +659,43 @@ SUMMARY pass=14 fail=0 chunksLoaded=20 pageErrors=0
 **遗留（下一轮）**：①TodayActions 里还有 14 处 v2 硬编码 `rgba(0,229,160,*)`/`rgba(255,61,110,*)`（与 `--qt-down/up` 有色差）；
 ②`--text-dim→text-3` 的 10 处 10–12px 小字在白底约 3:1，若在意可回 `--qt-text-2`；③`package.json` 仍留着 element-plus 依赖（可删，但会牵动 lockfile，单独做）；
 ④`Settings.vue` 45 处旧变量、`StrategyBuilder.vue` 38 处、`Stats.vue` 33 处待迁。
+
+## 第 20 轮 · 测试（真实输出）
+
+**性能（生产 8090，Chromium 无缓存首访 / 第二次访问）**
+`
+PERF {"domContentLoaded":3030,"load":3675,"jsKB":800,"jsCount":7,"fcp":3128}   ← 冷启动首访
+LOAD_MS 1745 {"fcp":796,"dcl":749,"fontEntries":["621ms"]}                     ← 第二次访问
+`
+- 首屏 JS 传输 **800KB / 7 个请求**（改动前同一口径是 1.7MB+）；CSS 52KB。
+- 冷启动 3.1s 主要是容器刚重建 + 浏览器冷启动；预热后 **FCP 796ms、DCL 749ms、load 1.7s**。
+- Google Fonts 走外网（CSS 621ms），没有超时/失败，不是瓶颈。
+
+**图表渲染（canvas 像素采样）**
+`
+CANVAS /          {"canvases":1,"painted":1}
+CANVAS /quote     {"canvases":1,"painted":1}
+CANVAS /stats     {"canvases":0,"painted":0}
+CANVAS /backtest  {"canvases":0,"painted":0}
+`
+- /stats、/backtest 没有 canvas 是**空态**（账户无盈亏、没跑过回测），不是回归；/ 与 /quote 各 1 个 canvas 且确实画出了像素，说明摘掉 EP 后 ECharts 链路完好。
+
+**样式与响应式**
+`
+PILL {"h":34,"radius":"17px","pad":"0px 14px","bgOn":"rgb(139, 132, 255)"}
+TODAY {"legacyHits":[],"title":"今日待办 · AI 决策清单"}
+LIGHT390 /         docW=390
+LIGHT390 /signals  docW=390
+LIGHT390 /stats    docW=390
+ERRORS none
+`
+- 信号页 pill：34px 高、17px 半径、激活态靛紫 —— 与订单页一致。
+- 今日待办内：gba(240,165,0) / gba(255,61,110) **0 命中**，v2 琥珀/洋红已清。
+- 亮色 390 三页 docW=390 无横向溢出；全程 pageErrors=0。
+
+**下一轮优先级**
+1. Settings.vue（45 处旧变量）→ v3 令牌（含亮色对比）。
+2. StrategyBuilder.vue（38 处）、Stats.vue（33 处）同批迁移。
+3. package.json 删掉 element-plus、@element-plus/icons-vue 依赖（现在只是躺着不打包，删掉能省安装体积/消除误导）。
+4. /screening 390 详情面板探测（探针要换成真实 mousedown/点击坐标）。
+5. TodayActions 剩 14 处 v2 硬编码 rgba 与 10 处 text-3 小字对比度（3:1 → 可选回 text-2）。
