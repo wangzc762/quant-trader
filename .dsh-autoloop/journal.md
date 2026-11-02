@@ -402,3 +402,16 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 3. `/backtest` 表单在 390 下 `bt-form` 的 scrollWidth 超出 28px（子元素宽都 ≤320，疑为绝对定位单位标签 + 输入内边距），逐节点量。
 4. HANDOFF 按审计结果修订「待续」（10-31 周六那条、code_version 说明、测试订单）。
 5. 11-03 07:30 / 08:20 / 08:50 三个时间点复查（catchup、预检、8 路盘前耗时与 429）。
+
+## 第 17 轮（2026-11-02 15:2x）— 交接文档收口（optimize）
+
+- 背景：run 25853a3e 的 HANDOFF 审计回报（680 行、待续 23 条、5 处自相矛盾）已处理完。
+- 做了什么：把「待续」整段重写——23 条压到 14 条；删掉 8 条已闭环（预检 bars、15:25 盘后、10-27 验证、界面 v2、
+  跨源基准、防御档措辞、周六盘前、readiness 重复），合并首页体检条与失败重试，改写 6 条过期数字/时间线
+  （被拦买入 8 条、blocked 17 条 47.1%、11-02/03/04 分批进入复盘、etf_share 174→364 每天发生、theme_dedup 证据换 10-28/29）。
+  新增「已处理（免得再翻旧账）」段：测试单清理、_snapshot_expired 的 computed_at 修复、CODE_VERSION 对齐。
+  另加一句「数字都是写作时点」的取数命令，避免写完就过期。
+- 验证：python .tmp_ops/splice_handoff.py 输出 replaced lines 498..630 with 72 lines，文件 631 行、标题结构完整。
+- 提交：42bdac9（docs）+ cac1695（chore：不再跟踪 .tmp_ops，避免把调试脚本/截图塞进仓库）。
+- 下一轮候选：①按待续 4 把 chip 从评分口径摘掉（显式删因子 + default_weight 0 + 测试）；②/backtest 表单 28px
+  scrollWidth 超出；③11-03 07:30 catchup / 08:20 预检 / 08:50 8 路盘前的复查。
