@@ -10,6 +10,7 @@ import { GridComponent, TooltipComponent, MarkLineComponent } from 'echarts/comp
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../../composables/useChartPalette'
+import { fmtMoney } from '../../utils/format.js'
 
 use([LineChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
@@ -29,8 +30,8 @@ const option = computed(() => {
       formatter: params => {
         const p = params[0], p2 = params[1]
         return `<div style="font-size:11px;color:${c.tipSub};margin-bottom:4px">${p.name}</div>
-                <div>市值 <span style="color:${c.accent};font-weight:600">¥${(+p.value).toLocaleString('zh-CN',{minimumFractionDigits:2})}</span></div>
-                ${p2 ? `<div>成本 <span style="color:${c.tipSub}">¥${(+p2.value).toLocaleString('zh-CN',{minimumFractionDigits:2})}</span></div>` : ''}`
+                <div>市值 <span style="color:${c.accent};font-weight:600">${fmtMoney(p.value)}</span></div>
+                ${p2 ? `<div>成本 <span style="color:${c.tipSub}">${fmtMoney(p2.value)}</span></div>` : ''}`
       }
     },
     grid: { left: 70, right: 20, top: 16, bottom: 28 },
@@ -45,7 +46,7 @@ const option = computed(() => {
       type: 'value',
       scale: true,
       axisLabel: { color: c.axis, fontSize: 10, fontFamily: 'DM Mono',
-        formatter: v => `¥${(+v).toLocaleString('zh-CN')}` },
+        formatter: v => fmtMoney(v, 0) },
       splitLine: { lineStyle: { color: c.split, type: 'dashed' } },
     },
     series: [

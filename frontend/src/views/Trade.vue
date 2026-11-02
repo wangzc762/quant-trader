@@ -10,7 +10,7 @@
     <div class="grid-2">
 
       <!-- ── 买入 ──────────────────────────────────────────────── -->
-      <div class="card" @focusin="onFeeFocus('buy')">
+      <div class="card" @focusin="onFeeFocus('buy')" @pointerdown="onFeeFocus('buy')">
         <div class="card-header" style="color:var(--qt-up)">买入下单</div>
         <div class="card-body">
 
@@ -106,7 +106,7 @@
       </div>
 
       <!-- ── 卖出 ──────────────────────────────────────────────── -->
-      <div class="card" @focusin="onFeeFocus('sell')">
+      <div class="card" @focusin="onFeeFocus('sell')" @pointerdown="onFeeFocus('sell')">
         <div class="card-header" style="color:var(--qt-down)">卖出下单</div>
         <div class="card-body">
 

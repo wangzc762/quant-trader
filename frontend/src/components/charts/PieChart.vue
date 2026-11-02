@@ -10,6 +10,7 @@ import { TooltipComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../../composables/useChartPalette'
+import { fmtMoney } from '../../utils/format.js'
 
 use([PieChart, TooltipComponent, LegendComponent, CanvasRenderer])
 
@@ -42,7 +43,7 @@ const option = computed(() => {
       textStyle: { color: 'var(--qt-text-2)', fontFamily: 'DM Mono', fontSize: 12 },
       formatter: ({ name, value, percent }) =>
         `<div style="font-size:11px;color:var(--qt-text-3)">${name}</div>
-         <div style="color:var(--qt-accent)">¥${value.toLocaleString('zh-CN',{minimumFractionDigits:2})} &nbsp; <b>${percent}%</b></div>`
+         <div style="color:var(--qt-accent)">${fmtMoney(value)} &nbsp; <b>${percent}%</b></div>`
     },
     legend: {
       orient: 'vertical', right: 8, top: 'center',

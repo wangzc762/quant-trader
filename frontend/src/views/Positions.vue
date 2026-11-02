@@ -153,6 +153,7 @@ import { api } from '../api'
 import PieChart from '../components/charts/PieChart.vue'
 import KlineChart from '../components/charts/KlineChart.vue'
 import Reconcile from '../components/Reconcile.vue'
+import { t1Locked, t1IsToday, t1Note } from '../utils/position.js'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -175,16 +176,9 @@ function toggle(code) {
    available < quantity 不是「冻结故障」，而是 T+1：今天买入的那部分要等到
    下一个交易日才能卖，差额 quantity - available 就是还没解锁的股数。
    buy_date 后端记的是「最新一笔买入日」（加仓时会更新），所以只有它等于今天
-   才能说「今日买入」；更早或没有记录时只写「T+1 冻结中」，不能谎称今天买的。 */
-const todayIso = () => {
-  const d = new Date()
-  const p2 = n => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
-}
-const t1Locked  = pos => Math.max((pos.quantity || 0) - (pos.available || 0), 0)
-const t1IsToday = pos => !!pos.buy_date && String(pos.buy_date).slice(0, 10) === todayIso()
-const t1Note    = pos => !t1Locked(pos) ? ''
-  : t1IsToday(pos) ? `今日买入 ${t1Locked(pos)} 股，明日可卖` : 'T+1 冻结中'
+   才能说「今日买入」；更早或没有记录时只写「T+1 冻结中」，不能谎称今天买的。
+   判定与行内说明（t1Locked / t1IsToday / t1Note）已抽到 utils/position.js，
+   下面只保留悬浮提示的整句。 */
 const t1Tip     = pos => {
   const locked = t1Locked(pos)
   if (!locked) return '全部可卖'

@@ -121,9 +121,9 @@
       <div class="card-body">
         <div class="umpire-row" v-if="umpire.trained">
           <div class="umpire-stat"><label>训练样本</label><strong>{{ umpire.n_samples }}</strong></div>
-          <div class="umpire-stat"><label>历史胜率</label><strong>{{ (umpire.win_ratio*100).toFixed(0) }}%</strong></div>
-          <div class="umpire-stat"><label>交叉验证准确率</label><strong>{{ (umpire.accuracy*100).toFixed(0) }}%</strong></div>
-          <div class="umpire-stat"><label>否决阈值</label><strong>&lt; {{ (umpire.veto_threshold*100).toFixed(0) }}%</strong></div>
+          <div class="umpire-stat"><label>历史胜率</label><strong>{{ fmtPct(umpire.win_ratio, 1) }}</strong></div>
+          <div class="umpire-stat"><label>交叉验证准确率</label><strong>{{ fmtPct(umpire.accuracy, 1) }}</strong></div>
+          <div class="umpire-stat"><label>否决阈值</label><strong>&lt; {{ fmtPct(umpire.veto_threshold, 1) }}</strong></div>
           <div class="umpire-stat"><label>训练时间</label><strong style="font-size:13px">{{ umpire.trained_at }}</strong></div>
         </div>
         <div v-else class="umpire-hint">
@@ -230,8 +230,8 @@
                 <td>{{ o.action }}</td>
                 <td class="mono c-opt">{{ o.price }}</td>
                 <td class="mono c-opt">{{ o.quantity }}</td>
-                <td class="mono c-opt">{{ o.amount?.toLocaleString() }}</td>
-                <td class="mono" :class="o.pnl > 0 ? 'c-up' : o.pnl < 0 ? 'c-down' : ''">{{ o.pnl != null ? o.pnl.toFixed(2) : '' }}</td>
+                <td class="mono c-opt">{{ fmtNum(o.amount) }}</td>
+                <td class="mono" :class="o.pnl > 0 ? 'c-up' : o.pnl < 0 ? 'c-down' : ''">{{ fmtMoney(o.pnl) }}</td>
                 <td class="mono c-opt">{{ o.hold_days ?? '' }}</td>
                 <td class="c-opt">{{ o.reason || (o.score ? `评分${o.score}` : '') }}</td>
               </tr>
@@ -311,6 +311,7 @@ import { GridComponent, TooltipComponent, DataZoomComponent } from 'echarts/comp
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../composables/useChartPalette'
+import { fmtMoney, fmtNum, fmtPct } from '../utils/format.js'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer])
 
@@ -436,7 +437,7 @@ async function trainUmpire() {
   training.value = true
   try {
     const res = await api.umpireTrain({})
-    toast.success(`训练完成：${res.data.n_samples} 样本，交叉验证准确率 ${(res.data.accuracy*100).toFixed(0)}%`)
+    toast.success(`训练完成：${res.data.n_samples} 样本，交叉验证准确率 ${fmtPct(res.data.accuracy, 1)}`)
     await loadUmpire()
   } catch (e) {
     toast.error(e.response?.data?.detail || e.message)

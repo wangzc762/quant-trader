@@ -9,6 +9,7 @@ import {
   fmtPct,
   fmtSignedPct,
   fmtPrice,
+  fmtNum,
   digitsOf,
 } from '../src/utils/format.js'
 
@@ -112,4 +113,14 @@ test('digitsOf: 基金 3 位、个股 2 位、缺省 2 位', () => {
   }
   assert.equal(digitsOf(null), 2)
   assert.equal(digitsOf(''), 2)
+})
+
+test('fmtNum: 纯数字千分位，不带货币符号', () => {
+  assert.equal(fmtNum(1234567.891), '1,234,567.89')
+  assert.equal(fmtNum(-5), '-5.00')
+  assert.equal(fmtNum(-0.001), '0.00')
+  assert.equal(fmtNum(0, 0), '0')
+  assert.equal(fmtNum(1234.5, 0), '1,235')
+  assert.equal(fmtNum(null), '—')
+  assert.equal(fmtNum('abc'), '—')
 })

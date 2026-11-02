@@ -101,6 +101,15 @@ export function fmtSignedPct(v, digits = 2) {
  * @param {number|string|null|undefined} v
  * @param {number} [digits=2]
  */
+export function fmtNum(v, digits = 2) {
+  const n = toNum(v)
+  if (n === null) return EMPTY
+  const d = normDigits(digits)
+  const text = amountText(Math.abs(n), d)
+  const sign = n < 0 && !isZero(text) ? '-' : ''
+  return `${sign}${text}`
+}
+
 export function fmtPrice(v, digits = 2) {
   return fmtMoney(v, digits)
 }
