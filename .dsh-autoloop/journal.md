@@ -478,3 +478,38 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 3. **`/screening` 候选卡 390 密度**（`Screening.vue`）：`.metric-grid`(4 列)/`.factor-grid`(3 列)/`.comparison-groups`(3 列) 在 390 的实际列宽与可读性。
 4. **`/logs` 控制台**（`Logs.vue`）：`.l-msg` 482 宽的处理（字号、换行、复制按钮位置）。
 5. **数据链路复查（11-03 早）**：07:30 `etf_share_catchup`（应为空转）、08:20 预检 `bars` ok、08:50 盘前 8 路并行的耗时与 429。
+
+## 第 19 轮 · 解读（并行 4 路：首包体积 + 四处触控尺寸）
+
+**起点**：HEAD `aa9b3d9`；生产 frontend `b99fd88`，backend/scheduler `b99fd88`；6 容器 healthy；容器全量 1944 tests OK。
+
+**本轮只读实测**
+1. `audit19.js`（13 页 × 390/1600，扫「文本被裁切」「字体 <10px」「可点元素 <28px」）：
+   - **没有任何文本裁切**（clipped 全 0），1600 也无溢出；
+   - 唯一 <10px 文本是侧栏 `.logo-sub`（9px，品牌字，保留）；
+   - 390 下大量可点元素高度 <28px —— 见 2。
+2. `diag19b.js` 量按钮的真实尺寸（390）：
+   `.theme-btn` **28×28**、`.nav-toggle` **33×27**、`.filter-pill` **54×26**（/signals）、
+   `.filter-pill` **42×23**（/orders）、`.toggle-btn` **44×24**（/settings）、`.kh-range` **36×20**（/quote 图表周期）、
+   `.btn-sm` 44×28、`.qty-btn` 44×28。移动端可点面积建议 ≥34，主流规范 44 → 这一批都偏小。
+3. `diag19.js`：`/signals` 详情面板 390 下 360 宽、单列 320、`.decision-grid` 290 无裁切 → **不需要改**；
+   `/logs` 的 `.l-msg` 336 宽、11px、`white-space:pre-wrap`、console 无横滚 → 可读性可接受，暂不改；
+   `/screening` 详情面板两次探测都没展开（表格 15 行，点击 `.screen-row` 未出现 `.detail-panel`）——
+   交互探针要改（可能要滚到视野内再 click），挪到下一轮。
+4. **首包体积**：`frontend/dist/assets/index-*.js` 单个 **2093KB**，无任何路由级分包；
+   `src/router/index.js` 是 14 个视图的**静态 import**；ECharts 只在 `Backtest.vue` 与 `Stats.vue` 里
+   `import { use } from 'echarts/core'`（→ 路由懒加载能把它移出首包）。这是移动端首屏最大的开销。
+
+**本轮任务与文件范围（4 worker + 我串行）**
+| worker | 文件范围 | 交付物 |
+|---|---|---|
+| A · 路由懒加载 | `frontend/src/router/index.js` | 14 个视图改 `() => import(...)`；`npm run build` 后首包 JS 明显变小、按路由产生独立 chunk；不影响路由名/meta |
+| B · 信号页触控 | `frontend/src/views/Signals.vue` | `.filter-pill` 高度 26→34、左右 padding 微调；390 不换行溢出、1600 不变 |
+| C · 订单/配置触控 | `frontend/src/views/Orders.vue`、`frontend/src/views/Settings.vue` | 订单 `.filter-pill` 23→34；配置 `.toggle-btn` 24→34（开关轨道同步微调）；两页 390 无溢出 |
+| D · 行情图表触控 | `frontend/src/views/Quote.vue`、`frontend/src/components/KlineChart.vue` | `.kh-range` 20→30 高、内边距加大；图表高度与 K 线渲染不受影响 |
+| 我 · 顶栏触控 + 集成 | `frontend/src/App.vue` | `.theme-btn` 28→34、`.nav-toggle` 27→34；统一构建/部署/截图/提交 |
+
+**为什么选这两类**：触控尺寸是**实测出来的**（不是审美），四处文件互不重叠、每处只改 CSS、可量化（390 下 <30px 的可点按钮数量降到 0，图表周期 chip 除外）；
+路由懒加载是**体感最强**的性能改动（2MB 单包 → 分包），只动一个文件、可量化（首包字节数 + 首屏 DOMContentLoaded）。
+
+**下一轮候选**：①`/screening` 详情面板的 390 探测（要先修探测脚本的点击）；②`/stats` 复盘卡「拦截 → 类型」间距；③、、/help 、、/quote 的深色对比度抽样；④`etf_share` 台账 detail 按日期拆分（后端，诊断已有方案）。
