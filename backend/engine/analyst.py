@@ -426,7 +426,9 @@ def _price_snapshot(stock_code: str, instrument_type: Optional[str] = None) -> s
 
             flow = fund_flow.get_fund_flow(code)
             if flow and flow.get("net_pct") is not None:
-                lines.append(f"主力资金（成分股加权）净占比 {float(flow['net_pct']):+.2f}%")
+                fdate = str(flow.get("date") or "")[:10]
+                suffix = f"，{fdate}" if fdate else ""
+                lines.append(f"主力资金（成分股加权{suffix}）净占比 {float(flow['net_pct']):+.2f}%")
             share = fund_flow.etf_share_signal(code)
             if share and share.get("reason"):
                 lines.append(f"ETF 份额：{str(share.get('reason'))[:80]}")
@@ -455,7 +457,9 @@ def _market_context() -> str:
         allow = "可以新开仓" if r.get("allow_buy") else (
             "暂停新开仓（只有宽基/策略型 ETF 例外，且半仓）")
         scale = r.get("position_scale")
-        line = f"- 当前 {r.get('regime')}档：{r.get('reason')}"
+        asof = str(r.get("date") or "")[:10]
+        head = f"- 当前 {r.get('regime')}档" + (f"（截至 {asof} 收盘）" if asof else "")
+        line = head + f"：{r.get('reason')}"
         line += f"\n- 本档{allow}"
         if scale is not None:
             line += f"；仓位系数 {scale}"

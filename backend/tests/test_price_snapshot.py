@@ -37,13 +37,14 @@ class PriceSnapshotTest(unittest.TestCase):
     def test_etf_snapshot_adds_flow_and_share(self):
         with mock.patch("backend.engine.bar_store.load_bars", return_value=_bars()), \
              mock.patch("backend.engine.fund_flow.get_fund_flow",
-                        return_value={"net_pct": 2.5}), \
+                        return_value={"net_pct": 2.5, "date": "2026-10-30"}), \
              mock.patch("backend.engine.fund_flow.etf_share_signal",
                         return_value={"vote": 1, "reason": "份额 20 日 +12.3%"}), \
              mock.patch("backend.engine.qbot_strategies.evaluate_symbol",
                         return_value={"score": 0.62, "signals": []}):
             text = analyst._local_evidence("510300", "etf_broad")
         self.assertIn("主力资金", text)
+        self.assertIn("2026-10-30", text)
         self.assertIn("份额 20 日 +12.3%", text)
         self.assertIn("综合评分 0.62", text)
 
@@ -58,13 +59,14 @@ class PriceSnapshotTest(unittest.TestCase):
 
     def test_market_context_in_evidence(self):
         regime = {"regime": "防御", "reason": "沪深300 跌破 MA20 与 MA60",
-                  "allow_buy": False, "position_scale": 0.5}
+                  "allow_buy": False, "position_scale": 0.5, "date": "2026-10-30"}
         with mock.patch("backend.engine.bar_store.load_bars", return_value=_bars()), \
              mock.patch("backend.engine.market_regime.get_regime", return_value=regime), \
              mock.patch("backend.engine.qbot_strategies.evaluate_symbol",
                         return_value={"score": 0.5, "signals": []}):
             text = analyst._local_evidence("600519", "stock")
         self.assertIn("当前大盘状态", text)
+        self.assertIn("截至 2026-10-30 收盘", text)
         self.assertIn("暂停新开仓", text)
         self.assertIn("仓位系数 0.5", text)
 
