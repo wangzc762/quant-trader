@@ -59,15 +59,15 @@
               </div>
             </div>
             <div v-if="buyCost" class="fee-block">
-              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">¥{{ fmtMoney(buyCost.amount) }}</span></div>
+              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(buyCost.amount) }}</span></div>
               <div class="fee-row">
                 <span data-tip="佣金 = max(金额 × 佣金率, 最低佣金)">佣金</span>
-                <span class="num">¥{{ fmtMoney(buyCost.commission) }}</span>
+                <span class="num">{{ fmtMoney(buyCost.commission) }}</span>
               </div>
-              <div class="fee-row fee-total"><span>合计支出</span><span class="num">¥{{ fmtMoney(buyCost.total) }}</span></div>
+              <div class="fee-row fee-total"><span>合计支出</span><span class="num">{{ fmtMoney(buyCost.total) }}</span></div>
               <div v-if="isSim && simCash != null" class="fee-row" :class="{ 'fee-over': buyCost.over }">
                 <span>下单后可用</span>
-                <span class="num">¥{{ fmtMoney(buyCost.cashAfter) }}</span>
+                <span class="num">{{ fmtMoney(buyCost.cashAfter) }}</span>
               </div>
               <div v-if="buyCost.over" class="fee-warn">
                 还差 {{ fmtMoney(buyCost.total - simCash) }}，请减少数量
@@ -149,19 +149,19 @@
               </div>
             </div>
             <div v-if="sellCost" class="fee-block">
-              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">¥{{ fmtMoney(sellCost.amount) }}</span></div>
-              <div class="fee-row"><span>佣金</span><span class="num">-¥{{ fmtMoney(sellCost.commission) }}</span></div>
+              <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(sellCost.amount) }}</span></div>
+              <div class="fee-row"><span>佣金</span><span class="num">-{{ fmtMoney(sellCost.commission) }}</span></div>
               <div class="fee-row" :class="{ 'fee-zero': !sellCost.stamp }">
                 <span data-tip="个股 0.05%；ETF、可转债免征">印花税</span>
-                <span class="num">{{ sellCost.stamp ? '-¥' + fmtMoney(sellCost.stamp) : '免征' }}</span>
+                <span class="num">{{ sellCost.stamp ? '-' + fmtMoney(sellCost.stamp) : '免征' }}</span>
               </div>
               <div class="fee-row fee-total">
                 <span>预计到账</span>
-                <span class="num green">¥{{ fmtMoney(sellCost.net) }}</span>
+                <span class="num green">{{ fmtMoney(sellCost.net) }}</span>
               </div>
               <div v-if="isSim && simCash != null" class="fee-row">
                 <span>卖出后可用</span>
-                <span class="num">¥{{ fmtMoney(sellCost.cashAfter) }}</span>
+                <span class="num">{{ fmtMoney(sellCost.cashAfter) }}</span>
               </div>
             </div>
           </div>
@@ -326,6 +326,7 @@ const fmtMoney = v => '¥' + (+v).toLocaleString('zh-CN', { minimumFractionDigit
 // 佣金 = max(金额 × 佣金率, 最低佣金)；印花税只对个股卖出收（ETF/可转债免征）。
 const fees = ref({ rate: 0.0003, min: 5, stamp: 0.0005 })
 const sellType = ref('stock')   // 卖出标的类型，决定印花税免不免
+const r2 = v => Math.round(v * 100) / 100
 async function loadFees() {
   try {
     const { data } = await api.getSettings()
@@ -342,13 +343,13 @@ const buyCost = computed(() => {
   const price = +buy.value.price || 0
   const qty   = +buy.value.quantity || 0
   if (price <= 0 || qty <= 0) return null
-  const amount     = price * qty
-  const commission = Math.max(amount * fees.value.rate, fees.value.min)
-  const total      = amount + commission
+  const amount     = r2(price * qty)
+  const commission = r2(Math.max(amount * fees.value.rate, fees.value.min))
+  const total      = r2(amount + commission)
   const cash       = simCash.value
   return {
     amount, commission, total,
-    cashAfter: cash != null ? cash - total : null,
+    cashAfter: cash != null ? r2(cash - total) : null,
     over:      cash != null && total > cash + 1e-6,
   }
 })
@@ -357,12 +358,12 @@ const sellCost = computed(() => {
   const price = +sell.value.price || 0
   const qty   = +sell.value.quantity || 0
   if (price <= 0 || qty <= 0) return null
-  const amount     = price * qty
-  const commission = Math.max(amount * fees.value.rate, fees.value.min)
-  const stamp      = sellType.value === 'stock' ? amount * fees.value.stamp : 0
-  const net        = amount - commission - stamp
+  const amount     = r2(price * qty)
+  const commission = r2(Math.max(amount * fees.value.rate, fees.value.min))
+  const stamp      = sellType.value === 'stock' ? r2(amount * fees.value.stamp) : 0
+  const net        = r2(amount - commission - stamp)
   const cash       = simCash.value
-  return { amount, commission, stamp, net, cashAfter: cash != null ? cash + net : null }
+  return { amount, commission, stamp, net, cashAfter: cash != null ? r2(cash + net) : null }
 })
 
 const canBuy  = computed(() => buy.value.code && buy.value.price > 0 && buy.value.quantity >= 100)
