@@ -303,12 +303,17 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     candidates = _apply_llm_news_assessment(candidates)
     # D：硬风险/近期信号冲突先于资金分配；被拦截标的资金按同样约束重新分配
     candidates = _apply_recent_signal_conflicts(candidates, mode)
+    # 防御档在风控那一步还会再拦一次（个股/行业 ETF 一律暂停新开仓）：
+    # 资金分配就要跳过它们，否则名额和预算被注定买不了的标的占掉。
+    regime_info = _current_regime()
+    allow_broad = bool(regime_info.get("allow_buy_broad"))
     candidates = _attach_recommendations(
         candidates, ctx=ctx,
         max_position_pct=max_position_pct,
         max_stocks=max_stocks,
         deploy_cash_pct=deploy_cash_pct,
         lot_size=lot_size,
+        regime_allow_broad=allow_broad,
     )
     codes = candidates["code"].tolist()
 
@@ -366,12 +371,6 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     result_doc["theme_dedup"] = theme_dedup
     # 防御档在风控那一步还会再拦一次：把「真能买」的只数提前算出来，
     # 否则页面显示「6 只可买」，实际下单只可能成交 2 只。
-    try:
-        from backend.engine import market_regime
-        regime_info = market_regime.get_regime() or {}
-    except Exception as e:
-        logger.debug("选股取大盘档位失败（不影响结果）: %s", e)
-        regime_info = {}
     allow_broad = bool(regime_info.get("allow_buy_broad"))
     itypes = candidates.get("_itype")
     regime_blocked = 0
@@ -1027,6 +1026,7 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
 
     # ── B：统一分配（一次一致的资金/持仓/价格输入）──────────────────
     held_by_code = {h.get("code"): h for h in ctx.holdings if h.get("quantity", 0) > 0}
+    allow_broad = bool(_current_regime().get("allow_buy_broad"))
     prepared = []
     for r in final_rows:
         price = _to_float(r.get("price")) or 0
@@ -1036,6 +1036,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         decision = r.get("multi_round", {}).get("decision", "暂不采用")
         executable = decision in ("优先买入", "重点观察")
         block_note = _multi_round_block_reason(r, executable)
+        if not block_note and _blocked_by_regime(r.get("instrument_type"), allow_broad):
+            block_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
         it = {
             "rank": len(prepared) + 1, "row": r, "code": code,
             "score_norm": 1.0 - len(prepared) / max(len(final_rows), 1),
@@ -1899,9 +1901,20 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
             "held_count": held_count, "new_slots": new_slots}
 
 
+def _current_regime() -> dict:
+    """当前大盘档位（取失败按「无档位限制」处理，绝不影响选股主流程）。"""
+    try:
+        from backend.engine import market_regime
+        return market_regime.get_regime() or {}
+    except Exception as e:
+        logger.debug("选股取大盘档位失败（不影响结果）: %s", e)
+        return {}
+
+
 def _attach_recommendations(df, ctx: AccountContext,
                             max_position_pct: float, max_stocks: int,
-                            deploy_cash_pct: float, lot_size: int):
+                            deploy_cash_pct: float, lot_size: int,
+                            regime_allow_broad: bool = False):
     """按统一口径生成建议数量/金额（单轮选股）。
 
     口径见 AccountContext docstring 与 _allocate。资金/持仓读取失败时所有标的
@@ -1941,13 +1954,18 @@ def _attach_recommendations(df, ctx: AccountContext,
         # 注意：np.bool_(False) is False 不成立，必须走 bool() 转换
         pre_blocked = (raw_can_buy is not None and not bool(raw_can_buy)) \
             or bool(detail.get("signal_conflict"))
+        regime_note = ""
+        if _blocked_by_regime(row.get("instrument_type"), regime_allow_broad):
+            pre_blocked = True
+            regime_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
         prepared.append({
             "rank": rank, "row": row, "code": code,
             "score_norm": score_norm, "price": price,
             "lot_amount": lot_amount, "lot_size": lot_size,
             "quantity": 0, "_is_held": bool(held), "_pre_blocked": pre_blocked,
+            "_regime_blocked": bool(regime_note),
             "held_mv": float(held.get("market_value") or 0) if held else 0.0,
-            "allocation_note": "",
+            "allocation_note": regime_note,
         })
 
     alloc = _allocate(prepared, ctx_ok=ctx_ok, available_cash=available_cash,
@@ -1975,7 +1993,9 @@ def _attach_recommendations(df, ctx: AccountContext,
         if not ctx_ok:
             note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
         elif item["_pre_blocked"]:
-            note = "命中近期卖出信号/风控拦截，不分配资金"
+            note = ("防御档暂停新开仓（只有宽基/策略 ETF 可买）"
+                    if item.get("_regime_blocked")
+                    else "命中近期卖出信号/风控拦截，不分配资金")
 
         money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
                                       max_position_pct, max_stocks, lot_size,
@@ -2000,6 +2020,9 @@ def _attach_recommendations(df, ctx: AccountContext,
             row["can_buy"] = False
             row["_is_held"] = is_held
             row["detail"] = old_detail
+            old_reason = row.get("recommend_reason")
+            if not isinstance(old_reason, str) or not old_reason.strip():
+                row["recommend_reason"] = note or "命中近期卖出信号/风控拦截，不分配资金"
             rows.append(row)
             continue
 

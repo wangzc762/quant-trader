@@ -225,6 +225,32 @@ class AllocationCapiTest(unittest.TestCase):
         self.assertEqual(row["recommend_quantity"], 0)
         self.assertIn("达到最多持仓数上限", row["recommend_reason"])
 
+    def test_defense_regime_skips_budget_for_blocked_types(self):
+        # 防御档：个股/行业 ETF 注定被风控拦下，名额和预算要让给宽基/策略 ETF
+        ctx = _ctx(total_assets=100_000.0)
+        df = _df([
+            _row("600001", 10.0, score=0.90, instrument_type="stock"),
+            _row("512800", 1.0, score=0.85, instrument_type="etf_sector"),
+            _row("510300", 4.0, score=0.80, instrument_type="etf_broad"),
+        ])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=1, deploy_cash_pct=0.7,
+                                      lot_size=100, regime_allow_broad=True)
+        by_code = {r["code"]: r for _, r in out.iterrows()}
+        self.assertEqual(by_code["600001"]["recommend_quantity"], 0)
+        self.assertIn("防御档", by_code["600001"]["recommend_reason"])
+        self.assertEqual(by_code["512800"]["recommend_quantity"], 0)
+        self.assertGreater(by_code["510300"]["recommend_quantity"], 0)
+
+    def test_non_defense_regime_keeps_allocation(self):
+        # 非防御档（allow_broad=False）不该预先踢掉个股
+        ctx = _ctx(total_assets=100_000.0)
+        df = _df([_row("600001", 10.0, score=0.9, instrument_type="stock")])
+        out = _attach_recommendations(df, ctx, max_position_pct=0.2,
+                                      max_stocks=1, deploy_cash_pct=0.7,
+                                      lot_size=100, regime_allow_broad=False)
+        self.assertGreater(out.iloc[0]["recommend_quantity"], 0)
+
     def test_context_failure_degrades_entire_pool(self):
         ctx = AccountContext("sim", False, error="MySQL 不可用")
         df = _df([_row("600001", 10.0, score=0.9), _row("600002", 10.0, score=0.8)])
