@@ -948,3 +948,20 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 顺手修仓库卫生：`.gitignore` 末尾曾被 UTF-16 写入（含 NUL 字节），导致 `.tmp_ops/` 一直没被忽略；重写为纯 UTF-8 并把 `.tmp_ops/` 真正加进忽略。
 
 **下一轮候选**：①删 App.vue 的垫片定义与 `--text/--bg` 旧名（先确认 0 引用）②Signals.vue / Screening.vue 各自本地的 `typeLabel` 收敛到 `utils/instrumentType.js` ③`/backtest` 表单越界即时提示 ④`/logs` 搜索高亮与大日志滚动定位。
+
+### 第 24 轮 · test（2026-11-02 18:14）
+**真实输出**
+- 容器全量：`Ran 1944 tests in 97.778s / OK (skipped=24)`（后端未改，回归确认）。
+- 依赖树：`npm ls --depth=0` → 9 个包、无 element-plus 两条；`npm install --package-lock-only --dry-run` → 无变更（锁与树一致）。
+- 交互 smoke（puppeteer，生产 8090）：
+  - `/logs`：运行列表 50 条；选中一条后级别 chip 4 个、默认渲染 **5000 行**；点 `WARN247` 后列表变 247 行。`pageerror` 0。
+  - `/orders`：状态 pill 渲染正常（全部/买入/卖出 + 全部/已成交/待成交/已拒绝/已撤单），当前数据为空所以点「已成交」仍 0 行，无报错。
+  - `/backtest`：把「初始资金」改成 `1` 后提交按钮**仍可点**、页面只显示字段标签「初始资金」，**没有客户端越界提示**（请求直接打到后端）。`pageerror` 0。
+
+**发现（本轮不改，留给下一轮）**
+1. `/logs` 单次渲染 5000 个 `.log-line` → DOM **20,227 节点**、面板 `scrollHeight 96,884px`；`.log-line` 没有 `content-visibility`，低端机滚动会掉帧。修法：`content-visibility:auto; contain-intrinsic-size:0 17px` + `MAX_RENDER` 降到 ~1500 并保留「已省略前 N 行」提示，或加「载入更早」按钮。
+2. `/backtest` 缺即时校验：`min/max` 只约束控件，脚本改值/粘贴可绕过；应在 `form` 变化时算 `validation` 并禁用提交 + 就地红字。
+3. 顶栏熔断横幅把重试倒计时写成「最快 343s 后重试」，应格式化成「约 6 分钟」。
+4. 垫片迁移只剩 `--bg`（20 处）与 `--text`（21 处）未迁；其余 8 个旧名全站已 **0 命中**，App.vue:400-409 的定义可以在下一轮一并删除。
+
+**下一轮优先级**：①`/logs` 渲染优化（我先做，单文件）②`/backtest` 即时校验 ③熔断横幅时长可读化 ④`--bg/--text` 迁移 + 删垫片定义。
