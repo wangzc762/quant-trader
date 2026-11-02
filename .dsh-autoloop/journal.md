@@ -1434,3 +1434,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `sweep36.js` 48 次整页加载 `bad=[]`；`pageErrors=0`。
 - 约定说明：`format.js` 的空值统一 `—`(U+2014)，与 Positions/Orders/Reconcile 一致；表格里个别列（如持仓名称）仍显式 `-`，属既有写法，未动。
 - 明确留下的三处（写进下一轮优先级）：①`Trade.vue:141` 的浮动盈亏 `pnlPct`（百分点）未迁；②`Trade.vue` 价格统一按 4 位显示，未跟 `digitsOf`；③`Dashboard.vue:292` 入金成功提示仍是手拼 `toLocaleString`。
+
+
+## 第 41 轮 · optimize + test（2026-11-02 21:0x）
+
+- 3 个 worker 并行（文件互不重叠）+ 我串行改三处收尾，共 5 个源码文件 + 1 个新测试文件，提交 `8fa196b`/`1e43b33`，`quant-frontend` 镜像 `1e43b33` 已部署 8090。
+- `frontend/src/views/Screening.vue`（W1）：候选行支持键盘导航 —— `ArrowDown/ArrowUp` 在展开态切换上一只/下一只（边界停住不循环）、`Escape` 收起；输入框/下拉/可编辑区不拦截；监听器 `onMounted` 挂、`onUnmounted` 摘；详情面板标题旁加一行 11px 提示「↑ / ↓ 切换候选 · Esc 收起」。
+- `frontend/src/views/Stats.vue`（W2）：复盘区三块加折叠标题（`type="button"` + `aria-expanded` + `aria-controls`，`v-show` 保 DOM），默认全展开；第三块落在底部「每日盈亏明细」（页面里没有叫「最近明细」的分块，按实际结构选）。
+- `frontend/tests/edge-cases.test.js`（W3，新增 16 条）：`format.js` 的 `digitsOf/fmtPrice/fmtPct/fmtSignedPct/fmtMoney/fmtSignedMoney/fmtNum` 边界（0/负/空/NaN/极端 250%/负号 U+2212/千分位），`position.js` 的 T+1（quantity=0、available≥quantity、跨月跨年、buy_date 为 Date/ISO/invalid、today 注入固定日期避免漂移）。
+- 我串行改的三处格式化收尾：`Trade.vue` 浮动盈亏 `pnlPct` 百分点 → `fmtSignedPct(pnlPct/100)`；`Dashboard.vue` 入金/出金成功提示 → `fmtMoney`；`Positions.vue` 仓位比 → `fmtNum(v,1)+'%'`。
+- 验证（真实输出）：
+  - `npm test` **50 pass / 0 fail**（原 34 + 新增 16）；`npm run build` 7.50s 通过。
+  - 选股 1600：`active 0 → ArrowDown → 1（159361）→ ArrowUp → 0 → Escape → -1`，提示文案命中。
+  - 统计 390：点「按类型」后 `#review-type-body` 由 `block` 变 `none`、`aria-expanded` 由 true 变 false、`docW=390` 不溢出。
+  - 持仓 1600：卡片「仓位比 0.0%」（不再出 `0%` 或 NaN）。
+- 遗留：交易页浮动盈亏的浏览器实证没做到 —— 注入 `/api/mysql/holdings` 后卖出面板只显示「-- 选择持仓标的 --」，下拉里没有注入的 600519（可能是实盘面板另有取数路径），只靠单测与构建兜底；下轮补一个能真正渲染持仓的选择路径，或改为读模拟持仓（`/api/portfolio`）。
+- 下一轮优先级：①交易页持仓选择链路查清（为什么注入 holdings 后下拉空）；②`Screening.vue` 事后回报「`data-code` 属性不存在」，键盘导航用的是列表顺序，若将来加排序要同步改成按 `candidates` 顺序；③`/stats` 折叠状态在切 tab 后是否应该保留。
