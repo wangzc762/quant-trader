@@ -983,5 +983,7 @@ a { text-decoration:none; color:inherit; }
   .topbar .rs-detail,
   .topbar .fs-detail,
   .topbar .as-current { flex: 1 1 auto; min-width: 0; }
+  /* 顶栏在手机上还留着桌面的 32px 内边距，等于白丢 40px 宽度 */
+  .topbar { padding: 8px 14px; gap: 8px; }
 }
 </style>
