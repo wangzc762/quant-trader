@@ -1208,3 +1208,36 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - PieChart / RealChart / Backtest 的格式化改为调用 `utils/format.js`。
 - `/logs` 长行在 390 下的横向阅读（可加「换行」开关）。
 - 数据链路复查：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）。
+
+## 第 32 轮 · optimize + test（2026-11-02 19:45）
+
+### 三个 worker（文件互不重叠）
+- **worker A · `frontend/src/views/Stats.vue`**：删掉占整行的 `.review-help`（328×32），口径入口统一成标题旁的 `.help-btn`（62×24）；
+  `.small-n`（「样本少」）改成可点胶囊：`role=button/tabindex`、`aria-expanded/aria-pressed/aria-controls`、Enter/Space 可触发、`@click.stop`；
+  `helpOpen` 从布尔改成 key（`review` / `blocked`），点胶囊等于点该卡的口径?；风控拦截块补了自己的 `口径?` + `#blocked-help`，口径文案抽成 `BLOCKED_NOTE` 常量；Esc 复用 `useEscClose`。
+- **worker B · `frontend/src/utils/format.js` + `frontend/tests/format.test.js` + 3 个调用点**：新增 `fmtMoney / fmtSignedMoney / fmtPct / fmtSignedPct / fmtPrice / digitsOf`；
+  `null/''/NaN/Infinity` 统一 `—`；负号用 U+2212；四舍五入后为 0 不挂符号；`digitsOf` 以 51/56/58/15/16/50 开头返回 3。
+  `HoldingsTable.vue`（`fmtPnl`→`fmtSignedMoney`、`fmtPct`）、`Orders.vue`（本地 `fmtPrice` 删掉，按代码选小数位）、`Reconcile.vue`（本地 `money` 删掉）。
+- **worker C · `frontend/src/views/Trade.vue`**：`isNarrow`（matchMedia 640，onMounted 监听 / onBeforeUnmount 清理）；
+  窄屏费用块折叠成一行摘要 + 「明细/收起」（`aria-expanded`），明细包进 `v-show` 的 `.fee-detail`；桌面不渲染 toggle；切买卖自动收起。
+  摘要：买入 `预估费用 ≈ ¥5.00 · 合计 ¥78.80`、卖出 `… · 到账 ¥85.00`，字段全取现有 computed，算法未动。
+
+### 我自己补的一处
+- `frontend/src/views/Orders.vue:87` 实盘成交价还是 `t.price.toFixed(4)`（4 位），与模拟表新口径不一致 → 改成 `fmtPrice(t.price, digitsOf(t.stock_code))`，`8014cde`。
+
+### 验证（生产 8090，`8014cde`）
+- `npm test`：`pass 20 / fail 0`（既有 instrumentType 9 条 + format 11 条）；`npm run build` 通过（entry 190.49KB、ECharts chunk 474.97KB）。
+- **`/stats` 390**：`.help-btn` 2 个；点「样本少」→ 对应口径浮层出现（实测文案开头「三个口径命中：买入看 5 个交易日后是否上涨…」「拦截复盘口径买入被拦后跌 = 拦对…」），`aria-expanded=true`，Esc 后 `open=0`，`docW=390`。
+- **`/trade` 390**（512480、100 股，Enter 取价）：折叠态 `.fee-block` 高 **40px**，摘要 `预估费用 ≈ ¥5.00 · 合计 ¥78.80`；点「明细」→ 明细高 115px、按钮变「收起」；**提交按钮 bottom 674（折叠）/ 792（展开），都在 844 首屏内**。
+- **`/trade` 1600**：`.fee-toggle` 0 个、明细常驻（桌面零变化）。
+- **`/orders` 实盘**：价格从 `¥1.0090/¥1.0390/¥2.6150` 变成 `¥1.009 / ¥1.039 / ¥2.615`（基金 3 位）；模拟表按同一规则（个股 2 位）。
+
+### 教训/注意
+- 交易页取价只有两条路：回车或点「查询现价」；探针里只 `type` + `blur` 不会出现费用块 —— 写探针时要按真实操作路径走。
+- 格式化收口后有三处**可见行为变化**（都是口径统一，已确认合理）：模拟表成交价小数位变了；`Reconcile` 的 0 从 `+¥0.00` 变 `¥0.00`；`null` 从 `-` 变 `—`。
+
+### 下一轮优先级
+1. `PieChart.vue` / `RealChart.vue` / `Backtest.vue` 的本地格式化改用 `utils/format.js`（同一口径，减重复）。
+2. `/logs` 390 长行加「换行」开关。
+3. `/positions` 有持仓时的 T+1 提示（需要真实持仓才能验收，可先用接口 mock）。
+4. 数据链路：11-03 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
