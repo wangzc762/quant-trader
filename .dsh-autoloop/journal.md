@@ -933,3 +933,18 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 
 **验证计划**：`npm run build` + 部署 8090 + 用同一脚本抓 `after/` 截图，和 `before/` 逐张比像素差（允许 0 差异；若主色有可见变化需说明理由）；再做 13 路由 × 暗亮 × 1600/390 的 docW/pageError sweep。
 **下一轮候选**：①删掉 App.vue 的垫片定义与 `:root` 里的 `--text/--bg/--bg2` 旧名 ②Signals.vue、Screening.vue 本地 `typeLabel` 收敛到 `utils/instrumentType.js` ③`/backtest` 表单越界即时提示。
+
+### 第 24 轮 · optimize + test（2026-11-02 18:10）
+**依赖清理（worker A）**：`frontend/package.json` 删 `element-plus` `^2.7.0` 与 `@element-plus/icons-vue` `^2.3.0`；`npm install` 后 `package-lock.json` **-188 行 / +0 行、移除 20 个条目**（全是 EP 自身与传递依赖，无版本漂移）；`npm ls element-plus` → empty；构建产物 grep `element-plus|ElementPlus|el-button` → **0**。入口 JS 由 199.69KB(gz 83.41) 降到 190.33KB(gz 80.57)。
+
+**垫片迁移（worker B/C/D + 我）**：11 个文件 + App.vue 自身 4 处，共 **188 处** `var(--旧名)` 换成 v3 令牌（`--amber→--qt-accent`、`--amber-dim→--qt-accent-dim`、`--text-dim→--qt-text-2`、`--border→--qt-line`、`--red→--qt-up`、`--green→--qt-down`、`--bg2→--qt-bg-elev`、`--bg3→--qt-surface-2`）。KlineChart 里 4 处 JS `css('--x')` 同步改名，palette 键名保留。全 `src` 再 grep 旧名 → 0 命中；垫片定义（App.vue:400-409）**暂留**，下一轮删。
+- 提交 `ce08847`（14 files，+171/−361）。
+
+**验证（真实输出）**
+- 构建：`npm run build` → `✓ built in 2.97s`。
+- 部署：服务器 reset 到 `ce08847`、`QT_CODE_VERSION=ce08847 docker compose build quant-frontend` + up -d，8090 返回 200。
+- **像素回归**：改动前后各抓 16 张同尺寸截图（8 页 × 暗/亮，1600×1300），`diff24.py` 逐张比：变化像素 **0.02%**、`mean_abs≈0.007`，逐通道最大差 110–163 且只出现在 5–7 个像素上（页面里的时间/指数/价格等动态文本），diff bbox 是全页散布的单像素抗锯齿差异 —— 判定为**无可见变化**。
+- **全站 sweep**：13 路由 × 暗/亮 × 1600/390 共 52 次加载，`docW>winW` 0、`undefined/NaN` 0、`pageerror` 0。
+- 顺手修仓库卫生：`.gitignore` 末尾曾被 UTF-16 写入（含 NUL 字节），导致 `.tmp_ops/` 一直没被忽略；重写为纯 UTF-8 并把 `.tmp_ops/` 真正加进忽略。
+
+**下一轮候选**：①删 App.vue 的垫片定义与 `--text/--bg` 旧名（先确认 0 引用）②Signals.vue / Screening.vue 各自本地的 `typeLabel` 收敛到 `utils/instrumentType.js` ③`/backtest` 表单越界即时提示 ④`/logs` 搜索高亮与大日志滚动定位。
