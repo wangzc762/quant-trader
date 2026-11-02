@@ -765,3 +765,37 @@ ERRORS none
 2. 剩余 v2 硬编码 32 处（含 Stats 图表 option 走 palette）。
 3. `/screening` 390 详情面板探测。
 4. `package.json` 删 EP 依赖；`App.vue` 兼容垫片在全部迁移完后瘦身。
+
+## 第 21 轮 · 测试（真实输出）
+
+**`test21.js`：13 路由 1600 全过 + 改动页 390 全过**
+`
+1600 / /positions /quote /signals /screening /trade /orders /stats /backtest /strategy /scheduler /logs /settings
+     docW 全部 1600；invisible 计数 2–4 全是假阳性（扫描只看 rgb 前三通道，把「靛紫文字 + 同色 12% 底」
+     的导航激活项和「信息蓝文字 + 蓝底」的模式徽标误判了）
+390 / /settings /stats /strategy /trade /logs   docW 全部 390
+LIGHT-STRATEGY {"bg":"rgb(255,255,255)","accent":"#635bff"}
+ERRORS none
+`
+**异步图表不塌陷**
+`
+ASYNC-CHART {"early":{"loading":false,"canvas":0},"after":{"box":232,"canvas":1,"loadingGone":true}}
+`
+- `.chart-box` 高度在图表到达前后都是 **232px**，没有跳动；`delay:150` 之内连 loadingComponent 都不渲染（Vue 的 delay 语义），所以 early 读到 `loading:false` 属正常；2.5s 后 canvas=1、占位消失。
+
+**字体阻塞（本轮的头号发现，已量化）**
+`
+86→125   index-CS1PnEx9.js   40ms
+86→746   fonts.googleapis.com/css2  660ms   ← 阻塞入口执行
+785→817  Dashboard-*.js      32ms
+785→885  ECharts chunk      100ms（异步）
+NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
+`
+- 入口 40ms 就好了，但 **DOMContentLoaded 被 Google Fonts 的 CSS 推到 786ms**；同一脚本在别的几次跑里读过 3.1s。
+- 这是国内网络下最不稳定的一环：字体 CSS 慢/超时会直接拖住首屏，且与我们的代码无关。
+
+**下一轮优先级**
+1. **Google Fonts 去阻塞**：`index.html` 里 `<link>` 改 `media="print" onload="this.media='all'"` + `<noscript>` 兜底；或把 3 个字体 woff2 自托管（tokens 里已定义系统字体回退，去掉也不会难看）。改完用 `timing21.js` 复测 DCL 应回到 ~120ms。
+2. 剩余 v2 硬编码 32 处：`TodayActions` 14、`Reconcile` 4、`ToastHost` 2、`Backtest` 2、`Dashboard` 2、`Stats` script 8（改走 palette）。
+3. `/screening` 390 详情面板探测（探针改用真实坐标点击）。
+4. `package.json` 删 EP 依赖；`App.vue` 兼容垫片在迁移完后瘦身。
