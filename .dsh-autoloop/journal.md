@@ -799,3 +799,34 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 2. 剩余 v2 硬编码 32 处：`TodayActions` 14、`Reconcile` 4、`ToastHost` 2、`Backtest` 2、`Dashboard` 2、`Stats` script 8（改走 palette）。
 3. `/screening` 390 详情面板探测（探针改用真实坐标点击）。
 4. `package.json` 删 EP 依赖；`App.vue` 兼容垫片在迁移完后瘦身。
+
+## 第 22 轮 · 解读（字体自托管；剩余 32 处硬编码分给 3 路）
+
+**证据 1：`index.html` 里 3 行字体引用，全部走外网，且是 render-blocking**
+`html
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&family=Outfit:wght@300;400;500;600&display=swap" rel="stylesheet">
+`
+- 上一轮实测：这段 CSS 在 86→746ms 占 660ms，另几次跑到 3.1s，直接决定 DCL。
+- **Bebas Neue 是死字体**：全仓 `Bebas` 命中 0（`--qt-font-ttl` 用的是 `Outfit`）；Outfit 只在 `tokens.css:35/37`，DM Mono 在 tokens + `KlineChart.vue` 里 17 处直接引用。
+- 权重实测：600×22、700×9、400×7、500×5、650×3（650 非标准，会落到 600/700）。
+- 网络可用：`curl` 拉 css2（DM Mono 400/500 + Outfit 400/500/600/700）返回 **200 / 1264 字节 / 6 个 @font-face**，说明可以自托管。
+
+**方案（我做）**：把 6 个字体文件下载到 `frontend/public/fonts/`，新建 `frontend/src/styles/fonts.css`（`@font-face` + `font-display:swap`）并在 `main.js` 里 `import './styles/fonts.css'`；
+`index.html` 删掉 3 行 Google 引用（保留系统的 `-apple-system/微软雅黑` 回退）；DCL 预期从 786ms 回到 ~120ms。
+
+**证据 2：剩余 v2 硬编码 32 处（不含 Stats 的 script 里 8 处图表色）**
+`TodayActions` 14（`rgba(0,229,160)`×8 + `rgba(255,61,110)`×6）、`Reconcile` 4、`ToastHost` 2、`Backtest` 2、`Dashboard` 2。
+`useChartPalette()` 已提供暗/亮两套 `up/down/accent`（暗 `#ff5c6c/#2bd48a/#8b84ff`，亮 `#e5484d/#12a05c/#635bff`），Stats 的 8 处 option 颜色可以直接换成 `pal.value.up/down`。
+
+**本轮任务与文件范围**
+| worker | 文件 | 交付物 |
+|---|---|---|
+| 我 · 字体自托管 | `frontend/public/fonts/*`、`frontend/src/styles/fonts.css`、`frontend/src/main.js`、`frontend/index.html` | 6 个 woff2/ttf + @font-face；移除 Google 引用；实测 DCL 与字体加载 |
+| A · 首页待办换色 | `frontend/src/components/TodayActions.vue` | 14 处 v2 rgba → `--qt-up/down` color-mix |
+| B · 两页小改 | `frontend/src/views/Dashboard.vue`、`frontend/src/views/Backtest.vue` | 各 2 处 v2 rgba → 令牌 |
+| C · 弹层与对账 | `frontend/src/components/Reconcile.vue`、`frontend/src/components/ToastHost.vue` | 4 + 2 处 v2 rgba → 令牌（登出/成功/失败提示） |
+| D · 统计图表配色 | `frontend/src/views/Stats.vue` | 8 处 option 沙盒色 → `useChartPalette()` 的 up/down；不动其它 option 结构 |
+
+**下一轮候选**：①`/screening` 390 详情面板 ②`package.json` 删 EP 依赖 ③`App.vue` 垫片瘦身 ④字体子集化（只留中文用不到时就裁掉 latin-ext）。
