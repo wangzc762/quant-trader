@@ -1450,3 +1450,14 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - 持仓 1600：卡片「仓位比 0.0%」（不再出 `0%` 或 NaN）。
 - 遗留：交易页浮动盈亏的浏览器实证没做到 —— 注入 `/api/mysql/holdings` 后卖出面板只显示「-- 选择持仓标的 --」，下拉里没有注入的 600519（可能是实盘面板另有取数路径），只靠单测与构建兜底；下轮补一个能真正渲染持仓的选择路径，或改为读模拟持仓（`/api/portfolio`）。
 - 下一轮优先级：①交易页持仓选择链路查清（为什么注入 holdings 后下拉空）；②`Screening.vue` 事后回报「`data-code` 属性不存在」，键盘导航用的是列表顺序，若将来加排序要同步改成按 `candidates` 顺序；③`/stats` 折叠状态在切 tab 后是否应该保留。
+
+
+## 第 42 轮 · test（2026-11-02 21:1x）
+
+- 目标：把上一轮没验到的「交易页卖出面板 + 浮动盈亏格式」验到底，并跑一次回归。
+- 排查过程（真实结论）：模拟盘卖出下拉的数据源不是 `/api/mysql/holdings`，而是 `/api/portfolio`（`frontend/src/stores/portfolio.js` → `api.getPortfolio()` → `store.portfolio.positions`）；上一轮注入错了接口，所以下拉一直是「-- 选择持仓标的 --」。注入 `/api/portfolio` 后下拉立刻出现持仓，问题在取数路径不在渲染。
+- **发现并修了一个真缺陷**：`frontend/src/views/Trade.vue:366` 模拟持仓映射写的是 `name: p.stock_code`，下拉显示「510300 · 510300 · 可卖1000股」；`Position` 模型本身有 `stock_name`（`backend/models.py`），改成 `name: p.stock_name || p.stock_code`。提交 `3c6290b`，部署后显示「510300 · 沪深300ETF · 可卖1000股」。
+- 顺手验证格式：注入 `profit_pct: -0.0214`（后端是比例，`routes.py:804` 四舍五入 4 位）→ 浮动盈亏显示 **`−2.14%`**（U+2212 负号），暗/亮两套主题一致；费用块 `成交金额¥390.00 / 佣金−¥5.00 / 印花税免征 / 预计到账¥385.00 / 卖出后可用¥500,385.00`。
+- 回归：`npm test` 50 pass / 0 fail；`npm run build` 6.74s；`sweep36.js` 48 次整页加载 `bad=[]`。
+- 教训（写进 journal 供后续轮参考）：接口注入验证前先确认组件真正调的是哪个 endpoint（`stores/portfolio.js` 与 `api/index.js` 各看一遍），不要按名字猜；`paper`/`mysql` 两套持仓字段也不同（`stock_code+quantity+available+cost_price` vs `stock_code+count+avg_cost`）。
+- 下一轮优先级：①`/trade` 卖出面板在「实盘模式」下的取数与字段映射（`count/avg_cost`）还没在真实数据下验过（生产 MySQL 无持仓）；②`/screening` 键盘导航的排序假设（当前按渲染顺序，加排序后要跟 `candidates` 同步）；③`/stats` 折叠状态切 tab 后是否保留（现在是组件重建即复位）。
