@@ -1518,3 +1518,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/stats`：点「按类型」收起 → 路由切到 `/` 再回 `/stats`，`#review-type-body` 仍 `display:none`（sessionStorage 生效）。
   - `/backtest` 历史表：`104.15%`、`9.35%`（两位小数，不再裸抛长小数）。
 - 遗留（下一轮）：1600 宽下 `/screening` 仍然「可见列合计 1301 vs 表格 1270」差 31px（桌面档本来就有，`hide-tb` 到 1280 才生效）；要彻底不横滑得在 ≥1440 档再收一列或压内边距。
+
+
+## 第 45 轮 · test（2026-11-02 21:3x）
+
+- `cd frontend && npm test` → **tests 50 / pass 50 / fail 0**；`sweep36.js` → `loads 48 bad []`。
+- 宽度矩阵（390/768/1024/1280/1600，取 `tableW` 与可见列宽之和）：全部相等 —— 390 下 360=360、768 下 658=658、1024 下 694=694、1280 下 950=950、1600 下 1270=1270；`docW` 始终等于视口。
+  - 再次确认「`scrollWidth` 比 `clientWidth` 大」是 `[data-tip]::after` 气泡造成的假象（第 43 轮我据此误判过一次），判定口径固定为「可见列宽之和 vs 表格宽」。
+- **test 相位当场抓到一个真缺陷并修**（提交 `926cd7d`）：768 宽下 `/screening` 展开行把整张表撑到 1150px（容器只有 658）。根因是全局 `.data-table` 在 `@media (max-width:1000px)` 里设了 `white-space:nowrap`，详情行里整段理由/因子说明都是 nowrap，一行字就顶出 1100+。修法：`Screening.vue` 与 `Signals.vue` 的 ≤900 媒体块里加 `.detail-row > td{white-space:normal}` + `.detail-panel{white-space:normal}`，同时 `.detail-panel .tag{white-space:nowrap}` 保住胶囊不被拆行。
+- 第二个当场修（提交 `9ee08f4`）：768 下 `/signals` 表 731 > 658，收掉「置信度」列（`hide-sm hide-md`，≤900 隐藏；详情面板里仍有置信度条）。
+- 修后复测（8090）：768/900/1024/1600 四档 `tableW == wrapW`（658/790/694/1270），`docW == 视口`；48 次加载 `bad=[]`。
+- 前一轮改动也在本轮一并复核：`/stats` 折叠切页保持（`#review-type-body` 仍 `none`）、`/backtest` 历史表 `104.15% / 9.35%` 两位小数。
+- 下一轮优先级（按价值排序）：
+  1. `/logs` 搜索跳转精度：行是 `content-visibility:auto`，跳到较早命中时靠 `contain-intrinsic-size` 估算，落点可能偏 —— 用 3000 行窗口实测，偏差超一屏就改成按 `offsetTop` 计算。
+  2. `/trade` 实盘卖出路径（`count/avg_cost`）需要真实持仓才能验证，先做个「接口 mock + 字段映射单测」补上。
+  3. 数据链路（11-03 早上）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429 —— 明早开工第一件事。
+  4. `App.vue` 的 `.hide-md` 只在 ≤900 生效，与新增 `.hide-tb`（≤1280）之间还留了 900–1280 的「只靠 hide-tb」区间，已有页面混用两种类；可考虑统一成 `data-col` 属性方案，但属重构、不急。
