@@ -1366,3 +1366,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · `frontend/src/views/Backtest.vue` · `:550/:551` 改 `fmtPct(stop_loss_pct, 1)` / `fmtPct(take_profit_pct, 1)`，并复查同文件其它 `+'%'`。
   - W4 · `frontend/src/views/Orders.vue` + `frontend/tests/format.test.js` · 佣金/印花税改 `fmtMoney`；补 3 条用例（`fmtPct` 默认 2 位、`digitsOf` 未知代码回落 2、`fmtSignedPct` 正负号）。
 - 验收口径：`npm test` 全绿；`sweep36.js` 48 次加载 `bad=[]`；`/` 与 `/positions` 的浮层/表格里不出现 `-6.930000000000001` 这类长小数。
+
+
+## 第 38 轮 · optimize + test（2026-11-02 20:3x）
+
+- 目标：把散落的手拼数字统一到 `frontend/src/utils/format.js`（`fmtMoney/fmtSignedMoney/fmtPct/fmtSignedPct/fmtNum/fmtPrice/digitsOf`），顺手清掉「同一个数两处两样」。
+- 4 个 worker 并行（文件互不重叠）：TodayActions / Positions / Backtest / Orders+tests；主代理统一构建部署。
+- 我补的三处（worker 报了、但都落在「清单外」）：
+  1. `frontend/src/views/Orders.vue`：`o.amount` 与 `t.amount` 两处 `¥{{ x.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}` → `fmtMoney(x)` —— 原写法不设 `maximumFractionDigits`，`1234.5678` 会原样露成 `¥1,234.5678`。
+  2. `frontend/src/components/TodayActions.vue:133`：弹窗「预测盈利概率」与 `:47` 是同一个值，仍 `Math.round(...*100)%` → `fmtPct(...)`。
+  3. `frontend/src/views/Positions.vue`：本地 `fmt`/`fmtPnl` → `fmtMoney`/`fmtSignedMoney`（此前 `fmtPnl` 对负值丢符号，`-100` 渲染成 `¥100.00`）；`:93/:94` 用真值判断会把 0 显示成 `-`，改 `!= null`。
+- 测试：`cd frontend && npm test` → `tests 34 / pass 34 / fail 0`；`npm run build` → `✓ built in 6.88s`，entry 190.49 kB。
+- 部署：commit `4e0d393` → 服务器 reset → `QT_CODE_VERSION=4e0d393 docker compose build quant-frontend` + `up -d`。
+- 生产验证（8090）：`/orders` 实盘 3 行金额 `¥1,009.00 / ¥623.40 / ¥784.50`（2 位、没有 4 位尾巴）；首页今日操作「置信 70.00%」（原 `70%`）；`pageErrors=0`。持仓表生产为空（MySQL 无持仓），价格精度只有 `format.test.js` 覆盖，未能页面实测 —— 记为已知盲点。
+- 下一轮优先级：①`Dashboard.vue:301-302` 又有同款 `fmt/fmtPnl` 手拼，统一；②`HoldingsTable.vue:26`、`Orders.vue:58/89` 已修但 `Trade.vue:272` 仍是 `¥{{ t.amount.toLocaleString(...) }}`；③`Screening.vue:561`、`Stats.vue:424` 各有本地 `fmt`，与 `format.js` 重复；④`digitsOf` 只认 6 位数字前缀，`sh512480` 这种会回落 2 位（后端已规范化，低风险）。
