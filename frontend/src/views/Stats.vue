@@ -160,7 +160,7 @@
       <div class="card-header">
         持仓相关性（近 {{ corr.days }} 个交易日）
         <span v-if="corr.warning" class="corr-warn">⚠ 平均两两相关 {{ corr.avg_pairwise_corr }}，实际分散不足</span>
-        <span v-else style="margin-left:auto;font-size:11px;color:var(--text-dim)">平均两两相关 {{ corr.avg_pairwise_corr }}</span>
+        <span v-else style="margin-left:auto;font-size:11px;color:var(--qt-text-2)">平均两两相关 {{ corr.avg_pairwise_corr }}</span>
       </div>
       <div class="chart-wrap" style="height:auto">
         <table class="corr-table">
@@ -168,7 +168,7 @@
           <tr v-for="c1 in corr.codes" :key="c1">
             <td class="num">{{ c1 }}</td>
             <td v-for="c2 in corr.codes" :key="c2" class="num"
-                :style="{color: c1===c2 ? 'var(--text-dim)' : corrColor(corr.matrix[c1][c2])}">
+                :style="{color: c1===c2 ? 'var(--qt-text-2)' : corrColor(corr.matrix[c1][c2])}">
               {{ c1===c2 ? '—' : (corr.matrix[c1]?.[c2] ?? '').toFixed(2) }}
             </td>
           </tr>
@@ -181,7 +181,7 @@
     <div class="card">
       <div class="card-header">
         每日盈亏明细
-        <span class="num" style="color:var(--text-dim)">{{ daily.length }} 天</span>
+        <span class="num" style="color:var(--qt-text-2)">{{ daily.length }} 天</span>
       </div>
       <div class="table-wrap">
         <table class="data-table" v-if="daily.length">
@@ -202,7 +202,7 @@
               <td class="num">{{ d.date }}</td>
               <template v-if="isReal">
                 <td class="num">{{ fmt(d.total_value) }}</td>
-                <td class="num c-opt" style="color:var(--text-dim)">{{ fmt(d.total_cost) }}</td>
+                <td class="num c-opt" style="color:var(--qt-text-2)">{{ fmt(d.total_cost) }}</td>
               </template>
               <td v-else class="num">{{ fmt(d.total_assets) }}</td>
               <td class="num" :class="d.day_pnl > 0 ? 'profit' : d.day_pnl < 0 ? 'loss' : ''">{{ pnlFmt(d.day_pnl) }}</td>
@@ -315,9 +315,9 @@ const pctFmt2 = v => v == null ? '-' : `${(+v).toFixed(1)}%`
 // hit_rate / beat_rate 是 0~1 的比例（后端算出来的），别直接当百分数渲染
 const rateFmt = v => v == null ? '-' : `${((+v) * 100).toFixed(1)}%`
 const corrColor = v => {
-  if (v == null) return 'var(--text-dim)'
+  if (v == null) return 'var(--qt-text-2)'
   const a = Math.abs(v)
-  return a >= 0.85 ? 'var(--amber)' : a >= 0.6 ? 'var(--red)' : 'var(--text)'
+  return a >= 0.85 ? 'var(--qt-warn)' : a >= 0.6 ? 'var(--qt-up)' : 'var(--qt-text-1)'
 }
 
 const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'
@@ -434,74 +434,74 @@ const cumPnlOption = computed(() => {
 .summary-card { margin-bottom:16px;padding:18px 22px; }
 .summary-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px; }
 .summary-item { display:flex;flex-direction:column;gap:4px; }
-.summary-item label { font-size:11px;color:var(--text-dim);letter-spacing:0.5px; }
-.summary-item strong { font-family:var(--font-num);font-size:18px;color:var(--text); }
-.summary-item small { font-size:12px;font-family:var(--font-num); }
+.summary-item label { font-size:11px;color:var(--qt-text-2);letter-spacing:0.5px; }
+.summary-item strong { font-family:var(--qt-font-num);font-size:18px;color:var(--qt-text-1); }
+.summary-item small { font-size:12px;font-family:var(--qt-font-num); }
 .summary-item.profit strong,
-.summary-item.profit small { color:var(--red); }
+.summary-item.profit small { color:var(--qt-up); }
 .summary-item.loss strong,
-.summary-item.loss small { color:var(--green); }
+.summary-item.loss small { color:var(--qt-down); }
 
 .chart-card { margin-bottom:16px; }
 .chart-wrap { height:280px;padding:8px 16px 16px; }
 .chart-wrap .review-grid { height:auto; }
-.empty-sub { margin-top:10px;font-size:11.5px;color:var(--text-dim);letter-spacing:.5px;opacity:.8; }
-.review-stamp { margin-left:auto;font-size:11px;color:var(--text-dim);white-space:nowrap; }
+.empty-sub { margin-top:10px;font-size:11.5px;color:var(--qt-text-2);letter-spacing:.5px;opacity:.8; }
+.review-stamp { margin-left:auto;font-size:11px;color:var(--qt-text-2);white-space:nowrap; }
 
 .review-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:16px 4px 8px; }
 /* 复盘笔记：结论比数字先读，所以放在卡片最上面 */
 .lessons { list-style:none;margin:0;padding:14px 4px 0;display:flex;flex-direction:column;gap:6px; }
-.lessons li { display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.65;color:var(--text-dim); }
-.lesson-dot { flex:none;width:6px;height:6px;border-radius:50%;margin-top:6px;background:var(--text-dim); }
-.lesson-warn { color:var(--text) !important; }
-.lesson-warn .lesson-dot { background:var(--amber); }
-.lesson-ok .lesson-dot { background:var(--green); }
-.lesson-info .lesson-dot { background:var(--text-dim); }
-.review-item { display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.03); }
-.review-item label { font-size:11px;color:var(--text-dim); }
-.review-item strong { font-family:var(--font-num);font-size:14px;color:var(--amber); }
-.review-item small { font-size:11px;font-family:var(--font-num);color:var(--text-dim); }
+.lessons li { display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.65;color:var(--qt-text-2); }
+.lesson-dot { flex:none;width:6px;height:6px;border-radius:50%;margin-top:6px;background:var(--qt-text-2); }
+.lesson-warn { color:var(--qt-text-1) !important; }
+.lesson-warn .lesson-dot { background:var(--qt-warn); }
+.lesson-ok .lesson-dot { background:var(--qt-down); }
+.lesson-info .lesson-dot { background:var(--qt-text-2); }
+.review-item { display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--qt-line);border-radius:8px;background:var(--qt-surface); }
+.review-item label { font-size:11px;color:var(--qt-text-2); }
+.review-item strong { font-family:var(--qt-font-num);font-size:14px;color:var(--qt-accent); }
+.review-item small { font-size:11px;font-family:var(--qt-font-num);color:var(--qt-text-2); }
 .type-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;padding:0 4px 6px; }
-.type-grid .type-item { padding:10px 12px;background:rgba(255,255,255,0.02); }
-.type-grid .type-item strong { font-size:13px;color:var(--text); }
-.type-note { padding:0 4px 10px;font-size:11px;color:var(--text-dim);line-height:1.6; }
+.type-grid .type-item { padding:10px 12px;background:var(--qt-surface-weak); }
+.type-grid .type-item strong { font-size:13px;color:var(--qt-text-1); }
+.type-note { padding:0 4px 10px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
 .exec-line { display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:2px 4px 10px; }
-.exec-title { font-size:11px;letter-spacing:1px;color:var(--text-dim);text-transform:uppercase; }
-.exec-chip { font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);
-             color:var(--text-dim);font-family:var(--font-num); }
-.exec-chip.on { color:var(--green);border-color:rgba(96,226,168,.4);background:rgba(96,226,168,.08); }
-.exec-hint { font-size:10px;color:var(--text-dim);opacity:.75; }
+.exec-title { font-size:11px;letter-spacing:1px;color:var(--qt-text-2);text-transform:uppercase; }
+.exec-chip { font-size:11px;padding:2px 9px;border-radius:999px;border:1px solid var(--qt-line);
+             color:var(--qt-text-2);font-family:var(--qt-font-num); }
+.exec-chip.on { color:var(--qt-down);border-color:color-mix(in srgb, var(--qt-down) 40%, transparent);background:color-mix(in srgb, var(--qt-down) 8%, transparent); }
+.exec-hint { font-size:10px;color:var(--qt-text-2);opacity:.75; }
 /* 风控拦截复盘：拦对/错过两个方向分开显示，别只看一个「平均收益」 */
-.blocked-box { margin:0 4px 10px;padding:12px;border:1px solid rgba(255,176,32,0.22);border-radius:10px;background:rgba(255,176,32,0.05); }
+.blocked-box { margin:0 4px 10px;padding:12px;border:1px solid color-mix(in srgb, var(--qt-warn) 22%, transparent);border-radius:10px;background:color-mix(in srgb, var(--qt-warn) 5%, transparent); }
 .blocked-head { display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px; }
-.blocked-title { font-size:12px;font-weight:600;color:var(--amber); }
-.blocked-total { font-size:12px;color:var(--text-dim); }
-.blocked-total b { color:var(--text);font-family:var(--font-num); }
-.blocked-chip { font-size:11px;padding:1px 8px;border-radius:6px;background:rgba(255,255,255,0.05);color:var(--text-dim);font-family:var(--font-num); }
-.blocked-side { font-size:11px;padding:1px 7px;border-radius:6px;background:rgba(0,229,160,0.10);color:var(--green); }
-.blocked-side.warn { background:rgba(255,176,32,0.12);color:var(--amber); }
+.blocked-title { font-size:12px;font-weight:600;color:var(--qt-warn); }
+.blocked-total { font-size:12px;color:var(--qt-text-2); }
+.blocked-total b { color:var(--qt-text-1);font-family:var(--qt-font-num); }
+.blocked-chip { font-size:11px;padding:1px 8px;border-radius:6px;background:var(--qt-surface-2);color:var(--qt-text-2);font-family:var(--qt-font-num); }
+.blocked-side { font-size:11px;padding:1px 7px;border-radius:6px;background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--qt-down); }
+.blocked-side.warn { background:color-mix(in srgb, var(--qt-warn) 12%, transparent);color:var(--qt-warn); }
 .blocked-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px; }
-.blocked-item { padding:8px 10px;background:rgba(255,255,255,0.02); }
-.blocked-item strong { font-size:13px;color:var(--text); }
-.blocked-note { margin-top:8px;font-size:11px;color:var(--text-dim);line-height:1.6; }
-.review-note { padding:4px 4px 12px;font-size:11px;color:var(--text-dim);line-height:1.6; }
-.review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid rgba(255,176,32,0.35);border-radius:8px;background:rgba(255,176,32,0.08);font-size:11px;line-height:1.6;color:var(--amber); }
+.blocked-item { padding:8px 10px;background:var(--qt-surface-weak); }
+.blocked-item strong { font-size:13px;color:var(--qt-text-1); }
+.blocked-note { margin-top:8px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
+.review-note { padding:4px 4px 12px;font-size:11px;color:var(--qt-text-2);line-height:1.6; }
+.review-warn { margin:0 4px 4px;padding:8px 12px;border:1px solid color-mix(in srgb, var(--qt-warn) 35%, transparent);border-radius:8px;background:color-mix(in srgb, var(--qt-warn) 8%, transparent);font-size:11px;line-height:1.6;color:var(--qt-warn); }
 
-.corr-warn { margin-left:auto;font-size:11px;color:var(--amber); }
-.corr-table { width:100%;border-collapse:collapse;font-family:var(--font-num);font-size:12px;margin:8px 0; }
-.corr-table th, .corr-table td { padding:6px 8px;border:1px solid var(--border);text-align:center; }
-.corr-table th { color:var(--text-dim);font-weight:500;font-size:11px; }
+.corr-warn { margin-left:auto;font-size:11px;color:var(--qt-warn); }
+.corr-table { width:100%;border-collapse:collapse;font-family:var(--qt-font-num);font-size:12px;margin:8px 0; }
+.corr-table th, .corr-table td { padding:6px 8px;border:1px solid var(--qt-line);text-align:center; }
+.corr-table th { color:var(--qt-text-2);font-weight:500;font-size:11px; }
 
 .range-select {
-  height:32px;padding:0 10px;border:1px solid var(--border);border-radius:6px;
-  background:rgba(255,255,255,0.04);color:var(--text);font-family:var(--font-num);
+  height:32px;padding:0 10px;border:1px solid var(--qt-line);border-radius:6px;
+  background:var(--qt-surface);color:var(--qt-text-1);font-family:var(--qt-font-num);
   font-size:12px;outline:none;cursor:pointer;
 }
-.range-select:focus { border-color:var(--amber); }
-.range-select option { background:#151515;color:#f5f5f5; }
+.range-select:focus { border-color:var(--qt-accent); }
+.range-select option { background:var(--qt-bg-elev);color:var(--qt-text-1); }
 
-td.profit { color:var(--red); }
-td.loss   { color:var(--green); }
+td.profit { color:var(--qt-up); }
+td.loss   { color:var(--qt-down); }
 
 @media (max-width:900px) {
   .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }

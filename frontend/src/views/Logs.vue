@@ -297,8 +297,8 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .run-item.active { border-color:var(--amber);background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }
 .run-top { display:flex;justify-content:space-between;align-items:center;margin-bottom:6px; }
 .run-mode { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num); }
-.run-mode.sim  { color:#5b8def;border:1px solid rgba(77,159,255,0.35);background:rgba(77,159,255,0.08); }
-.run-mode.real { color:var(--green);border:1px solid rgba(0,229,160,0.35);background:rgba(0,229,160,0.08); }
+.run-mode.sim  { color:var(--qt-info);border:1px solid color-mix(in srgb, var(--qt-info) 35%, transparent);background:color-mix(in srgb, var(--qt-info) 8%, transparent); }
+.run-mode.real { color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 35%, transparent);background:color-mix(in srgb, var(--qt-down) 8%, transparent); }
 .run-stage { font-size:10px;padding:2px 8px;border-radius:4px;letter-spacing:1px;font-family:var(--font-num);color:var(--amber);border:1px solid color-mix(in srgb, var(--qt-accent) 35%, transparent);background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
 .run-status { font-size:11px;font-family:var(--font-num);display:flex;align-items:center;gap:5px; }
 .run-status.running { color:var(--amber); }
@@ -319,7 +319,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .level-chip.on { color:var(--text);border-color:var(--amber);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .level-chip.on.info    { color:var(--qt-info);border-color:var(--qt-info-border);background:var(--qt-info-bg); }
 .level-chip.on.warning { color:var(--amber); }
-.level-chip.on.error   { color:var(--red);border-color:rgba(255,61,110,0.5);background:rgba(255,61,110,0.08); }
+.level-chip.on.error   { color:var(--red);border-color:color-mix(in srgb, var(--qt-up) 50%, transparent);background:color-mix(in srgb, var(--qt-up) 8%, transparent); }
 .toolbar-right { display:flex;align-items:center;gap:12px; }
 .console-search { background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:5px 10px;color:var(--text);font-family:var(--font-num);font-size:12px;outline:none;width:180px;transition:border-color .2s; }
 .console-search:focus { border-color:var(--amber); }

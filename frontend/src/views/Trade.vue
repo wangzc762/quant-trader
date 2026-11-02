@@ -623,14 +623,14 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
   background: var(--qt-surface-2); color: var(--qt-text-3);
   border-color: var(--qt-line); opacity: 1; cursor: not-allowed;
 }
-.buy-btn  { background:rgba(255,61,110,0.15);color:var(--red);border:1px solid rgba(255,61,110,0.3); }
+.buy-btn  { background:color-mix(in srgb, var(--qt-up) 15%, transparent);color:var(--red);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
 .buy-btn:not(:disabled):hover { background:var(--red);color:#fff; }
-.sell-btn { background:rgba(0,229,160,0.12);color:var(--green);border:1px solid rgba(0,229,160,0.3); }
+.sell-btn { background:color-mix(in srgb, var(--qt-down) 12%, transparent);color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
 .sell-btn:not(:disabled):hover { background:var(--green);color:#000; }
 
 .trade-result { margin-top:10px;padding:10px 14px;border-radius:6px;font-size:13px;font-family:var(--font-num); }
-.trade-result.ok   { background:rgba(0,229,160,0.1);color:var(--green);border:1px solid rgba(0,229,160,0.3); }
-.trade-result.fail { background:rgba(255,61,110,0.1);color:var(--red);border:1px solid rgba(255,61,110,0.3); }
+.trade-result.ok   { background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--green);border:1px solid color-mix(in srgb, var(--qt-down) 30%, transparent); }
+.trade-result.fail { background:color-mix(in srgb, var(--qt-up) 10%, transparent);color:var(--red);border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent); }
 
 .holding-info { margin-top:10px;border:1px solid var(--border);border-radius:6px;overflow:hidden; }
 .holding-row  { display:flex;justify-content:space-between;padding:8px 12px;font-size:13px;border-bottom:1px solid color-mix(in srgb, var(--qt-accent) 5%, transparent);color:var(--text-dim); }

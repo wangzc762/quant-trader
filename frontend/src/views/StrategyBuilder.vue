@@ -125,7 +125,7 @@
     <div class="card">
       <div class="card-header" data-tip="IC = 因子值与未来N日收益的横截面相关性，直接衡量单个因子的预测力">
         <span>📊 因子有效性（IC 分析）</span>
-        <span v-if="ic.meta" class="num" style="color:var(--text-dim);text-transform:none">
+        <span v-if="ic.meta" class="num" style="color:var(--qt-text-3);text-transform:none">
           {{ ic.meta.universe_size }} 只 × {{ ic.meta.sample_dates }} 采样日 · 未来{{ ic.meta.forward_days }}日
         </span>
       </div>
@@ -186,7 +186,7 @@
                 <td class="num">{{ f.positive_rate }}%</td>
                 <td class="num" :class="icCls(f.spread)">{{ f.spread != null ? (f.spread>0?'+':'')+f.spread : '-' }}</td>
                 <td><span class="ic-grade" :class="gradeCls(f.grade)">{{ f.grade }}</span></td>
-                <td class="num"><b :style="{color: f.suggest_weight > 0 ? 'var(--amber)' : (f.suggest_weight < 0 ? 'var(--green, #12b981)' : 'var(--text-dim)')}">{{ f.suggest_weight }}</b></td>
+                <td class="num"><b :style="{color: f.suggest_weight > 0 ? 'var(--qt-accent)' : (f.suggest_weight < 0 ? 'var(--qt-down)' : 'var(--qt-text-3)')}">{{ f.suggest_weight }}</b></td>
               </tr>
             </tbody>
           </table>
@@ -211,7 +211,7 @@
     <div class="card">
       <div class="card-header">
         策略回测
-        <span v-if="btResult" class="num" style="color:var(--text-dim)">{{ btResult.config?.start_date }} ~ {{ btResult.config?.end_date }}</span>
+        <span v-if="btResult" class="num" style="color:var(--qt-text-3)">{{ btResult.config?.start_date }} ~ {{ btResult.config?.end_date }}</span>
       </div>
       <div class="card-body">
         <button class="btn btn-primary" style="width:100%" :disabled="btRunning || !enabledCount" @click="runBacktest">
@@ -664,24 +664,24 @@ function applyParams(params) {
 .factor-row { display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,0.04); }
 .factor-row:last-of-type { border-bottom:none; }
 .factor-toggle { display:flex;align-items:center;gap:8px;width:130px;flex-shrink:0;cursor:pointer; }
-.factor-toggle input { accent-color:var(--amber);cursor:pointer; }
+.factor-toggle input { accent-color:var(--qt-accent);cursor:pointer; }
 .factor-name { font-size:13px; }
-.factor-slider { flex:1;min-width:0;accent-color:var(--amber);cursor:pointer;height:4px; }
+.factor-slider { flex:1;min-width:0;accent-color:var(--qt-accent);cursor:pointer;height:4px; }
 .factor-slider:disabled { opacity:.3;cursor:not-allowed; }
-.factor-weight { width:34px;text-align:right;font-size:13px;color:var(--amber); }
-.factor-weight.neg { color:var(--green, #12b981); }
-.factor-weight.dim { color:var(--text-dim);opacity:.5; }
-.factor-summary { margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--text-dim); }
-.factor-summary .amber { color:var(--amber); }
+.factor-weight { width:34px;text-align:right;font-size:13px;color:var(--qt-accent); }
+.factor-weight.neg { color:var(--qt-down); }
+.factor-weight.dim { color:var(--qt-text-3);opacity:.5; }
+.factor-summary { margin-top:12px;padding-top:10px;border-top:1px solid var(--qt-line);font-size:12px;color:var(--qt-text-3); }
+.factor-summary .amber { color:var(--qt-accent); }
 
 .apply-box { margin-top:12px;padding:12px;border:1px solid color-mix(in srgb, var(--qt-accent) 25%, transparent);border-radius:8px;background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
-.apply-status { display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-dim);margin-bottom:10px;flex-wrap:wrap; }
-.apply-status .amber { color:var(--amber); }
-.apply-dot { width:7px;height:7px;border-radius:50%;background:var(--text-dim);opacity:.5;flex-shrink:0; }
-.apply-dot.on { background:var(--amber);opacity:1;box-shadow:0 0 6px var(--amber); }
-.apply-restore { margin-left:auto;color:var(--text-dim);cursor:pointer;font-size:11px;text-decoration:underline;text-underline-offset:3px; }
-.apply-restore:hover { color:var(--amber); }
-.apply-hint { margin-top:8px;font-size:11px;color:var(--text-dim);text-align:center;letter-spacing:.3px; }
+.apply-status { display:flex;align-items:center;gap:7px;font-size:12px;color:var(--qt-text-2);margin-bottom:10px;flex-wrap:wrap; }
+.apply-status .amber { color:var(--qt-accent); }
+.apply-dot { width:7px;height:7px;border-radius:50%;background:var(--qt-text-3);opacity:.5;flex-shrink:0; }
+.apply-dot.on { background:var(--qt-accent);opacity:1;box-shadow:0 0 6px var(--qt-accent); }
+.apply-restore { margin-left:auto;color:var(--qt-text-3);cursor:pointer;font-size:11px;text-decoration:underline;text-underline-offset:3px; }
+.apply-restore:hover { color:var(--qt-accent); }
+.apply-hint { margin-top:8px;font-size:11px;color:var(--qt-text-3);text-align:center;letter-spacing:.3px; }
 
 .param-grid { display:grid;grid-template-columns:repeat(3,1fr);gap:12px; }
 
@@ -689,14 +689,14 @@ function applyParams(params) {
 .preset-save { display:flex;gap:8px;margin-bottom:12px; }
 .preset-save .cfg-input { flex:1; }
 .preset-list { display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto; }
-.preset-item { display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:6px;padding:8px 12px;background:rgba(255,255,255,0.02);transition:border-color .15s; }
-.preset-item:hover { border-color:var(--amber); }
+.preset-item { display:flex;align-items:center;gap:8px;border:1px solid var(--qt-line);border-radius:6px;padding:8px 12px;background:rgba(255,255,255,0.02);transition:border-color .15s; }
+.preset-item:hover { border-color:var(--qt-accent); }
 .preset-info { flex:1;display:flex;justify-content:space-between;align-items:center;cursor:pointer;min-width:0; }
 .preset-name { font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
-.preset-meta { font-size:11px;color:var(--text-dim);flex-shrink:0;margin-left:8px; }
-.preset-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
-.btn-del { background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:4px;transition:color .15s; }
-.btn-del:hover { color:var(--red); }
+.preset-meta { font-size:11px;color:var(--qt-text-3);flex-shrink:0;margin-left:8px; }
+.preset-empty { color:var(--qt-text-3);font-size:12px;text-align:center;padding:16px 0; }
+.btn-del { background:transparent;border:none;color:var(--qt-text-3);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:4px;transition:color .15s; }
+.btn-del:hover { color:var(--qt-danger); }
 
 /* 回测结果指标 */
 .bt-metrics { display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:10px;margin-top:14px; }
@@ -706,49 +706,49 @@ function applyParams(params) {
   .param-grid { grid-template-columns:minmax(0,1fr); }
   .factor-toggle { width:104px; }        /* 因子名占太宽会把滑块挤没 */
 }
-.bt-metric { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px 6px;background:rgba(255,255,255,0.02); }
-.bt-metric label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
-.bt-metric strong { font-size:16px;font-family:var(--font-num); }
-.bt-metric.profit strong { color:var(--red); }    /* 红盈 */
-.bt-metric.loss strong { color:var(--green); }    /* 绿亏 */
+.bt-metric { text-align:center;border:1px solid var(--qt-line);border-radius:6px;padding:10px 6px;background:rgba(255,255,255,0.02); }
+.bt-metric label { display:block;font-size:11px;color:var(--qt-text-3);margin-bottom:4px; }
+.bt-metric strong { font-size:16px;font-family:var(--qt-font-num); }
+.bt-metric.profit strong { color:var(--qt-up); }    /* 红盈 */
+.bt-metric.loss strong { color:var(--qt-down); }    /* 绿亏 */
 
 /* 进度条 */
 .lab-progress { margin-top:10px; }
-.lab-progress-bar { height:4px;border-radius:2px;background:var(--border);overflow:hidden; }
-.lab-progress-fill { height:100%;background:var(--amber);transition:width .3s; }
-.lab-progress-text { font-size:11px;color:var(--text-dim);margin-top:4px;display:block; }
+.lab-progress-bar { height:4px;border-radius:2px;background:var(--qt-line);overflow:hidden; }
+.lab-progress-fill { height:100%;background:var(--qt-accent);transition:width .3s; }
+.lab-progress-text { font-size:11px;color:var(--qt-text-3);margin-top:4px;display:block; }
 
 /* 因子有效性 IC */
 .ic-universe { resize:vertical;line-height:1.6;font-size:12px; }
 .ic-warn { margin-top:10px;padding:8px 12px;border-radius:6px;font-size:12px;line-height:1.6;
-           color:var(--amber);background:color-mix(in srgb, var(--qt-accent) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-accent) 25%, transparent); }
+           color:var(--qt-warn);background:color-mix(in srgb, var(--qt-warn) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-warn) 25%, transparent); }
 .ic-table { font-size:12px;margin-top:14px; }
 .ic-table th { white-space:nowrap; }
 .ic-table td { padding:7px 10px; }
 .ic-composite td { background:color-mix(in srgb, var(--qt-accent) 5%, transparent);font-weight:600; }
-.ic-dir { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--font-num);white-space:nowrap; }
-.dir-pos  { color:var(--red);border:1px solid rgba(255,61,110,0.4);background:rgba(255,61,110,0.07); }
-.dir-neg  { color:var(--green);border:1px solid rgba(0,229,160,0.4);background:rgba(0,229,160,0.07); }
-.dir-none { color:var(--text-dim);border:1px solid var(--border); }
-.ic-grade { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--font-num);white-space:nowrap; }
-.g-strong { color:var(--amber);border:1px solid color-mix(in srgb, var(--qt-accent) 45%, transparent);background:color-mix(in srgb, var(--qt-accent) 10%, transparent);font-weight:600; }
-.g-ok     { color:var(--text);border:1px solid var(--border); }
+.ic-dir { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--qt-font-num);white-space:nowrap; }
+.dir-pos  { color:var(--qt-up);border:1px solid color-mix(in srgb, var(--qt-up) 40%, transparent);background:color-mix(in srgb, var(--qt-up) 7%, transparent); }
+.dir-neg  { color:var(--qt-down);border:1px solid color-mix(in srgb, var(--qt-down) 40%, transparent);background:color-mix(in srgb, var(--qt-down) 7%, transparent); }
+.dir-none { color:var(--qt-text-3);border:1px solid var(--qt-line); }
+.ic-grade { font-size:10px;padding:1px 8px;border-radius:4px;font-family:var(--qt-font-num);white-space:nowrap; }
+.g-strong { color:var(--qt-accent);border:1px solid color-mix(in srgb, var(--qt-accent) 45%, transparent);background:color-mix(in srgb, var(--qt-accent) 10%, transparent);font-weight:600; }
+.g-ok     { color:var(--qt-text-1);border:1px solid var(--qt-line); }
 .g-neg    { color:#a98bff;border:1px solid rgba(199,125,255,0.45);background:rgba(199,125,255,0.08); }
-.g-noise  { color:var(--text-dim);border:1px solid var(--border);opacity:.75; }
+.g-noise  { color:var(--qt-text-3);border:1px solid var(--qt-line);opacity:.75; }
 .ic-actions { display:flex;align-items:flex-start;gap:14px;margin-top:14px;flex-wrap:wrap; }
-.ic-hint { flex:1;min-width:240px;font-size:11px;color:var(--text-dim);line-height:1.7; }
+.ic-hint { flex:1;min-width:240px;font-size:11px;color:var(--qt-text-2);line-height:1.7; }
 .ic-hint b { color:#a98bff; }
-.ic-blocked { width:100%;font-size:12px;line-height:1.6;color:var(--text);
-  background:rgba(255,61,110,0.07);border:1px solid rgba(255,61,110,0.25);
+.ic-blocked { width:100%;font-size:12px;line-height:1.6;color:var(--qt-text-1);
+  background:color-mix(in srgb, var(--qt-warn) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-warn) 25%, transparent);
   border-radius:6px;padding:9px 12px;order:-1; }
 
 /* 网格搜索 */
-.grid-hint { font-size:11px;color:var(--text-dim);margin:2px 0 10px; }
+.grid-hint { font-size:11px;color:var(--qt-text-3);margin:2px 0 10px; }
 .table-wrap { overflow-x:auto;margin-top:14px;max-height:400px;overflow-y:auto; }
 .param-cell { font-size:12px; }
 .best-row td { background:color-mix(in srgb, var(--qt-accent) 6%, transparent); }
-.c-up { color:var(--red); }
-.c-down { color:var(--green); }
+.c-up { color:var(--qt-up); }
+.c-down { color:var(--qt-down); }
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .card { margin-bottom:16px; }

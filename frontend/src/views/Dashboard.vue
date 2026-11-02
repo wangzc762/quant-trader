@@ -98,7 +98,7 @@
     <div class="grid-2" style="margin-bottom:16px">
       <div class="card">
         <div class="card-header">{{ isSim ? '净值曲线' : '资产曲线（每日市值 vs 成本）' }}</div>
-        <div style="padding:16px">
+        <div class="chart-box">
           <NavChart v-if="isSim"  :data="store.nav"  style="height:200px" />
           <RealChart v-else       :data="realDailyPnl" style="height:200px" />
         </div>
@@ -170,17 +170,21 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
-import NavChart      from '../components/charts/NavChart.vue'
-import RealChart     from '../components/charts/RealChart.vue'
 import StatCard      from '../components/StatCard.vue'
 import SignalPanel   from '../components/SignalPanel.vue'
 import HoldingsTable from '../components/HoldingsTable.vue'
 import TodayActions  from '../components/TodayActions.vue'
 import { useEscClose } from '../composables/useEscClose'
+
+// 图表组件内部都 import 了 echarts/core（~491KB）。改成异步后，首屏只加载入口 + 本页路由 chunk，
+// echarts 等图表真正要挂载时再拉；NavChart / RealChart 各自一个 chunk，只拉当前分支那个。
+const ChartLoading = { render: () => h('div', { class: 'chart-loading' }, '加载图表…') }
+const NavChart  = defineAsyncComponent({ loader: () => import('../components/charts/NavChart.vue'),  loadingComponent: ChartLoading, delay: 150, timeout: 15000 })
+const RealChart = defineAsyncComponent({ loader: () => import('../components/charts/RealChart.vue'), loadingComponent: ChartLoading, delay: 150, timeout: 15000 })
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -370,4 +374,9 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .cash-msg { padding:8px 12px;border-radius:6px;font-size:12px;font-family:var(--font-num); }
 .cash-msg.ok  { background:rgba(0,229,160,0.1);color:var(--green); }
 .cash-msg.err { background:rgba(255,61,110,0.1);color:var(--red); }
+
+/* 图表区高度固定：内容高 200px + 上下 padding 16px（全局 * { box-sizing:border-box }）。
+   异步 chunk 还没到时，Vue 前 150ms 只渲染一个注释节点，若容器不定高这张卡会先塌下去再弹回。 */
+.chart-box { padding:16px; height:232px; }
+.chart-loading { height:100%;display:flex;align-items:center;justify-content:center;color:var(--qt-text-3);font-size:12px; }
 </style>

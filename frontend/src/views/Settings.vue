@@ -17,7 +17,7 @@
               <span class="mode-dot-sm" :class="m"></span>
               {{ m === 'sim' ? '模拟账户自动化' : '实盘账户自动化' }}
             </div>
-            <span style="font-size:10px;color:var(--text-dim)">独立配置</span>
+            <span style="font-size:10px;color:var(--qt-text-3)">独立配置</span>
           </div>
           <div class="card-body">
             <div class="cfg-group">
@@ -30,7 +30,7 @@
                   @click="modeConfig[m].auto_analyze = !modeConfig[m].auto_analyze">
                   <span class="toggle-knob"></span>
                 </button>
-                <span style="font-size:13px;color:var(--text-dim)">
+                <span style="font-size:13px;color:var(--qt-text-2)">
                   {{ modeConfig[m].auto_analyze ? '盘前自动执行' : '仅手动触发' }}
                 </span>
               </div>
@@ -45,7 +45,7 @@
                   @click="modeConfig[m].auto_screen = !modeConfig[m].auto_screen">
                   <span class="toggle-knob"></span>
                 </button>
-                <span style="font-size:13px;color:var(--text-dim)">
+                <span style="font-size:13px;color:var(--qt-text-2)">
                   {{ modeConfig[m].auto_screen ? '盘前自动选股' : '仅手动触发' }}
                 </span>
               </div>
@@ -62,7 +62,7 @@
       <div class="card">
         <div class="card-header" data-tip="模拟账户的分析标的池，每日盘前对这些标的执行 AI 分析（实盘模式分析实际持仓，不受此处影响）">
           模拟标的池
-          <span class="num" style="color:var(--amber)">{{ watchlist.filter(w=>w.code).length }} 个</span>
+          <span class="num" style="color:var(--qt-accent)">{{ watchlist.filter(w=>w.code).length }} 个</span>
         </div>
         <div class="card-body">
           <div class="type-legend">
@@ -111,7 +111,7 @@
                   @click="screening.enabled = !screening.enabled">
                   <span class="toggle-knob"></span>
                 </button>
-                <span style="font-size:13px;color:var(--text-dim)">
+                <span style="font-size:13px;color:var(--qt-text-2)">
                   {{ screening.enabled ? '盘前自动执行' : '仅手动触发' }}
                 </span>
               </div>
@@ -194,8 +194,8 @@
                 <span class="type-desc">{{ t.desc }}</span>
               </div>
             </div>
-            <div style="font-size:11px;color:var(--text-dim);margin-top:8px;font-family:var(--font-num)">
-              已选：<span style="color:var(--amber)">{{ selectedTypeLabels || '（全部类型）' }}</span>
+            <div style="font-size:11px;color:var(--qt-text-3);margin-top:8px;font-family:var(--font-num)">
+              已选：<span style="color:var(--qt-accent)">{{ selectedTypeLabels || '（全部类型）' }}</span>
             </div>
           </div>
 
@@ -206,7 +206,7 @@
                 @click="screening.exclude_st = !screening.exclude_st">
                 <span class="toggle-knob"></span>
               </button>
-              <span style="font-size:13px;color:var(--text-dim)">{{ screening.exclude_st ? '已排除' : '不排除' }}</span>
+              <span style="font-size:13px;color:var(--qt-text-2)">{{ screening.exclude_st ? '已排除' : '不排除' }}</span>
             </div>
           </div>
 
@@ -247,7 +247,7 @@
                   v-model="currentApiKey" :placeholder="currentKeyMasked || '留空使用 .env 配置'" />
                 <button class="btn-eye" @click="showKey=!showKey">{{ showKey ? '🙈' : '👁' }}</button>
               </div>
-              <div style="font-size:11px;color:var(--text-dim);margin-top:4px;font-family:var(--font-num)">
+              <div style="font-size:11px;color:var(--qt-text-3);margin-top:4px;font-family:var(--font-num)">
                 当前: {{ currentKeyMasked || '使用 .env' }}
               </div>
             </div>
@@ -366,8 +366,8 @@
                 还没有请求过上游，暂无状态
               </div>
             </div>
-            <div style="background:rgba(0,229,160,0.06);border:1px solid rgba(0,229,160,0.2);border-radius:6px;padding:12px 16px;margin:12px 0;font-size:12px;color:var(--text-dim);line-height:1.7">
-              ↻ <b style="color:var(--green)">限流时会怎样</b>：<b>不会断数据</b> —— 自动换到独立上游继续取：
+            <div style="background:color-mix(in srgb, var(--qt-ok) 6%, transparent);border:1px solid color-mix(in srgb, var(--qt-ok) 20%, transparent);border-radius:6px;padding:12px 16px;margin:12px 0;font-size:12px;color:var(--qt-text-2);line-height:1.7">
+              ↻ <b style="color:var(--qt-ok)">限流时会怎样</b>：<b>不会断数据</b> —— 自动换到独立上游继续取：
               个股K线 东财→新浪→腾讯，ETF K线 东财→新浪，资金流 东财→同花顺，最后才是 BaoStock。分析照常跑完。
               熔断期间不再请求原上游 —— 硬扛着重试只会把封禁拖更久。
               节流 {{ feed.throttle_interval }}s/次，连续失败 {{ feed.fail_threshold }} 次熔断，
@@ -414,7 +414,7 @@
               <div class="bar-stat-label">最新日期</div>
             </div>
           </div>
-          <div style="background:rgba(0,200,220,0.06);border:1px solid rgba(0,200,220,0.18);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
+          <div style="background:rgba(0,200,220,0.06);border:1px solid rgba(0,200,220,0.18);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--qt-text-2);line-height:1.7">
             💾 <b style="color:var(--cyan,#22d3ee)">为什么要建库</b>：历史日线是不变的数据，以前只存在内存里，后端一重启就全量重拉，同一批数据反复请求几百次 —— 这正是被行情源限流的原因。建库后每天最多补一根当日 K 线，实测冷启动取数从 0.88s 降到 0.01s。一只标的 3 年约 0.08 MB，几十只标的十年也就十几 MB。
           </div>
           <div style="display:flex;gap:8px;align-items:center">
@@ -448,7 +448,7 @@
                 @click="email.enabled = !email.enabled">
                 <span class="toggle-knob"></span>
               </button>
-              <span style="font-size:13px;color:var(--text-dim)">
+              <span style="font-size:13px;color:var(--qt-text-2)">
                 {{ email.enabled ? '分析完成后自动发送' : '仅手动触发' }}
               </span>
             </div>
@@ -471,13 +471,13 @@
                   v-model="email.password" placeholder="QQ邮箱授权码（非登录密码）" />
                 <button class="btn-eye" @click="showEmailPwd=!showEmailPwd">{{ showEmailPwd ? '🙈' : '👁' }}</button>
               </div>
-              <div style="font-size:11px;color:var(--text-dim);margin-top:4px;font-family:var(--font-num)">
+              <div style="font-size:11px;color:var(--qt-text-3);margin-top:4px;font-family:var(--font-num)">
                 ⚠ 授权码不是登录密码！在 QQ邮箱设置→账户→开启SMTP→生成授权码
               </div>
             </div>
           </div>
-          <div style="background:color-mix(in srgb, var(--qt-accent) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-accent) 20%, transparent);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--text-dim);line-height:1.7">
-            📬 <b style="color:var(--amber)">邮件内容说明</b>：每次分析完成后，AI 会将所有信号汇总，用通俗语言解释每个操作建议的含义、置信度/风险评分的意思，并附上投资小课堂。内容由配置的大模型生成，适合投资小白阅读。
+          <div style="background:color-mix(in srgb, var(--qt-accent) 7%, transparent);border:1px solid color-mix(in srgb, var(--qt-accent) 20%, transparent);border-radius:6px;padding:12px 16px;margin-bottom:12px;font-size:12px;color:var(--qt-text-2);line-height:1.7">
+            📬 <b style="color:var(--qt-accent)">邮件内容说明</b>：每次分析完成后，AI 会将所有信号汇总，用通俗语言解释每个操作建议的含义、置信度/风险评分的意思，并附上投资小课堂。内容由配置的大模型生成，适合投资小白阅读。
           </div>
           <div style="display:flex;gap:8px">
             <button class="btn btn-ghost" style="flex:1" :disabled="testingEmail" @click="testEmail">
@@ -847,7 +847,7 @@ async function saveRisk() {
 <style scoped>
 .mode-dot-sm { width:8px;height:8px;border-radius:50%;flex-shrink:0;display:inline-block; }
 .mode-dot-sm.sim  { background:#5b8def;box-shadow:0 0 5px #5b8def; }
-.mode-dot-sm.real { background:var(--green);box-shadow:0 0 5px var(--green); }
+.mode-dot-sm.real { background:var(--qt-ok);box-shadow:0 0 5px var(--qt-ok); }
 
 .type-legend  { display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px; }
 .type-badge   { padding:3px 10px;border-radius:4px;font-size:11px;font-family:var(--font-num);letter-spacing:.5px;border:1px solid; }
@@ -861,7 +861,7 @@ async function saveRisk() {
 .btn-add-type { padding:5px 12px;border-radius:5px;font-size:12px;font-family:var(--font-num);cursor:pointer;border:1px solid;background:transparent;transition:opacity .2s;min-height:30px;display:inline-flex;align-items:center; }
 .btn-add-type:hover { opacity:.7; }
 
-.cfg-divider { border-top:1px solid var(--border);margin:8px 0;opacity:.5; }
+.cfg-divider { border-top:1px solid var(--qt-line);margin:8px 0;opacity:.5; }
 
 /* 选股配置 */
 /* 3 列必须写 minmax(0,1fr)：`1fr` 的隐含最小值是 min-content，而一列内容的下限
@@ -873,27 +873,27 @@ async function saveRisk() {
 .type-checkbox {
   display:flex; align-items:center; gap:6px;
   padding:8px 14px; border-radius:6px;
-  border:1px solid var(--border);
+  border:1px solid var(--qt-line);
   cursor:pointer; font-size:13px;
-  color:var(--text-dim);
+  color:var(--qt-text-2);
   background:var(--bg);
   transition:all .18s;
   user-select:none;
 }
-.type-checkbox:hover { border-color:var(--amber); color:var(--text); }
+.type-checkbox:hover { border-color:var(--qt-accent); color:var(--qt-text-1); }
 .type-checkbox.active { font-weight:500; }
 .check-mark { width:16px;text-align:center;font-size:11px; }
-.type-desc  { font-size:10px;color:var(--text-dim);font-family:var(--font-num);margin-left:2px; }
+.type-desc  { font-size:10px;color:var(--qt-text-3);font-family:var(--font-num);margin-left:2px; }
 
 /* 开关 */
 .toggle-row { display:flex;align-items:center;gap:10px; }
 .toggle-btn {
   width:44px; min-width:44px; min-height:34px; border-radius:17px;
-  background:var(--bg3); border:1px solid var(--border);
+  background:var(--qt-surface-2); border:1px solid var(--qt-line);
   position:relative; cursor:pointer;
   transition:background .2s,border-color .2s;
 }
-.toggle-btn.on { background:var(--amber); border-color:var(--amber); }
+.toggle-btn.on { background:var(--qt-accent); border-color:var(--qt-accent); }
 /* 轨道 34px 高（border-box，1px 边框 → 内高 32）；圆点沿用原设计的 3px 内缩：
    26 = 32 - 3*2，top 仍是 3，垂直居中。横向 on 位移 = 42 - 26 - 3 = 13。 */
 .toggle-knob {
@@ -905,55 +905,55 @@ async function saveRisk() {
 .toggle-btn.on .toggle-knob { left:13px; }
 
 .cfg-group { margin-bottom:12px;min-width:0; }
-.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--text-dim);text-transform:uppercase;margin-bottom:6px;cursor:default;
+.cfg-label { display:block;font-size:11px;font-family:var(--font-num);letter-spacing:1.5px;color:var(--qt-text-3);text-transform:uppercase;margin-bottom:6px;cursor:default;
   white-space:normal;overflow-wrap:anywhere; }  /* 长标签在窄列里换行，而不是把列顶宽 */
-.cfg-input { width:100%;max-width:100%;min-width:0;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
-.cfg-input:focus { border-color:var(--amber); }
-.cfg-select { width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:9px 12px;color:var(--text);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
+.cfg-input { width:100%;max-width:100%;min-width:0;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s; }
+.cfg-input:focus { border-color:var(--qt-accent); }
+.cfg-select { width:100%;background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:9px 12px;color:var(--qt-text-1);font-family:var(--font-ui);font-size:13px;outline:none;cursor:pointer; }
 .apikey-row { display:flex;gap:6px;min-width:0; }
 .apikey-row .cfg-input { flex:1 1 0;min-width:0; }
-.btn-eye { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--text-dim);transition:border-color .2s;flex-shrink:0; }
-.btn-eye:hover { border-color:var(--amber); }
+.btn-eye { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:0 10px;cursor:pointer;font-size:14px;color:var(--qt-text-2);transition:border-color .2s;flex-shrink:0; }
+.btn-eye:hover { border-color:var(--qt-accent); }
 .risk-row { display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0; }
 /* 能缩到 112px 以下：写死 112 + 单位在窄列里会顶出列（390px 下就是这一条在撑卡片） */
 .risk-row .cfg-input { flex:0 1 112px; width:112px; min-width:0; }
 /* 数字字段不该铺满整列：输入框和单位贴在一起才好读 */
 .screening-grid .cfg-group > .cfg-input { width:112px; }
 .btn-save { min-width:140px; align-self:flex-start; }
-.unit { font-family:var(--font-num);font-size:13px;color:var(--amber);flex-shrink:0; }
-.btn-del { background:transparent;border:1px solid rgba(255,61,110,0.3);color:var(--red);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
-.btn-del:hover { background:rgba(255,61,110,0.1); }
+.unit { font-family:var(--font-num);font-size:13px;color:var(--qt-accent);flex-shrink:0; }
+.btn-del { background:transparent;border:1px solid color-mix(in srgb, var(--qt-up) 30%, transparent);color:var(--qt-up);border-radius:5px;width:32px;height:32px;cursor:pointer;font-size:12px;flex-shrink:0;transition:background .2s; }
+.btn-del:hover { background:color-mix(in srgb, var(--qt-up) 10%, transparent); }
 /* 邮件三列同理：`.cfg-input` 是 width:100%，但 input 的 min-content 是浏览器默认尺寸
    （size 属性 ~20 字符），三列同样会把卡片顶破。 */
 .email-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0; }
 .fd-active { display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px; }
-.fa-item { font-size:11px;color:var(--text-dim);background:var(--bg);
-  border:1px solid var(--border);border-radius:5px;padding:4px 9px; }
-.fa-item b { color:var(--green);margin-left:6px;font-family:var(--font-num); }
+.fa-item { font-size:11px;color:var(--qt-text-2);background:var(--bg);
+  border:1px solid var(--qt-line);border-radius:5px;padding:4px 9px; }
+.fa-item b { color:var(--qt-ok);margin-left:6px;font-family:var(--font-num); }
 /* 换过源的标琥珀色 —— 数据还在，但不是主源，值得看一眼 */
 .fa-item.alt { border-color:color-mix(in srgb, var(--qt-accent) 35%, transparent);cursor:help; }
-.fa-item.alt b { color:var(--amber); }
-.fd-empty { color:var(--text-dim);font-size:12px;text-align:center;padding:16px 0; }
+.fa-item.alt b { color:var(--qt-warn); }
+.fd-empty { color:var(--qt-text-3);font-size:12px;text-align:center;padding:16px 0; }
 .fd-list { display:flex;flex-direction:column;gap:1px; }
 .fd-row { display:flex;align-items:center;gap:10px;padding:9px 12px;background:var(--bg);
-  border:1px solid var(--border);border-radius:6px;font-size:12px;flex-wrap:wrap; }
-.fd-row.open { background:rgba(255,61,110,0.06);border-color:rgba(255,61,110,0.22); }
-.fd-dot { width:7px;height:7px;border-radius:50%;background:var(--green);flex-shrink:0; }
-.fd-dot.open { background:var(--red); }
-.fd-dot.probing, .fd-dot.half_open { background:var(--amber); }
-.fd-name { font-family:var(--font-num);color:var(--text);min-width:170px; }
-.fd-state { font-size:11px;color:var(--green); }
-.fd-state.open { color:var(--red);font-weight:600; }
-.fd-state.probing, .fd-state.half_open { color:var(--amber);cursor:help; }
-.fd-meta { font-size:10px;color:var(--text-dim);font-family:var(--font-num);margin-left:auto; }
-.fd-err { font-size:10px;color:var(--text-dim);font-family:var(--font-num);
-  border:1px solid var(--border);border-radius:3px;padding:0 5px;cursor:help; }
+  border:1px solid var(--qt-line);border-radius:6px;font-size:12px;flex-wrap:wrap; }
+.fd-row.open { background:color-mix(in srgb, var(--qt-up) 6%, transparent);border-color:color-mix(in srgb, var(--qt-up) 22%, transparent); }
+.fd-dot { width:7px;height:7px;border-radius:50%;background:var(--qt-ok);flex-shrink:0; }
+.fd-dot.open { background:var(--qt-up); }
+.fd-dot.probing, .fd-dot.half_open { background:var(--qt-warn); }
+.fd-name { font-family:var(--font-num);color:var(--qt-text-1);min-width:170px; }
+.fd-state { font-size:11px;color:var(--qt-ok); }
+.fd-state.open { color:var(--qt-up);font-weight:600; }
+.fd-state.probing, .fd-state.half_open { color:var(--qt-warn);cursor:help; }
+.fd-meta { font-size:10px;color:var(--qt-text-3);font-family:var(--font-num);margin-left:auto; }
+.fd-err { font-size:10px;color:var(--qt-text-3);font-family:var(--font-num);
+  border:1px solid var(--qt-line);border-radius:3px;padding:0 5px;cursor:help; }
 .bar-stats { display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px; }
-.bar-stat { background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px 10px;text-align:center; }
-.bar-stat-val { font-family:var(--font-num);font-size:20px;font-weight:600;color:var(--amber);line-height:1.2; }
-.bar-stat-date { font-size:13px;color:var(--text); }
-.bar-unit { font-size:12px;color:var(--text-dim);margin-left:2px; }
-.bar-stat-label { font-size:11px;color:var(--text-dim);margin-top:5px; }
+.bar-stat { background:var(--bg);border:1px solid var(--qt-line);border-radius:6px;padding:12px 10px;text-align:center; }
+.bar-stat-val { font-family:var(--font-num);font-size:20px;font-weight:600;color:var(--qt-accent);line-height:1.2; }
+.bar-stat-date { font-size:13px;color:var(--qt-text-1); }
+.bar-unit { font-size:12px;color:var(--qt-text-3);margin-left:2px; }
+.bar-stat-label { font-size:11px;color:var(--qt-text-3);margin-top:5px; }
 @media (max-width:900px) { .bar-stats { grid-template-columns:repeat(2,1fr); } }
 /* 手机端：标的行四个控件排不下，改成两列网格 */
 @media (max-width:640px) {
