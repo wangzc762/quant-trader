@@ -897,3 +897,13 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 | 我 · 选股详情收口 | `frontend/src/views/Screening.vue` | 390 下 detail-panel 内部 +5/+15px 溢出；随后统一构建/部署/双主题双宽度截图 |
 
 **下一轮候选**：①`App.vue` 垫片按文件分批下线（≈179 处）②`package.json` 删 element-plus 依赖并更新 lock ③`/logs` 控制台大日志虚拟滚动 ④`/backtest` 表单校验提示（金额/天数越界时的即时文案）。
+
+### 第 23 轮 · test（2026-11-02 17:55）
+- 部署：`f1ccd59`（饼图/K线/回测对比/类型色表）→ `0d8af60`（KlineChart 补 `red`/`green` 键，修 Signals 目标价线退化成靛紫）。
+- 验证（生产 8090，puppeteer）：
+  - 设置页 `.type-badge` 六色两两不同（个股 #5b8def / 宽基 #12a05c / 策略 #f0ab3c / 行业 #ff8a4c / 可转债 #a98bff / 港股通 #22c3dd），暗亮一致；此前 hk 与 etf_sector 撞色已解。
+  - 交易页输入 512480 回车 → `.stock-type-tag` 显示「行业ETF」`rgb(255,138,76)`、1px 实边、底色 6.7% alpha，暗亮一致。
+  - 行情页 K 线 canvas 723×564 有像素（暗 596 色/亮 648 色）；持仓页环图渲染（现金 = accent 靛紫）。
+  - 两主题 `pageErrors=[]`，1600 `docW=1600`。
+- 结论：图表与类型色已统一到 `useChartPalette`/`instrumentType.js`，源码里不再有 v2 十六进制主题色（palette 派生数组内的固定色相除外）。
+- 下一轮候选：①`App.vue` 垫片分批下线（amber 47 / text-dim 59 / border 34 / red 19 / green 17 / bg2 3）②`package.json` 删 element-plus 依赖 ③`/logs` 大日志虚拟滚动 ④`/backtest` 表单越界即时提示。
