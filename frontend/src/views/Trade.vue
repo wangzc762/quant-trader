@@ -30,14 +30,17 @@
           </div>
 
           <div class="form-group">
-            <label class="form-label" data-tip="交易价格，可修改为限价">买入价格（元）</label>
+            <label class="form-label" :data-tip="isSim ? '模拟盘按卖一价成交，这里填的价格只用来估算金额与费用' : '实盘交易价格，按你填的价格记账'">
+              {{ isSim ? '参考价（元）' : '买入价格（元）' }}
+            </label>
             <div class="price-row">
               <input class="trade-input" type="number" v-model.number="buy.price"
                 step="0.01" min="0" placeholder="输入或自动获取" />
               <button class="btn btn-ghost" @click="fetchBuyPrice" :disabled="!buy.code || buy.loading">↻ 刷新</button>
             </div>
             <div v-if="buy.price" class="price-hint">
-              参考现价：<span class="num amber">¥{{ buy.price.toFixed(4) }}</span>
+              <template v-if="isSim">参考现价：<span class="num amber">¥{{ buy.price.toFixed(4) }}</span> · 成交价以卖一价为准</template>
+              <template v-else>参考现价：<span class="num amber">¥{{ buy.price.toFixed(4) }}</span></template>
             </div>
           </div>
 
@@ -72,6 +75,7 @@
               <div v-if="buyCost.over" class="fee-warn">
                 还差 {{ fmtMoney(buyCost.total - simCash) }}，请减少数量
               </div>
+              <div v-if="isSim" class="fee-note">按参考价估算；模拟盘实际按卖一价成交</div>
             </div>
           </div>
 
@@ -472,13 +476,20 @@ async function executeBuy() {
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')
     buyIdemKey = null                       // 成交成功 → 下一笔是新成交
-    const amount = buy.value.price * buy.value.quantity
+    // 模拟盘按卖一价成交，以接口返回的成交价为准；实盘按填的价格记账
+    const fill = +(data?.result?.price ?? buy.value.price) || buy.value.price
+    const amount = fill * buy.value.quantity
     trades.value.unshift({
       id: Date.now(), time: new Date().toLocaleTimeString('zh-CN'),
       code: buy.value.code, side: '买入',
-      price: buy.value.price, quantity: buy.value.quantity, amount,
+      price: fill, quantity: buy.value.quantity, amount,
     })
-    buy.value.result = { ok: true, msg: `买入成功 · ${buy.value.code} × ${buy.value.quantity}股 @ ¥${buy.value.price}` }
+    buy.value.result = {
+      ok: true,
+      msg: `买入成功 · ${buy.value.code} × ${buy.value.quantity}股 @ ¥${fill}`
+        + (isSim.value && fill !== buy.value.price ? `（填的 ${buy.value.price}，模拟盘按卖一价成交）` : ''),
+    }
+    buy.value.price = fill
     store.fetch()
   } catch (e) {
     buy.value.result = { ok: false, msg: `买入失败：${e.message}` }
@@ -507,14 +518,15 @@ async function executeSell() {
     const data = await res.json()
     if (!res.ok) throw new Error(data.detail || '交易失败')
     sellIdemKey = null                      // 成交成功 → 下一笔是新成交
-    const price = sell.value.price || 0
+    // 成交价以接口返回为准（模拟盘按买一价成交，实盘按填的价格）
+    const price = +(data?.result?.price ?? sell.value.price) || (sell.value.price || 0)
     const amount = price * sell.value.quantity
     trades.value.unshift({
       id: Date.now(), time: new Date().toLocaleTimeString('zh-CN'),
       code: sell.value.code, side: '卖出',
       price, quantity: sell.value.quantity, amount,
     })
-    sell.value.result = { ok: true, msg: `卖出成功 · ${sell.value.code} × ${sell.value.quantity}股` }
+    sell.value.result = { ok: true, msg: `卖出成功 · ${sell.value.code} × ${sell.value.quantity}股 @ ¥${price}` }
     sell.value.code = ''
     sell.value.price = null
     store.fetch()
@@ -599,6 +611,7 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .fee-row.fee-zero .num { color:var(--qt-text-3);font-weight:400; }
 .fee-row.fee-over .num { color:var(--red); }
 .fee-warn { margin-top:5px;font-size:11.5px;color:var(--red); }
+.fee-note { margin-top:4px;font-size:11px;color:var(--qt-text-3);line-height:1.5; }
 
 .trade-btn {
   width:100%;padding:14px;border-radius:8px;border:none;
