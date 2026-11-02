@@ -106,6 +106,9 @@ const palette = computed(() => {
   return {
     up:    pal.value.up,                 // A股习惯：红涨绿跌
     down:  pal.value.down,
+    // Signals.vue 传 color:'red' 画目标价线；缺这两个键会静默落到 amber（靛紫）
+    red:   pal.value.up,
+    green: pal.value.down,
     amber: css('--amber', '#635bff'),
     text:  css('--text', '#e9edf6'),
     dim:   css('--text-dim', '#8b95a7'),
