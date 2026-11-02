@@ -415,3 +415,30 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 - 提交：42bdac9（docs）+ cac1695（chore：不再跟踪 .tmp_ops，避免把调试脚本/截图塞进仓库）。
 - 下一轮候选：①按待续 4 把 chip 从评分口径摘掉（显式删因子 + default_weight 0 + 测试）；②/backtest 表单 28px
   scrollWidth 超出；③11-03 07:30 catchup / 08:20 预检 / 08:50 8 路盘前的复查。
+
+## 第 18 轮 · 解读（并行 4 路：两处窄屏溢出 + 两件后端账）
+
+**起点**：HEAD `ce7b226`，生产 frontend `3729dca`、backend/scheduler `9abd54c`，6 容器 healthy，容器全量 1935 tests OK。
+上一轮交接收口（待续 14 条），本轮从「待办 + 实测」里挑四项，互不重叠。
+
+**本轮实测（390×844，puppeteer 打生产 8090）**
+- `pages-m.js`：13 页 document.scrollWidth 全 = 390，页面级不横滚（只有 `/logs` 的 `.l-msg` 在 console 内部横滑，属预期）。
+- `diag18.js`：
+  - `/backtest`：`.bt-form` scrollWidth **348 / clientWidth 320**（+28px）；三列 `.bt-row` 的单元格被撑到 320 满宽但行内 scrollWidth 343–348，嫌疑是 `<input type=date>`/`<select>` 的 min-content 宽度 + `.cfg-input{width:100%}` 不收缩。
+  - `/orders` 实盘：`table 360 / wrap 360`，7 列（日期93/代码65/方向58/价格74/数量48 + 两个隐藏）—— 上一轮 3729dca 已修好，**不再需要动**。
+- `diag18b.js`（卡片内右侧溢出扫描）：`/settings` 的 `.cfg-group / .cfg-label / .risk-row` 右缘 **461 > 卡片 376**（85px 溢出，被卡片裁掉）；`/screening /trade /stats /signals` 无卡片级溢出。
+
+**四项任务与文件范围（并行 4 worker，互不重叠）**
+| worker | 文件范围 | 交付物 |
+|---|---|---|
+| A · 回测表单窄屏 | `frontend/src/views/Backtest.vue` | 390 下 `.bt-form` scrollWidth == clientWidth；日期/数值/下拉可收缩；1600 不回归 |
+| B · 配置页窄屏 | `frontend/src/views/Settings.vue` | 390 下 `.cfg-group` 右缘 ≤ 卡片右缘；`/settings` 卡片内无溢出；1600 不回归 |
+| C · chip 退出评分 | `backend/engine/factor_composer.py`、`backend/engine/qbot_strategies.py`、`backend/tests/test_factor_weights_chip.py`（新） | `FACTOR_CATALOG` 去掉「筹码分布」→ 9 项；`qbot_strategies` 不再调用 `chip_signal`、`OPTIONAL_FACTOR_NAMES` 同步；新增测试断言目录无 chip、`evaluate_symbol` 的 signals 无「筹码分布」、`compose_score` 对遗留权重键忽略 |
+| D · etf_share 账目矛盾（只读诊断） | 只读：`backend/engine/metrics_store.py`、`backend/engine/metrics_ingest.py` + 生产 Mongo；产出 `.tmp_ops/etf_share_findings.md` | 解释「10-27 15:25 报 364 入库，次日 catchup 读 before=174」：是 upsert 键缺 date、还是重复行/不同 code 集合；给出复现命令与修法建议（不在本轮改代码） |
+
+**协调**：A/B 只改各自 vue，不跑 git/构建；C 只改后端三个文件，跑 `python -m unittest backend.tests.test_factor_weights_chip` 自检；D 完全不写仓库代码。
+主代理（我）负责：统一构建前端 + 重建 backend/scheduler、部署 8090、1600/390 × 暗/亮截图验收、跑容器全量、统一提交推送。
+
+**为什么是这四项**：A/B 是实测出来的真实溢出（不是审美），每项一文件、改动小、可测量；C 是 HANDOFF 待续 4 的既定决定（已论证 chip 在 ETF-only 口径下永远不投票），改完评分口径从 9 项变 8 项、行为不变；D 是待续 8 的唯一未解数据矛盾，只读诊断能给出下一步是否要动 upsert。
+
+**下一轮候选（先记下，不在本轮做）**：①若 D 定位为 upsert 键问题 → 修 `metrics_store.upsert_many` 的唯一键并回填；②`/logs` 控制台在 390 的 `.l-msg` 可读性（字号/换行）；③选股页 640 断点下 `.metric-grid/.factor-grid` 的密度。
