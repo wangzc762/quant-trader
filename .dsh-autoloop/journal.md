@@ -552,3 +552,44 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 - 首包仍有 1294KB 的 vendor：`main.js` 全量 `Element Plus` + 全部图标全局注册是下一个大目标（按需引入）。
 
 **下一轮候选**：①Element Plus 按需引入（首包再降）②`/screening` 详情面板 390 探测（上一轮没展开，探针要改）③筛癣条统一规范（radius/高度/激活色）④`/help`、`/quote` 深色对比度抽样。
+
+## 第 19 轮 · 测试（真实输出）
+
+**构建**：`npm run build` → `✓ built in 6.57s`；入口 `index-Dqa231OE.js 1,294.12 kB` + `index-vEO2SzoL.js 491.03 kB`；
+路由 chunk 7.13–38.40 kB；`install-*.js`（ECharts）33.15 + 18.13 kB 只随图表页加载。
+
+**`test19.js`（生产 8090，1600×1000）**
+`
+PASS /           200 title="总览DASHBOARD" cards=11 newChunks=7
+PASS /positions  200 title="持仓POSITIONS" cards=3 newChunks=1
+PASS /quote      200 title="行情QUOTE" cards=3 newChunks=1
+PASS /signals    200 title="信号SIGNALS" cards=27 newChunks=1
+PASS /screening  200 title="选股SCREENING" cards=3 newChunks=1
+PASS /trade      200 title="交易TRADE" cards=3 newChunks=1
+PASS /orders     200 title="订单ORDERS" cards=1 newChunks=1
+PASS /stats      200 title="统计STATISTICS" cards=4 newChunks=1
+PASS /backtest   200 title="回测BACKTEST" cards=3 newChunks=1
+PASS /strategy   200 title="策略实验室STRATEGY LAB" cards=6 newChunks=1
+PASS /scheduler  200 title="任务中心SCHEDULER" cards=3 newChunks=1
+PASS /logs       200 title="日志LOGS" cards=2 newChunks=1
+PASS /settings   200 title="配置SETTINGS" cards=9 newChunks=1
+PASS /help       200 title="页面不存在NOT FOUND" cards=1 newChunks=1
+404 200 text="QUANT TERMINAL 模拟 实盘 交易 总览 持仓 行情 信号 选股 交易 订单 研究 统计 回测 策略 系统 任务 日志 配置 LIVE 16:34:"
+ORDERS-FILTER pills=8 onAfterClick=["买入 0","全部"] rows=0
+SETTINGS-TOGGLE before=false after=true
+LIGHT accent=#635bff bodyBg=rgb(245, 246, 249) htmlClass=""
+SUMMARY pass=14 fail=0 chunksLoaded=20 pageErrors=0
+`
+- `/help` 并不是路由（13 个真实路由 + catch-all），它落到 NotFound 是**正确行为**，不是缺陷 —— 侧栏帮助是右下角气泡组件，没有独立页面。
+- 每次切路由 `newChunks=1` 证明懒加载分包真实生效（首屏 7 个 chunk，之后每页一个）。
+- 订单筛选：点「买入」后方向组 on=「买入 0」，状态组仍 on=「全部」（两个分组各自独立），行数 0 与 pills 计数一致。
+- 配置开关：`false → true` 点击生效。
+- 亮色：`--qt-accent #635bff`（暗色是 `#8b84ff`）、`body bg #f5f6f9` —— 亮色 token 分支生效。
+- 无后端改动，本轮不跑后端单测（上一轮 1944 tests 是 backend `b99fd88` 的结论，未受前端影响）。
+
+**下一轮优先级**
+1. `main.js` 的 Element Plus 全量引入 + 全部图标全局注册（1294KB vendor，首屏最大头）→ 按需引入。
+2. `/screening` 390 详情面板探测（上一轮探针点不开，要先修探针再判断是否需要改布局）。
+3. 筛癣条统一规范：`Signals` pill radius 14 → 17（与订单页一致），顺便定高度/激活色规则。
+4. `KlineChart` 的 `HEAD_H` 按实测头部高度算，而不是写死 29。
+5. 数据链路（明日）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429。
