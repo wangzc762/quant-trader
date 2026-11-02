@@ -848,3 +848,29 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 **残留**：`rg 'rgba\(255,\s*61,\s*110|rgba\(0,\s*229,\s*160' frontend/src` → **0**。
 
 **下一轮候选**：①`/screening` 390 详情面板（两次探测都没展开，先修探针再判）②`package.json` 删 `element-plus` 依赖（代码已无引用）③`App.vue` 的 v2 垫片（--amber/--green/--red/--bg2/--bg3）逐步下线 ④TodayActions 里 3 处亮色偏弱的白色叠加 rgba(255,255,255,.02/.06)。
+
+## 第 22 轮 · test（2026-11-02 17:3x）
+
+**真实输出**
+- 路由全量 sweep（`.shots/probe/test22.js`，14 条路由 × 暗/亮 × 1600/390 = 56 组）：`docW == 视口` 全通过、`pageErrors=0`、**外部请求 0**、字体检查全 true。`bad rows: 0`。
+- 构建产物（容器内 assets）：`color-mix(in srgb,var(--qt-*` 命中 **107** 处；`rgba(255,61,110|rgba(0,229,160` 命中 **0**；`fonts.googleapis` 命中 **0**。
+- 字体与缓存（`curl -sI`）：`/fonts/*.woff2 → 200 font/woff2 Cache-Control: public, max-age=2592000, immutable`；`/assets/*.js → max-age=31536000, immutable`；`/index.html 与 /signals → text/html no-cache`（SPA 深链仍回 index.html）。
+- 加载：FCP 392ms / DCL 189ms / load 269ms（与优化相位一致）。
+
+**本轮当场修掉的事故**
+- 我用 PowerShell `(Get-Content -Raw …) -replace … | Set-Content -Encoding utf8` 改 `frontend/nginx.conf` 时写进了 **BOM**，构建出的镜像 nginx 报
+  `[emerg] unknown directive "﻿server"` 并进入 restart 循环（8090 短暂不可用）。修法：用 Python 以 `utf-8`（无 BOM）重写、只删两行 `expires`，提交 `fd7b97e` 重建后恢复；
+  教训写进日志：**改配置/源码一律不用 Set-Content 写 UTF-8**（要么 `edit` 工具，要么 `[IO.File]::WriteAllText(..., UTF8Encoding(False))`）。
+- 顺手清掉重复的 `Cache-Control`（`expires` + `add_header` 双发），现在每个路径只一条。
+
+**环境整理**：停掉并删除陈旧的预览容器 `quant-frontend-ui3`（8091，基于旧提交）；现存 5 个容器 frontend/backend/scheduler/akshare-api/mongo 全 healthy。
+
+**测试局限（记录）**：scoped 样式无法用「往 body 注入带类名的 div」验证（选择器带 `[data-v-*]`），本轮改为在构建产物 CSS 里 grep 规则
+（`act-kind.sell{…color-mix(…--qt-down 40%…)}`、`tm-umpire.pass{…--qt-down 6%…}` 存在且用令牌），页面级只在真实数据渲染时才可断言。
+
+**下一轮优先级（新发现）**
+1. **图表/系列色仍是 v2 十六进制**：`frontend/src/components/charts/PieChart.vue:17 COLORS`、`frontend/src/views/Backtest.vue:453 CMP_COLORS`、
+   `frontend/src/views/Settings.vue:544/557` 与 `frontend/src/views/Trade.vue:544` 的 ETF 分类 chip 色 `#12b981`、`frontend/src/components/charts/KlineChart.vue:104` 的 `css('--green','#12b981')` 兜底 —— 统一到 `useChartPalette()`（暗/亮两套）。
+2. `/screening` 390 的详情面板两次探测都没展开（探针问题或真不可点），先修探针再判断。
+3. `package.json` 仍依赖 `element-plus`（代码 0 引用），可删依赖减小 install 体积。
+4. `App.vue` 的 v2 垫片（`--amber/--green/--red/--bg2/--bg3/--line`）逐步下线。
