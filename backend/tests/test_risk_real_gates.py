@@ -361,10 +361,16 @@ class StopScanTest(unittest.TestCase):
         self.assertIn('result["stops_scan"] = _check_intraday_stops()', src)
 
     def test_intraday_stops_reports_unpriced_alert(self):
-        """有持仓取不到现价 → `risk:stop_unpriced:real` 告警。"""
+        """有持仓取不到现价 → `risk:stop_unpriced:real` 告警。
+
+        模拟盘台账是生产共享库：本地/生产跑过模拟单之后，`_check_intraday_stops`
+        会先扫模拟持仓、先发 `:sim` 告警，把这里的 `emitted[0]` 顶掉。本用例只
+        关心实盘口径，显式清空模拟持仓。
+        """
         from backend import scheduler as sch
         emitted = []
         with _fake_ws(), \
+                patch("backend.storage.list_positions", return_value=[]), \
                 patch("backend.mysql_db.is_available", return_value=True), \
                 patch("backend.mysql_db.get_holdings",
                       return_value=[{"stock_code": "600519", "avg_cost": 1500.0,
@@ -382,6 +388,7 @@ class StopScanTest(unittest.TestCase):
         from backend import scheduler as sch
         resolved = []
         with _fake_ws(), \
+                patch("backend.storage.list_positions", return_value=[]), \
                 patch("backend.mysql_db.is_available", return_value=True), \
                 patch("backend.mysql_db.get_holdings",
                       return_value=[{"stock_code": "600519", "avg_cost": 1500.0,
