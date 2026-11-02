@@ -442,3 +442,20 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 **为什么是这四项**：A/B 是实测出来的真实溢出（不是审美），每项一文件、改动小、可测量；C 是 HANDOFF 待续 4 的既定决定（已论证 chip 在 ETF-only 口径下永远不投票），改完评分口径从 9 项变 8 项、行为不变；D 是待续 8 的唯一未解数据矛盾，只读诊断能给出下一步是否要动 upsert。
 
 **下一轮候选（先记下，不在本轮做）**：①若 D 定位为 upsert 键问题 → 修 `metrics_store.upsert_many` 的唯一键并回填；②`/logs` 控制台在 390 的 `.l-msg` 可读性（字号/换行）；③选股页 640 断点下 `.metric-grid/.factor-grid` 的密度。
+
+## 第 18 轮 · 优化（并行 4 路，4 worker 全部回报）
+
+提交 `b99fd88`（已推送、服务器 reset、三镜像重建 `b99fd88`、healthy、容器全量 `Ran 1944 tests / OK (skipped=24)`）。
+
+| worker | 结果 |
+|---|---|
+| A · Backtest.vue | **根因不是栅格固有宽度**：三行实测 scrollWidth==clientWidth，28px 来自 App.vue 全局 `[data-tip]::after` 气泡（label 是整列宽、气泡 absolute + nowrap + 居中 → 一半落在列外，即使 opacity:0 也计入 scrollWidth）。修法：≤900 时气泡改贴列左 + 可换行 + `box-sizing:border-box`；顺带 `minmax(0,1fr)`/`min-width:0` 防固有宽度顶宽，`span 2` 改 class（窄屏 grid-column:auto）。生产实测 320/320。 |
+| B · Settings.vue | `.screening-grid` 三列 `1fr` 的隐含下界是 min-content（112px 输入 + 单位 ≈137px/列）→ 434px > 内容盒 336px，右溢到 461。修法：`minmax(0,1fr)`、`.cfg-group/.cfg-input/.apikey-row{min-width:0}`、`.risk-row{flex-wrap:wrap}` + 输入 `flex:0 1 112px`、≤640 三列改单列；`.email-grid` 同病一起修。生产实测卡片内 0 溢出。 |
+| C · chip 退出评分 | 目录 10→9、`qbot_strategies` 不再调 `chip_signal`、`chip_signal.monthly_check` 只记度量不再写 `factor_weights`（删掉 `_set_factor_weight`）。新增 `backend/tests/test_factor_weights_chip.py` 9 条；连带修 5 处旧断言（`test_factor_catalog.py` 的 `_FACTOR_MODULES`/默认权重例子、`test_core.py` 的 not_modelled、`test_factor_coverage.py` 的 optional_missing）。本地 57 tests OK。 |
+| D · etf_share 诊断（只读） | **不是 bug**：15:25 上交所当日份额未发布，SSE 回溯到 T-1 且行带统计日期，190 条沪市记到昨天、174 条深市记到今天；`save()` 的 upserted+modified 被原样写成「入库 364」。生产 10-27 最终 364 条、distinct 364、无重复、`_id` 全含日期。次日 catchup 读到 174 再补 190 正常。改进建议（detail 按日期拆分、catchup added 用回查差）已写进 HANDOFF 待续 8 与 `.tmp_ops/etf_share_findings.md`。 |
+
+生产验收（`round18.js`，390×844 打 8090）：`/backtest` 表单 320/320、`overflow=[]`；`/settings` 卡片 0 溢出、`doc=390`；1600 两页 `doc=1600`；亮色 `--qt-accent=#635bff`；`pageErrors=[]`。截图在 `.shots/r18/`（m_backtest / m_settings / d_* / l_*）。
+
+**教训（写进下一轮）**：1）「栅格不收缩」只是表象，真正的宽来源是绝对定位的 tooltip 伪元素 —— 以后量 scrollWidth 超宽要先查 `[data-tip]::after`；2）子代理给的自测若基于「注入 CSS 复刻页」，一定要落生产再量一遍，本轮 A/B 的预测与实测都一致，但这次是运气好。
+
+**下一轮候选**：①`/signals` 与 `/screening` 详情面板在 390 的可读性（`decision-grid`/`metric-grid` 密度）；②`/logs` 控制台的 `.l-msg` 字号与换行；③`/stats` 复盘卡在 390 的「拦截 → 类型」两段间距；④把 tooltip 溢出做成全站样式防护（放在 App.vue，需单独一轮验证）。

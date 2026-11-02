@@ -510,11 +510,10 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
 3. **资金流因子的行为影响（继续盯）**：因子复活后候选评分普遍下移（10-23 回放：512700
    0.666→0.597 跌破买入线、563020 0.685→0.580）。若候选骤降先看 metrics 阶段
    `coverage` 是否又掉了，而不是先怀疑评分权重。
-4. **chip 已决定摘掉评分口径（待改代码）**：生产 `chip_signal_meta` 不存在、
-   `factor_weights` 9 项里没有「筹码分布」、chip 阶段 64 标的/2 算出/62 跳过，
-   `chip_ingest.py:148` 明确「ETF 不是股票，没有筹码分布」。用户已授权自行决定 →
-   **从评分口径里显式删掉「筹码分布」项、`default_weight` 1.0→0；股票筹码与页面展示保留。**
-   改完看 `screening.factor_weights` 是否变成 8 项、评分是否无变化（该项本来就恒 None）。
+4. **chip 已退出评分口径（`b99fd88`，已完成，留作参考）**：`FACTOR_CATALOG` 删掉「筹码分布」
+   （10→9），`qbot_strategies` 不再调用 `chip_signal`，`chip_signal.monthly_check` 只记度量、
+   不再往 `screening.factor_weights` 写目录外的键。生产评分**数值不变**（该因子从未出过票）。
+   股票筹码的计算/落库与页面展示都还在；若哪天要重新纳入，得先解决「ETF 没有换手率」。
 5. **日报 partial 读法**：`summary.data_quality` 只有 `bars`、`metrics` 两个键；`stages` 也只有
    日线/指标两段，news/chip/etf_share 只在非 succeeded 时进 `warnings`。看到 partial 先读
    `bars.failed_codes` 与 `metrics.coverage`。10-26 那次 partial 是 600519/000858 停在 10-23
@@ -528,12 +527,15 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
    **11-02 16:20 进 10-23 的 5 条 → 11-03 进 10-26 的 3 条 → 11-04 进 10-27 的 1 条**；
    真正的读数是 `avoided_loss_pct` vs `missed_upside_pct`。07 月那批「单日亏损超限」卖出是
    10-20 之前「空仓也发卖出信号」的 bug 留下的，读历史时要知道不是现行逻辑。
-8. **`etf_share` 链路自身有个矛盾要查**：10-28～10-31 的 `calendar_refresh` 每天都是
-   `{"date": ..., "before": 174, "after": 364, "added": 190}`（补前一天），11-01/02 才是
-   `filled: "[]"`（正常）。但 10-27 15:25 的 `post_market_data.etf_share` 报「取到 364/入库 364」，
-   次日 catchup 对同一天却读到 `before=174` —— 要么 upsert 键含日期问题、要么有重复行。
-   注意 `filled` 永远是 JSON 字符串（非空也是），前端要二次 `JSON.parse`。
-   代码上限是 `ETF_SHARE_CATCHUP_DAYS=3`（不是 5）。
+8. **`etf_share` 的 364/174 矛盾已查明（不是 bug，是台账文案误导）**：11-02 16:0x 只读诊断结论——
+   15:25 时上交所当日份额还没发布，`_fetch_sse_scale` 会回溯到 T-1，拿到的行带「统计日期=T-1」，
+   `_share_rows_from` 用统计日期覆盖交易日 → **190 条沪市记在昨天、174 条深市记在今天**；
+   `save()` 返回的 `upserted+modified` 被原样写成「入库 364」，所以「入库 364」是「这次调用写了 364 行」，
+   不是「10-27 这天有 364 行」。生产实测 10-27 最终正好 364 条、`distinct(code)=364`、无重复、`_id` 全含日期
+   —— 数据和 upsert 键都没问题。次日 catchup 读到 174 再补 190 也正常（每天只补前一天，窗口 3 天不矛盾）。
+   若要消除误导：`ingest_etf_share` 的 detail 按日期拆分（本日/回退日）、catchup 的 `added` 用回查差；
+   诊断全文（含复现命令）在 `.tmp_ops/etf_share_findings.md`（不进 git）。`filled` 是字符串是因为
+   `job_defs.py:118` 的 `json.dumps(...)[:180]` 截断。
 9. **ETF 资金流覆盖 50/367 是设计，不是缺陷**：只有「核心标的里的 ETF + 最近一期候选 ETF」
    会展开成分股并入库它们的资金流，其余 ETF 该因子本来就取不到（东财个股口径不覆盖 ETF），
    评分按中性处理。逐只 warning 已在前 20 只后降为 debug（`9daa212`）。
