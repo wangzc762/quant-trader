@@ -111,7 +111,7 @@
         <div class="type-grid" v-if="typeRows.length">
           <div class="review-item type-item" v-for="t in typeRows" :key="t.label">
             <label>{{ t.label }}</label>
-            <strong>{{ t.n }} 条<template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
+            <strong><span :title="isSmallN(t.n) ? TIP_SMALL_N : null">{{ t.n }} 条</span><span class="small-n" v-if="isSmallN(t.n)">样本少</span><template v-if="t.hit_rate != null"> · <span :title="TIP_HIT">命中 {{ rateFmt(t.hit_rate) }}</span></template></strong>
             <small><span :title="TIP_RET">平均5日收益 {{ pctFmt2(t.avg_ret_pct) }}</span><template v-if="t.beat_rate != null"> · <span :title="TIP_BEAT">跑赢 {{ rateFmt(t.beat_rate) }}</span></template></small>
           </div>
         </div>
@@ -132,6 +132,7 @@
           <div class="blocked-head">
             <span class="blocked-title">风控拦截复盘</span>
             <span class="blocked-total">共 {{ review.blocked.n }} 条</span>
+            <span class="blocked-top" v-if="blockedTop" title="多数来自同一类拦截">其中主要来自「{{ blockedTop.label }}」，占 {{ blockedTop.pct }}%（{{ blockedTop.n }}/{{ blockedTop.total }}）</span>
             <span class="blocked-chip" v-for="a in blockedActions" :key="a.action">
               {{ a.action }} {{ a.n }} 条 · 拦对 {{ rateFmt(a.correct_rate) }}
             </span>
@@ -141,11 +142,11 @@
           <div class="blocked-grid">
             <div class="review-item blocked-item" v-for="b in blockedRows" :key="b.label">
               <label>{{ b.label }}</label>
-              <strong>{{ b.n }} 条<template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
+              <strong><span :title="isSmallN(b.n) ? TIP_SMALL_N : null">{{ b.n }} 条</span><span class="small-n" v-if="isSmallN(b.n)">样本少</span><template v-if="b.correct_rate != null"> · 拦对 {{ rateFmt(b.correct_rate) }}</template></strong>
               <small>平均5日收益 {{ pctFmt2(b.avg_ret_pct) }}</small>
             </div>
           </div>
-          <div class="blocked-note">口径：买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。</div>
+          <div class="blocked-note">口径：买入被拦后跌 = 拦对（躲过亏损）、涨 = 错过；卖出被拦后涨 = 拦对（没卖飞）。这些信号没有真的下单，收益按持仓假设起算 5 个交易日。按理由分桶后每桶独立统计，样本小的桶仅供参考。</div>
         </div>
         <div class="review-warn" v-if="review.execution_caveat">⚠ {{ review.execution_caveat }}</div>
         <!-- 口径就地解释：数字在上一屏，先给三条短句，别逼人读一整段 -->
@@ -274,6 +275,12 @@ const TIP_RET    = '平均5日收益：信号后 5 个交易日的平均涨跌�
 const TIP_BEAT   = '跑赢：相对沪深300 的超额收益为正（买入）/为负（卖出）的比例。'
 const TIP_EXCESS = '平均超额：信号后 5 个交易日相对沪深300 的平均超额收益。'
 const TIP_SAMPLE = '样本：仅统计 AI 分析信号，止盈/止损等机械信号不参与；持有不判命中，只统计平均收益。'
+// 分桶样本门槛：n<5 时比例（命中率 / 拦对率）波动极大，一个样本翻转就是 100% ↔ 0%，
+// 所以小桶必须显式打标，别让读者把 n=1 的 100% 当成结论。
+const SMALL_N     = 5
+const TIP_SMALL_N = 'n<5 时比例波动很大，别据此下结论'
+// 分桶卡片（类型 / 拦截理由）共用：只有真实存在且 <5 的桶才算小样本
+const isSmallN = n => n != null && +n > 0 && +n < SMALL_N
 
 const dailyReversed = computed(() => [...daily.value].reverse())
 
@@ -301,6 +308,23 @@ const blockedRows = computed(() => {
     .filter(k => br[k] && br[k].n)
     .map(k => ({ label: k, ...br[k] }))
 })
+// 一句话归因：只有一个拦截理由占绝对多数（≥70%）时才说「主要来自」。
+// 分母用 review.blocked.n（前端已有数据，不再发请求）；理由是分摊的就不点名，
+// 否则挑一桶出来说「主要来自」等于替读者下了一个数据不支持的结论。
+const blockedTop = computed(() => {
+  const total = +(review.value.blocked?.n || 0)
+  const rows = blockedRows.value
+  if (!total || !rows.length) return null
+  let top = null
+  for (const r of rows) {
+    if (!top || +(r.n || 0) > +(top.n || 0)) top = r
+  }
+  if (!top) return null
+  const share = +(top.n || 0) / total
+  if (share < 0.7) return null
+  return { label: top.label, n: +top.n, total, pct: (share * 100).toFixed(1) }
+})
+
 // 买入与卖出的「拦对」方向相反，必须分开显示，不能合成一个总数。
 const blockedActions = computed(() => {
   const ba = review.value.blocked?.by_action || {}
@@ -505,6 +529,15 @@ const cumPnlOption = computed(() => {
 .review-item label { font-size:11px;color:var(--qt-text-2); }
 .review-item strong { font-family:var(--qt-font-num);font-size:14px;color:var(--qt-accent); }
 .review-item small { font-size:11px;font-family:var(--qt-font-num);color:var(--qt-text-2); }
+/* 小样本：n<5 的桶，比例几乎由一两条信号决定 —— 胶囊打标，别让 100% 看起来像结论 */
+.small-n {
+  display:inline-block;margin-left:6px;padding:0 6px;
+  font-family:var(--qt-font-ui);font-size:11px;font-weight:500;line-height:16px;
+  color:var(--qt-warn);
+  background:color-mix(in srgb, var(--qt-warn) 12%, transparent);
+  border:1px solid color-mix(in srgb, var(--qt-warn) 30%, transparent);
+  border-radius:999px;white-space:nowrap;vertical-align:1px;letter-spacing:.2px;
+}
 .type-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;padding:0 4px 6px; }
 .type-grid .type-item { padding:10px 12px;background:var(--qt-surface-weak); }
 .type-grid .type-item strong { font-size:13px;color:var(--qt-text-1); }
@@ -521,6 +554,10 @@ const cumPnlOption = computed(() => {
 .blocked-title { font-size:12px;font-weight:600;color:var(--qt-warn); }
 .blocked-total { font-size:12px;color:var(--qt-text-2); }
 .blocked-total b { color:var(--qt-text-1);font-family:var(--qt-font-num); }
+/* 拦截集中度：多数拦截来自同一个理由时先点破，否则读者会以为 15 条是 15 种原因各拦一次 */
+.blocked-top { font-size:11px;padding:1px 8px;border-radius:6px;font-family:var(--qt-font-num);
+               color:var(--qt-warn);background:color-mix(in srgb, var(--qt-warn) 12%, transparent);
+               border:1px solid color-mix(in srgb, var(--qt-warn) 28%, transparent);white-space:nowrap; }
 .blocked-chip { font-size:11px;padding:1px 8px;border-radius:6px;background:var(--qt-surface-2);color:var(--qt-text-2);font-family:var(--qt-font-num); }
 .blocked-side { font-size:11px;padding:1px 7px;border-radius:6px;background:color-mix(in srgb, var(--qt-down) 10%, transparent);color:var(--qt-down); }
 .blocked-side.warn { background:color-mix(in srgb, var(--qt-warn) 12%, transparent);color:var(--qt-warn); }

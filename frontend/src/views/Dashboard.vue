@@ -335,8 +335,46 @@ const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFi
 .fc-link  { color:var(--qt-accent);font-size:12px;text-decoration:none;white-space:nowrap;flex-shrink:0; }
 .fc-link:hover { text-decoration:underline; }
 
+/* 平板 641–1024：统计带收成两列。
+   根因不在本文件的网格定义，而在模板上那句内联
+   `:style="{ gridTemplateColumns: repeat(4|5,1fr) }"`：1fr 等价 minmax(auto,1fr)，
+   这个 auto 下界取的是卡片 min-content —— .stat-value 里「¥1,234,567.89」不可断行，
+   加上卡片左右 18px padding / 边框，单列下界约 140~150px。1080 下 4~5 列还能挤进，
+   768 下内容区只剩 ~440px，列宽被内容顶住收不回来，第 4/5 张卡就冲出视口。
+   所以：①!important 压内联样式；②minmax(0,1fr) 把下界归零；③卡片 min-width:0；
+   ④数值降一档，保证 4 位数（¥12,345.67）在 220px 列里不换行。 */
+@media (max-width:1024px) {
+  .stat-strip { grid-template-columns:repeat(2, minmax(0,1fr)) !important; }
+  .stat-strip > * + * { border-left:0; }
+  .stat-strip > * { border-top:1px solid var(--qt-line); }
+  .stat-strip > *:nth-child(-n+2) { border-top:0; }
+  .stat-strip > *:nth-child(even) { border-left:1px solid var(--qt-line); }
+  .stat-strip :deep(.stat-card) { min-width:0; padding:12px 16px; overflow:hidden; }
+  /* nowrap + ellipsis：数字本来就没有断行点，宁可裁一下也不让它跨到邻列分隔线上 */
+  .stat-strip :deep(.stat-value) { font-size:20px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* 图表 + 信号：768 下两列各 ~211px，而信号行固定列 44+104+34 加间距/内边距
+     最小就要 252px，会顶出卡片并撑出横向滚动条。平板上先纵排，不做别的重排。 */
+  .grid-2 { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  .grid-2 > * { min-width:0; }
+
+  /* 大盘/数据体检条：说明文字是 nowrap，768 下一行放不下会把整页顶宽 */
+  .regime-card, .fresh-card { flex-wrap:wrap; row-gap:var(--qt-space-1); }
+  .rc-note { flex-shrink:1; min-width:0; white-space:normal; }
+  .fc-warn { flex-shrink:1; }
+
+  /* 实盘持仓 10 列，≤1000 时全局给 .data-table 上了 nowrap，比卡片宽一倍；
+     卡片自己横向滚，别把页面顶宽（等价于其它页的 .table-wrap） */
+  .card:has(> .data-table) { overflow-x:auto; }
+}
+
+/* 768 一带（内容区 440px）：图表和信号各占满一行 */
+@media (max-width:900px) {
+  .grid-2 { grid-template-columns:minmax(0,1fr); }
+}
+
 @media (max-width:640px) {
-  .stat-strip { grid-template-columns:repeat(2,1fr) !important; }
+  .stat-strip { grid-template-columns:repeat(2, minmax(0,1fr)) !important; }
   .stat-strip > * + * { border-left:0; }
   .stat-strip > * { border-top:1px solid var(--qt-line); }
   .stat-strip > *:nth-child(-n+2) { border-top:0; }

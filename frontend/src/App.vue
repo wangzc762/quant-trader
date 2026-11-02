@@ -987,6 +987,18 @@ a { text-decoration:none; color:inherit; }
   .topbar { padding: 8px 14px; gap: 8px; }
 }
 
+/* 平板（641–1024px）顶栏也会挤：状态带内容是 nowrap，768px 时 regime-strip
+   右缘能到 789px。这里允许换行并让状态带可收缩，明细用省略号收尾。 */
+@media (max-width: 1024px) {
+  .topbar { flex-wrap: wrap; row-gap: 8px; }
+  .topbar .regime-strip,
+  .topbar .feed-strip,
+  .topbar .analysis-strip { max-width: 100%; min-width: 0; overflow: hidden; }
+  .topbar .rs-detail,
+  .topbar .fs-detail,
+  .topbar .as-current { flex: 1 1 auto; min-width: 0; }
+}
+
 /* v3 覆盖块在第 928 行，源序晚于 640px 媒体查询，同特异性把手机端单元格
    内边距压回 13px 16px —— 全站表格因此在 390px 下各多出 16px。用更晚的
    源序把它修正回来。 */

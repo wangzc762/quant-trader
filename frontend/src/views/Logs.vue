@@ -72,8 +72,15 @@
 
         <div class="console" ref="consoleEl" @scroll="onScroll">
           <template v-if="selectedId && displayLines.length">
-            <div v-if="hiddenCount > 0" class="console-notice">
-              ↑ 已省略前 {{ hiddenCount }} 行（仅展示最近 {{ MAX_RENDER }} 行，可用搜索过滤）
+            <div class="console-notice">
+              <span class="notice-text">
+                已显示最近 {{ displayLines.length }} / 共 {{ filteredLines.length }} 行
+              </span>
+              <!-- 只在还有更早的行时才出现；每点一次窗口扩大一页 -->
+              <button v-if="hiddenCount > 0" type="button" class="load-earlier"
+                      :title="`向上加载更早的 ${nextChunk} 行日志`" @click="loadEarlier">
+                载入更早 {{ nextChunk }} 行
+              </button>
             </div>
             <div v-for="(l, i) in displayLines" :key="i" class="log-line" :data-i="i"
                  :class="[l.level.toLowerCase(), { 'hit-current': hitLines[hitPos] === i }]">
@@ -111,7 +118,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { api } from '../api'
 
-const MAX_RENDER = 1500
+const PAGE_SIZE = 1500   // 每页行数：首屏只渲染最近一页，「载入更早」每次再加一页
 
 const runs       = ref([])
 const selectedId = ref(null)
@@ -123,6 +130,7 @@ const search     = ref('')
 const levelFilter = ref('')
 const autoScroll = ref(true)
 const consoleEl  = ref(null)
+const renderLimit = ref(PAGE_SIZE)  // 渲染窗口的行数上限 = 已载入页数 × PAGE_SIZE
 const hitIndex   = ref(0)       // 当前命中在 hitLines 中的下标（displayLines 的行号）
 
 let tailTimer = null
@@ -154,8 +162,11 @@ const filteredLines = computed(() => {
   return lines
 })
 
-const displayLines = computed(() => filteredLines.value.slice(-MAX_RENDER))
-const hiddenCount  = computed(() => Math.max(filteredLines.value.length - MAX_RENDER, 0))
+/* 渲染窗口：默认最近一页，点「载入更早」后窗口变大（旧行插在顶部） */
+const displayLines = computed(() => filteredLines.value.slice(-renderLimit.value))
+const hiddenCount  = computed(() => Math.max(filteredLines.value.length - renderLimit.value, 0))
+/** 下一次「载入更早」实际会补进来的行数（不足一页时给真实数量，避免按钮文案虚标） */
+const nextChunk    = computed(() => Math.min(PAGE_SIZE, hiddenCount.value))
 
 /* ---------- 搜索高亮 / 命中计数 / 跳转 ---------- */
 const searchQuery = computed(() => search.value.trim())
@@ -239,6 +250,38 @@ function scrollToHit(idx) {
   })
 }
 
+/**
+ * 载入更早：窗口放大一页，新增的都是当前位置上方的旧行。
+ * keep-scroll：点之前记下 scrollHeight / scrollTop，DOM 更新后把 scrollTop 补上高度差，
+ * 视口里的内容原地不动（既不跳底部，也不因为顶部插入而行跳动）。
+ * 前提是 .console 上设了 overflow-anchor:none，免得浏览器自带的滚动锚定再补一次。
+ */
+function loadEarlier() {
+  if (hiddenCount.value <= 0) return
+  const box = consoleEl.value
+  const prevHeight = box ? box.scrollHeight : 0
+  const prevTop = box ? box.scrollTop : 0
+  // 搜索聚焦中的命中行：记下它在 filteredLines 中的绝对下标，窗口变大后仍指向同一行
+  const absHit = (searchQuery.value && hitLines.value.length)
+    ? filteredLines.value.length - displayLines.value.length + hitLines.value[hitPos.value]
+    : null
+  renderLimit.value += PAGE_SIZE
+  nextTick(() => {
+    const el = consoleEl.value
+    if (el) {
+      const target = prevTop + (el.scrollHeight - prevHeight)
+      const maxTop = Math.max(el.scrollHeight - el.clientHeight, 0)
+      el.scrollTop = Math.min(Math.max(target, 0), maxTop)
+    }
+    if (absHit !== null) {
+      // 旧行插在顶部，原有命中整体后移；命中总数会变，但高亮不该换到别处
+      const offset = filteredLines.value.length - displayLines.value.length
+      const idx = hitLines.value.indexOf(absHit - offset)
+      if (idx >= 0) hitIndex.value = idx
+    }
+  })
+}
+
 
 onMounted(async () => {
   await loadRuns()
@@ -270,6 +313,7 @@ function selectRun(runId) {
   if (selectedId.value === runId) return
   clearInterval(tailTimer)
   selectedId.value = runId
+  renderLimit.value = PAGE_SIZE   // 切换/新选中运行：回到「默认只看最近一页」
   allLines.value = []
   lastSeq.value = -1
   pendingLen.value = 0
@@ -378,6 +422,8 @@ function duration(r) {
   return `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`
 }
 
+// 搜索变化只重置跳转游标：renderLimit 刻意不动——用户可能刚「载入更早」在翻旧行，
+// 搜索时把窗口收回一页会让他正在看的内容凭空消失（命中变多反而更需要大窗口）
 watch(searchQuery, () => { hitIndex.value = 0 })
 watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 </script>
@@ -433,6 +479,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   background:var(--qt-console-bg);color:var(--qt-console-text);padding:12px 0;
   font-family:var(--font-num),'Cascadia Mono',Consolas,monospace;
   font-size:12px;line-height:1.65;
+  overflow-anchor:none; /* 载入更早时由 loadEarlier 手动补 scrollTop，关掉浏览器滚动锚定避免补两次 */
 }
 .log-line { padding:0 16px;white-space:pre-wrap;word-break:break-all;content-visibility:auto;contain-intrinsic-size:auto 20px; }
 .log-line:hover { background:var(--qt-hover); }
@@ -451,7 +498,12 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .l-raw   { color:#8b96a8; }
 /* 搜索命中片段（文本由模板插值渲染，非 v-html） */
 .hl { background:color-mix(in srgb, var(--qt-warn) 32%, transparent); color:inherit; border-radius:2px; padding:0 1px; }
-.console-notice { padding:4px 16px;color:var(--qt-text-2);font-size:11px;border-bottom:1px dashed var(--qt-line);margin-bottom:6px; }
+/* 顶部计数条：左边「已显示最近 x / 共 y 行」，右边「载入更早」；窄屏自动换行 */
+.console-notice { display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:4px 16px;color:var(--qt-text-2);font-size:11px;border-bottom:1px dashed var(--qt-line);margin-bottom:6px; }
+.notice-text { flex:1 1 auto;min-width:0;letter-spacing:.3px; }
+.load-earlier { flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;padding:2px 9px;border:1px solid var(--qt-line);border-radius:5px;background:transparent;color:var(--qt-text-2);font-family:var(--font-num);font-size:11px;letter-spacing:.5px;line-height:1.6;cursor:pointer;transition:all .15s; }
+.load-earlier:hover { color:var(--qt-accent);border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
+.load-earlier:active { transform:translateY(1px); }
 .console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--qt-text-2);font-size:13px;letter-spacing:1px; }
 .cursor-line { color:var(--qt-accent); }
 .blink-cursor { animation:blink 1s step-start infinite;color:var(--qt-accent);margin-left:16px; }
@@ -468,9 +520,14 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   .toolbar-right { flex-wrap:wrap; gap:8px; }
   .console-search { width:120px; }
   .search-wrap { flex-wrap:wrap; gap:4px; }
+  .console-notice { padding:4px 10px; gap:6px; } /* 窄屏自动换行，按钮不会和计数文案挤在一起 */
   .console { height:calc(100vh - 300px); font-size:11px; overflow-x:auto; }
   .log-line { padding:0 10px; content-visibility:auto; contain-intrinsic-size:auto 19px; }
   .l-level { min-width:44px; margin-right:6px; }
   .l-time { margin-right:6px; }
+}
+/* 手机（~390px）：计数条与搜索框同排放不下，按钮单独占一行，方便点按 */
+@media (max-width:420px) {
+  .load-earlier { width:100%; }
 }
 </style>
