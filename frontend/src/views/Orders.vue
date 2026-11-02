@@ -8,9 +8,11 @@
       <div class="filter-stack">
         <div class="filter-row">
           <label class="filter-label">日期</label>
-          <input v-if="isSim" type="date" class="date-input" v-model="filterDate"
-                 title="留空显示全部，选日期只看当天" @change="load" />
-          <button v-if="isSim && filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
+          <template v-if="isSim">
+            <input type="date" class="date-input" v-model="filterDate"
+                   title="留空显示全部，选日期只看当天" @change="load" />
+            <button v-if="filterDate" class="btn btn-ghost btn-xs" @click="filterDate = ''; load()">全部</button>
+          </template>
           <select v-else class="date-input" v-model="filterModule" @change="load">
             <option value="">全部</option>
             <option v-for="m in modules" :key="m" :value="m">{{ m }}</option>
