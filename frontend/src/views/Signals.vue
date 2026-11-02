@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">SIGNALS</div>
+        <div class="page-title">信号<span class="page-kicker">SIGNALS</span></div>
         <div class="page-subtitle">AI 分析信号 · {{ modeStore.mode === 'real' ? '实盘持仓分析' : '模拟标的分析' }}</div>
       </div>
       <input class="search-input" v-model="filterCode" placeholder="代码/名称筛选..." />

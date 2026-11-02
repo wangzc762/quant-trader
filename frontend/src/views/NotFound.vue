@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">NOT FOUND</div>
+        <div class="page-title">页面不存在<span class="page-kicker">NOT FOUND</span></div>
         <div class="page-subtitle">这个地址没有对应的页面</div>
       </div>
     </div>

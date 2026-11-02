@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">LOGS</div>
+        <div class="page-title">日志<span class="page-kicker">LOGS</span></div>
         <div class="page-subtitle">分析日志 · 每次分析的完整控制台输出</div>
       </div>
       <div style="display:flex;gap:8px">

@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">SETTINGS</div>
+        <div class="page-title">配置<span class="page-kicker">SETTINGS</span></div>
         <div class="page-subtitle">系统配置 · 修改后即时生效</div>
       </div>
     </div>

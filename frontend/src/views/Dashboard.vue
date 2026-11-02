@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">DASHBOARD</div>
+        <div class="page-title">总览<span class="page-kicker">DASHBOARD</span></div>
         <div class="page-subtitle">{{ today }}</div>
       </div>
       <div style="display:flex;gap:10px">

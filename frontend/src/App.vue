@@ -881,14 +881,19 @@ a { text-decoration:none; color:inherit; }
 /* 内容区：留白加大，页宽收一点，读起来不散 */
 .main-area > :last-child { padding: 30px 40px 56px; max-width: 1640px; }
 
-/* 页头：标题不再用窄体大字号，改成「墨色标题 + 等宽副标题」 */
+/* 页头：标题不再用窄体大字号，改成「中文字标 + 英文小标」的双层结构 */
 .page-header { align-items: center; margin-bottom: 24px; }
 .page-title {
-  font-family: var(--qt-font-ui); font-size: 25px; font-weight: 650;
-  letter-spacing: -.01em; color: var(--qt-text-1); line-height: 1.1;
+  font-family: var(--qt-font-ui); font-size: 22px; font-weight: 650;
+  letter-spacing: 0; color: var(--qt-text-1); line-height: 1.15;
+  display: flex; align-items: baseline; gap: 10px;
+}
+.page-kicker {
+  font-size: 10px; font-weight: 600; letter-spacing: .18em;
+  text-transform: uppercase; color: var(--qt-text-3); opacity: .8;
 }
 .page-subtitle {
-  font-size: 12px; letter-spacing: .02em; margin-top: 6px;
+  font-size: 12px; letter-spacing: .01em; margin-top: 6px;
   color: var(--qt-text-3); font-family: var(--qt-font-ui);
 }
 
@@ -933,13 +938,28 @@ a { text-decoration:none; color:inherit; }
 /* 网格间距跟着加大 */
 .grid-2, .grid-3, .grid-4 { gap: 18px; }
 
-/* 滚动条更细更淡 */
+/* 空状态：图标放进一枚淡色圆章里，比一个孤零零的字符更像设计过的 */
+.empty-state { padding: 52px 24px; text-align: center; color: var(--qt-text-3); font-size: 12.5px; letter-spacing: 0; }
+.empty-state .empty-icon {
+  width: 44px; height: 44px; margin: 0 auto 14px;
+  display: grid; place-items: center;
+  border-radius: 14px; color: var(--qt-text-3);
+  background: var(--qt-surface); border: 1px solid var(--qt-line);
+  opacity: 1; font-size: 0;
+}
+.empty-state .empty-icon svg {
+  width: 21px; height: 21px; fill: none; stroke: currentColor;
+  stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; opacity: .85;
+}
+.empty-state .empty-title { margin: 0 0 6px; color: var(--qt-text-1); font-size: 13.5px; font-weight: 600; letter-spacing: 0; }
+.empty-state .empty-hint { margin: 0 auto; max-width: 380px; font-size: 12px; line-height: 1.7; color: var(--qt-text-3); }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--qt-surface-3); border-radius: 8px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--qt-accent-border); }
 
 @media (max-width: 640px) {
-  .page-title { font-size: 21px; }
+  .page-title { font-size: 19px; }
+  .page-kicker { display: none; }
   .main-area > :last-child { padding: 18px 14px 80px; }
   .card-header { font-size: 11.5px; }
 }

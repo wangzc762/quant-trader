@@ -31,8 +31,15 @@
         </tr>
       </tbody>
     </table>
-    <div v-else class="empty-state" style="padding:24px">
-      <div class="empty-icon">▣</div>暂无持仓
+    <div v-else class="empty-state" style="padding:36px 24px">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+          <path d="M3.5 9.5h17M9 9.5v10" />
+        </svg>
+      </div>
+      <p class="empty-title">暂无持仓</p>
+      <p class="empty-hint">今天还没有成交。分析出的买入建议会先出现在「信号」里，成交后才会进这张表。</p>
     </div>
   </div>
 </template>

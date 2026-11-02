@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">POSITIONS</div>
+        <div class="page-title">持仓<span class="page-kicker">POSITIONS</span></div>
         <div class="page-subtitle">{{ isSim ? '模拟持仓管理' : '实盘持仓管理 · MySQL' }}</div>
       </div>
       <div style="display:flex;gap:8px">

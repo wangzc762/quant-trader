@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">TRADE</div>
+        <div class="page-title">交易<span class="page-kicker">TRADE</span></div>
         <div class="page-subtitle">手动交易 · {{ isSim ? '模拟账户' : '实盘账户' }}</div>
       </div>
     </div>

@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">ORDERS</div>
+        <div class="page-title">订单<span class="page-kicker">ORDERS</span></div>
         <div class="page-subtitle">{{ isSim ? '模拟成交记录' : '实盘交易记录 · MySQL transactions' }}</div>
       </div>
       <div class="filter-row">

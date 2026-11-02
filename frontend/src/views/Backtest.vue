@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">BACKTEST</div>
+        <div class="page-title">回测<span class="page-kicker">BACKTEST</span></div>
         <div class="page-subtitle">策略回测引擎</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center">

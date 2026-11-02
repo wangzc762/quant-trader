@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">STATISTICS</div>
+        <div class="page-title">统计<span class="page-kicker">STATISTICS</span></div>
         <div class="page-subtitle">{{ isReal ? '实盘每日盈亏统计（MySQL 账户）' : '模拟账户每日盈亏统计（内部 SQLite 台账）' }}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center">

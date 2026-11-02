@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">STRATEGY LAB</div>
+        <div class="page-title">策略实验室<span class="page-kicker">STRATEGY LAB</span></div>
         <div class="page-subtitle">策略工坊 · 因子组合 · 参数寻优</div>
       </div>
     </div>

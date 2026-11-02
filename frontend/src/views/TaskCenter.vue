@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">SCHEDULER</div>
+        <div class="page-title">任务中心<span class="page-kicker">SCHEDULER</span></div>
         <div class="page-subtitle">任务中心 · 调度状态、下一次执行、运行历史与失败原因</div>
       </div>
       <div style="display:flex;gap:var(--qt-space-2)">

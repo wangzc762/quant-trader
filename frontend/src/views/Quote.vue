@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">QUOTE</div>
+        <div class="page-title">行情<span class="page-kicker">QUOTE</span></div>
         <div class="page-subtitle">行情看板 · K线与因子评分</div>
       </div>
       <div class="q-search">

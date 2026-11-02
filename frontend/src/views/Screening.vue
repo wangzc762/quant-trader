@@ -2,7 +2,7 @@
   <div>
     <div class="page-header">
       <div>
-        <div class="page-title">SCREENING</div>
+        <div class="page-title">选股<span class="page-kicker">SCREENING</span></div>
         <div class="page-subtitle">全市场 AI 选股 · 每日盘前自动执行</div>
       </div>
       <div style="display:flex;gap:var(--qt-space-2)">
