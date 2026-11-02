@@ -1579,3 +1579,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 生产验证（8090，`0d60240`）：真实键盘 Tab 落到 `.signal-row` 后 `outline 2px solid rgb(139,132,255)`；程序化 `.focus()` 同样生效；48 次加载无回归。
 - 结论：a11y 这轮从「有 aria」补到「有可见焦点」，键盘用户才能真正用起来。
 - 下一轮优先级：①`frontend/src/components/TodayActions.vue` 的 ↻ 刷新按钮补 `aria-label`；②`hide-md`(≤900)/`hide-tb`(≤1280) 命名统一；③`screening` 行是否也该可聚焦（当前键盘导航走 JS，不聚焦元素）；④明早数据链路三处复查。
+
+
+## 第 49 轮 · analyze（2026-11-02 22:0x）
+
+- 只读诊断：
+  1. `frontend/src/components/TodayActions.vue:7` 的 ↻ 刷新与 `:103` 的 ✕ 关闭都是纯图标按钮、无 `aria-label`（读屏只念「按钮」）。
+  2. `frontend/src/views/Screening.vue:174` 的 `.screen-row` 可点但**不可聚焦**（无 tabindex / aria-expanded），键盘导航只切高亮、不移动焦点 —— 与 Signals 页已修好的模式不一致。
+  3. `frontend/src/views/Settings.vue` 18 个 `v-model.number` 数字框无任何前端校验：填 0 或负数也能点保存，后端才拒。
+  4. `hide-md`(≤900) 与 `hide-tb`(≤1280) 命名混用（前者指宽度档、后者指 tablet）—— 记作下一轮，本轮先不动（会同时改 App.vue/Screening.vue/Signals.vue）。
+- 并行拆分（3 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/components/TodayActions.vue` · 两个图标按钮补 aria-label / aria-busy。
+  - W2 · `frontend/src/views/Screening.vue` · 行加 tabindex/role/aria-expanded + focus-visible 描边，焦点随键盘移动。
+  - W3 · `frontend/src/views/Settings.vue` · 数字字段就地校验（边界抄后端），非法时红字 + 禁保存。
+- 验收口径：`npm test` 68（或更多）；build；`/trade`、`/screening` 键盘 Tab 焦点可见；`/settings` 填 0 出现红字且保存禁用；48 次加载无回归。
