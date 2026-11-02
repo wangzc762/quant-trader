@@ -1641,3 +1641,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W2 · `frontend/src/views/Quote.vue` · 失败态 `evError` + 「更新于 hh:mm:ss」。
   - W3 · `frontend/src/views/Stats.vue` · 复盘快照相对时间，超过 2 天标黄提示重算。
 - 验收口径：`npm test` 78 基线 + build；生产 8090 上用 puppeteer 分别造「可卖 0」「接口 500」「快照过期」三种状态。
+
+
+## 第 52 轮 · optimize + test（2026-11-02 22:5x）
+
+- 三路并行（均已上线 `f65f606`）：
+  1. W1 `frontend/src/views/Trade.vue`：卖出侧补 `sellTouched` + `sellHint`，`available===0` 时明说「可卖 0 股：今日买入的股份 T+1 后才能卖出」；未选持仓/超卖/价格空各有文案。**我改了一处**：worker 把非整手提示统一写成「数量需为 100 的整数倍」，但后端 `backend/engine/paper.py:33` 的 `_round_lot` 对买卖都生效（150 股只成交 100 股），而实盘 `real_account.validate_quantity` 只要求正整数（零股卖出合法）——所以收窄成只在模拟盘提示「模拟盘按整手成交：150 股只会成交 100 股」，实盘不提示。
+  2. W2 `frontend/src/views/Quote.vue`：`evError` 错误态（`catch` 不再吞异常，且 `r.ok===false` 也报「HTTP 500」）；成功时显示「更新于 hh:mm:ss」。判序 loading → error → 空 → 列表。
+  3. W3 `frontend/src/views/Stats.vue`：复盘卡加「快照 N 分钟/小时/天前」，严格 >2 天转 `--qt-warn` 并追加「（超过 2 天，建议重算）· 16:20 盘后任务自动重算」；`computed_at` 是 naive 时间，按 +08:00 解析，与 `signal_review._snapshot_expired` 同口径。
+- 生产验证（8090，`f65f606`）：
+  - `/stats` 真实快照显示「快照 6 小时前」中性色；拦截 `/api/signals/review` 造 3 天前 → 「快照 3 天前（超过 2 天，建议重算）· 16:20 盘后任务自动重算」，颜色 `rgb(240,171,60)`。
+  - `/quote` 拦截 `/api/bars/*` 返回 500 → 「因子评估失败：HTTP 500」红色（此前会误报「暂无因子数据」）。
+  - `/trade` 拦截 `/api/portfolio` 造「512480 300 股 available=0」→ 选中后显示「可卖 0 股：今日买入的股份 T+1 后才能卖出」。
+- 回归：`npm test` 78 pass / 0 fail；build 7.22s。
+- 下一轮优先级：①`/trade` 卖出成功后的提示重置（现在卖完 `sell.code` 清空、提示会回到「请先选择要卖出的持仓」，略吵）；②把「宽度矩阵 + 三态」这些探针整理成一份 `docs/dev-notes.md`（探针不入库，但口径值得记）；③明早 07:30/08:20/08:50 三处数据链路复查。
