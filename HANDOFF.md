@@ -1,26 +1,24 @@
-# 交接说明（2026-11-02 11:2x 更新）
+# 交接说明（2026-11-02 11:3x 更新）
 
-## 进行中：前端整站改版 v3（分支 `ui/v3`，未合并）
+## 前端整站改版 v3「墨蓝工作台」（已合并、已上生产）
 
-- 用户 11-02 的要求：「大改前端页面、整体设计风格都要改」，并且**在改完、确认之前不要合并**。
-  因此这一版只放在分支 `ui/v3` 上，生产 8090 仍是旧皮肤。
-- 预览地址：`http://192.168.2.37:8091`（服务器上 `docker run --network quant-net -p 8091:80 quant-frontend:ui3`，
-  `/api` 反代到同一套后端，就是生产数据）。重建方式：
-  `git reset --hard origin/ui/v3 && docker build --build-arg QT_CODE_VERSION=ui3 -t quant-frontend:ui3 ./frontend`，
-  再 `docker rm -f quant-frontend-ui3 && docker run -d --name quant-frontend-ui3 --network quant-net -p 8091:80 quant-frontend:ui3`。
-- 设计方向「墨蓝工作台」：暗色 `#0a0d13` 底 + `#10151f` 卡片 + 靛紫 `#8b84ff` 强调（亮色 `#f5f6f9`/`#fff`/`#635bff`）；
+- 用户 11-02 的要求：「大改前端页面、整体设计风格都要改」，先只在分支 `ui/v3` 上做；**11:20 用户确认后合并**
+  到 main（快进，`d8f36fe..ff2ece3`）并重建了生产 frontend，8090 现在是新皮肤。
+- 设计：暗色 `#0a0d13` 底 + `#10151f` 卡片 + 靛紫 `#8b84ff` 强调（亮色 `#f5f6f9`/`#fff`/`#635bff`）；
   侧栏 248px 分组导航、顶栏 58px 毛玻璃、卡片 18px 圆角、页头改「中文标题 + 英文小标」、按钮/表格/标签统一。
-- 改动面：`frontend/src/styles/tokens.css` 重写；`App.vue` 末尾一层 v3 覆盖；`StatCard.vue` 重做；16 个视图/组件的
-  琥珀色与 rgba 白描边换成 token/`color-mix`；`useChartPalette.js` 与 `RealChart.vue` 改靛紫；空状态统一成圆章图标；
-  低置信度不再用红色（会跟涨色撞）。
-- 验证：13 页 × 暗/亮 × 1600/390 无横向溢出、无 JS 报错；截图在 `D:\project\quant-trader\.shots\v3\`。
-- 待办：①等用户点头后合并 `ui/v3` → main 并重建生产 frontend；②合并前还要跑一次容器全量测试（后端没动，
-  但 `frontend` 的 `npm run build` 与产物大小要确认）；③`tokens.css` 里去掉了旧变量名（`--amber`/`--text-dim` 等仍由
-  `App.vue` 的兼容层映射），合并后要再 grep 一遍没人再直接引用旧值。
+- 改动面：`frontend/src/styles/tokens.css` 重写；`App.vue` 末尾一层 v3 覆盖（旧选择器保留，兼容层把
+  `--amber`/`--text-dim` 等映射到新 token）；`StatCard.vue` 重做；16 个视图/组件的琥珀色与 rgba 白描边换成 token/
+  `color-mix`；`useChartPalette.js` 与 `RealChart.vue` 改靛紫；空状态统一成圆章图标；低置信度不再用红色。
+- 验证：`Ran 1933 tests / OK (skipped=24)`；13 页 × 暗/亮 × 1600/390 无横向溢出、无 JS 报错；生产 8090 实测
+  `--qt-accent=#8b84ff`、卡片 `18px`、页面标题「总览 DASHBOARD」。截图在 `D:\project\quant-trader\.shots\v3\`。
+- 预览站 `http://192.168.2.37:8091`（容器 `quant-frontend-ui3`）还留着，当作下一版改动的 staging；
+  重建命令见 git 历史里的脚注，或：`docker build --build-arg QT_CODE_VERSION=<sha> -t quant-frontend:ui3 ./frontend`。
+- 注意：`tokens.css` 的变量名变了（`--qt-*`），老页面里若还写死 `#f0a500`/`rgba(255,255,255,…)` 会显旧；
+  改新页面时统一用 token。
 
 ## 现状
 - 生产：`192.168.2.37`，HEAD 以服务器 `git rev-parse HEAD` 为准（本文档提交后还会前移）；
-  镜像 backend/scheduler = `60ee0ca`，frontend = `88400cb`。四容器 healthy，`/health/ready` 全 ok，活跃告警 0。
+  镜像 backend/scheduler = `60ee0ca`，frontend = `ff2ece3`（v3 改版）。四容器 healthy，`/health/ready` 全 ok。
 - 本轮自 `0bfb83f` 起共 150 个提交：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
