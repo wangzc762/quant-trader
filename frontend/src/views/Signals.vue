@@ -52,7 +52,7 @@
           <th data-tip="股票代码">代码</th>
           <th data-tip="股票/基金名称">名称</th>
           <th data-tip="AI 给出的操作建议">信号</th>
-          <th class="hide-sm" data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
+          <th class="hide-sm hide-md" data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
           <th class="hide-sm" data-tip="风险评分（0-1），越低风险越小">风险</th>
           <th class="hide-sm hide-tb" data-tip="AI 预测的合理目标价格">目标价</th>
           <th data-tip="结合选股、AI和资金风控后的最终执行建议">最终建议</th>
@@ -66,7 +66,7 @@
               <td class="num amber">{{ s.stock_code }}</td>
               <td style="max-width:80px" :data-tip="`${s.candidate_name || s.holding_name || ''}${s.instrument_type ? ' · ' + typeLabel(s.instrument_type) : ''}`">{{ s.candidate_name || s.holding_name || '-' }}</td>
               <td><span :class="actionTag(s.action)" class="tag">{{ s.action }}</span></td>
-              <td class="hide-sm">
+              <td class="hide-sm hide-md">
                 <div class="conf-wrap" :data-tip="`置信度 ${(s.confidence*100).toFixed(0)}%：${confHint(s.confidence)}`">
                   <div class="mini-bar"><div class="mini-fill" :style="{width:(s.confidence*100)+'%',background:confColor(s.confidence)}"></div></div>
                   <span class="num" style="font-size:var(--qt-fs-xs)">{{ (s.confidence*100).toFixed(0) }}%</span>
