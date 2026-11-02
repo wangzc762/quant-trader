@@ -568,6 +568,10 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
     30 样本 + 20 正样本。要训练就多跑长区间回测让止损/止盈触发（10-30 的 05-06～10-23
     那篇 +4.15%、回撤 9.35%、7 笔卖出就是样本）。训练后 `umpire_model.joblib` 才有内容，
     裁决才会真的 VETO。
+15. **裁判 payload 缺 `probability`**：未训练时台账存的是 `{"available": false, "verdict":
+    "unavailable", "reason": "裁判模型未训练…"}`，没有 `probability` 字段。前端已兜住（`d01d5c0`/
+    `01cfbdb`：缺失时显示「放行/否决」，`unavailable` 显示「不可用」），但后端落库时应显式写
+    `probability: null`，否则每个新消费者都要自己猜。改动点在 `backend/scheduler.py` 的 umpire 写入处。
 15. **首页实盘 5 卡在 1025–1280 贴边界**：列宽约 177px、文本盒约 141px，8 位金额可能裁 1–2px；
     目前只把 `.stat-value` 降到 19px。真出问题就把 `@media (min-width:1025px)` 的下界抬到 1100，
     或把「可用资金/总资产」这类长数字改成分行。
