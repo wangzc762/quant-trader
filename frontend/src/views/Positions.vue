@@ -28,8 +28,8 @@
         <table class="data-table" v-if="isSim && positions.length">
           <thead><tr>
             <th data-tip="股票代码">代码</th><th data-tip="股票/基金名称">名称</th><th data-tip="持有股数">持仓量</th>
-            <th data-tip="T+1规则下可卖出股数">可卖量</th><th data-tip="平均成本价">成本价</th>
-            <th data-tip="当前市场价格">现价</th><th data-tip="当前持仓总市值">市值</th>
+            <th data-tip="T+1规则下可卖出股数">可卖量</th><th class="c-opt" data-tip="平均成本价">成本价</th>
+            <th class="c-opt" data-tip="当前市场价格">现价</th><th class="c-opt" data-tip="当前持仓总市值">市值</th>
             <th data-tip="浮动盈亏">盈亏</th>
           </tr></thead>
           <tbody>
@@ -42,12 +42,14 @@
                 </td>
                 <td>{{ pos.stock_name || '-' }}</td>
                 <td class="num">{{ pos.quantity }}</td>
-                <td class="num" :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
+                <td class="num" :data-tip="t1Tip(pos)">
                   {{ pos.available }}
+                  <span v-if="t1Locked(pos)" class="t1-note"
+                    :class="{ 't1-frozen': !t1IsToday(pos) }">{{ t1Note(pos) }}</span>
                 </td>
-                <td class="num">{{ pos.cost_price.toFixed(2) }}</td>
-                <td class="num">{{ pos.current_price.toFixed(2) }}</td>
-                <td class="num">{{ fmt(pos.market_value) }}</td>
+                <td class="num c-opt">{{ pos.cost_price.toFixed(2) }}</td>
+                <td class="num c-opt">{{ pos.current_price.toFixed(2) }}</td>
+                <td class="num c-opt">{{ fmt(pos.market_value) }}</td>
                 <td>
                   <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
                   <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
@@ -165,6 +167,28 @@ function toggle(code) {
   expanded.value = expanded.value === c ? null : c
 }
 
+/* ── T+1 可卖说明 ─────────────────────────────────────────────
+   available < quantity 不是「冻结故障」，而是 T+1：今天买入的那部分要等到
+   下一个交易日才能卖，差额 quantity - available 就是还没解锁的股数。
+   buy_date 后端记的是「最新一笔买入日」（加仓时会更新），所以只有它等于今天
+   才能说「今日买入」；更早或没有记录时只写「T+1 冻结中」，不能谎称今天买的。 */
+const todayIso = () => {
+  const d = new Date()
+  const p2 = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`
+}
+const t1Locked  = pos => Math.max((pos.quantity || 0) - (pos.available || 0), 0)
+const t1IsToday = pos => !!pos.buy_date && String(pos.buy_date).slice(0, 10) === todayIso()
+const t1Note    = pos => !t1Locked(pos) ? ''
+  : t1IsToday(pos) ? `今日买入 ${t1Locked(pos)} 股，明日可卖` : 'T+1 冻结中'
+const t1Tip     = pos => {
+  const locked = t1Locked(pos)
+  if (!locked) return '全部可卖'
+  return t1IsToday(pos)
+    ? `买入日 ${String(pos.buy_date).slice(0, 10)}，这 ${locked} 股按 T+1 明日才可卖`
+    : `买入日 ${pos.buy_date || '未知'}，可卖 ${pos.available}/${pos.quantity} 股，T+1 解锁尚未生效`
+}
+
 onMounted(() => { store.fetch(); loadReal() })
 
 // 后端每次价格同步时自动刷新实盘持仓（保留当前模块过滤）
@@ -236,6 +260,15 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 .row-click:hover { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .row-click.open { background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
 .row-caret { display:inline-block;width:12px;color:var(--text-dim);font-size:10px; }
+/* 「可卖」下面的 T+1 说明：今日买入按规则明日才可卖，是正常规则不是异常，
+   所以走三级文字色、不上红；只有买日更早却还没解锁（调度/数据异常）才用 warn。 */
+.t1-note {
+  display:block;margin-top:2px;max-width:76px;
+  white-space:normal;              /* 盖掉窄屏 .data-table 的 nowrap，别把「可卖」列撑宽 */
+  font-family:var(--qt-font-ui);font-size:var(--qt-fs-2xs);font-weight:400;
+  line-height:1.35;letter-spacing:0;color:var(--qt-text-3);font-variant-numeric:tabular-nums;
+}
+.t1-note.t1-frozen { color:var(--qt-warn); }
 .row-chart > td { padding:10px 16px 14px !important;background:var(--bg); }
 /* 窄屏下表格自身要横滚，图会跟着被拉到表格那么宽（900px+），得侧滑才看得见。
    用 sticky 把图钉在视口内，随表格横滚保持可见。 */
@@ -245,5 +278,8 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 @media (max-width:640px) {
   .row-chart > td { padding:8px !important; }
   .row-chart > td > * { width:calc(100vw - 40px); }
+  /* 手机上收起成本/现价/市值三列（列还在，只是不渲染）：给「可卖」里的 T+1
+     说明腾宽度，也让盈亏列留在 390px 视口内。与其它页的 .c-opt 做法一致。 */
+  .c-opt { display:none; }
 }
 </style>

@@ -71,24 +71,24 @@
       <div class="table-wrap" v-else-if="!isSim && items.length">
       <table class="data-table">
         <thead><tr>
-          <th data-tip="交易日期">日期</th><th>分类</th><th data-tip="股票/ETF代码">代码</th>
-          <th data-tip="名称">名称</th><th data-tip="交易方向">方向</th>
+          <th data-tip="交易日期">日期</th><th class="c-opt">分类</th><th data-tip="股票/ETF代码">代码</th>
+          <th class="c-opt" data-tip="名称">名称</th><th data-tip="交易方向">方向</th>
           <th data-tip="交易价格（元/份）">价格</th><th data-tip="交易数量">数量</th>
           <th data-tip="交易金额（元）">金额</th><th data-tip="手续费（元）">手续费</th>
-          <th data-tip="备注">备注</th>
+          <th class="c-opt" data-tip="备注">备注</th>
         </tr></thead>
         <tbody>
           <tr v-for="t in items" :key="t.id">
             <td class="num" style="font-size:12px;color:var(--text-dim)">{{ t.purchase_date }}</td>
-            <td><span class="tag tag-hold" style="font-size:10px">{{ t.module }}</span></td>
-            <td class="num amber">{{ t.stock_code || '-' }}</td>
-            <td style="font-size:13px">{{ t.stock_name || '-' }}</td>
+            <td class="c-opt"><span class="tag tag-hold" style="font-size:10px">{{ t.module }}</span></td>
+            <td class="num amber">{{ t.stock_code || '-' }}<span v-if="t.stock_name" class="name-inline">{{ t.stock_name }}</span></td>
+            <td class="c-opt" style="font-size:13px">{{ t.stock_name || '-' }}</td>
             <td><span :class="t.trans_type==='buy'?'tag-buy':'tag-sell'" class="tag">{{ t.trans_type==='buy'?'买入':'卖出' }}</span></td>
             <td class="num">{{ t.price ? `¥${t.price.toFixed(4)}` : '-' }}</td>
             <td class="num">{{ t.quantity ?? '-' }}</td>
             <td class="num">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
             <td class="num" style="color:var(--text-dim)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
-            <td style="font-size:12px;color:var(--text-dim)">{{ t.notes || '-' }}</td>
+            <td class="c-opt" style="font-size:12px;color:var(--text-dim)">{{ t.notes || '-' }}</td>
           </tr>
         </tbody>
       </table>
@@ -175,6 +175,8 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 .cell-time { color:var(--qt-text-3);font-size:12px;white-space:nowrap; }
 .cell-dim { font-size:11px;color:var(--qt-text-3); }
 .cell-note { font-size:12px;color:var(--qt-text-3);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+/* 桌面端名称是独立列；手机上该列收起，名称改挂在代码下方 */
+.name-inline { display:none; }
 .date-input { background:var(--qt-surface-2);border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);padding:0 12px;height:36px;color:var(--qt-text);font-family:var(--font-num);font-size:13px;outline:none;transition:border-color .2s;cursor:pointer; }
 .date-input:focus { border-color:var(--qt-accent); }
 .date-input::-webkit-datetime-edit { color:var(--qt-text); }
@@ -185,8 +187,15 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 @media (max-width: 640px) {
   .filter-stack { align-items:stretch; }
   .filter-row { justify-content:flex-start; }
-  /* 手机上备注/费用两列没有信息量，藏掉让表格正好放下 */
+  /* 手机上分类/备注没有信息量，名称与代码重复：三列都藏掉；
+     只剩 7 列仍放不下，名称改挂在代码下方 */
   .c-opt { display:none; }
+  .name-inline {
+    display:block;max-width:72px;margin-top:2px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    font-size:10px;line-height:1.2;font-weight:400;font-family:var(--qt-font-ui);
+    color:var(--qt-text-3);
+  }
   .cell-time { font-size:11px; }
 }
 </style>

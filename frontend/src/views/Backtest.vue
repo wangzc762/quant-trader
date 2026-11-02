@@ -207,8 +207,8 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>日期</th><th>代码</th><th>方向</th><th>价格</th>
-                <th class="c-opt">数量</th><th>金额</th><th>盈亏</th><th class="c-opt">持仓天数</th><th class="c-opt">原因</th>
+                <th>日期</th><th>代码</th><th>方向</th><th class="c-opt">价格</th>
+                <th class="c-opt">数量</th><th class="c-opt">金额</th><th>盈亏</th><th class="c-opt">持仓天数</th><th class="c-opt">原因</th>
               </tr>
             </thead>
             <tbody>
@@ -217,9 +217,9 @@
                 <td class="mono">{{ o.date }}</td>
                 <td class="mono">{{ o.code }}</td>
                 <td>{{ o.action }}</td>
-                <td class="mono">{{ o.price }}</td>
+                <td class="mono c-opt">{{ o.price }}</td>
                 <td class="mono c-opt">{{ o.quantity }}</td>
-                <td class="mono">{{ o.amount?.toLocaleString() }}</td>
+                <td class="mono c-opt">{{ o.amount?.toLocaleString() }}</td>
                 <td class="mono" :class="o.pnl > 0 ? 'c-up' : o.pnl < 0 ? 'c-down' : ''">{{ o.pnl != null ? o.pnl.toFixed(2) : '' }}</td>
                 <td class="mono c-opt">{{ o.hold_days ?? '' }}</td>
                 <td class="c-opt">{{ o.reason || (o.score ? `评分${o.score}` : '') }}</td>
@@ -613,7 +613,7 @@ const drawdownOption = computed(() => {
 
 .table-wrap { overflow-x:auto;max-height:500px;overflow-y:auto; }
 @media (max-width:640px) {
-  /* 手机上回测三种表都只留核心列，避免 600~800px 的横向拖动 */
+  /* 手机上回测三种表都只留核心列（成交明细留 日期/代码/方向/盈亏），避免横向拖动 */
   .c-opt { display:none; }
   .data-table th, .data-table td { padding:6px 8px; }
   .table-wrap { max-height:none; }

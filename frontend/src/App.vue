@@ -986,4 +986,11 @@ a { text-decoration:none; color:inherit; }
   /* 顶栏在手机上还留着桌面的 32px 内边距，等于白丢 40px 宽度 */
   .topbar { padding: 8px 14px; gap: 8px; }
 }
+
+/* v3 覆盖块在第 928 行，源序晚于 640px 媒体查询，同特异性把手机端单元格
+   内边距压回 13px 16px —— 全站表格因此在 390px 下各多出 16px。用更晚的
+   源序把它修正回来。 */
+@media (max-width: 640px) {
+  .data-table th, .data-table td { padding: 6px 8px; }
+}
 </style>
