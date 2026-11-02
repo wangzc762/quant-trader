@@ -1468,3 +1468,34 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 生产 MySQL 无持仓，实盘卖出下拉只能靠代码路径核对：`frontend/src/views/Trade.vue:372-377` 把 `realHoldings` 映射成 `{code: stock_code, name: stock_name||code, quantity: count, available: count, cost: avg_cost, price: current_price, pnlPct: change_pct||0}`，字段与 `backend/api/routes.py` 的 `/mysql/real-portfolio` 返回一致（`holdings[*].stock_code/count/avg_cost/current_price/change_pct`）。
 - 因此第 42 轮发现的那处 `name` 缺陷只影响模拟盘（实盘本来就用 `stock_name`）。
 - 下一轮优先级保持：①实盘卖出路径有真实持仓后再验；②选股键盘导航的排序假设；③统计页折叠状态是否跨 tab 保留。
+
+
+## 第 43 轮 · analyze（2026-11-02 21:2x）
+
+### 只读诊断（真实数据）
+- 中等宽度（1024/1100/1280）逐页量表格：`docW` 都等于视口、没有页面级横滚；但**表格自身在容器内横滑**：
+  - `/screening`：1024 下表格 852px / 容器 694px，1100 下 852/770，1280 下 998/950；
+  - `/signals`：1024 下 869/694，1100 下 869/770，1280 下 1000/950；
+  - `/backtest`、`/stats` 三档都恰好放下（694/694、770/770、950/950）。
+  → 现有断点只有 `hide-md`（≤900）与 `hide-sm`（≤640），**1024–1280 这一档没有任何列裁剪规则**，所以笔记本上这两张表要横滑。
+- `/backtest` 指标卡与历史表直接拼 `%`：`frontend/src/views/Backtest.vue:165/169/173/181`、`:260-264`、`:292-293` 都是 `{{ result.metrics.total_return }}%` 这种裸输出，后端 `metrics` 是百分数值（可能是 4.152345…），会出现一长串小数；本轮把它收到 `fmtPct(x/100, 2)`。
+- `/logs` 的搜索跳转是 `scrollIntoView({block:'center',behavior:'auto'})`（`frontend/src/views/Logs.vue:250`），而行是 `content-visibility:auto`（`:485`）；跳转到窗口外较早的命中时，行高是 `contain-intrinsic-size` 估算的，落点可能偏。→ 本轮不改，留给 optimize 之后验证（先记进待办，不猜）。
+- `/stats` 折叠状态 `secOpen` 是组件内 `ref`（`Stats.vue:333`），路由切走即复位；跨 tab 回来会全部展开。
+
+### 本轮选定
+1. 给 1024–1280 加一档「表格页不横滑」的列裁剪：新增全局 `.hide-tb`（≤1280 隐藏），并把它用在 `/screening`、`/signals` 的次要列上。
+2. `/stats` 折叠状态持久化到 `sessionStorage`（同一个 tab 内切页再回来保持上次的收起/展开）。
+3. `/backtest` 指标卡与历史表的 `%` 统一到 `fmtPct`（顺带把胜负色 class 判据保留）。
+
+### 并行拆分（4 个 worker，文件互不重叠）
+- 我（主代理串行） · `frontend/src/App.vue` · 加 `@media (max-width:1280px){ .hide-tb{display:none!important} }`（放在现有 `hide-md` 之前，600 行附近），与 `hide-sm/hide-md/hide-xs` 同一套命名。
+- W1 · `frontend/src/views/Screening.vue` · 给「成交额、量比、市盈率、市净率、总市值」五列的 `<th>`/`<td>` 加 `hide-tb`（现有 `hide-sm hide-md` 保留，叠加即可）；交付 1024/1100 下 `tableScrollW <= tableW`。
+- W2 · `frontend/src/views/Signals.vue` · 给「目标价、摘要」加 `hide-tb`（风险列视剩余宽度决定），交付同上口径。
+- W3 · `frontend/src/views/Stats.vue` · `secOpen` 初值从 `sessionStorage['qt.stats.sec']` 读、`toggleSect` 写回；`aria-expanded` 与 `v-show` 不变；不引入新的依赖。
+- W4 · `frontend/src/views/Backtest.vue` · 指标卡与历史表的裸 `%` 改 `fmtPct(v/100, 2)`（`v` 为后端百分数），保留 `c-up/c-down` 判断与 `hide-xs/c-opt`。
+
+### 验收口径（test 相位）
+- 1024/1100/1280/1600 四档：`/screening`、`/signals` 的 `tableScrollW <= tableW + 1`，`docW == 视口`；`/backtest`、`/stats` 不回归。
+- `cd frontend && npm test` 全绿、`npm run build` 通过；`sweep36.js` 48 次加载 `bad=[]`。
+- `/stats` 折叠后路由切走再回来，`#review-type-body` 仍为 `display:none`（sessionStorage 生效）；新开 tab 则默认全展开。
+- `/backtest` 指标卡不再出现长小数（如 `4.152345%`），统一两位。
