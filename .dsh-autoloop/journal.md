@@ -1305,3 +1305,21 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - `/logs` 的 `content-visibility` 与搜索高亮在 5000 行窗口下的滚动精度（现在 1500 行一页，翻页后才到 3000+）。
 - `/backtest` 回测结果表在 1100 宽下的列宽分布（目前只在 390/1600 验过）。
 - 数据链路（明早）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前并行度 8 的耗时与 429。
+
+
+## 第 35 轮 · analyze / optimize / test（2026-11-02 20:00）
+
+- **analyze**：图表 tooltip/轴标签/指标卡里还有 `toFixed` 与手写 `'¥' + n.toLocaleString()`（PieChart、RealChart、Backtest、Positions），同一个百分比在不同页面位数各异（1 位/0 位混用）；`Positions.vue` 里 T+1 判定（`t1Locked/t1IsToday/t1Note`）是视图内的 9 行纯逻辑，既测不到也复用了不了。
+- **optimize**（3 路并行，文件互不重叠）：
+  - A `frontend/src/components/charts/PieChart.vue`、`frontend/src/components/charts/RealChart.vue`：轴/提示/指标全部改 `fmtNum/fmtMoney/fmtPct`，删本地 `'¥'` 拼接。
+  - B `frontend/src/views/Backtest.vue`：裁判三连（胜率/准确率/否决阈值）与成交明细金额、盈亏、toast 改 `fmtPct/fmtNum/fmtMoney`；`toFixed(0)` 统一为 1 位小数（52% → 52.3%）。`veto_threshold` 量纲经 `backend/engine/umpire.py:183` 与 `backend/api/routes.py:1310` 核实为 0–1 比例，`fmtPct` 正确。
+  - C `frontend/src/views/Positions.vue` + 新建 `frontend/src/utils/position.js` + `frontend/tests/position.test.js`：把 `t1Locked/t1IsToday/t1Note` 抽成纯函数（本地时区拼日期，避免 `toISOString` 在东八区 0–8 点差一天），视图只留 `t1Tip` 文案；10 条单测覆盖 `available>quantity`、无 `buy_date`、字符串数量、注入 today 等边界。行为口径未变（`t1Note` 无冻结仍返回空串，模板 `v-if` 不渲染）。
+- **test**：
+  - `cd frontend && npm test` → `tests 31 / pass 31 / fail 0`。
+  - `npm run build` → `index-Je615AI5.js 190.49 kB`，`✓ built in 7.22s`。
+  - 部署 `eba8652` 后 8090 实测（`verify35.js`，拦截 `/api/portfolio` 注入持仓）：
+    - 今日买入：单元格「今日买入 400 股，明日可卖」，悬浮「买入日 2026-11-02，这 400 股按 T+1 明日才可卖」；
+    - 7 天前：单元格「T+1 冻结中」，悬浮「买入日 2026-10-26，可卖 600/1000 股，T+1 解锁尚未生效」——与改前文案逐字一致；
+    - `/`、`/positions` 的 canvas 都在（1 个）、`/stats` 空态 0 个 canvas、三页 `pageerror=[]`、`docW=1600` 无溢出；
+    - `/backtest` 正常渲染结果表，无 500。
+- **下一轮优先级**：①`/backtest` 指标卡与历史表仍手拼 `%`（本轮范围外）；②`/dashboard` 的 `TodayActions` 余额文案与 `format.js` 口径再对一遍；③`/orders` 表头「成交价」与 `/positions` 的「现价」是否统一 3 位小数；④给 `format.js` 的 `fmtPct` 默认参数补一条单测（当前只测了显式 1 位）。
