@@ -796,4 +796,151 @@ a { text-decoration:none; color:inherit; }
 
 @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
 @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.4} }
+
+/* ════════════════════════════════════════════════════════════
+   设计 v3（2026-11-02）：墨蓝工作台。这一层压在旧样式之后，
+   只改「骨架 + 通用件」的观感，不改任何选择器的语义，
+   所以每个页面不用动也能整体换成新风格。
+   ════════════════════════════════════════════════════════════ */
+
+/* 背景：一层很淡的品牌光，暗色下只剩一点点 */
+.bg-grid {
+  background:
+    radial-gradient(1200px 620px at 6% -12%, var(--qt-accent-bg), transparent 62%),
+    radial-gradient(900px 520px at 102% 112%, rgba(34, 195, 221, .06), transparent 60%);
+}
+
+/* 侧栏：更宽一点，底色和页面分开，靠一条细线切 */
+.sidebar {
+  width: 248px;
+  background: var(--qt-bg-card);
+  border-right: 1px solid var(--qt-line);
+  padding: 6px 0 0;
+}
+.logo { padding: 20px 20px 18px; gap: 12px; }
+.logo-icon {
+  width: 38px; height: 38px; border: none; color: #fff;
+  background: var(--qt-brand-grad);
+  box-shadow: 0 8px 20px -10px var(--qt-accent);
+}
+.logo-icon svg { width: 21px; height: 21px; stroke-width: 1.7; }
+.logo-title { font-family: var(--qt-font-ui); font-size: 16px; font-weight: 650; letter-spacing: .16em; }
+.logo-sub { font-size: 9px; letter-spacing: .34em; color: var(--qt-text-3); }
+
+/* 模式切换：嵌入式分段，选中是「白胶囊」而不是描边 */
+.mode-switcher {
+  margin: 0 16px 14px; padding: 3px; gap: 2px;
+  background: var(--qt-bg-sunken); border: 1px solid var(--qt-line-soft);
+  border-radius: 11px;
+}
+.mode-btn { padding: 7px 0; border-radius: 9px; font-size: 12px; letter-spacing: .04em; }
+.mode-btn.active {
+  background: var(--qt-bg-card); color: var(--qt-text-1);
+  box-shadow: 0 1px 2px rgba(13,18,32,.08), 0 0 0 1px var(--qt-line);
+}
+[data-theme="dark"] .mode-btn.active { background: var(--qt-bg-elev); }
+
+/* 导航 */
+.nav-menu { padding: 2px 12px 14px; }
+.nav-group + .nav-group { margin-top: 18px; }
+.nav-group-label {
+  font-family: var(--qt-font-ui); font-size: 10px; font-weight: 600;
+  letter-spacing: .16em; opacity: .62; padding: 6px 10px 8px;
+}
+.nav-item {
+  height: 40px; gap: 11px; padding: 0 11px; border-radius: 11px;
+  font-size: 13px; color: var(--qt-text-2);
+}
+.nav-item:hover { background: var(--qt-hover); color: var(--qt-text-1); }
+.nav-item.active {
+  color: var(--qt-accent); background: var(--qt-accent-bg-strong);
+  font-weight: 600;
+}
+.nav-item.active::before {
+  left: -12px; width: 3px; top: 10px; bottom: 10px;
+  border-radius: 0 3px 3px 0; background: var(--qt-accent);
+}
+.nav-icon { width: 17px; height: 17px; stroke-width: 1.7; }
+.sidebar-footer { border-top: 1px solid var(--qt-line-soft); padding: 12px 18px; }
+
+/* 顶栏：更扁、更安静 */
+.topbar {
+  min-height: 58px; padding: 9px 32px; gap: 10px;
+  border-bottom: 1px solid var(--qt-line);
+  background: color-mix(in srgb, var(--qt-bg-page) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(1.15);
+}
+.mode-badge {
+  padding: 5px 12px; border-radius: 9px; font-size: 12px; font-weight: 600;
+  letter-spacing: .02em; background: var(--qt-surface); border: 1px solid var(--qt-line);
+}
+.topbar.sim .mode-badge { background: var(--qt-info-bg); color: var(--qt-info); border-color: transparent; }
+.topbar.real .mode-badge { background: var(--qt-down-bg); color: var(--qt-down); border-color: transparent; }
+.mode-hint { font-size: 11.5px; letter-spacing: .01em; }
+
+/* 内容区：留白加大，页宽收一点，读起来不散 */
+.main-area > :last-child { padding: 30px 40px 56px; max-width: 1640px; }
+
+/* 页头：标题不再用窄体大字号，改成「墨色标题 + 等宽副标题」 */
+.page-header { align-items: center; margin-bottom: 24px; }
+.page-title {
+  font-family: var(--qt-font-ui); font-size: 25px; font-weight: 650;
+  letter-spacing: -.01em; color: var(--qt-text-1); line-height: 1.1;
+}
+.page-subtitle {
+  font-size: 12px; letter-spacing: .02em; margin-top: 6px;
+  color: var(--qt-text-3); font-family: var(--qt-font-ui);
+}
+
+/* 卡片：描边压细、圆角加大、阴影只留一层极淡的 */
+.card {
+  background: var(--qt-bg-card);
+  border: 1px solid var(--qt-line);
+  border-radius: 18px;
+  box-shadow: var(--qt-shadow-card);
+}
+.card-header {
+  padding: 15px 20px; font-family: var(--qt-font-ui); font-size: 12px;
+  font-weight: 600; letter-spacing: .02em; text-transform: none;
+  color: var(--qt-text-2); border-bottom: 1px solid var(--qt-line-soft);
+}
+.card-body { padding: 20px; }
+
+/* 按钮：更小一点的字、更方的圆角；主按钮用品牌渐变 */
+.btn { height: 34px; padding: 0 14px; border-radius: 10px; font-size: 12.5px; font-weight: 550; letter-spacing: .01em; }
+.btn-primary { background: var(--qt-accent-grad); box-shadow: 0 10px 22px -14px var(--qt-accent); }
+.btn-primary:hover { filter: brightness(1.05); transform: translateY(-1px); }
+.btn-ghost { background: var(--qt-bg-card); border: 1px solid var(--qt-line); color: var(--qt-text-2); }
+.btn-ghost:hover { border-color: var(--qt-accent-border-strong); color: var(--qt-accent); background: var(--qt-accent-bg-weak); }
+.btn-sm { height: 28px; border-radius: 8px; }
+
+/* 表格：表头小号大写、行高一点、悬停用品牌色很淡的一层 */
+.data-table th {
+  font-family: var(--qt-font-ui); font-size: 10.5px; font-weight: 600;
+  letter-spacing: .1em; color: var(--qt-text-3); padding: 12px 16px;
+  border-bottom: 1px solid var(--qt-line);
+}
+.data-table td { padding: 13px 16px; font-size: 13px; border-bottom: 1px solid var(--qt-line-soft); }
+.data-table tbody tr:hover td { background: var(--qt-accent-bg-weak); }
+.data-table .num, .num { letter-spacing: -.01em; }
+
+/* 标签：从等宽小字改成紧凑胶囊 */
+.tag {
+  border-radius: 7px; padding: 2.5px 8px; font-size: 10.5px;
+  font-family: var(--qt-font-ui); font-weight: 600; letter-spacing: .02em;
+}
+
+/* 网格间距跟着加大 */
+.grid-2, .grid-3, .grid-4 { gap: 18px; }
+
+/* 滚动条更细更淡 */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--qt-surface-3); border-radius: 8px; }
+::-webkit-scrollbar-thumb:hover { background: var(--qt-accent-border); }
+
+@media (max-width: 640px) {
+  .page-title { font-size: 21px; }
+  .main-area > :last-child { padding: 18px 14px 80px; }
+  .card-header { font-size: 11.5px; }
+}
 </style>

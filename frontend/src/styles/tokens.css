@@ -1,7 +1,7 @@
-/* 设计基座 v2（2026-10-28）：全局 token —— 组件只准用 var()，不再各写一遍颜色和间距。
-   两套主题：:root 是亮色值，[data-theme="dark"] 覆盖成暗色值（默认暗色由 stores/theme.js 挂到 <html>）。
-   v2 的变化：暗色底从"琥珀描边的终端感"改成中性石板灰，琥珀只留给强调与激活态；
-   卡片改大圆角 + 柔和阴影；表格、标签、按钮的尺寸与层级统一到这一套 token。 */
+/* 设计基座 v3（2026-11-02）：整体视觉换血。
+   风格从「琥珀终端」改成「墨蓝工作台」：中性冷底 + 唯一强调色（靛紫 #635BFF），
+   卡片更大留白、描边更细、阴影更淡；数字统一等宽 + tabular-nums，避免刷新跳动。
+   组件只准用 var()；两套主题：:root 亮色，[data-theme="dark"] 覆盖暗色。 */
 :root {
   /* 间距 */
   --qt-space-1: 4px;
@@ -13,15 +13,15 @@
   --qt-space-7: 48px;
 
   /* 圆角 / 阴影 */
-  --qt-radius-2xs: 3px;
-  --qt-radius-xs: 5px;
-  --qt-radius-sm: 8px;
-  --qt-radius-md: 12px;
-  --qt-radius-lg: 16px;
-  --qt-radius-xl: 22px;
-  --qt-shadow-1: 0 1px 2px rgba(16, 24, 40, .05);
-  --qt-shadow-2: 0 12px 32px -14px rgba(16, 24, 40, .18);
-  --qt-shadow-card: 0 1px 2px rgba(16, 24, 40, .04), 0 14px 34px -22px rgba(16, 24, 40, .22);
+  --qt-radius-2xs: 4px;
+  --qt-radius-xs: 6px;
+  --qt-radius-sm: 10px;
+  --qt-radius-md: 14px;
+  --qt-radius-lg: 18px;
+  --qt-radius-xl: 26px;
+  --qt-shadow-1: 0 1px 2px rgba(13, 18, 32, .06);
+  --qt-shadow-2: 0 10px 30px -12px rgba(13, 18, 32, .18);
+  --qt-shadow-card: 0 1px 2px rgba(13, 18, 32, .04), 0 8px 24px -18px rgba(13, 18, 32, .16);
 
   /* 字号 / 字体 */
   --qt-fs-2xs: 11px;
@@ -30,79 +30,85 @@
   --qt-fs-md: 14px;
   --qt-fs-lg: 16px;
   --qt-fs-xl: 20px;
-  --qt-fs-2xl: 26px;
+  --qt-fs-2xl: 28px;
   --qt-fs-num: 15px;
-  --qt-font-ui: 'Outfit', -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  --qt-font-num: 'DM Mono', ui-monospace, monospace;
-  --qt-font-ttl: 'Bebas Neue', 'Outfit', sans-serif;
+  --qt-font-ui: 'Outfit', -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --qt-font-num: 'DM Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --qt-font-ttl: 'Outfit', -apple-system, 'Segoe UI', sans-serif;
+  --qt-track: .14em;
 
   /* 文字 / 背景 / 描边 */
-  --qt-text-1: #111a28;
-  --qt-text-2: #55647a;
-  --qt-text-3: #8391a4;
+  --qt-text-1: #0d1220;
+  --qt-text-2: #5a6478;
+  --qt-text-3: #8b95a7;
   --qt-text-on-accent: #ffffff;
-  --qt-bg-page: #f4f6fa;
+  --qt-bg-page: #f5f6f9;
   --qt-bg-card: #ffffff;
-  --qt-bg-elev: #f8fafc;
-  --qt-line: #e4e9f1;
-  --qt-line-soft: #edf1f7;
+  --qt-bg-elev: #fbfcfe;
+  --qt-bg-sunken: #eef1f6;
+  --qt-line: #e3e8f0;
+  --qt-line-soft: #eef1f6;
+  --qt-line-strong: #d4dbe7;
 
   /* 叠在页面上的半透明块：卡片内嵌区 / 悬停 / 分隔线 */
-  --qt-surface-weak: rgba(16, 24, 40, .018);
-  --qt-surface: rgba(16, 24, 40, .035);
-  --qt-surface-2: rgba(16, 24, 40, .055);
-  --qt-surface-3: rgba(16, 24, 40, .08);
-  --qt-hover: rgba(16, 24, 40, .04);
-  --qt-hold-bg: rgba(107, 114, 128, .08);
+  --qt-surface-weak: rgba(13, 18, 32, .02);
+  --qt-surface: rgba(13, 18, 32, .035);
+  --qt-surface-2: rgba(13, 18, 32, .055);
+  --qt-surface-3: rgba(13, 18, 32, .08);
+  --qt-hover: rgba(13, 18, 32, .04);
+  --qt-hold-bg: rgba(90, 100, 120, .08);
 
-  /* 涨跌（A 股口径：红涨绿跌；美股口径不要复用这两个变量） */
-  --qt-up: #d92b41;
-  --qt-up-bg: #fdeef0;
-  --qt-down: #0f9d68;
-  --qt-down-bg: #eaf7f1;
+  /* 涨跌（A 股口径：红涨绿跌） */
+  --qt-up: #e5484d;
+  --qt-up-bg: #fdeeee;
+  --qt-down: #12a05c;
+  --qt-down-bg: #e9f7ef;
   --qt-flat: #6b7280;
 
-  /* 状态语义：ok=正常 / info=提示 / warn=要人看 / block=被拦 / danger=失败 / muted=不参与 */
-  --qt-ok: #0f9d68;
-  --qt-ok-bg: #e8f6f0;
-  --qt-ok-bg-soft: #f2fbf7;
-  --qt-ok-border: rgba(15, 157, 104, .22);
-  --qt-ok-border-strong: rgba(15, 157, 104, .42);
-  --qt-info: #2563eb;
-  --qt-info-bg: #eaf1fe;
-  --qt-info-border: rgba(37, 99, 235, .26);
-  --qt-warn: #c77405;
-  --qt-warn-bg: #fdf3e3;
-  --qt-block: #7c3aed;
-  --qt-block-bg: #f2ecfe;
-  --qt-danger: #d92b41;
-  --qt-danger-bg: #fdeef0;
-  --qt-danger-bg-strong: rgba(217, 43, 65, .14);
-  --qt-danger-border: rgba(217, 43, 65, .26);
-  --qt-danger-border-strong: rgba(217, 43, 65, .42);
-  --qt-muted: #8391a4;
+  /* 状态语义 */
+  --qt-ok: #12a05c;
+  --qt-ok-bg: #e9f7ef;
+  --qt-ok-bg-soft: #f3fbf7;
+  --qt-ok-border: rgba(18, 160, 92, .22);
+  --qt-ok-border-strong: rgba(18, 160, 92, .42);
+  --qt-info: #2f6fed;
+  --qt-info-bg: #ecf2fe;
+  --qt-info-border: rgba(47, 111, 237, .26);
+  --qt-warn: #b8730b;
+  --qt-warn-bg: #fdf5e6;
+  --qt-block: #7c4dff;
+  --qt-block-bg: #f2edff;
+  --qt-danger: #e5484d;
+  --qt-danger-bg: #fdeeee;
+  --qt-danger-bg-strong: rgba(229, 72, 77, .13);
+  --qt-danger-border: rgba(229, 72, 77, .26);
+  --qt-danger-border-strong: rgba(229, 72, 77, .42);
+  --qt-muted: #8b95a7;
   --qt-muted-bg: #f1f3f7;
-  --qt-muted-border: rgba(131, 145, 164, .28);
-  /* 日志控制台（浅色下也给浅底，别在浅色页面里嵌一块纯黑板） */
-  --qt-console-bg: #f6f8fb;
+  --qt-muted-border: rgba(139, 149, 167, .28);
+  /* 日志控制台 */
+  --qt-console-bg: #f7f9fc;
   --qt-console-text: #334155;
   --qt-console-dim: #94a3b8;
-  --qt-console-info: #2563eb;
+  --qt-console-info: #2f6fed;
   --qt-console-module: #0f766e;
 
-  /* 品牌强调色 */
-  --qt-accent: #a86400;
-  --qt-accent-dim: #c47d00;
-  --qt-accent-bg: rgba(168, 100, 0, .07);
-  --qt-accent-bg-weak: rgba(168, 100, 0, .04);
-  --qt-accent-bg-strong: rgba(168, 100, 0, .1);
-  --qt-accent-border: rgba(168, 100, 0, .26);
-  --qt-accent-border-soft: rgba(168, 100, 0, .18);
-  --qt-accent-border-strong: rgba(168, 100, 0, .42);
-  --qt-accent-grad: linear-gradient(135deg, #c07a10 0%, #92580a 100%);
+  /* 品牌强调色：靛紫 */
+  --qt-accent: #635bff;
+  --qt-accent-dim: #4c44d8;
+  --qt-accent-2: #22c3dd;
+  --qt-accent-bg: rgba(99, 91, 255, .07);
+  --qt-accent-bg-weak: rgba(99, 91, 255, .04);
+  --qt-accent-bg-strong: rgba(99, 91, 255, .12);
+  --qt-accent-border: rgba(99, 91, 255, .24);
+  --qt-accent-border-soft: rgba(99, 91, 255, .16);
+  --qt-accent-border-strong: rgba(99, 91, 255, .42);
+  --qt-accent-grad: linear-gradient(135deg, #7b74ff 0%, #5b52f0 100%);
+  --qt-brand-grad: linear-gradient(140deg, #8b84ff 0%, #635bff 52%, #22c3dd 130%);
+  --qt-focus: 0 0 0 3px rgba(99, 91, 255, .18);
 
   /* Element Plus 基础变量对齐 */
-  --el-color-primary: #2563eb;
+  --el-color-primary: #635bff;
   --el-border-radius-base: var(--qt-radius-sm);
   --el-font-size-base: var(--qt-fs-md);
   --el-text-color-primary: var(--qt-text-1);
@@ -111,74 +117,78 @@
   --el-border-color-lighter: var(--qt-line);
 }
 
-/* 暗色主题 */
+/* 暗色主题：墨蓝底，靛紫强调 */
 [data-theme="dark"] {
   color-scheme: dark;
-  --qt-text-1: #e8edf5;
-  --qt-text-2: #9aa7bb;
-  --qt-text-3: #6d7c93;
-  --qt-text-on-accent: #0a0d13;
-  --qt-bg-page: #070a11;
-  --qt-bg-card: #0d1420;
-  --qt-bg-elev: #121a28;
-  --qt-line: rgba(148, 163, 184, .16);
-  --qt-line-soft: rgba(148, 163, 184, .09);
+  --qt-text-1: #e9edf6;
+  --qt-text-2: #9aa5b8;
+  --qt-text-3: #6b7688;
+  --qt-text-on-accent: #0b0e14;
+  --qt-bg-page: #0a0d13;
+  --qt-bg-card: #10151f;
+  --qt-bg-elev: #151b27;
+  --qt-bg-sunken: #0c1017;
+  --qt-line: rgba(148, 163, 184, .14);
+  --qt-line-soft: rgba(148, 163, 184, .08);
+  --qt-line-strong: rgba(148, 163, 184, .24);
 
   --qt-surface-weak: rgba(255, 255, 255, .02);
-  --qt-surface: rgba(255, 255, 255, .04);
-  --qt-surface-2: rgba(255, 255, 255, .06);
-  --qt-surface-3: rgba(255, 255, 255, .09);
+  --qt-surface: rgba(255, 255, 255, .035);
+  --qt-surface-2: rgba(255, 255, 255, .055);
+  --qt-surface-3: rgba(255, 255, 255, .085);
   --qt-hover: rgba(255, 255, 255, .05);
   --qt-hold-bg: rgba(200, 212, 232, .06);
 
-  --qt-up: #ff4d6a;
-  --qt-up-bg: rgba(255, 77, 106, .14);
-  --qt-down: #12d99a;
-  --qt-down-bg: rgba(18, 217, 154, .12);
+  --qt-up: #ff5c6c;
+  --qt-up-bg: rgba(255, 92, 108, .13);
+  --qt-down: #2bd48a;
+  --qt-down-bg: rgba(43, 212, 138, .12);
   --qt-flat: #8a94a6;
 
-  --qt-ok: #12d99a;
-  --qt-ok-bg: rgba(18, 217, 154, .12);
-  --qt-ok-bg-soft: rgba(18, 217, 154, .07);
-  --qt-ok-border: rgba(18, 217, 154, .2);
-  --qt-ok-border-strong: rgba(18, 217, 154, .4);
-  --qt-info: #5b9dff;
-  --qt-info-bg: rgba(91, 157, 255, .16);
-  --qt-info-border: rgba(91, 157, 255, .34);
-  --qt-warn: #f5a623;
-  --qt-warn-bg: rgba(245, 166, 35, .14);
-  --qt-block: #b083ff;
-  --qt-block-bg: rgba(176, 131, 255, .16);
-  --qt-danger: #ff4d6a;
-  --qt-danger-bg: rgba(255, 77, 106, .14);
-  --qt-danger-bg-strong: rgba(255, 77, 106, .2);
-  --qt-danger-border: rgba(255, 77, 106, .28);
-  --qt-danger-border-strong: rgba(255, 77, 106, .42);
-  --qt-muted: #8ea0b8;
-  --qt-muted-bg: rgba(142, 160, 184, .13);
-  --qt-muted-border: rgba(142, 160, 184, .26);
-  /* 深色下日志控制台保持终端黑，信息色用亮蓝 */
-  --qt-console-bg: #080a0e;
+  --qt-ok: #2bd48a;
+  --qt-ok-bg: rgba(43, 212, 138, .12);
+  --qt-ok-bg-soft: rgba(43, 212, 138, .06);
+  --qt-ok-border: rgba(43, 212, 138, .2);
+  --qt-ok-border-strong: rgba(43, 212, 138, .4);
+  --qt-info: #6aa2ff;
+  --qt-info-bg: rgba(106, 162, 255, .14);
+  --qt-info-border: rgba(106, 162, 255, .32);
+  --qt-warn: #f0ab3c;
+  --qt-warn-bg: rgba(240, 171, 60, .13);
+  --qt-block: #a98bff;
+  --qt-block-bg: rgba(169, 139, 255, .15);
+  --qt-danger: #ff5c6c;
+  --qt-danger-bg: rgba(255, 92, 108, .13);
+  --qt-danger-bg-strong: rgba(255, 92, 108, .2);
+  --qt-danger-border: rgba(255, 92, 108, .26);
+  --qt-danger-border-strong: rgba(255, 92, 108, .42);
+  --qt-muted: #8a94a6;
+  --qt-muted-bg: rgba(138, 148, 166, .12);
+  --qt-muted-border: rgba(138, 148, 166, .24);
+  --qt-console-bg: #070a0f;
   --qt-console-text: #d7dde7;
   --qt-console-dim: #66748c;
-  --qt-console-info: #6fa8ff;
+  --qt-console-info: #7fb0ff;
   --qt-console-module: #56b6c2;
 
-  --qt-accent: #f2a900;
-  --qt-accent-dim: #b57c00;
-  --qt-accent-bg: rgba(242, 169, 0, .09);
-  --qt-accent-bg-weak: rgba(242, 169, 0, .05);
-  --qt-accent-bg-strong: rgba(242, 169, 0, .12);
-  --qt-accent-border: rgba(242, 169, 0, .26);
-  --qt-accent-border-soft: rgba(242, 169, 0, .18);
-  --qt-accent-border-strong: rgba(242, 169, 0, .45);
-  --qt-accent-grad: linear-gradient(135deg, #ffc247 0%, #d99400 100%);
+  --qt-accent: #8b84ff;
+  --qt-accent-dim: #6f67f5;
+  --qt-accent-2: #35d0e6;
+  --qt-accent-bg: rgba(139, 132, 255, .1);
+  --qt-accent-bg-weak: rgba(139, 132, 255, .055);
+  --qt-accent-bg-strong: rgba(139, 132, 255, .16);
+  --qt-accent-border: rgba(139, 132, 255, .26);
+  --qt-accent-border-soft: rgba(139, 132, 255, .16);
+  --qt-accent-border-strong: rgba(139, 132, 255, .46);
+  --qt-accent-grad: linear-gradient(135deg, #9a94ff 0%, #6f67f5 100%);
+  --qt-brand-grad: linear-gradient(140deg, #9a94ff 0%, #6f67f5 55%, #35d0e6 135%);
+  --qt-focus: 0 0 0 3px rgba(139, 132, 255, .22);
 
-  --qt-shadow-1: 0 1px 2px rgba(0, 0, 0, .45);
-  --qt-shadow-2: 0 16px 40px -18px rgba(0, 0, 0, .8);
-  --qt-shadow-card: 0 1px 0 rgba(255, 255, 255, .035) inset, 0 20px 44px -28px rgba(0, 0, 0, .85);
+  --qt-shadow-1: 0 1px 2px rgba(0, 0, 0, .5);
+  --qt-shadow-2: 0 14px 36px -16px rgba(0, 0, 0, .8);
+  --qt-shadow-card: 0 1px 0 rgba(255, 255, 255, .03) inset, 0 18px 40px -30px rgba(0, 0, 0, .9);
 
-  --el-color-primary: #5b9dff;
+  --el-color-primary: #8b84ff;
   --el-bg-color: var(--qt-bg-card);
   --el-bg-color-overlay: var(--qt-bg-elev);
   --el-fill-color-blank: var(--qt-bg-card);
@@ -195,6 +205,7 @@ body {
   color: var(--qt-text-1);
   font-size: var(--qt-fs-md);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 /* 通用卡片 */
@@ -210,6 +221,8 @@ body {
 .qt-num {
   font-variant-numeric: tabular-nums;
   font-size: var(--qt-fs-num);
+  font-family: var(--qt-font-num);
+  letter-spacing: -.01em;
 }
 
 .qt-up { color: var(--qt-up); }
@@ -240,7 +253,7 @@ body {
 .el-table .cell { line-height: 1.45; }
 .el-table--small .cell { padding: 0 8px; }
 
-/* 原生 date 控件跟随主题（暗色下日历图标白、浅色下保持深色） */
+/* 原生 date 控件跟随主题 */
 input[type="date"] { color-scheme: light; }
 [data-theme="dark"] input[type="date"] { color-scheme: dark; }
 [data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(.72); }
