@@ -3,7 +3,7 @@
     <div v-if="loading" class="kline-state">加载 K 线…</div>
     <div v-else-if="error" class="kline-state kline-err">{{ error }}</div>
     <template v-else>
-      <div class="kline-head">
+      <div ref="headRef" class="kline-head">
         <span v-if="meta.name && meta.name !== meta.code" class="kh-name">{{ meta.name }}</span>
         <span class="kh-code">{{ meta.code }}</span>
         <span class="kh-price" :class="lastChg >= 0 ? 'up' : 'down'">
@@ -20,13 +20,13 @@
         <button v-for="d in RANGES" :key="d.v" class="kh-range"
           :class="{ on: days === d.v }" @click="days = d.v">{{ d.t }}</button>
       </div>
-      <v-chart class="kline-chart" :option="option" :theme="null" autoresize />
+      <v-chart ref="chartRef" class="kline-chart" :option="option" :theme="null" autoresize />
     </template>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { use } from 'echarts/core'
 import { CandlestickChart, LineChart, BarChart } from 'echarts/charts'
 import {
@@ -42,7 +42,7 @@ use([CandlestickChart, LineChart, BarChart, GridComponent, TooltipComponent,
   LegendComponent, CanvasRenderer])
 
 const RANGES = [{ t: '3月', v: 60 }, { t: '6月', v: 120 }, { t: '1年', v: 250 }, { t: '2年', v: 500 }]
-const HEAD_H = 29          // .kline-head 实测高度，图表画布 = height - HEAD_H
+const HEAD_H = 29          // .kline-head 的兜底高度：SSR / 首帧 / 量不到 ref 时用，行为同改造前
 
 const props = defineProps({
   code:       { type: String, required: true },
@@ -56,6 +56,33 @@ const props = defineProps({
   /** 在图上标出自己的真实买卖点 */
   showTrades: { type: Boolean, default: false },
 })
+
+// —— .kline-head 实测高度 ——
+// 原来写死 29：chip 抬到 min-height:30px 后，移动端 head 实际 38~40px，
+// 于是 grid 的 top/height 比真实画布多算约 10px。
+const headRef  = ref(null)    // .kline-head 元素
+const chartRef = ref(null)    // <v-chart>，headH 变化后手动 resize 用
+const headH    = ref(HEAD_H)  // 量不到时保持 29，首帧/SSR 与改造前一致
+// 画布实际高度 = 组件总高 - 头部实测高度（兜底 80，避免极小 height 时 grid 为负）
+const chartH = computed(() => Math.max(80, props.height - headH.value))
+
+function syncHeadH() {
+  headH.value = headRef.value?.offsetHeight || HEAD_H
+}
+
+let headObserver = null
+// .kline-head 只在 v-else 分支里，loading/error 切换会销毁再创建，
+// 所以跟随模板 ref 挂/卸 observer，而不是只在 onMounted 量一次
+function watchHead(el) {
+  headObserver?.disconnect()
+  headObserver = null
+  if (!el) return
+  syncHeadH()                                     // 先同步量一次
+  if (typeof ResizeObserver === 'undefined') return
+  // 断点切换 / chip 换行 / 字体加载都会改高度，交给 RO 持续跟进
+  headObserver = new ResizeObserver(syncHeadH)
+  headObserver.observe(el)
+}
 
 const theme   = useThemeStore()
 const days    = ref(120)
@@ -134,8 +161,21 @@ async function load() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  syncHeadH()   // 首帧 head 还没渲染（loading 中）时这里仍是 29 兜底
+})
 watch(() => [props.code, days.value], load)
+// head 元素出现/消失（loading、error）后重新挂 ResizeObserver
+watch(headRef, watchHead, { flush: 'post' })
+// headH 变了 → chartH 变 → grid 像素布局变，ECharts 不会自己重排；
+// autoresize 的 RO 有 100ms 节流，这里主动补一次 resize。
+// resize 只读容器尺寸，不会改 headH / chartH，无循环。
+watch(chartH, () => chartRef.value?.resize?.(), { flush: 'post' })
+onBeforeUnmount(() => {
+  headObserver?.disconnect()
+  headObserver = null
+})
 
 const option = computed(() => {
   const p = palette.value
@@ -147,8 +187,7 @@ const option = computed(() => {
     itemStyle: { color: b.close >= b.open ? p.up + '66' : p.down + '66' },
   }))
   const volH = props.showVolume ? 58 : 0
-  // height 是整个组件的高，图表画布还要扣掉顶部那行标题
-  const chartH = props.height - HEAD_H
+  // 画布高度见外层 chartH（随 .kline-head 实测高度变化）
 
   const markLines = props.marks
     .filter(m => m.value != null && isFinite(m.value))
@@ -231,9 +270,9 @@ const option = computed(() => {
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
-      { left: 52, right: 46, top: 18, height: chartH - 46 - volH },
+      { left: 52, right: 46, top: 18, height: chartH.value - 46 - volH },
       ...(props.showVolume
-        ? [{ left: 52, right: 46, top: chartH - 20 - volH, height: volH - 16 }]
+        ? [{ left: 52, right: 46, top: chartH.value - 20 - volH, height: volH - 16 }]
         : []),
     ],
     xAxis: [
