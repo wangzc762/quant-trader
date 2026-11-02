@@ -203,3 +203,30 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
    （会在模拟台账留下这笔测试持仓，记在 HANDOFF 里，不做隐藏。）
 2. /orders 页在零订单下的空态与筛选条没看过（交易链路的另一半）。
 3. 主页「今日待办」卡在 18:00 之后的文案（现在写的是「分析于 …」）。
+
+## 第 4 轮（2026-11-02 13:5x）：模拟盘成交价与卖出链路的闭环
+
+### 本轮选择
+1) 上一轮遗留：卖出链路没在真实台账上走通过。
+2) 读代码时发现一个更值得修的口径问题：**模拟盘不按你填的价格成交**。
+
+### 证据
+- ackend/api/routes.py:395 trade_buy：sim 分支只把 code/quantity 传给 PaperEngine.place_order，**ody.price 被忽略**；
+  ackend/engine/paper.py 的 place_order 用 _get_exec_price 按 matching.price_mode（生产是 sk1）从行情取价。
+  实盘分支则把 price 交给 eal_account.trade_buy —— 两边对「买入价格」的语义不一致。
+- 前端 Trade.vue 把这个价格当成交价用：executeBuy 里 mount = buy.value.price * quantity 写进「本次会话成交记录」，
+  成功提示也是 @ ¥；上一轮刚加的费用预估同样按这个价算。→ 模拟盘下这是**假成交价**。
+- T+1：paper._fill_buy 里当天买入 vailable=0（	oday = date.today()），所以「今天买、今天卖」在模拟盘不可能；
+  要验卖出必须先有可卖持仓。
+
+### 本轮做法（optimize 相位执行）
+1. 前端按模式区分价格语义：模拟盘价格标签改「参考价（按卖一价成交）」，实盘保持「买入价格（元）」；
+   成交后用接口返回的 esult.price 显示/记录，而不是用户填的值；费用预估在模拟盘注明「按参考价估算，实际以卖一价成交」。
+2. 端到端验卖出：模拟盘买 100 份 512480（现价 ¥0.744，约 ¥79.40 含 5 元最低佣金）→ 读 orders/ccount 核对
+   成交价、佣金、现金；再把该持仓 vailable 置 100（模拟 T+1 次日），用界面卖出 100 份，核对 orders（ETF 印花税应为 0）、
+   现金回补与界面「预计到账」是否一致。
+3. 这笔测试持仓与两笔订单会留在模拟台账里，写进 HANDOFF 备查，不做隐藏。
+
+### 验证方式
+容器内查 orders 最近两行（price/amount/commission/stamp_duty/realized_pnl）与 ccount.cash；
+界面侧 puppeteer 读 .fee-block、成交提示、本次会话成交记录 行；1600/390 截图。
