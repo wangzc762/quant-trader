@@ -1020,3 +1020,39 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 390 截图：`/logs`、`/backtest`（暗/亮）`docW=390` 无横滚。
 
 **下一轮优先级**：①`/logs` 搜索命中高亮 + 跳转（现在只能过滤）②`/stats` 的「相对沪深300」口径浮层 ③`/signals` 详情面板 K 线懒加载 ④前端单测基建（vitest）覆盖 `utils/instrumentType.js`、`varcheck` 这类静态检查可进 CI 脚本 ⑤`/backtest` 隐藏字段校验与模式联动。
+
+
+### 第 26 轮 · analyze（2026-11-02 18:29）
+**只读诊断**
+- `/logs`：搜索只做过滤（`filteredLines` 里 `includes(q)`），没有命中高亮、没有「第 n / 共 m 处」、也不能跳转；一次只会滚动到底部（`watch(search)` → `scrollToBottom`）。行数上限 1500 已在上一轮加上，所以「搜到了但看不见在哪」是当前主要痛点。
+- `/stats`：`相对沪深300：跑赢 50%` 这类数字没有就地解释，口径只写在卡片最底部的 `.review-note` 一长段里；移动端要滚很远。可给四个指标加 `title` + 一个「?」浮层（内容取现有 review-note，压缩成 3 条）。
+- `/signals`：`KlineChart` 是静态 import（`Signals.vue:225`），**首屏就进了主包**；展开详情才用到（`:157`，height 280），且每次展开都会重新取 120 天数据。改 `defineAsyncComponent` + 加载占位即可把 ECharts 从首屏链路彻底摘开（现在 Dashboard 已异步，只剩这里）。
+- `/backtest`：客户端校验（上一轮加）对 `v-if` 隐藏的字段也生效 —— 切到 ATR 止损后 `stop_loss_pct` 的红字随之隐藏，但按钮仍禁用，用户看不到原因。字段可见条件：`stop_loss_pct` 仅 `form.stop_loss_mode==='pct'`、`atr_stop_multiplier` 在 else 分支、`atr_risk_pct` 仅 `form.position_mode==='atr'`。
+
+**本轮拆分（4 worker，文件互不重叠）**
+| worker | 文件 | 交付 |
+|---|---|---|
+| A · 日志搜索 | `frontend/src/views/Logs.vue` | 命中高亮（`<mark>`/`.hl`）+「n / m」计数 + 上一处/下一处按钮（scrollIntoView） |
+| B · 统计口径 | `frontend/src/views/Stats.vue` | 四个指标加 `title` 与「?」浮层，说明命中/跑赢/超额的算法 |
+| C · 图表懒加载 | `frontend/src/views/Signals.vue` | `defineAsyncComponent(KlineChart)` + 280px 占位，展开不再把 ECharts 拉进首屏链路 |
+| D · 校验联动 | `frontend/src/views/Backtest.vue` | `errors` 按可见性过滤，隐藏字段不留红字与禁用理由 |
+| 我 | 构建/部署/截图验证 + 静态检查 | `varcheck`/`sweep` 与 390 截图 |
+
+**验证计划**：`npm run build` 看 `Signals` chunk 是否与 ECharts 分离；`/logs` 搜 `ERROR` 验证计数与跳转；`/stats` 悬停取 `title`；`/backtest` 切 ATR 确认按钮可用、切回 pct 填非法值确认仍拦截；全量 52 组合 sweep + 暗亮截图。
+**下一轮候选**：vitest 基建（`utils/instrumentType.js` 与格式化函数）、`/screening` 详情面板性能、`/orders` 空态引导、`/logs` 的「载入更早」分页。
+
+
+### 第 26 轮 · optimize + test（2026-11-02 18:35）
+**4 路 worker 并行 + 我串行的「首屏图表拆包」**，全部上线 8090（`13d2b6c` → `06a7318`）。
+
+**A 日志搜索（`frontend/src/views/Logs.vue`）**：搜索词按字面量切段，命中包 `<mark class="hl">`（不走 v-html，`<img onerror>` 只当文本渲染）；右侧「第 n / 共 m 处」+ ↑/↓ 循环跳转（Enter / Shift+Enter，`isComposing` 时忽略回车）；命中行 `scrollIntoView({block:'center',behavior:'smooth'})` 并加 `.hit-current` 描边。实测：搜 `ERROR` 命中 47 处，点「下一处」→ 第 2 处、行进入视口（`curVisible=true`）。
+
+**B 统计口径（`frontend/src/views/Stats.vue`）**：新增「口径 ?」按钮 + `.metric-help` 浮层（命中/跑赢/样本 3 条短句），命中率/收益/超额等 10 处加原生 `title` 兜底；Esc 与外部点击关闭，390 下浮层实宽 320、右缘 351 < 390。实测：`visible=true`、Esc 关闭、4 条 title 文案正确。
+
+**C 信号页 K 线懒加载（`frontend/src/views/Signals.vue`）**：`defineAsyncComponent` + 280px 等高占位 + 15s 超时兜底；Signals 路由 chunk 12.89KB，KlineChart 独立 39.16KB，ECharts 独立 474.97KB，只在展开详情时拉取。实测：打开批次 → 点信号行 → 发出 `/api/bars/000858?days=120`、canvas 出现。
+
+**D 回测校验联动（`frontend/src/views/Backtest.vue`）**：`rawErrors`（全量）+ `visibleKeys`（对齐 v-if）+ `errors`（只留可见）两层；隐藏项非法时按钮可用并显示 `.bt-hint`「有其他模式下的参数不合法，切回对应模式可修改」。实测：pct 模式下 `stop_loss_pct=1` → 1 处红字 + 按钮禁用；切到 ATR → 红字 0、按钮可用、hint 出现。
+
+**我 · 首屏拆包（`frontend/src/components/TodayActions.vue`，`06a7318`）**：Dashboard 静态 import TodayActions，而 TodayActions 静态 import KlineChart → 首页路由 chunk 里带着图表组件。改 `defineAsyncComponent` + 260px 等高占位后，入口 JS 201KB→190KB。**注意口径**：首页自己的净值曲线（NavChart）仍需要 ECharts，chunk 仍会在 242ms 被请求（`NavChart` 先于 `useChartPalette`），这次省掉的是 KlineChart 那 39KB 被塞进首页 chunk 的浪费，不是「首页不再下载 ECharts」。
+
+**下一轮优先级**：①`/stats` 类型卡与拦截卡的「样本量」提示（拦截里 15 条有 14 条是同一桶）②`/screening` 详情面板 390 性能与展开逻辑 ③`/logs` 载入更早（目前只能看最近 1500 行）④vitest 基建（instrumentType/格式化函数）⑤首屏 `NavChart` 用轻量 SVG 替代（省 475KB，但要与图表观感权衡）。
