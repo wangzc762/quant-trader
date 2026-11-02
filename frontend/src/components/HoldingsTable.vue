@@ -21,12 +21,12 @@
             :data-tip="pos.available < pos.quantity ? 'T+1限制，部分今日不可卖' : '全部可卖'">
             {{ pos.available }}
           </td>
-          <td class="num">{{ pos.cost_price.toFixed(2) }}</td>
-          <td class="num">{{ pos.current_price.toFixed(2) }}</td>
-          <td class="num">¥{{ pos.market_value.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
+          <td class="num">{{ fmtPrice(pos.cost_price, digitsOf(pos.stock_code)) }}</td>
+          <td class="num">{{ fmtPrice(pos.current_price, digitsOf(pos.stock_code)) }}</td>
+          <td class="num">{{ fmtMoney(pos.market_value) }}</td>
           <td>
             <div class="num" :class="pnlCls(pos.profit)">{{ fmtSignedMoney(pos.profit) }}</div>
-            <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtPct(pos.profit_pct) }}</div>
+            <div class="num" :class="pnlCls(pos.profit_pct)" style="font-size:11px">{{ fmtSignedPct(pos.profit_pct) }}</div>
           </td>
         </tr>
       </tbody>
@@ -45,7 +45,7 @@
 </template>
 
 <script setup>
-import { fmtSignedMoney, fmtPct } from '../utils/format.js'
+import { fmtMoney, fmtPrice, fmtSignedMoney, fmtSignedPct, digitsOf } from '../utils/format.js'
 
 defineProps({ positions: { type: Array, default: () => [] }, title: { type: String, default: '持仓' } })
 const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'

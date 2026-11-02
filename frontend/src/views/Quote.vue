@@ -37,7 +37,7 @@
           因子评分
           <span v-if="ev.score != null" class="tag"
             :class="ev.score >= 0.6 ? 'tag-pass' : ev.score >= 0.45 ? 'tag-hold' : 'tag-veto'">
-            {{ (ev.score * 100).toFixed(0) }} 分
+            {{ fmtNum(ev.score * 100, 0) }} 分
           </span>
         </div>
         <div class="card-body">
@@ -72,6 +72,7 @@ import { ref, watch, onMounted } from 'vue'
 import { api } from '../api'
 import KlineChart from '../components/charts/KlineChart.vue'
 import { useToastStore } from '../stores/toast'
+import { fmtNum } from '../utils/format.js'
 
 const toast = useToastStore()
 const code  = ref(localStorage.getItem('quote.code') || '600519')

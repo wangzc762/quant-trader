@@ -68,24 +68,24 @@
     <!-- 统计卡：一条带分隔的指标带，而不是四张漂浮的卡 -->
     <div class="card stat-strip" :class="{ 'stat-strip--real': !isSim }">
       <template v-if="isSim && sim">
-        <StatCard label="总资产"   :value="fmt(sim.total_assets)"      tip="账户总资产 = 持仓市值 + 可用资金" />
-        <StatCard label="可用资金" :value="fmt(sim.cash)"               tip="可立即用于买入的现金余额"
+        <StatCard label="总资产"   :value="fmtMoney(sim.total_assets)"      tip="账户总资产 = 持仓市值 + 可用资金" />
+        <StatCard label="可用资金" :value="fmtMoney(sim.cash)"               tip="可立即用于买入的现金余额"
           :sub="`仓位 ${posRatio(sim)}%`" />
-        <StatCard label="今日盈亏" :value="fmtPnl(sim.daily_profit)"    tip="今日盈亏 = 当前总资产 - 昨日收盘总资产"
+        <StatCard label="今日盈亏" :value="fmtSignedMoney(sim.daily_profit)"    tip="今日盈亏 = 当前总资产 - 昨日收盘总资产"
           :valueClass="pnlCls(sim.daily_profit)" :sub="fmtPct(sim.daily_profit_pct)" :subClass="pnlCls(sim.daily_profit_pct)" />
         <StatCard label="累计收益率" :value="fmtPct(sim.total_profit_pct)" tip="累计总盈亏 / 初始资金"
           :valueClass="pnlCls(sim.total_profit_pct)" :sub="`净值 ${simNav}`" />
       </template>
       <template v-else-if="!isSim && real">
-        <StatCard label="总资产"   :value="fmt(real.total_assets)"  tip="手动维护的账户总资产"
+        <StatCard label="总资产"   :value="fmtMoney(real.total_assets)"  tip="手动维护的账户总资产"
           :sub="`持仓 + 可用`" />
-        <StatCard label="今日盈亏" :value="fmtPnl(real.day_pnl)"    tip="今日盈亏 = 持仓按最新价 vs 昨日收盘价的浮动（每 5 分钟随价格同步更新）"
+        <StatCard label="今日盈亏" :value="fmtSignedMoney(real.day_pnl)"    tip="今日盈亏 = 持仓按最新价 vs 昨日收盘价的浮动（每 5 分钟随价格同步更新）"
           :valueClass="pnlCls(real.day_pnl)" :sub="fmtPct((real.day_pnl_pct||0)/100)" :subClass="pnlCls(real.day_pnl)" />
-        <StatCard label="累计盈亏" :value="fmtPnl(real.profit)"    tip="持仓市值 - 持仓成本"
+        <StatCard label="累计盈亏" :value="fmtSignedMoney(real.profit)"    tip="持仓市值 - 持仓成本"
           :valueClass="pnlCls(real.profit)" :sub="fmtPct(real.profit_pct)" :subClass="pnlCls(real.profit_pct)" />
-        <StatCard label="当前市值" :value="fmt(real.total_value)"   tip="按最新价计算的持仓总市值"
+        <StatCard label="当前市值" :value="fmtMoney(real.total_value)"   tip="按最新价计算的持仓总市值"
           :sub="`更新: ${real.updated_at?.slice(0,16)||'-'}`" />
-        <StatCard label="可用资金" :value="fmt(real.available_cash)" tip="未投入的可用现金余额"
+        <StatCard label="可用资金" :value="fmtMoney(real.available_cash)" tip="未投入的可用现金余额"
           :sub="`仓位 ${realPosRatio}%`" clickable @click="showCashModal=true" />
       </template>
       <template v-else>
@@ -123,17 +123,17 @@
             <td class="num amber">{{ h.stock_code }}</td>
             <td>{{ h.stock_name || '-' }}</td>
             <td class="num">{{ h.count ?? '-' }}</td>
-            <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
-            <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
-            <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
+            <td class="num">{{ h.avg_cost != null ? fmtPrice(h.avg_cost, digitsOf(h.stock_code)) : '-' }}</td>
+            <td class="num">{{ h.current_price != null ? fmtPrice(h.current_price, digitsOf(h.stock_code)) : '-' }}</td>
+            <td class="num">{{ h.current_amount != null ? fmtMoney(h.current_amount) : '-' }}</td>
             <td class="num" :class="pnlCls(h.day_pnl)">
-              {{ h.day_pnl != null ? (h.day_pnl>0?'+':'')+h.day_pnl.toFixed(2) : '-' }}
+              {{ h.day_pnl != null ? fmtSignedMoney(h.day_pnl) : '-' }}
             </td>
             <td class="num" :class="pnlCls(h.day_pnl_pct)">
-              {{ h.day_pnl_pct != null ? (h.day_pnl_pct>0?'+':'')+h.day_pnl_pct.toFixed(2)+'%' : '-' }}
+              {{ h.day_pnl_pct != null ? fmtSignedPct(h.day_pnl_pct / 100) : '-' }}
             </td>
             <td class="num" :class="pnlCls(h.change_pct)">
-              {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
+              {{ h.change_pct != null ? fmtSignedPct(h.change_pct / 100) : '-' }}
             </td>
           </tr>
         </tbody>
@@ -153,7 +153,7 @@
           <div style="margin:16px 0">
             <label class="field-label">{{ cashAction === 'deposit' ? '入金金额' : '出金金额' }}</label>
             <input v-model.number="cashAmount" type="number" step="100" min="0" class="field-input"
-              :placeholder="cashAction === 'deposit' ? '输入入金金额' : `最多 ${fmt(real?.available_cash||0)}`" />
+              :placeholder="cashAction === 'deposit' ? '输入入金金额' : `最多 ${fmtMoney(real?.available_cash ?? 0)}`" />
           </div>
           <div v-if="cashMsg" class="cash-msg" :class="cashMsgOk?'ok':'err'">{{ cashMsg }}</div>
         </div>
@@ -178,6 +178,7 @@ import SignalPanel   from '../components/SignalPanel.vue'
 import HoldingsTable from '../components/HoldingsTable.vue'
 import TodayActions  from '../components/TodayActions.vue'
 import { useEscClose } from '../composables/useEscClose'
+import { fmtMoney, fmtSignedMoney, fmtPct, fmtSignedPct, fmtNum, fmtPrice, digitsOf } from '../utils/format.js'
 
 // 图表组件内部都 import 了 echarts/core（~491KB）。改成异步后，首屏只加载入口 + 本页路由 chunk，
 // echarts 等图表真正要挂载时再拉；NavChart / RealChart 各自一个 chunk，只拉当前分支那个。
@@ -228,7 +229,7 @@ const cashLoading   = ref(false)
 const cashMsg       = ref('')
 const cashMsgOk     = ref(true)
 const today = new Date().toLocaleDateString('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'})
-const simNav = computed(() => store.nav.length ? store.nav[store.nav.length-1].nav.toFixed(4) : '1.0000')
+const simNav = computed(() => store.nav.length ? fmtNum(store.nav[store.nav.length-1].nav, 4) : '1.0000')
 
 async function loadSignals() {
   const res = await api.getSignals(8, undefined, modeStore.mode)
@@ -278,7 +279,7 @@ const realPosRatio = computed(() => {
   if (!real.value) return '0.0'
   const assets = real.value.total_assets || 0
   const market = real.value.total_value || 0
-  return assets > 0 ? ((market / assets) * 100).toFixed(1) : '0.0'
+  return assets > 0 ? fmtNum((market / assets) * 100, 1) : '0.0'
 })
 
 async function submitCash() {
@@ -298,11 +299,8 @@ async function submitCash() {
   } finally { cashLoading.value = false }
 }
 
-const fmt    = v => v!=null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
-const fmtPnl = v => v!=null ? `${+v>=0?'+':'-'}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
-const fmtPct = v => v!=null ? `${(+v*100).toFixed(2)}%` : '-'
 const pnlCls  = v => +v>0?'profit':+v<0?'loss':'neutral'
-const posRatio= p => p.total_assets>0?((p.market_value/p.total_assets)*100).toFixed(1):'0.0'
+const posRatio= p => p.total_assets>0?fmtNum((p.market_value/p.total_assets)*100,1):'0.0'
 </script>
 
 <style scoped>

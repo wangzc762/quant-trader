@@ -38,7 +38,7 @@
         </select>
         <div v-if="selectedHistory" class="history-meta">
           <span>候选 {{ selectedHistory.total }} 只</span>
-          <span>建议买入 {{ selectedHistory.summary?.total_recommend_amount ? fmt(selectedHistory.summary.total_recommend_amount) : '-' }}（生成时）</span>
+          <span>建议买入 {{ selectedHistory.summary?.total_recommend_amount ? fmtMoney(selectedHistory.summary.total_recommend_amount) : '-' }}（生成时）</span>
           <span>资金使用率 {{ selectedHistory.summary?.usage_pct != null ? selectedHistory.summary.usage_pct.toFixed(1) + '%' : '-' }}（生成时）</span>
         </div>
       </div>
@@ -96,14 +96,14 @@
       <div class="summary-grid">
         <div class="summary-item">
           <label data-tip="本次选股执行时的可用资金快照，不随之后账户变化改写">生成时可用资金</label>
-          <strong>{{ fmt(summary.available_cash) }}</strong>
+          <strong>{{ fmtMoney(summary.available_cash) }}</strong>
           <small v-if="summary.snapshot">快照口径</small>
         </div>
         <div class="summary-item highlight">
           <label>{{ hasRealTarget ? '真能下手（过了买入线、防御档也放行）' : '建议买入合计（本轮预算内）' }}</label>
-          <strong>{{ fmt(primaryAmount) }}</strong>
+          <strong>{{ fmtMoney(primaryAmount) }}</strong>
           <small v-if="hasRealTarget">
-            本轮分配合计 {{ fmt(summary.total_recommend_amount) }}（含未过买入线与防御档会拦的）
+            本轮分配合计 {{ fmtMoney(summary.total_recommend_amount) }}（含未过买入线与防御档会拦的）
           </small>
           <small>
             {{ summary.buy_count }}/{{ summary.total_count }} 只可买
@@ -118,8 +118,8 @@
         </div>
         <div class="summary-item">
           <label>买入后剩余</label>
-          <strong>{{ fmt(summary.remaining_cash) }}</strong>
-          <small v-if="summary.deploy_budget">本轮预算 ¥{{ fmt(summary.deploy_budget) }} · 已用 {{ summary.budget_used_pct?.toFixed(1) }}%</small>
+          <strong>{{ fmtMoney(summary.remaining_cash) }}</strong>
+          <small v-if="summary.deploy_budget">本轮预算 {{ fmtMoney(summary.deploy_budget) }} · 已用 {{ summary.budget_used_pct?.toFixed(1) }}%</small>
         </div>
         <div class="summary-item">
           <label>资金使用率（对可用资金）</label>
@@ -128,7 +128,7 @@
         </div>
       </div>
       <div v-if="currentCash != null" class="snapshot-note">
-        当前可用资金 <strong>{{ fmt(currentCash) }}</strong>
+        当前可用资金 <strong>{{ fmtMoney(currentCash) }}</strong>
         <span v-if="currentCashAt" class="num">（读取于 {{ currentCashAt }}）</span>
         —— 与选股时点的快照不同属正常：历史建议按生成时资金解释，不做实时改写
       </div>
@@ -175,14 +175,14 @@
               <td class="num hide-sm" style="color:var(--qt-text-2)">{{ String(i+1).padStart(2,'0') }}</td>
               <td class="num amber">{{ c.code }}<span v-if="rowFlag(c)" class="row-flag" :class="rowFlag(c).level">{{ rowFlag(c).text }}</span></td>
               <td>{{ c.name }}</td>
-              <td class="num hide-sm">{{ c.price?.toFixed(3) ?? '-' }}</td>
+              <td class="num hide-sm">{{ fmtPrice(c.price, digitsOf(c.code)) }}</td>
               <td class="num hide-sm" :class="c.pct_chg > 0 ? 'profit' : c.pct_chg < 0 ? 'loss' : 'neutral'">
-                {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}
+                {{ c.pct_chg != null ? fmtSignedPct(c.pct_chg / 100) : '-' }}
               </td>
               <td class="num hide-sm" data-tip="单位：万元">{{ c.amount != null ? (c.amount/10000).toFixed(0)+'万' : '-' }}</td>
               <td class="num hide-sm hide-md" :class="c.vol_ratio >= 2 ? 'profit' : ''" :data-tip="volRatioSkipped ? '本次行情源未提供量比，该门槛未生效' : ''">{{ volRatioSkipped ? '未提供' : (c.vol_ratio?.toFixed(2) ?? '-') }}</td>
               <td class="num recommend" :class="{ disabled: !c.can_buy }">
-                <div>{{ c.recommend_amount ? fmt(c.recommend_amount) : '暂不买' }}</div>
+                <div>{{ c.recommend_amount ? fmtMoney(c.recommend_amount) : '暂不买' }}</div>
                 <small>{{ c.recommend_quantity ? `${c.recommend_quantity} 股/份` : minLotText(c) }}</small>
               </td>
               <td class="num hide-sm hide-md" :data-tip="peHint(c.pe)">{{ c.pe?.toFixed(1) ?? '-' }}</td>
@@ -196,7 +196,7 @@
                     <div class="detail-title">
                       <span class="amber">{{ c.code }}</span>
                       <span>{{ c.name }}</span>
-                      <span class="m-only num">{{ c.price?.toFixed(3) ?? '-' }} · {{ c.pct_chg != null ? (c.pct_chg > 0 ? '+' : '') + c.pct_chg.toFixed(2) + '%' : '-' }}</span>
+                      <span class="m-only num">{{ fmtPrice(c.price, digitsOf(c.code)) }} · {{ c.pct_chg != null ? fmtSignedPct(c.pct_chg / 100) : '-' }}</span>
                       <span class="tag tag-hold">{{ typeLabel(c.instrument_type) }}</span>
                     </div>
                     <p class="reason">{{ c.recommend_reason || '暂无推荐理由' }}</p>
@@ -215,11 +215,11 @@
                     <div class="metric-grid">
                       <div class="metric">
                         <label>生成时可用资金</label>
-                        <strong>{{ fmt(c.available_cash) }}</strong>
+                        <strong>{{ fmtMoney(c.available_cash) }}</strong>
                       </div>
                       <div class="metric">
                         <label>建议金额（本轮预算内）</label>
-                        <strong>{{ fmt(c.recommend_amount || 0) }}</strong>
+                        <strong>{{ fmtMoney(c.recommend_amount || 0) }}</strong>
                       </div>
                       <div class="metric">
                         <label>建议数量</label>
@@ -227,7 +227,7 @@
                       </div>
                       <div class="metric">
                         <label>占总资产</label>
-                        <strong>{{ c.recommend_weight_pct?.toFixed(2) ?? '0.00' }}%</strong>
+                        <strong>{{ fmtPct((c.recommend_weight_pct ?? 0) / 100, 2) }}</strong>
                       </div>
                     </div>
                     <div v-if="factorScores(c)" class="factor-grid">
@@ -302,6 +302,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
+import { digitsOf, fmtMoney, fmtPct, fmtPrice, fmtSignedPct } from '../utils/format'
 
 const candidates = ref([])
 const summary    = ref({})
@@ -558,11 +559,9 @@ function toggle(code) {
   expandedCode.value = expandedCode.value === code ? '' : code
 }
 
-const fmt = v => v != null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})}` : '-'
-
 function minLotText(c) {
   const minAmount = c.detail?.min_lot_amount
-  return minAmount ? `一手约 ${fmt(minAmount)}` : '-'
+  return minAmount ? `一手约 ${fmtMoney(minAmount)}` : '-'
 }
 
 function typeLabel(t) {

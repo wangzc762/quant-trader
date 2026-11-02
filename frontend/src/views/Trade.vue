@@ -39,8 +39,8 @@
               <button class="btn btn-ghost" @click="fetchBuyPrice" :disabled="!buy.code || buy.loading">↻ 刷新</button>
             </div>
             <div v-if="buy.price" class="price-hint">
-              <template v-if="isSim">参考现价：<span class="num amber">¥{{ buy.price.toFixed(4) }}</span> · 成交价以卖一价为准</template>
-              <template v-else>参考现价：<span class="num amber">¥{{ buy.price.toFixed(4) }}</span></template>
+              <template v-if="isSim">参考现价：<span class="num amber">{{ fmtPrice(buy.price, 4) }}</span> · 成交价以卖一价为准</template>
+              <template v-else>参考现价：<span class="num amber">{{ fmtPrice(buy.price, 4) }}</span></template>
             </div>
           </div>
 
@@ -129,11 +129,11 @@
               </div>
               <div class="holding-row">
                 <span data-tip="平均买入成本价">成本价</span>
-                <strong class="num">¥{{ selectedHolding.cost.toFixed(4) }}</strong>
+                <strong class="num">{{ fmtPrice(selectedHolding.cost, 4) }}</strong>
               </div>
               <div class="holding-row">
                 <span data-tip="当前市场价格">现价</span>
-                <strong class="num" :class="pnlCls(selectedHolding.pnlPct)">¥{{ selectedHolding.price?.toFixed(4) ?? '-' }}</strong>
+                <strong class="num" :class="pnlCls(selectedHolding.pnlPct)">{{ fmtPrice(selectedHolding.price, 4) }}</strong>
               </div>
               <div class="holding-row">
                 <span>浮动盈亏</span>
@@ -172,10 +172,10 @@
               </div>
               <div v-show="!isNarrow || sellFeeOpen" id="sell-fee-detail" class="fee-detail">
                 <div class="fee-row"><span data-tip="价格 × 数量">成交金额</span><span class="num">{{ fmtMoney(sellCost.amount) }}</span></div>
-                <div class="fee-row"><span>佣金</span><span class="num">-{{ fmtMoney(sellCost.commission) }}</span></div>
+                <div class="fee-row"><span>佣金</span><span class="num">{{ fmtSignedMoney(0 - sellCost.commission) }}</span></div>
                 <div class="fee-row" :class="{ 'fee-zero': !sellCost.stamp }">
                   <span data-tip="个股 0.05%；ETF、可转债免征">印花税</span>
-                  <span class="num">{{ sellCost.stamp ? '-' + fmtMoney(sellCost.stamp) : '免征' }}</span>
+                  <span class="num">{{ sellCost.stamp ? fmtSignedMoney(0 - sellCost.stamp) : '免征' }}</span>
                 </div>
                 <div class="fee-row fee-total">
                   <span>预计到账</span>
@@ -236,7 +236,7 @@
             <tr v-for="a in alerts" :key="a._id">
               <td class="num amber">{{ a.stock_code }}<span v-if="a.name" style="color:var(--qt-text-1);margin-left:6px">{{ a.name }}</span></td>
               <td><span class="tag" :class="a.condition === 'above' ? 'tag-buy' : 'tag-sell'">{{ a.condition === 'above' ? '≥ 涨到' : '≤ 跌到' }}</span></td>
-              <td class="num">¥{{ a.target_price }}</td>
+              <td class="num">{{ fmtPrice(a.target_price) }}</td>
               <td>
                 <span v-if="a.triggered_at" class="tag tag-filled" :data-tip="`触发价 ¥${a.triggered_price} · ${a.triggered_at}`">已触发</span>
                 <span v-else-if="a.enabled" class="tag tag-pending">监控中</span>
@@ -267,9 +267,9 @@
             <td class="num" style="font-size:11px;color:var(--qt-text-2)">{{ t.time }}</td>
             <td class="num amber">{{ t.code }}</td>
             <td><span :class="t.side==='买入'?'tag-buy':'tag-sell'" class="tag">{{ t.side }}</span></td>
-            <td class="num">¥{{ t.price.toFixed(4) }}</td>
+            <td class="num">{{ fmtPrice(t.price, 4) }}</td>
             <td class="num">{{ t.quantity }}</td>
-            <td class="num">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
+            <td class="num">{{ fmtMoney(t.amount) }}</td>
             <td><span class="tag tag-filled">已成交</span></td>
           </tr>
         </tbody>
@@ -285,6 +285,7 @@ import { useModeStore } from '../stores/mode'
 import { useToastStore } from '../stores/toast'
 import { api } from '../api'
 import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
+import { fmtMoney, fmtPrice, fmtSignedMoney } from '../utils/format.js'
 
 const toast = useToastStore()
 
@@ -382,7 +383,6 @@ const selectedHolding = computed(() =>
 
 // 模拟盘直接读台账里的可用资金；实盘以券商账户为准，不在这里显示
 const simCash = computed(() => isSim.value ? (store.portfolio?.cash ?? null) : null)
-const fmtMoney = v => '¥' + (+v).toLocaleString('zh-CN', { minimumFractionDigits: 2 })
 
 // ── 费用预估：与后端 paper._calc_cost 同口径 ──────────────
 // 佣金 = max(金额 × 佣金率, 最低佣金)；印花税只对个股卖出收（ETF/可转债免征）。

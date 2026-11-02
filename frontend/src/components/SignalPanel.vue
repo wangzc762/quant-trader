@@ -17,7 +17,7 @@
             <div class="conf-fill" :style="{ width:(s.confidence*100)+'%', background:confColor(s.confidence) }"></div>
           </div>
           <span class="num conf-pct" :style="{ color:confColor(s.confidence) }">
-            {{ (s.confidence*100).toFixed(0) }}%
+            {{ fmtPct(s.confidence, 0) }}
           </span>
         </div>
         <span :class="s.passed_risk ? 'tag-pass' : 'tag-block'" class="tag signal-status"
@@ -34,6 +34,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { fmtPct } from '../utils/format.js'
 
 const props = defineProps({ signals: { type: Array, default: () => [] } })
 
