@@ -907,3 +907,9 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - 两主题 `pageErrors=[]`，1600 `docW=1600`。
 - 结论：图表与类型色已统一到 `useChartPalette`/`instrumentType.js`，源码里不再有 v2 十六进制主题色（palette 派生数组内的固定色相除外）。
 - 下一轮候选：①`App.vue` 垫片分批下线（amber 47 / text-dim 59 / border 34 / red 19 / green 17 / bg2 3）②`package.json` 删 element-plus 依赖 ③`/logs` 大日志虚拟滚动 ④`/backtest` 表单越界即时提示。
+
+### 第 23 轮 · test 补充（2026-11-02 18:00）
+- 全站回归 sweep：13 路由 × {暗, 亮} × {1600, 390} = 52 次加载，`docW>winW` **0 次**、正文 `undefined/NaN` **0 次**、`pageerror` **0 条**。
+- 容器全量：`Ran 1944 tests in 105.279s / OK (skipped=24)`（后端本轮未改，作为回归确认）。
+- 真实 DOM 断言：设置页 6 个 `.type-badge` 颜色两两不同；交易页 `512480` → 「行业ETF」`#ff8a4c` 1px 实边；行情页 K 线 canvas 723×564 有像素。
+- 下一轮优先级不变：①`App.vue` 垫片分批下线 ②`package.json` 删 element-plus ②`/logs` 大日志虚拟滚动 ③`/backtest` 表单越界提示。
