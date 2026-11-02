@@ -43,6 +43,15 @@ os.environ.setdefault(
     "SCHEDULER_DB_PATH",
     os.path.join(tempfile.gettempdir(), "quant-trader-test-scheduler.sqlite3"))
 
+# 目标指纹文件（data/runtime_target.json）：有测试会起 API 的 lifespan，
+# 那里 `record_target("api")` 写的就是这个文件，而测试进程的库名被下面切成
+# `quant_trader_test`。2026-11-02 实测：在 quant-scheduler 容器里跑一次全量，
+# 生产 backend 的 readiness 立刻变成 503（api 指纹=quant_trader_test、
+# scheduler 指纹=quant_trader，「连接了不同的存储目标」）。
+os.environ.setdefault(
+    "TARGET_RECORD_PATH",
+    os.path.join(tempfile.gettempdir(), "quant-trader-test-runtime-target.json"))
+
 
 def _noop_send(*_args, **_kwargs) -> bool:
     """替代真实发送：一律返回成功，不做任何网络动作。"""
