@@ -1003,3 +1003,20 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 **已知边界**：`/backtest` 的隐藏字段仍参与校验（ATR 模式下看不到 `stop_loss_pct` 的红字但按钮会禁用）；这些值确实会进 `risk_overrides`，暂按「无条件校验」保留。
 
 **下一轮候选**：①`/logs` 搜索命中高亮与「跳到下一处」②`/stats` 的「相对沪深300」口径浮层说明 ③`/signals` 详情面板的 K 线懒加载（现在选中即拉）④前端单测基建（vitest）覆盖 `utils/instrumentType.js` 与工具函数。
+
+
+### 第 25/26 轮 · test（2026-11-02 18:30）
+**动因**：垫片删完后想确认没有「引用已删变量」的静默回退，写了个静态检查 `.shots/probe/varcheck.js`（抽取 src 下 .vue/.css/.js 里所有 `var(--x)`，与 `--x:` 定义集合比对，允许 `css('--x','兜底')` 的 JS 读取）。
+
+**发现并修掉的真实缺陷（commit `e4f6b99`，5 files / +10 −10）**
+1. `var(--qt-text)` 全站 **7 处**引用一个根本不存在的变量（Orders 日期输入、Trade 费用数字、App 空状态标题）：颜色会 inherit 而不是预期的正文色。统一改 `--qt-text-1`。
+2. `frontend/src/views/Screening.vue:654` 的 `var(--green, var(--qt-ok))`：`--green` 已在上一轮删除，仅靠兜底才没黑掉 → 直接写 `--qt-ok`。
+3. `frontend/src/views/Settings.vue:417-418` 建库提示用 v2 青色硬编码 `rgba(0,200,220,…)` 与未定义的 `var(--cyan,#22d3ee)` → 改 `color-mix(... var(--qt-accent-2) 6%/18%, transparent)` + `var(--qt-accent-2)`。
+
+**验证**
+- `varcheck.js`：40 文件、81 个变量引用、104 处定义 → **OK: every var(--x) has a definition or a JS fallback**。
+- `sweep25.js`：13 路由 × 暗/亮 × 1600/390 = **52 组合，bad=0**（`docW<=winW`、无 undefined/NaN、无 pageerror、卡片有底色、圆角 18px 全一致）。
+- 定点取色：`/orders` 的 `.date-input` 暗 `rgb(233,237,246)` / 亮 `rgb(13,18,32)`；`/settings` 建库提示 `<b>` 暗 `rgb(53,208,230)` / 亮 `rgb(34,195,221)`、底色 `color(srgb …/0.06)`。
+- 390 截图：`/logs`、`/backtest`（暗/亮）`docW=390` 无横滚。
+
+**下一轮优先级**：①`/logs` 搜索命中高亮 + 跳转（现在只能过滤）②`/stats` 的「相对沪深300」口径浮层 ③`/signals` 详情面板 K 线懒加载 ④前端单测基建（vitest）覆盖 `utils/instrumentType.js`、`varcheck` 这类静态检查可进 CI 脚本 ⑤`/backtest` 隐藏字段校验与模式联动。
