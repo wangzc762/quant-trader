@@ -159,9 +159,20 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
 import { api } from '../api'
-import KlineChart from './charts/KlineChart.vue'
+
+// KlineChart 内部 import echarts/core（≈491KB）。Dashboard 是首屏路由、本组件被它静态 import，
+// 静态引用会让首屏就下载整个 ECharts；改成异步后只有真的打开「今日待办」详情才加载。
+const TmChartLoading = { inheritAttrs: false, render: () => h('div', { class: 'tm-chart-loading' }, '加载走势图…') }
+const TmChartError = { inheritAttrs: false, render: () => h('div', { class: 'tm-chart-loading is-err' }, '走势图加载失败') }
+const KlineChart = defineAsyncComponent({
+  loader: () => import('./charts/KlineChart.vue'),
+  loadingComponent: TmChartLoading,
+  errorComponent: TmChartError,
+  delay: 0,
+  timeout: 15000,
+})
 import { useEscClose } from '../composables/useEscClose'
 import { useModeStore } from '../stores/mode'
 import { usePortfolioStore } from '../stores/portfolio'
@@ -311,6 +322,10 @@ defineExpose({ load })
 .tm-metric label { display:block;font-size:10px;color:var(--qt-text-3);margin-bottom:5px;letter-spacing:.5px; }
 .tm-metric strong { font-size:15px;font-family:var(--font-num);color:var(--qt-text-1); }
 .tm-section { margin-bottom:16px; }
+/* 异步 K 线占位：与 :height="260" 严格等高，避免展开瞬间面板跳动 */
+.tm-chart-loading { box-sizing:border-box;height:260px;width:100%;display:flex;align-items:center;justify-content:center;
+  border:1px dashed var(--qt-line);border-radius:var(--qt-radius-sm);color:var(--qt-text-3);font-size:var(--qt-fs-xs);letter-spacing:.5px; }
+.tm-chart-loading.is-err { color:var(--qt-text-2);border-style:solid; }
 .tm-label { font-size:11px;font-family:var(--font-num);letter-spacing:1px;color:var(--qt-accent);text-transform:uppercase;margin-bottom:7px; }
 .tm-why { margin:0;font-size:13.5px;line-height:1.8;color:var(--qt-text-1);padding:12px 14px;background:color-mix(in srgb, var(--qt-accent) 6%, transparent);border-left:3px solid var(--qt-accent);border-radius:0 7px 7px 0; }
 .tm-text { margin:0;font-size:13px;line-height:1.8;color:var(--qt-text-2);white-space:pre-wrap; }

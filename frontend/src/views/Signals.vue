@@ -231,7 +231,13 @@ import { useModeStore } from '../stores/mode'
 // 占位必须与图表等高：:height="280" 是 KlineChart 的组件总高（含 29px 头部），
 // 所以占位也是 280px（border-box，1px 虚线框算在内），展开瞬间就占住高度，
 // chunk 到位后换成图表不会引起面板跳动。
-const KlineLoading = { render: () => h('div', { class: 'kline-loading' }, '加载走势图…') }
+// 占位里的 inheritAttrs:false：loadingComponent 会原样收到异步组件的 props
+// （code / height / markDate / marks），不关掉透传就会变成 div 上的脏属性，
+// marks 还会被字符串化成 marks="[object Object]"。
+const KlineLoading = {
+  inheritAttrs: false,
+  render: () => h('div', { class: 'kline-loading' }, '加载走势图…'),
+}
 // 发版后旧 hash 的 chunk 404 时兜底，别在详情里留一块空白。
 // inheritAttrs:false 是为了不让 errorComponent 收到的 error prop 落到 DOM 属性上。
 const KlineLoadError = {
