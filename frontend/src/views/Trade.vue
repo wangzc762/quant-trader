@@ -363,7 +363,7 @@ const realHoldings  = ref([])
 const sellHoldings = computed(() => {
   if (isSim.value) {
     return simPositions.value.map(p => ({
-      code: p.stock_code, name: p.stock_code,
+      code: p.stock_code, name: p.stock_name || p.stock_code,
       quantity: p.quantity, available: p.available,
       cost: p.cost_price, price: p.current_price,
       pnlPct: p.profit_pct * 100,
