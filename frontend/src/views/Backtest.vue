@@ -547,8 +547,8 @@ function shortLabel(cfg) {
   const ro = cfg.risk_overrides || {}
   const parts = [range]
   if (ro.stop_loss_mode === 'atr') parts.push(`ATR×${ro.atr_stop_multiplier ?? 2}`)
-  else if (ro.stop_loss_pct != null) parts.push(`止损${Math.round(ro.stop_loss_pct * 100)}%`)
-  if (ro.take_profit_pct != null) parts.push(`止盈${Math.round(ro.take_profit_pct * 100)}%`)
+  else if (ro.stop_loss_pct != null) parts.push(`止损${fmtPct(ro.stop_loss_pct, 0)}`)
+  if (ro.take_profit_pct != null) parts.push(`止盈${fmtPct(ro.take_profit_pct, 0)}`)
   if (cfg.factor_weights && Object.keys(cfg.factor_weights).length) parts.push(`${Object.keys(cfg.factor_weights).length}因子`)
   return parts.join(' · ')
 }

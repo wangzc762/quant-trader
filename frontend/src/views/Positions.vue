@@ -48,8 +48,8 @@
                   <span v-if="t1Locked(pos)" class="t1-note"
                     :class="{ 't1-frozen': !t1IsToday(pos) }">{{ t1Note(pos) }}</span>
                 </td>
-                <td class="num c-opt">{{ pos.cost_price.toFixed(2) }}</td>
-                <td class="num c-opt">{{ pos.current_price.toFixed(2) }}</td>
+                <td class="num c-opt">{{ fmtPrice(pos.cost_price, digitsOf(pos.stock_code)) }}</td>
+                <td class="num c-opt">{{ fmtPrice(pos.current_price, digitsOf(pos.stock_code)) }}</td>
                 <td class="num c-opt">{{ fmt(pos.market_value) }}</td>
                 <td>
                   <div class="num" :class="pnlCls(pos.profit)">{{ fmtPnl(pos.profit) }}</div>
@@ -88,13 +88,13 @@
                 </td>
                 <td>{{ h.stock_name || '-' }}</td>
                 <td class="num">{{ h.count ?? '-' }}</td>
-                <td class="num">{{ h.avg_cost?.toFixed(4) ?? '-' }}</td>
-                <td class="num">{{ h.current_price?.toFixed(4) ?? '-' }}</td>
-                <td class="num">{{ h.current_amount ? fmt(h.current_amount) : '-' }}</td>
-                <td class="num" style="color:var(--qt-text-2)">{{ h.cost_amount ? fmt(h.cost_amount) : '-' }}</td>
+                <td class="num">{{ fmtPrice(h.avg_cost, digitsOf(h.stock_code)) }}</td>
+                <td class="num">{{ fmtPrice(h.current_price, digitsOf(h.stock_code)) }}</td>
+                <td class="num">{{ h.current_amount != null ? fmt(h.current_amount) : '-' }}</td>
+                <td class="num" style="color:var(--qt-text-2)">{{ h.cost_amount != null ? fmt(h.cost_amount) : '-' }}</td>
                 <td class="num" :class="pnlCls(h.change_pct)"
-                  :data-tip="`成本价 ${h.avg_cost?.toFixed(4)}，当前盈亏 ${h.change_pct?.toFixed(2)}%`">
-                  {{ h.change_pct != null ? (h.change_pct>0?'+':'')+h.change_pct.toFixed(2)+'%' : '-' }}
+                  :data-tip="`成本价 ${fmtPrice(h.avg_cost, digitsOf(h.stock_code))}，当前盈亏 ${h.change_pct != null ? fmtSignedPct(h.change_pct / 100) : '-'}`">
+                  {{ h.change_pct != null ? fmtSignedPct(h.change_pct / 100) : '-' }}
                 </td>
                 <td style="font-size:11px;color:var(--qt-text-2)">{{ h.last_update?.slice(0,16)||'-' }}</td>
               </tr>
@@ -154,6 +154,8 @@ import PieChart from '../components/charts/PieChart.vue'
 import KlineChart from '../components/charts/KlineChart.vue'
 import Reconcile from '../components/Reconcile.vue'
 import { t1Locked, t1IsToday, t1Note } from '../utils/position.js'
+// 价格/百分比统一口径：ETF 3 位、个股 2 位；change_pct 是百分数数值，传比例给 fmtSignedPct
+import { fmtMoney, fmtPct, fmtPrice, fmtSignedMoney, fmtSignedPct, digitsOf } from '../utils/format.js'
 
 const store     = usePortfolioStore()
 const modeStore = useModeStore()
@@ -243,9 +245,9 @@ const summaryRows = computed(() => {
   ]
 })
 
-const fmt    = v => v!=null ? `¥${(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
-const fmtPnl = v => v!=null ? `${+v>=0?'+':''}¥${Math.abs(+v).toLocaleString('zh-CN',{minimumFractionDigits:2})}` : '-'
-const fmtPct = v => v!=null ? `${(+v*100).toFixed(2)}%` : '-'
+// 金额统一走 format.js：浮动盈亏负值不再丢符号、超 2 位小数不再露尾巴
+const fmt    = v => v != null ? fmtMoney(v) : '-'
+const fmtPnl = v => v != null ? fmtSignedMoney(v) : '-'
 const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 </script>
 

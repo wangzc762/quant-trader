@@ -55,10 +55,10 @@
             <td><span :class="o.action==='买入'?'tag-buy':'tag-sell'" class="tag">{{ o.action }}</span></td>
             <td class="num" :title="`¥${o.price}`">{{ fmtPrice(o.price, digitsOf(o.stock_code)) }}</td>
             <td class="num">{{ o.quantity }}</td>
-            <td class="num c-opt">¥{{ o.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
+            <td class="num c-opt">{{ fmtMoney(o.amount) }}</td>
             <td class="num c-opt cell-dim"
-              :data-tip="`佣金 ¥${o.commission.toFixed(2)} + 印花税 ¥${o.stamp_duty.toFixed(2)}`">
-              ¥{{ (o.commission+o.stamp_duty).toFixed(2) }}
+              :data-tip="`佣金 ${fmtMoney(o.commission)} + 印花税 ${fmtMoney(o.stamp_duty)}`">
+              {{ fmtMoney(o.commission + o.stamp_duty) }}
             </td>
             <td><span :class="statusTag(o.status)" class="tag" :data-tip="statusHint(o.status)">{{ statusLabel(o.status) }}</span></td>
             <td class="c-opt cell-note">{{ o.reject_reason || '-' }}</td>
@@ -86,8 +86,8 @@
             <td><span :class="t.trans_type==='buy'?'tag-buy':'tag-sell'" class="tag">{{ t.trans_type==='buy'?'买入':'卖出' }}</span></td>
             <td class="num">{{ t.price ? fmtPrice(t.price, digitsOf(t.stock_code)) : '-' }}</td>
             <td class="num">{{ t.quantity ?? '-' }}</td>
-            <td class="num c-opt">¥{{ t.amount.toLocaleString('zh-CN',{minimumFractionDigits:2}) }}</td>
-            <td class="num" style="color:var(--qt-text-2)">{{ t.commission ? `¥${t.commission.toFixed(2)}` : '-' }}</td>
+            <td class="num c-opt">{{ fmtMoney(t.amount) }}</td>
+            <td class="num" style="color:var(--qt-text-2)">{{ t.commission != null ? fmtMoney(t.commission) : '-' }}</td>
             <td class="c-opt" style="font-size:12px;color:var(--qt-text-2)">{{ t.notes || '-' }}</td>
           </tr>
         </tbody>
@@ -106,7 +106,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useModeStore } from '../stores/mode'
 import { api } from '../api'
-import { fmtPrice, digitsOf } from '../utils/format.js'
+import { fmtPrice, fmtMoney, digitsOf } from '../utils/format.js'
 
 const modeStore    = useModeStore()
 const isSim        = computed(() => modeStore.mode === 'sim')

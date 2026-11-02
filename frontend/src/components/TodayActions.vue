@@ -30,7 +30,7 @@
             </div>
             <div class="act-line2">
               持有 {{ a.held_qty }} 股
-              <span v-if="a.pnl_pct != null" :class="a.pnl_pct >= 0 ? 'c-up' : 'c-down'">· 盈亏 {{ a.pnl_pct }}%</span>
+              <span v-if="a.pnl_pct != null" :class="a.pnl_pct >= 0 ? 'c-up' : 'c-down'">· 盈亏 {{ fmtPct(a.pnl_pct / 100) }}</span>
             </div>
             <div class="act-reason">{{ a.reason }}</div>
             <div class="act-more">点击查看原因 →</div>
@@ -44,12 +44,12 @@
             <div class="act-line1">
               <span class="act-code">{{ a.code }}</span>
               <span class="act-name">{{ a.name || '' }}</span>
-              <span v-if="a.umpire" class="act-umpire" :class="a.umpire.verdict === 'pass' ? 'pass' : 'veto'">⚖{{ Math.round((a.umpire.probability||0)*100) }}%</span>
+              <span v-if="a.umpire" class="act-umpire" :class="a.umpire.verdict === 'pass' ? 'pass' : 'veto'">⚖{{ fmtPct(a.umpire.probability || 0) }}</span>
             </div>
             <div class="act-line2">
-              <span v-if="a.confidence != null">置信 {{ Math.round(a.confidence*100) }}%</span>
+              <span v-if="a.confidence != null">置信 {{ fmtPct(a.confidence) }}</span>
               <span v-if="a.final_quantity">· 建议 {{ a.final_quantity }} 股</span>
-              <span v-if="a.final_amount">· {{ money(a.final_amount) }}</span>
+              <span v-if="a.final_amount">· {{ fmtMoney(a.final_amount, 0) }}</span>
             </div>
             <div class="act-reason">{{ a.reason }}</div>
             <div class="act-more">点击查看原因 →</div>
@@ -66,8 +66,8 @@
               <span class="act-kind watch">近止损</span>
             </div>
             <div class="act-line2">
-              现价 ¥{{ a.price }} · 止损线 ¥{{ a.stop_line }}
-              <span class="c-down">· 距 {{ a.gap_pct }}%</span>
+              现价 {{ fmtPrice(a.price, digitsOf(a.code)) }} · 止损线 {{ fmtPrice(a.stop_line, digitsOf(a.code)) }}
+              <span class="c-down">· 距 {{ fmtPct(a.gap_pct / 100) }}</span>
             </div>
             <div class="act-more">点击查看原因 →</div>
           </div>
@@ -130,7 +130,7 @@
               <div class="tm-label">⚖ ML 交易裁判</div>
               <p class="tm-umpire" :class="selected.item.umpire.verdict === 'pass' ? 'pass' : 'veto'">
                 {{ selected.item.umpire.verdict === 'pass' ? '放行' : '否决' }} ·
-                预测盈利概率 {{ Math.round((selected.item.umpire.probability||0)*100) }}%
+                预测盈利概率 {{ fmtPct(selected.item.umpire.probability || 0) }}
                 <span class="tm-umpire-reason">{{ selected.item.umpire.reason }}</span>
               </p>
             </div>
@@ -161,6 +161,7 @@
 <script setup>
 import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
 import { api } from '../api'
+import { fmtMoney, fmtNum, fmtPct, fmtPrice, digitsOf } from '../utils/format.js'
 
 // KlineChart 内部 import echarts/core（≈491KB）。Dashboard 是首屏路由、本组件被它静态 import，
 // 静态引用会让首屏就下载整个 ECharts；改成异步后只有真的打开「今日待办」详情才加载。
@@ -193,8 +194,6 @@ async function load() {
   catch { data.value = {} }
   finally { loading.value = false }
 }
-
-const money = v => Number(v || 0) > 0 ? `¥${Number(v).toLocaleString('zh-CN', {maximumFractionDigits:0})}` : ''
 
 // ── 详情弹窗 ──────────────────────────────────────────
 const selected = ref(null)   // { item, cat }
@@ -232,21 +231,21 @@ function signalDate(sel) {
 
 function metrics(sel) {
   const a = sel.item, out = []
-  if (a.confidence != null) out.push({ k: '置信度', v: Math.round(a.confidence*100) + '%' })
-  if (a.risk_score != null) out.push({ k: '风险分', v: Math.round(a.risk_score*100) + '/100' })
+  if (a.confidence != null) out.push({ k: '置信度', v: fmtPct(a.confidence) })
+  if (a.risk_score != null) out.push({ k: '风险分', v: fmtNum(a.risk_score * 100, 0) + '/100' })
   if (sel.cat === 'buy') {
-    if (a.target_price) out.push({ k: '目标价', v: '¥' + a.target_price })
+    if (a.target_price) out.push({ k: '目标价', v: fmtPrice(a.target_price, digitsOf(a.code)) })
     if (a.final_quantity) out.push({ k: '建议数量', v: a.final_quantity + ' 股' })
-    if (a.final_amount) out.push({ k: '预计金额', v: money(a.final_amount) })
+    if (a.final_amount) out.push({ k: '预计金额', v: fmtMoney(a.final_amount, 0) })
   } else if (sel.cat === 'sell') {
     if (a.held_qty) out.push({ k: '持有', v: a.held_qty + ' 股' })
-    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: a.pnl_pct + '%', cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
-    if (a.target_price) out.push({ k: '参考价', v: '¥' + a.target_price })
+    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: fmtPct(a.pnl_pct / 100), cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
+    if (a.target_price) out.push({ k: '参考价', v: fmtPrice(a.target_price, digitsOf(a.code)) })
   } else if (sel.cat === 'watch') {
-    out.push({ k: '现价', v: '¥' + a.price })
-    out.push({ k: '止损线', v: '¥' + a.stop_line })
-    out.push({ k: '距止损', v: a.gap_pct + '%', cls: 'c-down' })
-    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: a.pnl_pct + '%', cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
+    out.push({ k: '现价', v: fmtPrice(a.price, digitsOf(a.code)) })
+    out.push({ k: '止损线', v: fmtPrice(a.stop_line, digitsOf(a.code)) })
+    out.push({ k: '距止损', v: fmtPct(a.gap_pct / 100), cls: 'c-down' })
+    if (a.pnl_pct != null) out.push({ k: '浮动盈亏', v: fmtPct(a.pnl_pct / 100), cls: a.pnl_pct >= 0 ? 'c-up' : 'c-down' })
   }
   return out
 }

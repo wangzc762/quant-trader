@@ -124,3 +124,22 @@ test('fmtNum: 纯数字千分位，不带货币符号', () => {
   assert.equal(fmtNum(null), '—')
   assert.equal(fmtNum('abc'), '—')
 })
+
+test('fmtPct: 默认 2 位小数，digits=0 时取整', () => {
+  assert.equal(fmtPct(0.1234), '12.34%', '默认保留 2 位')
+  assert.equal(fmtPct(0.1234, 0), '12%', '显式 0 位应四舍五入到整数百分比')
+  assert.equal(fmtPct(0.1234, 2), fmtPct(0.1234), '默认值等价于显式传 2')
+})
+
+test('digitsOf: 未知代码与缺省值都回落 2 位，ETF 为 3 位', () => {
+  assert.equal(digitsOf('999999'), 2, '不命中任何基金前缀 → 个股 2 位')
+  assert.equal(digitsOf(undefined), 2, '代码缺失 → 2 位')
+  assert.equal(digitsOf('510300'), 3, '510 开头是沪市 ETF → 3 位')
+})
+
+test('fmtSignedPct: 正号 / 零 / 负号（负号是 U+2212）', () => {
+  assert.equal(fmtSignedPct(0.0123), '+1.23%')
+  assert.equal(fmtSignedPct(0), '0.00%', '零不挂符号')
+  assert.equal(fmtSignedPct(-0.2), `${MINUS}20.00%`, '负号是 U+2212，不是 ASCII "-"')
+  assert.equal(fmtSignedPct(-0.2).charCodeAt(0), 0x2212)
+})
