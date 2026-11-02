@@ -1669,3 +1669,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - **ErrorBoundary 真的能兜住**：拦截 `/api/orders` 返回 `{"orders":123}`（对象当数组用）→ 页面只替换出「这个模块渲染出错」卡片，顶栏/侧栏/其它模块照常可用；`/logs`、`/screening`、`/stats` 喂脏数据则被各自的空值保护吃掉，不崩 —— 说明兜底层没误伤。
 - 回归：`npm test` **93 pass**（78 + 15）；`npm run build` 6.86s。
 - 下一轮优先级：①`hide-xs`(≤640) 与 `hide-sm` 重复，统一或补真实 480 档（先 grep 使用点）；②ECharts canvas 里的 `color-mix(..., var(--qt-*))` 是无效值（`Stats.vue:629/650/680`、`PieChart.vue:42`），canvas 不解析 CSS 变量，要换成 `#RRGGBBAA`；③明早 07:30/08:20/08:50 三处数据链路复查。
+
+
+## 第 54 轮 · test（2026-11-02 22:5x）
+
+- `npm test` 93 pass / 0 fail；`npm run build` 6.86s。
+- `sweep36.js`：48 次整页加载 `bad=[]`（无横滚、无 undefined/NaN、无 pageerror）。
+- App 外壳改动（ErrorBoundary 包裹 router-view）回归：5 页 × 暗/亮 × 390/1600 = 20 次加载，
+  - 暗色 `body` 背景恒为 `rgb(10,13,19)`、亮色恒为 `rgb(245,246,249)`（主题链路没被包装层打断）；
+  - 每档 `documentElement.scrollWidth == 视口`；`pageerror` 0；没有误触发 `.eb-card`（兜底层没抢正常渲染）。
+- ErrorBoundary 的正向验证（上一段已做，记在一起）：拦截 `/api/orders` 返回 `{"orders":123}` → 只渲染「这个模块渲染出错」卡片，顶栏/侧栏照常；`/logs`、`/screening`、`/stats` 喂脏数据不崩。
+- 成交后清提示的路径由 worker 在 Vue 运行时验证（`flush:'sync'` 前后对比），未在生产造真实成交单（避免再往模拟台账写测试订单）。
+- 下一轮优先级：①`hide-xs`(≤640) 与 `hide-sm` 重复，统一命名或补真实 480 档；②canvas 里的 `color-mix(..., var(--qt-*))` 无效（`Stats.vue:629/650/680`、`PieChart.vue:42`），换 `#RRGGBBAA`；③明早 07:30/08:20/08:50 三处数据链路复查（盘前并行度 8 的耗时与 429）。
