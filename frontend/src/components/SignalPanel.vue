@@ -52,7 +52,8 @@ const merged = computed(() => {
 const repeated = computed(() => props.signals.length - merged.value.length)
 
 const actionTag = a => ({'买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold'}[a]||'tag-hold')
-const confColor = v => v>=.8?'var(--green)':v>=.65?'var(--amber)':'var(--red)'
+// 置信度低只代表「模型不确定」，不是危险，别用红色（会与涨色冲突）
+const confColor = v => v>=.8?'var(--qt-ok)':v>=.65?'var(--qt-accent)':'var(--qt-text-3)'
 const fmtTime = t => {
   if (!t) return '—'
   const s = String(t).replace('T', ' ')
@@ -79,7 +80,7 @@ const fmtTime = t => {
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
 .signal-conf-wrap { display:flex; align-items:center; gap:8px; min-width:0; }
-.conf-track { flex:1; height:3px; background:rgba(255,255,255,0.08); border-radius:2px; overflow:hidden; }
+.conf-track { flex:1; height:4px; background:var(--qt-surface-3); border-radius:2px; overflow:hidden; }
 .conf-fill  { height:100%; border-radius:2px; transition:width .4s ease; }
 .conf-pct   { font-size:11px; white-space:nowrap; flex-shrink:0; }
 .signal-status { justify-content:center; }

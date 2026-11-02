@@ -953,6 +953,19 @@ a { text-decoration:none; color:inherit; }
 }
 .empty-state .empty-title { margin: 0 0 6px; color: var(--qt-text-1); font-size: 13.5px; font-weight: 600; letter-spacing: 0; }
 .empty-state .empty-hint { margin: 0 auto; max-width: 380px; font-size: 12px; line-height: 1.7; color: var(--qt-text-3); }
+/* 大号数字用 UI 字体 + tabular-nums：比等宽字体更干净，列也对得齐 */
+.stat-value,
+.summary-item strong,
+.metric-value,
+.stat-strip :deep(.stat-value) {
+  font-family: var(--qt-font-ui) !important;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  letter-spacing: -.02em;
+}
+
+/* 滚动条更细更淡 */
+/* 滚动条更细更淡 */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--qt-surface-3); border-radius: 8px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--qt-accent-border); }

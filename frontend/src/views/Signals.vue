@@ -290,7 +290,8 @@ const groups = computed(() => {
 function toggleBatch(key) { collapsed.value[key] = !collapsed.value[key] }
 
 const actionTag = a => ({ '买入':'tag-buy','卖出':'tag-sell','持有':'tag-hold' }[a]||'tag-hold')
-const confColor = v => v>=.8?'var(--qt-ok)':v>=.65?'var(--qt-accent)':'var(--qt-danger)'
+// 置信度只是「模型有多确定」，低分不是危险信号，用红色会和涨色撞
+const confColor = v => v>=.8?'var(--qt-ok)':v>=.65?'var(--qt-accent)':'var(--qt-text-3)'
 const confHint  = v => v>=.8?'信号可靠性高':v>=.65?'信号可靠性中等':'信号可靠性较低'
 const riskTag   = v => v<=.3?'tag-pass':v<=.6?'tag-pending':'tag-rejected'
 const riskLabel = v => v<=.3?'低':v<=.6?'中':'高'
