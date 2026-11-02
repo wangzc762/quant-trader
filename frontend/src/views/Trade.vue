@@ -441,6 +441,8 @@ const buyTouched = ref(false)
 watch(
   [() => buy.value.code, () => buy.value.price, () => buy.value.quantity],
   () => { if (buy.value.code || buy.value.price || buy.value.quantity) buyTouched.value = true },
+  // sync：成交成功后复位的 false 才不会被这一拍异步回调改回 true（否则提示会残留）
+  { flush: 'sync' },
 )
 // 禁用条件不变：先选了持仓，再校验数量（非空/正数/不超可卖）与价格
 const sellCheck = computed(() => validateSell({
@@ -456,6 +458,8 @@ const sellTouched = ref(false)
 watch(
   [() => sell.value.code, () => sell.value.price, () => sell.value.quantity],
   () => { if (sell.value.code || sell.value.price || sell.value.quantity) sellTouched.value = true },
+  // sync：成交清空字段后复位的 false 才不会被这一拍异步回调改回 true
+  { flush: 'sync' },
 )
 
 // 文案优先级：没选持仓 → 可卖 0（T+1 冻结，最常见）→ 数量空/非正 → 非整手
@@ -609,6 +613,7 @@ async function executeBuy() {
         + (isSim.value && fill !== buy.value.price ? `（填的 ${buy.value.price}，模拟盘按卖一价成交）` : ''),
     }
     buy.value.price = fill
+    buyTouched.value = false                // 成交后表单回到「安静」态，再次动手才提示
     store.fetch()
   } catch (e) {
     buy.value.result = { ok: false, msg: `买入失败：${e.message}` }
@@ -648,6 +653,7 @@ async function executeSell() {
     sell.value.result = { ok: true, msg: `卖出成功 · ${sell.value.code} × ${sell.value.quantity}股 @ ¥${price}` }
     sell.value.code = ''
     sell.value.price = null
+    sellTouched.value = false               // 成交后表单回到「安静」态，再次动手才提示
     store.fetch()
     if (!isSim.value) realHoldings.value = (await api.getMysqlHoldings()).data
   } catch (e) {

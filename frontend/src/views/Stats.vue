@@ -331,6 +331,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../composables/useChartPalette'
 import { useEscClose } from '../composables/useEscClose'
+import { agoText, isStale } from '../utils/time.js'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
@@ -475,37 +476,12 @@ const execRows = computed(() => {
 
 // ── 复盘快照时效 ────────────────────────
 // computed_at 由后端落库时写成「%Y-%m-%d %H:%M:%S」（naive，服务器本地时间）。
-// 与 backend/engine/signal_review.py::_snapshot_expired 同一口径：不带时区的一律按 +08:00 解析。
-// 这里只换算「快照是多久之前算的」这一行小字，不参与任何统计 / 折叠逻辑。
-const SNAPSHOT_TZ = '+08:00'
-const REFRESH_AFTER_DAYS = 2   // 对齐 backend/engine/signal_review.py 的 REFRESH_AFTER_DAYS
-// 空值 / 解析失败返回 null：宁可整行不显示，也不渲染「快照 NaN 天前」
-const snapshotTs = iso => {
-  const s = String(iso || '').trim()
-  if (!s) return null
-  let norm = s.replace(' ', 'T')
-  if (!norm.includes('T')) norm += 'T00:00:00'                              // 只给了日期的兜底
-  if (!/(?:z|[+-]\d{2}:?\d{2})$/i.test(norm)) norm += SNAPSHOT_TZ           // 无时区按东八区
-  const t = Date.parse(norm)
-  return Number.isNaN(t) ? null : t
-}
-// 相对时间：<1 分钟「刚刚」、<60 分钟「N 分钟前」、<24 小时「N 小时前」，再往上「N 天前」
-const agoText = iso => {
-  const t = snapshotTs(iso)
-  if (t == null) return ''
-  // 时钟偏差导致时间戳在未来时按 0 处理，别显示「-3 分钟前」
-  const mins = Math.floor(Math.max(0, Date.now() - t) / 60000)
-  if (mins < 1) return '刚刚'
-  if (mins < 60) return `${mins} 分钟前`
-  const hours = Math.floor(mins / 60)
-  return hours < 24 ? `${hours} 小时前` : `${Math.floor(hours / 24)} 天前`
-}
-const computedAgo = computed(() => agoText(review.value.computed_at))
+// 解析口径（无时区按 +08:00）、相对时间文案、以及「超过 2 天算过期」都抽到
+// ../utils/time.js，与 backend/engine/signal_review.py::_snapshot_expired 对齐，并加了单测护栏。
+// 这里只把纯函数接上响应式：模板仍只读 computedAgo / reviewStale，行为不变。
+const computedAgo = computed(() => agoText(review.value?.computed_at))
 // 严格「超过 2 天」才提示重算，与后端 _snapshot_expired 的 age > timedelta(days=2) 一致
-const reviewStale = computed(() => {
-  const t = snapshotTs(review.value.computed_at)
-  return t != null && Date.now() - t > REFRESH_AFTER_DAYS * 86400000
-})
+const reviewStale = computed(() => isStale(review.value?.computed_at))
 
 onMounted(() => {
   load()

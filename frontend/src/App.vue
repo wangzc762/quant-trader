@@ -132,11 +132,14 @@
         </div>
       </div>
 
-      <router-view v-slot="{ Component }">
-        <transition name="fade" mode="out-in">
-          <component :is="Component" />
-        </transition>
-      </router-view>
+      <!-- 页面级渲染兜底：视图抛错时只替换这一块，侧栏/顶栏照常可用 -->
+      <ErrorBoundary>
+        <router-view v-slot="{ Component }">
+          <transition name="fade" mode="out-in">
+            <component :is="Component" />
+          </transition>
+        </router-view>
+      </ErrorBoundary>
     </main>
 
     <HelpBubble />
@@ -157,6 +160,7 @@ import { useEscClose } from './composables/useEscClose'
 import { computed } from 'vue'
 import HelpBubble from './components/HelpBubble.vue'
 import ToastHost from './components/ToastHost.vue'
+import ErrorBoundary from './components/ErrorBoundary.vue'
 
 const wsConnected   = ref(false)
 const currentTime   = ref('')
