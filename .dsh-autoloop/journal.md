@@ -1072,3 +1072,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 **回归**：13 路由 × 暗/亮 × 1600/390 = 52 组合全过；768 逐页 `docW=768`（screening/signals 的宽表在容器内横滚，不顶页）；新增 768 暗/亮首页截图（`.shots/round27_dash_768_*.png`）目视正常。
 
 **下一轮优先级**：①实盘 5 列统计带在 1025–1150 仍会被裁（要把内联 `gridTemplateColumns` 从 Dashboard 模板搬到 CSS，按模式加 class）②vitest 基建（instrumentType/金额格式化）③`/screening` 390 展开性能与「详情面板未自动展开」的探针口径 ④`/logs` 顶部省略提示的语义统一。
+
+
+### 第 27 轮 · test（2026-11-02 19:05）
+**测试结果（真实输出）**
+- `sweep27.js`：14 路由 × 暗/亮 × **390/768/1600** = **84 组合，bad=0**（无横向溢出、正文无 undefined/NaN、`pageerror=0`）。
+- `sidecheck.js`：390/640 抽屉 236px；768/900 图标栏 68px、内容 700/832；1024 宽侧栏 248px；1200 248px + 内容 952。
+- `tab768.js`：12 页 `docW=768`；screening/signals 的宽表在容器内横滚（不顶页）。
+- `test27.js` 日志：`1500/10730` → 点「载入更早」→ `3000/10730`（行数 1500→3000），`scrollTop 29383→29485`；输入 `ERROR` 后过滤成 194 行、命中 47 处、窗口没被重置。
+- `test27b.js` 日志跳转：点「下一处」后 400ms 仍在滚动（`curVisible=false`），**1200ms 后 `curVisible=true`、命中行距容器顶 85px** —— smooth scroll 需要约 1.2s，属动画时长而非错位。
+- `test27.js` 统计 390：4 个「样本少」胶囊、**0 个越出 390**；归因句按 11/22=50% 正确隐藏。
+- `test27c.js` 实盘首页 5 张卡：1024 → 两列（第 5 张换行）；1100/1150/1200 → 5 列，`docW=视口`、无元素越界；`clipcheck.js` 在 1100 下 5 个 `.stat-value` 均 `scrollWidth == clientWidth`（当前金额未裁切）。
+  → **更正上一轮的说法**：1025–1200 的 5 列并没有溢出，也没裁切当前金额；只有 8 位以上金额才会走 ellipsis。
+
+**结论**：本轮改动全部可复现验证通过；唯一的观感待办是日志跳转动画 1.2s 偏长（可改 `behavior:'auto'` 或 `scrollIntoView({block:'nearest'})`），以及 5 列统计带在窄平板上字号 20px 偏挤。
+
+**下一轮优先级**：①日志命中跳转改成即时（`block:'center', behavior:'auto'`）并复测 ②`/screening` 390 详情面板布局实测（用了两次探针都没展开，先修探针口径）③vitest 基建（instrumentType + 金额格式化纯函数）④实盘 5 列统计带把内联 grid 搬到 CSS（按 `isSim` 加 class），顺手解决 1025–1200 字号挤。
