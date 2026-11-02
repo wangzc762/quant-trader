@@ -100,10 +100,10 @@
           <small v-if="summary.snapshot">快照口径</small>
         </div>
         <div class="summary-item highlight">
-          <label>建议买入合计（本轮预算内）</label>
-          <strong>{{ fmt(summary.total_recommend_amount) }}</strong>
-          <small v-if="summary.total_recommend_amount_in_regime != null && summary.total_recommend_amount_in_regime !== summary.total_recommend_amount">
-            其中真能下手 {{ fmt(summary.total_recommend_amount_in_regime) }}
+          <label>{{ hasRealTarget ? '真能下手（过了买入线、防御档也放行）' : '建议买入合计（本轮预算内）' }}</label>
+          <strong>{{ fmt(primaryAmount) }}</strong>
+          <small v-if="hasRealTarget">
+            本轮分配合计 {{ fmt(summary.total_recommend_amount) }}（含未过买入线与防御档会拦的）
           </small>
           <small>
             {{ summary.buy_count }}/{{ summary.total_count }} 只可买
@@ -393,6 +393,18 @@ const usageLevel = computed(() => {
   if (p >= 40) return 'mid'
   return 'low'
 })
+
+// 「分配合计」里有未过买入线的、也有防御档注定拦下的，两者差得远时
+// 大字应该显示真能下手的钱，而不是把小字藏在下面（10-27 是 4159 对 1870）。
+const hasRealTarget = computed(() => {
+  const s = summary.value
+  return s.total_recommend_amount_in_regime != null
+    && s.total_recommend_amount != null
+    && Math.abs(+s.total_recommend_amount_in_regime - +s.total_recommend_amount) > 0.01
+})
+const primaryAmount = computed(() => hasRealTarget.value
+  ? summary.value.total_recommend_amount_in_regime
+  : summary.value.total_recommend_amount)
 
 const customWeightCount = ref(0)
 
