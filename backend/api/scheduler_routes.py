@@ -340,9 +340,10 @@ def _data_status_payload() -> dict:
     except Exception:
         pass
     out["pre_market"] = _run_bucket(pre, today, out["is_trading_day"],
-                                    count_keys=("analyzed_count", "signals_count"))
+                                    count_keys=("analyzed_count", "signals_count",
+                                                "analyzed", "signals"))
     out["screening"] = _run_bucket(scr, today, out["is_trading_day"],
-                                   count_keys=("candidate_count",))
+                                   count_keys=("candidate_count", "candidates"))
     out["data_status"] = _combine_status(out, today)
     out["reason"] = _status_reason(out)
     return out
@@ -367,7 +368,7 @@ def _run_bucket(run: Optional[dict], today, trading_day, count_keys=()) -> dict:
     bucket = {
         "available": True, "status": status, "at": at,
         "job_id": run.get("job_id"),
-        "counts": {k: summary.get(k) for k in count_keys if summary.get(k) is not None},
+        "counts": _pick_counts(summary, count_keys),
     }
     if status == "failed":
         bucket["data_status"] = "failed"
@@ -382,6 +383,31 @@ def _run_bucket(run: Optional[dict], today, trading_day, count_keys=()) -> dict:
     else:
         bucket["data_status"] = "待运行"
     return bucket
+
+
+def _pick_counts(summary: dict, keys) -> dict:
+    """从 summary 里挑计数：先看顶层，再进 stages.*.detail（盘前把计数埋在阶段里）。"""
+    out = {}
+    for k in keys:
+        if summary.get(k) is not None:
+            out[k] = summary.get(k)
+    if len(out) == len([k for k in keys]):
+        return out
+    for stage in (summary.get("stages") or {}).values():
+        if not isinstance(stage, dict):
+            continue
+        detail = stage.get("detail")
+        if isinstance(detail, str):
+            try:
+                detail = json.loads(detail)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(detail, dict):
+            continue
+        for k in keys:
+            if k not in out and detail.get(k) is not None:
+                out[k] = detail.get(k)
+    return out
 
 
 def _is_stale(at, today) -> bool:
@@ -423,10 +449,18 @@ def _status_reason(out: dict) -> str:
         return "今天的盘前还没跑（08:50 开始）"
     if status == "partial":
         return "盘前跑完了但有阶段失败，先看任务中心的阶段明细"
-    n = (pre.get("counts") or {}).get("analyzed_count")
-    m = (scr.get("counts") or {}).get("candidate_count")
-    if n or m:
-        return f"今天已分析 {n or '?'} 只、候选 {m or '?'} 只"
+    n = (pre.get("counts") or {}).get("analyzed_count") or (pre.get("counts") or {}).get("analyzed")
+    m = (pre.get("counts") or {}).get("signals_count") or (pre.get("counts") or {}).get("signals")
+    c = (scr.get("counts") or {}).get("candidate_count") or (scr.get("counts") or {}).get("candidates")
+    if n or m or c:
+        bits = []
+        if n:
+            bits.append(f"已分析 {n} 只")
+        if m:
+            bits.append(f"出信号 {m} 条")
+        if c:
+            bits.append(f"候选 {c} 只")
+        return "今天" + "、".join(bits)
     return "盘前与选股今天都跑完了"
 
 

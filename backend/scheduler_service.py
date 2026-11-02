@@ -310,6 +310,8 @@ class SchedulerService:
         """失败后 10 分钟补跑一次（一次性 job，不进周期表）。"""
         from datetime import timedelta
 
+        if job_id in self._retried:
+            return
         self._retried.add(job_id)
         run_at = datetime.now(SHANGHAI) + timedelta(minutes=self.RETRY_DELAY_MINUTES)
 

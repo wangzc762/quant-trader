@@ -50,6 +50,14 @@ class DataStatusTest(unittest.TestCase):
         self.assertEqual(out["data_status"], "ok")
         self.assertIn("已分析 15", out["reason"])
 
+    def test_counts_from_stage_detail(self):
+        summary = {"stages": {"analysis": {"status": "succeeded",
+                                           "detail": {"analyzed": 15, "signals": 15}}}}
+        out = _payload({"pre_market_real": [_run("succeeded", summary=summary)]})
+        self.assertEqual(out["pre_market"]["counts"]["analyzed"], 15)
+        self.assertIn("已分析 15", out["reason"])
+        self.assertIn("出信号 15", out["reason"])
+
     def test_non_trading_day(self):
         out = _payload({}, trading=False)
         self.assertEqual(out["data_status"], "no_trading_day")
