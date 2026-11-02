@@ -1534,3 +1534,24 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   2. `/trade` 实盘卖出路径（`count/avg_cost`）需要真实持仓才能验证，先做个「接口 mock + 字段映射单测」补上。
   3. 数据链路（11-03 早上）：07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前（并行度 8）耗时与 429 —— 明早开工第一件事。
   4. `App.vue` 的 `.hide-md` 只在 ≤900 生效，与新增 `.hide-tb`（≤1280）之间还留了 900–1280 的「只靠 hide-tb」区间，已有页面混用两种类；可考虑统一成 `data-col` 属性方案，但属重构、不急。
+
+
+## 第 46 轮 · analyze（2026-11-02 21:5x）
+
+只读诊断三件事，结论如下：
+
+1. **`/logs` 搜索跳转精度——不是缺陷，不用改**。拿生产最大一份运行（实盘 7278 行、渲染 1500 行）在 1600×1000 下实测：搜 `INFO` 得「第 1 / 共 10 处」，连按 8 次 ↓，每次命中行都完整落在 `.console`（高 680）可视区内，距顶 311–450px、行高 20–59px。`content-visibility:auto` 的估算误差在这份数据上没有造成偏移。第 45 轮列的这条优先级**撤销**，改为「仅在 3000 行以上且命中在窗口首尾时才可能偏，暂不处理」。
+2. **按路由分包已经合理**。13 条路由各开新页统计 JS 请求：只有 `/`（6 个）、`/stats`（5）、`/positions`（8）、`/backtest`（6）、`/quote`（8）会拉 `useChartPalette`/ECharts 分块，`/signals`、`/screening`、`/scheduler`、`/settings`、`/trade`、`/orders`、`/logs`、`/strategy` 都不拉图表分块。没有「不该拉图表的页面在拉图表」的浪费，这条也不做。
+3. 于是把本轮价值挪到「没被覆盖的交互路径」上，选四处互不重叠：
+   - `/trade` 的**实盘卖出**路径（`realHoldings` → 数量/均价 → 下单 payload）目前没有任何测试，且字段名与模拟盘不同（`avg_cost` vs `cost_price`），属于「写错了也不会有人知道」。
+   - 图标按钮缺可读名：`theme-btn`（暗/亮切换）、`nav-toggle`（抽屉）、`/logs` 的 ↑/↓ 命中导航，读屏与键盘用户无法识别。
+   - `/signals` 详情只能点开、不能 Esc 收起，也没有 ↑/↓ 在批次内切换（`/screening` 已有，手感不一致）。
+   - `/stats` 在复盘接口失败时只有一片空白，没有错误提示与重试。
+
+并行拆分（4 个 worker，文件互不重叠）：
+- W1 · `frontend/src/views/Trade.vue` + 新建 `frontend/src/utils/trade.js` + `frontend/tests/trade.test.js` · 把「实盘/模拟持仓 → 卖出表单选项与 payload」抽成纯函数并补单测（覆盖 `avg_cost`/`cost_price` 差异、available 为 0、数量超限）。
+- W2 · `frontend/src/App.vue` + `frontend/src/views/Logs.vue` · 图标按钮补 `aria-label`/`title`，主题切换补 `aria-pressed`，命中导航的 ↑/↓ 也补可读名。
+- W3 · `frontend/src/views/Signals.vue` · 详情支持 Esc 收起 + ↑/↓ 在信号行间切换（与 `/screening` 对齐），并给展开按钮补 `aria-expanded`。
+- W4 · `frontend/src/views/Stats.vue` · 复盘接口失败/为空时显示明确文案与「重试」，不再白屏。
+
+验收：`npm test` 全绿（新增 trade 用例）、`npm run build`、`sweep36.js` 48 次加载 `bad=[]`，再手工验 Esc/↑↓、主题按钮 aria、`/stats` 断网态。
