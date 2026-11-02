@@ -874,3 +874,26 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 2. `/screening` 390 的详情面板两次探测都没展开（探针问题或真不可点），先修探针再判断。
 3. `package.json` 仍依赖 `element-plus`（代码 0 引用），可删依赖减小 install 体积。
 4. `App.vue` 的 v2 垫片（`--amber/--green/--red/--bg2/--bg3/--line`）逐步下线。
+
+## 第 23 轮 · analyze（2026-11-02 17:4x）
+
+**上一轮遗留复核（只读实测）**
+- `/screening` 390 详情面板：**不是 bug，是探针时序** —— 页面加载后 800ms 时 API 还没回来（`.detail-panel` 0 个），1600ms 时有 1 个且默认展开第一条（源码 `Screening.vue:453` 载入后就把 `expandedCode` 设为第一条）。390 实测 `docW=390`、面板 360px、内部 grid 变单列；仅有 `panelScroll 365 vs clientWidth 360`（+5px）与 `detail-main 355 vs 340`（+15px）的内部溢出，页面不横滚。→ 本轮可顺手收口。
+- 图表/系列色仍是 v2 十六进制（grep 证据）：
+  - `components/charts/PieChart.vue:17 COLORS=['#ff8a4c','#12b981','#ff5c6c','#5b8def','#a98bff',…]`，且 tooltip 写死 `#0d1424/#c8d4e8/#5a6a84/#ff8a4c` —— 亮色主题下 tooltip 是深底浅字、图例字也偏暗。
+  - `components/charts/KlineChart.vue:103-109` 的 `css('--red','#ff5c6c')` 一族兜底值还是 v2；`--green` 兜底 `#12b981` 与 v3 `#12a05c` 不同。
+  - `views/Backtest.vue:453 CMP_COLORS=['#ff8a4c','#5b8def','#a98bff','#12b981']`（用于对比曲线 + `.cmp-dot`）。
+  - `views/Settings.vue:542-561` 与 `views/Trade.vue:542-549` **重复维护同一份** `typeOptions` 颜色表（`stock #5b8def / etf_broad #12b981 / etf_strategy #e0a02a / etf_sector #ff8a4c / bond_convert #a98bff / hk #ff8a4c`），改一处会漂移。
+- `element-plus` / `@element-plus/icons-vue` 仍在 `frontend/package.json` 依赖里，源码 0 引用；删依赖属安装体积优化，与视觉无关（本轮不做，排下一轮）。
+- `App.vue` 的 v2 垫片用量：`var(--amber)` 47、`var(--text-dim)` 59、`var(--border)` 34、`var(--red)` 19、`var(--green)` 17、`var(--bg2)` 3、`var(--bg3)` 0 —— 需按文件分批迁移，单独一轮做（避免和本轮图表文件冲突）。
+
+**本轮拆分（4 个 worker + 我串行）**
+| worker | 文件范围 | 交付 |
+|---|---|---|
+| A · 饼图配色 | `frontend/src/components/charts/PieChart.vue` | 系列色改 palette 派生数组；tooltip/legend 颜色改 CSS 变量（亮色可读） |
+| B · K 线兜底色 | `frontend/src/components/charts/KlineChart.vue` | `css('--red','#ff5c6c')` 一族兜底改 v3 值；标记色走 palette |
+| C · 回测对比色 | `frontend/src/views/Backtest.vue` | `CMP_COLORS` 改 computed + palette；`.cmp-dot` 与折线/散点同步 |
+| D · 类型色去重 | `frontend/src/utils/instrumentType.js`（新建）+ `views/Settings.vue` + `views/Trade.vue` | 抽出唯一 `typeOptions` 色表并复用，两页删重复定义 |
+| 我 · 选股详情收口 | `frontend/src/views/Screening.vue` | 390 下 detail-panel 内部 +5/+15px 溢出；随后统一构建/部署/双主题双宽度截图 |
+
+**下一轮候选**：①`App.vue` 垫片按文件分批下线（≈179 处）②`package.json` 删 element-plus 依赖并更新 lock ③`/logs` 控制台大日志虚拟滚动 ④`/backtest` 表单校验提示（金额/天数越界时的即时文案）。
