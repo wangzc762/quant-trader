@@ -699,3 +699,31 @@ ERRORS none
 3. package.json 删掉 element-plus、@element-plus/icons-vue 依赖（现在只是躺着不打包，删掉能省安装体积/消除误导）。
 4. /screening 390 详情面板探测（探针要换成真实 mousedown/点击坐标）。
 5. TodayActions 剩 14 处 v2 硬编码 rgba 与 10 处 text-3 小字对比度（3:1 → 可选回 text-2）。
+
+## 第 21 轮 · 解读（首页图表阻塞首屏；v2 硬编码色还剩 57 处）
+
+**发现 1：首页首屏还在被 ECharts 拖住**
+- `Dashboard.vue` 静态 import 了 `NavChart.vue` 与 `RealChart.vue`，两者都 `import { use } from 'echarts/core'`
+  → 首页必须等 491KB 的 ECharts chunk 才渲染；上一轮 `verify20.js` 实测首页首屏 **7 个 JS / 800KB**，其中 491KB 就是 ECharts。
+- 对比：路由懒加载后其它页面首访只要 ~230KB。**首页是全站唯一「一进来就拉图表库」的页面**。
+- 低风险修法：把这两个图表组件在 Dashboard 里改成 `defineAsyncComponent(() => import(...))`（2 行），
+  图表在数据回来后异步挂载，首屏 JS 回到 ~230KB；ECharts 仍会在片刻后加载，但不阻塞首屏。
+
+**发现 2：旧变量名已由 `App.vue` 兼容垫片接管，但**硬编码色**没有**
+- `App.vue` 底部垫片把 `--amber→--qt-accent`、`--border→--qt-line`、`--text-dim→--qt-text-2`、`--green→--qt-down`、`--red→--qt-up`、`--bg2→--qt-bg-elev`、`--bg3→--qt-surface-2` 都映射好了
+  → 所以 Settings/Stats/StrategyBuilder 里那 60/48/49 处旧**变量名**其实「看着是对的」，迁移属于代码卫生（但能删掉一整段垫片，避免以后再有人以为那是真琥珀）。
+- 真正有视觉差异的是 **v2 品牌色硬编码**：`rgba(255,61,110,*)`（旧红）与 `rgba(0,229,160,*)`（旧绿）共 **57 处 / 10 个文件**：
+  TodayActions 14、Stats 9、Trade 8、Settings 6、StrategyBuilder 6、Reconcile 4、Logs 4、ToastHost 2、Backtest 2、Dashboard 2。
+  亮色 1600 实测 `/settings` 已能看到 `btn-del` 边框 `rgba(255, 61, 110, 0.3)`、绿色底 `rgba(0, 229, 160, 0.06)` —— 与 `--qt-up #e5484d` / `--qt-down #12a05c` 有色差，且亮色下对比度更差。
+- `/stats`、`/strategy` 在亮色 1600 的 DOM 扫描暂未命中（它们多数 rgba 在 ECharts option 里，属图表配色，不动）。
+
+**本轮任务与文件范围（4 路并行 + 我）**
+| worker | 文件 | 交付物 |
+|---|---|---|
+| A · 首页图表异步 | `frontend/src/views/Dashboard.vue` | `NavChart`/`RealChart` 改 `defineAsyncComponent` + 轻量占位（避免布局跳动）；首页首屏 JS 从 800KB 降到 ~230KB |
+| B · 配置页换色 | `frontend/src/views/Settings.vue` | 5 处 v2 rgba → `color-mix(in srgb, var(--qt-up/down) N%, transparent)`；旧变量名一并迁 `--qt-*` |
+| C · 统计页换色 | `frontend/src/views/Stats.vue` | 9 处 v2 rgba 同上；旧变量名迁移（**不动 ECharts option 里的颜色**） |
+| D · 策略页换色 | `frontend/src/views/StrategyBuilder.vue` | 6 处 v2 rgba 同上 + 旧变量名迁移 |
+| 我 · 交易/日志页 | `frontend/src/views/Trade.vue`、`frontend/src/views/Logs.vue` | 12 处 v2 rgba → token；首页之外统一构建/部署/截图 |
+
+**下一轮候选**：①`Reconcile.vue`/`ToastHost.vue`/`Backtest.vue`/`Dashboard.vue` 剩余 10 处 v2 rgba ②`/screening` 390 详情面板探测 ③`package.json` 删 EP 依赖 ④App.vue 兼容垫片瘦身（等上面迁移完）。
