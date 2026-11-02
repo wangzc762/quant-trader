@@ -965,3 +965,21 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 4. 垫片迁移只剩 `--bg`（20 处）与 `--text`（21 处）未迁；其余 8 个旧名全站已 **0 命中**，App.vue:400-409 的定义可以在下一轮一并删除。
 
 **下一轮优先级**：①`/logs` 渲染优化（我先做，单文件）②`/backtest` 即时校验 ③熔断横幅时长可读化 ④`--bg/--text` 迁移 + 删垫片定义。
+
+### 第 25 轮 · analyze（2026-11-02 18:20）
+**只读诊断**
+- `/logs` 渲染：`MAX_RENDER=5000`（`frontend/src/views/Logs.vue:102`），一次选中运行就渲染 5000 个 `.log-line`（DOM 20,227 节点、滚动区 96,884px），`.log-line` 无 `content-visibility`。CSS 在 `:335`（桌面 `padding:0 16px`）与 `:365`（手机 `padding:0 10px`）。改法：`content-visibility:auto; contain-intrinsic-size:0 17px`（Chromium 直出）+ `MAX_RENDER` 降到 1500（提示文案已有 `hiddenCount`），过滤/搜索逻辑不动。
+- `/backtest` 校验：字段只有 HTML `min/max`（`v-model.number`），提交前无校验函数，按钮 `开始回测` 不看表单；后端会 422。改法：`errors` computed（初始资金 ≥10000、top_n 1–10、max_stocks 1–20、各百分比区间、日期先后），`:disabled="hasError"` + 字段下红字。
+- 熔断横幅（`App.vue:118-123`）：`feedRetry`（`:308` 取 `b.retry_in` 最小值）直接拼 `{{ feedRetry }}s`，实测显示「最快 343s 后重试」；改成 `<60 → n 秒 / else → 约 n 分钟`。
+- 旧变量只剩 `--bg`(20)/`--text`(21)：Settings 7、Trade 7、Reconcile 5、App 4、Quote 4、Logs 4、Dashboard 3、Positions 3、HelpBubble 2、KlineChart 1、ToastHost 1。**KlineChart.vue:113 是 JS 读取** `css('--text', '#e9edf6')` —— 必须改成 `css('--qt-text-1', …)`，否则删掉垫片后亮色主题会退到暗色兜底值。其余全是 CSS `var()`。
+
+**本轮拆分（4 个 worker + 我，文件互不重叠）**
+| worker | 文件范围 | 交付 |
+|---|---|---|
+| A · 日志渲染 | `frontend/src/views/Logs.vue` | `content-visibility` + `MAX_RENDER` 1500；顺带把本文件 4 处 `--bg/--text` 迁到 `--qt-bg-page/--qt-text-1` |
+| B · 回测校验 | `frontend/src/views/Backtest.vue` | `errors` computed + 禁用提交 + 字段红字；不改请求逻辑 |
+| C · 旧名收尾 | `Settings.vue`、`Trade.vue`、`Reconcile.vue`、`Quote.vue`、`Dashboard.vue`、`Positions.vue`、`HelpBubble.vue`、`ToastHost.vue`、`charts/KlineChart.vue` | 32 处 `var(--bg/--text)` 迁移；KlineChart 的 JS 读取改 `--qt-text-1` |
+| 我 · 壳层 | `frontend/src/App.vue` | 4 处迁移 + 熔断横幅时长可读化 + **全部 0 引用后删除垫片定义**（`:399-409` 的 `--bg/--text/--amber/--text-dim/…`） |
+
+**验证计划**：build + 部署 8090；`/logs` 量 DOM 节点数（应 <7k）与滚动定位；`/backtest` 用脚本填非法值确认按钮禁用与红字；横幅用请求拦截造 `retry_in=343` 确认显示「约 6 分钟」；全站 13 路由 sweep + 暗亮双主题；`grep` 旧名必须 0。
+**下一轮候选**：①`/logs` 搜索命中高亮与跳转 ②`/stats`「相对沪深300」说明浮层 ③`/signals` 详情面板的图表懒加载 ④前端单测基建（vitest）给 `utils/instrumentType.js` 与 `screener` 摘要函数补测试。
