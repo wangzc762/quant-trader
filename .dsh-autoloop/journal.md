@@ -1569,3 +1569,13 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/stats`：拦截接口造 500 → 显示「复盘数据加载失败 + boom + 重试」，点重试恢复。
   - `/trade` 实盘 tab：持仓下拉「600519 · 贵州茅台 · 可卖100股」，字段映射正常。
 - 下一轮优先级：①`TodayActions` 的 ↻ 刷新按钮补 `aria-label`；②`frontend/src/App.vue` 里 `hide-md`（≤900）与新建 `hide-tb`（≤1280）命名混用，统一成「设备/阈值」两族并写进注释；③明早 07:30 `etf_share_catchup`、08:20 预检 `bars`、08:50 盘前并行度 8 三处复查。
+
+
+## 第 48 轮 · test（2026-11-02 22:0x）
+
+- 回归：`npm test` 68 pass / 0 fail；`sweep36.js` 48 次整页加载 `bad=[]`；build 6.70s。
+- 测试中发现一处自身遗留缺陷：第 47 轮给 `.signal-row` 加了 `tabindex`，但**没有聚焦样式** —— 键盘 Tab 到行上完全看不出来。
+  修：`frontend/src/views/Signals.vue` 加 `.signal-row:focus{outline:none}` 与 `.signal-row:focus-visible{outline:2px solid var(--qt-accent);outline-offset:-2px;background:var(--qt-accent-bg)}`。
+- 生产验证（8090，`0d60240`）：真实键盘 Tab 落到 `.signal-row` 后 `outline 2px solid rgb(139,132,255)`；程序化 `.focus()` 同样生效；48 次加载无回归。
+- 结论：a11y 这轮从「有 aria」补到「有可见焦点」，键盘用户才能真正用起来。
+- 下一轮优先级：①`frontend/src/components/TodayActions.vue` 的 ↻ 刷新按钮补 `aria-label`；②`hide-md`(≤900)/`hide-tb`(≤1280) 命名统一；③`screening` 行是否也该可聚焦（当前键盘导航走 JS，不聚焦元素）；④明早数据链路三处复查。
