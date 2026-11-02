@@ -830,3 +830,21 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 | D · 统计图表配色 | `frontend/src/views/Stats.vue` | 8 处 option 沙盒色 → `useChartPalette()` 的 up/down；不动其它 option 结构 |
 
 **下一轮候选**：①`/screening` 390 详情面板 ②`package.json` 删 EP 依赖 ③`App.vue` 垫片瘦身 ④字体子集化（只留中文用不到时就裁掉 latin-ext）。
+
+## 第 22 轮 · optimize（2026-11-02 17:2x）
+
+**做完了什么**
+- 字体自托管：新建 `frontend/public/fonts/`（DM Mono 400/500、Outfit 400/500/600/700，共 6 个 woff2 / 155KB，latin 子集）与 `frontend/src/styles/fonts.css`（6 条 @font-face，`font-display:swap`）；`frontend/src/main.js` 先 import fonts.css；`frontend/index.html` 删掉三条 Google Fonts 引用（含死字体 Bebas Neue），改成两条 `<link rel="preload">`（outfit-400/600）。
+- 57 处 v2 品牌硬编码清零（此前 rg 统计：TodayActions 14、Stats 9、Trade 8、Settings 6、StrategyBuilder 6、Reconcile 4、Logs 4、ToastHost 2、Backtest 2、Dashboard 2）：全部换成 `color-mix(in srgb, var(--qt-up|--qt-down|--qt-ok|--qt-warn) N%, transparent)`，实心描边直接换变量。
+- Stats 的 ECharts option 8 处沙盒色改走 `useChartPalette()`：新增 `tint(hex, a)`（6 位 hex → `#RRGGBBAA`，zrender 支持 9 位 hex），`lineColor` 也改用 `pal.value.up/down`（去掉 v2 绿 `#12b981`）。
+
+**验证（生产 8090，`ccb5842`）**
+- 字体：`page.evaluate` 里 `document.fonts.check('500 12px "DM Mono"')/('600 12px "Outfit"')` 均 true；body 计算字体 `Outfit, -apple-system, …`。
+- 外链：页面请求里 **googleapis/gstatic 0 条**；woff2 全部来自同源 `/fonts/*.woff2`（两条 preload 在 97ms 发起）。
+- 加载：**FCP 392ms / DCL 189ms / load 269ms**（自托管前同一测量口径是 DCL 786ms、字体 CSS 阻塞 660ms）。
+- 视觉：`dash_light_1600`、`stats_light_1600`、`dash_390`、`signals_390`、`sched_light_390` 五张，`docW==视口`、`pageErrors=0`、亮色 `--qt-accent=#635bff`。
+- 构建：入口 197.12KB（gzip 82.65）+ ECharts 491.03KB（gzip 166.19，按需），CSS 37.01KB。
+
+**残留**：`rg 'rgba\(255,\s*61,\s*110|rgba\(0,\s*229,\s*160' frontend/src` → **0**。
+
+**下一轮候选**：①`/screening` 390 详情面板（两次探测都没展开，先修探针再判）②`package.json` 删 `element-plus` 依赖（代码已无引用）③`App.vue` 的 v2 垫片（--amber/--green/--red/--bg2/--bg3）逐步下线 ④TodayActions 里 3 处亮色偏弱的白色叠加 rgba(255,255,255,.02/.06)。
