@@ -130,11 +130,15 @@ const shown = computed(() => items.value.filter(o => {
 
 const dirCount = d => (d === '全部' ? items.value.length : items.value.filter(o => o.action === d).length)
 
-// 成交价按原始精度显示：ETF 三位小数不能被四舍五入成 0.75
+// 成交价按原始精度显示：ETF 三位小数不能被四舍五入成 0.75；整数价至少保留两位
 function fmtPrice(p) {
   if (p === null || p === undefined) return '-'
-  const s = Number(p).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
-  return '¥' + s
+  let s = Number(p).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
+  const dot = s.indexOf('.')
+  if (dot === -1) s += '.00'
+  else if (s.length - dot - 1 < 2) s += '0'.repeat(2 - (s.length - dot - 1))
+  const [i, f] = s.split('.')
+  return '¥' + Number(i).toLocaleString('zh-CN') + '.' + f
 }
 
 // 列表只需要 月-日 时:分，完整时间进 title
