@@ -33,8 +33,9 @@ defineEmits(['click'])
   font-size:11px; font-weight:700; line-height:1; cursor:pointer;
 }
 .stat-value {
-  font-size:29px; font-weight:600; line-height:1.05; margin-bottom:5px;
-  letter-spacing:-.02em; font-variant-numeric:tabular-nums;
+  font-size:29px; font-weight:650; line-height:1.05; margin-bottom:5px;
+  letter-spacing:-.025em; font-variant-numeric:tabular-nums;
+  font-family:var(--qt-font-ui);
 }
 .stat-sub { font-size:11.5px; color:var(--qt-text-3); letter-spacing:.01em; }
 </style>

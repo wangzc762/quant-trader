@@ -667,7 +667,7 @@ function sentimentTag(s) {
 .summary-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--qt-space-4); }
 .summary-item { display:flex;flex-direction:column;gap:var(--qt-space-1); }
 .summary-item label { font-size:var(--qt-fs-2xs);color:var(--qt-text-2);letter-spacing:0.5px; }
-.summary-item strong { font-family:var(--qt-font-num);font-size:18px;color:var(--qt-text-1); }
+.summary-item strong { font-family:var(--qt-font-ui);font-size:19px;font-weight:650;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--qt-text-1); }
 .summary-item small { font-size:var(--qt-fs-2xs);color:var(--qt-text-2); }
 .summary-item.highlight strong { color:var(--qt-accent); }
 .usage-pct { font-size:22px !important; }
