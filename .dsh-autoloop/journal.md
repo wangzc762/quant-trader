@@ -1336,3 +1336,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/backtest` 1600 正常渲染，截图 `.shots/r35/backtest_1600.png`。
 - 说明：第一次截图用错字段（`code/name/pnl`）导致表格空行、`t1Notes=[]`，按 `frontend/src/views/Positions.vue:37-57` 的真实字段重投后才渲染 —— 这本身也验证了「字段名不一致会静默空表」。
 - 下一轮优先级（承接上一段）：①`/backtest` 指标卡与历史表的 `%` 仍手拼；②`TodayActions` 余额文案与 `format.js` 口径对齐；③`fmtPct` 默认参数补单测；④`/orders` 与 `/positions` 现价小数位统一。
+
+
+## 第 36 轮 · test（2026-11-02 20:1x）
+
+- 目的：对第 35 轮（格式化收口 + T+1 纯函数）做一次全站回归，确认没有跨页副作用。
+- `cd frontend && npm test` → `tests 31 / pass 31 / fail 0`。
+- `.shots/probe/sweep36.js`：12 条路由 × 暗/亮 × 1600/390 = **48 次整页加载**，
+  判定项：`document.scrollWidth > 视口`、正文出现 `undefined/NaN/[object Object]`、`pageerror`。
+  输出 `loads 48 bad []` —— 零溢出、零脏文本、零脚本错误。
+- 生产：`/health/ready` → `status ok`、`critical_failed []`、`non_critical_failed []`；服务器 `HEAD eba8652`，
+  前端镜像即 `eba8652`，与已提交代码一致（之后的 journal 提交只动文档，未重新部署，属预期）。
+- 未发现需要当场修的问题；`sweep36.js` 留作后续轮次的通用回归探针（比逐页截图快，覆盖暗亮两套）。
+- 下一轮优先级：①`/backtest` 指标卡与历史表的 `%` 仍手拼，统一到 `fmtPct`；②`TodayActions` 余额文案与 `format.js` 口径对齐；
+  ③`fmtPct` 默认参数补单测（当前只测显式 1 位）；④`/orders` 成交价与 `/positions` 现价小数位统一（ETF 3 位、股票 2 位）。
