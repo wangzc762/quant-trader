@@ -670,10 +670,11 @@ function sentimentTag(s) {
 .summary-item strong { font-family:var(--qt-font-ui);font-size:19px;font-weight:650;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--qt-text-1); }
 .summary-item small { font-size:var(--qt-fs-2xs);color:var(--qt-text-2); }
 .summary-item.highlight strong { color:var(--qt-accent); }
-.usage-pct { font-size:22px !important; }
-.usage-pct.low  { color:var(--green, var(--qt-ok)) !important; }
+.usage-pct { font-size:22px !important; font-family:var(--qt-font-ui) !important; font-weight:650; letter-spacing:-.02em; }
+/* 资金用得多不是「危险」，只是需要人看一眼；用琥珀提示，红色留给真失败 */
+.usage-pct.low  { color:var(--qt-text-1) !important; }
 .usage-pct.mid  { color:var(--qt-accent) !important; }
-.usage-pct.high { color:var(--red, var(--qt-danger)) !important; }
+.usage-pct.high { color:var(--qt-warn) !important; }
 .usage-bar { height:4px;border-radius:2px;background:var(--qt-surface-3);overflow:hidden;margin-top:4px; }
 .usage-bar span { display:block;height:100%;border-radius:2px;background:var(--qt-accent);transition:width .4s ease; }
 .screened-time { margin-left:auto;font-size:var(--qt-fs-2xs);color:var(--qt-text-2);font-family:var(--qt-font-num); }

@@ -945,7 +945,7 @@ a { text-decoration:none; color:inherit; }
   display: grid; place-items: center;
   border-radius: 14px; color: var(--qt-text-3);
   background: var(--qt-surface); border: 1px solid var(--qt-line);
-  opacity: 1; font-size: 0;
+  opacity: 1; font-size: 17px; line-height: 1;
 }
 .empty-state .empty-icon svg {
   width: 21px; height: 21px; fill: none; stroke: currentColor;
@@ -956,15 +956,13 @@ a { text-decoration:none; color:inherit; }
 /* 大号数字用 UI 字体 + tabular-nums：比等宽字体更干净，列也对得齐 */
 .stat-value,
 .summary-item strong,
-.metric-value,
-.stat-strip :deep(.stat-value) {
+.metric-value {
   font-family: var(--qt-font-ui) !important;
   font-variant-numeric: tabular-nums;
   font-weight: 650;
   letter-spacing: -.02em;
 }
 
-/* 滚动条更细更淡 */
 /* 滚动条更细更淡 */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--qt-surface-3); border-radius: 8px; }
