@@ -361,7 +361,7 @@ def _latest_run(job_ids: tuple) -> Optional[dict]:
 def _run_bucket(run: Optional[dict], today, trading_day, count_keys=()) -> dict:
     if not run:
         return {"available": False, "status": "none", "data_status": "待运行",
-                "at": None}
+                "at": None, "counts": {}}
     summary = run.get("summary") or {}
     status = str(run.get("status") or "")
     at = run.get("started_at")
