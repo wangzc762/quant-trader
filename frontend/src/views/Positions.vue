@@ -25,9 +25,10 @@
         <div class="card-header">{{ isSim ? '模拟持仓明细' : '实盘持仓明细' }}</div>
 
         <!-- 模拟 -->
-        <table class="data-table" v-if="isSim && positions.length">
+        <div class="table-wrap" v-if="isSim && positions.length">
+        <table class="data-table">
           <thead><tr>
-            <th data-tip="股票代码">代码</th><th data-tip="股票/基金名称">名称</th><th data-tip="持有股数">持仓量</th>
+            <th data-tip="股票代码">代码</th><th class="c-opt" data-tip="股票/基金名称">名称</th><th data-tip="持有股数">持仓量</th>
             <th data-tip="T+1规则下可卖出股数">可卖量</th><th class="c-opt" data-tip="平均成本价">成本价</th>
             <th class="c-opt" data-tip="当前市场价格">现价</th><th class="c-opt" data-tip="当前持仓总市值">市值</th>
             <th data-tip="浮动盈亏">盈亏</th>
@@ -40,7 +41,7 @@
                   <span class="row-caret">{{ expanded === pos.stock_code ? '▾' : '▸' }}</span>
                   {{ pos.stock_code }}
                 </td>
-                <td>{{ pos.stock_name || '-' }}</td>
+                <td class="c-opt">{{ pos.stock_name || '-' }}</td>
                 <td class="num">{{ pos.quantity }}</td>
                 <td class="num" :data-tip="t1Tip(pos)">
                   {{ pos.available }}
@@ -64,9 +65,11 @@
             </template>
           </tbody>
         </table>
+        </div>
 
         <!-- 实盘 -->
-        <table class="data-table" v-else-if="!isSim && realHoldings.length">
+        <div class="table-wrap" v-else-if="!isSim && realHoldings.length">
+        <table class="data-table">
           <thead><tr>
             <th>分类</th><th data-tip="代码">代码</th><th>名称</th>
             <th data-tip="持有数量">数量</th><th data-tip="平均成本价（元）">成本价</th>
@@ -104,6 +107,7 @@
             </template>
           </tbody>
         </table>
+        </div>
 
         <div v-else class="empty-state">
           <div class="empty-icon">▣</div>
@@ -263,8 +267,9 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 /* 「可卖」下面的 T+1 说明：今日买入按规则明日才可卖，是正常规则不是异常，
    所以走三级文字色、不上红；只有买日更早却还没解锁（调度/数据异常）才用 warn。 */
 .t1-note {
-  display:block;margin-top:2px;max-width:76px;
+  display:block;margin-top:2px;
   white-space:normal;              /* 盖掉窄屏 .data-table 的 nowrap，别把「可卖」列撑宽 */
+  word-break:keep-all;             /* 中文按词断行，别出现「今日买 / 入」这种断字 */
   font-family:var(--qt-font-ui);font-size:var(--qt-fs-2xs);font-weight:400;
   line-height:1.35;letter-spacing:0;color:var(--qt-text-3);font-variant-numeric:tabular-nums;
 }
