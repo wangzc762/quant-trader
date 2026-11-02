@@ -1380,3 +1380,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 部署：commit `4e0d393` → 服务器 reset → `QT_CODE_VERSION=4e0d393 docker compose build quant-frontend` + `up -d`。
 - 生产验证（8090）：`/orders` 实盘 3 行金额 `¥1,009.00 / ¥623.40 / ¥784.50`（2 位、没有 4 位尾巴）；首页今日操作「置信 70.00%」（原 `70%`）；`pageErrors=0`。持仓表生产为空（MySQL 无持仓），价格精度只有 `format.test.js` 覆盖，未能页面实测 —— 记为已知盲点。
 - 下一轮优先级：①`Dashboard.vue:301-302` 又有同款 `fmt/fmtPnl` 手拼，统一；②`HoldingsTable.vue:26`、`Orders.vue:58/89` 已修但 `Trade.vue:272` 仍是 `¥{{ t.amount.toLocaleString(...) }}`；③`Screening.vue:561`、`Stats.vue:424` 各有本地 `fmt`，与 `format.js` 重复；④`digitsOf` 只认 6 位数字前缀，`sh512480` 这种会回落 2 位（后端已规范化，低风险）。
+
+
+## 第 39 轮 · test（2026-11-02 20:4x）
+
+- 回归：`cd frontend && npm test` → 34 pass；`sweep36.js` 48 次整页加载 `bad=[]`；新增「按模式」扫 8 页 × sim/real × 1600/390 = 32 次加载，抓到 **1 处真问题**。
+- 发现：`/signals` 实盘页出现 5 个「⚖ NaN%」。翻台账确认存的是 `{"available": false, "verdict": "unavailable", "reason": "裁判模型未训练（data/umpire_model.joblib 不存在）"}` —— 没有 `probability` 字段，模板 `(s.umpire.probability*100).toFixed(0)` 直接把 undefined 乘成 NaN。这是「字段不可用但模板假设它在」的典型，旧数据/未训练状态都会踩到。
+- 修复（两个提交）：
+  1. `d01d5c0`：`frontend/src/views/Signals.vue` 加 `umpireText(u)` —— `probability` 缺失时按 verdict 显示「放行/否决」，不再渲染 NaN。
+  2. `01cfbdb`：补 `umpireClass(u)` 与 `unavailable` 分支 —— 裁判未训练显示「不可用」且用中性 `tag-hold`，不再误标红「否决」。
+- 生产验证（8090，`01cfbdb`）：`/signals` sim `nan=0`、real `nan=0`，标签为「⚖ 否决」；`pageErrors=0`；`npm test` 34 pass / 0 fail；`npm run build` 7.34s。
+- 结论：NaN 清零，且把「未训练」与「否决」在语义上分开（此前同一颜色同一措辞，没法区分）。
+- 下一轮优先级：①后端 `umpire_result` 落库时补 `probability: null` 显式字段，前端就不用靠 verdict 猜；②`Stats.vue`/`Screening.vue` 本地 `fmt` 与 `format.js` 重复；③`Trade.vue:272` 的最后一处 `toLocaleString` 金额；④`Dashboard.vue:301-302` 同款 fmt/fmtPnl。
