@@ -98,7 +98,7 @@
                     :data-tip="`风控放行但撮合被拒：${s.exec_reason||'原因未记录'}`">
                     未成交
                   </span>
-                  <span v-if="s.umpire" class="tag" :class="s.umpire.verdict === 'pass' ? 'tag-umpire-pass' : 'tag-umpire-veto'"
+                  <span v-if="s.umpire" class="tag" :class="umpireClass(s.umpire)"
                     :data-tip="`ML裁判：${s.umpire.reason || '原因未记录'}`">
                     ⚖ {{ umpireText(s.umpire) }}
                   </span>
@@ -263,9 +263,17 @@ const collapsed  = ref({})     // { batchKey: true } 折叠状态
 // 裁判标签：老台账里 probability 可能缺失（只有 verdict/reason），
 // 之前直接乘 100 会渲染成「⚖ NaN%」
 function umpireText(u) {
-  const p = u && u.probability
-  if (p == null || Number.isNaN(Number(p))) return u?.verdict === 'pass' ? '放行' : '否决'
+  if (!u) return ''
+  if (u.verdict === 'unavailable') return '不可用'
+  const p = u.probability
+  if (p == null || Number.isNaN(Number(p))) return u.verdict === 'pass' ? '放行' : '否决'
   return `${Math.round(Number(p) * 100)}%`
+}
+function umpireClass(u) {
+  if (!u) return 'tag-hold'
+  if (u.verdict === 'pass') return 'tag-umpire-pass'
+  if (u.verdict === 'unavailable') return 'tag-hold'
+  return 'tag-umpire-veto'
 }
 
 const actionOpts = [
