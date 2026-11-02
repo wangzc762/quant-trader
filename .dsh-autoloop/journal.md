@@ -1604,3 +1604,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - **测试抓到真缺陷**：第一次上线（`71bf810`）只有红字、**保存按钮没禁用** —— 查 `git show` 发现 `:disabled` 绑定当时没进提交（worker 在我提交后又补的）。补提交 `bf6453f` 并重建后，生产实测：把「最大候选数」改 0 → 红字「需在 1–50 之间」+ `disabled=true`。
 - 回归：`npm test` 68 pass；build 7.04s；`sweep36.js` 48 次加载 `bad=[]`。
 - 下一轮优先级：①`hide-md`(≤900)/`hide-tb`(≤1280) 命名统一；②`/screening` ArrowDown 后焦点是否按预期前移（本轮只验证了首个焦点行、idx 仍是 0，需确认是「无展开时不吃方向键」的设计还是缺陷）；③明早 07:30/08:20/08:50 三处数据链路复查。
+
+
+## 第 50 轮 · optimize + test（2026-11-02 22:2x）
+
+- 两路并行：
+  1. W1 响应式隐藏类统一：`hide-tb` → `hide-lg`（15 处 = `frontend/src/App.vue` 1 + `frontend/src/views/Screening.vue` 10 + `frontend/src/views/Signals.vue` 4），三档（640/900/1280）各补一行注释。全仓 `hide-tb` 归零。
+  2. W2 买入侧校验：`frontend/src/utils/trade.js` 新增 `validateBuy({code, price, qty, cash, lot=100})`（6 位代码 / 价格>0 / 整手 / 金额+佣金≤可用资金，佣金 `max(金额*0.0003, 5)`，cash 为空则跳过资金检查——实盘没有前端可用资金）；`frontend/src/views/Trade.vue` 按钮禁用与提交前共用同一结果；新增 `frontend/tests/trade-buy.test.js` 10 条，`npm test` 68 → **78 pass**。
+- 后端证据（不是猜的）：`config.yaml:91 lot_size: 100`、`backend/engine/paper.py:33 _round_lot` 与 `:211-212` 向下取整、`backend/api/routes.py:394-420 trade_buy` 只校验 `quantity>0`、`backend/engine/real_account.py:72-77` 只要求正整数。即：**模拟盘对非整手是静默向下取整、实盘不校验整手** —— 前端拦截是为了不让「填 150 只成交 100」悄悄发生。
+- 我改的一处：worker 把 `buyError` 做成常显，首屏就红字「请填写 6 位股票代码」。加 `buyTouched`（任一字段非空才置 true），首屏安静、输入后才提示。
+- 生产验证（8090，`82b1b5e`）：首屏无红字；填 600519 + 1430 + 150 → 「数量需为 100 的整数倍」；改 1000 股 → 「超出可用资金（还差 ¥430,429.00）」且按钮禁用；改 100 股 → 可提交。`/signals` 1100 宽目标价列隐藏、1300 宽恢复。
+- 回归：`npm test` 78 pass / 0 fail；build 6.82s。
+- 下一轮优先级：①`/trade` 卖出侧也补「T+1 不可卖」的提示（目前只用 available=0 拦住，没解释）；②`/screening` 的 ArrowDown 已验证符合「无展开不吃方向键」的设计，可关闭该疑点；③明早 07:30/08:20/08:50 三处数据链路复查。
