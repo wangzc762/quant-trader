@@ -1593,3 +1593,14 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W2 · `frontend/src/views/Screening.vue` · 行加 tabindex/role/aria-expanded + focus-visible 描边，焦点随键盘移动。
   - W3 · `frontend/src/views/Settings.vue` · 数字字段就地校验（边界抄后端），非法时红字 + 禁保存。
 - 验收口径：`npm test` 68（或更多）；build；`/trade`、`/screening` 键盘 Tab 焦点可见；`/settings` 填 0 出现红字且保存禁用；48 次加载无回归。
+
+
+## 第 49 轮 · optimize + test（2026-11-02 22:1x）
+
+- 三路并行：图标按钮无障碍、选股行可聚焦、配置页数字校验。
+  1. W1 `frontend/src/components/TodayActions.vue`：↻ 加 `:aria-label="loading ? '正在刷新待办' : '刷新待办'"` + `:aria-busy`；✕ 加 `aria-label="关闭详情"`。生产实测 `aria-label=刷新待办 / aria-busy=false`。
+  2. W2 `frontend/src/views/Screening.vue`：`.screen-row` 加 `tabindex="0" role="button" :aria-expanded` + Enter/Space 切换 + `:focus-visible` 描边（2px `--qt-accent`）；`onKeydown` 的 nextTick 补 `row.focus({preventScroll:true})`（此前只 `scrollIntoView`，焦点不跟）。生产实测：聚焦后 `outline 2px solid rgb(139,132,255)`、Enter 能收起默认展开的首行（`aria-expanded true→false`、详情消失）。
+  3. W3 `frontend/src/views/Settings.vue`：18 个数字框里 15 个加就地校验（`numErrors` computed，边界抄后端：`top_n 1–50`、`deep_rounds 2–10`、`deep_analyze_limit 1–20`、`analyze_parallel 1–8`、`min_confidence_pct 50–99`、`max_daily_loss_pct_pct 1–20`、`stop_loss_pct_pct 3–30`、`take_profit_pct_pct 5–200`、`max_stocks 1–30`、`min_volume_ratio 0.5–10` 等），红字 + 保存按钮禁用。
+- **测试抓到真缺陷**：第一次上线（`71bf810`）只有红字、**保存按钮没禁用** —— 查 `git show` 发现 `:disabled` 绑定当时没进提交（worker 在我提交后又补的）。补提交 `bf6453f` 并重建后，生产实测：把「最大候选数」改 0 → 红字「需在 1–50 之间」+ `disabled=true`。
+- 回归：`npm test` 68 pass；build 7.04s；`sweep36.js` 48 次加载 `bad=[]`。
+- 下一轮优先级：①`hide-md`(≤900)/`hide-tb`(≤1280) 命名统一；②`/screening` ArrowDown 后焦点是否按预期前移（本轮只验证了首个焦点行、idx 仍是 0，需确认是「无展开时不吃方向键」的设计还是缺陷）；③明早 07:30/08:20/08:50 三处数据链路复查。
