@@ -1681,3 +1681,18 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - ErrorBoundary 的正向验证（上一段已做，记在一起）：拦截 `/api/orders` 返回 `{"orders":123}` → 只渲染「这个模块渲染出错」卡片，顶栏/侧栏照常；`/logs`、`/screening`、`/stats` 喂脏数据不崩。
 - 成交后清提示的路径由 worker 在 Vue 运行时验证（`flush:'sync'` 前后对比），未在生产造真实成交单（避免再往模拟台账写测试订单）。
 - 下一轮优先级：①`hide-xs`(≤640) 与 `hide-sm` 重复，统一命名或补真实 480 档；②canvas 里的 `color-mix(..., var(--qt-*))` 无效（`Stats.vue:629/650/680`、`PieChart.vue:42`），换 `#RRGGBBAA`；③明早 07:30/08:20/08:50 三处数据链路复查（盘前并行度 8 的耗时与 429）。
+
+
+## 第 55 轮 · analyze（2026-11-02 23:0x）
+
+- 只读定位四处（都有 grep 证据）：
+  1. **`hide-xs` 是死重复**：`frontend/src/App.vue:746-751` 同时定义了 `.hide-sm` 与 `.hide-xs`，两者都是 `@media (max-width:640px)`；`hide-xs` 只在 `frontend/src/views/Backtest.vue` 285/290/293 用到 3 次。
+  2. **canvas 里的 `color-mix(..., var(--qt-*))` 是无效值**：ECharts 用 canvas 渲染，不解析 CSS 变量；`Stats.vue:605/626/656` 的 `lineStyle.color` 与 `PieChart.vue:42` 的 `tooltip.borderColor` 都写成了 color-mix → 静默失效（不是报错，是颜色悄悄不对）。
+  3. **`--el-*` 死变量 16 行**：Element Plus 早已删除，但 `frontend/src/styles/tokens.css:112-117` 还留着 16 个 `--el-*`，全仓无 `var(--el-` 引用。
+  4. **前端镜像没有版本标签**：`frontend/Dockerfile` 没有 `ARG QT_CODE_VERSION`（后端有），compose 传的构建参数被忽略，`docker inspect` 查不到版本。
+- 并行拆分（4 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/App.vue` + `frontend/src/views/Backtest.vue` · 删 `.hide-xs`、3 处改 `hide-sm`。
+  - W2 · `frontend/src/views/Stats.vue` + `frontend/src/components/charts/PieChart.vue` · canvas 颜色改 `${accent}4D` / `${accent}33`（CSS 里的 color-mix 不动）。
+  - W3 · `frontend/src/styles/tokens.css` · 删 16 个 `--el-*`（需先证明零引用）。
+  - W4 · `frontend/Dockerfile` + `docs/dev-notes.md` · 加 `ARG QT_CODE_VERSION` + `LABEL`，并本机 build + inspect 验证。
+- 验收口径：`npm test` 93 基线、`npm run build`、grep 归零；canvas 颜色要看图表实际渲染不再回退默认色（截图对比）。
