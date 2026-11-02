@@ -566,6 +566,14 @@ const drawdownOption = computed(() => {
 
 .bt-form { display:flex;flex-direction:column;gap:12px; }
 .bt-row { display:grid;grid-template-columns:repeat(3, 1fr);gap:12px; }
+/* 数字输入的单位做成「框内后缀」：全局 .risk-row 的 flex:1 会把 .unit 挤到框外 8px 的列边距里 */
+.bt-form .risk-row { position:relative; }
+.bt-form .risk-row .cfg-input { flex:1 1 auto;width:auto;min-width:0;padding-right:58px; }
+.bt-form .risk-row .unit {
+  position:absolute;right:14px;top:50%;transform:translateY(-50%);
+  font-family:var(--qt-font-num);font-size:12px;color:var(--qt-text-3);
+  letter-spacing:.01em;pointer-events:none;
+}
 /* 主操作按钮收窄右对齐：通栏大按钮像落地页，不像控制台 */
 .cfg-actions { display:flex;justify-content:flex-end;margin-top:4px; }
 .cfg-actions .btn { min-width:168px; }
@@ -578,7 +586,7 @@ const drawdownOption = computed(() => {
 .umpire-stat { text-align:center;border:1px solid var(--border);border-radius:6px;padding:10px;background:rgba(255,255,255,0.02); }
 .umpire-stat label { display:block;font-size:11px;color:var(--text-dim);margin-bottom:4px; }
 .umpire-stat strong { font-size:16px;font-family:var(--font-num); }
-.umpire-hint { color:var(--text-dim);font-size:13px;line-height:1.7;padding:8px 4px; }
+.umpire-hint { color:var(--text-dim);font-size:13px;line-height:1.7;padding:8px 4px;max-width:88ch; }
 .umpire-warn { margin:0 4px 8px;font-size:12px;line-height:1.6;color:var(--amber);
   border-left:2px solid var(--amber);padding:6px 10px;background:rgba(245,158,11,0.06);border-radius:0 6px 6px 0; }
 .umpire-hint .amber { color:var(--amber);font-family:var(--font-num); }
