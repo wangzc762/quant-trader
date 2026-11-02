@@ -1002,7 +1002,7 @@ a { text-decoration:none; color:inherit; }
 /* 侧栏两档响应式：v3 覆盖层写在所有媒体查询之后且不带断点，
    `.sidebar{width:248px}` 会盖掉 ≤1000 的 68px 图标栏与 ≤640 的 236px 抽屉。
    这里在更后面按同样的两档重新声明，只覆盖宽度/留白，不新增交互。 */
-@media (min-width: 641px) and (max-width: 1024px) {
+@media (min-width: 641px) and (max-width: 1000px) {
   .sidebar { width: 68px; }
   .sidebar .logo { justify-content: center; padding: 16px 0 12px; gap: 0; }
   .sidebar .logo-text { display: none; }
