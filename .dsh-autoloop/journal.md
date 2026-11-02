@@ -626,3 +626,36 @@ SUMMARY pass=14 fail=0 chunksLoaded=20 pageErrors=0
 | D · 今日待办换色 | `frontend/src/components/TodayActions.vue` | 34 处旧变量换成 `--qt-*`：`--amber→--qt-accent`、`--border→--qt-line`、`--text-dim→--qt-text-3`、`--green→--qt-down`、`--red→--qt-up`、`--bg2→--qt-surface-2`；暗/亮双主题截图对比 |
 
 **下一轮候选**：①`Settings.vue`（45 处旧变量）②`StrategyBuilder.vue`（38 处）③`Stats.vue`（33 处）④`/screening` 移动端详情面板探测。
+
+## 第 20 轮 · 优化（Element Plus 摘除上线，首屏从 1.8MB 掉到 0.7MB）
+
+**提交**：`2ebcb4a`（已 push，服务器 reset 并重建 frontend，生产 8090 生效）。
+
+**1. 移除 Element Plus（`frontend/src/main.js`，21 行 → 12 行）**
+- 删掉 `import ElementPlus`、`element-plus/dist/index.css`、`import * as ElementPlusIconsVue`、`zhCn`，
+  以及「把上千个图标逐个 `app.component()` 注册」的循环和 `app.use(ElementPlus, ...)`。
+- 构建对比（vite 真实输出）：
+  - 首屏入口 JS：`1,294.12KB + 491.03KB` → **`197.76KB + 491.03KB`**（少 1,096KB，-85%）
+  - CSS 总量：`388KB + 各页合计` → **123KB**；生产首屏实测传输 **JS 800KB / CSS 52KB**（7 个 JS、含异步）
+  - 构建耗时 6.6s → 3.3s
+- 491KB 那个 chunk 是 ECharts（`grep echarts` 命中），按需加载、`index.html` 不 preload；首屏不受影响。
+- 回归验证：`test19.js` 13 路 + 404 **14/14 PASS、`pageErrors=0`**；首页/行情/亮色截图目视正常（自有 reset 顶住了 EP 的全局样式）。
+
+**2. K 线头部高度动态化（`frontend/src/components/charts/KlineChart.vue`）**
+- `const HEAD_H = 29` 保留为兜底；新增 `headH = ref(29)`、`chartH = computed(() => Math.max(80, props.height - headH.value))`，
+  `watch(headRef, …)` + `ResizeObserver` 监听 `.kline-head`（因为它在 `v-else` 分支里，首帧拿不到），卸载时 `disconnect`。
+- 实测 390：`headH=74`（标题+价格+chip 换行后确实很高）、`chartH=526`、`canvasW=320`、`docW=390` —— 原来写死 29 时画布多算 45px，现在贴合。
+
+**3. 信号页 pill 圆角统一（`frontend/src/views/Signals.vue`）**
+- `padding:4px 14px; border-radius:14px` → `padding:0 14px; border-radius:17px`（34px 高的半高，才是真胶囊），其余逐字未动；
+  全仓库只有 Signals/Orders 两处定义 `.filter-pill`，无覆盖，`.on` 继承新半径。
+
+**4. 今日待办换 v3 令牌（`frontend/src/components/TodayActions.vue`，55 处）**
+- `--amber→--qt-accent`（8）/`--qt-warn`（4，预警态）、`--text-dim→--qt-text-3`（10）/`--qt-text-2`（3 正文）、
+  `--border→--qt-line`（8）、`--green→--qt-down`（8）、`--red→--qt-up`（7）、`--text→--qt-text-1`（6）、`--bg2→--qt-bg-elev`（1，弹窗底色，`--qt-surface-2` 太透）。
+- 顺带修掉 `853cf0f` 半迁移留下的 5 处 `color-mix(var(--qt-accent))` 底色配琥珀字（统一到 warn）。
+- 首页全量扫 `rgba(240,165,0)`/`rgba(255,61,110)` → **0 命中**；亮色/暗色首页截图正常。
+
+**遗留（下一轮）**：①TodayActions 里还有 14 处 v2 硬编码 `rgba(0,229,160,*)`/`rgba(255,61,110,*)`（与 `--qt-down/up` 有色差）；
+②`--text-dim→text-3` 的 10 处 10–12px 小字在白底约 3:1，若在意可回 `--qt-text-2`；③`package.json` 仍留着 element-plus 依赖（可删，但会牵动 lockfile，单独做）；
+④`Settings.vue` 45 处旧变量、`StrategyBuilder.vue` 38 处、`Stats.vue` 33 处待迁。
