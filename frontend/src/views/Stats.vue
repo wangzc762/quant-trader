@@ -332,9 +332,36 @@ useEscClose(() => !!helpOpen.value, closeHelp)
 
 // 复盘区三个长分块（按类型 / 风控拦截复盘 / 每日盈亏明细）各配一个折叠开关：
 // 默认全部展开 —— 首屏观感、截图和统计口径都与折叠前一致。
-// 折叠只用 v-show 切显示，不动任何 computed、不动 lessons 句子条，也不落 localStorage。
-const secOpen = ref({ type: true, blocked: true, detail: true })
-const toggleSect = key => { secOpen.value[key] = !secOpen.value[key] }
+// 折叠只用 v-show 切显示，不动任何 computed、不动 lessons 句子条。
+// 状态存 sessionStorage（key: qt.stats.sec）：路由切走再回来组件重建时沿用上次的收起/展开，
+// 但只在当前标签页会话内有效，不落 localStorage 做长期持久化。
+const SEC_KEY = 'qt.stats.sec'
+const SEC_DEFAULT = { type: true, blocked: true, detail: true }
+// 读：无值 / 解析失败 / 存储不可用一律回退全展开，逐字段兜底避免旧数据缺字段
+const loadSecOpen = () => {
+  try {
+    const raw = sessionStorage.getItem(SEC_KEY)
+    if (!raw) return { ...SEC_DEFAULT }
+    const saved = JSON.parse(raw)
+    if (!saved || typeof saved !== 'object') return { ...SEC_DEFAULT }
+    return {
+      type:    typeof saved.type    === 'boolean' ? saved.type    : SEC_DEFAULT.type,
+      blocked: typeof saved.blocked === 'boolean' ? saved.blocked : SEC_DEFAULT.blocked,
+      detail:  typeof saved.detail  === 'boolean' ? saved.detail  : SEC_DEFAULT.detail
+    }
+  } catch (e) {
+    return { ...SEC_DEFAULT }
+  }
+}
+const secOpen = ref(loadSecOpen())
+// 写：顺手落盘，存储不可用（隐私模式/配额满）时静默降级，不影响折叠本身
+const saveSecOpen = () => {
+  try { sessionStorage.setItem(SEC_KEY, JSON.stringify(secOpen.value)) } catch (e) { /* 忽略 */ }
+}
+const toggleSect = key => {
+  secOpen.value[key] = !secOpen.value[key]
+  saveSecOpen()
+}
 
 // 原生 title 兜底：桌面悬停、移动端长按都能读到同一份口径（浮层只是更显眼的那层）
 const TIP_HIT    = '命中：买入看信号后 5 个交易日是否上涨，卖出看是否下跌。'

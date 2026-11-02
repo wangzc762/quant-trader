@@ -162,15 +162,15 @@
         <div class="summary-grid">
           <div class="summary-item" :class="result.metrics.total_return >= 0 ? 'profit' : 'loss'">
             <label>总收益</label>
-            <strong>{{ result.metrics.total_return }}%</strong>
+            <strong>{{ fmtPct(result.metrics.total_return / 100) }}</strong>
           </div>
           <div class="summary-item" :class="result.metrics.annual_return >= 0 ? 'profit' : 'loss'">
             <label>年化收益</label>
-            <strong>{{ result.metrics.annual_return }}%</strong>
+            <strong>{{ fmtPct(result.metrics.annual_return / 100) }}</strong>
           </div>
           <div class="summary-item loss">
             <label>最大回撤</label>
-            <strong>{{ result.metrics.max_drawdown }}%</strong>
+            <strong>{{ fmtPct(result.metrics.max_drawdown / 100) }}</strong>
           </div>
           <div class="summary-item">
             <label>夏普比率</label>
@@ -178,7 +178,7 @@
           </div>
           <div class="summary-item">
             <label>胜率</label>
-            <strong>{{ result.metrics.win_rate }}%</strong>
+            <strong>{{ fmtPct(result.metrics.win_rate / 100) }}</strong>
           </div>
           <div class="summary-item">
             <label>盈亏比</label>
@@ -257,11 +257,11 @@
             <tr v-for="(r, i) in compare.runs" :key="r.task_id" :class="{ 'best-row': i === compare.bestIdx }">
               <td><span class="cmp-dot" :style="{background: cmpColor(i)}"></span></td>
               <td class="mono">{{ r.label }}<span v-if="i === compare.bestIdx"> 🏆</span></td>
-              <td class="mono" :class="(r.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ r.metrics?.total_return }}%</td>
-              <td class="mono c-opt">{{ r.metrics?.annual_return }}%</td>
-              <td class="mono">{{ r.metrics?.max_drawdown }}%</td>
+              <td class="mono" :class="(r.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ fmtPct(r.metrics?.total_return / 100) }}</td>
+              <td class="mono c-opt">{{ fmtPct(r.metrics?.annual_return / 100) }}</td>
+              <td class="mono">{{ fmtPct(r.metrics?.max_drawdown / 100) }}</td>
               <td class="mono c-opt">{{ r.metrics?.sharpe }}</td>
-              <td class="mono c-opt">{{ r.metrics?.win_rate }}%</td>
+              <td class="mono c-opt">{{ fmtPct(r.metrics?.win_rate / 100) }}</td>
               <td class="mono c-opt">{{ r.metrics?.total_trades }}</td>
             </tr>
           </tbody>
@@ -289,8 +289,8 @@
               <td class="mono">{{ fmtShort(h.created_at) }}</td>
               <td class="mono hide-xs">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
               <td class="c-opt">{{ h.config?.universe?.length || 0 }}</td>
-              <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ h.metrics?.total_return }}%</td>
-              <td class="mono hide-xs">{{ h.metrics?.max_drawdown }}%</td>
+              <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ fmtPct(h.metrics?.total_return / 100) }}</td>
+              <td class="mono hide-xs">{{ fmtPct(h.metrics?.max_drawdown / 100) }}</td>
               <td class="mono c-opt">{{ h.metrics?.sharpe }}</td>
               <td><button class="btn btn-ghost btn-sm" @click="loadResult(h.task_id)">查看</button></td>
             </tr>

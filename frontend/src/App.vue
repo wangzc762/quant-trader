@@ -729,6 +729,11 @@ a { text-decoration:none; color:inherit; }
 @media (max-width:900px) {
   .hide-md { display:none !important; }
 }
+/* 笔记本一档（≤1280）：/screening、/signals 这类十列以上的宽表先收次要列，
+   否则 1024–1280 要在卡片里横向拖（实测 852px 表塞进 694px 容器） */
+@media (max-width:1280px) {
+  .hide-tb { display:none !important; }
+}
 @media (max-width:640px) {
   .grid-2, .grid-3, .grid-4 { grid-template-columns:1fr !important; gap:12px; }
   /* 手机上只留能一眼看懂的列，其余在详情里看；避免每行都要横向拖 */

@@ -54,10 +54,10 @@
           <th data-tip="AI 给出的操作建议">信号</th>
           <th class="hide-sm" data-tip="AI 对本次分析结论的把握程度（0~100%），越高越可靠">置信度</th>
           <th class="hide-sm" data-tip="风险评分（0-1），越低风险越小">风险</th>
-          <th class="hide-sm" data-tip="AI 预测的合理目标价格">目标价</th>
+          <th class="hide-sm hide-tb" data-tip="AI 预测的合理目标价格">目标价</th>
           <th data-tip="结合选股、AI和资金风控后的最终执行建议">最终建议</th>
           <th class="hide-sm" data-tip="是否通过风控规则（仓位/置信度/熔断等）">风控</th>
-          <th class="hide-sm" data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
+          <th class="hide-sm hide-tb" data-tip="风控拦截原因或AI分析摘要（鼠标悬停查看完整内容）">摘要</th>
         </tr></thead>
         <tbody>
           <template v-for="s in g.signals" :key="s.id">
@@ -78,7 +78,7 @@
                   {{ riskLabel(s.risk_score) }}
                 </span>
               </td>
-              <td class="num hide-sm" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
+              <td class="num hide-sm hide-tb" :data-tip="s.target_price ? `预测合理价：¥${s.target_price.toFixed(2)}` : '未提取到目标价'">
                 {{ s.target_price ? `¥${s.target_price.toFixed(2)}` : '-' }}
               </td>
               <td>
@@ -104,7 +104,7 @@
                   </span>
                 </div>
               </td>
-              <td class="hide-sm" style="max-width:260px">
+              <td class="hide-sm hide-tb" style="max-width:260px">
                 <div class="text-clip" :data-tip="s.reasoning">
                   {{ s.reject_reason || s.reasoning || '-' }}
                 </div>
