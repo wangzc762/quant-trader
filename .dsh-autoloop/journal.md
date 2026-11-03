@@ -2023,3 +2023,29 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
 2. 盘中 `run_intraday_sync` 也用 `news_sentiment.prewarm`：现在只在盘前循环前预热，盘中 5 分钟一轮遇到新标的仍会冷启动 6.6s。
 3. `factor_ic` 逐日调用 `evaluate_symbol` 时复用同一 `as_of_date` 的 K 线缓存：现在只靠 45s TTL，跨日采样会全部 miss。
 4. `token_usage` 加「按场景/模型」日汇总接口，随后端一起暴露给设置页，省得靠 Mongo 手查。
+
+
+## 第 7 轮 · analyze（2026-11-03 11:1x）
+
+- 现状（第 6 轮 test 之后）：HEAD `1f2ce5a`，容器 `2a5f8ed`（仅测试文件差异），全量 1992 tests OK；缓存/预热/用量计量/回测样本日期都在位。
+- 只读定位到三处值得做、且互不重叠：
+
+1. **第二模型的「空正文」被当成成功写入计量**（`backend/engine/analyst.py:692-700`）
+   - 现有：`_content2 = (llm2.invoke(prompt).content or "").strip()` 之后直接 `_record_llm(..., bool(_content2))`；若 `invoke` 没抛异常但返回空串（网关 200 + 空 body），会落一条 `ok=False, error=None, completion_chars=0` —— 生产 `token_usage` 里那条 `qwen3.8-max / fast_second / 20.99s / error=None` 就是它。
+   - 后果：外层 `except` 不触发 → 没有 warning、没有 fallback 记录，只有一条「看不出为什么失败」的用量行；投票也被静默跳过。
+   - 改：空正文时 `_record_llm(..., False, "模型返回空正文")` 并 `raise ValueError("模型返回空正文")`；`_parse_json_obj` 解析出非 dict 或 action 非法时同样记录 `"解析失败/无有效决策"`。
+
+2. **`evaluate_symbol` 的历史日期缓存只有 45s**（`backend/engine/qbot_strategies.py`）
+   - 现状：缓存键含 `as_of_date`，TTL 统一 45s。但 `backend/engine/factor_ic.py:144-150` 每天要对滚动窗口里 20–56 个**历史日期**重算同一批标的；历史日期的因子结果是不变的，45s 后全部失效，IC 任务每天从头算一遍。
+   - 改：TTL 分档 —— `as_of_date` 早于今天 → 6 小时（`_EVAL_CACHE_TTL_HIST = 21600`）；当天/无日期仍 45s。容量上限与淘汰逻辑不变。
+
+3. **`token_usage` 只有 `summarize(days)` 的原始行，没有可直接看的聚合**
+   - `backend/engine/llm_usage.py:142 summarize(days)` 目前返回 `{rows, total, days}`，前端/设置页没有入口。
+   - 改：`summarize` 增 `by_scene` / `by_model`（各自 n、ok 数、失败数、prompt/completion token、平均延迟），并新增 `GET /api/llm/usage?days=7`（`backend/api/routes.py`，只读、admin 之外也可读？按现有 `/api/metrics` 的鉴权惯例来）。
+
+- 拆分（4 个 worker，文件不重叠）：
+  - W1 · `backend/engine/analyst.py` · 空正文计入 error 并抛出，补/改 `backend/tests/test_analysis_failures.py` 邻接用例（只读该测试确认断言不过度耦合）。
+  - W2 · `backend/engine/qbot_strategies.py` · 历史日期 TTL 分档 + `backend/tests/test_eval_cache.py` 加用例（过去日期命中、当天仍 45s、过期重算）。
+  - W3 · `backend/engine/llm_usage.py` · `summarize` 增 `by_scene`/`by_model` 聚合 + 新 `backend/tests/test_llm_usage_summary.py`。
+  - W4 · `backend/api/routes.py` · `GET /api/llm/usage` 接口（调用 W3 的 summarize）+ `backend/tests/test_llm_usage_api.py`（用 fastapi TestClient 或直接构造路由函数）。W4 依赖 W3 的输出形状，形状在本轮计划里已定死，可并行。
+- 验收：容器全量测试；部署后真实调用一次快速分析确认 `token_usage` 新行 `error` 语义正确；`curl /api/llm/usage?days=7` 出聚合；`compute_ic` 二次跑同一窗口耗时下降。
