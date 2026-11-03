@@ -1696,3 +1696,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · `frontend/src/styles/tokens.css` · 删 16 个 `--el-*`（需先证明零引用）。
   - W4 · `frontend/Dockerfile` + `docs/dev-notes.md` · 加 `ARG QT_CODE_VERSION` + `LABEL`，并本机 build + inspect 验证。
 - 验收口径：`npm test` 93 基线、`npm run build`、grep 归零；canvas 颜色要看图表实际渲染不再回退默认色（截图对比）。
+
+
+## 第 55 轮（续）· 用户报「很多页面打不开」的排查与修复（2026-11-03 08:2x）
+
+- 现象排查：直接探 14 条路由（`/`、signals、screening、stats、trade、positions、orders、scheduler、settings、logs、backtest、strategy、quote、未知路径），全部有内容、无 JS 错误、无 ErrorBoundary 触发 —— 服务端本身没有坏页。
+- 真正原因：发版窗口里 **旧 `index.html` 缓存指向已被删除的 assets**。nginx 日志能查到 8 条 `/assets/Backtest-9QK0qgY9.css`、`/assets/Stats-D8QyCUeM.js` 之类 404（11-02 14:54 前后），浏览器拿到 404 的 chunk 就白屏，且没有任何提示。
+- 修复（均已上线）：
+  1. `frontend/nginx.conf`：`index.html` 的 `Cache-Control` 从 `no-cache` 改成 **`no-store`**（部分浏览器对 no-cache 仍做启发式缓存）。
+  2. `frontend/src/router/index.js`：`router.onError` 捕获 `dynamically imported module / Importing a module script failed / Loading chunk`，自动 `location.replace` 刷新一次，`sessionStorage.qt.reloadAt` 做 20 秒防抖，避免死循环。
+  3. `frontend/src/main.js`：`vite:preloadError` 同样兜住（预加载 chunk 404 时浏览器只报 net error，页面不动）。
+  4. 镜像版本标签：`frontend/Dockerfile` 加 `ARG QT_CODE_VERSION` + `LABEL org.opencontainers.image.version`，`docker-compose.yml` 前端 build 补 `args`（此前 compose 根本没传，参数被静默丢弃）。`docker inspect` 现在能读到 `945ac0b`。
+- 验证：puppeteer 模拟「`Signals` chunk 404」→ 控制台出现 `[vite] chunk 已失效，刷新页面` → 自动刷新一次、`reloadAt` 写入、命中防抖后不再循环；14 条路由回归 `BAD []`。
+- 顺带清掉 `--el-*` 16 行死变量（Element Plus 早已删除，全仓零引用），构建通过。
+- 教训：**部署窗口期 = 用户最容易看到白屏的时刻**。以后要么一次性 deploy 所有容器后统一刷新，要么保证入口 HTML 永不被缓存 + chunk 失效自动恢复（现已两者都做）。
