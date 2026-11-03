@@ -2581,3 +2581,27 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 2. 仓位周转实验：`max_stocks` 5/8/10 × `top_n` 2/3，以及「持仓超 N 日强制换仓」「分数跌破阈值降级换仓」两个候选规则（用 y2 满仓 236 天这个事实驱动）。
 3. ETF 资金流扩量 / 退市缺口清单仍挂起。
 
+## 第 34 轮 · analyze（2026-11-03 18:17–18:24）仓位周转：证据、缺口与三路拆分
+
+**上一轮结论回顾**：y2 的 243 天里 236 天 `slots_free=0`，`sum_passed=89` / `sum_buyable=11` —— 不是没信号，是满仓没名额。
+
+**新证据（只读，`/app/data/r27_pool.json` 的 30 单里配出 15 笔闭环）**：持有天数 min/中位/max = **7 / 57 / 358 天**；`>30 天` 11 笔、`>60 天` 7 笔、`>90 天` 5 笔。最长的四笔都是宽基 ETF、且全部亏损：`510050 358 天 −7.02%`、`159919 351 天 −8.59%`、`510300 351 天 −8.40%`、`510310 88 天 −8.76%`；唯一长赢的是 `159915 162 天 +21.78%`。→ **仓位周转慢是结构问题**：没有时间止损/换仓规则，亏钱的头寸可以占着名额一年。
+
+**现有代码的缺口（`backend/engine/backtest.py`）**
+- 卖出只有三条路：止损（`stop_loss_pct`/ATR 线）、止盈（`take_profit_pct`）、回测结束强平（`:177-194`、`:141`）。**没有时间维度**。
+- `_count_exit_reasons()`（`:486-506`）按 reason 前缀分桶，labels 只有 `("止损","止盈","回测结束平仓")` —— 新原因必须加进 labels，否则全落 `unknown`。
+- 买入单存了 `buy_date`（`:362`），`_hold_days()`（`:455`）已能算自然日差，换仓规则不需要新字段。
+- 没有 `evaluate_symbol` 依赖的按分数换仓：当日分数只在第 4 段对「未持仓」标的后算，持仓分数要先单独评估（5 只/天 × 243 天 ≈ 1200 次，会拖慢 sweep）→ **本轮只做时间换仓，分数换仓押后**。
+
+**本轮要做（可验证、范围小）**
+1. `rotation.max_hold_days`（0=关闭）：持有满 N 个自然日的持仓，在第 3 段收盘时排进 `pending_sells`，次日开盘卖出；reason 以 `到期换仓 {n}天` 开头；`_count_exit_reasons` 的 labels 增加 `到期换仓`。默认关闭时 orders/metrics 逐字节不变。
+2. 网格 sweep：`max_stocks × top_n × max_hold_days`，每格跑一次回测，汇总 total_return/超额/回撤/笔数/exit_reasons，输出 CSV+JSON。
+3. 持仓统计脚本：把 orders 配对成闭环，输出持有天数分布、按退出原因分桶的胜率/均值、以及「长持仓但亏损」清单 —— 回答「换仓阈值设多少」。
+
+**并行拆分（3 路，文件不相交）**
+- worker-a · `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_rotation.py` · `rotation` 配置与时间换仓规则、分桶 label、默认关闭逐字节不变、测试（含「持有满 N 日次日开盘卖」「不满 N 日不卖」「关闭时无新增键、orders 不变」）。
+- worker-b · 新建 `backend/scripts/backtest_sweep.py` + `backend/tests/test_backtest_sweep.py` · 网格 CLI（`--codes-file/--filter-type/--start/--end/--max-stocks 5,8 --top-n 2,3 --hold-days 0,30,60 --json/--csv`），复用 `backtest_pool` 的 `read_codes_file`/`filter_by_type`，逐格跑 `BacktestEngine`，输出确定性排序结果；mock 引擎测试 ≥15 条。
+- worker-c · 新建 `backend/scripts/backtest_holdstats.py` + `backend/tests/test_backtest_holdstats.py` · 读 JSON（含 orders）或直接跑引擎，FIFO 配对买卖、持有天数直方图、按退出原因分桶、长持仓亏损清单；纯函数 + CLI，测试 ≥12 条。
+
+**明确不做**：不改默认风控参数（§19 的教训）、不做分数换仓、不调 0.60 阈值。
+
