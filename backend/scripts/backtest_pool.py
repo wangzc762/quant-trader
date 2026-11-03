@@ -13,8 +13,10 @@
 
 分层
 ----
-- `parse_coverage_csv` / `select_codes` / `summarize` 是纯函数：不触库、不 import
-  引擎，单测直接调；
+- `parse_coverage_csv` / `select_codes` / `read_codes_file` / `filter_by_type` /
+  `summarize` 是纯函数：不触库、不 import 回测引擎，单测直接调；`is_etf_code`
+  来自无重依赖的 `backend.engine.instrument_kind`，顶层 import 不会拉起
+  pandas/akshare；
 - 引擎只在 `_run_backtest()` 里延迟 import —— 这样 `--help`、参数校验、CSV 解析
   都不会把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这一个入口。
 
@@ -23,8 +25,10 @@
     python -m backend.scripts.backtest_pool --coverage coverage.csv
     python -m backend.scripts.backtest_pool --tier all --limit 20 --cash 200000
     python -m backend.scripts.backtest_pool --tier 1y --out pool_1y.json --quiet
+    python -m backend.scripts.backtest_pool --codes-file my_codes.txt --filter-type etf
+    python -m backend.scripts.backtest_pool --coverage coverage.csv --orders-out orders.json
 
-退出码：0 正常；2 参数/覆盖清单/空代码列表；1 引擎异常或 status != "done"。
+退出码：0 正常；2 参数/覆盖清单/代码清单/空代码列表；1 引擎异常或 status != "done"。
 """
 from __future__ import annotations
 
@@ -32,15 +36,21 @@ import argparse
 import csv
 import json
 import logging
+import os
 import re
 import sys
 from datetime import datetime
+
+from backend.engine import instrument_kind
 
 logger = logging.getLogger(__name__)
 
 # 与 universe_coverage.py 的分档保持同一套字面量；`all` 是本脚本额外加的「不筛」。
 TIERS = ("3y", "1y", "all", "none")
 CSV_FIELDS = ("code", "first", "last", "bars", "tier")
+
+# `--filter-type` 的取值：`all` 不筛，`etf` / `stock` 按代码前缀分流。
+FILTER_TYPES = ("all", "etf", "stock")
 
 DEFAULT_COVERAGE = "coverage.csv"
 DEFAULT_OUT = "backtest_pool.json"
@@ -137,6 +147,24 @@ def parse_coverage_csv(path: str) -> list[dict]:
     return rows
 
 
+def read_codes_file(path: str) -> list[str]:
+    """读显式代码清单：每行一个代码，去首尾空白，跳过空行与 `#` 开头的注释。
+
+    顺序原样保留（不像 `select_codes` 那样按 bars 排序），重复代码也不去重 ——
+    这是用户手写的清单，脚本不替用户改顺序。编码用 `utf-8-sig`，兼容 Excel
+    导出带 BOM 的文件。文件不存在时 `FileNotFoundError` 原样抛出，由 CLI 转成
+    退出码 2。
+    """
+    codes: list[str] = []
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            codes.append(text)
+    return codes
+
+
 def select_codes(rows, tier: str = "3y", limit: int = 0) -> list[str]:
     """按档位挑代码：过滤 → bars 降序 / code 升序 → 去重保序 → 截断。
 
@@ -172,6 +200,28 @@ def select_codes(rows, tier: str = "3y", limit: int = 0) -> list[str]:
         codes.append(code)
 
     return codes[:limit] if limit else codes
+
+
+def filter_by_type(codes, filter_type: str = "all") -> list[str]:
+    """按标的类型过滤，保持输入顺序。
+
+    - `all`：原样返回（新列表，不改动入参）；
+    - `etf`：只留 `is_etf_code` 为真的代码；
+    - `stock`：只留 `is_etf_code` 为假的代码；
+    - 其他值抛 `ValueError`（CLI 侧 `_validate_args` 会先挡一次）。
+
+    判定只按代码前缀（见 `backend/engine/instrument_kind.py`），不查类型快照。
+    """
+    kind = "" if filter_type is None else str(filter_type).strip()
+    if kind not in FILTER_TYPES:
+        raise ValueError(
+            f"filter_type 只能是 {'/'.join(FILTER_TYPES)}，收到 {filter_type!r}")
+    items = list(codes or ())
+    if kind == "all":
+        return items
+    if kind == "etf":
+        return [code for code in items if instrument_kind.is_etf_code(code)]
+    return [code for code in items if not instrument_kind.is_etf_code(code)]
 
 
 def _pick(metrics: dict, *names):
@@ -277,6 +327,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"档位：{'/'.join(TIERS)}（默认 3y）")
     parser.add_argument("--limit", type=int, default=0,
                         help="最多取 N 只（0 = 不截断）")
+    parser.add_argument("--codes-file", default=None, metavar="PATH",
+                        help="显式代码清单（每行一个，# 开头为注释）；给了就不再读 --coverage")
+    parser.add_argument("--filter-type", default="all",
+                        help=f"标的类型过滤：{'/'.join(FILTER_TYPES)}（默认 all）")
+    parser.add_argument("--orders-out", default=None, metavar="PATH",
+                        help="把回测结果的 orders 列表另写一份 JSON（父目录自动创建）")
     parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
                         help=f"回测起始日（默认 {DEFAULT_START}）")
     parser.add_argument("--end", default=DEFAULT_END, metavar="YYYY-MM-DD",
@@ -309,6 +365,10 @@ def _validate_args(args) -> str | None:
     tier = _cell(args.tier).lower()
     if tier not in TIERS:
         return f"--tier 只能是 {'/'.join(TIERS)}，收到 {args.tier!r}"
+    filter_type = _cell(args.filter_type)
+    if filter_type not in FILTER_TYPES:
+        return (f"--filter-type 只能是 {'/'.join(FILTER_TYPES)}，"
+                f"收到 {args.filter_type!r}")
     if args.limit < 0:
         return "--limit 不能为负"
     if args.top_n < 1:
@@ -346,17 +406,37 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(problem)
 
     tier = _cell(args.tier).lower()
-    try:
-        rows = parse_coverage_csv(args.coverage)
-    except CoverageError as exc:
-        return _fail(str(exc))
+    filter_type = _cell(args.filter_type)
+    if args.codes_file is not None:
+        # 显式清单优先：完全不碰 --coverage，文件不存在按参数错误处理。
+        try:
+            codes = read_codes_file(args.codes_file)
+        except OSError as exc:
+            return _fail(f"读不了 --codes-file {args.codes_file}：{exc}")
+        if args.limit:
+            codes = codes[:args.limit]
+        if not codes:
+            return _fail(f"--codes-file {args.codes_file} 里没有可用代码")
+    else:
+        try:
+            rows = parse_coverage_csv(args.coverage)
+        except CoverageError as exc:
+            return _fail(str(exc))
 
+        try:
+            codes = select_codes(rows, tier=tier, limit=args.limit)
+        except ValueError as exc:                   # 理论上已被 _validate_args 挡住
+            return _fail(str(exc))
+        if not codes:
+            return _fail(f"覆盖清单 {args.coverage} 在 tier={tier} 下没有可用代码")
+
+    # 过滤发生在选池（含 --limit 截断）之后、拼 config 之前。
     try:
-        codes = select_codes(rows, tier=tier, limit=args.limit)
+        codes = filter_by_type(codes, filter_type)
     except ValueError as exc:                       # 理论上已被 _validate_args 挡住
         return _fail(str(exc))
     if not codes:
-        return _fail(f"覆盖清单 {args.coverage} 在 tier={tier} 下没有可用代码")
+        return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
 
     config = {
         "universe": codes,
@@ -393,6 +473,20 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"错误：写不了 --out {args.out}：{exc}", file=sys.stderr)
         return 1
+
+    if args.orders_out is not None:
+        # 单独一份 orders：给下游复盘/画图用，格式按契约固定 indent=1。
+        try:
+            parent = os.path.dirname(args.orders_out)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.orders_out, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(result.get("orders") or [], fh,
+                          ensure_ascii=False, indent=1)
+        except OSError as exc:
+            print(f"错误：写不了 --orders-out {args.orders_out}：{exc}",
+                  file=sys.stderr)
+            return 1
 
     print(summarize(result.get("metrics")))
     print(f"codes={len(codes)} out={args.out}")

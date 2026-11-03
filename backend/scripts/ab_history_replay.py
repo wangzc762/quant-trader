@@ -94,8 +94,6 @@ BUY_WORDS = {"买入", "买", "buy", "b", "long", "open"}
 SELL_WORDS = {"卖出", "卖", "sell", "s", "short", "close"}
 HOLD_WORDS = {"持有", "hold", "h", "观望", "wait"}
 
-_ETF_PREFIXES = ("50", "51", "52", "56", "57", "15", "16", "18", "58")
-
 logger = logging.getLogger("ab_history_replay")
 
 # 同一标的的信号行只查一次库，再按不同 as_of 日期过滤（回放几十个点也不重复查）
@@ -351,7 +349,10 @@ def _detect_type(code: str) -> str:
         return "stock"
     if pure[:2] in ("11", "12"):
         return "bond_convert"
-    if pure[:2] in _ETF_PREFIXES:
+    # 延迟 import：本脚本允许从 backend/scripts 直接运行，仓库根要等
+    # _bootstrap_repo_root() 才进 sys.path，模块顶层不能 import backend。
+    from backend.engine import instrument_kind
+    if instrument_kind.is_etf_code(pure):
         return "etf_sector"
     return "stock"
 

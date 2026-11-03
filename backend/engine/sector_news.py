@@ -10,6 +10,8 @@ import re
 import time
 import logging
 
+from backend.engine import instrument_kind
+
 logger = logging.getLogger(__name__)
 
 _name_cache: dict[str, tuple] = {}   # code -> (name, ts)
@@ -30,8 +32,7 @@ def is_etf(code: str, instrument_type: str | None = None) -> bool:
         from backend.engine.screener import _code_to_type
         return _code_to_type(code) in ("etf_broad", "etf_strategy", "etf_sector")
     except Exception:
-        c = str(code).split(".")[0].zfill(6)
-        return c[:2] in ("50", "51", "56", "58", "15", "16", "52")
+        return instrument_kind.is_etf_code(code)
 
 
 def sector_keyword_from_name(name: str | None) -> str | None:

@@ -72,6 +72,11 @@ class BacktestEngine:
         self.stop_loss_pct: float = risk_overrides.get("stop_loss_pct", risk_cfg.get("stop_loss_pct", 0.08))
         self.take_profit_pct: float = risk_overrides.get("take_profit_pct", risk_cfg.get("take_profit_pct", 0.2))
         self.top_n: int = config.get("top_n", 3)
+        # 候选留痕（默认关闭）：开启后每天收盘选股循环额外记一条
+        # {date, passed, top_score, buyable}，用来区分「当天没有候选过线」和
+        # 「过了线但被额度/档位（top_n、max_stocks、空余仓位）卡住」。
+        # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
+        self.record_candidates: bool = bool(config.get("record_candidates", False))
         # ATR 模式（与实盘 RiskEngine 语义一致）：
         #   止损: 入场时锁定止损线 = 成本 - N × 入场日ATR；仓位: 每笔风险 = 总资产 × atr_risk_pct
         self.stop_loss_mode: str = risk_overrides.get("stop_loss_mode", "pct")
@@ -86,6 +91,9 @@ class BacktestEngine:
         # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
         # 看起来「正常选股」，实际买的是没有数据支撑的票 —— 必须让它可见。
         self.skipped_no_data: int = 0
+        # 逐日候选快照，只在 record_candidates 开启时累积（默认空列表，
+        # 不影响任何既有字段）。结构见 _simulate_day 第 4 段末尾。
+        self.candidate_days: list[dict] = []
 
         match_cfg = get_config().get("matching", {})
         self.commission_rate: float = match_cfg.get("commission_rate", 0.0003)
@@ -186,6 +194,10 @@ class BacktestEngine:
 
         # ── 4. 收盘选股 → 明日开盘买入 ───────────────────────────
         occupied = len(self.positions) - len(self.pending_sells) + len(self.pending_buys)
+        # 当日候选留痕的暂存值；record_candidates 关闭时这里不做任何额外计算。
+        cand_passed = 0
+        cand_top_score = None
+        cand_buyable = 0
         if occupied < self.max_stocks:
             pending_sell_codes = {o["code"] for o in self.pending_sells}
             scores = []
@@ -221,6 +233,12 @@ class BacktestEngine:
                     score = compose_score(result.get("signals", []), self.factor_weights)
                 else:
                     score = result.get("score", 0.5)
+                # top_score 口径 = 当天所有可评标的里的最高排名分（不论是否过线）。
+                # 这样 passed=0 时还能看出「离买入线多近」：0.59 说明是阈值问题，
+                # 若只统计过线的候选，这条信息就没了（永远是 None）。
+                if self.record_candidates and (
+                        cand_top_score is None or score > cand_top_score):
+                    cand_top_score = score
                 if score >= 0.6:
                     scores.append((code, score, result))
             if skipped_today and not evaluable_count:
@@ -232,13 +250,32 @@ class BacktestEngine:
                 )
             scores.sort(key=lambda x: x[1], reverse=True)
             slots = self.max_stocks - occupied
-            for code, score, result in scores[:min(self.top_n, slots)]:
+            picks = scores[:min(self.top_n, slots)]
+            if self.record_candidates:
+                cand_passed = len(scores)
+                # buyable = 通过额度/档位后真正排进买入队列的只数（次日开盘若价格
+                # 与资金允许就会成交）。和 passed 的差就是被 top_n/仓位卡掉的部分。
+                cand_buyable = len(picks)
+            for code, score, result in picks:
                 self.pending_buys.append(
                     # eval_date 记住「这条评分是哪天算的」：买入在次日开盘执行，
                     # 若用执行日去拼特征，价格指标是 D+1、score 是 D，两个日期混在
                     # 同一条样本里，裁判/IC 学到的就是错位的事实。
                     {"code": code, "score": score, "eval_result": result,
                      "eval_date": date_str})
+
+        if self.record_candidates:
+            # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
+            # 选股循环被跳过，这里记 passed=0/top_score=None/buyable=0 —— 这四
+            # 个键回答不了「空位够的话会不会过线」，但能看出当天 buyable 为 0
+            # 的原因是额度而不是没有信号。
+            self.candidate_days.append({
+                "date": date_str,
+                "passed": cand_passed,
+                "top_score": (None if cand_top_score is None
+                              else float(cand_top_score)),
+                "buyable": cand_buyable,
+            })
 
         total_assets = self.cash
         for pos in self.positions.values():
@@ -414,6 +451,12 @@ class BacktestEngine:
         # metrics.skipped_no_data 不会因为缺键而显示空白，也不用再判 status。
         metrics["skipped_no_data"] = self.skipped_no_data
         metrics["exit_reasons"] = self._count_exit_reasons()
+        if self.record_candidates:
+            # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
+            # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积
+            # 列表。关闭时不加这个键，既有 metrics 逐字节不变。
+            metrics["candidate_days"] = sorted(
+                self.candidate_days, key=lambda d: d["date"])
         return {
             "task_id": self.task_id,
             "status": status,

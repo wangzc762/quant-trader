@@ -10,6 +10,8 @@ import re
 import threading
 import time
 
+from backend.engine import instrument_kind
+
 logger = logging.getLogger(__name__)
 _lock = threading.RLock()
 _cache = {}
@@ -21,8 +23,9 @@ def normalize_code(value):
 
 
 def is_etf(value):
-    code = normalize_code(value)
-    return bool(code and code.startswith(("5", "15", "16")))
+    # 历史口径：先过本地 normalize_code（不接受前后空格等宽松写法），再按
+    # 基金前缀判定；前缀口径统一由 instrument_kind.is_fund_code 提供。
+    return instrument_kind.is_fund_code(normalize_code(value))
 
 
 def _validated(df, start, end, required):

@@ -369,5 +369,230 @@ class CliTest(_TempDirCase):
         self.assertEqual(payload["metrics"], {})
 
 
+class ReadCodesFileTest(_TempDirCase):
+    def test_reads_codes_in_order_skipping_blank_and_comments(self):
+        target = self.path("codes.txt")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            fh.write("# 自选池\n")
+            fh.write("\n")
+            fh.write("  600519  \n")
+            fh.write("\t000858\n")
+            fh.write("510300\n")
+            fh.write("   # 沪深300ETF\n")
+            fh.write("159915")                     # 末行没有换行
+
+        self.assertEqual(pool.read_codes_file(target),
+                         ["600519", "000858", "510300", "159915"])
+
+    def test_missing_file_raises_file_not_found(self):
+        with self.assertRaises(FileNotFoundError):
+            pool.read_codes_file(self.path("nope.txt"))
+
+    def test_empty_file_returns_empty_list(self):
+        target = self.path("empty.txt")
+        with open(target, "w", encoding="utf-8", newline=""):
+            pass
+
+        self.assertEqual(pool.read_codes_file(target), [])
+
+
+class FilterByTypeTest(unittest.TestCase):
+    CODES = ["600519", "510300", "000001", "159915", "300750", "588000"]
+
+    def test_all_returns_input_unchanged(self):
+        self.assertEqual(pool.filter_by_type(self.CODES, "all"), self.CODES)
+
+    def test_all_is_default(self):
+        self.assertEqual(pool.filter_by_type(self.CODES), self.CODES)
+
+    def test_etf_keeps_only_etf_codes_in_order(self):
+        self.assertEqual(pool.filter_by_type(self.CODES, "etf"),
+                         ["510300", "159915", "588000"])
+
+    def test_stock_keeps_only_stock_codes_in_order(self):
+        self.assertEqual(pool.filter_by_type(self.CODES, "stock"),
+                         ["600519", "000001", "300750"])
+
+    def test_empty_input_stays_empty(self):
+        self.assertEqual(pool.filter_by_type([], "etf"), [])
+
+    def test_invalid_filter_type_raises(self):
+        with self.assertRaises(ValueError) as ctx:
+            pool.filter_by_type(self.CODES, "fund")
+
+        self.assertIn("filter_type", str(ctx.exception))
+
+
+class CliCodesFileTest(_TempDirCase):
+    ORDERS = [{"date": "2024-01-02", "code": "600519", "action": "买入",
+               "price": 10.0, "quantity": 100, "amount": 1000.0,
+               "score": 0.8, "features": {}}]
+
+    def _codes_file(self, lines):
+        target = self.path("codes.txt")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+        return target
+
+    def _done(self, orders=None):
+        return {"status": "done", "config": {}, "metrics": {},
+                "orders": self.ORDERS if orders is None else orders,
+                "nav_curve": []}
+
+    def _run_with_engine(self, argv, result=None):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = (
+                self._done() if result is None else result)
+            rc, out, err = _run_cli(argv)
+        return rc, out, err, eng_cls
+
+    def test_codes_file_overrides_missing_coverage(self):
+        codes_path = self._codes_file(["# 自选池", "", "600519", "000858"])
+        out_path = self.path("out.json")
+        argv = ["--coverage", self.path("nope.csv"), "--codes-file", codes_path,
+                "--out", out_path, "--quiet"]
+
+        rc, out, err, eng_cls = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["universe"], ["600519", "000858"])
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"codes=2 out={out_path}")
+
+    def test_codes_file_with_limit_takes_first_n(self):
+        codes_path = self._codes_file(["600519", "000858", "300750"])
+        out_path = self.path("out.json")
+        argv = ["--codes-file", codes_path, "--limit", "2",
+                "--out", out_path, "--quiet"]
+
+        rc, _, err, eng_cls = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["universe"],
+                         ["600519", "000858"])
+
+    def test_filter_type_etf_filters_selected_codes(self):
+        codes_path = self._codes_file(["600519", "510300", "159915"])
+        out_path = self.path("out.json")
+        argv = ["--codes-file", codes_path, "--filter-type", "etf",
+                "--out", out_path, "--quiet"]
+
+        rc, out, err, eng_cls = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["universe"],
+                         ["510300", "159915"])
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"codes=2 out={out_path}")
+
+    def test_filter_type_stock_filters_selected_codes(self):
+        codes_path = self._codes_file(["600519", "510300", "159915"])
+        argv = ["--codes-file", codes_path, "--filter-type", "stock",
+                "--out", self.path("out.json"), "--quiet"]
+
+        rc, _, err, eng_cls = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["universe"], ["600519"])
+
+    def test_filter_type_with_coverage_selection(self):
+        coverage = self.path("coverage.csv")
+        _write_csv(coverage, [
+            "600519,2015-01-05,2026-10-31,2600,3y",
+            "510300,2015-01-05,2026-10-31,2600,3y",
+        ])
+        argv = ["--coverage", coverage, "--filter-type", "etf",
+                "--out", self.path("out.json"), "--quiet"]
+
+        rc, _, err, eng_cls = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["universe"], ["510300"])
+
+    def test_invalid_filter_type_returns_2(self):
+        rc, _, err = _run_cli(["--filter-type", "fund"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--filter-type", err)
+        self.assertIn("fund", err)
+
+    def test_missing_codes_file_returns_2(self):
+        missing = self.path("nope.txt")
+        rc, _, err = _run_cli(["--codes-file", missing,
+                               "--out", self.path("out.json")])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--codes-file", err)
+        self.assertIn(missing, err)
+
+    def test_empty_codes_file_returns_2(self):
+        codes_path = self._codes_file(["# 只有注释", ""])
+        rc, _, err = _run_cli(["--codes-file", codes_path,
+                               "--out", self.path("out.json")])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("没有可用代码", err)
+
+    def test_filter_removing_every_code_returns_2(self):
+        codes_path = self._codes_file(["600519"])
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli(["--codes-file", codes_path,
+                                   "--filter-type", "etf",
+                                   "--out", self.path("out.json"), "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--filter-type", err)
+        eng_cls.assert_not_called()
+
+    def test_orders_out_writes_orders_json_and_creates_parent(self):
+        orders_path = self.path(os.path.join("nested", "orders.json"))
+        out_path = self.path("out.json")
+        codes_path = self._codes_file(["600519"])
+        argv = ["--codes-file", codes_path, "--out", out_path,
+                "--orders-out", orders_path, "--quiet"]
+
+        rc, _, err, _ = self._run_with_engine(argv)
+
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(orders_path))
+        with open(orders_path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertEqual(json.loads(raw), self.ORDERS)
+        self.assertIn("买入", raw)                 # ensure_ascii=False
+        self.assertTrue(raw.startswith("[\n {"))   # indent=1
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(payload["orders"], self.ORDERS)
+
+    def test_orders_out_defaults_to_empty_list(self):
+        orders_path = self.path("orders.json")
+        result = {"status": "done", "config": {}, "metrics": {}, "nav_curve": []}
+        argv = ["--codes-file", self._codes_file(["600519"]),
+                "--out", self.path("out.json"),
+                "--orders-out", orders_path, "--quiet"]
+
+        rc, _, err, _ = self._run_with_engine(argv, result)
+
+        self.assertEqual(rc, 0, err)
+        with open(orders_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), [])
+
+    def test_orders_out_not_written_when_backtest_fails(self):
+        orders_path = self.path("orders.json")
+        argv = ["--codes-file", self._codes_file(["600519"]),
+                "--out", self.path("out.json"),
+                "--orders-out", orders_path, "--quiet"]
+        with mock.patch("backend.engine.backtest.BacktestEngine",
+                        side_effect=RuntimeError("boom")):
+            rc, _, err = _run_cli(argv)
+
+        self.assertEqual(rc, 1)
+        self.assertIn("boom", err)
+        self.assertFalse(os.path.exists(orders_path))
+
+
 if __name__ == "__main__":
     unittest.main()

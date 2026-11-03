@@ -10,6 +10,8 @@ import re
 import time
 from datetime import datetime, timedelta
 
+from backend.engine import instrument_kind
+
 logger = logging.getLogger(__name__)
 
 # 筹码不在这里 —— 它改由本地 K 线自算（见 chip_ingest），形状是
@@ -41,10 +43,11 @@ SUSPEND_FETCH_ID = "suspend_fetch"
 # 行并不等于数据源没应答，判断保护是否生效要用这个数。
 _RAW_MARKET: dict[str, int] = {}
 
-# ETF 代码前缀（场内基金）。与 screener._code_to_type / sector_news.is_etf
-# 的判定范围保持一致：52 段（如 520870 中证A50ETF）也是 ETF，漏掉它会让
-# 「应覆盖的个股」永远多 1 只（Tushare 个股口径查不到 ETF，覆盖率恒差 1）。
-ETF_PREFIXES = ("50", "51", "52", "56", "57", "15", "16", "18", "58")
+# ETF 代码前缀（场内基金），单一源头见 instrument_kind.ETF_PREFIXES。
+# 与 screener._code_to_type / sector_news.is_etf 的判定范围保持一致：52 段
+# （如 520870 中证A50ETF）也是 ETF，漏掉它会让「应覆盖的个股」永远多 1 只
+# （Tushare 个股口径查不到 ETF，覆盖率恒差 1）。
+ETF_PREFIXES = instrument_kind.ETF_PREFIXES
 # 为「要下决策的 ETF」展开成分股的上限。每只冷启动要 8~12 秒（有 Mongo
 # 缓存后是毫秒级），一期选股候选通常 15 只，留这个上限是为了防止某次候选
 # 异常膨胀时把 07:30 的任务拖成十几分钟。
@@ -60,6 +63,9 @@ _NO_EQUITY_ETF_PAT = re.compile(
 
 
 def is_etf_code(code) -> bool:
+    # 前缀表已收敛到 instrument_kind；这里保留原表达式而不直接委托
+    # instrument_kind.is_etf_code，是因为历史口径只按 "." 切分、不做 sh/sz
+    # 前缀归一化（`sh510300` 旧实现判 False，直接委托会变成 True）。
     return str(code or "").split(".")[0].zfill(6)[:2] in ETF_PREFIXES
 
 
