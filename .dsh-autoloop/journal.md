@@ -1892,3 +1892,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 验证（部署 `f8ce779`）：`npm test` 106 pass / 0 fail；`npm run build` 3.04s；生产拦截探针——`/screening` 拦 `/api/screening` 得「选股结果加载失败：boom / 重试」（单前缀）；`/quote` 拦 `/api/mysql/holdings` 得「自选/持仓读取失败，快速列表可能不全」；`/backtest` 拦 `/api/backtest?limit=20` 得「历史加载失败 · 重试」；`pageErrors=0`。
 - 教训：拦截探针要打到**真实**接口路径（Quote 的快速列表来自 `/api/mysql/holdings`、回测历史是 `GET /api/backtest?limit=`），否则会误判「没生效」。
 - 下一轮优先级：①`/trade` 到价提醒的失败态与「已过期」区分；②`/logs` 搜索「0 处」时给原因（词不在当前运行/被 1500 行窗口截断）；③给 `errBrief` 补 URL 与方法（现在只给状态码与 detail）。
+
+
+## 第 11 轮 · optimize（2026-11-03 10:1x）
+
+- 目标：把「失败」与「空」在四处彻底分开，并让崩溃现场可读、可只重建当前模块。
+- 四个 worker（文件互不重叠）+ 我串行收口：
+  1. `frontend/src/views/Trade.vue`（到价提醒）：后端核实为 Mongo `price_alerts`（`{stock_code,name,condition,target_price,note,enabled,created_at,triggered_at,triggered_price}`），**没有 status/expires_at**。所以三态按 `triggered_at`/`enabled` 推：待触发（`--qt-info`）/ 已触发（`--qt-warn`）/ 已停用（`--qt-text-3`，tooltip 明说「未触发过，已手动停用」），**不拿当前价去猜**。失败不再把 `alerts.value=[]` 伪装成空态，保留旧数据并标「· 上次结果」。
+  2. `frontend/src/views/Logs.vue`：搜索 0 命中分两种说法——渲染窗口被截断（`hiddenCount>0`）给「当前只搜索最近 1500 行，更早的 N 行还没加载」+ 载入更早；全部加载仍 0 命中给「当前运行里没有匹配「x」」。
+  3. `frontend/src/utils/errors.js`：`errBrief` 补「方法 路径」前缀（`GET /api/screening → 500 boom`），绝对 URL 剥 origin、丢 query/hash，没有 `config` 时文案逐字节不变；`frontend/tests/errors.test.js` 补 4 条（含 pydantic 对象 detail 不出现 `[object Object]`）。
+  4. `frontend/src/components/ErrorBoundary.vue`：折叠「查看错误详情」（message + stack 前 12 行、等宽、可滚动、可复制）与「重试本模块」（key 挂在 slot 出口，靠 Fragment key 重建当前视图，不包 wrapper 以免抢走 `main-area > :last-child` 的布局）。
+- 我顺手去重：`frontend/src/views/Positions.vue` 与 `frontend/src/views/Stats.vue` 各自的局部 `errBrief` 删掉，改从 `../utils/errors.js` 导入（否则那两页不显示方法与路径）。
+- 验证（部署 `3af546b`）：`npm test` 110 pass / 0 fail；`npm run build` 3.12s；生产探针——`/trade` 拦 `/api/alerts` 得「提醒加载失败 / GET /api/alerts → 500 boom / 重试」；`/logs` 390 输入噪声词得「当前运行里没有匹配…」、`docW=390`；`/screening` 拦主接口得「GOOD」单前缀 + `GET /api/screening → 500 boom`；`/signals` 喂 `{"signals":5}` 触发崩溃 → 卡片出现「查看错误详情 / 重试本模块 / 重新加载页面」，展开后 649 字符含 `TypeError: q.value.filter is not a function`，390 下 `docW=390`、`pre` 宽 316。
+- 决策记录：到价提醒没有「过期」语义，别为了对齐文案去编状态；错误详情默认收起，避免把堆栈糊在首屏。
+- 下一轮优先级：①`/screening` 详情里的错误也带方法/路径（复用 errBrief 已覆盖）；②给 `ErrorBoundary` 加「错误码 + 时间」便于与日志对时；③`/logs` 命中计数被窗口截断时给「已搜索 N 行」提示。
