@@ -419,7 +419,7 @@ class RsrsTest(unittest.TestCase):
                 self.assertEqual(qs._rsrs_signal(_mk_df(series))["vote"], 0)
 
 
-class ComposeScoreTest(unittest.TestCase):
+class GoldenComposeScoreTest(unittest.TestCase):
     """`_combine_votes`（内置权重 / None 路径）与 `compose_score`（显式权重路径）。"""
 
     def test_all_bullish_beats_all_bearish_with_explicit_weights(self):
