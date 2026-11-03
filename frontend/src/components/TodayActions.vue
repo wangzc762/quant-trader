@@ -4,6 +4,7 @@
       <span>◆ 今日待办 · AI 决策清单</span>
       <span class="today-meta">
         <span v-if="data?.analyzed_at" class="num">分析于 {{ data.analyzed_at?.slice(5,16) }}</span>
+        <span v-if="stale" class="stale-tip" title="数据超过 2 天未更新">· 数据已 {{ staleDays }} 天未更新，模拟盘自动分析可能未开启</span>
         <button class="today-refresh" @click="load" :disabled="loading" :aria-label="loading ? '正在刷新待办' : '刷新待办'" :aria-busy="loading ? 'true' : 'false'" data-tip="刷新待办">↻</button>
       </span>
     </div>
@@ -188,6 +189,37 @@ const isEmpty = computed(() => {
   return !d || !((d.buy?.length) || (d.sell?.length) || (d.watch?.length) || (d.blocked?.length))
 })
 
+// ── 数据新鲜度 ────────────────────────────────────────
+// 模拟盘自动分析关掉后，analyzed_at 会一直停在上次跑的时间，页面看起来「数据坏了」。
+// 超过 2 天就在「分析于 …」后面挂一个提示，说明这是旧结果而不是接口挂了。
+const STALE_MS = 2 * 24 * 60 * 60 * 1000   // 2 天
+
+/** 后端时间串 → 本地 Date：兼容 'YYYY-MM-DD HH:mm:ss' 与 ISO；解析失败返回 null */
+function parseLocalTime(v) {
+  if (v == null || v === '') return null
+  const s = String(v).trim()
+  // 无时区的本地时间串手动拆字段，避免 Safari 把 'YYYY-MM-DD HH:mm:ss' 判为非法
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/)
+  const d = m
+    ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0))
+    : new Date(s)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** 距今天数（向下取整）；解析失败按 0 处理 */
+const staleDays = computed(() => {
+  const at = parseLocalTime(data.value?.analyzed_at)
+  if (!at) return 0
+  const diff = Date.now() - at.getTime()
+  return diff > 0 ? Math.floor(diff / 86400000) : 0
+})
+
+/** 分析结果是否已过期（>2 天）；解析失败返回 false，不误报 */
+const stale = computed(() => {
+  const at = parseLocalTime(data.value?.analyzed_at)
+  return !!at && Date.now() - at.getTime() > STALE_MS
+})
+
 async function load() {
   loading.value = true
   try { data.value = (await api.getTodayActions(modeStore.mode)).data || {} }
@@ -260,6 +292,8 @@ defineExpose({ load })
 .today-card { margin-bottom:16px; }
 .today-head { display:flex;align-items:center;justify-content:space-between; }
 .today-meta { display:flex;align-items:center;gap:10px;color:var(--qt-text-3);font-size:11px;text-transform:none;letter-spacing:0; }
+/* 旧数据提示：分析结果超过 2 天没更新（多半是模拟盘自动分析没开） */
+.stale-tip { color:var(--qt-warn); font-size:var(--qt-fs-2xs); }
 .today-refresh { background:transparent;border:1px solid var(--qt-line);border-radius:5px;color:var(--qt-text-3);cursor:pointer;width:30px;height:30px;transition:all .15s; }
 .today-refresh:hover { border-color:var(--qt-accent);color:var(--qt-accent); }
 

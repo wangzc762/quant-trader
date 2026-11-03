@@ -96,7 +96,24 @@
 
       <div v-else class="empty-state">
         <div class="empty-icon">◳</div>
-        {{ isSim && (dirFilter || statusFilter) ? '没有符合筛选条件的订单' : '暂无记录' }}
+        <!-- 模拟盘有筛选：是筛选筛空了，不是没下过单 -->
+        <template v-if="isSim && (dirFilter || statusFilter)">
+          <p class="empty-title">没有符合筛选条件的订单</p>
+          <p class="empty-hint">换个方向或状态看看，也可以清空筛选显示全部</p>
+          <button class="btn btn-ghost" @click="clearFilters">清空筛选</button>
+        </template>
+        <!-- 模拟盘无筛选：真的还没下过单 -->
+        <template v-else-if="isSim">
+          <p class="empty-title">暂无记录</p>
+          <p class="empty-hint">在交易页下单后，这里会出现成交记录</p>
+          <button class="btn btn-ghost" @click="$router.push('/trade')">去交易</button>
+        </template>
+        <!-- 实盘：记录来自 MySQL，说明同步节奏，避免误以为坏了 -->
+        <template v-else>
+          <p class="empty-title">暂无实盘成交</p>
+          <p class="empty-hint">实盘记录来自 MySQL 成交表，下单后约 1 分钟内同步到这里；未成交的建议不会出现在这里</p>
+          <button class="btn btn-ghost" @click="$router.push('/trade')">去交易页</button>
+        </template>
       </div>
     </div>
   </div>
@@ -130,6 +147,15 @@ const shown = computed(() => items.value.filter(o => {
 }))
 
 const dirCount = d => (d === '全部' ? items.value.length : items.value.filter(o => o.action === d).length)
+
+// 空态里的「清空筛选」：方向/状态是本地过滤，日期是后端参数，改过就要重查一次
+function clearFilters() {
+  const hadDate = !!filterDate.value
+  dirFilter.value = ''
+  statusFilter.value = ''
+  filterDate.value = ''
+  if (hadDate) load()
+}
 
 // 列表只需要 月-日 时:分，完整时间进 title
 function fmtTime(t) {

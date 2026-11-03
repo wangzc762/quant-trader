@@ -109,11 +109,15 @@
         </table>
         </div>
 
+        <!-- 空态按模式分岔：实盘数据来自 MySQL 账户，成交要 T+1 才会进持仓，
+             不写清来源与延迟，用户会当成「同步坏了 / 页面没数据」。 -->
         <div v-else class="empty-state">
           <div class="empty-icon">▣</div>
-          <p class="empty-title">暂无持仓</p>
-          <p class="empty-hint">下单成交后，这里会显示成本、浮动盈亏与仓位占比</p>
-          <button class="btn btn-ghost" @click="$router.push('/screening')">去看选股结果</button>
+          <p class="empty-title">{{ isSim ? '暂无持仓' : '实盘账户暂无持仓' }}</p>
+          <p class="empty-hint" v-if="isSim">下单成交后，这里会显示成本、浮动盈亏与仓位占比</p>
+          <p class="empty-hint" v-else>数据来自 MySQL 实盘账户；成交后 <strong class="empty-em">T+1</strong> 才会进入持仓列表，且仅在真实下单后同步</p>
+          <button v-if="isSim" class="btn btn-ghost" @click="$router.push('/screening')">去看选股结果</button>
+          <router-link v-else class="btn btn-ghost" to="/trade">去交易页</router-link>
         </div>
       </div>
 
@@ -260,6 +264,8 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 .row-click:hover { background:color-mix(in srgb, var(--qt-accent) 4%, transparent); }
 .row-click.open { background:color-mix(in srgb, var(--qt-accent) 7%, transparent); }
 .row-caret { display:inline-block;width:12px;color:var(--qt-text-2);font-size:10px; }
+/* 实盘空态唯一的重点词是「T+1」这段延迟：只借二级文字色加重，不新增色值 */
+.empty-em { color:var(--qt-text-2);font-weight:600; }
 /* 「可卖」下面的 T+1 说明：今日买入按规则明日才可卖，是正常规则不是异常，
    所以走三级文字色、不上红；只有买日更早却还没解锁（调度/数据异常）才用 warn。 */
 .t1-note {
