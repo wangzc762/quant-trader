@@ -1843,3 +1843,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/strategy`：「预设策略加载失败 · boom · 重试」→ 点击后恢复预设区；
   - 三页 `pageerror` 0。
 - 下一轮优先级：①`/screening` 主结果加载（`getScreening`）失败目前仍靠「过期提示」，可区分「过期」与「失败」；②`Dashboard` 的 real portfolio / freshness 静默 catch；③`Trade` 的 `getAlerts` 静默；④错误态统一模板（`.state-error` 已复用，但 Screening 的胶囊样式与其它页不一致，可评估是否统一）；⑤盘后 15:25 链路。
+
+
+## 第 63 轮 · optimize + test（2026-11-03 09:5x–10:0x）
+
+- 三处剩余静默失败上线（`88c9593`），全部复用 `errBrief`：
+  - `frontend/src/views/Dashboard.vue`：把 `getMarketRegime/getFreshness/getDataStatus/getRealPortfolio` 四个请求的 `catch {}` 改成分块标记（`loadIssues` + `loadIssueMsg`），页头下方出现「部分数据没加载出来：大盘档位、数据体检…」+ 原因 + 重试；四个都成功时整条消失。onMounted 改成并行 `Promise.all` 的四个加载器，`submitCash` 里刷新失败不再被当成操作失败。
+  - `frontend/src/views/Screening.vue`：主结果加载失败与「结果较旧」分成互斥两条 —— 失败红条（`--qt-up`）优先，过期琥珀条降为 `v-else-if`；失败时保留旧结果但不伪装成「数据旧」；`_applyResult()` 成功会清掉失败条（历史/深度轮询共用）。
+  - `frontend/src/views/Trade.vue`：到价提醒加载失败显示「提醒加载失败 + 原因 + 重试」，「暂无提醒」只在无错误时出现。
+- 验证（生产 8090，拦截接口 500 再解除）：
+  - 首页正常态无告警条；拦 `/api/market/regime` → 「部分数据没加载出来：大盘档位 · boom · 重试」，点重试后消失；390 下条宽 362、高 93（换行）、`docW=390` 无横滚。
+  - `/screening` 拦 `/api/screening` → 红条「选股结果加载失败：boom · 重试」，过期琥珀条**不出现**，重试后恢复。
+  - `/trade` 拦 `/api/alerts` → 「提醒加载失败 · boom · 重试」，重试后恢复。
+  - 三页 `pageerror` 0；`npm test` 106 pass；build 3.06s。
+- 下一轮优先级：①`/screening` 详情里 `loadHistory(id)` 失败仍是静默（历史结果点开为空）；②`/quote` 的 `catch {}` 两处（检测/评分）；③`/strategy` 的 `applyFactorWeights` 失败无提示；④`/backtest` 提交失败只有 toast？核对；⑤15:25 盘后链路。
