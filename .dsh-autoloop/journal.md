@@ -1906,3 +1906,5 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 验证（部署 `3af546b`）：`npm test` 110 pass / 0 fail；`npm run build` 3.12s；生产探针——`/trade` 拦 `/api/alerts` 得「提醒加载失败 / GET /api/alerts → 500 boom / 重试」；`/logs` 390 输入噪声词得「当前运行里没有匹配…」、`docW=390`；`/screening` 拦主接口得「GOOD」单前缀 + `GET /api/screening → 500 boom`；`/signals` 喂 `{"signals":5}` 触发崩溃 → 卡片出现「查看错误详情 / 重试本模块 / 重新加载页面」，展开后 649 字符含 `TypeError: q.value.filter is not a function`，390 下 `docW=390`、`pre` 宽 316。
 - 决策记录：到价提醒没有「过期」语义，别为了对齐文案去编状态；错误详情默认收起，避免把堆栈糊在首屏。
 - 下一轮优先级：①`/screening` 详情里的错误也带方法/路径（复用 errBrief 已覆盖）；②给 `ErrorBoundary` 加「错误码 + 时间」便于与日志对时；③`/logs` 命中计数被窗口截断时给「已搜索 N 行」提示。
+
+- 追加（Logs worker 回报的口径）：`filteredLines` 按 `l.raw` 过滤、`hitLines` 按 `lineBody` 计数，两者本来就不同 —— 搜「ERROR」会筛出级别为 ERROR 的行、但高亮 0 处且新提示会说「没有匹配」。这是既有口径，下一轮要么把过滤也改成 `lineBody`（级别交给筛选 pill），要么在命中计数里接受级别匹配；先记录不改。
