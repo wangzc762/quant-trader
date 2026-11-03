@@ -379,7 +379,8 @@ let feedTimer = null
 // WS 句柄提升到 setup 作用域：卸载时统一关闭，防止幽灵重连
 let sock = null
 onMounted(async () => {
-  store.fetch()
+  // 拉取失败由页面自己的错误态兜底，这里不能产生未捕获的 rejection
+  store.fetch().catch(() => {})
   loadFeedStatus()
   loadRegime()
   feedTimer = setInterval(() => { loadFeedStatus(); loadRegime() }, 30000)
@@ -391,7 +392,7 @@ onMounted(async () => {
   // 这里只通过 onStatus 观察状态——不得再覆盖 onclose（正是 OFF 不恢复的根因）
   sock = createWS(msg => {
     if (msg.type === 'refresh' || msg.type === 'signal' || msg.type === 'price_update') {
-      store.fetch()
+      store.fetch().catch(() => {})
       if (msg.type === 'price_update') store.triggerPriceUpdate()
     }
     if (msg.type === 'progress') {
