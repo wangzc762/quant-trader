@@ -2540,3 +2540,25 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **明确不做**：不改 0.60 阈值、不改风控参数、不碰数据扩容（等确定性修完，否则所有回测读数都不可复现）。
 
+## 第 32 轮 · optimize（2026-11-03 17:45–18:10）排名平票显式化 + 确定性体检工具上线
+
+**三路并行（文件不相交）**
+- worker-a `backend/engine/backtest.py`：`scores.sort(key=lambda x: (-x[1], x[0]))`；`candidate_days` 扩成 `{date,held,slots_free,passed,top_score,buyable}`；`test_backtest_candidate_days.py` 12→18 条（乱序 universe 两次 orders/nav 逐字节相同、同分选小代码、held/slots_free 三态、默认关闭 17 键不变）。我复核后把 `slots_free` 从 `max_stocks-held` 改成 `max_stocks-occupied`（与选股 `slots` 同口径，满仓但有止损待卖时不再误判为 0）。
+- worker-b `backend/engine/screener.py`：复核池 `sort_values(["_pool_rank","_rank_code"], ascending=[False,True], kind="mergesort")`；多轮排序改两段式（先 code 升序、再稳定降序），保住既有 `WiringTest` 的源码字面量断言；最终排名 `["_buyable","score","_rank_code"]` + mergesort；新增 `_rank_code_key()`（无 code 列退化 index）。新建 `test_screener_ranking_stable.py` 9 条（4 种输入序同排名、NaN 排组尾、临时列不泄漏、多轮镜像输入同结果）。
+- worker-c 新建 `backend/scripts/backtest_repeat.py` + 37 条测试：`--runs N --shuffle --seed`，比 orders 的 sha1，退出码 0/1/2，`--json` 落盘。
+
+**提交/部署**：`27491aa`（引擎+脚本+测试）→ 容器全量 1 failure `test_suite_integrity`（`_TempDirCase` 与 `test_backtest_pool.py` 重名）→ 改名 `_RepeatTempDirCase`，`4eb16e1` → 容器 **`Ran 2396 tests / OK (skipped=24)`**。
+
+**真机验证（本轮的核心读数）**：
+`python -m backend.scripts.backtest_repeat --codes-file /app/data/codes3y.txt --start 2024-11-01 --end 2025-10-31 --runs 3 --shuffle --seed 7`
+→ 三次全是 `hash=6b3ae40a4bdc82e7 trades=11 ret=3.04`、`identical=True`。
+**y2 的规范读数定为 11 笔/+3.04%；第 30/31 轮的 9 笔/+3.85% 作废**（旧排序 + `(-bars, code)` 输入序的产物）。
+
+**文档**：HANDOFF §26（现象/取证/根因/修复/验证/教训），§25 的 candidate_days 键描述同步为六键。
+
+**待办（下一轮起点）**
+1. 用修复后的引擎重跑四窗口拆池与逐年表（现有读数里凡是用 `(-bars, code)` 顺序跑的都带旧排序噪声）——先跑 `backtest_repeat` 一致性，再进文档。
+2. `candidate_days` 六键真跑一次 y2：回答「11 笔里有几天是满仓/额度卡住」，这是第 28 轮遗留问题。
+3. ETF 资金流扩量（成分股指标入庑）与退市缺口清单仍未动。
+4. `HANDOFF.md` 里所有历史读数需要标注「排序修复前/后」，避免后来者拿旧数当基线。
+

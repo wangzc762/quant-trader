@@ -801,5 +801,24 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 
 读法：**没有稳定 alpha 的池子**。个股在下跌窗口（2025-11 起、YTD）大幅跑赢，ETF 在 2023-11→2024-10 大幅跑赢；2024-11→2025-10 两边都输。结论是互补而非替代，**因此不改「防御档只放宽基/策略 ETF」的策略口径**（第 28 轮基于 y3 单窗口的「ETF 不贡献 α」不成立于全窗口）。ETF 的 y1a 有 `skipped_no_data=32`（部分 ETF 2023-11 起点历史不足）。
 
-第 29 轮同时落地：`backend/engine/instrument_kind.py`（ETF 前缀单一源头）、`backend/scripts/backtest_pool.py` 的 `--codes-file/--filter-type/--orders-out`（拆池命令可复现）、`BacktestEngine(config={"record_candidates": True})` → `metrics["candidate_days"]`（每日 `{date,passed,top_score,buyable}`，默认关闭零变化）。容器全量 `Ran 2344 tests / OK (skipped=24)`。
+第 29 轮同时落地：`backend/engine/instrument_kind.py`（ETF 前缀单一源头）、`backend/scripts/backtest_pool.py` 的 `--codes-file/--filter-type/--orders-out`（拆池命令可复现）、`BacktestEngine(config={"record_candidates": True})` → `metrics["candidate_days"]`（每日 `{date,held,slots_free,passed,top_score,buyable}`，默认关闭零变化）。容器全量 `Ran 2344 tests / OK (skipped=24)`。
+
+## 26. 回测「同池不同序 → 不同成交」的根因与修复（2026-11-03，第 31/32 轮）
+
+**现象**：同一个 277 只池、同一窗口 2024-11-01→2025-10-31，按 coverage CSV 行序跑是 **11 笔 / +3.04%**，按 `(-bars, code)` 排序跑是 **9 笔 / +3.85%**（第 30/31 轮两次数值对不上，一度以为引擎不确定）。
+
+**取证**：同进程连跑两次、再换新进程跑，`orders` 的 sha1 都是 `6b3ae40a4bdc82e7`、11 笔/+3.04% → 引擎确定；差异只来自 universe 输入顺序。
+
+**根因**：`backend/engine/backtest.py:257` 原 `scores.sort(key=lambda x: x[1], reverse=True)`。Python 排序稳定，**平票保留 universe 插入序**，`top_n` 截断落在平票边界就换标的。`screener.py` 同类隐患两处：复核池 `sort_values("_pool_rank")` 无第三键、多轮 `rows.sort(key=_multi_round_sort_key)` 平票按输入序。
+
+**修复（`27491aa`、`4eb16e1`）**：
+- `backtest.py:257` → `scores.sort(key=lambda x: (-x[1], x[0]))`（分数降序、同分按代码升序）。
+- `screener.py:284-289` 复核池 → `sort_values(["_pool_rank","_rank_code"], ascending=[False,True], kind="mergesort")`；`:1059-1063` 多轮改为「先按代码升序，再按原 key 稳定降序」；`:1941-1953` 最终排名 → `sort_values(["_buyable","score","_rank_code"], ascending=[False,False,True], kind="mergesort")`。新增 `_rank_code_key()`，临时列返回前 drop。
+- `candidate_days` 扩成六键：`held = len(positions)`（满仓判据），`slots_free = max_stocks - occupied`（真正选股空槽，已扣待卖、加待买；与 `_simulate_day` 的 `slots` 同口径）。
+- 新增 `backend/scripts/backtest_repeat.py`：同配置重复跑 N 次（可 `--shuffle --seed`），比 orders 的 sha1，退出码 0/1/2。
+
+**验证**：容器全量 `Ran 2396 tests / OK (skipped=24)`；容器内 `backtest_repeat --codes-file /app/data/codes3y.txt --start 2024-11-01 --end 2025-10-31 --runs 3 --shuffle --seed 7` → 三次都是 `hash=6b3ae40a4bdc82e7 trades=11 ret=3.04`、`identical=True`。**结论：y2 的规范读数是 11 笔/+3.04%，第 30/31 轮出现的 9 笔/+3.85% 已作废**（旧排序 + 特定输入顺序的产物）。
+
+**教训**：任何「按分数取 top_n」的地方都必须有唯一的次级键（代码），否则结果依赖输入顺序；回测读数必须经过 `backtest_repeat` 的乱序一致性检查才能进文档。
+
 
