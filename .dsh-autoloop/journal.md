@@ -1710,3 +1710,14 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 验证：puppeteer 模拟「`Signals` chunk 404」→ 控制台出现 `[vite] chunk 已失效，刷新页面` → 自动刷新一次、`reloadAt` 写入、命中防抖后不再循环；14 条路由回归 `BAD []`。
 - 顺带清掉 `--el-*` 16 行死变量（Element Plus 早已删除，全仓零引用），构建通过。
 - 教训：**部署窗口期 = 用户最容易看到白屏的时刻**。以后要么一次性 deploy 所有容器后统一刷新，要么保证入口 HTML 永不被缓存 + chunk 失效自动恢复（现已两者都做）。
+
+
+## 第 56 轮 · analyze + 修复（2026-11-03 09:0x）
+
+- 用户 (m20498)「你再每个页面都验证一下，还是有页面是有问题的」。写了 `audit2.js`（13 路由 × 模拟/实盘 × 1600/390，判据：`.eb-card` 是否出现、`documentElement.scrollWidth`、innerText 里的 NaN/undefined/Infinity、console/pageerror、HTTP≥400）与 `audit3.js`（再叠加暗/亮共四种组合、52 次整页加载）。
+- **抓到真缺陷**：`/stats` 在**实盘模式**整页被 ErrorBoundary 兜住，控制台 `TypeError: axisStyle(...) is not a function`。根因 `frontend/src/views/Stats.vue:616` 写成 `...axisStyle()().axisLabel`（多调了一次，`axisStyle()` 返回对象再被当函数调）。模拟模式不崩，因为该图表只在实盘有数据时才渲染 —— 所以平时验收没覆盖到。
+- 用本地 dev server（临时把 vite proxy 指到隧道 18090，验完已还原 `vite.config.js`）拿到未压缩的堆栈才定位到行号。
+- 修复 `ffa481b`：改成 `...axisStyle().axisLabel`；`npm test` 93 pass；build 3.27s；部署 8090。
+- 复测：`/stats` 实盘 3 个 canvas 正常出图（总投入 ¥5,893.06、总资产 ¥5,582.36、累计盈亏 −310.70 / −5.27%），`.eb-card` 消失；`audit3.js` 四种组合 × 13 路由 **issues 0**。
+- 结论：这次「页面打不开」有两个来源，一个是发版窗口旧 `index.html` 指向已删 assets（`945ac0b`/`64bba68` 已加 `no-store` + `router.onError`/`vite:preloadError` 自动刷新），另一个是实盘统计页的 `axisStyle()()`。后者才是「一直有页面打不开」的真因。
+- 下一轮优先级：①把「实盘模式」纳入每轮验收矩阵（当前审计脚本已支持）；②`/stats` 模拟模式无数据时图表区是否该给空态说明；③明早数据链路三处。
