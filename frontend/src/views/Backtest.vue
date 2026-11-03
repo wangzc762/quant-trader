@@ -100,6 +100,7 @@
           <div v-if="running" class="bt-progress">
             <div class="bt-progress-bar"><div class="bt-progress-fill" :style="{width: (progress.pct||0)+'%'}"></div></div>
             <span class="bt-progress-text">{{ progress.message || '运行中...' }}</span>
+            <span v-if="pollErr" class="mini-err" :title="pollErr">结果获取失败 · <button type="button" class="link-btn" @click="pollTask(currentTaskId)">重试</button></span>
           </div>
         </div>
       </div>
@@ -111,7 +112,9 @@
         <span>
           ⚖ ML 交易裁判
           <span v-if="umpire.trained" class="tag tag-pass" style="margin-left:8px">已训练</span>
-          <span v-else class="tag tag-hold" style="margin-left:8px">未训练</span>
+          <!-- 状态没取到时别拿「未训练」冒充：那会把「接口挂了」说成「模型没练」 -->
+          <span v-else-if="!umpireErr" class="tag tag-hold" style="margin-left:8px">未训练</span>
+          <span v-if="umpireErr" class="mini-err" :title="umpireErr">裁判状态加载失败</span>
           <span v-if="umpire.new_samples > 0" class="tag tag-pending" style="margin-left:6px"
                 :data-tip="`回测又积累了 ${umpire.new_samples} 笔新的已平仓样本，重训可让裁判学到最新经验`">
             +{{ umpire.new_samples }} 新样本，建议重训
@@ -126,7 +129,8 @@
           <div class="umpire-stat"><label>否决阈值</label><strong>&lt; {{ fmtPct(umpire.veto_threshold, 1) }}</strong></div>
           <div class="umpire-stat"><label>训练时间</label><strong style="font-size:13px">{{ umpire.trained_at }}</strong></div>
         </div>
-        <div v-else class="umpire-hint">
+        <!-- 状态未知时不渲染「样本不足」的说明：那套数字是默认值，不是真实情况 -->
+        <div v-else-if="!umpireErr" class="umpire-hint">
           裁判模型从回测交易记录中学习「什么样的买入信号最终赚钱」。
           当前可用训练样本：<b class="amber">{{ umpire.available_samples ?? 0 }}</b> 笔，
           其中盈利 <b class="amber">{{ umpire.available_positives ?? 0 }}</b> 笔。
@@ -269,18 +273,19 @@
       </div>
     </div>
 
-    <!-- 历史回测列表 -->
-    <div class="card" v-if="history.length && !result">
+    <!-- 历史回测列表（请求失败时就地提示；空态只表示「确实没有历史」） -->
+    <div class="card" v-if="!result">
       <div class="card-header">
         <span>
           历史回测
           <span v-if="compareSel.length" class="num" style="margin-left:8px;color:var(--qt-accent)">已选 {{ compareSel.length }}/4</span>
+          <span v-if="histErr" class="mini-err" :title="histErr">历史加载失败 · <button type="button" class="link-btn" @click="loadHistory">重试</button></span>
         </span>
         <button v-if="compareSel.length >= 2" class="btn btn-primary btn-sm" :disabled="comparing" @click="runCompare">
           {{ comparing ? '加载中...' : '⊕ 对比选中' }}
         </button>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" v-if="history.length">
         <table class="data-table">
           <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th class="hide-sm">区间</th><th class="c-opt">标的数</th><th>总收益</th><th class="hide-sm">最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
           <tbody>
@@ -297,6 +302,7 @@
           </tbody>
         </table>
       </div>
+      <div v-else-if="!histErr" class="empty-state" style="padding:24px">暂无历史回测</div>
     </div>
   </div>
 </template>
@@ -312,6 +318,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
 import { useChartPalette } from '../composables/useChartPalette'
 import { fmtMoney, fmtNum, fmtPct } from '../utils/format.js'
+import { errBrief } from '../utils/errors.js'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer])
 
@@ -415,6 +422,11 @@ const result   = ref(null)
 const history  = ref([])
 const umpire   = ref({ trained: false })
 const training = ref(false)
+// 三处请求失败的错误文本：留在页面上，才分得清「接口挂了」和「本来就没有」
+const histErr       = ref('')
+const umpireErr     = ref('')
+const pollErr       = ref('')
+const currentTaskId = ref('')
 // 盈利样本不够时不许训：胜率 12% 的数据训出来只会「永久停牌」，按钮先禁掉。
 const canTrain = computed(() => umpire.value.trained
   || (umpire.value.available_positives ?? 0) >= (umpire.value.min_positives ?? 20))
@@ -426,11 +438,19 @@ async function loadHistory() {
   try {
     const res = await api.getBacktestHistory(20)
     history.value = res.data || []
-  } catch {}
+    histErr.value = ''
+  } catch (e) {
+    histErr.value = errBrief(e)
+  }
 }
 
 async function loadUmpire() {
-  try { umpire.value = (await api.umpireStatus()).data || { trained: false } } catch {}
+  try {
+    umpire.value = (await api.umpireStatus()).data || { trained: false }
+    umpireErr.value = ''
+  } catch (e) {
+    umpireErr.value = errBrief(e)
+  }
 }
 
 async function trainUmpire() {
@@ -488,6 +508,8 @@ async function startBacktest() {
       },
     })
     const taskId = res.data.task_id
+    currentTaskId.value = taskId
+    pollErr.value = ''
     pollTimer = setInterval(() => pollTask(taskId), 2000)
   } catch (e) {
     running.value = false
@@ -499,11 +521,15 @@ async function pollTask(taskId) {
   try {
     const res = await api.getBacktest(taskId)
     const data = res.data
+    pollErr.value = ''
     if (data.status === 'running') {
       progress.value = data.progress || progress.value
+      // 失败重试进来时定时器已被清掉，这里补挂回去，进度才会继续走
+      if (!pollTimer) pollTimer = setInterval(() => pollTask(taskId), 2000)
       return
     }
     clearInterval(pollTimer)
+    pollTimer = null
     running.value = false
     if (data.status === 'done') {
       result.value = data
@@ -511,9 +537,11 @@ async function pollTask(taskId) {
     } else {
       toast.error('回测失败: ' + (data.error || '未知错误'))
     }
-  } catch {
+  } catch (e) {
     clearInterval(pollTimer)
-    running.value = false
+    pollTimer = null
+    // 不再静默收工：保持 running，让进度条旁显示「结果获取失败 · 重试」
+    pollErr.value = errBrief(e)
   }
 }
 
@@ -521,7 +549,10 @@ async function loadResult(taskId) {
   try {
     const res = await api.getBacktest(taskId)
     result.value = res.data
-  } catch {}
+  } catch (e) {
+    // 点「查看」时静默失败会让用户以为这条记录空了
+    toast.error('结果加载失败：' + errBrief(e))
+  }
 }
 
 // ── 回测对比 ──────────────────────────────────────────
@@ -676,6 +707,10 @@ const drawdownOption = computed(() => {
 /* 字段级校验：红字提示 + 输入框红边（--qt-up 在本文件即红色） */
 .field-err { color:var(--qt-up); font-size:11px; margin-top:4px; }
 input.has-err { border-color:var(--qt-up) !important; }
+
+/* 接口失败的就地提示：用 warn 色（这不是校验错误），重试做成文字链 */
+.mini-err { color:var(--qt-warn);font-size:12px; }
+.link-btn { background:none;border:none;color:var(--qt-accent);text-decoration:underline;cursor:pointer;font-size:inherit;font-family:inherit; }
 
 .umpire-row { display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:12px; }
 .umpire-stat { text-align:center;border:1px solid var(--qt-line);border-radius:6px;padding:10px;background:rgba(255,255,255,0.02); }

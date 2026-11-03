@@ -20,7 +20,7 @@
 
     <!-- 请求失败优先于「结果较旧」：接口挂了就直说挂了，别让用户读成「数据旧」 -->
     <div v-if="resultErr" class="result-stale result-fail" role="alert">
-      选股结果加载失败：<span class="rf-msg" :title="resultErr">{{ resultErr }}</span>
+      <span class="rf-msg" :title="resultErr">{{ resultErr }}</span>
       <button type="button" class="link-btn" @click="load">重试</button>
     </div>
     <!-- 结果较旧：自动分析关掉后最新结果会停在上一次生成日，页面看着像坏了 -->
@@ -471,7 +471,7 @@ async function load() {
   } catch (e) {
     // 失败时不动已展示的旧结果：latestDoc / candidates 原样留着，
     // 只在顶部点明「这次请求挂了」，可点重试。
-    resultErr.value = errBrief(e)
+    resultErr.value = '选股结果加载失败：' + errBrief(e)
   }
 }
 
@@ -595,7 +595,10 @@ async function loadHistory(id) {
     _applyResult(res.data)
     selectedHistoryId.value = id
     showHistory.value = false
-  } catch {}
+  } catch (e) {
+    // 静默失败会让页面停在旧结果上、看着像「点了没反应」：复用主结果的红条点名这次请求挂了
+    resultErr.value = '历史结果加载失败：' + errBrief(e)
+  }
 }
 
 function backToLatest() {

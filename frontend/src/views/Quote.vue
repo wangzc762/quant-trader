@@ -13,14 +13,17 @@
     </div>
 
     <!-- 常看的标的：自选池 + 持仓 -->
-    <div class="card" v-if="quick.length">
-      <div class="card-body q-quick">
-        <button v-for="q in quick" :key="q.code" class="q-chip"
-          :class="{ on: code === q.code }" @click="code = q.code">
-          <span class="qc-name" v-if="q.name && q.name !== q.code">{{ q.name }}</span>
-          <span class="qc-code">{{ q.code }}</span>
-          <span class="qc-src">{{ q.src }}</span>
-        </button>
+    <div class="card" v-if="quick.length || quickErr">
+      <div class="card-body">
+        <span v-if="quickErr" class="quick-err" :title="quickErr">自选/持仓读取失败，快速列表可能不全</span>
+        <div class="q-quick">
+          <button v-for="q in quick" :key="q.code" class="q-chip"
+            :class="{ on: code === q.code }" @click="code = q.code">
+            <span class="qc-name" v-if="q.name && q.name !== q.code">{{ q.name }}</span>
+            <span class="qc-code">{{ q.code }}</span>
+            <span class="qc-src">{{ q.src }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -75,11 +78,13 @@ import { api } from '../api'
 import KlineChart from '../components/charts/KlineChart.vue'
 import { useToastStore } from '../stores/toast'
 import { fmtNum } from '../utils/format.js'
+import { errBrief } from '../utils/errors.js'
 
 const toast = useToastStore()
 const code  = ref(localStorage.getItem('quote.code') || '600519')
 const input = ref('')
 const quick = ref([])
+const quickErr = ref('')
 const ev    = ref({})
 const evLoading = ref(false)
 const evError   = ref('')
@@ -129,13 +134,14 @@ async function loadFactors() {
 
 onMounted(async () => {
   const seen = new Set()
+  const quickErrs = []
   try {
     const cfg = (await api.getSettings()).data
     for (const w of cfg.watchlist || []) {
       const c = String(w.code).padStart(6, '0')
       if (!seen.has(c)) { seen.add(c); quick.value.push({ code: c, name: w.name || c, src: '自选' }) }
     }
-  } catch {}
+  } catch (e) { quickErrs.push('自选：' + errBrief(e)) }
   try {
     const hs = (await api.getMysqlHoldings()).data || []
     for (const h of hs) {
@@ -145,7 +151,9 @@ onMounted(async () => {
         quick.value.push({ code: c, name: h.stock_name || h.name || c, src: '持仓' })
       }
     }
-  } catch {}
+  } catch (e) { quickErrs.push('持仓：' + errBrief(e)) }
+  // 两处都成功才清空；有一处失败就把原因留在快速列表上方
+  quickErr.value = quickErrs.join('；')
   loadFactors()
 })
 
@@ -156,6 +164,7 @@ watch(code, c => { localStorage.setItem('quote.code', c); loadFactors() })
 .q-search { display:flex;gap:8px;align-items:center; }
 .q-search .cfg-input { width:220px; }
 .q-quick { display:flex;flex-wrap:wrap;gap:8px; }
+.quick-err { display:block;margin:4px 0;font-size:12px;color:var(--qt-warn); }
 .q-chip { display:flex;align-items:center;gap:7px;background:var(--qt-bg-page);
   border:1px solid var(--qt-line);border-radius:6px;padding:6px 11px;cursor:pointer;
   transition:all .15s;color:var(--qt-text-1); }
