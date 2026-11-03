@@ -73,8 +73,9 @@ class BacktestEngine:
         self.take_profit_pct: float = risk_overrides.get("take_profit_pct", risk_cfg.get("take_profit_pct", 0.2))
         self.top_n: int = config.get("top_n", 3)
         # 候选留痕（默认关闭）：开启后每天收盘选股循环额外记一条
-        # {date, passed, top_score, buyable}，用来区分「当天没有候选过线」和
-        # 「过了线但被额度/档位（top_n、max_stocks、空余仓位）卡住」。
+        # {date, held, slots_free, passed, top_score, buyable}，用来区分
+        # 「满仓整天跳过选股」「当天没有候选过线」和「过了线但被额度/档位
+        # （top_n、max_stocks、空余仓位）卡住」。
         # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
         # ATR 模式（与实盘 RiskEngine 语义一致）：
@@ -248,7 +249,12 @@ class BacktestEngine:
                     "[BACKTEST %s] %s 全部 %d 只标的 K 线不足，当日空仓",
                     self.task_id[:8], date_str, skipped_today,
                 )
-            scores.sort(key=lambda x: x[1], reverse=True)
+            # 平票必须按代码升序显式定序：Python 排序是稳定的，只按分数排时
+            # 同分标的会保留 universe 的插入顺序 —— 同一批标的换个输入顺序
+            # 就会选出不同的票（实测同一 277 只池，CSV 行序 11 笔/+3.04%，
+            # 按 (-bars, code) 重排后 9 笔/+3.85%）。(-score, code) 是全序，
+            # 因此选股结果与 universe 输入顺序无关。
+            scores.sort(key=lambda x: (-x[1], x[0]))
             slots = self.max_stocks - occupied
             picks = scores[:min(self.top_n, slots)]
             if self.record_candidates:
@@ -269,8 +275,17 @@ class BacktestEngine:
             # 选股循环被跳过，这里记 passed=0/top_score=None/buyable=0 —— 这四
             # 个键回答不了「空位够的话会不会过线」，但能看出当天 buyable 为 0
             # 的原因是额度而不是没有信号。
+            # held = 当日收盘选股前的实际持仓只数（T+1 开盘已成交；止损/止盈
+            # 要等次日开盘才卖，所以已排队卖出的仓位此刻仍算持仓）。
+            # slots_free = 当日真正的选股空槽 = max_stocks - occupied（下限 0），
+            # 与 `_simulate_day` 里的 `slots` 同一口径：occupied 已扣掉待卖、
+            # 加上待买，所以「满仓但今天有止损单排队」时 slots_free 仍为正 ——
+            # 用 held 算会把它误判成 0。
+            held = len(self.positions)
             self.candidate_days.append({
                 "date": date_str,
+                "held": held,
+                "slots_free": max(0, self.max_stocks - occupied),
                 "passed": cand_passed,
                 "top_score": (None if cand_top_score is None
                               else float(cand_top_score)),

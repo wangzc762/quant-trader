@@ -281,9 +281,12 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 技术分单次约 35–70ms，120 只串行要 8s，`_apply_qbot_strategy_scores`
     # 里 4 路并发后约 2s —— 换掉的是一整天的「候选不可买」。
     pool = max(strategy_pool_size, top_n * 8)
+    # 「谁进复核池」也是排名：平票同样按代码升序，否则进池名单由输入顺序决定。
     filtered = filtered.assign(
-        _pool_rank=filtered["_rel_strength"] * 0.6 + filtered["score"] * 0.4
-    ).sort_values("_pool_rank", ascending=False)
+        _pool_rank=filtered["_rel_strength"] * 0.6 + filtered["score"] * 0.4,
+        _rank_code=_rank_code_key(filtered),
+    ).sort_values(["_pool_rank", "_rank_code"], ascending=[False, True],
+                  kind="mergesort").drop(columns=["_rank_code"])
     filtered = _apply_qbot_strategy_scores(filtered, pool)
     # ── 新闻情绪分析 ─────────────────────────────────────────────
     # 第 1 层：关键词情绪（无 LLM，快速）
@@ -1053,6 +1056,10 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         })
         rows.append(representative)
 
+    # 平票兜底：先按代码升序排一遍，再用稳定排序按多轮口径降序 —— 主键完全
+    # 相同时保留的就是代码升序。旧版只排一次，平票保留的是输入顺序：同一批
+    # 候选换个顺序进来，名次（以及随后的资金/名额分配）就会跟着变。
+    rows.sort(key=lambda r: _norm_code(r.get("code")))
     rows.sort(key=_multi_round_sort_key, reverse=True)
     final_rows = rows[:max_rank]
 
@@ -1838,6 +1845,18 @@ def _load_account_context(mode: str) -> AccountContext:
         return AccountContext(mode, False, error=str(e)[:120])
 
 
+def _rank_code_key(frame):
+    """排名的平票兜底键：归一化代码，升序。
+
+    代码是唯一且与输入顺序无关的稳定键（行情合并时按 code 去重，见
+    `_fetch_spot_data`）。没有 code 列时退化为 index 的字符串形式 —— 至少
+    同一份输入可复现，不会退回「按输入顺序」。
+    """
+    if "code" in frame.columns:
+        return frame["code"].map(_norm_code)
+    return frame.index.to_series().map(str)
+
+
 def _finalize_comparable_scores(df):
     """统一最终评分口径：技术分 50% + 因子 25% + 相对强度 20% + 新闻 5%。
 
@@ -1919,7 +1938,19 @@ def _finalize_comparable_scores(df):
     # 落库/前端只看 qbot_strategy_score：把 NaN 补成同一档兜底值，
     # 「是否真的复核过」由 qbot_strategy_summary 文案与 _technical_for_rank 区分。
     df["qbot_strategy_score"] = technical
-    return df.sort_values(["_buyable", "score"], ascending=[False, False])
+    # 排名必须与输入顺序无关：同一批候选换个顺序进来，可买名单与顺序都要一致。
+    # 旧版 sort_values(["_buyable", "score"]) 没有第三键（pandas 默认 quicksort
+    # 也不保证稳定），平票时保留的是输入顺序 —— 于是同一批候选、不同输入序 →
+    # 不同的候选清单。现在显式 mergesort + 代码升序兜底把平票钉死；score 为
+    # NaN（因子分缺失）时按 pandas 默认排在该组最后，由
+    # backend/tests/test_screener_ranking_stable.py 钉住。
+    df["_rank_code"] = _rank_code_key(df)
+    df = df.sort_values(
+        ["_buyable", "score", "_rank_code"],
+        ascending=[False, False, True],
+        kind="mergesort",
+    )
+    return df.drop(columns=["_rank_code"])
 
 
 def _money_rule_text(total_assets, available_cash, deploy_cash_pct, max_position_pct,
