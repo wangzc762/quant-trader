@@ -1789,3 +1789,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 验收口径：`npm test`（新增用例全绿）、build、部署 8090；拦截三个接口各返回 500，逐页确认出现错误块且点「重试」后能恢复（解除拦截）；`audit3.js` 52 次加载 issues 0。
 
 - 只读实测（生产 8090，拦截接口返回 500，模拟模式）：`/signals` → 「0 条 · 0 批次 / 暂无信号记录」（把失败说成"没有信号"）；`/positions` → 「暂无持仓」（把失败说成"空仓"）；`/orders` → ErrorBoundary「这个模块渲染出错 · Request failed with status code 500」。三种都读不出"接口挂了"，其中 `/orders` 还升格成整块降级。→ 本轮按期做「失败可见 + 就地重试」。
+
+
+## 第 60 轮 · optimize + test（2026-11-03 09:3x）
+
+- 三个 worker（Signals / Positions / Orders）各加 `loadErr` + 错误块 + 重试，另一个 worker 写 `frontend/tests/time-contract.test.js`（前后端 `REFRESH_AFTER_DAYS` 契约，后端源缺失/改名时 skip）。主代理统一收口：`btn btn-sm` → `btn btn-ghost btn-sm`（`.btn` 只有尺寸没有底色）、信号页失败时隐藏「0 条 · 0 批次」、`App.vue` 的 `store.fetch()` 两处补 `.catch(() => {})`（此前 WS/定时刷新失败会产生未捕获 rejection，被 puppeteer 记为 pageerror）。
+- 提交：`9a5ee04`（三页错误态 + 契约测试）、`56e2abe`（按钮/摘要/按钮样式）、`0ae0ca0`（App 未捕获 rejection）。
+- 验证（生产 8090，拦截接口返回 500 再解除）：
+  - `/signals`：错误块「信号加载失败 · Request failed with status code 500 · 重试」→ 点重试后 56 行恢复，无 ErrorBoundary。
+  - `/positions` 模拟与实盘：错误块 + 重试，重试后回到「暂无持仓」（确实没有持仓），`pageerror` 0。
+  - `/orders`：模拟重试后空态、实盘重试后 16 行成交，都不再整块降级。
+  - `audit3.js` 13 路由 × 模拟/实盘 × 390/1600 × 暗/亮 = 52 次加载 `issues 0`；`npm test` 96 pass；build 3.05s。
+- 观察：错误态下保留旧数据（不清空 `items`/`signals`），卡片头计数可能仍是上次数量——已知取舍，写进下一轮待办：失败时给计数加「上次同步」前缀或置灰。
+- 下一轮优先级：①错误态文案统一（三处「加载失败」是否带页面名、是否都带重试）；②`/screening` 历史列表还有一处 `.catch(() => {})` 静默；③失败时的 stale 计数口径；④继续盯 15:25/16:20/17:00 的盘后链路。
