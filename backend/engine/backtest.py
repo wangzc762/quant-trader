@@ -123,7 +123,8 @@ class BacktestEngine:
             price = get_open_price(code, date_str)
             if price and price > 0:
                 self._execute_buy(code, price, date_str, order["score"],
-                                  eval_result=order.get("eval_result"))
+                                  eval_result=order.get("eval_result"),
+                                  eval_date=order.get("eval_date"))
         self.pending_buys = []
 
         # ── 2. 收盘：更新市值 ────────────────────────────────────
@@ -172,7 +173,11 @@ class BacktestEngine:
             slots = self.max_stocks - occupied
             for code, score, result in scores[:min(self.top_n, slots)]:
                 self.pending_buys.append(
-                    {"code": code, "score": score, "eval_result": result})
+                    # eval_date 记住「这条评分是哪天算的」：买入在次日开盘执行，
+                    # 若用执行日去拼特征，价格指标是 D+1、score 是 D，两个日期混在
+                    # 同一条样本里，裁判/IC 学到的就是错位的事实。
+                    {"code": code, "score": score, "eval_result": result,
+                     "eval_date": date_str})
 
         total_assets = self.cash
         for pos in self.positions.values():
@@ -194,7 +199,8 @@ class BacktestEngine:
         })
 
     def _execute_buy(self, code: str, price: float, date_str: str, score: float,
-                     eval_result: dict | None = None):
+                     eval_result: dict | None = None,
+                     eval_date: str | None = None):
         total_assets = self.cash
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
@@ -253,10 +259,14 @@ class BacktestEngine:
         if entry_atr and self.stop_loss_mode == "atr":
             order["entry_atr"] = entry_atr
             order["stop_line"] = round(stop_line, 4)
-        # 记录买入时的技术特征，供 Umpire 裁判训练
+        # 记录买入时的技术特征，供 Umpire 裁判训练。
+        # 有 eval_result 时必须配同一个 as_of_date（决策日 D），不能拿执行日 D+1
+        # 去拼 —— 否则同一行样本里价格指标是 D+1、评分是 D，日期错位。
         try:
             from backend.engine.qbot_strategies import extract_features
-            feats = extract_features(code, as_of_date=date_str, eval_result=eval_result)
+            feats = extract_features(code,
+                                     as_of_date=(eval_date if eval_result else None) or date_str,
+                                     eval_result=eval_result)
             if feats:
                 order["features"] = feats
         except Exception:
