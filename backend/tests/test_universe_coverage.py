@@ -58,7 +58,7 @@ class ClassifyTest(unittest.TestCase):
                                      start_1y="2024-06-01", min_bars_1y=300), "1y")
 
 
-class SummarizeTest(unittest.TestCase):
+class UniverseSummarizeTest(unittest.TestCase):
     def test_tiers_are_mutually_exclusive_and_add_up(self):
         rows = [
             {"code": "600519", "first": "2023-01-03", "bars": 700},   # 3y

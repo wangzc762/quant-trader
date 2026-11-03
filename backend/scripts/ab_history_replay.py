@@ -99,7 +99,7 @@ _ETF_PREFIXES = ("50", "51", "52", "56", "57", "15", "16", "18", "58")
 logger = logging.getLogger("ab_history_replay")
 
 # 同一标的的信号行只查一次库，再按不同 as_of 日期过滤（回放几十个点也不重复查）
-_HISTORY_ROWS_CACHE: dict[str, list[dict]] = {}
+_HISTORY_ROWS_CACHE: dict[str, Optional[list[dict]]] = {}
 _HISTORY_TRUNCATION_WARNED: set[str] = set()
 
 
@@ -206,7 +206,8 @@ def load_orders(path) -> list:
     """
     file_path = Path(path)
     try:
-        raw = file_path.read_text(encoding="utf-8")
+        # utf-8-sig：容忍 Windows 工具导出 JSON 时带的 BOM
+        raw = file_path.read_text(encoding="utf-8-sig")
     except OSError as e:
         raise OrdersError(f"读不了 orders 文件 {file_path}: {e}") from e
     try:
@@ -243,15 +244,21 @@ def _normalize_date(raw) -> Optional[str]:
 
 
 def _normalize_code(raw) -> Optional[str]:
-    """``600519.SH`` / ``600519`` → ``600519``；认不出的返回 None。"""
+    """``600519.SH`` / ``600519`` → ``600519``；认不出的返回 None。
+
+    只接受 A 股/ETF 的 6 位代码（JSON 里写成整数丢了前导零的，1–3 位也补零）。
+    4–5 位的多半是港股（如 ``00700.HK``）：本脚本没带市场类型，补成 6 位会取到
+    另一只票的行情，宁可当坏项跳过。
+    """
     text = str(raw or "").strip().upper()
     if not text:
         return None
     text = text.split(".")[0].strip()
     if not text.isdigit():
         return None
-    text = text.zfill(6)
-    return text if len(text) == 6 else None
+    if len(text) > 6 or len(text) in (4, 5):
+        return None
+    return text.zfill(6)
 
 
 def _normalize_action(raw) -> Optional[str]:
@@ -363,8 +370,12 @@ def _evaluate(code: str, instrument_type: str, as_of_date: str) -> dict:
     return evaluate_symbol(code, instrument_type, as_of_date=as_of_date)
 
 
-def _load_signal_rows(code: str) -> list[dict]:
-    """该标的的历次信号（新→旧），每个进程只查一次。失败返回 []。"""
+def _load_signal_rows(code: str) -> Optional[list[dict]]:
+    """该标的的历次信号（新→旧），每个进程只查一次；失败返回 None。
+
+    注意区分「查到了 0 条」（返回 []）与「查不了」（返回 None）：前者是真空历
+    史，后者要在报告里写 ``unavailable``，不能假装没有历史。
+    """
     if code in _HISTORY_ROWS_CACHE:
         return _HISTORY_ROWS_CACHE[code]
     try:
@@ -373,7 +384,8 @@ def _load_signal_rows(code: str) -> list[dict]:
                                     stock_code=str(code).zfill(6))
     except Exception as e:
         logger.warning("[%s] 读历史结论失败（本次按空历史处理）: %s", code, e)
-        return []
+        _HISTORY_ROWS_CACHE[code] = None
+        return None
     rows = [r for r in (rows or []) if isinstance(r, dict)]
     if len(rows) >= HISTORY_ROW_LIMIT and code not in _HISTORY_TRUNCATION_WARNED:
         _HISTORY_TRUNCATION_WARNED.add(code)
@@ -417,6 +429,8 @@ def _history_as_of(code: str, as_of_date: str) -> tuple[list[dict], str]:
 
     # 2) 当前实现没有 as-of：自己按日期过滤，绝不用 signal_history.recent()。
     rows = _load_signal_rows(code)
+    if rows is None:
+        return [], "unavailable"
     if not rows:
         return [], "empty"
     try:

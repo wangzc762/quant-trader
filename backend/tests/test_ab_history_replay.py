@@ -12,10 +12,13 @@
 5. as-of 历史只取 ``created_at < 回放日`` 的记录 —— 未来与当日结论一律不取；
 6. 参数/文件错误 ``main()`` 返回 2，模型失败只计数不中断。
 """
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from backend.engine import analyst
@@ -83,6 +86,14 @@ class LoadOrdersTests(unittest.TestCase):
         self.assertEqual([r["code"] for r in raw],
                          ["600519", "000858", "600036"])
 
+    def test_utf8_bom_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bom.json")
+            with open(path, "w", encoding="utf-8-sig") as f:
+                json.dump(ORDERS, f, ensure_ascii=False)
+            raw = replay.load_orders(path)
+        self.assertEqual(len(raw), 3)
+
     def test_missing_file_raises_orders_error(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(replay.OrdersError):
@@ -119,6 +130,8 @@ class NormalizePointsTests(unittest.TestCase):
             {"date": "2024-05-11", "code": "600519", "action": "加仓"},
             {"date": "2024-05-12", "code": "600519"},
             {"date": "不是日期", "code": "600519", "action": "买入"},
+            # 港股 5 位：不带市场类型会错配成 000700，必须当坏项
+            {"date": "2024-05-13", "code": "00700.HK", "action": "买入"},
             "不是对象",
         ]
         points, skipped, samples = replay._normalize_points(orders)
@@ -130,6 +143,7 @@ class NormalizePointsTests(unittest.TestCase):
         self.assertEqual(skipped.get("hold"), 1)
         # 「加仓」是未知动作，缺 action 字段同样算 bad_action
         self.assertEqual(skipped.get("bad_action"), 2)
+        self.assertEqual(skipped.get("bad_code"), 1)
         self.assertEqual(skipped.get("bad_date"), 1)
         self.assertEqual(skipped.get("bad_order"), 1)
         self.assertTrue(samples)
@@ -326,7 +340,8 @@ class HistoryAsOfTests(unittest.TestCase):
                    side_effect=RuntimeError("db down")):
             items, source = replay._history_as_of("600519", "2024-05-06")
         self.assertEqual(items, [])
-        self.assertEqual(source, "empty")
+        # 查不了 ≠ 没有历史：报告里必须能区分
+        self.assertEqual(source, "unavailable")
 
     def test_no_signal_rows_returns_empty_source(self):
         with patch("backend.storage.list_signals", return_value=[]):
@@ -401,6 +416,57 @@ class MainCliTests(unittest.TestCase):
         if os.name == "nt":
             self.assertEqual(resolved.parent,
                              replay.Path(tempfile.gettempdir()))
+
+
+class UsageSceneTests(unittest.TestCase):
+    """``_tag_usage_scene``：回放用量记 ab_replay，生产场景原样透传。"""
+
+    def test_fast_quick_is_rewritten_and_other_scenes_pass_through(self):
+        recorded = []
+
+        def _record(model, llm_cfg, scene, latency_ms, prompt_chars,
+                    completion_chars, ok, error=None, prompt_sections=None):
+            recorded.append(scene)
+
+        fake_module = mock.Mock()
+        fake_module._record_llm = _record
+        replay._tag_usage_scene(fake_module)
+
+        fake_module._record_llm("m", {}, "fast_quick", 10, 100, 20, True,
+                                None, None)
+        fake_module._record_llm("m", {}, "fast_second", 10, 100, 20, True,
+                                None, None)
+        self.assertEqual(recorded, ["ab_replay", "fast_second"])
+        # 幂等：重复打标不能无限套娃
+        replay._tag_usage_scene(fake_module)
+        fake_module._record_llm("m", {}, "fast_quick", 10, 100, 20, True,
+                                None, None)
+        self.assertEqual(recorded[-1], "ab_replay")
+        self.assertEqual(len(recorded), 3)
+
+
+class OutputSmokeTests(unittest.TestCase):
+    """人可读输出不能因为空行 / 全 None 而崩。"""
+
+    def test_table_and_summary_render(self):
+        rows = [SummaryTests._row("买入", "卖出")]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            replay._print_table(rows)
+            replay._print_summary(replay._summarize(rows),
+                                  {"bars_lt_35": 1}, failed=2, build_failed=0)
+        text = buf.getvalue()
+        self.assertIn("600519", text)
+        self.assertIn("不一致 1", text)
+        self.assertIn("买卖反转 1", text)
+
+    def test_empty_rows_render(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            replay._print_table([])
+            replay._print_summary(replay._summarize([]), {}, 0, 0)
+        self.assertIn("日期", buf.getvalue())
+        self.assertIn("可比点 0", buf.getvalue())
 
 
 if __name__ == "__main__":
