@@ -2049,3 +2049,20 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   - W3 · `backend/engine/llm_usage.py` · `summarize` 增 `by_scene`/`by_model` 聚合 + 新 `backend/tests/test_llm_usage_summary.py`。
   - W4 · `backend/api/routes.py` · `GET /api/llm/usage` 接口（调用 W3 的 summarize）+ `backend/tests/test_llm_usage_api.py`（用 fastapi TestClient 或直接构造路由函数）。W4 依赖 W3 的输出形状，形状在本轮计划里已定死，可并行。
 - 验收：容器全量测试；部署后真实调用一次快速分析确认 `token_usage` 新行 `error` 语义正确；`curl /api/llm/usage?days=7` 出聚合；`compute_ic` 二次跑同一窗口耗时下降。
+
+
+## 第 8 轮 · optimize + test（2026-11-03 11:1x）
+
+- 用户目标未变：策略计算与 AI 提示词/调用链的持续优化。
+- 四处实现（3 worker + 我统一）：
+  1. `backend/engine/llm_usage.py`：`summarize()` 增加 `by_scene`/`by_model`（n/ok/failed/token 求和/平均延迟取整）与 `failures`（最近 20 条 ok=False，按时间倒序）；异常路径也返回完整骨架。新增 `backend/tests/test_llm_usage_summary.py` 16 条。
+  2. `backend/api/routes.py`：`GET /api/llm/usage?days=7`（夹 1–90；注意 `days=0` 必须夹到 1，不能用 `days or 7`）。`backend/tests/test_llm_usage_api.py` 6 条。
+  3. `backend/engine/qbot_strategies.py`：缓存条目改为存自身 TTL；`_cache_ttl(as_of_date)` 分档 —— 历史日期 6h（`_EVAL_CACHE_TTL_HIST=21600`），今天/未来/无日期/非法日期 45s。`backend/tests/test_eval_cache.py` 扩到 13 条。
+  4. `backend/engine/analyst.py`：第二模型投票抽 `_second_opinion()`，把「调用+解析+记账」收口：invoke 异常 / 空正文 / 解析或 action 非法 / 成功四条分支各只写一条 `token_usage`，失败分支带 error 文本并 raise（外层 warning）。`backend/tests/test_fast_second_usage.py` 8 条。
+- 本地：相关 70 条测试 OK。
+- 容器全量：`Ran 2028 tests in 149.012s / OK (skipped=24)`；部署 `c2bf5ef`（backend+scheduler），健康检查 ok，`CODE_VERSION=c2bf5ef`。
+- 生产实测：
+  - `GET /api/llm/usage?days=7` 返回 `by_scene {fast_quick, fast_second}`、`by_model {deepseek-v4.1-flash, qwen3.8-max}`、2 条失败记录（旧的 qwen 空正文行 `error=None`，新代码会给原因）。
+  - `factor_ic.compute_ic(5 只, 05-06→10-30)`：冷 11.52s → 热 0.04s（≈288×），`factors` 两次一致。
+  - 真实快速分析 600519：22.5s；新增两条用量 —— deepseek `fast_quick` 5.0s、qwen `fast_second` **15.4s**，prompt 2192 字（原 2536，-13.6%）。
+- 结论与下一步：IC 窗口内重复评估已经是热路径；**第二模型 15s 是快速分析的大头**，下一轮候选：①二次意见加独立、更短的超时（或对 `confidence>=0.8` 跳过二次意见）；②`_invoke_quick_llm` 仍有「先记 ok=True 再记 ok=False」的重复记账（worker 发现，未改）；③`token_usage` 加每日成本看板（前端设置页或统计页）；④`factor_ic` 标的池建议 ≥15 只（当前 5 只噪音大）。
