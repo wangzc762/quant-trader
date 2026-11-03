@@ -1046,5 +1046,7 @@ a { text-decoration:none; color:inherit; }
    源序把它修正回来。 */
 @media (max-width: 640px) {
   .data-table th, .data-table td { padding: 6px 8px; }
+  /* 错误态里的「重试」：btn-sm 是 28px，手机上要给到 34px 才够点 */
+  .state-error .btn-sm { height: 34px; padding: 0 14px; }
 }
 </style>
