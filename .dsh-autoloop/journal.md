@@ -1857,3 +1857,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/trade` 拦 `/api/alerts` → 「提醒加载失败 · boom · 重试」，重试后恢复。
   - 三页 `pageerror` 0；`npm test` 106 pass；build 3.06s。
 - 下一轮优先级：①`/screening` 详情里 `loadHistory(id)` 失败仍是静默（历史结果点开为空）；②`/quote` 的 `catch {}` 两处（检测/评分）；③`/strategy` 的 `applyFactorWeights` 失败无提示；④`/backtest` 提交失败只有 toast？核对；⑤15:25 盘后链路。
+
+
+## 第 64 轮 · test（2026-11-03 09:5x–10:0x）
+
+- `npm test` 106 pass / 0 fail；`npm run build` 3.01s；`audit3.js` 52 次加载 `issues 0`。
+- 上一轮三处的矩阵复核（拦截 500 再解除）：
+  - 首页拦 `/api/market/regime` → 告警条「部分数据没加载出来：大盘档位 …」；1600 与 390、暗与亮都不溢出（390 条宽 362、高 93）。
+  - `/screening` 拦 `/api/screening` → 红条优先、琥珀过期条不出现；重试恢复。
+  - `/trade` 拦 `/api/alerts` → 「提醒加载失败 … 重试」；重试恢复。
+- **抓到并当场修**：首页在**模拟模式**下也会请求 `/api/mysql/real-portfolio`，一旦它挂了，模拟用户会看到「实盘账户加载失败」这种与自己无关的告警。修法：`loadRealPortfolio()` 在 `isSim` 时直接返回并清掉该区块标记；切模式 watch 里只有切到 real 才拉，切回 sim 摘掉标记；`priceUpdateTs` 的刷新也只在实盘模式触发（`a6816e8`）。
+- 复测：模拟模式拦 real-portfolio → **无告警条**；实盘模式 → 出现「实盘账户」条；390 亮色截图确认换行与配色正常（`.shots/r63/dash_real_390_light.png`）。
+- 下一轮优先级：①`/screening` 历史结果点开失败仍静默（`loadHistory(id)`）；②`/quote` 两处 `catch {}`；③`/strategy` 应用权重失败无提示；④`/backtest` 提交失败提示核对；⑤15:25 盘后链路（bar_warmup/复盘/日报）。
