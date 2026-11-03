@@ -329,6 +329,8 @@ def _review_calibration() -> str:
         b, s = o.get("buy", {}), o.get("sell", {})
         nb, ns = int(b.get("n") or 0), int(s.get("n") or 0)
         lines = ["\n【本系统的历史战绩（信号复盘，仅用于校准 confidence，不是命令）】"]
+        # 可选行：信息价值低于「成交口径」等核心行，预算不够时先砍它们。
+        optional: list[str] = []
         cited = False
         if nb >= MIN_CALIBRATION_SAMPLES:
             cited = True
@@ -374,7 +376,7 @@ def _review_calibration() -> str:
                     and rn.get("hit_rate") is not None):
                 line += (f"；**非防御档** {int(rn.get('n') or 0)} 条命中率 "
                          f"{round((rn.get('hit_rate') or 0) * 100)}%")
-            lines.append(line)
+            optional.append(line)
 
         # 命中率的统计口径：复盘把没成交的信号也按「假设全额成交」算了前向收益。
         # 如果直接把百分比摆给模型，它会把「从未发生的交易」当成自己的战绩。
@@ -394,16 +396,18 @@ def _review_calibration() -> str:
                 f"只能说明策略假设，不等于账面战绩，不要据此过度自信。")
         if o.get("beat_rate") is not None and max(nb, ns) >= MIN_CALIBRATION_SAMPLES:
             cited = True
-            lines.append(
+            optional.append(
                 f"- 相对沪深300：你的信号平均超额 {o.get('avg_excess_pct')}%，"
                 f"跑赢指数比例 {round(o['beat_rate'] * 100)}% —— "
                 f"普涨日里涨了不算本事，跑赢指数才算。")
         if not cited:
             lines.append("- 目前的历史样本还不足以校准置信度，请按技术面的实际强弱给分")
-            return "\n".join(lines[:4])
+            return "\n".join(lines[:6])
+        # 内容行最多 5 行：核心行（买卖战绩/置信度/成交口径）先占预算，
+        # 档位拆分与跑赢指数只补位 —— 它们重要，但不能挤掉「样本可能没成交」。
+        lines.extend(optional[:max(0, 5 - (len(lines) - 1))])
         lines.append("命中率低不禁止给信号，但 confidence 必须如实反映这个历史水平。")
-        # 校准段最多 4 行：超过之后信息边际收益很低，只是在 prompt 里占 token
-        return "\n".join(lines[:4])
+        return "\n".join(lines)
     except Exception:
         return ""
 
