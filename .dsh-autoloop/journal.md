@@ -2455,3 +2455,28 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - **错误路径**：`backtest_pool --coverage /nope.csv` → 2；`score_distribution --orders /nope.json` → 2；两来源同给 → 2（与设计一致）。
 - **未发现新失败**；一个口径提醒：回测买入单分数天然 ≥0.60，`score_distribution --orders` 只能看「过线后分布」，要看「卡掉多少」必须用 `--mongo` 的候选全集。
 - **下一轮优先级**：①按 `instrument_type` 拆 277 只池逐年回测（ETF vs 个股），回答「超额是否只来自个股」；②若确认 ETF 拖累，评估「ETF 限仓/剔除」的口径（生产候选 15/15 全是 ETF，这是实盘最相关的问题）；③y2（2024-11→2025-10）只有 9 笔：查那一年 `can_buy` 天数分布，分辨「信号少」还是「额度/档位卡住」；④`backtest_pool` 增加 `--orders-out` 分离，便于 `score_distribution` 直接吃。
+
+## 第 28 轮 · analyze（2026-11-03 17:00–17:08）拆池诊断：超额几乎全在个股，而实盘候选 15/15 全是 ETF
+
+**只读证据（容器内真跑，277 只 tier=3y 拆成 193 ETF + 84 个股，窗口 2025-11-01→2026-10-31，top_n=3）**
+- 个股 84 只：**+14.50%** vs −14.35% → **+28.85pp**，回撤 12.08%，胜率 52.9%，PF 1.82，17 笔（止损 8 / 止盈 4 / 期末 5）。
+- ETF 193 只：**−12.45%** vs −14.35% → **+1.90pp**，回撤 20.91%，胜率 23.1%，PF 2.19，26 笔（止损 16 / 止盈 5 / 期末 5）。
+- 同期混合池（上轮）：−0.77%（+13.58pp）——**混合池的超额基本是个股贡献的，ETF 只比指数好 1.9pp 且回撤更大**。
+
+**生产侧现状（同一时点）**：最新选股 `summary` = `{'regime': '防御', 'regime_allow_broad_only': True, 'regime_blocked_count': 13, 'buyable_in_regime_count': 0}`，15 只候选里 13 只被档位拦下，有效池只剩宽基/策略 ETF。也就是说：**回测里贡献 α 的个股，在实盘口径下被我第一轮定的「防御档只放宽基/策略 ETF」整段关掉了**。
+
+**判断与边界**：这条结论有存活偏差（84 只是「有 3 年数据且活到今天」的大市值），不能直接说明「放开个股就赚钱」；但 ETF 段 +1.9pp/回撤更大的读数同样是在同一偏差下得到的，所以「ETF 段几乎不贡献 α」这个方向性结论是稳的。**正确做法**：先把 y1a / y2 / ytd 三段也拆开跑，确认个股优势是不是只在某一年；再谈要不要把「防御档允许个股（缩量）」做成可配置策略，而不是拍脑袋放开。
+
+**三个待办的真假**
+- `backtest_pool.py` 缺 `--codes-file`/`--filter-type`/`--orders-out`：要做（现在拆池靠临时脚本）。
+- ETF 前缀表在 4 处各写一份（`metrics_ingest.ETF_PREFIXES`、`sector_news.is_etf`、`ta_data_bridge.is_etf`、`scripts/ab_history_replay._ETF_PREFIXES`）：真重复，做单一源头。
+- y2（2024-11→2025-10）只有 9 笔：回测目前不记录「每天有几个过线候选」，无法区分「信号少」还是「额度/档位卡住」；给 `BacktestEngine` 加可选 `record_candidates`。
+
+**并行拆分（3 路 + 主代理）**
+- 主代理（共享文件）：新建 `backend/engine/instrument_kind.py`（`ETF_PREFIXES`/`is_etf`/`kind`，零依赖）+ `backend/tests/test_instrument_kind.py`，作为后续两路与拆池脚本的公共底座。
+- worker-a · `backend/scripts/backtest_pool.py` + `backend/tests/test_backtest_pool.py` · 加 `--codes-file`（显式清单优先）、`--filter-type {all,etf,stock}`（用 instrument_kind）、`--orders-out`（orders 单独落盘）。
+- worker-b · `backend/engine/metrics_ingest.py`、`sector_news.py`、`ta_data_bridge.py`、`backend/scripts/ab_history_replay.py` · 四处 ETF 判定改为 import `instrument_kind`，行为不变（现有测试必须全绿）。
+- worker-c · `backend/engine/backtest.py` + 新测试 · 可选 `record_candidates`（config 开启时 `metrics["candidate_days"]` 记录每日 `{date, passed, top_score}`），默认关闭、零行为变化。
+- 主代理自己跑：y1a/y2/ytd 三段拆池回测（用现有临时脚本，等 worker-a 后再考虑固化）。
+
+**明确不做**：本轮不改档位策略（等三段证据齐）；不改 0.60；不碰风控默认参数。
