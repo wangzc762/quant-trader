@@ -107,14 +107,6 @@
   --qt-brand-grad: linear-gradient(140deg, #8b84ff 0%, #635bff 52%, #22c3dd 130%);
   --qt-focus: 0 0 0 3px rgba(99, 91, 255, .18);
 
-  /* Element Plus 基础变量对齐 */
-  --el-color-primary: #635bff;
-  --el-border-radius-base: var(--qt-radius-sm);
-  --el-font-size-base: var(--qt-fs-md);
-  --el-text-color-primary: var(--qt-text-1);
-  --el-text-color-regular: var(--qt-text-2);
-  --el-text-color-secondary: var(--qt-text-3);
-  --el-border-color-lighter: var(--qt-line);
 }
 
 /* 暗色主题：墨蓝底，靛紫强调 */
@@ -188,15 +180,6 @@
   --qt-shadow-2: 0 14px 36px -16px rgba(0, 0, 0, .8);
   --qt-shadow-card: 0 1px 0 rgba(255, 255, 255, .03) inset, 0 18px 40px -30px rgba(0, 0, 0, .9);
 
-  --el-color-primary: #8b84ff;
-  --el-bg-color: var(--qt-bg-card);
-  --el-bg-color-overlay: var(--qt-bg-elev);
-  --el-fill-color-blank: var(--qt-bg-card);
-  --el-text-color-primary: var(--qt-text-1);
-  --el-text-color-regular: var(--qt-text-2);
-  --el-text-color-secondary: var(--qt-text-3);
-  --el-border-color: var(--qt-line);
-  --el-border-color-lighter: var(--qt-line);
 }
 
 body {
