@@ -161,6 +161,11 @@ class BacktestEngine:
                 # 已持仓或明日待卖的不重选
                 if code in self.positions or code in pending_sell_codes:
                     continue
+                # 基准指数（IDX000300 这类）留在 universe 里只为补交易日历，
+                # 它不是可交易标的：真的买进去，收益里就混进了一段指数，
+                # 回测结论会虚高，而且下单价用的是指数点位。
+                if not code.isdigit() or len(code) != 6:
+                    continue
                 result = evaluate_symbol(code, as_of_date=date_str)
                 if self.factor_weights:
                     from backend.engine.factor_composer import compose_score
