@@ -1734,3 +1734,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 `frontend/src/views/Orders.vue` · 实盘空态文案：「暂无成交记录」+「实盘下单后在 MySQL 成交表同步，约 1 分钟刷新」；模拟空态保留「去交易」引导。
   - W4 `frontend/src/views/Stats.vue` · 模拟模式无日盈亏数据时给图表区空态说明（现在只有空白坐标轴）。
 - 验收口径（本轮起固定）：`npm test` + build + 部署 8090 + `audit3.js`（13 路由 × 模拟/实盘 × 暗/亮 × 1600/390 = 52 次加载，issues 0）+ 针对本轮改动的定点断言。
+
+
+## 第 58 轮 · optimize + test（2026-11-03 09:1x）
+
+- 主题：把「数据其实很旧/其实是空的」在页面上说清楚 —— 用户看到一个不更新的页面，第一反应是「坏了」。
+- 四处改动（提交 `28bcc7d`，4 文件 +99 −4）：
+  1. `frontend/src/views/Screening.vue`：结果卡上方加 `.result-stale` 提示。时间取 `latestDoc.screened_at`，兜底 `historyList[0].screened_at`，超过 2 天才出现；文案按模式分「模拟盘自动分析当前为『仅手动触发』」/「盘前任务未更新」，附「去任务中心」链接。
+  2. `frontend/src/views/Positions.vue`：空态按模式分岔。实盘标题「实盘账户暂无持仓」，说明「数据来自 MySQL 实盘账户；成交后 T+1 才会进入持仓列表，且仅在真实下单后同步」，按钮「去交易页」（`router-link`，有真实 href）；模拟文案逐字保留。
+  3. `frontend/src/views/Orders.vue`：空态三分支 —— 模拟+筛选（「没有符合筛选条件的订单」+ 清空筛选，新增 `clearFilters`，日期是后端参数所以仅在有日期时才重新 `load()`）、模拟无筛选（「暂无记录」+ 去交易）、实盘（「暂无实盘成交 · 实盘记录来自 MySQL 成交表，下单后约 1 分钟内同步到这里；未成交的建议不会出现在这里」+ 去交易页）。
+  4. `frontend/src/components/TodayActions.vue`：`data.analyzed_at` 超过 2 天时在「分析于 …」后加 `.stale-tip`「· 数据已 N 天未更新，模拟盘自动分析可能未开启」；时间解析手写 `YYYY-MM-DD HH:mm[:ss]` 正则按本地时间构造（Safari 不认空格分隔），未来时间/非法串不提示。
+- 验证：`npm test` 93 pass；`npm run build` 3.00s；部署 `28bcc7d` 后逐项实测 —— `/screening` 模拟显示「本次结果生成于 09-08 18:44（55 天前）· 模拟盘自动分析当前为『仅手动触发』」；`/positions` 实盘空态文案正确；`/` 显示「数据已 11 天未更新」。
+- 实盘订单页本身有 16 条历史成交，空态在生产不可见 —— 用请求拦截把 `/api/mysql/transactions` 与 `/api/orders` 分别打空，得到「暂无实盘成交 … 去交易页」与「暂无记录 … 去交易」（模拟）。这条经验写进做法：空态要造空数据验证，别指望生产恰好为空。
+- 回归：`audit3.js` 13 路由 × 模拟/实盘 × 390/1600 × 暗/亮 = 52 次整页加载 `issues 0`。
+- 下一轮优先级：①`/screening` 详情里的「已生成 N 天」也可复用同一判定；②`/stats` 空态已有，但「快照 N 小时前」与「模拟盘关闭」可以并成一句；③把三处「超过 2 天」阈值收进 `frontend/src/utils/time.js` 单一常量，避免各页面各写一份；④盘前 08:50 后核 11-03 链路台账（并行度 8 的耗时/429）。
