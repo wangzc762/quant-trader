@@ -4,9 +4,12 @@
 为什么要有这个文件：
 
 1. ``build_fast_prompt`` 是纯函数，入参就是 2026-11-03 那次真实快速分析（510880）
-   喂进去的数据。它输出的每个字节都会影响线上模型行为，所以用**改动前真实运行
+   喂进去的数据。它输出的每个字节都会影响线上模型行为，所以用**当前代码真实运行
    捕获的 sha256 + 字符数**做逐字节锁 —— 以后谁调换 payload 键序、改一句判断
    原则，这里会立刻红。
+   **2026-11 起 payload 在「技术摘要」之后增加 `"数据缺口"` 键（evaluable 契约），
+   prompt 体积从 1096 变为 1110，这是有意变更**：让模型分得清「真中性 0.5」与
+   「K 线不足没数据」。金标 hash 已同步替换；旧值保留在下面的注释里便于追溯。
 2. ``prompt_sections`` 的分段口径是「system = 第一个 payload 键之前的所有内容
    （指令 + 输出格式 + 输入JSON 头），之后按顶层键切段」。各段之和必须等于
    ``prompt_chars``，否则报表会少算/重复算，所以这里连 sum 一起断言。
@@ -23,11 +26,13 @@ from backend.engine.analyst import build_fast_prompt, fast_prompt_sections
 from backend.engine.llm_usage import PROMPT_SECTION_KEYS, _as_sections, record
 from backend.engine.signal_history import PROMPT_RULE
 
-# 改动前（抽取 build_fast_prompt 之前）用真实 analyze_stock_fast + 打桩数据源
-# 捕获的 prompt 指纹。注意是 Python 内存字符串（LF），不是 write_text 落的
-# CRLF 文件；长度 1096 与当时 stdout 的 "chars: 1096" 一致。
-GOLDEN_LEN = 1096
-GOLDEN_SHA256 = "ee5d72a5a71902440c596760d83d6ea73ee5423885ffce0ffb9e3940622226a0"
+# 2026-11 增加「数据缺口」键后的当前 prompt 指纹：用与真实 analyze_stock_fast
+# 相同的入参经 build_fast_prompt 捕获。相比旧金标（1096 字符 /
+# ee5d72a5a71902440c596760d83d6ea73ee5423885ffce0ffb9e3940622226a0）只多了
+# `, "数据缺口": null` 这 14 个字符，这是有意变更。注意是 Python 内存字符串
+# （LF），不是 write_text 落的 CRLF 文件；长度 1110。
+GOLDEN_LEN = 1110
+GOLDEN_SHA256 = "49031baf702b5f8a93dbb11a2b2fb6951bc7d09e693cacf9507fded8a8754076"
 
 TECH = {
     "score": 0.607,
@@ -66,9 +71,9 @@ def _build(**overrides):
 
 
 class FastPromptGoldenTests(unittest.TestCase):
-    """输出字符串 = 改动前的线上 prompt，逐字节。"""
+    """输出字符串 = 当前金标，逐字节。"""
 
-    def test_byte_identical_to_pre_refactor_prompt(self):
+    def test_byte_identical_to_current_golden(self):
         prompt = _build()
         self.assertEqual(len(prompt), GOLDEN_LEN)
         self.assertEqual(hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
@@ -82,6 +87,7 @@ class FastPromptGoldenTests(unittest.TestCase):
             "判断原则：",
             '"技术综合评分": ',
             '"技术摘要": ',
+            '"数据缺口": ',
             '"因子投票": ',
             '"新闻情绪分": ',
             '"新闻摘要": ',
@@ -95,13 +101,15 @@ class FastPromptGoldenTests(unittest.TestCase):
         self.assertEqual(idxs, sorted(idxs), "段落顺序变了")
         self.assertIn("严格返回一个JSON对象", prompt)
         self.assertIn("输入JSON：\n{", prompt)
+        # 本文件的 TECH 是旧返回值（没有 evaluable 键）→ 可评兼容，缺口为 null。
+        self.assertIn('"数据缺口": null', prompt)
 
     def test_prompt_stays_within_char_budget(self):
         prompt = _build()
-        # 实测 1096 字符。4000 是 3.6 倍余量：payload 的硬上限是 6 条标题
-        # （每条截 60 字）+ 3 条历史 + 战绩文本，正常波动到 2k 封顶；4000 是
-        # 「明显异常」的报警线，不是体验线（深度分析的报告 prompt 是 1 万+，
-        # 快速分析必须保持一个数量级的差距）。
+        # 实测 1110 字符（2026-11 增加「数据缺口」键后）。4000 是 3.6 倍余量：
+        # payload 的硬上限是 6 条标题（每条截 60 字）+ 3 条历史 + 战绩文本，
+        # 正常波动到 2k 封顶；4000 是「明显异常」的报警线，不是体验线（深度
+        # 分析的报告 prompt 是 1 万+，快速分析必须保持一个数量级的差距）。
         self.assertLessEqual(len(prompt), 4000, f"prompt 超预算: {len(prompt)} 字符")
 
 
@@ -124,7 +132,11 @@ class FastPromptDegradedInputTests(unittest.TestCase):
     def test_sections_sum_equals_prompt_chars(self):
         # 快速分析不含单独的「持仓」段（持仓不参与判断），资金流也只以八因子
         # 投票的形式出现，所以 fund/position 恒为 0；但所有段相加必须等于全文。
-        for prompt in (_build(), _build(news={}, history=[]), ""):
+        # 数据缺口非 null 时「数据缺口」仍归在 tech 段，不能让分段记账漏字。
+        gap_tech = {"score": 0.5, "summary": "历史K线不足，暂按中性处理",
+                    "signals": [], "evaluable": False, "data_gap": "bars"}
+        for prompt in (_build(), _build(news={}, history=[]),
+                       _build(tech=gap_tech), ""):
             with self.subTest(length=len(prompt)):
                 sections = fast_prompt_sections(prompt)
                 self.assertEqual(set(sections), set(PROMPT_SECTION_KEYS))

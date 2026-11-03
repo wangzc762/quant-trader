@@ -166,6 +166,9 @@ def compute_ic(universe: list[str], start_date: str, end_date: str,
         if fwd is None:
             return []              # 该标的当日无数据或未来窗口不足
         res = evaluate_symbol(sym, as_of_date=date)
+        # 不可评标的的 score 是占位 0.5，记进 IC 会偏置综合评分；旧返回值无该键 → 按可评兼容
+        if not res.get("evaluable", True):
+            return []
         sigs = res.get("signals") or []
         if not sigs:
             return []              # 无信号时原逻辑也不记综合评分

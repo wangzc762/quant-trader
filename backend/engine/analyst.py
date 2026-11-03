@@ -657,6 +657,25 @@ _FAST_PROMPT_OUTPUT_SPEC = (
     '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
 )
 
+# evaluate_symbol 的数据缺口契约：只有显式 False 才算「没数据」。
+# 旧返回值没有 evaluable 键（或历史缓存里是 None）一律按可评兼容，否则升级
+# 当天存量结果会集体被打上「数据不足」，那是比「把 0.5 当中性」更大的事故。
+_DATA_GAP_FALLBACK = "数据不足"
+
+
+def _fast_data_gap(tech: dict) -> Optional[str]:
+    """返回技术面的数据缺口：可评为 None，不可评时返回 data_gap 文本。
+
+    ``evaluate_symbol`` 在 K 线不足时返回 ``evaluable=False`` +
+    ``data_gap="bars"``，score 仍给 0.5 只是为了兼容旧调用方；下游若只看到
+    0.5，会分不清「真的中性」和「根本没数据」。``data_gap`` 缺失时用
+    ``"数据不足"`` 兜底，保证不可评时这个值永远不是 None。
+    """
+    tech = tech or {}
+    if tech.get("evaluable", True) is not False:
+        return None
+    return tech.get("data_gap") or _DATA_GAP_FALLBACK
+
 
 def build_fast_prompt(*, code: str, name: str, instrument_type: str,
                       analysis_date: str, price, tech: dict, news: dict,
@@ -666,7 +685,12 @@ def build_fast_prompt(*, code: str, name: str, instrument_type: str,
     Args:
         code / name / instrument_type / analysis_date / price: 标的元信息，
             原样进 payload。
-        tech: 技术面结果（``score`` / ``summary`` / ``signals``）。
+        tech: 技术面结果（``score`` / ``summary`` / ``signals`` /
+            ``coverage``）。``evaluate_symbol`` 还会带 ``evaluable`` /
+            ``data_gap``：K 线不足时 ``evaluable=False``，``score=0.5`` 只是
+            占位分。payload 的 ``"数据缺口"`` 会原样写 ``data_gap``（缺失时写
+            ``"数据不足"``），让模型分得清「真中性」和「没有数据」；可评时该
+            键为 None。旧返回值没有这两个键时按「可评」兼容。
         news: 新闻面结果（``score`` / ``summary`` / ``headlines``）；``score``
             为 None 时换成「未获取」文案，避免模型把缺失当 0 分中性。
         history: 历史结论列表（dict）；只取最近 3 条。
@@ -675,8 +699,9 @@ def build_fast_prompt(*, code: str, name: str, instrument_type: str,
             避免本模块顶层反向依赖 signal_history）。
 
     拼接顺序固定为：固定前言 → prompt_rule → calibration → 输出格式 →
-    ``输入JSON：`` + payload。**改动这里会改变线上模型的行为**，所以函数既
-    不排序也不裁剪这段文本；字数统计另见 ``fast_prompt_sections``。
+    ``输入JSON：`` + payload（``"数据缺口"`` 紧跟 ``"技术摘要"``）。**改动这里
+    会改变线上模型的行为**，所以函数既不排序也不裁剪这段文本；字数统计另见
+    ``fast_prompt_sections``。
     """
     tech = tech or {}
     news = news or {}
@@ -693,6 +718,8 @@ def build_fast_prompt(*, code: str, name: str, instrument_type: str,
         "代码": code, "名称": name, "类型": instrument_type,
         "日期": analysis_date, "现价": price,
         "技术综合评分": tech.get("score"), "技术摘要": tech.get("summary"),
+        # 紧跟技术摘要：模型先看到 0.5，下一眼就知道它是不是「没数据」的占位分。
+        "数据缺口": _fast_data_gap(tech),
         "因子投票": votes,
         "新闻情绪分": (news.get("score") if news.get("score") is not None
                        else "未获取（没有新闻数据，不要当成中性偏正面）"),
@@ -950,12 +977,23 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     except Exception as e:
         logger.debug("[快速分析] %s 买入保底判定失败: %s", code, e)
 
+    # 数据缺口提示只在这里拼一次：上面的对账 / 降级 / 升级分支都会往 reasoning
+    # 前后插说明，在那些分支里加前缀会重复或顺序错乱。evaluable 缺键（旧返回
+    # 值）按可评处理，不加前缀。
+    final_reasoning = f"[快速分析] {reasoning}"
+    data_gap = _fast_data_gap(tech)
+    if data_gap:
+        final_reasoning = (f"数据不足（K线缺口 data_gap={data_gap}），"
+                           f"结论仅供参考：{final_reasoning}")
+        logger.warning("[快速分析] %s 技术面数据不足（data_gap=%s），结论仅供参考",
+                       code, data_gap)
+
     signal = Signal(
         stock_code=code, instrument_type=_code_to_type(code), action=action,
         target_price=_safe_float(decision.get("target_price")),
         confidence=confidence,
         risk_score=_clamp01(decision.get("risk_score"), 0.5),
-        reasoning=f"[快速分析] {reasoning}",
+        reasoning=final_reasoning,
     )
     logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
     return signal
