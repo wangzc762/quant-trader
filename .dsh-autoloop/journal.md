@@ -1828,3 +1828,18 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · `frontend/src/views/StrategyBuilder.vue` · 预设策略失败态 + 重试。
   - W4 · `frontend/tests/errors.test.js` · `errBrief` 的边界单测（detail 字符串/对象、message、空值、空白折叠、截断）。
 - 验收：`npm test`、build、部署 8090；拦截三个接口各 500 → 出现错误态；解除后点重试恢复；`audit3.js` 52 次加载 issues 0。
+
+
+## 第 62 轮 · optimize + test（2026-11-03 09:5x）
+
+- 三处静默失败已改为「可见 + 就地重试」，全部走新的 `frontend/src/utils/errors.js::errBrief`：
+  - `frontend/src/views/Screening.vue`：历史下拉失败时标题行出现琥珀胶囊「历史加载失败 · 重试」（`:title` 看全原因），空态文案区分「历史列表没能加载出来」与「暂无历史选股记录」。
+  - `frontend/src/views/Logs.vue`：分析记录三分支（有列表 / 失败 / 真空），失败显示「分析记录加载失败」+ 原因 + 重试，不再显示成「分析记录 0」。
+  - `frontend/src/views/StrategyBuilder.vue`：预设策略失败态 + 重试，不再像「一个预设都没存过」。
+- W4 补 `frontend/tests/errors.test.js` 10 条（detail 字符串/对象、message、空白折叠、截断、max=Infinity、优先级），`npm test` 96→106。
+- 提交 `035a065`；生产 8090 实测（拦截对应接口 500 再解除）：
+  - `/screening`：「历史加载失败 · 重试」125px 胶囊 → 点击后消失、历史正常；
+  - `/logs`：「分析记录加载失败 · boom · 重试」→ 点击后恢复列表；
+  - `/strategy`：「预设策略加载失败 · boom · 重试」→ 点击后恢复预设区；
+  - 三页 `pageerror` 0。
+- 下一轮优先级：①`/screening` 主结果加载（`getScreening`）失败目前仍靠「过期提示」，可区分「过期」与「失败」；②`Dashboard` 的 real portfolio / freshness 静默 catch；③`Trade` 的 `getAlerts` 静默；④错误态统一模板（`.state-error` 已复用，但 Screening 的胶囊样式与其它页不一致，可评估是否统一）；⑤盘后 15:25 链路。
