@@ -14,6 +14,19 @@ logger = logging.getLogger(__name__)
 _running_tasks: dict[str, dict] = {}
 
 
+def evaluate_symbol(*args, **kwargs):
+    """模块级转发：真正实现在 `qbot_strategies`，到调用时才解析。
+
+    回测每天都要重放评分，`_simulate_day` 里原先直接
+    `from backend.engine.qbot_strategies import evaluate_symbol` —— 那样测试只能
+    打桩 `qbot_strategies.evaluate_symbol`，`backtest.evaluate_symbol` 根本不存在。
+    保留一层转发，两种打桩方式都有效，也不把 qbot_strategies 的重量级导入
+    （pandas/akshare）搬到模块加载期。
+    """
+    from backend.engine.qbot_strategies import evaluate_symbol as _impl
+    return _impl(*args, **kwargs)
+
+
 class BacktestEngine:
     def __init__(self, config: dict):
         self.cfg = config
@@ -52,6 +65,10 @@ class BacktestEngine:
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
         self.pending_buys: list[dict] = []    # {code, score, eval_result}
         self.pending_sells: list[dict] = []   # {code, reason}
+        # 因 K 线不足（evaluate_symbol 返回 evaluable=False）被跳过、没进排名的
+        # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
+        # 看起来「正常选股」，实际买的是没有数据支撑的票 —— 必须让它可见。
+        self.skipped_no_data: int = 0
 
         match_cfg = get_config().get("matching", {})
         self.commission_rate: float = match_cfg.get("commission_rate", 0.0003)
@@ -101,9 +118,7 @@ class BacktestEngine:
         return result
 
     def _simulate_day(self, date_str: str):
-        from backend.engine.qbot_strategies import (
-            evaluate_symbol, get_close_price, get_open_price,
-        )
+        from backend.engine.qbot_strategies import get_close_price, get_open_price
 
         # ── 1. 开盘：执行昨日收盘产生的决策（T+1 开盘价成交）──────
         for order in self.pending_sells:
@@ -157,6 +172,8 @@ class BacktestEngine:
         if occupied < self.max_stocks:
             pending_sell_codes = {o["code"] for o in self.pending_sells}
             scores = []
+            evaluable_count = 0
+            skipped_today = 0
             for code in self.universe:
                 # 已持仓或明日待卖的不重选
                 if code in self.positions or code in pending_sell_codes:
@@ -167,6 +184,21 @@ class BacktestEngine:
                 if not code.isdigit() or len(code) != 6:
                     continue
                 result = evaluate_symbol(code, as_of_date=date_str)
+                # K 线不足的标的一律不进排名：evaluate_symbol 对它给的是占位分
+                # 0.5 + evaluable=False。占位分不代表任何技术面事实，留在 scores
+                # 里就是「没数据也能排到前排」—— 买入线一旦 ≤0.5 会真的成交，
+                # 排序时也会把名额从真有信号的标的身上挤走。跳过并计数，缺口可见。
+                # 旧返回值没有 evaluable 键 → 默认 True，保持向后兼容。
+                if not result.get("evaluable", True):
+                    self.skipped_no_data += 1
+                    skipped_today += 1
+                    logger.debug(
+                        "[BACKTEST %s] %s %s K线不足(%s)，跳过不参与排名",
+                        self.task_id[:8], date_str, code,
+                        result.get("data_gap", "unknown"),
+                    )
+                    continue
+                evaluable_count += 1
                 if self.factor_weights:
                     from backend.engine.factor_composer import compose_score
                     score = compose_score(result.get("signals", []), self.factor_weights)
@@ -174,6 +206,13 @@ class BacktestEngine:
                     score = result.get("score", 0.5)
                 if score >= 0.6:
                     scores.append((code, score, result))
+            if skipped_today and not evaluable_count:
+                # 整日全部标的都不可评：scores 为空 → 当天空仓，不报错。
+                # 但必须留痕，否则净值曲线上一段「完全不交易」会被误读成策略主动空仓。
+                logger.warning(
+                    "[BACKTEST %s] %s 全部 %d 只标的 K 线不足，当日空仓",
+                    self.task_id[:8], date_str, skipped_today,
+                )
             scores.sort(key=lambda x: x[1], reverse=True)
             slots = self.max_stocks - occupied
             for code, score, result in scores[:min(self.top_n, slots)]:
@@ -354,6 +393,10 @@ class BacktestEngine:
 
     def _build_result(self, status: str, error: str | None = None) -> dict:
         metrics = self._calc_metrics() if status == "done" else {}
+        # 这两个字段与 status 无关地挂上：错误/空曲线时 metrics 是 {}，前端读
+        # metrics.skipped_no_data 不会因为缺键而显示空白，也不用再判 status。
+        metrics["skipped_no_data"] = self.skipped_no_data
+        metrics["exit_reasons"] = self._count_exit_reasons()
         return {
             "task_id": self.task_id,
             "status": status,
@@ -364,6 +407,28 @@ class BacktestEngine:
             "metrics": metrics,
             "created_at": datetime.now().isoformat(),
         }
+
+    def _count_exit_reasons(self) -> dict[str, int]:
+        """按触发原因统计卖出笔数。
+
+        卖出单的 `reason` 是给人看的一句话（"止损(ATR) -8.3%，线 ¥9.20"），
+        逐字统计会把每一笔都变成独立键，回答不了「这轮回撤主要是止损打出来的
+        还是到期平仓」。所以只取原因前缀当桶；没写原因的旧单归到 "unknown"。
+        """
+        counts: dict[str, int] = {}
+        labels = ("止损", "止盈", "回测结束平仓")
+        for order in self.orders:
+            if order.get("action") != "卖出":
+                continue
+            raw = order.get("exit_reason") or order.get("reason") or order.get("note")
+            reason = str(raw).strip() if raw else ""
+            bucket = "unknown"
+            for label in labels:
+                if reason.startswith(label):
+                    bucket = label
+                    break
+            counts[bucket] = counts.get(bucket, 0) + 1
+        return counts
 
     def _calc_metrics(self) -> dict:
         if not self.nav_curve:

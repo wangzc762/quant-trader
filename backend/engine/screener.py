@@ -737,6 +737,10 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
             "qbot_factor_coverage": _to_float(row.get("qbot_factor_coverage")),
+            # 数据可用性：False = 本轮因 K 线不足没真正复核，页面/分析层据此
+            # 不要把它当「中性分」；data_gap 说明缺的是什么。
+            "qbot_evaluable": _qbot_evaluable_value(row.get("qbot_evaluable")),
+            "data_gap": row.get("data_gap"),
             "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
@@ -783,6 +787,10 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     allocatable = [r for r in records if r.get("can_buy")]
     buyable = [r for r in records if r.get("buyable")]
     buy_count = len([r for r in allocatable if r.get("buyable")])
+    # 本轮因数据不足（K 线不够）被排除的只数：这些标的拿到的 0.5 只是占位分，
+    # 不能算进「可买」，所以单独计数给页面/日报解释「为什么候选变少了」。
+    qbot_unevaluable = sum(
+        1 for r in records if not _qbot_evaluable_value(r.get("qbot_evaluable")))
     summary = {
         "available_cash":         round(avail, 2),
         "total_recommend_amount": round(total_recommend, 2),
@@ -791,9 +799,14 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
         "buy_count":              buy_count,
         "buyable_count":          len(buyable),
         "allocatable_count":      len(allocatable),
+        "qbot_unevaluable":       qbot_unevaluable,
         "total_count":            len(records),
         "snapshot":               True,   # E：本 summary 是生成时快照，不再被实时资金覆盖
     }
+    if qbot_unevaluable:
+        logger.warning(
+            "选股：%d 只候选因K线数据不足（data_gap）被排除，本轮不参与推荐",
+            qbot_unevaluable)
     if allocatable and not buy_count:
         logger.warning(
             "选股：%d 只候选分得出仓位，但没有一只越过买入线（技术分≥%.2f 且因子覆盖≥%.0f%%），"
@@ -1166,6 +1179,38 @@ def _buy_line_value() -> float:
         return 0.6
 
 
+def _qbot_evaluable_value(value) -> bool:
+    """`qbot_evaluable` 的归一化读取：只有显式 False 才算「数据不足」。
+
+    旧返回值 / 老文档没有这个键（None/NaN），必须仍然当作可评估 —— 升级当天
+    存量的「未复核」结果不能因此集体变成「不能买」，那是另一头的事故。
+    """
+    if value is None:
+        return True
+    try:
+        if value != value:  # NaN 不等于自身（不依赖 numpy/pandas 的判定）
+            return True
+    except Exception:  # pd.NA 的三值逻辑会在 bool() 上抛异常
+        pass
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no")
+    try:
+        return bool(value)
+    except Exception:
+        return True
+
+
+def _qbot_unevaluable_row(row) -> bool:
+    """这一行是否因数据不足（K 线不够等）没被真正评估过。"""
+    return not _qbot_evaluable_value(row.get("qbot_evaluable"))
+
+
+def _qbot_unevaluable_note(data_gap=None) -> str:
+    """数据不足的固定说明：页面/分析层据此判断「不是风控拦截，是没数据」。"""
+    gap = data_gap if isinstance(data_gap, str) and data_gap else "bars"
+    return f"K线数据不足，本轮不参与推荐（data_gap={gap}）"
+
+
 def _row_buyable(row: dict) -> bool:
     """这一行是否「真能买」：技术分 ≥ 买入线，且因子覆盖 ≥ MIN_FACTOR_COVERAGE。
 
@@ -1206,6 +1251,10 @@ def _multi_round_block_reason(row: dict, executable: bool) -> str:
         from backend.engine.signal_history import BUY_MIN
     except Exception:  # pragma: no cover
         BUY_MIN = 0.6
+    # 显式标记「数据不足」的标的先出局：它的技术分可能是 0.5 占位值，不能拿
+    # 去和 BUY_MIN 比，否则「没数据」会重新变成「通过了买入线」。
+    if _qbot_unevaluable_row(row):
+        return _qbot_unevaluable_note(row.get("data_gap"))
     tech = _to_float(row.get("qbot_strategy_score"))
     cov = _to_float(row.get("qbot_factor_coverage"))
     if tech is not None and tech < BUY_MIN:
@@ -1332,6 +1381,13 @@ def _reallocate_after_veto(final_out: list[dict], ctx: AccountContext,
         blocked = code in vetoed or not executable
         note = ("AI 复核否决，不分配资金" if code in vetoed
                 else (f"多轮判定：{decision}，不分配资金" if not executable else ""))
+        # 数据不足的标的即使 AI 没否决、多轮判定是「优先买入」，也不能拿到
+        # 资金：它的技术分只是 0.5 占位，重分配不能把它重新放回可买集合。
+        if _qbot_unevaluable_row(r):
+            blocked = True
+            unevaluable_note = _qbot_unevaluable_note(r.get("data_gap"))
+            note = (f"AI 复核否决，不分配资金；{unevaluable_note}"
+                    if code in vetoed else unevaluable_note)
         prepared.append({
             "rank": i + 1, "row": r, "code": code, "score_norm": 0.0,
             "price": price, "lot_amount": lot_amount, "lot_size": lot_size,
@@ -1773,6 +1829,18 @@ def _finalize_comparable_scores(df):
     if "qbot_strategy_score" not in df.columns:
         df["qbot_strategy_score"] = float("nan")
     df["qbot_strategy_score"] = df["qbot_strategy_score"].astype(float)
+    # 「可评估」标记：缺列/缺值（旧返回值、老文档）一律按 True 兼容。
+    if "qbot_evaluable" not in df.columns:
+        df["qbot_evaluable"] = True
+    df["qbot_evaluable"] = df["qbot_evaluable"].map(_qbot_evaluable_value).astype(bool)
+    if "data_gap" not in df.columns:
+        df["data_gap"] = None
+    # 数据不足 ≠ 中性：K 线不够时 qbot_strategies 会给 0.5（只为兼容旧调用方），
+    # 那不是「评估结论」。强制置空，让下面「没算过技术分」的统一兜底（0.30）
+    # 接管 —— 既不会把 0.5 混进排序被推荐，也不会误判成「评估了但不好」。
+    _qbot_unevaluable = ~df["qbot_evaluable"]
+    if bool(_qbot_unevaluable.any()):
+        df.loc[_qbot_unevaluable, "qbot_strategy_score"] = float("nan")
     if "_rel_strength" not in df.columns:
         df["_rel_strength"] = 0.5
     df["_rel_strength"] = df["_rel_strength"].fillna(0.5).astype(float)
@@ -1796,6 +1864,9 @@ def _finalize_comparable_scores(df):
     except Exception:  # pragma: no cover
         BUY_MIN = 0.6
     df["_buyable"] = technical >= BUY_MIN
+    # 数据不足的标的一律「不可买」：0.30 兜底通常已低于买入线，这里再显式与一次，
+    # 避免以后调整权重/兜底值时又把「没数据」放回可买集合。
+    df["_buyable"] = df["_buyable"] & df["qbot_evaluable"]
     # 覆盖率门槛：因子证据不足的标的即使技术分过线，也不算「可买」。
     # 每只 ETF 的 7 个核心因子里通常有 3~4 个因数据源限制算不出来
     # （fund_flow 只有个股、chip 未过月检、etf_share 只对 ETF），综合分只是
@@ -1961,14 +2032,26 @@ def _attach_recommendations(df, ctx: AccountContext,
         if _blocked_by_regime(row.get("instrument_type"), regime_allow_broad):
             pre_blocked = True
             regime_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
+        # 数据不足（K 线不够等）：上游给的 0.5 只是中性占位，不是评估结论。
+        # 本轮先清零资金与名额，并把原因（含 data_gap）原样带出去；这不同于
+        # 风控拦截，不能复用「命中近期卖出信号/风控拦截」那套文案。
+        qbot_evaluable = _qbot_evaluable_value(row.get("qbot_evaluable"))
+        data_gap = row.get("data_gap")
+        allocation_note = regime_note
+        if not qbot_evaluable:
+            pre_blocked = True
+            allocation_note = _qbot_unevaluable_note(data_gap)
         prepared.append({
             "rank": rank, "row": row, "code": code,
             "score_norm": score_norm, "price": price,
             "lot_amount": lot_amount, "lot_size": lot_size,
             "quantity": 0, "_is_held": bool(held), "_pre_blocked": pre_blocked,
             "_regime_blocked": bool(regime_note),
+            "_qbot_unevaluable": not qbot_evaluable,
+            "qbot_evaluable": qbot_evaluable,
+            "data_gap": data_gap,
             "held_mv": float(held.get("market_value") or 0) if held else 0.0,
-            "allocation_note": regime_note,
+            "allocation_note": allocation_note,
         })
 
     alloc = _allocate(prepared, ctx_ok=ctx_ok, available_cash=available_cash,
@@ -1993,7 +2076,13 @@ def _attach_recommendations(df, ctx: AccountContext,
         is_held = item["_is_held"]
 
         note = item["allocation_note"] or ""
-        if not ctx_ok:
+        if item.get("_qbot_unevaluable"):
+            # 数据不足不是风控拦截：原因原样带出去（含 data_gap），账户读取失败
+            # 时再补一句，两条信息都不能丢。
+            note = _qbot_unevaluable_note(item.get("data_gap"))
+            if not ctx_ok:
+                note = f"{note}；账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
+        elif not ctx_ok:
             note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
         elif item["_pre_blocked"]:
             note = ("防御档暂停新开仓（只有宽基/策略 ETF 可买）"
@@ -2014,6 +2103,8 @@ def _attach_recommendations(df, ctx: AccountContext,
                 "total_assets": round(total_assets, 2),
                 "held_count": held_count,
             }
+            old_detail["qbot_evaluable"] = item["qbot_evaluable"]
+            old_detail["data_gap"] = item.get("data_gap")
             row = row.copy()
             row["recommend_amount"] = 0.0
             row["recommend_quantity"] = 0
@@ -2022,9 +2113,17 @@ def _attach_recommendations(df, ctx: AccountContext,
             row["available_cash"] = round(available_cash, 2)
             row["can_buy"] = False
             row["_is_held"] = is_held
+            row["qbot_evaluable"] = item["qbot_evaluable"]
+            row["data_gap"] = item.get("data_gap")
             row["detail"] = old_detail
             old_reason = row.get("recommend_reason")
-            if not isinstance(old_reason, str) or not old_reason.strip():
+            if item.get("_qbot_unevaluable"):
+                # 冲突函数可能已写好 reason：数据不足的说明必须仍然可见。
+                if not isinstance(old_reason, str) or not old_reason.strip():
+                    row["recommend_reason"] = note
+                elif "K线数据不足" not in old_reason:
+                    row["recommend_reason"] = f"{note} 原选股理由：{old_reason}"
+            elif not isinstance(old_reason, str) or not old_reason.strip():
                 row["recommend_reason"] = note or "命中近期卖出信号/风控拦截，不分配资金"
             rows.append(row)
             continue
@@ -2042,6 +2141,8 @@ def _attach_recommendations(df, ctx: AccountContext,
             "qbot_strategy_summary": row.get("qbot_strategy_summary"),
             "qbot_strategy_signals": row.get("qbot_strategy_signals"),
             "qbot_model_extensions": row.get("qbot_model_extensions"),
+            "qbot_evaluable": item["qbot_evaluable"],
+            "data_gap": item.get("data_gap"),
             "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
@@ -2065,6 +2166,8 @@ def _attach_recommendations(df, ctx: AccountContext,
 
         row = row.copy()
         row["recommend_amount"] = recommend_amount
+        row["qbot_evaluable"] = item["qbot_evaluable"]
+        row["data_gap"] = item.get("data_gap")
         row["recommend_quantity"] = quantity
         row["recommend_lots"] = quantity // lot_size if lot_size else 0
         row["recommend_weight_pct"] = weight_pct
@@ -2392,6 +2495,12 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         df["qbot_model_extensions"] = None
     if "qbot_factor_coverage" not in df.columns:
         df["qbot_factor_coverage"] = float("nan")
+    # 数据可用性两列：qbot_evaluable=False 表示上游因数据不足只给了中性占位分，
+    # data_gap 记录缺的是什么（当前为 "bars"）。默认 True/None，兼容旧返回值。
+    if "qbot_evaluable" not in df.columns:
+        df["qbot_evaluable"] = True
+    if "data_gap" not in df.columns:
+        df["data_gap"] = None
 
     top_index = list(df.head(max_rows).index)
     # 复核池里每只跑一次本地因子计算（35ms 级/只，池子几十只 → 单轮 1–3 秒）。
@@ -2444,7 +2553,16 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
                     logger.info("Qbot策略复核失败 %s: %s", code, error)
                     continue
                 try:
-                    df.at[idx, "qbot_strategy_score"] = float(result.get("score", 0.5))
+                    # 旧返回值没有 evaluable 键 → True；显式 False 才表示数据不足。
+                    evaluable = bool(result.get("evaluable", True))
+                    data_gap = result.get("data_gap")
+                    df.at[idx, "qbot_evaluable"] = evaluable
+                    df.at[idx, "data_gap"] = data_gap
+                    # 数据不足时上游给的是中性 0.5（score 仍保留在 result 里给旧
+                    # 调用方用），但 0.5 不是评估结论：写进分数就等于替缺失数据
+                    # 作证。留 NaN，让 _finalize_comparable_scores 按缺失处理。
+                    df.at[idx, "qbot_strategy_score"] = (
+                        float(result.get("score", 0.5)) if evaluable else float("nan"))
                     df.at[idx, "qbot_strategy_summary"] = result.get("summary")
                     df.at[idx, "qbot_strategy_signals"] = result.get("signals")
                     df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")

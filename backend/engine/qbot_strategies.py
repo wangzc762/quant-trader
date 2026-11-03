@@ -104,11 +104,19 @@ def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
 
 def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
                               *, as_of_date: str | None = None) -> dict:
-    """Return strategy votes and summary for a stock/ETF code (no caching)."""
+    """Return strategy votes and summary for a stock/ETF code (no caching).
+
+    返回值显式带 `evaluable` / `data_gap`：下游只看到 score=0.5 时分不清「真的
+    中性」和「根本没数据」，回测会因此在空窗日成交（已造成过假收益）。
+    """
     df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
     if df is None or len(df) < 35:
+        # 空窗不是「中性」：score 仍给 0.5 保持旧调用方行为不变，但显式标记未参与
+        # 评分，下游（screener / backtest）据此跳过，而不是当成真中性去成交。
         return {
             "score": 0.5,
+            "evaluable": False,
+            "data_gap": "bars",
             "summary": "历史K线不足，暂按中性处理",
             "signals": [],
             "model_extensions": MODEL_STRATEGIES,
@@ -170,6 +178,9 @@ def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
 
     return {
         "score": round(score, 3),
+        # 正常路径也显式声明：调用方不必用 get("evaluable", True) 猜。
+        "evaluable": True,
+        "data_gap": None,
         "summary": summary,
         "signals": signals,
         "coverage": coverage,
