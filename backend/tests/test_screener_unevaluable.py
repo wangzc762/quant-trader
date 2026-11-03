@@ -181,6 +181,7 @@ class UnevaluableCompatTest(unittest.TestCase):
 
         doc = _doc(_recommend(out))
         self.assertEqual(doc["summary"]["qbot_unevaluable"], 0)
+        self.assertTrue(doc["candidates"][0]["qbot_evaluable"])
         self.assertGreater(doc["candidates"][0]["recommend_quantity"], 0)
 
 

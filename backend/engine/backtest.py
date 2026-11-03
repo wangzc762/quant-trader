@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 _running_tasks: dict[str, dict] = {}
 
+# 回测基准：沪深300 指数在 daily_bars 里的代码（与复盘/大盘档位同一个）
+_BENCHMARK_SYMBOL = "IDX000300"
+
 
 def evaluate_symbol(*args, **kwargs):
     """模块级转发：真正实现在 `qbot_strategies`，到调用时才解析。
@@ -481,7 +484,39 @@ class BacktestEngine:
             "avg_hold_days": round(
                 sum(o.get("hold_days", 0) for o in sell_orders) / len(sell_orders), 1
             ) if sell_orders else 0,
+            **self._benchmark_metrics(round(total_return * 100, 2)),
         }
+
+    def _benchmark_metrics(self, strategy_return_pct: float) -> dict:
+        """同一窗口的沪深300 收益与超额收益。
+
+        只看策略收益容易误读：2026-01→10 这段沪深300 自己就跌了 15.5%，
+        策略跟着跌 15.8% 看起来很差，其实是「追指数」而不是「选股」；
+        反过来一个 +30% 的绝对收益也可能只是牛市。把基准放在同一行里，
+        才能回答「这段到底有没有超额」。
+        """
+        try:
+            from backend.engine import bar_store
+
+            rows = bar_store.load_bars(_BENCHMARK_SYMBOL, self.start_date, self.end_date)
+            if rows is None or len(rows) < 2:
+                return {"benchmark_symbol": _BENCHMARK_SYMBOL,
+                        "benchmark_return": None, "excess_return": None}
+            first = float(rows.iloc[0]["close"])
+            last = float(rows.iloc[-1]["close"])
+            if first <= 0:
+                return {"benchmark_symbol": _BENCHMARK_SYMBOL,
+                        "benchmark_return": None, "excess_return": None}
+            bench_pct = round((last / first - 1) * 100, 2)
+            return {
+                "benchmark_symbol": _BENCHMARK_SYMBOL,
+                "benchmark_return": bench_pct,
+                "excess_return": round(strategy_return_pct - bench_pct, 2),
+            }
+        except Exception as exc:  # 基准缺失不该让回测失败
+            logger.debug("回测基准取不到：%s", exc)
+            return {"benchmark_symbol": _BENCHMARK_SYMBOL,
+                    "benchmark_return": None, "excess_return": None}
 
     def _update_progress(self, pct: int, msg: str):
         self._progress = {"pct": pct, "message": msg}

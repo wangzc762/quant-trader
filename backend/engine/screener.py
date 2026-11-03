@@ -1815,7 +1815,8 @@ def _finalize_comparable_scores(df):
 
     未进技术复核池的标的没有技术分（NaN）：旧版填中性 0.5，于是「没被评估」
     反而能压过「评估了但不好」；现在填 0.30，确保只有真正算过技术分的标的
-    才可能进候选。
+    才可能进候选。显式标记 qbot_evaluable=False（K 线不足）的标的按同一口径
+    处理：它的 0.5 只是占位分，不算评估结论，也不参与可买。
     """
     df = df.copy()
     if "_factor_score" not in df.columns:
