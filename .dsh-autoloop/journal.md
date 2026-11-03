@@ -2442,3 +2442,5 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - 事故记录：`docker cp /dev/stdin` 在容器里建出指向 `/proc/self/fd/0` 的符号链接，导致后续 `docker cp` 报 `Could not find the file /proc/self/fd`；改用 `docker exec -i sh -c 'cat > file'` 写入。容器内没有 `ps`，进程存活要用 `/proc/*/cmdline` 判断（且 grep 自身会误报）。
 
 **下一轮优先级**：①按 ETF/个股拆池回测逐年（回答超额来源）；②ETF 是否该限仓/剔除（结合生产候选全 ETF 的事实）；③y2 牛市只 9 笔的「止盈太早」问题（TP 20% 是否该按持有天数/波动调整——但先看拆分结果再谈改参）；④全池回测 orders 落盘，供 `score_distribution` 复用。
+
+**收尾事故与修复**：部署 `99afd75` 后全量 `Ran 2295 tests / FAILED (failures=1, skipped=24)`，唯一失败是 `test_suite_integrity` 抓到 `SummarizeTest` 在 `test_backtest_pool.py` 与 `test_llm_usage.py` 重名（第二次踩同一个坑：新增测试类必须全局唯一）。改名 `BacktestPoolSummarizeTest`，本地 `Ran 36 tests OK`，提交 `a1d46b8` 并重建部署；全量在 `/app/data/r25_full2.log` 重跑。**规则化：派 worker 写测试时必须明确「TestCase 类名前缀 = 模块名驼峰」，别再靠事后抓。**
