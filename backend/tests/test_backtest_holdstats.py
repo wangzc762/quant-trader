@@ -62,7 +62,7 @@ def _run_cli(argv):
     return code, out.getvalue(), err.getvalue()
 
 
-class _TempDirCase(unittest.TestCase):
+class _HoldstatsTempDirCase(unittest.TestCase):
     """每个用例一个临时目录，用例结束删干净。"""
 
     def setUp(self):
@@ -354,7 +354,7 @@ class TestSummarize(unittest.TestCase):
 
 # ── CLI：--json ────────────────────────────────────────────────────────────
 
-class TestCliJson(_TempDirCase):
+class TestCliJson(_HoldstatsTempDirCase):
     def test_json_ok_prints_summary(self):
         payload = {"status": "done", "orders": [
             _buy("2024-01-02", code="600519", price=10.0),
@@ -430,7 +430,7 @@ class TestCliJson(_TempDirCase):
 
 # ── CLI：--run（引擎打桩） ─────────────────────────────────────────────────
 
-class TestCliRun(_TempDirCase):
+class TestCliRun(_HoldstatsTempDirCase):
     def _fake_result(self, status="done", orders=None, error=None):
         return {"task_id": "t", "status": status, "error": error,
                 "orders": orders if orders is not None else [_buy(), _sell()],
@@ -524,7 +524,7 @@ class TestCliRun(_TempDirCase):
 
 # ── CLI：--out ─────────────────────────────────────────────────────────────
 
-class TestCliOut(_TempDirCase):
+class TestCliOut(_HoldstatsTempDirCase):
     def test_out_writes_structure(self):
         payload = {"orders": [
             _buy("2024-01-02", code="600519"),

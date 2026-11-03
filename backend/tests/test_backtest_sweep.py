@@ -81,7 +81,7 @@ def _metrics_for_sweep(task_id):
     })
 
 
-class _TempDirCase(unittest.TestCase):
+class _SweepTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-sweep-")
 
@@ -159,7 +159,7 @@ class BuildCellsTest(unittest.TestCase):
                          {"max_stocks", "top_n", "max_hold_days"})
 
 
-class SummarizeTest(unittest.TestCase):
+class SweepSummarizeTest(unittest.TestCase):
     ROWS = [
         {"max_stocks": 5, "top_n": 3, "max_hold_days": 0, "total_return": 10.0},
         {"max_stocks": 3, "top_n": 2, "max_hold_days": 5, "total_return": 10.0},
@@ -307,7 +307,7 @@ class CellConfigTest(unittest.TestCase):
         self.assertEqual(self.BASE["universe"], ["600519"])
 
 
-class CliTest(_TempDirCase):
+class CliTest(_SweepTempDirCase):
     def _argv(self, *extra):
         return ["--codes-file", self.codes_file(), "--quiet", *extra]
 
