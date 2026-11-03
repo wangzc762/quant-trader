@@ -1774,3 +1774,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - `/screening` 的历史/最新接口形状没猜对（拦截没命中），页面仍显示真实文档，没有崩；`isStale/daysOld` 对垃圾串的容错由 `frontend/tests/time.test.js` 覆盖（解析失败按 0 天、不报过期）。
 - 结论：本轮改动没有回归；空态与过期提示在两种模式下都能出、且不误触 ErrorBoundary。
 - 下一轮优先级不变（`daysOld` 用到 `/orders` 同步时间与 `/logs` 运行时间、`/screening` 详情复用提示、`REFRESH_AFTER_DAYS` 前后端契约测试），另加一条：探针拦截要对照真实响应形状（数组 vs 包对象），否则会误判。
+
+
+## 第 60 轮 · analyze（2026-11-03 09:3x）
+
+- 现状回顾：第 58–59 轮把「过期/空态」讲清楚了（选股过期、持仓/订单空态、统计过期分模式），但**只覆盖了「没有数据」**，没有覆盖「取数失败」——`/stats` 已有一套「加载失败 + 重试」，其余四个列表页仍是：请求失败 → 页面上什么也没有，用户分不清「今天没有信号」还是「接口挂了」。
+- 只读定位（`grep catch` + 读加载函数）：`frontend/src/views/Signals.vue`、`frontend/src/views/Positions.vue` 的加载函数没有 catch，失败时只留下旧数据/空表；`frontend/src/views/Orders.vue` 有 `load()` 但无错误分支；`frontend/src/views/Screening.vue:447` 是 `}).catch(() => {})`（静默吞掉历史列表的失败）。
+- 另一个低风险补充：`frontend/src/utils/time.js` 的 `REFRESH_AFTER_DAYS = 2` 与后端 `backend/engine/signal_review.py` 的 `REFRESH_AFTER_DAYS` 靠口头对齐，哪天后端调整前端不会知道 —— 加一条契约测试（读 Python 源文件里的常量比对），成本低、能防「阈值漂移」。
+- 并行拆分（4 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/views/Signals.vue` · 加 `loadErr`，失败显示「信号加载失败 + 原因 + 重试」，重试走现有 `load()`。
+  - W2 · `frontend/src/views/Positions.vue` · 加 `loadErr` + 重试（模拟/实盘各自的加载函数）。
+  - W3 · `frontend/src/views/Orders.vue` · 加 `loadErr` + 重试，保留现有三支空态。
+  - W4 · `frontend/tests/` · 新增 `frontend/tests/time-contract.test.js`：从 `../../backend/engine/signal_review.py` 读 `REFRESH_AFTER_DAYS`，与 `frontend/src/utils/time.js` 导出的值比对；文件不存在（纯前端部署）时 `t.skip` 而不是失败。
+- 验收口径：`npm test`（新增用例全绿）、build、部署 8090；拦截三个接口各返回 500，逐页确认出现错误块且点「重试」后能恢复（解除拦截）；`audit3.js` 52 次加载 issues 0。
