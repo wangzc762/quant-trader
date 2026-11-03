@@ -15,7 +15,8 @@ logger = logging.getLogger(__name__)
 
 def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
                 prompt_chars: int, completion_chars: int, ok: bool,
-                error: Optional[str] = None) -> None:
+                error: Optional[str] = None,
+                prompt_sections: Optional[dict] = None) -> None:
     """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。"""
     try:
         from backend.engine import llm_usage
@@ -24,6 +25,7 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
             scene=scene, latency_ms=int(latency_ms),
             prompt_chars=int(prompt_chars), completion_chars=int(completion_chars),
             ok=bool(ok), error=(str(error)[:200] if error else None),
+            prompt_sections=prompt_sections,
         )
     except Exception as e:  # pragma: no cover - 计量是旁路
         logger.debug("[llm_usage] 记录失败: %s", e)
@@ -193,6 +195,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             decision = processor.process_signal(trader_report, stock_code)
         finally:
             _ms = (time.time() - _t0) * 1000
+            # 深度分析的 prompt 由 SignalProcessor/TradingAgents 内部再拼，
+            # 这里拿到的是「喂给它的报告」长度，拆不出可靠的分段，故不传
+            # prompt_sections（宁缺勿造）。
             _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", _ms,
                         len(trader_report),
                         len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
@@ -553,7 +558,8 @@ def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     return "".join(parts) + _review_calibration()
 
 
-def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict):
+def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict,
+                    prompt_sections: Optional[dict] = None):
     """第二模型独立再判一次，返回 ``(Action | None, 正文)``。
 
     「调用 + 解析 + 记账」放在一处，保证每次调用只写**一条** ``token_usage``，
@@ -579,20 +585,23 @@ def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict):
     except Exception as e:
         _record_llm(model, llm_cfg, "fast_second",
                     (time.time() - _t0) * 1000, prompt_chars, 0, False,
-                    str(e)[:200])
+                    str(e)[:200], prompt_sections=prompt_sections)
         raise
     latency_ms = (time.time() - _t0) * 1000
     if not content:
         _record_llm(model, llm_cfg, "fast_second", latency_ms,
-                    prompt_chars, 0, False, "模型返回空正文")
+                    prompt_chars, 0, False, "模型返回空正文",
+                    prompt_sections=prompt_sections)
         raise ValueError("模型返回空正文")
     action = action_map.get(str(_parse_json_obj(content).get("action", "")), None)
     if action is None:
         _record_llm(model, llm_cfg, "fast_second", latency_ms,
-                    prompt_chars, len(content), False, "解析失败：无有效交易决策")
+                    prompt_chars, len(content), False, "解析失败：无有效交易决策",
+                    prompt_sections=prompt_sections)
         raise ValueError("解析失败：无有效交易决策")
     _record_llm(model, llm_cfg, "fast_second", latency_ms,
-                prompt_chars, len(content), True)
+                prompt_chars, len(content), True,
+                prompt_sections=prompt_sections)
     return action, content
 
 
@@ -620,6 +629,129 @@ def _second_opinion_skip_reason(action, confidence: float) -> Optional[str]:
     if SECOND_OPINION_SKIP_HOLD and action == Action.HOLD:
         return "结论为持有"
     return None
+
+
+# 快速分析 prompt 的固定部分。抽成模块常量是为了让 build_fast_prompt 保持纯函数
+# （同样的入参必得同样的字符串），也让测试能直接比对前缀。
+_FAST_PROMPT_PREAMBLE = (
+    "你是A股/ETF量化交易助手。下面是某标的的技术面因子投票与新闻面摘要，"
+    "请据此给出简明的操作建议。只能基于输入JSON判断，不得编造财报、内幕或未来涨跌。\n\n"
+    "判断原则：\n"
+    "1. 技术评分>0.6 且新闻无重大利空 → 可考虑买入；<0.4 或有重大利空 → 考虑卖出；其余持有。\n"
+    # 原来这条是「因子分歧大、数据缺失多时…倾向持有」。对照实验证明它是
+    # 唯一让结论卡死的因素：510880 评分 0.607，去掉它就从「持有」变「买入」，
+    # 去掉别的几条都没变化。
+    # 问题在于八个独立指标「有分歧」近乎恒真（RSRS 偏弱同时 EMA/Aroon
+    # 偏多是日常，不是异常），于是它等价于「永远倾向持有」。而且是重复
+    # 扣分：综合评分本身就是八因子加权，分歧大时评分自然靠近 0.5，
+    # 能越过 0.6 恰恰说明净效应已经明确偏多。
+    "2. 综合评分已经把因子之间的分歧计入了 —— 越过买入/卖出线就说明净效应"
+    "明确，不要再以「某某因子偏弱」「信号有分歧」为由否决它。只有**数据缺失**"
+    "（多个因子取不到值）时才降低置信度并倾向持有。\n"
+    "3. 这是快速巡检，不做深度基本面推演；理由要简短，但结论该给就给。\n"
+)
+
+_FAST_PROMPT_OUTPUT_SPEC = (
+    "\n严格返回一个JSON对象，不要输出解释或代码块：\n"
+    '{"action":"买入|卖出|持有","target_price":数字或null,'
+    '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
+)
+
+
+def build_fast_prompt(*, code: str, name: str, instrument_type: str,
+                      analysis_date: str, price, tech: dict, news: dict,
+                      history, calibration: str, prompt_rule: str) -> str:
+    """组装快速分析的 user prompt —— 纯函数：不读库、不读环境变量、不调模型。
+
+    Args:
+        code / name / instrument_type / analysis_date / price: 标的元信息，
+            原样进 payload。
+        tech: 技术面结果（``score`` / ``summary`` / ``signals``）。
+        news: 新闻面结果（``score`` / ``summary`` / ``headlines``）；``score``
+            为 None 时换成「未获取」文案，避免模型把缺失当 0 分中性。
+        history: 历史结论列表（dict）；只取最近 3 条。
+        calibration: 历史战绩文本（``_review_calibration()`` 的结果，可为 ""）。
+        prompt_rule: ``signal_history.PROMPT_RULE``（调用方导入后传入，
+            避免本模块顶层反向依赖 signal_history）。
+
+    拼接顺序固定为：固定前言 → prompt_rule → calibration → 输出格式 →
+    ``输入JSON：`` + payload。**改动这里会改变线上模型的行为**，所以函数既
+    不排序也不裁剪这段文本；字数统计另见 ``fast_prompt_sections``。
+    """
+    tech = tech or {}
+    news = news or {}
+    votes = [f"{s.get('name')}={s.get('vote')}（{s.get('reason','')}）"
+             for s in (tech.get("signals") or [])]
+    headlines = [str(h.get("title", ""))[:60]
+                 for h in (news.get("headlines") or [])[:6]]
+
+    # 只带最近 3 条：更早的结论对「今天怎么做」几乎没有信息量，却按条数线性吃 token
+    if isinstance(history, (list, tuple)):
+        history = list(history)[-3:]
+
+    payload = {
+        "代码": code, "名称": name, "类型": instrument_type,
+        "日期": analysis_date, "现价": price,
+        "技术综合评分": tech.get("score"), "技术摘要": tech.get("summary"),
+        "因子投票": votes,
+        "新闻情绪分": (news.get("score") if news.get("score") is not None
+                       else "未获取（没有新闻数据，不要当成中性偏正面）"),
+        "新闻摘要": news.get("summary"),
+        "近期标题": headlines,
+        "历史结论": history,
+    }
+    return (
+        _FAST_PROMPT_PREAMBLE
+        + prompt_rule
+        + calibration
+        + _FAST_PROMPT_OUTPUT_SPEC
+        + f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+
+
+# 段落起点：payload 里的顶层键按顺序出现，切出来的就是各段正文。
+# 「技术综合评分」之前算 system 段（指令 + 输出格式 + 输入JSON 的头部元信息），
+# 快速分析没有单独的资金流/持仓段。顺序必须与 build_fast_prompt 的 payload 一致。
+_FAST_PROMPT_SECTION_MARKERS = (
+    ("tech", '"技术综合评分": '),
+    ("news", '"新闻情绪分": '),
+    ("history", '"历史结论": '),
+)
+
+
+def fast_prompt_sections(prompt: str) -> dict:
+    """把 ``build_fast_prompt`` 的输出按段落拆成字符数，供用量台账看「哪段最贵」。
+
+    返回固定 6 个键（``system/tech/news/fund/position/history``）。各段之和
+    恒等于 ``len(prompt)``：system 段吃掉开头到「技术综合评分」之前的所有内容，
+    最后一段（history）吃到结尾，段间没有未归属的字符。
+
+    快速分析不单独取资金流和持仓（资金流并进了八因子投票，持仓不参与），
+    所以这两段恒为 0；保留键位是为了和深度分析的段落口径对齐。
+    """
+    from backend.engine.llm_usage import PROMPT_SECTION_KEYS
+    spans = []
+    cursor = 0
+    for key, marker in _FAST_PROMPT_SECTION_MARKERS:
+        idx = prompt.find(marker, cursor)
+        if idx < 0:      # 防御：prompt 不是本模块拼的（比如被截断）
+            continue
+        spans.append((key, idx))
+        cursor = idx
+
+    sections = {key: 0 for key in PROMPT_SECTION_KEYS}
+    if not prompt:
+        return sections
+    if not spans:
+        # 完全认不出标记：整份都算「指令/元信息」，宁可粗也不丢字数
+        sections["system"] = len(prompt)
+        return sections
+    # system 段 = 第一个 marker 之前的全部内容；之后每段从自己的 marker 到下一个
+    sections["system"] = spans[0][1]
+    for i, (key, start) in enumerate(spans):
+        end = spans[i + 1][1] if i + 1 < len(spans) else len(prompt)
+        sections[key] = max(0, end - start)
+    return sections
 
 
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
@@ -673,10 +805,6 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     except Exception:
         pass
 
-    votes = [f"{s.get('name')}={s.get('vote')}（{s.get('reason','')}）"
-             for s in (tech.get("signals") or [])]
-    headlines = [str(h.get("title", ""))[:60] for h in (news.get("headlines") or [])[:6]]
-
     # ── 4. 自己前几次的结论 ────────────────────────────────
     # 不带这个的话每次都是独立作答：实测 112 对相邻信号有 13 次买卖反转，
     # 6 次在 3 小时内，最短 16 分钟从「买入0.7」翻成「卖出0.85」。
@@ -686,49 +814,19 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         history = signal_history.for_prompt(code)
     except Exception as e:
         logger.debug("[快速分析] %s 取历史结论失败: %s", code, e)
-    # 只带最近 3 条：更早的结论对「今天怎么做」几乎没有信息量，却按条数线性吃 token
-    if isinstance(history, (list, tuple)):
-        history = list(history)[-3:]
 
-    payload = {
-        "代码": code, "名称": name, "类型": instrument_type,
-        "日期": analysis_date, "现价": price,
-        "技术综合评分": tech.get("score"), "技术摘要": tech.get("summary"),
-        "因子投票": votes,
-        "新闻情绪分": (news.get("score") if news.get("score") is not None
-                       else "未获取（没有新闻数据，不要当成中性偏正面）"),
-        "新闻摘要": news.get("summary"),
-        "近期标题": headlines,
-        "历史结论": history,
-    }
     from backend.engine.signal_history import PROMPT_RULE
-    prompt = (
-        "你是A股/ETF量化交易助手。下面是某标的的技术面因子投票与新闻面摘要，"
-        "请据此给出简明的操作建议。只能基于输入JSON判断，不得编造财报、内幕或未来涨跌。\n\n"
-        "判断原则：\n"
-        "1. 技术评分>0.6 且新闻无重大利空 → 可考虑买入；<0.4 或有重大利空 → 考虑卖出；其余持有。\n"
-        # 原来这条是「因子分歧大、数据缺失多时…倾向持有」。对照实验证明它是
-        # 唯一让结论卡死的因素：510880 评分 0.607，去掉它就从「持有」变「买入」，
-        # 去掉别的几条都没变化。
-        # 问题在于八个独立指标「有分歧」近乎恒真（RSRS 偏弱同时 EMA/Aroon
-        # 偏多是日常，不是异常），于是它等价于「永远倾向持有」。而且是重复
-        # 扣分：综合评分本身就是八因子加权，分歧大时评分自然靠近 0.5，
-        # 能越过 0.6 恰恰说明净效应已经明确偏多。
-        "2. 综合评分已经把因子之间的分歧计入了 —— 越过买入/卖出线就说明净效应"
-        "明确，不要再以「某某因子偏弱」「信号有分歧」为由否决它。只有**数据缺失**"
-        "（多个因子取不到值）时才降低置信度并倾向持有。\n"
-        "3. 这是快速巡检，不做深度基本面推演；理由要简短，但结论该给就给。\n"
-        + PROMPT_RULE
-        + _review_calibration() +
-        "\n严格返回一个JSON对象，不要输出解释或代码块：\n"
-        '{"action":"买入|卖出|持有","target_price":数字或null,'
-        '"confidence":0~1,"risk_score":0~1,"reasoning":"120字以内说明依据"}\n\n'
-        f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
+    prompt = build_fast_prompt(
+        code=code, name=name, instrument_type=instrument_type,
+        analysis_date=analysis_date, price=price, tech=tech, news=news,
+        history=history, calibration=_review_calibration(),
+        prompt_rule=PROMPT_RULE,
     )
+    prompt_sections = fast_prompt_sections(prompt)
 
     llm_cfg = get_llm_config()
     _set_env(llm_cfg)
-    decision, used_model, llm_err = _invoke_quick_llm(prompt, llm_cfg)
+    decision, used_model, llm_err = _invoke_quick_llm(prompt, llm_cfg, prompt_sections)
     if decision is None:
         logger.error(f"[快速分析] {code} LLM 失败: {llm_err}")
         return Signal(stock_code=code, instrument_type=_code_to_type(code),
@@ -754,7 +852,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             # 省掉一次 15.4s 的调用，但仍记一条用量：统计里要能区分「本该
             # 复核、因为结论是持有而跳过」与「压根没配第二模型」。
             _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second_skipped",
-                        0.0, len(prompt), 0, True)
+                        0.0, len(prompt), 0, True,
+                        prompt_sections=prompt_sections)
             reasoning += f"（{skip_reason}，第二模型复核不影响动作，已跳过）"
             logger.info("[快速分析] %s %s，跳过第二模型 %s 复核",
                         code, skip_reason, llm_cfg["quick_model2"])
@@ -770,7 +869,8 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                                   timeout=llm_cfg.get("second_timeout_s"),
                                   max_retries=0,
                                   default_headers=llm_cfg.get("extra_headers"))
-                a2, _ = _second_opinion(llm2, prompt, llm_cfg, action_map)
+                a2, _ = _second_opinion(llm2, prompt, llm_cfg, action_map,
+                                        prompt_sections)
                 if a2 == action:
                     confidence = min(confidence + 0.05, 1.0)
                     reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
@@ -868,11 +968,15 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
 QUICK_LLM_RETRY = 2          # 主模型尝试次数（含首次）
 
 
-def _invoke_quick_llm(prompt: str, llm_cfg: dict):
+def _invoke_quick_llm(prompt: str, llm_cfg: dict,
+                      prompt_sections: Optional[dict] = None):
     """调快速分析用的 LLM，返回 (决策 dict | None, 实际使用的模型, 错误文本)。
 
     重试策略：主模型 2 次 → 配了第二模型再退一次。全部失败才交出 None，
     由调用方写成「分析异常」。
+
+    ``prompt_sections`` 只用于记账（段落体积），不影响发给模型的内容；
+    重试时每次尝试都记同样一份分段，便于对比「同一个 prompt 试了几次」。
     """
     models = [llm_cfg["quick_model"]]
     second = llm_cfg.get("quick_model2")
@@ -906,7 +1010,8 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
             # 非法 action 再被 except 补记一条 ok=False，一次失败写两行用量。
             last_err = str(e)[:200]
             _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
-                        len(prompt), len(content), False, last_err)
+                        len(prompt), len(content), False, last_err,
+                        prompt_sections=prompt_sections)
             logger.warning("[快速分析] LLM 第 %d/%d 次尝试失败（模型 %s）: %s",
                            idx + 1, len(attempts), model, str(e)[:120])
             if _is_timeout_error(e):
@@ -922,7 +1027,8 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
             idx += 1
             continue
         _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
-                    len(prompt), len(content), True)
+                    len(prompt), len(content), True,
+                    prompt_sections=prompt_sections)
         if idx:
             logger.warning("[快速分析] LLM 第 %d/%d 次尝试成功（模型 %s）",
                            idx + 1, len(attempts), model)

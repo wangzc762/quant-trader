@@ -875,6 +875,12 @@ def _bollinger_signal(df):
     std = close.rolling(20).std()
     mid, upper, lower = ma.iloc[-1], (ma + 2 * std).iloc[-1], (ma - 2 * std).iloc[-1]
     price = close.iloc[-1]
+    # 波动为 0（横盘/停牌复牌首日）时上轨 == 下轨 == 中轨 == 现价，
+    # `price <= lower` 恒真，会把「没有任何方向信息」的空转行情投成最强多票。
+    # 布林带的语义是「偏离均值多少个标准差」，标准差为 0 就没有偏离可言。
+    std_last = std.iloc[-1]
+    if not (std_last > 0):
+        return _sig("布林线均值回归", 0, "价格波动为0，布林带无方向信息", round(price, 4))
     if price <= lower:
         return _sig("布林线均值回归", 1, "价格触及/跌破下轨，均值回归偏多", round(price, 4))
     if price >= upper:
@@ -898,6 +904,10 @@ def _ma_ema_signal(df):
 
 def _kdj_macd_signal(df):
     close, high, low = df["close"], df["high"], df["low"]
+    # 交叉判定要取 [-2]/[-1] 两根；只有 1 根时直接给中性，别让因子层抛 IndexError
+    #（生产有 len(df) < 35 的守卫，但因子函数不该依赖调用方兜底）。
+    if len(close) < 2:
+        return _sig("KDJ+MACD", 0, "K线不足两根，无法判定交叉")
     low_n = low.rolling(9).min()
     high_n = high.rolling(9).max()
     rsv = (close - low_n) / (high_n - low_n).replace(0, None) * 100
@@ -923,11 +933,22 @@ def _rsi_stochrsi_signal(df):
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rsi = 100 - 100 / (1 + gain / loss.replace(0, None))
+    # 单边上涨时 loss == 0：旧写法 replace(0, None) 会把 RSI 变成 NaN，
+    # vote 虽然中性，但 `value` 带着 NaN 落库/序列化（JSON 直接炸）。
+    # 语义上「区间内没有下跌」就是 RSI = 100；完全无波动（gain=loss=0）取 50。
+    rs = gain / loss
+    rsi = 100 - 100 / (1 + rs)
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
+    rsi = rsi.mask((loss == 0) & (gain == 0), 50.0)
     lowest = rsi.rolling(14).min()
     highest = rsi.rolling(14).max()
     stoch = (rsi - lowest) / (highest - lowest).replace(0, None)
     r, s = rsi.iloc[-1], stoch.iloc[-1]
+    # StochRSI 在「RSI 区间恒定」时同样是 NaN；给中性 0.5，别让后面比较误判。
+    if s != s:
+        s = 0.5
+    if r != r:  # 样本不足（rolling 窗口还没填满）→ 中性，不落 NaN
+        return _sig("RSI/StochRSI", 0, "RSI 样本不足")
     if r < 35 and s < 0.25:
         return _sig("RSI/StochRSI", 1, "RSI 与 StochRSI 处于低位，存在反弹条件", round(float(r), 2))
     if r > 70 and s > 0.8:
@@ -1022,7 +1043,14 @@ def _rsrs_signal(df):
     if len(slopes) < 30:
         return _sig("RSRS择时", 0, "RSRS 样本不足")
     arr = np.array(slopes[-60:])
-    z = (arr[-1] - arr.mean()) / (arr.std() or 1)
+    sd = float(arr.std())
+    mean_abs = abs(float(arr.mean()))
+    # 光滑趋势里 beta 是常数，窗口间只差浮点噪声（std ~1e-14），
+    # 直接除会把这串噪声放大成 z=3.9 的「强信号」（连单边下跌都能投 +0.8）。
+    # 用相对阈值判定「没有可比较的离散度」：此时标准分没有意义，给中性。
+    if sd <= 1e-6 * max(1.0, mean_abs):
+        return _sig("RSRS择时", 0, "RSRS 斜率离散度过小，标准分无意义", round(float(arr[-1]), 4))
+    z = (arr[-1] - arr.mean()) / sd
     if z > 0.7:
         return _sig("RSRS择时", 0.8, "RSRS 斜率标准分偏强", round(float(z), 2))
     if z < -0.7:

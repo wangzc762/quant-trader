@@ -18,8 +18,17 @@
         "prompt_tokens": int, "completion_tokens": int, "total_tokens": int,
         "ok": bool, "error": str | None,
         "created_at": str,        # UTC ISO-8601，统一毫秒精度
+        "prompt_sections": {      # 可选：按段落拆分的字符数，旧记录没有该字段
+            "system": int, "tech": int, "news": int,
+            "fund": int, "position": int, "history": int,
+        },
         ...                       # extra 中的非保留字段
     }
+
+``prompt_chars`` 是**整个提示词**（system + user）的字符数。快速分析只有一个
+拼好的 user prompt（指令段本身写在里面），所以 ``prompt_chars`` 就是它；
+``prompt_sections`` 把这份提示词按段落切开（见 ``PROMPT_SECTION_KEYS``），
+各段之和等于 ``prompt_chars`` —— 报表据此看「钱花在哪个段」。
 
 调用示例::
 
@@ -57,8 +66,12 @@ SHANGHAI = timezone(timedelta(hours=8))
 _RESERVED_FIELDS = frozenset({
     "model", "provider", "scene", "latency_ms", "prompt_chars",
     "completion_chars", "prompt_tokens", "completion_tokens", "total_tokens",
-    "ok", "error", "created_at",
+    "ok", "error", "created_at", "prompt_sections",
 })
+
+# prompt_sections 的合法段落键。顺序即报表展示顺序；快速分析没有单独取资金流 /
+# 持仓，所以这两段在快速分析里是 0（资金流并进了八因子投票段）。
+PROMPT_SECTION_KEYS = ("system", "tech", "news", "fund", "position", "history")
 
 
 def estimate_tokens(chars: int) -> int:
@@ -84,6 +97,20 @@ def _as_int(value) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _as_sections(value) -> dict:
+    """把 ``prompt_sections`` 归一化成固定键、非负 int 的 dict。
+
+    只接受 ``PROMPT_SECTION_KEYS`` 里的键：调用方多传的键（比如 ``meta``）会被
+    丢掉，避免报表口径被污染。有键时缺失的段补 0 —— 报表按段聚合时不用再判
+    None。非 dict / 空 dict（旧调用传 None 或 ``{}``）返回空 dict，调用方据此
+    不写该字段。
+    """
+    if not isinstance(value, dict) or not value:
+        return {}
+    return {key: max(0, _as_int(value.get(key)))
+            for key in PROMPT_SECTION_KEYS}
 
 
 def _as_text(value) -> str:
@@ -270,7 +297,8 @@ def _recent_failures(db, since: str) -> list[dict]:
 
 def record(model: str, provider: str, scene: str, latency_ms: int,
            prompt_chars: int, completion_chars: int, ok: bool = True,
-           error: str | None = None, extra: dict | None = None) -> None:
+           error: str | None = None, extra: dict | None = None,
+           prompt_sections: dict | None = None) -> None:
     """记录一次 LLM 调用。永不抛异常，也永不阻塞主流程。
 
     Args:
@@ -278,12 +306,16 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
         provider: 网关/供应商（如 ``opencode``）。
         scene: 调用场景标签（如 ``quick_analysis`` / ``deep_analysis``）。
         latency_ms: 本次调用耗时（毫秒）。
-        prompt_chars: 提示词字符数。
+        prompt_chars: 提示词**总**字符数（system + user）。
         completion_chars: 模型输出字符数（失败时通常为 0）。
         ok: 是否成功。
         error: 失败原因；成功时可为 ``None``。
         extra: 附加字段；值为 ``None`` / 空字符串的键会被丢弃，
             且不会覆盖本模块的保留字段。
+        prompt_sections: 可选，按段落拆分的字符数（键见
+            ``PROMPT_SECTION_KEYS``）。旧调用不传（或传空 dict）就**不写**
+            这个字段，历史文档结构保持不变；传了则缺失的段补 0、未知键丢弃、
+            负数归零。
 
     Mongo 不可用或写入失败时静默返回，仅记录 debug 日志。
     """
@@ -306,6 +338,9 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             "error": None if error is None else str(error),
             "created_at": _utc_iso(),
         }
+        sections = _as_sections(prompt_sections)
+        if sections:
+            doc["prompt_sections"] = sections
         if extra:
             for key, value in extra.items():
                 if not key or key in _RESERVED_FIELDS:
