@@ -2505,3 +2505,18 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **下一轮优先级**：①用 `--codes-file --filter-type` 把四窗口拆池结果固化成可复现命令（写进 HANDOFF）；②`candidate_days` 在 2024-11→2025-10 上跑一遍，回答「只有 15 笔是信号少还是额度卡住」；③`top_score` 口径（全可评最高分）在 `score_distribution` 里复用；④ETF 资金流成分股指标扩量（仍是最长的数据缺口）；⑤退市/停牌缺口清单。
 
+## 第 30 轮 · test（2026-11-03 17:33–17:40）真机验证：CLI 复现拆池 + `candidate_days` 回答「y2 为什么只有十几笔」
+
+- **CLI 复现拆池**（部署 `73550ff` 的 `backtest_pool.py`，真机命令）：
+  - `--codes-file /app/data/codes3y.txt --filter-type stock --start 2025-11-01 --end 2026-10-31` → **+14.50% / 基准 −14.35% / 超额 +28.85pp / 回撤 12.08% / Sharpe 0.994 / 17 笔**，与手跑逐位一致。
+  - `--filter-type etf` 同窗口 → **−12.45% / +1.90pp / 回撤 20.91% / 26 笔**，与手跑一致。`codes=` 在 `--out` JSON 里是 None（payload 没带这字段，输出摘要行里有），不影响口径，记为小瑕疵。
+- **`candidate_days` 真跑（y2：2024-11-01→2025-10-31，277 只，record_candidates=True）**：
+  - `status=done`、11 笔、+3.04%、**243 个交易日**；
+  - `passed>0` 只有 **7 天**，`passed>=3` 有 6 天，`sum_passed=89`、`sum_buyable=11`；
+  - `top_score`（只在有选股的日子有值）n=7，min 0.614 / p50 0.649 / max 0.687，**没有一天低于 0.6**；
+  - `days_clipped_by_quota=6`，单日最多 `passed=32` 只竞争 3 个槽位；样本 `2024-11-01 passed=25 buyable=3`。
+  - **读法**：其余 236 天 `passed=0/top_score=None` 是「满仓、选股段整天跳过」而不是「没信号」——worker 的注释里已写明这个限制。能观察到的是：有空槽的 7 天里信号是**刚好过线**（0.61–0.69），额度/槽位是硬约束（89 进 11）。
+- **口径差异（要跟进）**：同一 y2 窗口，早先混合池跑出 9 笔/+3.85%，这次 11 笔/+3.04%。两次用的代码版本与选池一致，差别只能来自 universe 顺序/平票 tie-break 或缓存命中顺序。**下一轮先做确定性检查**（同配置连跑两次，orders 序列化后比 hash），这是回测可信度的地基。
+- **全量**：`73550ff` 容器 `Ran 2344 tests / OK (skipped=24)`（本轮无新增代码）。
+- **下一轮优先级**：①回测确定性检查（同配置两次 orders 是否逐字节相同，不同就定位 tie-break/迭代序）；②`candidate_days` 增 `held`/`slots_free`（现有四键分不清「满仓跳过」与「没信号」）；③把 y1a/y3/ytd 的 `top_score` 分布与 0.60 线的距离做出来（决定阈值是否偏严的证据，不凭感觉调）；④ETF 资金流成分股扩量；⑤退市/停牌缺口清单。
+
