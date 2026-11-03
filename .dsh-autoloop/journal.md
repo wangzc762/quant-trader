@@ -2520,3 +2520,23 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - **全量**：`73550ff` 容器 `Ran 2344 tests / OK (skipped=24)`（本轮无新增代码）。
 - **下一轮优先级**：①回测确定性检查（同配置两次 orders 是否逐字节相同，不同就定位 tie-break/迭代序）；②`candidate_days` 增 `held`/`slots_free`（现有四键分不清「满仓跳过」与「没信号」）；③把 y1a/y3/ytd 的 `top_score` 分布与 0.60 线的距离做出来（决定阈值是否偏严的证据，不凭感觉调）；④ETF 资金流成分股扩量；⑤退市/停牌缺口清单。
 
+## 第 31 轮 · analyze（2026-11-03 17:40–17:50）找到「同池不同序 → 不同成交」的根因：排名平票按插入序决定
+
+**确定性实测（只读）**
+- 同一进程连跑两次 y2（277 只、2024-11→2025-10）：orders 的 sha1 前 16 位都是 `6b3ae40a4bdc82e7`，11 笔/+3.04%。
+- 换一个新进程再跑：仍是 `6b3ae40a4bdc82e7`、11 笔/+3.04% → **引擎本身确定**。
+
+**那 9 笔/+3.85% 从哪来**：翻出上一轮用的 `/app/data/r25_yearly.py`，它 `load_codes` 后做了 `rows.sort(key=lambda r: (-int(r["bars"]), r["code"]))`（按根数排序），而我这轮直接按 coverage CSV 行序。同一批 277 只、只是**顺序不同**，成交从 11 笔变成 9 笔。
+- 根因在 `backend/engine/backtest.py:251`：`scores.sort(key=lambda x: x[1], reverse=True)` —— Python 排序稳定，**平票时保留 universe 插入顺序**；`top_n` 截断在平票边界上就会选中不同标的。分数是浮点、平票并不罕见（同一批 ETF 在同一交易日可能同分）。
+- `backend/engine/screener.py` 也有同类隐患：`:1922 df.sort_values(["_buyable","score"])` 默认 quicksort 不稳定、无第三键；`:1056 rows.sort(key=_multi_round_sort_key, reverse=True)` 平票按输入序。
+
+**结论**：这不是「随机」，是「同一集合、不同输入序 → 不同结果」。回测读数必须可复现，所以要把平票的 tie-break 显式化（按代码升序），并在测试里锁死「打乱 universe 顺序结果不变」。
+
+**并行拆分（3 路，文件不相交）**
+- worker-a · `backend/engine/backtest.py` + `backend/tests/test_backtest_candidate_days.py` · ①`sort(key=lambda x: (-x[1], x[0]))` 显式 tie-break；②`candidate_days` 每条再补 `held`（当日持仓数）与 `slots_free`（空槽数）——现有四键分不清「满仓跳过」与「没信号」；③测试：打乱 universe 顺序两次 orders 逐字节相同、新键口径正确。
+- worker-b · `backend/engine/screener.py` + 新测试文件 `backend/tests/test_screener_ranking_stable.py` · 排名 tie-break 显式化：`:1922` 改 `sort_values(["_buyable","score","code"], ascending=[False,False,True], kind="mergesort")`（code 列不存在时先补），`:1056` 的排序键补 code 兜底；测试断言「打乱输入行序 → 排名与 `_pool_rank` 不变」。
+- worker-c · 新建 `backend/scripts/backtest_repeat.py` + `backend/tests/test_backtest_repeat.py` · 确定性体检 CLI：同配置跑 N 次（可选每次打乱 universe），把 orders 序列化后比 sha1，打印 `identical=True/False` 与差异首条；`--json` 输出；退出码 0/1。
+- 主代理（我）：部署后用 y2 的「文件名序 vs 按根数排序」两份代码清单各跑一次，验证 11 笔是否收敛为同一结果。
+
+**明确不做**：不改 0.60 阈值、不改风控参数、不碰数据扩容（等确定性修完，否则所有回测读数都不可复现）。
+
