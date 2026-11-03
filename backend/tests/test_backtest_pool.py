@@ -1,0 +1,373 @@
+"""`backend.scripts.backtest_pool` 的单元测试：不连 Mongo、不跑真回测。
+
+引擎只在 `pool._run_backtest()` 里延迟 import，所以这里可以安全地
+`mock.patch("backend.engine.backtest.BacktestEngine")`：既验证了 CLI 的退出码
+契约，也不会触碰引擎的 `get_config()` / `bar_store` / 行情缓存。
+"""
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from backend.scripts import backtest_pool as pool
+
+HEADER = "code,first,last,bars,tier\n"
+
+FULL_METRICS = {
+    "total_return": 29.88,
+    "benchmark_return": 11.61,
+    "excess_return": 18.27,
+    "max_drawdown": 26.58,
+    "sharpe": 0.644,
+    "total_trades": 60,
+    "skipped_no_data": 42,
+}
+FULL_LINE = ("收益 +29.88% | 基准 +11.61% | 超额 +18.27pp | 回撤 26.58% | "
+             "Sharpe 0.644 | 交易 60 笔 | 跳过 42")
+EMPTY_LINE = "收益 - | 基准 - | 超额 - | 回撤 - | Sharpe - | 交易 - | 跳过 -"
+
+
+def _write_csv(path, lines, header=HEADER, encoding="utf-8"):
+    with open(path, "w", encoding=encoding, newline="") as fh:
+        fh.write(header)
+        for line in lines:
+            fh.write(line + "\n")
+
+
+def _row(code, bars, tier="3y"):
+    return {"code": code, "first": "2015-01-05", "last": "2026-10-31",
+            "bars": bars, "tier": tier}
+
+
+def _run_cli(argv):
+    """跑 `main(argv)` 并把 stdout/stderr 收回来（`main` 返回 int，不抛 SystemExit）。"""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = pool.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class _TempDirCase(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="backtest-pool-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def path(self, name):
+        return os.path.join(self.tmpdir, name)
+
+
+class ParseCoverageTest(_TempDirCase):
+    def test_parses_rows_and_normalizes_code(self):
+        target = self.path("coverage.csv")
+        _write_csv(target, [
+            "600519.SH,2015-01-05,2026-10-31,2600,3y",
+            "000858,2025-11-03,2026-10-31,240,1y",
+        ])
+
+        rows = pool.parse_coverage_csv(target)
+
+        self.assertEqual(rows, [
+            {"code": "600519", "first": "2015-01-05", "last": "2026-10-31",
+             "bars": 2600, "tier": "3y"},
+            {"code": "000858", "first": "2025-11-03", "last": "2026-10-31",
+             "bars": 240, "tier": "1y"},
+        ])
+        self.assertIsInstance(rows[0]["code"], str)
+        self.assertIsInstance(rows[0]["bars"], int)
+
+    def test_reads_bom_csv_from_excel(self):
+        target = self.path("bom.csv")
+        _write_csv(target, ["600519,2015-01-05,2026-10-31,2600,3y"],
+                   encoding="utf-8-sig")
+
+        rows = pool.parse_coverage_csv(target)
+
+        self.assertEqual([r["code"] for r in rows], ["600519"])
+
+    def test_skips_rows_with_invalid_code(self):
+        target = self.path("dirty.csv")
+        _write_csv(target, [
+            "ABC,2015-01-05,2026-10-31,100,3y",
+            "1234567,2015-01-05,2026-10-31,100,3y",
+            "600519,2015-01-05,2026-10-31,2600,3y",
+        ])
+
+        rows = pool.parse_coverage_csv(target)
+
+        self.assertEqual([r["code"] for r in rows], ["600519"])
+
+    def test_missing_header_column_raises(self):
+        target = self.path("no_tier.csv")
+        _write_csv(target, ["600519,2015-01-05,2026-10-31,2600"],
+                   header="code,first,last,bars\n")
+
+        with self.assertRaises(pool.CoverageError) as ctx:
+            pool.parse_coverage_csv(target)
+
+        self.assertIn("tier", str(ctx.exception))
+
+    def test_missing_file_raises(self):
+        with self.assertRaises(pool.CoverageError) as ctx:
+            pool.parse_coverage_csv(self.path("nope.csv"))
+
+        self.assertIn("读不了", str(ctx.exception))
+
+    def test_empty_file_raises(self):
+        target = self.path("empty.csv")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            fh.write("")
+
+        with self.assertRaises(pool.CoverageError):
+            pool.parse_coverage_csv(target)
+
+
+class SelectCodesTest(unittest.TestCase):
+    def test_filters_3y_tier(self):
+        rows = [_row("600519", 100), _row("000858", 50, "1y"),
+                _row("300750", 10, "none")]
+
+        self.assertEqual(pool.select_codes(rows, tier="3y"), ["600519"])
+
+    def test_filters_1y_tier(self):
+        rows = [_row("600519", 100), _row("000858", 50, "1y"),
+                _row("300750", 10, "none")]
+
+        self.assertEqual(pool.select_codes(rows, tier="1y"), ["000858"])
+
+    def test_none_tier_matches_none_rows(self):
+        rows = [_row("600519", 100), _row("000858", 50, "1y"),
+                _row("300750", 10, "none")]
+
+        self.assertEqual(pool.select_codes(rows, tier="none"), ["300750"])
+
+    def test_all_keeps_every_tier(self):
+        rows = [_row("600519", 100), _row("000858", 50, "1y"),
+                _row("300750", 10, "none")]
+
+        self.assertEqual(pool.select_codes(rows, tier="all"),
+                         ["600519", "000858", "300750"])
+
+    def test_sorts_by_bars_desc_then_code_asc(self):
+        rows = [_row("600519", 100), _row("000001", 300), _row("600000", 100)]
+
+        self.assertEqual(pool.select_codes(rows, tier="3y"),
+                         ["000001", "600000", "600519"])
+
+    def test_limit_truncates_after_sort(self):
+        rows = [_row("600519", 10), _row("000001", 300), _row("600000", 200)]
+
+        self.assertEqual(pool.select_codes(rows, tier="3y", limit=2),
+                         ["000001", "600000"])
+
+    def test_dedupes_preserving_order(self):
+        rows = [
+            _row("600519", 10),
+            _row("600000", 20),
+            _row("600519.SH", 99),      # 同一只票的另一种写法，bars 更高应保留在前
+        ]
+
+        self.assertEqual(pool.select_codes(rows, tier="3y"), ["600519", "600000"])
+
+    def test_empty_result(self):
+        rows = [_row("600519", 100, "1y")]
+
+        self.assertEqual(pool.select_codes(rows, tier="none"), [])
+
+    def test_invalid_tier_raises(self):
+        with self.assertRaises(ValueError):
+            pool.select_codes([_row("600519", 100)], tier="2y")
+
+    def test_negative_limit_raises(self):
+        with self.assertRaises(ValueError):
+            pool.select_codes([_row("600519", 100)], limit=-1)
+
+
+class SummarizeTest(unittest.TestCase):
+    def test_full_metrics(self):
+        self.assertEqual(pool.summarize(FULL_METRICS), FULL_LINE)
+
+    def test_missing_benchmark_blank_spans_both(self):
+        metrics = {"total_return": 10.0, "benchmark_return": None,
+                   "excess_return": 3.0, "max_drawdown": 5.0}
+
+        line = pool.summarize(metrics)
+
+        self.assertEqual(
+            line,
+            "收益 +10.00% | 基准 - | 超额 - | 回撤 5.00% | "
+            "Sharpe - | 交易 - | 跳过 -")
+
+    def test_all_missing(self):
+        self.assertEqual(pool.summarize({}), EMPTY_LINE)
+        self.assertEqual(pool.summarize(None), EMPTY_LINE)
+
+    def test_contract_key_names(self):
+        metrics = {"sharpe_ratio": -1.2, "trade_count": 0}
+
+        line = pool.summarize(metrics)
+
+        self.assertIn("Sharpe -1.200", line)
+        self.assertIn("交易 0 笔", line)
+
+    def test_negative_return_keeps_sign(self):
+        self.assertIn("收益 -5.20%", pool.summarize({"total_return": -5.2}))
+
+
+class CliTest(_TempDirCase):
+    def _coverage(self, lines=None):
+        target = self.path("coverage.csv")
+        _write_csv(target, lines if lines is not None else [
+            "600519,2015-01-05,2026-10-31,2600,3y",
+            "000858,2013-01-04,2026-10-31,3000,3y",
+        ])
+        return target
+
+    def _argv(self, *extra):
+        return ["--coverage", self._coverage(), "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def test_bad_tier_returns_2(self):
+        rc, out, err = _run_cli(["--tier", "2y"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--tier", err)
+
+    def test_negative_limit_returns_2(self):
+        rc, _, err = _run_cli(["--limit", "-1"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--limit", err)
+
+    def test_bad_date_returns_2(self):
+        rc, _, err = _run_cli(["--start", "2023/11/01"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--start", err)
+
+    def test_argparse_type_error_returns_2(self):
+        rc, _, err = _run_cli(["--limit", "abc"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid int value", err)
+
+    def test_missing_coverage_returns_2(self):
+        rc, _, err = _run_cli(["--coverage", self.path("nope.csv")])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("读不了", err)
+
+    def test_empty_selection_returns_2(self):
+        target = self.path("only_1y.csv")
+        _write_csv(target, ["000858,2025-11-03,2026-10-31,240,1y"])
+
+        rc, _, err = _run_cli(["--coverage", target, "--tier", "3y"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("tier=3y", err)
+
+    def test_engine_exception_returns_1(self):
+        out_path = self.path("out.json")
+        with mock.patch("backend.engine.backtest.BacktestEngine",
+                        side_effect=RuntimeError("boom")):
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 1)
+        self.assertIn("boom", err)
+        self.assertIn("回测引擎异常", err)
+        self.assertFalse(os.path.exists(out_path))
+
+    def test_status_not_done_returns_1(self):
+        fake = {"status": "error", "error": "无交易日数据",
+                "metrics": {}, "orders": [], "nav_curve": []}
+        out_path = self.path("out.json")
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 1)
+        self.assertIn("无交易日数据", err)
+        self.assertIn("status='error'", err)
+        self.assertFalse(os.path.exists(out_path))
+
+    def test_non_dict_result_returns_1(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = ["not", "a", "dict"]
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 1)
+        self.assertIn("不是 dict", err)
+
+    def test_success_writes_json_with_defaults(self):
+        out_path = self.path("out.json")
+        fake = {
+            "status": "done",
+            "config": {"universe": ["000858", "600519"]},
+            "metrics": dict(FULL_METRICS),
+            "orders": [{"date": "2024-01-02", "code": "600519",
+                        "action": "买入", "price": 10.0, "quantity": 100,
+                        "amount": 1000.0, "score": 0.8, "features": {}}],
+            "nav_curve": [{"date": "2024-01-02", "nav": 1.0}],
+        }
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, out, _ = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0)
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(sorted(payload), ["config", "metrics", "nav_curve", "orders"])
+        self.assertEqual(payload["metrics"], FULL_METRICS)
+        self.assertEqual(payload["orders"], fake["orders"])
+        self.assertEqual(payload["nav_curve"], fake["nav_curve"])
+
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["universe"], ["000858", "600519"])
+        self.assertEqual(cfg["start_date"], "2023-11-01")
+        self.assertEqual(cfg["end_date"], "2026-10-31")
+        self.assertEqual(cfg["initial_cash"], 100000.0)
+        self.assertEqual(cfg["top_n"], 3)
+        self.assertEqual(cfg["risk_overrides"], {"max_stocks": 5})
+        eng_cls.return_value.run.assert_called_once_with(
+            "pool-3y-2023-11-01-2026-10-31")
+
+        lines = out.strip().splitlines()
+        self.assertEqual(lines, [FULL_LINE, f"codes=2 out={out_path}"])
+
+    def test_success_wires_cli_options(self):
+        out_path = self.path("out.json")
+        fake = {"status": "done", "config": {}, "metrics": {},
+                "orders": [], "nav_curve": []}
+        argv = ["--coverage", self._coverage(), "--out", out_path, "--quiet",
+                "--tier", "all", "--limit", "1", "--start", "2024-01-01",
+                "--end", "2024-12-31", "--cash", "250000", "--top-n", "2",
+                "--max-stocks", "4"]
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, out, err = _run_cli(argv)
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["universe"], ["000858"])       # 3000 根 > 2600 根，limit=1
+        self.assertEqual(cfg["initial_cash"], 250000.0)
+        self.assertEqual(cfg["top_n"], 2)
+        self.assertEqual(cfg["risk_overrides"], {"max_stocks": 4})
+        eng_cls.return_value.run.assert_called_once_with(
+            "pool-all-2024-01-01-2024-12-31")
+        self.assertEqual(out.strip().splitlines()[-1],
+                         f"codes=1 out={out_path}")
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(sorted(payload), ["config", "metrics", "nav_curve", "orders"])
+        self.assertEqual(payload["metrics"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -212,6 +212,7 @@
                       <span>{{ c.name }}</span>
                       <span class="m-only num">{{ fmtPrice(c.price, digitsOf(c.code)) }} · {{ c.pct_chg != null ? fmtSignedPct(c.pct_chg / 100) : '-' }}</span>
                       <span class="tag tag-hold">{{ typeLabel(c.instrument_type) }}</span>
+                      <span v-if="c.qbot_evaluable === false" class="tag tag-block" data-tip="K 线不足，本期未做完整复核；分数按中性处理，不参与推荐">数据不足<span v-if="dataGapLabel(c)">（{{ dataGapLabel(c) }}）</span></span>
                       <span class="detail-hint">↑ / ↓ 切换候选 · Esc 收起</span>
                     </div>
                     <p class="reason">{{ c.recommend_reason || '暂无推荐理由' }}</p>
@@ -672,6 +673,14 @@ function typeLabel(t) {
   if (t === 'etf_sector') return '行业ETF'
   if (t === 'stock') return '股票'
   return t || '标的'
+}
+
+// 数据不足标签的括注：仅在 qbot_evaluable === false 时调用；
+// data_gap 只认「非空字符串且不是 nan」，null/空串/"nan" 都不括注
+function dataGapLabel(c) {
+  if (c.qbot_evaluable !== false) return ''
+  const gap = typeof c.data_gap === 'string' ? c.data_gap.trim() : ''
+  return gap && gap.toLowerCase() !== 'nan' ? gap : ''
 }
 
 function factorScores(c) {

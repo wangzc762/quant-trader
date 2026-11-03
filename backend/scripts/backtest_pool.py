@@ -1,0 +1,405 @@
+"""回测池 CLI：从覆盖清单挑一批代码，跑一次回测，把结果落成 JSON。
+
+为什么需要它
+------------
+`universe_coverage.py` 只回答「谁有足够 K 线」，回答不了「这批标的跑出来什么」。
+过去验证一个股票池，得临时敲一段 `python -c` 拼 config、调 `BacktestEngine`、
+再把结果手动存下来 —— 每次口径都不一样，两次结果也没法对比。
+
+本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
+`BacktestEngine(config)` → `run(task_id)` → 写
+`{"config", "metrics", "orders", "nav_curve"}`。回测逻辑一律不在这里实现，
+真正的引擎是 `backend/engine/backtest.py`。
+
+分层
+----
+- `parse_coverage_csv` / `select_codes` / `summarize` 是纯函数：不触库、不 import
+  引擎，单测直接调；
+- 引擎只在 `_run_backtest()` 里延迟 import —— 这样 `--help`、参数校验、CSV 解析
+  都不会把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这一个入口。
+
+跑法
+----
+    python -m backend.scripts.backtest_pool --coverage coverage.csv
+    python -m backend.scripts.backtest_pool --tier all --limit 20 --cash 200000
+    python -m backend.scripts.backtest_pool --tier 1y --out pool_1y.json --quiet
+
+退出码：0 正常；2 参数/覆盖清单/空代码列表；1 引擎异常或 status != "done"。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import logging
+import re
+import sys
+from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+# 与 universe_coverage.py 的分档保持同一套字面量；`all` 是本脚本额外加的「不筛」。
+TIERS = ("3y", "1y", "all", "none")
+CSV_FIELDS = ("code", "first", "last", "bars", "tier")
+
+DEFAULT_COVERAGE = "coverage.csv"
+DEFAULT_OUT = "backtest_pool.json"
+DEFAULT_START = "2023-11-01"
+DEFAULT_END = "2026-10-31"
+DEFAULT_CASH = 100_000.0
+DEFAULT_TOP_N = 3
+DEFAULT_MAX_STOCKS = 5
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CODE_RE = re.compile(r"^\d{6}$")
+
+
+class CoverageError(Exception):
+    """覆盖清单读取失败：文件不存在、不是 UTF-8、表头不全。"""
+
+
+# ── 小工具 ──────────────────────────────────────────────────────────────────
+
+def _cell(value) -> str:
+    """单元格转字符串并去空白；None 变空串（不写 "None"）。"""
+    return "" if value is None else str(value).strip()
+
+
+def _as_int(value, default: int = 0) -> int:
+    """条数转 int。兼容 "700" / "700.0" / 脏值；脏值退回 default。"""
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_code(raw) -> str | None:
+    """`600519.SH` → `600519`；`858`（Excel 吃掉前导零）→ `000858`。
+
+    只接受「补零后恰好 6 位数字」：7 位以上或含字母的一律 None，由调用方决定
+    是跳过还是报错 —— 把 1234567 静默截成 123456 只会让回测跑在另一只票上。
+    `universe_coverage._norm_code` 刻意不补零（那是对用户输入的严格校验），
+    这里面对的是 Excel 导出的 CSV，补零才是对的。
+    """
+    text = _cell(raw).split(".", 1)[0].strip()
+    if text.isdigit() and len(text) < 6:
+        text = text.zfill(6)
+    return text if _CODE_RE.match(text) else None
+
+
+# ── 纯函数：读清单 / 选代码 / 摘要 ──────────────────────────────────────────
+
+def parse_coverage_csv(path: str) -> list[dict]:
+    """读 `universe_coverage.py` 产出的 CSV，返回行 dict 列表。
+
+    表头必须包含 `code,first,last,bars,tier`（顺序不限、大小写不敏感），缺一列
+    就抛 `CoverageError` —— 缺列时静默当成空值，会把「tier 没导出来」误读成
+    「一只都选不出来」，比直接报错更难查。code 统一成 6 位字符串；`bars` 转
+    int；`tier` 转小写。code 不合法的数据行只记 warning 并跳过（单行脏数据
+    不该让整批回测跑不起来）。
+
+    编码用 `utf-8-sig`：Excel 另存的 CSV 带 BOM，用 utf-8 读会把首列读成
+    `\\ufeffcode`，然后表头检查失败。
+    """
+    try:
+        fh = open(path, "r", encoding="utf-8-sig", newline="")
+    except OSError as exc:
+        raise CoverageError(f"读不了覆盖清单 {path}：{exc}") from exc
+
+    rows: list[dict] = []
+    try:
+        with fh:
+            reader = csv.DictReader(fh)
+            fields = [_cell(name).lower() for name in (reader.fieldnames or [])]
+            missing = [name for name in CSV_FIELDS if name not in fields]
+            if missing:
+                raise CoverageError(
+                    f"覆盖清单表头不全 {path}：缺 {','.join(missing)}"
+                    f"（需要 {','.join(CSV_FIELDS)}，实际 {reader.fieldnames or []}）")
+
+            for lineno, raw in enumerate(reader, start=2):
+                # 表头大小写/空格可能不标准，这里按归一化后的键取值。
+                row = {_cell(key).lower(): value for key, value in raw.items()}
+                code = _norm_code(row.get("code"))
+                if code is None:
+                    logger.warning("%s 第 %d 行 code 不合法，已跳过：%r",
+                                   path, lineno, raw.get("code"))
+                    continue
+                rows.append({
+                    "code": code,
+                    "first": _cell(row.get("first")),
+                    "last": _cell(row.get("last")),
+                    "bars": _as_int(row.get("bars")),
+                    "tier": _cell(row.get("tier")).lower(),
+                })
+    except UnicodeDecodeError as exc:
+        raise CoverageError(f"覆盖清单不是合法 UTF-8：{path}（{exc}）") from exc
+    return rows
+
+
+def select_codes(rows, tier: str = "3y", limit: int = 0) -> list[str]:
+    """按档位挑代码：过滤 → bars 降序 / code 升序 → 去重保序 → 截断。
+
+    - `tier` 为 `3y` / `1y` / `none` 时按 `tier` 列精确匹配；`all` 不筛；
+    - `limit > 0` 时只留前 N 只（`0` 表示不截断，负数视为参数错误）；
+    - 去重放在截断之前：同一代码的重复行不该白占 `limit` 名额；排序已按 bars
+      降序，保留的是同代码里 bars 最多的那一行对应的位置。
+    """
+    tier = _cell(tier).lower()
+    if tier not in TIERS:
+        raise ValueError(f"tier 只能是 {'/'.join(TIERS)}，收到 {tier!r}")
+    try:
+        limit = int(limit or 0)
+    except (TypeError, ValueError):
+        raise ValueError(f"limit 必须是整数，收到 {limit!r}") from None
+    if limit < 0:
+        raise ValueError("limit 不能为负")
+
+    picked = [
+        row for row in (rows or ())
+        if tier == "all" or _cell(row.get("tier")).lower() == tier
+    ]
+    # code 作次级键：同 bars 的行顺序稳定，两次导出可直接 diff。
+    picked.sort(key=lambda row: (-_as_int(row.get("bars")), _cell(row.get("code"))))
+
+    codes: list[str] = []
+    seen: set[str] = set()
+    for row in picked:
+        code = _norm_code(row.get("code"))
+        if code is None or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+
+    return codes[:limit] if limit else codes
+
+
+def _pick(metrics: dict, *names):
+    """按顺序取第一个存在的键；不存在或值为 None 都返回 None。"""
+    for name in names:
+        if name in metrics:
+            return metrics.get(name)
+    return None
+
+
+def _fmt_pct(value, unit: str = "%") -> str:
+    """带符号百分数：`+29.88%` / `-5.20%`；缺值写 `-`。"""
+    if value is None:
+        return "-"
+    try:
+        return f"{float(value):+.2f}{unit}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_drawdown(value) -> str:
+    """回撤只讲幅度，不带正负号；缺值写 `-`。"""
+    if value is None:
+        return "-"
+    try:
+        return f"{abs(float(value)):.2f}%"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_num(value, digits: int) -> str:
+    if value is None:
+        return "-"
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _fmt_int(value) -> str:
+    if value is None:
+        return "-"
+    try:
+        return str(int(float(value)))
+    except (TypeError, ValueError):
+        return "-"
+
+
+def _segment(label: str, text: str, unit: str = "") -> str:
+    """拼一段摘要；占位符 `-` 后面不再挂单位（写 `交易 - 笔` 很怪）。"""
+    return f"{label} {text}{unit if text != '-' else ''}"
+
+
+def summarize(metrics) -> str:
+    """一行摘要，例如：
+
+    `收益 +29.88% | 基准 +11.61% | 超额 +18.27pp | 回撤 26.58% | Sharpe 0.644 |
+    交易 60 笔 | 跳过 42`
+
+    缺键/None 一律写 `-`；`benchmark_return` 为 None 时基准与超额都写 `-`
+    （没有基准就没有超额，单给一个超额数只会误导）。Sharpe 与交易笔数同时
+    兼容引擎实际字段（`sharpe` / `total_trades`）和契约名（`sharpe_ratio` /
+    `trade_count`）—— `backend/engine/backtest.py::_calc_metrics` 返回的是前者。
+    """
+    if not isinstance(metrics, dict):
+        metrics = {}
+
+    bench_raw = _pick(metrics, "benchmark_return")
+    bench = _fmt_pct(bench_raw)
+    excess = "-" if bench_raw is None else _fmt_pct(_pick(metrics, "excess_return"), "pp")
+
+    return " | ".join([
+        _segment("收益", _fmt_pct(_pick(metrics, "total_return"))),
+        _segment("基准", bench),
+        _segment("超额", excess),
+        _segment("回撤", _fmt_drawdown(_pick(metrics, "max_drawdown"))),
+        _segment("Sharpe", _fmt_num(_pick(metrics, "sharpe_ratio", "sharpe"), 3)),
+        _segment("交易", _fmt_int(_pick(metrics, "trade_count", "total_trades")), " 笔"),
+        _segment("跳过", _fmt_int(_pick(metrics, "skipped_no_data"))),
+    ])
+
+
+# ── 引擎调用点 ──────────────────────────────────────────────────────────────
+
+def _run_backtest(config: dict, task_id: str) -> dict:
+    """唯一的引擎入口：延迟 import，测试在这一层打桩就不用碰 Mongo/行情库。"""
+    from backend.engine.backtest import BacktestEngine
+
+    return BacktestEngine(config).run(task_id)
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.scripts.backtest_pool",
+        description="按覆盖清单里的档位挑代码，跑一次回测并把结果写成 JSON。",
+        epilog="示例：python -m backend.scripts.backtest_pool --tier all --limit 20",
+    )
+    parser.add_argument("--coverage", default=DEFAULT_COVERAGE, metavar="PATH",
+                        help=f"universe_coverage.py 产出的 CSV（默认 {DEFAULT_COVERAGE}）")
+    parser.add_argument("--tier", default="3y",
+                        help=f"档位：{'/'.join(TIERS)}（默认 3y）")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="最多取 N 只（0 = 不截断）")
+    parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
+                        help=f"回测起始日（默认 {DEFAULT_START}）")
+    parser.add_argument("--end", default=DEFAULT_END, metavar="YYYY-MM-DD",
+                        help=f"回测结束日（默认 {DEFAULT_END}）")
+    parser.add_argument("--cash", type=float, default=DEFAULT_CASH,
+                        help=f"初始资金（默认 {DEFAULT_CASH:.0f}）")
+    parser.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, metavar="N",
+                        help=f"每日最多持仓只数，传给引擎 top_n（默认 {DEFAULT_TOP_N}）")
+    parser.add_argument("--max-stocks", type=int, default=DEFAULT_MAX_STOCKS, metavar="N",
+                        help=f"风控上限，传给 risk_overrides.max_stocks（默认 {DEFAULT_MAX_STOCKS}）")
+    parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
+                        help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
+    parser.add_argument("--quiet", action="store_true",
+                        help="只打必要输出（日志压到 WARNING）")
+    return parser
+
+
+def _fail(message: str) -> int:
+    """致命错误：stderr + 退出码 2（参数/清单/空代码列表都走这里）。"""
+    print(f"错误：{message}", file=sys.stderr)
+    return 2
+
+
+def _validate_args(args) -> str | None:
+    """语义校验，返回错误文本；None 表示通过。
+
+    不在 argparse 里用 `choices` / 自定义 type：那会抛 `SystemExit`，而 `main()`
+    的契约是**返回**退出码，调用方（测试、脚本）拿到的应该是一个 int。
+    """
+    tier = _cell(args.tier).lower()
+    if tier not in TIERS:
+        return f"--tier 只能是 {'/'.join(TIERS)}，收到 {args.tier!r}"
+    if args.limit < 0:
+        return "--limit 不能为负"
+    if args.top_n < 1:
+        return "--top-n 必须 ≥ 1"
+    if args.max_stocks < 1:
+        return "--max-stocks 必须 ≥ 1"
+    if not args.cash > 0:
+        return f"--cash 必须 > 0，收到 {args.cash!r}"
+    for label, value in (("--start", args.start), ("--end", args.end)):
+        text = _cell(value)
+        if not _DATE_RE.match(text):
+            return f"{label} 需要 YYYY-MM-DD，收到 {value!r}"
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            return f"{label} 不是合法日期：{value!r}"
+    if _cell(args.start) > _cell(args.end):
+        return f"--start {args.start} 晚于 --end {args.end}"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # argparse 自己已经打过 usage/错误：`--help` 是 0，类型错误（如 --limit abc）
+        # 是 2。转成返回值，`main(argv)` 的契约就始终是「返回 int」而不是抛异常。
+        return 0 if not exc.code else 2
+    logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    problem = _validate_args(args)
+    if problem is not None:
+        return _fail(problem)
+
+    tier = _cell(args.tier).lower()
+    try:
+        rows = parse_coverage_csv(args.coverage)
+    except CoverageError as exc:
+        return _fail(str(exc))
+
+    try:
+        codes = select_codes(rows, tier=tier, limit=args.limit)
+    except ValueError as exc:                       # 理论上已被 _validate_args 挡住
+        return _fail(str(exc))
+    if not codes:
+        return _fail(f"覆盖清单 {args.coverage} 在 tier={tier} 下没有可用代码")
+
+    config = {
+        "universe": codes,
+        "start_date": _cell(args.start),
+        "end_date": _cell(args.end),
+        "initial_cash": float(args.cash),
+        "top_n": int(args.top_n),
+        "risk_overrides": {"max_stocks": int(args.max_stocks)},
+    }
+    task_id = f"pool-{tier}-{config['start_date']}-{config['end_date']}"
+
+    try:
+        result = _run_backtest(config, task_id)
+    except Exception as exc:                        # noqa: BLE001 - 必须原样报出来
+        print(f"错误：回测引擎异常（task_id={task_id}）：{exc}", file=sys.stderr)
+        logger.debug("回测异常详情", exc_info=True)
+        return 1
+
+    if not isinstance(result, dict):
+        print(f"错误：回测引擎返回了 {type(result).__name__}，不是 dict", file=sys.stderr)
+        return 1
+
+    status = result.get("status")
+    if status != "done":
+        detail = _cell(result.get("error")) or "（引擎未给出错误信息）"
+        print(f"错误：回测未完成（status={status!r}）：{detail}", file=sys.stderr)
+        return 1
+
+    payload = {key: result.get(key) for key in ("config", "metrics", "orders", "nav_curve")}
+    try:
+        with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    except OSError as exc:
+        print(f"错误：写不了 --out {args.out}：{exc}", file=sys.stderr)
+        return 1
+
+    print(summarize(result.get("metrics")))
+    print(f"codes={len(codes)} out={args.out}")
+    logger.info("回测池完成：tier=%s codes=%d task_id=%s out=%s",
+                tier, len(codes), task_id, args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
