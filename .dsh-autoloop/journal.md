@@ -1961,3 +1961,13 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 实测（容器内，真实模型）：600519 快速分析 action=HOLD / conf 0.58 / 25.3s；**prompt 2194 字**（改前同标的 2536 字，-13.5%）；`token_usage` 首次落库两条：deepseek-v4.1-flash（ok、4.25s、1372 prompt token 估算）、qwen3.8-max（失败、21s、0 completion）。这直接暴露「快速分析在主模型失败时会先白等 20 秒」——下一轮优先级。
 - 测试：容器全量 `Ran 1969 tests / OK (skipped=24)`；本机受影响套件 39 条全绿。提交 `f681826`、`00ec556`，已部署 backend+scheduler（00ec556）。
 - 下一轮优先级：①`fast_quick` 主模型失败时缩短超时/直接走 fallback（现在白等 ~21s）；②深分析 prompt 的历史结论同样收窄并量化（`analyze_stock` 路径的 prompt 目前没计量字符数）；③`evaluate_symbol` 在选股链路里被重复调用是否还有残留（用 `_EVAL_CACHE` 命中率统计验证）；④新闻冷启动 6.6s 的首次命中仍慢，考虑预热。
+
+
+## 新目标第 2 轮 · test（2026-11-03 10:5x）
+
+- 补两条缓存边界用例并顺手改了一处真实行为：超上限时先清过期、仍超标就整表清空，然后**把刚算出来的那条补回缓存**（原来清表会把刚算的结果一起丢掉，等于每次超限都白算一次）。
+- `backend/tests/test_eval_cache.py` 7 条全绿（新增「条目数不超过上限」「被淘汰的必须重算」「清表后保留最新且命中」）。
+- 容器全量：`Ran 1971 tests in 101.9s / OK (skipped=24)`；镜像 `ee2efc1`，quant-backend / quant-scheduler 已重建并 healthy。
+- 真实调用留证（上一轮同一次）：`token_usage` 首次落库两条 —— deepseek-v4.1-flash（快路径、4.25s、1372 prompt token 估算、ok）、qwen3.8-max（21s、0 completion、失败）。**主模型失败时白等 21 秒**是下一轮要修的第一件事：`backend/engine/analyst.py` 构造 `ChatOpenAI` 时没有传超时，走的是 SDK 默认值。
+- 另一处待办（需证据再动）：`evaluate_symbol` 缓存命中率没有统计，无法证明「选股算一遍、分析又算一遍」已经闭环 —— 下一轮在 debug 日志外加进程内计数（hits/misses），并让盘前任务结束把命中率写进 summary。
+- 下一轮优先级：①`ChatOpenAI(..., timeout=…)` 显式设超时 + 快速分析失败立即 fallback（现有 2 次重试改为 1 次或按错误类型短路）；②深分析路径的 prompt 字符/token 也接 `llm_usage`（目前只有快速路径有数）；③`evaluate_symbol` 命中率计数；④新闻冷启动 6.6s 的预热（盘前 08:20 预取候选新闻打分）。
