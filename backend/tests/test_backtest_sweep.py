@@ -14,6 +14,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+from backend.engine import instrument_kind
 from backend.scripts import backtest_sweep as sweep
 
 FULL_METRICS = {
@@ -416,6 +417,8 @@ class CliTest(_SweepTempDirCase):
             "max_hold_days": [0],
             "filter_type": "all",
             "limit": 0,
+            "sample_size": 0,
+            "sample_seed": 7,
         })
 
     def test_csv_header_order_and_exit_reasons(self):
@@ -592,6 +595,204 @@ class CliTest(_SweepTempDirCase):
 
         self.assertEqual(rc, 2)
         self.assertIn("写不了 --json", err)
+
+
+# ── 确定性抽样 ──────────────────────────────────────────────────────────────
+
+# 50 只纯股票代码（60xxxx），用于 `sample_codes` 的确定性断言。
+SAMPLE_POOL = [f"{600000 + index:06d}" for index in range(50)]
+
+# CLI 抽样用例的清单：14 只（7 股票 + 7 ETF），文件序刻意不是字典序 ——
+# `--limit` 的旧语义依赖文件序，抽样必须证明自己已经摆脱了它。
+MIXED_CODES = (
+    "300750", "510300", "600519", "159915", "000858", "512880", "601318",
+    "588000", "600036", "560010", "000001", "518880", "002594", "515050",
+)
+
+
+class SampleCodesTest(unittest.TestCase):
+    """`sample_codes`：排序 → Random(seed).sample → 再排序。"""
+
+    def test_same_seed_twice_is_identical_and_sorted(self):
+        first = sweep.sample_codes(SAMPLE_POOL, 10, 7)
+        second = sweep.sample_codes(SAMPLE_POOL, 10, 7)
+
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 10)
+        self.assertEqual(first, sorted(first))
+
+    def test_same_seed_ignores_file_order(self):
+        self.assertEqual(sweep.sample_codes(list(reversed(SAMPLE_POOL)), 10, 7),
+                         sweep.sample_codes(SAMPLE_POOL, 10, 7))
+
+    def test_different_seeds_give_different_samples(self):
+        self.assertNotEqual(sweep.sample_codes(SAMPLE_POOL, 10, 7),
+                            sweep.sample_codes(SAMPLE_POOL, 10, 8))
+
+    def test_default_seed_is_seven(self):
+        self.assertEqual(sweep.sample_codes(SAMPLE_POOL, 10),
+                         sweep.sample_codes(SAMPLE_POOL, 10, 7))
+
+    def test_zero_size_returns_full_sorted_list(self):
+        self.assertEqual(sweep.sample_codes(SAMPLE_POOL, 0), sorted(SAMPLE_POOL))
+
+    def test_negative_size_returns_full_sorted_list(self):
+        self.assertEqual(sweep.sample_codes(SAMPLE_POOL, -5), sorted(SAMPLE_POOL))
+
+    def test_size_at_or_above_universe_returns_everything(self):
+        self.assertEqual(sweep.sample_codes(SAMPLE_POOL, len(SAMPLE_POOL)),
+                         sorted(SAMPLE_POOL))
+        self.assertEqual(sweep.sample_codes(SAMPLE_POOL, len(SAMPLE_POOL) + 10),
+                         sorted(SAMPLE_POOL))
+
+    def test_empty_pool(self):
+        self.assertEqual(sweep.sample_codes([], 5), [])
+        self.assertEqual(sweep.sample_codes(None, 5), [])
+
+    def test_sample_is_a_subset_of_the_pool(self):
+        picked = sweep.sample_codes(SAMPLE_POOL, 10, 7)
+
+        self.assertEqual(len(set(picked)), 10)
+        self.assertTrue(set(picked) <= set(SAMPLE_POOL))
+
+    def test_input_is_not_mutated(self):
+        before = list(SAMPLE_POOL)
+
+        sweep.sample_codes(SAMPLE_POOL, 10, 7)
+
+        self.assertEqual(SAMPLE_POOL, before)
+
+
+class CliSampleTest(_SweepTempDirCase):
+    """`--sample-size/--sample-seed` 的 CLI 契约（引擎打桩，不跑真回测）。"""
+
+    def _codes(self):
+        return self.codes_file(MIXED_CODES)
+
+    def test_sampled_universe_passed_to_engine(self):
+        calls = []
+        _install_engine(self, _metrics_for_sweep, calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(),
+            "--sample-size", "5", "--sample-seed", "7", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        expected = sweep.sample_codes(MIXED_CODES, 5, 7)
+        self.assertEqual(len(expected), 5)
+        self.assertTrue(calls)                        # 网格跑过，每格 universe 一致
+        for _, config in calls:
+            self.assertEqual(config["universe"], expected)
+
+    def test_limit_truncates_sorted_codes_before_sampling(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(), "--limit", "6",
+            "--sample-size", "3", "--sample-seed", "7", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        documented = sweep.sample_codes(sorted(MIXED_CODES)[:6], 3, 7)
+        legacy_order = sweep.sample_codes(MIXED_CODES[:6], 3, 7)
+        self.assertEqual(calls[0][1]["universe"], documented)
+        # 文件序先截会得到另一批代码：文档里的顺序（先排序再截断）确实生效了。
+        self.assertNotEqual(documented, legacy_order)
+
+    def test_json_config_records_sample_fields(self):
+        json_path = self.path(os.path.join("nested", "sweep.json"))
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(), "--limit", "6",
+            "--sample-size", "3", "--sample-seed", "11",
+            "--json", json_path, "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        with open(json_path, "r", encoding="utf-8") as fh:
+            config = json.load(fh)["config"]
+
+        self.assertEqual(config["universe"],
+                         sweep.sample_codes(sorted(MIXED_CODES)[:6], 3, 11))
+        self.assertEqual(config["sample_size"], 3)
+        self.assertEqual(config["sample_seed"], 11)
+        self.assertEqual(config["filter_type"], "all")
+        self.assertEqual(config["limit"], 6)
+
+    def test_limit_alone_warns_on_stderr(self):
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli(["--codes-file", self._codes(), "--limit", "2"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err.count(sweep.SAMPLE_LIMIT_WARNING), 1)
+
+    def test_no_warning_when_sampling(self):
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(), "--limit", "6",
+            "--sample-size", "3"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("警告", err)
+
+    def test_no_warning_when_quiet(self):
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(), "--limit", "2", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("警告", err)
+
+    def test_no_warning_without_limit(self):
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli(["--codes-file", self._codes()])
+
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("警告", err)
+
+    def test_etf_filter_and_sample_yield_only_etfs(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self._codes(), "--filter-type", "etf",
+            "--sample-size", "5", "--sample-seed", "7", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        universe = calls[0][1]["universe"]
+        etfs = [code for code in MIXED_CODES
+                if instrument_kind.is_etf_code(code)]
+        self.assertEqual(len(etfs), 7)                # 5 < 7，确实发生了抽样
+        self.assertEqual(universe, sweep.sample_codes(etfs, 5, 7))
+        self.assertEqual(len(universe), 5)
+        for code in universe:
+            self.assertTrue(instrument_kind.is_etf_code(code), code)
+
+    def test_negative_sample_size_returns_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli([
+                "--codes-file", self._codes(), "--sample-size", "-1", "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--sample-size", err)
+        eng_cls.assert_not_called()
+
+
+class SampleHelpTest(unittest.TestCase):
+    """`--help` 必须写清抽样语义与「--limit 不是抽样器」。"""
+
+    def test_help_documents_sampling_semantics(self):
+        text = " ".join(sweep._build_parser().format_help().split())
+
+        self.assertIn("--sample-size", text)
+        self.assertIn("--sample-seed", text)
+        self.assertIn("这不是抽样器", text)
+        self.assertIn("sorted", text)
+        self.assertIn("random.Random(seed).sample", text)
 
 
 if __name__ == "__main__":

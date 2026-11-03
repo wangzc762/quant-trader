@@ -2679,3 +2679,17 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **下一轮优先级（滚动）**：①条件式时间止损的全池验证（`stop_losers_after_days` ∈ {45,60,75}）；②规范引擎重跑四窗口拆池/逐年（仍欠）；③深度分析 usage 真机核对；④ETF 资金流扩量；⑤退市缺口清单。
 
+## 第 38 轮 · optimize（2026-11-03 20:26–20:34）条件式时间止损、确定性抽样、LLM 用量报表
+
+**三路交付（文件不相交，worker 未跑 git/docker）**
+
+1. **条件式时间止损** — `backend/engine/backtest.py`：`__init__` 新增 `self.stop_losers_after_days`（解析口径与 `max_hold_days` 逐字一致，0/负数/脏值/None/nan/inf/非 dict → 0）；`_simulate_day` 把 `held_days = self._hold_days(pos["buy_date"], date_str)` 提到 elif 链前（L218），第三段变四选一：止损 > 止盈 > `max_hold_days`（无条件）> `stop_losers_after_days`（`pnl_pct < 0` 且满 N 天），reason `浮亏到期 {n}天`；`_count_exit_reasons` 的 labels 加 `浮亏到期`。`test_backtest_rotation.py` 13→29 条（浮盈到 N 天不卖、59 天不卖、打平不卖、止损优先、两阈值优先级、`exit_reasons` 单桶、关闭时三块 JSON 逐字节相同、非法配置等价关闭）。
+   - 关闭不变性的验证方式值得记住：用 `inspect.getsource(_simulate_day)` 重建改动前实现、`exec(src, bt.__dict__)`（globals 必须是模块 dict，否则 `mock.patch` 打不到 `evaluate_symbol` 会走真实取数），再对同一组行情比 `json.dumps`；对照组 `loss_60d_on` 必须 DIFF，证明对比基准有区分力。
+2. **确定性抽样** — `backend/scripts/backtest_sweep.py`：`--sample-size N`（默认 0）+ `--sample-seed S`（默认 7）；契约 `filter_by_type → sorted(codes) → --limit 截断 → random.Random(seed).sample → sorted`，`k=min(size,len)`，同 seed+同清单+同 filter 必同 universe；`sample_codes(codes, size, seed=7)` 纯函数、不污染全局 random；`--limit` 单独使用时 stderr 警告「截的是清单文件序，不是随机抽样」；`--json.config` 记录 `filter_type/limit/sample_size/sample_seed/universe`（可复现）。测试 48→68。
+3. **LLM 用量报表** — 新建 `backend/scripts/llm_usage_report.py`（677 行）+ `backend/tests/test_llm_usage_report.py`（52 条）：`load_docs/scene_detail/sections_share/render/summary_line/totals/_parse_ts/_percentile/main`；`--days`（1–365）、`--scene`、`--json`、`--quiet`；退出码 0/2；Mongo 连接延迟到 `main()`，`db is None` 抛 RuntimeError 而不是伪装空结果。报表能直接回答「deep_signal 有没有被记、占多少 token」，并在缺失时打印 `注意：窗口内没有 deep_signal 记录（深度分析可能未运行，或写库失败）`。
+   - **两处与预设不符、以真实代码为准**：`llm_usage.summarize(days=7)` 是自查库签名、不收 docs；字段是 `completion_chars/completion_tokens`（不是 `output_*`），报表读取时两个名字都认、对外仍叫 `output_*`。
+
+**自检**：`py_compile` 三个文件 OK；`python -X utf8 -m unittest test_backtest_rotation test_backtest_candidate_days test_backtest_holdstats test_backtest_sweep test_backtest_pool test_llm_usage_report test_suite_integrity` → `Ran 266 tests in 1.011s / OK`（pwsh 把 unittest 进度写 stderr，`[exit code: 1]` 是包装不是失败）。
+
+**下一步（测试相位）**：部署 → 容器全量 → 用 `backtest_sweep --sample-size` 在**全池**上跑 `stop_losers_after_days ∈ {0,45,60,75}`（`max_stocks=5,top_n=3`，3y 与 y3 两个窗口）→ `llm_usage_report --days 7` 看真实 deep_signal 有没有出现；若仍无 deep_signal，用一次真实 `analyze_stock_deep` 判定「没调用」还是「写库失败」。
+

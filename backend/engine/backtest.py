@@ -92,6 +92,20 @@ class BacktestEngine:
             # 回测是长任务，一个配置笔误不该让整轮结果变成 error。
             _max_hold_days = 0
         self.max_hold_days: int = _max_hold_days if _max_hold_days > 0 else 0
+        # 条件式时间止损（默认关闭）：只砍「还在浮亏」的老仓，浮盈的可以一直拿。
+        # 背景：max_hold_days 是无条件的时间上限，全池实测 3 年收益从 +42.50%
+        # 掉到 +15.54% —— 被砍掉的 ≥90 天的 13 笔贡献了 81% 的盈利。时间到了
+        # 但还在赚钱的仓位不该被「到期」两个字赶走，只有浮亏才说明这钱压错了。
+        # 解析口径与 max_hold_days 完全逐字一致：0/负数/非数字/None/nan/inf/
+        # rotation 不是 dict 一律按关闭，不抛错。关闭时 orders/nav_curve/metrics
+        # 与改动前逐字节一致（新增路径只有一个布尔判断）。
+        try:
+            _stop_losers_after_days = int(
+                self.rotation.get("stop_losers_after_days", 0) or 0)
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            _stop_losers_after_days = 0
+        self.stop_losers_after_days: int = (
+            _stop_losers_after_days if _stop_losers_after_days > 0 else 0)
         # ATR 模式（与实盘 RiskEngine 语义一致）：
         #   止损: 入场时锁定止损线 = 成本 - N × 入场日ATR；仓位: 每笔风险 = 总资产 × atr_risk_pct
         self.stop_loss_mode: str = risk_overrides.get("stop_loss_mode", "pct")
@@ -188,7 +202,7 @@ class BacktestEngine:
             if price and price > 0:
                 self.positions[code]["current_price"] = price
 
-        # ── 3. 收盘判断止损/止盈/到期换仓 → 明日开盘执行 ─────────
+        # ── 3. 收盘判断止损/止盈/到期换仓/浮亏到期 → 明日开盘执行 ─
         for code, pos in self.positions.items():
             price = pos.get("current_price", 0)
             cost = pos["cost_price"]
@@ -196,8 +210,14 @@ class BacktestEngine:
                 continue
             pnl_pct = (price - cost) / cost
             stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
-            # 三选一的 elif 链保证「同一只票一天最多排一次卖出」：止损/止盈已经
-            # 排上的仓位不会再被到期换仓重复 append（否则次日开盘会卖出两次，
+            # 持有自然日（不是交易日）：跨周末/假期的持仓按日历天到期，
+            # 与 order 上的 hold_days 同一口径。提到 elif 链之前算一次，下面
+            # 两个时间分支（无条件到期 / 条件式浮亏到期）共用。`_hold_days`
+            # 是纯函数（解析失败返回 0），关闭时这里只是白算一个整数，
+            # 不产生任何 orders/nav_curve/metrics 差异。
+            held_days = self._hold_days(pos["buy_date"], date_str)
+            # 多选一的 elif 链保证「同一只票一天最多排一次卖出」：止损/止盈已经
+            # 排上的仓位不会被到期换仓重复 append（否则次日开盘会卖出两次，
             # 第二次因仓位已 pop 而静默丢弃，metrics 的 exit_reasons 还会重复计数）。
             if price <= stop_line:
                 mode_label = "ATR" if pos.get("entry_atr") else "pct"
@@ -209,15 +229,21 @@ class BacktestEngine:
                 self.pending_sells.append({
                     "code": code, "reason": f"止盈 {pnl_pct:.1%}",
                 })
-            elif self.max_hold_days > 0:
-                # 持有自然日（不是交易日）：跨周末/假期的持仓按日历天到期，
-                # 与 order 上的 hold_days 同一口径。
-                held_days = self._hold_days(pos["buy_date"], date_str)
-                if held_days >= self.max_hold_days:
-                    self.pending_sells.append({
-                        "code": code,
-                        "reason": f"到期换仓 {held_days}天",
-                    })
+            elif self.max_hold_days > 0 and held_days >= self.max_hold_days:
+                # 无条件时间上限：不论盈亏都换仓。优先级高于下面条件式分支，
+                # 两个阈值同时满足时用「到期换仓」而不是「浮亏到期」。
+                self.pending_sells.append({
+                    "code": code,
+                    "reason": f"到期换仓 {held_days}天",
+                })
+            elif (self.stop_losers_after_days > 0 and pnl_pct < 0
+                  and held_days >= self.stop_losers_after_days):
+                # 条件式时间止损：满 N 天且浮亏才卖，浮盈的仓位继续拿。
+                # pnl_pct < 0 是严格小于：打平（== 0）不算浮亏，不卖。
+                self.pending_sells.append({
+                    "code": code,
+                    "reason": f"浮亏到期 {held_days}天",
+                })
 
         # ── 4. 收盘选股 → 明日开盘买入 ───────────────────────────
         occupied = len(self.positions) - len(self.pending_sells) + len(self.pending_buys)
@@ -520,7 +546,7 @@ class BacktestEngine:
         # 前缀顺序即匹配优先级：到期换仓必须排在「回测结束平仓」之前，否则
         # 一旦哪天给结束平仓的原因改写成带「到期」字样就会被错归，且新原因
         # 没有桶时会掉进 unknown。新增原因时只往这里加，不要改已有标签。
-        labels = ("止损", "止盈", "到期换仓", "回测结束平仓")
+        labels = ("止损", "止盈", "到期换仓", "浮亏到期", "回测结束平仓")
         for order in self.orders:
             if order.get("action") != "卖出":
                 continue

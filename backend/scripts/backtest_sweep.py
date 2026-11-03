@@ -11,10 +11,27 @@
 `rotation.max_hold_days` 是引擎的新开关（0 = 关闭）。本脚本只负责透传，不实现
 任何持仓天数逻辑 —— 回测逻辑一律在 `backend/engine/backtest.py`。
 
+抽样与限流
+----------
+`--limit` 截的是**清单文件序**（历史行为，用于冒烟），不是抽样器。清单若按 K
+线根数降序排，前 N 只就是「历史最长的大市值」，参数扫描会得出与全池相反的结论
+（实测 `--limit 60` 的 16 格网格说换仓 90 天最好，全池说腰斩）。要做可复现的
+抽样请用 `--sample-size/--sample-seed`，流程固定为：
+
+    filter_by_type → sorted(codes) → --limit 截断（若给）
+    → random.Random(seed).sample(codes, k) → sorted()
+
+`k = min(sample_size, len(codes))`；`sample_size <= 0` 或 `>= len(codes)` 时不
+抽样，返回全量排序结果。同 seed + 同清单 + 同 filter = 同 universe。`--limit`
+在抽样路径里是「先按代码排序再截前 N」；`--sample-size` 未启用时 `--limit` 完全
+保持旧语义（过滤后的文件序截断），既有调用方的输出不会因新参数而改变。用到
+`--limit` 又没给 `--sample-size` 时，`main()` 会向 stderr 打一行警告提醒这一点
+（`--quiet` 时不打）。
+
 分层
 ----
-- `parse_int_list` / `build_cells` / `row_from_metrics` / `summarize` 是纯函数：
-  不触库、不 import 回测引擎，单测直接调；
+- `parse_int_list` / `build_cells` / `sample_codes` / `row_from_metrics` /
+  `summarize` 是纯函数：不触库、不 import 回测引擎，单测直接调；
 - 引擎只在 `_run_cell()` 里延迟 import —— `--help`、参数校验、读清单都不会把
   pandas/akshare 拉起来，测试 `mock.patch("backend.engine.backtest.BacktestEngine")`
   也不需要 Mongo/行情库；
@@ -28,6 +45,8 @@
         --max-stocks 3,5 --top-n 2,3 --hold-days 0,5
     python -m backend.scripts.backtest_sweep --codes-file codes.txt \\
         --filter-type etf --limit 10 --json sweep.json --csv sweep.csv --quiet
+    python -m backend.scripts.backtest_sweep --codes-file codes.txt \\
+        --sample-size 60 --sample-seed 7 --max-stocks 3,5 --top-n 2,3
 
 输出
 ----
@@ -38,8 +57,10 @@
 
 最后再按 `total_return` 降序打印前 5 格（同分按 m,t,h 升序）。
 
-`--json` 写 `{"rows": [...], "config": {...}}`；`--csv` 写固定 10 列表头，
-`exit_reasons` 用 `k:v|k:v` 拼接（按原因名排序，两次结果可直接 diff）。
+`--json` 写 `{"rows": [...], "config": {...}}`；`config` 里记录实际 `universe`
+与 `filter_type` / `limit` / `sample_size` / `sample_seed`，同 seed 可复现同一
+抽样。`--csv` 写固定 10 列表头，`exit_reasons` 用 `k:v|k:v` 拼接（按原因名排序，
+两次结果可直接 diff）。
 
 退出码：0 全部成功；1 任一格 status != "done" 或引擎异常（其余格照跑）；
 2 参数、代码清单、空网格或写文件错误（stderr 一行中文，不抛栈）。
@@ -52,6 +73,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sys
 from datetime import datetime
@@ -74,6 +96,12 @@ DEFAULT_MAX_STOCKS = "5"
 DEFAULT_TOP_N = "3"
 DEFAULT_HOLD_DAYS = "0"
 DEFAULT_TOP = 5
+DEFAULT_SAMPLE_SIZE = 0
+DEFAULT_SAMPLE_SEED = 7
+
+# `--limit` 单用时的提醒：原样输出（不带 logging 前缀），便于用户直接搜这行。
+SAMPLE_LIMIT_WARNING = ("警告：--limit 截的是清单文件序，不是随机抽样；"
+                        "参数扫描请用 --sample-size/--sample-seed")
 
 TASK_PREFIX = "sweep"
 
@@ -206,6 +234,36 @@ def build_cell_config(cell: dict, base_config: dict) -> dict:
     config["risk_overrides"] = {"max_stocks": int(cell["max_stocks"])}
     config["rotation"] = {"max_hold_days": int(cell["max_hold_days"])}
     return config
+
+
+# ── 纯函数：确定性抽样 ──────────────────────────────────────────────────────
+
+def sample_codes(codes, size, seed: int = DEFAULT_SAMPLE_SEED) -> list[str]:
+    """从代码清单里确定性抽样：排序 → `Random(seed).sample` → 再排序。
+
+    - 先 `sorted(codes)` 再抽：结果只取决于「代码集合 + size + seed」，与清单
+      的文件顺序无关（文件顺序恰好是 `--limit` 会依赖的东西，抽样必须摆脱它）；
+    - `size <= 0` 或 `size >= len(codes)` 时不抽样，直接返回排序后的全量 ——
+      调用方不用先判断边界，`k = min(size, len(codes))` 的语义也在这里兜住；
+    - 返回再 `sorted()`：universe 的顺序稳定（与文件序脱钩），两次跑可直接 diff；
+    - 同 seed + 同清单 + 同 size = 同结果（`random.Random` 是独立的确定性流，
+      不污染全局 `random` 状态）。
+
+    不做类型过滤、不去重：过滤是 `filter_by_type` 的职责，清单里重复的代码原样
+    参与抽样（`read_codes_file` 本来也保留重复）。
+    """
+    ordered = sorted(str(code) for code in (codes or ()))
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        raise ValueError(f"抽样个数必须是整数，收到 {size!r}") from None
+    try:
+        seed = int(seed)
+    except (TypeError, ValueError):
+        raise ValueError(f"抽样种子必须是整数，收到 {seed!r}") from None
+    if size <= 0 or size >= len(ordered):
+        return ordered
+    return sorted(random.Random(seed).sample(ordered, size))
 
 
 # ── 纯函数：指标行 / 排序 ───────────────────────────────────────────────────
@@ -370,7 +428,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--csv", dest="csv_path", default=None, metavar="PATH",
                         help="把 rows 写成 CSV（固定 10 列，父目录自动创建）")
     parser.add_argument("--limit", type=int, default=0, metavar="N",
-                        help="过滤后只跑前 N 个代码，便于冒烟（0 = 不截断）")
+                        help=("过滤（及抽样前的排序）后只跑前 N 个代码，便于冒烟"
+                              "（0 = 不截断）。注意：截的是清单文件序，"
+                              "这不是抽样器；做确定性抽样请用 --sample-size"))
+    parser.add_argument("--sample-size", type=int, default=DEFAULT_SAMPLE_SIZE,
+                        metavar="N",
+                        help=(f"从清单里确定性抽 N 个代码（默认 {DEFAULT_SAMPLE_SIZE}"
+                              " = 不抽样，用完整清单）。流程：filter_by_type → "
+                              "sorted → --limit（若给）→ random.Random(seed).sample"
+                              " → sorted；同 seed + 同清单 + 同 filter = 同 universe"))
+    parser.add_argument("--sample-seed", type=int, default=DEFAULT_SAMPLE_SEED,
+                        metavar="S",
+                        help=(f"抽样随机种子（默认 {DEFAULT_SAMPLE_SEED}），"
+                              "仅在 --sample-size > 0 时生效；同 seed 可复现同一 universe"))
     parser.add_argument("--quiet", action="store_true",
                         help="日志压到 WARNING（逐格结果与排名照常打印）")
     return parser
@@ -394,6 +464,8 @@ def _validate_args(args) -> str | None:
                 f"收到 {args.filter_type!r}")
     if args.limit < 0:
         return f"--limit 不能为负，收到 {args.limit}"
+    if args.sample_size < 0:
+        return f"--sample-size 不能为负，收到 {args.sample_size}"
     if not args.cash > 0:
         return f"--cash 必须 > 0，收到 {args.cash!r}"
     for label, value in (("--start", args.start), ("--end", args.end)):
@@ -494,9 +566,21 @@ def main(argv: list[str] | None = None) -> int:
     if not codes:
         return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
 
-    # 截断放在过滤之后：`--filter-type etf --limit 5` 要的是 5 只 ETF，
-    # 而不是「前 5 只里恰好是 ETF 的那几只」。
-    if args.limit:
+    # 顺序（模块 docstring / --help 里是同一份契约）：
+    #   filter_by_type → sorted（仅抽样路径）→ --limit（若给）→ sample_codes
+    # 抽样时必须先排序再截断：否则抽样池仍由文件序决定，`--limit` 的偏差会从
+    # 「先截谁」重新漏回来。`--sample-size` 未启用时保持旧语义：文件序截断、
+    # universe 不排序，既有调用方的输出不因新参数而改变。
+    if args.limit and not args.sample_size and not args.quiet:
+        # 已通过参数校验、清单读取与过滤，即将真正开跑时才提醒。
+        print(SAMPLE_LIMIT_WARNING, file=sys.stderr)
+
+    if args.sample_size > 0:
+        pool = sorted(codes)
+        if args.limit:
+            pool = pool[:args.limit]
+        codes = sample_codes(pool, args.sample_size, args.sample_seed)
+    elif args.limit:
         codes = codes[:args.limit]
 
     base_config = {
@@ -515,6 +599,8 @@ def main(argv: list[str] | None = None) -> int:
         "max_hold_days": sorted(axes["hold_days"]),
         "filter_type": filter_type,
         "limit": int(args.limit),
+        "sample_size": int(args.sample_size),
+        "sample_seed": int(args.sample_seed),
     }
 
     rows: list[dict] = []
