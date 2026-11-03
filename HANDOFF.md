@@ -724,7 +724,7 @@ PY
 
 ## 22. 不可评标的贯通到 IC 与快速 prompt；history 段的 A/B 实测（2026-11-03）
 
-- **IC 不再采样不可评标的**（`backend/engine/factor_ic.py:169`）：`res.get("evaluable", True)` 为 False 就 `return []`，旧返回值缺键按可评兼容。测试 `backend/tests/test_factor_ic_evaluable.py` 5 条；去掉守卫时 3 条会红（负向验证过）。
+- **IC 不再采样不可评标的**（`backend/engine/factor_ic.py:169`）：`res.get("evaluable", True)` 为 False 就 `return []`，旧返回值缺键按可评兼容。测试 `backend/tests/test_factor_ic_evaluable.py` 5 条；去掉守卫时 3 条会红（负向验证过）。**注意这是契约层防御**：实测空窗分支本来就返回 `signals=[]`，而 `compute_ic` 已有 `if not sigs: return []`，所以旧代码同样不会把这类标的记进 IC，§20/§21 的 IC 读数未被污染；守卫防的是以后任何「evaluable=False 但带信号」的降级路径。
 - **快速 prompt 暴露数据缺口**（`backend/engine/analyst.py`）：新增 `_fast_data_gap(tech)`（660-677）与 `_DATA_GAP_FALLBACK="数据不足"`；payload 在「技术摘要」后插 `"数据缺口"`（720-723）；`analyze_stock_fast` 在 reasoning 前加 `数据不足（K线缺口 data_gap=…），结论仅供参考：` 并 warning（980-996）。模型以前只看到 `score=0.5`，分不清「真中性」和「没数据」。
 - 金标随之变更（有意）：prompt 1096→**1110** 字符，sha256 `ee5d72a5…`→`49031baf…`，tech 段 127→141（多 `, "数据缺口": null`）。测试 `test_prompt_budget.py` 12 条 + 新建 `test_fast_prompt_data_gap.py` 9 条。
 - **A/B 工具**：`backend/scripts/ab_prompt_history.py`（549 行，只在容器里跑）复用 `evaluate_symbol`/`score_news_sentiment`/`signal_history.for_prompt`/`build_fast_prompt`/`_invoke_quick_llm`，唯一变量是 history 段；full/bare 交替抵消前缀缓存，scene 记 `ab_fast_quick`。

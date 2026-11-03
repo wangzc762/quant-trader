@@ -2293,7 +2293,7 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 ### 本轮定位到的三件事
 
-1. **`backend/engine/factor_ic.py:163-179` 没接 `evaluable` 契约（真缺陷）**：`_collect_point` 只要 `signals` 非空就把 `float(res.get("score", 0.5))` 记成 `_COMPOSITE` 样本；`evaluate_symbol` 在 K 线不足时返回 `evaluable=False` + 占位 `score=0.5`，于是「不可评」的标的被当成中性观测混进 IC。全线只有 factor_ic 没改（screener/backtest 都已消费），所以 §20/§21 的综合评分 IC 里混着这类假样本。修法：`if not res.get("evaluable", True): return []`，并补测试（显式 False 不采样；旧返回值没有该键仍按可评）。
+1. **`backend/engine/factor_ic.py:163-179` 没接 `evaluable` 契约（真缺陷）**：`_collect_point` 只要 `signals` 非空就把 `float(res.get("score", 0.5))` 记成 `_COMPOSITE` 样本；`evaluate_symbol` 在 K 线不足时返回 `evaluable=False` + 占位 `score=0.5`，（**11-03 15:0x 复核更正**：`_evaluate_symbol_uncached` 的空窗分支返回 `signals=[]`，而 `compute_ic` 在守卫之前就有 `if not sigs: return []`，所以旧代码其实也不会把这类标的记进 IC；§20/§21 的 IC 读数没有被这类样本污染。这个守卫是契约层防御，真正的价值是以后任何 `evaluable=False` 但带信号的降级路径不会再漏进来。）修法：`if not res.get("evaluable", True): return []`，并补测试（显式 False 不采样；旧返回值没有该键仍按可评）。
 2. **快速分析把「数据不足」藏起来了**：`backend/engine/analyst.py:785` 拿到 `tech`（可能 `evaluable=False`），但 `build_fast_prompt` 的 payload（692-702 行）没有 `data_gap`/`evaluable` 字段，模型只看到「技术综合评分 0.5」和一句 summary，无法区分「真的中性」与「没数据」。真实 prompt 体积实测：`system 1158`（52.8%）、`history 434`（19.8%）、`tech 362`、`news 238`（14:3x 真实调用，`prompt_chars=2192`）。
 3. **`history` 段是否值得 20% 的体积还没有证据**：`build_fast_prompt` 固定带最近 3 条历史结论（`history[-3:]`，每条约 145 字）。需要 A/B：同一批标的，带 history vs 空 history，比 action/confidence 与耗时；动作完全一致就说明这 434 字只买了个安心。
 
@@ -2326,3 +2326,14 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - **验收**：本地 36 条新测试 OK；提交 `677face` → 服务器 `git reset --hard` → `QT_CODE_VERSION=677face docker compose build quant-backend quant-scheduler` → `up -d`；`/health/ready` ok；容器全量 `Ran 2166 tests in 151.015s / OK (skipped=24)`（+14 条）。
 - **顺带修复**：`HANDOFF.md` §17-§21 与 journal 尾部的历史文本被转义序列（\r/\t/\a/\b/\f/\n）吃掉字（`risk_overrides`→`isk_overrides`、`backtest`→`acktest`、`fund_flow`→`und_flow` 等），已逐处还原并重写 §18-§21（§17 的 7 只三年基准由 +19.22% 修正为 +11.61%，超额 +20.18pp）。
 - **待续**：①history 段去留（需买卖样本回放）；②918 只全市场回补 + 无偏池回测；③`fund_flow` 成分股指标扩量；④前端展示 `data_gap`（评估接口 `api/routes.py`）。
+
+## 第 21 轮 · test（2026-11-03 15:0x–15:1x）容器真机验证：数据缺口链路 + IC 守卫的真相
+
+- 部署一致性（容器内 inspect）：`factor_ic.compute_ic` 里 `res.get("evaluable", True)` 守卫在；`analyst._fast_data_gap` / `_DATA_GAP_FALLBACK="数据不足"` / payload 的 `"数据缺口"` 键都在。
+- 真机「不可评」标的：Mongo 里 `158061` 只有 28 根 K 线（阈值 35）→ `_fetch_daily_bars` 返回 28 根，`evaluate_symbol('158061','etf')` → `evaluable=False`、`data_gap="bars"`、`signals=[]`、`score=0.5`。
+- 真机快速分析（quick 模型）：`analyze_stock_fast('158061')` **10.0s**、`HOLD`/0.52；日志 `[快速分析] 158061 技术面数据不足（data_gap=bars），结论仅供参考`；reasoning 实际为「数据不足（K线缺口 data_gap=bars），结论仅供参考：[快速分析] 技术综合评分0.5…」。
+- 分段记账：该次 `prompt_chars=1625`，`sections={system:1167, tech:68, news:379, fund:0, position:0, history:11}`，**sum==chars**；`fast_quick` 行 latency 6017ms、`fast_second_skipped` 0ms，六键齐全（另两条 `ab_fast_quick` 2251/1827 也都 sum==chars）。
+- **重要更正**：上一轮分析里说「IC 混入不可评样本」不成立 —— 空窗分支返回 `signals=[]`，而 `compute_ic` 在守卫前已有 `if not sigs: return []`，旧代码同样会跳过；§20/§21 的 IC 读数未被污染。该守卫按「契约防御」保留，HANDOFF/journal 的说法已同步更正。
+- 真实 IC 抽样核对：`compute_ic(['600519','000858','600036'], '2026-06-01','2026-06-30', 5)` = 3 个样本；把 `158013`（41 根）加进去仍是 3 个（6 月无数据，非守卫所致）。
+- 未跑步骤：本轮代码自部署 `677face` 后未再改动，容器全量 `Ran 2166 tests / OK (skipped=24)` 仍然有效，不重复跑。
+- **下一轮优先级**：①history 段去留的买卖样本回放（用 3y 回测里实际买入/卖出的代码与日期重构 prompt，比较 full/bare 的 action）；②918 只全市场回补 + 无偏池回测（`--from-file`）；③`fund_flow` 成分股指标扩量；④评估接口/前端展示 `data_gap`。
