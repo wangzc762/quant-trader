@@ -20,7 +20,7 @@
         <button v-for="o in riskOpts" :key="o.v" class="filter-pill"
                 :class="{ on: filterRisk === o.v }" @click="filterRisk = o.v">{{ o.l }}</button>
       </div>
-      <span class="filter-summary">{{ filteredTotal }} 条 · {{ groups.length }} 批次</span>
+      <span v-if="!loadErr" class="filter-summary">{{ filteredTotal }} 条 · {{ groups.length }} 批次</span>
     </div>
 
     <!-- 失败态优先：接口挂了 ≠ 今天没有信号。以前 load() 没有 catch，失败时 signals
@@ -29,7 +29,7 @@
     <div v-if="loadErr" class="empty-state state-error" role="alert">
       <p class="empty-title">信号加载失败</p>
       <p class="empty-hint state-error-msg" :title="loadErr">{{ loadErr }}</p>
-      <button class="btn btn-sm" @click="load">重试</button>
+      <button class="btn btn-ghost btn-sm" @click="load">重试</button>
     </div>
 
     <div v-if="!loadErr && !groups.length" class="card">

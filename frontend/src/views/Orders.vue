@@ -42,7 +42,7 @@
       <div v-if="loadErr" class="empty-state state-error" role="alert">
         <p class="empty-title">订单加载失败</p>
         <p class="empty-hint state-error-msg" :title="loadErr">{{ loadErr }}</p>
-        <button class="btn btn-sm" @click="load">重试</button>
+        <button class="btn btn-ghost btn-sm" @click="load">重试</button>
       </div>
 
       <!-- 模拟订单 -->

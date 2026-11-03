@@ -28,7 +28,7 @@
         <div v-if="isSim && loadErr.sim" class="empty-state state-error" role="alert">
           <p class="empty-title">持仓加载失败</p>
           <p class="empty-hint state-error-msg" :title="loadErr.sim">{{ loadErr.sim }}</p>
-          <button class="btn btn-sm" @click="reloadSim">重试</button>
+          <button class="btn btn-ghost btn-sm" @click="reloadSim">重试</button>
         </div>
 
         <!-- 模拟 -->
@@ -78,7 +78,7 @@
         <div v-if="!isSim && loadErr.real" class="empty-state state-error" role="alert">
           <p class="empty-title">持仓加载失败</p>
           <p class="empty-hint state-error-msg" :title="loadErr.real">{{ loadErr.real }}</p>
-          <button class="btn btn-sm" @click="loadReal">重试</button>
+          <button class="btn btn-ghost btn-sm" @click="loadReal">重试</button>
         </div>
 
         <!-- 实盘 -->
