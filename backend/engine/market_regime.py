@@ -141,7 +141,10 @@ def _load_bars() -> tuple[list[dict], str]:
             continue
         try:
             import pandas as pd
-            bar_store.save_bars(BAR_KEY, pd.DataFrame(rows[-500:]), src=src)
+            # 全量落库，不再只留最近 500 根：回测基准（同窗口沪深300）要回溯到
+            # 2023 甚至更早，只存 500 根会让基准历史从 2024-08 才开始，超额收益
+            # 直接算错（upsert 幂等，多存不产生冗余行）。
+            bar_store.save_bars(BAR_KEY, pd.DataFrame(rows), src=src)
         except Exception as e:
             logger.debug("指数落库失败: %s", e)
         return rows, label

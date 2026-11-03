@@ -16,6 +16,20 @@ _running_tasks: dict[str, dict] = {}
 # 回测基准：沪深300 指数在 daily_bars 里的代码（与复盘/大盘档位同一个）
 _BENCHMARK_SYMBOL = "IDX000300"
 
+# 基准窗口允许的对齐误差（自然日）：超过就判「基准覆盖不足」，不拿错窗口硬算。
+# 10 天能容下周末+短假，但挡得住「基准历史缺一大段」这种数量级的错位。
+_BENCHMARK_ALIGN_DAYS = 10
+
+
+def _days_between(start: str, end: str) -> int | None:
+    """两个 ISO 日期相差的自然日（end - start）；解析不了返回 None。"""
+    try:
+        d1 = datetime.strptime(str(start)[:10], "%Y-%m-%d")
+        d2 = datetime.strptime(str(end)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+    return (d2 - d1).days
+
 
 def evaluate_symbol(*args, **kwargs):
     """模块级转发：真正实现在 `qbot_strategies`，到调用时才解析。
@@ -494,29 +508,51 @@ class BacktestEngine:
         策略跟着跌 15.8% 看起来很差，其实是「追指数」而不是「选股」；
         反过来一个 +30% 的绝对收益也可能只是牛市。把基准放在同一行里，
         才能回答「这段到底有没有超额」。
+
+        窗口对齐校验：`IDX000300` 的库内历史曾经只有 2024-08-06 之后（541 根），
+        而策略可以从 2023-11 开始跑 —— 直接拿基准的第一根当起点，会把「2.2 年
+        的指数」和「3 年的策略」相减，超额收益整个失真（实测 3 年期被高估 ~7pp）。
+        起点/终点与请求窗口相差超过 10 天就判「覆盖不足」，宁可返回 None 也不给
+        一个看起来能用的错数。
         """
+        empty = {"benchmark_symbol": _BENCHMARK_SYMBOL,
+                 "benchmark_return": None, "excess_return": None,
+                 "benchmark_window": None, "benchmark_note": None}
         try:
             from backend.engine import bar_store
 
             rows = bar_store.load_bars(_BENCHMARK_SYMBOL, self.start_date, self.end_date)
             if rows is None or len(rows) < 2:
-                return {"benchmark_symbol": _BENCHMARK_SYMBOL,
-                        "benchmark_return": None, "excess_return": None}
-            first = float(rows.iloc[0]["close"])
-            last = float(rows.iloc[-1]["close"])
+                return empty
+            first_row, last_row = rows.iloc[0], rows.iloc[-1]
+            first_date = str(first_row.get("date") or "")
+            last_date = str(last_row.get("date") or "")
+            gap_start = _days_between(self.start_date, first_date)
+            gap_end = _days_between(last_date, self.end_date)
+            if gap_start is None or gap_end is None or abs(gap_start) > _BENCHMARK_ALIGN_DAYS:
+                note = (f"基准覆盖不足：请求 {self.start_date}，首根 {first_date}"
+                        + (f"，末根 {last_date}" if last_date else ""))
+                logger.info("[回测基准] %s", note)
+                return {**empty, "benchmark_note": note}
+            first = float(first_row["close"])
+            last = float(last_row["close"])
             if first <= 0:
-                return {"benchmark_symbol": _BENCHMARK_SYMBOL,
-                        "benchmark_return": None, "excess_return": None}
+                return empty
             bench_pct = round((last / first - 1) * 100, 2)
+            window = f"{first_date}..{last_date}"
+            # 终点缺几天（周末/节假日/库内最后一天不是请求终点）只影响小数位，
+            # 但一定要把实际窗口报出来，否则读的人会以为就是请求的那段。
+            note = None if gap_end == 0 else f"基准终点取库内最后一根 {last_date}"
             return {
                 "benchmark_symbol": _BENCHMARK_SYMBOL,
                 "benchmark_return": bench_pct,
                 "excess_return": round(strategy_return_pct - bench_pct, 2),
+                "benchmark_window": window,
+                "benchmark_note": note,
             }
         except Exception as exc:  # 基准缺失不该让回测失败
             logger.debug("回测基准取不到：%s", exc)
-            return {"benchmark_symbol": _BENCHMARK_SYMBOL,
-                    "benchmark_return": None, "excess_return": None}
+            return empty
 
     def _update_progress(self, pct: int, msg: str):
         self._progress = {"pct": pct, "message": msg}

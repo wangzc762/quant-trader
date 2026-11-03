@@ -291,5 +291,34 @@ class RiskIntegrationTest(unittest.TestCase):
         self.assertTrue(ok, "择时模块出错不该变成交易禁令")
 
 
+class IndexHistoryRetentionTest(unittest.TestCase):
+    """指数历史必须全量落库 —— 回测基准要回溯到 2023 甚至更早。
+
+    旧实现只存 `rows[-500:]`，于是 `IDX000300` 的库内历史从 2024-08-06 才开始；
+    回测跑 2023-11→2026-10 时基准第一根被当成窗口起点，把「2.2 年的指数」和
+    「3 年的策略」相减，超额收益整个失真。这里钉住「取回多少就存多少」。
+    """
+
+    def test_full_history_is_persisted_not_just_last_500(self):
+        rows = _bars([3000 + i for i in range(600)])
+        saved = {}
+
+        def _save(code, df, src="em"):
+            saved["code"], saved["n"], saved["src"] = code, len(df), src
+            return len(df)
+
+        with mock.patch.object(mr, "_from_sina", return_value=(rows, "sina")), \
+             mock.patch.object(mr, "_from_tx", side_effect=RuntimeError("no tx")), \
+             mock.patch.object(mr, "_from_em", side_effect=RuntimeError("no em")), \
+             mock.patch("backend.engine.bar_store.load_bars", return_value=None), \
+             mock.patch("backend.engine.bar_store.save_bars", side_effect=_save):
+            got, src = mr._load_bars()
+
+        self.assertEqual(len(got), 600)
+        self.assertEqual(src, "新浪")
+        self.assertEqual(saved.get("n"), 600, "600 根都要落库，不能只留最近 500 根")
+        self.assertEqual(saved.get("code"), mr.BAR_KEY)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

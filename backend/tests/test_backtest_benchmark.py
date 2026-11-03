@@ -94,6 +94,30 @@ class BenchmarkMetricsTest(unittest.TestCase):
         with patch("backend.engine.bar_store.load_bars", return_value=_bench_df(1.0, 1.1)):
             self.assertEqual(eng._calc_metrics(), {})
 
+    def test_misaligned_benchmark_history_is_none_not_wrong(self):
+        """基准历史缺一大段时不许硬算：`IDX000300` 曾只从 2024-08-06 开始，
+        而策略从 2023-11 开始 —— 直接相减会把 3 年策略比 2.2 年指数。"""
+        eng = _make_engine()
+        eng.nav_curve = _nav_curve()
+        df = pd.DataFrame([{"date": "2024-08-06", "close": 3400.0},
+                           {"date": "2026-10-30", "close": 3985.5}])
+        with patch("backend.engine.bar_store.load_bars", return_value=df):
+            metrics = eng._calc_metrics()
+        self.assertIsNone(metrics["benchmark_return"])
+        self.assertIsNone(metrics["excess_return"])
+        self.assertIn("覆盖不足", metrics["benchmark_note"])
+        self.assertIn("2024-08-06", metrics["benchmark_note"])
+
+    def test_aligned_benchmark_reports_actual_window(self):
+        """对齐时要把实际用的窗口报出来（终点常是库内最后一根，不是请求终点）。"""
+        eng = _make_engine()
+        eng.nav_curve = _nav_curve()
+        with patch("backend.engine.bar_store.load_bars", return_value=_bench_df(4717.7, 3985.5)):
+            metrics = eng._calc_metrics()
+        self.assertEqual(metrics["benchmark_window"], "2026-01-05..2026-10-30")
+        self.assertIn("2026-10-30", metrics["benchmark_note"])
+        self.assertEqual(metrics["benchmark_return"], -15.52)
+
 
 if __name__ == "__main__":
     unittest.main()
