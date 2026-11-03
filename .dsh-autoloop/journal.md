@@ -2419,3 +2419,26 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 **主代理本轮自己做（不占 worker）**：用现有 `/app/data/bt_win.py` 跑 277 只池的逐年（2023-11→2024-10、2024-11→2025-10、2025-11→2026-10）+ YTD，回答「33 笔止损是不是窗口特性」；结果写 HANDOFF §24。
 
 **明确不做**：不改 0.60 阈值；不做 ETF 资金流回补；不碰风控默认参数（§19 结论仍成立）。
+
+## 第 26 轮（=autoloop 第 25 轮）· optimize（2026-11-03 16:17–16:45）三路落地 + 逐年回测 + 部署
+
+**三 worker 交付（提交 `99afd75`，已部署）**
+- worker-a `backend/scripts/backtest_pool.py`（405 行）+ 32 测试：`parse_coverage_csv/select_codes/summarize` 纯函数 + CLI；引擎只在 `_run_backtest` 里延迟 import。顺带纠正两个契约错误：`metrics` 实际键是 `sharpe`/`total_trades`（不是我说的 `sharpe_ratio`/`trade_count`），卖出单没有 `score/features`。
+- worker-b `frontend/src/views/Screening.vue:215` + `dataGapLabel()`（678-684）：只在 `c.qbot_evaluable === false` 时显示「数据不足（gap）」，缺键/null/true 都不显示；`npm run build` 3.52s 通过。
+- worker-c `backend/scripts/score_distribution.py`（489 行）+ 37 测试：分位/占比/逐日最高分，inclusive 线性插值；Mongo 惰性连接（有 ast + 子进程双断言）。
+- 本地 `Ran 69 tests OK`；容器内四个新模块 `Ran 124 tests OK`。
+
+**我做的主线（277 只池逐年，`/app/data/r25_yearly.py`）**
+- y1a 2023-11→2024-10：+23.07% vs +8.96%（+14.11pp）、DD 26.58%、37 笔（止损 18）、skipped 42。
+- y2 2024-11→2025-10：+3.85% vs +19.30%（**−15.45pp**）、DD 8.91%、只有 9 笔。
+- y3 2025-11→2026-10：−0.77% vs −14.35%（+13.58pp）、DD 13.06%、18 笔。
+- ytd 2026-01→10：**−20.46% vs −15.52%（−4.94pp）**、DD 21.93%、胜率 16.7%、PF 0.69。
+- 结论：超额不连续；2026 全池跑输基准，池子里 269/277 是 ETF，而生产候选 15/15 全是 ETF → **下一步必须按 instrument_type 拆分回测**，确认超额是否只来自个股。
+- 附带把「0.60 买入线」用真机数据证伪：近 30 天 255 个候选 p50=0.669、95.3% 过线、0 天低于阈值 → 阈值不是瓶颈，不调。
+
+**部署与验证**
+- 服务器 `reset --hard origin/main` 到 `99afd75`，重建 backend/scheduler/frontend，`/health/ready` 全绿（akshare 两个上游熔断属非关键降级），前端 8090 返回 200。
+- 全量测试在后台跑（`/app/data/r25_full.log`），结果由 test 相位确认；新模块在容器内已 124 OK。
+- 事故记录：`docker cp /dev/stdin` 在容器里建出指向 `/proc/self/fd/0` 的符号链接，导致后续 `docker cp` 报 `Could not find the file /proc/self/fd`；改用 `docker exec -i sh -c 'cat > file'` 写入。容器内没有 `ps`，进程存活要用 `/proc/*/cmdline` 判断（且 grep 自身会误报）。
+
+**下一轮优先级**：①按 ETF/个股拆池回测逐年（回答超额来源）；②ETF 是否该限仓/剔除（结合生产候选全 ETF 的事实）；③y2 牛市只 9 笔的「止盈太早」问题（TP 20% 是否该按持有天数/波动调整——但先看拆分结果再谈改参）；④全池回测 orders 落盘，供 `score_distribution` 复用。
