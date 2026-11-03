@@ -1949,3 +1949,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · 新建 `backend/engine/llm_usage.py` · 记录每次 LLM 调用的 `model/provider/scene/latency_ms/prompt_chars/completion_chars/est_tokens/ok` 到 Mongo `token_usage`，失败也要记；单文件 + `backend/tests/test_llm_usage.py`。
   - 我 · `backend/engine/analyst.py` · 接上 `llm_usage`（快速路径 `_invoke_quick_llm`、深度路径 `processor.process_signal`、第二模型投票三处），并把 `历史结论` 截到最近 3 条、`_review_calibration()` 输出压到最多 4 行，实测 prompt 字数下降幅度。
 - 验收：容器全量测试；`evaluate_symbol` 第二轮命中缓存后耗时下降（同参数连调两次）；`score_news_sentiment` 第二次 <100ms；`token_usage` 出现真实行（一次真实模型调用）；prompt 字数下降 ≥15%；部署后盘前/盘中日志无异常。
+
+
+## 新目标第 1 轮 · optimize + test（2026-11-03 10:4x）
+
+- 目标切换：用户要求「不断优化量化策略计算优化和 ai 提示词优化」。本轮落三件事：
+  1. `backend/engine/qbot_strategies.py`：`evaluate_symbol` 加进程内 TTL 缓存（键=代码/口径/日期，45s，深拷贝进出，上限 5000 条，超限先清过期再清空）。实测 600519：冷 0.627s → 命中 **0.0001s**，分数一致。
+  2. `backend/engine/news_sentiment.py`：打分结果 600s TTL 缓存（标题列表缓存原 1800s 改名 `_HEADLINES_CACHE_TTL`，避免同名冲突）。实测 600519：冷 1.70s → 命中 **0.0000s**。
+  3. 新建 `backend/engine/llm_usage.py`：把每次 LLM 调用的 model/provider/scene/延迟/字符数/估算 token/成功与否写进 Mongo `token_usage`（此前**一条记录都没有**，全仓没有任何写入点）；`backend/engine/analyst.py` 的快速分析两条路径（含 fallback）都接上计量。
+- 提示词：`_review_calibration()` 历史结论从最多 12 条收到 3 条、校准段最多 5 行，且改成**按优先级截断**——成交口径那行（「只算真实成交的 N 条」/「N 条实际没有成交」）必须留，档位拆分与跑赢指数只补位。第一版直接 `lines[:4]` 把成交口径挤掉，被 `backend/tests/test_calibration_prompt.py` 三条用例抓住。
+- 实测（容器内，真实模型）：600519 快速分析 action=HOLD / conf 0.58 / 25.3s；**prompt 2194 字**（改前同标的 2536 字，-13.5%）；`token_usage` 首次落库两条：deepseek-v4.1-flash（ok、4.25s、1372 prompt token 估算）、qwen3.8-max（失败、21s、0 completion）。这直接暴露「快速分析在主模型失败时会先白等 20 秒」——下一轮优先级。
+- 测试：容器全量 `Ran 1969 tests / OK (skipped=24)`；本机受影响套件 39 条全绿。提交 `f681826`、`00ec556`，已部署 backend+scheduler（00ec556）。
+- 下一轮优先级：①`fast_quick` 主模型失败时缩短超时/直接走 fallback（现在白等 ~21s）；②深分析 prompt 的历史结论同样收窄并量化（`analyze_stock` 路径的 prompt 目前没计量字符数）；③`evaluate_symbol` 在选股链路里被重复调用是否还有残留（用 `_EVAL_CACHE` 命中率统计验证）；④新闻冷启动 6.6s 的首次命中仍慢，考虑预热。
