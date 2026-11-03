@@ -112,6 +112,35 @@ class EvaluateSymbolCacheTest(unittest.TestCase):
         qs.evaluate_symbol("600000", "etf_broad")
         self.assertEqual(len(calls), 2, "同一代码的不同口径必须分开算")
 
+    def test_cache_is_bounded_and_evicted_entries_recompute(self):
+        """回测按「代码×日期」铺开会攒到十万条，必须有硬上限。"""
+        calls = self._patch_uncached()
+        with mock.patch.object(qs, "_EVAL_CACHE_MAX", 3):
+            for code in ("600001", "600002", "600003", "600004"):
+                qs.evaluate_symbol(code)
+            self.assertLessEqual(len(qs._EVAL_CACHE), 3, "条目数不得超过上限")
+
+            # 被淘汰的标的必须重新计算，而不是返回一份「幽灵缓存」
+            before = len(calls)
+            qs.evaluate_symbol("600001")
+            self.assertEqual(len(calls), before + 1)
+
+    def test_overflow_clears_but_keeps_newest(self):
+        """超上限时整表清空，但刚算出来的这条要留下（否则每次超限都白算一遍）。"""
+        calls = self._patch_uncached()
+        with mock.patch.object(qs, "_EVAL_CACHE_MAX", 2):
+            qs.evaluate_symbol("600001")
+            qs.evaluate_symbol("600002")
+            qs.evaluate_symbol("600003")
+            self.assertEqual(len(qs._EVAL_CACHE), 1, "清表后只应留下刚写入的那条")
+            self.assertIn(("600003", "", ""), qs._EVAL_CACHE)
+
+            before = len(calls)
+            qs.evaluate_symbol("600003")  # 刚写入的这条应当命中
+            self.assertEqual(len(calls), before)
+            qs.evaluate_symbol("600001")  # 被清掉的必须重算
+            self.assertEqual(len(calls), before + 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

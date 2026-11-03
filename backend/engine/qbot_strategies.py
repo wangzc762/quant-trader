@@ -169,7 +169,8 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
 
     result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
-    _EVAL_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+    entry = (time.monotonic(), copy.deepcopy(result))
+    _EVAL_CACHE[key] = entry
     if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
         # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
         # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
@@ -179,6 +180,8 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
                 del _EVAL_CACHE[k]
         if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
             _EVAL_CACHE.clear()
+            # 清表后把刚算出来的这条补回去：它是调用的结果，不适用的只有旧条目。
+            _EVAL_CACHE[key] = entry
     return result
 
 
