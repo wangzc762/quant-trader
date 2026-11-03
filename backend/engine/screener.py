@@ -707,6 +707,23 @@ def _screening_conditions(*, enabled_types, min_amount, min_pct_chg, max_pct_chg
     }
 
 
+def _candidate_gap_fields(row) -> dict:
+    """候选 dict 的数据可用性两键：`qbot_evaluable` / `data_gap`。
+
+    旧快照兼容：升级前落库的候选没有这两列（或缺值），这里必须给缺省值，
+    不能因此把存量结果打成「没数据」——
+    - `qbot_evaluable`：缺列 / NaN / None 一律 True（只有显式 False 才算数据不足）；
+    - `data_gap`：空串 / NaN / "nan" 一律 None，其余原样带出。
+
+    抽成纯函数是为了让「DataFrame → 落库候选 dict」这段白名单构造可单测：
+    少写一个键，前端就会静默看不到「这只为什么没被推荐」。
+    """
+    return {
+        "qbot_evaluable": _qbot_evaluable_value(row.get("qbot_evaluable")),
+        "data_gap": _data_gap_value(row.get("data_gap")),
+    }
+
+
 def _build_screening_doc(df, codes: list[str], mode: str = "sim",
                          ctx: Optional[AccountContext] = None,
                          deploy_cash_pct: Optional[float] = None,
@@ -739,8 +756,7 @@ def _build_screening_doc(df, codes: list[str], mode: str = "sim",
             "qbot_factor_coverage": _to_float(row.get("qbot_factor_coverage")),
             # 数据可用性：False = 本轮因 K 线不足没真正复核，页面/分析层据此
             # 不要把它当「中性分」；data_gap 说明缺的是什么。
-            "qbot_evaluable": _qbot_evaluable_value(row.get("qbot_evaluable")),
-            "data_gap": row.get("data_gap"),
+            **_candidate_gap_fields(row),
             "news_sentiment_score": _to_float(row.get("news_sentiment_score")),
             "news_sentiment_summary": row.get("news_sentiment_summary"),
             "news_headlines": row.get("news_headlines"),
@@ -1198,6 +1214,27 @@ def _qbot_evaluable_value(value) -> bool:
         return bool(value)
     except Exception:
         return True
+
+
+def _data_gap_value(value):
+    """`data_gap` 归一化：空串 / NaN / "nan" 一律当「没有缺口」（None）。
+
+    老文档/旧快照可能把缺失写成 NaN（pandas 空值）或字符串 "nan"，原样带给
+    页面会渲染成「data_gap=nan」；这里统一归一，其余值原样透传。
+    """
+    if value is None:
+        return None
+    try:
+        if value != value:  # NaN 不等于自身（不依赖 numpy/pandas 判定）
+            return None
+    except Exception:  # pd.NA 的三值逻辑会在比较/布尔上抛异常
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() == "nan":
+            return None
+        return text
+    return value
 
 
 def _qbot_unevaluable_row(row) -> bool:

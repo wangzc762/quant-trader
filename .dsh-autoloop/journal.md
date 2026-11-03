@@ -2337,3 +2337,39 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - 真实 IC 抽样核对：`compute_ic(['600519','000858','600036'], '2026-06-01','2026-06-30', 5)` = 3 个样本；把 `158013`（41 根）加进去仍是 3 个（6 月无数据，非守卫所致）。
 - 未跑步骤：本轮代码自部署 `677face` 后未再改动，容器全量 `Ran 2166 tests / OK (skipped=24)` 仍然有效，不重复跑。
 - **下一轮优先级**：①history 段去留的买卖样本回放（用 3y 回测里实际买入/卖出的代码与日期重构 prompt，比较 full/bare 的 action）；②918 只全市场回补 + 无偏池回测（`--from-file`）；③`fund_flow` 成分股指标扩量；④评估接口/前端展示 `data_gap`。
+
+## 第 22 轮 · analyze（2026-11-03 15:1x）诊断：三个「有证据才有结论」的缺口
+
+**上下文**：上轮 test 已验证「数据缺口链路」真机可用（`158061` 28 根 → `evaluable=False`/`data_gap=bars`，reasoning 前缀与 `prompt_sections` 和都对），但也更正了「IC 混样本」的说法。本轮只读数、定位，不改代码。
+
+**待办盘点（journal/§22 + 上一轮 test）**：
+1. history 段去留 —— 已有 A/B 脚本（`backend/scripts/ab_prompt_history.py`），但 5 个有信息样本全是 HOLD，**没有买卖样本就不能裁**。
+2. 918 只全市场回补 + 无偏池回测 —— 现有 `backend/scripts/backfill_stock_bars.py` 支持 `--from-file`，但缺「该补谁、补完能覆盖哪些窗口」的清单。
+3. `fund_flow` 成分股指标扩量 —— 依赖外部接口与名单，单轮难验证，暂缓。
+4. `data_gap` 暴露到接口/前端 —— 后端 `screener.get_latest_screening` 直接回 `doc["candidates"]`，能否透出取决于候选 dict 里有没有这两键；前端没有对应列/标记。
+
+**本轮定位结论**：
+- `backend/engine/screener.py:442` 的 `get_latest_screening` 把 Mongo 文档里的 candidates 原样返回，**接口层不用改**；要确认的是候选 dict 在落库前是否带 `qbot_evaluable`/`data_gap`（若被字段白名单裁掉，前端永远看不到）。
+- `backend/scripts/backfill_stock_bars.py` 的 `missing_ranges()` 只补头尾（中间空洞看不出来），所以「覆盖率清单」必须按 `bar_store.coverage()` 逐只算首根/根数，不能只看 `_id` 存在。
+- `ab_prompt_history.py` 用「当前行情 + 当前历史」拼 prompt，**回放不了历史决策**；要回答 history 值不值，必须从回测 `orders` 里取真实买入/卖出日，用当日行情与截至当日的历史重拼。
+
+**并行拆分（3 路，文件不相交）**：
+- worker-a · `backend/scripts/ab_history_replay.py`（新文件）+ `backend/tests/test_ab_history_replay.py` · 交付：读 orders JSON（`--orders`），对每个真实买/卖点用 `_fetch_daily_bars` 当日窗口 + `signal_history.for_prompt(code, as_of)` 重拼 full/bare 两版 prompt，交替调 `_invoke_quick_llm`，输出 action/置信度对比与延迟，scene 记 `ab_replay`；不得联网取新闻（用空 news 或历史快照，保持两版一致）。
+- worker-b · `backend/engine/screener.py`（候选序列化处）+ `backend/tests/test_screening_data_gap.py`（新文件）· 交付：确认/补齐候选字典里的 `qbot_evaluable` 与 `data_gap`，缺失时按 True/None 兼容；`summary.qbot_unevaluable` 已有，补一条「不可评候选在列表里的排序不变」的断言。
+- worker-c · `backend/scripts/universe_coverage.py`（新文件）+ `backend/tests/test_universe_coverage.py` · 交付：读 `daily_bars` 的 distinct code（或 `--codes-file`），逐只 `coverage()`，输出「首根 ≤ 2023-11-01 且 ≥700 根的只数」「首根 ≤ 2025-11-01 且 ≥200 根」「完全缺失」三档 CSV + 汇总；只读，不写库。
+
+**本轮不做**：不改默认风控参数（§19 结论）、不裁 history（等 worker-a 的买卖样本证据）、不扩 `fund_flow`（外部依赖）。
+
+**下一轮（若本轮验证通过）**：按 worker-c 清单跑 `--from-file` 批量回补 → 无偏池 3y 回测 → 用新池重算 IC 与归因。
+
+## 第 23 轮 · optimize（2026-11-03 15:0x–）三路并行：回放脚本 / 候选 data_gap / 覆盖率清单
+
+按第 22 轮 analyze 的拆分，一次发出三个 worker（文件不相交）：
+
+- **worker-a**：`backend/scripts/ab_history_replay.py` + `backend/tests/test_ab_history_replay.py`。注意 `signal_history.for_prompt(code)` **没有 as-of 参数**（只返回最近 N 条），所以回放里必须按条目 `"时间"[:10] <= as_of` 过滤，否则会泄漏未来；SQLite 台账里历史只有一个多月的量，大部分回放点历史为空——脚本要统计「有非空历史的点数」，只有这些点能回答 history 值不值。
+- **worker-b**：`backend/engine/screener.py` 候选序列化 + `backend/tests/test_screening_data_gap.py`。目标是把 `qbot_evaluable`/`data_gap` 真正透到 API 返回的候选 dict。
+- **worker-c**：`backend/scripts/universe_coverage.py` + `backend/tests/test_universe_coverage.py`（只读清单）。
+
+**回放素材（已在生产容器生成）**：50 只大市值、2023-11-01→2026-10-30、`top_n=3`、10 万本金跑 `BacktestEngine`，结果 110 笔（55 买 + 55 卖），存 `/tmp/orders.json`（容器内 37,711 字节）。样本买单 `603259 2023-11-02 买入 0.622`，`features` 含 `atr_ratio/boll_position/day_pct_chg/rsi14/score/volume_ratio`（归因用的 `vote_*` 也在，只是被切片截断没打印）。
+
+**接下来**：收 worker 交付 → 本地单测 → 提交部署 → 容器内真跑 replay（真模型，记 token/延迟）+ 真跑 coverage → 出三档清单 → 按清单启动批量回补。
