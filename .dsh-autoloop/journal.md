@@ -1761,3 +1761,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 验证（部署 `e9c64ff`）：`npm test` 94 pass、build 3.20s；`/` 仍显示「数据已 11 天未更新」；`/screening` 仍显示「生成于 09-08 18:44（55 天前）…」；`/stats` 用拦截把 `computed_at` 改成 4 天前 → 模拟/实盘两套文案都正确（含任务中心链接），未过期时无任何变化。
 - 数据链路（11-03 早盘，台账实查）：`calendar_refresh` 07:30 succeeded，metrics 补 11-02 的 `fund_flow/basic` 各 65/65，`etf_share_catchup` 补 11-02（174→364，+190）；`dependency_preflight` 08:20 succeeded（19.3s）；`pre_market_real` 08:50 succeeded **18.15 分钟**（并行度 8，与 10-31 那次 20.8 分钟同量级）；`pre_market_sim` skipped（自动关闭，属预期）。日志里没有 429。
 - 下一轮优先级：①把 `daysOld` 也用到 `/orders` 的「同步于」与 `/logs` 的运行时间；②`/screening` 详情里的结果时间复用同一提示组件；③`frontend/src/utils/time.js` 的 `REFRESH_AFTER_DAYS` 与后端 `signal_review.REFRESH_AFTER_DAYS` 加一条契约测试（读常量对比）；④继续盯 15:25 盘后与 16:20 复盘。
+
+
+## 第 59 轮 · test（2026-11-03 09:3x）
+
+- 单测/构建：`cd frontend && npm test` → 94 pass / 0 fail；`npm run build` 3.20s。
+- 全站回归：`audit3.js` 13 路由 × 模拟/实盘 × 390/1600 × 暗/亮 = **52 次整页加载，issues 0**（判据：`.eb-card`、`documentElement.scrollWidth`、文本里的 NaN/undefined/Infinity、console/pageerror、HTTP>=400）。
+- 定点验证（生产 8090，走隧道）：
+  - `/orders` 模拟空数据 → 「暂无记录 / 在交易页下单后，这里会出现成交记录 / 去交易」，`pageerror=0`。
+  - `/orders` 实盘空数据 → 「暂无实盘成交 / 实盘记录来自 MySQL 成交表，下单后约 1 分钟内同步到这里；未成交的建议不会出现在这里 / 去交易页」，`pageerror=0`。
+  - 顺手得到一条 ErrorBoundary 的真实证据：探针第一次把 `/api/orders` 形状写错（返回 `{orders: []}` 而页面要数组）→ 页面显示「这个模块渲染出错 · u.value.filter is not a function · 重新加载页面」，外壳与侧栏不受影响 —— 这正是想要的降级行为。
+  - `/screening` 的历史/最新接口形状没猜对（拦截没命中），页面仍显示真实文档，没有崩；`isStale/daysOld` 对垃圾串的容错由 `frontend/tests/time.test.js` 覆盖（解析失败按 0 天、不报过期）。
+- 结论：本轮改动没有回归；空态与过期提示在两种模式下都能出、且不误触 ErrorBoundary。
+- 下一轮优先级不变（`daysOld` 用到 `/orders` 同步时间与 `/logs` 运行时间、`/screening` 详情复用提示、`REFRESH_AFTER_DAYS` 前后端契约测试），另加一条：探针拦截要对照真实响应形状（数组 vs 包对象），否则会误判。
