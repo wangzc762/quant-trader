@@ -37,3 +37,11 @@ export const isStale = (iso, now = Date.now()) => {
   const t = snapshotTs(iso)
   return t != null && now - t > REFRESH_AFTER_DAYS * 86400000
 }
+
+// 距今整多少天（向下取整，未来/解析失败按 0）：给「数据已 N 天未更新」这类文案用。
+// 与 isStale 共用同一套解析口径，避免各页面自己 new Date() 时区口径不一。
+export const daysOld = (iso, now = Date.now()) => {
+  const t = snapshotTs(iso)
+  if (t == null) return 0
+  return Math.max(0, Math.floor((now - t) / 86400000))
+}

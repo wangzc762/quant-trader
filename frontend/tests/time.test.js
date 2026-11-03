@@ -12,6 +12,7 @@ import {
   snapshotTs,
   agoText,
   isStale,
+  daysOld,
 } from '../src/utils/time.js'
 
 const MIN = 60000
@@ -145,3 +146,17 @@ test('不注入 now 时默认取当前时间（Stats.vue 的调用形式）', ()
   assert.equal(isStale(iso), false)
   assert.equal(typeof agoText('2026-11-02 22:39:00'), 'string')
 })
+
+test('daysOld：向下取整的整天数，未来/解析失败按 0（首页与选股页的「N 天未更新」用）', () => {
+  assert.equal(daysOld(ago(0), NOW), 0)
+  assert.equal(daysOld(ago(DAY - 1), NOW), 0)
+  assert.equal(daysOld(ago(DAY), NOW), 1)
+  assert.equal(daysOld(ago(2 * DAY + 3600000), NOW), 2)
+  assert.equal(daysOld(ago(55 * DAY), NOW), 55)
+  // 未来时刻（时钟偏差）不能被算成负数，也不能触发 stale
+  assert.equal(daysOld(ago(-3 * HOUR), NOW), 0)
+  assert.equal(isStale(ago(-3 * HOUR), NOW), false)
+  // 非法输入
+  for (const v of ['', null, undefined, 'not-a-date']) assert.equal(daysOld(v, NOW), 0)
+})
+

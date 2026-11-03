@@ -80,7 +80,10 @@
              没有 computed_at 时不渲染这一行 -->
         <span class="review-ago" :class="{ stale: reviewStale }" v-if="computedAgo"
               :title="'快照时间 ' + review.computed_at">
-          快照 {{ computedAgo }}<template v-if="reviewStale">（超过 2 天，建议重算）· 16:20 盘后任务自动重算</template>
+          快照 {{ computedAgo }}<template v-if="reviewStale">（超过 2 天，建议重算）· 16:20 盘后任务自动重算 ·<!--
+               过期不等于算错：模拟盘自动分析可能压根没开（user_config.sim.auto_analyze=false），
+               实盘则多半是盘前/盘后任务被跳过。按当前模式给一句自查方向，链接复用 /scheduler 任务中心 -->
+            <span class="review-hint"><template v-if="isSim">模拟盘自动分析可能未开启，先看<router-link class="review-hint-link" to="/scheduler">任务中心</router-link>是否有跳过</template><template v-else>盘前/盘后任务可能跳过，去<router-link class="review-hint-link" to="/scheduler">任务中心</router-link>看看</template></span></template>
         </span>
         <!-- 口径入口统一到标题行：只有一枚 62×24 小胶囊，右对齐贴着标题行，不再单独占一整行 -->
         <span class="help-anchor" v-if="review.available">
@@ -338,6 +341,8 @@ use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, Ca
 const store = usePortfolioStore()
 const modeStore = useModeStore()
 const isReal  = computed(() => modeStore.mode === 'real')
+// 快照过期的提示要按模式分岔：模拟盘自动分析可能没开，实盘则多是任务跳过 —— 两种模式自查路径不同
+const isSim   = computed(() => modeStore.mode === 'sim')
 const days    = ref(90)
 const daily   = ref([])
 const summary = ref({})
@@ -684,6 +689,11 @@ const cumPnlOption = computed(() => {
 .review-ago { margin-left:auto;font-size:11px;color:var(--qt-text-2);line-height:1.6;letter-spacing:.2px; }
 .review-ago.stale { color:var(--qt-warn); }
 .review-ago + .help-anchor { margin-left:0; }
+/* 过期提示的后半句：同一段 11px 小字里再弱一档，用 text-3 而不是另造颜色；
+   链接沿用主题色变量、只加下划线，避免在 warn 文案里蹦出一块默认蓝色 */
+.review-hint { color:var(--qt-text-3); }
+.review-hint-link { color:inherit;text-decoration:underline;text-underline-offset:2px; }
+.review-hint-link:hover { color:var(--qt-text-2); }
 
 /* 复盘卡三态：全局 .empty-state 已给内边距 / 居中 / 灰字，这里只补错误态的配色与换行约束。
    错误摘要可能是 axios 的「Request failed with status code 500」或后端 detail，

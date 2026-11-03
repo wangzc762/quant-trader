@@ -312,6 +312,7 @@ import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 import { digitsOf, fmtMoney, fmtPct, fmtPrice, fmtSignedPct } from '../utils/format'
+import { isStale, daysOld, snapshotTs } from '../utils/time.js'
 
 const candidates = ref([])
 const summary    = ref({})
@@ -401,21 +402,18 @@ const selectedHistory = computed(() => {
 // 「结果较旧」：模拟盘自动分析关掉后，最新结果会一直停在上一次生成日，
 // 页面看起来像坏了。以当前展示文档的时间为准，超过 2 天才提示；
 // 时间缺失或解析不了就当作不知道，不提示。
-const STALE_AFTER_DAYS = 2
 const resultStale = computed(() => {
   const raw = latestDoc.value.screened_at || (historyList.value[0] && historyList.value[0].screened_at)
-  if (!raw) return ''
-  let d
-  try { d = new Date(raw) } catch { return '' }
-  if (Number.isNaN(d.getTime())) return ''
-  const diffDays = (Date.now() - d.getTime()) / 86400000
-  if (!(diffDays > STALE_AFTER_DAYS)) return ''
+  if (!raw || !isStale(raw)) return ''
+  // 解析与「几天前」都走 utils/time.js：isStale 已保证 snapshotTs(raw) 可解析，
+  // 这里的 Date 只用于按本地时区渲染 MM-DD HH:mm，不再参与天数计算。
+  const d = new Date(snapshotTs(raw))
   const pad = n => String(n).padStart(2, '0')
   const when = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
   const why = modeStore.mode === 'real'
     ? '盘前任务未更新，去任务中心查看'
     : '模拟盘自动分析当前为「仅手动触发」'
-  return `本次结果生成于 ${when}（${Math.floor(diffDays)} 天前）· ${why}`
+  return `本次结果生成于 ${when}（${daysOld(raw)} 天前）· ${why}`
 })
 
 const usageLevel = computed(() => {

@@ -163,6 +163,7 @@
 import { ref, computed, onMounted, watch, defineAsyncComponent, h } from 'vue'
 import { api } from '../api'
 import { fmtMoney, fmtNum, fmtPct, fmtPrice, digitsOf } from '../utils/format.js'
+import { isStale, daysOld } from '../utils/time.js'
 
 // KlineChart 内部 import echarts/core（≈491KB）。Dashboard 是首屏路由、本组件被它静态 import，
 // 静态引用会让首屏就下载整个 ECharts；改成异步后只有真的打开「今日待办」详情才加载。
@@ -192,33 +193,11 @@ const isEmpty = computed(() => {
 // ── 数据新鲜度 ────────────────────────────────────────
 // 模拟盘自动分析关掉后，analyzed_at 会一直停在上次跑的时间，页面看起来「数据坏了」。
 // 超过 2 天就在「分析于 …」后面挂一个提示，说明这是旧结果而不是接口挂了。
-const STALE_MS = 2 * 24 * 60 * 60 * 1000   // 2 天
+/** 距今天数（向下取整，解析失败按 0）：口径统一走 utils/time.js */
+const staleDays = computed(() => daysOld(data.value?.analyzed_at))
 
-/** 后端时间串 → 本地 Date：兼容 'YYYY-MM-DD HH:mm:ss' 与 ISO；解析失败返回 null */
-function parseLocalTime(v) {
-  if (v == null || v === '') return null
-  const s = String(v).trim()
-  // 无时区的本地时间串手动拆字段，避免 Safari 把 'YYYY-MM-DD HH:mm:ss' 判为非法
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/)
-  const d = m
-    ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0))
-    : new Date(s)
-  return Number.isNaN(d.getTime()) ? null : d
-}
-
-/** 距今天数（向下取整）；解析失败按 0 处理 */
-const staleDays = computed(() => {
-  const at = parseLocalTime(data.value?.analyzed_at)
-  if (!at) return 0
-  const diff = Date.now() - at.getTime()
-  return diff > 0 ? Math.floor(diff / 86400000) : 0
-})
-
-/** 分析结果是否已过期（>2 天）；解析失败返回 false，不误报 */
-const stale = computed(() => {
-  const at = parseLocalTime(data.value?.analyzed_at)
-  return !!at && Date.now() - at.getTime() > STALE_MS
-})
+/** 分析结果是否已过期（严格 >2 天）；解析失败返回 false，不误报 */
+const stale = computed(() => isStale(data.value?.analyzed_at))
 
 async function load() {
   loading.value = true
