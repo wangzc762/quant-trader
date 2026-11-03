@@ -1748,3 +1748,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 实盘订单页本身有 16 条历史成交，空态在生产不可见 —— 用请求拦截把 `/api/mysql/transactions` 与 `/api/orders` 分别打空，得到「暂无实盘成交 … 去交易页」与「暂无记录 … 去交易」（模拟）。这条经验写进做法：空态要造空数据验证，别指望生产恰好为空。
 - 回归：`audit3.js` 13 路由 × 模拟/实盘 × 390/1600 × 暗/亮 = 52 次整页加载 `issues 0`。
 - 下一轮优先级：①`/screening` 详情里的「已生成 N 天」也可复用同一判定；②`/stats` 空态已有，但「快照 N 小时前」与「模拟盘关闭」可以并成一句；③把三处「超过 2 天」阈值收进 `frontend/src/utils/time.js` 单一常量，避免各页面各写一份；④盘前 08:50 后核 11-03 链路台账（并行度 8 的耗时/429）。
+
+
+## 第 59 轮 · optimize + test（2026-11-03 09:2x）
+
+- 主题：把「过期判定」从各页面各写一份，收口到 `frontend/src/utils/time.js`，顺手让统计页的过期文案说清「是谁没跑」。
+- 公共函数（我改）：`frontend/src/utils/time.js` 新增 `daysOld(iso, now)`（向下取整的整天数，未来/解析失败按 0），与 `isStale`/`agoText` 同一套 `snapshotTs` 口径（无时区一律 +08:00）；`frontend/tests/time.test.js` 补 1 组用例（0/1/2/55 天、未来时刻、非法串），`npm test` 93→94。
+- 三个页面改为复用（worker 并行，文件互不重叠）：
+  - `frontend/src/views/Screening.vue`：删本地 `STALE_AFTER_DAYS` 与自写 `new Date` 解析，改用 `isStale/daysOld/snapshotTs`；文案与链接不变。
+  - `frontend/src/components/TodayActions.vue`：删本地 `STALE_MS/parseLocalTime/staleDays/stale`（净 −21 行），改用 `daysOld/isStale`。
+  - `frontend/src/views/Stats.vue`：过期分支按模式补一句 —— 模拟「模拟盘自动分析可能未开启，先看任务中心是否有跳过」、实盘「盘前/盘后任务可能跳过，去任务中心看看」，任务中心是真链接。
+- 验证（部署 `e9c64ff`）：`npm test` 94 pass、build 3.20s；`/` 仍显示「数据已 11 天未更新」；`/screening` 仍显示「生成于 09-08 18:44（55 天前）…」；`/stats` 用拦截把 `computed_at` 改成 4 天前 → 模拟/实盘两套文案都正确（含任务中心链接），未过期时无任何变化。
+- 数据链路（11-03 早盘，台账实查）：`calendar_refresh` 07:30 succeeded，metrics 补 11-02 的 `fund_flow/basic` 各 65/65，`etf_share_catchup` 补 11-02（174→364，+190）；`dependency_preflight` 08:20 succeeded（19.3s）；`pre_market_real` 08:50 succeeded **18.15 分钟**（并行度 8，与 10-31 那次 20.8 分钟同量级）；`pre_market_sim` skipped（自动关闭，属预期）。日志里没有 429。
+- 下一轮优先级：①把 `daysOld` 也用到 `/orders` 的「同步于」与 `/logs` 的运行时间；②`/screening` 详情里的结果时间复用同一提示组件；③`frontend/src/utils/time.js` 的 `REFRESH_AFTER_DAYS` 与后端 `signal_review.REFRESH_AFTER_DAYS` 加一条契约测试（读常量对比）；④继续盯 15:25 盘后与 16:20 复盘。
