@@ -19,9 +19,9 @@
 ## 现状
 - 生产：`192.168.2.37`。部署目录 `/home/wzc/quant-trader` **不是** git 仓库；仓库在
   `/home/wzc/code/quant-trader`，HEAD 以那里的 `git rev-parse HEAD` 为准（本文档提交后还会前移）。
-  当前：HEAD `9abd54c`，backend/scheduler 镜像 `9abd54c`（15:17 重建，以容器
-  `/app/CODE_VERSION` 为准），frontend 镜像 `3729dca`（15:13 构建）。**6 个 quant 容器** healthy
-  （frontend / frontend-ui3 / backend / scheduler / akshare-api / mongo），`/health/ready` 全 ok。
+  当前：HEAD `7426eb8`（文档），backend/scheduler 镜像 `ecf21a9`，frontend 镜像 `6a7cd85`（以容器
+  `/app/CODE_VERSION` 为准）。**6 个 quant 容器** healthy（frontend / frontend-ui3 / backend /
+  scheduler / akshare-api / mongo），`/health/ready` 全 ok；容器全量测试 `Ran 2066 / OK (skipped=24)`。
 - 本轮自 `0bfb83f` 起共 216 个提交（含本文档）：`9ed860b`（类型/持仓上下文落库 + ETF 资金流因子补数据）、
   `2930916`（快速分析失败路径引用未赋值变量）、`e86567f`（ETF 成分股只按最近候选展开）、
   `4f4bc55`（任务中心/选股/信号三页改用设计变量）、`2893348`（ETF 三分类 + 防御档放行红利低波）、
@@ -568,6 +568,13 @@ caveat 里也分开说。历史读数：拦下 15 条（含买入 1 条），无
     30 样本 + 20 正样本。要训练就多跑长区间回测让止损/止盈触发（10-30 的 05-06～10-23
     那篇 +4.15%、回撤 9.35%、7 笔卖出就是样本）。训练后 `umpire_model.joblib` 才有内容，
     裁决才会真的 VETO。
+16. **历史窗口锚点（已修，2026-11-03）**：`backend/engine/qbot_strategies.py:_fetch_daily_bars` 原先按
+    「今天往前 260 天」载入，历史 `as_of` 会切出 0 根 K 线 —— 因子全中性、回测照样成交。`ecf21a9`
+    改成按 `as_of_date` 锚定 400 天并加「首日 ≤ as_of ≤ 末日」覆盖判断。修复前后同池回测：
+    2025-11→2026-10 从 **+6.50%** 变为 **-2.34%**（此前是假收益），2023-11→2026-10 为 **+43.8%**
+    （年化 13.44%、回撤 15.2%、Sharpe 0.995、29 笔）。剩余偏差：固定 22 只的存活/选择偏差、
+    ETF 资金流缺失（见待续 3）、3 年窗口平移半年后只有 +17.6% —— 下一步用「按日期可得的全市场
+    白名单」+「K 线不足直接判不可评」重做无偏验证。
 15. **裁判 payload 缺 `probability`**：未训练时台账存的是 `{"available": false, "verdict":
     "unavailable", "reason": "裁判模型未训练…"}`，没有 `probability` 字段。前端已兜住（`d01d5c0`/
     `01cfbdb`：缺失时显示「放行/否决」，`unavailable` 显示「不可用」），但后端落库时应显式写
