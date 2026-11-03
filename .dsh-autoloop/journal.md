@@ -2130,3 +2130,14 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   2. 二次意见超时从 20s 压到 8–10s（qwen 常态 15–19s，多等无收益）。
   3. 选股并行受限于网络/DB：考虑先 `prewarm` 新闻与 bars 再并行，或把并发 4→8 观察收益与限流。
   4. `llm_usage.summarize` 的 `latency_ms_avg` 在把 `fast_second_skipped`（延迟 0）算进去后会被拉低，报表口径要单独看 `by_scene`。
+
+
+## 第 13 轮 · analyze（2026-11-03 11:4x）
+
+- 复核置信度用途：`backend/engine/risk.py:55/247` 用 `signal.confidence < gate` 拦单，`backend/engine/signal_history.py` 的 `enforce_ceiling` 升级「持有→买入」只看评分/覆盖/新闻、**不看置信度**。结论：二次意见对「持有」只影响 ±0.05/0.10 的置信度数字，且升级后那个数字仍会过闸 —— 这就是为什么「持有 0.61 还白等 18.7s」是纯浪费。
+- 定位本轮三处（互不重叠）：
+  1. `backend/engine/analyst.py`：跳过条件从「持有且 ≥0.7」放宽到「持有即跳过」（买/卖一律复核），并把 reasoning 文案改成「结论为持有，第二模型复核不影响动作，跳过」。
+  2. `backend/engine/screener.py`：`_apply_qbot_strategy_scores` 并行前先预热复核池（`news_sentiment.prewarm` + `qbot_strategies.prefetch_bars`），把冷启动的网络大头从 4 路并发里挪出来。
+  3. `backend/engine/factor_ic.py`：`compute_ic` 是 `for date: for sym: evaluate_symbol(...)` 的双层串行（20–56 天 × 几十只），改成线程池（保留原顺序写回、单点异常隔离），IC 计算是这个函数近期最贵的地方。
+- 我改共享配置：`second_timeout_s` 默认 20→10（`backend/config.py` + `config.yaml`）。
+- 验收：容器全量测试；`compute_ic` 计时对比（改前 11.5s 冷 / 4.96s 另一口径）；真实持有→快照「跳过第二模型」；盘前/盘中不报错。
