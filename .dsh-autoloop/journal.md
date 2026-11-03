@@ -2401,3 +2401,21 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - **全量测试**：部署 `5517437` 后 `Ran 2226 tests in 199.510s / OK (skipped=24)`（新增 60 条：28 回放 + 27 覆盖 + 5 data_gap）。
 - **未发现新失败**。两个可跟进的观察：①存量选股文档没有新键，前端要按「缺键 = 可评」处理（后端已兼容，前端下一轮加展示时要显式兜底）；②今天候选分最高 0.594 卡在 0.60 线下，是否阈值偏严值得用全池回测的分数分布再看一眼（不要凭感觉调）。
 - **下一轮优先级**：①277 只池跑逐年（y1a/y2/y3）与 YTD，回答「2023-11→2024-10 那 33 笔止损是不是窗口特性」；②把全池回测收进 `backend/scripts/backtest_pool.py`（现在用的是 `/app/data/bt_all.py` 临时文件）；③ETF 主力资金流成分股指标扩量；④前端展示 `data_gap`（`Screening.vue` 候选行加「数据不足」标记）；⑤退市/停牌标的缺口清单。
+
+## 第 25 轮 · analyze（2026-11-03 16:16–16:22）三个待办的真假与拆分
+
+**读数结论**
+- **阈值 0.60 不是太严**：查 `screening_results` 最近 25 轮（2026-09-11 起），每日 15 只候选的最高分常态是 **0.709–0.751**，`can_buy` 1–5 只；今天这轮 0.594 是样本里最低的一次——是「今天全市场弱」，不是口径坏了。**本轮不调阈值**（调阈值属于按单日结果改参数）。
+- **ETF 主力资金流的「扩量」对回测基本没用**：`fund_flow._etf_flow_from_constituents` 要求成分股的 `fund_flow` 指标已入库（`metrics_store.get('fund_flow', code, as_of)`），而 `metrics_ingest` 只给「最近一期选股候选里的 ETF」（`MAX_CANDIDATE_ETFS=25`）展开成分股。回测池里的 277 只是历史代码，绝大多数既不在今天的候选里、也没有历史资金流指标 → 回测里 ETF 这一因子**不可能**补齐；日志里「ETF 516310 无主力资金流数据」是必然的。**结论：不做「ETF 资金流回补」，改为在回测输出里显式标记「ETF 因子缺位」并在文档写明，避免以后把它当缺陷重复追。**
+- **全池回测要固化**：现在用的是 `/app/data/bt_all.py`、`/app/data/bt_win.py` 两个临时脚本（容器重建就丢），逐年跑要反复贴命令，必须收进 `backend/scripts/`。
+- **前端 `data_gap` 展示是真空缺**：`Screening.vue` 已有 `tag` 体系（`tag-pass/tag-hold/tag-block`）和 `strategySignals()`，但没有任何地方读 `qbot_evaluable`/`data_gap`；后端已经透出两键（本轮 test 相位真机验证过），页面还是把「K线不足」的候选当普通候选显示。
+- **分数分布诊断缺口**：想知道「0.60 线到底卡掉多少」，需要把回测产出（`orders[].features.score`）与每日候选分数做成分布/分位表；现在只能手敲 python 查，应该固化成只读脚本。
+
+**并行拆分（3 路，文件不相交）**
+- worker-a · `backend/scripts/backtest_pool.py` + `backend/tests/test_backtest_pool.py` · 读 coverage CSV 的某一档（3y/1y/all），跑 `BacktestEngine`，输出 metrics+orders JSON，stdout 打「策略/基准/超额」一行；纯函数（选代码、格式化汇总）可单测，不联网取新闻。
+- worker-b · `frontend/src/views/Screening.vue`（+ 必要时 `frontend/src/utils/instrumentType.js` 不动）· 候选行加「数据不足」标签：`qbot_evaluable === false` 时显示 `数据不足（{{ data_gap }}）`，未知/缺键按可评处理；不引入新依赖，`npm run build` 必须过。
+- worker-c · `backend/scripts/score_distribution.py` + `backend/tests/test_score_distribution.py` · 只读：从回测 orders JSON 或 Mongo `screening_results` 算分数分布（p50/p75/p90/max、≥0.60 占比、按日期最大分），纯函数 + CLI。
+
+**主代理本轮自己做（不占 worker）**：用现有 `/app/data/bt_win.py` 跑 277 只池的逐年（2023-11→2024-10、2024-11→2025-10、2025-11→2026-10）+ YTD，回答「33 笔止损是不是窗口特性」；结果写 HANDOFF §24。
+
+**明确不做**：不改 0.60 阈值；不做 ETF 资金流回补；不碰风控默认参数（§19 结论仍成立）。
