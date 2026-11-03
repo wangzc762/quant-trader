@@ -23,12 +23,21 @@
       <span class="filter-summary">{{ filteredTotal }} 条 · {{ groups.length }} 批次</span>
     </div>
 
-    <div v-if="!groups.length" class="card">
+    <!-- 失败态优先：接口挂了 ≠ 今天没有信号。以前 load() 没有 catch，失败时 signals
+         还是空数组，页面就落进下面的空态说「暂无信号记录」。这里先说清楚是失败，
+         并就地给一条重试；旧数据不清空，但也不渲染成表格，免得拿上一次的结果冒充这一次 -->
+    <div v-if="loadErr" class="empty-state state-error" role="alert">
+      <p class="empty-title">信号加载失败</p>
+      <p class="empty-hint state-error-msg" :title="loadErr">{{ loadErr }}</p>
+      <button class="btn btn-sm" @click="load">重试</button>
+    </div>
+
+    <div v-if="!loadErr && !groups.length" class="card">
       <div class="empty-state"><div class="empty-icon">◉</div>{{ signals.length ? '无匹配信号，试试调整筛选' : '暂无信号记录' }}</div>
     </div>
 
-    <!-- 按分析批次分组 -->
-    <div class="card batch-card" v-for="g in groups" :key="g.key">
+    <!-- 按分析批次分组（有 loadErr 时整块不渲染；条件里不碰 v-for 作用域） -->
+    <div v-if="!loadErr" class="card batch-card" v-for="g in groups" :key="g.key">
       <div class="batch-header" @click="toggleBatch(g.key)">
         <div class="bh-left">
           <span class="bh-caret">{{ collapsed[g.key] ? '▸' : '▾' }}</span>
@@ -256,6 +265,7 @@ const KlineChart = defineAsyncComponent({
 })
 
 const signals    = ref([])
+const loadErr    = ref('')     // 最近一次加载的错误原文；空串 = 这次拿到了数据
 const filterCode = ref('')
 const filterAction = ref('')   // '' | 买入 | 卖出 | 持有
 const filterRisk   = ref('')   // '' | pass | block
@@ -298,8 +308,15 @@ onUnmounted(() => {
 watch(() => modeStore.mode, load)
 
 async function load() {
-  signals.value = (await api.getSignals(200, undefined, modeStore.mode)).data || []
-  expandedId.value = null
+  try {
+    signals.value = (await api.getSignals(200, undefined, modeStore.mode)).data || []
+    loadErr.value = ''
+    expandedId.value = null
+  } catch (e) {
+    // 只记错误、不动 signals / expandedId：刷新失败时继续留着上一次的数据，
+    // 由模板的 loadErr 态说明「这次没拿到」，而不是把失败说成「没有信号」
+    loadErr.value = e?.message || String(e)
+  }
 }
 
 // ── 筛选 + 批次分组 ────────────────────────────────────
@@ -514,6 +531,12 @@ const actionAdvice = a => {
 .metric label { display:block;margin-bottom:5px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs); }
 .metric strong { display:block;font-family:var(--qt-font-num);font-size:17px; }
 .metric small { display:block;margin-top:4px;color:var(--qt-text-2);font-size:var(--qt-fs-2xs);line-height:1.4; }
+/* 失败态：全局 .empty-state / .empty-title / .empty-hint（App.vue 的 <style>）已经给了
+   内边距、居中和灰字，本文件只补这一态要的配色与换行约束。错误原文可能是 axios 的
+   「Request failed with status code 500」或后端 detail，一律允许在任意位置断行，
+   窄屏下不撑出横向滚动；按钮沿用全局 .btn / .btn-sm */
+.state-error .empty-title { color:var(--qt-up); }
+.state-error-msg { max-width:52ch;word-break:break-all; }
 @media (max-width:900px) {
   .detail-panel { grid-template-columns:1fr; }
   .decision-grid { grid-template-columns:1fr; }

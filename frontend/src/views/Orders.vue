@@ -38,8 +38,15 @@
         </span>
       </div>
 
+      <!-- 接口失败只降级这一块：筛选条、日期、模块下拉与卡片头仍在，异常不再冒到 ErrorBoundary -->
+      <div v-if="loadErr" class="empty-state state-error" role="alert">
+        <p class="empty-title">订单加载失败</p>
+        <p class="empty-hint state-error-msg" :title="loadErr">{{ loadErr }}</p>
+        <button class="btn btn-sm" @click="load">重试</button>
+      </div>
+
       <!-- 模拟订单 -->
-      <div class="table-wrap" v-if="isSim && shown.length">
+      <div class="table-wrap" v-else-if="isSim && shown.length">
       <table class="data-table">
         <thead><tr>
           <th data-tip="订单创建时间">时间</th><th data-tip="股票代码">代码</th>
@@ -133,6 +140,9 @@ const filterModule = ref('')
 const modules      = ref([])
 const dirFilter    = ref('')
 const statusFilter = ref('')
+// 接口失败只降级成列表区的错误块（就地提示 + 重试），
+// 以前异常一路冒到 ErrorBoundary，整个模块被换成「这个模块渲染出错」，筛选条也跟着消失
+const loadErr      = ref('')
 
 const dirOptions = ['全部', '买入', '卖出']
 const statusOptions = [
@@ -165,16 +175,28 @@ function fmtTime(t) {
 }
 
 onMounted(async () => {
-  modules.value = (await api.getMysqlModules()).data
+  // 模块下拉只是辅助筛选：拿不到就留空，不阻断下面的订单列表
+  try {
+    modules.value = (await api.getMysqlModules()).data || []
+  } catch (e) {
+    modules.value = []
+    console.warn('[orders] 实盘模块列表加载失败', e)
+  }
   await load()
 })
 watch(() => modeStore.mode, load)
 
 async function load() {
-  if (isSim.value) {
-    items.value = (await api.getOrders(200, filterDate.value || undefined)).data
-  } else {
-    items.value = (await api.getMysqlTx(200, filterModule.value || undefined)).data
+  try {
+    if (isSim.value) {
+      items.value = (await api.getOrders(200, filterDate.value || undefined)).data
+    } else {
+      items.value = (await api.getMysqlTx(200, filterModule.value || undefined)).data
+    }
+    loadErr.value = ''
+  } catch (e) {
+    // 就地降级：错误文案写进 loadErr 交给模板，异常不再外抛（否则 ErrorBoundary 接管整个模块）
+    loadErr.value = e?.message || String(e)
   }
 }
 
@@ -206,6 +228,10 @@ const statusHint  = s => ({ filled:'按市价成功撮合', pending:'等待撮�
 .date-input::-webkit-datetime-edit-fields-wrapper { color:var(--qt-text-1); }
 .date-input::-webkit-calendar-picker-indicator { cursor:pointer;opacity:.7; }
 .date-input::-webkit-calendar-picker-indicator:hover { opacity:1; }
+/* 列表区错误态：全局 .empty-state 已给内边距/居中，这里只补配色与错误摘要的换行约束 ——
+   摘要可能是 axios 的「Request failed with status code 500」或后端 detail，长串要能在 390px 内断行 */
+.state-error .empty-title { color:var(--qt-up); }
+.state-error-msg { max-width:52ch;word-break:break-all; }
 
 @media (max-width: 640px) {
   .filter-stack { align-items:stretch; }

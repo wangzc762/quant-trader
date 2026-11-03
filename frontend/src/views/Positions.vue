@@ -24,6 +24,13 @@
       <div class="card" style="grid-column:1/2">
         <div class="card-header">{{ isSim ? '模拟持仓明细' : '实盘持仓明细' }}</div>
 
+        <!-- 模拟：接口失败要说清原因并给重试；与「暂无持仓」分开，不然读者会当成真的空仓 -->
+        <div v-if="isSim && loadErr.sim" class="empty-state state-error" role="alert">
+          <p class="empty-title">持仓加载失败</p>
+          <p class="empty-hint state-error-msg" :title="loadErr.sim">{{ loadErr.sim }}</p>
+          <button class="btn btn-sm" @click="reloadSim">重试</button>
+        </div>
+
         <!-- 模拟 -->
         <div class="table-wrap" v-if="isSim && positions.length">
         <table class="data-table">
@@ -67,8 +74,15 @@
         </table>
         </div>
 
+        <!-- 实盘：只报实盘自己的错，模拟成功也不该把这里刷成空 -->
+        <div v-if="!isSim && loadErr.real" class="empty-state state-error" role="alert">
+          <p class="empty-title">持仓加载失败</p>
+          <p class="empty-hint state-error-msg" :title="loadErr.real">{{ loadErr.real }}</p>
+          <button class="btn btn-sm" @click="loadReal">重试</button>
+        </div>
+
         <!-- 实盘 -->
-        <div class="table-wrap" v-else-if="!isSim && realHoldings.length">
+        <div class="table-wrap" v-if="!isSim && realHoldings.length">
         <table class="data-table">
           <thead><tr>
             <th>分类</th><th data-tip="代码">代码</th><th>名称</th>
@@ -110,8 +124,9 @@
         </div>
 
         <!-- 空态按模式分岔：实盘数据来自 MySQL 账户，成交要 T+1 才会进持仓，
-             不写清来源与延迟，用户会当成「同步坏了 / 页面没数据」。 -->
-        <div v-else class="empty-state">
+             不写清来源与延迟，用户会当成「同步坏了 / 页面没数据」。
+             只在当前 tab 没有加载错误时出现（有错时上方错误块已经说明了原因）。 -->
+        <div v-if="showEmpty" class="empty-state">
           <div class="empty-icon">▣</div>
           <p class="empty-title">{{ isSim ? '暂无持仓' : '实盘账户暂无持仓' }}</p>
           <p class="empty-hint" v-if="isSim">下单成交后，这里会显示成本、浮动盈亏与仓位占比</p>
@@ -172,6 +187,18 @@ const realModules  = ref([])
 const realModule   = ref('')
 const syncing      = ref(false)
 const expanded     = ref(null)          // 展开K线的持仓代码
+/* 加载失败 ≠ 真的空仓：模拟/实盘各记一条，谁失败谁报错，不互相覆盖。
+   （以前 Promise.all 失败被 catch 吞掉，页面只剩「暂无持仓」，读者分不清接口挂了还是没仓位） */
+const loadErr = ref({ sim: '', real: '' })
+const setLoadErr = (k, v) => { loadErr.value = { ...loadErr.value, [k]: v } }
+// 错误摘要：优先后端 detail（可能是对象），否则 e.message；压成一行并截断，错误块只放「为什么失败」
+const errBrief = e => {
+  const d = e && e.response && e.response.data && e.response.data.detail
+  const raw = typeof d === 'string' && d.trim() ? d : ((e && e.message) || '')
+  const line = String(raw).replace(/\s+/g, ' ').trim()
+  if (!line) return '请求失败（未返回错误信息）'
+  return line.length > 120 ? `${line.slice(0, 120)}…` : line
+}
 
 function toggle(code) {
   const c = String(code)
@@ -193,7 +220,17 @@ const t1Tip     = pos => {
     : `买入日 ${pos.buy_date || '未知'}，可卖 ${pos.available}/${pos.quantity} 股，T+1 解锁尚未生效`
 }
 
-onMounted(() => { store.fetch(); loadReal() })
+onMounted(() => { reloadSim(); loadReal() })
+
+// 模拟持仓：失败写 loadErr.sim，成功清空 —— 只有「无错误且无持仓」才是空态
+async function reloadSim() {
+  try {
+    await store.fetch()
+    setLoadErr('sim', '')
+  } catch (e) {
+    setLoadErr('sim', errBrief(e))
+  }
+}
 
 // 后端每次价格同步时自动刷新实盘持仓（保留当前模块过滤）
 watch(() => store.priceUpdateTs, () => { if (!isSim.value) loadReal() })
@@ -206,14 +243,23 @@ async function loadReal() {
     ])
     realHoldings.value = h.data
     realModules.value  = m.data
-  } catch {}
+    setLoadErr('real', '')
+  } catch (e) {
+    // 失败不清空已有数据：错误条与上一次的表格并存，比直接清成「暂无持仓」诚实
+    setLoadErr('real', errBrief(e))
+  }
 }
-async function refresh() { store.fetch(); await loadReal() }
+async function refresh() { await Promise.all([reloadSim(), loadReal()]) }
 async function syncAndReload() {
   syncing.value = true
   try { await api.syncPrices(); setTimeout(loadReal, 5000) }
   finally { setTimeout(() => { syncing.value = false }, 5000) }
 }
+
+// 空态判定：当前 tab 有错误时不显示「暂无持仓」，让错误块自己说原因并给重试
+const showEmpty = computed(() => isSim.value
+  ? !positions.value.length && !loadErr.value.sim
+  : !realHoldings.value.length && !loadErr.value.real)
 
 const pieData = computed(() => {
   if (isSim.value) {
@@ -266,6 +312,10 @@ const pnlCls = v => +v>0?'profit':+v<0?'loss':'neutral'
 .row-caret { display:inline-block;width:12px;color:var(--qt-text-2);font-size:10px; }
 /* 实盘空态唯一的重点词是「T+1」这段延迟：只借二级文字色加重，不新增色值 */
 .empty-em { color:var(--qt-text-2);font-weight:600; }
+/* 错误态：结构复用全局 .empty-state，只把标题换成告警色；
+   错误串可能是整段响应体，压宽并允许断词，别把卡片撑破 */
+.state-error .empty-title { color:var(--qt-up); }
+.state-error-msg { max-width:52ch;word-break:break-all; }
 /* 「可卖」下面的 T+1 说明：今日买入按规则明日才可卖，是正常规则不是异常，
    所以走三级文字色、不上红；只有买日更早却还没解锁（调度/数据异常）才用 warn。 */
 .t1-note {
