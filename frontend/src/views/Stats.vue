@@ -613,7 +613,7 @@ const dayPnlPctOption = computed(() => ({
   tooltip: tooltipBase('%'),
   grid: { left: 55, right: 20, top: 20, bottom: 30 },
   xAxis: { type: 'category', data: daily.value.map(d => d.date), ...axisStyle(), splitLine: { show: false } },
-  yAxis: { type: 'value', ...axisStyle(), axisLabel: { ...axisStyle()().axisLabel, formatter: v => v.toFixed(1) + '%' } },
+  yAxis: { type: 'value', ...axisStyle(), axisLabel: { ...axisStyle().axisLabel, formatter: v => v.toFixed(1) + '%' } },
   series: [{
     type: 'bar',
     data: daily.value.map(d => ({
