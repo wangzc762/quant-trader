@@ -60,11 +60,11 @@
 
 ## 第 1 轮 · 测试相位结果（2026-11-02 13:3x）
 
-- 部署：服务器 reset 到 f4ce3f → 重建 quant-frontend → 8090；补完 6049313（顶栏内边距 32→14）后再重建一次。
+- 部署：服务器 reset 到 bf4ce3f → 重建 quant-frontend → 8090；补完 6049313（顶栏内边距 32→14）后再重建一次。
 - 390px 实测（stripm.js，5 页 / /signals /backtest /settings /stats）：
   docW=390, topbar.scrollWidth=390, clientWidth=390 全部通过；状态带宽度 362（= 390 − 28 内边距），
   .rs-detail 179px 且 	ext-overflow=ellipsis，不再外溢。
-- 1600px 回归（shot.js / + 3check.js）：无 JS 报错、token/圆角不变，总览截图与改动前一致。
+- 1600px 回归（shot.js / + v3check.js）：无 JS 报错、token/圆角不变，总览截图与改动前一致。
 - 遗留噪声：mobile.js 仍会报 
 s-detail:334/179 一类 —— 那是 [data-tip]::after 提示气泡的 scrollWidth
   （绝对定位、不可见），不是真实溢出。判「真溢出」要看 document.scrollWidth 与 	opbar.scrollWidth，
@@ -73,7 +73,7 @@ s-detail:334/179 一类 —— 那是 [data-tip]::after 提示气泡的 scrollWi
 ## 下一轮（第 2 轮）计划
 
 **回测配置表单的「单位脱框」**：/backtest 里「初始资金 元」「单股仓位上限 %」「止损线 %」「止盈线 %」
-的输入框右侧，单位文字浮在列右缘（.risk-row 全局 lex:1 + input width:100% 把 .unit 挤出框外，
+的输入框右侧，单位文字浮在列右缘（.risk-row 全局 flex:1 + input width:100% 把 .unit 挤出框外，
 measured：input 右缘 1517 / 单位 1525..1539 / 列右缘 1539）—— 改成输入框内后缀（suffix chip），
 顺手把「ML 交易裁判」的长段落限宽到 ~80ch，避免 1600 宽下一行 280 字。
 
@@ -100,12 +100,12 @@ measured：input 右缘 1517 / 单位 1525..1539 / 列右缘 1539）—— 改�
 3. 不动 Settings 的同名 .risk-row（那里输入框是固定 112px、单位本来就在框右手边，观感正常）。
 
 ### 验证方式
-1600 暗色 + 390 移动端截图；量「单位右缘 − 输入框右缘 = 0，且单位在框内」（tunit.js 扩展一列 inBox）；
+1600 暗色 + 390 移动端截图；量「单位右缘 − 输入框右缘 = 0，且单位在框内」（btunit.js 扩展一列 inBox）；
 
 pm run build 通过 → 部署 8090 → HANDOFF 里不用新开条目（属于视觉收口，记日志即可）。
 
-### 执行（commit 976cbb）
-rontend/src/views/Backtest.vue 作用域样式新增：
+### 执行（commit b976cbb）
+frontend/src/views/Backtest.vue 作用域样式新增：
 
 `css
 .bt-form .risk-row { position:relative; }
@@ -116,13 +116,13 @@ pm run build 通过 → 部署 8090 → HANDOFF 里不用新开条目（属于�
 并把 .umpire-hint 加 max-width:88ch。自检 
 pm run build 通过（6.2s）。
 
-### 测试结果（生产 8090，976cbb）
+### 测试结果（生产 8090，b976cbb）
 - 重建 quant-frontend 并 up -d，容器 healthy。
-- 1600px 量测（tunit2.js）：四个带单位的输入全部 inBox=true，单位距框右缘 14px；
+- 1600px 量测（btunit2.js）：四个带单位的输入全部 inBox=true，单位距框右缘 14px；
   「初始资金 元」「单股仓位上限 %」「止损线 %」「止盈线 %」未见脱框；ML 裁判说明宽从 1230 → **750px**。
 - 390px（mobile.js /backtest 390）：document.scrollWidth = 390，页面无横向滚动；
-  t-form:348/320 仍是 [data-tip]::after 的隐含宽度，不是真实溢出。截图里单位在框内、单列表单正常。
-- 暗色截图 t_form.png 已确认；亮色未单独截（只改了颜色为 --qt-text-3，双主题下该 token 都有定义）。
+  bt-form:348/320 仍是 [data-tip]::after 的隐含宽度，不是真实溢出。截图里单位在框内、单列表单正常。
+- 暗色截图 bt_form.png 已确认；亮色未单独截（只改了颜色为 --qt-text-3，双主题下该 token 都有定义）。
 
 ## 下一轮（第 3 轮）计划
 
@@ -141,16 +141,16 @@ pm run build 通过（6.2s）。
 下单是不可逆动作，最该在点按钮前把这些数摆出来。
 
 ### 证据（代码 + 生产页面）
-- Trade.vue:305 只定义了 mtMoney；executeBuy 里金额是下单后才 price*quantity 算的，界面上没有预览。
-- 后端已有精确口径，前端可直接对齐：ackend/engine/paper.py:92 _calc_cost ——
-  mount = price*qty、commission = max(amount*rate, min)、卖出再按 config.stamp_duty_rate_for(code) 收印花税（ETF/可转债免征）。
+- Trade.vue:305 只定义了 fmtMoney；executeBuy 里金额是下单后才 price*quantity 算的，界面上没有预览。
+- 后端已有精确口径，前端可直接对齐：backend/engine/paper.py:92 _calc_cost ——
+  amount = price*qty、commission = max(amount*rate, min)、卖出再按 config.stamp_duty_rate_for(code) 收印花税（ETF/可转债免征）。
   GET /api/settings 返回 matching（commission_rate 默认 0.0003、commission_min 5.0、stamp_duty_rate 0.0005）。
-- 标的类型可从 GET /api/detect/{code} 拿（Trade.vue 的 etchBuyPrice 已经会调，存进 uy.stockInfo.type）；
+- 标的类型可从 GET /api/detect/{code} 拿（Trade.vue 的 fetchBuyPrice 已经会调，存进 buy.stockInfo.type）；
   卖出侧持仓没有类型字段，选中持仓时需自己调一次 detect。
 
 ### 本轮做法
-1. Trade.vue 挂载时 pi.getSettings() 取 matching，存 ees（拿不到就用 0.0003/5/0.0005 兜底）。
-2. 新增两个 computed：uyCost、sellCost（金额 / 佣金 / 印花税 / 合计或净额 / 下单后现金）；
+1. Trade.vue 挂载时 api.getSettings() 取 matching，存 fees（拿不到就用 0.0003/5/0.0005 兜底）。
+2. 新增两个 computed：buyCost、sellCost（金额 / 佣金 / 印花税 / 合计或净额 / 下单后现金）；
    卖出印花税仅当类型是 stock 时计，类型未知按 0 处理并在文案里注明「按 ETF 口径」。
 3. 模板在「可用资金」下方插入「费用预估」三行：预计金额、预计费用（佣金 + 印花税分项）、下单后可用；
    超出可用资金时最后一行变红并附差额。实盘（没有台账现金）隐藏「下单后可用」。
@@ -158,28 +158,28 @@ pm run build 通过（6.2s）。
 
 ### 验证方式
 puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的真实价），读三行文本与手算对照：
-mount=price*100、commission=max(amount*0.0003, 5)、	otal=amount+commission、cashAfter=1000000-total；
+amount=price*100、commission=max(amount*0.0003, 5)、	otal=amount+commission、cashAfter=1000000-total；
 再切数量到 100000 触发超预算标红；ETF（如 512480）卖出无印花税。截图 1600/390。
 
 ### 执行（optimize）
 - Trade.vue：
-  - 挂载时 pi.getSettings() 取 matching（commission_rate/commission_min/stamp_duty_rate），拿不到用 0.0003/5/0.0005 兜底。
-  - 新增 uyCost/sellCost computed：金额、佣金（含 5 元最低）、印花税（仅 stock 卖出）、合计/净额、下单后可用；
+  - 挂载时 api.getSettings() 取 matching（commission_rate/commission_min/stamp_duty_rate），拿不到用 0.0003/5/0.0005 兜底。
+  - 新增 buyCost/sellCost computed：金额、佣金（含 5 元最低）、印花税（仅 stock 卖出）、合计/净额、下单后可用；
     数值统一两位取整，与 paper._calc_cost 一致。
   - 买入数量下方插入「费用预估」块（成交金额 / 佣金 / 合计支出 / 下单后可用），超预算时末行标红并显示「还差 ¥x」。
   - 卖出「预计到账」从 金额×0.999 的错误估算改成「金额 − 佣金 − 印花税」，并单列印花税行（ETF/可转债显示「免征」）。
   - 卖出选中持仓时补一次 /api/detect/{code} 拿类型，决定印花税免不免。
-- 提交：0d13f0（功能）、8d7e779（去重复 ¥、两位取整、印花税负号），均已推送并部署 8090。
+- 提交：a0d13f0（功能）、8d7e779（去重复 ¥、两位取整、印花税负号），均已推送并部署 8090。
 
 ### 测试（test）
-- puppeteer ee.js：输入 600519 → 刷新取价 1439.98 → 100 股：
+- puppeteer fee.js：输入 600519 → 刷新取价 1439.98 → 100 股：
   成交金额 ¥143,998.00 / 佣金 ¥43.20 / 合计 ¥144,041.20 / 下单后可用 ¥855,958.80，与手算一致（143998×0.0003=43.1994→43.20）。
   改 100000 股 → 下单后可用变负、显示「还差 ¥144,184,240,599.40，请减少数量」。
-- ee_sell.js（拦截 /api/mysql/holdings 与 /api/detect，不动生产台账）：
+- fee_sell.js（拦截 /api/mysql/holdings 与 /api/detect，不动生产台账）：
   - 个股 600519 100 股 @1440：金额 ¥144,000 / 佣金 -¥43.20 / 印花税 -¥72.00 / 到账 ¥143,884.80（0.0005 正确）。
   - ETF 512480 1000 份 @1.05：金额 ¥105 / 佣金 -¥5.00（最低佣金生效）/ 印花税 免征 / 到账 ¥100.00。
 - 主题/尺寸：1600 亮色、390 均无页面级横向滚动（scrollW=390）；390 下 .card 视觉未裁切。
-- 截图：.shots/fee_buy.png、ee_sell_stock.png、ee_sell_etf.png、light1600_trade.png。
+- 截图：.shots/fee_buy.png、fee_sell_stock.png、fee_sell_etf.png、light1600_trade.png。
 
 ### 下一轮候选（写进待办）
 1. 模拟盘建仓路径的空态与首笔成交之后的卖出表单（目前 0 持仓，无法在生产上走完整卖出流程）——可以在前端用一次「模拟买入 100 股 512480」造真实持仓后验证（会改模拟台账，需先记下来）。
@@ -191,12 +191,12 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
   → Ran 15 tests in 0.175s / OK，说明前端对齐的口径没有和引擎漂移。
 - 生产接口：GET /api/settings 的 matching = {price_mode: ask1, commission_rate: 0.0003, commission_min: 5.0, stamp_duty_rate: 0.0005, lot_size: 100}，前端读的就是这份。
 - 产物：8090 bundle index-BfecIhJN.js 里含「下单后可用」（grep 命中 1 次），确认部署的是新前端。
-- 边界（ee_edge.js，原生 setter 驱动 v-model）：
+- 边界（fee_edge.js，原生 setter 驱动 v-model）：
   - 手填 1.05 × 100 股：成交金额 ¥105.00 / 佣金 ¥5.00（最低佣金）/ 合计 ¥110.00 / 下单后 ¥999,890.00。
   - 清空价格：.fee-block 消失（hidden=true），不会留一个 0 元预估。
-- 配置接口异常（ee_fallback.js，拦截 /api/settings 返回 500）：仍能算出 ¥1,000 → 佣金 ¥5.00 → 合计 ¥1,005.00，pageerror 为空 —— 兜底默认值生效。
+- 配置接口异常（fee_fallback.js，拦截 /api/settings 返回 500）：仍能算出 ¥1,000 → 佣金 ¥5.00 → 合计 ¥1,005.00，pageerror 为空 —— 兜底默认值生效。
 - 主题/尺寸：亮色 1600 截图中 .fee-block 用 --qt-bg-sunken 的浅灰底、合计用强调色，层级清楚；390 窄屏四行数字完整换行，document.scrollWidth=390 无横向滚动。
-- 截图：.shots/fee_light.png、ee_m390b.png、ee_buy.png、ee_sell_stock.png、ee_sell_etf.png。
+- 截图：.shots/fee_light.png、fee_m390b.png、fee_buy.png、fee_sell_stock.png、fee_sell_etf.png。
 
 ### 遗留与下一轮优先级
 1. **卖出链路还没有在真实台账上走通过**：生产模拟盘 0 持仓，卖出表单只在拦截造的假持仓下验过。
@@ -212,26 +212,26 @@ puppeteer 在 /trade 填 600519 + 100 股（价格用「查询现价」拿到的
 2) 读代码时发现一个更值得修的口径问题：**模拟盘不按你填的价格成交**。
 
 ### 证据
-- ackend/api/routes.py:395 trade_buy：sim 分支只把 code/quantity 传给 PaperEngine.place_order，**ody.price 被忽略**；
-  ackend/engine/paper.py 的 place_order 用 _get_exec_price 按 matching.price_mode（生产是 sk1）从行情取价。
+- backend/api/routes.py:395 trade_buy：sim 分支只把 code/quantity 传给 PaperEngine.place_order，**body.price 被忽略**；
+  backend/engine/paper.py 的 place_order 用 _get_exec_price 按 matching.price_mode（生产是 ask1）从行情取价。
   实盘分支则把 price 交给 
 eal_account.trade_buy —— 两边对「买入价格」的语义不一致。
-- 前端 Trade.vue 把这个价格当成交价用：executeBuy 里 mount = buy.value.price * quantity 写进「本次会话成交记录」，
+- 前端 Trade.vue 把这个价格当成交价用：executeBuy 里 amount = buy.value.price * quantity 写进「本次会话成交记录」，
   成功提示也是 @ ¥；上一轮刚加的费用预估同样按这个价算。→ 模拟盘下这是**假成交价**。
-- T+1：paper._fill_buy 里当天买入 vailable=0（	oday = date.today()），所以「今天买、今天卖」在模拟盘不可能；
+- T+1：paper._fill_buy 里当天买入 available=0（	oday = date.today()），所以「今天买、今天卖」在模拟盘不可能；
   要验卖出必须先有可卖持仓。
 
 ### 本轮做法（optimize 相位执行）
 1. 前端按模式区分价格语义：模拟盘价格标签改「参考价（按卖一价成交）」，实盘保持「买入价格（元）」；
    成交后用接口返回的 
 esult.price 显示/记录，而不是用户填的值；费用预估在模拟盘注明「按参考价估算，实际以卖一价成交」。
-2. 端到端验卖出：模拟盘买 100 份 512480（现价 ¥0.744，约 ¥79.40 含 5 元最低佣金）→ 读 orders/ccount 核对
-   成交价、佣金、现金；再把该持仓 vailable 置 100（模拟 T+1 次日），用界面卖出 100 份，核对 orders（ETF 印花税应为 0）、
+2. 端到端验卖出：模拟盘买 100 份 512480（现价 ¥0.744，约 ¥79.40 含 5 元最低佣金）→ 读 orders/account 核对
+   成交价、佣金、现金；再把该持仓 available 置 100（模拟 T+1 次日），用界面卖出 100 份，核对 orders（ETF 印花税应为 0）、
    现金回补与界面「预计到账」是否一致。
 3. 这笔测试持仓与两笔订单会留在模拟台账里，写进 HANDOFF 备查，不做隐藏。
 
 ### 验证方式
-容器内查 orders 最近两行（price/amount/commission/stamp_duty/realized_pnl）与 ccount.cash；
+容器内查 orders 最近两行（price/amount/commission/stamp_duty/realized_pnl）与 account.cash；
 界面侧 puppeteer 读 .fee-block、成交提示、本次会话成交记录 行；1600/390 截图。
 
 ### 执行（optimize）
@@ -246,12 +246,12 @@ esult.price 作为成交价：写进「本次会话成交记录」、成功提�
 1) 买入 512480 × 100（参考价 ¥0.743）：
    - 界面预估：成交金额 ¥74.30 / 佣金 ¥5.00 / 合计 ¥79.30 / 下单后可用 ¥999,920.70，提示行存在，标签为「参考价（元）」。
    - 真实成交：买入成功 · 512480 × 100股 @ ¥0.743；成交记录 13:56:54 512480 买入 ¥0.7430 100 ¥74.30 已成交。
-   - 台账：orders 买入行 price 0.743 / amount 74.30 / commission 5.0 / stamp_duty 0.0；ccount.cash 999920.70；
+   - 台账：orders 买入行 price 0.743 / amount 74.30 / commission 5.0 / stamp_duty 0.0；account.cash 999920.70；
      positions 512480 qty 100 / available 0（T+1）/ cost_price 0.793。**预估与台账逐项一致。**
-2) T+1 处理：把该持仓 vailable 置 100、uy_date 改 2026-11-01（模拟次日），再走界面卖出：
+2) T+1 处理：把该持仓 available 置 100、buy_date 改 2026-11-01（模拟次日），再走界面卖出：
    - 预估：成交金额 ¥74.30 / 佣金 -¥5.00 / 印花税 免征 / 预计到账 ¥69.30 / 卖出后可用 ¥999,990.00。
    - 真实成交：卖出成功 · 512480 × 100股 @ ¥0.743；台账卖出行 commission 5.0、stamp_duty 0.0、realized_pnl **-10.00**；
-     ccount.cash 999990.00；持仓清空。**ETF 零印花税、两笔各 5 元佣金，与预估完全吻合。**
+     account.cash 999990.00；持仓清空。**ETF 零印花税、两笔各 5 元佣金，与预估完全吻合。**
 3) 尺寸：390 宽 document.scrollWidth=390，没有超过视口的元素（此前的 DIV:400/390 是瞬时提示元素，已不复现）。
 
 ### 说明
@@ -260,12 +260,12 @@ esult.price 作为成交价：写进「本次会话成交记录」、成功提�
 
 ### 下一轮候选
 1. /orders 页现在有真实订单可看（2 行）：核对筛选条、状态标签、金额/佣金列在 1600 与 390 下的呈现。
-2. 持仓页 vailable=0 的「今日买入不可卖」提示是否存在（现在持仓已清空，可用模拟买入再验，或等下次真实成交）。
+2. 持仓页 available=0 的「今日买入不可卖」提示是否存在（现在持仓已清空，可用模拟买入再验，或等下次真实成交）。
 3. 仪表盘「今日待办」盘后文案。
 
 ### 测试结果（第 4 轮，test 相位）
 - 构建：
-pm run build → ✓ built in 6.79s（仅 rontend/src/views/Trade.vue 改动，git diff --name-only 5258988..d126e96 可证；后端未动，上一轮 15 条费用单测仍成立）。
+pm run build → ✓ built in 6.79s（仅 frontend/src/views/Trade.vue 改动，git diff --name-only 5258988..d126e96 可证；后端未动，上一轮 15 条费用单测仍成立）。
 - 部署产物：8090 当前 bundle index-ENnq-3ba.js，容器内 grep -c '卖一价' = 1、grep -c '参考价' = 2，确认线上是新版本。
 - 模式语义（mode_label.js）：
   - 模拟：表单项 ["股票代码", "参考价（元）", "买入数量（股）", "选择持仓"]，.fee-note = 「按参考价估算；模拟盘实际按卖一价成交」。
@@ -281,14 +281,14 @@ eal_account.trade_buy 单测兜底。
 
 ### 下一轮优先级
 1. /orders 页：现在台账里有两笔真实测试订单，可以核对筛选条（日期/方向/状态）、金额与佣金列、390 下的列裁剪。
-2. 持仓页 vailable=0 缺「今日买入，T+1 才可卖」的解释 —— 今天买入当天就在持仓里显示「可卖 0」，容易被当成 bug。
+2. 持仓页 available=0 缺「今日买入，T+1 才可卖」的解释 —— 今天买入当天就在持仓里显示「可卖 0」，容易被当成 bug。
 3. HANDOFF 补一笔：模拟台账里留了两笔测试订单（净 -10 元），原因与时间点写清楚。
 
 ### 测试（第 5 轮，test 相位）—— 模拟盘回填成交价
 - 模式文案已验（上一块）：模拟 ["股票代码","参考价（元）","买入数量（股）","选择持仓"] + .fee-note；实盘「买入价格（元）」无 .fee-note。
 - 端到端：填参考价 0.60、数量 100、代码 512480 → 实际按卖一价 **0.749** 成交：
   - 结果条：买入成功 · 512480 × 100股 @ ¥0.749（填的 0.6，模拟盘按卖一价成交）；
-  - 价格输入框被回填成  .749；成交记录行 14:03:32 512480 买入 ¥0.7490 100 ¥74.90 已成交（金额按成交价算，不是 0.60）。
+  - 价格输入框被回填成 0.749；成交记录行 14:03:32 512480 买入 ¥0.7490 100 ¥74.90 已成交（金额按成交价算，不是 0.60）。
   - 台账：price 0.749 / commission 5.0 / stamp 0，cash 逐笔递减。
 - 排除的两条误判：
   1. 第一次点「确认买入」没成交，是因为我把代码填进了价格框（input[placeholder="如 512480"] 才是代码框），按钮当时是 disabled —— 不是提交 bug。
@@ -304,7 +304,7 @@ gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
 
 ### 下一轮优先级
 1. /orders：5 笔真实订单 → 验日期/方向/状态筛选、金额佣金列、390 列裁剪。
-2. 持仓页：300 股 vailable=0 但无一句「今日买入，T+1 才可卖」，容易被当成冻结 bug —— 加提示。
+2. 持仓页：300 股 available=0 但无一句「今日买入，T+1 才可卖」，容易被当成冻结 bug —— 加提示。
 3. HANDOFF 记录测试订单与 cash 变动，避免下次看台账时误判为真实成交。
 
 ### 第 13 轮 · 解读（订单页 /orders）
@@ -316,8 +316,8 @@ gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
 4. **手机端列太多**：9 列在 390 下要横拖，备注 全是 -、费用 可以进 tooltip。
 
 本轮做（一次性可验）：
-- 价格格式 mtPrice()：≥3 位小数时保留原始精度（去掉多余 0），tooltip 给完整值；金额仍两位。
-- 时间格式 mtTime()：MM-DD HH:mm，title 完整时间。
+- 价格格式 fmtPrice()：≥3 位小数时保留原始精度（去掉多余 0），tooltip 给完整值；金额仍两位。
+- 时间格式 fmtTime()：MM-DD HH:mm，title 完整时间。
 - 新增「方向」「状态」两组 filter pill（前端过滤，不改接口），并显示过滤后条数。
 - 640px 以下隐藏 备注、费用 两列（沿用 .c-opt）。
 - 验证方式：1600 截图 + DOM 取首行文本确认 ¥0.749 / 11-02 14:05；点「卖出」后表格只剩 1 行；「已成交」= 5 行；390 下 document.scrollWidth=390 且表格本身可横滑。
@@ -325,12 +325,12 @@ gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
 ### 第 13 轮 · 优化（订单页）
 提交链：289d404（价格/时间/筛选/手机列）→ c9fd35d（宽表进 .table-wrap，v-if 挂到包裹层保持 v-else 链）→ 953c1d9（模拟模式多余的模块下拉）。均已推送并部署 8090（镜像 953c1d9）。
 
-改了什么（rontend/src/views/Orders.vue）：
-- mtPrice()：价格按原始精度输出（	oFixed(4) 去尾零），0.749 显示 ¥0.749 而不是 ¥0.75；	itle 给完整值。金额仍两位千分位。
-- mtTime()：把 2026-11-02 13:56:54 压成 11-02 13:56，完整时间进 	itle —— 时间列从 19 字符降到 11。
+改了什么（frontend/src/views/Orders.vue）：
+- fmtPrice()：价格按原始精度输出（	oFixed(4) 去尾零），0.749 显示 ¥0.749 而不是 ¥0.75；	itle 给完整值。金额仍两位千分位。
+- fmtTime()：把 2026-11-02 13:56:54 压成 11-02 13:56，完整时间进 	itle —— 时间列从 19 字符降到 11。
 - 新增「方向」「状态」两组过滤 pill（纯前端过滤）：方向带计数「全部 5 / 买入 4 / 卖出 1」，状态「全部/已成交/待成交/已拒绝/已撤单」；有筛选时表头显示 1 / 5 条；筛空时空态文案变「没有符合筛选条件的订单」。
 - 640px 以下隐藏「费用」「备注」两列（.c-opt）；表格放进 .table-wrap，只有表格自身横滑，卡片不再被撑破（390 下 card 362 / wrap 360 / 表格 scrollWidth 557）。
-- 顺手修一个真 bug：-else 原本挂在「全部」按钮上，导致模拟模式在未选日期时**多渲染一个空的模块下拉**；改成 <template v-if="isSim">…</template><select v-else>。
+- 顺手修一个真 bug：v-else 原本挂在「全部」按钮上，导致模拟模式在未选日期时**多渲染一个空的模块下拉**；改成 <template v-if="isSim">…</template><select v-else>。
 
 验证（生产 8090，puppeteer）：
 - 桌面 1600：首行 ["11-02 14:05","512480","买入","¥0.749","100","¥74.90","¥5.00","已成交","-"]；表头 5 条；pill 文本 全部 5 / 买入 4 / 卖出 1。截图 .shots/orders_sim.png。
@@ -343,12 +343,12 @@ gb(139,149,167)，可读；截图 .shots/light1600_trade2.png。
 
 ### 第 13 轮 · 测试（订单页）
 - 构建：
-pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，mtPrice 里补了两位小数与千分位）。
+pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，fmtPrice 里补了两位小数与千分位）。
 - DOM 断言（真实 5 笔订单，脚本 ordtest.js）：
   - prices = ["¥0.749","¥0.749","¥0.749","¥0.743","¥0.743"]；
   - 	imes = ["11-02 14:05","11-02 14:04","11-02 14:03","11-02 13:57","11-02 13:56"]；
   - 点「卖出」→ sellRows=1、表头 1 / 5 条；点「已拒绝」→ ◳ 没有符合筛选条件的订单；pageerror=[]。
-- 格式化边界（用请求拦截注入合成价格，验证的是线上 bundle）：[1439.98, 1, 0.7, 12.3456] → ["¥1,439.98","¥1.00","¥0.70","¥12.3456"]（mtinject.js）。
+- 格式化边界（用请求拦截注入合成价格，验证的是线上 bundle）：[1439.98, 1, 0.7, 12.3456] → ["¥1,439.98","¥1.00","¥0.70","¥12.3456"]（fmtinject.js）。
 - 实盘 tab（390）：16 行，document.scrollWidth=390、card 362 / wrap 360 / 表格 scrollWidth 773 —— 页面不横滚，10 列表格在容器内横滑。截图 .shots/m390_orders_real.png。
 - 桌面/亮色/暗色截图：.shots/orders_sim.png、.shots/light1600_orders.png、.shots/light390_orders2.png。
 
@@ -357,16 +357,16 @@ pm run build → ✓ built in 6.18s；部署镜像 275a1cd（8090 已生效，m
 eal390.js 报错是我自己的脚本问题（先取 element handle 再逐次 evaluate，页面切模式后句柄失效），改成 page.evaluate 里按文本点按钮即通过 —— 记一笔，免得下次误判成页面 bug。
 
 ### 下一轮优先级
-1. 持仓页：300 股 512480 vailable=0 却没有一句「今日买入，T+1 才可卖」，像是被冻结 —— 加解释 + 可卖数量 tooltip。
+1. 持仓页：300 股 512480 available=0 却没有一句「今日买入，T+1 才可卖」，像是被冻结 —— 加解释 + 可卖数量 tooltip。
 2. 实盘订单表 390：10 列里「分类/代码/名称」可合并、「备注」全空可隐藏，先把宽度压到 ~600 以内。
 3. HANDOFF 记 5 笔测试订单与 cash 变动（约 ¥999,750），避免下次看台账误判。
 
 ### 第 16 轮 · 解读（用户要求 5 路并行）
 用户 (m16796)：「你继续，可以5并行任务一起跑」。本轮起并行推进 5 个互不重叠的工作项（每项限定文件范围，避免互相覆盖）：
 
-1. **持仓页 T+1 解释**（rontend/src/views/Positions.vue）：生产模拟台账里 512480 有 300 股、available=0、buy_date=今天，页面只显示「可卖 0」，看起来像冻结。
-2. **实盘订单表手机列裁剪**（rontend/src/views/Orders.vue）：实盘 10 列在 390 下 scrollWidth 773，需长距离横滑。
-3. **回测页手机表格**（rontend/src/views/Backtest.vue）：390 下成交明细表约 667 宽。
+1. **持仓页 T+1 解释**（frontend/src/views/Positions.vue）：生产模拟台账里 512480 有 300 股、available=0、buy_date=今天，页面只显示「可卖 0」，看起来像冻结。
+2. **实盘订单表手机列裁剪**（frontend/src/views/Orders.vue）：实盘 10 列在 390 下 scrollWidth 773，需长距离横滑。
+3. **回测页手机表格**（frontend/src/views/Backtest.vue）：390 下成交明细表约 667 宽。
 4. **生产盘前链路审计**（只读，SSH）：核对 11-02 盘前 20.8 分钟、parallel=8 是否真的进库、08:20 预检阶段、07:30 etf_share_catchup、15 条信号类型分布、告警与名单状态。
 5. **HANDOFF 待办核对**（只读）：找出「待续」里已过时/已解决/数字不符的条目，给修订清单。
 
@@ -2241,9 +2241,8 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
 
 ## 第 19 轮 · test（2026-11-03 13:4x）
 
-- 发现基准窗口错位：IDX000300 库内历史只有 2024-08-06 起 541 根（market_regime._load_bars 只存 
-ows[-500:]），于是 2023-11 起的回测拿 2024-08 的指数当起点，3 年期基准被算成 +19.22%（真实 +11.61%），超额被低估 7.6pp。
-- 修：①market_regime 全量落库（实测 6021 根，2002-01-04 起）；②acktest._benchmark_metrics 加窗口对齐校验（首根与请求起点相差 >10 天就返回 None + enchmark_note，不再把错窗口硬算），并输出 enchmark_window/enchmark_note。
+- 发现基准窗口错位：IDX000300 库内历史只有 2024-08-06 起 541 根（market_regime._load_bars 只存 rows[-500:]），于是 2023-11 起的回测拿 2024-08 的指数当起点，3 年期基准被算成 +19.22%（真实 +11.61%），超额被低估 7.6pp。
+- 修：①market_regime 全量落库（实测 6021 根，2002-01-04 起）；②backtest._benchmark_metrics 加窗口对齐校验（首根与请求起点相差 >10 天就返回 None + benchmark_note，不再把错窗口硬算），并输出 benchmark_window/benchmark_note。
 - 50 只大市值个股（回补 2023-01→2026-10，40383 根）真实读数：
   | 窗口 | 策略 | 沪深300 | 超额 | 回撤 | Sharpe | 笔数 |
   |---|---|---|---|---|---|---|
@@ -2251,7 +2250,7 @@ ows[-500:]），于是 2023-11 起的回测拿 2024-08 的指数当起点，3 �
   | 2025-11-03→2026-10-30 | −1.37% | −14.35% | **+12.98pp** | 16.9% | −0.02 | 19 |
   | 2026-01-05→2026-10-30 | −7.46% | −15.52% | **+8.06pp** | 18.4% | −0.61 | 20 |
 - 口径：50 只是「今天的大市值」回补的，含存活偏差（幸存者只会上偏），所以 +4.36pp 是乐观上限；三年绝对收益 16% 对应年化 5.1%，不算好，只是比沪深300 强。
-- 918 只全市场回补脚本 ackend/scripts/backfill_stock_bars.py 已就绪（幂等/限速/--force），后续可扩到全市场做无偏池。
+- 918 只全市场回补脚本 backend/scripts/backfill_stock_bars.py 已就绪（幂等/限速/--force），后续可扩到全市场做无偏池。
 
 
 ## 第 20 轮 · test（2026-11-03 14:0x）
@@ -2270,12 +2269,12 @@ ows[-500:]），于是 2023-11 起的回测拿 2024-08 的指数当起点，3 �
 
 ## 第 21 轮 · test（2026-11-03 14:0x–14:2x）因子归因 + IC：综合评分没有横截面预测力
 
-- 交易归因（50 只、3y、55 笔闭环成交；胜率 36.4%，单笔均值 +1.68%）：入场时最常见的票是 rbr|+(49)、ma|−(48)、oll|0(47)、
-si|+(47)、kdj_macd|−(43)、
-srs|+(43)、und_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+ +2.32、rsrs|+ +1.95、ma|− +1.64、rsi|+ **+0.74（最弱）**。小样本格（fund_flow|+ 5 笔 80% 胜率 +5.62、ma|+ 5 笔 +6.21）不可当结论。
+- 交易归因（50 只、3y、55 笔闭环成交；胜率 36.4%，单笔均值 +1.68%）：入场时最常见的票是 arbr|+(49)、ma|−(48)、bboll|0(47)、
+rsi|+(47)、kdj_macd|−(43)、
+rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+ +2.32、rsrs|+ +1.95、ma|− +1.64、rsi|+ **+0.74（最弱）**。小样本格（fund_flow|+ 5 笔 80% 胜率 +5.62、ma|+ 5 笔 +6.21）不可当结论。
 - IC（50 只、145 个采样日、7152 个样本）：**综合评分 IC 为负** —— 5 日 −0.019、20 日 −0.031（icir −0.19）、60 日 −0.016。单因子里只有 均线/EMA 在 5/20 日稳定为正（+0.037/+0.039，icir 0.17/0.19），RSI 反向（−0.015/−0.035）、其余都在噪音带；主力资金流 5/20 日样本只有 23/500 个观测（覆盖率太低），60 日 −0.143 不可信。
 - 同池等权买入持有：3y **+9.86%**（中位 +11.25%，HS300 +11.61%）→ 策略 +15.97% 比同池持有高 **+6.1pp**；YTD 同池 **−12.27%**（HS300 −15.52%）→ 策略默认 −7.46% 高 **+4.8pp**。所以「跑赢沪深300」主要不是选股 alpha，而是**风控/择时 + 池子本身偏强**；但策略确实跑赢同池等权，说明止损/仓位规则有真实贡献。
-- 结论：**不要按 IC 重排因子权重**（样本口径是横截面 5–60 日、策略实际是「过阈值的少数股 + 事件式持有」，两者不是一回事）。下一步优先级：①ETF 池做同样的 IC/归因交叉验证（避免只在大市值上过拟合）；②und_flow 覆盖率（367 只 ETF 只有 50 只有值）不修，这个因子在 91% 的入场里是 0；③把评分当筛选器而非排序器，入场阈值与仓位规则优先于权重。
+- 结论：**不要按 IC 重排因子权重**（样本口径是横截面 5–60 日、策略实际是「过阈值的少数股 + 事件式持有」，两者不是一回事）。下一步优先级：①ETF 池做同样的 IC/归因交叉验证（避免只在大市值上过拟合）；②fund_flow 覆盖率（367 只 ETF 只有 50 只有值）不修，这个因子在 91% 的入场里是 0；③把评分当筛选器而非排序器，入场阈值与仓位规则优先于权重。
 
 
 ## 第 22 轮 · test（2026-11-03 14:2x）权重实验交叉验证：不采纳
@@ -2314,3 +2313,16 @@ srs|+(43)、und_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+ +
 
 - 统一容器全量测试、构建部署 `quant-backend`/`quant-scheduler`、真实调用验证、HANDOFF 本轮条目、journal 收尾。
 - 下一轮优先级（写在待办里）：①若 W3 证明 history 可砍，落地到 `build_fast_prompt` 并复测；②`fund_flow` 成分股指标扩量（单独一轮，先算清收集耗时上界）；③把「不可评」口径补进 `api/routes.py:1756` 的评估接口（前端可显示数据缺口）。
+
+## 第 23 轮 · optimize（2026-11-03 14:3x–15:0x）IC 接不可评契约 + 快速 prompt 暴露数据缺口 + history A/B
+
+- **W1 交付**（`backend/engine/factor_ic.py:169`）：`if not res.get("evaluable", True): return []`，紧跟在 `evaluate_symbol` 之后、取 `signals` 之前；旧返回值缺键按可评兼容。新建 `backend/tests/test_factor_ic_evaluable.py` 5 条（显式 False 不采样但故意带非空 signals、旧值无键照采、True 照采、混合只采可评 n_obs=4、逐日生效 n_obs=11）；把守卫删掉后 3 条会红（负向验证过）。
+- **W2 交付**（`backend/engine/analyst.py`）：`_DATA_GAP_FALLBACK="数据不足"` + `_fast_data_gap(tech)`（660-677，只有 `evaluable` 显式 False 才算缺口）；payload 在「技术摘要」后插 `"数据缺口"`（720-723）；`analyze_stock_fast` 在 reasoning 前加「数据不足（K线缺口 data_gap=…），结论仅供参考：」并 warning（980-996），前缀只加一次、旧返回值不加。金标有意变更：prompt 1096→**1110** 字符，sha256 `ee5d72a5…`→`49031baf…`，tech 段 127→141（多 `, "数据缺口": null`）；新建 `backend/tests/test_fast_prompt_data_gap.py` 9 条。
+- **W3 交付**（`backend/scripts/ab_prompt_history.py`，549 行，纯脚本）：复用生产取数链路组 tech/news/history，只改 history 段做 full/bare 交替 A/B（抵消网关前缀缓存），输出 action/confidence/latency/chars/sections，明细写 `/tmp/ab_prompt_history.json`，scene 记 `ab_fast_quick` 不污染 `fast_quick`。
+- **A/B 实测**（容器内真模型，quick=deepseek-v4.1-flash）：
+  - 10 只大市值：只有 2 只（600519、000858）有历史结论 → chars 2198→1768（−19.6%），延迟 4.89s→3.79s，action 两次都「持有」。
+  - 8 只 ETF：3 只（510210、512890、512800）有历史 → chars 2191→1857（−15.2%），延迟 2.88s→2.45s，action 也都「持有」。
+  - 判读：history 段约占真实 prompt 的 19%（434/2192），砍掉后 token 与延迟都降；但 5 个有信息的样本全是 HOLD，**还不能证明不会改变买卖判断**。脚本已能复跑，下一步用历史买卖信号回放（或在 paper 盘前跑一版）再决定是否裁段。
+- **验收**：本地 36 条新测试 OK；提交 `677face` → 服务器 `git reset --hard` → `QT_CODE_VERSION=677face docker compose build quant-backend quant-scheduler` → `up -d`；`/health/ready` ok；容器全量 `Ran 2166 tests in 151.015s / OK (skipped=24)`（+14 条）。
+- **顺带修复**：`HANDOFF.md` §17-§21 与 journal 尾部的历史文本被转义序列（\r/\t/\a/\b/\f/\n）吃掉字（`risk_overrides`→`isk_overrides`、`backtest`→`acktest`、`fund_flow`→`und_flow` 等），已逐处还原并重写 §18-§21（§17 的 7 只三年基准由 +19.22% 修正为 +11.61%，超额 +20.18pp）。
+- **待续**：①history 段去留（需买卖样本回放）；②918 只全市场回补 + 无偏池回测；③`fund_flow` 成分股指标扩量；④前端展示 `data_gap`（评估接口 `api/routes.py`）。
