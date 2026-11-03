@@ -2066,3 +2066,19 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   - `factor_ic.compute_ic(5 只, 05-06→10-30)`：冷 11.52s → 热 0.04s（≈288×），`factors` 两次一致。
   - 真实快速分析 600519：22.5s；新增两条用量 —— deepseek `fast_quick` 5.0s、qwen `fast_second` **15.4s**，prompt 2192 字（原 2536，-13.6%）。
 - 结论与下一步：IC 窗口内重复评估已经是热路径；**第二模型 15s 是快速分析的大头**，下一轮候选：①二次意见加独立、更短的超时（或对 `confidence>=0.8` 跳过二次意见）；②`_invoke_quick_llm` 仍有「先记 ok=True 再记 ok=False」的重复记账（worker 发现，未改）；③`token_usage` 加每日成本看板（前端设置页或统计页）；④`factor_ic` 标的池建议 ≥15 只（当前 5 只噪音大）。
+
+
+## 第 9 轮 · test（2026-11-03 11:2x）
+
+- 目标：验第 8 轮四处在生产上的真实行为（接口边界、失败记账、缓存分档）。
+- 结果（容器内直调，全部通过）：
+  - `GET /api/llm/usage`：`days=0` → 200 且夹到 **1**；`days=999` → 200 且夹到 **90**；`days=7` → 原样；`days=abc` → **422**（FastAPI 校验，不是 500）。
+  - 失败记账：构造空正文的假二次模型 → `_second_opinion` 抛 `ValueError: 模型返回空正文`，`token_usage` 恰好 +1 条且 `ok=False, error='模型返回空正文'`（旧行为是 `error=None`）。
+  - 缓存分档：`as_of_date='2026-10-30'`（历史）冷 0.483s → 热 0.000s；`as_of_date=None` 冷 0.012s → 热 0.000s（45s 内命中，符合短 TTL）。
+  - IC（第 8 轮已测）：冷 11.52s → 热 0.04s，`factors` 一致。
+- 容器全量仍是 `Ran 2028 tests / OK (skipped=24)`（部署 `c2bf5ef`）。
+- 下一轮优先级（按收益排）：
+  1. **二次意见的超时与跳闸**：`fast_second` 单次实测 15.4s，占快速分析 2/3；给 `quick_model2` 独立 `timeout_s`（如 20s），并在主模型 `confidence >= 0.8` 时跳过二次意见（仍记一条 `scene=fast_second_skipped`，便于统计节省）。
+  2. **`_invoke_quick_llm` 重复记账**（worker 发现）：先记 `ok=True`，空正文/action 非法抛错后外层再记一条 `ok=False`；改为一次记账。
+  3. **成本看板**：`token_usage` 已有按场景/模型聚合接口，前端设置页或统计页加一块「近 7 天 LLM 调用：次数/成功率/token/平均延迟」。
+  4. `factor_ic` 的标的池至少 15 只（5 只时 warning 已提示噪音大）。
