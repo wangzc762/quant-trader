@@ -23,6 +23,14 @@
       </div>
     </div>
 
+    <!-- 有几处请求失败时页面会把空值渲染成「0 个接口熔断」「总资产 0」，看着像正常数据。
+         这里把失败聚合出来，只在这些请求真挂了时占位。 -->
+    <div v-if="loadIssues.length" class="load-issues" role="alert">
+      <span>部分数据没加载出来：{{ loadIssues.join('、') }}</span>
+      <span class="load-issues-msg" :title="loadIssueMsg">{{ loadIssueMsg }}</span>
+      <button class="btn btn-ghost btn-sm" @click="reloadAll">重试</button>
+    </div>
+
     <div v-if="statusMsg" class="status-bar"><span class="status-dot"></span>{{ statusMsg }}</div>
 
     <!-- 今日待办（AI 决策清单）-->
@@ -179,6 +187,7 @@ import HoldingsTable from '../components/HoldingsTable.vue'
 import TodayActions  from '../components/TodayActions.vue'
 import { useEscClose } from '../composables/useEscClose'
 import { fmtMoney, fmtSignedMoney, fmtPct, fmtSignedPct, fmtNum, fmtPrice, digitsOf } from '../utils/format.js'
+import { errBrief } from '../utils/errors.js'
 
 // 图表组件内部都 import 了 echarts/core（~491KB）。改成异步后，首屏只加载入口 + 本页路由 chunk，
 // echarts 等图表真正要挂载时再拉；NavChart / RealChart 各自一个 chunk，只拉当前分支那个。
@@ -231,29 +240,65 @@ const cashMsgOk     = ref(true)
 const today = new Date().toLocaleDateString('zh-CN', {year:'numeric',month:'long',day:'numeric',weekday:'long'})
 const simNav = computed(() => store.nav.length ? fmtNum(store.nav[store.nav.length-1].nav, 4) : '1.0000')
 
+// 首页有几处请求各自独立失败：失败后对应区块会停在「0 个接口熔断」「总资产 0」这类空值上，
+// 看起来和真实数据没区别。这里按区块名聚合失败，交给页头的告警条；成功就把该区块摘掉。
+const loadIssues = ref([])    // 例如 ['大盘档位', '数据体检', '盘前状态', '实盘账户']
+const loadIssueMsg = ref('')  // 最近一条失败原因（errBrief 压成一句）
+function markIssue(name, on) {
+  const has = loadIssues.value.includes(name)
+  if (on) {
+    if (!has) loadIssues.value = [...loadIssues.value, name]
+    return
+  }
+  if (has) loadIssues.value = loadIssues.value.filter(n => n !== name)
+  // 全好了就连原因一起清掉，免得下次别的区块失败时 title 里还挂着上一条
+  if (!loadIssues.value.length) loadIssueMsg.value = ''
+}
+function failIssue(name, e) {
+  markIssue(name, true)
+  loadIssueMsg.value = errBrief(e)
+}
+
+// 四块数据各自兜错：一处挂了不能牵连其它块；首次加载和「重试」都复用这几个函数。
+async function loadRegime() {
+  try { regime.value = (await api.getMarketRegime()).data; markIssue('大盘档位', false) }
+  catch (e) { failIssue('大盘档位', e) }
+}
+async function loadFreshness() {
+  try { freshness.value = (await api.getFreshness()).data; markIssue('数据体检', false) }
+  catch (e) { failIssue('数据体检', e) }
+}
+async function loadDataStatus() {
+  try { dataStatus.value = (await api.getDataStatus()).data; markIssue('盘前状态', false) }
+  catch (e) { failIssue('盘前状态', e) }
+}
+async function loadRealPortfolio() {
+  try { real.value = (await api.getRealPortfolio()).data; markIssue('实盘账户', false) }
+  catch (e) { failIssue('实盘账户', e) }
+}
+// 告警条上的「重试」：只重拉这几块，不整页刷新
+async function reloadAll() {
+  await Promise.all([loadRegime(), loadFreshness(), loadDataStatus(), loadRealPortfolio()])
+}
+
 async function loadSignals() {
   const res = await api.getSignals(8, undefined, modeStore.mode)
   recentSignals.value = res.data
 }
 
 onMounted(async () => {
-  const [sigs, rp, dpnl] = await Promise.allSettled([
-    api.getSignals(8, undefined, modeStore.mode), api.getRealPortfolio(), api.getRealDailyPnl(90)
+  const [sigs, dpnl] = await Promise.allSettled([
+    api.getSignals(8, undefined, modeStore.mode), api.getRealDailyPnl(90)
   ])
   if (sigs.status === 'fulfilled') recentSignals.value = sigs.value.data
-  if (rp.status === 'fulfilled')   real.value = rp.value.data
   if (dpnl.status === 'fulfilled') realDailyPnl.value = dpnl.value.data
-  try { regime.value = (await api.getMarketRegime()).data } catch {}
-  try { freshness.value = (await api.getFreshness()).data } catch {}
-  try { dataStatus.value = (await api.getDataStatus()).data } catch {}
+  await Promise.all([loadRealPortfolio(), loadRegime(), loadFreshness(), loadDataStatus()])
 })
 
 watch(() => modeStore.mode, loadSignals)
 
 // 每次后端价格同步，刷新实盘持仓数据
-watch(() => store.priceUpdateTs, async () => {
-  try { real.value = (await api.getRealPortfolio()).data } catch {}
-})
+watch(() => store.priceUpdateTs, loadRealPortfolio)
 
 async function doAnalyze(fast = false) {
   analyzing.value = fast ? 'fast' : 'deep'
@@ -271,7 +316,7 @@ async function syncPrices() {
   syncing.value = true; statusMsg.value = '正在同步实时价格...'
   try {
     await api.syncPrices()
-    setTimeout(async () => { real.value = (await api.getRealPortfolio()).data }, 6000)
+    setTimeout(loadRealPortfolio, 6000)
   } finally { setTimeout(()=>{syncing.value=false;statusMsg.value=''},6000) }
 }
 
@@ -291,8 +336,8 @@ async function submitCash() {
     cashMsgOk.value = true
     cashMsg.value = `${cashAction.value === 'deposit' ? '入金' : '出金'} ${fmtMoney(cashAmount.value)} 成功`
     cashAmount.value = null
-    // 刷新数据
-    real.value = (await api.getRealPortfolio()).data
+    // 刷新数据（取不到时 markIssue 会挂告警条，不再把失败混进「操作失败」）
+    await loadRealPortfolio()
   } catch (e) {
     cashMsgOk.value = false
     cashMsg.value = e.response?.data?.detail || '操作失败'
@@ -348,6 +393,10 @@ const posRatio= p => p.total_assets>0?fmtNum((p.market_value/p.total_assets)*100
 .fc-link  { color:var(--qt-accent);font-size:12px;text-decoration:none;white-space:nowrap;flex-shrink:0; }
 .fc-link:hover { text-decoration:underline; }
 
+/* 加载失败告警条：只在这几块真挂了时出现（v-if），不占位；平时页面高度不变 */
+.load-issues { display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:10px 14px;border:1px solid var(--qt-warn);border-radius:var(--qt-radius-sm);background:color-mix(in srgb, var(--qt-warn) 8%, transparent);font-size:12px;color:var(--qt-text-2); }
+.load-issues-msg { flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--qt-text-3); }
+
 /* 平板 641–1024：统计带收成两列，模拟 4 张、实盘 5 张一样两列。
    列数已从模板内联 style 挪到上面的 .stat-strip / .stat-strip--real，这一层仍保留
    !important：它是「窄屏一律两列」的硬闸，!important 天然压过 .stat-strip--real 的 5 列，
@@ -397,6 +446,9 @@ const posRatio= p => p.total_assets>0?fmtNum((p.market_value/p.total_assets)*100
   .regime-card, .fresh-card { flex-direction:column;align-items:flex-start;gap:6px; }
   .rc-note { white-space:normal; }
   .fc-warn { max-width:100%;white-space:normal; }
+  /* 告警条：390 下「文案 + 原因 + 重试」一行放不下，靠 flex-wrap 折行；原因独占一行再省略 */
+  .load-issues { align-items:flex-start;row-gap:6px; }
+  .load-issues-msg { flex:1 1 100%; }
 }
 
 .status-bar { display:flex;align-items:center;gap:8px;padding:10px 16px;background:var(--qt-accent-bg);border:1px solid var(--qt-accent-border-soft);border-radius:12px;margin-bottom:16px;font-size:12.5px;font-family:var(--qt-font-ui);color:var(--qt-accent); }

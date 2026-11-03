@@ -233,6 +233,12 @@
           </button>
         </div>
 
+        <div v-if="alertsErr" class="alert-err" role="alert">
+          <span>提醒加载失败</span>
+          <span class="alert-err-msg" :title="alertsErr">{{ alertsErr }}</span>
+          <button class="btn btn-ghost btn-sm" @click="loadAlerts">重试</button>
+        </div>
+
         <table class="data-table" v-if="alerts.length" style="margin-top:12px">
           <thead><tr>
             <th>代码</th><th>条件</th><th>目标价</th><th>状态</th><th>备注</th><th>操作</th>
@@ -256,7 +262,7 @@
             </tr>
           </tbody>
         </table>
-        <div v-else class="alert-empty">暂无提醒 — 设定目标价，盘中到价自动邮件通知你</div>
+        <div v-else-if="!alertsErr" class="alert-empty">暂无提醒 — 设定目标价，盘中到价自动邮件通知你</div>
       </div>
     </div>
 
@@ -291,6 +297,7 @@ import { useToastStore } from '../stores/toast'
 import { api } from '../api'
 import { typeLabelOf, typeStyleOf } from '../utils/instrumentType'
 import { fmtMoney, fmtPrice, fmtSignedMoney, fmtSignedPct } from '../utils/format.js'
+import { errBrief } from '../utils/errors.js'
 import { holdingOptions, sellPayload, validateBuy, validateSell } from '../utils/trade.js'
 
 const toast = useToastStore()
@@ -507,11 +514,18 @@ onBeforeUnmount(() => {
 
 // ── 到价提醒 ──────────────────────────────────────────
 const alerts = ref([])
+const alertsErr = ref('')
 const alertForm = ref({ code: '', condition: 'above', price: null, note: '' })
 const alertAdding = ref(false)
 
 async function loadAlerts() {
-  try { alerts.value = (await api.getAlerts()).data || [] } catch {}
+  try {
+    alerts.value = (await api.getAlerts()).data || []
+    alertsErr.value = ''
+  } catch (e) {
+    alertsErr.value = errBrief(e)
+    alerts.value = []
+  }
 }
 
 async function addAlert() {
@@ -683,6 +697,8 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .alert-form { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
 .alert-form .trade-input { width:auto;padding:8px 12px;font-size:13px; }
 .alert-empty { color:var(--qt-text-2);font-size:12px;text-align:center;padding:18px 0;letter-spacing:.5px; }
+.alert-err{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;font-size:12px;color:var(--qt-up)}
+.alert-err-msg{flex:1 1 auto;min-width:0;color:var(--qt-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .trade-select {

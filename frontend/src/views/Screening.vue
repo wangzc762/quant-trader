@@ -18,8 +18,13 @@
       </div>
     </div>
 
+    <!-- 请求失败优先于「结果较旧」：接口挂了就直说挂了，别让用户读成「数据旧」 -->
+    <div v-if="resultErr" class="result-stale result-fail" role="alert">
+      选股结果加载失败：<span class="rf-msg" :title="resultErr">{{ resultErr }}</span>
+      <button type="button" class="link-btn" @click="load">重试</button>
+    </div>
     <!-- 结果较旧：自动分析关掉后最新结果会停在上一次生成日，页面看着像坏了 -->
-    <div v-if="resultStale" class="result-stale">
+    <div v-else-if="resultStale" class="result-stale">
       <span>{{ resultStale }}</span>
       <router-link to="/scheduler">去任务中心</router-link>
     </div>
@@ -332,6 +337,9 @@ const rounds = ref(null)
 const validRounds = ref(null)
 const comparison = ref(null)
 const latestDoc  = ref({})
+// 主结果拉取失败的原因。「结果较旧」只说明数据老，请求挂了是另一回事，
+// 单独留一句，且优先级更高——否则接口 500 会被显示成「N 天前生成」。
+const resultErr  = ref('')
 
 // ── 门槛透明：哪些门槛真的跑了、哪些因为数据缺失没跑 ──────────
 const buyLine = computed(() => Number(latestDoc.value.buy_line ?? 0.6))
@@ -459,7 +467,12 @@ async function load() {
   try {
     const res = await api.getScreening(modeStore.mode)
     _applyResult(res.data)
-  } catch {}
+    resultErr.value = ''
+  } catch (e) {
+    // 失败时不动已展示的旧结果：latestDoc / candidates 原样留着，
+    // 只在顶部点明「这次请求挂了」，可点重试。
+    resultErr.value = errBrief(e)
+  }
 }
 
 function _applyResult(data) {
@@ -489,6 +502,9 @@ function _applyResult(data) {
     comparison.value = data.comparison || null
   }
   expandedCode.value = candidates.value[0]?.code || ''
+  // 有结果真正落到页面上就说明这次请求通了：历史加载、深度轮询成功也走这里，
+  // 免得主结果刚失败过、随后成功刷新了却还挂着「加载失败」。
+  resultErr.value = ''
 }
 
 function formatTime(ts) {
@@ -763,6 +779,11 @@ function sentimentTag(s) {
 /* 结果较旧提示：琥珀底色提醒「该看一眼」，不用红色——这不是失败 */
 .result-stale { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin: 0 0 12px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--qt-warn) 10%, transparent); border: 1px solid color-mix(in srgb, var(--qt-warn) 28%, transparent); color: var(--qt-text-2); font-size: var(--qt-fs-xs); }
 .result-stale a { color: var(--qt-accent); }
+/* 主结果加载失败：同一套条状提示，换成 --qt-up（项目里错误态一贯用这个色）。
+   它和「结果较旧」互斥，前者优先，模板里由 v-if / v-else-if 保证只出现一条。 */
+.result-fail { color:var(--qt-up); border-color:color-mix(in srgb, var(--qt-up) 40%, transparent); background: color-mix(in srgb, var(--qt-up) 8%, transparent); }
+.rf-msg { opacity:.8; min-width:0; overflow-wrap:anywhere; }
+.link-btn { background:none;border:none;color:inherit;text-decoration:underline;cursor:pointer;font-size:inherit;font-family:inherit; }
 .btn-dim { background:var(--qt-surface-2);color:var(--qt-text-2);border-color:var(--qt-line); }
 .btn-dim:hover { color:var(--qt-text-1);border-color:var(--qt-accent); }
 .btn-link { background:none;border:none;color:var(--qt-accent);cursor:pointer;font-size:var(--qt-fs-xs);padding:2px 6px;text-decoration:underline; }
