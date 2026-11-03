@@ -1721,3 +1721,16 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 复测：`/stats` 实盘 3 个 canvas 正常出图（总投入 ¥5,893.06、总资产 ¥5,582.36、累计盈亏 −310.70 / −5.27%），`.eb-card` 消失；`audit3.js` 四种组合 × 13 路由 **issues 0**。
 - 结论：这次「页面打不开」有两个来源，一个是发版窗口旧 `index.html` 指向已删 assets（`945ac0b`/`64bba68` 已加 `no-store` + `router.onError`/`vite:preloadError` 自动刷新），另一个是实盘统计页的 `axisStyle()()`。后者才是「一直有页面打不开」的真因。
 - 下一轮优先级：①把「实盘模式」纳入每轮验收矩阵（当前审计脚本已支持）；②`/stats` 模拟模式无数据时图表区是否该给空态说明；③明早数据链路三处。
+
+
+## 第 57 轮 · analyze（2026-11-03 09:1x）
+
+- 数据链路复查（今天）：`pre_market_real` 08:50 succeeded，**18.1 分钟**（1,089,219ms，昨天 6 路是 20.8 分钟；今天是 8 路），analyzed 15 / failed 0 / signals 15 / `umpire_unavailable: 0`；`dependency_preflight` 08:20 succeeded（bars target 2026-11-02、checked 16、missing 0、repaired 3）；`calendar_refresh` 07:30 succeeded，`etf_share_catchup` checked 8 天、**filled 1 天**：`{"date":"2026-11-02","before":174,"after":364,"added":190}` —— 印证「上交所当日份额 15:25 未发布、次日 07:30 补 190 条」是设计。
+- 今日 15 条信号 `instrument_type` 全部非空（stock / etf_sector / etf_broad）；候选里**没有债券 ETF**；2 条买入（688388 嘉元科技、562500 机器人ETF华夏）被防御档拦下，其余持有。
+- 观察：`etf_share_catchup` 的 `filled` 仍是 JSON 字符串（二次编码），前端/日报展示会带转义引号 —— 记入待改。
+- 前端本轮选题（互不重叠）：
+  - W1 `frontend/src/views/Screening.vue` · 选股结果「过期」提示：`screened_at` 距今 >2 天时在结果头部显示「本次结果生成于 X 天前 · 模拟盘自动分析为『仅手动触发』」，并给去任务中心/配置的链接；解决「模拟 tab 停在 9/8，看起来像坏了」的困惑。
+  - W2 `frontend/src/views/Positions.vue` · 实盘空态文案：「实盘账户暂无持仓」+「数据来自 MySQL 实盘账户，成交后 T+1 才显示」，模拟空态保留「去看选股结果」按钮。
+  - W3 `frontend/src/views/Orders.vue` · 实盘空态文案：「暂无成交记录」+「实盘下单后在 MySQL 成交表同步，约 1 分钟刷新」；模拟空态保留「去交易」引导。
+  - W4 `frontend/src/views/Stats.vue` · 模拟模式无日盈亏数据时给图表区空态说明（现在只有空白坐标轴）。
+- 验收口径（本轮起固定）：`npm test` + build + 部署 8090 + `audit3.js`（13 路由 × 模拟/实盘 × 暗/亮 × 1600/390 = 52 次加载，issues 0）+ 针对本轮改动的定点断言。
