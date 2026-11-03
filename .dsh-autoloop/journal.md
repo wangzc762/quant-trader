@@ -2389,3 +2389,15 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - history 回放：110 个 3y 点 + 14 个 H2 点 **历史全为空**（台账 2026-06-25 起，与回测代码无交集）→ 两版 prompt 逐字节相同。结论：回测无法评估 history 段；生产保留，只能靠前瞻 A/B。
 
 **下一步**：①用 277 只池跑逐年（y1a/y2/y3）看稳定性；②ETF 资金流成分股指标扩量；③退市缺口；④前端展示 `data_gap`；⑤把「全池回测」固化成脚本参数（`bt_win.py` 现在在 `/app/data/` 是临时文件，要收进 `backend/scripts/`）。
+
+## 第 24 轮 · test（2026-11-03 16:12–16:20）真机验证：三档清单、data_gap 端到端、回放脚本
+
+- **部署一致性**：服务器 HEAD `5517437`（docs 提交 `3806f9b` 不含代码改动，未重建）；容器内 `backend/scripts/{universe_coverage,ab_history_replay,backfill_stock_bars}.py` 三个文件都在。
+- **归一化真机直测**（容器内调生产函数）：`_candidate_gap_fields({'qbot_evaluable': False, 'data_gap': 'nan'})` → `False/None`；`{'qbot_evaluable': None, 'data_gap': '  '}` → `True/None`；`{'qbot_evaluable': True, 'data_gap': 'bars'}` → `True/'bars'`。空串与 `"nan"` 不再漏到前端。
+- **存量文档的兼容路径**：Mongo 最新 `screening_results`（2026-11-03 08:50 那轮，早于 12:41 的部署）候选里**没有**这两键（`unevaluable=0`、`gaps={None}`、`summary.qbot_unevaluable=None`）——旧快照本来就不带，属预期；读库侧原样返回，不会因此报错。
+- **端到端真跑**（`run_screening('sim', save=False, return_result=True)`，不写库、不污染生产）：**184.8s**、15 只候选、`has_gap_keys=True`（每只都带 `qbot_evaluable`/`data_gap`）。日志同时暴露一个事实：15 只里没有一只技术分到买入线 0.60（最高 0.594），所以今天这轮只可能产出「持有」。
+- **回放脚本**（第 23 轮真跑，本轮复核）：110 个 3y 买卖点 + 14 个 2026H2 点全部 `hist=0(empty)`，`chars_full == chars_bare`（1501/1501、1555/1555），一致率 100% 但**是空历史造成的假一致**——脚本已把 `nonempty_history` 单列并在提示里点明「去掉空历史点后一致率 0/0」。
+- **覆盖率可复现**：`universe_coverage.py` 重跑仍 `467 只 → 3y 277 / 1y 142 / none 48`（回补后），CSV 写到 `/app/data/coverage2.csv`。
+- **全量测试**：部署 `5517437` 后 `Ran 2226 tests in 199.510s / OK (skipped=24)`（新增 60 条：28 回放 + 27 覆盖 + 5 data_gap）。
+- **未发现新失败**。两个可跟进的观察：①存量选股文档没有新键，前端要按「缺键 = 可评」处理（后端已兼容，前端下一轮加展示时要显式兜底）；②今天候选分最高 0.594 卡在 0.60 线下，是否阈值偏严值得用全池回测的分数分布再看一眼（不要凭感觉调）。
+- **下一轮优先级**：①277 只池跑逐年（y1a/y2/y3）与 YTD，回答「2023-11→2024-10 那 33 笔止损是不是窗口特性」；②把全池回测收进 `backend/scripts/backtest_pool.py`（现在用的是 `/app/data/bt_all.py` 临时文件）；③ETF 主力资金流成分股指标扩量；④前端展示 `data_gap`（`Screening.vue` 候选行加「数据不足」标记）；⑤退市/停牌标的缺口清单。
