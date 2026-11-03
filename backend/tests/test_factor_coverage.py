@@ -91,7 +91,10 @@ class ScreeningCoverageColumnTest(unittest.TestCase):
         fake = {"score": 0.7, "summary": "x", "signals": [], "coverage": 0.857,
                 "missing_factors": ["Aroon趋势"], "optional_missing": [],
                 "model_extensions": []}
-        with mock.patch.object(qs, "evaluate_symbol", return_value=fake):
+        # 复核池现在会先预热新闻/K线；单测里必须挡住，否则会真联网（慢且看行情源脸色）。
+        with mock.patch.object(qs, "evaluate_symbol", return_value=fake), \
+                mock.patch("backend.engine.news_sentiment.prewarm", return_value={}), \
+                mock.patch("backend.engine.qbot_strategies.prefetch_bars", return_value=None):
             out = screener._apply_qbot_strategy_scores(df, 5)
         row = out.iloc[0]
         self.assertAlmostEqual(float(row["qbot_factor_coverage"]), 0.857, places=3)

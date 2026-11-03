@@ -2292,6 +2292,80 @@ def _apply_rel_strength(df):
     return df
 
 
+# 复核池预热的日期窗口：200 个自然日 ≈ 140 个交易日，足够铺满指标前置窗口
+# （MA120/年线），又不至于让每只都重拉一整年。
+QBOT_PREWARM_LOOKBACK_DAYS = 200
+
+
+def _prewarm_qbot_review(pending) -> None:
+    """复核池并行前的网络预热：先新闻、再 K 线；失败只降速，不影响评分。
+
+    为什么要预热：`evaluate_symbol` 冷缓存时每只标的都要自己去拉 K 线和新闻，
+    4 路线程只是把「等网络」叠在一起 —— 实测 20 只 16.87s、40 只更慢。把这两批
+    IO 收拢到并发段之前（新闻自带 4 路并发 + 整体超时保护，K 线逐只但有库命中
+    短路），之后的 4 路并行里就只剩纯 CPU 的因子计算。
+
+    只预热「本次真的要算的行」：`pending` 已经剔掉了 signals 已是 list 的旧行，
+    这里若再按全池预取，等于让上游算过的标的重新联网一遍。
+
+    预热永不抛异常：拿不到就让 worker 按旧路径自取，代价只是慢，不能因此让
+    整轮选股失败 —— 预热是加速手段，不是前置条件。
+    """
+    codes: list[str] = []
+    types: dict[str, object] = {}
+    for _idx, code, itype in pending:
+        if code is None:
+            continue
+        code = str(code)
+        if code in types:      # 同一只重复出现只预热一次：多打一次接口没意义
+            continue
+        codes.append(code)
+        types[code] = itype
+    if not codes:
+        return
+
+    # 失败日志只记「多少只 + 哪几种口径」，不逐只刷屏。
+    type_desc = "/".join(sorted({"未知" if t is None else str(t)
+                                 for t in types.values()})) or "未知"
+
+    news_s = 0.0
+    news_n = 0
+    try:
+        from backend.engine.news_sentiment import prewarm
+        t0 = time.monotonic()
+        result = prewarm(codes, types)
+        news_s = time.monotonic() - t0
+        # prewarm 返回 {"requested", "scored", ...}；桩/旧版拿不到就按提交数算。
+        req = result.get("requested") if isinstance(result, dict) else None
+        news_n = len(codes) if req is None else int(req or 0)
+    except Exception as e:     # 新闻源不可用：K 线照预取，worker 回落自取
+        news_n = 0
+        logger.warning("Qbot 复核新闻预热失败：%d 只（口径 %s），不影响评分: %s",
+                       len(codes), type_desc, e)
+
+    bars_s = 0.0
+    bars_n = 0
+    try:
+        from backend.engine.qbot_strategies import prefetch_bars
+        from datetime import timedelta
+        today = date.today()
+        start = (today - timedelta(days=QBOT_PREWARM_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        end = today.strftime("%Y-%m-%d")
+        t0 = time.monotonic()
+        # instrument_type 传 None：个股/ETF 都能吃预取，函数内部按代码判口径，
+        # 且已经有库命中短路，不会为已落库的标的多打接口。
+        prefetch_bars(codes, start, end, None)
+        bars_s = time.monotonic() - t0
+        bars_n = len(codes)
+    except Exception as e:
+        bars_n = 0
+        logger.warning("Qbot 复核K线预取失败：%d 只（口径 %s），不影响评分: %s",
+                       len(codes), type_desc, e)
+
+    logger.info("复核池预热 %d 只（新闻 %d 只 / K线 %d 只，耗时 %.1fs）",
+                len(codes), news_n, bars_n, news_s + bars_s)
+
+
 def _apply_qbot_strategy_scores(df, max_rows: int):
     """为复核池内的标的计算 Qbot 技术策略分（纯技术分，0~1）。
 
@@ -2349,6 +2423,10 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
             return idx, code, None, e
 
     if pending:
+        # 预热必须在起线程之前：网络大头（K 线/新闻）留在并发段之外，
+        # 4 路并行才真的只跑 CPU（见 `_prewarm_qbot_review`）。
+        _prewarm_qbot_review(pending)
+
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         # 并发度 4：本地 CPU 计算，再多的线程只会抢 GIL，还多占内存。

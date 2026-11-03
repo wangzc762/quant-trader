@@ -41,6 +41,18 @@ def _fake_result(i: int) -> dict:
 
 
 class QbotStrategyParallelTest(unittest.TestCase):
+    def setUp(self):
+        # 复核池进线程池之前会先做新闻/K 线预热（生产上就是真联网）。本组用例
+        # 只验证并行段的写回、失败隔离和耗时，归它管的网络必须打桩：冷代码的
+        # 真实抓取会把耗时顶到串行基线以上，测出来的就不是并行度了。
+        for target, value in (
+                ("backend.engine.news_sentiment.prewarm", {}),
+                ("backend.engine.qbot_strategies.prefetch_bars", None),
+        ):
+            patcher = mock.patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_all_rows_filled_and_faster_than_serial(self):
         df = _frame(8)
         seen = []

@@ -596,24 +596,29 @@ def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict):
     return action, content
 
 
-SECOND_OPINION_SKIP_HOLD_CONFIDENCE = 0.7   # 持有且比较确定：小事不必复核
+SECOND_OPINION_SKIP_HOLD = True   # 「持有」一律免复核：复核改不了它的动作
 
 
 def _second_opinion_skip_reason(action, confidence: float) -> Optional[str]:
     """该不该跳过第二模型复核 —— 返回原因文本，不该跳过时返回 None。
 
+    ``confidence`` 保留在签名里（调用方和测试都在用），但**不参与判断**：
+    跳过与否只看 ``action``。
+
     第二模型（qwen3.8-max）实测单次 15.4s，占快速分析总耗时的 2/3，而它只
-    把置信度动 ±0.05/0.10，改不了结论。所以只在「小事」上省掉这次调用：
+    把置信度动 ±0.05/0.10，改不了结论；紧随其后的 ``enforce_ceiling`` 即使
+    把「持有」升成「买入」，也只按评分/覆盖/新闻判断，不看置信度。所以对
+    「持有」来说，这次复核不改变任何可执行的东西 —— 一律跳过，不设置信度
+    门槛（实测持有大多落在 0.6 附近，按 ≥0.7 跳过等于几乎从不跳过，每天
+    白等十几次 15s）。
 
-    - 结论「持有」且置信度 ≥0.7：继续拿着，不值得再花 15s 复核；
-    - 买入/卖出是花钱的决定，无论置信度多高都照常复核 —— 台账里 ≥0.8 的只有
-      15 条（4%），为这点调用量放过一笔真实下单前的复核不划算。
+    买入/卖出是花钱的决定，无论置信度多高都照常复核 —— 台账里 ≥0.8 的只有
+    15 条（4%），为这点调用量放过一笔真实下单前的复核不划算。
 
-    生产台账 359 条信号里持有占 298 条，跳过空间几乎全在这个动作上；只按
-    「任何动作 ≥0.8」跳过只有 4%，基本省不掉调用。
+    生产台账 359 条信号里持有占 298 条，跳过空间几乎全在这个动作上。
     """
-    if action == Action.HOLD and confidence >= SECOND_OPINION_SKIP_HOLD_CONFIDENCE:
-        return f"置信度 {confidence:.2f} 且结论为持有"
+    if SECOND_OPINION_SKIP_HOLD and action == Action.HOLD:
+        return "结论为持有"
     return None
 
 
@@ -746,11 +751,11 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             and used_model != llm_cfg["quick_model2"]):
         skip_reason = _second_opinion_skip_reason(action, confidence)
         if skip_reason:
-            # 省掉一次 15.4s 的调用，但仍记一条用量：统计里要能区分「本来
-            # 该复核、因为已经够确定而跳过」与「压根没配第二模型」。
+            # 省掉一次 15.4s 的调用，但仍记一条用量：统计里要能区分「本该
+            # 复核、因为结论是持有而跳过」与「压根没配第二模型」。
             _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second_skipped",
                         0.0, len(prompt), 0, True)
-            reasoning += f"（{skip_reason}，已足够，跳过第二模型复核）"
+            reasoning += f"（{skip_reason}，第二模型复核不影响动作，已跳过）"
             logger.info("[快速分析] %s %s，跳过第二模型 %s 复核",
                         code, skip_reason, llm_cfg["quick_model2"])
         else:

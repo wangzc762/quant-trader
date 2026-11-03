@@ -29,9 +29,9 @@ llm:
   # 单次 LLM 调用的硬超时（秒）。没有它，SDK 会一直等到 TCP 层放弃：
   # 2026-11-03 实测 qwen 主模型 21 秒失败，15 只标的就能白等十几分钟。
   timeout_s: 60
-  # 二次意见（quick_model2）单独的超时：它只影响置信度加减，实测 qwen 一次 15 秒；
-  # 超时就当「没有二次意见」，不拖慢整条快速巡检。
-  second_timeout_s: 20
+  # 二次意见（quick_model2）单独的超时：它只影响置信度加减，实测 qwen 一次 15–19 秒；
+  # 10 秒是「快的就用、慢的就当没有」的分界：超时降级，不拖慢整条快速巡检。
+  second_timeout_s: 10
 
 schedule:
   # 真正的调度时刻在 backend/scheduler_service.py 的 DEFAULT_SCHEDULE：

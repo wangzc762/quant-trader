@@ -5,17 +5,18 @@
 触发 —— 投票被静默跳过，事后查不到失败原因。这里直接测抽出来的
 ``_second_opinion``（调用 + 解析 + 记账），不联网、不碰数据库。
 
-2026-11 起另有「够确定就不复核」的跳过路径：跳过一次真实的 15.4s 调用，但仍
+2026-11 起另有「持有不复核」的跳过路径：跳过一次真实的 15.4s 调用，但仍
 写一条 ``scene="fast_second_skipped"`` 的用量，便于统计省掉了多少调用。跳过
-只针对「持有」：``持有且 confidence >= 0.7`` 才跳过；买入/卖出是花钱的决定，
-无论置信度多高都照常复核。
+只针对「持有」，且**不看置信度**（二次意见只把置信度动 ±0.05/0.10，改不了
+动作，后续 ``enforce_ceiling`` 升级成买入也不看置信度）；买入/卖出是花钱的
+决定，无论置信度多高都照常复核。
 """
 import types
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from backend.engine.analyst import _second_opinion
+from backend.engine.analyst import _second_opinion, _second_opinion_skip_reason
 from backend.models import Action
 
 ACTION_MAP = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
@@ -164,6 +165,25 @@ class SecondOpinionUsageTests(unittest.TestCase):
         self.assertEqual(rec.call_args.args[3], 250.0)
 
 
+class SecondOpinionSkipRuleTests(unittest.TestCase):
+    """跳过规则本身：只看动作，不看置信度。"""
+
+    def test_hold_skips_at_any_confidence(self):
+        # 0.55（低于 0.6）和 0.72 一样都跳过：置信度不再参与判断
+        for conf in (0.0, 0.55, 0.6, 0.72, 0.85, 0.99):
+            with self.subTest(confidence=conf):
+                reason = _second_opinion_skip_reason(Action.HOLD, conf)
+                self.assertTrue(reason)
+                self.assertNotIn("0.7", reason)   # 原因文本里不再有旧门槛
+
+    def test_buy_and_sell_never_skip(self):
+        for action in (Action.BUY, Action.SELL):
+            for conf in (0.0, 0.55, 0.85, 1.0):
+                with self.subTest(action=action, confidence=conf):
+                    self.assertIsNone(
+                        _second_opinion_skip_reason(action, conf))
+
+
 class SecondOpinionIntegrationTests(unittest.TestCase):
     """analyze_stock_fast：第二模型的调用 / 跳过都要在 token_usage 里留痕。
 
@@ -204,7 +224,7 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
 
     # ── 第二模型失败：不影响主模型结论 ────────────────────
     def test_empty_second_opinion_warns_and_keeps_first_model_result(self):
-        # 买入 0.7 不满足跳过条件（买入必须到 0.8 才免复核）→ 照常调用
+        # 买入一律复核（跳过只针对持有，且不看置信度）→ 照常调用
         with self.assertLogs("backend.engine.analyst", level="WARNING") as logs:
             signal, usage, instances = self._run([
                 '{"action":"买入","confidence":0.7,"reasoning":"快速模型结论"}',
@@ -225,17 +245,19 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
     def test_agreeing_second_opinion_bumps_confidence_and_records_ok(self):
         """成功路径：只记一条 ok=True（不传 error），一致照旧 +0.05。
 
-        持有 0.65 < 0.7：还没到「小事不必复核」的线，照常复核。
+        卖出 0.55：跳过只针对持有，卖出不看置信度、一律复核。用卖出而不是
+        买入，是因为买入会被 ``enforce_floor`` 按评分降级、置信度被压到 0.5，
+        遮住「+0.05」本身。
         """
         signal, usage, instances = self._run([
-            '{"action":"持有","confidence":0.65,"reasoning":"主模型结论"}',
-            '{"action":"持有","confidence":0.9,"reasoning":"第二模型"}',
+            '{"action":"卖出","confidence":0.55,"reasoning":"主模型结论"}',
+            '{"action":"卖出","confidence":0.9,"reasoning":"第二模型"}',
         ])
 
         self.assertEqual(len(instances), 2)
-        self.assertEqual(signal.action, Action.HOLD)
+        self.assertEqual(signal.action, Action.SELL)
         self.assertIn("结论一致，+0.05", signal.reasoning)
-        self.assertAlmostEqual(signal.confidence, 0.70)   # 0.65 + 0.05
+        self.assertAlmostEqual(signal.confidence, 0.60)   # 0.55 + 0.05
         second = self._by_scene(usage, "fast_second")
         self.assertEqual(len(second), 1)
         self.assertTrue(second[0]["ok"])
@@ -249,8 +271,10 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
 
         self.assertEqual(len(instances), 1)               # 只构造主模型客户端
         self.assertEqual(instances[0].kwargs["model"], "quick-model")
-        self.assertIn("置信度 0.72 且结论为持有", signal.reasoning)
-        self.assertIn("跳过第二模型复核", signal.reasoning)
+        self.assertIn("结论为持有", signal.reasoning)
+        self.assertIn("第二模型复核不影响动作", signal.reasoning)
+        self.assertIn("已跳过", signal.reasoning)
+        self.assertNotIn("0.7", signal.reasoning)         # 不再留旧门槛字样
 
         self.assertEqual(self._by_scene(usage, "fast_second"), [])
         skipped = self._by_scene(usage, "fast_second_skipped")
@@ -261,16 +285,18 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
         self.assertTrue(skipped[0]["ok"])
         self.assertIsNone(skipped[0]["error"])
 
-    # ── B/新增：持有 + 0.85（≥0.8 段）同样跳过 ──────────────
-    def test_high_confidence_hold_skips_second_opinion(self):
+    # ── 新增：持有 + 0.55（低于 0.6）同样跳过 ──────────────
+    def test_hold_at_0_55_skips_second_opinion(self):
         signal, usage, instances = self._run(
-            ['{"action":"持有","confidence":0.85,"reasoning":"很确定"}'])
+            ['{"action":"持有","confidence":0.55,"reasoning":"拿着"}'])
 
         self.assertEqual(len(instances), 1)
-        self.assertIn("置信度 0.85", signal.reasoning)
-        self.assertIn("跳过第二模型复核", signal.reasoning)
+        self.assertIn("结论为持有", signal.reasoning)
+        self.assertIn("已跳过", signal.reasoning)
+        self.assertNotIn("0.7", signal.reasoning)
         skipped = self._by_scene(usage, "fast_second_skipped")
         self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["model"], "second-model")
         self.assertTrue(skipped[0]["ok"])
         self.assertEqual(self._by_scene(usage, "fast_second"), [])
 
@@ -290,8 +316,8 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
     # ── A/新增：二次意见用独立短超时，主模型仍用 timeout_s ──
     def test_second_opinion_uses_short_timeout_and_disables_sdk_retry(self):
         _signal, _usage, instances = self._run([
-            '{"action":"持有","confidence":0.65}',
-            '{"action":"持有","confidence":0.8}',
+            '{"action":"买入","confidence":0.65}',
+            '{"action":"买入","confidence":0.8}',
         ])
 
         self.assertEqual(len(instances), 2)

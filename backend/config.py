@@ -198,9 +198,9 @@ def get_llm_config() -> dict:
         # 按 TCP 默认超时把一只标的拖成十几分钟（盘前任务按只串行累加）。
         "timeout_s": float(cfg.get("timeout_s") or 60),
         # 二次意见（quick_model2）单独的超时：它只用来给主模型的结论加/减置信度，
-        # 实测一次要 15 秒，拿主模型的 60 秒去等它，等于把快速巡检变成慢速巡检。
-        # 超时就当「没有二次意见」，降级不降速。
-        "second_timeout_s": float(cfg.get("second_timeout_s") or 20),
+        # 实测一次要 15–19 秒；拿主模型的 60 秒去等它，等于把快速巡检变成慢速巡检。
+        # 10 秒是「快的就用、慢的就当没有」的分界：超时降级不降速。
+        "second_timeout_s": float(cfg.get("second_timeout_s") or 10),
     }
 
 

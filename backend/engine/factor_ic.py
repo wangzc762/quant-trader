@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,9 @@ _tasks: dict[str, dict] = {}
 _COMPOSITE = "综合评分"
 _MIN_STOCKS_PER_DATE = 3      # 单日至少几只标的才能算横截面相关
 _QUINTILES = 5
+# compute_ic 采样线程数。单点是「取前向收益 + 算因子」的 IO/CPU 混合负载，
+# 4 路足够把首次计算的串行等待摊开；模块级常量便于测试直接 patch。
+_IC_WORKERS = 4
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
@@ -108,11 +112,23 @@ def _forward_return(pm: dict, date: str, forward_days: int) -> float | None:
     return (p1 - p0) / p0
 
 
+def evaluate_symbol(symbol: str, **kwargs) -> dict:
+    """`qbot_strategies.evaluate_symbol` 的模块级入口（内部懒加载）。
+
+    单独包一层而不是在 `compute_ic` 里 `from ... import`：函数内的局部 import
+    会把名字绑成局部变量，`mock.patch("backend.engine.factor_ic.evaluate_symbol")`
+    就替换不到它。真正的实现仍在调用时 import，factor_ic 模块导入时不会顺带
+    把 qbot_strategies / 行情依赖一起拉起来。
+    """
+    from backend.engine.qbot_strategies import evaluate_symbol as _evaluate
+    return _evaluate(symbol, **kwargs)
+
+
 def compute_ic(universe: list[str], start_date: str, end_date: str,
                forward_days: int = 5, step: int = 2,
                progress_cb=None) -> dict:
     """核心计算。step=每隔几个交易日采样一次（相邻日因子高度相关，采样省算力）。"""
-    from backend.engine.qbot_strategies import evaluate_symbol, prefetch_bars
+    from backend.engine.qbot_strategies import prefetch_bars
 
     universe = [str(c).split(".")[0].zfill(6) for c in universe]
     if progress_cb:
@@ -139,29 +155,52 @@ def compute_ic(universe: list[str], start_date: str, end_date: str,
         progress_cb(8, f"开始评估 {len(price_map)} 只标的 × {len(dates)} 个采样日...")
 
     # obs[factor] = [(date, factor_value, forward_return), ...]
+    #
+    # 采样点之间彼此独立，按 (日期, 标的) 切成任务并行跑：单点只做「取前向收益 +
+    # 评分」，不在任务线程里写共享 dict（`setdefault` + `append` 不是原子操作，
+    # 行序也会随线程调度漂移）。主线程按提交顺序收结果再写入，所以行序与串行版
+    # 完全一致，同一份输入两次调用结果可重放。
+    def _collect_point(date: str, sym: str) -> list[tuple[str, float, float]]:
+        pm = price_map[sym]
+        fwd = _forward_return(pm, date, forward_days)
+        if fwd is None:
+            return []              # 该标的当日无数据或未来窗口不足
+        res = evaluate_symbol(sym, as_of_date=date)
+        sigs = res.get("signals") or []
+        if not sigs:
+            return []              # 无信号时原逻辑也不记综合评分
+        entries = []
+        for s in sigs:
+            name = s.get("name")
+            if not name:
+                continue
+            entries.append((name, float(s.get("vote", 0)), fwd))
+        entries.append((_COMPOSITE, float(res.get("score", 0.5)), fwd))
+        return entries
+
+    def _safe_point(date: str, sym: str) -> list[tuple[str, float, float]]:
+        """单点异常只丢这一个点：某只/某天数据有问题不该拖垮整轮 IC。"""
+        try:
+            return _collect_point(date, sym)
+        except Exception as e:
+            logger.warning("IC 采样点失败，跳过 %s @ %s: %s", sym, date, e)
+            return []
+
     obs: dict[str, list] = {}
     total = len(dates)
-    for idx, date in enumerate(dates):
-        for sym, pm in price_map.items():
-            fwd = _forward_return(pm, date, forward_days)
-            if fwd is None:
-                continue          # 该标的当日无数据或未来窗口不足
-            try:
-                res = evaluate_symbol(sym, as_of_date=date)
-            except Exception:
-                continue
-            sigs = res.get("signals") or []
-            if not sigs:
-                continue
-            for s in sigs:
-                name = s.get("name")
-                if not name:
-                    continue
-                obs.setdefault(name, []).append((date, float(s.get("vote", 0)), fwd))
-            obs.setdefault(_COMPOSITE, []).append((date, float(res.get("score", 0.5)), fwd))
-        if progress_cb and ((idx + 1) % max(1, total // 12) == 0 or idx == total - 1):
-            progress_cb(8 + int(84 * (idx + 1) / total),
-                        f"评估进度 {idx+1}/{total}（{date}）")
+    with ThreadPoolExecutor(max_workers=_IC_WORKERS) as pool:
+        # 先全部提交再按序收结果：主线程等第 1 天时，后面几天已经在算了。
+        pending = [
+            [(sym, pool.submit(_safe_point, date, sym)) for sym in price_map]
+            for date in dates
+        ]
+        for idx, (date, day_futs) in enumerate(zip(dates, pending)):
+            for _sym, fut in day_futs:
+                for name, value, fwd in fut.result():
+                    obs.setdefault(name, []).append((date, value, fwd))
+            if progress_cb and ((idx + 1) % max(1, total // 12) == 0 or idx == total - 1):
+                progress_cb(8 + int(84 * (idx + 1) / total),
+                            f"评估进度 {idx+1}/{total}（{date}）")
 
     if not obs:
         return {"error": "未采集到有效样本，可能是K线不足或区间过早"}
