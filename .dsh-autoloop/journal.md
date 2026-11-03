@@ -1787,3 +1787,5 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W3 · `frontend/src/views/Orders.vue` · 加 `loadErr` + 重试，保留现有三支空态。
   - W4 · `frontend/tests/` · 新增 `frontend/tests/time-contract.test.js`：从 `../../backend/engine/signal_review.py` 读 `REFRESH_AFTER_DAYS`，与 `frontend/src/utils/time.js` 导出的值比对；文件不存在（纯前端部署）时 `t.skip` 而不是失败。
 - 验收口径：`npm test`（新增用例全绿）、build、部署 8090；拦截三个接口各返回 500，逐页确认出现错误块且点「重试」后能恢复（解除拦截）；`audit3.js` 52 次加载 issues 0。
+
+- 只读实测（生产 8090，拦截接口返回 500，模拟模式）：`/signals` → 「0 条 · 0 批次 / 暂无信号记录」（把失败说成"没有信号"）；`/positions` → 「暂无持仓」（把失败说成"空仓"）；`/orders` → ErrorBoundary「这个模块渲染出错 · Request failed with status code 500」。三种都读不出"接口挂了"，其中 `/orders` 还升格成整块降级。→ 本轮按期做「失败可见 + 就地重试」。
