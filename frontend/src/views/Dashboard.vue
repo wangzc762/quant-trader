@@ -273,6 +273,8 @@ async function loadDataStatus() {
   catch (e) { failIssue('盘前状态', e) }
 }
 async function loadRealPortfolio() {
+  // 模拟模式下首页不显示实盘账户，真实账户接口挂了也不该给模拟用户报「实盘账户加载失败」
+  if (isSim.value) { markIssue('实盘账户', false); return }
   try { real.value = (await api.getRealPortfolio()).data; markIssue('实盘账户', false) }
   catch (e) { failIssue('实盘账户', e) }
 }
@@ -295,10 +297,14 @@ onMounted(async () => {
   await Promise.all([loadRealPortfolio(), loadRegime(), loadFreshness(), loadDataStatus()])
 })
 
-watch(() => modeStore.mode, loadSignals)
+watch(() => modeStore.mode, m => {
+  loadSignals()
+  // 切到实盘时才拉实盘账户；切回模拟把这个区块的失败标记摘掉
+  if (m === 'real') loadRealPortfolio(); else markIssue('实盘账户', false)
+})
 
-// 每次后端价格同步，刷新实盘持仓数据
-watch(() => store.priceUpdateTs, loadRealPortfolio)
+// 每次后端价格同步，刷新实盘持仓数据（只在实盘模式）
+watch(() => store.priceUpdateTs, () => { if (!isSim.value) loadRealPortfolio() })
 
 async function doAnalyze(fast = false) {
   analyzing.value = fast ? 'fast' : 'deep'
