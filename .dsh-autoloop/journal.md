@@ -1995,3 +1995,13 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 验收：容器全量测试；`factor_ic` 小样本跑（10 只 × 20 天）前后耗时对比；真实快速分析一次记录耗时与 token；部署后 `pre_market_real` 无异常。
 
 Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部署实测；HANDOFF 待续同步）。
+
+
+## 第 1–3 轮 · 策略计算与提示词（2026-11-03 10:2x–11:0x）
+
+- 目标：用户要求「不断优化量化策略计算优化和 ai 提示词优化」，每轮部署并真实验证。
+- 第 1 轮（缓存、计量、提示词收窄）：`evaluate_symbol` 45s TTL 缓存（键 code/口径/日期，深拷贝，上限 5000 条超限先清过期再清表并保留最新）→ 生产实测 0.570s → 0.0001s；新闻打分 600s 缓存（原「标题列表」1800s 缓存改名 `_HEADLINES_CACHE_TTL`，避免同名覆写）→ 冷 1.70s、命中 0.0000s；新增 `backend/engine/llm_usage.py` 写 Mongo `token_usage`（model/scene/latency/chars/est tokens/ok），快速分析主路径与 fallback 都接上 → 生产已落 2 条：deepseek-v4.1-flash 4.25s/ok/1464 token，qwen3.8-max 20.99s/fail；`_review_calibration()` 按优先级截断（成交口径行必须留），快速分析 prompt 2536→2194 字（-13.5%），`backend/tests/test_calibration_prompt.py` 三条钉住。
+- 第 2 轮（历史日期联网、RSRS、新闻预热、LLM 超时）：`_fetch_daily_bars` 加「历史日期直接吃库」短路（语义解耦，is_fresh 收紧也不退化）；`_rsrs_signal` 的逐窗口 `np.polyfit` 改闭式前缀和 OLS（n=18，仅最后 60 个 slope 求 z），180 根 20 次调用 **0.1363s→0.0020s（≈68×）**，`backend/tests/test_bars_historical.py` 4 条（含「联网即失败」桩与 polyfit 逐点对拍）；`news_sentiment.prewarm()`（ThreadPoolExecutor + 超时，永不抛）接进 `backend/scheduler.py` 盘前循环前，生产实测 2 只 **1.62s**（冷启动单只曾 6.65s）；`backend/config.py` 暴露 `timeout_s`（默认 60），`analyst.py` 三处客户端 `timeout=..., max_retries=0`，`_invoke_quick_llm` 对超时直接跳 fallback（不再同模型白等），`backend/tests/test_llm_timeout.py` 8 条。
+- 第 3 轮（回测正确性）：`backend/engine/backtest.py` universe 里同一标的两种写法（`600000` / `600000.SH`）会重复评估并白占 `top_n` → `__init__` 归一化后按首次出现去重；**并修一条既有错位**：买入在次日开盘执行，样本特征却用执行日 D+1 拼决策日 D 的 `eval_result` → `pending_buys` 记 `eval_date`，`_execute_buy` 用它做 `extract_features(as_of_date=决策日)`，同一行样本的指标与评分现在同一天。`backend/tests/test_backtest_eval_once.py` 3 条（计数桩、断言 `extracted == [(code, 决策日)]`、断言成交日无评估）。
+- 验证与部署：容器全量 `Ran 1992 tests / OK (skipped=24)`；部署 `e471db6` 到 quant-backend/quant-scheduler，四容器 healthy、`/health/ready` ok；生产实测缓存 0.570s→0.0001s、prewarm 1.62s、`token_usage` 2 条真实记录、`factor_ic.compute_ic(5 只, 09-01→10-30)` 4.96s。
+- 下一轮优先级：①`llm_usage` 失败行补 `error` 文本（现在 qwen 失败行 `error=None`）；②盘中 `run_intraday_sync` 也用 prewarm（目前只盘前）；③`factor_ic` 的逐日 `evaluate_symbol` 仍可复用一个 `as_of_date` 内的 K 线缓存；④`token_usage` 加「按场景/模型」日汇总接口，供设置页展示成本。
