@@ -579,21 +579,40 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             if df_cached is None:
                 return None
             if as_of_date and "date" in df_cached.columns:
-                return df_cached[df_cached["date"] <= as_of_date].tail(180)
-            return df_cached.tail(180)
+                cut = df_cached[df_cached["date"] <= as_of_date]
+                # 缓存里的窗口可能按更晚的锚点载入过（历史日会切空），太浅就当没命中
+                if len(cut) >= bar_store.MIN_BARS:
+                    return cut.tail(180)
+            else:
+                return df_cached.tail(180)
 
-    start_dt = datetime.now() - timedelta(days=260)
+    # 窗口锚点必须跟着 as_of_date 走：回测/IC 会按「标的×历史日」反复取数，
+    # 若永远按「今天」往前推 260 天，那么 260 天以前的 as_of 会切出 0 根 K 线
+    # —— 因子在空数据上算成「中性」，评分却照样能过买入线，回测结果就失真了。
+    anchor_dt = datetime.now()
+    as_of = str(as_of_date)[:10] if as_of_date else None
+    if as_of:
+        try:
+            anchor_dt = min(anchor_dt, datetime.strptime(as_of, "%Y-%m-%d"))
+        except ValueError:
+            as_of = None
+    start_dt = anchor_dt - timedelta(days=400)
     start = start_dt.strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
 
-    # ── 读库优先：历史日线不可变，库里够新就不联网 ─────────────
+    # ── 读库优先：历史日线不可变，库里覆盖到 as_of 就不联网 ─────────────
     db_df = bar_store.load_bars(symbol, start=start_dt.strftime("%Y-%m-%d"))
     db_last = str(db_df["date"].iloc[-1]) if db_df is not None and len(db_df) else None
+    db_first = str(db_df["date"].iloc[0]) if db_df is not None and len(db_df) else None
+    covers_as_of = (
+        db_first is not None and db_last is not None
+        and (as_of is None or db_first <= as_of <= db_last)
+    )
     if (db_df is not None and len(db_df) >= bar_store.MIN_BARS
-            and bar_store.is_fresh(db_last, as_of_date)):
+            and covers_as_of and bar_store.is_fresh(db_last, as_of)):
         _bars_cache[symbol] = (db_df, time.time())
-        if as_of_date:
-            return db_df[db_df["date"] <= as_of_date].tail(180)
+        if as_of:
+            return db_df[db_df["date"] <= as_of].tail(180)
         return db_df.tail(180)
 
     # ── 历史日期直接吃库 ─────────────────────────────────────
@@ -603,8 +622,9 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
     # 的语义是「历史重放」，不该随 is_fresh 对「新鲜」的定义（交易日历/时区/
     # 收盘时点）一起变；万一哪天 is_fresh 收紧，这里也不会退化成每次联网
     # 重拉一遍（约 20ms/次，是 IC 计算的大头）。
-    if (as_of_date and db_df is not None
-            and len(db_df) >= bar_store.MIN_BARS and db_last >= as_of_date):
+    if (as_of_date and db_df is not None and db_first is not None
+            and len(db_df) >= bar_store.MIN_BARS and db_last >= as_of_date
+            and db_first <= as_of_date):
         _bars_cache[symbol] = (db_df, time.time())
         return db_df[db_df["date"] <= as_of_date].tail(180)
 
