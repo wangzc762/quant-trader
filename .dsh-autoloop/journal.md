@@ -2005,3 +2005,21 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
 - 第 3 轮（回测正确性）：`backend/engine/backtest.py` universe 里同一标的两种写法（`600000` / `600000.SH`）会重复评估并白占 `top_n` → `__init__` 归一化后按首次出现去重；**并修一条既有错位**：买入在次日开盘执行，样本特征却用执行日 D+1 拼决策日 D 的 `eval_result` → `pending_buys` 记 `eval_date`，`_execute_buy` 用它做 `extract_features(as_of_date=决策日)`，同一行样本的指标与评分现在同一天。`backend/tests/test_backtest_eval_once.py` 3 条（计数桩、断言 `extracted == [(code, 决策日)]`、断言成交日无评估）。
 - 验证与部署：容器全量 `Ran 1992 tests / OK (skipped=24)`；部署 `e471db6` 到 quant-backend/quant-scheduler，四容器 healthy、`/health/ready` ok；生产实测缓存 0.570s→0.0001s、prewarm 1.62s、`token_usage` 2 条真实记录、`factor_ic.compute_ic(5 只, 09-01→10-30)` 4.96s。
 - 下一轮优先级：①`llm_usage` 失败行补 `error` 文本（现在 qwen 失败行 `error=None`）；②盘中 `run_intraday_sync` 也用 prewarm（目前只盘前）；③`factor_ic` 的逐日 `evaluate_symbol` 仍可复用一个 `as_of_date` 内的 K 线缓存；④`token_usage` 加「按场景/模型」日汇总接口，供设置页展示成本。
+
+
+## 第 6 轮 · test（2026-11-03 11:0x）
+
+- 容器全量（部署 `2a5f8ed` 后）：`Ran 1992 tests in 148.294s / OK (skipped=24)`；`docker exec quant-scheduler cat /app/CODE_VERSION` = `2a5f8ed`，镜像与仓库一致。
+- 补强一条测试：`backend/tests/test_bars_historical.py` 的「历史日期短路」用例原本只 mock 两个网络叶子；在 HEAD 上 `bar_store.is_fresh` 已支持 as_of 日期，这条短路是防御性写法，所以用例**测不到**它。现在把 `is_fresh` 也 patch 成恒 False（这正是任务里描述的故障形态），删掉短路就会走到联网桩抛 `AssertionError`。本地 4 条 OK，已提交 `2a5f8ed`。
+- 生产复核（容器内，未改代码）：
+  - `evaluate_symbol` 二连调：0.570s → 0.0001s，结果一致（缓存生效）。
+  - `news_sentiment.prewarm` 两只 1.62s（冷启动单只 6.65s）。
+  - `token_usage` 仍是那 2 条真实记录（deepseek-v4.1-flash ok / qwen3.8-max fail），没有回落。
+  - `factor_ic.compute_ic(5 只, 09-01→10-30)` 4.96s，返回结构完整。
+- 结论：第 1–3 轮的改动没有回归；防线（历史日期不联网 / 缓存命中 / 用量落库 / 回测样本日期对齐）都有测试或真实读数钉住。
+
+## 下一轮优先级
+1. `llm_usage` 失败行补 `error` 文本：现在 qwen 失败那条是 `error=None`，排查时看不出原因，应该在 `except` 里把异常类型/消息截断写进去。
+2. 盘中 `run_intraday_sync` 也用 `news_sentiment.prewarm`：现在只在盘前循环前预热，盘中 5 分钟一轮遇到新标的仍会冷启动 6.6s。
+3. `factor_ic` 逐日调用 `evaluate_symbol` 时复用同一 `as_of_date` 的 K 线缓存：现在只靠 45s TTL，跨日采样会全部 miss。
+4. `token_usage` 加「按场景/模型」日汇总接口，随后端一起暴露给设置页，省得靠 Mongo 手查。
