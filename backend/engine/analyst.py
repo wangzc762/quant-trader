@@ -12,6 +12,23 @@ from backend.models import Action, Signal
 
 logger = logging.getLogger(__name__)
 
+
+def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
+                prompt_chars: int, completion_chars: int, ok: bool,
+                error: Optional[str] = None) -> None:
+    """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。"""
+    try:
+        from backend.engine import llm_usage
+        llm_usage.record(
+            model=str(model or ""), provider=str(llm_cfg.get("provider") or ""),
+            scene=scene, latency_ms=int(latency_ms),
+            prompt_chars=int(prompt_chars), completion_chars=int(completion_chars),
+            ok=bool(ok), error=(str(error)[:200] if error else None),
+        )
+    except Exception as e:  # pragma: no cover - 计量是旁路
+        logger.debug("[llm_usage] 记录失败: %s", e)
+
+
 # OpenAI 兼容厂商列表（用 custom_openai 路由）
 _OPENAI_COMPAT = {"kimi", "minimax", "siliconflow", "openrouter",
                   "aihubmix", "qianfan", "oneapi", "opencode"}
@@ -167,7 +184,16 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         trader_report += _local_evidence(stock_code, instrument_type)
 
         processor = SignalProcessor(quick_llm)
-        decision = processor.process_signal(trader_report, stock_code)
+        _t0 = time.time()
+        try:
+            decision = processor.process_signal(trader_report, stock_code)
+        finally:
+            _ms = (time.time() - _t0) * 1000
+            _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", _ms,
+                        len(trader_report),
+                        len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
+                        bool(locals().get("decision")),
+                        None if locals().get("decision") else "process_signal 返回空")
         if not isinstance(decision, dict) or decision.get("action") not in ("买入", "卖出", "持有"):
             raise ValueError("模型未返回有效交易决策")
 
@@ -374,9 +400,10 @@ def _review_calibration() -> str:
                 f"普涨日里涨了不算本事，跑赢指数才算。")
         if not cited:
             lines.append("- 目前的历史样本还不足以校准置信度，请按技术面的实际强弱给分")
-            return "\n".join(lines)
+            return "\n".join(lines[:4])
         lines.append("命中率低不禁止给信号，但 confidence 必须如实反映这个历史水平。")
-        return "\n".join(lines)
+        # 校准段最多 4 行：超过之后信息边际收益很低，只是在 prompt 里占 token
+        return "\n".join(lines[:4])
     except Exception:
         return ""
 
@@ -582,6 +609,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         history = signal_history.for_prompt(code)
     except Exception as e:
         logger.debug("[快速分析] %s 取历史结论失败: %s", code, e)
+    # 只带最近 3 条：更早的结论对「今天怎么做」几乎没有信息量，却按条数线性吃 token
+    if isinstance(history, (list, tuple)):
+        history = list(history)[-3:]
 
     payload = {
         "代码": code, "名称": name, "类型": instrument_type,
@@ -649,7 +679,17 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                               api_key=llm_cfg["api_key"],
                               temperature=0.2, max_tokens=800,
                               default_headers=llm_cfg.get("extra_headers"))
-            decision2 = _parse_json_obj((llm2.invoke(prompt).content or "").strip())
+            _t0 = time.time()
+            try:
+                _content2 = (llm2.invoke(prompt).content or "").strip()
+                _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second",
+                            (time.time() - _t0) * 1000, len(prompt), len(_content2),
+                            bool(_content2))
+            except Exception:
+                _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second",
+                            (time.time() - _t0) * 1000, len(prompt), 0, False, "invoke 异常")
+                raise
+            decision2 = _parse_json_obj(_content2)
             a2 = action_map.get(str(decision2.get("action", "")), None)
             if a2 is not None:
                 if a2 == action:
@@ -763,6 +803,7 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
 
     last_err = ""
     for i, model in enumerate(attempts):
+        t0 = time.time()
         try:
             from langchain_openai import ChatOpenAI
             llm = ChatOpenAI(model=model, base_url=llm_cfg["base_url"],
@@ -770,6 +811,8 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
                              max_tokens=800,
                              default_headers=llm_cfg.get("extra_headers"))
             content = (llm.invoke(prompt).content or "").strip()
+            _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
+                        len(prompt), len(content), True)
             if not content:
                 raise ValueError("模型返回空正文")
             decision = _parse_json_obj(content)
@@ -781,6 +824,8 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
             return decision, model, ""
         except Exception as e:
             last_err = str(e)[:200]
+            _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
+                        len(prompt), 0, False, last_err)
             logger.warning("[快速分析] LLM 第 %d/%d 次尝试失败（模型 %s）: %s",
                            i + 1, len(attempts), model, str(e)[:120])
             if i < len(attempts) - 1:

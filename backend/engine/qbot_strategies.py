@@ -6,7 +6,9 @@ future extensions rather than guessed here.
 """
 from __future__ import annotations
 
+import copy
 import logging
+import time
 from datetime import datetime, timedelta
 
 from backend.engine import bar_store
@@ -14,6 +16,20 @@ from backend.engine import bar_store
 logger = logging.getLogger(__name__)
 
 _ETF_TYPE_NAMES = ("etf_broad", "etf_strategy", "etf_sector")
+
+# 评估结果的进程内缓存：同一个 (代码, 口径, 日期) 只算一遍。
+# 选股算一遍、分析又算一遍，回测同一天也会被多轮任务反复调用；而
+# `evaluate_symbol` 的结果只由入参决定，同一交易日内不会变。TTL 放在模块级
+# 是为了让测试能直接压到 0 来验证失效逻辑（见 backend/tests/test_eval_cache.py）。
+_EVAL_CACHE: dict[tuple, tuple[float, dict]] = {}
+_EVAL_CACHE_TTL = 45.0
+# 单条结果序列化后约 1KB；回测会按「代码×日期」铺开，必须设硬上限。
+_EVAL_CACHE_MAX = 5000
+
+
+def clear_eval_cache() -> None:
+    """清空评估缓存（测试、以及「刚改完因子权重需要立刻重算」的场景用）。"""
+    _EVAL_CACHE.clear()
 
 
 def _is_etf_type(instrument_type: str | None) -> bool:
@@ -55,9 +71,9 @@ def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
     return round(float(val), 4) if val == val else None
 
 
-def evaluate_symbol(code: str, instrument_type: str | None = None,
-                    *, as_of_date: str | None = None) -> dict:
-    """Return strategy votes and summary for a stock/ETF code."""
+def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
+                              *, as_of_date: str | None = None) -> dict:
+    """Return strategy votes and summary for a stock/ETF code (no caching)."""
     df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
     if df is None or len(df) < 35:
         return {
@@ -132,6 +148,40 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     }
 
 
+def evaluate_symbol(code: str, instrument_type: str | None = None,
+                    *, as_of_date: str | None = None) -> dict:
+    """`_evaluate_symbol_uncached` 的进程内 TTL 缓存包装。
+
+    缓存键只取「代码(归一成 6 位) + 口径 + 日期」：这三样相同，结果必然相同；
+    日期不同必须分开（回测要按天重放，不能拿今天的分数算昨天）。
+
+    命中与未命中都给调用方一份独立的 dict（`copy.deepcopy`）：调用方习惯就地
+    加工结果（补字段、改 signals），共享同一份对象会把缓存改脏 —— 下一次调用
+    拿到的就是「被上一位调用方改过的评分」，这种 bug 安静且致命。
+    """
+    key = (str(code).split(".")[0].zfill(6), instrument_type or "", as_of_date or "")
+    entry = _EVAL_CACHE.get(key)
+    if entry is not None:
+        ts, cached = entry
+        if time.monotonic() - ts < _EVAL_CACHE_TTL:
+            logger.debug("evaluate_symbol 缓存命中 %s", key)
+            return copy.deepcopy(cached)
+
+    result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
+    # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
+    _EVAL_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+    if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
+        # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
+        # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
+        now = time.monotonic()
+        for k, (ts, _v) in list(_EVAL_CACHE.items()):
+            if now - ts >= _EVAL_CACHE_TTL:
+                del _EVAL_CACHE[k]
+        if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
+            _EVAL_CACHE.clear()
+    return result
+
+
 def _get_custom_weights() -> dict | None:
     """读取选股配置里的自定义因子权重，缺失的因子按内置权重补齐。
 
@@ -200,7 +250,9 @@ def extract_features(code: str, instrument_type: str | None = None,
                      eval_result: dict | None = None) -> dict | None:
     """提取 Umpire 裁判的 13 维特征，K线不足返回 None。
 
-    eval_result 可传入已算好的 evaluate_symbol 结果避免重复计算。
+    eval_result 可传入已算好的 evaluate_symbol 结果避免重复计算；
+    不传时走 `evaluate_symbol`（带 TTL 缓存）——刚在选股里算过的标的这里是命中，
+    只有真正没算过的才会重新计算。
     """
     df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
     if df is None or len(df) < 35:

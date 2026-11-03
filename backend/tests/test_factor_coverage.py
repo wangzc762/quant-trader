@@ -37,6 +37,11 @@ def _real_signal(name, vote=0.5):
 
 
 class FactorCoverageTest(unittest.TestCase):
+    def setUp(self):
+        # 这组用例共用同一个缓存键（510050 / etf_broad / 空日期）但 mock 的数据不同，
+        # 不清缓存的话上一个用例的满覆盖结果会喂给下一个。
+        qs.clear_eval_cache()
+
     def _eval(self, drop=()):
         for name, attr in _CORE_FUNCS.items():
             def fn(df, *a, _n=name, **kw):

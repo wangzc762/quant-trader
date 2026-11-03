@@ -11,11 +11,27 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
+
+# ── 新闻打分结果缓存（进程内 TTL）────────────────────────────────────
+# score_news_sentiment 冷启动实测约 6.6s（东财抓取 + 关键词打分），盘中每 5
+# 分钟巡检都会重复付一次。这里缓存的是**打分结果**，不是底层标题列表：
+# 键里必须带 instrument_type，因为 ETF 会按行业/主题关键词取新闻，同一只
+# 标的在不同口径下新闻集不同，混键会把 A 口径的结果发给 B 口径。
+# 只缓存正常返回的 dict —— 抛异常绝不入缓存，失败不会变成缓存里的「事实」。
+_NEWS_CACHE: dict[tuple, tuple[float, dict]] = {}
+_NEWS_CACHE_TTL = 600.0  # 秒；5 分钟巡检的 2 倍，够挡住重复拉取
+
+
+def clear_news_cache():
+    _NEWS_CACHE.clear()
+
 
 # ── 利好 / 利空关键词及权重 ───────────────────────────────────────────
 _POSITIVE = {
@@ -49,9 +65,10 @@ _NEGATIVE = {
 #  第 1 层 ─ 关键词情绪评分
 # ═══════════════════════════════════════════════════════════════════════
 
-def score_news_sentiment(code: str, instrument_type: str | None = None) -> dict:
+def _score_news_sentiment_uncached(code: str,
+                                   instrument_type: str | None = None) -> dict:
     """
-    对单只标的做关键词情绪评分。
+    对单只标的做关键词情绪评分（无缓存，真实抓取 + 打分）。
 
     Returns
     -------
@@ -118,11 +135,40 @@ def score_news_sentiment(code: str, instrument_type: str | None = None) -> dict:
     }
 
 
+def score_news_sentiment(code: str, instrument_type: str | None = None,
+                         refresh: bool = False) -> dict:
+    """带进程内 TTL 缓存的关键词情绪评分。
+
+    命中且未过期返回缓存的深拷贝（调用方随便改都不会污染缓存）；``refresh=True``
+    跳过读取、强制重算并覆盖写入 —— 盘前/复盘需要立刻看到最新舆情时用。
+
+    失败不缓存：``_score_news_sentiment_uncached`` 抛的异常原样上抛，缓存里不会
+    留下「今天没新闻」这种由一次超时造成的假事实，下一次调用仍会真实重试。
+    """
+    key = (str(code).split(".")[0].zfill(6), instrument_type or "")
+
+    if not refresh:
+        cached = _NEWS_CACHE.get(key)
+        if cached is not None:
+            ts, value = cached
+            if time.time() - ts < _NEWS_CACHE_TTL:
+                logger.debug("新闻打分缓存命中 %s", key)
+                return copy.deepcopy(value)
+
+    result = _score_news_sentiment_uncached(code, instrument_type)
+
+    # 只缓存正常 dict。异常早就抛出走了这里的写入；存的是深拷贝，避免把「返回给
+    # 调用方的那个对象」当成缓存本体（调用方改 summary/headlines 会污染后续命中）。
+    if isinstance(result, dict):
+        _NEWS_CACHE[key] = (time.time(), copy.deepcopy(result))
+    return result
+
+
 _news_cache: dict[str, tuple[list, float]] = {}  # symbol -> (headlines, ts)
 _news_consecutive_fails: int = 0
 
 _NEWS_CIRCUIT_THRESHOLD = 3
-_NEWS_CACHE_TTL = 1800  # 新闻缓存 30 分钟
+_HEADLINES_CACHE_TTL = 1800  # 新闻标题缓存 30 分钟（与上面的打分结果缓存是两层）
 
 
 def _fetch_announcements(symbol: str, instrument_type: str | None) -> list[dict]:
@@ -163,8 +209,6 @@ def _from_news_store(query: str) -> list[dict]:
 
 def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list[dict]:
     """通过 akshare_client 拉取新闻，带熔断+缓存。"""
-    import time
-
     global _news_consecutive_fails
 
     symbol = str(code).split(".")[0].zfill(6)
@@ -184,7 +228,7 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
     cached = _news_cache.get(cache_key)
     if cached:
         headlines, ts = cached
-        if time.time() - ts < _NEWS_CACHE_TTL:
+        if time.time() - ts < _HEADLINES_CACHE_TTL:
             return headlines
 
     # ── 三路合并：本地新闻库 + 东财公告 + 东财关键词 ─────────────
