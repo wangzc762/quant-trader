@@ -2281,3 +2281,7 @@ srs|+(43)、und_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+ +
 ## 第 22 轮 · test（2026-11-03 14:2x）权重实验交叉验证：不采纳
 - ic_pos（均线+KDJ+ARBR）在 50 只 3y 上 +43.25%（默认 +15.97%），但逐年拆开是 y1a +33.15 / y2 −1.72（超额 −21pp）/ y3 −8.80；ETF 池上 y3 默认更好（+9.52 vs +1.86）、YTD ic_pos 更好（−7.55 vs −16.30）→ 方向不稳定。
 - 结论：与紧止损同因——单一年份主导三年读数。不采纳，继续找「跨池跨年份」成立的结构性改动。
+
+## 绗?18 杞?路 test锛?026-11-03 14:2x鈥?4:3x锛夊叏閲忔祴璇?+ 鐪熷疄璋冪敤楠岃瘉
+
+- `docker exec -w /app quant-scheduler python -m unittest discover -s backend/tests -t .` 鈫?**Ran 2152 tests in 155.770s / OK (skipped=24)**锛堟柊澧?3 鏉℃潵鑷?benchmark 瀵归綈娴嬭瘯锛夈€?- 閮ㄧ讲涓€鑷存€э紙瀹瑰櫒鍐?inspect锛夛細`backtest._BENCHMARK_ALIGN_DAYS = 10` 涓?`benchmark_note` 瀛樺湪锛沗market_regime` 閲屽凡鏃?`rows[-500:]` 鎴柇锛沗_evaluate_symbol_uncached` 鍚?`evaluable`銆傛湇鍔″櫒浠撳簱 HEAD = `83b9b33`銆?- 鐪熷疄璋冪敤锛堢敓浜у鍣ㄣ€佺湡妯″瀷锛夛細`analyze_stock_fast("600519")` 鈫?**7.9s**銆乤ction=鎸佹湁銆乧onfidence=0.55锛沗token_usage` 涓ゆ潯 `fast_quick`(deepseek 5448ms) 涓?`fast_second_skipped`(0ms)锛?  `prompt_chars=2192`锛宍prompt_sections={system:1158, tech:362, news:238, fund:0, position:0, history:434}`锛?*sum == prompt_chars**锛屽叚閿綈鍏ㄣ€?- 瑙傚療锛氱湡瀹?prompt 閲?system 娈靛崰 **52.8%**锛堥噾鏍囨祴璇曢噷鏄?71%锛屽洜涓洪偅閲?prompt_rule 涓虹┖锛夛紱history 434锛?9.8%锛夈€乼ech 362锛?6.5%锛夈€乶ews 238锛?0.9%锛夈€備笅涓€杞?(B) 鐨勬槑纭洰鏍囨槸鍘?system 娈甸噷鐨?`PROMPT_RULE` 涓庤緭鍑鸿鏍硷紝骞剁敤鍚屾牱鍙ｅ緞澶嶆祴鑰楁椂/token銆?
