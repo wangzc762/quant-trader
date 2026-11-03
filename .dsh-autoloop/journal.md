@@ -1971,3 +1971,27 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 真实调用留证（上一轮同一次）：`token_usage` 首次落库两条 —— deepseek-v4.1-flash（快路径、4.25s、1372 prompt token 估算、ok）、qwen3.8-max（21s、0 completion、失败）。**主模型失败时白等 21 秒**是下一轮要修的第一件事：`backend/engine/analyst.py` 构造 `ChatOpenAI` 时没有传超时，走的是 SDK 默认值。
 - 另一处待办（需证据再动）：`evaluate_symbol` 缓存命中率没有统计，无法证明「选股算一遍、分析又算一遍」已经闭环 —— 下一轮在 debug 日志外加进程内计数（hits/misses），并让盘前任务结束把命中率写进 summary。
 - 下一轮优先级：①`ChatOpenAI(..., timeout=…)` 显式设超时 + 快速分析失败立即 fallback（现有 2 次重试改为 1 次或按错误类型短路）；②深分析路径的 prompt 字符/token 也接 `llm_usage`（目前只有快速路径有数）；③`evaluate_symbol` 命中率计数；④新闻冷启动 6.6s 的预热（盘前 08:20 预取候选新闻打分）。
+
+
+## 新目标第 3 轮 · analyze（2026-11-03 11:0x）
+
+只读诊断（容器内 cProfile + 代码核对），定位到三处真开销：
+
+1. **历史日期的 `evaluate_symbol` 也会联网**（影响最大）
+   - 实测：同一标的换日期（`as_of_date=2026-10-21/22`）每次 0.034s；连跑 20 个历史日期共 1.73s，其中 `socket.recv_into` **0.415s**（约 21ms/次）——库里有数据仍在联网。
+   - 根因：`backend/engine/qbot_strategies.py:500 _fetch_daily_bars` 用 `bar_store.is_fresh(db_last, as_of_date)` 判断，传入**过去日期**时 `db_last > as_of_date` 会被判「不最新」→ 走 `_pull()` 联网。
+   - 代价：`backend/engine/factor_ic.py:150` 对「标的 × 采样日」逐个 `evaluate_symbol`（生产 430 只 × 约 56 天 ≈ 2.4 万次），每次联网 20ms 就是 8 分钟纯等待；外加 Tushare/东财限流风险。
+2. **RSRS 是纯 Python 逐窗口回归**：20 次调用里 `np.polyfit` 2743 次、耗时 0.43s（占本地计算约一半），`_rsrs_signal` 累计 0.85s/1.73s。
+3. **快速分析的主模型没有超时，且失败要重试 2 次**
+   - `backend/engine/analyst.py:813/681/169` 三处 `ChatOpenAI(...)` 都没传 `timeout`，走 SDK 默认；`QUICK_LLM_RETRY=2` 意味着主模型失败要在同一模型上白等两回才轮到 fallback。
+   - 上一轮 `token_usage` 证据：qwen3.8-max 21s 失败、deepseek 4.25s 成功 —— 若主模型是 qwen，单只就白等 21~42s。
+
+本轮拆分（互不重叠）：
+- W1 · `backend/engine/qbot_strategies.py` + `backend/tests/test_bars_historical.py`（新建） · `as_of_date` 早于库内最新日时直接用库、绝不联网；`_rsrs_signal` 改闭式滚动回归（与原实现数值对齐，用随机数据做一致性断言）。
+- W2 · `backend/engine/news_sentiment.py` + `backend/tests/test_news_prewarm.py`（新建） · 批量预热 `prewarm(codes, types, max_workers)`（复用现缓存，不重复打分，失败不抛）。
+- W3 · `backend/engine/backtest.py` + `backend/tests/test_backtest_eval_once.py`（新建） · 用 mock 计数证明同一次回测里每个 (代码, 日期) 的 `evaluate_symbol` 只算一次（`extract_features(eval_result=...)` 已支持复用，需锁住）。
+- 我 · `backend/config.py` + `backend/engine/analyst.py` · `get_llm_config()` 暴露 `timeout_s`（默认 60s）；三处 `ChatOpenAI` 传 `timeout=timeout_s, max_retries=0`；快速分析把「同模型重试 2 次」改为「超时类错误不重试、直接换 fallback」。
+
+验收：容器全量测试；`factor_ic` 小样本跑（10 只 × 20 天）前后耗时对比；真实快速分析一次记录耗时与 token；部署后 `pre_market_real` 无异常。
+
+Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部署实测；HANDOFF 待续同步）。
