@@ -2480,3 +2480,28 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 - 主代理自己跑：y1a/y2/ytd 三段拆池回测（用现有临时脚本，等 worker-a 后再考虑固化）。
 
 **明确不做**：本轮不改档位策略（等三段证据齐）；不改 0.60；不碰风控默认参数。
+
+## 第 29 轮 · optimize（2026-11-03 17:08–17:30）ETF/个股四窗口拆池 + 三路落地（提交 `8984f77`、`73550ff`）
+
+**四窗口拆池（277 只 tier=3y 池：193 ETF / 84 个股，top_n=3，10 万）**
+
+| 窗口 | 个股 84 | 超额 | ETF 193 | 超额 |
+|---|---|---|---|---|
+| 2023-11→2024-10 | +4.49% | **−4.47pp** | +17.87% | **+8.91pp** |
+| 2024-11→2025-10 | +7.64% | **−11.66pp** | −1.75% | **−21.05pp** |
+| 2025-11→2026-10 | +14.50% | **+28.85pp** | −12.45% | +1.90pp |
+| 2026-01→10 | +10.35% | **+25.87pp** | −22.56% | −7.04pp |
+
+**结论（改写了第 28 轮的判断）**：没有哪个池子有稳定 alpha。个股在下跌年（y3/ytd）大幅跑赢，ETF 在 2023-11→2024-10 大幅跑赢（+8.91pp），2024-11→2025-10 两边都跑输。**所以不改档位策略**——第 28 轮「ETF 段不贡献 α」只成立于 y3 一个窗口，四窗口看是「互补」而不是「谁碾压谁」。3y 混合池 +18.27pp 是年份权重/路径的产物。ETF 的 y1a 有 `skipped=32`（2023-11 起点时部分 ETF 历史不足），读数要带这个注脚。
+
+**三路落地（全部本地测试全绿后部署）**
+- 我：新建 `backend/engine/instrument_kind.py`（`normalize_code`/`is_etf_code`/`is_fund_code`/`kind`，零依赖）+ `backend/tests/test_instrument_kind.py` 16 条。
+- worker-a：`backend/scripts/backtest_pool.py` 加 `--codes-file`（utf-8-sig、# 注释、保序）、`--filter-type {all,etf,stock}`、`--orders-out`；新增 21 条测试（原 32 条一字未改）。
+- worker-b：四处 ETF 判定收敛到 `instrument_kind`（`metrics_ingest.ETF_PREFIXES` 改为引用同一元组、`sector_news` 兜底、`ta_data_bridge` 用 `is_fund_code`、`ab_history_replay` 删本地 `_ETF_PREFIXES` 改延迟 import）。42 组边界输入等价性验证 0 差异；唯一行为变化是 `sector_news` 兜底分支多了 57/18 前缀与 sh/sz 归一化（只在 screener 导入异常时可达，接受）。
+- worker-c：`backend/engine/backtest.py` 可选 `record_candidates` → `metrics["candidate_days"]`（每交易日 `{date,passed,top_score,buyable}`，默认关闭时逐字节零变化，on/off 对照测试锁死）；新建 12 条测试。
+- 本地 `Ran 134 OK` → 提交 `8984f77`；容器全量 2344 条抓到 **2 个重复 TestCase 类名**（`_EngineCase`、`NormalizeCodeTest`）→ 改名 `_CandidateEngineCase`/`InstrumentKindNormalizeTest`，`73550ff`，容器 **`Ran 2344 tests / OK (skipped=24)`**，已 `up -d`。
+
+**教训**：PowerShell 的 `Get-Content -Raw | -replace | Set-Content` 会把中文读成 ANSI 再写回 UTF-8，直接把测试文件写坏（`€`）；文本替换一律用 Python `io.open` 或 edit 工具，改完扫控制字符。
+
+**下一轮优先级**：①用 `--codes-file --filter-type` 把四窗口拆池结果固化成可复现命令（写进 HANDOFF）；②`candidate_days` 在 2024-11→2025-10 上跑一遍，回答「只有 15 笔是信号少还是额度卡住」；③`top_score` 口径（全可评最高分）在 `score_distribution` 里复用；④ETF 资金流成分股指标扩量（仍是最长的数据缺口）；⑤退市/停牌缺口清单。
+

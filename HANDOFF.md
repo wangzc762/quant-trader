@@ -787,3 +787,19 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 `--mongo --days 30 --threshold 0.60`：**255 个可评估候选、14 个交易日**，`min 0.5749 / p25 0.6292 / p50 0.6686 / p75 0.6928 / p90 0.7144 / max 0.7469`，`>= 0.60 占比 95.3%`，**低于阈值的天数 0（0/14）**。
 
 说明：0.60 不是瓶颈（95% 候选都过线），真正卡住 `can_buy` 的是仓位/档位/资金等规则；2026-11-03 那轮 max=0.594 是「当天全市场确实没有过线标的」，不是口径 bug。**不调阈值**。
+
+## 25. ETF / 个股拆池四窗口（2026-11-03，第 29 轮）
+
+277 只 tier=3y 池拆成 193 ETF + 84 个股，同一套参数（top_n=3、max_stocks=5、10 万）：
+
+| 窗口 | 个股 | 超额 vs 沪深300 | ETF | 超额 |
+|---|---|---|---|---|
+| 2023-11-01→2024-10-31 | +4.49% | −4.47pp | +17.87% | +8.91pp |
+| 2024-11-01→2025-10-31 | +7.64% | −11.66pp | −1.75% | −21.05pp |
+| 2025-11-01→2026-10-31 | +14.50% | +28.85pp | −12.45% | +1.90pp |
+| 2026-01-05→2026-10-30 | +10.35% | +25.87pp | −22.56% | −7.04pp |
+
+读法：**没有稳定 alpha 的池子**。个股在下跌窗口（2025-11 起、YTD）大幅跑赢，ETF 在 2023-11→2024-10 大幅跑赢；2024-11→2025-10 两边都输。结论是互补而非替代，**因此不改「防御档只放宽基/策略 ETF」的策略口径**（第 28 轮基于 y3 单窗口的「ETF 不贡献 α」不成立于全窗口）。ETF 的 y1a 有 `skipped_no_data=32`（部分 ETF 2023-11 起点历史不足）。
+
+第 29 轮同时落地：`backend/engine/instrument_kind.py`（ETF 前缀单一源头）、`backend/scripts/backtest_pool.py` 的 `--codes-file/--filter-type/--orders-out`（拆池命令可复现）、`BacktestEngine(config={"record_candidates": True})` → `metrics["candidate_days"]`（每日 `{date,passed,top_score,buyable}`，默认关闭零变化）。容器全量 `Ran 2344 tests / OK (skipped=24)`。
+
