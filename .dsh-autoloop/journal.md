@@ -1880,3 +1880,15 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   4. `frontend/src/views/StrategyBuilder.vue:472/484` 其实已 `toast.error(...)`，**不是**静默，本轮不动。
 - 拆分（3 个 worker，文件不重叠）：W1 `Screening.vue`（复用 `resultErr` 红条，catch 写「历史结果加载失败：…」）；W2 `Backtest.vue`（三个 ref + 内联 `.mini-err` 与重试）；W3 `Quote.vue`（`quickErr` + 快速列表标题旁提示）。
 - 验收：`npm test` + build + 部署 8090；分别拦 `/api/screening/{id}`、`/api/backtest/history`、`/api/umpire/status`、`/api/mysql/holdings` 看提示是否出现、重试是否恢复；`audit3.js` 52 次加载 issues 0。
+
+
+## 第 65 轮 · optimize + test（2026-11-03 10:0x）
+
+- 目标：把第 64 轮盘点出的「静默 catch」点名，让失败与空数据长得不一样。
+- 三个 worker 各改一页（文件互不重叠）：`frontend/src/views/Screening.vue`（历史结果加载失败写 `resultErr`）、`frontend/src/views/Quote.vue`（自选/持仓读取失败累积成 `quickErr`，卡片 `v-if` 加 `|| quickErr`，否则全失败时提示会跟着消失）、`frontend/src/views/Backtest.vue`（`histErr/umpireErr/pollErr` 三处，轮询失败保持 `running` 并给重试，裁判未知时不再渲染「样本可用 0 笔」）。
+- 我补了两处 worker 没覆盖/做偏的：
+  1. `Screening.vue` 模板原写「选股结果加载失败：{{ resultErr }}」，而历史分支自己又带前缀 → 会显示两遍。改成整句交给 `resultErr`（`load()` 写「选股结果加载失败：…」、`loadHistory()` 写「历史结果加载失败：…」）。
+  2. `Backtest.vue` 的 `loadResult()`（点「查看」加载单次结果）还有一处空 `catch {}`，改成 `toast.error('结果加载失败：' + errBrief(e))`。
+- 验证（部署 `f8ce779`）：`npm test` 106 pass / 0 fail；`npm run build` 3.04s；生产拦截探针——`/screening` 拦 `/api/screening` 得「选股结果加载失败：boom / 重试」（单前缀）；`/quote` 拦 `/api/mysql/holdings` 得「自选/持仓读取失败，快速列表可能不全」；`/backtest` 拦 `/api/backtest?limit=20` 得「历史加载失败 · 重试」；`pageErrors=0`。
+- 教训：拦截探针要打到**真实**接口路径（Quote 的快速列表来自 `/api/mysql/holdings`、回测历史是 `GET /api/backtest?limit=`），否则会误判「没生效」。
+- 下一轮优先级：①`/trade` 到价提醒的失败态与「已过期」区分；②`/logs` 搜索「0 处」时给原因（词不在当前运行/被 1500 行窗口截断）；③给 `errBrief` 补 URL 与方法（现在只给状态码与 detail）。
