@@ -2082,3 +2082,18 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   2. **`_invoke_quick_llm` 重复记账**（worker 发现）：先记 `ok=True`，空正文/action 非法抛错后外层再记一条 `ok=False`；改为一次记账。
   3. **成本看板**：`token_usage` 已有按场景/模型聚合接口，前端设置页或统计页加一块「近 7 天 LLM 调用：次数/成功率/token/平均延迟」。
   4. `factor_ic` 的标的池至少 15 只（5 只时 warning 已提示噪音大）。
+
+
+## 第 10 轮 · analyze（2026-11-03 11:3x）
+
+- 只读定位（第 8/9 轮遗留 + 新读数）：
+  1. **二次意见是快速分析的大头**：真实调用里 `fast_second`（qwen3.8-max）单次 15.4s，主模型 5.0s。`backend/engine/analyst.py:726-744` 里 `llm2` 用的是全局 `timeout_s`（60s），且不管置信度多高都要再问一遍；一次「持有 0.7」的信号也白等 15 秒。
+  2. **`_invoke_quick_llm` 重复记账**（`backend/engine/analyst.py:858-873`）：先记 `ok=True`，随后空正文/非法 action 抛错被外层 `except` 再记 `ok=False` —— 一次失败产生两行，成功率与 token 统计都会偏。
+  3. **选股复核是串行循环**：`backend/engine/screener.py:2321-2337` 对复核池逐只 `evaluate_symbol`，每只 35ms 级、池子几十只 → 单轮 1–3 秒全在等 CPU/IO；这里天然可并行（纯本地计算 + 已有进程内缓存，无共享写）。
+  4. 用量接口目前只有总体聚合，缺「按天」趋势；成本要能看走势才成立。
+- 本轮拆分（3 个 worker，文件互不重叠；我改 config）：
+  - W1 · `backend/engine/analyst.py` · 二次意见独立短超时（`second_timeout_s`，默认 20）+ `confidence >= 0.8` 时跳过（记一条 `fast_second_skipped` 用量，0 延迟）+ `_invoke_quick_llm` 改为「一次记账」。测试在 `backend/tests/test_fast_second_usage.py` 与新建 `backend/tests/test_quick_llm_accounting.py`。
+  - W2 · `backend/engine/llm_usage.py` · `summarize()` 增 `by_day`（按天：n/ok/failed/tokens/平均延迟）；测试 `backend/tests/test_llm_usage_summary.py` 追加。
+  - W3 · `backend/engine/screener.py` · `_apply_qbot_strategy_scores` 改 `ThreadPoolExecutor(max_workers=4)` 并保持行顺序/异常隔离；测试 `backend/tests/test_screener_qbot_parallel.py`。
+  - 我 · `backend/config.py` + `config.yaml` · 暴露 `second_timeout_s`（默认 20），供 W1 使用。
+- 验收口径：本地相关测试；容器全量；部署 backend+scheduler；实测 —— 同一标的连续两次快速分析（第二次应因缓存/跳过而快）、`fast_second_skipped` 用量行出现、`/llm/usage` 有 `by_day`、选股复核耗时下降。
