@@ -1869,3 +1869,14 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - **抓到并当场修**：首页在**模拟模式**下也会请求 `/api/mysql/real-portfolio`，一旦它挂了，模拟用户会看到「实盘账户加载失败」这种与自己无关的告警。修法：`loadRealPortfolio()` 在 `isSim` 时直接返回并清掉该区块标记；切模式 watch 里只有切到 real 才拉，切回 sim 摘掉标记；`priceUpdateTs` 的刷新也只在实盘模式触发（`a6816e8`）。
 - 复测：模拟模式拦 real-portfolio → **无告警条**；实盘模式 → 出现「实盘账户」条；390 亮色截图确认换行与配色正常（`.shots/r63/dash_real_390_light.png`）。
 - 下一轮优先级：①`/screening` 历史结果点开失败仍静默（`loadHistory(id)`）；②`/quote` 两处 `catch {}`；③`/strategy` 应用权重失败无提示；④`/backtest` 提交失败提示核对；⑤15:25 盘后链路（bar_warmup/复盘/日报）。
+
+
+## 第 65 轮 · analyze（2026-11-03 10:0x）
+
+- 继续「失败不能装成没有数据」这条线，只读确认了四处仍静默：
+  1. `frontend/src/views/Screening.vue:592 loadHistory(id)`：`catch {}` —— 点历史某条时若 `getScreeningById` 挂了，页面停在旧结果，用户以为「点了没反应」。
+  2. `frontend/src/views/Backtest.vue`：`loadHistory()`（:427–430，历史表空着就像从没跑过）、`loadUmpire()`（:432–434，裁判卡停在「未训练」，与实际不符）、`pollResult(taskId)`（:520–525，失败后可能一直显示「运行中」）。
+  3. `frontend/src/views/Quote.vue:138/148`：拼快速列表时自选与持仓两处 `catch {}` —— 失败就像「没有自选/没有持仓」。
+  4. `frontend/src/views/StrategyBuilder.vue:472/484` 其实已 `toast.error(...)`，**不是**静默，本轮不动。
+- 拆分（3 个 worker，文件不重叠）：W1 `Screening.vue`（复用 `resultErr` 红条，catch 写「历史结果加载失败：…」）；W2 `Backtest.vue`（三个 ref + 内联 `.mini-err` 与重试）；W3 `Quote.vue`（`quickErr` + 快速列表标题旁提示）。
+- 验收：`npm test` + build + 部署 8090；分别拦 `/api/screening/{id}`、`/api/backtest/history`、`/api/umpire/status`、`/api/mysql/holdings` 看提示是否出现、重试是否恢复；`audit3.js` 52 次加载 issues 0。
