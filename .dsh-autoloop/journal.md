@@ -1932,3 +1932,20 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
   - W2 · `frontend/src/components/ErrorBoundary.vue` + `frontend/src/views/Trade.vue` · `.eb-btn-sm` 与 `.alert-err button` 在 ≤640 下高度 ≥34px（两个文件互不重叠，W1 不碰）。
   - W3（只读数）· 390 下全站可点元素尺寸清单 · 输出 <34px 的元素（排除图表 chip、纯文本链接），供下一轮挑。
 - 验收口径：`npm test`、`npm run build`、部署 8090，`audit3.js` 52 次加载 `issues 0`，再用 `contrast13.js` 复测五个颜色在亮/暗两套的真实对比度。
+
+
+## 新目标 · 第 1 轮 · analyze（2026-11-03 10:3x）
+
+- 用户 (m21203)：「继续通过autoloop-live插件进行不间断地并行开发的，主要集中在不断优化量化策略计算优化和ai提示词优化，开发完需要进行充分验证」。循环已用新 objective 重启（策略计算 + AI 提示词/调用链）。
+- 只读实测（容器内，`quant-scheduler`）：
+  1. **LLM 用量完全没有记录**：`token_usage` 集合 0 行；全仓 grep 没有 `token_usage/prompt_tokens/usage_metadata` 任何写入点。要「优化提示词与成本」先得有计量。
+  2. 提示词体积：`analyze_stock_fast` 构造的 prompt 实测 **2536 字（600519）/ 2727 字（512890）**，约 1.6K token；组成：指令+规则 ~530 字、`_review_calibration()` 起于 531、`历史结论` 起于 282、`输入JSON` 起于 53（前置指令很短，主体都在 JSON 里）。
+  3. 因子计算：`evaluate_symbol` 单只 **34.5ms（个股）/48.9ms（etf_strategy）/55.7ms（etf_broad）**（`as_of_date=2026-10-30`，3 次取中位）；一轮选股 400–700 只即 20–40s，且**选股（`backend/engine/screener.py:2328`）与随后的分析（`backend/engine/analyst.py:549`）会对同一只标的重复算一遍**。
+  4. 新闻：`score_news_sentiment` 冷启动 **6650ms（600519，首拉东财+模型打分）/484ms（512890，已缓存）**；盘中巡检每 5 分钟一轮，持仓标的会反复付这个冷启动。
+  5. 盘前：`pre_market_real` 今天 **1089s / 15 只 / 8 路并行**，即单只深度分析约 9 分钟，瓶颈在 TA 多智能体调用（deep 模型多次往返），不是本地因子。
+- 本轮拆分（文件互不重叠 + 我串行）：
+  - W1 · `backend/engine/qbot_strategies.py` · `evaluate_symbol` 加进程内 TTL 缓存（键含 `code/type/as_of_date`，默认 45s，可 `clear_cache()`），让选股→分析、回测同一交易日不重复算；补单测（同键命中、过期重算、as_of_date 不同不串）。
+  - W2 · `backend/engine/news_sentiment.py` · `score_news_sentiment` 加 TTL 缓存（默认 10 分钟，键含 `code/type`），盘中巡检复用；补单测（命中、过期、强制刷新）。
+  - W3 · 新建 `backend/engine/llm_usage.py` · 记录每次 LLM 调用的 `model/provider/scene/latency_ms/prompt_chars/completion_chars/est_tokens/ok` 到 Mongo `token_usage`，失败也要记；单文件 + `backend/tests/test_llm_usage.py`。
+  - 我 · `backend/engine/analyst.py` · 接上 `llm_usage`（快速路径 `_invoke_quick_llm`、深度路径 `processor.process_signal`、第二模型投票三处），并把 `历史结论` 截到最近 3 条、`_review_calibration()` 输出压到最多 4 行，实测 prompt 字数下降幅度。
+- 验收：容器全量测试；`evaluate_symbol` 第二轮命中缓存后耗时下降（同参数连调两次）；`score_news_sentiment` 第二次 <100ms；`token_usage` 出现真实行（一次真实模型调用）；prompt 字数下降 ≥15%；部署后盘前/盘中日志无异常。
