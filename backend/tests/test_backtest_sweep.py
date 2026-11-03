@@ -1,0 +1,598 @@
+"""`backend.scripts.backtest_sweep` 的单元测试：不连 Mongo、不跑真回测。
+
+引擎只在 `sweep._run_cell()` 里延迟 import，所以这里可以安全地
+`mock.patch("backend.engine.backtest.BacktestEngine")`：既验证 CLI 的退出码与
+配置透传契约，也不会触碰引擎的 `get_config()` / bar_store / 行情缓存。
+"""
+import csv
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from backend.scripts import backtest_sweep as sweep
+
+FULL_METRICS = {
+    "total_return": 29.88,
+    "benchmark_return": 11.61,
+    "excess_return": 18.27,
+    "max_drawdown": -26.58,
+    "win_rate": 55.0,
+    "profit_factor": 1.8,
+    "total_trades": 60,
+    "exit_reasons": {"止盈": 2, "止损": 1},
+    "skipped_no_data": 42,
+}
+FULL_LINE = "m=5 t=3 h=0 ret=+29.88 excess=+18.27 dd=26.58 trades=60"
+EMPTY_LINE = "m=5 t=3 h=0 ret=- excess=- dd=- trades=-"
+
+
+def _cell(max_stocks=5, top_n=3, max_hold_days=0):
+    return {"max_stocks": max_stocks, "top_n": top_n,
+            "max_hold_days": max_hold_days}
+
+
+def _done(metrics=None):
+    return {"status": "done", "metrics": metrics or {},
+            "orders": [], "nav_curve": []}
+
+
+def _run_cli(argv):
+    """跑 `main(argv)` 并把 stdout/stderr 收回来（`main` 返回 int，不抛 SystemExit）。"""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = sweep.main(argv)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _install_engine(case, result_for, calls=None):
+    """把 `backend.engine.backtest.BacktestEngine` 换成不触库的假引擎。
+
+    `result_for(task_id)` 返回引擎结果（可以抛异常）；`calls` 给了就逐格追加
+    `(task_id, config)`，用来断言配置透传与执行顺序。
+    """
+    class FakeEngine:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self, task_id):
+            if calls is not None:
+                calls.append((task_id, self.config))
+            return result_for(task_id)
+
+    patcher = mock.patch("backend.engine.backtest.BacktestEngine", FakeEngine)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return calls if calls is not None else []
+
+
+def _metrics_for_sweep(task_id):
+    """m3 格收益更高，用来验证排序与逐格输出。"""
+    m3 = task_id.startswith("sweep-m3-")
+    return _done({
+        "total_return": 20.88 if m3 else 10.11,
+        "excess_return": 12.0 if m3 else 2.0,
+        "max_drawdown": 5.0,
+        "total_trades": 7,
+    })
+
+
+class _TempDirCase(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="backtest-sweep-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def path(self, name):
+        return os.path.join(self.tmpdir, name)
+
+    def codes_file(self, lines=("600519", "000858")):
+        target = self.path("codes.txt")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+        return target
+
+
+class ParseIntListTest(unittest.TestCase):
+    def test_parses_comma_separated(self):
+        self.assertEqual(sweep.parse_int_list("5,3,1"), [5, 3, 1])
+
+    def test_strips_spaces_around_tokens(self):
+        self.assertEqual(sweep.parse_int_list(" 5 , 3 "), [5, 3])
+
+    def test_empty_and_blank_return_empty_list(self):
+        self.assertEqual(sweep.parse_int_list(""), [])
+        self.assertEqual(sweep.parse_int_list("  ,  "), [])
+        self.assertEqual(sweep.parse_int_list(None), [])
+
+    def test_dedupes_preserving_first_position(self):
+        self.assertEqual(sweep.parse_int_list("5,3,5,3"), [5, 3])
+
+    def test_non_integer_raises(self):
+        with self.assertRaises(ValueError) as ctx:
+            sweep.parse_int_list("5,abc")
+
+        self.assertIn("abc", str(ctx.exception))
+
+    def test_float_token_raises(self):
+        with self.assertRaises(ValueError):
+            sweep.parse_int_list("1.5")
+
+
+class BuildCellsTest(unittest.TestCase):
+    def test_cartesian_product_in_fixed_order(self):
+        cells = sweep.build_cells([5, 3], [3, 2], [5, 0])
+
+        self.assertEqual(cells, [
+            {"max_stocks": 3, "top_n": 2, "max_hold_days": 0},
+            {"max_stocks": 3, "top_n": 2, "max_hold_days": 5},
+            {"max_stocks": 3, "top_n": 3, "max_hold_days": 0},
+            {"max_stocks": 3, "top_n": 3, "max_hold_days": 5},
+            {"max_stocks": 5, "top_n": 2, "max_hold_days": 0},
+            {"max_stocks": 5, "top_n": 2, "max_hold_days": 5},
+            {"max_stocks": 5, "top_n": 3, "max_hold_days": 0},
+            {"max_stocks": 5, "top_n": 3, "max_hold_days": 5},
+        ])
+
+    def test_input_order_does_not_change_cells(self):
+        self.assertEqual(
+            sweep.build_cells([5, 3], [3, 2], [5, 0]),
+            sweep.build_cells([3, 5], [2, 3], [0, 5]))
+
+    def test_dedupes_axes(self):
+        self.assertEqual(sweep.build_cells([5, 5], [3], [0, 0]),
+                         [_cell(5, 3, 0)])
+
+    def test_empty_axis_gives_empty_grid(self):
+        self.assertEqual(sweep.build_cells([], [3], [0]), [])
+        self.assertEqual(sweep.build_cells([5], [], [0]), [])
+        self.assertEqual(sweep.build_cells([5], [3], []), [])
+
+    def test_cell_keys_are_exact(self):
+        self.assertEqual(set(sweep.build_cells([5], [3], [0])[0]),
+                         {"max_stocks", "top_n", "max_hold_days"})
+
+
+class SummarizeTest(unittest.TestCase):
+    ROWS = [
+        {"max_stocks": 5, "top_n": 3, "max_hold_days": 0, "total_return": 10.0},
+        {"max_stocks": 3, "top_n": 2, "max_hold_days": 5, "total_return": 10.0},
+        {"max_stocks": 3, "top_n": 2, "max_hold_days": 0, "total_return": 10.0},
+        {"max_stocks": 5, "top_n": 3, "max_hold_days": 0, "total_return": 20.0},
+    ]
+
+    def test_sorts_by_total_return_desc(self):
+        ranked = sweep.summarize(self.ROWS)
+
+        self.assertEqual(ranked[0]["total_return"], 20.0)
+        self.assertEqual([row["total_return"] for row in ranked],
+                         [20.0, 10.0, 10.0, 10.0])
+
+    def test_ties_break_by_m_then_t_then_h(self):
+        ranked = sweep.summarize(self.ROWS)
+
+        self.assertEqual(
+            [(row["max_stocks"], row["top_n"], row["max_hold_days"])
+             for row in ranked],
+            [(5, 3, 0), (3, 2, 0), (3, 2, 5), (5, 3, 0)])
+
+    def test_top_truncates_after_sort(self):
+        ranked = sweep.summarize(self.ROWS, top=2)
+
+        self.assertEqual([row["total_return"] for row in ranked], [20.0, 10.0])
+
+    def test_top_zero_returns_every_row(self):
+        self.assertEqual(len(sweep.summarize(self.ROWS, top=0)), 4)
+
+    def test_skips_rows_without_numeric_return(self):
+        rows = self.ROWS + [
+            {"max_stocks": 9, "top_n": 9, "max_hold_days": 9, "total_return": None},
+            {"max_stocks": 8, "top_n": 8, "max_hold_days": 8},
+            {"max_stocks": 7, "top_n": 7, "max_hold_days": 7, "total_return": "x"},
+        ]
+
+        ranked = sweep.summarize(rows)
+
+        self.assertEqual(len(ranked), 4)
+        self.assertNotIn(9, [row["max_stocks"] for row in ranked])
+
+    def test_empty_rows(self):
+        self.assertEqual(sweep.summarize([]), [])
+        self.assertEqual(sweep.summarize(None), [])
+
+    def test_does_not_mutate_input(self):
+        before = [dict(row) for row in self.ROWS]
+
+        sweep.summarize(self.ROWS, top=1)
+
+        self.assertEqual(self.ROWS, before)
+
+
+class RowFromMetricsTest(unittest.TestCase):
+    def test_maps_every_metric(self):
+        row = sweep.row_from_metrics(_cell(), FULL_METRICS)
+
+        self.assertEqual(row["max_stocks"], 5)
+        self.assertEqual(row["top_n"], 3)
+        self.assertEqual(row["max_hold_days"], 0)
+        self.assertEqual(row["status"], "done")
+        self.assertIsNone(row["error"])
+        self.assertEqual(row["total_return"], 29.88)
+        self.assertEqual(row["benchmark_return"], 11.61)
+        self.assertEqual(row["excess_return"], 18.27)
+        self.assertEqual(row["max_drawdown"], -26.58)
+        self.assertEqual(row["win_rate"], 55.0)
+        self.assertEqual(row["profit_factor"], 1.8)
+        self.assertEqual(row["total_trades"], 60)
+        self.assertEqual(row["skipped_no_data"], 42)
+        self.assertEqual(row["exit_reasons"], {"止损": 1, "止盈": 2})
+
+    def test_missing_metrics_fall_back_to_none(self):
+        row = sweep.row_from_metrics(_cell(), {})
+
+        for key in ("total_return", "benchmark_return", "excess_return",
+                    "max_drawdown", "win_rate", "profit_factor",
+                    "total_trades", "skipped_no_data"):
+            self.assertIsNone(row[key], key)
+        self.assertEqual(row["exit_reasons"], {})
+
+    def test_non_dict_metrics_fall_back_to_none(self):
+        row = sweep.row_from_metrics(_cell(), None)
+
+        self.assertIsNone(row["total_return"])
+        self.assertEqual(row["exit_reasons"], {})
+
+    def test_non_finite_profit_factor_becomes_none(self):
+        row = sweep.row_from_metrics(_cell(), {"profit_factor": float("inf")})
+
+        self.assertIsNone(row["profit_factor"])
+        # 能写进严格 JSON：不允许 Infinity
+        json.dumps(row, allow_nan=False)
+
+    def test_status_and_error_pass_through(self):
+        row = sweep.row_from_metrics(_cell(), {}, status="error", error="无交易日数据")
+
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["error"], "无交易日数据")
+
+    def test_format_row_full_and_missing(self):
+        self.assertEqual(sweep.format_row(sweep.row_from_metrics(_cell(), FULL_METRICS)),
+                         FULL_LINE)
+        self.assertEqual(sweep.format_row(sweep.row_from_metrics(_cell(), {})),
+                         EMPTY_LINE)
+
+    def test_format_exit_reasons_sorted_and_flattened(self):
+        self.assertEqual(sweep.format_exit_reasons({"止盈": 2, "止损": 1}),
+                         "止损:1|止盈:2")
+        self.assertEqual(sweep.format_exit_reasons({}), "")
+        self.assertEqual(sweep.format_exit_reasons(None), "")
+
+
+class CellConfigTest(unittest.TestCase):
+    BASE = {"universe": ["600519"], "start_date": "2024-01-01",
+            "end_date": "2024-12-31", "initial_cash": 100_000.0}
+
+    def test_task_id_format(self):
+        self.assertEqual(sweep.cell_task_id(_cell(5, 3, 0)), "sweep-m5-t3-h0")
+        self.assertEqual(sweep.cell_task_id(_cell(3, 2, 12)), "sweep-m3-t2-h12")
+
+    def test_build_cell_config_carries_grid_axes(self):
+        config = sweep.build_cell_config(_cell(3, 2, 5), self.BASE)
+
+        self.assertEqual(config, {
+            "universe": ["600519"],
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "initial_cash": 100_000.0,
+            "top_n": 2,
+            "risk_overrides": {"max_stocks": 3},
+            "rotation": {"max_hold_days": 5},
+        })
+        self.assertIsNot(config, self.BASE)
+        self.assertIsNot(config["universe"], self.BASE["universe"])
+
+    def test_cell_configs_do_not_share_mutable_state(self):
+        first = sweep.build_cell_config(_cell(3, 2, 0), self.BASE)
+        second = sweep.build_cell_config(_cell(5, 3, 5), self.BASE)
+
+        first["universe"].append("000858")
+
+        self.assertEqual(second["universe"], ["600519"])
+        self.assertEqual(self.BASE["universe"], ["600519"])
+
+
+class CliTest(_TempDirCase):
+    def _argv(self, *extra):
+        return ["--codes-file", self.codes_file(), "--quiet", *extra]
+
+    def test_success_prints_cells_then_top_ranking(self):
+        calls = []
+        _install_engine(self, _metrics_for_sweep, calls)
+
+        rc, out, err = _run_cli(self._argv(
+            "--max-stocks", "5,3", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([task_id for task_id, _ in calls],
+                         ["sweep-m3-t2-h0", "sweep-m5-t2-h0"])
+        self.assertEqual(out.splitlines(), [
+            "m=3 t=2 h=0 ret=+20.88 excess=+12.00 dd=5.00 trades=7",
+            "m=5 t=2 h=0 ret=+10.11 excess=+2.00 dd=5.00 trades=7",
+            "",
+            "top 2 by total_return:",
+            "1. m=3 t=2 h=0 ret=+20.88 excess=+12.00 dd=5.00 trades=7",
+            "2. m=5 t=2 h=0 ret=+10.11 excess=+2.00 dd=5.00 trades=7",
+        ])
+
+    def test_output_does_not_depend_on_input_order(self):
+        _install_engine(self, _metrics_for_sweep)
+
+        rc_a, out_a, err_a = _run_cli(self._argv(
+            "--max-stocks", "3,5", "--top-n", "2,3", "--hold-days", "0,5"))
+        rc_b, out_b, err_b = _run_cli(self._argv(
+            "--max-stocks", "5,3", "--top-n", "3,2", "--hold-days", "5,0"))
+
+        self.assertEqual(rc_a, 0, err_a)
+        self.assertEqual(rc_b, 0, err_b)
+        self.assertEqual(out_a, out_b)
+
+    def test_config_passed_to_engine(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self.codes_file(["600519"]),
+            "--max-stocks", "3", "--top-n", "2", "--hold-days", "5",
+            "--start", "2024-01-01", "--end", "2024-12-31",
+            "--cash", "250000", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1)
+        task_id, config = calls[0]
+        self.assertEqual(task_id, "sweep-m3-t2-h5")
+        self.assertEqual(config, {
+            "universe": ["600519"],
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "initial_cash": 250000.0,
+            "top_n": 2,
+            "risk_overrides": {"max_stocks": 3},
+            "rotation": {"max_hold_days": 5},
+        })
+
+    def test_limit_takes_first_n_codes(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self.codes_file(["600519", "000858", "300750"]),
+            "--limit", "2", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls[0][1]["universe"], ["600519", "000858"])
+
+    def test_limit_applies_after_filter(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self.codes_file(["600519", "510300", "159915"]),
+            "--filter-type", "etf", "--limit", "1", "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls[0][1]["universe"], ["510300"])
+
+    def test_json_structure_and_cell_order(self):
+        json_path = self.path(os.path.join("nested", "sweep.json"))
+        _install_engine(self, _metrics_for_sweep)
+
+        rc, _, err = _run_cli(self._argv(
+            "--max-stocks", "5,3", "--top-n", "2", "--hold-days", "0",
+            "--json", json_path))
+
+        self.assertEqual(rc, 0, err)
+        with open(json_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+
+        self.assertEqual(sorted(payload), ["config", "rows"])
+        self.assertEqual([row["max_stocks"] for row in payload["rows"]], [3, 5])
+        self.assertEqual([row["top_n"] for row in payload["rows"]], [2, 2])
+        self.assertEqual([row["status"] for row in payload["rows"]], ["done", "done"])
+        self.assertEqual(payload["rows"][0]["total_return"], 20.88)
+        self.assertIsNone(payload["rows"][0]["benchmark_return"])
+        self.assertEqual(payload["config"], {
+            "universe": ["600519", "000858"],
+            "start_date": "2023-11-01",
+            "end_date": "2026-10-31",
+            "initial_cash": 100_000.0,
+            "max_stocks": [3, 5],
+            "top_n": [2],
+            "max_hold_days": [0],
+            "filter_type": "all",
+            "limit": 0,
+        })
+
+    def test_csv_header_order_and_exit_reasons(self):
+        csv_path = self.path(os.path.join("nested", "sweep.csv"))
+
+        def result_for(task_id):
+            m3 = task_id.startswith("sweep-m3-")
+            return _done({
+                "total_return": 20.88 if m3 else 10.11,
+                "excess_return": 12.0 if m3 else 2.0,
+                "max_drawdown": 5.0,
+                "win_rate": 55.0,
+                "profit_factor": 1.8,
+                "total_trades": 7,
+                "exit_reasons": {"止盈": 2, "止损": 1},
+            })
+
+        _install_engine(self, result_for)
+
+        rc, _, err = _run_cli(self._argv(
+            "--max-stocks", "5,3", "--top-n", "2", "--hold-days", "0",
+            "--csv", csv_path))
+
+        self.assertEqual(rc, 0, err)
+        with open(csv_path, "r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            self.assertEqual(reader.fieldnames, list(sweep.CSV_FIELDS))
+            rows = list(reader)
+
+        self.assertEqual([row["max_stocks"] for row in rows], ["3", "5"])
+        self.assertEqual(rows[0]["total_return"], "20.88")
+        self.assertEqual(rows[0]["max_drawdown"], "5.0")
+        self.assertEqual(rows[0]["profit_factor"], "1.8")
+        self.assertEqual(rows[0]["total_trades"], "7")
+        self.assertEqual(rows[0]["exit_reasons"], "止损:1|止盈:2")
+
+    def test_single_cell_status_error_returns_1_but_keeps_running(self):
+        json_path = self.path("sweep.json")
+
+        def result_for(task_id):
+            if task_id == "sweep-m3-t2-h0":
+                return {"status": "error", "error": "无交易日数据", "metrics": {}}
+            return _done({"total_return": 10.0})
+
+        _install_engine(self, result_for)
+
+        rc, out, err = _run_cli(self._argv(
+            "--max-stocks", "3,5", "--top-n", "2", "--hold-days", "0",
+            "--json", json_path))
+
+        self.assertEqual(rc, 1)
+        self.assertIn("无交易日数据", err)
+        self.assertIn("sweep-m3-t2-h0", err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "m=3 t=2 h=0 ret=- excess=- dd=- trades=-")
+        self.assertEqual(lines[1], "m=5 t=2 h=0 ret=+10.00 excess=- dd=- trades=-")
+        self.assertIn("top 1 by total_return:", lines)
+        self.assertEqual(lines[-1],
+                         "1. m=5 t=2 h=0 ret=+10.00 excess=- dd=- trades=-")
+
+        with open(json_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual([row["status"] for row in payload["rows"]],
+                         ["error", "done"])
+        self.assertEqual(payload["rows"][0]["error"], "无交易日数据")
+        self.assertIsNone(payload["rows"][0]["total_return"])
+
+    def test_engine_exception_returns_1_and_continues(self):
+        calls = []
+
+        def result_for(task_id):
+            if task_id == "sweep-m3-t2-h0":
+                raise RuntimeError("boom")
+            return _done({"total_return": 1.0})
+
+        _install_engine(self, result_for, calls)
+
+        rc, out, err = _run_cli(self._argv(
+            "--max-stocks", "3,5", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 1)
+        self.assertIn("boom", err)
+        self.assertIn("回测引擎异常", err)
+        self.assertEqual(len(calls), 2)          # 第一格炸了，第二格照跑
+        self.assertEqual(out.splitlines()[0],
+                         "m=3 t=2 h=0 ret=- excess=- dd=- trades=-")
+
+    def test_missing_codes_file_returns_2(self):
+        missing = self.path("nope.txt")
+
+        rc, _, err = _run_cli(["--codes-file", missing, "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--codes-file", err)
+        self.assertIn(missing, err)
+
+    def test_empty_codes_file_returns_2(self):
+        target = self.path("empty.txt")
+        with open(target, "w", encoding="utf-8", newline=""):
+            pass
+
+        rc, _, err = _run_cli(["--codes-file", target, "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("没有可用代码", err)
+
+    def test_filter_removing_every_code_returns_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli([
+                "--codes-file", self.codes_file(["600519"]),
+                "--filter-type", "etf", "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--filter-type", err)
+        eng_cls.assert_not_called()
+
+    def test_empty_grid_returns_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli([
+                "--codes-file", self.codes_file(), "--max-stocks", "", "--quiet"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("网格为空", err)
+        eng_cls.assert_not_called()
+
+    def test_invalid_list_token_returns_2(self):
+        rc, _, err = _run_cli(self._argv("--max-stocks", "3,abc"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--max-stocks", err)
+        self.assertIn("abc", err)
+
+    def test_out_of_range_axes_return_2(self):
+        codes = self.codes_file()
+        for extra, needle in (
+            (["--max-stocks", "0"], "--max-stocks"),
+            (["--top-n", "0"], "--top-n"),
+            (["--hold-days", "-1"], "--hold-days"),
+        ):
+            with self.subTest(extra=extra):
+                rc, _, err = _run_cli(["--codes-file", codes, "--quiet", *extra])
+
+                self.assertEqual(rc, 2)
+                self.assertIn(needle, err)
+
+    def test_bad_date_returns_2(self):
+        rc, _, err = _run_cli(self._argv("--start", "2023/11/01"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--start", err)
+
+    def test_bad_filter_type_returns_2(self):
+        rc, _, err = _run_cli(self._argv("--filter-type", "fund"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--filter-type", err)
+
+    def test_negative_limit_returns_2(self):
+        rc, _, err = _run_cli(self._argv("--limit", "-1"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--limit", err)
+
+    def test_argparse_type_error_returns_2(self):
+        rc, _, err = _run_cli(["--codes-file", self.codes_file(), "--limit", "abc"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid int value", err)
+
+    def test_json_write_failure_returns_2(self):
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli(self._argv("--json", self.tmpdir))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("写不了 --json", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

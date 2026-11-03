@@ -78,6 +78,20 @@ class BacktestEngine:
         # （top_n、max_stocks、空余仓位）卡住」。
         # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
+        # 到期换仓（默认关闭）：持仓自然日 >= max_hold_days 时，当日收盘排队、
+        # 次日开盘卖出，把 max_stocks 名额让给新信号。背景：只有止损/止盈/
+        # 结束平仓三条卖出路径时，同一批标的 15 笔闭环里持有天数中位 57 天、
+        # 最长 358 天，243 个交易日里 236 天满仓 —— 没有时间维度就没有换手。
+        # 0 或非法值（负数/非数字/None/非 dict）= 关闭；关闭时 orders/nav_curve/
+        # metrics 与改动前逐字节一致（下面只多一次 `self.max_hold_days > 0` 判断）。
+        self.rotation: dict = config.get("rotation") or {}
+        try:
+            _max_hold_days = int(self.rotation.get("max_hold_days", 0) or 0)
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            # "abc" / nan / inf / rotation 不是 dict 都按关闭处理，不抛错：
+            # 回测是长任务，一个配置笔误不该让整轮结果变成 error。
+            _max_hold_days = 0
+        self.max_hold_days: int = _max_hold_days if _max_hold_days > 0 else 0
         # ATR 模式（与实盘 RiskEngine 语义一致）：
         #   止损: 入场时锁定止损线 = 成本 - N × 入场日ATR；仓位: 每笔风险 = 总资产 × atr_risk_pct
         self.stop_loss_mode: str = risk_overrides.get("stop_loss_mode", "pct")
@@ -174,7 +188,7 @@ class BacktestEngine:
             if price and price > 0:
                 self.positions[code]["current_price"] = price
 
-        # ── 3. 收盘判断止损/止盈 → 明日开盘执行 ─────────────────
+        # ── 3. 收盘判断止损/止盈/到期换仓 → 明日开盘执行 ─────────
         for code, pos in self.positions.items():
             price = pos.get("current_price", 0)
             cost = pos["cost_price"]
@@ -182,6 +196,9 @@ class BacktestEngine:
                 continue
             pnl_pct = (price - cost) / cost
             stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
+            # 三选一的 elif 链保证「同一只票一天最多排一次卖出」：止损/止盈已经
+            # 排上的仓位不会再被到期换仓重复 append（否则次日开盘会卖出两次，
+            # 第二次因仓位已 pop 而静默丢弃，metrics 的 exit_reasons 还会重复计数）。
             if price <= stop_line:
                 mode_label = "ATR" if pos.get("entry_atr") else "pct"
                 self.pending_sells.append({
@@ -192,6 +209,15 @@ class BacktestEngine:
                 self.pending_sells.append({
                     "code": code, "reason": f"止盈 {pnl_pct:.1%}",
                 })
+            elif self.max_hold_days > 0:
+                # 持有自然日（不是交易日）：跨周末/假期的持仓按日历天到期，
+                # 与 order 上的 hold_days 同一口径。
+                held_days = self._hold_days(pos["buy_date"], date_str)
+                if held_days >= self.max_hold_days:
+                    self.pending_sells.append({
+                        "code": code,
+                        "reason": f"到期换仓 {held_days}天",
+                    })
 
         # ── 4. 收盘选股 → 明日开盘买入 ───────────────────────────
         occupied = len(self.positions) - len(self.pending_sells) + len(self.pending_buys)
@@ -491,7 +517,10 @@ class BacktestEngine:
         还是到期平仓」。所以只取原因前缀当桶；没写原因的旧单归到 "unknown"。
         """
         counts: dict[str, int] = {}
-        labels = ("止损", "止盈", "回测结束平仓")
+        # 前缀顺序即匹配优先级：到期换仓必须排在「回测结束平仓」之前，否则
+        # 一旦哪天给结束平仓的原因改写成带「到期」字样就会被错归，且新原因
+        # 没有桶时会掉进 unknown。新增原因时只往这里加，不要改已有标签。
+        labels = ("止损", "止盈", "到期换仓", "回测结束平仓")
         for order in self.orders:
             if order.get("action") != "卖出":
                 continue
