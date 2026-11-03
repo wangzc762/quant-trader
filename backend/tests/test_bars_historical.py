@@ -100,6 +100,12 @@ class HistoricalBarsShortCircuitTest(unittest.TestCase):
         self.assertGreater(str(db["date"].iloc[-1]), "2026-10-21")
         self._patch_db(db)
         calls = self._forbid_network()
+        # 把新鲜度判据压成「永远不新鲜」：这正是任务里描述的故障形态 ——
+        # is_fresh 不认历史日期。此时必须由「历史日期直接吃库」这条短路兜住，
+        # 否则会走到联网桩直接抛 AssertionError。
+        p = mock.patch.object(bar_store, "is_fresh", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
 
         out = qs._fetch_daily_bars(_SYMBOL, "stock", as_of_date="2026-10-21")
 
