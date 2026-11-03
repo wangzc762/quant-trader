@@ -6,7 +6,7 @@ import unittest
 from backend.engine import instrument_kind as ik
 
 
-class NormalizeCodeTest(unittest.TestCase):
+class InstrumentKindNormalizeTest(unittest.TestCase):
     def test_plain_six_digits(self):
         self.assertEqual(ik.normalize_code("600519"), "600519")
 

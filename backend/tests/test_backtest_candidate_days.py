@@ -87,7 +87,7 @@ def _score_map(mapping: dict, *, unevaluable=(), seen=None):
     return fake_eval
 
 
-class _EngineCase(unittest.TestCase):
+class _CandidateEngineCase(unittest.TestCase):
     """统一打桩：全局配置、extract_features（它会真去拉 K 线）、基准 K 线库。"""
 
     def setUp(self):
@@ -118,7 +118,7 @@ class _EngineCase(unittest.TestCase):
         return stack
 
 
-class DefaultOffTest(_EngineCase):
+class DefaultOffTest(_CandidateEngineCase):
     """默认关闭：不记录、不累积、metrics 里没有这个键。"""
 
     def test_default_off_has_no_key_and_accumulates_nothing(self):
@@ -137,7 +137,7 @@ class DefaultOffTest(_EngineCase):
         self.assertNotIn("candidate_days", err_metrics)
 
 
-class CountsTest(_EngineCase):
+class CountsTest(_CandidateEngineCase):
     """passed / top_score 的口径。"""
 
     def test_passed_counts_only_candidates_over_buy_line(self):
@@ -206,7 +206,7 @@ class CountsTest(_EngineCase):
         self.assertEqual((row["passed"], row["top_score"]), (1, 0.7))
 
 
-class BuyableTest(_EngineCase):
+class BuyableTest(_CandidateEngineCase):
     """buyable 与当日额度、以及次日实际成交的对应关系。"""
 
     def test_buyable_matches_next_day_fills_and_quota_clip(self):
@@ -258,7 +258,7 @@ class BuyableTest(_EngineCase):
         })
 
 
-class OrderAndKeyTest(_EngineCase):
+class OrderAndKeyTest(_CandidateEngineCase):
     def test_candidate_days_sorted_ascending(self):
         """metrics 里的顺序按日期升序；引擎内部累积顺序不被原地改动。"""
         eng = self._engine(record_candidates=True)
