@@ -2373,3 +2373,19 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 **回放素材（已在生产容器生成）**：50 只大市值、2023-11-01→2026-10-30、`top_n=3`、10 万本金跑 `BacktestEngine`，结果 110 笔（55 买 + 55 卖），存 `/tmp/orders.json`（容器内 37,711 字节）。样本买单 `603259 2023-11-02 买入 0.622`，`features` 含 `atr_ratio/boll_position/day_pct_chg/rsi14/score/volume_ratio`（归因用的 `vote_*` 也在，只是被切片截断没打印）。
 
 **接下来**：收 worker 交付 → 本地单测 → 提交部署 → 容器内真跑 replay（真模型，记 token/延迟）+ 真跑 coverage → 出三档清单 → 按清单启动批量回补。
+
+## 第 23 轮 · optimize 结果（2026-11-03 15:05–16:10）
+
+**交付（三路并行，已提交 `adc8d64`）**
+- worker-a：`backend/scripts/ab_history_replay.py`（1008 行、28 测试）。按 orders 的 as-of 回放 full/bare；`signal_history.for_prompt` 没有 as-of 形参，脚本退回 `storage.list_signals` 并按 `created_at` 严格早于回放日过滤（当日也排除），无 as-of 历史时不调 `signal_history`（避免泄漏未来）。真机跑 110+14 个点。
+- worker-b：`backend/engine/screener.py` 候选 dict 本来就有 `qbot_evaluable`/`data_gap`（白名单 `_build_screening_doc`），真缺口是 `data_gap` 的 `""`/`"nan"` 会原样漏给前端 → 新增 `_data_gap_value` + `_candidate_gap_fields`，构造点改成 `**_candidate_gap_fields(row)`；5 条测试。
+- worker-c：`backend/scripts/universe_coverage.py`（373 行、27 测试），只读三档清单。
+- 撞车修复：`SummarizeTest` 与 `test_llm_usage.py` 重名 → `UniverseSummarizeTest`（`5517437`）。**教训**：部署必须 `git reset --hard origin/main` 之后再 build，我只 build 了旧 HEAD 导致重跑全量还是同一条红 —— 之前踩过同样的坑。
+
+**验证**
+- 容器全量：`Ran 2226 tests in 199.510s / OK (skipped=24)`（新增 60 条）。
+- 覆盖率：467 只 → 3y 67 / 1y 58 / none 342；批量回补 `ok=433 skipped=34 failed=0 rows=129,822`（workers=4，约 20 分钟，跨源偏差不合格的 ETF 被拒）→ 3y **277（59.3%）**、1y 142、none 48。
+- 全池回测（277 只 3y）：**+29.88%**、年化 9.50%、回撤 26.58%、Sharpe 0.644、胜率 40%、PF 2.12、60 笔、平均持有 90.8 天、`skipped_no_data=42`；基准 +11.61% → **超额 +18.27pp**。近 1 年同池：**−2.15%** vs −14.35%（+12.20pp）、回撤 13.74%、19 笔。比手选 50 只（+15.97%）更好，说明超额不是选名单造出来的。
+- history 回放：110 个 3y 点 + 14 个 H2 点 **历史全为空**（台账 2026-06-25 起，与回测代码无交集）→ 两版 prompt 逐字节相同。结论：回测无法评估 history 段；生产保留，只能靠前瞻 A/B。
+
+**下一步**：①用 277 只池跑逐年（y1a/y2/y3）看稳定性；②ETF 资金流成分股指标扩量；③退市缺口；④前端展示 `data_gap`；⑤把「全池回测」固化成脚本参数（`bt_win.py` 现在在 `/app/data/` 是临时文件，要收进 `backend/scripts/`）。

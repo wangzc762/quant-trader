@@ -731,3 +731,31 @@ PY
 - **实测（11-03 盘后，quick 模型）**：10 只大市值里只有 2 只有历史结论：chars 2198→1768（−19.6%），延迟 4.89s→3.79s，action 都是「持有」；8 只 ETF 里 3 只有历史：chars 2191→1857（−15.2%），延迟 2.88s→2.45s，action 也全是「持有」。**结论：history 段约占 prompt 19%，砍掉后 token/延迟都降，但样本全是「持有」，还不能证明不会改变买卖判断**。下一步：用历史买入/卖出信号回放做 A/B（或在 paper 盘前跑一版）再决定是否裁掉该段。
 - 容器全量：`Ran 2166 tests in 151.015s / OK (skipped=24)`；`/health/ready` ok；部署 `677face`。
 - **待续**：①918 只全市场回补 + 无偏池回测；②history 段去留（需买卖样本）；③fund_flow 覆盖率；④IC 的 20/60 日窗口接入滑动评估。
+
+## 23. 覆盖率扩容与全池（277 只）回测；history 回放的结论（2026-11-03）
+
+**覆盖率工具**：`backend/scripts/universe_coverage.py`（只读）。逐只 `bar_store.coverage()` 出三档（首根 ≤ 起点且根数 ≥ 阈值，两个条件同时满足才算），CSV 表头 `code,first,last,bars,tier`。
+```bash
+docker exec -w /app quant-scheduler python -m backend.scripts.universe_coverage --out /app/data/coverage.csv --quiet
+```
+扩容前：467 只 → 3y 67（14.3%）、1y 58、none 342。`/tmp` 在容器重建后会丢，报告一律写 `/app/data/`。
+
+**批量回补**（`backend/scripts/backfill_stock_bars.py --from-file`，workers=4）：
+```bash
+docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bars --from-file /app/data/all_codes.txt --start 2023-11-01 --end 2026-10-31 --workers 4 --sleep 0.2
+```
+结果 `ok=433 skipped=34 failed=0 rows=129,822`（约 20 分钟）。跨源校验拦下若干 ETF（`tx→sina_etf` 重叠 4-5 天中位偏差 7.6%，判基准不一致 → 不落库），这是对的，不要为了「补满」绕过它。
+扩容后：**3y 277（59.3%）、1y 142、none 48**。
+
+**全池回测**（277 只里 tier=3y 的全部，`top_n=3`、10 万、2023-11-01→2026-10-30）：
+| 窗口 | 策略 | 沪深300 | 超额 | 回撤 | Sharpe | 胜率 | 笔数 |
+|---|---|---|---|---|---|---|---|
+| 3y | **+29.88%**（年化 9.50%） | +11.61% | **+18.27pp** | 26.58% | 0.644 | 40.0% | 60 |
+| 近 1 年 | **−2.15%** | −14.35% | **+12.20pp** | 13.74% | −0.127 | 31.6% | 19 |
+
+3y 的 `skipped_no_data=42`，`exit_reasons {止损 33, 止盈 22, 结束平仓 5}`，平均持有 90.8 天，PF 2.12。对照手选 50 只的 +15.97%：**更宽的池子反而更好**，说明前面的超额不是手选名单造出来的。
+残余偏差：池子来自 `daily_bars` 现有代码（467 只），退市/从未跟踪的标的缺席，仍是存活偏差；ETF 主力资金流仍无数据（`516310` 等每只都打「无主力资金流数据」），ETF 的八因子实际只有七因子投票。
+
+**history 段的回放结论（重要）**：`backend/scripts/ab_history_replay.py` 从回测 `orders` 取真实买卖点，按 as-of 重拼 full/bare 两版 prompt。跑了 3y 的 110 个点与 2026 H2 的 14 个点：**全部点历史为空**——`signals` 台账 2026-06-25 才开始，且与回测成交的代码没有交集，所以两版 prompt 逐字节相同（`chars_full == chars_bare`，如 1501/1501）。结论：**回测里 history 段等于不存在，回测无法评估它的价值**；生产端保留（现有前瞻 A/B 的 5 个有信息样本全是 HOLD，既不能证明有用也不能证明有害），要评估只能靠上线后的前瞻对照。
+
+**待续**：①近 1 年/逐年用 277 只池重算（本轮只跑 3y 与近 1 年）；②ETF 资金流覆盖（成分股指标入库）；③退市/停牌标的的数据缺口；④`data_gap` 前端展示（后端已透出 `qbot_evaluable`/`data_gap`）。
