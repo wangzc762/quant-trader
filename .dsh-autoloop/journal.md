@@ -2215,3 +2215,14 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   - W4（我）· 无偏池回测：`bar_store.coverage/load_bars` 组池 → 跑 2025-06-01 起的全池回测，与 22 只手工池对照；
     再跑一次「空窗判不可评」后的 3 年/1 年对照，验证修复没有把收益「修没」而是把数据缺口显性化。
 - 验收：容器全量、两组回测（22 只手工池 vs 全池）、`skipped_no_data > 0` 时报告要能看见，HANDOFF 待续更新。
+
+
+## 第 17 轮 · optimize（2026-11-03 12:3x）
+
+- 主题：把「K线不足按中性 0.5 处理」改成「不可评」，让选股与回测都不再把没数据的标的当正常标的。
+- 三个 worker 并行（文件不重叠）：`backend/engine/qbot_strategies.py`（返回 `evaluable`/`data_gap`）、`backend/engine/screener.py`（写回两列、合成评分置缺失、分配额度 0 + 文案、`summary.qbot_unevaluable`）、`backend/engine/backtest.py`（不可评跳过 + `skipped_no_data`/`exit_reasons`）。
+- 关键兼容约定：`result.get("evaluable", True)` —— 旧返回值没有该键时按「可评」处理，避免历史快照/第三方调用被误伤。
+- 我做的决定：①选股侧数据不足的标的仍留在结果里（可解释），但 `_buyable=False`、额度 0、`recommend_reason` 写「K线数据不足，本轮不参与推荐（data_gap=bars）」；②回测侧直接跳过，不进排名、不占名额；③`exit_reasons` 一并上线，回答「为什么卖」。
+- 本地：新测试 16 条 + 相关回归 41 条 OK；容器全量 `Ran 2082 tests / OK (skipped=24)`；部署 `3115f63`，`/health/ready` ok。
+- 无偏池摸底（容器实测 `daily_bars` 428 只）：能以 2025-06-01 为起点、≥120 根、活到 10 月的只有 **33 只**；2026-01-01 起点有 **274 只**；2026-03-01 有 404 只 —— 三年全池在现有数据下做不了，只能做「2026-01 起 274 只」的十个月段。
+- 正在跑：用「按日期可得的全市场池」（2026-01-01 前有数据、≥120 根）的确定性抽样 25 只，2026-01-05 → 2026-10-31 回测，记录 `skipped_no_data`/`exit_reasons` 与收益。
