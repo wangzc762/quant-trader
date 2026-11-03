@@ -28,11 +28,12 @@
     <div v-if="showHistory" class="card history-picker">
       <div class="card-header">
         历史选股时间
+        <button v-if="histErr" type="button" class="hist-err" :title="histErr" @click="loadHistoryList">历史加载失败 · 重试</button>
         <button v-if="selectedHistoryId" class="btn-link" style="margin-left:auto" @click="backToLatest">返回最新</button>
       </div>
       <div v-if="!historyList.length" class="empty-state" style="padding:28px">
         <div class="empty-icon">◷</div>
-        暂无历史选股记录
+        {{ histErr ? '历史列表没能加载出来' : '暂无历史选股记录' }}
       </div>
       <div v-else class="history-picker-body">
         <label class="history-label">选择一次选股执行时间</label>
@@ -313,6 +314,7 @@ import { api } from '../api'
 import { useModeStore } from '../stores/mode'
 import { digitsOf, fmtMoney, fmtPct, fmtPrice, fmtSignedPct } from '../utils/format'
 import { isStale, daysOld, snapshotTs } from '../utils/time.js'
+import { errBrief } from '../utils/errors.js'
 
 const candidates = ref([])
 const summary    = ref({})
@@ -393,6 +395,8 @@ function rowFlag(c) {
 // ── 历史相关 ────────────────────────────────
 const showHistory = ref(false)
 const historyList = ref([])
+// 历史列表拉取失败的原因。空列表本身分不清「没跑过」和「请求挂了」，这里单独留一句。
+const histErr = ref('')
 const selectedHistoryId = ref('')
 
 const selectedHistory = computed(() => {
@@ -553,7 +557,11 @@ async function loadHistoryList() {
   try {
     const res = await api.getScreeningHistory(modeStore.mode)
     historyList.value = res.data || []
-  } catch { historyList.value = [] }
+    histErr.value = ''
+  } catch (e) {
+    historyList.value = []
+    histErr.value = errBrief(e)
+  }
 }
 
 async function selectHistory(e) {
@@ -760,6 +768,8 @@ function sentimentTag(s) {
 .btn-link { background:none;border:none;color:var(--qt-accent);cursor:pointer;font-size:var(--qt-fs-xs);padding:2px 6px;text-decoration:underline; }
 .btn-link:hover { color:var(--qt-text-1); }
 .history-picker { margin-bottom:16px; }
+/* 历史列表请求失败：不占位（v-if），点一下重试；标题行是大写+字距，这里显式挡掉 */
+.hist-err { margin-left:8px;margin-right:auto;color:var(--qt-warn);background:transparent;border:1px solid var(--qt-warn);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer;letter-spacing:0;text-transform:none;font-family:var(--qt-font-ui);white-space:nowrap; }
 .history-picker-body { display:grid;grid-template-columns:minmax(220px,320px) 1fr;gap:var(--qt-space-3) 16px;align-items:center;padding:16px 20px; }
 .history-label { color:var(--qt-text-2);font-size:var(--qt-fs-xs); }
 .history-select { width:100%;height:34px;border:1px solid var(--qt-line);border-radius:var(--qt-radius-sm);background:var(--qt-surface);color:var(--qt-text-1);padding:0 10px;font-family:var(--qt-font-num);outline:none; }
@@ -848,6 +858,8 @@ function sentimentTag(s) {
 }
 /* 手机上展开行不再把整张表撑宽：列宽只按表头算，详情在窄列里自己换行 */
 @media (max-width:640px) {
+  /* 标题 + 失败胶囊 + 返回最新 在 320px 上放不下一行，允许换行，别横向撑宽 */
+  .history-picker .card-header { flex-wrap:wrap; gap:6px 8px; }
   .m-only { display:inline; }
   .recommend { min-width:0; }
   /* 两列指标卡在 320px 屏上撑出表格宽度，单列排 */

@@ -106,7 +106,13 @@
               <input class="cfg-input" type="text" v-model="presetName" placeholder="预设名称..." />
               <button class="btn btn-primary" :disabled="!presetName.trim()" @click="savePreset">保存</button>
             </div>
-            <div class="preset-list" v-if="presets.length">
+            <!-- 接口失败只降级这一块：给出原因 + 重试，别让预设区看起来像「一个都没存过」 -->
+            <div v-if="presetsErr" class="empty-state state-error" role="alert">
+              <p class="empty-title">预设策略加载失败</p>
+              <p class="empty-hint state-error-msg" :title="presetsErr">{{ presetsErr }}</p>
+              <button class="btn btn-ghost btn-sm" @click="loadPresets">重试</button>
+            </div>
+            <div class="preset-list" v-else-if="presets.length">
               <div class="preset-item" v-for="p in presets" :key="p._id">
                 <div class="preset-info" @click="loadPreset(p)" :data-tip="p.description || '点击加载此预设'">
                   <span class="preset-name">{{ p.name }}</span>
@@ -298,11 +304,13 @@
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api'
 import { useToastStore } from '../stores/toast'
+import { errBrief } from '../utils/errors.js'
 
 const toast = useToastStore()
 
 const factors = ref([])
 const presets = ref([])
+const presetsErr = ref('')
 const presetName = ref('')
 const appliedCount = ref(0)
 const applying = ref(false)
@@ -493,7 +501,13 @@ function resetWeights() {
 
 // ── 预设 ──────────────────────────────────────────────
 async function loadPresets() {
-  try { presets.value = (await api.getStrategies()).data || [] } catch {}
+  try {
+    presets.value = (await api.getStrategies()).data || []
+    presetsErr.value = ''
+  } catch (e) {
+    presetsErr.value = errBrief(e)
+    presets.value = []
+  }
 }
 
 async function savePreset() {
@@ -695,6 +709,9 @@ function applyParams(params) {
 .preset-name { font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
 .preset-meta { font-size:11px;color:var(--qt-text-3);flex-shrink:0;margin-left:8px; }
 .preset-empty { color:var(--qt-text-3);font-size:12px;text-align:center;padding:16px 0; }
+/* 预设加载失败态：结构复用全局 .empty-state（App.vue），这里只补告警配色与错误摘要的换行约束 */
+.state-error .empty-title { color:var(--qt-up); }
+.state-error-msg { max-width:52ch;word-break:break-all; }
 .btn-del { background:transparent;border:none;color:var(--qt-text-3);cursor:pointer;font-size:12px;padding:2px 6px;border-radius:4px;transition:color .15s; }
 .btn-del:hover { color:var(--qt-danger); }
 

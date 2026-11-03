@@ -35,6 +35,11 @@
             </div>
           </div>
         </div>
+        <div v-else-if="runsErr" class="empty-state state-error" role="alert" style="padding:32px 16px">
+          <p class="empty-title">分析记录加载失败</p>
+          <p class="empty-hint state-error-msg" :title="runsErr">{{ runsErr }}</p>
+          <button class="btn btn-ghost btn-sm" @click="loadRuns">重试</button>
+        </div>
         <div v-else class="empty-state" style="padding:32px 16px">
           <div class="empty-icon">≣</div>
           暂无分析记录<br/><small style="letter-spacing:0">触发一次 AI 分析后这里会出现日志</small>
@@ -118,10 +123,12 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { api } from '../api'
+import { errBrief } from '../utils/errors.js'
 
 const PAGE_SIZE = 1500   // 每页行数：首屏只渲染最近一页，「载入更早」每次再加一页
 
 const runs       = ref([])
+const runsErr    = ref('')      // 列表请求失败的原因；非空时左侧显示错误态而不是空态
 const selectedId = ref(null)
 const allLines   = ref([])      // 解析后的行对象
 const lastSeq    = ref(-1)
@@ -300,7 +307,13 @@ onUnmounted(() => {
 })
 
 async function loadRuns() {
-  try { runs.value = (await api.getLogRuns(50)).data || [] } catch {}
+  try {
+    runs.value = (await api.getLogRuns(50)).data || []
+    runsErr.value = ''            // 成功必须清掉上次的失败态，否则重试成功后仍停在错误页
+  } catch (e) {
+    runsErr.value = errBrief(e)
+    runs.value = []               // 列表清空，交给模板的错误态说明原因（避免旧的「0 条」误导）
+  }
 }
 
 async function refreshList() {
@@ -453,6 +466,10 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .live-dot { width:6px;height:6px;border-radius:50%;background:var(--qt-accent);animation:pulse 1s infinite; }
 .run-time { font-size:12px;color:var(--qt-text-1);margin-bottom:3px; }
 .run-meta { font-size:10px;color:var(--qt-text-2); }
+/* 列表加载失败态：结构复用全局 .empty-state / .empty-title / .empty-hint（App.vue 只补了
+   .state-error .btn-sm 的手机端高度），错误分支自己补标题配色与错误摘要的换行约束 */
+.state-error .empty-title { color:var(--qt-up); }
+.state-error-msg { max-width:52ch;word-break:break-all; }
 
 /* 控制台 */
 .console-card { display:flex;flex-direction:column;overflow:hidden; }
