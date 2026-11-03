@@ -1812,3 +1812,19 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 亮色 390 目视：红色标题在浅底上对比足够、幽灵按钮边框可见（`.shots/r61/light_signals_err_390.png`）。
 - 提交：`bd33ee4`（移动端重试按钮尺寸）。
 - 下一轮优先级：①错误态文案统一（是否都带「去任务中心」/「刷新」第二动作）；②`/screening` 历史列表 `.catch(() => {})` 静默失败；③失败时旧计数口径（卡片头「N 条」仍是上次数量）；④盘后 15:25/16:20/17:00 的链路复查。
+
+
+## 第 62 轮 · analyze（2026-11-03 09:5x）
+
+- 继第 60 轮把「列表页取数失败」显式化之后，扫 `catch {}` / `.catch(() => {})` 还有一批静默点（`grep` 命中 10 个文件 24 处）。挑三个「失败看起来像没有数据」的页面做本轮：
+  1. `frontend/src/views/Screening.vue`（约 440–460 行）：「选择历史」下拉的 `api.getScreeningHistory(...).catch(() => {})` —— 失败时下拉空着，像从来没跑过选股。
+  2. `frontend/src/views/Logs.vue:303`：`api.getLogRuns(50)` 失败被吞 —— 页面写「分析记录 0 / 暂无分析记录」。
+  3. `frontend/src/views/StrategyBuilder.vue:496`：`api.getStrategies()` 失败被吞 —— 「策略工坊」预设区为空，像没存过策略。
+- 只读实测（拦截对应接口 500，生产 8090，模拟模式）：`/screening` 无任何错误提示（只有旧的「55 天前」提示）、`/logs` 显示「分析记录 0 ≣ 暂无分析记录」、`/strategy` 预设区空白、三页 `pageerror` 均为 0 —— 即失败被完全吃掉了。
+- 顺手统一：新增 `frontend/src/utils/errors.js` 的 `errBrief(e, max=120)`（后端 `detail` 优先 → `message` → `String(e)`，空白折叠、超长截断），供本轮三个页面复用，避免每处再写一遍取值逻辑。
+- 并行拆分（4 个 worker，文件互不重叠）：
+  - W1 · `frontend/src/views/Screening.vue` · 历史下拉失败时给「历史加载失败 · 重试」内联按钮。
+  - W2 · `frontend/src/views/Logs.vue` · 分析记录列表失败时显示错误态 + 重试，与「暂无记录」区分。
+  - W3 · `frontend/src/views/StrategyBuilder.vue` · 预设策略失败态 + 重试。
+  - W4 · `frontend/tests/errors.test.js` · `errBrief` 的边界单测（detail 字符串/对象、message、空值、空白折叠、截断）。
+- 验收：`npm test`、build、部署 8090；拦截三个接口各 500 → 出现错误态；解除后点重试恢复；`audit3.js` 52 次加载 issues 0。
