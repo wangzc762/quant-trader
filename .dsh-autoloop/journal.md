@@ -2097,3 +2097,22 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
   - W3 · `backend/engine/screener.py` · `_apply_qbot_strategy_scores` 改 `ThreadPoolExecutor(max_workers=4)` 并保持行顺序/异常隔离；测试 `backend/tests/test_screener_qbot_parallel.py`。
   - 我 · `backend/config.py` + `config.yaml` · 暴露 `second_timeout_s`（默认 20），供 W1 使用。
 - 验收口径：本地相关测试；容器全量；部署 backend+scheduler；实测 —— 同一标的连续两次快速分析（第二次应因缓存/跳过而快）、`fast_second_skipped` 用量行出现、`/llm/usage` 有 `by_day`、选股复核耗时下降。
+
+
+## 第 11 轮 · optimize + test（2026-11-03 11:3x）
+
+- 三处实现 + 我补的并发锁：
+  1. `backend/engine/analyst.py`：二次意见独立超时 `second_timeout_s`（默认 20s，配置在 `config.yaml`）；「结论为持有且置信度 ≥0.7」时跳过二次意见并记一条 `scene=fast_second_skipped`（延迟 0、ok=True）；`_invoke_quick_llm` 改为每次尝试只记一条用量（原来是先记 ok=True 再记 ok=False）。
+  2. `backend/engine/llm_usage.py`：`summarize()` 增 `by_day`（按北京时间自然日分桶，`created_at` 解析失败跳过并 debug 计数；仍是一次聚合，`$group` 末尾 `$push` 最小字段）。
+  3. `backend/engine/screener.py`：`_apply_qbot_strategy_scores` 串行循环改 4 路 `ThreadPoolExecutor`（worker 只算不写 df，主线程统一写回，异常隔离）。
+  4. `backend/engine/qbot_strategies.py`：给 `_EVAL_CACHE` 的写入/淘汰加锁（并行后两个线程删同一过期键会 KeyError），`del` 改 `pop(k, None)`；`clear_eval_cache()` 同步加锁。
+- 测试：本地 79 条 OK；容器全量 `Ran 2045 tests / OK (skipped=24)`；部署 `770a06a`（backend+scheduler），健康 ok。
+- 生产实测：
+  - `/api/llm/usage` → `by_day` 已出：`[{"date":"2026-11-03","n":5,"ok":3,"failed":2,"total_tokens":5775,"latency_ms_avg":9132}]`（其中 2 条失败是我上轮构造的空正文实验）。
+  - 选股复核并行：同样 30 只冷启动 **35.14s → 26.87s**（1.31×，非 4×：大头是网络/DB 而非纯 CPU）。
+  - 真实快速分析 600519：**25.8s**，结论持有 0.61 —— 二次意见仍耗时 **18.7s**（<20s 未超时）。记账已是一条/模型：`fast_quick 4.75s` + `fast_second 18.7s`。
+- 结论：跳过门槛 0.7 只覆盖高置信持有，**实测大多数「持有」落在 0.6 附近，仍要白等 ~18 秒**。下一轮首选：
+  1. 「持有」一律跳过二次意见（它只改 ±0.05/0.10 置信度，改不了动作）；买入/卖出才复核。预期省掉 ~83% 的二次意见耗时。
+  2. 二次意见超时再压到 8–10s（qwen 常态 15–19s，与其等不如放弃这次加减分）。
+  3. 选股并行的瓶颈在网络：冷缓存时 `_fetch_daily_bars`/新闻是主要耗时，可先预热再并行，或把并发提到 8 观察收益/限流。
+  4. `_invoke_quick_llm` 的 `fast_quick` 单次 4.75s 尚可，但 `deepseek-v4.1-flash` 在超时后跳到 qwen 仍会重复等——已有超时跳模型逻辑，保持。
