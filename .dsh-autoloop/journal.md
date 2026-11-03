@@ -2192,3 +2192,26 @@ Open objectives：同前（A 策略计算 + B 提示词与调用链；每轮部�
 - **另外修掉**：回测 universe 里的 `IDX000300`（沪深300 基准）会被当成标的评分/买入 → `BacktestEngine._simulate_day` 加 6 位代码过滤（`321c269`），并补 `backend/tests/test_backtest_universe.py`。
 - **结论**：①「窗口锚点」是这一类回测/IC 失真的根因 —— 任何依赖 `as_of_date` 的取数都要检查窗口是否跟着日期走；②修复后 12 个月是亏的（-2.34%），说明当前因子组合在下跌市里没有保护，3 年正收益主要来自牛市段，不能据此认为策略稳健；③剩余偏差：标的池是我手工选的 22 只（存活/选择偏差），ETF 资金流因子仍未进库，「中性=不投票」会让空窗期的评分偏乐观。
 - **下一轮优先级**：①用「按日期可得的全市场白名单」而不是固定 22 只做回测，消除选择偏差；②把 `evaluate_symbol` 在空窗（K 线不足）时直接判「不可评」，而不是让因子返回中性；③给 ETF 补资金流（成分股展开），让资金流因子在 ETF 上真的投票；④把回测中的止损/止盈触发率、持仓分布打出来，定位「胜率 30.8% 但 PF 1.84」的结构。
+
+
+## 第 17 轮 · analyze（2026-11-03 12:3x）
+
+- 只读定位「空窗却按中性处理」：`backend/engine/qbot_strategies.py:_evaluate_symbol_uncached` 在
+  `df is None or len(df) < 35` 时直接 `return {"score": 0.5, "summary": "历史K线不足，暂按中性处理"}` ——
+  调用方（`backend/engine/screener.py` 的选股合成、`backend/engine/backtest.py` 的每日打分）只看到 0.5，
+  没法区分「真的中性」和「根本没数据」。这就是上一轮假收益的同源问题：窗口修好了，但空窗语义还在。
+- 读 `backend/engine/bar_store.py` 的能力：`coverage(code) -> (first,last,count)`、`load_bars(code,start,end)`、
+  `latest_settled_amounts()`、`_core_codes()`、`warmup()` —— 没有「按日期列全市场可用标的」的现成函数，
+  但 `latest_settled_amounts()` 可以拿成交额做流动性门槛，配合 `coverage()` 就能拼出「某日可评池」。
+- 数据现实：`bar_store.stats()` 370 只、最多 782 根（600519）、多数 ETF 约 318 根（起点在 2024 年末～2025 年）。
+  所以「三年 + 全市场」做不了，只能：①三年用现有 22 只有历史的做窗口敏感性；②**一年半 + 全池**做无偏验证
+  （起点 2025-06-01，取 coverage.first ≤ 2025-06-01 且 bar 数 ≥ 120 的全部标的），保证「池子不是手工挑的」。
+- 交易结构观察（3 年那次 29 笔）：胜率 51.7%、PF 2.41、avg_hold 181 天 → 收益集中在少数长持；一年那次胜率 30.8%、
+  PF 1.84 → 说明止损/止盈触发很少（只靠跌停/破位），下跌段全靠硬扛。需要把「触发原因」拉出来看分布。
+- **本轮拆分（4 路，文件互不重叠）**：
+  - W1 · `backend/engine/qbot_strategies.py` · 空窗返回 `evaluable=False` + `data_gap`，score 仍给 0.5 兼容旧调用方；补单测。
+  - W2 · `backend/engine/screener.py` · 合成评分时把 `evaluable=False` 的标的排除出「可买」并单独计数/提示（不是静默中性）。
+  - W3 · `backend/engine/backtest.py` · 每日打分跳过不可评标的并记 `skipped_no_data`；成交日志带触发原因汇总。
+  - W4（我）· 无偏池回测：`bar_store.coverage/load_bars` 组池 → 跑 2025-06-01 起的全池回测，与 22 只手工池对照；
+    再跑一次「空窗判不可评」后的 3 年/1 年对照，验证修复没有把收益「修没」而是把数据缺口显性化。
+- 验收：容器全量、两组回测（22 只手工池 vs 全池）、`skipped_no_data > 0` 时报告要能看见，HANDOFF 待续更新。
