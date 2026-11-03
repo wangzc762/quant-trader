@@ -188,7 +188,7 @@ class SelectCodesTest(unittest.TestCase):
             pool.select_codes([_row("600519", 100)], limit=-1)
 
 
-class SummarizeTest(unittest.TestCase):
+class BacktestPoolSummarizeTest(unittest.TestCase):
     def test_full_metrics(self):
         self.assertEqual(pool.summarize(FULL_METRICS), FULL_LINE)
 
