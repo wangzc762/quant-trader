@@ -76,6 +76,22 @@
           </div>
         </div>
 
+        <!-- 搜索有词却 0 命中：先解释「渲染窗口只覆盖最近 N 行」，再区分是不是真的没有。
+             整行占满卡片宽度、可换行，窄屏不撑宽布局 -->
+        <div v-if="searchMiss" class="search-miss">
+          <template v-if="hiddenCount > 0">
+            <span class="search-miss-text">
+              当前只搜索最近 <span class="num search-miss-n">{{ renderLimit }}</span> 行，更早的
+              <span class="num search-miss-n">{{ hiddenCount }}</span> 行还没加载
+            </span>
+            <button type="button" class="load-earlier"
+                    :title="`向上加载更早的 ${nextChunk} 行日志`" @click="loadEarlier">载入更早的行</button>
+          </template>
+          <span v-else class="search-miss-text">
+            当前运行里没有匹配<span class="search-miss-q">「{{ searchQuery }}」</span>
+          </span>
+        </div>
+
         <div class="console" ref="consoleEl" @scroll="onScroll">
           <template v-if="selectedId && displayLines.length">
             <div class="console-notice">
@@ -104,7 +120,10 @@
             </div>
           </template>
           <div v-else-if="selectedId && loading" class="console-empty">加载日志中...</div>
-          <div v-else-if="selectedId" class="console-empty">该次运行暂无日志输出</div>
+          <!-- 搜索把视图筛空时不说「暂无日志输出」，否则会和上方的 0 命中说明互相矛盾 -->
+          <div v-else-if="selectedId" class="console-empty">
+            {{ searchMiss ? '没有匹配的日志' : '该次运行暂无日志输出' }}
+          </div>
           <div v-else class="console-empty">← 选择左侧一次分析记录查看日志</div>
         </div>
 
@@ -213,6 +232,17 @@ const hitPos = computed(() => {
   if (!n) return 0
   return Math.min(Math.max(hitIndex.value, 0), n - 1)
 })
+
+/**
+ * 搜索有词却 0 命中：不能只显示「共 0 处」，否则分不清是窗口没覆盖到还是真的没有。
+ * 命中扫描只覆盖 displayLines（= filteredLines 的最近 renderLimit 行），
+ * 因此用 hiddenCount（= filteredLines.length - renderLimit）判断窗口是否被截断。
+ * 未选中运行 / 还没有日志时不提示，避免把「还没加载」误报成「没有匹配」。
+ */
+const searchMiss = computed(() => (
+  !!selectedId.value && allLines.value.length > 0 &&
+  !!searchQuery.value && hitLines.value.length === 0
+))
 
 /**
  * 把一行文本按命中切成 [{ t, hit }]，模板用 v-for 渲染纯文本与 <mark>。
@@ -523,6 +553,11 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
 .load-earlier { flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;padding:2px 9px;border:1px solid var(--qt-line);border-radius:5px;background:transparent;color:var(--qt-text-2);font-family:var(--font-num);font-size:11px;letter-spacing:.5px;line-height:1.6;cursor:pointer;transition:all .15s; }
 .load-earlier:hover { color:var(--qt-accent);border-color:var(--qt-accent);background:color-mix(in srgb, var(--qt-accent) 8%, transparent); }
 .load-earlier:active { transform:translateY(1px); }
+/* 搜索 0 命中说明：整行铺满、flex-wrap，390 下按钮独占一行，不会横向滚动 */
+.search-miss { display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;padding:7px 16px;border-bottom:1px dashed var(--qt-line);color:var(--qt-text-3);font-size:11px;line-height:1.6;letter-spacing:.3px; }
+.search-miss-text { flex:1 1 200px;min-width:0;overflow-wrap:anywhere; }
+.search-miss-q, .search-miss-n { color:var(--qt-warn); }
+.search-miss .load-earlier { flex:0 0 auto; }
 .console-empty { display:flex;align-items:center;justify-content:center;height:100%;color:var(--qt-text-2);font-size:13px;letter-spacing:1px; }
 .cursor-line { color:var(--qt-accent); }
 .blink-cursor { animation:blink 1s step-start infinite;color:var(--qt-accent);margin-left:16px; }
@@ -540,6 +575,7 @@ watch(search, () => { if (autoScroll.value) nextTick(scrollToBottom) })
   .console-search { width:120px; }
   .search-wrap { flex-wrap:wrap; gap:4px; }
   .console-notice { padding:4px 10px; gap:6px; } /* 窄屏自动换行，按钮不会和计数文案挤在一起 */
+  .search-miss { padding:7px 10px; } /* 说明与工具栏同一内缩，窄屏靠换行而不是横向挤 */
   .console { height:calc(100vh - 300px); font-size:11px; overflow-x:auto; }
   .log-line { padding:0 10px; content-visibility:auto; contain-intrinsic-size:auto 19px; }
   .l-level { min-width:44px; margin-right:6px; }

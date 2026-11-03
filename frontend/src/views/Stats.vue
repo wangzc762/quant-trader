@@ -335,6 +335,7 @@ import VChart from 'vue-echarts'
 import { useChartPalette } from '../composables/useChartPalette'
 import { useEscClose } from '../composables/useEscClose'
 import { agoText, isStale } from '../utils/time.js'
+import { errBrief } from '../utils/errors.js'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, MarkLineComponent, CanvasRenderer])
 
@@ -502,15 +503,7 @@ watch(() => store.priceUpdateTs, () => { load() })
 // 切换模拟/实盘时换数据源（模拟读 SQLite 台账，实盘读 MySQL 账户）
 watch(() => modeStore.mode, () => { load() })
 
-// 错误摘要：优先后端 detail（FastAPI 的 detail 有时是对象），否则 e.message；
-// 压成一行并截断，错误块里只放「为什么失败」，不把整段响应体 / 堆栈铺进卡片。
-const errBrief = e => {
-  const d = e && e.response && e.response.data && e.response.data.detail
-  const raw = typeof d === 'string' && d.trim() ? d : ((e && e.message) || '')
-  const line = String(raw).replace(/\s+/g, ' ').trim()
-  if (!line) return '请求失败（未返回错误信息）'
-  return line.length > 120 ? `${line.slice(0, 120)}…` : line
-}
+// 错误摘要统一走 utils/errors.js（带方法/路径），不在页面里重复实现
 
 async function load() {
   refreshing.value = true

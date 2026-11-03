@@ -217,7 +217,7 @@
     <div class="card" style="margin-top:16px">
       <div class="card-header" data-tip="交易时段每 5 分钟检查一次价格，触发后邮件通知（一次性，可重新启用）">
         ⏰ 到价提醒
-        <span class="num" style="color:var(--qt-text-2)">{{ alerts.length }} 条</span>
+        <span class="num" style="color:var(--qt-text-2)">{{ alerts.length }} 条<template v-if="alertsErr && alerts.length"> · 上次结果</template></span>
       </div>
       <div class="card-body">
         <div class="alert-form">
@@ -233,10 +233,13 @@
           </button>
         </div>
 
+        <!-- 接口失败：只报原因 + 重试，已有列表保留在下面（拿不到 ≠ 没有提醒） -->
         <div v-if="alertsErr" class="alert-err" role="alert">
           <span>提醒加载失败</span>
           <span class="alert-err-msg" :title="alertsErr">{{ alertsErr }}</span>
-          <button class="btn btn-ghost btn-sm" @click="loadAlerts">重试</button>
+          <button class="btn btn-ghost btn-sm" :disabled="alertsLoading" @click="loadAlerts">
+            {{ alertsLoading ? '重试中...' : '重试' }}
+          </button>
         </div>
 
         <table class="data-table" v-if="alerts.length" style="margin-top:12px">
@@ -249,9 +252,13 @@
               <td><span class="tag" :class="a.condition === 'above' ? 'tag-buy' : 'tag-sell'">{{ a.condition === 'above' ? '≥ 涨到' : '≤ 跌到' }}</span></td>
               <td class="num">{{ fmtPrice(a.target_price) }}</td>
               <td>
-                <span v-if="a.triggered_at" class="tag tag-filled" :data-tip="`触发价 ¥${a.triggered_price} · ${a.triggered_at}`">已触发</span>
-                <span v-else-if="a.enabled" class="tag tag-pending">监控中</span>
-                <span v-else class="tag tag-hold">已停用</span>
+                <!-- 三种态只由后端真实字段推出：triggered_at / enabled（无 status、无 expires_at） -->
+                <span v-if="alertState(a) === 'triggered'" class="tag alert-tag triggered"
+                  :data-tip="`触发价 ¥${a.triggered_price} · ${a.triggered_at}`">已触发</span>
+                <span v-else-if="alertState(a) === 'pending'" class="tag alert-tag pending"
+                  :data-tip="`创建于 ${a.created_at || '时间未知'}`">待触发</span>
+                <span v-else class="tag alert-tag disabled"
+                  :data-tip="`创建于 ${a.created_at || '时间未知'} · 未触发过，已手动停用`">已停用</span>
               </td>
               <td style="color:var(--qt-text-2);font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.note || '-' }}</td>
               <td>
@@ -262,7 +269,8 @@
             </tr>
           </tbody>
         </table>
-        <div v-else-if="!alertsErr" class="alert-empty">暂无提醒 — 设定目标价，盘中到价自动邮件通知你</div>
+        <!-- 成功且空才叫「暂无」：加载中 / 失败都不冒充空态 -->
+        <div v-else-if="alertsLoaded && !alertsErr" class="alert-empty">暂无提醒 — 设定目标价，盘中到价自动邮件通知你</div>
       </div>
     </div>
 
@@ -515,16 +523,34 @@ onBeforeUnmount(() => {
 // ── 到价提醒 ──────────────────────────────────────────
 const alerts = ref([])
 const alertsErr = ref('')
+const alertsLoaded = ref(false)   // 至少成功加载过一次（空态只在这之后才成立）
+const alertsLoading = ref(false)
 const alertForm = ref({ code: '', condition: 'above', price: null, note: '' })
 const alertAdding = ref(false)
 
+// 后端 price_alerts 只有 {enabled, triggered_at, triggered_price, created_at, condition,
+// target_price}（backend/engine/price_alerts.py:4-5），没有 status / expires_at。
+// 所以状态只读这两个真实字段，不用「当前价是否已满足」去猜：
+//   triggered_at 有值 → 已触发（一次性，触发后 enabled=False）
+//   enabled=True     → 待触发
+//   其余             → 已停用（未触发过、被手动关掉）
+function alertState(a) {
+  if (a.triggered_at) return 'triggered'
+  if (a.enabled) return 'pending'
+  return 'disabled'
+}
+
 async function loadAlerts() {
+  alertsLoading.value = true
   try {
     alerts.value = (await api.getAlerts()).data || []
     alertsErr.value = ''
+    alertsLoaded.value = true
   } catch (e) {
+    // 只记原因，不清空 alerts：接口失败 ≠ 没有提醒（清空会把「加载失败」伪装成空态）
     alertsErr.value = errBrief(e)
-    alerts.value = []
+  } finally {
+    alertsLoading.value = false
   }
 }
 
@@ -546,12 +572,23 @@ async function addAlert() {
 }
 
 async function toggleAlert(a, enabled) {
-  try { await api.toggleAlert(a._id, enabled); loadAlerts() } catch {}
+  try {
+    await api.toggleAlert(a._id, enabled)
+    loadAlerts()
+  } catch (e) {
+    // 原来 catch {} 会让「点了没反应」；失败也走 errBrief，和加载失败同一套文案
+    toast.error(`操作失败：${errBrief(e)}`)
+  }
 }
 
 async function removeAlert(a) {
   if (!confirm(`删除 ${a.stock_code} 的提醒？`)) return
-  try { await api.deleteAlert(a._id); loadAlerts() } catch {}
+  try {
+    await api.deleteAlert(a._id)
+    loadAlerts()
+  } catch (e) {
+    toast.error(`删除失败：${errBrief(e)}`)
+  }
 }
 
 function onSelectHolding() {
@@ -699,6 +736,11 @@ const pnlCls    = v => v > 0 ? 'profit' : v < 0 ? 'loss' : 'neutral'
 .alert-empty { color:var(--qt-text-2);font-size:12px;text-align:center;padding:18px 0;letter-spacing:.5px; }
 .alert-err{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;font-size:12px;color:var(--qt-up)}
 .alert-err-msg{flex:1 1 auto;min-width:0;color:var(--qt-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 状态标签：待触发=info / 已触发=warn / 已停用=text-3（后端没有 expired 态，不复用 tag-pending 的琥珀色） */
+.alert-tag { border:1px solid transparent; }
+.alert-tag.pending   { color:var(--qt-info);   background:var(--qt-info-bg); border-color:var(--qt-info-border); }
+.alert-tag.triggered { color:var(--qt-warn);   background:var(--qt-warn-bg); border-color:color-mix(in srgb, var(--qt-warn) 26%, transparent); }
+.alert-tag.disabled  { color:var(--qt-text-3); background:var(--qt-hold-bg); border-color:var(--qt-line); }
 .btn-sm { padding:3px 10px;font-size:11px; }
 
 .trade-select {

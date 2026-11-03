@@ -173,6 +173,7 @@ import PieChart from '../components/charts/PieChart.vue'
 import KlineChart from '../components/charts/KlineChart.vue'
 import Reconcile from '../components/Reconcile.vue'
 import { t1Locked, t1IsToday, t1Note } from '../utils/position.js'
+import { errBrief } from '../utils/errors.js'
 // 价格/百分比统一口径：ETF 3 位、个股 2 位；change_pct 是百分数数值，传比例给 fmtSignedPct
 import { fmtMoney, fmtNum, fmtPct, fmtPrice, fmtSignedMoney, fmtSignedPct, digitsOf } from '../utils/format.js'
 
@@ -191,14 +192,6 @@ const expanded     = ref(null)          // 展开K线的持仓代码
    （以前 Promise.all 失败被 catch 吞掉，页面只剩「暂无持仓」，读者分不清接口挂了还是没仓位） */
 const loadErr = ref({ sim: '', real: '' })
 const setLoadErr = (k, v) => { loadErr.value = { ...loadErr.value, [k]: v } }
-// 错误摘要：优先后端 detail（可能是对象），否则 e.message；压成一行并截断，错误块只放「为什么失败」
-const errBrief = e => {
-  const d = e && e.response && e.response.data && e.response.data.detail
-  const raw = typeof d === 'string' && d.trim() ? d : ((e && e.message) || '')
-  const line = String(raw).replace(/\s+/g, ' ').trim()
-  if (!line) return '请求失败（未返回错误信息）'
-  return line.length > 120 ? `${line.slice(0, 120)}…` : line
-}
 
 function toggle(code) {
   const c = String(code)
