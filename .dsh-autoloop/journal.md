@@ -2444,3 +2444,14 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 **下一轮优先级**：①按 ETF/个股拆池回测逐年（回答超额来源）；②ETF 是否该限仓/剔除（结合生产候选全 ETF 的事实）；③y2 牛市只 9 笔的「止盈太早」问题（TP 20% 是否该按持有天数/波动调整——但先看拆分结果再谈改参）；④全池回测 orders 落盘，供 `score_distribution` 复用。
 
 **收尾事故与修复**：部署 `99afd75` 后全量 `Ran 2295 tests / FAILED (failures=1, skipped=24)`，唯一失败是 `test_suite_integrity` 抓到 `SummarizeTest` 在 `test_backtest_pool.py` 与 `test_llm_usage.py` 重名（第二次踩同一个坑：新增测试类必须全局唯一）。改名 `BacktestPoolSummarizeTest`，本地 `Ran 36 tests OK`，提交 `a1d46b8` 并重建部署；全量在 `/app/data/r25_full2.log` 重跑。**规则化：派 worker 写测试时必须明确「TestCase 类名前缀 = 模块名驼峰」，别再靠事后抓。**
+
+## 第 27 轮 · test（2026-11-03 16:54–17:00）真机验收：全量 2295 绿、两个新脚本真跑、前端包已验证
+
+- **全量（部署 `a1d46b8`）**：`Ran 2295 tests in 414.736s`、`EXIT=0`、skipped=24；`/health/ready` 全绿（akshare 两个上游熔断属非关键），前端 8090 `200`。
+- **`backtest_pool.py` 真跑**（容器内、8 只 tier=3y、2025-11-01→2026-10-31）：
+  `收益 -6.17% | 基准 -14.35% | 超额 +8.18pp | 回撤 16.75% | Sharpe -0.339 | 交易 15 笔 | 跳过 0`，`codes=8 out=/app/data/r27_pool.json`，耗时 6.1s、JSON 58KB。
+- **`score_distribution.py` 真跑**（同一份回测 JSON）：`n=15 / min 0.6030 / p25 0.6140 / p50 0.6220 / p75 0.6395 / p90 0.6508 / max 0.6840`，`>=0.60 占比 100%`、低于阈值天数 0/13 —— 买入单天然贴着线（过线才买），所以这条分支只能证明「线在 0.60 上」；真正有信息的是 —— Mongo 近 30 天 255 个候选 `p50=0.669`、`95.3% >= 0.60`、`0/14 天低于阈值`（上一相位读数）：**0.60 不是瓶颈，`can_buy` 由仓位/档位/资金规则决定**。
+- **前端包验证**：`/usr/share/nginx/html/assets/Screening-DxOXgGBM.js` 里 `qbot_evaluable` 出现 1 次、含「数据不足」字面量 → 新标签确实进了生产包；`Screening.vue` 构建 3.52s 通过。
+- **错误路径**：`backtest_pool --coverage /nope.csv` → 2；`score_distribution --orders /nope.json` → 2；两来源同给 → 2（与设计一致）。
+- **未发现新失败**；一个口径提醒：回测买入单分数天然 ≥0.60，`score_distribution --orders` 只能看「过线后分布」，要看「卡掉多少」必须用 `--mongo` 的候选全集。
+- **下一轮优先级**：①按 `instrument_type` 拆 277 只池逐年回测（ETF vs 个股），回答「超额是否只来自个股」；②若确认 ETF 拖累，评估「ETF 限仓/剔除」的口径（生产候选 15/15 全是 ETF，这是实盘最相关的问题）；③y2（2024-11→2025-10）只有 9 笔：查那一年 `can_buy` 天数分布，分辨「信号少」还是「额度/档位卡住」；④`backtest_pool` 增加 `--orders-out` 分离，便于 `score_distribution` 直接吃。
