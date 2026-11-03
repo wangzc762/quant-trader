@@ -2605,3 +2605,29 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **明确不做**：不改默认风控参数（§19 的教训）、不做分数换仓、不调 0.60 阈值。
 
+## 第 35 轮 · optimize（2026-11-03 18:19–18:34）时间换仓 + 网格 + 持仓体检，三路落地
+
+**提交 `3088278`**（6 个文件，+3101/−2），三路 worker 文件互不相交，本地 `Ran 158 tests OK`。
+
+### 1. `backend/engine/backtest.py` 增加 `rotation.max_hold_days`（worker-a）
+- `__init__` :81-94 —— `config.get("rotation")`，`max_hold_days` 用 `int()` 解析，`0`/负数/`"abc"`/`None`/`nan`/`inf`/非 dict 一律 = 0（关闭），不抛错。
+- `_simulate_day` 第 3 段 :191-220 —— 在止损、止盈之后加第三段 `elif self.max_hold_days > 0:`，`held_days = self._hold_days(pos["buy_date"], date_str) >= self.max_hold_days` 时排进 `pending_sells`，reason `到期换仓 {n}天`。**三选一 elif 链**保证同一只票一天最多排一次（止损 > 止盈 > 到期换仓）。
+- `_count_exit_reasons` :523 —— `labels = ("止损", "止盈", "到期换仓", "回测结束平仓")`。
+- 默认关闭不变性：worker 用「正则反向还原成改动前版本 + 同一组确定性价格跑 45 天」对照，orders(2275 chars)/nav_curve(6063)/metrics(416) **逐字节相同**；打开 30 天后同场景多出 `到期换仓:1`，证明场景敏感而非「触发不了」。
+- 测试 `backend/tests/test_backtest_rotation.py` 13 条（含止损优先、三持仓各一次、非法配置、换仓释放名额次日先卖后买、`buy_date=2026-01-06` 的 +29/+30/+31 日口径）。
+
+### 2. `backend/scripts/backtest_sweep.py`（worker-b，579 行 / 48 测试）
+- `parse_int_list`/`build_cells`/`cell_task_id`/`build_cell_config`/`row_from_metrics`/`summarize`/`format_row`；引擎在 `_run_cell` 里延迟 import（可打桩）。
+- 顺序固定 m→t→h 升序、与入参书写序无关；`row_from_metrics` 把 `inf/nan` 归一为 None（保证 JSON 严格合法）；退出码 0/1/2，单格失败仍跑完其余格。
+- `--limit` 在 `--filter-type` **之后**截断（要 5 只 ETF 就给 5 只 ETF，不是「前 5 只里碰巧是 ETF 的」）。
+
+### 3. `backend/scripts/backtest_holdstats.py`（worker-c，934 行 / 42 测试）
+- `pair_trades`（FIFO，返回 list 子类带 `.open_positions`/`.skipped_sells`，未平仓的 hold_days 按 orders 最晚日期算，不看系统时钟）、`hold_buckets`（左闭右开，`7` 落 7-30）、`reason_bucket`/`by_reason`（止损/止盈/到期换仓/回测结束平仓/unknown）、`long_losers`、`summarize`、`load_orders`（顶层 `orders` 或 `{"result":{"orders":...}}`）。
+- CLI `--json` 与 `--run` 互斥，`--hold-days` 直接下发到 `rotation`，reason 前缀与引擎一致。
+
+**设计口径**：自然日（不是交易日）—— 与卖出单 `hold_days`、`_hold_days()` 同源，跨周末/假期照算。分数换仓（按当日分数换掉弱持仓）需要单独评估持仓分数（≈1200 次评估/3y），本轮不做。
+
+**下一步（test 相位）**：部署 `3088278` → 容器全量 → 用 3y 池跑 `backtest_sweep --max-stocks 5,8 --top-n 2,3 --hold-days 0,30,60,90`（2×2×4=16 格）→ 对最优格跑 `backtest_holdstats` 看分布 → 再决定是否把 `max_hold_days` 写进生产默认（默认值仍先不动）。
+
+**待办（滚动）**：①用规范引擎重跑 §23/§24/§25 的四窗口拆池与逐年（旧排序读数已作废）；②16 格网格的真实读数；③ETF 资金流扩量；④退市缺口清单；⑤`data_gap` 前端展示（Screening 已做，评估页/日报未做）。
+
