@@ -26,6 +26,9 @@ llm:
   base_url:                   # 留空则使用 provider 默认 URL；kimi/minimax 等需填写
   max_debate_rounds: 1
   max_risk_discuss_rounds: 1
+  # 单次 LLM 调用的硬超时（秒）。没有它，SDK 会一直等到 TCP 层放弃：
+  # 2026-11-03 实测 qwen 主模型 21 秒失败，15 只标的就能白等十几分钟。
+  timeout_s: 60
 
 schedule:
   # 真正的调度时刻在 backend/scheduler_service.py 的 DEFAULT_SCHEDULE：

@@ -4,6 +4,7 @@
 第1层：关键词情绪评分（无LLM，~0.1s/只）
   - 通过 AKShare 拉取东方财富个股新闻
   - 扫描标题+摘要，匹配利好/利空关键词，输出 [0,1] 分数
+  - 盘前批量预热见 prewarm()：并发打分，把 15 只的顺序 30+ 秒压下来
 
 第2层：LLM 批量新闻研判（1 次 LLM 调用，覆盖所有 top_n）
   - 将 top_n 候选的新闻标题打包成一个 prompt
@@ -15,6 +16,7 @@ import copy
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -162,6 +164,143 @@ def score_news_sentiment(code: str, instrument_type: str | None = None,
     if isinstance(result, dict):
         _NEWS_CACHE[key] = (time.time(), copy.deepcopy(result))
     return result
+
+
+# ── 批量预热 ─────────────────────────────────────────────────────────
+# 盘前 08:50 要对 15 只候选打分，单只冷启动 1.7~6.6s，顺序跑就是 30+ 秒，整条
+# 盘前流程都堵在新闻上。这里只做「并发地把缓存填热」，不改变打分口径 —— 落库、
+# 风控、升级闸门仍然调 score_news_sentiment，读到的就是预热好的缓存。
+# 关键约束：预热是**尽力而为**，它永远不能把盘前流程弄挂。所以单只失败只记数，
+# 整体超时直接放弃（不为几只慢票把 08:50 拖成 09:00），并且出口只有一个固定
+# 5 键的 dict，绝不向上抛。
+
+
+def _normalize_prewarm_codes(codes, instrument_types=None):
+    """把入参归一成 ``[(6 位代码, instrument_type)]``，去重且保持传入顺序。
+
+    代码可能是 ``600519`` / ``600519.SH`` / 混着来，先按**缓存键的同一规则**
+    （``split(".")[0].zfill(6)``）归一 —— 只有归一之后，「同一只只提交一次」
+    才成立，否则 600519 和 600519.SH 会在两个线程里各抓一次东财。
+    ``instrument_types`` 的键允许是 6 位代码，也允许是带后缀的原始代码。
+    """
+    if codes is None:
+        codes = ()
+    if isinstance(codes, str):        # 顺手接住 prewarm("600519") 这种写法
+        codes = (codes,)
+
+    pairs: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    for raw in codes:
+        text = str(raw).strip()
+        norm = text.split(".")[0].strip().zfill(6) if text else ""
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+
+        itype = None
+        if instrument_types is not None:
+            for key in (norm, raw, text):
+                try:
+                    value = instrument_types.get(key)
+                except Exception:   # 键不可哈希 / 不是 dict，当作查不到
+                    value = None
+                if value is not None:
+                    itype = value
+                    break
+        pairs.append((norm, itype))
+    return pairs
+
+
+def _prewarm_result(stats: dict, t0: float) -> dict:
+    """收口：算耗时、打日志、返回固定键名的结果（只有这一个出口）。"""
+    elapsed = time.time() - t0
+    result = {
+        "requested": int(stats.get("requested", 0)),
+        "scored": int(stats.get("scored", 0)),
+        "failed": int(stats.get("failed", 0)),
+        "timeout": int(stats.get("timeout", 0)),
+        "elapsed_s": round(elapsed, 2),
+    }
+    logger.info("新闻预热：请求 %d / 成功 %d / 失败 %d / 超时 %d，耗时 %.1fs",
+                result["requested"], result["scored"], result["failed"],
+                result["timeout"], result["elapsed_s"])
+    return result
+
+
+def prewarm(codes, instrument_types: dict | None = None, *,
+            max_workers: int = 4, timeout_s: float = 120.0) -> dict:
+    """并发预热一批标的的新闻情绪分（只填缓存，不改任何业务状态）。
+
+    参数
+    ----
+    codes : 可迭代的代码，``600519`` / ``600519.SH`` 都行；归一成 6 位后去重。
+    instrument_types : ``{code: 口径}``，键用 6 位或原始代码都能查到，查不到用 None。
+    max_workers : 线程数。东财抓取是 IO 等待，4 个并发足够；再大更容易被限流。
+    timeout_s : 整体超时。到点就放弃没跑完的，不为几只慢票拖住盘前流程。
+
+    Returns
+    -------
+    dict  ``{"requested", "scored", "failed", "timeout", "elapsed_s"}``
+    ``timeout`` 是**没等到结果**的只数（含还在队列里的），``requested`` 恒等于
+    ``scored + failed + timeout``。
+
+    永不抛异常：单只失败计 ``failed`` 继续跑，调度阶段出事就把没提交的计
+    ``failed``，超时把未完成的计 ``timeout``。
+    """
+    t0 = time.time()
+    stats = {"requested": 0, "scored": 0, "failed": 0, "timeout": 0}
+
+    try:
+        pairs = _normalize_prewarm_codes(codes, instrument_types)
+    except Exception as e:            # 入参是个坏迭代器之类，按空请求处理
+        logger.warning("新闻预热参数归一失败，按空请求处理: %s", e)
+        pairs = []
+
+    stats["requested"] = len(pairs)
+    if not pairs:
+        return _prewarm_result(stats, t0)
+
+    try:
+        workers = max(1, int(max_workers))
+    except (TypeError, ValueError):
+        workers = 1
+    try:
+        limit = max(0.0, float(timeout_s))
+    except (TypeError, ValueError):
+        limit = 120.0
+
+    futures: dict = {}
+    done: set = set()
+    not_done: set = set()
+    executor = None
+    try:
+        executor = ThreadPoolExecutor(max_workers=workers)
+        for code, itype in pairs:
+            # 每个归一后的代码只提交一次；refresh 走默认 False，命中缓存就直接返回
+            futures[executor.submit(score_news_sentiment, code, itype)] = code
+        done, not_done = wait(list(futures), timeout=limit)
+    except Exception as e:            # 线程池起不来 / 提交阶段炸了
+        logger.warning("新闻预热调度失败，未提交的按失败计: %s", e)
+        done = {f for f in futures if f.done()}
+        not_done = set(futures) - done
+    finally:
+        # 关键：wait=False。超时后慢线程继续跑完并写缓存（下次就命中了），
+        # 但调用方立刻拿到结果返回，不被它们拖住。
+        if executor is not None:
+            executor.shutdown(wait=False)
+
+    for fut in done:
+        try:
+            fut.result()
+        except Exception as e:
+            stats["failed"] += 1
+            logger.info("新闻预热失败 %s: %s", futures.get(fut, "?"), str(e)[:80])
+        else:
+            stats["scored"] += 1
+
+    stats["timeout"] = len(not_done)
+    stats["failed"] += len(pairs) - len(futures)   # 连提交都没成功的也算失败
+    return _prewarm_result(stats, t0)
 
 
 _news_cache: dict[str, tuple[list, float]] = {}  # symbol -> (headlines, ts)

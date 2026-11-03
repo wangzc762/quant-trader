@@ -440,6 +440,21 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     # 09:30 开盘，买入建议等于迟到一个开盘。4 路并发在本机 64 核/61G 上实测
     # 无 429、无串行化（4 只 476 秒），6 路可在 09:10 前收工。
     parallel = max(1, min(int(screening_cfg.get("analyze_parallel", 2) or 1), 8))
+
+    # ── 新闻预热：顺序打分 15 只要 30+ 秒，先并发把缓存填好 ──
+    # 放在分析循环之前、候选已定的位置；失败不影响主流程（缓存自然冷启动）。
+    try:
+        from backend.engine import news_sentiment as _ns
+        _warm_types = {}
+        for _c in all_stocks:
+            _k = _norm_code(_c)
+            _warm_types[_k] = (candidate_map.get(_k) or {}).get("instrument_type")
+        _warm = _ns.prewarm([_norm_code(c) for c in all_stocks], _warm_types,
+                            max_workers=max(1, min(4, parallel)), timeout_s=45)
+        logger.info(f"[{mode}] 新闻预热：{_warm}")
+    except Exception as e:
+        logger.info(f"[{mode}] 新闻预热跳过：{e}")
+
     if parallel <= 1 or len(all_stocks) <= 1:
         for code in all_stocks:
             _analyze_one(code)

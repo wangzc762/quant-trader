@@ -22,9 +22,16 @@ class BacktestEngine:
         self.positions: dict[str, dict] = {}
         self.nav_curve: list[dict] = []
         self.orders: list[dict] = []
-        self.universe: list[str] = [
-            str(c).split(".")[0].zfill(6) for c in config.get("universe", [])
-        ]
+        # 归一化后按首次出现顺序去重：同一标的的两种写法（600000 / 600000.SH）
+        # 会在每天的选股循环里把同一 (代码, 交易日) 算两遍 —— 多花一次 7 因子计算，
+        # 还可能把同一个代码重复塞进 pending_buys 白占 top_n 名额。
+        self.universe: list[str] = []
+        _seen: set[str] = set()
+        for c in config.get("universe", []):
+            symbol = str(c).split(".")[0].zfill(6)
+            if symbol not in _seen:
+                _seen.add(symbol)
+                self.universe.append(symbol)
         self.start_date: str = config["start_date"]
         self.end_date: str = config["end_date"]
 

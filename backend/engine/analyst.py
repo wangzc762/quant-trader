@@ -171,6 +171,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             base_url=llm_cfg["base_url"],
             api_key=llm_cfg["api_key"],
             default_headers=llm_cfg.get("extra_headers"),
+            # 深层合成这一步也必须有超时：SDK 默认可能等到 TCP 层放弃，
+            # 一只标的就能把整个盘前任务拖成 40 分钟。
+            timeout=llm_cfg.get("timeout_s"),
+            max_retries=0,
         )
         # TradingAgents-CN 自己取数、自己做技术分析，我们的八因子传不进去
         # （它只接收代码和日期）。但最终合成这一步是我们的 —— 把因子投票和
@@ -682,6 +686,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                               base_url=llm_cfg["base_url"],
                               api_key=llm_cfg["api_key"],
                               temperature=0.2, max_tokens=800,
+                              timeout=llm_cfg.get("timeout_s"), max_retries=0,
                               default_headers=llm_cfg.get("extra_headers"))
             _t0 = time.time()
             try:
@@ -806,13 +811,18 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
     attempts = [models[0]] * QUICK_LLM_RETRY + models[1:]
 
     last_err = ""
-    for i, model in enumerate(attempts):
+    idx = 0
+    while idx < len(attempts):
+        model = attempts[idx]
         t0 = time.time()
         try:
             from langchain_openai import ChatOpenAI
             llm = ChatOpenAI(model=model, base_url=llm_cfg["base_url"],
                              api_key=llm_cfg["api_key"], temperature=0.2,
                              max_tokens=800,
+                             # 显式超时 + 关掉 SDK 自己的重试：它一重试就是又一个
+                             # 完整超时周期，盘前任务会被单只标的拖死。
+                             timeout=llm_cfg.get("timeout_s"), max_retries=0,
                              default_headers=llm_cfg.get("extra_headers"))
             content = (llm.invoke(prompt).content or "").strip()
             _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
@@ -822,19 +832,36 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
             decision = _parse_json_obj(content)
             if decision.get("action") not in ("买入", "卖出", "持有"):
                 raise ValueError("模型未返回有效交易决策")
-            if i:
+            if idx:
                 logger.warning("[快速分析] LLM 第 %d/%d 次尝试成功（模型 %s）",
-                               i + 1, len(attempts), model)
+                               idx + 1, len(attempts), model)
             return decision, model, ""
         except Exception as e:
             last_err = str(e)[:200]
             _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
                         len(prompt), 0, False, last_err)
             logger.warning("[快速分析] LLM 第 %d/%d 次尝试失败（模型 %s）: %s",
-                           i + 1, len(attempts), model, str(e)[:120])
-            if i < len(attempts) - 1:
+                           idx + 1, len(attempts), model, str(e)[:120])
+            if _is_timeout_error(e):
+                # 超时说明这个模型当前就是慢/不可达，同一模型再试一次只是多等
+                # 一个超时周期 —— 直接跳到下一个不同的模型（通常是 fallback）。
+                nxt = idx + 1
+                while nxt < len(attempts) and attempts[nxt] == model:
+                    nxt += 1
+                idx = nxt
+                continue
+            if idx < len(attempts) - 1:
                 time.sleep(1.0)
+            idx += 1
     return None, "", last_err or "未知错误"
+
+
+def _is_timeout_error(err: Exception) -> bool:
+    """判断是不是「等太久」类错误（超时/连接被掐），这类错误重试同一模型没意义。"""
+    name = type(err).__name__.lower()
+    text = str(err)[:200].lower()
+    return ("timeout" in name or "timeout" in text or "timed out" in text
+            or "read timed out" in text or "connection reset" in text)
 
 
 def _parse_json_obj(text: str) -> dict:

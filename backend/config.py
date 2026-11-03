@@ -194,6 +194,9 @@ def get_llm_config() -> dict:
         "extra_headers": extra_headers,
         "max_debate_rounds": cfg.get("max_debate_rounds", 1),
         "max_risk_discuss_rounds": cfg.get("max_risk_discuss_rounds", 1),
+        # 单次调用超时。取不到就给 60 秒：宁可判失败换 fallback，也不让 SDK
+        # 按 TCP 默认超时把一只标的拖成十几分钟（盘前任务按只串行累加）。
+        "timeout_s": float(cfg.get("timeout_s") or 60),
     }
 
 
