@@ -58,7 +58,7 @@ def _run_cli(argv):
     return rc, out.getvalue(), err.getvalue()
 
 
-class _TempDirCase(unittest.TestCase):
+class _RepeatTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-repeat-")
 
@@ -169,7 +169,7 @@ class BuildConfigTest(unittest.TestCase):
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
-class CliTest(_TempDirCase):
+class CliTest(_RepeatTempDirCase):
     def setUp(self):
         super().setUp()
         self.codes_path = self.write_codes(CODES)
