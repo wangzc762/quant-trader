@@ -10,7 +10,9 @@
 1. 预热只针对「本次真的要算的行」：signals 已是 list 的旧行不预取 —— 否则
    上游算过的标的会被重新联网一遍，预热反而变慢；
 2. 预热失败不能传染：新闻/K 线接口不可用时照常算分、照常填满，只是慢一点；
-3. 顺序必须是「先预热、后并行」：并发段里再拉网络就失去这次改动的意义。
+3. 顺序必须是「先预热、后并行」：并发段里再拉网络就失去这次改动的意义；
+4. 预热只在 pending 非空时发生，并且留一行 info（只数 + 新闻/K 线只数 + 耗时），
+   失败时 warning 带口径与只数、不逐只刷屏。
 
 预热是延迟 import（`from backend.engine.news_sentiment import prewarm`），
 所以桩打在**源模块**上：`backend.engine.news_sentiment.prewarm` /
