@@ -1918,3 +1918,17 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 - 回归：`npm test` 110 pass / 0 fail；`npm run build` 3.13s；`audit3.js` 13 路由 × 模拟/实盘 × 390/1600 × 暗/亮 = **52 次整页加载 `issues 0`**。
 - 已知小缺口（下轮）：`ERROR` 这类命中在级别列，计数与跳转正确，但正文高亮不会画 `<mark>`（高亮只渲染正文）——下一轮把级别/时间列也纳入高亮，或给这类命中加「级别匹配」标记。
 - 下一轮优先级：①级别/时间列命中也要有视觉标记；②`/trade` 提醒块「已停用」与「已触发」在 390 下并排是否挤压（截图核对）；③给 `audit3.js` 加「实盘模式 + 错误注入」组合位。
+
+
+## 第 13 轮 · analyze（2026-11-03 10:2x）
+
+- 只读体检做完，三个结论：
+  1. **日志命中的视觉缺口**：`frontend/src/views/Logs.vue:110-111` 的时间/级别列是纯文本插值，只有正文（`:113/:115`）走 `highlightSegments`。上一轮把计数口径统一后，搜 `ERROR` 会正确显示「共 292 处」，但跳过去看不到任何 `<mark>`。修法：这两列也用 `highlightSegments` 渲染（`mark.hl` 样式已有）。
+  2. **对比度实测（WCAG，按 tokens 值算）**：亮色 `--qt-text-3 #8b95a7` 在卡片上 **3.02**、页面上 **2.79**；`--qt-down #12a05c` **3.38**；`--qt-warn #b8730b` **3.82**；`--qt-up #e5484d` **3.91** —— 都低于 AA 小字 4.5。暗色 `--qt-text-3 #6b7688` **3.98** 也低于 4.5。候选值已验算：亮色 `text-3 #5f6b7e`（页面 4.99 / 抬升 5.26）、`down/ok #0b7f47`（卡片 5.07 / 页面 4.69）、`up #c8393e`（页面 4.73）、`warn #9a5f06`（页面 4.84）；暗色 `text-3 #7b8799`（卡片 5.02 / 抬升 4.74）。
+  3. **到价提醒 390 布局已合格**：注入 3 条（待触发/已触发/已停用）后 390 与 1600 都 `docW==视口`，标签宽 50px、不挤压 —— 该项不用改。
+- 本轮拆分（3 路 + 我串行）：
+  - 我 · `frontend/src/styles/tokens.css` · 上面 5 个颜色替换（只动值、不动变量名；亮暗两套各自替换），改完用探针在 `/stats`、`/signals`、`/screening` 上实测文字与卡片对比度。
+  - W1 · `frontend/src/views/Logs.vue` · 时间/级别列走 `highlightSegments`；顺手把 `.search-miss .load-earlier` 在 ≤640 下抬到 34px 高。
+  - W2 · `frontend/src/components/ErrorBoundary.vue` + `frontend/src/views/Trade.vue` · `.eb-btn-sm` 与 `.alert-err button` 在 ≤640 下高度 ≥34px（两个文件互不重叠，W1 不碰）。
+  - W3（只读数）· 390 下全站可点元素尺寸清单 · 输出 <34px 的元素（排除图表 chip、纯文本链接），供下一轮挑。
+- 验收口径：`npm test`、`npm run build`、部署 8090，`audit3.js` 52 次加载 `issues 0`，再用 `contrast13.js` 复测五个颜色在亮/暗两套的真实对比度。
