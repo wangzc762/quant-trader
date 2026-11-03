@@ -349,8 +349,14 @@ _CACHE_TTL = 3600                     # K 线缓存有效期（秒）
 
 def prefetch_bars(codes: list[str], start_date: str, end_date: str,
                   instrument_type: str | None = None):
-    """回测前预取K线，用扩展日期范围覆盖指标前置窗口。"""
+    """回测前预取K线，用扩展日期范围覆盖指标前置窗口。
+
+    2026-11-03 实测：串行预取 20 只冷标的要 6s，而预热的意义就是把联网成本
+    提前摊掉——串行反而让「先预热、再并行」比「直接并行」更慢。这里按 4 路
+    并发取数；失败只影响该只（异常吞掉并记 debug），不拖垮整批。
+    """
     import time
+    from concurrent.futures import ThreadPoolExecutor
     global _ak_consecutive_fails
     _ak_consecutive_fails = 0
     # 起止日可能落在非交易日，缓存覆盖判断留 7 天容差
@@ -363,23 +369,50 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         return (str(df["date"].iloc[0]) <= start_slack
                 and str(df["date"].iloc[-1]) >= end_slack)
 
-    hits = 0
+    # 去重保序：同一标的写两种代码（510300 / 510300.SH）不该取两遍
+    symbols: list[str] = []
+    seen: set[str] = set()
     for code in codes:
         symbol = str(code).split(".")[0].zfill(6)
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        symbols.append(symbol)
+
+    stats = {"hit": 0, "db": 0, "net": 0}
+
+    def _one(symbol: str) -> str:
         cached = _bars_cache.get(symbol)
         if cached and _covers(cached[0]):
-            continue
+            return "hit"
         # 读库：回测/IC 跑的是历史区间，多半已经落过库
-        db_df = bar_store.load_bars(symbol)
+        try:
+            db_df = bar_store.load_bars(symbol)
+        except Exception as e:  # 库抖动不该挡住后面联网补
+            logger.debug("预取读库失败 %s: %s", symbol, str(e)[:80])
+            db_df = None
         if _covers(db_df):
             _bars_cache[symbol] = (db_df, time.time())
-            hits += 1
-            continue
+            return "db"
         _bars_cache.pop(symbol, None)
-        _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
+        try:
+            _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
+        except Exception as e:
+            logger.debug("预取联网失败 %s: %s", symbol, str(e)[:80])
+            return "fail"
         time.sleep(0.05)
-    if hits:
-        logger.info("K线预取：%d/%d 只直接读库，未联网", hits, len(codes))
+        return "net"
+
+    workers = max(1, min(4, len(symbols)))
+    if workers == 1:
+        results = [_one(s) for s in symbols]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_one, symbols))
+    for r in results:
+        if r in stats:
+            stats[r] += 1
+    logger.info("K线预取：%d 只直接读库命中，%d 只联网补齐", stats["db"] + stats["hit"], stats["net"])
 
 
 def _etf_hist_preferred(symbol: str, start_fmt: str, end_fmt: str):
