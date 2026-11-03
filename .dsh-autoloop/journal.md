@@ -2662,3 +2662,20 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 3. ETF 资金流扩量（成分股指标入庠）与退市缺口清单（长期挂着）。
 4. `--limit` 抽样偏差应写进脚本帮助文本或直接加 `--sample-seed` 随机抽样，避免下一次再踩。
 
+## 第 37 轮 · analyze（2026-11-03 20:18–20:26）条件式时间止损、抽样偏差修复与 LLM 用量可见性
+
+**本轮只读诊断**
+
+1. **上一轮留下的明确线索**：`h=0` 的 48 笔里，`≥90 天`的 13 笔贡献 81% 的盈利（+34,677），而 `60-90 天`桶 7 笔、胜率 14.3%、均 −4.15%（−6,858）。这两件事不矛盾：**能走到 90 天以上的盈利头寸要留，卡在 60-90 天还在亏的头寸要砍**。硬性 `max_hold_days` 同时做了这两件事（连盈利的一起砍），所以全池腰斩；条件式时间止损只做第二件。
+2. **抽样偏差**：`backtest_sweep --limit` 截文件序（按 K 线根数降序），上一轮 16 格网格实际跑的是「历史最长的大市值」，结论与全池相反。脚本需要真正的确定性抽样参数。
+3. **AI 侧可见性缺口**：Mongo `token_usage` 只有 95 行，全部落在 2026-11-03 02:38–07:20 UTC（A/B 脚本 + 少量 fast_quick）；`scene` 只有 `ab_fast_quick/ab_replay/fast_quick/fast_second/fast_second_skipped`，**没有一条 `deep_signal`**。深度分析是盘前最贵的一步（历史读数 1089s 的瓶颈），但 `analyst.py:201` 的 `_record_llm(..., "deep_signal", ...)` 在真实盘前里没有留下行——要么深度分析没被调用，要么写库静默失败（`_record_llm` 的异常只打 debug）。两种都必须能当场分辨。
+4. **不做**：不改 `max_hold_days` 默认（已定 0）、不调 0.60、不碰风控参数。LLM 提示词的 A/B 仍卡在「样本全是 HOLD」上，本轮不动提示词语义。
+
+**本轮要做（3 路，文件不相交）**
+
+- **worker-a · `backend/engine/backtest.py` + `backend/tests/test_backtest_rotation.py`** · 新增 `rotation.stop_losers_after_days`：持有 ≥N 个自然日**且当前浮亏**（`pnl_pct < 0`）才排队卖出，reason `浮亏到期 Nd`；与 `max_hold_days` 共存时先判 `max_hold_days`（无条件），再判条件式；`_count_exit_reasons` 的 labels 加 `浮亏到期`；默认（两个都 0）逐字节不变；测试 ≥12 条（盈利的到 N 天不卖、亏损的满 N 天卖、两个规则同时开时的优先级、止损优先于两个时间规则、非法配置、关闭不变性）。
+- **worker-b · `backend/scripts/backtest_sweep.py` + 测试** · 新增 `--sample-size N` 与 `--sample-seed S`：先对代码清单排序（`sorted`），再用 `random.Random(seed).sample(codes, N)` 抽样后再排序，保证「同 seed + 同清单 = 同抽样」；`--limit` 保留但 `--help` 与 stderr 明确警告「截文件序，不是抽样」；抽样后与 `--filter-type` 的顺序写清楚（建议 filter → sample → sort）。测试 ≥8 条新增（同 seed 可复现、不同 seed 不同、N 大于清单长度返回全部或报错二选一并钉住、抽样结果排序稳定、filter+sample 组合）。
+- **worker-c · 新建 `backend/scripts/llm_usage_report.py` + 测试** · 只读 CLI：从 Mongo `token_usage` 汇总 `by_scene/by_model/by_day`（复用 `backend/engine/llm_usage.summarize`），额外输出每个 scene 的 `prompt_chars` 均值/分位、`sections` 六段平均占比、失败数、平均延迟；支持 `--days N`（默认 7）、`--json`、`--quiet`；输出要能直接回答「深度分析有没有被记、占多少 token」。纯函数与 IO 分离，测试 ≥10 条（空库、单 scene、跨天、sections 缺失、失败计数、days 过滤边界）。
+
+**下一轮优先级（滚动）**：①条件式时间止损的全池验证（`stop_losers_after_days` ∈ {45,60,75}）；②规范引擎重跑四窗口拆池/逐年（仍欠）；③深度分析 usage 真机核对；④ETF 资金流扩量；⑤退市缺口清单。
+
