@@ -21,8 +21,13 @@ _ETF_TYPE_NAMES = ("etf_broad", "etf_strategy", "etf_sector")
 # 选股算一遍、分析又算一遍，回测同一天也会被多轮任务反复调用；而
 # `evaluate_symbol` 的结果只由入参决定，同一交易日内不会变。TTL 放在模块级
 # 是为了让测试能直接压到 0 来验证失效逻辑（见 backend/tests/test_eval_cache.py）。
-_EVAL_CACHE: dict[tuple, tuple[float, dict]] = {}
+# 每条存 (写入时刻, 该条该用的 TTL, 结果)：TTL 因日期而异，读取时必须按写入时
+# 记下的那份判断，否则历史日期会被「45 秒」误伤。
+_EVAL_CACHE: dict[tuple, tuple[float, float, dict]] = {}
 _EVAL_CACHE_TTL = 45.0
+# 历史日期的因子结果不会再变：`factor_ic` 每天要对滚动窗口里 20–56 个历史日期
+# 重算同一批标的，统一 45 秒等于每天从头算一遍，所以历史日期单独给 6 小时。
+_EVAL_CACHE_TTL_HIST = 21600.0
 # 单条结果序列化后约 1KB；回测会按「代码×日期」铺开，必须设硬上限。
 _EVAL_CACHE_MAX = 5000
 
@@ -30,6 +35,26 @@ _EVAL_CACHE_MAX = 5000
 def clear_eval_cache() -> None:
     """清空评估缓存（测试、以及「刚改完因子权重需要立刻重算」的场景用）。"""
     _EVAL_CACHE.clear()
+
+
+def _cache_ttl(as_of_date: str | None) -> float:
+    """按 `as_of_date` 选这条缓存该用多长的 TTL（秒）。
+
+    - 无日期（实时口径）或当天/未来：45 秒 —— 盘中数据随时在变，不能拿旧结果；
+    - 早于今天：6 小时 —— 历史日期的因子值已定死，重算结果完全一样。
+
+    日期串解析失败按短 TTL 处理，不抛异常：调用方传了脏数据不该把整条评估链路
+    打挂，只是享受不到长缓存而已。
+    """
+    if not as_of_date:
+        return _EVAL_CACHE_TTL
+    try:
+        day = datetime.strptime(str(as_of_date).strip()[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return _EVAL_CACHE_TTL
+    if day < datetime.now().date():
+        return _EVAL_CACHE_TTL_HIST
+    return _EVAL_CACHE_TTL
 
 
 def _is_etf_type(instrument_type: str | None) -> bool:
@@ -153,7 +178,8 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     """`_evaluate_symbol_uncached` 的进程内 TTL 缓存包装。
 
     缓存键只取「代码(归一成 6 位) + 口径 + 日期」：这三样相同，结果必然相同；
-    日期不同必须分开（回测要按天重放，不能拿今天的分数算昨天）。
+    日期不同必须分开（回测要按天重放，不能拿今天的分数算昨天）。TTL 按日期
+    分档，见 `_cache_ttl`：历史日期 6 小时，当天/无日期 45 秒。
 
     命中与未命中都给调用方一份独立的 dict（`copy.deepcopy`）：调用方习惯就地
     加工结果（补字段、改 signals），共享同一份对象会把缓存改脏 —— 下一次调用
@@ -162,21 +188,22 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     key = (str(code).split(".")[0].zfill(6), instrument_type or "", as_of_date or "")
     entry = _EVAL_CACHE.get(key)
     if entry is not None:
-        ts, cached = entry
-        if time.monotonic() - ts < _EVAL_CACHE_TTL:
+        ts, ttl, cached = entry
+        # 按写入时记下的 TTL 判断：历史日期 6 小时，当天/实时 45 秒。
+        if time.monotonic() - ts < ttl:
             logger.debug("evaluate_symbol 缓存命中 %s", key)
             return copy.deepcopy(cached)
 
     result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
-    entry = (time.monotonic(), copy.deepcopy(result))
+    entry = (time.monotonic(), _cache_ttl(as_of_date), copy.deepcopy(result))
     _EVAL_CACHE[key] = entry
     if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
         # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
         # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
         now = time.monotonic()
-        for k, (ts, _v) in list(_EVAL_CACHE.items()):
-            if now - ts >= _EVAL_CACHE_TTL:
+        for k, (ts, ttl, _v) in list(_EVAL_CACHE.items()):
+            if now - ts >= ttl:
                 del _EVAL_CACHE[k]
         if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
             _EVAL_CACHE.clear()

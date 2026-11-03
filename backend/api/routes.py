@@ -1547,6 +1547,21 @@ async def metrics_stats():
     return stats()
 
 
+@router.get("/llm/usage")
+async def llm_usage_stats(days: int = 7):
+    """LLM 调用用量：按场景/模型聚合 + 最近失败。（只读）
+
+    days 夹到 1–90：0/负数按 1 天算，超大窗口按 90 天算，别的非法值退回 7。
+    这里不能用 ``days or 7`` —— 0 是合法输入，会被 falsy 短路成 7。
+    """
+    from backend.engine.llm_usage import summarize
+    try:
+        d = int(days) if days is not None else 7
+    except (TypeError, ValueError):
+        d = 7
+    return summarize(days=max(1, min(d, 90)))
+
+
 @router.post("/metrics/backfill")
 async def metrics_backfill(body: dict | None = None):
     """回填历史指标。回测的资金流因子需要历史才能生效。

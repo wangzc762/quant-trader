@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 COLL = "token_usage"
 CHARS_PER_TOKEN = 1.6          # 中文为主的经验值：约 1.6 字符 = 1 token
+UNKNOWN_GROUP = "(unknown)"    # by_scene / by_model 中空 key 的展示名
+FAILURES_LIMIT = 20            # failures 最多返回多少条（最近的在最前）
 
 # 聚合文档的固定字段。extra 不允许覆盖这些键，否则统计口径会被调用方污染。
 _RESERVED_FIELDS = frozenset({
@@ -79,6 +81,129 @@ def _as_int(value) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _as_text(value) -> str:
+    """尽力转字符串，供报表/JSON 输出使用。
+
+    ``created_at`` 正常是 UTC ISO 字符串，但历史数据或别的写入方可能存
+    BSON datetime；直接返回 datetime 会让接口序列化失败，所以统一转 ISO。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="milliseconds")
+    return str(value)
+
+
+def _group_key(value) -> str:
+    """``by_scene`` / ``by_model`` 的分组键：空值统一归到 ``"(unknown)"``。"""
+    key = _as_text(value)
+    return key if key else UNKNOWN_GROUP
+
+
+def _round_half_up(value: float) -> int:
+    """四舍五入取整。
+
+    Python 内置 ``round`` 是「银行家舍入」（2.5 → 2），报表口径要求
+    2.5 → 3，所以显式 +0.5 再截断；延迟非负，int() 截断等价于向下取整。
+    """
+    if value <= 0:
+        return 0
+    return int(value + 0.5)
+
+
+def _new_group() -> dict:
+    """``by_scene`` / ``by_model`` 的累加器。
+
+    ``latency_sum`` 只是中间态，输出前换成 ``latency_ms_avg`` 并剔除。
+    """
+    return {
+        "n": 0,
+        "ok": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_sum": 0,
+    }
+
+
+def _add_to_group(groups: dict, name: str, n: int, ok: int,
+                  prompt_tokens: int, completion_tokens: int,
+                  total_tokens: int, latency_sum: int) -> None:
+    """把一个聚合行累加进 ``by_scene`` / ``by_model`` 的对应分组。"""
+    bucket = groups.get(name)
+    if bucket is None:
+        bucket = groups[name] = _new_group()
+    bucket["n"] += n
+    bucket["ok"] += ok
+    bucket["prompt_tokens"] += prompt_tokens
+    bucket["completion_tokens"] += completion_tokens
+    bucket["total_tokens"] += total_tokens
+    bucket["latency_sum"] += latency_sum
+
+
+def _finalize_groups(groups: dict) -> dict:
+    """把累加器转成对外的 ``by_scene`` / ``by_model`` 结构。"""
+    result: dict = {}
+    for name, bucket in groups.items():
+        n = bucket["n"]
+        # 防御脏数据：ok 条数不可能多过总条数，否则 failed 会变负数。
+        ok = min(bucket["ok"], n)
+        result[name] = {
+            "n": n,
+            "ok": ok,
+            "failed": n - ok,
+            "prompt_tokens": bucket["prompt_tokens"],
+            "completion_tokens": bucket["completion_tokens"],
+            "total_tokens": bucket["total_tokens"],
+            "latency_ms_avg": (_round_half_up(bucket["latency_sum"] / n)
+                               if n else 0),
+        }
+    return result
+
+
+def _recent_failures(db, since: str) -> list[dict]:
+    """最近 ``FAILURES_LIMIT`` 条失败调用（``ok=False``），按时间倒序。
+
+    单独 try/except：失败明细查不出来时只返回空列表，不能连带把
+    ``rows`` / ``total`` / ``by_*`` 一起作废。
+    """
+    try:
+        cursor = db[COLL].find({"ok": False,
+                                "created_at": {"$gte": since}})
+        # 优先让 Mongo 排序并在库里截断；喂进来的假对象没有链式 API 时退化。
+        try:
+            cursor = cursor.sort("created_at", -1).limit(FAILURES_LIMIT)
+        except AttributeError:
+            pass
+        docs = list(cursor)
+    except Exception as e:
+        logger.debug("token_usage 失败明细查询失败（已忽略）: %s: %s",
+                     type(e).__name__, e)
+        return []
+
+    failures: list[dict] = []
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        # 查询条件已过滤，这里再兜一次：缺 ok 字段的脏文档不算失败。
+        if doc.get("ok") is not False:
+            continue
+        failures.append({
+            "model": _as_text(doc.get("model")),
+            "scene": _as_text(doc.get("scene")),
+            "latency_ms": _as_int(doc.get("latency_ms")),
+            "error": (None if doc.get("error") is None
+                      else _as_text(doc.get("error"))),
+            "created_at": _as_text(doc.get("created_at")),
+        })
+    # 兜底排序：不依赖驱动/假对象的排序是否可靠（created_at 是 ISO 字符串，
+    # 字典序即时间序），再按上限截断，保证「最近 N 条、时间倒序」。
+    failures.sort(key=lambda item: item["created_at"], reverse=True)
+    return failures[:FAILURES_LIMIT]
 
 
 def record(model: str, provider: str, scene: str, latency_ms: int,
@@ -143,17 +268,38 @@ def summarize(days: int = 7) -> dict:
     """按 ``model + scene`` 聚合最近 ``days`` 天的调用情况。
 
     Returns:
-        ``{"rows": [...], "total": {...}, "days": days}``；每行及 ``total``
-        含 ``n`` / ``prompt_tokens`` / ``completion_tokens`` / ``total_tokens``
-        / ``avg_latency_ms`` / ``ok_rate``。Mongo 不可用或聚合失败时返回
-        ``{"rows": [], "total": {}, "days": days, "error": "..."}``，不抛异常。
+        固定结构 ``{"days", "rows", "total", "by_scene", "by_model",
+        "failures"}``：
+
+        - ``rows`` / ``total``：历史字段不变，按 ``model + scene`` 聚合，
+          含 ``n`` / ``prompt_tokens`` / ``completion_tokens`` /
+          ``total_tokens`` / ``avg_latency_ms`` / ``ok_rate``。
+        - ``by_scene`` / ``by_model``：按 scene / model 归并，每组含
+          ``n`` / ``ok`` / ``failed`` / ``prompt_tokens`` /
+          ``completion_tokens`` / ``total_tokens`` / ``latency_ms_avg``；
+          空 key 记为 ``"(unknown)"``，``latency_ms_avg`` 四舍五入取整。
+        - ``failures``：最近 ``FAILURES_LIMIT`` 条 ``ok=False`` 的记录，
+          含 ``model`` / ``scene`` / ``latency_ms`` / ``error`` /
+          ``created_at``，按 ``created_at`` 倒序。
+
+        Mongo 不可用或聚合失败时不抛异常：返回 ``error``，且
+        ``rows=[]`` / ``total={}`` / ``by_scene={}`` / ``by_model={}`` /
+        ``failures=[]``，方便调用方统一处理。
     """
     try:
         days = max(1, int(days))
     except (TypeError, ValueError):
         days = 7
 
-    out: dict = {"rows": [], "total": {}, "days": days}
+    # 先把结构补全：任何提前 return / 异常路径都天然带齐空聚合字段。
+    out: dict = {
+        "days": days,
+        "rows": [],
+        "total": {},
+        "by_scene": {},
+        "by_model": {},
+        "failures": [],
+    }
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
         timespec="milliseconds")
 
@@ -180,6 +326,8 @@ def summarize(days: int = 7) -> dict:
         ]
 
         rows: list[dict] = []
+        by_scene: dict = {}
+        by_model: dict = {}
         total_n = 0
         total_prompt = 0
         total_completion = 0
@@ -189,6 +337,9 @@ def summarize(days: int = 7) -> dict:
 
         for item in db[COLL].aggregate(pipeline):
             group = item.get("_id") or {}
+            # rows 里的 model/scene 保持原样（历史字段不变），分组 key 另行归一化。
+            scene_key = _group_key(group.get("scene"))
+            model_key = _group_key(group.get("model"))
             n = _as_int(item.get("n"))
             prompt_tokens = _as_int(item.get("prompt_tokens"))
             completion_tokens = _as_int(item.get("completion_tokens"))
@@ -217,6 +368,12 @@ def summarize(days: int = 7) -> dict:
             total_latency += latency_sum
             total_ok += ok_count
 
+            # by_scene / by_model 在已按 model+scene 聚合的行上再归并一层：
+            # 口径与 rows 完全一致，不用额外的 Mongo 往返。
+            for groups, name in ((by_scene, scene_key), (by_model, model_key)):
+                _add_to_group(groups, name, n, ok_count, prompt_tokens,
+                              completion_tokens, tokens, latency_sum)
+
         out["rows"] = rows
         out["total"] = {
             "n": total_n,
@@ -226,10 +383,17 @@ def summarize(days: int = 7) -> dict:
             "avg_latency_ms": round(total_latency / total_n, 1) if total_n else 0.0,
             "ok_rate": round(total_ok / total_n, 4) if total_n else 0.0,
         }
+        out["by_scene"] = _finalize_groups(by_scene)
+        out["by_model"] = _finalize_groups(by_model)
+        # 失败明细单独查：这一块挂了也只丢 failures，不动上面的聚合结果。
+        out["failures"] = _recent_failures(db, since)
         return out
     except Exception as e:
         logger.debug("token_usage 聚合失败（已忽略）: %s: %s", type(e).__name__, e)
         out["rows"] = []
         out["total"] = {}
+        out["by_scene"] = {}
+        out["by_model"] = {}
+        out["failures"] = []
         out["error"] = f"{type(e).__name__}: {e}"
         return out

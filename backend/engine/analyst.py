@@ -553,6 +553,49 @@ def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
     return "".join(parts) + _review_calibration()
 
 
+def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict):
+    """第二模型独立再判一次，返回 ``(Action | None, 正文)``。
+
+    「调用 + 解析 + 记账」放在一处，保证每次调用只写**一条** ``token_usage``，
+    且失败时把真实原因写进 ``error``。原来空正文会落成
+    ``ok=False, error=None, completion_chars=0``，外层 except 不触发 ——
+    投票被静默跳过，事后查不到任何失败原因。
+
+    四种情况：
+    - invoke 抛异常：记 ``ok=False`` + 异常文本，原样 ``raise``；
+    - 空正文（网关 200 + 空 body）：记 ``ok=False`` +「模型返回空正文」，
+      再抛 ``ValueError`` 让调用方打 warning；
+    - 正文非空但 JSON 解析失败 / action 非法：记 ``ok=False`` +
+      「解析失败：无有效交易决策」，再抛 ``ValueError``；
+    - 成功：记 ``ok=True``（``error`` 不传）。
+
+    延迟一律从 invoke 之前的 ``_t0`` 算起，即真实调用耗时。
+    """
+    model = llm_cfg.get("quick_model2") or ""
+    prompt_chars = len(prompt)
+    _t0 = time.time()
+    try:
+        content = (llm2.invoke(prompt).content or "").strip()
+    except Exception as e:
+        _record_llm(model, llm_cfg, "fast_second",
+                    (time.time() - _t0) * 1000, prompt_chars, 0, False,
+                    str(e)[:200])
+        raise
+    latency_ms = (time.time() - _t0) * 1000
+    if not content:
+        _record_llm(model, llm_cfg, "fast_second", latency_ms,
+                    prompt_chars, 0, False, "模型返回空正文")
+        raise ValueError("模型返回空正文")
+    action = action_map.get(str(_parse_json_obj(content).get("action", "")), None)
+    if action is None:
+        _record_llm(model, llm_cfg, "fast_second", latency_ms,
+                    prompt_chars, len(content), False, "解析失败：无有效交易决策")
+        raise ValueError("解析失败：无有效交易决策")
+    _record_llm(model, llm_cfg, "fast_second", latency_ms,
+                prompt_chars, len(content), True)
+    return action, content
+
+
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                        instrument_type: Optional[str] = None) -> Signal:
     """快速分析：跳过多智能体辩论，用已有的技术/新闻/资金流信号做一次 LLM 合成。
@@ -688,26 +731,14 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                               temperature=0.2, max_tokens=800,
                               timeout=llm_cfg.get("timeout_s"), max_retries=0,
                               default_headers=llm_cfg.get("extra_headers"))
-            _t0 = time.time()
-            try:
-                _content2 = (llm2.invoke(prompt).content or "").strip()
-                _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second",
-                            (time.time() - _t0) * 1000, len(prompt), len(_content2),
-                            bool(_content2))
-            except Exception:
-                _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second",
-                            (time.time() - _t0) * 1000, len(prompt), 0, False, "invoke 异常")
-                raise
-            decision2 = _parse_json_obj(_content2)
-            a2 = action_map.get(str(decision2.get("action", "")), None)
-            if a2 is not None:
-                if a2 == action:
-                    confidence = min(confidence + 0.05, 1.0)
-                    reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
-                else:
-                    confidence = max(confidence - 0.10, 0.05)
-                    reasoning += (f"（第二模型 {llm_cfg['quick_model2']} "
-                                  f"判「{a2.value}」，分歧 -0.10）")
+            a2, _ = _second_opinion(llm2, prompt, llm_cfg, action_map)
+            if a2 == action:
+                confidence = min(confidence + 0.05, 1.0)
+                reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
+            else:
+                confidence = max(confidence - 0.10, 0.05)
+                reasoning += (f"（第二模型 {llm_cfg['quick_model2']} "
+                              f"判「{a2.value}」，分歧 -0.10）")
         except Exception as e:
             logger.warning("[快速分析] %s 第二模型失败（不影响结果）: %s",
                            code, str(e)[:120])
