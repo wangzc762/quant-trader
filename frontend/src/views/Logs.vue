@@ -221,7 +221,11 @@ const hitLines = computed(() => {
   const lines = displayLines.value
   const out = []
   for (let i = 0; i < lines.length; i++) {
-    if (lineBody(lines[i]).toLowerCase().includes(needle)) out.push(i)
+    // 与 filteredLines 同一口径：时间/级别/正文都算匹配。
+    // 否则搜「ERROR」会先筛出级别为 ERROR 的行、这里却算 0 处，两边自相矛盾。
+    const l = lines[i]
+    const text = (l.parsed ? '' : '') + (l.raw || '') + ' ' + lineBody(l)
+    if (text.toLowerCase().includes(needle)) out.push(i)
   }
   return out
 })
