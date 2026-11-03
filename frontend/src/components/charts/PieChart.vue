@@ -39,7 +39,7 @@ const option = computed(() => {
       trigger: 'item',
       // tooltip 是渲染在组件 DOM 内的 HTML，可以吃 CSS 变量；画布里的 var() 无效。
       backgroundColor: 'var(--qt-bg-elev)',
-      borderColor: 'color-mix(in srgb, var(--qt-accent) 20%, transparent)',
+      borderColor: `${c.accent}33`,
       textStyle: { color: 'var(--qt-text-2)', fontFamily: 'DM Mono', fontSize: 12 },
       formatter: ({ name, value, percent }) =>
         `<div style="font-size:11px;color:var(--qt-text-3)">${name}</div>

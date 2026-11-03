@@ -602,7 +602,7 @@ const dayPnlOption = computed(() => ({
     barMaxWidth: 16,
     markLine: {
       silent: true, symbol: 'none',
-      data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
+      data: [{ yAxis: 0, lineStyle: { color: `${pal.value.accent}4D`, type: 'dashed', width: 1 } }]
     }
   }]
 }))
@@ -623,7 +623,7 @@ const dayPnlPctOption = computed(() => ({
     barMaxWidth: 16,
     markLine: {
       silent: true, symbol: 'none',
-      data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
+      data: [{ yAxis: 0, lineStyle: { color: `${pal.value.accent}4D`, type: 'dashed', width: 1 } }]
     }
   }]
 }))
@@ -653,7 +653,7 @@ const cumPnlOption = computed(() => {
       },
       markLine: {
         silent: true, symbol: 'none',
-        data: [{ yAxis: 0, lineStyle: { color: 'color-mix(in srgb, var(--qt-accent) 30%, transparent)', type: 'dashed', width: 1 } }]
+        data: [{ yAxis: 0, lineStyle: { color: `${pal.value.accent}4D`, type: 'dashed', width: 1 } }]
       }
     }]
   }

@@ -273,7 +273,7 @@ QT_CODE_VERSION=$(git rev-parse --short HEAD) docker compose up -d --no-deps qua
 
 - 只重建前端就**只** build/up `quant-frontend`；动了 `backend/` 要同时处理 `quant-backend`（`HANDOFF.md:591`–`594`）。
 - `--no-deps` 必须留着，否则可能把 mongo / backend 一起滚动重启，交易时段别这么干。
-- `QT_CODE_VERSION` 只被 `quant-backend` 消费（`docker-compose.yml:17`–`20` 的 build args），`frontend/Dockerfile` 里**没有** `ARG QT_CODE_VERSION` —— 对前端而言它是无害的空转，不要指望它给前端打版本戳。版本号展示在 `/tasks` 页的后端台账（`TaskCenter.vue:78`）。
+- `QT_CODE_VERSION` 由 `quant-backend` 消费（`docker-compose.yml:17`–`20` 的 build args）；前端 Dockerfile 已声明 `ARG QT_CODE_VERSION` 并写入 `org.opencontainers.image.version` 标签，`docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' quant-frontend` 可核对。版本号展示在 `/tasks` 页的后端台账（`TaskCenter.vue:78`）。
 - 前端镜像结构：`frontend/Dockerfile` 多阶段，`node:20-alpine` 里 `npm run build`，产物 `/app/dist` 拷进 `nginx:1.27-alpine`，`nginx.conf` 覆盖 `conf.d/default.conf`（`frontend/Dockerfile:1`–`11`）。所以**改了 `nginx.conf` 必须重建镜像**，`docker compose restart` 不会重新 COPY。
 
 ### 6.3 验证

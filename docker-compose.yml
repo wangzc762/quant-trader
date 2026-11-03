@@ -127,6 +127,8 @@ services:
     build:
       context: frontend
       dockerfile: Dockerfile
+      args:
+        QT_CODE_VERSION: ${QT_CODE_VERSION:-unknown}
     container_name: quant-frontend
     restart: unless-stopped
     ports:

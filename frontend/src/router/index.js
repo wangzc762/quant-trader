@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-export default createRouter({
+const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/',           component: () => import('../views/Dashboard.vue'), meta: { title: '总览' } },
@@ -21,3 +21,19 @@ export default createRouter({
     { path: '/:pathMatch(.*)*', component: () => import('../views/NotFound.vue'), meta: { title: '页面不存在' } },
   ]
 })
+
+// 发版后旧 index.html 可能指向已删除的 assets：动态 import 会 404，页面就停在白屏。
+// 这里只处理「chunk 拉不到」，自动刷新一次（20 秒内不重复刷，避免死循环）。
+router.onError((err, to) => {
+  const msg = String(err && err.message ? err.message : err)
+  if (!/dynamically imported module|Importing a module script failed|Loading chunk/i.test(msg)) return
+  let last = 0
+  try { last = Number(sessionStorage.getItem('qt.reloadAt') || 0) } catch (e) {}
+  if (Date.now() - last < 20000) return
+  try { sessionStorage.setItem('qt.reloadAt', String(Date.now())) } catch (e) {}
+  const target = (to && to.fullPath) || (location.pathname + location.search)
+  console.warn('[router] 资源已更新，自动刷新一次：', target)
+  location.replace(target)
+})
+
+export default router

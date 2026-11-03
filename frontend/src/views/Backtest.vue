@@ -282,15 +282,15 @@
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th class="hide-xs">区间</th><th class="c-opt">标的数</th><th>总收益</th><th class="hide-xs">最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
+          <thead><tr><th data-tip="勾选 2~4 次回测进行净值曲线对比"></th><th>时间</th><th class="hide-sm">区间</th><th class="c-opt">标的数</th><th>总收益</th><th class="hide-sm">最大回撤</th><th class="c-opt">夏普</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in history" :key="h.task_id">
               <td><input type="checkbox" class="cmp-check" :checked="compareSel.includes(h.task_id)" @change="toggleCompare(h.task_id)" /></td>
               <td class="mono">{{ fmtShort(h.created_at) }}</td>
-              <td class="mono hide-xs">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
+              <td class="mono hide-sm">{{ fmtRange(h.config?.start_date, h.config?.end_date) }}</td>
               <td class="c-opt">{{ h.config?.universe?.length || 0 }}</td>
               <td class="mono" :class="(h.metrics?.total_return||0) >= 0 ? 'c-up' : 'c-down'">{{ fmtPct(h.metrics?.total_return / 100) }}</td>
-              <td class="mono hide-xs">{{ fmtPct(h.metrics?.max_drawdown / 100) }}</td>
+              <td class="mono hide-sm">{{ fmtPct(h.metrics?.max_drawdown / 100) }}</td>
               <td class="mono c-opt">{{ h.metrics?.sharpe }}</td>
               <td><button class="btn btn-ghost btn-sm" @click="loadResult(h.task_id)">查看</button></td>
             </tr>
