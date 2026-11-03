@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -30,11 +31,16 @@ _EVAL_CACHE_TTL = 45.0
 _EVAL_CACHE_TTL_HIST = 21600.0
 # 单条结果序列化后约 1KB；回测会按「代码×日期」铺开，必须设硬上限。
 _EVAL_CACHE_MAX = 5000
+# 选股复核池现在是 4 路并发调 evaluate_symbol，写入与淘汰必须串起来：
+# 两个线程同时淘汰同一批过期键时，`del` 会抛 KeyError，那只会让该行复核失败、
+# 下一轮重算 —— 不致命，但没必要。锁只包住写/淘汰，计算依然在锁外并行。
+_EVAL_CACHE_LOCK = threading.Lock()
 
 
 def clear_eval_cache() -> None:
     """清空评估缓存（测试、以及「刚改完因子权重需要立刻重算」的场景用）。"""
-    _EVAL_CACHE.clear()
+    with _EVAL_CACHE_LOCK:
+        _EVAL_CACHE.clear()
 
 
 def _cache_ttl(as_of_date: str | None) -> float:
@@ -197,18 +203,19 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
     entry = (time.monotonic(), _cache_ttl(as_of_date), copy.deepcopy(result))
-    _EVAL_CACHE[key] = entry
-    if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
-        # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
-        # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
-        now = time.monotonic()
-        for k, (ts, ttl, _v) in list(_EVAL_CACHE.items()):
-            if now - ts >= ttl:
-                del _EVAL_CACHE[k]
+    with _EVAL_CACHE_LOCK:
+        _EVAL_CACHE[key] = entry
         if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
-            _EVAL_CACHE.clear()
-            # 清表后把刚算出来的这条补回去：它是调用的结果，不适用的只有旧条目。
-            _EVAL_CACHE[key] = entry
+            # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
+            # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
+            now = time.monotonic()
+            for k, (ts, ttl, _v) in list(_EVAL_CACHE.items()):
+                if now - ts >= ttl:
+                    _EVAL_CACHE.pop(k, None)
+            if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
+                _EVAL_CACHE.clear()
+                # 清表后把刚算出来的这条补回去：它是调用的结果，不适用的只有旧条目。
+                _EVAL_CACHE[key] = entry
     return result
 
 

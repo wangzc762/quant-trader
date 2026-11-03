@@ -49,6 +49,9 @@ COLL = "token_usage"
 CHARS_PER_TOKEN = 1.6          # 中文为主的经验值：约 1.6 字符 = 1 token
 UNKNOWN_GROUP = "(unknown)"    # by_scene / by_model 中空 key 的展示名
 FAILURES_LIMIT = 20            # failures 最多返回多少条（最近的在最前）
+# created_at 是 UTC，但报表按「北京时间自然日」分桶：UTC+8 固定偏移
+# （中国无夏令时，用固定偏移即可，不依赖系统 tzdata）。
+SHANGHAI = timezone(timedelta(hours=8))
 
 # 聚合文档的固定字段。extra 不允许覆盖这些键，否则统计口径会被调用方污染。
 _RESERVED_FIELDS = frozenset({
@@ -104,6 +107,29 @@ def _group_key(value) -> str:
     return key if key else UNKNOWN_GROUP
 
 
+def _day_key(value) -> str:
+    """把 ``created_at`` 归到北京时间的自然日，形如 ``"2026-11-03"``。
+
+    正常写入的是 UTC ISO 字符串；历史数据也可能是 BSON ``datetime``，或
+    缺时区的 naive 值（按 UTC 处理）。解析不出来时返回空字符串，调用方
+    直接跳过这条 —— 不让脏时间戳污染 ``by_day`` 的日期序列。
+    """
+    if isinstance(value, datetime):
+        ts = value
+    else:
+        text = _as_text(value).strip()
+        if not text:
+            return ""
+        try:
+            # 3.11+ 的 fromisoformat 认 "Z"；替换一次兼容更早/异形写法。
+            ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(SHANGHAI).strftime("%Y-%m-%d")
+
+
 def _round_half_up(value: float) -> int:
     """四舍五入取整。
 
@@ -116,7 +142,7 @@ def _round_half_up(value: float) -> int:
 
 
 def _new_group() -> dict:
-    """``by_scene`` / ``by_model`` 的累加器。
+    """``by_scene`` / ``by_model`` / ``by_day`` 共用的累加器。
 
     ``latency_sum`` 只是中间态，输出前换成 ``latency_ms_avg`` 并剔除。
     """
@@ -133,7 +159,7 @@ def _new_group() -> dict:
 def _add_to_group(groups: dict, name: str, n: int, ok: int,
                   prompt_tokens: int, completion_tokens: int,
                   total_tokens: int, latency_sum: int) -> None:
-    """把一个聚合行累加进 ``by_scene`` / ``by_model`` 的对应分组。"""
+    """把一个聚合行累加进 ``by_scene`` / ``by_model`` / ``by_day`` 的对应分组。"""
     bucket = groups.get(name)
     if bucket is None:
         bucket = groups[name] = _new_group()
@@ -145,24 +171,60 @@ def _add_to_group(groups: dict, name: str, n: int, ok: int,
     bucket["latency_sum"] += latency_sum
 
 
+def _add_day_point(groups: dict, point) -> bool:
+    """把一个「逐条计量点」累加进 ``by_day``，返回是否计入。
+
+    聚合阶段用 ``$push`` 把每条记录最小字段带到聚合行旁边，这里再按
+    北京日期归并 —— 不必为了 ``by_day`` 额外再查一次 Mongo。点的字段：
+    ``at`` = ``created_at`` / ``l`` = ``latency_ms`` / ``p`` =
+    ``prompt_tokens`` / ``c`` = ``completion_tokens`` / ``t`` =
+    ``total_tokens`` / ``ok`` = 成功与否（1/0）。
+
+    ``created_at`` 解析不出来的点返回 ``False``：它不进入任何日期桶，
+    由调用方统计跳过的条数（只写一条 debug 日志）。
+    """
+    if not isinstance(point, dict):
+        return False
+    day = _day_key(point.get("at"))
+    if not day:
+        return False
+    _add_to_group(groups, day, 1, _as_int(point.get("ok")),
+                  _as_int(point.get("p")), _as_int(point.get("c")),
+                  _as_int(point.get("t")), _as_int(point.get("l")))
+    return True
+
+
+def _finalize_group(bucket: dict) -> dict:
+    """把一个分组累加器转成对外的指标结构（不含分组名）。"""
+    n = bucket["n"]
+    # 防御脏数据：ok 条数不可能多过总条数，否则 failed 会变负数。
+    ok = min(bucket["ok"], n)
+    return {
+        "n": n,
+        "ok": ok,
+        "failed": n - ok,
+        "prompt_tokens": bucket["prompt_tokens"],
+        "completion_tokens": bucket["completion_tokens"],
+        "total_tokens": bucket["total_tokens"],
+        "latency_ms_avg": (_round_half_up(bucket["latency_sum"] / n)
+                           if n else 0),
+    }
+
+
 def _finalize_groups(groups: dict) -> dict:
     """把累加器转成对外的 ``by_scene`` / ``by_model`` 结构。"""
-    result: dict = {}
-    for name, bucket in groups.items():
-        n = bucket["n"]
-        # 防御脏数据：ok 条数不可能多过总条数，否则 failed 会变负数。
-        ok = min(bucket["ok"], n)
-        result[name] = {
-            "n": n,
-            "ok": ok,
-            "failed": n - ok,
-            "prompt_tokens": bucket["prompt_tokens"],
-            "completion_tokens": bucket["completion_tokens"],
-            "total_tokens": bucket["total_tokens"],
-            "latency_ms_avg": (_round_half_up(bucket["latency_sum"] / n)
-                               if n else 0),
-        }
-    return result
+    return {name: _finalize_group(bucket)
+            for name, bucket in groups.items()}
+
+
+def _finalize_day_groups(groups: dict) -> list[dict]:
+    """把 ``by_day`` 累加器摊平成按日期升序的 list。
+
+    只输出窗口内真正有数据的日期，不补零；``YYYY-MM-DD`` 的字典序就是
+    时间序，直接 ``sorted`` 即可。
+    """
+    return [{"date": day, **_finalize_group(groups[day])}
+            for day in sorted(groups)]
 
 
 def _recent_failures(db, since: str) -> list[dict]:
@@ -269,7 +331,7 @@ def summarize(days: int = 7) -> dict:
 
     Returns:
         固定结构 ``{"days", "rows", "total", "by_scene", "by_model",
-        "failures"}``：
+        "by_day", "failures"}``：
 
         - ``rows`` / ``total``：历史字段不变，按 ``model + scene`` 聚合，
           含 ``n`` / ``prompt_tokens`` / ``completion_tokens`` /
@@ -278,13 +340,18 @@ def summarize(days: int = 7) -> dict:
           ``n`` / ``ok`` / ``failed`` / ``prompt_tokens`` /
           ``completion_tokens`` / ``total_tokens`` / ``latency_ms_avg``；
           空 key 记为 ``"(unknown)"``，``latency_ms_avg`` 四舍五入取整。
+        - ``by_day``：按**北京时间自然日**（``created_at`` 的 UTC+8）分桶的
+          list，日期升序，只含窗口内真正有数据的日期（不补零）。每个元素含
+          ``date`` / ``n`` / ``ok`` / ``failed`` / ``prompt_tokens`` /
+          ``completion_tokens`` / ``total_tokens`` / ``latency_ms_avg``。
+          ``created_at`` 解析不出来的记录跳过，不产生 ``"(unknown)"`` 日期。
         - ``failures``：最近 ``FAILURES_LIMIT`` 条 ``ok=False`` 的记录，
           含 ``model`` / ``scene`` / ``latency_ms`` / ``error`` /
           ``created_at``，按 ``created_at`` 倒序。
 
         Mongo 不可用或聚合失败时不抛异常：返回 ``error``，且
         ``rows=[]`` / ``total={}`` / ``by_scene={}`` / ``by_model={}`` /
-        ``failures=[]``，方便调用方统一处理。
+        ``by_day=[]`` / ``failures=[]``，方便调用方统一处理。
     """
     try:
         days = max(1, int(days))
@@ -298,6 +365,7 @@ def summarize(days: int = 7) -> dict:
         "total": {},
         "by_scene": {},
         "by_model": {},
+        "by_day": [],
         "failures": [],
     }
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
@@ -320,6 +388,17 @@ def summarize(days: int = 7) -> dict:
                 "latency_sum": {"$sum": "$latency_ms"},
                 "avg_latency_ms": {"$avg": "$latency_ms"},
                 "ok_count": {"$sum": {"$cond": ["$ok", 1, 0]}},
+                # 逐条计量点：为了 by_day 不必再打一次 Mongo，聚合时把最小
+                # 字段随行带出，Python 侧按北京日期归并（字段含义见
+                # ``_add_day_point`` ；用短名控制 BSON 体积）。
+                "day_points": {"$push": {
+                    "at": "$created_at",
+                    "l": "$latency_ms",
+                    "p": "$prompt_tokens",
+                    "c": "$completion_tokens",
+                    "t": "$total_tokens",
+                    "ok": {"$cond": ["$ok", 1, 0]},
+                }},
             }},
             # 调用量大的排前面；同量时按 model/scene 稳定排序，方便 diff 报表。
             {"$sort": {"n": -1, "_id.model": 1, "_id.scene": 1}},
@@ -328,6 +407,8 @@ def summarize(days: int = 7) -> dict:
         rows: list[dict] = []
         by_scene: dict = {}
         by_model: dict = {}
+        by_day: dict = {}
+        skipped_points = 0
         total_n = 0
         total_prompt = 0
         total_completion = 0
@@ -374,6 +455,15 @@ def summarize(days: int = 7) -> dict:
                 _add_to_group(groups, name, n, ok_count, prompt_tokens,
                               completion_tokens, tokens, latency_sum)
 
+            # by_day 同样只是这层归并：日期来自聚合行随行带出的逐条点。
+            for point in item.get("day_points") or ():
+                if not _add_day_point(by_day, point):
+                    skipped_points += 1
+
+        if skipped_points:
+            logger.debug("token_usage 有 %d 条记录的 created_at 无法解析，"
+                         "已跳过 by_day 分桶", skipped_points)
+
         out["rows"] = rows
         out["total"] = {
             "n": total_n,
@@ -385,6 +475,7 @@ def summarize(days: int = 7) -> dict:
         }
         out["by_scene"] = _finalize_groups(by_scene)
         out["by_model"] = _finalize_groups(by_model)
+        out["by_day"] = _finalize_day_groups(by_day)
         # 失败明细单独查：这一块挂了也只丢 failures，不动上面的聚合结果。
         out["failures"] = _recent_failures(db, since)
         return out
@@ -394,6 +485,7 @@ def summarize(days: int = 7) -> dict:
         out["total"] = {}
         out["by_scene"] = {}
         out["by_model"] = {}
+        out["by_day"] = []
         out["failures"] = []
         out["error"] = f"{type(e).__name__}: {e}"
         return out

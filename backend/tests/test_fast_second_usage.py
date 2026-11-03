@@ -1,12 +1,18 @@
-"""第二模型投票的用量记账回归：失败必须带 error，且每次调用只记一条。
+"""第二模型投票的用量记账回归：失败必须带 error，每次调用只记一条。
 
 背景：``analyze_stock_fast`` 的双模型投票块原来在「invoke 成功但正文为空」
 时会写一条 ``ok=False, completion_chars=0, error=None`` 的用量，外层 except 不
 触发 —— 投票被静默跳过，事后查不到失败原因。这里直接测抽出来的
 ``_second_opinion``（调用 + 解析 + 记账），不联网、不碰数据库。
+
+2026-11 起另有「够确定就不复核」的跳过路径：跳过一次真实的 15.4s 调用，但仍
+写一条 ``scene="fast_second_skipped"`` 的用量，便于统计省掉了多少调用。跳过
+只针对「持有」：``持有且 confidence >= 0.7`` 才跳过；买入/卖出是花钱的决定，
+无论置信度多高都照常复核。
 """
 import types
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from backend.engine.analyst import _second_opinion
@@ -15,7 +21,9 @@ from backend.models import Action
 ACTION_MAP = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
 PROMPT = "PROMPT-123"
 CFG = {"provider": "opencode", "api_key": "test",
-       "base_url": "https://example.invalid", "quick_model2": "second-model"}
+       "base_url": "https://example.invalid",
+       "quick_model": "quick-model", "quick_model2": "second-model",
+       "timeout_s": 60, "second_timeout_s": 20}
 
 
 class _FakeLLM:
@@ -31,6 +39,36 @@ class _FakeLLM:
         if self.error is not None:
             raise self.error
         return types.SimpleNamespace(content=self.content)
+
+
+class _FakeChatOpenAI:
+    """``analyze_stock_fast`` 用的 ChatOpenAI 替身。
+
+    记录每次构造的 kwargs（好断言 timeout / model），invoke 时按 ``replies``
+    顺序返回 content；元素是异常则原样抛出。
+    """
+
+    instances: list = []
+    replies: list = []
+
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self.invocations = 0
+        _FakeChatOpenAI.instances.append(self)
+
+    def invoke(self, prompt):
+        self.invocations += 1
+        item = _FakeChatOpenAI.replies.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return types.SimpleNamespace(content=item)
+
+
+def _fake_client(replies):
+    """重置替身，返回 (替身类, 本次运行的实例列表)。"""
+    _FakeChatOpenAI.instances = []
+    _FakeChatOpenAI.replies = list(replies)
+    return _FakeChatOpenAI, _FakeChatOpenAI.instances
 
 
 class SecondOpinionUsageTests(unittest.TestCase):
@@ -127,95 +165,140 @@ class SecondOpinionUsageTests(unittest.TestCase):
 
 
 class SecondOpinionIntegrationTests(unittest.TestCase):
-    """analyze_stock_fast：第二模型空正文要落 warning，且不影响主模型结论。"""
+    """analyze_stock_fast：第二模型的调用 / 跳过都要在 token_usage 里留痕。
 
-    def test_empty_second_opinion_warns_and_keeps_first_model_result(self):
+    ``_record_llm`` 不 mock —— 只拦 ``llm_usage.record``，这样断言的是真正
+    写进 token_usage 的字段（含 ``error is None``）。
+    """
+
+    def _run(self, replies, cfg=None):
+        """跑一次 analyze_stock_fast，返回 (signal, usage mock, 客户端实例)。"""
+        client, instances = _fake_client(replies)
+        cfg = dict(cfg or CFG)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(
+            "sys.modules",
+            {"langchain_openai": types.SimpleNamespace(ChatOpenAI=client)}))
+        stack.enter_context(
+            patch("backend.engine.analyst.get_llm_config", return_value=cfg))
+        stack.enter_context(patch("backend.engine.analyst._set_env"))
+        usage = stack.enter_context(patch("backend.engine.llm_usage.record"))
+        stack.enter_context(patch("backend.engine.qbot_strategies.evaluate_symbol",
+                                  return_value={"score": 0.5}))
+        stack.enter_context(patch("backend.engine.news_sentiment.score_news_sentiment",
+                                  return_value={}))
+        stack.enter_context(patch("backend.feed.get_batch_quotes", return_value={}))
+        stack.enter_context(patch("backend.engine.signal_history.for_prompt",
+                                  return_value=[]))
+        stack.enter_context(patch("backend.engine.analyst._review_calibration",
+                                  return_value=""))
         from backend.engine import analyst
+        signal = analyst.analyze_stock_fast("512800", instrument_type="etf_sector")
+        return signal, usage, instances
 
-        class _Client:
-            calls = 0
+    @staticmethod
+    def _by_scene(usage, scene):
+        return [c.kwargs for c in usage.call_args_list
+                if c.kwargs.get("scene") == scene]
 
-            def __init__(self, *a, **kw):
-                pass
+    # ── 第二模型失败：不影响主模型结论 ────────────────────
+    def test_empty_second_opinion_warns_and_keeps_first_model_result(self):
+        # 买入 0.7 不满足跳过条件（买入必须到 0.8 才免复核）→ 照常调用
+        with self.assertLogs("backend.engine.analyst", level="WARNING") as logs:
+            signal, usage, instances = self._run([
+                '{"action":"买入","confidence":0.7,"reasoning":"快速模型结论"}',
+                "",                                       # 第二模型空正文
+            ])
 
-            def invoke(self, prompt):
-                _Client.calls += 1
-                if _Client.calls == 1:
-                    return types.SimpleNamespace(
-                        content='{"action":"买入","confidence":0.7,'
-                                '"reasoning":"快速模型结论"}')
-                return types.SimpleNamespace(content="")      # 第二模型空正文
-
-        cfg = {"provider": "opencode", "api_key": "test",
-               "base_url": "https://example.invalid",
-               "quick_model": "quick-model", "quick_model2": "second-model"}
-        fake_mod = types.SimpleNamespace(ChatOpenAI=_Client)
-        with patch.dict("sys.modules", {"langchain_openai": fake_mod}), \
-                patch("backend.engine.analyst.get_llm_config", return_value=cfg), \
-                patch("backend.engine.analyst._set_env"), \
-                patch("backend.engine.analyst._record_llm") as rec, \
-                patch("backend.engine.qbot_strategies.evaluate_symbol",
-                      return_value={"score": 0.5}), \
-                patch("backend.engine.news_sentiment.score_news_sentiment",
-                      return_value={}), \
-                patch("backend.feed.get_batch_quotes", return_value={}), \
-                patch("backend.engine.signal_history.for_prompt", return_value=[]), \
-                patch("backend.engine.analyst._review_calibration", return_value=""), \
-                self.assertLogs("backend.engine.analyst", level="WARNING") as logs:
-            signal = analyst.analyze_stock_fast("512800", instrument_type="etf_sector")
-
-        self.assertEqual(_Client.calls, 2)                    # 主模型 + 第二模型
-        self.assertNotIn("第二模型", signal.reasoning)         # 投票确实被跳过
+        self.assertEqual(len(instances), 2)               # 主模型 + 第二模型
+        self.assertNotIn("第二模型", signal.reasoning)     # 投票确实被跳过
         self.assertTrue(any("第二模型失败" in line and "模型返回空正文" in line
                             for line in logs.output))
-        second = [c for c in rec.call_args_list if c.args[2] == "fast_second"]
-        self.assertEqual(len(second), 1)                      # 每次调用只记一条
-        self.assertFalse(second[0].args[6])
-        self.assertEqual(second[0].args[7], "模型返回空正文")
+        second = self._by_scene(usage, "fast_second")
+        self.assertEqual(len(second), 1)                  # 每次调用只记一条
+        self.assertFalse(second[0]["ok"])
+        self.assertEqual(second[0]["error"], "模型返回空正文")
+        self.assertEqual(second[0]["completion_chars"], 0)
 
+    # ── 第二模型成功且一致：只记一条 ok=True ──────────────
     def test_agreeing_second_opinion_bumps_confidence_and_records_ok(self):
-        """成功路径：只记一条 ok=True（不传 error），一致照旧 +0.05。"""
-        from backend.engine import analyst
+        """成功路径：只记一条 ok=True（不传 error），一致照旧 +0.05。
 
-        class _Client:
-            calls = 0
+        持有 0.65 < 0.7：还没到「小事不必复核」的线，照常复核。
+        """
+        signal, usage, instances = self._run([
+            '{"action":"持有","confidence":0.65,"reasoning":"主模型结论"}',
+            '{"action":"持有","confidence":0.9,"reasoning":"第二模型"}',
+        ])
 
-            def __init__(self, *a, **kw):
-                pass
-
-            def invoke(self, prompt):
-                _Client.calls += 1
-                if _Client.calls == 1:
-                    return types.SimpleNamespace(
-                        content='{"action":"持有","confidence":0.7,'
-                                '"reasoning":"主模型结论"}')
-                return types.SimpleNamespace(
-                    content='{"action":"持有","confidence":0.9,"reasoning":"第二模型"}')
-
-        cfg = {"provider": "opencode", "api_key": "test",
-               "base_url": "https://example.invalid",
-               "quick_model": "quick-model", "quick_model2": "second-model"}
-        with patch.dict("sys.modules",
-                        {"langchain_openai": types.SimpleNamespace(ChatOpenAI=_Client)}), \
-                patch("backend.engine.analyst.get_llm_config", return_value=cfg), \
-                patch("backend.engine.analyst._set_env"), \
-                patch("backend.engine.analyst._record_llm") as rec, \
-                patch("backend.engine.qbot_strategies.evaluate_symbol",
-                      return_value={"score": 0.5}), \
-                patch("backend.engine.news_sentiment.score_news_sentiment",
-                      return_value={}), \
-                patch("backend.feed.get_batch_quotes", return_value={}), \
-                patch("backend.engine.signal_history.for_prompt", return_value=[]), \
-                patch("backend.engine.analyst._review_calibration", return_value=""):
-            signal = analyst.analyze_stock_fast("512800", instrument_type="etf_sector")
-
+        self.assertEqual(len(instances), 2)
         self.assertEqual(signal.action, Action.HOLD)
         self.assertIn("结论一致，+0.05", signal.reasoning)
-        self.assertAlmostEqual(signal.confidence, 0.75)         # 0.7 + 0.05
-        second = [c for c in rec.call_args_list if c.args[2] == "fast_second"]
+        self.assertAlmostEqual(signal.confidence, 0.70)   # 0.65 + 0.05
+        second = self._by_scene(usage, "fast_second")
         self.assertEqual(len(second), 1)
-        self.assertTrue(second[0].args[6])
-        self.assertEqual(len(second[0].args), 7)                # error 不传
+        self.assertTrue(second[0]["ok"])
+        self.assertIsNone(second[0]["error"])
+        self.assertEqual(self._by_scene(usage, "fast_second_skipped"), [])
+
+    # ── B/新增：持有 + 0.72 跳过二次意见 ─────────────────
+    def test_hold_at_0_72_skips_second_opinion(self):
+        signal, usage, instances = self._run(
+            ['{"action":"持有","confidence":0.72,"reasoning":"继续持有"}'])
+
+        self.assertEqual(len(instances), 1)               # 只构造主模型客户端
+        self.assertEqual(instances[0].kwargs["model"], "quick-model")
+        self.assertIn("置信度 0.72 且结论为持有", signal.reasoning)
+        self.assertIn("跳过第二模型复核", signal.reasoning)
+
+        self.assertEqual(self._by_scene(usage, "fast_second"), [])
+        skipped = self._by_scene(usage, "fast_second_skipped")
+        self.assertEqual(len(skipped), 1)                 # 且仅一条跳过记录
+        self.assertEqual(skipped[0]["model"], "second-model")
+        self.assertEqual(skipped[0]["latency_ms"], 0)
+        self.assertEqual(skipped[0]["completion_chars"], 0)
+        self.assertTrue(skipped[0]["ok"])
+        self.assertIsNone(skipped[0]["error"])
+
+    # ── B/新增：持有 + 0.85（≥0.8 段）同样跳过 ──────────────
+    def test_high_confidence_hold_skips_second_opinion(self):
+        signal, usage, instances = self._run(
+            ['{"action":"持有","confidence":0.85,"reasoning":"很确定"}'])
+
+        self.assertEqual(len(instances), 1)
+        self.assertIn("置信度 0.85", signal.reasoning)
+        self.assertIn("跳过第二模型复核", signal.reasoning)
+        skipped = self._by_scene(usage, "fast_second_skipped")
+        self.assertEqual(len(skipped), 1)
+        self.assertTrue(skipped[0]["ok"])
+        self.assertEqual(self._by_scene(usage, "fast_second"), [])
+
+    # ── B/新增：买入 + 0.85 照常复核（花钱的决定不复用跳过规则）──
+    def test_buy_at_0_85_still_consults_second_opinion(self):
+        signal, usage, instances = self._run([
+            '{"action":"买入","confidence":0.85,"reasoning":"买入"}',
+            '{"action":"买入","confidence":0.9,"reasoning":"第二模型"}',
+        ])
+
+        self.assertEqual(len(instances), 2)
+        self.assertEqual(instances[1].kwargs["model"], "second-model")
+        self.assertIn("结论一致，+0.05", signal.reasoning)
+        self.assertEqual(self._by_scene(usage, "fast_second_skipped"), [])
+        self.assertEqual(len(self._by_scene(usage, "fast_second")), 1)
+
+    # ── A/新增：二次意见用独立短超时，主模型仍用 timeout_s ──
+    def test_second_opinion_uses_short_timeout_and_disables_sdk_retry(self):
+        _signal, _usage, instances = self._run([
+            '{"action":"持有","confidence":0.65}',
+            '{"action":"持有","confidence":0.8}',
+        ])
+
+        self.assertEqual(len(instances), 2)
+        self.assertEqual(instances[0].kwargs["timeout"], 60)   # 主模型 timeout_s
+        self.assertEqual(instances[1].kwargs["timeout"], 20)   # second_timeout_s
+        self.assertEqual(instances[0].kwargs["max_retries"], 0)
+        self.assertEqual(instances[1].kwargs["max_retries"], 0)
 
 
 if __name__ == "__main__":

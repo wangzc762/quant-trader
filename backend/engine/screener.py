@@ -278,7 +278,8 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 涨得最好的标的根本没机会被看见。
     filtered = _apply_rel_strength(filtered)
     # 复核池按「相对强度 60% + 因子 40%」挑，池子取 top_n×8（默认 120）：
-    # 技术分单次约 70ms，120 只 ≈ 8s，换掉的是一整天的「候选不可买」。
+    # 技术分单次约 35–70ms，120 只串行要 8s，`_apply_qbot_strategy_scores`
+    # 里 4 路并发后约 2s —— 换掉的是一整天的「候选不可买」。
     pool = max(strategy_pool_size, top_n * 8)
     filtered = filtered.assign(
         _pool_rank=filtered["_rel_strength"] * 0.6 + filtered["score"] * 0.4
@@ -2319,22 +2320,61 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         df["qbot_factor_coverage"] = float("nan")
 
     top_index = list(df.head(max_rows).index)
+    # 复核池里每只跑一次本地因子计算（35ms 级/只，池子几十只 → 单轮 1–3 秒）。
+    # 这段没有共享写、也没有长事务，所以并发跑；但 pandas 不是线程安全的 ——
+    # 线程里只算、不碰 df：主线程先把 (code, _itype) 取成纯 Python 值派给
+    # worker，算完按 index 统一写回（写回顺序无关，按 label 落位）。
+    pending = []
     for idx in top_index:
+        # 已经算过的行（上游填过 / 上一轮算过）不重算，保持原值。
         if isinstance(df.at[idx, "qbot_strategy_signals"], list):
             continue
         try:
-            from backend.engine.qbot_strategies import evaluate_symbol
             row = df.loc[idx]
-            result = evaluate_symbol(row.get("code"), row.get("_itype"))
-            df.at[idx, "qbot_strategy_score"] = float(result.get("score", 0.5))
-            df.at[idx, "qbot_strategy_summary"] = result.get("summary")
-            df.at[idx, "qbot_strategy_signals"] = result.get("signals")
-            df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
-            cov = result.get("coverage")
-            df.at[idx, "qbot_factor_coverage"] = (float(cov) if cov is not None
-                                                  else float("nan"))
-        except Exception as e:
-            logger.info("Qbot策略复核失败 %s: %s", df.loc[idx].get("code"), e)
+            pending.append((idx, row.get("code"), row.get("_itype")))
+        except Exception as e:  # 连行都读不出来也只影响这一只
+            logger.info("Qbot策略复核失败 %s: %s", idx, e)
+
+    def _evaluate_one(task):
+        """worker：只做纯计算，不写 df、不写任何共享状态。
+
+        导入放在这里（原先是每个 idx 现导入一次）是为了保住「拿不到
+        `qbot_strategies` 也只逐行记日志」的旧语义：导入失败算单只失败。
+        """
+        idx, code, itype = task
+        try:
+            from backend.engine.qbot_strategies import evaluate_symbol
+            return idx, code, evaluate_symbol(code, itype), None
+        except Exception as e:  # 单标失败不拖垮整池
+            return idx, code, None, e
+
+    if pending:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        # 并发度 4：本地 CPU 计算，再多的线程只会抢 GIL，还多占内存。
+        with ThreadPoolExecutor(max_workers=min(4, len(top_index)),
+                                thread_name_prefix="qbot-eval") as pool:
+            futures = {pool.submit(_evaluate_one, task): task for task in pending}
+            for fut in as_completed(futures):
+                idx, code = futures[fut][0], futures[fut][1]
+                try:
+                    _idx, _code, result, error = fut.result()
+                except Exception as e:  # worker 自身崩了同样只影响这一只
+                    logger.info("Qbot策略复核失败 %s: %s", code, e)
+                    continue
+                if error is not None:
+                    logger.info("Qbot策略复核失败 %s: %s", code, error)
+                    continue
+                try:
+                    df.at[idx, "qbot_strategy_score"] = float(result.get("score", 0.5))
+                    df.at[idx, "qbot_strategy_summary"] = result.get("summary")
+                    df.at[idx, "qbot_strategy_signals"] = result.get("signals")
+                    df.at[idx, "qbot_model_extensions"] = result.get("model_extensions")
+                    cov = result.get("coverage")
+                    df.at[idx, "qbot_factor_coverage"] = (float(cov) if cov is not None
+                                                          else float("nan"))
+                except Exception as e:  # 写回失败也只是这一行保持默认值
+                    logger.info("Qbot策略复核失败 %s: %s", code, e)
 
     # 不在这里混分：最终分只在 _finalize_comparable_scores 算一次，
     # 避免「三个地方各自定义 score」的历史包袱。

@@ -1,10 +1,11 @@
-"""``llm_usage.summarize`` 扩展字段单测：by_scene / by_model / failures。
+"""``llm_usage.summarize`` 扩展字段单测：by_scene / by_model / by_day / failures。
 
 全部使用假的 Mongo 集合与假查询结果，不连真实数据库。
 
 跑法：``python -m unittest backend.tests.test_llm_usage_summary -v``
 """
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from backend.engine import llm_usage
@@ -30,8 +31,11 @@ def _aggregate_rows(docs):
     """模拟生产聚合管道的 ``$group`` 结果：按 model + scene 分组。
 
     算法与 ``summarize`` 里的 pipeline 一一对应（n / 三个 token 求和 /
-    latency_sum / avg_latency_ms / ok_count），排序也一致：
+    latency_sum / avg_latency_ms / ok_count / day_points），排序也一致：
     ``n`` 降序，再按 model、scene 升序。
+
+    ``day_points`` 对应管道里的 ``$push``：每条原始记录一个点，``summarize``
+    再按北京日期把它归并成 ``by_day``（点字段含义见 ``llm_usage._add_day_point``）。
     """
     buckets: dict = {}
     for doc in docs:
@@ -45,6 +49,7 @@ def _aggregate_rows(docs):
             "latency_sum": 0,
             "ok_count": 0,
             "latencies": [],
+            "day_points": [],
         })
         bucket["n"] += 1
         bucket["prompt_tokens"] += doc.get("prompt_tokens") or 0
@@ -53,8 +58,17 @@ def _aggregate_rows(docs):
         bucket["latency_sum"] += doc.get("latency_ms") or 0
         if doc.get("latency_ms") is not None:
             bucket["latencies"].append(doc["latency_ms"])
-        if doc.get("ok") is True:
+        ok = 1 if doc.get("ok") is True else 0
+        if ok:
             bucket["ok_count"] += 1
+        bucket["day_points"].append({
+            "at": doc.get("created_at"),
+            "l": doc.get("latency_ms"),
+            "p": doc.get("prompt_tokens"),
+            "c": doc.get("completion_tokens"),
+            "t": doc.get("total_tokens"),
+            "ok": ok,
+        })
 
     rows = []
     for bucket in buckets.values():
@@ -257,6 +271,116 @@ class BySceneAndModelTest(unittest.TestCase):
                          {"model": "$model", "scene": "$scene"})
 
 
+class ByDayTest(unittest.TestCase):
+    """``by_day``：按北京时间自然日（UTC+8）分桶，只含有数据的日期。"""
+
+    def test_utc_evening_rolls_into_next_beijing_day(self):
+        docs = [
+            # UTC 11-02T15:30 = 北京 11-02 23:30
+            _doc("m", "s", 1000, 100, 20,
+                 created_at="2026-11-02T15:30:00.000+00:00"),
+            # UTC 11-02T16:30 = 北京 11-03 00:30 —— 跨日的那条
+            _doc("m", "s", 2000, 200, 40,
+                 created_at="2026-11-02T16:30:00.000+00:00"),
+        ]
+        result, _ = _summarize(_FakeCollection(docs=docs))
+
+        self.assertEqual([day["date"] for day in result["by_day"]],
+                         ["2026-11-02", "2026-11-03"])
+        # token / 延迟可区分是哪条落进了哪个日期桶。
+        self.assertEqual(
+            [(day["n"], day["prompt_tokens"], day["latency_ms_avg"])
+             for day in result["by_day"]],
+            [(1, 100, 1000), (1, 200, 2000)],
+        )
+
+    def test_one_day_sums_tokens_and_rounds_latency(self):
+        # 两条不同 model/scene，但都是北京时间 11-03 → 归到同一个日期桶。
+        docs = [
+            _doc("deepseek-chat", "quick_analysis", 1000, 100, 20,
+                 created_at="2026-11-03T01:00:00.000+00:00"),
+            _doc("qwen-plus", "deep_analysis", 1001, 200, 40, ok=False,
+                 error="E1", created_at="2026-11-03T02:00:00.000+00:00"),
+        ]
+        result, _ = _summarize(_FakeCollection(docs=docs))
+
+        self.assertEqual(result["by_day"], [{
+            "date": "2026-11-03",
+            "n": 2,
+            "ok": 1,
+            "failed": 1,
+            "prompt_tokens": 300,
+            "completion_tokens": 60,
+            "total_tokens": 360,
+            # (1000 + 1001) / 2 = 1000.5 → 四舍五入 1001（内置 round 会得 1000）
+            "latency_ms_avg": 1001,
+        }])
+        # 口径与 total 一致：所有日期桶的 n 之和就是总条数。
+        self.assertEqual(sum(day["n"] for day in result["by_day"]),
+                         result["total"]["n"])
+
+    def test_unparseable_or_missing_created_at_is_skipped(self):
+        docs = [
+            _doc("m", "s", 100, 10, 2,
+                 created_at="2026-11-03T01:00:00.000+00:00"),
+            _doc("m", "s", 200, 20, 4, created_at="not-a-timestamp"),
+            _doc("m", "s", 300, 30, 6, created_at=None),
+            _doc("m", "s", 400, 40, 8),
+        ]
+        docs[-1].pop("created_at")   # 历史文档可能压根没有这个字段
+
+        with self.assertLogs("backend.engine.llm_usage", level="DEBUG") as logs:
+            result, _ = _summarize(_FakeCollection(docs=docs))
+
+        self.assertEqual([day["date"] for day in result["by_day"]],
+                         ["2026-11-03"])
+        # 脏时间戳不能变成 "(unknown)" 日期桶。
+        self.assertNotIn("(unknown)",
+                         [day["date"] for day in result["by_day"]])
+        self.assertEqual(result["by_day"][0]["n"], 1)
+        # 跳过只作用于 by_day：rows / total / by_scene 仍是全部 4 条。
+        self.assertEqual(result["total"]["n"], 4)
+        self.assertEqual(result["by_scene"]["s"]["n"], 4)
+        self.assertTrue(any("by_day" in line for line in logs.output),
+                        "跳过的条数应有一条 debug 日志")
+
+    def test_bson_datetime_z_suffix_and_naive_timestamps(self):
+        docs = [
+            # 历史数据可能是 BSON datetime
+            _doc("m", "s", 1000, 10, 2,
+                 created_at=datetime(2026, 11, 2, 16, 30, tzinfo=timezone.utc)),
+            _doc("m", "s", 1000, 10, 2, created_at="2026-11-02T16:30:00Z"),
+            # 缺时区的 naive 值按 UTC 处理
+            _doc("m", "s", 1000, 10, 2, created_at="2026-11-02T16:30:00"),
+        ]
+        result, _ = _summarize(_FakeCollection(docs=docs))
+
+        self.assertEqual(result["by_day"], [{
+            "date": "2026-11-03",     # 三种写法都是北京时间 11-03 00:30
+            "n": 3,
+            "ok": 3,
+            "failed": 0,
+            "prompt_tokens": 30,
+            "completion_tokens": 6,
+            "total_tokens": 36,
+            "latency_ms_avg": 1000,
+        }])
+
+    def test_by_day_reuses_the_existing_single_aggregate(self):
+        collection = _FakeCollection(docs=[
+            _doc("m", "s", 1000, 100, 20,
+                 created_at="2026-11-03T01:00:00.000+00:00")])
+        _summarize(collection)
+
+        # 不为 by_day 多打 Mongo：聚合仍是一次，find 仍只服务 failures。
+        self.assertEqual(len(collection.pipelines), 1)
+        self.assertEqual(len(collection.find_queries), 1)
+        group = collection.pipelines[0][1]["$group"]
+        # rows / by_scene / by_model 的分组口径不变，只多带出逐条计量点。
+        self.assertEqual(group["_id"], {"model": "$model", "scene": "$scene"})
+        self.assertIn("day_points", group)
+
+
 class FailuresTest(unittest.TestCase):
     """``failures``：只含 ok=False、按 created_at 倒序、最多 20 条。"""
 
@@ -328,7 +452,7 @@ class EmptyDataTest(unittest.TestCase):
         result, collection = _summarize(_FakeCollection(docs=[]))
 
         self.assertEqual(set(result), {"days", "rows", "total", "by_scene",
-                                       "by_model", "failures"})
+                                       "by_model", "by_day", "failures"})
         self.assertNotIn("error", result)
         self.assertEqual(result["days"], 7)
         self.assertEqual(result["rows"], [])
@@ -342,6 +466,7 @@ class EmptyDataTest(unittest.TestCase):
         })
         self.assertEqual(result["by_scene"], {})
         self.assertEqual(result["by_model"], {})
+        self.assertEqual(result["by_day"], [])
         self.assertEqual(result["failures"], [])
         # 空数据也照常查过一次时间窗，便于以后加索引/监控。
         self.assertIn("$gte", collection.find_queries[0]["created_at"])
@@ -349,10 +474,15 @@ class EmptyDataTest(unittest.TestCase):
 
 class ErrorPathTest(unittest.TestCase):
     def _assert_empty_aggregates(self, result):
+        # 骨架字段必须齐全，调用方（/api/llm/usage）可以无条件读这些键。
+        self.assertEqual(set(result), {"days", "rows", "total", "by_scene",
+                                       "by_model", "by_day", "failures",
+                                       "error"})
         self.assertEqual(result["rows"], [])
         self.assertEqual(result["total"], {})
         self.assertEqual(result["by_scene"], {})
         self.assertEqual(result["by_model"], {})
+        self.assertEqual(result["by_day"], [])
         self.assertEqual(result["failures"], [])
         self.assertIn("error", result)
 

@@ -596,6 +596,27 @@ def _second_opinion(llm2, prompt: str, llm_cfg: dict, action_map: dict):
     return action, content
 
 
+SECOND_OPINION_SKIP_HOLD_CONFIDENCE = 0.7   # 持有且比较确定：小事不必复核
+
+
+def _second_opinion_skip_reason(action, confidence: float) -> Optional[str]:
+    """该不该跳过第二模型复核 —— 返回原因文本，不该跳过时返回 None。
+
+    第二模型（qwen3.8-max）实测单次 15.4s，占快速分析总耗时的 2/3，而它只
+    把置信度动 ±0.05/0.10，改不了结论。所以只在「小事」上省掉这次调用：
+
+    - 结论「持有」且置信度 ≥0.7：继续拿着，不值得再花 15s 复核；
+    - 买入/卖出是花钱的决定，无论置信度多高都照常复核 —— 台账里 ≥0.8 的只有
+      15 条（4%），为这点调用量放过一笔真实下单前的复核不划算。
+
+    生产台账 359 条信号里持有占 298 条，跳过空间几乎全在这个动作上；只按
+    「任何动作 ≥0.8」跳过只有 4%，基本省不掉调用。
+    """
+    if action == Action.HOLD and confidence >= SECOND_OPINION_SKIP_HOLD_CONFIDENCE:
+        return f"置信度 {confidence:.2f} 且结论为持有"
+    return None
+
+
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                        instrument_type: Optional[str] = None) -> Signal:
     """快速分析：跳过多智能体辩论，用已有的技术/新闻/资金流信号做一次 LLM 合成。
@@ -723,25 +744,38 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     #   和自己一致，白送 +0.05）
     if (llm_cfg.get("quick_model2") and llm_cfg["quick_model2"] != llm_cfg["quick_model"]
             and used_model != llm_cfg["quick_model2"]):
-        try:
-            from langchain_openai import ChatOpenAI
-            llm2 = ChatOpenAI(model=llm_cfg["quick_model2"],
-                              base_url=llm_cfg["base_url"],
-                              api_key=llm_cfg["api_key"],
-                              temperature=0.2, max_tokens=800,
-                              timeout=llm_cfg.get("timeout_s"), max_retries=0,
-                              default_headers=llm_cfg.get("extra_headers"))
-            a2, _ = _second_opinion(llm2, prompt, llm_cfg, action_map)
-            if a2 == action:
-                confidence = min(confidence + 0.05, 1.0)
-                reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
-            else:
-                confidence = max(confidence - 0.10, 0.05)
-                reasoning += (f"（第二模型 {llm_cfg['quick_model2']} "
-                              f"判「{a2.value}」，分歧 -0.10）")
-        except Exception as e:
-            logger.warning("[快速分析] %s 第二模型失败（不影响结果）: %s",
-                           code, str(e)[:120])
+        skip_reason = _second_opinion_skip_reason(action, confidence)
+        if skip_reason:
+            # 省掉一次 15.4s 的调用，但仍记一条用量：统计里要能区分「本来
+            # 该复核、因为已经够确定而跳过」与「压根没配第二模型」。
+            _record_llm(llm_cfg["quick_model2"], llm_cfg, "fast_second_skipped",
+                        0.0, len(prompt), 0, True)
+            reasoning += f"（{skip_reason}，已足够，跳过第二模型复核）"
+            logger.info("[快速分析] %s %s，跳过第二模型 %s 复核",
+                        code, skip_reason, llm_cfg["quick_model2"])
+        else:
+            try:
+                from langchain_openai import ChatOpenAI
+                llm2 = ChatOpenAI(model=llm_cfg["quick_model2"],
+                                  base_url=llm_cfg["base_url"],
+                                  api_key=llm_cfg["api_key"],
+                                  temperature=0.2, max_tokens=800,
+                                  # 二次意见只是复核：给它独立短超时，别用主模型
+                                  # 的 60s —— 一次卡住就把快速分析拖成两倍时长。
+                                  timeout=llm_cfg.get("second_timeout_s"),
+                                  max_retries=0,
+                                  default_headers=llm_cfg.get("extra_headers"))
+                a2, _ = _second_opinion(llm2, prompt, llm_cfg, action_map)
+                if a2 == action:
+                    confidence = min(confidence + 0.05, 1.0)
+                    reasoning += f"（第二模型 {llm_cfg['quick_model2']} 结论一致，+0.05）"
+                else:
+                    confidence = max(confidence - 0.10, 0.05)
+                    reasoning += (f"（第二模型 {llm_cfg['quick_model2']} "
+                                  f"判「{a2.value}」，分歧 -0.10）")
+            except Exception as e:
+                logger.warning("[快速分析] %s 第二模型失败（不影响结果）: %s",
+                               code, str(e)[:120])
 
     # 结论与本地数据对账：reasoning 里的技术断言和因子投票冲突就标注
     try:
@@ -846,6 +880,7 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
     while idx < len(attempts):
         model = attempts[idx]
         t0 = time.time()
+        content = ""
         try:
             from langchain_openai import ChatOpenAI
             llm = ChatOpenAI(model=model, base_url=llm_cfg["base_url"],
@@ -856,21 +891,17 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
                              timeout=llm_cfg.get("timeout_s"), max_retries=0,
                              default_headers=llm_cfg.get("extra_headers"))
             content = (llm.invoke(prompt).content or "").strip()
-            _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
-                        len(prompt), len(content), True)
             if not content:
                 raise ValueError("模型返回空正文")
             decision = _parse_json_obj(content)
             if decision.get("action") not in ("买入", "卖出", "持有"):
                 raise ValueError("模型未返回有效交易决策")
-            if idx:
-                logger.warning("[快速分析] LLM 第 %d/%d 次尝试成功（模型 %s）",
-                               idx + 1, len(attempts), model)
-            return decision, model, ""
         except Exception as e:
+            # 记账必须在「结果确定」之后：原来先无条件记一条 ok=True，空正文 /
+            # 非法 action 再被 except 补记一条 ok=False，一次失败写两行用量。
             last_err = str(e)[:200]
             _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
-                        len(prompt), 0, False, last_err)
+                        len(prompt), len(content), False, last_err)
             logger.warning("[快速分析] LLM 第 %d/%d 次尝试失败（模型 %s）: %s",
                            idx + 1, len(attempts), model, str(e)[:120])
             if _is_timeout_error(e):
@@ -884,6 +915,13 @@ def _invoke_quick_llm(prompt: str, llm_cfg: dict):
             if idx < len(attempts) - 1:
                 time.sleep(1.0)
             idx += 1
+            continue
+        _record_llm(model, llm_cfg, "fast_quick", (time.time() - t0) * 1000,
+                    len(prompt), len(content), True)
+        if idx:
+            logger.warning("[快速分析] LLM 第 %d/%d 次尝试成功（模型 %s）",
+                           idx + 1, len(attempts), model)
+        return decision, model, ""
     return None, "", last_err or "未知错误"
 
 
