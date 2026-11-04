@@ -3975,3 +3975,24 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
    ≥3 个窗口不劣于基线、且 2026 明显改善。
 2. （A）**随机对照实验**（本轮开关已就绪）：y2/y3 各 5 个种子，与主线比。
 3. （B）`deep_cost_report --scene all` 真机跑一次，确认五类 scene 的占比结构。
+
+### 第 34 轮 · optimize（2026-11-04 17:20-17:50）
+
+- 三路交付并合入 `12109f2`（容器 `Ran 3459 tests / OK (skipped=24)`，ready=200）：
+  - `backend/engine/backtest.py` 加 `selection_random_seed` 对照组（只替换排序、买入线 0.6 不动），`metrics["selection_random_seed"]` 无条件回显；新测试 10 条。
+  - `backend/engine/news_sentiment.py` 取 `usage_metadata` → `news_assess` 的 `token_source` 从 None 变 `provider`；测试 10→35。
+  - `backend/scripts/deep_cost_report.py` 支持 `--scene all` 与 `scene_breakdown()`；真机跑通：48 次 / 306,072 token / ¥1.1880，scene 结构 deep 87.4% / ab 9.8% / news 1.2% / email 1.1% / review 0.5%，estimate 4.2%。
+  - 我：`backtest_pool --selection-random-seed`（脏值 exit 2，不传不落 config）。
+- 规范读数（同一快照）：y1a +8.24 / y2 +3.09 / y3 −12.50 / ytd −26.34；拆池显示「混合池 ≤ min(个股, ETF)」—— 2026 混合 −26.34 vs 个股 +0.94 vs ETF −21.33。
+- 起随机对照实验：每个窗口 seeds 1/2/3（`/app/data/r34_rand_<win>_<seed>.json`）。前两条已出：y1a seed1 +23.11 / seed2 −5.16 vs 基线 +8.24 —— 同一批过线候选里「挑谁」的方差极大，说明评分排序信号弱、结果对具体选股高度敏感。等 12 条齐后取均值/中位数再下结论。
+- 经验：服务器 reset 前必须 `git fetch --all`，否则 `origin/main` 还是旧 ref（本轮第一次部署整成了 d5a1812，重建一次才对）。
+
+### 第 34 轮 · optimize（续）：随机对照实验结果（2026-11-04 17:50–18:10）
+
+- 每窗口 13 种子（y1a/y2 各 3 个），277 只池、top_n=3、m5、同一快照。
+- y3 基线 −12.50% → 随机中位 **+7.37%**（11/13 跑赢，中位回撤 17.98%→10.9%）。
+- ytd 基线 −26.34% → 随机中位 **−3.43%**（13/13 跑赢，中位回撤 27.94%→12.0%）。
+- y1a 基线 +8.24% → 随机中位 +6.32%（1/3 跑赢）→ 排序在早期窗口并非有害。
+- 解读：候选带（score ≥ 0.60）内的排序在最近两年是负信息，和 IC ≈ −0.02 一致；离散度 sd 8.5–14.2pp 说明单次读数自带 ±10pp 噪声。
+- 下一步：加「反向排序」对照（按分数升序取），若反向 ≈ 随机，则排序在该带内是纯噪声；若反向 ≫ 随机，才是系统性反向信号。
+- 文档：HANDOFF §42；数据在 `/app/data/r34_rand_<win>_<seed>.json`。
