@@ -3814,3 +3814,55 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
 - 我 · 跑 `stop_loss_mode` × 窗口矩阵（A 侧），并把「政策」写进 HANDOFF。
 
 不做：不改默认风控参数、不改 0.60 阈值、不扩数据、不动 prompt 文本。
+
+## 第 32 轮 · optimize/test（2026-11-04 16:47–17:20）
+
+**A. 止损模式 × 四窗口矩阵（277 只、top_n=3、m5、10 万、同一份数据）**
+
+| 窗口 | `pct` 8%/20%（默认） | `atr` 2×ATR | 关闭止损止盈 |
+|---|---|---|---|
+| 2023-11→2024-10 | **+8.24%**（DD 22.9） | +3.15%（23.9） | +3.31%（32.1） |
+| 2024-11→2025-10 | +3.09%（7.4） | +4.97%（11.0） | **+10.94%**（8.1） |
+| 2025-11→2026-10 | −12.50%（18.0） | **−10.96%**（19.3） | −15.31%（23.6） |
+| 三年 | **+34.19%**（22.9） | +5.12%（23.9） | +29.15%（32.1） |
+
+结论：
+1. **ATR 止损所有窗口都不如默认的百分比止损**（唯一例外是 y3 好 1.5pp），
+   更频繁触发（y1a 45 笔 vs 32 笔、3y 60 笔 vs 42 笔），换手成本吃掉收益 → 不采用。
+2. 「关闭止损止盈」只在 y2（牛市年）明显更好（+10.94 vs +3.09），在 y1a / y3 / 3y
+   都更差或回撤更大 → **保持默认 8%/20%**，不做静态切换。
+3. 三年 +34.19% vs「买入 5 只拿到底」+29.15%，但最大回撤 22.9% vs 32.1% ——
+   策略相对无脑持有的增量只有约 5pp，**主要价值在回撤控制，不在超额**。
+   这也解释了为什么之前所有「调参找更优窗口」的尝试都会在换窗口后翻车。
+
+**B. 三处 LLM 调用补上成本记账（`d5a1812`）**
+- `news_sentiment.py`：每次批量尝试记 `scene="news_assess"`（含重试与失败），
+  `extra={attempt,batch_size,batch_index}`；汇总日志追加
+  `覆盖=x/y 解析失败批=n 调用失败=m`。`_call_news_llm` 签名与返回值未变。
+- `screener.py`：复核池评审记 `scene="candidate_review"`，JSON 修复的第二次调用记
+  `extra={"attempt":2,"repair":true}`，有 `usage_metadata` 时透传真值。
+- `email_sender.py`：日报/周报 HTML 生成记 `scene="email_digest"`，失败记 `ok=False`
+  且不改变原有模板兜底。
+- 工程细节：`_record_news_usage` 自带 1 秒写入熔断（写入 ≥1s 视为存储不可用，
+  30 秒内跳过）——`llm_usage.record` 每次都 `get_db()`，Mongo 不可达时单次写入要
+  6.7s，几十个批次会把研判拖成分钟级；台账是旁路，宁可丢几条也不能拖慢主流程。
+
+**C. 部署与真机**
+
+- 本地 51 条新测试 OK；提交 `d5a1812` → 构建部署 → `ready=200`。
+- 容器全量 **`Ran 3376 tests in 168.6s / OK (skipped=24)`**。
+- 真机跑一次 `run_screening("sim", save=False)`：`news_assess` 从 0 → 2 条，
+  最新一条 `{model: deepseek-v4.1-flash, provider: opencode, ok: true,
+  latency_ms: 20172, prompt_chars: 2406, completion_chars: 739,
+  prompt_tokens: 1504, completion_tokens: 462, attempt: 1, batch_size: 8,
+  batch_index: 0, token_source: None}`（网关不回 usage_metadata，故为字符估算）。
+- 同一次 `stage_seconds`：`fetch_spot 21.1 / prewarm 50.7 / scoring 52.6
+  （eval 1.9）/ llm_news 20.2 / total 100.8` —— 冷缓存（刚重启容器）比热态慢一倍以上，
+  以后跨轮比较阶段耗时必须先说明冷热。
+
+**下一轮优先级**
+1. （A）**打分到底有没有信息**：同池、同退出、同仓位，对比「每天按分数取 top_n」
+   与「每天固定种子随机取 n 只」（多次抽样取中位）。如果随机组与打分组差异落在噪声内，
+   就说明评分没提供 alpha，后续精力应转向「回撤控制 / 仓位管理」而不是继续调因子。
+2. （B）等一两个交易日的数据后看 `news_assess` / `candidate_review` / `email_digest`
+   在成本报表里的占比，确认「选股最贵的一步」到底多少钱。

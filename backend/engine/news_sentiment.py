@@ -680,12 +680,11 @@ class _BatchOutcome(NamedTuple):
 def _news_llm_identity() -> tuple[str, str]:
     """取新闻研判用的 ``(model, provider)``，只读配置、不建客户端。
 
-    优先用 ``get_llm_config()`` 的口径（provider 会小写化）；取不到就回退
-    ``("", "unknown")`` —— 计量字段不值得让研判流程付出一次异常。
-
-    ``get_llm_config()`` 内部还会去 Mongo 的 ``api_keys`` 表补密钥，而这里只
-    需要模型名/供应商；为免每个批次都付一次 Mongo 往返，先读同源的
-    ``get_config()["llm"]``，失败再退回 ``get_llm_config()``。
+    口径与 ``get_llm_config()`` 一致：``quick_model`` + 小写化的 ``provider``，
+    provider 缺失记 ``"unknown"``。这里不直接调 ``get_llm_config()`` 是因为它
+    还会去 Mongo 的 ``api_keys`` 表补密钥，而记账只需要模型名/供应商；先读
+    同源的 ``get_config()["llm"]``，只有拿不到模型名时才退回完整版。
+    任何异常都回退 ``("", "unknown")`` —— 计量字段不值得让研判流程付出异常。
     """
     try:
         from backend.config import get_config
