@@ -552,6 +552,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"每日最多持仓只数，传给引擎 top_n（默认 {DEFAULT_TOP_N}）")
     parser.add_argument("--max-stocks", type=int, default=DEFAULT_MAX_STOCKS, metavar="N",
                         help=f"风控上限，传给 risk_overrides.max_stocks（默认 {DEFAULT_MAX_STOCKS}）")
+    parser.add_argument("--selection-random-seed", type=int, default=None,
+                        metavar="N",
+                        help="对照实验：在过线候选里按该种子随机挑（默认不启用；"
+                             "买入线仍看真实分数，只打乱排序，用于检验评分的排序信息量）")
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--cache-stats", action="store_true",
@@ -588,6 +592,8 @@ def _validate_args(args) -> str | None:
         return "--top-n 必须 ≥ 1"
     if args.max_stocks < 1:
         return "--max-stocks 必须 ≥ 1"
+    if args.selection_random_seed is not None and args.selection_random_seed < 0:
+        return "--selection-random-seed 不能为负"
     if not args.cash > 0:
         return f"--cash 必须 > 0，收到 {args.cash!r}"
     for label, value in (("--start", args.start), ("--end", args.end)):
@@ -659,6 +665,10 @@ def main(argv: list[str] | None = None) -> int:
         "top_n": int(args.top_n),
         "risk_overrides": {"max_stocks": int(args.max_stocks)},
     }
+    # 只有显式给了种子才写进 config：默认路径的 config JSON 保持逐字节不变，
+    # 免得历史产物的字段集合悄悄多出一项。
+    if args.selection_random_seed is not None:
+        config["selection_random_seed"] = int(args.selection_random_seed)
     task_id = f"pool-{tier}-{config['start_date']}-{config['end_date']}"
 
     # 同进程里可能已经跑过别的任务：先清零，后面读到的才是本次回测的计数。

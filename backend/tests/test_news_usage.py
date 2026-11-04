@@ -1,9 +1,12 @@
 """新闻批量研判的用量台账（llm_usage.record）测试。
 
-覆盖三件事：
+覆盖四件事：
 1. 每一次 LLM 尝试（含重试）都写一条台账，字段取自真实调用；
 2. 计量是旁路：``llm_usage.record`` 自己抛异常也不能影响研判结果；
-3. 汇总日志里的「覆盖 / 解析失败批 / 调用失败」来自实际执行结果。
+3. 汇总日志里的「覆盖 / 解析失败批 / 调用失败」来自实际执行结果；
+4. provider 真实用量：响应带完整 ``usage_metadata``（两套键名）或
+   ``response_metadata["token_usage"]`` 时记 ``token_source="provider"`` 与
+   真实 token 数；缺一段、脏值、无 usage 一律回退字符估算，绝不冒充真值。
 
 全部用假 ``_call_news_llm`` + 假 ``llm_usage.record``，不连库、不联网。
 """
@@ -249,6 +252,385 @@ class DefaultConfigByteIdenticalTest(unittest.TestCase):
         }
         self.assertEqual(json.dumps(result, ensure_ascii=False, sort_keys=False),
                          json.dumps(expected, ensure_ascii=False, sort_keys=False))
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  provider 真实用量：usage_metadata / response_metadata["token_usage"]
+#
+# 2026-11-04 审计：news_assess 的台账只有字符估算（没有 token_source），而
+# screener / email_sender 都能从响应里取 usage 并记 "provider"。下面这组测试
+# 锁死三件事：完整真值 → "provider"；缺一段/脏值 → 回退估算；旁路提取永不抛。
+# ═══════════════════════════════════════════════════════════════════════
+
+_MISSING = object()
+
+
+class _FakeResponse:
+    """假 AIMessage：只提供 ``content`` 与两种 metadata。
+
+    metadata 默认**不存在**（而不是 ``None``），用来证明提取逻辑走的是
+    ``getattr(..., None)`` —— 真实网关返回的两种形状都见过。
+    """
+
+    def __init__(self, content="", *, usage_metadata=_MISSING,
+                 response_metadata=_MISSING):
+        self.content = content
+        if usage_metadata is not _MISSING:
+            self.usage_metadata = usage_metadata
+        if response_metadata is not _MISSING:
+            self.response_metadata = response_metadata
+
+
+class ProviderUsageExtractionTest(unittest.TestCase):
+    """``_provider_usage``：只认「两段都合法」的完整真值，其余一律 None。"""
+
+    def test_usage_metadata_with_input_output_tokens(self):
+        response = _FakeResponse(usage_metadata={
+            "input_tokens": 120, "output_tokens": 34})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 120, "completion_tokens": 34})
+
+    def test_usage_metadata_with_prompt_completion_tokens(self):
+        response = _FakeResponse(usage_metadata={
+            "prompt_tokens": 88, "completion_tokens": 12})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 88, "completion_tokens": 12})
+
+    def test_response_metadata_token_usage_is_the_fallback(self):
+        response = _FakeResponse(response_metadata={
+            "token_usage": {"prompt_tokens": 7, "completion_tokens": 3}})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 7, "completion_tokens": 3})
+
+    def test_usage_metadata_wins_over_response_metadata(self):
+        response = _FakeResponse(
+            usage_metadata={"input_tokens": 5, "output_tokens": 6},
+            response_metadata={"token_usage": {
+                "prompt_tokens": 500, "completion_tokens": 600}})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 5, "completion_tokens": 6})
+
+    def test_empty_usage_metadata_does_not_mask_the_fallback(self):
+        response = _FakeResponse(
+            usage_metadata={},
+            response_metadata={"token_usage": {
+                "input_tokens": 1, "output_tokens": 2}})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 1, "completion_tokens": 2})
+
+    def test_zero_tokens_are_legal(self):
+        response = _FakeResponse(usage_metadata={
+            "input_tokens": 0, "output_tokens": 0})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 0, "completion_tokens": 0})
+
+    def test_numeric_string_is_normalized_like_llm_usage(self):
+        # llm_usage._token_value / screener._usage_token_number 都按 int()
+        # 接受数字字符串；这里同一口径，避免「网关回了 "120" 就整条降级」。
+        response = _FakeResponse(usage_metadata={
+            "input_tokens": "120", "output_tokens": "34"})
+        self.assertEqual(ns._provider_usage(response),
+                         {"prompt_tokens": 120, "completion_tokens": 34})
+
+    def test_missing_or_partial_usage_returns_none(self):
+        cases = {
+            "无任何 metadata": _FakeResponse(),
+            "usage_metadata=None": _FakeResponse(usage_metadata=None),
+            "空 dict": _FakeResponse(usage_metadata={}),
+            "只有 input": _FakeResponse(usage_metadata={"input_tokens": 120}),
+            "只有 output": _FakeResponse(usage_metadata={"output_tokens": 3}),
+            "只有 prompt": _FakeResponse(usage_metadata={"prompt_tokens": 5}),
+            "response_metadata 不是 dict": _FakeResponse(
+                response_metadata={"token_usage": "nope"}),
+            "response_metadata 缺 token_usage": _FakeResponse(
+                response_metadata={"finish_reason": "stop"}),
+        }
+        for name, response in cases.items():
+            with self.subTest(case=name):
+                self.assertIsNone(ns._provider_usage(response))
+
+    def test_dirty_values_return_none_without_raising(self):
+        dirty = [-1, "abc", None, True, False, [], {}, object()]
+        for value in dirty:
+            with self.subTest(value=repr(value)):
+                response = _FakeResponse(usage_metadata={
+                    "input_tokens": value, "output_tokens": 34})
+                self.assertIsNone(ns._provider_usage(response))
+                response = _FakeResponse(usage_metadata={
+                    "input_tokens": 120, "output_tokens": value})
+                self.assertIsNone(ns._provider_usage(response))
+
+    def test_dirty_metadata_object_never_raises(self):
+        class _BoomUsage:
+            @property
+            def usage_metadata(self):
+                raise RuntimeError("boom")
+
+        class _BoomMeta:
+            usage_metadata = None
+
+            @property
+            def response_metadata(self):
+                raise RuntimeError("boom")
+
+        self.assertIsNone(ns._provider_usage(_BoomUsage()))
+        self.assertIsNone(ns._provider_usage(_BoomMeta()))
+        self.assertIsNone(ns._provider_usage(None))
+        self.assertIsNone(ns._usage_from_mapping(["not", "a", "dict"]))
+
+
+class NewsUsageProviderRecordTest(unittest.TestCase):
+    """端到端：``_call_news_llm`` 带回的 usage 决定台账的 token_source。"""
+
+    def setUp(self):
+        # 台账的 30 秒慢写熔断是模块级状态，清零让本类与执行顺序无关。
+        ns._news_usage_skip_until = 0.0
+
+    def _assess(self, reply, code="510050"):
+        recorder = _Recorder()
+        with mock.patch.object(ns, "_call_news_llm", return_value=reply), \
+                mock.patch.object(llm_usage, "record", recorder):
+            result = ns.llm_batch_news_assessment([_cand(code)])
+        return result, recorder
+
+    def test_provider_usage_with_input_output_keys(self):
+        payload = _payload(["510050"])
+        response = _FakeResponse(payload, usage_metadata={
+            "input_tokens": 120, "output_tokens": 34})
+        result, recorder = self._assess((payload, ns._provider_usage(response)))
+
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        self.assertEqual(len(recorder.calls), 1)
+        rec = recorder.calls[0]
+        self.assertEqual(rec["usage"],
+                         {"prompt_tokens": 120, "completion_tokens": 34})
+        self.assertEqual(rec["token_source"], "provider")
+        # 既有字段一个不少、一个不改
+        self.assertEqual(rec["scene"], "news_assess")
+        self.assertEqual(rec["extra"],
+                         {"attempt": 1, "batch_size": 1, "batch_index": 0})
+        self.assertTrue(rec["ok"])
+        self.assertIsNone(rec["error"])
+        self.assertGreater(rec["prompt_chars"], 0)
+        self.assertEqual(rec["completion_chars"], len(payload))
+
+    def test_provider_usage_with_prompt_completion_keys(self):
+        payload = _payload(["510050"])
+        response = _FakeResponse(payload, usage_metadata={
+            "prompt_tokens": 88, "completion_tokens": 12})
+        result, recorder = self._assess((payload, ns._provider_usage(response)))
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        rec = recorder.calls[0]
+        self.assertEqual(rec["token_source"], "provider")
+        self.assertEqual(rec["usage"],
+                         {"prompt_tokens": 88, "completion_tokens": 12})
+
+    def test_response_metadata_token_usage_reaches_the_ledger(self):
+        payload = _payload(["510050"])
+        response = _FakeResponse(payload, response_metadata={
+            "token_usage": {"prompt_tokens": 64, "completion_tokens": 16}})
+        result, recorder = self._assess((payload, ns._provider_usage(response)))
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        rec = recorder.calls[0]
+        self.assertEqual(rec["token_source"], "provider")
+        self.assertEqual(rec["usage"],
+                         {"prompt_tokens": 64, "completion_tokens": 16})
+
+    def test_no_usage_falls_back_to_estimate(self):
+        payload = _payload(["510050"])
+        result, recorder = self._assess((payload, None))
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        rec = recorder.calls[0]
+        self.assertNotIn("usage", rec)
+        # 历史文档结构：不传 usage 就不写 token_source 字段（值为 None）
+        self.assertNotIn("token_source", rec)
+        self.assertIsNone(rec.get("token_source"))
+        self.assertEqual(rec["completion_chars"], len(payload))
+        self.assertTrue(rec["ok"])
+
+    def test_partial_usage_falls_back_to_estimate(self):
+        payload = _payload(["510050"])
+        response = _FakeResponse(payload, usage_metadata={"input_tokens": 120})
+        self.assertIsNone(ns._provider_usage(response))
+        # 即使调用方硬塞半截 usage，_record_news_usage 也会再校验一次
+        result, recorder = self._assess((payload, {"input_tokens": 120}))
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        rec = recorder.calls[0]
+        self.assertNotIn("usage", rec)
+        self.assertIsNone(rec.get("token_source"))
+
+    def test_dirty_usage_falls_back_without_raising(self):
+        payload = _payload(["510050"])
+        dirty = [
+            {"prompt_tokens": -1, "completion_tokens": 5},
+            {"prompt_tokens": "abc", "completion_tokens": 5},
+            {"prompt_tokens": None, "completion_tokens": 5},
+            {"prompt_tokens": True, "completion_tokens": 5},
+            {"prompt_tokens": 5},
+            {},
+            "not-a-dict",
+        ]
+        for usage in dirty:
+            with self.subTest(usage=usage):
+                result, recorder = self._assess((payload, usage))
+                self.assertEqual(result["510050"]["sentiment"], "偏多")
+                rec = recorder.calls[0]
+                self.assertNotIn("usage", rec)
+                self.assertIsNone(rec.get("token_source"))
+                self.assertTrue(rec["ok"])
+
+    def test_legacy_string_reply_still_uses_estimate(self):
+        # 旧打桩方只返回 str：契约不变，按「没拿到真值」走字符估算。
+        payload = _payload(["510050"])
+        result, recorder = self._assess(payload)
+        self.assertEqual(result["510050"]["sentiment"], "偏多")
+        rec = recorder.calls[0]
+        self.assertNotIn("usage", rec)
+        self.assertNotIn("token_source", rec)
+
+    def test_failed_call_records_no_usage_but_ok_false(self):
+        recorder = _Recorder()
+        with mock.patch.object(ns, "_call_news_llm",
+                               side_effect=RuntimeError("boom")), \
+                mock.patch.object(llm_usage, "record", recorder):
+            result = ns.llm_batch_news_assessment([_cand("510050")])
+
+        self.assertEqual(result, {})
+        self.assertEqual(len(recorder.calls), ns._NEWS_BATCH_ATTEMPTS)
+        for rec in recorder.calls:
+            self.assertFalse(rec["ok"])
+            self.assertIn("RuntimeError", rec["error"])
+            self.assertEqual(rec["completion_chars"], 0)
+            self.assertNotIn("usage", rec)
+            self.assertNotIn("token_source", rec)
+
+
+class _FakeCollection:
+    def __init__(self):
+        self.docs: list[dict] = []
+
+    def insert_one(self, doc):
+        self.docs.append(doc)
+
+
+class _FakeDB:
+    """只实现 ``db[COLL].insert_one(doc)`` 的假库。"""
+
+    def __init__(self):
+        self.collection = _FakeCollection()
+
+    def __getitem__(self, name):
+        return self.collection
+
+
+class NewsUsageLedgerDocumentTest(unittest.TestCase):
+    """过真实 ``llm_usage.record``，看落库文档里的 token 数与 token_source。"""
+
+    PROMPT = "新闻批量研判提示词"
+    CONTENT = "[]"
+
+    def setUp(self):
+        ns._news_usage_skip_until = 0.0
+
+    def _write(self, usage=None, ok=True, error=None, content=None):
+        if content is None:
+            content = self.CONTENT
+        db = _FakeDB()
+        with mock.patch.object(llm_usage, "get_db", return_value=db):
+            ns._record_news_usage(
+                self.PROMPT, content, 42, attempt=1, batch_size=3,
+                batch_index=0, ok=ok, error=error, usage=usage)
+        self.assertEqual(len(db.collection.docs), 1)
+        return db.collection.docs[0]
+
+    def test_provider_usage_lands_as_provider(self):
+        doc = self._write({"prompt_tokens": 120, "completion_tokens": 34})
+        self.assertEqual(doc["token_source"], "provider")
+        self.assertEqual(doc["prompt_tokens"], 120)
+        self.assertEqual(doc["completion_tokens"], 34)
+        self.assertEqual(doc["total_tokens"], 154)
+        # 既有字段照旧
+        self.assertEqual(doc["scene"], "news_assess")
+        self.assertEqual(doc["latency_ms"], 42)
+        self.assertEqual(doc["prompt_chars"], len(self.PROMPT))
+        self.assertEqual(doc["completion_chars"], len(self.CONTENT))
+        self.assertEqual(doc["attempt"], 1)
+        self.assertEqual(doc["batch_size"], 3)
+        self.assertEqual(doc["batch_index"], 0)
+        self.assertTrue(doc["ok"])
+        self.assertIsNone(doc["error"])
+
+    def test_no_usage_keeps_historical_document_shape(self):
+        doc = self._write(None)
+        self.assertNotIn("token_source", doc)
+        self.assertEqual(doc["prompt_tokens"],
+                         llm_usage.estimate_tokens(len(self.PROMPT)))
+        self.assertEqual(doc["completion_tokens"],
+                         llm_usage.estimate_tokens(len(self.CONTENT)))
+
+    def test_partial_or_dirty_usage_never_labeled_provider(self):
+        for usage in ({"prompt_tokens": 120},
+                      {"prompt_tokens": 120, "completion_tokens": -1},
+                      {"input_tokens": "abc", "output_tokens": 3},
+                      {"prompt_tokens": None, "completion_tokens": None}):
+            with self.subTest(usage=usage):
+                doc = self._write(usage)
+                self.assertNotEqual(doc.get("token_source"), "provider")
+                self.assertEqual(
+                    doc["prompt_tokens"],
+                    llm_usage.estimate_tokens(len(self.PROMPT)))
+
+    def test_failed_call_writes_ok_false_without_usage(self):
+        # 与 _assess_news_batch 的失败分支一致：正文按 "" 记（completion 0）
+        doc = self._write(ok=False, error=RuntimeError("boom"), content="")
+        self.assertFalse(doc["ok"])
+        self.assertIn("RuntimeError", doc["error"])
+        self.assertNotEqual(doc.get("token_source"), "provider")
+        self.assertEqual(doc["completion_chars"], 0)
+        self.assertEqual(doc["completion_tokens"],
+                         llm_usage.estimate_tokens(0))
+
+
+class NewsLlmCallWiringTest(unittest.TestCase):
+    """``_call_news_llm`` 的返回值接线：一次 invoke + (text, usage)。"""
+
+    def _invoke(self, response):
+        fake_llm = mock.Mock()
+        fake_llm.invoke.return_value = response
+        cfg = {"quick_model": "deepseek-chat",
+               "base_url": "http://gw.test/v1",
+               "api_key": "sk-test",
+               "extra_headers": None}
+        with mock.patch("backend.config.get_llm_config", return_value=cfg), \
+                mock.patch("langchain_openai.ChatOpenAI",
+                           return_value=fake_llm):
+            text, usage = ns._call_news_llm("提示词")
+        return text, usage, fake_llm
+
+    def test_returns_text_and_usage_from_the_response(self):
+        payload = _payload(["510050"])
+        response = _FakeResponse(payload, usage_metadata={
+            "input_tokens": 99, "output_tokens": 7})
+        text, usage, fake_llm = self._invoke(response)
+        self.assertEqual(text, payload)
+        self.assertEqual(usage, {"prompt_tokens": 99, "completion_tokens": 7})
+        # 不重试：仍然只有一次 invoke，参数也没变
+        fake_llm.invoke.assert_called_once_with("提示词")
+
+    def test_returns_none_usage_when_response_has_none(self):
+        text, usage, _ = self._invoke(_FakeResponse("[]"))
+        self.assertEqual(text, "[]")
+        self.assertIsNone(usage)
+
+    def test_split_helper_keeps_legacy_string_contract(self):
+        self.assertEqual(ns._split_news_llm_reply("[]"), ("[]", None))
+        self.assertEqual(
+            ns._split_news_llm_reply(("[]", {"prompt_tokens": 1,
+                                             "completion_tokens": 2})),
+            ("[]", {"prompt_tokens": 1, "completion_tokens": 2}))
+        # 只有二元组会被拆；其他形状原样当正文、usage 记 None
+        self.assertEqual(ns._split_news_llm_reply(("[]", "dirty")),
+                         ("[]", None))
 
 
 if __name__ == "__main__":

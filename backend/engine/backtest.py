@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -82,6 +83,22 @@ class BacktestEngine:
         # （top_n、max_stocks、空余仓位）卡住」。
         # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
+        # 评分排序对照组（默认关闭）：买入线判定仍用真实 score（该不该有候选
+        # 不变），但日内在过线候选里随机挑 —— 与主线唯一的差别就是「排序」，
+        # 买入日、仓位、退出规则、数据全部相同。用来回答「评分排序到底有没有
+        # 信息量」：随机挑与按分排序的收益差，就是排序本身贡献的那部分。
+        # 解析口径：缺失 / None / 非整数 / 负数 = 关闭，不抛错（回测是长任务，
+        # 一个配置笔误不该让整轮结果变成 error）；0 是合法种子，必须与关闭区分。
+        # 只认真正的 int：浮点（含 1.5 和 7.0）一律不算 —— int(1.5) 会悄悄截成
+        # 1，宁可关掉也不要跑一个「看起来设了种子」的错实验；bool 是 int 的子类，
+        # 但 True 不是种子，同样按关闭处理。
+        _raw_seed = config.get("selection_random_seed")
+        _seed: int | None = None
+        if (isinstance(_raw_seed, int)
+                and not isinstance(_raw_seed, bool)
+                and _raw_seed >= 0):
+            _seed = _raw_seed
+        self.selection_random_seed: int | None = _seed
         # 到期换仓（默认关闭）：持仓自然日 >= max_hold_days 时，当日收盘排队、
         # 次日开盘卖出，把 max_stocks 名额让给新信号。背景：只有止损/止盈/
         # 结束平仓三条卖出路径时，同一批标的 15 笔闭环里持有天数中位 57 天、
@@ -326,7 +343,23 @@ class BacktestEngine:
             # 就会选出不同的票（实测同一 277 只池，CSV 行序 11 笔/+3.04%，
             # 按 (-bars, code) 重排后 9 笔/+3.85%）。(-score, code) 是全序，
             # 因此选股结果与 universe 输入顺序无关。
-            scores.sort(key=lambda x: (-x[1], x[0]))
+            if self.selection_random_seed is None:
+                scores.sort(key=lambda x: (-x[1], x[0]))
+            else:
+                # 对照组：买入线判定仍是上面的真实 score（`if score >= 0.6`
+                # 一个字没动），这里只替换「排序」—— 与主线唯一的差别。
+                # 键按 (种子, 日期, code) 派生，每个候选一个独立 Random：
+                # - 同一天同一池完全可复现，跨进程也一致（Mersenne Twister
+                #   对固定种子的 random() 序列是稳定的），不碰全局 random 状态；
+                # - code 参与种子，同一只票在不同天/不同池里得到不同键；
+                # - 键在排序前一次性算好，不依赖 universe 的遍历顺序。
+                rk = {
+                    code: random.Random(
+                        f"{self.selection_random_seed}:{date_str}:{code}"
+                    ).random()
+                    for code, _score, _result in scores
+                }
+                scores.sort(key=lambda x: (-rk[x[0]], x[0]))
             slots = self.max_stocks - occupied
             picks = scores[:min(self.top_n, slots)]
             if self.record_candidates:
@@ -590,6 +623,11 @@ class BacktestEngine:
         metrics["exit_reasons"] = self._count_exit_reasons()
         # 数据版本：同一份参数换一版日线就可能跑出不同的收益，读数必须能追溯。
         metrics["data_snapshot"] = self._data_snapshot()
+        # 排序对照开关的种子：关闭时是 None。回显它才能事后核对「这轮到底是
+        # 按分排序还是随机排序、用的是哪个种子」—— 只看 orders 分不出来，而
+        # 同一个种子必须能复现同一批买入标的。error 路径也挂上（metrics 此时
+        # 没有 _calc_metrics 的键，这个键不能跟着丢）。
+        metrics["selection_random_seed"] = self.selection_random_seed
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
             # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积

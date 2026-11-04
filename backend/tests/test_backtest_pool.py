@@ -387,6 +387,34 @@ class CliTest(_TempDirCase):
         self.assertEqual(rc, 2)
         self.assertIn("--limit", err)
 
+    def test_negative_selection_seed_returns_2(self):
+        rc, _, err = _run_cli(["--selection-random-seed", "-1"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--selection-random-seed", err)
+
+    def test_selection_seed_is_wired_into_config(self):
+        fake = {"status": "done", "config": {}, "metrics": {},
+                "orders": [], "nav_curve": []}
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, _, _ = _run_cli(self._argv("--selection-random-seed", "7"))
+
+        self.assertEqual(rc, 0)
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["selection_random_seed"], 7)
+
+    def test_selection_seed_absent_when_not_given(self):
+        fake = {"status": "done", "config": {}, "metrics": {},
+                "orders": [], "nav_curve": []}
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, _, _ = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0)
+        cfg = eng_cls.call_args.args[0]
+        self.assertNotIn("selection_random_seed", cfg)
+
     def test_bad_date_returns_2(self):
         rc, _, err = _run_cli(["--start", "2023/11/01"])
 

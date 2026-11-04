@@ -573,8 +573,103 @@ def _build_news_prompt(news_blocks: list[str], codes: list[str]) -> str:
     )
 
 
-def _call_news_llm(prompt: str) -> str:
-    """跑一次新闻研判 LLM，返回原始文本（抽出来便于测试打桩）。"""
+# ── provider 真实用量提取 ────────────────────────────────────────────
+# 2026-11-04 审计：news_assess 的台账只有字符估算（``token_source`` 缺失），
+# 而同进程里 ``screener._llm_multi_round_review`` / ``email_sender._llm_html``
+# 都能从响应对象取到 provider 回传的用法并记 ``token_source="provider"``。
+# 这是实现遗漏，不是网关限制：``ChatOpenAI.invoke`` 返回的 AIMessage 带
+# ``usage_metadata``，部分网关只把它塞在 ``response_metadata["token_usage"]``。
+#
+# 两套键名都认：langchain 标准是 ``input_tokens`` / ``output_tokens``，
+# 部分网关回 ``prompt_tokens`` / ``completion_tokens``。两段都能归一成非负
+# 整数才算真值 —— 宁可记估算，也不把部分真值贴上 provider 的标签
+# （与 ``llm_usage._resolve_token_source`` / ``screener._llm_usage_payload``
+# 的口径一致）。
+_USAGE_PROMPT_KEYS = ("input_tokens", "prompt_tokens")
+_USAGE_COMPLETION_KEYS = ("output_tokens", "completion_tokens")
+
+
+def _usage_token_number(value) -> int | None:
+    """把 usage 里的一个 token 数字归一成非负 int；脏值返回 ``None``。
+
+    与 ``screener._usage_token_number`` / ``llm_usage._token_value`` 同口径：
+    ``None``、布尔值、负数、无法转 int 都算「没拿到」；``0`` 是合法值
+    （例如空输出）。``int()`` 吃得下的数字字符串（``"120"``）按同一口径
+    接受 —— 仓里既有的用量归一都是 ``int(value)``，这里不另立标准。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
+def _usage_from_mapping(mapping) -> dict | None:
+    """从一个 usage 映射里取**完整**的一对 token 数。
+
+    返回归一后的 ``{"prompt_tokens": int, "completion_tokens": int}``；只有
+    两段都拿到合法非负整数才返回，否则 ``None`` —— 部分真值不能冒充完整真值。
+    键名先试 langchain 标准名，该键缺失或值是脏值（负数/布尔/非数字字符串）
+    时再试另一套命名，避免「换个键名就整条降级成估算」。
+    """
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+
+    def _first(keys):
+        for key in keys:
+            if key not in mapping:
+                continue
+            number = _usage_token_number(mapping.get(key))
+            if number is not None:
+                return number
+        return None
+
+    prompt_tokens = _first(_USAGE_PROMPT_KEYS)
+    completion_tokens = _first(_USAGE_COMPLETION_KEYS)
+    if prompt_tokens is None or completion_tokens is None:
+        return None
+    return {"prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens}
+
+
+def _provider_usage(response) -> dict | None:
+    """从 LLM 响应对象上取 provider 回传的真实用量。
+
+    优先级（前者拿到完整一对就不再往下看）：
+
+    1. ``response.usage_metadata`` —— langchain 标准位置；
+    2. ``response.response_metadata["token_usage"]`` —— 部分网关只回这里。
+
+    两段都拿到合法非负整数才算真值；缺一段、脏值、根本不是 dict、属性访问
+    抛异常，一律返回 ``None``，由调用方回退字符估算。本函数**永不抛异常**：
+    计量是旁路，不能让一次脏 metadata 把研判正文也弄丢。
+    """
+    if response is None:
+        return None
+    try:
+        usage = _usage_from_mapping(getattr(response, "usage_metadata", None))
+    except Exception:                   # usage_metadata 是脏对象 / 属性抛错
+        usage = None
+    if usage is not None:
+        return usage
+    try:
+        metadata = getattr(response, "response_metadata", None)
+        if isinstance(metadata, dict):
+            return _usage_from_mapping(metadata.get("token_usage"))
+    except Exception:                   # response_metadata 是脏对象
+        pass
+    return None
+
+
+def _call_news_llm(prompt: str) -> tuple[str, dict | None]:
+    """跑一次新闻研判 LLM，返回 ``(原始文本, provider 真实用量 | None)``。
+
+    调用次数/参数与改动前完全一致：仍然只有一次 ``invoke``（不重试、不改
+    ``max_tokens``、不改 prompt）。第二个返回值只是旁路信息，提取失败就意味着
+    ``None``，由记账侧回退字符估算，绝不影响正文。
+    """
     from backend.config import get_llm_config
     from langchain_openai import ChatOpenAI
 
@@ -587,7 +682,21 @@ def _call_news_llm(prompt: str) -> str:
         max_tokens=2000,
         default_headers=llm_cfg.get("extra_headers"),
     )
-    return (llm.invoke(prompt).content or "")
+    response = llm.invoke(prompt)
+    return (getattr(response, "content", "") or ""), _provider_usage(response)
+
+
+def _split_news_llm_reply(reply) -> tuple[object, dict | None]:
+    """把 ``_call_news_llm`` 的返回值归一成 ``(正文, usage | None)``。
+
+    正式实现返回 ``(text, usage)`` 二元组；历史打桩方/调用方仍可能按旧契约
+    只返回 ``str``，此时按「没拿到真值」处理（``usage=None`` → 字符估算），
+    保证既有测试与外部打桩不受返回值变化影响。usage 不是 dict 一律当没拿到。
+    """
+    if isinstance(reply, tuple) and len(reply) == 2:
+        text, usage = reply
+        return text, usage if isinstance(usage, dict) else None
+    return reply, None
 
 
 def _collect_news_blocks(candidates: list[dict]) -> list[tuple[str, str]]:
@@ -725,12 +834,22 @@ def _news_usage_mongo_ready() -> bool:
 def _record_news_usage(prompt: str, content: str, latency_ms: int, *,
                        attempt: int, batch_size: int,
                        batch_index: int | None,
-                       ok: bool, error: Exception | None = None) -> None:
+                       ok: bool, error: Exception | None = None,
+                       usage: dict | None = None) -> None:
     """把一次新闻研判尝试写进 ``token_usage`` 台账（旁路，永不抛）。
 
-    ``llm_usage.record`` 自己已经吞异常；这里再包一层是为了将来它改成会抛
-    时也不会把研判流程带崩 —— 计量失败只留一条 debug 日志。``error`` 按
-    ``"异常类名: 消息"`` 截断到 200 字符。
+    ``usage`` 是 ``_provider_usage`` 提取到的 provider 真实用量。**只有两段
+    都拿到合法非负整数**才给 ``llm_usage.record`` 传 ``usage`` 并显式声明
+    ``token_source="provider"``（此时落库的是 provider 的真实 prompt/completion
+    tokens）；否则整条记录保持历史口径：不传 usage、不写 ``token_source``
+    字段，token 由 ``llm_usage`` 按字符估算 —— 与改动前的文档结构逐键一致，
+    绝不把估算值贴上 provider 的标签。
+
+    其余字段（``scene="news_assess"``、``attempt``、``batch_size``、
+    ``batch_index``、``ok``、``error``、``latency_ms``、``prompt_chars``、
+    ``completion_chars``）一律不变。``llm_usage.record`` 自己已经吞异常；这里
+    再包一层是为了将来它改成会抛时也不会把研判流程带崩 —— 计量失败只留一条
+    debug 日志。``error`` 按 ``"异常类名: 消息"`` 截断到 200 字符。
     """
     global _news_usage_skip_until
     try:
@@ -742,6 +861,11 @@ def _record_news_usage(prompt: str, content: str, latency_ms: int, *,
         extra = {"attempt": attempt, "batch_size": batch_size}
         if batch_index is not None:
             extra["batch_index"] = batch_index
+        # 这里再校验一次：调用方即使传了半截/脏 usage，也只回退估算，不会
+        # 让一条「部分是估算、部分是真值」的记录冒充 provider。
+        truth = _usage_from_mapping(usage)
+        usage_fields = ({"usage": truth, "token_source": "provider"}
+                        if truth is not None else {})
         write_started = time.monotonic()
         llm_usage.record(
             model=model,
@@ -754,6 +878,7 @@ def _record_news_usage(prompt: str, content: str, latency_ms: int, *,
             error=(None if error is None
                    else f"{type(error).__name__}: {error}"[:200]),
             extra=extra,
+            **usage_fields,
         )
         if time.monotonic() - write_started >= _NEWS_USAGE_SLOW_SECONDS:
             _news_usage_skip_until = time.monotonic() + _NEWS_USAGE_RETRY_SECONDS
@@ -773,7 +898,9 @@ def _assess_news_batch(codes: list[str], prompt: str,
     items，其余批次照常返回。``error`` 只用于上层日志，不影响控制流。
 
     每一次尝试（含重试）都会写一条台账：调用成功记 ``ok=True``（解析为空也
-    算成功，completion 是模型真实返回的文本），抛异常记 ``ok=False``。
+    算成功，completion 是模型真实返回的文本），抛异常记 ``ok=False``。成功
+    尝试还会把 ``_call_news_llm`` 带回的 provider 真实用量一起交给
+    ``_record_news_usage``；失败尝试没有用量，只记 ``ok=False`` + ``error``。
     """
     t0 = time.perf_counter()
     items: list[dict] = []
@@ -783,10 +910,13 @@ def _assess_news_batch(codes: list[str], prompt: str,
     for attempt in range(1, _NEWS_BATCH_ATTEMPTS + 1):
         started = time.perf_counter()
         try:
-            content = _call_news_llm(prompt)
+            # 二元组是正式实现的返回；旧打桩方返回 str 时 usage 记 None，
+            # 走字符估算 —— 打桩契约不变。
+            content, usage = _split_news_llm_reply(_call_news_llm(prompt))
         except Exception as e:          # 调用失败：本批降级，不连累其他批
             call_failures += 1
             last_error = e
+            # 失败的调用没有 provider 用量：不传 usage，只记 ok=False + error
             _record_news_usage(
                 prompt, "", int((time.perf_counter() - started) * 1000),
                 attempt=attempt, batch_size=len(codes),
@@ -800,7 +930,7 @@ def _assess_news_batch(codes: list[str], prompt: str,
             _record_news_usage(
                 prompt, content, int((time.perf_counter() - started) * 1000),
                 attempt=attempt, batch_size=len(codes),
-                batch_index=batch_index, ok=True)
+                batch_index=batch_index, ok=True, usage=usage)
             try:
                 items = _parse_news_items(content)
             except Exception as e:      # 解析器自身出错也按本批失败降级
