@@ -3591,3 +3591,29 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 - W3 新建 `backend/scripts/screening_profile.py` + 测试：阶段打点（spot/prewarm/scoring/llm_news）与 `--json` 输出，供后续轮次复现。
 
 **待续（写入 HANDOFF 下次）**：①新闻二评并发后的真机读数；②评分线程内耗时分布（首次拿到）；③四窗口/参数网格用新指标口径重跑；④helpers：`.venv\Scripts\python.exe` 跑本地测试（此前误记 apscheduler 为环境缺口）。
+
+## 第 29 轮 · optimize + test（2026-11-04 15:4x）
+
+**本轮三路（文件不相交）+ 我的一处改动（提交 `c26fd79`）**
+
+1. **新闻 LLM 分批并发**（W1，`backend/engine/news_sentiment.py`）：`llm_batch_news_assessment` 保持原分批与原 prompt，只把批间循环改成线程池；`QT_NEWS_LLM_WORKERS` 默认 2、上限 4，坏值回退；单批失败降级为该批「无舆情」，其余批照常；结果顺序与串行一致。9 条新测试（含 2 批各 sleep 0.2s 断言墙钟 < 0.35s）。
+2. **评分阶段统计**（W2，`backend/engine/screener.py`）：新增 `last_scoring_stats()` 与一条固定格式日志 `评分阶段：workers=.. evaluated=.. skipped=.. cache_hit=.. cache_miss=.. wall=..s per_symbol=..ms`；新增 `prewarm_s`/`eval_wall_s` 两个分项，把「等网络」与「算因子」拆开。行为/排序/线程池大小全部不变。12 条测试。
+3. **选股画像工具**（W3，新建 `backend/scripts/screening_profile.py`）：`Stage` 上下文管理器、`format_stages`、`build_report`、`summarize_result`、`install_stage_probes`（只计时、可幂等还原）、CLI `--scenario/--json/--quiet`。26 条测试。它不覆盖线程内 CPU（perf_counter 只看调用线程），报告里已写明。
+4. **回测数据版本快照**（我，`backend/engine/backtest.py`）：`metrics["data_snapshot"] = {max_updated_at, docs, codes}`，一次回测最多查一次库，拿不到就 `None`（并用模块级负缓存避免每个单测都等 5s 的 Mongo 超时）。新增 `backend/tests/test_backtest_data_snapshot.py` 7 条，并把两处「metrics 键序不变」断言更新到含 `data_snapshot`。
+
+**为什么加数据快照（今天的真事）**：2026-11-04 15:25 那次日线刷新重写了约 32 万条文档；同一窗口、同一条命令，上午读到 `+16.51%`、下午读到 `+8.24%`（32 笔 vs 34 笔，skip 都是 19）。两次都「算对了」，差的是数据版本。没有快照，这种差异事后无法解释，也无法判断两组读数能不能对比。现在 y1a 的读数带着 `{'max_updated_at': '2026-11-04 15:55:21', 'docs': 293862, 'codes': 277}`。
+
+**真机验证（`c26fd79`，容器）**
+- 容器全量：`Ran 3322 tests / OK (skipped=24)`，exit 0。
+- `screening_profile --scenario sim`：**总 87.2s**（同日早些时候的 cProfile 是 118.3s，缓存温度不同，不能当严格 A/B），阶段：`_apply_llm_news_assessment=46.5s`、`_fetch_spot_data=19.6s`、`_apply_qbot_strategy_scores=14.0s`（其中 `prewarm_s=12.0s`、`eval_wall_s≈2s`）、候选 15 只、可买 0、最高分 0.690。
+- 评分统计日志：`评分阶段：workers=4 evaluated=120 skipped=0 cache_hit=0 cache_miss=120 wall=14.0s per_symbol=116.7ms` —— 120 只第一次评估全是 miss（预期）；116.7ms/只 是「含预热的墙钟/只数」，纯计算看 `eval_wall_s*1000/120 ≈ 17ms`，与早期 35ms 量级一致。
+- 新闻并发日志：`新闻批量评估：批次=2 并发=2 墙钟=46.5s 单批=46.5/12.4s 失败=0` —— 并发生效（墙钟取大者），但**一批就要 46.5s**，说明瓶颈是「单批 60 只塞进一个 prompt」的模型时延，不是批间串行。下一轮该切的是**批大小**而不是并发数。
+- `_prewarm_qbot_review` 从第 16 轮画像的 47.9s 降到 12.0s（缓存热），与「预热并发」的方向一致。
+
+**下一轮（30 optimize）优先级**
+1. 新闻批大小可配：把「每批 N 只」做成常量/env（默认不变），试 N=30 → 4 批并发，测模型时延与打分覆盖；注意 prompt 变短可能改变打分质量，要对比「同一批标的的分数差」。
+2. `screening_profile` 接进盘前：把阶段耗时写进 `screening_results` 的 summary，前端/日志可直接看。
+3. 数据快照进 `backtest_pool` 的 JSON（已自动，metrics 里带）+ HANDOFF 表格标注快照。
+4. 四窗口重跑要在「数据刷新结束后」做，并把 `data_snapshot` 一起记录。
+
+**教训**：任何「同一条命令、两组读数」都必须先问数据版本；`updated_at` 是比「今天」更细的版本口径。

@@ -1499,3 +1499,31 @@ reasons: ['token_budget_exhausted']
 - 待续：①预算改按金额（单价可配）；②`stream/astream` 的 meter 覆盖（本轮已确认 TA 只对 graph 流式、LLM 走 invoke，meter 的 `ChatOpenAI._generate/_agenerate` 覆盖完整）；③08:50 观察预算日志与 `deep_budget_skips`；④预热并发在上游限流时的副本调节（`QT_NEWS_PREWARM_WORKERS`）。
 - **文档事故**：本轮 HANDOFF 与 journal 曾被 `Out-File -Encoding ascii` 写成问号（脚本里的中文在写临时文件时就被 ascii 掉了），已按行号截断重写。改文本一律用 `write`/`edit` 工具或「UTF-8 写出的 Python 脚本」，不要用 PowerShell 的 ascii 重定向转手。
 
+
+## §38 第 29 轮：新闻分批并发、评分统计、画像工具、回测数据快照（c26fd79）
+
+### 38.1 本轮改动
+
+- `backend/engine/news_sentiment.py::llm_batch_news_assessment`：分批与 prompt 保持原样，批间改并发（`QT_NEWS_LLM_WORKERS`，默认 2、上限 4）；单批失败只降级该批；结果顺序与串行一致。
+- `backend/engine/screener.py`：`last_scoring_stats()` + 固定日志 `评分阶段：workers=… evaluated=… skipped=… cache_hit=… cache_miss=… wall=…s per_symbol=…ms`，另带 `prewarm_s`/`eval_wall_s` 分项。评分行为、排序、线程池大小未动。
+- 新建 `backend/scripts/screening_profile.py`：`Stage` / `format_stages` / `build_report` / `summarize_result` / `install_stage_probes`（幂等还原）/ CLI。它测不了线程内 CPU，只测调用线程墙钟 —— 这一点写进了 docstring，别把它当 profiler。
+- `backend/engine/backtest.py`：`metrics["data_snapshot"] = {max_updated_at, docs, codes}`（一次回测最多一次查询，失败记 None，模块级负缓存避免单测各等 5s）。新增 `test_backtest_data_snapshot.py` 7 条。
+
+### 38.2 数据版本问题（今天踩到）
+
+15:25 的日线刷新重写了约 32 万条文档。同一窗口同一条命令：上午 `+16.51% / 34 笔`，下午 `+8.24% / 32 笔`（skip 都是 19）。两次计算都正确，差的是**数据版本**。从此所有回测读数必须带 `data_snapshot`，跨版本比较前先看 `max_updated_at` 与 `docs` 是否一致。
+
+### 38.3 真机读数（c26fd79）
+
+- 容器全量：`Ran 3322 tests / OK (skipped=24)`，exit 0。
+- `screening_profile`：总 87.2s；`_apply_llm_news_assessment=46.5s`、`_fetch_spot_data=19.6s`、`_apply_qbot_strategy_scores=14.0s`（`prewarm_s=12.0s`）；候选 15、可买 0、最高 0.690。
+- 评分统计：`workers=4 evaluated=120 skipped=0 cache_hit=0 cache_miss=120 wall=14.0s per_symbol=116.7ms`（首次全 miss；纯计算 ≈17ms/只）。
+- 新闻并发：`批次=2 并发=2 墙钟=46.5s 单批=46.5/12.4s` —— 并发有效，但单批 60 只需 46.5s，瓶颈是批大小。
+- y1a（c26fd79）：`+8.24% / 基准 +8.96% / 超额 −0.72pp / 32 笔`，`data_snapshot={max_updated_at: 2026-11-04 15:55:21, docs: 293862, codes: 277}`。
+
+### 38.4 待续
+
+1. 新闻批大小可配（默认不变），验证 N=30/4 批的时延与打分质量差异。
+2. `screening_profile` 的阶段耗时写进 `screening_results.summary`，让盘前日志/前端直接可见。
+3. 数据刷新结束后重跑四窗口与网格，表格逐行标注 `data_snapshot`。
+4. 复盘「同一窗口两次读数差 8pp」：确认是数据版本还是复权口径刷新，若是后者要在文档里写清「前复权数据会被后来的分红/拆股改写」。
