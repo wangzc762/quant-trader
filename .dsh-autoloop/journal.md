@@ -4010,3 +4010,16 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
   - reverse 在两个窗口都比 5 个随机种子里的最好一个还好（y3 +1.13 vs 最好 +10.10 —— 不是最好，但高于均值；ytd +12.32 高于全部 5 个）。
 - 解读：候选带内是**反向信号**而非纯噪声 —— 「分数越高越差」。但 reverse 单样本，需在 y1a/y2/3y 上复验（已在跑）。
 - 经验：`rank_lab` 同进程连跑 7 格（每格 reset + preload）结果与单跑一致（score 格逐位复现 −12.50 / −26.34），可作为常规实验工具。
+
+### 第 36 轮 · test（2026-11-04 19:05-19:20）
+
+真机验证（生产 `CODE_VERSION=4d99d3e`，注意 main 已到 `e1631d3`，差的是测试类改名与文档）：
+
+1. **参数校验**：`--selection-rank bogus` → `rc=2`，`错误：--selection-rank 只能是 score/reverse/random，收到 'bogus'`。
+2. **random 缺种子的可见降级**：`--selection-rank random`（未给种子）→ 摘要行 `排序：score（请求 random，种子 -）`，按 score 跑完，不产生假随机读数。
+3. **reverse 分支真的生效**：5 只样本上 score 与 reverse 读数相同（−7.02% / 9 笔）——候选太少；换 40 只后 `score +0.88% / 14 笔` vs `reverse −7.53% / 15 笔`，metrics 里 `selection_rank`/`selection_rank_requested` 都是 `reverse`，证明排序分支在生产镜像里生效。
+4. 容器全量上一轮已 `Ran 3502 tests / OK (skipped=24)`；本轮只做 CLI/真机层验证，未改代码。
+
+结论与下一轮优先级：
+- 生产镜像落后 main 一个提交（只含测试类改名与文档），下次部署时一并对齐。
+- 排序实验已闭环（§43）：**不再把 `top_n` 排序当优势**，它只是规则。下一轮转向「换信息源」：同指数重叠去重（510300/510310/159919 这类同标的 ETF 同时进池是纯重复风险）、换手/流动性过滤；同时补 `news_assess` 的 `usage_metadata` 缺口。
