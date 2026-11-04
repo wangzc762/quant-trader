@@ -1018,4 +1018,48 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 3. `r39_seq.py`（y3→3y→y3）验证窗口守卫后是否还漂；
 4. 真机触发一次失败的 `analyze_stock`，确认 `token_usage` 出现 `deep_signal` `ok=False` 行（错误里带异常类型）。
 
+## 31. 第 41 轮：回测指标口径三处修正 + `deep_signal` 首次可见（2026-11-04，提交 `cba92b9`）
+
+### 31.1 修了什么
+
+- **Sharpe**（`backend/engine/backtest.py:626-639`）：旧代码 `returns = [... if p["daily_return"] != 0]` 把零收益日整段剔除，均值被抬高、标准差被压低 —— Sharpe 系统性偏高，且**越长期空仓的策略越占便宜**。改为全部日收益（含 0）+ 样本标准差（`ddof=1`）+ 无风险利率按 0（docstring 写明）。
+- **`profit_factor`**（`:649-660`）：旧代码是「平均盈利/平均亏损」（盈亏比）。改为总盈利/总亏损；无亏损单返回 `inf`，无盈利单返回 0。
+- **胜率**（`:641-648`）：旧代码 `pnl <= 0` 全算亏损，保本离场被当成亏。改为 `wins/(wins+losses)`，新增 `breakeven_trades`（在 `metrics` 里紧跟 `total_trades`）。
+- **`annual_return`**（`:606-614`）：`days <= 1` 记 0（一天谈不上年化），`days <= 10` 仍返回总收益但写进 docstring。
+- 前端标签「盈亏比」→「总盈亏比」（`Backtest.vue:188`、`StrategyBuilder.vue:240`、`helpContent.js:190`）。
+- 新建 `backend/tests/test_backtest_metrics.py` 15 条金标：21 点曲线手算 Sharpe 2.855（旧口径同曲线会得到 8.674 或直接 0）、PF 1.33、胜率 50.0、年化 213.84%、回撤 5.0。
+
+### 31.2 新口径下的规范读数（277 只池，2023-11-01→2026-10-31，top_n=3，max_stocks=5，10 万）
+
+| 指标 | 值 |
+|---|---|
+| 总收益 / 基准 / 超额 | **+42.50%** / +11.61% / **+30.89pp** |
+| 最大回撤 / 年化 | 22.91% / 13.08% |
+| Sharpe（新） | **0.939** |
+| 胜率（排除保本）/ PF（总盈亏比） | **45.8%** / **1.84** |
+| 交易笔数 / 保本笔数 | 48 / 0 |
+| `skipped_no_data` / `skipped_no_price` | 19 / 0 |
+| 卖出原因 | 止损 25 / 止盈 18 / 结束平仓 5 |
+
+40 只子集（同法）：+43.56% / 超额 +31.95pp / Sharpe 0.835 / 胜率 39.2% / PF 1.75 / 51 笔。
+
+### 31.3 与旧读数的关系（重要）
+
+- **收益与笔数与 §27 逐位一致**（+42.50% / 48 笔）：口径修正只动 Sharpe/PF/胜率，不动成交。
+- **旧文档里的 Sharpe、PF 不能与新值直接比**：旧 Sharpe 是「剔零收益日 + 总体标准差」，新的是「全样本 + ddof=1」；旧 PF 是盈亏比，新的是总盈亏比。§19 网格、§23–§26 四窗口/逐年矩阵的 Sharpe/PF 需要重跑才能真正比较（收益与笔数不受影响）。
+- §27 的旧 Sharpe 0.644 是当年 60 笔那版读数（排序修复前），与现在的 48 笔不是同一批成交，本来就不可混用。
+
+### 31.4 验证
+
+- 容器全量：`Ran 2712 tests in 148.529s`，exit 0。
+- `python -m backend.scripts.llm_usage_report --days 7 --deep-only` → **`n=1 ok=1 failed=0 p50=13,886ms`**：`deep_signal` 第一次真实出现（此前 7 天窗口 0 行），说明第 40 轮的失败记账 + 本次报表段都在生效。
+- `backtest_pool --coverage cov42.csv --tier 3y` → 上表；`skipped_no_price=0` 说明第 40 轮加的「取不到价不成交」守卫没有误伤正常成交。
+
+### 31.5 待办
+
+1. 用新口径重跑 §19 参数网格、§23–§26 四窗口拆池与逐年矩阵（只换 Sharpe/PF/胜率，收益与笔数可直接沿用旧值做交叉校验）。
+2. `backtest_pool` / `backtest_sweep` 加 `--cache-stats`，输出 `qbot_strategies.cache_stats()`，量化窗口守卫的取数代价。
+3. `backend/research/backtest.py:602-607` 有同类「`pnl == 0` 记亏损」问题（独立研究引擎，未动）。
+4. `breakeven_trades` 未进 `backtest_sweep` 的 CSV 导出列。
+
 

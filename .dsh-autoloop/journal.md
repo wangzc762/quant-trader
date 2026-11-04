@@ -2753,5 +2753,30 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **不做**：不改 0.60 买入线、不改风控默认值、不碰数据扩容（服务器不可达，部署与全量延后）。
 
+## 第 41 轮 · optimize + test（2026-11-04 08:40–08:52）指标口径修正上线、deep_signal 首次可见、277 池重跑
+
+**服务器恢复**：SSH 22 端口可达（`ssh wzc@192.168.2.37 'echo alive'` → `alive`）；`ssh_exec` 工具仍超时，改用 OpenSSH 命令行。
+
+**三路交付（提交 `cba92b9`，11 文件 +1000/−30）**
+- 指标口径（`backend/engine/backtest.py`）：Sharpe 改用全部日收益（含零收益日）+ 样本标准差 ddof=1 + rf=0（docstring 说明剔零会系统性抬高、奖励长期空仓）；`profit_factor` 改为总盈利/总亏损（并说明与盈亏比的区别）；胜率改为 `wins/(wins+losses)` 排除保本单，新增 `breakeven_trades`（紧跟 `total_trades`）；`annual_return` 补 `days<=1 → 0`。新建 `backend/tests/test_backtest_metrics.py` 15 条金标（21 点曲线手算 Sharpe 2.855、PF 1.33、胜率 50.0）。
+- 缓存计数（`backend/engine/qbot_strategies.py`）：`_CACHE_STATS` 六键 `bars_hit/bars_miss`、`eval_hit/eval_miss`、`price_hit/price_miss`；`cache_stats()` 返回副本，`reset_runtime_caches()` 一并清零；计数包装在 `_cached_frame_for` / `_get_cached_price`（原实现改名 `*_uncounted`），`evaluate_symbol` 命中/未命中各计一次。测试 23→31 条。
+- 报表（`backend/scripts/llm_usage_report.py`）：`deep_signal_section()`（计数/失败率/error 归一化/延迟 p50·p90/最近 10 条失败）、`render()` 新增「深度分析」段、`--deep-only`、`--json.deep_signal`；测试 52→73 条。
+- 顺带改前端标签「盈亏比」→「总盈亏比」（`frontend/src/views/Backtest.vue:188`、`frontend/src/views/StrategyBuilder.vue:240`、`frontend/src/helpContent.js:190`）。
+
+**本地**：新测试 138 条 OK；`test_suite_integrity` 通过（无重名）。
+
+**部署与真机验证（`cba92b9`）**
+- 服务器 `git reset --hard origin/main` → HEAD `cba92b9` → build backend/scheduler → `up -d` → `/health/ready=200`。
+- 容器全量 **`Ran 2712 tests in 148.529s`，exit 0（OK）**。
+- `python -m backend.scripts.llm_usage_report --days 7 --deep-only`：**`n=1 ok=1 failed=0 p50=13,886ms`** —— `deep_signal` 第一次真实出现（此前 0 行），证明成功/失败记账都在写。
+- 全池 277 只 3y（`backtest_pool --coverage /app/data/cov42.csv --tier 3y`）：**+42.50% / 基准 +11.61% / 超额 +30.89pp / 回撤 22.91% / Sharpe 0.939 / 胜率 45.8% / PF 1.84 / 保本 0 / 48 笔 / skipped_no_data=19 / skipped_no_price=0**；`exit_reasons {止损25, 止盈18, 回测结束平仓5}`。收益与笔数与 §27 逐位一致（口径修正只动 Sharpe/PF/胜率，不动成交），但**旧 Sharpe 0.644、PF 2.12 不能与 0.939/1.84 直接比**：前者是「剔零收益日 + 总体标准差」，后者是「全样本 + ddof=1」。
+- 40 只子集（同法）：+43.56% / 超额 +31.95pp / Sharpe 0.835 / 胜率 39.2% / PF 1.75 / 51 笔 / `skipped_no_price=0`。
+
+**待办**
+1. 用新口径重跑 §19 参数网格、§23–§26 四窗口拆池与逐年矩阵（旧 Sharpe/PF 作废，收益与笔数不受影响）。
+2. `backtest_pool` / `backtest_sweep` 输出 `cache_stats()`（`--cache-stats`），量化窗口守卫的取数代价。
+3. `backend/research/backtest.py:602-607` 同类「pnl==0 记亏损」未修（独立研究引擎）。
+4. `breakeven_trades` 未进 `backtest_sweep` 导出列。
+
 
 
