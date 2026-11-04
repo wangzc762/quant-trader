@@ -362,7 +362,7 @@ class ModelWarningsTest(unittest.TestCase):
 
 # ── render ─────────────────────────────────────────────────────────────────
 
-class RenderTest(unittest.TestCase):
+class DeepCostRenderTest(unittest.TestCase):
     def _report(self, docs=None):
         result = report.summarize_docs(docs if docs is not None else [_doc()])
         result["days"] = 7

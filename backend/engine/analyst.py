@@ -729,7 +729,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                     # propagate 已经花掉的 token 在异常路径同样要记：meter 只在
                     # propagate 期间开着，此时快照里就是真实发生的用量。
                     _usage = _deep_usage_payload(_deep_usage)
-                    _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal",
+                    # propagate 期间主力是 deep_think_llm：失败照样按 deep_model
+                    # 记账，否则同一条链路成功/失败会落成两个模型，成本报表
+                    # 按便宜单价折算失败的那半边。
+                    _record_llm(llm_cfg["deep_model"], llm_cfg, "deep_signal",
                                 _total_ms, 0, 0, False,
                                 f"{type(exc).__name__}: {exc}"[:300],
                                 usage=_usage,

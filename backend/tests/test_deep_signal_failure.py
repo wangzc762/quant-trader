@@ -146,7 +146,7 @@ class DeepSignalFailureAccountingTest(unittest.TestCase):
         self.assertEqual(rec.call_count, 1,
                          msg=f"应恰好记 1 条，实际 {rec.call_count} 条")
         args = rec.call_args.args
-        self.assertEqual(args[0], cfg["quick_model"])
+        self.assertEqual(args[0], cfg["deep_model"])
         self.assertIs(args[1], cfg)
         self.assertEqual(args[2], "deep_signal")
         self.assertGreaterEqual(args[3], 0)          # latency_ms
@@ -188,7 +188,7 @@ class DeepSignalFailureAccountingTest(unittest.TestCase):
 
         self.assertEqual(rec.call_count, 1)
         args = rec.call_args.args
-        self.assertEqual(args[0], cfg["quick_model"])
+        self.assertEqual(args[0], cfg["deep_model"])
         self.assertEqual(args[2], "deep_signal")
         self.assertIs(args[6], False)
         # sys.modules 里放 None 时 CPython 抛的是 ModuleNotFoundError（ImportError 子类）
@@ -221,7 +221,7 @@ class DeepSignalFailureAccountingTest(unittest.TestCase):
         self.assertEqual(rec.call_count, 1,
                          msg="成功路径只能有一条 deep_signal 记录")
         args = rec.call_args.args
-        self.assertEqual(args[0], cfg["quick_model"])
+        self.assertEqual(args[0], cfg["deep_model"])
         self.assertIs(args[1], cfg)
         self.assertEqual(args[2], "deep_signal")
         self.assertGreaterEqual(args[3], 0)
@@ -264,7 +264,7 @@ class DeepSignalFailureAccountingTest(unittest.TestCase):
         self.assertEqual(writer.call_count, 1)
         kwargs = writer.call_args.kwargs
         self.assertEqual(kwargs["scene"], "deep_signal")
-        self.assertEqual(kwargs["model"], cfg["quick_model"])
+        self.assertEqual(kwargs["model"], cfg["deep_model"])
         self.assertIs(kwargs["ok"], False)
 
     def test_token_usage_writer_called_once_on_success(self):
@@ -275,7 +275,7 @@ class DeepSignalFailureAccountingTest(unittest.TestCase):
                          msg="成功路径不允许写两条 token_usage")
         kwargs = writer.call_args.kwargs
         self.assertEqual(kwargs["scene"], "deep_signal")
-        self.assertEqual(kwargs["model"], cfg["quick_model"])
+        self.assertEqual(kwargs["model"], cfg["deep_model"])
         self.assertIs(kwargs["ok"], True)
 
 
