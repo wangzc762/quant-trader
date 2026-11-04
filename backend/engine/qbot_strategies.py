@@ -36,11 +36,41 @@ _EVAL_CACHE_MAX = 5000
 # 下一轮重算 —— 不致命，但没必要。锁只包住写/淘汰，计算依然在锁外并行。
 _EVAL_CACHE_LOCK = threading.Lock()
 
+# 评估缓存的「代际」：一次进程只应服务一个回测窗口。窗口之间即使缓存表没被
+# 清空（调用方忘了清、或测试直接复用同一个进程），上一代写下的条目也不得命中
+# —— 键里的日期相同并不代表行情口径相同：K 线缓存可能已经被另一个窗口的
+# 预取/合并结果替换，同一 (代码, 日期) 会算出不同的分。`reset_runtime_caches()`
+# 每调用一次 +1；读取时条目里记着的代际必须与当前代际一致。
+_EVAL_CACHE_GENERATION = 0
+
 
 def clear_eval_cache() -> None:
     """清空评估缓存（测试、以及「刚改完因子权重需要立刻重算」的场景用）。"""
     with _EVAL_CACHE_LOCK:
         _EVAL_CACHE.clear()
+
+
+def reset_runtime_caches() -> dict[str, int]:
+    """清空进程内 K 线 / 评估缓存并推进缓存代际，返回被清掉的条数。
+
+    **一次进程只跑一个回测窗口；同一进程里对比多个窗口（多格参数、3 年 vs
+    近一年）时，每个窗口开始前必须调用本函数。** 否则上一窗口按自己的日期
+    区间预取、并与库存合并出的 K 线帧会留在 `_bars_cache` 里被下一窗口复用，
+    上一窗口算出的评估结果也会在下一窗口按同一批历史日期命中 —— 实测同一
+    进程先跑 3 年窗口再跑近一年窗口，近一年收益从 -9.96%（新进程）漂到
+    -0.85%（20 笔 vs 21 笔）。
+
+    返回 ``{"bars": 清掉的 K 线帧数, "evals": 清掉的评估条数}``，便于测试和
+    调用方核对「确实清到了东西」。`_EVAL_CACHE_GENERATION` 同步 +1：即使有并发
+    线程在本函数返回前已经读到旧条目，之后也会因代际不符而重新计算。
+    """
+    global _EVAL_CACHE_GENERATION
+    with _EVAL_CACHE_LOCK:
+        cleared = {"bars": len(_bars_cache), "evals": len(_EVAL_CACHE)}
+        _EVAL_CACHE.clear()
+        _bars_cache.clear()
+        _EVAL_CACHE_GENERATION += 1
+    return cleared
 
 
 def _cache_ttl(as_of_date: str | None) -> float:
@@ -198,30 +228,38 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     日期不同必须分开（回测要按天重放，不能拿今天的分数算昨天）。TTL 按日期
     分档，见 `_cache_ttl`：历史日期 6 小时，当天/无日期 45 秒。
 
+    键里不带代际（`test_eval_cache` 等用例直接断言键的形状），代际记在条目值里：
+    条目是 `(写入时刻, TTL, 代际, 结果)`。`reset_runtime_caches()` 换代后，旧
+    代际的条目即使没被清掉也不再命中 —— 同一 (代码, 日期) 在两个窗口里可能对应
+    不同的 K 线口径，不能跨窗口复用。
+
     命中与未命中都给调用方一份独立的 dict（`copy.deepcopy`）：调用方习惯就地
     加工结果（补字段、改 signals），共享同一份对象会把缓存改脏 —— 下一次调用
     拿到的就是「被上一位调用方改过的评分」，这种 bug 安静且致命。
     """
+    # 先记下本条目属于哪一代：计算期间若别的线程调用了 reset，写回时仍按旧代
+    # 记（而不是按「写回那一刻」的新代），于是结果不会再被下一代命中。
+    generation = _EVAL_CACHE_GENERATION
     key = (str(code).split(".")[0].zfill(6), instrument_type or "", as_of_date or "")
     entry = _EVAL_CACHE.get(key)
     if entry is not None:
-        ts, ttl, cached = entry
-        # 按写入时记下的 TTL 判断：历史日期 6 小时，当天/实时 45 秒。
-        if time.monotonic() - ts < ttl:
+        ts, ttl, entry_generation, cached = entry
+        # 代际不符 = 另一个回测窗口写下的结果：不看 TTL，直接重算。
+        if entry_generation == generation and time.monotonic() - ts < ttl:
             logger.debug("evaluate_symbol 缓存命中 %s", key)
             return copy.deepcopy(cached)
 
     result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
-    entry = (time.monotonic(), _cache_ttl(as_of_date), copy.deepcopy(result))
+    entry = (time.monotonic(), _cache_ttl(as_of_date), generation, copy.deepcopy(result))
     with _EVAL_CACHE_LOCK:
         _EVAL_CACHE[key] = entry
         if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
             # 回测按「代码×日期」展开，一个进程能攒到十万条（约 100MB）——
             # 超过上限先丢过期项，仍超标就整表清空，宁可重算也不吃满内存。
             now = time.monotonic()
-            for k, (ts, ttl, _v) in list(_EVAL_CACHE.items()):
-                if now - ts >= ttl:
+            for k, (ts, ttl, gen, _v) in list(_EVAL_CACHE.items()):
+                if gen != _EVAL_CACHE_GENERATION or now - ts >= ttl:
                     _EVAL_CACHE.pop(k, None)
             if len(_EVAL_CACHE) > _EVAL_CACHE_MAX:
                 _EVAL_CACHE.clear()
@@ -351,7 +389,10 @@ def extract_features(code: str, instrument_type: str | None = None,
     return features
 
 
-_bars_cache: dict[str, object] = {}   # symbol -> (df, timestamp)
+# symbol -> (df, timestamp)。值是 2 元组（既有测试直接塞 2 元组，别改形状）；
+# 读取一律走 `_cached_frame_for()`：只有「帧的日期区间真的覆盖 as_of、且切出来
+# 的行数够指标用」才算命中，见该函数的 docstring。
+_bars_cache: dict[str, object] = {}
 _ak_consecutive_fails: int = 0        # 连续失败计数（熔断器）
 
 _AK_CIRCUIT_THRESHOLD = 3             # 连续失败 N 次后熔断，直接走 BaoStock
@@ -559,20 +600,97 @@ def get_open_price(code: str, date_str: str) -> float | None:
 
 
 def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
+    """从缓存帧取某个价位；帧过期、或根本没走到那一天，一律返回 None。
+
+    两处必须挡住（2026-11-04 复查，与 `_cached_frame_for` 同源）：
+    ①帧过了 `_CACHE_TTL` 还继续被成交价读取，等于用几小时前的行情结算；
+    ②帧的末日早于 `date_str` 时，旧代码退回 `date <= date_str` 的兜底分支，
+    拿窗口最后一天的收盘价冒充「未来某天」的开盘价 —— 不报错，只是静默偏移。
+    同一进程先跑 3 年窗口、再跑近一年窗口时，成交价就可能取到上一窗口的帧尾。
+    """
     symbol = str(code).split(".")[0].zfill(6)
     cached = _bars_cache.get(symbol)
     if not cached or cached[0] is None:
         return None
-    df = cached[0]
-    if "date" not in df.columns or col not in df.columns:
+    df, ts = cached
+    if time.time() - ts >= _CACHE_TTL:
         return None
-    row = df[df["date"] == date_str]
+    date_col = "date" if "date" in df.columns else (
+        "trade_date" if "trade_date" in df.columns else None)
+    if date_col is None or col not in df.columns:
+        return None
+    dates = df[date_col].astype(str).str[:10]
+    if len(dates) == 0:
+        return None
+    target = str(date_str)[:10]
+    if target > str(dates.max()):
+        # 帧结束在更早的一天：不能拿末日价冒充未来；由调用方重新取数。
+        return None
+    row = df[dates == target]
     if row.empty:
-        row = df[df["date"] <= date_str]
+        row = df[dates <= target]
         if row.empty:
             return None
         return float(row.iloc[-1][col])
     return float(row.iloc[0][col])
+
+
+def _cached_frame_for(symbol: str, as_of_date: str | None = None,
+                      min_rows: int = bar_store.MIN_BARS):
+    """按「窗口覆盖 + 最小根数」从 `_bars_cache` 取一帧；不满足返回 ``None``。
+
+    背景（实测漂移）：`_bars_cache` 的键只有 symbol，值是 2 元组
+    ``(df, timestamp)``。同一进程先跑 3 年窗口、再跑近一年窗口时，3 年窗口
+    预取/合并出的帧会被近一年窗口直接复用；旧的覆盖性检查只能发现「帧太浅」，
+    发现不了「帧是另一个窗口的合并结果」。
+
+    判定规则（任一条不满足即视为未命中，由调用方重新读库/联网，绝不静默用旧帧）：
+
+    1. 条目存在、df 不是 None、`_CACHE_TTL` 内（与旧行为一致）；
+    2. 帧有日期列（``date``，兼容 ``trade_date``）且非空；列名无法识别按未命中；
+    3. 请求了 ``as_of_date`` 时，它必须落在帧的 ``[first, last]`` 闭区间内 ——
+       帧的末尾早于 as_of（另一个窗口的帧没覆盖到这天）与早于 first 都算未命中；
+       没传 as_of（实时口径）时不做区间判断；
+    4. 按 as_of 截断后（无 as_of 则整帧）行数必须 ``>= min_rows``，否则指标
+       前置窗口不够，算出来的是「空数据上的中性分」。
+
+    返回值是**已按 as_of 截断**的帧（调用方只需 ``.tail(180)``）；返回 None
+    表示未命中，不是「这只标的没有数据」。缓存元组形状保持 2 元组不变。
+    """
+    cached = _bars_cache.get(symbol)
+    if not cached:
+        return None
+    df, ts = cached
+    if df is None:
+        return None
+    if time.time() - ts >= _CACHE_TTL:
+        return None
+
+    date_col = None
+    for name in ("date", "trade_date"):
+        if name in getattr(df, "columns", ()):
+            date_col = name
+            break
+    if date_col is None or len(df) == 0:
+        return None
+    try:
+        dates = df[date_col].astype(str).str[:10]
+    except Exception:
+        return None
+
+    first, last = str(dates.min()), str(dates.max())
+    as_of = str(as_of_date)[:10] if as_of_date else None
+    if as_of:
+        # 区间外 = 未命中：as_of 晚于 last 说明这一帧来自一个更浅的窗口，
+        # as_of 早于 first 说明它根本没覆盖到要回放的那天。两种都不能切。
+        if not (first <= as_of <= last):
+            return None
+        frame = df[(dates <= as_of).to_numpy()]
+    else:
+        frame = df
+    if len(frame) < min_rows:
+        return None
+    return frame
 
 
 def _fetch_daily_bars(code: str, instrument_type: str | None,
@@ -582,20 +700,10 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
 
     symbol = str(code).split(".")[0].zfill(6)
 
-    # ── 命中缓存直接返回 ─────────────────────────────────────
-    cached = _bars_cache.get(symbol)
-    if cached:
-        df_cached, ts = cached
-        if time.time() - ts < _CACHE_TTL:
-            if df_cached is None:
-                return None
-            if as_of_date and "date" in df_cached.columns:
-                cut = df_cached[df_cached["date"] <= as_of_date]
-                # 缓存里的窗口可能按更晚的锚点载入过（历史日会切空），太浅就当没命中
-                if len(cut) >= bar_store.MIN_BARS:
-                    return cut.tail(180)
-            else:
-                return df_cached.tail(180)
+    # ── 命中缓存直接返回（窗口不覆盖 as_of 或行数不够则视为未命中） ──
+    cached_frame = _cached_frame_for(symbol, as_of_date)
+    if cached_frame is not None:
+        return cached_frame.tail(180)
 
     # 窗口锚点必须跟着 as_of_date 走：回测/IC 会按「标的×历史日」反复取数，
     # 若永远按「今天」往前推 260 天，那么 260 天以前的 as_of 会切出 0 根 K 线

@@ -122,87 +122,121 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     else:
         selected_analysts = ["market", "news"]
 
+    # 失败记账：一次 analyze_stock 最多写一条 deep_signal 记录。
+    # 深度分析的数据层可能在构造 Graph / propagate 阶段就失败（实测 AKShare
+    # RemoteDisconnected、BaoStock 登录失败），而记账原来只写在 process_signal
+    # 的 finally 里 —— 那些失败一条都不会留下，token_usage 里完全看不出
+    # 「深度分析根本没跑起来」。_t0 记总耗时，失败时用它当 latency_ms。
+    _t0 = time.time()
+    _recorded = False
+
     try:
-        from tradingagents.graph.trading_graph import TradingAgentsGraph
-        from tradingagents.graph.signal_processing import SignalProcessor
-        # 记忆开关必须在构造 Graph 之前决定：构造时就会建 bull/bear memory。
-        # 用 sys.modules 取已加载的模块，避免再写一次 livereload 之外的 import 路径
-        # （测试里 tradingagents 是打桩进 sys.modules 的）。
-        _tg_module = sys.modules.get("tradingagents.graph.trading_graph")
-        if _tg_module is not None:
-            _maybe_disable_ta_memory(_tg_module)
-        from backend.engine import ta_data_bridge
-        ta_data_bridge.install()
-        if ta_data_bridge.is_etf(stock_code):
-            ta_data_bridge.market_data(stock_code, analysis_date, analysis_date)
-
-        provider = llm_cfg["provider"]
-        # kimi/minimax 等通过 custom_openai 接入
-        ta_provider = "custom_openai" if provider in _OPENAI_COMPAT else provider
-
-        # 先加载 TA 默认配置（含 project_dir、data_cache_dir 等路径字段）
-        from tradingagents.default_config import DEFAULT_CONFIG
-        config = dict(DEFAULT_CONFIG)
-        config.update({
-            "llm_provider": ta_provider,
-            "deep_think_llm": llm_cfg["deep_model"],
-            "quick_think_llm": llm_cfg["quick_model"],
-            "backend_url": llm_cfg["base_url"],
-            "custom_openai_base_url": llm_cfg["base_url"],   # TA custom_openai 模式读这个 key
-            "max_debate_rounds": llm_cfg["max_debate_rounds"],
-            "max_risk_discuss_rounds": llm_cfg["max_risk_discuss_rounds"],
-            "online_tools": False,
-            "online_news": True,
-        })
-
-        logger.info(f"开始分析 {stock_code} @ {analysis_date}，类型={instrument_type}，"
-                    f"分析师={selected_analysts}，LLM={provider}/{llm_cfg['deep_model']}")
-        ta = TradingAgentsGraph(selected_analysts=selected_analysts, debug=False, config=config)
-        # TA 无回调分支请求 values 流，却按节点 updates 合并，会在 messages
-        # 列表处抛 dictionary update sequence 异常；回调分支使用正确的 updates 流。
-        result, _ = ta.propagate(stock_code, analysis_date,
-                                 progress_callback=lambda *args, **kwargs: None)
-
-        trader_report = result.get("trader_investment_plan", "")
-        if not trader_report:
-            raise ValueError("TradingAgents-CN 未返回交易建议")
-
-        from langchain_openai import ChatOpenAI
-        quick_llm = ChatOpenAI(
-            model=llm_cfg["quick_model"],
-            base_url=llm_cfg["base_url"],
-            api_key=llm_cfg["api_key"],
-            default_headers=llm_cfg.get("extra_headers"),
-            # 深层合成这一步也必须有超时：SDK 默认可能等到 TCP 层放弃，
-            # 一只标的就能把整个盘前任务拖成 40 分钟。
-            timeout=llm_cfg.get("timeout_s"),
-            max_retries=0,
-        )
-        # TradingAgents-CN 自己取数、自己做技术分析，我们的八因子传不进去
-        # （它只接收代码和日期）。但最终合成这一步是我们的 —— 把因子投票和
-        # 历史结论附在报告后面，让它至少看得见。
-        #
-        # 不附的话会出现今天这种情况：三只标的的综合评分分别是 0.483/0.557/
-        # 0.585（按本系统口径都该「持有」），深度分析全部输出「买入」，
-        # 且理由里写「均线多头排列」而实际是空头排列、写「MACD正值」而实际
-        # 是信号分歧、写「RSI接近超卖」而实际在健康区间。八因子、IC 分析、
-        # 资金流口径修正，全都没影响到真正给出的建议。
-        trader_report += _local_evidence(stock_code, instrument_type)
-
-        processor = SignalProcessor(quick_llm)
-        _t0 = time.time()
         try:
-            decision = processor.process_signal(trader_report, stock_code)
-        finally:
-            _ms = (time.time() - _t0) * 1000
-            # 深度分析的 prompt 由 SignalProcessor/TradingAgents 内部再拼，
-            # 这里拿到的是「喂给它的报告」长度，拆不出可靠的分段，故不传
-            # prompt_sections（宁缺勿造）。
-            _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", _ms,
-                        len(trader_report),
-                        len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
-                        bool(locals().get("decision")),
-                        None if locals().get("decision") else "process_signal 返回空")
+            from tradingagents.graph.trading_graph import TradingAgentsGraph
+            from tradingagents.graph.signal_processing import SignalProcessor
+            # 记忆开关必须在构造 Graph 之前决定：构造时就会建 bull/bear memory。
+            # 用 sys.modules 取已加载的模块，避免再写一次 livereload 之外的 import 路径
+            # （测试里 tradingagents 是打桩进 sys.modules 的）。
+            _tg_module = sys.modules.get("tradingagents.graph.trading_graph")
+            if _tg_module is not None:
+                _maybe_disable_ta_memory(_tg_module)
+            from backend.engine import ta_data_bridge
+            ta_data_bridge.install()
+            if ta_data_bridge.is_etf(stock_code):
+                ta_data_bridge.market_data(stock_code, analysis_date, analysis_date)
+
+            provider = llm_cfg["provider"]
+            # kimi/minimax 等通过 custom_openai 接入
+            ta_provider = "custom_openai" if provider in _OPENAI_COMPAT else provider
+
+            # 先加载 TA 默认配置（含 project_dir、data_cache_dir 等路径字段）
+            from tradingagents.default_config import DEFAULT_CONFIG
+            config = dict(DEFAULT_CONFIG)
+            config.update({
+                "llm_provider": ta_provider,
+                "deep_think_llm": llm_cfg["deep_model"],
+                "quick_think_llm": llm_cfg["quick_model"],
+                "backend_url": llm_cfg["base_url"],
+                "custom_openai_base_url": llm_cfg["base_url"],   # TA custom_openai 模式读这个 key
+                "max_debate_rounds": llm_cfg["max_debate_rounds"],
+                "max_risk_discuss_rounds": llm_cfg["max_risk_discuss_rounds"],
+                "online_tools": False,
+                "online_news": True,
+            })
+
+            logger.info(f"开始分析 {stock_code} @ {analysis_date}，类型={instrument_type}，"
+                        f"分析师={selected_analysts}，LLM={provider}/{llm_cfg['deep_model']}")
+            ta = TradingAgentsGraph(selected_analysts=selected_analysts, debug=False, config=config)
+            # TA 无回调分支请求 values 流，却按节点 updates 合并，会在 messages
+            # 列表处抛 dictionary update sequence 异常；回调分支使用正确的 updates 流。
+            result, _ = ta.propagate(stock_code, analysis_date,
+                                     progress_callback=lambda *args, **kwargs: None)
+
+            trader_report = result.get("trader_investment_plan", "")
+            if not trader_report:
+                raise ValueError("TradingAgents-CN 未返回交易建议")
+
+            from langchain_openai import ChatOpenAI
+            quick_llm = ChatOpenAI(
+                model=llm_cfg["quick_model"],
+                base_url=llm_cfg["base_url"],
+                api_key=llm_cfg["api_key"],
+                default_headers=llm_cfg.get("extra_headers"),
+                # 深层合成这一步也必须有超时：SDK 默认可能等到 TCP 层放弃，
+                # 一只标的就能把整个盘前任务拖成 40 分钟。
+                timeout=llm_cfg.get("timeout_s"),
+                max_retries=0,
+            )
+            # TradingAgents-CN 自己取数、自己做技术分析，我们的八因子传不进去
+            # （它只接收代码和日期）。但最终合成这一步是我们的 —— 把因子投票和
+            # 历史结论附在报告后面，让它至少看得见。
+            #
+            # 不附的话会出现今天这种情况：三只标的的综合评分分别是 0.483/0.557/
+            # 0.585（按本系统口径都该「持有」），深度分析全部输出「买入」，
+            # 且理由里写「均线多头排列」而实际是空头排列、写「MACD正值」而实际
+            # 是信号分歧、写「RSI接近超卖」而实际在健康区间。八因子、IC 分析、
+            # 资金流口径修正，全都没影响到真正给出的建议。
+            trader_report += _local_evidence(stock_code, instrument_type)
+
+            processor = SignalProcessor(quick_llm)
+            # 只量 process_signal 自己的耗时（_t0 现在是整次 analyze_stock 的总耗时）
+            _ps_t0 = time.time()
+            try:
+                decision = processor.process_signal(trader_report, stock_code)
+            except Exception as _ps_exc:
+                # 把真实异常留给 finally 的 error 字段：写「process_signal 返回空」
+                # 会让「模型没给结论」和「解析器抛了」永远分不开，而这正是本函数
+                # 记账要回答的问题。异常照旧继续往上抛。
+                _ps_err = f"{type(_ps_exc).__name__}: {_ps_exc}"[:300]
+                raise
+            finally:
+                _ms = (time.time() - _ps_t0) * 1000
+                # 深度分析的 prompt 由 SignalProcessor/TradingAgents 内部再拼，
+                # 这里拿到的是「喂给它的报告」长度，拆不出可靠的分段，故不传
+                # prompt_sections（宁缺勿造）。
+                _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", _ms,
+                            len(trader_report),
+                            len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
+                            bool(locals().get("decision")),
+                            None if locals().get("decision")
+                            else locals().get("_ps_err") or "process_signal 返回空")
+                # 这个 finally 必定写了一条（成功或 process_signal 自己抛异常），
+                # 下面的一句话兜底不能再补第二条。
+                _recorded = True
+        except Exception as exc:
+            # 走到这里说明连 process_signal 都没进（import / 构造 Graph /
+            # propagate / 附证据失败），或 process_signal 自己抛了异常。
+            # 后者的 finally 已经记过一条，_recorded 为 True，这里不能再记。
+            if not _recorded:
+                try:
+                    _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal",
+                                int((time.time() - _t0) * 1000), 0, 0, False,
+                                f"{type(exc).__name__}: {exc}"[:300])
+                except Exception as _rec_err:  # pragma: no cover - 记账是旁路
+                    logger.debug("[deep_signal] 失败记账异常: %s", _rec_err)
+                _recorded = True
+            # 原样抛给下面的兜底：对外仍是「分析异常」Signal，返回值语义不变
+            raise
         if not isinstance(decision, dict) or decision.get("action") not in ("买入", "卖出", "持有"):
             raise ValueError("模型未返回有效交易决策")
 

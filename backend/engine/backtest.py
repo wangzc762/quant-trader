@@ -120,6 +120,11 @@ class BacktestEngine:
         # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
         # 看起来「正常选股」，实际买的是没有数据支撑的票 —— 必须让它可见。
         self.skipped_no_data: int = 0
+        # 因「缓存帧没覆盖到成交日、取不到开盘/收盘价」而被跳过的委托笔数。
+        # `_get_cached_price` 现在拒绝用「帧末日价」冒充未来某天（2026-11-04），
+        # 于是 T+1 成交偶尔会真的取不到价；跳过是对的（宁可不动，不能拿错价成交），
+        # 但必须可见，否则 trades 少了几笔看起来像策略自己不想买。
+        self.skipped_no_price: int = 0
         # 逐日候选快照，只在 record_candidates 开启时累积（默认空列表，
         # 不影响任何既有字段）。结构见 _simulate_day 第 4 段末尾。
         self.candidate_days: list[dict] = []
@@ -175,6 +180,7 @@ class BacktestEngine:
         from backend.engine.qbot_strategies import get_close_price, get_open_price
 
         # ── 1. 开盘：执行昨日收盘产生的决策（T+1 开盘价成交）──────
+        _retry_sells: list[dict] = []
         for order in self.pending_sells:
             code = order["code"]
             if code not in self.positions:
@@ -183,7 +189,12 @@ class BacktestEngine:
             if price and price > 0:
                 self._execute_sell(code, price, date_str, order["reason"])
                 self.positions.pop(code, None)
-        self.pending_sells = []
+            else:
+                # 没有可信开盘价：这一笔不成交（继续持有），顺延到下一交易日重试，
+                # 并记一笔可见的跳过 —— 静默丢弃止损单会让仓位莫名多挂几天。
+                self.skipped_no_price += 1
+                _retry_sells.append(order)
+        self.pending_sells = _retry_sells
 
         for order in self.pending_buys:
             code = order["code"]
@@ -194,6 +205,9 @@ class BacktestEngine:
                 self._execute_buy(code, price, date_str, order["score"],
                                   eval_result=order.get("eval_result"),
                                   eval_date=order.get("eval_date"))
+            else:
+                # 买入错过开盘就作废：信号已经隔了一天，不该再追。
+                self.skipped_no_price += 1
         self.pending_buys = []
 
         # ── 2. 收盘：更新市值 ────────────────────────────────────
@@ -517,6 +531,9 @@ class BacktestEngine:
         # 这两个字段与 status 无关地挂上：错误/空曲线时 metrics 是 {}，前端读
         # metrics.skipped_no_data 不会因为缺键而显示空白，也不用再判 status。
         metrics["skipped_no_data"] = self.skipped_no_data
+        # 成交价取不到而跳过的委托（卖出会顺延到下一交易日，买入直接作废）。
+        # 宁可少成交一笔，也不能用上一窗口帧尾的价格冒充成交价。
+        metrics["skipped_no_price"] = self.skipped_no_price
         metrics["exit_reasons"] = self._count_exit_reasons()
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让

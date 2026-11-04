@@ -197,5 +197,63 @@ class SkipsGapsTest(_EngineCase):
         })
 
 
+class SkippedNoPriceTest(_EngineCase):
+    """成交价取不到时：卖出顺延、买入作废，且都要计数（不能静默）。"""
+
+    def _buy_two(self, eng):
+        def fake_eval(code, instrument_type=None, *, as_of_date=None):
+            return {"score": 0.9, "signals": [], "evaluable": True}
+
+        with self._patches(fake_eval):
+            eng._simulate_day("2026-01-05")   # 收盘决策
+            eng._simulate_day("2026-01-06")   # 次日开盘成交
+        self.assertEqual(len(eng.positions), 2)
+
+    def test_missing_open_price_defers_sell_and_retries_next_day(self):
+        eng = self._engine()
+        self._buy_two(eng)
+        eng.pending_sells.append({"code": "600519", "reason": "止损"})
+
+        def fake_eval(code, instrument_type=None, *, as_of_date=None):
+            return {"score": 0.9, "signals": [], "evaluable": True}
+
+        # 第一天取不到开盘价：不成交、仓位保留、委托留着等下一日
+        with self._patches(fake_eval, open_price=None, close_price=10.0):
+            eng._simulate_day("2026-01-07")
+        self.assertIn("600519", eng.positions)
+        self.assertEqual(eng.skipped_no_price, 1)
+        self.assertEqual([o["code"] for o in eng.pending_sells], ["600519"])
+        self.assertFalse([o for o in eng.orders
+                          if o["action"] == "卖出" and o["code"] == "600519"])
+
+        # 第二天有价格：同一笔委托成交，跳过计数不再增加
+        with self._patches(fake_eval, open_price=10.0, close_price=10.0):
+            eng._simulate_day("2026-01-08")
+        self.assertNotIn("600519", eng.positions)
+        self.assertEqual(eng.pending_sells, [])
+        self.assertEqual(eng.skipped_no_price, 1)
+        sells = [o for o in eng.orders
+                 if o["action"] == "卖出" and o["code"] == "600519"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(eng._build_result("done")["metrics"]["skipped_no_price"], 1)
+
+    def test_missing_open_price_drops_buy_instead_of_using_stale_price(self):
+        eng = self._engine()
+
+        def fake_eval(code, instrument_type=None, *, as_of_date=None):
+            return {"score": 0.9, "signals": [], "evaluable": True}
+
+        with self._patches(fake_eval):
+            eng._simulate_day("2026-01-05")   # 决策：次日买入
+        with self._patches(fake_eval, open_price=None):
+            eng._simulate_day("2026-01-06")   # 开盘取不到价 → 两笔都作废
+        self.assertEqual(eng.positions, {})
+        self.assertEqual(eng.skipped_no_price, 2)
+        # 当天收盘又会产生下一日的新委托（eval_date=01-06），那是新信号，
+        # 不是 01-05 那两笔没成交的旧单 —— 旧的必须已经作废。
+        self.assertTrue(all(o["eval_date"] == "2026-01-06" for o in eng.pending_buys))
+        self.assertEqual([o for o in eng.orders if o["action"] == "买入"], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
