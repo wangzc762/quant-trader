@@ -2876,6 +2876,45 @@ ncalls  tottime  cumtime  function
 - 行缓存在回测（同标的跨天反复查）收益大，盘前只查当天几乎为 0 —— 不给实时路径加缓存是对的。
 - 下一步优先级：①新口径重跑网格/拆池，验证「逐位一致」；②system 段 A/B（68–74% 体积）；③盘前 `cache_stats` 实测。
 
+## 第 44 轮 · test（2026-11-04 09:47–09:52）真机四项验证：读数逐位不变、基线对照可用、h90 仍更差
+
+**1) 部署内容确认**（`docker exec quant-scheduler python -`，stdin 脚本）
+```
+cache_stats True True
+numpy_rsi True
+numpy_arbr False        <- ARBR 不是 sliding_window_view 写法，而是「只算末 26 窗口」
+```
+`_arbr_signal`（`backend/engine/qbot_strategies.py:1171-1204`）对 26 日 rolling sum 只取最后一值：`high[-period:]`、`prev[0]=close[n-period-1]`，分母为 0 保持 NaN。所以「numpy_arbr False」不是没部署，是名字没对上——按源码形状重新确认即可。
+
+**2) 3y 全池 + 缓存统计**（`backtest_pool --cache-stats`）
+```
+收益 +42.50% | 基准 +11.61% | 超额 +30.89pp | 回撤 22.91% | Sharpe 0.939 | 交易 48 笔 | 跳过 19
+缓存：bars 命中 12554 / 未命中 19（99.8%）；eval 命中 0 / 未命中 12525；price 命中 3716 / 未命中 0
+```
+与 §31/§33 逐位一致；**注意这里的 `cache_stats` 只覆盖 `qbot_strategies` 的三组缓存，不含 `metrics_store` 行缓存**——行缓存的收益只能从 wall time 看（冷 20.1s → 热 10.0s）。
+
+**3) 基线对照路径真跑**（`--baseline-json` 指向本轮自己产出的 `bench44.json`）
+```
+mean wall=12.24s  ret=+19.76% trades=16 evals=1342 ms/eval=9.1
+基线 wall_delta=-18.66% ret_match=True trades_match=True
+```
+`wall_delta` 现在有值了（上一轮为空是因为旧基线 JSON 没有 wall 字段），`ret_match/trades_match` 都 True —— 说明「对照旧结果的精确比较」这条路径是通的。
+
+**4) 网格脚本复核**（60 只确定性抽样，`--sample-size 60 --sample-seed 7`，3y）
+```
+m=5 t=3 h=0  ret=+51.89 excess=+40.28 dd=21.19 trades=52
+m=5 t=3 h=90 ret=+43.15 excess=+31.54 dd=21.64 trades=102
+```
+h90 依旧更差（与 §28 全池结论同向），`rotation` 默认关闭的决定不变。
+
+**教训**：`backtest_pool` 与 `backtest_sweep` 的参数名不同（`--coverage/--tier/--out` vs `--codes-file/--csv`）；我第一次把 pool 的参数喂给 sweep，`2>/dev/null` 把 argparse 的 exit 2 藏了，白等 40 秒才发现没产出文件。**跑完先确认输出文件存在，再读数字。**
+
+**下一轮优先级**
+1. 用新口径（Sharpe/PF/胜率）重跑四窗口拆池（ETF vs 个股）与 §19 网格，逐位对照旧值。
+2. system 段占 prompt 68–74%：用回测真实买卖样本做 A/B（此前 5 个有信息样本全 HOLD，证明不了）。
+3. 把 `metrics_store` 的行缓存命中数接进 `backtest_pool --cache-stats`（现在看不到），否则无法判断它在盘前值不值得留。
+
+
 
 
 
