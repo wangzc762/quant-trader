@@ -2736,4 +2736,22 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **下一步（服务器恢复后）**：①部署 `39fe4e1` + 容器全量；②用 `backtest_matrix` 子进程重跑 sl ∈ {0,45,60,75} 与 y1a/y2/y3 分年度矩阵，替换 §29.1 被污染读数；③用 `r39_seq.py`（y3→3y→y3）验证 `reset_runtime_caches()`/窗口守卫是否真的消除漂移；④真机跑一次会失败的 `analyze_stock`，确认 `token_usage` 出现 `deep_signal` `ok=False` 行。
 
+## 第 41 轮 · analyze（2026-11-04 08:45）指标口径审计：Sharpe / PF / 胜率三处与教科书不一致
+
+**只读诊断，不改代码。**
+
+1. **Sharpe 剔除了零收益日** —— `backend/engine/backtest.py:602` `returns = [p["daily_return"] for p in self.nav_curve if p["daily_return"] != 0]`。空仓/净值不变的日子被整段丢掉：均值被抬高、标准差被压低，Sharpe 系统性偏高，而且**越长期空仓的策略越占便宜**。我们引用过的 Sharpe（3y 0.644、§19 网格 0.92 等）都要打折看。
+2. **`profit_factor` 名不副实** —— `:614-616` 用的是「平均盈利 / 平均亏损」，教科书口径是「总盈利 / 总亏损」。文档里的 PF 2.12 实际是盈亏比；两者只在胜负笔数相同时相等，我们的胜率 40%、笔数不等，差得不少。
+3. **胜率把零盈亏算成亏损** —— `:612` `losses = [o for o in sell_orders if o.get("pnl", 0) <= 0]`；保本离场（手续费后恰好 0）被当成亏。另外 `annual_return` 在 `days <= 10` 时直接返回总收益（`:590`），没有标注这是短窗口特例。
+4. 这三处直接支撑 §19、§23–§29 的所有结论，属于「数字口径」缺陷 —— 修完必须重跑，不能拿旧读数和新读数混着讲。
+
+**本轮计划（3 路，文件不相交；部署仍等服务器）**
+
+- worker-a · `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_metrics.py` · Sharpe 改用全部日收益（含零收益日）+ 样本标准差（ddof=1）+ 明写 rf=0；`profit_factor` 改总盈亏比；胜率排除零盈亏并在 docstring 写清；`annual_return` 短窗口规则加注释；金标用例手算 `max_drawdown/win_rate/profit_factor/sharpe/annual_return`。
+- worker-b · `backend/engine/qbot_strategies.py` + `backend/tests/test_runtime_caches.py` · 给缓存加命中/未命中/重取计数 `cache_stats()` + `reset_runtime_caches()` 清零，用来量化「窗口守卫让回测多取了多少次数」。
+- worker-c · `backend/scripts/llm_usage_report.py` + `backend/tests/test_llm_usage_report.py` · `deep_signal` 专项：有没有记录、成功/失败数、失败原因分布、延迟分位、失败明细（scene/model/error）。
+
+**不做**：不改 0.60 买入线、不改风控默认值、不碰数据扩容（服务器不可达，部署与全量延后）。
+
+
 
