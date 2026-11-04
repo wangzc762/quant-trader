@@ -438,6 +438,33 @@ def format_metrics_preload(result) -> str:
     return f"预载：codes={counts['codes']} rows={counts['rows']}"
 
 
+def _snapshot_int(value) -> str:
+    """快照里的计数：合法非负 int 才写成数字，其余一律「未知」。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return "未知"
+    return str(value)
+
+
+def format_data_snapshot(metrics) -> str:
+    """数据版本快照的单行文本，例如：
+
+    `数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只`
+
+    `metrics["data_snapshot"]` 由引擎写入（`max_updated_at`/`docs`/`codes`），
+    回答的是「这次读数用的 K 线是哪一版」。同一配置在不同数据版本下会给出
+    不同收益（11-04 当天实测 y1a 从 +16.51% 变 +8.24%），没有这一行事后就
+    无法解释差异。缺键 / None / 脏值写「未知」，不猜。
+    """
+    snap = metrics.get("data_snapshot") if isinstance(metrics, dict) else None
+    if not isinstance(snap, dict):
+        return "数据快照：未知"
+    updated = snap.get("max_updated_at")
+    updated_text = str(updated)[:19] if updated else "未知"
+    return (f"数据快照：{updated_text} / "
+            f"{_snapshot_int(snap.get('docs'))} 行 / "
+            f"{_snapshot_int(snap.get('codes'))} 只")
+
+
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
 def _run_backtest(config: dict, task_id: str) -> dict:
@@ -693,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     print(summarize(result.get("metrics")))
+    print(format_data_snapshot(result.get("metrics")))
     if args.cache_stats:
         print(format_metrics_cache_stats(metrics_stats))
         print(format_metrics_preload(metrics_preload))

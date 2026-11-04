@@ -3617,3 +3617,40 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 4. 四窗口重跑要在「数据刷新结束后」做，并把 `data_snapshot` 一起记录。
 
 **教训**：任何「同一条命令、两组读数」都必须先问数据版本；`updated_at` 是比「今天」更细的版本口径。
+
+## 第 29 轮 · optimize（2026-11-04 下午）
+
+**背景**：第 28 轮画像显示 `run_screening` 87.2s = 新闻 LLM 46.5s + 行情 19.6s + 评分 14.0s。
+新闻那一段按批并发已经生效，但每批仍要几十秒，且耗时只活在日志里、不进结果。
+
+**改动**
+1. `backend/engine/news_sentiment.py`：批大小提成 `NEWS_LLM_BATCH_SIZE`（默认 8，等于旧常量）
+   + `QT_NEWS_LLM_BATCH_SIZE`（只接受 5..200，脏值/越界/布尔回退默认、不夹边界）；
+   新增 `_resolve_news_batch_size()`、`_chunk_news_blocks()`；日志加 `批大小=`。
+   默认配置下与旧实现逐字节一致（120 只 → 15 批，prompt sha256 `f372e61dfbc7ca83`、
+   合并结果 sha256 `eecdd8de2e9595ec`）；测试 9 → 17 条。
+2. `backend/engine/screener.py`：`run_screening` 四个阶段墙钟写进
+   `summary["stage_seconds"]`（`fetch_spot/prewarm/scoring/scoring_eval/llm_news/total`），
+   并打一条固定格式 `选股阶段：fetch_spot=… prewarm=… scoring=… llm_news=… total=…`。
+   关键口径：`prewarm` 是 `scoring` 的子区间，所以单列 `scoring_eval = scoring - prewarm`，
+   避免读者把两段相加。耗时由 `_apply_qbot_strategy_scores(timing=…)` 回填，不重复计时。
+   新建 `backend/tests/test_screening_stage_summary.py` 7 条。
+3. `backend/scripts/backtest_pool.py`：控制台无条件打一行
+   `数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只`（`format_data_snapshot()`），
+   缺键/脏值写「未知」；测试 +4 条。
+
+**顺带查清的一个数**：同一命令 y1a 从 +16.51%/34 笔 变成 +8.24%/32 笔。
+- 连跑两次（a/b）结果逐位一致（8.24 / 32 / skip 19），`docs` 都是 293862 —— 数据已稳定；
+- 拆池同口径：个股 +3.38%（§42 +4.49）、ETF +13.53%（§42 +17.87），各自只小幅下调；
+- 近 6 小时容器日志里 `复权因子已变` 计数 = 0 → 不是复权重算；
+- 结论：15:25 的日线刷新（今日更新 319,555 条）改变了部分历史 K 线，混合池在
+  「每天只有 2 只过 0.60 线」的薄候选下对排序扰动极其敏感，于是 8pp 的差主要来自
+  **选中的标的换了**，不是引擎回归。这也解释了为什么必须把 `data_snapshot` 写进读数。
+
+**本轮不做**：不改 0.60 买入线、不改风控参数、不改模型/提示词。
+
+**待办（下一轮 test 相位）**
+- 部署后真机 A/B：`QT_NEWS_LLM_BATCH_SIZE` 4/8/16 × `QT_NEWS_LLM_WORKERS` 2/4，
+  比较 `llm_news` 阶段耗时与候选分数一致性（同一候选集比分数差）。
+- 数据已稳定，用 `data_snapshot` 重跑四窗口并逐行标注版本。
+- 继续观察「同池换窗口读数漂移」是否只剩路径噪声（`r29_y1a_a/b` 已证明同数据同窗口确定）。

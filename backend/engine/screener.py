@@ -4,6 +4,7 @@
 """
 import logging
 import json
+import math
 import os
 import re
 import threading
@@ -74,6 +75,104 @@ class AccountContext:
     error: str = ""
 
 
+# ── 阶段耗时（只读观测，随选股结果落库） ─────────────────────────────────────
+# 盘前真实运行不会走 `scripts/screening_profile.py`（那是个独立探针 CLI），阶段
+# 耗时只能靠人翻日志。这里把「本轮四个阶段各花了多久」直接写进选股结果的
+# `summary["stage_seconds"]`：盘前日志、前端、事后回查看的是同一份数字。
+# 只观测：不参与任何选股判断，不改候选/缓存/网络调用；任何一段失败都不影响
+# 本来的失败/降级语义。
+
+def _seconds_or_none(value):
+    """把耗时归一成有限、非负的 float（三位小数）；不是这个形状就返回 None。
+
+    None 只表示「没量到」，不表示 0 —— 混用会把「这段没计时」读成「快到不花时间」。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return round(seconds, 3)
+
+
+def _time_stage(times: dict, name: str, func, *args, **kwargs):
+    """跑一个阶段，把墙钟（秒）写进 ``times[name]``，原样返回 ``func`` 的结果。
+
+    - 正常结束：写实际墙钟（三位小数）；
+    - 抛异常：``times[name] = None`` 后**原样抛出** —— 这里只是观测点，不吞
+      异常、不改降级语义（这段要不要继续，由调用方原本的 try 决定）；
+    - 只写自己那个键，``times`` 由调用方每轮新建，天然不会串上一轮的值。
+    """
+    started = time.monotonic()
+    try:
+        result = func(*args, **kwargs)
+    except BaseException:      # noqa: BLE001 - 记一笔再原样抛出，不吞异常
+        times[name] = None
+        raise
+    times[name] = round(time.monotonic() - started, 3)
+    return result
+
+
+def _prewarm_seconds_from_scoring(timing: dict):
+    """取评分阶段里**已经量好**的预热墙钟（scoring 的子区间），不重复计时。
+
+    `_prewarm_qbot_review` 是 `_apply_qbot_strategy_scores` 内部调的，那里已经用
+    ``prewarm_s`` 记过一遍；在外面再包一层计时就是双算（预热被算进两次）。
+    所以这里只做「取用」：
+
+    - 有预热：取 ``prewarm_s``；
+    - 本轮没预热（空池/整池复用）：记 0.0 —— 那一段确实没跑，不是没量到；
+    - 连评分统计都没拿到（函数被替换/提前失败）：None，不编数字。
+    """
+    if timing.get("prewarm_s") is None:
+        return 0.0 if "wall_s" in timing else None
+    return _seconds_or_none(timing.get("prewarm_s"))
+
+
+def _stage_seconds_summary(times: dict) -> dict:
+    """把本轮各阶段墙钟整理成落库用的扁平 dict（固定 6 个键）。
+
+    口径（读的人最容易在这里算错）：
+    - ``fetch_spot`` / ``scoring`` / ``llm_news`` 是**并列**墙钟，互不重叠；
+    - ``prewarm`` 是 ``scoring`` 的**子区间**（复核池预热在评分函数内部跑），
+      所以单给 ``scoring_eval = scoring - prewarm``（纯并发评估段）：否则
+      「14s + 12s」会被读成 26s 的评分耗时，而实际只有 14s；
+    - 没量到的阶段记 None（不是 0），见 `_seconds_or_none`。
+    """
+    fetch_spot = _seconds_or_none(times.get("fetch_spot"))
+    prewarm = _seconds_or_none(times.get("prewarm"))
+    scoring = _seconds_or_none(times.get("scoring"))
+    llm_news = _seconds_or_none(times.get("llm_news"))
+    total = _seconds_or_none(times.get("total"))
+    scoring_eval = (round(scoring - prewarm, 3)
+                    if scoring is not None and prewarm is not None else None)
+    return {
+        "fetch_spot": fetch_spot,
+        "prewarm": prewarm,
+        "scoring": scoring,
+        "scoring_eval": scoring_eval,
+        "llm_news": llm_news,
+        "total": total,
+    }
+
+
+def _log_stage_seconds(stage_seconds: dict) -> None:
+    """打一条固定格式的阶段耗时 info 行（grep / 前端解析都按这个形状）。
+
+    例：``选股阶段：fetch_spot=19.6s prewarm=12.0s scoring=14.0s llm_news=46.5s total=87.2s``
+
+    没量到的阶段打 ``None`` 而不是 0；各阶段原有的日志行保持不动，这条只是汇总。
+    """
+    def _fmt(key: str) -> str:
+        value = stage_seconds.get(key)
+        return "None" if value is None else "%.1fs" % value
+
+    logger.info(
+        "选股阶段：fetch_spot=%s prewarm=%s scoring=%s llm_news=%s total=%s",
+        _fmt("fetch_spot"), _fmt("prewarm"), _fmt("scoring"),
+        _fmt("llm_news"), _fmt("total"))
+
+
 def run_screening(mode: str = "sim", save: bool = True, return_result: bool = False,
                   holdings: list[dict] | None = None):
     """
@@ -86,7 +185,13 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     - 过滤后合法零候选 → 返回空列表（doc status=no_candidates）；
     - 落库失败 → 抛 ScreeningSaveError（不得显示「结果已保存」）。
     holdings 参数仅保留兼容，账户上下文一律由 _load_account_context(mode) 统一读取。
+
+    本轮各阶段墙钟（fetch_spot / prewarm / scoring / llm_news / total）会写进
+    落库文档的 ``summary["stage_seconds"]``，并汇总打一条「选股阶段：…」info 行；
+    纯观测，不影响候选与落库结果。
     """
+    stage_t0 = time.monotonic()
+    stage_times: dict = {}
     from backend.config import get_config
     # 每轮选股重置 AkShare 熔断计数
     try:
@@ -121,7 +226,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         enabled_types, ctx.available_cash, ctx.total_assets, max_position_pct * 100,
         ctx.available_cash * deploy_cash_pct,
     )
-    df = _fetch_spot_data(enabled_types)
+    df = _time_stage(stage_times, "fetch_spot", _fetch_spot_data, enabled_types)
     if df is None or df.empty:
         raise ScreeningDataError("行情获取失败，无法选股")
 
@@ -294,7 +399,13 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         _rank_code=_rank_code_key(filtered),
     ).sort_values(["_pool_rank", "_rank_code"], ascending=[False, True],
                   kind="mergesort").drop(columns=["_rank_code"])
-    filtered = _apply_qbot_strategy_scores(filtered, pool)
+    # 评分：prewarm 是 scoring 的子区间，耗时由 `_apply_qbot_strategy_scores`
+    # 内部量好后经 `timing` 回填（那里已经有 prewarm_s），这里绝不再包一层计时，
+    # 否则预热会被算进两次。
+    scoring_timing: dict = {}
+    filtered = _time_stage(stage_times, "scoring", _apply_qbot_strategy_scores,
+                           filtered, pool, timing=scoring_timing)
+    stage_times["prewarm"] = _prewarm_seconds_from_scoring(scoring_timing)
     # ── 新闻情绪分析 ─────────────────────────────────────────────
     # 第 1 层：关键词情绪（无 LLM，快速）
     filtered = _apply_news_sentiment_scores(filtered, top_n)
@@ -311,7 +422,8 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         "replaced": len([i for i in before_theme if i not in set(candidates.index)]),
     }
     # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选，不改分数，只做信息增强）
-    candidates = _apply_llm_news_assessment(candidates)
+    candidates = _time_stage(stage_times, "llm_news",
+                             _apply_llm_news_assessment, candidates)
     # D：硬风险/近期信号冲突先于资金分配；被拦截标的资金按同样约束重新分配
     candidates = _apply_recent_signal_conflicts(candidates, mode)
     # 防御档在风控那一步还会再拦一次（个股/行业 ETF 一律暂停新开仓）：
@@ -413,6 +525,11 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     if theme_dedup["replaced"]:
         logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
                     max_per_theme, theme_dedup["replaced"])
+    # 阶段耗时：只在真正产出候选的这条路径上写（零候选/异常路径没有完整的四段，
+    # 写进去就是半个键）。total 是进入 run_screening 到落库前的墙钟。
+    stage_times["total"] = round(time.monotonic() - stage_t0, 3)
+    summary["stage_seconds"] = _stage_seconds_summary(stage_times)
+    _log_stage_seconds(summary["stage_seconds"])
     _check_screening_invariants(result_doc, ctx, max_position_pct, max_stocks,
                                 deploy_cash_pct, lot_size)
     if save:
@@ -2704,13 +2821,18 @@ def _publish_scoring_stats(*, workers: int, evaluated: int, skipped: int,
     return stats
 
 
-def _apply_qbot_strategy_scores(df, max_rows: int):
+def _apply_qbot_strategy_scores(df, max_rows: int, *, timing: Optional[dict] = None):
     """为复核池内的标的计算 Qbot 技术策略分（纯技术分，0~1）。
 
     这个分数不是「排名装饰」：分析层的买入/卖出线（`signal_history.BUY_MIN`
     0.6 / `SELL_MAX` 0.4）判的就是它。所以它必须原样进入最终排序 ——
     旧版先拿横截面相对强度给它灌水（0.6×技术 + 0.4×相对强度），再只按 40%
     权重混进总分，于是「排名靠前」和「够不够买入线」成了两个不同的数。
+
+    ``timing``（可选出参）：传入 dict 时，本函数把本轮已经量好的 ``wall_s`` /
+    ``prewarm_s`` / ``eval_wall_s`` 回填进去，供 `run_screening` 写
+    ``summary["stage_seconds"]``。预热耗时就是这里那份 ``prewarm_s``；调用方
+    不要再在外面包一层 `_prewarm_qbot_review` 的计时，否则预热会被算进两次。
     """
     # 统计起点放在最前面：`wall_s` 要覆盖预热 + 并发评估 + 写回，才是 cProfile
     # 里看到的那个「整个函数 52.9s」。
@@ -2725,10 +2847,17 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         """落一次本阶段统计（顺带取缓存差值）；只观测，不碰 df。"""
         cache_hit, cache_miss = _qbot_cache_delta(cache_before,
                                                   _read_qbot_cache_stats())
+        wall_s = time.monotonic() - wall_t0
+        if timing is not None:
+            # 把本轮分项交给调用方（run_screening 写 summary 用）。这里只回填、
+            # 不额外计时：预热耗时就是上面那份 prewarm_s，别处再量一次就是双算。
+            timing["wall_s"] = wall_s
+            timing["prewarm_s"] = prewarm_s
+            timing["eval_wall_s"] = eval_wall_s
         _publish_scoring_stats(
             workers=workers, evaluated=evaluated, skipped=skipped,
             cache_hit=cache_hit, cache_miss=cache_miss,
-            wall_s=time.monotonic() - wall_t0,
+            wall_s=wall_s,
             prewarm_s=prewarm_s, eval_wall_s=eval_wall_s)
 
     if df.empty or max_rows <= 0:

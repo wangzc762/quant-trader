@@ -1527,3 +1527,16 @@ reasons: ['token_budget_exhausted']
 2. `screening_profile` 的阶段耗时写进 `screening_results.summary`，让盘前日志/前端直接可见。
 3. 数据刷新结束后重跑四窗口与网格，表格逐行标注 `data_snapshot`。
 4. 复盘「同一窗口两次读数差 8pp」：确认是数据版本还是复权口径刷新，若是后者要在文档里写清「前复权数据会被后来的分红/拆股改写」。
+
+## §39 选股阶段耗时与新闻批大小（2026-11-04）
+
+- `summary["stage_seconds"]`：`fetch_spot / prewarm / scoring / scoring_eval / llm_news / total`，
+  其中 `scoring_eval = scoring - prewarm`（预热是评分的子区间，别相加）。
+  日志同一份：`选股阶段：fetch_spot=19.6s prewarm=12.0s scoring=14.0s llm_news=46.5s total=87.2s`。
+- 新闻 LLM 批大小可配：`QT_NEWS_LLM_BATCH_SIZE`（5..200，默认 8，等于旧常量，默认行为逐字节不变）。
+  改动原因是单批 60 只一个 prompt 时 46.5s 且容易截断；批数随 `ceil(N/batch)` 自动变，并发仍受
+  `QT_NEWS_LLM_WORKERS`（默认 2、上限 4）限制。
+- `backtest_pool` 控制台新增 `数据快照：<max_updated_at> / <docs> 行 / <codes> 只`。
+  同一条命令在数据刷新前后读数会变（y1a：+16.51% → +8.24%，同数据下重跑逐位一致），
+  读任何回测数字都要带上这一行。
+- 待续：真机批大小 × 并发 A/B；四窗口带快照重跑。

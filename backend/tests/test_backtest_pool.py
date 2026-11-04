@@ -47,6 +47,7 @@ PRELOAD_RESULT = {"codes": 1, "rows": 726}
 PRELOAD_LINE = "预载：codes=1 rows=726"
 ZERO_PRELOAD_RESULT = {"codes": 0, "rows": 0}
 ZERO_PRELOAD_LINE = "预载：codes=0 rows=0"
+SNAPSHOT_UNKNOWN = "数据快照：未知"
 
 
 def _write_csv(path, lines, header=HEADER, encoding="utf-8"):
@@ -334,6 +335,33 @@ class FormatMetricsPreloadTest(unittest.TestCase):
                          {"codes": 277, "rows": 0})
 
 
+class FormatDataSnapshotTest(unittest.TestCase):
+    """`format_data_snapshot()`：把数据版本写进控制台，缺键/脏值不猜。"""
+
+    def test_full_snapshot(self):
+        self.assertEqual(
+            pool.format_data_snapshot({"data_snapshot": {
+                "max_updated_at": "2026-11-04 16:01:29.123456",
+                "docs": 293862, "codes": 277}}),
+            "数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只")
+
+    def test_missing_metrics_or_snapshot(self):
+        self.assertEqual(pool.format_data_snapshot(None), "数据快照：未知")
+        self.assertEqual(pool.format_data_snapshot({}), "数据快照：未知")
+        self.assertEqual(pool.format_data_snapshot({"data_snapshot": None}),
+                         "数据快照：未知")
+
+    def test_dirty_values_are_unknown_not_guessed(self):
+        line = pool.format_data_snapshot({"data_snapshot": {
+            "max_updated_at": None, "docs": -1, "codes": True}})
+        self.assertEqual(line, "数据快照：未知 / 未知 行 / 未知 只")
+
+    def test_partial_snapshot(self):
+        line = pool.format_data_snapshot({"data_snapshot": {
+            "max_updated_at": "2026-11-04T16:01:29", "docs": 0}})
+        self.assertEqual(line, "数据快照：2026-11-04T16:01:29 / 0 行 / 未知 只")
+
+
 class CliTest(_TempDirCase):
     def _coverage(self, lines=None):
         target = self.path("coverage.csv")
@@ -456,7 +484,8 @@ class CliTest(_TempDirCase):
             "pool-3y-2023-11-01-2026-10-31")
 
         lines = out.strip().splitlines()
-        self.assertEqual(lines, [FULL_LINE, f"codes=2 out={out_path}"])
+        self.assertEqual(lines, [FULL_LINE, SNAPSHOT_UNKNOWN,
+                                 f"codes=2 out={out_path}"])
 
     def test_success_wires_cli_options(self):
         out_path = self.path("out.json")
@@ -533,8 +562,9 @@ class CliCacheStatsTest(_TempDirCase):
         # 摘要 → 行缓存 → 预载 → qbot 缓存 → codes：原有「缓存：」行不丢，
         # 新增两行都在它前面，且相对顺序固定。
         self.assertEqual(out.strip().splitlines(),
-                         [EMPTY_LINE, METRICS_CACHE_LINE, PRELOAD_LINE,
-                          CACHE_LINE, f"codes=1 out={out_path}"])
+                         [EMPTY_LINE, SNAPSHOT_UNKNOWN, METRICS_CACHE_LINE,
+                          PRELOAD_LINE, CACHE_LINE,
+                          f"codes=1 out={out_path}"])
         self.assertIn("行缓存", out)
         self.assertIn("预载", out)
         self.assertIn("缓存：", out)
@@ -547,7 +577,7 @@ class CliCacheStatsTest(_TempDirCase):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("缓存：", out)
         self.assertEqual(out.strip().splitlines(),
-                         [EMPTY_LINE, f"codes=1 out={out_path}"])
+                         [EMPTY_LINE, SNAPSHOT_UNKNOWN, f"codes=1 out={out_path}"])
 
         payload = self._payload()
         self.assertEqual(payload["cache_stats"], CACHE_STATS)
@@ -676,7 +706,8 @@ class CliMetricsCacheStatsTest(_TempDirCase):
 
         self.assertEqual(rc, 0, err)
         lines = out.strip().splitlines()
-        self.assertEqual(lines[1], METRICS_CACHE_LINE)
+        self.assertEqual(lines[1], SNAPSHOT_UNKNOWN)   # 摘要之后先讲数据版本
+        self.assertEqual(lines[2], METRICS_CACHE_LINE)
         self.assertIn("行缓存：hit=3 miss=1（命中率 75%）", lines)
         self.assertIn(CACHE_LINE, lines)               # 原有行不丢
 

@@ -7,7 +7,8 @@
   - 盘前批量预热见 prewarm()：并发打分，把 15 只的顺序 30+ 秒压下来
 
 第2层：LLM 批量新闻研判（分批 + 批间并发）
-  - 将 top_n 候选按 _NEWS_BATCH_SIZE 拆批，每批一个 prompt
+  - 将 top_n 候选按批大小拆批（默认 8，QT_NEWS_LLM_BATCH_SIZE 可配 5..200），
+    每批一个 prompt
   - 批次之间并发执行（默认 2 路，QT_NEWS_LLM_WORKERS 可配），单批失败只丢那几只
   - LLM 返回每只标的的舆情方向 + 风险预警
 """
@@ -435,8 +436,46 @@ def _fetch_news_headlines(code: str, instrument_type: str | None = None) -> list
 # 一次 LLM 调用覆盖多少只标的。15 只挤在一个 prompt 时，模型输出会被截断
 # （2026-10-22 实测「Unterminated string starting at: line 4 column 72」），
 # 整批研判直接作废、当天所有候选都没有舆情因子。拆小 + 逐块容错更可靠。
-_NEWS_BATCH_SIZE = 8
+#
+# 2026-11-04 生产实测：`新闻批量评估：批次=2 并发=2 墙钟=46.5s 单批=46.5/12.4s`
+# —— 批间并发已经生效，单批 60 只却要 46.5s，瓶颈是**每批塞进一个 prompt 的
+# 标的数**，不是批数。批大小因此提成可配项（默认值必须与旧常量一致）：
+#   QT_NEWS_LLM_BATCH_SIZE  覆盖批大小，只接受 5..200 的整数；
+#                           空串/脏值/越界/布尔一律回退默认，绝不抛异常。
+# 批大小一变，批数自动跟着变成 ceil(len(codes)/N)，并发数仍受
+# QT_NEWS_LLM_WORKERS（默认 2、上限 4）与批数共同限制。
+NEWS_LLM_BATCH_SIZE = 8          # 默认批大小 == 改动前的 _NEWS_BATCH_SIZE
+_NEWS_BATCH_SIZE = NEWS_LLM_BATCH_SIZE   # 旧名保留：现有测试/调用方仍按它取默认
+_NEWS_BATCH_SIZE_ENV = "QT_NEWS_LLM_BATCH_SIZE"
+_NEWS_BATCH_SIZE_MIN = 5
+_NEWS_BATCH_SIZE_MAX = 200
 _NEWS_BATCH_ATTEMPTS = 2
+
+
+def _resolve_news_batch_size() -> int:
+    """算每批多少只：默认 ``NEWS_LLM_BATCH_SIZE``（8），只接受 5..200 的整数。
+
+    与 ``_resolve_news_llm_workers`` 同一套口径：**永不抛异常**。空串、非数字
+    （``abc`` / ``2.5``）、布尔、越界（``4`` / ``201``）都回退默认值，而不是
+    夹到最近的合法值 —— 环境变量写错时行为应当是确定的默认值，不能是「离
+    200 最近的那个数」（那会把一次 60 只的调用变成 200 只，更容易触发截断）。
+    """
+    default = NEWS_LLM_BATCH_SIZE
+    raw = os.environ.get(_NEWS_BATCH_SIZE_ENV)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):        # int(True) == 1 会被误当成合法批大小
+        return default
+    try:
+        text = str(raw).strip()
+        if not text:                 # "" / "   " 当作没配
+            return default
+        size = int(text)             # "2.5"/"abc" 在这里抛 ValueError
+    except (TypeError, ValueError):
+        return default
+    if size < _NEWS_BATCH_SIZE_MIN or size > _NEWS_BATCH_SIZE_MAX:
+        return default
+    return size
 
 
 def _strip_json_fence(text: str) -> str:
@@ -573,6 +612,24 @@ def _collect_news_blocks(candidates: list[dict]) -> list[tuple[str, str]]:
     return blocks
 
 
+def _chunk_news_blocks(blocks: list[tuple[str, str]],
+                       batch_size: int) -> list[list[tuple[str, str]]]:
+    """按 ``batch_size`` 顺序切批，返回 ``[[(code, 新闻块), ...], ...]``。
+
+    逐字保留旧实现 `for i in range(0, len(blocks), N): blocks[i:i+N]` 的切法：
+    顺序不变、批数恒为 ``ceil(len(blocks)/N)``、每批不超过 N 只，空输入给空列表。
+    ``batch_size`` 非法（<=0 / 非整数）时按 1 处理 —— 宁可多切几批，也不能让
+    range 的步长变成 0 而抛异常或者把整批塞进一个 prompt。
+    """
+    try:
+        size = int(batch_size)
+    except (TypeError, ValueError):
+        size = 1
+    if size < 1:
+        size = 1
+    return [blocks[i:i + size] for i in range(0, len(blocks), size)]
+
+
 # ── 批间并发配置 ─────────────────────────────────────────────────────
 # 生产实测：15 只候选拆 2 批，两次 ChatOpenAI.invoke 各 15.2s，串行跑满
 # 30.4s，占 run_screening 总耗时的 1/4。批次之间没有数据依赖（各自独立的
@@ -675,9 +732,14 @@ def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
 def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     """分批并发把所有候选的新闻标题发给 LLM，返回 ``{code: 研判}``。
 
-    每批最多 ``_NEWS_BATCH_SIZE`` 只，批内失败重试一次，批间并发（默认 2 路，
-    上限 4，``QT_NEWS_LLM_WORKERS`` 可配）。并发**不合并 prompt**：每批的
-    prompt 与串行实现逐字一致，输出语义不变。
+    每批最多 ``_resolve_news_batch_size()`` 只（默认 ``NEWS_LLM_BATCH_SIZE`` = 8，
+    可用 ``QT_NEWS_LLM_BATCH_SIZE`` 配成 5..200），批数 = ``ceil(只数/批大小)``；
+    批内失败重试一次，批间并发（默认 2 路，上限 4，``QT_NEWS_LLM_WORKERS`` 可配，
+    且不超过批数）。并发**不合并 prompt**：每批的 prompt 与串行实现逐字一致，
+    输出语义不变。
+
+    批大小只影响「哪些标的落在同一个 prompt 里」，不改变任何一只的新闻块内容：
+    默认配置下切批、prompt、合并结果与改动前逐字节相同。
 
     某批彻底失败只丢那几只（沿用「无舆情」缺失语义），其余批照常返回；全部
     失败返回空 dict，不向上抛异常（与串行实现一致）。结果按输入批次顺序合并，
@@ -690,10 +752,12 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     if not blocks:
         return {}
 
+    # 一次调用只解析一次批大小：环境变量在同一次评估里不会前后两个值
+    batch_size = _resolve_news_batch_size()
+
     # 先按原顺序切批、建 prompt（与串行实现同一份代码），再决定怎么跑
     batches: list[tuple[list[str], str]] = []
-    for i in range(0, len(blocks), _NEWS_BATCH_SIZE):
-        chunk = blocks[i:i + _NEWS_BATCH_SIZE]
+    for chunk in _chunk_news_blocks(blocks, batch_size):
         codes = [code for code, _ in chunk]
         prompt = _build_news_prompt([blk for _, blk in chunk], codes)
         batches.append((codes, prompt))
@@ -740,8 +804,8 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
                 type(error).__name__, str(error)[:200])
 
     logger.info(
-        "新闻批量评估：批次=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d",
-        len(batches), concurrency, wall,
+        "新闻批量评估：批次=%d 批大小=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d",
+        len(batches), batch_size, concurrency, wall,
         "/".join(f"{d:.1f}" for d in batch_elapsed), len(failed_batches))
 
     if failed_codes:
