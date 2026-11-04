@@ -2828,6 +2828,37 @@ max_stocks,top_n,max_hold_days,total_return,excess_return,max_drawdown,win_rate,
 2. **system 段（68–74% 的 prompt）裁剪 A/B**：真正大头的不是 history 而是 system 1158 字；用真实模型在 10–20 只标的上对「现版 vs 精简版」做一致率/延迟/token 对比，记录 `prompt_chars` 与 `sections`，不一致就作废。允许真实远程调用但要记耗时与 token。
 3. **用新口径重跑 §19 参数网格**（12 格 × 3y）：收益/笔数应与旧值逐位一致，只更新 Sharpe/PF/胜率列；可交给 `backtest_matrix` 子进程并行跑，后台执行。
 
+## 第 44 轮 · analyze（2026-11-04 09:25–09:35）回测热路径画像：88% 在 evaluate_symbol，其中两个因子异常慢
+
+**真机 cProfile**（容器内，60 只 × 2025 全年，`top_n=3`/`max_stocks=5`/10 万，结果 +19.76% / 16 笔）：
+
+```
+ncalls  tottime  cumtime  function
+    1    0.001   37.035   backtest.py:148(run)
+  243    0.018   35.538   backtest.py:179(_simulate_day)
+ 1342    0.007   32.627   backtest.py:34(evaluate_symbol)     <- 88%
+ 1342    0.024   32.620   qbot_strategies.py:257(evaluate_symbol)
+ 1342    0.115   32.222   qbot_strategies.py:169(_evaluate_symbol_uncached)
+ 1342    0.088    8.882   qbot_strategies.py:1109(_rsi_stochrsi_signal)   <- 6.6ms/次
+ 1342    0.004    7.009   fund_flow.py:253(fund_flow_signal)
+ 1342    0.028    7.004   fund_flow.py:176(get_fund_flow)
+ 5052    0.054    5.220   metrics_store.py:180(get)                       <- Mongo 每次查一条
+ 1342    0.079    4.453   qbot_strategies.py:1139(_arbr_signal)           <- 3.3ms/次
+```
+
+**诊断（不是猜测）**
+1. 引擎循环本身只占 3s（`_simulate_day` 0.146s/日），时间几乎全在 `evaluate_symbol`。所以「同日批量取数」不是当前瓶颈——K 线已经命中 99.8%。
+2. `_rsi_stochrsi_signal` 单次 6.6ms、`_arbr_signal` 3.3ms，对 180 根的 Series 来说离谱：这两个函数各做 8–10 次 pandas rolling/除法，pandas 的 dispatch 开销远大于算术本身。用 numpy 手写同口径（保持 NaN/零除/50.0 兜底语义）应能降到 ~0.2ms，且**因子值必须逐位不变**（`backend/tests/test_factor_golden.py` 已经把 RSI/ARBR 的数值与符号钉死，正好当回归网）。
+3. `metrics_store.get` 被调用 5052 次（每次 eval 约 4 次），每次一条 Mongo 查询（`find().sort().limit(1)`），5.2s。回测里同一标的会被反复查不同日期，**按 (kind, code) 一次取回全部行再二分**能把这一项砍到 ~0。注意：只对「带 `as_of_date` 的历史查询」走缓存，实时查询必须保留新鲜度判定（`is_live_stale`），否则会把停更的数据当今天的证据。
+
+**拆分（3 worker，文件不相交）**
+- worker-a · `backend/engine/qbot_strategies.py` · 用 numpy 重写 `_rsi_stochrsi_signal` / `_arbr_signal`（对外返回值与数值不变），并给出微基准（改前/改后 ms/次）。
+- worker-b · `backend/engine/metrics_store.py` + 新建 `backend/tests/test_metrics_store_cache.py` · 加「历史查询」的按码行缓存（TTL + `reset_metrics_cache()`，只作用于 `as_of_date` 非空路径），保证实时路径行为不变。
+- worker-c · 新建 `backend/scripts/backtest_benchmark.py` + `backend/tests/test_backtest_benchmark.py` · 可复用基准脚本：输出 wall time、eval 次数、ms/eval、各因子耗时占比，供改前/改后对比。
+
+**验收口径**：60 只 × 1 年整段 wall time（基线 37.0s）与 `backtest_pool` 3y 读数（+42.50% / 48 笔）必须逐位不变；单测全绿；优化后跑一次 3y 对比耗时。
+
+
 
 
 
