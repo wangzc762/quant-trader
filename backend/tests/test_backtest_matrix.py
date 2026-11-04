@@ -476,6 +476,54 @@ class WorkerModeTest(_MatrixTempDirCase):
         self.assertIn("boom", record["error"])
 
 
+# ── worker 命令行拼装 ──────────────────────────────────────────────────────
+
+class WorkerCommandTest(unittest.TestCase):
+    """回归：父进程拼出的 worker 命令行必须能被 worker 自己的 argparse 接受。
+
+    线上第一次真跑矩阵时，每格都以 `unrecognized arguments: cell-001.json`
+    退出 2 —— 原因是命令写成 `--worker <payload>`，而 `--worker` 是布尔开关，
+    载荷得走 `--payload PATH`。旧单测只直接调 `_run_cli()`，覆盖不到拼装路径。
+    """
+
+    def test_command_uses_payload_flag_not_positional(self):
+        cmd = matrix._worker_command("/tmp/cell-001.json")
+
+        self.assertEqual(cmd[1:], ["-m", matrix.WORKER_MODULE,
+                                   "--worker", "--payload",
+                                   "/tmp/cell-001.json"])
+
+    def test_command_is_accepted_by_worker_parser(self):
+        cmd = matrix._worker_command("/tmp/cell-001.json")
+
+        # 去掉解释器与 `-m module` 两段，剩下的就是 worker 视角的 argv。
+        args = matrix._build_parser().parse_args(cmd[3:])
+
+        self.assertTrue(args.worker)
+        self.assertEqual(args.payload, "/tmp/cell-001.json")
+
+    def test_run_cell_spawns_worker_with_payload_flag(self):
+        cell = _cell()
+        payload = {"cell": cell, "metrics": {"total_return": 1.0},
+                   "orders_sha1": "abc", "sec": 0.1}
+        done = mock.Mock(returncode=0, stderr="",
+                         stdout=matrix.RESULT_PREFIX + json.dumps(payload))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(matrix.subprocess, "run",
+                                   return_value=done) as run:
+                record = matrix._run_cell(cell, CODES, 100_000.0, 30, tmp, 1)
+
+            expected_payload = os.path.join(tmp, "cell-001.json")
+            self.assertTrue(os.path.exists(expected_payload))
+
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd, matrix._worker_command(expected_payload))
+        self.assertIn("--payload", cmd)
+        self.assertEqual(record["metrics"], {"total_return": 1.0})
+        self.assertEqual(record["orders_sha1"], "abc")
+
+
 # ── CLI 编排 ────────────────────────────────────────────────────────────────
 
 class MatrixCliTest(_MatrixTempDirCase):

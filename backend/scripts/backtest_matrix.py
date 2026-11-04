@@ -27,7 +27,7 @@ worker 协议
 
     RESULT_JSON:{"cell": {...}, "metrics": {...}, "orders_sha1": "…", "sec": 1.23}
 
-父进程用 `python -m backend.scripts.backtest_matrix --worker <payload.json>`
+父进程用 `python -m backend.scripts.backtest_matrix --worker --payload <payload.json>`
 拉起子进程，payload 是 `{"cell", "universe", "cash"}`。失败时子进程打
 `RESULT_JSON:{"cell": {...}, "error": "..."}` 并以 1 退出；父进程记录
 `{cell, error, stderr_tail}` 后继续跑其余格子。
@@ -464,6 +464,17 @@ def _failure(cell, error: str, stderr_tail: str) -> dict:
     return {"cell": cell, "error": str(error), "stderr_tail": stderr_tail}
 
 
+def _worker_command(payload_path: str) -> list[str]:
+    """worker 子进程命令行。
+
+    `--worker` 是布尔开关（`action="store_true"`），载荷必须走 `--payload PATH`；
+    早先写成 `--worker <path>` 会被 argparse 判成「多余的位置参数」而退出 2，
+    且单测只直接调 `_run_cli()`，没人覆盖这条拼装路径，所以线上第一次跑才暴露。
+    """
+    return [sys.executable, "-m", WORKER_MODULE, "--worker",
+            "--payload", payload_path]
+
+
 def _run_cell(cell, codes, cash, timeout, workdir: str, index: int) -> dict:
     """跑一格：写载荷 → `subprocess.run` → 解析 → 记录（永不抛给上层）。"""
     label = cell_label(cell)
@@ -480,7 +491,7 @@ def _run_cell(cell, codes, cash, timeout, workdir: str, index: int) -> dict:
         logger.error("%s 载荷写入失败：%s", label, exc)
         return _failure(cell, f"写不了 worker 载荷：{exc}", "")
 
-    command = [sys.executable, "-m", WORKER_MODULE, "--worker", payload_path]
+    command = _worker_command(payload_path)
     try:
         completed = subprocess.run(
             command,
