@@ -3489,3 +3489,29 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 2. 预算支持按金额（单价可配 → 直接吃「元」上限），并接进日报。
 3. `stream()/astream()` 的 meter 覆盖（当前 TA 走 `_generate`）。
 4. 深度分析 133k/次 × 每天 N 只的 ROI 复核：`deep` 与 `fast` 的结论一致率、以及 deep 是否真的改变过越线决策（上一轮 A/B 只有 4 点）。
+
+## 第 25 轮 · 2026-11-04 14:52–15:00 · analyze（选中三处：预热串行、闸门无集成测试、预算不可见）
+
+**只读诊断（带证据）**
+
+1. **复核池预热是串行的**：`backend/engine/screener.py:2537-2578` 先 `news_sentiment.prewarm()`（新闻，自带并发），再 `prefetch_bars()`（K 线），两段之间没有重叠。第 16 轮画像里 `run_screening=124.2s`，其中 `_prewarm_qbot_review=46.2s`、`_apply_qbot_strategy_scores=49.2s`。两段都是网络等待，叠起来跑最多能省掉 min(新闻, K线) —— 值得先测一段真实耗时再改。
+2. **预算闸门没有集成测试**：现有测试只覆盖 `deep_budget.allow/reserve` 的纯函数与 `_reserve_deep_slot` 的单点行为（`test_scheduler_deep_budget.py`），**没有**任何用例走 `_run_pre_market_impl` 的「选分析器 → 被拒 → 降级 → `deep_budget_skips`」链路。08:50 真机跑之前，这条链只有人工推演。
+3. **预算对外不可见**：`/api/llm/usage`（`backend/api/routes.py:1550-1562`）只返回 token 汇总，没有「今日预算/已用/剩余」。而「今日已用」的读取逻辑（`_deep_spend_today`）埋在 `backend/scheduler.py:145-177` 里 —— 从 API 导入 scheduler 会连带 apscheduler，必须先把这段下沉到 `backend/engine/deep_budget.py`。
+
+**并行拆分（下一相位执行）**
+
+| worker | 文件（互不相交） | 交付物 |
+|---|---|---|
+| 我 | `backend/engine/deep_budget.py` + `backend/scheduler.py` | `spend_today(db=None)` 下沉到 deep_budget（惰性连接、异常放行并标 `unavailable`）；scheduler 改调它，行为不变 |
+| W1 | `backend/engine/screener.py` | `_prewarm_qbot_review` 新闻与 K 线两段并发（线程 + 各自的异常隔离、日志仍分项计时），用真实 `run_screening('sim', save=False)` 对比耗时 |
+| W2 | 新建 `backend/tests/test_pre_market_deep_budget.py` | mock 掉分析师/选股/配置，跑 `_run_pre_market_impl(fast=False)`：预算足够→走 `analyze_stock`；预算耗尽→走 `analyze_stock_fast` 且 `summary.deep_budget_skips` 计数正确；`fast=True` 不触发预算判定 |
+| W3 | `backend/api/routes.py` + 新建 `backend/tests/test_llm_usage_budget_route.py` | `/api/llm/usage` 增 `deep_budget: {limit_tokens, limit_calls, used_tokens, used_calls, remaining_tokens, remaining_calls, unavailable}`；接口不能因 Mongo 不可用 500 |
+
+**明确不做**：不改 `deep_analyze_limit`、不改风控/阈值、不裁 prompt、不动回测参数。
+
+**为什么这轮做这三件**：预算熔断刚上线，最怕的是「真到 08:50 才发现降级路径没生效」和「花了多少只能进容器看」；预热并发则是选股路径上最后一段「纯等待」，改完能用同一台机器量出来。
+
+**下一轮优先级**（写在待办里）
+1. 真机量 W1 的选股耗时（改前/改后各一次），并把数字写进 HANDOFF。
+2. 明日 08:50 看 `deep_budget_skips` 与预算日志行。
+3. 预算按金额（单价可配）而不是 token。
