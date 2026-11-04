@@ -4023,3 +4023,19 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
 结论与下一轮优先级：
 - 生产镜像落后 main 一个提交（只含测试类改名与文档），下次部署时一并对齐。
 - 排序实验已闭环（§43）：**不再把 `top_n` 排序当优势**，它只是规则。下一轮转向「换信息源」：同指数重叠去重（510300/510310/159919 这类同标的 ETF 同时进池是纯重复风险）、换手/流动性过滤；同时补 `news_assess` 的 `usage_metadata` 缺口。
+
+### 第 37 轮 · analyze（2026-11-04 19:10-19:20）
+
+**结论先行**：排序路线已闭环（§43），不再调排序参数；本轮转向「风险结构」与 (B) 侧一个已验证的记账缺口。
+
+1. **ETF 集中度是真问题，且可低成本验证**：2026 年 mixed 池 23 笔里 18 笔是 ETF、两笔盈利（+17.12%/+26.02%）都是个股；同一快照下 `stock` 池 +0.94%、`mixed` −26.34%。选股逻辑没有「同一类资产最多几只」的概念，`_simulate_day` 的 `picks = scores[:min(top_n, slots)]` 只看分数，不看标的类型。
+2. **可用的分类器已经存在**：`backend/engine/instrument_kind.is_etf_code(code)` 是纯前缀函数（第 29 轮抽的公共模块），回测引擎可以直接用它做配额，不需要新增数据源，也不需要联网。
+3. **(B) 侧缺口**：`news_assess` 记录 `token_source=None`（唯一没取 `usage_metadata` 的 scene），而 `candidate_review`/`email_digest` 都是 `provider` —— 成本报表里新闻这一项永远是估算值。
+
+**第 38 轮拆分（3 路，文件不相交）**
+- W1 `backend/engine/backtest.py` + `backend/tests/test_backtest_asset_cap.py`：新增 `max_etf_picks`（None/0 = 不限；正整数生效；脏值按不限并回显），在 `picks` 截断后按 ETF/非 ETF 计数再截断，保证「ETF 不超过 K 只，空出的名额给个股」；metrics 回显 `max_etf_picks`。
+- W2 `backend/engine/news_sentiment.py` + 扩 `backend/tests/test_news_usage.py`：`_call_news_llm` 的返回值里带出 `usage_metadata`（与 `candidate_review` 同口径：两段真值齐才标 `provider`，只一段就退回 `None`）。
+- W3 `backend/scripts/backtest_pool.py` + 测试：`--max-etf-picks`，摘要行回显（默认不打印 → 旧快照测试零改动）。
+- 我：部署后跑 4 窗口 × cap ∈ {0,1,2,3} 的对照，通过标准（预先登记）：**≥3 个窗口不劣于基线，且 2026 明显改善**；达不到就不改默认。
+
+**明确不做**：不改 0.60 买入线、不改止损/止盈默认、不按单窗口调参、不对排序再加模式。
