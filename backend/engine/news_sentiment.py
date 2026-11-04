@@ -21,6 +21,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
+from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +451,10 @@ _NEWS_BATCH_SIZE_ENV = "QT_NEWS_LLM_BATCH_SIZE"
 _NEWS_BATCH_SIZE_MIN = 5
 _NEWS_BATCH_SIZE_MAX = 200
 _NEWS_BATCH_ATTEMPTS = 2
+# 台账写入的「熔断」：单次写入超过 SLOW 秒视为存储不可用，随后 RETRY 秒内跳过
+_NEWS_USAGE_SLOW_SECONDS = 1.0
+_NEWS_USAGE_RETRY_SECONDS = 30.0
+_news_usage_skip_until = 0.0
 
 
 def _resolve_news_batch_size() -> int:
@@ -657,34 +662,164 @@ def _resolve_news_llm_workers(batch_count: int) -> int:
     return max(1, min(workers, max(1, int(batch_count))))
 
 
-def _assess_news_batch(codes: list[str], prompt: str) -> tuple[list[dict], float, Exception | None]:
-    """跑一个批次（批内保留原来的「失败重试一次」），返回 (items, 秒数, 异常)。
+class _BatchOutcome(NamedTuple):
+    """一个批次的执行结果（附带计量/汇总日志需要的计数）。
+
+    前三个字段就是旧实现的 ``(items, 秒数, 异常)`` 三元组；后两个是这次新加的：
+    ``call_failures`` = 本批抛异常的尝试次数，``parse_failed`` = 本批一次都没
+    解析出对象（用于汇总日志的「解析失败批 / 调用失败」）。
+    """
+
+    items: list[dict]
+    elapsed: float
+    error: Exception | None
+    call_failures: int
+    parse_failed: bool
+
+
+def _news_llm_identity() -> tuple[str, str]:
+    """取新闻研判用的 ``(model, provider)``，只读配置、不建客户端。
+
+    优先用 ``get_llm_config()`` 的口径（provider 会小写化）；取不到就回退
+    ``("", "unknown")`` —— 计量字段不值得让研判流程付出一次异常。
+
+    ``get_llm_config()`` 内部还会去 Mongo 的 ``api_keys`` 表补密钥，而这里只
+    需要模型名/供应商；为免每个批次都付一次 Mongo 往返，先读同源的
+    ``get_config()["llm"]``，失败再退回 ``get_llm_config()``。
+    """
+    try:
+        from backend.config import get_config
+
+        cfg = (get_config() or {}).get("llm") or {}
+        model = str(cfg.get("quick_model") or "")
+        provider = str(cfg.get("provider") or "").strip().lower() or "unknown"
+        if model:
+            return model, provider
+    except Exception:
+        pass
+    try:
+        from backend.config import get_llm_config
+
+        llm_cfg = get_llm_config()
+        return (str(llm_cfg.get("quick_model") or ""),
+                str(llm_cfg.get("provider") or "").strip().lower() or "unknown")
+    except Exception:
+        return "", "unknown"
+
+
+def _news_usage_mongo_ready() -> bool:
+    """上一次记账慢到不像「存储可用」时，30 秒内不再尝试写台账。
+
+    ``llm_usage.record`` 内部每次都会 ``get_db()``，而 ``get_db()`` 没有负缓存：
+    Mongo 不可达时每次都要重走一遍候选主机解析/连接超时（本机实测约 6.7s）。
+    一轮选股有几十个批次，若不拦一下，光记账就能把 30 秒的研判拖成几分钟。
+
+    这里不看 ``backend.db`` 的全局探测状态（``get_config()`` 之类也会顺带把
+    它置成「不可用」，会把正常的记账一起误伤），而是用**自己上一次写入的
+    耗时**判断：超过 ``_NEWS_USAGE_SLOW_SECONDS`` 就当存储不可用，跳过
+    ``_NEWS_USAGE_RETRY_SECONDS`` 秒。台账只是旁路，这段时间的写入本来也会
+    失败，跳过不丢任何有效数据；存储恢复后第一次写入很快，熔断自然解除。
+    """
+    return time.monotonic() >= _news_usage_skip_until
+
+
+def _record_news_usage(prompt: str, content: str, latency_ms: int, *,
+                       attempt: int, batch_size: int,
+                       batch_index: int | None,
+                       ok: bool, error: Exception | None = None) -> None:
+    """把一次新闻研判尝试写进 ``token_usage`` 台账（旁路，永不抛）。
+
+    ``llm_usage.record`` 自己已经吞异常；这里再包一层是为了将来它改成会抛
+    时也不会把研判流程带崩 —— 计量失败只留一条 debug 日志。``error`` 按
+    ``"异常类名: 消息"`` 截断到 200 字符。
+    """
+    global _news_usage_skip_until
+    try:
+        if not _news_usage_mongo_ready():
+            return
+        from backend.engine import llm_usage
+
+        model, provider = _news_llm_identity()
+        extra = {"attempt": attempt, "batch_size": batch_size}
+        if batch_index is not None:
+            extra["batch_index"] = batch_index
+        write_started = time.monotonic()
+        llm_usage.record(
+            model=model,
+            provider=provider,
+            scene="news_assess",
+            latency_ms=int(latency_ms),
+            prompt_chars=len(prompt),
+            completion_chars=len(content) if isinstance(content, str) else 0,
+            ok=bool(ok),
+            error=(None if error is None
+                   else f"{type(error).__name__}: {error}"[:200]),
+            extra=extra,
+        )
+        if time.monotonic() - write_started >= _NEWS_USAGE_SLOW_SECONDS:
+            _news_usage_skip_until = time.monotonic() + _NEWS_USAGE_RETRY_SECONDS
+            logger.debug("新闻批量研判记账耗时异常（%.1fs），%.0fs 内暂停写台账",
+                         time.monotonic() - write_started,
+                         _NEWS_USAGE_RETRY_SECONDS)
+    except Exception as e:              # 计量是旁路，绝不能影响研判
+        logger.debug("新闻批量研判计量失败（已忽略）: %s: %s",
+                     type(e).__name__, e)
+
+
+def _assess_news_batch(codes: list[str], prompt: str,
+                       batch_index: int | None = None) -> _BatchOutcome:
+    """跑一个批次（批内保留原来的「失败重试一次」），返回 ``_BatchOutcome``。
 
     这是线程池的 worker，**承诺不抛异常**：任何一批出事都只把自己降级成空
-    items，其余批次照常返回。``异常`` 只用于上层日志，不影响控制流。
+    items，其余批次照常返回。``error`` 只用于上层日志，不影响控制流。
+
+    每一次尝试（含重试）都会写一条台账：调用成功记 ``ok=True``（解析为空也
+    算成功，completion 是模型真实返回的文本），抛异常记 ``ok=False``。
     """
     t0 = time.perf_counter()
     items: list[dict] = []
     last_error: Exception | None = None
+    call_failures = 0
 
     for attempt in range(1, _NEWS_BATCH_ATTEMPTS + 1):
+        started = time.perf_counter()
         try:
-            items = _parse_news_items(_call_news_llm(prompt))
-            last_error = None
-        except Exception as e:          # 调用/解析失败：本批降级，不连累其他批
+            content = _call_news_llm(prompt)
+        except Exception as e:          # 调用失败：本批降级，不连累其他批
+            call_failures += 1
             last_error = e
+            _record_news_usage(
+                prompt, "", int((time.perf_counter() - started) * 1000),
+                attempt=attempt, batch_size=len(codes),
+                batch_index=batch_index, ok=False, error=e)
             logger.warning(
                 "新闻批量研判调用失败（第 %d/%d 次，%d 只）: %s: %s",
                 attempt, _NEWS_BATCH_ATTEMPTS, len(codes),
                 type(e).__name__, str(e)[:200])
             items = []
+        else:
+            _record_news_usage(
+                prompt, content, int((time.perf_counter() - started) * 1000),
+                attempt=attempt, batch_size=len(codes),
+                batch_index=batch_index, ok=True)
+            try:
+                items = _parse_news_items(content)
+            except Exception as e:      # 解析器自身出错也按本批失败降级
+                last_error = e
+                items = []
+            else:
+                last_error = None
         if items:
-            return items, time.perf_counter() - t0, None
+            return _BatchOutcome(items, time.perf_counter() - t0, None,
+                                 call_failures, False)
         logger.warning(
             "新闻批量研判解析为空（第 %d/%d 次，%d 只：%s）",
             attempt, _NEWS_BATCH_ATTEMPTS, len(codes), ",".join(codes))
 
-    return [], time.perf_counter() - t0, last_error
+    # 只有「调用都成功、但两次都没解析出对象」才算解析失败批；调用抛异常的
+    # 批次单独计入 call_failures，避免一次故障在两个数字里重复计数
+    return _BatchOutcome([], time.perf_counter() - t0, last_error,
+                         call_failures, call_failures == 0)
 
 
 def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
@@ -700,14 +835,14 @@ def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
     except Exception as e:              # 起不了线程（资源耗尽等）：退回串行
         logger.warning("新闻批量研判线程池创建失败，回退串行: %s: %s",
                        type(e).__name__, str(e)[:200])
-        return [_assess_news_batch(c, p) for c, p in batches], 1
+        return [_assess_news_batch(c, p, i) for i, (c, p) in enumerate(batches)], 1
 
     futures: list = [None] * len(batches)
     submit_error: Exception | None = None
     try:
         for idx, (codes, prompt) in enumerate(batches):
             try:
-                futures[idx] = pool.submit(_assess_news_batch, codes, prompt)
+                futures[idx] = pool.submit(_assess_news_batch, codes, prompt, idx)
             except Exception as e:      # 提交阶段出事：这一批按失败计，不重跑
                 submit_error = e
                 logger.warning("新闻批量研判提交失败（%d 只：%s）: %s: %s",
@@ -720,12 +855,12 @@ def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
     for idx, fut in enumerate(futures):
         if fut is None:
             err = submit_error or RuntimeError("批次未提交")
-            outcomes[idx] = ([], 0.0, err)
+            outcomes[idx] = _BatchOutcome([], 0.0, err, 0, False)
             continue
         try:
             outcomes[idx] = fut.result()
         except Exception as e:          # _assess_news_batch 承诺不抛，兜底
-            outcomes[idx] = ([], 0.0, e)
+            outcomes[idx] = _BatchOutcome([], 0.0, e, 0, False)
     return outcomes, workers
 
 
@@ -768,7 +903,8 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     if len(batches) == 1 or workers <= 1:
         # 单批没有可并发的对象：不建线程池，别为它付线程启动/切换的钱
         concurrency = 1
-        outcomes = [_assess_news_batch(codes, prompt) for codes, prompt in batches]
+        outcomes = [_assess_news_batch(codes, prompt, idx)
+                    for idx, (codes, prompt) in enumerate(batches)]
     else:
         outcomes, concurrency = _run_news_batches_concurrently(batches, workers)
 
@@ -777,10 +913,16 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     failed_codes: list[str] = []
     failed_batches: list[tuple[list[str], Exception | None]] = []
     batch_elapsed: list[float] = []
+    call_failures = 0
+    parse_failed_batches = 0
 
     # 按批次顺序合并：并发完成顺序不定，但这里的顺序与串行实现一致
-    for (codes, _prompt), (items, elapsed, error) in zip(batches, outcomes):
+    for (codes, _prompt), outcome in zip(batches, outcomes):
+        items, elapsed, error = outcome.items, outcome.elapsed, outcome.error
         batch_elapsed.append(elapsed)
+        call_failures += outcome.call_failures
+        if outcome.parse_failed:
+            parse_failed_batches += 1
         if not items:
             failed_codes.extend(codes)
             failed_batches.append((codes, error))
@@ -804,9 +946,11 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
                 type(error).__name__, str(error)[:200])
 
     logger.info(
-        "新闻批量评估：批次=%d 批大小=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d",
+        "新闻批量评估：批次=%d 批大小=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d "
+        "覆盖=%d/%d 解析失败批=%d 调用失败=%d",
         len(batches), batch_size, concurrency, wall,
-        "/".join(f"{d:.1f}" for d in batch_elapsed), len(failed_batches))
+        "/".join(f"{d:.1f}" for d in batch_elapsed), len(failed_batches),
+        len(result), len(blocks), parse_failed_batches, call_failures)
 
     if failed_codes:
         logger.warning(

@@ -5,6 +5,7 @@ import smtplib
 import socket
 import ssl
 import re
+import time
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -169,6 +170,76 @@ def send_analysis_email(signals: list, mode: str = "sim", scope: dict | None = N
 
 # ── LLM 生成正文 ──────────────────────────────────────────────────────────────
 
+# provider 真实用量的两种键名：LangChain ``usage_metadata`` 用
+# ``input_tokens`` / ``output_tokens``，部分网关只回
+# ``prompt_tokens`` / ``completion_tokens``。
+_USAGE_PROMPT_KEYS = ("input_tokens", "prompt_tokens")
+_USAGE_COMPLETION_KEYS = ("output_tokens", "completion_tokens")
+
+
+def _provider_usage(response) -> dict | None:
+    """取 provider 回传的**完整**用量；拿不到完整一对就返回 ``None``。
+
+    只有「输入 + 输出」两段都在时才交给 ``llm_usage.record``：``record`` 对
+    不全的 usage 会把 ``token_source`` 降级成 ``estimate``，这里直接不传更
+    直白 —— 部分真值不能贴上 provider 的标签。
+    """
+    usage = getattr(response, "usage_metadata", None)
+    if not isinstance(usage, dict) or not usage:
+        return None
+    has_prompt = any(key in usage for key in _USAGE_PROMPT_KEYS)
+    has_completion = any(key in usage for key in _USAGE_COMPLETION_KEYS)
+    return usage if has_prompt and has_completion else None
+
+
+def _record_email_llm_usage(model: str, provider, started: float, prompt: str,
+                            response=None, error: str | None = None) -> None:
+    """把日报正文这次 LLM 调用写进 ``token_usage``（旁路计量，永不抛异常）。
+
+    背景：``_llm_html`` 里那次 ``ChatOpenAI(...).invoke(prompt)`` 此前完全
+    没有记账，邮件正文的 token 成本在报表里是隐形的。计时只覆盖 ``invoke``
+    本身（HTML 清洗不算），``completion_chars`` 用模型原始输出 —— 这样即使
+    后面的清洗/落库失败，也能看到这次调用花了多少。
+
+    Args:
+        model: 实际使用的模型名。
+        provider: 网关/供应商；空值落库为 ``"unknown"``，与报表口径一致。
+        started: ``time.monotonic()`` 起点，延迟在函数内算，调用方不用重复算。
+        prompt: 本次提示词，``prompt_chars=len(prompt)``。
+        response: 成功时的响应对象（用它的 ``content`` 与 ``usage_metadata``）；
+            失败传 ``None``，``completion_chars=0``。
+        error: 失败原因（调用方已截断到 200 字符）；``None`` 表示成功。
+
+    任何异常（``llm_usage`` 导入失败、``record`` 自己抛、字段取值失败）都在
+    这里吞成一条 debug 日志：计量是旁路，不能因为台账写不进去就改变发信行为。
+    """
+    try:
+        from backend.engine import llm_usage
+
+        completion = "" if response is None else getattr(response, "content", "")
+        if not isinstance(completion, str):
+            completion = "" if completion is None else str(completion)
+        usage = _provider_usage(response) if response is not None else None
+        usage_fields = {}
+        if usage is not None:
+            # 两段都来自 provider，才能标 provider（否则 record 会降级估算）。
+            usage_fields = {"usage": usage, "token_source": "provider"}
+        llm_usage.record(
+            model=model,
+            provider=provider or "unknown",
+            scene="email_digest",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            prompt_chars=len(prompt),
+            completion_chars=len(completion),
+            ok=error is None,
+            error=error,
+            **usage_fields,
+        )
+    except Exception as e:  # pragma: no cover - 计量是旁路
+        logger.debug("[email_digest] 用量记录失败（已忽略）: %s: %s",
+                     type(e).__name__, e)
+
+
 def _llm_html(actionable: list, all_sigs: list, mode: str,
                mode_label: str, today: str, scope: dict | None = None,
                regime: dict | None = None) -> str:
@@ -239,7 +310,20 @@ def _llm_html(actionable: list, all_sigs: list, mode: str,
         temperature=0.7, max_tokens=4000,
         default_headers=llm_cfg.get("extra_headers"),
     )
-    content = _sanitize_llm_html(llm.invoke(prompt).content)
+
+    # 计量：日报正文这次调用此前没有进 token_usage（全仓只有分析调用记账），
+    # 邮件成本不可见。计时只覆盖 invoke 本身；记录失败不影响发信，
+    # 失败仍按原路径抛给 send_analysis_email（那里会降级成模板 HTML）。
+    started = time.monotonic()
+    try:
+        response = llm.invoke(prompt)
+    except Exception as e:
+        _record_email_llm_usage(model, provider, started, prompt,
+                                error=f"{type(e).__name__}: {e}"[:200])
+        raise
+    _record_email_llm_usage(model, provider, started, prompt, response=response)
+
+    content = _sanitize_llm_html(response.content)
 
     return _wrap(content, mode_label, today, scope)
 

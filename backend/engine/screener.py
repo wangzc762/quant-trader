@@ -1664,6 +1664,107 @@ def _multi_round_conclusion(rows: list[dict], valid_rounds: int, requested_round
     }
 
 
+# ── 复核池 AI 评审的 token 台账（scene="candidate_review"） ──────────────────
+# 复核池评审原来完全不进成本台账：一次评审最多两次 ``llm.invoke``（JSON 解析
+# 失败后用 repair_prompt 再修一次），成本是双份的，报表里却看不见。下面几个
+# 函数只做旁路计量：不改 prompt、不改解析、不改返回结构，也不改重试触发条件。
+
+
+def _usage_token_number(value) -> Optional[int]:
+    """把 usage 里的一个 token 数字归一成非负 int；脏值返回 ``None``。
+
+    与 ``llm_usage._token_value`` 同口径：``None``、布尔值、负数、无法转 int
+    都算「没拿到」；``0`` 是合法值（例如空输出）。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
+def _llm_usage_payload(response) -> Optional[dict]:
+    """从 ``response.usage_metadata`` 取 provider 回传的真实用量。
+
+    只认两种键：``{"input_tokens", "output_tokens"}`` 与
+    ``{"prompt_tokens", "completion_tokens"}``，且两段都必须能归一成非负
+    int。缺一段、布尔值、负数、无法转 int、根本不是 dict —— 一律当「没拿到」
+    返回 ``None``，由调用方回退到字符估算：宁可记 estimate，也不把部分真值
+    冒充完整真值（与 ``llm_usage._resolve_token_source`` 的口径一致）。
+    """
+    usage = getattr(response, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        return None
+    for prompt_key, completion_key in (("prompt_tokens", "completion_tokens"),
+                                       ("input_tokens", "output_tokens")):
+        prompt_tokens = _usage_token_number(usage.get(prompt_key))
+        completion_tokens = _usage_token_number(usage.get(completion_key))
+        if prompt_tokens is None or completion_tokens is None:
+            continue
+        return {prompt_key: prompt_tokens, completion_key: completion_tokens}
+    return None
+
+
+def _record_review_usage(llm_cfg: dict, latency_ms: int, prompt_chars: int,
+                         completion_chars: int, ok: bool,
+                         error: Optional[str], extra: dict,
+                         usage: Optional[dict]) -> None:
+    """把一次复核池评审调用写进 token_usage 台账（旁路，永不抛）。
+
+    ``usage`` 是 ``_llm_usage_payload`` 的结果：拿到真值就显式声明
+    ``token_source="provider"``；没拿到就不传 usage，让 record 按字符估算。
+    整个记录动作包在 try/except 里 —— 计量失败只留一条 debug 日志，绝不能
+    因为台账把评审结果改掉。
+    """
+    try:
+        from backend.engine import llm_usage
+
+        llm_usage.record(
+            model=llm_cfg["quick_model"],
+            provider=llm_cfg.get("provider") or "unknown",
+            scene="candidate_review",
+            latency_ms=int(latency_ms),
+            prompt_chars=int(prompt_chars),
+            completion_chars=int(completion_chars),
+            ok=bool(ok),
+            error=None if error is None else str(error)[:200],
+            extra=extra,
+            usage=usage,
+            token_source="provider" if usage is not None else None,
+        )
+    except Exception as e:  # pragma: no cover - 计量是旁路，不能影响评审
+        logger.debug("[llm_usage] 复核池评审计量失败（已忽略）: %s: %s",
+                     type(e).__name__, e)
+
+
+def _invoke_review_llm(llm, prompt: str, llm_cfg: dict, extra: dict):
+    """调用一次复核池评审 LLM 并计量，返回 ``(response, content_text)``。
+
+    ``llm.invoke``（或取正文）抛异常时先记一条 ``ok=False``，再把**原异常**
+    向上抛 —— 调用方原来的 try/except 继续负责降级，控制流与加计量之前完全
+    一致。
+    """
+    started = time.monotonic()
+    try:
+        response = llm.invoke(prompt)
+        content = _llm_content_to_text(response.content)
+    except Exception as e:
+        _record_review_usage(
+            llm_cfg, int((time.monotonic() - started) * 1000), len(prompt), 0,
+            False, f"{type(e).__name__}: {e}", extra, None)
+        raise
+    try:
+        usage = _llm_usage_payload(response)
+    except Exception:  # pragma: no cover - usage_metadata 是脏对象时不许影响评审
+        usage = None
+    _record_review_usage(
+        llm_cfg, int((time.monotonic() - started) * 1000), len(prompt),
+        len(content), True, None, extra, usage)
+    return response, content
+
+
 def _llm_multi_round_review(rows: list[dict], comparison: dict, mode: str,
                             valid_rounds: int, requested_rounds: int) -> Optional[dict]:
     """让 LLM 只基于多轮结构化结果做复核解释，不重算原始排名。"""
@@ -1711,15 +1812,18 @@ def _llm_multi_round_review(rows: list[dict], comparison: dict, mode: str,
             max_tokens=3000,
             default_headers=llm_cfg.get("extra_headers"),
         )
-        response = llm.invoke(prompt)
-        content = _llm_content_to_text(response.content)
+        # attempt=1：首次评审。计量失败不影响评审，invoke 的异常原样上抛。
+        _, content = _invoke_review_llm(llm, prompt, llm_cfg, {"attempt": 1})
         data = _parse_llm_json_object(content)
         if data is None and content:
             repair_prompt = (
                 "下面内容本应是JSON但解析失败。请只返回修复后的JSON对象，不要输出其他文字：\n"
                 f"{content[:4000]}"
             )
-            repaired = _llm_content_to_text(llm.invoke(repair_prompt).content)
+            # attempt=2：同一次评审的修复重试，台账上单独一条并标 repair=True，
+            # 这样报表能看出「一次评审花了两次钱」。
+            _, repaired = _invoke_review_llm(
+                llm, repair_prompt, llm_cfg, {"attempt": 2, "repair": True})
             data = _parse_llm_json_object(repaired)
         if not isinstance(data, dict):
             logger.warning("LLM 多轮选股复核返回不可解析内容: %s", content[:300] if content else "<empty>")
