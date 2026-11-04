@@ -2953,3 +2953,11 @@ ncalls  tottime  cumtime  function
 - 修掉一个真缺陷：`_tag_usage_scene` 打标后不还原，导致同进程后续 `fast_quick` 记成 `ab_fast_quick`；`test_prompt_budget` 单跑绿、与 `test_ab_calibration` 串跑红。改为返回 restore + `main()` try/finally，加 3 条回归。
 - 提交 `2598dac` → 部署 → 容器 **`Ran 2864 tests / OK (skipped=24)`**，ready=200。HANDOFF §34。
 - 下一轮候选：①`metrics_store` 行缓存 miss 2 万次（按 code 一次取 + 二分）；②校准段 A/B 扩到 20–30 点；③KDJ 递推闭式；④history 段等样本。
+
+**第 9 轮 · test（2026-11-04 10:25–10:35）**
+- 容器全量：`Ran 2864 tests in 144.243s / OK (skipped=24)`；服务器 HEAD `2598dac`，`/health/ready=200`。
+- `r45_3y.json` 顶层键含 `metrics_cache_stats`；`backtest_pool --cache-stats` 真机读数 `hit=64486 miss=20470（75.9%）`，收益 +42.50%/48 笔与 §31 逐位一致。
+- `ab_calibration` 错误路径真机：缺文件 → `[fatal] 读不了 orders 文件...` + **RC=2**（未抛栈）。
+- 用量台账（`llm_usage_report --days 2`）：127 次 / 成功 119 / 失败 8；`ab_fast_quick` **66 次（6 失败）**、`ab_replay` 40、`deep_signal` **8 次 ok=8、p50 18.9s**、`fast_quick` 6；分段 system 68.3% / tech 20.0% / news 9.2% / history 2.5%。说明：①A/B 的实验调用确实被隔离记成 `ab_fast_quick`；②深度分析终于有台账，且单次约 19s、prompt 3063 字符（只计喂给 SignalProcessor 的报告，多智能体内部消耗未计）。
+- 结论：本轮三项验收（行缓存读数、A/B 工具、打标泄漏修复）全部通过；无待修失败点。
+- 下一轮优先级：①`metrics_store` 行缓存按 code 一次取 + 二分（miss 2 万次仍贵）；②`deep_signal` 内部 token 真值（TradingAgents 回调/usage 注入，现只记报告长度，占比是下限）；③校准段 A/B 扩到 20–30 点并复验分歧点；④KDJ 递推闭式（仅在有 1e-12 校验方案时）。
