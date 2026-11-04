@@ -1246,3 +1246,38 @@ prompt_chars=4050  total_tokens=2779
 1. **深度分析逐节点计时**：`performance_metrics` 里已有 `node_timings`/`category_timings`，抽出来记进 `deep_signal`，回答「371s 花在哪个分析师/辩论轮」。
 2. `backtest_sweep` / `backtest_benchmark` 接 `preload`。
 3. 新口径重跑四窗口拆池与 §19 网格。
+
+## 37. 第 14 轮：节点级耗时进台账、预载覆盖全部回测入口（`7d04027`）
+
+### 37.1 改了什么
+
+1. **深度分析节点计时**：`analyst._agent_timing(performance_metrics)` 把 TA 的 `node_timings`/`category_timings` 压成 `{total_s, nodes, top[≤5], category_pct}`，经 `_record_llm(extra=...)` 平铺进 `token_usage` 文档的 `agent_timing` 字段；无 `performance_metrics` 时不写。坏值（非数值/NaN/bool）跳过，不抛。
+2. **`preload` 覆盖四个入口**：`backtest_sweep`（每格引擎构造前、批次去重）、`backtest_benchmark`（计时循环外一次）、`backtest_repeat`（`frozenset` 去重，shuffle 只预载一次）、`backtest_matrix`（在 `--worker` 子进程内）。失败静默，不影响结果。
+
+### 37.2 真机读数（`7d04027`）
+
+- 容器全量 **`Ran 2961 tests / OK (skipped=24)`**。
+- 四窗口（277 只、top_n=3、max_stocks=5）与 §42 逐位一致：y1a **+16.51%**（超额 +7.55pp，34 笔，skip 19）、y2 **+3.08%**（−16.22pp，11 笔）、y3 **−9.96%**（+4.39pp，21 笔）、ytd **−29.34%**（−13.82pp，22 笔）。
+- `backtest_benchmark`（60 只/2025，3 次）：run1 8.76s、run2 7.25s、run3 7.16s，`mean 7.72s`、`ms/eval 5.8`、`ret=+19.76%/16 笔` 不变。
+- 单格 `backtest_sweep`：`+7.39% / −13.80pp / dd 7.69 / 15 笔`，CSV 11 列正常。
+
+### 37.3 深度分析的内部构成（第一次看清）
+
+```
+latency_ms=505108  stages={data 2653ms, agents 493078ms, signal 9377ms}
+agent_timing.total_s=487.26  nodes=18
+top: Risky Analyst 55.8 / Bull Researcher 51.9 / Trader 50.3 /
+     Msg Clear Fundamentals 48.3 / tools_social 46.9
+category_pct: tool_calls 17.2 / message_clearing 11.4 / research_team 20.3
+              analyst_team 0.0 / other 0.0
+```
+
+- **没有单一热点**：18 个节点、前五都在 47–56s，整体就是「多智能体轮次 × 每次 LLM 调用」。
+- **`Msg Clear *` 单节点 48s 反常**（清消息本应毫秒级），怀疑消息列表膨胀后的序列化/深拷贝。
+- `category_pct` 合计只有 ~49%，`analyst_team=0.0`：TA 的分类按节点名前缀匹配，实际节点名（"Risky Analyst"）没进 analyst_team 桶。这是上游口径问题，我们照原值记录，不重算。
+
+### 37.4 待办
+
+1. 查 `Msg Clear *` 为何 48s；确认后可评估减少辩论轮次/分析师数量对总耗时的边际收益（改配置，不改算法）。
+2. 把四窗口读数更新进 §28（旧表是修复前口径）。
+3. 新口径重跑 §19 参数网格。

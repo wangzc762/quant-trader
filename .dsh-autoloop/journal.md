@@ -3064,3 +3064,37 @@ TradingAgents 的 `trading_graph.py:851` 会把 `performance_metrics` 放进 fin
 | worker-c | `backend/engine/analyst.py` + 新建 `backend/tests/test_deep_node_timings.py` | `deep_signal.extra["agent_timing"]`：top5 slowest nodes + category 百分比；无 `performance_metrics` 时不写 |
 
 验收口径：本地相关测试全绿 → 容器全量 → 部署 → 真机跑一次 `analyze_stock` 看 `agent_timing` 落库；`backtest_benchmark` 的 ms/eval 与 pool 对齐。
+
+## 第 14 轮 · optimize（2026-11-04 11:17–11:45）
+
+**三路交付（提交 `7d04027`，已部署、ready=200）**
+1. `backtest_sweep.py` / `backtest_benchmark.py` 接 `preload`（worker-a）：sweep 在 `_run_cell` 里、唯一引擎构造点之前预载，tuple 批次键去重（整张网格只 1 次 `find($in)`），`main()` 开头清批次缓存；benchmark 在计时循环外预载一次（`wall_s` 契约只包 run）。新增 14 条测试，152 tests OK。
+2. `backtest_repeat.py` / `backtest_matrix.py` 接 `preload`（worker-b）：repeat 用 `frozenset(universe)` 去重（`--shuffle` 只换序不换集合，只预载一次）；matrix 的预热放进 `--worker` 子进程（快照是进程内字典，父进程不可继承）。新增 7 条测试，90 tests OK。
+3. `analyst.py` 深度分析节点计时（worker-c）：`_record_llm` 加 `extra` 透传；新纯函数 `_agent_timing(pm)` 把 `performance_metrics` 压成 `{total_s, nodes, top[≤5], category_pct}`（<1KB，坏值跳过不抛）；成功与 process_signal 异常路径都带 `extra={"agent_timing": ...}`。新增 14 条测试，54 tests OK。
+
+**合并验证**
+- 本地 6 个模块 `Ran 336 tests / OK`；容器全量 **`Ran 2961 tests / OK (skipped=24)`**。
+- 四窗口规范重跑（277 只、top_n=3、max_stocks=5，新口径）与 §42 逐位一致：
+  y1a +16.51%/+8.96%/+7.55pp（34 笔，skip 19）、y2 +3.08%/+19.30%/−16.22pp（11 笔）、y3 −9.96%/−14.35%/+4.39pp（21 笔）、ytd −29.34%/−15.52%/−13.82pp（22 笔）。
+- `backtest_benchmark` 接预载后（60 只/2025，3 次）：run1 8.76s、run2 7.25s、run3 7.16s，`mean 7.72s`、`ms/eval 5.8`、`ret=+19.76%/16 笔` 不变（预载本身 ~1 次查询，60 只规模收益在中位数级别）。
+- `backtest_sweep` 单格真跑：`ret=+7.39% excess=-13.80 dd=7.69 trades=15`，CSV 11 列正常。
+
+**真机深度分析节点计时（关键新读数）**
+```
+latency_ms=505108  stages={"data_ms":2653,"agents_ms":493078,"signal_ms":9377}
+agent_timing={"total_s":487.26,"nodes":18,
+  "top":[{"node":"Risky Analyst","s":55.81},{"node":"Bull Researcher","s":51.85},
+         {"node":"Trader","s":50.32},{"node":"Msg Clear Fundamentals","s":48.32},
+         {"node":"tools_social","s":46.93}],
+  "category_pct":{"analyst_team":0.0,"tool_calls":17.2,"message_clearing":11.4,
+                  "research_team":20.3,"other":0.0}}
+```
+解读：
+- 深度分析今天单只 **8.4 分钟**（agents 493s），18 个节点，**没有单一热点**，前五各 47–56s。
+- 「Msg Clear Fundamentals」单节点 48s 很反常（清消息应该是毫秒级），怀疑消息列表膨胀后清理节点在序列化；这是下一步最值得查的点。
+- `category_pct` 合计只有 ~49%，`analyst_team=0.0`——TA 自己的分类口径按节点名前缀匹配，实际节点名（"Risky Analyst"）没进 analyst_team 桶，属 TA 上游问题，我们不重算，只按原值记录（避免自造口径）。
+
+**下一轮优先级**
+1. 查 `Msg Clear *` 节点为何 48s（读 TA 的清理实现 + 看节点耗时与消息条数关系）；若确认是序列化，评估 `max_debate_rounds`/分析师数量对总耗时的边际。
+2. 把四窗口读数更新进 HANDOFF §28（旧表是修复前口径）。
+3. 用新口径重跑 §19 参数网格（之前基于旧排序/旧指标）。
