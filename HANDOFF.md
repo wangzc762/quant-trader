@@ -924,3 +924,60 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 
 **结论**：这个策略的 edge 是「让盈利头寸跑」，硬性时间上限恰好切在右尾上；而亏损头寸本来就有 −8% 止损兜着，时间止损没有增量。`rotation.max_hold_days` **保持默认 0（关闭）**，工具留给后续研究（例如「只在浮亏时的时间止损」「只对 ETF」），任何变体都必须先在全池上跑、再分年度看，不能再用 `--limit` 抽样。
 
+## 29. 第 39 轮 test：条件式时间止损的全池读数、LLM 用量可见性、以及一个必须先修的复现性问题
+
+部署 `c547417`（条件式时间止损 + sweep 抽样 + llm_usage_report），容器全量 **`Ran 2587 tests / OK (skipped=24)`**，`/health/ready=200`。
+
+### 29.1 条件式时间止损（`rotation.stop_losers_after_days`）全池读数
+
+277 只 `tier=3y` 池、`top_n=3`、`max_stocks=5`、10 万、2023-11-01→2026-10-31，同一进程顺序跑出：
+
+| 配置 | 总收益 | 超额 | 回撤 | Sharpe | 笔数 | 其中「浮亏到期」 |
+|---|---|---|---|---|---|---|
+| `sl=0`（生产默认，关闭） | +42.50% | +30.89pp | 22.91% | 0.940 | 48 | — |
+| `sl=45` | **+70.55%** | +58.94pp | 23.01% | 1.196 | 92 | 35 |
+| `sl=60` | +31.76% | +20.15pp | 21.85% | 0.747 | 67 | 16 |
+| `sl=75` | +29.55% | +17.94pp | 22.91% | 0.696 | 68 | 13 |
+
+`sl=0` 与 §27 的规范读数逐位一致（+42.50% / 48 笔），说明基线没被改动影响。
+
+**读法**：只有 `sl=45` 明显高于基线，`sl=60/75` 都低于基线且**非单调**；`sl=45` 的成交笔数接近翻倍（48→92），说明它是靠更频繁的换手踩中了一段行情，不是「砍掉坏头寸」的机制优势。近一年（2025-11-01→2026-10-31）`sl=60` −0.73% vs 基线（同进程）−0.85%，几乎无差别。
+
+**决定：`rotation` 继续默认关闭（两个参数都是 0）**。理由与 §19/§21/§28 一致：单窗口 + 非单调 + 换手翻倍，属于路径噪声；要采纳必须先做「每窗口独立进程」的分年度矩阵（见 29.3）。
+
+### 29.2 LLM 用量可见性与深度分析的真实失败点
+
+`python -m backend.scripts.llm_usage_report --days 7`（容器内真机）：
+
+- 7 天 95 次调用、成功 91 / 失败 4；`scene` 分布 `ab_fast_quick` 42、`ab_replay` 40、`fast_quick` 6、`fast_second` 4、`fast_second_skipped` 3。
+- **没有一条 `deep_signal`**；分段占比 `system 68.3% / tech 20.0% / news 9.2% / history 2.5% / fund 0 / position 0`。
+- 对照 SQLite 台账：11-03 的信号只到 09:08（`decision_stage=watch/blocked`），当天没有进入深度分析分支——所以「没有 deep_signal」首先是因为**深度分析没被调用**，不是写库坏了。
+
+为了把「没调用」与「写库失败」分开，容器内真跑了一次 `analyze_stock('600519')`：**在 TradingAgents 的数据层就失败了**——`AKShare` 连接被远端断开（`RemoteDisconnected`）、切换 `BaoStock` 登录失败（「网络接收错误」），最终 `所有数据源都无法获取600519的股票信息`，进程以 `timed out / 接收数据异常` 结束。
+
+**关键证据**：这次失败**没有留下任何 `token_usage` 行**。原因在 `backend/engine/analyst.py:192-205`——`_record_llm(..., "deep_signal", ...)` 写在 `process_signal` 的 `finally` 里，而 `propagate()`（多智能体主流程）在它之前就抛了异常。也就是说：**只要 TA 主流程失败，深度分析在用量表里就是「不存在」**，运维无法区分「没跑」「跑到一半死了」「写库失败」。
+
+修复方向（下一轮）：把 `analyze_stock` 的主体包一层 `try/except`，异常时记一条 `deep_signal`、`ok=False`、`error=<类型:消息>`、`latency_ms` 为整段耗时，并用标志位避免与 `process_signal` 的 `finally` 重复记账。另外 `process_signal` 的 prompt 长度只能算「喂给它的报告长度」，多智能体内部 token 仍不可见，报表里已注明这是下限。
+
+### 29.3 必须先修的复现性问题：同一进程连跑多个窗口，读数会漂
+
+同一配置（277 池、`m5 t3`、10 万），近一年窗口 `2025-11-01→2026-10-31`：
+
+| 跑法 | 结果 | orders sha1 |
+|---|---|---|
+| 新进程单跑 | **−9.96% / 21 笔** | `2ef6c55cd1230db4` |
+| `backtest_repeat --shuffle` 3 次（新进程） | −9.96% / 21 笔（三次一致） | `2ef6c55cd1230db4` |
+| `backtest_repeat` 不打乱 2 次（新进程） | −9.96% / 21 笔（两次一致） | `2ef6c55cd1230db4` |
+| **同一进程先跑 3y（4 组 sl）再跑 y3** | **−0.85% / 20 笔** | 不同 |
+
+结论：引擎本身对 universe 顺序是确定的（§26 的修复有效），但**同一进程里换窗口重跑会得到不同结果**。可疑点在 `backend/engine/qbot_strategies.py:354` 的 `_bars_cache`：它的键只有 `symbol`，不带日期区间；3y 窗口预取/合并过的 DataFrame 会被 y3 窗口直接复用，而 `_fetch_daily_bars` 的「窗口是否覆盖 as_of」判断只能发现「太浅」，发现不了「被另一窗口的合并结果污染」。另外 `_EVAL_CACHE` 的键是 `(code, instrument_type, as_of)`、跨窗口命中同一批历史日期，也会把上一次窗口算出的值带进下一次。
+
+**影响**：29.1 的四个 `sl` 读数是在同一个进程里顺序跑的（第 1 个是新进程首跑，与规范读数一致；第 2–4 个已受污染风险）。所以那张表只能当「值得复验的线索」，不能当结论；`sl=45` 尤其要用「每窗口独立进程」重跑。
+
+**规则（从现在起）**：一次进程只跑一个回测窗口；需要多组对比时，用 `backtest_repeat`/`backtest_pool` 每次起一个新进程（脚本层面用子进程循环），或显式清空 `qbot_strategies._bars_cache` 与 `_EVAL_CACHE`。`backtest_sweep` 的多格是同进程顺序跑的，结论同样要按这条规则复验。
+
+### 29.4 运维教训
+
+- 回测配置必须照 `backend/scripts/backtest_pool.py:441-448` 的形状写：`initial_cash` + `top_n` + `risk_overrides.max_stocks`。第一版验证脚本把 `cash`/`max_stocks` 写在顶层，`BacktestEngine` 直接忽略，跑成了 **100 万初始资金**（+53.64% / 35 笔），与 10 万的读数不可比。
+- 容器是精简镜像，**没有 `ps`/`pkill`**；要停后台回测得在宿主机 `docker top quant-scheduler -o pid,args` 拿 PID 再 `kill`，而容器内进程属 root、普通用户 `kill` 会 `Operation not permitted`（`sudo` 需要交互认证）——所以启动前就要想清楚，别指望随手能杀。
+

@@ -2693,3 +2693,27 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **下一步（测试相位）**：部署 → 容器全量 → 用 `backtest_sweep --sample-size` 在**全池**上跑 `stop_losers_after_days ∈ {0,45,60,75}`（`max_stocks=5,top_n=3`，3y 与 y3 两个窗口）→ `llm_usage_report --days 7` 看真实 deep_signal 有没有出现；若仍无 deep_signal，用一次真实 `analyze_stock_deep` 判定「没调用」还是「写库失败」。
 
+## 第 39 轮 · test（2026-11-03 20:34–21:45，2026-11-04 08:11 补记）
+
+**部署与全量**：`c547417` → 服务器 `git reset --hard` + build + `up -d`，`/health/ready=200`；容器全量 **`Ran 2587 tests in 260.980s / OK (skipped=24)`**。
+
+**条件式时间止损全池（277 池、m5 t3、10 万、2023-11-01→2026-10-31，同一进程顺序跑）**
+| 配置 | 收益 | 超额 | 回撤 | Sharpe | 笔数 |
+|---|---|---|---|---|---|
+| sl=0 | +42.50% | +30.89pp | 22.91% | 0.940 | 48 |
+| sl=45 | +70.55% | +58.94pp | 23.01% | 1.196 | 92 |
+| sl=60 | +31.76% | +20.15pp | 21.85% | 0.747 | 67 |
+| sl=75 | +29.55% | +17.94pp | 22.91% | 0.696 | 68 |
+
+只有 `sl=45` 高于基线，且换手 48→92 接近翻倍；`sl=60/75` 反而低于基线、非单调 → 判为路径噪声，**`rotation` 继续默认关闭**。
+
+**LLM 侧真机**：`llm_usage_report --days 7` → 95 次调用、5 个 scene、**0 条 `deep_signal`**；SQLite 台账显示 11-03 信号只到 09:08 且全是 watch/blocked，说明当天深度分析没被调用。为区分「没调用 / 写库失败」，容器内真跑 `analyze_stock('600519')`：TradingAgents 数据层全挂（AKShare `RemoteDisconnected` → BaoStock 登录失败 → 「所有数据源都无法获取600519的股票信息」），进程 `timed out`；**没留下任何 `token_usage` 行**——`_record_llm(...,"deep_signal")` 在 `process_signal` 的 `finally` 里，`propagate()` 先抛异常就永远记不上。这是本轮新发现的 P0 可观测性缺口。
+
+**更重要的发现：同进程换窗口重跑，读数会漂。** 近一年窗口（2025-11-01→2026-10-31）：新进程单跑 −9.96%/21 笔/`2ef6c55`；`backtest_repeat --shuffle` 3 次与不打乱 2 次都是 −9.96%/21 笔/同一 sha1；但**同一进程先跑 3y 再跑 y3** 得到 **−0.85%/20 笔**。引擎对 universe 顺序已确定（§26 成立），漂移来自进程内状态：`qbot_strategies._bars_cache` 键只有 `symbol`（`qbot_strategies.py:354`），不同窗口预取/合并的 DataFrame 会互相复用；`_EVAL_CACHE` 键 `(code, instrument_type, as_of)` 也会跨窗口命中历史日期。→ 29.1 的第 2–4 个读数（sl45/60/75）都有被污染风险，**只能当线索**。规则：一进程一窗口，多组对比必须子进程循环或显式清两个缓存。
+
+**运维教训**：验证脚本第一版把 `cash`/`max_stocks` 写在配置顶层，被 `BacktestEngine` 忽略 → 跑成 100 万初始资金（+53.64%/35 笔）；正确形状见 `backend/scripts/backtest_pool.py:441-448`（`initial_cash` + `risk_overrides.max_stocks`）。容器无 `ps`/`pkill`，宿主 `kill` 容器内 root 进程会 `Operation not permitted` → 后台回测启动前要确认可终止性。
+
+**中断**：21:45 起 SSH 失联（`Test-NetConnection 192.168.2.37 -Port 22` 失败），原本用于确认「同进程漂移可复现」的 `r39_seq.py`（y3 → 3y → y3 三段）没取回结果；08:11 服务器仍不可达，先按已有证据写结论并留复现脚本待取。
+
+**下一轮优先级**：①修 `analyze_stock` 失败记账（P0，可观测性）；②`_bars_cache`/`_EVAL_CACHE` 加窗口维度或提供 `reset_runtime_caches()`，并写「同进程多窗口」回归测试（P0，复现性）；③用子进程隔离重跑 sl ∈ {0,45,60,75} 的分年度矩阵（P1）；④`backtest_sweep` 多格也要子进程隔离（P1）；⑤ETF 资金流扩量、退市缺口清单（P2）。
+
