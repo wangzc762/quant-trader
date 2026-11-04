@@ -66,12 +66,15 @@ SHANGHAI = timezone(timedelta(hours=8))
 _RESERVED_FIELDS = frozenset({
     "model", "provider", "scene", "latency_ms", "prompt_chars",
     "completion_chars", "prompt_tokens", "completion_tokens", "total_tokens",
-    "ok", "error", "created_at", "prompt_sections",
+    "ok", "error", "created_at", "prompt_sections", "token_source", "stages",
 })
 
 # prompt_sections 的合法段落键。顺序即报表展示顺序；快速分析没有单独取资金流 /
 # 持仓，所以这两段在快速分析里是 0（资金流并进了八因子投票段）。
 PROMPT_SECTION_KEYS = ("system", "tech", "news", "fund", "position", "history")
+
+# 深度分析三段耗时的合法键（毫秒）。顺序即报表展示顺序。
+STAGE_KEYS = ("data_ms", "agents_ms", "signal_ms")
 
 
 def estimate_tokens(chars: int) -> int:
@@ -99,6 +102,28 @@ def _as_int(value) -> int:
         return 0
 
 
+def _token_value(usage: dict, *keys: str) -> int | None:
+    """从 provider 的 usage dict 里取第一个可用的 token 数。
+
+    按 ``keys`` 顺序尝试（如先 ``prompt_tokens`` 再 ``input_tokens``）；
+    缺失、``None``、布尔值、无法转 int、负数都视为「没拿到」返回 ``None``，
+    让调用方回退到字符估算。``0`` 是合法值（例如空输出）。
+    """
+    for key in keys:
+        if key not in usage:
+            continue
+        value = usage.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 0:
+            return number
+    return None
+
+
 def _as_sections(value) -> dict:
     """把 ``prompt_sections`` 归一化成固定键、非负 int 的 dict。
 
@@ -111,6 +136,20 @@ def _as_sections(value) -> dict:
         return {}
     return {key: max(0, _as_int(value.get(key)))
             for key in PROMPT_SECTION_KEYS}
+
+
+def _as_stages(value) -> dict:
+    """把 ``stages`` 归一化成 ``STAGE_KEYS`` 里的非负 int 毫秒数。
+
+    未知键丢弃，浮点截断取整，负数归零。值为 ``None`` 的段**不写**该键 ——
+    表示调用方确实没有测到这一段（比如失败在数据准备阶段，agents / signal
+    都没发生），而不是测出来 0 毫秒。非 dict / 空 dict 返回空 dict。
+    """
+    if not isinstance(value, dict) or not value:
+        return {}
+    return {key: max(0, _as_int(value[key]))
+            for key in STAGE_KEYS
+            if key in value and value[key] is not None}
 
 
 def _as_text(value) -> str:
@@ -298,7 +337,9 @@ def _recent_failures(db, since: str) -> list[dict]:
 def record(model: str, provider: str, scene: str, latency_ms: int,
            prompt_chars: int, completion_chars: int, ok: bool = True,
            error: str | None = None, extra: dict | None = None,
-           prompt_sections: dict | None = None) -> None:
+           prompt_sections: dict | None = None,
+           usage: dict | None = None,
+           stages: dict | None = None) -> None:
     """记录一次 LLM 调用。永不抛异常，也永不阻塞主流程。
 
     Args:
@@ -316,6 +357,17 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             ``PROMPT_SECTION_KEYS``）。旧调用不传（或传空 dict）就**不写**
             这个字段，历史文档结构保持不变；传了则缺失的段补 0、未知键丢弃、
             负数归零。
+        usage: 可选，provider 返回的真实用量。键可以是
+            ``prompt_tokens`` / ``completion_tokens`` / ``total_tokens``，
+            也可以是 ``input_tokens`` / ``output_tokens``。归一成
+            ``prompt_tokens`` / ``completion_tokens``；某段拿不到就用字符
+            估算值兜底。两段都拿到时 ``token_source="provider"``，否则整条
+            记 ``"estimate"``（不假装部分真值是完整真值）。
+        stages: 可选，深度分析三段耗时（毫秒，键见 ``STAGE_KEYS``）。未知键
+            丢弃、负数归零、``None`` 不写；归一后为空则不写字段。
+
+    只要传了 ``usage`` 或 ``stages`` 之一，就写 ``token_source`` 标明本次
+    token 数的来源；两个都不传的旧调用保持历史文档结构，不凭空多字段。
 
     Mongo 不可用或写入失败时静默返回，仅记录 debug 日志。
     """
@@ -324,6 +376,18 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
         completion_chars = _as_int(completion_chars)
         prompt_tokens = estimate_tokens(prompt_chars)
         completion_tokens = estimate_tokens(completion_chars)
+        token_source = "estimate"
+        if isinstance(usage, dict) and usage:
+            provider_prompt = _token_value(usage, "prompt_tokens",
+                                           "input_tokens")
+            provider_completion = _token_value(usage, "completion_tokens",
+                                               "output_tokens")
+            if provider_prompt is not None:
+                prompt_tokens = provider_prompt
+            if provider_completion is not None:
+                completion_tokens = provider_completion
+            if provider_prompt is not None and provider_completion is not None:
+                token_source = "provider"
         doc = {
             "model": str(model or ""),
             "provider": str(provider or ""),
@@ -338,9 +402,16 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             "error": None if error is None else str(error),
             "created_at": _utc_iso(),
         }
+        # 只有主动核对过 token 来源（传了 usage / stages）才写这个字段；
+        # 纯旧调用保持历史文档结构。
+        if usage is not None or stages is not None:
+            doc["token_source"] = token_source
         sections = _as_sections(prompt_sections)
         if sections:
             doc["prompt_sections"] = sections
+        stage_values = _as_stages(stages)
+        if stage_values:
+            doc["stages"] = stage_values
         if extra:
             for key, value in extra.items():
                 if not key or key in _RESERVED_FIELDS:

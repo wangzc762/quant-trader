@@ -9,8 +9,8 @@
 本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
 `BacktestEngine(config)` → `run(task_id)` → 写
 `{"config", "metrics", "orders", "nav_curve", "cache_stats",
-"metrics_cache_stats", "cache_stats_before_reset"}`。回测逻辑一律不在这里实现，
-真正的引擎是 `backend/engine/backtest.py`。
+"metrics_cache_stats", "metrics_preload", "cache_stats_before_reset"}`。回测逻辑
+一律不在这里实现，真正的引擎是 `backend/engine/backtest.py`。
 
 分层
 ----
@@ -61,6 +61,9 @@ CACHE_STAT_KEYS = ("bars_hit", "bars_miss", "eval_hit", "eval_miss",
 
 # `metrics_store.cache_stats()` 的两键；历史读数行缓存，顺序即打印顺序。
 METRICS_CACHE_STAT_KEYS = ("hit", "miss")
+
+# 池快照预载的指标类型：本次 universe 要用的历史读数。
+PRELOAD_KIND = "fund_flow"
 
 DEFAULT_COVERAGE = "coverage.csv"
 DEFAULT_OUT = "backtest_pool.json"
@@ -414,6 +417,27 @@ def format_metrics_cache_stats(stats) -> str:
             f"（命中率 {rate}）")
 
 
+def _normalize_metrics_preload(result) -> dict[str, int]:
+    """把 `preload()` 的返回值归一成固定两键：codes（标的数）、rows（行数）。
+
+    与 `_normalize_metrics_cache_stats()` 同口径：缺键、None、负数、非 int
+    （含 bool）一律按 0。预载是诊断信息，失败时上游给的就是全 0；归一化只是
+    保证 JSON 顶层字段的键稳定、脏值不会漏进契约。
+    """
+    return {key: _metrics_cache_count(result, key) for key in ("codes", "rows")}
+
+
+def format_metrics_preload(result) -> str:
+    """池快照预载的单行文本，例如 `预载：codes=277 rows=201102`。
+
+    `codes` = 本次 universe 的标的数，`rows` = 一次 `find($in)` 取回并分组
+    进快照的总行数。两者都为 0 说明预载失败（Mongo 不可用 / 查询异常），
+    回测会退回按需缓存的老路径 —— 结果不受影响，只是 miss 会变多。
+    """
+    counts = _normalize_metrics_preload(result)
+    return f"预载：codes={counts['codes']} rows={counts['rows']}"
+
+
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
 def _run_backtest(config: dict, task_id: str) -> dict:
@@ -459,6 +483,18 @@ def _read_metrics_cache_stats() -> dict:
     return metrics_store.cache_stats()
 
 
+def _preload_metrics(codes) -> dict:
+    """把本次 universe 的资金流历史行一次取进 `metrics_store` 的池快照。
+
+    延迟 import 的理由同 `_reset_metrics_cache()`：纯函数测试不该因为多了一个
+    预载入口就去拉起引擎侧模块。`preload()` 自己不抛异常，失败时返回
+    `{"codes": 0, "rows": 0}`，回测退回按需缓存路径。
+    """
+    from backend.engine import metrics_store
+
+    return metrics_store.preload(PRELOAD_KIND, codes)
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -493,8 +529,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--cache-stats", action="store_true",
                         help="额外打印本次回测的缓存命中统计（qbot 六键 + "
-                             "metrics_store 行缓存；无论是否打印，--out 的 JSON "
-                             "都带 cache_stats 与 metrics_cache_stats）")
+                             "metrics_store 行缓存与池快照预载；JSON 恒带 "
+                             "cache_stats / metrics_cache_stats / metrics_preload）")
     parser.add_argument("--quiet", action="store_true",
                         help="只打必要输出（日志压到 WARNING）")
     return parser
@@ -603,6 +639,9 @@ def main(argv: list[str] | None = None) -> int:
     # 读数行缓存（`get(kind, code, as_of_date)` 的回库结果）。
     cache_before_reset = _reset_runtime_caches()
     _reset_metrics_cache()
+    # 快照预载：整池一次取回，避免 512 条 LRU 在几百只标的里来回淘汰 ——
+    # 277 只 / 3 年的实测里，池内标的被反复踢出重取，miss 到 20470。
+    metrics_preload = _preload_metrics(codes)
 
     try:
         result = _run_backtest(config, task_id)
@@ -626,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {key: result.get(key) for key in ("config", "metrics", "orders", "nav_curve")}
     payload["cache_stats"] = _normalize_cache_stats(stats)
     payload["metrics_cache_stats"] = _normalize_metrics_cache_stats(metrics_stats)
+    payload["metrics_preload"] = _normalize_metrics_preload(metrics_preload)
     payload["cache_stats_before_reset"] = {
         "bars": _cache_count(cache_before_reset, "bars"),
         "evals": _cache_count(cache_before_reset, "evals"),
@@ -655,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     print(summarize(result.get("metrics")))
     if args.cache_stats:
         print(format_metrics_cache_stats(metrics_stats))
+        print(format_metrics_preload(metrics_preload))
         print(format_cache_stats(stats))
     print(f"codes={len(codes)} out={args.out}")
     logger.info("回测池完成：tier=%s codes=%d task_id=%s out=%s",

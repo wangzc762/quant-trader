@@ -42,6 +42,12 @@ METRICS_STATS = {"hit": 3, "miss": 1}
 METRICS_CACHE_LINE = "行缓存：hit=3 miss=1（命中率 75%）"
 ZERO_METRICS_CACHE_LINE = "行缓存：hit=0 miss=0（命中率 -）"
 
+# `metrics_store.preload()` 的返回值：本次 universe 的代码数与装进快照的行数。
+PRELOAD_RESULT = {"codes": 1, "rows": 726}
+PRELOAD_LINE = "预载：codes=1 rows=726"
+ZERO_PRELOAD_RESULT = {"codes": 0, "rows": 0}
+ZERO_PRELOAD_LINE = "预载：codes=0 rows=0"
+
 
 def _write_csv(path, lines, header=HEADER, encoding="utf-8"):
     with open(path, "w", encoding=encoding, newline="") as fh:
@@ -66,6 +72,14 @@ def _run_cli(argv):
 class _TempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-pool-")
+
+        # `_preload_metrics()` 会去问真 Mongo；CLI 用例统一打桩，免得装了
+        # pymongo 的机器上跑单测时意外连库。需要看返回值的用例在自己的作用域
+        # 里再 patch 一次即可（内层覆盖外层）。
+        preload = mock.patch("backend.engine.metrics_store.preload",
+                             return_value=dict(PRELOAD_RESULT))
+        preload.start()
+        self.addCleanup(preload.stop)
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -297,6 +311,29 @@ class FormatMetricsCacheStatsTest(unittest.TestCase):
             {"hit": 3, "miss": 1, "extra": 99}), METRICS_STATS)
 
 
+class FormatMetricsPreloadTest(unittest.TestCase):
+    """`format_metrics_preload()` / `_normalize_metrics_preload()`：只读两键。"""
+
+    def test_full_result_prints_codes_and_rows(self):
+        self.assertEqual(pool.format_metrics_preload(PRELOAD_RESULT), PRELOAD_LINE)
+
+    def test_missing_and_dirty_values_default_to_zero(self):
+        self.assertEqual(pool.format_metrics_preload(None), ZERO_PRELOAD_LINE)
+        self.assertEqual(pool.format_metrics_preload({}), ZERO_PRELOAD_LINE)
+        self.assertEqual(pool.format_metrics_preload({"codes": -1, "rows": "9"}),
+                         ZERO_PRELOAD_LINE)
+        self.assertEqual(pool.format_metrics_preload({"codes": True, "rows": 3}),
+                         "预载：codes=0 rows=3")
+
+    def test_normalize_keeps_only_two_keys(self):
+        self.assertEqual(
+            pool._normalize_metrics_preload(
+                {"codes": 277, "rows": 201102, "extra": 1}),
+            {"codes": 277, "rows": 201102})
+        self.assertEqual(pool._normalize_metrics_preload({"codes": 277}),
+                         {"codes": 277, "rows": 0})
+
+
 class CliTest(_TempDirCase):
     def _coverage(self, lines=None):
         target = self.path("coverage.csv")
@@ -403,7 +440,7 @@ class CliTest(_TempDirCase):
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
                           "config", "metrics", "metrics_cache_stats",
-                          "nav_curve", "orders"])
+                          "metrics_preload", "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], FULL_METRICS)
         self.assertEqual(payload["orders"], fake["orders"])
         self.assertEqual(payload["nav_curve"], fake["nav_curve"])
@@ -449,7 +486,7 @@ class CliTest(_TempDirCase):
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
                           "config", "metrics", "metrics_cache_stats",
-                          "nav_curve", "orders"])
+                          "metrics_preload", "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], {})
 
 
@@ -493,11 +530,13 @@ class CliCacheStatsTest(_TempDirCase):
         rc, out, err, _ = self._run(self._argv("--cache-stats"))
 
         self.assertEqual(rc, 0, err)
-        # 摘要 → 行缓存 → qbot 缓存 → codes：原有「缓存：」行不丢，新增行在其前。
+        # 摘要 → 行缓存 → 预载 → qbot 缓存 → codes：原有「缓存：」行不丢，
+        # 新增两行都在它前面，且相对顺序固定。
         self.assertEqual(out.strip().splitlines(),
-                         [EMPTY_LINE, METRICS_CACHE_LINE, CACHE_LINE,
-                          f"codes=1 out={out_path}"])
+                         [EMPTY_LINE, METRICS_CACHE_LINE, PRELOAD_LINE,
+                          CACHE_LINE, f"codes=1 out={out_path}"])
         self.assertIn("行缓存", out)
+        self.assertIn("预载", out)
         self.assertIn("缓存：", out)
 
     def test_no_flag_hides_line_but_json_keeps_stats(self):
@@ -640,6 +679,87 @@ class CliMetricsCacheStatsTest(_TempDirCase):
         self.assertEqual(lines[1], METRICS_CACHE_LINE)
         self.assertIn("行缓存：hit=3 miss=1（命中率 75%）", lines)
         self.assertIn(CACHE_LINE, lines)               # 原有行不丢
+
+
+class CliMetricsPreloadTest(_TempDirCase):
+    """池快照预载：reset 之后、引擎之前调一次，结果无条件进 JSON。"""
+
+    FAKE = {"status": "done", "config": {}, "metrics": {}, "orders": [],
+            "nav_curve": []}
+
+    def _argv(self, *extra):
+        coverage = self.path("coverage.csv")
+        _write_csv(coverage, ["600519,2015-01-05,2026-10-31,2600,3y",
+                              "000858,2015-01-05,2026-10-31,3000,3y"])
+        return ["--coverage", coverage, "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_preload_called_once_between_reset_and_engine(self):
+        manager = mock.Mock()
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
+             mock.patch("backend.engine.qbot_strategies.reset_runtime_caches",
+                        return_value={"bars": 0, "evals": 0}), \
+             mock.patch("backend.engine.qbot_strategies.cache_stats",
+                        return_value=dict(CACHE_STATS)), \
+             mock.patch("backend.engine.metrics_store.reset_metrics_cache") as reset, \
+             mock.patch("backend.engine.metrics_store.cache_stats",
+                        return_value=dict(METRICS_STATS)), \
+             mock.patch("backend.engine.metrics_store.preload",
+                        return_value=dict(PRELOAD_RESULT)) as preload:
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            manager.attach_mock(reset, "reset")
+            manager.attach_mock(preload, "preload")
+            manager.attach_mock(eng_cls, "engine")
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        # 参数的 codes 就是本次 universe（按 bars 降序、已归一）。
+        preload.assert_called_once_with("fund_flow", ["000858", "600519"])
+        names = [call[0] for call in manager.mock_calls]
+        self.assertEqual(names.count("preload"), 1, "预载只做一次，别逐只查")
+        self.assertLess(names.index("reset"), names.index("preload"))
+        self.assertLess(names.index("preload"), names.index("engine"))
+        self.assertEqual(self._payload()["metrics_preload"], PRELOAD_RESULT)
+
+    def test_json_keeps_zero_preload_when_it_failed(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
+             mock.patch("backend.engine.metrics_store.preload",
+                        return_value=dict(ZERO_PRELOAD_RESULT)):
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, out, err = _run_cli(self._argv())      # 没开 --cache-stats
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._payload()["metrics_preload"], ZERO_PRELOAD_RESULT,
+                         "预载失败也要写键，值是全 0")
+        self.assertNotIn("预载", out, "没开 --cache-stats 就不打印")
+
+    def test_dirty_preload_result_is_normalised(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
+             mock.patch("backend.engine.metrics_store.preload",
+                        return_value={"codes": "277", "rows": -1, "extra": 3}):
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._payload()["metrics_preload"], ZERO_PRELOAD_RESULT)
+
+    def test_flag_prints_preload_line_before_cache_line(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
+             mock.patch("backend.engine.qbot_strategies.cache_stats",
+                        return_value=dict(CACHE_STATS)):
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, out, err = _run_cli(self._argv("--cache-stats"))
+
+        self.assertEqual(rc, 0, err)
+        lines = out.strip().splitlines()
+        self.assertIn(PRELOAD_LINE, lines)
+        self.assertLess(lines.index(PRELOAD_LINE), lines.index(CACHE_LINE),
+                        "预载行紧跟在行缓存之后，原有输出行的相对顺序不变")
+        self.assertEqual(lines[-1], f"codes=2 out={self.path('out.json')}")
 
 
 class ReadCodesFileTest(_TempDirCase):

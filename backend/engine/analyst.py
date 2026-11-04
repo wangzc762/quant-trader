@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
                 prompt_chars: int, completion_chars: int, ok: bool,
                 error: Optional[str] = None,
-                prompt_sections: Optional[dict] = None) -> None:
+                prompt_sections: Optional[dict] = None,
+                usage: Optional[dict] = None,
+                stages: Optional[dict] = None) -> None:
     """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。"""
     try:
         from backend.engine import llm_usage
@@ -26,6 +28,7 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
             prompt_chars=int(prompt_chars), completion_chars=int(completion_chars),
             ok=bool(ok), error=(str(error)[:200] if error else None),
             prompt_sections=prompt_sections,
+            usage=usage, stages=stages,
         )
     except Exception as e:  # pragma: no cover - 计量是旁路
         logger.debug("[llm_usage] 记录失败: %s", e)
@@ -127,8 +130,17 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     # RemoteDisconnected、BaoStock 登录失败），而记账原来只写在 process_signal
     # 的 finally 里 —— 那些失败一条都不会留下，token_usage 里完全看不出
     # 「深度分析根本没跑起来」。_t0 记总耗时，失败时用它当 latency_ms。
-    _t0 = time.time()
+    #
+    # 三段计时（毫秒）：数据准备（import / 桥接 / 组装 Graph）、agents 执行
+    # （propagate）、信号抽取（SignalProcessor）。每段单独用 perf_counter 量，
+    # 失败路径也把已经发生的段带上，才能回答「深度分析的时间花在哪」。
+    _t0 = time.perf_counter()
     _recorded = False
+    _data_ms = 0
+    _agents_ms = 0
+    _signal_ms = 0
+    _agents_t0 = None
+    _signal_t0 = None
 
     try:
         try:
@@ -167,10 +179,19 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             logger.info(f"开始分析 {stock_code} @ {analysis_date}，类型={instrument_type}，"
                         f"分析师={selected_analysts}，LLM={provider}/{llm_cfg['deep_model']}")
             ta = TradingAgentsGraph(selected_analysts=selected_analysts, debug=False, config=config)
-            # TA 无回调分支请求 values 流，却按节点 updates 合并，会在 messages
-            # 列表处抛 dictionary update sequence 异常；回调分支使用正确的 updates 流。
-            result, _ = ta.propagate(stock_code, analysis_date,
-                                     progress_callback=lambda *args, **kwargs: None)
+            # 数据准备（取数 + 组装 Graph）到此结束，下面进入 agents 执行。
+            _data_ms = int((time.perf_counter() - _t0) * 1000)
+            _agents_t0 = time.perf_counter()
+            try:
+                # TA 无回调分支请求 values 流，却按节点 updates 合并，会在 messages
+                # 列表处抛 dictionary update sequence 异常；回调分支使用正确的 updates 流。
+                result, _ = ta.propagate(
+                    stock_code, analysis_date,
+                    progress_callback=lambda *args, **kwargs: None)
+            finally:
+                # propagate 抛异常时也要把已经跑掉的 agents 耗时记下来。
+                _agents_ms = int((time.perf_counter() - _agents_t0) * 1000)
+            _signal_t0 = time.perf_counter()
 
             trader_report = result.get("trader_investment_plan", "")
             if not trader_report:
@@ -199,8 +220,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             trader_report += _local_evidence(stock_code, instrument_type)
 
             processor = SignalProcessor(quick_llm)
-            # 只量 process_signal 自己的耗时（_t0 现在是整次 analyze_stock 的总耗时）
-            _ps_t0 = time.time()
+            # 信号抽取阶段的计时从 propagate 返回后开始，到这条记录落库为止。
             try:
                 decision = processor.process_signal(trader_report, stock_code)
             except Exception as _ps_exc:
@@ -210,16 +230,26 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 _ps_err = f"{type(_ps_exc).__name__}: {_ps_exc}"[:300]
                 raise
             finally:
-                _ms = (time.time() - _ps_t0) * 1000
+                _signal_ms = int((time.perf_counter() - _signal_t0) * 1000)
+                _total_ms = int((time.perf_counter() - _t0) * 1000)
                 # 深度分析的 prompt 由 SignalProcessor/TradingAgents 内部再拼，
                 # 这里拿到的是「喂给它的报告」长度，拆不出可靠的分段，故不传
                 # prompt_sections（宁缺勿造）。
-                _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", _ms,
-                            len(trader_report),
-                            len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
-                            bool(locals().get("decision")),
-                            None if locals().get("decision")
-                            else locals().get("_ps_err") or "process_signal 返回空")
+                #
+                # 真 token 拿不到：TradingAgents-CN 的 propagate 只返回
+                # final_state，performance_metrics 里只有节点耗时、没有 token
+                # 计数；messages 又被各分析师的 Msg Clear 节点清空，取不到每次
+                # 调用的 usage_metadata；仓库里也没有 token tracker。所以不传
+                # usage，record 会写 token_source="estimate"，不冒充 provider 真值。
+                _record_llm(
+                    llm_cfg["quick_model"], llm_cfg, "deep_signal", _total_ms,
+                    len(trader_report),
+                    len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
+                    bool(locals().get("decision")),
+                    None if locals().get("decision")
+                    else locals().get("_ps_err") or "process_signal 返回空",
+                    stages={"data_ms": _data_ms, "agents_ms": _agents_ms,
+                            "signal_ms": _signal_ms})
                 # 这个 finally 必定写了一条（成功或 process_signal 自己抛异常），
                 # 下面的一句话兜底不能再补第二条。
                 _recorded = True
@@ -229,9 +259,16 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             # 后者的 finally 已经记过一条，_recorded 为 True，这里不能再记。
             if not _recorded:
                 try:
+                    if _agents_t0 is None:
+                        # 连 propagate 都没进：已经发生的耗时都算数据准备。
+                        _data_ms = int((time.perf_counter() - _t0) * 1000)
+                    _total_ms = int((time.perf_counter() - _t0) * 1000)
                     _record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal",
-                                int((time.time() - _t0) * 1000), 0, 0, False,
-                                f"{type(exc).__name__}: {exc}"[:300])
+                                _total_ms, 0, 0, False,
+                                f"{type(exc).__name__}: {exc}"[:300],
+                                stages={"data_ms": _data_ms,
+                                        "agents_ms": _agents_ms,
+                                        "signal_ms": _signal_ms})
                 except Exception as _rec_err:  # pragma: no cover - 记账是旁路
                     logger.debug("[deep_signal] 失败记账异常: %s", _rec_err)
                 _recorded = True

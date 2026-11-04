@@ -15,7 +15,11 @@
   推进 `_EVAL_CACHE_GENERATION`；一次进程只跑一个回测窗口，多窗口前后必须调用；
 - `_cached_frame_for(symbol, as_of_date, min_rows)`：只有帧的日期区间真的覆盖
   as_of、且截断后行数足够才命中；未命中一律返回 None，由调用方重新读库/联网；
-- 缓存条目保持 2 元组 `(df, ts)`（既有测试直接塞 2 元组）；
+- 缓存条目保持 2 元组 `(df, ts)`（既有测试直接塞 2 元组，外部模块也按
+  `cached[0]` 读帧）；规范化日期数组放在平行的 `_dates_cache`
+  （`symbol -> (ts, np.ndarray)`），读取时必须校验 ts 与行数，陈旧条目不得复用；
+- 截断走 `searchsorted` 时，结果必须与旧的全表布尔掩码逐位一致（行数/行序/
+  index）；日期乱序的帧退回旧路径，结果同样一致；
 - 代际变化后旧 `(code, type, as_of)` 键即使没被清表也不再命中；
 - `cache_stats()`：`_cached_frame_for` / `evaluate_symbol` / `_get_cached_price`
   三条读路径各自维护 hit/miss 计数，未命中与异常都只计一次 miss；
@@ -27,10 +31,13 @@
 from __future__ import annotations
 
 import copy
+import random
 import time
 import unittest
+from datetime import datetime, timedelta
 from unittest import mock
 
+import numpy as np
 import pandas as pd
 
 from backend.engine import bar_store, qbot_strategies as qs
@@ -63,15 +70,129 @@ def _forbid_network():
     )
 
 
+# ── 旧实现的原样副本（对照基准） ────────────────────────────────────────
+# 性能改造把「astype(str).str[:10] + 布尔掩码」换成了「缓存日期数组 +
+# searchsorted + iloc 前缀」。下面两份函数一字不改地保留改造前的逻辑，
+# 新实现必须与它们在返回值/行数/行序/index 上逐位一致。
+
+def _legacy_frame_for(symbol: str, as_of_date: str | None = None,
+                      min_rows: int = bar_store.MIN_BARS):
+    """改造前的 `_cached_frame_for_uncounted`（只读 `_bars_cache` 的 2 元组）。"""
+    cached = qs._bars_cache.get(symbol)
+    if not cached:
+        return None
+    df, ts = cached
+    if df is None:
+        return None
+    if time.time() - ts >= qs._CACHE_TTL:
+        return None
+
+    date_col = None
+    for name in ("date", "trade_date"):
+        if name in getattr(df, "columns", ()):
+            date_col = name
+            break
+    if date_col is None or len(df) == 0:
+        return None
+    try:
+        dates = df[date_col].astype(str).str[:10]
+    except Exception:
+        return None
+
+    first, last = str(dates.min()), str(dates.max())
+    as_of = str(as_of_date)[:10] if as_of_date else None
+    if as_of:
+        if not (first <= as_of <= last):
+            return None
+        frame = df[(dates <= as_of).to_numpy()]
+    else:
+        frame = df
+    if len(frame) < min_rows:
+        return None
+    return frame
+
+
+def _legacy_price(code: str, date_str: str, col: str) -> float | None:
+    """改造前的 `_get_cached_price_uncounted`（含「帧末日冒充未来」的守卫）。"""
+    symbol = str(code).split(".")[0].zfill(6)
+    cached = qs._bars_cache.get(symbol)
+    if not cached or cached[0] is None:
+        return None
+    df, ts = cached
+    if time.time() - ts >= qs._CACHE_TTL:
+        return None
+    date_col = "date" if "date" in df.columns else (
+        "trade_date" if "trade_date" in df.columns else None)
+    if date_col is None or col not in df.columns:
+        return None
+    dates = df[date_col].astype(str).str[:10]
+    if len(dates) == 0:
+        return None
+    target = str(date_str)[:10]
+    if target > str(dates.max()):
+        return None
+    row = df[dates == target]
+    if row.empty:
+        row = df[dates <= target]
+        if row.empty:
+            return None
+        return float(row.iloc[-1][col])
+    return float(row.iloc[0][col])
+
+
+def _bday_frame(n: int = 300, start: str = "2024-01-02",
+                *, base: float = 10.0, seed: int = 20261104) -> pd.DataFrame:
+    """造 n 行「日期递增 + 价格随机」的 OHLCV（固定种子，跨平台可复现）。"""
+    rng = random.Random(seed)
+    # 用工作日铺日期，避免周末空洞干扰「交易日 == 行」的直觉断言
+    span = []
+    day = datetime.strptime(start, "%Y-%m-%d")
+    while len(span) < n:
+        if day.weekday() < 5:
+            span.append(day.strftime("%Y-%m-%d"))
+        day += timedelta(days=1)
+    closes = [base + rng.random() for _ in range(n)]
+    return pd.DataFrame({
+        "date": span,
+        "open": [c - 0.1 for c in closes],
+        "high": [c + 0.3 for c in closes],
+        "low": [c - 0.3 for c in closes],
+        "close": closes,
+        "volume": [rng.randint(500, 5000) for _ in range(n)],
+        "amount": [rng.randint(10000, 90000) for _ in range(n)],
+    })
+
+
+def _next_day(date_str: str, days: int = 1) -> str:
+    return (datetime.strptime(date_str, "%Y-%m-%d")
+            + timedelta(days=days)).strftime("%Y-%m-%d")
+
+
+def _as_of_cases(frame: pd.DataFrame, date_col: str = "date",
+                 n_random: int = 12, seed: int = 7) -> list[str]:
+    """首日 / 末日 / 中间 / 末日+1 + 随机日 + 区间外周末，共 20 个 as_of。"""
+    dates = list(frame[date_col].astype(str).str[:10])
+    rng = random.Random(seed)
+    fixed = [dates[0], dates[-1], dates[len(dates) // 2], _next_day(dates[-1])]
+    random_days = [rng.choice(dates) for _ in range(n_random)]
+    outside = ["2000-01-03", _next_day(dates[0], -1)]
+    weekend = ["2024-01-06", "2024-01-07"]       # 落在区间内、但不是交易日
+    picks = fixed + random_days + outside + weekend
+    assert len(picks) == 20, len(picks)
+    return picks
+
+
 class _CacheIsolationBase(unittest.TestCase):
     """备份 / 清空 / 还原进程级缓存，避免污染同进程里的其它测试模块。"""
 
     def setUp(self):
         self._bars_backup = dict(qs._bars_cache)
+        self._dates_backup = dict(qs._dates_cache)
         self._eval_backup = dict(qs._EVAL_CACHE)
         self._generation_backup = qs._EVAL_CACHE_GENERATION
         self._stats_backup = dict(qs._CACHE_STATS)
         qs._bars_cache.clear()
+        qs._dates_cache.clear()
         qs._EVAL_CACHE.clear()
         # 计数器是进程级单例：每个用例都从 0 开始，跑完原样还回去，
         # 免得本文件的断言受其它测试模块（也会走这几条读路径）影响。
@@ -83,6 +204,8 @@ class _CacheIsolationBase(unittest.TestCase):
     def _restore_caches(self):
         qs._bars_cache.clear()
         qs._bars_cache.update(self._bars_backup)
+        qs._dates_cache.clear()
+        qs._dates_cache.update(self._dates_backup)
         qs._EVAL_CACHE.clear()
         qs._EVAL_CACHE.update(self._eval_backup)
         qs._EVAL_CACHE_GENERATION = self._generation_backup
@@ -212,6 +335,274 @@ class CachedFrameWindowTest(_CacheIsolationBase):
         self.assertIsNotNone(df)
         self.assertEqual(str(df["date"].iloc[-1]), "2024-01-05")
         self.assertGreaterEqual(len(df), 35)
+
+
+class FrameDatesCacheTest(_CacheIsolationBase):
+    """`_frame_dates` 与平行缓存 `_dates_cache` 的契约（不含行为等价性）。"""
+
+    def test_frame_dates_matches_legacy_astype_slice(self):
+        frame = _bday_frame(300)
+        got = qs._frame_dates(frame, "date")
+        expected = list(frame["date"].astype(str).str[:10])
+
+        self.assertIsInstance(got, np.ndarray)
+        self.assertEqual(got.dtype, object)
+        self.assertEqual(list(got), expected, "逐元素必须等于 astype(str).str[:10]")
+        self.assertTrue(all(isinstance(v, str) for v in got))
+
+        renamed = frame.rename(columns={"date": "trade_date"})
+        self.assertEqual(list(qs._frame_dates(renamed, "trade_date")), expected)
+
+    def test_frame_dates_returns_none_for_empty_or_missing(self):
+        self.assertIsNone(qs._frame_dates(pd.DataFrame({"date": [], "close": []}), "date"))
+        self.assertIsNone(qs._frame_dates(pd.DataFrame({"close": [1.0]}), "date"))
+        self.assertIsNone(qs._frame_dates(None, "date"))
+
+    def test_frame_dates_returns_none_when_str_conversion_raises(self):
+        class _Boom:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        broken = pd.DataFrame({"date": [_Boom()], "close": [1.0]})
+        self.assertIsNone(qs._frame_dates(broken, "date"),
+                          "astype(str) 抛错必须退化到未命中，不能把异常抛给调用方")
+
+    def test_dates_are_computed_once_per_frame(self):
+        qs._bars_cache[_SYMBOL] = (_bday_frame(300), time.time())
+
+        with mock.patch.object(qs, "_frame_dates", wraps=qs._frame_dates) as spy:
+            for as_of in ("2024-03-01", "2024-04-01", "2024-05-01", "2024-06-03"):
+                self.assertIsNotNone(qs._cached_frame_for(_SYMBOL, as_of))
+
+        self.assertEqual(spy.call_count, 1, "同一帧的日期数组只该算一次")
+
+    def test_frame_and_price_share_one_dates_array(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+
+        with mock.patch.object(qs, "_frame_dates", wraps=qs._frame_dates) as spy:
+            self.assertIsNotNone(qs._cached_frame_for(_SYMBOL, "2024-06-03"))
+            self.assertIsNotNone(
+                qs._get_cached_price_uncounted(_SYMBOL, frame["date"].iloc[50], "close"))
+            self.assertIsNotNone(
+                qs._get_cached_price_uncounted(_SYMBOL, "2024-01-06", "open"))
+
+        self.assertEqual(spy.call_count, 1, "截断与取价必须共用同一份日期数组")
+
+    def test_stale_dates_not_used_after_frame_replaced_with_new_ts(self):
+        """`_bars_cache` 换成新帧（新 ts）时，旧帧的日期数组不得继续套用。"""
+        old = _bday_frame(300, start="2022-01-03")
+        new = _bday_frame(120, start="2025-01-02", base=50.0, seed=99)
+        ts_old = time.time()
+        qs._bars_cache[_SYMBOL] = (old, ts_old)
+        self.assertIsNotNone(qs._cached_frame_for(_SYMBOL, "2022-06-01"))
+        self.assertEqual(len(qs._dates_cache[_SYMBOL][1]), 300)
+
+        ts_new = ts_old + 1
+        qs._bars_cache[_SYMBOL] = (new, ts_new)
+        as_of = new["date"].iloc[70]
+        got = qs._cached_frame_for(_SYMBOL, as_of)
+
+        self.assertTrue(got.equals(_legacy_frame_for(_SYMBOL, as_of)))
+        self.assertEqual(str(got["date"].iloc[-1]), as_of)
+        cached_ts, cached_dates = qs._dates_cache[_SYMBOL]
+        self.assertEqual(cached_ts, ts_new, "陈旧条目必须被新帧覆盖")
+        self.assertEqual(list(cached_dates), list(new["date"]))
+
+    def test_dates_not_reused_when_frame_changes_under_same_ts(self):
+        """ts 撞车（手工构造）时，行数校验必须拦住上一帧的日期数组。"""
+        old = _bday_frame(300, start="2023-01-02")
+        new = _bday_frame(80, start="2025-01-02", base=50.0, seed=5)
+        ts = time.time()
+        qs._bars_cache[_SYMBOL] = (old, ts)
+        self.assertIsNotNone(qs._cached_frame_for(_SYMBOL, "2023-06-01"))
+        self.assertEqual(len(qs._dates_cache[_SYMBOL][1]), 300)
+
+        qs._bars_cache[_SYMBOL] = (new, ts)      # 只有行数能区分这两帧
+        got = qs._cached_frame_for(_SYMBOL, "2025-03-03")
+
+        self.assertIsNotNone(got)
+        self.assertTrue(got.equals(_legacy_frame_for(_SYMBOL, "2025-03-03")))
+        self.assertEqual(len(qs._dates_cache[_SYMBOL][1]), 80,
+                         "行数对不上必须重算，不能沿用 300 行的旧数组")
+
+    def test_reset_clears_dates_cache(self):
+        qs._bars_cache[_SYMBOL] = (_bday_frame(300), time.time())
+        self.assertIsNotNone(qs._cached_frame_for(_SYMBOL, "2024-06-03"))
+        self.assertIn(_SYMBOL, qs._dates_cache)
+
+        stats = qs.reset_runtime_caches()
+
+        self.assertEqual(stats, {"bars": 1, "evals": 0}, "返回结构不能多键")
+        self.assertEqual(qs._dates_cache, {}, "reset 必须清空平行日期缓存")
+
+
+class SearchsortedEquivalenceTest(_CacheIsolationBase):
+    """`searchsorted` + `iloc[:pos]` 必须与旧的全表布尔掩码逐位一致。"""
+
+    def _assert_same_frame(self, got, expected, label: str) -> None:
+        if expected is None:
+            self.assertIsNone(got, f"{label}: 旧实现未命中，新实现也必须未命中")
+            return
+        self.assertIsNotNone(got, f"{label}: 旧实现命中，新实现也必须命中")
+        self.assertEqual(len(got), len(expected), f"{label}: 行数不一致")
+        self.assertTrue(got.equals(expected), f"{label}: 内容/列/index 不一致")
+        self.assertListEqual(list(got.index), list(expected.index),
+                             f"{label}: index 顺序不一致")
+
+    def test_matches_legacy_for_300_rows_and_20_as_of(self):
+        for date_col in ("date", "trade_date"):
+            frame = _bday_frame(300)
+            if date_col != "date":
+                frame = frame.rename(columns={"date": date_col})
+            qs._bars_cache[_SYMBOL] = (frame, time.time())
+            qs._dates_cache.clear()
+            for as_of in _as_of_cases(frame, date_col):
+                with self.subTest(date_col=date_col, as_of=as_of):
+                    self._assert_same_frame(
+                        qs._cached_frame_for(_SYMBOL, as_of),
+                        _legacy_frame_for(_SYMBOL, as_of),
+                        f"{date_col}/{as_of}")
+
+    def test_matches_legacy_for_non_monotonic_frame(self):
+        frame = _bday_frame(300)
+        shuffled = frame.sample(frac=1.0, random_state=20261104).reset_index(drop=True)
+        qs._bars_cache[_SYMBOL] = (shuffled, time.time())
+        dates = list(shuffled["date"])
+        cases = [dates[0], dates[-1], dates[150], _next_day(max(dates)),
+                 "2000-01-03", "2024-01-06"]
+        for as_of in cases:
+            with self.subTest(as_of=as_of):
+                self._assert_same_frame(
+                    qs._cached_frame_for(_SYMBOL, as_of),
+                    _legacy_frame_for(_SYMBOL, as_of),
+                    f"乱序/{as_of}")
+
+    def test_non_monotonic_frame_keeps_original_order(self):
+        """乱序帧必须走旧的全表比较：结果保持帧内原序，不能按日期重排。"""
+        frame = _bday_frame(300)
+        shuffled = frame.sample(frac=1.0, random_state=1).reset_index(drop=True)
+        qs._bars_cache[_SYMBOL] = (shuffled, time.time())
+        as_of = shuffled["date"].iloc[100]
+
+        got = qs._cached_frame_for(_SYMBOL, as_of)
+        mask = (shuffled["date"].astype(str).str[:10] <= as_of).to_numpy()
+
+        self.assertGreater(len(got), 35)
+        self.assertTrue(got.equals(shuffled[mask]))
+        self.assertFalse(getattr(qs, "_dates_monotonic")(qs._frame_dates(shuffled, "date")))
+
+    def test_min_rows_boundary_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        as_of = frame["date"].iloc[35]          # 截断后正好 36 行
+        for min_rows in (35, 36, 37):
+            with self.subTest(min_rows=min_rows):
+                self._assert_same_frame(
+                    qs._cached_frame_for(_SYMBOL, as_of, min_rows=min_rows),
+                    _legacy_frame_for(_SYMBOL, as_of, min_rows=min_rows),
+                    f"min_rows={min_rows}")
+
+    def test_non_range_index_is_preserved(self):
+        """合并/预取出来的帧可能带非 RangeIndex：`iloc[:pos]` 必须保留原 index。"""
+        frame = _bday_frame(300).copy()
+        frame.index = [1000 + i * 7 for i in range(len(frame))]
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        as_of = frame["date"].iloc[120]
+
+        got = qs._cached_frame_for(_SYMBOL, as_of)
+
+        self.assertListEqual(list(got.index), list(frame.index[:121]))
+        self.assertTrue(got.equals(_legacy_frame_for(_SYMBOL, as_of)))
+
+    def test_no_as_of_returns_full_frame(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+
+        self.assertIs(qs._cached_frame_for(_SYMBOL, None), frame,
+                      "无 as_of 时旧实现返回原帧对象，语义保持")
+
+    def test_duplicate_dates_take_prefix_including_all_duplicates(self):
+        """重复日期（停牌/脏数据）也必须整段命中：side='right' 取最后一个相等元素之后。"""
+        frame = _bday_frame(60)
+        dup = pd.concat([frame.iloc[:30], frame.iloc[29:30], frame.iloc[30:]],
+                        ignore_index=True)
+        qs._bars_cache[_SYMBOL] = (dup, time.time())
+        as_of = dup["date"].iloc[29]
+
+        self._assert_same_frame(qs._cached_frame_for(_SYMBOL, as_of),
+                                _legacy_frame_for(_SYMBOL, as_of), "重复日期")
+
+
+class CachedPriceEquivalenceTest(_CacheIsolationBase):
+    """`_get_cached_price_uncounted` 的四种情况与旧实现逐值一致。"""
+
+    def _assert_same_price(self, target: str, label: str, col: str = "close"):
+        got = qs._get_cached_price_uncounted(_SYMBOL, target, col)
+        expected = _legacy_price(_SYMBOL, target, col)
+        self.assertEqual(got, expected, f"{label}: 新 {got!r} != 旧 {expected!r}")
+        return got
+
+    def test_exact_date_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        exact = frame["date"].iloc[120]
+
+        got = self._assert_same_price(exact, "精确日")
+        self.assertEqual(got, float(frame["close"].iloc[120]))
+
+    def test_weekend_fallback_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        weekend = "2024-03-09"                  # 周六：帧内没有这一天
+        expected_row = frame[frame["date"] <= weekend].iloc[-1]
+
+        self.assertEqual(self._assert_same_price(weekend, "周末兜底", "close"),
+                         float(expected_row["close"]))
+        self.assertEqual(self._assert_same_price(weekend, "周末兜底 open", "open"),
+                         float(expected_row["open"]))
+
+    def test_after_frame_end_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        after = _next_day(frame["date"].iloc[-1], 3)
+
+        self.assertIsNone(self._assert_same_price(after, "帧末日之后"))
+        self.assertIsNone(qs.get_close_price(_SYMBOL, after),
+                          "TTL 内的旧值也不许拿来冒充未来（既有守卫不能动）")
+
+    def test_before_first_date_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        self.assertIsNone(self._assert_same_price("2000-01-03", "早于首日"))
+
+    def test_expired_frame_matches_legacy(self):
+        frame = _bday_frame(300)
+        qs._bars_cache[_SYMBOL] = (frame, time.time() - qs._CACHE_TTL - 1)
+        self.assertIsNone(self._assert_same_price(frame["date"].iloc[10], "过期帧"))
+
+    def test_missing_column_matches_legacy(self):
+        frame = _bday_frame(60).drop(columns=["open"])
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        self.assertIsNone(self._assert_same_price(frame["date"].iloc[5], "缺列", "open"))
+
+    def test_trade_date_alias_and_all_rows_match_legacy(self):
+        frame = _bday_frame(120).rename(columns={"date": "trade_date"})
+        qs._bars_cache[_SYMBOL] = (frame, time.time())
+        targets = list(frame["trade_date"]) + ["2024-01-06", "2030-01-01"]
+        for target in targets:
+            with self.subTest(target=target):
+                self._assert_same_price(target, f"trade_date/{target}")
+
+    def test_non_monotonic_price_matches_legacy(self):
+        frame = _bday_frame(300)
+        shuffled = frame.sample(frac=1.0, random_state=11).reset_index(drop=True)
+        qs._bars_cache[_SYMBOL] = (shuffled, time.time())
+        targets = list(shuffled["date"].iloc[:20]) + ["2024-01-06", "2030-01-01",
+                                                      "2000-01-03"]
+        for target in targets:
+            with self.subTest(target=target):
+                self._assert_same_price(target, f"乱序/{target}")
 
 
 class ResetRuntimeCachesTest(_CacheIsolationBase):

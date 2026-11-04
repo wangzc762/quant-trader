@@ -12,6 +12,8 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+import numpy as np
+
 from backend.engine import bar_store
 
 logger = logging.getLogger(__name__)
@@ -93,12 +95,15 @@ def reset_runtime_caches() -> dict[str, int]:
     线程在本函数返回前已经读到旧条目，之后也会因代际不符而重新计算。
     `_CACHE_STATS` 的 6 个计数器也在同一临界区内清零：下一个回测窗口的命中率
     必须从零开始，否则两个窗口的计数会混在一起。返回结构不变（仍是 2 个键）。
+    平行的 `_dates_cache` 也必须一起清：它按 symbol 缓存的是旧帧的日期数组，
+    留着只会让下一次取数多一层「ts 对不上 → 重算」的校验开销。
     """
     global _EVAL_CACHE_GENERATION
     with _EVAL_CACHE_LOCK:
         cleared = {"bars": len(_bars_cache), "evals": len(_EVAL_CACHE)}
         _EVAL_CACHE.clear()
         _bars_cache.clear()
+        _dates_cache.clear()
         _EVAL_CACHE_GENERATION += 1
         # 锁序固定：`_EVAL_CACHE_LOCK` → `_CACHE_STATS_LOCK`；反向没有调用点。
         with _CACHE_STATS_LOCK:
@@ -432,6 +437,17 @@ def extract_features(code: str, instrument_type: str | None = None,
 # 读取一律走 `_cached_frame_for()`：只有「帧的日期区间真的覆盖 as_of、且切出来
 # 的行数够指标用」才算命中，见该函数的 docstring。
 _bars_cache: dict[str, object] = {}
+# symbol -> (该帧的 timestamp, 规范化日期数组)，与 `_bars_cache` 平行存放。
+# 日期数组是 `df[date_col].astype(str).str[:10]` 的结果（见 `_frame_dates`），
+# 只用来做二分定位。单独一张表是为了**不改 `_bars_cache` 的 2 元组形状**：
+# `backend/engine/backtest.py` 的 `_get_trading_days` 与
+# `backend/engine/factor_ic.py` 的 `_build_price_map` 都直接按 `cached[0]` 读帧，
+# 测试里也大量直接塞 `(df, ts)`。
+#
+# 取用时必须校验 timestamp 与行数（见 `_cached_dates_for`）：测试/调用方会直接
+# 替换 `_bars_cache[symbol]`，上一帧的日期数组绝不能套到新帧上 —— 校验不过就
+# 现场重算并覆盖。条目数上限与 `_bars_cache` 相同（一只标的至多一条）。
+_dates_cache: dict[str, tuple[float, np.ndarray]] = {}
 _ak_consecutive_fails: int = 0        # 连续失败计数（熔断器）
 
 _AK_CIRCUIT_THRESHOLD = 3             # 连续失败 N 次后熔断，直接走 BaoStock
@@ -486,6 +502,7 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
             _bars_cache[symbol] = (db_df, time.time())
             return "db"
         _bars_cache.pop(symbol, None)
+        _dates_cache.pop(symbol, None)
         try:
             _fetch_daily_bars_extended(symbol, start_date, end_date, instrument_type)
         except Exception as e:
@@ -660,8 +677,65 @@ def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
     return price
 
 
+def _frame_dates(df, date_col: str) -> np.ndarray | None:
+    """把日期列规范化成 ``YYYY-MM-DD`` 字符串数组；取不到返回 ``None``。
+
+    逐元素等价于旧代码的 ``df[date_col].astype(str).str[:10]``（前 10 位即
+    ``YYYY-MM-DD``；库里偶尔是 ``2024-01-02 00:00:00`` 或 ``20240102`` 这类
+    写法，旧实现靠截断统一，这里照抄同一套语义）。空帧、缺列、
+    ``astype(str)``/``.str`` 抛错一律返回 None，调用方按未命中处理。
+    """
+    if df is None or date_col not in getattr(df, "columns", ()):
+        return None
+    try:
+        values = df[date_col]
+        if len(values) == 0:
+            return None
+        return np.asarray(values.astype(str).str[:10])
+    except Exception:
+        return None
+
+
+def _dates_monotonic(dates: np.ndarray) -> bool:
+    """日期数组是否单调不减。
+
+    只有单调不减时 ``dates[0]``/``dates[-1]`` 才是 min/max，也才能用
+    ``np.searchsorted`` 把「``dates <= as_of`` 的前缀」换成 ``iloc[:pos]``。
+    乱序帧一律退回旧的全表比较（慢一点，但正确性优先）。
+    """
+    return len(dates) < 2 or bool(np.all(dates[:-1] <= dates[1:]))
+
+
+def _cached_dates_for(symbol: str, df, date_col: str, ts: float) -> np.ndarray | None:
+    """取该帧的规范化日期数组；缓存没命中（或已对不上）就现算并覆盖。
+
+    命中条件同时校验 ``timestamp`` 与行数：
+    - timestamp 不同 = `_bars_cache[symbol]` 已经被另一个帧替换（每次写缓存
+      都是新的 ``time.time()``），旧日期数组必须作废；
+    - 行数不同 = 即便 timestamp 撞车（手工构造的测试条目）也不是同一份数据。
+    两条都过才复用；否则重算一遍（约 0.1ms/帧，只在该帧第一次读时发生）。
+    """
+    entry = _dates_cache.get(symbol)
+    if entry is not None:
+        cached_ts, cached_dates = entry
+        if (cached_ts == ts and cached_dates is not None
+                and len(cached_dates) == len(df)):
+            return cached_dates
+    dates = _frame_dates(df, date_col)
+    if dates is None:
+        _dates_cache.pop(symbol, None)
+        return None
+    _dates_cache[symbol] = (ts, dates)
+    return dates
+
+
 def _get_cached_price_uncounted(code: str, date_str: str, col: str) -> float | None:
-    """`_get_cached_price` 的实现体（未打点），判定语义见其 docstring。"""
+    """`_get_cached_price` 的实现体（未打点），判定语义见其 docstring。
+
+    日期定位与 `_cached_frame_for_uncounted` 共用同一份缓存数组：单调不减时
+    用 ``searchsorted`` 取「精确日」或「最后一根 <= 目标日」，乱序帧退回旧的
+    布尔掩码。四个分支的返回值与旧实现逐值一致（见测试里的对照实现）。
+    """
     symbol = str(code).split(".")[0].zfill(6)
     cached = _bars_cache.get(symbol)
     if not cached or cached[0] is None:
@@ -673,12 +747,24 @@ def _get_cached_price_uncounted(code: str, date_str: str, col: str) -> float | N
         "trade_date" if "trade_date" in df.columns else None)
     if date_col is None or col not in df.columns:
         return None
-    dates = df[date_col].astype(str).str[:10]
-    if len(dates) == 0:
+    dates = _cached_dates_for(symbol, df, date_col, ts)
+    if dates is None or len(dates) == 0:
         return None
     target = str(date_str)[:10]
+    if _dates_monotonic(dates):
+        if target > str(dates[-1]):
+            # 帧结束在更早的一天：不能拿末日价冒充未来；由调用方重新取数。
+            return None
+        pos = int(np.searchsorted(dates, target, side="left"))
+        if pos < len(dates) and dates[pos] == target:
+            # 精确命中：取该行（重复日期时取第一条，与旧 row.iloc[0] 一致）。
+            return float(df.iloc[pos][col])
+        if pos == 0:
+            # 目标日早于帧首日：没有可兜底的「上一交易日」。
+            return None
+        # 非交易日（周末/节假日）：沿用最后一根 <= 目标日的收盘/开盘价。
+        return float(df.iloc[pos - 1][col])
     if target > str(dates.max()):
-        # 帧结束在更早的一天：不能拿末日价冒充未来；由调用方重新取数。
         return None
     row = df[dates == target]
     if row.empty:
@@ -725,7 +811,16 @@ def _cached_frame_for_uncounted(symbol: str, as_of_date: str | None = None,
        前置窗口不够，算出来的是「空数据上的中性分」。
 
     返回值是**已按 as_of 截断**的帧（调用方只需 ``.tail(180)``）；返回 None
-    表示未命中，不是「这只标的没有数据」。缓存元组形状保持 2 元组不变。
+    表示未命中，不是「这只标的没有数据」。缓存元组形状保持 2 元组不变：
+    日期数组放在平行的 `_dates_cache` 里（`_cached_dates_for`），这样
+    `backtest._get_trading_days` / `factor_ic._build_price_map` 按 2 元组读帧的
+    代码不用跟着改。
+
+    性能（2026-11-04 cProfile，60 只 / 2025 全年 20.59s 里占 3.06s）：旧实现
+    每次都重算 ``astype(str).str[:10]`` 再全表布尔拷贝。现在日期数组按帧缓存
+    （ts + 行数校验），截断改为「先验证单调不减，再用 ``searchsorted`` 定位，
+    ``df.iloc[:pos]`` 取前缀」；掉序的帧退回旧的布尔掩码，行数/行序/index
+    与旧实现逐位一致（``.copy()`` 保持旧路径「返回独立帧」的语义）。
     """
     cached = _bars_cache.get(symbol)
     if not cached:
@@ -743,19 +838,29 @@ def _cached_frame_for_uncounted(symbol: str, as_of_date: str | None = None,
             break
     if date_col is None or len(df) == 0:
         return None
-    try:
-        dates = df[date_col].astype(str).str[:10]
-    except Exception:
+    dates = _cached_dates_for(symbol, df, date_col, ts)
+    if dates is None:
         return None
 
-    first, last = str(dates.min()), str(dates.max())
+    # 单调不减时首尾即 min/max；乱序帧只能全表取 min/max（正确性优先）。
+    monotonic = _dates_monotonic(dates)
+    if monotonic:
+        first, last = str(dates[0]), str(dates[-1])
+    else:
+        first, last = str(dates.min()), str(dates.max())
     as_of = str(as_of_date)[:10] if as_of_date else None
     if as_of:
         # 区间外 = 未命中：as_of 晚于 last 说明这一帧来自一个更浅的窗口，
         # as_of 早于 first 说明它根本没覆盖到要回放的那天。两种都不能切。
         if not (first <= as_of <= last):
             return None
-        frame = df[(dates <= as_of).to_numpy()]
+        if monotonic:
+            # 单调不减时 `dates <= as_of` 恰好是前 pos 行（side="right" 取
+            # 最后一个相等元素之后），行数/行序/index 与布尔掩码完全一致。
+            pos = int(np.searchsorted(dates, as_of, side="right"))
+            frame = df.iloc[:pos].copy()
+        else:
+            frame = df[dates <= as_of]
     else:
         frame = df
     if len(frame) < min_rows:

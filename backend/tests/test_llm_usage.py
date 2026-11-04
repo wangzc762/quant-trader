@@ -200,5 +200,110 @@ class SummarizeTest(unittest.TestCase):
                          {"model": "$model", "scene": "$scene"})
 
 
+class UsageAndStagesTest(unittest.TestCase):
+    """``record()`` 新增的 provider 用量归一与深度分析三段耗时。"""
+
+    def _doc(self, **overrides):
+        collection = _FakeCollection()
+        db = _FakeDB(collection)
+        kwargs = dict(model="deepseek-chat", provider="opencode",
+                      scene="deep_signal", latency_ms=1234,
+                      prompt_chars=160, completion_chars=32)
+        kwargs.update(overrides)
+        with patch("backend.engine.llm_usage.get_db", return_value=db):
+            llm_usage.record(**kwargs)
+        self.assertEqual(len(collection.docs), 1)
+        return collection.docs[0]
+
+    # ── provider 用量归一 ──────────────────────────────────────
+    def test_prompt_completion_usage_wins_and_marks_provider(self):
+        doc = self._doc(usage={"prompt_tokens": 700,
+                               "completion_tokens": 90,
+                               "total_tokens": 790})
+        self.assertEqual(doc["prompt_tokens"], 700)   # 不是字符估算的 100
+        self.assertEqual(doc["completion_tokens"], 90)
+        self.assertEqual(doc["total_tokens"], 790)
+        self.assertEqual(doc["token_source"], "provider")
+
+    def test_input_output_usage_keys_are_normalized(self):
+        doc = self._doc(usage={"input_tokens": 1234, "output_tokens": 56})
+        self.assertEqual(doc["prompt_tokens"], 1234)
+        self.assertEqual(doc["completion_tokens"], 56)
+        self.assertEqual(doc["total_tokens"], 1290)
+        self.assertEqual(doc["token_source"], "provider")
+        # 原始键名不能漏进文档，报表只认归一后的字段。
+        self.assertNotIn("input_tokens", doc)
+        self.assertNotIn("output_tokens", doc)
+
+    def test_partial_usage_falls_back_to_estimate(self):
+        # 只有 prompt 是真值：completion 用字符估算兜底，但整条不能标 provider
+        doc = self._doc(usage={"prompt_tokens": 700})
+        self.assertEqual(doc["prompt_tokens"], 700)
+        self.assertEqual(doc["completion_tokens"], 20)  # estimate_tokens(32)
+        self.assertEqual(doc["token_source"], "estimate")
+
+    def test_unusable_usage_values_fall_back_to_estimate(self):
+        doc = self._doc(usage={"prompt_tokens": "n/a",
+                               "completion_tokens": -5})
+        self.assertEqual(doc["prompt_tokens"], 100)
+        self.assertEqual(doc["completion_tokens"], 20)
+        self.assertEqual(doc["token_source"], "estimate")
+
+    def test_zero_provider_tokens_are_kept(self):
+        # 0 是合法用量（比如空输出），不能被当成「没拿到」而回退估算
+        doc = self._doc(usage={"prompt_tokens": 0, "completion_tokens": 0})
+        self.assertEqual(doc["prompt_tokens"], 0)
+        self.assertEqual(doc["completion_tokens"], 0)
+        self.assertEqual(doc["token_source"], "provider")
+
+    def test_missing_usage_with_stages_still_marks_estimate(self):
+        # 深度分析：传了 stages 就表示主动核对过来源，拿不到真值要明确标 estimate
+        doc = self._doc(stages={"data_ms": 10})
+        self.assertEqual(doc["token_source"], "estimate")
+        self.assertEqual(doc["prompt_tokens"], 100)
+
+    def test_legacy_call_writes_no_new_fields(self):
+        # 不传 usage/stages 的旧调用：文档结构与本次改动前一致
+        doc = self._doc()
+        for key in ("token_source", "stages", "usage",
+                    "input_tokens", "output_tokens"):
+            self.assertNotIn(key, doc)
+        self.assertEqual(doc["prompt_tokens"], 100)
+        self.assertEqual(doc["total_tokens"], 120)
+
+    # ── stages 过滤 / 截断 / 负数 ─────────────────────────────
+    def test_stages_filter_truncate_and_clamp(self):
+        doc = self._doc(stages={"data_ms": 12.9, "agents_ms": -5,
+                                "signal_ms": 7, "bogus": 999})
+        self.assertEqual(doc["stages"],
+                         {"data_ms": 12, "agents_ms": 0, "signal_ms": 7})
+        self.assertNotIn("bogus", doc["stages"])
+
+    def test_stages_none_values_are_omitted(self):
+        # None = 这一段确实没测到，不写字段；不要伪造成 0ms
+        doc = self._doc(stages={"data_ms": None, "agents_ms": 5,
+                                "signal_ms": None})
+        self.assertEqual(doc["stages"], {"agents_ms": 5})
+
+    def test_stages_empty_dict_writes_no_field(self):
+        doc = self._doc(stages={})
+        self.assertNotIn("stages", doc)
+        self.assertEqual(doc["token_source"], "estimate")
+
+    def test_extra_cannot_override_stages_and_token_source(self):
+        doc = self._doc(
+            usage={"prompt_tokens": 1, "completion_tokens": 2},
+            stages={"data_ms": 3},
+            extra={"stages": {"data_ms": 999},
+                   "token_source": "hacked"},
+        )
+        self.assertEqual(doc["stages"], {"data_ms": 3})
+        self.assertEqual(doc["token_source"], "provider")
+
+    def test_as_stages_rejects_non_dict(self):
+        for value in (None, 0, "data_ms=1", [("data_ms", 1)], {}):
+            self.assertEqual(llm_usage._as_stages(value), {})
+
+
 if __name__ == "__main__":
     unittest.main()

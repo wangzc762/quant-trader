@@ -43,15 +43,34 @@ def _row(date, **kw):
     return r
 
 
+def _pool_row(code, date, **kw):
+    """池快照用的行：code 自己指定，日期照样是 ISO 串。"""
+    r = {"kind": KIND, "code": code, "date": date, "buy_elg_amount": 1.0}
+    r.update(kw)
+    return r
+
+
 class _Cursor:
-    """够用的游标：sort / limit，limit 后可直接 list()。"""
+    """够用的游标：sort / limit，可 list()，limit() 后直接是 list。"""
 
     def __init__(self, rows):
         self.rows = list(rows)
+        self.sort_spec = None
 
-    def sort(self, field, direction=1):
-        self.rows.sort(key=lambda r: r.get(field) or "",
-                       reverse=(direction < 0))
+    def __iter__(self):
+        return iter(self.rows)
+
+    def sort(self, spec, direction=1):
+        """`sort("date", -1)` 与 `sort([("code", 1), ("date", 1)])` 都支持。
+
+        pymongo 的多键排序是「先按第一个键，相同再比第二个」：从次要键到主要
+        键逐键稳定排序即可复现。
+        """
+        keys = [(spec, direction)] if isinstance(spec, str) else list(spec)
+        self.sort_spec = spec
+        for field, direc in reversed(keys):
+            self.rows.sort(key=lambda r: r.get(field) or "",
+                           reverse=(direc < 0))
         return self
 
     def limit(self, n):
@@ -59,12 +78,13 @@ class _Cursor:
 
 
 class _Coll:
-    """只实现 get() 用到的语义：kind/code 过滤、date $lte、{"_id": 0} 投影。"""
+    """只实现被测代码用到的语义：kind/code（含 $in）过滤、date $lte、投影。"""
 
     def __init__(self, rows=(), error=None):
         self.rows = [dict(r) for r in rows]
         self.error = error
         self.find_calls = []
+        self.cursors = []
 
     def find(self, query=None, projection=None):
         q = dict(query or {})
@@ -74,13 +94,19 @@ class _Coll:
         rows = self.rows
         if q.get("kind"):
             rows = [r for r in rows if r.get("kind") == q["kind"]]
-        if q.get("code"):
-            rows = [r for r in rows if r.get("code") == q["code"]]
+        code = q.get("code")
+        if isinstance(code, dict) and "$in" in code:
+            wanted = set(code["$in"])
+            rows = [r for r in rows if r.get("code") in wanted]
+        elif code:
+            rows = [r for r in rows if r.get("code") == code]
         if isinstance(q.get("date"), dict) and "$lte" in q["date"]:
             rows = [r for r in rows if r["date"] <= q["date"]["$lte"]]
         if projection == {"_id": 0}:
             rows = [{k: v for k, v in r.items() if k != "_id"} for r in rows]
-        return _Cursor(rows)
+        cursor = _Cursor(rows)
+        self.cursors.append(cursor)
+        return cursor
 
     def bulk_write(self, ops, ordered=False):
         """save() 用；只有计数被读，所以按 upsert 次数记账即可。"""
@@ -113,12 +139,12 @@ class HistoricalPathTest(_CacheTest):
         self.assertIsNotNone(first)
         self.assertEqual(first["date"], "2026-07-30")
         self.assertEqual(len(coll.find_calls), 1, "第一次必须查库")
-        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 1})
+        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 1, "snapshot_codes": 0})
 
         second = ms.get(KIND, CODE, "2026-07-30")
         self.assertEqual(second, first)
         self.assertEqual(len(coll.find_calls), 1, "第二次不该再查库")
-        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 1})
+        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 1, "snapshot_codes": 0})
 
     def test_history_reads_whole_series_without_date_filter(self):
         """一次取回该标的全部行，而不是每次日期一条查询。"""
@@ -173,7 +199,7 @@ class LivePathTest(_CacheTest):
             self.assertIsNotNone(ms.get(KIND, CODE))
             self.assertIsNotNone(ms.get(KIND, CODE))
         self.assertEqual(len(coll.find_calls), 2, "实时路径每次都查库")
-        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 0},
+        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 0, "snapshot_codes": 0},
                          "实时路径不该动缓存计数")
         self.assertNotIn("date", coll.find_calls[0][0])
 
@@ -210,7 +236,7 @@ class TTLTest(_CacheTest):
             clock.time.return_value = 1000.0 + ms._ROWS_CACHE_TTL
             ms.get(KIND, CODE, "2026-07-30")
         self.assertEqual(len(coll.find_calls), 2, "到期后必须重新查库")
-        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 2})
+        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 2, "snapshot_codes": 0})
 
 
 class FailureTest(_CacheTest):
@@ -234,22 +260,22 @@ class ResetTest(_CacheTest):
         coll = self._coll([_row("2026-07-30")])
         ms.get(KIND, CODE, "2026-07-30")
         ms.get(KIND, CODE, "2026-07-30")
-        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 1})
+        self.assertEqual(ms.cache_stats(), {"hit": 1, "miss": 1, "snapshot_codes": 0})
 
         ms.reset_metrics_cache()
 
-        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 0})
+        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 0, "snapshot_codes": 0})
         self.assertEqual(len(ms._rows_cache), 0)
         self.assertIsNotNone(ms.get(KIND, CODE, "2026-07-30"), "清空后还能再填")
         self.assertEqual(len(coll.find_calls), 2)
-        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 1})
+        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 1, "snapshot_codes": 0})
 
     def test_cache_stats_returns_independent_copy(self):
         snapshot = ms.cache_stats()
         snapshot["hit"] = 999
         snapshot["new_key"] = 1
         current = ms.cache_stats()
-        self.assertEqual(current, {"hit": 0, "miss": 0})
+        self.assertEqual(current, {"hit": 0, "miss": 0, "snapshot_codes": 0})
         self.assertNotIn("new_key", current)
         self.assertIsNot(ms.cache_stats(), ms.cache_stats(), "每次返回新 dict")
 
@@ -312,6 +338,203 @@ class SaveInvalidationTest(_CacheTest):
         self.assertEqual(n, 1, "这笔写入应走到 bulk_write")
         self.assertEqual(ms.get(KIND, CODE, "2026-07-30")["date"], "2026-07-30",
                          "save 之后不能还读到旧行")
+
+
+class PreloadTest(_CacheTest):
+    """股票池快照：整池一次 find 取回，之后全部命中，不吃 TTL / LRU。
+
+    背景：277 只 / 3 年的回测里，193 只 ETF 会展开出数千个成分股 code，512 条
+    LRU 把池内标的（每只约 726 行）反复挤出重取，实测 miss=20470。快照按
+    「本次 universe」整体装入，命中路径与 LRU 共用 hit 计数。
+    """
+
+    def test_single_find_with_normalised_deduped_codes(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30"),
+                           _pool_row("000001", "2026-07-29")])
+
+        result = ms.preload(KIND, ["600519.SH", "000001", 600519, "600519"])
+
+        self.assertEqual(result, {"codes": 2, "rows": 2})
+        self.assertEqual(len(coll.find_calls), 1, "整池只发一次 find，不是逐只查")
+        query, projection = coll.find_calls[0]
+        self.assertEqual(query, {"kind": KIND,
+                                 "code": {"$in": ["600519", "000001"]}},
+                         "去重、保序、归一后再进 $in")
+        self.assertEqual(projection, {"_id": 0})
+        self.assertEqual(coll.cursors[0].sort_spec, [("code", 1), ("date", 1)])
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 2)
+
+    def test_get_after_preload_hits_snapshot_without_requery(self):
+        coll = self._coll([_pool_row("600519", "2026-07-28"),
+                           _pool_row("600519", "2026-07-30"),
+                           _pool_row("000001", "2026-07-30")])
+        ms.preload(KIND, ["600519", "000001"])
+
+        self.assertEqual(ms.get(KIND, "600519.SH", "2026-07-30")["date"], "2026-07-30")
+        self.assertEqual(ms.get(KIND, "600519", "2026-07-29")["date"], "2026-07-28",
+                         "bisect 仍按 date<=as_of 取最近一条")
+        self.assertIsNone(ms.get(KIND, "600519", "2026-09-30"), "gap 超限仍是 None")
+        self.assertEqual(ms.get(KIND, "000001", "2026-07-30")["date"], "2026-07-30")
+
+        self.assertEqual(len(coll.find_calls), 1, "快照命中一次都不该回库")
+        stats = ms.cache_stats()
+        self.assertEqual(stats["hit"], 4)
+        self.assertEqual(stats["miss"], 0, "命中快照不能记 miss")
+        self.assertEqual(len(ms._rows_cache), 0, "快照不占 LRU 的名额")
+
+    def test_snapshot_ignores_ttl(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30")])
+        clock = mock.MagicMock()
+        clock.time.return_value = 1000.0
+        with mock.patch.object(ms, "time", clock):
+            ms.preload(KIND, ["600519"])
+            clock.time.return_value = 1000.0 + ms._ROWS_CACHE_TTL * 10
+            self.assertEqual(ms.get(KIND, "600519", "2026-07-30")["date"],
+                             "2026-07-30")
+        self.assertEqual(len(coll.find_calls), 1)
+        self.assertEqual(ms.cache_stats()["miss"], 0)
+
+    def test_snapshot_is_not_evicted_by_lru_capacity(self):
+        codes = ["600519", "000001", "000002", "000003"]
+        self._coll([_pool_row(c, "2026-07-30") for c in codes])
+        with mock.patch.object(ms, "_ROWS_CACHE_MAX", 2):
+            ms.preload(KIND, codes)
+            for code in codes:
+                self.assertIsNotNone(ms.get(KIND, code, "2026-07-30"))
+        self.assertEqual(len(ms._rows_cache), 0, "桶都从快照来，LRU 里一条都没有")
+        self.assertEqual(len(ms._snapshot), 4, "快照不参与 512 条淘汰")
+
+    def test_preload_overwrites_previous_snapshot_for_same_key(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30", buy_elg_amount=1.0)])
+        ms.preload(KIND, ["600519"])
+        self.assertEqual(
+            ms.get(KIND, "600519", "2026-07-30")["buy_elg_amount"], 1.0)
+
+        # 库里数据变了（例如回填又跑了一遍），再预载必须覆盖同 key 的旧快照
+        coll.rows[:] = [_pool_row("600519", "2026-07-30", buy_elg_amount=2.0)]
+        ms.preload(KIND, ["600519"])
+
+        self.assertEqual(
+            ms.get(KIND, "600519", "2026-07-30")["buy_elg_amount"], 2.0)
+        self.assertEqual(len(coll.find_calls), 2)
+
+    def test_rows_ascending_and_capped_to_latest(self):
+        rows = [_pool_row("600519", f"2026-07-{d:02d}")
+                for d in (31, 29, 30, 27, 28)]
+        self._coll(rows)
+        with mock.patch.object(ms, "_ROWS_LIMIT", 3):
+            result = ms.preload(KIND, ["600519"])
+
+        self.assertEqual(result, {"codes": 1, "rows": 3})
+        self.assertEqual([r["date"] for r in ms._snapshot[(KIND, "600519")]],
+                         ["2026-07-29", "2026-07-30", "2026-07-31"],
+                         "只留最新的 _ROWS_LIMIT 行，且升序（bisect 要求）")
+
+    def test_empty_universe_does_not_query(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30")])
+        self.assertEqual(ms.preload(KIND, []), {"codes": 0, "rows": 0})
+        self.assertEqual(ms.preload(KIND, None), {"codes": 0, "rows": 0})
+        self.assertEqual(coll.find_calls, [], "空池不该发出 $in: [] 查询")
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 0)
+
+    def test_code_without_history_is_still_a_hit_not_a_requery(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30")])
+        self.assertEqual(ms.preload(KIND, ["600519", "000001"]),
+                         {"codes": 2, "rows": 1})
+        self.assertIsNone(ms.get(KIND, "000001", "2026-07-30"), "库里没数据就是 None")
+        self.assertEqual(len(coll.find_calls), 1, "空标的也由快照回答，不回库")
+        self.assertEqual(ms.cache_stats()["hit"], 1)
+
+    def test_snapshot_codes_counts_kind_and_code_pairs(self):
+        self._coll([_pool_row("600519", "2026-07-30"),
+                    _pool_row("000001", "2026-07-30")])
+        ms.preload(KIND, ["600519", "000001"])
+        ms.preload("index_flow", ["600519"])
+
+        stats = ms.cache_stats()
+        self.assertEqual(stats["snapshot_codes"], len(ms._snapshot))
+        self.assertEqual(stats["snapshot_codes"], 3, "(kind, code) 才算一个 key")
+
+
+class PreloadFailureTest(_CacheTest):
+    """预载失败只许降级，不许抛异常、不许写空快照。"""
+
+    def test_mongo_unavailable_returns_zero_and_lru_still_works(self):
+        coll = _Coll([_row("2026-07-30")])
+        answers = [None, coll]
+        with mock.patch.object(ms, "_coll", side_effect=lambda: answers.pop(0)):
+            self.assertEqual(ms.preload(KIND, [CODE]), {"codes": 0, "rows": 0})
+            self.assertEqual(ms.cache_stats()["snapshot_codes"], 0,
+                             "失败不能留下「这些标的没有历史」的空快照")
+            self.assertIsNotNone(ms.get(KIND, CODE, "2026-07-30"),
+                                 "预载失败后退回按需缓存路径")
+
+        self.assertEqual(len(coll.find_calls), 1)
+        self.assertEqual(ms.cache_stats()["miss"], 1)
+
+    def test_coll_factory_exception_is_swallowed(self):
+        with mock.patch.object(ms, "_coll", side_effect=RuntimeError("没有 db")):
+            self.assertEqual(ms.preload(KIND, ["600519"]), {"codes": 0, "rows": 0})
+        self.assertEqual(ms.cache_stats(), {"hit": 0, "miss": 0,
+                                            "snapshot_codes": 0})
+
+    def test_query_error_keeps_existing_snapshot(self):
+        self._coll([_pool_row("600519", "2026-07-30")])
+        ms.preload(KIND, ["600519"])
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 1)
+
+        bad = _Coll([], error=RuntimeError("mongo 抖了"))
+        with mock.patch.object(ms, "_coll", return_value=bad):
+            self.assertEqual(ms.preload(KIND, ["600519"]),
+                             {"codes": 0, "rows": 0})
+
+        self.assertEqual(len(bad.find_calls), 1)
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 1,
+                         "失败不能清掉已经装好的快照")
+        self.assertEqual(ms.get(KIND, "600519", "2026-07-30")["date"], "2026-07-30")
+
+
+class SnapshotInvalidationTest(_CacheTest):
+    """快照不吃 TTL，所以 save / _cache_drop / reset 必须显式让它失效。"""
+
+    def test_reset_clears_snapshot(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30")])
+        ms.preload(KIND, ["600519"])
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 1)
+
+        ms.reset_metrics_cache()
+
+        self.assertEqual(ms._snapshot, {})
+        self.assertEqual(ms.cache_stats(),
+                         {"hit": 0, "miss": 0, "snapshot_codes": 0})
+        self.assertIsNotNone(ms.get(KIND, "600519", "2026-07-30"))
+        self.assertEqual(len(coll.find_calls), 2, "清空后回到按需路径")
+
+    def test_cache_drop_removes_snapshot_entry(self):
+        coll = self._coll([_pool_row("600519", "2026-07-30")])
+        ms.preload(KIND, ["600519"])
+
+        ms._cache_drop(KIND, ["600519.SH"])          # 带后缀也要归一
+
+        self.assertNotIn((KIND, "600519"), ms._snapshot)
+        self.assertEqual(ms.cache_stats()["snapshot_codes"], 0)
+        self.assertIsNotNone(ms.get(KIND, "600519", "2026-07-30"))
+        self.assertEqual(len(coll.find_calls), 2)
+
+    def test_save_invalidates_snapshot(self):
+        coll = self._coll([_pool_row("600519", "2026-07-29")])
+        ms.preload(KIND, ["600519"])
+        self.assertEqual(ms.get(KIND, "600519", "2026-07-30")["date"], "2026-07-29")
+
+        coll.rows.append(_pool_row("600519", "2026-07-30"))
+        n = ms.save(KIND, [{"ts_code": "600519.SH", "trade_date": "20260730",
+                            "buy_elg_amount": 1.0}])
+
+        self.assertEqual(n, 1)
+        self.assertNotIn((KIND, "600519"), ms._snapshot,
+                         "save 之后快照不能留着旧行")
+        self.assertEqual(ms.get(KIND, "600519", "2026-07-30")["date"], "2026-07-30",
+                         "快照里的旧行不能复活")
 
 
 if __name__ == "__main__":

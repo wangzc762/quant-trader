@@ -134,40 +134,127 @@ _ROWS_LIMIT = 5000        # 单标的行数上限（约 20 年交易日），倒
                           # 一批：防止历史库异常膨胀时把整段读进内存。
 
 _rows_cache: "OrderedDict[tuple[str, str], tuple[list[dict], float]]" = OrderedDict()
-# 一把锁同时保护 _rows_cache 与 _cache_stats：两者都只在极短的临界区里改，
-# 且持锁期间不做任何 I/O，没有锁序问题。读库放在锁外，慢查询不会堵住命中。
+
+# ── 股票池快照 ──────────────────────────────────────────────────────────────
+# 512 条的 LRU 装得下「最近查过的一批标的」，装不下「本次回测的全部标的」：
+# 277 只 3 年回测里 193 只 ETF 会展开出数千个成分股 code，池内标的（每只约
+# 726 行）被反复挤出重取，实测 miss=20470。60 只插桩无淘汰时 miss 恰好等于
+# 唯一 key 数 —— 缓存本身没坏，只是容量不够。
+#
+# 快照按「本次回测的 universe」整体装入：`preload()` 一次 find({$in: codes})
+# 取回全部行、按 code 分好组，随后整段回测都是内存命中。它刻意不受 TTL 与
+# LRU 约束（那正是它存在的理由），正确性交给 `reset_metrics_cache()` 与
+# `_cache_drop()` 保证 —— 写库之后必须让快照一起失效，否则 save → get 复查
+# 会读到写之前的旧行。
+_snapshot: "dict[tuple[str, str], list[dict]]" = {}
+
+# 一把锁同时保护 _rows_cache、_snapshot 与 _cache_stats：三者都只在极短的
+# 临界区里改，且持锁期间不做任何 I/O，没有锁序问题。读库放在锁外，慢查询
+# 不会堵住命中。
 _cache_lock = threading.Lock()
 _cache_stats = {"hit": 0, "miss": 0}
 
 
 def cache_stats() -> dict:
-    """历史行缓存的计数快照（副本）。键：hit（命中）、miss（回库）。"""
+    """历史行缓存的计数快照（副本）。
+
+    键：hit（命中）、miss（回库）、snapshot_codes（快照里的标的数）。
+    hit/miss 的口径不变：快照命中同样记一次 hit，不回库。
+    """
     with _cache_lock:
-        return dict(_cache_stats)
+        stats = dict(_cache_stats)
+        stats["snapshot_codes"] = len(_snapshot)
+        return stats
 
 
 def reset_metrics_cache() -> None:
-    """清空历史行缓存并把计数归零。"""
+    """清空历史行缓存与股票池快照，并把计数归零。"""
     with _cache_lock:
         _rows_cache.clear()
+        _snapshot.clear()
         _cache_stats["hit"] = 0
         _cache_stats["miss"] = 0
 
 
 def _cache_drop(kind: str, codes) -> None:
-    """写库之后让这些标的的历史行缓存失效。
+    """写库之后让这些标的的历史行缓存与快照失效。
 
     不失效的话「save 之后立刻 get」会读到写之前的那份（最多 TTL 那么久）。
     回填正是 save → 再用 get 复查的循环，而 get 的 gap 判定又完全依赖读到的
-    行，读到旧行会把刚写进去的那天当成「还没有」。
+    行，读到旧行会把刚写进去的那天当成「还没有」。快照不吃 TTL，漏删的话
+    旧行会一直复活到下一次 reset 为止。
     """
     with _cache_lock:
         for code in codes:
-            _rows_cache.pop((kind, code), None)
+            key = (kind, _norm_code(code))
+            _rows_cache.pop(key, None)
+            _snapshot.pop(key, None)
+
+
+def preload(kind: str, codes, coll=None) -> dict:
+    """把股票池的历史行一次取回，按 code 分组写进快照。
+
+    与 `_rows_for()` 的「查一只、缓一只」不同，这里假定「这次要用的就是这些
+    标的」：一条 `find({"kind": kind, "code": {"$in": ...}})` 取回全部行，按
+    code 分组后放进 `_snapshot`；之后 `_rows_for()` 对每个 code 都直接命中，
+    既不会再回库，也不会被 LRU 挤掉。
+
+    - codes 先按 `_norm_code()` 归一、去重（保持首次出现的顺序）；
+    - 每只标的最多留 `_ROWS_LIMIT` 行，且与按需路径同口径只留最新的那批；
+      行按 date 升序（`get()` 的 bisect 要求升序）；
+    - 查库异常 / Mongo 不可用（`_coll()` 返回 None 或抛异常）时返回全 0，
+      **不抛异常也不写快照** —— 一次连接抖动不能被当成「这些标的没有历史」，
+      否则整段回测会静默地少掉它们；
+    - 查库在锁外，写快照在锁内一次完成：慢查询不堵命中，也没有半截状态。
+
+    返回 `{"codes": 标的数, "rows": 行数}`。库里没有数据的标的也会占一个 key
+    （空列表）—— 这样 `get()` 对它同样是一次命中，而不是每查一次回一次库。
+    """
+    normed: list[str] = []
+    seen: set[str] = set()
+    for code in codes or ():
+        text = _norm_code(code)
+        if text in seen:
+            continue
+        seen.add(text)
+        normed.append(text)
+    if not normed:
+        return {"codes": 0, "rows": 0}
+
+    try:
+        c = coll if coll is not None else _coll()
+        if c is None:
+            return {"codes": 0, "rows": 0}
+        rows = list(c.find({"kind": kind, "code": {"$in": normed}}, {"_id": 0})
+                    .sort([("code", 1), ("date", 1)]))
+    except Exception as e:
+        logger.debug("预载 daily_metrics 失败 %s: %s", kind, e)
+        return {"codes": 0, "rows": 0}
+
+    grouped: dict[str, list[dict]] = {code: [] for code in normed}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        bucket = grouped.get(_norm_code(row.get("code") or ""))
+        if bucket is not None:              # 只收本次点名的标的
+            bucket.append(row)
+
+    total = 0
+    for bucket in grouped.values():
+        # 与 `_rows_for()` 一样，不信任库里/驱动返回的顺序。
+        bucket.sort(key=lambda r: _norm_date(r.get("date")))
+        if len(bucket) > _ROWS_LIMIT:
+            del bucket[:-_ROWS_LIMIT]       # 只留最新的，与按需路径同口径
+        total += len(bucket)
+
+    with _cache_lock:
+        for code, bucket in grouped.items():
+            _snapshot[(kind, code)] = bucket
+    return {"codes": len(grouped), "rows": total}
 
 
 def _rows_for(kind: str, code: str, coll=None) -> list[dict]:
-    """某标的的全部历史行，按 date 升序；进程内缓存（TTL + 容量上限）。
+    """某标的的全部历史行，按 date 升序；先快照、后 LRU（TTL + 容量上限）。
 
     投影 {"_id": 0}：ObjectId 不该跟着数据进业务层。
     查询失败返回 [] 且**不写缓存** —— 一次 Mongo 抖动不能被当成「这只标的
@@ -178,6 +265,11 @@ def _rows_for(kind: str, code: str, coll=None) -> list[dict]:
     key = (kind, _norm_code(code))
     now = time.time()
     with _cache_lock:
+        snap = _snapshot.get(key)
+        if snap is not None:
+            # 快照是整池预载的：不吃 TTL、不参与 LRU，命中就记一次 hit。
+            _cache_stats["hit"] += 1
+            return snap
         ent = _rows_cache.get(key)
         if ent is not None and now - ent[1] < _ROWS_CACHE_TTL:
             _rows_cache.move_to_end(key)
