@@ -214,6 +214,15 @@ class StageSecondsTest(unittest.TestCase):
         self.assertTrue(saved)
         self.assertNotIn("stage_seconds", saved[0]["summary"])
 
+    # 真实评分函数也回填 timing（run_screening 的 prewarm 就取这一份，不另计时）
+    def test_real_scoring_reports_timing(self):
+        timing = {}
+        screener._apply_qbot_strategy_scores(pd.DataFrame(), 5, timing=timing)
+        self.assertIn("wall_s", timing)
+        self.assertIsNone(timing["prewarm_s"], "空池没预热，不能编一个 0 墙钟")
+        self.assertIn("eval_wall_s", timing)
+        self.assertEqual(screener._prewarm_seconds_from_scoring(timing), 0.0)
+
     # ⑥ 纯观测：新代码（helper + 整轮选股）不建连接，封死 socket 也照跑
     def test_stage_timing_adds_no_network(self):
         with mock.patch("socket.socket",

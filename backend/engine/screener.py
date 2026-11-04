@@ -526,7 +526,8 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
                     max_per_theme, theme_dedup["replaced"])
     # 阶段耗时：只在真正产出候选的这条路径上写（零候选/异常路径没有完整的四段，
-    # 写进去就是半个键）。total 是进入 run_screening 到落库前的墙钟。
+    # 写进去就是半个键）。total 是进入 run_screening 到落库前的墙钟，不含这次
+    # 写入本身 —— 耗时数字要随这次写入带出去，没法把自己算进去。
     stage_times["total"] = round(time.monotonic() - stage_t0, 3)
     summary["stage_seconds"] = _stage_seconds_summary(stage_times)
     _log_stage_seconds(summary["stage_seconds"])
