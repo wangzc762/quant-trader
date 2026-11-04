@@ -78,9 +78,11 @@ import re
 import sys
 from datetime import datetime
 
-# 只复用纯函数与过滤口径常量；本脚本不 import 回测引擎。
+# 只复用纯函数与过滤口径常量；本脚本不 import 回测引擎（只有预载那一步会
+# 延迟 import `metrics_store`，`--help`/参数校验/纯函数测试都不碰数据库）。
 from backend.scripts.backtest_pool import (
     FILTER_TYPES,
+    PRELOAD_KIND,
     filter_by_type,
     read_codes_file,
 )
@@ -406,9 +408,62 @@ def _csv_row(row: dict) -> dict:
 
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
+# 同一张网格里各格只改风控/换仓参数，`universe` 是同一份 —— 记下「已经进过
+# 快照的 codes 批次」，整张网格就只查一次 `$in`（默认 8 格，多轴也不过几十格）。
+# 键用 tuple（list 不可哈希）；顺序即 universe 顺序，顺序不同算不同批次，最坏
+# 情况是多查一次，不会出错。
+_preloaded_batches: set[tuple[str, ...]] = set()
+
+
+def _reset_preload_cache() -> None:
+    """清空「已预载批次」记录；每次 `main()` 开跑前调用一次。
+
+    这个集合是进程级的，快照却是 `metrics_store.reset_metrics_cache()` 说清就清
+    的：不清集合，同一进程里第二次调 `main()`（脚本内复用、单测连跑）就会以为
+    「这批早预载过了」，整段回测退回按需缓存 —— 正好是这次要消灭的 miss。
+    """
+    _preloaded_batches.clear()
+
+
+def _preload_metrics(codes) -> dict:
+    """把本格 universe 的资金流历史行一次取进 `metrics_store` 的池快照。
+
+    延迟 import 的理由同 `_run_cell()`：`--help`、参数校验和纯函数测试都不该
+    因为多了预载入口去拉起引擎侧模块。`preload()` 自己承诺不抛（Mongo 不可用
+    或查询异常都返回全 0），但预载只是**加速手段**，这里再兜一层：任何异常都
+    退回按需缓存，绝不让一格回测因为「省时间的那步」失败。
+    """
+    from backend.engine import metrics_store
+
+    try:
+        result = metrics_store.preload(PRELOAD_KIND, codes)
+    except Exception as exc:                    # noqa: BLE001 - 预载失败不影响结果
+        logger.debug("指标预载失败，退回按需缓存：%s", exc)
+        return {"codes": 0, "rows": 0}
+    logger.debug("指标预载完成：%r", result)
+    return result
+
+
 def _run_cell(config: dict, task_id: str) -> dict:
-    """唯一的引擎入口：延迟 import，测试在这一层打桩就不用碰 Mongo/行情库。"""
+    """唯一的引擎入口：先把本格 universe 预载进快照，再构造引擎并跑。
+
+    延迟 import 只为让测试能在这一层打桩、`--help` 不拉引擎依赖；真正的不变量是
+    「预载在 `BacktestEngine(config)` 之前」：放在这一层（而不是 `main()` 的循环
+    外）它贴着引擎构造点，任何一次构造之前这格的 `universe` 都已在快照里，以后
+    有人绕开 `main()` 直接调 `_run_cell()` 也成立。各格共用同一批 codes，去重后
+    整张网格仍只预载一次（`--limit` / `--sample-*` 在 `main()` 里已经落到
+    `base_config["universe"]`，这里拿到的就是实际要跑的那批）。
+    """
     from backend.engine.backtest import BacktestEngine
+
+    universe = [str(code) for code in (config.get("universe") or ())]
+    batch = tuple(universe)
+    if universe and batch not in _preloaded_batches:
+        # 先记再查：预载失败也不该在后面每一格里重试（每次都要等一次连接超时）。
+        _preloaded_batches.add(batch)
+        result = _preload_metrics(universe) or {}
+        logger.info("指标预载 %s：codes=%s rows=%s", PRELOAD_KIND,
+                    result.get("codes"), result.get("rows"))
 
     return BacktestEngine(config).run(task_id)
 
@@ -619,6 +674,9 @@ def main(argv: list[str] | None = None) -> int:
         "sample_size": int(args.sample_size),
         "sample_seed": int(args.sample_seed),
     }
+
+    # 「一张网格 = 一次 main()」：去重集合跟着一次运行走（原因见 _reset_preload_cache）。
+    _reset_preload_cache()
 
     rows: list[dict] = []
     failed = 0

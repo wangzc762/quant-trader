@@ -50,6 +50,27 @@ def _run_cli(argv):
     return rc, out.getvalue(), err.getvalue()
 
 
+# `metrics_store.preload()` 的返回值形状：codes = 装进快照的代码数，rows = 行数。
+PRELOAD_RESULT = {"codes": 2, "rows": 726}
+
+
+def _install_preload(case, *, result=None, side_effect=None):
+    """把 `metrics_store.preload` 打桩成不查库的假实现。
+
+    预载是回测脚本里唯一会真走 `_coll()`（Mongo）的入口，所以凡是会跑到
+    `_run_cell()` 的用例都必须先打这一层。默认返回值与真实现同形状
+    （`{"codes": N, "rows": M}`）；`side_effect` 用来模拟查库异常。
+    """
+    patcher = mock.patch(
+        "backend.engine.metrics_store.preload",
+        return_value=dict(PRELOAD_RESULT) if result is None else result,
+        side_effect=side_effect,
+    )
+    mocked = patcher.start()
+    case.addCleanup(patcher.stop)
+    return mocked
+
+
 def _install_engine(case, result_for, calls=None):
     """把 `backend.engine.backtest.BacktestEngine` 换成不触库的假引擎。
 
@@ -85,6 +106,8 @@ def _metrics_for_sweep(task_id):
 class _SweepTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-sweep-")
+        # 子类都可能真的跑到 `_run_cell()`：预载必须打桩，CLI 用例不能连 Mongo。
+        self.preload_mock = _install_preload(self)
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -926,6 +949,107 @@ class SampleHelpTest(unittest.TestCase):
         self.assertIn("这不是抽样器", text)
         self.assertIn("sorted", text)
         self.assertIn("random.Random(seed).sample", text)
+
+
+class PreloadBeforeEngineTest(_SweepTempDirCase):
+    """`_run_cell()` 先把本格 universe 预载进快照，再构造引擎。
+
+    预载落在引擎调用点（而不是 `main()` 循环外），所以顺序保证可以直接在这一层
+    断言：任何一次 `BacktestEngine(config)` 之前，这格的行已经在快照里；同时同一
+    张网格共用一批 codes，去重后整张网格只预载一次。
+    """
+
+    def _argv(self, *extra, codes=("600519", "000858")):
+        return ["--codes-file", self.codes_file(codes), "--quiet", *extra]
+
+    def test_preload_happens_before_engine_construction(self):
+        events = []
+
+        class OrderEngine:
+            def __init__(self, config):
+                events.append(("engine", list(config["universe"])))
+                self.config = config
+
+            def run(self, task_id):
+                events.append(("run", task_id))
+                return _done({})
+
+        self.preload_mock.side_effect = lambda kind, codes: (
+            events.append(("preload", kind, list(codes))),
+            {"codes": len(list(codes)), "rows": 726})[1]
+
+        with mock.patch("backend.engine.backtest.BacktestEngine", OrderEngine):
+            rc, _, err = _run_cli(self._argv(
+                "--max-stocks", "3,5", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([event[0] for event in events],
+                         ["preload", "engine", "run", "engine", "run"])
+        self.assertEqual(events[0], ("preload", "fund_flow", ["600519", "000858"]))
+        self.assertEqual(events[1], ("engine", ["600519", "000858"]))
+
+    def test_preload_kind_matches_pool_contract(self):
+        self.assertEqual(sweep.PRELOAD_KIND, "fund_flow")
+
+    def test_preload_called_once_for_the_whole_grid(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli(self._argv(
+            "--max-stocks", "3,5", "--top-n", "2,3", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 4)              # 4 格都跑了
+        self.assertEqual(self.preload_mock.call_count, 1)
+        self.assertEqual(self.preload_mock.call_args.args,
+                         ("fund_flow", ["600519", "000858"]))
+
+    def test_preload_gets_the_truncated_universe(self):
+        """`--limit` / `--sample-*` 之后的实际 universe 才是预载对象。"""
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli(self._argv(
+            "--limit", "1", "--max-stocks", "3", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.preload_mock.call_args.args,
+                         ("fund_flow", ["600519"]))
+
+    def test_preload_failure_does_not_fail_the_cell(self):
+        self.preload_mock.side_effect = RuntimeError("mongo down")
+        calls = []
+        _install_engine(self, lambda task_id: _done({"total_return": 5.0}), calls)
+
+        rc, out, err = _run_cli(self._argv(
+            "--max-stocks", "3", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1)              # 引擎照跑，格子不出错
+        self.assertIn("ret=+5.00", out)
+        self.assertEqual(self.preload_mock.call_count, 1)
+
+    def test_preload_zero_result_does_not_fail_the_cell(self):
+        self.preload_mock.return_value = {"codes": 0, "rows": 0}
+        calls = []
+        _install_engine(self, lambda task_id: _done({"total_return": 5.0}), calls)
+
+        rc, out, err = _run_cli(self._argv(
+            "--max-stocks", "3", "--top-n", "2", "--hold-days", "0"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("ret=+5.00", out)
+
+    def test_second_main_in_same_process_preloads_again(self):
+        """两次 `main()` 之间快照可能被 reset，去重集合必须跟着一次运行清零。"""
+        _install_engine(self, lambda task_id: _done({}))
+
+        for _ in range(2):
+            rc, _, err = _run_cli(self._argv(
+                "--max-stocks", "3", "--top-n", "2", "--hold-days", "0"))
+            self.assertEqual(rc, 0, err)
+
+        self.assertEqual(self.preload_mock.call_count, 2)
 
 
 if __name__ == "__main__":

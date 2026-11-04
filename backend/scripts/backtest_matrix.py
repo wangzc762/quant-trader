@@ -13,6 +13,9 @@
   `parse_worker_output` 是纯函数：不触库、不 import 回测引擎，单测直接调；
 - 引擎只在 worker 的 `_run_backtest()` 里延迟 import —— 主进程完全不知道
   pandas/akshare 的存在，`--help` 与参数校验也就不会拉起重依赖；
+- 每个 worker 在自己进程内、构造引擎前用 `_preload_metrics()` 预载**本格**
+  universe 的资金流历史行；父进程不预载 —— `metrics_store` 的快照是进程内
+  字典，父进程预载对子进程无效；
 - 代码清单读取、类型过滤与 orders 指纹直接复用 `backtest_pool.read_codes_file` /
   `backtest_pool.filter_by_type` / `backtest_repeat.hash_orders`，口径与其它
   脚本一致，不复制实现。
@@ -69,6 +72,7 @@ from backend.scripts.backtest_pool import (
     DEFAULT_START,
     DEFAULT_TOP_N,
     FILTER_TYPES,
+    PRELOAD_KIND,
     filter_by_type,
     read_codes_file,
 )
@@ -340,6 +344,27 @@ def parse_worker_output(stdout) -> dict:
 
 # ── 子进程：单格执行（worker 模式） ────────────────────────────────────────
 
+def _preload_metrics(codes) -> dict:
+    """把一个格子的 universe 资金流历史行取进本 worker 进程的池快照。
+
+    必须在子进程里调：`metrics_store._snapshot` 是**进程内**字典，父进程预载
+    不会被 `subprocess` 起来的 worker 继承（这里也不用 fork/multiprocessing，
+    理由见模块 docstring）。延迟 import 的理由同 `_run_backtest()`。
+
+    `preload()` 自己承诺不抛异常，但预载只是加速手段 —— 这里再兜一层，
+    异常一律降级为按需缓存，不能让「省时间的那步」把整格判成失败。
+    """
+    from backend.engine import metrics_store
+
+    try:
+        result = metrics_store.preload(PRELOAD_KIND, codes)
+    except Exception as exc:                    # noqa: BLE001 - 预载失败不影响结果
+        logger.debug("指标预载失败，退回按需缓存：%s", exc)
+        return {"codes": 0, "rows": 0}
+    logger.debug("指标预载完成：%r", result)
+    return result
+
+
 def _run_backtest(config: dict, task_id: str) -> dict:
     """唯一的引擎入口：延迟 import，测试/worker 之外不会拉起 Mongo/行情库。"""
     from backend.engine.backtest import BacktestEngine
@@ -417,6 +442,9 @@ def _worker_main(payload_text=None, payload_path=None) -> int:
     started = time.monotonic()
     try:
         config = build_config(cell, universe, cash)
+        # 预载用 `build_config()` 归一后的 universe，保证和引擎拿到的 codes
+        # 是同一份（本格真实标的，而非父进程的全量清单或别的格子）。
+        _preload_metrics(config["universe"])
         result = _run_backtest(config, _task_id(cell))
         record = _worker_record(cell, result, time.monotonic() - started)
     except Exception as exc:                    # noqa: BLE001 - 必须原样报出来

@@ -72,6 +72,27 @@ def _run_cli(argv):
     return rc, out.getvalue(), err.getvalue()
 
 
+# `metrics_store.preload()` 的返回值形状：codes = 装进快照的代码数，rows = 行数。
+PRELOAD_RESULT = {"codes": len(CODES), "rows": 1200}
+
+
+def _install_preload(case, *, result=None, side_effect=None):
+    """把 `metrics_store.preload` 打桩成不查库的假实现。
+
+    预载是基准脚本里唯一会真走 `_coll()`（Mongo）的入口：只要用例真的跑到
+    `build_config()` 之后（也就是会构造引擎），就必须先打这一层。默认返回值与
+    真实现同形状（`{"codes": N, "rows": M}`）；`side_effect` 用来模拟查库异常。
+    """
+    patcher = mock.patch(
+        "backend.engine.metrics_store.preload",
+        return_value=dict(PRELOAD_RESULT) if result is None else result,
+        side_effect=side_effect,
+    )
+    mocked = patcher.start()
+    case.addCleanup(patcher.stop)
+    return mocked
+
+
 @contextmanager
 def _patched_engine(result=None, *, side_effect=None, stats=None):
     """打桩引擎构造器 + 缓存统计/清理，产出 (引擎类, cache_stats, reset) 三个 mock。
@@ -93,6 +114,8 @@ def _patched_engine(result=None, *, side_effect=None, stats=None):
 class _BenchTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-bench-")
+        # 子类都可能真的跑到 `build_config()` 之后：预载必须打桩，不能连 Mongo。
+        self.preload_mock = _install_preload(self)
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -648,6 +671,71 @@ class MainTest(_BenchTempDirCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(out.strip().splitlines()), 3)
         self.assertIn("ncalls", err)
+
+
+class PreloadTest(_BenchTempDirCase):
+    """快照预载：计时循环之前一次，`--repeat` 共用，失败不影响基准。"""
+
+    def test_preload_happens_before_engine_construction(self):
+        events = []
+        self.preload_mock.side_effect = lambda kind, codes: (
+            events.append(("preload", kind, list(codes))),
+            {"codes": len(list(codes)), "rows": 1200})[1]
+
+        with _patched_engine(_result()) as (engine_cls, _, _):
+            # 引擎构造也记一笔：预载必须排在它前面（否则查库时间落进 wall_s）。
+            engine_cls.side_effect = lambda config: (
+                events.append(("engine",)), engine_cls.return_value)[1]
+            rc, _, err = _run_cli(self.argv("--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([event[0] for event in events], ["preload", "engine"])
+        self.assertEqual(events[0], ("preload", "fund_flow", CODES))
+
+    def test_preload_kind_matches_pool_contract(self):
+        self.assertEqual(bench.PRELOAD_KIND, "fund_flow")
+
+    def test_preload_receives_the_benchmark_universe(self):
+        with _patched_engine(_result()):
+            rc, _, err = _run_cli(self.argv("--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.preload_mock.call_count, 1)
+        self.assertEqual(self.preload_mock.call_args.args, ("fund_flow", CODES))
+
+    def test_repeat_preloads_once_for_the_shared_universe(self):
+        with _patched_engine(_result()) as (engine_cls, _, _):
+            rc, _, err = _run_cli(self.argv("--repeat", "3", "--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(engine_cls.call_count, 3)   # 三轮都跑了
+        self.assertEqual(self.preload_mock.call_count, 1)
+
+    def test_preload_uses_universe_after_limit(self):
+        with _patched_engine(_result()):
+            rc, _, err = _run_cli(self.argv("--limit", "2", "--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.preload_mock.call_args.args,
+                         ("fund_flow", CODES[:2]))
+
+    def test_preload_exception_does_not_fail_the_benchmark(self):
+        self.preload_mock.side_effect = RuntimeError("mongo down")
+        with _patched_engine(_result()) as (engine_cls, _, _):
+            rc, out, err = _run_cli(self.argv("--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(engine_cls.call_count, 1)
+        self.assertIn("ret=+19.76%", out)
+
+    def test_preload_zero_result_does_not_fail_the_benchmark(self):
+        self.preload_mock.return_value = {"codes": 0, "rows": 0}
+        with _patched_engine(_result()) as (engine_cls, _, _):
+            rc, out, err = _run_cli(self.argv("--quiet"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(engine_cls.call_count, 1)
+        self.assertIn("ret=+19.76%", out)
 
 
 if __name__ == "__main__":

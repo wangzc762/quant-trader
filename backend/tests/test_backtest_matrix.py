@@ -105,6 +105,14 @@ class _MatrixTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-matrix-")
 
+        # worker 路径的 `_preload_metrics()` 会去问真 Mongo；用例统一打桩，
+        # 免得装了 pymongo 的机器上跑单测时意外连库。需要看调用细节的用例
+        # 在自己的作用域里再 patch 一次即可（内层覆盖外层）。
+        preload = mock.patch("backend.engine.metrics_store.preload",
+                             return_value={"codes": len(CODES), "rows": 2})
+        preload.start()
+        self.addCleanup(preload.stop)
+
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -402,6 +410,49 @@ class WorkerModeTest(_MatrixTempDirCase):
         self.assertEqual(record["orders_sha1"], matrix.hash_orders(ORDERS))
         self.assertIsInstance(record["sec"], float)
 
+    def test_worker_preloads_cell_universe_before_engine(self):
+        path = self.path("payload.json")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(self.payload(), fh)
+        order = []
+
+        def fake_preload(kind, codes):
+            order.append(("preload", kind, list(codes)))
+            return {"codes": len(codes), "rows": 726}
+
+        def fake_run(config, task_id):
+            order.append(("engine", list(config["universe"])))
+            return {"status": "done", "metrics": {"total_return": 1.5},
+                    "orders": ORDERS}
+
+        with mock.patch("backend.engine.metrics_store.preload",
+                        side_effect=fake_preload) as preload, \
+                mock.patch.object(matrix, "_run_backtest", side_effect=fake_run):
+            rc, out, err = _run_cli(["--worker", "--payload", path])
+
+        self.assertEqual(rc, 0, err)
+        # worker 在自己进程里、构造引擎前预载该格 payload 的 universe。
+        self.assertEqual(preload.call_args, mock.call("fund_flow", CODES))
+        self.assertEqual([step[0] for step in order], ["preload", "engine"])
+        self.assertEqual(matrix.parse_worker_output(out)["metrics"]["total_return"],
+                         1.5)
+
+    def test_worker_preload_failure_still_emits_result(self):
+        fake = {"status": "done", "metrics": {"total_return": 1.5},
+                "orders": ORDERS}
+
+        with mock.patch("backend.engine.metrics_store.preload",
+                        side_effect=RuntimeError("mongo down")), \
+                mock.patch.object(matrix, "_run_backtest", return_value=fake):
+            rc, out, err = _run_cli(
+                ["--worker-json", json.dumps(self.payload())])
+
+        # 预载只是加速：失败静默退回按需缓存，格子照样成功。
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(matrix.parse_worker_output(out)["metrics"]["total_return"],
+                         1.5)
+        self.assertNotIn("Traceback", err)
+
     def test_worker_engine_status_error_returns_1_with_error_line(self):
         fake = {"status": "error", "error": "无交易日数据"}
 
@@ -520,6 +571,18 @@ class MatrixCliTest(_MatrixTempDirCase):
         # 子进程必须以仓库根为 cwd，否则 `-m backend...` 找不到包。
         self.assertEqual(run.call_args.kwargs["cwd"], str(matrix.REPO_ROOT))
         self.assertEqual(run.call_args.kwargs["timeout"], matrix.DEFAULT_TIMEOUT)
+
+    def test_parent_process_does_not_preload(self):
+        # 快照是进程内字典：父进程预载不会被子进程继承，只会白跑一次查询。
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run",
+                        side_effect=_fake_success()) as run, \
+                mock.patch("backend.engine.metrics_store.preload") as preload:
+            rc, _, err = _run_cli(self.argv(
+                "--max-stocks", "5", "--workers", "1"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(run.call_count, 1)
+        preload.assert_not_called()
 
     def test_out_json_structure_and_window_prefix(self):
         target = self.path(os.path.join("nested", "matrix.json"))

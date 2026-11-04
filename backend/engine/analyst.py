@@ -1,6 +1,7 @@
 """生成结构化交易信号：深度分析（TradingAgents-CN 多智能体）+ 快速巡检。"""
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -18,8 +19,14 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
                 error: Optional[str] = None,
                 prompt_sections: Optional[dict] = None,
                 usage: Optional[dict] = None,
-                stages: Optional[dict] = None) -> None:
-    """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。"""
+                stages: Optional[dict] = None,
+                extra: Optional[dict] = None) -> None:
+    """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。
+
+    ``extra`` 原样透传给 ``llm_usage.record``：它的键会被**平铺**进落库文档
+    （`doc[key] = value`，不嵌套一层 ``extra``），值为 ``None`` 的键由 record
+    丢弃。本函数不加工，避免两处口径分叉。
+    """
     try:
         from backend.engine import llm_usage
         llm_usage.record(
@@ -28,10 +35,90 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
             prompt_chars=int(prompt_chars), completion_chars=int(completion_chars),
             ok=bool(ok), error=(str(error)[:200] if error else None),
             prompt_sections=prompt_sections,
-            usage=usage, stages=stages,
+            usage=usage, stages=stages, extra=extra,
         )
     except Exception as e:  # pragma: no cover - 计量是旁路
         logger.debug("[llm_usage] 记录失败: %s", e)
+
+
+# 节点耗时摘要的体积上限：只留最慢的 5 个节点。整条 deep_signal 记录本来就
+# 很小，没必要把 TradingAgents 的几十个节点原样搬进 token_usage。
+_AGENT_TIMING_TOP_N = 5
+
+# TradingAgents ``performance_metrics.category_timings`` 的固定六个类别。
+# 按这个顺序输出，台账前后两次可直接对比；未来新增的类别不写（字段口径稳定）。
+_AGENT_TIMING_CATEGORIES = ("analyst_team", "tool_calls", "message_clearing",
+                            "research_team", "trading_team", "other")
+
+
+def _agent_timing(pm: Optional[dict]) -> Optional[dict]:
+    """把 ``performance_metrics`` 压成可落库的节点耗时摘要（<1KB）。
+
+    ``analyze_stock`` 的 agents 段实测 371s（占深度分析 95%），但原来只记一个
+    总数，看不出钱花在哪个节点。TradingAgents 在 ``final_state`` 的
+    ``performance_metrics`` 里已经按节点/类别分好了，这里只做压缩，不重算。
+
+    返回值::
+
+        {"total_s": 371.23, "nodes": 9,
+         "top": [{"node": "Trader", "s": 152.4}, ...],   # 最多 5 个
+         "category_pct": {"analyst_team": 41.2, ...}}     # 只含出现的类别
+
+    边界（都是为了「计量是旁路」：坏数据只能少记，不能抛）：
+    - ``pm`` 非 dict 或空 dict → ``None``，调用方据此不写字段；
+    - ``node_timings`` 非 dict / 空 → ``top`` 为空列表；
+    - 节点耗时不是数字（bool / 字符串 / None / NaN）→ 跳过该节点；
+    - ``node_count`` 缺失或非法 → 退回「有效节点数」；
+    - ``total_time`` 缺失或非法 → 退回节点耗时之和（仍是实测值）；都没有则 0；
+    - ``category_timings`` 里某类缺失 / 非 dict / ``percentage`` 非数值 → 跳过该类。
+
+    ``round`` 用 Python 内置（两位/一位小数），这里只做展示，不参与任何计算。
+    """
+    if not isinstance(pm, dict) or not pm:
+        return None
+
+    def _seconds(value) -> Optional[float]:
+        """只认有限实数：bool 是 int 子类，必须单独排除。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    node_timings = pm.get("node_timings")
+    node_seconds: list[tuple[str, float]] = []
+    if isinstance(node_timings, dict):
+        for name, value in node_timings.items():
+            sec = _seconds(value)
+            if sec is None:
+                continue
+            node_seconds.append((str(name), sec))
+    # 秒降序；同秒按节点名升序 —— 平票时顺序也稳定，便于跨天 diff。
+    node_seconds.sort(key=lambda item: (-item[1], item[0]))
+    top = [{"node": name, "s": round(sec, 2)}
+           for name, sec in node_seconds[:_AGENT_TIMING_TOP_N]]
+
+    total_s = _seconds(pm.get("total_time"))
+    if total_s is None:
+        total_s = sum(sec for _name, sec in node_seconds) if node_seconds else 0.0
+
+    node_count = _seconds(pm.get("node_count"))
+    nodes = (len(node_seconds) if node_count is None
+             else max(0, int(node_count)))
+
+    category_pct: dict[str, float] = {}
+    category_timings = pm.get("category_timings")
+    if isinstance(category_timings, dict):
+        for key in _AGENT_TIMING_CATEGORIES:
+            bucket = category_timings.get(key)
+            if not isinstance(bucket, dict):
+                continue
+            pct = _seconds(bucket.get("percentage"))
+            if pct is None:
+                continue
+            category_pct[key] = round(pct, 1)
+
+    return {"total_s": round(total_s, 2), "nodes": nodes,
+            "top": top, "category_pct": category_pct}
 
 
 # OpenAI 兼容厂商列表（用 custom_openai 路由）
@@ -141,6 +228,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     _signal_ms = 0
     _agents_t0 = None
     _signal_t0 = None
+    pm = None      # TradingAgents 的 performance_metrics，propagate 成功后才可能有
 
     try:
         try:
@@ -191,6 +279,11 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             finally:
                 # propagate 抛异常时也要把已经跑掉的 agents 耗时记下来。
                 _agents_ms = int((time.perf_counter() - _agents_t0) * 1000)
+            # TradingAgents 的 final_state 里带着逐节点耗时（performance_metrics）。
+            # 只接受 dict：propagate 偶尔返回 None/字符串时，后面的 result.get 本来
+            # 就会抛 AttributeError，取值不能在这里再炸一次。
+            pm = (result.get("performance_metrics")
+                  if isinstance(result, dict) else None)
             _signal_t0 = time.perf_counter()
 
             trader_report = result.get("trader_investment_plan", "")
@@ -241,6 +334,11 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 # 计数；messages 又被各分析师的 Msg Clear 节点清空，取不到每次
                 # 调用的 usage_metadata；仓库里也没有 token tracker。所以不传
                 # usage，record 会写 token_source="estimate"，不冒充 provider 真值。
+                #
+                # 但 performance_metrics 里的逐节点耗时是真数据：agents 段实测
+                # 371s（占 95%），拆成 agent_timing 才回答得了「哪个节点最贵」。
+                # pm 取不到时 _agent_timing 返回 None，record 丢掉这个键，
+                # 历史文档结构不变。
                 _record_llm(
                     llm_cfg["quick_model"], llm_cfg, "deep_signal", _total_ms,
                     len(trader_report),
@@ -249,7 +347,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                     None if locals().get("decision")
                     else locals().get("_ps_err") or "process_signal 返回空",
                     stages={"data_ms": _data_ms, "agents_ms": _agents_ms,
-                            "signal_ms": _signal_ms})
+                            "signal_ms": _signal_ms},
+                    extra={"agent_timing": _agent_timing(pm)})
                 # 这个 finally 必定写了一条（成功或 process_signal 自己抛异常），
                 # 下面的一句话兜底不能再补第二条。
                 _recorded = True
@@ -268,7 +367,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                                 f"{type(exc).__name__}: {exc}"[:300],
                                 stages={"data_ms": _data_ms,
                                         "agents_ms": _agents_ms,
-                                        "signal_ms": _signal_ms})
+                                        "signal_ms": _signal_ms},
+                                extra=None)
                 except Exception as _rec_err:  # pragma: no cover - 记账是旁路
                     logger.debug("[deep_signal] 失败记账异常: %s", _rec_err)
                 _recorded = True

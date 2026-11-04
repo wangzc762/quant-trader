@@ -24,7 +24,9 @@ config 连跑 N 次，逐次记 wall time、收益、成交笔数、`evaluate_sy
   不触库、不 import 回测引擎，单测直接调；
 - 引擎与 `qbot_strategies` 只在 `_run_backtest()` / `_reset_runtime_caches()` /
   `_read_cache_stats()` 里延迟 import —— `--help`、参数校验、纯函数测试都不会把
-  pandas/akshare 那一串重依赖拉起来，测试只需打桩这几个入口；
+  pandas/akshare 那一串重依赖拉起来，测试只需打桩这几个入口。快照预载
+  `_preload_metrics()` 同样延迟 import，且**在计时循环之外**调用一次（见其
+  docstring）：`wall_s` 只包住 `BacktestEngine.run()`，预载不能混进基准时间；
 - 代码清单复用 `backtest_pool.read_codes_file`，config 复用
   `backtest_repeat.build_config`（其字段与 `backtest_pool.py:514-521` 逐字段一致），
   保证「基准脚本跑的就是正式回测的口径」，不复制实现。
@@ -64,7 +66,7 @@ import sys
 import time
 from datetime import datetime
 
-from backend.scripts.backtest_pool import CACHE_STAT_KEYS, read_codes_file
+from backend.scripts.backtest_pool import CACHE_STAT_KEYS, PRELOAD_KIND, read_codes_file
 from backend.scripts.backtest_repeat import build_config
 
 logger = logging.getLogger(__name__)
@@ -374,6 +376,29 @@ def render(summary, baseline=None) -> str:
 
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
+def _preload_metrics(codes) -> dict:
+    """把本次运行的 universe 一次取进 `metrics_store` 的池快照（资金流历史行）。
+
+    调用点在 `main()` 的计时循环**之前**，不是 `_run_backtest()` 里面：本脚本的
+    `wall_s` 只包住 `BacktestEngine.run()`（口径见 `_run_record()`），一次
+    `find($in)` 塞进 run1 会让「快了没有」的读数失真；`--repeat` 各轮共用同一份
+    config/universe，循环外调一次正好满足「只预载一次」。
+
+    延迟 import 的理由同 `_run_backtest()`：纯函数测试不该多拉起引擎侧模块。
+    `preload()` 自己承诺不抛（Mongo 不可用或查询异常都返回全 0），但预载只是
+    **加速手段**，这里再兜一层：任何异常都退回按需缓存，绝不让基准跑黄。
+    """
+    from backend.engine import metrics_store
+
+    try:
+        result = metrics_store.preload(PRELOAD_KIND, codes)
+    except Exception as exc:                    # noqa: BLE001 - 预载失败不影响结果
+        logger.debug("指标预载失败，退回按需缓存：%s", exc)
+        return {"codes": 0, "rows": 0}
+    logger.debug("指标预载完成：%r", result)
+    return result
+
+
 def _run_backtest(config: dict, task_id: str) -> dict:
     """唯一的引擎入口：延迟 import，测试在这一层打桩就不用碰 Mongo/行情库。"""
     from backend.engine.backtest import BacktestEngine
@@ -581,6 +606,12 @@ def main(argv: list[str] | None = None) -> int:
               f"cash={config['initial_cash']:.0f} top_n={config['top_n']} "
               f"max_stocks={config['risk_overrides']['max_stocks']} "
               f"repeat={args.repeat}")
+
+    # 快照预载：一次 `find($in)` 走循环外，`--repeat` 各轮共享这份 universe，
+    # 所以只预载一次，run1 的 wall_s 也不含查库时间（口径见 _preload_metrics）。
+    preload = _preload_metrics(list(config.get("universe") or ()))
+    logger.info("指标预载 %s：codes=%s rows=%s", PRELOAD_KIND,
+                preload.get("codes"), preload.get("rows"))
 
     profiler = None
     if args.profile:

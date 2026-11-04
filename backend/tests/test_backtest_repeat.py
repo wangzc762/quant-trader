@@ -62,6 +62,14 @@ class _RepeatTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="backtest-repeat-")
 
+        # `_preload_metrics()` 会去问真 Mongo；CLI 用例统一打桩，免得装了
+        # pymongo 的机器上跑单测时意外连库。需要看调用细节的用例在自己的
+        # 作用域里再 patch 一次即可（内层覆盖外层）。
+        preload = mock.patch("backend.engine.metrics_store.preload",
+                             return_value={"codes": len(CODES), "rows": 3630})
+        preload.start()
+        self.addCleanup(preload.stop)
+
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -470,6 +478,87 @@ class CliTest(_RepeatTempDirCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(out.strip().splitlines()), 3)
         self.assertEqual(out.strip().splitlines()[-1], "identical=True")
+
+
+# ── 池快照预载 ──────────────────────────────────────────────────────────────
+
+class PreloadTest(_RepeatTempDirCase):
+    """`metrics_store.preload()`：构造引擎前、按本次 universe、同一集合只调一次。"""
+
+    def setUp(self):
+        super().setUp()
+        self.codes_path = self.write_codes(CODES)
+
+    def argv(self, *extra):
+        return ["--codes-file", self.codes_path, *extra]
+
+    def test_preload_runs_before_engine_with_fund_flow_kind(self):
+        order = []
+
+        def fake_preload(kind, codes):
+            order.append(("preload", kind, list(codes)))
+            return {"codes": len(codes), "rows": 726}
+
+        class FakeEngine:
+            def __init__(self, config):
+                order.append(("engine", list(config["universe"])))
+
+            def run(self, task_id):
+                return _result(ORDERS_A)
+
+        with mock.patch("backend.engine.metrics_store.preload",
+                        side_effect=fake_preload) as preload, \
+                mock.patch("backend.engine.backtest.BacktestEngine", FakeEngine):
+            rc, out, err = _run_cli(self.argv())
+
+        self.assertEqual(rc, 0, err)
+        # 两次 run 的 universe 集合相同 → 只预载一次，参数就是本次 codes。
+        self.assertEqual(preload.call_args_list, [mock.call("fund_flow", CODES)])
+        self.assertEqual([step[0] for step in order],
+                         ["preload", "engine", "engine"])
+        self.assertTrue(out.strip().endswith("identical=True"))
+
+    def test_shuffled_runs_preload_once_with_the_first_order(self):
+        first = list(CODES)
+        random.Random(repeat.DEFAULT_SEED).shuffle(first)
+
+        with mock.patch("backend.engine.metrics_store.preload",
+                        return_value={"codes": len(CODES), "rows": 726}) as preload, \
+                mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(self.argv("--shuffle", "--runs", "3"))
+
+        self.assertEqual(rc, 0, err)
+        # --shuffle 只改顺序；快照按 code 索引，第二、三次运行不该重复预载。
+        preload.assert_called_once_with("fund_flow", first)
+
+    def test_preload_uses_the_filtered_universe(self):
+        with mock.patch("backend.engine.metrics_store.preload",
+                        return_value={"codes": 2, "rows": 1452}) as preload, \
+                mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(self.argv("--filter-type", "etf", "--runs", "1"))
+
+        self.assertEqual(rc, 0, err)
+        preload.assert_called_once_with("fund_flow", ["159915", "510300"])
+
+    def test_preload_failure_keeps_runs_and_verdict(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc_ok, out_ok, err_ok = _run_cli(self.argv("--runs", "2"))
+        self.assertEqual(rc_ok, 0, err_ok)
+
+        with mock.patch("backend.engine.metrics_store.preload",
+                        side_effect=RuntimeError("mongo down")), \
+                mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, out, err = _run_cli(self.argv("--runs", "2"))
+
+        # 预载只是加速：失败必须静默退回按需缓存，结果与预载成功时逐字相同。
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, out_ok)
+        self.assertIn("identical=True", out)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

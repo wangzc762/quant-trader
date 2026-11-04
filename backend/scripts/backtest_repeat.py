@@ -23,7 +23,10 @@ sha1，全部相同时退出码 0，出现分歧时退出码 1。
 - 引擎只在 `_run_backtest()` 里延迟 import —— 顶层 import 不会拉起 pandas/akshare，
   测试 `mock.patch("backend.engine.backtest.BacktestEngine")` 也不需要 Mongo/行情库；
 - 代码清单读取与类型过滤直接复用 `backtest_pool.read_codes_file` /
-  `filter_by_type`，口径与本仓库其它脚本一致，不复制实现。
+  `filter_by_type`，口径与本仓库其它脚本一致，不复制实现；
+- 每次运行构造引擎前由 `_preload_metrics()` 预载本次 universe 的资金流历史行
+  （延迟 import `metrics_store`，失败静默降级）；快照按 code 索引，`--shuffle`
+  只改顺序，所以按 codes 集合去重，同一批标的只预载一次。
 
 跑法
 ----
@@ -59,6 +62,7 @@ from datetime import datetime
 # 只复用这两个纯函数与过滤口径常量；本脚本不 import 回测引擎。
 from backend.scripts.backtest_pool import (
     FILTER_TYPES,
+    PRELOAD_KIND,
     filter_by_type,
     read_codes_file,
 )
@@ -208,6 +212,25 @@ def _run_record(index: int, task_id: str, result, universe, seed) -> dict:
     }
 
 
+def _preload_metrics(codes) -> dict:
+    """把本次运行 universe 的资金流历史行一次取进 `metrics_store` 的池快照。
+
+    延迟 import 的理由同 `_run_backtest()`：纯函数测试不该因为多了一个预载
+    入口就去拉起引擎侧模块。`preload()` 自己承诺不抛异常（Mongo 不可用/查询
+    异常都返回全 0），但预载只是**加速手段** —— 这里再兜一层，任何异常都
+    退回按需缓存路径，绝不让一次回测因为「省时间的那步」失败。
+    """
+    from backend.engine import metrics_store
+
+    try:
+        result = metrics_store.preload(PRELOAD_KIND, codes)
+    except Exception as exc:                    # noqa: BLE001 - 预载失败不影响结果
+        logger.debug("指标预载失败，退回按需缓存：%s", exc)
+        return {"codes": 0, "rows": 0}
+    logger.debug("指标预载完成：%r", result)
+    return result
+
+
 def _run_backtest(config: dict, task_id: str) -> dict:
     """唯一的引擎入口：延迟 import，测试在这一层打桩就不用碰 Mongo/行情库。"""
     from backend.engine.backtest import BacktestEngine
@@ -330,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     results: list[dict] = []
+    # 快照按 (kind, code) 索引，与 universe 顺序无关；`--shuffle` 每次只改顺序，
+    # 同一批标的重复预载只是白跑一次 `$in` 查询。按 codes 集合去重，首次出现的
+    # 那份顺序原样交给 `preload()`（它的去重/排序不影响快照内容）。
+    preloaded: set[frozenset[str]] = set()
     for index in range(1, args.runs + 1):
         seed = int(args.seed) + index - 1 if args.shuffle else None
         universe = list(codes)
@@ -344,6 +371,13 @@ def main(argv: list[str] | None = None) -> int:
             max_stocks=args.max_stocks,
         )
         task_id = f"{TASK_PREFIX}-{index}"
+
+        # 预载必须在构造引擎之前：`_rows_for()` 先查快照，晚一步就白跑一遍缓存。
+        # 失败也记下：同进程里再试一次大概率还是失败，只是多等一次连接超时。
+        preload_key = frozenset(config["universe"])
+        if preload_key not in preloaded:
+            _preload_metrics(config["universe"])
+            preloaded.add(preload_key)
 
         try:
             result = _run_backtest(config, task_id)
