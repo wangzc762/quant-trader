@@ -2998,3 +2998,29 @@ ncalls  tottime  cumtime  function
 1. 修 `sys.modules` 测试污染（影响全量可复现性）。
 2. `backtest_sweep` / `backtest_benchmark` 也接 `preload`（现在只有 pool 接）。
 3. 用新口径重跑四窗口拆池与 §19 网格。
+
+## 第 12 轮 · test（2026-11-04 11:00–11:25）
+
+**1) 修掉测试顺序污染（`aab5c8d`）**
+- `backend/tests/test_fast_second_usage.py`：原来的 `patch.dict("sys.modules", {...})` 退出时会 `clear()` 整个字典再写回进入时快照，把窗口内新导入的 numpy 删掉 → 同进程后续 `test_ab_calibration` 3 条失败（单跑 12/12 通过）。
+- 改为本地 `_patch_modules(stack, mapping)`：只记录/替换/还原指定键（缺失的键用哨兵区分「原本不存在」）。断言保留原语义。
+- 验证：`python -m unittest backend.tests.test_fast_second_usage backend.tests.test_ab_calibration -v` → **`Ran 52 tests / OK`**（修复前同命令 3 failures）。
+
+**2) 深度分析真机三段计时（`1b679ae`，真模型 + 真数据层）**
+- `analyze_stock('600519','2026-11-04')` 真跑：`ok=true`、`latency_ms=390467`、`token_source=estimate`，落库 doc：
+  ```
+  stages={"data_ms": 2779, "agents_ms": 371492, "signal_ms": 16195}
+  prompt_chars=4050  total_tokens=2779
+  ```
+- **结论：深度分析 95% 的时间在 propagate（多智能体循环）**，数据准备 2.8s、信号抽取 16.2s 都是小头。之前「p50 18.9s」只统计了最后一段，完全误导。
+- 本次 `agents_ms` 371s 是当天的数据源/网络状态所致（TradingAgents 数据层此前多次 RemoteDisconnected）；但阶段口径本身已经可信。
+- 历史 8 条旧 doc 的 `stages/token_source` 为 null（旧代码写入），新 doc 起才有——属预期迁移，不是丢字段。
+
+**3) 部署与全量**
+- 服务器 HEAD `aab5c8d`，`/health/ready=200`，容器全量 **`Ran 2925 tests in 148.623s / OK (skipped=24)`**。
+- 3y 全池与 60 只基准沿用第 11 轮读数（代码未变，仅测试文件改动）。
+
+**下一轮优先级**
+1. **深度分析逐节点计时**：`performance_metrics` 里已有 `node_timings`/`category_timings`，把它抽出来记进 `deep_signal.extra`（或 stages 扩展），回答「371s 花在哪个分析师/辩论轮」。
+2. `backtest_sweep` / `backtest_benchmark` 接 `preload`（现在只有 pool 接）。
+3. 新口径重跑四窗口拆池与 §19 网格。

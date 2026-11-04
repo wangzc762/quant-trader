@@ -1217,3 +1217,32 @@ ncalls  tottime  cumtime  function
 2. `backtest_sweep` / `backtest_benchmark` 也接 `preload`。
 3. 新口径重跑四窗口拆池与 §19 网格。
 4. `fund_flow` 历史只有 366 行（277 只 3y），预载收益受限；要更大收益得先扩数据。
+
+## 36. 第 12 轮 test：深度分析真机三段计时 + 测试顺序污染修复（`aab5c8d`）
+
+### 36.1 真机读数（最重要）
+
+`analyze_stock('600519', '2026-11-04')` 真模型 + 真数据层跑通，落库 `deep_signal`：
+
+```
+ok=true  latency_ms=390467  token_source=estimate
+stages={"data_ms": 2779, "agents_ms": 371492, "signal_ms": 16195}
+prompt_chars=4050  total_tokens=2779
+```
+
+- **95% 的时间在 `propagate()`（多智能体循环）**：数据准备 2.8s、信号抽取 16.2s 都是小头。
+- 旧的「p50 18.9s」只统计了 `process_signal` 一段，与整段耗时不可比（已在 §35.3 标注）。
+- 当天的 371s 属数据源/网络状态（此前多次 RemoteDisconnected），不是常态；但阶段拆分从此可用。
+- 历史 8 条旧 doc 的 `stages/token_source` 为 null，新 doc 起才有。
+
+### 36.2 修掉一处测试顺序污染
+
+`backend/tests/test_fast_second_usage.py` 原来用 `patch.dict("sys.modules", {"langchain_openai": ...})`，退出时 `clear()` 整个字典再写回快照，**把窗口内新导入的 numpy 删掉**；同进程后续 `test_ab_calibration` 的 3 条因此失败（单跑 12/12 通过）。
+
+改为 `_patch_modules(stack, mapping)`：只替换/还原指定键，缺失键用哨兵区分。验证 `Ran 52 tests / OK`（修复前同命令 3 failures），容器全量 `Ran 2925 tests / OK (skipped=24)`。
+
+### 36.3 待办
+
+1. **深度分析逐节点计时**：`performance_metrics` 里已有 `node_timings`/`category_timings`，抽出来记进 `deep_signal`，回答「371s 花在哪个分析师/辩论轮」。
+2. `backtest_sweep` / `backtest_benchmark` 接 `preload`。
+3. 新口径重跑四窗口拆池与 §19 网格。
