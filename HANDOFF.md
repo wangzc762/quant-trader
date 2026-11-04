@@ -1096,6 +1096,7 @@ shf {'ret': 3.08, 'trades': 11, 'sha': '3aa67d968dda5bee'}
 
 - 容器全量（`7e4a2bc`）：**`Ran 2742 tests in 153.257s / OK (skipped=24)`**；`/health/ready=200`。
 - 三组乱序复现见上；`test_suite_integrity` 通过（新增 `test_research_backtest_metrics` 无重名）。
+- `--cache-stats` 真机（277 只池、3y）：**bars 命中 12554 / 未命中 19（99.8%）**、**price 命中 3716 / 未命中 0**、**eval 命中 0 / 未命中 12525**。解读：窗口守卫只在 19 只确实缺 K 线的标的上重取，没有把整池拖回网络（此前「历史日期切空窗」的 bug 修完后补的锚定/覆盖判断是有效的）；price 0 未命中说明取价路径没有落空（与 `skipped_no_price=0` 一致）；eval 命中 0 是回测的正常形态——每个 `(code, as_of)` 只评一次，缓存的价值在**盘前/选股的重复调用**而不是回测，所以这 12525 次未命中不是缺陷，但也说明「回测里给 eval 缓存加 deepcopy 是纯开销」。下一步若要提速，方向是「同日同日线只取一次」的批量取数，而不是调 eval 缓存的 TTL。
 
 ### 32.5 待办
 
