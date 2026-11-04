@@ -3564,3 +3564,30 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 
 **教训**：`Out-File -Encoding ascii` 会把脚本里的中文变成问号。改文档一律用 `write`/`edit` 或「先写出 UTF-8 脚本再执行」；写完要扫一遍问号段与 U+FFFD。
 
+
+## 第 28 轮 · analyze（2026-11-04 15:3x）
+
+**当前状态**：生产代码 `7361e6a`（容器 `Ran 3272 tests`、EXIT=0）；文档已从 ascii 事故中修复（`f4544f5`）。服务器可达。
+
+**本轮画像（生产容器，`7361e6a`，cProfile `run_screening('sim', save=False)`）**
+
+- 总墙钟 **118.3s**、**9,918,775** 次调用；候选 15 只，最高技术分 0.587（当日无一只过 0.60 买入线，日志已给出提示）。
+- `_prewarm_qbot_review` **47.9s**：122 个 future，`result()` 等待占满；两段（新闻预热 / K 线预取）已并发，瓶颈是上游限流与单次网络延迟。
+- `_apply_qbot_strategy_scores` **52.9s**：主线程里 241 次 `threading.wait`、52.7s 都在等锁/等 future —— **真正的因子计算发生在工作线程里，cProfile 主线程看不到**。这解释了为什么「评分的 CPU 时间」一直量不出来：之前几轮看到的 `Series.__init__`/`_arith_method` 只是主线程零头。
+- `_apply_llm_news_assessment` **32.7s** → `llm_batch_news_assessment` 32.7s → **2 次** `ChatOpenAI.invoke` 共 30.4s（15.2s/次），串行。
+- 其余：18 次 SSL read 28.0s（散布在行情/新闻/K 线取数里）。
+
+**结论与拆分**
+
+1. 评分线程池的真实开销需要**线程内计时**，不能再用 cProfile 主线程近似。做一个可复用的 `screening_profile` 脚本，按阶段（spot / prewarm / scoring / llm_news）打点并输出线程内耗时分布，后续每轮复用。
+2. 新闻二评两批串行 30.4s：`llm_batch_news_assessment` 把批次顺序调用，改成并发（每批一个线程 + 独立超时），上限可配；失败要能降级为「无新闻分」而不是整段失败。
+3. 评分线程池：确认 `_apply_qbot_strategy_scores` 的 worker 数与 `_EVAL_CACHE` 命中率，并在日志里给出 `workers / evaluated / cache_hit / per_symbol_ms` 四项，把 52.9s 拆开。
+
+**不做**：不改 0.60 买入线、不改 `deep_analyze_limit`/风控参数、不改回测参数；不用 PowerShell 写文档。
+
+**下一轮（29 optimize）三路（文件不相交）**
+- W1 `backend/engine/news_sentiment.py`：`llm_batch_news_assessment` 批次并发 + 单批失败降级 + 计时日志。
+- W2 `backend/engine/screener.py`：评分阶段加 `workers/evaluated/cache_hit/per_symbol_ms` 统计日志（行为不变）。
+- W3 新建 `backend/scripts/screening_profile.py` + 测试：阶段打点（spot/prewarm/scoring/llm_news）与 `--json` 输出，供后续轮次复现。
+
+**待续（写入 HANDOFF 下次）**：①新闻二评并发后的真机读数；②评分线程内耗时分布（首次拿到）；③四窗口/参数网格用新指标口径重跑；④helpers：`.venv\Scripts\python.exe` 跑本地测试（此前误记 apscheduler 为环境缺口）。
