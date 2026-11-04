@@ -2914,6 +2914,40 @@ h90 依旧更差（与 §28 全池结论同向），`rotation` 默认关闭的�
 2. system 段占 prompt 68–74%：用回测真实买卖样本做 A/B（此前 5 个有信息样本全 HOLD，证明不了）。
 3. 把 `metrics_store` 的行缓存命中数接进 `backtest_pool --cache-stats`（现在看不到），否则无法判断它在盘前值不值得留。
 
+## 第 45 轮 · analyze（2026-11-04 09:53–09:58）提速后重画像：KDJ/MACD 4.1s、K线帧日期归一 3.6s
+
+**真机 cProfile（`backtest_benchmark --profile`，60 只 / 2025，同口径 20.59s）**
+```
+ncalls  tottime  cumtime  function
+    1    0.000   20.312   backtest.py:148(run)
+  243    0.019   18.726   backtest.py:179(_simulate_day)
+ 1342    0.008   15.769   backtest.py:34(evaluate_symbol)        <- 77%
+ 1342    0.082    4.115   qbot_strategies.py:1083(_kdj_macd_signal)   <- 3.1ms/次
+ 1358    0.006    3.654   qbot_strategies.py:766(_fetch_daily_bars)
+ 1358    0.042    3.057   qbot_strategies.py:708(_cached_frame_for_uncounted)
+14842    0.042    2.786   pandas/window/rolling.py:538(_apply)
+33380    0.421    2.752   pandas/series.py:369(__init__)
+```
+对比第 44 轮（37.0s）：RSI/ARBR 已从榜上消失（13.3s → ~0），剩余大头换成了 **KDJ/MACD 的 pandas rolling** 与 **K 线帧每次调用的日期归一**。
+
+**根因（读码确认）**
+1. `_cached_frame_for_uncounted`（`qbot_strategies.py:747`）每次调用都执行 `df[date_col].astype(str).str[:10]`：缓存帧约 900 行，1358 次调用 = 3.0s。`first/last` 与 `dates <= as_of` 完全可以随帧缓存一次。
+2. `_get_cached_price_uncounted`（`:676`）对 3716 次取价重复同一步骤，是同一类浪费。
+3. `_kdj_macd_signal`（`:1083`）与 `_bollinger_signal`/`_ma_ema_signal` 都是 pandas rolling/ewm，`_apply`+`Series.__init__` 合计 5.5s。
+
+**顺带核实（不是缺陷，不改）**
+- `token_usage` 共 103 行、4 条失败；其中一条 `fast_second` `ok=False, error=None, latency 20988ms` 是旧代码遗留行，现行 `_second_opinion`（`analyst.py:595-639`）四种失败分支都写 `error`，无需修。
+- prompt 体积拆解：preamble 274 + PROMPT_RULE 256 + output_spec 131 + calibration 392 ≈ 1053（system 段 ~1153）。calibration 已有「最多 5 行」预算且低于 10 样本时只写「样本不足」——**盲目再砍几乎没收益**，要砍先拿真实决策样本做 A/B。
+- 计时噪声：同一工作负载两次 wall = 20.59s / 27.63s（后台在跑行情任务），**基准必须挑空闲时段或跑 3 次取中位数**。
+
+**第 45 轮拆分（3 路，文件不相交）**
+- worker-a · `backend/engine/qbot_strategies.py` + 新建 `backend/tests/test_bars_dates_cache.py` · ①按 symbol 缓存归一化日期数组（随 `_bars_cache` 的 ts 失效），让 `_cached_frame_for_uncounted`/`_get_cached_price_uncached` 不再每次 `astype(str)`；②`_kdj_macd_signal`（必要时含 `_bollinger_signal`）改 numpy，数值逐位不变；交付微基准与 4180 组对比。
+- worker-b · `backend/scripts/backtest_pool.py` + `backend/tests/test_backtest_pool.py` · `--cache-stats` 输出与 JSON 增加 `metrics_cache_stats={hit,miss}`（来自 `metrics_store.cache_stats()`），让行缓存收益可量化。
+- worker-c · 新建 `backend/scripts/ab_calibration.py` + `backend/tests/test_ab_calibration.py` · 用回测真实决策点（`orders` 的买入日）重拼 prompt，full calibration vs 「样本不足一句话」两版，调真模型比 action 一致率/延迟/chars；只读、不改生产行为。
+
+**验收口径**：`backtest_benchmark` 同口径 wall 必须低于 20.59s 且 `ret/trades` 逐位不变；3y 全池 +42.50%/48 笔不变；容器全量绿。
+
+
 
 
 
