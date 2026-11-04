@@ -11,10 +11,36 @@
 动作，后续 ``enforce_ceiling`` 升级成买入也不看置信度）；买入/卖出是花钱的
 决定，无论置信度多高都照常复核。
 """
+import sys
 import types
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
+
+_MISSING = object()
+
+
+def _patch_modules(stack, mapping):
+    """只替换指定键，退出时精确还原。
+
+    不能用 ``patch.dict("sys.modules", ...)``：它在退出时 ``clear()`` 整个字典
+    再写回进入时的快照，会把窗口内新导入的模块（典型是 numpy）一并删掉，
+    之后重导入会报 ``cannot load module more than once per process``，
+    进而污染同进程后续测试（``test_ab_calibration`` 曾因此 3 条失败）。
+    """
+    original = {}
+    for key, value in mapping.items():
+        original[key] = sys.modules.get(key, _MISSING)
+        sys.modules[key] = value
+
+    def _restore():
+        for key, value in original.items():
+            if value is _MISSING:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+
+    stack.callback(_restore)
 
 from backend.engine.analyst import _second_opinion, _second_opinion_skip_reason
 from backend.models import Action
@@ -197,9 +223,8 @@ class SecondOpinionIntegrationTests(unittest.TestCase):
         cfg = dict(cfg or CFG)
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.dict(
-            "sys.modules",
-            {"langchain_openai": types.SimpleNamespace(ChatOpenAI=client)}))
+        _patch_modules(stack,
+                       {"langchain_openai": types.SimpleNamespace(ChatOpenAI=client)})
         stack.enter_context(
             patch("backend.engine.analyst.get_llm_config", return_value=cfg))
         stack.enter_context(patch("backend.engine.analyst._set_env"))
