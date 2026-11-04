@@ -131,8 +131,8 @@ class QbotReviewPrewarmTest(unittest.TestCase):
         msgs = [c for c in log_info.call_args_list
                 if c.args and str(c.args[0]).startswith("复核池预热")]
         self.assertEqual(len(msgs), 1, "一次预热只记一条 info，不逐只刷")
-        self.assertEqual(msgs[0].args[1:], (3, 3, 3, mock.ANY),
-                         "日志参数：预热的只数 + 新闻/K线各自只数 + 总耗时")
+        self.assertEqual(msgs[0].args[1:], (3, 3, 3, mock.ANY, mock.ANY, mock.ANY, mock.ANY),
+                         "日志参数：预热的只数 + 新闻/K线各自只数 + 总耗时 + 新闻 scored/failed/timeout")
 
     def test_prewarm_runs_before_parallel_eval(self):
         """顺序：先新闻预热、再 K 线预取、最后才是并发评分。"""

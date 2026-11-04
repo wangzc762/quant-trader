@@ -4,7 +4,7 @@
 
     python -m unittest backend.tests.test_backtest_holdstats -v
 
-分三层：纯函数（配对/分桶/原因/长持仓亏损/汇总）→ CLI 参数与退出码 →
+分三层：纯函数（配对/分桶/原因/因子归因/长持仓亏损/汇总）→ CLI 参数与退出码 →
 `--run` 主轴（把 `backend.engine.backtest.BacktestEngine` 打桩，不碰 Mongo /
 行情库）。所有写盘都落在 `tempfile.mkdtemp()` 里，仓库文件一个都不动。
 """
@@ -14,6 +14,7 @@ import contextlib
 import io
 import json
 import os
+import random
 import shutil
 import tempfile
 import unittest
@@ -49,9 +50,22 @@ def _trade(**overrides):
         "code": "600519", "buy_date": "2024-01-02", "sell_date": "2024-02-01",
         "hold_days": 30, "buy_price": 10.0, "sell_price": 11.0,
         "ret_pct": 10.0, "pnl": 100.0, "reason": "止盈 10.0%",
+        "features": {},
     }
     trade.update(overrides)
     return trade
+
+
+def _factor_orders():
+    """两笔已平仓、买入单都带 vote_* 因子：boll|+1 一胜一负，ma|0 一胜。"""
+    return [
+        _buy("2024-01-02", code="600519", price=10.0,
+             features={"vote_boll": 1, "vote_ma": 0}),
+        _sell("2024-02-01", code="600519", price=11.0, hold_days=30),
+        _buy("2024-01-03", code="000001", price=5.0,
+             features={"vote_boll": 1}),
+        _sell("2024-02-02", code="000001", price=4.5, hold_days=30),
+    ]
 
 
 def _run_cli(argv):
@@ -198,6 +212,38 @@ class TestPairTrades(unittest.TestCase):
         self.assertEqual(trades[0]["code"], "600519")
         self.assertEqual(trades.skipped_sells, 0)
 
+    def test_buy_features_carried_into_trade(self):
+        """买入单的 features 跟着 FIFO 进 trade；卖出单的因子不作数。"""
+        orders = [
+            _buy("2024-01-02", price=10.0, features={"vote_boll": 1}),
+            _buy("2024-01-10", price=20.0, features={"vote_boll": -1}),
+            _sell("2024-02-01", price=11.0, features={"vote_boll": 0}),
+        ]
+        trades = holdstats.pair_trades(orders)
+        self.assertEqual(trades[0]["features"], {"vote_boll": 1},
+                         "FIFO 配到第一笔买入，就带它的因子")
+        self.assertEqual(list(trades[0])[-1], "features",
+                         "新字段追加在末尾，旧字段顺序不变")
+        self.assertEqual(list(trades[0])[:9],
+                         ["code", "buy_date", "sell_date", "hold_days",
+                          "buy_price", "sell_price", "ret_pct", "pnl",
+                          "reason"])
+
+    def test_missing_or_dirty_features_degrade_to_empty_dict(self):
+        """没有 / 非 dict / 带不可序列化值的 features 都降级成 {}，不炸 JSON。"""
+        for bad in (None, [], "vote_boll=1", 3):
+            trade = holdstats.pair_trades([_buy(features=bad), _sell()])[0]
+            self.assertEqual(trade["features"], {}, f"{bad!r} → 空 dict")
+
+        trade = holdstats.pair_trades([
+            _buy(features={1: "非字符串键", "vote_boll": object(),
+                           "vote_ma": None, "note": "ok"}),
+            _sell(),
+        ])[0]
+        self.assertEqual(trade["features"], {"vote_ma": None, "note": "ok"},
+                         "认不出的对象丢掉，None/str 保留，保证 --out 能落盘")
+        json.dumps(trade["features"], ensure_ascii=False)
+
 
 # ── hold_buckets ───────────────────────────────────────────────────────────
 
@@ -270,6 +316,139 @@ class TestByReason(unittest.TestCase):
         self.assertEqual(summary["止损"]["avg_ret"], 10.0, "两笔默认 ret 都是 10")
         self.assertEqual(summary["止盈"], {"count": 0, "win_rate": 0.0,
                                           "avg_ret": 0.0, "avg_hold_days": 0.0})
+
+
+# ── factor_buckets ─────────────────────────────────────────────────────────
+
+class TestFactorBuckets(unittest.TestCase):
+    """因子归因：只统计已平仓成交，桶名 `因子|票向`，win_rate 是 0~1 的比例。"""
+
+    def test_empty_inputs_return_empty_dict(self):
+        self.assertEqual(holdstats.factor_buckets([]), {})
+        self.assertEqual(holdstats.factor_buckets(None), {})
+        self.assertEqual(holdstats.factor_buckets([_trade(features={})]), {})
+        self.assertEqual(holdstats.factor_buckets(["junk", None, 42]), {},
+                         "非 dict 条目静默跳过")
+        self.assertEqual(holdstats.factor_buckets([{"code": "600519"}]), {},
+                         "没有卖出价/收益的 trade 不算已平仓")
+
+    def test_bucket_metrics_exact(self):
+        """4 笔人工 trade：n / win_rate / avg / median 全钉死。"""
+        trades = [
+            _trade(ret_pct=10.0, features={"vote_boll": 1}),
+            _trade(ret_pct=0.0, features={"vote_boll": 1}),
+            _trade(ret_pct=-5.0, features={"vote_boll": -1}),
+            _trade(ret_pct=25.5, features={"vote_boll": -1}),
+        ]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["boll|+1", "boll|-1"],
+                         "笔数相同（2:2）按桶名升序")
+        self.assertEqual(buckets["boll|+1"],
+                         {"n": 2, "win_rate": 0.5,
+                          "avg_return": 5.0, "median_return": 5.0},
+                         "ret=0 算输，win_rate 是 0~1 的比例")
+        self.assertEqual(buckets["boll|-1"],
+                         {"n": 2, "win_rate": 0.5,
+                          "avg_return": 10.25, "median_return": 10.25})
+
+    def test_zero_vote_is_a_separate_bucket(self):
+        """票向 0 是独立桶（`ma|0`），不能并进 +1 / -1。"""
+        trades = [
+            _trade(ret_pct=4.0, features={"vote_ma": 0}),
+            _trade(ret_pct=-4.0, features={"vote_ma": 0}),
+            _trade(ret_pct=8.0, features={"vote_ma": 1}),
+        ]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["ma|0", "ma|+1"], "n 降序：0 票有 2 笔")
+        self.assertEqual(buckets["ma|0"], {"n": 2, "win_rate": 0.5,
+                                           "avg_return": 0.0,
+                                           "median_return": 0.0})
+        self.assertEqual(buckets["ma|+1"], {"n": 1, "win_rate": 1.0,
+                                            "avg_return": 8.0,
+                                            "median_return": 8.0})
+
+    def test_rounding_and_odd_median(self):
+        """win_rate 保留 4 位、收益保留 2 位；奇数样本的中位数取中间那笔。"""
+        trades = [_trade(ret_pct=ret, features={"vote_rsi": 1})
+                  for ret in (10.0, 0.0, -2.0)]
+        bucket = holdstats.factor_buckets(trades)["rsi|+1"]
+        self.assertEqual(bucket["n"], 3)
+        self.assertEqual(bucket["win_rate"], 0.3333, "1/3 保留 4 位")
+        self.assertEqual(bucket["avg_return"], 2.67, "8/3 保留 2 位")
+        self.assertEqual(bucket["median_return"], 0.0, "中位数是 0，不是均值 2.67")
+
+    def test_invalid_votes_are_skipped(self):
+        """票向不是 -1/0/1（None/字符串/布尔/越界/非整数）一律跳过。"""
+        trades = [_trade(ret_pct=5.0, features={
+            "vote_boll": None, "vote_ma": 2, "vote_rsi": -2,
+            "vote_kdj_macd": 1.5, "vote_arbr": "1", "vote_aroon": True,
+            "vote_fund_flow": False, "vote_rsrs": 1,
+            "vote_": 1, "score": 1, 3: 1,
+        })]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["rsrs|+1"],
+                         "只有合法票向 rsrs=1 计数")
+        self.assertEqual(buckets["rsrs|+1"]["n"], 1)
+
+    def test_non_dict_features_and_open_trades_are_skipped(self):
+        """未平仓的 trade、features 不是 dict 的 trade 都不进桶。"""
+        trades = [
+            _trade(ret_pct=None, sell_price=None,
+                   features={"vote_boll": 1}),          # 未平仓
+            _trade(features=None),
+            _trade(features=[]),
+            _trade(features="vote_boll=1"),
+            _trade(ret_pct=3.0, features={"vote_boll": -1}),   # 唯一有效
+        ]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["boll|-1"])
+        self.assertEqual(buckets["boll|-1"], {"n": 1, "win_rate": 1.0,
+                                              "avg_return": 3.0,
+                                              "median_return": 3.0})
+
+    def test_one_trade_counts_in_every_vote_bucket(self):
+        """同一笔 trade 的多个因子各进各的桶。"""
+        trades = [_trade(ret_pct=12.0, features={"vote_boll": 1,
+                                                 "vote_ma": -1,
+                                                 "vote_rsi": 0})]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["boll|+1", "ma|-1", "rsi|0"],
+                         "n 都是 1，按桶名升序")
+        for label in ("boll|+1", "ma|-1", "rsi|0"):
+            self.assertEqual(buckets[label], {"n": 1, "win_rate": 1.0,
+                                              "avg_return": 12.0,
+                                              "median_return": 12.0})
+
+    def test_n_desc_then_name_asc(self):
+        trades = [
+            _trade(ret_pct=1.0, features={"vote_ma": 1}),
+            _trade(ret_pct=2.0, features={"vote_ma": 1, "vote_kdj_macd": -1}),
+            _trade(ret_pct=3.0, features={"vote_kdj_macd": -1}),
+            _trade(ret_pct=4.0, features={"vote_boll": 0}),
+        ]
+        buckets = holdstats.factor_buckets(trades)
+        self.assertEqual(list(buckets), ["kdj_macd|-1", "ma|+1", "boll|0"],
+                         "笔数降序；同为 2 笔时 kdj_macd < ma")
+        self.assertEqual([buckets[label]["n"] for label in buckets], [2, 2, 1])
+
+    def test_order_independent(self):
+        """打乱 trades 顺序，结果（含键顺序）完全一致。"""
+        base = [
+            _trade(ret_pct=10.0, features={"vote_boll": 1, "vote_ma": 0}),
+            _trade(ret_pct=-3.0, features={"vote_boll": -1, "vote_ma": 0}),
+            _trade(ret_pct=7.5, features={"vote_boll": 1, "vote_ma": 1}),
+            _trade(ret_pct=-1.5, features={"vote_kdj_macd": -1}),
+        ]
+        expected = holdstats.factor_buckets(base)
+        self.assertEqual(list(expected),
+                         ["boll|+1", "ma|0", "boll|-1", "kdj_macd|-1", "ma|+1"],
+                         "顺序被钉死：n 降序 → 桶名升序")
+        self.assertEqual(holdstats.factor_buckets(list(reversed(base))),
+                         expected)
+        shuffled = list(base)
+        random.Random(0).shuffle(shuffled)
+        self.assertEqual(holdstats.factor_buckets(shuffled), expected)
+        self.assertEqual(list(holdstats.factor_buckets(shuffled)), list(expected))
 
 
 # ── long_losers ────────────────────────────────────────────────────────────
@@ -543,16 +722,18 @@ class TestCliOut(_HoldstatsTempDirCase):
         with open(out_path, "r", encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(list(saved), ["source", "summary", "trades",
-                                       "open_positions", "skipped_sells"])
+                                       "open_positions", "skipped_sells",
+                                       "by_factor"])
         self.assertEqual(saved["source"], {"type": "json", "path": path})
         self.assertEqual(saved["summary"]["trades"], 1)
         self.assertEqual(saved["summary"]["open"], 1)
         self.assertEqual(saved["skipped_sells"], 0)
+        self.assertEqual(saved["by_factor"], {}, "没给 --by-factor 时是空 dict")
         self.assertEqual(len(saved["trades"]), 1)
         self.assertEqual(list(saved["trades"][0]), ["code", "buy_date", "sell_date",
                                                     "hold_days", "buy_price",
                                                     "sell_price", "ret_pct",
-                                                    "pnl", "reason"])
+                                                    "pnl", "reason", "features"])
         self.assertEqual(saved["trades"][0]["code"], "600519")
         self.assertEqual(saved["trades"][0]["hold_days"], 59)
         self.assertEqual(saved["open_positions"][0]["code"], "000001")
@@ -570,6 +751,77 @@ class TestCliOut(_HoldstatsTempDirCase):
         self.assertEqual(saved["source"]["type"], "run")
         self.assertEqual(saved["source"]["config"]["universe"], ["600519"])
         self.assertEqual(saved["summary"]["trades"], 1)
+
+
+# ── CLI：--by-factor ───────────────────────────────────────────────────────
+
+class TestCliByFactor(_HoldstatsTempDirCase):
+    def _run_with_out(self, argv):
+        """跑 main(argv + --out)，返回 (stdout, 落盘 JSON)。"""
+        out_path = self.path("out.json")
+        rc, out, err = _run_cli([*argv, "--out", out_path])
+        self.assertEqual(rc, 0, err)
+        with open(out_path, "r", encoding="utf-8") as fh:
+            return out, json.load(fh)
+
+    def test_flag_prints_section_and_fills_json(self):
+        path = self.write_json({"orders": _factor_orders()})
+        out, saved = self._run_with_out(["--json", path, "--by-factor"])
+        self.assertIn("按因子归因", out)
+        self.assertIn("boll|+1", out, "每桶一行，桶名原样进表格")
+        self.assertIn("ma|0", out)
+        self.assertLess(out.index("卖出原因"), out.index("按因子归因"))
+        self.assertLess(out.index("按因子归因"), out.index("长持仓亏损"),
+                        "新段落插在卖出原因与长持仓亏损之间")
+
+        self.assertEqual(list(saved["by_factor"]), ["boll|+1", "ma|0"])
+        self.assertEqual(saved["by_factor"]["boll|+1"],
+                         {"n": 2, "win_rate": 0.5,
+                          "avg_return": 0.0, "median_return": 0.0})
+        self.assertEqual(saved["by_factor"]["ma|0"],
+                         {"n": 1, "win_rate": 1.0,
+                          "avg_return": 10.0, "median_return": 10.0})
+        self.assertEqual(json.loads(json.dumps(saved["by_factor"])),
+                         saved["by_factor"], "落盘 JSON 能原样读回")
+        self.assertEqual(saved["trades"][0]["features"],
+                         {"vote_boll": 1, "vote_ma": 0},
+                         "trade 带买入单因子，落盘后可再喂回来归因")
+
+    def test_without_flag_json_is_empty_and_text_unchanged(self):
+        path = self.write_json({"orders": _factor_orders()})
+        out, saved = self._run_with_out(["--json", path])
+        self.assertNotIn("按因子归因", out, "没给 flag 不新增段落")
+        self.assertEqual(saved["by_factor"], {})
+        self.assertEqual(list(saved), ["source", "summary", "trades",
+                                       "open_positions", "skipped_sells",
+                                       "by_factor"])
+        self.assertIn("配对成交 2 笔 | 未平仓 0 笔 | 跳过卖出 0 笔", out)
+        self.assertIn("持有天数 中位 30 天 | p90 30 天", out)
+        positions = [out.index(text) for text in
+                     ("持有天数分布", "卖出原因", "长持仓亏损")]
+        self.assertEqual(positions, sorted(positions), "原有段落顺序不变")
+
+    def test_flag_without_features_says_nothing_to_attribute(self):
+        path = self.write_json({"orders": [_buy(), _sell()]})
+        out, saved = self._run_with_out(["--json", path, "--by-factor"])
+        self.assertIn("按因子归因", out)
+        self.assertIn("没有可归因的因子票", out, "空桶要有一句人话，不是空表")
+        self.assertEqual(saved["by_factor"], {})
+
+    def test_run_mode_also_attributes(self):
+        codes = self.write_text("600519\n")
+        out_path = self.path("run.json")
+        with mock.patch("backend.engine.backtest.BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.return_value = {
+                "status": "done", "error": None, "orders": _factor_orders()}
+            rc, out, err = _run_cli(["--run", "--codes-file", codes,
+                                     "--by-factor", "--out", out_path])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("按因子归因", out)
+        with open(out_path, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(list(saved["by_factor"]), ["boll|+1", "ma|0"])
+        self.assertEqual(saved["source"]["type"], "run")
 
 
 if __name__ == "__main__":

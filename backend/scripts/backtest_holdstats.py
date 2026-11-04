@@ -32,12 +32,19 @@
   （默认 `10**6`，等价 +∞），所以最后一桶的 label 写 `180+`；
 - **未平仓的 hold_days**：按 `orders` 里最晚的日期算（回测里就是截断日），
   不取今天 —— 纯函数不依赖运行时钟，同一份 JSON 什么时候跑都一样。
+- **因子归因**（`factor_buckets`）：只统计已平仓成交，按**买入单** `features`
+  里的 `vote_*` 键分 `因子|票向` 桶（`boll|+1` / `boll|-1` / `boll|0`）。票向
+  只认 -1/0/1，`None`/缺键/布尔/字符串/越界/非整数一律跳过。这里 **win_rate
+  是 0~1 的比例、保留 4 位**，与上面表格的百分数口径故意不同（文本输出时再
+  乘 100 显示）；`avg_return` / `median_return` 是百分比保留 2 位。桶按笔数
+  降序、同笔数按桶名升序，`orders` 顺序不影响结果。
 
 分层
 ----
-`pair_trades` / `hold_buckets` / `reason_bucket` / `by_reason` / `long_losers` /
-`summarize` / `load_orders` / `build_config` 是纯函数：不读文件、不连库、不看
-系统时钟，单测直接调。`_read_json` 才碰文件。
+`pair_trades` / `hold_buckets` / `reason_bucket` / `by_reason` /
+`factor_buckets` / `long_losers` / `summarize` / `load_orders` /
+`build_config` 是纯函数：不读文件、不连库、不看系统时钟，单测直接调。
+`_read_json` 才碰文件。
 
 引擎只在 `_run_backtest()` 里延迟 import —— `--help`、参数校验、读 JSON 都不会
 把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这一个入口。代码清单读取
@@ -48,6 +55,7 @@
 ----
     python -m backend.scripts.backtest_holdstats --json result.json
     python -m backend.scripts.backtest_holdstats --json result.json --min-days 90 --limit 5
+    python -m backend.scripts.backtest_holdstats --json result.json --by-factor
     python -m backend.scripts.backtest_holdstats --run --codes-file codes.txt \\
         --start 2024-01-01 --end 2024-12-31 --hold-days 30 --out hold30.json
     python -m backend.scripts.backtest_holdstats --run --codes-file codes.txt --quiet
@@ -60,6 +68,10 @@
 `--json` 与 `--run` 必须二选一。`--json` 接受三种形态：顶层 `orders`、
 `{"result": {"orders": ...}}`、或者裸的 orders 列表。
 
+`--by-factor` 只在文本里多打印一段「按因子归因」；`--out` 的 JSON 顶层恒定
+带 `by_factor`（不给 flag 时是 `{}`），配对出的每条 trade 也带买入单的
+`features`（没有就是 `{}`），所以落盘的 JSON 可以直接再喂回来做归因。
+
 退出码：0 成功；1 引擎异常或 `status != "done"`；2 参数/文件/解析错误
 （一律 stderr 一行中文，不抛栈）。
 """
@@ -69,6 +81,7 @@ import argparse
 import json
 import logging
 import math
+import numbers
 import os
 import statistics
 import sys
@@ -103,6 +116,10 @@ HOLD_EDGES = (0, 7, 30, 60, 90, 180, 10 ** 6)
 # 另加「到期换仓」（rotation 接上后的原因）与 unknown。
 REASON_PREFIXES = ("止损", "止盈", "到期换仓", "回测结束平仓")
 UNKNOWN_REASON = "unknown"
+
+# 买入单 features 里的因子票键前缀（`vote_boll` / `vote_ma` / ...）；归因桶
+# 名去掉这个前缀，`boll|+1`。
+FACTOR_PREFIX = "vote_"
 
 # 买入/卖出动作的写法：引擎只写中文，历史 JSON 里也可能有英文。
 _BUY_ACTIONS = ("买入", "buy")
@@ -206,6 +223,31 @@ def _edge_text(value) -> str:
 
 # ── 纯函数：FIFO 配对 ──────────────────────────────────────────────────────
 
+def _safe_features(value) -> dict:
+    """买入单的 features → 只含 JSON 可直接序列化的标量；不是 dict 就 `{}`。
+
+    `--run` 拿到的 orders 可能带着 numpy 标量（引擎内部算出来的），直接原样
+    塞进 `--out` 会让 `json.dump` 抛 `TypeError`。这里统一转成 Python 的
+    int/float/bool/str/None，认不出来的对象（自定义、Decimal 等）丢掉 ——
+    归因只关心 -1/0/1，丢脏数据比让整份报告失败划算。非字符串的键同样丢掉
+    （`factor_buckets` 只认 `vote_*` 字符串键）。
+    """
+    if not isinstance(value, dict):
+        return {}
+    cleaned = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(item, bool):
+            cleaned[key] = item
+        elif isinstance(item, numbers.Real):
+            number = float(item)
+            cleaned[key] = int(number) if number.is_integer() else number
+        elif item is None or isinstance(item, str):
+            cleaned[key] = item
+    return cleaned
+
+
 def _build_trade(code: str, buy: dict, sell: dict) -> dict:
     """把一对买入/卖出折成一条 trade（键顺序即契约顺序）。"""
     sell_date = _text(sell.get("date"))[:10]
@@ -245,6 +287,7 @@ def _build_trade(code: str, buy: dict, sell: dict) -> dict:
         "ret_pct": ret_pct,
         "pnl": pnl,
         "reason": reason,
+        "features": _safe_features(buy.get("features")),
     }
 
 
@@ -252,7 +295,9 @@ def pair_trades(orders) -> TradeList:
     """按代码 FIFO 把 orders 配成买卖对，返回 `TradeList`（`list[dict]`）。
 
     每条 trade：`{code, buy_date, sell_date, hold_days, buy_price, sell_price,
-    ret_pct, pnl, reason}`（顺序固定，直接进 JSON 好 diff）。
+    ret_pct, pnl, reason, features}`（顺序固定，直接进 JSON 好 diff）。
+    `features` 来自买入单（卖出单没有因子），没有就是 `{}`，不参与上面的
+    任何统计，只给 `factor_buckets` 用。
 
     - 卖出多于买入 → 该笔跳过，`skipped_sells` 累加；
     - 买入没等到卖出 → 进 `open_positions`，`hold_days` 按 orders 里最晚日期算
@@ -284,6 +329,8 @@ def pair_trades(orders) -> TradeList:
                 "day": day,
                 "price": _num(order.get("price")) or 0.0,
                 "quantity": _num(order.get("quantity")),
+                # 因子跟着买入单排队：FIFO 配对到哪笔买入，就带哪笔的 features。
+                "features": order.get("features"),
             })
             continue
 
@@ -422,6 +469,81 @@ def by_reason(trades) -> dict:
             "avg_hold_days": (_round1(sum(holds) / len(holds)) if holds else 0.0),
         }
     return summary
+
+
+def _vote_sign(value):
+    """票向归一成 -1 / 0 / 1；`None`、布尔、字符串、越界、非整数一律 None。
+
+    `numbers.Real` 而不是 `(int, float)`：`--run` 的 features 可能带 numpy
+    标量（`np.int64(1)` 也是 Real），只认 Python 原生类型会把归因整段丢掉。
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not number.is_integer():
+        return None
+    sign = int(number)
+    return sign if sign in (-1, 0, 1) else None
+
+
+def _is_closed(trade) -> bool:
+    """是否已平仓：卖出价 > 0，或者有收益数字（未平仓的 trade 两样都没有）。"""
+    sell_price = _num(trade.get("sell_price"))
+    if sell_price is not None and sell_price > 0:
+        return True
+    return _num(trade.get("ret_pct")) is not None
+
+
+def factor_buckets(trades) -> dict:
+    """按买入单的 `features` 里的因子票向归因。
+
+    返回 `{"boll|+1": {"n", "win_rate", "avg_return", "median_return"}, ...}`：
+
+    - 只统计**已平仓**成交（`_is_closed`：有卖出价或收益），没有 `features` 的
+      跳过 —— 历史 orders 里买入单不一定有因子；
+    - 键是 `因子|票向`：因子名取 `vote_*` 去掉前缀（`vote_kdj_macd` →
+      `kdj_macd`），票向写作 `+1` / `-1` / `0`；
+    - 票向不是 -1/0/1 的值（`None`、布尔、字符串、越界、非整数）跳过；键不是
+      `vote_` 前缀或前缀后为空（`vote_`）也跳过；
+    - 每桶：`n` 笔数、`win_rate` **0~1 的比例**（保留 4 位，`ret_pct > 0` 算
+      赢、0 算输）、`avg_return` / `median_return` 百分比保留 2 位。
+      注意 win_rate 的口径与 `hold_buckets` / `by_reason` 的百分数不同，
+      这里按需求给比例；
+    - 排序：n 降序 → 桶名升序（dict 插入序就是 JSON 输出序），所以打乱 trades
+      顺序结果完全一致；空输入 / 没有可归因的票 → `{}`。
+    """
+    samples: dict[str, list[float]] = {}
+    for trade in trades or ():
+        if not isinstance(trade, dict) or not _is_closed(trade):
+            continue
+        ret = _num(trade.get("ret_pct"))
+        if ret is None:
+            continue
+        features = trade.get("features")
+        if not isinstance(features, dict):
+            continue
+        for key, value in features.items():
+            if not isinstance(key, str) or not key.startswith(FACTOR_PREFIX):
+                continue
+            name = key[len(FACTOR_PREFIX):]
+            if not name:
+                continue
+            sign = _vote_sign(value)
+            if sign is None:
+                continue
+            label = f"{name}|{sign:+d}" if sign else f"{name}|0"
+            samples.setdefault(label, []).append(ret)
+
+    buckets = {}
+    for label, rets in samples.items():
+        buckets[label] = {
+            "n": len(rets),
+            "win_rate": round(sum(1 for ret in rets if ret > 0) / len(rets), 4),
+            "avg_return": _round2(sum(rets) / len(rets)),
+            "median_return": _round2(statistics.median(rets)),
+        }
+    order = sorted(buckets, key=lambda label: (-buckets[label]["n"], label))
+    return {label: buckets[label] for label in order}
 
 
 def long_losers(trades, min_days: int = DEFAULT_MIN_DAYS,
@@ -676,10 +798,36 @@ def _loser_table(losers) -> list[str]:
     return _render_table(("代码", "买入日", "卖出日", "持有", "收益", "原因"), rows)
 
 
+def _factor_table(buckets) -> list[str]:
+    """因子归因表：每桶一行（`boll|+1` 原样进第一列，便于 grep / 对账）。"""
+    if not buckets:
+        return ["没有可归因的因子票（买入单没有 features，或票向都不合法）。"]
+    rows = []
+    for label, item in buckets.items():
+        n = _as_int(item.get("n"), 0) or 0
+        if not n:
+            rows.append([label, "0", "-", "-", "-"])
+            continue
+        # 函数里 win_rate 是 0~1 的比例，表格沿用全篇的百分数写法。
+        win = _num(item.get("win_rate"))
+        rows.append([
+            label, str(n),
+            _fmt_pct(None if win is None else win * 100, sign=False),
+            _fmt_pct(item.get("avg_return")),
+            _fmt_pct(item.get("median_return")),
+        ])
+    return _render_table(("因子|票向", "笔数", "胜率", "均收益", "中位收益"), rows)
+
+
 def format_report(summary, skipped_sells: int = 0,
                   min_days: int = DEFAULT_MIN_DAYS,
-                  limit: int = DEFAULT_LIMIT) -> list[str]:
-    """把 `summarize()` 的结果排成人可读的多行文本（行列表，CLI 逐行 print）。"""
+                  limit: int = DEFAULT_LIMIT,
+                  by_factor=None) -> list[str]:
+    """把 `summarize()` 的结果排成人可读的多行文本（行列表，CLI 逐行 print）。
+
+    `by_factor` 是 `factor_buckets()` 的结果：`None` 表示没给 `--by-factor`，
+    整段不打印（保持旧输出逐行不变）；`{}` 表示给了 flag 但没有可归因的票。
+    """
     summary = summary if isinstance(summary, dict) else {}
     lines = [
         f"配对成交 {summary.get('trades', 0)} 笔 | "
@@ -697,6 +845,10 @@ def format_report(summary, skipped_sells: int = 0,
 
     lines.extend(["", "卖出原因"])
     lines.extend(_reason_table(summary.get("by_reason")))
+
+    if by_factor is not None:
+        lines.extend(["", "按因子归因"])
+        lines.extend(_factor_table(by_factor))
 
     top = f"前 {int(limit)} 条" if int(limit) > 0 else "全部"
     lines.extend(["", f"长持仓亏损（持有 ≥{int(min_days)} 天且收益 <0，"
@@ -749,6 +901,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"长持仓亏损的天数门槛（默认 {DEFAULT_MIN_DAYS}）")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, metavar="N",
                         help=f"长持仓亏损最多列几条（默认 {DEFAULT_LIMIT}，0 = 全部）")
+    parser.add_argument("--by-factor", action="store_true",
+                        help=("按买入单 features 的 vote_* 票向归因，"
+                              "文本多一段「按因子归因」（--out 的 by_factor 才非空）"))
     parser.add_argument("--out", default=None, metavar="PATH",
                         help="把摘要、配对的成交和未平仓明细另写一份 JSON（父目录自动创建）")
     parser.add_argument("--quiet", action="store_true",
@@ -909,8 +1064,11 @@ def main(argv: list[str] | None = None) -> int:
 
     trades = pair_trades(orders)
     summary = summarize(orders, min_days=args.min_days, limit=args.limit)
+    # None = 没给 --by-factor：文本不加段、--out 里写 {}（字段恒定存在）。
+    factor_report = factor_buckets(trades) if args.by_factor else None
     for line in format_report(summary, skipped_sells=trades.skipped_sells,
-                              min_days=args.min_days, limit=args.limit):
+                              min_days=args.min_days, limit=args.limit,
+                              by_factor=factor_report):
         print(line)
     logger.info("持仓体检完成：trades=%d open=%d skipped=%d",
                 summary["trades"], summary["open"], trades.skipped_sells)
@@ -922,6 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
             "trades": list(trades),
             "open_positions": list(trades.open_positions),
             "skipped_sells": trades.skipped_sells,
+            "by_factor": factor_report or {},
         }
         problem = _write_out(args.out, payload)
         if problem is not None:

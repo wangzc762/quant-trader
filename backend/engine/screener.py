@@ -4,6 +4,7 @@
 """
 import logging
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,11 @@ MIN_FACTOR_COVERAGE = 0.6
 # 市场宽度（上涨标的占比）只在样本足够时记录：绝对下限 + 相对历史全量的下限
 BREADTH_MIN_ROWS = 200
 BREADTH_MIN_RATIO = 0.5
+
+# 复核池新闻预热并发：东财新闻是 IO 等待，4 路实测 42s；默认 8 路，可用环境变量覆盖。
+DEFAULT_NEWS_PREWARM_WORKERS = 8
+NEWS_PREWARM_WORKERS_ENV = "QT_NEWS_PREWARM_WORKERS"
+NEWS_PREWARM_MAX_WORKERS = 16
 
 
 class ScreeningError(Exception):
@@ -2469,6 +2475,30 @@ def _apply_rel_strength(df):
 QBOT_PREWARM_LOOKBACK_DAYS = 200
 
 
+def _news_prewarm_workers(raw=None) -> int:
+    """解析复核池新闻预热并发数：坏值一律回落默认，绝不为一个环境变量炸掉选股。
+
+    `raw` 缺省（None）读 `QT_NEWS_PREWARM_WORKERS`；空串/非整数/未设置 → 8；
+    小于 1 → 1（并发数 0 会让 `ThreadPoolExecutor` 直接抛 ValueError）；
+    大于 16 → 16（东财有限流，再高只会把 `failed` 换上去，不会更快）。
+
+    纯函数、永不抛异常：解析失败就当作「没配」。
+    """
+    if raw is None:
+        raw = os.environ.get(NEWS_PREWARM_WORKERS_ENV)
+    if raw is None:
+        return DEFAULT_NEWS_PREWARM_WORKERS
+    try:
+        value = int(raw)
+    except Exception:       # 非整数/空串/奇怪类型：当作没配，不能让预热拖垮选股
+        return DEFAULT_NEWS_PREWARM_WORKERS
+    if value < 1:
+        return 1
+    if value > NEWS_PREWARM_MAX_WORKERS:
+        return NEWS_PREWARM_MAX_WORKERS
+    return value
+
+
 def _prewarm_qbot_review(pending) -> None:
     """复核池并行前的网络预热：先新闻、再 K 线；失败只降速，不影响评分。
 
@@ -2502,14 +2532,22 @@ def _prewarm_qbot_review(pending) -> None:
 
     news_s = 0.0
     news_n = 0
+    # prewarm 的返回字典原样带进日志：只打「新闻 N 只」看不出是成功还是全超时。
+    news_scored = news_failed = news_timeout = None
     try:
         from backend.engine.news_sentiment import prewarm
         t0 = time.monotonic()
-        result = prewarm(codes, types)
+        result = prewarm(codes, types, max_workers=_news_prewarm_workers())
         news_s = time.monotonic() - t0
         # prewarm 返回 {"requested", "scored", ...}；桩/旧版拿不到就按提交数算。
-        req = result.get("requested") if isinstance(result, dict) else None
-        news_n = len(codes) if req is None else int(req or 0)
+        if isinstance(result, dict):
+            req = result.get("requested")
+            news_n = len(codes) if req is None else int(req or 0)
+            news_scored = result.get("scored")
+            news_failed = result.get("failed")
+            news_timeout = result.get("timeout")
+        else:
+            news_n = len(codes)
     except Exception as e:     # 新闻源不可用：K 线照预取，worker 回落自取
         news_n = 0
         logger.warning("Qbot 复核新闻预热失败：%d 只（口径 %s），不影响评分: %s",
@@ -2534,8 +2572,9 @@ def _prewarm_qbot_review(pending) -> None:
         logger.warning("Qbot 复核K线预取失败：%d 只（口径 %s），不影响评分: %s",
                        len(codes), type_desc, e)
 
-    logger.info("复核池预热 %d 只（新闻 %d 只 / K线 %d 只，耗时 %.1fs）",
-                len(codes), news_n, bars_n, news_s + bars_s)
+    logger.info("复核池预热 %d 只（新闻 %d 只 / K线 %d 只，耗时 %.1fs；新闻 scored=%s failed=%s timeout=%s）",
+                len(codes), news_n, bars_n, news_s + bars_s,
+                news_scored, news_failed, news_timeout)
 
 
 def _apply_qbot_strategy_scores(df, max_rows: int):

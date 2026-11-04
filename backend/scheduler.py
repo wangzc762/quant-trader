@@ -107,6 +107,32 @@ def run_pre_market(mode: str = "sim", manual: bool = False, fast: bool = False):
         end_run(run_id, status)
 
 
+# ── ML 裁判状态负载 ─────────────────────────────────────────────────────────
+# 正常路径（umpire.judge）返回的字典自带 probability；「不可用」「异常」两条
+# 路径原来只有 available/verdict/reason，前端只能靠猜区分「没有概率」和
+# 「这条记录根本没有概率字段」。这里显式补一个 probability: None，让 null
+# 只代表「裁判没给出概率」，而不是「字段缺失」。
+
+def _umpire_state_unavailable(umpire) -> dict:
+    """裁判未训练/未加载时的状态负载（不含任何概率）。"""
+    return {
+        "available": False,
+        "verdict": "unavailable",
+        "probability": None,
+        "reason": getattr(umpire, "reason", "") or "裁判模型不可用",
+    }
+
+
+def _umpire_state_error(exc) -> dict:
+    """裁判调用抛异常时的状态负载（不含任何概率）。"""
+    return {
+        "available": False,
+        "verdict": "error",
+        "probability": None,
+        "reason": f"裁判异常：{exc}",
+    }
+
+
 def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = False):
     """
     盘前主流程。
@@ -357,16 +383,11 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                     else:
                         # 裁判没训练/没加载：这条买入没有二次审查。写进台账，
                         # 否则「审查通过」和「根本没有审查」长得一模一样。
-                        umpire_state = {
-                            "available": False,
-                            "verdict": "unavailable",
-                            "reason": getattr(umpire, "reason", "") or "裁判模型不可用",
-                        }
+                        umpire_state = _umpire_state_unavailable(umpire)
                         umpire_gaps.append(code)
                 except Exception as e:
                     logger.warning(f"Umpire 裁判异常 {code}: {e}")
-                    umpire_state = {"available": False, "verdict": "error",
-                                    "reason": f"裁判异常：{e}"}
+                    umpire_state = _umpire_state_error(e)
                     umpire_gaps.append(code)
 
             sig_dict = signal.model_dump()
