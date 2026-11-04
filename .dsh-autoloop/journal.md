@@ -2778,5 +2778,33 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 3. `backend/research/backtest.py:602-607` 同类「pnl==0 记亏损」未修（独立研究引擎）。
 4. `breakeven_trades` 未进 `backtest_sweep` 导出列。
 
+## 第 42 轮 · optimize + test（2026-11-04 09:00–09:20）口径进工具链、四窗口重读、0.04pp 追到成交价守卫
+
+**三路交付（提交 `7e4a2bc`，6 文件 +599/−19）**
+- `backend/engine/qbot_strategies.py`：`_CACHE_STATS` 六键 + `cache_stats()`（只读副本）+ `reset_runtime_caches()` 清零。
+- `backend/scripts/backtest_pool.py`：`format_cache_stats()`、`--cache-stats`；`--out` JSON 恒含 `cache_stats` / `cache_stats_before_reset`，reset 先于引擎构造。
+- `backend/scripts/backtest_sweep.py`：`CSV_FIELDS` 10→11 列，`breakeven_trades` 紧跟 `total_trades`。
+- `backend/research/backtest.py:554`：胜率改 `wins/(wins+losses)` + `breakeven_trades` + 全盈利 `inf`（旧 0.0 把全胜显示成最差）；`win_rate` 保留 0~1 比率口径。
+- 本地 `Ran 155 tests / OK`。
+
+**部署与真机**：服务器 HEAD `7e4a2bc`，`/health/ready=200`；容器全量 **`Ran 2742 tests in 153.257s / OK (skipped=24)`**。
+
+**新口径四窗口（277 只池，top_n=3，max_stocks=5，10 万）**
+
+| 窗口 | 收益 | 基准 | 超额 | 回撤 | Sharpe | 笔数 |
+|---|---|---|---|---|---|---|
+| 2023-11→2024-10 | +16.51% | +8.96% | +7.55pp | 22.91% | 0.884 | 34（skip 19）|
+| 2024-11→2025-10 | +3.08% | +19.30% | −16.22pp | 7.38% | 0.303 | 11 |
+| 2025-11→2026-10 | −9.96% | −14.35% | +4.39pp | 16.84% | −0.808 | 21 |
+| 2026-01→10 | −29.34% | −15.52% | −13.82pp | 30.83% | −2.070 | 22 |
+
+**0.04pp 结案**：y2 本轮 +3.08%，§27 是 +3.04%，先怀疑「同日成交顺序」。真机三组乱序（正序 / 倒序 / `Random(7)` 洗牌，跑前 `reset_runtime_caches()`）orders sha1 全等（`3aa67d968dda5bee`）、收益全等 → **顺序依赖已不存在**。真实原因是 §27 早于第 40 轮 `_get_cached_price` 的成交价守卫（帧过期/目标日超出末日 → None，不用错价成交）：笔数不变（11）而价格路径微调，`skipped_no_price=0` 说明守卫没误伤。**§27 的 +3.04% 作废，+3.08% 为规范读数**；HANDOFF §32.3 已按证据改写。
+
+**待办**
+1. `--cache-stats` 跑四窗口，量化窗口守卫的取数代价（bars/eval/price 命中率）。
+2. 用新口径重跑 §19 网格与 §23–§26 拆池（收益/笔数应与旧值逐位一致）。
+3. 研究引擎指标是否要在任务详情接口展示（当前只落台账 JSON，无 UI）。
+
+
 
 

@@ -1062,4 +1062,46 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 3. `backend/research/backtest.py:602-607` 有同类「`pnl == 0` 记亏损」问题（独立研究引擎，未动）。
 4. `breakeven_trades` 未进 `backtest_sweep` 的 CSV 导出列。
 
+## 32. 第 42 轮：口径落进工具链 + 新口径下的四窗口读数（2026-11-04，提交 `7e4a2bc`）
+
+### 32.1 修了什么
+
+- **缓存代价可见**：`backend/engine/qbot_strategies.py` 加 `_CACHE_STATS`（六键 `bars_hit/bars_miss/eval_hit/eval_miss/price_hit/price_miss`）+ `cache_stats()` 返回副本，`reset_runtime_caches()` 清零；`backend/scripts/backtest_pool.py` 加 `--cache-stats`：`format_cache_stats()` 打印「bars 命中 x / 未命中 y（命中率 z%）」，`--out` 的 JSON 恒含 `cache_stats` 与 `cache_stats_before_reset`，且 reset 在读统计前发生。
+- **`breakeven_trades` 进导出**：`backend/scripts/backtest_sweep.py` 的 `CSV_FIELDS` 从 10 列变 11 列，`breakeven_trades` 紧跟 `total_trades`。
+- **研究引擎同源缺陷**：`backend/research/backtest.py:554 _summarize` 原本 `pnl == 0` 也算亏损、全盈利时 `profit_loss_ratio` 返回 0.0（把全胜显示成最差）。改为胜率 `wins/(wins+losses)`、新增 `breakeven_trades`、全盈利返回 `inf`。**`win_rate` 仍保留 0~1 比率口径**（历史台账就是 `0.1667`，且无 UI 消费），Sharpe 原本已是「全收益 + ddof=1」，未改。
+- 测试：`test_backtest_pool` 53→63、`test_backtest_sweep` 68→80、新建 `test_research_backtest_metrics` 8 条；本地 155 条 OK。
+
+### 32.2 新口径下的四窗口（277 只池，top_n=3，max_stocks=5，10 万，2026-11-04 真机）
+
+| 窗口 | 收益 | 基准 | 超额 | 回撤 | Sharpe | 笔数 |
+|---|---|---|---|---|---|---|
+| 2023-11-01→2024-10-31 | +16.51% | +8.96% | +7.55pp | 22.91% | 0.884 | 34（skip 19）|
+| 2024-11-01→2025-10-31 | +3.08% | +19.30% | −16.22pp | 7.38% | 0.303 | 11 |
+| 2025-11-01→2026-10-31 | −9.96% | −14.35% | +4.39pp | 16.84% | −0.808 | 21 |
+| 2026-01-05→2026-10-31 | −29.34% | −15.52% | −13.82pp | 30.83% | −2.070 | 22 |
+
+### 32.3 0.04pp 的真相：不是顺序依赖，是第 40 轮的成交价守卫
+
+同一窗口 y2（2024-11-01→2025-10-31）本轮读到 **+3.08% / 11 笔**，§27 的规范读数是 **+3.04% / 11 笔**；3y 窗口的 +42.50% / 48 笔则与 §27 逐位一致。先按「顺序依赖」假设做了三次真机复现（277 只池，`fwd` / `reversed` / `Random(7).shuffle`，每次前 `reset_runtime_caches()`）：
+
+```
+fwd {'ret': 3.08, 'trades': 11, 'sha': '3aa67d968dda5bee'}
+rev {'ret': 3.08, 'trades': 11, 'sha': '3aa67d968dda5bee'}
+shf {'ret': 3.08, 'trades': 11, 'sha': '3aa67d968dda5bee'}
+```
+
+**三次 orders 的 sha1 完全相同** → 顺序依赖在 y2 窗口已经被第 32 轮的 tie-break 消灭干净，§32.3 原先的猜测不成立。真实原因是 §27 的读数早于第 40 轮（`39fe4e1`）的成交价守卫：`_get_cached_price` 现在「帧过期 / 目标日超出帧末日」一律返回 None（宁可少成交，不拿错价成交），于是那些「用帧末日价冒充未来成交价」的成交被改写/顺延。y2 复跑明细：`skipped_no_price=0`、`skipped_no_data=0`、`exit_reasons {止盈3, 止损3, 回测结束平仓5}`、Sharpe 0.303、胜率 36.4%、PF 1.33、回撤 7.38%——笔数恰好不变、只有价格路径微调，符合「成交价被纠正」而不是「换了标的」。**结论：+3.08% 是当前代码的规范读数，§27 的 +3.04% 作废；顺序依赖问题按已修复处理，不再追。**
+
+### 32.4 验证
+
+- 容器全量（`7e4a2bc`）：**`Ran 2742 tests in 153.257s / OK (skipped=24)`**；`/health/ready=200`。
+- 三组乱序复现见上；`test_suite_integrity` 通过（新增 `test_research_backtest_metrics` 无重名）。
+
+### 32.5 待办
+
+1. `--cache-stats` 真机量化四窗口的取数代价（命中率、窗口守卫重取次数）。
+2. 用新口径重跑 §19 网格、§23–§26 拆池（收益与笔数应与旧值逐位一致，若不齐才说明还藏着顺序依赖）。
+3. `backend/tests/test_research.py::QualityGateTest` 3 条失败是**本机无交易日历**导致（注入 2025–2027 日历后全部通过），不是回归。
+4. `backend/research/backtest.py` 的 `win_rate` 保留 0~1 比率（历史台账 `0.1667` 口径），不在 UI 展示，未改成百分数。
+
 
