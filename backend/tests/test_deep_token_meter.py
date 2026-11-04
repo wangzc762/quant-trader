@@ -390,13 +390,15 @@ class _ImportBlocker:
         return self._real(name, globals, locals, fromlist, level)
 
 
-def _run_analyze(*, propagate=None, client_cls=None, patch_record_llm=False):
+def _run_analyze(*, propagate=None, process_signal=None, client_cls=None,
+                 patch_record_llm=False):
     """在打好桩的环境里跑一次 analyze_stock，返回 (signal, recorder, docs)。"""
     collection = _FakeCollection()
     db = _FakeDB(collection)
     with ExitStack() as stack:
         _cfg, recorder, _graph, _processor = _install_stubs(
-            stack, propagate=propagate, patch_record_llm=patch_record_llm)
+            stack, propagate=propagate, process_signal=process_signal,
+            patch_record_llm=patch_record_llm)
         if client_cls is not None:
             _patch_modules(stack, {"langchain_openai":
                                    _fake_module(client_cls)})
@@ -486,6 +488,31 @@ class AnalyzeStockMeterIntegrationTest(_MeterTestBase):
                                            "completion_tokens": 10})
         self.assertEqual(kwargs["extra"]["usage_source"], "provider:meter")
         self.assertIn("boom", signal.reasoning)
+
+    def test_process_signal_failure_still_reports_spent_tokens(self):
+        # propagate 成功、用了真 token，但 process_signal 抛异常：记账走
+        # analyze_stock 里共用 finally 的那条路径，usage 不能丢。
+        _MeteredClient.replies = [_usage_result(30, 5)]
+
+        def _propagate(*args, **kwargs):
+            _MeteredClient()._generate([])
+            return {"trader_investment_plan": REPORT}, "final"
+
+        def _broken_signal(*args, **kwargs):
+            raise RuntimeError("processor down")
+
+        signal, recorder, _docs = _run_analyze(
+            propagate=_propagate, process_signal=_broken_signal,
+            client_cls=_MeteredClient, patch_record_llm=True)
+
+        recorder.assert_called_once()
+        kwargs = recorder.call_args.kwargs
+        self.assertEqual(kwargs["usage"], {"prompt_tokens": 30,
+                                           "completion_tokens": 5})
+        self.assertEqual(kwargs["extra"]["usage_source"], "provider:meter")
+        self.assertFalse(recorder.call_args.args[6])          # ok=False
+        self.assertIn("RuntimeError", recorder.call_args.args[7])
+        self.assertTrue(signal.reasoning.startswith("分析异常:"))
 
     def test_meter_import_failure_is_noop_and_analysis_still_completes(self):
         blocker = _ImportBlocker()

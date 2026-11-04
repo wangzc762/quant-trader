@@ -141,7 +141,7 @@ def _run_main(argv):
     return code, rows, summary, err.getvalue()
 
 
-class _TmpDirCase(unittest.TestCase):
+class _AbPromptTempDirCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ab_sys_head_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -282,7 +282,7 @@ class CompactHeadTests(unittest.TestCase):
 
 # ── 4. 样本提取 ───────────────────────────────────────────────────────
 
-class LoadBuyPointsTests(_TmpDirCase):
+class LoadBuyPointsTests(_AbPromptTempDirCase):
     def test_dedupes_sorts_and_ignores_sells(self):
         path = self.write_orders(BUY_ROWS)
         points = sp.load_buy_points(path)
@@ -407,7 +407,7 @@ AGREE_ACTIONS = {
 }
 
 
-class CliTests(_TmpDirCase):
+class CliTests(_AbPromptTempDirCase):
     def _path(self) -> str:
         return self.write_orders(_three_orders()["orders"])
 

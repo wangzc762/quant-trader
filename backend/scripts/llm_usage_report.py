@@ -894,7 +894,11 @@ def _token_source_lines(mix) -> list[str]:
     逐 scene 编造 0 行）。来源按桶合并，``provider:meter`` 这类前缀变体都进
     ``provider=``。
     """
-    lines = ["token_source 分布（estimate=字符估算 / provider=真实回传）："]
+    # other 里混着两种东西：早于 token_source 字段的老记录（字段缺失），以及
+    # 将来 provider 换名后的未知值。不逐条区分是因为用户能做的决策一样——
+    # 这些行没有可信的 token 来源，只能当估算看。写进表头免得被读成「第三种来源」。
+    lines = ["token_source 分布（estimate=字符估算 / provider=真实回传 / "
+             "other=字段缺失或未知）："]
     if not isinstance(mix, dict):
         mix = {}
     rows = []
@@ -987,9 +991,23 @@ def render(summary, details, sections, days, deep_signal=None,
             f" / output {_as_int(deep.get('output_tokens')):,} token，"
             f"占窗口 prompt token 的 {share * 100:.1f}%")
         # 这个数只是下限，必须说清楚，否则会被当成「深度分析很便宜」的证据。
-        lines.append(
-            "  注：deep_signal 的 prompt 只计喂给 SignalProcessor 的报告长度"
-            "（analyst.py:198-203），多智能体内部消耗不计入，占比是下限。")
+        # 但 2026-11-04 起 `_deep_token_meter` 能截到 ChatOpenAI 回传的真实
+        # usage：那些记录的 prompt/output 是实打实的，不能再笼统说「只计报告
+        # 长度」，否则会把真数据也当成估算。
+        _deep_provider = 0
+        _deep_mix = (token_source_mix or {}).get(DEEP_SCENE)
+        if isinstance(_deep_mix, dict):
+            _deep_provider = sum(
+                max(0, _as_int(value)) for source, value in _deep_mix.items()
+                if _token_source_bucket(source) == "provider")
+        if _deep_provider:
+            lines.append(
+                f"  注：其中 {_deep_provider:,} 次按模型回传的真实 usage 计入；"
+                "其余仍是报告长度估算（多智能体内部消耗不计），占比是下限。")
+        else:
+            lines.append(
+                "  注：deep_signal 的 prompt 只计喂给 SignalProcessor 的报告长度"
+                "（analyst.py:198-203），多智能体内部消耗不计入，占比是下限。")
     else:
         lines.append(DEEP_MISSING_NOTE)
 
