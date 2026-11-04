@@ -3254,3 +3254,41 @@ duration / `scored` / `failed` / `timeout`，并抽查 3 只评分与改动前�
 **下一轮优先级**：①`deep_signal` 的 token 真值（现在仍是 estimate）与阶段计时比值；②system 段（1110 字里 ~1153 字符的 system 占 68–74%）做 A/B 裁剪；③预热的 `scored/failed/timeout` 真机对照（8 路 vs 4 路）；④把 `backtest_grid` 这类「同进程多参数格」固化进 `backend/scripts/`。
 
 **补充（同日）**：3.8 年窗口（2023-01-03→2026-10-31）TP 同样非单调：tp20 +50.87%、tp30 +72.06%、tp50 +14.60%、tp100 +32.40%（tp50 两个窗口都最差）。结论不变：不改默认 TP。
+
+## 第 18 轮 · test（11-04 13:0x，部署 `f1e1456`）
+
+**1. 部署与全量**：服务器 `HEAD=f1e1456`、ready=200、容器 `Ran 3009 tests / OK (skipped=24)`（本轮已在上一条相位跑过，未再改代码）。
+
+**2. 裁判 payload（真机）**
+
+```
+helper_unavailable {"available": false, "verdict": "unavailable", "probability": null, "reason": "未训练"}
+helper_error       {"available": false, "verdict": "error", "probability": null, "reason": "裁判异常：boom"}
+```
+
+部署镜像里 `scheduler.py:116/126` 两个 helper 与 `:386/:390` 调用点都在。存量 SQLite `signals.umpire` 只到 11-02（5 条，全是旧三键），要等下一次 08:50 盘前才会出现带 `probability: null` 的行。
+
+**3. 因子归因（真机，`pool_y3.json` 21 笔闭环）**
+
+```
+boll|0        21    23.81%   -2.42%   -8.13%
+ma|-1         21    23.81%   -2.42%   -8.13%
+fund_flow|0   19    21.05%   -3.24%   -8.13%
+rsi|+1        13    38.46%   +1.37%   -5.61%
+aroon|0        9    33.33%   +3.05%   -7.45%
+```
+
+同期 `卖出原因`：止损 13 笔（0% 胜率、均 −8.79%、均持有 70.7 天）、止盈 3 笔（100%、+25.35%、51.3 天）、结束平仓 5 笔。**y3 窗口的亏损主要是「止损在 70 天后才触发」**——止损线是相对买入价 −8%，不是时间止损，这解释了为什么 h=90 全池验证失败（时间止损砍掉的是还没亏到 −8% 的仓）。
+
+**4. 预热并发的真机 A/B（120 只复核池，同进程顺序跑）**
+
+| workers | 新闻预热门 | 预耗时 | 选股总耗时 | scored/failed/timeout |
+|---|---|---|---|---|
+| 4 | 120 | 86.2s | 165.2s | 120 / 0 / 0 |
+| 8（默认） | 120 | **32.7s** | **95.1s** | 120 / 0 / 0 |
+
+结论：**默认 8 路站得住**（预热 2.6×、总耗时 −42%，失败数与 4 路同为 0）。`QT_NEWS_PREWARM_WORKERS` 解析在真机同样正确（4→4、12→12、99→16、unset→8）。
+
+**5. 新发现（下一轮要查）**：同一进程里连跑两次选股，候选 15 只、regime 都相同，但 `buyable_count` 一次 **3**、一次 **0**。两次之间隔了 ~3 分钟，`evaluate_symbol` 的 45s TTL 已过期，理论上应重算得同一结果；要么是行情/新闻缓存刷新导致分数跨过 0.60 线，要么是选股链路里还有排序之外的顺序依赖（与 §32 的回测 tie-break 同类）。**下一轮 analyze 第一件事就是拿 `candidate_score` 逐只对比两次结果。**
+
+**下一轮优先级**：①选股两次运行 `buyable_count` 3 vs 0 的根因（先查是否行情快照时间差导致分数漂移）；②`deep_signal` 的真实 token（现在仍是 `token_source=estimate`）与 `stages` 三段的占比；③system 段（~1153 字符，占 prompt 68–74%）的 A/B 裁剪，样本要包含真实买卖点。
