@@ -1231,7 +1231,7 @@ prompt_chars=4050  total_tokens=2779
 ```
 
 - **95% 的时间在 `propagate()`（多智能体循环）**：数据准备 2.8s、信号抽取 16.2s 都是小头。
-- 旧的「p50 18.9s」只统计了 `process_signal` 一段，与整段耗时不可比（已在 §35.3 标注）。
+- 旧的「p50 18.9s」只统计了 `process_signal` 一段，与整段耗时不可比（已在 §34.2 标注节点计时的错位）。
 - 当天的 371s 属数据源/网络状态（此前多次 RemoteDisconnected），不是常态；但阶段拆分从此可用。
 - 历史 8 条旧 doc 的 `stages/token_source` 为 null，新 doc 起才有。
 
@@ -1282,3 +1282,63 @@ category_pct: tool_calls 17.2 / message_clearing 11.4 / research_team 20.3
 1. ~~查 `Msg Clear *` 为何 48s~~ → 已查明是 TA 计时错位，不是清理慢；若还要节点级真相，需在 `analyst.py` 侧按 chunk 自己打时间戳（或在 `_agent_timing` 里把值按序列前移一位，但要先确认 TA 版本行为不漂移）。
 2. 把四窗口读数更新进 §28（旧表是修复前口径）。
 3. 新口径重跑 §19 参数网格。
+
+## §34 第 15–17 轮：矩阵 CLI 真 bug、计时错位更正、裁判 payload、因子归因与 TP 的路径依赖（11-04，`f1e1456`）
+
+### §34.1 `backtest_matrix` 的子进程参数是错的（真 bug，`4f6063c`）
+
+`backend/scripts/backtest_matrix.py:483` 原来拼 `[sys.executable, "-m", WORKER_MODULE, "--worker", payload_path]`，但 `--worker` 是 `action="store_true"`，载荷必须走 `--payload PATH`。真机首跑每格 `worker 退出码 2`、stderr `error: unrecognized arguments: /tmp/backtest-matrix-.../cell-001.json`。
+
+修法：抽出 `_worker_command(payload_path) -> list[str]`，测试里把命令喂回 `_build_parser().parse_args()`（原实现必红）。修后真机 `cells=1 ok=1 failed=0`，`orders_sha1=954da10c6c25b333`，与 `backtest_repeat --runs 2 --shuffle` 的两次 hash 完全一致 → 跨工具确定性成立。
+
+教训：46 条单测只覆盖 `_run_cli()`，没覆盖「父进程怎么拼命令」——**CLI 的 argv 拼装必须有一条端到端断言**。
+
+### §34.2 深度分析的节点计时整体前移一位（更正 §之前的解读）
+
+`trading_graph.py:700-800` 在 chunk 到达时结算上一个节点的耗时，而 chunk 是节点**完成时**产出的：记录在 `current_node_name` 名下的是**下一个节点**的耗时，最后一个节点没有记录。所以「Msg Clear Fundamentals 48s」不是消息清理慢，而是紧随其后那个节点的耗时。
+
+`backend/engine/analyst.py` 的 `_agent_timing(pm)` 只是原样搬运 TA 的 `node_timings`，因此 **`agent_timing.top` 的节点名与耗时错位一格**。HANDOFF 里不按节点名做任何优化决策；要按节点优化，得先在 `analyst.py` 侧自己按 chunk 打时间戳。
+
+### §34.3 裁判 payload 补 `probability: None`（待续项清掉）
+
+`backend/scheduler.py:110-133` 新增 `_umpire_state_unavailable(umpire)` 与 `_umpire_state_error(exc)`，两态都带 `probability: None`，调用点 `:383-391`。语义：`null` = 裁判没给概率，而不是「字段缺失」。14 条测试，含「剔除 probability 后与旧字面量逐字段相等」。
+
+### §34.4 `backtest_holdstats --by-factor`：因子归因不再是临时脚本
+
+买入单 `features.vote_*` 按 `因子|票向` 分桶（`boll|+1`、`boll|0`…），只统计已平仓成交，票向只认 -1/0/1；每桶 `n / win_rate(0~1) / avg_return / median_return(百分比)`，排序 n 降序再桶名升序，打乱输入结果不变。`--out` 顶层恒有 `by_factor`（未给 flag 为 `{}`）。
+
+真跑（2025 年 60 只池、15 笔）：`boll|+1` 2 笔 50%/+0.00%、`kdj_macd|-1` 1 笔 100%/+10%、`ma|+1` 1 笔 0%/−10%、`ma|0` 1 笔 100%/+10% —— 样本太小，只能当「桶级读数」用，不足以给权重。
+
+### §34.5 预热并发可配
+
+`backend/engine/screener.py:33-36` 新增 `DEFAULT_NEWS_PREWARM_WORKERS=8`、`NEWS_PREWARM_WORKERS_ENV="QT_NEWS_PREWARM_WORKERS"`、`NEWS_PREWARM_MAX_WORKERS=16`；`:2478-2499` 纯函数 `_news_prewarm_workers(raw=None)`（脏值一律回 8，不抛）；`:2540` 调用处传 `max_workers=`；`:2575-2577` 日志新增 `scored/failed/timeout`。
+
+### §34.6 参数网格（277 只，2023-11-01→2026-10-31，m5，10 万）
+
+| SL/TP | top_n=2 | top_n=3 |
+|---|---|---|
+| 6/20 | +30.39 / +18.78pp / DD 23.37 / 0.821 / 50 笔 | +34.27 / +22.66pp / 21.42 / 0.895 / 48 |
+| 6/30 | +27.36 / +15.75pp / 23.37 / 0.636 / 43 | +42.61 / +31.00pp / 21.42 / 0.861 / 41 |
+| 8/20（默认） | +26.97 / +15.36pp / 22.40 / 0.690 / 47 | +42.50 / +30.89pp / 22.91 / 0.939 / 48 |
+| 8/30 | +87.37 / +75.76pp / 22.40 / 1.666 / 44 | **+96.91 / +85.30pp / 22.91 / 1.645 / 41** |
+| 12/20 | +12.07 / +0.46pp / 22.94 / 0.403 / 27 | −0.81 / −12.42pp / 24.07 / 0.033 / 27 |
+| 12/30 | +11.57 / −0.04pp / 25.28 / 0.356 / 24 | +6.04 / −5.57pp / 25.42 / 0.226 / 24 |
+
+### §34.7 四窗口复查：TP 是路径依赖，不是杠杆（**不改默认 0.20**）
+
+| 窗口（top_n=3） | 8/20 | 8/30 | 8/40 | 6/40 |
+|---|---|---|---|---|
+| 2023-11→2024-10（基准 +8.96） | **+16.51 / +7.55pp** | +4.60 / −4.36 | +3.63 / −5.33 | +0.73 / −8.23 |
+| 2024-11→2025-10（基准 +19.30） | +3.08 / −16.22 | +9.25 / −10.05 | +9.62 / −9.68 | +13.50 / −5.80 |
+| 2025-11→2026-10（基准 −14.35） | −9.96 / +4.39 | **−5.15 / +9.20** | −13.11 / +1.24 | −11.65 / +2.70 |
+| 2026-01→10（基准 −15.52） | −29.34 / −13.82 | −25.53 / −10.01 | −16.74 / −1.22 | −17.98 / −2.46 |
+
+3y 窗口的 TP 单调性：tp20 **+42.50%**、tp30 **+96.91%**、tp50 **+17.70%**、tp100 **+54.92%** —— **非单调**。
+
+结论：tp30 的 3y 高收益来自「少数长持赢家恰好跨过窗口边界」的单一路径，换年度切分方向就反过来（y1a 偏好 tp20、y2/y3/ytd 偏好 tp30）。与 §28（h=90）、§21（权重实验）同类：**单窗口最优点不采**，默认 `take_profit_pct=0.20` 保持。
+
+### §34.8 运维教训
+
+- 容器里没有 `ps`/`pkill`；后台任务要 `setsid nohup docker exec ... < /dev/null &`，否则 SSH 断开会被收到。
+- `prefetch_bars(codes, start_date, end_date)` 没有 `days`/`max_workers` 参数。
+- 多参数格要用**同一进程**跑（同窗口缓存可复用）：逐格新进程会把 277 只的冷取成本乘 N。

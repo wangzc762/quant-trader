@@ -3205,3 +3205,50 @@ cumtime  函数
 **下一轮验收口径**：W1 用 `python -m backend.scripts.llm_usage_report --days 1 --deep-only` 之外，
 直接查 SQLite `signals.umpire` 是否出现 `probability: null`；W3 用真机 `run_screening` 对比
 duration / `scored` / `failed` / `timeout`，并抽查 3 只评分与改动前一致。
+
+## 第 17 轮 · optimize（11-04 中午，`f1e1456`）
+
+**1. 三路交付（文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/scheduler.py`、新建 `backend/tests/test_umpire_payload.py` | 裁判 unavailable/error 两态补 `probability: None`（`_umpire_state_unavailable` / `_umpire_state_error`，scheduler.py:110-133，调用点 383-391）；14 条测试，含「与旧字面量逐字段等价」校验 |
+| W2 | `backend/scripts/backtest_holdstats.py`、`backend/tests/test_backtest_holdstats.py` | `--by-factor` 因子归因：买入单 `features.vote_*` 分桶（`因子|票向`），每桶 n/win_rate/avg/median，n 降序再桶名升序；15 条新测试（42→57） |
+| W3 | `backend/engine/screener.py`、新建 `backend/tests/test_screening_prewarm.py` | 预热并发可配（`QT_NEWS_PREWARM_WORKERS`，默认 8，上限 16，脏值不抛）、预热结构化日志（scored/failed/timeout）；16 条测试 |
+
+我另修了既有 `backend/tests/test_screener_prewarm.py:134` 的日志参数断言（7 个参数）。
+
+**2. 验收与部署**：本地 92 tests OK → 提交 `f1e1456` → 部署 → 容器 **`Ran 3009 tests in 148.879s / OK (skipped=24)`**，ready=200。
+
+**3. 参数网格（277 只、2023-11-01→2026-10-31、top_n/max_stocks 见下）**
+
+| SL/TP | top_n=2 收益/超额/DD/Sharpe/笔数 | top_n=3 |
+|---|---|---|
+| 6/20 | +30.39 / +18.78 / 23.37 / 0.821 / 50 | +34.27 / +22.66 / 21.42 / 0.895 / 48 |
+| 6/30 | +27.36 / +15.75 / 23.37 / 0.636 / 43 | +42.61 / +31.00 / 21.42 / 0.861 / 41 |
+| 8/20（默认） | +26.97 / +15.36 / 22.40 / 0.690 / 47 | **+42.50 / +30.89 / 22.91 / 0.939 / 48** |
+| 8/30 | **+87.37 / +75.76 / 22.40 / 1.666 / 44** | **+96.91 / +85.30 / 22.91 / 1.645 / 41** |
+| 12/20 | +12.07 / +0.46 / 22.94 / 0.403 / 27 | −0.81 / −12.42 / 24.07 / 0.033 / 27 |
+| 12/30 | +11.57 / −0.04 / 25.28 / 0.356 / 24 | +6.04 / −5.57 / 25.42 / 0.226 / 24 |
+
+**4. 四窗口验证（top_n=3，m5，同池）：TP 不是稳健杠杆**
+
+| 窗口 | 8/20 | 8/30 | 8/40 | 6/40 |
+|---|---|---|---|---|
+| y1a 2023-11→2024-10 | **+16.51 / +7.55** | +4.60 / −4.36 | +3.63 / −5.33 | +0.73 / −8.23 |
+| y2 2024-11→2025-10 | +3.08 / −16.22 | +9.25 / −10.05 | +9.62 / −9.68 | +13.50 / −5.80 |
+| y3 2025-11→2026-10 | −9.96 / +4.39 | **−5.15 / +9.20** | −13.11 / +1.24 | −11.65 / +2.70 |
+| ytd 2026-01→10 | −29.34 / −13.82 | −25.53 / −10.01 | −16.74 / −1.22 | −17.98 / −2.46 |
+
+（收益 / 超额 pp；基准 y1a +8.96 / y2 +19.30 / y3 −14.35 / ytd −15.52）
+
+**5. 3y 窗口 TP 单调性（决定性证据）**：tp20 **+42.50%**、tp30 **+96.91%**、tp50 **+17.70%**、tp100 +54.92% —— **非单调**。同样的 tp 在逐年窗口上方向还相反（y1a tp20 最好、y2/y3/ytd tp30 最好）。
+
+**结论：`take_profit_pct` 保持默认 0.20 不改。** tp30 的 +96.91% 是单一路径上的运气（长持赢家恰好跨过窗口），不是「让利润奔跑」的稳健证据；与 §28（h=90 全池验证失败）、§21（权重实验失败）同一类教训：**单窗口最优点不采**。
+
+**6. 教训**
+- 容器里没有 `ps`/`pkill`；后台任务用 `setsid nohup docker exec ... < /dev/null &` 才不会被 SSH 会话收走。
+- `prefetch_bars(codes, start_date, end_date)` 没有 `days`/`max_workers` 参数（我传错两次，白跑两次）。
+- 逐格新进程重跑网格会把「每格冷取 277 只 K 线」的成本乘 12 倍（首格 76.8s，单进程复用缓存后 34–60s/格）；同一窗口的多个参数格应在**同一进程**里跑。
+
+**下一轮优先级**：①`deep_signal` 的 token 真值（现在仍是 estimate）与阶段计时比值；②system 段（1110 字里 ~1153 字符的 system 占 68–74%）做 A/B 裁剪；③预热的 `scored/failed/timeout` 真机对照（8 路 vs 4 路）；④把 `backtest_grid` 这类「同进程多参数格」固化进 `backend/scripts/`。
