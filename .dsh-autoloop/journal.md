@@ -2717,3 +2717,23 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 
 **下一轮优先级**：①修 `analyze_stock` 失败记账（P0，可观测性）；②`_bars_cache`/`_EVAL_CACHE` 加窗口维度或提供 `reset_runtime_caches()`，并写「同进程多窗口」回归测试（P0，复现性）；③用子进程隔离重跑 sl ∈ {0,45,60,75} 的分年度矩阵（P1）；④`backtest_sweep` 多格也要子进程隔离（P1）；⑤ETF 资金流扩量、退市缺口清单（P2）。
 
+## 第 40 轮 · optimize（2026-11-04 08:11–08:40）缓存窗口守卫、深度分析失败记账、子进程矩阵
+
+**三路并行交付（提交 `39fe4e1`，已推送；服务器仍失联，未部署、未跑容器全量）**
+
+1. **深度分析失败记账** — `backend/engine/analyst.py`：`analyze_stock` 主体包内层 `try/except`，失败时记一条 `deep_signal`（`ok=False`、`error=f"{type(exc).__name__}: {exc}"[:300]`、`latency=int(总耗时*1000)`），用 `_recorded` 标志保证「`process_signal` 自己抛」时仍只有一条；异常照旧抛给外层转成 HOLD Signal，返回值语义不变。另外把 `process_signal` 的 `try/finally` 改成 `try/except/finally`，`_ps_err` 记真实异常 —— 原来失败一律写「process_signal 返回空」，与「模型没给结论」分不开。`_t0`（整次）与 `_ps_t0`（分段）分开计时。新建 `backend/tests/test_deep_signal_failure.py` 10 条全打桩（`sys.modules` 注入 tradingagents 与 `langchain_openai` stub，本机没装后者，不能直接 patch）。四条路径各恰好一条记录，成功路径三重锁定 `call_count == 1`。
+
+2. **运行期缓存窗口守卫** — `backend/engine/qbot_strategies.py`：
+   - `reset_runtime_caches()`（:53）：锁内清 `_bars_cache`/`_EVAL_CACHE`、返回条数、`_EVAL_CACHE_GENERATION += 1`；
+   - `_cached_frame_for(symbol, as_of_date, min_rows)`（:619）：TTL + 日期列（`date`/`trade_date`）+ `first <= as_of <= last` + 截断后行数 ≥ `MIN_BARS`，任一不满足返 None、由调用方重新读库/联网；`_fetch_daily_bars` 顶部缓存分支改走它；
+   - `_EVAL_CACHE` 条目改 `(ts, ttl, generation, result)`，代际不符直接重算（键形状不变，兼容既有断言）；
+   - **我补的一刀**：`_get_cached_price`（成交价读取）原来不看 TTL、且 `date <= date_str` 兜底会把「帧末日价」冒充未来某天的开盘价 —— 现在帧过期或请求日晚于帧末日一律返回 None；`backend/engine/backtest.py` 对 None 的处理是「卖出顺延到下一交易日（保留委托）、买入作废」，并新增 `metrics["skipped_no_price"]` 让跳过可见（宁可少成交，不能拿错价成交）。
+   - 测试：`backend/tests/test_runtime_caches.py` 17 条（worker）+ 我补 6 条 `CachedPriceWindowTest`；`test_backtest_skips_gaps.py` +2 条（卖出顺延重试、买入作废）；相关 125 条全绿。
+
+3. **子进程矩阵** — 新建 `backend/scripts/backtest_matrix.py`（783 行）+ 46 条测试：每格 `python -m backend.scripts.backtest_matrix --worker <payload>` 起独立解释器，`RESULT_JSON:` 最后一行回结果；父进程只编排（`--workers` 默认 2、`--timeout` 900s/格），失败格记 `{cell,error,stderr_tail}` 不影响其余；config 严格照 `backtest_pool.py:441-448`。`--start/--end` 支持逗号分隔多窗口。
+
+**本地验收**：`test_backtest*.py` 311 OK；`test_runtime_caches`+`test_bars*`+`test_eval_cache`+`test_qbot_evaluable`+`test_backtest_rotation*` 125 OK；`test_deep_signal_failure`+`test_llm_usage`+`test_prompt_budget`+`test_fast_prompt_data_gap` 44 OK；`test_suite_integrity` 抓到 `BuildCellsTest/BuildConfigTest/SummarizeTest` 与既有模块重名 → 加 `Matrix` 前缀后 OK。本地全量 `Ran 2601 tests` 有 29 failures/21 errors，失败集中在 `test_research`（需基准/日历）、`test_scheduler_api`（需 Mongo 配置）、`test_analysis_failures`（本机缺 `langchain_openai`）——与本次改动无关的既有环境缺口；等服务器恢复以容器全量为准。
+
+**下一步（服务器恢复后）**：①部署 `39fe4e1` + 容器全量；②用 `backtest_matrix` 子进程重跑 sl ∈ {0,45,60,75} 与 y1a/y2/y3 分年度矩阵，替换 §29.1 被污染读数；③用 `r39_seq.py`（y3→3y→y3）验证 `reset_runtime_caches()`/窗口守卫是否真的消除漂移；④真机跑一次会失败的 `analyze_stock`，确认 `token_usage` 出现 `deep_signal` `ok=False` 行。
+
+

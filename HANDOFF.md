@@ -981,3 +981,41 @@ docker exec -w /app quant-scheduler python -m backend.scripts.backfill_stock_bar
 - 回测配置必须照 `backend/scripts/backtest_pool.py:441-448` 的形状写：`initial_cash` + `top_n` + `risk_overrides.max_stocks`。第一版验证脚本把 `cash`/`max_stocks` 写在顶层，`BacktestEngine` 直接忽略，跑成了 **100 万初始资金**（+53.64% / 35 笔），与 10 万的读数不可比。
 - 容器是精简镜像，**没有 `ps`/`pkill`**；要停后台回测得在宿主机 `docker top quant-scheduler -o pid,args` 拿 PID 再 `kill`，而容器内进程属 root、普通用户 `kill` 会 `Operation not permitted`（`sudo` 需要交互认证）——所以启动前就要想清楚，别指望随手能杀。
 
+## 30. 第 40 轮 optimize：把「不可复现」和「不可观测」两件事修掉（2026-11-04，提交 `39fe4e1`）
+
+服务器 08:11 仍失联（SSH 握手超时），本轮只在本地完成实现与单测，部署/容器全量/真机验证待恢复后补。
+
+### 30.1 运行期缓存：窗口守卫 + 代际 + 显式复位
+
+三处改动都在 `backend/engine/qbot_strategies.py`：
+
+1. **`reset_runtime_caches()`（:53）**：锁内清空 `_bars_cache` 与 `_EVAL_CACHE`、返回 `{"bars": n, "evals": m}`、`_EVAL_CACHE_GENERATION += 1`。契约写进 docstring：**一次进程只跑一个回测窗口，多窗口对比每个窗口开始前必须调用**。
+2. **`_cached_frame_for(symbol, as_of_date, min_rows)`（:619）**：只有「帧有日期列、`first <= as_of <= last`、按 as_of 截断后行数 ≥ `bar_store.MIN_BARS`、未过 TTL」才命中；否则返回 `None`，由 `_fetch_daily_bars` 重新读库/联网。缓存条目仍是 `(df, ts)` 2 元组（既有测试直接塞 2 元组）。
+3. **`_EVAL_CACHE` 代际**：条目由 `(ts, ttl, result)` 改为 `(ts, ttl, generation, result)`，命中要求代际与当前一致；键形状不变。即使调用方忘记清表，上一窗口写下的结果也不会再被命中。
+
+**我额外补的一刀**：`_get_cached_price`（成交价读取）原来既不看 TTL，也在 `date <= date_str` 兜底里把「帧末日价」当成未来某天的成交价 —— 这正是跨窗口漂移最直接的一根管子。现在帧过期、或请求日晚于帧末日，一律返回 `None`；`backend/engine/backtest.py` 对 `None` 的处理是**卖出顺延到下一交易日（委托保留）、买入作废**，并新增 `metrics["skipped_no_price"]` 计数。原则：宁可少成交一笔，也不拿错价成交；但跳过必须可见，否则「trades 少了几笔」会被误读成策略不买了。
+
+测试：`backend/tests/test_runtime_caches.py` 23 条（17 条窗口/TTL/代际 + 6 条成交价守卫），`backend/tests/test_backtest_skips_gaps.py` 新增 2 条（卖出顺延重试、买入作废），相关 125 条全绿。
+
+### 30.2 深度分析失败记账：`deep_signal` 现在一定留痕
+
+`backend/engine/analyst.py` 的 `analyze_stock`：把 import/构造 Graph/`propagate`/`_local_evidence`/`process_signal` 整段包进内层 `try`，任何异常都记一条 `deep_signal`（`ok=False`、`error="<类型>: <消息>"[:300]`、`latency=int(总耗时*1000)`、token 字符记 0），用 `_recorded` 标志保证「`process_signal` 自己抛异常」时仍只有一条（它的 `finally` 已经记过）。异常照旧抛给外层转成 HOLD Signal，**返回值语义不变**。
+
+另外把 `process_signal` 的 `try/finally` 改成 `try/except/finally`，错误文案从写死的「process_signal 返回空」改成真实异常类型与消息 —— 否则「模型没给结论」与「解析器炸了」在 `token_usage` 里永远分不开，而这正是记账要回答的问题。
+
+新建 `backend/tests/test_deep_signal_failure.py` 10 条：四种路径（propagate 抛 / import 失败 / process_signal 抛 / 成功）各恰好一条记录；成功路径用真实 `_record_llm` + patch `llm_usage.record` 断言 `call_count == 1`。
+
+### 30.3 子进程矩阵：`backtest_matrix`
+
+新建 `backend/scripts/backtest_matrix.py`（783 行，46 条测试）：每格一个独立解释器（`python -m backend.scripts.backtest_matrix --worker <payload>`），子进程把结果打成 stdout 最后一行 `RESULT_JSON:{...}`，父进程只编排（`--workers` 默认 2、`--timeout` 900s/格，失败格记 `{cell, error, stderr_tail}` 不影响其余格）。config 严格照 `backtest_pool.py:441-448`；`--start/--end` 支持逗号分隔多窗口；纯函数 `build_windows/build_cells/cell_label/build_config/summarize/parse_worker_output` 都可单测。
+
+用途：§29.3 的复验必须用它跑——「一进程一窗口」从约定变成默认执行方式。
+
+### 30.4 待办（服务器恢复后第一件事）
+
+1. 部署 `39fe4e1` + 容器全量测试；
+2. 用 `backtest_matrix` 子进程重跑 `sl ∈ {0,45,60,75}` × y1a/y2/y3，替换 §29.1 被污染的读数；
+3. `r39_seq.py`（y3→3y→y3）验证窗口守卫后是否还漂；
+4. 真机触发一次失败的 `analyze_stock`，确认 `token_usage` 出现 `deep_signal` `ok=False` 行（错误里带异常类型）。
+
+
