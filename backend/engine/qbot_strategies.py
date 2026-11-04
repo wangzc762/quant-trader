@@ -1107,21 +1107,53 @@ def _kdj_macd_signal(df):
 
 
 def _rsi_stochrsi_signal(df):
-    close = df["close"]
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    # 单边上涨时 loss == 0：旧写法 replace(0, None) 会把 RSI 变成 NaN，
-    # vote 虽然中性，但 `value` 带着 NaN 落库/序列化（JSON 直接炸）。
-    # 语义上「区间内没有下跌」就是 RSI = 100；完全无波动（gain=loss=0）取 50。
-    rs = gain / loss
-    rsi = 100 - 100 / (1 + rs)
-    rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
-    rsi = rsi.mask((loss == 0) & (gain == 0), 50.0)
-    lowest = rsi.rolling(14).min()
-    highest = rsi.rolling(14).max()
-    stoch = (rsi - lowest) / (highest - lowest).replace(0, None)
-    r, s = rsi.iloc[-1], stoch.iloc[-1]
+    import numpy as np
+
+    period = 14
+    # 只用 numpy 数组：180 根 K 线上这套 pandas rolling/除法要 6~10ms，几乎全是
+    # 调度开销；numpy 手写同口径实现只要几十微秒（口径逐位对齐，见下）。
+    close = df["close"].to_numpy(dtype=float)
+    n = close.shape[0]
+    if n < period:                       # 连一个 14 日窗口都填不满 → RSI 全 NaN
+        return _sig("RSI/StochRSI", 0, "RSI 样本不足")
+
+    # close.diff()：首行 NaN，之后逐根差分。首行那个 NaN 会顺窗口传播（见下），
+    # 但必须显式写出来，否则会拿 close[0]-close[1] 当成第一根的有效增量。
+    delta = np.empty(n, dtype=float)
+    delta[0] = np.nan
+    np.subtract(close[1:], close[:-1], out=delta[1:])
+
+    # gain/loss 的 14 日 rolling mean。pandas rolling 默认 min_periods=window，
+    # 窗口里只要有一个 NaN（首行、停牌缺口）整窗就是 NaN；这里让 NaN 直接走
+    # sum 传播，NaN 位置与 `rolling(14).mean()` 逐点一致。
+    # 只要末值，所以只切末 2*period-1 根增量（末 14 个 RSI 覆盖的全部窗口）。
+    win = np.lib.stride_tricks.sliding_window_view(delta[max(0, n - 2 * period + 1):], period)
+    gain = np.maximum(win, 0.0).sum(axis=1) / period
+    loss = np.maximum(-win, 0.0).sum(axis=1) / period
+
+    # loss == 0 时 rs 是 inf 或 NaN，必须按旧实现的 mask 口径补值：
+    # 区间内只涨不跌 → RSI 饱和到 100；完全无波动（gain == loss == 0）→ 50。
+    # 这两种情况都不能漏成 NaN，否则 `value` 会带 NaN 落库/序列化。
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rs = gain / loss
+        rsi = 100.0 - 100.0 / (1.0 + rs)
+    no_loss = loss == 0
+    rsi = np.where(no_loss & (gain > 0), 100.0, rsi)
+    rsi = np.where(no_loss & (gain == 0), 50.0, rsi)
+
+    # StochRSI 只要末值：末 14 个 RSI 的 rolling min/max。不足 14 个（窗口没填满）
+    # → NaN，同 min_periods=14。分母为 0 或 NaN → NaN，同 replace(0, None)。
+    r = rsi[-1]
+    if rsi.shape[0] >= period:
+        lowest = rsi[-period:].min()
+        highest = rsi[-period:].max()
+    else:
+        lowest = highest = np.nan
+    span = highest - lowest
+    if span != span or span == 0:
+        s = np.nan
+    else:
+        s = (r - lowest) / span
     # StochRSI 在「RSI 区间恒定」时同样是 NaN；给中性 0.5，别让后面比较误判。
     if s != s:
         s = 0.5
@@ -1137,15 +1169,32 @@ def _rsi_stochrsi_signal(df):
 
 
 def _arbr_signal(df):
-    high, low, open_, close = df["high"], df["low"], df["open"], df["close"]
-    # 先 rolling sum 再处理除零，避免单 bar open==low 时整条被跳过
-    ar_num = (high - open_).rolling(26).sum()
-    ar_den = (open_ - low).rolling(26).sum()
-    ar = ar_num / ar_den.replace(0, None) * 100
-    br_num = (high - close.shift(1)).rolling(26).sum()
-    br_den = (close.shift(1) - low).rolling(26).sum()
-    br = br_num / br_den.replace(0, None) * 100
-    arv, brv = ar.iloc[-1], br.iloc[-1]
+    import numpy as np
+
+    period = 26
+    # AR/BR 分子分母都是 26 日 rolling sum，而函数只取最后一个值 —— 直接对末窗口
+    # 求 sum 即可，不必把 150+ 个窗口都算出来（pandas 版 3.3ms，这里几微秒）。
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    open_ = df["open"].to_numpy(dtype=float)
+    close = df["close"].to_numpy(dtype=float)
+    n = close.shape[0]
+    arv = brv = float("nan")             # 样本不足：rolling 全 NaN，值也保持 NaN
+    if n >= period:
+        h, l, o = high[-period:], low[-period:], open_[-period:]
+        # close.shift(1)：窗口首根的「昨收」取窗口外那一根；n == period 时没有
+        # 上一根，首根为 NaN（与 shift 一致，不许用 close[0] 顶替）。
+        prev = np.empty(period, dtype=float)
+        prev[0] = close[n - period - 1] if n > period else np.nan
+        prev[1:] = close[n - period:n - 1]
+        ar_den = float(np.sum(o - l))
+        br_den = float(np.sum(prev - l))
+        # 先 rolling sum 再处理除零（单 bar open==low 不能让整条被跳过）；
+        # 分母为 0 → NaN，语义同旧的 replace(0, None)，不要改成 0。
+        if ar_den != 0:
+            arv = float(np.sum(h - o)) / ar_den * 100
+        if br_den != 0:
+            brv = float(np.sum(h - prev)) / br_den * 100
     if 70 <= arv <= 150 and 70 <= brv <= 180:
         return _sig("ARBR情绪", 0.5, "AR/BR 情绪区间较健康", {"AR": round(float(arv), 1), "BR": round(float(brv), 1)})
     if arv > 180 or brv > 250:

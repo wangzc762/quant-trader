@@ -18,7 +18,11 @@
 """
 from __future__ import annotations
 
+import bisect
 import logging
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
@@ -106,6 +110,102 @@ def _norm_date(d) -> str:
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and "-" not in s else s
 
 
+# ── 历史读数缓存 ─────────────────────────────────────────────────────────────
+# 回测按「标的 × 日期」反复调 `get(kind, code, as_of_date)`：cProfile 实测
+# 5052 次调用、累计 5.2s，全花在每次一条
+#   find({kind, code, date <= as_of}).sort(date, -1).limit(1)
+# 上。而单个标的的历史行只有几百条 —— 一次取回、之后在内存里 bisect，整条
+# 路径的耗时就从「一次 Mongo 往返」掉到接近 0。
+#
+# 只服务历史路径（as_of_date 非空）。实时路径（as_of_date=None）必须看库里
+# 最新的一条来判新鲜度（is_live_stale）：拿缓存喂它，停更的数据就会被当成
+# 「今天还有数据」继续投票 —— 那正是「拿上周的资金流当今天的证据」。
+#
+# 淘汰用 LRU 而不是 FIFO，理由是访问模式：回测是「把一只标的的整段日期跑完、
+# 再换下一只」，同一标的会在几秒内被查上几百次。LRU 保住「正在跑的那一批」；
+# FIFO 淘汰的是最早写入的，而它很可能正是这批里还在被反复查询的那只 —— 一次
+# 全市场扫描（512 只以上）就会把热门池整个冲掉，缓存等于白建。dict 的
+# move_to_end 是 O(1)，相对一次 Mongo 往返可以忽略。
+_ROWS_CACHE_TTL = 300.0   # 秒。回测一批标的通常几分钟跑完；再长，回填/清理
+                          # 删掉的行就会在这段时间里继续被读到。
+_ROWS_CACHE_MAX = 512     # 条 (kind, code)。关注名单约 100 只 × 几个 kind，
+                          # 再给全市场回测留出余量。
+_ROWS_LIMIT = 5000        # 单标的行数上限（约 20 年交易日），倒序取最新的
+                          # 一批：防止历史库异常膨胀时把整段读进内存。
+
+_rows_cache: "OrderedDict[tuple[str, str], tuple[list[dict], float]]" = OrderedDict()
+# 一把锁同时保护 _rows_cache 与 _cache_stats：两者都只在极短的临界区里改，
+# 且持锁期间不做任何 I/O，没有锁序问题。读库放在锁外，慢查询不会堵住命中。
+_cache_lock = threading.Lock()
+_cache_stats = {"hit": 0, "miss": 0}
+
+
+def cache_stats() -> dict:
+    """历史行缓存的计数快照（副本）。键：hit（命中）、miss（回库）。"""
+    with _cache_lock:
+        return dict(_cache_stats)
+
+
+def reset_metrics_cache() -> None:
+    """清空历史行缓存并把计数归零。"""
+    with _cache_lock:
+        _rows_cache.clear()
+        _cache_stats["hit"] = 0
+        _cache_stats["miss"] = 0
+
+
+def _cache_drop(kind: str, codes) -> None:
+    """写库之后让这些标的的历史行缓存失效。
+
+    不失效的话「save 之后立刻 get」会读到写之前的那份（最多 TTL 那么久）。
+    回填正是 save → 再用 get 复查的循环，而 get 的 gap 判定又完全依赖读到的
+    行，读到旧行会把刚写进去的那天当成「还没有」。
+    """
+    with _cache_lock:
+        for code in codes:
+            _rows_cache.pop((kind, code), None)
+
+
+def _rows_for(kind: str, code: str, coll=None) -> list[dict]:
+    """某标的的全部历史行，按 date 升序；进程内缓存（TTL + 容量上限）。
+
+    投影 {"_id": 0}：ObjectId 不该跟着数据进业务层。
+    查询失败返回 [] 且**不写缓存** —— 一次 Mongo 抖动不能被当成「这只标的
+    没有历史」缓存 5 分钟，否则这段时间里回测会静默地少掉一只标的。
+
+    返回缓存里那份 list 本身，调用方只读；`get` 会再 dict() 一份给业务层。
+    """
+    key = (kind, _norm_code(code))
+    now = time.time()
+    with _cache_lock:
+        ent = _rows_cache.get(key)
+        if ent is not None and now - ent[1] < _ROWS_CACHE_TTL:
+            _rows_cache.move_to_end(key)
+            _cache_stats["hit"] += 1
+            return ent[0]
+        if ent is not None:
+            _rows_cache.pop(key, None)          # 过期的不再留着占位
+        _cache_stats["miss"] += 1
+    c = coll if coll is not None else _coll()
+    if c is None:
+        return []
+    try:
+        cur = (c.find({"kind": kind, "code": key[1]}, {"_id": 0})
+               .sort("date", -1).limit(_ROWS_LIMIT))
+        rows = list(cur)
+    except Exception as e:
+        logger.debug("读取 daily_metrics 失败: %s", e)
+        return []
+    # 不论库里/驱动返回什么顺序，bisect 都要求升序，这里统一排一次。
+    rows.sort(key=lambda r: _norm_date(r.get("date")))
+    with _cache_lock:
+        _rows_cache[key] = (rows, now)
+        _rows_cache.move_to_end(key)
+        while len(_rows_cache) > _ROWS_CACHE_MAX:
+            _rows_cache.popitem(last=False)     # 淘汰最久未使用的
+    return rows
+
+
 def save(kind: str, rows: list[dict], src: str = "") -> int:
     """写入某类指标。rows 需含 ts_code/trade_date 或 code/date。"""
     c = _coll()
@@ -115,6 +215,7 @@ def save(kind: str, rows: list[dict], src: str = "") -> int:
     fields = KINDS[kind]
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ops = []
+    touched = set()
     for r in rows:
         code = _norm_code(r.get("ts_code") or r.get("code") or "")
         date = _norm_date(r.get("trade_date") or r.get("date") or "")
@@ -142,14 +243,18 @@ def save(kind: str, rows: list[dict], src: str = "") -> int:
             continue
         ops.append(UpdateOne({"_id": f"{kind}_{code}_{date}"},
                              {"$set": doc}, upsert=True))
+        touched.add(code)
     if not ops:
         return 0
     try:
         r = c.bulk_write(ops, ordered=False)
-        return (r.upserted_count or 0) + (r.modified_count or 0)
+        n = (r.upserted_count or 0) + (r.modified_count or 0)
     except Exception as e:
         logger.warning("写入 daily_metrics 失败 %s: %s", kind, e)
-        return 0
+        n = 0
+    # 写后失效（失败也失效）：让下一次历史读到刚写的行，而不是写之前那份。
+    _cache_drop(kind, touched)
+    return n
 
 
 def live_age_days(date_str) -> int:
@@ -177,6 +282,28 @@ def is_live_stale(date_str) -> bool:
     return live_age_days(date_str) > MAX_LIVE_AGE_DAYS
 
 
+def _live_row(c, kind: str, code: str) -> dict | None:
+    """实时路径：固定查库取最新一条，并按 is_live_stale 判新鲜度。
+
+    刻意不读缓存。实时投票依赖「库里最新那条到底有多旧」这个事实，缓存会把
+    它换成本进程上次看到的旧事实 —— 采集停了也看不出来。
+    """
+    q = {"kind": kind, "code": _norm_code(code)}
+    try:
+        rows = list(c.find(q, {"_id": 0}).sort("date", -1).limit(1))
+    except Exception as e:
+        logger.debug("读取 daily_metrics 失败: %s", e)
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    if is_live_stale(row.get("date")):
+        logger.info("%s %s 指标最新一日 %s 已落后 %d 天，实时投票时不再采用",
+                    kind, code, row.get("date"), live_age_days(row.get("date")))
+        return None
+    return row
+
+
 def get(kind: str, code: str, as_of_date: str | None = None,
         max_gap_days: int = 7) -> dict | None:
     """取某标的在某日（或最近一日）的指标。
@@ -186,34 +313,37 @@ def get(kind: str, code: str, as_of_date: str | None = None,
 
     实时（as_of_date=None）也要查新鲜度：采集管道停了一天，库里最新的
     那条就是「上周的数据」，不查就会拿它当今天的证据去投票。
+
+    两条路径分开：
+    - 有 as_of_date（历史/回测）：走 `_rows_for` 的进程内缓存，该标的的全部
+      行只在第一次查时读一次库，之后每次 get 只是一次 bisect。gap 判定用
+      找到的那一行算，口径与原来一致。
+    - as_of_date 为空（实时）：原样查库 + is_live_stale，不读缓存。
     """
     c = _coll()
     if c is None:
         return None
-    q = {"kind": kind, "code": _norm_code(code)}
-    if as_of_date:
-        q["date"] = {"$lte": _norm_date(as_of_date)}
+    if not as_of_date:
+        return _live_row(c, kind, code)
+    wanted = _norm_date(as_of_date)
+    rows = _rows_for(kind, code, c)
+    # 按 date 升序，找最后一条 date <= wanted 的；bisect_right 直接给到它后面
+    # 那个位置，减一就是所求。key= 只对元素取键，不再另建一份日期列表。
+    i = bisect.bisect_right(rows, wanted,
+                            key=lambda r: _norm_date(r.get("date"))) - 1
+    if i < 0:
+        return None
+    row = rows[i]
     try:
-        rows = list(c.find(q, {"_id": 0}).sort("date", -1).limit(1))
-    except Exception as e:
-        logger.debug("读取 daily_metrics 失败: %s", e)
-        return None
-    if not rows:
-        return None
-    row = rows[0]
-    if as_of_date:
-        try:
-            gap = (datetime.strptime(_norm_date(as_of_date), "%Y-%m-%d")
-                   - datetime.strptime(row["date"], "%Y-%m-%d")).days
-            if gap > max_gap_days:
-                return None
-        except Exception:
+        gap = (datetime.strptime(wanted, "%Y-%m-%d")
+               - datetime.strptime(row["date"], "%Y-%m-%d")).days
+        if gap > max_gap_days:
             return None
-    elif is_live_stale(row.get("date")):
-        logger.info("%s %s 指标最新一日 %s 已落后 %d 天，实时投票时不再采用",
-                    kind, code, row.get("date"), live_age_days(row.get("date")))
+    except Exception:
         return None
-    return row
+    # 给出副本：缓存里那份要活 5 分钟，调用方顺手改一下就会污染后面所有读取；
+    # 而且 get 历来是一次一查、每次拿到新 dict，别在这里偷偷换成共享可变对象。
+    return dict(row)
 
 
 def day_coverage(kind: str, date: str, codes) -> int:
