@@ -360,15 +360,16 @@ def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
 
 # ── 纯函数：记账口径告警 ────────────────────────────────────────────────────
 
-def model_warnings(docs, quick_model) -> list[str]:
+def model_warnings(docs, quick_model, deep_model=None) -> list[str]:
     """检查「钱和模型对不上」的口径问题，返回告警文本（可为空列表）。
 
     三条规则，顺序固定（① → ② → ③），便于报表逐行核对：
 
     ① **deep 记成了快速模型**：``scene == "deep_signal"`` 的记录里，只要
-       ``model`` 与 ``quick_model`` 相同就告警。这是本仓的真实缺陷：
-       ``analyst.py`` 写 deep_signal 时传的是 ``quick_model``，而实际调用的是
-       reasoner，按快速模型单价折算会低估成本。
+       ``model`` 与 ``quick_model`` 相同、且 ``deep_model`` 与 ``quick_model``
+       **不同名**，就告警 —— 说明记账把深度链路错写成了快速模型，按快速
+       单价折算会低估成本。两者同名时（生产实测 opencode 下 deep 与 quick
+       都是 ``deepseek-v4.1-flash``）这种写法没有成本后果，不能报警。
     ② **同一 scene 混用多个模型**：按 scene 分组，组内不同 ``model`` 数 >= 2
        就告警。不同模型的单价不同，同一 scene 的「平均成本」会失去意义。
     ③ **token 来自字符估算**：``token_source == "estimate"`` 的记录占全部文档
@@ -379,20 +380,23 @@ def model_warnings(docs, quick_model) -> list[str]:
     Args:
         docs: 文档列表，可含非 dict 元素（跳过）。
         quick_model: 快速模型名（CLI 的 ``--quick-model``）；空串时跳过 ①。
+        deep_model: 深度模型名（CLI 的 ``--deep-model``）。未知（None/空串）
+            或与 ``quick_model`` 同名时跳过 ① —— 同名时「deep 记成 quick」
+            没有任何成本后果，报警只会制造噪音。
     """
     valid = [doc for doc in docs or () if isinstance(doc, dict)]
     warnings: list[str] = []
 
-    # ① deep_signal 的 model 与快速模型同名。
-    if quick_model:
+    # ① deep_signal 的 model 与快速模型同名（且两者本应不同名）。
+    if quick_model and deep_model and quick_model != deep_model:
         deep_docs = [doc for doc in valid if _scene_of(doc) == DEEP_SCENE]
         same = [doc for doc in deep_docs if _text(doc.get("model")) == quick_model]
         if same:
             warnings.append(
                 f"deep_signal 记成了快速模型：{len(same)}/{len(deep_docs)} 条"
                 f" deep_signal 记录的 model 是 '{quick_model}'（与快速模型同名），"
-                f"而深度分析实际调用的是 reasoner —— 按快速模型单价折算会低估成本，"
-                f"建议先修记账（analyst.py 的 _record_llm 传的是 quick_model）。")
+                f"而深度分析实际调用的是 '{deep_model}' —— 按快速模型单价折算会"
+                f"低估成本，建议先修记账（analyst.py 的 _record_llm 应传 deep_model）。")
 
     # ② 同一 scene 混用多个模型。
     models_by_scene: dict[str, set[str]] = {}
@@ -622,6 +626,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--quick-model", default=DEFAULT_QUICK_MODEL, metavar="NAME",
         help=f"快速模型名，用于识别 deep 记账错位（默认 {DEFAULT_QUICK_MODEL}）")
     parser.add_argument(
+        "--deep-model", default="", metavar="NAME",
+        help="深度模型名；留空则从运行配置读取（读不到就跳过 ① 告警）")
+    parser.add_argument(
         "--json", default="", metavar="PATH",
         help="把报表写成 JSON（目录不存在按参数错退出 2）")
     parser.add_argument(
@@ -713,6 +720,22 @@ def _summary_line(report: dict, warnings, prices: dict) -> str:
     )
 
 
+def _resolve_deep_model(explicit: str) -> str:
+    """深度模型名：命令行优先，否则问运行配置；拿不到返回空串。
+
+    只为一件事：判断「deep 记成 quick」到底有没有成本后果。同名时不是问题，
+    所以宁可不解析（跳过告警）也不要硬编码一个可能过期的模型名。
+    """
+    name = (explicit or "").strip()
+    if name:
+        return name
+    try:
+        from backend.engine.analyst import get_llm_config
+        return str((get_llm_config() or {}).get("deep_model") or "").strip()
+    except Exception:                     # noqa: BLE001 - 解析失败不阻断报表
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口：返回退出码（0 成功 / 2 参数、路径、连接或读写失败）。"""
     parser = _build_parser()
@@ -761,7 +784,8 @@ def main(argv: list[str] | None = None) -> int:
     report = summarize_docs(docs, price_in=price_in, price_out=price_out)
     report["days"] = _clamp_days(args.days)
     report["scene"] = scene
-    warnings = model_warnings(docs, args.quick_model)
+    deep_model = _resolve_deep_model(args.deep_model)
+    warnings = model_warnings(docs, args.quick_model, deep_model)
     prices = {
         "in": price_in,
         "out": price_out,
@@ -774,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
         "days": report["days"],
         "scene": scene,
         "quick_model": args.quick_model,
+        "deep_model": deep_model or None,
         "prices": prices,
         "window": _window(args.days, now),
         "total": report["total"],

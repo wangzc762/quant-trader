@@ -296,10 +296,24 @@ class PercentileTest(unittest.TestCase):
 class ModelWarningsTest(unittest.TestCase):
     def test_deep_recorded_as_quick_model_warns(self):
         warnings = report.model_warnings(
-            [_doc(model="deepseek-v4.1-flash")], "deepseek-v4.1-flash")
+            [_doc(model="deepseek-v4.1-flash")], "deepseek-v4.1-flash",
+            "deepseek-reasoner")
         self.assertEqual(len(warnings), 1)
         self.assertIn("deep_signal 记成了快速模型", warnings[0])
         self.assertIn("deepseek-v4.1-flash", warnings[0])
+
+    def test_no_warning_when_deep_and_quick_share_a_name(self):
+        # 生产实测：opencode 下 deep 与 quick 都是 deepseek-v4.1-flash，
+        # 这时「deep 记成 quick」没有成本后果，报警只会制造噪音。
+        warnings = report.model_warnings(
+            [_doc(model="deepseek-v4.1-flash")], "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash")
+        self.assertEqual(warnings, [])
+
+    def test_unknown_deep_model_skips_rule_one(self):
+        warnings = report.model_warnings(
+            [_doc(model="deepseek-v4.1-flash")], "deepseek-v4.1-flash")
+        self.assertEqual(warnings, [])
 
     def test_no_warning_when_deep_model_differs(self):
         warnings = report.model_warnings(
@@ -353,7 +367,8 @@ class ModelWarningsTest(unittest.TestCase):
             _doc(scene="quick_analysis", model="deepseek-chat",
                  token_source="provider"),
         ]
-        warnings = report.model_warnings(docs, "deepseek-v4.1-flash")
+        warnings = report.model_warnings(docs, "deepseek-v4.1-flash",
+                                         "deepseek-reasoner")
         self.assertEqual(len(warnings), 3)
         self.assertIn("deep_signal 记成了快速模型", warnings[0])
         self.assertIn("混用了", warnings[1])
