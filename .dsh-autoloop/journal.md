@@ -2807,6 +2807,28 @@ rsrs|+(43)、ffund_flow|0(50)；按单笔均值排：kdj_macd|− +2.42、arbr|+
 2. 用新口径重跑 §19 网格与 §23–§26 拆池（收益/笔数应与旧值逐位一致）。
 3. 研究引擎指标是否要在任务详情接口展示（当前只落台账 JSON，无 UI）。
 
+## 第 42 轮 · test（2026-11-04 09:15–09:25）真实输出
+
+**容器全量**（代码 `7e4a2bc`）：`Ran 2742 tests in 153.257s / OK (skipped=24)`。
+
+**目标模块单测（容器内）**：`backend.tests.test_research_backtest_metrics` + `test_backtest_metrics` + `test_backtest_pool` → `Ran 86 tests in 0.066s / OK`。
+
+**`backtest_pool --cache-stats`（3y，277 只）**：`+42.50% / +11.61% / +30.89pp / 22.91% / 0.939 / 48 笔`；`cache_stats={bars_hit:12554, bars_miss:19, eval_hit:0, eval_miss:12525, price_hit:3716, price_miss:0}`；JSON 键 `['cache_stats','cache_stats_before_reset','config','metrics','nav_curve','orders']`，`cache_stats_before_reset={'bars':0,'evals':0}`（新进程清零正确），`metrics` 含 `breakeven_trades=0`。
+
+**`backtest_sweep` 真跑（4 格 × limit 20 × 2025 全年）**：
+```
+max_stocks,top_n,max_hold_days,total_return,excess_return,max_drawdown,win_rate,profit_factor,total_trades,breakeven_trades,exit_reasons
+5,2,0,24.57,3.38,8.31,78.6,5.19,14,0,回测结束平仓:5|止损:3|止盈:6
+5,3,0,36.2,15.01,5.33,86.7,9.71,15,0,回测结束平仓:5|止损:2|止盈:8
+```
+11 列契约成立，`breakeven_trades` 在 `total_trades` 之后。注意这是 `--limit 20` 的文件序子集（清单按 K 线根数降序，等于是长历史大市值），只能当冒烟，不能当结论。
+
+**下一轮优先级（第 4 轮 optimize）**
+1. **回测热路径画像**：3y 全池约 2–3 分钟、207k 次「日×标的」评估却只有 12525 次实际 `evaluate_symbol`（多数日子满仓跳过选股）。先用 `cProfile` 定位时间到底花在 bar 切片、`evaluate_symbol` 还是 engine 循环；再决定是否做「同日批量取数」。别凭猜测改缓存。
+2. **system 段（68–74% 的 prompt）裁剪 A/B**：真正大头的不是 history 而是 system 1158 字；用真实模型在 10–20 只标的上对「现版 vs 精简版」做一致率/延迟/token 对比，记录 `prompt_chars` 与 `sections`，不一致就作废。允许真实远程调用但要记耗时与 token。
+3. **用新口径重跑 §19 参数网格**（12 格 × 3y）：收益/笔数应与旧值逐位一致，只更新 Sharpe/PF/胜率列；可交给 `backtest_matrix` 子进程并行跑，后台执行。
+
+
 
 
 
