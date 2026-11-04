@@ -3098,3 +3098,60 @@ agent_timing={"total_s":487.26,"nodes":18,
 1. 查 `Msg Clear *` 节点为何 48s（读 TA 的清理实现 + 看节点耗时与消息条数关系）；若确认是序列化，评估 `max_debate_rounds`/分析师数量对总耗时的边际。
 2. 把四窗口读数更新进 HANDOFF §28（旧表是修复前口径）。
 3. 用新口径重跑 §19 参数网格（之前基于旧排序/旧指标）。
+
+## 第 15 轮 · test（测试相位）
+
+**1. `backtest_repeat` 真机（20 只 / 2025 全年 / `--runs 2 --shuffle`）**
+
+```
+run1 954da10c6c25b333 trades=15 ret=36.20
+run2 954da10c6c25b333 trades=15 ret=36.20
+identical=True
+```
+
+**2. `backtest_matrix` 真机第一次跑就失败（真 bug，已修）**
+
+```
+[1/1] 2025-01-01_2025-12-31 m5 t3 h0 sl0 worker 退出码 2
+stderr: ... error: unrecognized arguments:
+        /tmp/backtest-matrix-hil0yc4a/cell-001.json
+cells=1 ok=0 failed=1
+```
+
+根因：父进程拼的是 `python -m backend.scripts.backtest_matrix --worker <payload>`，
+而 `--worker` 是 `action="store_true"` 的开关，载荷必须走 `--payload PATH`。
+旧单测全部直接调 `_run_cli(["--worker","--payload",path])`，**从没覆盖父进程的拼装路径**，
+所以 46 条测试全绿、线上第一次真跑才炸。
+
+修法（`4f6063c`）：抽出 `_worker_command(payload_path)`，命令固定为
+`[sys.executable, "-m", WORKER_MODULE, "--worker", "--payload", payload_path]`；
+新增 `WorkerCommandTest` 3 条，其中一条把命令喂回 worker 自己的 `_build_parser().parse_args()`——
+这个断言在原实现下必红。本地 `Ran 52 tests / OK`。
+
+**3. 修复后真机复跑（同一 20 只 / 2025）**
+
+```
+[1/1] 2025-01-01_2025-12-31 m5 t3 h0 sl0 ret=+36.20% trades=15 sec=3.00s sha=954da10c6c25b333
+cells=1 ok=1 failed=0
+metrics: {'total_return': 36.2, 'total_trades': 15, 'sharpe': 2.758}
+```
+
+**跨工具确定性**：`backtest_matrix` 的 `orders_sha1=954da10c6c25b333` 与
+`backtest_repeat` 两次运行的 hash 完全一致——子进程隔离 + preload 没有改变读数。
+
+**4. 容器全量（`4f6063c` 部署后）**：`Ran 2964 tests in 145.307s / OK (skipped=24)`；`/health/ready=200`。
+
+**5. 更正：节点计时错位一位（上一轮「Msg Clear 48s 反常」是误读）**
+
+读 `tradingagents/graph/trading_graph.py:730-800`：计时是在 **chunk 到达时**结算的，
+而 chunk 是节点完成时产出——所以记在 `current_node_name` 名下的是**下一个节点**的耗时，
+最后一个节点永远没有记录。`Msg Clear *` 的清理逻辑只是内存 pop（`setup.py:176-210`），
+不可能 48s；那个 48.3s 属于紧随其后的节点。`category_pct.message_clearing 11.4` 同理。
+已改 HANDOFF §37.3/37.4：**不按节点名做优化决策**，只信 agents 段总耗时与耗时分布。
+
+**下一轮优先级**
+
+1. 节点级真相：在 `analyst.py` 侧按 chunk 自己打时间戳（或先确认 TA 版本行为不漂移再前移一位），
+   否则「哪个 agent 最慢」永远不可信。
+2. 四窗口读数更新进 HANDOFF §28（旧表是排序/指标修复前口径）。
+3. 新口径重跑 §19 参数网格（60 只抽样不够，要用 `--sample-size/--sample-seed`）。
