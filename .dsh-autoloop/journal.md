@@ -3024,3 +3024,43 @@ ncalls  tottime  cumtime  function
 1. **深度分析逐节点计时**：`performance_metrics` 里已有 `node_timings`/`category_timings`，把它抽出来记进 `deep_signal.extra`（或 stages 扩展），回答「371s 花在哪个分析师/辩论轮」。
 2. `backtest_sweep` / `backtest_benchmark` 接 `preload`（现在只有 pool 接）。
 3. 新口径重跑四窗口拆池与 §19 网格。
+
+## 第 13 轮 · analyze（2026-11-04 11:15–11:25）
+
+**只读诊断。**
+
+### 1) 深度分析「371s 花在哪」现在能回答了一半
+
+TradingAgents 的 `trading_graph.py:851` 会把 `performance_metrics` 放进 final_state：
+```
+{total_time, total_time_minutes, node_count, average_node_time,
+ slowest_node{name,time}, fastest_node{...},
+ node_timings{node: seconds},
+ category_timings{analyst_team/tool_calls/message_clearing/research_team/trading_team/other
+                  -> {nodes, total, percentage}}}
+```
+但 `backend/engine/analyst.py` 拿到 `result` 后只用 `trader_investment_plan`，这份数据直接丢了。上一轮真机 371s 的 agents 段因此看不到内部分布。
+→ 改法：`result.get("performance_metrics")` 取 `slowest_nodes`（top5）+ `category_pct`，经 `_record_llm(..., extra={"agent_timing": {...}})` 落库；失败路径（propagate 抛异常）没有该数据，字段省略即可。docs 体积可控（<1KB）。
+
+### 2) `preload` 只接了 pool，另外四个回测入口没接
+
+`metrics_store.preload()` 目前只有 `backend/scripts/backtest_pool.py` 调用。其余入口都直接 `BacktestEngine(config).run()`：
+- `backtest_sweep.py:413`、`backtest_benchmark.py:381`、`backtest_repeat.py:215`、`backtest_matrix.py:347`、`backtest_holdstats.py:714`。
+后果：这些脚本的行缓存 miss 仍是 2 万级（3y/277 只），且口径与 pool 不一致——同一份数据、不同入口测出的 ms/eval 不可比。
+→ 改法：每个脚本在构造引擎前 `metrics_store.preload("fund_flow", codes)`，延迟 import（与 pool 同风格），失败静默。
+
+### 3) 明确不做
+
+- 不裁 system 段（§34 已有 A/B：calibration 392 字压住过一次边界买入；没有证据不动）。
+- 不改风控参数、不改 `rotation` 默认值。
+- 四窗口拆池重跑放 test 相位做（纯执行，不改代码）。
+
+### 并行拆分（3 路，文件不相交）
+
+| worker | 文件范围 | 交付物 |
+|---|---|---|
+| worker-a | `backend/scripts/backtest_sweep.py`、`backend/scripts/backtest_benchmark.py` + 各自测试 | 两脚本接 `preload`；测试断言「reset → preload → 引擎构造」顺序与入参 |
+| worker-b | `backend/scripts/backtest_repeat.py`、`backend/scripts/backtest_matrix.py` + 各自测试 | 同上（matrix 的 subprocess worker 内也要预载） |
+| worker-c | `backend/engine/analyst.py` + 新建 `backend/tests/test_deep_node_timings.py` | `deep_signal.extra["agent_timing"]`：top5 slowest nodes + category 百分比；无 `performance_metrics` 时不写 |
+
+验收口径：本地相关测试全绿 → 容器全量 → 部署 → 真机跑一次 `analyze_stock` 看 `agent_timing` 落库；`backtest_benchmark` 的 ms/eval 与 pool 对齐。
