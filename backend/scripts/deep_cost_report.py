@@ -1,0 +1,807 @@
+"""深度分析（``deep_signal``）成本报表：烧了多少 token、折算多少钱、记账有没有错。
+
+背景
+----
+一次深度分析实测约 **111,000 token / 350s**，但 ``token_usage`` 里
+``scene="deep_signal"`` 的 ``model`` 字段被写成了快速模型
+（``deepseek-v4.1-flash``）—— ``backend/engine/analyst.py:627`` 的
+``_record_llm(llm_cfg["quick_model"], llm_cfg, "deep_signal", ...)`` 传的是
+``quick_model``，而真正被调用的是 ``deepseek-reasoner``。后果：
+
+1. 按快速模型单价折算，深度分析的成本被系统性低估；
+2. 报表里看不出「这条记录是 reasoner 的钱，却挂着 flash 的名字」；
+3. token 若来自字符估算（``token_source="estimate"``），金额连量级都只能
+   当参考，不能当账单。
+
+本脚本把这三件事一次说清：按天 / 按模型 / 按 scene 汇总 token 与金额，
+对延迟取 p50 / p90，并把「记账口径问题」作为告警单列。
+
+设计约束
+--------
+- **只读**：只 ``find``，不写任何集合。
+- **纯函数 + 薄 CLI**：``summarize_docs`` / ``estimate_cost`` /
+  ``model_warnings`` / ``render`` 都不碰 Mongo，可单测；``backend.db.get_db``
+  只在 ``main()`` 里惰性导入，``--help`` 和纯函数调用不会触发建连。
+- **不抛栈**：参数错、连不上 Mongo、读库失败都打一行 ``[fatal] ...`` 并返回
+  退出码 2。
+- **单价口径**：元 / 百万 token。默认输入 2.0、输出 8.0，可用
+  ``--price-in`` / ``--price-out`` 覆盖，也可用环境变量
+  ``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK`` 覆盖；优先级为
+  **命令行 > 环境变量 > 默认值**。
+
+用法::
+
+    python -X utf8 -m backend.scripts.deep_cost_report
+    python -X utf8 -m backend.scripts.deep_cost_report --days 30 --json cost.json
+    python -X utf8 -m backend.scripts.deep_cost_report --price-in 2 --price-out 8 \
+        --quick-model deepseek-v4.1-flash
+
+退出码：``0`` 正常（空窗口也是正常结论）；``2`` 参数错 / 文件路径不可用 /
+Mongo 连不上 / 读库失败。
+
+关于 ``--days``：CLI 侧越界（<1 或 >365）按「参数错」退出 2，这是 specs 的
+要求；库内 ``load_docs`` 仍用 ``_clamp_days`` 夹取，避免被脚本调用时越界。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+COLL = "token_usage"
+DEEP_SCENE = "deep_signal"
+UNKNOWN_GROUP = "(unknown)"       # 缺失 model / scene 的展示名（与 llm_usage 一致）
+
+DEFAULT_DAYS = 7
+MIN_DAYS = 1
+MAX_DAYS = 365
+DEFAULT_SCENE = DEEP_SCENE
+DEFAULT_QUICK_MODEL = "deepseek-v4.1-flash"
+
+# 单价：元 / 百万 token。默认值对应 deepseek-reasoner 的量级，仅用于估算。
+DEFAULT_PRICE_IN = 2.0
+DEFAULT_PRICE_OUT = 8.0
+PRICE_IN_ENV = "QT_PRICE_IN_PER_MTOK"
+PRICE_OUT_ENV = "QT_PRICE_OUT_PER_MTOK"
+_PRICE_ENV_KEYS = (PRICE_IN_ENV, PRICE_OUT_ENV)
+
+# 告警阈值：estimate 占比 >= 50% 且样本 >= 3 才提示「按字符估算」。
+ESTIMATE_SHARE_ALERT = 0.5
+ESTIMATE_MIN_SAMPLE = 3
+
+# created_at 是 UTC，报表按「北京时间自然日」分桶：UTC+8 固定偏移
+# （中国无夏令时，用固定偏移即可，不依赖系统 tzdata）。
+SHANGHAI = timezone(timedelta(hours=8))
+
+# 只取报表要用的字段，别把整条文档（含 agent_timing / prompt_sections）拉回来。
+_PROJECTION = {
+    "model": 1,
+    "scene": 1,
+    "prompt_tokens": 1,
+    "completion_tokens": 1,
+    "total_tokens": 1,
+    "latency_ms": 1,
+    "ok": 1,
+    "error": 1,
+    "created_at": 1,
+    "token_source": 1,
+    "_id": 0,
+}
+
+
+# ── 纯函数：字段归一化 ──────────────────────────────────────────────────────
+
+def _as_int(value) -> int:
+    """尽力转 int；坏值（None / 字符串 / dict / bool）按 0。
+
+    布尔值单独处理：``True`` 当 token 数会把统计悄悄带偏。
+    """
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_tokens(value) -> int:
+    """token 数：非负 int，负数 / 坏值归 0。"""
+    return max(0, _as_int(value))
+
+
+def _num(value, default=None):
+    """把延迟 / 单价转成有限 float；坏值、NaN、inf、bool 返回 ``default``。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _text(value) -> str:
+    """尽力转字符串；``None`` 返回空串。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="milliseconds")
+    return str(value)
+
+
+def _parse_ts(value) -> datetime | None:
+    """把 ``created_at`` 解析成带时区的 UTC datetime；坏值返回 ``None``。
+
+    支持 ISO 字符串（``Z`` / ``+00:00`` / 无时区 / 空格分隔）和 BSON
+    ``datetime``；缺时区一律按 UTC。解析失败返回 ``None``，由调用方决定跳过。
+    """
+    if isinstance(value, datetime):
+        ts = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text[-1] in ("Z", "z"):
+            text = text[:-1] + "+00:00"
+        try:
+            ts = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _day_key(value) -> str | None:
+    """``created_at`` → 北京时间自然日 ``YYYY-MM-DD``；解析失败返回 ``None``。"""
+    ts = _parse_ts(value)
+    return ts.astimezone(SHANGHAI).date().isoformat() if ts else None
+
+
+def _percentile(values, quantile: float) -> float | None:
+    """线性插值分位（inclusive，位置 = (n-1)×q）；空样本返回 ``None``。
+
+    与 numpy.percentile / Excel PERCENTILE.INC 同口径，也和
+    ``backend/scripts/llm_usage_report.py`` 的实现一致，保证两个报表的
+    p50/p90 不会互相矛盾。n=1 时直接返回该值。
+    """
+    data = sorted(value for value in values if value is not None)
+    if not data:
+        return None
+    if len(data) == 1:
+        return float(data[0])
+    position = (len(data) - 1) * quantile
+    low = math.floor(position)
+    high = math.ceil(position)
+    if low == high:
+        return float(data[low])
+    return data[low] + (data[high] - data[low]) * (position - low)
+
+
+def _round1(value) -> float | None:
+    """保留 1 位小数；``None`` 原样返回，便于展示层打 ``—``。"""
+    return None if value is None else round(float(value), 1)
+
+
+def _clamp_days(days) -> int:
+    """把天数夹到 1–365；非法值退回默认 7 天（库内调用的兜底）。"""
+    try:
+        value = int(days)
+    except (TypeError, ValueError):
+        return DEFAULT_DAYS
+    return max(MIN_DAYS, min(MAX_DAYS, value))
+
+
+def _scene_of(doc: dict) -> str:
+    name = _text(doc.get("scene"))
+    return name if name else UNKNOWN_GROUP
+
+
+def _model_of(doc: dict) -> str:
+    name = _text(doc.get("model"))
+    return name if name else UNKNOWN_GROUP
+
+
+def _doc_tokens(doc: dict) -> tuple[int, int]:
+    """一条文档的 ``(prompt_tokens, completion_tokens)``。
+
+    正常记录两段都有；只有 ``total_tokens`` 的旧文档退化为
+    ``(total_tokens, 0)`` —— 全部按输入侧计价，属于**保守下界**，不会把金额
+    算高。两段字段都在但值为 0 时，不再拿 ``total_tokens`` 覆盖（那会把
+    「真实 0 输出」误读成有输出）。
+    """
+    if "prompt_tokens" in doc or "completion_tokens" in doc:
+        return _as_tokens(doc.get("prompt_tokens")), _as_tokens(doc.get("completion_tokens"))
+    return _as_tokens(doc.get("total_tokens")), 0
+
+
+# ── 纯函数：金额 ───────────────────────────────────────────────────────────
+
+def estimate_cost(prompt_tokens, completion_tokens, price_in, price_out) -> float:
+    """按「元 / 百万 token」折算一次调用（或一组汇总）的金额，单位元。
+
+    ``price_in`` 作用于 ``prompt_tokens``，``price_out`` 作用于
+    ``completion_tokens``。任一侧的 token 或单价为 0 / 负数时，**该侧按 0
+    计**（不参与金额），另一个正常的一侧照常计费；因此全 0 输入返回 ``0.0``。
+
+    不做四舍五入：展示层的 ``¥x.xxxx`` 与 ``summarize_docs`` 的 ``cost``
+    才负责取整，直接调用本函数能拿到完整精度。
+    """
+    tokens_in = max(0.0, _num(prompt_tokens, 0.0))
+    tokens_out = max(0.0, _num(completion_tokens, 0.0))
+    unit_in = max(0.0, _num(price_in, 0.0))
+    unit_out = max(0.0, _num(price_out, 0.0))
+    return (tokens_in * unit_in + tokens_out * unit_out) / 1_000_000.0
+
+
+# ── 纯函数：聚合 ───────────────────────────────────────────────────────────
+
+def _empty_bucket() -> dict:
+    return {"calls": 0, "prompt": 0, "completion": 0}
+
+
+def _bump(bucket: dict, prompt: int, completion: int) -> None:
+    bucket["calls"] += 1
+    bucket["prompt"] += prompt
+    bucket["completion"] += completion
+
+
+def _row(name_key: str, name: str, bucket: dict,
+         price_in: float, price_out: float) -> dict:
+    """分组行：``{<name_key>, calls, tokens, cost}``（cost 元，保留 6 位）。"""
+    prompt, completion = bucket["prompt"], bucket["completion"]
+    return {
+        name_key: name,
+        "calls": bucket["calls"],
+        "tokens": prompt + completion,
+        "cost": round(estimate_cost(prompt, completion, price_in, price_out), 6),
+    }
+
+
+def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
+                   price_out: float = DEFAULT_PRICE_OUT) -> dict:
+    """聚合 ``token_usage`` 文档（纯函数，不碰 Mongo）。
+
+    Args:
+        docs: 可迭代的文档，形如 ``{scene, model, prompt_tokens,
+            completion_tokens, latency_ms, ok, created_at}``。``None``、
+            非 dict 元素直接跳过；token 负数归 0。
+        price_in / price_out: 单价（元/百万 token），只影响 ``cost`` 字段。
+            做成关键字参数是为了让 ``summarize_docs(docs)`` 仍可按规格单独
+            调用，同时 CLI 又能用 ``--price-*`` 覆盖。
+
+    Returns:
+        ``{"total": {...}, "by_day": [...], "by_model": [...], "by_scene": [...]}``
+
+        - ``total``：``calls / ok / failed / prompt_tokens / completion_tokens /
+          tokens / latency_p50 / latency_p90``。``failed`` = 显式
+          ``ok is False`` 的条数（缺 ``ok`` 字段按成功计，与 ``llm_usage``
+          的失败口径一致）；分位只统计 ``latency_ms`` 是有限非负数的记录，
+          没有样本时是 ``None``（不是 0 —— 「没测到」和「0 ms」必须能区分）。
+        - ``by_day``：``[{"date": "YYYY-MM-DD", calls, tokens, cost}]``，
+          按**北京时间**自然日分桶、日期升序；``created_at`` 解析失败的文档
+          只进 total / by_model / by_scene，不进按天表。
+        - ``by_model``：``[{"model", calls, tokens, cost}]``，tokens 降序，
+          平票按 model 升序；缺失 model 归 ``"(unknown)"``。
+        - ``by_scene``：``[{"scene", calls, tokens, cost}]``，排序同 by_model。
+
+        ``cost`` 都是元、保留 6 位小数；``tokens`` 是输入 + 输出之和。
+    """
+    total_prompt = 0
+    total_completion = 0
+    calls = 0
+    ok_calls = 0
+    latencies: list[float] = []
+    day_buckets: dict[str, dict] = {}
+    model_buckets: dict[str, dict] = {}
+    scene_buckets: dict[str, dict] = {}
+
+    for doc in docs or ():
+        if not isinstance(doc, dict):
+            continue
+        prompt, completion = _doc_tokens(doc)
+        calls += 1
+        if doc.get("ok") is not False:
+            ok_calls += 1
+        total_prompt += prompt
+        total_completion += completion
+
+        latency = _num(doc.get("latency_ms"))
+        if latency is not None and latency >= 0:
+            latencies.append(latency)
+
+        day = _day_key(doc.get("created_at"))
+        if day is not None:
+            _bump(day_buckets.setdefault(day, _empty_bucket()), prompt, completion)
+        _bump(model_buckets.setdefault(_model_of(doc), _empty_bucket()),
+              prompt, completion)
+        _bump(scene_buckets.setdefault(_scene_of(doc), _empty_bucket()),
+              prompt, completion)
+
+    by_day = [_row("date", day, day_buckets[day], price_in, price_out)
+              for day in sorted(day_buckets)]
+    by_model = [_row("model", model, model_buckets[model], price_in, price_out)
+                for model in sorted(model_buckets,
+                                    key=lambda name: (-(model_buckets[name]["prompt"]
+                                                        + model_buckets[name]["completion"]),
+                                                      name))]
+    by_scene = [_row("scene", scene, scene_buckets[scene], price_in, price_out)
+                for scene in sorted(scene_buckets,
+                                    key=lambda name: (-(scene_buckets[name]["prompt"]
+                                                        + scene_buckets[name]["completion"]),
+                                                      name))]
+
+    return {
+        "total": {
+            "calls": calls,
+            "ok": min(ok_calls, calls),
+            "failed": calls - min(ok_calls, calls),
+            "prompt_tokens": total_prompt,
+            "completion_tokens": total_completion,
+            "tokens": total_prompt + total_completion,
+            "latency_p50": _round1(_percentile(latencies, 0.50)),
+            "latency_p90": _round1(_percentile(latencies, 0.90)),
+        },
+        "by_day": by_day,
+        "by_model": by_model,
+        "by_scene": by_scene,
+    }
+
+
+# ── 纯函数：记账口径告警 ────────────────────────────────────────────────────
+
+def model_warnings(docs, quick_model) -> list[str]:
+    """检查「钱和模型对不上」的口径问题，返回告警文本（可为空列表）。
+
+    三条规则，顺序固定（① → ② → ③），便于报表逐行核对：
+
+    ① **deep 记成了快速模型**：``scene == "deep_signal"`` 的记录里，只要
+       ``model`` 与 ``quick_model`` 相同就告警。这是本仓的真实缺陷：
+       ``analyst.py`` 写 deep_signal 时传的是 ``quick_model``，而实际调用的是
+       reasoner，按快速模型单价折算会低估成本。
+    ② **同一 scene 混用多个模型**：按 scene 分组，组内不同 ``model`` 数 >= 2
+       就告警。不同模型的单价不同，同一 scene 的「平均成本」会失去意义。
+    ③ **token 来自字符估算**：``token_source == "estimate"`` 的记录占全部文档
+       >= 50% 且样本 >= 3 时告警。缺 ``token_source`` 的旧文档按**非 estimate**
+       计（只对「有明确证据」的情况报警，宁可不报也不误报）；deep_signal 由
+       ``record()`` 保证一定写这个字段。
+
+    Args:
+        docs: 文档列表，可含非 dict 元素（跳过）。
+        quick_model: 快速模型名（CLI 的 ``--quick-model``）；空串时跳过 ①。
+    """
+    valid = [doc for doc in docs or () if isinstance(doc, dict)]
+    warnings: list[str] = []
+
+    # ① deep_signal 的 model 与快速模型同名。
+    if quick_model:
+        deep_docs = [doc for doc in valid if _scene_of(doc) == DEEP_SCENE]
+        same = [doc for doc in deep_docs if _text(doc.get("model")) == quick_model]
+        if same:
+            warnings.append(
+                f"deep_signal 记成了快速模型：{len(same)}/{len(deep_docs)} 条"
+                f" deep_signal 记录的 model 是 '{quick_model}'（与快速模型同名），"
+                f"而深度分析实际调用的是 reasoner —— 按快速模型单价折算会低估成本，"
+                f"建议先修记账（analyst.py 的 _record_llm 传的是 quick_model）。")
+
+    # ② 同一 scene 混用多个模型。
+    models_by_scene: dict[str, set[str]] = {}
+    for doc in valid:
+        models_by_scene.setdefault(_scene_of(doc), set()).add(_model_of(doc))
+    for scene in sorted(models_by_scene):
+        models = sorted(models_by_scene[scene])
+        if len(models) > 1:
+            warnings.append(
+                f"scene '{scene}' 混用了 {len(models)} 个模型"
+                f"（{'、'.join(models)}）：token 与金额是多个单价相加，"
+                f"跨模型横向对比会失真。")
+
+    # ③ estimate 占比过高。
+    total = len(valid)
+    estimated = sum(1 for doc in valid
+                    if _text(doc.get("token_source")) == "estimate")
+    if total >= ESTIMATE_MIN_SAMPLE and estimated / total >= ESTIMATE_SHARE_ALERT:
+        share = estimated / total * 100
+        warnings.append(
+            f"token_source='estimate' 占 {estimated}/{total}（{share:.1f}%）："
+            f"token 是按字符估算的，金额只能当量级参考，不能当账单。")
+
+    return warnings
+
+
+# ── 纯函数：渲染 ───────────────────────────────────────────────────────────
+
+def _money(value) -> str:
+    """金额展示：``¥0.2880``（4 位小数；JSON 里保留完整精度）。"""
+    return f"¥{_num(value, 0.0):.4f}"
+
+
+def _ms(value) -> str:
+    """延迟展示：千分位 + ``ms``；``None``（没有样本）打 ``—``。"""
+    number = _num(value)
+    return "—" if number is None else f"{number:,.0f} ms"
+
+
+def render(report, *, prices, warnings) -> str:
+    """把 ``summarize_docs`` 的结果渲染成给人看的报表（多行字符串）。
+
+    Args:
+        report: ``summarize_docs()`` 的返回值，外加 CLI 注入的 ``days`` /
+            ``scene``（缺了就少打那一段，不会瞎猜天数）。
+        prices: ``{"in": 2.0, "out": 8.0}``（也接受 ``price_in`` /
+            ``price_out`` 键）；缺键用默认价。
+        warnings: ``model_warnings()`` 的返回值；空列表渲染成「告警：无」。
+
+    输出的行序：标题 / 调用 / Token / 金额 / 延迟 / 按天 / 按模型 / 按 scene /
+    告警。金额按 ``prices`` 用 ``total`` 的输入、输出 token 重算，与表格里的
+    ``cost`` 同口径。
+    """
+    data = report if isinstance(report, dict) else {}
+    total = data.get("total") if isinstance(data.get("total"), dict) else {}
+    prices = prices if isinstance(prices, dict) else {}
+    price_in = _num(prices.get("in", prices.get("price_in")), DEFAULT_PRICE_IN)
+    price_out = _num(prices.get("out", prices.get("price_out")), DEFAULT_PRICE_OUT)
+
+    calls = _as_int(total.get("calls"))
+    ok_calls = _as_int(total.get("ok"))
+    failed = _as_int(total.get("failed"))
+    prompt_tokens = _as_int(total.get("prompt_tokens"))
+    completion_tokens = _as_int(total.get("completion_tokens"))
+    tokens = _as_int(total.get("tokens")) or (prompt_tokens + completion_tokens)
+    cost = estimate_cost(prompt_tokens, completion_tokens, price_in, price_out)
+
+    scope: list[str] = []
+    days = data.get("days")
+    if isinstance(days, int) and not isinstance(days, bool) and days > 0:
+        scope.append(f"最近 {days} 天")
+    scene = _text(data.get("scene")).strip()
+    if scene:
+        scope.append(f"scene={scene}")
+    title = "深度分析成本报表"
+    if scope:
+        title += "（" + "，".join(scope) + "）"
+
+    lines = [
+        title,
+        f"调用：{calls} 次（成功 {ok_calls} / 失败 {failed}）",
+        f"Token：{tokens:,}（输入 {prompt_tokens:,} / 输出 {completion_tokens:,}）",
+        f"金额：{_money(cost)}（输入 {price_in:.2f} 元/百万 token、"
+        f"输出 {price_out:.2f} 元/百万 token，估算）",
+        f"延迟：p50 {_ms(total.get('latency_p50'))} / "
+        f"p90 {_ms(total.get('latency_p90'))}",
+    ]
+    if calls == 0:
+        lines.append("注意：窗口内没有记录（深度分析可能没跑，或写库失败）。")
+
+    def _table(heading: str, rows, key: str, empty: str) -> None:
+        lines.append(heading)
+        rows = [row for row in rows or () if isinstance(row, dict)]
+        if not rows:
+            lines.append(f"  {empty}")
+            return
+        for row in rows:
+            name = _text(row.get(key)) or UNKNOWN_GROUP
+            lines.append(
+                f"  {name}  {_as_int(row.get('calls'))} 次  "
+                f"{_as_int(row.get('tokens')):,} token  "
+                f"{_money(row.get('cost'))}")
+
+    _table("按天（北京时间）：", data.get("by_day"), "date", "（无记录）")
+    _table("按模型：", data.get("by_model"), "model", "（无记录）")
+    _table("按 scene：", data.get("by_scene"), "scene", "（无记录）")
+
+    items = [text for text in warnings or () if text]
+    if items:
+        lines.append("告警：")
+        lines.extend(f"  - {text}" for text in items)
+    else:
+        lines.append("告警：无")
+
+    return "\n".join(lines)
+
+
+# ── IO：读窗口内的文档 ──────────────────────────────────────────────────────
+
+def _now(now=None) -> datetime:
+    """窗口右端点（UTC aware）；不给就用当前时间。单测会替换这个函数。"""
+    ts = _parse_ts(now) if now is not None else None
+    return ts or datetime.now(timezone.utc)
+
+
+def _since_query(since: datetime) -> dict:
+    """窗口下界的查询条件：字符串与 datetime 两种 ``created_at`` 都要命中。
+
+    ``record()`` 写的是 UTC ISO 字符串（毫秒精度），所以字符串边界用同样格式
+    —— 格式一致时字典序等于时间序。历史文档可能是 BSON datetime，只比较
+    字符串会整类漏掉，故两种边界都给。真正的窗口判定仍在 Python 侧。
+    """
+    return {"$or": [
+        {"created_at": {"$gte": since.isoformat(timespec="milliseconds")}},
+        {"created_at": {"$gte": since}},
+    ]}
+
+
+def load_docs(db, days: int = DEFAULT_DAYS, scene: str | None = None,
+              now=None) -> list[dict]:
+    """读 ``token_usage`` 里最近 ``days`` 天的文档（可按 scene 过滤）。
+
+    Args:
+        db: Mongo 数据库对象，或等价假对象（支持
+            ``db["token_usage"].find(query, projection=...)``）。
+        days: 窗口天数，夹到 1–365。
+        scene: 只取该 scene；``None`` / 空串表示不过滤。
+        now: 窗口右端点（``datetime`` 或 ISO 字符串），缺省当前 UTC 时间。
+
+    Returns:
+        文档列表，按 ``created_at`` 升序（同一时刻保持库内顺序）。
+        ``created_at`` 解析失败、或早于窗口下界的文档被丢弃 —— 「连不上」和
+        「没有调用」是两句话，所以 ``db is None`` 时抛 ``RuntimeError``，
+        绝不返回空列表冒充「没数据」。
+    """
+    days = _clamp_days(days)
+    until = _now(now)
+    since = until - timedelta(days=days)
+    if db is None:
+        raise RuntimeError("db 为 None（MongoDB 不可用）")
+
+    query = _since_query(since)
+    if scene:
+        query["scene"] = scene
+
+    cursor = db[COLL].find(query, projection=_PROJECTION)
+    kept: list[tuple[datetime, dict]] = []
+    for doc in cursor or ():
+        if not isinstance(doc, dict):
+            continue
+        ts = _parse_ts(doc.get("created_at"))
+        if ts is None or ts < since:
+            continue
+        kept.append((ts, doc))
+    kept.sort(key=lambda item: item[0])
+    return [doc for _, doc in kept]
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+class _ArgError(Exception):
+    """argparse 的错误出口：让 ``main()`` 返回 2 而不是抛 ``SystemExit``。"""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):            # noqa: D401 - argparse 钩子
+        raise _ArgError(message)
+
+
+def _price_arg(text: str) -> float:
+    """``--price-in/--price-out`` 的解析：有限、非负；否则退出 2。"""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"不是数字：{text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"必须是有限数字：{text!r}")
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"不能为负：{text!r}")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _Parser(
+        prog="python -m backend.scripts.deep_cost_report",
+        description="深度分析（deep_signal）成本报表：token / 金额 / 延迟分位，"
+                    "并检查 deep 记账是否错写成快速模型。只读 token_usage。",
+        epilog="示例：python -X utf8 -m backend.scripts.deep_cost_report "
+               "--days 30 --price-in 2 --price-out 8 --json cost.json",
+    )
+    parser.add_argument(
+        "--days", type=int, default=DEFAULT_DAYS, metavar="N",
+        help=f"统计最近 N 天，{MIN_DAYS}-{MAX_DAYS}（默认 {DEFAULT_DAYS}；"
+             f"越界按参数错退出 2）")
+    parser.add_argument(
+        "--scene", default=DEFAULT_SCENE, metavar="S",
+        help=f"只统计某个 scene（默认 {DEFAULT_SCENE}；传空串表示全部）")
+    parser.add_argument(
+        "--price-in", type=_price_arg, default=None, metavar="YUAN",
+        help=f"输入单价，元/百万 token（默认 {DEFAULT_PRICE_IN}；"
+             f"环境变量 {PRICE_IN_ENV} 可覆盖）")
+    parser.add_argument(
+        "--price-out", type=_price_arg, default=None, metavar="YUAN",
+        help=f"输出单价，元/百万 token（默认 {DEFAULT_PRICE_OUT}；"
+             f"环境变量 {PRICE_OUT_ENV} 可覆盖）")
+    parser.add_argument(
+        "--quick-model", default=DEFAULT_QUICK_MODEL, metavar="NAME",
+        help=f"快速模型名，用于识别 deep 记账错位（默认 {DEFAULT_QUICK_MODEL}）")
+    parser.add_argument(
+        "--json", default="", metavar="PATH",
+        help="把报表写成 JSON（目录不存在按参数错退出 2）")
+    parser.add_argument(
+        "--quiet", action="store_true", help="只打一行总览")
+    return parser
+
+
+def _one_line(text: str) -> str:
+    """压成一行：异常信息里的换行会把 stderr 的「一行中文」冲散。"""
+    return " ".join(str(text).split())
+
+
+def _fatal(message: str) -> int:
+    """致命错误统一走这里：stderr 一行 ``[fatal] ...``，返回 2，不抛栈。"""
+    print(f"[fatal] {_one_line(message)}", file=sys.stderr)
+    return 2
+
+
+def _resolve_price(cli_value: float | None, env_name: str, default: float
+                   ) -> tuple[float, str | None]:
+    """单价解析：命令行 > 环境变量 > 默认值。
+
+    环境变量非法时**不**让整张报表失败（部署环境的笔误不该阻断排查），
+    回退默认值并返回一条 warning 文本，由 ``main()`` 打到 stderr。
+    """
+    if cli_value is not None:
+        return float(cli_value), None
+    raw = (os.getenv(env_name) or "").strip()
+    if not raw:
+        return default, None
+    try:
+        value = float(raw)
+    except ValueError:
+        return default, f"{env_name}={raw!r} 不是数字，已回退默认 {default}"
+    if not math.isfinite(value) or value < 0:
+        return default, f"{env_name}={raw!r} 不是非负有限数，已回退默认 {default}"
+    return value, None
+
+
+def _json_path_problem(path: str) -> str | None:
+    """``--json`` 目标路径的预检：目录存在、且不是目录本身。"""
+    target = os.path.abspath(path)
+    if os.path.isdir(target):
+        return f"--json 指向的是目录：{path}"
+    parent = os.path.dirname(target) or "."
+    if not os.path.isdir(parent):
+        return f"--json 的目录不存在：{parent}"
+    return None
+
+
+def _write_json(path: str, payload: dict) -> None:
+    """写 UTF-8 JSON（无 BOM、行尾 ``\\n``，Windows 上不会被翻成 CRLF）。"""
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def _iso_local(ts: datetime) -> str:
+    """UTC 时间 → 带 +08:00 偏移的 ISO 字符串（写进 JSON 的 window）。"""
+    return ts.astimezone(SHANGHAI).isoformat(timespec="seconds")
+
+
+def _window(days: int, now: datetime) -> dict:
+    return {
+        "days": days,
+        "since": _iso_local(now - timedelta(days=days)),
+        "until": _iso_local(now),
+    }
+
+
+def _summary_line(report: dict, warnings, prices: dict) -> str:
+    """``--quiet`` 的一行总览。"""
+    total = report.get("total") or {}
+    prompt_tokens = _as_int(total.get("prompt_tokens"))
+    completion_tokens = _as_int(total.get("completion_tokens"))
+    cost = estimate_cost(prompt_tokens, completion_tokens,
+                         prices.get("in"), prices.get("out"))
+    scope = f"最近 {report.get('days')} 天"
+    if report.get("scene"):
+        scope += f"｜{report['scene']}"
+    return (
+        f"深度成本｜{scope}：{_as_int(total.get('calls'))} 次调用"
+        f" / 失败 {_as_int(total.get('failed'))}"
+        f" / {(_as_int(total.get('tokens'))):,} token"
+        f" / {_money(cost)}"
+        f" / p50 {_ms(total.get('latency_p50'))}"
+        f" / p90 {_ms(total.get('latency_p90'))}"
+        f" / 告警 {len(list(warnings or ()))} 条"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：返回退出码（0 成功 / 2 参数、路径、连接或读写失败）。"""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except _ArgError as exc:
+        return _fatal(f"参数错误：{exc}")
+
+    if not MIN_DAYS <= args.days <= MAX_DAYS:
+        return _fatal(f"参数错误：--days 必须在 {MIN_DAYS}-{MAX_DAYS} 之间，"
+                      f"收到 {args.days}")
+
+    json_path = (args.json or "").strip()
+    if json_path:
+        problem = _json_path_problem(json_path)
+        if problem:
+            return _fatal(f"参数错误：{problem}")
+
+    logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    price_in, warn_in = _resolve_price(args.price_in, PRICE_IN_ENV,
+                                       DEFAULT_PRICE_IN)
+    price_out, warn_out = _resolve_price(args.price_out, PRICE_OUT_ENV,
+                                         DEFAULT_PRICE_OUT)
+    for warning in (warn_in, warn_out):
+        if warning:
+            print(f"[warn] {warning}", file=sys.stderr)
+
+    # Mongo 连接延迟到这里：--help、纯函数单测、参数错都不该碰 pymongo。
+    try:
+        from backend.db import get_db
+        db = get_db()
+    except Exception as exc:              # noqa: BLE001 - 连接失败统一退出 2
+        return _fatal(f"连接 Mongo 失败：{type(exc).__name__}: {exc}")
+    if db is None:
+        return _fatal("连接 Mongo 失败：get_db() 返回 None（MongoDB 不可用）")
+
+    scene = (args.scene or "").strip() or None
+    now = _now()
+    try:
+        docs = load_docs(db, args.days, scene=scene, now=now)
+    except Exception as exc:              # noqa: BLE001 - 读库失败统一退出 2
+        return _fatal(f"读取 {COLL} 失败：{type(exc).__name__}: {exc}")
+
+    report = summarize_docs(docs, price_in=price_in, price_out=price_out)
+    report["days"] = _clamp_days(args.days)
+    report["scene"] = scene
+    warnings = model_warnings(docs, args.quick_model)
+    prices = {
+        "in": price_in,
+        "out": price_out,
+        "currency": "CNY",
+        "unit": "per_1m_tokens",
+    }
+
+    payload = {
+        "generated_at": _iso_local(now),
+        "days": report["days"],
+        "scene": scene,
+        "quick_model": args.quick_model,
+        "prices": prices,
+        "window": _window(args.days, now),
+        "total": report["total"],
+        "by_day": report["by_day"],
+        "by_model": report["by_model"],
+        "by_scene": report["by_scene"],
+        "warnings": warnings,
+    }
+
+    # 先写 JSON 再打报表：写失败时 stdout 保持干净，不会出现「报表有了、
+    # 数据没落盘」的半成品。
+    if json_path:
+        try:
+            _write_json(json_path, payload)
+        except OSError as exc:
+            return _fatal(f"写不了 --json {json_path}：{exc}")
+
+    if args.quiet:
+        print(_summary_line(report, warnings, prices))
+    else:
+        print(render(report, prices=prices, warnings=warnings))
+        if json_path:
+            print(f"JSON 已写入 {json_path}")
+
+    logger.info("深度成本报表：%d 条记录，窗口 %d 天",
+                report["total"]["calls"], report["days"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

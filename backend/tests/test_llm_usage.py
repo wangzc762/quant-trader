@@ -4,6 +4,7 @@
 
 跑法：``python -m unittest backend.tests.test_llm_usage -v``
 """
+import inspect
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -303,6 +304,178 @@ class UsageAndStagesTest(unittest.TestCase):
     def test_as_stages_rejects_non_dict(self):
         for value in (None, 0, "data_ms=1", [("data_ms", 1)], {}):
             self.assertEqual(llm_usage._as_stages(value), {})
+
+
+class TokenSourceParamTest(unittest.TestCase):
+    """``record(token_source=...)``：显式来源声明、白名单回退、不伪造 token。"""
+
+    BASE = dict(model="deepseek-chat", provider="opencode",
+                scene="deep_signal", latency_ms=1234,
+                prompt_chars=160, completion_chars=32)
+    # 旧调用（不传 usage / stages / token_source）落库的键，顺序即插入顺序
+    LEGACY_KEYS = ["model", "provider", "scene", "latency_ms", "prompt_chars",
+                   "completion_chars", "prompt_tokens", "completion_tokens",
+                   "total_tokens", "ok", "error", "created_at"]
+    FULL_USAGE = {"prompt_tokens": 700, "completion_tokens": 90,
+                  "total_tokens": 790}
+
+    def _doc(self, **overrides):
+        collection = _FakeCollection()
+        db = _FakeDB(collection)
+        kwargs = dict(self.BASE)
+        kwargs.update(overrides)
+        with patch("backend.engine.llm_usage.get_db", return_value=db):
+            llm_usage.record(**kwargs)
+        self.assertEqual(db.requested, [llm_usage.COLL])
+        self.assertEqual(len(collection.docs), 1)
+        return collection.docs[0]
+
+    # ── ① 不传新参数时逐字段不变 ──────────────────────────────
+    def test_omitted_param_keeps_legacy_doc_unchanged(self):
+        doc = self._doc()
+        self.assertEqual(list(doc), self.LEGACY_KEYS)  # 键集合与顺序都不变
+        self.assertEqual((doc["prompt_tokens"], doc["completion_tokens"],
+                          doc["total_tokens"]), (100, 20, 120))
+        self.assertEqual((doc["ok"], doc["error"]), (True, None))
+        self.assertEqual(doc["model"], "deepseek-chat")
+
+    def test_none_is_identical_to_omitted(self):
+        for overrides in ({}, {"usage": dict(self.FULL_USAGE)}):
+            with self.subTest(overrides=sorted(overrides)):
+                omitted = self._doc(**overrides)
+                explicit_none = self._doc(token_source=None, **overrides)
+                self.assertEqual(list(explicit_none), list(omitted))
+                self.assertEqual(
+                    {k: v for k, v in explicit_none.items()
+                     if k != "created_at"},
+                    {k: v for k, v in omitted.items() if k != "created_at"})
+
+    def test_full_usage_doc_order_is_unchanged(self):
+        # 语义没变：两段真值都在时自动判定仍是 provider，字段位置也不变
+        doc = self._doc(usage=dict(self.FULL_USAGE))
+        self.assertEqual(list(doc), self.LEGACY_KEYS + ["token_source"])
+        self.assertEqual(doc["token_source"], "provider")
+
+    # ── ② 显式 provider:meter 正确落库 ────────────────────────
+    def test_provider_meter_is_written_verbatim(self):
+        doc = self._doc(usage=dict(self.FULL_USAGE),
+                        token_source="provider:meter")
+        self.assertEqual(doc["token_source"], "provider:meter")
+        self.assertEqual(list(doc), self.LEGACY_KEYS + ["token_source"])
+        self.assertEqual((doc["prompt_tokens"], doc["completion_tokens"],
+                          doc["total_tokens"]), (700, 90, 790))
+
+    def test_provider_meter_accepts_input_output_keys(self):
+        doc = self._doc(usage={"input_tokens": 1234, "output_tokens": 56},
+                        token_source="provider:meter")
+        self.assertEqual(doc["token_source"], "provider:meter")
+        self.assertEqual((doc["prompt_tokens"], doc["completion_tokens"]),
+                         (1234, 56))
+
+    def test_token_source_stays_reserved_and_whitelisted(self):
+        self.assertIn("token_source", llm_usage._RESERVED_FIELDS)
+        self.assertEqual(llm_usage.TOKEN_SOURCES,
+                         {"provider", "provider:meter", "estimate"})
+
+    # ── ③ 声称 provider 但没有真值：降级 estimate（不伪造 token）──
+    def test_explicit_provider_without_usage_falls_back_to_estimate(self):
+        # 决策：没有 usage 时 token 是字符估算值，写 provider 等于伪造真值，
+        # 所以降级 estimate —— 字段仍写出（显式传了合法来源）。
+        doc = self._doc(token_source="provider")
+        self.assertEqual(doc["token_source"], "estimate")
+        self.assertEqual((doc["prompt_tokens"], doc["completion_tokens"],
+                          doc["total_tokens"]), (100, 20, 120))
+
+    def test_explicit_meter_without_usage_falls_back_to_estimate(self):
+        doc = self._doc(token_source="provider:meter")
+        self.assertEqual(doc["token_source"], "estimate")
+        self.assertEqual(doc["prompt_tokens"], 100)
+
+    def test_explicit_provider_with_partial_usage_falls_back_to_estimate(self):
+        doc = self._doc(usage={"prompt_tokens": 700}, token_source="provider")
+        self.assertEqual(doc["token_source"], "estimate")
+        self.assertEqual(doc["prompt_tokens"], 700)      # 真值照用
+        self.assertEqual(doc["completion_tokens"], 20)   # 这段仍是估算
+
+    def test_explicit_provider_with_zero_usage_is_honored(self):
+        # usage 两段都在时 0 也是合法真值，此时写 provider 不是伪造
+        doc = self._doc(usage={"prompt_tokens": 0, "completion_tokens": 0},
+                        token_source="provider")
+        self.assertEqual(doc["token_source"], "provider")
+        self.assertEqual(doc["total_tokens"], 0)
+
+    def test_explicit_estimate_is_always_accepted(self):
+        # 声明 estimate 只是保守（把真值说成估算），不需要真值支撑
+        doc = self._doc(usage=dict(self.FULL_USAGE), token_source="estimate")
+        self.assertEqual(doc["token_source"], "estimate")
+        self.assertEqual(doc["prompt_tokens"], 700)
+
+    # ── ④ 非法值回退自动判定 ─────────────────────────────────
+    def test_invalid_values_fall_back_to_auto_without_usage(self):
+        for value in ("", "   ", "\t\n", "foo", "PROVIDER", 123, 0.5,
+                      ["provider"], {"provider": 1}, True):
+            with self.subTest(token_source=value):
+                doc = self._doc(token_source=value)
+                self.assertEqual(list(doc), self.LEGACY_KEYS,
+                                 "非法值必须等价于没传：不能写该字段")
+
+    def test_invalid_values_fall_back_to_auto_with_usage(self):
+        for value in ("", "foo", None, 123):
+            with self.subTest(token_source=value):
+                doc = self._doc(usage=dict(self.FULL_USAGE),
+                                token_source=value)
+                self.assertEqual(doc["token_source"], "provider")
+
+    def test_invalid_value_with_partial_usage_records_estimate(self):
+        doc = self._doc(usage={"prompt_tokens": 700}, token_source="foo")
+        self.assertEqual(doc["token_source"], "estimate")
+
+    # ── ⑤ extra 不能覆盖显式参数 ─────────────────────────────
+    def test_extra_cannot_override_explicit_param(self):
+        doc = self._doc(usage=dict(self.FULL_USAGE),
+                        token_source="provider:meter",
+                        extra={"token_source": "hacked", "note": "keep-me"})
+        self.assertEqual(doc["token_source"], "provider:meter")
+        self.assertEqual(doc["note"], "keep-me")
+
+    def test_extra_token_source_alone_writes_no_field(self):
+        doc = self._doc(extra={"token_source": "provider:meter"})
+        self.assertEqual(list(doc), self.LEGACY_KEYS)
+        self.assertNotIn("token_source", doc)
+
+    # ── ⑥ 与 prompt_sections / stages 同时使用 ───────────────
+    def test_prompt_sections_and_explicit_source_together(self):
+        doc = self._doc(usage=dict(self.FULL_USAGE),
+                        token_source="provider:meter",
+                        prompt_sections={"system": 10, "news": 30})
+        self.assertEqual(doc["token_source"], "provider:meter")
+        self.assertEqual(doc["prompt_sections"],
+                         {"system": 10, "tech": 0, "news": 30,
+                          "fund": 0, "position": 0, "history": 0})
+        self.assertEqual(list(doc), self.LEGACY_KEYS + ["token_source",
+                                                        "prompt_sections"])
+
+    def test_explicit_source_with_stages_and_no_usage(self):
+        doc = self._doc(stages={"data_ms": 12}, token_source="provider:meter")
+        self.assertEqual(doc["token_source"], "estimate")   # 没真值 → 降级
+        self.assertEqual(doc["stages"], {"data_ms": 12})
+        self.assertEqual(list(doc), self.LEGACY_KEYS + ["token_source",
+                                                        "stages"])
+
+    # ── 签名兼容：新参数在最后，旧的位置调用不受影响 ──────────
+    def test_new_param_is_last_so_positional_calls_still_work(self):
+        params = list(inspect.signature(llm_usage.record).parameters)
+        self.assertEqual(params[-2:], ["stages", "token_source"])
+        collection = _FakeCollection()
+        db = _FakeDB(collection)
+        with patch("backend.engine.llm_usage.get_db", return_value=db):
+            # 旧式位置调用：一直到 extra 为止
+            llm_usage.record("m", "p", "s", 1, 10, 2, False, "boom",
+                             {"note": "positional"})
+        doc = collection.docs[0]
+        self.assertEqual(doc["note"], "positional")
+        self.assertFalse(doc["ok"])
+        self.assertNotIn("token_source", doc)
 
 
 if __name__ == "__main__":

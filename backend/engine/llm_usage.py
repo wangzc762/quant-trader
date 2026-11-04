@@ -76,6 +76,13 @@ PROMPT_SECTION_KEYS = ("system", "tech", "news", "fund", "position", "history")
 # 深度分析三段耗时的合法键（毫秒）。顺序即报表展示顺序。
 STAGE_KEYS = ("data_ms", "agents_ms", "signal_ms")
 
+# ``token_source`` 的合法取值（``record(token_source=...)`` 的白名单）。
+# ``provider`` = 网关/TA 自己回传的完整 usage；``provider:meter`` = 深度分析里
+# 由 ``analyst._deep_token_meter`` 在 TA 内部临时 patch ``ChatOpenAI`` 截到的
+# 用量（比 provider 更细：能区分「TA 自己回传」和「我们从 meter 抓的」）；
+# ``estimate`` = 按字符数估算。
+TOKEN_SOURCES = frozenset({"provider", "provider:meter", "estimate"})
+
 
 def estimate_tokens(chars: int) -> int:
     """按「1.6 字符/token」估算 token 数，向上取整。
@@ -150,6 +157,40 @@ def _as_stages(value) -> dict:
     return {key: max(0, _as_int(value[key]))
             for key in STAGE_KEYS
             if key in value and value[key] is not None}
+
+
+def _as_token_source(value) -> str | None:
+    """把显式的 ``token_source`` 归一成白名单里的值；非法一律返回 ``None``。
+
+    只接受 ``TOKEN_SOURCES`` 里的字符串：非字符串、空白、以及其它任意值都算
+    「调用方没有声明来源」，由 ``record`` 回退到自动判定。首尾空白容忍
+    （``" provider "`` → ``"provider"``），与仓里其它文本字段的处理一致。
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text in TOKEN_SOURCES else None
+
+
+def _resolve_token_source(explicit: str | None, auto: str) -> str | None:
+    """合成最终写入的 ``token_source``；``None`` 表示「没有显式声明」。
+
+    ``explicit`` 是 ``_as_token_source`` 的归一结果，``auto`` 是现有的自动判定
+    （两段 token 都来自 usage → ``"provider"``，否则 ``"estimate"``）。
+
+    - 没声明（``None``）→ 返回 ``None``，调用方保持旧行为（只有传了
+      ``usage`` / ``stages`` 才写该字段）。
+    - ``"estimate"`` → 直接采用：把真值说成估算只是保守，不会伪造。
+    - ``"provider"`` / ``"provider:meter"`` → 只有 ``auto == "provider"``
+      （两段 token 确实都来自 usage）时才生效，否则降级为 ``"estimate"``：
+      此时落库的数字仍是字符估算值，标成 provider 就是伪造真值。只有部分
+      真值同样降级，与自动判定「不假装部分真值是完整真值」的口径一致。
+    """
+    if explicit is None:
+        return None
+    if explicit == "estimate":
+        return explicit
+    return explicit if auto == "provider" else "estimate"
 
 
 def _as_text(value) -> str:
@@ -339,7 +380,8 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
            error: str | None = None, extra: dict | None = None,
            prompt_sections: dict | None = None,
            usage: dict | None = None,
-           stages: dict | None = None) -> None:
+           stages: dict | None = None,
+           token_source: str | None = None) -> None:
     """记录一次 LLM 调用。永不抛异常，也永不阻塞主流程。
 
     Args:
@@ -365,9 +407,20 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             记 ``"estimate"``（不假装部分真值是完整真值）。
         stages: 可选，深度分析三段耗时（毫秒，键见 ``STAGE_KEYS``）。未知键
             丢弃、负数归零、``None`` 不写；归一后为空则不写字段。
+        token_source: 可选，显式声明 token 数的来源，只接受 ``TOKEN_SOURCES``
+            里的 ``"provider"`` / ``"provider:meter"`` / ``"estimate"``
+            （首尾空白容忍）。其它值 —— 空串/纯空白、未知字符串、非字符串、
+            ``None`` —— 都视为「没声明」，回退到自动判定（有完整 usage →
+            ``"provider"``，否则 ``"estimate"``）；``None`` 与不传完全等价。
+            ``"provider"`` / ``"provider:meter"`` 只在**两段 token 都来自
+            ``usage``** 时生效，否则降级为 ``"estimate"`` —— 此时落库的数字
+            仍是字符估算值，标成 provider 等于伪造真值。传了合法值就写
+            ``token_source`` 字段（即使没传 ``usage`` / ``stages``）；不传时
+            保持旧行为：只有传了 ``usage`` / ``stages`` 才写该字段。
 
-    只要传了 ``usage`` 或 ``stages`` 之一，就写 ``token_source`` 标明本次
-    token 数的来源；两个都不传的旧调用保持历史文档结构，不凭空多字段。
+    只要传了 ``usage`` / ``stages`` / 合法的 ``token_source`` 之一，就写
+    ``token_source`` 标明本次 token 数的来源；三者都不传的旧调用保持历史
+    文档结构（键集合与顺序不变），不凭空多字段。
 
     Mongo 不可用或写入失败时静默返回，仅记录 debug 日志。
     """
@@ -376,7 +429,7 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
         completion_chars = _as_int(completion_chars)
         prompt_tokens = estimate_tokens(prompt_chars)
         completion_tokens = estimate_tokens(completion_chars)
-        token_source = "estimate"
+        auto_source = "estimate"
         if isinstance(usage, dict) and usage:
             provider_prompt = _token_value(usage, "prompt_tokens",
                                            "input_tokens")
@@ -387,7 +440,11 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             if provider_completion is not None:
                 completion_tokens = provider_completion
             if provider_prompt is not None and provider_completion is not None:
-                token_source = "provider"
+                auto_source = "provider"
+        # 显式声明优先，但「provider*」要自动判定也拿到两段真值才成立：
+        # 不能把字符估算贴上 provider 的标签（见 _resolve_token_source）。
+        declared_source = _resolve_token_source(
+            _as_token_source(token_source), auto_source)
         doc = {
             "model": str(model or ""),
             "provider": str(provider or ""),
@@ -402,10 +459,12 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
             "error": None if error is None else str(error),
             "created_at": _utc_iso(),
         }
-        # 只有主动核对过 token 来源（传了 usage / stages）才写这个字段；
-        # 纯旧调用保持历史文档结构。
-        if usage is not None or stages is not None:
-            doc["token_source"] = token_source
+        # 写这个字段的两种情况：显式声明了合法来源，或主动核对过 token 来源
+        # （传了 usage / stages）。纯旧调用保持历史文档结构（键集合与顺序不变）。
+        if declared_source is not None:
+            doc["token_source"] = declared_source
+        elif usage is not None or stages is not None:
+            doc["token_source"] = auto_source
         sections = _as_sections(prompt_sections)
         if sections:
             doc["prompt_sections"] = sections

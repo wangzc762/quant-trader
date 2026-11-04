@@ -448,10 +448,11 @@ class AnalyzeStockMeterIntegrationTest(_MeterTestBase):
         doc = docs[0]
         self.assertEqual(doc["scene"], "deep_signal")
         self.assertTrue(doc["ok"])
-        # llm_usage.record 没有 token_source 参数，extra 里的同名键又是保留
-        # 字段：两段真值都拿到时它自己写 "provider"，meter 这个更细的来源
-        # 只能落在 usage_source（见 analyst._deep_usage_meta 的注释）。
-        self.assertEqual(doc["token_source"], "provider")
+        # 2026-11-04：record 加了 token_source 参数，深度分析现在显式声明
+        # "provider:meter"（运行期从 ChatResult 截到的真用量），与「TA 自己
+        # 回传的 provider」区分开。usage_source 仍保留，便于历史文档对齐。
+        self.assertEqual(doc["token_source"], "provider:meter")
+        self.assertEqual(doc["model"], "deep-test-model")
         self.assertEqual(doc["prompt_tokens"], 120)
         self.assertEqual(doc["completion_tokens"], 30)
         self.assertEqual(doc["total_tokens"], 150)

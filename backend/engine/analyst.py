@@ -22,7 +22,8 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
                 prompt_sections: Optional[dict] = None,
                 usage: Optional[dict] = None,
                 stages: Optional[dict] = None,
-                extra: Optional[dict] = None) -> None:
+                extra: Optional[dict] = None,
+                token_source: Optional[str] = None) -> None:
     """把一次 LLM 调用的用量记到 token_usage；计量失败绝不能影响主流程。
 
     ``extra`` 原样透传给 ``llm_usage.record``：它的键会被**平铺**进落库文档
@@ -38,6 +39,7 @@ def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
             ok=bool(ok), error=(str(error)[:200] if error else None),
             prompt_sections=prompt_sections,
             usage=usage, stages=stages, extra=extra,
+            token_source=token_source,
         )
     except Exception as e:  # pragma: no cover - 计量是旁路
         logger.debug("[llm_usage] 记录失败: %s", e)
@@ -141,6 +143,10 @@ _METER_USAGE_SOURCE = "provider:meter"    # 真用量来源标记（落 extra.us
 _METER_LOCK = threading.Lock()
 _METER_DEPTH = 0                          # 有几层 meter 活着（嵌套/并发共用）
 _METER_COUNTS = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+# 按模型名拆的调用次数/用量：深度分析里 analysts/researchers 走 deep_think_llm，
+# 交易员/风控等角色走 quick_think_llm，两者单价差一个量级。只记总量会把
+# 「这一只到底花了多少钱」算成单一模型的价，成本报表就失真。
+_METER_MODELS: dict = {}
 _METER_PATCH = None                       # patch 前的方法状态，最后一层退出时还原
 
 
@@ -219,7 +225,23 @@ def _usage_from_llm_result(result) -> tuple[int, int]:
     return (prompt, completion)
 
 
-def _meter_add(result) -> None:
+def _meter_model_name(client) -> str:
+    """取一次调用所属的模型名，用于按模型拆分成本。
+
+    ``ChatOpenAI`` 的公开属性是 ``model_name``（老版本可能是 ``model``）；
+    两个都拿不到就记 ``"unknown"``——宁可标未知，也不猜一个单价。
+    """
+    for attr in ("model_name", "model"):
+        try:
+            value = getattr(client, attr, None)
+        except Exception:
+            continue
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return "unknown"
+
+
+def _meter_add(result, model: str = "unknown") -> None:
     """把一次成功调用的用量并进计数器；提取失败只少记这一次，不影响调用方。"""
     try:
         prompt, completion = _usage_from_llm_result(result)
@@ -227,6 +249,13 @@ def _meter_add(result) -> None:
             _METER_COUNTS["calls"] += 1
             _METER_COUNTS["prompt_tokens"] += prompt
             _METER_COUNTS["completion_tokens"] += completion
+            entry = _METER_MODELS.get(model)
+            if entry is None:
+                entry = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+                _METER_MODELS[model] = entry
+            entry["calls"] += 1
+            entry["prompt_tokens"] += prompt
+            entry["completion_tokens"] += completion
     except Exception as e:  # pragma: no cover - 计量失败只能少记
         logger.debug("[deep_token_meter] 用量提取失败: %s", e)
 
@@ -259,12 +288,12 @@ def _meter_install(client_cls) -> None:
             # 先调原实现：异常原样往外抛（meter 不吞、也不改异常）；只有正常
             # 返回的结果才拿来提用量。
             result = original_generate(self, *args, **kwargs)
-            _meter_add(result)
+            _meter_add(result, _meter_model_name(self))
             return result
 
         async def _agenerate(self, *args, **kwargs):
             result = await original_agenerate(self, *args, **kwargs)
-            _meter_add(result)
+            _meter_add(result, _meter_model_name(self))
             return result
 
         state = [client_cls, had_generate, False, original_generate,
@@ -285,19 +314,24 @@ def _meter_install(client_cls) -> None:
         _METER_COUNTS["prompt_tokens"] = 0
         _METER_COUNTS["completion_tokens"] = 0
         _METER_COUNTS["calls"] = 0
+        _METER_MODELS.clear()
         _METER_PATCH = tuple(state)
         _METER_DEPTH = 1
 
 
-def _meter_release() -> dict:
-    """退出 meter：最后一层退出时还原 patch，并返回本次计数快照。"""
+def _meter_release() -> tuple:
+    """退出 meter：最后一层退出时还原 patch，返回 ``(计数快照, 按模型明细)``。"""
     global _METER_DEPTH, _METER_PATCH
     with _METER_LOCK:
         if _METER_DEPTH > 0:
             _METER_DEPTH -= 1
         snapshot = dict(_METER_COUNTS)
+        # 按模型的拆分跟着快照一起返回，但**不塞进**快照字典：``_deep_token_meter``
+        # 交出去的 usage 一直是三键的 dict（文档、既有测试、调用方都按这个契约），
+        # 模型明细挂在 :class:`_MeterUsage` 的属性上。
+        models = {name: dict(entry) for name, entry in _METER_MODELS.items()}
         if _METER_DEPTH > 0:
-            return snapshot
+            return snapshot, models
         state, _METER_PATCH = _METER_PATCH, None
         if state is not None:
             (client_cls, had_generate, patched_generate, original_generate,
@@ -311,7 +345,19 @@ def _meter_release() -> dict:
         _METER_COUNTS["prompt_tokens"] = 0
         _METER_COUNTS["completion_tokens"] = 0
         _METER_COUNTS["calls"] = 0
-        return snapshot
+        _METER_MODELS.clear()
+        return snapshot, models
+
+
+class _MeterUsage(dict):
+    """meter 交出的用量 dict：三键契约不变，按模型的明细挂在 ``models`` 上。
+
+    做成 dict 子类而不是多塞一个键，是为了让 ``usage == {"prompt_tokens": ...,
+    "completion_tokens": ..., "calls": ...}`` 这类既有断言、以及把所有键平铺进
+    落库文档的调用方继续保持原来的行为。
+    """
+
+    models: dict = {}
 
 
 @contextlib.contextmanager
@@ -323,6 +369,7 @@ def _deep_token_meter():
         with _deep_token_meter() as usage:
             ta.propagate(...)
         # usage == {"prompt_tokens": int, "completion_tokens": int, "calls": int}
+        # usage.models == {模型名: {"calls", "prompt_tokens", "completion_tokens"}}
 
     - 只 patch ``ChatOpenAI._generate`` / ``_agenerate``，退出即还原（异常路径
       也还原）；锁 + 引用计数支持嵌套与并发，最后一层退出才拆 patch。
@@ -330,8 +377,11 @@ def _deep_token_meter():
       yield 零值 dict、不抛任何异常，深度分析照常跑。
     - ``calls`` 是 patch 期间**正常返回**的模型调用次数；抛异常的调用不计数
       （异常原样抛出）。``calls > 0`` 但 token 全 0 说明 provider 没给 usage。
+    - ``models`` 按 ``ChatOpenAI.model_name`` 分桶（拿不到记 ``unknown``）：
+      深度分析里 analysts/researchers 走 deep_think_llm、交易员/风控走
+      quick_think_llm，只记一个总模型名会把成本算成单一价。
     """
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
+    usage = _MeterUsage({"prompt_tokens": 0, "completion_tokens": 0, "calls": 0})
     try:
         from langchain_openai import ChatOpenAI
     except Exception as e:
@@ -351,7 +401,9 @@ def _deep_token_meter():
         # 无论 with 体内成功还是抛异常，退出都必须还原 patch；还原本身出错
         # 只能记 debug，绝不能盖掉 with 体内正在传播的异常。
         try:
-            usage.update(_meter_release())
+            counts, models = _meter_release()
+            usage.update(counts)
+            usage.models = models
         except Exception as e:  # pragma: no cover - 兜底
             logger.debug("[deep_token_meter] 退出还原失败: %s", e)
 
@@ -377,12 +429,15 @@ def _deep_usage_payload(usage: Optional[dict]) -> Optional[dict]:
 
 
 def _deep_usage_meta(usage: Optional[dict]) -> Optional[dict]:
-    """meter 抓到真用量时附带的来源标记（``token_source`` 由 llm_usage 自己写）。
+    """meter 抓到真用量时附带的来源标记与按模型拆分。
 
-    注意：``llm_usage.record`` 没有 ``token_source`` 参数，``extra`` 里的同名键
-    又属于保留字段会被丢弃，所以「provider:meter」这个更细的来源只能记在
-    ``extra.usage_source``；落库的 ``token_source`` 仍是 record 自己算出的
-    ``"provider"``。
+    2026-11-04 起 ``llm_usage.record`` 有了 ``token_source`` 参数，落库的
+    ``token_source`` 由调用方显式写成 ``"provider:meter"``；这里保留
+    ``usage_source`` 是为了和历史文档对齐（旧数据只有这个键）。
+
+    另外附带 ``meter_models``：深度分析里 deep_think_llm（analysts/researchers）
+    与 quick_think_llm（交易员/风控）单价不同，只有总量时成本报表只能按单一
+    模型估价；按 ``usage.models`` 拆开后至少能看出「这只跑在哪个模型上」。
     """
     if _deep_usage_payload(usage) is None:
         return None
@@ -390,7 +445,28 @@ def _deep_usage_meta(usage: Optional[dict]) -> Optional[dict]:
         calls = int((usage or {}).get("calls") or 0)
     except (TypeError, ValueError, OverflowError):
         calls = 0
-    return {"usage_source": _METER_USAGE_SOURCE, "meter_calls": calls}
+    meta = {"usage_source": _METER_USAGE_SOURCE, "meter_calls": calls}
+    # 正常来源是 _MeterUsage.models；也兼容调用方直接传带 "models" 键的普通 dict
+    # （测试/历史数据），两者都没有就不写这个字段。
+    models = getattr(usage, "models", None)
+    if not isinstance(models, dict) or not models:
+        models = (usage or {}).get("models") if isinstance(usage, dict) else None
+    if isinstance(models, dict) and models:
+        rows = []
+        for name, entry in models.items():
+            if not isinstance(entry, dict):
+                continue
+            rows.append({
+                "model": str(name),
+                "calls": _token_int(entry.get("calls")) or 0,
+                "prompt_tokens": _token_int(entry.get("prompt_tokens")) or 0,
+                "completion_tokens": _token_int(entry.get("completion_tokens")) or 0,
+            })
+        # 调用次数降序、同次数按模型名升序：跨天 diff 时顺序稳定。
+        rows.sort(key=lambda row: (-row["calls"], row["model"]))
+        if rows:
+            meta["meter_models"] = rows[:8]
+    return meta
 
 
 # OpenAI 兼容厂商列表（用 custom_openai 路由）
@@ -611,9 +687,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 # token：propagate 期间 _deep_token_meter 从 ChatOpenAI 的
                 # ChatResult 里截到了真用量就传 usage；没截到就传 None，保持
                 # token_source="estimate" —— 绝不拿报告长度冒充 token。
-                # 注意 record 没有 token_source 参数、extra 又覆盖不了这个保留
-                # 字段，所以「provider:meter」只能记在 extra.usage_source，
-                # 落库的 token_source 由 record 自己写（两段都齐时是 "provider"）。
+                # 显式把来源标成 provider:meter：这两段是运行期从客户端截的，
+                # 与「TA 自己回传」区分开，报表里一眼能看出是哪种真值。
                 #
                 # 但 performance_metrics 里的逐节点耗时是真数据：agents 段实测
                 # 371s（占 95%），拆成 agent_timing 才回答得了「哪个节点最贵」。
@@ -624,7 +699,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 if _usage is not None:
                     _extra.update(_deep_usage_meta(_deep_usage) or {})
                 _record_llm(
-                    llm_cfg["quick_model"], llm_cfg, "deep_signal", _total_ms,
+                    # 深度分析的主力模型是 deep_think_llm（analysts/researchers），
+                    # 记成 quick_model 会让成本报表按便宜的单价算。
+                    llm_cfg["deep_model"], llm_cfg, "deep_signal", _total_ms,
                     len(trader_report),
                     len(json.dumps(locals().get("decision") or {}, ensure_ascii=False)),
                     bool(locals().get("decision")),
@@ -633,7 +710,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                     usage=_usage,
                     stages={"data_ms": _data_ms, "agents_ms": _agents_ms,
                             "signal_ms": _signal_ms},
-                    extra=_extra)
+                    extra=_extra,
+                    token_source=(_METER_USAGE_SOURCE if _usage is not None
+                                  else None))
                 # 这个 finally 必定写了一条（成功或 process_signal 自己抛异常），
                 # 下面的一句话兜底不能再补第二条。
                 _recorded = True
