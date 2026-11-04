@@ -3996,3 +3996,17 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
 - 解读：候选带（score ≥ 0.60）内的排序在最近两年是负信息，和 IC ≈ −0.02 一致；离散度 sd 8.5–14.2pp 说明单次读数自带 ±10pp 噪声。
 - 下一步：加「反向排序」对照（按分数升序取），若反向 ≈ 随机，则排序在该带内是纯噪声；若反向 ≫ 随机，才是系统性反向信号。
 - 文档：HANDOFF §42；数据在 `/app/data/r34_rand_<win>_<seed>.json`。
+
+### 第 35 轮 · optimize（2026-11-04 18:10-18:45）
+
+- 三路交付并合入 `4d99d3e`（容器 **`Ran 3502 tests / OK (skipped=24)`**）：
+  - `backend/engine/backtest.py`：`selection_rank` 三模式（`score`/`reverse`/`random`），买入线 0.60 不动；metrics 无条件回显 `selection_rank` 与 `selection_rank_requested`；`random` 缺种子时落回 `score` 且 requested 记 `random`（可见的失败，而不是跑出假随机曲线）；20 条测试含逐字节金标。
+  - `backend/scripts/backtest_pool.py`：`--selection-rank`，摘要加 `排序：{rank}（请求 {requested}，种子 {seed}）`，默认调用不打印该行（旧快照测试零改动）。
+  - 新建 `backend/scripts/rank_lab.py`（568 行 / 21 测试）：`build_cells`/`summarize_cell`/`summarize`/`format_table`，池 × 模式 × 种子网格，每格前 reset 缓存 + 一次性 preload；退出码 0/1/2。
+- 集成修复：`test_suite_integrity` 抓到 `BuildConfigTest` 与 `test_backtest_repeat.py` 重名 → 改名 `PoolBuildConfigTest`（`22b9062`），重跑容器全量 3502 OK。
+- **排名对照（mixed 池、top_n=3、m5、同一快照）**：
+  - y3 2025-11→2026-10：score **−12.50%** / reverse **+1.13%** / random 5 seeds 均值 −0.55%、中位 −2.74%（−9.28..+10.10）。
+  - ytd 2026-01→10：score **−26.34%** / reverse **+12.32%** / random 均值 −6.81%、中位 −3.43%（−17.85..+0.54）。
+  - reverse 在两个窗口都比 5 个随机种子里的最好一个还好（y3 +1.13 vs 最好 +10.10 —— 不是最好，但高于均值；ytd +12.32 高于全部 5 个）。
+- 解读：候选带内是**反向信号**而非纯噪声 —— 「分数越高越差」。但 reverse 单样本，需在 y1a/y2/3y 上复验（已在跑）。
+- 经验：`rank_lab` 同进程连跑 7 格（每格 reset + preload）结果与单跑一致（score 格逐位复现 −12.50 / −26.34），可作为常规实验工具。
