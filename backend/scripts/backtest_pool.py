@@ -8,17 +8,19 @@
 
 本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
 `BacktestEngine(config)` → `run(task_id)` → 写
-`{"config", "metrics", "orders", "nav_curve"}`。回测逻辑一律不在这里实现，
+`{"config", "metrics", "orders", "nav_curve", "cache_stats",
+"cache_stats_before_reset"}`。回测逻辑一律不在这里实现，
 真正的引擎是 `backend/engine/backtest.py`。
 
 分层
 ----
 - `parse_coverage_csv` / `select_codes` / `read_codes_file` / `filter_by_type` /
-  `summarize` 是纯函数：不触库、不 import 回测引擎，单测直接调；`is_etf_code`
-  来自无重依赖的 `backend.engine.instrument_kind`，顶层 import 不会拉起
-  pandas/akshare；
-- 引擎只在 `_run_backtest()` 里延迟 import —— 这样 `--help`、参数校验、CSV 解析
-  都不会把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这一个入口。
+  `summarize` / `format_cache_stats` 是纯函数：不触库、不 import 回测引擎，
+  单测直接调；`is_etf_code` 来自无重依赖的 `backend.engine.instrument_kind`，
+  顶层 import 不会拉起 pandas/akshare；
+- 引擎与 `qbot_strategies` 只在 `_run_backtest()` / `_reset_runtime_caches()` /
+  `_read_cache_stats()` 里延迟 import —— 这样 `--help`、参数校验、CSV 解析都不会
+  把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这几个入口。
 
 跑法
 ----
@@ -27,6 +29,7 @@
     python -m backend.scripts.backtest_pool --tier 1y --out pool_1y.json --quiet
     python -m backend.scripts.backtest_pool --codes-file my_codes.txt --filter-type etf
     python -m backend.scripts.backtest_pool --coverage coverage.csv --orders-out orders.json
+    python -m backend.scripts.backtest_pool --coverage coverage.csv --cache-stats
 
 退出码：0 正常；2 参数/覆盖清单/代码清单/空代码列表；1 引擎异常或 status != "done"。
 """
@@ -51,6 +54,10 @@ CSV_FIELDS = ("code", "first", "last", "bars", "tier")
 
 # `--filter-type` 的取值：`all` 不筛，`etf` / `stock` 按代码前缀分流。
 FILTER_TYPES = ("all", "etf", "stock")
+
+# `qbot_strategies.cache_stats()` 的六键；顺序即打印顺序。
+CACHE_STAT_KEYS = ("bars_hit", "bars_miss", "eval_hit", "eval_miss",
+                   "price_hit", "price_miss")
 
 DEFAULT_COVERAGE = "coverage.csv"
 DEFAULT_OUT = "backtest_pool.json"
@@ -304,6 +311,51 @@ def summarize(metrics) -> str:
     ])
 
 
+def _cache_count(stats, key: str) -> int:
+    """取一个缓存计数：缺键、非 int（含 bool）都按 0。
+
+    统计只是诊断信息，脏值不该让 CLI 崩掉；`bool` 虽然是 `int` 子类，但
+    `True` 当成 1 条命中没有意义，这里一并按 0。
+    """
+    value = stats.get(key) if isinstance(stats, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
+
+
+def _normalize_cache_stats(stats) -> dict[str, int]:
+    """把 `cache_stats()` 的返回值归一成固定六键，供打印与 JSON 共用。"""
+    return {key: _cache_count(stats, key) for key in CACHE_STAT_KEYS}
+
+
+def _hit_rate(hit: int, miss: int) -> str:
+    """命中率文本：`75.0%`；分母为 0 时写 `—`（没有请求就没有命中率）。"""
+    total = hit + miss
+    if total <= 0:
+        return "—"
+    return f"{round(hit / total * 100, 1)}%"
+
+
+def format_cache_stats(stats: dict) -> str:
+    """缓存统计单行文本，例如：
+
+    `缓存：bars 命中 3 / 未命中 1（命中率 75.0%）；eval 命中 7 / 未命中 2；
+    price 命中 5 / 未命中 0`
+
+    只有 bars 带命中率：`bars_*` 统计 `_cached_frame_for` 的取数请求，
+    「窗口覆盖守卫让回测多取了多少数据」正是看这一项；eval/price 只报绝对
+    次数，便于判断量级。缺键、非 int 一律按 0 处理，分母为 0 时命中率写 `—`。
+    """
+    counts = _normalize_cache_stats(stats)
+    rate = _hit_rate(counts["bars_hit"], counts["bars_miss"])
+    return (
+        f"缓存：bars 命中 {counts['bars_hit']} / 未命中 {counts['bars_miss']}"
+        f"（命中率 {rate}）；"
+        f"eval 命中 {counts['eval_hit']} / 未命中 {counts['eval_miss']}；"
+        f"price 命中 {counts['price_hit']} / 未命中 {counts['price_miss']}"
+    )
+
+
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
 def _run_backtest(config: dict, task_id: str) -> dict:
@@ -311,6 +363,24 @@ def _run_backtest(config: dict, task_id: str) -> dict:
     from backend.engine.backtest import BacktestEngine
 
     return BacktestEngine(config).run(task_id)
+
+
+def _reset_runtime_caches() -> dict:
+    """清零进程内缓存与命中计数，返回被清掉的条数。
+
+    延迟 import 的理由同 `_run_backtest()`：`--help` / 参数校验 / 纯函数测试
+    都不该拉起 `qbot_strategies` 及其依赖。
+    """
+    from backend.engine import qbot_strategies
+
+    return qbot_strategies.reset_runtime_caches()
+
+
+def _read_cache_stats() -> dict:
+    """读本次回测的缓存命中计数（`cache_stats()` 返回的是副本）。"""
+    from backend.engine import qbot_strategies
+
+    return qbot_strategies.cache_stats()
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -345,6 +415,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"风控上限，传给 risk_overrides.max_stocks（默认 {DEFAULT_MAX_STOCKS}）")
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
+    parser.add_argument("--cache-stats", action="store_true",
+                        help="额外打印本次回测的缓存命中统计"
+                             "（无论是否打印，--out 的 JSON 都带 cache_stats）")
     parser.add_argument("--quiet", action="store_true",
                         help="只打必要输出（日志压到 WARNING）")
     return parser
@@ -448,6 +521,9 @@ def main(argv: list[str] | None = None) -> int:
     }
     task_id = f"pool-{tier}-{config['start_date']}-{config['end_date']}"
 
+    # 同进程里可能已经跑过别的任务：先清零，后面读到的才是本次回测的计数。
+    cache_before_reset = _reset_runtime_caches()
+
     try:
         result = _run_backtest(config, task_id)
     except Exception as exc:                        # noqa: BLE001 - 必须原样报出来
@@ -465,7 +541,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：回测未完成（status={status!r}）：{detail}", file=sys.stderr)
         return 1
 
+    stats = _read_cache_stats()
     payload = {key: result.get(key) for key in ("config", "metrics", "orders", "nav_curve")}
+    payload["cache_stats"] = _normalize_cache_stats(stats)
+    payload["cache_stats_before_reset"] = {
+        "bars": _cache_count(cache_before_reset, "bars"),
+        "evals": _cache_count(cache_before_reset, "evals"),
+    }
     try:
         with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -489,6 +571,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     print(summarize(result.get("metrics")))
+    if args.cache_stats:
+        print(format_cache_stats(stats))
     print(f"codes={len(codes)} out={args.out}")
     logger.info("回测池完成：tier=%s codes=%d task_id=%s out=%s",
                 tier, len(codes), task_id, args.out)

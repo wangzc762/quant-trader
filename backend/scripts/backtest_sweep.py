@@ -59,7 +59,7 @@
 
 `--json` 写 `{"rows": [...], "config": {...}}`；`config` 里记录实际 `universe`
 与 `filter_type` / `limit` / `sample_size` / `sample_seed`，同 seed 可复现同一
-抽样。`--csv` 写固定 10 列表头，`exit_reasons` 用 `k:v|k:v` 拼接（按原因名排序，
+抽样。`--csv` 写固定 11 列表头，`exit_reasons` 用 `k:v|k:v` 拼接（按原因名排序，
 两次结果可直接 diff）。
 
 退出码：0 全部成功；1 任一格 status != "done" 或引擎异常（其余格照跑）；
@@ -106,10 +106,16 @@ SAMPLE_LIMIT_WARNING = ("警告：--limit 截的是清单文件序，不是随�
 TASK_PREFIX = "sweep"
 
 # CSV 列顺序即契约：下游（Excel / pandas）按列名取值，这里不随 rows 的键序漂移。
+# 列名一个都不能改（下游按名取值）；口径变化只写在注释里。
+# - `profit_factor`：**总盈亏比**（总盈利/总亏损），不是「平均盈利/平均亏损」的
+#   盈亏比。引擎 `_calc_metrics` 已改成教科书口径，这里沿用列名以免破坏解析。
+# - `breakeven_trades`：保本笔数（pnl == 0 的卖出），紧跟 `total_trades` ——
+#   三桶（盈利/亏损/保本）挨着读，才看得出 `total_trades` 的构成。
 CSV_FIELDS = (
     "max_stocks", "top_n", "max_hold_days",
     "total_return", "excess_return", "max_drawdown",
-    "win_rate", "profit_factor", "total_trades", "exit_reasons",
+    "win_rate", "profit_factor", "total_trades", "breakeven_trades",
+    "exit_reasons",
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -289,9 +295,13 @@ def row_from_metrics(cell: dict, metrics=None,
                      status="done", error=None) -> dict:
     """把一格的结果摊平成一行；缺键/None 兜底成 None（不编造 0 收益）。
 
-    `exit_reasons` 缺省为 `{}`；`total_trades` / `skipped_no_data` 缺省为 None
-    （失败格没有成交笔数，写 0 会被误读成「跑了但没交易」）。数值统一转
-    float/int，`inf`/`nan` 按 None 处理，保证 `--json` 能写出严格 JSON。
+    `exit_reasons` 缺省为 `{}`；`total_trades` / `breakeven_trades` /
+    `skipped_no_data` 缺省为 None（失败格没有成交笔数，写 0 会被误读成「跑了但
+    没交易」）。数值统一转 float/int，`inf`/`nan` 按 None 处理，保证 `--json`
+    能写出严格 JSON。
+
+    `breakeven_trades` 的 0 是**真实值**（跑了、且一笔保本都没有），必须原样
+    保留 —— 这里一律走 `_as_int()`，不做 `value or None` 这类 falsy 判断。
     """
     return {
         "max_stocks": int(cell["max_stocks"]),
@@ -313,6 +323,8 @@ def row_from_metrics(cell: dict, metrics=None,
                                    if isinstance(metrics, dict) else None),
         "total_trades": _as_int(metrics.get("total_trades")
                                 if isinstance(metrics, dict) else None),
+        "breakeven_trades": _as_int(metrics.get("breakeven_trades")
+                                    if isinstance(metrics, dict) else None),
         "exit_reasons": _exit_reasons(metrics),
         "skipped_no_data": _as_int(metrics.get("skipped_no_data")
                                    if isinstance(metrics, dict) else None),
@@ -372,7 +384,11 @@ def format_exit_reasons(reasons) -> str:
 
 
 def _csv_row(row: dict) -> dict:
-    """按 CSV 契约挑列；`exit_reasons` 从 dict 拍平成 `k:v|k:v`。"""
+    """按 CSV 契约挑列；`exit_reasons` 从 dict 拍平成 `k:v|k:v`。
+
+    键必须与 `CSV_FIELDS` 一一对应：`DictWriter` 对缺键会静默写空串，列数虽然
+    对得上、值却永远丢失。`breakeven_trades` 的 0 原样传下去（写 `0`，不是空）。
+    """
     return {
         "max_stocks": row.get("max_stocks"),
         "top_n": row.get("top_n"),
@@ -383,6 +399,7 @@ def _csv_row(row: dict) -> dict:
         "win_rate": row.get("win_rate"),
         "profit_factor": row.get("profit_factor"),
         "total_trades": row.get("total_trades"),
+        "breakeven_trades": row.get("breakeven_trades"),
         "exit_reasons": format_exit_reasons(row.get("exit_reasons")),
     }
 
@@ -426,7 +443,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
                         help="把 rows/config 另写一份 JSON（父目录自动创建）")
     parser.add_argument("--csv", dest="csv_path", default=None, metavar="PATH",
-                        help="把 rows 写成 CSV（固定 10 列，父目录自动创建）")
+                        help="把 rows 写成 CSV（固定 11 列，父目录自动创建）")
     parser.add_argument("--limit", type=int, default=0, metavar="N",
                         help=("过滤（及抽样前的排序）后只跑前 N 个代码，便于冒烟"
                               "（0 = 不截断）。注意：截的是清单文件序，"

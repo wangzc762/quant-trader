@@ -552,6 +552,28 @@ class BacktestEngine:
                 "warnings": self.warnings, "summary": None}
 
     def _summarize(self, days: list[date]) -> dict:
+        """汇总净值曲线与成交，产出研究回测的 `summary`。
+
+        指标口径与主引擎 `backend/engine/backtest.py::_calc_metrics` 对齐；
+        刻意保留的差异只有字段名与量纲（研究台账的历史读数已是 0~1 的比率，
+        改成百分数会让已有报告不可比）：
+
+        - `sharpe`：用**全部**日收益（含 0 收益的空仓日）计算，标准差用样本
+          标准差（ddof=1，除以 n-1），无风险利率按 0 处理，再乘 sqrt(252)
+          年化。收益点数 < 2 或标准差为 0 时记 0。剔除 0 收益日会抬高均值、
+          压低波动——越是长期空仓，Sharpe 反而越好看。
+        - `win_rate`：wins / (wins + losses)，**0~1 的比率**（不是百分数）。
+          保本离场（pnl == 0，含手续费刚好打平）既不算赢也不算输，单列为
+          `breakeven_trades`；分母为 0（全保本 / 一单未卖）时记 0。
+        - `profit_loss_ratio`：字段名沿用研究台账的历史叫法，口径却是
+          **总盈利 / 总亏损**（= profit factor），不是「平均盈利 / 平均亏损」
+          的盈亏比。一笔巨亏配十笔小赢时，后者只看"单笔多大"，回答不了
+          "这套交易整体赚不赚"。无亏损单时记 `inf`（与主引擎 `profit_factor`
+          一致），无盈利单（含全保本）记 0。
+        - 每笔卖出的 pnl 用**同标的上一次买入价**当成本价（`avg_cost_by_code`，
+          分批建仓时并非加权均价），与主引擎的逐单 pnl 口径不同；本次只改
+          胜负分桶，不动 pnl 本身，避免同时改动成交归因。
+        """
         curve = [p["equity"] for p in self.equity_curve]
         if not curve:
             return self._failed("没有产生任何净值点")
@@ -586,10 +608,12 @@ class BacktestEngine:
         else:
             sharpe = 0.0
 
-        # 胜率与盈亏比
+        # 胜率与总盈亏比（口径见 _summarize 的 docstring）
         sells = [t for t in self.trade_log if t["side"] == "sell"]
         buys = [t for t in self.trade_log if t["side"] == "buy"]
         wins = 0
+        losses = 0
+        breakevens = 0
         gross_win = 0.0
         gross_loss = 0.0
         avg_cost_by_code: dict[str, float] = {}
@@ -602,10 +626,23 @@ class BacktestEngine:
                 if pnl > 0:
                     wins += 1
                     gross_win += pnl
-                else:
+                elif pnl < 0:
+                    losses += 1
                     gross_loss += abs(pnl)
-        win_rate = (wins / len(sells)) if sells else 0.0
-        profit_loss_ratio = (gross_win / gross_loss) if gross_loss > 1e-9 else 0.0
+                else:
+                    # 保本离场：既没赚也没赔，不进胜率分母，也不进盈亏比分子
+                    breakevens += 1
+        decided = wins + losses
+        win_rate = (wins / decided) if decided else 0.0
+        if gross_loss > 1e-9:
+            # 总盈利 / 总亏损（profit factor），不是平均盈利 / 平均亏损
+            profit_loss_ratio = gross_win / gross_loss
+        elif gross_win > 0:
+            # 一笔亏损单都没有：数学上是 +inf，与主引擎的 profit_factor 一致
+            profit_loss_ratio = float("inf")
+        else:
+            # 没有任何盈利单（含全保本、一单都没卖）：0 而不是 inf
+            profit_loss_ratio = 0.0
 
         # 换手率（近似：成交额 / 平均净值）
         avg_equity = sum(curve) / len(curve) if curve else initial
@@ -633,6 +670,9 @@ class BacktestEngine:
             "trade_count": len(self.trade_log),
             "buy_count": len(buys),
             "sell_count": len(sells),
+            # 保本笔数紧跟在 sell_count 后面：三个互斥桶（win/loss/breakeven）
+            # 放在一起读，才看得出"3 笔卖出 = 1 胜 + 1 负 + 1 平"。
+            "breakeven_trades": breakevens,
             "costs": self.costs.to_dict(),
             "rejections": self.rejections.to_dict(),
             "slippage_bp": self.cfg.slippage_bp,

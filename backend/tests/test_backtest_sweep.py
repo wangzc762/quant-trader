@@ -275,6 +275,61 @@ class RowFromMetricsTest(unittest.TestCase):
         self.assertEqual(sweep.format_exit_reasons(None), "")
 
 
+class BreakevenTradesRowTest(unittest.TestCase):
+    """`row_from_metrics` 对 `breakeven_trades` 的取值契约。
+
+    引擎把它放在 `total_trades` 之后（三桶挨着读），导出层也要保持这个位置；
+    缺键只能是 None，真实的 0 不能被 falsy 判断吞成 None。
+    """
+
+    def test_maps_breakeven_trades_from_metrics(self):
+        row = sweep.row_from_metrics(
+            _cell(), {**FULL_METRICS, "breakeven_trades": 3})
+
+        self.assertEqual(row["breakeven_trades"], 3)
+        self.assertEqual(row["total_trades"], 60)
+
+    def test_key_sits_right_after_total_trades(self):
+        row = sweep.row_from_metrics(
+            _cell(), {**FULL_METRICS, "breakeven_trades": 3})
+
+        keys = list(row)
+        self.assertEqual(keys.index("breakeven_trades"),
+                         keys.index("total_trades") + 1)
+
+    def test_missing_key_falls_back_to_none(self):
+        # 既有 FULL_METRICS 夹具没有这个键（引擎加列之前的结果）：不编造 0。
+        self.assertNotIn("breakeven_trades", FULL_METRICS)
+
+        row = sweep.row_from_metrics(_cell(), FULL_METRICS)
+
+        self.assertIsNone(row["breakeven_trades"])
+        self.assertEqual(row["total_trades"], 60)       # 其余指标不受影响
+        self.assertEqual(row["exit_reasons"], {"止损": 1, "止盈": 2})
+
+    def test_zero_is_kept_not_treated_as_falsy(self):
+        row = sweep.row_from_metrics(
+            _cell(), {**FULL_METRICS, "breakeven_trades": 0})
+
+        self.assertEqual(row["breakeven_trades"], 0)
+        self.assertIsNotNone(row["breakeven_trades"])
+        self.assertIsInstance(row["breakeven_trades"], int)
+        json.dumps(row, allow_nan=False)                # 0 能写进严格 JSON
+
+    def test_unparsable_value_falls_back_to_none(self):
+        for bad in ("n/a", object()):
+            with self.subTest(bad=bad):
+                row = sweep.row_from_metrics(
+                    _cell(), {**FULL_METRICS, "breakeven_trades": bad})
+
+                self.assertIsNone(row["breakeven_trades"])
+
+    def test_non_dict_metrics_falls_back_to_none(self):
+        row = sweep.row_from_metrics(_cell(), None)
+
+        self.assertIsNone(row["breakeven_trades"])
+
+
 class CellConfigTest(unittest.TestCase):
     BASE = {"universe": ["600519"], "start_date": "2024-01-01",
             "end_date": "2024-12-31", "initial_cash": 100_000.0}
@@ -595,6 +650,84 @@ class CliTest(_SweepTempDirCase):
 
         self.assertEqual(rc, 2)
         self.assertIn("写不了 --json", err)
+
+
+# ── breakeven_trades 的 CSV 导出契约 ────────────────────────────────────────
+
+class CsvBreakevenColumnTest(_SweepTempDirCase):
+    """`--csv`：`breakeven_trades` 紧跟 `total_trades`，表头与数据行列数一致。"""
+
+    def _csv_table(self, result_for):
+        csv_path = self.path(os.path.join("nested", "sweep.csv"))
+        _install_engine(self, result_for)
+
+        rc, _, err = _run_cli([
+            "--codes-file", self.codes_file(),
+            "--max-stocks", "3,5", "--top-n", "2", "--hold-days", "0",
+            "--csv", csv_path, "--quiet"])
+
+        self.assertEqual(rc, 0, err)
+        with open(csv_path, "r", encoding="utf-8", newline="") as fh:
+            table = list(csv.reader(fh))
+        self.assertEqual(len(table), 3)                 # 表头 + 两格
+        return table[0], table[1:]
+
+    @staticmethod
+    def _by_name(header, row):
+        return dict(zip(header, row))
+
+    def test_header_has_breakeven_right_after_total_trades(self):
+        header, _ = self._csv_table(lambda task_id: _done({"breakeven_trades": 1}))
+
+        self.assertIn("breakeven_trades", header)
+        self.assertEqual(header.index("breakeven_trades"),
+                         header.index("total_trades") + 1)
+
+    def test_header_is_the_documented_field_tuple(self):
+        header, _ = self._csv_table(lambda task_id: _done({}))
+
+        self.assertEqual(header, list(sweep.CSV_FIELDS))
+        self.assertEqual(len(header), 11)               # 旧 10 列 + breakeven_trades
+        # 新列插在 total_trades 之后，不是追加到末尾：exit_reasons 仍是最后一列。
+        self.assertEqual(header[-1], "exit_reasons")
+
+    def test_every_row_matches_header_width(self):
+        def result_for(task_id):
+            if task_id.startswith("sweep-m3-"):
+                return _done({**FULL_METRICS, "breakeven_trades": 2})
+            return _done({})                            # 全空指标：None 也占一列
+
+        header, rows = self._csv_table(result_for)
+
+        self.assertEqual(len(rows), 2)
+        for index, row in enumerate(rows):
+            self.assertEqual(len(row), len(header), index)
+
+    def test_zero_breakeven_is_written_as_zero(self):
+        header, rows = self._csv_table(
+            lambda task_id: _done({"total_trades": 7, "breakeven_trades": 0}))
+
+        row = self._by_name(header, rows[0])
+        self.assertEqual(row["breakeven_trades"], "0")  # 不是 ""，也不是 None
+        self.assertEqual(row["total_trades"], "7")
+
+    def test_missing_breakeven_is_written_as_empty_cell(self):
+        header, rows = self._csv_table(
+            lambda task_id: _done({"total_trades": 7}))  # 旧引擎：没有该键
+
+        row = self._by_name(header, rows[0])
+        self.assertEqual(row["breakeven_trades"], "")
+        self.assertEqual(row["total_trades"], "7")
+
+    def test_values_land_in_the_right_columns(self):
+        header, rows = self._csv_table(
+            lambda task_id: _done({**FULL_METRICS, "breakeven_trades": 1}))
+
+        row = self._by_name(header, rows[0])
+        self.assertEqual(row["profit_factor"], "1.8")
+        self.assertEqual(row["total_trades"], "60")
+        self.assertEqual(row["breakeven_trades"], "1")
+        self.assertEqual(row["exit_reasons"], "止损:1|止盈:2")
 
 
 # ── 确定性抽样 ──────────────────────────────────────────────────────────────
