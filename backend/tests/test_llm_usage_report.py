@@ -335,6 +335,138 @@ class LlmUsageHelperTest(unittest.TestCase):
         self.assertIsNone(summary["deep"])
 
 
+class LlmUsageDeepSignalTest(unittest.TestCase):
+    """``deep_signal_section``：深度分析唯一的可见痕迹。
+
+    直接喂 list，不连 Mongo；所有断言都钉住「格式契约」（键名、排序、
+    截断、封顶），因为报表 / 下游 JSON 消费方都依赖这套键。
+    """
+
+    def test_empty_docs_keeps_shape(self):
+        expected = {
+            "count": 0,
+            "ok": 0,
+            "failed": 0,
+            "failure_rate_pct": None,
+            "error_kinds": [],
+            "latency_p50_ms": None,
+            "latency_p90_ms": None,
+            "failures": [],
+        }
+        self.assertEqual(report.deep_signal_section([]), expected)
+        # 防御性：None / 非 dict 元素不该抛，也不该造出记录。
+        self.assertEqual(report.deep_signal_section(None), expected)
+        self.assertEqual(report.deep_signal_section([None, "x", 1]), expected)
+
+    def test_other_scenes_are_ignored(self):
+        docs = [_doc(scene="quick_analysis"), _doc(scene="fast_quick"),
+                _doc(scene="")]
+        self.assertEqual(report.deep_signal_section(docs)["count"], 0)
+
+    def test_single_success(self):
+        section = report.deep_signal_section(
+            [_doc(scene="deep_signal", latency=1200)])
+        self.assertEqual(section["count"], 1)
+        self.assertEqual(section["ok"], 1)
+        self.assertEqual(section["failed"], 0)
+        # n>0 时失败率是 0.0（不是 None）；None 只留给「没有调用」。
+        self.assertEqual(section["failure_rate_pct"], 0.0)
+        self.assertEqual(section["latency_p50_ms"], 1200.0)
+        self.assertEqual(section["latency_p90_ms"], 1200.0)
+        self.assertEqual(section["error_kinds"], [])
+        self.assertEqual(section["failures"], [])
+
+    def test_mixed_failure_rate_rounds_to_one_decimal(self):
+        docs = [
+            _doc(scene="deep_signal"),
+            _doc(scene="deep_signal", ok=False, error="RuntimeError: boom"),
+            _doc(scene="deep_signal", ok=False, error="RuntimeError: again"),
+        ]
+        section = report.deep_signal_section(docs)
+        self.assertEqual((section["count"], section["ok"], section["failed"]),
+                         (3, 1, 2))
+        self.assertEqual(section["failure_rate_pct"], 66.7)
+
+    def test_error_kinds_grouped_count_desc(self):
+        docs = [_doc(scene="deep_signal", ok=False, error=error)
+                for error in ("RuntimeError: boom", "RuntimeError: boom",
+                              "RuntimeError: boom", "TimeoutError: t")]
+        section = report.deep_signal_section(docs)
+        self.assertEqual(section["failed"], 4)
+        self.assertEqual(section["error_kinds"], [
+            {"kind": "RuntimeError", "count": 3},
+            {"kind": "TimeoutError", "count": 1},
+        ])
+
+    def test_error_kinds_ties_sorted_by_kind_ascending(self):
+        docs = [_doc(scene="deep_signal", ok=False, error=error)
+                for error in ("ZError: z", "AError: a", "MError: m")]
+        kinds = [item["kind"]
+                 for item in report.deep_signal_section(docs)["error_kinds"]]
+        self.assertEqual(kinds, ["AError", "MError", "ZError"])
+
+    def test_error_without_colon_truncated_to_40_chars(self):
+        long_error = "x" * 50
+        docs = [_doc(scene="deep_signal", ok=False, error=long_error)]
+        kinds = report.deep_signal_section(docs)["error_kinds"]
+        self.assertEqual(kinds, [{"kind": "x" * 40, "count": 1}])
+        self.assertEqual(len(kinds[0]["kind"]), report.ERROR_KIND_MAX_CHARS)
+
+    def test_error_kind_takes_first_colon_segment(self):
+        docs = [_doc(scene="deep_signal", ok=False,
+                     error="ValueError: bad: nested")]
+        self.assertEqual(report.deep_signal_section(docs)["error_kinds"],
+                         [{"kind": "ValueError", "count": 1}])
+
+    def test_failure_without_error_text_has_no_kind(self):
+        docs = [_doc(scene="deep_signal", ok=False, error=None),
+                _doc(scene="deep_signal", ok=False, error="   ")]
+        section = report.deep_signal_section(docs)
+        self.assertEqual((section["count"], section["ok"], section["failed"]),
+                         (2, 0, 2))
+        # 没有 error 文本就不造 "" 分组，但失败明细仍然列出这两条。
+        self.assertEqual(section["error_kinds"], [])
+        self.assertEqual([item["error"] for item in section["failures"]],
+                         ["", ""])
+
+    def test_latency_percentiles_hand_computed(self):
+        # 升序 [100, 200, 300, 400, 1000]：
+        # p50 位置 (5-1)*0.5 = 2 → 300；p90 位置 3.6 → 400 + 600*0.6 = 760。
+        docs = [_doc(scene="deep_signal", latency=value)
+                for value in (1000, 100, 400, 300, 200)]
+        section = report.deep_signal_section(docs)
+        self.assertEqual(section["latency_p50_ms"], 300.0)
+        self.assertEqual(section["latency_p90_ms"], 760.0)
+
+    def test_latency_samples_include_failed_calls(self):
+        docs = [_doc(scene="deep_signal", latency=100),
+                _doc(scene="deep_signal", latency=300, ok=False,
+                     error="TimeoutError: t")]
+        # 失败调用的延迟也是这个 scene 的真实延迟，不能被剔掉。
+        self.assertEqual(report.deep_signal_section(docs)["latency_p50_ms"],
+                         200.0)
+
+    def test_failures_capped_at_ten_newest_ascending(self):
+        base = datetime(2026, 11, 3, 0, 0, tzinfo=timezone.utc)
+        docs = [
+            _doc(scene="deep_signal", ok=False,
+                 error=f"RuntimeError: e{index}",
+                 created_at=(base + timedelta(minutes=index)).isoformat(
+                     timespec="milliseconds"))
+            for index in range(12)
+        ]
+        # 输入顺序故意打乱，排序必须由函数自己保证。
+        section = report.deep_signal_section(list(reversed(docs)))
+        items = section["failures"]
+        self.assertEqual(len(items), 10)
+        self.assertEqual([item["ts"] for item in items],
+                         sorted(item["ts"] for item in items))
+        # 封顶取最近的 10 条：e2 ~ e11，再按 ts 升序。
+        self.assertEqual([item["error"] for item in items],
+                         [f"RuntimeError: e{index}" for index in range(2, 12)])
+        self.assertEqual(items[0]["model"], "deepseek-chat")
+
+
 class LlmUsageRenderTest(unittest.TestCase):
     def _summary(self, docs, scene_filter=""):
         summary = report.totals(docs)
@@ -379,6 +511,44 @@ class LlmUsageRenderTest(unittest.TestCase):
                             for line in lines))
         self.assertTrue(any("占比是下限" in line for line in lines))
         self.assertNotIn(report.DEEP_MISSING_NOTE, lines)
+
+    def test_deep_signal_call_lines(self):
+        docs = [_doc(scene="deep_signal", latency=100),
+                _doc(scene="deep_signal", latency=300, ok=False,
+                     error="RuntimeError: boom")]
+        section = report.deep_signal_section(docs)
+        lines = report.render(self._summary(docs), report.scene_detail(docs),
+                              report.sections_share(docs), 7,
+                              deep_signal=section)
+        text = "\n".join(lines)
+        # 升序 [100, 300]：p50 = 200，p90 = 100 + 200*0.9 = 280。
+        self.assertIn("n=2 ok=1 failed=1 p50=200.0ms p90=280.0ms", text)
+        self.assertIn("失败原因 Top3：RuntimeError 1", text)
+
+    def test_deep_signal_top3_only(self):
+        docs = [_doc(scene="deep_signal", ok=False, error=f"E{index}Error: x")
+                for index in range(4)]
+        lines = report.render(self._summary(docs), report.scene_detail(docs),
+                              report.sections_share(docs), 7,
+                              deep_signal=report.deep_signal_section(docs))
+        reasons = next(line for line in lines if "失败原因 Top3" in line)
+        # 4 种各 1 次：按 kind 升序取前 3 个，第 4 个不出现。
+        self.assertIn("E0Error 1 / E1Error 1 / E2Error 1", reasons)
+        self.assertNotIn("E3Error", reasons)
+
+    def test_deep_signal_zero_note(self):
+        docs = [_doc()]
+        lines = report.render(self._summary(docs), report.scene_detail(docs),
+                              report.sections_share(docs), 7,
+                              deep_signal=report.deep_signal_section(docs))
+        self.assertIn(report.DEEP_ZERO_NOTE, lines)
+
+    def test_render_without_deep_signal_arg_falls_back_to_summary(self):
+        # 旧调用方只传 4 个位置参数：计数仍要正确，不抛异常。
+        docs = [_doc(scene="deep_signal")]
+        lines = report.render(self._summary(docs), report.scene_detail(docs),
+                              report.sections_share(docs), 7)
+        self.assertTrue(any("n=1 ok=1 failed=0" in line for line in lines))
 
     def test_empty_window_renders_zero(self):
         lines = report.render(self._summary([]), [], {}, 7)
@@ -552,6 +722,77 @@ class LlmUsageReportCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("深度分析（deep_signal）：1 次", out)
         self.assertNotIn(report.DEEP_MISSING_NOTE, out)
+
+    def test_deep_only_prints_only_the_section(self):
+        docs = [_doc(scene="deep_signal", latency=100),
+                _doc(scene="deep_signal", latency=300, ok=False,
+                     error="RuntimeError: boom"),
+                _doc(scene="quick_analysis")]
+        code, out, _ = _run_cli(["--deep-only"],
+                                db=_FakeDB(_FakeCollection(docs)))
+        self.assertEqual(code, 0)
+        self.assertIn("n=2 ok=1 failed=1", out)
+        self.assertIn("失败原因 Top3：RuntimeError 1", out)
+        # 「只看该段」：总览与 scene 明细都不打印。
+        self.assertNotIn("总调用", out)
+        self.assertNotIn("quick_analysis", out)
+
+    def test_deep_only_without_records_exits_zero(self):
+        code, out, _ = _run_cli(["--deep-only"],
+                                db=_FakeDB(_FakeCollection([_doc()])))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), report.DEEP_ZERO_NOTE)
+
+    def test_deep_only_still_writes_json(self):
+        docs = [_doc(scene="deep_signal", latency=100)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, out, _ = _run_cli(["--deep-only", "--json", path],
+                                    db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["deep_signal"]["count"], 1)
+        self.assertNotIn("总调用", out)
+
+    def test_json_includes_deep_signal_key(self):
+        docs = [_doc(scene="deep_signal", latency=100),
+                _doc(scene="deep_signal", latency=300, ok=False,
+                     error="TimeoutError: t"),
+                _doc(scene="quick_analysis")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, _, _ = _run_cli(["--json", path],
+                                  db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["summary"]["n"], 3)      # 总览不受影响
+        section = payload["deep_signal"]
+        self.assertEqual((section["count"], section["ok"], section["failed"]),
+                         (2, 1, 1))
+        self.assertEqual(section["failure_rate_pct"], 50.0)
+        self.assertEqual(section["error_kinds"],
+                         [{"kind": "TimeoutError", "count": 1}])
+        self.assertEqual(section["latency_p50_ms"], 200.0)
+        self.assertEqual(section["failures"][0]["error"], "TimeoutError: t")
+        self.assertEqual(section["failures"][0]["model"], "deepseek-chat")
+
+    def test_json_deep_signal_ignores_scene_filter(self):
+        docs = [_doc(scene="deep_signal", latency=100),
+                _doc(scene="quick_analysis")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, _, _ = _run_cli(
+                ["--scene", "quick_analysis", "--json", path],
+                db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        # 明细被 --scene 过滤，但「深度分析有没有跑」仍是整个窗口的结论。
+        self.assertEqual([row["scene"] for row in payload["scenes"]],
+                         ["quick_analysis"])
+        self.assertEqual(payload["deep_signal"]["count"], 1)
 
 
 if __name__ == "__main__":

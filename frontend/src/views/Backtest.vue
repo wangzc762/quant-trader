@@ -185,7 +185,7 @@
             <strong>{{ fmtPct(result.metrics.win_rate / 100) }}</strong>
           </div>
           <div class="summary-item">
-            <label>盈亏比</label>
+            <label>总盈亏比</label>
             <strong>{{ result.metrics.profit_factor }}</strong>
           </div>
           <div class="summary-item">

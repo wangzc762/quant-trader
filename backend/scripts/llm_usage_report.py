@@ -44,10 +44,17 @@
 ----
     python -X utf8 -m backend.scripts.llm_usage_report
     python -X utf8 -m backend.scripts.llm_usage_report --days 30 --scene deep_signal
+    python -X utf8 -m backend.scripts.llm_usage_report --deep-only
     python -X utf8 -m backend.scripts.llm_usage_report --days 7 --json usage.json
     python -X utf8 -m backend.scripts.llm_usage_report --quiet
 
-退出码：0 成功（空库也算成功 —— 「这段时间一次都没调用」本身就是结论）；
+``--json`` 顶层键：``generated_at`` / ``days`` / ``window`` / ``scene_filter`` /
+``summary`` / ``scenes`` / ``sections`` / ``deep_signal``。其中 ``deep_signal``
+就是 ``deep_signal_section()`` 的返回值（调用数 / 成功失败 / 失败原因分布 /
+延迟分位 / 最近失败明细），``--deep-only`` 只打印这一段。
+
+退出码：0 成功（空库、``--deep-only`` 且 0 条 deep_signal 也算成功 ——
+「这段时间一次都没调用」本身就是结论）；
 2 参数错误 / 连不上 Mongo / 读库失败 / 写不了 ``--json``。失败时 stderr 只留
 一行中文，stdout 不输出半截报表（半截报表最容易被误读成「窗口内没有调用」）。
 """
@@ -79,6 +86,14 @@ DEEP_SCENE = "deep_signal"
 DEEP_MISSING_NOTE = (
     "注意：窗口内没有 deep_signal 记录（深度分析可能未运行，或写库失败）"
 )
+# 深度分析段 0 条记录时逐字打印的一行：它追问的是「今天到底跑没跑」，
+# 而不只是「报表里有没有数」。失败会记成 ok=False，所以不能只看成功行。
+DEEP_ZERO_NOTE = "深度分析：0 条记录（今天是否真的跑过？失败也会记 ok=False）"
+# error 归一化：有冒号取首段（"XxxError: msg" → "XxxError"），
+# 无冒号截到前 40 个字符；分组只靠这一条规则，不按异常类型做白名单。
+ERROR_KIND_MAX_CHARS = 40
+# 失败明细最多列 10 条：先取最近 10 条，再按 ts 升序返回（见 deep_signal_section）。
+DEEP_FAILURE_LIMIT = 10
 # 只取统计要用的字段：多余字段（extra / _id）不拉，减少网络与内存。
 _PROJECTION = {key: 1 for key in (
     "model", "scene", "latency_ms", "prompt_chars", "completion_chars",
@@ -176,6 +191,11 @@ def _now(now=None) -> datetime:
     return ts or datetime.now(timezone.utc)
 
 
+def _ts_sort_key(value) -> datetime:
+    """按时间排序的键；解析不出来的时间戳排最前，保证 ``sorted`` 不抛错。"""
+    return _parse_ts(value) or datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _clamp_days(days) -> int:
     """把 ``--days`` 夹到 1–365；非法值退回默认 7 天。"""
     try:
@@ -196,6 +216,28 @@ def _is_failure(doc: dict) -> bool:
     if doc.get("ok") is False:
         return True
     return bool(_text(doc.get("error")).strip())
+
+
+def _error_kind(value) -> str:
+    """把 ``error`` 文本归一化成「失败原因种类」，用于分组计数。
+
+    规则（报表的口径，越简单越不容易误读）：
+
+    - ``"XxxError: msg"`` → ``"XxxError"``：取**第一个**冒号前的首段并去空白；
+    - 没有冒号（或冒号前是空白）→ 取前 ``ERROR_KIND_MAX_CHARS``（40）个字符；
+    - 空文本 / 纯空白 → ``""``，调用方据此跳过，不产生 ``""`` 分组。
+
+    不做异常类型白名单：真实数据里既有 ``RuntimeError``，也有中文错误与
+    ``HTTP 429`` 这类没有 ``Error`` 后缀的文本，白名单会漏。
+    """
+    text = _text(value).strip()
+    if not text:
+        return ""
+    head, separator, _ = text.partition(":")
+    head = head.strip()
+    if separator and head:
+        return head
+    return text[:ERROR_KIND_MAX_CHARS]
 
 
 def _sections_of(doc: dict) -> dict:
@@ -235,6 +277,14 @@ def _mean(values) -> float | None:
 def _round1(value) -> float | None:
     """保留 1 位小数；``None`` 原样返回，便于报表打 ``—``。"""
     return None if value is None else round(float(value), 1)
+
+
+def _failure_rate(failed: int, count: int) -> float | None:
+    """失败率：``round(failed / count * 100, 1)``；没有调用时 ``None``。
+
+    ``None``（没调用）与 ``0.0``（调用全成功）必须能区分，所以不在这里兜 0。
+    """
+    return round(failed / count * 100, 1) if count else None
 
 
 # ── IO：读窗口内的文档 ──────────────────────────────────────────────────────
@@ -450,6 +500,75 @@ def totals(docs) -> dict:
     return out
 
 
+def deep_signal_section(docs: list[dict]) -> dict:
+    """深度分析（``scene == "deep_signal"``）的独立体检段。
+
+    深度分析是唯一「跑没跑、成没成、为什么挂、多慢」都只能靠 ``token_usage``
+    说话的场景，所以这里不复用 ``scene_detail`` 的行结构（它把失败与延迟揉在
+    一行里），而是给一份专门的口径。纯函数：只读文档，不碰 Mongo。
+
+    Returns:
+        ``{"count", "ok", "failed", "failure_rate_pct", "error_kinds",
+        "latency_p50_ms", "latency_p90_ms", "failures"}``：
+
+        - ``count`` / ``ok`` / ``failed``：该 scene 的调用数 / 成功数 / 失败数。
+          失败口径同 ``_is_failure``（``ok is False`` 或 ``error`` 非空）；
+        - ``failure_rate_pct``：``round(failed / count * 100, 1)``；``count``
+          为 0 时是 ``None`` 而不是 0.0 —— 「一条都没调用」和「调用全成功」必须能
+          区分；
+        - ``error_kinds``：``_error_kind`` 归组后的 ``[{"kind", "count"}]``，
+          ``count`` 降序、``kind`` 升序；没有 ``error`` 文本的失败只进 ``failed``
+          计数，不产生 ``""`` 分组；
+        - ``latency_p50_ms`` / ``latency_p90_ms``：延迟分位（线性插值，同
+          ``_percentile`` 口径，保留 1 位小数）。样本**含失败调用**：慢到超时
+          的调用也是这个 scene 的真实延迟；无可用样本时为 ``None``；
+        - ``failures``：失败明细，每条 ``{"ts", "model", "error"}``。先取**最近**
+          ``DEEP_FAILURE_LIMIT``（10）条，再按 ``ts`` 升序返回 —— 数量封顶，
+          顺序便于阅读；``ts`` 保留库里的原始写法（字符串 / ``datetime`` 的 ISO）。
+
+        ``count == 0`` 时数值字段为 0 / ``None`` / ``[]``，键结构不变，调用方
+        不必先判空。``--scene`` 过滤**不影响**本函数：深度分析有没有跑是整个
+        窗口的结论，不该被「只看某个 scene」悄悄缩水。
+    """
+    rows = [doc for doc in (docs or ())
+            if isinstance(doc, dict) and _text(doc.get("scene")) == DEEP_SCENE]
+    count = len(rows)
+    failures = [doc for doc in rows if _is_failure(doc)]
+    failed = len(failures)
+
+    kind_counts: dict[str, int] = {}
+    for doc in failures:
+        kind = _error_kind(doc.get("error"))
+        if kind:
+            kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    error_kinds = [{"kind": kind, "count": number}
+                   for kind, number in sorted(kind_counts.items(),
+                                              key=lambda item: (-item[1],
+                                                                item[0]))]
+
+    latencies = [value for value in
+                 (_as_num(doc.get("latency_ms")) for doc in rows)
+                 if value is not None]
+    # 先升序排好再取尾部，等于「最近 10 条」且返回时天然是升序。
+    recent = sorted(failures,
+                    key=lambda doc: _ts_sort_key(doc.get("created_at")))
+    recent = recent[-DEEP_FAILURE_LIMIT:]
+
+    return {
+        "count": count,
+        "ok": count - failed,
+        "failed": failed,
+        "failure_rate_pct": _failure_rate(failed, count),
+        "error_kinds": error_kinds,
+        "latency_p50_ms": _round1(_percentile(latencies, 0.50)),
+        "latency_p90_ms": _round1(_percentile(latencies, 0.90)),
+        "failures": [{"ts": _text(doc.get("created_at")),
+                      "model": _text(doc.get("model")),
+                      "error": _text(doc.get("error")).strip()}
+                     for doc in recent],
+    }
+
+
 # ── 渲染 ────────────────────────────────────────────────────────────────────
 
 def _display_width(text: str) -> int:
@@ -518,7 +637,59 @@ def _header_line(summary: dict, days: int) -> str:
     return f"token_usage 最近 {days} 天"
 
 
-def render(summary, details, sections, days) -> list[str]:
+def _deep_from_summary(summary: dict) -> dict:
+    """``render`` 没拿到 ``deep_signal_section`` 时的兜底结构（只有计数）。
+
+    兼容只传 4 个位置参数的旧调用方：``summary["deep"]`` 里有 ``n/ok/fail``，
+    没有失败原因与延迟分位，这里补成同一形状，避免渲染分叉。
+    """
+    deep = summary.get("deep") or {}
+    count = _as_int(deep.get("n"))
+    failed = _as_int(deep.get("fail"))
+    return {
+        "count": count,
+        "ok": _as_int(deep.get("ok")),
+        "failed": failed,
+        "failure_rate_pct": _failure_rate(failed, count),
+        "error_kinds": [],
+        "latency_p50_ms": None,
+        "latency_p90_ms": None,
+        "failures": [],
+    }
+
+
+def _deep_signal_lines(section: dict) -> list[str]:
+    """深度分析段的文本：``n=… ok=… failed=… p50=…ms p90=…ms`` + 失败原因 Top3。
+
+    0 条记录只打印 ``DEEP_ZERO_NOTE``（逐字保留），它比「0 次」更能促使人
+    去确认「今天到底跑没跑」。
+    """
+    count = _as_int(section.get("count"))
+    if count <= 0:
+        return [DEEP_ZERO_NOTE]
+    failed = _as_int(section.get("failed"))
+    kinds = [item for item in (section.get("error_kinds") or [])
+             if isinstance(item, dict)]
+    top = kinds[:3]
+    if top:
+        reasons = " / ".join(
+            f"{_text(item.get('kind')) or UNKNOWN_GROUP}"
+            f" {_as_int(item.get('count')):,}" for item in top)
+    elif failed:
+        # 有失败却没有 error 文本：不能假装「没有失败原因」，要说清是缺字段。
+        reasons = "—（失败记录缺 error 文本）"
+    else:
+        reasons = "—"
+    return [
+        f"深度分析调用（{DEEP_SCENE}）："
+        f"n={count:,} ok={_as_int(section.get('ok')):,} failed={failed:,}"
+        f" p50={_num(section.get('latency_p50_ms'))}ms"
+        f" p90={_num(section.get('latency_p90_ms'))}ms",
+        f"  失败原因 Top3：{reasons}",
+    ]
+
+
+def render(summary, details, sections, days, deep_signal=None) -> list[str]:
     """把汇总 / 明细 / 分段拼成人类可读文本（可直接逐行 print）。
 
     Args:
@@ -527,6 +698,9 @@ def render(summary, details, sections, days) -> list[str]:
         details: ``scene_detail()`` 的行。
         sections: ``sections_share()`` 的返回值。
         days: 窗口天数（``summary`` 里没有 ``window`` 时的兜底展示）。
+        deep_signal: ``deep_signal_section()`` 的返回值。缺省（``None``）时退化成
+            只有计数的版本（兼容旧调用方；分位与失败原因留空）。``--deep-only``
+            用的是同一个渲染函数，避免两处口径漂移。
 
     Returns:
         行列表，不含换行符；每行已去掉尾部填充空格。
@@ -564,6 +738,12 @@ def render(summary, details, sections, days) -> list[str]:
             "（analyst.py:198-203），多智能体内部消耗不计入，占比是下限。")
     else:
         lines.append(DEEP_MISSING_NOTE)
+
+    # 上面的 token 行只回答「成本」，回答不了「跑没跑 / 为什么全挂了 / 多慢」：
+    # 深度分析必须单独成段，失败（ok=False）也要有位置。
+    section = (deep_signal if isinstance(deep_signal, dict)
+               else _deep_from_summary(summary))
+    lines.extend(_deep_signal_lines(section))
 
     scene_filter = _text(summary.get("scene_filter"))
     title = "scene 明细（按调用量降序）"
@@ -666,6 +846,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="只打一行总览")
     parser.add_argument("--scene", default="", metavar="S",
                         help="只报某个 scene（默认全部；总览仍是整个窗口）")
+    parser.add_argument("--deep-only", action="store_true",
+                        help="只输出深度分析（deep_signal）一段后退出，"
+                             "退出码 0（0 条记录也是结论）")
     return parser
 
 
@@ -712,6 +895,8 @@ def main(argv: list[str] | None = None) -> int:
     summary = totals(docs)
     summary["window"] = _window(days, now)
     summary["scene_filter"] = scene_filter
+    # 深度分析段基于整个窗口的 docs（不受 --scene 影响），见 deep_signal_section。
+    deep_signal = deep_signal_section(docs)
     # 总览永远对整个窗口；--scene 只筛明细表，避免「只点了某个 scene，
     # 总数却悄悄缩水」。deep 的判定同理，必须基于窗口而不是筛选结果。
     selected = docs
@@ -731,6 +916,7 @@ def main(argv: list[str] | None = None) -> int:
                     if key not in ("window", "scene_filter")},
         "scenes": details,
         "sections": sections,
+        "deep_signal": deep_signal,
     }
 
     # 先写 JSON 再打报表：写失败时 stdout 保持干净，不会出现「报表有了、
@@ -741,10 +927,18 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             return _fail(f"写不了 --json {args.json}：{exc}")
 
+    if args.deep_only:
+        # 只看深度分析：不打印总览 / 明细，也不打 quiet 那一行。
+        # 0 条记录照样退出 0 —— 「今天没跑过」是需要被看见的结论，不是错误。
+        for line in _deep_signal_lines(deep_signal):
+            print(line)
+        return 0
+
     if args.quiet:
         print(summary_line(summary, days))
     else:
-        for line in render(summary, details, sections, days):
+        for line in render(summary, details, sections, days,
+                           deep_signal=deep_signal):
             print(line)
         if args.json:
             print(f"JSON 已写入 {args.json}")

@@ -198,7 +198,7 @@ class DefaultOffTest(_RotationEngineCase):
             on["orders"])
 
     def test_off_metrics_keys_unchanged(self):
-        """关闭时 metrics 的键集合/顺序仍是改动前那一套（不多任何键）。"""
+        """关闭时不多出该开关专属的键；其余键固定（含 breakeven_trades）。"""
         eng = self._engine(universe=["600519"])
         for day in ("2026-01-05", "2026-01-06"):
             self._day(eng, day)
@@ -208,8 +208,8 @@ class DefaultOffTest(_RotationEngineCase):
         metrics = eng._build_result("done")["metrics"]
         self.assertEqual(list(metrics), [
             "total_return", "annual_return", "max_drawdown", "sharpe",
-            "win_rate", "profit_factor", "total_trades", "total_days",
-            "final_assets", "avg_hold_days",
+            "win_rate", "profit_factor", "total_trades", "breakeven_trades",
+            "total_days", "final_assets", "avg_hold_days",
             "benchmark_symbol", "benchmark_return", "excess_return",
             "benchmark_window", "benchmark_note",
             "skipped_no_data", "skipped_no_price", "exit_reasons",
@@ -656,7 +656,7 @@ class StopLosersDefaultOffTest(_RotationEngineCase):
             on["orders"])
 
     def test_off_metrics_keys_unchanged(self):
-        """关闭时 metrics 的键集合/顺序仍是改动前那一套（不多任何键）。"""
+        """关闭时不多出该开关专属的键；其余键固定（含 breakeven_trades）。"""
         eng = self._engine(universe=["600519"],
                            rotation={"max_hold_days": 0,
                                      "stop_losers_after_days": 0})
@@ -668,8 +668,8 @@ class StopLosersDefaultOffTest(_RotationEngineCase):
         metrics = eng._build_result("done")["metrics"]
         self.assertEqual(list(metrics), [
             "total_return", "annual_return", "max_drawdown", "sharpe",
-            "win_rate", "profit_factor", "total_trades", "total_days",
-            "final_assets", "avg_hold_days",
+            "win_rate", "profit_factor", "total_trades", "breakeven_trades",
+            "total_days", "final_assets", "avg_hold_days",
             "benchmark_symbol", "benchmark_return", "excess_return",
             "benchmark_window", "benchmark_note",
             "skipped_no_data", "skipped_no_price", "exit_reasons",

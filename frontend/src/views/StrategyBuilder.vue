@@ -237,7 +237,7 @@
           <div class="bt-metric loss"><label>最大回撤</label><strong>{{ btResult.metrics.max_drawdown }}%</strong></div>
           <div class="bt-metric"><label>夏普</label><strong>{{ btResult.metrics.sharpe }}</strong></div>
           <div class="bt-metric"><label>胜率</label><strong>{{ btResult.metrics.win_rate }}%</strong></div>
-          <div class="bt-metric"><label>盈亏比</label><strong>{{ btResult.metrics.profit_factor }}</strong></div>
+          <div class="bt-metric"><label>总盈亏比</label><strong>{{ btResult.metrics.profit_factor }}</strong></div>
           <div class="bt-metric"><label>交易数</label><strong>{{ btResult.metrics.total_trades }}</strong></div>
           <div class="bt-metric"><label>均持仓天</label><strong>{{ btResult.metrics.avg_hold_days }}</strong></div>
         </div>

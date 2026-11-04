@@ -16,7 +16,10 @@
 - `_cached_frame_for(symbol, as_of_date, min_rows)`：只有帧的日期区间真的覆盖
   as_of、且截断后行数足够才命中；未命中一律返回 None，由调用方重新读库/联网；
 - 缓存条目保持 2 元组 `(df, ts)`（既有测试直接塞 2 元组）；
-- 代际变化后旧 `(code, type, as_of)` 键即使没被清表也不再命中。
+- 代际变化后旧 `(code, type, as_of)` 键即使没被清表也不再命中；
+- `cache_stats()`：`_cached_frame_for` / `evaluate_symbol` / `_get_cached_price`
+  三条读路径各自维护 hit/miss 计数，未命中与异常都只计一次 miss；
+  `reset_runtime_caches()` 同步清零，但返回值仍只有 `{"bars", "evals"}` 两个键。
 
 全程不联网、不连库：K 线直接塞 `_bars_cache`，`bar_store.load_bars` 与联网叶子
 全部打桩。
@@ -67,8 +70,14 @@ class _CacheIsolationBase(unittest.TestCase):
         self._bars_backup = dict(qs._bars_cache)
         self._eval_backup = dict(qs._EVAL_CACHE)
         self._generation_backup = qs._EVAL_CACHE_GENERATION
+        self._stats_backup = dict(qs._CACHE_STATS)
         qs._bars_cache.clear()
         qs._EVAL_CACHE.clear()
+        # 计数器是进程级单例：每个用例都从 0 开始，跑完原样还回去，
+        # 免得本文件的断言受其它测试模块（也会走这几条读路径）影响。
+        with qs._CACHE_STATS_LOCK:
+            for name in qs._CACHE_STATS:
+                qs._CACHE_STATS[name] = 0
         self.addCleanup(self._restore_caches)
 
     def _restore_caches(self):
@@ -77,6 +86,9 @@ class _CacheIsolationBase(unittest.TestCase):
         qs._EVAL_CACHE.clear()
         qs._EVAL_CACHE.update(self._eval_backup)
         qs._EVAL_CACHE_GENERATION = self._generation_backup
+        with qs._CACHE_STATS_LOCK:
+            qs._CACHE_STATS.clear()
+            qs._CACHE_STATS.update(self._stats_backup)
 
 
 class CachedFrameWindowTest(_CacheIsolationBase):
@@ -370,6 +382,129 @@ class CachedPriceWindowTest(_CacheIsolationBase):
         self._put(frame)
         expected = float(frame[frame["trade_date"] == "2024-06-12"].iloc[0]["close"])
         self.assertAlmostEqual(qs.get_close_price(_SYMBOL, "2024-06-12"), expected)
+
+
+class CacheStatsTest(_CacheIsolationBase):
+    """`cache_stats()` 的计数契约：三条读路径各自 hit/miss、异常计 miss、reset 归零。"""
+
+    def test_bars_miss_then_hit_for_same_window(self):
+        """同一 symbol/as_of 连取两次：第一次读库（miss），第二次吃缓存（hit）。"""
+        frame = _frame("2023-01-02", "2024-06-28")
+        forbid_db, forbid_ak = _forbid_network()
+        with mock.patch.object(bar_store, "load_bars", return_value=frame) as load, \
+                mock.patch.object(bar_store, "is_fresh", return_value=True), \
+                forbid_db, forbid_ak:
+            first = qs._fetch_daily_bars(_SYMBOL, "stock", as_of_date="2024-06-28")
+            after_miss = qs.cache_stats()
+            second = qs._fetch_daily_bars(_SYMBOL, "stock", as_of_date="2024-06-28")
+
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        load.assert_called_once()
+        self.assertEqual(after_miss["bars_miss"], 1, "缓存空时第一次必须计入 miss")
+        self.assertEqual(after_miss["bars_hit"], 0)
+        stats = qs.cache_stats()
+        self.assertEqual(stats["bars_miss"], 1, "第二次命中不该再加 miss")
+        self.assertEqual(stats["bars_hit"], 1)
+
+    def test_window_before_as_of_counts_one_miss(self):
+        """as_of 早于帧首日（守卫拒绝）：返回 None，且只加一次 bars_miss。"""
+        qs._bars_cache[_SYMBOL] = (_frame("2023-01-02", "2023-12-29"), time.time())
+
+        self.assertIsNone(qs._cached_frame_for(_SYMBOL, "2022-12-30"))
+
+        stats = qs.cache_stats()
+        self.assertEqual(stats["bars_miss"], 1)
+        self.assertEqual(stats["bars_hit"], 0)
+
+    def test_evaluate_symbol_one_miss_then_one_hit(self):
+        """两次相同入参：第一次算（miss），第二次深拷贝缓存（hit），各一次。"""
+        frame = _frame("2023-01-02", "2024-06-28").tail(180)
+        with mock.patch.object(qs, "_fetch_daily_bars", return_value=frame), \
+                mock.patch.object(qs, "_get_custom_weights", return_value=None), \
+                mock.patch("backend.engine.fund_flow.fund_flow_signal",
+                           return_value=None):
+            first = qs.evaluate_symbol(_SYMBOL, "stock", as_of_date="2024-06-28")
+            after_miss = qs.cache_stats()
+            second = qs.evaluate_symbol(_SYMBOL, "stock", as_of_date="2024-06-28")
+
+        self.assertTrue(first["evaluable"], "合成帧够 35 根，必须能正常评估")
+        self.assertEqual(first, second)
+        self.assertEqual(after_miss["eval_miss"], 1)
+        self.assertEqual(after_miss["eval_hit"], 0)
+        stats = qs.cache_stats()
+        self.assertEqual(stats["eval_miss"], 1, "命中路径不能再加 miss")
+        self.assertEqual(stats["eval_hit"], 1)
+
+    def test_evaluate_symbol_empty_window_counts_one_miss(self):
+        """空窗（evaluable=False）同样只算一次 miss，且结果照样进缓存。"""
+        with mock.patch.object(qs, "_fetch_daily_bars", return_value=None):
+            result = qs.evaluate_symbol("000001", "stock", as_of_date="2024-06-28")
+
+        self.assertFalse(result["evaluable"])
+        stats = qs.cache_stats()
+        self.assertEqual(stats["eval_miss"], 1)
+        self.assertEqual(stats["eval_hit"], 0)
+
+    def test_get_cached_price_counts_hit_and_miss(self):
+        qs._bars_cache[_SYMBOL] = (_frame("2024-06-03", "2024-06-28"), time.time())
+
+        self.assertIsNotNone(qs.get_close_price(_SYMBOL, "2024-06-12"))
+        self.assertIsNone(qs.get_close_price(_SYMBOL, "2024-07-15"))
+
+        stats = qs.cache_stats()
+        self.assertEqual(stats["price_hit"], 1)
+        self.assertEqual(stats["price_miss"], 1)
+
+    def test_reset_zeroes_stats_and_keeps_return_shape(self):
+        qs._bars_cache[_SYMBOL] = (_frame("2024-06-03", "2024-06-28"), time.time())
+        qs.get_close_price(_SYMBOL, "2024-06-12")
+        qs.get_close_price(_SYMBOL, "2024-07-15")
+        self.assertEqual(qs.cache_stats()["price_hit"], 1)
+
+        stats = qs.reset_runtime_caches()
+
+        self.assertEqual(set(stats), {"bars", "evals"}, "返回结构不能多键少键")
+        self.assertIsInstance(stats["bars"], int)
+        self.assertIsInstance(stats["evals"], int)
+        self.assertEqual(stats, {"bars": 1, "evals": 0})
+        self.assertEqual(qs.cache_stats(),
+                         {name: 0 for name in qs._CACHE_STATS},
+                         "reset 必须把 6 个计数器全部归零")
+
+    def test_cache_stats_returns_independent_copy(self):
+        qs._bars_cache[_SYMBOL] = (_frame("2024-06-03", "2024-06-28"), time.time())
+        qs.get_close_price(_SYMBOL, "2024-06-12")
+
+        snapshot = qs.cache_stats()
+        snapshot["price_hit"] = 999
+        snapshot["bars_hit"] = 999
+        snapshot["new_key"] = 1
+
+        current = qs.cache_stats()
+        self.assertEqual(current["price_hit"], 1, "改返回值不能影响内部计数")
+        self.assertEqual(current["bars_hit"], 0)
+        self.assertNotIn("new_key", current)
+        self.assertIsNot(qs.cache_stats(), qs.cache_stats(), "每次都应返回新 dict")
+
+    def test_exception_paths_count_exactly_one_miss(self):
+        """脏缓存 / 计算抛异常：各只记一次 miss，异常照旧抛出（不吞）。"""
+        # timestamp 不是数字 -> `_cached_frame_for` 在 TTL 判断处抛 TypeError
+        qs._bars_cache[_SYMBOL] = (_frame("2024-06-03", "2024-06-28"), object())
+
+        with self.assertRaises(TypeError):
+            qs._cached_frame_for(_SYMBOL, "2024-06-12")
+
+        with mock.patch.object(qs, "_evaluate_symbol_uncached",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                qs.evaluate_symbol(_SYMBOL, "stock", as_of_date="2024-06-28")
+
+        stats = qs.cache_stats()
+        self.assertEqual(stats["bars_miss"], 1)
+        self.assertEqual(stats["bars_hit"], 0)
+        self.assertEqual(stats["eval_miss"], 1, "计算异常只能计一次 miss，不能重复")
+        self.assertEqual(stats["eval_hit"], 0)
 
 
 if __name__ == "__main__":

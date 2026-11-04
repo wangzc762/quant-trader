@@ -43,6 +43,34 @@ _EVAL_CACHE_LOCK = threading.Lock()
 # 每调用一次 +1；读取时条目里记着的代际必须与当前代际一致。
 _EVAL_CACHE_GENERATION = 0
 
+# ── 缓存命中统计（只增；`reset_runtime_caches()` 清零） ──────────────────
+# 每条读路径各记一对 hit/miss：`bars_*` = `_cached_frame_for`（守卫拒绝的帧
+# 也算 miss，用来量化「窗口覆盖守卫多失效了多少次」），`eval_*` =
+# `evaluate_symbol`，`price_*` = `_get_cached_price`。
+#
+# 单独一把锁，不复用 `_EVAL_CACHE_LOCK`：`evaluate_symbol` 的写回路径持有后者，
+# 统计若共用同一把非重入 Lock，未来任何在持锁期间打点的改动都会直接自锁。
+# 本锁只包住 6 个 int 的自增/清零，不跨计算、不跨 I/O；锁序仅在
+# `reset_runtime_caches()` 里出现（先 `_EVAL_CACHE_LOCK` 后本锁），没有反向路径。
+_CACHE_STATS: dict[str, int] = {
+    "bars_hit": 0, "bars_miss": 0,
+    "eval_hit": 0, "eval_miss": 0,
+    "price_hit": 0, "price_miss": 0,
+}
+_CACHE_STATS_LOCK = threading.Lock()
+
+
+def _bump_cache_stat(name: str, amount: int = 1) -> None:
+    """给 `name` 计数器加 `amount`；调用方不得在持有本锁时回调。"""
+    with _CACHE_STATS_LOCK:
+        _CACHE_STATS[name] += amount
+
+
+def cache_stats() -> dict[str, int]:
+    """返回缓存计数的**副本**：外部修改返回值不会影响进程内的计数。"""
+    with _CACHE_STATS_LOCK:
+        return dict(_CACHE_STATS)
+
 
 def clear_eval_cache() -> None:
     """清空评估缓存（测试、以及「刚改完因子权重需要立刻重算」的场景用）。"""
@@ -63,6 +91,8 @@ def reset_runtime_caches() -> dict[str, int]:
     返回 ``{"bars": 清掉的 K 线帧数, "evals": 清掉的评估条数}``，便于测试和
     调用方核对「确实清到了东西」。`_EVAL_CACHE_GENERATION` 同步 +1：即使有并发
     线程在本函数返回前已经读到旧条目，之后也会因代际不符而重新计算。
+    `_CACHE_STATS` 的 6 个计数器也在同一临界区内清零：下一个回测窗口的命中率
+    必须从零开始，否则两个窗口的计数会混在一起。返回结构不变（仍是 2 个键）。
     """
     global _EVAL_CACHE_GENERATION
     with _EVAL_CACHE_LOCK:
@@ -70,6 +100,10 @@ def reset_runtime_caches() -> dict[str, int]:
         _EVAL_CACHE.clear()
         _bars_cache.clear()
         _EVAL_CACHE_GENERATION += 1
+        # 锁序固定：`_EVAL_CACHE_LOCK` → `_CACHE_STATS_LOCK`；反向没有调用点。
+        with _CACHE_STATS_LOCK:
+            for name in _CACHE_STATS:
+                _CACHE_STATS[name] = 0
     return cleared
 
 
@@ -247,8 +281,13 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
         # 代际不符 = 另一个回测窗口写下的结果：不看 TTL，直接重算。
         if entry_generation == generation and time.monotonic() - ts < ttl:
             logger.debug("evaluate_symbol 缓存命中 %s", key)
+            _bump_cache_stat("eval_hit")
             return copy.deepcopy(cached)
 
+    # 走到这里就是未命中：无条目 / TTL 过期 / 代际不符，三种都只在这里计一次。
+    # 先计数再计算：`_evaluate_symbol_uncached` 返回空窗结果（evaluable=False）
+    # 或抛异常时，这次调用同样只留下 1 次 miss，不会被漏计或重复计。
+    _bump_cache_stat("eval_miss")
     result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
     entry = (time.monotonic(), _cache_ttl(as_of_date), generation, copy.deepcopy(result))
@@ -607,7 +646,22 @@ def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
     ②帧的末日早于 `date_str` 时，旧代码退回 `date <= date_str` 的兜底分支，
     拿窗口最后一天的收盘价冒充「未来某天」的开盘价 —— 不报错，只是静默偏移。
     同一进程先跑 3 年窗口、再跑近一年窗口时，成交价就可能取到上一窗口的帧尾。
+
+    计数语义：取到价格记 ``price_hit``；其余（无缓存/过期/列缺失/日期超出/
+    异常）统一记 ``price_miss``。包装与实现分开，保证每条 return 路径只计一次。
     """
+    try:
+        price = _get_cached_price_uncounted(code, date_str, col)
+    except Exception:
+        # 脏缓存条目不该吞异常（调用方本就要重新取数），但也确实没拿到价。
+        _bump_cache_stat("price_miss")
+        raise
+    _bump_cache_stat("price_hit" if price is not None else "price_miss")
+    return price
+
+
+def _get_cached_price_uncounted(code: str, date_str: str, col: str) -> float | None:
+    """`_get_cached_price` 的实现体（未打点），判定语义见其 docstring。"""
     symbol = str(code).split(".")[0].zfill(6)
     cached = _bars_cache.get(symbol)
     if not cached or cached[0] is None:
@@ -637,6 +691,22 @@ def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
 
 def _cached_frame_for(symbol: str, as_of_date: str | None = None,
                       min_rows: int = bar_store.MIN_BARS):
+    """`_cached_frame_for_uncounted` 的计数包装；完整判定规则见其 docstring。
+
+    计数语义：返回有效帧记 ``bars_hit``；其余（无条目/过期/窗口不覆盖/行数
+    不足/读缓存异常）一律记 ``bars_miss``。异常在计数后原样抛出，不吞。
+    """
+    try:
+        frame = _cached_frame_for_uncounted(symbol, as_of_date, min_rows)
+    except Exception:
+        _bump_cache_stat("bars_miss")
+        raise
+    _bump_cache_stat("bars_hit" if frame is not None else "bars_miss")
+    return frame
+
+
+def _cached_frame_for_uncounted(symbol: str, as_of_date: str | None = None,
+                                min_rows: int = bar_store.MIN_BARS):
     """按「窗口覆盖 + 最小根数」从 `_bars_cache` 取一帧；不满足返回 ``None``。
 
     背景（实测漂移）：`_bars_cache` 的键只有 symbol，值是 2 元组

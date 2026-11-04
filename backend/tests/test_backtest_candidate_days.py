@@ -150,7 +150,7 @@ class DefaultOffTest(_CandidateEngineCase):
         self.assertNotIn("candidate_days", err_metrics)
 
     def test_default_off_metrics_keys_are_unchanged(self):
-        """关闭时 metrics 的键集合/顺序仍是改动前那一套，新键只在开启时出现。"""
+        """关闭时 metrics 不多出 candidate_days；其余键固定（含 breakeven_trades）。"""
         eng = self._engine()
         scores = {"600519": 0.8, "000858": 0.7, "601318": 0.6}
         with self._patches(_score_map(scores)):
@@ -162,8 +162,8 @@ class DefaultOffTest(_CandidateEngineCase):
         metrics = eng._build_result("done")["metrics"]
         self.assertEqual(list(metrics), [
             "total_return", "annual_return", "max_drawdown", "sharpe",
-            "win_rate", "profit_factor", "total_trades", "total_days",
-            "final_assets", "avg_hold_days",
+            "win_rate", "profit_factor", "total_trades", "breakeven_trades",
+            "total_days", "final_assets", "avg_hold_days",
             "benchmark_symbol", "benchmark_return", "excess_return",
             "benchmark_window", "benchmark_note",
             "skipped_no_data", "skipped_no_price", "exit_reasons",

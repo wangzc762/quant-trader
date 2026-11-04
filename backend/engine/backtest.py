@@ -578,6 +578,24 @@ class BacktestEngine:
         return counts
 
     def _calc_metrics(self) -> dict:
+        """汇总回测指标。
+
+        口径说明（这些数支撑了仓库里所有回测结论，改口径等于改结论，故逐条写死）：
+
+        - `sharpe`：用**全部**交易日收益（含空仓的 0 收益日）计算，标准差用
+          样本标准差（ddof=1，除以 n-1），无风险利率按 0 处理，再乘 sqrt(252)
+          年化。观测数 n < 2 或 std == 0 时记 0。剔除 0 收益日会把空仓期从分母
+          里抹掉——均值被抬高、标准差被压低，Sharpe 系统性偏高，而且策略越常
+          空仓越占便宜（"不交易"反而成了提高 Sharpe 的手段）。
+        - `profit_factor`：**总盈利 / 总亏损** = sum(盈利单 pnl) / abs(sum(亏损单
+          pnl))，即教科书口径。它不是盈亏比（平均盈利/平均亏损）：一笔巨亏配
+          十笔小赢时，盈亏比只看"单笔多大"，总盈亏比才回答"这套交易整体赚不赚"。
+          无亏损单时记 `inf`（`round(inf, 2)` 仍是 inf），无盈利单时记 0。
+        - `win_rate`：wins / (wins + losses)，保本离场（pnl == 0）单列为
+          `breakeven_trades`，既不算赢也不算输。
+        - `annual_return`：窗口 <= 10 个交易日时不做年化、直接返回总收益——短窗口
+          不做年化，避免把一周的收益放大成天文数字；<= 1 天记 0（一天谈不上年化）。
+        """
         if not self.nav_curve:
             return {}
 
@@ -586,8 +604,14 @@ class BacktestEngine:
         total_assets = self.nav_curve[-1]["total_assets"]
 
         days = len(self.nav_curve)
-        annual_factor = 252 / days if days > 0 else 1
-        annual_return = (1 + total_return) ** annual_factor - 1 if days > 10 else total_return
+        if days <= 1:
+            # 只有一天：既没有波动也没有可年化的区间，硬套 252 倍只会把
+            # 一个 ±10% 放大成毫无意义的数字，直接记 0。
+            annual_return = 0.0
+        elif days <= 10:
+            annual_return = total_return
+        else:
+            annual_return = (1 + total_return) ** (252 / days) - 1
 
         navs = [p["nav"] for p in self.nav_curve]
         peak = navs[0]
@@ -599,21 +623,41 @@ class BacktestEngine:
             if dd > max_dd:
                 max_dd = dd
 
-        returns = [p["daily_return"] for p in self.nav_curve if p["daily_return"] != 0]
-        if len(returns) > 5:
-            avg_r = sum(returns) / len(returns)
-            std_r = (sum((r - avg_r) ** 2 for r in returns) / len(returns)) ** 0.5
-            sharpe = (avg_r / std_r * math.sqrt(252)) if std_r > 0 else 0
-        else:
-            sharpe = 0
+        # 全部日收益，**不剔除** 0：空仓日也是策略的一部分（不承担风险、也不
+        # 赚钱），把它们从分母里删掉等于只统计"有仓位的那几天"——均值被抬高、
+        # 离散度被压低，Sharpe 系统性偏高，而且越常空仓越占便宜。
+        returns = [p.get("daily_return", 0) for p in self.nav_curve]
+        n_obs = len(returns)
+        sharpe = 0.0
+        if n_obs >= 2:
+            avg_r = sum(returns) / n_obs
+            # 样本标准差：ddof=1，除以 n-1
+            var_r = sum((r - avg_r) ** 2 for r in returns) / (n_obs - 1)
+            std_r = var_r ** 0.5
+            if std_r > 0:
+                # 无风险利率按 0 处理（不扣 rf）
+                sharpe = avg_r / std_r * math.sqrt(252)
 
         sell_orders = [o for o in self.orders if o["action"] == "卖出"]
         wins = [o for o in sell_orders if o.get("pnl", 0) > 0]
-        losses = [o for o in sell_orders if o.get("pnl", 0) <= 0]
-        win_rate = len(wins) / len(sell_orders) if sell_orders else 0
-        avg_win = sum(o["pnl"] for o in wins) / len(wins) if wins else 0
-        avg_loss = abs(sum(o["pnl"] for o in losses) / len(losses)) if losses else 1
-        profit_factor = avg_win / avg_loss if avg_loss > 0 else float("inf")
+        losses = [o for o in sell_orders if o.get("pnl", 0) < 0]
+        # 保本离场（pnl == 0，手续费刚好打平也算）单列：算进亏损会凭空压低胜率，
+        # 算进盈利又不符合事实——它既没赚也没赔。
+        breakevens = [o for o in sell_orders if o.get("pnl", 0) == 0]
+        decided = len(wins) + len(losses)
+        win_rate = len(wins) / decided if decided else 0
+        # 教科书口径：总盈利 / 总亏损（不是平均盈利 / 平均亏损）
+        gross_profit = sum(o.get("pnl", 0) for o in wins)
+        gross_loss = abs(sum(o.get("pnl", 0) for o in losses))
+        if gross_loss > 0:
+            profit_factor = gross_profit / gross_loss
+        elif gross_profit > 0:
+            # 一笔亏损都没有：分母为 0，数学上是 +inf；round(inf, 2) 仍是 inf，
+            # 写文件时由上层（backtest_sweep）决定怎么序列化。
+            profit_factor = float("inf")
+        else:
+            # 没有任何盈利单（含全保本、一单都没卖）：0 而不是 inf
+            profit_factor = 0.0
 
         return {
             "total_return": round(total_return * 100, 2),
@@ -623,6 +667,9 @@ class BacktestEngine:
             "win_rate": round(win_rate * 100, 1),
             "profit_factor": round(profit_factor, 2),
             "total_trades": len(sell_orders),
+            # 保本笔数紧跟在 total_trades 后面：三个互斥桶（win/loss/breakeven）
+            # 放在一起读，才看得出"5 笔卖出 = 2 胜 + 2 负 + 1 平"。
+            "breakeven_trades": len(breakevens),
             "total_days": days,
             "final_assets": round(total_assets, 2),
             "avg_hold_days": round(
