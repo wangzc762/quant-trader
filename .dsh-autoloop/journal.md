@@ -3395,3 +3395,38 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 2. `llm_usage.record` 增 `token_source` 参数，让库里直接出现 `provider:meter`（现在是 `provider` + `extra.usage_source`）。
 3. A/B 扩到 30+ 个含实时新闻的点，再判 preamble 去留。
 4. meter 只覆盖 `_generate/_agenerate`；若 TA 改用 `stream/astream`，要扩到 `_stream/_astream`。
+
+
+## 第 22 轮 · 2026-11-04 14:06–14:15 · analyze（深度分析的成本口径与闸门）
+
+**只读诊断**
+
+1. **配置现状**（`config.yaml`，Mongo `config` 无文档，全部走 YAML）：
+   - `screening.deep_analyze_limit: 5`（只裁选股候选，持仓不受限）、`analyze_parallel: 2`（上限 8）。
+   - `llm.deep_model: deepseek-reasoner`、`quick_model: deepseek-chat`、`timeout_s: 60`（单次 LLM 请求的硬超时，不是整只标的的）。
+   - 盘前 job 硬超时 3600s（`job_defs.py`），5 只 × 350s / 2 路 ≈ 15 分钟，容得下。
+2. **成本**：真机 1 只 = 111,057 token / 349s（16 次调用）。按 `deep_analyze_limit=5` 估算，一轮盘前 ≈ **55 万 token**；目前**没有任何日预算/熔断**，加候选或调大并行就线性放大。
+3. **口径有两处失真（本轮要修）**：
+   - `backend/engine/analyst.py:626-636` 把 `deep_signal` 的 `model` 写成 `llm_cfg["quick_model"]`（真机落库 `deepseek-v4.1-flash`），而 TA 的 analysts/researchers 用的是 `deep_think_llm=deepseek-reasoner`（`:532`），只有部分角色用 `quick_think_llm`（`:533`）。→ 成本报表按错误单价算。
+   - meter 只记总量、不记「哪个模型花了多少」：16 次调用里 deep/quick 混在一起，无法拆价。
+4. **token_source**：`llm_usage.record` 没有该参数（`_RESERVED_FIELDS` 会丢弃 extra 里的同名键），所以只能落 `provider` + `extra.usage_source`。要落 `provider:meter` 必须给 `record` 加参数。
+5. 盘前实际持仓巡检走 `holdings_fast`（持仓走快速分析），所以 5 只候选是主要 deep 消耗；确认无 Mongo 配置可被前端界面悄悄放大 `deep_analyze_limit`。
+
+**本轮拆分（3 worker + 我）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| A | 新建 `backend/engine/deep_budget.py` + `backend/tests/test_deep_budget.py` | 纯函数预算闸门：`DeepBudget(limits)`、`spend_from_docs(docs)` 汇总今日 token/次数、`allow(spend)` 返回 `(bool, reason)`；限额从 env 读（`QT_DEEP_DAILY_TOKEN_BUDGET` / `QT_DEEP_DAILY_CALL_LIMIT`），0=不限；脏值不抛 |
+| B | `backend/engine/llm_usage.py` + `backend/tests/test_llm_usage.py` | `record(..., token_source: str \| None = None)`：显式来源优先，非法值回退自动判定；`provider:meter` 允许落库；`_RESERVED_FIELDS` 保持不可被 extra 覆盖 |
+| C | 新建 `backend/scripts/deep_cost_report.py` + `backend/tests/test_deep_cost_report.py` | 按天/按模型的深度分析成本报表：token、次数、p50/p90 延迟、按可配置单价（`--price-in/--price-out`）估算金额；检测「model 字段仍是 quick_model」并告警 |
+| 我 | `backend/engine/analyst.py` + `backend/scheduler.py` | meter 按 `self.model_name` 记每模型调用次数并落 `extra.meter_models`；`deep_signal` 的 model 改 `deep_model`；拿到真用量时传 `token_source="provider:meter"`；scheduler 在每只深度分析前查预算，超限降级为快速分析并写日志/任务步骤 |
+
+**为什么先做这几件**：成本已经真实发生（55 万 token/轮），但当前报表把深度分析的单价算成 quick 模型，任何「要不要加熔断」的决策都建立在错价上。先把口径修准（A/B/C），再谈阈值（我）。
+
+**明确不做**：不改 `deep_analyze_limit` 默认值、不改 `analyze_parallel`、不动风控参数、不裁 prompt。
+
+**下一轮优先级**
+1. 预算闸门真机读数：把 `QT_DEEP_DAILY_TOKEN_BUDGET` 设成一个会触发的值，验证降级路径与日志。
+2. 深度分析成本接进日报/告警（每天花了多少、超预算几次）。
+3. `stream()/astream()` 的 meter 覆盖。
+4. A/B 扩样本（含实时新闻日）。
