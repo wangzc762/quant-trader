@@ -185,6 +185,11 @@ services:
       APP_ENV: ${APP_ENV:-production}
       SCHEDULER_ENABLED: "true"
       SCHEDULER_HEARTBEAT_FILE: /app/data/scheduler.heartbeat
+      # 深度分析日预算（token/天）。单只实测约 111k token、350 秒，
+      # deep_analyze_limit=5 时一轮盘前约 55 万 —— 默认按 5 只封顶（60 万）；
+      # 超出的标的降级为快速分析并计入 summary.deep_budget_skips。
+      # 设 0 或删除此行即不限（.env 可覆盖）。
+      QT_DEEP_DAILY_TOKEN_BUDGET: ${QT_DEEP_DAILY_TOKEN_BUDGET:-600000}
       MONGODB_HOST: ${MONGODB_HOST:?MONGODB_HOST 未设置，请在 .env 中配置}
       MONGODB_PORT: ${MONGODB_PORT:-27017}
       MONGODB_USERNAME: ${MONGODB_USERNAME:?MONGODB_USERNAME 未设置，请在 .env 中配置}
