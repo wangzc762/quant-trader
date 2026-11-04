@@ -1105,4 +1105,49 @@ shf {'ret': 3.08, 'trades': 11, 'sha': '3aa67d968dda5bee'}
 3. `backend/tests/test_research.py::QualityGateTest` 3 条失败是**本机无交易日历**导致（注入 2025–2027 日历后全部通过），不是回归。
 4. `backend/research/backtest.py` 的 `win_rate` 保留 0~1 比率（历史台账 `0.1667` 口径），不在 UI 展示，未改成百分数。
 
+## §33 第 44 轮：回测热路径画像与三处提速（11-04 上午，`33b8b31`）
+
+### 33.1 画像：88% 在 `evaluate_symbol`，两个因子异常慢
+
+容器内 cProfile（60 只 × 2025 全年，`top_n=3`/`max_stocks=5`/10 万，结果 +19.76% / 16 笔，总 **37.0s**）：
+
+```
+ncalls  tottime  cumtime  function
+    1    0.001   37.035   backtest.py:148(run)
+  243    0.018   35.538   backtest.py:179(_simulate_day)
+ 1342    0.007   32.627   backtest.py:34(evaluate_symbol)          <- 88%
+ 1342    0.088    8.882   qbot_strategies.py:1109(_rsi_stochrsi_signal)  <- 6.6ms/次
+ 1342    0.028    7.004   fund_flow.py:176(get_fund_flow)
+ 5052    0.054    5.220   metrics_store.py:180(get)                <- 每次一条 Mongo 查询
+ 1342    0.079    4.453   qbot_strategies.py:1139(_arbr_signal)    <- 3.3ms/次
+```
+
+引擎循环本身只有 3s，K 线命中 99.8% —— 瓶颈是 **pandas 调度开销** 与 **逐次 Mongo 往返**，不是取数。
+
+### 33.2 三处改动
+
+1. **numpy 重写两个指标**（`backend/engine/qbot_strategies.py`）：`_rsi_stochrsi_signal`（:1109-1168）与 `_arbr_signal`（:1171-1204）改用 `sliding_window_view` + `np.where` 复刻原 mask/NaN 语义。微基准 **978.6→39.2µs（24.7×）/ 460.1→40.6µs（11.8×）**；4180 组新旧逐字段对比 **0 差异**（浮点重结合 ≤11 ulp）。唯一有意变化：空 DataFrame 旧实现抛 `IndexError`，新实现返回中性 —— 调用方有 `len(df) < 35` 守卫，正常路径不可达。
+2. **历史读数行缓存**（`backend/engine/metrics_store.py`）：新增 `_rows_for(kind, code)`（LRU 512 条、TTL 300s、`_ROWS_LIMIT=5000`、`bisect` 查 `date <= as_of`、投影 `{_id:0}`、读库失败不写缓存），`get()` 的**历史路径**走缓存、**实时路径**（`as_of_date=None`）保持原样查库 + `is_live_stale`（不能把停更数据当今天证据）；`save()` 写后按 code 失效；新增 `cache_stats()` / `reset_metrics_cache()`。
+3. **基准脚本** `backend/scripts/backtest_benchmark.py`（591 行）：`--repeat` 输出 `wall_s_mean/min/max`、`evals`、`ms_per_eval`、`cache_stats`，`--baseline-json` 对照旧结果（`ret_match`/`trades_match` 精确比较），`--profile` 出 cProfile 摘要。测试 `backend/tests/test_backtest_benchmark_perf.py` 58 条（因 `test_backtest_benchmark.py` 已被沪深300基准对照占用而改名）。
+
+### 33.3 验证（`33b8b31`，已部署，ready=200）
+
+- 容器全量：**`Ran 2817 tests in 149.505s / OK (skipped=24)`**。
+- 基准（60 只 / 2025 全年，无 profiler）：`run1 20.08s`、`run2 10.03s`、`mean 15.05s`、`ms/eval 11.2`、`ret=+19.76% / 16 笔`、`ret_match=True`（与基线逐位同）。
+- 同方法对照（都开 `--profile`，cProfile 开销一致）：**37.0s → 20.59s（−44%）**，`ms/eval 27.6 → 15.3`。
+- 3y 全池（277 只）复跑：**+42.50% / 基准 +11.61% / 超额 +30.89pp / 回撤 22.91% / Sharpe 0.939 / 48 笔 / 跳过 19** —— 与 §31 逐位一致，说明提速没有动数值。
+
+### 33.4 读法（别把冷热跑混了）
+
+- `run1` 是**冷启动**（进程内缓存从零建）：20.1s；`run2` 是同进程热跑：10.0s。生产里每次回测都是新进程，**该看 run1**；同进程第二次跑才享受全部收益。
+- 两个因子是**确定收益**（不依赖缓存）；行缓存的收益取决于「同一标的被反复查多少天」——回测里收益最大，盘前只查当天，收益接近 0。
+- `--baseline-json` 的 `wall_delta` 会是空：旧 `baseline60.json` 是 `backtest_pool` 的输出，没有 `wall_s` 字段；要对照耗时必须用同一脚本产出的基线。
+
+### 33.5 待办
+
+1. 用新口径重跑 §19 网格与 §23–§26 拆池（收益/笔数应与旧值逐位一致；不齐才说明还藏着顺序依赖）。
+2. system 段占 prompt 68–74%，做一次真实买卖样本的 A/B（此前 5 个有信息样本全 HOLD，证明不了）。
+3. `metrics_store` 行缓存在盘前链路的收益要实测（`cache_stats` 已可用）；若为 0 就不要在实时路径引入任何缓存。
+
+
 

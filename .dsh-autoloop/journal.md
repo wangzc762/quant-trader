@@ -2858,6 +2858,25 @@ ncalls  tottime  cumtime  function
 
 **验收口径**：60 只 × 1 年整段 wall time（基线 37.0s）与 `backtest_pool` 3y 读数（+42.50% / 48 笔）必须逐位不变；单测全绿；优化后跑一次 3y 对比耗时。
 
+## 第 44 轮 · optimize + test（2026-11-04 09:30–09:50）两个因子 25×、行缓存、基准脚本；读数逐位不变
+
+**交付**
+- numpy 重写 `_rsi_stochrsi_signal` / `_arbr_signal`：**978.6→39.2µs（24.7×）/ 460.1→40.6µs（11.8×）**；4180 组新旧对比 0 差异（≤11 ulp）；空 df 从 IndexError 变中性（调用方有 len<35 守卫）。
+- `metrics_store` 历史行缓存：`_rows_for` LRU 512 / TTL 300s / bisect；实时路径仍查库 + `is_live_stale`；`save` 写后失效；`cache_stats()`/`reset_metrics_cache()`。测 17 条（本机无 pymongo，给 `save()` 的 import 注入最小桩，容器里不受影响）。
+- `backend/scripts/backtest_benchmark.py`（591 行 / 58 测，文件名加 `_perf` 避开已有的基准对照测试）：`--repeat` 出 wall/evals/ms_per_eval/cache_stats，`--baseline-json` 精确比 `ret_match`/`trades_match`。
+
+**验证（`33b8b31` 已部署，ready=200）**
+- 容器全量 **`Ran 2817 tests in 149.505s / OK (skipped=24)`**。
+- 60 只 / 2025：`run1 20.08s`（冷）、`run2 10.03s`（热）、`mean 15.05s`、`ms/eval 11.2`、`ret=+19.76% / 16 笔`、`ret_match=True`。
+- 同方法（都开 `--profile`）：**37.0 → 20.59s（−44%）**，`ms/eval 27.6 → 15.3`。
+- 3y 全池：**+42.50% / +11.61% / +30.89pp / DD 22.91 / Sharpe 0.939 / 48 笔 / 跳 19**，与 §31 逐位一致。
+
+**判断**
+- 生产是「一进程一次回测」，该看冷跑 20.1s；10.0s 是同进程热跑，别当对外口径。
+- 行缓存在回测（同标的跨天反复查）收益大，盘前只查当天几乎为 0 —— 不给实时路径加缓存是对的。
+- 下一步优先级：①新口径重跑网格/拆池，验证「逐位一致」；②system 段 A/B（68–74% 体积）；③盘前 `cache_stats` 实测。
+
+
 
 
 
