@@ -170,6 +170,7 @@ class DefaultOffTest(_CandidateEngineCase):
             "selection_random_seed",
             "selection_rank",
             "selection_rank_requested",
+            "max_etf_picks", "max_etf_picks_requested",
         ])
         self.assertNotIn("candidate_days", metrics)
 

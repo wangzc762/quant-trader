@@ -363,13 +363,14 @@ class FormatDataSnapshotTest(unittest.TestCase):
 
 
 class PoolBuildConfigTest(unittest.TestCase):
-    """`build_config()`：rank 总是落盘，seed 只在显式给了才落盘。"""
+    """`build_config()`：rank 总是落盘，seed / cap 只在显式给了才落盘。"""
 
     def test_rank_defaults_to_score_and_seed_is_absent(self):
         config = pool.build_config(["600519"])
 
         self.assertEqual(config["selection_rank"], "score")
         self.assertNotIn("selection_random_seed", config)
+        self.assertNotIn("max_etf_picks", config, "没传 cap 时不能新增 config 键")
         self.assertEqual(config["universe"], ["600519"])
         self.assertEqual(config["risk_overrides"], {"max_stocks": 5})
 
@@ -380,6 +381,77 @@ class PoolBuildConfigTest(unittest.TestCase):
         self.assertEqual(config["selection_rank"], "reverse")
         self.assertEqual(config["selection_random_seed"], 0,
                          "0 是合法种子，不能按真值丢")
+
+    def test_max_etf_picks_none_is_absent_and_values_are_kept(self):
+        self.assertNotIn("max_etf_picks", pool.build_config(
+            ["600519"], max_etf_picks=None))
+
+        self.assertEqual(
+            pool.build_config(["600519"], max_etf_picks=3)["max_etf_picks"], 3)
+        self.assertEqual(
+            pool.build_config(["600519"], max_etf_picks=0)["max_etf_picks"], 0,
+            "0 是显式不限，必须落盘，不能按真值丢")
+
+    def test_invalid_max_etf_picks_raises_value_error(self):
+        for bad in (-1, "abc", "2.5", 2.5, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    pool.build_config(["600519"], max_etf_picks=bad)
+
+
+class ParseMaxEtfPicksTest(unittest.TestCase):
+    """`_parse_max_etf_picks()`：None/空串不请求，0 是显式不限，脏值报错。"""
+
+    def test_unset_values_mean_no_request(self):
+        for raw in (None, ""):
+            with self.subTest(raw=raw):
+                self.assertIsNone(pool._parse_max_etf_picks(raw))
+
+    def test_zero_is_explicit_unlimited(self):
+        self.assertEqual(pool._parse_max_etf_picks("0"), 0)
+        self.assertEqual(pool._parse_max_etf_picks(0), 0)
+
+    def test_positive_values(self):
+        self.assertEqual(pool._parse_max_etf_picks("3"), 3)
+        self.assertEqual(pool._parse_max_etf_picks(3), 3)
+
+    def test_illegal_values_raise_value_error(self):
+        for raw in ("-1", "abc", "2.5", -1, 2.5, True, False):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as ctx:
+                    pool._parse_max_etf_picks(raw)
+                self.assertIn("--max-etf-picks 需要非负整数", str(ctx.exception))
+
+
+class FormatMaxEtfPicksTest(unittest.TestCase):
+    """`format_max_etf_picks()`：请求值与生效值都要可见，缺回显不冒充。"""
+
+    def test_full_echo(self):
+        self.assertEqual(
+            pool.format_max_etf_picks({"max_etf_picks": 2}, 2),
+            "ETF 上限：2（生效 2）")
+
+    def test_zero_and_none_echo_mean_unlimited(self):
+        self.assertEqual(
+            pool.format_max_etf_picks({"max_etf_picks": 0}, 0),
+            "ETF 上限：不限（生效 不限）")
+        # 引擎对 config=0 的回显是 None（None = 不限），不是 0。
+        self.assertEqual(
+            pool.format_max_etf_picks({"max_etf_picks": None}, 0),
+            "ETF 上限：不限（生效 不限）")
+
+    def test_missing_echo_falls_back_to_requested(self):
+        for metrics in ({}, None):
+            with self.subTest(metrics=metrics):
+                self.assertEqual(pool.format_max_etf_picks(metrics, 2),
+                                 "ETF 上限：2（生效 2）")
+
+    def test_dirty_effective_writes_dash(self):
+        for metrics in ({"max_etf_picks": True},
+                        {"max_etf_picks": -1}, {"max_etf_picks": "2"}):
+            with self.subTest(metrics=metrics):
+                self.assertEqual(pool.format_max_etf_picks(metrics, 2),
+                                 "ETF 上限：2（生效 -）")
 
 
 class FormatSelectionRankTest(unittest.TestCase):
@@ -533,6 +605,90 @@ class CliSelectionRankTest(_TempDirCase):
         self.assertIn("--selection-rank", err)
         self.assertIn("bogus", err)
         eng_cls.assert_not_called()
+
+
+class CliMaxEtfPicksTest(_TempDirCase):
+    """`--max-etf-picks` 的 CLI 契约；引擎全部打桩，不依赖引擎侧字段。"""
+
+    def _coverage(self):
+        target = self.path("coverage.csv")
+        _write_csv(target, ["600519,2015-01-05,2026-10-31,2600,3y"])
+        return target
+
+    def _argv(self, *extra):
+        return ["--coverage", self._coverage(), "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def _run(self, metrics, *extra):
+        def _echo(task_id):
+            config = eng_cls.call_args.args[0]
+            return {"status": "done", "config": dict(config),
+                    "metrics": metrics, "orders": [], "nav_curve": []}
+
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.side_effect = _echo
+            rc, out, err = _run_cli(self._argv(*extra))
+        return rc, out, err, eng_cls
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_absent_keeps_config_and_stdout_unchanged(self):
+        rc, out, err, eng_cls = self._run(dict(FULL_METRICS))
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        self.assertNotIn("max_etf_picks", cfg)
+        self.assertNotIn("ETF 上限", out, "没传参数时不能新增输出行")
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+        self.assertNotIn("max_etf_picks", self._payload()["config"])
+
+    def test_positive_cap_wired_into_config_and_printed(self):
+        metrics = dict(FULL_METRICS, max_etf_picks=2)
+
+        rc, out, err, eng_cls = self._run(
+            metrics, "--max-etf-picks", "2")
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["max_etf_picks"], 2)
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, "ETF 上限：2（生效 2）",
+                          SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+        self.assertEqual(self._payload()["config"]["max_etf_picks"], 2)
+
+    def test_zero_cap_written_and_printed_as_unlimited(self):
+        # 引擎把 config=0 归一成 None（不限）回显，这里按真实约定打桩。
+        metrics = dict(FULL_METRICS, max_etf_picks=None)
+
+        rc, out, err, eng_cls = self._run(
+            metrics, "--max-etf-picks", "0")
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["max_etf_picks"], 0,
+                         "0 必须原样写进 config")
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, "ETF 上限：不限（生效 不限）",
+                          SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+        self.assertEqual(self._payload()["config"]["max_etf_picks"], 0)
+
+    def test_invalid_values_return_2_with_exact_message(self):
+        for raw in ("-1", "abc", "2.5"):
+            with self.subTest(raw=raw):
+                with mock.patch(
+                        "backend.engine.backtest.BacktestEngine") as eng_cls:
+                    rc, _, err = _run_cli(
+                        self._argv("--max-etf-picks", raw))
+
+                self.assertEqual(rc, 2)
+                self.assertEqual(
+                    err.strip(),
+                    f"错误：--max-etf-picks 需要非负整数，收到 '{raw}'")
+                eng_cls.assert_not_called()
 
 
 class CliTest(_TempDirCase):

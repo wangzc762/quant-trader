@@ -216,6 +216,7 @@ class DefaultOffTest(_RotationEngineCase):
             "selection_random_seed",
             "selection_rank",
             "selection_rank_requested",
+            "max_etf_picks", "max_etf_picks_requested",
         ])
         self.assertEqual(metrics["exit_reasons"], {"回测结束平仓": 1})
 
@@ -679,6 +680,7 @@ class StopLosersDefaultOffTest(_RotationEngineCase):
             "selection_random_seed",
             "selection_rank",
             "selection_rank_requested",
+            "max_etf_picks", "max_etf_picks_requested",
         ])
         self.assertEqual(metrics["exit_reasons"], {"回测结束平仓": 1})
 

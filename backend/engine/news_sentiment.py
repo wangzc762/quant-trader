@@ -18,6 +18,7 @@ import copy
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
@@ -993,6 +994,75 @@ def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
     return outcomes, workers
 
 
+# ── 研判质量统计（只读观测，不参与研判）──────────────────────────────────
+# 新闻批量研判每轮 20–46s，是选股链路唯一的固定网络成本，但「模型输出解析失败
+# → 按无舆情处理」这条静默降级路径原先只写在日志里。这里把同一次调用的数字结构
+# 化给 screener 用（`summary["news_quality"]`）；日志行保持原样，两个失败计数与
+# 「新闻批量评估」日志同源 —— 不重新数一遍，否则口径迟早会漂。
+_NEWS_LLM_STATS_LOCK = threading.Lock()
+_LAST_NEWS_LLM_STATS: dict = {}
+
+
+def _copy_news_llm_stats(stats: dict) -> dict:
+    """浅拷贝一层不够：``batch_sizes`` 是 list，调用方 append 会改到内部状态。"""
+    return dict(stats, batch_sizes=list(stats.get("batch_sizes") or []))
+
+
+def last_news_llm_stats() -> dict:
+    """返回最近一次新闻批量研判的统计**副本**；还没跑过时返回 ``{}``。
+
+    键固定 7 个（``llm_batch_news_assessment`` 每次调用整组替换，空输入亦然）：
+
+    - ``batches``：本次切出的批数；
+    - ``workers``：实际并发数（单批 / 串行回退为 1，空输入为 0）；
+    - ``scored``：最终返回 dict 的只数（真实覆盖；解析失败丢掉的不算）；
+    - ``call_failed_batches``：批内调用抛异常的尝试次数（重试各记一次），与汇总
+      日志的「调用失败=」同源；
+    - ``parse_failed_batches``：模型回复没解析出任何对象的批数，与日志的
+      「解析失败批=」同源；
+    - ``wall_s``：批间并发段的墙钟（秒），不含合并与日志；
+    - ``batch_sizes``：实际切出的批大小，顺序同批序；``sum()`` 即送进 prompt 的
+      标的总数（日志「覆盖=x/y」里的 y）。
+
+    返回副本：改返回值（含 ``batch_sizes`` 列表）不渗回模块状态。
+    """
+    with _NEWS_LLM_STATS_LOCK:
+        if not _LAST_NEWS_LLM_STATS:
+            return {}
+        return _copy_news_llm_stats(_LAST_NEWS_LLM_STATS)
+
+
+def _publish_news_llm_stats(*, batches: int, workers: int, scored: int,
+                            call_failed_batches: int,
+                            parse_failed_batches: int, wall_s: float,
+                            batch_sizes) -> dict:
+    """整组替换写入本轮统计：读的人要么看到完整的一组，要么仍看到上一组。
+
+    数字全部来自调用方算好的变量（与汇总日志同一份），这里只做类型归一，不再
+    重新数一遍。
+    """
+    stats = {
+        "batches": int(batches),
+        "workers": int(workers),
+        "scored": int(scored),
+        "call_failed_batches": int(call_failed_batches),
+        "parse_failed_batches": int(parse_failed_batches),
+        "wall_s": float(wall_s),
+        "batch_sizes": [int(n) for n in batch_sizes],
+    }
+    with _NEWS_LLM_STATS_LOCK:
+        _LAST_NEWS_LLM_STATS.clear()
+        _LAST_NEWS_LLM_STATS.update(stats)
+    return stats
+
+
+def _reset_news_llm_stats() -> dict:
+    """空输入的提前返回也写一条全 0 统计，否则上一轮的数字会冒充本轮。"""
+    return _publish_news_llm_stats(
+        batches=0, workers=0, scored=0, call_failed_batches=0,
+        parse_failed_batches=0, wall_s=0.0, batch_sizes=[])
+
+
 def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     """分批并发把所有候选的新闻标题发给 LLM，返回 ``{code: 研判}``。
 
@@ -1008,12 +1078,17 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     某批彻底失败只丢那几只（沿用「无舆情」缺失语义），其余批照常返回；全部
     失败返回空 dict，不向上抛异常（与串行实现一致）。结果按输入批次顺序合并，
     与串行时的 dict 顺序完全相同。
+
+    每次调用都会整组替换 `last_news_llm_stats()` 的统计（空输入写全 0 统计），
+    口径见该函数的文档。
     """
     if not candidates:
+        _reset_news_llm_stats()
         return {}
 
     blocks = _collect_news_blocks(candidates)
     if not blocks:
+        _reset_news_llm_stats()
         return {}
 
     # 一次调用只解析一次批大小：环境变量在同一次评估里不会前后两个值
@@ -1073,6 +1148,14 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
                 "新闻批量研判失败（%d 只：%s），按无舆情处理: %s: %s",
                 len(codes), ",".join(codes[:10]),
                 type(error).__name__, str(error)[:200])
+
+    # 统计与下面这行日志用同一份变量：scored=failed 之外的真实覆盖，
+    # 两个失败计数就是日志里的「调用失败」「解析失败批」。
+    _publish_news_llm_stats(
+        batches=len(batches), workers=concurrency, scored=len(result),
+        call_failed_batches=call_failures,
+        parse_failed_batches=parse_failed_batches, wall_s=wall,
+        batch_sizes=[len(batch_codes) for batch_codes, _ in batches])
 
     logger.info(
         "新闻批量评估：批次=%d 批大小=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d "

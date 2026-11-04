@@ -9,6 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from backend.config import get_config
+from backend.engine.instrument_kind import is_etf_code
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,38 @@ class BacktestEngine:
         # None = 本轮没有随机成分，而不是「随机但种子丢了」）。
         self.selection_random_seed: int | None = (
             _seed if self.selection_rank == "random" else None)
+        # 同类资产配额（默认不限）：每个交易日买入后，持仓里的 ETF 只数不得超过
+        # max_etf_picks。背景：2026 年 mixed 池 23 笔交易里 18 笔是 ETF，五个仓位
+        # 可以全押在相关性极高的宽基 ETF 上 —— 同一快照「只做个股」+0.94%、
+        # mixed −26.34%，需要这个显式开关单独验证「仓位集中在 ETF」这个假设。
+        # 解析口径：只有正整数才生效；缺省 / None / 0 / 负数 / bool / 非数字串 /
+        # NaN / inf / 其它类型一律 = 不限，不抛错（回测是长任务，一个配置笔误
+        # 不该让整轮结果变成 error；原始请求由 requested 回显）。整值浮点（2.0）
+        # 按 2 处理：值本身是整数，不存在 int(1.5) 那种悄悄截断；2.5 按脏值关掉，
+        # 不四舍五入。默认（不限）时下面选股走与改动前完全相同的切片路径。
+        _raw_cap = config.get("max_etf_picks")
+        _cap: int | None = None
+        if isinstance(_raw_cap, int) and not isinstance(_raw_cap, bool):
+            _cap = _raw_cap if _raw_cap > 0 else None
+        elif isinstance(_raw_cap, float):
+            if math.isfinite(_raw_cap) and _raw_cap.is_integer() and _raw_cap > 0:
+                _cap = int(_raw_cap)
+        elif isinstance(_raw_cap, str):
+            try:
+                _parsed_cap = int(_raw_cap.strip())
+            except ValueError:
+                _parsed_cap = 0
+            _cap = _parsed_cap if _parsed_cap > 0 else None
+        self.max_etf_picks: int | None = _cap
+        # 原始请求（给人看的）：缺失/None/空串 = None，字符串去首尾空白，其它
+        # 类型用 str() 回显 —— "True"/"nan"/"inf"/"2.5" 一眼就能看出配错了，
+        # 与 selection_rank_requested 同一个思路。
+        if _raw_cap is None:
+            self.max_etf_picks_requested: str | None = None
+        else:
+            _cap_text = (_raw_cap.strip() if isinstance(_raw_cap, str)
+                         else str(_raw_cap))
+            self.max_etf_picks_requested = _cap_text or None
         # 到期换仓（默认关闭）：持仓自然日 >= max_hold_days 时，当日收盘排队、
         # 次日开盘卖出，把 max_stocks 名额让给新信号。背景：只有止损/止盈/
         # 结束平仓三条卖出路径时，同一批标的 15 笔闭环里持有天数中位 57 天、
@@ -399,7 +432,29 @@ class BacktestEngine:
             else:  # "score"（默认）：与改动前逐字节一致
                 scores.sort(key=lambda x: (-x[1], x[0]))
             slots = self.max_stocks - occupied
-            picks = scores[:min(self.top_n, slots)]
+            limit = min(self.top_n, slots)
+            cap = self.max_etf_picks
+            if cap is None:
+                # 不限（默认）：与改动前完全同一条路径 —— 直接切片，一次
+                # is_etf_code 都不调用，orders/nav_curve/metrics 逐字节不变。
+                picks = scores[:limit]
+            else:
+                # 有限配额：按排名从高到低扫，某只 ETF 会突破上限就跳过它，继续
+                # 看下一只候选 —— 名额因此可能落到排名更低的个股上；取满
+                # min(top_n, slots) 或候选耗尽为止。已持有的 ETF 先占配额，含
+                # 已排队「明日开盘卖出」但还没成交的仓位：卖出遇到取不到开盘价
+                # 会顺延，这里提前放行就会在成交结果上突破上限。
+                held_etf = sum(1 for code in self.positions if is_etf_code(code))
+                picked_etf = 0
+                picks = []
+                for item in scores:
+                    if len(picks) >= limit:
+                        break
+                    if is_etf_code(item[0]):
+                        if held_etf + picked_etf >= cap:
+                            continue
+                        picked_etf += 1
+                    picks.append(item)
             if self.record_candidates:
                 cand_passed = len(scores)
                 # buyable = 通过额度/档位后真正排进买入队列的只数（次日开盘若价格
@@ -673,6 +728,13 @@ class BacktestEngine:
         #   "score" —— 两个键一起看就能发现「配置没按预期生效」。
         metrics["selection_rank"] = self.selection_rank
         metrics["selection_rank_requested"] = self.selection_rank_requested
+        # 同类资产配额（无条件回显，与 status 无关）：只看 orders 分不出「这轮
+        # 是不是被配额限制过」—— 不限和「K 大于候选数」成交完全一样。
+        # max_etf_picks = 实际生效的 K（None = 不限）；
+        # max_etf_picks_requested = 原始请求（去首尾空白的字符串，缺失为 None），
+        # 配错时（"abc"/nan/True）这里能看出来。error 路径也要有。
+        metrics["max_etf_picks"] = self.max_etf_picks
+        metrics["max_etf_picks_requested"] = self.max_etf_picks_requested
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
             # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积

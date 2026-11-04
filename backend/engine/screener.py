@@ -424,6 +424,10 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     # 第 2 层：LLM 批量新闻研判（1 次调用覆盖所有候选，不改分数，只做信息增强）
     candidates = _time_stage(stage_times, "llm_news",
                              _apply_llm_news_assessment, candidates)
+    # 新闻研判质量：`_apply_llm_news_assessment` 把本轮统计记在 df.attrs 上，
+    # 立刻取走（后面的 df 操作不保证 attrs 还跟着走），落库时写进 summary。
+    # 本轮没跑研判时是 None —— 不拿上一轮的数字冒充。
+    news_quality = _news_quality_from(candidates)
     # D：硬风险/近期信号冲突先于资金分配；被拦截标的资金按同样约束重新分配
     candidates = _apply_recent_signal_conflicts(candidates, mode)
     # 防御档在风控那一步还会再拦一次（个股/行业 ETF 一律暂停新开仓）：
@@ -525,6 +529,10 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     if theme_dedup["replaced"]:
         logger.info("选股：同题材最多 %d 只，替换掉 %d 只重复题材候选",
                     max_per_theme, theme_dedup["replaced"])
+    if news_quality is not None:
+        # 与 stage_seconds 并列的观测键（不改它的 6 键结构）：只在本次真的跑了
+        # LLM 新闻研判时写 —— 空输入那一轮没调用，写进去就是上一轮的数字。
+        summary["news_quality"] = news_quality
     # 阶段耗时：只在真正产出候选的这条路径上写（零候选/异常路径没有完整的四段，
     # 写进去就是半个键）。total 是进入 run_screening 到落库前的墙钟，不含这次
     # 写入本身 —— 耗时数字要随这次写入带出去，没法把自己算进去。
@@ -3131,11 +3139,61 @@ def _apply_news_sentiment_scores(df, max_rows: int):
     return df
 
 
+# ── 新闻研判质量（只读观测，随选股结果落库）─────────────────────────────
+# 新闻批量研判每轮 20–46s，是选股链路唯一的固定网络成本；它的质量信号原先只
+# 写在日志里（批数 / 解析失败批 / 覆盖 / 墙钟），于是「模型输出解析失败 → 按无
+# 舆情处理」这条静默降级路径没人看得见。这里读 news_sentiment 的结构化统计，
+# 做两件事：打一行固定格式日志、把同一份数字放进 summary 的 `news_quality`。
+# 观测是旁路：读统计 / 打日志出错只记 debug，不影响候选与评分。
+
+
+def _news_quality_from(df) -> dict | None:
+    """取 `_apply_llm_news_assessment` 记在 ``df.attrs`` 上的本轮研判质量。
+
+    没有（本轮没真的跑研判，或函数被替换 / 提前失败）返回 None —— 不返回全 0：
+    「没跑」和「跑了但一只没成」是两件事，summary 里不该混。返回副本，避免调用
+    方改到 DataFrame 上存的那一份。
+    """
+    try:
+        quality = (getattr(df, "attrs", None) or {}).get("news_quality")
+    except Exception:                  # attrs 脏了 / 不是 DataFrame：当作没拿到
+        return None
+    if not isinstance(quality, dict) or not quality:
+        return None
+    return dict(quality, batch_sizes=list(quality.get("batch_sizes") or []))
+
+
+def _log_news_quality(quality: dict) -> None:
+    """打一条固定格式的新闻研判质量 info 行（grep / 前端解析按这个形状）。
+
+    例：``新闻研判质量：批=2 失败=0 解析失败=1 覆盖=112/120 墙钟=28.4s``
+
+    「失败」是批内调用抛异常的尝试次数（重试各记一次），与「解析失败」分开：
+    后者是调用成功但模型没吐 JSON 的批数。覆盖分母取 ``sum(batch_sizes)`` ——
+    真正送进 prompt 的标的数（没新闻的候选本来就不在里面）。
+    """
+    batch_sizes = [int(n) for n in (quality.get("batch_sizes") or [])]
+    logger.info(
+        "新闻研判质量：批=%d 失败=%d 解析失败=%d 覆盖=%d/%d 墙钟=%.1fs",
+        int(quality.get("batches") or 0),
+        int(quality.get("call_failed_batches") or 0),
+        int(quality.get("parse_failed_batches") or 0),
+        int(quality.get("scored") or 0), sum(batch_sizes),
+        float(quality.get("wall_s") or 0.0))
+
+
 def _apply_llm_news_assessment(df):
-    """第 2 层：LLM 批量新闻研判，写入候选详情（不改分数，只做信息增强）。"""
+    """第 2 层：LLM 批量新闻研判，写入候选详情（不改分数，只做信息增强）。
+
+    本轮研判质量（批数 / 失败批 / 覆盖 / 墙钟）记在 ``df.attrs["news_quality"]``
+    上，由 `run_screening` 落进 ``summary["news_quality"]``；空输入直接返回，不写
+    （那一段没跑，不能拿上一轮的数字冒充本轮）。
+    """
     if df.empty:
         return df
     df = df.copy()
+    # 先清掉上一轮的数字：只有本次真的跑完研判才会重新写入。
+    df.attrs.pop("news_quality", None)
     for col in ["news_llm_sentiment", "news_llm_risk_flag", "news_llm_summary"]:
         if col not in df.columns:
             df[col] = None
@@ -3150,8 +3208,11 @@ def _apply_llm_news_assessment(df):
         })
 
     try:
-        from backend.engine.news_sentiment import llm_batch_news_assessment
+        from backend.engine.news_sentiment import (
+            last_news_llm_stats, llm_batch_news_assessment)
         assessments = llm_batch_news_assessment(candidate_list)
+        # 与这次调用同源：统计在它返回前已整组写好（空输入是全 0）
+        quality = last_news_llm_stats()
         for idx, row in df.iterrows():
             code = str(row.get("code", "")).split(".")[0].zfill(6)
             a = assessments.get(code)
@@ -3161,6 +3222,15 @@ def _apply_llm_news_assessment(df):
                 df.at[idx, "news_llm_summary"] = a.get("summary")
     except Exception as e:
         logger.warning("LLM新闻研判失败（不影响选股结果）: %s", e)
+    else:
+        # 观测是旁路：写 attrs / 打日志失败不能算研判失败（结果已在 df 里了）
+        try:
+            if quality:
+                df.attrs["news_quality"] = quality
+                _log_news_quality(quality)
+        except Exception as e:
+            logger.debug("新闻研判质量统计失败（已忽略）: %s: %s",
+                         type(e).__name__, e)
     return df
 
 

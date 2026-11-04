@@ -245,18 +245,44 @@ def filter_by_type(codes, filter_type: str = "all") -> list[str]:
     return [code for code in items if not instrument_kind.is_etf_code(code)]
 
 
+def _parse_max_etf_picks(raw):
+    """解析 `--max-etf-picks`：None/空串 → None（不写 config），0 → 显式不限。
+
+    负数、非整数、布尔都抛 `ValueError`（文案由 CLI 原样转成 `错误：...`）。
+    `0` 是合法值，必须与「没传」区分开，所以不能按真值判断。
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"--max-etf-picks 需要非负整数，收到 '{raw}'")
+    if isinstance(raw, int):
+        value = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        if not re.fullmatch(r"[+-]?\d+", text):
+            raise ValueError(f"--max-etf-picks 需要非负整数，收到 '{raw}'")
+        value = int(text)
+    if value < 0:
+        raise ValueError(f"--max-etf-picks 需要非负整数，收到 '{raw}'")
+    return value
+
+
 def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
                  cash: float = DEFAULT_CASH, top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
                  selection_rank: str = "score",
-                 selection_random_seed: int | None = None) -> dict:
+                 selection_random_seed: int | None = None,
+                 max_etf_picks: int | None = None) -> dict:
     """拼 `BacktestEngine` 的 config（纯函数：不读文件、不看时钟，单测直接调）。
 
     `selection_rank` **总是**写：缺省 `score` 也落盘，事后才能区分「这轮没传」
     与「这轮明确按分排序」；取值统一小写（大小写不敏感，与 `--tier` 同口径）。
 
-    `selection_random_seed` **只在显式给了非 None 时**写：默认路径的 config
-    字段集合保持逐字节不变，历史产物仍可直接对比。0 是合法种子，不能按真值判断。
+    `selection_random_seed` / `max_etf_picks` **只在显式给了非 None 时**写：
+    默认路径的 config 字段集合保持逐字节不变，历史产物仍可直接对比。0 是合法
+    种子/上限（0 = 不限），不能按真值判断。
     """
     rank = _cell(selection_rank).lower()
     config = {
@@ -270,6 +296,9 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
     }
     if selection_random_seed is not None:
         config["selection_random_seed"] = int(selection_random_seed)
+    cap = _parse_max_etf_picks(max_etf_picks)
+    if cap is not None:
+        config["max_etf_picks"] = cap
     return config
 
 
@@ -396,6 +425,35 @@ def _show_selection_rank(metrics, requested: str) -> bool:
         return True
     return any(_rank_text(metrics.get(key)) not in ("-", "score")
                for key in ("selection_rank", "selection_rank_requested"))
+
+
+def _cap_text(value) -> str:
+    """cap 文本：`0` 写 `不限`；缺值/脏值（含 bool、负数、字符串）写 `-`。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return "-"
+    return "不限" if value == 0 else str(value)
+
+
+def format_max_etf_picks(metrics, requested) -> str:
+    """ETF 上限的单行文本，例如：
+
+    `ETF 上限：2（生效 2）` / `ETF 上限：不限（生效 不限）`
+
+    - 请求值来自 CLI（已由 `_parse_max_etf_picks` 校验）。
+    - 生效值优先取 `metrics["max_etf_picks"]`：引擎实际生效的 K。引擎把 `0`
+      和 `None` 都归一成「不限」回显，所以值为 None 时写 `不限`。缺键（旧引擎
+      或 metrics 不完整）时退回请求值 —— CLI 只写合法整数，按引擎口径请求值
+      就是生效值；脏回显（bool/负数/字符串）仍写 `-`，不猜。
+    """
+    if not isinstance(metrics, dict):
+        metrics = {}
+    if "max_etf_picks" in metrics:
+        effective = metrics["max_etf_picks"]
+        effective_text = "不限" if effective is None else _cap_text(effective)
+    else:
+        effective_text = _cap_text(requested)
+    return (f"ETF 上限：{_cap_text(requested)}"
+            f"（生效 {effective_text}）")
 
 
 def _cache_count(stats, key: str) -> int:
@@ -633,6 +691,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"每日最多持仓只数，传给引擎 top_n（默认 {DEFAULT_TOP_N}）")
     parser.add_argument("--max-stocks", type=int, default=DEFAULT_MAX_STOCKS, metavar="N",
                         help=f"风控上限，传给 risk_overrides.max_stocks（默认 {DEFAULT_MAX_STOCKS}）")
+    parser.add_argument("--max-etf-picks", default=None, metavar="K",
+                        help="每日 top_n 内最多保留几只 ETF：0 = 不限；不传则不写 "
+                             "config.max_etf_picks（沿用引擎默认）")
     parser.add_argument("--selection-rank", default="score",
                         metavar="RANK",
                         help=f"候选排序口径：{'/'.join(SELECTION_RANKS)}"
@@ -715,6 +776,12 @@ def main(argv: list[str] | None = None) -> int:
     if problem is not None:
         return _fail(problem)
 
+    # cap 的校验放在读清单/跑回测之前：非法值直接以参数错误退出，不碰引擎。
+    try:
+        max_etf_picks = _parse_max_etf_picks(args.max_etf_picks)
+    except ValueError as exc:
+        return _fail(str(exc))
+
     tier = _cell(args.tier).lower()
     filter_type = _cell(args.filter_type)
     if args.codes_file is not None:
@@ -757,6 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         max_stocks=args.max_stocks,
         selection_rank=args.selection_rank,
         selection_random_seed=args.selection_random_seed,
+        max_etf_picks=max_etf_picks,
     )
     # random 缺种子不是参数错误：引擎会自己回退 score 并在 metrics 里回显
     # requested，这里只提醒一句（退出码仍是 0），免得实验悄无声息地跑了主线。
@@ -829,6 +897,9 @@ def main(argv: list[str] | None = None) -> int:
     # 非默认排序才多打一行：默认路径的 stdout 保持不变（既有快照测试逐字节比）。
     if _show_selection_rank(metrics, config["selection_rank"]):
         print(format_selection_rank(metrics, config["selection_rank"]))
+    # 只有显式传了 --max-etf-picks 才多打一行；没传时 stdout 与改动前一致。
+    if max_etf_picks is not None:
+        print(format_max_etf_picks(metrics, max_etf_picks))
     print(format_data_snapshot(metrics))
     if args.cache_stats:
         print(format_metrics_cache_stats(metrics_stats))
