@@ -37,6 +37,11 @@ CACHE_LINE = ("缓存：bars 命中 3 / 未命中 1（命中率 75.0%）；"
 ZERO_CACHE_LINE = ("缓存：bars 命中 0 / 未命中 0（命中率 —）；"
                    "eval 命中 0 / 未命中 0；price 命中 0 / 未命中 0")
 
+# `metrics_store.cache_stats()` 的两键；命中率 3/4 = 75%。
+METRICS_STATS = {"hit": 3, "miss": 1}
+METRICS_CACHE_LINE = "行缓存：hit=3 miss=1（命中率 75%）"
+ZERO_METRICS_CACHE_LINE = "行缓存：hit=0 miss=0（命中率 -）"
+
 
 def _write_csv(path, lines, header=HEADER, encoding="utf-8"):
     with open(path, "w", encoding=encoding, newline="") as fh:
@@ -255,6 +260,43 @@ class FormatCacheStatsTest(unittest.TestCase):
         self.assertIn("price 命中 4 / 未命中 0", line)
 
 
+class FormatMetricsCacheStatsTest(unittest.TestCase):
+    """新增的 `format_metrics_cache_stats()`：只读 metrics_store 的两键。"""
+
+    def test_full_stats_prints_hit_rate(self):
+        line = pool.format_metrics_cache_stats(METRICS_STATS)
+
+        self.assertEqual(line, METRICS_CACHE_LINE)
+        self.assertIn("75%", line)
+
+    def test_zero_denominator_prints_dash(self):
+        line = pool.format_metrics_cache_stats({"hit": 0, "miss": 0})
+
+        self.assertEqual(line, ZERO_METRICS_CACHE_LINE)
+        self.assertIn("命中率 -）", line)
+
+    def test_missing_and_none_default_to_zero(self):
+        self.assertEqual(pool.format_metrics_cache_stats({}),
+                         ZERO_METRICS_CACHE_LINE)
+        self.assertEqual(pool.format_metrics_cache_stats(None),
+                         ZERO_METRICS_CACHE_LINE)
+        self.assertEqual(pool.format_metrics_cache_stats({"hit": None}),
+                         ZERO_METRICS_CACHE_LINE)
+
+    def test_non_int_and_negative_values_do_not_raise(self):
+        line = pool.format_metrics_cache_stats(
+            {"hit": "3", "miss": 1.5, "junk": 9})
+
+        self.assertEqual(line, ZERO_METRICS_CACHE_LINE)
+
+        line = pool.format_metrics_cache_stats({"hit": -3, "miss": 1})
+        self.assertEqual(line, "行缓存：hit=0 miss=1（命中率 0%）")
+
+    def test_unknown_keys_are_dropped(self):
+        self.assertEqual(pool._normalize_metrics_cache_stats(
+            {"hit": 3, "miss": 1, "extra": 99}), METRICS_STATS)
+
+
 class CliTest(_TempDirCase):
     def _coverage(self, lines=None):
         target = self.path("coverage.csv")
@@ -360,7 +402,8 @@ class CliTest(_TempDirCase):
             payload = json.load(fh)
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
-                          "config", "metrics", "nav_curve", "orders"])
+                          "config", "metrics", "metrics_cache_stats",
+                          "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], FULL_METRICS)
         self.assertEqual(payload["orders"], fake["orders"])
         self.assertEqual(payload["nav_curve"], fake["nav_curve"])
@@ -405,7 +448,8 @@ class CliTest(_TempDirCase):
             payload = json.load(fh)
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
-                          "config", "metrics", "nav_curve", "orders"])
+                          "config", "metrics", "metrics_cache_stats",
+                          "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], {})
 
 
@@ -422,14 +466,19 @@ class CliCacheStatsTest(_TempDirCase):
         return ["--coverage", coverage, "--out", self.path("out.json"),
                 "--quiet", *extra]
 
-    def _run(self, argv, reset_return=None, stats=None):
+    def _run(self, argv, reset_return=None, stats=None, metrics_stats=None):
         with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
              mock.patch("backend.engine.qbot_strategies.reset_runtime_caches",
                         return_value=(self.RESET_RETURN if reset_return is None
                                       else reset_return)), \
              mock.patch("backend.engine.qbot_strategies.cache_stats",
                         return_value=(dict(CACHE_STATS) if stats is None
-                                      else stats)):
+                                      else stats)), \
+             mock.patch("backend.engine.metrics_store.reset_metrics_cache"), \
+             mock.patch("backend.engine.metrics_store.cache_stats",
+                        return_value=(dict(METRICS_STATS)
+                                      if metrics_stats is None
+                                      else metrics_stats)):
             eng_cls.return_value.run.return_value = dict(self.FAKE)
             rc, out, err = _run_cli(argv)
         return rc, out, err, eng_cls
@@ -444,8 +493,12 @@ class CliCacheStatsTest(_TempDirCase):
         rc, out, err, _ = self._run(self._argv("--cache-stats"))
 
         self.assertEqual(rc, 0, err)
+        # 摘要 → 行缓存 → qbot 缓存 → codes：原有「缓存：」行不丢，新增行在其前。
         self.assertEqual(out.strip().splitlines(),
-                         [EMPTY_LINE, CACHE_LINE, f"codes=1 out={out_path}"])
+                         [EMPTY_LINE, METRICS_CACHE_LINE, CACHE_LINE,
+                          f"codes=1 out={out_path}"])
+        self.assertIn("行缓存", out)
+        self.assertIn("缓存：", out)
 
     def test_no_flag_hides_line_but_json_keeps_stats(self):
         out_path = self.path("out.json")
@@ -497,6 +550,96 @@ class CliCacheStatsTest(_TempDirCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self._payload()["cache_stats_before_reset"],
                          {"bars": 2, "evals": 0})
+
+
+class CliMetricsCacheStatsTest(_TempDirCase):
+    """`metrics_store` 行缓存：跑前 reset、跑后计数进控制台与 JSON。"""
+
+    FAKE = {"status": "done", "config": {}, "metrics": {}, "orders": [],
+            "nav_curve": []}
+
+    def _argv(self, *extra):
+        coverage = self.path("coverage.csv")
+        _write_csv(coverage, ["600519,2015-01-05,2026-10-31,2600,3y"])
+        return ["--coverage", coverage, "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def _patches(self, metrics_stats=None):
+        """qbot 两套缓存 + metrics_store 行缓存全部打桩，引擎也打桩。"""
+        return (
+            mock.patch("backend.engine.backtest.BacktestEngine"),
+            mock.patch("backend.engine.qbot_strategies.reset_runtime_caches",
+                       return_value={"bars": 0, "evals": 0}),
+            mock.patch("backend.engine.qbot_strategies.cache_stats",
+                       return_value=dict(CACHE_STATS)),
+            mock.patch("backend.engine.metrics_store.reset_metrics_cache"),
+            mock.patch("backend.engine.metrics_store.cache_stats",
+                       return_value=(dict(METRICS_STATS)
+                                     if metrics_stats is None else metrics_stats)),
+        )
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_reset_called_once_before_engine(self):
+        manager = mock.Mock()
+        engine_patch, qbot_reset_patch, qbot_stats_patch, \
+            metrics_reset_patch, metrics_stats_patch = self._patches()
+        with engine_patch as eng_cls, qbot_reset_patch, qbot_stats_patch, \
+                metrics_reset_patch as metrics_reset, metrics_stats_patch:
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            manager.attach_mock(metrics_reset, "metrics_reset")
+            manager.attach_mock(eng_cls, "engine")
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        metrics_reset.assert_called_once_with()
+        names = [call[0] for call in manager.mock_calls]
+        self.assertLess(names.index("metrics_reset"), names.index("engine"))
+
+    def test_json_always_has_metrics_cache_stats(self):
+        engine_patch, qbot_reset_patch, qbot_stats_patch, \
+            metrics_reset_patch, metrics_stats_patch = self._patches()
+        with engine_patch as eng_cls, qbot_reset_patch, qbot_stats_patch, \
+                metrics_reset_patch, metrics_stats_patch:
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, out, err = _run_cli(self._argv())      # 没开 --cache-stats
+
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("行缓存", out)
+        payload = self._payload()
+        self.assertIn("metrics_cache_stats", payload)
+        self.assertEqual(payload["metrics_cache_stats"], METRICS_STATS)
+        # 原有 cache_stats 六键不受影响。
+        self.assertEqual(payload["cache_stats"], CACHE_STATS)
+
+    def test_json_normalizes_dirty_metrics_stats(self):
+        engine_patch, qbot_reset_patch, qbot_stats_patch, \
+            metrics_reset_patch, metrics_stats_patch = self._patches(
+                metrics_stats={"hit": -2, "miss": "1", "extra": 7})
+        with engine_patch as eng_cls, qbot_reset_patch, qbot_stats_patch, \
+                metrics_reset_patch, metrics_stats_patch:
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._payload()["metrics_cache_stats"],
+                         {"hit": 0, "miss": 0})
+
+    def test_flag_prints_metrics_line_without_losing_cache_line(self):
+        engine_patch, qbot_reset_patch, qbot_stats_patch, \
+            metrics_reset_patch, metrics_stats_patch = self._patches()
+        with engine_patch as eng_cls, qbot_reset_patch, qbot_stats_patch, \
+                metrics_reset_patch, metrics_stats_patch:
+            eng_cls.return_value.run.return_value = dict(self.FAKE)
+            rc, out, err = _run_cli(self._argv("--cache-stats"))
+
+        self.assertEqual(rc, 0, err)
+        lines = out.strip().splitlines()
+        self.assertEqual(lines[1], METRICS_CACHE_LINE)
+        self.assertIn("行缓存：hit=3 miss=1（命中率 75%）", lines)
+        self.assertIn(CACHE_LINE, lines)               # 原有行不丢
 
 
 class ReadCodesFileTest(_TempDirCase):

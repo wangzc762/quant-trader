@@ -9,7 +9,7 @@
 本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
 `BacktestEngine(config)` → `run(task_id)` → 写
 `{"config", "metrics", "orders", "nav_curve", "cache_stats",
-"cache_stats_before_reset"}`。回测逻辑一律不在这里实现，
+"metrics_cache_stats", "cache_stats_before_reset"}`。回测逻辑一律不在这里实现，
 真正的引擎是 `backend/engine/backtest.py`。
 
 分层
@@ -58,6 +58,9 @@ FILTER_TYPES = ("all", "etf", "stock")
 # `qbot_strategies.cache_stats()` 的六键；顺序即打印顺序。
 CACHE_STAT_KEYS = ("bars_hit", "bars_miss", "eval_hit", "eval_miss",
                    "price_hit", "price_miss")
+
+# `metrics_store.cache_stats()` 的两键；历史读数行缓存，顺序即打印顺序。
+METRICS_CACHE_STAT_KEYS = ("hit", "miss")
 
 DEFAULT_COVERAGE = "coverage.csv"
 DEFAULT_OUT = "backtest_pool.json"
@@ -356,6 +359,61 @@ def format_cache_stats(stats: dict) -> str:
     )
 
 
+def _metrics_cache_count(stats, key: str) -> int:
+    """取一个行缓存计数：缺键、None、负数、非 int（含 bool）都按 0。
+
+    与 `_cache_count()` 同口径，只是多了「负数按 0」：行缓存的计数只该随
+    命中/回库自增，出现负数只可能是上游脏值；诊断信息不该让 CLI 崩掉，也
+    不该把 -3 当成「欠了 3 次回库」算进命中率分母。
+    """
+    value = stats.get(key) if isinstance(stats, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if value > 0 else 0
+
+
+def _normalize_metrics_cache_stats(stats) -> dict[str, int]:
+    """把 `metrics_store.cache_stats()` 的返回值归一成固定两键。
+
+    未知键丢弃：JSON 顶层字段的键必须稳定，多出来的键只说明上游改了口径，
+    而这里的打印/落盘口径不跟着漂。
+    """
+    return {key: _metrics_cache_count(stats, key)
+            for key in METRICS_CACHE_STAT_KEYS}
+
+
+def _metrics_hit_rate(hit: int, miss: int) -> str:
+    """行缓存命中率文本：`75%` / `66.7%`；分母为 0 时写 `-`。
+
+    与 `_hit_rate()` 同一套「保留一位小数」的算法，只是整数百分比不再补
+    `.0`（统计行里 `75%` 比 `75.0%` 好读），占位符用 ASCII `-`。脏值已在
+    `_normalize_metrics_cache_stats()` 归零，这里不会再遇到负数。
+    """
+    total = hit + miss
+    if total <= 0:
+        return "-"
+    text = f"{round(hit / total * 100, 1):.1f}"
+    if text.endswith(".0"):
+        text = text[:-2]
+    return f"{text}%"
+
+
+def format_metrics_cache_stats(stats) -> str:
+    """历史读数行缓存的单行文本，例如：
+
+    `行缓存：hit=3 miss=1（命中率 75%）`
+
+    `hit` = `metrics_store.get(kind, code, as_of_date)` 命中进程内行缓存，
+    `miss` = 回库取该标的的全部历史行。它回答的是「这次回测省掉了多少次
+    Mongo 往返」，和 `format_cache_stats()` 的 K 线/评估/价格缓存是两套账。
+    缺键、None、负数、非 int 一律按 0；分母为 0 时命中率写 `-`。
+    """
+    counts = _normalize_metrics_cache_stats(stats)
+    rate = _metrics_hit_rate(counts["hit"], counts["miss"])
+    return (f"行缓存：hit={counts['hit']} miss={counts['miss']}"
+            f"（命中率 {rate}）")
+
+
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
 
 def _run_backtest(config: dict, task_id: str) -> dict:
@@ -381,6 +439,24 @@ def _read_cache_stats() -> dict:
     from backend.engine import qbot_strategies
 
     return qbot_strategies.cache_stats()
+
+
+def _reset_metrics_cache() -> None:
+    """清零历史读数行缓存与其计数。
+
+    延迟 import 的理由同上：`metrics_store` 顶层不连库，但没必要让纯函数
+    测试也跟着拉起引擎侧模块。
+    """
+    from backend.engine import metrics_store
+
+    metrics_store.reset_metrics_cache()
+
+
+def _read_metrics_cache_stats() -> dict:
+    """读本次回测的历史读数行缓存计数（`cache_stats()` 返回的是副本）。"""
+    from backend.engine import metrics_store
+
+    return metrics_store.cache_stats()
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -416,8 +492,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--cache-stats", action="store_true",
-                        help="额外打印本次回测的缓存命中统计"
-                             "（无论是否打印，--out 的 JSON 都带 cache_stats）")
+                        help="额外打印本次回测的缓存命中统计（qbot 六键 + "
+                             "metrics_store 行缓存；无论是否打印，--out 的 JSON "
+                             "都带 cache_stats 与 metrics_cache_stats）")
     parser.add_argument("--quiet", action="store_true",
                         help="只打必要输出（日志压到 WARNING）")
     return parser
@@ -522,7 +599,10 @@ def main(argv: list[str] | None = None) -> int:
     task_id = f"pool-{tier}-{config['start_date']}-{config['end_date']}"
 
     # 同进程里可能已经跑过别的任务：先清零，后面读到的才是本次回测的计数。
+    # 两套缓存各清各的：qbot 的 K 线/评估/价格缓存，和 metrics_store 的历史
+    # 读数行缓存（`get(kind, code, as_of_date)` 的回库结果）。
     cache_before_reset = _reset_runtime_caches()
+    _reset_metrics_cache()
 
     try:
         result = _run_backtest(config, task_id)
@@ -542,8 +622,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     stats = _read_cache_stats()
+    metrics_stats = _read_metrics_cache_stats()
     payload = {key: result.get(key) for key in ("config", "metrics", "orders", "nav_curve")}
     payload["cache_stats"] = _normalize_cache_stats(stats)
+    payload["metrics_cache_stats"] = _normalize_metrics_cache_stats(metrics_stats)
     payload["cache_stats_before_reset"] = {
         "bars": _cache_count(cache_before_reset, "bars"),
         "evals": _cache_count(cache_before_reset, "evals"),
@@ -572,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(summarize(result.get("metrics")))
     if args.cache_stats:
+        print(format_metrics_cache_stats(metrics_stats))
         print(format_cache_stats(stats))
     print(f"codes={len(codes)} out={args.out}")
     logger.info("回测池完成：tier=%s codes=%d task_id=%s out=%s",
