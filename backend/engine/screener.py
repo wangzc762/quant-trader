@@ -6,6 +6,7 @@ import logging
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, date
@@ -2612,6 +2613,97 @@ def _prewarm_qbot_review(pending) -> None:
                 news_scored, news_failed, news_timeout)
 
 
+# ── 评分阶段统计（只读观测，不参与评分） ──────────────────────────────────
+# 生产 cProfile 里 `_apply_qbot_strategy_scores` 累计 52.9s，其中 52.7s 是主
+# 线程 `threading.wait` —— 真正的因子计算在工作线程里，profiler 看不到。所以
+# 这里只记录「几个 worker / 评估了几只 / 缓存命中多少 / 单只多少毫秒」：评分
+# 逻辑、排序、返回的 DataFrame 一个字节都不改，数字一条日志 + 一个只读函数。
+_SCORING_STATS_LOCK = threading.Lock()
+_LAST_SCORING_STATS: dict = {}
+
+
+def last_scoring_stats() -> dict:
+    """返回最近一次评分阶段统计的**副本**；还没跑过时返回 {}。
+
+    键固定为 ``workers`` / ``evaluated`` / ``skipped`` / ``cache_hit`` /
+    ``cache_miss`` / ``wall_s`` / ``per_symbol_ms``：
+
+    - ``workers``：本次线程池大小；0 表示没有待评估标的（没起线程池）。
+    - ``evaluated``：worker 里真正调用 `evaluate_symbol` 的次数（带锁自增，
+      与 mock 评估函数的调用次数一致）；导入失败不算一次评估。
+    - ``skipped``：复核池里没有送去评估的行数（signals 已是 list 的复用行
+      + 连行都读不出来的行）。
+    - ``cache_hit`` / ``cache_miss``：`qbot_strategies.cache_stats()` 的
+      ``eval_hit`` / ``eval_miss`` 在本阶段的差值；读不到计数时为 None。
+    - ``wall_s``：整个函数的墙钟耗时（含评分前预热与写回），单位秒。
+    - ``per_symbol_ms``：``wall_s * 1000 / evaluated``；evaluated 为 0 时 None。
+      注意它含预热（联网）分摊：要看「单只纯评估耗时」，用
+      ``eval_wall_s * 1000 / evaluated``。
+    - ``prewarm_s`` / ``eval_wall_s``（附加分项）：预热段与并发评估段各自的
+      墙钟；没有预热 / 没起线程池时为 None。日志的固定格式里不含这两个键，
+      但 profiling 脚本可以用它们把 52.9s 拆成「等网络」和「算因子」。
+    """
+    with _SCORING_STATS_LOCK:
+        return dict(_LAST_SCORING_STATS)
+
+
+def _read_qbot_cache_stats():
+    """读一次 `qbot_strategies.cache_stats()` 快照；拿不到返回 None。"""
+    try:
+        from backend.engine.qbot_strategies import cache_stats
+        return cache_stats()
+    except Exception:      # 模块缺失/接口变更：只记 None，不影响评分
+        return None
+
+
+def _qbot_cache_delta(before, after):
+    """两个 `cache_stats()` 快照之间的 (eval_hit, eval_miss) 差值。
+
+    任一边读不到 → (None, None)：统计不能因为缓存模块没加载就拖垮评分。
+    只取 ``eval_*`` 这一对：`evaluate_symbol` 每次调用恰好自增其中一个，
+    所以正常时 hit + miss == evaluated。
+    """
+    if before is None or after is None:
+        return None, None
+    return (after.get("eval_hit", 0) - before.get("eval_hit", 0),
+            after.get("eval_miss", 0) - before.get("eval_miss", 0))
+
+
+def _publish_scoring_stats(*, workers: int, evaluated: int, skipped: int,
+                           cache_hit, cache_miss, wall_s: float,
+                           prewarm_s=None, eval_wall_s=None) -> dict:
+    """记录并打一条固定格式的 info 行（便于 grep 与 profiling 脚本解析）。"""
+    per_symbol_ms = (wall_s * 1000.0 / evaluated) if evaluated else None
+    stats = {
+        "workers": workers,
+        "evaluated": evaluated,
+        "skipped": skipped,
+        "cache_hit": cache_hit,
+        "cache_miss": cache_miss,
+        "wall_s": wall_s,
+        "per_symbol_ms": per_symbol_ms,
+        # 附加分项（不在这条日志的固定格式里，供 profiling 脚本区分「等网络」
+        # 与「算因子」）：`wall_s` 覆盖整个函数，预热（新闻/K 线联网）也在其中，
+        # 所以 per_symbol_ms 含预热分摊；单只纯评估耗时看 eval_wall_s/evaluated。
+        "prewarm_s": prewarm_s,
+        "eval_wall_s": eval_wall_s,
+    }
+    # 整组数字一次性替换：读的人要么看到完整的一组，要么看到上一组，不会看到
+    # 「新 evaluated + 旧 wall_s」这种半截状态。
+    with _SCORING_STATS_LOCK:
+        _LAST_SCORING_STATS.clear()
+        _LAST_SCORING_STATS.update(stats)
+    logger.info(
+        "评分阶段：workers=%s evaluated=%d skipped=%d cache_hit=%s "
+        "cache_miss=%s wall=%.1fs per_symbol=%s",
+        workers, evaluated, skipped,
+        "None" if cache_hit is None else cache_hit,
+        "None" if cache_miss is None else cache_miss,
+        wall_s,
+        "None" if per_symbol_ms is None else "%.1fms" % per_symbol_ms)
+    return stats
+
+
 def _apply_qbot_strategy_scores(df, max_rows: int):
     """为复核池内的标的计算 Qbot 技术策略分（纯技术分，0~1）。
 
@@ -2620,7 +2712,29 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
     旧版先拿横截面相对强度给它灌水（0.6×技术 + 0.4×相对强度），再只按 40%
     权重混进总分，于是「排名靠前」和「够不够买入线」成了两个不同的数。
     """
+    # 统计起点放在最前面：`wall_s` 要覆盖预热 + 并发评估 + 写回，才是 cProfile
+    # 里看到的那个「整个函数 52.9s」。
+    wall_t0 = time.monotonic()
+    cache_before = _read_qbot_cache_stats()
+    # 两个分项：预热（新闻/K 线的联网等待）与并发评估段各自的墙钟。`wall_s`
+    # 覆盖整个函数，只有拆开才知道 52.9s 里多少是等网络、多少是算因子。
+    prewarm_s = None
+    eval_wall_s = None
+
+    def _record_stats(*, workers: int, evaluated: int, skipped: int) -> None:
+        """落一次本阶段统计（顺带取缓存差值）；只观测，不碰 df。"""
+        cache_hit, cache_miss = _qbot_cache_delta(cache_before,
+                                                  _read_qbot_cache_stats())
+        _publish_scoring_stats(
+            workers=workers, evaluated=evaluated, skipped=skipped,
+            cache_hit=cache_hit, cache_miss=cache_miss,
+            wall_s=time.monotonic() - wall_t0,
+            prewarm_s=prewarm_s, eval_wall_s=eval_wall_s)
+
     if df.empty or max_rows <= 0:
+        # 空池也落统计：否则 `last_scoring_stats()` 会继续返回上一轮的数字，
+        # 读的人会以为这一轮也评估了那么多只。
+        _record_stats(workers=0, evaluated=0, skipped=0)
         return df
     df = df.copy()
 
@@ -2661,8 +2775,15 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         except Exception as e:  # 连行都读不出来也只影响这一只
             logger.info("Qbot策略复核失败 %s: %s", idx, e)
 
+    # worker 侧的计数：只有 worker 自己自增（锁包住），主线程在池关闭后读一次。
+    # 用局部对象而不是模块级全局：两次调用（测试、多轮选股）天然隔离。
+    stats_lock = threading.Lock()
+    counters = {"evaluated": 0}
+
     def _evaluate_one(task):
         """worker：只做纯计算，不写 df、不写任何共享状态。
+
+        唯一的共享写是带 `stats_lock` 的评估计数 —— 纯观测，不参与评分。
 
         导入放在这里（原先是每个 idx 现导入一次）是为了保住「拿不到
         `qbot_strategies` 也只逐行记日志」的旧语义：导入失败算单只失败。
@@ -2670,6 +2791,9 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
         idx, code, itype = task
         try:
             from backend.engine.qbot_strategies import evaluate_symbol
+            # 先计数再调用：评估函数抛异常时这次调用同样确实发生过，要计。
+            with stats_lock:
+                counters["evaluated"] += 1
             return idx, code, evaluate_symbol(code, itype), None
         except Exception as e:  # 单标失败不拖垮整池
             return idx, code, None, e
@@ -2677,12 +2801,17 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
     if pending:
         # 预热必须在起线程之前：网络大头（K 线/新闻）留在并发段之外，
         # 4 路并行才真的只跑 CPU（见 `_prewarm_qbot_review`）。
+        prewarm_t0 = time.monotonic()
         _prewarm_qbot_review(pending)
+        prewarm_s = time.monotonic() - prewarm_t0
 
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         # 并发度 4：本地 CPU 计算，再多的线程只会抢 GIL，还多占内存。
-        with ThreadPoolExecutor(max_workers=min(4, len(top_index)),
+        # 只在 `pending` 非空时起池，worker 数保持原样（min(4, 复核池行数)）。
+        workers = min(4, len(top_index))
+        eval_t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="qbot-eval") as pool:
             futures = {pool.submit(_evaluate_one, task): task for task in pending}
             for fut in as_completed(futures):
@@ -2714,6 +2843,17 @@ def _apply_qbot_strategy_scores(df, max_rows: int):
                                                           else float("nan"))
                 except Exception as e:  # 写回失败也只是这一行保持默认值
                     logger.info("Qbot策略复核失败 %s: %s", code, e)
+        eval_wall_s = time.monotonic() - eval_t0
+    else:
+        # 整池都算过（pending 为空）：不起线程池，`workers=0` 表示「本轮无并发」。
+        workers = 0
+
+    # 统计落在返回前：读的人拿到 df 的同时就能读到这一轮的数字。
+    # evaluated 只由 worker 自增，skipped = 复核池行数 - 真正送评估的行数
+    # （signals 已是 list 的复用行 + 连行都读不出来的行）。
+    _record_stats(workers=workers,
+                  evaluated=counters["evaluated"],
+                  skipped=len(top_index) - len(pending))
 
     # 不在这里混分：最终分只在 _finalize_comparable_scores 算一次，
     # 避免「三个地方各自定义 score」的历史包袱。

@@ -212,7 +212,7 @@ class DefaultOffTest(_RotationEngineCase):
             "total_days", "final_assets", "avg_hold_days",
             "benchmark_symbol", "benchmark_return", "excess_return",
             "benchmark_window", "benchmark_note",
-            "skipped_no_data", "skipped_no_price", "exit_reasons",
+            "skipped_no_data", "skipped_no_price", "exit_reasons", "data_snapshot",
         ])
         self.assertEqual(metrics["exit_reasons"], {"回测结束平仓": 1})
 
@@ -672,7 +672,7 @@ class StopLosersDefaultOffTest(_RotationEngineCase):
             "total_days", "final_assets", "avg_hold_days",
             "benchmark_symbol", "benchmark_return", "excess_return",
             "benchmark_window", "benchmark_note",
-            "skipped_no_data", "skipped_no_price", "exit_reasons",
+            "skipped_no_data", "skipped_no_price", "exit_reasons", "data_snapshot",
         ])
         self.assertEqual(metrics["exit_reasons"], {"回测结束平仓": 1})
 

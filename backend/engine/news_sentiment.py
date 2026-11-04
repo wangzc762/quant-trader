@@ -6,14 +6,16 @@
   - 扫描标题+摘要，匹配利好/利空关键词，输出 [0,1] 分数
   - 盘前批量预热见 prewarm()：并发打分，把 15 只的顺序 30+ 秒压下来
 
-第2层：LLM 批量新闻研判（1 次 LLM 调用，覆盖所有 top_n）
-  - 将 top_n 候选的新闻标题打包成一个 prompt
+第2层：LLM 批量新闻研判（分批 + 批间并发）
+  - 将 top_n 候选按 _NEWS_BATCH_SIZE 拆批，每批一个 prompt
+  - 批次之间并发执行（默认 2 路，QT_NEWS_LLM_WORKERS 可配），单批失败只丢那几只
   - LLM 返回每只标的的舆情方向 + 风险预警
 """
 from __future__ import annotations
 
 import copy
 import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -571,11 +573,115 @@ def _collect_news_blocks(candidates: list[dict]) -> list[tuple[str, str]]:
     return blocks
 
 
-def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
-    """分批把所有候选的新闻标题发给 LLM，返回 ``{code: 研判}``。
+# ── 批间并发配置 ─────────────────────────────────────────────────────
+# 生产实测：15 只候选拆 2 批，两次 ChatOpenAI.invoke 各 15.2s，串行跑满
+# 30.4s，占 run_screening 总耗时的 1/4。批次之间没有数据依赖（各自独立的
+# prompt、独立解析），并发只压缩墙钟，不改变任何一批的输入与输出语义。
+# 上限 4：再高对上游没有收益，反而更容易撞限流；坏值一律回退默认，绝不让
+# 一个环境变量把选股流程弄挂。
+_NEWS_LLM_WORKERS_ENV = "QT_NEWS_LLM_WORKERS"
+_NEWS_LLM_DEFAULT_WORKERS = 2
+_NEWS_LLM_MAX_WORKERS = 4
 
-    每批最多 ``_NEWS_BATCH_SIZE`` 只，失败重试一次；某批彻底失败只丢那几只，
-    不影响其他批次。全部失败返回空 dict（不影响选股流程）。
+
+def _resolve_news_llm_workers(batch_count: int) -> int:
+    """算实际并发数：默认 2，只接受 1..4，坏值/越界回退默认，绝不抛异常。
+
+    ``99`` 这类超过上限的值也回退默认（而不是夹到 4）：环境变量写错时，行为
+    应当是确定的默认值，而不是「离 4 最近的那个数」。
+    """
+    raw = os.environ.get(_NEWS_LLM_WORKERS_ENV)
+    try:
+        workers = int(raw) if raw is not None else _NEWS_LLM_DEFAULT_WORKERS
+    except (TypeError, ValueError):
+        workers = _NEWS_LLM_DEFAULT_WORKERS
+    if workers < 1 or workers > _NEWS_LLM_MAX_WORKERS:
+        workers = _NEWS_LLM_DEFAULT_WORKERS
+    return max(1, min(workers, max(1, int(batch_count))))
+
+
+def _assess_news_batch(codes: list[str], prompt: str) -> tuple[list[dict], float, Exception | None]:
+    """跑一个批次（批内保留原来的「失败重试一次」），返回 (items, 秒数, 异常)。
+
+    这是线程池的 worker，**承诺不抛异常**：任何一批出事都只把自己降级成空
+    items，其余批次照常返回。``异常`` 只用于上层日志，不影响控制流。
+    """
+    t0 = time.perf_counter()
+    items: list[dict] = []
+    last_error: Exception | None = None
+
+    for attempt in range(1, _NEWS_BATCH_ATTEMPTS + 1):
+        try:
+            items = _parse_news_items(_call_news_llm(prompt))
+            last_error = None
+        except Exception as e:          # 调用/解析失败：本批降级，不连累其他批
+            last_error = e
+            logger.warning(
+                "新闻批量研判调用失败（第 %d/%d 次，%d 只）: %s: %s",
+                attempt, _NEWS_BATCH_ATTEMPTS, len(codes),
+                type(e).__name__, str(e)[:200])
+            items = []
+        if items:
+            return items, time.perf_counter() - t0, None
+        logger.warning(
+            "新闻批量研判解析为空（第 %d/%d 次，%d 只：%s）",
+            attempt, _NEWS_BATCH_ATTEMPTS, len(codes), ",".join(codes))
+
+    return [], time.perf_counter() - t0, last_error
+
+
+def _run_news_batches_concurrently(batches: list[tuple[list[str], str]],
+                                   workers: int):
+    """把各批提交到线程池，按**提交顺序**收集结果，返回 (outcomes, 实际并发)。
+
+    顺序在这里定死：``futures`` 与 ``batches`` 同下标，收集时按下标遍历，
+    与完成先后无关。线程池创建失败则退回串行（仍然不抛）。
+    """
+    outcomes: list = [None] * len(batches)
+    try:
+        pool = ThreadPoolExecutor(max_workers=workers)
+    except Exception as e:              # 起不了线程（资源耗尽等）：退回串行
+        logger.warning("新闻批量研判线程池创建失败，回退串行: %s: %s",
+                       type(e).__name__, str(e)[:200])
+        return [_assess_news_batch(c, p) for c, p in batches], 1
+
+    futures: list = [None] * len(batches)
+    submit_error: Exception | None = None
+    try:
+        for idx, (codes, prompt) in enumerate(batches):
+            try:
+                futures[idx] = pool.submit(_assess_news_batch, codes, prompt)
+            except Exception as e:      # 提交阶段出事：这一批按失败计，不重跑
+                submit_error = e
+                logger.warning("新闻批量研判提交失败（%d 只：%s）: %s: %s",
+                               len(codes), ",".join(codes[:10]),
+                               type(e).__name__, str(e)[:200])
+    finally:
+        # 不为慢批拖住调用方没有意义：这里已经没有任何超时语义，等全部结束
+        pool.shutdown(wait=True)
+
+    for idx, fut in enumerate(futures):
+        if fut is None:
+            err = submit_error or RuntimeError("批次未提交")
+            outcomes[idx] = ([], 0.0, err)
+            continue
+        try:
+            outcomes[idx] = fut.result()
+        except Exception as e:          # _assess_news_batch 承诺不抛，兜底
+            outcomes[idx] = ([], 0.0, e)
+    return outcomes, workers
+
+
+def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
+    """分批并发把所有候选的新闻标题发给 LLM，返回 ``{code: 研判}``。
+
+    每批最多 ``_NEWS_BATCH_SIZE`` 只，批内失败重试一次，批间并发（默认 2 路，
+    上限 4，``QT_NEWS_LLM_WORKERS`` 可配）。并发**不合并 prompt**：每批的
+    prompt 与串行实现逐字一致，输出语义不变。
+
+    某批彻底失败只丢那几只（沿用「无舆情」缺失语义），其余批照常返回；全部
+    失败返回空 dict，不向上抛异常（与串行实现一致）。结果按输入批次顺序合并，
+    与串行时的 dict 顺序完全相同。
     """
     if not candidates:
         return {}
@@ -584,31 +690,36 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
     if not blocks:
         return {}
 
-    result: dict[str, dict] = {}
-    failed_codes: list[str] = []
-
+    # 先按原顺序切批、建 prompt（与串行实现同一份代码），再决定怎么跑
+    batches: list[tuple[list[str], str]] = []
     for i in range(0, len(blocks), _NEWS_BATCH_SIZE):
         chunk = blocks[i:i + _NEWS_BATCH_SIZE]
         codes = [code for code, _ in chunk]
         prompt = _build_news_prompt([blk for _, blk in chunk], codes)
+        batches.append((codes, prompt))
 
-        items: list[dict] = []
-        for attempt in range(1, _NEWS_BATCH_ATTEMPTS + 1):
-            try:
-                items = _parse_news_items(_call_news_llm(prompt))
-            except Exception as e:
-                logger.warning(
-                    "新闻批量研判调用失败（第 %d/%d 次，%d 只）: %s",
-                    attempt, _NEWS_BATCH_ATTEMPTS, len(codes), e)
-                items = []
-            if items:
-                break
-            logger.warning(
-                "新闻批量研判解析为空（第 %d/%d 次，%d 只：%s）",
-                attempt, _NEWS_BATCH_ATTEMPTS, len(codes), ",".join(codes))
+    workers = _resolve_news_llm_workers(len(batches))
+    started = time.perf_counter()
 
+    if len(batches) == 1 or workers <= 1:
+        # 单批没有可并发的对象：不建线程池，别为它付线程启动/切换的钱
+        concurrency = 1
+        outcomes = [_assess_news_batch(codes, prompt) for codes, prompt in batches]
+    else:
+        outcomes, concurrency = _run_news_batches_concurrently(batches, workers)
+
+    wall = time.perf_counter() - started
+    result: dict[str, dict] = {}
+    failed_codes: list[str] = []
+    failed_batches: list[tuple[list[str], Exception | None]] = []
+    batch_elapsed: list[float] = []
+
+    # 按批次顺序合并：并发完成顺序不定，但这里的顺序与串行实现一致
+    for (codes, _prompt), (items, elapsed, error) in zip(batches, outcomes):
+        batch_elapsed.append(elapsed)
         if not items:
             failed_codes.extend(codes)
+            failed_batches.append((codes, error))
             continue
 
         for item in items:
@@ -620,6 +731,18 @@ def llm_batch_news_assessment(candidates: list[dict]) -> dict[str, dict]:
                 "risk_flag": bool(item.get("risk_flag", False)),
                 "summary": str(item.get("summary", ""))[:60],
             }
+
+    for codes, error in failed_batches:
+        if error is not None:
+            logger.warning(
+                "新闻批量研判失败（%d 只：%s），按无舆情处理: %s: %s",
+                len(codes), ",".join(codes[:10]),
+                type(error).__name__, str(error)[:200])
+
+    logger.info(
+        "新闻批量评估：批次=%d 并发=%d 墙钟=%.1fs 单批=%ss 失败=%d",
+        len(batches), concurrency, wall,
+        "/".join(f"{d:.1f}" for d in batch_elapsed), len(failed_batches))
 
     if failed_codes:
         logger.warning(

@@ -20,6 +20,10 @@ _BENCHMARK_SYMBOL = "IDX000300"
 # 10 天能容下周末+短假，但挡得住「基准历史缺一大段」这种数量级的错位。
 _BENCHMARK_ALIGN_DAYS = 10
 
+# 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
+# 回测单测一个进程会建几十个引擎，不能让快照记录把测试拖成几分钟。
+_snapshot_db_missing = False
+
 
 def _days_between(start: str, end: str) -> int | None:
     """两个 ISO 日期相差的自然日（end - start）；解析不了返回 None。"""
@@ -120,6 +124,8 @@ class BacktestEngine:
         # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
         # 看起来「正常选股」，实际买的是没有数据支撑的票 —— 必须让它可见。
         self.skipped_no_data: int = 0
+        # 数据版本快照的缓存：一次回测只查一次库（见 _data_snapshot）。
+        self._data_snapshot_cache: dict | None = None
         # 因「缓存帧没覆盖到成交日、取不到开盘/收盘价」而被跳过的委托笔数。
         # `_get_cached_price` 现在拒绝用「帧末日价」冒充未来某天（2026-11-04），
         # 于是 T+1 成交偶尔会真的取不到价；跳过是对的（宁可不动，不能拿错价成交），
@@ -526,6 +532,53 @@ class BacktestEngine:
         except Exception:
             return 0
 
+    def _data_snapshot(self) -> dict | None:
+        """记录这轮回测读到的日线数据版本（只读、最多查一次、失败返回 None）。
+
+        为什么需要它：2026-11-04 15:25 那次全量日线刷新重写了约 32 万条文档，
+        同一窗口的同一条命令因此从 `+16.51%` 跑到 `+8.24%` —— 两次都「算对了」，
+        差的是数据版本。回测读数不带数据快照，事后就无法回答「这个数是什么时候的
+        库算出来的」，也没法判断两次对比是否同源。
+
+        `max_updated_at` 是库里该池最新的写入时间（最贴近「数据版本」的代理量），
+        `docs` 是池内文档总数（能看出有没有被大批删改）。任何异常都不影响回测
+        本身：拿不到就记 None，绝不让快照查询把一次回测拖失败。
+        """
+        if self._data_snapshot_cache is not None:
+            return self._data_snapshot_cache
+        global _snapshot_db_missing
+        if _snapshot_db_missing:
+            return None
+        codes = [str(c).strip() for c in self.universe if str(c).strip()]
+        if not codes:
+            self._data_snapshot_cache = None
+            return None
+        try:
+            from backend.engine import bar_store
+
+            coll = bar_store._coll()
+            if coll is None:
+                # 进程内记住「没有库」：get_db() 每次都要走 5s 的 serverSelection
+                # 超时，而回测单测通常会建几十个引擎。只在真实不可用时记一次。
+                _snapshot_db_missing = True
+                self._data_snapshot_cache = None
+                return None
+            latest = coll.find_one(
+                {"code": {"$in": codes}},
+                {"updated_at": 1, "_id": 0},
+                sort=[("updated_at", -1)],
+            )
+            total = coll.count_documents({"code": {"$in": codes}})
+            snapshot = {
+                "max_updated_at": (latest or {}).get("updated_at"),
+                "docs": int(total),
+                "codes": len(codes),
+            }
+        except Exception:  # noqa: BLE001 - 快照只是旁路信息
+            snapshot = None
+        self._data_snapshot_cache = snapshot
+        return snapshot
+
     def _build_result(self, status: str, error: str | None = None) -> dict:
         metrics = self._calc_metrics() if status == "done" else {}
         # 这两个字段与 status 无关地挂上：错误/空曲线时 metrics 是 {}，前端读
@@ -535,6 +588,8 @@ class BacktestEngine:
         # 宁可少成交一笔，也不能用上一窗口帧尾的价格冒充成交价。
         metrics["skipped_no_price"] = self.skipped_no_price
         metrics["exit_reasons"] = self._count_exit_reasons()
+        # 数据版本：同一份参数换一版日线就可能跑出不同的收益，读数必须能追溯。
+        metrics["data_snapshot"] = self._data_snapshot()
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
             # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积
