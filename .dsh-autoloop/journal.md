@@ -3866,3 +3866,47 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
    就说明评分没提供 alpha，后续精力应转向「回撤控制 / 仓位管理」而不是继续调因子。
 2. （B）等一两个交易日的数据后看 `news_assess` / `candidate_review` / `email_digest`
    在成本报表里的占比，确认「选股最贵的一步」到底多少钱。
+
+## 第 33 轮 · test（2026-11-04 17:18–17:26）
+
+**1. 三个新 scene 全部落到台账（真实调用，不是 mock）**
+
+| scene | 触发方式 | n | 延迟 | token | token_source |
+|---|---|---|---|---|---|
+| `news_assess` | 真跑 `run_screening("sim")` | 2 | 19.1s | 3,647 | `None`（字符估算） |
+| `candidate_review` | 直接调 `_llm_multi_round_review(rows, comp, "sim", 2, 2)` | 1 | 15.5s | 1,487 | `provider` |
+| `email_digest` | 直接调 `_llm_html([], [], "sim", "模拟盘", "2026-11-04")` | 1 | 30.3s | 3,284 | `provider` |
+
+`/api/llm/usage?days=1` 的 `by_scene` 现在五类齐全（`ab_fast_quick` / `deep_signal` /
+`news_assess` / `candidate_review` / `email_digest`），`deep_budget` 仍在。
+
+**2. 成本画像（今天，含实验流量）**
+
+`deep_signal` 12 次 267,572 token ≈ ¥1.07；`ab_fast_quick`（A/B 实验）32 次 30,082；
+`news_assess` 3,647；`candidate_review` 1,487；`email_digest` 3,284。
+**选股链路一轮的 LLM 成本约 1.8k token（几分钱），28–30s 是延迟问题而不是钱的问题** ——
+之前把它当「最贵的一步」只对时间成立，对成本不成立。
+
+**3. 发现的一处不一致**
+
+`news_assess` 的 `token_source` 是 `None`（字符估算），而 `candidate_review` /
+`email_digest` 是 `provider` —— 后两条会从 `response.usage_metadata` 取真实 token，
+新闻那条只传了字符数。网关在别的场景明明会回 usage_metadata，所以这是实现遗漏，
+不是网关限制。下轮补上（顺手把 `deep_cost_report` 默认只看 `deep_signal` 的口径也
+扩成可看全部 scene）。
+
+**4. 验证方式与踩坑**
+
+- 直接调内部函数做探针时，参数签名要现读：`_llm_multi_round_review(rows, comparison,
+  mode, valid_rounds, requested_rounds)`、`_llm_html(actionable, all_sigs, mode,
+  mode_label, today, scope=None, regime=None)`。第一次按旧印象传参会 `TypeError`。
+- `/api/llm/usage` 用 `curl | python3 -c` 时，内联 JSON 解析的引号在 Windows ssh
+  一层会被拆坏；改成「curl 落文件 + heredoc 解析」才稳。
+- 探针调用 `email_digest` 一次花了 30.3s、生成 5.2k 字符 HTML —— 邮件生成是
+  「输入小、输出大」的典型，按 token 计费时 completion 才是大头（2,789 / 3,284）。
+
+**下一轮优先级**
+1. （B）`news_assess` 补 `usage_metadata` 提取，统一 token_source 口径；`deep_cost_report`
+   支持全 scene（或 `--scene all`），让「一轮选股多少钱」一眼可见。
+2. （A）同池「按分数选 vs 随机选」对照实验（同退出、同仓位、固定种子多次抽样取中位），
+   回答评分到底有没有信息量 —— 这是决定后续投不投精力调因子的分水岭。
