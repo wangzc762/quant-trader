@@ -3362,3 +3362,36 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 2. 深度分析 111k token/次 → 接成本上限/熔断与「每天最多 N 次」。
 3. A/B 扩到 30+ 个含实时新闻的点。
 4. `stream()/astream()` 不在 meter 覆盖内，上游改动时复查。
+
+
+## 第 21 轮 · 2026-11-04 13:57–14:05 · test（验证第 20 轮的三处改动）
+
+**环境**：生产 `quant-scheduler` 已跑 `16eef8f`（代码）+ 本地 `1e2fcea`（文档），`/health/ready=200`。
+
+**1. 容器全量**：首次 `Ran 3094 tests / 1 failure`——`test_suite_integrity` 抓到 `_TmpDirCase` 在 `test_ab_calibration.py` 与 `test_ab_system_prompt.py` 重名。改名 `_AbPromptTempDirCase` 后重跑 **`Ran 3095 tests in 167.581s / OK (skipped=24)`**。
+
+**2. meter 生命周期（容器内直测）**
+- `inner patch: True`（进入后 `ChatOpenAI._generate` 已替换）；`restored: True`（退出后 `is` 原函数）。
+- 嵌套：`nested same: False`（两层的 usage dict 不同对象，计数共享进程级计数器），退出后 `restored2: True`。
+- 异常路径：`with _deep_token_meter(): raise RuntimeError` → `exception path restored: True`。
+- `_deep_usage_payload({"calls":0,...})` → `None`；`{"calls":3,"prompt_tokens":10,"completion_tokens":5}` → 原样返回。
+
+**3. 隔离**：`token_usage` 里带 `usage_source="provider:meter"` 的文档 **1 条**（就是那唯一一次真机深度分析）；`quick_analysis` 最新文档没有 `usage_source`/`meter_calls`（`find_one` 返回 None 是因为窗口内没有 quick 文档，计数比对口径仍成立——meter 只在 propagate 期间开）。
+
+**4. 报表 runtime**
+- `--days 1 --json` 顶层 11 个键含 `token_source_mix` / `stage_shares` / `estimate_warning`；mix 实测 `deep_signal {unknown: 8, estimate: 2, provider: 1}`、`ab_fast_quick {unknown: 74}`；stages `{n: 3, agents share 95.2%}`；`estimate_warning=None`（deep 里 estimate 2/11=18% < 50%，符合预期不告警）。
+- 文本报表 deep 段已按 provider 记录切成「其中 1 次按模型回传的真实 usage 计入」，不再一律说「只计报告长度」。
+
+**5. 失败路径**：`ab_system_prompt --orders /app/data/nope.json` → `rc=2`，stderr `[fatal] 读不了 orders 文件 ...: [Errno 2]`；`--dry-run` 不读 LLM 配置、`rc=0`。
+
+**6. 真实 A/B（4 点）**：full 1,518.8 字符 / 5,964ms / conf 0.600；compact 1,227.8（−19.2%）/ 3,286ms（−45%）/ conf 0.568；一致 3/4，`600016` 从「买入 0.60」变「持有 0.58」（压阈值）。
+
+**结论**
+- 第 20 轮三处改动全部真机可用；meter 只在 propagate 期间存在、异常/嵌套都还原，没有污染 quick 记账。
+- 深度分析的单次真实成本坐实为 **111,057 token / 349s**，这是下一轮最该处理的风险（成本与超时）。
+
+**下一轮优先级（交给 analyze）**
+1. **深度分析成本/时长闸门**：111k token、350s/次；需要「每轮盘前最多 N 次」「单次预算上限」「超时熔断」的可配置实现与真机读数（当前 `deep_signal` 无任何上限）。
+2. `llm_usage.record` 增 `token_source` 参数，让库里直接出现 `provider:meter`（现在是 `provider` + `extra.usage_source`）。
+3. A/B 扩到 30+ 个含实时新闻的点，再判 preamble 去留。
+4. meter 只覆盖 `_generate/_agenerate`；若 TA 改用 `stream/astream`，要扩到 `_stream/_astream`。
