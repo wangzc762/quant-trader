@@ -39,6 +39,22 @@
   n=0 返回 ``None``（不是 0 —— 「没有延迟样本」和「延迟 0 ms」必须能区分）。
 - 分段占比 = **逐条** ``该段字符 / prompt_chars`` 的算术平均，不是「总和相除」：
   每条调用的权重相同，才回答得了「一次典型调用里这一段占多少」。
+- ``token_source`` 是 ``record(usage=...)`` 的自我声明：只有 provider 回传了
+  完整真实用量才写 ``"provider"``，其余写 ``"estimate"``（``record()`` 只在传了
+  ``usage`` / ``stages`` 时才写这个字段，见 ``llm_usage.py:405-408``）。**没有**
+  该字段的旧文档归 ``"unknown"`` —— 「没声明」和「声明了是估算」是两件事，
+  合并计数会把历史数据误读成估算。``provider*`` 前缀（如 ``provider:meter``）
+  一律按 provider 计。
+- ``stages`` 只有深度分析会写（``llm_usage.py:141`` 的 ``_as_stages``）：值为
+  ``None`` 的段**不写该键**（不是写 0），因为「没测到」和「测出来 0 ms」必须能
+  区分。所以阶段占比只认三段全是非负 int 的记录；把缺段补 0 会把「失败在数据
+  准备阶段」读成「agents / signal 很快」。
+- 阶段占比的分母是**三段 p50 之和**，不是「每条总耗时」的平均：报表回答的是
+  「一次典型调用里时间花在哪三段」。p50 先各自保留 1 位再相除，JSON 里的数
+  可以手算复核；三段 p50 全 0 时占比全 0（不除零）。
+- "estimate 占比过高" 的告警门槛：某 scene 的 ``estimate`` 记录占该 scene 全部
+  记录 **≥50%** 且样本 **≥3** 条。两条里两条估算只是「样本太少」，不该打扰人；
+  告警句放在文本报表最后一行，无告警时整份报表不出现「告警」二字。
 
 跑法
 ----
@@ -49,9 +65,17 @@
     python -X utf8 -m backend.scripts.llm_usage_report --quiet
 
 ``--json`` 顶层键：``generated_at`` / ``days`` / ``window`` / ``scene_filter`` /
-``summary`` / ``scenes`` / ``sections`` / ``deep_signal``。其中 ``deep_signal``
+``summary`` / ``scenes`` / ``sections`` / ``deep_signal`` /
+``token_source_mix`` / ``stage_shares`` / ``estimate_warning``（无告警为
+``None``）。其中 ``deep_signal``
 就是 ``deep_signal_section()`` 的返回值（调用数 / 成功失败 / 失败原因分布 /
 延迟分位 / 最近失败明细），``--deep-only`` 只打印这一段。
+
+新增的三块里，``token_source_mix`` 与 ``stage_shares`` 是逐 scene 的表，
+和 ``scenes`` / ``sections`` 一样受 ``--scene`` 过滤；``estimate_warning`` 由
+过滤后的那份分布得出，保证告警说的 scene 一定能在报表里看到。``--deep-only``
+的**文本**仍然只有深度分析段（这个开关的语义就是「只看这一段」），但 ``--json``
+顶层照常含这三块 —— 它们只受 ``--days`` 窗口限制。
 
 退出码：0 成功（空库、``--deep-only`` 且 0 条 deep_signal 也算成功 ——
 「这段时间一次都没调用」本身就是结论）；
@@ -73,6 +97,7 @@ from backend.engine.llm_usage import (
     COLL,
     PROMPT_SECTION_KEYS,
     SHANGHAI,
+    STAGE_KEYS,
     UNKNOWN_GROUP,
 )
 
@@ -94,11 +119,24 @@ DEEP_ZERO_NOTE = "深度分析：0 条记录（今天是否真的跑过？失败
 ERROR_KIND_MAX_CHARS = 40
 # 失败明细最多列 10 条：先取最近 10 条，再按 ts 升序返回（见 deep_signal_section）。
 DEEP_FAILURE_LIMIT = 10
+# token_source 的三个展示桶。原值理论上只有 "estimate" / "provider"，但历史与
+# 外部写入方可能出现 "provider:meter" 这类带后缀的来源名：报表按桶计数才不会被
+# 十几个来源名撑爆，精确分布仍可从 --json 的 token_source_mix 还原。
+TOKEN_SOURCE_UNKNOWN = "unknown"
+TOKEN_SOURCE_ESTIMATE = "estimate"
+TOKEN_SOURCE_PROVIDER_PREFIX = "provider"
+TOKEN_SOURCE_BUCKETS = ("estimate", "provider", "other")
+# 「estimate 占比过高」的两个门槛：≥50% 且样本 ≥3 条。两条里两条估算只是
+# 「样本太少」，告警会被当成噪音；见 estimate_warning。
+ESTIMATE_MIN_SHARE = 0.5
+ESTIMATE_MIN_N = 3
+# 阶段占比只认这三段（顺序即展示顺序），与 llm_usage.STAGE_KEYS 同源。
+STAGE_LABELS = {"data_ms": "data", "agents_ms": "agents", "signal_ms": "signal"}
 # 只取统计要用的字段：多余字段（extra / _id）不拉，减少网络与内存。
 _PROJECTION = {key: 1 for key in (
     "model", "scene", "latency_ms", "prompt_chars", "completion_chars",
     "prompt_tokens", "completion_tokens", "total_tokens", "ok", "error",
-    "created_at", "prompt_sections",
+    "created_at", "prompt_sections", "token_source", "stages",
 )}
 _PROJECTION["_id"] = 0
 
@@ -569,6 +607,166 @@ def deep_signal_section(docs: list[dict]) -> dict:
     }
 
 
+# ── 纯函数：token 来源 / 阶段占比 / estimate 告警 ───────────────────────────
+
+def _token_source_of(doc: dict) -> str:
+    """``token_source`` 的原始值；缺失 / 空白一律归 ``"unknown"``。
+
+    只 ``strip`` 不改大小写：报表要如实反映写入方写下的名字（``ESTIMATE``
+    与 ``estimate`` 是两个桶），归类判断交给 ``_token_source_bucket``。
+    """
+    source = _text(doc.get("token_source")).strip()
+    return source or TOKEN_SOURCE_UNKNOWN
+
+
+def _token_source_bucket(source) -> str:
+    """把来源名归成 ``estimate`` / ``provider`` / ``other``（忽略大小写）。
+
+    ``provider*`` 前缀都算 provider：真实用量可能由网关以 ``provider:meter``
+    这类名字回传（见模块 docstring）；``unknown`` 落 ``other`` —— 把「没声明」
+    算成 estimate 会让历史文档整体误报。
+    """
+    name = _text(source).strip().lower()
+    if name == TOKEN_SOURCE_ESTIMATE:
+        return TOKEN_SOURCE_ESTIMATE
+    if name.startswith(TOKEN_SOURCE_PROVIDER_PREFIX):
+        return TOKEN_SOURCE_PROVIDER_PREFIX
+    return "other"
+
+
+def token_source_mix(docs) -> dict[str, dict[str, int]]:
+    """按 scene → ``{token_source: 次数}`` 统计 token 数的来源分布。
+
+    Args:
+        docs: 原始 ``token_usage`` 文档（可含非 dict 元素，会被跳过）。
+
+    Returns:
+        ``{scene: {来源名: 次数}}``：scene 名升序；同一 scene 内按次数降序、
+        次数相同按来源名升序 —— 输出稳定，文本报表与 JSON 可以直接 diff。
+        空输入 / 全是坏元素时返回 ``{}``（不是 ``{"(unknown)": ...}``）。
+
+    缺失 ``token_source``（旧文档）记在 ``"unknown"`` 下，**不**并进
+    ``"estimate"``：前者是「没声明」，后者是「声明了按字符估算」，
+    混为一谈会让「estimate 占比」这个告警指标失真。
+    """
+    groups: dict[str, dict[str, int]] = {}
+    for doc in docs or ():
+        if not isinstance(doc, dict):
+            continue
+        counts = groups.setdefault(_scene_name(doc), {})
+        source = _token_source_of(doc)
+        counts[source] = counts.get(source, 0) + 1
+    return {
+        scene: dict(sorted(groups[scene].items(),
+                           key=lambda item: (-item[1], item[0])))
+        for scene in sorted(groups)
+    }
+
+
+def _stage_ms(doc: dict) -> dict | None:
+    """取一条文档的三段耗时；任何一段缺失 / 不是非负 int 都返回 ``None``。
+
+    ``record()`` 的 ``_as_stages`` 会把值为 ``None`` 的段整个键丢掉，所以
+    「缺键」= 那一段确实没测到（例如深度分析挂在数据准备阶段），不能补 0 ——
+    补 0 等于宣称「agents 用了 0 ms」，会把失败读成极快。
+    """
+    value = doc.get("stages")
+    if not isinstance(value, dict):
+        return None
+    stages = {}
+    for key in STAGE_KEYS:
+        number = value.get(key)
+        # bool 是 int 的子类：True 当 1 ms 会把占比悄悄带偏。
+        if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+            return None
+        stages[key] = number
+    return stages
+
+
+def stage_shares(docs) -> dict[str, dict]:
+    """按 scene 汇总 ``stages`` 三段的 p50 与占比（data / agents / signal）。
+
+    只统计三段都是非负 int 的记录（见 ``_stage_ms``）；``n`` 是真正参与计算的
+    记录数，不是该 scene 的调用数。
+
+    Returns:
+        ``{scene: {"n", "data_ms": {"p50", "share_pct"},
+        "agents_ms": {...}, "signal_ms": {...}}}``：scene 名升序，段键顺序固定为
+        ``STAGE_KEYS``。没有可用记录时 ``{}``（而不是三段全 0 —— 报表据此打
+        ``-``，区分「没记录」和「记录里是 0 ms」）。
+
+    ``share_pct`` = 该段 p50 / 三段 p50 之和 × 100，保留 1 位小数；p50 先各自
+    保留 1 位再求和，所以 JSON 里的数可以手算复核。三段 p50 之和为 0 时
+    ``share_pct`` 全为 ``0.0``（不除零）。依次算下来三段之和与 100 的偏差
+    只来自各自的四舍五入（≤0.15）。
+    """
+    groups: dict[str, list[dict]] = {}
+    for doc in docs or ():
+        if not isinstance(doc, dict):
+            continue
+        stages = _stage_ms(doc)
+        if stages is None:
+            continue
+        groups.setdefault(_scene_name(doc), []).append(stages)
+    out: dict[str, dict] = {}
+    for scene in sorted(groups):
+        rows = groups[scene]
+        p50 = {key: _round1(_percentile([row[key] for row in rows], 0.50))
+               for key in STAGE_KEYS}
+        total = sum(p50.values())
+        out[scene] = {"n": len(rows)}
+        for key in STAGE_KEYS:
+            out[scene][key] = {
+                "p50": p50[key],
+                "share_pct": (round(p50[key] / total * 100, 1)
+                              if total > 0 else 0.0),
+            }
+    return out
+
+
+def estimate_warning(mix) -> str | None:
+    """estimate 占比过高的中文告警；没有触发的 scene 时 ``None``。
+
+    判定（``mix`` 即 ``token_source_mix`` 的返回值）：某 scene 的 ``estimate``
+    记录数占该 scene 全部记录 **≥50%**（``ESTIMATE_MIN_SHARE``）且总记录
+    **≥3** 条（``ESTIMATE_MIN_N``）。两个条件都必要 —— 2 条里 2 条是估算只是
+    样本太少，2/3 才是「口径已经以估算为主」。
+
+    只有 ``estimate`` 桶算数：``provider*``（真实用量）与 ``unknown``
+    （旧文档没声明）都不参与分子。多个 scene 同时触发时合成一句，按占比
+    降序、scene 名升序排列；全部不触发返回 ``None``（不是空串）。
+    """
+    if not isinstance(mix, dict):
+        return None
+    hits: list[tuple[str, float, int, int]] = []
+    for scene in sorted(mix):
+        counts = mix[scene]
+        if not isinstance(counts, dict):
+            continue
+        total = 0
+        estimate = 0
+        for source, value in counts.items():
+            number = max(0, _as_int(value))
+            total += number
+            if _token_source_bucket(source) == TOKEN_SOURCE_ESTIMATE:
+                estimate += number
+        # total < 3 时连门槛样本都不够，也顺带避开除零。
+        if total < ESTIMATE_MIN_N:
+            continue
+        ratio = estimate / total
+        if ratio >= ESTIMATE_MIN_SHARE:
+            hits.append((scene, ratio, estimate, total))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: (-item[1], item[0]))
+    parts = "、".join(
+        f"scene={_text(scene) or UNKNOWN_GROUP} 的 estimate 占比 "
+        f"{ratio * 100:.1f}%（{estimate}/{total} 条）"
+        for scene, ratio, estimate, total in hits)
+    return (f"告警：{parts}≥ {ESTIMATE_MIN_SHARE * 100:.0f}%，"
+            f"token 用量主要来自字符估算，成本口径可能偏低")
+
+
 # ── 渲染 ────────────────────────────────────────────────────────────────────
 
 def _display_width(text: str) -> int:
@@ -689,7 +887,58 @@ def _deep_signal_lines(section: dict) -> list[str]:
     ]
 
 
-def render(summary, details, sections, days, deep_signal=None) -> list[str]:
+def _token_source_lines(mix) -> list[str]:
+    """``token_source 分布`` 段：每个 scene 一行 estimate / provider / other。
+
+    空数据只打一行 ``-``（与 ``sections`` 段「说清哪一层为空」同思路，但不
+    逐 scene 编造 0 行）。来源按桶合并，``provider:meter`` 这类前缀变体都进
+    ``provider=``。
+    """
+    lines = ["token_source 分布（estimate=字符估算 / provider=真实回传）："]
+    if not isinstance(mix, dict):
+        mix = {}
+    rows = []
+    for scene in sorted(mix):
+        counts = mix[scene] if isinstance(mix.get(scene), dict) else {}
+        tallies = {bucket: 0 for bucket in TOKEN_SOURCE_BUCKETS}
+        for source, value in counts.items():
+            tallies[_token_source_bucket(source)] += max(0, _as_int(value))
+        rows.append(f"  {scene}  estimate={tallies['estimate']:,}"
+                    f" provider={tallies['provider']:,}"
+                    f" other={tallies['other']:,}")
+    lines.extend(rows or ["  -"])
+    return lines
+
+
+def _stage_share_lines(shares) -> list[str]:
+    """``阶段占比`` 段：每个 scene 一行 ``data …% / agents …% / signal …%  n=…``。
+
+    空数据只打一行 ``-``：`stages` 只有深度分析才有，别的 scene 没有这一段
+    数据是正常的，逐 scene 打 0% 会被误读成「这三段不耗时」。
+    """
+    lines = ["阶段占比（p50 耗时，data / agents / signal）："]
+    if not isinstance(shares, dict):
+        shares = {}
+    rows = []
+    for scene in sorted(shares):
+        row = shares[scene] if isinstance(shares.get(scene), dict) else {}
+        pieces = []
+        for key in STAGE_KEYS:
+            item = row.get(key)
+            pct = (_as_num(item.get("share_pct"))
+                   if isinstance(item, dict) else None)
+            label = STAGE_LABELS.get(key, key)
+            pieces.append(f"{label} {pct:.1f}%" if pct is not None
+                          else f"{label} —")
+        rows.append(f"  {scene}  {' / '.join(pieces)}"
+                    f"  n={_as_int(row.get('n')):,}")
+    lines.extend(rows or ["  -"])
+    return lines
+
+
+def render(summary, details, sections, days, deep_signal=None,
+           token_source_mix=None, stage_shares=None,
+           estimate_warning=None) -> list[str]:
     """把汇总 / 明细 / 分段拼成人类可读文本（可直接逐行 print）。
 
     Args:
@@ -701,6 +950,11 @@ def render(summary, details, sections, days, deep_signal=None) -> list[str]:
         deep_signal: ``deep_signal_section()`` 的返回值。缺省（``None``）时退化成
             只有计数的版本（兼容旧调用方；分位与失败原因留空）。``--deep-only``
             用的是同一个渲染函数，避免两处口径漂移。
+        token_source_mix: ``token_source_mix()`` 的返回值；缺省打 ``-``。
+        stage_shares: ``stage_shares()`` 的返回值；缺省打 ``-``。
+        estimate_warning: ``estimate_warning(mix)`` 的返回值；非空时**追加在
+            最后一行**（它是整份报表的结论，不是某一段的注脚），空 / ``None``
+            时报表里不会出现「告警」二字。
 
     Returns:
         行列表，不含换行符；每行已去掉尾部填充空格。
@@ -771,6 +1025,11 @@ def render(summary, details, sections, days, deep_signal=None) -> list[str]:
     else:
         lines.append("  （窗口内没有匹配的调用记录）")
 
+    # token 从哪来（estimate / provider）与深度分析三段耗时：都是数据质量证据，
+    # 逐 scene 摊开才看得出「某个 scene 的成本其实全是猜的」。
+    lines.extend(_token_source_lines(token_source_mix))
+    lines.extend(_stage_share_lines(stage_shares))
+
     if sections:
         scope = f"scene={scene_filter} 中" if scene_filter else "全体"
         body = " / ".join(
@@ -781,6 +1040,11 @@ def render(summary, details, sections, days, deep_signal=None) -> list[str]:
         # 空的时候必须说清是哪一层为空：--scene 过滤出的空，不等于整个窗口没记。
         scope = f"scene={scene_filter} 中" if scene_filter else "窗口内"
         lines.append(f"分段占比：{scope}没有带 prompt_sections 的记录")
+
+    # 告警放在最后一行：它是对整份报表的结论，不该夹在某一段中间被读漏。
+    warning = _text(estimate_warning).strip()
+    if warning:
+        lines.append(warning)
 
     return [line.rstrip() for line in lines]
 
@@ -906,6 +1170,10 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("窗口内没有 scene=%s 的调用记录", scene_filter)
     details = scene_detail(selected)
     sections = sections_share(selected)
+    # 与 scenes / sections 同口径：这三块都是逐 scene 的表，跟着 --scene 一起收窄。
+    source_mix = token_source_mix(selected)
+    stage_rows = stage_shares(selected)
+    warning = estimate_warning(source_mix)
 
     payload = {
         "generated_at": _iso_local(now),
@@ -917,6 +1185,9 @@ def main(argv: list[str] | None = None) -> int:
         "scenes": details,
         "sections": sections,
         "deep_signal": deep_signal,
+        "token_source_mix": source_mix,
+        "stage_shares": stage_rows,
+        "estimate_warning": warning,
     }
 
     # 先写 JSON 再打报表：写失败时 stdout 保持干净，不会出现「报表有了、
@@ -930,6 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.deep_only:
         # 只看深度分析：不打印总览 / 明细，也不打 quiet 那一行。
         # 0 条记录照样退出 0 —— 「今天没跑过」是需要被看见的结论，不是错误。
+        # token_source / 阶段占比 / 告警这三块不在这里重复打印（这个开关的语义
+        # 就是「只看这一段」），但它们已经写进上面的 --json 顶层了。
         for line in _deep_signal_lines(deep_signal):
             print(line)
         return 0
@@ -938,7 +1211,10 @@ def main(argv: list[str] | None = None) -> int:
         print(summary_line(summary, days))
     else:
         for line in render(summary, details, sections, days,
-                           deep_signal=deep_signal):
+                           deep_signal=deep_signal,
+                           token_source_mix=source_mix,
+                           stage_shares=stage_rows,
+                           estimate_warning=warning):
             print(line)
         if args.json:
             print(f"JSON 已写入 {args.json}")

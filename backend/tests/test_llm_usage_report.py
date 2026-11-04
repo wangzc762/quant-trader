@@ -31,8 +31,13 @@ def _sections(**values):
 def _doc(scene="quick_analysis", latency=800, prompt_chars=2000,
          out_chars=400, prompt_tokens=None, out_tokens=None, ok=True,
          error=None, created_at="2026-11-03T09:00:00.000+00:00",
-         sections=None, model="deepseek-chat"):
-    """一条 ``token_usage`` 文档，字段名与 ``llm_usage.record()`` 写入的一致。"""
+         sections=None, model="deepseek-chat", token_source=None,
+         stages=None):
+    """一条 ``token_usage`` 文档，字段名与 ``llm_usage.record()`` 写入的一致。
+
+    ``token_source`` / ``stages`` 同为 ``None`` 时**不写**这两个键：``record()``
+    只在传了 ``usage`` / ``stages`` 时才写，旧文档就是缺字段的形状。
+    """
     doc = {
         "model": model,
         "scene": scene,
@@ -50,6 +55,10 @@ def _doc(scene="quick_analysis", latency=800, prompt_chars=2000,
         doc["total_tokens"] = (prompt_tokens or 0) + out_tokens
     if sections is not None:
         doc["prompt_sections"] = sections
+    if token_source is not None:
+        doc["token_source"] = token_source
+    if stages is not None:
+        doc["stages"] = stages
     return doc
 
 
@@ -467,6 +476,182 @@ class LlmUsageDeepSignalTest(unittest.TestCase):
         self.assertEqual(items[0]["model"], "deepseek-chat")
 
 
+class LlmUsageTokenSourceMixTest(unittest.TestCase):
+    """``token_source_mix``：token 数到底来自真实回传还是字符估算。"""
+
+    def test_empty_input_is_empty_dict(self):
+        self.assertEqual(report.token_source_mix([]), {})
+        # 防御性：None / 非 dict 元素不该抛，也不该造出某个 scene 的 0 行。
+        self.assertEqual(report.token_source_mix(None), {})
+        self.assertEqual(report.token_source_mix([None, "x", 1]), {})
+
+    def test_counts_by_scene_and_source(self):
+        docs = [
+            _doc(scene="deep_signal", token_source="estimate"),
+            _doc(scene="deep_signal", token_source="estimate"),
+            _doc(scene="deep_signal", token_source="provider"),
+        ]
+        self.assertEqual(report.token_source_mix(docs),
+                         {"deep_signal": {"estimate": 2, "provider": 1}})
+
+    def test_missing_or_blank_source_is_unknown(self):
+        # record() 只在传了 usage / stages 时才写这个字段：旧文档就是缺键。
+        docs = [_doc(scene="a"), _doc(scene="a", token_source=""),
+                _doc(scene="a", token_source="   ")]
+        self.assertEqual(report.token_source_mix(docs), {"a": {"unknown": 3}})
+
+    def test_empty_scene_name_goes_to_unknown_group(self):
+        docs = [_doc(scene="", token_source="estimate")]
+        self.assertEqual(report.token_source_mix(docs),
+                         {"(unknown)": {"estimate": 1}})
+
+    def test_scene_names_ascending(self):
+        docs = [_doc(scene=name, token_source="estimate")
+                for name in ("z_scene", "a_scene", "m_scene")]
+        self.assertEqual(list(report.token_source_mix(docs)),
+                         ["a_scene", "m_scene", "z_scene"])
+
+    def test_sources_count_desc_then_name(self):
+        docs = [_doc(scene="s", token_source=source) for source in
+                ("provider:meter", "unknown", "estimate", "estimate")]
+        # estimate 2 次在前；并列的 provider:meter / unknown 按名字升序。
+        self.assertEqual(list(report.token_source_mix(docs)["s"]),
+                         ["estimate", "provider:meter", "unknown"])
+
+
+class LlmUsageStageSharesTest(unittest.TestCase):
+    """``stage_shares``：深度分析 data / agents / signal 三段各占多少。"""
+
+    def test_empty_and_no_stages_is_empty_dict(self):
+        self.assertEqual(report.stage_shares([]), {})
+        self.assertEqual(report.stage_shares(None), {})
+        # 只有 deep_signal 才写 stages，别的 scene 没这个字段是正常的。
+        self.assertEqual(report.stage_shares([_doc(), _doc(scene="fast_quick")]),
+                         {})
+
+    def test_p50_and_share_hand_computed(self):
+        docs = [
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 100, "agents_ms": 800, "signal_ms": 100}),
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 300, "agents_ms": 600, "signal_ms": 100}),
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 200, "agents_ms": 900, "signal_ms": 0}),
+        ]
+        row = report.stage_shares(docs)["deep_signal"]
+        # 升序后取中位：data [100,200,300]→200，agents [600,800,900]→800，
+        # signal [0,100,100]→100；合计 1100。
+        self.assertEqual(row["n"], 3)
+        self.assertEqual(row["data_ms"], {"p50": 200.0, "share_pct": 18.2})
+        self.assertEqual(row["agents_ms"], {"p50": 800.0, "share_pct": 72.7})
+        self.assertEqual(row["signal_ms"], {"p50": 100.0, "share_pct": 9.1})
+
+    def test_shares_add_up_to_hundred(self):
+        docs = [_doc(scene="deep_signal",
+                     stages={"data_ms": 100, "agents_ms": 100,
+                             "signal_ms": 100}) for _ in range(3)]
+        row = report.stage_shares(docs)["deep_signal"]
+        # 33.3 × 3 = 99.9，只差各自的四舍五入。
+        self.assertAlmostEqual(sum(row[key]["share_pct"]
+                                   for key in report.STAGE_KEYS),
+                               100.0, delta=0.2)
+
+    def test_zero_stages_do_not_divide(self):
+        docs = [_doc(scene="deep_signal",
+                     stages={"data_ms": 0, "agents_ms": 0, "signal_ms": 0})]
+        row = report.stage_shares(docs)["deep_signal"]
+        self.assertEqual(row["n"], 1)
+        for key in report.STAGE_KEYS:
+            self.assertEqual(row[key], {"p50": 0.0, "share_pct": 0.0}, key)
+
+    def test_partial_or_invalid_stages_are_skipped(self):
+        docs = [
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 100, "agents_ms": 100}),        # 缺 signal
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 100, "agents_ms": 100,
+                         "signal_ms": None}),                        # 该段没测到
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 100, "agents_ms": 100,
+                         "signal_ms": -1}),                          # 负数
+            _doc(scene="deep_signal",
+                 stages={"data_ms": True, "agents_ms": 100,
+                         "signal_ms": 1}),                           # bool
+            _doc(scene="deep_signal",
+                 stages={"data_ms": "100", "agents_ms": 100,
+                         "signal_ms": 1}),                           # 字符串
+            _doc(scene="deep_signal", stages="nope"),                # 不是 dict
+            _doc(scene="deep_signal"),                               # 没有字段
+        ]
+        self.assertEqual(report.stage_shares(docs), {})
+
+    def test_answer_n_counts_only_valid_records(self):
+        docs = [
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 100, "agents_ms": 900, "signal_ms": 0}),
+            _doc(scene="deep_signal", stages={"data_ms": 100}),   # 不完整：跳过
+            _doc(scene="deep_signal",
+                 stages={"data_ms": 300, "agents_ms": 700, "signal_ms": 0}),
+        ]
+        row = report.stage_shares(docs)["deep_signal"]
+        self.assertEqual(row["n"], 2)
+        self.assertEqual(row["data_ms"]["p50"], 200.0)     # (100, 300) → 200
+        self.assertEqual(row["agents_ms"]["p50"], 800.0)
+        self.assertEqual(row["data_ms"]["share_pct"], 20.0)
+        self.assertEqual(row["agents_ms"]["share_pct"], 80.0)
+
+    def test_scene_names_ascending(self):
+        stages = {"data_ms": 1, "agents_ms": 1, "signal_ms": 1}
+        docs = [_doc(scene=name, stages=stages)
+                for name in ("z_scene", "a_scene")]
+        self.assertEqual(list(report.stage_shares(docs)),
+                         ["a_scene", "z_scene"])
+
+
+class LlmUsageEstimateWarningTest(unittest.TestCase):
+    """``estimate_warning``：estimate 占比过高的判定门槛。"""
+
+    def test_empty_mix_is_none(self):
+        self.assertIsNone(report.estimate_warning({}))
+        self.assertIsNone(report.estimate_warning(None))
+
+    def test_two_records_never_warn(self):
+        # 2/2 = 100%，但样本只有 2 条：只是「样本太少」，不是口径问题。
+        self.assertIsNone(report.estimate_warning({"s": {"estimate": 2}}))
+
+    def test_three_records_two_estimates_warn(self):
+        warning = report.estimate_warning(
+            {"deep_signal": {"estimate": 2, "provider": 1}})
+        self.assertIsNotNone(warning)
+        self.assertIn("告警", warning)
+        self.assertIn("scene=deep_signal", warning)
+        self.assertIn("66.7%", warning)      # 2/3，保留 1 位小数
+
+    def test_exactly_half_warns(self):
+        warning = report.estimate_warning({"s": {"estimate": 3, "provider": 3}})
+        self.assertIn("50.0%", warning)
+
+    def test_below_half_does_not_warn(self):
+        self.assertIsNone(report.estimate_warning(
+            {"s": {"estimate": 1, "provider": 2}}))
+
+    def test_provider_prefix_is_not_estimate(self):
+        # provider:meter 是真实用量，不能因为名字里带 "estimate" 之外的词就误判。
+        self.assertIsNone(report.estimate_warning({"s": {"provider:meter": 3}}))
+        self.assertIsNone(report.estimate_warning(
+            {"s": {"estimate": 1, "provider:meter": 2}}))
+
+    def test_unknown_is_not_estimate(self):
+        # 旧文档「没声明」≠「声明了是估算」，否则历史数据会整体误报。
+        self.assertIsNone(report.estimate_warning(
+            {"s": {"unknown": 4, "estimate": 1}}))
+
+    def test_multiple_scenes_sorted_by_ratio(self):
+        warning = report.estimate_warning(
+            {"b": {"estimate": 2, "provider": 2}, "a": {"estimate": 3}})
+        self.assertLess(warning.index("scene=a"), warning.index("scene=b"))
+
+
 class LlmUsageRenderTest(unittest.TestCase):
     def _summary(self, docs, scene_filter=""):
         summary = report.totals(docs)
@@ -579,6 +764,75 @@ class LlmUsageRenderTest(unittest.TestCase):
         lines = report.render(self._summary(docs), report.scene_detail(docs),
                               report.sections_share(docs), 7)
         self.assertTrue(any(line.startswith("(unknown)") for line in lines))
+
+
+class LlmUsageNewSectionsRenderTest(unittest.TestCase):
+    """文本报表新增的两段与末尾告警行。"""
+
+    def _summary(self, docs, scene_filter=""):
+        summary = report.totals(docs)
+        summary["window"] = {
+            "days": 7,
+            "since": "2026-10-27T20:00:00+08:00",
+            "until": "2026-11-03T20:00:00+08:00",
+        }
+        summary["scene_filter"] = scene_filter
+        return summary
+
+    def _render(self, docs, **kwargs):
+        return report.render(self._summary(docs), report.scene_detail(docs),
+                             report.sections_share(docs), 7,
+                             deep_signal=report.deep_signal_section(docs),
+                             **kwargs)
+
+    def test_token_source_and_stage_sections(self):
+        stages = {"data_ms": 600, "agents_ms": 300, "signal_ms": 100}
+        docs = [_doc(scene="deep_signal", token_source="estimate",
+                     stages=stages) for _ in range(3)]
+        mix = report.token_source_mix(docs)
+        lines = self._render(docs, token_source_mix=mix,
+                             stage_shares=report.stage_shares(docs),
+                             estimate_warning=report.estimate_warning(mix))
+        text = "\n".join(lines)
+        self.assertIn("token_source 分布", text)
+        self.assertIn("  deep_signal  estimate=3 provider=0 other=0", text)
+        self.assertIn("阶段占比", text)
+        self.assertIn("data 60.0% / agents 30.0% / signal 10.0%", text)
+        self.assertIn("n=3", text)
+        # 告警必须落在最后一行，且只在这份数据下出现。
+        self.assertTrue(lines[-1].startswith("告警："))
+        self.assertIn("100.0%", lines[-1])
+
+    def test_dash_when_no_token_source_or_stages(self):
+        lines = self._render([], token_source_mix=report.token_source_mix([]),
+                             stage_shares=report.stage_shares([]),
+                             estimate_warning=None)
+        text = "\n".join(lines)
+        self.assertIn("token_source 分布", text)
+        self.assertIn("阶段占比", text)
+        # 两块都没有数据：各打一行 "-" 占位，不编造逐 scene 的 0 行。
+        self.assertEqual(text.count("\n  -"), 2)
+        self.assertNotIn("告警", text)
+
+    def test_old_callers_without_new_kwargs_get_dashes(self):
+        # 兼容只传 4 个位置参数的旧调用方：不抛异常，两块打 "-"。
+        lines = report.render(self._summary([_doc()]),
+                              report.scene_detail([_doc()]), {}, 7)
+        text = "\n".join(lines)
+        self.assertIn("token_source 分布", text)
+        self.assertIn("阶段占比", text)
+        self.assertNotIn("告警", text)
+
+    def test_no_warning_means_no_alert_word(self):
+        docs = [_doc(token_source="provider") for _ in range(3)]
+        mix = report.token_source_mix(docs)
+        self.assertIsNone(report.estimate_warning(mix))
+        text = "\n".join(self._render(
+            docs, token_source_mix=mix,
+            stage_shares=report.stage_shares(docs),
+            estimate_warning=report.estimate_warning(mix)))
+        self.assertIn("  quick_analysis  estimate=0 provider=3 other=0", text)
+        self.assertNotIn("告警", text)
 
 
 class LlmUsageReportCliTest(unittest.TestCase):
@@ -793,6 +1047,95 @@ class LlmUsageReportCliTest(unittest.TestCase):
         self.assertEqual([row["scene"] for row in payload["scenes"]],
                          ["quick_analysis"])
         self.assertEqual(payload["deep_signal"]["count"], 1)
+
+
+class LlmUsageNewBlocksCliTest(unittest.TestCase):
+    """新三块在 CLI 文本 / ``--json`` / ``--deep-only`` 下的契约。"""
+
+    def test_projection_requests_new_fields(self):
+        collection = _FakeCollection([])
+        report.load_docs(_FakeDB(collection), days=7, now=NOW)
+        projection = collection.queries[0][1]
+        self.assertEqual(projection["token_source"], 1)
+        self.assertEqual(projection["stages"], 1)
+
+    def test_json_and_text_include_new_blocks(self):
+        stages = {"data_ms": 600, "agents_ms": 300, "signal_ms": 100}
+        docs = [_doc(scene="deep_signal", token_source="estimate",
+                     stages=stages) for _ in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, out, _ = _run_cli(["--json", path],
+                                    db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["token_source_mix"],
+                         {"deep_signal": {"estimate": 3}})
+        self.assertEqual(list(payload["stage_shares"]), ["deep_signal"])
+        row = payload["stage_shares"]["deep_signal"]
+        self.assertEqual(row["n"], 3)
+        self.assertEqual(row["data_ms"], {"p50": 600.0, "share_pct": 60.0})
+        self.assertEqual(row["agents_ms"], {"p50": 300.0, "share_pct": 30.0})
+        self.assertEqual(row["signal_ms"], {"p50": 100.0, "share_pct": 10.0})
+        self.assertIn("告警", payload["estimate_warning"])
+        self.assertIn("token_source 分布", out)
+        self.assertIn("阶段占比", out)
+        self.assertIn(payload["estimate_warning"], out)
+
+    def test_no_new_data_renders_dashes_and_no_alert(self):
+        docs = [_doc(token_source="provider") for _ in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, out, _ = _run_cli(["--json", path],
+                                    db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["token_source_mix"],
+                         {"quick_analysis": {"provider": 3}})
+        self.assertEqual(payload["stage_shares"], {})
+        self.assertIsNone(payload["estimate_warning"])
+        self.assertIn("  quick_analysis  estimate=0 provider=3 other=0", out)
+        self.assertIn("  -", out)                 # 阶段占比没有数据
+        self.assertNotIn("告警", out)
+
+    def test_deep_only_json_still_has_new_blocks(self):
+        stages = {"data_ms": 600, "agents_ms": 300, "signal_ms": 100}
+        docs = [_doc(scene="deep_signal", token_source="estimate",
+                     stages=stages) for _ in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, out, _ = _run_cli(["--deep-only", "--json", path],
+                                    db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        # --deep-only 的文本仍只有深度分析段，但这三块照常写进 JSON。
+        self.assertEqual(payload["token_source_mix"],
+                         {"deep_signal": {"estimate": 3}})
+        self.assertEqual(payload["stage_shares"]["deep_signal"]["n"], 3)
+        self.assertIn("告警", payload["estimate_warning"])
+        self.assertIn("n=3 ok=3 failed=0", out)
+        self.assertNotIn("token_source 分布", out)
+        self.assertNotIn("阶段占比", out)
+        self.assertNotIn("告警", out)
+
+    def test_scene_filter_narrows_new_blocks(self):
+        docs = [_doc(scene="a", token_source="estimate"),
+                _doc(scene="b", token_source="provider")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "usage.json")
+            code, _, _ = _run_cli(["--scene", "a", "--json", path],
+                                  db=_FakeDB(_FakeCollection(docs)))
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["token_source_mix"],
+                         {"a": {"estimate": 1}})
+        self.assertEqual(payload["stage_shares"], {})
+        # 1 条样本 < 门槛 3：告警不出现。
+        self.assertIsNone(payload["estimate_warning"])
 
 
 if __name__ == "__main__":
