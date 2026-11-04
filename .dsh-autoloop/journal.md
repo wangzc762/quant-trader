@@ -3293,7 +3293,7 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 
 **下一轮优先级**：①选股两次运行 `buyable_count` 3 vs 0 的根因（先查是否行情快照时间差导致分数漂移）；②`deep_signal` 的真实 token（现在仍是 `token_source=estimate`）与 `stages` 三段的占比；③system 段（~1153 字符，占 prompt 68–74%）的 A/B 裁剪，样本要包含真实买卖点。
 
-**6. 「两次选股 buyable 3 vs 0」已当场查明：不是顺序依赖，是盘中行情漂移。** 连续两次 un_screening（13:1x，A 股下午盘）对比 15 只候选：共同标的分数差 1e-4~4e-3，且候选集合本身变了（ 01283/302132 只在第二次、300015/600801 只在第一次）。0.60 买入线附近的标的会随几分钟的报价/新闻刷新跨线，所以 uyable_count 抖动是**输入在变**，不是排序不确定。教训：比较两次选股必须冻结快照（save=True 的快照文档或固定行情时间），否则读数不可比。
+**6. 「两次选股 buyable 3 vs 0」已当场查明：不是顺序依赖，是盘中行情漂移。** 连续两次 un_screening（13:1x，A 股下午盘）对比 15 只候选：共同标的分数差 1e-4~4e-3，且候选集合本身变了（01283/302132 只在第二次、300015/600801 只在第一次）。0.60 买入线附近的标的会随几分钟的报价/新闻刷新跨线，所以 buyable_count 抖动是**输入在变**，不是排序不确定。教训：比较两次选股必须冻结快照（save=True 的快照文档或固定行情时间），否则读数不可比。
 
 ## 第 19 轮 · analyze（11-04 下午，只读诊断）
 
@@ -3326,3 +3326,39 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 **5. 明确不做**：不裁 calibration（A/B 已证明它压住过一次边界买入）；不改风控参数；不碰选股阈值 0.60。
 
 **下一轮验收口径**：①容器内假 client 单测 + 真机 `analyze_stock` 一条，看 `token_usage.token_source` 是否变 `provider:meter`、`usage` 是否非空；②`ab_system_prompt --dry-run` 与真跑 10 个买入点，记录 agree/延迟差；③`llm_usage_report --days 7 --deep-only` 能看到 stages 与 token_source。
+
+
+## 第 20 轮 · 2026-11-04 13:20–14:05 · optimize/test（`14e59e0` → `16eef8f`）
+
+**做了什么**：三路并行落地（深度分析真 token 计量 / system 段 A/B 工具 / 用量报表补三块），我补了两处显示与测试问题，部署后用真机深度分析 + 真实 A/B 验证。
+
+**真 token（核心成果）**
+- `backend/engine/analyst.py:126-393` 新增 `_deep_token_meter()`：只在 `ta.propagate()` 期间临时 patch `ChatOpenAI._generate/_agenerate`（锁 + 引用计数，异常路径也还原），取 `llm_output["token_usage"]/["usage"]/message.usage_metadata`；抓不到就 `usage=None`，保持 `estimate`，绝不冒充。
+- 容器内 `usage_source` 不支持该键（`llm_usage.record` 的 `_RESERVED_FIELDS`），所以落库 `token_source="provider"` + `extra.usage_source="provider:meter"` + `meter_calls`。
+- **真机 600519（2026-11-04）**：`latency 349,557ms`、`stages={data 2,735 / agents 329,445 / signal 17,376}`、`prompt_tokens 69,020`、`completion_tokens 42,037`、`合计 111,057`、`meter_calls=16`。
+- 对照旧估算 `prompt_chars=4,240`（≈3k token）：**真实消耗是估算的 37 倍**。§35.4「deep 占窗口 prompt 14.1%」作废。
+
+**system 段 A/B**（`backend/scripts/ab_system_prompt.py`，33 条测试）
+- `FULL_HEAD` 661 字符 vs `COMPACT_HEAD` 370（−44.0%；preamble+规则 −54.9%；输出规格逐字节保留）。
+- 真机 4 个历史买点：整份 prompt 1,518.8→1,227.8（−19.2%）、延迟 5,964→3,286ms（−45%）、置信度 0.600→0.568、**一致 3/4**。
+- 唯一分歧 `600016`：full=买入 0.60 vs compact=持有 0.58（正好压在阈值）。**不裁生产 preamble**，要动需 30+ 个含实时新闻的样本。
+
+**用量报表**（`backend/scripts/llm_usage_report.py`，103 条测试）
+- 新增 `token_source_mix` / `stage_shares` / `estimate_warning`；`--json` 三键；表头把 `other` 说明成「字段缺失或未知」。
+- 我把 deep 段的旧注释改成条件式：有 provider 记录时说「其中 N 次按真实 usage 计入」。
+
+**验证**
+- 本地 158 条相关测试 OK（`test_analysis_failures` 2 条因本机缺 `langchain_openai`，容器里全过）。
+- 容器全量：首次 `Ran 3094 / 1 failure`（`_TmpDirCase` 与 `test_ab_calibration.py` 重名）→ 改名 `_AbPromptTempDirCase`（`16eef8f`）→ **`Ran 3095 tests / OK (skipped=24)`**，`ready=200`。
+- 报告真机：`deep_signal estimate=2 provider=1 other=8`，阶段占比 `data 0.6% / agents 96.5% / signal 2.9%`。
+
+**教训**
+- `docker exec -d ... > 容器内路径` 要在 `bash -c '...'` 里重定向；宿主机重定向指向容器路径会 `No such file or directory`。
+- `docker exec` 读 heredoc 必须加 `-i`，否则 python 拿到空脚本、静默无输出。
+- 新增测试类名要与既有模块去重（`test_suite_integrity` 会抓），复制 `_TmpDirCase` 这类模板时先改名。
+
+**待办**
+1. `llm_usage.record` 加 `token_source` 参数（若要库里出现 `provider:meter`）。
+2. 深度分析 111k token/次 → 接成本上限/熔断与「每天最多 N 次」。
+3. A/B 扩到 30+ 个含实时新闻的点。
+4. `stream()/astream()` 不在 meter 覆盖内，上游改动时复查。

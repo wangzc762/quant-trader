@@ -1344,3 +1344,49 @@ category_pct: tool_calls 17.2 / message_clearing 11.4 / research_team 20.3
 - 容器里没有 `ps`/`pkill`；后台任务要 `setsid nohup docker exec ... < /dev/null &`，否则 SSH 断开会被收到。
 - `prefetch_bars(codes, start_date, end_date)` 没有 `days`/`max_workers` 参数。
 - 多参数格要用**同一进程**跑（同窗口缓存可复用）：逐格新进程会把 277 只的冷取成本乘 N。
+
+## 35. 第 20 轮：深度分析真 token 首次落地（111k/次，原估 3k）、system 段 A/B、报表补 token_source/阶段占比（11-04，`16eef8f`）
+
+### §35.1 真 token 计量：进程级临时 patch `ChatOpenAI._generate/_agenerate`
+
+`backend/engine/analyst.py:126-393`：`_deep_token_meter()` 上下文管理器，只在 `ta.propagate(...)` 这一段开（`:548-557`），退出即还原；锁 + 引用计数支持嵌套/并发。取数顺序 `llm_output["token_usage"]` → `llm_output["usage"]` → `generations[i].message.usage_metadata`，脏值归零不抛；`total_tokens` 只补缺失的一段。
+
+- 拿不到 → `usage=None`，`token_source` 保持 `estimate`，**绝不冒充 provider**。
+- 拿到 → `llm_usage.record` 自己写 `token_source="provider"`（record 没有该参数，`extra` 里同名键属保留字段会被丢弃），更细来源记 `extra.usage_source="provider:meter"` + `extra.meter_calls=N`。
+- 计数口径：只含 propagate 期间的调用（16 次），不含 `process_signal` 的 quick 调用——同一笔钱不记两次。
+
+### §35.2 真机读数（`600519`，2026-11-04）
+
+`latency_ms=349,557`、`stages={data:2,735, agents:329,445, signal:17,376}`、**`prompt_tokens=69,020` / `completion_tokens=42,037` / 合计 111,057**、`meter_calls=16`。
+对照原先的估算口径 `prompt_chars=4,240`（≈3k token）：**深度分析的真实消耗是估算的 37 倍**。上一版「deep 只占窗口 prompt token 14.1%」的说法作废——真实占比要看按 provider 计量的记录，且每次深度分析就是 10 万 token 量级。
+
+`agent_timing` 同样被这次运行刷新：`total_s=316.84 / nodes=18`，`top` 仍是错位一位的读数（见 §34.2），不按节点名优化。
+
+### §35.3 system 段 A/B（`backend/scripts/ab_system_prompt.py`，33 条测试）
+
+`FULL_HEAD` 661 字符（preamble 274 + 规则 256 + 输出规格 131）；`COMPACT_HEAD` 370（**−44.0%**，preamble+规则 −54.9%，输出规格逐字节保留）。`build_variant` 只换头、payload 与校准段逐字节不动，找不到 `"技术综合评分"` 标记返回 `None`（CLI 退出码 2）。偶数点 compact 先、奇数点 full 先，抵消前缀缓存。
+
+真机 4 个历史买点（deepseek-v4.1-flash）：
+
+| 指标 | full | compact |
+|---|---|---|
+| 整份 prompt 字符 | 1,518.8 | 1,227.8（−19.2%） |
+| 延迟 | 5,964 ms | 3,286 ms（−45%） |
+| 平均置信度 | 0.600 | 0.568（−0.033） |
+| 结论一致 | — | **3/4（75%），1 次 action 改变** |
+
+唯一分歧 `600016`：full=`买入 0.60`、compact=`持有 0.58` —— 正好压在 0.60 阈值上。**结论：不裁生产 preamble**；省 19% 字符换 25% 结论漂移（含一次越线买入变持有），要动必须在 30+ 个含实时新闻的点上重做，且只认「不影响越线决策」的结果。
+
+### §35.4 用量报表补三块（`backend/scripts/llm_usage_report.py`，103 条测试）
+
+`token_source_mix`（scene → estimate/provider/other，`provider:meter` 前缀归 provider）、`stage_shares`（data/agents/signal 的 p50 与占比）、`estimate_warning`（某 scene estimate ≥50% 且 n≥3 时告警）。`--json` 顶层新增三键。
+
+真机（days=1）：`deep_signal estimate=2 provider=1 other=8`，阶段占比 `data 0.6% / agents 96.5% / signal 2.9%`。`other` 是 11-04 之前没有 `token_source` 字段的老记录，表头已写明「字段缺失或未知」。
+
+### §35.5 待续
+
+1. `token_source` 若要落成 `provider:meter`，需给 `llm_usage.record` 加参数（本轮不改，避免动记账契约）。
+2. 深度分析 token 已可计量 → 下一步接「每次深度分析的成本上限/熔断」（111k/次 × 每天 N 只）。
+3. A/B 扩到 30+ 点（含实时新闻日），再决定 preamble 去留。
+4. `stream()/astream()` 路径不在 meter 覆盖内；当前 TA 走 `_generate`，若上游改动要复查。
+
