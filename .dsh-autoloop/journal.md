@@ -3430,3 +3430,36 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 2. 深度分析成本接进日报/告警（每天花了多少、超预算几次）。
 3. `stream()/astream()` 的 meter 覆盖。
 4. A/B 扩样本（含实时新闻日）。
+
+## 第 23 轮 · 2026-11-04 14:06–14:45 · optimize + test（`31c5832` → `2591450` → `6792fad` → `7fc1f79`）
+
+**做了什么**
+
+| 件 | 文件 | 结果 |
+|---|---|---|
+| 预算闸门 | `backend/engine/deep_budget.py`（新）+ 49 测试 | 纯函数：`spend_from_docs` / `read_limits` / `allow` / `deep_call_reservation` |
+| scheduler 接线 | `backend/scheduler.py` | `_deep_spend_today`（北京自然日、读不到放行）、`_reserve_deep_slot`（预扣 + 锁）、`_analyze_one` 超限降级快分、`summary.deep_budget_skips` |
+| 按模型计量 | `backend/engine/analyst.py` | `_MeterUsage(dict)` 挂 `models`；`deep_signal` 记 `deep_model`；成功/失败同一模型；`token_source="provider:meter"` |
+| 记账参数 | `backend/engine/llm_usage.py` | `record(token_source=...)` + 白名单 + `provider*` 无真值降 estimate |
+| 成本报表 | `backend/scripts/deep_cost_report.py`（新）+ 63 测试 | 按天/模型/scene、金额、p50/p90、三类告警 |
+| 生产默认 | `docker-compose.yml` | `QT_DEEP_DAILY_TOKEN_BUDGET=600000`（5 只封顶） |
+
+**真机验证（部署 `7fc1f79`）**
+- 容器全量 `Ran 3249 tests / OK (skipped=24)`，`/health/ready=200`。
+- 今日用量 `{"tokens": 131071, "calls": 10, "failed": 0}`；`read_limits()` 在生产容器返回 `{'token_limit': 600000, 'call_limit': 0}`。
+- 熔断演练（limit=200k）：第 1 次 allow（余 68,929）→ 预扣后第 2 次 `token_budget_exhausted`，预扣防并发越线成立。
+- 成本报表 `--days 7`：11 次 / 134,145 token / ¥0.5378 / p50 21.8s、p90 390s。
+
+**踩到并修掉的两处**
+1. `test_deep_signal_failure` 断言 deep 记录用 `quick_model`（第 4 轮写的，当时确实记 quick）→ 本轮按 `deep_model` 记，测试改为 deep；同时把失败兜底路径的模型也统一成 `deep_model`（否则成功/失败落成两个模型）。
+2. 容器里 `deep_cost_report` 告警「deep 记成了 quick」是**误报**：生产运行配置 `deep_model == quick_model == deepseek-v4.1-flash`（provider=opencode，`config.yaml` 的 reasoner/chat 被覆盖）。报表改成仅当 deep/quick 实际不同名才告警，`--deep-model` 缺省从运行配置解析。
+
+**决策**
+- 熔断默认**只在显式配置时启用**，但生产 compose 已给 600k（按 `deep_analyze_limit=5` 封顶）；代价是超限标的自动静默降级 —— 用 warning + `deep_budget_skips` 让它可见。
+- 不用「跑完再累加」，一律预扣；读不到 Mongo 放行（读不到账 ≠ 花完），日志兜底。
+
+**下一轮优先级**
+1. 明日 08:50 盘前看「深度分析预算」日志行与 `deep_budget_skips` 是否按预期出现。
+2. 预算改按金额（单价可配后直接吃「元」上限）。
+3. `stream()/astream()` meter 覆盖。
+4. deep/quick 真配成不同模型时，复核报表告警与落库模型。

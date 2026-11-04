@@ -1390,3 +1390,52 @@ category_pct: tool_calls 17.2 / message_clearing 11.4 / research_team 20.3
 3. A/B 扩到 30+ 点（含实时新闻日），再决定 preamble 去留。
 4. `stream()/astream()` 路径不在 meter 覆盖内；当前 TA 走 `_generate`，若上游改动要复查。
 
+## 36. 第 23 轮：深度分析日预算熔断、按模型计量与成本报表（11-04 下午，`7fc1f79`）
+
+### §36.1 问题：单次深度分析 11 万 token、一轮 55 万，且此前没有任何上限
+
+`config.yaml` / 运行配置里 `screening.deep_analyze_limit=5`、`analyze_parallel` 上限 8；实测单只深度分析 **111,057 token / 350 秒 / 16 次模型调用**（§35.2）。也就是说一轮盘前最多约 **55 万 token**，把候选数或并行度调大一格，成本线性放大，而且事后只有逐条文档能看出来。
+
+同时有两处口径失真：
+1. `analyst.py` 的 `deep_signal` 记录写的是 `quick_model`，而链路里真正烧钱的是 `deep_think_llm` → 成本报表按便宜的单价折算。
+2. meter（§35.1）只记总量，不记每个模型各调用多少次 → 混用两个模型时分不清钱花在谁身上。
+
+### §36.2 实现
+
+- **`backend/engine/deep_budget.py`（新，纯函数，49 条测试）**
+  - `spend_from_docs(docs) -> {"tokens","calls","failed"}`：失败调用照样计 token（钱已经花了）。
+  - `read_limits(env=None)`：`QT_DEEP_DAILY_TOKEN_BUDGET` / `QT_DEEP_DAILY_CALL_LIMIT`，0 或未设为不限。
+  - `allow(spend, limits)`：`>=` 判用尽，token 优先报 `token_budget_exhausted`，返回 `tokens_left/calls_left`。
+  - `deep_call_reservation(est_tokens, spend, limits)`：连「这一只跑完会不会越线」一起判（`insufficient_headroom`）。
+- **`backend/scheduler.py`**
+  - `_deep_spend_today()`：按**北京时间自然日**汇总今日 `deep_signal` 文档；Mongo 读不到时 `unavailable=True` 并**放行**（读不到账不等于花完，日志 warning 兜底）。
+  - `_reserve_deep_slot()`：判定通过就**预扣**一次（`tokens += 120k, calls += 1`）——深度分析是并发跑的，等结束再累加会让同一批一起越线；外层 `threading.Lock` 保护。
+  - 每只标的在选分析器那一步判定：被拒 → `analyze_stock_fast` 降级 + warning + 计入 `summary.deep_budget_skips`。
+  - 默认值 `DEFAULT_DEEP_TOKEN_RESERVE=120000`，可由 `config.analysis.deep_token_reserve` 覆盖。
+- **`backend/engine/analyst.py`**：meter 增加按模型计数（`_MeterUsage(dict)` 仍是三键 dict，模型明细挂属性，落库结构不变）；`deep_signal` 的 `model` 改记 `deep_model`，并显式传 `token_source="provider:meter"`；失败路径（propagate 抛、外层兜底）同样按 `deep_model` 记 —— 同一条链路成功/失败不能落成两个模型。
+- **`backend/engine/llm_usage.py`**：`record(..., token_source=None)`；白名单 `{"provider","provider:meter","estimate"}`；`provider*` 只有在 usage 两段真值齐时才生效，否则降回 `estimate`（不伪造真值）。
+- **`backend/scripts/deep_cost_report.py`（新，63 条测试）**：按天（北京时区）/模型/scene 汇总 token 与金额，延迟 p50/p90，可配单价（`--price-in/--price-out` 或 `QT_PRICE_*_PER_MTOK`）；告警覆盖「deep 记成 quick」「同一 scene 混用模型」「estimate 占比 ≥50%」。
+- **`docker-compose.yml`**：`quant-scheduler` 默认 `QT_DEEP_DAILY_TOKEN_BUDGET=600000`（按 5 只封顶，`.env` 可覆盖，设 0 即关闭）。
+
+### §36.3 真机验证（部署 `7fc1f79`）
+
+- 容器全量：**`Ran 3249 tests / OK (skipped=24)`**；`/health/ready=200`。
+- 今日用量：`_deep_spend_today()` → `{"tokens": 131071, "calls": 10, "failed": 0}`。
+- 熔断：limit=200k、reserve=120k 时，第 1 次 `allow=True`（余 68,929），预扣后第 2 次 `allow=False / token_budget_exhausted` —— 预扣生效，不会并发越线。
+- 成本报表（`--days 7`）：11 次调用、134,145 token、**¥0.5378**、p50 21.8s / p90 390s；按天 11-03 1 次 / 11-04 10 次。
+- `docker exec ... deep_budget.read_limits()` → `{'token_limit': 600000, 'call_limit': 0}`：预算已在生产生效（下一次 08:50 盘前日志会打「今日已用 / 限额 / 单只预留」）。
+
+### §36.4 一个必须记住的发现：生产里 deep 与 quick 同名
+
+容器里 `analyst.get_llm_config()` 返回 `provider=opencode`、`deep_model == quick_model == "deepseek-v4.1-flash"`（`config.yaml` 里写的 `deepseek-reasoner/deepseek-chat` 被 Mongo 配置或 .env 覆盖）。因此：
+
+- 历史 11 条 `deep_signal` 记录虽然都记成 `deepseek-v4.1-flash`，**在成本上没有失真**——按 quick 单价算就是对的。
+- 报表第一版按「记录的 model 与 quick_model 同名」告警，在这个部署下是**误报**。已改为「只有 `deep_model` 与 `quick_model` 实际不同名时才告警」，`--deep-model` 缺省从运行配置解析，解析不到就静默跳过该条。
+- 反过来讲：这台机器的模型口径以运行配置为准，不能拿 `config.yaml` 当事实来源（`config.yaml` 里的双模型设置当前并未生效）。
+
+### §36.5 待续
+
+1. 观察明日 08:50 盘前的「深度分析预算」日志行与 `summary.deep_budget_skips` 是否按预期出现（今日是部署后第一次真实触发）。
+2. 预算按**金额**而非 token 更贴近账单：单价可配后，可以让 `deep_budget` 直接吃「元」上限。
+3. `stream()/astream()` 仍不在 meter 覆盖内（当前 TA 走 `_generate`）。
+4. 若哪天把 deep/quick 真的配成不同模型，`deep_cost_report` 的错模型告警会自动开始生效——先确认记账已按 `deep_model` 落库（本轮已改）。
