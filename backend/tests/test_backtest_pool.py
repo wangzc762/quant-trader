@@ -362,6 +362,179 @@ class FormatDataSnapshotTest(unittest.TestCase):
         self.assertEqual(line, "数据快照：2026-11-04T16:01:29 / 0 行 / 未知 只")
 
 
+class BuildConfigTest(unittest.TestCase):
+    """`build_config()`：rank 总是落盘，seed 只在显式给了才落盘。"""
+
+    def test_rank_defaults_to_score_and_seed_is_absent(self):
+        config = pool.build_config(["600519"])
+
+        self.assertEqual(config["selection_rank"], "score")
+        self.assertNotIn("selection_random_seed", config)
+        self.assertEqual(config["universe"], ["600519"])
+        self.assertEqual(config["risk_overrides"], {"max_stocks": 5})
+
+    def test_rank_is_lowercased_and_seed_zero_is_kept(self):
+        config = pool.build_config(["600519"], selection_rank="Reverse",
+                                   selection_random_seed=0)
+
+        self.assertEqual(config["selection_rank"], "reverse")
+        self.assertEqual(config["selection_random_seed"], 0,
+                         "0 是合法种子，不能按真值丢")
+
+
+class FormatSelectionRankTest(unittest.TestCase):
+    """`format_selection_rank()`：生效/请求/种子三段都取自 metrics。"""
+
+    def test_full_metrics(self):
+        self.assertEqual(
+            pool.format_selection_rank({
+                "selection_rank": "reverse",
+                "selection_rank_requested": "reverse",
+                "selection_random_seed": 7}),
+            "排序：reverse（请求 reverse，种子 7）")
+
+    def test_missing_metrics_write_dashes(self):
+        for metrics in ({}, None):
+            self.assertEqual(pool.format_selection_rank(metrics),
+                             "排序：-（请求 -，种子 -）")
+
+    def test_fallback_requested_when_engine_has_not_echoed(self):
+        self.assertEqual(
+            pool.format_selection_rank({}, requested_fallback="random"),
+            "排序：-（请求 random，种子 -）",
+            "生效 rank 不拿请求值冒充，缺键就写 -")
+
+    def test_zero_seed_and_uppercase_rank(self):
+        self.assertEqual(
+            pool.format_selection_rank({
+                "selection_rank": "Random",
+                "selection_rank_requested": "RANDOM",
+                "selection_random_seed": 0}),
+            "排序：random（请求 random，种子 0）")
+
+
+class CliSelectionRankTest(_TempDirCase):
+    """`--selection-rank` / `--selection-random-seed` 的 CLI 契约。
+
+    引擎侧 `metrics["selection_rank"]` 由另一个改动提供，这里全部用假 metrics
+    打桩，不依赖 `backend/engine/backtest.py` 此刻的字段。
+    """
+
+    def _coverage(self):
+        target = self.path("coverage.csv")
+        _write_csv(target, ["600519,2015-01-05,2026-10-31,2600,3y"])
+        return target
+
+    def _argv(self, *extra):
+        return ["--coverage", self._coverage(), "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def _run(self, result, *extra):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = result
+            rc, out, err = _run_cli(self._argv(*extra))
+        return rc, out, err, eng_cls
+
+    def _done(self, metrics, config=None):
+        return {"status": "done", "config": config or {}, "metrics": metrics,
+                "orders": [], "nav_curve": []}
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_reverse_rank_wired_into_config_and_printed(self):
+        fake = self._done({
+            "selection_rank": "reverse",
+            "selection_rank_requested": "reverse",
+            "selection_random_seed": None,
+        })
+
+        rc, out, err, eng_cls = self._run(fake, "--selection-rank", "reverse")
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["selection_rank"], "reverse")
+        self.assertNotIn("selection_random_seed", cfg)
+        self.assertEqual(out.strip().splitlines(),
+                         [EMPTY_LINE, "排序：reverse（请求 reverse，种子 -）",
+                          SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+
+    def test_default_rank_is_score_and_prints_no_rank_line(self):
+        fake = self._done(dict(FULL_METRICS, selection_rank="score",
+                               selection_rank_requested="score",
+                               selection_random_seed=None))
+
+        rc, out, err, eng_cls = self._run(fake)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(eng_cls.call_args.args[0]["selection_rank"], "score")
+        self.assertNotIn("排序：", out, "默认路径不新增输出行")
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+
+    def test_random_without_seed_warns_on_stderr_but_still_succeeds(self):
+        # 引擎会回退 score，并在 metrics 里回显 requested=random。
+        fake = self._done({
+            "selection_rank": "score",
+            "selection_rank_requested": "random",
+            "selection_random_seed": None,
+        })
+
+        rc, out, err, eng_cls = self._run(fake, "--selection-rank", "random")
+
+        self.assertEqual(rc, 0, "缺种子只是警告，退出码仍是 0")
+        self.assertIn("警告：--selection-rank random 未配 "
+                      "--selection-random-seed，引擎将回退按分排序", err)
+        cfg = eng_cls.call_args.args[0]
+        self.assertEqual(cfg["selection_rank"], "random")
+        self.assertNotIn("selection_random_seed", cfg)
+        self.assertIn("排序：score（请求 random，种子 -）", out)
+
+    def test_negative_seed_with_random_rank_returns_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli(self._argv(
+                "--selection-rank", "random", "--selection-random-seed", "-1"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--selection-random-seed", err)
+        eng_cls.assert_not_called()
+
+    def test_out_json_config_and_metrics_carry_rank_fields(self):
+        def _echo(task_id):
+            config = eng_cls.call_args.args[0]
+            return self._done({
+                "selection_rank": "reverse",
+                "selection_rank_requested": "reverse",
+                "selection_random_seed": 3,
+            }, config=dict(config))
+
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.side_effect = _echo
+            rc, _, err = _run_cli(self._argv(
+                "--selection-rank", "reverse", "--selection-random-seed", "3"))
+
+        self.assertEqual(rc, 0, err)
+        payload = self._payload()
+        self.assertIn("metrics", payload, "JSON 顶层必须有 metrics")
+        self.assertEqual(payload["config"]["selection_rank"], "reverse")
+        self.assertEqual(payload["config"]["selection_random_seed"], 3)
+        self.assertEqual(payload["metrics"]["selection_rank"], "reverse")
+        self.assertEqual(payload["metrics"]["selection_rank_requested"], "reverse")
+        self.assertEqual(payload["metrics"]["selection_random_seed"], 3)
+
+    def test_invalid_rank_returns_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, _, err = _run_cli(self._argv("--selection-rank", "bogus"))
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--selection-rank", err)
+        self.assertIn("bogus", err)
+        eng_cls.assert_not_called()
+
+
 class CliTest(_TempDirCase):
     def _coverage(self, lines=None):
         target = self.path("coverage.csv")

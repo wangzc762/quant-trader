@@ -168,6 +168,8 @@ class DefaultOffTest(_CandidateEngineCase):
             "benchmark_window", "benchmark_note",
             "skipped_no_data", "skipped_no_price", "exit_reasons", "data_snapshot",
             "selection_random_seed",
+            "selection_rank",
+            "selection_rank_requested",
         ])
         self.assertNotIn("candidate_days", metrics)
 

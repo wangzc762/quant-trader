@@ -21,6 +21,12 @@ _BENCHMARK_SYMBOL = "IDX000300"
 # 10 天能容下周末+短假，但挡得住「基准历史缺一大段」这种数量级的错位。
 _BENCHMARK_ALIGN_DAYS = 10
 
+# 选股排名模式（对照实验用）：只认这三个小写字面量，别的一律按 "score"。
+# 只做去首尾空白，不做大小写宽松匹配——"REVERSE "（大写）按非法处理，会以
+# selection_rank_requested 回显，而不是悄悄跑成另一组对照；"reverse " 这种
+# 只多了空白的手写配置则会被接受（空白不是语义）。
+_SELECTION_RANKS = ("score", "reverse", "random")
+
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
 # 回测单测一个进程会建几十个引擎，不能让快照记录把测试拖成几分钟。
 _snapshot_db_missing = False
@@ -84,21 +90,48 @@ class BacktestEngine:
         # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
         # 评分排序对照组（默认关闭）：买入线判定仍用真实 score（该不该有候选
-        # 不变），但日内在过线候选里随机挑 —— 与主线唯一的差别就是「排序」，
-        # 买入日、仓位、退出规则、数据全部相同。用来回答「评分排序到底有没有
-        # 信息量」：随机挑与按分排序的收益差，就是排序本身贡献的那部分。
-        # 解析口径：缺失 / None / 非整数 / 负数 = 关闭，不抛错（回测是长任务，
-        # 一个配置笔误不该让整轮结果变成 error）；0 是合法种子，必须与关闭区分。
-        # 只认真正的 int：浮点（含 1.5 和 7.0）一律不算 —— int(1.5) 会悄悄截成
-        # 1，宁可关掉也不要跑一个「看起来设了种子」的错实验；bool 是 int 的子类，
-        # 但 True 不是种子，同样按关闭处理。
+        # 不变），只换「过线候选内部的排序」。三种模式互斥：
+        #   score   = (-score, code) 降序，与改动前逐字节一致，默认；
+        #   reverse = (score, code) 升序，过线候选里挑分数最低的（反向对照）；
+        #   random  = (seed, 日期, code) 派生随机键降序，必须给合法 seed。
+        # 随机不再是「给 seed 就开」：rank 缺失/非法一律 score，单独给 seed
+        # 不生效（seed 仍会被解析，但只有 rank="random" 才采用）。这样正/反向
+        # 对照的开关只有一个，不会出现「设了种子却忘了改 rank」的错实验。
+        # 解析口径：非法/缺失 rank 不抛错（回测是长任务，一个配置笔误不该让
+        # 整轮结果变成 error），但 requested 原样回显，笔误在 metrics 里可见。
+        #
+        # seed 解析口径不变：缺失 / None / 非整数 / 负数 = 关闭，不抛错。
+        # 0 是合法种子，必须与关闭区分。只认真正的 int：浮点（含 1.5 和 7.0）
+        # 一律不算 —— int(1.5) 会悄悄截成 1，宁可关掉也不要跑一个「看起来设了
+        # 种子」的错实验；bool 是 int 的子类，但 True 不是种子，同样按关闭处理。
         _raw_seed = config.get("selection_random_seed")
         _seed: int | None = None
         if (isinstance(_raw_seed, int)
                 and not isinstance(_raw_seed, bool)
                 and _raw_seed >= 0):
             _seed = _raw_seed
-        self.selection_random_seed: int | None = _seed
+        # rank 只认三个字面量；requested 是给人看的（去首尾空白，不转小写），
+        # 缺失/空串视同没配，与生效值一致。非字符串（123/True/None）也回显，
+        # 事后能分清「配错了」和「根本没配」。
+        _raw_rank = config.get("selection_rank")
+        _rank_text = _raw_rank.strip() if isinstance(_raw_rank, str) else _raw_rank
+        if _rank_text in _SELECTION_RANKS:
+            self.selection_rank: str = _rank_text
+            self.selection_rank_requested: str = _rank_text
+        else:
+            self.selection_rank = "score"
+            self.selection_rank_requested = (
+                str(_rank_text) if _rank_text not in (None, "") else "score")
+        # rank="random" 却没有合法 seed：落回 score，并把 requested 记成
+        # "random"。不按默认种子跑——那样所有这类配置会跑出同一条「随机」
+        # 曲线，看起来像做成了对照，实际只是换了个固定排序。
+        if self.selection_rank == "random" and _seed is None:
+            self.selection_rank = "score"
+            self.selection_rank_requested = "random"
+        # 种子只在 random 模式生效；score/reverse 下回显 None（语义不变：
+        # None = 本轮没有随机成分，而不是「随机但种子丢了」）。
+        self.selection_random_seed: int | None = (
+            _seed if self.selection_rank == "random" else None)
         # 到期换仓（默认关闭）：持仓自然日 >= max_hold_days 时，当日收盘排队、
         # 次日开盘卖出，把 max_stocks 名额让给新信号。背景：只有止损/止盈/
         # 结束平仓三条卖出路径时，同一批标的 15 笔闭环里持有天数中位 57 天、
@@ -343,9 +376,7 @@ class BacktestEngine:
             # 就会选出不同的票（实测同一 277 只池，CSV 行序 11 笔/+3.04%，
             # 按 (-bars, code) 重排后 9 笔/+3.85%）。(-score, code) 是全序，
             # 因此选股结果与 universe 输入顺序无关。
-            if self.selection_random_seed is None:
-                scores.sort(key=lambda x: (-x[1], x[0]))
-            else:
+            if self.selection_rank == "random":
                 # 对照组：买入线判定仍是上面的真实 score（`if score >= 0.6`
                 # 一个字没动），这里只替换「排序」—— 与主线唯一的差别。
                 # 键按 (种子, 日期, code) 派生，每个候选一个独立 Random：
@@ -360,6 +391,13 @@ class BacktestEngine:
                     for code, _score, _result in scores
                 }
                 scores.sort(key=lambda x: (-rk[x[0]], x[0]))
+            elif self.selection_rank == "reverse":
+                # 反向对照：过线候选里挑分数最低的（升序）。同分仍按 code
+                # 升序，保证全序、与 universe 输入顺序无关。买入线仍是 0.6，
+                # reverse 只改「过线之后怎么排」，不会把 0.59 的票放进来。
+                scores.sort(key=lambda x: (x[1], x[0]))
+            else:  # "score"（默认）：与改动前逐字节一致
+                scores.sort(key=lambda x: (-x[1], x[0]))
             slots = self.max_stocks - occupied
             picks = scores[:min(self.top_n, slots)]
             if self.record_candidates:
@@ -628,6 +666,13 @@ class BacktestEngine:
         # 同一个种子必须能复现同一批买入标的。error 路径也挂上（metrics 此时
         # 没有 _calc_metrics 的键，这个键不能跟着丢）。
         metrics["selection_random_seed"] = self.selection_random_seed
+        # 排名模式（无条件回显，与 status/record_candidates 无关）：
+        # - selection_rank = 实际生效的模式（score/reverse/random）；
+        # - selection_rank_requested = 原始请求（去首尾空白的字符串）。缺失时
+        #   等于生效值；请求 random 但没种子时这里是 "random"、生效值是
+        #   "score" —— 两个键一起看就能发现「配置没按预期生效」。
+        metrics["selection_rank"] = self.selection_rank
+        metrics["selection_rank_requested"] = self.selection_rank_requested
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
             # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积

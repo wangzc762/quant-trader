@@ -15,7 +15,8 @@
 分层
 ----
 - `parse_coverage_csv` / `select_codes` / `read_codes_file` / `filter_by_type` /
-  `summarize` / `format_cache_stats` 是纯函数：不触库、不 import 回测引擎，
+  `build_config` / `summarize` / `format_selection_rank` / `format_cache_stats`
+  是纯函数：不触库、不 import 回测引擎，
   单测直接调；`is_etf_code` 来自无重依赖的 `backend.engine.instrument_kind`，
   顶层 import 不会拉起 pandas/akshare；
 - 引擎与 `qbot_strategies` 只在 `_run_backtest()` / `_reset_runtime_caches()` /
@@ -30,6 +31,9 @@
     python -m backend.scripts.backtest_pool --codes-file my_codes.txt --filter-type etf
     python -m backend.scripts.backtest_pool --coverage coverage.csv --orders-out orders.json
     python -m backend.scripts.backtest_pool --coverage coverage.csv --cache-stats
+    python -m backend.scripts.backtest_pool --tier all --selection-rank reverse
+    python -m backend.scripts.backtest_pool --tier all --selection-rank random \\
+        --selection-random-seed 7
 
 退出码：0 正常；2 参数/覆盖清单/代码清单/空代码列表；1 引擎异常或 status != "done"。
 """
@@ -54,6 +58,10 @@ CSV_FIELDS = ("code", "first", "last", "bars", "tier")
 
 # `--filter-type` 的取值：`all` 不筛，`etf` / `stock` 按代码前缀分流。
 FILTER_TYPES = ("all", "etf", "stock")
+
+# `--selection-rank` 的取值：`score` 按分排序（主线，默认），`reverse` 反向，
+# `random` 按种子随机（需配 `--selection-random-seed`，否则引擎回退 score）。
+SELECTION_RANKS = ("score", "reverse", "random")
 
 # `qbot_strategies.cache_stats()` 的六键；顺序即打印顺序。
 CACHE_STAT_KEYS = ("bars_hit", "bars_miss", "eval_hit", "eval_miss",
@@ -237,6 +245,34 @@ def filter_by_type(codes, filter_type: str = "all") -> list[str]:
     return [code for code in items if not instrument_kind.is_etf_code(code)]
 
 
+def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
+                 cash: float = DEFAULT_CASH, top_n: int = DEFAULT_TOP_N,
+                 max_stocks: int = DEFAULT_MAX_STOCKS,
+                 selection_rank: str = "score",
+                 selection_random_seed: int | None = None) -> dict:
+    """拼 `BacktestEngine` 的 config（纯函数：不读文件、不看时钟，单测直接调）。
+
+    `selection_rank` **总是**写：缺省 `score` 也落盘，事后才能区分「这轮没传」
+    与「这轮明确按分排序」；取值统一小写（大小写不敏感，与 `--tier` 同口径）。
+
+    `selection_random_seed` **只在显式给了非 None 时**写：默认路径的 config
+    字段集合保持逐字节不变，历史产物仍可直接对比。0 是合法种子，不能按真值判断。
+    """
+    rank = _cell(selection_rank).lower()
+    config = {
+        "universe": [str(code) for code in (codes or ())],
+        "start_date": _cell(start),
+        "end_date": _cell(end),
+        "initial_cash": float(cash),
+        "top_n": int(top_n),
+        "risk_overrides": {"max_stocks": int(max_stocks)},
+        "selection_rank": rank if rank else "score",
+    }
+    if selection_random_seed is not None:
+        config["selection_random_seed"] = int(selection_random_seed)
+    return config
+
+
 def _pick(metrics: dict, *names):
     """按顺序取第一个存在的键；不存在或值为 None 都返回 None。"""
     for name in names:
@@ -315,6 +351,51 @@ def summarize(metrics) -> str:
         _segment("交易", _fmt_int(_pick(metrics, "trade_count", "total_trades")), " 笔"),
         _segment("跳过", _fmt_int(_pick(metrics, "skipped_no_data"))),
     ])
+
+
+def _rank_text(value) -> str:
+    """rank 文本归一：小写去空白；缺值写 `-`（不猜）。"""
+    return _cell(value).lower() or "-"
+
+
+def format_selection_rank(metrics, requested_fallback=None) -> str:
+    """排序口径的单行文本，例如：
+
+    `排序：reverse（请求 reverse，种子 7）` / `排序：score（请求 random，种子 -）`
+
+    - 生效 rank 取 `metrics["selection_rank"]`：引擎实际怎么排的。缺键写 `-`，
+      不拿请求值冒充 —— 写错一个数字比留空更难查。
+    - 请求 rank 取 `metrics["selection_rank_requested"]`；只有引擎还没回显该键
+      时才退回 `requested_fallback`（CLI 参数），至少能看出这轮传了什么。
+    - 种子取 `metrics["selection_random_seed"]`：None 写 `-`，0 照写 `0`。
+    """
+    if not isinstance(metrics, dict):
+        metrics = {}
+    effective = _pick(metrics, "selection_rank")
+    requested = _pick(metrics, "selection_rank_requested")
+    if requested is None:
+        requested = requested_fallback
+    seed = _pick(metrics, "selection_random_seed")
+    seed_text = "-" if seed is None else _fmt_int(seed)
+    return (f"排序：{_rank_text(effective)}"
+            f"（请求 {_rank_text(requested)}，种子 {seed_text}）")
+
+
+def _show_selection_rank(metrics, requested: str) -> bool:
+    """要不要打印「排序：」行：只有非默认选择才打。
+
+    默认路径（请求 score、无种子、引擎回显 score 或还没回显）不打，保证不传
+    新参数时的 stdout 与改动前逐字节一致；reverse / random、random 缺种子被
+    引擎回退、以及显式给了种子这几种情况都打 —— 它们正是需要事后核对的实验口径。
+    """
+    if _rank_text(requested) != "score":
+        return True
+    if not isinstance(metrics, dict):
+        return False
+    if metrics.get("selection_random_seed") is not None:
+        return True
+    return any(_rank_text(metrics.get(key)) not in ("-", "score")
+               for key in ("selection_rank", "selection_rank_requested"))
 
 
 def _cache_count(stats, key: str) -> int:
@@ -552,10 +633,16 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"每日最多持仓只数，传给引擎 top_n（默认 {DEFAULT_TOP_N}）")
     parser.add_argument("--max-stocks", type=int, default=DEFAULT_MAX_STOCKS, metavar="N",
                         help=f"风控上限，传给 risk_overrides.max_stocks（默认 {DEFAULT_MAX_STOCKS}）")
+    parser.add_argument("--selection-rank", default="score",
+                        metavar="RANK",
+                        help=f"候选排序口径：{'/'.join(SELECTION_RANKS)}"
+                             f"（默认 score；reverse 用于反向对照，random 需配 "
+                             f"--selection-random-seed，否则引擎回退 score）")
     parser.add_argument("--selection-random-seed", type=int, default=None,
                         metavar="N",
-                        help="对照实验：在过线候选里按该种子随机挑（默认不启用；"
-                             "买入线仍看真实分数，只打乱排序，用于检验评分的排序信息量）")
+                        help="random 排序的随机种子（对照实验：在过线候选里按该"
+                             "种子随机挑；买入线仍看真实分数，只打乱排序，用于"
+                             "检验评分的排序信息量）")
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--cache-stats", action="store_true",
@@ -592,6 +679,10 @@ def _validate_args(args) -> str | None:
         return "--top-n 必须 ≥ 1"
     if args.max_stocks < 1:
         return "--max-stocks 必须 ≥ 1"
+    rank = _cell(args.selection_rank).lower()
+    if rank not in SELECTION_RANKS:
+        return (f"--selection-rank 只能是 {'/'.join(SELECTION_RANKS)}，"
+                f"收到 {args.selection_rank!r}")
     if args.selection_random_seed is not None and args.selection_random_seed < 0:
         return "--selection-random-seed 不能为负"
     if not args.cash > 0:
@@ -657,18 +748,22 @@ def main(argv: list[str] | None = None) -> int:
     if not codes:
         return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
 
-    config = {
-        "universe": codes,
-        "start_date": _cell(args.start),
-        "end_date": _cell(args.end),
-        "initial_cash": float(args.cash),
-        "top_n": int(args.top_n),
-        "risk_overrides": {"max_stocks": int(args.max_stocks)},
-    }
-    # 只有显式给了种子才写进 config：默认路径的 config JSON 保持逐字节不变，
-    # 免得历史产物的字段集合悄悄多出一项。
-    if args.selection_random_seed is not None:
-        config["selection_random_seed"] = int(args.selection_random_seed)
+    config = build_config(
+        codes,
+        start=args.start,
+        end=args.end,
+        cash=args.cash,
+        top_n=args.top_n,
+        max_stocks=args.max_stocks,
+        selection_rank=args.selection_rank,
+        selection_random_seed=args.selection_random_seed,
+    )
+    # random 缺种子不是参数错误：引擎会自己回退 score 并在 metrics 里回显
+    # requested，这里只提醒一句（退出码仍是 0），免得实验悄无声息地跑了主线。
+    if (config["selection_rank"] == "random"
+            and args.selection_random_seed is None):
+        print("警告：--selection-rank random 未配 --selection-random-seed，"
+              "引擎将回退按分排序", file=sys.stderr)
     task_id = f"pool-{tier}-{config['start_date']}-{config['end_date']}"
 
     # 同进程里可能已经跑过别的任务：先清零，后面读到的才是本次回测的计数。
@@ -729,8 +824,12 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 1
 
-    print(summarize(result.get("metrics")))
-    print(format_data_snapshot(result.get("metrics")))
+    metrics = result.get("metrics")
+    print(summarize(metrics))
+    # 非默认排序才多打一行：默认路径的 stdout 保持不变（既有快照测试逐字节比）。
+    if _show_selection_rank(metrics, config["selection_rank"]):
+        print(format_selection_rank(metrics, config["selection_rank"]))
+    print(format_data_snapshot(metrics))
     if args.cache_stats:
         print(format_metrics_cache_stats(metrics_stats))
         print(format_metrics_preload(metrics_preload))
