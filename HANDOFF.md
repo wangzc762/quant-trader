@@ -1188,3 +1188,32 @@ ncalls  tottime  cumtime  function
 
 
 
+
+## 35. 第 11 轮：行缓存快照、K 线日期数组、深度分析三段计时（`1b679ae`）
+
+### 35.1 改了什么
+
+1. **`metrics_store.preload(kind, codes)`**：回测开始前一次 `find({kind, code: {"$in": codes}}) + sort(code,date)`，按 code 分桶写入 `_snapshot`（不受 TTL/LRU 淘汰），`_rows_for` 先查快照。`backtest_pool` 在 `reset_metrics_cache()` 之后、引擎构造之前调用，`--cache-stats` 多打一行 `预载：codes=N rows=M`。
+2. **K 线日期数组缓存**：`_bars_cache` 旁新增 `_dates_cache`（`np.ndarray` 归一化日期），帧切片/取价改用 `searchsorted`，去掉每次调用的 `astype(str).str[:10]`（原来 1358 次 × 900 行 = 3.0s / 20.6s）。2131 组新旧逐值对比 0 差异。
+3. **深度分析三段计时**：`deep_signal` 落 `stages={data_ms, agents_ms, signal_ms}`；`token_source` 标 `estimate` 并在代码注释写明 TA-CN 拿不到真 token（`performance_metrics` 无 token 计数、messages 被 Msg Clear 清空）。
+
+### 35.2 真机读数（容器 `1b679ae`）
+
+- 全量 **`Ran 2925 tests / OK (skipped=24)`**。
+- 3y 全池 277 只：+42.50% / +11.61% / +30.89pp / 回撤 22.91% / Sharpe 0.939 / 48 笔（逐位不变）；**行缓存 `hit=84579 miss=377`（99.6%）**，改前 `hit=64486 miss=20470`（75.9%）。
+- 60 只 / 2025（hot 5 次）：`mean 7.40s`、`ms/eval 5.2`；改前 `mean 10.51s`、`ms/eval 7.8` → **hot 路径 −30%**。冷启动单次 24.16s / 8.83s 波动大，报性能一律看稳态。
+
+### 35.3 口径变化（必须记住）
+
+- `deep_signal.latency_ms` 现在是整段 `analyze_stock`（含数据准备与智能体），不再是「仅 process_signal」。历史 p50 18.9s 与新值不可直接比较。
+
+### 35.4 发现
+
+- `backend/tests/test_fast_second_usage.py:200-202` 的 `patch.dict("sys.modules", ...)` 退出时清空整个字典，会删掉窗口内新导入的 `numpy`，导致后续 `test_ab_calibration` 3 条失败（单跑通过）。属测试顺序污染，待修。
+
+### 35.5 待办
+
+1. 修 `sys.modules` 测试污染（改成精确增删被替换的键）。
+2. `backtest_sweep` / `backtest_benchmark` 也接 `preload`。
+3. 新口径重跑四窗口拆池与 §19 网格。
+4. `fund_flow` 历史只有 366 行（277 只 3y），预载收益受限；要更大收益得先扩数据。

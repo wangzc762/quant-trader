@@ -2975,3 +2975,26 @@ ncalls  tottime  cumtime  function
    - worker-b · `backend/engine/qbot_strategies.py` + `backend/tests/test_runtime_caches.py` · 日期数组缓存 + `searchsorted` 切片，逐位一致。
    - worker-c · `backend/engine/analyst.py` + `backend/engine/llm_usage.py` + `backend/tests/test_llm_usage.py` · 真实 token usage + 阶段耗时。
 5. **不做**：KDJ numpy 化（`ewm(adjust=True)` 非位精确，第 45 轮已撤）、不动风控参数、不扩数据。
+
+## 第 11 轮 · optimize/test（2026-11-04 10:33–11:00）
+
+**三处改动（提交 `1b679ae`）**
+1. `backend/engine/metrics_store.py`：新增 `preload(kind, codes)` 快照层——一次 `find({kind, code: {"$in": codes}}) + sort(code,date)` 按 code 分桶，写进不受 TTL/LRU 淘汰的 `_snapshot`；`_rows_for` 先查快照。`backtest_pool` 在 reset 之后、引擎构造之前预载 `fund_flow`。
+2. `backend/engine/qbot_strategies.py`：`_bars_cache` 旁边加 `_dates_cache`（归一化日期 `np.ndarray`），`_cached_frame_for_uncounted` / `_get_cached_price_uncounted` 用 `searchsorted` 切片，不再每次 `astype(str).str[:10]`；2131 组新旧逐值对比 0 差异。
+3. `backend/engine/analyst.py` + `llm_usage.py`：`analyze_stock` 三段计时 data/agents/signal 落库；深度路径 `token_source="estimate"`（TA-CN 拿不到真 token，代码注释写明）。
+
+**验证（容器 `1b679ae`，ready=200）**
+- 全量：`Ran 2925 tests in 142.449s / OK (skipped=24)`。
+- 3y 全池 277 只：+42.50% / 基准 +11.61% / 超额 +30.89pp / 回撤 22.91% / Sharpe 0.939 / 48 笔 / 跳过 19（与 §31 逐位一致）；**行缓存 miss 20470 → 377（命中率 99.6%）**；预载 `codes=277 rows=366`（fund_flow 历史本就稀疏）；3y 墙钟 78s。
+- 60 只 / 2025 基准（hot，5 次）：`mean 7.40s`（run1 8.83s、稳态 6.97–7.17s），`ms/eval 5.2`；改前基线 `mean 10.51s / ms/eval 7.8`；`ret=+19.76% / 16 笔` 逐位不变。
+
+**口径变化**
+- `deep_signal.latency_ms` 由「仅 process_signal」改为「整段 analyze_stock」，历史 p50 18.9s 不可直接比较（旧值只覆盖最后一段）。
+
+**发现（下一轮候选）**
+- `backend/tests/test_fast_second_usage.py:200-202` 用 `patch.dict("sys.modules", ...)`，退出时清空整个字典，删掉窗口内新导入的 numpy → 之后 `test_ab_calibration` 3 条失败（单跑 12/12 通过）。属既有测试顺序污染，应改成精确增删。
+
+**下一步**
+1. 修 `sys.modules` 测试污染（影响全量可复现性）。
+2. `backtest_sweep` / `backtest_benchmark` 也接 `preload`（现在只有 pool 接）。
+3. 用新口径重跑四窗口拆池与 §19 网格。
