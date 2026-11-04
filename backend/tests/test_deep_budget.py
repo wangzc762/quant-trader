@@ -15,8 +15,10 @@
 """
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
+from backend.engine import deep_budget as deep_budget_mod
 from backend.engine.deep_budget import (
     DEFAULT_DAILY_CALL_LIMIT,
     DEFAULT_DAILY_TOKEN_LIMIT,
@@ -326,6 +328,78 @@ class TestDeepCallReservation(unittest.TestCase):
                 spend["calls"] += 1
         self.assertEqual(verdicts, [True, True, True, True, False])
         self.assertEqual(spend["tokens"], 4 * DEEP_TOKENS)
+
+
+class _FakeCursor:
+    def __init__(self, docs):
+        self._docs = list(docs)
+
+    def __iter__(self):
+        return iter(self._docs)
+
+
+class _FakeCollection:
+    def __init__(self, docs=None, error=None):
+        self.docs = list(docs or [])
+        self.error = error
+        self.calls = []
+
+    def find(self, query, projection=None):
+        self.calls.append((query, projection))
+        if self.error is not None:
+            raise self.error
+        return _FakeCursor(self.docs)
+
+
+class _FakeDB:
+    def __init__(self, collection):
+        self.collection = collection
+        self.requested = []
+
+    def __getitem__(self, name):
+        self.requested.append(name)
+        return self.collection
+
+
+class TestSpendToday(unittest.TestCase):
+    """``spend_today`` 是模块里唯一碰 IO 的函数：读到的数字决定盘前闸门。"""
+
+    def test_sums_today_docs_and_marks_available(self):
+        db = _FakeDB(_FakeCollection([
+            {"prompt_tokens": 100, "completion_tokens": 10, "ok": True},
+            {"prompt_tokens": 50, "completion_tokens": 5, "ok": False},
+        ]))
+        spend = deep_budget_mod.spend_today(db=db)
+        self.assertEqual(spend["tokens"], 165)
+        self.assertEqual(spend["calls"], 2)
+        self.assertEqual(spend["failed"], 1)
+        self.assertFalse(spend["unavailable"])
+
+    def test_query_scoped_to_deep_scene_and_beijing_midnight(self):
+        col = _FakeCollection([])
+        frozen = datetime(2026, 11, 4, 6, 30, tzinfo=timezone.utc)  # 北京 14:30
+        deep_budget_mod.spend_today(db=_FakeDB(col), now=frozen)
+        query, _projection = col.calls[0]
+        self.assertEqual(query["scene"], "deep_signal")
+        # 北京 11-04 00:00 = UTC 11-03 16:00
+        self.assertEqual(query["created_at"]["$gte"],
+                         "2026-11-03T16:00:00.000+00:00")
+
+    def test_missing_db_is_unavailable_not_exception(self):
+        spend = deep_budget_mod.spend_today(db=None)
+        self.assertTrue(spend["unavailable"])
+        self.assertEqual(spend["tokens"], 0)
+
+    def test_query_error_is_unavailable_not_exception(self):
+        db = _FakeDB(_FakeCollection(error=RuntimeError("mongo down")))
+        spend = deep_budget_mod.spend_today(db=db)
+        self.assertTrue(spend["unavailable"])
+        self.assertEqual(spend["calls"], 0)
+
+    def test_get_db_failure_is_unavailable(self):
+        with mock.patch("backend.db.get_db", side_effect=RuntimeError("no config")):
+            spend = deep_budget_mod.spend_today()
+        self.assertTrue(spend["unavailable"])
 
 
 class TestPurity(unittest.TestCase):

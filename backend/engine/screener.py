@@ -2500,15 +2500,23 @@ def _news_prewarm_workers(raw=None) -> int:
 
 
 def _prewarm_qbot_review(pending) -> None:
-    """复核池并行前的网络预热：先新闻、再 K 线；失败只降速，不影响评分。
+    """复核池并行前的网络预热：新闻与 K 线**同时**跑；失败只降速，不影响评分。
 
     为什么要预热：`evaluate_symbol` 冷缓存时每只标的都要自己去拉 K 线和新闻，
     4 路线程只是把「等网络」叠在一起 —— 实测 20 只 16.87s、40 只更慢。把这两批
     IO 收拢到并发段之前（新闻自带 4 路并发 + 整体超时保护，K 线逐只但有库命中
     短路），之后的 4 路并行里就只剩纯 CPU 的因子计算。
 
+    为什么两段并发：新闻打分与 K 线落库是两套互不相干的缓存，原先串行跑相当于
+    把两段网络等待直接相加（实测整段 46s，两段各占一半）。这里各起一个线程同时
+    跑，墙钟≈两者较大值。`news_s`/`bars_s` 仍分别记录，但日志里的「耗时」取的是
+    整段墙钟，不是两者相加。
+
     只预热「本次真的要算的行」：`pending` 已经剔掉了 signals 已是 list 的旧行，
     这里若再按全池预取，等于让上游算过的标的重新联网一遍。
+
+    线程安全：codes/types 在主线程准备好，之后只读地传给两个 worker；两段各自
+    只读写自己的局部变量，不碰 df、不碰共享状态（logging 本身线程安全）。
 
     预热永不抛异常：拿不到就让 worker 按旧路径自取，代价只是慢，不能因此让
     整轮选股失败 —— 预热是加速手段，不是前置条件。
@@ -2530,50 +2538,77 @@ def _prewarm_qbot_review(pending) -> None:
     type_desc = "/".join(sorted({"未知" if t is None else str(t)
                                  for t in types.values()})) or "未知"
 
-    news_s = 0.0
-    news_n = 0
-    # prewarm 的返回字典原样带进日志：只打「新闻 N 只」看不出是成功还是全超时。
-    news_scored = news_failed = news_timeout = None
-    try:
-        from backend.engine.news_sentiment import prewarm
-        t0 = time.monotonic()
-        result = prewarm(codes, types, max_workers=_news_prewarm_workers())
-        news_s = time.monotonic() - t0
-        # prewarm 返回 {"requested", "scored", ...}；桩/旧版拿不到就按提交数算。
-        if isinstance(result, dict):
-            req = result.get("requested")
-            news_n = len(codes) if req is None else int(req or 0)
-            news_scored = result.get("scored")
-            news_failed = result.get("failed")
-            news_timeout = result.get("timeout")
-        else:
-            news_n = len(codes)
-    except Exception as e:     # 新闻源不可用：K 线照预取，worker 回落自取
+    def _prewarm_news():
+        """新闻预热：返回 (耗时s, 只数, scored, failed, timeout)；永不抛。"""
+        news_s = 0.0
         news_n = 0
-        logger.warning("Qbot 复核新闻预热失败：%d 只（口径 %s），不影响评分: %s",
-                       len(codes), type_desc, e)
+        # prewarm 的返回字典原样带进日志：只打「新闻 N 只」看不出是成功还是全超时。
+        news_scored = news_failed = news_timeout = None
+        try:
+            from backend.engine.news_sentiment import prewarm
+            t0 = time.monotonic()
+            result = prewarm(codes, types, max_workers=_news_prewarm_workers())
+            news_s = time.monotonic() - t0
+            # prewarm 返回 {"requested", "scored", ...}；桩/旧版拿不到就按提交数算。
+            if isinstance(result, dict):
+                req = result.get("requested")
+                news_n = len(codes) if req is None else int(req or 0)
+                news_scored = result.get("scored")
+                news_failed = result.get("failed")
+                news_timeout = result.get("timeout")
+            else:
+                news_n = len(codes)
+        except Exception as e:     # 新闻源不可用：K 线照预取，worker 回落自取
+            news_n = 0
+            logger.warning("Qbot 复核新闻预热失败：%d 只（口径 %s），不影响评分: %s",
+                           len(codes), type_desc, e)
+        return news_s, news_n, news_scored, news_failed, news_timeout
 
-    bars_s = 0.0
-    bars_n = 0
-    try:
-        from backend.engine.qbot_strategies import prefetch_bars
-        from datetime import timedelta
-        today = date.today()
-        start = (today - timedelta(days=QBOT_PREWARM_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-        end = today.strftime("%Y-%m-%d")
-        t0 = time.monotonic()
-        # instrument_type 传 None：个股/ETF 都能吃预取，函数内部按代码判口径，
-        # 且已经有库命中短路，不会为已落库的标的多打接口。
-        prefetch_bars(codes, start, end, None)
-        bars_s = time.monotonic() - t0
-        bars_n = len(codes)
-    except Exception as e:
+    def _prewarm_bars():
+        """K 线预取：返回 (耗时s, 只数)；永不抛。"""
+        bars_s = 0.0
         bars_n = 0
-        logger.warning("Qbot 复核K线预取失败：%d 只（口径 %s），不影响评分: %s",
-                       len(codes), type_desc, e)
+        try:
+            from backend.engine.qbot_strategies import prefetch_bars
+            from datetime import timedelta
+            today = date.today()
+            start = (today - timedelta(days=QBOT_PREWARM_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+            end = today.strftime("%Y-%m-%d")
+            t0 = time.monotonic()
+            # instrument_type 传 None：个股/ETF 都能吃预取，函数内部按代码判口径，
+            # 且已经有库命中短路，不会为已落库的标的多打接口。
+            prefetch_bars(codes, start, end, None)
+            bars_s = time.monotonic() - t0
+            bars_n = len(codes)
+        except Exception as e:
+            bars_n = 0
+            logger.warning("Qbot 复核K线预取失败：%d 只（口径 %s），不影响评分: %s",
+                           len(codes), type_desc, e)
+        return bars_s, bars_n
 
+    news_s = bars_s = 0.0
+    news_n = bars_n = 0
+    news_scored = news_failed = news_timeout = None
+    # 墙钟起点：两段并发，总耗时取墙钟（≈较慢那段），不是 news_s + bars_s。
+    wall_t0 = time.monotonic()
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        # 只有两段，两个线程足够：真正等的是网络，不是 CPU，再多只会空转。
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="qbot-prewarm") as pool:
+            news_fut = pool.submit(_prewarm_news)
+            bars_fut = pool.submit(_prewarm_bars)
+            news_s, news_n, news_scored, news_failed, news_timeout = news_fut.result()
+            bars_s, bars_n = bars_fut.result()
+    except Exception as e:     # 线程池都起不来（极端资源不足）：整体放弃，仍不抛
+        logger.warning("Qbot 复核预热线程池不可用：%d 只（口径 %s），不影响评分: %s",
+                       len(codes), type_desc, e)
+    wall_s = time.monotonic() - wall_t0
+
+    # 分项耗时只进 debug：info 行保持原格式（总耗时是墙钟，不是两项相加）。
+    logger.debug("复核池预热分项：新闻 %.1fs / K线 %.1fs（并发，墙钟 %.1fs）",
+                 news_s, bars_s, wall_s)
     logger.info("复核池预热 %d 只（新闻 %d 只 / K线 %d 只，耗时 %.1fs；新闻 scored=%s failed=%s timeout=%s）",
-                len(codes), news_n, bars_n, news_s + bars_s,
+                len(codes), news_n, bars_n, wall_s,
                 news_scored, news_failed, news_timeout)
 
 

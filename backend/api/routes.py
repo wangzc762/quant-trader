@@ -1547,19 +1547,71 @@ async def metrics_stats():
     return stats()
 
 
+def _deep_budget_snapshot() -> dict:
+    """深度分析（``scene="deep_signal"``）今天的额度快照，供 ``/api/llm/usage``。
+
+    盘前调度就是用 ``deep_budget`` 这三个函数决定「跑深度分析还是降级成快速
+    分析」的，但预算此前对外不可见 —— 只能进容器 curl，等于没法解释「今天
+    为什么降级了」。这里把同一份账本原样透出去，不另算一套口径。
+
+    ``remaining_*``：limit 为 0 表示该项不限，给 ``None`` 而不是 0，调用方
+    不必区分「没配限额」和「额度用完了」；已用超额时下限为 0，不出现负数。
+
+    这是**旁路信息**：``spend_today`` 自己已经保证读不到账时返回
+    ``unavailable=True`` 而不是抛异常，但预算块仍整体包一层 try/except ——
+    万一依赖缺失、字段类型脏或模块名变更漏出异常，用量报表也只该少一块
+    信息，不能因此 500（这条接口是页面上看成本的地方，挂了什么都看不到）。
+
+    同步 Mongo 查询的写法与本文件其他路由一致：``async def`` 里直接调用，
+    不为一次只读聚合单独开线程（见 ``/settings/apikeys``、``summarize``）。
+    """
+    try:
+        from backend.engine import deep_budget
+        limits = deep_budget.read_limits()
+        spend = deep_budget.spend_today()
+        decision = deep_budget.allow(spend, limits)
+        token_limit = int(limits.get("token_limit") or 0)
+        call_limit = int(limits.get("call_limit") or 0)
+        used_tokens = int(spend.get("tokens") or 0)
+        used_calls = int(spend.get("calls") or 0)
+        return {
+            "limit_tokens": token_limit,
+            "limit_calls": call_limit,
+            "used_tokens": used_tokens,
+            "used_calls": used_calls,
+            "used_failed": int(spend.get("failed") or 0),
+            "remaining_tokens": (None if token_limit == 0
+                                 else max(0, token_limit - used_tokens)),
+            "remaining_calls": (None if call_limit == 0
+                                else max(0, call_limit - used_calls)),
+            "unavailable": bool(spend.get("unavailable")),
+            "allow": bool(decision.get("allow")),
+            "reason": decision.get("reason"),
+        }
+    except Exception as e:  # noqa: BLE001 - 预算块失败只降级，不能让报表 500
+        logger.warning(f"深度分析预算快照失败: {e}")
+        return {"unavailable": True}
+
+
 @router.get("/llm/usage")
 async def llm_usage_stats(days: int = 7):
-    """LLM 调用用量：按场景/模型聚合 + 最近失败。（只读）
+    """LLM 调用用量：按场景/模型聚合 + 最近失败 + 深度分析日预算。（只读）
 
     days 夹到 1–90：0/负数按 1 天算，超大窗口按 90 天算，别的非法值退回 7。
     这里不能用 ``days or 7`` —— 0 是合法输入，会被 falsy 短路成 7。
+
+    ``deep_budget`` 只追加在路由这一层，**不进** ``summarize``：那是按天/按
+    场景的纯聚合函数，额度是「当下这一刻」的判定，混进去会让同一个 days
+    窗口在不同时刻返回不同的 total 语义。
     """
     from backend.engine.llm_usage import summarize
     try:
         d = int(days) if days is not None else 7
     except (TypeError, ValueError):
         d = 7
-    return summarize(days=max(1, min(d, 90)))
+    out = summarize(days=max(1, min(d, 90)))
+    out["deep_budget"] = _deep_budget_snapshot()
+    return out
 
 
 @router.post("/metrics/backfill")

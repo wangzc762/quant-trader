@@ -15,7 +15,9 @@
 
 - 全是纯函数，只有 :func:`read_limits` 读 ``os.environ``；不 import
   ``pymongo`` / ``requests``，不写文件、不连库、不做任何 IO。判定可以在任意
-  线程/进程里重复调用，结果只取决于入参。
+  线程/进程里重复调用，结果只取决于入参。**唯一例外是** :func:`spend_today`：
+  它要把「今天已经花了多少」读出来，必须碰一次 Mongo；连接是惰性的、可注入
+  （``db=``），任何异常都降级成 ``{"tokens": 0, "unavailable": True}``。
 - **永不抛异常**：预算判定是旁路能力，脏数据（缺字段、``None``、字符串、
   负数、非 dict 文档）一律降级成 0 或跳过，绝不能因为一条脏记录让盘前分析
   整体失败。
@@ -44,6 +46,13 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+
+# 预算口径按**上海自然日**清零：盘前 08:50 触发时，UTC 还是前一天 00:50，
+# 用 UTC 日期会把「今天的钱」算到昨天头上。
+_SHANGHAI = timezone(timedelta(hours=8))
+DEEP_SCENE = "deep_signal"
+DEFAULT_COLLECTION = "token_usage"
 
 # 0 表示「不限」。用 0 而不是 None 作为默认值，是为了让环境变量缺失时
 # 自然落回「不设限」，不改变现有部署的行为。
@@ -72,6 +81,7 @@ __all__ = [
     "REASON_CALL_EXHAUSTED",
     "REASON_INSUFFICIENT_HEADROOM",
     "spend_from_docs",
+    "spend_today",
     "read_limits",
     "allow",
     "deep_call_reservation",
@@ -280,6 +290,70 @@ def allow(spend, limits) -> dict:
         "tokens_left": tokens_left,
         "calls_left": calls_left,
     }
+
+
+def _beijing_midnight_utc_iso(now=None) -> str:
+    """今天 00:00（上海）对应的 UTC ISO 串，用来查「今天」的用量。
+
+    ``now`` 允许注入（测试用）；不带时区的时间按 UTC 解释。返回带毫秒的
+    字符串，因为 ``token_usage.created_at`` 就是 ``isoformat`` 写进去的。
+    """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(_SHANGHAI)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _usage_collection() -> str:
+    """``token_usage`` 的集合名；计量模块缺失时退回字面量。"""
+    try:
+        from backend.engine.llm_usage import COLL
+        return COLL
+    except Exception:            # noqa: BLE001 - 集合名不重要到可以阻断报表
+        return DEFAULT_COLLECTION
+
+
+def spend_today(db=None, now=None) -> dict:
+    """今天（上海自然日）已经花在深度分析上的额度。
+
+    这是本模块唯一碰 IO 的函数。返回::
+
+        {"tokens": int, "calls": int, "failed": int, "unavailable": bool}
+
+    - ``tokens`` / ``calls`` / ``failed`` 语义同 :func:`spend_from_docs`；
+    - ``unavailable``：读不到账（Mongo 不可用、查询报错、缺 pymongo）时为
+      ``True``。**调用方要按「没花过钱」处理并放行** —— 读不到账不等于已经
+      花完，把深度分析全关掉会让盘前直接降级成瞎子；准确性由调用方的
+      warning 日志兜底。
+
+    Args:
+        db: 可选，注入的 Mongo 数据库句柄（测试用）；缺省惰性 ``get_db()``。
+        now: 可选，判定「今天」的基准时间（测试用）。
+
+    本函数**永不抛异常**。
+    """
+    empty = {"tokens": 0, "calls": 0, "failed": 0, "unavailable": True}
+    try:
+        if db is None:
+            from backend.db import get_db
+            db = get_db()
+    except Exception:            # noqa: BLE001 - 缺 pymongo / 配置错都算读不到
+        return empty
+    if db is None:
+        return empty
+    try:
+        collection = db[_usage_collection()]
+        cursor = collection.find(
+            {"scene": DEEP_SCENE, "created_at": {"$gte": _beijing_midnight_utc_iso(now)}},
+            {"_id": 0, "prompt_tokens": 1, "completion_tokens": 1, "ok": 1},
+        )
+        spend = spend_from_docs(list(cursor))
+    except Exception:            # noqa: BLE001 - 查询失败同样按「读不到」处理
+        return empty
+    spend["unavailable"] = False
+    return spend
 
 
 def deep_call_reservation(est_tokens, spend, limits) -> dict:

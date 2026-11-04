@@ -153,25 +153,17 @@ def _beijing_day_start_utc_iso() -> str:
 def _deep_spend_today() -> dict:
     """今天已花掉的深度分析额度（读 token_usage 的 deep_signal 文档）。
 
-    MongoDB 不可用或查询失败时**返回零值并放行**（``unavailable=True``）：
-    读不到账不等于已经花完，把深度分析全部关掉会让盘前直接降级成瞎子；
-    准确性由日志兜底 —— 调用方看到这个标志会打一条 warning。
+    实现已下沉到 ``backend.engine.deep_budget.spend_today``：API 侧也要读同一
+    份数字，而从 API 导入本模块会连带 apscheduler。这里只保留薄封装，行为
+    不变 —— MongoDB 不可用或查询失败时返回零值并标 ``unavailable=True``
+    （读不到账不等于已经花完，把深度分析全关掉会让盘前直接降级成瞎子），
+    准确性由调用方的日志兜底。
     """
-    doc_filter = {"scene": "deep_signal",
-                  "created_at": {"$gte": _beijing_day_start_utc_iso()}}
-    projection = {"_id": 0, "prompt_tokens": 1, "completion_tokens": 1, "ok": 1}
-    try:
-        from backend.db import get_db
-        from backend.engine import deep_budget
+    from backend.engine import deep_budget
 
-        db = get_db()
-        if db is None:
-            return {"tokens": 0, "calls": 0, "failed": 0, "unavailable": True}
-        docs = list(db[deep_budget_collection()].find(doc_filter, projection))
-        spend = deep_budget.spend_from_docs(docs)
-        spend["unavailable"] = False
-        return spend
-    except Exception as e:
+    try:
+        return deep_budget.spend_today()
+    except Exception as e:       # pragma: no cover - 兜底，spend_today 本身不抛
         logger.warning("[deep_budget] 读取今日深度分析用量失败，本次不拦截: %s", e)
         return {"tokens": 0, "calls": 0, "failed": 0, "unavailable": True}
 
