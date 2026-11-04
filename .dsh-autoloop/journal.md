@@ -3294,3 +3294,35 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 **下一轮优先级**：①选股两次运行 `buyable_count` 3 vs 0 的根因（先查是否行情快照时间差导致分数漂移）；②`deep_signal` 的真实 token（现在仍是 `token_source=estimate`）与 `stages` 三段的占比；③system 段（~1153 字符，占 prompt 68–74%）的 A/B 裁剪，样本要包含真实买卖点。
 
 **6. 「两次选股 buyable 3 vs 0」已当场查明：不是顺序依赖，是盘中行情漂移。** 连续两次 un_screening（13:1x，A 股下午盘）对比 15 只候选：共同标的分数差 1e-4~4e-3，且候选集合本身变了（ 01283/302132 只在第二次、300015/600801 只在第一次）。0.60 买入线附近的标的会随几分钟的报价/新闻刷新跨线，所以 uyable_count 抖动是**输入在变**，不是排序不确定。教训：比较两次选股必须冻结快照（save=True 的快照文档或固定行情时间），否则读数不可比。
+
+## 第 19 轮 · analyze（11-04 下午，只读诊断）
+
+**1. `deep_signal` 的 token 为什么一直是 estimate**
+
+`backend/engine/analyst.py:332-336` 的注释写明了：TradingAgents-CN 的 `propagate()` 只返回 `final_state`，`performance_metrics` 里只有节点耗时、没有 token 计数；messages 又被各分析师的 `Msg Clear` 节点清空，取不到每次调用的 `usage_metadata`。所以现在 `record(...)` 不传 `usage`，落库是 `token_source="estimate"`（`completion_chars` 当 completion token 的粗略替代）。
+
+**可行路径（本轮 W1）**：`langchain_openai.ChatOpenAI` 的 `_generate/_agenerate` 是 `invoke/batch/stream` 的公共落点，在 `propagate()` 前后用上下文管理器临时包一层、把 `response.llm_output["token_usage"]`（或 message 的 `usage_metadata`）累加到线程局部计数器，退出时把真实 `prompt_tokens/completion_tokens` 交给 `llm_usage.record(usage=..., token_source="provider:meter")`。拿不到就维持 estimate，不冒充。
+
+要点：只在深度分析期间打补丁（不能污染快速分析）；必须可重入、异常安全（`finally` 恢复原方法）；TA 可能用同一 client 跑多轮，计数要跨轮累加；测试用假 response 对象，不需要真模型。
+
+**2. system 段到底占多少**
+
+快速 prompt 的分段实测：`system 1153`（68.3%）、`tech 362`、`news 238`、`history 434`（典型样本 2192 字符）。system 的构成是 `_FAST_PROMPT_PREAMBLE`（~274）+ `PROMPT_RULE`（~256）+ 输出规格（~131）+ calibration（~392，已有预算上限「最多 5 行」）。**能压的只有 preamble 与输出规格**，而这两段直接约束「结论必须落在 买入/持有/卖出 + 置信度 + 理由」的格式，盲砍会把解析打崩。
+
+**本轮 W2**：新建 `backend/scripts/ab_system_prompt.py`，复用订单买入点做 as-of 回放，对 full（现状）与 compact（preamble 压到 ~40%、规则合并、输出规格保留原样）两版交替调用 quick 模型，统计 chars / action / confidence / latency / agreement。样本必须包含真实买入点（`ab_calibration` 已经证明只有 10 个点也能抓到一次边界分歧）。
+
+**3. 报告侧还看不清**
+
+`backend/scripts/llm_usage_report.py` 的 `deep_signal_section` 目前只给 n/ok/failed/p50 与最近几条；`token_source` 分布、`stages` 三段占比、以及「estimate 占比过高」的提示都没有。**本轮 W3** 补：按 scene 的 `token_source` 计数、`stages` 三段 p50 与占比、deep 的 `prompt_chars` 分位、estimate 行占比告警。
+
+**4. 并行拆分（文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/engine/analyst.py`、新建 `backend/tests/test_deep_token_meter.py` | `_deep_token_meter()` 上下文管理器：patch `ChatOpenAI._generate/_agenerate` 累加 usage，`finally` 恢复；`analyze_stock` 成功/失败都带 `usage` + `token_source="provider:meter"`（拿不到则 estimate）；≥10 条测试 |
+| W2 | 新建 `backend/scripts/ab_system_prompt.py`、`backend/tests/test_ab_system_prompt.py` | full/compact 两版 system 的 as-of A/B：`--codes/--limit/--dry-run/--json`，输出 chars/action/conf/latency/agreement；不写入业务集合 |
+| W3 | `backend/scripts/llm_usage_report.py`、`backend/tests/test_llm_usage_report.py` | `token_source` 分布、`stages` 三段占比、estimate 占比告警、deep 的 prompt_chars 分位 |
+
+**5. 明确不做**：不裁 calibration（A/B 已证明它压住过一次边界买入）；不改风控参数；不碰选股阈值 0.60。
+
+**下一轮验收口径**：①容器内假 client 单测 + 真机 `analyze_stock` 一条，看 `token_usage.token_source` 是否变 `provider:meter`、`usage` 是否非空；②`ab_system_prompt --dry-run` 与真跑 10 个买入点，记录 agree/延迟差；③`llm_usage_report --days 7 --deep-only` 能看到 stages 与 token_source。
