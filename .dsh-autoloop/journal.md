@@ -2961,3 +2961,17 @@ ncalls  tottime  cumtime  function
 - 用量台账（`llm_usage_report --days 2`）：127 次 / 成功 119 / 失败 8；`ab_fast_quick` **66 次（6 失败）**、`ab_replay` 40、`deep_signal` **8 次 ok=8、p50 18.9s**、`fast_quick` 6；分段 system 68.3% / tech 20.0% / news 9.2% / history 2.5%。说明：①A/B 的实验调用确实被隔离记成 `ab_fast_quick`；②深度分析终于有台账，且单次约 19s、prompt 3063 字符（只计喂给 SignalProcessor 的报告，多智能体内部消耗未计）。
 - 结论：本轮三项验收（行缓存读数、A/B 工具、打标泄漏修复）全部通过；无待修失败点。
 - 下一轮优先级：①`metrics_store` 行缓存按 code 一次取 + 二分（miss 2 万次仍贵）；②`deep_signal` 内部 token 真值（TradingAgents 回调/usage 注入，现只记报告长度，占比是下限）；③校准段 A/B 扩到 20–30 点并复验分歧点；④KDJ 递推闭式（仅在有 1e-12 校验方案时）。
+
+
+## 第 10 轮 · analyze（2026-11-04 10:40）
+
+**只读诊断，不改代码。**
+
+1. **行缓存 miss 的真实根因（实测，不是猜）**：容器内插桩 60 只 / 2025-11→2026-10 回测，`_rows_for` 被调用 2202 次，`miss=133`，而唯一 key 数恰好 133（60 个 universe + 73 个 ETF 成分股），`max_cache_size=133`、无淘汰 → **一次一取，缓存本身没坏**。反推 277 只 3y 的 `miss=20470`：`_ROWS_CACHE_MAX=512` 被 193 只 ETF 展开出的数千个成分股 key 打爆，universe 里 726 行的条目被 LRU 踢出后反复重取（每次 ~900 行）。修法：给 universe 加「钉住」层——`metrics_store.preload(codes)` 用一次 `{"kind":..., "code": {"$in": codes}}` 查询按 code 分组放进不受淘汰的 snapshot，`_rows_for` 先查 snapshot；`backtest_pool` 在 reset 后、引擎构造前调用。顺带把 277 次回库压成 1 次。
+2. **日期归一热点**：`_cached_frame_for_uncounted` / `_get_cached_price_uncounted` 每次都 `df[date_col].astype(str).str[:10]`（~900 行 × 1358 次 = 3.06s / 20.59s），`_cached_frame_for` 还做 `df[(dates <= as_of).to_numpy()]` 全表布尔拷贝。修法：帧缓存附带归一后的 `np.ndarray` 日期（`_bars_cache` 值由 2 元组改 3 元组，所有写入点同步），切片改 `np.searchsorted` + `iloc[:pos]`。必须逐位一致，用随机帧/随机 as_of 与旧实现对比。
+3. **deep_signal 的耗时/令牌只有总数**（8 次、p50 18.9s、token 按字符估算）。修法：`token_usage` 记 provider 返回的真实 usage（若有），并给 `process_signal` 加「数据/agents/信号」三段耗时。
+4. **并行拆分（3 路，文件不相交）**：
+   - worker-a · `backend/engine/metrics_store.py` + `backend/tests/test_metrics_store_cache.py` · `preload(codes)` 快照层 + 计数口径不变。
+   - worker-b · `backend/engine/qbot_strategies.py` + `backend/tests/test_runtime_caches.py` · 日期数组缓存 + `searchsorted` 切片，逐位一致。
+   - worker-c · `backend/engine/analyst.py` + `backend/engine/llm_usage.py` + `backend/tests/test_llm_usage.py` · 真实 token usage + 阶段耗时。
+5. **不做**：KDJ numpy 化（`ewm(adjust=True)` 非位精确，第 45 轮已撤）、不动风控参数、不扩数据。
