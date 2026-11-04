@@ -362,7 +362,7 @@ class FormatDataSnapshotTest(unittest.TestCase):
         self.assertEqual(line, "数据快照：2026-11-04T16:01:29 / 0 行 / 未知 只")
 
 
-class BuildConfigTest(unittest.TestCase):
+class PoolBuildConfigTest(unittest.TestCase):
     """`build_config()`：rank 总是落盘，seed 只在显式给了才落盘。"""
 
     def test_rank_defaults_to_score_and_seed_is_absent(self):
