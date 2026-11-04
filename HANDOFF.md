@@ -1149,5 +1149,42 @@ ncalls  tottime  cumtime  function
 2. system 段占 prompt 68–74%，做一次真实买卖样本的 A/B（此前 5 个有信息样本全 HOLD，证明不了）。
 3. `metrics_store` 行缓存在盘前链路的收益要实测（`cache_stats` 已可用）；若为 0 就不要在实时路径引入任何缓存。
 
+---
+
+## 34. 第 45 轮：池级行缓存读数、校准段 A/B，以及一个进程级副作用泄漏（`2598dac`）
+
+### 34.1 改了什么
+
+1. **池回测报告行缓存命中**（`backend/scripts/backtest_pool.py`）：`--cache-stats` 与控制台第 2 行、JSON 顶层 `metrics_cache_stats`（恒写）接入 `metrics_store.cache_stats()`；`_reset_metrics_cache()` 与 qbot 的 reset 并排、在引擎构造前执行，避免把上一轮的命中算进这一轮。测试 147 条（新增 `FormatMetricsCacheStatsTest`、`CliMetricsCacheStatsTest`）。
+2. **校准段 A/B 工具**（`backend/scripts/ab_calibration.py`，791 行 / 38 测试）：从回测 orders 取买入决策点，按 as-of 重建技术面，同一份 prompt 派生出「full（真实 `_review_calibration()` 文本）」与「compact（固定一句话）」两版，交替调用 quick 模型（奇数点 full 先），统计 chars / action / confidence / latency / agreement。用量 scene 打 `ab_` 前缀，不混进生产看板；`--dry-run` 只拼 prompt 不调模型。
+
+### 34.2 修掉的缺陷：`_tag_usage_scene` 的进程级泄漏
+
+工具把 `analyst._record_llm` 包装成加 `ab_` 前缀的版本，**跑完不还原**。同进程里接着跑任何 `fast_quick` 记账都会被记成 `ab_fast_quick`；实测 `test_ab_calibration` 先于 `test_prompt_budget` 执行时，后者「用量已落库」的断言必红（单跑却过）。这正是「测试顺序依赖」的典型来源。
+
+- 修法：`_tag_usage_scene` 返回 `restore()`，`main()` 用 `try/finally` 还原；重复打标时返回空还原函数（不会叠成 `ab_ab_`）。
+- 回归测试 3 条：打标后还原、幂等、`main()` 跑完 `analyst._record_llm` 仍是原对象。
+- 一般教训：**任何进程级 monkeypatch 都必须有配对的还原路径**，哪怕只是改个字符串前缀；测试里「单跑绿、合跑红」优先怀疑这类泄漏。
+
+### 34.3 真机验证（`2598dac`，已部署，ready=200）
+
+- 容器全量：**`Ran 2864 tests in 144.243s / OK (skipped=24)`**。
+- 3y 全池（277 只）：**+42.50% / 基准 +11.61% / 超额 +30.89pp / 回撤 22.91% / Sharpe 0.939 / 48 笔**（与 §31/§33 逐位一致）；`行缓存：hit=64486 miss=20470（75.9%）`，bars 99.8%、price 100%、eval 0%。
+- 校准段 A/B（277 只池的真实 10 个买入点，真模型）：chars **1536.8 → 1172.8（−23.7%）**；**agree 9/10（90%）**；置信度均值 0.598 → 0.593（−0.005）；延迟 8160 → 7934ms（−0.2s，不显著）。
+- 唯一分歧：`300124` 2023-11-02，full=`持有 0.55`、compact=`买入 0.56` —— 去掉校准段后模型在买入线附近更敢下手。
+- **结论：不裁校准段**。它只有 392 字（23.7% 的 prompt），却真的压住过一次边界买入；延迟上也没有可回收的收益。system 段其余部分同理（占 68–74%，但没有证据表明删掉不改变判断）。
+
+### 34.4 放弃的一项：KDJ 的 numpy 化
+
+`_kdj_macd_signal` 占画像 4.1s/20.6s，但 `ewm(adjust=True)` 的权重是 `(1−α)^k` 的重尾归一，不是简单 EMA，无法用 `sliding_window_view` 逐位复刻。worker 试了 10 个探针脚本仍未做到 bit-exact，遂撤销（仓库里 10 个 `_probe_ewm*.py` 已清）。**教训：向量化只有在能证明「与旧实现逐位一致」时才上线；差 1ulp 就不是等价替换。**
+
+### 34.5 待办
+
+1. `metrics_store` 行缓存 miss 仍有 20470 次（3y/277 只），命中率 75.9%：可考虑「同 code 全量一次取、按 as_of 二分」而不是每日期一次查询。
+2. 校准段 A/B 只有 10 点，需 20–30 点复验；另可取「分歧点」单独加跑 3 次，看是不是采样噪声。
+3. KDJ 若要提速，只能重写成「递推 + 闭式系数」，并用真实序列 1e-12 级校验，不能拿近似当等价。
+4. history 段仍无证据（台账 2026-06-25 才起），等更多真实买入样本。
+
+
 
 

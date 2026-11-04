@@ -2946,12 +2946,10 @@ ncalls  tottime  cumtime  function
 - worker-c · 新建 `backend/scripts/ab_calibration.py` + `backend/tests/test_ab_calibration.py` · 用回测真实决策点（`orders` 的买入日）重拼 prompt，full calibration vs 「样本不足一句话」两版，调真模型比 action 一致率/延迟/chars；只读、不改生产行为。
 
 **验收口径**：`backtest_benchmark` 同口径 wall 必须低于 20.59s 且 `ret/trades` 逐位不变；3y 全池 +42.50%/48 笔不变；容器全量绿。
-
-
-
-
-
-
-
-
-
+**第 45 轮 · optimize/test（2026-11-04 10:00–10:30）**
+- worker-a（KDJ numpy）**中断**：`ewm(adjust=True)` 是重尾归一权重，10 个探针脚本都做不到 bit-exact，撤销；10 个 `_probe_ewm*.py` 已清。教训：向量化必须逐位等价才上。
+- worker-b 交付：`backtest_pool --cache-stats` + JSON `metrics_cache_stats`；真机 3y/277 只 `hit=64486 miss=20470（75.9%）`，收益仍 +42.50%/48 笔逐位一致。
+- worker-c 交付：`ab_calibration.py`（791 行/38 测）+ 真机 A/B：10 点 chars −23.7%，**agree 9/10**，conf −0.005，延迟 −0.2s；唯一分歧 `300124 2023-11-02` full=持有 0.55 / compact=买入 0.56 → **结论：不裁校准段**。
+- 修掉一个真缺陷：`_tag_usage_scene` 打标后不还原，导致同进程后续 `fast_quick` 记成 `ab_fast_quick`；`test_prompt_budget` 单跑绿、与 `test_ab_calibration` 串跑红。改为返回 restore + `main()` try/finally，加 3 条回归。
+- 提交 `2598dac` → 部署 → 容器 **`Ran 2864 tests / OK (skipped=24)`**，ready=200。HANDOFF §34。
+- 下一轮候选：①`metrics_store` 行缓存 miss 2 万次（按 code 一次取 + 二分）；②校准段 A/B 扩到 20–30 点；③KDJ 递推闭式；④history 段等样本。
