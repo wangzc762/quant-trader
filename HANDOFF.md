@@ -1439,3 +1439,28 @@ category_pct: tool_calls 17.2 / message_clearing 11.4 / research_team 20.3
 2. 预算按**金额**而非 token 更贴近账单：单价可配后，可以让 `deep_budget` 直接吃「元」上限。
 3. `stream()/astream()` 仍不在 meter 覆盖内（当前 TA 走 `_generate`）。
 4. 若哪天把 deep/quick 真的配成不同模型，`deep_cost_report` 的错模型告警会自动开始生效——先确认记账已按 `deep_model` 落库（本轮已改）。
+
+### §36.6 测试相位补记：预扣会越过限额（已修）、真机深度分析落地 `provider:meter`（14:40–14:50，`15e1c2b`）
+
+**发现：`allow()` 只判「当前余额」，预扣后才越线。** 8 线程并发、限额 300k、单只预留 120k：
+
+```
+allowed: 3  spend: {'tokens': 360000, 'calls': 3}     # 超了 60k
+reasons: ['token_budget_exhausted']
+```
+
+根因是判定用的是 `allow(spend, limits)`（只看 `spend.tokens < limit`），预扣发生在判定之后，最多能越一只的预留量。修法：`_reserve_deep_slot` 先判 `used + reserve > token_limit` → 返回 `insufficient_headroom` 且**不预扣**。复测同一场景：`allowed: 2  spend: {'tokens': 240000}`，恰好卡在 300k 以内。
+
+**真机深度分析（`600519` 2026-11-04，14:39–14:46）：**
+
+| 字段 | 值 |
+|---|---|
+| latency | 421,455 ms（`agents 402,418 / data 2,726 / signal 16,311`） |
+| token | prompt 89,629 + completion 43,798 = **133,427**（`meter_calls=17`） |
+| `token_source` | **`provider:meter`**（`record(token_source=...)` 落库生效） |
+| `usage_source` / `meter_models` | `provider:meter` / `[{deepseek-v4.1-flash, 17 calls, 89,629/43,798}]` |
+| `agent_timing` | `total_s=395.37`，`top` 仍是错位一位的读数（§34.2） |
+
+**报表与预算联动：** `deep_cost_report --days 1` → 12 条、267,572 token、**¥1.0675**（今日 264,498）；`_deep_spend_today()` = `{tokens: 264498, calls: 11}`，按 600k 限额与 120k 预留，今日还能放 2 只。容器全量 **`Ran 3251 tests / OK (skipped=24)`**。
+
+教训：**「判定 + 预扣」必须把预扣量算进判定**，否则并发下限流器本身就制造越线；这类缺陷单线程测试看不出来，得用线程池真跑一次。

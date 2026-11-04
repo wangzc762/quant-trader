@@ -3463,3 +3463,29 @@ aroon|0        9    33.33%   +3.05%   -7.45%
 2. 预算改按金额（单价可配后直接吃「元」上限）。
 3. `stream()/astream()` meter 覆盖。
 4. deep/quick 真配成不同模型时，复核报表告警与落库模型。
+
+## 第 24 轮 · 2026-11-04 14:36–14:52 · test（预算闸门的并发缺陷已修，真机深分析落地 `provider:meter`）
+
+**真实验证命令与输出**
+
+1. 并发预扣（容器内 8 线程、限额 300k、预留 120k）
+   - 修前：`allowed: 3  spend: {'tokens': 360000, 'calls': 3}` —— 越线 60k。
+   - 原因：`allow()` 只看当前余额，预扣发生在判定之后。
+   - 修：`_reserve_deep_slot` 增加 `used + reserve > token_limit → insufficient_headroom`（拒绝时不预扣）+ 2 条测试（`15e1c2b`）。
+   - 修后：`allowed: 2  spend: {'tokens': 240000}`，恰好卡住。
+2. Mongo 读不到时 fail-open：`_deep_spend_today()` → `{'tokens': 0, 'calls': 0, 'failed': 0, 'unavailable': True}`，随后 `allow=True`（不会把深分析全关掉）。
+3. 真机深度分析（`600519`，14:39–14:46，421s）：`token_source="provider:meter"`、`prompt 89,629 / completion 43,798 / 133,427`、`meter_calls=17`、`meter_models=[{deepseek-v4.1-flash,17}]`、`stages={data:2726, agents:402418, signal:16311}`、`agent_timing.total_s=395.37`。
+4. 报表/预算联动：`deep_cost_report --days 1` → 12 条 / 267,572 token / **¥1.0675**；`_deep_spend_today()` = `{tokens: 264498, calls: 11}` → 还能放 2 只（600k 限额、120k 预留）。
+5. 容器全量：**`Ran 3251 tests / OK (skipped=24)`**；`/health/ready=200`；部署 `15e1c2b`。
+
+**本轮修掉**
+- 预算闸门的并发越线（判定未计入预扣量）。
+- 上一轮遗留：失败路径模型统一 `deep_model`、报表误报告警（已在 optimize 相位修，这里复验）。
+
+**记进 HANDOFF**：§36.6（并发缺陷 + 真机 133k token 读数）。
+
+**下一轮优先级**
+1. 明日 08:50 盘前看「深度分析预算」日志行与 `summary.deep_budget_skips`（唯一还没真机跑过的路径）。
+2. 预算支持按金额（单价可配 → 直接吃「元」上限），并接进日报。
+3. `stream()/astream()` 的 meter 覆盖（当前 TA 走 `_generate`）。
+4. 深度分析 133k/次 × 每天 N 只的 ROI 复核：`deep` 与 `fast` 的结论一致率、以及 deep 是否真的改变过越线决策（上一轮 A/B 只有 4 点）。
