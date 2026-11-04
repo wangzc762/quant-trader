@@ -195,9 +195,25 @@ def _reserve_deep_slot(limits: dict, spend: dict, reserve: int) -> dict:
 
     verdict = deep_budget.allow(spend, limits)
     if verdict.get("allow"):
+        need = max(0, int(reserve or 0))
+        try:
+            used = int(spend.get("tokens") or 0)
+        except (TypeError, ValueError):
+            used = 0
+        try:
+            token_limit = int((limits or {}).get("token_limit") or 0)
+        except (TypeError, ValueError):
+            token_limit = 0
+        if need and token_limit and used + need > token_limit:
+            # 只判「当前余额够不够」会放过一只预扣后会越线的标的：8 路并发
+            # 各看到「还有余额」，实测 300k 限额 / 120k 预留会放 3 只 = 360k。
+            # 这里连预扣后的余额一起判，宁可少跑一只深分析。
+            return {"allow": False, "reason": "insufficient_headroom",
+                    "tokens_left": max(0, token_limit - used),
+                    "calls_left": verdict.get("calls_left")}
         try:
             spend["calls"] = int(spend.get("calls") or 0) + 1
-            spend["tokens"] = int(spend.get("tokens") or 0) + max(0, int(reserve or 0))
+            spend["tokens"] = used + need
         except (TypeError, ValueError):
             # 脏值只影响下一次判定的精度，不影响这只能不能跑。
             pass

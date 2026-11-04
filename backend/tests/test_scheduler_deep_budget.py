@@ -126,6 +126,27 @@ class ReserveSlotTest(unittest.TestCase):
                                                spend, 120000)
         self.assertTrue(verdict["allow"])
 
+    def test_denies_when_reservation_would_overshoot(self):
+        # 限额 300k、已用 240k：再预留 120k 会到 360k，必须拒（而不是放行后越线）。
+        spend = {"tokens": 240000, "calls": 2}
+        limits = {"token_limit": 300000, "call_limit": 0}
+        verdict = scheduler._reserve_deep_slot(limits, spend, 120000)
+        self.assertFalse(verdict["allow"])
+        self.assertEqual(verdict["reason"], "insufficient_headroom")
+        self.assertEqual(verdict["tokens_left"], 60000)
+        self.assertEqual(spend["tokens"], 240000)   # 拒绝时不预扣
+
+    def test_exact_fit_is_allowed_then_exhausted(self):
+        spend = {"tokens": 480000, "calls": 4}
+        limits = {"token_limit": 600000, "call_limit": 0}
+        verdict = scheduler._reserve_deep_slot(limits, spend, 120000)
+        self.assertTrue(verdict["allow"])
+        self.assertEqual(spend["tokens"], 600000)
+        nxt = scheduler._reserve_deep_slot(limits, spend, 120000)
+        self.assertFalse(nxt["allow"])
+        self.assertIn(nxt["reason"], ("insufficient_headroom",
+                                      "token_budget_exhausted"))
+
 
 if __name__ == "__main__":
     unittest.main()
