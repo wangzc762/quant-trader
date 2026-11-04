@@ -3155,3 +3155,53 @@ metrics: {'total_return': 36.2, 'total_trades': 15, 'sharpe': 2.758}
    否则「哪个 agent 最慢」永远不可信。
 2. 四窗口读数更新进 HANDOFF §28（旧表是排序/指标修复前口径）。
 3. 新口径重跑 §19 参数网格（60 只抽样不够，要用 `--sample-size/--sample-seed`）。
+
+## 第 16 轮 · analyze（解读相位）
+
+**1. 盘前选股画像（容器内 cProfile，`run_screening("sim", save=False)`，124.2s / 11.47M 次调用）**
+
+```
+cumtime  函数
+124.2s   screener.run_screening
+ 49.2s   _apply_qbot_strategy_scores
+ 46.2s     _prewarm_qbot_review
+ 41.9s       news_sentiment.prewarm          ← 4 路并发、纯网络等待
+ 34.8s   _fetch_spot_data
+ 23.1s     _fetch_via_baostock_tencent       ← 主源失败后的兜底
+ 25.1s   _apply_llm_news_assessment
+ 22.7s     llm_batch_news_assessment（2 次 LLM 调用）
+```
+
+结论：**124s 里 42s 是新闻预热、25s 是 LLM 新闻研判、23s 是行情兜底**，纯 CPU 的因子计算不是瓶颈。
+三个候选动作：
+- 预热并发 4→8（东财是 IO 等待；要看 `failed/timeout` 是否升）；
+- 预热与 LLM 研判目前严格串行（后者依赖评分后的候选，不好提前）；
+- 行情兜底 23s 是 baostock→腾讯 的串联失败，属于数据源问题，先不动。
+
+**2. 待续清单里唯一「后端字段缺失」的真缺口**
+
+`backend/scheduler.py:360-369`：裁判不可用/异常时写 `{available:false, verdict:"unavailable"|"error", reason}`，
+**没有 `probability`**；前端已兜底（缺键显示「放行/否决」），但每个新消费者都得自己猜。
+`umpire.judge()` 正常路径是带 `probability` 的（`backend/engine/umpire.py:188`）。
+→ 本轮 W1 补 `probability: None` 并加测试。
+
+**3. 归因还停留在 /tmp 脚本**
+
+`backend/scripts/backtest_holdstats.py` 已经能算持有天数/退出原因，但没有「按因子票归因」；
+前几轮的归因（`kdj_macd|−` +2.42 等）都是临时脚本，下次要用还得重写。
+→ 本轮 W2 把它做成 `--by-factor`（买点 `features.vote_*` 分桶：笔数/胜率/均值/中位数），并补测试。
+
+**4. 本轮并行拆分（文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/scheduler.py`、新建 `backend/tests/test_umpire_payload.py` | 两处 `umpire_state` 带 `probability: None`；测试钉住 unavailable/error 两态与正常态 |
+| W2 | `backend/scripts/backtest_holdstats.py`、`backend/tests/test_backtest_holdstats.py` | `--by-factor` 因子归因（逐 vote 桶：n/win_rate/avg/median），纯函数可测 |
+| W3 | `backend/engine/screener.py`、`backend/engine/news_sentiment.py`、`backend/tests/test_screening_prewarm.py` | 预热并发可配（env `QT_NEWS_PREWARM_WORKERS`，默认 8）、预热结果结构化日志，测试覆盖解析/上限/回退 |
+| 主代理 | `HANDOFF.md`、journal | §28 四窗口表换成规范引擎读数；本轮验收/部署/真机验证 |
+
+**5. 明确不做**：不改风控参数、不裁 prompt 段、不动 KDJ/EWM（位精确做不到）、不扩数据源。
+
+**下一轮验收口径**：W1 用 `python -m backend.scripts.llm_usage_report --days 1 --deep-only` 之外，
+直接查 SQLite `signals.umpire` 是否出现 `probability: null`；W3 用真机 `run_screening` 对比
+duration / `scored` / `failed` / `timeout`，并抽查 3 只评分与改动前一致。
