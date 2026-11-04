@@ -401,6 +401,22 @@ class TestSpendToday(unittest.TestCase):
             spend = deep_budget_mod.spend_today()
         self.assertTrue(spend["unavailable"])
 
+    def test_omitted_db_connects_lazily(self):
+        """不传 db 才代表「帮我去连」；显式 None 是另一条路（见上一条）。"""
+        db = _FakeDB(_FakeCollection([{"prompt_tokens": 7, "completion_tokens": 3, "ok": True}]))
+        with mock.patch("backend.db.get_db", return_value=db):
+            spend = deep_budget_mod.spend_today()
+        self.assertFalse(spend["unavailable"])
+        self.assertEqual(spend["tokens"], 10)
+        self.assertEqual(spend["calls"], 1)
+
+    def test_explicit_none_does_not_connect(self):
+        """显式 None 时绝不能回退去连库，否则「没库」的语义会随环境漂移。"""
+        with mock.patch("backend.db.get_db") as get_db:
+            spend = deep_budget_mod.spend_today(db=None)
+        get_db.assert_not_called()
+        self.assertTrue(spend["unavailable"])
+
 
 class TestPurity(unittest.TestCase):
     """纯函数契约：判定不得修改入参，也不得依赖调用顺序。"""

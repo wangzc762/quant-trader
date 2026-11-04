@@ -72,6 +72,10 @@ REASON_INSUFFICIENT_HEADROOM = "insufficient_headroom"
 _PROMPT_KEYS = ("prompt_tokens", "input_tokens")
 _COMPLETION_KEYS = ("completion_tokens", "output_tokens")
 
+# spend_today 的「没传 db」哨兵。必须和显式 None 区分开：None 表示调用方
+# 已经确认没有可用的库（按 unavailable 返回），不传则表示「帮我去连一次」。
+_DB_UNSET = object()
+
 __all__ = [
     "DEFAULT_DAILY_TOKEN_LIMIT",
     "DEFAULT_DAILY_CALL_LIMIT",
@@ -315,7 +319,7 @@ def _usage_collection() -> str:
         return DEFAULT_COLLECTION
 
 
-def spend_today(db=None, now=None) -> dict:
+def spend_today(db=_DB_UNSET, now=None) -> dict:
     """今天（上海自然日）已经花在深度分析上的额度。
 
     这是本模块唯一碰 IO 的函数。返回::
@@ -329,18 +333,21 @@ def spend_today(db=None, now=None) -> dict:
       warning 日志兜底。
 
     Args:
-        db: 可选，注入的 Mongo 数据库句柄（测试用）；缺省惰性 ``get_db()``。
+        db: 数据库句柄。**不传**时惰性 ``get_db()``；显式传 ``None`` 表示
+            「调用方已经确认没有可用的库」，直接按 ``unavailable`` 返回。
+            两者必须区分开：早先的实现把 ``None`` 也当成「你去帮我连」，
+            于是同一个测试在本机（无 Mongo）通过、在容器里（有 Mongo）失败。
         now: 可选，判定「今天」的基准时间（测试用）。
 
     本函数**永不抛异常**。
     """
     empty = {"tokens": 0, "calls": 0, "failed": 0, "unavailable": True}
-    try:
-        if db is None:
+    if db is _DB_UNSET:
+        try:
             from backend.db import get_db
             db = get_db()
-    except Exception:            # noqa: BLE001 - 缺 pymongo / 配置错都算读不到
-        return empty
+        except Exception:        # noqa: BLE001 - 缺 pymongo / 配置错都算读不到
+            return empty
     if db is None:
         return empty
     try:

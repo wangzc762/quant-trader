@@ -41,6 +41,11 @@ services:
       APP_ENV: ${APP_ENV:-production}
       # 调度领导权归 quant-scheduler；API 容器不注册任务，避免多 worker/重启重复注册。
       SCHEDULER_ENABLED: "false"
+      # 深度分析日预算：真正熔断的是 quant-scheduler；这里配同一个值，只为让
+      # /api/llm/usage 的 deep_budget 块如实报出「限额多少、还剩多少」。
+      # 两边默认值必须一致，否则 API 会报一个调度器根本没在用的数字。
+      QT_DEEP_DAILY_TOKEN_BUDGET: ${QT_DEEP_DAILY_TOKEN_BUDGET:-600000}
+      QT_DEEP_DAILY_CALL_LIMIT: ${QT_DEEP_DAILY_CALL_LIMIT:-0}
       # 凭据一律走 .env（已被 .gitignore 忽略）。用 ${VAR:?} 形式：缺失时
       # compose 直接报错退出，而不是拿一个硬编码的 example 值连上去。
       # 稳定服务名优先；写错的容器名只会「静默降级」—— 见 QUANT_..._SPEC §5 P0-1。
