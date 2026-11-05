@@ -4803,3 +4803,53 @@ ytd −24.85；`mixed` 已改为按 code 判定（`e25af98`，容器 4076 tests 
 
 **明确不做**：不改默认风控（8%/20%）、不改排序、不调阈值 0.60——先把「干净数据上到底
 有没有 alpha」这件事说清楚。
+
+## 2026-11-05 · 第 25 轮（optimize → test）· y2 归因落地：满仓日必须记 `no_slot`
+
+**本轮交付**（提交 `7ab46e9`，容器 `Ran 4124 tests / OK (skipped=24)`）
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| W1 | `backend/scripts/rank_lab.py` + 测试 | 每格 `metrics.snapshot` 原样透传 + 顶层 `snapshots`/`mixed_snapshot` + 表头下「快照：…」行（50 tests） |
+| W2 | `backend/engine/backtest.py` + `test_backtest_candidate_days.py` | `reason` 四态 + `top_unbuyable_score` + `candidate_reasons` 计数（29 tests） |
+| W3 | `backend/scripts/backtest_holdstats.py` + 测试 | `--filter-type/--pool-file`（过滤在 FIFO 配对之前，整只剔除、`filtered_out` 不污染 `skipped_sells`；79 tests） |
+
+本地 226 tests OK；部署后容器全量 **4124 tests / OK (skipped=24)**，`/health/ready=200`。
+
+**真机 y2 归因与一次口径修正**
+
+第一次跑 y2（2024-11-01→2025-10-31，277 只、top_n=3、m5、只读）：
+
+```
+REASONS {'ok': 6, 'no_signal': 237, 'below_threshold': 0, 'no_slot': 0}
+```
+
+237 天被记成 `no_signal` —— 但打开 `candidate_days` 看，这些天 `held=5 / slots_free=0`：
+**满仓整天跳过选股 → passed=0/top_score=None → 旧判定树落到 no_signal**。这是标签错，
+不是数据错：y2 的真实处境是「没空位」，不是「没信号」。
+
+当场修（提交 `a61724f`）：`_candidate_reason(passed, buyable, top_score, slots_free=None)`
+把 `slots_free <= 0 → no_slot` 放在判定树第一条（`slots_free` 缺省时才退化为旧口径），
+引擎调用点传 `slots_free`，补一条单测钉住「满仓优先于信号分支」。部署后同一命令：
+
+```
+REASONS {'ok': 6, 'no_signal': 0, 'below_threshold': 0, 'no_slot': 237}
+```
+
+**结论（y2）**：243 个交易日里 237 天满仓、9 笔成交；策略在 y2 不是「选不出票」，
+而是「全年没有空位」。与 §28「时间换仓失败」的教训一致，但现在有逐日证据：
+- 满仓日占比 97.5%（237/243）—— 这是比「笔数少」更直接的策略健康指标；
+- 首日 `passed=24 / buyable=3`（top_n=3 卡掉 21 只），第三天起 `held=5`，之后直到结束没有任何空位；
+- 所以 y2 的 −15.45pp 超额不来自「选股质量」，而来自「年初买的 5 只要么一直拿到年底、要么止损后再无换仓窗口」。
+
+**并行跑着的实验**：`rank_lab --pools mixed --modes random --seeds 7,8,9,10,11 --max-etf-picks 0,1`
+（y3 与 ytd 各 10 格，带快照自证）→ 结果落 `/app/data/r26_cap_y3.json`、`/app/data/r26_cap_ytd.json`。
+
+**下一轮候选**（写入待办）：
+1. 收 cap 审计结果 → cap 是否有「跨种子、跨窗口」的稳定收益（此前两次都是非单调，需分布判定）；
+2. 「满仓日占比」进 HANDOFF 策略口径与日报（每日选股摘要加一行 `满仓/空槽天数`）；
+3. 若 y2 的根源是「无空位」，则评估「替换最弱持仓」而不是「加仓位」——此前因评估成本搁置，现在有干净数据 + 只读回测可跑；
+4. cap 若仍不稳健，明确写「ETF 配额不作为默认口径」。
+
+**教训**：新标签上线第一天就要用真机数据看分布 —— 如果只看单测（`passed=0 → no_signal` 的用例是绿的），
+237/243 的标签错误会一直躺在报表里没人发现。
