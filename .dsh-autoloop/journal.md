@@ -4176,3 +4176,35 @@ no-op；这轮我把 universe 扩到 277 只且窗口前推到 2023-11，缺前�
 - ytd 的 cap × 种子（确认尾部收益不是 y3 独有）。
 - 四个 CLI 统一 `--no-prefetch-write`，并让 `rank_lab` 默认只读（实验工具不该写生产库）。
 - 核对 16,054 次改写是否有标的丢了更早历史（`bar_store.coverage` 逐只比对）。
+
+
+## 2026-11-05 · iteration 3 test：只读预取与配置诊断的真机验证
+
+**验证结果**
+1. 引擎级 `prefetch_write=False`（不靠脚本注入）：20 只、ytd、`status=done`、
+   快照前后同为 `13:22:47`（`stable=True`），metrics 里没有多出 prefetch 键。
+2. 配置笔误：`codes` 当 `universe` → `universe 为空：请检查配置键 universe（不是
+   codes/code_list），当前配置键：['codes', 'end_date', 'start_date']`。
+3. **发现新问题（当场修掉）**：`max_etf_picks` 放进 `risk_overrides` 时引擎
+   `status=done`、参数被静默忽略 —— 这正是那 16 格「配额无效」的原因。修复：
+   - `BacktestEngine` 对 `risk_overrides` 未识别键发 warning（列出键名 + 提示
+     `max_etf_picks / selection_* / prefetch_write` 属于顶层）；
+   - `risk_overrides` 不是 dict 时 warning 后按空处理（以前抛 AttributeError）；
+   - 新增 3 条测试（未识别键告警、已知键不告警、脏值不崩），`Ran 96 tests / OK`。
+   - 真机复验：日志出现 `risk_overrides 含未识别键 ['max_etf_picks']...`，回测照常完成。
+4. 覆盖核对：277 只有 K 线；长历史标的（600519/000858/510050/300750）起始仍在 2022 年
+   （1028–1129 根）→ 16,054 次改写是 upsert，没有截断历史；`159901` 只有 2023-11-01
+   起 727 根是数据源覆盖问题（与事故无关，记为待办）。
+5. 容器全量 `Ran 3602 tests / OK (skipped=24)`（`a32baf5` 已部署、`ready=200`）。
+
+**提交**：`a32baf5 fix(backtest): warn on unknown risk_overrides keys instead of silently
+ignoring`（含 3 条测试）。
+
+**下一轮优先级**
+1. ytd 做「cap × 5 种子」分布，确认 cap 的尾部收益不是 y3 独有。
+2. 四个 CLI（pool/sweep/repeat/matrix）与 `rank_lab` 统一暴露 `--no-prefetch-write`，
+   并让实验类脚本默认只读（本轮靠脚本注入，容易漏）。
+3. 数据源覆盖：多只 ETF 只有 2023-11 之后的数据（`159901` 等），限制 ETF 侧 3 年
+   窗口；查 `_etf_hist_preferred` 与新接口能否补更早。
+4. 生产选股侧是否需要「同类资产集中度」约束（与 cap 同一思想），先看现有 regime
+   门控下的实际仓位结构。
