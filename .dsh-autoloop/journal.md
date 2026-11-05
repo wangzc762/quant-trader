@@ -4736,3 +4736,31 @@ argparse 直接 exit 2；`grep` 把错误吞掉后表现为「结果文件不存
   必须有 `sources`/`mixed`。
 - 「重建成功 + 审计 0 混源」之前，任何策略读数都不可发布；本轮把 9 月以来的混源读数全部作废。
 - 部署会杀容器内后台任务 → 数据作业期间禁止部署。
+
+
+### 第 23 轮（test）· 2026-11-05
+
+**真机验证（全部在 `quant_trader` 生产库、`e25af98` 镜像上）**
+1. 守卫：`_current_db_name() → 'quant_trader'`；`_ensure_purge_allowed(False)` 抛
+   `PurgeRefused`（「拒绝在生产库 'quant_trader' 上执行破坏性操作…」），`allow_prod=True` 放行。
+2. 审计新参数：`--codes-file codes3y.txt --pool-file mixed_pool.txt --repair-out /app/data/repair_now.txt`
+   → `重建清单已写入 …（0 只混源）`，文件 0 字节、退出码 0（干净状态与「写失败」可区分）。
+3. 快照来源维度：40 只/y3 真机 `--out` JSON 里 `data_snapshot` 7 键，
+   `sources=['em','tx']`。
+
+**当场修掉的缺陷（本轮最大收获）**：`mixed` 原本用**窗口级** `distinct("src")` 判 `len>1`，
+于是「每只代码都是单源、只是不同标的用了不同源」会被误报成混源 —— 上面那次真机就是
+`sources=['em','tx']` 但整池 0 混源。改为按 code 聚合（`$group: {$addToSet: "$src"}` +
+`$match: {$expr: {$gt: [{$size: "$sources"}, 1]}}` + `$limit 1`），语义变为「同一只代码是否
+出现多个来源」，与事故形态一致。`sources` 与 `mixed` 改为各自独立降级：
+distinct 失败只让 `sources=None`、聚合失败只让 `mixed=None`（unknown 不能猜 True）。
+测试 `_FakeColl` 补 `aggregate`（只实现这一种管道，故意不求通用），19 条：
+单源 False、同码双源 True、跨码双源 False、8 源截断、distinct 失败、聚合失败、空池不查库。
+
+**容器全量**：`Ran 4076 tests / OK (skipped=24)`（`e25af98`，ready=200）。
+读数复核：40 只/y3 在修复前后 `+0.87% / 14 笔` 完全一致 → 只改诊断维度、没动回测口径。
+
+**下一轮优先级**
+1. 在单源数据上重做 §44 的 `max_etf_picks` 16 格、个股/混合拆池、三种排序随机分布（旧结论全部作废）。
+2. y2 只有 9 笔（+3.85%）的成因：候选薄 vs 满仓不换手，用 `candidate_days` 在干净数据上重看。
+3. 干净数据下的四窗口结论落进 HANDOFF 策略口径段（当前 §56 只有读数表）。
