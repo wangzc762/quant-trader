@@ -4149,3 +4149,30 @@ no-op；这轮我把 universe 扩到 277 只且窗口前推到 2023-11，缺前�
 2. 「同一份数据跑两遍」这句话，在有联网预取的系统里默认不成立；要么关写，
    要么把数据冻结成不可变快照。
 3. 任何跨格/跨轮对比，先用 `stable` 标志过滤，别拿不可比的数字写结论。
+
+
+## 2026-11-05 · iteration 41：只读预取上线 + 配额对照（含分布）
+
+**做了什么**
+1. `prefetch_bars(write=False)` 只读模式 + `BacktestEngine.prefetch_write` 配置 + 10 条测试
+   （`backend/tests/test_prefetch_readonly.py`），`Ran 152 tests / OK`；提交 `9511518`（只读模式）、
+   `76a8bf5`（引擎开关 + 空交易日诊断 + rank_lab cap 维度）、`583e507`（pool config_echo）。
+2. 部署 `583e507`，`ready=200`，容器内 `prefetch_write False` 生效。
+3. 16 格配额对照（只读，快照 13:22:47，16/16 `stable=True`）：cap=1 在 4/4 窗口不劣于基线
+   （+0.12 / +5.74 / +7.15 / +24.99pp），但 cap 维度非单调。
+4. 配额 × 种子（y3、random、5 种子）：cap=1 均值 −3.19% vs 不限 −0.55%，但 sd 9.16→3.02、
+   最差 −9.28→−5.18 → **降波动不是 alpha**。
+5. HANDOFF §44 + journal（本条）已写。
+
+**关键教训**
+- 回测的 `prefetch_bars` 会写库：16 格对照期间 16,054 条日线被重写，四格快照各不相同，
+  数据被实验自己改掉。修复后才拿到「同快照 16 格」。
+- 只读模式会改变读数（y1a +8.24 → +7.57）：以前的数字里有「预取现补」的 K 线。
+  所有跨轮对比都要带 `data_snapshot` + `prefetch_write` 口径。
+- `--limit` 截文件序不是抽样；`codes` vs `universe`、`max_etf_picks` 层级错误是全格 error
+  的根因，现在 `config_echo` 会并排打印「请求 vs 生效」。
+
+**下一轮**
+- ytd 的 cap × 种子（确认尾部收益不是 y3 独有）。
+- 四个 CLI 统一 `--no-prefetch-write`，并让 `rank_lab` 默认只读（实验工具不该写生产库）。
+- 核对 16,054 次改写是否有标的丢了更早历史（`bar_store.coverage` 逐只比对）。
