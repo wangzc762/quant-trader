@@ -1990,3 +1990,57 @@ y1a 两池完全相同，因为 297 只里只有 86 只有 2023-11 起的 K 线�
 297 只池里 **204 只**的 K 线只有 134 根、首日全是 `2026-04-20`、`src=em` ——
 批量回补时 **em 历史只回 6.5 个月**，不是截断 bug。要打通「全 A 池 3 年」得换 tx/sina
 源补这 204 只早史；它们对 y1a 无影响，但对更长窗口的回测是硬约束。
+
+## 52. 生产 `daily_bars` 被误删与恢复（2026-11-05 16:35，事故记录）
+
+**这是我造成的事故，必须留在文档最前面供后人对照。**
+
+### 52.1 发生了什么
+
+测试「窗口快照」时写了一个只读演练脚本，开头想切到临时库：
+
+```python
+import os
+os.environ.setdefault("MONGODB_DATABASE", "quant_trader_probe")
+from backend.db import get_db
+db = get_db()
+db["daily_bars"].drop()      # 以为在 probe 上清表，实际清的是生产
+```
+
+容器环境的 `MONGODB_DATABASE` 本来就是 `quant_trader`，`setdefault` **什么都不做**；
+`get_db()` 因此连回生产库，`drop()` 把 `daily_bars` 全表删空（原约 30 万条），
+测试残留了 2 条假数据（`ZZZ999`、`600519@2024-03-15`）。
+
+### 52.2 恢复过程（16:36–17:0x）
+
+1. 先删掉 2 条假数据（`{"src": "probe"}`）。
+2. 用 **2026-09-16 的 dbpath 快照**（`/home/wzc/backups/mongo_quant_data-20260916-194454.tar.gz`，
+   148MB）在临时 mongod 里读出 `daily_bars`（50,738 条）→ `mongorestore --drop` 灌回生产。
+3. 从**幸存集合**重建代码清单：`daily_metrics.distinct("code")` + `stock_meta` → **775 只**
+   （其中 285 只已有 9-16 的快照、496 只完全没有）。
+4. `backend/scripts/backfill_stock_bars.backfill(775 只, 2022-09-01 → 今天, workers=4)` 后台回补；
+   进度看 `/app/data/recover.log`、条数看 `daily_bars.count_documents({})`。
+5. 其余集合未受影响（`daily_metrics` 22,636 / `stock_meta` 5,771 / `news_items` 36,859 /
+   `screening_results` 76 / `token_usage` 174 等均完好）——事故只碰了一张表。
+
+### 52.3 根因与守卫（`backend/scripts/_safety.py`，提交随本轮）
+
+- 根因不是「忘了检查」，而是**临时库从来没被真正校验过**：脚本以为自己连的是 probe。
+- 新增 `require_scratch_db(db_or_name, allow_prod=False)`：库名属于生产集合
+  （默认 `{"quant_trader"}`，可用 `QT_PRODUCTION_DB_NAMES` 覆盖）且未显式放行时
+  **直接抛错**，不做任何 IO。
+- 新增 `scratch_db_name()` / `open_scratch_db()`：想用临时库就必须让
+  `MONGODB_DATABASE` 真的以 `qt_scratch` 开头，否则连库前就失败；
+  文档里写明「不要用 `setdefault`」。
+- `backend/tests/test_scripts_safety.py` 16 条用例钉住：生产名抛错、`allow_prod=True` 放行、
+  临时名通过、坏类型抛 `TypeError`、环境变量覆盖语义、空值回退默认。
+
+### 52.4 教训
+
+1. **写库脚本的第一行不是 import，是确认 `db.name`。** 事故脚本只要多打一行
+   `print(db.name)` 就会被发现；守卫把这一步变成强制的。
+2. `setdefault` 对「容器里已设置的环境变量」是空操作 —— 想切库只能改进程环境
+   （`docker exec -e MONGODB_DATABASE=...`）或直接传参。
+3. 备份救了一命：9-16 的 dbpath 快照让 285 只免于重拉；但**没有验证过恢复流程**的备份
+   等于没有备份 —— 这次是第一次真正用它。
+4. 破坏性操作永远显式：`drop()`/`delete_many({})`/`--purge` 之前先 `require_scratch_db`。
