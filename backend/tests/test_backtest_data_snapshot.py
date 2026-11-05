@@ -14,15 +14,17 @@ class _FakeColl:
     """
 
     def __init__(self, docs=None, total=None, fail=None, fail_count=None,
-                 fail_distinct=None):
+                 fail_distinct=None, fail_aggregate=None):
         self.docs = [dict(d) for d in (docs or [])]
         self.total = total          # None → 按过滤后的真实条数
         self.fail = fail            # find_one / count_documents / distinct 都抛
         self.fail_count = fail_count  # 只让 count_documents 抛
         self.fail_distinct = fail_distinct  # 只让 distinct 抛
+        self.fail_aggregate = fail_aggregate  # 只让 aggregate 抛
         self.find_calls = []        # [(filter, sort), ...]
         self.count_filters = []     # [filter, ...]
         self.distinct_calls = []    # [(field, filter), ...]
+        self.aggregate_calls = []   # [pipeline, ...]
 
     def _matches(self, doc, flt):
         for key, want in flt.items():
@@ -77,6 +79,32 @@ class _FakeColl:
             if value not in values:   # `in` 走 __eq__，value 不必可哈希
                 values.append(value)
         return values
+
+    def aggregate(self, pipeline):
+        """只实现 `_has_mixed_sources` 用到的那一种管道。
+
+        `$match → $group(by code, $addToSet src) → $match($size>1) → $limit 1`。
+        故意不做通用求值：替身越像 Mongo，越容易掩盖引擎写错管道的问题。
+        """
+        self.aggregate_calls.append(pipeline)
+        if self.fail:
+            raise self.fail
+        if self.fail_aggregate:
+            raise self.fail_aggregate
+        stages = list(pipeline)
+        if not stages or "$match" not in stages[0]:
+            raise AssertionError("pipeline 必须以 $match 开头：%r" % (stages,))
+        flt = stages[0]["$match"]
+        grouped = {}
+        for doc in self.docs:
+            if not self._matches(doc, flt):
+                continue
+            bucket = grouped.setdefault(doc.get("code"), [])
+            if doc.get("src") not in bucket:
+                bucket.append(doc.get("src"))
+        hits = [{"_id": code, "sources": srcs}
+                for code, srcs in grouped.items() if len(srcs) > 1]
+        return hits[:1]
 
 
 # 窗口 [2024-01-01, 2024-02-01] 内的三行：600519 两行、000858 一行。
@@ -197,17 +225,32 @@ class DataSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["sources"], ["em"])
         self.assertFalse(snap["mixed"])
 
-    def test_snapshot_two_sources_sorted_and_mixed(self):
-        # ② em + sina：mixed True，sources 按字典序（与文档插入顺序无关）。
+    def test_snapshot_two_sources_on_one_code_is_mixed(self):
+        # ② 同一只代码被 em + sina 拼接（事故形态）：mixed True；sources 按字典序，
+        # 与文档插入顺序无关。
         coll = _FakeColl(docs=[
             {"code": "600519", "date": "2024-01-10", "src": "sina",
              "updated_at": "2024-01-10 15:05:00"},
-            {"code": "000858", "date": "2024-01-15", "src": "em",
+            {"code": "600519", "date": "2024-01-15", "src": "em",
              "updated_at": "2024-01-15 15:05:00"},
         ])
         snap = _snapshot(_engine(), coll)
         self.assertEqual(snap["sources"], ["em", "sina"])
         self.assertTrue(snap["mixed"])
+
+    def test_snapshot_multiple_sources_across_codes_is_not_mixed(self):
+        # ②b 每只都单源、只是不同标的用了不同源 —— 这是正常状态（277 只单源标的
+        # 本来 em/tx 混着），绝不能报成混源。窗口级 distinct 会看到两个源，
+        # 所以 mixed 必须按 code 分组判断。
+        coll = _FakeColl(docs=[
+            {"code": "600519", "date": "2024-01-10", "src": "em",
+             "updated_at": "2024-01-10 15:05:00"},
+            {"code": "510300", "date": "2024-01-11", "src": "tx",
+             "updated_at": "2024-01-11 15:05:00"},
+        ])
+        snap = _snapshot(_engine(), coll)
+        self.assertEqual(snap["sources"], ["em", "tx"])
+        self.assertFalse(snap["mixed"])
 
     def test_snapshot_truncates_sources_to_six_but_mixed_sees_all(self):
         # ③ 来源 > 6：sources 只留排序后的前 6 个；mixed 用全部去重来源判断
@@ -231,9 +274,9 @@ class DataSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["sources"], ["s0", "s1", "s2", "s3", "s4", "s5"])
         self.assertTrue(snap["mixed"])
 
-    def test_snapshot_distinct_failure_nulls_only_source_keys(self):
-        # ④ distinct 单独失败：只把 sources/mixed 置 None，其余五键完整，
-        # 整份快照不能退化成 None（那是 find_one/count 失败才有的语义）。
+    def test_snapshot_distinct_failure_nulls_only_sources(self):
+        # ④ distinct 单独失败：只把 sources 置 None（mixed 走聚合，仍然算得出来），
+        # 其余五键完整，整份快照不能退化成 None。
         coll = _FakeColl(docs=_WINDOW_DOCS,
                          fail_distinct=RuntimeError("distinct failed"))
         snap = _snapshot(_engine(), coll)
@@ -244,9 +287,19 @@ class DataSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["window"], {"start": "2024-01-01", "end": "2024-02-01"})
         self.assertEqual(snap["scope"], "window")
         self.assertIsNone(snap["sources"])
-        self.assertIsNone(snap["mixed"])
-        # distinct 出错同样不写负缓存：库可能只是这一下抽风。
+        self.assertIsInstance(snap["mixed"], bool)
+        # 出错不写负缓存：库可能只是这一下抽风。
         self.assertFalse(self.bt._snapshot_db_missing)
+
+    def test_snapshot_aggregate_failure_leaves_mixed_unknown(self):
+        # ④b 聚合失败：mixed 只能是 None（unknown），不能猜 True，也不能把
+        # sources 一起丢掉。
+        coll = _FakeColl(docs=_WINDOW_DOCS,
+                         fail_aggregate=RuntimeError("aggregate failed"))
+        snap = _snapshot(_engine(), coll)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["sources"], [])   # 这批文档没有 src 字段
+        self.assertIsNone(snap["mixed"])
 
     def test_snapshot_is_cached_per_engine(self):
         coll = _FakeColl(docs=_WINDOW_DOCS)

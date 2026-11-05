@@ -841,9 +841,13 @@ class BacktestEngine:
                 "window": {"start": self.start_date, "end": self.end_date},
                 "scope": "window",
             }
-            # 来源维度：同 match 再 distinct 一次 `src`（见方法 docstring）。
-            # 单独 try：distinct 失败只让这两个附加键为 None，不让已经取到的
-            # max_updated_at/docs 跟着整份作废。
+            # 来源维度（两个键分开取、分开降级，语义不同）：
+            # - `sources`：窗口内出现过的全部来源（展示用，最多 6 个）。多来源
+            #   本身**不代表有问题**——277 只单源标的里本来就 em/tx 混着。
+            # - `mixed`：窗口内**同一只代码**是否出现过多个来源。只有这一种才是
+            #   2026-11-05 事故的形态（同一序列被两个源拼接、价格在切换点跳变）。
+            #   所以它必须按 code 分组算，不能拿窗口级 distinct 直接 `len > 1`：
+            #   否则「每只都单源、但不同标的用不同源」会被误报成混源。
             try:
                 raw_sources = coll.distinct("src", match)
                 all_sources = sorted({
@@ -852,14 +856,33 @@ class BacktestEngine:
                     if isinstance(value, str) and value.strip()
                 })
                 snapshot["sources"] = all_sources[:6]   # 展示用，最多 6 个
-                snapshot["mixed"] = len(all_sources) > 1  # 判定用，全部来源
-            except Exception:  # noqa: BLE001 - 来源维度是附加信息，失败只降级这两键
+            except Exception:  # noqa: BLE001 - 来源维度是附加信息
                 snapshot["sources"] = None
+            try:
+                snapshot["mixed"] = self._has_mixed_sources(coll, match)
+            except Exception:  # noqa: BLE001 - 算不出来就是 unknown，不能猜 True
                 snapshot["mixed"] = None
         except Exception:  # noqa: BLE001 - 快照只是旁路信息
             snapshot = None
         self._data_snapshot_cache = snapshot
         return snapshot
+
+    @staticmethod
+    def _has_mixed_sources(coll, match) -> bool:
+        """窗口内是否存在「同一只代码有多个来源」的序列。
+
+        用一次聚合按 code 分组、取 `src` 集合，命中第一个就停（`$limit 1`）。
+        不能退化成「窗口内 distinct 出多个 src」：单源标的之间本来就 em/tx 混用，
+        那样会把干净的池子判成混源（2026-11-05 实测：40 只全是单源，窗口级
+        distinct 却是 `['em','tx']`）。
+        """
+        pipeline = [
+            {"$match": match},
+            {"$group": {"_id": "$code", "sources": {"$addToSet": "$src"}}},
+            {"$match": {"$expr": {"$gt": [{"$size": "$sources"}, 1]}}},
+            {"$limit": 1},
+        ]
+        return bool(list(coll.aggregate(pipeline)))
 
     def _build_result(self, status: str, error: str | None = None) -> dict:
         metrics = self._calc_metrics() if status == "done" else {}
