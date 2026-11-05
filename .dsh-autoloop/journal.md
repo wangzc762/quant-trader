@@ -4385,4 +4385,6 @@ ignoring`（含 3 条测试）。
 - **四窗口（快照 14:59:12 / 301,699 行 / 277 只）**：y1a +9.04%（+0.08pp，32 笔）、y2 +3.09%（−16.21pp，11 笔）、y3 −7.41%（+6.94pp，25 笔）、ytd −29.34%（−13.82pp，22 笔）。与 13:22 快照比：+1.47 / 0 / +5.09 / −3.00pp → 跨快照不可横比。
 - **`--listed-before`**（提交 `096a678`）：按 `stock_meta.list_date` 剔除事后上市标的，缺失保留并计数；四窗口实测 `universe=277`、`excluded=0`（池子按「3 年 K 线」筛过，天生只含起点前已上市）→ 对全 A 池才有意义；退市股缺失是另一半存活偏差，只能上 point-in-time 成分股。
 - **数据侧**：`stock_meta` 5,771/5,771 有 `list_date`；新增科创板 618 / 北交所 354 / ETF 277。
-- 待办：ETF 混源 51 只继续单源化（重建后减少）；全 A 池 + `--listed-before` 的对照；point-in-time 成分股（HS300 历史名单）。
+- 待办：ETF 混源 51 只继续单源化（重建后减少）；全 A 池 + `--listed-before` 的对照；point-in-time 成分股（HS300 历史名单）。- **日报接入新闻研判质量**（`job_defs.py`，worker 交付 + 我验收）：`news_quality_section/format_news_quality/_load_news_quality_docs/_news_quality_for_report`，新增 `summary["report_text"]`（日报原本没有正文变量，只有结构化 summary），`data_quality.news_quality` 只在有数据时挂；低覆盖/解析失败只进正文告警、不翻 partial。20 条新测试。
+- **兑现实验证据**：`--listed-before auto` 端到端（混合 6 只有 3 只 2024 年上市）→ `上市日过滤（≤ 2023-11-01）：剔除 3 只，保留 3 只`。
+- **测试命名冲突**：容器全量首跑 `Ran 3833 / FAILED 1`（`test_suite_integrity` 抓到 `RenderTest`/`SummarizeTest`/`CliTest` 与既有模块重名）→ 改名 `NewsQuality*Test`（`9c7a4bd`）→ 重部署，**`Ran 3833 tests / OK (skipped=24)`**。
