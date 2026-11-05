@@ -306,7 +306,7 @@ class BuyableTest(_CandidateEngineCase):
         self.assertEqual((day2["passed"], day2["buyable"]), (2, 2))
 
     def test_buyable_zero_when_slots_are_exhausted(self):
-        """满仓整天跳过选股：按口径记 no_signal，额度状态看 slots_free=0。"""
+        """满仓整天跳过选股：记 no_slot（仓位问题），不是 no_signal。"""
         eng = self._engine(record_candidates=True, top_n=3,
                            risk_overrides={"max_stocks": 1},
                            universe=["600519", "000858", "601318"])
@@ -325,12 +325,12 @@ class BuyableTest(_CandidateEngineCase):
         buys = [o for o in eng.orders if o["action"] == "买入"]
         self.assertEqual(len(buys), 1)
         # 满仓当天整段选股被跳过：held=max_stocks、slots_free=0。
-        # reason 是 (passed, buyable, top_score) 的纯函数，这种日子按口径记
-        # no_signal；「是满仓而不是没信号」只能靠 slots_free=0 读出来。
+        # 判定树第一条就是 slots_free<=0 → no_slot，这样「满仓」与「没信号」
+        # 才不会混成一个数字（y2 实测 237/243 天是满仓）。
         self.assertEqual(rows[1], {
             "date": "2026-01-06", "held": 1, "slots_free": 0, "passed": 0,
             "top_score": None, "buyable": 0,
-            "reason": "no_signal", "top_unbuyable_score": None,
+            "reason": "no_slot", "top_unbuyable_score": None,
         })
 
 
@@ -538,6 +538,16 @@ class HeldSlotsTest(_CandidateEngineCase):
 
 class ReasonTest(_CandidateEngineCase):
     """reason 四态：每个一条最小构造场景（判定树见 backtest._candidate_reason）。"""
+
+    def test_full_position_wins_over_signal_branch(self):
+        """slots_free=0 必须先判 no_slot：满仓日的 passed/top_score 是空的。"""
+        from backend.engine.backtest import _candidate_reason
+
+        self.assertEqual(_candidate_reason(0, 0, None, 0), "no_slot")
+        self.assertEqual(_candidate_reason(0, 0, None, 2), "no_signal",
+                         "有空槽且没候选才是 no_signal")
+        self.assertEqual(_candidate_reason(0, 0, None, None), "no_signal",
+                         "缺省 slots_free 时退化为旧口径")
 
     def test_ok_when_at_least_one_buy_is_queued(self):
         eng = self._engine(record_candidates=True)

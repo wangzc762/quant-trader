@@ -68,10 +68,15 @@ def _days_between(start: str, end: str) -> int | None:
     return (d2 - d1).days
 
 
-def _candidate_reason(passed: int, buyable: int, top_score: float | None) -> str:
+def _candidate_reason(
+    passed: int, buyable: int, top_score: float | None, slots_free: int | None = None
+) -> str:
     """当天候选「为什么没买到」的归因（四态，跨轮比较必须逐字一致）。
 
     判定树（顺序即优先级，严格照这个口径实现）：
+    - `slots_free` 已知且 `<= 0` → `"no_slot"`：仓位已满，选股整段被跳过。
+      这一条必须放在最前面：满仓日 `passed=0/top_score=None`，若先看信号就会
+      被误记成「没信号」，y2 实测 243 天里 237 天会被这样吞掉；
     - `buyable > 0` → `"ok"`：当天真的排进了 ≥1 只买单（哪怕 buyable < passed，
       被 top_n/仓位裁剪过也只算「买到了」）；
     - `buyable == 0` 且 `passed == 0`：
@@ -81,10 +86,10 @@ def _candidate_reason(passed: int, buyable: int, top_score: float | None) -> str
       （max_stocks/top_n）、ETF 配额、资金/风控任何一处拦下都归这里 ——
       对策略而言都是「有信号、没成交」。
 
-    注意：满仓整天跳过选股时上面根本没算候选，记录的是 passed=0 /
-    top_score=None，按口径落到 `"no_signal"`。这是「当天没有可评结果」的
-    字面归因，不是判定树的错误；要看仓位影响请配合 slots_free 一起读。
+    `slots_free` 缺省（None）时退化为旧口径，供只关心信号的调用方使用。
     """
+    if slots_free is not None and slots_free <= 0:
+        return "no_slot"
     if buyable > 0:
         return "ok"
     if passed == 0:
@@ -560,9 +565,8 @@ class BacktestEngine:
         if self.record_candidates:
             # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
             # 选股循环被跳过，这里记 passed=0/top_score=None/buyable=0：这三个
-            # 数字回答不了「空位够的话会不会过线」，但 reason 让当天的「没买到」
-            # 原因一眼可见（满仓跳过的日子按口径落到 no_signal，因为当天根本
-            # 没算候选 —— 这是记录口径的边界，不是判定树的错误）。
+            # 数字回答不了「空位够的话会不会过线」，所以 reason 在满仓时必须
+            # 先判 slots_free<=0 → no_slot，否则 237/243 天会被误记成 no_signal。
             # held = 当日收盘选股前的实际持仓只数（T+1 开盘已成交；止损/止盈
             # 要等次日开盘才卖，所以已排队卖出的仓位此刻仍算持仓）。
             # slots_free = 当日真正的选股空槽 = max_stocks - occupied（下限 0），
@@ -572,6 +576,7 @@ class BacktestEngine:
             # 键顺序固定为 {date, held, slots_free, passed, top_score, buyable,
             # reason, top_unbuyable_score}：多一个键/换顺序下游解析就得改。
             held = len(self.positions)
+            slots_free = max(0, self.max_stocks - occupied)
             top_score = (None if cand_top_score is None
                          else float(cand_top_score))
             top_unbuyable = (None if cand_top_unbuyable is None
@@ -579,11 +584,12 @@ class BacktestEngine:
             self.candidate_days.append({
                 "date": date_str,
                 "held": held,
-                "slots_free": max(0, self.max_stocks - occupied),
+                "slots_free": slots_free,
                 "passed": cand_passed,
                 "top_score": top_score,
                 "buyable": cand_buyable,
-                "reason": _candidate_reason(cand_passed, cand_buyable, top_score),
+                "reason": _candidate_reason(
+                    cand_passed, cand_buyable, top_score, slots_free),
                 "top_unbuyable_score": top_unbuyable,
             })
 
