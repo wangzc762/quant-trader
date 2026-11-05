@@ -795,6 +795,19 @@ class SnapshotReportTest(_RankLabCase):
             rank_lab.format_snapshot_line(rows),
             "快照：不一致（2 个）→ 2026-11-04 16:01:29, 未知")
 
+    def test_same_version_two_universes_is_not_reported_as_mixed(self):
+        """同一时间戳、两个统计口径：不是「不一致」，只是两组范围。"""
+        other = dict(SNAP_A)
+        other["codes"] = 86
+        rows = [_snapshot_row("score", None, dict(SNAP_A)),
+                _snapshot_row("reverse", None, other)]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(len(report["snapshots"]), 2, "内容不同 → 两条都留")
+        self.assertIs(report["mixed_snapshot"], False, "时间戳相同就不是混版本")
+        self.assertEqual(
+            rank_lab.format_snapshot_line(rows),
+            "快照：2026-11-04 16:01:29（2 组统计范围）")
+
     def test_all_missing_snapshots_are_unknown_not_mixed(self):
         rows = [_snapshot_row("score", None, None),
                 _snapshot_row("reverse", None, None)]

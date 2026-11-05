@@ -442,25 +442,36 @@ def format_snapshot_line(rows) -> str:
     """快照对账的单行文本；没有成功格时返回空串（调用方据此不打印）。
 
     单快照：`快照：2026-11-04 16:01:29（16054 行 / 5231 只）`
-    多快照：`快照：不一致（2 个）→ 2026-11-04 16:01:29, 2026-11-05 09:12:00`
+    同版本多口径：`快照：2026-11-05 17:16:15（2 组统计范围）`
+    多版本：`快照：不一致（2 个）→ 2026-11-04 16:01:29, 2026-11-05 09:12:00`
     都拿不到：`快照：未知`
 
+    「版本」只由 `max_updated_at` 定义，与 `mixed_snapshot` 同源：同一时刻
+    跑了两个口径（例如 mixed 池 277 只 vs stock 池 86 只）时，`docs`/`codes`
+    不同但版本相同 —— 这时不能写「不一致」，只能写「N 组统计范围」。此前的
+    实现按内容条数判断，会把同一时间戳的两个口径打成「不一致 → ts, ts」。
     只有一份快照但缺 `max_updated_at` 时也写「未知」：这行回答的是「哪一版
     数据」，没有版本标记就没有可写的答案，行数/只数留在 JSON 的 `snapshots` 里。
     """
     snapshots = snapshot_report(rows)["snapshots"]
     if not snapshots:
         return ""
-    if len(snapshots) > 1:
-        stamps = ", ".join(_snapshot_ts(snapshot) or "未知"
-                           for snapshot in snapshots)
-        return f"快照：不一致（{len(snapshots)} 个）→ {stamps}"
-    snapshot = snapshots[0]
-    stamp = _snapshot_ts(snapshot)
+    stamps: list = []
+    for snapshot in snapshots:
+        stamp = _snapshot_ts(snapshot)
+        if stamp not in stamps:
+            stamps.append(stamp)
+    if len(stamps) > 1:
+        labels = ", ".join(stamp or "未知" for stamp in stamps)
+        return f"快照：不一致（{len(stamps)} 个）→ {labels}"
+    stamp = stamps[0]
     if stamp is None:
         return "快照：未知"
-    return (f"快照：{stamp}（{_snapshot_count(snapshot.get('docs'))} 行 / "
-            f"{_snapshot_count(snapshot.get('codes'))} 只）")
+    if len(snapshots) == 1:
+        snapshot = snapshots[0]
+        return (f"快照：{stamp}（{_snapshot_count(snapshot.get('docs'))} 行 / "
+                f"{_snapshot_count(snapshot.get('codes'))} 只）")
+    return f"快照：{stamp}（{len(snapshots)} 组统计范围）"
 
 
 # ── 纯函数：分组聚合 ────────────────────────────────────────────────────────
