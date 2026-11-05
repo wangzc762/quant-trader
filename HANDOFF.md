@@ -1830,3 +1830,71 @@ alpha，是仓位结构约束。
 - `stock_meta` 新增科创板 618 / 北交所 354 / ETF 277 的上市日（sync 幂等，二次运行 0 写入）。
 - ETF 历史多为单源：纯 tx 156 / 纯 em 58 / 纯 bs 6 / 纯 sina_etf 6 / 混源 51（重建后减少）。
 - 重建会写入当天未收盘 bar，回测 `end` 必须取已收盘交易日。
+
+---
+
+## 49. `stock_meta.market` 脏数据修复、池构建工具与「个股 vs 全池」对照（2026-11-05，`06139e3`）
+
+**49.1 事故与修复**
+
+`sync_stock_meta --include-etf --etf-from-file codes3y.txt` 把清单里**每只代码**都写成
+`market="etf"`，其中 84 只其实是个股（600519 贵州茅台、000001 平安银行、000333 美的集团…）。
+运行时选股用前缀判定（`instrument_kind.is_etf_code`）不受影响，但任何按 `stock_meta.market`
+聚合的分析都会错（上一轮「全 A 池」统计因此错成 222 只股票 / 3y 2 只）。
+
+修复分三层：
+
+1. `backend/engine/instrument_kind.py` 新增 `market_of(code) -> sh|sz|star|bj|etf|unknown`
+   （ETF 前缀优先，再 688/689→star、8/4/92→bj、00/30/20→sz、6→sh），作为市场归属唯一口径。
+2. `sync_stock_meta`：`etf_records` 只接受 `is_etf_code` 为真的代码（非 ETF 计入 `non_etf`
+   并跳过）；`merge_meta` 拒绝「个股声明 market=etf」的整条记录（计 `rejected`）；
+   `market` 只信前缀，与库里不一致时**只在缺失时补**，不覆盖。
+3. 新增 `--repair-market`（默认 dry-run，`--apply` 才写，只 `$set market + updated_at`，
+   `unknown` 跳过并计数）。
+
+真机：`修复 market：待修 84 条 / 已修 0 条` → `--apply` → `已修 84 条`；复验
+`mismatch=0`，分布 `sz 2906 / sh 1700 / star 618 / bj 354 / etf 193`。这 84 只代码在
+`signals/holdings/watchlist/orders/trades` 的引用数全为 0 —— 只污染分析，不影响交易链路。
+**修正上一轮的通过标准**：`market=etf` 应为 **193**（池内真 ETF 数），277 是「193 ETF + 84 个股」。
+
+**49.2 两个新工具**
+
+- `backend/scripts/build_universe.py`：`daily_bars` 聚合（`n/first/last`）+ `market_of`
+  分市场 + `stock_meta.list_date` 过滤，`--tier {3y,1y,all}` / `--markets` / `--listed-before auto`
+  / `--out` / `--json`；`3y` = 首根 ≤ 2023-11-01 且 ≥700 根，`1y` = 首根 ≤ 2025-11-01 且 ≥230 根。
+- `backend/scripts/source_mix_audit.py`：按代码列出 `daily_bars.src` 的切换点与跳变幅度
+  （`jump_pct`），按最大跳变降序，用来决定「先重建哪几只」；`--min-jump` 默认 1.0。
+
+真机建池：`--tier 3y --markets stock` → **86 只**（sh 42 / sz 24 / star 20 / bj 0）；
+`--markets all` → **296 只**（ETF 210 + 个股 86）。`--listed-before auto` 在这两个池上
+剔除 0 只（池子已按 3 年 K 线筛过，天然只含起点前已上市）。
+
+**49.3 个股池 vs 全池（同快照 `2026-11-05 15:29:22`，top_n=3、m5、10 万、`--no-prefetch-write`，8/8 `stable=True`）**
+
+| 窗口 | 个股 86 只 | 超额 | 全池 296 只 | 超额 |
+|---|---|---|---|---|
+| 2023-11→2024-10 | **+20.87%**（DD 24.01 / Sharpe 1.02 / 43 笔 / skip 6） | **+11.91pp** | +13.05%（DD 22.91 / 0.74 / 31 笔 / skip 61） | +4.09pp |
+| 2024-11→2025-10 | +10.12%（DD 10.49 / 0.70 / 17 笔） | −9.18pp | +3.09%（DD 7.38 / 0.30 / 11 笔） | −16.21pp |
+| 2025-11→2026-10 | **+20.03%**（DD 10.15 / 1.27 / 24 笔） | **+34.38pp** | −7.41%（DD 17.92 / −0.46 / 25 笔） | +6.94pp |
+| 2026-01→10 | **+0.92%**（DD 16.35 / 0.15 / 24 笔） | **+16.44pp** | −23.76%（DD 25.37 / −1.86 / 22 笔） | −8.24pp |
+
+**在同一个可回测池子里，掺入 ETF 在四个窗口全部拉低收益**（y3 −27.4pp、ytd −24.7pp），
+且没有换来更好的回撤（y3/y1a 回撤反而更差）。与 §48 的「个股 84 只 +14.50%（y3）」相比，
+本次 +20.03% 的差异来自 15:25 之后的数据重建（ETF 早史补齐 + 只读预取），两组不可横比。
+
+**49.4 解读边界（必须一起读）**
+
+1. 86 只个股是「有 3 年 K 线且活到今天」的样本，存活偏差仍在；ETF 210 只里不少是
+   2023 年后上市（y1a `skip=61` 即由此而来）。
+2. 因此这组数字说明的是「**在当前可回测样本里**，ETF 的动量评分把组合拖向追高—回撤」，
+   不是全市场结论；要下全市场结论必须 point-in-time 成分股（HS300 历史名单）。
+3. 生产侧「防御档只放宽基/策略 ETF」的 10-26 决策，其回测依据本身也建立在混合池上；
+   本轮提供了「池结构会显著改变结论」的直接证据，重审时应把这层偏差一起考虑。
+
+**49.5 验证与部署**
+
+- 本地四模块 `Ran 222 tests / OK`（`test_instrument_kind_market` 26、`test_sync_stock_meta` 86、
+  `test_build_universe` 84、`test_source_mix_audit` 42）。
+- 部署 `06139e3` → `/health/ready=200`；修复脚本在容器内执行并复验。
+- 待续：①`--markets stock --tier 1y` 做更大样本对照；②`source_mix_audit` 盘剩余混源并按跳变补单源；
+  ③若确认 ETF 拖累，重审 10-26 的防御档口径（需回测证据，不按单窗口改）。

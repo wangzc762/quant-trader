@@ -730,6 +730,21 @@ class BuildUniverseCliTest(unittest.TestCase):
             "池：3y/stock 4 只（sh 1 / sz 2 / star 1 / bj 0；"
             "上市日过滤剔除 1；上市日缺失 1 已保留）→ " + self.out)
 
+    def test_two_runs_are_byte_identical(self):
+        """同一输入跑两次：codes 与 JSON 逐字节相同（无时间戳、无随机序）。"""
+        out2 = os.path.join(self.tmp, "codes_2.txt")
+        json2 = os.path.join(self.tmp, "stats_2.json")
+        argv1 = ["--out", self.out, "--json", self.json_path,
+                 "--listed-before", "2023-11-01"]
+        argv2 = ["--out", out2, "--json", json2,
+                 "--listed-before", "2023-11-01"]
+        for argv in (argv1, argv2):
+            code, _, _ = self._run_with(argv, dates=self._happy_dates())
+            self.assertEqual(code, 0)
+        for left, right in ((self.out, out2), (self.json_path, json2)):
+            with open(left, "rb") as fh_left, open(right, "rb") as fh_right:
+                self.assertEqual(fh_left.read(), fh_right.read())
+
     def test_cli_uses_prefix_market_even_if_rows_carry_market_field(self):
         """行里 market=etf 的 600519 仍按 sh 计数（CLI 全链路证据）。"""
         rows = [dict(_row("600519", 900), market="etf", tier="1y")]
