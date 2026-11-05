@@ -26,6 +26,15 @@
 ETF 是唯一「逐只查」的来源，所以放在线程池里（默认 4 个 worker）；单只失败 /
 空表只跳过并计数，不影响其它 ETF。
 
+ETF 清单只认代码前缀
+--------------------
+`--etf-codes` / `--etf-from-file` 里混进个股是真实事故的成因：2026-11 有人把 84
+只个股写进了 ETF 清单，旧的 `etf_records` 照单全收，把它们全标成
+`market="etf"`。现在 `etf_records` 逐条过 `instrument_kind.is_etf_code`，不是
+ETF 的代码**不造记录**；`main` 还会在抓取前先过滤一遍清单（省掉对个股的无谓
+请求）并打印 `ETF 清单跳过非 ETF X 只`。空清单 / 全非 ETF 只是「没有 ETF 可
+写」，不是错误，不写库也不改退出码。
+
 akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市时间" 都见过），
 所以列名一律走候选列表匹配：匹配不到**不算错**，整条跳过并计入「跳过 J 条」。
 宁可少几条元数据（`listed_before` 会把它排除在外，属于「宁可漏不可错」），
@@ -48,6 +57,24 @@ akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市
 改晚会让本该在候选里的老股突然消失，改早则可能把新股放进历史窗口。所以日期
 只向前收敛，其余字段（name / source / updated_at）仍旧只在真的变化时写。
 
+`market` 只信代码前缀
+--------------------
+`merge_meta` 写 `market` 前先按 `instrument_kind.market_of(code)` 校验：记录自称
+`etf` 但代码前缀不是 ETF 的，整条拒绝写入（计入 `rejected`，统计行尾部打印
+`拒绝 X 条`），绝不把个股改成 ETF；任何与 `market_of` 不一致的记录都不许覆盖
+已有 `market` —— 只有文档缺这一项时才补，且补的是前缀判定出来的规范值。
+
+修复历史脏数据
+--------------
+    python -m backend.scripts.sync_stock_meta --repair-market            # dry-run
+    python -m backend.scripts.sync_stock_meta --repair-market --apply    # 真写
+
+`--repair-market` 只读库、不抓网络：扫描 `stock_meta`，把 `market` 与
+`market_of(code)` 不一致的文档按前缀回填。默认 dry-run（打印待修条数与样例，
+一个写操作都不发）；必须显式加 `--apply` 才写库，`--dry-run` 优先于 `--apply`。
+`unknown`（B 股、9 开头等前缀判不出的代码）一律跳过并计数。统计行形如
+`修复 market：待修 N 条 / 已修 M 条 / 跳过 K 条`。
+
 跑法
 ----
     python -m backend.scripts.sync_stock_meta --dry-run
@@ -56,6 +83,8 @@ akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市
     python -m backend.scripts.sync_stock_meta --include-etf --etf-codes 510300,159915
     python -m backend.scripts.sync_stock_meta --include-etf --etf-from-file etf_codes.txt
     python -m backend.scripts.sync_stock_meta --json stock_meta.json
+    python -m backend.scripts.sync_stock_meta --repair-market
+    python -m backend.scripts.sync_stock_meta --repair-market --apply
 
 退出码：0 成功；1 写库 / 写 JSON 异常；2 参数错误、ETF 清单读不了，或所选市场
 抓取全失败。
@@ -69,6 +98,8 @@ import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
+
+from backend.engine.instrument_kind import is_etf_code, market_of
 
 logger = logging.getLogger(__name__)
 
@@ -130,26 +161,31 @@ class ParsedRows(list):
 
     属性：
     - `skipped`：缺代码或日期的行数（含脏行）；
-    - `duplicates`：同一代码出现多次的次数（同一代码以后者为准）。
+    - `duplicates`：同一代码出现多次的次数（同一代码以后者为准）；
+    - `non_etf`：ETF 清单里被前缀判定挡掉的非 ETF 代码数（这些代码不造记录，
+      和「缺代码 / 日期」分开计，否则统计行的口径会混）。
     """
 
-    def __init__(self, rows=(), *, skipped: int = 0, duplicates: int = 0):
+    def __init__(self, rows=(), *, skipped: int = 0, duplicates: int = 0,
+                 non_etf: int = 0):
         super().__init__(rows)
         self.skipped = int(skipped)
         self.duplicates = int(duplicates)
+        self.non_etf = int(non_etf)
 
     def truncated(self, limit: int) -> "ParsedRows":
         """只留前 `limit` 条（0 或负数表示不截断），计数保持不变。"""
         if not limit or limit >= len(self):
             return self
         return ParsedRows(self[:limit], skipped=self.skipped,
-                          duplicates=self.duplicates)
+                          duplicates=self.duplicates, non_etf=self.non_etf)
 
     def absorb(self, other) -> "ParsedRows":
         """并入另一批行的同时累加它的计数（`other` 没有计数就当 0），返回自身。"""
         super().extend(other)
         self.skipped += int(getattr(other, "skipped", 0) or 0)
         self.duplicates += int(getattr(other, "duplicates", 0) or 0)
+        self.non_etf += int(getattr(other, "non_etf", 0) or 0)
         return self
 
     def extend(self, rows) -> None:
@@ -368,10 +404,56 @@ def _should_update_list_date(old_value, new_value) -> bool:
     return new_date < old_date
 
 
-def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
-    """把新解析的记录并进已有元数据，返回**新的** dict（不改入参）。
+def _market_value(code: str, declared, current) -> tuple[bool, str]:
+    """`merge_meta` 的市场裁决：返回 `(是否写, 写成什么)`。
 
-    四条规矩：
+    口径一律来自 `market_of(code)`（代码前缀不会说谎）：
+    - 记录自称的市场与前缀一致 → 写，值取前缀判定结果（落库的永远是规范值）；
+    - 不一致 → **绝不覆盖已有值**；只有现有文档缺这一项时才补，补的也是前缀
+      判定值（前缀判不出 `unknown` 时只能沿用记录自带的值，否则就是编造）；
+    - 自称 `etf` 但前缀不是 ETF 的记录在 `merge_meta` 里已经被整条拒绝，不会
+      走到这里。
+
+    非 `etf` 的误标（例如把 000001 写成 `sh`）只保护 `market` 一个字段：名称 /
+    日期仍可正常更新，否则一条标签错误会让整条元数据永远停在旧值。
+    """
+    expected = market_of(code)
+    current_text = _text(current).lower()
+    declared_text = _text(declared).lower()
+
+    if expected == "unknown":
+        if current_text:
+            return False, current_text
+        return bool(declared_text), declared_text
+
+    if declared_text == expected:
+        return True, expected
+
+    if current_text:
+        return False, current_text
+    return True, expected
+
+
+class MergedMeta(dict):
+    """`merge_meta` 的结果：本体是 `{code: 文档}`，额外挂 `rejected` 计数。
+
+    为什么仍是 dict：调用方要的就是一份 `code → 文档` 的映射，多返回一个元组
+    会让每处解包都变难看（和 `ParsedRows` / `ListingDates` 同一个理由）。
+
+    属性：
+    - `rejected`：记录自称 `etf` 但 `market_of(code) != "etf"`，因而整条拒绝
+      写入的条数（真实事故里那 84 只个股就靠这个计数暴露出来）。
+    """
+
+    def __init__(self, *args, rejected: int = 0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rejected = int(rejected)
+
+
+def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> MergedMeta:
+    """把新解析的记录并进已有元数据，返回**新的** `MergedMeta`（不改入参）。
+
+    六条规矩：
     1. `incoming` 里没有的字段不删 —— 老记录上的 `updated_at`、以及将来可能
        加进来的备注类字段，都必须留着；
     2. 只有值真的不同才覆盖，所以「内容没变」的文档合并后与原对象完全相等，
@@ -379,19 +461,31 @@ def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
     3. `list_date` 只向前收敛：已有合法日期时，**只有更早**的新值才覆盖。
        ETF 用「历史首日」当上市日、抓取抖动都可能把日期改晚，而改晚会把本该
        在候选里的老股排除掉；宁可漏更新，也不能让日期漂移；
-    4. 新代码直接加入，已有代码原地更新内容。
+    4. `market == "etf"` 但 `market_of(code) != "etf"` 的记录整条拒绝：个股
+       绝不能被 ETF 清单改成 ETF（2026-11 的 84 只就是这么脏的），计入
+       `rejected`；
+    5. 其余 `market` 与 `market_of` 不一致的记录不许覆盖已有 `market`，只在
+       文档缺这一项时补前缀判定值（见 `_market_value`）；
+    6. 新代码直接加入，已有代码原地更新内容。
     """
     merged: dict[str, dict] = {}
     for code, doc in (existing or {}).items():
         key = _text(code)
         merged[key] = dict(doc) if isinstance(doc, Mapping) else doc
 
+    rejected = 0
     for doc in incoming or []:
         if not isinstance(doc, Mapping):
             continue
         code = normalize_code(doc.get("code"))
         if not code:
             continue
+        declared_market = _text(doc.get("market")).lower()
+        if declared_market == "etf" and market_of(code) != "etf":
+            rejected += 1
+            logger.warning("拒绝把 %s 的 market 写成 etf（代码前缀判定为 %s）",
+                           code, market_of(code))
+            continue                 # 整条不写入：个股一个字段都不该被 ETF 记录碰
         old = merged.get(code)
         base = dict(old) if isinstance(old, Mapping) else {}
         changed = old is None
@@ -401,7 +495,12 @@ def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
             value = doc.get(field)
             if value is None or value == "":
                 continue             # incoming 没给这一项 → 不覆盖
-            if field == "list_date":
+            if field == "market":
+                write, value = _market_value(code, declared_market,
+                                             base.get("market"))
+                if not write:
+                    continue         # 与 market_of 不一致：不许覆盖已有值
+            elif field == "list_date":
                 if not _should_update_list_date(base.get(field), value):
                     continue         # 更晚 / 同一天 / 非法：都不覆盖
                 value = normalize_date(value)
@@ -411,7 +510,7 @@ def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
         base["code"] = code
         if changed:
             merged[code] = base
-    return merged
+    return MergedMeta(merged, rejected=rejected)
 
 
 def changed_fields(old: dict | None, new: dict | None) -> dict:
@@ -453,14 +552,20 @@ def listed_before(meta: dict[str, dict], date_text: str) -> set[str]:
     return out
 
 
-def summarize(parsed, written) -> dict:
-    """统计：`{"total","sh","sz","star","bj","etf","written","skipped","duplicates"}`。"""
+def summarize(parsed, written, *, rejected: int | None = None) -> dict:
+    """统计：`{"total","sh","sz","star","bj","etf","written","skipped","duplicates"}`。
+
+    `rejected` 只有**显式传入**时才进结果（`None` = 老契约，键不出现）。这样
+    `summarize(parsed, n)` 旧调用的返回值与 `stats_line` 输出逐字节不变，
+    老断言（包括整行 `assertEqual`）不会被新字段打破；`main` 总是显式传
+    `rejected`（0 也传），所以 CLI 统计行永远能看到这一项。
+    """
     rows = list(parsed or [])
 
     def count(market: str) -> int:
         return sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == market)
 
-    return {
+    summary = {
         "total": len(rows),
         "sh": count("sh"),
         "sz": count("sz"),
@@ -471,6 +576,9 @@ def summarize(parsed, written) -> dict:
         "skipped": int(getattr(parsed, "skipped", 0) or 0),
         "duplicates": int(getattr(parsed, "duplicates", 0) or 0),
     }
+    if rejected is not None:
+        summary["rejected"] = int(rejected)
+    return summary
 
 
 def stats_line(summary: dict) -> str:
@@ -478,11 +586,18 @@ def stats_line(summary: dict) -> str:
 
     新增的科创板 / 北交所 / ETF 计数即使为 0 也打印：看日志的人需要确认
     「这次确实考虑了它们，只是没数据」，而不是「脚本忘了开」。
+
+    `rejected` 是**尾部追加**的：老断言按前缀 / 子串匹配旧文本照样通过；
+    只有 summary 里带这个键（`main` 与显式传参的 `summarize`）才打印，
+    `summarize(parsed, n)` 的旧输出保持逐字节不变。
     """
-    return (f"沪市 {summary['sh']} 只 / 深市 {summary['sz']} 只 / "
+    line = (f"沪市 {summary['sh']} 只 / 深市 {summary['sz']} 只 / "
             f"写入 {summary['written']} 只 / 跳过 {summary['skipped']} 条（缺代码或日期） / "
             f"科创板 {summary.get('star', 0)} 只 / 北交所 {summary.get('bj', 0)} 只 / "
             f"ETF {summary.get('etf', 0)} 只")
+    if "rejected" in summary:
+        line += f" / 拒绝 {summary['rejected']} 条"
+    return line
 
 
 # ── 抓取层：可注入，导入期不碰 akshare ──────────────────────────────────────
@@ -654,20 +769,32 @@ def fetch_etf_listing_dates(codes, *, hist_fetch=None, workers=4,
 def etf_records(listing_dates) -> ParsedRows:
     """把 `{code: 上市日}` 构造成 `stock_meta` 记录（`market="etf"`）。
 
+    只认代码前缀：逐条过 `instrument_kind.is_etf_code`，不是 ETF 的代码
+    **不造记录**，只计入 `.non_etf`。这是真实事故的修复点 —— `--etf-from-file`
+    里混进 600519 / 000001 时，旧实现会照单全收并写 `market="etf"`。
+
     ETF 没有名称来源（`fund_etf_hist_em` 只返回行情），`name` 留空串。
     `merge_meta` 对空串的处理是「不覆盖」，所以已有记录上的名称不会被擦掉。
     """
     out: list[dict] = []
     skipped = 0
+    non_etf = 0
     for code, day in dict(listing_dates or {}).items():
         normalized_code = normalize_code(code)
+        if not normalized_code:
+            skipped += 1
+            continue
+        if not is_etf_code(normalized_code):
+            non_etf += 1
+            logger.warning("ETF 清单里的 %s 不是 ETF，跳过", normalized_code)
+            continue
         normalized_date = normalize_date(day)
-        if not normalized_code or not normalized_date:
+        if not normalized_date:
             skipped += 1
             continue
         out.append({"code": normalized_code, "name": "", "list_date": normalized_date,
                     "market": "etf", "source": SOURCES["etf"]})
-    return ParsedRows(out, skipped=skipped)
+    return ParsedRows(out, skipped=skipped, non_etf=non_etf)
 
 
 # ── 存储层：get_db 惰性导入，测试直接 patch 掉 ──────────────────────────────
@@ -749,6 +876,119 @@ def write_meta(records, existing: dict[str, dict] | None = None, *,
     return len(ops)
 
 
+# ── 修复历史脏数据：market 与代码前缀不一致 ─────────────────────────────────
+
+class MarketRepairs(list):
+    """待修文档清单：本体是 `list[dict]`，额外挂 `skipped` 计数。
+
+    每条形如 `{"_id": code, "code": code, "market": 前缀判定值,
+    "market_before": 库里的旧值}`。`skipped` 是「代码归一化失败 / 前缀判不出
+    `unknown`」的文档数：这些没有可信的目标值，修不了也不该瞎猜。
+    """
+
+    def __init__(self, rows=(), *, skipped: int = 0):
+        super().__init__(rows)
+        self.skipped = int(skipped)
+
+
+def find_market_mismatches(existing) -> MarketRepairs:
+    """挑出 `market` 与 `market_of(code)` 不一致的文档（只读，不改入参）。
+
+    判定规则与 `merge_meta` 完全一致：目标值永远是代码前缀给出的规范市场；
+    前缀判不出（`unknown`，B 股 / 9 开头等）的一律跳过并计数 —— 没有可信目标
+    值时的「修复」等于编造。`market` 缺失也算不一致（会补上规范值）。
+    """
+    repairs: list[dict] = []
+    skipped = 0
+    for code, doc in (existing or {}).items():
+        if not isinstance(doc, Mapping):
+            skipped += 1
+            continue
+        key = normalize_code(doc.get("_id") or doc.get("code") or code)
+        if not key:
+            skipped += 1
+            continue
+        expected = market_of(key)
+        if expected == "unknown":
+            skipped += 1
+            continue
+        current = _text(doc.get("market")).lower()
+        if current == expected:
+            continue
+        repairs.append({"_id": key, "code": key, "market": expected,
+                        "market_before": current})
+    return MarketRepairs(repairs, skipped=skipped)
+
+
+def write_market_repairs(repairs, *, coll=None, batch_size: int = BATCH_SIZE,
+                         now=None) -> int:
+    """把待修文档的 `market` 回填进库，返回实际发出的写操作数。
+
+    写入前再按 `market_of(code)` 复核一遍：`unknown` 的跳过，落库的值永远是
+    前缀判定结果（调用方给的 `market` 只当提示）。只 `$set` `market` 与
+    `updated_at`，不碰名称 / 日期 / 来源 —— 修复一条脏标签不该顺带改别的内容。
+    """
+    coll = coll if coll is not None else _collection()
+    if coll is None:
+        raise RuntimeError("Mongo 不可用：get_db() 返回 None")
+
+    from pymongo import UpdateOne       # 惰性：与 write_meta 同一个理由
+
+    stamp = _now_str(now)
+    ops = []
+    for item in repairs or []:
+        if not isinstance(item, Mapping):
+            continue
+        code = normalize_code(item.get("_id") or item.get("code"))
+        if not code:
+            continue
+        expected = market_of(code)
+        if expected == "unknown":
+            continue
+        ops.append(UpdateOne({"_id": code},
+                             {"$set": {"market": expected, "updated_at": stamp}}))
+
+    if not ops:
+        return 0
+    size = max(int(batch_size or BATCH_SIZE), 1)
+    for start in range(0, len(ops), size):
+        coll.bulk_write(ops[start:start + size], ordered=False)
+    return len(ops)
+
+
+def repair_market(existing, *, apply: bool = False, coll=None,
+                  batch_size: int = BATCH_SIZE, now=None) -> dict:
+    """扫描 → 统计 →（可选）写库。返回 `{"pending","fixed","skipped"}`。
+
+    `apply=False` 是默认语义：只算 `pending`，一个写操作都不发（`fixed` 恒 0）。
+    `existing` 由调用方先 `load_existing()` 读回，测试可直接传假文档。
+    """
+    repairs = find_market_mismatches(existing)
+    stats = {"pending": len(repairs), "fixed": 0, "skipped": repairs.skipped}
+    if apply and repairs:
+        stats["fixed"] = write_market_repairs(repairs, coll=coll,
+                                              batch_size=batch_size, now=now)
+    return stats
+
+
+def repair_line(stats: dict) -> str:
+    """一行修复统计：`修复 market：待修 N 条 / 已修 M 条 / 跳过 K 条`。"""
+    return (f"修复 market：待修 {stats.get('pending', 0)} 条 / "
+            f"已修 {stats.get('fixed', 0)} 条 / 跳过 {stats.get('skipped', 0)} 条")
+
+
+def _print_repair_samples(repairs, limit: int = SAMPLE_SIZE) -> None:
+    """打印前几条「旧值 → 新值」，让人一眼看出修的是什么（dry-run 的主要产出）。"""
+    rows = list(repairs or [])
+    if not rows:
+        print("待修样例：（无）")
+        return
+    print(f"待修样例（前 {min(len(rows), limit)} 条，共 {len(rows)} 条）：")
+    for item in rows[:limit]:
+        before = item.get("market_before") or "（缺失）"
+        print(f"  {item['code']} {before} → {item['market']}")
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -778,6 +1018,11 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="ETF 代码清单，逗号 / 空格分隔（配合 --include-etf）")
     etf_list.add_argument("--etf-from-file", default="", metavar="PATH",
                           help="从文件读 ETF 代码清单，每行一个（# 后为注释）（配合 --include-etf）")
+    parser.add_argument("--repair-market", action="store_true",
+                        help="扫描 stock_meta，按代码前缀回填错误的 market"
+                             "（默认 dry-run，只打印待修条数与样例）")
+    parser.add_argument("--apply", action="store_true",
+                        help="配合 --repair-market 真正写库；单独使用是参数错误")
     return parser
 
 
@@ -805,6 +1050,39 @@ def _fail(message: str) -> int:
     """
     print(f"错误：{message}", file=sys.stderr)
     return 2
+
+
+def _repair_cli(apply: bool = False) -> int:
+    """`--repair-market` 的完整流程：只读库、不抓网络、不发 ETF 请求。
+
+    默认 dry-run：只打印待修条数与样例，一个写操作都不发；`apply=True` 才
+    `$set` 回填。`unknown`（前缀判不出）的文档跳过并计入统计。
+    """
+    try:
+        existing = load_existing()
+    except Exception as exc:         # noqa: BLE001 - 读库失败就是修复失败
+        print(f"错误：读取 {COLL} 失败：{exc}", file=sys.stderr)
+        return 1
+
+    repairs = find_market_mismatches(existing)
+    stats = {"pending": len(repairs), "fixed": 0, "skipped": repairs.skipped}
+    if repairs:
+        _print_repair_samples(repairs)
+    if apply and repairs:
+        try:
+            stats["fixed"] = write_market_repairs(repairs)
+        except Exception as exc:     # noqa: BLE001 - 写库异常 → 退出码 1
+            print(f"错误：写入 {COLL} 失败：{exc}", file=sys.stderr)
+            return 1
+
+    print(repair_line(stats))
+    if not repairs:
+        print("没有需要修复的 market，未写库")
+    elif not apply:
+        print("dry-run：未写库（确认无误后加 --apply 真写）")
+    else:
+        print(f"已按代码前缀回填 {stats['fixed']} 条 market")
+    return 0
 
 
 def _write_json(path: str, parsed, summary: dict, market: str) -> int:
@@ -867,6 +1145,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit < 0:
         return _fail("--limit 不能为负")
 
+    # `--apply` 只能配合 `--repair-market`：单独用就是让人误以为「同步会写库」，
+    # 属于参数错误（退出码 2），而不是静默忽略。
+    if args.apply and not args.repair_market:
+        return _fail("--apply 只能配合 --repair-market 使用")
+    if args.repair_market:
+        # 修复路径只读库 + 可选写库：不抓行情、不读 ETF 清单、不看 --market。
+        # `--dry-run` 优先：同时给 `--apply --dry-run` 也只打印。
+        return _repair_cli(apply=bool(args.apply and not args.dry_run))
+
     # ETF 清单先解析：文件读不了属于参数错误，应在抓取 / 读写库之前退出。
     etf_codes: list[str] = []
     if args.include_etf:
@@ -877,9 +1164,22 @@ def main(argv: list[str] | None = None) -> int:
                 return _fail(f"读不了 --etf-from-file {args.etf_from_file}：{exc}")
         else:
             etf_codes = _parse_code_list(args.etf_codes)
+        # 抓取前先按前缀过滤：清单里混进个股是真实事故的成因，既不该为它们发
+        # 逐只日线请求，也不该让它们进入 `etf_records`。全被挡掉只是「没有 ETF
+        # 可写」，不是错误 —— 不抓、不写、退出码仍是 0。
+        candidates = list(etf_codes)
+        etf_codes = [code for code in candidates if is_etf_code(code)]
+        dropped = len(candidates) - len(etf_codes)
+        if dropped:
+            logger.warning("ETF 清单跳过非 ETF %d 只", dropped)
+            print(f"ETF 清单跳过非 ETF {dropped} 只")
         if not etf_codes:
-            print("[warn] --include-etf 需要 --etf-codes/--etf-from-file",
-                  file=sys.stderr)
+            if candidates:
+                print(f"ETF 清单里的 {len(candidates)} 个代码都不是 ETF，"
+                      "本次不抓 ETF、不写 ETF 记录")
+            else:
+                print("[warn] --include-etf 需要 --etf-codes/--etf-from-file",
+                      file=sys.stderr)
 
     markets = ["sh", "sz"] if args.market == "all" else [args.market]
     if args.include_star:
@@ -926,7 +1226,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         _print_samples(parsed)
-        summary = summarize(parsed, 0)
+        # 显式传 rejected=0：CLI 统计行永远带「拒绝 N 条」，而库函数
+        # `summarize(parsed, n)` 的旧契约（键不出现）保持不变。
+        summary = summarize(parsed, 0, rejected=0)
         _print_summary(summary)
         logger.info("dry-run：已抓取解析，未读写数据库")
         return _write_json(args.json, parsed, summary, args.market)
@@ -953,7 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：写入 {COLL} 失败：{exc}", file=sys.stderr)
         return 1
 
-    summary = summarize(parsed, written)
+    summary = summarize(parsed, written,
+                        rejected=getattr(merged, "rejected", 0))
     _print_summary(summary)
     if written == 0 and summary["total"]:
         print("元数据无变化，未产生写入")

@@ -56,3 +56,46 @@ def kind(code) -> str:
     if normalize_code(code) is None:
         return "unknown"
     return "etf" if is_etf_code(code) else "stock"
+
+
+# 交易所/板块前缀。顺序有意义：先 ETF/基金（5/15/16/18 开头），再个股。
+_STAR_PREFIXES = ("688", "689")
+_BJ_PREFIXES = ("8", "4", "92")
+_SZ_PREFIXES = ("00", "30", "20")
+
+
+def market_of(code) -> str:
+    """按代码前缀判断「市场归属」：`sh` / `sz` / `star` / `bj` / `etf` / `fund` / `unknown`。
+
+    这是 `stock_meta.market` 的唯一口径来源（也用于修复历史脏数据）。
+
+    为什么不用数据库里的 `market` 字段：2026-11 的 ETF 元数据同步把 84 只个股的
+    `market` 写成了 `etf`（`--etf-from-file` 清单里混进了个股），按字段聚合会把
+    贵州茅台算成 ETF。代码前缀不会说谎。
+
+    判定顺序：
+    1. 场内 ETF（50/51/52/56/57/58/15/16/18）→ `etf`；该前缀口径较粗，
+       501xxx 这类 LOF 也会落进 `etf`（与 `is_etf_code` 保持一致，宁可粗不错配）；
+    2. 688/689 → `star`；8/4/92 开头 → `bj`；00/30/20 开头 → `sz`；
+    3. 其余 6 开头（600/601/603/605…）→ `sh`；
+    4. 无法识别 → `unknown`。
+
+    指数代码（000300 等）与个股 000001 前缀相同，本函数**不**区分指数。
+    """
+    pure = normalize_code(code)
+    if pure is None:
+        digits = "".join(ch for ch in str(code or "") if ch.isdigit())
+        if len(digits) < 6:
+            return "unknown"
+        pure = digits[:6]
+    if is_etf_code(pure):
+        return "etf"
+    if pure.startswith(_STAR_PREFIXES):
+        return "star"
+    if pure.startswith(_BJ_PREFIXES):
+        return "bj"
+    if pure.startswith(_SZ_PREFIXES):
+        return "sz"
+    if pure.startswith("6"):
+        return "sh"
+    return "unknown"

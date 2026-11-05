@@ -6,8 +6,9 @@
 - `sm._collection`：库边界（`get_db()` 的薄封装）。给 `side_effect` 抛错就能
   证明 `--dry-run` 真的没读也没写；给 `FakeColl` 就能验证 upsert 的批量与 `_id`。
 
-纯函数（`normalize_code` / `normalize_date` / `parse_rows` / `merge_meta` /
-`changed_fields` / `listed_before` / `summarize` / `stats_line`）一律跑真代码。
+纯函数（`normalize_code` / `normalize_date` / `parse_rows` / `etf_records` /
+`merge_meta` / `find_market_mismatches` / `repair_market` / `changed_fields` /
+`listed_before` / `summarize` / `stats_line`）一律跑真代码。
 
 为什么这些断言值得写
 --------------------
@@ -821,6 +822,326 @@ class CliTest(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         self.assertIn("--json", err)
+
+
+class EtfRecordsFilterTest(unittest.TestCase):
+    """ETF 清单混入个股：只产 ETF 记录（2026-11 那 84 只个股的回归用例）。"""
+
+    def test_stock_codes_in_etf_list_are_dropped(self):
+        parsed = sm.etf_records({
+            "510300": "2012-05-28",
+            "600519": "2001-08-27",      # 贵州茅台：个股，不是 ETF
+            "000001": "1991-04-03",      # 平安银行：个股
+            "159915": "2014-08-11",
+        })
+
+        self.assertEqual([d["code"] for d in parsed], ["510300", "159915"])
+        self.assertTrue(all(d["market"] == "etf" for d in parsed))
+        self.assertEqual(parsed.non_etf, 2)
+        self.assertEqual(parsed.skipped, 0)
+
+    def test_all_non_etf_is_empty_and_not_an_error(self):
+        parsed = sm.etf_records({"600519": "2001-08-27", "000001": "1991-04-03"})
+
+        self.assertEqual(len(parsed), 0)
+        self.assertEqual(parsed.non_etf, 2)
+        self.assertEqual(parsed.skipped, 0)          # 非 ETF 不算「跳过行」
+
+
+class MergeMetaMarketGuardTest(unittest.TestCase):
+    """`market` 只信代码前缀：个股不会被 ETF 记录改名，脏值不会被覆盖。"""
+
+    def _stock(self, code="600519", market="sh", **over):
+        doc = {"_id": code, "code": code, "name": "贵州茅台",
+               "list_date": "2001-08-27", "market": market,
+               "source": "akshare.stock_info_sh_name_code",
+               "updated_at": "2026-01-01 00:00:00"}
+        doc.update(over)
+        return doc
+
+    def _etf_record(self, code, listed="2012-05-28"):
+        return {"code": code, "name": "", "list_date": listed,
+                "market": "etf", "source": "akshare.fund_etf_hist_em"}
+
+    def test_stock_cannot_be_rebranded_as_etf(self):
+        existing = {"600519": self._stock()}
+        merged = sm.merge_meta(existing, [self._etf_record("600519")])
+
+        self.assertEqual(merged.rejected, 1)
+        self.assertEqual(merged["600519"]["market"], "sh")
+        self.assertEqual(sm.changed_fields(existing["600519"], merged["600519"]), {})
+
+    def test_rejected_stock_is_not_inserted_when_absent(self):
+        merged = sm.merge_meta({}, [self._etf_record("000001")])
+
+        self.assertEqual(merged.rejected, 1)
+        self.assertNotIn("000001", merged)          # 整条不写：连新文档都不该出现
+
+    def test_dirty_etf_market_is_not_rewritten_by_etf_record(self):
+        # 事故留下的脏值：600519 的 market 已经是 "etf"，再来 ETF 记录也不能写
+        existing = {"600519": self._stock(market="etf")}
+        merged = sm.merge_meta(existing, [self._etf_record("600519")])
+
+        self.assertEqual(merged.rejected, 1)
+        self.assertEqual(merged["600519"]["market"], "etf")
+        self.assertEqual(sm.changed_fields(existing["600519"], merged["600519"]), {})
+
+    def test_real_etf_code_keeps_etf_market(self):
+        existing = {"510300": {"_id": "510300", "code": "510300", "market": "etf",
+                               "list_date": "2012-05-28"}}
+        merged = sm.merge_meta(existing, [self._etf_record("510300")])
+
+        self.assertEqual(merged.rejected, 0)
+        self.assertEqual(merged["510300"]["market"], "etf")
+
+    def test_missing_market_is_filled_from_prefix(self):
+        existing = {"600519": {"_id": "600519", "code": "600519", "name": "贵州茅台"}}
+        merged = sm.merge_meta(existing, [{"code": "600519", "name": "贵州茅台",
+                                           "market": "sh"}])
+
+        self.assertEqual(merged["600519"]["market"], "sh")
+        self.assertEqual(sm.changed_fields(existing["600519"], merged["600519"]),
+                         {"market": "sh"})
+
+    def test_inconsistent_market_protects_existing_value_only(self):
+        # 000001 是深市；库里的 "sh" 是错的。一条同样标错的记录不许覆盖已有值，
+        # 但名称 / 日期仍可正常更新 —— 不能让一个标签错误冻住整条元数据。
+        existing = {"000001": {"_id": "000001", "code": "000001", "name": "平安银行",
+                               "list_date": "1991-04-03", "market": "sh"}}
+        merged = sm.merge_meta(existing, [{
+            "code": "000001", "name": "平安银行（新）",
+            "list_date": "1991-04-03", "market": "sh",
+        }])
+
+        self.assertEqual(merged["000001"]["market"], "sh")            # 不覆盖
+        self.assertEqual(merged["000001"]["name"], "平安银行（新）")   # 其它字段照常
+        self.assertEqual(sm.changed_fields(existing["000001"], merged["000001"]),
+                         {"name": "平安银行（新）"})
+
+    def test_consistent_market_overwrites_wrong_existing(self):
+        # 记录自称 sz 且与 market_of 一致：允许把库里的错误值纠正回来
+        existing = {"000001": {"_id": "000001", "code": "000001",
+                               "market": "sh", "list_date": "1991-04-03"}}
+        merged = sm.merge_meta(existing, [{"code": "000001", "market": "sz"}])
+
+        self.assertEqual(merged["000001"]["market"], "sz")
+        self.assertEqual(sm.changed_fields(existing["000001"], merged["000001"]),
+                         {"market": "sz"})
+
+
+class RepairMarketTest(unittest.TestCase):
+    """`--repair-market` 的纯函数层：找差异、dry-run 不写、apply 只写 market。"""
+
+    DOCS = {
+        "600519": {"_id": "600519", "code": "600519", "name": "贵州茅台",
+                   "market": "etf", "list_date": "2001-08-27"},   # 事故脏值 → sh
+        "000001": {"_id": "000001", "code": "000001", "market": "sh"},  # → sz
+        "510300": {"_id": "510300", "code": "510300", "market": "etf"},  # 本来就对
+        "900901": {"_id": "900901", "code": "900901", "market": "sh"},   # B 股 → unknown
+        "600000": {"_id": "600000", "code": "600000"},                   # 缺 market → sh
+    }
+
+    def test_find_mismatches_targets_prefix_and_skips_unknown(self):
+        repairs = sm.find_market_mismatches(self.DOCS)
+
+        self.assertEqual([r["code"] for r in repairs], ["600519", "000001", "600000"])
+        self.assertEqual([r["market"] for r in repairs], ["sh", "sz", "sh"])
+        self.assertEqual(repairs[0]["market_before"], "etf")
+        self.assertEqual(repairs.skipped, 1)         # 900901 前缀判不出，跳过
+
+    def test_dry_run_writes_nothing(self):
+        coll = FakeColl()
+
+        stats = sm.repair_market(self.DOCS, apply=False, coll=coll)
+
+        self.assertEqual(stats, {"pending": 3, "fixed": 0, "skipped": 1})
+        self.assertEqual(coll.batches, [])
+
+    def test_apply_sets_market_and_updated_at_only(self):
+        coll = FakeColl()
+
+        stats = sm.repair_market(self.DOCS, apply=True, coll=coll,
+                                 now="2026-11-05 12:00:00")
+
+        self.assertEqual(stats["fixed"], 3)
+        ops = [op for batch in coll.batches for op in batch]
+        self.assertEqual([op._filter["_id"] for op in ops],
+                         ["600519", "000001", "600000"])
+        for op in ops:
+            self.assertEqual(set(op._doc["$set"]), {"market", "updated_at"})
+            self.assertEqual(op._doc["$set"]["updated_at"], "2026-11-05 12:00:00")
+        by_id = {op._filter["_id"]: op._doc["$set"]["market"] for op in ops}
+        self.assertEqual(by_id, {"600519": "sh", "000001": "sz", "600000": "sh"})
+        self.assertNotIn("900901", by_id)
+
+    def test_unknown_only_is_noop(self):
+        coll = FakeColl()
+        stats = sm.repair_market({"900901": {"_id": "900901", "market": "sh"}},
+                                 apply=True, coll=coll)
+
+        self.assertEqual(stats, {"pending": 0, "fixed": 0, "skipped": 1})
+        self.assertEqual(coll.batches, [])
+
+    def test_repair_line_format(self):
+        self.assertEqual(sm.repair_line({"pending": 84, "fixed": 0, "skipped": 2}),
+                         "修复 market：待修 84 条 / 已修 0 条 / 跳过 2 条")
+
+
+class RejectedStatTest(unittest.TestCase):
+    """`rejected` 只追加在统计行尾部，旧契约逐字节不变。"""
+
+    def test_old_contract_has_no_rejected_tail(self):
+        line = sm.stats_line(sm.summarize([], 0))
+
+        self.assertNotIn("拒绝", line)
+        self.assertEqual(line, "沪市 0 只 / 深市 0 只 / 写入 0 只 / "
+                               "跳过 0 条（缺代码或日期） / 科创板 0 只 / "
+                               "北交所 0 只 / ETF 0 只")
+
+    def test_explicit_zero_is_printed(self):
+        summary = sm.summarize([], 0, rejected=0)
+
+        self.assertEqual(summary["rejected"], 0)
+        self.assertTrue(sm.stats_line(summary).endswith(" / 拒绝 0 条"))
+        self.assertTrue(sm.stats_line(summary).startswith("沪市 0 只 / 深市 0 只"))
+
+    def test_rejected_counts_from_merge(self):
+        merged = sm.merge_meta({}, [{"code": "600519", "market": "etf",
+                                     "list_date": "2001-08-27"}])
+        summary = sm.summarize([], 0, rejected=merged.rejected)
+
+        self.assertEqual(summary["rejected"], 1)
+        self.assertIn("拒绝 1 条", sm.stats_line(summary))
+
+
+class RepairMarketCliTest(unittest.TestCase):
+    """`--repair-market` 的 CLI 语义：默认 dry-run、`--apply` 才写、`--dry-run` 优先。"""
+
+    DOCS = RepairMarketTest.DOCS
+
+    def _run(self, argv, coll):
+        out = io.StringIO()
+        with mock.patch.object(sm, "fetch_rows",
+                               side_effect=AssertionError("修复不该抓行情")), \
+                mock.patch.object(sm, "fetch_etf_listing_dates",
+                                  side_effect=AssertionError("修复不该抓 ETF")), \
+                mock.patch.object(sm, "_collection", return_value=coll), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stdout(out):
+            rc = sm.main(argv)
+        return rc, out.getvalue()
+
+    def test_default_is_dry_run(self):
+        coll = FakeColl(docs=list(self.DOCS.values()))
+
+        rc, out = self._run(["--repair-market"], coll)
+
+        self.assertEqual(rc, 0)
+        self.assertIn("修复 market：待修 3 条 / 已修 0 条 / 跳过 1 条", out)
+        self.assertIn("600519 etf → sh", out)       # 样例给出「旧值 → 新值」
+        self.assertIn("dry-run", out)
+        self.assertEqual(coll.batches, [])          # 一个写操作都没发
+
+    def test_apply_writes(self):
+        coll = FakeColl(docs=list(self.DOCS.values()))
+
+        rc, out = self._run(["--repair-market", "--apply"], coll)
+
+        self.assertEqual(rc, 0)
+        self.assertIn("已修 3 条", out)
+        ops = [op for batch in coll.batches for op in batch]
+        self.assertEqual([op._filter["_id"] for op in ops],
+                         ["600519", "000001", "600000"])
+        self.assertEqual({op._filter["_id"]: op._doc["$set"]["market"] for op in ops},
+                         {"600519": "sh", "000001": "sz", "600000": "sh"})
+
+    def test_dry_run_wins_over_apply(self):
+        coll = FakeColl(docs=list(self.DOCS.values()))
+
+        rc, out = self._run(["--repair-market", "--apply", "--dry-run"], coll)
+
+        self.assertEqual(rc, 0)
+        self.assertIn("已修 0 条", out)
+        self.assertEqual(coll.batches, [])
+
+    def test_apply_without_repair_market_is_arg_error(self):
+        err = io.StringIO()
+        with mock.patch.object(sm, "_collection",
+                               side_effect=AssertionError("参数错误不该读库")), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stderr(err):
+            rc = sm.main(["--apply"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("--repair-market", err.getvalue())
+
+    def test_help_prints_without_touching_db(self):
+        out = io.StringIO()
+        with mock.patch.object(sm, "_collection",
+                               side_effect=AssertionError("--help 不该读库")), \
+                redirect_stdout(out):
+            rc = sm.main(["--help"])
+
+        self.assertEqual(rc, 0)
+        self.assertIn("--repair-market", out.getvalue())
+        self.assertIn("--apply", out.getvalue())
+
+
+class EtfCliGuardTest(unittest.TestCase):
+    """`--etf-from-file` 混入个股：抓取前过滤、统计里报数、全非 ETF 不写库。"""
+
+    def test_mixed_list_only_fetches_real_etf_codes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "codes3y.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("510300\n600519  # 贵州茅台\n000001\n159915\n")
+
+        out = io.StringIO()
+        with mock.patch.object(sm, "fetch_rows", return_value=_empty_fetch()), \
+                mock.patch.object(sm, "fetch_etf_listing_dates",
+                                  return_value={"510300": "2012-05-28",
+                                                "159915": "2014-08-11"}) as fetch_etf, \
+                mock.patch.object(sm, "_collection",
+                                  side_effect=AssertionError("dry-run 不该碰库")), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stdout(out):
+            rc = sm.main(["--dry-run", "--include-etf", "--etf-from-file", path])
+
+        self.assertEqual(rc, 0)
+        self.assertIn("ETF 清单跳过非 ETF 2 只", out.getvalue())
+        self.assertIn("ETF 2 只", out.getvalue())
+        fetch_etf.assert_called_once_with(["510300", "159915"])
+
+    def test_all_non_etf_fetches_nothing_and_writes_nothing(self):
+        coll = FakeColl()
+        out = io.StringIO()
+        with mock.patch.object(sm, "fetch_rows", return_value=_empty_fetch()), \
+                mock.patch.object(sm, "fetch_etf_listing_dates",
+                                  side_effect=AssertionError("全非 ETF 不该抓 ETF")) as fetch_etf, \
+                mock.patch.object(sm, "_collection", return_value=coll), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stdout(out):
+            rc = sm.main(["--include-etf", "--etf-codes", "600519,000001"])
+
+        self.assertEqual(rc, 0)                      # 不是错误
+        self.assertIn("ETF 清单跳过非 ETF 2 只", out.getvalue())
+        self.assertIn("都不是 ETF", out.getvalue())
+        self.assertIn("ETF 0 只", out.getvalue())
+        self.assertEqual(fetch_etf.call_count, 0)    # 过滤后没有 ETF 可抓
+        self.assertEqual(coll.batches, [])           # 没有 ETF 记录可写
+
+    def test_cli_stats_line_ends_with_rejected_zero(self):
+        out = io.StringIO()
+        with mock.patch.object(sm, "fetch_rows", return_value=_empty_fetch()), \
+                mock.patch.object(sm, "_collection",
+                                  side_effect=AssertionError("dry-run 不该碰库")), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stdout(out):
+            rc = sm.main(["--dry-run", "--market", "sh"])
+
+        self.assertEqual(rc, 0)
+        self.assertIn("ETF 0 只 / 拒绝 0 条", out.getvalue())
 
 
 if __name__ == "__main__":
