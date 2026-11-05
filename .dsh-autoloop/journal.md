@@ -4623,3 +4623,60 @@ argparse 直接 exit 2；`grep` 把错误吞掉后表现为「结果文件不存
 
 **经验**：PowerShell 用 `Get-Content` 读 UTF-8 中文日志会显示成 GBK 乱码，**不要据此判断文件坏了**；
 用 read 工具或 `[IO.File]::ReadAllText` 验证。
+
+## 第 15 轮 · test（2026-11-05 16:34–17:1x）· 含一次生产事故
+
+### 事故：`daily_bars` 被误删
+
+- 我写「窗口快照隔离」演练脚本时，用
+  `os.environ.setdefault("MONGODB_DATABASE", "quant_trader_probe")` 想切临时库。
+  容器环境本来就是 `MONGODB_DATABASE=quant_trader`，`setdefault` 是**空操作** →
+  `get_db()` 连回生产 → 脚本里的 `db["daily_bars"].drop()` **删空了生产 daily_bars**
+  （原约 30 万条），并留下 2 条假数据。
+- 发现：16:40 复验时 `bars: 2`、只剩 `ZZZ999` 与 `600519@2024-03-15`。
+- 恢复：
+  1. 删掉 2 条 `src=probe` 的假数据；
+  2. 从 `/home/wzc/backups/mongo_quant_data-20260916-194454.tar.gz`（9-16 的 dbpath 快照）
+     起临时 mongod，`mongodump` 出 `daily_bars`（50,738 条）→ `mongorestore --drop` 灌回生产；
+  3. 从 `daily_metrics.distinct("code") + stock_meta` 重建清单 **775 只**；
+  4. `backfill(775 只, 2022-09-01 → 今天, workers=4)` 后台回补，日志 `/app/data/recover.log`；
+     进度：16:41 50,738 → 16:44 170,497 → 16:46 199,280 → 16:49 242,407 → 16:52 326,424 条。
+- 其余集合完好（`daily_metrics` 22,636、`stock_meta` 5,771、`news_items` 36,859 等）。
+
+### 守卫（提交 `cbf2877`）
+
+- 新建 `backend/scripts/_safety.py`：`require_scratch_db()`（生产库名直接抛错、
+  `allow_prod=True` 才放行）、`scratch_db_name()`、`open_scratch_db()`（要求
+  `MONGODB_DATABASE` 真以 `qt_scratch` 开头，否则连库前失败）；
+  `backend/tests/test_scripts_safety.py` 16 条 OK。
+- 文档：HANDOFF §52 完整事故记录（现象/恢复/根因/教训）。
+
+### 本轮其它验证（事故前）
+
+- 窗口快照真机：20 只 × y1a × `--no-prefetch-write` 连跑两次，`data_snapshot` 逐键相等、
+  `orders` 逐字节相等；`snapshot_window` 顶层键正确。
+- 顺带发现：`--prefetch-write off` 不是合法参数（布尔对是 `--prefetch-write | --no-prefetch-write`）；
+  `/app/data` 是容器内路径，宿主机 `head` 必然失败。
+
+### 教训
+
+1. **写库脚本第一行先 `print(db.name)`**；破坏性操作前调用 `require_scratch_db`。
+2. `setdefault` 对已存在的容器环境变量无效，切库只能改进程环境或传参。
+3. 备份能用是运气，**演练过恢复才算备份**；这次是 9-16 的快照第一次真正被用上。
+4. 我的「只读演练」实际包含 `drop()` —— 只读脚本里绝不该出现破坏性调用。
+
+### 下一轮优先级
+
+1. 确认回补完成、池覆盖恢复（`codes3y` 277 只 ≥700 根），跑一次真实回测确认引擎正常。
+2. 把 `require_scratch_db` 接进 `rebuild_bars_single_source --purge` 等真正的破坏性脚本。
+3. 继续「移动止损」实现与对照实验（上一轮已设计）。
+
+### 恢复结果（17:00 收口）
+
+- `backfill(775 只, 2022-09-01→今天, workers=4)`：`DONE {"ok": 775, "skipped": 0, "failed": 0, "rows": 591784}`，用时 1,058.9s。
+- 15 只 ETF 只回了 180–217 根 → 用 `rebuild_bars_single_source --purge --instrument-type etf`
+  整段单源重建：`重建 15 / 跳过 0 / 失败 0 / 写入 17,039 根`。
+- 终态：`daily_bars` **662,090 条 / 781 只**，`codes3y` 池 **277/277 都 ≥700 根**；
+  参考回测（y1a、277 只、top_n=3、m5、只读）**+16.51% / 34 笔 / 跳过 19**，
+  与事故前 §42 的同窗口读数一致 → 数据恢复到可用状态。
+- 部署 `cbf2877`（守卫）+ 容器全量 **`Ran 4030 tests / OK (skipped=24)`**，ready=200。
