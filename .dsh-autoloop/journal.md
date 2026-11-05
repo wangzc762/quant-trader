@@ -4236,3 +4236,44 @@ ignoring`（含 3 条测试）。
    避免「默认写库」在测量时悄悄改数据。
 3. 若要做 ETF 早史：写「单源重建」脚本（purge + 单源全量 + 覆盖率与连续性校验），先在
    一只上验证再批量。
+
+## 2026-11-05 · iteration 5 optimize：只读默认、单源重建、股票元数据
+
+**做完了什么（4 路并行，文件不相交）**
+1. `backend/scripts/backtest_pool.py`：`build_config(..., prefetch_write=None)` 只在非 None 时写键；
+   CLI 用 `BooleanOptionalAction`（`--prefetch-write / --no-prefetch-write`），默认不传键保持历史行为。
+   默认路径的 config 键集合/键序用冻结用例锁死。
+2. `backend/scripts/rank_lab.py`：测量工具默认只读（config 恒带 `prefetch_write=False`），
+   `--prefetch-write` 是显式的「我要改数据」。
+3. `backtest_sweep.py` / `backtest_repeat.py` / `backtest_matrix.py`：默认 `prefetch_write=False`，
+   `--prefetch-write` 打开；matrix 的 worker payload 也带该键（旧载荷缺键按只读处理）。
+4. 新建 `backend/scripts/rebuild_bars_single_source.py`：`plan_rebuild` / `validate_series` /
+   `summarize` / CLI（`--dry-run`、`--purge` 必须显式才删、`--json` 带重建前 `(first,last,n,src)` 备份、
+   退出码 0/1/2）。`skip_covered` 额外要求 `last >= end-10`（否则停在两年前的序列会被判健康）。
+5. 新建 `backend/scripts/sync_stock_meta.py`：`normalize_code`/`normalize_date`/`parse_rows`/
+   `merge_meta`/`listed_before` + `write_meta`（`stock_meta`，`_id=code`，500 一批，只写变化字段）。
+
+**验证（真机）**
+- 本地 478 条相关测试 OK；容器全量 **`Ran 3720 / OK (skipped=24)`**（`120a79e`，ready=200）。
+  过程中修掉两处：`test_backtest_benchmark_perf` 的精确 config 断言（benchmark 复用
+  `backtest_repeat.build_config`，因此也变成只读默认）；3 个新测试类与既有模块重名。
+- `sync_stock_meta --dry-run`：**4606 条**（沪 1700 / 深 2906 / 跳过 0）；真跑写入 4606 条；
+  再跑一次 **`元数据无变化，未产生写入`** → 幂等。`600519` → `2001-08-27 sh`。
+- `rebuild_bars_single_source --codes 159901 --dry-run`：正确识别
+  `混源（em/sina_etf/tx），必须整段单源重建` + `起点 2023-11-01 晚于目标 2022-03-08`。
+- 只读验证：`backtest_pool --limit 5 --no-prefetch-write` 前后
+  `daily_bars` 最新 `updated_at` 都是 `2026-11-05 14:12:36` → **实验不再改数据**。
+
+**发现**
+- 池内 84 只个股**全部**在 2023-11-01 前上市 → 新股偏差在个股池里不存在；真正的偏差是
+  「退市股缺失」（84 只都是活到今天的）。
+- `stock_meta` 只覆盖沪主板 + 深市：84 只个股里有 **19 只 688/689（科创板）缺失**，
+  193 只 ETF 完全没有上市日期（基金列表不在 `stock_info_*_name_code` 里）。
+  → point-in-time 过滤前必须先补齐科创板/北交所/ETF 三个来源。
+
+**下一轮优先级**
+1. `sync_stock_meta` 补科创板（`stock_info_sh_name_code(symbol="科创板")`）、北交所与 ETF 上市日。
+2. pool/sweep 增加 `--listed-before DATE`（按 `stock_meta.list_date` 过滤 universe）与回测内
+   「决策日再过滤」二选一，先量化对四窗口的影响。
+3. `rebuild_bars_single_source` 先在一只 ETF 上真跑（`--purge`），确认 `validate_series` 与
+   `data_snapshot` 都符合预期再批量。

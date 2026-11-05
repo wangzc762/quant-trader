@@ -1731,3 +1731,36 @@ alpha，是仓位结构约束。
   2023-11-01 无关），记为待办。
 - 另注：库内 ETF 的源本来就不统一（`510300 tx` / `512890 tx` / `159901 sina_etf`），
   单只内部一致即可，跨只比较收益不受影响（收益是比值）。
+
+## §46 · 实验脚本的只读默认、单源重建与股票元数据（2026-11-05）
+
+**46.1 为什么改默认**
+回测的 `prefetch_bars` 在库覆盖不足时会联网补 K 线并写库。11-05 一次 16 格对照期间
+`daily_bars` 有 **16,054 条**文档被实验自己改写，「同一参数跑两遍」读到两份数据。
+现在：`prefetch_write=False` 是**引擎级只读**（不联网、不写库），实验脚本默认启用。
+
+**46.2 三个入口的默认值**
+| 入口 | 默认 | 打开写库 |
+|---|---|---|
+| `backtest_pool` | 不写键（沿用引擎默认=写） | `--prefetch-write` |
+| `backtest_sweep` / `repeat` / `matrix` | `prefetch_write=False` | `--prefetch-write` |
+| `rank_lab` | `prefetch_write=False` | `--prefetch-write` |
+
+`backtest_benchmark` 复用 `backtest_repeat.build_config`，因此也默认只读（其配置断言已同步）。
+
+**46.3 单源重建脚本**
+`backend/scripts/rebuild_bars_single_source.py`：`plan_rebuild` 判定 `rebuild` / `skip_covered`
+（要求 `first <= start+7`、`last >= end-10`、`n >= min_bars`、且 `distinct(src)` 单源）；
+`validate_series` 六类不合格（缺列/乱序/重复日期/首日太晚/末日太早/根数不足）；
+无 `--purge` 时绝不删写，`--purge` 前把 `(first,last,n,src)` 写进 JSON 报告。
+真机 dry-run：`159901` → 混源 `em/sina_etf/tx`、起点 2023-11-01 → 需整段重建。
+
+**46.4 股票元数据**
+`stock_meta`（`_id=code`）已有 **4606** 条（沪主板 1700 + 深 2906），幂等：
+第二次运行 `写入 0 只 / 元数据无变化`。`listed_before(meta, date)` 供按日期过滤。
+**缺口**：不含科创板/北交所/ETF → 池内 84 只个股有 19 只 688/689 缺失，193 只 ETF 无上市日。
+（池内 84 只个股全部在 2023-11-01 前上市，新股偏差不存在；剩余偏差是退市股缺失。）
+
+**46.5 验证**
+本地 478 条相关测试 OK；容器 `Ran 3720 / OK (skipped=24)`；只读实证：`--no-prefetch-write`
+跑 pool 前后 `daily_bars.max(updated_at)` 不变（`2026-11-05 14:12:36`）。
