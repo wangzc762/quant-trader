@@ -4039,3 +4039,36 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
 - 我：部署后跑 4 窗口 × cap ∈ {0,1,2,3} 的对照，通过标准（预先登记）：**≥3 个窗口不劣于基线，且 2026 明显改善**；达不到就不改默认。
 
 **明确不做**：不改 0.60 买入线、不改止损/止盈默认、不按单窗口调参、不对排序再加模式。
+## 2026-11-04 第 38 轮 · optimize/test（ETF 配额 + 新闻研判质量）
+
+**交付（提交 `55dde6d`，已部署）**
+- W1 `backend/engine/backtest.py`：顶层配置 `max_etf_picks`（不是 `risk_overrides` 里的键）；解析口径 = 正整数生效，None/0/负数/bool/脏串/NaN/inf → 不限；`max_etf_picks_requested` 回显原始请求。选股在 `scores[:limit]` 之后按 ETF 计数再截断，`held_etf` 含已排队卖出但未成交的 ETF（保守）。默认（不限）路径**不调用** `is_etf_code`，输出逐字节不变。
+- W3 `backend/scripts/backtest_pool.py`：`--max-etf-picks`、`_parse_max_etf_picks`、`format_max_etf_picks`，仅显式请求才打印。
+- W2 `backend/engine/news_sentiment.py` + `screener.py`：`last_news_llm_stats()`（batches/workers/scored/call_failed_batches/parse_failed_batches/wall_s/batch_sizes，锁内整组替换、返回副本），`summary["news_quality"]` + 日志 `新闻研判质量：批=2 失败=0 解析失败=1 覆盖=112/120 墙钟=28.4s`。`stage_seconds` 六键结构未动。
+- 我：三处 metrics 键列表断言同步（`test_backtest_candidate_days.py:172`、`test_backtest_rotation.py:218/681`）；本地 248 tests OK；容器 **`Ran 3542 tests / OK (skipped=24)`**；`/health/ready=200`。
+- `news_assess` 的 `token_source` 已确认修为 `provider`（两段真值齐才标），生产新记录 1497/2000 token / 22.1s。
+
+**11-04 夜间失败的一次实验（教训）**
+4 窗口 × cap ∈ {0,1,2,3} 的对照脚本第一版全部 `status=error, error=无交易日数据`：
+- 误用 1：把代码清单放进 `config["codes"]`，引擎读的是 `config["universe"]` → universe 为空。
+- 误用 2：把 `max_etf_picks` 放进 `risk_overrides`，实际是**顶层**键 → 静默不限。
+- 后台启动方式：`setsid nohup ... &` 在 `docker exec bash -lc` 里静默退出（日志 0 字节），改用 `docker exec -d -w /app ... bash -lc 'python ... > log 2>&1'` 才稳定。
+- **可诊断性缺口**：`无交易日数据` 这一个 error 文本同时表示「universe 为空」「K 线没取到」「窗口内没日期」三种完全不同的故障 —— 本轮第一件事就是把它拆开。
+
+## 2026-11-05 恢复 · analyze（iteration 1）
+
+- 会话中断约 17 小时；`autoloop_status` 显示 inactive → 按用户要求重启（workers=4，无轮数上限）。
+- 生产与代码一致：HEAD `55dde6d`、容器 `Ran 3542 tests / OK`、`ready=200`、`daily_bars` 396,962 条（最新 2026-11-04）。
+- 已重启 ETF 配额对照（`docker exec -d`，日志 `/app/data/r39_cap.log`）：4 窗口 × cap {0,1,2,3}，每格 reset 缓存 + `preload("fund_flow")`，结果落 `/app/data/r39_cap.json` 并带 `data_snapshot`。
+
+**本轮（iteration 1）拆分**
+- 我：`backend/engine/backtest.py` 错误可诊断性（三态 error 文本 + `universe_size`/`bars_loaded`/`date_range` 附加信息）+ 新建 `backend/tests/test_backtest_diagnostics.py`。
+- W1：`backend/scripts/backtest_pool.py` 把 `universe`/`data_snapshot`/`max_etf_picks` 的生效值写进 JSON config（避免再踩「配置键放错层级」）。
+- W2：`backend/scripts/deep_cost_report.py` 增加 `news_assess`/`candidate_review`/`email_digest` 的 per-scene 成本（现在只报 deep_signal）。
+
+**明确不做**：不改 0.60 买入线、不改止损/止盈默认、不按单窗口调参。
+
+**待办**
+- ETF 配额四窗口结论（≥3 窗口不劣于基线且 2026 明显改善才考虑改默认）。
+- `news_quality` 消费方（日报/前端展示）。
+- ytd 胜率 8.7%、y2 仅 11 笔的结构性原因（候选薄 + 满仓不换手，§31 已排除名额因素）。
