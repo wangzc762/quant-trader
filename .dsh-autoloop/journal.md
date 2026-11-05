@@ -4402,4 +4402,23 @@ ignoring`（含 3 条测试）。
 1. **全 A 池 + `--listed-before`**：用 `stock_meta` 里 5,771 只有 3 年 K 线的股票构造池，对比 ETF 池 —— 这是当前唯一能把「存活偏差」和「策略 alpha」分开的实验设计。
 2. **ETF 混源 51 只单源化**（重建后仍有切换点），切换日伪收益最高 3.63%。
 3. **point-in-time 成分股**：查 akshare 是否有 HS300 历史成分/权重（`index_stock_cons_csindex` 之类），没有就明确写「做不到」，别反复试。
-4. 新闻研判单次 13.2s、覆盖率 100% —— 延迟是上游模型决定，缓存命中率才是可动的（同标题列表复用）。
+4. 新闻研判单次 13.2s、覆盖率 100% —— 延迟是上游模型决定，缓存命中率才是可动的（同标题列表复用）。## 第 10 轮 · analyze（2026-11-05 15:30）
+
+**重大数据缺陷（本轮核心）**：`stock_meta.market` 有 84 只是**个股却被标成 `etf`**（600519 贵州茅台、000001 平安银行、000333 美的集团…）。
+- 根因：`sync_stock_meta --include-etf --etf-from-file codes3y.txt` 的 `etf_records(codes)` 对清单里**每个代码**都造 `market="etf"` 的记录，不检查代码是否真是 ETF；`merge_meta` 又允许 `market` 被覆盖 → 84 只个股的 market 被写成 etf（name 保留正确，说明 name 空值没覆盖）。
+- 影响：任何按 `stock_meta.market` 分流的逻辑都会把这 84 只当 ETF（我本轮的「全 A 池」统计就被它带偏：`daily_bars` 里 679 只按 meta 分只有 222 只股票、3y 档 2 只，实际股票数是 306 只 / 3y 84 只）。运行时选股用前缀判定（`instrument_kind.is_etf_code`）不受影响，但**数据层已脏**。
+- 顺带修正认知：此前 §29「个股池 84 只」是对的（按前缀），但它们 market 全被写成 etf。
+
+**其余现状**
+- `daily_bars` 679 只：ETF 277 / 股票 306 / 其他基金 96（meta 缺失 180 中含这些）。
+- 3y 档（首根 ≤ 2023-11-01 且 ≥700 根）290 只；1y 138；none 251。
+- 混源（一次回测内多源切换）尚未复核重建后剩余数量。
+
+**本轮拆分（3 路，文件不相交）**
+1. `backend/engine/instrument_kind.py` + 新测试：新增 `market_of(code)`（前缀 → `sh/sz/star/bj/etf/fund/unknown`，纯函数），作为「市场归属」唯一口径；`is_etf_code` 不动。
+2. `backend/scripts/sync_stock_meta.py` + 测试：`etf_records` 只接受 `is_etf_code` 为真的代码（跳过并计数 warn）；`merge_meta` 加保护：**不得**把非 ETF 代码的 market 改成 etf；新增 `--repair-market` 修复脚本路径或独立 `backend/scripts/repair_stock_meta.py`（按 `market_of` 回填，dry-run 优先）。
+3. `backend/scripts/build_universe.py` + 测试：从 `daily_bars` 聚合 + `stock_meta` 生成池清单（`--markets`、`--tier`、`--listed-before`、`--out`，输出 codes 文件 + 统计），供「全 A 池」实验使用。
+
+**通过标准**：修复后 `stock_meta` 里 market=etf 的数量 = 277（全是 ETF）；全 A 池 3y 档股票数 ≥ 300 只可用于对照回测。
+
+**为什么值得做**：现在所有「个股 vs ETF」的结论都建立在被污染的 market 字段上（虽然选股按前缀是对的，但任何按 meta 聚合的分析都错）。先修数据，再谈全 A 池对照。
