@@ -21,6 +21,14 @@
   写进 `--json`。一次跑到底还能保住已完成的部分，长任务里这比「第一格挂了就
   全丢」有用得多。
 
+配额维度（可选）
+----------------
+`--max-etf-picks 0,1,2` 在「池 × 排序 × 种子」上再叠一层「每日 ETF 持仓上限」，
+用来单独回答「仓位是不是挤在 ETF 上」：`cap=0` 表示不限（引擎缺省语义），
+`cap=K` 表示每个交易日买入后持仓里的 ETF 至多 K 只。不给这个参数时整条路径
+（格数、表头、JSON 字段集合）与加配额维度之前逐字节一致；给了才铺 cap 维度，
+汇总表里才有 `cap` 列（`0` 显示为 `inf`，见 `format_table()`）。
+
 复用与分层
 ----------
 `read_codes_file` / `filter_by_type` / `build_config` 直接复用
@@ -92,6 +100,12 @@ TABLE_HEADERS = ("pool", "mode", "n", "mean%", "median%",
 TABLE_RIGHT_ALIGNED = (False, False, True, True,
                        True, True, True, True, False)
 
+#: 开了配额维度时的表头/对齐：在 `pool` 后插一列 `cap`（`cap=0` 写 `inf`）。
+#: 默认路径继续用上面两组常量，表头与列宽逐字节不变。
+TABLE_HEADERS_WITH_CAP = ("pool", "cap") + TABLE_HEADERS[1:]
+TABLE_RIGHT_ALIGNED_WITH_CAP = (TABLE_RIGHT_ALIGNED[:1] + (True,)
+                                + TABLE_RIGHT_ALIGNED[1:])
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -162,6 +176,35 @@ def _unique_seeds(seeds, strict: bool = False) -> list[int]:
     return result
 
 
+def _unique_caps(caps, strict: bool = False) -> list[int]:
+    """去重、去负、去非整数，保留首次出现的顺序（None/空 → 空列表）。
+
+    配额是 `--max-etf-picks` 的逗号列表，口径与 `--seeds` 一致：
+    `strict=True`（CLI 路径）脏值/负数直接报 `_UsageError`；默认宽容
+    （纯函数路径）跳过 —— `build_cells()` 只负责铺格，不负责校验。
+    `0` 是合法配额（不限），必须与「没给」区分开，所以不能按真值判断。
+    """
+    result: list[int] = []
+    seen: set[int] = set()
+    for raw in _items(caps):
+        try:
+            cap = int(_text(raw))
+        except (TypeError, ValueError):
+            if strict:
+                raise _UsageError(
+                    f"--max-etf-picks 需要逗号分隔的非负整数，收到 {raw!r}") from None
+            continue
+        if cap < 0:
+            if strict:
+                raise _UsageError(f"--max-etf-picks 不能为负，收到 {raw!r}")
+            continue
+        if cap in seen:
+            continue
+        seen.add(cap)
+        result.append(cap)
+    return result
+
+
 def _number(value):
     """有意义的浮点数或 None：脏值、NaN、inf 一律 None（别让统计被污染）。"""
     if value is None or isinstance(value, bool):
@@ -192,34 +235,84 @@ def _fmt_int(value) -> str:
     return "-" if number is None else str(int(number))
 
 
+def _fmt_cap(cap) -> str:
+    """配额列：`0` 写 `inf`（不限），缺值写 `-`，其余写整数。
+
+    `-` 在这张表里已经表示「缺值」，拿它兼表「不限」会把两种情况读混；
+    写 `inf` 与引擎「配额无穷大」的语义直接对应。
+    """
+    number = _number(cap)
+    if number is None:
+        return "-"
+    return "inf" if int(number) == 0 else str(int(number))
+
+
+def _cell_cap(cell):
+    """cell 里的配额：合法非负整数原样返回，缺省/脏值 None。
+
+    `0` 是有效值（不限），不能用 `or` 折叠成 None；bool 不算整数配额。
+    """
+    if not isinstance(cell, dict):
+        return None
+    cap = cell.get("cap")
+    if isinstance(cap, bool):
+        return None
+    if isinstance(cap, int):
+        return cap if cap >= 0 else None
+    return None
+
+
 def _cell_label(cell) -> str:
-    """进度行里的格子标签：`mixed/random/s3`，score/reverse 的种子写 `-`。"""
+    """进度行里的格子标签：`mixed/random/s3`，score/reverse 的种子写 `-`。
+
+    有配额维度时再追加 `/cap=2`、`/cap=inf`（不限）；没有 cap 键时
+    与改动前逐字节一致。
+    """
     cell = cell if isinstance(cell, dict) else {}
     seed = cell.get("seed")
-    return (f"{_text(cell.get('pool'))}/{_text(cell.get('mode'))}/"
-            f"s{'-' if seed is None else seed}")
+    label = (f"{_text(cell.get('pool'))}/{_text(cell.get('mode'))}/"
+             f"s{'-' if seed is None else seed}")
+    cap = _cell_cap(cell)
+    return label if cap is None else f"{label}/cap={_fmt_cap(cap)}"
 
 
 # ── 纯函数：铺格 ────────────────────────────────────────────────────────────
 
-def build_cells(modes, seeds, pools) -> list[dict]:
-    """铺实验格，顺序固定为 pool → mode → seed（去重、去空）。
+def build_cells(modes, seeds, pools, caps=None) -> list[dict]:
+    """铺实验格，顺序固定为 pool → mode → seed → cap（去重、去空）。
 
+    * `caps` 为 None / 空列表时**完全退化**为加配额维度前的行为：cell 里没有
+      `"cap"` 键，格数与顺序与旧实现逐项相同。
+    * 给了 `caps` 时，每个 (pool, mode, seed) 再展开每个 cap，cell 增加
+      `"cap": int`；`cap=0` = 不限（引擎缺省语义），`cap=K>0` = 每天买入后
+      持仓里 ETF 至多 K 只。
     * `score` / `reverse` 的 seed 恒为 None：种子对排序不起作用，铺出来只是
       让同一格重复跑，既费时间又会让均值被同一份读数拉偏。
     * `random` 只在给了合法 seed 时才铺格；None 在名单里直接丢掉 —— 引擎对
       random 缺种子会回退 score，那格读数就变成假的 score 样本。
     * 未知的池子名/模式名原样保留（CLI 层会先挡），纯函数只管铺。
     """
+    caps = _unique_caps(caps)
+    seed_list = _unique_seeds(seeds)
     cells: list[dict] = []
     for pool_name in _unique(pools):
         for mode in _unique(modes):
             if mode == "random":
-                for seed in _unique_seeds(seeds):
-                    cells.append({"mode": mode, "seed": seed, "pool": pool_name})
+                for seed in seed_list:
+                    _append_cells(cells, pool_name, mode, seed, caps)
                 continue
-            cells.append({"mode": mode, "seed": None, "pool": pool_name})
+            _append_cells(cells, pool_name, mode, None, caps)
     return cells
+
+
+def _append_cells(cells: list[dict], pool_name: str, mode: str,
+                  seed, caps: list[int]) -> None:
+    """把一格（或每格一个 cap 的展开）追加进 `cells`，cap 在最内层。"""
+    if not caps:
+        cells.append({"mode": mode, "seed": seed, "pool": pool_name})
+        return
+    for cap in caps:
+        cells.append({"mode": mode, "seed": seed, "pool": pool_name, "cap": cap})
 
 
 # ── 纯函数：单格读数 ────────────────────────────────────────────────────────
@@ -245,18 +338,25 @@ def summarize_cell(metrics) -> dict:
 # ── 纯函数：分组聚合 ────────────────────────────────────────────────────────
 
 def summarize(rows) -> list[dict]:
-    """按 (pool, mode) 聚合 `total_return`，pool 升序、mode 按固定顺序。
+    """按 (pool, cap, mode) 聚合 `total_return`，pool 升序、cap 升序
+    （`0` = 不限当无穷大排最后）、mode 按固定顺序。
 
     入参 `rows` 是 CLI 攒下来的单格记录：`{"cell": {...}, "metrics": {...}}`；
     带 `error` 的行（失败的格）自然没有可统计的收益，跳过。分组本身仍会登记，
     所以「3 个种子全失败」的 random 行会以 n=0 出现，而不是从表里消失 ——
     表里少了一行比多一行 n=0 更容易被误读成「没跑这个模式」。
 
+    没有 cap 的输入（旧网格 / 不跑配额维度）分组键退化为 (pool, mode)，
+    输出行里**不会**出现 `cap` 键 —— 默认路径的 JSON 保持逐字节不变。
+    `beat_baseline` 只在同 pool、同 cap 内比较：配额本身就会改变收益，
+    跨配额比「跑赢没跑赢」没有意义。
+
     `beat_baseline` 分母是本组格数（含没跑赢的），分子只数「严格大于 baseline」
     的格：持平不算赢，否则 random 全跟 baseline 打平也会显示 3/3。
     """
-    groups: dict[tuple[str, str], list[float]] = {}
-    baselines: dict[str, float] = {}
+    groups: dict[tuple[str, int | None, str], list[float]] = {}
+    baselines: dict[tuple[str, int | None], float] = {}
+    with_cap = False
 
     for row in rows or ():
         if not isinstance(row, dict):
@@ -269,21 +369,28 @@ def summarize(rows) -> list[dict]:
         if not pool_name or not mode:
             continue
 
+        cap = _cell_cap(cell)
+        if cap is not None:
+            with_cap = True
+        key = (pool_name, cap, mode)
         value = _return_of(row)
-        bucket = groups.setdefault((pool_name, mode), [])
+        bucket = groups.setdefault(key, [])
         if value is not None:
             bucket.append(value)
         if (mode == BASELINE_MODE and cell.get("seed") is None
                 and value is not None):
-            # 同池多行 score？只认第一行；正常网格里不会有第二行。
-            baselines.setdefault(pool_name, value)
+            # 同池同配额多行 score？只认第一行；正常网格里不会有第二行。
+            baselines.setdefault((pool_name, cap), value)
 
     summary: list[dict] = []
-    for pool_name, mode in sorted(groups, key=_group_sort_key):
-        values = groups[(pool_name, mode)]
-        baseline = baselines.get(pool_name)
-        summary.append({
-            "pool": pool_name,
+    for key in sorted(groups, key=_group_sort_key):
+        pool_name, cap, mode = key
+        values = groups[key]
+        baseline = baselines.get((pool_name, cap))
+        item = {"pool": pool_name}
+        if with_cap:
+            item["cap"] = cap
+        item.update({
             "mode": mode,
             "n": len(values),
             "mean": _round(statistics.fmean(values)) if values else None,
@@ -294,6 +401,7 @@ def summarize(rows) -> list[dict]:
             "beat_baseline": (None if baseline is None
                               else sum(1 for value in values if value > baseline)),
         })
+        summary.append(item)
     return summary
 
 
@@ -305,37 +413,64 @@ def _return_of(row: dict):
     return _number(metrics.get("total_return"))
 
 
-def _group_sort_key(key: tuple[str, str]) -> tuple[str, int, str]:
-    """先 pool 升序，再按 score/reverse/random 的固定顺序；未知模式排最后。"""
-    pool_name, mode = key
-    return (pool_name, MODE_ORDER.get(mode, len(MODE_ORDER)), mode)
+def _group_sort_key(key: tuple[str, int | None, str]) -> tuple:
+    """先 pool 升序，再 cap（`0` = 不限当无穷大排最后），再按固定模式顺序。
+
+    配额列在表里写 `inf`，排序也按「1 → 2 → … → 不限」的阶梯读，避免
+    表头下方的 `inf` 夹在 1 和 2 中间。没有 cap 的旧数据统一为 None，排最前。
+    """
+    pool_name, cap, mode = key
+    if cap is None:
+        cap_rank = (0, 0)
+    elif cap == 0:
+        cap_rank = (2, 0)          # 不限当无穷大，排在所有正整数配额之后
+    else:
+        cap_rank = (1, cap)
+    return (pool_name, cap_rank, MODE_ORDER.get(mode, len(MODE_ORDER)), mode)
 
 
 # ── 纯函数：定宽表 ──────────────────────────────────────────────────────────
 
-def format_table(summary) -> str:
+def format_table(summary, with_cap=None) -> str:
     """把 `summarize()` 的结果排成定宽文本表（含表头，末行不带换行）。
 
     列宽由「表头 + 本批数据」取最大值算出来，所以同一批输出里每行等长；
     `n=0` 的行统计列写 `-`，不会因为缺数把列挤歪。
+
+    配额维度：`with_cap=True` 时表头在 `pool` 后插一列 `cap`；`None`
+    （默认）从行里自动判断 —— 任一行带 `cap` 键就插列。`cap=0` 表示不限，
+    这一列写 `inf`（`-` 已被「缺值」占用，混用会把「不限」读成「没跑到」），
+    正整数写它本身。`with_cap=False` 时即使行里带 cap 也不打这一列。
     """
-    rows = [_table_row(item) for item in (summary or ()) if isinstance(item, dict)]
+    items = [item for item in (summary or ()) if isinstance(item, dict)]
+    if with_cap is None:
+        with_cap = any("cap" in item for item in items)
+    headers, aligned = _table_headers(bool(with_cap))
+    rows = [_table_row(item, bool(with_cap)) for item in items]
     widths = []
-    for index, header in enumerate(TABLE_HEADERS):
+    for index, header in enumerate(headers):
         widths.append(max([len(header)] + [len(row[index]) for row in rows]))
 
-    lines = [_table_line(TABLE_HEADERS, widths),
+    lines = [_table_line(headers, widths, aligned),
              "  ".join("-" * width for width in widths)]
-    lines.extend(_table_line(row, widths) for row in rows)
+    lines.extend(_table_line(row, widths, aligned) for row in rows)
     return "\n".join(lines)
 
 
-def _table_row(item: dict) -> tuple[str, ...]:
-    """一行汇总 → 固定 9 列的字符串元组。"""
+def _table_headers(with_cap: bool) -> tuple[tuple[str, ...], tuple[bool, ...]]:
+    """按是否开配额维度取表头与对齐方式；默认路径返回的仍是旧常量。"""
+    if with_cap:
+        return TABLE_HEADERS_WITH_CAP, TABLE_RIGHT_ALIGNED_WITH_CAP
+    return TABLE_HEADERS, TABLE_RIGHT_ALIGNED
+
+
+def _table_row(item: dict, with_cap: bool = False) -> tuple[str, ...]:
+    """一行汇总 → 固定列的字符串元组；`with_cap` 时在 pool 后插 cap 列。"""
     n = item.get("n")
     beat = item.get("beat_baseline")
-    return (
+    values = (
         _text(item.get("pool")) or "-",
+        _fmt_cap(item.get("cap")),
         _text(item.get("mode")) or "-",
         str(int(n)) if _number(n) is not None else "-",
         _fmt_pct(item.get("mean"), unit=""),
@@ -345,12 +480,13 @@ def _table_row(item: dict) -> tuple[str, ...]:
         _fmt_pct(item.get("max"), unit=""),
         "-" if beat is None else f"{_fmt_int(beat)}/{_fmt_int(n)}",
     )
+    return values if with_cap else values[:1] + values[2:]
 
 
-def _table_line(cells, widths) -> str:
+def _table_line(cells, widths, aligned=TABLE_RIGHT_ALIGNED) -> str:
     """按列宽拼一行；数值列右对齐，其余左对齐。"""
     parts = []
-    for text, width, right in zip(cells, widths, TABLE_RIGHT_ALIGNED):
+    for text, width, right in zip(cells, widths, aligned):
         parts.append(text.rjust(width) if right else text.ljust(width))
     return "  ".join(parts)
 
@@ -376,6 +512,9 @@ def _run_cell(cell, codes, *, start: str, end: str,
             max_stocks=max_stocks,
             selection_rank=cell.get("mode"),
             selection_random_seed=cell.get("seed"),
+            # cap=0（不限）不写这个键：与引擎缺省语义一致，也让默认路径的
+            # config 字段集合保持逐字节不变。
+            max_etf_picks=_cell_cap(cell) or None,
         )
         pool._reset_runtime_caches()
         pool._reset_metrics_cache()
@@ -409,10 +548,16 @@ def _metrics_or_raise(result) -> dict:
 
 
 def _task_id(cell) -> str:
-    """每格一个可读的任务号，出错时能直接对上 `--json` 里的格。"""
+    """每格一个可读的任务号，出错时能直接对上 `--json` 里的格。
+
+    有配额维度时追加 `-c2` / `-cinf`，否则同 (pool, mode, seed) 的多个 cap
+    会共用任务号，日志里分不清是哪一格。
+    """
     seed = cell.get("seed")
+    cap = _cell_cap(cell)
     return (f"rank-{_text(cell.get('pool'))}-{_text(cell.get('mode'))}-"
-            f"s{'-' if seed is None else seed}")
+            f"s{'-' if seed is None else seed}"
+            f"{'' if cap is None else '-c' + _fmt_cap(cap)}")
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -448,6 +593,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seeds", default="1,2,3", metavar="LIST",
                         help="random 模式的种子，逗号分隔的非负整数"
                              "（默认 1,2,3；score/reverse 不使用种子）")
+    parser.add_argument("--max-etf-picks", dest="max_etf_picks", default=None,
+                        metavar="LIST",
+                        help="ETF 持仓配额，逗号分隔的非负整数：0 = 不限，"
+                             "K>0 = 每天买入后持仓 ETF 至多 K 只；"
+                             "给了就按「配额 × 种子」铺格（默认不启用该维度）")
     parser.add_argument("--limit", type=int, default=0, metavar="N",
                         help="只取清单前 N 只代码（0 = 全量；仅调试，截断后读数不可比）")
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
@@ -517,7 +667,10 @@ def _plan(args) -> dict:
     if "random" in modes and not seeds:
         raise _UsageError("--modes 含 random 时 --seeds 至少要有一个非负整数")
 
-    return {"pools": pools, "modes": modes, "seeds": seeds,
+    # None / 未给参数 → []：不铺配额维度，输出与改动前逐字节一致。
+    caps = _unique_caps(args.max_etf_picks, strict=True)
+
+    return {"pools": pools, "modes": modes, "seeds": seeds, "caps": caps,
             "start": start.isoformat(), "end": end.isoformat()}
 
 
@@ -577,7 +730,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in plan["pools"]:
         pool_codes[name] = pool.filter_by_type(codes, POOL_FILTERS[name])
 
-    cells = build_cells(plan["modes"], plan["seeds"], plan["pools"])
+    cells = build_cells(plan["modes"], plan["seeds"], plan["pools"],
+                        plan["caps"])
     rows: list[dict] = []
     for index, cell in enumerate(cells, 1):
         row = _run_cell(cell, pool_codes[cell["pool"]],
@@ -592,24 +746,29 @@ def main(argv: list[str] | None = None) -> int:
     failed_rows = [row for row in rows if "error" in row]
     summary = summarize(ok_rows)
 
-    print(format_table(summary))
+    # 显式传 with_cap：即使所有格都失败（summary 为空），给了参数也要有 cap 列。
+    print(format_table(summary, with_cap=bool(plan["caps"])))
     print(f"格数={len(rows)} 成功={len(ok_rows)} 失败={len(failed_rows)}")
 
+    run_config = {
+        "codes_file": args.codes_file,
+        "codes": len(codes),
+        "pool_sizes": {name: len(items) for name, items in pool_codes.items()},
+        "start": plan["start"],
+        "end": plan["end"],
+        "top_n": args.top_n,
+        "max_stocks": args.max_stocks,
+        "cash": args.cash,
+        "limit": args.limit,
+        "pools": plan["pools"],
+        "modes": plan["modes"],
+        "seeds": plan["seeds"],
+    }
+    if plan["caps"]:
+        # 只在启用配额维度时写：默认路径的 config 字段集合逐字节不变。
+        run_config["max_etf_picks"] = plan["caps"]
     payload = {
-        "config": {
-            "codes_file": args.codes_file,
-            "codes": len(codes),
-            "pool_sizes": {name: len(items) for name, items in pool_codes.items()},
-            "start": plan["start"],
-            "end": plan["end"],
-            "top_n": args.top_n,
-            "max_stocks": args.max_stocks,
-            "cash": args.cash,
-            "limit": args.limit,
-            "pools": plan["pools"],
-            "modes": plan["modes"],
-            "seeds": plan["seeds"],
-        },
+        "config": run_config,
         "cells": ok_rows,
         "failed": failed_rows,
         "summary": summary,

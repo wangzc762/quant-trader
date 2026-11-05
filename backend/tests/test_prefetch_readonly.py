@@ -110,5 +110,48 @@ class PrefetchReadOnlyTest(unittest.TestCase):
         self.assertIn("600519", qs._bars_cache)
 
 
+class PrefetchWriteConfigTest(unittest.TestCase):
+    """`BacktestEngine` 的 `prefetch_write` 配置口径。
+
+    只认布尔 False：缺键、None、0、字符串 "0" 一律按写入（保持既有部署行为），
+    避免「CLI 传了个字符串 'false' 以为关了写，其实还在写库」。
+    """
+
+    def _run_with_config(self, extra: dict):
+        seen = {}
+
+        def _capture(codes, start, end, itype=None, **kwargs):
+            seen["kwargs"] = kwargs
+            seen["codes"] = list(codes)
+
+        from backend.engine.backtest import BacktestEngine
+
+        cfg = {
+            "universe": ["600519"],
+            "start_date": "2026-01-05",
+            "end_date": "2026-01-09",
+            "initial_cash": 100000,
+            "top_n": 3,
+        }
+        cfg.update(extra)
+        engine = BacktestEngine(cfg)
+        with mock.patch.object(qs, "prefetch_bars", side_effect=_capture):
+            engine.run("prefetch-write-probe")
+        return seen
+
+    def test_default_is_write(self):
+        seen = self._run_with_config({})
+        self.assertEqual(seen["kwargs"].get("write"), True)
+
+    def test_boolean_false_disables_write(self):
+        seen = self._run_with_config({"prefetch_write": False})
+        self.assertEqual(seen["kwargs"].get("write"), False)
+
+    def test_non_boolean_values_still_write(self):
+        for value in (None, 0, "0", "false", 1):
+            seen = self._run_with_config({"prefetch_write": value})
+            self.assertEqual(seen["kwargs"].get("write"), True, f"value={value!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

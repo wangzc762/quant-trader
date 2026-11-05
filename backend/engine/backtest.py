@@ -105,6 +105,13 @@ class BacktestEngine:
         # 0 是合法种子，必须与关闭区分。只认真正的 int：浮点（含 1.5 和 7.0）
         # 一律不算 —— int(1.5) 会悄悄截成 1，宁可关掉也不要跑一个「看起来设了
         # 种子」的错实验；bool 是 int 的子类，但 True 不是种子，同样按关闭处理。
+        # prefetch_write=False → 只读预取：缺的 K 线不联网补齐、不写库。
+        # 为什么需要：prefetch 在库覆盖不足时会真的写 daily_bars，于是「同一份参数
+        # 跑两遍」可能读的是两份数据（2026-11-05 13:05 的 16 格对照里每跑一格就把
+        # 1.6 万条日线重写一遍）。做参数对照时必须关掉写入。只认布尔 False：
+        # 缺键或其他值一律按 True，保持既有部署行为不变。
+        self.prefetch_write: bool = config.get("prefetch_write", True) is not False
+
         _raw_seed = config.get("selection_random_seed")
         _seed: int | None = None
         if (isinstance(_raw_seed, int)
@@ -242,12 +249,14 @@ class BacktestEngine:
         fetch_start = (datetime.strptime(self.start_date, "%Y-%m-%d") - timedelta(days=300)).strftime("%Y-%m-%d")
         # 预取一律拉到今天：避免把"截止回测结束日"的旧数据留在共享缓存里污染实盘路径
         fetch_end = max(self.end_date, datetime.now().strftime("%Y-%m-%d"))
-        prefetch_bars(self.universe, fetch_start, fetch_end)
+        # prefetch_write=False 已在 __init__ 里解析成 self.prefetch_write：
+        # 做参数对照时必须关掉写入，否则实验本身在改实验数据。
+        prefetch_bars(self.universe, fetch_start, fetch_end, write=self.prefetch_write)
         self._update_progress(10, "K线预取完成，开始回测...")
 
         trading_days = self._get_trading_days()
         if not trading_days:
-            return self._build_result("error", "无交易日数据")
+            return self._build_result("error", self._empty_days_reason())
 
         total = len(trading_days)
         for i, day in enumerate(trading_days):
@@ -649,6 +658,61 @@ class BacktestEngine:
                     all_dates.update(dates)
         sorted_dates = sorted(all_dates)
         return [d for d in sorted_dates if self.start_date <= d <= self.end_date]
+
+    def _empty_days_reason(self) -> str:
+        """`_get_trading_days()` 返回空列表时的可操作错误文本。
+
+        同一个空列表背后是三种完全不同的故障，原先统一回「无交易日数据」，
+        2026-11-05 那次事故（配置把清单写进 ``codes``、引擎读的 ``universe``
+        为空）16 个格子全是同一句话，一个字的线索都没有。这里按
+        「先看配置、再看缓存、最后看窗口」的顺序还原现场，每条都带具体数字：
+
+        1. universe 为空 → 大概率是配置键写错（``codes`` / ``code_list``），
+           直接列出 ``self.cfg`` 的顶层键名（字典序、最多 8 个），键名放错
+           一眼可见；
+        2. universe 有、但缓存里一只可用帧都没有（无键 / 帧为 None）→
+           prefetch 没取到数据，问题在 bar_store/日线库或取数链路；
+        3. 帧在、但所有帧的日期都落在回测窗口外（或帧根本没有 date 列）→
+           数据覆盖不足，并给出缓存实际覆盖的区间与不同日期数。
+
+        只读诊断，不修改任何状态；调用点只有 run() 的空交易日分支。
+        """
+        from backend.engine.qbot_strategies import _bars_cache
+
+        if not self.universe:
+            keys = sorted({str(k) for k in self.cfg})[:8]
+            return (f"universe 为空：请检查配置键 universe（不是 codes/code_list），"
+                    f"当前配置键：{keys}")
+
+        loaded = 0          # 缓存里有帧（且不是 None）的标的数
+        with_date_col = 0   # 帧里能读到 date 列的标的数
+        all_dates: set[str] = set()
+        for symbol in self.universe:
+            cached = _bars_cache.get(symbol)
+            if not cached or cached[0] is None:
+                continue
+            loaded += 1
+            df = cached[0]
+            # 与 _get_trading_days 同口径：只认 "date" 列；没有列的帧不贡献日历。
+            if "date" not in getattr(df, "columns", ()):
+                continue
+            with_date_col += 1
+            all_dates.update(df["date"].astype(str).tolist())
+
+        if loaded == 0:
+            return (f"universe={len(self.universe)} 只，但 K 线缓存为空："
+                    f"prefetch 没有取到数据（检查 bar_store/日线库）")
+
+        if all_dates:
+            ordered = sorted(all_dates)
+            coverage = (f"缓存覆盖 {ordered[0]}..{ordered[-1]}，"
+                        f"共 {len(ordered)} 个不同日期")
+        elif with_date_col:
+            coverage = "帧 date 列为空，无法确定覆盖区间"
+        else:
+            coverage = "帧无 date 列，无法确定覆盖区间"
+        return (f"K 线已加载 {loaded} 只，窗口 "
+                f"[{self.start_date}, {self.end_date}] 内无交易日（{coverage}）")
 
     def _hold_days(self, buy_date: str, sell_date: str) -> int:
         try:

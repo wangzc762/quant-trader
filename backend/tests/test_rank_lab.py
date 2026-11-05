@@ -75,14 +75,17 @@ def _patch_engine():
     return mock.patch("backend.engine.backtest.BacktestEngine", _FakeEngine)
 
 
-def _cell(mode, seed, pool_name="mixed"):
-    return {"mode": mode, "seed": seed, "pool": pool_name}
+def _cell(mode, seed, pool_name="mixed", cap=None):
+    cell = {"mode": mode, "seed": seed, "pool": pool_name}
+    if cap is not None:
+        cell["cap"] = cap
+    return cell
 
 
-def _row(mode, seed, total_return, pool_name="mixed", **extra):
+def _row(mode, seed, total_return, pool_name="mixed", cap=None, **extra):
     metrics = {"total_return": total_return}
     metrics.update(extra)
-    return {"cell": _cell(mode, seed, pool_name), "metrics": metrics}
+    return {"cell": _cell(mode, seed, pool_name, cap=cap), "metrics": metrics}
 
 
 def _run_cli(argv):
@@ -162,6 +165,48 @@ class BuildCellsTest(_RankLabCase):
             [{"mode": "score", "seed": None, "pool": "mixed"},
              {"mode": "random", "seed": 3, "pool": "mixed"}])
 
+    def test_caps_none_or_empty_is_exactly_the_legacy_grid(self):
+        # 旧实现的输出抄成字面量：caps 缺省时格数、顺序、键集合都必须一样。
+        legacy = [
+            {"mode": "score", "seed": None, "pool": "mixed"},
+            {"mode": "reverse", "seed": None, "pool": "mixed"},
+            {"mode": "random", "seed": 2, "pool": "mixed"},
+            {"mode": "random", "seed": 1, "pool": "mixed"},
+            {"mode": "score", "seed": None, "pool": "etf"},
+            {"mode": "reverse", "seed": None, "pool": "etf"},
+            {"mode": "random", "seed": 2, "pool": "etf"},
+            {"mode": "random", "seed": 1, "pool": "etf"},
+        ]
+        for caps in (None, []):
+            with self.subTest(caps=caps):
+                cells = rank_lab.build_cells(
+                    ["score", "reverse", "random"], [2, 1],
+                    ["mixed", "etf"], caps)
+                self.assertEqual(cells, legacy)
+                for cell in cells:
+                    self.assertNotIn("cap", cell)
+
+    def test_caps_expand_each_cell_in_pool_mode_seed_cap_order(self):
+        caps = [0, 1, 2]
+        cells = rank_lab.build_cells(
+            ["score", "random"], [2, 1], ["mixed"], caps)
+        self.assertEqual(
+            [(cell["pool"], cell["mode"], cell["seed"], cell["cap"])
+             for cell in cells],
+            [("mixed", "score", None, 0), ("mixed", "score", None, 1),
+             ("mixed", "score", None, 2),
+             ("mixed", "random", 2, 0), ("mixed", "random", 2, 1),
+             ("mixed", "random", 2, 2),
+             ("mixed", "random", 1, 0), ("mixed", "random", 1, 1),
+             ("mixed", "random", 1, 2)])
+        base = rank_lab.build_cells(["score", "random"], [2, 1], ["mixed"])
+        self.assertEqual(len(cells), len(caps) * len(base))
+
+    def test_caps_junk_is_dropped_and_deduped(self):
+        cells = rank_lab.build_cells(
+            ["score"], [], ["mixed"], ["x", -1, 2, 2, "0"])
+        self.assertEqual([cell["cap"] for cell in cells], [2, 0])
+
 
 # ── ② 聚合：均值/中位数/胜率 ────────────────────────────────────────────────
 
@@ -217,6 +262,40 @@ class SummarizeTest(_RankLabCase):
         for key in ("mean", "median", "stdev", "min", "max", "beat_baseline"):
             self.assertIsNone(item[key])
 
+    def test_cap_is_a_group_key_with_the_unlimited_bucket_last(self):
+        rows = []
+        for cap in (2, 0, 1):
+            rows.extend([_row("score", None, 10.0, cap=cap),
+                         _row("reverse", None, 4.0, cap=cap),
+                         _row("random", 1, 12.0, cap=cap)])
+        summary = rank_lab.summarize(rows)
+        # cap 数值升序；0 = 不限（表里显示 inf），排最后。
+        self.assertEqual([(item["cap"], item["mode"]) for item in summary], [
+            (1, "score"), (1, "reverse"), (1, "random"),
+            (2, "score"), (2, "reverse"), (2, "random"),
+            (0, "score"), (0, "reverse"), (0, "random")])
+        by_key = {(item["cap"], item["mode"]): item for item in summary}
+        self.assertEqual(by_key[(1, "random")]["beat_baseline"], 1)  # 12 > 10
+
+    def test_beat_baseline_is_scoped_to_the_same_cap(self):
+        summary = rank_lab.summarize([
+            _row("score", None, 10.0, cap=1),
+            _row("random", 1, 12.0, cap=1),
+            _row("score", None, 99.0, cap=2),
+            _row("random", 1, 12.0, cap=2),
+        ])
+        self.assertEqual(
+            {(item["cap"], item["mode"]): item["beat_baseline"]
+             for item in summary},
+            {(1, "score"): 0, (1, "random"): 1,
+             (2, "score"): 0, (2, "random"): 0})
+
+    def test_summary_without_caps_keeps_the_legacy_key_order(self):
+        summary = rank_lab.summarize([_row("score", None, 10.0)])
+        self.assertEqual(tuple(summary[0]), (
+            "pool", "mode", "n", "mean", "median", "stdev",
+            "min", "max", "beat_baseline"))
+
 
 # ── ③ 无 baseline ───────────────────────────────────────────────────────────
 
@@ -265,6 +344,42 @@ class FormatTableTest(_RankLabCase):
         table = rank_lab.format_table([])
         self.assertEqual(len(table.splitlines()), 2)
         self.assertIn("pool", table.splitlines()[0])
+
+    def test_frozen_snapshot_without_caps(self):
+        # 改动前用同一组数据跑出来的表，逐字节抄下来冻结住：
+        # 不给 --max-etf-picks 时 format_table 不允许有任何变化。
+        summary = rank_lab.summarize([
+            _row("score", None, 10.0),
+            _row("reverse", None, 5.0),
+            _row("random", 1, 12.0),
+            _row("random", 2, 8.0),
+        ])
+        self.assertEqual(rank_lab.format_table(summary), (
+            "pool   mode     n   mean%  median%  stdev%    min%    max%  beat\n"
+            "-----  -------  -  ------  -------  ------  ------  ------  ----\n"
+            "mixed  score    1  +10.00   +10.00       -  +10.00  +10.00  0/1 \n"
+            "mixed  reverse  1   +5.00    +5.00       -   +5.00   +5.00  0/1 \n"
+            "mixed  random   2  +10.00   +10.00   +2.83   +8.00  +12.00  1/2 "))
+        self.assertEqual(rank_lab.format_table([]), (
+            "pool  mode  n  mean%  median%  stdev%  min%  max%  beat\n"
+            "----  ----  -  -----  -------  ------  ----  ----  ----"))
+
+    def test_cap_column_and_inf_display(self):
+        summary = rank_lab.summarize([
+            _row("score", None, 9.0, cap=0),
+            _row("score", None, 10.0, cap=1),
+        ])
+        table = rank_lab.format_table(summary)
+        lines = table.splitlines()
+        self.assertEqual(lines[0].split()[:3], ["pool", "cap", "mode"])
+        self.assertEqual(len({len(line) for line in lines}), 1)
+        self.assertEqual(lines[2].split()[:3], ["mixed", "1", "score"])
+        self.assertEqual(lines[3].split()[:3], ["mixed", "inf", "score"])
+        # 显式关掉 cap 列时不打；空表也能按调用方要求保留 cap 表头。
+        plain = rank_lab.format_table(summary, with_cap=False)
+        self.assertNotIn("cap", plain.splitlines()[0])
+        empty = rank_lab.format_table([], with_cap=True)
+        self.assertEqual(empty.splitlines()[0].split()[:2], ["pool", "cap"])
 
 
 # ── 单格读数 ────────────────────────────────────────────────────────────────
@@ -315,6 +430,12 @@ class CliErrorTest(_RankLabCase):
               "--modes", "random", "--seeds", ""], "--seeds"),
             (["--codes-file", self.codes_file,
               "--modes", "random", "--seeds", "1,x"], "--seeds"),
+            (["--codes-file", self.codes_file,
+              "--max-etf-picks", "-1"], "--max-etf-picks"),
+            (["--codes-file", self.codes_file,
+              "--max-etf-picks", ""], "--max-etf-picks"),
+            (["--codes-file", self.codes_file,
+              "--max-etf-picks", "1,x"], "--max-etf-picks"),
             (["--codes-file", self.path("nope.txt")], "--codes-file"),
             (["--codes-file", self.codes_file, "--limit", "abc"], "usage:"),
         ]
@@ -426,6 +547,7 @@ class CliJsonTest(_RankLabCase):
                                          "stdev", "min", "max", "beat_baseline"})
 
         config = payload["config"]
+        self.assertNotIn("max_etf_picks", config)
         self.assertEqual(config["codes"], 3)
         self.assertEqual(config["pool_sizes"], {"mixed": 3, "etf": 1})
         self.assertEqual((config["start"], config["end"]),
@@ -454,6 +576,88 @@ class CliJsonTest(_RankLabCase):
         self.assertNotIn("[1/", out)
         self.assertIn("格数=1 成功=1 失败=0", out)
         self.assertIn("mean", out)
+
+
+# ── ⑧ 配额维度（可选）：--max-etf-picks ────────────────────────────────────
+
+class CapsCliTest(_RankLabCase):
+    def test_caps_wire_max_etf_picks_and_keep_zero_absent(self):
+        out_path = self.path("caps.json")
+        with _patch_engine():
+            rc, out, err = _run_cli([
+                "--codes-file", self.codes_file, "--pools", "mixed",
+                "--modes", "score,random", "--seeds", "1",
+                "--max-etf-picks", "0,2", "--json", out_path,
+            ])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        # 顺序 pool→mode→seed→cap；cap=0 不写 config 键，cap=2 才写。
+        self.assertEqual(
+            [call["selection_rank"] for call in _FakeEngine.calls],
+            ["score", "score", "random", "random"])
+        self.assertNotIn("max_etf_picks", _FakeEngine.calls[0])
+        self.assertEqual(_FakeEngine.calls[1]["max_etf_picks"], 2)
+        self.assertNotIn("max_etf_picks", _FakeEngine.calls[2])
+        self.assertEqual(_FakeEngine.calls[3]["max_etf_picks"], 2)
+        self.assertIn("[1/4] mixed/score/s-/cap=inf", out)
+        self.assertIn("[2/4] mixed/score/s-/cap=2", out)
+        self.assertIn("[3/4] mixed/random/s1/cap=inf", out)
+        header = next(line for line in out.splitlines()
+                      if line.startswith("pool"))
+        self.assertEqual(header.split()[:3], ["pool", "cap", "mode"])
+        self.assertIn("inf", out)
+        self.assertIn("格数=4 成功=4 失败=0", out)
+
+        with open(out_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual([row["cell"]["cap"] for row in payload["cells"]],
+                         [0, 2, 0, 2])
+        for row in payload["cells"]:
+            self.assertEqual(set(row["cell"]), {"mode", "seed", "pool", "cap"})
+        self.assertEqual(payload["config"]["max_etf_picks"], [0, 2])
+        # 汇总按 cap 分组：数值升序，inf(0) 排最后。
+        self.assertEqual([item["cap"] for item in payload["summary"]],
+                         [2, 2, 0, 0])
+
+    def test_default_run_has_no_cap_dimension_anywhere(self):
+        out_path = self.path("plain.json")
+        with _patch_engine():
+            rc, out, err = _run_cli([
+                "--codes-file", self.codes_file, "--pools", "mixed",
+                "--modes", "score,random", "--seeds", "1",
+                "--json", out_path,
+            ])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("cap", out)
+        for call in _FakeEngine.calls:
+            self.assertNotIn("max_etf_picks", call)
+        with open(out_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertNotIn("max_etf_picks", payload["config"])
+        for row in payload["cells"]:
+            self.assertEqual(set(row["cell"]), {"mode", "seed", "pool"})
+        for item in payload["summary"]:
+            self.assertNotIn("cap", item)
+        header = next(line for line in out.splitlines()
+                      if line.startswith("pool"))
+        self.assertEqual(header.split(), ["pool", "mode", "n", "mean%",
+                                          "median%", "stdev%", "min%",
+                                          "max%", "beat"])
+
+    def test_cap_column_survives_an_all_failed_run(self):
+        # etf 池在 --limit 2 下为空：两格都失败、summary 为空，但表头仍要
+        # 按调用方要求保留 cap 列（否则输出会静默丢掉维度）。
+        with _patch_engine():
+            rc, out, err = _run_cli([
+                "--codes-file", self.codes_file, "--limit", "2",
+                "--pools", "etf", "--modes", "score",
+                "--max-etf-picks", "1,2",
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("没有可选代码", err)
+        header = next(line for line in out.splitlines()
+                      if line.startswith("pool"))
+        self.assertEqual(header.split()[:2], ["pool", "cap"])
 
 
 class CellProtocolTest(_RankLabCase):
