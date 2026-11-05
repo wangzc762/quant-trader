@@ -4764,3 +4764,42 @@ distinct 失败只让 `sources=None`、聚合失败只让 `mixed=None`（unknown
 1. 在单源数据上重做 §44 的 `max_etf_picks` 16 格、个股/混合拆池、三种排序随机分布（旧结论全部作废）。
 2. y2 只有 9 笔（+3.85%）的成因：候选薄 vs 满仓不换手，用 `candidate_days` 在干净数据上重看。
 3. 干净数据下的四窗口结论落进 HANDOFF 策略口径段（当前 §56 只有读数表）。
+
+
+### 第 24 轮（analyze）· 2026-11-05
+
+**当前状态**：单源重建完成（775 只 0 混源），干净基线 y1a +16.51 / y2 +3.85 / y3 −0.85 /
+ytd −24.85；`mixed` 已改为按 code 判定（`e25af98`，容器 4076 tests OK）。
+上一轮验证留下的三条优先级：①干净数据上重做 cap/拆池/排序实验；②y2 只有 9 笔的成因；
+③策略口径落到 HANDOFF。
+
+**只读诊断（本轮新发现的三处实验证据缺口）**
+
+1. **`rank_lab` 的每格没有数据版本**：`_run_cell()`（`backend/scripts/rank_lab.py:507-543`）
+   只把 `summarize_cell(metrics)` 存进 `{"cell","metrics","sec"}`，而 `summarize_cell`
+   （`:328-350`）按固定键表抄 metrics，**`data_snapshot` 不在里面**。也就是说
+   多格实验产出的 JSON 无法自证「这几格跑的是不是同一版数据」——恰恰是 11-04 那次
+   「16 格数据在跑动中变化」的事故形态。`backtest_pool` 有 `--out` 快照，`rank_lab` 没有。
+2. **`candidate_days` 只记结果、不记原因**：`backend/engine/backtest.py:525-530` 每格是
+   `{date, held, slots_free, passed, top_score, buyable}`。它能回答「当天有几个可买」，
+   但分不清「候选里没有过线的」和「过线了但没槽位」——这正是 y2 只有 9 笔要回答的问题
+   （之前的 `sum_passed/sum_buyable` 只能间接推）。
+3. **`backtest_holdstats` 没有池过滤**：`--by-factor` 已经能按因子票分桶，但它只能吃
+   `--orders`/`--run`，不能按「个股池 / ETF 池 / 混合池」重算归因。干净数据下要回答
+   「ETF 到底贡献还是拖累」，缺这一层。
+
+**本轮拆分（3 路，文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/scripts/rank_lab.py` + `backend/tests/test_rank_lab.py` | 每格记录加 `snapshot`（抄 `metrics["data_snapshot"]`，缺则 None）；`--json` 顶层加 `snapshots`（去重后的快照列表）与 `mixed_snapshot`（同一实验里快照不一致时 true）；表头下方打印一行快照摘要 |
+| W2 | `backend/engine/backtest.py` + `backend/tests/test_backtest_candidate_days.py` | `candidate_days` 每日加 `reason`：`no_signal`（无候选）/`below_threshold`（有候选但无过线）/`no_slot`（过线但槽位满）/`ok`；同时加 `top_unbuyable_score`（未过线里最高分，便于看离阈值多远） |
+| W3 | `backend/scripts/backtest_holdstats.py` + `backend/tests/test_backtest_holdstats.py` | `--pool-file/--filter-type`：先把 orders 里的成交按池过滤再配对；`--by-factor` 可按池分别跑 |
+
+**主代理本轮要跑的对照（干净数据，全部带快照）**
+1. `max_etf_picks` cap=0 vs 1，y3 与 ytd 各一次（先看方向是否还成立）；
+2. 个股池 vs 混合池（`--filter-type stock` vs all），y3；
+3. y2 的 `candidate_days` 全量导出，按 `reason` 计数回答「9 笔是没信号还是没槽位」。
+
+**明确不做**：不改默认风控（8%/20%）、不改排序、不调阈值 0.60——先把「干净数据上到底
+有没有 alpha」这件事说清楚。
