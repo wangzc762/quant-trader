@@ -201,7 +201,7 @@ class ExtractTest(unittest.TestCase):
         self.assertIsNone(report.extract({"summary": {"news_quality": _quality()}})["mode"])
 
 
-class SummarizeTest(unittest.TestCase):
+class NewsQualitySummarizeTest(unittest.TestCase):
     @staticmethod
     def _rows(*docs):
         return [report.extract(doc) for doc in docs]
@@ -338,7 +338,7 @@ class SummarizeTest(unittest.TestCase):
         self.assertIn("都没有 news_quality 字段", result["problems"][0])
 
 
-class RenderTest(unittest.TestCase):
+class NewsQualityRenderTest(unittest.TestCase):
     def _two_day_summary(self, **overrides):
         rows = [
             report.extract(_doc(
@@ -454,7 +454,7 @@ class LoadDocsTest(unittest.TestCase):
             report.load_docs(None, days=7, now=NOW)
 
 
-class CliTest(unittest.TestCase):
+class NewsQualityCliTest(unittest.TestCase):
     def test_days_out_of_range_exits_2(self):
         for days in (0, 999):
             with self.subTest(days=days):
