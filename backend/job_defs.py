@@ -939,6 +939,195 @@ def _data_quality_from_run(run: dict | None) -> tuple[dict, list[str]]:
     return quality, warnings
 
 
+# ── 日报：新闻研判质量（近 7 天） ─────────────────────────────────────────────
+#
+# 背景：run_screening 每轮把新闻批量研判的质量写进 screening_results 的
+# summary.news_quality（batches / scored / parse_failed_batches / wall_s …），
+# 但「整批解析失败 → 当作无舆情」这条静默降级只留在单次文档里，跨天没人看得见。
+# 日报是每天唯一被读的汇总，所以在这里补一小节：最近 7 天（与其他日均统计同
+# 口径，含今天）的运行/批数/覆盖/失败/墙钟，并把同一份数字挂成结构化键。
+NEWS_QUALITY_DAYS = 7
+# 覆盖率告警线：与 backend/scripts/news_quality_report.py 的 COVERAGE_MIN_PCT 一致。
+NEWS_QUALITY_COVERAGE_MIN_PCT = 90.0
+
+
+def _news_pct_text(value) -> str:
+    """覆盖率展示：1 位小数；没有分母（``None``）打 ``—``。"""
+    try:
+        return "—" if value is None else f"{float(value):.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _news_wall_text(value) -> str:
+    """墙钟展示：1 位小数 + ``s``；没有样本打 ``—``。"""
+    try:
+        return "—" if value is None else f"{float(value):.1f}s"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def news_quality_section(docs) -> dict:
+    """把最近 ``NEWS_QUALITY_DAYS`` 天的 ``screening_results`` 文档压成日报小节。
+
+    纯函数：不碰 Mongo、不发网络，只吃 ``load_docs`` 读回来的假/真文档，便于
+    单测。字段归一与聚合复用 ``backend.scripts.news_quality_report`` 的
+    ``extract`` / ``summarize``，保证日报和 CLI 报表是同一口径（加权覆盖率
+    ``sum(scored) / sum(batch_sizes)``，不是按天平均）。
+
+    Args:
+        docs: ``screening_results`` 文档序列（``None`` / 非序列按空处理）。
+
+    Returns:
+        ``{"days", "has_data", "runs", "batches", "scored", "batch_total",
+        "coverage_pct", "parse_failed_batches", "call_failed_batches",
+        "wall_p50", "legacy", "alert"}``：
+
+        - ``has_data``：窗口内是否至少有一次运行带了 ``news_quality``。旧文档
+          缺字段（``legacy``）不算有数据 —— 它们没有任何可展示的质量数字；
+        - ``runs``：窗口内运行次数（含 legacy，只计一次，不重复计数）；
+        - ``coverage_pct``：加权覆盖率（1 位小数），分母为 0 时 ``None``；
+        - ``alert``：可执行告警文本，健康时为 ``None``。解析失败 > 0 或覆盖率
+          < 90% 各给一句，用「；」连接。
+    """
+    from backend.scripts import news_quality_report as report
+
+    try:
+        docs = list(docs or ())
+    except TypeError:
+        docs = []
+    rows = [report.extract(doc) for doc in docs]
+    summary = report.summarize(rows, days=NEWS_QUALITY_DAYS)
+
+    has_data = bool(summary.get("with_quality"))
+    section = {
+        "days": NEWS_QUALITY_DAYS,
+        "has_data": has_data,
+        "runs": int(summary.get("runs") or 0),
+        "batches": int(summary.get("batches") or 0),
+        "scored": int(summary.get("scored") or 0),
+        "batch_total": int(summary.get("batch_total") or 0),
+        "coverage_pct": summary.get("coverage_pct"),
+        "parse_failed_batches": int(summary.get("parse_failed_batches") or 0),
+        "call_failed_batches": int(summary.get("call_failed_batches") or 0),
+        "wall_p50": summary.get("wall_p50"),
+        "legacy": int(summary.get("legacy") or 0),
+        "alert": None,
+    }
+
+    alerts: list[str] = []
+    if has_data:
+        parse_failed = section["parse_failed_batches"]
+        if parse_failed > 0:
+            alerts.append(
+                f"新闻研判有 {parse_failed} 批解析失败，这些标的按无舆情处理")
+        coverage = section["coverage_pct"]
+        if (coverage is not None
+                and coverage < NEWS_QUALITY_COVERAGE_MIN_PCT):
+            uncovered = max(0, section["batch_total"] - section["scored"])
+            alerts.append(
+                f"新闻研判覆盖率 {_news_pct_text(coverage)} 低于 "
+                f"{NEWS_QUALITY_COVERAGE_MIN_PCT:.0f}%，"
+                f"未覆盖的 {uncovered} 只按无舆情处理")
+    section["alert"] = "；".join(alerts) or None
+    return section
+
+
+def format_news_quality(section) -> str:
+    """把 ``news_quality_section`` 的结果渲染成日报正文里的一行（纯函数）。
+
+    无数据（空库 / 旧文档缺字段 / 取数异常降级）时只写
+    「新闻研判质量（近 7 天）：近 7 天没有选股记录」—— 既不报错也不留空白。
+    有数据时给出：运行次数、批数、覆盖（scored/sum(batch_sizes)）、解析失败
+    批数、调用失败次数、墙钟 p50；``alert`` 非空则作为末句附上。
+    """
+    data = section if isinstance(section, dict) else {}
+    try:
+        days = int(data.get("days") or NEWS_QUALITY_DAYS)
+    except (TypeError, ValueError):
+        days = NEWS_QUALITY_DAYS
+
+    if not data.get("has_data"):
+        return f"新闻研判质量（近 {days} 天）：近 {days} 天没有选股记录"
+
+    text = (
+        f"新闻研判质量（近 {days} 天）：运行 {int(data['runs'])} 次，"
+        f"共 {int(data['batches'])} 批，"
+        f"覆盖 {int(data['scored'])}/{int(data['batch_total'])}"
+        f"（{_news_pct_text(data.get('coverage_pct'))}），"
+        f"解析失败 {int(data['parse_failed_batches'])} 批，"
+        f"调用失败 {int(data['call_failed_batches'])} 次，"
+        f"墙钟 p50 {_news_wall_text(data.get('wall_p50'))}")
+    alert = data.get("alert")
+    if isinstance(alert, str) and alert.strip():
+        return text + f"。注意：{alert.strip()}。"
+    return text + "。"
+
+
+def _load_news_quality_docs(days: int = NEWS_QUALITY_DAYS) -> list[dict]:
+    """读最近 ``days`` 个北京自然日的 ``screening_results``（本模块唯一 IO 点）。
+
+    窗口口径直接复用 ``backend.scripts.news_quality_report.load_docs``：按北京
+    零点截断、``created_at`` / ``screened_at`` 两个字段都认。``get_db()`` 返回
+    ``None``（Mongo 未配置/未安装/连不上）时抛 ``RuntimeError``，由调用方降级。
+    """
+    from backend.db import get_db
+    from backend.scripts import news_quality_report as report
+
+    db = get_db()
+    if db is None:
+        raise RuntimeError("MongoDB 不可用（get_db() 返回 None）")
+    return report.load_docs(db, days)
+
+
+def _news_quality_for_report(days: int = NEWS_QUALITY_DAYS):
+    """取数 + 降级：返回 ``(section | None, 正文文案)``。
+
+    日报是每天唯一被读的汇总，Mongo 抖动、旧文档缺字段、库为空都不能让它
+    生成失败：任何异常只留一行 ``logger.warning``，正文退回「近 7 天没有选股
+    记录」，结构化键省略（返回 ``None``）。
+    """
+    fallback = format_news_quality({"days": days, "has_data": False})
+    try:
+        docs = _load_news_quality_docs(days)
+        section = news_quality_section(docs)
+    except Exception as exc:              # noqa: BLE001 - 日报绝不因取数失败而挂
+        logger.warning(
+            "[日报] 新闻研判质量取数失败，降级为近 %d 天无数据: %s: %s",
+            days, type(exc).__name__, exc)
+        return None, fallback
+    if not isinstance(section, dict) or not section.get("has_data"):
+        return None, format_news_quality(section)
+    return section, format_news_quality(section)
+
+
+def _daily_report_text(date: str, trading_day: bool, jobs: dict,
+                       missing, failed, news_text: str) -> str:
+    """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量。
+
+    正文落到 ``summary["report_text"]``，是任务中心展开运行记录时人会读的那段
+    字符串；同一份数字仍分别挂在 ``summary`` 的 ``missing`` / ``failed`` /
+    ``data_quality`` 上，正文只负责把它们排成人话。
+    """
+    jobs = jobs if isinstance(jobs, dict) else {}
+    failed = [str(j) for j in (failed or ())]
+    missing = [str(j) for j in (missing or ())]
+    lines = [f"{date} 日报（{'交易日' if trading_day else '非交易日'}）"]
+
+    facts = [f"已运行任务 {len(jobs)} 个"]
+    if failed:
+        facts.append(f"失败 {len(failed)} 个（{'、'.join(failed)}）")
+    if missing:
+        facts.append(f"缺失阶段 {len(missing)} 个（{'、'.join(missing)}）")
+    else:
+        facts.append("无缺失阶段")
+    lines.append("；".join(facts))
+
+    if news_text:
+        lines.append(str(news_text))
+    return "\n".join(lines)
+
+
 def _job_daily_report(ctx):
     """汇总当日各任务状态，明确列出缺失阶段（§7.1）。
 
@@ -1003,6 +1192,13 @@ def _job_daily_report(ctx):
     quality, quality_warnings = _data_quality_from_run(by_job.get("post_market_data"))
     warnings.extend(quality_warnings)
 
+    # 新闻研判质量（近 7 天）：跨天看「整批解析失败 → 当作无舆情」。取不到数
+    # 只降级成一句「近 7 天没有选股记录」，不改变日报状态、不进 warnings ——
+    # 它描述的是选股质量，不是今天哪个阶段没跑（后者才是 partial 的依据）。
+    news_section, news_text = _news_quality_for_report()
+    if news_section is not None:
+        quality["news_quality"] = news_section
+
     # 任务中心展开一条运行记录时读的是 summary.stages（daily_report 原本没有
     # stages，于是「日线缺 2 只」「指标覆盖 12/62」这些缺口在界面上完全不可见）。
     # 把数据质量翻译成两个阶段视图，status/error 就是界面上那两列。
@@ -1035,6 +1231,9 @@ def _job_daily_report(ctx):
         # 数据缺口也是 partial：日线/指标没到齐，选股与复盘用的就是旧数
         status = "partial"
 
+    report_text = _daily_report_text(today, trading_day, by_job,
+                                     missing, failed, news_text)
+
     return JobResult(
         status=status,
         summary={"date": today,
@@ -1044,7 +1243,8 @@ def _job_daily_report(ctx):
                  "due_stages": due,
                  "missing": missing, "failed": failed,
                  "stages": stages,
-                 "data_quality": quality},
+                 "data_quality": quality,
+                 "report_text": report_text},
         warnings=warnings,
         metrics=metrics,
     )

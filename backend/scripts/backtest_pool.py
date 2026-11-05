@@ -268,6 +268,74 @@ def filter_by_type(codes, filter_type: str = "all") -> list[str]:
     return [code for code in items if not instrument_kind.is_etf_code(code)]
 
 
+#: 上市日在哪个集合：`sync_stock_meta.py` 写的 `stock_meta.list_date`。
+LISTING_COLLECTION = "stock_meta"
+
+
+def listing_dates(codes, *, coll=None) -> dict:
+    """读 `stock_meta` 的 `list_date`，返回 ``{code: "YYYY-MM-DD"}``。
+
+    只返回查得到的；库不可用 / 集合不存在 / 查询报错一律返回空 dict ——
+    调用方据此**跳过**上市日过滤（宁可少筛，也不能因为读不到元数据把回测
+    整个挡掉）。日期统一截成 10 位，脏值丢弃。
+    """
+    wanted = [str(c).strip() for c in (codes or ()) if str(c).strip()]
+    if not wanted:
+        return {}
+    try:
+        if coll is None:
+            from backend.db import get_db
+            db = get_db()
+            if db is None:
+                return {}
+            coll = db[LISTING_COLLECTION]
+        cursor = coll.find({"code": {"$in": wanted}},
+                           {"_id": 0, "code": 1, "list_date": 1})
+        found = {}
+        for doc in cursor:
+            code = str((doc or {}).get("code") or "").strip()
+            raw = (doc or {}).get("list_date")
+            day = str(raw)[:10] if raw else ""
+            if code and len(day) == 10 and day[4] == "-" and day[7] == "-":
+                found[code] = day
+        return found
+    except Exception:                                  # noqa: BLE001 - 元数据是增强，不是必需
+        logger.debug("读取 stock_meta 上市日失败，跳过上市日过滤", exc_info=True)
+        return {}
+
+
+def filter_listed_before(codes, before, dates) -> tuple[list[str], list[tuple]]:
+    """只保留「在 `before` 之前已上市」的代码，保持输入顺序。
+
+    返回 ``(kept, dropped)``，``dropped`` 是 ``[(code, list_date), ...]``。
+
+    口径：
+
+    - `list_date` 缺失（元数据没覆盖到）→ **保留**并在 `dropped` 之外计数；
+      不能因为查不到就把标的删掉，那会变成另一种选择偏差；
+    - `list_date > before` → 剔除（回测起点时它还没上市，属于事后可见的
+      存活样本）；
+    - 非法 `before` → `ValueError`。
+    """
+    day = str(before or "").strip()
+    if len(day) != 10 or day[4] != "-" or day[7] != "-":
+        raise ValueError(f"上市日过滤需要 YYYY-MM-DD，收到 {before!r}")
+    mapping = dates or {}
+    kept, dropped = [], []
+    for code in codes or ():
+        listed = mapping.get(str(code))
+        listed_day = str(listed)[:10] if listed else ""
+        valid = (len(listed_day) == 10 and listed_day[4] == "-"
+                 and listed_day[7] == "-")
+        if not valid:
+            kept.append(code)                    # 缺失或脏值都按「未知」保留
+        elif listed_day > day:
+            dropped.append((code, listed_day))
+        else:
+            kept.append(code)
+    return kept, dropped
+
+
 def _parse_max_etf_picks(raw):
     """解析 `--max-etf-picks`：None/空串 → None（不写 config），0 → 显式不限。
 
@@ -829,6 +897,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="显式代码清单（每行一个，# 开头为注释）；给了就不再读 --coverage")
     parser.add_argument("--filter-type", default="all",
                         help=f"标的类型过滤：{'/'.join(FILTER_TYPES)}（默认 all）")
+    parser.add_argument("--listed-before", default=None, metavar="DATE|auto",
+                        help="只保留上市日 ≤ 该日期的标的（auto = 用 --start）："
+                             "剔除「回测起点时还没上市」的事后样本；"
+                             "stock_meta 里查不到上市日的标的保留并计数")
     parser.add_argument("--orders-out", default=None, metavar="PATH",
                         help="把回测结果的 orders 列表另写一份 JSON（父目录自动创建）")
     parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
@@ -893,6 +965,12 @@ def _validate_args(args) -> str | None:
                 f"收到 {args.filter_type!r}")
     if args.limit < 0:
         return "--limit 不能为负"
+    if args.listed_before is not None:
+        raw = str(args.listed_before).strip()
+        if raw.lower() != "auto" and (
+                len(raw) != 10 or raw[4] != "-" or raw[7] != "-"):
+            return (f"--listed-before 需要 YYYY-MM-DD 或 auto，"
+                    f"收到 {args.listed_before!r}")
     if args.top_n < 1:
         return "--top-n 必须 ≥ 1"
     if args.max_stocks < 1:
@@ -981,6 +1059,29 @@ def main(argv: list[str] | None = None) -> int:
     if not codes:
         return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
 
+    # 上市日过滤：剔除「回测起点时还没上市」的标的（存活偏差里最硬的一类）。
+    # 元数据读不到时**跳过**过滤并在 stderr 说明，绝不让回测直接失败。
+    listed_before = None
+    excluded_listed = []
+    if args.listed_before:
+        before = (args.start if str(args.listed_before).strip().lower() == "auto"
+                  else str(args.listed_before).strip())
+        dates = listing_dates(codes)
+        if not dates:
+            print("警告：读不到 stock_meta 上市日，跳过 --listed-before 过滤",
+                  file=sys.stderr)
+        else:
+            try:
+                codes, excluded_listed = filter_listed_before(codes, before, dates)
+            except ValueError as exc:               # 理论上已被 _validate_args 挡住
+                return _fail(str(exc))
+            listed_before = before
+            if not codes:
+                return _fail(f"--listed-before {before} 过滤后没有可用代码")
+            if not args.quiet:
+                print(f"上市日过滤（≤ {before}）：剔除 {len(excluded_listed)} 只，"
+                      f"保留 {len(codes)} 只")
+
     config = build_config(
         codes,
         start=args.start,
@@ -993,10 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
         max_etf_picks=max_etf_picks,
         prefetch_write=args.prefetch_write,
     )
+    # 只记「做了什么」，不塞引擎不认识的键：listed_before 也是给复盘看的。
+    if listed_before:
+        config["listed_before"] = listed_before
     # 配置回声：与 config 同一时刻生成（就是这一份 config 交给引擎），不是事后
     # 从引擎结果里反推 —— 事故里缺的正是「我送出去的到底是什么」。
-    config_echo = build_config_echo(
-        config,
+    config_echo = build_config_echo(        config,
         max_etf_picks_requested=max_etf_picks_requested,
         selection_rank_requested=selection_rank_requested,
         codes_file=args.codes_file,
