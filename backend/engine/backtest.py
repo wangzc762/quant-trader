@@ -28,6 +28,21 @@ _BENCHMARK_ALIGN_DAYS = 10
 # 只多了空白的手写配置则会被接受（空白不是语义）。
 _SELECTION_RANKS = ("score", "reverse", "random")
 
+# 引擎真正会读的 risk_overrides 键。不在这张表里的键一律 warning ——
+# 静默忽略一个「以为生效了」的参数，会让整轮实验得出反向结论：
+# 2026-11-05 的 `max_etf_picks` 被写进 risk_overrides，引擎照跑不报错，
+# 十六格读数全是「不限配额」的结果，看起来像「配额没用」。
+_KNOWN_RISK_OVERRIDES = frozenset({
+    "max_position_pct",
+    "max_stocks",
+    "stop_loss_pct",
+    "take_profit_pct",
+    "stop_loss_mode",
+    "atr_stop_multiplier",
+    "position_mode",
+    "atr_risk_pct",
+})
+
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
 # 回测单测一个进程会建几十个引擎，不能让快照记录把测试拖成几分钟。
 _snapshot_db_missing = False
@@ -79,6 +94,24 @@ class BacktestEngine:
 
         risk_cfg = get_config().get("risk", {})
         risk_overrides = config.get("risk_overrides") or {}
+        if not isinstance(risk_overrides, dict):
+            # 配置笔误不该让整轮回测崩掉（以前会在 .get 处抛 AttributeError）。
+            logger.warning("risk_overrides 应为对象，收到 %r ——按空处理", type(risk_overrides).__name__)
+            risk_overrides = {}
+        # 放错层级的键必须喊出来。2026-11-05 一整轮 16 格对照全格 error：`codes`
+        # 写成了 `universe`（引擎只读 universe），`max_etf_picks` 写进了
+        # `risk_overrides` —— 后者不报错、只是**静默失效**（引擎只从顶层读）。
+        # 静默失效比报错更贵：实验照跑，读数看起来正常，结论却是「这个参数没用」。
+        _unknown_risk = sorted(
+            str(k) for k in risk_overrides
+            if k not in _KNOWN_RISK_OVERRIDES
+        )
+        if _unknown_risk:
+            logger.warning(
+                "risk_overrides 含未识别键 %s，引擎会忽略它们"
+                "（max_etf_picks / selection_* / prefetch_write 属于顶层配置）",
+                _unknown_risk,
+            )
         self.max_position_pct: float = risk_overrides.get("max_position_pct", risk_cfg.get("max_position_pct", 0.2))
         self.max_stocks: int = risk_overrides.get("max_stocks", risk_cfg.get("max_stocks", 5))
         self.stop_loss_pct: float = risk_overrides.get("stop_loss_pct", risk_cfg.get("stop_loss_pct", 0.08))

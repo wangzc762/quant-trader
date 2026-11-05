@@ -265,5 +265,65 @@ class RunWiringTest(_DiagnosticsCase):
         self.assertIn("'codes'", result["error"])
 
 
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
+
+
+class MislayedRiskOverrideTest(unittest.TestCase):
+    """放错层级的参数必须 warning，不能静默失效。
+
+    2026-11-05：`max_etf_picks` 被写进 `risk_overrides`，引擎只从顶层读，
+    十六格读数全是「不限配额」——看起来像「这个参数没用」，实际是根本没生效。
+    """
+
+    @staticmethod
+    def _config(risk_overrides=_UNSET):
+        cfg = {
+            "universe": ["600519"],
+            "start_date": "2026-01-05",
+            "end_date": "2026-01-09",
+            "initial_cash": 100000,
+            "top_n": 3,
+        }
+        if risk_overrides is not _UNSET:
+            cfg["risk_overrides"] = risk_overrides
+        return cfg
+
+    def test_unknown_risk_override_warns_with_key_name(self):
+        with self.assertLogs("backend.engine.backtest", level="WARNING") as captured:
+            bt.BacktestEngine(self._config({"max_stocks": 5, "max_etf_picks": 1}))
+        text = "\n".join(captured.output)
+        self.assertIn("max_etf_picks", text)
+        self.assertIn("未识别键", text)
+        # 正常键不能跟着一起报
+        self.assertNotIn("'max_stocks'", text)
+
+    def test_known_overrides_do_not_warn(self):
+        cfg = self._config({
+            "max_stocks": 5, "stop_loss_pct": 0.08, "take_profit_pct": 0.2,
+            "max_position_pct": 0.2, "stop_loss_mode": "pct",
+            "atr_stop_multiplier": 2.0, "position_mode": "pct", "atr_risk_pct": 0.01,
+        })
+        with mock.patch.object(bt, "logger") as fake_logger:
+            bt.BacktestEngine(cfg)
+        fake_logger.warning.assert_not_called()
+
+    def test_non_dict_risk_overrides_warns_and_does_not_crash(self):
+        for value in (None, [], "x", 5):
+            with self.subTest(value=value):
+                with mock.patch.object(bt, "logger") as fake_logger:
+                    engine = bt.BacktestEngine(self._config(value))
+                self.assertGreater(engine.max_stocks, 0)
+                if value is None or value == []:
+                    # 空值/空表按「没配」处理，不必吵
+                    fake_logger.warning.assert_not_called()
+                else:
+                    text = " ".join(str(c) for c in fake_logger.warning.call_args_list)
+                    self.assertIn("应为对象", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
