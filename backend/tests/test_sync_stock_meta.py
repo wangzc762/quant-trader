@@ -87,7 +87,7 @@ def _empty_fetch():
     return {"sh": [], "sz": [], "errors": {}}
 
 
-class NormalizeCodeTest(unittest.TestCase):
+class StockMetaNormalizeCodeTest(unittest.TestCase):
     """代码归一：6 位数字，别的都不认。"""
 
     def test_strips_prefix_and_suffix(self):
@@ -309,7 +309,7 @@ class ListedBeforeTest(unittest.TestCase):
         self.assertEqual(sm.listed_before({}, "2023-11-01"), set())
 
 
-class SummarizeTest(unittest.TestCase):
+class StockMetaSummarizeTest(unittest.TestCase):
     def test_counts_and_line_format(self):
         parsed = sm.parse_rows([_sh_row("600519", "贵州茅台", "2001-08-27"),
                                 _sh_row("600036", "招商银行", "2002-04-09")], "sh")

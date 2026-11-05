@@ -465,6 +465,7 @@ class MainTest(_BenchTempDirCase):
             "initial_cash": 100000.0,
             "top_n": 3,
             "risk_overrides": {"max_stocks": 5},
+            "prefetch_write": False,
         })
         self.assertEqual(engine_cls.return_value.run.call_args.args, ("bench-1",))
         self.assertEqual(cache_stats.call_count, 1)

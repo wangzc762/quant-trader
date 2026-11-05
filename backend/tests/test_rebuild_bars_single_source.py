@@ -62,7 +62,7 @@ def _df(first: str = START, last: str = END, *, source="em", drop=(),
     return df
 
 
-class _Base(unittest.TestCase):
+class _RebuildBase(unittest.TestCase):
     def setUp(self):
         # 失败路径会 logger.warning，测试输出里不需要这些噪声
         logging.disable(logging.CRITICAL)
@@ -90,7 +90,7 @@ class _Base(unittest.TestCase):
 
 # ── ① plan_rebuild：什么该重建、什么可以跳过 ────────────────────────────────
 
-class PlanRebuildTestCase(_Base):
+class PlanRebuildTestCase(_RebuildBase):
     def test_covered_series_is_skip_covered(self):
         self._cover({"159901": ("2022-02-25", END, 900)})
 
@@ -301,7 +301,7 @@ class SummarizeTestCase(unittest.TestCase):
 
 # ── ④ 编排：purge 才写、单只失败不拖垮整批、并发 ────────────────────────────
 
-class RunRebuildTestCase(_Base):
+class RunRebuildTestCase(_RebuildBase):
     def _two_phase_coverage(self, before=("2023-11-06", END, 700),
                             after=(START, END, 1345)):
         """plan 读一次、重建后再读一次。"""
@@ -456,7 +456,7 @@ class RunRebuildTestCase(_Base):
 
 # ── ⑤ 只读模式：dry-run / 无 --purge 都不许删、不许写、不联网 ──────────────
 
-class ReadOnlyModeTestCase(_Base):
+class ReadOnlyModeTestCase(_RebuildBase):
     def setUp(self):
         super().setUp()
         self._cover({"159901": ("2023-11-06", END, 700)})
@@ -501,7 +501,7 @@ class ReadOnlyModeTestCase(_Base):
 
 # ── ⑥ CLI：参数、退出码、JSON 报告 ──────────────────────────────────────────
 
-class CliTestCase(_Base):
+class CliTestCase(_RebuildBase):
     def setUp(self):
         super().setUp()
         self._cover({"159901": ("2023-11-06", END, 700)})
