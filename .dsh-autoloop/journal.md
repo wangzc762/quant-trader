@@ -4711,3 +4711,28 @@ argparse 直接 exit 2；`grep` 把错误吞掉后表现为「结果文件不存
 ②重跑 `source_mix_audit` 确认归零；③跑 y1a 参考回测，给出「干净数据」的新基线并写进 HANDOFF。
 
 **不做**：不碰风控参数、不改排序、不继续调 `max_etf_picks`（数据干净前没意义）。
+
+### 第 22 轮（optimize/test）· 2026-11-05
+
+**交付（提交 `355c3e9`，容器 `Ran 4074 tests / OK (skipped=24)`）**
+- W1 `rebuild_bars_single_source.py`：`--allow-prod` + `PurgeRefused` + `_ensure_purge_allowed`；
+  守卫插在 `plan_rebuild` 之后、purge 之前；`--dry-run`/probe 不触发；66 tests。
+- W2 `backtest.py:_data_snapshot`：新增 `sources`（去重 ≤6）与 `mixed`，distinct 失败只降级两键；17 tests。
+- W3 `source_mix_audit.py`：`--pool-file`（交集）、`--repair-out`（字典序清单）、`mix_count`；
+  新模式才输出新增行，旧输出逐字节不变；72 tests。
+
+**数据治理**
+- 池内 146 只混源 → 单源重建 146/146 成功。
+- 池外 106 只 → 首轮重建被部署打断（容器重建杀后台任务），7 只 purge 后未回补成空表。
+- 审计发现后补跑 89 只（含空表）：85 成功、4 只失败（2026-07/08 上市、<120 根，正常排除）。
+- 终态：**775 只 0 混源、池内 277 只 0 混源**。
+
+**干净基线（277 只、top_n=3、m5、10 万）**
+- y1a +16.51%（+7.55pp，34 笔）；y2 +3.85%（−15.45pp，9 笔）；y3 −0.85%（+13.50pp，20 笔）；
+  ytd −24.85%（−9.33pp，19 笔）。y3 两次逐位一致。
+
+**教训**
+- 混源拼接不改 `updated_at` 的数量级、却改价格序列；`docs/codes/max_updated_at` 三键不足以自证，
+  必须有 `sources`/`mixed`。
+- 「重建成功 + 审计 0 混源」之前，任何策略读数都不可发布；本轮把 9 月以来的混源读数全部作废。
+- 部署会杀容器内后台任务 → 数据作业期间禁止部署。
