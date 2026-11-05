@@ -4312,3 +4312,39 @@ ignoring`（含 3 条测试）。
    逐只看「上游是否有更长单源历史」，能重建的再 `--purge`；每只先备份到 `/app/data/`。
 2. 重建后重跑四窗口，比较读数是否变化（这是判断混源伪收益量级的唯一实证）。
 3. `backtest_repeat/matrix` 补 `--limit`（与其他脚本一致），减少命令行误用。
+
+## 2026-11-05 · iteration 7 analyze：混源重建、元数据缺口、CLI 一致性与新闻质量可观测性
+
+**现状（只读诊断）**
+1. **混源 51/277**：纯源 tx 156 / em 58 / bs 6 / sina_etf 6；51 只混源共 102 个切换点，
+   切换日跳变最大 3.63%。`rebuild_bars_single_source` 已在 `159901` 上端到端验证成功
+   （727 → 1136 根、单一 em、2022-03-01 起、无重复日期）。缺的是**批量执行与读数对比**。
+2. **`stock_meta` 缺口**：4606 条只含沪主板 + 深市；84 只个股里 19 只 688/689（科创板）
+   缺失、193 只 ETF 完全无上市日期。容器内 akshare 可用函数已核实：
+   `stock_info_sh_name_code`（支持 `symbol="科创板"`）、`stock_info_bj_name_code`、
+   `fund_etf_hist_em`（按 ETF 取全历史，首日≈上市日）。
+3. **CLI 不一致**：`backtest_repeat` / `backtest_matrix` 没有 `--limit`（`pool`/`rank_lab` 有），
+   传了直接 argparse exit 2，两次踩坑。
+4. **新闻质量不可观测**：`summary["news_quality"]` 只落在单次 `screening_results` 文档里，
+   没有跨天汇总；`token_usage` 的 `news_assess` 只能看到调用次数/时长，看不到
+   「解析失败批数 / 覆盖只数」，而历史证据里出现过整批解析为空（更严重的静默降级）。
+
+**本轮拆分（3 worker + 我，文件不相交）**
+- worker-a · `backend/scripts/backtest_repeat.py` + `backtest_matrix.py` + 两个测试 ·
+  补 `--limit N`（语义与 pool 一致：filter → limit → 运行），help 说明「截的是清单顺序」。
+- worker-b · `backend/scripts/sync_stock_meta.py` + 测试 · 扩到科创板/北交所/ETF：
+  新增 `--include-star`、`--include-bj`、`--include-etf`（默认只做现有两个市场，保持幂等），
+  ETF 用 `fund_etf_hist_em` 首日作 `list_date`（`source="akshare.fund_etf_hist_em"`）；
+  `merge_meta` 不覆盖已有更早的 `list_date`。
+- worker-c · 新建 `backend/scripts/news_quality_report.py` + 测试 · 读 `screening_results`
+  按天聚合 `summary.news_quality`（批数/调用失败/解析失败/覆盖/墙钟），缺字段的旧文档计入
+  `legacy`；CLI `--days/--json/--quiet`，退出码 0/2。
+- 我 · 数据侧：对 51 只混源先 `--dry-run` 出计划（每只先备份），能重建的 `--purge` 重建，
+  然后重跑四窗口对比读数。
+
+**明确不做**：不改风控参数、不改 0.60 阈值、不碰排序（§43 已闭环）、不动 prompt。
+
+**下一轮优先级（若本轮完成）**
+1. 用重建后的数据重跑四窗口/3.8y，量化混源对读数的影响，写进 HANDOFF。
+2. `stock_meta` 补齐后，给 `backtest_pool` 加 `--listed-before`（未知上市日的标的默认保留并计数）。
+3. 新闻质量报告接进日报（`data_quality` 旁边），把「解析失败批数」变成可见指标。
