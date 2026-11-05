@@ -777,7 +777,20 @@ class BacktestEngine:
         空池（universe 无有效代码）不查库，直接返回全零结构：`$in: []` 匹配不到
         任何文档，这是唯一能「确认」的事实，记成 None 反而与「查询失败」混为一谈。
 
-        任何异常都不影响回测本身：拿不到就记 None，绝不让快照查询把一次回测拖失败。
+        `sources` / `mixed` 是**来源维度**，为 2026-11-05 恢复事故而加：两次回测
+        可以 `max_updated_at` 相同、docs 相同（同一批文档、同一时间戳），但序列的
+        数据源在一次恢复里被换过（em 与 sina 的前复权基准不同，混源拼接会造成价格
+        跳变），读数照样从 `+9.04%` 跳到 `+16.51%`。时间戳证明不了「来源没换」，
+        所以必须在同一个 match 上再 distinct 一次 `src`：
+
+        - `sources`：窗口内出现过的来源，去重、排序后最多 6 个（只保留非空字符串，
+          非字符串/空值丢弃）；
+        - `mixed`：是否混源 —— 用**全部**去重来源判断（`len > 1`），不受 6 个截断
+          影响。0 或 1 个来源为 False。
+
+        失败语义分两层：`distinct` 单独失败只把 `sources`/`mixed` 置 None（其余键
+        照旧，整份快照不会退化成 None）；find_one/count 失败仍按原来的语义整份
+        None。两种情况都不影响回测本身，也都不写负缓存。
         """
         global _snapshot_db_missing
         if self._data_snapshot_cache is not None:
@@ -790,13 +803,17 @@ class BacktestEngine:
                 "codes": 0,
                 "window": {"start": self.start_date, "end": self.end_date},
                 "scope": "window",
+                # 空池没有任何文档，来源自然也是空的；这两个键不回退成 None，
+                # 免得与「distinct 查询失败」混为一谈。
+                "sources": [],
+                "mixed": False,
             }
             self._data_snapshot_cache = snapshot
             return snapshot
         if _snapshot_db_missing:
             return None
-        # 窗口条件与 find_one / count_documents 共用同一份 match，避免两处口径漂移：
-        # daily_bars 的 date 是 "YYYY-MM-DD" 字符串，直接按字符串范围比较即可。
+        # 窗口条件与 find_one / count_documents / distinct 共用同一份 match，避免口径
+        # 漂移：daily_bars 的 date 是 "YYYY-MM-DD" 字符串，直接按字符串范围比较即可。
         match = {
             "code": {"$in": codes},
             "date": {"$gte": self.start_date, "$lte": self.end_date},
@@ -824,6 +841,21 @@ class BacktestEngine:
                 "window": {"start": self.start_date, "end": self.end_date},
                 "scope": "window",
             }
+            # 来源维度：同 match 再 distinct 一次 `src`（见方法 docstring）。
+            # 单独 try：distinct 失败只让这两个附加键为 None，不让已经取到的
+            # max_updated_at/docs 跟着整份作废。
+            try:
+                raw_sources = coll.distinct("src", match)
+                all_sources = sorted({
+                    value.strip()
+                    for value in (raw_sources or [])
+                    if isinstance(value, str) and value.strip()
+                })
+                snapshot["sources"] = all_sources[:6]   # 展示用，最多 6 个
+                snapshot["mixed"] = len(all_sources) > 1  # 判定用，全部来源
+            except Exception:  # noqa: BLE001 - 来源维度是附加信息，失败只降级这两键
+                snapshot["sources"] = None
+                snapshot["mixed"] = None
         except Exception:  # noqa: BLE001 - 快照只是旁路信息
             snapshot = None
         self._data_snapshot_cache = snapshot

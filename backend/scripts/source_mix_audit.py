@@ -33,10 +33,36 @@
 分层
 ----
 `source_segments` / `switch_points` / `summarize` / `filter_switches` /
-`to_csv` / `build_payload` 都是纯函数，不碰库；`load_rows` 是**唯一**的库读取
-入口（一次 `find` + 按 code 分组），`backend.db.get_db` 在函数内延迟 import，
-所以 `--help`、纯函数单测、参数错都不会建连。空结果不是错误：没有数据的代码
-仍会出现在表里（段数 0），以免「清单里有、库里没有」被静默吞掉。
+`to_csv` / `build_payload` / `filter_by_pool` / `mix_count` /
+`write_repair_list` 都是纯函数（`write_repair_list` 只写它被点名的那一个
+文件，不碰库、不碰 stdout）；`load_rows` 是**唯一**的库读取入口（一次 `find` +
+按 code 分组），`backend.db.get_db` 在函数内延迟 import，所以 `--help`、纯函数
+单测、参数错都不会建连。空结果不是错误：没有数据的代码仍会出现在表里
+（段数 0），以免「清单里有、库里没有」被静默吞掉。
+
+新增参数（2026-11 恢复事故流水线）
+----------------------------------
+- `--pool-file PATH`：只审这个文件里的代码 —— 与 `--codes-file` 取**交集**
+  （池里多出来的代码不会凭空进报表，清单外的池代码只记一条 warning）。
+  文件格式与 `--codes-file` 相同（`backtest_pool.read_codes_file` +
+  `_normalize_codes`：每行一个、空行与 `#` 注释跳过、`858` 补成 `000858`、
+  `600519.SH` 去后缀）。过滤发生在**摘要层**：`load_rows` 的查询口径仍是
+  `--codes-file`（它必须继续是唯一的库入口），池文件只决定报表里留哪些代码。
+- `--repair-out PATH`：把**混源**（`sources` 去重后 >1）代码按**字典序**写成
+  重建清单，一行一个、`\n` 结尾、UTF-8 无 BOM —— 可直接喂
+  `rebuild_bars_single_source --from-file`。父目录不存在会自动创建；没有混源
+  时写 **0 字节**文件（不是不写：重建脚本要有东西可读，运维也要能看见「这次
+  没有要重建的」）。
+
+  注意顺序：重建清单是**字典序**，与 stdout/CSV 的「最大跳变降序」不同 ——
+  前者喂给重建脚本，稳定顺序才便于 diff 与分批；后者给人看优先级。
+
+向后兼容
+--------
+**不传** `--pool-file` / `--repair-out` 时，stdout 与 `--json` 与旧版**逐字节
+相同**：`mix_count` 与末尾那行 `混源 N 只 / 单源 M 只` 只在「新模式」（两个
+新增参数任一出现）才产出。已经在 diff 这两份产物的脚本不会莫名多一行/多一个
+键；流水线要的字段在流水线里出现。
 
 跑法
 ----
@@ -44,14 +70,22 @@
     python -m backend.scripts.source_mix_audit --codes-file codes.txt --min-jump 2
     python -m backend.scripts.source_mix_audit --codes-file codes.txt \\
         --json logs/source_mix.json --csv logs/source_mix.csv --quiet
+    # 恢复流水线：只审灾后池，并产出可直接喂 rebuild 的清单
+    python -m backend.scripts.source_mix_audit --codes-file all.txt \\
+        --pool-file pool.txt --repair-out logs/rebuild_mixed.txt \\
+        --json logs/source_mix_pool.json
 
 stdout 表头固定为 `code 段数 源 最大跳变% 切换点数`，最后一行是
-`混源 N 只 / 单源 M 只 / 最大跳变 X%（code）`；`--quiet` 只打这一行。JSON 保留
-每个通过阈值的切换点，CSV 是与 stdout 同序的按代码汇总（切换点明细放 JSON，
-避免一个格子里塞多值）。JSON 不写时间戳：两次导出应当能直接 diff。
+`混源 N 只 / 单源 M 只 / 最大跳变 X%（code）`；新模式在其后再追加一行
+`混源 N 只 / 单源 M 只`（`--repair-out` 时带写入路径与条数说明，空结果时说明
+写的是空文件）。`--quiet` 只打汇总行 —— 新模式那行**照样会打**：它是运维在
+安静模式下唯一能确认「清单写了什么」的地方。JSON 保留每个通过阈值的切换点，
+CSV 是与 stdout 同序的按代码汇总（切换点明细放 JSON，避免一个格子里塞多值）。
+JSON 不写时间戳：两次导出应当能直接 diff。
 
-退出码：0 正常（空结果也是 0）；2 参数/文件错误、Mongo 不可用或读库失败
-（统一在 stderr 打 `[fatal] ...`，不抛栈）。
+退出码：0 正常（空结果也是 0）；2 参数/文件错误（含 `--pool-file` 缺失或无
+有效代码、池与代码清单**没有交集**、`--repair-out` 写失败）、Mongo 不可用或
+读库失败（统一在 stderr 打 `[fatal] ...`，不抛栈）。
 """
 from __future__ import annotations
 
@@ -299,6 +333,122 @@ def summarize(code, segments, switches) -> dict:
     }
 
 
+# ── 纯函数：混源判定 / 池过滤 / 重建清单 ────────────────────────────────────
+
+def _sources_of(row) -> list[str]:
+    """一行的 `sources` 归一成**去重后**的来源名列表；缺键/脏值 → `[]`。
+
+    `summarize` 产出的 `sources` 已经是去重保序的列表，但这里是给「可能来自
+    别处」的 summary 行做判定用的，所以三种形态都要认：
+
+    - 列表/元组/任意可迭代：逐项去空白、丢空值、**去重**（`["tx", "tx"]`
+      只有 1 个来源，不是混源）；
+    - 裸字符串：按 `/` 切（与 `to_csv` 的 `sources` 列同一套分隔符），
+      `"tx/em"` 是 2 个来源、`"tx"` 是 1 个；
+    - `None` / 空串 / 数字等不可迭代的脏值：0 个来源。
+
+    去重是必需的：`sources` 重复会让「来源数 >1」把一只单源票误判成混源，
+    进而写进重建清单 —— 那是白跑一次重建。
+    """
+    value = row.get("sources") if hasattr(row, "get") else None
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts: list = value.split("/")
+    else:
+        try:
+            parts = list(value)
+        except TypeError:
+            return []
+    names: list[str] = []
+    for part in parts:
+        if part is None:
+            continue
+        name = str(part).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def mix_count(rows) -> int:
+    """混源只数：`sources` 去重后 **>1** 的行数。
+
+    与 `build_payload` 里的 `mixed`（按 `pure` 计）口径互补：`mixed` 数的是
+    「段数 >1」，这里数的是「来源数 >1」。对 `summarize` 的产物两者恒等（相邻
+    两段不可能同源，否则早就合并了），但 summary 行可能来自别处，`sources`
+    缺键/空值时只有这里能给出诚实的 0。
+
+    缺键、`None`、`[]`、单源、重复来源都不计入；非映射行直接跳过。
+    """
+    return sum(1 for row in rows or () if len(_sources_of(row)) > 1)
+
+
+def filter_by_pool(rows, codes) -> list[dict]:
+    """只保留 `code` 落在 `codes` 里的行，**顺序沿用 `rows`**。
+
+    池过滤是「与代码清单取交集」：池里有、报表里没有的代码不会凭空出现（本
+    函数只做减法），所以调用方不必先校验两份清单的包含关系。`codes` 里的空值
+    与非 6 位写法不在这里纠正 —— 归一化是 `_normalize_codes` 的职责，这里只
+    比较字符串。
+    """
+    wanted: set[str] = set()
+    for code in codes or ():
+        text = "" if code is None else str(code).strip()
+        if text:
+            wanted.add(text)
+    if not wanted:
+        return []
+    kept: list[dict] = []
+    for row in rows or ():
+        if not hasattr(row, "get"):
+            continue
+        code = row.get("code")
+        if ("" if code is None else str(code).strip()) in wanted:
+            kept.append(row)
+    return kept
+
+
+def repair_codes(rows) -> list[str]:
+    """要重建的代码：混源（来源数 >1）且去重，按**字典序**升序。
+
+    字典序就是 6 位零填充代码的数值序（`000001` < `300760` < `600519`），
+    也是 `rebuild_bars_single_source --from-file` 的稳定输入顺序：两次导出的
+    清单能直接 diff，分批重建也不会因为跳变幅度变化而换序。
+    """
+    codes = {str(row.get("code") or "").strip()
+             for row in rows or ()
+             if hasattr(row, "get") and len(_sources_of(row)) > 1}
+    return sorted(code for code in codes if code)
+
+
+def write_repair_list(path: str, rows) -> int:
+    """把混源代码写成 `--repair-out` 清单，返回写入条数。
+
+    Args:
+        path: 目标文件。父目录不存在会**自动创建**（`--json`/`--csv` 要求
+            目录已存在，这里相反：重建清单是流水线的中间产物，让调用方先
+            `mkdir` 只是多一步会忘的事）。
+        rows: summary 行（`{"code", "sources", ...}`）；只有混源进清单。
+
+    Returns:
+        写入的代码条数；`0` 表示没有混源，此时**仍然创建一个 0 字节文件**。
+
+    文件格式（重建脚本读得动，人也读得动）：UTF-8 无 BOM、一行一个代码、
+    每行以 `\\n` 结尾（Windows 上不会被翻成 CRLF）、不写注释/表头。条目来自
+    `repair_codes`：字典序、去重。
+
+    Raises:
+        OSError: 建目录或写文件失败。CLI 统一转成 `[fatal] ...` + 退出码 2。
+    """
+    codes = repair_codes(rows)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("".join(f"{code}\n" for code in codes))
+    return len(codes)
+
+
 # ── 纯函数：排序 / CSV / JSON ───────────────────────────────────────────────
 
 def _order(items) -> list[dict]:
@@ -359,7 +509,8 @@ def _round(value):
 
 
 def build_payload(items, *, min_jump_pct: float = DEFAULT_MIN_JUMP,
-                  codes_file: str = "") -> dict:
+                  codes_file: str = "",
+                  include_mix_count: bool = False) -> dict:
     """`--json` 的完整产物（纯函数，便于单测钉结构）。
 
     结构::
@@ -372,6 +523,11 @@ def build_payload(items, *, min_jump_pct: float = DEFAULT_MIN_JUMP,
                    "prev_close", "next_close", "jump_pct"}]}]}
 
     `rows` 已按报表顺序排好；不写 `generated_at`，两次导出可直接 diff。
+
+    `include_mix_count=True`（`--pool-file` / `--repair-out` 出现时才由 CLI
+    传）会在 `mixed` 后插入 `mix_count`：按 `sources` 数统计的混源只数，与
+    `--repair-out` 写出的条数**逐条对应**。默认 False —— 不传新参数时 JSON
+    必须与旧版逐字节一致，不能多一个键。
     """
     rows: list[dict] = []
     for item in _order(items):
@@ -398,11 +554,14 @@ def build_payload(items, *, min_jump_pct: float = DEFAULT_MIN_JUMP,
         })
     mixed = sum(1 for row in rows if not row["pure"])
     best = _best_jump(rows)
+    counts = {"mixed": mixed}
+    if include_mix_count:
+        counts["mix_count"] = mix_count(rows)
     return {
         "min_jump_pct": float(min_jump_pct),
         "codes_file": str(codes_file or ""),
         "n_codes": len(rows),
-        "mixed": mixed,
+        **counts,
         "pure": len(rows) - mixed,
         "max": (None if best is None
                 else {"code": best[1], "max_jump_pct": best[0]}),
@@ -484,7 +643,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="混源切换审计（只读）：按代码列出 daily_bars 的来源切换点"
                     "与跳变幅度，按最大跳变降序排「先重建哪几只」。",
         epilog="示例：python -m backend.scripts.source_mix_audit "
-               "--codes-file codes.txt --min-jump 2 --json mix.json",
+               "--codes-file codes.txt --min-jump 2 --json mix.json；"
+               "恢复流水线：--codes-file all.txt --pool-file pool.txt "
+               "--repair-out rebuild_mixed.txt",
     )
     parser.add_argument(
         "--codes-file", required=True, metavar="PATH",
@@ -501,7 +662,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="把按代码汇总写成 CSV（列序 "
              f"{','.join(CSV_FIELDS)}）")
     parser.add_argument(
-        "--quiet", action="store_true", help="只打最后一行汇总")
+        "--pool-file", default="", metavar="PATH",
+        help="只审这个文件里的代码（与 --codes-file 取交集；每行一个，"
+             "空行与 # 注释跳过，编号会补齐 6 位）")
+    parser.add_argument(
+        "--repair-out", default="", metavar="PATH",
+        help="把混源（来源数 >1）代码按字典序写成重建清单，可直接喂 "
+             "rebuild_bars_single_source --from-file（父目录自动创建；"
+             "没有混源时写 0 字节文件）")
+    parser.add_argument(
+        "--quiet", action="store_true",
+        help="只打最后一行汇总（新增参数的尾部说明仍会打印）")
     return parser
 
 
@@ -516,13 +687,19 @@ def _fatal(message: str) -> int:
     return 2
 
 
-def _path_problem(path: str) -> str | None:
-    """输出路径预检：目录存在、且目标不是目录本身。"""
+def _path_problem(path: str, *, allow_missing_dir: bool = False) -> str | None:
+    """输出路径预检：目标不是目录本身；必要时父目录必须已存在。
+
+    `--json` / `--csv` 沿用老口径（父目录必须存在）保持报错时机与文案不变；
+    `--repair-out` 传 `allow_missing_dir=True`：父目录由 `write_repair_list`
+    自动创建，这里只挡「路径指向一个已存在的目录」—— 那种写法必然写不进去，
+    与其等到落盘再报 OSError，不如在参数阶段就退出 2。
+    """
     target = os.path.abspath(path)
     if os.path.isdir(target):
         return f"输出路径指向的是目录：{path}"
     parent = os.path.dirname(target) or "."
-    if not os.path.isdir(parent):
+    if not allow_missing_dir and not os.path.isdir(parent):
         return f"输出目录不存在：{parent}"
     return None
 
@@ -596,6 +773,24 @@ def _summary_line(items) -> str:
     return f"混源 {mixed} 只 / 单源 {len(rows) - mixed} 只 / {tail}"
 
 
+def _mix_footer(items, repair_path: str = "", written: int = 0) -> str:
+    """新模式末尾那行：`混源 N 只 / 单源 M 只`（+ 重建清单的落盘说明）。
+
+    计数口径与重建清单一致（`mix_count`：`sources` 数 >1），不是 `pure`：
+    这一行回答的是「清单里有几只」，跟 `--repair-out` 写出的条数必须对得上。
+    `--repair-out` 时括号里说明写到哪、写了几只；空清单说明写的是空文件
+    （0 字节文件本身不显眼，运维需要这句话确认识别到了「没有要重建的」）。
+    """
+    rows = list(items or ())
+    mixed = mix_count(rows)
+    head = f"混源 {mixed} 只 / 单源 {len(rows) - mixed} 只"
+    if not repair_path:
+        return head
+    if written:
+        return f"{head}（已写入 {repair_path}）"
+    return f"{head}（没有混源代码，已写入空文件 {repair_path}）"
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口：返回退出码（0 成功 / 2 参数、文件、连接或读库失败）。"""
     parser = _build_parser()
@@ -614,12 +809,19 @@ def main(argv: list[str] | None = None) -> int:
 
     json_path = (args.json or "").strip()
     csv_path = (args.csv or "").strip()
+    pool_path = (args.pool_file or "").strip()
+    repair_path = (args.repair_out or "").strip()
     for path, flag in ((json_path, "--json"), (csv_path, "--csv")):
         if not path:
             continue
         problem = _path_problem(path)
         if problem:
             return _fatal(f"参数错误：{flag} {problem}")
+    if repair_path:
+        # 父目录可以在写的时候建，这里只挡「目标本身是目录」这类必败的写法。
+        problem = _path_problem(repair_path, allow_missing_dir=True)
+        if problem:
+            return _fatal(f"参数错误：--repair-out {problem}")
 
     # 先读清单再建连：清单错误时连 pymongo 都不该 import。
     try:
@@ -633,6 +835,22 @@ def main(argv: list[str] | None = None) -> int:
     if not codes:
         return _fatal(
             f"{codes_path} 里没有任何有效代码（需要 6 位数字，可带 .SH/.SZ）")
+
+    pool_codes: list[str] | None = None
+    if pool_path:
+        try:
+            pool_raw = read_codes_file(pool_path)
+        except (OSError, UnicodeDecodeError) as exc:
+            return _fatal(f"读不了 --pool-file {pool_path}：{exc}")
+        pool_codes, pool_invalid = _normalize_codes(pool_raw)
+        if pool_invalid:
+            logger.warning(
+                "--pool-file 跳过 %d 个非法代码（需要 6 位数字，可带 "
+                ".SH/.SZ）：%s", len(pool_invalid), pool_invalid[:5])
+        if not pool_codes:
+            return _fatal(
+                f"{pool_path} 里没有任何有效代码（需要 6 位数字，"
+                "可带 .SH/.SZ）")
 
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -648,13 +866,26 @@ def main(argv: list[str] | None = None) -> int:
         segments = source_segments(rows)
         switches = filter_switches(switch_points(segments, rows), min_jump)
         items.append(summarize(code, segments, switches))
+    if pool_codes is not None:
+        # 过滤放在摘要层：查询口径仍是 `--codes-file`（`load_rows` 必须继续是
+        # 唯一的库入口），池文件只决定报表里留哪些代码。
+        items = filter_by_pool(items, pool_codes)
+        if not items:
+            return _fatal(
+                f"--pool-file {pool_path} 与 {codes_path} 没有交集"
+                f"（池内 {len(pool_codes)} 个有效代码），没有可审的代码")
     items = _order(items)
+
+    # 新模式 = 传了任一新增参数：JSON 多一个 mix_count，stdout 末尾多一行。
+    # 不传时两者都与旧版逐字节相同（见模块 docstring「向后兼容」）。
+    new_mode = pool_codes is not None or bool(repair_path)
 
     # 先落盘再打表：写失败时 stdout 保持干净，不会出现「报表有了、文件没写」。
     if json_path:
         try:
             _write_json(json_path, build_payload(
-                items, min_jump_pct=min_jump, codes_file=codes_path))
+                items, min_jump_pct=min_jump, codes_file=codes_path,
+                include_mix_count=new_mode))
         except OSError as exc:
             return _fatal(f"写不了 --json {json_path}：{exc}")
     if csv_path:
@@ -663,17 +894,28 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             return _fatal(f"写不了 --csv {csv_path}：{exc}")
 
+    written = 0
+    if repair_path:
+        try:
+            written = write_repair_list(repair_path, items)
+        except OSError as exc:
+            return _fatal(f"写不了 --repair-out {repair_path}：{exc}")
+
     if args.quiet:
         print(_summary_line(items))
     else:
         print("\n".join(_table_lines(items)))
         print()
         print(_summary_line(items))
+    if new_mode:
+        print(_mix_footer(items, repair_path, written))
 
     if json_path:
         logger.info("JSON 已写入 %s", json_path)
     if csv_path:
         logger.info("CSV 已写入 %s", csv_path)
+    if repair_path:
+        logger.info("重建清单已写入 %s（%d 只混源）", repair_path, written)
     logger.info("混源切换审计完成：%d 只（最小报告跳变 %.2f%%）",
                 len(items), min_jump)
     return 0

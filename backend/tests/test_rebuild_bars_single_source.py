@@ -24,6 +24,7 @@ from unittest import mock
 
 import pandas as pd
 
+from backend import db as backend_db
 from backend.scripts import rebuild_bars_single_source as rb
 
 START = "2022-03-01"
@@ -62,6 +63,13 @@ def _df(first: str = START, last: str = END, *, source="em", drop=(),
     return df
 
 
+class _FakeDb:
+    """只带 `.name` 的假 Database —— 库名守卫只读这个属性，不连库。"""
+
+    def __init__(self, name):
+        self.name = name
+
+
 class _RebuildBase(unittest.TestCase):
     def setUp(self):
         # 失败路径会 logger.warning，测试输出里不需要这些噪声
@@ -77,6 +85,10 @@ class _RebuildBase(unittest.TestCase):
         self.load = self._patch(rb.bar_store, "load_bars", return_value=None)
         self.fetch = self._patch(rb, "_fetch_window", return_value=None)
         self.sources = self._patch(rb, "_series_sources", return_value=["em"])
+        # 库名守卫会惰性 import backend.db.get_db；默认给个临时库，让所有
+        # 既有用例都能照常跑 purge。守卫本身的用例在这个桩上改返回值。
+        self.get_db = self._patch(backend_db, "get_db",
+                                  return_value=_FakeDb("qt_scratch_test"))
 
     def _patch(self, target, name, **kwargs):
         patcher = mock.patch.object(target, name, **kwargs)
@@ -776,6 +788,131 @@ class InceptionTestCase(_RebuildBase):
 
         self.assertEqual(report["summary"]["failed"], 1)
         probe.assert_not_called()
+
+
+# ── ⑧ 生产库守卫：--purge 之前必须确认动的不是生产库 ──────────────────────
+
+class PurgeGuardTestCase(_RebuildBase):
+    """2026-11-05 的教训：`--purge` 在生产库上必须先失败，而不是先删。
+
+    守卫的取值链路是 ``_current_db_name()`` → 惰性 import 的
+    ``backend.db.get_db`` → 真实库名。这里统一打桩 ``backend.db.get_db``：
+    既覆盖到真实的取名/判断逻辑，又不需要本机有 Mongo。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.coverage.return_value = ("2023-11-06", END, 700)
+
+    def _main(self, *extra):
+        """跑 CLI，同时抓 stdout / stderr（拒绝信息走 stderr）。"""
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = rb.main(["--codes", "159901", "--start", START,
+                          "--end", END, *extra])
+        return rc, out.getvalue(), err.getvalue()
+
+    def _allow_rebuild(self):
+        """让 plan 读到旧序列、重建后再读到新覆盖，取数返回一帧可用数据。"""
+        self.coverage.side_effect = [("2023-11-06", END, 700),
+                                     (START, END, 1345)]
+        self.fetch.return_value = _df(START, END)
+
+    def test_production_db_without_allow_prod_is_refused(self):
+        self.get_db.return_value = _FakeDb("quant_trader")
+
+        rc, _out, err = self._main("--purge")
+
+        self.assertEqual(rc, 2)                 # CLI 友好退出，不是栈
+        self.purge.assert_not_called()          # 守卫在任何删除动作之前
+        self.fetch.assert_not_called()
+        self.assertIn("错误：", err)
+        self.assertIn("quant_trader", err)
+        self.assertIn("--allow-prod", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_allow_prod_lets_the_purge_run(self):
+        self.get_db.return_value = _FakeDb("quant_trader")
+        self._allow_rebuild()
+
+        rc, _out, err = self._main("--purge", "--allow-prod")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.purge.call_args_list, [mock.call("159901")])
+        self.save.assert_called_once()
+        self.assertNotIn("错误：", err)
+
+    def test_scratch_db_needs_no_allow_prod(self):
+        self.get_db.return_value = _FakeDb("qt_scratch_x")
+        self._allow_rebuild()
+
+        rc, _out, err = self._main("--purge")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.purge.call_args_list, [mock.call("159901")])
+        self.assertNotIn("错误：", err)
+
+    def test_dry_run_on_production_never_touches_the_guard(self):
+        self.get_db.return_value = _FakeDb("quant_trader")
+
+        rc, out, _err = self._main("--dry-run", "--purge")
+
+        self.assertEqual(rc, 0)
+        self.get_db.assert_not_called()         # 守卫没触发，也就没为它连库
+        self.purge.assert_not_called()
+        self.fetch.assert_not_called()
+        self.assertIn("dry-run", out)
+
+    def test_probe_mode_on_production_never_touches_the_guard(self):
+        self.get_db.return_value = _FakeDb("quant_trader")
+
+        rc, _out, _err = self._main()           # 没有 --purge
+
+        self.assertEqual(rc, 0)
+        self.get_db.assert_not_called()
+        self.purge.assert_not_called()
+
+    def test_unavailable_db_name_refuses_without_crashing(self):
+        # 模拟 get_db 抛异常：无法确认目标库 → fail closed，不崩、不删
+        self.get_db.side_effect = RuntimeError("no mongo")
+
+        rc, _out, err = self._main("--purge")
+
+        self.assertEqual(rc, 2)
+        self.purge.assert_not_called()
+        self.fetch.assert_not_called()
+        self.assertIn("错误：", err)
+        self.assertIn("库名", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_missing_connection_is_treated_as_non_production(self):
+        # 本机没有 Mongo：get_db() 返回 None，按非生产处理（只记 warning）
+        self.get_db.return_value = None
+        self._allow_rebuild()
+
+        rc, _out, _err = self._main("--purge")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.purge.call_args_list, [mock.call("159901")])
+
+
+class CurrentDbNameTestCase(unittest.TestCase):
+    """取名函数本身：`get_db` 的三种结果都要表达清楚，且不顶层连库。"""
+
+    def test_returns_the_database_name(self):
+        with mock.patch.object(backend_db, "get_db",
+                               return_value=_FakeDb("qt_scratch_x")):
+            self.assertEqual(rb._current_db_name(), "qt_scratch_x")
+
+    def test_no_connection_returns_none(self):
+        with mock.patch.object(backend_db, "get_db", return_value=None):
+            self.assertIsNone(rb._current_db_name())
+
+    def test_get_db_exception_propagates_for_fail_closed(self):
+        with mock.patch.object(backend_db, "get_db",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                rb._current_db_name()
 
 
 if __name__ == "__main__":

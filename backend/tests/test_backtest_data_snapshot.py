@@ -13,13 +13,16 @@ class _FakeColl:
     都返回同一个 `latest` 的替身，会让窗口条件写错也照样通过。
     """
 
-    def __init__(self, docs=None, total=None, fail=None, fail_count=None):
+    def __init__(self, docs=None, total=None, fail=None, fail_count=None,
+                 fail_distinct=None):
         self.docs = [dict(d) for d in (docs or [])]
         self.total = total          # None → 按过滤后的真实条数
-        self.fail = fail            # find_one / count_documents 都抛
+        self.fail = fail            # find_one / count_documents / distinct 都抛
         self.fail_count = fail_count  # 只让 count_documents 抛
+        self.fail_distinct = fail_distinct  # 只让 distinct 抛
         self.find_calls = []        # [(filter, sort), ...]
         self.count_filters = []     # [filter, ...]
+        self.distinct_calls = []    # [(field, filter), ...]
 
     def _matches(self, doc, flt):
         for key, want in flt.items():
@@ -58,6 +61,22 @@ class _FakeColl:
         if self.total is not None:
             return self.total
         return sum(1 for d in self.docs if self._matches(d, flt))
+
+    def distinct(self, field, flt):
+        # 真实的 pymongo 是先按 filter 筛文档，再对字段做去重；顺序不保证。
+        self.distinct_calls.append((field, flt))
+        if self.fail:
+            raise self.fail
+        if self.fail_distinct:
+            raise self.fail_distinct
+        values = []
+        for doc in self.docs:
+            if not self._matches(doc, flt):
+                continue
+            value = doc.get(field)
+            if value not in values:   # `in` 走 __eq__，value 不必可哈希
+                values.append(value)
+        return values
 
 
 # 窗口 [2024-01-01, 2024-02-01] 内的三行：600519 两行、000858 一行。
@@ -108,9 +127,11 @@ class DataSnapshotTest(unittest.TestCase):
             "code": {"$in": ["600519", "000858", "510300"]},
             "date": {"$gte": "2024-01-01", "$lte": "2024-02-01"},
         }
-        # find_one 与 count_documents 必须是同一份 match，否则 max 与计数会不同源。
+        # find_one / count_documents / distinct 必须是同一份 match，否则 max、计数
+        # 和来源口径会不同源（distinct 用了更宽的 filter 就会把窗口外的来源也算进来）。
         self.assertEqual(coll.find_calls, [(expected, [("updated_at", -1)])])
         self.assertEqual(coll.count_filters, [expected])
+        self.assertEqual(coll.distinct_calls, [("src", expected)])
 
     def test_snapshot_window_and_scope_echo_config(self):
         snap = _snapshot(_engine(start_date="2023-06-01", end_date="2023-06-30"),
@@ -118,8 +139,11 @@ class DataSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["window"], {"start": "2023-06-01", "end": "2023-06-30"})
         self.assertEqual(snap["scope"], "window")
         # 旧三键保留，新两键只是追加：前端/脚本按旧键读不会缺键。
+        # 现在共 7 键：原先 5 个 + sources/mixed（追加在末尾）。
         self.assertEqual(set(snap),
-                         {"max_updated_at", "docs", "codes", "window", "scope"})
+                         {"max_updated_at", "docs", "codes", "window", "scope",
+                          "sources", "mixed"})
+        self.assertEqual(list(snap)[-2:], ["sources", "mixed"])
 
     def test_out_of_window_write_does_not_change_snapshot(self):
         coll = _FakeColl(docs=_WINDOW_DOCS)
@@ -161,6 +185,69 @@ class DataSnapshotTest(unittest.TestCase):
         self.assertEqual(snap["docs"], 0)
         self.assertEqual(snap["scope"], "window")
 
+    def test_snapshot_single_source_is_reported_as_unmixed(self):
+        # ① 单源：sources 恰为该源，mixed False。
+        coll = _FakeColl(docs=[
+            {"code": "600519", "date": "2024-01-10", "src": "em",
+             "updated_at": "2024-01-10 15:05:00"},
+            {"code": "600519", "date": "2024-01-11", "src": "em",
+             "updated_at": "2024-01-12 08:00:00"},
+        ])
+        snap = _snapshot(_engine(), coll)
+        self.assertEqual(snap["sources"], ["em"])
+        self.assertFalse(snap["mixed"])
+
+    def test_snapshot_two_sources_sorted_and_mixed(self):
+        # ② em + sina：mixed True，sources 按字典序（与文档插入顺序无关）。
+        coll = _FakeColl(docs=[
+            {"code": "600519", "date": "2024-01-10", "src": "sina",
+             "updated_at": "2024-01-10 15:05:00"},
+            {"code": "000858", "date": "2024-01-15", "src": "em",
+             "updated_at": "2024-01-15 15:05:00"},
+        ])
+        snap = _snapshot(_engine(), coll)
+        self.assertEqual(snap["sources"], ["em", "sina"])
+        self.assertTrue(snap["mixed"])
+
+    def test_snapshot_truncates_sources_to_six_but_mixed_sees_all(self):
+        # ③ 来源 > 6：sources 只留排序后的前 6 个；mixed 用全部去重来源判断
+        # （不受截断影响）。非字符串 / 空值 / 纯空白来源丢弃。
+        docs = [
+            {"code": "600519", "date": "2024-01-%02d" % (i + 1),
+             "src": "s%d" % i, "updated_at": "2024-01-01 15:05:00"}
+            for i in range(8)
+        ]
+        docs += [
+            {"code": "600519", "date": "2024-01-20", "src": None,
+             "updated_at": "2024-01-20 15:05:00"},
+            {"code": "600519", "date": "2024-01-20", "src": "",
+             "updated_at": "2024-01-20 15:05:00"},
+            {"code": "600519", "date": "2024-01-20", "src": "   ",
+             "updated_at": "2024-01-20 15:05:00"},
+            {"code": "600519", "date": "2024-01-20", "src": 42,
+             "updated_at": "2024-01-20 15:05:00"},
+        ]
+        snap = _snapshot(_engine(), _FakeColl(docs=docs))
+        self.assertEqual(snap["sources"], ["s0", "s1", "s2", "s3", "s4", "s5"])
+        self.assertTrue(snap["mixed"])
+
+    def test_snapshot_distinct_failure_nulls_only_source_keys(self):
+        # ④ distinct 单独失败：只把 sources/mixed 置 None，其余五键完整，
+        # 整份快照不能退化成 None（那是 find_one/count 失败才有的语义）。
+        coll = _FakeColl(docs=_WINDOW_DOCS,
+                         fail_distinct=RuntimeError("distinct failed"))
+        snap = _snapshot(_engine(), coll)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["max_updated_at"], "2024-01-15 15:05:00")
+        self.assertEqual(snap["docs"], 3)
+        self.assertEqual(snap["codes"], 3)
+        self.assertEqual(snap["window"], {"start": "2024-01-01", "end": "2024-02-01"})
+        self.assertEqual(snap["scope"], "window")
+        self.assertIsNone(snap["sources"])
+        self.assertIsNone(snap["mixed"])
+        # distinct 出错同样不写负缓存：库可能只是这一下抽风。
+        self.assertFalse(self.bt._snapshot_db_missing)
+
     def test_snapshot_is_cached_per_engine(self):
         coll = _FakeColl(docs=_WINDOW_DOCS)
         engine = _engine()
@@ -169,6 +256,8 @@ class DataSnapshotTest(unittest.TestCase):
             engine._data_snapshot()
         self.assertEqual(len(coll.find_calls), 1)
         self.assertEqual(len(coll.count_filters), 1)
+        # 来源 distinct 同样只发生一次：缓存住的是整份快照，不是拆开缓存。
+        self.assertEqual(len(coll.distinct_calls), 1)
 
     def test_snapshot_none_when_collection_unavailable(self):
         # 这里不能用 _snapshot() 助手：它内部会再 patch 一次 _coll，把外层替身遮住。
@@ -194,7 +283,7 @@ class DataSnapshotTest(unittest.TestCase):
 
     def test_snapshot_empty_universe_is_zero_snapshot_without_query(self):
         # 空池时 `$in: []` 一定匹配不到文档：直接给全零结构（而不是 None），
-        # 也不该为了一个必然为空的查询去碰库。
+        # 也不该为了一个必然为空的查询去碰库（连 distinct 也不做）。
         coll_mock = mock.Mock()
         with mock.patch("backend.engine.bar_store._coll", coll_mock):
             snap = _engine(universe=[])._data_snapshot()
@@ -204,7 +293,13 @@ class DataSnapshotTest(unittest.TestCase):
             "codes": 0,
             "window": {"start": "2024-01-01", "end": "2024-02-01"},
             "scope": "window",
+            "sources": [],
+            "mixed": False,
         })
+        # ⑤ 空 universe：sources == []、mixed False，且一次库都不碰（不调用 _coll）。
+        self.assertEqual(snap["sources"], [])
+        self.assertFalse(snap["mixed"])
+        self.assertIsInstance(snap["mixed"], bool)
         self.assertFalse(coll_mock.called)
 
     def test_metrics_carry_snapshot_without_breaking_existing_keys(self):

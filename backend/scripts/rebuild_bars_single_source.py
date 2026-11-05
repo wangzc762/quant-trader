@@ -41,6 +41,10 @@
 4. 写入前必须拿到来源标记（`df.attrs["source"]` 或回读到的 `stored_src`）；
    拿不到就拒绝写入 —— 来源不明等于复权口径不明。
 5. 任何一只标的失败都不中断其余标的，最后按「有失败=1」汇总退出码。
+6. `--purge` 真正删除之前先过库名守卫（`backend/scripts/_safety.py`）：当前库是
+   生产库（默认 `quant_trader`，可用 `QT_PRODUCTION_DB_NAMES` 覆盖）时必须显式
+   给 `--allow-prod`，否则打一行 `错误：…` 并退出 2 —— 不删、不取数。`--dry-run`
+   与只读探测（没有 `--purge`）不触发守卫。
 
 与 `_fetch_daily_bars_extended` 的约定
 --------------------------------------
@@ -63,7 +67,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 from backend.engine import bar_store
-from backend.scripts import backfill_stock_bars
+from backend.scripts import _safety, backfill_stock_bars
 
 logger = logging.getLogger("rebuild_bars_single_source")
 
@@ -435,7 +439,77 @@ def summarize(results):
     return summary
 
 
-# ── ④ 编排 ──────────────────────────────────────────────────────────────────
+# ── ④ 库名守卫：purge 之前必须确认动的不是生产库 ────────────────────────────
+
+class PurgeRefused(RuntimeError):
+    """`--purge` 前的库名守卫拒绝执行（生产库未放行 / 无法确认库名）。
+
+    单独成一种异常，是为了让 CLI 能把它转成一行「错误：…」+ 退出码 2，
+    而不是把栈打到用户脸上。
+    """
+
+
+def _current_db_name():
+    """当前进程实际会连的库名；没有可用连接时返回 None。
+
+    这里**必须惰性 import `backend.db`**：本模块要能在没有 pymongo / 没有
+    Mongo 的机器上被 import 跑单测，模块顶层不能碰连接层。
+
+    `get_db()` 抛出异常时**不吞**，由 :func:`_ensure_purge_allowed` 按
+    「无法确认库名」处理（fail closed，宁可不删）—— 这正是 2026-11-05
+    事故的教训：宁可拒绝，也不能在「以为连的是临时库」时删数据。
+    """
+    from backend.db import get_db
+
+    db = get_db()
+    if db is None:
+        return None
+    name = getattr(db, "name", None)
+    if not isinstance(name, str):
+        return None
+    return name.strip() or None
+
+
+def _ensure_purge_allowed(allow_prod=False, *, name_fn=None):
+    """`--purge` 真正删除任何数据之前的守卫；拒绝时抛 :class:`PurgeRefused`。
+
+    参数
+    ----
+    allow_prod : 对应 CLI 的 `--allow-prod`；只有确认「这次真的要在生产上删」
+        才为真。
+    name_fn : 测试注入点，默认 :func:`_current_db_name`。
+
+    行为
+    ----
+    - 拿到生产库名且 ``allow_prod`` 不是 True → 抛 ``PurgeRefused``（不碰库）；
+    - 拿到非生产库名 → 放行；
+    - 拿不到库名（``get_db()`` 返回 None，常见于本机没有 Mongo）→ 记一行
+      warning 后按非生产处理：没有连接时 `bar_store.purge` 本来也删不掉东西；
+    - 取名本身抛异常 → 无法确定目标是谁，按失败处理（fail closed）。
+
+    只在 ``run_rebuild`` 的 ``mode == "purge"`` 分支调用，所以 `--dry-run`
+    与只读探测既不会触发它，也不会因为守卫去连库。
+    """
+    fn = name_fn if name_fn is not None else _current_db_name
+    try:
+        name = fn()
+    except Exception as exc:                              # 取库名失败 = 目标不明
+        raise PurgeRefused(
+            f"无法确认当前库名（{exc}），拒绝执行 purge") from exc
+    if not name:
+        logger.warning(
+            "拿不到当前库名（可能没有可用的 Mongo 连接），按非生产库处理；"
+            "没有连接时 purge 不会删除任何数据")
+        return None
+    try:
+        _safety.require_scratch_db(name, allow_prod=allow_prod)
+    except RuntimeError as exc:
+        raise PurgeRefused(
+            f"{exc}；确认要在生产库上重建请显式加 --allow-prod") from exc
+    return name
+
+
+# ── ⑤ 编排 ──────────────────────────────────────────────────────────────────
 
 def _base_result(code, action, status, *, before=None, reasons=(), start=None,
                  end=None):
@@ -559,7 +633,7 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
                 instrument_type=DEFAULT_INSTRUMENT_TYPE, purge=False,
                 dry_run=False, workers=1, min_bars=None,
                 coverage_fn=None, sources_fn=None, fetch_fn=None,
-                probe_fn=None, inception_probe=True):
+                probe_fn=None, inception_probe=True, allow_prod=False):
     """跑完整流程，返回可直接 json.dump 的报告。
 
     ``mode`` 有三个值：
@@ -569,6 +643,11 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
     - ``"purge"``：真正重建。
 
     `dry_run` 优先于 `purge`：两个都给（CLI 允许这么写）时按 dry_run 处理。
+
+    执行顺序是「参数校验 → 读计划 → 库名守卫 → purge/取数」：只有
+    ``mode == "purge"`` 才过守卫，``dry_run`` / ``probe`` 不会触发它、也不会
+    为它连库。当前库是生产库而 ``allow_prod`` 不是 True 时，在任何删除动作
+    之前抛 :class:`PurgeRefused`，CLI 把它转成「错误：…」+ 退出码 2。
     """
     valid, invalid = backfill_stock_bars._normalize_codes(codes or [])
     end_day = _norm_day(end) or date.today().strftime(_DATE_FMT)
@@ -596,6 +675,7 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
         "instrument_type": instrument_type,
         "purge": bool(purge) and not dry_run,
         "dry_run": bool(dry_run),
+        "allow_prod": bool(allow_prod),
         "min_bars": floor,
         "codes": list(valid),
         "invalid_codes": list(invalid),
@@ -605,6 +685,11 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
 
     plan = plan_rebuild(valid, start_day, end_day, coverage_fn=coverage_fn,
                         min_bars=floor, sources_fn=sources_fn)
+
+    # 守卫：删任何东西之前先确认目标不是生产库。放在计划之后、purge 之前 ——
+    # 计划只读 coverage，不删数据；dry_run / probe 根本不会走到这里。
+    if mode == "purge":
+        _ensure_purge_allowed(allow_prod)
 
     if mode != "purge":
         for entry in plan:
@@ -637,7 +722,7 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
     return report
 
 
-# ── ⑤ CLI ───────────────────────────────────────────────────────────────────
+# ── ⑥ CLI ───────────────────────────────────────────────────────────────────
 
 def _print_report(report, stream=None):
     """把报告打成人读得懂的样子（完整结构走 --json）。"""
@@ -725,6 +810,10 @@ def _build_parser():
                         help="只打印计划：不删、不写、不联网（优先于 --purge）")
     parser.add_argument("--purge", action="store_true",
                         help="允许删除该标的的现有序列（必须显式给出）")
+    parser.add_argument("--allow-prod", action="store_true",
+                        help=("允许对生产库执行 purge 重建；不加则生产库直接报错"
+                              "（默认生产库名 quant_trader，可用 "
+                              "QT_PRODUCTION_DB_NAMES 覆盖）"))
     parser.add_argument("--workers", type=int, default=1,
                         help="并发线程数，默认 1（顺序执行）")
     parser.add_argument("--json", metavar="PATH", default=None,
@@ -774,7 +863,12 @@ def main(argv=None):
             workers=args.workers,
             min_bars=args.min_bars,
             inception_probe=not args.no_inception_probe,
+            allow_prod=args.allow_prod,
         )
+    except PurgeRefused as exc:
+        # 守卫拒绝：一行人话 + 退出码 2，不删任何东西，也不打栈
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         parser.error(str(exc))          # 退出码 2：参数层面的问题
     except Exception as exc:            # pragma: no cover - 库/网络整体不可用

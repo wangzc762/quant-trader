@@ -1,6 +1,6 @@
 """`backend/scripts/source_mix_audit` 的单元测试（全假数据，不联网、不连库）。
 
-覆盖四层：
+覆盖五层：
 
 1. `source_segments` / `switch_points`：单源、两源、三源、正负跳变、缺 src、
    乱序日期、重复日期、脏日期、缺 close；
@@ -8,7 +8,11 @@
    `min-jump` 含端点且丢弃 None；
 3. `to_csv` / `build_payload`：列顺序、排序（None 最后）、CSV 里的空格子；
 4. `load_rows` 与 CLI：一次 `find` + 投影、空结果不当错误、Mongo 不可用
-   → 退出码 2 且不抛栈、`--json`/`--csv`/`--quiet`、参数/文件错误 → 2。
+   → 退出码 2 且不抛栈、`--json`/`--csv`/`--quiet`、参数/文件错误 → 2；
+5. 2026-11 恢复流水线的新增参数：`--pool-file` 取交集、`--repair-out` 只写
+   混源且按字典序、空结果写 0 字节、父目录自动创建、写失败 → 2，
+   `mix_count` 对 `sources` 缺键/空值/单源的口径，以及**不传新参数时
+   stdout 与 JSON 与改造前逐字节相同**（金标钉死）。
 
 库/网络边界只有两个，测试各打一次桩：
 
@@ -422,6 +426,165 @@ class PayloadTest(unittest.TestCase):
         ])
 
 
+# ── 池过滤 / 混源计数 / 重建清单 ────────────────────────────────────────────
+
+class PoolFilterTest(unittest.TestCase):
+    """`--pool-file` 的核心：只做减法（交集），池里多出来的代码不凭空出现。"""
+
+    def _rows(self):
+        return [
+            {"code": "300760", "sources": ["tx", "em"]},
+            {"code": "000001", "sources": ["em"]},
+            {"code": "600000", "sources": []},
+        ]
+
+    def test_keeps_only_intersection_in_row_order(self):
+        kept = audit.filter_by_pool(self._rows(),
+                                    ["600000", "300760", "999999"])
+
+        self.assertEqual([row["code"] for row in kept], ["300760", "600000"])
+
+    def test_pool_codes_absent_from_rows_add_nothing(self):
+        self.assertEqual(audit.filter_by_pool(self._rows(),
+                                              ["999999", "123456"]), [])
+
+    def test_empty_pool_or_empty_rows(self):
+        self.assertEqual(audit.filter_by_pool(self._rows(), []), [])
+        self.assertEqual(audit.filter_by_pool([], ["300760"]), [])
+        self.assertEqual(audit.filter_by_pool(None, ["300760"]), [])
+
+    def test_blank_pool_entries_and_non_mapping_rows_are_skipped(self):
+        rows = self._rows() + [None, "300760", 3, {"no_code": 1}]
+        kept = audit.filter_by_pool(rows, ["300760", "", None, "  "])
+
+        self.assertEqual([row["code"] for row in kept], ["300760"])
+
+    def test_codes_are_compared_after_strip(self):
+        rows = [{"code": " 300760 "}]
+        self.assertEqual(audit.filter_by_pool(rows, ["300760"]), rows)
+
+
+class MixCountTest(unittest.TestCase):
+    """`mix_count` 的口径：来源数 >1 才算混源（事故当天 252/775 的口径）。"""
+
+    def test_counts_rows_with_two_or_more_sources(self):
+        rows = [
+            {"code": "300760", "sources": ["tx", "em"]},
+            {"code": "600519", "sources": ["tx", "em", "bs"]},
+            {"code": "000001", "sources": ["em"]},
+        ]
+        self.assertEqual(audit.mix_count(rows), 2)
+
+    def test_missing_key_none_and_empty_are_not_mixed(self):
+        rows = [
+            {"code": "600000"},                          # 缺 sources 键
+            {"code": "600001", "sources": None},
+            {"code": "600002", "sources": []},
+            {"code": "600003", "sources": ""},
+            {"code": "600004", "sources": "   "},
+            {"code": "600005", "sources": ["  ", None]},
+            {"code": "600006", "sources": ["em"]},       # 单源
+            {"code": "600007", "sources": "em"},         # 裸字符串单源
+        ]
+        self.assertEqual(audit.mix_count(rows), 0)
+
+    def test_duplicate_sources_count_as_one(self):
+        # `["tx", "tx"]` 不是混源：否则单源票会被写进重建清单，白跑一次重建。
+        self.assertEqual(audit.mix_count([{"sources": ["tx", "tx"]}]), 0)
+        self.assertEqual(
+            audit.mix_count([{"sources": ["tx", " em ", "em"]}]), 1)
+        self.assertEqual(audit.mix_count([{"sources": "tx/em"}]), 1)
+
+    def test_non_mapping_and_odd_values_are_ignored(self):
+        rows = [None, "300760", 7, {"sources": 3}]
+        self.assertEqual(audit.mix_count(rows), 0)
+
+    def test_empty_inputs(self):
+        self.assertEqual(audit.mix_count([]), 0)
+        self.assertEqual(audit.mix_count(None), 0)
+
+    def test_matches_repair_list_length(self):
+        items = [
+            {"code": "300760", "sources": ["tx", "em"]},
+            {"code": "000001", "sources": ["em"]},
+            {"code": "600519", "sources": ["tx", "em"]},
+        ]
+        self.assertEqual(audit.mix_count(items),
+                         len(audit.repair_codes(items)))
+
+
+class RepairListTest(unittest.TestCase):
+    """`write_repair_list`：只写混源、字典序、`\\n` 结尾、空结果 0 字节。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def _mixed(self, code, sources=("tx", "em")):
+        return {"code": code, "sources": list(sources)}
+
+    def test_writes_only_mixed_codes_in_lexicographic_order(self):
+        rows = [
+            self._mixed("600519"),
+            {"code": "000001", "sources": ["em"]},
+            self._mixed("300760"),
+            {"code": "600000", "sources": []},
+        ]
+        path = os.path.join(self.dir, "repair.txt")
+        written = audit.write_repair_list(path, rows)
+
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.assertEqual(written, 2)
+        self.assertEqual(raw, b"300760\n600519\n")
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "不能带 BOM")
+        self.assertNotIn(b"\r", raw, "不能是 CRLF")
+        self.assertTrue(raw.endswith(b"\n"))
+
+    def test_empty_result_creates_zero_byte_file(self):
+        path = os.path.join(self.dir, "repair.txt")
+        written = audit.write_repair_list(
+            path, [{"code": "000001", "sources": ["em"]}])
+
+        self.assertEqual(written, 0)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(os.path.getsize(path), 0)
+
+    def test_parent_directories_are_created(self):
+        path = os.path.join(self.dir, "logs", "2026-11", "repair.txt")
+        written = audit.write_repair_list(path, [self._mixed("300760")])
+
+        self.assertEqual(written, 1)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"300760\n")
+
+    def test_rewrite_truncates_previous_content(self):
+        path = os.path.join(self.dir, "repair.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("600519\n000001\n")
+
+        written = audit.write_repair_list(path, [self._mixed("300760")])
+
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"300760\n")
+        self.assertEqual(written, 1)
+
+    def test_repair_codes_dedupes_and_sorts(self):
+        rows = [self._mixed("600519"), self._mixed("300760"),
+                self._mixed("300760"), {"code": "000001", "sources": ["em"]}]
+        self.assertEqual(audit.repair_codes(rows), ["300760", "600519"])
+        self.assertEqual(audit.repair_codes([]), [])
+
+    def test_write_failure_raises_oserror(self):
+        # 目标是个已存在的目录：建目录成功、open 必失败（POSIX
+        # IsADirectoryError / Windows PermissionError，都是 OSError）。
+        path = os.path.join(self.dir, "a_directory")
+        os.makedirs(path)
+        with self.assertRaises(OSError):
+            audit.write_repair_list(path, [self._mixed("300760")])
+
+
 # ── 唯一的库读取入口 ────────────────────────────────────────────────────────
 
 class LoadRowsTest(unittest.TestCase):
@@ -536,6 +699,34 @@ class SourceMixCliTest(unittest.TestCase):
         with ctx, redirect_stdout(out), redirect_stderr(err):
             code = audit.main(argv)
         return code, out.getvalue(), err.getvalue()
+
+    def _write_pool(self, text, name="pool.txt"):
+        """池文件与 `--codes-file` 同一套格式（BOM 也要能读）。"""
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8-sig", newline="\n") as fh:
+            fh.write(text)
+        return path
+
+    def _repair_rows(self):
+        """600519 / 300760 都是混源，但 600519 跳变更大（报表排第一）。
+
+        用来钉住「重建清单是字典序，不是报表的跳变降序」：300760 必须排在
+        600519 前面。
+        """
+        return {
+            "300760": [
+                {"date": "2026-10-23", "src": "tx", "close": 100.0},
+                {"date": "2026-10-26", "src": "em", "close": 103.63},
+            ],
+            "600519": [
+                {"date": "2026-10-23", "src": "tx", "close": 1500.0},
+                {"date": "2026-10-26", "src": "em", "close": 1600.0},
+            ],
+            "000001": [
+                {"date": "2026-10-23", "src": "em", "close": 10.0},
+                {"date": "2026-10-26", "src": "em", "close": 10.2},
+            ],
+        }
 
     def test_stdout_table_and_summary(self):
         rc, out, _err = self._run(["--codes-file", self.codes],
@@ -675,6 +866,245 @@ class SourceMixCliTest(unittest.TestCase):
         self.assertEqual(out,
                          "混源 1 只 / 单源 2 只 / 最大跳变 3.63%（300760）\n")
 
+    # ── --pool-file / --repair-out（2026-11 恢复流水线） ────────────────────
+
+    def test_pool_file_keeps_only_intersection(self):
+        # 池里 "1" 是 Excel 吃掉前导零的写法（补成 000001），999999 不在
+        # --codes-file 里：交集里没有它，不查也不报。
+        pool = self._write_pool("# 灾后池\n1\n300760\n\n999999\n")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--pool-file", pool],
+            rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "code 段数 源 最大跳变% 切换点数")
+        self.assertEqual(lines[1], "300760 2 tx/em 3.63 1")
+        self.assertEqual(lines[2], "000001 1 em - 0")
+        self.assertEqual([line.split()[0] for line in lines[1:3]],
+                         ["300760", "000001"])
+        self.assertNotIn("600000", out, "池外代码不能被带进报表")
+        self.assertEqual(lines[3], "")
+        self.assertEqual(lines[4],
+                         "混源 1 只 / 单源 1 只 / 最大跳变 3.63%（300760）")
+        self.assertEqual(lines[5], "混源 1 只 / 单源 1 只")
+        self.assertEqual(len(lines), 6)
+
+    def test_pool_file_missing_exits_two_before_query(self):
+        missing = os.path.join(self.dir, "no_such_pool.txt")
+        with mock.patch.object(audit, "load_rows") as loader:
+            rc, out, err = self._run(
+                ["--codes-file", self.codes, "--pool-file", missing])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--pool-file", err)
+        self.assertIn(missing, err)
+        self.assertNotIn("Traceback", err)
+        loader.assert_not_called()
+
+    def test_pool_file_without_valid_codes_exits_two_before_query(self):
+        pool = self._write_pool("# 只有注释\n\n abc \n")
+        with mock.patch.object(audit, "load_rows") as loader:
+            rc, out, err = self._run(
+                ["--codes-file", self.codes, "--pool-file", pool])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("没有任何有效代码", err)
+        loader.assert_not_called()
+
+    def test_pool_file_without_intersection_exits_two(self):
+        pool = self._write_pool("600519\n")
+        rc, out, err = self._run(
+            ["--codes-file", self.codes, "--pool-file", pool],
+            rows=self._mapping())
+
+        self.assertEqual(rc, 2, "池与清单没有交集是参数错，不是「没有混源」")
+        self.assertEqual(out, "", "没有可审的代码时 stdout 不能有半张表")
+        self.assertIn("[fatal]", err)
+        self.assertIn("没有交集", err)
+
+    def test_repair_out_writes_mixed_codes_in_lexicographic_order(self):
+        self._write("600519\n300760\n000001\n")
+        path = os.path.join(self.dir, "rebuild.txt")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--repair-out", path],
+            rows=self._repair_rows())
+
+        self.assertEqual(rc, 0)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.assertEqual(raw, b"300760\n600519\n",
+                         "清单是字典序，不是报表的最大跳变降序")
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r", raw)
+        lines = out.splitlines()
+        self.assertEqual([line.split()[0] for line in lines[1:4]],
+                         ["600519", "300760", "000001"],
+                         "stdout 仍按最大跳变降序")
+        self.assertEqual(lines[-1],
+                         f"混源 2 只 / 单源 1 只（已写入 {path}）")
+
+    def test_repair_out_empty_writes_zero_byte_file_and_note(self):
+        self._write("000001\n600000\n")
+        path = os.path.join(self.dir, "rebuild.txt")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--repair-out", path],
+            rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(path), "没有混源也要写（空）文件")
+        self.assertEqual(os.path.getsize(path), 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[-2], "混源 0 只 / 单源 2 只 / 最大跳变 -")
+        self.assertEqual(
+            lines[-1],
+            f"混源 0 只 / 单源 2 只（没有混源代码，已写入空文件 {path}）")
+
+    def test_repair_out_creates_missing_parent_directories(self):
+        path = os.path.join(self.dir, "logs", "2026-11", "rebuild.txt")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--repair-out", path],
+            rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.isdir(os.path.dirname(path)))
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"300760\n")
+        self.assertEqual(out.splitlines()[-1],
+                         f"混源 1 只 / 单源 2 只（已写入 {path}）")
+
+    def test_repair_out_write_failure_exits_two(self):
+        path = os.path.join(self.dir, "rebuild.txt")
+        with mock.patch.object(audit, "write_repair_list",
+                               side_effect=OSError("disk full")):
+            rc, out, err = self._run(
+                ["--codes-file", self.codes, "--repair-out", path],
+                rows=self._mapping())
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "", "写失败时 stdout 不能有半张表")
+        self.assertIn("[fatal]", err)
+        self.assertIn("--repair-out", err)
+        self.assertIn("disk full", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_repair_out_pointing_at_directory_exits_two_before_query(self):
+        with mock.patch.object(audit, "load_rows") as loader:
+            rc, out, err = self._run(
+                ["--codes-file", self.codes, "--repair-out", self.dir])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--repair-out", err)
+        self.assertIn("目录", err)
+        loader.assert_not_called()
+
+    def test_pool_and_repair_out_together(self):
+        pool = self._write_pool("# 灾后池\n300760\n000001\n")
+        repair = os.path.join(self.dir, "logs", "rebuild.txt")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--pool-file", pool,
+             "--repair-out", repair], rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        with open(repair, "rb") as fh:
+            self.assertEqual(fh.read(), b"300760\n", "池外的混源不能进清单")
+        self.assertEqual(out.splitlines()[-1],
+                         f"混源 1 只 / 单源 1 只（已写入 {repair}）")
+
+    def test_quiet_with_repair_out_still_prints_footer(self):
+        path = os.path.join(self.dir, "rebuild.txt")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--quiet", "--repair-out", path],
+            rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out,
+                         "混源 1 只 / 单源 2 只 / 最大跳变 3.63%（300760）\n"
+                         f"混源 1 只 / 单源 2 只（已写入 {path}）\n")
+
+    def test_json_mix_count_appears_only_in_new_mode(self):
+        legacy = os.path.join(self.dir, "legacy.json")
+        pool = self._write_pool("300760\n000001\n600000\n")
+        modern = os.path.join(self.dir, "modern.json")
+        repair = os.path.join(self.dir, "rebuild.txt")
+
+        rc, _out, _err = self._run(
+            ["--codes-file", self.codes, "--json", legacy], rows=self._mapping())
+        self.assertEqual(rc, 0)
+        rc, _out, _err = self._run(
+            ["--codes-file", self.codes, "--json", modern, "--pool-file", pool],
+            rows=self._mapping())
+        self.assertEqual(rc, 0)
+        with_repair = os.path.join(self.dir, "repair.json")
+        rc, _out, _err = self._run(
+            ["--codes-file", self.codes, "--json", with_repair,
+             "--repair-out", repair], rows=self._mapping())
+        self.assertEqual(rc, 0)
+
+        with open(legacy, "rb") as fh:
+            old = json.loads(fh.read().decode("utf-8"))
+        with open(modern, "rb") as fh:
+            new = json.loads(fh.read().decode("utf-8"))
+        with open(with_repair, "rb") as fh:
+            repaired = json.loads(fh.read().decode("utf-8"))
+
+        self.assertNotIn("mix_count", old, "不传新参数时 JSON 不能多键")
+        self.assertEqual(new["mix_count"], 1)
+        self.assertEqual(repaired["mix_count"], 1)
+        self.assertEqual(repaired["mix_count"],
+                         len(audit.repair_codes(repaired["rows"])),
+                         "mix_count 必须与重建清单条数一致")
+
+    def test_legacy_stdout_and_json_are_byte_identical(self):
+        """不传新参数：stdout 与 JSON 与改造前**逐字节**相同（金标）。
+
+        这条是向后兼容的闸门：`mix_count` 与末尾那行计数都不许在这里出现，
+        否则已经在 diff 这两份产物的脚本会莫名多一行/多一个键。
+        """
+        path = os.path.join(self.dir, "out.json")
+        rc, out, _err = self._run(
+            ["--codes-file", self.codes, "--json", path], rows=self._mapping())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out,
+                         "code 段数 源 最大跳变% 切换点数\n"
+                         "300760 2 tx/em 3.63 1\n"
+                         "000001 1 em - 0\n"
+                         "600000 0 - - 0\n"
+                         "\n"
+                         "混源 1 只 / 单源 2 只 / 最大跳变 3.63%（300760）\n")
+
+        expected = {
+            "min_jump_pct": 1.0,
+            "codes_file": self.codes,
+            "n_codes": 3,
+            "mixed": 1,
+            "pure": 2,
+            "max": {"code": "300760", "max_jump_pct": 3.63},
+            "rows": [
+                {"code": "300760", "pure": False, "n_segments": 2,
+                 "sources": ["tx", "em"], "max_jump_pct": 3.63,
+                 "n_switches": 1,
+                 "switches": [{"date": "2026-10-26", "from_src": "tx",
+                               "to_src": "em", "prev_close": 100.0,
+                               "next_close": 103.63, "jump_pct": 3.63}]},
+                {"code": "000001", "pure": True, "n_segments": 1,
+                 "sources": ["em"], "max_jump_pct": None, "n_switches": 0,
+                 "switches": []},
+                {"code": "600000", "pure": True, "n_segments": 0,
+                 "sources": [], "max_jump_pct": None, "n_switches": 0,
+                 "switches": []},
+            ],
+        }
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        self.assertEqual(raw.decode("utf-8"),
+                         json.dumps(expected, ensure_ascii=False, indent=2)
+                         + "\n")
+
     def test_empty_codes_file_exits_two(self):
         self._write("# 只有注释\n\n   \n")
         rc, out, err = self._run(["--codes-file", self.codes])
@@ -754,7 +1184,7 @@ class SourceMixCliTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         text = out.getvalue()
         for flag in ("--codes-file", "--min-jump", "--json", "--csv",
-                     "--quiet"):
+                     "--quiet", "--pool-file", "--repair-out"):
             self.assertIn(flag, text)
 
 
