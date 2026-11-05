@@ -1033,6 +1033,14 @@ def news_quality_section(docs) -> dict:
     return section
 
 
+def _news_int(value) -> int:
+    """展示用整数：``None`` / 脏值打 0（结构化键里仍保留原始归一结果）。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def format_news_quality(section) -> str:
     """把 ``news_quality_section`` 的结果渲染成日报正文里的一行（纯函数）。
 
@@ -1051,12 +1059,12 @@ def format_news_quality(section) -> str:
         return f"新闻研判质量（近 {days} 天）：近 {days} 天没有选股记录"
 
     text = (
-        f"新闻研判质量（近 {days} 天）：运行 {int(data['runs'])} 次，"
-        f"共 {int(data['batches'])} 批，"
-        f"覆盖 {int(data['scored'])}/{int(data['batch_total'])}"
+        f"新闻研判质量（近 {days} 天）：运行 {_news_int(data.get('runs'))} 次，"
+        f"共 {_news_int(data.get('batches'))} 批，"
+        f"覆盖 {_news_int(data.get('scored'))}/{_news_int(data.get('batch_total'))}"
         f"（{_news_pct_text(data.get('coverage_pct'))}），"
-        f"解析失败 {int(data['parse_failed_batches'])} 批，"
-        f"调用失败 {int(data['call_failed_batches'])} 次，"
+        f"解析失败 {_news_int(data.get('parse_failed_batches'))} 批，"
+        f"调用失败 {_news_int(data.get('call_failed_batches'))} 次，"
         f"墙钟 p50 {_news_wall_text(data.get('wall_p50'))}")
     alert = data.get("alert")
     if isinstance(alert, str) and alert.strip():
