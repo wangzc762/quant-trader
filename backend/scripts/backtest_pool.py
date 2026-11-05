@@ -8,9 +8,12 @@
 
 本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
 `BacktestEngine(config)` → `run(task_id)` → 写
-`{"config", "config_echo", "metrics", "orders", "nav_curve", "cache_stats",
-"metrics_cache_stats", "metrics_preload", "cache_stats_before_reset"}`。回测逻辑
-一律不在这里实现，真正的引擎是 `backend/engine/backtest.py`。
+`{"config", "config_echo", "metrics", "snapshot_window", "orders", "nav_curve",
+"cache_stats", "metrics_cache_stats", "metrics_preload",
+"cache_stats_before_reset"}`。`snapshot_window` 是
+`metrics["data_snapshot"]["window"]` 的顶层副本（`{"start", "end"}`，没有/不合法
+时为 `null`）：按窗口归档产物时不用先拆 metrics，旧产物也能照读。回测逻辑一律
+不在这里实现，真正的引擎是 `backend/engine/backtest.py`。
 
 `config_echo` 是「用户要什么 / 引擎实际收到什么」的对照块：`universe_size` 是去重
 后送进引擎的只数，`*_requested` 是 CLI 原值，其余是写进 config 的实际值。它存在
@@ -802,24 +805,61 @@ def _snapshot_int(value) -> str:
     return str(value)
 
 
+def _snapshot_window(metrics) -> dict[str, str] | None:
+    """取快照的窗口区间：合法就返回 `{"start": ..., "end": ...}`，否则 None。
+
+    `data_snapshot["window"]` 是引擎的新口径（窗口内最大 `updated_at` + 窗口内
+    行数，配合 `"scope": "window"`）；老结果文件里没有这个键。控制台那一行和
+    `--out` 的 `snapshot_window` 共用这一份校验，两边对「什么算合法窗口」的判断
+    才不会漂移。
+
+    合法 = `data_snapshot` 是 dict、`window` 是 dict、`start`/`end` 都是非空字符串。
+    其余（缺 `window`、`window` 不是 dict、缺一边、数字/日期对象、空串）一律
+    None，由调用方退回旧口径 —— 兼容旧产物，也不让一个脏字段把整份产物写坏。
+    """
+    snap = metrics.get("data_snapshot") if isinstance(metrics, dict) else None
+    if not isinstance(snap, dict):
+        return None
+    window = snap.get("window")
+    if not isinstance(window, dict):
+        return None
+    start = window.get("start")
+    end = window.get("end")
+    if not isinstance(start, str) or not isinstance(end, str):
+        return None
+    if not start.strip() or not end.strip():
+        # 空串比缺键更糟：拼进去会得到「..」这种读不出区间的东西。
+        return None
+    return {"start": start, "end": end}
+
+
 def format_data_snapshot(metrics) -> str:
-    """数据版本快照的单行文本，例如：
+    """数据版本快照的单行文本。带窗口（引擎新口径）：
+
+    `数据快照：2023-11-05 12:00:00（2023-11-01..2024-10-31；126913 行 / 297 只）`
+
+    不带窗口（旧产物，向后兼容）：
 
     `数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只`
 
-    `metrics["data_snapshot"]` 由引擎写入（`max_updated_at`/`docs`/`codes`），
-    回答的是「这次读数用的 K 线是哪一版」。同一配置在不同数据版本下会给出
-    不同收益（11-04 当天实测 y1a 从 +16.51% 变 +8.24%），没有这一行事后就
-    无法解释差异。缺键 / None / 脏值写「未知」，不猜。
+    `metrics["data_snapshot"]` 由引擎写入（`max_updated_at`/`docs`/`codes`/
+    `window`/`scope`），回答的是「这次读数用的 K 线是哪一版」。同一配置在不同
+    数据版本下会给出不同收益（11-04 当天实测 y1a 从 +16.51% 变 +8.24%），没有
+    这一行事后就无法解释差异。缺键 / None / 脏值写「未知」，不猜；窗口走
+    `_snapshot_window()`，不合法就整行退回旧格式，不写半截区间也不抛异常。
     """
     snap = metrics.get("data_snapshot") if isinstance(metrics, dict) else None
     if not isinstance(snap, dict):
         return "数据快照：未知"
     updated = snap.get("max_updated_at")
     updated_text = str(updated)[:19] if updated else "未知"
-    return (f"数据快照：{updated_text} / "
-            f"{_snapshot_int(snap.get('docs'))} 行 / "
-            f"{_snapshot_int(snap.get('codes'))} 只")
+    counts = (f"{_snapshot_int(snap.get('docs'))} 行 / "
+              f"{_snapshot_int(snap.get('codes'))} 只")
+    window = _snapshot_window(metrics)
+    if window is None:
+        return f"数据快照：{updated_text} / {counts}"
+    return (f"数据快照：{updated_text}"
+            f"（{window['start']}..{window['end']}；{counts}）")
 
 
 # ── 引擎调用点 ──────────────────────────────────────────────────────────────
@@ -1146,10 +1186,14 @@ def main(argv: list[str] | None = None) -> int:
 
     stats = _read_cache_stats()
     metrics_stats = _read_metrics_cache_stats()
+    metrics = result.get("metrics")
     # `config_echo` 紧挨着 `config` 落盘：对照「我送的」与「引擎回的」时不用翻文件。
     payload = {"config": result.get("config"), "config_echo": config_echo}
-    payload.update({key: result.get(key)
-                    for key in ("metrics", "orders", "nav_curve")})
+    payload["metrics"] = metrics
+    # `snapshot_window` 紧跟 `metrics`：窗口口径与快照同源，挨着读省得回头翻；
+    # 旧产物没有窗口就写 null，键恒定存在，下游不用先判断产物版本。
+    payload["snapshot_window"] = _snapshot_window(metrics)
+    payload.update({key: result.get(key) for key in ("orders", "nav_curve")})
     payload["cache_stats"] = _normalize_cache_stats(stats)
     payload["metrics_cache_stats"] = _normalize_metrics_cache_stats(metrics_stats)
     payload["metrics_preload"] = _normalize_metrics_preload(metrics_preload)
@@ -1179,7 +1223,6 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 1
 
-    metrics = result.get("metrics")
     print(summarize(metrics))
     # 只有显式请求了配额/排序才多打这一行；默认路径的 stdout 与改动前逐字节一致。
     if _show_config_echo(config_echo):

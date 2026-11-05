@@ -756,26 +756,51 @@ class BacktestEngine:
             return 0
 
     def _data_snapshot(self) -> dict | None:
-        """记录这轮回测读到的日线数据版本（只读、最多查一次、失败返回 None）。
+        """记录这轮回测读到的**窗口内**日线数据版本（只读、最多查一次、失败返回 None）。
 
         为什么需要它：2026-11-04 15:25 那次全量日线刷新重写了约 32 万条文档，
         同一窗口的同一条命令因此从 `+16.51%` 跑到 `+8.24%` —— 两次都「算对了」，
         差的是数据版本。回测读数不带数据快照，事后就无法回答「这个数是什么时候的
         库算出来的」，也没法判断两次对比是否同源。
 
-        `max_updated_at` 是库里该池最新的写入时间（最贴近「数据版本」的代理量），
-        `docs` 是池内文档总数（能看出有没有被大批删改）。任何异常都不影响回测
-        本身：拿不到就记 None，绝不让快照查询把一次回测拖失败。
+        `max_updated_at` 是窗口内文档的最新写入时间（最贴近「数据版本」的代理量），
+        `docs` 是窗口内文档总数（能看出有没有被大批删改）。
+
+        为什么是窗口内而不是全历史：查全历史时 `max(updated_at)` 是一个**全局**
+        游标 —— 2026-11-05 16:11 的定时任务刷新了 11-02..04 的日线（与实验窗口
+        无关），所有回测的 `data_snapshot` 跟着一起变，「同一份数据跑两遍、前后
+        快照相同」这个判据当场失效。把 `date` 限制在 `[start_date, end_date]`
+        之后，只统计这轮回测真正会读到的文档：**窗口外的写入不改变该快照**，
+        窗口内被重写/增删才会变。`scope` 固定为 `"window"`、`window` 回显生效
+        区间，事后能确认这轮快照是按什么口径取的。
+
+        空池（universe 无有效代码）不查库，直接返回全零结构：`$in: []` 匹配不到
+        任何文档，这是唯一能「确认」的事实，记成 None 反而与「查询失败」混为一谈。
+
+        任何异常都不影响回测本身：拿不到就记 None，绝不让快照查询把一次回测拖失败。
         """
+        global _snapshot_db_missing
         if self._data_snapshot_cache is not None:
             return self._data_snapshot_cache
-        global _snapshot_db_missing
-        if _snapshot_db_missing:
-            return None
         codes = [str(c).strip() for c in self.universe if str(c).strip()]
         if not codes:
-            self._data_snapshot_cache = None
+            snapshot = {
+                "max_updated_at": None,
+                "docs": 0,
+                "codes": 0,
+                "window": {"start": self.start_date, "end": self.end_date},
+                "scope": "window",
+            }
+            self._data_snapshot_cache = snapshot
+            return snapshot
+        if _snapshot_db_missing:
             return None
+        # 窗口条件与 find_one / count_documents 共用同一份 match，避免两处口径漂移：
+        # daily_bars 的 date 是 "YYYY-MM-DD" 字符串，直接按字符串范围比较即可。
+        match = {
+            "code": {"$in": codes},
+            "date": {"$gte": self.start_date, "$lte": self.end_date},
+        }
         try:
             from backend.engine import bar_store
 
@@ -787,15 +812,17 @@ class BacktestEngine:
                 self._data_snapshot_cache = None
                 return None
             latest = coll.find_one(
-                {"code": {"$in": codes}},
+                match,
                 {"updated_at": 1, "_id": 0},
                 sort=[("updated_at", -1)],
             )
-            total = coll.count_documents({"code": {"$in": codes}})
+            total = coll.count_documents(match)
             snapshot = {
                 "max_updated_at": (latest or {}).get("updated_at"),
                 "docs": int(total),
                 "codes": len(codes),
+                "window": {"start": self.start_date, "end": self.end_date},
+                "scope": "window",
             }
         except Exception:  # noqa: BLE001 - 快照只是旁路信息
             snapshot = None

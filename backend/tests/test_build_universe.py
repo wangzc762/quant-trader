@@ -11,7 +11,8 @@
 
 口径上特意钉死的点：
 
-1. 3y / 1y 边界含端点（首根正好等于起点、699/700、229/230）；
+1. 3y / 1y 边界含端点（首根正好等于起点、699/700、229/230），且两档**互斥**：
+   够 3y 的不会落进 1y（`--tier 1y` 与 `--tier all` 在同一份数据上结果不同）；
 2. `--markets` 用的是 `market_of(code)` 前缀，**不是**行里的 `market` 字段；
 3. 上市日缺失保留并计数；`stock_meta` 读不到只跳过过滤，不影响出池；
 4. `limit` 在上市日过滤之后截断，且顺序稳定（-n, code）。
@@ -691,6 +692,13 @@ class BuildUniverseCliTest(unittest.TestCase):
             self.assertIn(flag, output)
         self.assertEqual(err, "")
 
+    def test_help_spells_out_mutually_exclusive_tiers(self):
+        """`--tier` 的 help 必须写清互斥语义，并点明 1y 不是「至少一年」。"""
+        code, output, _ = _run_cli(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("互斥", output)
+        self.assertIn("至少一年", output)
+
     def test_happy_path_writes_codes_and_json(self):
         """3y/stock + 上市日过滤：codes 顺序、JSON 结构、摘要行一次核对。"""
         code, output, err = self._run_with(
@@ -778,6 +786,39 @@ class BuildUniverseCliTest(unittest.TestCase):
             self.assertEqual(
                 [line for line in fh.read().splitlines()
                  if not line.startswith("#")], ["830799"])
+
+    def test_tier_1y_and_all_differ_on_the_same_rows(self):
+        """同一份数据：--tier 1y 只出「够 1y 不够 3y」的那只，--tier all 出全部。
+
+        这是「有 3 年数据的都归 3y、不会落进 1y」的回归证据：两个档位互斥，
+        换 `--tier` 必须换出一批不同的标的，而不是 1y ⊂ all 的同一批。
+        """
+        one_year_out = os.path.join(self.tmp, "codes_1y.txt")
+        all_out = os.path.join(self.tmp, "codes_all.txt")
+
+        def codes_of(path):
+            with open(path, encoding="utf-8") as fh:
+                return [line for line in fh.read().splitlines()
+                        if not line.startswith("#")]
+
+        code, output, _ = self._run_with(
+            ["--tier", "1y", "--markets", "stock", "--out", one_year_out])
+        self.assertEqual(code, 0)
+        code, all_output, _ = self._run_with(
+            ["--tier", "all", "--markets", "stock", "--out", all_out])
+        self.assertEqual(code, 0)
+
+        one_year = codes_of(one_year_out)
+        everything = codes_of(all_out)
+        self.assertEqual(one_year, ["830799"])        # 650 根：够 1y、不够 3y
+        self.assertEqual(everything,
+                         ["600519", "301234", "000858", "300750", "688981",
+                          "830799"])
+        self.assertNotEqual(one_year, everything)
+        self.assertNotIn("600519", one_year)          # 900 根的 3y 标的不在 1y 档
+        self.assertIn("600519", everything)
+        self.assertIn("池：1y/stock 1 只", output)
+        self.assertIn("池：all/stock 6 只", all_output)
 
     def test_markets_all_includes_etf_and_unknown(self):
         """--markets all 把 etf / unknown 也算进 counts。"""

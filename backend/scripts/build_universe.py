@@ -17,9 +17,18 @@
 **档位**（`classify_tier`，与 `universe_coverage.classify` 同一套「首根 + 根数」
 双条件，边界含端点）：
 
-- `3y`：首根 ≤ 2023-11-01 且根数 ≥ 700；
-- `1y`：首根 ≤ 2025-11-01 且根数 ≥ 230；
-- 其余 `none`；`--tier all` 不筛。
+档位是**互斥**的：每只标的只落一个档，`--tier` 三选一（`3y` / `1y` / `all`），
+不是「至少 N 年」的累进筛选。
+
+- `3y`：首根 ≤ 2023-11-01 **且** 根数 ≥ 700；
+- `1y`：首根 ≤ 2025-11-01 **且** 根数 ≥ 230；
+- 其余 `none`：两个档都不落，只有 `--tier all` 才收（`all` 不筛档位）。
+
+判定顺序先 `3y` 后 `1y`，所以有 3 年数据的标的归 `3y`、**不会**再落进 `1y`。
+`--tier 1y` 拿到的是「够 1y、但不够 3y」的那一批，它是 `1y` 档而不是
+「至少一年」—— `--tier 1y --markets stock` 只得到几只个股不是取数少了，
+是档位语义如此。要尽可能大的样本请用 `--tier all` + `--listed-before`：
+前者不筛档位，后者按上市日剔掉「窗口起点之后才上市」的标的。
 
 注意 `universe_coverage.MIN_BARS_1Y` 目前是 **200**，本脚本按需求口径用 **230**
 （1y 档严 30 根）。两者只在 200–229 根之间产生差异；要对齐改这一个常量即可。
@@ -81,6 +90,7 @@ logger = logging.getLogger(__name__)
 # 1 年同理 243，按需求口径取 230。首根日期是硬门槛：晚于窗口起点就意味着窗口
 # 头部有一段是空的，均线/回撤类指标在窗口初期的值都不可信；根数门槛抓的是
 # 「首根很早但中间有空洞」——`missing_ranges()` 看不见的那类。
+# 档位互斥：判定先 3y 后 1y，够 3y 的标的不会再落 1y。
 START_3Y = "2023-11-01"
 START_1Y = "2025-11-01"
 MIN_BARS_3Y = 700
@@ -173,6 +183,9 @@ def classify_tier(first, n, *, start_3y: str = START_3Y, start_1y: str = START_1
 
     两个条件缺一不可：首根 ≤ 窗口起点（否则窗口头部是空的）、根数 ≥ 阈值
     （否则中间有空洞）。边界取「≤ / ≥」（含端点）。`first` 无法识别直接 `none`。
+
+    档位互斥：先判 `3y` 再判 `1y`，落 `3y` 的不会再落 `1y` —— 返回 `1y` 只表示
+    「够 1y 但不够 3y」，不是「至少一年」。
     """
     day = _day(first)
     if day is None:
@@ -368,7 +381,7 @@ def select_pool(rows, markets=DEFAULT_MARKETS, tier=DEFAULT_TIER, limit: int = 0
     - `rows`：聚合行（`normalize_rows` 的输出即可，也接受带 `code/_id` 与
       `n/first` 的原始聚合文档）；
     - `markets`：字符串或市场序列（语义同 `parse_markets`）；
-    - `tier`：`3y` / `1y` / `all`；`all` 不筛档位；
+    - `tier`：`3y` / `1y` / `all`（互斥档位三选一；`all` 不筛档位）；
     - `limit`：截断到前 N 只，`0` = 不截断；
     - `listed_before`：上市日截止日（None = 不做上市日过滤）；
     - `list_dates`：`{code: "YYYY-MM-DD"}`，缺失的代码保留并计数。
@@ -637,8 +650,15 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=("示例：python -m backend.scripts.build_universe --tier 3y "
                 "--markets stock --json universe.json"),
     )
-    parser.add_argument("--tier", default=DEFAULT_TIER,
-                        help=f"覆盖档位：{'/'.join(TIER_VALUES)}（默认 {DEFAULT_TIER}）")
+    parser.add_argument(
+        "--tier", default=DEFAULT_TIER,
+        help=(f"覆盖档位（互斥，三选一）：{'/'.join(TIER_VALUES)}"
+              f"（默认 {DEFAULT_TIER}）。"
+              f"3y = 首根≤{START_3Y} 且根数≥{MIN_BARS_3Y}；"
+              f"1y = 首根≤{START_1Y} 且根数≥{MIN_BARS_1Y}；all = 不限。"
+              "档位互斥：够 3y 的标的归 3y，不会再落进 1y —— 所以 1y 不是"
+              "「至少一年」。"
+              "要尽可能大的样本请用 --tier all + --listed-before"))
     parser.add_argument("--markets", default=DEFAULT_MARKETS, metavar="LIST",
                         help=f"市场过滤，逗号多选：{'/'.join(MARKET_VALUES)}"
                              f"（stock = sh+sz+star+bj；默认 {DEFAULT_MARKETS}）")

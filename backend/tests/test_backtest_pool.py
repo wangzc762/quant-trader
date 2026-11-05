@@ -48,6 +48,11 @@ PRELOAD_LINE = "预载：codes=1 rows=726"
 ZERO_PRELOAD_RESULT = {"codes": 0, "rows": 0}
 ZERO_PRELOAD_LINE = "预载：codes=0 rows=0"
 SNAPSHOT_UNKNOWN = "数据快照：未知"
+# 旧产物（没有 window/scope）与引擎新口径（窗口内快照）的两行样例。
+SNAPSHOT_LEGACY_LINE = "数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只"
+SNAPSHOT_WINDOW = {"start": "2023-11-01", "end": "2024-10-31"}
+SNAPSHOT_WINDOW_LINE = ("数据快照：2023-11-05 12:00:00"
+                        "（2023-11-01..2024-10-31；126913 行 / 297 只）")
 
 
 def _write_csv(path, lines, header=HEADER, encoding="utf-8"):
@@ -336,14 +341,52 @@ class FormatMetricsPreloadTest(unittest.TestCase):
 
 
 class FormatDataSnapshotTest(unittest.TestCase):
-    """`format_data_snapshot()`：把数据版本写进控制台，缺键/脏值不猜。"""
+    """`format_data_snapshot()`：窗口口径写区间，旧产物保持旧格式，脏值不猜。"""
 
-    def test_full_snapshot(self):
+    def test_legacy_snapshot_keeps_old_format(self):
+        # 旧结果文件没有 window/scope：逐字节保持改动前的格式（向后兼容）。
         self.assertEqual(
             pool.format_data_snapshot({"data_snapshot": {
                 "max_updated_at": "2026-11-04 16:01:29.123456",
                 "docs": 293862, "codes": 277}}),
-            "数据快照：2026-11-04 16:01:29 / 293862 行 / 277 只")
+            SNAPSHOT_LEGACY_LINE)
+
+    def test_window_snapshot_prints_window_and_counts(self):
+        # 新口径：max_updated_at 已经是窗口内的，区间与行数/只数写进同一行。
+        self.assertEqual(
+            pool.format_data_snapshot({"data_snapshot": {
+                "max_updated_at": "2023-11-05 12:00:00",
+                "docs": 126913, "codes": 297,
+                "window": dict(SNAPSHOT_WINDOW), "scope": "window"}}),
+            SNAPSHOT_WINDOW_LINE)
+
+    def test_window_snapshot_with_unknown_timestamp(self):
+        # 窗口合法但时间戳缺失：只把时间戳写「未知」，区间照写。
+        line = pool.format_data_snapshot({"data_snapshot": {
+            "docs": 126913, "codes": 297,
+            "window": dict(SNAPSHOT_WINDOW)}})
+        self.assertEqual(
+            line,
+            "数据快照：未知（2023-11-01..2024-10-31；126913 行 / 297 只）",
+            "scope 不参与判定：只有 window 也走新格式")
+
+    def test_dirty_window_degrades_to_legacy_format(self):
+        # 窗口只要有一点不合法就整行退回旧格式：不抛异常、不写半截区间。
+        for window in (None, "2023-11-01..2024-10-31",
+                       ["2023-11-01", "2024-10-31"], 42, {},
+                       {"start": "2023-11-01"}, {"end": "2024-10-31"},
+                       {"start": 20231101, "end": "2024-10-31"},
+                       {"start": "2023-11-01", "end": 20241031},
+                       {"start": None, "end": "2024-10-31"},
+                       {"start": "", "end": "2024-10-31"},
+                       {"start": "   ", "end": "2024-10-31"}):
+            with self.subTest(window=window):
+                line = pool.format_data_snapshot({"data_snapshot": {
+                    "max_updated_at": "2023-11-05 12:00:00",
+                    "docs": 126913, "codes": 297, "window": window}})
+                self.assertEqual(
+                    line,
+                    "数据快照：2023-11-05 12:00:00 / 126913 行 / 297 只")
 
     def test_missing_metrics_or_snapshot(self):
         self.assertEqual(pool.format_data_snapshot(None), "数据快照：未知")
@@ -360,6 +403,49 @@ class FormatDataSnapshotTest(unittest.TestCase):
         line = pool.format_data_snapshot({"data_snapshot": {
             "max_updated_at": "2026-11-04T16:01:29", "docs": 0}})
         self.assertEqual(line, "数据快照：2026-11-04T16:01:29 / 0 行 / 未知 只")
+
+
+class SnapshotWindowHelperTest(unittest.TestCase):
+    """`_snapshot_window()`：控制台与 JSON 共用的窗口校验，只认两份非空字符串。"""
+
+    def test_returns_start_and_end_for_valid_window(self):
+        metrics = {"data_snapshot": {
+            "docs": 126913, "codes": 297,
+            "window": dict(SNAPSHOT_WINDOW), "scope": "window"}}
+        self.assertEqual(pool._snapshot_window(metrics), dict(SNAPSHOT_WINDOW))
+
+    def test_drops_extra_keys_inside_window(self):
+        self.assertEqual(
+            pool._snapshot_window({"data_snapshot": {"window": {
+                "start": "2023-11-01", "end": "2024-10-31", "tz": "UTC"}}}),
+            {"start": "2023-11-01", "end": "2024-10-31"},
+            "落盘的窗口只有 start/end，别的键不外泄")
+
+    def test_legacy_and_dirty_values_return_none(self):
+        cases = [
+            None, {}, {"data_snapshot": None},
+            {"data_snapshot": {"docs": 1, "codes": 1}},      # 旧产物：没有 window
+            {"data_snapshot": {"window": None}},
+            {"data_snapshot": {"window": ["2023-11-01", "2024-10-31"]}},
+            {"data_snapshot": {"window": {"start": "2023-11-01"}}},
+            {"data_snapshot": {"window": {"end": "2024-10-31"}}},
+            {"data_snapshot": {"window": {"start": 20231101,
+                                          "end": "2024-10-31"}}},
+            {"data_snapshot": {"window": {"start": "2023-11-01",
+                                          "end": None}}},
+            {"data_snapshot": {"window": {"start": "", "end": "2024-10-31"}}},
+        ]
+        for metrics in cases:
+            with self.subTest(metrics=metrics):
+                self.assertIsNone(pool._snapshot_window(metrics))
+
+    def test_does_not_mutate_metrics(self):
+        snap = {"max_updated_at": "2023-11-05 12:00:00",
+                "window": dict(SNAPSHOT_WINDOW)}
+        metrics = {"data_snapshot": snap}
+        pool._snapshot_window(metrics)
+        self.assertEqual(snap, {"max_updated_at": "2023-11-05 12:00:00",
+                                "window": dict(SNAPSHOT_WINDOW)})
 
 
 class PoolBuildConfigTest(unittest.TestCase):
@@ -931,9 +1017,11 @@ class CliTest(_TempDirCase):
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
                           "config", "config_echo", "metrics",
-                          "metrics_cache_stats",
-                          "metrics_preload", "nav_curve", "orders"])
+                          "metrics_cache_stats", "metrics_preload",
+                          "nav_curve", "orders", "snapshot_window"])
         self.assertEqual(payload["metrics"], FULL_METRICS)
+        self.assertIsNone(payload["snapshot_window"],
+                          "没有 data_snapshot 的产物也要带这个键（值为 null）")
         self.assertEqual(payload["orders"], fake["orders"])
         self.assertEqual(payload["nav_curve"], fake["nav_curve"])
 
@@ -979,9 +1067,77 @@ class CliTest(_TempDirCase):
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
                           "config", "config_echo", "metrics",
-                          "metrics_cache_stats",
-                          "metrics_preload", "nav_curve", "orders"])
+                          "metrics_cache_stats", "metrics_preload",
+                          "nav_curve", "orders", "snapshot_window"])
         self.assertEqual(payload["metrics"], {})
+
+
+class CliSnapshotWindowTest(_TempDirCase):
+    """`--out` 的 `snapshot_window`：键恒定存在，有窗口写区间，否则 null。"""
+
+    def _argv(self):
+        coverage = self.path("coverage.csv")
+        _write_csv(coverage, ["600519,2015-01-05,2026-10-31,2600,3y"])
+        return ["--coverage", coverage, "--out", self.path("out.json"),
+                "--quiet"]
+
+    def _run_with_metrics(self, metrics):
+        fake = {"status": "done", "config": {}, "metrics": metrics,
+                "orders": [], "nav_curve": []}
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = fake
+            rc, out, err = _run_cli(self._argv())
+        return rc, out, err
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_window_is_written_right_after_metrics(self):
+        rc, out, err = self._run_with_metrics({"data_snapshot": {
+            "max_updated_at": "2023-11-05 12:00:00",
+            "docs": 126913, "codes": 297,
+            "window": dict(SNAPSHOT_WINDOW), "scope": "window"}})
+
+        self.assertEqual(rc, 0, err)
+        payload = self._payload()
+        # 键序是契约：新键紧跟 metrics，其余键与改动前逐一相同。
+        self.assertEqual(list(payload), [
+            "config", "config_echo", "metrics", "snapshot_window", "orders",
+            "nav_curve", "cache_stats", "metrics_cache_stats",
+            "metrics_preload", "cache_stats_before_reset"])
+        self.assertEqual(payload["snapshot_window"], dict(SNAPSHOT_WINDOW),
+                         "只落 start/end，scope 等额外键不进 payload")
+        self.assertEqual(payload["metrics"]["data_snapshot"]["scope"],
+                         "window", "metrics 原样落盘，不该被裁剪")
+        self.assertIn(SNAPSHOT_WINDOW_LINE, out)
+
+    def test_legacy_snapshot_writes_null(self):
+        rc, out, err = self._run_with_metrics({"data_snapshot": {
+            "max_updated_at": "2026-11-04 16:01:29",
+            "docs": 293862, "codes": 277}})
+
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(self._payload()["snapshot_window"],
+                          "旧产物没有 window，落 null 而不是编一个区间")
+        self.assertIn(SNAPSHOT_LEGACY_LINE, out)
+
+    def test_missing_snapshot_writes_null(self):
+        rc, _, err = self._run_with_metrics(dict(FULL_METRICS))
+
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(self._payload()["snapshot_window"])
+
+    def test_dirty_window_writes_null(self):
+        for window in (None, "2023-11-01..2024-10-31", {},
+                       {"start": "2023-11-01"},
+                       {"start": 20231101, "end": "2024-10-31"}):
+            with self.subTest(window=window):
+                rc, _, err = self._run_with_metrics({"data_snapshot": {
+                    "max_updated_at": "2023-11-05 12:00:00",
+                    "docs": 1, "codes": 1, "window": window}})
+                self.assertEqual(rc, 0, err)
+                self.assertIsNone(self._payload()["snapshot_window"])
 
 
 class CliCacheStatsTest(_TempDirCase):
