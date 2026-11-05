@@ -935,8 +935,8 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     """
     total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
     avail = float(records[0].get("available_cash") or 0) if records else 0
-    if ctx is not None and ctx.ok:
-        avail = round(ctx.available_cash, 2)
+    if ctx is not None and getattr(ctx, "ok", False):
+        avail = round(getattr(ctx, "available_cash", 0.0) or 0.0, 2)
     remaining = round(avail - total_recommend, 2)
     # 「可买」= 真能买（技术分过买入线 + 因子覆盖够）且仓位分得出钱。
     # 以前这里只数 can_buy（分到仓位就算「可买」），于是「0 只越过买入线」的
@@ -975,11 +975,11 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
             "选股：%d 只候选分得出仓位，但没有一只越过买入线（技术分≥%.2f 且因子覆盖≥%.0f%%），"
             "本轮分析不可能产出「买入」", len(allocatable), _buy_line_value(),
             MIN_FACTOR_COVERAGE * 100)
-    if ctx is not None and ctx.ok and deploy_cash_pct:
-        budget = round(ctx.available_cash * deploy_cash_pct, 2)
+    if ctx is not None and getattr(ctx, "ok", False) and deploy_cash_pct:
+        budget = round((getattr(ctx, "available_cash", 0.0) or 0.0) * deploy_cash_pct, 2)
         summary["deploy_budget"] = budget
         summary["budget_used_pct"] = round(total_recommend / budget * 100, 2) if budget else 0
-        summary["total_assets_snapshot"] = round(ctx.total_assets, 2)
+        summary["total_assets_snapshot"] = round(getattr(ctx, "total_assets", 0.0) or 0.0, 2)
     doc = {
         "screened_at": datetime.now(),
         "date":        date.today().isoformat(),
