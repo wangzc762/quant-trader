@@ -240,7 +240,7 @@ class MatrixBuildConfigTest(unittest.TestCase):
 
         self.assertEqual(set(config), {
             "universe", "start_date", "end_date", "initial_cash",
-            "top_n", "risk_overrides",
+            "top_n", "risk_overrides", "prefetch_write",
         })
         # 引擎只认 risk_overrides.max_stocks；顶层写 max_stocks/cash 会被静默忽略。
         self.assertNotIn("max_stocks", config)
@@ -252,6 +252,19 @@ class MatrixBuildConfigTest(unittest.TestCase):
         self.assertEqual(config["initial_cash"], 100_000.0)
         self.assertEqual(config["top_n"], 2)
         self.assertEqual(config["risk_overrides"], {"max_stocks": 5})
+        self.assertIs(config["prefetch_write"], False)  # 默认只读
+
+    def test_prefetch_write_defaults_to_false(self):
+        config = matrix.build_config(_cell(), CODES, 100_000)
+
+        self.assertIn("prefetch_write", config)         # 不依赖引擎默认值
+        self.assertIs(config["prefetch_write"], False)
+
+    def test_prefetch_write_can_be_enabled(self):
+        config = matrix.build_config(_cell(), CODES, 100_000,
+                                     prefetch_write=True)
+
+        self.assertIs(config["prefetch_write"], True)
 
     def test_rotation_omitted_when_both_disabled(self):
         for cell in (_cell(hold_days=0, stop_losers=0),
@@ -453,6 +466,39 @@ class WorkerModeTest(_MatrixTempDirCase):
                          1.5)
         self.assertNotIn("Traceback", err)
 
+    def test_worker_reads_prefetch_write_from_payload(self):
+        captured = {}
+
+        def fake_run(config, task_id):
+            captured["config"] = config
+            return {"status": "done", "metrics": {"total_return": 1.5},
+                    "orders": ORDERS}
+
+        payload = dict(self.payload(), prefetch_write=True)
+        with mock.patch.object(matrix, "_run_backtest", side_effect=fake_run):
+            rc, _, err = _run_cli(["--worker-json", json.dumps(payload)])
+
+        self.assertEqual(rc, 0, err)
+        config = captured["config"]
+        self.assertIn("prefetch_write", config)
+        self.assertIs(config["prefetch_write"], True)
+
+    def test_worker_defaults_missing_prefetch_write_to_read_only(self):
+        captured = {}
+
+        def fake_run(config, task_id):
+            captured["config"] = config
+            return {"status": "done", "metrics": {"total_return": 1.5},
+                    "orders": ORDERS}
+
+        # 旧载荷没有这个键：必须按只读处理，不能因为缺字段就允许写库。
+        self.assertNotIn("prefetch_write", self.payload())
+        with mock.patch.object(matrix, "_run_backtest", side_effect=fake_run):
+            rc, _, err = _run_cli(["--worker-json", json.dumps(self.payload())])
+
+        self.assertEqual(rc, 0, err)
+        self.assertIs(captured["config"]["prefetch_write"], False)
+
     def test_worker_engine_status_error_returns_1_with_error_line(self):
         fake = {"status": "error", "error": "无交易日数据"}
 
@@ -502,6 +548,26 @@ class WorkerCommandTest(unittest.TestCase):
         self.assertTrue(args.worker)
         self.assertEqual(args.payload, "/tmp/cell-001.json")
 
+    def test_run_cell_writes_prefetch_write_into_payload(self):
+        cell = _cell()
+        done = mock.Mock(returncode=0, stderr="",
+                         stdout=matrix.RESULT_PREFIX + json.dumps(_row(cell)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(matrix.subprocess, "run", return_value=done):
+                matrix._run_cell(cell, CODES, 100_000.0, 30, tmp, 1)
+                with open(os.path.join(tmp, "cell-001.json"), "r",
+                          encoding="utf-8") as fh:
+                    # 默认只读：父进程不传就是 False，不是「省略」。
+                    self.assertIs(json.load(fh)["prefetch_write"], False)
+
+            with mock.patch.object(matrix.subprocess, "run", return_value=done):
+                matrix._run_cell(cell, CODES, 100_000.0, 30, tmp, 2,
+                                 prefetch_write=True)
+                with open(os.path.join(tmp, "cell-002.json"), "r",
+                          encoding="utf-8") as fh:
+                    self.assertIs(json.load(fh)["prefetch_write"], True)
+
     def test_run_cell_spawns_worker_with_payload_flag(self):
         cell = _cell()
         payload = {"cell": cell, "metrics": {"total_return": 1.0},
@@ -535,6 +601,40 @@ class MatrixCliTest(_MatrixTempDirCase):
         self.assertIn("--max-stocks", out)
         self.assertIn("--workers", out)
         self.assertIn("--timeout", out)
+
+    def test_prefetch_write_flag_reaches_every_worker_payload(self):
+        payloads = []
+
+        def fake(command, **kwargs):
+            payload = _payload_of(command)
+            payloads.append(payload)
+            return _completed(_result_stdout(payload["cell"]))
+
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run",
+                        side_effect=fake):
+            rc, _, err = _run_cli(self.argv(
+                "--max-stocks", "5,6", "--workers", "1"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(payloads), 2)
+        for payload in payloads:
+            self.assertIn("prefetch_write", payload)
+            self.assertIs(payload["prefetch_write"], False)
+
+        payloads.clear()
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run",
+                        side_effect=fake):
+            rc, _, err = _run_cli(self.argv(
+                "--max-stocks", "5,6", "--workers", "1", "--prefetch-write"))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(payloads), 2)
+        for payload in payloads:
+            self.assertIs(payload["prefetch_write"], True)
+
+    def test_help_documents_why_read_only_is_the_default(self):
+        text = " ".join(matrix._build_parser().format_help().split())
+
+        self.assertIn("--prefetch-write", text)
+        self.assertIn("实验不能改实验数据", text)
 
     def test_missing_codes_file_returns_2(self):
         with mock.patch("backend.scripts.backtest_matrix.subprocess.run") as run:

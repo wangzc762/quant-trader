@@ -398,6 +398,36 @@ class PoolBuildConfigTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pool.build_config(["600519"], max_etf_picks=bad)
 
+    def test_prefetch_write_absent_by_default(self):
+        # 默认「写」＝不传键：config 字段集合与加这个参数之前逐字节一致。
+        self.assertNotIn("prefetch_write", pool.build_config(["600519"]))
+        self.assertNotIn("prefetch_write",
+                         pool.build_config(["600519"], prefetch_write=None))
+
+    def test_default_key_order_is_frozen(self):
+        # 键序也是契约：JSON 里按这个顺序落盘，历史产物才能直接 diff。
+        self.assertEqual(
+            list(pool.build_config(["600519"])),
+            ["universe", "start_date", "end_date", "initial_cash",
+             "top_n", "risk_overrides", "selection_rank"])
+
+    def test_prefetch_write_bools_are_written_verbatim(self):
+        self.assertIs(
+            pool.build_config(["600519"], prefetch_write=False)["prefetch_write"],
+            False)
+        self.assertIs(
+            pool.build_config(["600519"], prefetch_write=True)["prefetch_write"],
+            True)
+
+    def test_prefetch_write_ints_are_normalized_by_bool(self):
+        # 0/1 这类整型入参按 bool() 归一，落盘值永远是 JSON 布尔。
+        self.assertIs(
+            pool.build_config(["600519"], prefetch_write=0)["prefetch_write"],
+            False, "0 必须归一成 False，不能按真值丢")
+        self.assertIs(
+            pool.build_config(["600519"], prefetch_write=1)["prefetch_write"],
+            True)
+
 
 class ParseMaxEtfPicksTest(unittest.TestCase):
     """`_parse_max_etf_picks()`：None/空串不请求，0 是显式不限，脏值报错。"""
@@ -698,6 +728,73 @@ class CliMaxEtfPicksTest(_TempDirCase):
                     err.strip(),
                     f"错误：--max-etf-picks 需要非负整数，收到 '{raw}'")
                 eng_cls.assert_not_called()
+
+
+class CliPrefetchWriteTest(_TempDirCase):
+    """`--prefetch-write / --no-prefetch-write` 的 CLI 契约。
+
+    这不是装饰性开关：2026-11-05 一次 16 格对照期间，`prefetch_bars` 联网补 K 线
+    并写库，把 `daily_bars` 里 16,054 条文档改写成了实验自己的数据 —— 同一参数
+    跑两遍，第二遍读到的已经不是同一份库。`--no-prefetch-write` 必须真的把
+    `config["prefetch_write"] = False` 交给引擎。
+    """
+
+    def _coverage(self):
+        target = self.path("coverage.csv")
+        _write_csv(target, ["600519,2015-01-05,2026-10-31,2600,3y"])
+        return target
+
+    def _argv(self, *extra):
+        return ["--coverage", self._coverage(), "--out", self.path("out.json"),
+                "--quiet", *extra]
+
+    def _run(self, *extra):
+        """返回 (rc, out, err, 引擎收到的 config, build_config 的 kwargs)。"""
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls, \
+                mock.patch.object(pool, "build_config",
+                                  wraps=pool.build_config) as build:
+            eng_cls.return_value.run.return_value = {
+                "status": "done", "config": {},
+                "metrics": dict(FULL_METRICS), "orders": [], "nav_curve": []}
+            rc, out, err = _run_cli(self._argv(*extra))
+        return rc, out, err, eng_cls.call_args.args[0], build.call_args.kwargs
+
+    def test_default_passes_none_and_keeps_key_out_of_config(self):
+        rc, out, err, cfg, kwargs = self._run()
+
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(kwargs["prefetch_write"],
+                          "默认必须是 None：pool 是通用跑批工具，默认沿用引擎的「写」")
+        self.assertNotIn("prefetch_write", cfg,
+                         "默认路径不能新增 config 键，否则历史产物无法逐字节对比")
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, SNAPSHOT_UNKNOWN,
+                          f"codes=1 out={self.path('out.json')}"])
+
+    def test_no_prefetch_write_passes_false(self):
+        rc, out, err, cfg, kwargs = self._run("--no-prefetch-write")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIs(kwargs["prefetch_write"], False)
+        self.assertIs(cfg["prefetch_write"], False,
+                      "只读必须落到引擎 config，不能只是解析层的一个值")
+        self.assertNotIn("prefetch", out.lower(), "开关本身不新增输出行")
+
+    def test_prefetch_write_passes_true(self):
+        rc, out, err, cfg, kwargs = self._run("--prefetch-write")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIs(kwargs["prefetch_write"], True)
+        self.assertIs(cfg["prefetch_write"], True)
+
+    def test_parser_default_is_none_and_both_flags_bind_bools(self):
+        parser = pool._build_parser()
+
+        self.assertIsNone(parser.parse_args([]).prefetch_write)
+        self.assertIs(parser.parse_args(["--no-prefetch-write"]).prefetch_write,
+                      False)
+        self.assertIs(parser.parse_args(["--prefetch-write"]).prefetch_write,
+                      True)
 
 
 class CliTest(_TempDirCase):

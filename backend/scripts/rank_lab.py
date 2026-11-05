@@ -29,6 +29,14 @@
 （格数、表头、JSON 字段集合）与加配额维度之前逐字节一致；给了才铺 cap 维度，
 汇总表里才有 `cap` 列（`0` 显示为 `inf`，见 `format_table()`）。
 
+只读默认（实验不改数据）
+------------------------
+回测的 `prefetch_bars` 在库覆盖不足时会联网补 K 线并**写库**：2026-11-05 一次 16 格
+对照期间，实验自己改写了 `daily_bars` 里的 16,054 条文档 —— 同一参数跑两遍，第二遍
+读到的是第一遍写进去的数据，对照直接失效。这把尺子是测量工具，默认必须只读：构造
+config 时传 `prefetch_write=False`（缺的 K 线不联网、不写库）。确实要顺带补库时才加
+`--prefetch-write` —— 那是一次显式的「我要改数据」，不是默认行为。
+
 复用与分层
 ----------
 `read_codes_file` / `filter_by_type` / `build_config` 直接复用
@@ -494,12 +502,16 @@ def _table_line(cells, widths, aligned=TABLE_RIGHT_ALIGNED) -> str:
 # ── 单格执行 ────────────────────────────────────────────────────────────────
 
 def _run_cell(cell, codes, *, start: str, end: str,
-              top_n: int, max_stocks: int, cash: float) -> dict:
+              top_n: int, max_stocks: int, cash: float,
+              prefetch_write: bool = False) -> dict:
     """跑一格，返回 `{"cell", "metrics", "sec"}` 或 `{"cell", "error", "sec"}`。
 
     每次调用前清两套缓存并预载池快照：同进程里已经跑过别的格，`metrics_store`
     的行缓存和 qbot 的 K 线缓存都还留着上一格的读数，不清就会把「命中」算进
     这一格，慢得不明不白。
+
+    `prefetch_write` 缺省 `False`：这是测量工具，默认不让缺 K 线的格联网补库
+    （否则实验会改写 `daily_bars`，同参数两遍就不是同一份数据了）。
     """
     started = time.monotonic()
     try:
@@ -515,6 +527,8 @@ def _run_cell(cell, codes, *, start: str, end: str,
             # cap=0（不限）不写这个键：与引擎缺省语义一致，也让默认路径的
             # config 字段集合保持逐字节不变。
             max_etf_picks=_cell_cap(cell) or None,
+            # 默认只读：缺 K 线不联网、不写库（事故见模块 docstring）。
+            prefetch_write=prefetch_write,
         )
         pool._reset_runtime_caches()
         pool._reset_metrics_cache()
@@ -600,6 +614,9 @@ def _build_parser() -> argparse.ArgumentParser:
                              "给了就按「配额 × 种子」铺格（默认不启用该维度）")
     parser.add_argument("--limit", type=int, default=0, metavar="N",
                         help="只取清单前 N 只代码（0 = 全量；仅调试，截断后读数不可比）")
+    parser.add_argument("--prefetch-write", action="store_true",
+                        help="允许缺 K 线的格联网补齐并写库（默认只读：实验不改数据；"
+                             "只有在确实要顺带补库时才加）")
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
                         help="把本次结果写成 JSON（含 cells / failed / summary）")
     parser.add_argument("--quiet", action="store_true",
@@ -737,7 +754,8 @@ def main(argv: list[str] | None = None) -> int:
         row = _run_cell(cell, pool_codes[cell["pool"]],
                         start=plan["start"], end=plan["end"],
                         top_n=args.top_n, max_stocks=args.max_stocks,
-                        cash=args.cash)
+                        cash=args.cash,
+                        prefetch_write=args.prefetch_write)
         rows.append(row)
         if not args.quiet or "error" in row:
             _print_progress(index, len(cells), row)

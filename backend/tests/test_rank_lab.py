@@ -660,6 +660,58 @@ class CapsCliTest(_RankLabCase):
         self.assertEqual(header.split()[:2], ["pool", "cap"])
 
 
+# ── ⑨ 只读默认：--prefetch-write ──────────────────────────────────────────
+
+class PrefetchReadonlyCliTest(_RankLabCase):
+    """实验工具默认只读：缺的 K 线不联网补、不写库。
+
+    2026-11-05 一次 16 格对照期间，`prefetch_bars` 联网补库把 `daily_bars` 的
+    16,054 条文档改写成了实验自己的数据 —— 同一参数跑两遍，第二遍读到的已不是
+    同一份数据。rank_lab 是尺子，默认路径必须传 `prefetch_write=False`；只有
+    显式 `--prefetch-write` 才允许动库。
+    """
+
+    def _run(self, *extra):
+        with _patch_engine(), mock.patch.object(pool, "build_config",
+                                                wraps=pool.build_config) as build:
+            rc, out, err = _run_cli([
+                "--codes-file", self.codes_file, "--pools", "mixed",
+                "--modes", "score,reverse", *extra])
+        return rc, out, err, build
+
+    def test_default_passes_false_for_every_cell(self):
+        rc, out, err, build = self._run()
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(len(_FakeEngine.calls), 2)
+        for config in _FakeEngine.calls:
+            self.assertIs(config["prefetch_write"], False,
+                          "默认必须只读，否则实验会改写 daily_bars")
+        self.assertTrue(build.call_args_list)
+        for call in build.call_args_list:
+            self.assertIs(call.kwargs["prefetch_write"], False,
+                          "默认路径要显式传 False，而不是把 None 交给 build_config")
+        self.assertIn("格数=2 成功=2 失败=0", out)
+
+    def test_explicit_flag_allows_writes(self):
+        rc, out, err, build = self._run("--prefetch-write")
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(_FakeEngine.calls), 2)
+        for config in _FakeEngine.calls:
+            self.assertIs(config["prefetch_write"], True)
+        for call in build.call_args_list:
+            self.assertIs(call.kwargs["prefetch_write"], True)
+
+    def test_parser_flag_defaults_to_false(self):
+        parser = rank_lab._build_parser()
+
+        self.assertIs(parser.parse_args([]).prefetch_write, False)
+        self.assertIs(parser.parse_args(["--prefetch-write"]).prefetch_write,
+                      True)
+
+
 class CellProtocolTest(_RankLabCase):
     def test_reset_and_preload_run_once_before_each_engine_call(self):
         events = []

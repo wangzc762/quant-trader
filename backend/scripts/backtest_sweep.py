@@ -11,6 +11,15 @@
 `rotation.max_hold_days` 是引擎的新开关（0 = 关闭）。本脚本只负责透传，不实现
 任何持仓天数逻辑 —— 回测逻辑一律在 `backend/engine/backtest.py`。
 
+只读默认（prefetch_write）
+--------------------------
+本脚本是**测量工具**，不是数据修复工具：`prefetch_bars` 在库覆盖不足时会联网补
+K 线并写库，于是「同一参数跑两遍」可能读到不同数据（2026-11-05 一次 16 格对照
+期间有 16,054 条 `daily_bars` 文档被实验自己改写）。所以这里构造的每一格 config
+都显式带 `"prefetch_write": False`（不依赖引擎默认值）：缺的 K 线不联网、不写库。
+确实需要在跑之前把数据补齐时，显式加 `--prefetch-write` —— 打开后引擎会写库，
+两次运行的可比性由调用方自己负责。
+
 抽样与限流
 ----------
 `--limit` 截的是**清单文件序**（历史行为，用于冒烟），不是抽样器。清单若按 K
@@ -235,6 +244,9 @@ def build_cell_config(cell: dict, base_config: dict) -> dict:
 
     每次返回新 dict（universe 也复制一份）：引擎会持有 config 引用，逐格复用
     同一个对象会让上一格的结果被下一格改写。
+
+    `prefetch_write` 由 `main()` 放进 `base_config`，这里整份复制、格子不覆盖它
+    —— 只读是**默认**，只有显式 `--prefetch-write` 才会在基础配置里写成 True。
     """
     config = dict(base_config or {})
     config["universe"] = list(config.get("universe") or ())
@@ -513,6 +525,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="S",
                         help=(f"抽样随机种子（默认 {DEFAULT_SAMPLE_SEED}），"
                               "仅在 --sample-size > 0 时生效；同 seed 可复现同一 universe"))
+    parser.add_argument("--prefetch-write", action="store_true",
+                        help=("允许引擎联网补 K 线并写库。默认关闭：实验不能改"
+                              "实验数据（prefetch_write=False，缺的 K 线不联网、"
+                              "不写库）；确实需要先补数时才显式打开"))
     parser.add_argument("--quiet", action="store_true",
                         help="日志压到 WARNING（逐格结果与排名照常打印）")
     return parser
@@ -660,12 +676,16 @@ def main(argv: list[str] | None = None) -> int:
         "start_date": start,
         "end_date": end,
         "initial_cash": float(args.cash),
+        # 默认只读：实验不能改实验数据（缺的 K 线不联网、不写库）。显式
+        # `--prefetch-write` 才会打开；格子配置只覆盖网格轴，不动这个键。
+        "prefetch_write": bool(args.prefetch_write),
     }
     report_config = {
         "universe": list(codes),
         "start_date": start,
         "end_date": end,
         "initial_cash": float(args.cash),
+        "prefetch_write": bool(args.prefetch_write),
         "max_stocks": sorted(axes["max_stocks"]),
         "top_n": sorted(axes["top_n"]),
         "max_hold_days": sorted(axes["hold_days"]),

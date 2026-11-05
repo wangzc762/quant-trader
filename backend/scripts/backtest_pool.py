@@ -18,6 +18,16 @@
 `config["codes"]`（引擎读 `config["universe"]`）、把 `max_etf_picks` 放进了
 `risk_overrides`（引擎读顶层键），而产物里没有任何回声，错误只能靠猜。
 
+只读开关（第二次事故的教训）
+----------------------------
+`prefetch_bars` 在库覆盖不足时会联网补 K 线并**写库**：2026-11-05 一次 16 格对照
+期间，实验自己把 `daily_bars` 里的 16,054 条文档改写了 —— 同一组参数跑两遍，第二
+遍读到的是第一遍写进去的数据，对照直接失效。引擎侧已支持顶层 `prefetch_write`：
+`False` = 缺的 K 线不联网、不写库（只读）；不传 = 沿用引擎默认（写）。
+
+pool 是通用跑批工具，默认保持「写」＝不传这个键，产物字段集合不变；**做对照实验
+请加 `--no-prefetch-write`**。`rank_lab.py` 这类测量工具则默认只读。
+
 分层
 ----
 - `parse_coverage_csv` / `select_codes` / `read_codes_file` / `filter_by_type` /
@@ -41,6 +51,7 @@
     python -m backend.scripts.backtest_pool --tier all --selection-rank reverse
     python -m backend.scripts.backtest_pool --tier all --selection-rank random \\
         --selection-random-seed 7
+    python -m backend.scripts.backtest_pool --tier all --no-prefetch-write
 
 退出码：0 正常；2 参数/覆盖清单/代码清单/空代码列表；1 引擎异常或 status != "done"。
 """
@@ -299,7 +310,8 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
                  selection_rank: str = "score",
                  selection_random_seed: int | None = None,
-                 max_etf_picks: int | None = None) -> dict:
+                 max_etf_picks: int | None = None,
+                 prefetch_write: bool | None = None) -> dict:
     """拼 `BacktestEngine` 的 config（纯函数：不读文件、不看时钟，单测直接调）。
 
     `selection_rank` **总是**写：缺省 `score` 也落盘，事后才能区分「这轮没传」
@@ -308,6 +320,10 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
     `selection_random_seed` / `max_etf_picks` **只在显式给了非 None 时**写：
     默认路径的 config 字段集合保持逐字节不变，历史产物仍可直接对比。0 是合法
     种子/上限（0 = 不限），不能按真值判断。
+
+    `prefetch_write` 同理**只在非 None 时**写（`bool()` 归一）：不传就不写键，
+    沿用引擎默认的「缺 K 线联网补、补完写库」；传 `False` 才是只读。默认路径
+    的键集合/键序因此一字未动。
     """
     rank = _cell(selection_rank).lower()
     config = {
@@ -324,6 +340,8 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
     cap = _parse_max_etf_picks(max_etf_picks)
     if cap is not None:
         config["max_etf_picks"] = cap
+    if prefetch_write is not None:
+        config["prefetch_write"] = bool(prefetch_write)
     return config
 
 
@@ -837,6 +855,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="random 排序的随机种子（对照实验：在过线候选里按该"
                              "种子随机挑；买入线仍看真实分数，只打乱排序，用于"
                              "检验评分的排序信息量）")
+    parser.add_argument("--prefetch-write", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="缺 K 线时是否联网补齐并把结果写库（config.prefetch_write）："
+                             "--no-prefetch-write = 只读，不联网不写库；不传则沿用"
+                             "引擎默认（写）。做对照实验请加 --no-prefetch-write，"
+                             "否则实验会改写 daily_bars")
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=f"结果 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--cache-stats", action="store_true",
@@ -967,6 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         selection_rank=args.selection_rank,
         selection_random_seed=args.selection_random_seed,
         max_etf_picks=max_etf_picks,
+        prefetch_write=args.prefetch_write,
     )
     # 配置回声：与 config 同一时刻生成（就是这一份 config 交给引擎），不是事后
     # 从引擎结果里反推 —— 事故里缺的正是「我送出去的到底是什么」。

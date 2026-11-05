@@ -16,6 +16,15 @@ sha1，全部相同时退出码 0，出现分歧时退出码 1。
   检查结果是否依赖标的顺序。种子固定是为了让「这次跑出的分歧」下次还能原样复现；
   每次的种子都写进 `--json` 的 run 记录（未打乱时为 null）。
 
+只读默认（prefetch_write）
+--------------------------
+本脚本是**测量工具**，不是数据修复工具：`prefetch_bars` 在库覆盖不足时会联网补
+K 线并写库，两次「同配置」运行就可能读到不同数据（2026-11-05 一次 16 格对照期间
+有 16,054 条 `daily_bars` 文档被实验自己改写），这时 `identical=False` 根本说明
+不了引擎不确定。所以 `build_config()` 默认写 `"prefetch_write": False`（不依赖
+引擎默认值）：缺的 K 线不联网、不写库。确实需要先补数时显式加
+`--prefetch-write` —— 打开后引擎会写库，两次运行的可比性由调用方自己负责。
+
 分层
 ----
 - `hash_orders` / `compare_runs` / `build_config` 是纯函数，不触库、不 import
@@ -92,11 +101,16 @@ class RepeatError(Exception):
 
 def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
                  cash: float = DEFAULT_CASH, top_n: int = DEFAULT_TOP_N,
-                 max_stocks: int = DEFAULT_MAX_STOCKS) -> dict:
+                 max_stocks: int = DEFAULT_MAX_STOCKS,
+                 prefetch_write: bool = False) -> dict:
     """拼 `BacktestEngine` 的 config，字段与 `backtest_pool.py` 完全一致。
 
     `universe` 复制一份：调用方后续 shuffle、复用原列表都不该改到配置。数值统一
     转 float/int，避免 CLI 的字符串漏进引擎。
+
+    `prefetch_write` 默认 False（只读）：实验不能改实验数据，缺的 K 线不联网、
+    不写库；只有显式 `--prefetch-write` 才会写库。这里显式落键，不依赖引擎的
+    默认值 —— 引擎以后改默认也不会改变本脚本的语义。
     """
     return {
         "universe": [str(code) for code in (codes or ())],
@@ -105,6 +119,7 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
         "initial_cash": float(cash),
         "top_n": int(top_n),
         "risk_overrides": {"max_stocks": int(max_stocks)},
+        "prefetch_write": bool(prefetch_write),
     }
 
 
@@ -270,6 +285,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"打乱 universe 的基准种子（默认 {DEFAULT_SEED}）")
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
                         help="把完整报告另写一份 JSON（父目录自动创建）")
+    parser.add_argument("--prefetch-write", action="store_true",
+                        help=("允许引擎联网补 K 线并写库。默认关闭：实验不能改"
+                              "实验数据（prefetch_write=False，缺的 K 线不联网、"
+                              "不写库）；确实需要先补数时才显式打开"))
     parser.add_argument("--quiet", action="store_true",
                         help="日志压到 WARNING（run 行与 identical 结论照常打印）")
     return parser
@@ -350,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         cash=args.cash,
         top_n=args.top_n,
         max_stocks=args.max_stocks,
+        prefetch_write=args.prefetch_write,
     )
 
     results: list[dict] = []
@@ -369,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             cash=args.cash,
             top_n=args.top_n,
             max_stocks=args.max_stocks,
+            prefetch_write=args.prefetch_write,
         )
         task_id = f"{TASK_PREFIX}-{index}"
 

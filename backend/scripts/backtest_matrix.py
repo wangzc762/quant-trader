@@ -20,6 +20,15 @@
   `backtest_pool.filter_by_type` / `backtest_repeat.hash_orders`，口径与其它
   脚本一致，不复制实现。
 
+只读默认（prefetch_write）
+--------------------------
+本脚本是**测量工具**，不是数据修复工具：`prefetch_bars` 在库覆盖不足时会联网补
+K 线并写库，同一格跑两遍就可能读到不同数据（2026-11-05 一次 16 格对照期间有
+16,054 条 `daily_bars` 文档被实验自己改写）。所以 `build_config()` 默认写
+`"prefetch_write": False`（不依赖引擎默认值）：缺的 K 线不联网、不写库。父进程
+用 `--prefetch-write` 显式打开时，这个布尔值随 payload 下发，由每一格的 worker
+带进引擎 config —— 默认只读，子进程也一样。
+
 worker 协议
 -----------
 子进程只跑一格，把结果作为 stdout **最后一行**打出来，前缀固定 `RESULT_JSON:`
@@ -28,7 +37,8 @@ worker 协议
     RESULT_JSON:{"cell": {...}, "metrics": {...}, "orders_sha1": "…", "sec": 1.23}
 
 父进程用 `python -m backend.scripts.backtest_matrix --worker --payload <payload.json>`
-拉起子进程，payload 是 `{"cell", "universe", "cash"}`。失败时子进程打
+拉起子进程，payload 是 `{"cell", "universe", "cash", "prefetch_write"}`（旧载荷
+缺 `prefetch_write` 时按 False = 只读处理）。失败时子进程打
 `RESULT_JSON:{"cell": {...}, "error": "..."}` 并以 1 退出；父进程记录
 `{cell, error, stderr_tail}` 后继续跑其余格子。
 
@@ -231,7 +241,7 @@ def cell_label(cell) -> str:
             f"sl{_as_int(cell.get('stop_losers'))}")
 
 
-def build_config(cell, codes, cash) -> dict:
+def build_config(cell, codes, cash, prefetch_write: bool = False) -> dict:
     """拼 `BacktestEngine` 的 config，字段与 `backtest_pool.py:441-448` 一致。
 
     易错点（踩过）：引擎只认 `risk_overrides.max_stocks` 与
@@ -239,6 +249,10 @@ def build_config(cell, codes, cash) -> dict:
     `cash`、把 `max_stocks` 写在顶层，引擎会**静默忽略** —— 跑完一圈才发现所有
     格子其实是同一组参数。rotation 只在取值 > 0 时出现（0 是「关闭」的默认值，
     写进配置没意义，还会让 `config` 比对多出一堆噪声）。
+
+    `prefetch_write` 默认 False（只读）：实验不能改实验数据，缺的 K 线不联网、
+    不写库；只有父进程显式 `--prefetch-write` 时，payload 里才会带 True。这里
+    显式落键，不依赖引擎默认值。
     """
     cell = cell or {}
     config = {
@@ -248,6 +262,7 @@ def build_config(cell, codes, cash) -> dict:
         "initial_cash": float(cash),
         "top_n": _as_int(cell.get("top_n")),
         "risk_overrides": {"max_stocks": _as_int(cell.get("max_stocks"))},
+        "prefetch_write": bool(prefetch_write),
     }
 
     rotation: dict = {}
@@ -438,10 +453,14 @@ def _worker_main(payload_text=None, payload_path=None) -> int:
         return _fail("worker 载荷的 cash 不是数字")
     if not cash > 0:
         return _fail(f"worker 载荷的 cash 必须 > 0，收到 {cash!r}")
+    # 父进程显式 --prefetch-write 才会带 True；旧载荷缺键时按只读处理 ——
+    # 测量工具不能因为载荷少一个字段就默认写库。
+    prefetch_write = bool(payload.get("prefetch_write", False))
 
     started = time.monotonic()
     try:
-        config = build_config(cell, universe, cash)
+        config = build_config(cell, universe, cash,
+                              prefetch_write=prefetch_write)
         # 预载用 `build_config()` 归一后的 universe，保证和引擎拿到的 codes
         # 是同一份（本格真实标的，而非父进程的全量清单或别的格子）。
         _preload_metrics(config["universe"])
@@ -475,7 +494,8 @@ def _worker_command(payload_path: str) -> list[str]:
             "--payload", payload_path]
 
 
-def _run_cell(cell, codes, cash, timeout, workdir: str, index: int) -> dict:
+def _run_cell(cell, codes, cash, timeout, workdir: str, index: int,
+              prefetch_write: bool = False) -> dict:
     """跑一格：写载荷 → `subprocess.run` → 解析 → 记录（永不抛给上层）。"""
     label = cell_label(cell)
     payload_path = os.path.join(workdir, f"cell-{index:03d}.json")
@@ -483,6 +503,8 @@ def _run_cell(cell, codes, cash, timeout, workdir: str, index: int) -> dict:
         "cell": cell,
         "universe": [str(code) for code in codes],
         "cash": float(cash),
+        # 随载荷下发给 worker：子进程用它构造引擎 config，父进程不跑引擎。
+        "prefetch_write": bool(prefetch_write),
     }
     try:
         with open(payload_path, "w", encoding="utf-8", newline="\n") as fh:
@@ -549,11 +571,13 @@ def _run_cell(cell, codes, cash, timeout, workdir: str, index: int) -> dict:
     }
 
 
-def _run_matrix(cells, codes, cash, workers: int, timeout: float) -> list[dict]:
+def _run_matrix(cells, codes, cash, workers: int, timeout: float,
+                prefetch_write: bool = False) -> list[dict]:
     """并发跑所有格子，按输入顺序返回记录；单格异常不打断整批。"""
     def work(index: int, cell) -> dict:
         try:
-            return _run_cell(cell, codes, cash, timeout, workdir, index)
+            return _run_cell(cell, codes, cash, timeout, workdir, index,
+                             prefetch_write=prefetch_write)
         except Exception as exc:                # noqa: BLE001 - 兜底，不能炸整批
             logger.debug("格子执行异常详情", exc_info=True)
             return _failure(cell, f"未预期异常：{type(exc).__name__}: {exc}", "")
@@ -601,6 +625,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"报告 JSON 路径（默认 {DEFAULT_OUT}）")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SEC",
                         help=f"每格子进程超时秒数（默认 {DEFAULT_TIMEOUT:.0f}）")
+    parser.add_argument("--prefetch-write", action="store_true",
+                        help=("允许引擎联网补 K 线并写库。默认关闭：实验不能改"
+                              "实验数据（prefetch_write=False，缺的 K 线不联网、"
+                              "不写库，子进程同样只读）；确实需要先补数时才显式打开"))
     parser.add_argument("--quiet", action="store_true",
                         help="不打逐格结果（失败行与汇总照常输出）")
 
@@ -784,7 +812,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("矩阵开跑：codes=%d windows=%d cells=%d workers=%d timeout=%ss",
                 len(codes), len(windows), len(cells), args.workers, args.timeout)
-    rows = _run_matrix(cells, codes, args.cash, args.workers, args.timeout)
+    rows = _run_matrix(cells, codes, args.cash, args.workers, args.timeout,
+                       prefetch_write=bool(args.prefetch_write))
     summary = summarize(rows)
     _print_report(summary, args.quiet)
 

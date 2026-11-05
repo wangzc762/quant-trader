@@ -440,6 +440,7 @@ class CliTest(_SweepTempDirCase):
             "start_date": "2024-01-01",
             "end_date": "2024-12-31",
             "initial_cash": 250000.0,
+            "prefetch_write": False,
             "top_n": 2,
             "risk_overrides": {"max_stocks": 3},
             "rotation": {"max_hold_days": 5},
@@ -490,6 +491,7 @@ class CliTest(_SweepTempDirCase):
             "start_date": "2023-11-01",
             "end_date": "2026-10-31",
             "initial_cash": 100_000.0,
+            "prefetch_write": False,
             "max_stocks": [3, 5],
             "top_n": [2],
             "max_hold_days": [0],
@@ -1050,6 +1052,65 @@ class PreloadBeforeEngineTest(_SweepTempDirCase):
             self.assertEqual(rc, 0, err)
 
         self.assertEqual(self.preload_mock.call_count, 2)
+
+
+# ── 只读默认：prefetch_write ────────────────────────────────────────────────
+
+class PrefetchWriteTest(_SweepTempDirCase):
+    """测量工具默认只读：`prefetch_write` 必须显式落到引擎 config。
+
+    真事故：`prefetch_bars` 在库覆盖不足时会联网补 K 线并写库，同一参数跑两遍
+    读到不同数据（2026-11-05 一次 16 格对照期间 16,054 条 `daily_bars` 被实验
+    自己改写）。所以默认必须是 `False`，只有 `--prefetch-write` 才打开。
+    """
+
+    def _argv(self, *extra):
+        return ["--codes-file", self.codes_file(["600519"]),
+                "--max-stocks", "3", "--quiet", *extra]
+
+    def test_engine_config_is_read_only_by_default(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1)
+        config = calls[0][1]
+        self.assertIn("prefetch_write", config)         # 不依赖引擎默认值
+        self.assertIs(config["prefetch_write"], False)
+
+    def test_flag_turns_engine_config_writable(self):
+        calls = []
+        _install_engine(self, lambda task_id: _done({}), calls)
+
+        rc, _, err = _run_cli(self._argv("--prefetch-write"))
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1]["prefetch_write"], True)
+
+    def test_json_config_records_the_flag(self):
+        json_path = self.path("sweep.json")
+        _install_engine(self, lambda task_id: _done({}))
+
+        rc, _, err = _run_cli(self._argv("--json", json_path))
+        self.assertEqual(rc, 0, err)
+        with open(json_path, "r", encoding="utf-8") as fh:
+            config = json.load(fh)["config"]
+        self.assertIs(config["prefetch_write"], False)
+
+        rc, _, err = _run_cli(self._argv("--json", json_path, "--prefetch-write"))
+        self.assertEqual(rc, 0, err)
+        with open(json_path, "r", encoding="utf-8") as fh:
+            config = json.load(fh)["config"]
+        self.assertIs(config["prefetch_write"], True)
+
+    def test_help_documents_why_read_only_is_the_default(self):
+        text = " ".join(sweep._build_parser().format_help().split())
+
+        self.assertIn("--prefetch-write", text)
+        self.assertIn("实验不能改实验数据", text)
 
 
 if __name__ == "__main__":

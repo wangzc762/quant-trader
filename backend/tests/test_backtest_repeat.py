@@ -156,9 +156,21 @@ class BuildConfigTest(unittest.TestCase):
             "initial_cash": 100000.0,
             "top_n": 3,
             "risk_overrides": {"max_stocks": 5},
+            "prefetch_write": False,
         })
         self.assertIsInstance(config["initial_cash"], float)
         self.assertIsInstance(config["top_n"], int)
+
+    def test_prefetch_write_defaults_to_false(self):
+        config = repeat.build_config(["600519"])
+
+        self.assertIn("prefetch_write", config)         # 不依赖引擎默认值
+        self.assertIs(config["prefetch_write"], False)
+
+    def test_prefetch_write_can_be_enabled(self):
+        config = repeat.build_config(["600519"], prefetch_write=True)
+
+        self.assertIs(config["prefetch_write"], True)
 
     def test_universe_is_a_copy(self):
         codes = ["600519"]
@@ -478,6 +490,63 @@ class CliTest(_RepeatTempDirCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(out.strip().splitlines()), 3)
         self.assertEqual(out.strip().splitlines()[-1], "identical=True")
+
+
+# ── 只读默认：prefetch_write ────────────────────────────────────────────────
+
+class PrefetchWriteTest(_RepeatTempDirCase):
+    """测量工具默认只读：每次 run 的 config 都必须显式带 `prefetch_write`。
+
+    真事故：`prefetch_bars` 在库覆盖不足时会联网补 K 线并写库，两次「同配置」
+    运行就可能读到不同数据（2026-11-05 一次 16 格对照期间 16,054 条
+    `daily_bars` 被实验自己改写），`identical=False` 便毫无意义。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.codes_path = self.write_codes(CODES)
+
+    def _configs(self, *extra):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(["--codes-file", self.codes_path, *extra])
+            configs = [call.args[0] for call in eng_cls.call_args_list]
+        self.assertEqual(rc, 0, err)
+        return configs
+
+    def test_every_run_is_read_only_by_default(self):
+        configs = self._configs()
+
+        self.assertEqual(len(configs), 2)
+        for config in configs:
+            self.assertIn("prefetch_write", config)
+            self.assertIs(config["prefetch_write"], False)
+
+    def test_flag_turns_every_run_writable(self):
+        configs = self._configs("--prefetch-write")
+
+        self.assertEqual(len(configs), 2)
+        for config in configs:
+            self.assertIs(config["prefetch_write"], True)
+
+    def test_json_config_records_the_flag(self):
+        target = self.path("report.json")
+
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(["--codes-file", self.codes_path,
+                                   "--prefetch-write", "--json", target])
+        self.assertEqual(rc, 0, err)
+
+        with open(target, "r", encoding="utf-8") as fh:
+            config = json.load(fh)["config"]
+        self.assertIs(config["prefetch_write"], True)
+
+    def test_help_documents_why_read_only_is_the_default(self):
+        text = " ".join(repeat._build_parser().format_help().split())
+
+        self.assertIn("--prefetch-write", text)
+        self.assertIn("实验不能改实验数据", text)
 
 
 # ── 池快照预载 ──────────────────────────────────────────────────────────────

@@ -1,0 +1,627 @@
+"""股票元数据同步：把「代码 → 上市日期」落进 Mongo `stock_meta`。
+
+为什么需要
+----------
+回测池 277 只里 84 只个股都「活到今天且有三年数据」——这是存活偏差 + 新股
+偏差：2023-11 之后上市的票不该出现在 2023-11 的候选里，可它们现在就在。
+按日期过滤 universe 需要一份独立的上市日期表，而 Mongo 里原本没有任何股票
+元数据集合（17 个集合全是行情 / 选股 / 配置）。这个脚本补的就是这份表：
+`_id = code`，字段 `code / name / list_date / market / source / updated_at`。
+
+数据来源（一次全市场，绝不逐只查）
+----------------------------------
+- 沪市 `akshare.stock_info_sh_name_code(symbol="主板A股")`
+  → 证券代码 / 证券简称 / 上市日期（该列在 1.18 里已经是 `datetime.date`）
+- 深市 `akshare.stock_info_sz_name_code(symbol="A股列表")`
+  → A股代码 / A股简称 / A股上市日期
+
+akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市时间" 都见过），
+所以列名一律走候选列表匹配：匹配不到**不算错**，整条跳过并计入「跳过 J 条」。
+宁可少几条元数据（`listed_before` 会把它排除在外，属于「宁可漏不可错」），
+也不要因为一个改名的列让整个同步挂掉。
+
+抓取层可注入
+------------
+`fetch_rows(sh_fetch=None, sz_fetch=None)` 的两个 fetcher 都可替换。模块导入期
+**不** import akshare（真实导入放在 `_default_*_fetch` 里），所以本机没装包、
+或测试里不能联网时，传两个返回假数据的函数就能跑完整条解析/写库链路。
+
+写库是幂等的
+------------
+先读回 `stock_meta`、`merge_meta` 合并、`changed_fields` 算差异，只对真有变化
+的文档发 `$set`。内容没变时**一个写操作都不发**（`updated_at` 也不会被刷新），
+所以每天跑一次不会把整张表刷成新时间，也不会产生无意义的脏写。
+
+跑法
+----
+    python -m backend.scripts.sync_stock_meta --dry-run
+    python -m backend.scripts.sync_stock_meta --market sh --limit 20 --dry-run
+    python -m backend.scripts.sync_stock_meta --json stock_meta.json
+
+退出码：0 成功；1 写库 / 写 JSON 异常；2 参数错误或所选市场抓取全失败。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from collections.abc import Mapping
+from datetime import date, datetime
+
+logger = logging.getLogger(__name__)
+
+COLL = "stock_meta"           # Mongo 集合名（_id = 6 位代码）
+BATCH_SIZE = 500              # 单次 bulk_write 的条数上限
+DEFAULT_MARKET = "all"
+SAMPLE_SIZE = 5               # --dry-run 打印的样例条数
+
+# 写库时参与「有没有变化」比较的字段。`updated_at` 故意不在里面：
+# 它是写入的副产物，不是内容；把它算进来会让每次运行都变成一次真实修改。
+CONTENT_FIELDS = ("code", "name", "list_date", "market", "source")
+
+# 列名候选表。顺序有意义：把当前版本（akshare 1.18）真实返回的列名放最前，
+# 老版本 / 新版本的变体按可能性排在后面。键 "all" 是未知市场时的兜底。
+CODE_COLUMNS = {
+    "sh": ("证券代码", "A股代码", "股票代码", "代码"),
+    "sz": ("A股代码", "证券代码", "股票代码", "代码"),
+    "all": ("证券代码", "A股代码", "股票代码", "代码"),
+}
+NAME_COLUMNS = {
+    "sh": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
+    "sz": ("A股简称", "证券简称", "股票简称", "简称", "名称"),
+    "all": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
+}
+DATE_COLUMNS = {
+    "sh": ("上市日期", "上市时间", "A股上市日期"),
+    "sz": ("A股上市日期", "上市日期", "上市时间"),
+    "all": ("上市日期", "A股上市日期", "上市时间"),
+}
+SOURCES = {
+    "sh": "akshare.stock_info_sh_name_code",
+    "sz": "akshare.stock_info_sz_name_code",
+}
+MARKET_LABEL = {"sh": "沪市", "sz": "深市"}
+
+
+class ParsedRows(list):
+    """解析结果：本体就是 `list[dict]`，额外挂两个计数。
+
+    为什么不用「返回 (rows, stats)」：调用方（CLI、后续 universe 过滤）拿到
+    的就是一份行清单，多一个元组只会让每处解包都变难看。列表子类的代价只是
+    「不是一个纯 list」，`len()` / 切片 / 迭代 / `==` 全都照旧。
+
+    属性：
+    - `skipped`：缺代码或日期的行数（含脏行）；
+    - `duplicates`：同一代码出现多次的次数（同一代码以后者为准）。
+    """
+
+    def __init__(self, rows=(), *, skipped: int = 0, duplicates: int = 0):
+        super().__init__(rows)
+        self.skipped = int(skipped)
+        self.duplicates = int(duplicates)
+
+    def truncated(self, limit: int) -> "ParsedRows":
+        """只留前 `limit` 条（0 或负数表示不截断），计数保持不变。"""
+        if not limit or limit >= len(self):
+            return self
+        return ParsedRows(self[:limit], skipped=self.skipped,
+                          duplicates=self.duplicates)
+
+    def absorb(self, other) -> "ParsedRows":
+        """并入另一批行的同时累加它的计数（`other` 没有计数就当 0），返回自身。"""
+        super().extend(other)
+        self.skipped += int(getattr(other, "skipped", 0) or 0)
+        self.duplicates += int(getattr(other, "duplicates", 0) or 0)
+        return self
+
+    def extend(self, rows) -> None:
+        """并入行，并顺手接过 `rows` 上的计数。
+
+        重写 `extend` 是因为漏加法太容易了：沪市、深市各解析一次再拼接，忘掉
+        `skipped += ...` 就会让统计行报出「跳过 0 条」，而实际跳过了一整批缺日期
+        的行。把累加放进 `extend` 之后，`a.extend(b)` 的语义就是「合并两份结果」，
+        调用方不需要记得补计数。
+        """
+        self.absorb(rows)
+
+
+# ── 纯函数：归一化 / 解析 / 合并 / 过滤 / 汇总 ──────────────────────────────
+
+def normalize_code(raw) -> str:
+    """把各种写法的股票代码归一成 6 位数字，非法返回 ""。
+
+    支持 `600519` / `"600519"` / `"sh600519"` / `"600519.SH"` / `" 600519 "`。
+    刻意**不**给不足 6 位的数字补零：源数据里 `"1"` 到底是被 Excel 吃掉前导零
+    的 `000001`、还是别的什么，无从判断；补零等于凭空造一只股票，而错一位
+    就会把新股当成老股放进 universe —— 这里一律判非法。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, float):
+        # pandas 读到纯数字列时会给出 float（600519.0）；只接受整数值
+        if raw != raw or not raw.is_integer():      # NaN / 600519.5
+            return ""
+        text = str(int(raw))
+    else:
+        text = str(raw).strip()
+    if not text:
+        return ""
+    text = text.upper()
+    if text[:2] in ("SH", "SZ"):
+        text = text[2:]
+    text = text.lstrip(".:-_ ").strip()             # "sh.600519" / "sz600519"
+    if text.endswith(".SH") or text.endswith(".SZ"):
+        text = text[:-3]
+    text = text.strip()
+    return text if len(text) == 6 and text.isdigit() else ""
+
+
+def normalize_date(raw) -> str:
+    """把各种写法的日期归一成 `YYYY-MM-DD`，非法返回 ""。
+
+    接受的形状：`"2020-01-02"`、`"20200102"`、`"2020/1/2"`、`datetime` / `date`，
+    以及带时间的 `"2020-01-02 00:00:00"`（只取前半段）。`2020-02-30` 这种
+    「格式对、日子不存在」的值按非法处理 —— strptime 会替我们挡住。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, datetime):        # 含 pandas.Timestamp（它是 datetime 子类）
+        return raw.strftime("%Y-%m-%d")
+    if isinstance(raw, date):
+        return raw.strftime("%Y-%m-%d")
+    text = str(raw).strip()
+    if not text or text.lower() in ("nan", "nat", "none", "null"):
+        return ""
+    text = text.split(" ", 1)[0].strip()        # "2020-01-02 00:00:00" → 前半段
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
+
+
+def _text(value) -> str:
+    """取字符串值：None / NaN 一律空串，两端空白去掉。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value != value:      # NaN
+        return ""
+    return str(value).strip()
+
+
+def _as_rows(rows) -> list:
+    """把入参摊平成「一行一个 dict」的列表。
+
+    上游给的是 DataFrame（akshare 默认返回），测试和 `--json` 回灌给的是
+    list[dict]。这里两种都吃，认不出来就当空表 —— 解析层不该因为形状不对抛异常。
+    """
+    if rows is None:
+        return []
+    if isinstance(rows, Mapping):
+        return [rows]
+    if not isinstance(rows, (list, tuple)):
+        to_dict = getattr(rows, "to_dict", None)
+        if callable(to_dict):
+            try:
+                return list(to_dict("records"))
+            except (TypeError, ValueError):
+                return []
+        return []
+    return list(rows)
+
+
+def _cell(row: Mapping, candidates) -> object:
+    """按候选列名取值：返回第一个「非空」的值，全空返回 None。
+
+    不能只取「第一个存在的列」：某些版本会同时给出 `上市日期` 与
+    `A股上市日期`，而其中一个可能是空列 —— 那样会白白丢掉整行。
+    """
+    for column in candidates:
+        if column not in row:
+            continue
+        value = row.get(column)
+        if value is None:
+            continue
+        if isinstance(value, float) and value != value:      # NaN
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
+
+
+def parse_rows(rows, market) -> ParsedRows:
+    """把一批原始行解析成 `stock_meta` 文档清单。
+
+    每条形如 `{"code", "name", "list_date", "market", "source"}`：
+    - 缺代码或缺上市日期的整条跳过（计入 `skipped`），不抛异常；
+    - 同一代码出现多次时**以后者为准**（后出现的覆盖前者），并计入 `duplicates`。
+
+    列名按 `market` 选候选表（见 `CODE_COLUMNS` / `NAME_COLUMNS` /
+    `DATE_COLUMNS`）；未知市场用 "all" 那份兜底。
+    """
+    key = _text(market).lower()
+    code_columns = CODE_COLUMNS.get(key) or CODE_COLUMNS["all"]
+    name_columns = NAME_COLUMNS.get(key) or NAME_COLUMNS["all"]
+    date_columns = DATE_COLUMNS.get(key) or DATE_COLUMNS["all"]
+    source = SOURCES.get(key, "akshare")
+
+    out: dict[str, dict] = {}
+    skipped = duplicates = 0
+    for row in _as_rows(rows):
+        if not isinstance(row, Mapping):
+            skipped += 1
+            continue
+        code = normalize_code(_cell(row, code_columns))
+        list_date = normalize_date(_cell(row, date_columns))
+        if not code or not list_date:
+            skipped += 1
+            continue
+        doc = {
+            "code": code,
+            "name": _text(_cell(row, name_columns)),
+            "list_date": list_date,
+            "market": key,
+            "source": source,
+        }
+        if code in out:
+            duplicates += 1
+        out[code] = doc          # 同代码后者覆盖前者 = 「以后者为准」
+    return ParsedRows(out.values(), skipped=skipped, duplicates=duplicates)
+
+
+def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
+    """把新解析的记录并进已有元数据，返回**新的** dict（不改入参）。
+
+    三条规矩：
+    1. `incoming` 里没有的字段不删 —— 老记录上的 `updated_at`、以及将来可能
+       加进来的备注类字段，都必须留着；
+    2. 只有值真的不同才覆盖，所以「内容没变」的文档合并后与原对象完全相等，
+       写库层据此跳过，不产生脏写；
+    3. 新代码直接加入，已有代码原地更新内容。
+    """
+    merged: dict[str, dict] = {}
+    for code, doc in (existing or {}).items():
+        key = _text(code)
+        merged[key] = dict(doc) if isinstance(doc, Mapping) else doc
+
+    for doc in incoming or []:
+        if not isinstance(doc, Mapping):
+            continue
+        code = normalize_code(doc.get("code"))
+        if not code:
+            continue
+        old = merged.get(code)
+        base = dict(old) if isinstance(old, Mapping) else {}
+        changed = old is None
+        for field in CONTENT_FIELDS:
+            if field == "code":
+                continue
+            value = doc.get(field)
+            if value is None or value == "":
+                continue             # incoming 没给这一项 → 不覆盖
+            if base.get(field) != value:
+                base[field] = value
+                changed = True
+        base["code"] = code
+        if changed:
+            merged[code] = base
+    return merged
+
+
+def changed_fields(old: dict | None, new: dict | None) -> dict:
+    """`new` 相对 `old` 有变化的字段（`old` 为空时返回全部内容字段）。
+
+    `_id` / `updated_at` / 其它下划线开头的键不参与比较：前者是主键，
+    后两者是写入的副产物。没有任何变化时返回空 dict。
+    """
+    old = old if isinstance(old, Mapping) else {}
+    new = new if isinstance(new, Mapping) else {}
+    diff: dict = {}
+    for key, value in new.items():
+        if key.startswith("_") or key == "updated_at":
+            continue
+        if old.get(key) != value:
+            diff[key] = value
+    return diff
+
+
+def listed_before(meta: dict[str, dict], date_text: str) -> set[str]:
+    """返回 `list_date <= date_text` 的代码集合。
+
+    缺失 / 非法的 `list_date` **不进**集合 —— 宁可漏掉一只老股，也不要把一只
+    尚未上市的新股放进历史候选里（后者会凭空抬高回测收益，属于正确性问题）。
+    """
+    cutoff = normalize_date(date_text)
+    if not cutoff:
+        return set()
+    out: set[str] = set()
+    for code, doc in (meta or {}).items():
+        if not isinstance(doc, Mapping):
+            continue
+        list_date = normalize_date(doc.get("list_date"))
+        if not list_date or list_date > cutoff:
+            continue
+        key = normalize_code(doc.get("code") or code)
+        if key:
+            out.add(key)
+    return out
+
+
+def summarize(parsed, written) -> dict:
+    """统计：`{"total","sh","sz","written","skipped","duplicates"}`。"""
+    rows = list(parsed or [])
+    return {
+        "total": len(rows),
+        "sh": sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == "sh"),
+        "sz": sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == "sz"),
+        "written": int(written or 0),
+        "skipped": int(getattr(parsed, "skipped", 0) or 0),
+        "duplicates": int(getattr(parsed, "duplicates", 0) or 0),
+    }
+
+
+def stats_line(summary: dict) -> str:
+    """一行统计（格式固定，运维日志和测试都按这一行 grep）。"""
+    return (f"沪市 {summary['sh']} 只 / 深市 {summary['sz']} 只 / "
+            f"写入 {summary['written']} 只 / 跳过 {summary['skipped']} 条（缺代码或日期）")
+
+
+# ── 抓取层：可注入，导入期不碰 akshare ──────────────────────────────────────
+
+def _default_sh_fetch():
+    """沪市全市场列表（akshare）。惰性导入：没装包的环境也能 import 本模块。"""
+    import akshare
+    return akshare.stock_info_sh_name_code(symbol="主板A股")
+
+
+def _default_sz_fetch():
+    """深市全市场列表（akshare）。同上，导入放在函数里。"""
+    import akshare
+    return akshare.stock_info_sz_name_code(symbol="A股列表")
+
+
+def _no_rows() -> list:
+    """被 `--market` 排除掉的那个市场用这个假 fetcher：不发请求，也不算失败。"""
+    return []
+
+
+def fetch_rows(sh_fetch=None, sz_fetch=None) -> dict:
+    """抓沪深两市的**全市场**列表（各一次请求，绝不逐只查）。
+
+    参数是两个 fetcher（无参可调用，返回 DataFrame 或 list[dict]）；传 None
+    表示用真实 akshare。返回 `{"sh": [行...], "sz": [行...], "errors": {...}}`。
+
+    单个市场失败只记进 `errors`，不清空另一个：`--market sh` 时深市挂了，
+    不该让整个同步失败 —— 是否算「全失败」由调用方按所选市场判断。
+    """
+    out: dict = {"sh": [], "sz": [], "errors": {}}
+    pairs = (("sh", sh_fetch or _default_sh_fetch),
+             ("sz", sz_fetch or _default_sz_fetch))
+    for market, fetcher in pairs:
+        try:
+            out[market] = _as_rows(fetcher())
+        except Exception as exc:            # noqa: BLE001 - 单市场失败不能拖垮另一个
+            out["errors"][market] = f"{type(exc).__name__}: {exc}"
+            logger.warning("%s 抓取失败：%s", MARKET_LABEL[market], exc)
+    return out
+
+
+# ── 存储层：get_db 惰性导入，测试直接 patch 掉 ──────────────────────────────
+
+def _collection():
+    """取 `stock_meta` 集合；Mongo 不可用返回 None。
+
+    `from backend.db import get_db` 放在函数体内：本模块要能在没有 Mongo 配置、
+    甚至没有 pymongo 的机器上被 import（测试、dry-run 都走这条路）。
+    """
+    from backend.db import get_db
+    db = get_db()
+    if db is None:
+        return None
+    return db[COLL]
+
+
+def _now_str(now=None) -> str:
+    """`updated_at` 的字符串形式（与 `bar_store` 保持同一格式）。"""
+    moment = now or datetime.now()
+    if isinstance(moment, str):
+        return moment
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_existing(coll=None) -> dict[str, dict]:
+    """读回现有元数据：`{code: 文档}`。Mongo 不可用直接报错，不静默当空表。
+
+    静默当空表会让每次运行都变成「全量 upsert」：`updated_at` 被整体刷新，
+    也就看不出哪些记录真的更新过。
+    """
+    coll = coll if coll is not None else _collection()
+    if coll is None:
+        raise RuntimeError("Mongo 不可用：get_db() 返回 None")
+    out: dict[str, dict] = {}
+    for raw in coll.find({}):
+        doc = dict(raw) if isinstance(raw, Mapping) else {}
+        code = normalize_code(doc.get("_id") or doc.get("code"))
+        if code:
+            out[code] = doc
+    return out
+
+
+def write_meta(records, existing: dict[str, dict] | None = None, *,
+               coll=None, batch_size: int = BATCH_SIZE, now=None) -> int:
+    """把记录 upsert 进 `stock_meta`，返回真正产生写操作的文档数。
+
+    - `_id` = code；`existing` 用来算差异，只有变化的字段（外加 `updated_at`）
+      进 `$set`，因此内容没变的记录**一条 op 都不发**；
+    - 每批 ≤ `batch_size`（默认 500）条，避免单次 bulk 过大；
+    - Mongo 不可用 / bulk_write 抛错时异常向上抛，由 CLI 映射成退出码 1。
+    """
+    coll = coll if coll is not None else _collection()
+    if coll is None:
+        raise RuntimeError("Mongo 不可用：get_db() 返回 None")
+
+    from pymongo import UpdateOne       # 惰性：测试与非 Mongo 环境都不需要它
+
+    existing = existing or {}
+    stamp = _now_str(now)
+    ops = []
+    for doc in records or []:
+        if not isinstance(doc, Mapping):
+            continue
+        code = normalize_code(doc.get("code"))
+        if not code:
+            continue
+        diff = changed_fields(existing.get(code), doc)
+        if not diff:
+            continue                    # 内容没变：不发 op，也不动 updated_at
+        diff["updated_at"] = stamp
+        ops.append(UpdateOne({"_id": code}, {"$set": diff}, upsert=True))
+
+    if not ops:
+        return 0
+    size = max(int(batch_size or BATCH_SIZE), 1)
+    for start in range(0, len(ops), size):
+        coll.bulk_write(ops[start:start + size], ordered=False)
+    return len(ops)
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.scripts.sync_stock_meta",
+        description="同步 A 股上市日期元数据（akshare 全市场列表 → Mongo stock_meta）。",
+        epilog="示例：python -m backend.scripts.sync_stock_meta --dry-run --limit 10",
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只抓取并解析，打印前 5 条与统计，不读写数据库")
+    parser.add_argument("--json", default="", metavar="PATH",
+                        help="把解析结果另存一份 JSON（UTF-8 无 BOM）")
+    parser.add_argument("--market", choices=("sh", "sz", "all"), default=DEFAULT_MARKET,
+                        help=f"抓哪个市场（默认 {DEFAULT_MARKET}）")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="只保留前 N 条解析结果（0 = 全部，调试用）")
+    return parser
+
+
+def _fail(message: str) -> int:
+    """致命错误统一走这里：写 stderr 并返回退出码 2。
+
+    不用 `parser.error()`：它抛 `SystemExit`，`main()` 就没法「返回」退出码，
+    而调用方（测试、调度器）要的是一个 int。
+    """
+    print(f"错误：{message}", file=sys.stderr)
+    return 2
+
+
+def _write_json(path: str, parsed, summary: dict, market: str) -> int:
+    """把解析结果写一份 JSON；没给路径就什么都不做。返回退出码。"""
+    if not path:
+        return 0
+    rows = list(parsed or [])
+    payload = {
+        "generated_at": _now_str(),
+        "market": market,
+        "count": len(rows),
+        "written": summary.get("written", 0),
+        "skipped": summary.get("skipped", 0),
+        "duplicates": summary.get("duplicates", 0),
+        "stocks": [dict(doc) for doc in rows],
+    }
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    except OSError as exc:
+        print(f"错误：写不了 --json {path}：{exc}", file=sys.stderr)
+        return 1
+    print(f"JSON 已写入 {path}")
+    return 0
+
+
+def _print_samples(parsed) -> None:
+    """`--dry-run` 的「前 5 条」：代码 / 名称 / 上市日期 / 市场。"""
+    rows = list(parsed or [])
+    if not rows:
+        print("前 5 条：（无）")
+        return
+    print(f"前 {min(len(rows), SAMPLE_SIZE)} 条（共 {len(rows)} 条）：")
+    for doc in rows[:SAMPLE_SIZE]:
+        print(f"  {doc.get('code')} {doc.get('name') or '-'} "
+              f"{doc.get('list_date')} {doc.get('market')}")
+
+
+def _print_summary(summary: dict) -> None:
+    """统计行 + 重复代码提示（有重复才打）。"""
+    print(stats_line(summary))
+    if summary.get("duplicates"):
+        print(f"重复代码 {summary['duplicates']} 条（同一代码以后者为准）")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:        # argparse 对非法参数固定 exit 2，这里转成返回值
+        return int(exc.code or 0)
+
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.limit < 0:
+        return _fail("--limit 不能为负")
+
+    markets = ("sh", "sz") if args.market == "all" else (args.market,)
+    fetched = fetch_rows(
+        sh_fetch=_default_sh_fetch if "sh" in markets else _no_rows,
+        sz_fetch=_default_sz_fetch if "sz" in markets else _no_rows,
+    )
+
+    failed = [m for m in markets if fetched["errors"].get(m)]
+    if len(failed) == len(markets):
+        detail = "；".join(f"{MARKET_LABEL[m]} {fetched['errors'][m]}" for m in markets)
+        return _fail(f"抓取失败：{detail}")
+
+    parsed = ParsedRows()
+    for market in markets:
+        if fetched["errors"].get(market):
+            logger.warning("%s 抓取失败，本次跳过", MARKET_LABEL[market])
+            continue
+        chunk = parse_rows(fetched[market], market)
+        parsed.extend(chunk)        # 计数由 ParsedRows.extend 一并累加
+    parsed = parsed.truncated(args.limit)
+
+    if args.dry_run:
+        _print_samples(parsed)
+        summary = summarize(parsed, 0)
+        _print_summary(summary)
+        logger.info("dry-run：已抓取解析，未读写数据库")
+        return _write_json(args.json, parsed, summary, args.market)
+
+    try:
+        existing = load_existing()
+        merged = merge_meta(existing, parsed)
+    except Exception as exc:         # noqa: BLE001 - 读库失败就是写路径失败
+        print(f"错误：读取 {COLL} 失败：{exc}", file=sys.stderr)
+        return 1
+
+    records = [merged[code] for code in (doc.get("code") for doc in parsed)
+               if code in merged]
+    try:
+        written = write_meta(records, existing=existing)
+    except Exception as exc:         # noqa: BLE001 - 写库异常 → 退出码 1
+        print(f"错误：写入 {COLL} 失败：{exc}", file=sys.stderr)
+        return 1
+
+    summary = summarize(parsed, written)
+    _print_summary(summary)
+    if written == 0 and summary["total"]:
+        print("元数据无变化，未产生写入")
+    return _write_json(args.json, parsed, summary, args.market)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
