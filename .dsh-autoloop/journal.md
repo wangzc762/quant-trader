@@ -4582,3 +4582,44 @@ y1a 两个池读数完全相同（+20.87%），因为 297 只里只有 86 只有
 时排队卖出，reason `移动止损 回撤x.x%`。关闭时（默认）逐字节不变 ——
 high_price 的更新在关闭时也不写（或写成 `pos["high_price"] = price` 但只在配置
 开启时设置，避免影响 orders/nav_curve 的逐字节比较）。
+
+## 第 13/14 轮 · optimize（2026-11-05 16:22–16:45）
+
+**三路交付（提交 `04eb018`，7 文件 +538/−71）**
+
+1. W1 `backend/engine/backtest.py:758-830`：`_data_snapshot()` 改为**窗口内**口径 ——
+   `match` 加 `date: {"$gte": start, "$lte": end}`（`find_one` 与 `count_documents`
+   共用同一份），快照保留旧三键并追加 `window` / `scope`：实际结构是
+   `{"max_updated_at","docs","codes","window":{"start","end"},"scope":"window"}`。
+   空池不查库、直接返回全零结构（`$in: []` 什么都匹配不到，记 None 会与「查询失败」混淆）；
+   负缓存 `_snapshot_db_missing` 语义不变；任何异常仍退化为 None。
+   `backend/tests/test_backtest_data_snapshot.py` 重写，`_FakeColl` 真按 match 过滤，
+   13 条用例：窗口外写入不改变快照（并对照证明旧全局查询确实会被污染）、窗口内写入
+   会改变、空池/无库/异常/只查一次/error 路径五键齐全。
+2. W2 `backend/scripts/backtest_pool.py`：新增 `_snapshot_window(metrics)`（唯一校验：
+   `data_snapshot` 是 dict、`window` 是 dict、`start/end` 非空字符串；返回只含两键的新
+   dict，不修改入参）；`format_data_snapshot` 有合法窗口时输出
+   `数据快照：2023-11-05 12:00:00（2023-11-01..2024-10-31；126913 行 / 297 只）`，
+   旧产物逐字节走旧格式，脏 window 12 种一律退化、不抛异常；JSON payload 新增
+   `snapshot_window`（紧跟 `metrics`），键序冻结为契约。测试 146→157。
+3. W3 `backend/scripts/build_universe.py`：`--tier` 在 help 与 docstring 里写明
+   **互斥**（够 3y 的不会落进 1y、1y 不是「至少一年」、大样本请用 `all` + `--listed-before`），
+   行为/常量/JSON 未动；测试 85→87（含「同一份数据 1y 与 all 结果不同」）。
+
+**验收**：本地 376 tests OK（pool/snapshot/candidate_days/rotation/skips/benchmark/repeat/build_universe）；
+部署 `04eb018` → `ready=200` → 容器全量 **`Ran 4014 tests in 265.341s / OK (skipped=24)`**。
+
+**真机**（20 只、y1a、`--no-prefetch-write`，连跑两次）：
+```
+收益 +26.95% | 基准 +8.96% | 超额 +17.99pp | 回撤 15.14% | Sharpe 1.457 | 交易 16 笔 | 跳过 0
+数据快照：2026-11-05 15:28:28（2023-11-01..2024-10-31；4840 行 / 20 只）
+```
+两次 `data_snapshot` 逐键相等、`orders` 也逐字节相等 → 窗口快照让「同一份数据跑两遍」真的可比。
+`snapshot_window` 在 JSON 顶层正确为 `{"start":"2023-11-01","end":"2024-10-31"}`。
+
+**踩坑**：`--prefetch-write off` 不是合法参数（布尔对是 `--prefetch-write | --no-prefetch-write`），
+argparse 直接 exit 2；`grep` 把错误吞掉后表现为「结果文件不存在」。另外 `/app/data` 是**容器内**
+路径，宿主机 `head /app/data/codes3y.txt` 必然失败，取数据要 `docker exec ... sh -c`。
+
+**经验**：PowerShell 用 `Get-Content` 读 UTF-8 中文日志会显示成 GBK 乱码，**不要据此判断文件坏了**；
+用 read 工具或 `[IO.File]::ReadAllText` 验证。

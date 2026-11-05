@@ -1942,3 +1942,51 @@ y1a 两池完全相同，因为 297 只里只有 86 只有 2023-11 起的 K 线�
 
 改法（下一轮）：`data_snapshot` 改为**窗口内**口径（`date between start..end` 的最大 `updated_at` + 行数），
 并把 `stable` 拆成 `write_mode`（本进程是否允许写）与 `external_writes`（窗口内是否被外部改过）。
+
+## 51. 窗口内数据快照、`snapshot_window` 与 `--tier` 语义（2026-11-05，`04eb018`）
+
+§50.4 的量具缺陷已修。三处改动都做到「默认路径逐字节不变、旧产物照读」：
+
+### 51.1 `data_snapshot` 改为窗口内口径（`backend/engine/backtest.py:758-830`）
+
+- 查询 match 增加 `date: {"$gte": start_date, "$lte": end_date}`，`find_one`（取 `max(updated_at)`）
+  与 `count_documents` **共用同一份 match**，避免两处口径漂移。
+- 快照结构保留旧三键并追加两键：
+  `{"max_updated_at", "docs", "codes", "window": {"start", "end"}, "scope": "window"}`。
+- **窗口外的写入不再改变快照**：2026-11-05 16:11 那次刷新 11-02..04（窗口外）之后，
+  同一窗口两次运行的快照仍逐键相等 —— 「同一份数据跑两遍」这个判据恢复了。
+- 空池（universe 为空）不查库，直接返回全零结构（`$in: []` 什么都匹配不到，
+  记 `None` 会与「查询失败」混为一谈）；`_snapshot_db_missing` 负缓存与异常退化语义不变。
+
+### 51.2 池脚本打印窗口（`backend/scripts/backtest_pool.py`）
+
+```
+收益 +26.95% | 基准 +8.96% | 超额 +17.99pp | 回撤 15.14% | Sharpe 1.457 | 交易 16 笔 | 跳过 0
+数据快照：2026-11-05 15:28:28（2023-11-01..2024-10-31；4840 行 / 20 只）
+```
+
+- 旧产物（没有 `window`）逐字节沿用旧格式 `数据快照：<ts> / N 行 / M 只`；
+  12 种脏 `window`（None/str/list/int/`{}`/缺一边/非 str/空串）一律退化到旧格式，不抛异常。
+- `--out` 的 JSON 顶层新增 `snapshot_window`（`{"start","end"}` 或 `null`，键恒定存在），
+  紧跟在 `metrics` 之后；完整键序已冻结为契约：
+  `config, config_echo, metrics, snapshot_window, orders, nav_curve, cache_stats,
+  metrics_cache_stats, metrics_preload, cache_stats_before_reset`。
+
+### 51.3 `build_universe --tier` 写明互斥
+
+`--help` 现在写的是：
+`覆盖档位（互斥，三选一）：3y/1y/all（默认 3y）。3y = 首根≤2023-11-01 且根数≥700；
+1y = 首根≤2025-11-01 且根数≥230；all = 不限。档位互斥：够 3y 的标的归 3y，不会再落进 1y
+—— 所以 1y 不是「至少一年」。要尽可能大的样本请用 --tier all + --listed-before`。
+
+### 51.4 验证
+
+- 本地 376 tests OK；容器全量 `Ran 4014 tests / OK (skipped=24)`；部署 `04eb018`、`ready=200`。
+- 真机 20 只 × y1a × `--no-prefetch-write` 连跑两次：快照同、`orders` 逐字节同
+  → 只读 + 窗口快照两条合起来，对比实验终于可复现。
+
+### 51.5 顺带查到的数据缺口（下一轮）
+
+297 只池里 **204 只**的 K 线只有 134 根、首日全是 `2026-04-20`、`src=em` ——
+批量回补时 **em 历史只回 6.5 个月**，不是截断 bug。要打通「全 A 池 3 年」得换 tx/sina
+源补这 204 只早史；它们对 y1a 无影响，但对更长窗口的回测是硬约束。

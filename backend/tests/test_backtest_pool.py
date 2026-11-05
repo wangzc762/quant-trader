@@ -343,7 +343,7 @@ class FormatMetricsPreloadTest(unittest.TestCase):
 class FormatDataSnapshotTest(unittest.TestCase):
     """`format_data_snapshot()`：窗口口径写区间，旧产物保持旧格式，脏值不猜。"""
 
-    def test_legacy_snapshot_keeps_old_format(self):
+    def test_full_snapshot(self):
         # 旧结果文件没有 window/scope：逐字节保持改动前的格式（向后兼容）。
         self.assertEqual(
             pool.format_data_snapshot({"data_snapshot": {
