@@ -4277,3 +4277,38 @@ ignoring`（含 3 条测试）。
    「决策日再过滤」二选一，先量化对四窗口的影响。
 3. `rebuild_bars_single_source` 先在一只 ETF 上真跑（`--purge`），确认 `validate_series` 与
    `data_snapshot` 都符合预期再批量。
+
+## 2026-11-05 · iteration 6 test：只读工具端到端验证 + 单源重建真跑 + 混源盘点
+
+**跑了什么（真机 `120a79e` / 文档 `eda2864`）**
+1. `backtest_repeat`（20 只、ytd、`--runs 2 --shuffle`）：
+   `run1/run2 3a804a3a5c52c61f trades=13 ret=-1.04`、`identical=True`。
+2. `backtest_matrix`（同 20 只、1 格）：`ret=-1.04% trades=13 sha=3a804a3a5c52c61f` ——
+   与 repeat 的 hash **完全一致**，跨工具确定性成立；`cells=1 ok=1 failed=0`。
+3. `rank_lab`（`--modes score --caps 0,1 --limit 20`）：cap=1 `+3.32% / 3 笔`，
+   cap=∞ `−1.04%`，`格数=2 成功=2 失败=0`；默认只读生效。
+4. `rebuild_bars_single_source --codes 159901 --dry-run`：正确判定
+   `混源（em/sina_etf/tx）` + `起点 2023-11-01 晚于目标 2022-03-08`。
+5. **真跑重建**（先备份 727 行到 `/app/data/backup_159901.json`）：
+   `--purge --json` → `rebuilt 727 → 1136 根`、`coverage ('2022-03-01','2026-11-05',1136)`、
+   `srcs=['em']`、`dup dates=0`。**工具端到端可用**。
+
+**踩坑（都是我的命令，不是代码缺陷）**
+- `backtest_repeat` / `backtest_matrix` **没有 `--limit`**，传了直接 argparse exit 2；
+  要用小清单文件（我建了 `/app/data/codes20.txt`）。`rank_lab` 有 `--limit`。
+- 重建会写入**今天（11-05）当天的未收盘 bar**（159901 成交量 1.20M vs 常规 1.6M）。
+  回测窗口必须结束在已收盘交易日，不能默认 `end=today`。
+
+**数据盘点（277 只池）**
+- 纯源：`tx 156 / em 58 / bs 6 / sina_etf 6`；**混源 51 只**，共 102 个源切换点。
+- 切换点价格跳变最大 **3.63%**（`300760 2026-10-26 tx→em`），其次 `600028 3.54%`、
+  `515980 2025-12-17 3.03%` —— 混源会因复权口径不同在切换日引入伪收益，
+  但量级在几个百分点，不是「假收益」级别的失真。
+- 典型样本：`600519` = sina(2022-08-05..2023-09-28) + em(2023-10-09..)；
+  `000858` = tx + em；`510300` 纯 tx；`159901` 重建前 = sina_etf + em + tx（重建后纯 em）。
+
+**下一轮优先级**
+1. 用 `rebuild_bars_single_source` 批量重建那 **51 只混源**：先 `--dry-run` 全量出计划，
+   逐只看「上游是否有更长单源历史」，能重建的再 `--purge`；每只先备份到 `/app/data/`。
+2. 重建后重跑四窗口，比较读数是否变化（这是判断混源伪收益量级的唯一实证）。
+3. `backtest_repeat/matrix` 补 `--limit`（与其他脚本一致），减少命令行误用。
