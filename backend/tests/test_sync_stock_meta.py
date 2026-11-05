@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -204,6 +205,68 @@ class ParseRowsTest(unittest.TestCase):
         self.assertEqual(len(sm.parse_rows(None, "sz")), 0)
 
 
+class ParseRowsNewMarketsTest(unittest.TestCase):
+    """科创板 / 北交所：列名变体、脏行计数、来源标注。"""
+
+    def test_star_uses_sh_column_names(self):
+        parsed = sm.parse_rows([
+            {"证券代码": "688981", "证券简称": "中芯国际", "上市日期": "2020-07-16"},
+            {"证券代码": "688111", "证券简称": "金山办公", "上市日期": "2019-11-18"},
+        ], "star")
+        self.assertEqual([d["code"] for d in parsed], ["688981", "688111"])
+        self.assertEqual(parsed[0], {
+            "code": "688981",
+            "name": "中芯国际",
+            "list_date": "2020-07-16",
+            "market": "star",
+            "source": "akshare.stock_info_sh_name_code",
+        })
+        self.assertEqual(parsed.skipped, 0)
+        self.assertEqual(parsed.duplicates, 0)
+
+    def test_bj_accepts_variant_columns(self):
+        parsed = sm.parse_rows([
+            {"代码": "835185", "名称": "贝特瑞", "上市时间": "2020-07-10"},
+            {"证券代码": "430047", "证券简称": "诺思兰德", "上市日期": "2020-09-25"},
+        ], "bj")
+        self.assertEqual([d["code"] for d in parsed], ["835185", "430047"])
+        self.assertEqual(parsed[0]["list_date"], "2020-07-10")
+        self.assertEqual(parsed[0]["market"], "bj")
+        self.assertEqual(parsed[0]["source"], "akshare.stock_info_bj_name_code")
+        self.assertEqual(parsed[1]["name"], "诺思兰德")
+
+    def test_dirty_rows_are_counted_not_fatal(self):
+        parsed = sm.parse_rows([
+            {"证券代码": "688999", "证券简称": "重复一", "上市日期": "2020-01-02"},
+            {"证券代码": "688999", "证券简称": "重复二", "上市日期": "2020-01-02"},
+            {"证券代码": "ABC", "证券简称": "坏代码", "上市日期": "2020-01-02"},
+            {"证券代码": "688888", "证券简称": "无日期", "上市日期": ""},
+            {"证券代码": "688777", "证券简称": "", "上市日期": "2021-03-04"},
+            {"证券代码": "", "证券简称": "无代码", "上市日期": "2021-03-04"},
+        ], "star")
+        # 空简称仍算有效（ETF 也允许空 name），只有坏代码 / 无日期 / 空代码被跳过。
+        self.assertEqual([d["code"] for d in parsed], ["688999", "688777"])
+        self.assertEqual(parsed.duplicates, 1)
+        self.assertEqual(parsed.skipped, 3)
+
+
+class EtfRecordsTest(unittest.TestCase):
+    def test_record_shape_and_invalid_rows(self):
+        parsed = sm.etf_records({
+            "510300": "2012-05-28",
+            "BAD": "2020-01-01",
+            "159915": "",
+        })
+        self.assertEqual(parsed, [{
+            "code": "510300",
+            "name": "",
+            "list_date": "2012-05-28",
+            "market": "etf",
+            "source": "akshare.fund_etf_hist_em",
+        }])
+        self.assertEqual(parsed.skipped, 2)
+
+
 class MergeMetaTest(unittest.TestCase):
     """合并：只更新有变化的字段，保留旧键，不改入参。"""
 
@@ -273,6 +336,43 @@ class MergeMetaTest(unittest.TestCase):
         self.assertEqual(diff, {"name": "新"})
 
 
+    def test_list_date_moves_earlier(self):
+        existing = {"600000": {"_id": "600000", "code": "600000", "name": "浦发银行",
+                               "list_date": "2020-01-02", "source": "akshare",
+                               "updated_at": "2024-01-01T00:00:00"}}
+        merged = sm.merge_meta(existing, [{
+            "code": "600000", "name": "浦发银行", "list_date": "2019-05-06",
+            "source": "akshare",
+        }])
+        doc = merged["600000"]
+        self.assertEqual(doc["list_date"], "2019-05-06")
+        self.assertEqual(sm.changed_fields(existing["600000"], doc),
+                         {"list_date": "2019-05-06"})
+
+    def test_list_date_never_moves_later(self):
+        existing = {"600000": {"_id": "600000", "code": "600000", "name": "浦发银行",
+                               "list_date": "2020-01-02", "source": "akshare",
+                               "updated_at": "2024-01-01T00:00:00"}}
+        merged = sm.merge_meta(existing, [{
+            "code": "600000", "name": "浦发银行", "list_date": "2021-04-01",
+            "source": "akshare",
+        }])
+        # ETF 的历史首日可能比股票现有日期晚：不能把已有值改晚，也不能产生写入。
+        self.assertEqual(merged["600000"]["list_date"], "2020-01-02")
+        self.assertEqual(sm.changed_fields(existing["600000"], merged["600000"]), {})
+
+    def test_same_list_date_produces_no_change(self):
+        existing = {"510300": {"_id": "510300", "code": "510300", "name": "沪深300ETF",
+                               "list_date": "2012-05-28", "source": "akshare",
+                               "updated_at": "2024-01-01T00:00:00"}}
+        merged = sm.merge_meta(existing, [{
+            "code": "510300", "name": "沪深300ETF", "list_date": "2012-05-28",
+            "source": "akshare",
+        }])
+        self.assertEqual(merged["510300"]["list_date"], "2012-05-28")
+        self.assertEqual(sm.changed_fields(existing["510300"], merged["510300"]), {})
+
+
 class ListedBeforeTest(unittest.TestCase):
     """按日期筛 universe：`list_date <= date`，缺失的不进集合。"""
 
@@ -325,11 +425,13 @@ class StockMetaSummarizeTest(unittest.TestCase):
         self.assertEqual(summary["skipped"], 1)
         self.assertEqual(
             sm.stats_line(summary),
-            "沪市 2 只 / 深市 1 只 / 写入 2 只 / 跳过 1 条（缺代码或日期）")
+            "沪市 2 只 / 深市 1 只 / 写入 2 只 / 跳过 1 条（缺代码或日期） / "
+            "科创板 0 只 / 北交所 0 只 / ETF 0 只")
 
     def test_empty_is_all_zero(self):
         self.assertEqual(sm.stats_line(sm.summarize([], 0)),
-                         "沪市 0 只 / 深市 0 只 / 写入 0 只 / 跳过 0 条（缺代码或日期）")
+                         "沪市 0 只 / 深市 0 只 / 写入 0 只 / 跳过 0 条（缺代码或日期） / "
+                         "科创板 0 只 / 北交所 0 只 / ETF 0 只")
 
 
 class WriteMetaTest(unittest.TestCase):
@@ -426,7 +528,126 @@ class FetchRowsTest(unittest.TestCase):
         self.assertNotIn("sh", out["errors"])
 
 
+class FetchEtfListingDatesTest(unittest.TestCase):
+    """ETF 上市日：只取最早日期；空表 / 异常只计数不抛；并发结果不串。"""
+
+    class _Frame:
+        """最小 DataFrame 替身，只提供 _as_rows 需要的 to_dict。"""
+
+        def __init__(self, records):
+            self._records = list(records)
+
+        def to_dict(self, orient="records"):
+            return [dict(r) for r in self._records]
+
+    def test_earliest_date_is_kept(self):
+        frame = self._Frame([
+            {"日期": "2020-01-03", "收盘": 3.95},
+            {"日期": "2012-05-28", "收盘": 2.31},
+            {"日期": "2019-07-01", "收盘": 2.88},
+            {"日期": "2012-05-28", "收盘": 2.31},
+        ])
+        result = sm.fetch_etf_listing_dates(["510300"],
+                                            hist_fetch=lambda code: frame)
+        self.assertEqual(result, {"510300": "2012-05-28"})
+        self.assertEqual(result.requested, 1)
+        self.assertEqual(result.skipped, 0)
+
+    def test_english_date_column_is_accepted(self):
+        frame = self._Frame([{"date": "2014-08-11", "close": 2.5},
+                             {"date": "2018-01-02", "close": 2.7}])
+        result = sm.fetch_etf_listing_dates(["159915"],
+                                            hist_fetch=lambda code: frame)
+        self.assertEqual(result, {"159915": "2014-08-11"})
+
+    def test_empty_table_is_skipped_silently(self):
+        result = sm.fetch_etf_listing_dates(["159915"],
+                                            hist_fetch=lambda code: self._Frame([]))
+        self.assertEqual(result, {})
+        self.assertEqual(result.empty, 1)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(result.skipped, 1)
+
+    def test_single_failure_does_not_raise(self):
+        def boom(code):
+            raise RuntimeError("网络抖动")
+
+        result = sm.fetch_etf_listing_dates(["159915"], hist_fetch=boom)
+        self.assertEqual(result, {})
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(result.empty, 0)
+        self.assertEqual(result.skipped, 1)
+
+    def test_workers_keep_each_code_own_date(self):
+        mapping = {
+            "510300": "2012-05-28",
+            "510500": "2013-03-22",
+            "159915": "2014-08-11",
+            "512880": "2016-08-08",
+        }
+
+        def hist(code):
+            # 每个 code 返回两条，确认并发下不会把别的 code 日期串进来。
+            return self._Frame([
+                {"日期": "2020-01-02"},
+                {"日期": mapping[code]},
+            ])
+
+        # 传字符串也支持（内部走 _parse_code_list），workers>1 时映射仍按 code 正确。
+        result = sm.fetch_etf_listing_dates("510300,510500,159915,512880",
+                                            hist_fetch=hist, workers=4)
+        self.assertEqual(dict(result), mapping)
+        self.assertEqual(result.requested, 4)
+        self.assertEqual(result.skipped, 0)
+
+
+    def test_default_fetcher_calls_akshare_with_expected_args(self):
+        fake_akshare = mock.MagicMock()
+        fake_akshare.fund_etf_hist_em.return_value = self._Frame(
+            [{"日期": "2013-03-22"}])
+        with mock.patch.dict(sys.modules, {"akshare": fake_akshare}):
+            result = sm.fetch_etf_listing_dates(["510500"], now="2024-06-30")
+        self.assertEqual(result, {"510500": "2013-03-22"})
+        fake_akshare.fund_etf_hist_em.assert_called_once_with(
+            symbol="510500", period="daily", start_date="19900101",
+            end_date="20240630", adjust="")
+
+
 class CliTest(unittest.TestCase):
+    def test_include_etf_without_codes_warns_and_skips(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sm, "fetch_rows", return_value=_empty_fetch()), \
+                mock.patch.object(sm, "fetch_etf_listing_dates") as fetch_etf, \
+                mock.patch.object(sm, "_collection", side_effect=self._boom_collection), \
+                mock.patch.object(sm.logging, "basicConfig"), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = sm.main(["--dry-run", "--include-etf"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[warn] --include-etf 需要 --etf-codes/--etf-from-file",
+                      err.getvalue())
+        self.assertIn("ETF 0 只", out.getvalue())
+        fetch_etf.assert_not_called()
+
+    def test_etf_code_sources_are_mutually_exclusive(self):
+        rc, _, err = self._run(["--include-etf", "--etf-codes", "510300",
+                                "--etf-from-file", "codes.txt"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not allowed with argument", err)
+
+    def test_stats_include_star_bj_etf_counts(self):
+        fetched = {
+            "sh": [], "sz": [], "errors": {},
+            "star": [{"证券代码": "688981", "证券简称": "中芯国际",
+                      "上市日期": "2020-07-16"}],
+            "bj": [{"代码": "835185", "名称": "贝特瑞", "上市时间": "2020-07-10"}],
+        }
+        rc, out, _ = self._run(
+            ["--dry-run", "--include-star", "--include-bj", "--include-etf",
+             "--etf-codes", "510300,159915"],
+            fetched=fetched, etf_dates={"510300": "2012-05-28"})
+        self.assertEqual(rc, 0)
+        self.assertIn("科创板 1 只 / 北交所 1 只 / ETF 1 只", out)
+
     """命令行：dry-run 不碰库、参数错误 2、统计行格式、写库路径。"""
 
     def setUp(self):
@@ -439,19 +660,23 @@ class CliTest(unittest.TestCase):
     def _boom_collection(self):
         raise AssertionError("这条路径不该访问数据库")
 
-    def _run(self, argv, fetched=None):
+    def _run(self, argv, fetched=None, etf_dates=None):
         """跑 main()：抓取打桩；库默认「一碰就炸」，要写库的用例显式传 coll。"""
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "fetch_rows", return_value=fetched or _empty_fetch()), \
+                mock.patch.object(sm, "fetch_etf_listing_dates",
+                                  return_value=etf_dates or {}), \
                 mock.patch.object(sm, "_collection", side_effect=self._boom_collection), \
                 mock.patch.object(sm.logging, "basicConfig"):
             with redirect_stdout(out), redirect_stderr(err):
                 rc = sm.main(argv)
         return rc, out.getvalue(), err.getvalue()
 
-    def _run_with_coll(self, argv, fetched, coll):
+    def _run_with_coll(self, argv, fetched, coll, etf_dates=None):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "fetch_rows", return_value=fetched), \
+                mock.patch.object(sm, "fetch_etf_listing_dates",
+                                  return_value=etf_dates or {}), \
                 mock.patch.object(sm, "_collection", return_value=coll), \
                 mock.patch.object(sm.logging, "basicConfig"):
             with redirect_stdout(out), redirect_stderr(err):
