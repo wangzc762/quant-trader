@@ -4911,3 +4911,37 @@ DAYS 242 | FULL_POSITION_DAYS 212
    与基线比四窗口 —— 这是 y2 瓶颈的正面解法（此前因评估成本搁置）；
 3. `holdstats` 的输入契约（裸列表 vs `{"orders": [...]}`）写进 `--help` 或做兼容；
 4. 快照行口径已在 HANDOFF §57 注明，后续所有多格实验必须带这一行读数。
+
+## 2026-11-05 · 第 22 轮（analyze）· 从「满仓」继续往下挖：替换最弱 vs 四个小缺口
+
+**上轮读数的指向**：y1a 满仓 212/242（87.6%）、y2 满仓 237/243（97.5%）—— 策略的常态是「满仓」，
+`no_signal` 基本为 0，`below_threshold` 一年只有 1 天。也就是说：**选股不是瓶颈，退出与换仓才是**。
+§28 的「时间换仓」失败过一次（`max_hold_days` 82 天全覆盖、换仓后 7–30 天桶由 +12130 翻成 −9802），
+但那次是「按时间无差别砍」。现在要试的是**条件式替换**：只在「有明确更强的标的上线」时，
+才卖掉最弱的持仓 —— 与「时间换仓」是两回事。
+
+**本轮主线（我亲自改 `backend/engine/backtest.py`）**：`rotation.replace_weakest_gap`
+- 语义：`0` = 关闭（默认，逐字节不变）；`> 0` 时，**每 `replace_check_days` 个交易日**（默认 5）、
+  且当日无空槽、无待卖单时，把全池候选评一遍；取最高分候选与「最弱持仓当日重评分」比较，
+  差值 ≥ gap 就在次日开盘卖出最弱持仓（**只卖不买**，买入仍走正常的次日选股，避免同一天
+  既卖又买的价格假设）；同时 `metrics["replace_weakest"]` 记 `{checks, rotations, skipped_days}`。
+- 为什么不是每天：满仓日原先**完全跳过评估**，若每天都评全池 = 277 次/日 × 240 日 ≈ 6.6 万次，
+  单窗口从 ~40s 涨到几分钟；每 5 个交易日检查一次 ≈ 48 次，代价可接受，也符合「换仓不该是每日行为」。
+- 为什么只卖不买：引擎的买入发生在「当日评完候选 → 次日开盘成交」，卖出走 `pending_sells`。
+  若同日既排队卖又排队买，会假设「卖出成交后立刻用这笔钱买入」，与 T+1 的真实约束不符。
+- 通过标准（先登记，避免事后挑窗口）：在评分排序、四窗口、同一快照下，**至少 3 个窗口不劣于基线**
+  且 y2（当前最差窗口）改善；否则默认关闭。
+
+**并行三路（文件不相交）**
+| worker | 范围 | 交付 |
+|---|---|---|
+| W1 | `backend/scripts/backtest_holdstats.py` + `backend/tests/test_backtest_holdstats.py` | `--json` 接受「裸列表」的 orders（`--orders-out` 的产物），并在 `--help` 里写明两种输入形状；新增 3 条测试（裸列表、`{"orders": []}`、非法结构 exit 2） |
+| W2 | `backend/engine/screener.py` + 新建 `backend/tests/test_screening_slots.py` | `summary["slots"] = {held, max_stocks, new_slots}`（逐日可见「没空位」）；空持仓/超上限/脏 max_stocks 都要有确定值；新建 6 条测试 |
+| W3 | `backend/job_defs.py` + 新建 `backend/tests/test_daily_deep_budget.py` | 日报 `report_text` 加一行「深度分析预算：已用 X / 限额 Y（剩余 Z）」，`data_quality.deep_budget` 同步；Mongo 不可用降级成一行 warning，不翻 partial；5 条测试 |
+
+**明确不做**：不改 0.60 阈值、不改默认风控（8%/20%）、不碰 `max_etf_picks`（§57 已决）、
+不在本轮跑四窗口（留给 test 相位）。
+
+**为什么这三件是「本轮能做完」**：W1/W3 都是「加一个字段 + 降级路径」，W2 是「把已有
+`held_count/new_slots` 提到 summary」；引擎改动只在满仓分支的分支里加一条 `elif`，默认关闭时
+用「同输入两版输出逐字节相等」验证，风险可控。
