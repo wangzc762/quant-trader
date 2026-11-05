@@ -37,6 +37,15 @@
 config 时传 `prefetch_write=False`（缺的 K 线不联网、不写库）。确实要顺带补库时才加
 `--prefetch-write` —— 那是一次显式的「我要改数据」，不是默认行为。
 
+数据版本自证
+------------
+测量工具还得能证明「这批判读来自同一版数据」。每格的 `summarize_cell()` 把引擎的
+`data_snapshot` 原样抄成 `snapshot`；`--json` 顶层再给出 `snapshots`（成功格里去重
+后的快照，按 `max_updated_at` 排序、None 排最后）与 `mixed_snapshot`（是否出现过
+≥2 个不同的 `max_updated_at`，含「有的格有、有的格没有」），文本摘要在表头下补一行
+`快照：…`。2026-11-04 那次「16 格跑到一半数据被后台任务改写」的事故，在这套输出里
+会直接表现为 `mixed_snapshot=True` 和 `快照：不一致（N 个）`，而不是留给人事后比对。
+
 复用与分层
 ----------
 `read_codes_file` / `filter_by_type` / `build_config` 直接复用
@@ -92,6 +101,7 @@ DEFAULT_START = "2025-11-01"
 DEFAULT_END = "2026-10-31"
 
 #: `summarize_cell()` 抄走的 metrics 键；顺序即 JSON 里的键序，方便人眼比对。
+#: `snapshot` 放在末尾（后加字段不挤动既有键序，老的比对脚本仍能靠前缀对齐）。
 CELL_METRIC_KEYS = (
     "total_return",
     "benchmark_return",
@@ -100,7 +110,13 @@ CELL_METRIC_KEYS = (
     "total_trades",
     "skipped_no_data",
     "exit_reasons",
+    "snapshot",
 )
+
+#: 数据版本快照：引擎 metrics 里叫 `data_snapshot`，单格摘要里只叫 `snapshot`
+#: （摘要里每个键都已经是一格自己的读数，不必再带 `data_` 前缀）。
+SNAPSHOT_KEY = "snapshot"
+SNAPSHOT_SOURCE_KEY = "data_snapshot"
 
 #: 汇总表列：表头 / 右对齐。收益类列带 `%`，单位不靠 caption 猜。
 TABLE_HEADERS = ("pool", "mode", "n", "mean%", "median%",
@@ -331,16 +347,120 @@ def summarize_cell(metrics) -> dict:
     只抄不算是刻意的：summary 聚合的是收益率，而 `exit_reasons` 这种分布留给
     人看单格就行 —— 聚合它需要另一套口径（按交易数加权还是按格数？），
     这一版不猜。
+
+    `snapshot` 是 `data_snapshot` 的原样副本：整份 dict 照抄、字段一个不裁，
+    因为「这些格跑的是不是同一版数据」只能靠 `max_updated_at` / `docs` /
+    `codes` / `window` 这些字段自证（2026-11-04 的 16 格混版事故）。
     """
     source = metrics if isinstance(metrics, dict) else {}
     summary = {}
     for key in CELL_METRIC_KEYS:
+        if key == SNAPSHOT_KEY:
+            summary[key] = source.get(SNAPSHOT_SOURCE_KEY)
+            continue
         value = source.get(key)
         if key == "exit_reasons" and isinstance(value, dict):
             # 浅拷贝：改汇总不该反向污染引擎那份 metrics。
             value = dict(value)
         summary[key] = value
     return summary
+
+
+# ── 纯函数：数据版本快照对账 ────────────────────────────────────────────────
+
+def _snapshot_ts(snapshot):
+    """快照的版本标记：`max_updated_at` 转文本；非 dict / 缺键 / 空串 → None。
+
+    版本只认这一个字段：`docs` 行数相同不代表同一版数据（内容被改写可能行数
+    不变），而 `max_updated_at` 变了说明窗口内有文档被写过。
+    """
+    if not isinstance(snapshot, dict):
+        return None
+    return _text(snapshot.get("max_updated_at")) or None
+
+
+def _snapshot_sort_key(snapshot) -> tuple[bool, str]:
+    """按 `max_updated_at` 字符串升序，None 排最后。"""
+    stamp = _snapshot_ts(snapshot)
+    return (stamp is None, stamp or "")
+
+
+def _snapshot_key(snapshot) -> str:
+    """去重键：快照内容的规范化 JSON（dict 不可哈希）；转不了退回 repr。
+
+    按内容去重而不是按 `max_updated_at`：同一时刻也可能出现两份字段不同的
+    快照（例如行数变了），两份都留在 `snapshots` 里才是如实记录。
+    """
+    try:
+        return json.dumps(snapshot, sort_keys=True, ensure_ascii=False,
+                          default=str)
+    except (TypeError, ValueError):
+        return repr(snapshot)
+
+
+def _snapshot_count(value) -> str:
+    """快照里的计数：合法非负整数写数字，其余写「未知」（不猜）。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return "未知"
+    return str(value)
+
+
+def snapshot_report(rows) -> dict:
+    """成功格的数据版本对账：`{"snapshots": [...], "mixed_snapshot": bool}`。
+
+    * `snapshots`：成功格的 `snapshot` 按内容去重，再按 `max_updated_at`
+      字符串升序、None 排最后。部分格缺快照时保留一个 None —— 「有的格拿不到
+      快照」本身就是要报的信息，抹掉它会把「一半格没快照」读成「全都没有」。
+    * `mixed_snapshot`：所有成功格里出现过 ≥2 种 `max_updated_at`（缺快照算
+      一种独立的取值 None）→ True。两版数据混在一轮里，均值就不再是同一个
+      宇宙里的读数，必须在产物里显式标出来。
+
+    只数成功格：失败格没跑完，它（可能为空）的快照不该参与「这批读数是不是
+    同一版数据」的判断。空输入 / 全失败 → `{"snapshots": [], "mixed_snapshot":
+    False}`。
+    """
+    seen: set[str] = set()
+    snapshots: list = []
+    stamps: set = set()
+    for row in rows or ():
+        if not isinstance(row, dict) or "error" in row:
+            continue
+        metrics = row.get("metrics")
+        if not isinstance(metrics, dict):
+            continue
+        snapshot = metrics.get(SNAPSHOT_KEY)
+        stamps.add(_snapshot_ts(snapshot))
+        key = _snapshot_key(snapshot)
+        if key not in seen:
+            seen.add(key)
+            snapshots.append(snapshot)
+    snapshots.sort(key=_snapshot_sort_key)
+    return {"snapshots": snapshots, "mixed_snapshot": len(stamps) > 1}
+
+
+def format_snapshot_line(rows) -> str:
+    """快照对账的单行文本；没有成功格时返回空串（调用方据此不打印）。
+
+    单快照：`快照：2026-11-04 16:01:29（16054 行 / 5231 只）`
+    多快照：`快照：不一致（2 个）→ 2026-11-04 16:01:29, 2026-11-05 09:12:00`
+    都拿不到：`快照：未知`
+
+    只有一份快照但缺 `max_updated_at` 时也写「未知」：这行回答的是「哪一版
+    数据」，没有版本标记就没有可写的答案，行数/只数留在 JSON 的 `snapshots` 里。
+    """
+    snapshots = snapshot_report(rows)["snapshots"]
+    if not snapshots:
+        return ""
+    if len(snapshots) > 1:
+        stamps = ", ".join(_snapshot_ts(snapshot) or "未知"
+                           for snapshot in snapshots)
+        return f"快照：不一致（{len(snapshots)} 个）→ {stamps}"
+    snapshot = snapshots[0]
+    stamp = _snapshot_ts(snapshot)
+    if stamp is None:
+        return "快照：未知"
+    return (f"快照：{stamp}（{_snapshot_count(snapshot.get('docs'))} 行 / "
+            f"{_snapshot_count(snapshot.get('codes'))} 只）")
 
 
 # ── 纯函数：分组聚合 ────────────────────────────────────────────────────────
@@ -462,6 +582,19 @@ def format_table(summary, with_cap=None) -> str:
     lines = [_table_line(headers, widths, aligned),
              "  ".join("-" * width for width in widths)]
     lines.extend(_table_line(row, widths, aligned) for row in rows)
+    return "\n".join(lines)
+
+
+def _table_with_note(table: str, note: str) -> str:
+    """把一行注记插到表头/分隔线之后、数据行之前；`note` 为空则原样返回。
+
+    注记不参与定宽：它是给人看的一行说明（快照对账），插进表里比贴在表尾更
+    不容易被漏读，但也不该让 `format_table()` 的定宽契约变得含糊。
+    """
+    if not note:
+        return table
+    lines = table.splitlines()
+    lines.insert(2, note)
     return "\n".join(lines)
 
 
@@ -763,9 +896,14 @@ def main(argv: list[str] | None = None) -> int:
     ok_rows = [row for row in rows if "error" not in row]
     failed_rows = [row for row in rows if "error" in row]
     summary = summarize(ok_rows)
+    snapshots = snapshot_report(ok_rows)
 
+    # 快照行只在有数据行时出现：空表下面跟一句「快照：未知」只会把人往
+    # 「这次跑了但没拿到快照」上引，实际是「一格都没成」。
+    note = format_snapshot_line(ok_rows) if summary else ""
     # 显式传 with_cap：即使所有格都失败（summary 为空），给了参数也要有 cap 列。
-    print(format_table(summary, with_cap=bool(plan["caps"])))
+    print(_table_with_note(
+        format_table(summary, with_cap=bool(plan["caps"])), note))
     print(f"格数={len(rows)} 成功={len(ok_rows)} 失败={len(failed_rows)}")
 
     run_config = {
@@ -790,6 +928,10 @@ def main(argv: list[str] | None = None) -> int:
         "cells": ok_rows,
         "failed": failed_rows,
         "summary": summary,
+        # 数据版本自证：不传 --json 时这两个键没有落盘的地方，stdout 也不打印
+        # 它们的键名（文本只出下面那行「快照：…」）。
+        "snapshots": snapshots["snapshots"],
+        "mixed_snapshot": snapshots["mixed_snapshot"],
     }
     if args.json_path:
         try:

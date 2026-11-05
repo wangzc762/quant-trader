@@ -28,6 +28,16 @@ _BENCHMARK_ALIGN_DAYS = 10
 # 只多了空白的手写配置则会被接受（空白不是语义）。
 _SELECTION_RANKS = ("score", "reverse", "random")
 
+# 买入线：当天排名分 >= 0.6 的候选才算「过线」，才有资格排进买入队列。
+# 抽成常量是因为「过线/不过线」现在有两个读者：选股循环的 `score >= ...`
+# 与 top_unbuyable_score 的 `score < ...`。两处各写一个 0.6 迟早会漂移，
+# 而漂移后 reason 会把「其实没到线」记成别的态 —— 静默的归因错误。
+_BUY_SCORE_THRESHOLD = 0.6
+
+# 候选归因四态（reason 的全部取值，也是 metrics["candidate_reasons"] 的键序）。
+# 顺序固定：ok → no_signal → below_threshold → no_slot，跨轮比较时不能改。
+_CANDIDATE_REASONS = ("ok", "no_signal", "below_threshold", "no_slot")
+
 # 引擎真正会读的 risk_overrides 键。不在这张表里的键一律 warning ——
 # 静默忽略一个「以为生效了」的参数，会让整轮实验得出反向结论：
 # 2026-11-05 的 `max_etf_picks` 被写进 risk_overrides，引擎照跑不报错，
@@ -56,6 +66,32 @@ def _days_between(start: str, end: str) -> int | None:
     except (TypeError, ValueError):
         return None
     return (d2 - d1).days
+
+
+def _candidate_reason(passed: int, buyable: int, top_score: float | None) -> str:
+    """当天候选「为什么没买到」的归因（四态，跨轮比较必须逐字一致）。
+
+    判定树（顺序即优先级，严格照这个口径实现）：
+    - `buyable > 0` → `"ok"`：当天真的排进了 ≥1 只买单（哪怕 buyable < passed，
+      被 top_n/仓位裁剪过也只算「买到了」）；
+    - `buyable == 0` 且 `passed == 0`：
+      - `top_score` 为 None 或 <= 0 → `"no_signal"`：当天一只可评的都没有；
+      - 否则 → `"below_threshold"`：有候选，但最高分都没到 0.6 买入线；
+    - `buyable == 0` 且 `passed > 0` → `"no_slot"`：有信号但没买到。档位
+      （max_stocks/top_n）、ETF 配额、资金/风控任何一处拦下都归这里 ——
+      对策略而言都是「有信号、没成交」。
+
+    注意：满仓整天跳过选股时上面根本没算候选，记录的是 passed=0 /
+    top_score=None，按口径落到 `"no_signal"`。这是「当天没有可评结果」的
+    字面归因，不是判定树的错误；要看仓位影响请配合 slots_free 一起读。
+    """
+    if buyable > 0:
+        return "ok"
+    if passed == 0:
+        if top_score is None or top_score <= 0:
+            return "no_signal"
+        return "below_threshold"
+    return "no_slot"
 
 
 def evaluate_symbol(*args, **kwargs):
@@ -118,10 +154,12 @@ class BacktestEngine:
         self.take_profit_pct: float = risk_overrides.get("take_profit_pct", risk_cfg.get("take_profit_pct", 0.2))
         self.top_n: int = config.get("top_n", 3)
         # 候选留痕（默认关闭）：开启后每天收盘选股循环额外记一条
-        # {date, held, slots_free, passed, top_score, buyable}，用来区分
-        # 「满仓整天跳过选股」「当天没有候选过线」和「过了线但被额度/档位
-        # （top_n、max_stocks、空余仓位）卡住」。
-        # 关闭时 _build_result 不产出 metrics["candidate_days"]，既有输出不变。
+        # {date, held, slots_free, passed, top_score, buyable, reason,
+        #  top_unbuyable_score}，用来区分「满仓整天跳过选股」「当天没有候选
+        # 过线」「过了线但被额度/档位（top_n、max_stocks、空余仓位、ETF 配额）
+        # 卡住」—— 四态判定见 `_candidate_reason`。
+        # 关闭时 _build_result 不产出 metrics["candidate_days"] /
+        # ["candidate_reasons"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
         # 评分排序对照组（默认关闭）：买入线判定仍用真实 score（该不该有候选
         # 不变），只换「过线候选内部的排序」。三种模式互斥：
@@ -395,6 +433,9 @@ class BacktestEngine:
         # 当日候选留痕的暂存值；record_candidates 关闭时这里不做任何额外计算。
         cand_passed = 0
         cand_top_score = None
+        # 未过线候选里的最高分：回答「离 0.60 还差多少」。全部过线或一只
+        # 可评的都没有时保持 None。
+        cand_top_unbuyable = None
         cand_buyable = 0
         if occupied < self.max_stocks:
             pending_sell_codes = {o["code"] for o in self.pending_sells}
@@ -434,10 +475,16 @@ class BacktestEngine:
                 # top_score 口径 = 当天所有可评标的里的最高排名分（不论是否过线）。
                 # 这样 passed=0 时还能看出「离买入线多近」：0.59 说明是阈值问题，
                 # 若只统计过线的候选，这条信息就没了（永远是 None）。
-                if self.record_candidates and (
-                        cand_top_score is None or score > cand_top_score):
-                    cand_top_score = score
-                if score >= 0.6:
+                # top_unbuyable_score = 未过线候选里的最高分，passed=0 时它
+                # 就等于 top_score；全部过线 / 一只可评的都没有 → None。
+                if self.record_candidates:
+                    if cand_top_score is None or score > cand_top_score:
+                        cand_top_score = score
+                    if (score < _BUY_SCORE_THRESHOLD
+                            and (cand_top_unbuyable is None
+                                 or score > cand_top_unbuyable)):
+                        cand_top_unbuyable = score
+                if score >= _BUY_SCORE_THRESHOLD:
                     scores.append((code, score, result))
             if skipped_today and not evaluable_count:
                 # 整日全部标的都不可评：scores 为空 → 当天空仓，不报错。
@@ -452,8 +499,8 @@ class BacktestEngine:
             # 按 (-bars, code) 重排后 9 笔/+3.85%）。(-score, code) 是全序，
             # 因此选股结果与 universe 输入顺序无关。
             if self.selection_rank == "random":
-                # 对照组：买入线判定仍是上面的真实 score（`if score >= 0.6`
-                # 一个字没动），这里只替换「排序」—— 与主线唯一的差别。
+                # 对照组：买入线判定仍是上面的真实 score（`score >=
+                # _BUY_SCORE_THRESHOLD`，一个字节没动），这里只替换「排序」——
                 # 键按 (种子, 日期, code) 派生，每个候选一个独立 Random：
                 # - 同一天同一池完全可复现，跨进程也一致（Mersenne Twister
                 #   对固定种子的 random() 序列是稳定的），不碰全局 random 状态；
@@ -512,24 +559,32 @@ class BacktestEngine:
 
         if self.record_candidates:
             # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
-            # 选股循环被跳过，这里记 passed=0/top_score=None/buyable=0 —— 这四
-            # 个键回答不了「空位够的话会不会过线」，但能看出当天 buyable 为 0
-            # 的原因是额度而不是没有信号。
+            # 选股循环被跳过，这里记 passed=0/top_score=None/buyable=0：这三个
+            # 数字回答不了「空位够的话会不会过线」，但 reason 让当天的「没买到」
+            # 原因一眼可见（满仓跳过的日子按口径落到 no_signal，因为当天根本
+            # 没算候选 —— 这是记录口径的边界，不是判定树的错误）。
             # held = 当日收盘选股前的实际持仓只数（T+1 开盘已成交；止损/止盈
             # 要等次日开盘才卖，所以已排队卖出的仓位此刻仍算持仓）。
             # slots_free = 当日真正的选股空槽 = max_stocks - occupied（下限 0），
             # 与 `_simulate_day` 里的 `slots` 同一口径：occupied 已扣掉待卖、
             # 加上待买，所以「满仓但今天有止损单排队」时 slots_free 仍为正 ——
             # 用 held 算会把它误判成 0。
+            # 键顺序固定为 {date, held, slots_free, passed, top_score, buyable,
+            # reason, top_unbuyable_score}：多一个键/换顺序下游解析就得改。
             held = len(self.positions)
+            top_score = (None if cand_top_score is None
+                         else float(cand_top_score))
+            top_unbuyable = (None if cand_top_unbuyable is None
+                             else float(cand_top_unbuyable))
             self.candidate_days.append({
                 "date": date_str,
                 "held": held,
                 "slots_free": max(0, self.max_stocks - occupied),
                 "passed": cand_passed,
-                "top_score": (None if cand_top_score is None
-                              else float(cand_top_score)),
+                "top_score": top_score,
                 "buyable": cand_buyable,
+                "reason": _candidate_reason(cand_passed, cand_buyable, top_score),
+                "top_unbuyable_score": top_unbuyable,
             })
 
         total_assets = self.cash
@@ -920,6 +975,13 @@ class BacktestEngine:
             # 列表。关闭时不加这个键，既有 metrics 逐字节不变。
             metrics["candidate_days"] = sorted(
                 self.candidate_days, key=lambda d: d["date"])
+            # 四态计数（四个键恒在、含 0），与 candidate_days 同源：
+            # 各键之和恒等于 len(candidate_days)。窗口里「没信号」多少天、
+            # 「过线了但没槽位/配额」多少天，看这一行就够，不用逐日翻。
+            counts = {reason: 0 for reason in _CANDIDATE_REASONS}
+            for day in self.candidate_days:
+                counts[day["reason"]] += 1
+            metrics["candidate_reasons"] = counts
         return {
             "task_id": self.task_id,
             "status": status,

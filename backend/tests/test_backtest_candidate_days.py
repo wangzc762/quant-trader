@@ -23,8 +23,23 @@
 - `buyable`：过线候选里真正排进买入队列的只数，即被
   `min(top_n, 空余档位)` 裁过之后的数；与 passed 的差就是被额度卡掉的部分。
   次日开盘若价格/资金允许，这些就是实际成交的买单。
+- `reason`：当天「为什么没买到」的四态归因（口径固定、跨轮可比）：
+  `buyable > 0` → `"ok"`；`buyable == 0` 且 `passed == 0` 时，`top_score`
+  为 None 或 ≤0 → `"no_signal"`、否则 → `"below_threshold"`；
+  `buyable == 0` 且 `passed > 0` → `"no_slot"`（档位/ETF 配额/资金/风控
+  任何一处拦下都算）。注意 buyable < passed 但仍 >0 时是 `"ok"`。
+  满仓整天跳过选股的日子根本没算候选（passed=0、top_score=None），按口径
+  落到 `"no_signal"`；「是不是满仓」要看 `slots_free`，别只看 reason。
+- `top_unbuyable_score`：当天**未过线**（score < 0.6）候选里的最高分；
+  `passed == 0` 时它等于 `top_score`；全部过线 / 没有可评标的时为 None。
+  它回答「离 0.60 还差多少」，top_score 回答「当天最好成绩是多少」。
 
-键顺序固定为 `{date, held, slots_free, passed, top_score, buyable}`。
+键顺序固定为 `{date, held, slots_free, passed, top_score, buyable, reason,
+top_unbuyable_score}`。
+
+`metrics["candidate_reasons"]`（同样只在开启时出现）是 reason 的天数计数：
+`{ok, no_signal, below_threshold, no_slot}` 四键恒在（含 0），各值之和
+恒等于 `len(metrics["candidate_days"])`。
 
 另外，选股排序用 `(-score, code)` 全序（平票按代码升序），universe 的输入
 顺序不影响成交结果；`UniverseOrderTest` 守住这一点。
@@ -145,12 +160,14 @@ class DefaultOffTest(_CandidateEngineCase):
         self.assertEqual(eng.candidate_days, [], "关闭时不该累积任何候选快照")
         metrics = eng._build_result("done")["metrics"]
         self.assertNotIn("candidate_days", metrics)
-        # 错误路径同样不能凭空多出这个键
+        self.assertNotIn("candidate_reasons", metrics)
+        # 错误路径同样不能凭空多出这两个键
         err_metrics = eng._build_result("error", "boom")["metrics"]
         self.assertNotIn("candidate_days", err_metrics)
+        self.assertNotIn("candidate_reasons", err_metrics)
 
     def test_default_off_metrics_keys_are_unchanged(self):
-        """关闭时 metrics 不多出 candidate_days；其余键固定（含 breakeven_trades）。"""
+        """关闭时 metrics 不多出 candidate_days/candidate_reasons；其余键固定。"""
         eng = self._engine()
         scores = {"600519": 0.8, "000858": 0.7, "601318": 0.6}
         with self._patches(_score_map(scores)):
@@ -173,6 +190,7 @@ class DefaultOffTest(_CandidateEngineCase):
             "max_etf_picks", "max_etf_picks_requested",
         ])
         self.assertNotIn("candidate_days", metrics)
+        self.assertNotIn("candidate_reasons", metrics)
 
 
 class CountsTest(_CandidateEngineCase):
@@ -192,15 +210,20 @@ class CountsTest(_CandidateEngineCase):
             "passed": 2,        # 0.9 / 0.62 过线，0.59 不过
             "top_score": 0.9,
             "buyable": 2,       # top_n=3、空余 5 档 → 过线的都能排进队列
+            "reason": "ok",     # 买到 ≥1 只就是 ok，与买到几成无关
+            "top_unbuyable_score": 0.59,    # 没过线里最高的那个
         }])
-        # 结构固定为这六个键、顺序固定（多一个键/换顺序下游就得改解析）
+        # 结构固定为这八个键、顺序固定（多一个键/换顺序下游就得改解析）
         self.assertEqual(list(rows[0]), ["date", "held", "slots_free",
-                                         "passed", "top_score", "buyable"])
+                                         "passed", "top_score", "buyable",
+                                         "reason", "top_unbuyable_score"])
         self.assertIsInstance(rows[0]["held"], int)
         self.assertIsInstance(rows[0]["slots_free"], int)
         self.assertIsInstance(rows[0]["passed"], int)
         self.assertIsInstance(rows[0]["top_score"], float)
         self.assertIsInstance(rows[0]["buyable"], int)
+        self.assertIsInstance(rows[0]["reason"], str)
+        self.assertIsInstance(rows[0]["top_unbuyable_score"], float)
 
     def test_top_score_reports_best_score_even_below_buy_line(self):
         """passed=0 时 top_score 仍要有值：它是「离买入线多近」的唯一线索。"""
@@ -234,6 +257,7 @@ class CountsTest(_CandidateEngineCase):
         self.assertEqual(row, {
             "date": "2026-01-05", "held": 0, "slots_free": 5, "passed": 0,
             "top_score": None, "buyable": 0,
+            "reason": "no_signal", "top_unbuyable_score": None,
         })
 
     def test_index_symbol_does_not_inflate_counts(self):
@@ -267,6 +291,10 @@ class BuyableTest(_CandidateEngineCase):
         day1 = rows[0]
         self.assertEqual(day1["passed"], 4)
         self.assertEqual(day1["buyable"], 2, "top_n=2 要卡掉 2 只")
+        self.assertEqual(day1["reason"], "ok",
+                         "buyable=2 < passed=4 仍算 ok：归因只看「买到没有」")
+        self.assertIsNone(day1["top_unbuyable_score"],
+                          "四只都过线，没有「没买到的低分股」可报")
 
         fills = [o for o in eng.orders
                  if o["action"] == "买入" and o["date"] == "2026-01-06"]
@@ -278,7 +306,7 @@ class BuyableTest(_CandidateEngineCase):
         self.assertEqual((day2["passed"], day2["buyable"]), (2, 2))
 
     def test_buyable_zero_when_slots_are_exhausted(self):
-        """仓位满了就不是「没信号」：当天 buyable=0 是额度造成的。"""
+        """满仓整天跳过选股：按口径记 no_signal，额度状态看 slots_free=0。"""
         eng = self._engine(record_candidates=True, top_n=3,
                            risk_overrides={"max_stocks": 1},
                            universe=["600519", "000858", "601318"])
@@ -292,13 +320,17 @@ class BuyableTest(_CandidateEngineCase):
         rows = eng._build_result("done")["metrics"]["candidate_days"]
         self.assertEqual((rows[0]["passed"], rows[0]["buyable"]), (3, 1),
                          "3 只过线但只有 1 个空位")
+        self.assertEqual(rows[0]["reason"], "ok",
+                         "买到 1 只就算 ok，即便另有 2 个信号因档位没排上")
         buys = [o for o in eng.orders if o["action"] == "买入"]
         self.assertEqual(len(buys), 1)
-        # 满仓当天整段选股被跳过：held=max_stocks、slots_free=0，
-        # 说明「没选股」是因为仓位满了，不是因为没信号。
+        # 满仓当天整段选股被跳过：held=max_stocks、slots_free=0。
+        # reason 是 (passed, buyable, top_score) 的纯函数，这种日子按口径记
+        # no_signal；「是满仓而不是没信号」只能靠 slots_free=0 读出来。
         self.assertEqual(rows[1], {
             "date": "2026-01-06", "held": 1, "slots_free": 0, "passed": 0,
             "top_score": None, "buyable": 0,
+            "reason": "no_signal", "top_unbuyable_score": None,
         })
 
 
@@ -360,16 +392,19 @@ class OrderAndKeyTest(_CandidateEngineCase):
         _, on = _run(True)
 
         self.assertNotIn("candidate_days", off["metrics"])
+        self.assertNotIn("candidate_reasons", off["metrics"],
+                         "计数也只在开启时才产出")
         self.assertEqual(len(on["metrics"]["candidate_days"]), 3)
         self.assertEqual(on["nav_curve"], off["nav_curve"])
         self.assertEqual(on["orders"], off["orders"])
 
         on_metrics = dict(on["metrics"])
         on_metrics.pop("candidate_days")
+        on_metrics.pop("candidate_reasons")
         self.assertEqual(
             json.dumps(on_metrics, sort_keys=True, ensure_ascii=False),
             json.dumps(off["metrics"], sort_keys=True, ensure_ascii=False),
-            "除 candidate_days 外任何 metrics 变化都是回归")
+            "除 candidate_days/candidate_reasons 外任何 metrics 变化都是回归")
 
     def test_error_path_follows_same_rule(self):
         """status=error 时：开启才带键（空列表），关闭时没有。"""
@@ -381,6 +416,9 @@ class OrderAndKeyTest(_CandidateEngineCase):
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["metrics"]["candidate_days"], [])
+        self.assertEqual(result["metrics"]["candidate_reasons"], {
+            "ok": 0, "no_signal": 0, "below_threshold": 0, "no_slot": 0,
+        }, "一条候选都没有时四个计数键也要在，全是 0")
         self.assertEqual(result["metrics"]["skipped_no_data"], 0)
         self.assertEqual(result["metrics"]["exit_reasons"], {})
 
@@ -496,6 +534,186 @@ class HeldSlotsTest(_CandidateEngineCase):
         self.assertEqual((rows[1]["held"], rows[1]["slots_free"]), (3, 2),
                          "成交后次日 held 递增、slots_free 相应减少")
         self.assertEqual(len([o for o in eng.orders if o["action"] == "买入"]), 3)
+
+
+class ReasonTest(_CandidateEngineCase):
+    """reason 四态：每个一条最小构造场景（判定树见 backtest._candidate_reason）。"""
+
+    def test_ok_when_at_least_one_buy_is_queued(self):
+        eng = self._engine(record_candidates=True)
+        with self._patches(_score_map({"600519": 0.9, "000858": 0.8,
+                                       "601318": 0.7})):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual((row["passed"], row["buyable"], row["reason"]),
+                         (3, 3, "ok"))
+        self.assertIsNone(row["top_unbuyable_score"],
+                          "全员过线 → 没有「没买到的低分股」")
+
+    def test_below_threshold_when_candidates_miss_the_buy_line(self):
+        eng = self._engine(record_candidates=True)
+        with self._patches(_score_map({"600519": 0.59, "000858": 0.42,
+                                       "601318": 0.30})):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual((row["passed"], row["buyable"]), (0, 0))
+        self.assertEqual(row["reason"], "below_threshold")
+        self.assertEqual(row["top_unbuyable_score"], row["top_score"],
+                         "passed=0 时 top_unbuyable_score 就是 top_score")
+
+    def test_no_signal_when_nothing_is_evaluable(self):
+        eng = self._engine(record_candidates=True, universe=["600519", "000858"])
+        with self._patches(_score_map({}, unevaluable={"600519", "000858"})), \
+                self.assertLogs(bt.logger, level="WARNING"):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual((row["passed"], row["top_score"], row["buyable"]),
+                         (0, None, 0))
+        self.assertEqual(row["reason"], "no_signal")
+        self.assertIsNone(row["top_unbuyable_score"])
+
+    def test_no_signal_when_top_score_is_not_positive(self):
+        eng = self._engine(record_candidates=True)
+        with self._patches(_score_map({"600519": 0.0, "000858": 0.0,
+                                       "601318": 0.0})):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual(row["top_score"], 0.0)
+        self.assertEqual(row["reason"], "no_signal",
+                         "top_score<=0 与「取不到分」同一口径")
+
+    def test_no_slot_when_signal_is_capped_by_etf_quota(self):
+        eng = self._engine(record_candidates=True, top_n=3,
+                           risk_overrides={"max_stocks": 3}, max_etf_picks=1,
+                           universe=["159915", "510050", "600519"])
+        hot = {"159915": 0.9, "510050": 0.9, "600519": 0.9}
+        with self._patches(_score_map(hot)):
+            eng._simulate_day("2026-01-05")     # 买 159915+600519，510050 被配额跳过
+        with self._patches(_score_map(hot)):
+            eng._simulate_day("2026-01-06")     # 510050 过线，但 ETF 配额已满
+
+        rows = eng._build_result("done")["metrics"]["candidate_days"]
+        self.assertEqual((rows[0]["passed"], rows[0]["buyable"]), (3, 2))
+        self.assertEqual(rows[0]["reason"], "ok")
+        self.assertEqual((rows[1]["passed"], rows[1]["buyable"]), (1, 0))
+        self.assertEqual(rows[1]["slots_free"], 1,
+                         "还有空槽，是配额而非档位卡住 —— 同样记 no_slot")
+        self.assertEqual(rows[1]["reason"], "no_slot")
+
+
+class TopUnbuyableScoreTest(_CandidateEngineCase):
+    """top_unbuyable_score：回答「离 0.60 还差多少」。"""
+
+    def test_reports_highest_score_below_the_buy_line(self):
+        eng = self._engine(record_candidates=True, top_n=2,
+                           universe=["600519", "000858", "601318", "600036"])
+        with self._patches(_score_map({"600519": 0.9, "000858": 0.62,
+                                       "601318": 0.59, "600036": 0.55})):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual((row["passed"], row["buyable"]), (2, 2))
+        self.assertEqual(row["top_score"], 0.9)
+        self.assertEqual(row["top_unbuyable_score"], 0.59,
+                         "只统计未过线（<0.6）的候选，取其中最高分")
+
+    def test_none_when_every_candidate_passes(self):
+        eng = self._engine(record_candidates=True, universe=["600519", "000858"])
+        with self._patches(_score_map({"600519": 0.9, "000858": 0.7})):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual(row["passed"], 2)
+        self.assertIsNone(row["top_unbuyable_score"])
+
+    def test_none_when_no_candidate_is_evaluable(self):
+        eng = self._engine(record_candidates=True, universe=["600519", "000858"])
+        with self._patches(_score_map({}, unevaluable={"600519", "000858"})), \
+                self.assertLogs(bt.logger, level="WARNING"):
+            eng._simulate_day("2026-01-05")
+
+        row = eng._build_result("done")["metrics"]["candidate_days"][0]
+        self.assertEqual(row["passed"], 0)
+        self.assertIsNone(row["top_unbuyable_score"])
+
+
+class CandidateReasonsTest(_CandidateEngineCase):
+    """candidate_reasons：四态计数，与 candidate_days 同源、各值之和 = 总天数。"""
+
+    # 4 只标的、4 个档位、ETF 配额 1：第 1 天买进 3 只后，510050 从第 2 天起
+    # 是唯一未被持有的候选，于是可以按日期精确制造四种 reason。
+    MIXED_CODES = ["159915", "510050", "600519", "600036"]
+
+    def _mixed_engine(self):
+        return self._engine(record_candidates=True, top_n=3,
+                            risk_overrides={"max_stocks": 4},
+                            max_etf_picks=1, universe=list(self.MIXED_CODES))
+
+    def test_counts_follow_reasons_and_sum_to_total_days(self):
+        eng = self._mixed_engine()
+        hot = {code: 0.9 for code in self.MIXED_CODES}
+
+        with self._patches(_score_map(hot)):
+            eng._simulate_day("2026-01-05")     # ok：买 159915/600036/600519
+        with self._patches(_score_map(hot)):
+            eng._simulate_day("2026-01-06")     # no_slot：510050 过线，配额满
+        with self._patches(_score_map({"510050": 0.5})):
+            eng._simulate_day("2026-01-07")     # below_threshold
+        with self._patches(_score_map({}, unevaluable={"510050"})), \
+                self.assertLogs(bt.logger, level="WARNING"):
+            eng._simulate_day("2026-01-08")     # no_signal：唯一候选没数据
+        with self._patches(_score_map({"510050": 0.9})):
+            eng._simulate_day("2026-01-09")     # no_slot：配额仍满
+
+        metrics = eng._build_result("done")["metrics"]
+        rows = metrics["candidate_days"]
+        self.assertEqual([r["reason"] for r in rows],
+                         ["ok", "no_slot", "below_threshold",
+                          "no_signal", "no_slot"])
+        self.assertEqual(metrics["candidate_reasons"], {
+            "ok": 1, "no_signal": 1, "below_threshold": 1, "no_slot": 2,
+        })
+        self.assertEqual(sum(metrics["candidate_reasons"].values()), len(rows),
+                         "计数必须正好覆盖 candidate_days 的每一天")
+
+    def test_four_keys_present_with_zero_counts_on_error_path(self):
+        eng = self._mixed_engine()
+        metrics = eng._build_result("error", "无交易日数据")["metrics"]
+        self.assertEqual(metrics["candidate_days"], [])
+        self.assertEqual(metrics["candidate_reasons"], {
+            "ok": 0, "no_signal": 0, "below_threshold": 0, "no_slot": 0,
+        })
+        self.assertEqual(list(metrics["candidate_reasons"]),
+                         ["ok", "no_signal", "below_threshold", "no_slot"])
+
+
+class KeyOrderTest(_CandidateEngineCase):
+    """键序：日快照 8 键固定；candidate_reasons 紧跟 candidate_days。"""
+
+    ROW_KEYS = ["date", "held", "slots_free", "passed", "top_score",
+                "buyable", "reason", "top_unbuyable_score"]
+    REASON_KEYS = ["ok", "no_signal", "below_threshold", "no_slot"]
+
+    def test_row_and_metrics_key_order(self):
+        eng = self._engine(record_candidates=True)
+        with self._patches(_score_map({"600519": 0.9, "000858": 0.62,
+                                       "601318": 0.59})):
+            eng._simulate_day("2026-01-05")
+
+        metrics = eng._build_result("done")["metrics"]
+        row = metrics["candidate_days"][0]
+        self.assertEqual(list(row), self.ROW_KEYS)
+        self.assertIsInstance(row["reason"], str)
+        self.assertIsInstance(row["top_unbuyable_score"], float)
+
+        self.assertEqual(list(metrics)[-2:],
+                         ["candidate_days", "candidate_reasons"],
+                         "两个键必须落在 metrics 末尾，且顺序固定")
+        self.assertEqual(list(metrics["candidate_reasons"]), self.REASON_KEYS)
 
 
 if __name__ == "__main__":

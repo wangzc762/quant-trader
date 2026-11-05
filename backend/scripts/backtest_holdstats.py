@@ -39,23 +39,47 @@
   乘 100 显示）；`avg_return` / `median_return` 是百分比保留 2 位。桶按笔数
   降序、同笔数按桶名升序，`orders` 顺序不影响结果。
 
+池过滤（`--filter-type` / `--pool-file`）
+-----------------------------------------
+`--filter-type {all,etf,stock}`（默认 `all`，与 `backtest_pool` 同名同义）按
+代码前缀分个股 / ETF；`--pool-file PATH` 读一份代码清单（每行一个代码，`#`
+注释，可带 `.SH` / `.SZ` 后缀，复用 `backtest_pool.read_codes_file`）；两者都
+给时取**交集**。
+
+过滤发生在**配对之前**，粒度是**整只标的**：先按代码决定一只票留不留，再整体
+保留或整体剔除它的全部 order，最后才走 FIFO 配对。所以不会出现「某只 ETF 的
+买单留下、卖单被筛掉」这种假未平仓 —— 留下来的标的，买卖单一定是同一套。
+
+被剔除的 order 记进 `filtered_out`（并按买 / 卖分列，文本里单独一行），**不并
+进** `skipped_sells`：后者是「卖出没有对应买入」的脏数据 / 口径错位，两本账
+混在一起，事后就分不清是过滤掉了还是数据坏了。
+
+不传这两个参数时一条 order 都不动：stdout 不加「池：」行、`--out` 也不多
+`universe` / `filtered_out` 键，输出与改动前逐字节一致。
+
 分层
 ----
+`instruments` / `filter_orders` / `build_universe` / `format_universe` /
 `pair_trades` / `hold_buckets` / `reason_bucket` / `by_reason` /
 `factor_buckets` / `long_losers` / `summarize` / `load_orders` /
 `build_config` 是纯函数：不读文件、不连库、不看系统时钟，单测直接调。
-`_read_json` 才碰文件。
+`_read_json` / `_read_pool_file` 才碰文件。
 
 引擎只在 `_run_backtest()` 里延迟 import —— `--help`、参数校验、读 JSON 都不会
 把 pandas/akshare 那一串重依赖拉起来，测试也只需打桩这一个入口。代码清单读取
-与类型过滤复用 `backtest_pool.read_codes_file` / `filter_by_type`，口径与仓库里
-其它回测脚本一致。
+与 ETF / 个股的类型判定复用 `backtest_pool.read_codes_file` / `filter_by_type`
+（后者只按 `instrument_kind.is_etf_code` 的前缀口径判定、不查类型快照），口径
+与仓库里其它回测脚本一致。
 
 跑法
 ----
     python -m backend.scripts.backtest_holdstats --json result.json
     python -m backend.scripts.backtest_holdstats --json result.json --min-days 90 --limit 5
     python -m backend.scripts.backtest_holdstats --json result.json --by-factor
+    python -m backend.scripts.backtest_holdstats --json result.json --filter-type etf
+    python -m backend.scripts.backtest_holdstats --json result.json --pool-file etf.txt
+    python -m backend.scripts.backtest_holdstats --json result.json --filter-type stock \\
+        --pool-file watch.txt          # 交集：清单里的个股
     python -m backend.scripts.backtest_holdstats --run --codes-file codes.txt \\
         --start 2024-01-01 --end 2024-12-31 --hold-days 30 --out hold30.json
     python -m backend.scripts.backtest_holdstats --run --codes-file codes.txt --quiet
@@ -71,6 +95,13 @@
 `--by-factor` 只在文本里多打印一段「按因子归因」；`--out` 的 JSON 顶层恒定
 带 `by_factor`（不给 flag 时是 `{}`），配对出的每条 trade 也带买入单的
 `features`（没有就是 `{}`），所以落盘的 JSON 可以直接再喂回来做归因。
+
+显式给了 `--filter-type`（含 `all`）或 `--pool-file` 时，文本首行多一行生效口径
+（`池：all（277 只）` / `池：stock（86 只）`；用了 `--pool-file` 时口径名写
+`pool-file`），`--out` 顶层多 `universe`（`{"filter_type", "pool_size", "codes"}`，
+`codes` 按字典序最多列 40 个）与 `filtered_out`。`pool_size` 是**本报告覆盖到
+的**标的数（订单里出现过的代码去重），不是池文件的原始行数 —— 池里没成交的
+代码不进报告。两个参数都不给时只有 `all` 的语义在生效，但不打印任何新行。
 
 退出码：0 成功；1 引擎异常或 `status != "done"`；2 参数/文件/解析错误
 （一律 stderr 一行中文，不抛栈）。
@@ -121,6 +152,16 @@ UNKNOWN_REASON = "unknown"
 # 名去掉这个前缀，`boll|+1`。
 FACTOR_PREFIX = "vote_"
 
+# `--filter-type` 的默认值：与 `backtest_pool` 同名同义，`all` = 不按类型筛。
+DEFAULT_FILTER_TYPE = "all"
+
+# 用了 `--pool-file` 时报告里的口径名（`池：pool-file（N 只）`）。
+POOL_FILE_LABEL = "pool-file"
+
+# `--out` 的 `universe.codes` 最多列几个（按字典序取前 N 个）；`pool_size`
+# 不受这个上限影响，始终是完整只数。
+UNIVERSE_CODE_LIMIT = 40
+
 # 买入/卖出动作的写法：引擎只写中文，历史 JSON 里也可能有英文。
 _BUY_ACTIONS = ("买入", "buy")
 _SELL_ACTIONS = ("卖出", "sell")
@@ -139,6 +180,28 @@ class TradeList(list):
         super().__init__(trades)
         self.open_positions = list(open_positions)
         self.skipped_sells = int(skipped_sells)
+
+
+class FilteredOrders(list):
+    """`list[dict]`，额外记录池过滤（`--filter-type` / `--pool-file`）的账。
+
+    过滤是**整只标的**的取舍：先按代码算出去留集合，再整体保留 / 整体剔除每只
+    票的全部 order。因此 `kept_codes` / `dropped_codes` 只按代码划分，不会出现
+    「买单在、卖单没了」的假未平仓。
+
+    `filtered_out` 是被剔除的 order 条数（`filtered_buys` / `filtered_sells` 按
+    买卖分列），与 `TradeList.skipped_sells`（配对阶段「卖出没有买入」）是两
+    本账，故意不合并 —— 一个是口径选择，一个是数据问题。
+    """
+
+    def __init__(self, orders=(), filtered_out=0, filtered_buys=0,
+                 filtered_sells=0, dropped_codes=(), kept_codes=()):
+        super().__init__(orders)
+        self.filtered_out = int(filtered_out)
+        self.filtered_buys = int(filtered_buys)
+        self.filtered_sells = int(filtered_sells)
+        self.dropped_codes = list(dropped_codes)
+        self.kept_codes = list(kept_codes)
 
 
 # ── 小工具：脏数据一律降级，不抛异常 ────────────────────────────────────────
@@ -219,6 +282,140 @@ def _round2(value):
 def _edge_text(value) -> str:
     """分桶边界的显示文本：7.0 → `7`，36.5 → `36.5`。"""
     return f"{value:g}"
+
+
+# ── 纯函数：池过滤（发生在 FIFO 配对之前） ──────────────────────────────────
+
+def instruments(orders) -> list[str]:
+    """orders 里出现过的标的代码：归一后去重，按字典序返回。
+
+    非 dict 条目、空代码一律跳过 —— 这些 order 本来也配不成对，不该算进「这
+    份报告覆盖了哪些标的」。顺序取字典序（不是首次出现序）：同一份 orders
+    换个顺序跑，`universe.codes` 仍逐字节一致。
+    """
+    seen = set()
+    for order in orders or ():
+        if not isinstance(order, dict):
+            continue
+        code = _norm_code(order.get("code"))
+        if code:
+            seen.add(code)
+    return sorted(seen)
+
+
+def _pool_keep_codes(orders, filter_type: str, pool_codes) -> set[str]:
+    """算出「整只保留」的代码集合：`--filter-type` 与 `--pool-file` 取交集。
+
+    类型判定走 `backtest_pool.filter_by_type`（即 `is_etf_code` 的纯前缀口径，
+    不查类型快照），与 `--run` 的 universe 过滤是同一套规则。
+    """
+    codes = instruments(orders)
+    if filter_type != DEFAULT_FILTER_TYPE:
+        codes = filter_by_type(codes, filter_type)      # 非法值在这里抛 ValueError
+    if pool_codes is not None:
+        wanted = {_norm_code(code) for code in pool_codes}
+        wanted.discard("")
+        codes = [code for code in codes if code in wanted]
+    return set(codes)
+
+
+def filter_orders(orders, filter_type: str = DEFAULT_FILTER_TYPE,
+                  pool_codes=None) -> FilteredOrders:
+    """按池**整只**保留或**整只**剔除 orders；必须在 `pair_trades()` 之前调。
+
+    为什么是整只：一只标的的买单留下、卖单被筛掉，配对时就会凭空多出一笔未平
+    仓（反过来是凭空多一笔「跳过卖出」）。所以这里先按代码算出去留集合
+    （`_pool_keep_codes`），再让每只票的全部 order 一起走 —— 判定的输入只有
+    `code`，同一只票的买卖单不可能分到两边。这是结构上的保证，不依赖遍历顺序。
+
+    - `filter_type == "all"` 且 `pool_codes is None` → 原样返回（同一个列表的
+      副本，order 对象不复制不改写），连脏数据的行为都与不传参数时一致；
+    - 过滤生效时，代码不在保留集合里的 order 全部剔除（含非 dict 条目、空代码
+      —— 它们不属于任何一只保留的标的），条数记进 `filtered_out` 并按买卖分列
+      到 `filtered_buys` / `filtered_sells`；认不出 action 的仍计入 `filtered_out`；
+    - `filter_type` 不在 `FILTER_TYPES` 里抛 `ValueError`（CLI 侧会先挡一次）。
+
+    `pool_codes` 是 `--pool-file` 的代码（已归一或带 `.SH`/`.SZ` 都行，这里再
+    归一一次）；`None` 表示没给池文件，`[]` 表示给了但空 —— 后者保留集合为空，
+    所有 order 都被剔除，语义上不特殊照顾。
+    """
+    items = list(orders or ())
+    kind = _text(filter_type) or DEFAULT_FILTER_TYPE
+    if kind not in FILTER_TYPES:
+        raise ValueError(
+            f"filter_type 只能是 {'/'.join(FILTER_TYPES)}，收到 {filter_type!r}")
+
+    if kind == DEFAULT_FILTER_TYPE and pool_codes is None:
+        return FilteredOrders(items, kept_codes=instruments(items))
+
+    keep = _pool_keep_codes(items, kind, pool_codes)
+    kept, dropped = [], []
+    for order in items:
+        code = _norm_code(order.get("code")) if isinstance(order, dict) else ""
+        if code and code in keep:
+            kept.append(order)
+        else:
+            dropped.append(order)
+
+    buys = sum(1 for order in dropped
+               if isinstance(order, dict) and _side(order.get("action")) == "buy")
+    sells = sum(1 for order in dropped
+                if isinstance(order, dict) and _side(order.get("action")) == "sell")
+    return FilteredOrders(
+        kept,
+        filtered_out=len(dropped),
+        filtered_buys=buys,
+        filtered_sells=sells,
+        dropped_codes=instruments(dropped),
+        kept_codes=sorted(keep),
+    )
+
+
+def build_universe(codes, filter_type: str = DEFAULT_FILTER_TYPE) -> dict:
+    """`--out` 顶层的 `universe` 块：`{filter_type, pool_size, codes}`。
+
+    `pool_size` 是完整只数；`codes` 只按字典序取前 `UNIVERSE_CODE_LIMIT`（40）
+    个 —— 几百只票全写进 JSON 只会让产物难 diff，而「口径对不对」看前 40 个
+    就够定位了。`filter_type` 是生效的类型口径（`all` / `etf` / `stock`），用了
+    `--pool-file` 时也照写类型，池文件的存在由 CLI 的「池：」行与 `codes` 体现。
+
+    参数只认**字符串代码**：误传 order dict 时 `str(dict)` 不是代码，直接忽略，
+    否则 `pool_size` 会悄悄变成订单条数。
+    """
+    ordered = sorted({code.strip() for code in (codes or ())
+                      if isinstance(code, str) and code.strip()})
+    return {
+        "filter_type": _text(filter_type) or DEFAULT_FILTER_TYPE,
+        "pool_size": len(ordered),
+        "codes": ordered[:UNIVERSE_CODE_LIMIT],
+    }
+
+
+def format_universe(universe, label=None) -> str:
+    """生效口径单行文本：`池：all（277 只）` / `池：stock（86 只）`。
+
+    `label` 是口径名（CLI 在用了 `--pool-file` 时传 `pool-file`），缺省取
+    `universe["filter_type"]`。`pool_size` 缺失/脏值按 0 写，不抛异常。
+    """
+    data = universe if isinstance(universe, dict) else {}
+    size = _as_int(data.get("pool_size"), 0) or 0
+    name = _text(label) or _text(data.get("filter_type")) or DEFAULT_FILTER_TYPE
+    return f"池：{name}（{size} 只）"
+
+
+def format_filtered(filtered) -> str | None:
+    """过滤账的单行文本：`过滤剔除 3 单（买 1 / 卖 2）`；没剔除任何单返回 None。
+
+    返回 None 时调用方不打印这一行 —— 过滤生效但一只都没被筛掉（比如池文件
+    恰好覆盖全部标的）时多打一行「剔除 0 单」只是噪音。
+    """
+    data = filtered
+    total = _as_int(getattr(data, "filtered_out", 0), 0) or 0
+    if total <= 0:
+        return None
+    buys = _as_int(getattr(data, "filtered_buys", 0), 0) or 0
+    sells = _as_int(getattr(data, "filtered_sells", 0), 0) or 0
+    return f"过滤剔除 {total} 单（买 {buys} / 卖 {sells}）"
 
 
 # ── 纯函数：FIFO 配对 ──────────────────────────────────────────────────────
@@ -822,20 +1019,34 @@ def _factor_table(buckets) -> list[str]:
 def format_report(summary, skipped_sells: int = 0,
                   min_days: int = DEFAULT_MIN_DAYS,
                   limit: int = DEFAULT_LIMIT,
-                  by_factor=None) -> list[str]:
+                  by_factor=None,
+                  universe=None,
+                  pool_label: str | None = None,
+                  filtered=None) -> list[str]:
     """把 `summarize()` 的结果排成人可读的多行文本（行列表，CLI 逐行 print）。
 
     `by_factor` 是 `factor_buckets()` 的结果：`None` 表示没给 `--by-factor`，
     整段不打印（保持旧输出逐行不变）；`{}` 表示给了 flag 但没有可归因的票。
+
+    `universe` 是 `build_universe()` 的结果：`None` 表示没做池过滤，**一行都
+    不加**（旧输出逐字节不变）；非 None 时首行加「池：…」口径，`filtered` 有
+    剔除记录时再加一行「过滤剔除 …」。`pool_label` 覆盖口径名（用了
+    `--pool-file` 时传 `pool-file`）。
     """
     summary = summary if isinstance(summary, dict) else {}
-    lines = [
+    lines = []
+    if universe is not None:
+        lines.append(format_universe(universe, pool_label))
+        filtered_line = format_filtered(filtered)
+        if filtered_line:
+            lines.append(filtered_line)
+    lines.extend([
         f"配对成交 {summary.get('trades', 0)} 笔 | "
         f"未平仓 {summary.get('open', 0)} 笔 | "
         f"跳过卖出 {int(skipped_sells)} 笔",
         f"持有天数 中位 {_fmt_hold(summary.get('median_hold_days'))} | "
         f"p90 {_fmt_hold(summary.get('p90_hold_days'))}",
-    ]
+    ])
     if not summary.get("trades"):
         lines.append("没有已平仓的成交（orders 里没有可配对的买入/卖出）。")
         return lines
@@ -881,8 +1092,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="现跑一次回测再统计（需要 --codes-file）；与 --json 二选一")
     parser.add_argument("--codes-file", default=None, metavar="PATH",
                         help="代码清单（每行一个，# 开头为注释）；仅 --run 使用")
-    parser.add_argument("--filter-type", default="all",
-                        help=f"标的类型过滤：{'/'.join(FILTER_TYPES)}（默认 all）")
+    parser.add_argument("--filter-type", default=None, metavar="TYPE",
+                        help=(f"按标的类型筛池：{'/'.join(FILTER_TYPES)}"
+                              f"（默认 {DEFAULT_FILTER_TYPE} = 不筛）；"
+                              "在配对之前按代码整只保留 / 整只剔除"))
+    parser.add_argument("--pool-file", default=None, metavar="PATH",
+                        help=("池文件：每行一个代码，# 开头为注释，可带 .SH/.SZ；"
+                              "与 --filter-type 都给时取交集"))
     parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
                         help=f"回测起始日（默认 {DEFAULT_START}）")
     parser.add_argument("--end", default=DEFAULT_END, metavar="YYYY-MM-DD",
@@ -934,15 +1150,18 @@ def _validate_args(args) -> str | None:
                          ("--hold-days", args.hold_days)):
         if value < 0:
             return f"{label} 不能为负，收到 {value}"
+    # 池过滤在 --json / --run 两种模式下都生效，所以 filter-type 的校验必须放在
+    # 分叉之前（早期版本只在 --run 分支校验，--json 传脏值会被静默当成 all）。
+    filter_type = _text(args.filter_type) or DEFAULT_FILTER_TYPE
+    if filter_type not in FILTER_TYPES:
+        return (f"--filter-type 只能是 {'/'.join(FILTER_TYPES)}，"
+                f"收到 {args.filter_type!r}")
+
     if not args.run:
         return None
 
     if args.codes_file is None:
         return "--run 需要 --codes-file"
-    filter_type = _text(args.filter_type)
-    if filter_type not in FILTER_TYPES:
-        return (f"--filter-type 只能是 {'/'.join(FILTER_TYPES)}，"
-                f"收到 {args.filter_type!r}")
     if args.top_n < 1:
         return f"--top-n 必须 ≥ 1，收到 {args.top_n}"
     if args.max_stocks < 1:
@@ -974,8 +1193,33 @@ def _load_orders_from_file(path: str):
         return None, f"--json {path}：{exc}"
 
 
-def _run_for_orders(args):
-    """`--run` 分支：读清单 → 拼 config → 跑引擎。返回 (orders, source, 错误, 退出码)。"""
+def _read_pool_file(path: str):
+    """读 `--pool-file`；返回 (codes, 错误文本)。错误文本为 None 表示成功。
+
+    解析规则（每行一个、`#` 注释、utf-8-sig）与 `--codes-file` 完全一致，直接
+    复用 `backtest_pool.read_codes_file`；空文件按参数错误处理 —— 直接跑下去只会
+    得到一份「配对成交 0 笔」的报告，不如当场说清楚。
+    """
+    try:
+        codes = read_codes_file(path)
+    except FileNotFoundError:
+        return None, f"读不了 --pool-file {path}：文件不存在"
+    except OSError as exc:
+        return None, f"读不了 --pool-file {path}：{exc.strerror or exc}"
+    except UnicodeDecodeError:
+        return None, f"读不了 --pool-file {path}：不是 UTF-8 文本"
+    if not codes:
+        return None, f"--pool-file {path} 里没有可用代码"
+    return codes, None
+
+
+def _run_for_orders(args, pool_codes=None):
+    """`--run` 分支：读清单 → 拼 config → 跑引擎。返回 (orders, source, 错误, 退出码)。
+
+    `pool_codes` 非 None 时先和 `--codes-file` 取交集再送引擎 —— 报告层还会对
+    回来的 orders 再筛一次（幂等），但让引擎只跑池内的票更省时间，也避免
+    universe 与报告口径对不上。
+    """
     try:
         codes = read_codes_file(args.codes_file)
     except FileNotFoundError:
@@ -985,13 +1229,22 @@ def _run_for_orders(args):
     if not codes:
         return None, None, f"--codes-file {args.codes_file} 里没有可用代码", 2
 
-    filter_type = _text(args.filter_type)
+    filter_type = _text(args.filter_type) or DEFAULT_FILTER_TYPE
     try:
         codes = filter_by_type(codes, filter_type)
     except ValueError as exc:                       # 理论上已被 _validate_args 挡住
         return None, None, str(exc), 2
     if not codes:
         return None, None, f"--filter-type {filter_type} 过滤后没有可用代码", 2
+
+    if pool_codes is not None:
+        wanted = {_norm_code(code) for code in pool_codes}
+        wanted.discard("")
+        codes = [code for code in codes if _norm_code(code) in wanted]
+        if not codes:
+            return (None, None,
+                    f"--codes-file {args.codes_file} 与 --pool-file {args.pool_file} "
+                    f"没有交集（filter-type={filter_type}）", 2)
 
     config = build_config(codes, start=args.start, end=args.end,
                           cash=args.cash, top_n=args.top_n,
@@ -1052,15 +1305,33 @@ def main(argv: list[str] | None = None) -> int:
     if problem is not None:
         return _fail(problem)
 
+    filter_type = _text(args.filter_type) or DEFAULT_FILTER_TYPE
+    pool_codes = None
+    if args.pool_file is not None:
+        pool_codes, problem = _read_pool_file(args.pool_file)
+        if problem is not None:
+            return _fail(problem)
+
     if args.json_path is not None:
         orders, problem = _load_orders_from_file(args.json_path)
         if problem is not None:
             return _fail(problem)
         source = {"type": "json", "path": args.json_path}
     else:
-        orders, source, problem, code = _run_for_orders(args)
+        orders, source, problem, code = _run_for_orders(args, pool_codes)
         if code:
             return code if problem is None else _fail(problem)
+
+    # 池过滤在这里、**在 pair_trades 之前**做，而且 filter_orders 是整只标的取舍：
+    # 留下来的 orders 已经是「这些票的全部买卖单」，后面的配对 / 汇总 / 明细
+    # 都只看它，所以不会出现「买单留下、卖单被筛」的假未平仓。
+    # 判定「用户声明了池」看的是参数**是否出现**：显式 `--filter-type all` 也打印
+    # 「池：all（N 只）」，不传时则一个字都不加（旧输出逐字节不变）。
+    filtering = args.filter_type is not None or pool_codes is not None
+    if filtering:
+        orders = filter_orders(orders, filter_type, pool_codes)
+    universe = (build_universe(instruments(orders), filter_type)
+                if filtering else None)
 
     trades = pair_trades(orders)
     summary = summarize(orders, min_days=args.min_days, limit=args.limit)
@@ -1068,7 +1339,11 @@ def main(argv: list[str] | None = None) -> int:
     factor_report = factor_buckets(trades) if args.by_factor else None
     for line in format_report(summary, skipped_sells=trades.skipped_sells,
                               min_days=args.min_days, limit=args.limit,
-                              by_factor=factor_report):
+                              by_factor=factor_report,
+                              universe=universe,
+                              pool_label=(POOL_FILE_LABEL
+                                          if pool_codes is not None else None),
+                              filtered=orders if filtering else None):
         print(line)
     logger.info("持仓体检完成：trades=%d open=%d skipped=%d",
                 summary["trades"], summary["open"], trades.skipped_sells)
@@ -1082,6 +1357,14 @@ def main(argv: list[str] | None = None) -> int:
             "skipped_sells": trades.skipped_sells,
             "by_factor": factor_report or {},
         }
+        # 只有过滤生效时才加这两个键：不传新参数时 --out 与旧版逐字节一致。
+        if universe is not None:
+            payload["universe"] = universe
+            payload["filtered_out"] = {
+                "total": orders.filtered_out,
+                "buys": orders.filtered_buys,
+                "sells": orders.filtered_sells,
+            }
         problem = _write_out(args.out, payload)
         if problem is not None:
             return _fail(problem)

@@ -824,5 +824,277 @@ class TestCliByFactor(_HoldstatsTempDirCase):
         self.assertEqual(saved["source"]["type"], "run")
 
 
+# ── 池过滤：纯函数 ─────────────────────────────────────────────────────────
+
+# 510300 / 159915 走 `is_etf_code` 的前缀口径（51 / 15），600519 / 000001 是个股。
+ETF_CODE, ETF_CODE2 = "510300", "159915"
+STOCK_CODE, STOCK_CODE2 = "600519", "000001"
+
+
+def _mixed_orders():
+    """一只 ETF 一笔完整买卖 + 一只个股一笔完整买卖（配对前一共 4 单）。"""
+    return [
+        _buy("2024-01-02", code=ETF_CODE, price=4.0),
+        _sell("2024-02-01", code=ETF_CODE, price=4.4),
+        _buy("2024-01-03", code=STOCK_CODE, price=10.0),
+        _sell("2024-02-02", code=STOCK_CODE, price=11.0),
+    ]
+
+
+class TestPoolFilterPure(unittest.TestCase):
+    def test_instruments_normalizes_dedups_and_sorts(self):
+        """`instruments` 归一后缀、去重、字典序；非 dict / 空代码不进清单。"""
+        orders = [
+            _buy(code="600519.SH"), _buy(code="sh600519"), _buy(code="000001"),
+            {"action": "买入"}, "不是 dict", _buy(code=""),
+        ]
+        self.assertEqual(holdstats.instruments(orders), ["000001", "600519"])
+        self.assertEqual(holdstats.instruments([]), [])
+        self.assertEqual(holdstats.instruments(None), [])
+
+    def test_filter_orders_identity_without_flags(self):
+        """`all` + 没池文件 = 原样返回（同一个 order 对象，不动任何一单）。"""
+        orders = _mixed_orders()
+        filtered = holdstats.filter_orders(orders)
+        self.assertEqual(list(filtered), orders)
+        self.assertIs(filtered[0], orders[0])
+        self.assertEqual(filtered.filtered_out, 0)
+        self.assertIsInstance(filtered, holdstats.FilteredOrders)
+
+    def test_filter_orders_keeps_whole_instrument(self):
+        """按代码整只取舍：ETF 的买单和卖单一起走，不会只留买单。"""
+        orders = _mixed_orders()
+        filtered = holdstats.filter_orders(orders, "stock")
+        self.assertEqual([o["code"] for o in filtered], [STOCK_CODE, STOCK_CODE])
+        self.assertEqual(filtered.filtered_out, 2)
+        self.assertEqual(filtered.filtered_buys, 1)
+        self.assertEqual(filtered.filtered_sells, 1)
+        self.assertEqual(filtered.dropped_codes, [ETF_CODE])
+        self.assertEqual(filtered.kept_codes, [STOCK_CODE])
+
+        trades = holdstats.pair_trades(filtered)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0]["code"], STOCK_CODE)
+        self.assertEqual(trades.skipped_sells, 0, "被筛掉的卖单不算脏数据")
+        self.assertEqual(len(trades.open_positions), 0, "不能产生假未平仓")
+
+    def test_filter_orders_pool_codes_intersect_with_type(self):
+        """池文件与类型过滤是交集：`stock` + 只列 ETF 的池文件 = 空。"""
+        orders = _mixed_orders()
+        filtered = holdstats.filter_orders(orders, "stock", [ETF_CODE])
+        self.assertEqual(list(filtered), [])
+        self.assertEqual(filtered.filtered_out, 4)
+        self.assertEqual(filtered.dropped_codes, sorted([STOCK_CODE, ETF_CODE]))
+        self.assertEqual(filtered.kept_codes, [])
+
+    def test_filter_orders_pool_codes_accept_suffix(self):
+        """池文件里的 `.SH` / `sh` 前缀都要能对上归一后的代码。"""
+        orders = _mixed_orders()
+        filtered = holdstats.filter_orders(orders, "all",
+                                           ["600519.SH", "sh510300", "# 注释"])
+        self.assertEqual(sorted(o["code"] for o in filtered),
+                         [ETF_CODE, ETF_CODE, STOCK_CODE, STOCK_CODE])
+        self.assertEqual(filtered.filtered_out, 0)
+
+    def test_filter_type_keeps_every_etf_prefix(self):
+        """51 / 15 两个前缀都算 ETF（判定走 is_etf_code 的前缀口径）。"""
+        orders = [
+            _buy("2024-01-02", code=ETF_CODE), _sell("2024-02-01", code=ETF_CODE),
+            _buy("2024-01-03", code=ETF_CODE2), _sell("2024-02-02", code=ETF_CODE2),
+            _buy("2024-01-04", code=STOCK_CODE), _sell("2024-02-03", code=STOCK_CODE),
+        ]
+        filtered = holdstats.filter_orders(orders, "etf")
+        self.assertEqual(sorted({o["code"] for o in filtered}),
+                         sorted([ETF_CODE, ETF_CODE2]))
+        self.assertEqual(filtered.filtered_out, 2, "个股那一对整只剔除")
+        self.assertEqual(len(holdstats.pair_trades(filtered)), 2)
+
+    def test_filter_orders_rejects_bad_type(self):
+        with self.assertRaises(ValueError):
+            holdstats.filter_orders(_mixed_orders(), "bond")
+
+    def test_build_universe_caps_codes_at_40(self):
+        """`codes` 按字典序最多 40 个，`pool_size` 仍是完整只数。"""
+        codes = [f"{100000 + i}" for i in range(45)]
+        universe = holdstats.build_universe(reversed(codes), "stock")
+        self.assertEqual(universe["filter_type"], "stock")
+        self.assertEqual(universe["pool_size"], 45)
+        self.assertEqual(len(universe["codes"]), 40)
+        self.assertEqual(universe["codes"], sorted(codes)[:40])
+        self.assertEqual(holdstats.build_universe([{"code": "600519"}])["pool_size"],
+                         0, "误传 order dict 不能变成 str(dict) 的伪代码")
+
+    def test_format_universe_and_filtered_lines(self):
+        """口径行 / 过滤行的原文；没有剔除时过滤行不出现。"""
+        universe = holdstats.build_universe(["600519"], "all")
+        self.assertEqual(holdstats.format_universe(universe), "池：all（1 只）")
+        self.assertEqual(holdstats.format_universe(universe, "pool-file"),
+                         "池：pool-file（1 只）")
+
+        filtered = holdstats.filter_orders(_mixed_orders(), "stock")
+        self.assertEqual(holdstats.format_filtered(filtered),
+                         "过滤剔除 2 单（买 1 / 卖 1）")
+        self.assertIsNone(holdstats.format_filtered(holdstats.filter_orders([])))
+
+
+# ── CLI：池过滤（--filter-type / --pool-file） ─────────────────────────────
+
+class TestCliPoolFilter(_HoldstatsTempDirCase):
+    def _run_with_out(self, argv, orders=None):
+        """跑 main(argv + --out)，返回 (stdout, 落盘 JSON)。"""
+        path = self.write_json({"orders": orders if orders is not None else _mixed_orders()})
+        out_path = self.path("out.json")
+        rc, out, err = _run_cli(["--json", path, *argv, "--out", out_path])
+        self.assertEqual(rc, 0, err)
+        with open(out_path, "r", encoding="utf-8") as fh:
+            return out, json.load(fh)
+
+    def test_filter_type_etf_keeps_only_etf(self):
+        out, saved = self._run_with_out(["--filter-type", "etf"])
+        self.assertIn("池：etf（1 只）", out, "首行打印生效口径")
+        self.assertIn("过滤剔除 2 单（买 1 / 卖 1）", out)
+        self.assertIn("配对成交 1 笔 | 未平仓 0 笔 | 跳过卖出 0 笔", out)
+        self.assertEqual([t["code"] for t in saved["trades"]], [ETF_CODE])
+        self.assertEqual(saved["trades"][0]["buy_price"], 4.0)
+        self.assertEqual(saved["trades"][0]["sell_price"], 4.4, "卖单不能被筛掉")
+        self.assertEqual(saved["open_positions"], [], "不能留下假未平仓")
+        self.assertEqual(saved["universe"],
+                         {"filter_type": "etf", "pool_size": 1, "codes": [ETF_CODE]})
+        self.assertEqual(saved["filtered_out"], {"total": 2, "buys": 1, "sells": 1})
+
+    def test_filter_type_stock_keeps_only_stock(self):
+        out, saved = self._run_with_out(["--filter-type", "stock"])
+        self.assertIn("池：stock（1 只）", out)
+        self.assertEqual([t["code"] for t in saved["trades"]], [STOCK_CODE])
+        self.assertEqual(saved["universe"]["filter_type"], "stock")
+        self.assertEqual(saved["universe"]["codes"], [STOCK_CODE])
+
+    def test_pool_file_alone_uses_pool_file_label(self):
+        pool = self.write_text("# 只留一只\n510300.SH\n", name="pool.txt")
+        out, saved = self._run_with_out(["--pool-file", pool])
+        self.assertIn("池：pool-file（1 只）", out)
+        self.assertEqual([t["code"] for t in saved["trades"]], [ETF_CODE])
+        self.assertEqual(saved["universe"],
+                         {"filter_type": "all", "pool_size": 1, "codes": [ETF_CODE]})
+
+    def test_pool_file_and_filter_type_intersect(self):
+        """`--filter-type stock` + 池文件（ETF + 个股 + 清单里没有的票）= 交集。"""
+        pool = self.write_text("# ETF 不要，000002 不在 orders 里\n"
+                               "510300\n600519.SH\n000002\n", name="pool.txt")
+        out, saved = self._run_with_out(["--filter-type", "stock", "--pool-file", pool])
+        self.assertIn("池：pool-file（1 只）", out, "交集只剩 600519")
+        self.assertEqual(saved["universe"]["filter_type"], "stock")
+        self.assertEqual(saved["universe"]["codes"], [STOCK_CODE])
+        self.assertEqual([t["code"] for t in saved["trades"]], [STOCK_CODE])
+
+    def test_whole_instrument_drop_has_no_fake_open_position(self):
+        """③ 某只 ETF 有买有卖（还多一笔未平仓）→ 整只剔除，不产生假未平仓。"""
+        orders = [
+            _buy("2024-01-02", code=ETF_CODE, price=4.0),
+            _buy("2024-03-01", code=ETF_CODE, price=4.1),
+            _sell("2024-02-01", code=ETF_CODE, price=4.4),
+            _buy("2024-01-03", code=STOCK_CODE, price=10.0),
+            _sell("2024-02-02", code=STOCK_CODE, price=11.0),
+        ]
+        out, saved = self._run_with_out(["--filter-type", "stock"], orders=orders)
+        self.assertIn("配对成交 1 笔 | 未平仓 0 笔 | 跳过卖出 0 笔", out)
+        self.assertEqual(saved["summary"]["open"], 0)
+        self.assertEqual(saved["open_positions"], [])
+        self.assertEqual(saved["skipped_sells"], 0)
+        self.assertEqual(saved["filtered_out"], {"total": 3, "buys": 2, "sells": 1},
+                         "ETF 的两笔买单 + 一笔卖单整只剔除")
+        self.assertEqual([t["code"] for t in saved["trades"]], [STOCK_CODE])
+
+    def test_filtered_sells_do_not_pollute_skipped_sells(self):
+        """被筛掉的卖出记 filtered_out，不记 skipped_sells（两本账）。"""
+        orders = [
+            _sell("2024-01-05", code=ETF_CODE, price=4.1),   # 无买入的 ETF 卖出
+            _buy("2024-01-03", code=STOCK_CODE, price=10.0),
+            _sell("2024-02-02", code=STOCK_CODE, price=11.0),
+        ]
+        out, saved = self._run_with_out(["--filter-type", "stock"], orders=orders)
+        self.assertIn("跳过卖出 0 笔", out)
+        self.assertIn("过滤剔除 1 单（买 0 / 卖 1）", out)
+        self.assertEqual(saved["skipped_sells"], 0)
+        self.assertEqual(saved["filtered_out"], {"total": 1, "buys": 0, "sells": 1})
+
+    def test_no_flags_keeps_output_and_json_unchanged(self):
+        """⑤ 不传新参数：不加「池」行、JSON 不多键（现有金标即逐字节契约）。"""
+        out, saved = self._run_with_out([])
+        self.assertNotIn("池：", out)
+        self.assertNotIn("过滤剔除", out)
+        self.assertEqual(list(saved), ["source", "summary", "trades",
+                                       "open_positions", "skipped_sells",
+                                       "by_factor"])
+        self.assertIn("配对成交 2 笔 | 未平仓 0 笔 | 跳过卖出 0 笔", out)
+
+    def test_explicit_all_prints_universe_without_dropping_anything(self):
+        """显式 `--filter-type all`：一行都不筛，但要打印「池：all（N 只）」。"""
+        out, saved = self._run_with_out(["--filter-type", "all"])
+        self.assertIn("池：all（2 只）", out)
+        self.assertNotIn("过滤剔除", out, "没剔除任何单就不打噪音行")
+        self.assertEqual(saved["summary"]["trades"], 2)
+        self.assertEqual(saved["filtered_out"], {"total": 0, "buys": 0, "sells": 0})
+        self.assertEqual(saved["universe"],
+                         {"filter_type": "all", "pool_size": 2,
+                          "codes": [ETF_CODE, STOCK_CODE]})
+
+    def test_universe_json_structure(self):
+        """⑥ `universe` 三个键、类型对、codes 字典序且 ≤40。
+
+        `pool_size` 数的是**报告里出现过的**标的（orders 去重），不是池文件的
+        行数 —— 池文件里的 000002 没成交，不该算进这只池的规模。
+        """
+        pool = self.write_text("600519\n510300\n000002\n", name="pool.txt")
+        _, saved = self._run_with_out(["--pool-file", pool])
+        universe = saved["universe"]
+        self.assertEqual(list(universe), ["filter_type", "pool_size", "codes"])
+        self.assertEqual(universe["filter_type"], "all")
+        self.assertEqual(universe["pool_size"], 2)
+        self.assertEqual(universe["codes"], [ETF_CODE, STOCK_CODE],
+                         "codes 按字典序")
+        self.assertLessEqual(len(universe["codes"]), 40)
+        self.assertEqual(json.loads(json.dumps(universe)), universe, "可原样读回")
+
+    def test_bad_filter_type_exits_2_in_json_mode(self):
+        """④ 非法 filter-type 在 --json 模式也退出 2（旧版只在 --run 校验）。"""
+        path = self.write_json({"orders": _mixed_orders()})
+        rc, out, err = _run_cli(["--json", path, "--filter-type", "bond"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--filter-type", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_pool_file_missing_exits_2(self):
+        path = self.write_json({"orders": _mixed_orders()})
+        rc, _, err = _run_cli(["--json", path, "--pool-file", self.path("nope.txt")])
+        self.assertEqual(rc, 2)
+        self.assertIn("--pool-file", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_pool_file_empty_exits_2(self):
+        path = self.write_json({"orders": _mixed_orders()})
+        pool = self.write_text("# 只有注释\n\n", name="empty.txt")
+        rc, _, err = _run_cli(["--json", path, "--pool-file", pool])
+        self.assertEqual(rc, 2)
+        self.assertIn("没有可用代码", err)
+
+    def test_run_mode_filters_before_engine(self):
+        """`--run`：代码清单先和池文件（∩ 类型）求交，引擎只收到交集。"""
+        codes = self.write_text("510300\n600519\n000001\n", name="codes.txt")
+        pool = self.write_text("600519\n510300\n", name="pool.txt")
+        out_path = self.path("run.json")
+        with mock.patch("backend.engine.backtest.BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.return_value = {
+                "status": "done", "error": None, "orders": _mixed_orders()}
+            rc, out, err = _run_cli(["--run", "--codes-file", codes,
+                                     "--pool-file", pool, "--filter-type", "stock",
+                                     "--out", out_path])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(engine_cls.call_args[0][0]["universe"], [STOCK_CODE])
+        self.assertIn("池：pool-file（1 只）", out)
+        self.assertIn("配对成交 1 笔", out)
+
+
 if __name__ == "__main__":
     unittest.main()

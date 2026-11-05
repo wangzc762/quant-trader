@@ -30,12 +30,24 @@ RETURNS = {
     ("random", 3): 15.0,
 }
 
+#: 两版数据快照（引擎 metrics["data_snapshot"] 的原样形状）：版本标记是
+#: `max_updated_at`，行数/只数是给人看的计数，window/scope 是引擎的新口径。
+SNAP_A = {"max_updated_at": "2026-11-04 16:01:29",
+          "docs": 16054, "codes": 5231,
+          "window": {"start": "2023-11-01", "end": "2026-10-31"},
+          "scope": "window"}
+SNAP_B = {"max_updated_at": "2026-11-05 09:12:00",
+          "docs": 16060, "codes": 5231,
+          "window": {"start": "2023-11-01", "end": "2026-10-31"},
+          "scope": "window"}
+
 
 class _FakeEngine:
     """`BacktestEngine` 的替身：按排序模式/种子给固定收益，并记下 config。"""
 
     returns: dict = dict(RETURNS)
     errors: set = set()
+    snapshots: dict = {}
     calls: list = []
 
     def __init__(self, config):
@@ -48,6 +60,22 @@ class _FakeEngine:
         if key in _FakeEngine.errors:
             raise RuntimeError(f"boom: {key}")
         total = _FakeEngine.returns.get(key, 0.0)
+        metrics = {
+            "total_return": total,
+            "benchmark_return": 3.0,
+            "excess_return": total - 3.0,
+            "max_drawdown": 8.5,
+            "total_trades": 4,
+            "skipped_no_data": 1,
+            "exit_reasons": {"止盈": 2},
+            # 引擎会回显这两键；summarize_cell 不该把它们抄进汇总。
+            "selection_rank": self.config.get("selection_rank"),
+            "selection_random_seed": self.config.get("selection_random_seed"),
+        }
+        # 数据快照按格配置（键与 RETURNS 同口径）：默认不写这个键，产物里就是
+        # `snapshot: None`；CLI 测试用它铺「同一版 / 混版 / 部分缺快照」三张网。
+        if key in _FakeEngine.snapshots:
+            metrics["data_snapshot"] = _FakeEngine.snapshots[key]
         return {
             "task_id": task_id,
             "status": "done",
@@ -55,18 +83,7 @@ class _FakeEngine:
             "config": dict(self.config),
             "nav_curve": [],
             "orders": [],
-            "metrics": {
-                "total_return": total,
-                "benchmark_return": 3.0,
-                "excess_return": total - 3.0,
-                "max_drawdown": 8.5,
-                "total_trades": 4,
-                "skipped_no_data": 1,
-                "exit_reasons": {"止盈": 2},
-                # 引擎会回显这两键；summarize_cell 不该把它们抄进汇总。
-                "selection_rank": self.config.get("selection_rank"),
-                "selection_random_seed": self.config.get("selection_random_seed"),
-            },
+            "metrics": metrics,
         }
 
 
@@ -86,6 +103,13 @@ def _row(mode, seed, total_return, pool_name="mixed", cap=None, **extra):
     metrics = {"total_return": total_return}
     metrics.update(extra)
     return {"cell": _cell(mode, seed, pool_name, cap=cap), "metrics": metrics}
+
+
+def _snapshot_row(mode, seed, snapshot, total_return=10.0, pool_name="mixed"):
+    """单格摘要行：快照走 `summarize_cell()`，与 `_run_cell()` 的产物同形。"""
+    metrics = rank_lab.summarize_cell(
+        {"total_return": total_return, "data_snapshot": snapshot})
+    return {"cell": _cell(mode, seed, pool_name), "metrics": metrics}
 
 
 def _run_cli(argv):
@@ -121,6 +145,7 @@ class _RankLabCase(unittest.TestCase):
         _FakeEngine.calls = []
         _FakeEngine.errors = set()
         _FakeEngine.returns = dict(RETURNS)
+        _FakeEngine.snapshots = {}
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -409,6 +434,25 @@ class SummarizeCellTest(unittest.TestCase):
         summary = rank_lab.summarize_cell(source)
         summary["exit_reasons"]["止盈"] = 99
         self.assertEqual(source["exit_reasons"], {"止盈": 2})
+
+    def test_snapshot_is_copied_verbatim_as_the_last_key(self):
+        summary = rank_lab.summarize_cell({
+            "total_return": 1.5,
+            # 引擎 metrics 里的源键叫 data_snapshot；摘要把这层映射收在一处。
+            "data_snapshot": dict(SNAP_A),
+        })
+        self.assertEqual(tuple(summary), rank_lab.CELL_METRIC_KEYS)
+        self.assertEqual(tuple(summary)[-1], "snapshot")
+        self.assertEqual(summary["snapshot"], SNAP_A, "快照字段一个不裁")
+        self.assertEqual(set(summary["snapshot"]),
+                         {"max_updated_at", "docs", "codes", "window", "scope"})
+        self.assertEqual(summary["total_return"], 1.5)
+
+    def test_snapshot_is_none_without_data_snapshot(self):
+        for metrics in ({}, {"total_return": 1.0}, {"snapshot": SNAP_A}):
+            with self.subTest(metrics=metrics):
+                # 只认 data_snapshot：摘要键不能反过来当输入键用。
+                self.assertIsNone(rank_lab.summarize_cell(metrics)["snapshot"])
 
 
 # ── ⑤ 参数/文件错误 → 2 ─────────────────────────────────────────────────────
@@ -710,6 +754,166 @@ class PrefetchReadonlyCliTest(_RankLabCase):
         self.assertIs(parser.parse_args([]).prefetch_write, False)
         self.assertIs(parser.parse_args(["--prefetch-write"]).prefetch_write,
                       True)
+
+
+# ── ⑩ 数据版本快照对账：snapshot / snapshots / mixed_snapshot ───────────────
+
+class SnapshotReportTest(_RankLabCase):
+    """`snapshot_report()` / `format_snapshot_line()`：纯函数口径。"""
+
+    def test_one_snapshot_for_every_cell_is_not_mixed(self):
+        rows = [_snapshot_row("score", None, dict(SNAP_A)),
+                _snapshot_row("reverse", None, dict(SNAP_A)),
+                _snapshot_row("random", 1, dict(SNAP_A))]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(report["snapshots"], [SNAP_A], "内容相同 → 只留 1 条")
+        self.assertEqual(len(report["snapshots"]), 1)
+        self.assertIs(report["mixed_snapshot"], False)
+        self.assertEqual(
+            rank_lab.format_snapshot_line(rows),
+            "快照：2026-11-04 16:01:29（16054 行 / 5231 只）")
+
+    def test_two_snapshots_are_mixed_and_sorted_by_timestamp(self):
+        # 故意倒着放：输出按 max_updated_at 升序，不是出现顺序。
+        rows = [_snapshot_row("score", None, SNAP_B),
+                _snapshot_row("reverse", None, SNAP_A)]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(report["snapshots"], [SNAP_A, SNAP_B])
+        self.assertIs(report["mixed_snapshot"], True)
+        self.assertEqual(
+            rank_lab.format_snapshot_line(rows),
+            "快照：不一致（2 个）→ 2026-11-04 16:01:29, 2026-11-05 09:12:00")
+
+    def test_partial_missing_snapshot_is_mixed_with_none_last(self):
+        rows = [_snapshot_row("score", None, SNAP_A),
+                _snapshot_row("reverse", None, None),
+                _snapshot_row("random", 1, None)]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(report["snapshots"], [SNAP_A, None])
+        self.assertIs(report["mixed_snapshot"], True)
+        self.assertEqual(
+            rank_lab.format_snapshot_line(rows),
+            "快照：不一致（2 个）→ 2026-11-04 16:01:29, 未知")
+
+    def test_all_missing_snapshots_are_unknown_not_mixed(self):
+        rows = [_snapshot_row("score", None, None),
+                _snapshot_row("reverse", None, None)]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(report["snapshots"], [None])
+        self.assertIs(report["mixed_snapshot"], False)
+        self.assertEqual(rank_lab.format_snapshot_line(rows), "快照：未知")
+
+    def test_single_snapshot_without_timestamp_prints_unknown(self):
+        rows = [_snapshot_row("score", None, {"docs": 10, "codes": 2})]
+        self.assertEqual(rank_lab.format_snapshot_line(rows), "快照：未知")
+        self.assertEqual(rank_lab.snapshot_report(rows)["snapshots"],
+                         [{"docs": 10, "codes": 2}])
+
+    def test_failed_rows_do_not_join_the_audit(self):
+        rows = [{"cell": _cell("reverse", None), "error": "RuntimeError: boom"},
+                _snapshot_row("score", None, SNAP_A)]
+        report = rank_lab.snapshot_report(rows)
+        self.assertEqual(report["snapshots"], [SNAP_A])
+        self.assertIs(report["mixed_snapshot"], False)
+
+    def test_empty_rows_have_no_line_and_no_mix(self):
+        for rows in ([], None):
+            with self.subTest(rows=rows):
+                self.assertEqual(rank_lab.snapshot_report(rows),
+                                 {"snapshots": [], "mixed_snapshot": False})
+                self.assertEqual(rank_lab.format_snapshot_line(rows), "")
+
+
+class SnapshotCliTest(_RankLabCase):
+    """`--json` 顶层的 snapshots / mixed_snapshot 与 stdout 的快照行。"""
+
+    def _run_with_snapshots(self, snapshots, *extra, json_out=True):
+        _FakeEngine.snapshots = dict(snapshots)
+        out_path = self.path("snapshot.json")
+        argv = ["--codes-file", self.codes_file, "--pools", "mixed",
+                "--modes", "score,reverse", "--quiet", *extra]
+        if json_out:
+            argv += ["--json", out_path]
+        with _patch_engine():
+            rc, out, err = _run_cli(argv)
+        payload = None
+        if json_out:
+            with open(out_path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        return rc, out, err, payload
+
+    def test_single_snapshot_is_recorded_per_cell_and_not_mixed(self):
+        rc, out, err, payload = self._run_with_snapshots(
+            {("score", None): SNAP_A, ("reverse", None): SNAP_A})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        # 每格 metrics 都带原样快照（字段一个不裁），JSON 里它们收成 1 条。
+        self.assertEqual(
+            [row["metrics"]["snapshot"] for row in payload["cells"]],
+            [SNAP_A, SNAP_A])
+        self.assertEqual(payload["snapshots"], [SNAP_A])
+        self.assertIs(payload["mixed_snapshot"], False)
+        self.assertIn("快照：2026-11-04 16:01:29（16054 行 / 5231 只）", out)
+
+    def test_two_snapshots_set_mixed_snapshot_true(self):
+        rc, out, err, payload = self._run_with_snapshots(
+            {("score", None): SNAP_B, ("reverse", None): SNAP_A})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(payload["snapshots"], [SNAP_A, SNAP_B])
+        self.assertIs(payload["mixed_snapshot"], True)
+        self.assertIn("快照：不一致（2 个）→ 2026-11-04 16:01:29, "
+                      "2026-11-05 09:12:00", out)
+
+    def test_partial_snapshot_keeps_none_and_is_mixed(self):
+        rc, out, err, payload = self._run_with_snapshots(
+            {("score", None): SNAP_A})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(payload["snapshots"], [SNAP_A, None])
+        self.assertIs(payload["mixed_snapshot"], True)
+        self.assertIn("快照：不一致（2 个）→ 2026-11-04 16:01:29, 未知", out)
+
+    def test_snapshot_line_sits_between_header_and_data_rows(self):
+        rc, out, err, _payload = self._run_with_snapshots(
+            {("score", None): SNAP_A, ("reverse", None): SNAP_A})
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        header = next(index for index, line in enumerate(lines)
+                      if line.startswith("pool"))
+        self.assertTrue(set(lines[header + 1].replace(" ", "")) <= {"-"})
+        self.assertTrue(lines[header + 2].startswith("快照："))
+        self.assertTrue(lines[header + 3].startswith("mixed"))
+        # 键名只落 JSON，控制台只出人读的那一行。
+        self.assertNotIn("snapshots", out)
+        self.assertNotIn("mixed_snapshot", out)
+
+    def test_stdout_without_json_never_shows_json_keys(self):
+        rc, out, err, _payload = self._run_with_snapshots(
+            {("score", None): SNAP_A, ("reverse", None): SNAP_A},
+            json_out=False)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("快照：2026-11-04 16:01:29（16054 行 / 5231 只）", out)
+        self.assertNotIn("snapshots", out)
+        self.assertNotIn("mixed_snapshot", out)
+
+    def test_empty_result_prints_no_snapshot_line(self):
+        # etf 池在 --limit 2 下为空：这一格失败，0 个数据行 → 不打印快照行。
+        _FakeEngine.snapshots = {("score", None): SNAP_A}
+        out_path = self.path("empty.json")
+        with _patch_engine():
+            rc, out, err = _run_cli([
+                "--codes-file", self.codes_file, "--limit", "2",
+                "--pools", "etf", "--modes", "score", "--quiet",
+                "--json", out_path])
+        self.assertEqual(rc, 1)
+        self.assertIn("没有可选代码", err)
+        self.assertNotIn("快照", out)
+        self.assertFalse(
+            any(line.startswith("mixed") for line in out.splitlines()))
+        with open(out_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual(payload["cells"], [])
+        self.assertEqual(payload["snapshots"], [])
+        self.assertIs(payload["mixed_snapshot"], False)
 
 
 class CellProtocolTest(_RankLabCase):
