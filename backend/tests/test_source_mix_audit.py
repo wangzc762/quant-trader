@@ -274,7 +274,7 @@ class SwitchPointTest(unittest.TestCase):
 
 # ── 摘要与过滤 ──────────────────────────────────────────────────────────────
 
-class SummarizeTest(unittest.TestCase):
+class SourceMixSummarizeTest(unittest.TestCase):
     def _segments(self):
         return [
             {"src": "tx", "first": "2026-10-22", "last": "2026-10-23", "n": 2},
@@ -325,7 +325,7 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(summary["n_segments"], 3)
 
 
-class FilterTest(unittest.TestCase):
+class SourceMixFilterTest(unittest.TestCase):
     def test_threshold_is_inclusive_and_none_is_dropped(self):
         switches = [
             {"date": "d1", "jump_pct": 0.5},
@@ -349,7 +349,7 @@ class FilterTest(unittest.TestCase):
 
 # ── CSV / JSON 纯函数 ───────────────────────────────────────────────────────
 
-class CsvTest(unittest.TestCase):
+class SourceMixCsvTest(unittest.TestCase):
     def _items(self):
         return [
             {"code": "600519", "pure": False, "n_segments": 2,
@@ -494,7 +494,7 @@ class LoadRowsTest(unittest.TestCase):
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
-class CliTest(unittest.TestCase):
+class SourceMixCliTest(unittest.TestCase):
     def setUp(self):
         # 失败路径会 logger.warning，测试输出里不需要这些噪声
         logging.disable(logging.CRITICAL)
