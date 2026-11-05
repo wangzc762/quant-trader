@@ -455,12 +455,24 @@ _CACHE_TTL = 3600                     # K 线缓存有效期（秒）
 
 
 def prefetch_bars(codes: list[str], start_date: str, end_date: str,
-                  instrument_type: str | None = None):
+                  instrument_type: str | None = None, *, write: bool = True):
     """回测前预取K线，用扩展日期范围覆盖指标前置窗口。
 
     2026-11-03 实测：串行预取 20 只冷标的要 6s，而预热的意义就是把联网成本
     提前摊掉——串行反而让「先预热、再并行」比「直接并行」更慢。这里按 4 路
     并发取数；失败只影响该只（异常吞掉并记 debug），不拖垮整批。
+
+    ``write=False`` 是**只读模式**（2026-11-05 新增）：库/缓存里没覆盖的标的
+    直接跳过，不联网、不落库。为什么需要它——回测的 prefetch 会真的写
+    ``daily_bars``（库覆盖不足时走 ``_fetch_daily_bars_extended``），于是
+    「同一份参数跑两遍」可能读的是两份数据：2026-11-05 13:05 的 16 格对照里，
+    每跑一格就把 1.6 万条日线重写了一遍，前四格的 ``max_updated_at`` 分别是
+    13:07:45 / 13:09:00 / 13:10:10 / 13:11:16，读数根本不可横比。做参数对照
+    时必须 ``write=False``，否则实验本身在改实验数据。
+
+    只读模式的语义：能命中缓存或库的照常注入缓存（后续读取更快），没覆盖的
+    不进缓存 —— 下游 ``evaluate_symbol`` 会按「K 线不足」处理（evaluable=False），
+    而不是拿旧窗口的帧凑数。
     """
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -486,7 +498,7 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         seen.add(symbol)
         symbols.append(symbol)
 
-    stats = {"hit": 0, "db": 0, "net": 0}
+    stats = {"hit": 0, "db": 0, "net": 0, "skip": 0}
 
     def _one(symbol: str) -> str:
         cached = _bars_cache.get(symbol)
@@ -501,6 +513,12 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         if _covers(db_df):
             _bars_cache[symbol] = (db_df, time.time())
             return "db"
+        if not write:
+            # 只读模式：不联网、不落库。别把没覆盖的帧留在缓存里冒充「有数据」，
+            # 否则下游会拿一个缺头缺尾的窗口算因子。
+            _bars_cache.pop(symbol, None)
+            _dates_cache.pop(symbol, None)
+            return "skip"
         _bars_cache.pop(symbol, None)
         _dates_cache.pop(symbol, None)
         try:
@@ -521,6 +539,8 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         if r in stats:
             stats[r] += 1
     logger.info("K线预取：%d 只直接读库命中，%d 只联网补齐", stats["db"] + stats["hit"], stats["net"])
+    if stats["skip"]:
+        logger.info("K线预取：%d 只库/缓存未覆盖且未联网（只读模式，按数据不足处理）", stats["skip"])
 
 
 def _etf_hist_preferred(symbol: str, start_fmt: str, end_fmt: str):

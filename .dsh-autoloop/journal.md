@@ -4111,3 +4111,41 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
   - W2 `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_diagnostics.py`：三态错误文本（含 `universe_size` / `frames_loaded` / 缓存覆盖区间）；
   - W3 `backend/scripts/backtest_pool.py` + 测试：JSON 配置回声补 `universe_size` / `max_etf_picks` / `selection_rank` / `data_snapshot`，让「配置放错层级」在产物里一眼可见；
   - 我：W1 落地后跑 cap∈{0,1} × 5 种子的种子分布（ytd/y3/y1a），据此决定配额默认值。
+
+
+## 2026-11-05 · cap 对照返工：发现「预取会改实验数据」
+
+**事故**：16 格 cap 对照跑到第 5 格时发现每格 `max_updated_at` 都不同：
+`13:07:45 / 13:09:00 / 13:10:10 / 13:11:16`（y1a 四格），y2/y3/ytd 都是 `13:11:16`。
+07:50–11:20 的快照全是 `12:17:07`，说明刷新集中在 13:05–13:12 这 7 分钟。
+
+**根因（不是定时任务）**：`backend/engine/qbot_strategies.py:457 prefetch_bars`
+在库覆盖不足时会走 `_fetch_daily_bars_extended` 联网取数并**写库**。回测的
+`prefetch_bars(self.universe, fetch_start, fetch_end)`（`backtest.py:241-245`）
+于是每跑一格就把缺的日线补齐一次——**是我自己的回测在改实验数据**，同期
+`daily_bars` 有 16,054 条 `updated_at` 落在 13:05–13:12。
+
+**为什么之前没发现**：以前每轮实验前数据都已补齐（`_covers` 命中），预取是
+no-op；这轮我把 universe 扩到 277 只且窗口前推到 2023-11，缺前置窗口的标的
+一多，预取就从「读」变成「写」。
+
+**修复（第一步，已完成）**：
+- `prefetch_bars(..., *, write=True)` 新增只读模式（`qbot_strategies.py`）：
+  `write=False` 时库/缓存未覆盖直接 `skip`，**不联网、不落库**；同时把未覆盖
+  的旧帧从 `_bars_cache`/`_dates_cache` 里踢掉，避免下游拿缺头缺尾的窗口算因子。
+  跳过数量单独打一行日志（原来那行格式未动）。
+- 新建 `backend/tests/test_prefetch_readonly.py` 7 条：未覆盖不联网、覆盖照常
+  入缓存、旧缓存被丢弃、write=True 仍会联网、跳过计数日志、混合计数、缓存
+  命中不读库。与 `test_runtime_caches`/`test_bars_window`/`test_prefetch_parallel`
+  合跑 `Ran 69 tests / OK`。
+
+**修复（第二步，待 W2 交付后）**：`backtest.py` 读 `config.get("prefetch_write", True)`
+透传给 `prefetch_bars`；参数对照脚本一律 `prefetch_write=False`，并断言
+`snap_before == snap_after`，否则整格作废。
+
+**方法学结论（要写进 HANDOFF）**：
+1. 回测读数必须带 `data_snapshot`，且**快照在运行前后都要取**——只取运行前的
+   快照看不出「跑的过程中被改了」。
+2. 「同一份数据跑两遍」这句话，在有联网预取的系统里默认不成立；要么关写，
+   要么把数据冻结成不可变快照。
+3. 任何跨格/跨轮对比，先用 `stable` 标志过滤，别拿不可比的数字写结论。
