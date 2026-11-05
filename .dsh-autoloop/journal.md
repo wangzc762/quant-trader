@@ -4505,3 +4505,38 @@ y1a 两个池读数完全相同（+20.87%），因为 297 只里只有 86 只有
 2. 297 只池在「无定时任务干扰」的时段重跑一次，把 skip 9528 的那一格（y1a）单独解释。
 3. ETF 拖累的机制：看混合池 y3 的 25 笔里 ETF 的买卖点与持有天数（`backtest_holdstats --by-factor`），确认是「动量追高」还是「止损过密」。
 4. `--tier 1y` 的语义要在 `--help` 里写清「互斥档位」，避免下次又建出 5 只的池子。
+
+## 第 13 轮 · analyze（2026-11-05 16:18–16:25）
+
+**只读诊断**
+
+1. **快照口径**：`backend/engine/backtest.py:758-803 _data_snapshot()` 取的是
+   `{"code": {"$in": codes}}` 下**全历史**的 `max(updated_at)` 与文档数。
+   任何与回测窗口无关的写入（例如今晚 16:11 的 11-02..04 刷新）都会让它变化，
+   于是「同一份数据跑两遍」这个判据失效。`self.start_date` / `self.end_date`（:92-93）
+   现成可用，`daily_bars.date` 是 `YYYY-MM-DD` 字符串 → 直接加 `date` 区间即可。
+   注意 `updated_at` 也是**字符串**（`"2026-11-05 16:11:12"`），比较用字符串边界。
+
+2. **`skipped_no_data` 语义**：`backtest.py:419-427` 在「当日 × 候选」维度逐条累加
+   （`evaluable=False` 就 +1），所以它是**评估次数**不是标的数。y1a 297 只池的
+   `skip=9528 ≈ 39 条/交易日`；而「3y 档只有 86 只」是说「首根 ≤ 2023-11-01 且 ≥700 根」，
+   两者不矛盾：297 只里多数有 2023 年后的部分数据，只是起点晚于窗口开头。
+   待确认的是「它们从哪个月开始变得可评」——这决定 y1a 的 297 池与 86 池读数为什么
+   完全相同（+20.87% / 43 笔）。
+
+3. **ETF 拖累的机制**还缺交易级证据：混合池 y3 只有 20–25 笔，可用现成的
+   `backend/scripts/backtest_holdstats.py --by-factor` 直接读（无需重跑）。
+
+4. `build_universe --tier` 是互斥档位，但 `--help` 目前只写「3y/1y/all」，
+   没写「有 3 年数据的不会落进 1y」——今天因此建出过 5 只的池子。
+
+**本轮拆分（3 路，文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/engine/backtest.py` + `backend/tests/test_backtest_data_snapshot.py` | `data_snapshot` 加窗口口径：查询加 `date` 区间、新增 `window`/`scope` 两键，旧三键保留；测试覆盖「窗口外写入不影响快照」 |
+| W2 | `backend/scripts/backtest_pool.py` + `backend/tests/test_backtest_pool.py` | `format_data_snapshot` 打印窗口（`数据快照：<ts>（<start>..<end>；N 行 / M 只）`），并把 `snapshot_window` 写进 JSON |
+| W3 | `backend/scripts/build_universe.py` + `backend/tests/test_build_universe.py` | `--tier` 互斥语义写进 argparse help 与 docstring，补一条断言 help 文本含「互斥」 |
+
+**我亲自做**：①写只读诊断脚本统计 297 只池在 y1a 的「逐月可评标的数」，解释 skip=9528；
+②用 `backtest_holdstats --by-factor` 读混合池 y3 的 ETF 交易，给「动量追高 vs 止损过密」定性。
