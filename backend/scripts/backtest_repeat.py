@@ -42,8 +42,13 @@ K 线并写库，两次「同配置」运行就可能读到不同数据（2026-1
     python -m backend.scripts.backtest_repeat --codes-file codes.txt
     python -m backend.scripts.backtest_repeat --codes-file codes.txt --runs 5
     python -m backend.scripts.backtest_repeat --codes-file codes.txt --shuffle --runs 3
+    python -m backend.scripts.backtest_repeat --codes-file codes.txt --limit 20
     python -m backend.scripts.backtest_repeat --codes-file codes.txt \
         --filter-type etf --json repeat.json --quiet
+
+`--limit N` 只跑清单前 N 只（默认 0 = 不截断）：截的是**清单文件序**，不是
+随机抽样、也不按指标重排；先做 `--filter-type` 过滤再截断，落点与
+`backtest_pool --codes-file` 的 `codes[:N]` 同一口径。负数按参数错误退出 2。
 
 输出
 ----
@@ -266,6 +271,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="代码清单：每行一个代码，跳过空行与 # 注释（必填）")
     parser.add_argument("--filter-type", default="all",
                         help=f"标的类型过滤：{'/'.join(FILTER_TYPES)}（默认 all）")
+    parser.add_argument("--limit", type=int, default=0, metavar="N",
+                        help=("只跑清单前 N 只（0 = 不截断）；截的是清单文件序，"
+                              "不是随机抽样：先做 --filter-type 过滤再取前 N 只"))
     parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
                         help=f"回测起始日（默认 {DEFAULT_START}）")
     parser.add_argument("--end", default=DEFAULT_END, metavar="YYYY-MM-DD",
@@ -310,6 +318,10 @@ def _validate_args(args) -> str | None:
     if filter_type not in FILTER_TYPES:
         return (f"--filter-type 只能是 {'/'.join(FILTER_TYPES)}，"
                 f"收到 {args.filter_type!r}")
+    # 非整数由 argparse 的 `type=int` 挡下（同样退出 2，stderr 带 `--limit`）；
+    # 负数只有到这里才看得出来，两条路径的 stderr 都以 `--limit` 打头。
+    if args.limit < 0:
+        return f"--limit 需要非负整数，收到 '{args.limit}'"
     if args.runs < 1:
         return f"--runs 必须 ≥ 1，收到 {args.runs}"
     if args.top_n < 1:
@@ -360,6 +372,12 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(str(exc))
     if not codes:
         return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
+
+    # `--limit` 的落点：类型过滤之后、构造 config 之前。截的是 `read_codes_file()`
+    # 原样保留的清单文件序（不排序、不抽样），所以「前 N 只」两次运行指同一批
+    # 标的，换清单才会换批次。0 = 不截断，与不传完全一致。
+    if args.limit > 0:
+        codes = codes[:args.limit]
 
     # 基准配置保留「清单原顺序」；打乱后的实际顺序逐条记在 run["universe"]。
     base_config = build_config(

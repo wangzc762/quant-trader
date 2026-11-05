@@ -623,5 +623,160 @@ class CliTestCase(_RebuildBase):
         self.assertEqual(ctx.exception.code, 2)
 
 
+# ── ⑦ 上市日证据：首日晚于请求起点不等于取数截断 ────────────────────────────
+
+class InceptionTestCase(_RebuildBase):
+    """「ETF 上市晚于请求起点」曾被当成取数截断，117 只反复失败。
+
+    这里的用例锁住判定链：只有**首日**一个毛病、两家源给出同一个更早的
+    起点、且与序列首日相差 ≤ `INCEPTION_TOL_DAYS`，才按上市日放行。
+    """
+
+    LATE = "2022-11-30"
+
+    def _late_frame(self):
+        return _df(self.LATE, END)
+
+    def test_ok_validation_never_probes(self):
+        probe = mock.Mock(return_value={"earliest": self.LATE})
+
+        validation, inception = rb.validate_with_inception(
+            _df(START, END), START, END, min_bars=120, code="159901",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertTrue(validation["ok"])
+        self.assertIsNone(inception)
+        probe.assert_not_called()
+
+    def test_other_reasons_block_the_probe(self):
+        # 首日晚 + 末日晚：不是「上市晚」，不能放行
+        frame = _df(self.LATE, "2026-01-01")
+        probe = mock.Mock(return_value={"earliest": self.LATE})
+
+        validation, inception = rb.validate_with_inception(
+            frame, START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertFalse(validation["ok"])
+        self.assertIsNone(inception)
+        probe.assert_not_called()
+
+    def test_agreeing_sources_accept_inception(self):
+        probe = mock.Mock(return_value={
+            "earliest": self.LATE,
+            "sources": {"em": self.LATE, "tx": self.LATE}})
+
+        validation, inception = rb.validate_with_inception(
+            self._late_frame(), START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertTrue(validation["ok"])
+        self.assertEqual(inception["effective"], self.LATE)
+        self.assertEqual(inception["requested"], START)
+        self.assertEqual(validation["inception"]["evidence"],
+                         {"em": self.LATE, "tx": self.LATE})
+
+    def test_earlier_source_keeps_failure(self):
+        # 另一家能给到 2022-03-01，说明不是上市晚，是这次取数截断了
+        probe = mock.Mock(return_value={
+            "earliest": START, "sources": {"em": START, "tx": self.LATE}})
+
+        validation, inception = rb.validate_with_inception(
+            self._late_frame(), START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertFalse(validation["ok"])
+        self.assertIsNone(inception)
+
+    def test_probe_within_tolerance_is_accepted(self):
+        probe = mock.Mock(return_value={"earliest": "2022-11-26"})
+
+        validation, inception = rb.validate_with_inception(
+            self._late_frame(), START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertTrue(validation["ok"])
+        self.assertEqual(inception["effective"], "2022-11-26")
+
+    def test_probe_exception_keeps_failure(self):
+        probe = mock.Mock(side_effect=RuntimeError("network"))
+
+        validation, inception = rb.validate_with_inception(
+            self._late_frame(), START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=probe)
+
+        self.assertFalse(validation["ok"])
+        self.assertIsNone(inception)
+
+    def test_without_probe_keeps_failure(self):
+        validation, inception = rb.validate_with_inception(
+            self._late_frame(), START, END, min_bars=120, code="159680",
+            instrument_type="etf", probe_fn=None)
+
+        self.assertFalse(validation["ok"])
+        self.assertIsNone(inception)
+
+    def test_run_one_keeps_data_when_inception_accepted(self):
+        probe = mock.Mock(return_value={"earliest": self.LATE})
+        entry = {"code": "159680", "action": "rebuild", "start": START,
+                 "end": END, "first": self.LATE, "last": END, "n": 720,
+                 "src": "em"}
+        frame = self._late_frame()
+
+        result = rb._run_one(entry, instrument_type="etf", purge=True,
+                             min_bars=120, fetch_fn=lambda *a: frame,
+                             probe_fn=probe)
+
+        self.assertEqual(result["status"], "rebuilt")
+        self.assertEqual(result["inception"]["effective"], self.LATE)
+        self.assertEqual(self.purge.call_count, 1)      # 只有开头那次清库
+        self.save.assert_called_once()
+        self.assertEqual(result["rows"], len(frame))
+
+    def test_run_one_purges_when_probe_disagrees(self):
+        probe = mock.Mock(return_value={"earliest": START})
+        entry = {"code": "159680", "action": "rebuild", "start": START,
+                 "end": END, "first": self.LATE, "last": END, "n": 720,
+                 "src": "em"}
+
+        result = rb._run_one(entry, instrument_type="etf", purge=True,
+                             min_bars=120, fetch_fn=lambda *a: self._late_frame(),
+                             probe_fn=probe)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("首日", result["error"])
+        # fetch 直接返回帧 = 还没写库，失败只需回滚开头那次清库
+        self.assertEqual(self.purge.call_count, 1)
+        self.save.assert_not_called()
+
+    def test_run_one_purges_written_rows_when_probe_disagrees(self):
+        # 生产路径：取数函数内部已落库并返回 None → 失败必须清掉半截序列
+        probe = mock.Mock(return_value={"earliest": START})
+        self.load.return_value = self._late_frame()
+        entry = {"code": "159680", "action": "rebuild", "start": START,
+                 "end": END, "first": self.LATE, "last": END, "n": 720,
+                 "src": "em"}
+
+        result = rb._run_one(entry, instrument_type="etf", purge=True,
+                             min_bars=120, fetch_fn=lambda *a: None,
+                             probe_fn=probe)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.purge.call_count, 2)
+        self.assertIn("已清除", result["error"])
+
+    def test_run_rebuild_can_disable_probe(self):
+        self._cover({"159680": (self.LATE, END, 720)})
+        probe = mock.Mock(return_value={"earliest": self.LATE})
+
+        with mock.patch.object(rb, "probe_inception", probe):
+            report = rb.run_rebuild(["159680"], START, END, purge=True,
+                                    fetch_fn=lambda *a: self._late_frame(),
+                                    inception_probe=False)
+
+        self.assertEqual(report["summary"]["failed"], 1)
+        probe.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

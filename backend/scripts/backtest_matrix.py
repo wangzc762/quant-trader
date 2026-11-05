@@ -57,6 +57,11 @@ worker 协议
     python -m backend.scripts.backtest_matrix --codes-file codes.txt \
         --start 2023-11-01,2024-11-01 --end 2024-10-31,2025-10-31
 
+    # 只跑清单前 20 只：截的是清单文件序，不是随机抽样；父进程截完随 cell
+    # 下发给 worker，子进程不再读清单、也不会再截一次
+    python -m backend.scripts.backtest_matrix --codes-file codes.txt --limit 20 \
+        --max-stocks 5,8 --top-n 2,3 --workers 4
+
 退出码：0 全部成功；1 至少一格失败；2 参数/代码清单/输出文件错误。
 """
 from __future__ import annotations
@@ -604,6 +609,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="代码清单：每行一个代码，跳过空行与 # 注释（必填）")
     parser.add_argument("--filter-type", default="all",
                         help=f"标的类型过滤：{'/'.join(FILTER_TYPES)}（默认 all）")
+    parser.add_argument("--limit", type=int, default=0, metavar="N",
+                        help=("只跑清单前 N 只（0 = 不截断）；截的是清单文件序，"
+                              "不是随机抽样：先做 --filter-type 过滤再取前 N 只。"
+                              "截断后的清单随 cell 下发给 worker"))
     parser.add_argument("--start", default=DEFAULT_START, metavar="DATE[,DATE…]",
                         help=f"起始日，可逗号分隔多个窗口（默认 {DEFAULT_START}）")
     parser.add_argument("--end", default=DEFAULT_END, metavar="DATE[,DATE…]",
@@ -686,6 +695,10 @@ def _validate_args(args) -> str | None:
                 f"收到 {args.filter_type!r}")
     if args.workers < 1:
         return f"--workers 必须 ≥ 1，收到 {args.workers}"
+    # 非整数由 argparse 的 `type=int` 挡下（同样退出 2，stderr 带 `--limit`）；
+    # 负数只有到这里才看得出来，两条路径的 stderr 都以 `--limit` 打头。
+    if args.limit < 0:
+        return f"--limit 需要非负整数，收到 '{args.limit}'"
     if not args.timeout > 0:
         return f"--timeout 必须 > 0，收到 {args.timeout!r}"
     if not args.cash > 0:
@@ -809,6 +822,13 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(str(exc))
     if not codes:
         return _fail(f"--filter-type {filter_type} 过滤后没有可用代码")
+
+    # `--limit` 的落点：类型过滤之后、编排之前。截的是 `read_codes_file()` 原样
+    # 保留的清单文件序（不排序、不抽样）；截断后的清单随 cell 下发（`_run_cell`
+    # 写进 payload["universe"]），worker 只从 payload 拿 universe，不会再读清单
+    # 文件、也不会再截一次。0 = 不截断，与不传完全一致。
+    if args.limit > 0:
+        codes = codes[:args.limit]
 
     logger.info("矩阵开跑：codes=%d windows=%d cells=%d workers=%d timeout=%ss",
                 len(codes), len(windows), len(cells), args.workers, args.timeout)

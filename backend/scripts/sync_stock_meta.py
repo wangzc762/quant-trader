@@ -14,6 +14,17 @@
   → 证券代码 / 证券简称 / 上市日期（该列在 1.18 里已经是 `datetime.date`）
 - 深市 `akshare.stock_info_sz_name_code(symbol="A股列表")`
   → A股代码 / A股简称 / A股上市日期
+- 科创板 `akshare.stock_info_sh_name_code(symbol="科创板")`
+  → 列名与沪市完全相同（证券代码 / 证券简称 / 上市日期），只是 symbol 不同
+- 北交所 `akshare.stock_info_bj_name_code()`
+  → 证券代码 / 证券简称 / 上市日期；老版本可能叫 代码 / 名称 / 上市时间
+- ETF 没有「全市场列表」接口：逐个调
+  `akshare.fund_etf_hist_em(symbol=code, period="daily", start_date="19900101",
+  end_date=<今天>, adjust="")`，日线里最早的一根 ≈ 上市日。代码清单必须显式
+  给出（`--etf-codes` / `--etf-from-file`），脚本不连库自己猜。
+
+ETF 是唯一「逐只查」的来源，所以放在线程池里（默认 4 个 worker）；单只失败 /
+空表只跳过并计数，不影响其它 ETF。
 
 akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市时间" 都见过），
 所以列名一律走候选列表匹配：匹配不到**不算错**，整条跳过并计入「跳过 J 条」。
@@ -32,13 +43,22 @@ akshare 换版本时列名会变（"上市日期" / "A股上市日期" / "上市
 的文档发 `$set`。内容没变时**一个写操作都不发**（`updated_at` 也不会被刷新），
 所以每天跑一次不会把整张表刷成新时间，也不会产生无意义的脏写。
 
+`merge_meta` 对 `list_date` 有一条额外规矩：同一代码已有日期时，新值**只有更早**
+才覆盖。ETF 的「历史首日」、以及重复运行时的抓取抖动都可能把日期改晚；上市日期
+改晚会让本该在候选里的老股突然消失，改早则可能把新股放进历史窗口。所以日期
+只向前收敛，其余字段（name / source / updated_at）仍旧只在真的变化时写。
+
 跑法
 ----
     python -m backend.scripts.sync_stock_meta --dry-run
     python -m backend.scripts.sync_stock_meta --market sh --limit 20 --dry-run
+    python -m backend.scripts.sync_stock_meta --dry-run --include-star --include-bj
+    python -m backend.scripts.sync_stock_meta --include-etf --etf-codes 510300,159915
+    python -m backend.scripts.sync_stock_meta --include-etf --etf-from-file etf_codes.txt
     python -m backend.scripts.sync_stock_meta --json stock_meta.json
 
-退出码：0 成功；1 写库 / 写 JSON 异常；2 参数错误或所选市场抓取全失败。
+退出码：0 成功；1 写库 / 写 JSON 异常；2 参数错误、ETF 清单读不了，或所选市场
+抓取全失败。
 """
 from __future__ import annotations
 
@@ -47,6 +67,7 @@ import json
 import logging
 import sys
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 
 logger = logging.getLogger(__name__)
@@ -60,28 +81,44 @@ SAMPLE_SIZE = 5               # --dry-run 打印的样例条数
 # 它是写入的副产物，不是内容；把它算进来会让每次运行都变成一次真实修改。
 CONTENT_FIELDS = ("code", "name", "list_date", "market", "source")
 
+# ETF 日线的日期列：akshare 用中文 "日期"，某些版本 / 手工表可能用 "date"。
+ETF_DATE_COLUMNS = ("日期", "date")
+
 # 列名候选表。顺序有意义：把当前版本（akshare 1.18）真实返回的列名放最前，
 # 老版本 / 新版本的变体按可能性排在后面。键 "all" 是未知市场时的兜底。
 CODE_COLUMNS = {
     "sh": ("证券代码", "A股代码", "股票代码", "代码"),
     "sz": ("A股代码", "证券代码", "股票代码", "代码"),
+    "star": ("证券代码", "A股代码", "股票代码", "代码"),
+    "bj": ("证券代码", "A股代码", "股票代码", "代码"),
+    "etf": ("证券代码", "代码", "code"),
     "all": ("证券代码", "A股代码", "股票代码", "代码"),
 }
 NAME_COLUMNS = {
     "sh": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
     "sz": ("A股简称", "证券简称", "股票简称", "简称", "名称"),
+    "star": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
+    "bj": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
+    "etf": ("证券简称", "简称", "名称", "name"),
     "all": ("证券简称", "A股简称", "股票简称", "简称", "名称"),
 }
 DATE_COLUMNS = {
     "sh": ("上市日期", "上市时间", "A股上市日期"),
     "sz": ("A股上市日期", "上市日期", "上市时间"),
+    "star": ("上市日期", "上市时间", "A股上市日期"),
+    "bj": ("上市日期", "上市时间", "A股上市日期", "挂牌日期"),
+    "etf": ("上市日期", "上市时间", "日期", "date", "list_date"),
     "all": ("上市日期", "A股上市日期", "上市时间"),
 }
 SOURCES = {
     "sh": "akshare.stock_info_sh_name_code",
     "sz": "akshare.stock_info_sz_name_code",
+    "star": "akshare.stock_info_sh_name_code",      # 同一函数，symbol="科创板"
+    "bj": "akshare.stock_info_bj_name_code",
+    "etf": "akshare.fund_etf_hist_em",
 }
-MARKET_LABEL = {"sh": "沪市", "sz": "深市"}
+MARKET_LABEL = {"sh": "沪市", "sz": "深市", "star": "科创板",
+                "bj": "北交所", "etf": "ETF"}
 
 
 class ParsedRows(list):
@@ -124,6 +161,31 @@ class ParsedRows(list):
         调用方不需要记得补计数。
         """
         self.absorb(rows)
+
+
+class ListingDates(dict):
+    """ETF 上市日结果：本体是 `{code: YYYY-MM-DD}`，额外挂三个计数。
+
+    为什么仍是 dict：调用方要的就是一份 `code → 日期` 的映射，用元组返回只会让
+    每处解包变难看（和 `ParsedRows` 用 list 子类是同一个理由）。
+
+    属性：
+    - `requested`：去重后的请求只数；
+    - `failed`：抓取抛异常的只数；
+    - `empty`：返回空表 / 没有可用日期列的只数；
+    - `skipped`：`failed + empty`，CLI 打印「成功 X / 跳过 Y」用。
+    """
+
+    def __init__(self, *args, requested: int = 0, failed: int = 0,
+                 empty: int = 0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.requested = int(requested)
+        self.failed = int(failed)
+        self.empty = int(empty)
+
+    @property
+    def skipped(self) -> int:
+        return self.failed + self.empty
 
 
 # ── 纯函数：归一化 / 解析 / 合并 / 过滤 / 汇总 ──────────────────────────────
@@ -180,6 +242,21 @@ def normalize_date(raw) -> str:
         except ValueError:
             continue
     return ""
+
+
+def _parse_code_list(text) -> list[str]:
+    """把 `"510300,159915"` / 多行文本拆成 6 位代码（保持首次出现顺序）。
+
+    纯归一化：非法代码（不足 6 位、含字母）直接丢，不去猜它是不是丢了前导零。
+    """
+    codes: list[str] = []
+    seen: set[str] = set()
+    for token in str(text or "").replace(",", " ").replace(";", " ").split():
+        code = normalize_code(token)
+        if code and code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return codes
 
 
 def _text(value) -> str:
@@ -240,7 +317,10 @@ def parse_rows(rows, market) -> ParsedRows:
     - 同一代码出现多次时**以后者为准**（后出现的覆盖前者），并计入 `duplicates`。
 
     列名按 `market` 选候选表（见 `CODE_COLUMNS` / `NAME_COLUMNS` /
-    `DATE_COLUMNS`）；未知市场用 "all" 那份兜底。
+    `DATE_COLUMNS`）：`sh` / `sz` 是原有市场，`star` 的列名与 `sh` 相同，
+    `bj` 按 akshare 真实返回（并容忍 `代码 / 名称 / 上市时间` 这类旧名），
+    `etf` 则接受已经构造好的文档形状（`code / name / list_date`）。未知市场
+    用 "all" 那份兜底。
     """
     key = _text(market).lower()
     code_columns = CODE_COLUMNS.get(key) or CODE_COLUMNS["all"]
@@ -272,15 +352,34 @@ def parse_rows(rows, market) -> ParsedRows:
     return ParsedRows(out.values(), skipped=skipped, duplicates=duplicates)
 
 
+def _should_update_list_date(old_value, new_value) -> bool:
+    """`merge_meta` 的日期裁决：新值合法，且比旧值更早（旧值非法时例外）。
+
+    相等**不算**更早：重复运行不应该产生写入，也不该把老记录里非标准写法
+    （`2001/8/27`）刷成标准写法 —— 那是格式漂移，不是内容变化。旧值缺失 /
+    非法时才允许补写，这样脏数据还有被修好的机会。
+    """
+    old_date = normalize_date(old_value)
+    new_date = normalize_date(new_value)
+    if not new_date:
+        return False
+    if not old_date:
+        return True
+    return new_date < old_date
+
+
 def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
     """把新解析的记录并进已有元数据，返回**新的** dict（不改入参）。
 
-    三条规矩：
+    四条规矩：
     1. `incoming` 里没有的字段不删 —— 老记录上的 `updated_at`、以及将来可能
        加进来的备注类字段，都必须留着；
     2. 只有值真的不同才覆盖，所以「内容没变」的文档合并后与原对象完全相等，
        写库层据此跳过，不产生脏写；
-    3. 新代码直接加入，已有代码原地更新内容。
+    3. `list_date` 只向前收敛：已有合法日期时，**只有更早**的新值才覆盖。
+       ETF 用「历史首日」当上市日、抓取抖动都可能把日期改晚，而改晚会把本该
+       在候选里的老股排除掉；宁可漏更新，也不能让日期漂移；
+    4. 新代码直接加入，已有代码原地更新内容。
     """
     merged: dict[str, dict] = {}
     for code, doc in (existing or {}).items():
@@ -302,6 +401,10 @@ def merge_meta(existing: dict[str, dict], incoming: list[dict]) -> dict:
             value = doc.get(field)
             if value is None or value == "":
                 continue             # incoming 没给这一项 → 不覆盖
+            if field == "list_date":
+                if not _should_update_list_date(base.get(field), value):
+                    continue         # 更晚 / 同一天 / 非法：都不覆盖
+                value = normalize_date(value)
             if base.get(field) != value:
                 base[field] = value
                 changed = True
@@ -351,12 +454,19 @@ def listed_before(meta: dict[str, dict], date_text: str) -> set[str]:
 
 
 def summarize(parsed, written) -> dict:
-    """统计：`{"total","sh","sz","written","skipped","duplicates"}`。"""
+    """统计：`{"total","sh","sz","star","bj","etf","written","skipped","duplicates"}`。"""
     rows = list(parsed or [])
+
+    def count(market: str) -> int:
+        return sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == market)
+
     return {
         "total": len(rows),
-        "sh": sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == "sh"),
-        "sz": sum(1 for r in rows if isinstance(r, Mapping) and r.get("market") == "sz"),
+        "sh": count("sh"),
+        "sz": count("sz"),
+        "star": count("star"),
+        "bj": count("bj"),
+        "etf": count("etf"),
         "written": int(written or 0),
         "skipped": int(getattr(parsed, "skipped", 0) or 0),
         "duplicates": int(getattr(parsed, "duplicates", 0) or 0),
@@ -364,9 +474,15 @@ def summarize(parsed, written) -> dict:
 
 
 def stats_line(summary: dict) -> str:
-    """一行统计（格式固定，运维日志和测试都按这一行 grep）。"""
+    """一行统计（格式固定，运维日志和测试都按这一行 grep）。
+
+    新增的科创板 / 北交所 / ETF 计数即使为 0 也打印：看日志的人需要确认
+    「这次确实考虑了它们，只是没数据」，而不是「脚本忘了开」。
+    """
     return (f"沪市 {summary['sh']} 只 / 深市 {summary['sz']} 只 / "
-            f"写入 {summary['written']} 只 / 跳过 {summary['skipped']} 条（缺代码或日期）")
+            f"写入 {summary['written']} 只 / 跳过 {summary['skipped']} 条（缺代码或日期） / "
+            f"科创板 {summary.get('star', 0)} 只 / 北交所 {summary.get('bj', 0)} 只 / "
+            f"ETF {summary.get('etf', 0)} 只")
 
 
 # ── 抓取层：可注入，导入期不碰 akshare ──────────────────────────────────────
@@ -383,23 +499,42 @@ def _default_sz_fetch():
     return akshare.stock_info_sz_name_code(symbol="A股列表")
 
 
+def _default_star_fetch():
+    """科创板全市场列表：列名与沪市相同，只是 symbol 不同。"""
+    import akshare
+    return akshare.stock_info_sh_name_code(symbol="科创板")
+
+
+def _default_bj_fetch():
+    """北交所全市场列表（akshare）。"""
+    import akshare
+    return akshare.stock_info_bj_name_code()
+
+
 def _no_rows() -> list:
-    """被 `--market` 排除掉的那个市场用这个假 fetcher：不发请求，也不算失败。"""
+    """没有选中 / 抓不抓都无所谓的市场用这个假 fetcher：不发请求，也不算失败。"""
     return []
 
 
-def fetch_rows(sh_fetch=None, sz_fetch=None) -> dict:
-    """抓沪深两市的**全市场**列表（各一次请求，绝不逐只查）。
+def fetch_rows(sh_fetch=None, sz_fetch=None, star_fetch=None, bj_fetch=None) -> dict:
+    """抓取所选市场的**全市场**列表（每个市场一次请求，绝不逐只查）。
 
-    参数是两个 fetcher（无参可调用，返回 DataFrame 或 list[dict]）；传 None
-    表示用真实 akshare。返回 `{"sh": [行...], "sz": [行...], "errors": {...}}`。
+    参数是 fetcher（无参可调用，返回 DataFrame 或 list[dict]）。沪深传 None
+    表示用真实 akshare；科创板 / 北交所传 None 表示**不发请求** —— 它们只在
+    `--include-star` / `--include-bj` 时由 CLI 显式注入真实 fetcher，老调用方
+    （只传 sh/sz）不会因为新增市场而意外触发网络。
 
+    返回 `{"sh": [...], "sz": [...], "star": [...], "bj": [...], "errors": {...}}`。
     单个市场失败只记进 `errors`，不清空另一个：`--market sh` 时深市挂了，
     不该让整个同步失败 —— 是否算「全失败」由调用方按所选市场判断。
     """
-    out: dict = {"sh": [], "sz": [], "errors": {}}
-    pairs = (("sh", sh_fetch or _default_sh_fetch),
-             ("sz", sz_fetch or _default_sz_fetch))
+    out: dict = {"sh": [], "sz": [], "star": [], "bj": [], "errors": {}}
+    pairs = (
+        ("sh", _default_sh_fetch if sh_fetch is None else sh_fetch),
+        ("sz", _default_sz_fetch if sz_fetch is None else sz_fetch),
+        ("star", _no_rows if star_fetch is None else star_fetch),
+        ("bj", _no_rows if bj_fetch is None else bj_fetch),
+    )
     for market, fetcher in pairs:
         try:
             out[market] = _as_rows(fetcher())
@@ -407,6 +542,132 @@ def fetch_rows(sh_fetch=None, sz_fetch=None) -> dict:
             out["errors"][market] = f"{type(exc).__name__}: {exc}"
             logger.warning("%s 抓取失败：%s", MARKET_LABEL[market], exc)
     return out
+
+
+def _compact_date(now=None) -> str:
+    """akshare `end_date` 的写法（`YYYYMMDD`）；`now` 支持 date / datetime / 字符串。"""
+    if isinstance(now, datetime):
+        moment = now.date()
+    elif isinstance(now, date):
+        moment = now
+    else:
+        text = normalize_date(now) if now else ""
+        if text:
+            return text.replace("-", "")
+        moment = date.today()
+    return moment.strftime("%Y%m%d")
+
+
+def _default_etf_hist_fetch(now=None):
+    """ETF 日线抓取器（惰性 import akshare），返回「单参可调用」方便整体注入。
+
+    为什么做成闭包：`fetch_etf_listing_dates` 的 `hist_fetch` 契约是单参
+    `hist_fetch(code)`，而 akshare 的 `end_date` 需要「今天」这个第二变量。
+    把日期在闭包里固定下来，测试注入的 fetcher 就永远只需要认 code。
+    """
+    end_date = _compact_date(now)
+
+    def fetch(code):
+        import akshare
+        return akshare.fund_etf_hist_em(symbol=code, period="daily",
+                                        start_date="19900101",
+                                        end_date=end_date, adjust="")
+
+    return fetch
+
+
+def fetch_etf_listing_dates(codes, *, hist_fetch=None, workers=4,
+                            now=None) -> dict[str, str]:
+    """逐只抓 ETF 日线，取最早一天当上市日。
+
+    参数：
+    - `codes`：代码清单（列表或逗号分隔字符串）；非法 / 重复项自动去掉；
+    - `hist_fetch`：单参可调用，默认惰性 import akshare 的
+      `fund_etf_hist_em(symbol=code, period="daily", start_date="19900101",
+      end_date=<今天>, adjust="")`；
+    - `workers`：线程池大小（≤0 当 1；也不会超过代码只数）；
+    - `now`：算 `end_date` 用的「今天」，测试可注入固定日期。
+
+    返回 `ListingDates`（`dict[str, str]` 子类，`code → YYYY-MM-DD`，按输入
+    代码顺序落键，与线程完成顺序无关）。单只抛异常 / 空表 / 没有日期列都只
+    跳过并计数（`.failed` / `.empty` / `.skipped`），绝不让整批失败。
+    """
+    if isinstance(codes, str):
+        codes = _parse_code_list(codes)
+
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for raw in codes or []:
+        code = normalize_code(raw)
+        if code and code not in seen:
+            seen.add(code)
+            wanted.append(code)
+
+    result = ListingDates(requested=len(wanted))
+    if not wanted:
+        return result
+
+    fetch = hist_fetch if hist_fetch is not None else _default_etf_hist_fetch(now)
+
+    def one(code: str):
+        """抓一只：返回 (code, 日期, 状态)；异常在内部消化。"""
+        try:
+            frame = fetch(code)
+        except Exception as exc:            # noqa: BLE001 - 单只失败只计数
+            logger.warning("ETF %s 上市日抓取失败：%s", code, exc)
+            return code, "", "failed"
+        days = []
+        for row in _as_rows(frame):
+            if not isinstance(row, Mapping):
+                continue
+            day = normalize_date(_cell(row, ETF_DATE_COLUMNS))
+            if day:
+                days.append(day)
+        if not days:
+            return code, "", "empty"
+        return code, min(days), "ok"
+
+    size = max(1, min(int(workers or 1), len(wanted)))
+    found: dict[str, str] = {}
+    counts = {"failed": 0, "empty": 0}
+    with ThreadPoolExecutor(max_workers=size) as pool:
+        futures = [pool.submit(one, code) for code in wanted]
+        for future in as_completed(futures):
+            try:
+                code, day, status = future.result()
+            except Exception:               # 池层异常也不能拖垮整批
+                counts["failed"] += 1
+                continue
+            if status == "ok":
+                found[code] = day
+            else:
+                counts[status] += 1
+
+    result.failed = counts["failed"]
+    result.empty = counts["empty"]
+    for code in wanted:                     # 按输入顺序落键，与完成顺序无关
+        if code in found:
+            result[code] = found[code]
+    return result
+
+
+def etf_records(listing_dates) -> ParsedRows:
+    """把 `{code: 上市日}` 构造成 `stock_meta` 记录（`market="etf"`）。
+
+    ETF 没有名称来源（`fund_etf_hist_em` 只返回行情），`name` 留空串。
+    `merge_meta` 对空串的处理是「不覆盖」，所以已有记录上的名称不会被擦掉。
+    """
+    out: list[dict] = []
+    skipped = 0
+    for code, day in dict(listing_dates or {}).items():
+        normalized_code = normalize_code(code)
+        normalized_date = normalize_date(day)
+        if not normalized_code or not normalized_date:
+            skipped += 1
+            continue
+        out.append({"code": normalized_code, "name": "", "list_date": normalized_date,
+                    "market": "etf", "source": SOURCES["etf"]})
+    return ParsedRows(out, skipped=skipped)
 
 
 # ── 存储层：get_db 惰性导入，测试直接 patch 掉 ──────────────────────────────
@@ -493,8 +754,10 @@ def write_meta(records, existing: dict[str, dict] | None = None, *,
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backend.scripts.sync_stock_meta",
-        description="同步 A 股上市日期元数据（akshare 全市场列表 → Mongo stock_meta）。",
-        epilog="示例：python -m backend.scripts.sync_stock_meta --dry-run --limit 10",
+        description=("同步 A 股上市日期元数据（akshare 全市场列表 → Mongo stock_meta；"
+                     "可选科创板 / 北交所 / ETF）。"),
+        epilog=("示例：python -m backend.scripts.sync_stock_meta --dry-run --include-star "
+                "--include-bj；--include-etf --etf-codes 510300,159915"),
     )
     parser.add_argument("--dry-run", action="store_true",
                         help="只抓取并解析，打印前 5 条与统计，不读写数据库")
@@ -504,7 +767,34 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"抓哪个市场（默认 {DEFAULT_MARKET}）")
     parser.add_argument("--limit", type=int, default=0,
                         help="只保留前 N 条解析结果（0 = 全部，调试用）")
+    parser.add_argument("--include-star", action="store_true",
+                        help="同时同步科创板 688/689（默认关，不改既有行为）")
+    parser.add_argument("--include-bj", action="store_true",
+                        help="同时同步北交所（默认关，不改既有行为）")
+    parser.add_argument("--include-etf", action="store_true",
+                        help="同时同步 ETF 上市日（必须配 --etf-codes 或 --etf-from-file）")
+    etf_list = parser.add_mutually_exclusive_group()
+    etf_list.add_argument("--etf-codes", default="", metavar="CODES",
+                          help="ETF 代码清单，逗号 / 空格分隔（配合 --include-etf）")
+    etf_list.add_argument("--etf-from-file", default="", metavar="PATH",
+                          help="从文件读 ETF 代码清单，每行一个（# 后为注释）（配合 --include-etf）")
     return parser
+
+
+def _read_code_file(path: str) -> list[str]:
+    """逐行读 ETF 代码清单：`#` 之后是注释，空行 / 非法代码忽略。
+
+    读文件失败直接抛 `OSError`，由 `main` 映射成退出码 2（参数问题）。
+    """
+    codes: list[str] = []
+    seen: set[str] = set()
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            for code in _parse_code_list(line.split("#", 1)[0]):
+                if code not in seen:
+                    seen.add(code)
+                    codes.append(code)
+    return codes
 
 
 def _fail(message: str) -> int:
@@ -529,6 +819,9 @@ def _write_json(path: str, parsed, summary: dict, market: str) -> int:
         "written": summary.get("written", 0),
         "skipped": summary.get("skipped", 0),
         "duplicates": summary.get("duplicates", 0),
+        "star": summary.get("star", 0),
+        "bj": summary.get("bj", 0),
+        "etf": summary.get("etf", 0),
         "stocks": [dict(doc) for doc in rows],
     }
     try:
@@ -574,24 +867,61 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit < 0:
         return _fail("--limit 不能为负")
 
-    markets = ("sh", "sz") if args.market == "all" else (args.market,)
+    # ETF 清单先解析：文件读不了属于参数错误，应在抓取 / 读写库之前退出。
+    etf_codes: list[str] = []
+    if args.include_etf:
+        if args.etf_from_file:
+            try:
+                etf_codes = _read_code_file(args.etf_from_file)
+            except OSError as exc:
+                return _fail(f"读不了 --etf-from-file {args.etf_from_file}：{exc}")
+        else:
+            etf_codes = _parse_code_list(args.etf_codes)
+        if not etf_codes:
+            print("[warn] --include-etf 需要 --etf-codes/--etf-from-file",
+                  file=sys.stderr)
+
+    markets = ["sh", "sz"] if args.market == "all" else [args.market]
+    if args.include_star:
+        markets.append("star")
+    if args.include_bj:
+        markets.append("bj")
+
     fetched = fetch_rows(
         sh_fetch=_default_sh_fetch if "sh" in markets else _no_rows,
         sz_fetch=_default_sz_fetch if "sz" in markets else _no_rows,
+        star_fetch=_default_star_fetch if "star" in markets else _no_rows,
+        bj_fetch=_default_bj_fetch if "bj" in markets else _no_rows,
     )
 
-    failed = [m for m in markets if fetched["errors"].get(m)]
-    if len(failed) == len(markets):
-        detail = "；".join(f"{MARKET_LABEL[m]} {fetched['errors'][m]}" for m in markets)
+    errors = fetched.get("errors") or {}
+    failed = [m for m in markets if errors.get(m)]
+    if markets and len(failed) == len(markets):
+        detail = "；".join(f"{MARKET_LABEL[m]} {errors[m]}" for m in markets)
         return _fail(f"抓取失败：{detail}")
 
     parsed = ParsedRows()
     for market in markets:
-        if fetched["errors"].get(market):
+        if errors.get(market):
             logger.warning("%s 抓取失败，本次跳过", MARKET_LABEL[market])
             continue
-        chunk = parse_rows(fetched[market], market)
+        chunk = parse_rows(fetched.get(market) or [], market)
         parsed.extend(chunk)        # 计数由 ParsedRows.extend 一并累加
+
+    if args.include_etf and etf_codes:
+        try:
+            listing = fetch_etf_listing_dates(etf_codes)
+        except Exception as exc:     # noqa: BLE001 - ETF 是附加数据，失败不拖垮主流程
+            logger.warning("ETF 上市日抓取失败，本次跳过：%s", exc)
+            listing = None
+        if listing is not None:
+            if listing:
+                parsed.extend(etf_records(listing))
+            skipped_etf = getattr(listing, "skipped", 0) or 0
+            if len(listing) or skipped_etf:
+                logger.info("ETF 上市日：成功 %d 只 / 跳过 %d 只",
+                            len(listing), skipped_etf)
+
     parsed = parsed.truncated(args.limit)
 
     if args.dry_run:
@@ -608,8 +938,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：读取 {COLL} 失败：{exc}", file=sys.stderr)
         return 1
 
-    records = [merged[code] for code in (doc.get("code") for doc in parsed)
-               if code in merged]
+    # 同一代码可能同时来自多个市场（科创板 / 沪市列表重名、ETF 与个股撞码）：
+    # 写库按 code 去重，避免同一批 bulk_write 里出现重复 `_id`。
+    records: list[dict] = []
+    seen_codes: set[str] = set()
+    for doc in parsed:
+        code = doc.get("code") if isinstance(doc, Mapping) else None
+        if code in merged and code not in seen_codes:
+            seen_codes.add(code)
+            records.append(merged[code])
     try:
         written = write_meta(records, existing=existing)
     except Exception as exc:         # noqa: BLE001 - 写库异常 → 退出码 1

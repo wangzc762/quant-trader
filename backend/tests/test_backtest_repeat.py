@@ -18,6 +18,11 @@ from backend.scripts import backtest_repeat as repeat
 
 CODES = ["600519", "000858", "601318", "159915", "510300"]
 
+# `--limit` 用例的清单：必须比截断值长，才分得清「前 N 只」与「全部」。
+# 顺序刻意不是按代码值排序（601318 在 159915 之前），用来证明截的是文件序。
+LIMIT_CODES = ["600519", "000858", "601318", "159915", "510300",
+               "600036", "000001", "601988"]
+
 ORDERS_A = [
     {"date": "2024-01-02", "code": "600519", "action": "买入",
      "price": 10.0, "quantity": 100, "amount": 1000.0, "commission": 5.0},
@@ -490,6 +495,109 @@ class CliTest(_RepeatTempDirCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(out.strip().splitlines()), 3)
         self.assertEqual(out.strip().splitlines()[-1], "identical=True")
+
+
+# ── --limit：清单文件序的前 N 只 ────────────────────────────────────────────
+
+class LimitTest(_RepeatTempDirCase):
+    """`--limit N` 截的是清单文件序的前 N 只，不是随机抽样。
+
+    语义对齐 `backtest_pool --codes-file --limit`：落点在 `--filter-type` 过滤
+    之后、构造 config 之前；`0` 与不传完全等价；负数按参数错误退出 2。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.codes_path = self.write_codes(LIMIT_CODES, name="limit-codes.txt")
+
+    def argv(self, *extra):
+        return ["--codes-file", self.codes_path, *extra]
+
+    def configs(self, *extra):
+        """跑一次 CLI（断言成功），返回每次构造引擎时的 config。"""
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(self.argv(*extra))
+            configs = [call.args[0] for call in eng_cls.call_args_list]
+        self.assertEqual(rc, 0, err)
+        return configs
+
+    def test_limit_absent_and_zero_keep_the_full_filtered_list(self):
+        for extra in ((), ("--limit", "0")):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.configs(*extra)[0]["universe"],
+                                 LIMIT_CODES)
+        # 「完整」指完整过滤结果：先过滤再截断，limit=0 不该把过滤结果截短。
+        self.assertEqual(
+            self.configs("--filter-type", "etf", "--limit", "0")[0]["universe"],
+            ["159915", "510300"])
+
+    def test_limit_takes_first_n_and_keeps_file_order(self):
+        universe = self.configs("--limit", "5")[0]["universe"]
+
+        self.assertEqual(universe, LIMIT_CODES[:5])
+        # 不是按代码值排序：清单里 601318 在 159915 之前，顺序原样保留。
+        self.assertEqual(universe[2:4], ["601318", "159915"])
+
+    def test_limit_larger_than_list_keeps_every_code(self):
+        self.assertEqual(self.configs("--limit", "999")[0]["universe"],
+                         LIMIT_CODES)
+
+    def test_limit_applies_after_filter_type(self):
+        # 过滤后是 [159915, 510300]（ETF），再取前 1 只 → 159915。
+        # 若先截断再过滤，600519 会占掉名额并在这里暴露。
+        universe = self.configs("--filter-type", "etf", "--limit", "1")[0]["universe"]
+
+        self.assertEqual(universe, ["159915"])
+
+    def test_limit_is_reused_by_every_run(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(self.argv("--runs", "3", "--limit", "2"))
+            universes = [call.args[0]["universe"]
+                         for call in eng_cls.call_args_list]
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(universes, [LIMIT_CODES[:2]] * 3)
+
+    def test_negative_limit_exits_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, out, err = _run_cli(self.argv("--limit", "-1"))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit", err)
+        self.assertIn("非负整数", err)
+        eng_cls.assert_not_called()
+
+    def test_non_integer_limit_exits_2(self):
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            rc, out, err = _run_cli(self.argv("--limit", "abc"))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit", err)
+        eng_cls.assert_not_called()
+
+    def test_json_config_records_truncated_universe_without_new_keys(self):
+        target = self.path("limit.json")
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.return_value = _result(ORDERS_A)
+            rc, _, err = _run_cli(self.argv("--limit", "3", "--json", target))
+
+        self.assertEqual(rc, 0, err)
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(sorted(payload), ["config", "identical", "runs"])
+        self.assertEqual(payload["config"]["universe"], LIMIT_CODES[:3])
+        self.assertEqual(payload["runs"][0]["universe"], LIMIT_CODES[:3])
+
+    def test_help_documents_limit(self):
+        text = "".join(repeat._build_parser().format_help().split())
+
+        self.assertIn("--limit", text)
+        self.assertIn("清单文件序", text)
+        self.assertIn("不是随机抽样", text)
 
 
 # ── 只读默认：prefetch_write ────────────────────────────────────────────────

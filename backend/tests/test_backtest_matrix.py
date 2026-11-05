@@ -20,6 +20,11 @@ from unittest import mock
 from backend.scripts import backtest_matrix as matrix
 
 CODES = ["600519", "000858", "159915", "510300"]
+
+# `--limit` 用例的清单：必须比截断值长，才分得清「前 N 只」与「全部」。
+# 顺序刻意不是按代码值排序（601318 在 159915 之前），用来证明截的是文件序。
+LIMIT_CODES = ["600519", "000858", "601318", "159915", "510300",
+               "600036", "000001", "601988"]
 ORDERS = [
     {"date": "2024-01-02", "code": "600519", "action": "买入",
      "price": 10.0, "quantity": 100},
@@ -885,6 +890,130 @@ class MatrixCliTest(_MatrixTempDirCase):
         self.assertEqual(rc, 2)
         self.assertIn("cells=1 ok=1 failed=0", out)   # 报告先打，再报写失败
         self.assertIn("写不了 --out", err)
+
+
+# ── --limit：父进程截断，随 cell 下发 ──────────────────────────────────────
+
+class MatrixLimitTest(_MatrixTempDirCase):
+    """`--limit N` 截的是清单文件序的前 N 只，不是随机抽样。
+
+    落点与 `backtest_pool --codes-file --limit` 一致（类型过滤之后）；差别只在
+    父子进程：截断发生在父进程，截断后的清单随 cell 写进 payload["universe"]，
+    worker 不会再读清单文件、也不会再截一次。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.codes_path = self.write_codes(LIMIT_CODES, name="limit-codes.txt")
+
+    def universes(self, *extra):
+        """跑一次矩阵（断言成功），返回每个 worker 载荷里的 universe。"""
+        payloads = []
+
+        def fake(command, **kwargs):
+            payload = _payload_of(command)
+            payloads.append(payload)
+            return _completed(_result_stdout(payload["cell"]))
+
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run",
+                        side_effect=fake):
+            rc, _, err = _run_cli(self.argv(
+                "--max-stocks", "5,6", "--workers", "1",
+                *extra, codes_file=self.codes_path))
+        self.assertEqual(rc, 0, err)
+        return [payload["universe"] for payload in payloads]
+
+    def test_limit_absent_and_zero_send_the_full_filtered_list(self):
+        for extra in ((), ("--limit", "0")):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.universes(*extra),
+                                 [LIMIT_CODES, LIMIT_CODES])
+        # 「完整」指完整过滤结果：先过滤再截断，limit=0 不该把过滤结果截短。
+        self.assertEqual(
+            self.universes("--filter-type", "etf", "--limit", "0"),
+            [["159915", "510300"]] * 2)
+
+    def test_limit_takes_first_n_in_file_order_for_every_cell(self):
+        universes = self.universes("--limit", "5")
+
+        self.assertEqual(universes, [LIMIT_CODES[:5]] * 2)
+        # 不是按代码值排序：清单里 601318 在 159915 之前，顺序原样保留。
+        self.assertEqual(universes[0][2:4], ["601318", "159915"])
+
+    def test_limit_larger_than_list_keeps_every_code(self):
+        self.assertEqual(self.universes("--limit", "999"),
+                         [LIMIT_CODES] * 2)
+
+    def test_limit_applies_after_filter_type(self):
+        # 过滤后是 [159915, 510300]（ETF），再取前 1 只 → 159915。
+        self.assertEqual(self.universes("--filter-type", "etf", "--limit", "1"),
+                         [["159915"]] * 2)
+
+    def test_report_codes_are_truncated_without_new_keys(self):
+        target = self.path("limit.json")
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run",
+                        side_effect=_fake_success()):
+            rc, _, err = _run_cli(self.argv(
+                "--max-stocks", "5", "--workers", "1", "--limit", "3",
+                codes_file=self.codes_path, out=target))
+
+        self.assertEqual(rc, 0, err)
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(set(payload), {
+            "codes", "cash", "workers", "timeout", "windows", "grid",
+            "summary", "rows",
+        })
+        self.assertEqual(payload["codes"], LIMIT_CODES[:3])
+
+    def test_worker_uses_payload_universe_verbatim(self):
+        # worker 没有 --codes-file / --limit：universe 只能来自 payload。
+        # 父进程截断后下发的就是这一份，子进程不会再截。
+        seen = {}
+
+        def fake_run(config, task_id):
+            seen["universe"] = list(config["universe"])
+            return {"status": "done", "metrics": {"total_return": 1.5},
+                    "orders": ORDERS}
+
+        path = self.path("limit-payload.json")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"cell": _cell(), "universe": LIMIT_CODES[:2],
+                       "cash": 100_000.0}, fh)
+
+        with mock.patch.object(matrix, "_run_backtest", side_effect=fake_run):
+            rc, _, err = _run_cli(["--worker", "--payload", path])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(seen["universe"], LIMIT_CODES[:2])
+
+    def test_negative_limit_exits_2(self):
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run") as run:
+            rc, out, err = _run_cli(self.argv(
+                "--limit", "-1", codes_file=self.codes_path))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit", err)
+        self.assertIn("非负整数", err)
+        run.assert_not_called()
+
+    def test_non_integer_limit_exits_2(self):
+        with mock.patch("backend.scripts.backtest_matrix.subprocess.run") as run:
+            rc, out, err = _run_cli(self.argv(
+                "--limit", "abc", codes_file=self.codes_path))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--limit", err)
+        run.assert_not_called()
+
+    def test_help_documents_limit(self):
+        text = "".join(matrix._build_parser().format_help().split())
+
+        self.assertIn("--limit", text)
+        self.assertIn("清单文件序", text)
+        self.assertIn("不是随机抽样", text)
 
 
 if __name__ == "__main__":

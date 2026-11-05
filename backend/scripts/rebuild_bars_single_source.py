@@ -77,6 +77,9 @@ DEFAULT_MIN_BARS = 120
 START_TOL_DAYS = 7
 #: 末日容差：少 10 天以内仍算「覆盖到 end」。
 END_TOL_DAYS = 10
+#: 上市日容差：两家源给出的最早可用日与重建序列首日相差不超过这么多天，
+#: 就认为「首日晚于请求起点」是因为标的本身晚于起点上市，而不是取数被截断。
+INCEPTION_TOL_DAYS = 5
 #: `validate_series` 要求的必需列。
 REQUIRED_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 
@@ -115,6 +118,88 @@ def _shift(day, days: int) -> str | None:
 def _fetch_window(code, start, end, instrument_type=None):
     """取数薄封装（真实实现内部已落库并通常返回 None），单独成函数便于打桩。"""
     return backfill_stock_bars._fetch_window(code, start, end, instrument_type)
+
+
+def _days_between(a, b) -> int:
+    """两个 `YYYY-MM-DD` 相差多少天（绝对值）；认不出来返回一个很大的数。"""
+    left, right = _norm_day(a), _norm_day(b)
+    if left is None or right is None:
+        return 10 ** 6
+    try:
+        return abs((date.fromisoformat(left) - date.fromisoformat(right)).days)
+    except ValueError:                                    # pragma: no cover - 已归一
+        return 10 ** 6
+
+
+def probe_inception(code, instrument_type, start, end) -> dict:
+    """问两家源「最早能取到哪一天」，判断首日晚于请求起点是不是真上市日。
+
+    只在**校验失败且唯一原因是首日**时调用，且只读不写。返回
+    ``{"earliest": "YYYY-MM-DD" | None, "sources": {源名: 首日}}``：
+    两家都取不到时 ``earliest`` 为 None，调用方按原失败处理。
+    """
+    from backend.engine.akshare_client import fund_etf_hist_em, stock_zh_a_hist
+
+    start_fmt = _norm_day(start).replace("-", "")
+    end_fmt = _norm_day(end).replace("-", "")
+    sources = {}
+    for name, fn in (("em", fund_etf_hist_em), ("tx", stock_zh_a_hist)):
+        try:
+            frame = fn(symbol=code, period="daily", start_date=start_fmt,
+                       end_date=end_fmt, adjust="qfq")
+        except Exception as exc:                          # 单源失败不影响另一家
+            logger.debug("%s 上市日探测 %s 失败: %s", code, name, str(exc)[:80])
+            continue
+        first = _first_date_of(frame)
+        if first is not None:
+            sources[name] = first
+    earliest = min(sources.values()) if sources else None
+    return {"earliest": earliest, "sources": sources}
+
+
+def _first_date_of(frame) -> str | None:
+    """从 akshare 原始帧（中文列）或已归一帧里取首日。"""
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    for column in ("date", "日期"):
+        if column in getattr(frame, "columns", ()):
+            try:
+                return _norm_day(frame[column].iloc[0])
+            except Exception:                             # pragma: no cover - 脏帧
+                return None
+    return None
+
+
+def validate_with_inception(frame, start, end, *, min_bars, code,
+                            instrument_type, probe_fn=None):
+    """校验序列；首日只有「晚于起点」一个毛病时，用两家源的上市日证据放行。
+
+    返回 ``(validation, inception)``。``inception`` 非 None 表示这次是**按
+    实际上市日**校验通过的，调用方不应再 purge 数据，并把证据写进报告 ——
+    否则「ETF 上市晚于请求起点」会被当成取数截断，重建反复失败。
+    """
+    validation = validate_series(frame, start, end, min_bars=min_bars)
+    if validation.get("ok") or probe_fn is None:
+        return validation, None
+    reasons = list(validation.get("reasons") or ())
+    if not reasons or any(not str(r).startswith("首日 ") for r in reasons):
+        return validation, None
+    try:
+        info = probe_fn(code, instrument_type, start, end) or {}
+    except Exception as exc:                              # 探测失败按原判定
+        logger.debug("%s 上市日探测失败: %s", code, exc)
+        return validation, None
+    earliest = _norm_day(info.get("earliest"))
+    first = _norm_day(validation.get("first"))
+    if earliest is None or first is None:
+        return validation, None
+    if _days_between(first, earliest) > INCEPTION_TOL_DAYS:
+        return validation, None
+    retry = validate_series(frame, earliest, end, min_bars=min_bars)
+    inception = {"requested": _norm_day(start), "effective": earliest,
+                 "evidence": dict(info.get("sources") or {})}
+    retry["inception"] = inception
+    return retry, inception
 
 
 def _series_sources(code):
@@ -372,7 +457,8 @@ def _base_result(code, action, status, *, before=None, reasons=(), start=None,
     }
 
 
-def _run_one(entry, *, instrument_type, purge, min_bars, fetch_fn=None):
+def _run_one(entry, *, instrument_type, purge, min_bars, fetch_fn=None,
+             probe_fn=None):
     """处理一只标的；异常一律收进结果，绝不往外抛（否则会中断整批）。"""
     code = entry["code"]
     start, end = entry.get("start"), entry.get("end")
@@ -406,8 +492,14 @@ def _run_one(entry, *, instrument_type, purge, min_bars, fetch_fn=None):
                 result["status"] = "failed"
                 result["error"] = "取数后库里没有任何数据"
                 return result
-            validation = validate_series(frame, start, end, min_bars=min_bars)
+            validation, inception = validate_with_inception(
+                frame, start, end, min_bars=min_bars, code=code,
+                instrument_type=instrument_type, probe_fn=probe_fn)
             result["validation"] = validation
+            if inception:
+                result["inception"] = inception
+                logger.info("%s 首日晚于请求起点，但两家源一致（%s），按上市日起算",
+                            code, inception["effective"])
             if not validation["ok"]:
                 if purge:
                     bar_store.purge(code)      # 不留半截序列
@@ -422,8 +514,14 @@ def _run_one(entry, *, instrument_type, purge, min_bars, fetch_fn=None):
             src = bar_store.stored_src(code)
             written = int(validation.get("n") or 0)
         else:
-            validation = validate_series(frame, start, end, min_bars=min_bars)
+            validation, inception = validate_with_inception(
+                frame, start, end, min_bars=min_bars, code=code,
+                instrument_type=instrument_type, probe_fn=probe_fn)
             result["validation"] = validation
+            if inception:
+                result["inception"] = inception
+                logger.info("%s 首日晚于请求起点，但两家源一致（%s），按上市日起算",
+                            code, inception["effective"])
             src = (getattr(frame, "attrs", {}) or {}).get("source")
             if not validation["ok"]:
                 result["status"] = "failed"
@@ -460,7 +558,8 @@ def _run_one(entry, *, instrument_type, purge, min_bars, fetch_fn=None):
 def run_rebuild(codes, start=DEFAULT_START, end=None, *,
                 instrument_type=DEFAULT_INSTRUMENT_TYPE, purge=False,
                 dry_run=False, workers=1, min_bars=None,
-                coverage_fn=None, sources_fn=None, fetch_fn=None):
+                coverage_fn=None, sources_fn=None, fetch_fn=None,
+                probe_fn=None, inception_probe=True):
     """跑完整流程，返回可直接 json.dump 的报告。
 
     ``mode`` 有三个值：
@@ -520,7 +619,10 @@ def run_rebuild(codes, start=DEFAULT_START, end=None, *,
                              start=start_day, end=end_day))
     else:
         run_kwargs = {"instrument_type": instrument_type, "purge": True,
-                      "min_bars": floor}
+                      "min_bars": floor,
+                      "probe_fn": (probe_fn if probe_fn is not None
+                                   else (probe_inception if inception_probe
+                                         else None))}
         if fetch_fn is not None:
             run_kwargs["fetch_fn"] = fetch_fn
         if int(workers or 1) > 1:
@@ -629,6 +731,9 @@ def _build_parser():
                         help="把完整报告（含重建前的备份信息）写到这个路径")
     parser.add_argument("--min-bars", type=int, default=DEFAULT_MIN_BARS,
                         help=f"最少根数，默认 {DEFAULT_MIN_BARS}")
+    parser.add_argument("--no-inception-probe", action="store_true",
+                        help=("首日晚于请求起点时不再用两家源核对上市日，"
+                              "直接判失败（默认会核对）"))
     return parser
 
 
@@ -668,6 +773,7 @@ def main(argv=None):
             dry_run=args.dry_run,
             workers=args.workers,
             min_bars=args.min_bars,
+            inception_probe=not args.no_inception_probe,
         )
     except ValueError as exc:
         parser.error(str(exc))          # 退出码 2：参数层面的问题
