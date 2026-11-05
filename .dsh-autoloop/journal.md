@@ -4100,3 +4100,14 @@ deep_signal）进了 `token_usage`；**三处完全没记账**：
 - 我：用 W1 跑 cap∈{0,1} × 5 种子的种子分布（ytd/y3/y1a），再用结论决定是否改默认；同时复核 y1a 快照边界。
 
 **待办**：`news_quality` 消费方；ytd 胜率 8.7% 的结构性原因。
+
+## 2026-11-05 · iteration 1 analyze 补记（只读复核）
+
+- **`deep_cost_report` 的 per-scene 成本其实已经有了**：`--scene all` / `--scene news_assess,email_digest` 与 `scene_breakdown()` 是第 34 轮 W3 交付的（`deep_cost_report.py:236/444/902`），默认仍只报 `deep_signal`。所以原计划的「W3 补 per-scene」不成立 —— 本轮改做 `backtest_pool` 的 JSON 配置回声。
+- **`rank_lab.py` 的扩展点确认**：`build_cells(modes, seeds, pools)`（`:205`）、`summarize_cell`（`:227`）、`summarize`（`:247`），CLI 参数在 `:427-455`；`cap` 维度要同时进 `build_cells`、`cell_task_id`/config 和表头，改动面清楚。
+- **诊断项的证据链**：`backtest.py:250` 的 `return self._build_result("error", "无交易日数据")` 是唯一出口；`_get_trading_days()`（`:640`）只从 `_bars_cache` 取 `date` 列，**universe 空 / 缓存空 / 窗口内无日期三种情况返回同一个空列表**。昨夜两次配置误用全被这一句吞掉。
+- **修订后的本轮拆分**：
+  - W1 `backend/scripts/rank_lab.py` + 测试：`--max-etf-picks` 与 `cap` 维度（`build_cells(modes, seeds, pools, caps=None)`），表头加 `cap`；
+  - W2 `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_diagnostics.py`：三态错误文本（含 `universe_size` / `frames_loaded` / 缓存覆盖区间）；
+  - W3 `backend/scripts/backtest_pool.py` + 测试：JSON 配置回声补 `universe_size` / `max_etf_picks` / `selection_rank` / `data_snapshot`，让「配置放错层级」在产物里一眼可见；
+  - 我：W1 落地后跑 cap∈{0,1} × 5 种子的种子分布（ytd/y3/y1a），据此决定配额默认值。
