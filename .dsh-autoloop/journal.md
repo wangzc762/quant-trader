@@ -4945,3 +4945,38 @@ DAYS 242 | FULL_POSITION_DAYS 212
 **为什么这三件是「本轮能做完」**：W1/W3 都是「加一个字段 + 降级路径」，W2 是「把已有
 `held_count/new_slots` 提到 summary」；引擎改动只在满仓分支的分支里加一条 `elif`，默认关闭时
 用「同输入两版输出逐字节相等」验证，风险可控。
+
+## 第 23 轮 · optimize（2026-11-05 19:10–19:50）
+
+**目标**：按第 22 轮拆分并行做四件事 —— 回测「替换最弱持仓」开关、holdstats 输入形状、
+选股名额证据、日报深度预算行。
+
+**交付**
+- `backend/engine/backtest.py`：`rotation.replace_weakest_gap`（默认 0=关）+ `replace_check_days`
+  （默认 5）；满仓、无待卖单、每 N 个交易日评一次全池，最高分候选（须过 0.60）比最弱持仓
+  的**当日重评分**高 ≥ gap → 收盘排队、次日开盘卖最弱（只卖不买，卖出资金 T+1 可用）。
+  `metrics["replace_weakest"]={gap,check_days,sells}`；`exit_reasons` 新增「替换最弱」桶。
+  关闭时不产出该键，orders/nav_curve/metrics 逐字节不变（3 个精确键表断言不用改）。
+- `backend/scripts/backtest_holdstats.py`：`--json` 接受裸列表（`backtest_pool --orders-out`
+  的直接产物）/ 顶层 orders / result.orders / data.orders，脏元素一律 exit 2；87 tests。
+- `backend/engine/screener.py`：`summary["slots"]={held,max_stocks,new_slots}`（所有返回路径
+  都有值，异常兜底），选股完成日志追加 `slots=`；`_allocate` 回传 `max_stocks`。97 tests。
+- `backend/job_defs.py`：日报「深度分析预算」行（有限额/未设限/零用量/≥90% 告警/不可读降级），
+  `data_quality.deep_budget` 同步；不翻 partial。25 tests。
+- 我修的回归：`_screening_doc_from_records` 对 `ctx` 用 `getattr(..., False)`，因为零候选路径
+  现在把 ctx 传进 `_empty_doc`，而测试桩是 `SimpleNamespace`（没有 `.ok`）。
+
+**验证**：本地 207 tests OK；提交 `4749c62` → 容器 4154 测 3 errors（即上述 ctx 缺陷）→
+`96905eb` 修复 → 容器 **`Ran 4154 tests / OK (skipped=24)`**、ready=200。
+
+**待验证**：四窗口（277 只、gap=0 vs 0.1、check=5）对照正在跑（`/app/data/r23_rw.json`），
+预登记标准：评分排序下 ≥3 个窗口不劣于基线且 y2 改善。
+
+## 第 23 轮 · optimize（结论 2026-11-05 20:05）
+
+四窗口（277 只、gap 0 vs 0.1、check=5、同一快照 17:16:15）：
+y1a 16.51→16.08（−0.43pp）、y2 3.85→−1.32（−5.17pp）、y3 −0.85→+0.50（+1.35pp）、
+ytd −24.85→−11.05（+13.80pp）；换手 34/9/20/19 → 72/60/71/61。
+预登记标准不通过 → **不采纳，默认保持 0**。结论写进 HANDOFF §57：
+「满仓不换手」不是 y2 只有 9 笔的根因，根因是「过线候选太少 + 评分信息弱」，
+下一步换信息源（换手/流动性/相关性/基本面），不再加排序/换仓旋钮。
