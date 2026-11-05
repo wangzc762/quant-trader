@@ -4680,3 +4680,34 @@ argparse 直接 exit 2；`grep` 把错误吞掉后表现为「结果文件不存
   参考回测（y1a、277 只、top_n=3、m5、只读）**+16.51% / 34 笔 / 跳过 19**，
   与事故前 §42 的同窗口读数一致 → 数据恢复到可用状态。
 - 部署 `cbf2877`（守卫）+ 容器全量 **`Ran 4030 tests / OK (skipped=24)`**，ready=200。
+
+## 第 16 轮 · analyze（2026-11-05 17:10–17:15）
+
+**只读诊断**
+
+1. **恢复后的数据是混源的（P0）**：`source_mix_audit --codes-file recover_tracked.txt`
+   → **混源 252 只 / 单源 523 只**，最大跳变 10.00%（`563790`）；其中 **池内 146/277 混源**。
+   抽样：`159901` = `em 839 + sina_etf 171`、`600519` = `em 265 + sina 745`、`510300` 单源 `tx`。
+   这正是第 47 轮花大力气修掉的「混源拼接、切换点跳变」——恢复时走的
+   `_fetch_daily_bars_extended` 通用路径又把它带回来了，**这就是 y1a 读数从 +9.04%
+   跳到 +16.51% 的原因**（两次都是同一批代码，价格序列不同）。
+2. **破坏性入口只有一处**：`rebuild_bars_single_source.py` 的 `--purge`
+   （`bar_store.purge`，L477/L504）。`sync_stock_meta --repair-market --apply` 只 `$set`
+   不删；没有其它脚本会删集合/文档。守卫应接在 `--purge` 这条路径上。
+3. **快照缺「数据来源」维度**：`data_snapshot` 只有 `max_updated_at/docs/codes/window/scope`，
+   分不出「同一时间戳、但序列来源变了」。恢复事故里正是这一点让读数变化无法自证。
+4. **修复顺序**：先单源重建 252 只（池内 146 只优先），再审计确认 0 混源，再跑参考回测；
+   否则后续所有对照都建立在跳变序列上。
+
+**本轮拆分（3 路，文件不相交）**
+
+| worker | 文件 | 交付物 |
+|---|---|---|
+| W1 | `backend/scripts/rebuild_bars_single_source.py` + `backend/tests/test_rebuild_bars_single_source.py` | `--purge` 前调用 `_safety.require_scratch_db`，生产库必须显式 `--allow-prod` 才继续；补「生产未放行即报错、放行后可跑」的用例 |
+| W2 | `backend/engine/backtest.py` + `backend/tests/test_backtest_data_snapshot.py` | `data_snapshot` 增 `sources`（去重排序、最多 6 个）与 `mixed`（>1 源即 True）两键；采集失败只影响这两键 |
+| W3 | `backend/scripts/source_mix_audit.py` + `backend/tests/test_source_mix_audit.py` | `--pool-file PATH`（只审池内）+ `--repair-out PATH`（把混源代码写成可直接喂给 rebuild 的文件）+ JSON 增 `mix_count` |
+
+**我亲自做**：①`rebuild_bars_single_source --purge` 重建 252 只混源（池内 146 先跑）；
+②重跑 `source_mix_audit` 确认归零；③跑 y1a 参考回测，给出「干净数据」的新基线并写进 HANDOFF。
+
+**不做**：不碰风控参数、不改排序、不继续调 `max_etf_picks`（数据干净前没意义）。
