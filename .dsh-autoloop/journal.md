@@ -4387,4 +4387,19 @@ ignoring`（含 3 条测试）。
 - **数据侧**：`stock_meta` 5,771/5,771 有 `list_date`；新增科创板 618 / 北交所 354 / ETF 277。
 - 待办：ETF 混源 51 只继续单源化（重建后减少）；全 A 池 + `--listed-before` 的对照；point-in-time 成分股（HS300 历史名单）。- **日报接入新闻研判质量**（`job_defs.py`，worker 交付 + 我验收）：`news_quality_section/format_news_quality/_load_news_quality_docs/_news_quality_for_report`，新增 `summary["report_text"]`（日报原本没有正文变量，只有结构化 summary），`data_quality.news_quality` 只在有数据时挂；低覆盖/解析失败只进正文告警、不翻 partial。20 条新测试。
 - **兑现实验证据**：`--listed-before auto` 端到端（混合 6 只有 3 只 2024 年上市）→ `上市日过滤（≤ 2023-11-01）：剔除 3 只，保留 3 只`。
-- **测试命名冲突**：容器全量首跑 `Ran 3833 / FAILED 1`（`test_suite_integrity` 抓到 `RenderTest`/`SummarizeTest`/`CliTest` 与既有模块重名）→ 改名 `NewsQuality*Test`（`9c7a4bd`）→ 重部署，**`Ran 3833 tests / OK (skipped=24)`**。
+- **测试命名冲突**：容器全量首跑 `Ran 3833 / FAILED 1`（`test_suite_integrity` 抓到 `RenderTest`/`SummarizeTest`/`CliTest` 与既有模块重名）→ 改名 `NewsQuality*Test`（`9c7a4bd`）→ 重部署，**`Ran 3833 tests / OK (skipped=24)`**。## 第 9 轮 · test（2026-11-05 15:25）
+
+真实输出（生产镜像 `9c7a4bd`）：
+1. 容器全量 `Ran 3833 tests in 164.448s / OK (skipped=24)`（部署后重跑确认）。
+2. 日报新闻质量**用真实文档**（只读，不写库）：`{'days': 7, 'has_data': True, 'runs': 5, 'batches': 2, 'scored': 15, 'batch_total': 15, 'coverage_pct': 100.0, 'parse_failed_batches': 0, 'call_failed_batches': 0, 'wall_p50': 13.2, 'legacy': 4, 'alert': None}` → 正文 `新闻研判质量（近 7 天）：运行 5 次，共 2 批，覆盖 15/15（100.0%），解析失败 0 批，调用失败 0 次，墙钟 p50 13.2s。`（4 条 legacy 旧文档只计 legacy，不污染覆盖分母）。
+3. 确定性复验：`backtest_repeat --codes-file codes20.txt --start 2025-11-01 --end 2026-10-31 --runs 2 --shuffle` → `run2 hash=044935330472733f trades=12 ret=-1.82` / `identical=True`。
+4. `--listed-before` 端到端已验（混合 6 只：剔除 3 只 2024 年上市、保留 3 只）。
+5. 四窗口在 `--listed-before auto` 下读数与不加开关逐位一致（`universe=277`，池子本身已按 3 年 K 线筛过）—— 开关是给全 A 池用的，不是给这个池子凑差异的。
+
+坑：`backtest_repeat` **没有** `--prefetch-write`（只有 pool/rank_lab 有），误加会 argparse exit 2 且被 `grep` 吞掉。
+
+下一轮优先级（analyze）：
+1. **全 A 池 + `--listed-before`**：用 `stock_meta` 里 5,771 只有 3 年 K 线的股票构造池，对比 ETF 池 —— 这是当前唯一能把「存活偏差」和「策略 alpha」分开的实验设计。
+2. **ETF 混源 51 只单源化**（重建后仍有切换点），切换日伪收益最高 3.63%。
+3. **point-in-time 成分股**：查 akshare 是否有 HS300 历史成分/权重（`index_stock_cons_csindex` 之类），没有就明确写「做不到」，别反复试。
+4. 新闻研判单次 13.2s、覆盖率 100% —— 延迟是上游模型决定，缓存命中率才是可动的（同标题列表复用）。
