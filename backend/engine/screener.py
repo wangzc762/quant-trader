@@ -376,7 +376,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         # 于是连续 5 个交易日 0 候选在 screening_results 里毫无痕迹。
         doc = _empty_doc(mode, "no_candidates",
                          "筛选条件下无满足条件的标的（零候选）",
-                         conditions=conditions)
+                         conditions=conditions, ctx=ctx)
         if save:
             inserted = _insert_screening_doc(doc, strict=False)
             doc["save_status"] = "saved" if inserted else "failed"
@@ -514,6 +514,11 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     summary["regime_allow_broad_only"] = allow_broad
     summary["regime_blocked_count"] = regime_blocked
     summary["buyable_in_regime_count"] = max(0, summary.get("buy_count", 0) - blocked_buyable)
+    # 名额证据：优先用分配阶段算好的值（`_attach_recommendations` 挂在 attrs 上）；
+    # 拿不到（空候选/提前返回/降级）时按同一口径从账户上下文重算 —— 任何返回
+    # 路径的 summary["slots"] 都是确定的三个 int。
+    _apply_slots_summary(summary, candidates=candidates, ctx=ctx,
+                         max_stocks=max_stocks)
     if regime_blocked:
         logger.info("选股：当前 %s，风控将再拦 %d 只（宽基/策略 ETF 才放行）",
                     regime_info.get("regime"), regime_blocked)
@@ -545,7 +550,9 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         inserted = _insert_screening_doc(result_doc, strict=True)
         result_doc["save_status"] = "saved" if inserted else "failed"
 
-    logger.info(f"选股完成，候选股 {len(codes)} 只: {codes}")
+    slots = summary["slots"]
+    logger.info(f"选股完成，候选股 {len(codes)} 只: {codes} "
+                f"slots={slots['held']}/{slots['max_stocks']}(new={slots['new_slots']})")
     _resolve_no_candidates(mode)
     if return_result:
         return result_doc
@@ -955,6 +962,10 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
         "total_count":            len(records),
         "snapshot":               True,   # E：本 summary 是生成时快照，不再被实时资金覆盖
     }
+    # 名额证据：与候选数/可买数并列 —— 只有候选数时，「今天没信号」和
+    # 「今天名额满了」在摘要里长得一模一样。单轮路径随后会用分配阶段算好的
+    # 值覆盖这里（见 run_screening），零候选/降级路径就靠这一份兜底。
+    _apply_slots_summary(summary, ctx=ctx)
     if qbot_unevaluable:
         logger.warning(
             "选股：%d 只候选因K线数据不足（data_gap）被排除，本轮不参与推荐",
@@ -1020,8 +1031,13 @@ def _resolve_no_candidates(mode: str):
 
 
 def _empty_doc(mode: str, status: str, message: str,
-               conditions: Optional[dict] = None) -> dict:
-    """明确的状态文档：行情失败/合法零候选/选股关闭都不伪装成正常成功。"""
+               conditions: Optional[dict] = None,
+               ctx: Optional[AccountContext] = None) -> dict:
+    """明确的状态文档：行情失败/合法零候选/选股关闭都不伪装成正常成功。
+
+    ctx 只用于给 ``summary["slots"]`` 一个准确的已持有数；拿不到（选股关闭那条
+    路径还没读账户）时按空仓兜底，三个键仍然是确定值。
+    """
     extra = {
         "analysis_type": "single",
         "result_status": status,
@@ -1029,7 +1045,7 @@ def _empty_doc(mode: str, status: str, message: str,
     }
     if conditions:
         extra["conditions"] = conditions
-    return _screening_doc_from_records([], [], mode, extra)
+    return _screening_doc_from_records([], [], mode, extra, ctx=ctx)
 
 
 def _insert_screening_doc(doc: dict, strict: bool = False):
@@ -1083,7 +1099,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
             doc = _empty_doc(
                 mode, "no_candidates", message,
                 conditions={"rounds": rounds, "empty_rounds": empty_rounds,
-                            "failed_rounds": []})
+                            "failed_rounds": []},
+                ctx=ctx)
             doc["analysis_type"] = "multi_round"
             doc["comparison"] = {
                 "conclusion": message,
@@ -1099,7 +1116,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
             doc = _empty_doc(
                 mode, "all_rounds_failed", message,
                 conditions={"rounds": rounds, "failed_rounds": failed_rounds,
-                            "empty_rounds": empty_rounds})
+                            "empty_rounds": empty_rounds},
+                ctx=ctx)
             doc["analysis_type"] = "multi_round"
             # 让前端深选股面板能直接展示失败结论，而不是假装正常成功
             doc["comparison"] = {
@@ -2210,7 +2228,9 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
     口径（C）：本轮预算 = 可用现金 × deploy_cash_pct；
     单标总持仓上限 = 账户总资产 × max_position_pct；
     单标可新增额度 = max(上限 - 已有市值, 0)；新开仓名额 = max(max_stocks - 已持有数, 0)。
-    只修改 prepared 各 item 的 quantity / allocation_note；返回预算摘要。
+    只修改 prepared 各 item 的 quantity / allocation_note；返回预算摘要
+    （deploy_budget / budget_remaining / held_count / new_slots / max_stocks，
+    后三个就是 summary["slots"] 的来源）。
     账户读取失败（ctx_ok=False）→ 全部不可执行，绝不按空仓分配。
     """
     stock_cap = total_assets * max_position_pct
@@ -2222,7 +2242,8 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
         for it in prepared:
             it["quantity"] = 0
         return {"deploy_budget": budget_total, "budget_remaining": budget_total,
-                "held_count": held_count, "new_slots": 0}
+                "held_count": held_count, "new_slots": 0,
+                "max_stocks": max_stocks}
 
     for it in prepared:
         it["_addable"] = max(stock_cap - it["held_mv"], 0)
@@ -2278,7 +2299,8 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
 
     return {"deploy_budget": budget_total,
             "budget_remaining": deploy_budget,
-            "held_count": held_count, "new_slots": new_slots}
+            "held_count": held_count, "new_slots": new_slots,
+            "max_stocks": max_stocks}
 
 
 def _current_regime() -> dict:
@@ -2484,7 +2506,12 @@ def _attach_recommendations(df, ctx: AccountContext,
         row["detail"] = detail
         rows.append(row)
 
-    return type(df)(rows)
+    out = type(df)(rows)
+    # 名额证据：分配阶段已经算好 held_count / max_stocks / new_slots，挂到
+    # attrs 上随结果带走（run_screening 据此写 summary["slots"]）。放 attrs 而
+    # 不是加列：候选行结构不变，前端/落库字段一个也不多。
+    out.attrs["slots_alloc"] = dict(alloc)
+    return out
 
 
 def _check_screening_invariants(result_doc: dict, ctx: Optional[AccountContext],
@@ -3338,6 +3365,107 @@ def _get_max_stocks() -> int:
         return int(get_config().get("risk", {}).get("max_stocks", 5))
     except Exception:
         return 5
+
+
+# ── 名额证据（summary["slots"]）────────────────────────────────────────────
+# 回测侧早就有「满仓日」证据（y2 的 243 天里 237 天 slots_free=0），生产选股
+# 摘要却只有候选数/可买数 —— 读者分不清「今天没信号」和「今天名额满了」。
+# 这里把分配阶段已经算好的三个数带进 summary；纯观测，不参与任何选股判断。
+_DEFAULT_MAX_STOCKS = 5
+
+
+def _int_or_none(value):
+    """把值归一成 int；bool/None/不可转换的脏值 → None（不猜）。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _held_count_from_holdings(holdings) -> int:
+    """有效持仓只数（quantity > 0）。读不到就按 0 —— 这个数只用于观测。"""
+    count = 0
+    try:
+        for h in holdings or []:
+            if not isinstance(h, dict):
+                continue
+            qty = _int_or_none(h.get("quantity"))
+            if qty is not None and qty > 0:
+                count += 1
+    except Exception:
+        return 0
+    return count
+
+
+def _slots_summary(*, alloc=None, holdings=None, max_stocks=None) -> dict:
+    """本轮名额证据：已持有几只 / 上限几只 / 还能新开几个仓。
+
+    取值优先级：
+    - 分配阶段（`_allocate`）算过就先用它：``held_count`` 是分配时读到的有效
+      持仓只数，``new_slots`` 是扣掉本轮新开仓占用的名额之后还剩几个，
+      ``max_stocks`` 是分配实际生效的上限（`_attach_recommendations` 里已按
+      ``max(int(max_stocks or len(df)), 1)`` 钳过）；
+    - 拿不到分配结果（提前返回/空候选/异常降级）时按同一口径重算：
+      ``held`` = holdings 里 quantity>0 的只数（读不到就是 0），
+      ``max_stocks`` 走 `_get_max_stocks()`，
+      ``new_slots = max(max_stocks - held, 0)``。
+
+    ``max_stocks`` 的脏值（None/0/负数/不可转换的字符串）一律退回
+    `_get_max_stocks()`；它自己也读不到时用 `_DEFAULT_MAX_STOCKS`。生效上限
+    至少 1 只（与分配阶段的钳位一致），名额落在 ``[0, max_stocks]``，不为负。
+    观测字段：任何异常都不许让选股失败，返回的三个键恒为 int。
+    """
+    try:
+        alloc = alloc if isinstance(alloc, dict) else {}
+
+        limit = _int_or_none(alloc.get("max_stocks"))
+        if limit is None or limit <= 0:
+            limit = _int_or_none(max_stocks)
+        if limit is None or limit <= 0:
+            limit = _int_or_none(_get_max_stocks())
+        if limit is None or limit <= 0:
+            limit = _DEFAULT_MAX_STOCKS
+        limit = max(limit, 1)
+
+        held = _int_or_none(alloc.get("held_count"))
+        if held is None or held < 0:
+            held = _held_count_from_holdings(holdings)
+
+        new_slots = _int_or_none(alloc.get("new_slots"))
+        if new_slots is None:
+            new_slots = max(limit - held, 0)
+        new_slots = min(max(new_slots, 0), limit)
+        return {"held": int(held), "max_stocks": int(limit),
+                "new_slots": int(new_slots)}
+    except Exception as e:      # pragma: no cover - 兜底，正常路径不会走到
+        logger.debug("选股名额摘要计算失败，按空仓/默认上限兜底: %s", e)
+        return {"held": 0, "max_stocks": _DEFAULT_MAX_STOCKS,
+                "new_slots": _DEFAULT_MAX_STOCKS}
+
+
+def _apply_slots_summary(summary: dict, *, candidates=None, ctx=None,
+                         max_stocks=None) -> dict:
+    """把名额证据写进 ``summary["slots"]``（所有返回路径都必须有确定值）。
+
+    分配结果由 `_attach_recommendations` 放在 ``df.attrs["slots_alloc"]``；
+    没有这份结果（零候选/提前返回/异常降级/多轮汇总）时按同一口径从账户
+    上下文重算，见 `_slots_summary`。只写观测键，不影响候选与落库判定。
+    """
+    alloc = None
+    try:
+        attrs = getattr(candidates, "attrs", None)
+        if isinstance(attrs, dict):
+            alloc = attrs.get("slots_alloc")
+    except Exception:
+        alloc = None
+    summary["slots"] = _slots_summary(
+        alloc=alloc,
+        holdings=getattr(ctx, "holdings", None),
+        max_stocks=max_stocks,
+    )
+    return summary
 
 
 def _get_lot_size() -> int:

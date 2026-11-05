@@ -276,6 +276,39 @@ class BacktestEngine:
             _stop_losers_after_days = 0
         self.stop_losers_after_days: int = (
             _stop_losers_after_days if _stop_losers_after_days > 0 else 0)
+        # 替换最弱持仓（默认关闭）：满仓且队列里没有待卖单的日子，每
+        # replace_check_days 个交易日评一次全池；最高分候选（且过买入线）与
+        # 最弱持仓的**当日重评分**相差 >= replace_weakest_gap 时，收盘排队、
+        # 次日开盘卖出最弱的那只。只卖不买：空出的名额由当晚正常选股补，
+        # 避免同一个开盘价上先卖后买、拿还没到账的卖出资金成交。
+        # 背景：y2 的 243 个交易日里 237 天满仓、只有 9 笔成交 —— 没有换仓
+        # 窗口时「选股质量」根本没机会表达，这个开关用来单独验证「池里是否
+        # 一直有更强的票」。解析口径同 max_hold_days：0/负数/NaN/inf/bool/
+        # 非数字一律关闭，不抛错；关闭时不产出 metrics["replace_weakest"]，
+        # 既有输出逐字节不变。
+        try:
+            _raw_gap = self.rotation.get("replace_weakest_gap", 0)
+        except AttributeError:
+            # rotation 不是 dict（"abc"/列表/数字）：与其它 rotation 开关一致，
+            # 一律按关闭处理，不抛错。
+            _raw_gap = 0
+        if isinstance(_raw_gap, bool) or _raw_gap is None:
+            _raw_gap = 0
+        try:
+            _replace_gap = float(_raw_gap or 0)
+        except (TypeError, ValueError, OverflowError):
+            _replace_gap = 0.0
+        if not math.isfinite(_replace_gap) or _replace_gap <= 0:
+            _replace_gap = 0.0
+        self.replace_weakest_gap: float = _replace_gap
+        try:
+            _check_days = int(self.rotation.get("replace_check_days", 5) or 5)
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            _check_days = 5
+        self.replace_check_days: int = _check_days if _check_days > 0 else 5
+        # 交易日计数（不是自然日）：每 N 个交易日检查一次，跨周末不跳拍。
+        self._replace_tick: int = 0
+        self.replace_weakest_sells: int = 0
         # ATR 模式（与实盘 RiskEngine 语义一致）：
         #   止损: 入场时锁定止损线 = 成本 - N × 入场日ATR；仓位: 每笔风险 = 总资产 × atr_risk_pct
         self.stop_loss_mode: str = risk_overrides.get("stop_loss_mode", "pct")
@@ -432,6 +465,16 @@ class BacktestEngine:
                     "code": code,
                     "reason": f"浮亏到期 {held_days}天",
                 })
+
+        # ── 3.5 收盘判断「替换最弱」→ 明日开盘执行（默认关闭）──
+        # 只在「今天没有任何待卖单」时考虑：止损/止盈/到期已经排上的仓位优先，
+        # 同一只票一天最多排一次卖出（次日开盘重复 append 会卖两次、台账重复）。
+        # 满仓判断放在方法里（`occupied` 尚未计算，这里用 positions 只数更直观：
+        # 排队卖出的仓位此刻仍算持仓，正好符合「卖出成交后才腾出名额」）。
+        self._replace_tick += 1
+        if (self.replace_weakest_gap > 0 and not self.pending_sells
+                and self._replace_tick % self.replace_check_days == 0):
+            self._maybe_queue_weakest_replacement(date_str)
 
         # ── 4. 收盘选股 → 明日开盘买入 ───────────────────────────
         occupied = len(self.positions) - len(self.pending_sells) + len(self.pending_buys)
@@ -740,6 +783,70 @@ class BacktestEngine:
             "hold_days": self._hold_days(pos["buy_date"], date_str),
         })
 
+    def _score_of(self, result: dict) -> float:
+        """与选股循环同一口径的评分（自定义权重时走 compose_score）。"""
+        if self.factor_weights:
+            from backend.engine.factor_composer import compose_score
+            return compose_score(result.get("signals", []), self.factor_weights)
+        return result.get("score", 0.5)
+
+    def _maybe_queue_weakest_replacement(self, date_str: str) -> None:
+        """满仓时若池里出现明显更强的标的，排队卖出最弱持仓（次日开盘成交）。
+
+        判定分两步，都用**当日 as_of** 重新评分（不是入场分，也不是最近缓存）：
+        1. 全池扫一遍（跳过已持仓、非 6 位代码、evaluable=False），取最高分，
+           并且它必须过买入线 —— 否则「买进来也不会买」的票没资格换仓；
+        2. 每个持仓当日重评分，取最弱（平票按代码升序，保持与选股同一全序）。
+        差值 >= replace_weakest_gap 才排队卖出。
+
+        为什么用当日重评分而不是入场分：入场分代表「当时值多少」，持仓拿了
+        半年后技术面早变了；用旧分数会永远觉得老仓位「该留着」。
+        """
+        if len(self.positions) < self.max_stocks:
+            return
+        best: tuple[str, float] | None = None
+        for code in self.universe:
+            if code in self.positions:
+                continue
+            if not code.isdigit() or len(code) != 6:
+                continue
+            result = evaluate_symbol(code, as_of_date=date_str)
+            if not result.get("evaluable", True):
+                continue
+            score = self._score_of(result)
+            if score < _BUY_SCORE_THRESHOLD:
+                continue
+            if (best is None or score > best[1]
+                    or (score == best[1] and code < best[0])):
+                best = (code, score)
+        if best is None:
+            return
+        weakest: tuple[str, float] | None = None
+        for code in self.positions:
+            result = evaluate_symbol(code, as_of_date=date_str)
+            if not result.get("evaluable", True):
+                continue
+            score = self._score_of(result)
+            if (weakest is None or score < weakest[1]
+                    or (score == weakest[1] and code < weakest[0])):
+                weakest = (code, score)
+        if weakest is None:
+            return
+        gap = best[1] - weakest[1]
+        if gap < self.replace_weakest_gap:
+            return
+        self.pending_sells.append({
+            "code": weakest[0],
+            "reason": (f"替换最弱 差{gap:.3f}"
+                       f"（{weakest[1]:.3f}→{best[1]:.3f} {best[0]}）"),
+        })
+        self.replace_weakest_sells += 1
+        logger.debug(
+            "[BACKTEST %s] %s 替换最弱 %s(%.3f) ← %s(%.3f) 差 %.3f",
+            self.task_id[:8], date_str, weakest[0], weakest[1],
+            best[0], best[1], gap,
+        )
+
     def _get_trading_days(self) -> list[str]:
         from backend.engine.qbot_strategies import _bars_cache
         all_dates: set[str] = set()
@@ -975,6 +1082,15 @@ class BacktestEngine:
         # 配错时（"abc"/nan/True）这里能看出来。error 路径也要有。
         metrics["max_etf_picks"] = self.max_etf_picks
         metrics["max_etf_picks_requested"] = self.max_etf_picks_requested
+        # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
+        # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
+        # 不等于检查次数：多数检查日差值不够就什么都不做。
+        if self.replace_weakest_gap > 0:
+            metrics["replace_weakest"] = {
+                "gap": self.replace_weakest_gap,
+                "check_days": self.replace_check_days,
+                "sells": self.replace_weakest_sells,
+            }
         if self.record_candidates:
             # 日期升序：run() 本来就按交易日升序推进，这里再排一次是为了让
             # 「直接调用 _simulate_day」拼出来的顺序也稳定，且不原地改动累积
@@ -1010,7 +1126,7 @@ class BacktestEngine:
         # 前缀顺序即匹配优先级：到期换仓必须排在「回测结束平仓」之前，否则
         # 一旦哪天给结束平仓的原因改写成带「到期」字样就会被错归，且新原因
         # 没有桶时会掉进 unknown。新增原因时只往这里加，不要改已有标签。
-        labels = ("止损", "止盈", "到期换仓", "浮亏到期", "回测结束平仓")
+        labels = ("止损", "止盈", "到期换仓", "浮亏到期", "替换最弱", "回测结束平仓")
         for order in self.orders:
             if order.get("action") != "卖出":
                 continue

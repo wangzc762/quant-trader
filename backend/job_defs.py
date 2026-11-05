@@ -1109,9 +1109,147 @@ def _news_quality_for_report(days: int = NEWS_QUALITY_DAYS):
     return section, format_news_quality(section)
 
 
+# ── 日报：深度分析预算（今日） ───────────────────────────────────────────────
+#
+# 背景：深度分析单次约 11 万 token / 350s，日预算闸门
+# （``backend.engine.deep_budget`` 的 ``read_limits`` / ``spend_today`` /
+# ``allow``）已经上线并在盘前生效，但「今天用了多少、还剩多少」此前只存在于
+# ``/api/llm/usage`` 和容器日志里。日报是每天唯一会被认真读的产物，成本必须
+# 在这里可见 —— 而且只占一行，取不到账也只多一句「暂时不可读」。
+DEEP_BUDGET_WARN_PCT = 90.0
+DEEP_BUDGET_TITLE = "深度分析预算"
+
+
+def _budget_int(value):
+    """展示用整数：``None`` 保持 ``None``（未知），脏值按 0（与展示口径一致）。"""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _budget_num_text(value) -> str:
+    """千分位数字；``None`` 写「未知」（与 ``format_news_quality`` 的风格一致）。"""
+    number = _budget_int(value)
+    return "未知" if number is None else f"{number:,}"
+
+
+def format_deep_budget(budget) -> str:
+    """把预算 dict 渲染成日报正文里的一行（纯函数）。
+
+    ``budget`` 来自 :func:`_deep_budget_for_report`，键为 ``limit_tokens`` /
+    ``used_tokens`` / ``remaining_tokens`` / ``calls`` / ``allow`` /
+    ``unavailable``。四种形态（数字千分位，``None`` 写「未知」）：
+
+    - 已设限额：``深度分析预算：已用 264,498 / 600,000 token（剩余 335,502），
+      今日 11 次调用``；
+    - 未设限（``limit_tokens == 0``，沿用 ``deep_budget`` 的「0 = 不限」）：
+      ``深度分析预算：未设限（今日已用 264,498 token，11 次调用）``；
+    - 今日零用量：``深度分析预算：今日尚未使用（限额 600,000 token）``；
+    - 取不到账（``unavailable``）：``深度分析预算：暂时不可读（<reason>）``。
+
+    用量达到限额的 ``DEEP_BUDGET_WARN_PCT``（90%）时行尾追加
+    ``　⚠ 接近上限``（全角空格分隔，与正文中文标点一致）。这只是展示层提示：
+    **不**改变日报的 partial 判定，也不进 ``warnings`` —— 预算描述的是成本，
+    不是「今天哪个阶段没跑」。
+    """
+    data = budget if isinstance(budget, dict) else {}
+
+    if data.get("unavailable"):
+        reason = str(data.get("reason") or "").strip()[:200]
+        suffix = f"（{reason}）" if reason else ""
+        return f"{DEEP_BUDGET_TITLE}：暂时不可读{suffix}"
+
+    limit = _budget_int(data.get("limit_tokens"))
+    used = _budget_int(data.get("used_tokens"))
+    calls = _budget_int(data.get("calls"))
+
+    if limit is None:
+        # 限额字段缺失/不可读：既不能说「未设限」，也不能假装额度是 0。
+        return (f"{DEEP_BUDGET_TITLE}：限额未知"
+                f"（今日已用 {_budget_num_text(used)} token，"
+                f"{_budget_num_text(calls)} 次调用）")
+    if limit <= 0:
+        return (f"{DEEP_BUDGET_TITLE}：未设限"
+                f"（今日已用 {_budget_num_text(used)} token，"
+                f"{_budget_num_text(calls)} 次调用）")
+    if used == 0:
+        return (f"{DEEP_BUDGET_TITLE}：今日尚未使用"
+                f"（限额 {_budget_num_text(limit)} token）")
+
+    line = (f"{DEEP_BUDGET_TITLE}：已用 {_budget_num_text(used)} / "
+            f"{_budget_num_text(limit)} token"
+            f"（剩余 {_budget_num_text(data.get('remaining_tokens'))}），"
+            f"今日 {_budget_num_text(calls)} 次调用")
+    # 用乘法比较避免浮点边界：limit=600_000 时 540_000 必须告警。
+    if used is not None and used * 100 >= limit * DEEP_BUDGET_WARN_PCT:
+        line += "　⚠ 接近上限"
+    return line
+
+
+def deep_budget_section(budget) -> str:
+    """带标题的一段（纯函数）：标题行「深度分析预算（今日）」+ 明细行。
+
+    与 :func:`format_deep_budget` 共用同一份文案，只是把「深度分析预算：」
+    这个前缀换成点明口径（上海自然日）的标题，避免正文里同一句话出现两次。
+    日报正文为了让成本只占一行，直接插 ``format_deep_budget`` 的输出；需要
+    单独成段的场景（邮件摘要 / 控制台）用本函数。
+    """
+    detail = format_deep_budget(budget)
+    prefix = f"{DEEP_BUDGET_TITLE}："
+    if detail.startswith(prefix):
+        detail = detail[len(prefix):]
+    return f"{DEEP_BUDGET_TITLE}（今日）\n{detail}"
+
+
+def _deep_budget_for_report() -> dict:
+    """取数 + 降级：返回日报用的预算块（本模块唯一碰预算 IO 的点）。
+
+    调 ``deep_budget.read_limits()`` 与 ``deep_budget.spend_today()``。
+    ``spend_today`` 自己已经保证「读不到账」时返回 ``unavailable=True`` 而
+    不是抛异常，但这里仍整体包一层 try/except，并且把
+    ``spend["unavailable"]`` 也当成取数失败：账本读不到时写「今日尚未使用」
+    会是假话，宁可显示「暂时不可读」。
+
+    Returns:
+        正常时 ``{"limit_tokens", "used_tokens", "remaining_tokens", "calls",
+        "allow", "unavailable": False}``（``remaining_tokens`` 在未设限时为
+        ``None``，与 ``deep_budget.allow`` 的 ``tokens_left`` 同义）；
+        任何异常/读不到账时 ``{"unavailable": True, "reason": str(exc)[:200]}``。
+        **永不抛异常**：预算只是日报的旁路信息，取不到就少一行数字。
+    """
+    from backend.engine import deep_budget
+
+    try:
+        limits = deep_budget.read_limits()
+        spend = deep_budget.spend_today()
+        if not isinstance(spend, dict):
+            spend = {}
+        if spend.get("unavailable"):
+            raise RuntimeError("token_usage 读不到：Mongo 未配置或查询失败")
+        decision = deep_budget.allow(spend, limits)
+        return {
+            "limit_tokens": int((limits or {}).get("token_limit") or 0),
+            "used_tokens": int(spend.get("tokens") or 0),
+            # allow() 对「未设限」返回 None，展示层据此写「未设限」。
+            "remaining_tokens": decision.get("tokens_left"),
+            "calls": int(spend.get("calls") or 0),
+            "allow": bool(decision.get("allow")),
+            "unavailable": False,
+        }
+    except Exception as exc:          # noqa: BLE001 - 日报绝不因预算取数失败而挂
+        logger.warning(
+            "[日报] 深度分析预算取数失败，降级为「暂时不可读」: %s: %s",
+            type(exc).__name__, exc)
+        return {"unavailable": True, "reason": str(exc)[:200]}
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
-                       missing, failed, news_text: str) -> str:
-    """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量。
+                       missing, failed, news_text: str,
+                       budget_text: str = "") -> str:
+    """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算。
 
     正文落到 ``summary["report_text"]``，是任务中心展开运行记录时人会读的那段
     字符串；同一份数字仍分别挂在 ``summary`` 的 ``missing`` / ``failed`` /
@@ -1133,6 +1271,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
 
     if news_text:
         lines.append(str(news_text))
+    if budget_text:
+        lines.append(str(budget_text))
     return "\n".join(lines)
 
 
@@ -1207,6 +1347,17 @@ def _job_daily_report(ctx):
     if news_section is not None:
         quality["news_quality"] = news_section
 
+    # 深度分析预算（今日）：单次约 11 万 token / 350s，闸门已经在盘前生效，
+    # 但「花了多少」此前只有接口看得见。日报加一行，成本才是可见的。取不到
+    # 账只写「暂时不可读」（_deep_budget_for_report 内部已记 warning），
+    # 不进 warnings、不改变 status —— 预算不是「今天哪个阶段没跑」。
+    budget = _deep_budget_for_report()
+    if budget.get("unavailable"):
+        quality["deep_budget"] = {"unavailable": True}
+    else:
+        quality["deep_budget"] = budget
+    budget_text = format_deep_budget(budget)
+
     # 任务中心展开一条运行记录时读的是 summary.stages（daily_report 原本没有
     # stages，于是「日线缺 2 只」「指标覆盖 12/62」这些缺口在界面上完全不可见）。
     # 把数据质量翻译成两个阶段视图，status/error 就是界面上那两列。
@@ -1240,7 +1391,8 @@ def _job_daily_report(ctx):
         status = "partial"
 
     report_text = _daily_report_text(today, trading_day, by_job,
-                                     missing, failed, news_text)
+                                     missing, failed, news_text,
+                                     budget_text)
 
     return JobResult(
         status=status,

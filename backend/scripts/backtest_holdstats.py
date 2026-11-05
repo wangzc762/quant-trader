@@ -89,8 +89,12 @@
 原因写 `到期换仓 N天`；本脚本的 reason 分桶已认这个前缀，两边口径一致。
 `--hold-days` 只对 `--run` 有意义，`--json` 模式是纯统计、不回放。
 
-`--json` 与 `--run` 必须二选一。`--json` 接受三种形态：顶层 `orders`、
-`{"result": {"orders": ...}}`、或者裸的 orders 列表。
+`--json` 与 `--run` 必须二选一。`--json` 认三种形状（处理顺序即下面这个顺序，
+第一个命中就返回）：裸的 orders 列表、顶层带 `orders` 的 dict、包了一层的
+`{"result": {"orders": ...}}` / `{"data": {"orders": ...}}`。裸列表就是
+`backtest_pool --orders-out PATH` 写出的产物，**可以直接喂进来**，不必手工包成
+`{"orders": [...]}`。三种形状里 `orders` 的每一笔都必须是对象（脏条目当场报错、
+退出码 2）；`pair_trades` 自己对非 dict 条目仍宽容，那是纯函数层的旧契约。
 
 `--by-factor` 只在文本里多打印一段「按因子归因」；`--out` 的 JSON 顶层恒定
 带 `by_factor`（不给 flag 时是 `{}`），配对出的每条 trade 也带买入单的
@@ -810,26 +814,55 @@ def summarize(orders, min_days: int = DEFAULT_MIN_DAYS,
 
 # ── 读 JSON / 拼引擎配置（纯函数，除 _read_json 外不碰 IO） ─────────────────
 
-def load_orders(payload) -> list[dict]:
-    """从回测结果对象里取 orders。
+# `load_orders` 认的包装层：顶层 → result → data（`None` 表示 payload 自身）。
+# 顺序固定，第一个带 `orders` 的容器赢；裸列表在更前面单独处理。
+_ORDER_CONTAINERS = (None, "result", "data")
 
-    支持顶层 `orders`、`{"result": {"orders": ...}}`、裸的 orders 列表；都没有
-    就抛 `ValueError`（CLI 转成退出码 2）。`orders` 不是列表同样抛 ValueError ——
-    `null` 和 `[]` 必须区分：前者是文件坏了，后者是「一笔都没成交」。
+
+def _as_orders(value) -> list[dict]:
+    """校验 `orders` 的值是列表、且每一笔都是对象；返回副本，否则抛 ValueError。
+
+    `backtest_pool --orders-out` 写出的一定是 `[{...}]`，混进数字/字符串只可能
+    是拿错了文件；与其静默跳过、最后打印「配对 0 笔」，不如当场指出第几条坏了。
+    这是**入口层**的严格校验；`pair_trades` 对非 dict 条目仍然宽容（纯函数直接
+    调用时，历史数据里的脏条目照旧跳过），两层契约互不牵连。
+    """
+    if not isinstance(value, list):
+        raise ValueError(f"orders 是 {type(value).__name__}，不是列表")
+    for index, order in enumerate(value):
+        if not isinstance(order, dict):
+            raise ValueError(
+                f"orders 第 {index + 1} 条是 {type(order).__name__}，不是对象"
+                "（每一笔都必须是 order 对象）")
+    return list(value)
+
+
+def load_orders(payload) -> list[dict]:
+    """从回测结果对象 / orders 导出里取 orders。
+
+    认三种形状，处理顺序固定：
+
+    1. **裸列表** `[...]` —— `backtest_pool --orders-out` 直接写出的形状；
+    2. **顶层带 `orders` 的 dict**：`{"orders": [...]}`；
+    3. **包了一层的 dict**：`{"result": {"orders": ...}}` 或 `{"data": {"orders":
+       ...}}`（先试 result、再试 data）。
+
+    三种形状取到的 `orders` 都必须是列表、且每一笔都是对象（见 `_as_orders`），
+    否则抛 `ValueError`（CLI 转成退出码 2）。都没有就抛 `ValueError`。`null` 和
+    `[]` 必须区分：前者是文件坏了，后者是「一笔都没成交」。顶层是字符串/数字
+    等（既不是列表也不是对象）也抛 ValueError。
     """
     if isinstance(payload, list):
-        return list(payload)
+        return _as_orders(payload)
     if isinstance(payload, dict):
-        containers = [payload, payload.get("result")]
-        for container in containers:
+        for key in _ORDER_CONTAINERS:
+            container = payload if key is None else payload.get(key)
             if not isinstance(container, dict) or "orders" not in container:
                 continue
-            orders = container["orders"]
-            if isinstance(orders, list):
-                return list(orders)
-            raise ValueError(f"orders 是 {type(orders).__name__}，不是列表")
-        raise ValueError("JSON 里没有 orders 字段")
-    raise ValueError(f"JSON 顶层是 {type(payload).__name__}，不是对象")
+            return _as_orders(container["orders"])
+        raise ValueError("JSON 里没有 orders 字段（顶层 orders / result.orders / "
+                         "data.orders，或者裸列表）")
+    raise ValueError(f"JSON 顶层是 {type(payload).__name__}，不是对象或列表")
 
 
 def _read_json(path: str):
@@ -1087,7 +1120,11 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--json result.json --min-days 90 --limit 5"),
     )
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
-                        help="读已有回测 JSON（顶层 orders 或 result.orders）；与 --run 二选一")
+                        help=("读已有回测 JSON，两种输入形状都行：裸 orders 列表 "
+                              "[...]（backtest_pool --orders-out 写出的就是它，"
+                              "直接可用，不用手动包一层）或带 orders 的 dict"
+                              "（顶层 orders / result.orders / data.orders）；"
+                              "与 --run 二选一"))
     parser.add_argument("--run", action="store_true",
                         help="现跑一次回测再统计（需要 --codes-file）；与 --json 二选一")
     parser.add_argument("--codes-file", default=None, metavar="PATH",

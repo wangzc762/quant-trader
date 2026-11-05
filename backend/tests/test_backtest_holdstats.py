@@ -1096,5 +1096,128 @@ class TestCliPoolFilter(_HoldstatsTempDirCase):
         self.assertIn("配对成交 1 笔", out)
 
 
+# ── CLI：--json 的输入形状（裸列表 / 带 orders 的 dict） ────────────────────
+
+class TestCliJsonOrderShapes(_HoldstatsTempDirCase):
+    """钉住 `backtest_pool --orders-out` 的裸列表契约与非法形状的退出码。
+
+    认这几种形状：裸列表 `[...]`、`{"orders": [...]}`、`{"result": {"orders":
+    ...}}`、`{"data": {"orders": ...}}`。非法形状（dict 里没有 orders、orders
+    里混非 dict、顶层是字符串/数字）一律 stderr 一行中文 + 退出码 2，不抛栈。
+    """
+
+    def test_bare_list_from_orders_out_pairs(self):
+        """① 裸列表（2 买 1 卖）：直接可读，FIFO 正确配对，不需要手工包 dict。"""
+        orders = [
+            _buy("2024-01-02", code="600519", price=10.0),
+            _buy("2024-01-10", code="000001", price=5.0),
+            _sell("2024-02-01", code="600519", price=12.0, hold_days=30,
+                  reason="止盈 20.0%"),
+        ]
+        path = self.write_json(orders, name="orders.json")   # 顶层就是列表
+        out_path = self.path("out.json")
+        rc, out, err = _run_cli(["--json", path, "--out", out_path])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("错误：", err)
+        self.assertIn("配对成交 1 笔 | 未平仓 1 笔 | 跳过卖出 0 笔", out)
+
+        with open(out_path, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["summary"]["trades"], 1)
+        self.assertEqual(len(saved["trades"]), 1)
+        trade = saved["trades"][0]
+        self.assertEqual(trade["code"], "600519")
+        self.assertEqual(trade["buy_date"], "2024-01-02")
+        self.assertEqual(trade["sell_date"], "2024-02-01")
+        self.assertEqual(trade["hold_days"], 30)
+        self.assertEqual(trade["ret_pct"], 20.0, "10 → 12 应配出 +20%")
+        self.assertEqual([p["code"] for p in saved["open_positions"]], ["000001"],
+                         "没等到卖出的买入进未平仓")
+
+    def test_empty_orders_list_reports_zero(self):
+        """② `{"orders": []}`：合法空结果（不是坏文件），打印「配对 0 笔」。"""
+        path = self.write_json({"orders": []})
+        rc, out, err = _run_cli(["--json", path])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("错误：", err)
+        self.assertIn("配对成交 0 笔 | 未平仓 0 笔 | 跳过卖出 0 笔", out)
+        self.assertIn("没有已平仓的成交", out)
+
+    def test_dict_without_orders_exits_2(self):
+        """③ 非法形状 `{"foo": 1}`：退出 2 + 中文错误，不抛栈。"""
+        rc, out, err = _run_cli(["--json", self.write_json({"foo": 1})])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("错误："), err)
+        self.assertIn("没有 orders 字段", err)
+        self.assertNotIn("Traceback", err, "不能抛栈")
+
+    def test_top_level_scalar_exits_2(self):
+        """④ 顶层是字符串 / 数字：退出 2（既不是列表也不是对象）。"""
+        for name, text in (("string.json", '"orders"'), ("number.json", "42")):
+            with self.subTest(payload=text):
+                path = self.write_text(text, name=name)
+                rc, out, err = _run_cli(["--json", path])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("错误："), err)
+                self.assertIn("不是对象或列表", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_bare_list_with_non_dict_element_exits_2(self):
+        """⑤ 裸列表里的非 dict 元素被拒：指出第几条，比「配对 0 笔」更早暴露坏文件。"""
+        path = self.write_json([_buy(), "not-an-order", _sell()], name="junk.json")
+        rc, out, err = _run_cli(["--json", path])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("错误："), err)
+        self.assertIn("第 2 条", err)
+        self.assertIn("不是对象", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_dict_orders_with_non_dict_element_exits_2(self):
+        """`{"orders": [...]}` 里混非 dict 同样拒绝 —— 入口层对三种形状一视同仁。"""
+        payload = {"orders": [_buy(), 42]}
+        rc, out, err = _run_cli(["--json", self.write_json(payload)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("第 2 条", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_json_accepts_data_orders(self):
+        """`{"data": {"orders": ...}}` 也认（接口 / 任务结果的信封形状）。"""
+        payload = {"code": 0, "data": {"orders": [_buy(), _sell()]}}
+        rc, out, err = _run_cli(["--json", self.write_json(payload)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("配对成交 1 笔", out)
+
+    def test_load_orders_unit_shapes(self):
+        """纯函数：形状优先级、空列表，以及非法元素在入口层一律拒绝。
+
+        顶层 `orders` 优先于 `result` / `data`（旧行为）；`orders` 里的非 dict
+        条目由 `load_orders` 抛 ValueError（CLI 转退出码 2），而 `pair_trades`
+        自己仍会跳过它们 —— 两层契约分开钉住，互不牵连。
+        """
+        self.assertEqual(holdstats.load_orders([]), [])
+        self.assertEqual(holdstats.load_orders({"orders": []}), [])
+        self.assertEqual(holdstats.load_orders({"result": {"orders": []}}), [])
+        self.assertEqual(holdstats.load_orders({"data": {"orders": []}}), [])
+
+        nested = {"orders": [{"code": "A"}],
+                  "result": {"orders": [{"code": "B"}]}}
+        self.assertEqual(holdstats.load_orders(nested), [{"code": "A"}],
+                         "顶层 orders 优先")
+
+        for bad in (["junk"], {"orders": [_buy(), "junk"]},
+                    {"result": {"orders": [None]}}, {"orders": None},
+                    {"orders": [1, 2]}):
+            with self.subTest(payload=bad):
+                with self.assertRaises(ValueError):
+                    holdstats.load_orders(bad)
+
+        self.assertEqual(len(holdstats.pair_trades(["junk", _buy(), _sell()])), 1,
+                         "纯函数层仍容忍非 dict 条目（旧契约不变）")
+
+
 if __name__ == "__main__":
     unittest.main()
