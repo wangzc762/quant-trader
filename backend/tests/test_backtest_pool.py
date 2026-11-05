@@ -529,7 +529,10 @@ class CliSelectionRankTest(_TempDirCase):
         self.assertEqual(cfg["selection_rank"], "reverse")
         self.assertNotIn("selection_random_seed", cfg)
         self.assertEqual(out.strip().splitlines(),
-                         [EMPTY_LINE, "排序：reverse（请求 reverse，种子 -）",
+                         [EMPTY_LINE,
+                          "引擎配置：universe=1 只 | max_etf_picks=- | "
+                          "rank=reverse(seed=-)",
+                          "排序：reverse（请求 reverse，种子 -）",
                           SNAPSHOT_UNKNOWN,
                           f"codes=1 out={self.path('out.json')}"])
 
@@ -655,7 +658,10 @@ class CliMaxEtfPicksTest(_TempDirCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(eng_cls.call_args.args[0]["max_etf_picks"], 2)
         self.assertEqual(out.strip().splitlines(),
-                         [FULL_LINE, "ETF 上限：2（生效 2）",
+                         [FULL_LINE,
+                          "引擎配置：universe=1 只 | max_etf_picks=2 | "
+                          "rank=score(seed=-)",
+                          "ETF 上限：2（生效 2）",
                           SNAPSHOT_UNKNOWN,
                           f"codes=1 out={self.path('out.json')}"])
         self.assertEqual(self._payload()["config"]["max_etf_picks"], 2)
@@ -671,7 +677,10 @@ class CliMaxEtfPicksTest(_TempDirCase):
         self.assertEqual(eng_cls.call_args.args[0]["max_etf_picks"], 0,
                          "0 必须原样写进 config")
         self.assertEqual(out.strip().splitlines(),
-                         [FULL_LINE, "ETF 上限：不限（生效 不限）",
+                         [FULL_LINE,
+                          "引擎配置：universe=1 只 | max_etf_picks=0 | "
+                          "rank=score(seed=-)",
+                          "ETF 上限：不限（生效 不限）",
                           SNAPSHOT_UNKNOWN,
                           f"codes=1 out={self.path('out.json')}"])
         self.assertEqual(self._payload()["config"]["max_etf_picks"], 0)
@@ -824,7 +833,8 @@ class CliTest(_TempDirCase):
             payload = json.load(fh)
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
-                          "config", "metrics", "metrics_cache_stats",
+                          "config", "config_echo", "metrics",
+                          "metrics_cache_stats",
                           "metrics_preload", "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], FULL_METRICS)
         self.assertEqual(payload["orders"], fake["orders"])
@@ -871,7 +881,8 @@ class CliTest(_TempDirCase):
             payload = json.load(fh)
         self.assertEqual(sorted(payload),
                          ["cache_stats", "cache_stats_before_reset",
-                          "config", "metrics", "metrics_cache_stats",
+                          "config", "config_echo", "metrics",
+                          "metrics_cache_stats",
                           "metrics_preload", "nav_curve", "orders"])
         self.assertEqual(payload["metrics"], {})
 
@@ -1373,6 +1384,361 @@ class CliCodesFileTest(_TempDirCase):
         self.assertEqual(rc, 1)
         self.assertIn("boom", err)
         self.assertFalse(os.path.exists(orders_path))
+
+
+# ---------------------------------------------------------------------------
+# 配置回声：`build_config_echo()` / `format_config_echo()` / `--out` 里同一份。
+#
+# 事故复盘：调用方把代码清单塞进 `config["codes"]`（引擎读 `config["universe"]`）、
+# 把 `max_etf_picks` 塞进 `risk_overrides`（引擎读顶层键），16 格回测全「无交易日
+# 数据」，产物里却没有任何「用户要什么 vs 引擎收到什么」的记录。下面这组用例锁的
+# 就是这份回声：它必须来自**真正交给引擎的那份 config**，而不是事后从结果反推。
+# ---------------------------------------------------------------------------
+class BuildConfigEchoTest(unittest.TestCase):
+    def _echo(self, codes=(), config_kwargs=None, **echo_kwargs):
+        return pool.build_config_echo(
+            pool.build_config(codes, **(config_kwargs or {})), **echo_kwargs)
+
+    def test_key_set_and_order_match_the_documented_contract(self):
+        echo = self._echo(["600519"])
+
+        self.assertEqual(tuple(echo), pool.CONFIG_ECHO_KEYS)
+        self.assertEqual(set(echo), {
+            "universe_size", "universe_first", "universe_last",
+            "max_etf_picks", "max_etf_picks_requested",
+            "selection_rank", "selection_rank_requested",
+            "selection_random_seed",
+            "codes_file", "filter_type", "limit", "start", "end",
+            "top_n", "max_stocks",
+        })
+        self.assertEqual(len(echo), 15)
+
+    def test_universe_size_counts_deduped_codes_in_engine_order(self):
+        echo = self._echo(["600519", "000858", "600519", "159915"])
+
+        self.assertEqual(echo["universe_size"], 3)
+        self.assertEqual(echo["universe_first"], "600519")
+        self.assertEqual(echo["universe_last"], "159915")
+
+    def test_empty_universe_echoes_zero_and_explicit_nulls(self):
+        echo = self._echo([])
+
+        self.assertEqual(echo["universe_size"], 0)
+        self.assertIn("universe_first", echo)      # 显式 null，不是缺键
+        self.assertIn("universe_last", echo)
+        self.assertIsNone(echo["universe_first"])
+        self.assertIsNone(echo["universe_last"])
+
+    def test_absent_quota_and_rank_are_none_but_rank_echoes_score(self):
+        echo = self._echo(["600519"])
+
+        self.assertIsNone(echo["max_etf_picks"])
+        self.assertIsNone(echo["max_etf_picks_requested"])
+        self.assertEqual(echo["selection_rank"], "score")   # build_config 总是写
+        self.assertIsNone(echo["selection_rank_requested"])
+        self.assertIsNone(echo["selection_random_seed"])
+
+    def test_written_quota_is_echoed_next_to_requested(self):
+        echo = self._echo(["600519"],
+                          config_kwargs={"max_etf_picks": 2},
+                          max_etf_picks_requested="2")
+
+        self.assertEqual(echo["max_etf_picks"], 2)
+        self.assertEqual(echo["max_etf_picks_requested"], "2")
+
+    def test_requested_but_missing_quota_is_the_accident_signature(self):
+        # 事故形态：CLI 传了 2，config 顶层却没有 max_etf_picks（被塞进
+        # risk_overrides）。回声把两边并排摆出来，断链一眼可见。
+        config = pool.build_config(["600519"])
+        config["risk_overrides"]["max_etf_picks"] = 2
+
+        echo = pool.build_config_echo(config, max_etf_picks_requested="2")
+
+        self.assertNotIn("max_etf_picks", config)   # 引擎读不到
+        self.assertIsNone(echo["max_etf_picks"])
+        self.assertEqual(echo["max_etf_picks_requested"], "2")
+
+    def test_rank_and_seed_are_echoed_as_written(self):
+        echo = self._echo(["600519"],
+                          config_kwargs={"selection_rank": "REVERSE",
+                                         "selection_random_seed": 0},
+                          selection_rank_requested="REVERSE")
+
+        self.assertEqual(echo["selection_rank"], "reverse")   # 落盘统一小写
+        self.assertEqual(echo["selection_rank_requested"], "REVERSE")
+        self.assertEqual(echo["selection_random_seed"], 0)    # 0 是合法种子
+
+    def test_cli_values_are_copied_verbatim(self):
+        echo = pool.build_config_echo(
+            pool.build_config(["600519"], start="2024-01-01",
+                              end="2024-12-31", top_n=2, max_stocks=4),
+            codes_file="/app/data/codes3y.txt", filter_type="etf", limit=7,
+            start="2024-01-01", end="2024-12-31", top_n=2, max_stocks=4)
+
+        self.assertEqual(echo["codes_file"], "/app/data/codes3y.txt")
+        self.assertEqual(echo["filter_type"], "etf")
+        self.assertEqual(echo["limit"], 7)
+        self.assertEqual(echo["start"], "2024-01-01")
+        self.assertEqual(echo["end"], "2024-12-31")
+        self.assertEqual(echo["top_n"], 2)
+        self.assertEqual(echo["max_stocks"], 4)
+
+    def test_dirty_config_never_raises(self):
+        for config in (None, [], {"universe": None}, {"universe": 42},
+                       {"universe": "600519"}):
+            with self.subTest(config=config):
+                echo = pool.build_config_echo(config)
+
+                self.assertEqual(echo["universe_size"], 0)
+                self.assertIsNone(echo["universe_first"])
+                self.assertIsNone(echo["universe_last"])
+
+    def test_non_string_codes_are_stringified(self):
+        echo = pool.build_config_echo({"universe": [600519, 159915]})
+
+        self.assertEqual(echo["universe_first"], "600519")
+        self.assertEqual(echo["universe_last"], "159915")
+
+    def test_duplicate_codes_count_once(self):
+        # `read_codes_file()` 保留用户手写的重复行，所以引擎收到的 universe
+        # 可能带重复；`universe_size` 按去重口径算（与 first/last 同源）。
+        config = pool.build_config(["600519", "600519", "000858"])
+
+        echo = pool.build_config_echo(config)
+
+        self.assertEqual(config["universe"], ["600519", "600519", "000858"])
+        self.assertEqual(echo["universe_size"], 2)
+        self.assertEqual(echo["universe_first"], "600519")
+        self.assertEqual(echo["universe_last"], "000858")
+
+
+class FormatConfigEchoTest(unittest.TestCase):
+    def _echo(self, **overrides):
+        base = {"universe_size": 277, "max_etf_picks": 1,
+                "selection_rank": "score", "selection_random_seed": None,
+                "max_etf_picks_requested": "1"}
+        base.update(overrides)
+        return base
+
+    def test_full_echo_prints_one_line(self):
+        self.assertEqual(
+            pool.format_config_echo(self._echo()),
+            "引擎配置：universe=277 只 | max_etf_picks=1 | rank=score(seed=-)")
+
+    def test_zero_is_printed_as_zero_not_dash(self):
+        line = pool.format_config_echo(
+            self._echo(max_etf_picks=0, selection_random_seed=0))
+
+        self.assertIn("max_etf_picks=0", line)
+        self.assertIn("rank=score(seed=0)", line)
+
+    def test_missing_values_are_dashes(self):
+        self.assertEqual(
+            pool.format_config_echo({}),
+            "引擎配置：universe=- 只 | max_etf_picks=- | rank=-(seed=-)")
+
+    def test_dirty_values_do_not_raise(self):
+        line = pool.format_config_echo({"universe_size": "abc",
+                                        "max_etf_picks": "many",
+                                        "selection_rank": None,
+                                        "selection_random_seed": "x"})
+
+        self.assertIn("universe=- 只", line)
+        self.assertIn("max_etf_picks=-", line)
+        self.assertIn("rank=-(seed=-)", line)
+
+    def test_show_only_when_something_was_requested(self):
+        self.assertFalse(pool._show_config_echo(self._echo(
+            max_etf_picks_requested=None)))
+        for key, value in (("max_etf_picks_requested", "0"),
+                           ("selection_rank_requested", "score"),
+                           ("selection_random_seed", 0)):
+            with self.subTest(key=key):
+                self.assertTrue(
+                    pool._show_config_echo(self._echo(**{key: value})))
+
+    def test_show_is_false_for_non_dict(self):
+        self.assertFalse(pool._show_config_echo(None))
+
+
+class CliConfigEchoTest(_TempDirCase):
+    """CLI 侧：默认路径带 echo 且 stdout 不变；显式请求才多打一行。"""
+
+    def _coverage(self):
+        target = self.path("coverage.csv")
+        _write_csv(target, [
+            "600519,2015-01-05,2026-10-31,2600,3y",
+            "000858,2013-01-04,2026-10-31,3000,3y",
+        ])
+        return target
+
+    def _codes_file(self, lines):
+        target = self.path("codes.txt")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+        return target
+
+    def _argv(self, *extra, coverage=True):
+        argv = ["--out", self.path("out.json"), "--quiet", *extra]
+        if coverage:
+            argv = ["--coverage", self._coverage(), *argv]
+        return argv
+
+    def _run(self, argv):
+        # 引擎把构造时拿到的 config 原样回显，payload["config"] 才是真东西：
+        # 回声要能直接和它对照（而不是和空 dict 对照）。
+        def _run(task_id):
+            return {"status": "done",
+                    "config": dict(eng_cls.call_args.args[0]),
+                    "metrics": dict(FULL_METRICS),
+                    "orders": [], "nav_curve": []}
+
+        with mock.patch("backend.engine.backtest.BacktestEngine") as eng_cls:
+            eng_cls.return_value.run.side_effect = _run
+            rc, out, err = _run_cli(argv)
+        return rc, out, err, eng_cls
+
+    def _payload(self):
+        with open(self.path("out.json"), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_default_payload_carries_echo_matching_the_engine_universe(self):
+        rc, out, err, eng_cls = self._run(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        payload = self._payload()
+        echo = payload["config_echo"]
+        cfg = eng_cls.call_args.args[0]
+
+        self.assertEqual(echo["universe_size"], len(cfg["universe"]))
+        self.assertEqual(echo["universe_size"], 2)
+        self.assertEqual(echo["universe_first"], cfg["universe"][0])
+        self.assertEqual(echo["universe_last"], cfg["universe"][-1])
+        self.assertEqual((echo["universe_first"], echo["universe_last"]),
+                         ("000858", "600519"))      # bars 降序，与引擎同序
+        # payload["config"] 是引擎回显的那份 config：两边 universe 同源。
+        self.assertEqual(payload["config"]["universe"], cfg["universe"])
+        self.assertIsNone(echo["max_etf_picks"])
+        self.assertIsNone(echo["max_etf_picks_requested"])
+        self.assertEqual(echo["selection_rank"], "score")
+        self.assertIsNone(echo["selection_rank_requested"])
+        self.assertIsNone(echo["selection_random_seed"])
+        self.assertIsNone(echo["codes_file"])
+        self.assertEqual(echo["filter_type"], "all")
+        self.assertEqual(echo["limit"], 0)
+        self.assertEqual(echo["start"], "2023-11-01")
+        self.assertEqual(echo["end"], "2026-10-31")
+        self.assertEqual(echo["top_n"], 3)
+        self.assertEqual(echo["max_stocks"], 5)
+        self.assertEqual(list(echo), list(pool.CONFIG_ECHO_KEYS))
+        # `config` 本身没被塞进回声键：payload 顶层并列，不污染引擎回显。
+        self.assertNotIn("config_echo", payload["config"])
+
+    def test_first_and_last_follow_the_filtered_universe_order(self):
+        codes_path = self._codes_file(["600519", "510300", "159915"])
+        rc, _, err, eng_cls = self._run(self._argv(
+            "--codes-file", codes_path, "--filter-type", "etf",
+            coverage=False))
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(cfg["universe"], ["510300", "159915"])
+        self.assertEqual(echo["universe_size"], 2)
+        self.assertEqual(echo["universe_first"], "510300")
+        self.assertEqual(echo["universe_last"], "159915")
+        self.assertEqual(echo["filter_type"], "etf")
+        self.assertEqual(echo["codes_file"], codes_path)
+
+    def test_limit_is_echoed_verbatim(self):
+        codes_path = self._codes_file(["600519", "000858", "300750"])
+        rc, _, err, _ = self._run(self._argv(
+            "--codes-file", codes_path, "--limit", "2", coverage=False))
+
+        self.assertEqual(rc, 0, err)
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(echo["limit"], 2)
+        self.assertEqual(echo["universe_size"], 2)
+        self.assertEqual(echo["universe_last"], "000858")
+
+    def test_codes_file_duplicates_count_once_in_echo(self):
+        codes_path = self._codes_file(["600519", "600519", "000858"])
+        rc, _, err, eng_cls = self._run(self._argv(
+            "--codes-file", codes_path, coverage=False))
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(cfg["universe"], ["600519", "600519", "000858"])
+        self.assertEqual(echo["universe_size"], 2)      # 去重口径
+        self.assertEqual(echo["universe_last"], "000858")
+
+    def test_max_etf_picks_two_is_echoed_both_sides_and_printed(self):
+        rc, out, err, eng_cls = self._run(self._argv("--max-etf-picks", "2"))
+
+        self.assertEqual(rc, 0, err)
+        cfg = eng_cls.call_args.args[0]
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(cfg["max_etf_picks"], 2)
+        self.assertEqual(echo["max_etf_picks"], 2)
+        self.assertEqual(echo["max_etf_picks_requested"], "2")
+        # 引擎回显的那份 config 与回声块同一口径。
+        self.assertEqual(self._payload()["config"]["max_etf_picks"], 2)
+        self.assertIn("引擎配置：universe=2 只 | max_etf_picks=2 | "
+                      "rank=score(seed=-)", out.splitlines())
+
+    def test_explicit_default_rank_is_distinguishable_from_not_passing_it(self):
+        rc, out, err, _ = self._run(self._argv("--selection-rank", "score"))
+
+        self.assertEqual(rc, 0, err)
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(echo["selection_rank"], "score")
+        self.assertEqual(echo["selection_rank_requested"], "score")
+        self.assertIn("引擎配置：universe=2 只 | max_etf_picks=- | "
+                      "rank=score(seed=-)", out.splitlines())
+
+    def test_random_rank_and_zero_seed_are_echoed(self):
+        rc, out, err, _ = self._run(self._argv(
+            "--selection-rank", "random", "--selection-random-seed", "0"))
+
+        self.assertEqual(rc, 0, err)
+        echo = self._payload()["config_echo"]
+
+        self.assertEqual(echo["selection_rank"], "random")
+        self.assertEqual(echo["selection_rank_requested"], "random")
+        self.assertEqual(echo["selection_random_seed"], 0)
+        self.assertIn("rank=random(seed=0)", out)
+
+    def test_default_stdout_is_unchanged(self):
+        rc, out, err, _ = self._run(self._argv())
+
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("引擎配置：", out, "默认路径不能新增 stdout 行")
+        self.assertEqual(out.strip().splitlines(),
+                         [FULL_LINE, SNAPSHOT_UNKNOWN,
+                          f"codes=2 out={self.path('out.json')}"])
+
+    def test_echo_survives_json_roundtrip_unchanged(self):
+        rc, _, err, _ = self._run(self._argv(
+            "--max-etf-picks", "2", "--selection-rank", "reverse",
+            "--selection-random-seed", "7"))
+
+        self.assertEqual(rc, 0, err)
+        payload = self._payload()
+        echo = payload["config_echo"]
+        dumped = json.dumps(payload, ensure_ascii=False)
+
+        self.assertIn('"config_echo"', dumped)      # ensure_ascii=False 可读
+        self.assertIn('"universe_size"', dumped)
+        self.assertEqual(json.loads(dumped), payload)
+        self.assertEqual(json.loads(dumped)["config_echo"], echo)
+        self.assertEqual(json.loads(json.dumps(echo, ensure_ascii=False)), echo)
 
 
 if __name__ == "__main__":

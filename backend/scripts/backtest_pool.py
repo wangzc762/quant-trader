@@ -8,14 +8,21 @@
 
 本脚本把这段流程固定下来：覆盖清单（`code,first,last,bars,tier`）→ 选代码 →
 `BacktestEngine(config)` → `run(task_id)` → 写
-`{"config", "metrics", "orders", "nav_curve", "cache_stats",
+`{"config", "config_echo", "metrics", "orders", "nav_curve", "cache_stats",
 "metrics_cache_stats", "metrics_preload", "cache_stats_before_reset"}`。回测逻辑
 一律不在这里实现，真正的引擎是 `backend/engine/backtest.py`。
+
+`config_echo` 是「用户要什么 / 引擎实际收到什么」的对照块：`universe_size` 是去重
+后送进引擎的只数，`*_requested` 是 CLI 原值，其余是写进 config 的实际值。它存在
+的理由是一次真实事故 —— 16 格回测全部 `无交易日数据`，因为调用方把代码清单放进了
+`config["codes"]`（引擎读 `config["universe"]`）、把 `max_etf_picks` 放进了
+`risk_overrides`（引擎读顶层键），而产物里没有任何回声，错误只能靠猜。
 
 分层
 ----
 - `parse_coverage_csv` / `select_codes` / `read_codes_file` / `filter_by_type` /
-  `build_config` / `summarize` / `format_selection_rank` / `format_cache_stats`
+  `build_config` / `build_config_echo` / `summarize` / `format_selection_rank` /
+  `format_cache_stats` / `format_config_echo`
   是纯函数：不触库、不 import 回测引擎，
   单测直接调；`is_etf_code` 来自无重依赖的 `backend.engine.instrument_kind`，
   顶层 import 不会拉起 pandas/akshare；
@@ -62,6 +69,11 @@ FILTER_TYPES = ("all", "etf", "stock")
 # `--selection-rank` 的取值：`score` 按分排序（主线，默认），`reverse` 反向，
 # `random` 按种子随机（需配 `--selection-random-seed`，否则引擎回退 score）。
 SELECTION_RANKS = ("score", "reverse", "random")
+
+# 不传 `--selection-rank` 时的生效口径。argparse 的 default 用 None 而不是这个
+# 字面量，是为了区分「没传」与「显式传 score」—— 配置回声里的
+# `selection_rank_requested` 只有前者才是 null。
+DEFAULT_SELECTION_RANK = "score"
 
 # `qbot_strategies.cache_stats()` 的六键；顺序即打印顺序。
 CACHE_STAT_KEYS = ("bars_hit", "bars_miss", "eval_hit", "eval_miss",
@@ -269,6 +281,19 @@ def _parse_max_etf_picks(raw):
     return value
 
 
+def _requested_text(raw) -> str | None:
+    """CLI 请求值的回声文本：None / 空串 → None，其余去空白后**原样**保留。
+
+    `--max-etf-picks` 落成字符串（`"1"` 而不是 `1`）：它记录的是「用户敲了
+    什么」，与「配置里实际写了什么」分开才看得出差异。`--selection-rank`
+    保留原样大小写 —— 传 `SCORE` 而生效 `score` 正是要看见的东西。
+    """
+    if raw is None:
+        return None
+    text = _cell(raw)
+    return text or None
+
+
 def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
                  cash: float = DEFAULT_CASH, top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
@@ -300,6 +325,77 @@ def build_config(codes, start: str = DEFAULT_START, end: str = DEFAULT_END,
     if cap is not None:
         config["max_etf_picks"] = cap
     return config
+
+
+#: `config_echo` 的固定键与顺序；JSON 里按这个顺序落盘，两次产物可直接 diff。
+CONFIG_ECHO_KEYS = (
+    "universe_size", "universe_first", "universe_last",
+    "max_etf_picks", "max_etf_picks_requested",
+    "selection_rank", "selection_rank_requested", "selection_random_seed",
+    "codes_file", "filter_type", "limit", "start", "end", "top_n", "max_stocks",
+)
+
+
+def _dedupe_codes(codes) -> list[str]:
+    """去重保序；非 list/tuple 的脏值当空列表（回声不能因为脏 config 崩掉）。"""
+    if not isinstance(codes, (list, tuple)):
+        return []
+    seen: set[str] = set()
+    unique: list[str] = []
+    for code in codes:
+        text = str(code)
+        if text in seen:
+            continue
+        seen.add(text)
+        unique.append(text)
+    return unique
+
+
+def build_config_echo(config, *, max_etf_picks_requested=None,
+                      selection_rank_requested=None, codes_file=None,
+                      filter_type: str = "all", limit: int = 0,
+                      start: str = DEFAULT_START, end: str = DEFAULT_END,
+                      top_n: int = DEFAULT_TOP_N,
+                      max_stocks: int = DEFAULT_MAX_STOCKS) -> dict:
+    """拼配置回声块（纯函数）：把「用户要什么」与「引擎收到什么」放在一处。
+
+    - `universe_*` 取 `config["universe"]` —— 真正送进引擎的那份列表。`size`
+      是**去重后**的只数：`select_codes()` 已去过重，`--codes-file` 则保留用户
+      手写的重复行（`read_codes_file()` 不去重），去重只影响这三个回声字段，
+      不改动送进引擎的列表本身。`first` / `last` 取同一去重列表的首尾，空列表
+      一律 None；
+    - `max_etf_picks` / `selection_rank` / `selection_random_seed` 取配置里
+      **实际写入的值**：没写就是 None（`selection_rank` 例外，`build_config()`
+      总是落盘，默认 `score`）；
+    - `*_requested` 取 CLI 原值，没传就是 None —— 这正是「我传了 2，config 里
+      却没有 max_etf_picks」能被一眼看出来的地方；
+    - 其余字段（`codes_file` / `filter_type` / `limit` / `start` / `end` /
+      `top_n` / `max_stocks`）是 CLI 侧原值，用来还原这轮到底怎么跑的。
+
+    值为 None 的键**保留**：显式 null 比缺键更能说明「这一项没配」。
+    """
+    cfg = config if isinstance(config, dict) else {}
+    universe = _dedupe_codes(cfg.get("universe"))
+    echo = {
+        "universe_size": len(universe),
+        "universe_first": universe[0] if universe else None,
+        "universe_last": universe[-1] if universe else None,
+        "max_etf_picks": cfg.get("max_etf_picks"),
+        "max_etf_picks_requested": max_etf_picks_requested,
+        "selection_rank": cfg.get("selection_rank"),
+        "selection_rank_requested": selection_rank_requested,
+        "selection_random_seed": cfg.get("selection_random_seed"),
+        "codes_file": codes_file,
+        "filter_type": filter_type,
+        "limit": limit,
+        "start": start,
+        "end": end,
+        "top_n": top_n,
+        "max_stocks": max_stocks,
+    }
+    # 键集合/顺序即契约：`CONFIG_ECHO_KEYS` 是唯一真源，单测按它逐个比对
+    # （漏键/多键在测试里暴露，生产路径不拿 assert 兜底）。
+    return echo
 
 
 def _pick(metrics: dict, *names):
@@ -454,6 +550,42 @@ def format_max_etf_picks(metrics, requested) -> str:
         effective_text = _cap_text(requested)
     return (f"ETF 上限：{_cap_text(requested)}"
             f"（生效 {effective_text}）")
+
+
+def format_config_echo(echo) -> str:
+    """配置回声的单行文本，例如：
+
+    `引擎配置：universe=277 只 | max_etf_picks=1 | rank=score(seed=-)`
+
+    - `universe` 取 `universe_size`：去重后的只数（`--codes-file` 的重复行只
+      计一次，口径见 `build_config_echo()`）；
+    - `max_etf_picks` 取配置里**实际写入**的值：没配写 `-`，`0` 照写 `0`
+      （0 = 不限，语义由同轮 `format_max_etf_picks()` 的「不限」行解释）；
+    - `rank` / `seed` 同样取配置里的实际值，缺值写 `-`，种子 `0` 照写 `0`。
+
+    缺值写 `-`；非数字的脏值也写 `-`（`_fmt_int` 兜底，不抛异常）—— 这行是
+    给人核对配置用的，不是第二个真相来源（真相在 JSON 的 `config_echo` 里）。
+    """
+    data = echo if isinstance(echo, dict) else {}
+    return (f"引擎配置：universe={_fmt_int(data.get('universe_size'))} 只"
+            f" | max_etf_picks={_fmt_int(data.get('max_etf_picks'))}"
+            f" | rank={_rank_text(data.get('selection_rank'))}"
+            f"(seed={_fmt_int(data.get('selection_random_seed'))})")
+
+
+def _show_config_echo(echo) -> bool:
+    """要不要打印「引擎配置：」行：只有显式请求了配额/排序才打。
+
+    默认路径（没传 `--max-etf-picks` / `--selection-rank` /
+    `--selection-random-seed`）不打，保证不传这些参数时的 stdout 与改动前
+    逐字节一致 —— 既有快照测试是按行比的。JSON 侧不受影响：`config_echo`
+    无条件落盘。
+    """
+    if not isinstance(echo, dict):
+        return False
+    return (echo.get("max_etf_picks_requested") is not None
+            or echo.get("selection_rank_requested") is not None
+            or echo.get("selection_random_seed") is not None)
 
 
 def _cache_count(stats, key: str) -> int:
@@ -694,11 +826,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-etf-picks", default=None, metavar="K",
                         help="每日 top_n 内最多保留几只 ETF：0 = 不限；不传则不写 "
                              "config.max_etf_picks（沿用引擎默认）")
-    parser.add_argument("--selection-rank", default="score",
+    parser.add_argument("--selection-rank", default=None,
                         metavar="RANK",
                         help=f"候选排序口径：{'/'.join(SELECTION_RANKS)}"
-                             f"（默认 score；reverse 用于反向对照，random 需配 "
-                             f"--selection-random-seed，否则引擎回退 score）")
+                             f"（默认 {DEFAULT_SELECTION_RANK}；reverse 用于反向对照，"
+                             f"random 需配 --selection-random-seed，否则引擎回退 "
+                             f"{DEFAULT_SELECTION_RANK}）")
     parser.add_argument("--selection-random-seed", type=int, default=None,
                         metavar="N",
                         help="random 排序的随机种子（对照实验：在过线候选里按该"
@@ -740,10 +873,13 @@ def _validate_args(args) -> str | None:
         return "--top-n 必须 ≥ 1"
     if args.max_stocks < 1:
         return "--max-stocks 必须 ≥ 1"
-    rank = _cell(args.selection_rank).lower()
-    if rank not in SELECTION_RANKS:
-        return (f"--selection-rank 只能是 {'/'.join(SELECTION_RANKS)}，"
-                f"收到 {args.selection_rank!r}")
+    # `--selection-rank` 的 default 是 None（= 没传，引擎按 score 走）；
+    # 显式传了才校验，空串仍按非法值报错，与改动前一致。
+    if args.selection_rank is not None:
+        rank = _cell(args.selection_rank).lower()
+        if rank not in SELECTION_RANKS:
+            return (f"--selection-rank 只能是 {'/'.join(SELECTION_RANKS)}，"
+                    f"收到 {args.selection_rank!r}")
     if args.selection_random_seed is not None and args.selection_random_seed < 0:
         return "--selection-random-seed 不能为负"
     if not args.cash > 0:
@@ -781,6 +917,12 @@ def main(argv: list[str] | None = None) -> int:
         max_etf_picks = _parse_max_etf_picks(args.max_etf_picks)
     except ValueError as exc:
         return _fail(str(exc))
+
+    # 回声用的请求值：argparse 的 default 都是 None，所以「没传」与「显式传了
+    # 默认值」在这里可区分（`--selection-rank score` 的 requested 是 "score"，
+    # 不传才是 null）。
+    max_etf_picks_requested = _requested_text(args.max_etf_picks)
+    selection_rank_requested = _requested_text(args.selection_rank)
 
     tier = _cell(args.tier).lower()
     filter_type = _cell(args.filter_type)
@@ -826,6 +968,20 @@ def main(argv: list[str] | None = None) -> int:
         selection_random_seed=args.selection_random_seed,
         max_etf_picks=max_etf_picks,
     )
+    # 配置回声：与 config 同一时刻生成（就是这一份 config 交给引擎），不是事后
+    # 从引擎结果里反推 —— 事故里缺的正是「我送出去的到底是什么」。
+    config_echo = build_config_echo(
+        config,
+        max_etf_picks_requested=max_etf_picks_requested,
+        selection_rank_requested=selection_rank_requested,
+        codes_file=args.codes_file,
+        filter_type=filter_type,
+        limit=args.limit,
+        start=args.start,
+        end=args.end,
+        top_n=args.top_n,
+        max_stocks=args.max_stocks,
+    )
     # random 缺种子不是参数错误：引擎会自己回退 score 并在 metrics 里回显
     # requested，这里只提醒一句（退出码仍是 0），免得实验悄无声息地跑了主线。
     if (config["selection_rank"] == "random"
@@ -862,7 +1018,10 @@ def main(argv: list[str] | None = None) -> int:
 
     stats = _read_cache_stats()
     metrics_stats = _read_metrics_cache_stats()
-    payload = {key: result.get(key) for key in ("config", "metrics", "orders", "nav_curve")}
+    # `config_echo` 紧挨着 `config` 落盘：对照「我送的」与「引擎回的」时不用翻文件。
+    payload = {"config": result.get("config"), "config_echo": config_echo}
+    payload.update({key: result.get(key)
+                    for key in ("metrics", "orders", "nav_curve")})
     payload["cache_stats"] = _normalize_cache_stats(stats)
     payload["metrics_cache_stats"] = _normalize_metrics_cache_stats(metrics_stats)
     payload["metrics_preload"] = _normalize_metrics_preload(metrics_preload)
@@ -894,6 +1053,9 @@ def main(argv: list[str] | None = None) -> int:
 
     metrics = result.get("metrics")
     print(summarize(metrics))
+    # 只有显式请求了配额/排序才多打这一行；默认路径的 stdout 与改动前逐字节一致。
+    if _show_config_echo(config_echo):
+        print(format_config_echo(config_echo))
     # 非默认排序才多打一行：默认路径的 stdout 保持不变（既有快照测试逐字节比）。
     if _show_selection_rank(metrics, config["selection_rank"]):
         print(format_selection_rank(metrics, config["selection_rank"]))
