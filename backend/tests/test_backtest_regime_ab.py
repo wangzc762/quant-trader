@@ -274,6 +274,24 @@ class BuildRecordTest(unittest.TestCase):
                 "max_dd": -3.0, "max_drawdown": -9.0}}, 0.1)
         self.assertEqual(preferred["dd"], -3.0)
 
+    def test_bars_missing_reads_prefetch_and_defaults_none(self) -> None:
+        """预取缺口进记录；没有这个键时记 None（不是 0 —— 不知道≠零缺口）。"""
+        with_prefetch = ab.build_record(
+            "y2", "off", {"metrics": {
+                "total_return": 1.0,
+                "prefetch": {"total": 776, "missing_count": 12}}}, 0.5)
+        self.assertEqual(with_prefetch["bars_missing"], 12)
+
+        without = ab.build_record(
+            "y2", "off", {"metrics": {"total_return": 1.0}}, 0.5)
+        self.assertIsNone(without["bars_missing"])
+
+        # prefetch 存在但形状不对（不是 dict）时同样回落 None，不能崩。
+        broken = ab.build_record(
+            "y2", "off", {"metrics": {"total_return": 1.0,
+                                      "prefetch": [1, 2]}}, 0.5)
+        self.assertIsNone(broken["bars_missing"])
+
 
 class PoolBuyHoldTest(unittest.TestCase):
     """池子基准：等权买入持有，只认首末两根收盘，坏数据跳过而不是整份失败。"""

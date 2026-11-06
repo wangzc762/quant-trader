@@ -103,12 +103,16 @@ MODE_FLAGS = {"off": False, "on": True}
 SELECTION_RANKS = ("score", "reverse", "random")
 DEFAULT_SELECTION_RANK = "score"
 
-#: 成功记录固定的 14 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
+#: 成功记录固定的 15 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
 #: `pool_bh` = 同一窗口、同一标的池的等权买入持有收益（%）：策略赚 10% 而池子
 #: 自己涨 40% 时，这个数就是「策略到底有没有跑赢自己的篮子」的唯一直接证据。
+#: `bars_missing` = 本次预取没覆盖到的标的数（`metrics.prefetch.missing_count`，
+#: 没跑预取或不含该键时记 None）。**这是判断一格读数是否被数据缺口污染的唯一
+#: 线索**：没覆盖的标的会被下游当「K线不足」跳过，候选池静默缩水。
 RECORD_KEYS = (
     "win", "mode", "sec", "ret", "bench", "excess", "dd", "sharpe",
     "trades", "skip_data", "exits", "regime", "snapshot", "pool_bh",
+    "bars_missing",
 )
 
 #: 引擎 `regime_days` 的四个桶，顺序与 `backend.engine.backtest._REGIME_BUCKETS`
@@ -402,6 +406,18 @@ def normalize_snapshot(value):
     }
 
 
+def _prefetch_missing(metrics: dict):
+    """`metrics.prefetch.missing_count`：没跑预取/老口径没有这个键时回 None。
+
+    单独抽成函数是为了让 `build_record` 保持「一个键一行」的可读性，也方便
+    测试直接钉这条回落规则（None 不是 0 —— 「不知道」和「缺口为零」必须分开）。
+    """
+    prefetch = metrics.get("prefetch")
+    if not isinstance(prefetch, dict):
+        return None
+    return prefetch.get("missing_count")
+
+
 def normalize_exits(value):
     """`exit_reasons` 浅拷贝并把计数归一成 int；不是 dict 返回 None。"""
     if not isinstance(value, dict):
@@ -490,6 +506,9 @@ def build_record(win: str, mode: str, result, seconds: float,
         "regime": normalize_regime(_metric(metrics, "market_regime")),
         "snapshot": normalize_snapshot(_metric(metrics, "data_snapshot")),
         "pool_bh": _as_float(pool_bh),
+        # 预取缺口：新引擎才有的 metrics.prefetch；老口径/替身缺这个键就记 None，
+        # 不因此把整行判失败。
+        "bars_missing": _as_int(_prefetch_missing(metrics)),
     }
 
 
