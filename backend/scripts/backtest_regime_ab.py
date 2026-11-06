@@ -103,10 +103,12 @@ MODE_FLAGS = {"off": False, "on": True}
 SELECTION_RANKS = ("score", "reverse", "random")
 DEFAULT_SELECTION_RANK = "score"
 
-#: 成功记录固定的 13 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
+#: 成功记录固定的 14 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
+#: `pool_bh` = 同一窗口、同一标的池的等权买入持有收益（%）：策略赚 10% 而池子
+#: 自己涨 40% 时，这个数就是「策略到底有没有跑赢自己的篮子」的唯一直接证据。
 RECORD_KEYS = (
     "win", "mode", "sec", "ret", "bench", "excess", "dd", "sharpe",
-    "trades", "skip_data", "exits", "regime", "snapshot",
+    "trades", "skip_data", "exits", "regime", "snapshot", "pool_bh",
 )
 
 #: 引擎 `regime_days` 的四个桶，顺序与 `backend.engine.backtest._REGIME_BUCKETS`
@@ -127,11 +129,12 @@ _METRIC_PROBE_KEYS = ("total_return", "total_trades", "sharpe", "max_drawdown",
                       "max_dd")
 
 #: 汇总表的固定列；`atk/neu/def/unk` 是引擎 regime_days 的四个桶，
-#: `blocked/scaled/rerr` 是闸门计数，`error` 只在失败行有值。
-SUMMARY_HEADERS = ("win", "mode", "sec", "ret", "bench", "excess", "dd",
+#: `blocked/scaled/rerr` 是闸门计数，`error` 只在失败行有值。`bh` = 同一标的池
+#: 的等权买入持有收益（策略自己的篮子），`bench` 仍是沪深 300。
+SUMMARY_HEADERS = ("win", "mode", "sec", "ret", "bench", "excess", "bh", "dd",
                    "sharpe", "trades", "skip", "atk", "neu", "def", "unk",
                    "blocked", "scaled", "rerr", "error")
-SUMMARY_RIGHT_ALIGNED = (False, False) + (True,) * 15 + (False,)
+SUMMARY_RIGHT_ALIGNED = (False, False) + (True,) * 16 + (False,)
 
 
 class RegimeAbError(Exception):
@@ -406,7 +409,48 @@ def normalize_exits(value):
     return {str(reason): _as_int(count) for reason, count in value.items()}
 
 
-def build_record(win: str, mode: str, result, seconds: float) -> dict:
+def pool_buy_hold(codes, start: str, end: str) -> float | None:
+    """同一标的池的等权买入持有收益（%）：首日收盘买、末日收盘卖，逐只等权。
+
+    为什么需要它：现有 `bench` 是沪深 300，但池子 70% 是 ETF/行业 ETF，拿沪深 300
+    比会把「beta 不同」读成「alpha 不同」。第 28 轮实测显示策略在 277/398 股/232 ETF
+    三个池子上都跑输自己的篮子 —— 这个对照必须写进每一行记录，否则「均值改善 3pp」
+    永远无法判断是不是只是押对了资产类别。
+
+    取不到数据（无 K 线/库不可用）返回 None，绝不让整批回测失败。
+    """
+    try:
+        from backend.engine import bar_store  # 惰性：本地跑测试时不需要行情库
+    except Exception:  # noqa: BLE001
+        return None
+    returns = []
+    for code in codes or ():
+        try:
+            bars = bar_store.load_bars(code, start=start, end=end)
+        except Exception:  # noqa: BLE001 - 单只取数失败不该毁掉整个基准
+            continue
+        if bars is None:
+            continue
+        if hasattr(bars, "to_dict"):
+            rows = bars.to_dict("records")
+        else:
+            rows = list(bars)
+        closes = []
+        for row in rows:
+            try:
+                closes.append(float(row["close"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if len(closes) < 2 or closes[0] <= 0:
+            continue
+        returns.append(closes[-1] / closes[0] - 1.0)
+    if not returns:
+        return None
+    return round(sum(returns) / len(returns) * 100.0, 2)
+
+
+def build_record(win: str, mode: str, result, seconds: float,
+                 pool_bh: float | None = None) -> dict:
     """把一次 `run()` 的返回值折成固定 13 键记录；契约不符抛 `RegimeAbError`。
 
     - `status` 显式非 "done" → 错误（带引擎给的 error 文案）；缺失 `status`
@@ -445,6 +489,7 @@ def build_record(win: str, mode: str, result, seconds: float) -> dict:
         "exits": normalize_exits(_metric(metrics, "exit_reasons")),
         "regime": normalize_regime(_metric(metrics, "market_regime")),
         "snapshot": normalize_snapshot(_metric(metrics, "data_snapshot")),
+        "pool_bh": _as_float(pool_bh),
     }
 
 
@@ -504,6 +549,7 @@ def _summary_row(record: dict) -> tuple[str, ...]:
         _fmt_pct(record.get("ret")),
         _fmt_pct(record.get("bench")),
         _fmt_pct(record.get("excess")),
+        _fmt_pct(record.get("pool_bh")),
         _fmt_pct(record.get("dd")),
         _fmt_sharpe(record.get("sharpe")),
         _fmt_count(record.get("trades")),
@@ -736,6 +782,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path}")
             for win in windows:
+                # 每个窗口只在开跑前算一次池子基准（同一批的所有模式共用）：
+                # 它与引擎无关，只依赖 codes 与窗口边界。
+                bh_start, bh_end = WINDOW_RANGES[win]
+                window_bh = pool_buy_hold(codes, bh_start, bh_end)
+                _write_log(log_fh, f"[{win}] pool_bh={window_bh}")
                 for mode in modes:
                     config = build_config(
                         codes, win, mode, cash=args.cash, top_n=args.top_n,
@@ -747,7 +798,8 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         result = BacktestEngine(config).run(task_id)
                         record = build_record(
-                            win, mode, result, time.perf_counter() - started)
+                            win, mode, result, time.perf_counter() - started,
+                            pool_bh=window_bh)
                     except Exception as exc:        # noqa: BLE001 - 单格失败不中断整批
                         record = error_record(win, mode, exc)
 

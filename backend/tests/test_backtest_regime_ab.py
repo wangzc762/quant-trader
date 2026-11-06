@@ -76,6 +76,10 @@ class RegimeAbTestCase(unittest.TestCase):
             code = ab.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def _stub_pool_bh(self, value=12.34):
+        """打桩池子基准：联调时它要连 Mongo，单测只需要一个确定的值。"""
+        return mock.patch.object(ab, "pool_buy_hold", return_value=value)
+
     def _records(self) -> list[dict]:
         with open(self.out_path, encoding="utf-8") as handle:
             return [json.loads(line) for line in handle if line.strip()]
@@ -85,7 +89,8 @@ class HappyPathTest(RegimeAbTestCase):
     def test_two_windows_two_modes_write_four_records(self) -> None:
         """正常路径：4 条记录、字段齐全、配置正确、DONE 4、退出码 0。"""
         with mock.patch(
-                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls, \
+                self._stub_pool_bh(12.34):
             off_metrics = _metrics()
             off_metrics.pop("market_regime")       # off 模式引擎不挂闸门键
             engine_cls.return_value.run.side_effect = [
@@ -125,6 +130,8 @@ class HappyPathTest(RegimeAbTestCase):
         self.assertEqual(first["skip_data"], 2)
         self.assertEqual(first["exits"], {"take_profit": 7})
         self.assertIsNone(first["regime"])          # off 模式没有闸门快照
+        self.assertEqual(first["pool_bh"], 12.34)   # 每行都带同一窗口的池子基准
+        self.assertEqual(records[3]["pool_bh"], 12.34)
         self.assertEqual(records[1]["regime"], {
             "enabled": True,
             "regime_days": {"进攻": 0, "中性": 30, "防御": 90, "未知": 0},
@@ -172,7 +179,8 @@ class ErrorToleranceTest(RegimeAbTestCase):
     def test_window_error_is_recorded_and_rest_continue(self) -> None:
         """单窗口异常只坏一条；其余照跑；rc 0；汇总有失败数、DONE 4。"""
         with mock.patch(
-                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls, \
+                self._stub_pool_bh(None):
             engine_cls.return_value.run.side_effect = [
                 RuntimeError("x" * 400),          # y1a/off 炸
                 {"metrics": _metrics()},          # y1a/on
@@ -265,6 +273,52 @@ class BuildRecordTest(unittest.TestCase):
             "y2", "off", {"metrics": {
                 "max_dd": -3.0, "max_drawdown": -9.0}}, 0.1)
         self.assertEqual(preferred["dd"], -3.0)
+
+
+class PoolBuyHoldTest(unittest.TestCase):
+    """池子基准：等权买入持有，只认首末两根收盘，坏数据跳过而不是整份失败。"""
+
+    @staticmethod
+    def _fake_store(mapping):
+        class _Bars:
+            def __init__(self, closes):
+                self._closes = closes
+
+            def to_dict(self, _orient="records"):
+                return [{"close": close} for close in self._closes]
+
+        def _load(code, start=None, end=None):
+            value = mapping[code]
+            if isinstance(value, Exception):
+                raise value
+            return value if value is None else _Bars(value)
+
+        store = mock.MagicMock()
+        store.load_bars.side_effect = _load
+        return store
+
+    def test_equal_weight_of_first_and_last_close(self) -> None:
+        store = self._fake_store({"A": [10.0, 15.0, 11.0],
+                                  "B": [20.0, 18.0, 22.0]})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            value = ab.pool_buy_hold(["A", "B"], "2024-01-01", "2024-12-31")
+        self.assertAlmostEqual(value, 10.0)   # (+10% + +10%) / 2
+
+    def test_skips_short_failing_and_empty(self) -> None:
+        store = self._fake_store({"A": [10.0, 11.0],       # +10%
+                                  "B": [10.0],             # 只有一根：跳过
+                                  "C": RuntimeError("boom"),
+                                  "D": None})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            value = ab.pool_buy_hold(["B", "C", "D", "A"], "2024-01-01",
+                                     "2024-12-31")
+        self.assertAlmostEqual(value, 10.0)
+
+    def test_returns_none_when_nothing_usable(self) -> None:
+        store = self._fake_store({"A": None})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            self.assertIsNone(ab.pool_buy_hold(["A"], "2024-01-01", "2024-12-31"))
+        self.assertIsNone(ab.pool_buy_hold([], "2024-01-01", "2024-12-31"))
 
 
 class RiskOverrideTest(unittest.TestCase):
