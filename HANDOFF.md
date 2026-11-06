@@ -2261,3 +2261,63 @@ orders/nav_curve/metrics 与改动前逐字节一致。
 **工具**：`backend/scripts/backtest_regime_ab.py --risk-override KEY=VALUE`（可重复，值按 true/false/int/float/str 解析），任意风控开关都能进同一 harness。`data/dump_orders.py <tag> '<json>'` 落四窗口 orders（json 为 cfg 顶层 patch）。
 
 **测试**：`test_backtest_intraday_stops`（16，含停牌让路、T+1、同日双破止损优先、取价缺失回退）+ A/B 参数解析（3）；容器内全量待跑。commit `d4a485f`。
+
+## §60 · 两个降暴露旋钮单独都否掉，叠加后第一次出现「熊市大改善、牛市不掉」（2026-11-06 11:40）
+
+### 第 25 轮：盘中止损成交模型（口径修正，默认关闭）
+`risk_overrides.intraday_stops`（默认 False）。`_intraday_exit`（`backend/engine/backtest.py:766`）
+按当日 open/high/low 判：开盘破线按 open 成交（`gap_fills`）、盘中触及按线价、止盈用 high 按
+`tp_price`、T+1 挡住当日买入、停牌日由新函数 `qbot_strategies.has_bar_on`（三态：真 K 线 /
+停牌 / 缓存不可用）让路 —— 没有它，取价函数会沿用上一交易日的 high/low，在停牌股上判出
+impossible 的成交。四窗口：y1a 16.51→9.80、y2 3.85→6.31、y3 −0.85→−5.29、ytd −24.85→−19.24，
+止损成交价中位数全部回到 −8.00%。按预登记判**不通过**（③ 要求收益不因口径修正变差 >1pp，
+y1a −6.71pp、y3 −4.44pp 失败），默认保持 False。原因：旧模型的偏差是**双向**的 —— 止损端偏
+悲观，止盈端偏乐观（y1a 38 笔卖出里 12 笔按 +20% 线成交于次日开盘）。commit `d4a485f`。
+
+### 第 26 轮：行业 ETF 集中度上限（默认关闭）
+`risk_overrides.max_sector_etf`（非负整数，0 = 一只都不许；默认 None 走原切片路径且**不调用
+分类器**）。超限候选跳过并继续看下一名，已持有的行业 ETF 先占配额，与 `max_etf_picks` 是
+「且」关系；`metrics.max_sector_etf / max_sector_etf_requested / sector_etf_skips` 只在设了
+上限时出现。commit `21a8877`，`test_backtest_sector_cap` 7 用例。
+
+四窗口（legacy 基线 16.51/3.85/−0.85/−24.85；intraday 基线 9.80/6.31/−5.29/−19.24）：
+cap=0 在 legacy 上 ytd +17.88pp、y2 +2.93pp，但 y1a −2.40、y3 −0.05；cap=1 更差（y1a −7.94、
+y3 −6.19）。intraday 下 cap=0 的 y1a 是 **−17.08pp**。双 ruler 都要求「不劣」，两个上限值在任一
+ruler 下都至少输一个牛窗口 → **默认保持 None**。
+
+### 机制：行业 ETF 是牛市里 beta 最高的载体，限额就是减 beta
+y1a 的 etf_sector 实现盈亏 +8516 元（占该窗口 +16.5k 利润一半），ytd 同类资产 −21409.8 元 ——
+「ytd 少亏 17.88pp」和「y1a 少赚 2.40~17.08pp」是同一枚硬币。第 24 轮的大盘闸门（y1a −11.87 /
+ytd +10.90）是同一机制的另一种写法。**任何降暴露的旋钮都在熊市省钱、牛市亏钱**，这也解释了
+第 23 轮「评分信息弱」为什么修不好：组合赚的主要不是排序 alpha。第 25 轮的多因子相关性分析
+（14 个入场特征没有一个四窗口同号）是同一结论的另一个证据。
+
+### 叠加组合：目前最好的候选，但必须先在扰动上验证
+`market_regime=true` + `max_sector_etf=0`：
+
+| ruler | y1a | y2 | y3 | ytd |
+|---|---|---|---|---|
+| legacy | +45.39 / dd 3.87 | +3.83 / 8.08 | −0.68 / 11.23 | +1.02 / 11.20 |
+| intraday | +11.52 / dd 6.39 | +3.55 / 6.58 | +3.47 / 14.39 | +3.84 / 12.26 |
+
+intraday 下 4/4 窗口回撤都低于两个单旋钮，y1a +1.72、y3 +8.76、ytd +23.08，只有 y2 −2.76。
+**legacy 的 +45%/+40% 是幻觉**：逐笔核对 `/app/data/orders_y1a_gate_cap0.json`，2024-10-08
+5 只持仓全部跳空高开触发止盈，旧模型按开盘价成交（+23.0/+22.1/+40.8/+39.7/+24.4%）。所以
+**主 ruler 固定 intraday**，legacy 只用于与第 1–24 轮对齐。
+
+这是「两个失败旋钮叠出好结果」，过拟合嫌疑很重，因此第 27 轮预登记了三个扰动检验（每个扰动
+重跑自己的 baseline，ruler 固定 intraday）：宽池 `pool_wide.txt`（630 只，含 277 只）、
+`top_n=2`、`top_n=5`。判据：① 每个扰动四窗口均值至少改善 3pp；② 4/4 窗口回撤不劣；
+③ 最差窗口不劣于 −3pp。三条全中才改进默认值。
+
+### 踩坑与工具
+- **静默空转**：`--risk-override market_regime=true` 什么都不做（引擎只读顶层
+  `config["market_regime"]`），16 格跑完才发现读数是 cap-only 的重跑。现在
+  `backend/scripts/backtest_regime_ab.py` 的 `_CONFIG_LEVEL_KEYS` 直接拒绝顶层键并指路
+  （`market_regime` → `--modes on`），补 2 个用例。**开关类实验必须有一条「开关真的改变了
+  读数」的断言。**
+- `/app/data/` 里的实验脚本：`check_y1a.py`（逐笔核对某配置的 y1a）、`build_pool_wide.py`
+  （生成 630 只宽池）、`r27_run.sh`（三个扰动跑批）、`dump_orders.py`（任意 cfg 落 orders）。
+  这些都在 bind mount 的 `data/` 下，不进仓库。
+- 测试：`test_backtest_intraday_stops`（16）、`test_backtest_sector_cap`（7）、
+  `test_backtest_regime_ab`（10）。

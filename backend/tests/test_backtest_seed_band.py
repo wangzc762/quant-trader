@@ -95,6 +95,13 @@ class BandConfigTest(unittest.TestCase):
             band.band_config(["000001"], "y2", 1,
                              extra_risk={"market_regime": True})
 
+    def test_mode_on_opens_regime_gate(self) -> None:
+        off = band.band_config(["000001"], "y2", 7)
+        on = band.band_config(["000001"], "y2", 7, mode="on")
+        self.assertFalse(off["market_regime"])
+        self.assertTrue(on["market_regime"])
+        self.assertEqual(on["selection_random_seed"], 7)
+
 
 class RunBandTest(unittest.TestCase):
     def test_runs_every_window_and_seed_with_its_own_seed(self) -> None:
@@ -243,6 +250,22 @@ class CliTest(BandTestCase):
 
         self.assertIn("ret_mean", stdout)
         self.assertIn("y3", stdout)
+
+    def test_modes_on_reaches_engine_config(self) -> None:
+        with mock.patch.object(band, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.return_value = {"metrics": _metrics()}
+            code, _, _ = self._run([
+                "--codes-file", self.codes_path, "--windows", "y2",
+                "--seeds", "1", "--modes", "on",
+                "--risk-override", "intraday_stops=true",
+                "--out", self.out_path,
+            ])
+        self.assertEqual(code, 0)
+        records = self._records()
+        self.assertEqual(records[0]["mode"], "on")
+        config = engine_cls.call_args_list[0].args[0]
+        self.assertTrue(config["market_regime"])
+        self.assertEqual(records[0]["seed"], 1)
 
     def test_log_file_records_start_and_finish(self) -> None:
         log_path = os.path.join(self.tmp, "band.log")

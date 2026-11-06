@@ -90,19 +90,20 @@ def parse_seeds(values) -> list[int]:
 
 def band_config(codes, win: str, seed: int, *, cash: float = DEFAULT_CASH,
                 top_n: int = DEFAULT_TOP_N, max_stocks: int = DEFAULT_MAX_STOCKS,
-                extra_risk: dict | None = None):
+                extra_risk: dict | None = None, mode: str = "off"):
     """随机排序 + 指定种子的一格配置（其余口径全部来自 A/B 脚本）。"""
     return build_config(
-        codes, win, "off", cash=cash, top_n=top_n, max_stocks=max_stocks,
+        codes, win, mode, cash=cash, top_n=top_n, max_stocks=max_stocks,
         extra_risk=extra_risk, selection_rank="random", selection_seed=seed)
 
 
 def run_band(codes, windows, seeds, *, cash: float = DEFAULT_CASH,
              top_n: int = DEFAULT_TOP_N, max_stocks: int = DEFAULT_MAX_STOCKS,
              extra_risk: dict | None = None, runner=None,
-             on_record=None) -> list[dict]:
+             on_record=None, mode: str = "off") -> list[dict]:
     """跑 `windows × seeds` 全部格子，返回明细记录（失败格是 `error_record` 形状）。
 
+    `mode` 与 A/B 脚本同义（`off`/`on`，on = 打开大盘闸门）；
     `runner(config, task_id)` 可注入，默认调 `BacktestEngine`；单格异常不中断整批，
     与 A/B 脚本同口径（一条坏格只丢这一格）。
     """
@@ -111,14 +112,15 @@ def run_band(codes, windows, seeds, *, cash: float = DEFAULT_CASH,
     for win in windows:
         for seed in seeds:
             config = band_config(codes, win, seed, cash=cash, top_n=top_n,
-                                 max_stocks=max_stocks, extra_risk=extra_risk)
+                                 max_stocks=max_stocks, extra_risk=extra_risk,
+                                 mode=mode)
             started = time.perf_counter()
             try:
                 result = run(config, f"{TASK_PREFIX}-{win}-{seed}")
-                record = build_record(win, "off", result,
+                record = build_record(win, mode, result,
                                       time.perf_counter() - started)
             except Exception as exc:            # noqa: BLE001 - 单格失败不中断整批
-                record = {"win": win, "mode": "off", "seed": seed,
+                record = {"win": win, "mode": mode, "seed": seed,
                           "error": str(exc)[:300]}
             record["seed"] = seed
             records.append(record)
@@ -204,6 +206,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"每日最多买入只数，默认 {DEFAULT_TOP_N}")
     parser.add_argument("--max-stocks", type=int, default=DEFAULT_MAX_STOCKS,
                         help=f"同时持仓上限，默认 {DEFAULT_MAX_STOCKS}")
+    parser.add_argument("--modes", default="off", choices=("off", "on"),
+                        help="off=原口径，on=打开大盘闸门（同 A/B 脚本的 --modes）")
     parser.add_argument("--risk-override", dest="risk_overrides", action="append",
                         default=None, metavar="KEY=VALUE",
                         help="额外 risk_overrides，可重复；值按字面量解析")
@@ -286,13 +290,14 @@ def main(argv: list[str] | None = None) -> int:
     with out_fh, log_fh:
         log_fh.write(f"开始 windows={','.join(windows)} seeds={seeds} "
                      f"codes={len(codes)} cash={args.cash:g} top_n={args.top_n} "
-                     f"max_stocks={args.max_stocks} risk_extra={extra_risk} "
-                     f"out={out_path}\n")
+                     f"max_stocks={args.max_stocks} mode={args.modes} "
+                     f"risk_extra={extra_risk} out={out_path}\n")
         log_fh.flush()
         try:
             records = run_band(codes, windows, seeds, cash=args.cash,
                                top_n=args.top_n, max_stocks=args.max_stocks,
-                               extra_risk=extra_risk, on_record=_emit)
+                               extra_risk=extra_risk, on_record=_emit,
+                               mode=args.modes)
             summary = summarize_band(records)
             table = format_band(summary)
             print(table, flush=True)
