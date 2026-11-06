@@ -8,6 +8,14 @@
 - 一条文档 = 一个 (代码, 交易日)，`_id` 用 "code_date" 天然去重
 - 读库优先；只有缺口才走网络，且只补缺的那一段
 - 当日 K 线盘中会变，用 upsert 覆盖即可
+- 只写「真的变了」的行：逐行与库里比对，数值/来源/定稿标记都没变的行直接跳过
+
+为什么只写变化的行（2026-11-06）：盘后 warmup 会把三年历史整段重拉一遍。以前
+每一行都无条件 `$set`，于是数值一个都没变的行也照样刷新 `updated_at` —— 生产
+15:25 的预热实测改写 1.8 万条历史行，把 Mongo CPU 打到 76%。更麻烦的是
+`updated_at` 从此分不清「数据真的变了」还是「只是被重写了一遍」：当天就有一个
+回测格子因此被污染成 −61.60%（同一配置单独重跑是 +9.17%）。现在没有变化的行
+不发 op、也不刷新 `updated_at`，它才重新能当数据版本号用。
 
 体积参考：单条 131 字节，50 只标的 10 年约 15 MB。
 """
@@ -121,6 +129,45 @@ def _row_settled(doc: dict, today: str) -> bool:
     return True
 
 
+def _row_changed(old: dict | None, doc: dict) -> bool:
+    """库里这一行与准备写入的 doc 是否有实质差异（决定要不要发 op）。
+
+    判定顺序（任何一步不同都算「变了」）：
+    1. 库里没有这个日期 → 新行，要写；
+    2. `src` 不同 → 要写（来源是复权口径的标记，不能悄悄丢）；
+    3. `partial` 不同 → 必须写：盘中写的 True 收盘后要翻成 False，数值可能一模一样；
+    4. 任一数值列与库里不同 → 要写；老文档缺这个字段而新数据有，也算不同。
+
+    浮点用精确相等：两边来自同一条行情源，重拉同一段历史必然逐位相同；
+    真的因为复权而变化了，那就正该写进去。`updated_at` 不参与比较 ——
+    它是被判断的结果，不是判断依据。
+    """
+    if old is None:
+        return True
+    if old.get("src") != doc.get("src"):
+        return True
+    if old.get("partial") != doc.get("partial"):
+        return True
+    for col in _COLS[1:]:
+        new = doc.get(col)
+        if col not in old:
+            # 老文档没有这个字段：新数据有才算变了（两边都没有则视为相同）。
+            if new is not None:
+                return True
+            continue
+        cur = old.get(col)
+        if cur is None or new is None:
+            if cur is not None or new is not None:
+                return True
+            continue
+        try:
+            if float(cur) != float(new):
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
 def save_bars(code: str, df, src: str = "em") -> int:
     """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。
 
@@ -131,6 +178,10 @@ def save_bars(code: str, df, src: str = "em") -> int:
     累计（实测 000858 的 07-30 那根写于 13:30，成交额比全天少 24%）。
     盘前选股会用上一交易日的已定稿成交额兜底，靠的就是能分辨哪根未定稿；
     收盘后 `warmup` 会把带 `partial` 的那根重抓一遍覆盖掉。
+
+    只写真正变化的行：先读一次该标的已有行，数值/`src`/`partial` 都没变的
+    那一行直接跳过，不发 op、也不刷新 `updated_at`。盘中写的那根收盘后即使
+    数值相同，也会因为 `partial` 从 True 翻成 False 而被重写。
     """
     if df is None or len(df) == 0 or "date" not in df.columns:
         return 0
@@ -141,6 +192,16 @@ def save_bars(code: str, df, src: str = "em") -> int:
     now_dt = datetime.now()
     now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     from pymongo import UpdateOne
+
+    # 先把这个标的已有的行取一次（只取需要的字段，不取 `_id`），逐行比对。
+    # 读失败就退回旧行为：全部写。宁可多写几行，不能因为一次读失败漏写。
+    existing = None
+    try:
+        existing = {str(d.get("date"))[:10]: d for d in c.find(
+            {"code": symbol},
+            {col: 1 for col in _COLS + ["src", "partial", "updated_at"]})}
+    except Exception as e:
+        logger.debug("读取 %s 已有日线失败，改为全量写入: %s", symbol, e)
     ops = []
     for _, r in df.iterrows():
         d = str(r.get("date"))[:10]
@@ -158,6 +219,9 @@ def save_bars(code: str, df, src: str = "em") -> int:
             if col in ("open", "high", "low", "close") and doc[col] is None:
                 ok = False
         if not ok:
+            continue
+        # 数值、来源、定稿标记全都一样：不发 op，`updated_at` 保持原样。
+        if existing is not None and not _row_changed(existing.get(d), doc):
             continue
         ops.append(UpdateOne({"_id": f"{symbol}_{d}"}, {"$set": doc}, upsert=True))
     if not ops:
