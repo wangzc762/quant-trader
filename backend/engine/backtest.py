@@ -61,6 +61,10 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 盘中止损/止盈成交模型（默认关闭）：和 stop_loss_pct 一起配最顺手，
     # 所以只在 risk_overrides 顶层认这一个键（见 __init__ 的读取路径说明）。
     "intraday_stops",
+    # 行业 ETF 集中度上限（默认 None = 不限）：0 表示一只行业 ETF 都不许持有。
+    # 与 max_etf_picks 同属「选股配额」，但那个是顶层配置、这个是 risk_overrides
+    # —— 它还没有生产侧对应物，先只当作实验通道；认错层级会被警告而不是静默失效。
+    "max_sector_etf",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -319,6 +323,43 @@ class BacktestEngine:
             _cap_text = (_raw_cap.strip() if isinstance(_raw_cap, str)
                          else str(_raw_cap))
             self.max_etf_picks_requested = _cap_text or None
+        # 行业 ETF 集中度上限（默认 None = 不限）：持仓里 `_classify_etf` 判为
+        # etf_sector（行业/主题）的只数不得超过 max_sector_etf，0 = 一只都不许。
+        # 背景（第 26 轮）：四窗口里「同时持有 ≥2 只行业 ETF」的天数占比
+        # y1a 86.7% / y2 28.6% / y3 94.7% / ytd 93.3%，而行业 ETF 的实现盈亏
+        # y3 −4249.9（12 笔、中位 −8.35%）、ytd −21409.8（14 笔、中位 −9.35%、
+        # 1 胜）—— 组合名义上分散在 3 只票，实际是 2~3 个相关性极高的行业押注。
+        # 解析口径：非负整数（含 0）生效；缺省/None/负数/bool/非数字/NaN/inf
+        # 一律 = 不限，不抛错（回测是长任务，配置笔误不该让整轮变 error）；
+        # 原始请求由 requested 回显。默认不限时选股走与改动前完全相同的切片路径，
+        # orders/nav_curve/metrics 逐字节不变。
+        _raw_sector = risk_overrides.get("max_sector_etf")
+        _sector_cap: int | None = None
+        if isinstance(_raw_sector, int) and not isinstance(_raw_sector, bool):
+            _sector_cap = _raw_sector if _raw_sector >= 0 else None
+        elif isinstance(_raw_sector, float):
+            if math.isfinite(_raw_sector) and _raw_sector.is_integer() \
+                    and _raw_sector >= 0:
+                _sector_cap = int(_raw_sector)
+        elif isinstance(_raw_sector, str):
+            try:
+                _parsed_sector = int(_raw_sector.strip())
+            except ValueError:
+                _parsed_sector = -1
+            _sector_cap = _parsed_sector if _parsed_sector >= 0 else None
+        self.max_sector_etf: int | None = _sector_cap
+        if _raw_sector is None:
+            self.max_sector_etf_requested: str | None = None
+        else:
+            _sector_text = (_raw_sector.strip() if isinstance(_raw_sector, str)
+                            else str(_raw_sector))
+            self.max_sector_etf_requested = _sector_text or None
+        # 被行业配额跳过的候选数（只在开关生效时进 metrics）：它回答「这个上限
+        # 到底有没有咬到东西」，只数被跳过的 ticks，不代表少买了几只。
+        self.sector_etf_skips: int = 0
+        # 每个 code 的行业 ETF 判定缓存：分类走 screener._classify_etf（惰性
+        # import + 异常兜底），一天几十只候选 × 几百个交易日，重复分类没必要。
+        self._sector_etf_cache: dict[str, bool] = {}
         # 到期换仓（默认关闭）：持仓自然日 >= max_hold_days 时，当日收盘排队、
         # 次日开盘卖出，把 max_stocks 名额让给新信号。背景：只有止损/止盈/
         # 结束平仓三条卖出路径时，同一批标的 15 笔闭环里持有天数中位 57 天、
@@ -660,25 +701,37 @@ class BacktestEngine:
             slots = self.max_stocks - occupied
             limit = min(self.top_n, slots)
             cap = self.max_etf_picks
-            if cap is None:
+            sector_cap = self.max_sector_etf
+            if cap is None and sector_cap is None:
                 # 不限（默认）：与改动前完全同一条路径 —— 直接切片，一次
                 # is_etf_code 都不调用，orders/nav_curve/metrics 逐字节不变。
                 picks = scores[:limit]
             else:
-                # 有限配额：按排名从高到低扫，某只 ETF 会突破上限就跳过它，继续
-                # 看下一只候选 —— 名额因此可能落到排名更低的个股上；取满
-                # min(top_n, slots) 或候选耗尽为止。已持有的 ETF 先占配额，含
-                # 已排队「明日开盘卖出」但还没成交的仓位：卖出遇到取不到开盘价
+                # 有限配额：按排名从高到低扫，某只 ETF（或行业 ETF）会突破上限
+                # 就跳过它，继续看下一只候选 —— 名额因此可能落到排名更低的个股
+                # 上；取满 min(top_n, slots) 或候选耗尽为止。已持有的先占配额，
+                # 含已排队「明日开盘卖出」但还没成交的仓位：卖出遇到取不到开盘价
                 # 会顺延，这里提前放行就会在成交结果上突破上限。
+                # 两个配额同时开时是「且」的关系：ETF 总数和其中的行业 ETF 数
+                # 各自不能超限。
                 held_etf = sum(1 for code in self.positions if is_etf_code(code))
+                held_sector = sum(1 for code in self.positions
+                                  if self._is_sector_etf(code))
                 picked_etf = 0
+                picked_sector = 0
                 picks = []
                 for item in scores:
                     if len(picks) >= limit:
                         break
                     if is_etf_code(item[0]):
-                        if held_etf + picked_etf >= cap:
+                        if cap is not None and held_etf + picked_etf >= cap:
                             continue
+                        if self._is_sector_etf(item[0]):
+                            if (sector_cap is not None
+                                    and held_sector + picked_sector >= sector_cap):
+                                self.sector_etf_skips += 1
+                                continue
+                            picked_sector += 1
                         picked_etf += 1
                     picks.append(item)
             # ── 大盘闸门（默认关闭，只有 config["market_regime"]=True 才生效）──
@@ -859,6 +912,19 @@ class BacktestEngine:
             return tp_price, _reason("止盈", tp_price)
         return None
 
+    def _sector_etf_metrics(self) -> dict:
+        """行业 ETF 配额的可观测快照（只有设了上限时才进 metrics）。
+
+        键与顺序固定：max_sector_etf / max_sector_etf_requested / sector_etf_skips。
+        `skips` 只数「因为行业配额被跳过的候选 ticks」，不等于少买了几只 ——
+        跳过之后名额可能落到排名更低的个股上，最终持仓只看 orders。
+        """
+        return {
+            "max_sector_etf": self.max_sector_etf,
+            "max_sector_etf_requested": self.max_sector_etf_requested,
+            "sector_etf_skips": int(self.sector_etf_skips),
+        }
+
     def _intraday_stops_metrics(self) -> dict:
         """盘中成交模型的可观测快照（只有开关打开时才进 metrics）。
 
@@ -911,6 +977,36 @@ class BacktestEngine:
         self.regime_days[name] += 1
         self._regime_cache[date_str] = regime
         return regime
+
+    def _is_sector_etf(self, code: str) -> bool:
+        """该标的是否「行业/主题 ETF」（`_classify_etf` 判为 etf_sector）。
+
+        非 ETF 恒 False —— `_classify_etf` 是为 ETF 写的分类器，对个股代码也会
+        返回 etf_sector（兜底分支），必须先过 `is_etf_code` 再问它，否则个股会被
+        当成行业 ETF 白占配额。
+
+        分类结果按 code 缓存：一天几十只候选 × 两三百个交易日，同一个 code 会被
+        反复问到。分类器异常时按「非行业 ETF」保守处理（放行），只记 debug：
+        这个判定服务于实验配额，不该让 screener 的依赖问题把整轮回测变成 error；
+        与防御档 `_defense_etf_allowed` 的保守方向相反是有意的 —— 那边拦错了会
+        让策略少赚钱且掩盖问题，这边放行只是让配额松一档，且 metrics 里
+        sector_etf_skips 会把实际咬到的次数摊开。
+        """
+        cached = self._sector_etf_cache.get(code)
+        if cached is not None:
+            return cached
+        result = False
+        if is_etf_code(code):
+            try:
+                # 惰性导入：screener 体量大且带网络/数据库依赖，回测默认不碰它。
+                from backend.engine.screener import _classify_etf
+                result = _classify_etf(code) == "etf_sector"
+            except Exception:  # noqa: BLE001 - 配额判定失败不能拖垮整轮回测
+                logger.debug("[BACKTEST %s] 行业 ETF 分类失败 %s，按非行业处理",
+                             self.task_id[:8], code, exc_info=True)
+                result = False
+        self._sector_etf_cache[code] = result
+        return result
 
     def _defense_etf_allowed(self, code: str) -> bool:
         """防御档是否放行该标的：只有宽基/策略型 ETF 放行。
@@ -1426,6 +1522,9 @@ class BacktestEngine:
         # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
         if self.intraday_stops and "intraday_stops" not in metrics:
             metrics["intraday_stops"] = self._intraday_stops_metrics()
+        # 行业 ETF 配额：同上，只在设了上限时出现（error / 空曲线路径兜底）。
+        if self.max_sector_etf is not None and "max_sector_etf" not in metrics:
+            metrics.update(self._sector_etf_metrics())
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -1593,6 +1692,9 @@ class BacktestEngine:
         # （若干测试对精确键表断言）。
         if self.intraday_stops:
             metrics["intraday_stops"] = self._intraday_stops_metrics()
+        # 行业 ETF 配额：只在设了上限时加键（默认 None = 不限，键表不变）。
+        if self.max_sector_etf is not None:
+            metrics.update(self._sector_etf_metrics())
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:
