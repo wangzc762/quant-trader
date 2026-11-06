@@ -65,6 +65,10 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 与 max_etf_picks 同属「选股配额」，但那个是顶层配置、这个是 risk_overrides
     # —— 它还没有生产侧对应物，先只当作实验通道；认错层级会被警告而不是静默失效。
     "max_sector_etf",
+    # 买入线（默认沿用模块常量 0.6 = 生产 signal_history.BUY_MIN）。
+    # 它只改回测判据，不动生产：阈值是「过滤器」而不是排序，随 seed 的噪声
+    # 不抵消它的效果，所以是当前最值得量的旋钮（第 29 轮）。
+    "buy_score_threshold",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -115,6 +119,32 @@ def _candidate_reason(
             return "no_signal"
         return "below_threshold"
     return "no_slot"
+
+
+def _parse_buy_threshold(value) -> float:
+    """解析 `risk_overrides.buy_score_threshold`，非法值回落模块默认 0.6。
+
+    合法区间是开区间 (0, 1]：0 会让回测「永不买入」（且看起来像策略自己不想买），
+    >1 会让「一天都没有候选」，两种都不该由配置悄悄造成；bool 是 int 的子类，
+    必须显式排除（`True` 会被当成 1.0 变成「全都能买」）。
+    """
+    if value is None:
+        return _BUY_SCORE_THRESHOLD
+    if isinstance(value, bool):
+        logger.warning("buy_score_threshold 不接受 bool（%r），回落 %.2f",
+                       value, _BUY_SCORE_THRESHOLD)
+        return _BUY_SCORE_THRESHOLD
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        logger.warning("buy_score_threshold 不是数值（%r），回落 %.2f",
+                       value, _BUY_SCORE_THRESHOLD)
+        return _BUY_SCORE_THRESHOLD
+    if not (0.0 < number <= 1.0) or number != number:   # NaN 也走这里
+        logger.warning("buy_score_threshold 超出 (0, 1]（%r），回落 %.2f",
+                       value, _BUY_SCORE_THRESHOLD)
+        return _BUY_SCORE_THRESHOLD
+    return number
 
 
 def _safe_position_scale(value) -> float:
@@ -206,6 +236,12 @@ class BacktestEngine:
         # 来源时，排障阶段看不出到底哪一处生效。写错层级会命中下面的
         # 「未识别键」告警，不会静默失效。
         self.intraday_stops: bool = bool(risk_overrides.get("intraday_stops", False))
+        # 买入线（默认 0.6 = 生产 `signal_history.BUY_MIN`）。只影响回测判据：
+        # 生产买入闸门在 screener 里，改这里不会改线上行为，所以它是纯实验通道。
+        # 非法值（bool / 非数值 / 不在 (0,1] 内）一律回落默认并 warning ——
+        # 静默接受 0 会把整段回测变成「永不买入」，读数看起来像策略不想买。
+        self.buy_score_threshold: float = _parse_buy_threshold(
+            risk_overrides.get("buy_score_threshold"))
         # 盘中成交计数（只在开关打开时进 metrics）：exit_fills = 盘中成交的卖出
         # 笔数；gap_fills = 开盘就越过止损/止盈线、按 open 成交的笔数；
         # tp_fills = 盘中止盈成交笔数（含跳空高开）。
@@ -658,11 +694,11 @@ class BacktestEngine:
                 if self.record_candidates:
                     if cand_top_score is None or score > cand_top_score:
                         cand_top_score = score
-                    if (score < _BUY_SCORE_THRESHOLD
+                    if (score < self.buy_score_threshold
                             and (cand_top_unbuyable is None
                                  or score > cand_top_unbuyable)):
                         cand_top_unbuyable = score
-                if score >= _BUY_SCORE_THRESHOLD:
+                if score >= self.buy_score_threshold:
                     scores.append((code, score, result))
             if skipped_today and not evaluable_count:
                 # 整日全部标的都不可评：scores 为空 → 当天空仓，不报错。
@@ -678,7 +714,8 @@ class BacktestEngine:
             # 因此选股结果与 universe 输入顺序无关。
             if self.selection_rank == "random":
                 # 对照组：买入线判定仍是上面的真实 score（`score >=
-                # _BUY_SCORE_THRESHOLD`，一个字节没动），这里只替换「排序」——
+                # self.buy_score_threshold`，默认值 0.6 与生产 BUY_MIN 一致；
+                # `buy_score_threshold` 覆盖只会移动这条线，不改排序），这里只替换「排序」——
                 # 键按 (种子, 日期, code) 派生，每个候选一个独立 Random：
                 # - 同一天同一池完全可复现，跨进程也一致（Mersenne Twister
                 #   对固定种子的 random() 序列是稳定的），不碰全局 random 状态；
@@ -1244,7 +1281,7 @@ class BacktestEngine:
             if not result.get("evaluable", True):
                 continue
             score = self._score_of(result)
-            if score < _BUY_SCORE_THRESHOLD:
+            if score < self.buy_score_threshold:
                 continue
             if (best is None or score > best[1]
                     or (score == best[1] and code < best[0])):
