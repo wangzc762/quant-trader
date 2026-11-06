@@ -14,11 +14,18 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
-COLL = "daily_bars"
+# 集合名可用环境变量覆盖：只读实验要能钉在一份**冻结快照**上。
+# 为什么需要（2026-11-06 实证）：生产的 `bar_warmup`（15:25）与 `_repair_bars`
+# 会在回测跑批期间重写历史日线 —— 当天有 18920 条历史行被改写（13 点 8448 条、
+# 15 点 3782 条、17 点 6652 条），于是「同一份参数跑两遍」可能读到两份数据。
+# 实验时先 `daily_bars` → `daily_bars_frozen` 服务端复制一次，再用
+# `QUANT_BARS_COLLECTION=daily_bars_frozen` 跑批，读数才可横比。
+COLL = os.environ.get("QUANT_BARS_COLLECTION") or "daily_bars"
 _COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
 _index_ready = False
 
