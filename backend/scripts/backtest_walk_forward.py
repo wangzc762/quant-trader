@@ -1,0 +1,787 @@
+"""滚动重叠窗口（walk-forward）：把「三个窗口的三个点」换成一条窗口分布。
+
+为什么需要它
+------------
+`backtest_regime_ab` 的四窗口里只有 y2/y3/ytd 三个点可用，且互不重叠：同一配置
+在这三个窗口上的 σ 实测 10~14pp。任何「换配置后某窗口差 3~5pp」的读数都落在这条
+噪声带里 —— 既证明不了变好，也证明不了变差（第 28 轮的种子带已经量过这件事）。
+
+本脚本把窗口从「4 个固定窗口」换成「一条滚动窗口序列」：起点按 `--step-months`
+前进、每段长 `--segment-months`，相邻段重叠。同一个配置因此得到几十个读数，
+`summarize` 给出 `n / mean / sd / min / max / win_rate`；两个配置各自跑一份
+JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享大部分行情，配对后
+能把「行情本身」抵消掉一截，这是本脚本存在的唯一理由。
+
+口径
+----
+- 每段的引擎配置照抄 `backtest_regime_ab.build_config` 的字段顺序与语义：
+  `start_date` / `end_date` 用该段起止，`universe` 用 `--codes-file`，
+  `initial_cash` / `top_n` / `risk_overrides.max_stocks` / `prefetch_write=False`
+  / `market_regime`（`--modes on`）/ `selection_rank` / `selection_random_seed`；
+- 成功行复用 `build_record` 做归一（`max_dd` → `max_drawdown` 回落、NaN/inf 记
+  None、`status != done` 判失败），只保留本脚本需要的六个数：
+  `ret / dd / trades / sharpe / bars_missing / sec`；
+- `prefetch_write=False`，只读；除 `--out` / `--log` 不写文件；每次启动重建
+  产物（与 A/B、种子带一致，跑批必须一个批次一个 `--out`）。
+
+窗口生成
+--------
+`generate_segments(start, end, segment_months, step_months)` 返回
+`[{"label": "2023-01-01_2023-07-01", "start": ..., "end": ...}, ...]`：
+
+- 月份加法自己写（`datetime` + `calendar`），不引入新依赖；**月末对齐**：
+  1-31 + 1 个月 = 2-28（闰年 2-29），3-31 + 1 个月 = 4-30；
+- 段尾超过 `--end` 截断到 `--end`（末段因此可以短于 `--segment-months`）；
+- 每段至少 60 个自然日，否则跳过并记一条 warning（末尾那几个「只有十几天」的
+  残段没有统计意义，硬跑只会往分布里塞一个假点）；
+- 最后一段的 `end` 恒等于或早于 `--end`。
+
+配对差分
+--------
+`paired_diff(a_rows, b_rows)` 按 `label` 求交集，逐段算 `a.ret - b.ret`（main 里
+`a` = 本次跑出来的行、`b` = `--compare` 读进来的行）。只有一边有的 label（或
+该边是失败行/缺 ret）不参与差分，只计入 `skipped`；`positive_ratio = 差值 > 0
+的段数 / n`。判读方式：均值差的方向要和 `positive_ratio` 一致，且 `mean_diff`
+明显大于 `sd_diff / sqrt(n)` 才值得当结论。
+
+退出码
+------
+0 正常跑完（含个别/全部段失败）；2 参数、代码清单或输出/对照文件错误
+（stderr 一行「错误：...」）。
+
+用法
+----
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --start 2023-01-01 --end 2026-11-01 ^
+        --segment-months 6 --step-months 3 ^
+        --risk-override intraday_stops=true --label stops_on ^
+        --out /app/data/wf_stops_on.jsonl
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --out /app/data/wf_off.jsonl
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --out /app/data/wf_on.jsonl ^
+        --compare /app/data/wf_off.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import statistics
+import sys
+import time
+from datetime import date, datetime
+
+# 模块级 import 是刻意的：测试契约要求
+# `patch("backend.scripts.backtest_walk_forward.BacktestEngine")` 能替换构造点。
+from backend.engine.backtest import BacktestEngine
+
+# 复用 A/B 脚本的口径与工具，不复制实现：
+#   - `parse_risk_overrides` 是 --risk-override 的唯一解析器（本脚本不重写）；
+#   - `build_record` 负责引擎返回值归一（status 校验、max_dd 回落、NaN→None）；
+#   - `_load_codes` / `_same_path` / `_ensure_parent` / `_default_log_path` /
+#     `_write_log` / `_text` / `_as_float` / `_as_int` / `_validate_numbers`
+#     是同一套文件与格式化约定，抄一份只会让两边慢慢漂移。
+from backend.scripts.backtest_regime_ab import (
+    MODE_FLAGS,
+    MODES,
+    SELECTION_RANKS,
+    RegimeAbError,
+    _CONFIG_LEVEL_KEYS,
+    _as_float,
+    _as_int,
+    _default_log_path,
+    _ensure_parent,
+    _load_codes,
+    _same_path,
+    _text,
+    _validate_numbers,
+    _write_log,
+    build_record,
+    parse_risk_overrides,
+)
+
+DEFAULT_START = "2023-01-01"
+DEFAULT_END = "2026-11-01"
+DEFAULT_SEGMENT_MONTHS = 6
+DEFAULT_STEP_MONTHS = 3
+DEFAULT_CASH = 5600.0
+DEFAULT_TOP_N = 3
+DEFAULT_MAX_STOCKS = 5
+DEFAULT_MODES = "off"
+DEFAULT_SELECTION_RANK = "score"
+
+#: 一段至少要有 60 个自然日才进样本：再短的话样本里可能只有两三个交易日，
+#: 「这一段的收益」就退化成「某一天恰好买了什么」，不是窗口读数。
+MIN_SEGMENT_DAYS = 60
+
+#: 错误文本截断长度（与 A/B 脚本同口径）：太长会把 JSON 行撑爆。
+ERROR_LIMIT = 300
+
+TASK_PREFIX = "walk"
+
+#: 汇总表列。`sd` 是**样本标准差（n-1）**，与 `backtest_seed_band` 的 `ret_sd`
+#: 同口径：这里把每个窗口当同分布的一次抽样，用 n-1 才是无偏估计。单样本没有
+#: 离散度，`sd` 记 None（表里写 `-`），不是 0。
+SUMMARY_HEADERS = ("n", "ret_mean", "ret_sd", "ret_min", "ret_max",
+                   "win_rate", "errors")
+
+#: 配对差分表列。`skipped` = 并集里没能配成对的 label 数（只有一边、或该边
+#: 是失败行/缺 ret）；`positive_ratio` 是差值 > 0 的段数占比。
+DIFF_HEADERS = ("n", "mean_diff", "sd_diff", "positive_ratio",
+                "worst_diff", "best_diff", "skipped")
+
+#: `--risk-override` 里属于顶层配置的键 → 本脚本里的正确写法。前四项与 A/B
+#: 脚本的提示不同（它按窗口名，这里按滚动区间），所以复制一份再覆盖。
+_CONFIG_LEVEL_HINTS = dict(_CONFIG_LEVEL_KEYS)
+_CONFIG_LEVEL_HINTS.update({
+    "start_date": "--start / --segment-months / --step-months",
+    "end_date": "--end",
+    "selection_random_seed": "--selection-seed",
+    "market_regime": "--modes on",
+})
+
+
+class WalkForwardError(Exception):
+    """参数/输入错误（rc 2）：区间、段长、步长、日期格式、对照文件不可读。"""
+
+
+# ── 纯函数：日期与窗口生成 ──────────────────────────────────────────────────
+
+def parse_date(value, name: str = "date") -> date:
+    """把 `YYYY-MM-DD` / `date` / `datetime` 统一成 `date`；非法值抛错。
+
+    接受 `date` 对象是给单测和程序化调用留的口子（`generate_segments` 内部就
+    一直传 `date`），CLI 走字符串。
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = _text(value)
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise WalkForwardError(
+            f"{name} 只认 YYYY-MM-DD，收到 {value!r}") from None
+
+
+def add_months(day: date, months: int) -> date:
+    """加 N 个月，**按月末对齐**：1-31 + 1 月 → 2-28（闰年 2-29）。
+
+    不能用 `timedelta(days=30*N)`：月份长度不等会让每一段的边界慢慢漂移，
+    重叠窗口就失去「同一个日历锚点」的意义。这里先把 (年, 月) 折成月序号相加，
+    再把「日」夹到目标月的最后一天 —— 这就是 `dateutil.relativedelta` 的行为，
+    只是不为此多引一个依赖。
+    """
+    index = day.year * 12 + (day.month - 1) + int(months)
+    year, month = divmod(index, 12)
+    month += 1
+    if not 1 <= year <= 9999:
+        raise WalkForwardError(
+            f"{day.isoformat()} 加 {months} 个月后超出可表示范围")
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def _warn(sink, message: str) -> None:
+    """warning 出口：给了回调就交给它（main 用它同时写 stderr 和日志），
+    否则打到 stderr。绝不让一条 warning 中断窗口生成。"""
+    if sink is not None:
+        sink(message)
+        return
+    print(f"warning：{message}", file=sys.stderr)
+
+
+def generate_segments(start, end, segment_months: int = DEFAULT_SEGMENT_MONTHS,
+                      step_months: int = DEFAULT_STEP_MONTHS,
+                      *, on_warning=None) -> list[dict]:
+    """生成滚动窗口序列；参数非法抛 `WalkForwardError`。
+
+    - 起点每 `step_months` 前进一次，段尾 = 起点 + `segment_months`；
+    - 段尾超过 `end` 截断到 `end`（末段可以短于段长）；
+    - 段长 < `MIN_SEGMENT_DAYS` 的残段跳过并 warning（不塞进分布）；
+    - 起点正好等于 `end` 的那一段长度为 0，直接不生成（它连残段都不是）；
+    - `label` 是 `起点_终点`，也是 `--compare` 配对用的键，**不要改名**。
+
+    终止性：`step_months ≥ 1` 保证每次至少前进 28 天，循环必然结束。
+    """
+    first = parse_date(start, "--start")
+    last = parse_date(end, "--end")
+    try:
+        segment = int(segment_months)
+        step = int(step_months)
+    except (TypeError, ValueError):
+        raise WalkForwardError(
+            f"--segment-months / --step-months 只认整数，收到 "
+            f"{segment_months!r} / {step_months!r}") from None
+    if segment < 1:
+        raise WalkForwardError(
+            f"segment_months 必须 ≥ 1（--segment-months），收到 {segment_months!r}")
+    if step < 1:
+        raise WalkForwardError(
+            f"step_months 必须 ≥ 1（--step-months），收到 {step_months!r}")
+    if first > last:
+        raise WalkForwardError(
+            f"--start（{first.isoformat()}）不能晚于 --end（{last.isoformat()}）")
+
+    segments: list[dict] = []
+    cursor = first
+    # 严格小于：`cursor == last` 时这一段长度是 0 天，永远到不了 60 天，它根本
+    # 不是一个「段」。用 `<` 而不是 `<=`，可以让每个非空区间末尾都不多冒一条
+    # 「0 个自然日」的假 warning（真·残段仍然会 warning，见下）。
+    while cursor < last:
+        stop = add_months(cursor, segment)
+        if stop > last:
+            stop = last
+        days = (stop - cursor).days
+        label = f"{cursor.isoformat()}_{stop.isoformat()}"
+        if days < MIN_SEGMENT_DAYS:
+            _warn(on_warning,
+                  f"跳过 {label}：只有 {days} 个自然日（< {MIN_SEGMENT_DAYS}）")
+        else:
+            segments.append({"label": label,
+                             "start": cursor.isoformat(),
+                             "end": stop.isoformat()})
+        cursor = add_months(cursor, step)
+    return segments
+
+
+# ── 纯函数：配置与逐段记录 ──────────────────────────────────────────────────
+
+def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
+                   top_n: int = DEFAULT_TOP_N,
+                   max_stocks: int = DEFAULT_MAX_STOCKS,
+                   extra_risk: dict | None = None,
+                   mode: str = DEFAULT_MODES,
+                   selection_rank: str = DEFAULT_SELECTION_RANK,
+                   selection_seed: int | None = None) -> dict:
+    """拼一段的引擎配置（纯函数，单测直接调）。
+
+    字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
+    该段而非固定窗口表，所以不能直接调 `build_config`（它只认 y1a/y2/y3/ytd）。
+
+    显式落 `market_regime`（off=False / on=True）与 `prefetch_write=False`：
+    实验配置必须自证，不能靠「键缺失 = 关闭」这种隐式约定。
+    `selection_seed` 只在给了非 None 时落键 —— 「random 但没有合法 seed」的退化
+    要由引擎自己记录，脚本不替它编种子。
+    """
+    key = _text(mode).lower()
+    if key not in MODE_FLAGS:
+        raise RegimeAbError(f"未知模式 {mode!r}（可选：{'/'.join(MODES)}）")
+    rank = _text(selection_rank).strip().lower() or DEFAULT_SELECTION_RANK
+    if rank not in SELECTION_RANKS:
+        raise RegimeAbError(
+            f"未知排序口径 {selection_rank!r}（可选：{'/'.join(SELECTION_RANKS)}）")
+    seed: int | None = None
+    if selection_seed is not None:
+        if (not isinstance(selection_seed, int) or isinstance(selection_seed, bool)
+                or selection_seed < 0):
+            raise RegimeAbError(
+                f"selection_seed 必须是非负整数，收到 {selection_seed!r}")
+        seed = int(selection_seed)
+
+    risk_overrides = {"max_stocks": int(max_stocks)}
+    # 额外开关并进来；`max_stocks` 若在 extra 里重复出现，以 --risk-override 为准
+    # （显式覆盖优先，与 A/B 脚本一致）。
+    for key_name, value in (extra_risk or {}).items():
+        name = str(key_name)
+        if name in _CONFIG_LEVEL_HINTS:
+            raise RegimeAbError(
+                f"--risk-override 不接受顶层配置键 {name!r}（应改用 "
+                f"{_CONFIG_LEVEL_HINTS[name]}）；放进 risk_overrides 引擎不会读，"
+                "整批回测会静默跑成不含该开关的对照")
+        risk_overrides[name] = value
+
+    config = {
+        "start_date": parse_date(start, "段起点").isoformat(),
+        "end_date": parse_date(end, "段终点").isoformat(),
+        "initial_cash": float(cash),
+        "top_n": int(top_n),
+        "universe": [str(code) for code in (codes or ())],
+        "risk_overrides": risk_overrides,
+        "prefetch_write": False,
+        "market_regime": bool(MODE_FLAGS[key]),
+        "selection_rank": rank,
+    }
+    if seed is not None:
+        config["selection_random_seed"] = seed
+    return config
+
+
+def _literal(value) -> str:
+    """label 里的值写法：bool 小写（`true`/`false`），其余 `str`。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def default_label(selection_rank: str = DEFAULT_SELECTION_RANK,
+                  extra_risk: dict | None = None, *,
+                  max_stocks: int = DEFAULT_MAX_STOCKS) -> str:
+    """`--label` 的默认值：`排序口径|风控摘要`（键排序，两次跑可逐字对比）。
+
+    例：`score|intraday_stops=true,max_stocks=5`。它不是配对键（配对用窗口
+    `label`），只是让人在 JSONL 与日志里一眼看出这份产物是哪个配置。
+    """
+    rank = _text(selection_rank).strip().lower() or DEFAULT_SELECTION_RANK
+    risk = {"max_stocks": int(max_stocks)}
+    risk.update({str(key): value for key, value in (extra_risk or {}).items()})
+    pairs = ",".join(f"{key}={_literal(risk[key])}" for key in sorted(risk))
+    return f"{rank}|{pairs}" if pairs else rank
+
+
+def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
+                 top_n: int = DEFAULT_TOP_N,
+                 max_stocks: int = DEFAULT_MAX_STOCKS,
+                 extra_risk: dict | None = None,
+                 mode: str = DEFAULT_MODES,
+                 selection_rank: str = DEFAULT_SELECTION_RANK,
+                 selection_seed: int | None = None,
+                 config_label: str = "", runner=None,
+                 on_record=None) -> list[dict]:
+    """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
+
+    `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
+    单段异常只坏这一条（错误文本截到 `ERROR_LIMIT`），**不中断整批**，与 A/B、
+    种子带同一条跑批契约。失败行只有 label/error 两个键：它没有读数，不该被
+    汇总或差分当成一个 0。
+    """
+    tag = config_label or default_label(selection_rank, extra_risk,
+                                        max_stocks=max_stocks)
+    run = runner or (lambda config, task_id: BacktestEngine(config).run(task_id))
+    records: list[dict] = []
+    for segment in segments:
+        label = segment["label"]
+        config = segment_config(
+            codes, segment["start"], segment["end"], cash=cash, top_n=top_n,
+            max_stocks=max_stocks, extra_risk=extra_risk, mode=mode,
+            selection_rank=selection_rank, selection_seed=selection_seed)
+        started = time.perf_counter()
+        try:
+            result = run(config, f"{TASK_PREFIX}-{label}")
+            base = build_record(label, mode, result,
+                                time.perf_counter() - started)
+            record = {
+                "label": label,
+                "start": segment["start"],
+                "end": segment["end"],
+                "sec": base["sec"],
+                "ret": base["ret"],
+                "dd": base["dd"],
+                "trades": base["trades"],
+                "sharpe": base["sharpe"],
+                "bars_missing": base["bars_missing"],
+                "config_label": tag,
+            }
+        except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
+            record = {"label": label, "error": str(exc)[:ERROR_LIMIT]}
+        records.append(record)
+        if on_record is not None:
+            on_record(record)
+    return records
+
+
+# ── 纯函数：汇总与配对差分 ──────────────────────────────────────────────────
+
+def summarize(rows) -> dict:
+    """汇总 `ret` 分布：`n / mean / sd / min / max / win_rate`（外加 errors）。
+
+    - 只统计**没有** `error` 且 `ret` 可转成有限数的行（失败段、NaN 行不进样本）；
+    - `sd` 是**样本标准差（n-1）**，与 `backtest_seed_band` 的 `ret_sd` 同口径；
+      单样本（n=1）没有离散度 → None，不是 0；
+    - `win_rate` = `ret > 0` 的段数 / n，是 0~1 的**比例**（表里再乘 100 显示）；
+    - n=0 时所有统计量都是 None（不除零、不编 0），`errors` 照常计数。
+    """
+    rets: list[float] = []
+    errors = 0
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        if "error" in row:
+            errors += 1
+            continue
+        ret = _as_float(row.get("ret"))
+        if ret is None:
+            continue
+        rets.append(ret)
+    n = len(rets)
+    return {
+        "n": n,
+        "mean": round(statistics.mean(rets), 2) if n else None,
+        "sd": round(statistics.stdev(rets), 2) if n > 1 else None,
+        "min": round(min(rets), 2) if n else None,
+        "max": round(max(rets), 2) if n else None,
+        "win_rate": round(sum(1 for ret in rets if ret > 0) / n, 4) if n else None,
+        "errors": errors,
+    }
+
+
+def _ret_by_label(rows) -> dict[str, float]:
+    """`label → ret` 表；失败行、缺 label、ret 非有限数一律不进表。
+
+    同一 label 重复出现时以**最后一条**为准（正常产物里 label 唯一，这里只是
+    不让手写的对照文件把整次比对炸掉）。
+    """
+    table: dict[str, float] = {}
+    for row in rows or ():
+        if not isinstance(row, dict) or "error" in row:
+            continue
+        label = _text(row.get("label"))
+        ret = _as_float(row.get("ret"))
+        if not label or ret is None:
+            continue
+        table[label] = ret
+    return table
+
+
+def paired_diff(a_rows, b_rows) -> dict:
+    """按 `label` 配对算 `a.ret - b.ret` 的分布。
+
+    返回 `n / mean_diff / sd_diff / positive_ratio / worst_diff / best_diff /
+    skipped`：
+
+    - `n` = 两侧都有可用 ret 的 label 数；`skipped` = 并集里没配成对的 label 数
+      （只有一边、或该边是失败行/缺 ret）—— 单边段不参与差分，但也别静默消失；
+    - `sd_diff` 同样是样本标准差（n-1），n=1 时 None；
+    - `positive_ratio` = `差值 > 0` 的段数 / n（**不含**差值为 0 的段）；
+    - n=0 时除 `skipped`/`n` 外全是 None，不抛、不除零。
+    """
+    left = _ret_by_label(a_rows)
+    right = _ret_by_label(b_rows)
+    labels = [label for label in left if label in right]
+    diffs = [left[label] - right[label] for label in labels]
+    n = len(diffs)
+    unpaired = len(set(left) | set(right)) - n
+    return {
+        "n": n,
+        "mean_diff": round(statistics.mean(diffs), 2) if n else None,
+        "sd_diff": round(statistics.stdev(diffs), 2) if n > 1 else None,
+        "positive_ratio": (round(sum(1 for diff in diffs if diff > 0) / n, 4)
+                           if n else None),
+        "worst_diff": round(min(diffs), 2) if n else None,
+        "best_diff": round(max(diffs), 2) if n else None,
+        "skipped": unpaired,
+    }
+
+
+# ── 纯函数：定宽表 ──────────────────────────────────────────────────────────
+
+def _fmt_num(value) -> str:
+    """带符号两位小数（收益/σ/差值都读成正负百分数）；缺值写 `-`。"""
+    number = _as_float(value)
+    return "-" if number is None else f"{number:+.2f}"
+
+
+def _fmt_rate(value) -> str:
+    """0~1 的比例 → `75.0%`；缺值写 `-`。"""
+    number = _as_float(value)
+    return "-" if number is None else f"{number * 100:.1f}%"
+
+
+def _fmt_count(value) -> str:
+    number = _as_int(value)
+    return "-" if number is None else str(number)
+
+
+def _render_table(headers, rows) -> str:
+    """定宽表：表头 + 虚线 + 数据行，**全数字列右对齐**（与 A/B 汇总表同读法）。"""
+    rows = [tuple(str(cell) for cell in row) for row in rows]
+    widths = [
+        max([len(headers[index])] + [len(row[index]) for row in rows])
+        for index in range(len(headers))
+    ]
+    lines = []
+    for index, row in enumerate([headers, *rows]):
+        cells = [cell.rjust(widths[i]) for i, cell in enumerate(row)]
+        lines.append("  ".join(cells).rstrip())
+        if index == 0:
+            lines.append("  ".join("-" * width for width in widths))
+    return "\n".join(lines)
+
+
+def format_summary(summary) -> str:
+    """把 `summarize` 的结果排成一行定宽表（缺值列写 `-`，n=0 也不炸）。"""
+    summary = summary or {}
+    row = (
+        _fmt_count(summary.get("n")),
+        _fmt_num(summary.get("mean")),
+        _fmt_num(summary.get("sd")),
+        _fmt_num(summary.get("min")),
+        _fmt_num(summary.get("max")),
+        _fmt_rate(summary.get("win_rate")),
+        _fmt_count(summary.get("errors")),
+    )
+    return _render_table(SUMMARY_HEADERS, [row])
+
+
+def format_paired_diff(diff, *, title: str | None = None) -> str:
+    """把 `paired_diff` 的结果排成定宽表；`title` 非空时作为首行。"""
+    diff = diff or {}
+    row = (
+        _fmt_count(diff.get("n")),
+        _fmt_num(diff.get("mean_diff")),
+        _fmt_num(diff.get("sd_diff")),
+        _fmt_rate(diff.get("positive_ratio")),
+        _fmt_num(diff.get("worst_diff")),
+        _fmt_num(diff.get("best_diff")),
+        _fmt_count(diff.get("skipped")),
+    )
+    table = _render_table(DIFF_HEADERS, [row])
+    return f"{title}\n{table}" if title else table
+
+
+# ── 文件与 CLI ──────────────────────────────────────────────────────────────
+
+def load_rows(path: str) -> list[dict]:
+    """读一份 walk-forward JSONL；读不了/坏行抛 `WalkForwardError`（带行号）。
+
+    只认「一行一个 JSON 对象」：空行跳过，其他形状直接报错 —— 拿错文件（比如
+    把 A/B 的 `.json` 数组喂进来）时，人需要看到的是「第 1 行不是 JSON 对象」，
+    而不是一条静默的空配对结果。
+    """
+    rows: list[dict] = []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise WalkForwardError(
+                        f"--compare {path} 第 {number} 行不是合法 JSON：{exc}"
+                    ) from None
+                if not isinstance(row, dict):
+                    raise WalkForwardError(
+                        f"--compare {path} 第 {number} 行不是 JSON 对象")
+                rows.append(row)
+    except (OSError, UnicodeError) as exc:
+        raise WalkForwardError(f"读不了 --compare {path}：{exc}") from None
+    return rows
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.scripts.backtest_walk_forward",
+        description="滚动重叠窗口：按 --segment-months/--step-months 切窗，"
+                    "逐段跑回测，输出 ret 分布；给 --compare 时做逐段配对差分。",
+        epilog=("示例：python -m backend.scripts.backtest_walk_forward "
+                "--codes-file codes.txt --out wf.jsonl "
+                "--compare baseline.jsonl"),
+    )
+    parser.add_argument("--codes-file", dest="codes_file", required=True,
+                        metavar="PATH",
+                        help="代码清单：每行一个代码，跳过空行与 # 注释（必需）")
+    parser.add_argument("--start", default=DEFAULT_START, metavar="YYYY-MM-DD",
+                        help=f"滚动起点（默认 {DEFAULT_START}）")
+    parser.add_argument("--end", default=DEFAULT_END, metavar="YYYY-MM-DD",
+                        help=f"滚动终点，末段不会超过它（默认 {DEFAULT_END}）")
+    parser.add_argument("--segment-months", dest="segment_months", type=int,
+                        default=DEFAULT_SEGMENT_MONTHS, metavar="N",
+                        help=f"每段长度（月，默认 {DEFAULT_SEGMENT_MONTHS}）")
+    parser.add_argument("--step-months", dest="step_months", type=int,
+                        default=DEFAULT_STEP_MONTHS, metavar="N",
+                        help=(f"起点步长（月，默认 {DEFAULT_STEP_MONTHS}）；"
+                              "小于 --segment-months 即为重叠窗口"))
+    parser.add_argument("--cash", type=float, default=DEFAULT_CASH, metavar="N",
+                        help=f"初始资金（默认 {DEFAULT_CASH:g}）")
+    parser.add_argument("--top-n", dest="top_n", type=int, default=DEFAULT_TOP_N,
+                        metavar="N",
+                        help=f"每日最多买入只数（默认 {DEFAULT_TOP_N}）")
+    parser.add_argument("--max-stocks", dest="max_stocks", type=int,
+                        default=DEFAULT_MAX_STOCKS, metavar="N",
+                        help=("同时持仓上限，传给 risk_overrides.max_stocks"
+                              f"（默认 {DEFAULT_MAX_STOCKS}）"))
+    parser.add_argument("--modes", default=DEFAULT_MODES, choices=MODES,
+                        metavar="{off,on}",
+                        help="off=原口径，on=打开大盘闸门（同 A/B 脚本）")
+    parser.add_argument("--selection-rank", dest="selection_rank",
+                        default=DEFAULT_SELECTION_RANK, choices=SELECTION_RANKS,
+                        metavar="{score,reverse,random,rel20}",
+                        help=f"选股排序口径（默认 {DEFAULT_SELECTION_RANK}）")
+    parser.add_argument("--selection-seed", dest="selection_seed", type=int,
+                        default=None, metavar="N",
+                        help="随机排序的种子（只有 --selection-rank random 用得上）")
+    parser.add_argument("--risk-override", dest="risk_overrides",
+                        action="append", default=None, metavar="KEY=VALUE",
+                        help=("附加风控覆盖，可重复；如 --risk-override "
+                              "intraday_stops=true。值按字面量解析"
+                              "（true/false/int/float）"))
+    parser.add_argument("--out", required=True, metavar="PATH",
+                        help="JSONL 输出（一行一段，逐行 flush；必需）")
+    parser.add_argument("--log", default=None, metavar="PATH",
+                        help="运行日志，默认与 --out 同目录同名 .log")
+    parser.add_argument("--compare", default=None, metavar="PATH",
+                        help="另一份 walk-forward JSONL；给了就输出逐段配对差分")
+    parser.add_argument("--label", default=None, metavar="TEXT",
+                        help=("写进每行的配置标签，用于区分产物（默认用 "
+                              "`排序口径|风控摘要`）"))
+    return parser
+
+
+def _fail(message: str) -> int:
+    """致命错误：stderr 一行「错误：...」+ 退出码 2（不抛栈）。"""
+    print(f"错误：{message}", file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # argparse 已经打过 usage/错误：--help 是 0，缺值/类型错是 2。
+        # 转成返回值，main(argv) 的契约始终是「返回 int」。
+        return 0 if not exc.code else 2
+
+    try:
+        extra_risk = parse_risk_overrides(args.risk_overrides)
+    except RegimeAbError as exc:
+        return _fail(str(exc))
+    # 顶层配置键放进 risk_overrides 是昂贵的静默空转（引擎根本不读），
+    # 在跑第一段之前就挡住，别拿几十段回测换一个「读数和没加开关逐位相同」。
+    for name in extra_risk:
+        if name in _CONFIG_LEVEL_HINTS:
+            return _fail(
+                f"--risk-override 不接受顶层配置键 {name!r}（应改用 "
+                f"{_CONFIG_LEVEL_HINTS[name]}）；放进 risk_overrides 引擎不会读，"
+                "整批回测会静默跑成不含该开关的对照")
+
+    problem = _validate_numbers(args)
+    if problem is not None:
+        return _fail(problem)
+    if args.selection_seed is not None and args.selection_seed < 0:
+        return _fail(f"--selection-seed 必须 ≥ 0，收到 {args.selection_seed}")
+
+    warnings: list[str] = []
+
+    def _warn_sink(message: str) -> None:
+        warnings.append(message)
+        print(f"warning：{message}", file=sys.stderr)
+
+    try:
+        segments = generate_segments(args.start, args.end, args.segment_months,
+                                     args.step_months, on_warning=_warn_sink)
+    except WalkForwardError as exc:
+        return _fail(str(exc))
+    if not segments:
+        return _fail(
+            f"在 {args.start}..{args.end} 里没有可用段"
+            f"（每段至少 {MIN_SEGMENT_DAYS} 个自然日）")
+
+    codes_path = _text(args.codes_file)
+    if not codes_path:
+        return _fail("--codes-file 不能为空")
+    out_path = _text(args.out)
+    if not out_path:
+        return _fail("--out 不能为空")
+    log_path = _text(args.log) or _default_log_path(out_path)
+    compare_path = _text(args.compare)
+
+    if _same_path(out_path, log_path):
+        return _fail(f"--out 与 --log 不能是同一个文件：{out_path}")
+    if _same_path(out_path, codes_path) or _same_path(log_path, codes_path):
+        return _fail(f"产物不能与 --codes-file 是同一个文件：{codes_path}")
+    if compare_path:
+        if _same_path(compare_path, out_path):
+            return _fail(f"--compare 不能与 --out 是同一个文件：{compare_path}")
+        if _same_path(compare_path, log_path):
+            return _fail(f"--compare 不能与 --log 是同一个文件：{compare_path}")
+
+    try:
+        codes = _load_codes(codes_path)
+    except RegimeAbError as exc:
+        return _fail(str(exc))
+    if not codes:
+        return _fail(f"--codes-file {codes_path} 里没有可用代码")
+
+    # 对照文件必须在以 "w" 打开 --out 之前读完：否则手滑把 --compare 指到
+    # --out（路径不同但指向同一文件）时，会先把自己的基线清空再报读不到。
+    compare_rows: list[dict] | None = None
+    if compare_path:
+        try:
+            compare_rows = load_rows(compare_path)
+        except WalkForwardError as exc:
+            return _fail(str(exc))
+
+    config_label = _text(args.label) or default_label(
+        args.selection_rank, extra_risk, max_stocks=args.max_stocks)
+
+    try:
+        _ensure_parent(out_path)
+        _ensure_parent(log_path)
+        out_fh = open(out_path, "w", encoding="utf-8", newline="\n")
+        try:
+            log_fh = open(log_path, "w", encoding="utf-8", newline="\n")
+        except OSError:
+            out_fh.close()
+            raise
+    except OSError as exc:
+        return _fail(f"打不开输出文件（--out {out_path} / --log {log_path}）：{exc}")
+
+    records: list[dict] = []
+
+    def _emit(record: dict) -> None:
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        # 先落盘再 stdout：stdout 管道断了也不丢这一条；两边都立刻 flush。
+        out_fh.write(line + "\n")
+        out_fh.flush()
+        print(line, flush=True)
+        _write_log(log_fh, f"[{record.get('label')}] {line}")
+
+    with out_fh, log_fh:
+        try:
+            _write_log(
+                log_fh,
+                f"开始 segments={len(segments)} start={args.start} "
+                f"end={args.end} segment_months={args.segment_months} "
+                f"step_months={args.step_months} codes={len(codes)} "
+                f"cash={args.cash:g} top_n={args.top_n} "
+                f"max_stocks={args.max_stocks} mode={args.modes} "
+                f"selection_rank={args.selection_rank} "
+                f"selection_seed={args.selection_seed} "
+                f"label={config_label} "
+                f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
+                f"out={out_path} "
+                f"compare={compare_path or '-'}")
+            for message in warnings:
+                _write_log(log_fh, f"warning：{message}")
+
+            records = run_segments(
+                codes, segments, cash=args.cash, top_n=args.top_n,
+                max_stocks=args.max_stocks, extra_risk=extra_risk,
+                mode=args.modes, selection_rank=args.selection_rank,
+                selection_seed=args.selection_seed,
+                config_label=config_label, on_record=_emit)
+
+            summary = summarize(records)
+            table = format_summary(summary)
+            print(table, flush=True)
+            for line in table.splitlines():
+                _write_log(log_fh, line)
+
+            if compare_rows is not None:
+                diff = paired_diff(records, compare_rows)
+                diff_table = format_paired_diff(
+                    diff,
+                    title=(f"配对差分（本次 {config_label} − 基线 {compare_path}；"
+                           "按窗口 label 取交集，正值 = 本次更好）"))
+                print(diff_table, flush=True)
+                for line in diff_table.splitlines():
+                    _write_log(log_fh, line)
+
+            failures = sum(1 for record in records if "error" in record)
+            _write_log(
+                log_fh,
+                f"结束：成功 {len(records) - failures} 失败 {failures} "
+                f"segments={len(segments)}")
+        except OSError as exc:
+            return _fail(f"写输出文件失败（{out_path} / {log_path}）：{exc}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
