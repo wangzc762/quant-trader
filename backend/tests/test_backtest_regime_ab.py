@@ -1,0 +1,271 @@
+"""`backend.scripts.backtest_regime_ab` 的单元测试：只验契约，不跑真回测。
+
+真回测要读 Mongo/K 线、跑四个窗口，单测既慢又依赖生产数据；这里按仓库既有
+做法 patch 掉 `BacktestEngine`，让 `run()` 返回构造好的 metrics，专注验证脚本
+自己的责任：
+  - 两窗口 × 两模式是否产出 4 条固定字段的 JSON 行、stdout 是否同步、
+    汇总是否以 `DONE 4` 收尾；
+  - 单个窗口抛异常时是否只坏一条、其余照跑、退出码仍为 0、汇总里有失败数；
+  - 未知窗口 / 代码文件不存在是否在跑回测之前就以非 0 退出，且 stderr 说清原因；
+  - `max_drawdown` 回落、`market_regime` 缺失记 None 这些引擎兼容分支。
+
+测试用 `tempfile.mkdtemp` 隔离产物，`redirect_stdout/redirect_stderr` 捕获
+CLI 输出，避免污染真实 `/app/data`。
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from backend.scripts import backtest_regime_ab as ab
+
+
+def _metrics(**overrides) -> dict:
+    """构造一份引擎口径的 metrics；overrides 用来模拟缺键/替代键。"""
+    metrics = {
+        "total_return": 12.5,
+        "benchmark_return": 4.0,
+        "excess_return": 8.5,
+        "max_drawdown": -6.25,
+        "sharpe": 1.5,
+        "total_trades": 20,
+        "skipped_no_data": 2,
+        "exit_reasons": {"take_profit": 7},
+        "data_snapshot": {
+            "max_updated_at": "2026-10-31T15:00:00",
+            "docs": 500,
+            "mixed": False,
+            "codes": 50,
+        },
+        "market_regime": {
+            "enabled": True,
+            "regime_days": {"进攻": 0, "中性": 30, "防御": 90, "未知": 0},
+            "blocked_buys": 8,
+            "scaled_buys": 3,
+            "regime_errors": 0,
+        },
+    }
+    metrics.update(overrides)
+    return metrics
+
+
+class RegimeAbTestCase(unittest.TestCase):
+    """公共夹具：临时目录、代码清单、CLI 调用与产物读取。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="regime_ab_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.codes_path = os.path.join(self.tmp, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8") as handle:
+            handle.write("# 测试代码清单\n000001\n600519\n\n")
+        # 故意多一层目录：顺便验证脚本会创建父目录。
+        self.out_path = os.path.join(self.tmp, "out", "regime_ab.json")
+        self.log_path = os.path.join(self.tmp, "out", "regime_ab.log")
+
+    def _run(self, argv: list[str]):
+        """在重定向的 stdout/stderr 里跑一次 main，返回 (rc, stdout, stderr)。"""
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ab.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _records(self) -> list[dict]:
+        with open(self.out_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+
+class HappyPathTest(RegimeAbTestCase):
+    def test_two_windows_two_modes_write_four_records(self) -> None:
+        """正常路径：4 条记录、字段齐全、配置正确、DONE 4、退出码 0。"""
+        with mock.patch(
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+            off_metrics = _metrics()
+            off_metrics.pop("market_regime")       # off 模式引擎不挂闸门键
+            engine_cls.return_value.run.side_effect = [
+                {"status": "done", "metrics": off_metrics},
+                {"status": "done", "metrics": _metrics()},
+                {"status": "done", "metrics": off_metrics},
+                {"status": "done", "metrics": _metrics()},
+            ]
+            code, stdout, stderr = self._run([
+                "--codes-file", self.codes_path,
+                "--windows", "y1a,y2",
+                "--modes", "off,on",
+                "--out", self.out_path,
+                "--log", self.log_path,
+            ])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+
+        records = self._records()
+        self.assertEqual(len(records), 4)
+        self.assertEqual(
+            [(record["win"], record["mode"]) for record in records],
+            [("y1a", "off"), ("y1a", "on"), ("y2", "off"), ("y2", "on")])
+        for record in records:
+            self.assertEqual(tuple(record), ab.RECORD_KEYS)
+            self.assertIsInstance(record["sec"], float)
+            self.assertGreaterEqual(record["sec"], 0.0)
+
+        first = records[0]
+        self.assertEqual(first["ret"], 12.5)
+        self.assertEqual(first["bench"], 4.0)
+        self.assertEqual(first["excess"], 8.5)
+        self.assertEqual(first["dd"], -6.25)
+        self.assertEqual(first["sharpe"], 1.5)
+        self.assertEqual(first["trades"], 20)
+        self.assertEqual(first["skip_data"], 2)
+        self.assertEqual(first["exits"], {"take_profit": 7})
+        self.assertIsNone(first["regime"])          # off 模式没有闸门快照
+        self.assertEqual(records[1]["regime"], {
+            "enabled": True,
+            "regime_days": {"进攻": 0, "中性": 30, "防御": 90, "未知": 0},
+            "blocked_buys": 8,
+            "scaled_buys": 3,
+            "regime_errors": 0,
+        })
+        self.assertEqual(records[1]["regime"]["regime_days"]["防御"], 90)
+        self.assertEqual(first["snapshot"], {
+            "max_updated_at": "2026-10-31T15:00:00",
+            "docs": 500,
+            "mixed": False,
+        })
+
+        # 四条配置都要显式带 market_regime，且 off/on 只差这一个开关。
+        configs = [call.args[0] for call in engine_cls.call_args_list]
+        self.assertEqual(len(configs), 4)
+        self.assertEqual([config["market_regime"] for config in configs],
+                         [False, True, False, True])
+        for config in configs:
+            self.assertFalse(config["prefetch_write"])
+            self.assertEqual(config["risk_overrides"], {"max_stocks": 5})
+            self.assertEqual(config["top_n"], 3)
+            self.assertEqual(config["initial_cash"], 100000.0)
+            self.assertEqual(config["universe"], ["000001", "600519"])
+        self.assertEqual(configs[0]["start_date"], "2023-11-01")
+        self.assertEqual(configs[0]["end_date"], "2024-10-31")
+        self.assertEqual(configs[2]["start_date"], "2024-11-01")
+        self.assertEqual(configs[2]["end_date"], "2025-10-31")
+
+        # stdout 前四行是 JSON，且与落盘逐字一致；末行是 DONE。
+        lines = stdout.splitlines()
+        json_lines = [json.loads(line) for line in lines if line.startswith("{")]
+        self.assertEqual(json_lines, records)
+        self.assertEqual(lines[-1], "DONE 4")
+        self.assertNotIn("失败", stdout)
+
+        with open(self.log_path, encoding="utf-8") as handle:
+            log_text = handle.read()
+        self.assertIn("DONE 4", log_text)
+        self.assertIn("windows=y1a,y2", log_text)
+
+
+class ErrorToleranceTest(RegimeAbTestCase):
+    def test_window_error_is_recorded_and_rest_continue(self) -> None:
+        """单窗口异常只坏一条；其余照跑；rc 0；汇总有失败数、DONE 4。"""
+        with mock.patch(
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                RuntimeError("x" * 400),          # y1a/off 炸
+                {"metrics": _metrics()},          # y1a/on
+                {"metrics": _metrics()},          # y2/off
+                {"metrics": _metrics(market_regime=None)},  # y2/on：闸门未上线
+            ]
+            code, stdout, stderr = self._run([
+                "--codes-file", self.codes_path,
+                "--windows", "y1a,y2",
+                "--modes", "off,on",
+                "--out", self.out_path,
+            ])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        records = self._records()
+        self.assertEqual(len(records), 4)
+        self.assertEqual(records[0], {
+            "win": "y1a", "mode": "off", "error": "x" * ab.ERROR_LIMIT})
+        self.assertNotIn("ret", records[0])
+        for record in records[1:]:
+            self.assertIn("ret", record)
+            self.assertNotIn("error", record)
+        # 引擎还没带 market_regime 时记 None，而不是伪造 0。
+        self.assertIsNone(records[3]["regime"])
+
+        self.assertEqual(stdout.splitlines()[-1], "DONE 4")
+        self.assertIn("失败 1：y1a/off", stdout)
+        self.assertEqual(engine_cls.return_value.run.call_count, 4)
+
+        # 未给 --log：默认与 --out 同目录同名 .log。
+        self.assertTrue(os.path.exists(self.log_path))
+        with open(self.log_path, encoding="utf-8") as handle:
+            self.assertIn("DONE 4", handle.read())
+
+
+class ArgumentErrorTest(RegimeAbTestCase):
+    def test_unknown_window_exits_before_running(self) -> None:
+        """未知窗口：非 0、stderr 指出窗口名、不构造引擎、不产出文件。"""
+        with mock.patch(
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+            code, stdout, stderr = self._run([
+                "--codes-file", self.codes_path,
+                "--windows", "bogus",
+                "--out", self.out_path,
+            ])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("未知窗口", stderr)
+        self.assertIn("bogus", stderr)
+        engine_cls.assert_not_called()
+        self.assertFalse(os.path.exists(self.out_path))
+
+    def test_missing_codes_file_exits_before_running(self) -> None:
+        """代码清单不存在：非 0、stderr 带路径、不构造引擎、不产出文件。"""
+        missing = os.path.join(self.tmp, "does-not-exist.txt")
+        with mock.patch(
+                "backend.scripts.backtest_regime_ab.BacktestEngine") as engine_cls:
+            code, stdout, stderr = self._run([
+                "--codes-file", missing,
+                "--out", self.out_path,
+            ])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("读不了 --codes-file", stderr)
+        self.assertIn(missing, stderr)
+        engine_cls.assert_not_called()
+        self.assertFalse(os.path.exists(self.out_path))
+
+
+class BuildRecordTest(unittest.TestCase):
+    def test_missing_regime_and_max_drawdown_fallback(self) -> None:
+        """`max_dd` 优先、否则读 `max_drawdown`；缺失的 regime/snapshot 记 None。"""
+        record = ab.build_record(
+            "y2", "on", {"metrics": {
+                "total_return": 1.0,
+                "max_drawdown": -2.0,
+                "total_trades": 3,
+            }}, 1.239)
+        self.assertEqual(record["dd"], -2.0)
+        self.assertEqual(record["sec"], 1.24)
+        self.assertEqual(record["trades"], 3)
+        self.assertIsNone(record["bench"])
+        self.assertIsNone(record["regime"])
+        self.assertIsNone(record["snapshot"])
+
+        preferred = ab.build_record(
+            "y2", "off", {"metrics": {
+                "max_dd": -3.0, "max_drawdown": -9.0}}, 0.1)
+        self.assertEqual(preferred["dd"], -3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

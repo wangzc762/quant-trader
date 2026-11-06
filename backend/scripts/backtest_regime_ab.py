@@ -1,0 +1,657 @@
+"""大盘闸门开/关的四窗口 A/B：把一次性实验口径固化成可复跑脚本。
+
+为什么需要它
+------------
+回测引擎的大盘闸门默认关闭（`config["market_regime"]` 缺省 False）：生产上防御
+档会拦截或缩减买入，而默认回测一路满仓选股。拿默认读数和生产对账，会同时出现
+两种偏差 —— 熊市窗口里「没有闸门」的策略多亏一截，读数偏悲观；牛市窗口里
+「有闸门」的生产可能踏空一段，回测读数又偏乐观。偏差方向随窗口翻转，单看某一
+窗口的绝对收益永远说不清是选股还是闸门造成的。
+
+本脚本把 2026-11 那次一次性实验（生产机 `/app/data/r23_rw.py`）的口径固化下来：
+固定四窗口 × 闸门 off/on，同一份代码清单、同一套资金/风控参数，逐条跑完整回测，
+逐条落一条 JSON。两个模式的差就是闸门在该窗口的净效果，且每个窗口都能单独对照。
+
+四窗口口径（照抄实验脚本，不要改）
+----------------------------------
+    y1a  2023-11-01 .. 2024-10-31
+    y2   2024-11-01 .. 2025-10-31
+    y3   2025-11-01 .. 2026-10-31
+    ytd  2026-01-05 .. 2026-10-31
+
+`on` 模式给 config 加 `"market_regime": True`；`off` 显式写 `False`，不依赖引擎
+默认值（引擎以后改默认也不会改变本脚本的 A/B 语义）。闸门指标从
+`metrics["market_regime"]` 读；旧引擎没有这个键时整份 `regime` 记 None，**不编
+零、不崩** —— 「这个版本还没有闸门」与「闸门一次都没拦截」是两件事。
+`regime_days` 是四桶 dict（进攻/中性/防御/未知，恒在且含 0），必须原样保留：
+压成一个总数会丢掉「闸门在哪一档生效」这个最关键的读数。
+
+只读
+----
+`prefetch_write=False` 显式落键（缺 K 线不联网补、不写库）；脚本只调用
+`BacktestEngine(config).run()`，不碰 `backtest_results` 的保存路径，也不调用任何
+save/insert/update。除 `--out` / `--log` 外不写文件。
+
+断点可观察
+----------
+每跑完一条先追加到 `--out` 并 flush，再 flush 一行 JSON 到 stdout；生产机跑批
+被杀时，已完成的行仍在文件里，`tail` 就能看到跑到哪一窗口。`--out` 是 **JSONL**
+（一行一条记录），不是一个大 JSON 数组：数组写到一半被杀会留下坏文件，逐行追加
+则任何时刻都是可读的部分结果。每次启动会重建 `--out` / `--log`，不做跨次续跑。
+
+容错
+----
+单个窗口抛异常只把该条记成 `{"win", "mode", "error": str(e)[:300]}` 并继续下一条；
+其余行照常产出。退出码仍是 0（这是跑批契约：读数全失败也完成了「跑一轮」这件事），
+失败数在汇总里显式给出：`DONE n` 的 n 是本次尝试的格数（含失败行），减去
+「失败 N」就是成功条数 —— 把 DONE 当批次完成哨兵，而不是成功计数。
+
+退出码
+------
+0 正常跑完（含个别/全部窗口失败）；2 参数、代码清单或输出文件错误（stderr 一行）。
+
+用法
+----
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_regime_ab ^
+        --codes-file /app/data/codes3y.txt --out /app/data/regime_ab.json
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_regime_ab ^
+        --codes-file codes.txt --windows y1a,y2 --modes off,on --cash 200000
+    tail -f /app/data/regime_ab.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime
+
+# 模块级 import 是刻意的：测试契约要求
+# `patch("backend.scripts.backtest_regime_ab.BacktestEngine")` 能替换构造点。
+# `backend.engine.backtest` 顶层只拉起 config/instrument_kind，不 import 行情库。
+from backend.engine.backtest import BacktestEngine
+from backend.scripts.backtest_pool import read_codes_file
+
+DEFAULT_CODES_FILE = "/app/data/codes3y.txt"
+DEFAULT_OUT = "/app/data/regime_ab.json"
+DEFAULT_CASH = 100_000.0
+DEFAULT_TOP_N = 3
+DEFAULT_MAX_STOCKS = 5
+DEFAULT_WINDOWS = "y1a,y2,y3,ytd"
+DEFAULT_MODES = "off,on"
+
+#: 固定窗口表（名字 → 起止日）。名字与日期都来自 `r23_rw.py`，改它等于改历史结论。
+WINDOWS = (
+    ("y1a", "2023-11-01", "2024-10-31"),
+    ("y2", "2024-11-01", "2025-10-31"),
+    ("y3", "2025-11-01", "2026-10-31"),
+    ("ytd", "2026-01-05", "2026-10-31"),
+)
+WINDOW_RANGES = {name: (start, end) for name, start, end in WINDOWS}
+WINDOW_NAMES = tuple(WINDOW_RANGES)
+
+#: 模式名 → 是否开启大盘闸门。`on` 是唯一会写 `market_regime=True` 的模式。
+MODES = ("off", "on")
+MODE_FLAGS = {"off": False, "on": True}
+
+#: 成功记录固定的 13 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
+RECORD_KEYS = (
+    "win", "mode", "sec", "ret", "bench", "excess", "dd", "sharpe",
+    "trades", "skip_data", "exits", "regime", "snapshot",
+)
+
+#: 引擎 `regime_days` 的四个桶，顺序与 `backend.engine.backtest._REGIME_BUCKETS`
+#: 一致。「未知」是真实档位（指数数据不足），不是「没算」；取档失败只进
+#: `regime_errors`，不落桶。
+REGIME_BUCKETS = ("进攻", "中性", "防御", "未知")
+
+#: 错误文本截断长度：太长会把 JSON 行撑爆，300 足够看出异常类型和首行信息。
+ERROR_LIMIT = 300
+
+#: 汇总表里错误列的可见宽度（完整错误仍在 JSON 行里）。
+SUMMARY_ERROR_LIMIT = 60
+
+TASK_PREFIX = "regime"
+
+#: 判断「返回值本身就是 metrics」的探针键：只在 `result` 没有 `metrics` 子对象时用。
+_METRIC_PROBE_KEYS = ("total_return", "total_trades", "sharpe", "max_drawdown",
+                      "max_dd")
+
+#: 汇总表的固定列；`atk/neu/def/unk` 是引擎 regime_days 的四个桶，
+#: `blocked/scaled/rerr` 是闸门计数，`error` 只在失败行有值。
+SUMMARY_HEADERS = ("win", "mode", "sec", "ret", "bench", "excess", "dd",
+                   "sharpe", "trades", "skip", "atk", "neu", "def", "unk",
+                   "blocked", "scaled", "rerr", "error")
+SUMMARY_RIGHT_ALIGNED = (False, False) + (True,) * 15 + (False,)
+
+
+class RegimeAbError(Exception):
+    """用法错误（未知窗口/模式、参数越界）或不可用的引擎返回值。"""
+
+
+# ── 小工具 ──────────────────────────────────────────────────────────────────
+
+def _text(value) -> str:
+    """转字符串并去空白；None 变空串（不写 "None"）。"""
+    return "" if value is None else str(value).strip()
+
+
+def _items(values) -> list:
+    """把「逗号串 / 可迭代」统一成列表；None 变空列表。"""
+    if values is None:
+        return []
+    if isinstance(values, str):
+        return values.split(",")
+    return list(values)
+
+
+def _as_float(value):
+    """转 float；None / bool / 不可转 / NaN / inf 一律 None。
+
+    NaN/inf 会让 `json.dumps` 写出非标准 JSON（`NaN` / `Infinity`），下游严格
+    解析器直接失败；A/B 的七个读数字段都不该出现无穷，按缺失处理最安全。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _as_int(value):
+    """转 int，兼容 "4" / 4.0；None / bool / 脏值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _as_bool(value):
+    """只认真正的 bool：`1` / "true" 这类脏值返回 None（不替引擎猜语义）。"""
+    return value if isinstance(value, bool) else None
+
+
+def _metric(metrics: dict, *names):
+    """按顺序取第一个存在且非 None 的指标；都没有返回 None。"""
+    for name in names:
+        if name in metrics and metrics[name] is not None:
+            return metrics[name]
+    return None
+
+
+# ── 纯函数：参数 / 配置 ─────────────────────────────────────────────────────
+
+def parse_windows(values) -> list[str]:
+    """解析 `--windows`：逗号串或可迭代对象，返回去重后的 canonical 名字。
+
+    未知名字抛 `RegimeAbError`，报错里同时给出原值和可选窗口 —— 手滑敲
+    `--windows y4` 时，人需要看到的是「y4 不存在、可选 y1a/y2/y3/ytd」，
+    而不是若干条全空记录。
+    """
+    names: list[str] = []
+    for raw in _items(values):
+        text = _text(raw).lower()
+        if not text:
+            continue
+        if text not in WINDOW_RANGES:
+            raise RegimeAbError(
+                f"未知窗口 {text!r}（可选：{'/'.join(WINDOW_NAMES)}）")
+        if text not in names:
+            names.append(text)
+    if not names:
+        raise RegimeAbError(
+            f"--windows 不能为空（可选：{'/'.join(WINDOW_NAMES)}）")
+    return names
+
+
+def parse_modes(values) -> list[str]:
+    """解析 `--modes`：只认 off/on，去重保序；未知模式抛 `RegimeAbError`。"""
+    modes: list[str] = []
+    for raw in _items(values):
+        text = _text(raw).lower()
+        if not text:
+            continue
+        if text not in MODE_FLAGS:
+            raise RegimeAbError(
+                f"未知模式 {text!r}（可选：{'/'.join(MODES)}）")
+        if text not in modes:
+            modes.append(text)
+    if not modes:
+        raise RegimeAbError(f"--modes 不能为空（可选：{'/'.join(MODES)}）")
+    return modes
+
+
+def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
+                 top_n: int = DEFAULT_TOP_N,
+                 max_stocks: int = DEFAULT_MAX_STOCKS) -> dict:
+    """拼一条回测配置（纯函数，单测直接调）。
+
+    字段顺序照抄实验脚本：`start_date` / `end_date` / `initial_cash` / `top_n` /
+    `universe` / `risk_overrides` / `prefetch_write`，最后追加 `market_regime`。
+
+    `prefetch_write` 显式写 False：只读实验不能因为引擎默认值变化而开始补库。
+    `market_regime` 两个模式都写（off=False / on=True）：对照实验的配置必须
+    自证，而不是靠「键缺失 = 关闭」这种隐式约定。
+    """
+    key = _text(mode).lower()
+    if key not in MODE_FLAGS:
+        raise RegimeAbError(f"未知模式 {mode!r}（可选：{'/'.join(MODES)}）")
+    name = _text(win).lower()
+    if name not in WINDOW_RANGES:
+        raise RegimeAbError(
+            f"未知窗口 {win!r}（可选：{'/'.join(WINDOW_NAMES)}）")
+    start, end = WINDOW_RANGES[name]
+    return {
+        "start_date": start,
+        "end_date": end,
+        "initial_cash": float(cash),
+        "top_n": int(top_n),
+        "universe": [str(code) for code in (codes or ())],
+        "risk_overrides": {"max_stocks": int(max_stocks)},
+        "prefetch_write": False,
+        "market_regime": bool(MODE_FLAGS[key]),
+    }
+
+
+# ── 纯函数：引擎返回值 → 固定字段记录 ───────────────────────────────────────
+
+def normalize_regime(value):
+    """把 `metrics["market_regime"]` 归一到固定五键；不是 dict 就整份 None。
+
+    `regime_days` 在引擎里是**四桶 dict**（进攻/中性/防御/未知，恒在且含 0），
+    必须原样保留，不能当整数转 —— 压成一个总数会丢掉「闸门在哪一档生效」这个
+    最关键的读数。这里逐桶 `_as_int` 浅归一；老口径若给标量也照抄（JSON 保留
+    数值，汇总表四桶显示 `-`，不硬塞进某一桶）。其余计数缺失记 None，而不是
+    伪造 0（「没开启」≠「0 次拦截」）。`enabled` 只认 bool，避免 "false"
+    字符串被 `bool()` 当成 True。
+    """
+    if not isinstance(value, dict):
+        return None
+    days = value.get("regime_days")
+    if isinstance(days, dict):
+        days = {str(name): _as_int(count) for name, count in days.items()}
+    elif days is not None:
+        days = _as_int(days)
+    return {
+        "enabled": _as_bool(value.get("enabled")),
+        "regime_days": days,
+        "blocked_buys": _as_int(value.get("blocked_buys")),
+        "scaled_buys": _as_int(value.get("scaled_buys")),
+        "regime_errors": _as_int(value.get("regime_errors")),
+    }
+
+
+def normalize_snapshot(value):
+    """抄 `data_snapshot` 的 max_updated_at/docs/mixed；缺失 → None。
+
+    `max_updated_at` 统一转文本：Mongo 里可能是 datetime，直接进 JSON 会炸；
+    转成字符串后既保留版本信息，又保证产物是标准 JSON。
+    """
+    if not isinstance(value, dict):
+        return None
+    stamp = value.get("max_updated_at")
+    if stamp is not None and not isinstance(stamp, str):
+        stamp = str(stamp)
+    return {
+        "max_updated_at": stamp,
+        "docs": _as_int(value.get("docs")),
+        "mixed": _as_bool(value.get("mixed")),
+    }
+
+
+def normalize_exits(value):
+    """`exit_reasons` 浅拷贝并把计数归一成 int；不是 dict 返回 None。"""
+    if not isinstance(value, dict):
+        return None
+    return {str(reason): _as_int(count) for reason, count in value.items()}
+
+
+def build_record(win: str, mode: str, result, seconds: float) -> dict:
+    """把一次 `run()` 的返回值折成固定 13 键记录；契约不符抛 `RegimeAbError`。
+
+    - `status` 显式非 "done" → 错误（带引擎给的 error 文案）；缺失 `status`
+      按成功处理，兼容只回 `{"metrics": ...}` 的替身/旧口径；
+    - `metrics` 优先取子对象；没有子对象但顶层就是指标表时按指标表读（实验脚本
+      里 `m = res["metrics"]` 是主口径，这里只是不让替身把它写成一条全空行）；
+    - `dd` 先读实验脚本里的 `max_dd`，再回落引擎实际字段 `max_drawdown`；
+    - `regime` / `snapshot` 缺失都记 None，绝不因为新键没上线而崩。
+    """
+    if not isinstance(result, dict):
+        raise RegimeAbError(
+            f"回测引擎返回了 {type(result).__name__}，不是 dict")
+    status = result.get("status")
+    if status is not None and status != "done":
+        detail = _text(result.get("error")) or "（引擎未给出错误信息）"
+        raise RegimeAbError(f"回测未完成（status={status!r}）：{detail}")
+
+    metrics = result.get("metrics")
+    if not isinstance(metrics, dict):
+        if any(key in result for key in _METRIC_PROBE_KEYS):
+            metrics = result
+        else:
+            raise RegimeAbError("回测返回值缺少 metrics 对象")
+
+    return {
+        "win": win,
+        "mode": mode,
+        "sec": round(float(seconds), 2),
+        "ret": _as_float(_metric(metrics, "total_return")),
+        "bench": _as_float(_metric(metrics, "benchmark_return")),
+        "excess": _as_float(_metric(metrics, "excess_return")),
+        "dd": _as_float(_metric(metrics, "max_dd", "max_drawdown")),
+        "sharpe": _as_float(_metric(metrics, "sharpe")),
+        "trades": _as_int(_metric(metrics, "total_trades")),
+        "skip_data": _as_int(_metric(metrics, "skipped_no_data")),
+        "exits": normalize_exits(_metric(metrics, "exit_reasons")),
+        "regime": normalize_regime(_metric(metrics, "market_regime")),
+        "snapshot": normalize_snapshot(_metric(metrics, "data_snapshot")),
+    }
+
+
+def error_record(win: str, mode: str, exc) -> dict:
+    """失败行只有三个键（契约要求），错误文本截到 `ERROR_LIMIT`。"""
+    return {"win": win, "mode": mode, "error": str(exc)[:ERROR_LIMIT]}
+
+
+# ── 纯函数：汇总表 ──────────────────────────────────────────────────────────
+
+def _fmt_sec(value) -> str:
+    number = _as_float(value)
+    return "-" if number is None else f"{number:.2f}s"
+
+
+def _fmt_pct(value) -> str:
+    """带符号百分数：`+19.76%` / `-3.20%`；缺值写 `-`。"""
+    number = _as_float(value)
+    return "-" if number is None else f"{number:+.2f}%"
+
+
+def _fmt_sharpe(value) -> str:
+    number = _as_float(value)
+    return "-" if number is None else f"{number:.3f}"
+
+
+def _fmt_count(value) -> str:
+    number = _as_int(value)
+    return "-" if number is None else str(number)
+
+
+def _one_line(value, limit: int = SUMMARY_ERROR_LIMIT) -> str:
+    """把可能带换行的错误文本压成单行并截断，避免把汇总表撕成多行。"""
+    text = " ".join(_text(value).split())
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1] + "…"
+
+
+def _summary_row(record: dict) -> tuple[str, ...]:
+    """一条记录 → 汇总表的一行（所有单元格已是字符串）。
+
+    `regime` 缺失（off 模式、或引擎未带该键）时，三个计数与四个桶都显示 `-`；
+    桶计数只有 `regime_days` 是 dict 时才拆开，标量老口径不硬塞进某一桶。
+    """
+    regime = record.get("regime")
+    counts = regime if isinstance(regime, dict) else {}
+    days = counts.get("regime_days")
+    if isinstance(days, dict):
+        buckets = tuple(_fmt_count(days.get(name)) for name in REGIME_BUCKETS)
+    else:
+        buckets = ("-",) * len(REGIME_BUCKETS)
+    return (
+        _text(record.get("win")) or "-",
+        _text(record.get("mode")) or "-",
+        _fmt_sec(record.get("sec")),
+        _fmt_pct(record.get("ret")),
+        _fmt_pct(record.get("bench")),
+        _fmt_pct(record.get("excess")),
+        _fmt_pct(record.get("dd")),
+        _fmt_sharpe(record.get("sharpe")),
+        _fmt_count(record.get("trades")),
+        _fmt_count(record.get("skip_data")),
+        *buckets,
+        _fmt_count(counts.get("blocked_buys")),
+        _fmt_count(counts.get("scaled_buys")),
+        _fmt_count(counts.get("regime_errors")),
+        _one_line(record.get("error")) if "error" in record else "",
+    )
+
+
+def _summary_line(cells, widths, right_aligned) -> str:
+    padded = [
+        cell.rjust(width) if right else cell.ljust(width)
+        for cell, width, right in zip(cells, widths, right_aligned)
+    ]
+    return "  ".join(padded).rstrip()
+
+
+def format_summary(records) -> str:
+    """渲染逐窗口 × 模式的汇总表，末行 `DONE n`（n = 本次尝试的格数）。
+
+    失败行的 sec/收益列写 `-`、`error` 列写截断后的异常；失败明细另起一行，
+    显式给出「失败 N」。`DONE` 是批次完成哨兵：n 恒等于窗口数 × 模式数，含
+    失败行；成功条数 = `DONE` 减「失败 N」，两个数一起读不会把「跑完」误当
+    「全成功」。
+    """
+    items = [record for record in (records or ()) if isinstance(record, dict)]
+    rows = [_summary_row(record) for record in items]
+    widths = [
+        max([len(header)] + [len(row[index]) for row in rows])
+        for index, header in enumerate(SUMMARY_HEADERS)
+    ]
+    lines = [
+        _summary_line(SUMMARY_HEADERS, widths, SUMMARY_RIGHT_ALIGNED),
+        "  ".join("-" * width for width in widths),
+    ]
+    lines.extend(_summary_line(row, widths, SUMMARY_RIGHT_ALIGNED) for row in rows)
+
+    failures = [record for record in items if "error" in record]
+    if failures:
+        details = " | ".join(
+            f"{_text(record.get('win'))}/{_text(record.get('mode'))}："
+            f"{_one_line(record.get('error'), 80)}"
+            for record in failures
+        )
+        lines.append(f"失败 {len(failures)}：{details}")
+    lines.append(f"DONE {len(items)}")
+    return "\n".join(lines)
+
+
+# ── 文件与 CLI ──────────────────────────────────────────────────────────────
+
+def _default_log_path(out_path: str) -> str:
+    """`--log` 默认与 `--out` 同目录同名、扩展名换 `.log`。"""
+    root, _extension = os.path.splitext(out_path)
+    return root + ".log"
+
+
+def _same_path(left: str, right: str) -> bool:
+    """两个路径是否指向同一文件（Windows 下大小写不敏感）。"""
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(
+        os.path.abspath(right))
+
+
+def _ensure_parent(path: str) -> None:
+    """建父目录；失败抛 OSError（由 main 转成退出码 2）。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def _write_log(handle, message: str) -> None:
+    """带秒级时间戳追加一行日志并立刻 flush（跑批被杀也能看到最后进度）。"""
+    stamp = datetime.now().isoformat(timespec="seconds")
+    handle.write(f"{stamp} {message}\n")
+    handle.flush()
+
+
+def _load_codes(path: str) -> list[str]:
+    """读代码清单；读不了/编码坏了抛 `RegimeAbError`（文案带路径，便于核对挂载）。"""
+    try:
+        return read_codes_file(path)
+    except (OSError, UnicodeError) as exc:
+        raise RegimeAbError(f"读不了 --codes-file {path}：{exc}") from exc
+
+
+def _validate_numbers(args) -> str | None:
+    """数值参数校验；返回错误文本，None 表示通过。"""
+    if not (math.isfinite(args.cash) and args.cash > 0):
+        return f"--cash 必须是 > 0 的有限数，收到 {args.cash!r}"
+    if args.top_n < 1:
+        return f"--top-n 必须 ≥ 1，收到 {args.top_n}"
+    if args.max_stocks < 1:
+        return f"--max-stocks 必须 ≥ 1，收到 {args.max_stocks}"
+    return None
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.scripts.backtest_regime_ab",
+        description="大盘闸门开/关的四窗口 A/B：固定 y1a/y2/y3/ytd 窗口，"
+                    "逐窗口逐模式跑回测，逐条落 JSONL。",
+        epilog=("示例：python -m backend.scripts.backtest_regime_ab "
+                "--codes-file /app/data/codes3y.txt "
+                "--out /app/data/regime_ab.json"),
+    )
+    parser.add_argument("--codes-file", dest="codes_file",
+                        default=DEFAULT_CODES_FILE, metavar="PATH",
+                        help=("代码清单：每行一个 6 位代码，跳过空行与 # 注释"
+                              f"（默认 {DEFAULT_CODES_FILE}）"))
+    parser.add_argument("--windows", default=DEFAULT_WINDOWS, metavar="NAMES",
+                        help=("逗号分隔的窗口名，可选 "
+                              f"{'/'.join(WINDOW_NAMES)}（默认 {DEFAULT_WINDOWS}）"))
+    parser.add_argument("--cash", type=float, default=DEFAULT_CASH, metavar="N",
+                        help=f"初始资金（默认 {DEFAULT_CASH:.0f}）")
+    parser.add_argument("--top-n", dest="top_n", type=int, default=DEFAULT_TOP_N,
+                        metavar="N",
+                        help=f"每日最多持仓只数，传给引擎 top_n（默认 {DEFAULT_TOP_N}）")
+    parser.add_argument("--max-stocks", dest="max_stocks", type=int,
+                        default=DEFAULT_MAX_STOCKS, metavar="N",
+                        help=("风控上限，传给 risk_overrides.max_stocks"
+                              f"（默认 {DEFAULT_MAX_STOCKS}）"))
+    parser.add_argument("--modes", default=DEFAULT_MODES, metavar="NAMES",
+                        help=("逗号分隔：off=关闭大盘闸门，on=开启"
+                              f"（config.market_regime=True；默认 {DEFAULT_MODES}）"))
+    parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
+                        help=("逐条 JSON 落盘路径（JSONL，一行一条；默认 "
+                              f"{DEFAULT_OUT}）"))
+    parser.add_argument("--log", default=None, metavar="PATH",
+                        help="运行日志路径，默认与 --out 同目录同名 .log")
+    return parser
+
+
+def _fail(message: str) -> int:
+    """致命错误：stderr 一行「错误：...」+ 退出码 2（不抛栈）。"""
+    print(f"错误：{message}", file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # argparse 已经打过 usage/错误：--help 是 0，缺值/类型错是 2。
+        # 转成返回值，main(argv) 的契约始终是「返回 int」。
+        return 0 if not exc.code else 2
+
+    # 先校验窗口/模式，再读代码文件：`--windows bogus` 的报错必须指向窗口名，
+    # 而不是被「默认代码清单不存在」抢先变成另一条错误。
+    try:
+        windows = parse_windows(args.windows)
+        modes = parse_modes(args.modes)
+    except RegimeAbError as exc:
+        return _fail(str(exc))
+
+    problem = _validate_numbers(args)
+    if problem is not None:
+        return _fail(problem)
+
+    out_path = _text(args.out)
+    if not out_path:
+        return _fail("--out 不能为空")
+    log_path = _text(args.log) or _default_log_path(out_path)
+    if _same_path(out_path, log_path):
+        return _fail(f"--out 与 --log 不能是同一个文件：{out_path}")
+
+    # 代码清单是输入。显式挡住「--out/--log 指到代码清单」这种手滑：
+    # 本脚本会以 "w" 打开产物，真撞上就会先读完再把它清空。
+    codes_path = _text(args.codes_file)
+    if not codes_path:
+        return _fail("--codes-file 不能为空")
+    if _same_path(out_path, codes_path):
+        return _fail(f"--out 不能与 --codes-file 是同一个文件：{out_path}")
+    if _same_path(log_path, codes_path):
+        return _fail(f"--log 不能与 --codes-file 是同一个文件：{log_path}")
+
+    try:
+        codes = _load_codes(codes_path)
+    except RegimeAbError as exc:
+        return _fail(str(exc))
+    if not codes:
+        return _fail(f"--codes-file {codes_path} 里没有可用代码")
+
+    try:
+        _ensure_parent(out_path)
+        _ensure_parent(log_path)
+        out_fh = open(out_path, "w", encoding="utf-8", newline="\n")
+        try:
+            log_fh = open(log_path, "w", encoding="utf-8", newline="\n")
+        except OSError:
+            out_fh.close()
+            raise
+    except OSError as exc:
+        return _fail(f"打不开输出文件（--out {out_path} / --log {log_path}）：{exc}")
+
+    records: list[dict] = []
+    with out_fh, log_fh:
+        try:
+            _write_log(
+                log_fh,
+                f"开始 windows={','.join(windows)} modes={','.join(modes)} "
+                f"codes={len(codes)} cash={args.cash:g} top_n={args.top_n} "
+                f"max_stocks={args.max_stocks} out={out_path}")
+            for win in windows:
+                for mode in modes:
+                    config = build_config(
+                        codes, win, mode, cash=args.cash, top_n=args.top_n,
+                        max_stocks=args.max_stocks)
+                    task_id = f"{TASK_PREFIX}-{win}-{mode}"
+                    started = time.perf_counter()
+                    try:
+                        result = BacktestEngine(config).run(task_id)
+                        record = build_record(
+                            win, mode, result, time.perf_counter() - started)
+                    except Exception as exc:        # noqa: BLE001 - 单格失败不中断整批
+                        record = error_record(win, mode, exc)
+
+                    records.append(record)
+                    line = json.dumps(record, ensure_ascii=False, default=str)
+                    # 先落盘再 stdout：stdout 管道断了（tail 被杀）也不丢这一条，
+                    # 被杀后从 --out 里仍能接着数。两边都立刻 flush。
+                    out_fh.write(line + "\n")
+                    out_fh.flush()
+                    print(line, flush=True)
+                    _write_log(log_fh, f"[{win}/{mode}] {line}")
+
+            summary = format_summary(records)
+            print(summary, flush=True)
+            for line in summary.splitlines():
+                _write_log(log_fh, line)
+            failures = sum(1 for record in records if "error" in record)
+            _write_log(
+                log_fh,
+                f"结束：成功 {len(records) - failures} 失败 {failures}")
+        except OSError as exc:
+            return _fail(f"写输出文件失败（{out_path} / {log_path}）：{exc}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

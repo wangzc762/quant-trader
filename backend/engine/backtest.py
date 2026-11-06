@@ -38,6 +38,17 @@ _BUY_SCORE_THRESHOLD = 0.6
 # 顺序固定：ok → no_signal → below_threshold → no_slot，跨轮比较时不能改。
 _CANDIDATE_REASONS = ("ok", "no_signal", "below_threshold", "no_slot")
 
+# 大盘档位的四个计数桶（metrics["market_regime"]["regime_days"] 的键序，含 0）。
+# `未知` 是 market_regime 自己会返回的一个真实档位（指数数据不足），不是「没算」；
+# 没算出档位的日子只进 regime_errors，不落进任何一个桶 —— 否则「数据不足」与
+# 「闸门实现挂了」会被混成同一个数字。
+_REGIME_BUCKETS = ("进攻", "中性", "防御", "未知")
+
+# 防御档放行的 ETF 类别：宽基指数 ETF 与分散型策略 ETF（红利/低波/股息/价值/
+# 现金流），与 risk._check_market_regime 的白名单同一口径。行业/主题 ETF 与
+# 个股在防御档一律不开新仓；`_classify_etf` 对认不出的标的也返回 etf_sector。
+_DEFENSE_ETF_TYPES = ("etf_broad", "etf_strategy")
+
 # 引擎真正会读的 risk_overrides 键。不在这张表里的键一律 warning ——
 # 静默忽略一个「以为生效了」的参数，会让整轮实验得出反向结论：
 # 2026-11-05 的 `max_etf_picks` 被写进 risk_overrides，引擎照跑不报错，
@@ -97,6 +108,23 @@ def _candidate_reason(
             return "no_signal"
         return "below_threshold"
     return "no_slot"
+
+
+def _safe_position_scale(value) -> float:
+    """把大盘档位带的 position_scale 收敛成 [0, 1]；坏值按 1.0（等于不设闸门）。
+
+    闸门只能减仓，不能加杠杆：>1 一律按 1.0。非数值 / None / NaN / inf / 负数
+    也按 1.0 —— 与「regime_as_of 抛异常 = 本日不做闸门」同一口径。宁可少拦，
+    不能因为一个坏字段把整段回测的买入全关掉（那会让读数看起来像策略自己不买）。
+    0 是合法值（市场宽度极差时 market_regime 会给 0），由调用方按「不能开仓」处理。
+    """
+    try:
+        scale = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(scale) or scale < 0 or scale > 1:
+        return 1.0
+    return scale
 
 
 def evaluate_symbol(*args, **kwargs):
@@ -187,6 +215,26 @@ class BacktestEngine:
         # 1.6 万条日线重写一遍）。做参数对照时必须关掉写入。只认布尔 False：
         # 缺键或其他值一律按 True，保持既有部署行为不变。
         self.prefetch_write: bool = config.get("prefetch_write", True) is not False
+        # 大盘闸门（默认关闭）：生产买入链路本来就有两道 ——
+        # `risk._check_market_regime`（防御档 allow_buy=False，只放行宽基/策略型
+        # ETF 且半仓）与 `risk.market_position_scale`（中性 0.5、未知也 0.5），
+        # 回测里却一处都没有：每天照样按 0.60 线满仓买入，于是 ytd 窗口 −24.85%、
+        # 19 笔里 13 笔止损 —— 生产在防御档根本不会开新仓。打开这个开关后，
+        # 决策日（D，不是成交日 D+1）的档位会作用在当天已选出的 picks 上：
+        # 防御档拦个股/行业 ETF，中性档把仓位打五折；评分、0.60 买入线与排序
+        # 一律不动。默认关闭时 orders/nav_curve/metrics 与改动前逐字节一致，
+        # 连一次 regime_as_of 都不会调用（不做「反正算一下」式的预热）。
+        self.market_regime: bool = bool(config.get("market_regime", False))
+        # 决策日 → 档位结果的本地缓存：一个交易日只问一次 regime_as_of，不能
+        # 277 只标的各问一次（那会按日重复读指数 K 线）。None = 那天取档失败，
+        # 也要缓存，否则同一天多只候选会反复重试同一个坏实现。
+        self._regime_cache: dict[str, dict | None] = {}
+        # 档位天数（只算实际问过 regime_as_of 的决策日，按日期去重）、被闸门
+        # 拦下的候选数、真正按 <1.0 系数成交的买入数、闸门失败次数。
+        self.regime_days: dict[str, int] = {name: 0 for name in _REGIME_BUCKETS}
+        self.blocked_buys: int = 0
+        self.scaled_buys: int = 0
+        self.regime_errors: int = 0
 
         _raw_seed = config.get("selection_random_seed")
         _seed: int | None = None
@@ -317,7 +365,9 @@ class BacktestEngine:
         self.atr_risk_pct: float = float(risk_overrides.get("atr_risk_pct", 0.01))
 
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
-        self.pending_buys: list[dict] = []    # {code, score, eval_result}
+        # position_scale = 决策日大盘档位给的仓位系数（默认 1.0）。它必须跟着
+        # 队列一起走：D 日定档、D+1 开盘只负责成交，不能到执行日再问一次档位。
+        self.pending_buys: list[dict] = []    # {code, score, eval_result, position_scale}
         self.pending_sells: list[dict] = []   # {code, reason}
         # 因 K 线不足（evaluate_symbol 返回 evaluable=False）被跳过、没进排名的
         # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
@@ -411,7 +461,10 @@ class BacktestEngine:
             if price and price > 0:
                 self._execute_buy(code, price, date_str, order["score"],
                                   eval_result=order.get("eval_result"),
-                                  eval_date=order.get("eval_date"))
+                                  eval_date=order.get("eval_date"),
+                                  # 决策日（D）算出的系数，原样带到成交；缺失按
+                                  # 1.0（旧队列/手工构造的 order 不因新键失效）。
+                                  position_scale=order.get("position_scale", 1.0))
             else:
                 # 买入错过开盘就作废：信号已经隔了一天，不该再追。
                 self.skipped_no_price += 1
@@ -592,18 +645,36 @@ class BacktestEngine:
                             continue
                         picked_etf += 1
                     picks.append(item)
+            # ── 大盘闸门（默认关闭，只有 config["market_regime"]=True 才生效）──
+            # 只对**已经选出的 picks** 做「拦下 / 打折」：评分、0.60 买入线、
+            # 排序与 top_n/ETF 配额一个字节都不动，也不从更低名次回填 —— 生产
+            # 里风控拒掉一只信号就是拒掉，不会拿下一名补位。
+            # 档位按**决策日** date_str 取（D 日定、D+1 开盘执行），不能拿执行日
+            # 的档位：那是用明天的大盘决定今天该不该买，典型的前视偏差。
+            pick_scales: dict[str, float] = {}
+            if self.market_regime and picks:
+                regime = self._regime_as_of_day(date_str)
+                if regime is not None:
+                    picks, pick_scales = self._apply_market_regime_gate(
+                        picks, regime, date_str)
             if self.record_candidates:
                 cand_passed = len(scores)
-                # buyable = 通过额度/档位后真正排进买入队列的只数（次日开盘若价格
-                # 与资金允许就会成交）。和 passed 的差就是被 top_n/仓位卡掉的部分。
+                # buyable = 通过额度/档位/大盘闸门后真正排进买入队列的只数（次日
+                # 开盘若价格与资金允许就会成交）。和 passed 的差就是被 top_n/
+                # 仓位/防御档拦掉的部分 —— 闸门拦下的日子按既有归因落 no_slot
+                # （`_candidate_reason` 的口径本来就包含「风控拦下」），
+                # 不新造 reason 字符串。
                 cand_buyable = len(picks)
             for code, score, result in picks:
                 self.pending_buys.append(
                     # eval_date 记住「这条评分是哪天算的」：买入在次日开盘执行，
                     # 若用执行日去拼特征，价格指标是 D+1、score 是 D，两个日期混在
                     # 同一条样本里，裁判/IC 学到的就是错位的事实。
+                    # position_scale 同理是决策日的仓位系数，默认 1.0（闸门关闭/
+                    # 进攻档），随队列带到 _execute_buy 的 max_by_pct 上。
                     {"code": code, "score": score, "eval_result": result,
-                     "eval_date": date_str})
+                     "eval_date": date_str,
+                     "position_scale": pick_scales.get(code, 1.0)})
 
         if self.record_candidates:
             # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
@@ -655,9 +726,118 @@ class BacktestEngine:
             "position_count": len(self.positions),
         })
 
+    # ── 大盘闸门（只有 config["market_regime"]=True 时才会被调用） ──────
+    def _regime_as_of_day(self, date_str: str) -> dict | None:
+        """取某个决策日的档位；失败返回 None（= 当天不做闸门，放行）。
+
+        market_regime 由另一个模块提供：这里惰性 import + 兜底 —— 导入失败 /
+        抛异常一律视为「无闸门」，只把 regime_errors +1，绝不让一次指数数据问题
+        把整轮回测变成 error，更不允许静默地把所有买入关掉（那会让读数看起来
+        像策略自己不想买）。结果（含 None）按日期缓存：一天只问一次，不能
+        277 只标的各问一次（那会按日重复读同一段指数 K 线）。
+        """
+        if date_str in self._regime_cache:
+            return self._regime_cache[date_str]
+        try:
+            # 运行时导入：patch("backend.engine.market_regime.regime_as_of")
+            # 才能生效，也避免模块尚不存在时 import 期就炸。
+            from backend.engine.market_regime import regime_as_of
+            regime = regime_as_of(date_str)
+        except Exception as exc:  # noqa: BLE001 - 闸门失败不能拖垮整轮回测
+            self.regime_errors += 1
+            logger.warning("回测大盘闸门取档失败（%s），当日按无闸门放行: %s",
+                           date_str, exc)
+            self._regime_cache[date_str] = None
+            return None
+        # 返回类型/档位名不对，等同于取档失败：宁可放行，也不能 get() 到一半
+        # 炸掉或把这一天记进一个不存在的桶。
+        name = regime.get("regime") if isinstance(regime, dict) else None
+        if not isinstance(name, str) or not name:
+            self.regime_errors += 1
+            logger.warning("回测大盘闸门返回格式异常（%s）: %r", date_str, regime)
+            self._regime_cache[date_str] = None
+            return None
+        if name not in self.regime_days:
+            # 档位名将来若改名/新增，落「未知」桶而不是丢这一天 —— metrics 的
+            # 桶是固定的四个键，缺一天会让「档位分布」看起来比实际干净。
+            name = "未知"
+        self.regime_days[name] += 1
+        self._regime_cache[date_str] = regime
+        return regime
+
+    def _defense_etf_allowed(self, code: str) -> bool:
+        """防御档是否放行该标的：只有宽基/策略型 ETF 放行。
+
+        `_classify_etf` 只认代码，认不出的代码返回 etf_sector（按行业处理）。
+        导入失败 / 分类抛异常时**保守按非宽基**处理 —— 防御档宁可少买，不能
+        因为分类器挂了就把个股当 ETF 放进来；异常计入 regime_errors（这是
+        闸门唯一的错误计数器），否则分类器坏了在 metrics 里完全看不见。
+        """
+        try:
+            # 惰性导入：screener 体量大且带网络/数据库依赖，回测默认不碰它。
+            from backend.engine.screener import _classify_etf
+            itype = _classify_etf(code)
+        except Exception as exc:  # noqa: BLE001
+            self.regime_errors += 1
+            logger.warning("回测防御档 ETF 分类失败（%s），按非宽基处理: %s",
+                           code, exc)
+            return False
+        return itype in _DEFENSE_ETF_TYPES
+
+    def _apply_market_regime_gate(self, picks: list[tuple], regime: dict,
+                                  date_str: str) -> tuple[list[tuple], dict[str, float]]:
+        """对**已经选出**的 picks 做防御档拦截 / 全档位仓位打折。
+
+        picks 的顺序与成员只减不增：评分、0.60 买入线、排序、top_n/ETF 配额
+        都不在这里改，也不从更低名次回填 —— 生产里风控拒掉一只信号就是拒掉，
+        不会拿下一名补位。返回 (放行的 picks, {code: 仓位系数})；系数只对
+        != 1.0 的标的留痕，默认 1.0 由调用方补。
+        """
+        scale = _safe_position_scale(regime.get("position_scale"))
+        if scale <= 0:
+            # 市场宽度极差时 position_scale 会是 0：这一档等于「不许开新仓」。
+            # 不逐只判 ETF —— 0 仓位买 0 股没有意义，统一按全部拦下计数。
+            self.blocked_buys += len(picks)
+            logger.debug("回测大盘闸门 %s: 仓位系数 0，拦下 %d 只候选",
+                         date_str, len(picks))
+            return [], {}
+        # allow_buy 缺失时按「放行」：档位字段不全不等于风控要求停买，
+        # 宁可只按 position_scale 打折。只有明确的 False 才进防御分支。
+        allow = regime.get("allow_buy") is not False
+        broad_ok = bool(regime.get("allow_buy_broad"))
+        kept: list[tuple] = []
+        scales: dict[str, float] = {}
+        for item in picks:
+            code = item[0]
+            if not allow and not (broad_ok and self._defense_etf_allowed(code)):
+                self.blocked_buys += 1
+                logger.debug("回测大盘闸门 %s: 防御档拦下 %s（%s）",
+                             date_str, code, regime.get("reason", ""))
+                continue
+            kept.append(item)
+            if scale != 1.0:
+                scales[code] = scale
+        return kept, scales
+
+    def _market_regime_metrics(self) -> dict:
+        """大盘闸门的可观测快照（只有开关打开时才进 metrics）。
+
+        键与顺序固定：enabled / regime_days / blocked_buys / scaled_buys /
+        regime_errors。regime_days 只统计实际调过 regime_as_of 的决策日
+        （按日期去重）；没算出档位的日子只进 regime_errors，不落任何一个桶。
+        """
+        return {
+            "enabled": True,
+            "regime_days": dict(self.regime_days),
+            "blocked_buys": int(self.blocked_buys),
+            "scaled_buys": int(self.scaled_buys),
+            "regime_errors": int(self.regime_errors),
+        }
+
     def _execute_buy(self, code: str, price: float, date_str: str, score: float,
                      eval_result: dict | None = None,
-                     eval_date: str | None = None):
+                     eval_date: str | None = None,
+                     position_scale: float = 1.0):
         total_assets = self.cash
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
@@ -668,7 +848,10 @@ class BacktestEngine:
             from backend.engine.qbot_strategies import calc_atr
             entry_atr = calc_atr(code, as_of_date=date_str)
 
-        max_by_pct = int(total_assets * self.max_position_pct / price / self.lot_size) * self.lot_size
+        # 仓位系数来自决策日的大盘档位（进攻 1.0 / 中性 0.5 / 未知 0.5），只作用
+        # 在「按仓位上限」这条路径上；下面的现金不足回退绝不能再乘一次 —— 否则
+        # 0.5 会被打两次折（变成 0.25），看起来像「中性档只买四分之一仓」。
+        max_by_pct = int(total_assets * self.max_position_pct * position_scale / price / self.lot_size) * self.lot_size
         if self.position_mode == "atr" and entry_atr and entry_atr > 0:
             # 每笔风险 = 总资产 × atr_risk_pct，quantity = 风险额 / ATR（受仓位上限约束）
             risk_amount = total_assets * self.atr_risk_pct
@@ -729,6 +912,10 @@ class BacktestEngine:
         except Exception:
             pass
         self.orders.append(order)
+        # 只有真正成交且确实打了折才计数：被现金不足回退/取不到价挡掉的委托
+        # 不该算成「按档位减仓成交」。1.0（进攻档/闸门关闭）永远不计。
+        if position_scale != 1.0:
+            self.scaled_buys += 1
 
     def _close_all_positions(self, date_str: str, reason: str = "回测结束平仓"):
         """按 date_str 收盘价平掉全部持仓，并回写当日 NAV。
@@ -1082,6 +1269,11 @@ class BacktestEngine:
         # 配错时（"abc"/nan/True）这里能看出来。error 路径也要有。
         metrics["max_etf_picks"] = self.max_etf_picks
         metrics["max_etf_picks_requested"] = self.max_etf_picks_requested
+        # 大盘闸门：只在开关打开时回显（关闭时不加键，既有 metrics 逐字节不变——
+        # 若干测试对精确键表断言）。done 路径已由 `_calc_metrics` 挂过，这里兜底
+        # error / 空曲线路径：跑失败了也得看出闸门到底开没开、错了几次。
+        if self.market_regime and "market_regime" not in metrics:
+            metrics["market_regime"] = self._market_regime_metrics()
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -1222,7 +1414,7 @@ class BacktestEngine:
             # 没有任何盈利单（含全保本、一单都没卖）：0 而不是 inf
             profit_factor = 0.0
 
-        return {
+        metrics = {
             "total_return": round(total_return * 100, 2),
             "annual_return": round(annual_return * 100, 2),
             "max_drawdown": round(max_dd * 100, 2),
@@ -1240,6 +1432,11 @@ class BacktestEngine:
             ) if sell_orders else 0,
             **self._benchmark_metrics(round(total_return * 100, 2)),
         }
+        # 大盘闸门快照：只在开关打开时加键。关闭时既不算、也不挂键 —— 既有
+        # metrics 的键表与数值逐字节不变。
+        if self.market_regime:
+            metrics["market_regime"] = self._market_regime_metrics()
+        return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:
         """同一窗口的沪深300 收益与超额收益。
