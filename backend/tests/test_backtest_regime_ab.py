@@ -302,6 +302,24 @@ class RiskOverrideTest(unittest.TestCase):
         base = ab.build_config(["600519"], "y2", "off", max_stocks=3)
         self.assertEqual(base["risk_overrides"], {"max_stocks": 3})
 
+    def test_config_level_keys_are_rejected(self) -> None:
+        """顶层 config 键不能塞进 risk_overrides（第 26 轮踩过的静默空转）。"""
+        for key in ("market_regime", "prefetch_write", "initial_cash",
+                    "top_n", "universe", "start_date"):
+            with self.subTest(key=key):
+                with self.assertRaises(ab.RegimeAbError) as ctx:
+                    ab.build_config(["600519"], "y2", "off",
+                                    extra_risk={key: True})
+                self.assertIn("顶层配置键", str(ctx.exception))
+                self.assertIn(key, str(ctx.exception))
+
+    def test_market_regime_hint_points_at_modes(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            ab.build_config(["600519"], "y2", "off",
+                            extra_risk={"market_regime": True})
+        self.assertIn("--modes on", str(ctx.exception),
+                      "报错要直接告诉用户该用 --modes on")
+
 
 if __name__ == "__main__":
     unittest.main()

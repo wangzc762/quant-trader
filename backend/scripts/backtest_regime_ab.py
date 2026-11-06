@@ -263,6 +263,21 @@ def parse_risk_overrides(values) -> dict:
     return extra
 
 
+#: 属于 **顶层 config** 而不是 `risk_overrides` 的键。`--risk-override
+#: market_regime=true` 是个昂贵的静默空转：引擎根本不读 risk_overrides 里的这个
+#: 键，整批回测照旧跑，读数与不加该开关逐位相同 —— 2026-11-06 第 26 轮真踩过
+#: （16 格跑完才发现是 cap-only 的重跑）。所以在拼配置时直接拒绝，并指路替代写法。
+_CONFIG_LEVEL_KEYS = {
+    "market_regime": "--modes on",
+    "prefetch_write": "（实验固定 False）",
+    "universe": "（用 --codes-file）",
+    "start_date": "（用 --windows）",
+    "end_date": "（用 --windows）",
+    "initial_cash": "--cash",
+    "top_n": "--top-n",
+}
+
+
 def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
@@ -288,7 +303,13 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     # 额外的风控开关（如 intraday_stops / max_sector_etf）并进来；`max_stocks`
     # 若在 extra 里重复出现，以命令行 --risk-override 为准（显式覆盖优先）。
     for key_name, value in (extra_risk or {}).items():
-        risk_overrides[str(key_name)] = value
+        name = str(key_name)
+        if name in _CONFIG_LEVEL_KEYS:
+            raise RegimeAbError(
+                f"--risk-override 不接受顶层配置键 {name!r}（应改用 "
+                f"{_CONFIG_LEVEL_KEYS[name]}）；放进 risk_overrides 引擎不会读，"
+                "整批回测会静默跑成不含该开关的对照")
+        risk_overrides[name] = value
     return {
         "start_date": start,
         "end_date": end,
