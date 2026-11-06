@@ -498,7 +498,10 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
         seen.add(symbol)
         symbols.append(symbol)
 
-    stats = {"hit": 0, "db": 0, "net": 0, "skip": 0}
+    # fail 单独计数：只读模式下 skip 是「库/缓存本就没覆盖」（正常），联网模式下
+    # fail 是「真的取数失败了」（异常）。两者混在一起就没法判断读数是不是被
+    # 数据缺口污染了 —— 2026-11-06 的 −61.60% 坏格就是靠这个区分的。
+    stats = {"hit": 0, "db": 0, "net": 0, "skip": 0, "fail": 0}
 
     def _one(symbol: str) -> str:
         cached = _bars_cache.get(symbol)
@@ -538,9 +541,24 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
     for r in results:
         if r in stats:
             stats[r] += 1
+    # 没有进缓存的标的：下游会当「K线不足」处理，候选数会静默变少。
+    # 只回前 50 个（够定位问题，又不至于把一个大池子写进结果里）。
+    missing = [s for s, r in zip(symbols, results) if r in ("skip", "fail")]
     logger.info("K线预取：%d 只直接读库命中，%d 只联网补齐", stats["db"] + stats["hit"], stats["net"])
     if stats["skip"]:
         logger.info("K线预取：%d 只库/缓存未覆盖且未联网（只读模式，按数据不足处理）", stats["skip"])
+    if stats["fail"]:
+        logger.warning("K线预取：%d 只取数失败（异常被吞，按数据不足处理）", stats["fail"])
+    return {
+        "total": len(symbols),
+        "hit": stats["hit"],
+        "db": stats["db"],
+        "net": stats["net"],
+        "skip": stats["skip"],
+        "fail": stats["fail"],
+        "missing_count": len(missing),
+        "missing": missing[:50],
+    }
 
 
 def _etf_hist_preferred(symbol: str, start_fmt: str, end_fmt: str):

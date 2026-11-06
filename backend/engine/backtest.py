@@ -480,6 +480,9 @@ class BacktestEngine:
         # 于是 T+1 成交偶尔会真的取不到价；跳过是对的（宁可不动，不能拿错价成交），
         # 但必须可见，否则 trades 少了几笔看起来像策略自己不想买。
         self.skipped_no_price: int = 0
+        # 预取统计（run() 里填）：空字典表示「没跑过预取」，此时结果里不加键，
+        # 既有测试对 metrics 键集做过精确断言。
+        self.prefetch_stats: dict = {}
         # 逐日候选快照，只在 record_candidates 开启时累积（默认空列表，
         # 不影响任何既有字段）。结构见 _simulate_day 第 4 段末尾。
         self.candidate_days: list[dict] = []
@@ -510,8 +513,22 @@ class BacktestEngine:
         fetch_end = max(self.end_date, datetime.now().strftime("%Y-%m-%d"))
         # prefetch_write=False 已在 __init__ 里解析成 self.prefetch_write：
         # 做参数对照时必须关掉写入，否则实验本身在改实验数据。
-        prefetch_bars(self.universe, fetch_start, fetch_end, write=self.prefetch_write)
-        self._update_progress(10, "K线预取完成，开始回测...")
+        # 预取统计要留下来：某只票这次没取到 K 线，下游只会当「数据不足」跳过，
+        # 候选数静默变少（2026-11-06 出现过一次 −61.60% 的坏格），事后必须能从
+        # 结果里看出「这一格读的池子是不是缺了一块」。
+        prefetch_stats = prefetch_bars(self.universe, fetch_start, fetch_end,
+                                       write=self.prefetch_write)
+        self.prefetch_stats = prefetch_stats if isinstance(prefetch_stats, dict) else {}
+        missing = int(self.prefetch_stats.get("missing_count") or 0)
+        total = int(self.prefetch_stats.get("total") or 0)
+        if total and missing:
+            ratio = missing / total
+            self._update_progress(10, f"K线预取完成（{missing}/{total} 只未覆盖）")
+            if ratio >= 0.05:
+                logger.warning("回测预取未覆盖 %d/%d 只（%.1f%%）：这些标的会被当数据不足跳过，"
+                               "候选数可能明显偏少", missing, total, ratio * 100)
+        else:
+            self._update_progress(10, "K线预取完成，开始回测...")
 
         trading_days = self._get_trading_days()
         if not trading_days:
@@ -1524,6 +1541,12 @@ class BacktestEngine:
         # 这两个字段与 status 无关地挂上：错误/空曲线时 metrics 是 {}，前端读
         # metrics.skipped_no_data 不会因为缺键而显示空白，也不用再判 status。
         metrics["skipped_no_data"] = self.skipped_no_data
+        # 预取覆盖情况：只有真跑过预取才挂这个键（空字典 = 没跑过，不加键，
+        # 既有测试对 metrics 键集做过精确断言）。missing_count>0 的含义是
+        # 「这批标的本次没进缓存 → 下游按数据不足跳过 → 候选数偏少」，是判断
+        # 一格读数是否被污染的唯一线索，所以 missing 列表（最多 50 个）也带出来。
+        if self.prefetch_stats:
+            metrics["prefetch"] = dict(self.prefetch_stats)
         # 成交价取不到而跳过的委托（卖出会顺延到下一交易日，买入直接作废）。
         # 宁可少成交一笔，也不能用上一窗口帧尾的价格冒充成交价。
         metrics["skipped_no_price"] = self.skipped_no_price
