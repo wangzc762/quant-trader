@@ -2245,3 +2245,19 @@ orders/nav_curve/metrics 与改动前逐字节一致。
 **测试**：容器 `Ran 4188 tests / OK (skipped=24)`（基线 4154，+34：`test_regime_as_of` 20 + `test_backtest_regime` 9 + `test_backtest_regime_ab` 5）。
 **教训**：开关默认关闭 + 「关闭时逐字节不变」这套约束，让一次失败的实验只花 8 次回测（约 6 分钟，含 8 分钟历史缓存优化）就能得出可引用结论；反过来先改默认再验证，会把噪声写进生产口径。
 
+
+## §59 · 回测成交口径：盘中止损/止盈（开关默认关闭；双 ruler 成为新标准）（2026-11-06 10:45）
+
+**问题**：`_simulate_day` 第 3 步收盘判止损 → 排 `pending_sells` → 次日开盘价成交。生产是 `scheduler._check_intraday_stops`（`intraday_sync_am/pm`，每 5 分钟）盘中判定、即时按市价卖。两者不是一回事：四窗口止损平仓的成交盈亏中位数 y1a −9.0%、y3 −8.4%、ytd −9.4%（线是 8%），回测把「跳空摩擦」记成了「策略亏损」。
+
+**做法**：`risk_overrides.intraday_stops`（默认 False）。`_intraday_exit`（backtest.py:766）用当日 open/high/low 判：开盘破线按 open（gap_fills）、盘中触及按线价、T+1 挡当日买入、停牌日靠 `qbot_strategies.has_bar_on`（三态：真 K 线/停牌/缓存不可用）让路 —— 没有它，取价函数会沿用上一交易日 high/low，在停牌股上判出 impossible 的成交。`metrics.intraday_stops` 只在开启时出现，键序 enabled/exit_fills/gap_fills/take_profit_fills。
+
+**四窗口**：y1a 16.51→9.80、y2 3.85→6.31、y3 −0.85→−5.29、ytd −24.85→−19.24（回撤 22.91→21.69 / 8.91→7.14 / 11.56→15.24 / 26.24→22.03）。止损成交价中位数四个窗口全部回到 −8.00%。**按预登记判不通过**（③「收益不因口径修正变差 >1pp」失败两个窗口），默认保持 False。
+
+**为什么不能简单当成「开关有害」**：旧模型的偏差是双向的 —— 止损端偏悲观（次日开盘更差），止盈端偏乐观（牛市里次日高开多卖几个点）。y1a 的 38 笔卖出里 12 笔盘中止盈按 +20% 线成交，旧模型多算的正是这部分。on 档更接近生产，只是把乐观项扣掉了。
+
+**新标准（第 26 轮起）**：任何候选都要**双 ruler** 跑（legacy 默认 + `--risk-override intraday_stops=true`），两边都不劣才升级默认。单 ruler 下的改善可能只是口径差；只保留 legacy 是为了让第 1–24 轮的历史结论继续可比。
+
+**工具**：`backend/scripts/backtest_regime_ab.py --risk-override KEY=VALUE`（可重复，值按 true/false/int/float/str 解析），任意风控开关都能进同一 harness。`data/dump_orders.py <tag> '<json>'` 落四窗口 orders（json 为 cfg 顶层 patch）。
+
+**测试**：`test_backtest_intraday_stops`（16，含停牌让路、T+1、同日双破止损优先、取价缺失回退）+ A/B 参数解析（3）；容器内全量待跑。commit `d4a485f`。
