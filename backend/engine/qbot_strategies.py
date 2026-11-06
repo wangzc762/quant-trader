@@ -675,6 +675,72 @@ def get_open_price(code: str, date_str: str) -> float | None:
     return _get_cached_price(code, date_str, "open")
 
 
+def get_high_price(code: str, date_str: str) -> float | None:
+    """从缓存中获取指定日期的最高价（回测判「盘中是否触及止盈线」用）。
+
+    盘中成交模型（`BacktestEngine.intraday_stops`）拿它近似生产的 5 分钟
+    轮询：当日最高价越过止盈线，说明盘中某一刻确实到过那个价。
+
+    口径与 `get_open_price`/`get_close_price` 完全一致 —— 转调同一个
+    `_get_cached_price`：帧过期、帧末日早于 `date_str`、缺 high 列一律返回
+    None。绝不能拿「上一根 <= 目标日」的价格冒充当日最高价：那会把没触及
+    的线判成触及，凭空造出一笔盘中成交。
+    """
+    return _get_cached_price(code, date_str, "high")
+
+
+def get_low_price(code: str, date_str: str) -> float | None:
+    """从缓存中获取指定日期的最低价（回测判「盘中是否触及止损线」用）。
+
+    与 `get_high_price` 对称：当日最低价跌破止损线即视为盘中触发。取价口径
+    同样转调 `_get_cached_price` —— 帧过期/无该日/缺 low 列一律 None，由调用
+    方退回原来的收盘判定，不猜、不用相邻交易日的价格顶替。
+    """
+    return _get_cached_price(code, date_str, "low")
+
+
+def has_bar_on(code: str, date_str: str) -> bool | None:
+    """该标的是否**真的**有 date_str 这一天的 K 线（停牌/非交易日 → False）。
+
+    为什么需要单独一个函数：`_get_cached_price` 在目标日没有 K 线时会**沿用
+    上一交易日**的价格（停牌、周末、节假日的既有口径）。对「按收盘价估值」
+    来说这是对的（价格没变），但盘中成交模型不能这么用 —— 停牌日复用停牌
+    前的 high/low，会在一只根本不能交易的票上判出「盘中触及止损」并成交，
+    凭空造出一笔 impossible 的卖单。
+
+    返回值三态，调用方必须区分：
+      - True  ：当天有真实 K 线，盘中判定可以采信；
+      - False ：缓存可用但没有这一天的 K 线（停牌/非交易日）→ 不做盘中判定；
+      - None  ：缓存不可用（无条目/已过期/缺日期列/日期解析失败）→ 由调用方
+                决定（回测里按「取不到」处理，退回收盘判定链）。
+    """
+    symbol = str(code).split(".")[0].zfill(6)
+    cached = _bars_cache.get(symbol)
+    if not cached or cached[0] is None:
+        return None
+    df, ts = cached
+    if time.time() - ts >= _CACHE_TTL:
+        return None
+    date_col = "date" if "date" in df.columns else (
+        "trade_date" if "trade_date" in df.columns else None)
+    if date_col is None:
+        return None
+    dates = _cached_dates_for(symbol, df, date_col, ts)
+    if dates is None or len(dates) == 0:
+        return None
+    target = str(date_str)[:10]
+    if _dates_monotonic(dates):
+        if target > str(dates[-1]):
+            # 帧末端还没到目标日：既不是停牌也不是「有 K 线」，属于取不到。
+            return None
+        pos = int(np.searchsorted(dates, target, side="left"))
+        return bool(pos < len(dates) and dates[pos] == target)
+    # 乱序帧：`dates[-1]` 不是末日，必须用 max 判「是否已越过帧末端」。
+    if target > str(dates.max()):
+        return None
+    return bool((dates == target).any())
+
+
 def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
     """从缓存帧取某个价位；帧过期、或根本没走到那一天，一律返回 None。
 

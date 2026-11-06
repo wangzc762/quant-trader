@@ -267,5 +267,41 @@ class BuildRecordTest(unittest.TestCase):
         self.assertEqual(preferred["dd"], -3.0)
 
 
+class RiskOverrideTest(unittest.TestCase):
+    """`--risk-override` 的字面量解析与 build_config 合并语义。"""
+
+    def test_parse_literals(self) -> None:
+        extra = ab.parse_risk_overrides([
+            "intraday_stops=true", "max_sector_etf=1", "floor=0.25",
+            "mode=atr", "same=1", "same=2",
+        ])
+        self.assertEqual(extra, {
+            "intraday_stops": True, "max_sector_etf": 1, "floor": 0.25,
+            "mode": "atr", "same": 2,
+        })
+        self.assertIs(extra["intraday_stops"], True)
+        self.assertIsInstance(extra["max_sector_etf"], int)
+
+    def test_parse_rejects_malformed(self) -> None:
+        for bad in ("no_equals", "=1", ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ab.RegimeAbError):
+                    ab.parse_risk_overrides([bad])
+        self.assertEqual(ab.parse_risk_overrides([]), {})
+        self.assertEqual(ab.parse_risk_overrides(None), {})
+
+    def test_build_config_merges_extra_risk(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off", max_stocks=3,
+                              extra_risk={"intraday_stops": True,
+                                          "max_stocks": 9})
+        self.assertEqual(cfg["risk_overrides"],
+                         {"max_stocks": 9, "intraday_stops": True},
+                         "命令行的显式覆盖优先于 --max-stocks")
+        self.assertFalse(cfg["market_regime"])
+        # 不传 extra 时键表与旧行为逐字一致（不要凭空多键）
+        base = ab.build_config(["600519"], "y2", "off", max_stocks=3)
+        self.assertEqual(base["risk_overrides"], {"max_stocks": 3})
+
+
 if __name__ == "__main__":
     unittest.main()

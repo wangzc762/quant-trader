@@ -58,6 +58,9 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     "max_stocks",
     "stop_loss_pct",
     "take_profit_pct",
+    # 盘中止损/止盈成交模型（默认关闭）：和 stop_loss_pct 一起配最顺手，
+    # 所以只在 risk_overrides 顶层认这一个键（见 __init__ 的读取路径说明）。
+    "intraday_stops",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -185,6 +188,26 @@ class BacktestEngine:
         self.max_stocks: int = risk_overrides.get("max_stocks", risk_cfg.get("max_stocks", 5))
         self.stop_loss_pct: float = risk_overrides.get("stop_loss_pct", risk_cfg.get("stop_loss_pct", 0.08))
         self.take_profit_pct: float = risk_overrides.get("take_profit_pct", risk_cfg.get("take_profit_pct", 0.2))
+        # 盘中止损/止盈成交模型（默认关闭）。生产口径：`scheduler._check_intraday_stops`
+        # 由 `intraday_sync_am` / `intraday_sync_pm` 每 5 分钟触发一次（见
+        # job_defs.py），用**当前价**判止损/止盈，触发即由 PaperEngine 按市价卖出 ——
+        # 也就是盘中成交。旧回测只在收盘用 close 判、次日开盘成交：跳空时按开盘价
+        # 成交，实测四窗口止损成交普遍落在 −9.4%~−12.0%，比 8% 的止损线差 2~4pp，
+        # 相对生产系统性偏悲观。
+        # 默认关闭：旧基线的 orders / nav_curve / metrics 必须能逐位复现 —— 不取
+        # high/low、不加任何 metrics 键、不改变任何成交价。打开后只多一条「盘中
+        # 先于收盘」的成交路径，原收盘链（止损/止盈/到期换仓/浮亏到期）保持不动。
+        # 读取路径：只认 risk_overrides 的**顶层同名键**（与 stop_loss_pct 同一个
+        # 读取处），不新造嵌套层级、也不从 config 顶层兜底 —— 同一个开关两处
+        # 来源时，排障阶段看不出到底哪一处生效。写错层级会命中下面的
+        # 「未识别键」告警，不会静默失效。
+        self.intraday_stops: bool = bool(risk_overrides.get("intraday_stops", False))
+        # 盘中成交计数（只在开关打开时进 metrics）：exit_fills = 盘中成交的卖出
+        # 笔数；gap_fills = 开盘就越过止损/止盈线、按 open 成交的笔数；
+        # tp_fills = 盘中止盈成交笔数（含跳空高开）。
+        self.intraday_exit_fills: int = 0
+        self.intraday_gap_fills: int = 0
+        self.intraday_tp_fills: int = 0
         self.top_n: int = config.get("top_n", 3)
         # 候选留痕（默认关闭）：开启后每天收盘选股循环额外记一条
         # {date, held, slots_free, passed, top_score, buyable, reason,
@@ -477,11 +500,24 @@ class BacktestEngine:
                 self.positions[code]["current_price"] = price
 
         # ── 3. 收盘判断止损/止盈/到期换仓/浮亏到期 → 明日开盘执行 ─
-        for code, pos in self.positions.items():
+        # `list(...)`：盘中成交会在循环体里 pop 掉已结算的仓位，不能边迭代边改 dict。
+        for code, pos in list(self.positions.items()):
             price = pos.get("current_price", 0)
             cost = pos["cost_price"]
             if cost <= 0 or price <= 0:
                 continue
+            # 盘中成交模型（默认关闭）：当日 high/low 已经穿越止损/止盈线时，直接
+            # 按盘中口径成交 —— 生产就是这样卖的，拖到次日开盘会把跳空损失算进
+            # 回测。命中即 continue，不再 append pending_sells：同一只票同一天只能
+            # 走一条卖出路径，否则次日开盘会重复下单、exit_reasons 重复计数。
+            # 未命中（含 T+1 当日买入、取不到 high/low）照旧走下面整条收盘判定链。
+            if self.intraday_stops:
+                hit = self._intraday_exit(code, date_str, pos)
+                if hit is not None:
+                    fill_price, reason = hit
+                    self._execute_sell(code, fill_price, date_str, reason)
+                    self.positions.pop(code, None)
+                    continue
             pnl_pct = (price - cost) / cost
             stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
             # 持有自然日（不是交易日）：跨周末/假期的持仓按日历天到期，
@@ -725,6 +761,117 @@ class BacktestEngine:
             "cash": round(self.cash, 2),
             "position_count": len(self.positions),
         })
+
+    # ── 盘中成交模型（只有 intraday_stops=True 时才会被调用）────────────
+    def _intraday_exit(self, code: str, date_str: str,
+                       pos: dict) -> tuple[float, str] | None:
+        """用当日 open/high/low 判盘中是否触发止损/止盈；命中返回 (成交价, reason)。
+
+        为什么需要：生产（`scheduler._check_intraday_stops`，每 5 分钟一次）是
+        「盘中用当前价判定、触发即按市价卖出」；旧回测是「收盘用 close 判定、
+        次日开盘价成交」。跳空时两者能差好几个点（实测四窗口止损成交普遍在
+        −9.4%~−12.0%，比 8% 的止损线差 2~4pp），回测因此系统性偏悲观。
+
+        判定顺序固定（顺序即优先级，写死不要改）：
+          a. `open <= stop_line`  → 跳空低开，按 `open` 成交（生产的下一笔 5 分钟
+             检查也只能按当时市价成交，用 open 近似），计 gap_fills；
+          b. `low  <= stop_line`  → 盘中触及，按 `stop_line` 成交；
+          c. `open >= tp_price`   → 跳空高开止盈，按 `open` 成交，计 gap_fills；
+          d. `high >= tp_price`   → 盘中触及止盈，按 `tp_price` 成交；
+          e. 其余 → None。
+        a 先于 b、c 先于 d：开盘就已经越过线时，「盘中价」没有意义，只能按开盘价
+        成交。同一根 K 线既破止损又破止盈时**按止损优先**（保守），不按哪个先
+        发生猜 —— 日线数据看不到盘中先后顺序，宁可多记一笔亏损。
+
+        止损线口径与收盘链完全一致：`pos["stop_line"] or cost*(1-stop_loss_pct)`
+        （ATR 模式在入场时已把 stop_line 锁成「成本 − N×入场ATR」）；止盈线
+        `cost*(1+take_profit_pct)`，与 `risk.py` 的 pct 口径同源。
+
+        T+1：`pos["buy_date"] == date_str` 直接返回 None —— A 股当日买入不能当日
+        卖出。这一条必须在价格判定之前，否则新仓当天就会被「盘中止损」卖掉。
+
+        取价口径：open/high/low 任一项缺失、非数值、非有限或 <= 0 → 返回 None，
+        退回原来的收盘判定。高/低缺失时**不能**拿 close 顶替：那等于凭空判一次
+        「盘中触及」，比不判更危险；也绝不用相邻交易日的价格冒充当日极值。
+
+        返回的 reason 以「止损」/「止盈」开头（`_count_exit_reasons` 靠前缀归组），
+        带「（盘中）」标记和**真实成交盈亏** `(fill-cost)/cost`：跳空止损会比
+        止损线更差，这里如实写出来，不写成名义上的 −8%。
+        计数器在此处自增：本方法只会被 `_simulate_day` 在成交前调用一次，命中
+        即等于一笔成交（`_execute_sell` 随后必定执行）。
+        """
+        # T+1：当日买入不判盘中（必须先于价格判定）。
+        if pos.get("buy_date") == date_str:
+            return None
+        cost = pos.get("cost_price") or 0.0
+        if cost <= 0:
+            return None
+
+        from backend.engine.qbot_strategies import has_bar_on
+        # 停牌日不能判盘中：取价函数在「目标日无 K 线」时会沿用上一交易日的
+        # 价格（收盘估值口径），拿它当今天的 high/low 会在一只不能交易的票上
+        # 判出「盘中触及止损」并成交，凭空造出一笔不可能发生的卖单。
+        # 返回值严格取 True；None（缓存不可用）同样退回收盘链。
+        if has_bar_on(code, date_str) is not True:
+            return None
+
+        from backend.engine.qbot_strategies import (
+            get_high_price, get_low_price, get_open_price,
+        )
+        try:
+            open_price = float(get_open_price(code, date_str))
+            high_price = float(get_high_price(code, date_str))
+            low_price = float(get_low_price(code, date_str))
+        except (TypeError, ValueError):
+            # None / 脏数据（非数值）：一律按「取不到」处理。这里只兜数值转换，
+            # 缓存层的真实异常（如 pandas 读坏帧）不吞，照旧向上抛。
+            return None
+        if min(open_price, high_price, low_price) <= 0 or not all(
+                math.isfinite(p) for p in (open_price, high_price, low_price)):
+            return None
+
+        stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
+        tp_price = cost * (1 + self.take_profit_pct)
+        mode_label = "ATR" if pos.get("entry_atr") else "pct"
+
+        def _reason(prefix: str, fill: float, gap_text: str = "") -> str:
+            pnl = (fill - cost) / cost
+            if prefix == "止损":
+                return (f"止损({mode_label}) {pnl:.1%}，线 ¥{stop_line:.2f}"
+                        f"（盘中）{gap_text}")
+            return f"止盈 {pnl:.1%}（盘中）{gap_text}"
+
+        if open_price <= stop_line:
+            self.intraday_exit_fills += 1
+            self.intraday_gap_fills += 1
+            return open_price, _reason("止损", open_price, "，跳空低开成交")
+        if low_price <= stop_line:
+            self.intraday_exit_fills += 1
+            return stop_line, _reason("止损", stop_line)
+        if open_price >= tp_price:
+            self.intraday_exit_fills += 1
+            self.intraday_gap_fills += 1
+            self.intraday_tp_fills += 1
+            return open_price, _reason("止盈", open_price, "，跳空高开成交")
+        if high_price >= tp_price:
+            self.intraday_exit_fills += 1
+            self.intraday_tp_fills += 1
+            return tp_price, _reason("止盈", tp_price)
+        return None
+
+    def _intraday_stops_metrics(self) -> dict:
+        """盘中成交模型的可观测快照（只有开关打开时才进 metrics）。
+
+        键与顺序固定：enabled / exit_fills / gap_fills / take_profit_fills。
+        只数**盘中**成交；收盘链排队的止损/止盈仍由 orders 的 reason 区分
+        （后者不带「（盘中）」），两组数字不能相加。
+        """
+        return {
+            "enabled": True,
+            "exit_fills": int(self.intraday_exit_fills),
+            "gap_fills": int(self.intraday_gap_fills),
+            "take_profit_fills": int(self.intraday_tp_fills),
+        }
 
     # ── 大盘闸门（只有 config["market_regime"]=True 时才会被调用） ──────
     def _regime_as_of_day(self, date_str: str) -> dict | None:
@@ -1274,6 +1421,11 @@ class BacktestEngine:
         # error / 空曲线路径：跑失败了也得看出闸门到底开没开、错了几次。
         if self.market_regime and "market_regime" not in metrics:
             metrics["market_regime"] = self._market_regime_metrics()
+        # 盘中成交模型：同样只在开关打开时回显。done 路径已由 `_calc_metrics`
+        # 挂过，这里兜底 error / 空曲线路径 —— 跑失败了也得能看出开关开没开，
+        # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
+        if self.intraday_stops and "intraday_stops" not in metrics:
+            metrics["intraday_stops"] = self._intraday_stops_metrics()
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -1436,6 +1588,11 @@ class BacktestEngine:
         # metrics 的键表与数值逐字节不变。
         if self.market_regime:
             metrics["market_regime"] = self._market_regime_metrics()
+        # 盘中成交模型：同样只在开关打开时加键。关闭时 orders 里一笔「（盘中）」
+        # 都不会有、计数器恒为 0，这里再挂一个全零结构只会污染既有 metrics 键表
+        # （若干测试对精确键表断言）。
+        if self.intraday_stops:
+            metrics["intraday_stops"] = self._intraday_stops_metrics()
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:

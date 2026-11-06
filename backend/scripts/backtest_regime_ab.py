@@ -227,9 +227,46 @@ def parse_modes(values) -> list[str]:
     return modes
 
 
+def parse_risk_overrides(values) -> dict:
+    """解析可重复的 `--risk-override KEY=VALUE`，返回要并进 risk_overrides 的字典。
+
+    值按字面量解析：`true/false` → bool，能转 int 就 int，否则 float，再不行原样
+    字符串。键必须非空、必须带 `=`；重复键以后写的为准（命令行顺序即覆盖顺序）。
+    这里不做**白名单**校验 —— 引擎自己会对未知键发告警（`_KNOWN_RISK_OVERRIDES`），
+    实验脚本不该抢着拒绝新开关，否则每加一个风控键都要改两处。
+    """
+    extra: dict = {}
+    for raw in values or ():
+        text = _text(raw)
+        if not text or "=" not in text:
+            raise RegimeAbError(f"--risk-override 需要 KEY=VALUE：{raw!r}")
+        key, _, raw_value = text.partition("=")
+        key = key.strip()
+        if not key:
+            raise RegimeAbError(f"--risk-override 的键不能为空：{raw!r}")
+        value = raw_value.strip()
+        lowered = value.lower()
+        if lowered in ("true", "false"):
+            extra[key] = lowered == "true"
+            continue
+        try:
+            extra[key] = int(value)
+            continue
+        except ValueError:
+            pass
+        try:
+            extra[key] = float(value)
+            continue
+        except ValueError:
+            pass
+        extra[key] = value
+    return extra
+
+
 def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
-                 max_stocks: int = DEFAULT_MAX_STOCKS) -> dict:
+                 max_stocks: int = DEFAULT_MAX_STOCKS,
+                 extra_risk: dict | None = None) -> dict:
     """拼一条回测配置（纯函数，单测直接调）。
 
     字段顺序照抄实验脚本：`start_date` / `end_date` / `initial_cash` / `top_n` /
@@ -247,13 +284,18 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
         raise RegimeAbError(
             f"未知窗口 {win!r}（可选：{'/'.join(WINDOW_NAMES)}）")
     start, end = WINDOW_RANGES[name]
+    risk_overrides = {"max_stocks": int(max_stocks)}
+    # 额外的风控开关（如 intraday_stops / max_sector_etf）并进来；`max_stocks`
+    # 若在 extra 里重复出现，以命令行 --risk-override 为准（显式覆盖优先）。
+    for key_name, value in (extra_risk or {}).items():
+        risk_overrides[str(key_name)] = value
     return {
         "start_date": start,
         "end_date": end,
         "initial_cash": float(cash),
         "top_n": int(top_n),
         "universe": [str(code) for code in (codes or ())],
-        "risk_overrides": {"max_stocks": int(max_stocks)},
+        "risk_overrides": risk_overrides,
         "prefetch_write": False,
         "market_regime": bool(MODE_FLAGS[key]),
     }
@@ -534,6 +576,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=DEFAULT_MAX_STOCKS, metavar="N",
                         help=("风控上限，传给 risk_overrides.max_stocks"
                               f"（默认 {DEFAULT_MAX_STOCKS}）"))
+    parser.add_argument("--risk-override", dest="risk_overrides",
+                        action="append", default=[], metavar="KEY=VALUE",
+                        help=("附加风控覆盖，可重复；如 --risk-override "
+                              "intraday_stops=true。值按字面量解析（true/false/"
+                              "int/float），并进每个模式的 risk_overrides"))
     parser.add_argument("--modes", default=DEFAULT_MODES, metavar="NAMES",
                         help=("逗号分隔：off=关闭大盘闸门，on=开启"
                               f"（config.market_regime=True；默认 {DEFAULT_MODES}）"))
@@ -565,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         windows = parse_windows(args.windows)
         modes = parse_modes(args.modes)
+        extra_risk = parse_risk_overrides(args.risk_overrides)
     except RegimeAbError as exc:
         return _fail(str(exc))
 
@@ -615,12 +663,14 @@ def main(argv: list[str] | None = None) -> int:
                 log_fh,
                 f"开始 windows={','.join(windows)} modes={','.join(modes)} "
                 f"codes={len(codes)} cash={args.cash:g} top_n={args.top_n} "
-                f"max_stocks={args.max_stocks} out={out_path}")
+                f"max_stocks={args.max_stocks} "
+                f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
+                f"out={out_path}")
             for win in windows:
                 for mode in modes:
                     config = build_config(
                         codes, win, mode, cash=args.cash, top_n=args.top_n,
-                        max_stocks=args.max_stocks)
+                        max_stocks=args.max_stocks, extra_risk=extra_risk)
                     task_id = f"{TASK_PREFIX}-{win}-{mode}"
                     started = time.perf_counter()
                     try:
