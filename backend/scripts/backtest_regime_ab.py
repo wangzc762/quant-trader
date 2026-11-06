@@ -96,6 +96,13 @@ WINDOW_NAMES = tuple(WINDOW_RANGES)
 MODES = ("off", "on")
 MODE_FLAGS = {"off": False, "on": True}
 
+#: 选股排序口径（顶层 config `selection_rank`，不是 risk_overrides）。
+#: `score` = 默认按评分从高到低；`reverse` = 从低到高（用来判定「评分到底有没有
+#: 排序信息」—— 若反着买和不反着买差不多，说明分数是噪声，继续调权重没有意义）；
+#: `random` 与引擎同口径，缺 seed 时引擎会落回 score，脚本不替它编种子。
+SELECTION_RANKS = ("score", "reverse", "random")
+DEFAULT_SELECTION_RANK = "score"
+
 #: 成功记录固定的 13 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
 RECORD_KEYS = (
     "win", "mode", "sec", "ret", "bench", "excess", "dd", "sharpe",
@@ -275,13 +282,15 @@ _CONFIG_LEVEL_KEYS = {
     "end_date": "（用 --windows）",
     "initial_cash": "--cash",
     "top_n": "--top-n",
+    "selection_rank": "--selection-rank",
 }
 
 
 def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
-                 extra_risk: dict | None = None) -> dict:
+                 extra_risk: dict | None = None,
+                 selection_rank: str = DEFAULT_SELECTION_RANK) -> dict:
     """拼一条回测配置（纯函数，单测直接调）。
 
     字段顺序照抄实验脚本：`start_date` / `end_date` / `initial_cash` / `top_n` /
@@ -290,10 +299,16 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     `prefetch_write` 显式写 False：只读实验不能因为引擎默认值变化而开始补库。
     `market_regime` 两个模式都写（off=False / on=True）：对照实验的配置必须
     自证，而不是靠「键缺失 = 关闭」这种隐式约定。
+    `selection_rank` 同样显式落键（默认 "score"）：它是顶层配置，写进
+    risk_overrides 引擎不读 —— 正是 `_CONFIG_LEVEL_KEYS` 要挡的那类静默空转。
     """
     key = _text(mode).lower()
     if key not in MODE_FLAGS:
         raise RegimeAbError(f"未知模式 {mode!r}（可选：{'/'.join(MODES)}）")
+    rank = _text(selection_rank).strip().lower() or DEFAULT_SELECTION_RANK
+    if rank not in SELECTION_RANKS:
+        raise RegimeAbError(
+            f"未知排序口径 {selection_rank!r}（可选：{'/'.join(SELECTION_RANKS)}）")
     name = _text(win).lower()
     if name not in WINDOW_RANGES:
         raise RegimeAbError(
@@ -319,6 +334,7 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
         "risk_overrides": risk_overrides,
         "prefetch_write": False,
         "market_regime": bool(MODE_FLAGS[key]),
+        "selection_rank": rank,
     }
 
 
@@ -605,6 +621,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modes", default=DEFAULT_MODES, metavar="NAMES",
                         help=("逗号分隔：off=关闭大盘闸门，on=开启"
                               f"（config.market_regime=True；默认 {DEFAULT_MODES}）"))
+    parser.add_argument("--selection-rank", dest="selection_rank",
+                        default=DEFAULT_SELECTION_RANK, metavar="MODE",
+                        help=("选股排序口径，写顶层 config.selection_rank："
+                              f"{'/'.join(SELECTION_RANKS)}"
+                              f"（默认 {DEFAULT_SELECTION_RANK}）。reverse 用来验证"
+                              "「评分有没有排序信息」"))
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=("逐条 JSON 落盘路径（JSONL，一行一条；默认 "
                               f"{DEFAULT_OUT}）"))
@@ -640,6 +662,9 @@ def main(argv: list[str] | None = None) -> int:
     problem = _validate_numbers(args)
     if problem is not None:
         return _fail(problem)
+    if _text(args.selection_rank).strip().lower() not in SELECTION_RANKS:
+        return _fail(f"--selection-rank 只认 {'/'.join(SELECTION_RANKS)}，"
+                     f"收到 {args.selection_rank!r}")
 
     out_path = _text(args.out)
     if not out_path:
@@ -685,13 +710,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"开始 windows={','.join(windows)} modes={','.join(modes)} "
                 f"codes={len(codes)} cash={args.cash:g} top_n={args.top_n} "
                 f"max_stocks={args.max_stocks} "
+                f"selection_rank={args.selection_rank} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path}")
             for win in windows:
                 for mode in modes:
                     config = build_config(
                         codes, win, mode, cash=args.cash, top_n=args.top_n,
-                        max_stocks=args.max_stocks, extra_risk=extra_risk)
+                        max_stocks=args.max_stocks, extra_risk=extra_risk,
+                        selection_rank=args.selection_rank)
                     task_id = f"{TASK_PREFIX}-{win}-{mode}"
                     started = time.perf_counter()
                     try:

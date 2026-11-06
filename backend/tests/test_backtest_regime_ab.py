@@ -305,7 +305,7 @@ class RiskOverrideTest(unittest.TestCase):
     def test_config_level_keys_are_rejected(self) -> None:
         """顶层 config 键不能塞进 risk_overrides（第 26 轮踩过的静默空转）。"""
         for key in ("market_regime", "prefetch_write", "initial_cash",
-                    "top_n", "universe", "start_date"):
+                    "top_n", "universe", "start_date", "selection_rank"):
             with self.subTest(key=key):
                 with self.assertRaises(ab.RegimeAbError) as ctx:
                     ab.build_config(["600519"], "y2", "off",
@@ -319,6 +319,40 @@ class RiskOverrideTest(unittest.TestCase):
                             extra_risk={"market_regime": True})
         self.assertIn("--modes on", str(ctx.exception),
                       "报错要直接告诉用户该用 --modes on")
+
+    def test_selection_rank_hint_points_at_flag(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            ab.build_config(["600519"], "y2", "off",
+                            extra_risk={"selection_rank": "reverse"})
+        self.assertIn("--selection-rank", str(ctx.exception),
+                      "报错要直接告诉用户该用 --selection-rank")
+
+
+class SelectionRankTest(unittest.TestCase):
+    """`--selection-rank` 是顶层 config，必须显式落键。"""
+
+    def test_default_is_score_and_self_documenting(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off")
+        self.assertEqual(cfg["selection_rank"], "score",
+                         "默认值也要显式写进 config，不靠引擎缺省")
+
+    def test_reverse_is_passed_through(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off", selection_rank="reverse")
+        self.assertEqual(cfg["selection_rank"], "reverse")
+
+    def test_case_and_whitespace_normalized(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off", selection_rank=" Reverse ")
+        self.assertEqual(cfg["selection_rank"], "reverse")
+
+    def test_unknown_rank_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            ab.build_config(["600519"], "y2", "off", selection_rank="ascending")
+        self.assertIn("ascending", str(ctx.exception))
+
+    def test_cli_flag_rejects_unknown_value(self) -> None:
+        rc = ab.main(["--codes-file", "does-not-matter.txt",
+                      "--selection-rank", "bogus"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
