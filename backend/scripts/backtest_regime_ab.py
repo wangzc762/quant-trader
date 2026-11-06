@@ -99,8 +99,10 @@ MODE_FLAGS = {"off": False, "on": True}
 #: 选股排序口径（顶层 config `selection_rank`，不是 risk_overrides）。
 #: `score` = 默认按评分从高到低；`reverse` = 从低到高（用来判定「评分到底有没有
 #: 排序信息」—— 若反着买和不反着买差不多，说明分数是噪声，继续调权重没有意义）；
-#: `random` 与引擎同口径，缺 seed 时引擎会落回 score，脚本不替它编种子。
-SELECTION_RANKS = ("score", "reverse", "random")
+#: `random` 与引擎同口径，缺 seed 时引擎会落回 score，脚本不替它编种子；
+#: `rel20` = 按 20 日动量从高到低排，验证「横截面动量排序是否比技术分排序有
+#: 信息」——买入线仍是 0.60，只换过线之后的排序。
+SELECTION_RANKS = ("score", "reverse", "random", "rel20")
 DEFAULT_SELECTION_RANK = "score"
 
 #: 成功记录固定的 15 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。

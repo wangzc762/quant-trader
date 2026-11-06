@@ -22,11 +22,13 @@ _BENCHMARK_SYMBOL = "IDX000300"
 # 10 天能容下周末+短假，但挡得住「基准历史缺一大段」这种数量级的错位。
 _BENCHMARK_ALIGN_DAYS = 10
 
-# 选股排名模式（对照实验用）：只认这三个小写字面量，别的一律按 "score"。
+# 选股排名模式（对照实验用）：只认这四个小写字面量，别的一律按 "score"。
 # 只做去首尾空白，不做大小写宽松匹配——"REVERSE "（大写）按非法处理，会以
 # selection_rank_requested 回显，而不是悄悄跑成另一组对照；"reverse " 这种
 # 只多了空白的手写配置则会被接受（空白不是语义）。
-_SELECTION_RANKS = ("score", "reverse", "random")
+# "rel20" = 按 20 日动量（qbot_strategies.trailing_return）从高到低排，
+# 用来验证「横截面动量排序是否比技术分排序有信息」；买入线不受它影响。
+_SELECTION_RANKS = ("score", "reverse", "random", "rel20")
 
 # 买入线：当天排名分 >= 0.6 的候选才算「过线」，才有资格排进买入队列。
 # 抽成常量是因为「过线/不过线」现在有两个读者：选股循环的 `score >= ...`
@@ -175,6 +177,62 @@ def evaluate_symbol(*args, **kwargs):
     """
     from backend.engine.qbot_strategies import evaluate_symbol as _impl
     return _impl(*args, **kwargs)
+
+
+def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
+    """按 `selection_rank` 对**已过线**的候选排序，返回新列表（不改入参）。
+
+    `scores` 是 `[(code, score, result), ...]`，只包含 `score >=
+    buy_score_threshold` 的标的 —— 排序发生在买入线之后，四种模式都不能把
+    0.59 的票放进来，也不改 `score` 本身。四种口径：
+
+    - `"score"`（默认）：`(-score, code)`，与改动前逐字节一致；
+    - `"reverse"`：`(score, code)`，在过线候选里挑分数最低的；
+    - `"random"`：键 = `random.Random(f"{seed}:{date_str}:{code}").random()`，
+      按键降序、同键按 code 升序。每个候选一个独立 `Random`：不碰全局 random
+      状态，同一天同一池完全可复现（跨进程一致，Mersenne Twister 对固定种子的
+      `random()` 序列是稳定的）；code 参与种子，同一只票在不同天/不同池里得到
+      不同键；键在排序前一次性算好，不依赖 universe 的遍历顺序；
+    - `"rel20"`：键 = `(-20日动量, code)`。动量由
+      `qbot_strategies.trailing_return(code, date_str, 20)` 惰性导入计算（只读
+      已加载的帧/库，不联网）。取不到的候选按「动量 = -inf」处理（所以排序键
+      是 `+inf`），沉到队尾；平票与 None 之间都再按 code 升序定序，因此仍是
+      全序，与 universe 输入顺序无关。
+
+    平票必须显式按代码升序定序：Python 排序是稳定的，只按分数排时同分标的会
+    保留 universe 的插入顺序 —— 同一批标的换个输入顺序就会选出不同的票
+    （实测同一 277 只池，CSV 行序 11 笔/+3.04%，按 (-bars, code) 重排后
+    9 笔/+3.85%）。`(-score, code)` 是全序，因此选股结果与输入顺序无关。
+
+    未知 `mode` 一律按 `"score"`（与 `__init__` 的解析口径一致：非法值回退
+    score，由 `selection_rank_requested` 回显原始请求）。
+    """
+    if mode == "random":
+        rk = {
+            code: random.Random(f"{seed}:{date_str}:{code}").random()
+            for code, _score, _result in scores
+        }
+        return sorted(scores, key=lambda x: (-rk[x[0]], x[0]))
+    if mode == "reverse":
+        return sorted(scores, key=lambda x: (x[1], x[0]))
+    if mode == "rel20":
+        # 惰性导入：qbot_strategies 会拉起 pandas 等重依赖，模块加载期不能碰
+        # （与 evaluate_symbol 转发同一个理由）。
+        from backend.engine import qbot_strategies
+        rk: dict[str, float] = {}
+        for code, _score, _result in scores:
+            ret = qbot_strategies.trailing_return(code, date_str, 20)
+            # bool 是 int 的子类；NaN/inf 也不能进排序键（比较全为 False 时
+            # sorted 的顺序取决于输入顺序，等于把全序破坏掉）。取不到动量按
+            # 「动量 = -inf」处理 → 排序键 -ret = +inf → 沉到队尾。
+            if (isinstance(ret, bool) or not isinstance(ret, (int, float))
+                    or not math.isfinite(float(ret))):
+                rk[code] = float("inf")
+            else:
+                rk[code] = -float(ret)
+        return sorted(scores, key=lambda x: (rk[x[0]], x[0]))
+    # "score"（默认）：与改动前逐字节一致
+    return sorted(scores, key=lambda x: (-x[1], x[0]))
 
 
 class BacktestEngine:
@@ -727,31 +785,10 @@ class BacktestEngine:
             # 平票必须按代码升序显式定序：Python 排序是稳定的，只按分数排时
             # 同分标的会保留 universe 的插入顺序 —— 同一批标的换个输入顺序
             # 就会选出不同的票（实测同一 277 只池，CSV 行序 11 笔/+3.04%，
-            # 按 (-bars, code) 重排后 9 笔/+3.85%）。(-score, code) 是全序，
-            # 因此选股结果与 universe 输入顺序无关。
-            if self.selection_rank == "random":
-                # 对照组：买入线判定仍是上面的真实 score（`score >=
-                # self.buy_score_threshold`，默认值 0.6 与生产 BUY_MIN 一致；
-                # `buy_score_threshold` 覆盖只会移动这条线，不改排序），这里只替换「排序」——
-                # 键按 (种子, 日期, code) 派生，每个候选一个独立 Random：
-                # - 同一天同一池完全可复现，跨进程也一致（Mersenne Twister
-                #   对固定种子的 random() 序列是稳定的），不碰全局 random 状态；
-                # - code 参与种子，同一只票在不同天/不同池里得到不同键；
-                # - 键在排序前一次性算好，不依赖 universe 的遍历顺序。
-                rk = {
-                    code: random.Random(
-                        f"{self.selection_random_seed}:{date_str}:{code}"
-                    ).random()
-                    for code, _score, _result in scores
-                }
-                scores.sort(key=lambda x: (-rk[x[0]], x[0]))
-            elif self.selection_rank == "reverse":
-                # 反向对照：过线候选里挑分数最低的（升序）。同分仍按 code
-                # 升序，保证全序、与 universe 输入顺序无关。买入线仍是 0.6，
-                # reverse 只改「过线之后怎么排」，不会把 0.59 的票放进来。
-                scores.sort(key=lambda x: (x[1], x[0]))
-            else:  # "score"（默认）：与改动前逐字节一致
-                scores.sort(key=lambda x: (-x[1], x[0]))
+            # 按 (-bars, code) 重排后 9 笔/+3.85%）。四种模式的完整口径见
+            # `_rank_candidates`：它返回全序，选股结果与 universe 输入顺序无关。
+            scores = _rank_candidates(
+                scores, self.selection_rank, date_str, self.selection_random_seed)
             slots = self.max_stocks - occupied
             limit = min(self.top_n, slots)
             cap = self.max_etf_picks

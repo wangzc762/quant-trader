@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import threading
 import time
 from datetime import datetime, timedelta
@@ -757,6 +758,85 @@ def has_bar_on(code: str, date_str: str) -> bool | None:
     if target > str(dates.max()):
         return None
     return bool((dates == target).any())
+
+
+def trailing_return(code: str, date_str: str, days: int = 20) -> float | None:
+    """截至 `date_str` 的 `days` 日动量：`close[-1] / close[-(days + 1)] - 1`。
+
+    `selection_rank="rel20"` 用它做「过线之后怎么排」的横截面动量对照：买入线
+    仍是 `technical score >= buy_score_threshold`，本函数只提供排序键，不参与
+    「能不能买」的判定。口径：
+
+    - 只取 `date <= date_str` 的 K 线（日期先正则化成 `YYYY-MM-DD` 再比较），
+      `date_str` 之后的行一根都不进来。前视偏差不会抛错，只会给出一条漂亮但
+      不可复现的曲线，所以这里必须自己挡住；
+    - 至少需要 `days + 1` 根；不够返回 `None`（由调用方决定排最后）；
+    - 收益只取窗口内最后两根端点，返回 `float`；
+    - 缺 `date`（或 `trade_date`）/`close` 列、`close` 非数值、端点非有限值、
+      基期收盘价为 0、空帧、`days <= 0`（含 `True` 这种 bool）一律返回 `None`。
+      异常在这里吞掉并记 `logger.debug`：动量排序是实验旋钮，一只坏标的不能把
+      整轮回测变成 error。
+
+    数据来源是**只读**的：先看已加载的 `_bars_cache[symbol]`（值仍是
+    `(df, ts)` 二元组），没有才 `bar_store.load_bars(symbol)`（只读库，不联网、
+    不 save），且**不写回 `_bars_cache`**：这个函数只服务于只读对照实验，把
+    「为算动量临时读出来的」帧留在缓存里，会改掉后续窗口/其它调用看到的帧
+    （`_bars_cache` 的键只有 symbol，没有日期区间）—— 同一份参数跑第二遍就可能
+    读到第一遍留下的帧，实验本身在改实验数据。代价是库读路径每只每交易日重读
+    一次；正常回测里 `prefetch_bars(write=False)` 已把库覆盖的帧放进缓存，
+    走的是上面的命中分支。
+
+    不校验 `_CACHE_TTL`：历史日线不会过期，而「绝不使用未来」由 `date_str`
+    过滤保证，与帧是什么时候取的无关。
+    """
+    try:
+        # bool 是 int 的子类：`days=True` 是笔误，不能当 1 天用。
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            return None
+        symbol = str(code).split(".")[0].zfill(6)
+        cached = _bars_cache.get(symbol)
+        if isinstance(cached, tuple) and cached and cached[0] is not None:
+            df = cached[0]
+        else:
+            # 只读路径：load_bars 不联网、不落库；结果**不**回填 `_bars_cache`。
+            df = bar_store.load_bars(symbol)
+        if df is None or len(df) == 0:
+            return None
+        date_col = "date" if "date" in df.columns else (
+            "trade_date" if "trade_date" in df.columns else None)
+        if date_col is None or "close" not in df.columns:
+            return None
+        dates = _frame_dates(df, date_col)
+        if dates is None or len(dates) != len(df):
+            return None
+        # 整列转 float：任何非数值（"abc"、None、字符串脏值）都会抛错 → None，
+        # 而不是让后面两个端点恰好是干净值时静默算出一个数。
+        closes = np.asarray(df["close"], dtype=float)
+        target = str(date_str)[:10]
+        if _dates_monotonic(dates):
+            # 单调帧：`dates <= target` 的根数恰好是 searchsorted(right) 的位置。
+            count = int(np.searchsorted(dates, target, side="right"))
+            if count < days + 1:
+                return None
+            last_idx, base_idx = count - 1, count - 1 - days
+        else:
+            # 乱序帧：先按日期排好再取窗口末尾，不能拿文件里的行序当时间序。
+            mask = dates <= target
+            if int(mask.sum()) < days + 1:
+                return None
+            picked = np.flatnonzero(mask)
+            picked = picked[np.argsort(dates[mask], kind="stable")]
+            last_idx, base_idx = int(picked[-1]), int(picked[-1 - days])
+        last_close = float(closes[last_idx])
+        base_close = float(closes[base_idx])
+        if not (math.isfinite(last_close) and math.isfinite(base_close)):
+            return None
+        if base_close == 0:
+            return None
+        return last_close / base_close - 1.0
+    except Exception as exc:  # 脏帧/脏列不该让整轮回测变成 error
+        logger.debug("trailing_return 失败 %s@%s(%r): %s", code, date_str, days, exc)
+        return None
 
 
 def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
