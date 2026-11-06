@@ -283,6 +283,7 @@ _CONFIG_LEVEL_KEYS = {
     "initial_cash": "--cash",
     "top_n": "--top-n",
     "selection_rank": "--selection-rank",
+    "selection_random_seed": "--selection-seed",
 }
 
 
@@ -290,7 +291,8 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
                  extra_risk: dict | None = None,
-                 selection_rank: str = DEFAULT_SELECTION_RANK) -> dict:
+                 selection_rank: str = DEFAULT_SELECTION_RANK,
+                 selection_seed: int | None = None) -> dict:
     """拼一条回测配置（纯函数，单测直接调）。
 
     字段顺序照抄实验脚本：`start_date` / `end_date` / `initial_cash` / `top_n` /
@@ -301,6 +303,9 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     自证，而不是靠「键缺失 = 关闭」这种隐式约定。
     `selection_rank` 同样显式落键（默认 "score"）：它是顶层配置，写进
     risk_overrides 引擎不读 —— 正是 `_CONFIG_LEVEL_KEYS` 要挡的那类静默空转。
+    `selection_seed` 只在给了非 None 时落键：引擎把「random 但没有合法 seed」
+    落回 score，这个退化必须由引擎自己记录（requested 字段），脚本不能替它编
+    一个种子 —— 否则「随机」会变成一条固定的伪随机曲线，看着像对照其实不是。
     """
     key = _text(mode).lower()
     if key not in MODE_FLAGS:
@@ -309,6 +314,13 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     if rank not in SELECTION_RANKS:
         raise RegimeAbError(
             f"未知排序口径 {selection_rank!r}（可选：{'/'.join(SELECTION_RANKS)}）")
+    seed: int | None = None
+    if selection_seed is not None:
+        if (not isinstance(selection_seed, int) or isinstance(selection_seed, bool)
+                or selection_seed < 0):
+            raise RegimeAbError(
+                f"selection_seed 必须是非负整数，收到 {selection_seed!r}")
+        seed = int(selection_seed)
     name = _text(win).lower()
     if name not in WINDOW_RANGES:
         raise RegimeAbError(
@@ -325,7 +337,7 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                 f"{_CONFIG_LEVEL_KEYS[name]}）；放进 risk_overrides 引擎不会读，"
                 "整批回测会静默跑成不含该开关的对照")
         risk_overrides[name] = value
-    return {
+    config = {
         "start_date": start,
         "end_date": end,
         "initial_cash": float(cash),
@@ -336,6 +348,9 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
         "market_regime": bool(MODE_FLAGS[key]),
         "selection_rank": rank,
     }
+    if seed is not None:
+        config["selection_random_seed"] = seed
+    return config
 
 
 # ── 纯函数：引擎返回值 → 固定字段记录 ───────────────────────────────────────
@@ -627,6 +642,10 @@ def _build_parser() -> argparse.ArgumentParser:
                               f"{'/'.join(SELECTION_RANKS)}"
                               f"（默认 {DEFAULT_SELECTION_RANK}）。reverse 用来验证"
                               "「评分有没有排序信息」"))
+    parser.add_argument("--selection-seed", dest="selection_seed", type=int,
+                        default=None, metavar="N",
+                        help=("随机排序的种子（只有 --selection-rank random 用得上）。"
+                              "不给时引擎会落回 score 并在 requested 里记 random"))
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=("逐条 JSON 落盘路径（JSONL，一行一条；默认 "
                               f"{DEFAULT_OUT}）"))
@@ -665,6 +684,8 @@ def main(argv: list[str] | None = None) -> int:
     if _text(args.selection_rank).strip().lower() not in SELECTION_RANKS:
         return _fail(f"--selection-rank 只认 {'/'.join(SELECTION_RANKS)}，"
                      f"收到 {args.selection_rank!r}")
+    if args.selection_seed is not None and args.selection_seed < 0:
+        return _fail(f"--selection-seed 必须 ≥ 0，收到 {args.selection_seed}")
 
     out_path = _text(args.out)
     if not out_path:
@@ -711,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"codes={len(codes)} cash={args.cash:g} top_n={args.top_n} "
                 f"max_stocks={args.max_stocks} "
                 f"selection_rank={args.selection_rank} "
+                f"selection_seed={args.selection_seed} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path}")
             for win in windows:
@@ -718,7 +740,8 @@ def main(argv: list[str] | None = None) -> int:
                     config = build_config(
                         codes, win, mode, cash=args.cash, top_n=args.top_n,
                         max_stocks=args.max_stocks, extra_risk=extra_risk,
-                        selection_rank=args.selection_rank)
+                        selection_rank=args.selection_rank,
+                        selection_seed=args.selection_seed)
                     task_id = f"{TASK_PREFIX}-{win}-{mode}"
                     started = time.perf_counter()
                     try:

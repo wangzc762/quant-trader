@@ -355,5 +355,33 @@ class SelectionRankTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class SelectionSeedTest(unittest.TestCase):
+    """`--selection-seed` 只在给了值时落键，绝不替引擎编种子。"""
+
+    def test_absent_by_default(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off")
+        self.assertNotIn("selection_random_seed", cfg,
+                         "没给 seed 就要让引擎自己把 random 落回 score")
+
+    def test_zero_is_kept(self) -> None:
+        cfg = ab.build_config(["600519"], "y2", "off", selection_rank="random",
+                              selection_seed=0)
+        self.assertEqual(cfg["selection_random_seed"], 0)
+        self.assertEqual(cfg["selection_rank"], "random")
+
+    def test_negative_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError):
+            ab.build_config(["600519"], "y2", "off", selection_seed=-1)
+
+    def test_bool_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError):
+            ab.build_config(["600519"], "y2", "off", selection_seed=True)
+
+    def test_cli_rejects_negative(self) -> None:
+        rc = ab.main(["--codes-file", "does-not-matter.txt",
+                      "--selection-seed", "-3"])
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
