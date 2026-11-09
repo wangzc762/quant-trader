@@ -250,8 +250,22 @@ class SummarizeTest(unittest.TestCase):
         summary = wf.summarize([])
         self.assertEqual(summary["n"], 0)
         self.assertEqual(summary["errors"], 0)
-        for key in ("mean", "sd", "min", "max", "win_rate"):
+        for key in ("mean", "sd", "min", "max", "win_rate", "dd_mean",
+                    "sharpe_mean", "calmar_mean"):
             self.assertIsNone(summary[key])
+
+    def test_risk_columns_average_over_segments(self) -> None:
+        summary = wf.summarize([
+            {"ret": 10.0, "dd": 5.0, "sharpe": 1.0},
+            {"ret": -2.0, "dd": 10.0, "sharpe": -0.5},
+            {"ret": 4.0, "dd": 0.0},                 # dd=0 跳过 calmar，sharpe 缺失也跳过
+            {"ret": 2.0},                             # 两个字段都缺
+        ])
+        self.assertEqual(summary["n"], 4)
+        self.assertEqual(summary["dd_mean"], 5.0)     # (5 + 10 + 0) / 3
+        self.assertEqual(summary["sharpe_mean"], 0.25)  # (1.0 + -0.5) / 2
+        # calmar = ret/dd，dd=0 的段被跳过：(2.0 + -0.2) / 2
+        self.assertEqual(summary["calmar_mean"], 0.9)
 
 
 class PairedDiffTest(unittest.TestCase):

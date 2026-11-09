@@ -124,7 +124,7 @@ TASK_PREFIX = "walk"
 #: 同口径：这里把每个窗口当同分布的一次抽样，用 n-1 才是无偏估计。单样本没有
 #: 离散度，`sd` 记 None（表里写 `-`），不是 0。
 SUMMARY_HEADERS = ("n", "ret_mean", "ret_sd", "ret_min", "ret_max",
-                   "win_rate", "errors")
+                   "win_rate", "dd_mean", "sharpe", "calmar", "errors")
 
 #: 配对差分表列。`skipped` = 并集里没能配成对的 label 数（只有一边、或该边
 #: 是失败行/缺 ret）；`positive_ratio` 是差值 > 0 的段数占比。
@@ -388,15 +388,23 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
 # ── 纯函数：汇总与配对差分 ──────────────────────────────────────────────────
 
 def summarize(rows) -> dict:
-    """汇总 `ret` 分布：`n / mean / sd / min / max / win_rate`（外加 errors）。
+    """汇总 `ret` 分布与风险指标：`n / mean / sd / min / max / win_rate /
+    dd_mean / sharpe_mean / calmar_mean`（外加 errors）。
 
     - 只统计**没有** `error` 且 `ret` 可转成有限数的行（失败段、NaN 行不进样本）；
     - `sd` 是**样本标准差（n-1）**，与 `backtest_seed_band` 的 `ret_sd` 同口径；
       单样本（n=1）没有离散度 → None，不是 0；
     - `win_rate` = `ret > 0` 的段数 / n，是 0~1 的**比例**（表里再乘 100 显示）；
+    - `dd_mean` 只统计有 `dd` 的段；`sharpe_mean` 只统计有 `sharpe` 的段；
+    - `calmar_mean` = 逐段 `ret / dd` 的均值（dd 为 0 或缺失的段跳过），它回答的
+      是「每承受 1% 回撤换回多少收益」，比单看收益更贴合这套策略的真实定位 ——
+      历轮读数反复显示它在牛市跑输自己的篮子、在熊市靠空仓/止损少亏；
     - n=0 时所有统计量都是 None（不除零、不编 0），`errors` 照常计数。
     """
     rets: list[float] = []
+    dds: list[float] = []
+    sharpes: list[float] = []
+    calmars: list[float] = []
     errors = 0
     for row in rows or ():
         if not isinstance(row, dict):
@@ -408,6 +416,14 @@ def summarize(rows) -> dict:
         if ret is None:
             continue
         rets.append(ret)
+        dd = _as_float(row.get("dd"))
+        if dd is not None:
+            dds.append(dd)
+            if dd > 0:
+                calmars.append(ret / dd)
+        sharpe = _as_float(row.get("sharpe"))
+        if sharpe is not None:
+            sharpes.append(sharpe)
     n = len(rets)
     return {
         "n": n,
@@ -416,6 +432,9 @@ def summarize(rows) -> dict:
         "min": round(min(rets), 2) if n else None,
         "max": round(max(rets), 2) if n else None,
         "win_rate": round(sum(1 for ret in rets if ret > 0) / n, 4) if n else None,
+        "dd_mean": round(statistics.mean(dds), 2) if dds else None,
+        "sharpe_mean": round(statistics.mean(sharpes), 3) if sharpes else None,
+        "calmar_mean": round(statistics.mean(calmars), 2) if calmars else None,
         "errors": errors,
     }
 
@@ -516,6 +535,9 @@ def format_summary(summary) -> str:
         _fmt_num(summary.get("min")),
         _fmt_num(summary.get("max")),
         _fmt_rate(summary.get("win_rate")),
+        _fmt_num(summary.get("dd_mean")),
+        _fmt_num(summary.get("sharpe_mean")),
+        _fmt_num(summary.get("calmar_mean")),
         _fmt_count(summary.get("errors")),
     )
     return _render_table(SUMMARY_HEADERS, [row])
