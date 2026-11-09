@@ -83,6 +83,11 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 均值 +4.33pp、代价是 dd 均值 9.29→11.21 —— 这个旋钮就是把「上涨段不杀、
     # 下跌段照杀」拆成可测的一档，而不是二选一。
     "hold_mode_regimes",
+    # 跳过「一手都买不起」的候选（默认关闭）：5600 元账户单标上限 1116 元时，
+    # 股价 >11.16 元的票按 100 股一手算就是 0 股 —— `_execute_buy` 会静默返回、
+    # 名额白白丢掉。打开后选股阶段就把这类候选跳过去，由排名更低的标的补位，
+    # 这才是小账户该有的口径（否则选出来的票根本下不了单）。
+    "skip_unaffordable",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -555,6 +560,21 @@ class BacktestEngine:
         self.hold_mode_days: int = 0
         # 已经数过的交易日（避免同一天被多只持仓重复计数）。
         self._hold_mode_seen: set[str] = set()
+        # 跳过「一手都买不起」的候选（默认关闭）。解析口径：只认真正的布尔值
+        # 和 "true"/"false" 字符串，别的写法一律关闭 + warning —— 这个开关会
+        # 改变选股结果，猜错方向的代价比多打一行日志大得多。
+        _skip_raw = risk_overrides.get("skip_unaffordable")
+        if isinstance(_skip_raw, bool):
+            self.skip_unaffordable: bool = _skip_raw
+        elif isinstance(_skip_raw, str) and _skip_raw.strip().lower() in ("true", "false"):
+            self.skip_unaffordable = _skip_raw.strip().lower() == "true"
+        elif _skip_raw is None:
+            self.skip_unaffordable = False
+        else:
+            logger.warning("skip_unaffordable 只接受布尔值（%r），按关闭处理", _skip_raw)
+            self.skip_unaffordable = False
+        # 因为买不起一手被跳过的候选数（只在开启时进 metrics）。
+        self.unaffordable_skips: int = 0
         # 每个 code 的行业 ETF 判定缓存：分类走 screener._classify_etf（惰性
         # import + 异常兜底），一天几十只候选 × 几百个交易日，重复分类没必要。
         self._sector_etf_cache: dict[str, bool] = {}
@@ -927,7 +947,7 @@ class BacktestEngine:
             limit = min(self.top_n, slots)
             cap = self.max_etf_picks
             sector_cap = self.max_sector_etf
-            if cap is None and sector_cap is None:
+            if cap is None and sector_cap is None and not self.skip_unaffordable:
                 # 不限（默认）：与改动前完全同一条路径 —— 直接切片，一次
                 # is_etf_code 都不调用，orders/nav_curve/metrics 逐字节不变。
                 picks = scores[:limit]
@@ -948,6 +968,9 @@ class BacktestEngine:
                 for item in scores:
                     if len(picks) >= limit:
                         break
+                    if self.skip_unaffordable and not self._affordable(item[0], date_str):
+                        self.unaffordable_skips += 1
+                        continue
                     if is_etf_code(item[0]):
                         if cap is not None and held_etf + picked_etf >= cap:
                             continue
@@ -1247,6 +1270,34 @@ class BacktestEngine:
         self.regime_days[name] += 1
         self._regime_cache[date_str] = regime
         return regime
+
+    def _affordable(self, code: str, date_str: str) -> bool:
+        """按「单标上限金额」判断一手够不够买；取不到价格时按买得起（不拦）。
+
+        口径与 `_execute_buy` 的 `max_by_pct` 一致：`total_assets * max_position_pct`
+        除以股价与一手股数后取整，至少一手才算买得起。这里用**决策日收盘**做
+        估算（成交是次日开盘，价格会动），只要求「大致买得起」，不要求精确：
+        目的是别把名额浪费在明显下不了单的标的上。
+        取不到价格时候必须放行 —— 否则一次取价失败会把候选直接删掉，
+        看起来像策略自己不想买。
+        """
+        from backend.engine.qbot_strategies import get_close_price
+
+        try:
+            price = get_close_price(code, date_str)
+        except Exception:  # noqa: BLE001 - 取价异常不该改变选股
+            return True
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return True
+        if not math.isfinite(price) or price <= 0:
+            return True
+        total_assets = self.cash + sum(
+            (pos.get("quantity", 0) or 0) * (pos.get("current_price", 0) or 0)
+            for pos in self.positions.values())
+        unit = total_assets * self.max_position_pct
+        return unit >= price * self.lot_size
 
     def _is_hold_mode(self, date_str: str) -> bool:
         """当天是否处于「暂停离场」档位（默认关闭时恒 False，不碰行情）。
@@ -1844,6 +1895,10 @@ class BacktestEngine:
         # 暂停离场：只在配置了档位时出现（error / 空曲线路径兜底）。
         if self.hold_mode_regimes and "hold_mode" not in metrics:
             metrics["hold_mode"] = self._hold_mode_metrics()
+        # 买不起一手的候选：只在开关打开时出现（记录被跳过的次数，
+        # 与 lot_size_skips 对照读 —— 后者是「真到了下单才发现买不起」）。
+        if self.skip_unaffordable and "unaffordable_skips" not in metrics:
+            metrics["unaffordable_skips"] = int(self.unaffordable_skips)
         # 行业 ETF 配额：同上，只在设了上限时出现（error / 空曲线路径兜底）。
         if self.max_sector_etf is not None and "max_sector_etf" not in metrics:
             metrics.update(self._sector_etf_metrics())
@@ -2021,6 +2076,8 @@ class BacktestEngine:
         # 暂停离场：只在配置了档位时加键（默认关闭，键表不变）。
         if self.hold_mode_regimes:
             metrics["hold_mode"] = self._hold_mode_metrics()
+        if self.skip_unaffordable:
+            metrics["unaffordable_skips"] = int(self.unaffordable_skips)
         # 行业 ETF 配额：只在设了上限时加键（默认 None = 不限，键表不变）。
         if self.max_sector_etf is not None:
             metrics.update(self._sector_etf_metrics())
