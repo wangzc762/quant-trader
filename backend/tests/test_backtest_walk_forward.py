@@ -210,6 +210,48 @@ class RunSegmentsTest(unittest.TestCase):
         self.assertIsNone(wf._lot_skips({"metrics": None}))
         self.assertEqual(wf._lot_skips({"metrics": {"lot_size_skips": 3}}), 3)
 
+    def test_entries_sink_gets_each_segment_orders(self) -> None:
+        """成交明细按段交给 sink：复盘「买了什么、为什么卖」只靠这一路。"""
+        segments = wf.generate_segments("2023-01-01", "2023-07-01", 3, 3)
+        orders = [{"date": "2023-02-01", "side": "buy", "code": "000001"}]
+        seen: list[tuple] = []
+
+        def runner(config, task_id):
+            return {"metrics": _metrics(), "orders": orders}
+
+        wf.run_segments(["000001"], segments, runner=runner,
+                        entries_sink=lambda label, rows: seen.append((label, rows)))
+        self.assertEqual([label for label, _ in seen],
+                         [s["label"] for s in segments])
+        self.assertEqual(seen[0][1], orders)
+
+    def test_entries_sink_skips_failed_segment(self) -> None:
+        """失败段没有成交，不能给 sink 喂一个空列表冒充「这段没交易」。"""
+        segments = wf.generate_segments("2023-01-01", "2023-07-01", 3, 3)
+        calls = {"n": 0}
+        seen: list[str] = []
+
+        def runner(config, task_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return {"metrics": _metrics(), "orders": []}
+
+        wf.run_segments(["000001"], segments, runner=runner,
+                        entries_sink=lambda label, rows: seen.append(label))
+        self.assertEqual(seen, [segments[1]["label"]])
+
+    def test_entries_sink_absent_orders_uses_empty_list(self) -> None:
+        segments = wf.generate_segments("2023-01-01", "2023-04-01", 3, 3)
+        seen: list[list] = []
+
+        def runner(config, task_id):
+            return {"metrics": _metrics()}
+
+        wf.run_segments(["000001"], segments, runner=runner,
+                        entries_sink=lambda label, rows: seen.append(rows))
+        self.assertEqual(seen, [[]])
+
     def test_single_failure_does_not_stop_the_batch(self) -> None:
         calls = {"n": 0}
         segments = wf.generate_segments("2023-01-01", "2024-01-01", 3, 3)
@@ -448,6 +490,37 @@ class WalkForwardCliTest(unittest.TestCase):
         code, _, stderr = self._run(self._base("--compare", bad))
         self.assertEqual(code, 2)
         self.assertIn("第 1 行", stderr)
+
+    def test_orders_flag_writes_orders_jsonl(self) -> None:
+        """`--orders` 把每段成交流水单独落盘，且不影响 --out 的行结构。"""
+        orders_path = os.path.join(self.tmp, "orders.jsonl")
+        first = [{"date": "2023-02-01", "side": "buy", "code": "000001"}]
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0), "orders": first},
+                {"metrics": _metrics(2.0, -3.0), "orders": []},
+            ]
+            code, _, _ = self._run(self._base(
+                "--start", "2023-01-01", "--end", "2023-07-01",
+                "--segment-months", "3", "--step-months", "3",
+                "--orders", orders_path))
+        self.assertEqual(code, 0)
+        with open(orders_path, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle if line.strip()]
+        self.assertEqual([r["label"] for r in rows],
+                         ["2023-01-01_2023-04-01", "2023-04-01_2023-07-01"])
+        self.assertEqual(rows[0]["orders"], first)
+        self.assertEqual(rows[1]["orders"], [])
+
+    def test_orders_same_path_as_out_is_rc2(self) -> None:
+        code, _, stderr = self._run(self._base("--orders", self.out_path))
+        self.assertEqual(code, 2)
+        self.assertIn("--orders", stderr)
+
+    def test_orders_same_path_as_codes_file_is_rc2(self) -> None:
+        code, _, stderr = self._run(self._base("--orders", self.codes_path))
+        self.assertEqual(code, 2)
+        self.assertIn("--orders", stderr)
 
     def test_happy_path_writes_two_segments(self) -> None:
         with mock.patch.object(wf, "BacktestEngine") as engine_cls:

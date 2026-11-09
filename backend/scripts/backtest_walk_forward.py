@@ -70,6 +70,7 @@ import json
 import statistics
 import sys
 import time
+from contextlib import nullcontext
 from datetime import date, datetime
 
 # 模块级 import 是刻意的：测试契约要求
@@ -360,13 +361,17 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
                  selection_seed: int | None = None,
                  config_label: str = "", runner=None,
-                 on_record=None) -> list[dict]:
+                 on_record=None, entries_sink=None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
 
     `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
     单段异常只坏这一条（错误文本截到 `ERROR_LIMIT`），**不中断整批**，与 A/B、
     种子带同一条跑批契约。失败行只有 label/error 两个键：它没有读数，不该被
     汇总或差分当成一个 0。
+
+    `entries_sink(label, orders)` 若给出，则每段成功后把该段的 `orders`
+    （买/卖流水，含 reason 与 pnl）交给它。失败段不调它 —— 没有成交就别说
+    「这段没有买卖」。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -396,6 +401,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                 "lot_skips": _lot_skips(result),
                 "config_label": tag,
             }
+            if entries_sink is not None:
+                entries_sink(label, list(result.get("orders") or ()))
         except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
             record = {"label": label, "error": str(exc)[:ERROR_LIMIT]}
         records.append(record)
@@ -669,6 +676,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--label", default=None, metavar="TEXT",
                         help=("写进每行的配置标签，用于区分产物（默认用 "
                               "`排序口径|风控摘要`）"))
+    parser.add_argument("--orders", default=None, metavar="PATH",
+                        help=("逐段导出成交流水（JSONL，一行一段："
+                              "`{\"label\", \"orders\": [...]}`）。成交明细不写 "
+                              "--out，否则每行会膨胀几百倍；只在需要复盘"
+                              "「买了什么、为什么卖」时才加这个开关"))
     return parser
 
 
@@ -730,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
         return _fail("--out 不能为空")
     log_path = _text(args.log) or _default_log_path(out_path)
     compare_path = _text(args.compare)
+    orders_path = _text(getattr(args, "orders", ""))
 
     if _same_path(out_path, log_path):
         return _fail(f"--out 与 --log 不能是同一个文件：{out_path}")
@@ -740,6 +753,13 @@ def main(argv: list[str] | None = None) -> int:
             return _fail(f"--compare 不能与 --out 是同一个文件：{compare_path}")
         if _same_path(compare_path, log_path):
             return _fail(f"--compare 不能与 --log 是同一个文件：{compare_path}")
+    if orders_path:
+        for other_name, other in (("--out", out_path), ("--log", log_path),
+                                  ("--codes-file", codes_path)):
+            if _same_path(orders_path, other):
+                return _fail(f"--orders 不能与 {other_name} 是同一个文件：{orders_path}")
+        if compare_path and _same_path(orders_path, compare_path):
+            return _fail(f"--orders 不能与 --compare 是同一个文件：{orders_path}")
 
     try:
         codes = _load_codes(codes_path)
@@ -769,6 +789,16 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             out_fh.close()
             raise
+        if orders_path:
+            try:
+                _ensure_parent(orders_path)
+                orders_fh = open(orders_path, "w", encoding="utf-8", newline="\n")
+            except OSError:
+                out_fh.close()
+                log_fh.close()
+                raise
+        else:
+            orders_fh = None
     except OSError as exc:
         return _fail(f"打不开输出文件（--out {out_path} / --log {log_path}）：{exc}")
 
@@ -782,7 +812,16 @@ def main(argv: list[str] | None = None) -> int:
         print(line, flush=True)
         _write_log(log_fh, f"[{record.get('label')}] {line}")
 
-    with out_fh, log_fh:
+    def _emit_orders(label: str, orders: list) -> None:
+        """把一段的成交流水写成一行。逐行 flush：进程被杀也留得下已跑完的段。"""
+        if orders_fh is None:
+            return
+        line = json.dumps({"label": label, "orders": orders},
+                          ensure_ascii=False, default=str)
+        orders_fh.write(line + "\n")
+        orders_fh.flush()
+
+    with out_fh, log_fh, (nullcontext() if orders_fh is None else orders_fh):
         try:
             _write_log(
                 log_fh,
@@ -796,6 +835,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"label={config_label} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
+                f"orders={orders_path or '-'} "
                 f"compare={compare_path or '-'}")
             for message in warnings:
                 _write_log(log_fh, f"warning：{message}")
@@ -805,7 +845,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_stocks=args.max_stocks, extra_risk=extra_risk,
                 mode=args.modes, selection_rank=args.selection_rank,
                 selection_seed=args.selection_seed,
-                config_label=config_label, on_record=_emit)
+                config_label=config_label, on_record=_emit,
+                entries_sink=_emit_orders if orders_fh is not None else None)
 
             summary = summarize(records)
             table = format_summary(summary)
