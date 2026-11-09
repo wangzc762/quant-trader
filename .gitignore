@@ -63,3 +63,7 @@ MONGODB_CREDENTIAL_ROTATION_HARDENING_SPEC.md
 
 # 临时运维脚本与调试产物（换会话前留的排查文件）
 .tmp_ops/
+
+# autoloop scratch
+.dsh-autoloop/tmp/
+
