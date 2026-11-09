@@ -71,6 +71,12 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 它只改回测判据，不动生产：阈值是「过滤器」而不是排序，随 seed 的噪声
     # 不抵消它的效果，所以是当前最值得量的旋钮（第 29 轮）。
     "buy_score_threshold",
+    # 移动止损（默认关闭）：盈利达到 trailing_stop_pct 后转向「从最高点回撤
+    # trailing_give_back_pct 就卖」，两个键必须同时合法才生效。它不是又一个
+    # 排序旋钮 —— 第 28 轮的后验证据是「止损砍对了（卖出后继续跑输）、止盈砍早了
+    # （y3 卖出后还多涨 4.6~9.7pp）」，固定 +20% 止盈在牛市直接把赢家截断。
+    "trailing_stop_pct",
+    "trailing_give_back_pct",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -146,6 +152,29 @@ def _parse_buy_threshold(value) -> float:
         logger.warning("buy_score_threshold 超出 (0, 1]（%r），回落 %.2f",
                        value, _BUY_SCORE_THRESHOLD)
         return _BUY_SCORE_THRESHOLD
+    return number
+
+
+def _parse_fraction(value, key: str) -> float | None:
+    """解析 `trailing_*` 这类「(0, 1) 区间内的小数」，非法值返回 None（= 关掉）。
+
+    与 `_parse_buy_threshold` 的区别：这里没有「合理的默认值」，缺省就应该是
+    关闭，所以非法/缺失一律 None，由调用方决定要不要 warning。0 也不算合法：
+    「回撤 0% 就卖」等价于「一涨就卖」，不是用户想表达的东西。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        logger.warning("%s 不接受 bool（%r），按关闭处理", key, value)
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        logger.warning("%s 不是数值（%r），按关闭处理", key, value)
+        return None
+    if not math.isfinite(number) or not 0.0 < number < 1.0:
+        logger.warning("%s 超出 (0, 1)（%r），按关闭处理", key, value)
+        return None
     return number
 
 
@@ -458,6 +487,24 @@ class BacktestEngine:
         # 一手都买不了（2026-11-09 在 5600 本金的 walk-forward 里实测到）。
         self.lot_size_skips: int = 0
         self.cash_skips: int = 0
+        # 移动止损（默认关闭）：盈利达到 `trailing_stop_pct` 之后，止损线改成
+        # 「从持仓期最高价回撤 `trailing_give_back_pct`」，并**停用固定止盈** ——
+        # 让赢家跑正是这个开关的目的，留着 +20% 止盈等于没开。
+        # 两个键必须同时合法才生效；只给一个时 warning 并按关闭处理，
+        # 不猜「另一个用默认值」（半套配置会跑出一个说不清是哪套规则的曲线）。
+        _trail_arm = _parse_fraction(
+            risk_overrides.get("trailing_stop_pct"), "trailing_stop_pct")
+        _trail_give = _parse_fraction(
+            risk_overrides.get("trailing_give_back_pct"), "trailing_give_back_pct")
+        if (_trail_arm is None) != (_trail_give is None):
+            logger.warning(
+                "移动止损需要 trailing_stop_pct 与 trailing_give_back_pct 同时给出，"
+                "当前只设了一个，按关闭处理")
+            _trail_arm = _trail_give = None
+        self.trailing_stop_pct: float | None = _trail_arm
+        self.trailing_give_back_pct: float | None = _trail_give
+        # 移动止损成交笔数（只在开启时进 metrics）。
+        self.trailing_exits: int = 0
         # 每个 code 的行业 ETF 判定缓存：分类走 screener._classify_etf（惰性
         # import + 异常兜底），一天几十只候选 × 几百个交易日，重复分类没必要。
         self._sector_etf_cache: dict[str, bool] = {}
@@ -679,12 +726,21 @@ class BacktestEngine:
                     continue
             pnl_pct = (price - cost) / cost
             stop_line = pos.get("stop_line") or cost * (1 - self.stop_loss_pct)
+            # 移动止损的峰值每根收盘更新一次（只在开启时写这个键；关闭时持仓
+            # 字典里没有 high_price，orders/nav_curve 与改动前逐字节一致）。
+            if self.trailing_stop_pct is not None:
+                peak = pos.get("high_price") or cost
+                if price > peak:
+                    pos["high_price"] = price
             # 持有自然日（不是交易日）：跨周末/假期的持仓按日历天到期，
             # 与 order 上的 hold_days 同一口径。提到 elif 链之前算一次，下面
             # 两个时间分支（无条件到期 / 条件式浮亏到期）共用。`_hold_days`
             # 是纯函数（解析失败返回 0），关闭时这里只是白算一个整数，
             # 不产生任何 orders/nav_curve/metrics 差异。
             held_days = self._hold_days(pos["buy_date"], date_str)
+            # 移动止损判定放在链外算一次：`_trailing_trigger` 要么一次都不跑
+            # （关闭时），要么只跑一次；放进 elif 条件里会在命中时被调用两遍。
+            trailing_give_back = self._trailing_trigger(pos, price)
             # 多选一的 elif 链保证「同一只票一天最多排一次卖出」：止损/止盈已经
             # 排上的仓位不会被到期换仓重复 append（否则次日开盘会卖出两次，
             # 第二次因仓位已 pop 而静默丢弃，metrics 的 exit_reasons 还会重复计数）。
@@ -694,7 +750,20 @@ class BacktestEngine:
                     "code": code,
                     "reason": f"止损({mode_label}) {pnl_pct:.1%}，线 ¥{stop_line:.2f}",
                 })
-            elif pnl_pct >= self.take_profit_pct:
+            elif trailing_give_back is not None:
+                # 移动止损：盈利已过武装线、又从峰值回落够多 → 明天开盘卖出。
+                # 排在止损之后：同一天既破硬止损线又满足回撤条件时，按更差的
+                # 那个（硬止损）记账，与既有的「止损优先」口径一致。
+                peak = pos.get("high_price") or cost
+                self.trailing_exits += 1
+                self.pending_sells.append({
+                    "code": code,
+                    "reason": (f"移动止损 回撤{trailing_give_back:.1%}"
+                               f"（峰值 {(peak - cost) / cost:+.1%}）"),
+                })
+            elif self.trailing_stop_pct is None and pnl_pct >= self.take_profit_pct:
+                # 开了移动止损就不再有固定止盈：让赢家跑到回撤线触发为止，
+                # 否则 +20% 的止盈会先一步把仓位砍掉，等于没开。
                 self.pending_sells.append({
                     "code": code, "reason": f"止盈 {pnl_pct:.1%}",
                 })
@@ -999,6 +1068,10 @@ class BacktestEngine:
         if low_price <= stop_line:
             self.intraday_exit_fills += 1
             return stop_line, _reason("止损", stop_line)
+        # 开了移动止损就没有固定止盈：+20% 的盘中卖点会先于回撤线触发，
+        # 把「让赢家跑」直接抵消掉。止损两条分支保持不变。
+        if self.trailing_stop_pct is not None:
+            return None
         if open_price >= tp_price:
             self.intraday_exit_fills += 1
             self.intraday_gap_fills += 1
@@ -1036,6 +1109,43 @@ class BacktestEngine:
             "gap_fills": int(self.intraday_gap_fills),
             "take_profit_fills": int(self.intraday_tp_fills),
         }
+
+    def _trailing_stop_metrics(self) -> dict:
+        """移动止损的可观测快照（只在开启时进 metrics）。
+
+        键与顺序固定：enabled / stop_pct / give_back_pct / exits。
+        `exits` 只数**收盘链**排队卖出的笔数；开启移动止损后固定止盈已停用，
+        所以 exit_reasons 里的「止盈」桶应当归零，两者可以互相印证。
+        """
+        return {
+            "enabled": True,
+            "stop_pct": self.trailing_stop_pct,
+            "give_back_pct": self.trailing_give_back_pct,
+            "exits": int(self.trailing_exits),
+        }
+
+    def _trailing_trigger(self, pos: dict, price: float) -> float | None:
+        """移动止损是否触发：返回「从峰值回撤的幅度」，未触发/未武装返回 None.
+
+        口径：
+        - 武装条件 `(峰值 - 成本)/成本 >= trailing_stop_pct` —— 没赚到这条线的
+          仓位仍按原 −8% 硬止损走，不参与移动止损；
+        - 触发条件 `(峰值 - 现价)/峰值 >= trailing_give_back_pct`；
+        - 峰值取 `pos["high_price"]`（每根收盘更新，见 `_simulate_day`），
+          所以同一根 K 线里「先创新高再回落」不会漏判 —— 峰值已经记进来了。
+        """
+        if self.trailing_stop_pct is None or self.trailing_give_back_pct is None:
+            return None
+        cost = pos.get("cost_price") or 0.0
+        peak = pos.get("high_price") or 0.0
+        if cost <= 0 or peak <= 0 or price <= 0:
+            return None
+        if (peak - cost) / cost < self.trailing_stop_pct:
+            return None
+        give_back = (peak - price) / peak
+        if give_back >= self.trailing_give_back_pct:
+            return give_back
+        return None
 
     # ── 大盘闸门（只有 config["market_regime"]=True 时才会被调用） ──────
     def _regime_as_of_day(self, date_str: str) -> dict | None:
@@ -1236,6 +1346,10 @@ class BacktestEngine:
             "stop_line": round(stop_line, 4),
             "entry_atr": entry_atr if self.stop_loss_mode == "atr" else None,
         }
+        if self.trailing_stop_pct is not None:
+            # 移动止损的峰值从成本价起算；关闭时这个键不存在（持仓字典与旧
+            # 结果逐字节一致，若干测试对精确键表断言）。
+            self.positions[code]["high_price"] = price
         order = {
             "date": date_str, "code": code, "action": "买入",
             "price": round(price, 4), "quantity": qty,
@@ -1631,6 +1745,10 @@ class BacktestEngine:
         # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
         if self.intraday_stops and "intraday_stops" not in metrics:
             metrics["intraday_stops"] = self._intraday_stops_metrics()
+        # 移动止损：只在开启时出现（done / error / 空曲线三条路径都要能看出
+        # 开关开没开、回撤线设成多少、实际卖出几笔）。
+        if self.trailing_stop_pct is not None and "trailing_stop" not in metrics:
+            metrics["trailing_stop"] = self._trailing_stop_metrics()
         # 行业 ETF 配额：同上，只在设了上限时出现（error / 空曲线路径兜底）。
         if self.max_sector_etf is not None and "max_sector_etf" not in metrics:
             metrics.update(self._sector_etf_metrics())
@@ -1678,7 +1796,7 @@ class BacktestEngine:
         # 前缀顺序即匹配优先级：到期换仓必须排在「回测结束平仓」之前，否则
         # 一旦哪天给结束平仓的原因改写成带「到期」字样就会被错归，且新原因
         # 没有桶时会掉进 unknown。新增原因时只往这里加，不要改已有标签。
-        labels = ("止损", "止盈", "到期换仓", "浮亏到期", "替换最弱", "回测结束平仓")
+        labels = ("止损", "移动止损", "止盈", "到期换仓", "浮亏到期", "替换最弱", "回测结束平仓")
         for order in self.orders:
             if order.get("action") != "卖出":
                 continue
@@ -1801,6 +1919,10 @@ class BacktestEngine:
         # （若干测试对精确键表断言）。
         if self.intraday_stops:
             metrics["intraday_stops"] = self._intraday_stops_metrics()
+        # 移动止损：同上，只在开启时加键（关闭时持仓里没有 high_price、
+        # 固定止盈照旧，键表与改动前一致）。
+        if self.trailing_stop_pct is not None:
+            metrics["trailing_stop"] = self._trailing_stop_metrics()
         # 行业 ETF 配额：只在设了上限时加键（默认 None = 不限，键表不变）。
         if self.max_sector_etf is not None:
             metrics.update(self._sector_etf_metrics())
