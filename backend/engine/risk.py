@@ -36,6 +36,19 @@ class RiskEngine:
         self.stop_loss_mode: str = cfg.get("stop_loss_mode", "pct")
         self.atr_risk_pct: float = cfg.get("atr_risk_pct", 0.01)
         self.atr_stop_multiplier: float = cfg.get("atr_stop_multiplier", 2.0)
+        # 大盘档位系数是否参与下单金额（默认开 = 现行行为）。
+        # 关掉后 `market_position_scale()` 恒为 1.0，所有下单按
+        # `总资产 × max_position_pct` 全额计算。
+        #
+        # 为什么做成开关（2026-11-09，第 37 轮）：5600 元本金的账户上，
+        # 5 个名额 × 20% × 0.5 = 每笔 558 元 —— 一手 100 股只要股价 >5.58 元
+        # 就买不起，回测 15 段里丢了 472 个名额，收益从 +4.94%/段掉到 −3.08%/段。
+        # 而选股阶段的预算分配（screener._allocate_deploy_budget）用的是
+        # **不含系数**的 `总资产 × max_position_pct`，两处口径本来就不一致。
+        # 小账户应该关掉这个系数、同时把 max_stocks 调小（3 个名额 × 20%
+        # 的 15 段读数是收益 +5.28%、回撤 5.66%，优于满配的 +4.94%/9.29%）。
+        self.regime_position_scale: bool = bool(
+            cfg.get("regime_position_scale", True))
         # 手续费也吃现金：算「最多能买多少股」时必须把它算进去，否则最后一笔
         # 会算出一个「金额刚好等于现金」的数量，下单时再被资金不足拒掉。
         mcfg = get_config().get("matching", {}) or {}
@@ -132,7 +145,10 @@ class RiskEngine:
 
         取不到时**不能按 1.0**：判断不了大盘就按中性档下手，否则「指数数据坏了」
         会以「满仓」的方式影响每一笔买入（与 market_regime 的未知档同口径）。
+        `risk.regime_position_scale: false` 时恒为 1.0（小账户口径，见 __init__）。
         """
+        if not getattr(self, "regime_position_scale", True):
+            return 1.0
         try:
             from backend.engine.market_regime import get_regime
             return float(get_regime().get("position_scale", 0.5))

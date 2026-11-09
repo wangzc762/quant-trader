@@ -85,6 +85,13 @@ risk:
   stop_loss_pct: 0.08         # 个股止损线 8%
   take_profit_pct: 0.20       # 个股止盈线 20%
   position_mode: pct           # 仓位计算模式: pct(百分比) / atr(ATR动态)
+  # 大盘档位系数是否参与下单金额（true = 现行行为）。
+  # 关掉后每笔按「总资产 × max_position_pct」全额计算，不再乘 0.5。
+  # 5600 元本金这类小账户建议关掉并把 max_stocks 调小（3 个名额 × 20%
+  # 的 15 段读数是 +5.28%/段、回撤 5.66%，满配 5 个名额是 +4.94%/9.29%，
+  # 5 个名额 × 半仓则降到 −3.08%/9.43% —— 半仓把每笔压到 558 元，
+  # 一手 100 股连 5.58 元以上的票都买不进）。
+  regime_position_scale: true
   stop_loss_mode: pct          # 止损模式: pct(百分比) / atr(ATR动态)
   atr_risk_pct: 0.01           # ATR模式: 每笔风险占总资产比例 1%
   atr_stop_multiplier: 2.0     # ATR模式: 止损线 = 成本价 - N × ATR
