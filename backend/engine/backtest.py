@@ -77,6 +77,12 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # （y3 卖出后还多涨 4.6~9.7pp）」，固定 +20% 止盈在牛市直接把赢家截断。
     "trailing_stop_pct",
     "trailing_give_back_pct",
+    # 按大盘档位暂停离场（默认关闭）：列出的档位里不判止损/止盈/移动止损，
+    # 只保留「更强标的替换」与窗口结束。第 36 轮的配对反事实显示：15 段 246 笔
+    # 闭环里离场对同笔交易是 −1792 元的净损耗，而「无离场+替换」在 15 段上
+    # 均值 +4.33pp、代价是 dd 均值 9.29→11.21 —— 这个旋钮就是把「上涨段不杀、
+    # 下跌段照杀」拆成可测的一档，而不是二选一。
+    "hold_mode_regimes",
     "stop_loss_mode",
     "atr_stop_multiplier",
     "position_mode",
@@ -176,6 +182,40 @@ def _parse_fraction(value, key: str) -> float | None:
         logger.warning("%s 超出 (0, 1)（%r），按关闭处理", key, value)
         return None
     return number
+
+
+_REGIME_NAMES = ("进攻", "中性", "防御", "未知")
+
+
+def _parse_regime_set(value, key: str) -> frozenset:
+    """解析「档位集合」配置：返回其中的合法档位名集合，空集合 = 关闭。
+
+    接受字符串（逗号/顿号/斜杠/空格分隔）或可迭代对象。不认识的词逐个 warning
+    后丢弃 —— 档位名是 `market_regime` 的公开词汇（进攻/中性/防御/未知），
+    写错一个字就静默变成「永不生效」是最难查的一类实验事故。
+    """
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        raw = value
+        for sep in ("，", "、", "/", "|", ";", "；"):
+            raw = raw.replace(sep, ",")
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = [str(part).strip() for part in value]
+    else:
+        logger.warning("%s 需要字符串或列表（%r），按关闭处理", key, value)
+        return frozenset()
+    keep = set()
+    for item in items:
+        if not item:
+            continue
+        if item in _REGIME_NAMES:
+            keep.add(item)
+        else:
+            logger.warning("%s 里的档位名不认识（%r），忽略；合法值: %s",
+                           key, item, "/".join(_REGIME_NAMES))
+    return frozenset(keep)
 
 
 def _safe_position_scale(value) -> float:
@@ -505,6 +545,16 @@ class BacktestEngine:
         self.trailing_give_back_pct: float | None = _trail_give
         # 移动止损成交笔数（只在开启时进 metrics）。
         self.trailing_exits: int = 0
+        # 按大盘档位暂停离场（默认关闭）：配置的档位里不判止损/止盈/移动止损。
+        # 解析失败或给了空集合 = 关闭，此时 orders/nav_curve/metrics 与改动前
+        # 逐字节一致（新增路径只是一个布尔判断）。档位取不到（regime_errors）
+        # 时不暂停 —— 宁可照常执行风控，也不能因为指数数据缺失让仓位裸奔。
+        self.hold_mode_regimes: frozenset = _parse_regime_set(
+            risk_overrides.get("hold_mode_regimes"), "hold_mode_regimes")
+        # 暂停离场的交易日数（只在开启时进 metrics）。
+        self.hold_mode_days: int = 0
+        # 已经数过的交易日（避免同一天被多只持仓重复计数）。
+        self._hold_mode_seen: set[str] = set()
         # 每个 code 的行业 ETF 判定缓存：分类走 screener._classify_etf（惰性
         # import + 异常兜底），一天几十只候选 × 几百个交易日，重复分类没必要。
         self._sector_etf_cache: dict[str, bool] = {}
@@ -707,6 +757,9 @@ class BacktestEngine:
 
         # ── 3. 收盘判断止损/止盈/到期换仓/浮亏到期 → 明日开盘执行 ─
         # `list(...)`：盘中成交会在循环体里 pop 掉已结算的仓位，不能边迭代边改 dict。
+        # 暂停离场（hold_mode_regimes）按日算一次：档位是市场级信号，同一天对所有
+        # 持仓一致，放进循环里会按持仓数重复问同一段指数 K 线。
+        hold_mode = self._is_hold_mode(date_str)
         for code, pos in list(self.positions.items()):
             price = pos.get("current_price", 0)
             cost = pos["cost_price"]
@@ -744,13 +797,17 @@ class BacktestEngine:
             # 多选一的 elif 链保证「同一只票一天最多排一次卖出」：止损/止盈已经
             # 排上的仓位不会被到期换仓重复 append（否则次日开盘会卖出两次，
             # 第二次因仓位已 pop 而静默丢弃，metrics 的 exit_reasons 还会重复计数）。
-            if price <= stop_line:
+            # 暂停离场：`hold_mode` 为真时跳过止损/移动止损/止盈三条价格路径。
+            # 时间型卖出（到期换仓、浮亏到期）仍然生效 —— 它们是显式打开的时间
+            # 旋钮，语义上属于「换手」而不是「价格触发」，一并暂停会让实验变成
+            # 两件事同时改。替换最弱持仓在 3.5 步，本来就不看价格线。
+            if price <= stop_line and not hold_mode:
                 mode_label = "ATR" if pos.get("entry_atr") else "pct"
                 self.pending_sells.append({
                     "code": code,
                     "reason": f"止损({mode_label}) {pnl_pct:.1%}，线 ¥{stop_line:.2f}",
                 })
-            elif trailing_give_back is not None:
+            elif trailing_give_back is not None and not hold_mode:
                 # 移动止损：盈利已过武装线、又从峰值回落够多 → 明天开盘卖出。
                 # 排在止损之后：同一天既破硬止损线又满足回撤条件时，按更差的
                 # 那个（硬止损）记账，与既有的「止损优先」口径一致。
@@ -761,7 +818,8 @@ class BacktestEngine:
                     "reason": (f"移动止损 回撤{trailing_give_back:.1%}"
                                f"（峰值 {(peak - cost) / cost:+.1%}）"),
                 })
-            elif self.trailing_stop_pct is None and pnl_pct >= self.take_profit_pct:
+            elif (self.trailing_stop_pct is None and pnl_pct >= self.take_profit_pct
+                  and not hold_mode):
                 # 开了移动止损就不再有固定止盈：让赢家跑到回撤线触发为止，
                 # 否则 +20% 的止盈会先一步把仓位砍掉，等于没开。
                 self.pending_sells.append({
@@ -1023,6 +1081,10 @@ class BacktestEngine:
         # T+1：当日买入不判盘中（必须先于价格判定）。
         if pos.get("buy_date") == date_str:
             return None
+        # 暂停离场：档位命中时连盘中止损也不做，退回收盘链（那条链同样跳过价格
+        # 触发，只留时间型卖出）—— 否则「暂停」在盘中就被绕过，实验失去意义。
+        if self._is_hold_mode(date_str):
+            return None
         cost = pos.get("cost_price") or 0.0
         if cost <= 0:
             return None
@@ -1185,6 +1247,36 @@ class BacktestEngine:
         self.regime_days[name] += 1
         self._regime_cache[date_str] = regime
         return regime
+
+    def _is_hold_mode(self, date_str: str) -> bool:
+        """当天是否处于「暂停离场」档位（默认关闭时恒 False，不碰行情）。
+
+        取不到档位（返回值非 dict / 档位名缺失 / 抛异常）一律 False —— 风控在
+        信息缺失时照常执行，不能因为一次指数数据问题让仓位裸奔。
+        计数按日期去重（`_hold_mode_seen`），同一交易日只加一次。
+        """
+        if not self.hold_mode_regimes:
+            return False
+        regime = self._regime_as_of_day(date_str)
+        name = regime.get("regime") if isinstance(regime, dict) else None
+        if not isinstance(name, str) or name not in self.hold_mode_regimes:
+            return False
+        if date_str not in self._hold_mode_seen:
+            self._hold_mode_seen.add(date_str)
+            self.hold_mode_days += 1
+        return True
+
+    def _hold_mode_metrics(self) -> dict:
+        """暂停离场的可观测快照（只在开启时进 metrics）。
+
+        键与顺序固定：enabled / regimes / days。`days` 只数真正命中的交易日，
+        与 `regime_days` 的桶（每天一次）口径一致，两者可以互相印证。
+        """
+        return {
+            "enabled": True,
+            "regimes": sorted(self.hold_mode_regimes),
+            "days": int(self.hold_mode_days),
+        }
 
     def _is_sector_etf(self, code: str) -> bool:
         """该标的是否「行业/主题 ETF」（`_classify_etf` 判为 etf_sector）。
@@ -1749,6 +1841,9 @@ class BacktestEngine:
         # 开关开没开、回撤线设成多少、实际卖出几笔）。
         if self.trailing_stop_pct is not None and "trailing_stop" not in metrics:
             metrics["trailing_stop"] = self._trailing_stop_metrics()
+        # 暂停离场：只在配置了档位时出现（error / 空曲线路径兜底）。
+        if self.hold_mode_regimes and "hold_mode" not in metrics:
+            metrics["hold_mode"] = self._hold_mode_metrics()
         # 行业 ETF 配额：同上，只在设了上限时出现（error / 空曲线路径兜底）。
         if self.max_sector_etf is not None and "max_sector_etf" not in metrics:
             metrics.update(self._sector_etf_metrics())
@@ -1923,6 +2018,9 @@ class BacktestEngine:
         # 固定止盈照旧，键表与改动前一致）。
         if self.trailing_stop_pct is not None:
             metrics["trailing_stop"] = self._trailing_stop_metrics()
+        # 暂停离场：只在配置了档位时加键（默认关闭，键表不变）。
+        if self.hold_mode_regimes:
+            metrics["hold_mode"] = self._hold_mode_metrics()
         # 行业 ETF 配额：只在设了上限时加键（默认 None = 不限，键表不变）。
         if self.max_sector_etf is not None:
             metrics.update(self._sector_etf_metrics())
