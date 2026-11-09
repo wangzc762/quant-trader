@@ -179,7 +179,36 @@ class RunSegmentsTest(unittest.TestCase):
             self.assertEqual(record["trades"], 12)
             self.assertEqual(record["sharpe"], 0.8)
             self.assertIsNone(record["bars_missing"])
+            self.assertIsNone(record["lot_skips"])
             self.assertEqual(record["config_label"], "score|max_stocks=5")
+
+    def test_lot_skips_are_summed_from_metrics(self) -> None:
+        """一手门槛与现金不足分开记，报告里合成一个数：它们对策略是同一件事。"""
+        segments = wf.generate_segments("2023-01-01", "2023-04-01", 3, 3)
+
+        def runner(config, task_id):
+            metrics = _metrics()
+            metrics.update({"lot_size_skips": 7, "cash_skips": 2})
+            return {"metrics": metrics}
+
+        records = wf.run_segments(["000001"], segments, runner=runner)
+        self.assertEqual(records[0]["lot_skips"], 9)
+
+    def test_lot_skips_only_one_counter_still_counts(self) -> None:
+        segments = wf.generate_segments("2023-01-01", "2023-04-01", 3, 3)
+
+        def runner(config, task_id):
+            metrics = _metrics()
+            metrics["cash_skips"] = 4
+            return {"metrics": metrics}
+
+        records = wf.run_segments(["000001"], segments, runner=runner)
+        self.assertEqual(records[0]["lot_skips"], 4)
+
+    def test_lot_skips_none_when_metrics_missing(self) -> None:
+        self.assertIsNone(wf._lot_skips({}))
+        self.assertIsNone(wf._lot_skips({"metrics": None}))
+        self.assertEqual(wf._lot_skips({"metrics": {"lot_size_skips": 3}}), 3)
 
     def test_single_failure_does_not_stop_the_batch(self) -> None:
         calls = {"n": 0}

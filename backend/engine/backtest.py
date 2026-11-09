@@ -451,6 +451,13 @@ class BacktestEngine:
         # 被行业配额跳过的候选数（只在开关生效时进 metrics）：它回答「这个上限
         # 到底有没有咬到东西」，只数被跳过的 ticks，不代表少买了几只。
         self.sector_etf_skips: int = 0
+        # 买入时「20% 的钱连一手都买不起」与「现金不够一手」被跳过的次数。
+        # 之前这两条 return 是完全静默的：候选被记成 buyable、仓位却没建起来，
+        # 台账上看不出任何异常。真实账户里这条非常要紧 —— 总资产 5,582 元、
+        # 单标上限 20% = 1,116 元，股价超过 11.16 元的票一手就要 1,116 元以上，
+        # 一手都买不了（2026-11-09 在 5600 本金的 walk-forward 里实测到）。
+        self.lot_size_skips: int = 0
+        self.cash_skips: int = 0
         # 每个 code 的行业 ETF 判定缓存：分类走 screener._classify_etf（惰性
         # import + 异常兜底），一天几十只候选 × 几百个交易日，重复分类没必要。
         self._sector_etf_cache: dict[str, bool] = {}
@@ -1194,6 +1201,9 @@ class BacktestEngine:
         else:
             qty = max_by_pct
         if qty <= 0:
+            # 仓位上限的金额买不起一手：记下来，别让它变成「候选可买、仓位没建」
+            # 的静默缺口（小额账户上这是主要失败模式）。
+            self.lot_size_skips += 1
             return
 
         amount = price * qty
@@ -1202,11 +1212,13 @@ class BacktestEngine:
         if total_cost > self.cash:
             qty = int(self.cash / price / self.lot_size) * self.lot_size
             if qty <= 0:
+                self.cash_skips += 1
                 return
             amount = price * qty
             commission = max(amount * self.commission_rate, self.commission_min)
             total_cost = amount + commission
             if total_cost > self.cash:
+                self.cash_skips += 1
                 return
 
         self.cash -= total_cost
@@ -1792,6 +1804,12 @@ class BacktestEngine:
         # 行业 ETF 配额：只在设了上限时加键（默认 None = 不限，键表不变）。
         if self.max_sector_etf is not None:
             metrics.update(self._sector_etf_metrics())
+        # 买不起一手的静默缺口：只有真的发生过才加键，否则既有键表不变。
+        # 这两个数与 `total_trades` 并排读才看得出「候选可买但不成交」有多大比例。
+        if self.lot_size_skips:
+            metrics["lot_size_skips"] = int(self.lot_size_skips)
+        if self.cash_skips:
+            metrics["cash_skips"] = int(self.cash_skips)
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:

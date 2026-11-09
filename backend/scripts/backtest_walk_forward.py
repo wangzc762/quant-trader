@@ -334,6 +334,24 @@ def default_label(selection_rank: str = DEFAULT_SELECTION_RANK,
     return f"{rank}|{pairs}" if pairs else rank
 
 
+def _lot_skips(result) -> int | None:
+    """这一段的「买不起」次数：一手门槛 + 现金不足，取不到就 None。
+
+    为什么单独记：真实资金 5,600 元、单标上限 20% 时，股价 > 11.16 元的票一手都
+    买不起，引擎静默跳过（仓位没建、候选台账却记 `buyable`）。这个计数是「组合
+    为什么长成 ETF 篮子」的直接测量，不该只留在 metrics 里没人看。
+    老产物没有这两个键 → 回 None（不知道 ≠ 0）。
+    """
+    metrics = (result or {}).get("metrics")
+    if not isinstance(metrics, dict):
+        return None
+    lot = metrics.get("lot_size_skips")
+    cash = metrics.get("cash_skips")
+    if lot is None and cash is None:
+        return None
+    return (lot or 0) + (cash or 0)
+
+
 def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
@@ -375,6 +393,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                 "trades": base["trades"],
                 "sharpe": base["sharpe"],
                 "bars_missing": base["bars_missing"],
+                "lot_skips": _lot_skips(result),
                 "config_label": tag,
             }
         except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
