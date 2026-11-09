@@ -5965,3 +5965,33 @@ ruler：pool_777、cash 5600、冻结快照、intraday ruler、score 排序、to
 
 **下一步**：cap1（`max_sector_etf=1`）的 15 段跑批进行中；跑完后用 `--compare-field dd`
 看它是不是「用收益换回撤」。之后用同样方法重判第 24 轮的大盘闸门。
+
+## 第 34 轮：移动止损（预登记，2026-11-09 10:40）
+
+**为什么是它**：第 28 轮的后验证据是**不对称**的 —— 止损卖出后标的继续跑输
+（ytd 20 日超额 −6.19pp），止盈卖出后 y3 还多涨 4.6~9.7pp。也就是说 −8% 硬止损砍对了，
+固定 +20% 止盈砍早了：牛市里它把赢家截断，亏损单几乎全落在 −8%。这是「出场规则」
+的问题，不是又一个排序/池子旋钮（后两者在 15 段口径下都没过显著）。
+
+**实现（commit `38d6b44`）**：`risk_overrides.trailing_stop_pct` +
+`trailing_give_back_pct`，两个键必须同时合法才生效；盈利达到 stop_pct 后武装，
+之后「从持仓期最高价回撤 give_back_pct」排队卖出（次日开盘成交，与其余收盘判定同口径），
+**同时停用固定止盈**（否则 +20% 先触发，等于没开）。硬止损 −8% 不变。
+关闭时持仓字典没有 `high_price`、metrics 无 `trailing_stop` 键，旧读数逐字节不变。
+
+**预登记**：配置 = `trailing_stop_pct=0.10`、`trailing_give_back_pct=0.08`
+（第 14 轮的草案值，不是本轮挑出来的）。口径与其他 15 段跑批一致：pool_777、cash 5600、
+冻结快照 `daily_bars_frozen`、`intraday_stops=true`、score 排序、top_n=3、max_stocks=5、
+2023-01→2026-11 的 6 月长/3 月步长（14 段）。
+**通过标准**（跑之前写死，跑完不许改）：
+1. 逐段配对（`--compare wf_base.jsonl --compare-field ret`）`mean_diff > 0`；
+2. `positive_ratio >= 60%`（≥9/14 段更好）；
+3. 最差单段不比基线差 >10pp（防「靠一段暴赚」）；
+4. `dd_mean` 不比基线差（回撤均值不升）。
+四条全过才算「移动止损有效」，才考虑是否值得推到生产（生产侧 `risk._check_stop_signals`
+是同一套 pct 口径，但生产按 5 分钟盘中判定，改动面比回测大，需单独评估）。
+不过就记「移动止损无效」，并把本轮的工具（high_price / trailing 指标）留着备用。
+
+**并行**：大盘闸门（`--modes on`）的 15 段同时在新跑（`wf_gate.jsonl`），
+它与 trail 互不干扰，两者都完成后用同一 `--compare` 口径重判第 24 轮。
+
