@@ -131,6 +131,9 @@ SUMMARY_HEADERS = ("n", "ret_mean", "ret_sd", "ret_min", "ret_max",
 DIFF_HEADERS = ("n", "mean_diff", "sd_diff", "positive_ratio",
                 "worst_diff", "best_diff", "skipped")
 
+#: `--compare-field` 允许的字段。`ret`/`trades`/`sharpe` 越大越好，`dd` 越小越好。
+DIFF_FIELDS = ("ret", "dd", "sharpe", "trades")
+
 #: `--risk-override` 里属于顶层配置的键 → 本脚本里的正确写法。前四项与 A/B
 #: 脚本的提示不同（它按窗口名，这里按滚动区间），所以复制一份再覆盖。
 _CONFIG_LEVEL_HINTS = dict(_CONFIG_LEVEL_KEYS)
@@ -417,8 +420,8 @@ def summarize(rows) -> dict:
     }
 
 
-def _ret_by_label(rows) -> dict[str, float]:
-    """`label → ret` 表；失败行、缺 label、ret 非有限数一律不进表。
+def _ret_by_label(rows, field: str = "ret") -> dict[str, float]:
+    """`label → field` 表；失败行、缺 label、值非有限数一律不进表。
 
     同一 label 重复出现时以**最后一条**为准（正常产物里 label 唯一，这里只是
     不让手写的对照文件把整次比对炸掉）。
@@ -428,27 +431,30 @@ def _ret_by_label(rows) -> dict[str, float]:
         if not isinstance(row, dict) or "error" in row:
             continue
         label = _text(row.get("label"))
-        ret = _as_float(row.get("ret"))
-        if not label or ret is None:
+        value = _as_float(row.get(field))
+        if not label or value is None:
             continue
-        table[label] = ret
+        table[label] = value
     return table
 
 
-def paired_diff(a_rows, b_rows) -> dict:
-    """按 `label` 配对算 `a.ret - b.ret` 的分布。
+def paired_diff(a_rows, b_rows, field: str = "ret") -> dict:
+    """按 `label` 配对算 `a.<field> - b.<field>` 的分布（默认 `ret`）。
 
     返回 `n / mean_diff / sd_diff / positive_ratio / worst_diff / best_diff /
     skipped`：
 
-    - `n` = 两侧都有可用 ret 的 label 数；`skipped` = 并集里没配成对的 label 数
-      （只有一边、或该边是失败行/缺 ret）—— 单边段不参与差分，但也别静默消失；
+    - `n` = 两侧都有可用数值的 label 数；`skipped` = 并集里没配成对的 label 数
+      （只有一边、或该边是失败行/缺值）—— 单边段不参与差分，但也别静默消失；
     - `sd_diff` 同样是样本标准差（n-1），n=1 时 None；
     - `positive_ratio` = `差值 > 0` 的段数 / n（**不含**差值为 0 的段）；
     - n=0 时除 `skipped`/`n` 外全是 None，不抛、不除零。
+
+    对 `dd`（回撤）差分时方向是反的：差值为负代表**本次回撤更小**，判读要看
+    `mean_diff < 0` 且 `positive_ratio < 0.5`。
     """
-    left = _ret_by_label(a_rows)
-    right = _ret_by_label(b_rows)
+    left = _ret_by_label(a_rows, field)
+    right = _ret_by_label(b_rows, field)
     labels = [label for label in left if label in right]
     diffs = [left[label] - right[label] for label in labels]
     n = len(diffs)
@@ -615,6 +621,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="运行日志，默认与 --out 同目录同名 .log")
     parser.add_argument("--compare", default=None, metavar="PATH",
                         help="另一份 walk-forward JSONL；给了就输出逐段配对差分")
+    parser.add_argument("--compare-field", dest="compare_field", default="ret",
+                        choices=DIFF_FIELDS, metavar="FIELD",
+                        help=("配对差分比较哪个字段（默认 ret；dd 越小越好，"
+                              "trades 用来看换手）"))
     parser.add_argument("--label", default=None, metavar="TEXT",
                         help=("写进每行的配置标签，用于区分产物（默认用 "
                               "`排序口径|风控摘要`）"))
@@ -763,11 +773,13 @@ def main(argv: list[str] | None = None) -> int:
                 _write_log(log_fh, line)
 
             if compare_rows is not None:
-                diff = paired_diff(records, compare_rows)
+                field = getattr(args, "compare_field", "ret") or "ret"
+                diff = paired_diff(records, compare_rows, field)
+                better = "越小越好" if field == "dd" else "越大越好"
                 diff_table = format_paired_diff(
                     diff,
                     title=(f"配对差分（本次 {config_label} − 基线 {compare_path}；"
-                           "按窗口 label 取交集，正值 = 本次更好）"))
+                           f"字段 {field}（{better}），按窗口 label 取交集）"))
                 print(diff_table, flush=True)
                 for line in diff_table.splitlines():
                     _write_log(log_fh, line)

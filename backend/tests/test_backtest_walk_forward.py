@@ -297,6 +297,28 @@ class PairedDiffTest(unittest.TestCase):
                     "worst_diff", "best_diff"):
             self.assertIsNone(diff[key])
 
+    def test_field_parameter_compares_drawdown(self) -> None:
+        # 回撤用同一个差分函数，但方向反着读：负的 mean_diff = 本次回撤更小。
+        a_rows = [{"label": "s1", "ret": 10.0, "dd": 5.0},
+                  {"label": "s2", "ret": -2.0, "dd": 8.0}]
+        b_rows = [{"label": "s1", "ret": 4.0, "dd": 9.0},
+                  {"label": "s2", "ret": 1.0, "dd": 6.0}]
+        diff = wf.paired_diff(a_rows, b_rows, "dd")
+        self.assertEqual(diff["n"], 2)
+        self.assertEqual(diff["mean_diff"], -1.0)          # (-4 + 2) / 2
+        self.assertEqual(diff["positive_ratio"], 0.5)
+        self.assertEqual(diff["best_diff"], 2.0)
+        self.assertEqual(diff["worst_diff"], -4.0)
+
+    def test_field_parameter_ignores_rows_missing_that_field(self) -> None:
+        a_rows = [{"label": "s1", "ret": 10.0, "dd": 5.0},
+                  {"label": "s2", "ret": 1.0, "dd": 3.0}]
+        b_rows = [{"label": "s1", "ret": 4.0, "dd": 7.0}, {"label": "s2", "ret": 2.0}]
+        diff = wf.paired_diff(a_rows, b_rows, "dd")
+        self.assertEqual(diff["n"], 1)
+        self.assertEqual(diff["mean_diff"], -2.0)
+        self.assertEqual(diff["skipped"], 1)   # s2 在基线里没有 dd
+
 
 class FormatTest(unittest.TestCase):
     def test_summary_table_is_right_aligned_with_headers(self) -> None:
