@@ -293,6 +293,7 @@ _CONFIG_LEVEL_KEYS = {
     "top_n": "--top-n",
     "selection_rank": "--selection-rank",
     "selection_random_seed": "--selection-seed",
+    "regime_position_scale": "--regime-position-scale",
 }
 
 
@@ -301,7 +302,8 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
                  extra_risk: dict | None = None,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
-                 selection_seed: int | None = None) -> dict:
+                 selection_seed: int | None = None,
+                 regime_position_scale: bool | None = None) -> dict:
     """拼一条回测配置（纯函数，单测直接调）。
 
     字段顺序照抄实验脚本：`start_date` / `end_date` / `initial_cash` / `top_n` /
@@ -359,6 +361,10 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     }
     if seed is not None:
         config["selection_random_seed"] = seed
+    # `regime_position_scale`：闸门开着时「仓位打不打折」。只在显式给了布尔值
+    # 时落键 —— None 表示沿用引擎默认（True），历史批次的配置形状不变。
+    if regime_position_scale is not None:
+        config["regime_position_scale"] = bool(regime_position_scale)
     return config
 
 

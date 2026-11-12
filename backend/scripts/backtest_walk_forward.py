@@ -259,7 +259,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    extra_risk: dict | None = None,
                    mode: str = DEFAULT_MODES,
                    selection_rank: str = DEFAULT_SELECTION_RANK,
-                   selection_seed: int | None = None) -> dict:
+                   selection_seed: int | None = None,
+                   regime_position_scale: bool | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -310,6 +311,10 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     }
     if seed is not None:
         config["selection_random_seed"] = seed
+    # 闸门开着时「仓位打不打折」：只在显式给值时落键，None = 沿用引擎默认 True，
+    # 历史产物形状不变。
+    if regime_position_scale is not None:
+        config["regime_position_scale"] = bool(regime_position_scale)
     return config
 
 
@@ -360,6 +365,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  mode: str = DEFAULT_MODES,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
                  selection_seed: int | None = None,
+                 regime_position_scale: bool | None = None,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
@@ -382,7 +388,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
         config = segment_config(
             codes, segment["start"], segment["end"], cash=cash, top_n=top_n,
             max_stocks=max_stocks, extra_risk=extra_risk, mode=mode,
-            selection_rank=selection_rank, selection_seed=selection_seed)
+            selection_rank=selection_rank, selection_seed=selection_seed,
+            regime_position_scale=regime_position_scale)
         started = time.perf_counter()
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
@@ -655,6 +662,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=DEFAULT_SELECTION_RANK, choices=SELECTION_RANKS,
                         metavar="{score,reverse,random,rel20}",
                         help=f"选股排序口径（默认 {DEFAULT_SELECTION_RANK}）")
+    parser.add_argument("--regime-position-scale", dest="regime_position_scale",
+                        choices=("on", "off"), default=None,
+                        help="闸门开启时仓位是否跟随档位打折（on=默认，"
+                             "off=照旧拦截但系数恒 1.0）")
     parser.add_argument("--selection-seed", dest="selection_seed", type=int,
                         default=None, metavar="N",
                         help="随机排序的种子（只有 --selection-rank random 用得上）")
@@ -703,6 +714,10 @@ def main(argv: list[str] | None = None) -> int:
         extra_risk = parse_risk_overrides(args.risk_overrides)
     except RegimeAbError as exc:
         return _fail(str(exc))
+    # on/off → bool；None 表示「不落这个键」，沿用引擎默认（True）。
+    regime_scale = None
+    if getattr(args, "regime_position_scale", None) is not None:
+        regime_scale = args.regime_position_scale == "on"
     # 顶层配置键放进 risk_overrides 是昂贵的静默空转（引擎根本不读），
     # 在跑第一段之前就挡住，别拿几十段回测换一个「读数和没加开关逐位相同」。
     for name in extra_risk:
@@ -832,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"max_stocks={args.max_stocks} mode={args.modes} "
                 f"selection_rank={args.selection_rank} "
                 f"selection_seed={args.selection_seed} "
+                f"regime_position_scale={args.regime_position_scale or 'default'} "
                 f"label={config_label} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
@@ -845,6 +861,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_stocks=args.max_stocks, extra_risk=extra_risk,
                 mode=args.modes, selection_rank=args.selection_rank,
                 selection_seed=args.selection_seed,
+                regime_position_scale=regime_scale,
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None)
 

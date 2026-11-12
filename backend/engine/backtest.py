@@ -424,6 +424,13 @@ class BacktestEngine:
         # 一律不动。默认关闭时 orders/nav_curve/metrics 与改动前逐字节一致，
         # 连一次 regime_as_of 都不会调用（不做「反正算一下」式的预热）。
         self.market_regime: bool = bool(config.get("market_regime", False))
+        # 闸门里的「仓位打折」是否跟随档位（`regime_position_scale`，默认 True）。
+        # 生产对应 `config.yaml` 的同名键：关掉后 `risk.market_position_scale()`
+        # 恒返回 1.0，防御档仍然 allow_buy=False（拦截照旧），只是不再把每笔
+        # 仓位减半。回测要同构：关掉时闸门照样拦候选，但系数一律 1.0 ——
+        # 这样才能把「拦不拦」和「打不打折」两条通道分开定价。
+        self.regime_position_scale: bool = bool(
+            config.get("regime_position_scale", True))
         # 决策日 → 档位结果的本地缓存：一个交易日只问一次 regime_as_of，不能
         # 277 只标的各问一次（那会按日重复读指数 K 线）。None = 那天取档失败，
         # 也要缓存，否则同一天多只候选会反复重试同一个坏实现。
@@ -1407,6 +1414,11 @@ class BacktestEngine:
         != 1.0 的标的留痕，默认 1.0 由调用方补。
         """
         scale = _safe_position_scale(regime.get("position_scale"))
+        if not self.regime_position_scale:
+            # 只关「打折」：拦截仍然按 allow_buy 走。生产对应
+            # config.regime_position_scale=false → market_position_scale() 恒 1.0，
+            # 档位再差也不会把仓位减半，但防御档照样不允许开新仓。
+            scale = 1.0
         if scale <= 0:
             # 市场宽度极差时 position_scale 会是 0：这一档等于「不许开新仓」。
             # 不逐只判 ETF —— 0 仓位买 0 股没有意义，统一按全部拦下计数。
@@ -1438,14 +1450,19 @@ class BacktestEngine:
         键与顺序固定：enabled / regime_days / blocked_buys / scaled_buys /
         regime_errors。regime_days 只统计实际调过 regime_as_of 的决策日
         （按日期去重）；没算出档位的日子只进 regime_errors，不落任何一个桶。
+        `position_scale_disabled` 只在「闸门开、但打折关」时出现（默认不出现，
+        若干测试对精确键表断言）。
         """
-        return {
+        metrics = {
             "enabled": True,
             "regime_days": dict(self.regime_days),
             "blocked_buys": int(self.blocked_buys),
             "scaled_buys": int(self.scaled_buys),
             "regime_errors": int(self.regime_errors),
         }
+        if not self.regime_position_scale:
+            metrics["position_scale_disabled"] = True
+        return metrics
 
     def _execute_buy(self, code: str, price: float, date_str: str, score: float,
                      eval_result: dict | None = None,
