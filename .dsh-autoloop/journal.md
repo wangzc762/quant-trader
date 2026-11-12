@@ -6594,3 +6594,57 @@ quant-backend`，需排在当前跑批之后。
    `technical*0.5 + factor*0.25 + rel*0.2 + news*0.05`，Spearman 中位只有 0.506。
    需要先把 factor/rel_strength 落进可离线复算的形态，属中等工程量。
 3. 波动率/ATR 定仓（当前是固定 20%）：`position_mode=atr` 生产已有，回测没有。
+
+## 第 40 轮 optimize（2026-11-12 18:25）：执行层计数进日报 + 容量口径只折一次
+
+两个 worker 并行（文件域不相交），均已完成并合并成 `14aa973`（已 push + 服务器 reset）。
+
+### W1 执行层计数进日报（`backend/engine/exec_metrics.py`、`backend/job_defs.py`）
+
+- `summarize_decisions(records)` → `{total, by_status, buy_total, buy_ok, lot_skips,
+  cash_skips, alloc_skips}`；`format_exec_line(stats)` → 「执行层：决策 N 条，成交 M 笔，
+  买不起一手 K 次，现金不足 K 次，未分配额度 K 次」，全 0 返回空串。
+- `job_defs._exec_stats_for_report(day)`：`storage.list_signals(limit=300)` 只读一次、
+  按 `created_at` 前缀过滤当日、异常降级为 None（只少一行，不改 status/warnings）。
+- `_daily_report_text(..., budget_text="", exec_stats=None)`：`exec_stats` 为空或格式化
+  为空时正文**逐字节不变**（有测试钉住：2 行、无尾随换行）。
+- 判定口径（写进 docstring）：成交 = `exec_status == "filled"`，缺该字段时退回
+  `decision_stage == "executable"`；丢单桶只统计 `action=买入` 且未成交、且
+  `decision_stage=blocked` 或 `exec_status=rejected`，文案匹配 lot→cash→alloc，
+  所以「资金不足以成手」必进 lot 桶。
+- 真实库只读冒烟（`data/quant.db`）：signals 196 行，2026-07-20 汇总 total 42 / buy_ok 1。
+
+### W2 容量口径只折一次（`backend/engine/risk.py`）
+
+- 新增 `_config_bool` / `_cap_scale_applied_by_screener()`（与 screener 的读法逐条等价，
+  不 import screener —— screener 顶层 `from backend.engine.risk import RiskEngine`，
+  反向 import 会成环）。告警去重：每类问题每进程只 warning 一次。
+- `calc_buy_quantity_real` 的百分比分支与 ATR 分支：开关打开时 `scale = 1.0`。
+- 我补的两条模拟盘路径（`calc_buy_quantity`、`_calc_buy_qty_atr`）同样处理 —— 模拟盘
+  下单也吃选股候选名额，不补的话开关打开时 sim 侧仍是 0.25。
+- 测试：`test_risk_cap_scale.py` 18 例（含与 `screener._config_bool` 逐值比对、
+  端到端验证 `min(下单额度, 选股名额) = 选股名额`、错值 500 股被显式 assertNotEqual）+
+  `test_risk_cap_scale_sim.py` 5 例（我写的）。
+- 默认关闭 → 四条仓位路径与改动前逐字节一致；这是「开关打开才生效」的修复，不改生产行为。
+
+### 验证
+
+- 本地：97 个相关测试 OK（exec_metrics / risk_cap_scale / risk_cap_scale_sim /
+  risk_regime / account_equity / screener_budget_scale / suite_integrity /
+  decision_ledger / review_blocked）、test_daily_report 18 例 OK、test_exec_metrics 17 例 OK。
+- 容器：44 例 OK（exec_metrics + risk_cap_scale + risk_cap_scale_sim + suite_integrity）。
+- **容器全量未跑**（`docker exec` 会与正在跑的 gate 带抢 CPU），留到下一相位。
+
+### 跑批（gate_noscale，7/15）
+
+逐段 diff（vs `wf_base_cache`）：−10.87 / −3.23 / +9.30 / +15.98 / +5.25 / −1.04 / +0.82
+→ 7 段均值 **+5.77**。形状很清楚：牛市段（2023 上半年、2024 上半年）付代价，
+下跌段（2023-07→2024-01、2023-10→2024-04）大幅回血。等 15 段齐了再下结论。
+
+### 待办（下一轮起）
+
+1. 容器全量 + `wf_gate_noscale` 收尾判读 → 生产配置建议（`max_stocks: 3` 是否配套）。
+2. `ms3_full`（3 名 × 33% 上限、100% 暴露）—— 纯 CLI，等跑批空出来。
+3. `screener._allocate_deploy_budget` 与 `risk` 的配置读取逻辑现在有两份，长期应收敛到
+   一个中性模块（`backend/engine/exec_budget.py`），本轮为避开循环 import 先复制。
+4. 日报的执行层行目前只覆盖「当日」；周报/月度口径（成交率趋势）还没有。
