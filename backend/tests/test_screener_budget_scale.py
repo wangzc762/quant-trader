@@ -8,7 +8,8 @@
 import unittest
 from unittest.mock import patch
 
-from backend.engine.screener import _allocate, _config_bool, _get_cap_scale
+from backend.engine.screener import (_allocate, _config_bool, _get_cap_scale,
+                                    _money_rule_text)
 
 
 _UNSET = object()
@@ -189,3 +190,37 @@ class ConfigSwitchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MoneyRuleTextTest(unittest.TestCase):
+    """口径说明文本必须写出折算后的真实上限。
+
+    选股按总资产×max_position_pct 发名额、下单再乘大盘系数；说明里只写未折算
+    的数，用户会看到「上限 1,120 元」而实际只下 560 元（线上账户 2026-11 的
+    口径矛盾）。
+    """
+
+    def _text(self, **overrides):
+        kwargs = dict(total_assets=8_000.0, available_cash=10_000.0,
+                      deploy_cash_pct=1.0, max_position_pct=0.2, max_stocks=5,
+                      lot_size=100, held_count=0, new_slots=5,
+                      deploy_budget=10_000.0)
+        kwargs.update(overrides)
+        return _money_rule_text(**kwargs)
+
+    def test_default_has_no_scaled_clause(self):
+        text = self._text()
+        self.assertIn("1600.00", text)
+        self.assertNotIn("折算", text)
+
+    def test_half_scale_reports_both_numbers(self):
+        text = self._text(cap_scale=0.5)
+        self.assertIn("1600.00", text, "未折算的原上限仍要写，便于对账")
+        self.assertIn("×0.50", text)
+        self.assertIn("800.00", text, "实际单标上限")
+        self.assertIn("screener_cap_includes_regime_scale", text)
+
+    def test_zero_scale_is_reported_as_zero_cap(self):
+        text = self._text(cap_scale=0.0)
+        self.assertIn("×0.00", text)
+        self.assertIn("0.00 元", text)

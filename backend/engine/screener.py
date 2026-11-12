@@ -511,6 +511,12 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             blocked_buyable = int(
                 (buyable_mask.fillna(False).astype(bool) & blocked_mask).sum())
     summary = result_doc["summary"]
+    # 单标上限有没有乘大盘系数：落库留痕，事后从库里就能判断某天用的是哪套口径
+    # （开关打开时 `_allocate` 已经把 cap_scale 写进它自己的 summary，那个 dict 不进
+    # 文档；这里补一个持久化字段）。
+    if cap_scale is not None:
+        summary["cap_scale"] = float(cap_scale)
+        summary["cap_includes_regime_scale"] = True
     summary["regime"] = regime_info.get("regime")
     summary["regime_allow_broad_only"] = allow_broad
     summary["regime_blocked_count"] = regime_blocked
@@ -1259,7 +1265,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
     total_assets = float(getattr(ctx, "total_assets", 0) or 0)
     money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
                                   max_position_pct, max_stocks, lot_size,
-                                  held_count, new_slots, deploy_budget)
+                                  held_count, new_slots, deploy_budget,
+                                  cap_scale=cap_scale)
 
     final_out = []
     for r, it in zip(final_rows, prepared):
@@ -1615,7 +1622,8 @@ def _reallocate_after_veto(final_out: list[dict], ctx: AccountContext,
     total_assets = float(getattr(ctx, "total_assets", 0) or 0)
     money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
                                   max_position_pct, max_stocks, lot_size,
-                                  held_count, new_slots, deploy_budget)
+                                  held_count, new_slots, deploy_budget,
+                                  cap_scale=cap_scale)
 
     out = []
     for r, it in zip(final_out, prepared):
@@ -2219,14 +2227,27 @@ def _finalize_comparable_scores(df):
 
 
 def _money_rule_text(total_assets, available_cash, deploy_cash_pct, max_position_pct,
-                     max_stocks, lot_size, held_count, new_slots, deploy_budget) -> str:
-    return (
+                     max_stocks, lot_size, held_count, new_slots, deploy_budget,
+                     cap_scale: Optional[float] = None) -> str:
+    """口径说明文本。`cap_scale` 非 None 时必须把折算后的真实上限也写出来。
+
+    选股阶段按 `total_assets × max_position_pct` 发名额，下单阶段
+    `risk._execute` 再乘大盘档位系数；如果说明里只写未折算的数，用户会看到
+    「上限 1,120 元」而实际只下了 560 元 —— 2026-11 的线上账户就是这种口径
+    矛盾（见 HANDOFF §65）。
+    """
+    text = (
         f"本轮预算 = 可用现金 {available_cash:.2f} × {deploy_cash_pct*100:.0f}% ≈ {deploy_budget:.2f} 元；"
         f"单标总持仓上限 = 账户总资产 {total_assets:.2f} × {max_position_pct*100:.0f}% = "
         f"{total_assets * max_position_pct:.2f} 元（2026-09 起按总资产口径，不再是按现金）；"
         f"最多 {max_stocks} 只（已持有 {held_count} 只，可新开仓 {new_slots} 只）；"
         f"每手 {lot_size} 股/份"
     )
+    if cap_scale is not None:
+        scaled = total_assets * max_position_pct * cap_scale
+        text += (f"；已按大盘档位系数 ×{cap_scale:.2f} 折算，实际单标上限 "
+                 f"{scaled:.2f} 元（screener_cap_includes_regime_scale 打开）")
+    return text
 
 
 def _config_bool(value) -> bool:
@@ -2503,7 +2524,8 @@ def _attach_recommendations(df, ctx: AccountContext,
 
         money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
                                       max_position_pct, max_stocks, lot_size,
-                                      held_count, new_slots, deploy_budget)
+                                      held_count, new_slots, deploy_budget,
+                                      cap_scale=cap_scale)
         if item["_pre_blocked"]:
             # 保留冲突函数写好的 reason/detail（含信号冲突信息），只补齐快照字段
             old_detail = dict(row.get("detail") if isinstance(row.get("detail"), dict) else {})
