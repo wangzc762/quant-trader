@@ -44,10 +44,19 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
 的段数 / n`。判读方式：均值差的方向要和 `positive_ratio` 一致，且 `mean_diff`
 明显大于 `sd_diff / sqrt(n)` 才值得当结论。
 
+自检（可选）
+------------
+`--verify` 打开「跑完自检」：全部段落盘后，用 `backend.scripts.backtest_verify`
+的判据读一遍刚写完的 `--out`，把可疑格打到 stdout 并写进日志；确实有可疑格时
+再打一行 `WARNING: ...`。它**只报告**：不重跑任何一段、不改退出码（可疑是结论，
+不是运行失败）；读文件或体检本身出错也只打一行 warning，不会把整批拖成失败。
+阈值用 `--verify-mad-z`（默认 4.0，给 0 关掉这条）/ `--verify-floor`（默认沿用
+体检器的 −35）调。不带 `--verify` 时这段逻辑根本不执行，输出与文件逐字节不变。
+
 退出码
 ------
 0 正常跑完（含个别/全部段失败）；2 参数、代码清单或输出/对照文件错误
-（stderr 一行「错误：...」）。
+（stderr 一行「错误：...」）。`--verify` 的体检结果不影响退出码。
 
 用法
 ----
@@ -76,6 +85,10 @@ from datetime import date, datetime
 # 模块级 import 是刻意的：测试契约要求
 # `patch("backend.scripts.backtest_walk_forward.BacktestEngine")` 能替换构造点。
 from backend.engine.backtest import BacktestEngine
+
+# 体检器：只读 JSONL 的纯工具（不在 import 期做 I/O）。`--verify` 直接复用它
+# 的判据，避免「跑批时一个口径、人工体检时另一个口径」。
+from backend.scripts import backtest_verify
 
 # 复用 A/B 脚本的口径与工具，不复制实现：
 #   - `parse_risk_overrides` 是 --risk-override 的唯一解析器（本脚本不重写）；
@@ -134,6 +147,10 @@ DIFF_HEADERS = ("n", "mean_diff", "sd_diff", "positive_ratio",
 
 #: `--compare-field` 允许的字段。`ret`/`trades`/`sharpe` 越大越好，`dd` 越小越好。
 DIFF_FIELDS = ("ret", "dd", "sharpe", "trades")
+
+#: `--verify` 发现可疑格时的告警行（刻意用英文 `WARNING`，便于日志/CI 里 grep）。
+VERIFY_WARNING = ("WARNING: {count} suspect cell(s) - "
+                  "rerun them before trusting the band")
 
 #: `--risk-override` 里属于顶层配置的键 → 本脚本里的正确写法。前四项与 A/B
 #: 脚本的提示不同（它按窗口名，这里按滚动区间），所以复制一份再覆盖。
@@ -638,6 +655,72 @@ def load_rows(path: str) -> list[dict]:
     return rows
 
 
+def _run_verification(out_path: str, log_fh, *, mad_z, floor) -> int:
+    """体检刚写完的 `--out`，可疑格打到 stdout 并写进日志；返回可疑格数量。
+
+    `--verify` 的全部动作都在这里，方便单测**不跑回测**直接调：
+
+    - 读文件、挑可疑格、排版的判据全部来自 `backtest_verify`（`load_rows` /
+      `pick_baseline` / `find_suspects` / `format_suspects`），本脚本不重写一套，
+      否则「跑批自检」与「人工体检」会慢慢变成两个口径；
+    - `mad_z` / `floor` 原样交给 `find_suspects`：`mad_z=0` 与 `floor=None` 都是
+      「关掉那一条」，语义由体检器决定，这里不做二次解释；
+    - **没有可疑格时 stdout 一行都不写**（跑批输出保持干净），日志里仍记一行，
+      证明这次体检跑过；有可疑格时打印表格 + 一行 `WARNING: ...`；
+    - 读文件失败、体检器抛异常、写日志失败都只打一行 warning（**不抛栈**）并返回
+      0：体检是跑批的附加动作，不能把一整批回测拖成失败，也不能改退出码。
+    """
+    count = 0
+    try:
+        rows = backtest_verify.load_rows(out_path)
+        baseline = backtest_verify.pick_baseline(rows)
+        suspects = backtest_verify.find_suspects(rows, mad_z=mad_z,
+                                                 floor=floor)
+        count = len(suspects)
+        text = backtest_verify.format_suspects(suspects, baseline=baseline,
+                                               n=len(rows))
+        warning = VERIFY_WARNING.format(count=count)
+        if count:
+            print(text, flush=True)
+            print(warning, flush=True)
+        if log_fh is not None:
+            # 先落一行带时间戳的表头，再把同一份文本逐行写进日志：日志每行都有
+            # 时间戳（与 `_write_log` 的约定一致），人一眼能看出体检在哪一刻跑的。
+            _write_log(log_fh, f"体检（--verify，{out_path}）：可疑格子 "
+                               f"{count} 个（共 {len(rows)} 格）")
+            for line in text.splitlines():
+                _write_log(log_fh, line)
+            if count:
+                _write_log(log_fh, warning)
+    except Exception as exc:            # noqa: BLE001 - 体检失败不许拖垮整批
+        message = f"--verify 体检失败（{out_path}）：{exc}"
+        print(f"warning：{message}", file=sys.stderr, flush=True)
+        try:
+            if log_fh is not None:
+                _write_log(log_fh, f"warning：{message}")
+        except OSError:
+            pass                        # 日志也写不了就只剩 stderr，别再抛
+        return 0
+    return count
+
+
+def _non_negative_float(value: str) -> float:
+    """解析 `--verify-mad-z`：非数字 / NaN / inf / 负数都交给 argparse 报 rc 2。
+
+    0 是合法输入（语义是「关掉 MAD 这条」），所以不能要求「必须 > 0」；
+    负数没有意义（体检器一样当关掉处理），宁可当下就报错，别让手滑静默失效。
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"需要数字，收到 {value!r}") from None
+    if number != number or number in (float("inf"), float("-inf")):
+        raise argparse.ArgumentTypeError(f"需要有限数字，收到 {value!r}")
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"不能为负数，收到 {value!r}")
+    return number
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backend.scripts.backtest_walk_forward",
@@ -716,6 +799,21 @@ def _build_parser() -> argparse.ArgumentParser:
                               "`{\"label\", \"orders\": [...]}`）。成交明细不写 "
                               "--out，否则每行会膨胀几百倍；只在需要复盘"
                               "「买了什么、为什么卖」时才加这个开关"))
+    parser.add_argument("--verify", action="store_true",
+                        help=("跑完自检：全部段落盘后用 backend.scripts."
+                              "backtest_verify 的判据读一遍 --out，可疑格打到 "
+                              "stdout 并写进日志；只报告，不重跑、不改退出码"))
+    parser.add_argument("--verify-mad-z", dest="verify_mad_z",
+                        type=_non_negative_float,
+                        default=backtest_verify.DEFAULT_MAD_Z, metavar="Z",
+                        help=(f"体检的稳健 z 分数阈值（默认 "
+                              f"{backtest_verify.DEFAULT_MAD_Z:g}；"
+                              "给 0 关掉这条，与体检器自己的口径一致）"))
+    parser.add_argument("--verify-floor", dest="verify_floor", type=float,
+                        default=None, metavar="PP",
+                        help=("体检的硬下限：读数低于它算可疑（默认 None = 沿用"
+                              f"体检器的 {backtest_verify.DEFAULT_FLOOR:g}；"
+                              "想关掉这条就给个极低值，如 -1e9）"))
     return parser
 
 
@@ -749,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
     cache_namespace = _text(getattr(args, "score_cache_namespace", "") or "").strip() or None
     if cache_namespace:
         cache_flag = True
+    # `--verify-floor` 的 None = 「不覆盖」，沿用体检器自己的硬下限（−35）；显式
+    # 给值才覆盖。在这里解析一次，跑批循环里就不用再判断 None。
+    verify_floor = (backtest_verify.DEFAULT_FLOOR
+                    if getattr(args, "verify_floor", None) is None
+                    else float(args.verify_floor))
     # 顶层配置键放进 risk_overrides 是昂贵的静默空转（引擎根本不读），
     # 在跑第一段之前就挡住，别拿几十段回测换一个「读数和没加开关逐位相同」。
     for name in extra_risk:
@@ -919,9 +1022,19 @@ def main(argv: list[str] | None = None) -> int:
                     _write_log(log_fh, line)
 
             failures = sum(1 for record in records if "error" in record)
+            succeeded = len(records) - failures
+
+            # 体检放在最后一步：所有段都已逐行 flush 进 --out，此刻文件才是完整的
+            # 一批。一段都没成功时跳过 —— 全是 error 行的产物没有读数可体检，报
+            # 「未发现可疑格子」只会让人误以为这批干净。`_run_verification` 自己
+            # 吞掉所有异常并返回可疑格数，这里刻意不看返回值：结论不影响退出码。
+            if getattr(args, "verify", False) and succeeded:
+                _run_verification(out_path, log_fh,
+                                  mad_z=args.verify_mad_z, floor=verify_floor)
+
             _write_log(
                 log_fh,
-                f"结束：成功 {len(records) - failures} 失败 {failures} "
+                f"结束：成功 {succeeded} 失败 {failures} "
                 f"segments={len(segments)}")
         except OSError as exc:
             return _fail(f"写输出文件失败（{out_path} / {log_path}）：{exc}")

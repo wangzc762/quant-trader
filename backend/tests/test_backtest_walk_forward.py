@@ -6,7 +6,9 @@
   - `summarize` 的 n/mean/sd/min/max/win_rate，并把「sd 是样本标准差（n-1）」
     这个口径钉死（总体标准差会小一截，两个都算得出来时必须选一个）；
   - `paired_diff` 的交集配对、跳过单边 label、以及空输入不除零；
-  - CLI 的参数错误 rc 2、单段失败仍 rc 0、JSONL 行数与配置口径。
+  - CLI 的参数错误 rc 2、单段失败仍 rc 0、JSONL 行数与配置口径；
+  - `--verify` 的接线：开关没给时绝不体检、可疑批次打印表格与 `WARNING`、
+    体检失败只 warning 且不改退出码、`--verify-mad-z` 0 与 4.0 的语义差。
 
 真回测要读 Mongo/K 线并跑满整段，这里一律 patch `BacktestEngine`。
 """
@@ -24,6 +26,7 @@ from datetime import date
 from unittest import mock
 
 from backend.scripts import backtest_regime_ab as ab
+from backend.scripts import backtest_verify as bv
 from backend.scripts import backtest_walk_forward as wf
 
 
@@ -621,6 +624,285 @@ class WalkForwardCliTest(unittest.TestCase):
         self.assertIs(wf.parse_risk_overrides, ab.parse_risk_overrides)
         self.assertEqual(wf.parse_risk_overrides(["buy_score_threshold=0.55"]),
                          {"buy_score_threshold": 0.55})
+
+
+class WalkForwardVerificationTest(unittest.TestCase):
+    """`_run_verification` 直接单测：不跑回测，只喂一份 JSONL。
+
+    钉死「体检是跑批的附加动作」这条契约：干净批次不往 stdout 写一个字、可疑
+    批次打印表格 + 一行 `WARNING`、文件读不了或体检器抛异常都只 warning 且
+    返回 0（体检不许把一整批回测拖成失败，也不许改退出码）。
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="walk_forward_verify_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out_path = os.path.join(self.tmp, "wf.jsonl")
+
+    def _band(self, rows) -> str:
+        with open(self.out_path, "w", encoding="utf-8", newline="\n") as handle:
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return self.out_path
+
+    def _run(self, path: str | None = None, log_fh=None, *,
+             mad_z=bv.DEFAULT_MAD_Z, floor=bv.DEFAULT_FLOOR):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            count = wf._run_verification(path or self.out_path, log_fh,
+                                         mad_z=mad_z, floor=floor)
+        return count, stdout.getvalue(), stderr.getvalue()
+
+    def test_clean_band_returns_zero_and_prints_nothing(self) -> None:
+        self._band([{"label": f"s{i}", "ret": ret, "dd": -5.0, "trades": 12}
+                    for i, ret in enumerate([5.0, 5.2, 5.3, 5.5, 6.0])])
+        count, stdout, stderr = self._run()
+        self.assertEqual(count, 0)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "")
+
+    def test_suspects_print_table_and_warning(self) -> None:
+        """用真实事故的数字：+5.33 的一片里混进 −54.56 那一格。"""
+        self._band([
+            {"label": "seg-a", "ret": 5.33, "dd": -6.0, "trades": 12},
+            {"label": "seg-b", "ret": 5.10, "dd": -7.0, "trades": 9},
+            {"label": "seg-c", "ret": 5.60, "dd": -5.0, "trades": 11},
+            {"label": "seg-bad", "ret": -54.56, "dd": -60.0, "trades": 3},
+        ])
+        count, stdout, stderr = self._run()
+        self.assertEqual(count, 1)
+        self.assertIn("seg-bad", stdout)
+        self.assertIn("-54.56", stdout)
+        self.assertIn("below_floor", stdout)
+        self.assertIn(wf.VERIFY_WARNING.format(count=1), stdout)
+        self.assertNotIn("seg-a", stdout)     # 干净段不刷屏
+        self.assertEqual(stderr, "")
+
+    def test_missing_file_is_swallowed_without_traceback(self) -> None:
+        missing = os.path.join(self.tmp, "nope.jsonl")
+        count, stdout, stderr = self._run(missing)
+        self.assertEqual(count, 0)
+        self.assertEqual(stdout, "")
+        self.assertIn("体检失败", stderr)
+        self.assertIn("nope.jsonl", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_verifier_exception_is_swallowed(self) -> None:
+        self._band([{"label": "s1", "ret": 5.0}])
+        with mock.patch.object(wf.backtest_verify, "find_suspects",
+                               side_effect=RuntimeError("boom")):
+            count, stdout, stderr = self._run()
+        self.assertEqual(count, 0)
+        self.assertEqual(stdout, "")
+        self.assertIn("boom", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_mad_z_zero_disables_the_mad_criterion(self) -> None:
+        """`0` 与 `None` 同义（体检器口径）：关掉后这一批没有判据命中。"""
+        self._band([{"label": "ok-1", "ret": 5.0},
+                    {"label": "ok-2", "ret": 5.2},
+                    {"label": "ok-3", "ret": 5.3},
+                    {"label": "ok-4", "ret": 5.5},
+                    {"label": "ok-5", "ret": 6.0},
+                    {"label": "spike", "ret": 40.0}])
+        flagged, _, _ = self._run(mad_z=bv.DEFAULT_MAD_Z)
+        disabled, stdout, _ = self._run(mad_z=0.0)
+        self.assertEqual(flagged, 1)      # 40.0 的稳健 z 远大于 4
+        self.assertEqual(disabled, 0)     # 关掉 MAD 后没有别的判据命中
+        self.assertEqual(stdout, "")
+
+    def test_floor_threshold_is_passed_through(self) -> None:
+        """`--verify-floor` 原样传给 find_suspects；`None` 表示关掉这条。"""
+        self._band([{"label": "a", "ret": -36.0},
+                    {"label": "b", "ret": -36.2},
+                    {"label": "c", "ret": -36.4}])
+        with_floor, stdout, _ = self._run(mad_z=0.0, floor=-35.0)
+        without_floor, quiet, _ = self._run(mad_z=0.0, floor=None)
+        self.assertEqual(with_floor, 3)       # 三个都低于 −35
+        self.assertEqual(without_floor, 0)    # MAD 也关了 → 没有判据命中
+        self.assertIn("below_floor", stdout)
+        self.assertEqual(quiet, "")
+
+    def test_log_gets_a_timestamped_verification_block(self) -> None:
+        self._band([{"label": "seg-a", "ret": 5.33},
+                    {"label": "seg-b", "ret": 5.10},
+                    {"label": "seg-bad", "ret": -54.56}])
+        log = io.StringIO()
+        count, _, _ = self._run(log_fh=log)
+        self.assertEqual(count, 1)
+        text = log.getvalue()
+        self.assertIn("体检（--verify，", text)   # 带时间戳的表头行
+        self.assertIn("seg-bad", text)
+        self.assertIn("below_floor", text)
+        self.assertIn(wf.VERIFY_WARNING.format(count=1), text)
+        header = [line for line in text.splitlines() if "体检（--verify，" in line]
+        self.assertEqual(len(header), 1)
+        self.assertRegex(header[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} ")
+
+    def test_clean_band_still_logs_the_check(self) -> None:
+        """stdout 安静，但日志要留下「体检跑过」的证据。"""
+        self._band([{"label": "s1", "ret": 5.0}, {"label": "s2", "ret": 5.2},
+                    {"label": "s3", "ret": 5.4}])
+        log = io.StringIO()
+        count, stdout, _ = self._run(log_fh=log)
+        self.assertEqual(count, 0)
+        self.assertEqual(stdout, "")
+        self.assertIn("未发现可疑格子", log.getvalue())
+
+
+class WalkForwardVerifyCliTest(unittest.TestCase):
+    """`--verify` 的接线：开关没给绝不体检；给了也只报告，不重跑、不改退出码。"""
+
+    TWO_SEGMENTS = ("--start", "2023-01-01", "--end", "2023-07-01",
+                    "--segment-months", "3", "--step-months", "3")
+    FOUR_SEGMENTS = ("--start", "2023-01-01", "--end", "2024-01-01",
+                     "--segment-months", "3", "--step-months", "3")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="walk_forward_verify_cli_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.codes_path = os.path.join(self.tmp, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8") as handle:
+            handle.write("000001\n600519\n")
+        self.out_path = os.path.join(self.tmp, "wf.jsonl")
+
+    def _run(self, argv: list[str]):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = wf.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _base(self, *extra: str) -> list[str]:
+        return ["--codes-file", self.codes_path, "--out", self.out_path, *extra]
+
+    def _records(self) -> list[dict]:
+        with open(self.out_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_verify_absent_never_calls_the_helper(self) -> None:
+        with mock.patch.object(wf, "_run_verification") as helper, \
+                mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, stdout, stderr = self._run(self._base(*self.TWO_SEGMENTS))
+        self.assertEqual(code, 0)
+        helper.assert_not_called()
+        self.assertNotIn("WARNING:", stdout)
+        self.assertNotIn("体检", stdout)
+        self.assertEqual(stderr, "")
+
+    def test_verify_reports_suspects_and_keeps_rc0(self) -> None:
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(-54.56, -60.0)},
+                {"metrics": _metrics(2.0, -3.0)},
+                {"metrics": _metrics(3.0, -4.0)},
+                {"metrics": _metrics(2.5, -3.5)}]
+            code, stdout, stderr = self._run(self._base(
+                *self.FOUR_SEGMENTS, "--verify"))
+        self.assertEqual(code, 0)
+        # 只跑 4 段：体检**不重跑**任何一段。
+        self.assertEqual(engine_cls.return_value.run.call_count, 4)
+        self.assertIn(wf.VERIFY_WARNING.format(count=1), stdout)
+        self.assertIn("2023-01-01_2023-04-01", stdout)
+        self.assertIn("below_floor", stdout)
+        self.assertEqual(stderr, "")
+        self.assertEqual(len(self._records()), 4)
+
+    def test_verify_block_lands_in_the_explicit_log(self) -> None:
+        log_path = os.path.join(self.tmp, "run.log")
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(-54.56, -60.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, _, _ = self._run(self._base(
+                *self.TWO_SEGMENTS, "--log", log_path, "--verify"))
+        self.assertEqual(code, 0)
+        with open(log_path, encoding="utf-8") as handle:
+            log_text = handle.read()
+        self.assertIn("体检（--verify，", log_text)
+        self.assertIn("below_floor", log_text)
+        self.assertIn(wf.VERIFY_WARNING.format(count=1), log_text)
+        header = [line for line in log_text.splitlines()
+                  if "体检（--verify，" in line]
+        self.assertEqual(len(header), 1)
+        self.assertRegex(header[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2} ")
+
+    def test_verify_mad_z_non_numeric_is_rc2(self) -> None:
+        code, _, stderr = self._run(self._base("--verify-mad-z", "abc"))
+        self.assertEqual(code, 2)
+        self.assertIn("--verify-mad-z", stderr)
+        self.assertIn("需要数字", stderr)
+        self.assertFalse(os.path.exists(self.out_path))   # 参数错不跑批
+
+    def test_verify_mad_z_zero_ok_negative_rejected(self) -> None:
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, _, _ = self._run(self._base(
+                *self.TWO_SEGMENTS, "--verify", "--verify-mad-z", "0"))
+        self.assertEqual(code, 0)          # 0 = 关掉这条，是合法输入
+        code, _, stderr = self._run(self._base("--verify-mad-z", "-1"))
+        self.assertEqual(code, 2)
+        self.assertIn("不能为负数", stderr)
+
+    def test_verify_thresholds_reach_find_suspects(self) -> None:
+        with mock.patch.object(wf.backtest_verify, "find_suspects",
+                               wraps=wf.backtest_verify.find_suspects) as spy, \
+                mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, _, _ = self._run(self._base(
+                *self.TWO_SEGMENTS, "--verify",
+                "--verify-mad-z", "2.5", "--verify-floor", "-10"))
+        self.assertEqual(code, 0)
+        kwargs = spy.call_args.kwargs
+        self.assertEqual(kwargs["mad_z"], 2.5)
+        self.assertEqual(kwargs["floor"], -10.0)
+
+    def test_verify_default_thresholds_match_the_verifier(self) -> None:
+        """不给阈值时 == 人工跑一遍体检器（同样的 mad-z 与硬下限）。"""
+        with mock.patch.object(wf.backtest_verify, "find_suspects",
+                               wraps=wf.backtest_verify.find_suspects) as spy, \
+                mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, _, _ = self._run(self._base(*self.TWO_SEGMENTS, "--verify"))
+        self.assertEqual(code, 0)
+        kwargs = spy.call_args.kwargs
+        self.assertEqual(kwargs["mad_z"], bv.DEFAULT_MAD_Z)
+        self.assertEqual(kwargs["floor"], bv.DEFAULT_FLOOR)
+
+    def test_verify_skipped_when_every_segment_failed(self) -> None:
+        """全是 error 行的产物没有读数可体检，报「未发现可疑格子」只会误导。"""
+        with mock.patch.object(wf, "_run_verification") as helper, \
+                mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = RuntimeError("boom")
+            code, stdout, _ = self._run(self._base(
+                *self.FOUR_SEGMENTS, "--verify"))
+        self.assertEqual(code, 0)
+        helper.assert_not_called()
+        self.assertNotIn("WARNING:", stdout)
+        records = self._records()
+        self.assertEqual(len(records), 4)
+        self.assertTrue(all("error" in record for record in records))
+
+    def test_verify_failure_does_not_change_the_exit_code(self) -> None:
+        with mock.patch.object(wf.backtest_verify, "find_suspects",
+                               side_effect=RuntimeError("boom")), \
+                mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics(10.0, -8.0)},
+                {"metrics": _metrics(2.0, -3.0)}]
+            code, _, stderr = self._run(self._base(
+                *self.TWO_SEGMENTS, "--verify"))
+        self.assertEqual(code, 0)
+        self.assertIn("体检失败", stderr)
+        self.assertNotIn("Traceback", stderr)
 
 
 if __name__ == "__main__":
