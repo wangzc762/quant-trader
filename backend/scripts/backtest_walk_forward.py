@@ -143,6 +143,8 @@ _CONFIG_LEVEL_HINTS.update({
     "end_date": "--end",
     "selection_random_seed": "--selection-seed",
     "market_regime": "--modes on",
+    "score_cache": "--score-cache on",
+    "score_cache_namespace": "--score-cache-namespace",
 })
 
 
@@ -260,7 +262,9 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    mode: str = DEFAULT_MODES,
                    selection_rank: str = DEFAULT_SELECTION_RANK,
                    selection_seed: int | None = None,
-                   regime_position_scale: bool | None = None) -> dict:
+                   regime_position_scale: bool | None = None,
+                   score_cache: bool | None = None,
+                   score_cache_namespace: str | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -315,6 +319,13 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     # 历史产物形状不变。
     if regime_position_scale is not None:
         config["regime_position_scale"] = bool(regime_position_scale)
+    # 评分缓存：None = 不落键（引擎默认关闭）。命名空间单独给时才落键，
+    # 不给就让引擎按 bars 集合 + 权重签名自己拼，避免两处口径不一致。
+    if score_cache is not None:
+        config["score_cache"] = bool(score_cache)
+    if score_cache_namespace:
+        config["score_cache"] = True
+        config["score_cache_namespace"] = str(score_cache_namespace)
     return config
 
 
@@ -366,6 +377,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
                  selection_seed: int | None = None,
                  regime_position_scale: bool | None = None,
+                 score_cache: bool | None = None,
+                 score_cache_namespace: str | None = None,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
@@ -389,7 +402,9 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             codes, segment["start"], segment["end"], cash=cash, top_n=top_n,
             max_stocks=max_stocks, extra_risk=extra_risk, mode=mode,
             selection_rank=selection_rank, selection_seed=selection_seed,
-            regime_position_scale=regime_position_scale)
+            regime_position_scale=regime_position_scale,
+            score_cache=score_cache,
+            score_cache_namespace=score_cache_namespace)
         started = time.perf_counter()
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
@@ -669,6 +684,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--selection-seed", dest="selection_seed", type=int,
                         default=None, metavar="N",
                         help="随机排序的种子（只有 --selection-rank random 用得上）")
+    parser.add_argument("--score-cache", dest="score_cache",
+                        choices=("on", "off"), default=None,
+                        help=("跨进程复用「代码×日期→技术分」（on=读写 Mongo 的 "
+                              "score_cache；默认 off）。同一份 K 线快照下重跑或换"
+                              "参数时，第二格起会大幅变快"))
+    parser.add_argument("--score-cache-namespace", dest="score_cache_namespace",
+                        default=None, metavar="TEXT",
+                        help=("评分缓存的命名空间，默认 `<bars 集合>:<权重签名>`；"
+                              "换快照/换权重必须换它，否则会读到别的快照算的分"))
     parser.add_argument("--risk-override", dest="risk_overrides",
                         action="append", default=None, metavar="KEY=VALUE",
                         help=("附加风控覆盖，可重复；如 --risk-override "
@@ -718,6 +742,13 @@ def main(argv: list[str] | None = None) -> int:
     regime_scale = None
     if getattr(args, "regime_position_scale", None) is not None:
         regime_scale = args.regime_position_scale == "on"
+    # 评分缓存：on/off → bool，None = 不落键（引擎默认关）。
+    cache_flag = None
+    if getattr(args, "score_cache", None) is not None:
+        cache_flag = args.score_cache == "on"
+    cache_namespace = _text(getattr(args, "score_cache_namespace", "") or "").strip() or None
+    if cache_namespace:
+        cache_flag = True
     # 顶层配置键放进 risk_overrides 是昂贵的静默空转（引擎根本不读），
     # 在跑第一段之前就挡住，别拿几十段回测换一个「读数和没加开关逐位相同」。
     for name in extra_risk:
@@ -848,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"selection_rank={args.selection_rank} "
                 f"selection_seed={args.selection_seed} "
                 f"regime_position_scale={args.regime_position_scale or 'default'} "
+                f"score_cache={args.score_cache or 'default'} "
+                f"score_cache_namespace={cache_namespace or '-'} "
                 f"label={config_label} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
@@ -862,6 +895,8 @@ def main(argv: list[str] | None = None) -> int:
                 mode=args.modes, selection_rank=args.selection_rank,
                 selection_seed=args.selection_seed,
                 regime_position_scale=regime_scale,
+                score_cache=cache_flag,
+                score_cache_namespace=cache_namespace,
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None)
 

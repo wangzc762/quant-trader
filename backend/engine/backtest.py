@@ -9,6 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from backend.config import get_config
+from backend.engine import score_cache
 from backend.engine.instrument_kind import is_etf_code
 
 logger = logging.getLogger(__name__)
@@ -703,6 +704,15 @@ class BacktestEngine:
         # 自定义因子权重 {因子名: 权重}，为空时用 evaluate_symbol 默认权重
         self.factor_weights: dict[str, float] | None = config.get("factor_weights") or None
 
+        # ── 跨进程评分缓存（默认关）───────────────────────────────
+        # 关掉时这条路径逐字节不变：不建连接、不查库、metrics 不多键。
+        # 打开后同一 (代码, 日期) 的分数在**同一命名空间**内复用；命名空间默认
+        # 含 bars 集合名与权重签名，所以换快照/换权重不会读到旧的分数。
+        self.score_cache = score_cache.ScoreCache(
+            enabled=bool(config.get("score_cache", False)),
+            namespace=str(config.get("score_cache_namespace") or ""),
+        )
+
         self.task_id: str = ""
         self._progress: dict = {}
 
@@ -749,8 +759,26 @@ class BacktestEngine:
         # nav_curve 的市值里，orders 全是「买入」：胜率/盈亏比算成 0，
         # ML 裁判也永远凑不齐「已平仓交易」样本（生产 12 篇回测全是 0 卖出）。
         self._close_all_positions(trading_days[-1])
+        # 缓存要在这里落盘（而不是等进程退出）：metrics 里的写入条数得反映这一格
+        # 真的写进去了多少，否则报告上永远显示 0。
+        if self.score_cache.enabled:
+            self.score_cache.flush()
         result = self._build_result("done")
         self._update_progress(100, "回测完成")
+        return result
+
+    def _evaluate_with_cache(self, code: str, date_str: str) -> dict:
+        """选股/换仓的统一评分入口：先问跨进程缓存，未命中再算并回填。
+
+        命中返回的是**副本**（`ScoreCache.get` 复制过）：调用方会往结果里补字段，
+        共享同一份对象会把这天之后的所有命中都写脏。
+        """
+        cached = self.score_cache.get(code, date_str) if self.score_cache.enabled else None
+        if cached is not None:
+            return cached
+        result = evaluate_symbol(code, as_of_date=date_str)
+        if self.score_cache.enabled:
+            self.score_cache.put(code, date_str, result)
         return result
 
     def _simulate_day(self, date_str: str):
@@ -906,6 +934,10 @@ class BacktestEngine:
             scores = []
             evaluable_count = 0
             skipped_today = 0
+            # 一天只查一次库：把「这一天、这批代码」已算过的分数一次性拿回来。
+            # 逐只查库的话 776 次往返比重新计算还慢。
+            if self.score_cache.enabled:
+                self.score_cache.prefetch(date_str, self.universe)
             for code in self.universe:
                 # 已持仓或明日待卖的不重选
                 if code in self.positions or code in pending_sell_codes:
@@ -915,7 +947,7 @@ class BacktestEngine:
                 # 回测结论会虚高，而且下单价用的是指数点位。
                 if not code.isdigit() or len(code) != 6:
                     continue
-                result = evaluate_symbol(code, as_of_date=date_str)
+                result = self._evaluate_with_cache(code, date_str)
                 # K 线不足的标的一律不进排名：evaluate_symbol 对它给的是占位分
                 # 0.5 + evaluable=False。占位分不代表任何技术面事实，留在 scores
                 # 里就是「没数据也能排到前排」—— 买入线一旦 ≤0.5 会真的成交，
@@ -1636,7 +1668,7 @@ class BacktestEngine:
                 continue
             if not code.isdigit() or len(code) != 6:
                 continue
-            result = evaluate_symbol(code, as_of_date=date_str)
+            result = self._evaluate_with_cache(code, date_str)
             if not result.get("evaluable", True):
                 continue
             score = self._score_of(result)
@@ -1649,7 +1681,7 @@ class BacktestEngine:
             return
         weakest: tuple[str, float] | None = None
         for code in self.positions:
-            result = evaluate_symbol(code, as_of_date=date_str)
+            result = self._evaluate_with_cache(code, date_str)
             if not result.get("evaluable", True):
                 continue
             score = self._score_of(result)
@@ -1879,6 +1911,10 @@ class BacktestEngine:
         return bool(list(coll.aggregate(pipeline)))
 
     def _build_result(self, status: str, error: str | None = None) -> dict:
+        # 出错/空曲线也要把已算出的分数落盘：一格跑到一半失败，前面几百天的
+        # 计算不该白扔。flush 是幂等的（排队清空后再调是空操作）。
+        if getattr(self, "score_cache", None) is not None and self.score_cache.enabled:
+            self.score_cache.flush()
         metrics = self._calc_metrics() if status == "done" else {}
         # 这两个字段与 status 无关地挂上：错误/空曲线时 metrics 是 {}，前端读
         # metrics.skipped_no_data 不会因为缺键而显示空白，也不用再判 status。
@@ -2132,6 +2168,11 @@ class BacktestEngine:
         # 浮点原样回显，便于事后核对「这一格到底打了几折」。
         if self.position_scale != 1.0:
             metrics["position_scale"] = self.position_scale
+        # 跨进程评分缓存：只在开启时加键。命中率低的格子说明命名空间错了
+        # （换过快照/权重），这时候读数仍然正确，只是没省下时间。
+        cache_metrics = self.score_cache.metrics() if getattr(self, "score_cache", None) else {}
+        if cache_metrics:
+            metrics["score_cache"] = cache_metrics
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:
