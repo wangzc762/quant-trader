@@ -513,9 +513,11 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     summary = result_doc["summary"]
     # 单标上限有没有乘大盘系数：落库留痕，事后从库里就能判断某天用的是哪套口径
     # （开关打开时 `_allocate` 已经把 cap_scale 写进它自己的 summary，那个 dict 不进
-    # 文档；这里补一个持久化字段）。
-    if cap_scale is not None:
-        summary["cap_scale"] = float(cap_scale)
+    # 文档；这里补一个持久化字段）。`run_screening` 没有 cap_scale 参数，系数只能
+    # 现取一次 `_get_cap_scale()`，与分配阶段的口径同源。
+    doc_cap_scale = _get_cap_scale()
+    if doc_cap_scale is not None:
+        summary["cap_scale"] = float(doc_cap_scale)
         summary["cap_includes_regime_scale"] = True
     summary["regime"] = regime_info.get("regime")
     summary["regime_allow_broad_only"] = allow_broad

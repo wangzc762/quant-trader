@@ -88,7 +88,7 @@ def _regime(name: str, **overrides) -> dict:
     return data
 
 
-class _Base(unittest.TestCase):
+class _RegimeScaleCase(unittest.TestCase):
     def setUp(self):
         for patcher in (
             mock.patch.object(bt, "get_config", return_value=APP_CONFIG),
@@ -127,7 +127,7 @@ class _Base(unittest.TestCase):
             eng._simulate_day(day)
 
 
-class DefaultScaleTest(_Base):
+class DefaultScaleTest(_RegimeScaleCase):
     def test_default_is_true_and_scales_quantity(self):
         eng = self._engine()
         self.assertTrue(eng.regime_position_scale, "缺省应跟随档位打折")
@@ -149,7 +149,7 @@ class DefaultScaleTest(_Base):
                                 "scaled_buys", "regime_errors"])
 
 
-class ScaleDisabledTest(_Base):
+class ScaleDisabledTest(_RegimeScaleCase):
     def test_defense_still_blocks_but_no_scaling(self):
         eng = self._engine(regime_position_scale=False)
         self.assertFalse(eng.regime_position_scale)
@@ -196,7 +196,7 @@ class ScaleDisabledTest(_Base):
         self.assertGreaterEqual(eng.blocked_buys, 1)
 
 
-class SegmentConfigTest(unittest.TestCase):
+class RegimeScaleSegmentConfigTest(unittest.TestCase):
     def test_key_absent_by_default(self):
         cfg = wf.segment_config(["600519"], "2024-01-01", "2024-07-01")
         self.assertNotIn("regime_position_scale", cfg)
@@ -226,7 +226,7 @@ class SegmentConfigTest(unittest.TestCase):
         self.assertIn("--regime-position-scale", str(ctx.exception))
 
 
-class WalkForwardCliTest(unittest.TestCase):
+class RegimeScaleCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="wf_scale_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
