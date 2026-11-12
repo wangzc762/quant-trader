@@ -6351,3 +6351,40 @@ base = `wf_base.jsonl`，5600、冻结快照、intraday、score 排序）
 新增常量开关 `position_scale` 后跑两条对照带：
 - `wf_half`：5 名 × 0.5（无闸门）→ 若≈−8，则损失来自金额；若≈base，则来自闸门择时。
 - `wf_half3`：3 名 × 0.5（每笔 558 元）→ 若也塌，则「3 名额」必须满额才有意义。
+
+### 实现（三个开关 + 一个工具，全部默认关闭/只读）
+
+| 改动 | 位置 | 默认 | 测试 |
+|---|---|---|---|
+| `risk_overrides.position_scale`（常量仓位系数，选股出口乘一次并夹到 [0,1]） | `backend/engine/backtest.py` L95/L649/L1023/L1921/L2111 | 1.0（关闭） | `test_backtest_position_scale.py` 9 例 |
+| `screener_cap_includes_regime_scale`（选股单标上限乘大盘系数，与下单同口径） | `backend/engine/screener.py` `_config_bool`/`_get_cap_scale`/`_allocate(cap_scale=...)`，5 个调用点透传 | false（旧口径） | `test_screener_budget_scale.py` 15 例 |
+| `backtest_significance`（配对 bootstrap + 精确符号检验 + 重叠窗口提示） | `backend/scripts/backtest_significance.py`（351 行，纯标准库） | 只读 | `test_backtest_significance.py` 22 例 |
+| `llm_usage.summarize(now=...)`（只为测试钉时间） | `backend/engine/llm_usage.py` L494/L536 | 不变 | 既有 124 例 |
+
+**套件绿回来的两件事（顺手修的，不是本轮主题）**：
+1. `test_llm_usage_report` / `test_llm_usage_summary` 是**过日子的地雷**：夹具写死 2026-11-02/03，
+   窗口右端点是 `datetime.now()`，今天（11-12）夹具滑出 7 天窗口 → 16 个用例集体变成「0 条记录」。
+   修法：`_run_cli` 钉 `report._now`、`_summarize` 传 `now=NOW`、`llm_usage.summarize` 加可选 `now` 参数。
+2. `test_suite_integrity` 一直在抓重复 TestCase 类名（`_EngineCase`/`SummarizeTest`/`CliTest`/`_Case` 六处漂移），
+   本轮新增的两个测试文件又各加一处；全部改成模块专属名后该守卫转绿。
+
+**容器全量**：`c5a4f35` 上 `Ran 4464 tests, OK (skipped=24)`（150s，24 个 skip 是历史遗留）。
+本地 `test_backtest_*.py` 944 绿、`test_screener_*` 49 绿。commits：`4de587d`（三个开关+工具）、`c5a4f35`（测试卫生）。
+
+### 正在跑的两条归因带（每个 14 段，约 4 小时）
+
+| 带 | 配置 | 已出段 |
+|---|---|---|
+| `wf_half` | `position_scale=0.5`、5 名、无闸门 | 2023-01 → **+4.22 / dd 3.94 / 14 笔 / lot_skips 52**（base 22.57 / 6.19 / 18） |
+| `wf_half3` | `position_scale=0.5 --max-stocks 3` | 2023-01 → +4.57 / dd 1.99 / 9 笔；2023-04 → +1.06 / dd 2.34（base 22.57 / 6.55） |
+
+首段就把「闸门」之外的那条通道量出来了：**半仓（每笔 560 元）在牛市段直接把收益打到 base 的 1/5**，
+而回撤也塌到 1.99–3.94（因为一半以上的名额买不起一手 → 现金躺着）。
+若 14 段跑完仍是这个形状，`--modes on` 的 −8.02 就**主要不是择时**，而是「半仓 × 一手门槛」
+—— 结论会变成：这个账户规模下**要么满额 3 名，要么别用小仓位**，而不是「闸门有害」。
+
+### 下一个更高价值的目标（写进待办）
+1. **把 `max_stocks=3 + regime_position_scale=false` 做成 A/B 的推荐项**：它的回撤证据是统计显著的
+   （CI [−5.03, −2.24]、14/15 段更低），收益差是噪声 —— 这是目前唯一「不加杠杆、不赌方向」的可用改动。
+2. `_money_rule_text` 在开关打开时仍打印不含系数的上限（worker-c 报告的口径矛盾），开关若上线必须同步文案。
+3. `cap_scale` 没进 `screening_results` 摘要，事后无法从库里判断某天用的是哪套口径 —— 落库字段待补。
