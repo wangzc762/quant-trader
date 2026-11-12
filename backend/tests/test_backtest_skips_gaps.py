@@ -43,7 +43,7 @@ ENGINE_CFG = {
 }
 
 
-class _EngineCase(unittest.TestCase):
+class _SkipsGapsEngineCase(unittest.TestCase):
     """统一打桩：全局配置、extract_features（它会真去拉 K 线）。"""
 
     def setUp(self):
@@ -71,7 +71,7 @@ class _EngineCase(unittest.TestCase):
         return stack
 
 
-class SkipsGapsTest(_EngineCase):
+class SkipsGapsTest(_SkipsGapsEngineCase):
     def test_unevaluable_symbol_is_skipped_and_counted(self):
         """全部标的 evaluable=False → 当日不买、不报错，skipped_no_data 累加。"""
         eng = self._engine()
@@ -197,7 +197,7 @@ class SkipsGapsTest(_EngineCase):
         })
 
 
-class SkippedNoPriceTest(_EngineCase):
+class SkippedNoPriceTest(_SkipsGapsEngineCase):
     """成交价取不到时：卖出顺延、买入作废，且都要计数（不能静默）。"""
 
     def _buy_two(self, eng):

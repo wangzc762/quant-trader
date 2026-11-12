@@ -139,7 +139,7 @@ class RecordTest(unittest.TestCase):
         self.assertNotIn("blank", doc)
 
 
-class SummarizeTest(unittest.TestCase):
+class LlmUsageSummarizeTest(unittest.TestCase):
     def test_db_exception_returns_error_dict(self):
         with patch("backend.engine.llm_usage.get_db",
                    side_effect=RuntimeError("mongo down")):

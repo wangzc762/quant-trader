@@ -491,7 +491,7 @@ def record(model: str, provider: str, scene: str, latency_ms: int,
         logger.debug("token_usage 写入失败（已忽略）: %s: %s", type(e).__name__, e)
 
 
-def summarize(days: int = 7) -> dict:
+def summarize(days: int = 7, now: datetime | None = None) -> dict:
     """按 ``model + scene`` 聚合最近 ``days`` 天的调用情况。
 
     Returns:
@@ -517,6 +517,10 @@ def summarize(days: int = 7) -> dict:
         Mongo 不可用或聚合失败时不抛异常：返回 ``error``，且
         ``rows=[]`` / ``total={}`` / ``by_scene={}`` / ``by_model={}`` /
         ``by_day=[]`` / ``failures=[]``，方便调用方统一处理。
+
+        ``now`` 只为测试钉时间：窗口是「``now`` 往前 ``days`` 天」，默认取当前 UTC
+        时间。夹具用固定日期时一定要传它，否则夹具滑出窗口的那天整批断言会变成
+        0 条（2026-11-12 的教训：夹具 11-03、默认窗口从 11-05 起算）。
     """
     try:
         days = max(1, int(days))
@@ -533,7 +537,7 @@ def summarize(days: int = 7) -> dict:
         "by_day": [],
         "failures": [],
     }
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat(
         timespec="milliseconds")
 
     try:

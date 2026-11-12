@@ -157,7 +157,7 @@ class BuildSnapshotTest(unittest.TestCase):
         self.assertFalse(result["ok"])
 
 
-class CliTest(unittest.TestCase):
+class BarsSnapshotCliTest(unittest.TestCase):
     def test_same_source_and_target_is_rc2(self):
         with mock.patch.object(snap, "get_db") as get_db:
             self.assertEqual(snap.main(["--source", "x", "--target", "x"]), 2)

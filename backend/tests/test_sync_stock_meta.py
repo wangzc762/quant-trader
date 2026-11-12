@@ -614,7 +614,7 @@ class FetchEtfListingDatesTest(unittest.TestCase):
             end_date="20240630", adjust="")
 
 
-class CliTest(unittest.TestCase):
+class SyncStockMetaCliTest(unittest.TestCase):
     def test_include_etf_without_codes_warns_and_skips(self):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "fetch_rows", return_value=_empty_fetch()), \

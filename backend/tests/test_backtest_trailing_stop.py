@@ -54,7 +54,7 @@ def _cfg(**risk) -> dict:
     return cfg
 
 
-class _EngineCase(unittest.TestCase):
+class _TrailingEngineCase(unittest.TestCase):
     def setUp(self):
         for patcher in (
             mock.patch.object(bt, "get_config", return_value=APP_CONFIG),
@@ -85,7 +85,7 @@ class _EngineCase(unittest.TestCase):
         return eng
 
 
-class TrailingParseTest(_EngineCase):
+class TrailingParseTest(_TrailingEngineCase):
     def test_both_keys_enable(self):
         eng = bt.BacktestEngine(
             _cfg(trailing_stop_pct=0.10, trailing_give_back_pct=0.08))
@@ -123,7 +123,7 @@ class TrailingParseTest(_EngineCase):
         self.assertEqual(eng.positions["600001"]["high_price"], 10.0)
 
 
-class TrailingTriggerTest(_EngineCase):
+class TrailingTriggerTest(_TrailingEngineCase):
     def _eng(self, arm=0.10, give=0.08):
         return self._holding(price=10.0, trailing_stop_pct=arm,
                              trailing_give_back_pct=give)
@@ -151,7 +151,7 @@ class TrailingTriggerTest(_EngineCase):
         self.assertIsNone(eng._trailing_trigger(pos, 1.0))
 
 
-class TrailingExitTest(_EngineCase):
+class TrailingExitTest(_TrailingEngineCase):
     def test_peak_updates_and_deep_pullback_queues_sell(self):
         eng = self._holding(trailing_stop_pct=0.10, trailing_give_back_pct=0.08)
         with self._prices({"2026-01-07": 11.5, "2026-01-08": 10.5}):
@@ -201,7 +201,7 @@ class TrailingExitTest(_EngineCase):
         self.assertNotIn("600001", eng.positions)
 
 
-class TrailingIntradayTest(_EngineCase):
+class TrailingIntradayTest(_TrailingEngineCase):
     def _eng(self):
         return self._holding(trailing_stop_pct=0.10, trailing_give_back_pct=0.08,
                              intraday_stops=True)
@@ -229,7 +229,7 @@ class TrailingIntradayTest(_EngineCase):
         self.assertTrue(hit[1].startswith("止损"))
 
 
-class TrailingMetricsTest(_EngineCase):
+class TrailingMetricsTest(_TrailingEngineCase):
     def _metrics(self, eng):
         eng.nav_curve = [
             {"nav": 1.0, "total_assets": 100_000.0, "daily_return": 0.0},

@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 from backend.engine import llm_usage
 
+# 固定「现在」：夹具的 created_at 都落在 2026-11-02/03，窗口右端点必须跟着夹具走。
+NOW = datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc)
+
 
 def _doc(model, scene, latency_ms, prompt_tokens, completion_tokens,
          ok=True, error=None, created_at="2026-11-03T00:00:00.000+00:00"):
@@ -154,10 +157,15 @@ class _FakeDB:
 
 
 def _summarize(collection, days=7):
-    """在打桩的 ``get_db`` 下跑 summarize，返回（结果, 假集合）。"""
+    """在打桩的 ``get_db`` 下跑 summarize，返回（结果, 假集合）。
+
+    同时把「现在」钉在夹具日期附近：`summarize` 的窗口是 now 往前 days 天，
+    不钉住的话夹具一旦滑出窗口，整批断言就会变成 0 条（2026-11-12 就是这样
+    炸的——夹具 11-03，默认窗口从 11-05 起算）。
+    """
     db = _FakeDB(collection)
     with patch("backend.engine.llm_usage.get_db", return_value=db):
-        result = llm_usage.summarize(days=days)
+        result = llm_usage.summarize(days=days, now=NOW)
     return result, collection
 
 

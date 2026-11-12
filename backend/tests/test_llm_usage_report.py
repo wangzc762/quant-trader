@@ -90,9 +90,15 @@ class _FakeDB:
 
 
 def _run_cli(argv, db=None):
-    """跑一次 ``main(argv)``，返回 ``(退出码, stdout, stderr)``。"""
+    """跑一次 ``main(argv)``，返回 ``(退出码, stdout, stderr)``。
+
+    ``_now`` 也一起钉住：脚本的窗口右端点是 ``datetime.now()``，而这里的夹具
+    用的是固定日期 ``NOW``。不钉住的话，测试会在「夹具日期滑出 7 天窗口」的那天
+    集体变成 0 条记录（2026-11-12 就是这样炸的：夹具 11-03、窗口从 11-05 起算）。
+    """
     out, err = io.StringIO(), io.StringIO()
     with mock.patch("backend.db.get_db", return_value=db), \
+            mock.patch.object(report, "_now", return_value=NOW), \
             redirect_stdout(out), redirect_stderr(err):
         code = report.main(argv)
     return code, out.getvalue(), err.getvalue()

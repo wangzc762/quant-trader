@@ -11,7 +11,7 @@ from unittest import mock
 from backend.engine import portfolio as pf
 
 
-class _Case(unittest.TestCase):
+class _PricingCase(unittest.TestCase):
     def setUp(self):
         self.account = {"cash": 9000.0, "initial_cash": 10000.0}
         self.pos = [{"stock_code": "600519", "quantity": 100, "available": 100,
@@ -29,7 +29,7 @@ class _Case(unittest.TestCase):
             p.stop()
 
 
-class PortfolioPricingTest(_Case):
+class PortfolioPricingTest(_PricingCase):
     def test_quote_is_used_when_available(self):
         with mock.patch.object(pf, "get_batch_quotes",
                                return_value={"600519": {"price": 12.0, "name": "贵州茅台"}}), \
@@ -68,7 +68,7 @@ class PortfolioPricingTest(_Case):
         self.assertEqual(p.unpriced, [])
 
 
-class RecordNavTest(_Case):
+class RecordNavTest(_PricingCase):
     def test_refuses_to_write_nav_with_cost_only_prices(self):
         with mock.patch.object(pf, "get_batch_quotes", return_value={}), \
                 mock.patch.object(pf, "_last_settled_close", return_value=None), \
@@ -88,7 +88,7 @@ class RecordNavTest(_Case):
         self.assertTrue(any("估算价" in line for line in logs.output))
 
 
-class DailyBaselineTest(_Case):
+class DailyBaselineTest(_PricingCase):
     """今日盈亏的基线：库里已有今天这条时，不能拿它当昨天。
 
     `list_nav` 是 date DESC（新→旧）。原实现取 `nav_records[-2]`：收盘结算后

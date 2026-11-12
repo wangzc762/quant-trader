@@ -56,7 +56,7 @@ def _cfg(market_regime: bool = False, **risk) -> dict:
     return cfg
 
 
-class _EngineCase(unittest.TestCase):
+class _ScaleEngineCase(unittest.TestCase):
     def setUp(self):
         for patcher in (
             mock.patch.object(bt, "get_config", return_value=APP_CONFIG),
@@ -96,7 +96,7 @@ class _EngineCase(unittest.TestCase):
             return eng._calc_metrics()
 
 
-class PositionScaleParseTest(_EngineCase):
+class PositionScaleParseTest(_ScaleEngineCase):
     def test_default_is_one_and_no_metrics_key(self):
         eng = bt.BacktestEngine(_cfg())
         self.assertEqual(eng.position_scale, 1.0)
@@ -134,7 +134,7 @@ class PositionScaleParseTest(_EngineCase):
             "position_scale", off._build_result("error", "boom")["metrics"])
 
 
-class PositionScaleSizingTest(_EngineCase):
+class PositionScaleSizingTest(_ScaleEngineCase):
     def _execute(self, **risk):
         """day1 收盘选股 → day2 开盘成交；价格钉死在 10 元。"""
         eng = bt.BacktestEngine(_cfg(**risk))
@@ -162,7 +162,7 @@ class PositionScaleSizingTest(_EngineCase):
         self.assertEqual(eng.positions["600001"]["quantity"], 1000)
 
 
-class PositionScaleGateStackTest(_EngineCase):
+class PositionScaleGateStackTest(_ScaleEngineCase):
     def test_gate_scale_multiplies_with_override(self):
         # 大盘闸门 0.5 × 常量 0.5 = 0.25：队列里是乘积，成交 500 股
         # （满额 2,000 股的四分之一）。若在 _execute_buy 二次相乘会变成 250 股。
@@ -182,7 +182,7 @@ class PositionScaleGateStackTest(_EngineCase):
         self.assertEqual(eng.orders[0]["quantity"], 500)
 
 
-class PositionScaleNoDriftTest(_EngineCase):
+class PositionScaleNoDriftTest(_ScaleEngineCase):
     def _run(self, **risk):
         """跑 4 个交易日：day1 选股、day2 成交、day3-4 持仓波动。"""
         eng = bt.BacktestEngine(_cfg(**risk))

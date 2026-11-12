@@ -285,7 +285,7 @@ class RunSegmentsTest(unittest.TestCase):
         self.assertEqual(len(got), 2)
 
 
-class SummarizeTest(unittest.TestCase):
+class WalkForwardSummarizeTest(unittest.TestCase):
     def test_sample_stats_and_win_rate(self) -> None:
         sample = [10.0, 5.0, -2.0, 3.0]
         summary = wf.summarize([{"ret": ret} for ret in sample])

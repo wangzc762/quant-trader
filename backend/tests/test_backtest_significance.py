@@ -132,7 +132,7 @@ class SignTestTest(SignificanceTestCase):
         self.assertEqual(result["p_value"], 1.0)
 
 
-class SummarizeTest(SignificanceTestCase):
+class SignificanceSummarizeTest(SignificanceTestCase):
 
     def test_known_distribution(self):
         pairs = [("a", 10.0, 12.0), ("b", 20.0, 18.0), ("c", 5.0, 8.0)]
