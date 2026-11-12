@@ -441,6 +441,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
         deploy_cash_pct=deploy_cash_pct,
         lot_size=lot_size,
         regime_allow_broad=allow_broad,
+        cap_scale=_get_cap_scale(),
     )
     codes = candidates["code"].tolist()
 
@@ -813,6 +814,7 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
         deploy_cash_pct=_get_deploy_cash_pct(), lot_size=_get_lot_size(),
         failed_rounds=failed_rounds, empty_rounds=empty_rounds,
         regime_allow_broad=bool(_current_regime().get("allow_buy_broad")),
+        cap_scale=_get_cap_scale(),
     )
     if final_doc.get("candidates"):
         _check_screening_invariants(final_doc, ctx, _get_max_position_pct(),
@@ -1076,7 +1078,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                            lot_size: int,
                            failed_rounds: Optional[list[int]] = None,
                            empty_rounds: int = 0,
-                           regime_allow_broad: Optional[bool] = None) -> dict:
+                           regime_allow_broad: Optional[bool] = None,
+                           cap_scale: Optional[float] = None) -> dict:
     """多轮综合文档：比较证据 + 一次一致输入的统一资金分配。
 
     - 逐轮金额/数量只保留在 multi_round.avg_recommend_* 里作为比较证据，
@@ -1084,6 +1087,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
     - 最终数量只由 _allocate 用一次一致的资金/持仓/价格输入决定，
       金额 = 价格 × 最终数量并按手数舍入，can_buy/手数/占比/剩余全部同源。
     - 观察/禁止买入标的数量和金额恒为零；AI 复核无法把禁止买入翻成正数建议。
+    - ``cap_scale`` 与 `_allocate` 同义（None = 旧口径）；最终分配和 AI 否决后的
+      重分配用同一个值，否则两次分配的口径会不一致。
     - 全部轮次失败 → 明确的失败文档（all_rounds_failed），不显示正常成功推荐；
     - P2-2：所有轮次都是合法零候选（无异常）→ result_status=no_candidates
       （正常空结果），与「全部失败」严格区分。
@@ -1244,7 +1249,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                       total_assets=float(getattr(ctx, "total_assets", 0) or 0),
                       held_by_code=held_by_code,
                       max_position_pct=max_position_pct, max_stocks=max_stocks,
-                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size,
+                      cap_scale=cap_scale)
     deploy_budget = alloc["deploy_budget"]
     budget_remaining = alloc["budget_remaining"]
     held_count = alloc["held_count"]
@@ -1283,7 +1289,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                                            max_position_pct=max_position_pct,
                                            max_stocks=max_stocks,
                                            deploy_cash_pct=deploy_cash_pct,
-                                           lot_size=lot_size)
+                                           lot_size=lot_size,
+                                           cap_scale=cap_scale)
         codes = [r.get("code") for r in final_out if r.get("code")]
         conclusion["ai_vetoed_codes"] = sorted(vetoed)
     # P2-3：复核（含 AI 否决/重分配）结束后，以最终可执行状态刷新顶部结论分组，
@@ -1555,12 +1562,14 @@ def _fill_alloc_row(row: dict, it: dict, *, available_cash: float, total_assets:
 def _reallocate_after_veto(final_out: list[dict], ctx: AccountContext,
                            vetoed: set, *, max_position_pct: float,
                            max_stocks: int, deploy_cash_pct: float,
-                           lot_size: int) -> list[dict]:
+                           lot_size: int,
+                           cap_scale: Optional[float] = None) -> list[dict]:
     """AI 复核否决后重新分配（P1-3）。
 
     被否决的标的屏蔽出分配池，释放的额度按同一约束（本轮预算、单标总持仓
     上限、新开仓名额）重新分配到其余合格标的；被否决行保持
     can_buy=False、数量金额为 0。
+    ``cap_scale`` 必须与首次分配一致（None = 旧口径），否则重分配会换口径。
     """
     if not vetoed:
         return final_out
@@ -1596,7 +1605,8 @@ def _reallocate_after_veto(final_out: list[dict], ctx: AccountContext,
                       total_assets=float(getattr(ctx, "total_assets", 0) or 0),
                       held_by_code=held_by_code,
                       max_position_pct=max_position_pct, max_stocks=max_stocks,
-                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size,
+                      cap_scale=cap_scale)
     deploy_budget = alloc["deploy_budget"]
     budget_remaining = alloc["budget_remaining"]
     held_count = alloc["held_count"]
@@ -2219,10 +2229,62 @@ def _money_rule_text(total_assets, available_cash, deploy_cash_pct, max_position
     )
 
 
+def _config_bool(value) -> bool:
+    """配置开关的布尔解析：字符串 "false"/"0" 是假、"true"/"1" 是真，其余按 bool()。
+
+    只用于 `screener_cap_includes_regime_scale` —— YAML 里有人会写成字符串，
+    直接 bool("false") 是 True，会把默认关闭的开关意外打开。
+    """
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("false", "0"):
+            return False
+        if text in ("true", "1"):
+            return True
+    return bool(value)
+
+
+def _get_cap_scale() -> Optional[float]:
+    """选股单标上限要不要乘大盘档位系数（`screener_cap_includes_regime_scale`）。
+
+    默认 False → 返回 None，调用方原样走「总资产 × max_position_pct」，
+    与改动前逐字节一致。开关为真时返回与下单同口径的
+    `RiskEngine.market_position_scale()`；读配置或取系数失败时退回 None / 1.0
+    并 warning —— 宁可退回旧口径，也不能让选股因为读不到档位失败。
+
+    开关默认读配置顶层；也兼容放在 `screening:` 段里（`screening` 是选股配置
+    的归属，放那里更顺手）。两处都有时顶层优先，避免一个键两个来源各说各话。
+    """
+    try:
+        from backend.config import get_config
+        cfg = get_config() or {}
+        raw = cfg.get("screener_cap_includes_regime_scale")
+        if raw is None:
+            screening_cfg = cfg.get("screening")
+            if isinstance(screening_cfg, dict):
+                raw = screening_cfg.get("screener_cap_includes_regime_scale", False)
+            else:
+                raw = False
+    except Exception as e:
+        logger.warning("读取 screener_cap_includes_regime_scale 失败，按关闭处理: %s", e)
+        return None
+    if not _config_bool(raw):
+        return None
+    try:
+        from backend.engine.risk import RiskEngine
+        return float(RiskEngine().market_position_scale())
+    except Exception as e:
+        logger.warning("选股取大盘仓位系数失败，按 1.0 处理: %s", e)
+        return 1.0
+
+
 def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
               total_assets: float, held_by_code: dict,
               max_position_pct: float, max_stocks: int,
-              deploy_cash_pct: float, lot_size: int) -> dict:
+              deploy_cash_pct: float, lot_size: int,
+              cap_scale: Optional[float] = None) -> dict:
     """统一资金分配（单轮 / 多轮共用同一份预算算法）。
 
     口径（C）：本轮预算 = 可用现金 × deploy_cash_pct；
@@ -2232,8 +2294,21 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
     （deploy_budget / budget_remaining / held_count / new_slots / max_stocks，
     后三个就是 summary["slots"] 的来源）。
     账户读取失败（ctx_ok=False）→ 全部不可执行，绝不按空仓分配。
+
+    ``cap_scale``（默认 None = 关闭）：
+    - None：单标总持仓上限 = 总资产 × max_position_pct，与改动前完全一致；
+    - 非 None：上限再乘该系数，与下单金额同口径（防御/中性档通常 0.5）。
+      <= 0 按 0 处理（等于所有标的一手都买不了）；> 1 不做上限裁剪。
+      取什么值、是否合法是**调用方责任**：这里不查配置/大盘，也不会回头
+      修正传入的系数。
     """
-    stock_cap = total_assets * max_position_pct
+    base_cap = total_assets * max_position_pct
+    cap_scale_effective: Optional[float] = None
+    if cap_scale is None:
+        stock_cap = base_cap
+    else:
+        cap_scale_effective = max(float(cap_scale), 0.0)
+        stock_cap = base_cap * cap_scale_effective
     budget_total = available_cash * deploy_cash_pct
     deploy_budget = budget_total
     held_count = len(held_by_code)
@@ -2241,9 +2316,12 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
     if not ctx_ok:
         for it in prepared:
             it["quantity"] = 0
-        return {"deploy_budget": budget_total, "budget_remaining": budget_total,
-                "held_count": held_count, "new_slots": 0,
-                "max_stocks": max_stocks}
+        summary = {"deploy_budget": budget_total, "budget_remaining": budget_total,
+                   "held_count": held_count, "new_slots": 0,
+                   "max_stocks": max_stocks}
+        if cap_scale_effective is not None:
+            summary["cap_scale"] = cap_scale_effective
+        return summary
 
     for it in prepared:
         it["_addable"] = max(stock_cap - it["held_mv"], 0)
@@ -2297,10 +2375,13 @@ def _allocate(prepared: list[dict], *, ctx_ok: bool, available_cash: float,
             deploy_budget -= it["lot_amount"]
             changed = True
 
-    return {"deploy_budget": budget_total,
-            "budget_remaining": deploy_budget,
-            "held_count": held_count, "new_slots": new_slots,
-            "max_stocks": max_stocks}
+    summary = {"deploy_budget": budget_total,
+               "budget_remaining": deploy_budget,
+               "held_count": held_count, "new_slots": new_slots,
+               "max_stocks": max_stocks}
+    if cap_scale_effective is not None:
+        summary["cap_scale"] = cap_scale_effective
+    return summary
 
 
 def _current_regime() -> dict:
@@ -2316,12 +2397,14 @@ def _current_regime() -> dict:
 def _attach_recommendations(df, ctx: AccountContext,
                             max_position_pct: float, max_stocks: int,
                             deploy_cash_pct: float, lot_size: int,
-                            regime_allow_broad: bool = False):
+                            regime_allow_broad: bool = False,
+                            cap_scale: Optional[float] = None):
     """按统一口径生成建议数量/金额（单轮选股）。
 
     口径见 AccountContext docstring 与 _allocate。资金/持仓读取失败时所有标的
     降级为不可执行（ctx.ok=False 时 can_buy 恒 False 且有明确原因）。
     命中近期信号冲突/风控拦截的标的（can_buy 已被前置清零）不参与资金分配。
+    ``cap_scale`` 原样透传给 `_allocate`（None = 旧口径），由调用方按开关取数。
     """
     if df.empty:
         return df
@@ -2385,7 +2468,8 @@ def _attach_recommendations(df, ctx: AccountContext,
     alloc = _allocate(prepared, ctx_ok=ctx_ok, available_cash=available_cash,
                       total_assets=total_assets, held_by_code=held_by_code,
                       max_position_pct=max_position_pct, max_stocks=max_stocks,
-                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size)
+                      deploy_cash_pct=deploy_cash_pct, lot_size=lot_size,
+                      cap_scale=cap_scale)
     deploy_budget = alloc["deploy_budget"]
     budget_remaining = alloc["budget_remaining"]
     held_count = alloc["held_count"]

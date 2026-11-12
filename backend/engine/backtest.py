@@ -92,6 +92,10 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     "atr_stop_multiplier",
     "position_mode",
     "atr_risk_pct",
+    # 常量仓位系数（默认 1.0 = 关闭）：把每笔买入的仓位再乘一个固定系数，
+    # 用于「半仓 vs 满仓」的纯仓位对照。它与大盘档位的动态 position_scale
+    # 相乘（只在选股出口乘一次），不动评分/买入线/排序/择时。
+    "position_scale",
 })
 
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
@@ -645,6 +649,16 @@ class BacktestEngine:
         self.atr_stop_multiplier: float = float(risk_overrides.get("atr_stop_multiplier", 2.0))
         self.position_mode: str = risk_overrides.get("position_mode", "pct")
         self.atr_risk_pct: float = float(risk_overrides.get("atr_risk_pct", 0.01))
+        # 常量仓位系数（默认 1.0 = 不启用）：把每笔买入的仓位再乘一个固定系数，
+        # 用来做「半仓 vs 满仓」的对照。它是一个**常数**，与大盘档位的动态
+        # position_scale 相乘（叠加而不是覆盖）：两者都在选股出口乘一次，
+        # `_execute_buy` 绝不再乘第二遍 —— 否则会被打两次折。
+        # 解析复用 `_parse_fraction`：(0, 1) 内的数值/数值字符串生效，
+        # None/bool/非数值/<=0/NaN 一律回落 1.0（与「关闭」等价，parser 会 warning）。
+        _raw_position_scale = _parse_fraction(
+            risk_overrides.get("position_scale"), "position_scale")
+        self.position_scale: float = (
+            1.0 if _raw_position_scale is None else _raw_position_scale)
 
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
         # position_scale = 决策日大盘档位给的仓位系数（默认 1.0）。它必须跟着
@@ -1009,9 +1023,14 @@ class BacktestEngine:
                     # 同一条样本里，裁判/IC 学到的就是错位的事实。
                     # position_scale 同理是决策日的仓位系数，默认 1.0（闸门关闭/
                     # 进攻档），随队列带到 _execute_buy 的 max_by_pct 上。
+                    # 大盘档位系数 × 常量 position_scale 在这里乘**一次**，并夹紧
+                    # 到 [0, 1]（两者都在 [0,1] 内时结果天然在区间内，夹紧只是
+                    # 兜底）；_execute_buy 只按收到的系数算仓位，不再二次相乘。
                     {"code": code, "score": score, "eval_result": result,
                      "eval_date": date_str,
-                     "position_scale": pick_scales.get(code, 1.0)})
+                     "position_scale": min(
+                         1.0, max(0.0, pick_scales.get(code, 1.0)
+                                  * self.position_scale))})
 
         if self.record_candidates:
             # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
@@ -1902,6 +1921,11 @@ class BacktestEngine:
         # 行业 ETF 配额：同上，只在设了上限时出现（error / 空曲线路径兜底）。
         if self.max_sector_etf is not None and "max_sector_etf" not in metrics:
             metrics.update(self._sector_etf_metrics())
+        # 常量仓位系数：只在启用时回显（done 路径已由 `_calc_metrics` 挂过，
+        # 这里兜底 error / 空曲线路径 —— 与 `_calc_metrics` 用同一个条件；
+        # 默认 1.0 时键表与改动前逐字节一致，若干测试对精确键表断言）。
+        if self.position_scale != 1.0 and "position_scale" not in metrics:
+            metrics["position_scale"] = self.position_scale
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -2087,6 +2111,10 @@ class BacktestEngine:
             metrics["lot_size_skips"] = int(self.lot_size_skips)
         if self.cash_skips:
             metrics["cash_skips"] = int(self.cash_skips)
+        # 常量仓位系数：只在启用时回显（默认 1.0 时键表与改动前逐字节一致）。
+        # 浮点原样回显，便于事后核对「这一格到底打了几折」。
+        if self.position_scale != 1.0:
+            metrics["position_scale"] = self.position_scale
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:

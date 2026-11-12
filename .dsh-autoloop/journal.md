@@ -6269,3 +6269,85 @@ data/bh_segments.py（只读 bar_store，等权买入持有 = 逐只首末收盘
 2. 闸门是否该拦「整笔」：目前防御档完全不买，等于把账户按在现金里 ——
    15 段读数显示闸门是「降回撤、也降收益」，对 5.6k 账户的绝对收益伤害很大。
 3. 若继续做选股，前提是把噪声压下来（更多段或组合级指标），否则 ±4pp 都在噪声内。
+
+## 第 38 轮 · analyze（2026-11-09 18:00）
+
+**读到的状态**（journal 第 37 轮 + HANDOFF §65 + 工作树 `b94a20c` 干净）
+- 15 段尺子：`wf_base`（5 名 × 20%，无闸门）= +4.94 / dd 9.29；`max_stocks=3` = +5.28 / dd 5.66；
+  生产等价 `--modes on` = **−3.08 / dd 9.43 / lot_skips 472**。
+- 生产口径不一致已确证：选股 `stock_cap = 总资产 × max_position_pct`（`screener.py:2236`，不含系数），
+  下单 `max_amount = 总资产 × max_position_pct × market_position_scale`（`risk.py:323`，半仓）。
+- `regime_position_scale` 开关已落地但**默认 true**（不动生产），等产品决策。
+
+**本轮要回答的问题（第 37 轮遗留的分解题）**
+`--modes on` 的 −3.08 有**两条**独立通道：①闸门在某些日子整笔不买（择时）；
+②仓位系数 0.5 让每笔金额掉到 558 元（一手门槛）。现有证据无法分开，因为回测里
+「闸门」和「系数」是同一个开关（`market_regime=True` 同时给 `allow_buy` 与 `position_scale`）。
+
+**诊断（只读确认）**
+- `backtest.py:1014` `position_scale=pick_scales.get(code, 1.0)` 已把决策日系数带进 `pending_buys`，
+  `_execute_buy` 在 `L1448` 用它乘 `max_by_pct`。→ 只要在选股出口再乘一个**常量**，
+  就能造出「无闸门但半仓」的对照组，且不触碰 `_apply_market_regime_gate` 的任何逻辑。
+- `_parse_fraction`（第 34 轮加的）已经能解析 (0,1) 区间的字符串/数值，可直接复用。
+- `backtest.py:415` 附近的注释说明 `market_position_scale` 还会在**防御档**把 etf_broad/etf_strategy
+  放行成半仓 —— 这条路径不受常量系数影响，但对照组不开口闸门，所以不冲突。
+
+**本轮预登记（跑前定死，勿改）**
+跑两条 15 段带（pool_777、5600、冻结快照、`intraday_stops=true`、score、6 月长/3 月步）：
+1. `wf_half`：`position_scale=0.5`，无闸门，`max_stocks=5`。
+2. `wf_half3`：`position_scale=0.5` + `max_stocks=3`，无闸门。
+判读规则（不是「通过/不通过」，是**归因**）：
+- 若 `wf_half` ≈ `--modes on`（−3.08±2），则损失几乎全部来自**每笔金额**，闸门择时是次要项；
+- 若 `wf_half` ≈ base（+4.94），则损失来自**闸门不买**，半仓本身无害；
+- 若 `wf_half3`（3 名半仓 = 每笔 558）也塌到负，说明「3 个名额」救不了小金额 ——
+  那 `max_stocks=3` 的 +5.28 就只能靠**满额**实现，产品结论进一步收紧为
+  「要么全额 3 名，要么别动」。
+诊断项：`lot_skips` 与 `trades` 必须与金额变化同向；否则是别的机制。
+
+**并行拆分（文件域不相交）**
+| worker | 文件或范围 | 交付物 |
+|---|---|---|
+| worker-a | `backend/engine/backtest.py`、新建 `backend/tests/test_backtest_position_scale.py` | `risk_overrides.position_scale`（常量系数，默认 1.0=关闭）；接受 (0,1] 数值或字符串，坏值 warning 回 1.0；与 `pick_scales` 相乘后收敛到 [0,1]；`metrics["position_scale"]` 仅开启时挂键；默认关闭时 orders/nav/metrics 逐字节不变 |
+| worker-b | 新建 `backend/scripts/backtest_significance.py`、新建 `backend/tests/test_backtest_significance.py` | 读两份 walk-forward JSONL，按 label 配对，输出 n / 均值差 / sd / **bootstrap 95% CI**（固定 seed 可复现）/ 符号检验 p 值 / 胜率；纯函数 + CLI，无网络无 Mongo |
+| worker-c | `backend/engine/screener.py`、新建 `backend/tests/test_screener_budget_scale.py` | `cfg["screener_cap_includes_regime_scale"]`（默认 **false**）：为 true 时 `stock_cap` 乘 `risk.market_position_scale()`，让「N 只可买」与实际下单金额同口径；取不到档位回 1.0；默认关闭时行为逐字节不变 |
+
+**为什么这三件**：a 是唯一能把第 37 轮结论拆开的改动；b 是把「±4pp 到底算不算数」变成
+可执行判据的工具（否则每轮都在噪声里挑赢家）；c 是那条口径不一致缺陷的**生产侧**修法，
+默认关闭，等本轮分解结果出来再决定是否翻默认。
+
+**本轮不做**：不改 `stop_loss_pct` / `take_profit_pct` / 买入线 / 排序 / 池子；
+不动 `config.yaml` 的线上默认值；不碰 `_apply_market_regime_gate`。
+
+**验收**：本地相关套件绿 → 容器全量 → 两条带跑完 → 归因表进 journal → 更新 HANDOFF §66。
+
+## 第 38 轮 · optimize（2026-11-12）
+
+**先把尺子校准：13 条带 × 15 段的配对显著性**（bootstrap 4000 次、seed 7、精确符号检验；
+base = `wf_base.jsonl`，5600、冻结快照、intraday、score 排序）
+
+| 变体 | 收益差均值 | 95% CI | 正/负段 | p | 回撤 9.29→ |
+|---|---|---|---|---|---|
+| `--modes on`（生产等价） | **−8.02** | **[−14.40, −2.42]** | 3/15 | **0.035** | 9.43（+0.15） |
+| `max_position_pct=0.12` | −6.67 | [−12.32, −1.50] | 6/15 | 0.607 | 8.03 |
+| `skip_unaffordable` | −1.85 | [−5.50, +1.94] | 6/15 | 0.607 | 11.01 |
+| `max_stocks=3` | +0.34 | [−2.84, +3.15] | 9/15 | 0.607 | **5.66（−3.62，CI [−5.03,−2.24]，14/15 更低）** |
+| `tp=0.30` | +2.12 | [−1.73, +5.76] | 10/15 | 0.302 | 9.29 |
+| 只关止盈 | +3.38 | [−1.27, +8.25] | 9/15 | 0.607 | 10.88 |
+| 关止损+止盈+替换 | +4.33 | [−2.83, +11.76] | 9/15 | 0.607 | 11.21 |
+| `hold_mode_regimes=进攻` | +0.09 | [−2.63, +2.49] | 7/15 | 1.000 | 9.34 |
+| `hold_mode_regimes=进攻,中性` | +1.74 | [−1.95, +5.85] | 6/15 | 0.607 | 10.13 |
+| 纯股 398 | +1.42 | [−5.02, +7.66] | 8/15 | 1.000 | 8.38 |
+| `stop_loss_pct=0.12` | −0.11 | [−3.21, +2.99] | 7/15 | 1.000 | 9.57 |
+| 移动止损 | −0.02 | [−2.98, +2.86] | 9/15 | 0.607 | 10.39 |
+
+**这张表推翻了第 28–37 轮的大部分「改善」叙事**：除了 `--modes on` 的亏损是**统计显著**的
+（CI 不含 0、p=0.035），其余所有收益差都跨零。之前那些「+2 / +3 / +4.9」都是在噪声里挑赢家。
+
+**唯一站得住的正面结论（换指标后）**：`max_stocks=3` 的收益差是噪声（+0.34，CI 跨零），
+但**回撤差 −3.62pp、CI [−5.03, −2.24]、14/15 段更低** —— 这是「同收益、更低风险」，
+不是「更高收益」。第 37 轮把它写成「收益不降、回撤 −39%」方向没错，但收益那一半没有证据。
+
+**本轮要拆的归因（正在跑）**：`--modes on` 的 −8.02 有两条通道（闸门不买 / 半仓买不起一手）。
+新增常量开关 `position_scale` 后跑两条对照带：
+- `wf_half`：5 名 × 0.5（无闸门）→ 若≈−8，则损失来自金额；若≈base，则来自闸门择时。
+- `wf_half3`：3 名 × 0.5（每笔 558 元）→ 若也塌，则「3 名额」必须满额才有意义。
