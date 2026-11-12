@@ -39,7 +39,7 @@ def _row(label: str, **fields) -> dict:
     return row
 
 
-class _TempDirCase(unittest.TestCase):
+class _VerifyTempDirCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="backtest_verify_test_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -48,7 +48,7 @@ class _TempDirCase(unittest.TestCase):
         return os.path.join(self.tmp, name)
 
 
-class LoadRowsTest(_TempDirCase):
+class LoadRowsTest(_VerifyTempDirCase):
     def test_skips_blank_bad_json_and_non_objects(self) -> None:
         """空行、非 `{` 开头、坏 JSON、带尾巴的行都跳过，对象按原顺序留下。"""
         path = _write(self._path("band.jsonl"), "\n".join([
@@ -308,7 +308,7 @@ class BuildReportTest(unittest.TestCase):
         self.assertEqual(report["suspects"], [])
 
 
-class CliTest(_TempDirCase):
+class CliTest(_VerifyTempDirCase):
     def _run(self, argv):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
