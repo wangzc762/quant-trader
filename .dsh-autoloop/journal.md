@@ -6549,3 +6549,48 @@ quant-backend`，需排在当前跑批之后。
 判据（跑前写死）：以 base 为基准，`mean_diff ≥ 0` → 拦截是免费的，生产可只关打折；
 `[−3, 0)` 且回撤低 ≥1pp → 仍推荐关掉打折（相对现状 gate4 是 +5~8pp 的改善）；
 `< −3` 且回撤不更低 → 整层闸门都该关。诊断项：`lot_skips` 应接近 0。
+
+## 第 40 轮 analyze（2026-11-12 18:00）：把「执行层丢单」从黑箱变成指标 + 统一两侧容量口径
+
+### 当前状态（下轮开工先看这里）
+
+- 代码：本地与服务器都停在 `4f46f9f`（docs 38/39），工作树干净。
+- 跑批：`wf_gate_noscale`（`--modes on --regime-position-scale off` + `--score-cache on`）
+  在跑，3/15 段完成，逐段 −10.87 / −3.23 / +9.30，单段 447–811 秒，预计 19:30 前后收齐。
+- 基线尺子已换：`wf_base_cache.jsonl`（15 段、缓存版、修复取价 bug 后）均值 **5.70**，
+  旧 `wf_base.jsonl` 的 4.94 不再作为基准；两者只有 2026 年三段不同。
+- 待办队列：① gate_noscale 结论 → 生产配置建议；② `max_stocks=3` 的 33% 上限变体
+  （`ms3_full`，纯 CLI，无需代码）；③ 生产两侧容量口径统一。
+
+### 本轮选定的两件事（并行、文件不相交）
+
+**W1 · 执行层计数进日报（`backend/job_defs.py` + 新模块 `backend/engine/exec_metrics.py`）**
+
+为什么：`backend/scheduler.py:1189-1245` 对「买不起一手」只写一条
+`decision_status: 资金不足以成手` 的决策记录，日报 `_daily_report_text`（`job_defs.py:1249`）
+里看不到任何汇总。于是「没买」和「买不起」在账面上完全一样 —— 这正是 5,600 元账户
+15 段丢 472–1003 个名额却没人察觉的原因（HANDOFF §65.3/§66.5）。
+
+改什么：新增纯函数模块 `exec_metrics.py`（从决策记录/订单里聚合成交价分布、按原因分桶），
+`_daily_report_text` 追加一行「执行层：成交 N 笔、买不起一手 M 次、现金不足 K 次」，
+没有数据时保持原文案不变（默认路径逐字节不变）。交付：模块 + 日报接入 + 测试
+（`backend/tests/test_exec_metrics.py`、`test_daily_report.py` 补用例）。
+
+**W2 · 容量口径统一开关（`backend/engine/risk.py`）**
+
+为什么：`risk.calc_buy_quantity_real`（`risk.py:339`）无条件乘 `market_position_scale()`；
+`screener._allocate_deploy_budget`（`screener.py:2236`）默认不乘，但开关
+`screener_cap_includes_regime_scale` 打开后会乘 —— 两侧同时打开就变成 **0.5 × 0.5 = 0.25**，
+选股按折后额度发名额、下单又折一次。这是上一轮加开关时留下的坑。
+
+改什么：`calc_buy_quantity_real` 读取同一开关（沿用 `screener._get_cap_scale` 的读法，
+必要时抽公共函数避免循环 import），开关打开时不再重复乘；默认关闭时路径逐字节不变。
+交付：`risk.py` 改动 + `backend/tests/test_risk_cap_scale.py`。
+
+### 下一轮（optimize）之后的候选，按价值排序
+
+1. `ms3_full`（3 名 × 33% 上限、100% 暴露）——纯 CLI，等 gate 带跑完即可排队。
+2. 组合评分排序（`selection_rank=composite`）：回测只用技术分排序，生产用
+   `technical*0.5 + factor*0.25 + rel*0.2 + news*0.05`，Spearman 中位只有 0.506。
+   需要先把 factor/rel_strength 落进可离线复算的形态，属中等工程量。
+3. 波动率/ATR 定仓（当前是固定 20%）：`position_mode=atr` 生产已有，回测没有。
