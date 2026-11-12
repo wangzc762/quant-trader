@@ -1246,14 +1246,70 @@ def _deep_budget_for_report() -> dict:
         return {"unavailable": True, "reason": str(exc)[:200]}
 
 
+#: 日报执行层统计的取数上限：signals 表按 id 倒序取最近 N 条再按日期过滤。
+#: 一天的决策记录通常几十条（每轮分析每只标的一条），300 足够覆盖当日全部批次。
+_EXEC_SIGNAL_SCAN_LIMIT = 300
+
+
+def _exec_stats_for_report(day: str) -> dict | None:
+    """取当日决策记录并汇总执行层指标；取不到数就返回 None（纯旁路）。
+
+    数据源是 ``backend.storage`` 的 signals 表（``save_signal`` 写、``list_signals``
+    读，实盘/模拟盘的决策都落在那里）：调度器给「买不起一手」的买入写一条
+    ``decision_status="资金不足以成手"`` 的决策记录，但此前日报完全不体现。
+    这里**只读一次**、按 ``created_at`` 前缀过滤当日记录，再交给
+    ``exec_metrics.summarize_decisions`` 汇总。
+
+    任何异常（库不存在、表结构旧、Mongo/SQLite 不可用）都降级为 None 并记
+    warning —— 日报不该因为多一行统计而失败，也不改变日报的 status/warnings。
+
+    Args:
+        day: 日期前缀，形如 ``"2026-11-12"``（与 ``storage._now()`` 同格式）。
+
+    Returns:
+        非空统计字典（``total > 0``）；当日没有决策或取数失败时返回 None。
+    """
+    try:
+        from backend import storage
+        from backend.engine.exec_metrics import summarize_decisions
+
+        rows = storage.list_signals(limit=_EXEC_SIGNAL_SCAN_LIMIT) or []
+    except Exception as exc:          # noqa: BLE001 - 日报绝不因旁路统计而挂
+        logger.warning(
+            "[日报] 执行层统计取数失败，跳过该行: %s: %s",
+            type(exc).__name__, exc)
+        return None
+
+    today_rows = [
+        row for row in rows
+        if isinstance(row, dict)
+        and str(row.get("created_at") or "").startswith(day)
+    ]
+    if not today_rows:
+        return None
+    try:
+        stats = summarize_decisions(today_rows)
+    except Exception as exc:          # noqa: BLE001 - 统计失败同样只少一行
+        logger.warning(
+            "[日报] 执行层统计汇总失败，跳过该行: %s: %s",
+            type(exc).__name__, exc)
+        return None
+    return stats if stats.get("total") else None
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
-                       budget_text: str = "") -> str:
-    """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算。
+                       budget_text: str = "",
+                       exec_stats: dict | None = None) -> str:
+    """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算
+    + 执行层统计。
 
     正文落到 ``summary["report_text"]``，是任务中心展开运行记录时人会读的那段
     字符串；同一份数字仍分别挂在 ``summary`` 的 ``missing`` / ``failed`` /
     ``data_quality`` 上，正文只负责把它们排成人话。
+
+    ``exec_stats`` 走可选参数而不是在这里查库：拿不到（默认 None）、空字典或
+    统计全 0 时，输出与没有这个参数时**逐字节相同**。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -1273,6 +1329,18 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(news_text))
     if budget_text:
         lines.append(str(budget_text))
+    if exec_stats:
+        try:
+            from backend.engine.exec_metrics import format_exec_line
+
+            exec_line = format_exec_line(exec_stats)
+        except Exception as exc:       # noqa: BLE001 - 旁路一行，失败就当没有
+            logger.warning(
+                "[日报] 执行层统计格式化失败，跳过该行: %s: %s",
+                type(exc).__name__, exc)
+            exec_line = ""
+        if exec_line:
+            lines.append(exec_line)
     return "\n".join(lines)
 
 
@@ -1358,6 +1426,11 @@ def _job_daily_report(ctx):
         quality["deep_budget"] = budget
     budget_text = format_deep_budget(budget)
 
+    # 执行层统计（今日）：决策多少条、成交多少笔、有多少名额是被「买不起一手」
+    # 吃掉的。取不到数只少一行文本，不进 warnings、不改变 status —— 与预算
+    # 同一口径：它描述的不是「今天哪个阶段没跑」。
+    exec_stats = _exec_stats_for_report(today)
+
     # 任务中心展开一条运行记录时读的是 summary.stages（daily_report 原本没有
     # stages，于是「日线缺 2 只」「指标覆盖 12/62」这些缺口在界面上完全不可见）。
     # 把数据质量翻译成两个阶段视图，status/error 就是界面上那两列。
@@ -1392,7 +1465,7 @@ def _job_daily_report(ctx):
 
     report_text = _daily_report_text(today, trading_day, by_job,
                                      missing, failed, news_text,
-                                     budget_text)
+                                     budget_text, exec_stats)
 
     return JobResult(
         status=status,

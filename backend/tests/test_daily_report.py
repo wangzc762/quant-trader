@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from backend import job_defs
+from backend.engine.exec_metrics import summarize_decisions
 from backend.job_defs import _job_daily_report, _stage_due
 from backend.jobs import SHANGHAI
 
@@ -25,6 +26,32 @@ def _run(job_id: str, status: str = "succeeded", day: str = None) -> dict:
     day = day or datetime.now(SHANGHAI).strftime("%Y-%m-%d")
     return {"job_id": job_id, "status": status, "started_at": f"{day}T09:00:00+08:00",
             "created_at": f"{day}T09:00:00+08:00"}
+
+
+def _filled(**kwargs) -> dict:
+    """已成交的买入决策记录（与 storage.list_signals 同形状）。"""
+    base = {
+        "action": "买入",
+        "decision_stage": "executable",
+        "decision_status": "AI确认，建议新开仓",
+        "decision_reason": "",
+        "exec_status": "filled",
+    }
+    base.update(kwargs)
+    return base
+
+
+def _lot_skip(**kwargs) -> dict:
+    """「买不起一手」的买入决策记录。"""
+    base = {
+        "action": "买入",
+        "decision_stage": "blocked",
+        "decision_status": "资金不足以成手",
+        "decision_reason": "可用资金 ¥5,000.00 不足以买入一手。",
+        "exec_status": None,
+    }
+    base.update(kwargs)
+    return base
 
 
 class StageDueTest(unittest.TestCase):
@@ -66,6 +93,9 @@ class DailyReportStatusTest(unittest.TestCase):
             patch.object(job_defs, "_calendar_trusted", return_value=trusted),
             patch.object(job_defs, "_safe_is_trading_day", return_value=trading_day),
             patch("backend.scheduler_store.list_runs", return_value=rows),
+            # 执行层统计会读 signals 表；这些用例只关心状态口径，打桩成「当日
+            # 没有决策记录」，既不多一行日报，也不让单测去碰真库。
+            patch("backend.storage.list_signals", return_value=[]),
         ]
         if due is not None:
             patches.append(patch.object(job_defs, "_stage_due", side_effect=due))
@@ -129,6 +159,84 @@ class DailyReportStatusTest(unittest.TestCase):
         rows = [_run("pre_market_sim"), _run("post_market_core")]
         result = self._run(rows, due=lambda *a, **k: False)
         self.assertEqual(result.metrics["runs_today"], 2)
+
+
+class ExecMetricsDailyReportTextTest(unittest.TestCase):
+    """日报尾行的执行层统计：有统计才追加，没有时正文逐字节不变。"""
+
+    def _text(self, **kwargs) -> str:
+        return job_defs._daily_report_text(
+            "2026-11-12", True, {"pre_market_sim": {"status": "succeeded"}},
+            [], [], "", "", **kwargs)
+
+    def _report(self, signals=(), *, storage_error=None):
+        """跑一次 _job_daily_report：打桩日历、运行记录与 signals 取数。"""
+        storage_patch = (
+            patch("backend.storage.list_signals", side_effect=storage_error)
+            if storage_error is not None
+            else patch("backend.storage.list_signals", return_value=list(signals))
+        )
+        patches = [
+            patch.object(job_defs, "_calendar_trusted", return_value=True),
+            patch.object(job_defs, "_safe_is_trading_day", return_value=True),
+            patch("backend.scheduler_store.list_runs", return_value=[]),
+            patch.object(job_defs, "_stage_due", return_value=False),
+            # 新闻质量与预算都要连 Mongo；这里只验证执行层这一行怎么传进去，
+            # 打桩掉，既不改变断言对象，也不让单测等 DNS 超时。
+            patch.object(job_defs, "_news_quality_for_report",
+                         return_value=(None, "")),
+            patch.object(job_defs, "_deep_budget_for_report",
+                         return_value={"unavailable": True, "reason": "test"}),
+            storage_patch,
+        ]
+        for p in patches:
+            p.start()
+        try:
+            return _job_daily_report({"dry_run": False})
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_text_without_stats_is_byte_identical(self):
+        expected = ("2026-11-12 日报（交易日）\n"
+                    "已运行任务 1 个；无缺失阶段")
+        self.assertEqual(self._text(), expected)
+        self.assertEqual(self._text(exec_stats=None), expected)
+        self.assertEqual(self._text(exec_stats={}), expected)
+        self.assertEqual(self._text(exec_stats=summarize_decisions([])), expected)
+        # 不能多出尾随换行或空行（下游会整段展示这段文本）。
+        self.assertFalse(self._text().endswith("\n"))
+        self.assertEqual(len(self._text().splitlines()), 2)
+
+    def test_exec_line_is_appended_after_existing_sections(self):
+        stats = summarize_decisions([_filled(), _lot_skip()])
+        text = self._text(exec_stats=stats)
+        base = self._text()
+        self.assertTrue(text.startswith(base))
+        self.assertEqual(text, base + "\n" + "执行层：决策 2 条，成交 1 笔，买不起一手 1 次")
+        self.assertTrue(text.splitlines()[-1].startswith("执行层："))
+
+    def test_report_uses_today_signals_only(self):
+        today = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+        rows = [
+            _lot_skip(created_at="2026-01-01 09:00:00"),      # 旧记录不应算进今天
+            _lot_skip(created_at=today),
+            _filled(created_at=today),
+        ]
+        result = self._report(rows)
+        report_text = result.summary["report_text"]
+        self.assertIn("执行层：决策 2 条，成交 1 笔，买不起一手 1 次", report_text)
+
+    def test_report_without_signals_has_no_exec_line(self):
+        result = self._report([])
+        self.assertNotIn("执行层", result.summary["report_text"])
+
+    def test_storage_failure_degrades_silently(self):
+        with self.assertLogs("backend.job_defs", level="WARNING") as logs:
+            result = self._report(storage_error=RuntimeError("no db"))
+        self.assertNotIn("执行层", result.summary["report_text"])
+        self.assertTrue(any("执行层统计取数失败" in line for line in logs.output),
+                        logs.output)
 
 
 if __name__ == "__main__":

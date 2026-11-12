@@ -12,6 +12,72 @@ logger = logging.getLogger(__name__)
 # 停牌保护「没在工作」这句话每次进程只提示一次（风控每分钟都在跑）
 _TRADABILITY_WARNED = False
 
+# `screener_cap_includes_regime_scale` 的告警去重：同一个问题每个进程只 warning
+# 一次。`calc_buy_quantity_real` 每轮分析都要调，每次都刷日志会把真问题淹掉。
+_CAP_SCALE_WARNED: set[str] = set()
+
+
+def _warn_cap_scale_once(kind: str, message: str, *args) -> None:
+    """按 `kind` 去重地打一条 warning（只影响日志，不影响返回值）。"""
+    if kind in _CAP_SCALE_WARNED:
+        return
+    _CAP_SCALE_WARNED.add(kind)
+    logger.warning(message, *args)
+
+
+def _config_bool(value) -> bool:
+    """配置开关的布尔解析，与 `screener._config_bool` 逐条等价。
+
+    YAML 里有人会把开关写成字符串，而 `bool("false")` 是 True。两处解析必须
+    **完全一致**：选股按「已折算」发额度、下单却按「未折算」再折一次，就是
+    0.5 × 0.5 = 0.25 那个 bug；反过来则是系数一次都没生效。
+    """
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("false", "0"):
+            return False
+        if text in ("true", "1"):
+            return True
+    return bool(value)
+
+
+def _cap_scale_applied_by_screener() -> bool:
+    """选股侧是否已把大盘档位系数折进单标上限（`screener_cap_includes_regime_scale`）。
+
+    读取口径与 `screener._get_cap_scale` 等价：顶层键优先，其次 `screening:`
+    段里的同名键；字符串按 "true"/"false"/"1"/"0" 解析，其余退回 Python 真值；
+    读配置抛异常按关闭处理（= 下单侧照常乘系数，退回改动前的口径）。
+
+    **不 import screener**：`screener` 顶层 `from backend.engine.risk import
+    RiskEngine`，反向 import 会在模块加载期成环。这里只读配置、不取系数 ——
+    系数取多少由调用方（`calc_buy_quantity_real`）自己决定。
+    """
+    try:
+        # 与 `screener._get_cap_scale` 同一个入口。函数内 import 有两个原因：
+        # 测试可以直接打桩 `backend.config.get_config`，配置热更新也按调用生效。
+        from backend.config import get_config
+        cfg = get_config() or {}
+        raw = cfg.get("screener_cap_includes_regime_scale")
+        if raw is None:
+            screening_cfg = cfg.get("screening")
+            if isinstance(screening_cfg, dict):
+                raw = screening_cfg.get("screener_cap_includes_regime_scale", False)
+            else:
+                raw = False
+    except Exception as e:
+        _warn_cap_scale_once(
+            "read", "读取 screener_cap_includes_regime_scale 失败，"
+                    "下单侧按未折算处理（照常乘大盘系数）: %s", e)
+        return False
+    if isinstance(raw, str) and raw.strip().lower() not in ("true", "1", "false", "0"):
+        # 无法按字面解析：值与选股侧同口径走 bool()，但要留一条线索。
+        _warn_cap_scale_once(
+            "parse", "screener_cap_includes_regime_scale=%r 无法按字面解析，"
+                     "按 Python 真值处理（与选股侧同口径）", raw)
+    return _config_bool(raw)
+
 
 class RiskEngine:
     def __init__(self):
@@ -172,8 +238,12 @@ class RiskEngine:
 
         account = storage.get_account()
         total_assets = self._calc_total_assets(account["cash"])
-        # 大盘中性档只用一半仓位 —— 方向不明时别把子弹一次打光
-        max_amount = total_assets * self.max_position_pct * self.market_position_scale()
+        # 大盘中性档只用一半仓位 —— 方向不明时别把子弹一次打光。
+        # 但选股侧已经折过系数时这里取 1.0：同一个系数只折一次（口径同
+        # `calc_buy_quantity_real`，开关关闭时与改动前逐字节一致）。
+        scale = (1.0 if _cap_scale_applied_by_screener()
+                 else self.market_position_scale())
+        max_amount = total_assets * self.max_position_pct * scale
 
         pos = self._get_position(stock_code)
         if pos:
@@ -213,7 +283,8 @@ class RiskEngine:
             return None
         account = storage.get_account()
         total_assets = self._calc_total_assets(account["cash"])
-        scale = self.market_position_scale()      # 四条仓位路径里原来只有一条有
+        scale = (1.0 if _cap_scale_applied_by_screener()
+                 else self.market_position_scale())      # 四条仓位路径里原来只有一条有
         risk_amount = total_assets * self.atr_risk_pct * scale
         qty = int(risk_amount / atr / 100) * 100
         # 单标的上限要扣掉已经持有的市值（否则 19% 的仓位还能再加 20%），
@@ -320,7 +391,9 @@ class RiskEngine:
             from backend.engine.qbot_strategies import calc_atr
             atr = calc_atr(code_norm, instrument_type)
             if atr and atr > 0:
-                scale = self.market_position_scale()
+                # 选股侧折过系数时这里取 1.0：同一个系数只折一次（见百分比分支）。
+                scale = (1.0 if _cap_scale_applied_by_screener()
+                         else self.market_position_scale())
                 risk_amount = total_assets * self.atr_risk_pct * scale
                 atr_qty = int(risk_amount / atr / 100) * 100
                 max_by_pct = int(total_assets * self.max_position_pct * scale
@@ -336,7 +409,15 @@ class RiskEngine:
         # 百分比模式（默认）
         # 大盘中性档只用一半仓位 —— 方向不明时别把子弹一次打光。
         # 这个系数原来只在模拟盘的百分比模式里生效，实盘两个模式都漏了。
-        max_amount = total_assets * self.max_position_pct * self.market_position_scale()
+        #
+        # 但选股侧的 `_allocate_deploy_budget` 在 `screener_cap_includes_regime_scale`
+        # 打开时已经把同一个系数折进单标上限（cap = 总资产 × max_position_pct × 系数）。
+        # 这里再乘一次就成了 0.5 × 0.5 = 0.25：选股按 800 元发名额，下单只给 400 元，
+        # 一半的额度凭空消失。两处只折一次 —— 开关打开时下单侧取 1.0，额度交给
+        # 选股侧的 cap 负责；开关关闭时与改动前逐字节一致。
+        scale = (1.0 if _cap_scale_applied_by_screener()
+                 else self.market_position_scale())
+        max_amount = total_assets * self.max_position_pct * scale
 
         holding = _find_holding(holdings, code_norm)
         if holding:
