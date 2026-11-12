@@ -94,6 +94,9 @@ class ExecMetricsSummarizeTest(unittest.TestCase):
             "执行层：决策 12 条，成交 3 笔，买不起一手 7 次，现金不足 2 次")
 
     def test_unknown_status_is_counted_in_total_only(self):
+        # 「仓位已满」是一条 blocked 的买入信号：它不进钱的三桶，但按
+        # other_skips 的口径仍要出现在报表里（否则「有信号、没成交」不可对账）；
+        # 具体原因仍保留在 by_status 里。
         records = [_rec(decision_status="仓位已满，暂不建议加仓", decision_reason="")]
         stats = summarize_decisions(records)
         self.assertEqual(stats["total"], 1)
@@ -101,7 +104,9 @@ class ExecMetricsSummarizeTest(unittest.TestCase):
         self.assertEqual(
             (stats["lot_skips"], stats["cash_skips"], stats["alloc_skips"]),
             (0, 0, 0))
-        self.assertEqual(format_exec_line(stats), "执行层：决策 1 条")
+        self.assertEqual(stats["other_skips"], 1)
+        self.assertEqual(format_exec_line(stats),
+                         "执行层：决策 1 条，其他未成交 1 次")
 
     def test_missing_status_falls_into_placeholder_bucket(self):
         stats = summarize_decisions([
@@ -219,6 +224,64 @@ class ExecMetricsFormatTest(unittest.TestCase):
     def test_non_mapping_input_returns_empty_string(self):
         for bad in ([], "执行层", 3):
             self.assertEqual(format_exec_line(bad), "", bad)
+
+
+class ExecMetricsOtherBucketTest(unittest.TestCase):
+    """``other_skips``：买入信号没成交、原因又不在钱的三桶里（风控/待确认）。"""
+
+    def test_regime_blocked_buy_lands_in_other(self):
+        # 2026-11-12 实盘真实形状：防御档把唯一一条买入信号拦在风控层。
+        stats = summarize_decisions([
+            _rec(decision_stage="blocked", decision_status="风控拦截",
+                 decision_reason="大盘防御档，禁止新开仓", exec_status=None),
+        ])
+        self.assertEqual(stats["buy_total"], 1)
+        self.assertEqual(stats["buy_ok"], 0)
+        self.assertEqual(stats["lot_skips"], 0)
+        self.assertEqual(stats["other_skips"], 1)
+        self.assertEqual(format_exec_line(stats),
+                         "执行层：决策 1 条，其他未成交 1 次")
+
+    def test_buckets_account_for_every_buy_signal(self):
+        """不变量：buy_total == buy_ok + lot + cash + alloc + other。"""
+        records = [
+            _filled(),
+            _rec(),                                            # 一手门槛
+            _rec(decision_stage="executable",
+                 decision_status="AI确认，建议新开仓", decision_reason="",
+                 exec_status="rejected", exec_reason="现金不足（余 30.00）"),
+            _rec(decision_status="选股未分配买入额度", decision_reason=""),
+            _rec(decision_stage="blocked", decision_status="风控拦截",
+                 decision_reason="大盘防御档"),
+            _rec(action="卖出", decision_stage="blocked",
+                 decision_status="止损触发"),                   # 卖出不计入任何买入桶
+        ]
+        stats = summarize_decisions(records)
+        self.assertEqual(stats["buy_total"], 5)
+        self.assertEqual(
+            stats["buy_total"],
+            stats["buy_ok"] + stats["lot_skips"] + stats["cash_skips"]
+            + stats["alloc_skips"] + stats["other_skips"])
+
+    def test_other_bucket_sits_after_alloc_in_line(self):
+        stats = summarize_decisions([
+            _rec(decision_status="选股未分配买入额度", decision_reason=""),
+            _rec(decision_stage="blocked", decision_status="风控拦截",
+                 decision_reason="大盘防御档"),
+        ])
+        self.assertEqual(
+            format_exec_line(stats),
+            "执行层：决策 2 条，未分配额度 1 次，其他未成交 1 次")
+
+    def test_no_other_bucket_when_every_buy_is_explained(self):
+        stats = summarize_decisions([_filled(), _rec()])
+        self.assertEqual(stats["other_skips"], 0)
+        self.assertNotIn("其他未成交", format_exec_line(stats))
+
+    def test_negative_other_is_clamped(self):
+        """脏台账（同一记录既算成交又算丢单）不能让余量变负。"""
+        stats = summarize_decisions([_filled(), _filled(), _rec()])
+        self.assertEqual(stats["other_skips"], 0)
 
 
 if __name__ == "__main__":

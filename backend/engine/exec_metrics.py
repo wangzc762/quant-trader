@@ -142,7 +142,7 @@ def summarize_decisions(records: Iterable[Any] | None) -> dict[str, Any]:
 
     Returns:
         ``{"total", "by_status", "buy_total", "buy_ok", "lot_skips",
-        "cash_skips", "alloc_skips"}``：
+        "cash_skips", "alloc_skips", "other_skips"}``：
 
         - ``total``：有效记录数；
         - ``by_status``：按 ``decision_status`` 分桶计数，缺失/空值记
@@ -151,7 +151,11 @@ def summarize_decisions(records: Iterable[Any] | None) -> dict[str, Any]:
         - ``buy_ok``：买入且成交/可执行的条数（口径见 :func:`_is_filled`）；
         - ``lot_skips``：被「一手门槛」挡掉的买入；
         - ``cash_skips``：撮合层因账户现金不足拒掉的买入（不含一手门槛）；
-        - ``alloc_skips``：选股那一步就没分到额度的买入。
+        - ``alloc_skips``：选股那一步就没分到额度的买入；
+        - ``other_skips``：买入但没成交、又不属于上面三桶的余量（风控拦截、
+          等人工确认、分析失败……）。**它保证 ``buy_total == buy_ok +
+          lot + cash + alloc + other``**，否则「今天有几个买入信号消失」
+          在日报上仍然不可对账。
 
     纯函数：不改动传入的记录（不写入、不排序原列表），也不做任何 IO。
     """
@@ -183,6 +187,13 @@ def summarize_decisions(records: Iterable[Any] | None) -> dict[str, Any]:
         "lot_skips": skip_counts["lot"],
         "cash_skips": skip_counts["cash"],
         "alloc_skips": skip_counts["alloc"],
+        # 余量：买入信号既没成交、也不在任何一个已知原因里（风控拦截、待确认等）。
+        # 用 max(0, ...) 兜住「历史台账把同一条记录既算成交又算丢单」这种脏数据。
+        "other_skips": max(
+            0,
+            buy_total - buy_ok - skip_counts["lot"]
+            - skip_counts["cash"] - skip_counts["alloc"],
+        ),
     }
 
 
@@ -204,6 +215,10 @@ def format_exec_line(stats: Mapping[str, Any] | None) -> str:
         形如 ``"执行层：决策 12 条，成交 3 笔，买不起一手 7 次，现金不足 2 次"``
         的一行；没有任何非零项时返回 ``""``（日报据此一个字符都不追加）。
 
+    ``other_skips``（买入但没成交、原因不在三桶里）排在三桶之后，写成
+    「其他未成交 N 次」—— 它的用途是让「有买入信号、报表却什么都没发生」这种
+    情况可见（风控拦截、等人工确认都落在这一桶）。
+
     中文没有单复数，所以「边界」只指 0 / 1 / 多与批量计数：计数为 0 的短语不
     输出，负数与 ``None`` 按 0 处理，计数一律取整数部分。
     """
@@ -215,6 +230,7 @@ def format_exec_line(stats: Mapping[str, Any] | None) -> str:
     lot_skips = _count(stats, "lot_skips")
     cash_skips = _count(stats, "cash_skips")
     alloc_skips = _count(stats, "alloc_skips")
+    other_skips = _count(stats, "other_skips")
 
     parts: list[str] = []
     if total:
@@ -227,6 +243,8 @@ def format_exec_line(stats: Mapping[str, Any] | None) -> str:
         parts.append(f"现金不足 {cash_skips} 次")
     if alloc_skips:
         parts.append(f"未分配额度 {alloc_skips} 次")
+    if other_skips:
+        parts.append(f"其他未成交 {other_skips} 次")
     if not parts:
         return ""
     return "执行层：" + "，".join(parts)
