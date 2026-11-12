@@ -730,7 +730,8 @@ class BacktestEngine:
         # 候选数静默变少（2026-11-06 出现过一次 −61.60% 的坏格），事后必须能从
         # 结果里看出「这一格读的池子是不是缺了一块」。
         prefetch_stats = prefetch_bars(self.universe, fetch_start, fetch_end,
-                                       write=self.prefetch_write)
+                                       write=self.prefetch_write,
+                                       allow_late_start=True)
         self.prefetch_stats = prefetch_stats if isinstance(prefetch_stats, dict) else {}
         missing = int(self.prefetch_stats.get("missing_count") or 0)
         total = int(self.prefetch_stats.get("total") or 0)

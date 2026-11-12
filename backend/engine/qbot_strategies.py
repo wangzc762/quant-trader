@@ -456,7 +456,8 @@ _CACHE_TTL = 3600                     # K 线缓存有效期（秒）
 
 
 def prefetch_bars(codes: list[str], start_date: str, end_date: str,
-                  instrument_type: str | None = None, *, write: bool = True):
+                  instrument_type: str | None = None, *, write: bool = True,
+                  allow_late_start: bool = False):
     """回测前预取K线，用扩展日期范围覆盖指标前置窗口。
 
     2026-11-03 实测：串行预取 20 只冷标的要 6s，而预热的意义就是把联网成本
@@ -474,6 +475,15 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
     只读模式的语义：能命中缓存或库的照常注入缓存（后续读取更快），没覆盖的
     不进缓存 —— 下游 ``evaluate_symbol`` 会按「K 线不足」处理（evaluable=False），
     而不是拿旧窗口的帧凑数。
+
+    ``allow_late_start``（2026-11-12 新增）放宽「帧的首日必须早于开始日」这一条：
+    对**回测**来说，一只 2024 年才上市的票在 2023 年起的窗口里永远满足不了首日
+    要求，于是每次预取都被丢掉、每次 ``evaluate_symbol`` 都重新读库。这不只是慢：
+    ``get_open_price``/``get_close_price`` 只从 ``_bars_cache`` 取价，帧不在缓存里
+    就拿不到价，卖单会被顺延到下一交易日 —— 换句话说「成交时点」取决于「这只票
+    今天有没有被评过分」。开启评分缓存后不再逐日调 ``evaluate_symbol``，这个隐藏
+    依赖就把读数改掉了（同一段无缓存 0.37%，缓存热跑 −1.58%）。放宽首日要求后
+    所有标的的帧在开跑时就都在缓存里，取价与评分互不依赖，读数才可复现。
     """
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -486,6 +496,10 @@ def prefetch_bars(codes: list[str], start_date: str, end_date: str,
     def _covers(df) -> bool:
         if df is None or len(df) == 0 or "date" not in df.columns:
             return False
+        if allow_late_start:
+            # 只要求「覆盖到窗口末端」：首日更晚说明这只标的当时还没上市/没数据，
+            # 不是「没取到」。用 `evaluate_symbol` 自己的行数检查去挡短帧。
+            return str(df["date"].iloc[-1]) >= end_slack
         return (str(df["date"].iloc[0]) <= start_slack
                 and str(df["date"].iloc[-1]) >= end_slack)
 

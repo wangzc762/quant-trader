@@ -196,5 +196,56 @@ class EnginePrefetchStatsTest(_PatchedCase):
         self.assertNotIn("prefetch", metrics)
 
 
+class LateStartPrefetchTest(_PatchedCase):
+    """`allow_late_start`：后上市的票也要进缓存，否则取价与评分互相依赖。"""
+
+    def _run(self, loader, *, allow_late_start):
+        with mock.patch.object(qs.bar_store, "load_bars", side_effect=loader):
+            return qs.prefetch_bars(["600519"], "2025-01-01", "2025-12-31",
+                                    write=False, allow_late_start=allow_late_start)
+
+    @staticmethod
+    def _late_frame():
+        # 只有窗口后半段：模拟 2025-07 才上市的标的。
+        return _frame(start="2025-07-01", days=130)
+
+    def test_late_start_is_skipped_by_default(self):
+        stats = self._run(lambda c: self._late_frame(), allow_late_start=False)
+        self.assertEqual(stats["skip"], 1)
+        self.assertEqual(stats["db"], 0)
+
+    def test_late_start_is_accepted_when_allowed(self):
+        stats = self._run(lambda c: self._late_frame(), allow_late_start=True)
+        self.assertEqual(stats["db"], 1)
+        self.assertEqual(stats["skip"], 0)
+        self.assertIn("600519", qs._bars_cache)      # 帧真的进了缓存，取价能用
+
+    def test_short_frame_at_tail_still_rejected(self):
+        # 覆盖到末端但只有几根：允许晚开始，不等于允许拿短帧凑数。
+        stats = self._run(lambda c: _frame(start="2025-12-20", days=3),
+                          allow_late_start=True)
+        self.assertEqual(stats["db"], 1)             # 预取层面进缓存（取价需要）
+        # 但评分层面会被 `_cached_frame_for` 的行数检查挡掉。
+        frame = qs._cached_frame_for("600519", "2025-12-30")
+        self.assertIsNone(frame)
+
+    def test_engine_asks_for_late_start(self):
+        eng = bt.BacktestEngine(_cfg())
+        captured = {}
+
+        def fake_prefetch(codes, start, end, **kwargs):
+            captured.update(kwargs)
+            return {"total": 1, "hit": 0, "db": 0, "net": 0, "skip": 0,
+                    "fail": 0, "missing_count": 0, "missing": []}
+
+        with mock.patch.object(qs, "prefetch_bars", side_effect=fake_prefetch), \
+                mock.patch.object(bt, "evaluate_symbol",
+                                  side_effect=lambda *a, **kw: {"score": 0.4, "evaluable": True}), \
+                mock.patch.object(qs, "get_open_price", return_value=10.0), \
+                mock.patch.object(qs, "get_close_price", return_value=10.0):
+            eng.run("t-late")
+        self.assertTrue(captured.get("allow_late_start"))
+
+
 if __name__ == "__main__":
     unittest.main()
