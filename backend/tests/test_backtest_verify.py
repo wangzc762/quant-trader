@@ -122,14 +122,14 @@ class FindSuspectsTest(unittest.TestCase):
     def test_far_from_median_only_on_both_sides(self) -> None:
         rows = [_row("low", ret=-20.0), _row("a", ret=5.0),
                 _row("b", ret=5.5), _row("c", ret=6.0)]
-        suspects = bv.find_suspects(rows)
+        suspects = bv.find_suspects(rows, median_gap=15, mad_z=None)
         # -20 高于 floor（-35）但离中位数 5.25 有 25.25pp。
         self.assertEqual([item["label"] for item in suspects], ["low"])
         self.assertEqual(suspects[0]["reason"], [bv.REASON_MEDIAN])
 
         rows = [_row("high", ret=40.0), _row("a", ret=5.0),
                 _row("b", ret=5.5), _row("c", ret=6.0)]
-        suspects = bv.find_suspects(rows)
+        suspects = bv.find_suspects(rows, median_gap=15, mad_z=None)
         self.assertEqual([item["label"] for item in suspects], ["high"])
         self.assertEqual(suspects[0]["reason"], [bv.REASON_MEDIAN])
 
@@ -154,10 +154,11 @@ class FindSuspectsTest(unittest.TestCase):
         rows = [_row("bad", ret=-60.0, dd=20.0, trades=2),
                 _row("a", ret=5.0, trades=12), _row("b", ret=5.5, trades=13),
                 _row("c", ret=6.0, trades=14)]
-        suspects = bv.find_suspects(rows, min_trades=3)
+        suspects = bv.find_suspects(rows, median_gap=15, min_trades=3)
         self.assertEqual(len(suspects), 1)
         self.assertEqual(suspects[0]["reason"],
-                         [bv.REASON_FLOOR, bv.REASON_MEDIAN, bv.REASON_TRADES])
+                         [bv.REASON_FLOOR, bv.REASON_MEDIAN, bv.REASON_MAD,
+                          bv.REASON_TRADES])
         self.assertEqual(set(suspects[0]), {"label", "reason", "ret", "dd", "trades"})
         self.assertEqual(suspects[0]["ret"], -60.0)
         self.assertEqual(suspects[0]["dd"], 20.0)
@@ -172,7 +173,8 @@ class FindSuspectsTest(unittest.TestCase):
 
     def test_suspects_keep_input_order(self) -> None:
         rows = [_row("z", ret=-40.0), _row("a", ret=5.0), _row("m", ret=40.0)]
-        self.assertEqual([item["label"] for item in bv.find_suspects(rows)],
+        self.assertEqual([item["label"] for item in
+                          bv.find_suspects(rows, median_gap=15)],
                          ["z", "m"])
 
     def test_none_thresholds_disable_conditions(self) -> None:
@@ -278,7 +280,8 @@ class BuildReportTest(unittest.TestCase):
         # 五格：中位数 5.3 不被唯一坏格（-60）拽动，其余四格都落在阈值内。
         rows = [_row("a", ret=5.0), _row("b", ret=5.3), _row("c", ret=5.5),
                 _row("d", ret=5.7), _row("bad", ret=-60.0, trades=1)]
-        report = bv.build_report("band.jsonl", rows, min_trades=3)
+        report = bv.build_report("band.jsonl", rows, median_gap=15,
+                                 min_trades=3)
         self.assertEqual(report["band"], "band.jsonl")
         self.assertEqual(report["field"], "ret")
         self.assertEqual(report["n"], 5)
@@ -286,11 +289,14 @@ class BuildReportTest(unittest.TestCase):
         self.assertEqual(report["rerun"], None)
         self.assertEqual(report["rerun_comparison"], [])
         self.assertEqual(report["thresholds"],
-                         {"median_gap": 15.0, "floor": -35.0, "min_trades": 3})
+                         {"median_gap": 15.0, "floor": -35.0, "min_trades": 3,
+                          "mad_z": 4.0})
+        self.assertIsNotNone(report["mad"])
         self.assertEqual(len(report["suspects"]), 1)
         self.assertEqual(report["suspects"][0]["label"], "bad")
         self.assertEqual(report["suspects"][0]["reason"],
-                         [bv.REASON_FLOOR, bv.REASON_MEDIAN, bv.REASON_TRADES])
+                         [bv.REASON_FLOOR, bv.REASON_MEDIAN, bv.REASON_MAD,
+                          bv.REASON_TRADES])
 
     def test_shape_with_rerun(self) -> None:
         rows = [_row("a", ret=-54.56)]
@@ -377,7 +383,7 @@ class CliTest(_VerifyTempDirCase):
         self.assertEqual(stderr, "")
         self.assertIn("可疑格子 1 个", stdout)
         self.assertIn("ret=-54.56", stdout)
-        self.assertIn("原因: below_floor,far_from_median", stdout)
+        self.assertIn("原因: below_floor,far_from_mad", stdout)
 
         with open(out, encoding="utf-8") as handle:
             report = json.load(handle)
@@ -480,3 +486,54 @@ class CliTest(_VerifyTempDirCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class MadScaleTest(unittest.TestCase):
+    """稳健 z 分数（MAD）那一条：默认判据，也是把误报从 5/15 压到 1/15 的东西。"""
+
+    def test_pick_mad_is_median_absolute_deviation(self) -> None:
+        rows = [_row("a", ret=1.0), _row("b", ret=2.0), _row("c", ret=3.0),
+                _row("d", ret=4.0), _row("e", ret=100.0)]
+        # 中位数 3，偏离 [2,1,0,1,97] → 中位偏离 1
+        self.assertAlmostEqual(bv.pick_mad(rows), 1.0)
+
+    def test_pick_mad_none_when_all_equal_or_empty(self) -> None:
+        self.assertIsNone(bv.pick_mad([_row("a", ret=5.0), _row("b", ret=5.0)]))
+        self.assertIsNone(bv.pick_mad([]))
+        self.assertIsNone(bv.pick_mad([_row("a")]))
+
+    def test_robust_zscore_math(self) -> None:
+        self.assertAlmostEqual(bv.robust_zscore(10.0, 5.0, 2.0), 0.6745 * 5 / 2)
+        self.assertIsNone(bv.robust_zscore(10.0, 5.0, 0))
+        self.assertIsNone(bv.robust_zscore(10.0, 5.0, None))
+        self.assertIsNone(bv.robust_zscore(None, 5.0, 2.0))
+
+    def test_default_does_not_flag_normal_dispersion(self) -> None:
+        """15 段里正常就是 −16%…+23%，这些格子一个都不该被标成可疑。"""
+        values = [22.57, 6.55, -13.65, -1.95, 0.37, -3.65, 13.97, 8.38,
+                  22.60, 13.55, 22.92, -3.03, -16.25, 4.85, -3.16]
+        rows = [_row(f"s{index}", ret=value) for index, value in enumerate(values)]
+        self.assertEqual(bv.find_suspects(rows), [])
+
+    def test_default_flags_the_contaminated_cell(self) -> None:
+        values = [22.57, 6.55, -13.65, -1.95, 0.37, -3.65, 13.97, -54.56,
+                  22.60, 13.55, 22.92, -3.03, -16.25, 4.85, -3.16]
+        rows = [_row(f"s{index}", ret=value) for index, value in enumerate(values)]
+        suspects = bv.find_suspects(rows)
+        self.assertEqual([item["label"] for item in suspects], ["s7"])
+        # 这一格由 floor 抓住：本批典型偏离就有 13pp，MAD 尺度下它只有 2.8 sigma，
+        # 不该指望 MAD 去抓「灾难格」——两条判据分工不同：floor 管崩塌，MAD 管「怪」。
+        self.assertIn(bv.REASON_FLOOR, suspects[0]["reason"])
+
+    def test_mad_flags_moderate_outlier_that_floor_misses(self) -> None:
+        """−30 没到 floor（−35），但在 ±1pp 的稳定批里离群极远：MAD 该抓住它。"""
+        values = [5.0, 5.4, 5.9, 4.8, 5.2, 6.0, 5.1, 5.3, 4.9, 5.5,
+                  5.6, 5.7, 6.1, -30.0, 5.8]
+        rows = [_row(f"s{index}", ret=value) for index, value in enumerate(values)]
+        suspects = bv.find_suspects(rows)
+        self.assertEqual([item["label"] for item in suspects], ["s13"])
+        self.assertIn(bv.REASON_MAD, suspects[0]["reason"])
+        self.assertNotIn(bv.REASON_FLOOR, suspects[0]["reason"])
+
+    def test_mad_z_zero_disables_the_rule(self) -> None:
+        rows = [_row("a", ret=5.0), _row("b", ret=6.0), _row("bad", ret=-54.56)]
+        self.assertEqual(bv.find_suspects(rows, mad_z=0, floor=None), [])

@@ -66,7 +66,13 @@ import sys
 from pathlib import Path
 
 DEFAULT_FIELD = "ret"
-DEFAULT_MEDIAN_GAP = 15.0
+#: 离中位数多少 pp 算可疑。**默认关掉**：真实回测带的窗口间波动本来就有 10–20pp，
+#: 固定 pp 阈值会把 15 段里的 5 段都标成可疑（2026-11-12 实测），等于没筛。
+#: 需要老口径时显式给 `--median-gap 15`。
+DEFAULT_MEDIAN_GAP = None
+#: 稳健 z 分数阈值：`0.6745 * |x - 中位数| / MAD`。按「这段相对本批的离散度有多离谱」
+#: 判，天然随批次尺度自适应 —— 这是默认判据。
+DEFAULT_MAD_Z = 4.0
 DEFAULT_FLOOR = -35.0
 #: `moved` 的阈值：复跑读数与原始读数差超过 0.01（1 个百分点）才算「真的变了」。
 DEFAULT_TOLERANCE = 0.01
@@ -74,6 +80,7 @@ DEFAULT_TOLERANCE = 0.01
 #: 三条判据在 `reason` 里的名字（顺序即输出顺序）。
 REASON_FLOOR = "below_floor"
 REASON_MEDIAN = "far_from_median"
+REASON_MAD = "far_from_mad"
 REASON_TRADES = "too_few_trades"
 
 
@@ -192,9 +199,45 @@ def pick_baseline(rows, field: str = DEFAULT_FIELD) -> float | None:
 
 # ── 纯函数：可疑格 ──────────────────────────────────────────────────────────
 
+def pick_mad(rows, field: str = DEFAULT_FIELD) -> float | None:
+    """取这一批的 MAD（中位数绝对偏差），用来把「离群多少」换算成「几倍离散度」。
+
+    MAD = median(|x - median(x)|)。真实读数里常有一两个坏格，标准差会被它们撑大、
+    自证清白；MAD 只看到「典型偏离」，坏格反而更容易露出来。全批读数相同 → MAD 是 0，
+    此时稳健 z 无定义，调用方按「不判离群」处理（返回 None）。
+    """
+    values = []
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        number = _as_float(row.get(field))
+        if number is not None:
+            values.append(number)
+    if not values:
+        return None
+    middle = statistics.median(values)
+    deviations = [abs(value - middle) for value in values]
+    spread = float(statistics.median(deviations))
+    return spread if spread > 0 else None
+
+
+def robust_zscore(value, baseline, mad) -> float | None:
+    """稳健 z 分数：`0.6745 * (value - baseline) / mad`；mad 为 0/None 时返回 None。
+
+    0.6745 是正态下 MAD 与标准差的换算系数，所以 z≈4 大致等于「4 个标准差的离群」，
+    但被坏格压不弯 —— 这正是用 MAD 而不是 sd 的理由。
+    """
+    number = _as_float(value)
+    middle = _as_float(baseline)
+    spread = _as_float(mad)
+    if number is None or middle is None or not spread:
+        return None
+    return 0.6745 * (number - middle) / spread
+
+
 def find_suspects(rows, *, field: str = DEFAULT_FIELD,
                   median_gap=DEFAULT_MEDIAN_GAP, floor=DEFAULT_FLOOR,
-                  min_trades=None) -> list[dict]:
+                  min_trades=None, mad_z=DEFAULT_MAD_Z) -> list[dict]:
     """逐格判定，返回可疑格列表（保持输入顺序），每项带命中的理由。
 
     每项形状固定：`{"label", "reason", "ret", "dd", "trades"}`。`reason` 是
@@ -202,19 +245,28 @@ def find_suspects(rows, *, field: str = DEFAULT_FIELD,
     `ret` / `dd` / `trades` 取该行原始读数（缺失即 None），所以即使 `--field dd`
     结果里也仍能看到同格的收益，便于人判断要不要复跑。
 
-    `median_gap=None` / `floor=None` 表示**关掉**那一条（给换字段体检留的出口，
-    例如 `--field sharpe` 时 15pp 的阈值没有意义）；`min_trades=None` 表示不按
-    笔数判。三条都算不出来（缺字段且没给 min_trades）的格子不算可疑 ——
-    没有读数是一个数据缺口，不是一条畸低读数。
+    `median_gap=None` / `floor=None` / `mad_z=None` 表示**关掉**那一条（给换字段
+    体检留的出口，例如 `--field sharpe` 时 15pp 的阈值没有意义）；`min_trades=None`
+    表示不按笔数判。全批读数完全相同（MAD=0）时 `far_from_mad` 不判 —— 没有离散度
+    就没有「几倍离散度」可言。三条都算不出来（缺字段且没给 min_trades）的格子
+    不算可疑 —— 没有读数是一个数据缺口，不是一条畸低读数。
+
+    `mad_z` 默认 4.0，是**主判据**：真实回测带 15 段的读数本来就在 ±20pp 里晃，
+    固定 pp 阈值（原默认 15）会把 5 段标成可疑、变成噪声；稳健 z 分数按本批离散度
+    自适应，实测同一批文件的可疑格从 5 个降到 1 个，且抓到的还是那一格 −54.56。
 
     中位数由 `pick_baseline` 在**同一批行**上现算（含可疑格本身）：几个坏格拉不动
     中位数，这正是用它的理由；每次调用都重算，不依赖调用方传进来的陈旧基线。
     """
     cells = [row for row in (rows or ()) if isinstance(row, dict)]
     baseline = pick_baseline(cells, field)
+    mad = pick_mad(cells, field)
     gap = None if median_gap is None else float(median_gap)
     lower = None if floor is None else float(floor)
     trades_floor = None if min_trades is None else float(min_trades)
+    # `mad_z=0` 与 `None` 一样表示关掉这条：0 若被当成阈值，任何非零 z 都会命中，
+    # 等于「全部可疑」，那不是使用者给 0 时想要的。
+    z_limit = float(mad_z) if mad_z not in (None,) and float(mad_z) > 0 else None
 
     suspects: list[dict] = []
     for row in cells:
@@ -226,6 +278,10 @@ def find_suspects(rows, *, field: str = DEFAULT_FIELD,
         if (value is not None and gap is not None and baseline is not None
                 and abs(value - baseline) > gap):
             reasons.append(REASON_MEDIAN)
+        if value is not None and z_limit is not None:
+            score = robust_zscore(value, baseline, mad)
+            if score is not None and abs(score) > z_limit:
+                reasons.append(REASON_MAD)
         if (trades_floor is not None and trades is not None
                 and trades < trades_floor):
             reasons.append(REASON_TRADES)
@@ -342,18 +398,19 @@ def format_rerun_comparison(comparison, *, tolerance=DEFAULT_TOLERANCE,
 
 def build_report(band, rows, *, field: str = DEFAULT_FIELD,
                  median_gap=DEFAULT_MEDIAN_GAP, floor=DEFAULT_FLOOR,
-                 min_trades=None, rerun=None, rerun_rows=None,
-                 tolerance=DEFAULT_TOLERANCE) -> dict:
+                 min_trades=None, mad_z=DEFAULT_MAD_Z, rerun=None,
+                 rerun_rows=None, tolerance=DEFAULT_TOLERANCE) -> dict:
     """拼报告 dict（stdout 与 `--json` 共用这一份，避免两处各算一遍）。
 
-    形状：`band`（路径）/ `field` / `n`（格子数）/ `baseline`（中位数）/
+    形状：`band`（路径）/ `field` / `n`（格子数）/ `baseline`（中位数）/ `mad` /
     `thresholds` / `suspects` / `rerun`（路径，没有则 None）/ `rerun_comparison`。
     没有复跑数据时 `rerun_comparison` 是**空列表**（不是 None），下游不用判两种形状。
     """
     cells = [row for row in (rows or ()) if isinstance(row, dict)]
     baseline = pick_baseline(cells, field)
+    mad = pick_mad(cells, field)
     suspects = find_suspects(cells, field=field, median_gap=median_gap,
-                             floor=floor, min_trades=min_trades)
+                             floor=floor, min_trades=min_trades, mad_z=mad_z)
     comparison: list[dict] = []
     if rerun_rows is not None:
         comparison = compare_with_rerun(cells, rerun_rows, field=field,
@@ -363,10 +420,12 @@ def build_report(band, rows, *, field: str = DEFAULT_FIELD,
         "field": field,
         "n": len(cells),
         "baseline": baseline,
+        "mad": mad,
         "thresholds": {
             "median_gap": None if median_gap is None else float(median_gap),
             "floor": None if floor is None else float(floor),
             "min_trades": None if min_trades is None else _as_count(min_trades),
+            "mad_z": None if mad_z is None else float(mad_z),
         },
         "suspects": suspects,
         "rerun": _text(rerun) or None,
@@ -419,11 +478,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--field", default=DEFAULT_FIELD, metavar="FIELD",
                         help=f"用哪个字段判定与配对（默认 {DEFAULT_FIELD}；"
                              "换 dd/sharpe 时记得同时改 --median-gap/--floor）")
+    parser.add_argument("--mad-z", dest="mad_z", type=_non_negative_float,
+                        default=DEFAULT_MAD_Z, metavar="Z",
+                        help=f"稳健 z 分数（0.6745*|x-中位数|/MAD）超过这个值算可疑"
+                             f"（默认 {DEFAULT_MAD_Z:g}；给 0 会关掉这条）")
     parser.add_argument("--median-gap", dest="median_gap",
                         type=_non_negative_float, default=DEFAULT_MEDIAN_GAP,
                         metavar="PP",
-                        help=f"离中位数超过这么多算可疑（默认 "
-                             f"{DEFAULT_MEDIAN_GAP:g}）")
+                        help="离中位数超过这么多 pp 算可疑（默认不给：真实带的窗口"
+                             "间波动就有 10–20pp，固定阈值误报太多）")
     parser.add_argument("--floor", type=_finite_float, default=DEFAULT_FLOOR,
                         metavar="PP",
                         help=f"低于这个读数直接算可疑（默认 {DEFAULT_FLOOR:g}）")
@@ -486,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = build_report(
         band_path, rows, field=field, median_gap=args.median_gap,
-        floor=args.floor, min_trades=args.min_trades,
+        floor=args.floor, min_trades=args.min_trades, mad_z=args.mad_z,
         rerun=rerun_path or None, rerun_rows=rerun_rows)
 
     if rerun_rows is not None and not report["rerun_comparison"]:
@@ -500,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         f"字段={field}  格子数={report['n']}  "
         f"基线（中位数）={_fmt_num(report['baseline'])}",
         f"阈值  floor={_fmt_num(args.floor)}  "
+        f"mad-z={_fmt_num(args.mad_z)}  "
         f"median-gap={_fmt_num(args.median_gap)}  "
         f"min-trades={min_trades_text}",
         "",
