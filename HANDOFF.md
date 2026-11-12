@@ -2613,3 +2613,72 @@ etf_sector 0.606，过线率 21% vs 55%）。下一轮的方向是「让股票�
    −3.08%/9.43，且 2026-11-09 账户实际是 100% 现金（防御档已持续 9 个交易日）。
 3. 两条路的共同前提：先把 `bars_missing` / `lot_skips` 这类执行层计数拉进日报，
    否则「没买」和「买不起」在账面上看起来一模一样。
+
+## §66 第 38–39 轮（2026-11-09 ~ 11-12）：显著性尺子、评分缓存、复现性 bug
+
+**66.1 换尺子之后，之前的「改善」几乎全是噪声**
+
+`backend/scripts/backtest_significance.py` 用配对 bootstrap（4000 次）与精确符号检验，
+对 15 段做同段配对。结果：除了 `--modes on`（闸门，−8.02，CI [−14.40, −2.42]，p=0.035）
+是显著为负之外，其余变体的收益差全部跨零（tp0.30 +2.12、只关止盈 +3.38、关止损 +4.33、
+hold_mode +0.09/+1.74、纯股 +1.42、stop 0.12 −0.11、移动止损 −0.02）。
+
+唯一站得住的正面结论换了指标：`max_stocks=3` 的收益差 +0.34 是噪声，但**回撤差 −3.62
+（CI [−5.03, −2.24]，14/15 段更低）**是显著的。
+
+**66.2 闸门的钱是被「打五折」吃掉的，不是被择时吃掉的**
+
+归因（15 段）：base +4.94/9.29 → half（5×10%，无闸门）−0.78/6.27、half3（3×10%）
++0.72/3.45、gate4（闸门+半仓）−3.08/9.43、ms3（3×20%）+5.28/5.66。配对：half −5.72、
+half3 −4.22、gate4 −8.02。
+
+机制：base 的 `lot_skips` 是 0，一打折就 633–1003 次买不起（5,600 元账户、每股 <5.58 元
+才买得起）。所以「半仓」在小账户上主要不是降风险，而是把钱留在场外。
+
+**66.3 评分缓存（`backend/engine/score_cache.py`，commit `bc27414`）**
+
+动机：一格 15–22 分钟，97% 时间在 `evaluate_symbol`，重叠窗口重复算同一批 (代码, 日期)。
+实现：按 (namespace, date, code) 存 slim 结果（score/evaluable/data_gap/coverage/signals），
+一天一次 `$in` 预取、`get` 返回副本、`flush` 一次 bulk_write；namespace 含快照集合名与
+因子权重 sha1，换快照/换权重自然不命中。脚本 `--score-cache {on,off}`。
+
+**实测：15 段全部逐位复现**（前 12 段 d=+0.00），单段耗时从 452s 降到 54–202s（约 4×）。
+
+**66.4 复现性 bug：成交时点原来取决于「这只票今天有没有被评过分」**
+
+同一段、同配置：无缓存 0.37 / 11.84 / 27（连跑三次相同），有缓存热跑 −1.58 / 12.31 / 24。
+
+根因：`qbot_strategies.get_open_price/get_close_price/get_high_price/get_low_price` 只读
+`_bars_cache`，帧不在缓存或帧末日早于目标日就返回 None；`_simulate_day` 拿不到开盘价
+时把卖单顺延到下一交易日。而帧是 `evaluate_symbol` 顺带写进缓存的 —— 缓存命中后不再
+逐日评分，后段就没有帧。
+
+为什么只有部分标的中招：`prefetch_bars._covers()` 要求帧首日 ≤ 开始日 + 7 天，窗口内
+上市的票永远不满足，被移出缓存，只能靠评分懒加载（冻结快照下 192/776）。
+
+修复（`8d83586`）：`prefetch_bars(..., allow_late_start=True)`，只要求帧末日 ≥ 窗口末端；
+短帧仍由 `_cached_frame_for` 的 `min_rows` 挡住。复检：off/off2/on 三者读数一致，
+`bars_missing` 192 → 4，缓存提速 1.6–1.9×。
+
+**副作用**：修复后在 2026 年的三段上读数发生变化（−16.25 → −14.77、4.85 → 5.37、
+−3.16 → +6.23）。旧基线 `wf_base.jsonl` 的均值 4.94 被这个 bug 压低，修复后的
+`wf_base_cache.jsonl` 是 **15 段均值 5.70**。今后新实验以 `wf_base_cache` 为基准，
+与旧实验比较时要说明尺子变过。
+
+**66.5 容器里的 config.yaml 停在 2026-11-03**
+
+`/proc/self/mountinfo` 显示挂载源是 `.../config.yaml//deleted`：`git reset --hard` 用
+「删旧建新」替换文件，单个文件的 bind mount 仍指向已删除的 inode。容器读到 6184 字节的
+旧内容（缺 `regime_position_scale`），宿主机是 6710 字节。`backend/` 是目录挂载，
+代码更新正常生效，只有 config 受影响。
+
+修法：`docker compose up -d --force-recreate quant-scheduler quant-backend`（会打断
+正在跑的 `docker exec` 跑批，排在跑批之后做）。改完 config 必须重启，否则改了等于没改。
+
+**66.6 待办**
+
+1. `wf_gate_noscale`（`--modes on --regime-position-scale off`）：分闸门「拦截」与「打折」
+   两件事，跑完再决定生产配置。
+2. 3 个名额的变体（33% 单标上限、100% 暴露）还没测，`ms3` 只测了 20% 上限。
+3. 生产 `screener._allocate_deploy_budget` 与 `risk.calc_buy_quantity_real` 的口径差
+   （一个含系数一个不含）应该统一，否则「分配到的名额」与「下得了的单」永远对不上。

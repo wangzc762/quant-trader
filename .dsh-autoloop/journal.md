@@ -6388,3 +6388,164 @@ base = `wf_base.jsonl`，5600、冻结快照、intraday、score 排序）
    （CI [−5.03, −2.24]、14/15 段更低），收益差是噪声 —— 这是目前唯一「不加杠杆、不赌方向」的可用改动。
 2. `_money_rule_text` 在开关打开时仍打印不含系数的上限（worker-c 报告的口径矛盾），开关若上线必须同步文案。
 3. `cap_scale` 没进 `screening_results` 摘要，事后无法从库里判断某天用的是哪套口径 —— 落库字段待补。
+
+## 第 39 轮 analyze / optimize（2026-11-12）：把「闸门 −8.02」拆成两道通道
+
+### 背景（承第 38 轮显著性表）
+上一轮唯一显著的读数是「`--modes on`（生产等价）比 base 差 −8.02pp/段，CI [−14.40, −2.42]，p=0.035」。
+但 `--modes on` 同时开了两道通道：
+1. **拦截** —— 防御档 `allow_buy=False`，个股/行业 ETF 不进；
+2. **打折** —— 中性/防御/未知 `position_scale=0.5`，每笔预算减半。
+5,600 元账户下（总资产×20% = 1,120 元）打折后只剩 560 元，股价 >5.60 元一手都买不起，
+引擎在 `_execute_buy` 里 `qty<=0` 静默跳过 —— 所以「打折」在回测里还叠了第三条：**仓位压根建不起来**。
+
+### 归因实验（第 38 轮末排队，现全部 15 段完成）
+口径：pool_777、cash 5600、冻结快照 `daily_bars_frozen`、`intraday_stops=true`、score 排序、6 月长/3 月步长。
+
+| 配置 | ret 均值 | dd 均值 | lot_skips 合计 | 笔数/段 | 配对差（vs base） | 95% CI | 胜/负 | p |
+|---|---|---|---|---|---|---|---|---|
+| base（5×20%，无闸门） | +4.94 | 9.29 | **0** | 16.5 | — | — | — | — |
+| half（5×10%，无闸门） | −0.78 | 6.27 | 1,003 | 13.7 | **−5.72** | [−12.34, +0.02] | 6/9 | 0.607 |
+| half3（3×10%，无闸门） | +0.72 | 3.45 | 633 | 8.5 | **−4.22** | [−9.15, +0.89] | 7/8 | 1.000 |
+| gate4（生产等价：闸门+5×10%） | −3.08 | 9.43 | 472 | 11.7 | **−8.02** | [−14.40, −2.42] | 3/12 | **0.035** |
+| ms3（3×20%，无闸门） | +5.28 | 5.66 | 182 | 9.1 | +0.34 | [−2.84, +3.15] | 9/6 | 0.607 |
+
+读数：**「打折」单独就吃掉 5.7pp/段，闸门只再叠 2.3pp**（−8.02 − (−5.72)）。
+而且 `base` 的 `lot_skips` 是 **0** —— 满额 5 笔（每笔 1,120 元）在这份池子上几乎不触发一手门槛，
+一旦打折就有 633–1,003 次买不起。所以 gate4 的亏损**主要不是择时错误，而是「半仓 × 一手门槛」**：
+钱不是被止损吃掉，是**根本没能投出去**（`half` 的回撤只有 6.27，因为一半时间在空转）。
+
+反向证据：`ms3`（同样 60% 暴露，但 3 个满额仓位）收益与 base 无差别、而回撤 **−3.62pp 显著更低**
+（CI [−5.03, −2.24]、14/15 段更低）—— 「少而满」优于「多而碎」。
+
+### 已落地代码（commit `6a7ba48`）
+`config["regime_position_scale"]`（默认 True）：
+- `backend/engine/backtest.py` `__init__` 读键；`_apply_market_regime_gate` 在解析出 `scale` 后
+  `if not self.regime_position_scale: scale = 1.0` —— **拦截不变、打折取消**（含 `scale=0` 那条禁买通道也一起取消，
+  生产关掉开关后 `market_position_scale()` 恒 1.0，语义一致）；
+- `_market_regime_metrics()` 只在关闭时多一个 `position_scale_disabled: True`（默认键表不变）；
+- `backtest_regime_ab.build_config(..., regime_position_scale=None)`、`_CONFIG_LEVEL_KEYS` 把该键映射到
+  `--regime-position-scale`（塞进 `--risk-override` 会直接报错，第 26 轮踩过静默空转）；
+- `backtest_walk_forward.segment_config/run_segments` 透传，CLI `--regime-position-scale {on,off}`，
+  日志打印 `regime_position_scale=default|on|off`。
+- 新测试 `backend/tests/test_backtest_regime_scale.py` 15 例（拦截/打折 2×2 矩阵、scale=0 两条路径、配置透传、
+  risk-override 报错、CLI rc2）；`test_backtest_*.py` 944 → **959 tests OK**。
+
+### 第 39 轮预登记（跑前写死，两条带已启动 14:32）
+A. `wf_gate_noscale`：`--modes on --regime-position-scale off`（5 名满额 + 只拦截），对照 base；
+B. `wf_gate_noscale3`：同上 + `--max-stocks 3`（3 名满额 + 只拦截），对照 ms3。
+判定（都看 15 段配对、口径与上表一致）：
+1. A 的 `mean_diff ≥ 0` → 拦截免费，可直接**只关打折**上线；
+2. A 的 `mean_diff ∈ [−3, 0)` 且 `dd_mean` 比 base 低 ≥1pp → 仍推荐 A（相对现值 gate4 是 +5~8pp 的改善）；
+3. A 的 `mean_diff < −3` 且 `dd_mean` 不低 → **拦截本身有害**，生产建议直接关整层（`regime_position_scale: false`
+   + 不启用防御档禁买），并在 HANDOFF 里写清「这套风控是为 10 万级账户设计的，5,600 元账户上它是负的」。
+4. B 用于回答「少而满是否在所有配置下都更好」：若 B ≥ ms3，则 `max_stocks=3` 与只拦截可同时上。
+
+诊断项（不参与判定）：A 的 `lot_skips` 应接近 0（满额 + 只拦截）；若仍很大，说明拦截把候选换成了贵价票，
+与第 37 轮「换下一名不奏效」同因。
+
+### 相关性体检（先证伪）：**「持仓太像」在这个账户规模上不成立**
+担心的是第 25 轮的旧读数（277 池、10 万本金时「持仓日里 86.7% 同时持有 ≥2 只行业 ETF」）。
+用 `data/corr_holdings.py` 对 base 15 段的真实成交流水（`wf_orders_base.jsonl`，246 笔闭环）重算
+**逐日持仓的 60 日收益相关系数**（冻结快照、只读）：
+
+| 口径 | 读数 |
+|---|---|
+| 有 ≥2 只持仓的日子 | 329 天 |
+| 两两相关观测 | 2,321 对 |
+| 两两相关 | 均值 **+0.258**、p10 −0.071、p50 +0.229、p90 +0.623、max +0.997 |
+| 相关性 >0.6 / >0.8 的配对占比 | 11.0% / 5.3% |
+| 每日平均相关 | 均值 **+0.268**、p50 +0.254、p90 +0.471 |
+| 日均相关 >0.6 的日子 | **4.3%** |
+
+→ 在 5,600 元、776 只池、5 名满额这套配置下，持仓**本来就分散**（日均相关 0.27，只有 4% 的日子超过 0.6）。
+所以「相关性过滤 / 分散度惩罚」**没有作用面**，本轮直接否掉，不写实现。
+（旧读数之所以吓人，是因为它是 10 万本金 + 277 池 + 不同规则下的口径，不能外推到现在。）
+这条也解释了为什么 `max_sector_etf` 在 15 段口径下只剩噪声：本来就没挤在一起。
+
+### 附带的口径修正（第 39 轮）
+`_money_rule_text` 在开关打开时会同时打印「未折算上限」与「按系数折算后的实际上限」，
+并把 `cap_scale` / `cap_includes_regime_scale` 落进 `screening_results.summary`
+（commit `8da8a2b`，3 例新测试）—— 线上「上限 1,120 元却只下 560 元」的矛盾从此可对账。
+
+## 第 39 轮 optimize（2026-11-12）：闸门归因、评分缓存工程、复现性 bug
+
+### 1. 归因带读数（15 段，pool_777、5600、冻结快照、intraday ruler、score 排序）
+
+| 配置 | 收益均值 | 回撤均值 | lot_skips | 笔数/段 |
+|---|---|---|---|---|
+| base（5×20%，无闸门） | +4.94 | 9.29 | 0 | 16.5 |
+| half（5×10%，无闸门） | −0.78 | 6.27 | 1003 | 13.7 |
+| half3（3×10%，无闸门） | +0.72 | 3.45 | 633 | 8.5 |
+| gate4（生产等价：闸门 + 5×10%） | −3.08 | 9.43 | 472 | 11.7 |
+| ms3（3×20%，无闸门） | +5.28 | 5.66 | 182 | 9.1 |
+
+配对 bootstrap（4000 次，seed 7，基准 base）：half −5.72 [−12.34, +0.02]；half3 −4.22
+[−9.15, +0.89]；gate4 −8.02 [−14.40, −2.42]，p=0.035；ms3 +0.34 [−2.84, +3.15]，但
+**回撤差 −3.62 [−5.03, −2.24]、14/15 段更低**。
+
+结论：「打五折」单独就吃掉约 5.7pp/段，闸门只再叠约 2.3pp。base 的 lot_skips 是 0
+（满额几乎不触发一手门槛），一打折就 633–1003 次买不起 —— 生产等价位组合的问题
+主要是「半仓 × 一手门槛让钱投不出去」，而不是择时错误。唯一站得住的正面结论换了
+指标：**3 名×满额的回撤显著更低**，收益差是噪声。
+
+### 2. 评分缓存（工程，`backend/engine/score_cache.py`）
+
+动机：一格 15–22 分钟，其中 97% 在 `evaluate_symbol`；重叠窗口与重复参数反复重算
+同一批 (代码, 日期)。
+
+实现：`ScoreCache`（`prefetch(date, codes)` 一天一次 `$in` 查询 → `get` 返回副本 →
+`put` 只存 slim 结果、`evaluable=False` 不存 → `flush` 一次 bulk_write，写失败只计数）。
+命名空间 `default_namespace() = f"{bar_store.COLL}:{weight_signature()}"`，换快照或换
+因子权重自然不命中。引擎侧 `_evaluate_with_cache` 替换评分调用、`prefetch` 放进选股
+循环前、`run()` 与 `_build_result()` 都 flush（幂等）、`metrics["score_cache"]` 仅启用时挂。
+脚本 `--score-cache {on,off}` / `--score-cache-namespace`。
+
+测试：`test_score_cache` 16 例 + `test_backtest_score_cache` 11 例。
+
+### 3. 复现性 bug（本轮最重要的发现）
+
+同一段 2024-01→07、同配置：无缓存 0.37 / 11.84 / 27 笔（连跑三次逐位相同），
+**有缓存热跑 −1.58 / 12.31 / 24 笔**。缓存里的分数抽查 25/25 与现场重算一致，
+所以不是缓存存错数，而是「跑的行为」变了。
+
+根因：`qbot_strategies.get_open_price/get_close_price/get_high_price/get_low_price`
+只读 `_bars_cache`，帧不在缓存或帧末日早于目标日就返回 None；`_simulate_day` 拿不到
+开盘价时把卖单顺延到下一交易日。而帧是 `evaluate_symbol` 顺带写进缓存的 —— 缓存命中
+后不再逐日评分，后段就没有帧。**成交时点因此取决于「这只票今天有没有被评过分」。**
+
+为什么只有部分标的受影响：`prefetch_bars` 的 `_covers()` 要求帧首日 ≤ 开始日 + 7 天，
+后上市的票永远不满足 → 被移出 `_bars_cache`，只能靠评分懒加载（冻结快照下 192/776）。
+
+修复（`8d83586`）：`prefetch_bars(..., allow_late_start=False)`；为 True 时只要求帧
+末日 ≥ 窗口末端（首日更晚 = 当时没上市，不是没取到）。`BacktestEngine.run()` 传 True。
+短帧仍被 `_cached_frame_for` 的 `min_rows` 检查挡住。新增 `LateStartPrefetchTest` 4 例。
+
+复检：off 481s / off2 413s / on（热）258s，三者读数全部 0.37 / 11.84 / 27，
+`bars_missing` 192 → 4 → **复现性恢复，缓存提速 1.6–1.9×**。
+
+这条 bug 也解释了历史上若干「同配置不同结果」的困惑：只要有标的在窗口内上市、
+或某天没被评分（满仓日跳过选股），它的取价就可能落空。
+
+### 4. 容器配置陈旧（运维，待处理）
+
+`/proc/self/mountinfo` 显示 `/app/config/config.yaml` 的挂载源是
+`/home/wzc/code/quant-trader/config.yaml//deleted` —— `git reset --hard` 用「删旧建新」
+替换文件，单个文件的 bind mount 仍指向已删除的 inode。容器内读到 2026-11-03 的旧内容
+（6184 字节，缺 `regime_position_scale`），宿主机 6710 字节。
+
+影响：11-03 之后任何 config.yaml 的修改都没进过运行中的容器（`backend/` 是目录挂载，
+代码更新正常生效）。修法：`docker compose up -d --force-recreate quant-scheduler
+quant-backend`，需排在当前跑批之后。
+
+### 5. 本轮跑批与预登记
+
+`/tmp/r39_bands.sh`（已启动）：
+1. `wf_base_cache`：15 段 base + `--score-cache on` —— 验证缓存不改变读数，同时把
+   2023-01→2026-11 的 (代码, 日期) 焐热。
+2. `wf_gate_noscale`：`--modes on --regime-position-scale off` —— 只拦截、不打折，
+   回答「生产该不该关掉半仓系数」。
+
+判据（跑前写死）：以 base 为基准，`mean_diff ≥ 0` → 拦截是免费的，生产可只关打折；
+`[−3, 0)` 且回撤低 ≥1pp → 仍推荐关掉打折（相对现状 gate4 是 +5~8pp 的改善）；
+`< −3` 且回撤不更低 → 整层闸门都该关。诊断项：`lot_skips` 应接近 0。
