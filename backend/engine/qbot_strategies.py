@@ -389,19 +389,24 @@ def _get_custom_weights() -> dict | None:
 
 
 def _resolve_weights(weights: dict[str, float]) -> dict[str, float]:
-    """把单次权重覆盖合并到内置权重上，语义与配置路径一致。
+    """把单次权重覆盖合并到**当前生效**的权重上。
 
-    - `weights` 里没写的因子沿用 `builtin_weights()`（少配 ≠ 关掉）；
+    基准权重是 `_get_custom_weights() or builtin_weights()` —— 生产部署通常配了
+    自定义权重（2026-11 的线上口径把布林/均线/KDJ 三项的符号都反了），消融实验
+    必须从同一套基准出发，否则「关掉某因子」会同时混进「换回内置权重」这一刀，
+    两条改动分不开。
+
+    - `weights` 里没写的因子沿用基准权重（少配 ≠ 关掉）；
     - 显式 0 表示关闭该因子，负权重表示反着用；
     - 不在因子目录里的名字只告警一次并忽略（拼写错误不该静默生效）；
-    - 非数字值告警后按内置权重处理。
+    - 非数字值告警后按基准权重处理。
 
-    返回的字典一定含全部内置因子：`compose_score()` 把「字典里没有」当成 0，
+    返回的字典一定含全部因子：`compose_score()` 把「字典里没有」当成 0，
     做过部分消融后若把结果字典当权重传回去，缺项会被误读成「关闭」。
     """
     from backend.engine.factor_composer import builtin_weights
 
-    merged = builtin_weights()
+    merged = _get_custom_weights() or builtin_weights()
     applied: dict[str, float] = {}
     for name, value in dict(weights or {}).items():
         key = str(name or "").strip()

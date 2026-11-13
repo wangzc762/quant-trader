@@ -199,11 +199,23 @@ class ScoreWeightsEvaluationTest(unittest.TestCase):
             result["signals"], factor_composer.builtin_weights()), 3)
         self.assertEqual(result["score"], expected)
 
-    def test_weights_given_bypasses_global_config(self) -> None:
-        with mock.patch.object(qs, "_get_custom_weights",
-                               side_effect=AssertionError("带 weights 时不该读全局配置")):
-            result = self._evaluate({"布林线均值回归": 2.0})
-        self.assertEqual(result["evaluable"], True)
+    def test_weights_merge_onto_configured_weights(self) -> None:
+        """覆盖的基准是「当前生效」的权重：线上配了自定义权重时不能偷偷换回内置。"""
+        configured = factor_composer.builtin_weights()
+        configured["布林线均值回归"] = -1.2
+        configured["均线/EMA"] = -0.5
+        with mock.patch.object(qs, "_get_custom_weights", return_value=configured):
+            merged = qs._resolve_weights({"布林线均值回归": 0.0})
+        self.assertEqual(merged["布林线均值回归"], 0.0)
+        self.assertEqual(merged["均线/EMA"], -0.5)  # 没被覆盖的沿用自定义口径
+        self.assertEqual(merged["Aroon趋势"],
+                         factor_composer.builtin_weights()["Aroon趋势"])
+
+        with mock.patch.object(qs, "_get_custom_weights", return_value=configured):
+            result = self._evaluate({"布林线均值回归": 0.0})
+        expected = round(factor_composer.compose_score(
+            result["signals"], merged), 3)
+        self.assertEqual(result["score"], expected)
 
     def test_weights_none_still_uses_config_weights(self) -> None:
         configured = factor_composer.builtin_weights()
