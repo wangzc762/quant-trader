@@ -53,10 +53,24 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
 阈值用 `--verify-mad-z`（默认 4.0，给 0 关掉这条）/ `--verify-floor`（默认沿用
 体检器的 −35）调。不带 `--verify` 时这段逻辑根本不执行，输出与文件逐字节不变。
 
+池子基准（可选）
+----------------
+`--pool-bh` 打开后，每段额外算一次「同一代码清单、同一窗口的等权买入持有」
+收益（%），实现直接复用 `backtest_regime_ab.pool_buy_hold`（不写第二套口径）：
+
+- 每行记录多一个 `bh` 键：算不出来记 `null`（绝不记 0）；基准只依赖 codes 与
+  窗口，与引擎无关，所以引擎失败的那一段**照样有** `bh`（失败行仍然没有 `ret`）；
+- 汇总表在 `ret_mean` 后多一列 `bh`（有数的段求均值，缺值写 `-`）；
+- 日志每段多一行 `[窗口] pool_bh=...`（与 A/B 脚本同格式）；
+- 基准自己抛异常只打一行 stderr warning 并记 `null`：**不改退出码、不中断整批**。
+
+不带这个开关时，记录、汇总表、日志与历史产物逐字节一致。
+
 退出码
 ------
 0 正常跑完（含个别/全部段失败）；2 参数、代码清单或输出/对照文件错误
-（stderr 一行「错误：...」）。`--verify` 的体检结果不影响退出码。
+（stderr 一行「错误：...」）。`--verify` 的体检结果、`--pool-bh` 的基准失败
+都不影响退出码。
 
 用法
 ----
@@ -70,6 +84,8 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
     .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
         --codes-file codes.txt --out /app/data/wf_on.jsonl ^
         --compare /app/data/wf_off.jsonl
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --out /app/data/wf_bh.jsonl --pool-bh
 """
 from __future__ import annotations
 
@@ -141,6 +157,16 @@ TASK_PREFIX = "walk"
 #: 离散度，`sd` 记 None（表里写 `-`），不是 0。
 SUMMARY_HEADERS = ("n", "ret_mean", "ret_sd", "ret_min", "ret_max",
                    "win_rate", "dd_mean", "sharpe", "calmar", "errors")
+
+#: `--pool-bh` 打开时汇总表多出的列：`bh` 紧跟在 `ret_mean` 后面，读法是
+#: 「策略均值 vs 同池买入持有」；默认路径只用 `SUMMARY_HEADERS`（十列），
+#: 所以关掉开关时表格逐字节不变。本脚本的 `_render_table` 全部右对齐，没有
+#: A/B 脚本那套 `SUMMARY_RIGHT_ALIGNED`，新增列因此不需要第二份对齐表。
+SUMMARY_HEADERS_BH = SUMMARY_HEADERS[:2] + ("bh",) + SUMMARY_HEADERS[2:]
+
+#: `--pool-bh` 的基准失败告警（stderr 一行）：基准是附加读数，算不出来只降级
+#: 成 `null`，不能让一段的基准失败把整批回测拖成失败。
+POOL_BH_WARNING = "pool_bh 计算失败（{label}）：{error}"
 
 #: 配对差分表列。`skipped` = 并集里没能配成对的 label 数（只有一边、或该边
 #: 是失败行/缺 ret）；`positive_ratio` 是差值 > 0 的段数占比。
@@ -451,6 +477,31 @@ def _format_score_weights(weights: dict[str, float] | None) -> str:
     return "{" + pairs + "}"
 
 
+def segment_pool_bh(codes, segment) -> float | None:
+    """一段的「同池等权买入持有」收益（%）；算不出来一律 `None`。
+
+    实现**复用** `backtest_regime_ab.pool_buy_hold`（首日收盘买、末日收盘卖、
+    逐只等权），这里不写第二套口径 —— 否则「跑批时的基准」和「A/B 里的基准」
+    会慢慢变成两个数。`import` 放在函数内是任务契约的一部分：那个模块的取数
+    路径才 `import bar_store`（要 Mongo），惰性 import 让单测只 patch 模块属性
+    就能跑，不必连库。
+
+    **任何异常都只 warning + None**：基准是附加读数，一段算不出来不能让整批
+    回测失败（与 `--verify` 同一条契约）；返回 `None`（取不到数据）是正常降级，
+    不告警 —— 那是「没有 K 线」，不是「脚本出错」。
+    """
+    label = _text(segment.get("label")) or "?"
+    try:
+        from backend.scripts.backtest_regime_ab import pool_buy_hold
+        value = pool_buy_hold(codes, segment["start"], segment["end"])
+    except Exception as exc:            # noqa: BLE001 - 基准失败不许拖垮整批
+        _warn(None, POOL_BH_WARNING.format(label=label, error=exc))
+        return None
+    # NaN/inf/非数字一律按缺失处理：`json.dumps` 会把 NaN/inf 写成非标准 JSON，
+    # 下游严格解析器直接失败。
+    return _as_float(value)
+
+
 def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
@@ -463,7 +514,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  score_cache_namespace: str | None = None,
                  score_weights: dict | None = None,
                  config_label: str = "", runner=None,
-                 on_record=None, entries_sink=None) -> list[dict]:
+                 on_record=None, entries_sink=None,
+                 pool_bh: bool = False) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
 
     `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
@@ -474,6 +526,11 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     `entries_sink(label, orders)` 若给出，则每段成功后把该段的 `orders`
     （买/卖流水，含 reason 与 pnl）交给它。失败段不调它 —— 没有成交就别说
     「这段没有买卖」。
+
+    `pool_bh=True`（`--pool-bh`）时每段多算一次同池买入持有，并给**每条**记录
+    补一个 `bh` 键（算不出来是 `None`，绝不省略、绝不写 0）：基准只依赖 codes
+    与窗口，与引擎无关，所以失败段也带 `bh` —— 失败段仍然没有 `ret`，两个键
+    各说各的。默认 False 时记录形状与历史逐字节一致。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -481,6 +538,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     records: list[dict] = []
     for segment in segments:
         label = segment["label"]
+        # 基准在计时之前算：它的耗时不该算进这段回测的 `sec`（那是引擎读数）。
+        bh = segment_pool_bh(codes, segment) if pool_bh else None
         config = segment_config(
             codes, segment["start"], segment["end"], cash=cash, top_n=top_n,
             max_stocks=max_stocks, extra_risk=extra_risk, mode=mode,
@@ -511,6 +570,10 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                 entries_sink(label, list(result.get("orders") or ()))
         except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
             record = {"label": label, "error": str(exc)[:ERROR_LIMIT]}
+        # 基准与引擎无关，放在 try 外面补键：成功段和失败段都带 `bh`（算不出来
+        # 是 None）。放在记录最后，成功行的键顺序因此与历史完全一致。
+        if pool_bh:
+            record["bh"] = bh
         records.append(record)
         if on_record is not None:
             on_record(record)
@@ -531,12 +594,18 @@ def summarize(rows) -> dict:
     - `calmar_mean` = 逐段 `ret / dd` 的均值（dd 为 0 或缺失的段跳过），它回答的
       是「每承受 1% 回撤换回多少收益」，比单看收益更贴合这套策略的真实定位 ——
       历轮读数反复显示它在牛市跑输自己的篮子、在熊市靠空仓/止损少亏；
+    - `bh_mean` = **同一批样本**（有 `ret` 的段）里有 `bh` 的段的均值 —— 两列
+      同分母，表里 `n` 与 `bh` 才读得通；失败段虽然也带 `bh`（基准与引擎无关），
+      但它没有 `ret`，不进汇总。只有 `--pool-bh` 的产物才有这个键，而且它总在
+      结果里、只有打开开关时 `format_summary` 才渲染成一列 —— 关掉开关时没人
+      读这个键，产物因此逐字节不变；
     - n=0 时所有统计量都是 None（不除零、不编 0），`errors` 照常计数。
     """
     rets: list[float] = []
     dds: list[float] = []
     sharpes: list[float] = []
     calmars: list[float] = []
+    bhs: list[float] = []
     errors = 0
     for row in rows or ():
         if not isinstance(row, dict):
@@ -556,6 +625,9 @@ def summarize(rows) -> dict:
         sharpe = _as_float(row.get("sharpe"))
         if sharpe is not None:
             sharpes.append(sharpe)
+        bh = _as_float(row.get("bh"))
+        if bh is not None:
+            bhs.append(bh)
     n = len(rets)
     return {
         "n": n,
@@ -567,6 +639,7 @@ def summarize(rows) -> dict:
         "dd_mean": round(statistics.mean(dds), 2) if dds else None,
         "sharpe_mean": round(statistics.mean(sharpes), 3) if sharpes else None,
         "calmar_mean": round(statistics.mean(calmars), 2) if calmars else None,
+        "bh_mean": round(statistics.mean(bhs), 2) if bhs else None,
         "errors": errors,
     }
 
@@ -657,10 +730,16 @@ def _render_table(headers, rows) -> str:
     return "\n".join(lines)
 
 
-def format_summary(summary) -> str:
-    """把 `summarize` 的结果排成一行定宽表（缺值列写 `-`，n=0 也不炸）。"""
+def format_summary(summary, *, pool_bh: bool = False) -> str:
+    """把 `summarize` 的结果排成一行定宽表（缺值列写 `-`，n=0 也不炸）。
+
+    `pool_bh=True`（`--pool-bh`）时在 `ret_mean` 后插入 `bh` 列 —— 表头用
+    `SUMMARY_HEADERS_BH`，单元格用同一个 `_fmt_num`（`+10.00`），读法与其它
+    百分数列一致。默认 False 时仍是十列、`SUMMARY_HEADERS` 原样，表格逐字节
+    不变（外部断言表头宽度的测试不受影响）。
+    """
     summary = summary or {}
-    row = (
+    row = [
         _fmt_count(summary.get("n")),
         _fmt_num(summary.get("mean")),
         _fmt_num(summary.get("sd")),
@@ -671,8 +750,11 @@ def format_summary(summary) -> str:
         _fmt_num(summary.get("sharpe_mean")),
         _fmt_num(summary.get("calmar_mean")),
         _fmt_count(summary.get("errors")),
-    )
-    return _render_table(SUMMARY_HEADERS, [row])
+    ]
+    if not pool_bh:
+        return _render_table(SUMMARY_HEADERS, [tuple(row)])
+    row.insert(2, _fmt_num(summary.get("bh_mean")))
+    return _render_table(SUMMARY_HEADERS_BH, [tuple(row)])
 
 
 def format_paired_diff(diff, *, title: str | None = None) -> str:
@@ -891,6 +973,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=("禁止联网回补 K 线（`QUANT_BARS_OFFLINE=1`）：库里没有"
                               "就判数据不足。跑历史段时应当打开 —— 联网补齐会让"
                               "同一段每次跑出不同结果，而且缺数据的格子一次要几秒"))
+    parser.add_argument("--pool-bh", dest="pool_bh", action="store_true",
+                        help=("每段多算一次「同一代码清单、同一窗口的等权买入持有」"
+                              "收益（%%），复用 backtest_regime_ab.pool_buy_hold："
+                              "记录多一个 bh 键（算不出来是 null）、汇总表多一列 "
+                              "bh（有数的段求均值）、日志每段多一行 pool_bh=...。"
+                              "基准要读 K 线，算不出来只 warning、不改退出码。"
+                              "默认关闭，记录/表格/日志与历史逐字节一致"))
     return parser
 
 
@@ -1040,7 +1129,16 @@ def main(argv: list[str] | None = None) -> int:
 
     records: list[dict] = []
 
+    # 池子基准是纯附加读数：关掉时记录/表格/日志里不出现任何相关字符（默认
+    # 路径与历史逐字节一致）；打开时每段多算一次同池买入持有。
+    pool_bh_on = bool(getattr(args, "pool_bh", False))
+
     def _emit(record: dict) -> None:
+        # 基准行先于记录行：与 A/B 脚本「先报这段池子基准、再报这一格的读数」
+        # 同序，看日志的人先有对照再看收益。`None` 照原样打出来（与 A/B 一致），
+        # 一眼能看出这段基准缺数据。
+        if pool_bh_on:
+            _write_log(log_fh, f"[{record.get('label')}] pool_bh={record.get('bh')}")
         line = json.dumps(record, ensure_ascii=False, default=str)
         # 先落盘再 stdout：stdout 管道断了也不丢这一条；两边都立刻 flush。
         out_fh.write(line + "\n")
@@ -1091,10 +1189,11 @@ def main(argv: list[str] | None = None) -> int:
                 score_cache_namespace=cache_namespace,
                 score_weights=weight_overrides,
                 config_label=config_label, on_record=_emit,
-                entries_sink=_emit_orders if orders_fh is not None else None)
+                entries_sink=_emit_orders if orders_fh is not None else None,
+                pool_bh=pool_bh_on)
 
             summary = summarize(records)
-            table = format_summary(summary)
+            table = format_summary(summary, pool_bh=pool_bh_on)
             print(table, flush=True)
             for line in table.splitlines():
                 _write_log(log_fh, line)
