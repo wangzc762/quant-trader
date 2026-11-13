@@ -7576,3 +7576,56 @@ base 高出 4.60pp = **4.9σ**。
 - 两条止损扫描入口在空账本下都不炸：实盘 `generate_stop_signals_real([])` → `[]`，
   模拟 `generate_stop_signals()` → `0` 条，`stop_scan` 返回 `holdings=0`。
 - 结论：「hold_mode_regimes 默认关 + 折扣已关」这两件事在生产进程里的实际行为与代码一致。
+
+## 第 4 轮 analyze：先把尺子钉死，再谈结论
+
+### 1. 读到的当前状态（承接第 3 轮 test）
+
+- 官方口径：离线冻结快照 `daily_bars_frozen` + `--bars-offline` + `cash 5600` + `intraday_stops=true`，
+  `bars_missing` 必须为 0（第 3 轮修掉「窗口末被误判未覆盖」的 bug 后已恒 0）。
+- 修正后基线（776 只、15 段、6 个月长 / 3 个月步长）：tp35 无闸门 **8.09 / dd 9.39**，篮子 6.47，
+  策略对篮子 +1.61（7/15）；生产形状（闸门不打折）5.73 / 7.42。
+- 三条旧结论已作废/降级（见第 3 轮 §4）：离场摧毁 7.63pp → +0.76（噪声）；跑输篮子 → 跑赢；
+  tp35 从 13/15 降到 p≈0.42。
+
+### 2. 本轮要解决的问题：15 段这把尺子本身不够用
+
+15 段是 6 个月窗口、3 个月步长，相邻段共享一半数据，独立样本只有 ~5–7 个。
+上一轮所有 ±2~3pp 的结论都在这条噪声带里，所以**第 4 轮不做新旋钮，先把尺子加密**：
+
+- 新尺子：`--segment-months 3 --step-months 1`（3 个月窗口、1 个月步长）→ 44 个候选段、
+  末尾不足 60 天的自动跳过，预计 ~42–44 段；相邻段只重叠 2/3，独立样本数抬到 ~15–20。
+- 已在跑（`/tmp/r4_bands.sh`，`docker exec -d` + 冻结快照 + `--score-cache on`）：
+  - `f4_base`：tp35、无闸门、5×20%、带 `--pool-bh`（每段附篮子收益）
+  - `f4_nostop`：关掉止损止盈 + 换仓 0.1（验证「离场只值 +0.76pp」在细尺子上是否成立）
+- 判据（跑前写死）：同一批段上，配对差的 **符号检验 p < 0.10** 才算「有差别」；
+  否则一律记为噪声，不做任何默认值改动。
+
+### 3. 只读诊断（本轮读完代码的结论，不改代码）
+
+1. **取价链路没有发现新的前视**：`_cached_frame_for` 的判定是 `first <= as_of <= last`
+   且按 `dates <= as_of` 截断（`qbot_strategies.py:1098-1154`）；`_fetch_daily_bars` 的库内分支
+   同样 `db_df[db_df["date"] <= as_of]`（L1247/L1261）。上一轮那类 bug 属于**池子口径**，
+   不是「偷看未来」。
+2. **费用是建模了的**：`backtest.py:695-697` `commission_rate=0.0003`、`commission_min=5.0`、
+   `stamp_duty_rate` 按标的（ETF/可转债免征）；买卖两边都扣（L1598/L1694-1701）。
+   5,600 元账户上 `commission_min=5` 意味着每边 0.45%，一轮买卖 ≈ 0.9% —— 这个成本已经算进
+   所有读数里，不用再补。
+3. **`score_cache` 的命名空间只含「集合名 + 权重签名」**（`score_cache.default_namespace()`）：
+   `daily_bars` 与 `daily_bars_frozen` 天然隔离，但**在线/离线两种取数口径共用同一个命名空间**。
+   当前所有离线跑批都显式 `-e QUANT_BARS_COLLECTION=daily_bars_frozen`，所以没串味；
+   这是一条「靠纪律而不是靠代码」的约束，值得在优化相位补一个断言。
+
+### 4. 并行拆分（本轮 optimize 相位用，文件域互不相交）
+
+| worker | 负责文件/范围 | 交付物 |
+|---|---|---|
+| A（工具硬化） | `backend/scripts/backtest_walk_forward.py`、`backend/tests/test_backtest_walk_forward.py` | `--require-complete-bars`（默认开）：跑完每段检查 `bars_missing == 0`，否则把该段标 `incomplete` 并让整个进程 rc=3；测试覆盖「全 0 通过 / 有一段 >0 失败 / 关闭开关后不检查」 |
+| B（前视不变量） | 新建 `backend/tests/test_backtest_no_lookahead.py`（可选新 helper 在同文件内） | 不变量测试：同一标的、同一 as_of，**把 as_of 之后的所有 K 线数值放大 10 倍**，断言 `evaluate_symbol` 的 score/signals/evaluable 完全不变；再断言 `trailing_return(code, D, 20)` 不变 |
+| C（缓存口径断言） | `backend/tests/test_score_cache.py`（只追加）、`backend/engine/score_cache.py`（若需补键） | 让命名空间带上「离线/在线」与「快照末日」两段信息，并加测试：离线跑出来的分不会命中在线命名空间，反之亦然 |
+| 我（主线） | 跑批 + journal/HANDOFF + 落地决策 | 细尺子读数、tp35 去留结论、`f4_*` 产物与文档 |
+
+### 5. 下一轮（若细尺子站得住）
+
+- 细尺子下重跑生产三件（闸门/不打折/5×20%）与 4×25% 仓位形状，回答「要不要改仓位形状」。
+- 再做「离场时点」类候选（时间止损、波动率缩放仓位）——这些在粗尺子上都分辨不出来。
