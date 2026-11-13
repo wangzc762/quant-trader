@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -288,6 +289,314 @@ class ModuleInvocationTest(SignificanceTestCase):
                               encoding="utf-8", errors="replace")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("交集为空", proc.stderr)
+
+
+# --- 多候选对比表（--test 给两次及以上）------------------------------------
+
+TABLE_COLUMN_NAMES = ("test", "field", "n_pairs", "mean_diff", "ci_low",
+                      "ci_high", "win_rate", "p_value", "verdict")
+
+# 单候选报告的冻结尾本：由改动前的代码在下面那对合成 band 上生成（--bootstrap 0），
+# 用来钉死「一次 --test 的输出一个字节都不许变」。
+SINGLE_MODE_REPORT = (
+    '配对显著性报告（差异 = test - base）\n'
+    '字段: ret -- 越大越好（正值 = test 收益更高）\n'
+    '============================================================\n'
+    'n（配对段数）            3\n'
+    '差异口径                 test - base\n'
+    'mean_diff（均值）        +1.0000\n'
+    'sd_diff（样本标准差）    +2.6458\n'
+    'min_diff                 -2.0000\n'
+    'max_diff                 +3.0000\n'
+    'bootstrap 95% CI         skipped\n'
+    'bootstrap 重采样         skipped\n'
+    '符号检验 正/负/零        2 / 1 / 0\n'
+    '符号检验 双尾 p          1.000000\n'
+    '胜率（正段占比）         66.7%\n'
+    '------------------------------------------------------------\n'
+    '注意：3 段是重叠窗口（walk-forward 相邻段共享数据），独立样本数远小于 n；\n'
+    '      bootstrap 区间偏窄、符号检验 p 值偏小，不要当成独立重复实验的证据。\n'
+    'skipped_lines=0\n')
+
+
+def _line_cells(line):
+    """按 2 空格以上的分隔把一整行切成单元格（表里没有哪个格子自己带连续空格）。"""
+    return [cell.strip() for cell in re.split(r" {2,}", line.rstrip())
+            if cell.strip()]
+
+
+def _token_bounds(line):
+    """一行里每个格子（非空白 token）的起止下标：左对齐看起点、右对齐看终点。"""
+    return [(match.start(), match.end())
+            for match in re.finditer(r"\S+", line.rstrip())]
+
+
+def _parse_multi_table(text):
+    """把 format_table 的输出切回 (header, rows)，每个 row 是 9 个已 strip 的格子。"""
+    lines = text.splitlines()
+    header_at = next(
+        index for index, line in enumerate(lines)
+        if line.startswith("test ") and line.rstrip().endswith("verdict"))
+    header = lines[header_at]
+    rows = []
+    for line in lines[header_at + 2:]:
+        if not line.strip():
+            continue
+        if set(line) == {"-"}:
+            break
+        cells = _line_cells(line)
+        assert len(cells) == len(TABLE_COLUMN_NAMES), line
+        rows.append(cells)
+    return header, rows
+
+
+def _write_bands(case):
+    """六个 label 的三组 band：更好、更差、打平（都按 ret）。"""
+    labels = ("w1", "w2", "w3", "w4", "w5", "w6")
+
+    def band(name, values):
+        return case.write_jsonl(
+            name,
+            [{"label": label, "ret": value}
+             for label, value in zip(labels, values)])
+
+    return (band("base.jsonl", [10.0] * 6),
+            band("better.jsonl", [12.0] * 6),
+            band("worse.jsonl", [8.0] * 6),
+            band("tie.jsonl", [11.0, 9.0, 11.0, 9.0, 11.0, 9.0]))
+
+
+class SignificanceSingleModeIdentityTest(SignificanceTestCase):
+    """单候选是历史路径：报告逐字节等于改动前的版本，JSON 形状也不许变。"""
+
+    def test_single_test_report_matches_frozen_fixture(self):
+        base, test = self.paired_files()
+        code, out, err = self.run_main("--base", str(base), "--test", str(test),
+                                       "--bootstrap", "0")
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        self.assertEqual(SINGLE_MODE_REPORT, out)
+
+    def test_single_json_still_has_base_and_test_keys(self):
+        base, test = self.paired_files()
+        json_path = self.tmp / "single.json"
+        code, out, err = self.run_main("--base", str(base), "--test", str(test),
+                                       "--bootstrap", "0", "--json",
+                                       str(json_path))
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        self.assertEqual(SINGLE_MODE_REPORT, out)
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertNotIn("rows", payload)
+        self.assertEqual(set(sig.summarize([], bootstrap=0)) | {"base", "test"},
+                         set(payload))
+        self.assertEqual(str(test), payload["test"])
+
+
+class SignificanceMultiBandCliTest(SignificanceTestCase):
+    """两次及以上 --test：一张表，行序 = CLI 顺序，判定词 + 列对齐 + 警示只出现一次。"""
+
+    def test_rows_follow_cli_order_and_verdict_words(self):
+        base, better, worse, tie = _write_bands(self)
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(worse),
+                                       "--test", str(better),
+                                       "--test", str(tie),
+                                       "--bootstrap", "0")
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        header, rows = _parse_multi_table(out)
+        self.assertEqual(3, len(rows))
+        self.assertEqual(["worse.jsonl", "better.jsonl", "tie.jsonl"],
+                         [row[0] for row in rows])
+        self.assertEqual(["worse", "better", "indistinguishable"],
+                         [row[8] for row in rows])
+        self.assertEqual(["-2.0000", "+2.0000", "+0.0000"],
+                         [row[3] for row in rows])
+        self.assertEqual(["0.0%", "100.0%", "50.0%"],
+                         [row[6] for row in rows])
+        self.assertEqual(["6", "6", "6"], [row[2] for row in rows])
+
+    def test_columns_aligned_and_caveat_once(self):
+        base, better, worse, _ = _write_bands(self)
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(worse),
+                                       "--test", str(better),
+                                       "--bootstrap", "0")
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        header, rows = _parse_multi_table(out)
+        self.assertIn("候选=2", out)
+        self.assertIn("字段: ret -- 越大越好", out)
+        self.assertEqual(1, out.count("注意：每个候选的 n 段都是重叠窗口"))
+        self.assertEqual(1, out.count("skipped_lines="))
+        self.assertEqual(2, len(rows))
+        header_bounds = _token_bounds(header)
+        self.assertEqual(len(TABLE_COLUMN_NAMES), len(header_bounds))
+        body = [line for line in out.splitlines()
+                if line.startswith(("worse.jsonl", "better.jsonl"))]
+        self.assertEqual(2, len(body))
+        for line in body:
+            bounds = _token_bounds(line)
+            self.assertEqual(len(header_bounds), len(bounds), line)
+            for index, (_, align) in enumerate(sig.TABLE_COLUMNS):
+                if align == "right":  # 右对齐：格子右端必须顶在同一条竖线上
+                    self.assertEqual(header_bounds[index][1], bounds[index][1],
+                                     f"第 {index} 列没有右对齐：{line!r}")
+                else:  # 左对齐：格子左端必须从同一条竖线开始
+                    self.assertEqual(header_bounds[index][0], bounds[index][0],
+                                     f"第 {index} 列没有左对齐：{line!r}")
+
+
+class SignificanceMultiBandJsonTest(SignificanceTestCase):
+    """多候选 JSON = {base, field, rows}；row = 单候选 JSON 的键 + test；seed 决定输出。"""
+
+    def test_multi_json_shape_and_row_keys(self):
+        base, better, worse, _ = _write_bands(self)
+        json_path = self.tmp / "multi.json"
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(better),
+                                       "--test", str(worse),
+                                       "--bootstrap", "50",
+                                       "--json", str(json_path))
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(["base", "field", "rows"], list(payload))
+        self.assertEqual(str(base), payload["base"])
+        self.assertEqual("ret", payload["field"])
+        rows = payload["rows"]
+        self.assertEqual(2, len(rows))
+        self.assertEqual([str(better), str(worse)], [row["test"] for row in rows])
+        single_keys = set(sig.summarize([], bootstrap=0))
+        for row in rows:
+            self.assertEqual(single_keys | {"test"}, set(row))
+            self.assertNotIn("verdict", row)
+        self.assertEqual(6, rows[0]["n"])
+        self.assertEqual("better", sig.verdict_of(rows[0]))
+        self.assertEqual("worse", sig.verdict_of(rows[1]))
+
+    def test_multi_json_is_deterministic_with_seed(self):
+        base, better, worse, _ = _write_bands(self)
+        first, second = self.tmp / "a.json", self.tmp / "b.json"
+        for target in (first, second):
+            code, _, err = self.run_main("--base", str(base),
+                                         "--test", str(better),
+                                         "--test", str(worse),
+                                         "--bootstrap", "200",
+                                         "--seed", "7",
+                                         "--json", str(target))
+            self.assertEqual(0, code)
+            self.assertEqual("", err)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
+
+class SignificanceMultiBandOverlapTest(SignificanceTestCase):
+    """零重叠候选只占一行 no_overlap，不打断整张表；全员零重叠才是用法错误。"""
+
+    def test_zero_overlap_candidate_keeps_a_row(self):
+        base, better, _, _ = _write_bands(self)
+        stray = self.write_jsonl(
+            "stray.jsonl",
+            [{"label": f"other-{index}", "ret": 1.0} for index in range(4)])
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(better),
+                                       "--test", str(stray),
+                                       "--bootstrap", "0")
+        self.assertEqual(0, code)
+        self.assertEqual("", err)
+        header, rows = _parse_multi_table(out)
+        self.assertEqual(2, len(rows))
+        self.assertEqual(["better.jsonl", "stray.jsonl"], [row[0] for row in rows])
+        self.assertEqual("0", rows[1][2])
+        self.assertEqual("no_overlap", rows[1][8])
+        self.assertEqual("-", rows[1][3])
+        self.assertEqual("1.000000", rows[1][7])
+        self.assertEqual(1, out.count("警告："))
+        self.assertIn("stray.jsonl", out.split("警告：")[1])
+
+    def test_all_candidates_zero_overlap_is_usage_error(self):
+        base, _, _, _ = _write_bands(self)
+        strays = [
+            self.write_jsonl(f"stray-{index}.jsonl",
+                             [{"label": f"x-{index}-{row}", "ret": 1.0}
+                              for row in range(3)])
+            for index in range(2)
+        ]
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(strays[0]),
+                                       "--test", str(strays[1]))
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("交集都为空", err)
+        self.assertIn("skipped_lines=", err)
+
+    def test_candidate_with_no_usable_rows_is_usage_error(self):
+        base, better, _, _ = _write_bands(self)
+        broken = self.tmp / "broken.jsonl"
+        broken.write_text("not json\n", encoding="utf-8")
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(better),
+                                       "--test", str(broken))
+        self.assertEqual(2, code)
+        self.assertIn("没有可用读数", err)
+        self.assertIn("broken.jsonl", err)
+
+
+class SignificanceFormatTableTest(unittest.TestCase):
+    """format_table 是纯函数：不碰文件也能测空表、单行和列序。"""
+
+    def test_empty_and_none_render_placeholder(self):
+        for value in ([], None):
+            text = sig.format_table(value)
+            self.assertIn("配对显著性对比（差异 = test - base）", text)
+            self.assertIn("（没有候选行：至少给一个 --test）", text)
+            self.assertNotIn("n_pairs", text)
+            self.assertNotIn("注意：每个候选", text)
+        self.assertEqual(sig.format_table([]), sig.format_table(None))
+
+    def test_single_row_table(self):
+        summary = sig.summarize(
+            [("a", 10.0, 12.0), ("b", 20.0, 18.0), ("c", 5.0, 8.0)],
+            bootstrap=0)
+        text = sig.format_table([{"test": "only.jsonl", **summary}])
+        self.assertIn("候选=1", text)
+        header, rows = _parse_multi_table(text)
+        self.assertEqual(1, len(rows))
+        self.assertEqual(["only.jsonl", "ret", "3", "+1.0000", "-", "-",
+                          "66.7%", "1.000000", "indistinguishable"], rows[0])
+
+
+class SignificanceMultiBandUsageErrorTest(SignificanceTestCase):
+    """多候选的用法错误：缺文件、整份读不出数、base 读不出数，一律 rc 2。"""
+
+    def test_missing_candidate_file_returns_2(self):
+        base, better, _, _ = _write_bands(self)
+        code, out, err = self.run_main("--base", str(base),
+                                       "--test", str(better),
+                                       "--test", str(self.tmp / "nope.jsonl"))
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("无法读取 --test", err)
+
+    def test_unparseable_line_returns_2(self):
+        base, better, _, _ = _write_bands(self)
+        broken = self.tmp / "broken.jsonl"
+        broken.write_text("{not json\n", encoding="utf-8")
+        code, _, err = self.run_main("--base", str(base),
+                                     "--test", str(better),
+                                     "--test", str(broken))
+        self.assertEqual(2, code)
+        self.assertIn("broken.jsonl", err)
+        self.assertIn("没有可用读数", err)
+
+    def test_unreadable_base_returns_2(self):
+        _, better, _, _ = _write_bands(self)
+        code, _, err = self.run_main("--base", str(self.tmp / "nope.jsonl"),
+                                     "--test", str(better),
+                                     "--test", str(better))
+        self.assertEqual(2, code)
+        self.assertIn("无法读取 --base", err)
 
 
 if __name__ == "__main__":
