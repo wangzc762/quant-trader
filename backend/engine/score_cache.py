@@ -15,8 +15,10 @@ Mongo，下一次直接命中 —— 这是让「一小时一格」降到「几�
    冷跑结果；命中时口径不符就用 `rescore_signals` 就地重算分数。这样「跑一次
    冷缓存、之后所有权重变体都免费」成为可能，也不会把别人的分数当自己的。
 
-只缓存 `evaluable=True` 的结果：K 线不足的结果重算极便宜（一次取数就返回），
-存下来只会把库撑大、还会把「那一刻缺数据」固化成一天的结论。
+`evaluable=False` 的结果也缓存：一个 6 个月段里 20% 的 (代码, 日期) 是「K 线
+不足 35 根」这类确定性缺口，重算不便宜 —— 缺数据的标的会走联网回补，实测
+13,395 次未命中要多花 500 秒。缺口只随名单/快照变化，换了快照命名空间就变，
+所以存下来不会把「那一刻缺数据」固化进后续结论。
 
 默认关闭：`config["score_cache"]` 打开才算数，且必须是能连上库的环境；连不上
 就静默降级成「不缓存」（只 warning 一次），回测读数与关闭时逐位一致。
@@ -198,13 +200,17 @@ class ScoreCache:
     # ------------------------------------------------------------------ 写
     def put(self, code: str, date_str: str, result: dict | None,
             tag: str = DEFAULT_TAG) -> None:
-        """把刚算出来的结果排队；evaluable=False 的不存。
+        """把刚算出来的结果排队。
 
         `tag` 写明这份分数用的是哪套权重口径（`DEFAULT_TAG` = 全局配置口径）。
+
+        **`evaluable=False` 的结果也存**：一次回测里 20% 的 (代码, 日期) 落在
+        「K 线不足 35 根」这类确定性缺口上，每次都要重新跑 `evaluate_symbol`，
+        而它对缺数据的标的是要联网回补的 —— 实测一个 6 个月段 13,395 次 miss
+        就要多花 500 秒。缺数据不随时间改变（除了名单/快照本身变），存下来
+        不会让第二次跑出不同结论；真变了换的是 `bar_store.COLL` 命名空间。
         """
         if not self.enabled:
-            return
-        if isinstance(result, dict) and result.get("evaluable") is False:
             return
         payload = slim_result(result)
         if not payload:

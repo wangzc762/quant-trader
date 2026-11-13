@@ -144,13 +144,16 @@ class PutAndFlushTest(unittest.TestCase):
         self.assertEqual(len(coll.ops), 2)
         self.assertEqual(cache._pending, [])
 
-    def test_unevaluable_results_are_not_cached(self):
+    def test_unevaluable_results_are_cached_too(self):
+        """缺数据的格子也要存：重算会走联网回补，一个段能省几分钟。"""
         coll = FakeCollection()
         cache = sc.ScoreCache(enabled=True, namespace="ns", collection=coll)
         cache.put("600000", "2024-01-02",
                   {"score": 0.5, "evaluable": False, "data_gap": "bars"})
-        self.assertEqual(cache.flush(), 0)
-        self.assertEqual(coll.ops, [])
+        self.assertEqual(cache.flush(), 1)
+        payload = coll.ops[0]._doc["$set"]["payload"]
+        self.assertIs(payload["evaluable"], False)
+        self.assertEqual(payload["data_gap"], "bars")
 
     def test_slim_payload_drops_display_fields(self):
         payload = sc.slim_result(_payload())
