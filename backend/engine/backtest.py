@@ -740,7 +740,17 @@ class BacktestEngine:
         from backend.engine.qbot_strategies import prefetch_bars
         fetch_start = (datetime.strptime(self.start_date, "%Y-%m-%d") - timedelta(days=300)).strftime("%Y-%m-%d")
         # 预取一律拉到今天：避免把"截止回测结束日"的旧数据留在共享缓存里污染实盘路径
-        fetch_end = max(self.end_date, datetime.now().strftime("%Y-%m-%d"))
+        #
+        # 例外：只读 + 离线（实验口径）时拉到今天反而是错的 —— `_covers()` 会要求
+        # 帧的末日 >= end_slack，而冻结快照的末日是快照那天，于是"末日比今天早几天"
+        # 的标的全被判未覆盖、被 skip 掉。2026-11-13 实测：776 只池子里 382 只
+        # 数据完好（2022-09-01..2026-11-05、1010 根）却被判 missing，
+        # 离线口径因此只用了 394 只 —— 和在线口径（联网补齐 382 只）根本不是一个池子。
+        # 离线 + 只读不会往共享缓存写任何东西，所以这里不存在"污染实盘"的风险。
+        from backend.engine import qbot_strategies as _qs
+        offline_readonly = _qs.bars_offline() and not self.prefetch_write
+        fetch_end = (self.end_date if offline_readonly
+                     else max(self.end_date, datetime.now().strftime("%Y-%m-%d")))
         # prefetch_write=False 已在 __init__ 里解析成 self.prefetch_write：
         # 做参数对照时必须关掉写入，否则实验本身在改实验数据。
         # 预取统计要留下来：某只票这次没取到 K 线，下游只会当「数据不足」跳过，
