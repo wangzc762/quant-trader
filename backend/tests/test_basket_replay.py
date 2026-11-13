@@ -1577,5 +1577,396 @@ class BasketPickCliTest(unittest.TestCase):
         self.assertNotIn("pick", payload["result"])
 
 
+class BasketPlanLookupTest(unittest.TestCase):
+    """暴露计划的取点语义：最后一个 ≤ 当日的点、精确命中、晚开始回落投资。"""
+
+    POINTS = br._plan_points([("2024-02-01", 0.4), ("2024-03-01", 0.9)])
+
+    @staticmethod
+    def _flat(days: list[str], price: float = 1.0) -> dict:
+        return {code: {day: price for day in days}
+                for code in ("AAA", "BBB")}
+
+    def test_point_before_and_after_rebalance_date(self):
+        # 再平衡日落在两个点之间：用前一个点的比例，而不是后面那个。
+        self.assertEqual(br._plan_ratio(self.POINTS, "2024-02-15"), 0.4)
+        # 过了最后一个点之后一直沿用最后一个点（计划不会「过期」）。
+        self.assertEqual(br._plan_ratio(self.POINTS, "2024-06-30"), 0.9)
+
+    def test_exact_date_match_uses_that_point(self):
+        self.assertEqual(br._plan_ratio(self.POINTS, "2024-02-01"), 0.4)
+        self.assertEqual(br._plan_ratio(self.POINTS, "2024-03-01"), 0.9)
+
+    def test_plan_starting_later_falls_back_to_invest(self):
+        # 计划 2 月才开始：1 月的日期取不到点，回落到调用方给的投资比例。
+        points = br._plan_points([("2024-02-01", 0.4)])
+        self.assertEqual(br._plan_ratio(points, "2024-01-02", 0.3), 0.3)
+        self.assertEqual(br._plan_ratio(points, "2024-02-01", 0.3), 0.4)
+
+    def test_same_day_later_point_wins(self):
+        # 同一天给了两个点：后写的覆盖先写的（文档承诺的语义）。
+        points = br._plan_points([("2024-02-01", 0.4), ("2024-02-01", 0.7)])
+        self.assertEqual(br._plan_ratio(points, "2024-02-01"), 0.7)
+
+    def test_simulate_falls_back_to_invest_before_plan_starts(self):
+        days = ["2024-01-02", "2024-02-01"]
+        result = br.simulate(
+            self._flat(days), days, 1000.0, rebalance=["2024-02-01"],
+            exposure_plan=[("2024-02-01", 0.5)])
+        # 1 月建仓日没有计划点 -> 回落 invest=1.0 全仓（1000 花光）；
+        # 2 月再平衡日计划 0.5 -> 只投 500，留 500 现金。
+        self.assertEqual(result["cash_left"], 500.0)
+        self.assertEqual(result["trades"], 6)
+        self.assertEqual(result["exposure_mean"], 0.75)
+        self.assertEqual(result["exposure_min"], 0.5)
+        self.assertEqual(result["exposure_max"], 1.0)
+
+    def test_dict_shaped_plan_and_name(self):
+        days = ["2024-01-02"]
+        plan = {"name": "half-book", "points": [["2024-01-02", 0.5]]}
+        result = br.simulate(self._flat(days), days, 1000.0,
+                             exposure_plan=plan)
+        self.assertEqual(result["exposure_plan_name"], "half-book")
+        self.assertEqual(result["cash_left"], 500.0)
+        self.assertEqual(result["exposure_mean"], 0.5)
+        # 列表形状没有名字：名称只从 dict 的 "name" 来。
+        self.assertIsNone(br.simulate(
+            self._flat(days), days, 1000.0,
+            exposure_plan=[("2024-01-02", 0.5)])["exposure_plan_name"])
+
+
+class BasketPlanCashTest(unittest.TestCase):
+    """比例 0 的现金语义：清仓后不再买入，nav 与 trades 都要对得上。"""
+
+    DAYS = ["2024-01-02", "2024-02-01", "2024-03-01"]
+    REBALANCE = ["2024-02-01", "2024-03-01"]
+
+    @classmethod
+    def _flat(cls, days: list[str], price: float = 1.0) -> dict:
+        return {code: {day: price for day in days}
+                for code in ("AAA", "BBB")}
+
+    def test_zero_ratio_sells_everything_and_buys_nothing(self):
+        result = br.simulate(
+            self._flat(self.DAYS), self.DAYS, 1000.0,
+            rebalance=self.REBALANCE,
+            exposure_plan={"name": "cash-out",
+                           "points": [["2024-02-01", 0.0]]})
+        # 1 月全仓买入（2 笔），2 月清仓（2 笔卖出）、比例 0 不再买，3 月空仓。
+        self.assertEqual(result["trades"], 4)
+        self.assertEqual(result["cash_left"], 1000.0)
+        self.assertEqual([value for _, value in result["nav"]],
+                         [1000.0, 1000.0, 1000.0])
+        # 用到的比例是 [1.0, 0.0, 0.0]（计划从 2 月起一直生效）。
+        self.assertEqual(result["exposure_mean"], 0.33333333)
+        self.assertEqual(result["exposure_min"], 0.0)
+        self.assertEqual(result["exposure_plan_name"], "cash-out")
+
+    def test_ratio_zero_on_build_day_keeps_cash(self):
+        single = ["2024-01-02"]
+        result = br.simulate(self._flat(single), single, 1000.0,
+                             exposure_plan=[("2024-01-02", 0.0)])
+        self.assertEqual(result["trades"], 0)
+        self.assertEqual(result["cash_left"], 1000.0)
+        self.assertEqual(result["nav"], [("2024-01-02", 1000.0)])
+        self.assertEqual(result["exposure_mean"], 0.0)
+        self.assertEqual(br._exposure_header(result["exposure_mean"],
+                                             result["exposure_min"],
+                                             result["exposure_max"]),
+                         "plan regime (mean 0.00, min 0.00, max 0.00)")
+
+    def test_mean_min_max_over_used_ratios(self):
+        days = ["2024-01-02", "2024-02-01"]
+        result = br.simulate(
+            self._flat(days), days, 1000.0, rebalance=["2024-02-01"],
+            exposure_plan=[("2024-02-01", 0.5)])
+        # 用到的比例 [1.0, 0.5]：均值 0.75，极值 0.5 / 1.0。
+        self.assertEqual(result["exposure_mean"], 0.75)
+        self.assertEqual(result["exposure_min"], 0.5)
+        self.assertEqual(result["exposure_max"], 1.0)
+        report = br.format_report(result, None)
+        self.assertTrue(report.startswith(
+            "plan regime (mean 0.75, min 0.50, max 1.00)"))
+
+
+class BasketPlanNormalizeTest(unittest.TestCase):
+    """归一化：坏点跳过、比例夹到 [0, 1]、空计划等同没有计划。"""
+
+    def test_bad_points_are_skipped_and_ratios_clamped(self):
+        raw = [
+            ("2024-01-05", 1.7),     # 上界外 -> 夹到 1.0
+            ("2024-01-03", -0.2),    # 下界外 -> 夹到 0.0
+            ("2024-01-04", "0.25"),  # 数字字符串可用
+            ("2024/01/06", 0.5),     # 非 ISO 日期 -> 跳过
+            ("2024-01-07", float("nan")),
+            ("2024-01-08", None),
+            ("2024-01-09", "abc"),
+            ("2024-01-10", True),    # bool 不算数字
+            ("2024-01-11",),         # 只有一个元素
+        ]
+        self.assertEqual(br._plan_points(raw),
+                         [("2024-01-03", 0.0), ("2024-01-04", 0.25),
+                          ("2024-01-05", 1.0)])
+
+    def test_no_usable_points_is_no_plan(self):
+        for raw in (None, [], {}, {"name": "x"}, "junk",
+                    [["bad", 0.5]], [("2024-01-02", "abc")]):
+            with self.subTest(plan=raw):
+                self.assertEqual(br._plan_points(raw), [])
+        prices = {"AAA": {"2024-01-02": 1.0}}
+        plain = br.simulate(prices, ["2024-01-02"], 1000.0)
+        broken = br.simulate(prices, ["2024-01-02"], 1000.0,
+                             exposure_plan={"name": "broken", "points": []})
+        # 空计划严格等价于旧路径：连 name 都不回显。
+        self.assertEqual(broken["trades"], plain["trades"])
+        self.assertEqual(broken["cash_left"], plain["cash_left"])
+        self.assertIsNone(broken["exposure_plan_name"])
+        self.assertIsNone(broken["exposure_mean"])
+
+    def test_name_requires_dict_shape(self):
+        self.assertIsNone(br._exposure_plan_name([("2024-01-02", 0.5)]))
+        self.assertIsNone(br._exposure_plan_name({"name": "   "}))
+        self.assertIsNone(br._exposure_plan_name({"name": None}))
+        self.assertEqual(br._exposure_plan_name({"name": " booked "}),
+                         "booked")
+
+    def test_default_result_exposes_none_stats(self):
+        result = br.simulate({"AAA": {"2024-01-02": 1.0}}, ["2024-01-02"],
+                             1000.0)
+        for key in ("exposure_plan_name", "exposure_mean",
+                    "exposure_min", "exposure_max"):
+            self.assertIn(key, result)
+            self.assertIsNone(result[key])
+
+
+class BasketPlanReportTest(unittest.TestCase):
+    """报表：有计划才多一行 `plan regime (...)`，默认文本逐字节不变。"""
+
+    RESULT = {"ret": 10.0, "dd": 5.0, "calmar": 2.0, "trades": 4,
+              "cash_left": 100.0}
+    BORDER = "+------------+------------+"
+    EXPECTED = "\n".join([
+        BORDER,
+        "| metric     | actual     |",
+        BORDER,
+        "| ret        |    +10.00% |",
+        "| dd         |     +5.00% |",
+        "| calmar     |     +2.000 |",
+        "| trades     |          4 |",
+        "| cash_left  |     100.00 |",
+        BORDER,
+    ])
+
+    def test_header_only_when_plan_used(self):
+        plain = br.format_report(dict(self.RESULT), None)
+        self.assertNotIn("plan regime", plain)
+        planned = dict(self.RESULT, exposure_mean=0.72, exposure_min=0.35,
+                       exposure_max=1.0)
+        text = br.format_report(planned, None)
+        self.assertTrue(text.startswith(
+            "plan regime (mean 0.72, min 0.35, max 1.00)"))
+        # 摘要行在表格上方，表格本体不变。
+        self.assertIn(self.BORDER, text)
+        self.assertTrue(text.endswith(self.EXPECTED))
+
+    def test_missing_min_max_lists_available_parts(self):
+        self.assertEqual(br._exposure_header(0.5), "plan regime (mean 0.50)")
+        self.assertEqual(br._exposure_header(0.5, 0.25),
+                         "plan regime (mean 0.50, min 0.25)")
+        self.assertEqual(br._exposure_header(None), "")
+
+    def test_default_report_text_is_byte_identical(self):
+        # 旧结果 dict（没有 exposure_* 键）必须逐字节等于旧文本。
+        self.assertEqual(br.format_report(dict(self.RESULT), None),
+                         self.EXPECTED)
+        # 新结果 dict 带 exposure_*=None：同样逐字节相同，且不加 plan 行。
+        with_none = dict(self.RESULT, exposure_plan_name=None,
+                         exposure_mean=None, exposure_min=None,
+                         exposure_max=None)
+        self.assertEqual(br.format_report(with_none, None), self.EXPECTED)
+
+    def test_segment_report_shows_plan_header(self):
+        records = [{"label": "2024-01-01_2024-02-01", "ret": 1.0, "dd": 0.0,
+                    "calmar": None, "trades": 2, "cash_left": 0.0,
+                    "names": 2}]
+        self.assertNotIn("plan regime", br.format_segments(records))
+        text = br.format_segments(records, exposure_mean=0.72,
+                                  exposure_min=0.35, exposure_max=1.0)
+        self.assertTrue(text.startswith(
+            "plan regime (mean 0.72, min 0.35, max 1.00)"))
+        self.assertIn("| label", text)
+
+
+class BasketPlanCliTest(unittest.TestCase):
+    """CLI 的 `--exposure-plan`：文件错误 rc 2、计划优先、JSON 与分段表头。"""
+
+    DATES = ["2024-01-02"]
+
+    @staticmethod
+    def _codes_file(directory: str) -> str:
+        path = os.path.join(directory, "codes.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("AAA\nBBB\nCCC\n")
+        return path
+
+    @staticmethod
+    def _plan_file(directory: str, payload) -> str:
+        path = os.path.join(directory, "plan.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            if isinstance(payload, str):
+                handle.write(payload)
+            else:
+                json.dump(payload, handle)
+        return path
+
+    @staticmethod
+    def _flat(price: float, dates: list[str]) -> dict:
+        return {code: {day: price for day in dates}
+                for code in ("AAA", "BBB", "CCC")}
+
+    def _run(self, extra: list[str], *, prices: dict | None = None,
+             dates: list[str] | None = None, start: str | None = None,
+             end: str | None = None, json_path: str | None = None,
+             codes: str | None = None):
+        dates = dates if dates is not None else list(self.DATES)
+        start = dates[0] if start is None else start
+        end = dates[-1] if end is None else end
+        prices = prices if prices is not None \
+            else self._flat(3.0, dates)
+        out, err = io.StringIO(), io.StringIO()
+        tmp = None
+        if codes is None:
+            tmp = tempfile.TemporaryDirectory()
+            codes = self._codes_file(tmp.name)
+        try:
+            argv = ["--codes-file", codes, "--start", start,
+                    "--end", end] + extra
+            if json_path is not None:
+                argv += ["--json", json_path]
+            with mock.patch.object(br, "_load_prices", return_value=prices), \
+                    mock.patch.object(br, "_load_calendar",
+                                      return_value=dates), \
+                    mock.patch.object(br, "_theoretical",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = br.main(argv)
+        finally:
+            if tmp is not None:
+                tmp.cleanup()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_plan_file_returns_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "nope.json")
+            rc, out, err = self._run(["--exposure-plan", missing])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("usage", err.lower())
+        self.assertIn("--exposure-plan", err)
+
+    def test_malformed_json_returns_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = self._plan_file(tmp, "{not json")
+            rc, out, err = self._run(["--exposure-plan", broken])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("usage", err.lower())
+        self.assertIn("JSON", err)
+
+    def test_plan_without_points_returns_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = self._plan_file(tmp, {"name": "x", "points": []})
+            rc, _, err = self._run(["--exposure-plan", empty])
+        self.assertEqual(rc, 2)
+        self.assertIn("usage", err.lower())
+        self.assertIn("--exposure-plan", err)
+
+    def test_plan_wins_over_invest_and_warns_once(self):
+        prices = self._flat(1.0, list(self.DATES))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan_file(
+                tmp, {"name": "half", "points": [["2024-01-02", 0.2]]})
+            rc, out, err = self._run(
+                ["--cash", "1000", "--exposure-plan", plan,
+                 "--invest", "0.5"], prices=prices)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("plan regime (mean 0.20, min 0.20, max 0.20)", out)
+        # 计划 0.2 胜出（若 --invest 0.5 生效会留下 500 现金）。
+        self.assertIn("cash left: 800.00", out)
+        self.assertEqual(err.count("warning:"), 1)
+        self.assertIn("--exposure-plan", err)
+
+    def test_no_warning_with_default_invest(self):
+        prices = self._flat(1.0, list(self.DATES))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan_file(tmp, [["2024-01-02", 0.5]])
+            rc, out, err = self._run(["--cash", "1000",
+                                      "--exposure-plan", plan],
+                                     prices=prices)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn("cash left: 500.00", out)
+
+    def test_json_params_only_when_plan_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codes = self._codes_file(tmp)
+            plan = self._plan_file(
+                tmp, {"name": "half", "points": [["2024-01-02", 0.2]]})
+            with_path = os.path.join(tmp, "with.json")
+            plain_path = os.path.join(tmp, "plain.json")
+            rc, _, err = self._run(["--cash", "1000",
+                                    "--exposure-plan", plan],
+                                   json_path=with_path, codes=codes)
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self._run(["--cash", "1000"], json_path=plain_path,
+                                   codes=codes)
+            self.assertEqual(rc, 0, err)
+            with open(with_path, "r", encoding="utf-8") as handle:
+                with_plan = json.load(handle)
+            with open(plain_path, "r", encoding="utf-8") as handle:
+                plain = json.load(handle)
+        self.assertEqual(with_plan["params"]["plan"], "half")
+        self.assertEqual(with_plan["params"]["exposure_mean"], 0.2)
+        for key in ("exposure_plan_name", "exposure_mean", "exposure_min",
+                    "exposure_max"):
+            self.assertNotIn(key, with_plan["result"])
+            self.assertNotIn(key, plain["result"])
+        self.assertNotIn("plan", plain["params"])
+        self.assertNotIn("exposure_mean", plain["params"])
+
+    def test_plan_with_costs_and_random_pick(self):
+        prices = self._flat(1.0, list(self.DATES))
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan_file(
+                tmp, {"name": "half", "points": [["2024-01-02", 0.5]]})
+            rc, out, err = self._run(
+                ["--cash", "1000", "--exposure-plan", plan,
+                 "--cost-bps", "3", "--pick", "random", "--seed", "101"],
+                prices=prices)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        # 三行摘要叠加，计划在最上面（与现有 cost / pick 摘要的顺序一致）。
+        self.assertTrue(out.startswith(
+            "plan regime (mean 0.50, min 0.50, max 0.50)"))
+        self.assertIn("cost 3bp", out)
+        self.assertIn("pick random seed=101", out)
+        self.assertIn("cash left: 599.88", out)
+
+    def test_segment_mode_keeps_plan_header(self):
+        dates = ["2024-01-02", "2024-04-02"]
+        prices = self._flat(1.0, dates)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self._plan_file(
+                tmp, {"name": "half", "points": [["2024-01-01", 0.5]]})
+            rc, out, err = self._run(
+                ["--segment-months", "3", "--step-months", "1",
+                 "--exposure-plan", plan],
+                prices=prices, dates=dates)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("plan regime (mean 0.50, min 0.50, max 0.50)", out)
+        self.assertIn("segments: 2", out)
+
+
 if __name__ == "__main__":
     unittest.main()

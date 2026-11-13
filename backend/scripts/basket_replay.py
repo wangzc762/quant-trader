@@ -45,6 +45,24 @@
 - 报表在非默认时于表头上方多一行，例如 `invest 0.80 (exhaust off)`；默认
   仍然一个字节都不多。`--json` 的 `params` 也只在非默认时记这两个键。
 
+暴露计划（`--exposure-plan`）
+-----------------------------
+- 可选的「按再平衡日切换目标投入比例」：计划是一串 `(YYYY-MM-DD, 比例)` 点，
+  每个再平衡日取**最后一个日期 ≤ 当日**的点；计划还没开始（所有点都更晚）时
+  回落 `invest`。日期只认 `YYYY-MM-DD`，比例夹到 `[0, 1]`。
+- 比例 `0` 表示「这次再平衡全换现金」：先清仓（`trades` 记卖出笔数），再一股
+  都不买。比例 `1` 与默认全仓同口径。
+- 归一化很宽容：非数值 / `NaN` / `None` / 非法日期的点直接跳过，比例越界的
+  夹住；一个合法点都没有的计划等同于没给计划（不抛异常）。
+- `simulate` 的结果多出 `exposure_plan_name` / `exposure_mean` /
+  `exposure_min` / `exposure_max`（没计划时全是 `None`）：均值与极值只统计
+  **真的用到的再平衡日比例**（回落值也算），没有再平衡日时仍是 `None`。
+- 报表在有计划时于表头上方多一行 `plan regime (mean 0.72, min 0.35, max 1.00)`；
+  默认一个字节都不多。`--json` 的 `params` 也只在有计划时记 `plan` 与
+  `exposure_mean`，这组字段不进 `result`（默认 JSON 因此逐字节不变）。
+- 与 `--invest` 同时给出时**计划优先**：`--invest` 只在计划开始之前兜底；
+  `--invest != 1.0` 时向 stderr 打一行 warning。
+
 分段回放（`--segment-months` / `--step-months` / `--out`）
 ---------------------------------------------------------
 - 切窗口径与 `backend.scripts.backtest_walk_forward.generate_segments` 一致：
@@ -67,13 +85,16 @@
         --codes-file codes.txt --start 2023-11-01 --end 2024-10-31 \\
         --cash 5600 --invest 0.8 --no-exhaust
     .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
+        --codes-file codes.txt --start 2023-11-01 --end 2024-10-31 \\
+        --cash 5600 --exposure-plan plan.json --cost-bps 3 --slippage-bps 10
+    .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
         --codes-file codes.txt --start 2023-01-01 --end 2026-11-01 \\
         --segment-months 3 --step-months 1 --cost-bps 3 --slippage-bps 10 \\
         --out segments.jsonl
     .venv\\Scripts\\python.exe -m backend.scripts.basket_replay --help
 
-退出码：0 正常；2 参数 / 代码清单错误（含分段区间里一个可用窗口都没有）；
-1 行情数据缺失 / 输出文件写不了。
+退出码：0 正常；2 参数 / 代码清单 / 暴露计划文件错误（含分段区间里一个可用
+窗口都没有）；1 行情数据缺失 / 输出文件写不了。
 """
 from __future__ import annotations
 
@@ -200,6 +221,100 @@ def _is_iso_date(value) -> bool:
     except (TypeError, ValueError):
         return False
     return True
+
+
+def _plan_ratio_value(value) -> float | None:
+    """暴露计划里的单个目标比例：非法 / `None` / `NaN` / `bool` 返回 None。
+
+    与 `_invest_ratio` 有两处关键区别：一是这里**允许 0**（0 = 这次再平衡全
+    换现金），二是非法值返回 None 表示「这个点跳过」，而不是回落成 1.0——
+    计划里写错一行不该把整段回放悄悄改成满仓。`bool` 不算数字，否则
+    `True` 会被当成 1.0。
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return min(1.0, max(0.0, number))
+
+
+def _plan_points(value) -> list[tuple[str, float]]:
+    """把暴露计划归一到按日期升序的 `[(YYYY-MM-DD, 比例), ...]`。
+
+    接受三种形状：`None`、`[(date, ratio), ...]`、`{"name": str, "points": [...]}`
+    （`simulate` 的 `exposure_plan` 与 `--exposure-plan` 的 JSON 同源）。坏点
+    （不是二元组、日期不是 `YYYY-MM-DD`、比例非数值 / NaN / None）一律跳过；
+    同一天给多个点时保持原顺序，查找取「最后一个日期 ≤ 当日」的点，因此后写
+    的覆盖先写的。一个合法点都没有时返回空列表，调用方按「没给计划」处理。
+    """
+    if value is None:
+        return []
+    raw = value.get("points") if isinstance(value, dict) else value
+    if not isinstance(raw, (list, tuple)):
+        return []
+    points: list[tuple[str, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        day = _date_key(item[0])
+        if not _is_iso_date(day):
+            continue
+        ratio = _plan_ratio_value(item[1])
+        if ratio is None:
+            continue
+        points.append((day, ratio))
+    # `sort` 是稳定的：同一天的多个点保持输入顺序，查找时取最后一个即可覆盖。
+    points.sort(key=lambda pair: pair[0])
+    return points
+
+
+def _exposure_plan_name(value) -> str | None:
+    """计划名：只有 `{"name": ...}` 形状才有；空串 / 非字符串统一成 None。"""
+    if not isinstance(value, dict):
+        return None
+    name = value.get("name")
+    if name is None:
+        return None
+    text = str(name).strip()
+    return text or None
+
+
+def _plan_ratio(points: list[tuple[str, float]], day,
+                fallback: float = DEFAULT_INVEST) -> float:
+    """该再平衡日生效的目标比例：最后一个 `日期 <= day` 的点，没有就用 `fallback`。
+
+    `points` 必须已由 `_plan_points` 归一（按日期升序、比例已夹到 [0, 1]）；
+    计划比回放开始得晚时（所有点都更晚）走 `fallback`，即旧的 `invest` 口径。
+    """
+    key = _date_key(day)
+    chosen: float | None = None
+    for when, ratio in points:
+        if when > key:
+            break  # 升序：后面的点只会更晚
+        chosen = ratio
+    return fallback if chosen is None else chosen
+
+
+def _exposure_stats(ratios) -> tuple[float | None, float | None, float | None]:
+    """把「实际用到的比例」收成 `(均值, 最小, 最大)`；一个都没有时全 None。
+
+    均值按 `ret` / `dd` 的口径 round 到 8 位，报表与 JSON 因此可复现。极值也
+    一起返回：报表的 `plan regime (...)` 行要打印 min / max，而 `format_report`
+    只拿得到结果 dict，所以三个统计量都在 `simulate` 里算好带出来。
+    """
+    values: list[float] = []
+    for item in ratios or ():
+        number = _finite_or_none(item)
+        if number is not None:
+            values.append(number)
+    if not values:
+        return None, None, None
+    mean = round(sum(values) / len(values), 8)
+    return mean, round(min(values), 8), round(max(values), 8)
 
 
 # ── 纯函数 ────────────────────────────────────────────────────────────────
@@ -472,7 +587,8 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
              invest: float = DEFAULT_INVEST,
              exhaust: bool = True,
              pick: str = DEFAULT_PICK,
-             seed: int | None = None) -> dict:
+             seed: int | None = None,
+             exposure_plan=None) -> dict:
     """按日盯市回放整手持仓。
 
     参数
@@ -493,6 +609,8 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     pick           : 挑标的口径（透传给 `allocate`）：`order` 取代码序前 N，
                      `random` 用 `seed` + 当日日期做确定性抽样。
     seed           : `pick="random"` 的随机种子；`None` 时回落 `order`。
+    exposure_plan  : 可选的暴露计划（默认 `None` = 关）：`[(日期, 比例), ...]` 或
+                     `{"name": str, "points": [...]}`，见下面的「暴露计划」小节。
 
     成本参数都是仅关键字参数，非法 / 负数按 0 处理。默认 `0.0` 时走
     `has_costs is False` 分支，逐日现金流与未加成本时**完全同一个算式**，
@@ -510,15 +628,29 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     - `trades` 仍是**委托笔数**：清仓时每只持仓计 1 笔卖出，实际成交的每只
       买入计 1 笔；因为买不起而跳过的标的不计。
 
+    暴露计划
+    --------
+    - 每个再平衡日（含首个建仓日）的目标比例取计划里**最后一个日期 ≤ 当日**的
+      点；计划还没开始（所有点都更晚）时回落 `invest`；
+    - 比例 0 表示「这次再平衡全换现金」：先清仓，再一股都不买。不能直接把 0
+      交给 `allocate`——`_invest_ratio` 会把 0 归一回 1.0（见其 docstring）；
+    - 归一化宽容：坏点跳过、比例夹到 [0, 1]；一个合法点都没有时按「没给计划」
+      处理（等价于旧路径），因此计划文件写坏也不会改掉回放口径；
+    - `exposure_*` 只统计**实际用到**的比例：没有再平衡日 / 没计划时都是 None。
+
     返回
     ----
     `{"nav": [(date, value)], "ret": %, "dd": %, "calmar": ratio|None,
       "trades": int, "cash_left": float, "invest": float, "exhaust": bool,
-      "pick": str, "seed": int | None}`
+      "pick": str, "seed": int | None, "exposure_plan_name": str | None,
+      "exposure_mean": float | None, "exposure_min": float | None,
+      "exposure_max": float | None}`
 
     `invest` 是**实际使用**的比例（非法值已回落成 1.0），`exhaust` 是规范化
     后的布尔值。`trades` 记委托笔数：清仓时每只持仓计 1 笔卖出，重建时每只
-    买入计 1 笔买入；同一只代码在再平衡日先卖后买会各计 1 笔。
+    买入计 1 笔买入；同一只代码在再平衡日先卖后买会各计 1 笔。没有计划时
+    `exposure_*` 恒为 None——默认路径只是结果多了这几个空键，算术、舍入与
+    返回的其他键都在原来那一个算式里，逐位一致。
     """
     cash_value = _positive_float(cash)
     if cash_value is None:
@@ -534,6 +666,11 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     if pick_value == "random" and seed is None:
         # 没有种子就没有可复现的随机，回落旧行为（按代码序取前 N）。
         pick_value = DEFAULT_PICK
+
+    # 暴露计划：归一成升序点位。一个合法点都没有时按「没给计划」处理（连 name
+    # 也丢掉），因此 plan_points 为空就严格等价于旧路径。
+    plan_points = _plan_points(exposure_plan)
+    plan_name = _exposure_plan_name(exposure_plan) if plan_points else None
 
     buy_multiplier, sell_multiplier, fee_rate = cost_rates(cost_bps,
                                                            slippage_bps)
@@ -563,6 +700,7 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     cash_left = cash_value
     trades = 0
     nav: list[tuple[str, float]] = []
+    used_ratios: list[float] = []  # 计划实际生效的再平衡日比例（无计划时为空）
     cursors = {code: 0 for code in series}
     last_prices: dict[str, float | None] = {code: None for code in series}
 
@@ -599,14 +737,24 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
             holdings = {}
 
             # 后买：同样的现金按等权整手规则重建；invest<1 时只动可投额度。
+            # 有计划时这一天的目标比例换成计划值（0 = 清仓后不再买入）。
+            day_invest = (_plan_ratio(plan_points, day, invest_value)
+                          if plan_points else invest_value)
+            if plan_points:
+                used_ratios.append(day_invest)
             # invest=1.0 时 budget_left 与 cash_left 同一个值（不做乘法），
             # 下面的判定与扣减因此与加 invest 之前逐位一致。
-            budget_left = (cash_left if invest_value == 1.0
-                           else cash_left * invest_value)
-            allocation = allocate(cash_left, marks, lot_value, max_names,
-                                  invest=invest_value, exhaust=exhaust_flag,
-                                  pick=pick_value, seed=seed,
-                                  pick_key=day)
+            budget_left = (cash_left if day_invest == 1.0
+                           else cash_left * day_invest)
+            if day_invest > 0.0:
+                allocation = allocate(cash_left, marks, lot_value, max_names,
+                                      invest=day_invest, exhaust=exhaust_flag,
+                                      pick=pick_value, seed=seed,
+                                      pick_key=day)
+            else:
+                # 比例 0 不能交给 `allocate`：`_invest_ratio(0.0)` 会归一回
+                # 1.0，把「全换现金」变成满仓买入。
+                allocation = {}
             for code, quantity in allocation.items():
                 if quantity <= 0:
                     continue
@@ -657,6 +805,7 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     ret = round(ret, 8)
     dd = round(dd, 8)
     calmar = round(ret / dd, 8) if dd > 0 else None
+    exposure_mean, exposure_min, exposure_max = _exposure_stats(used_ratios)
     return {
         "nav": nav,
         "ret": ret,
@@ -668,6 +817,10 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
         "exhaust": exhaust_flag,
         "pick": pick_value,
         "seed": seed,
+        "exposure_plan_name": plan_name,
+        "exposure_mean": exposure_mean,
+        "exposure_min": exposure_min,
+        "exposure_max": exposure_max,
     }
 
 
@@ -893,6 +1046,27 @@ def _pick_header(pick=DEFAULT_PICK, seed: int | None = None) -> str:
     return f"pick {pick_value} seed={seed}"
 
 
+def _exposure_header(exposure_mean=None, exposure_min=None,
+                     exposure_max=None) -> str:
+    """暴露计划的一行摘要，例如 `plan regime (mean 0.72, min 0.35, max 1.00)`。
+
+    `exposure_mean` 为 None（没计划 / 没有再平衡日）时返回**空串**：默认报表
+    因此逐字节不变。min / max 缺失时只列算得出来的项，不会打出 `-`；均值按
+    两位小数，与 `invest` 摘要同一口径。
+    """
+    mean = _finite_or_none(exposure_mean)
+    if mean is None:
+        return ""
+    parts = [f"mean {mean:.2f}"]
+    low = _finite_or_none(exposure_min)
+    if low is not None:
+        parts.append(f"min {low:.2f}")
+    high = _finite_or_none(exposure_max)
+    if high is not None:
+        parts.append(f"max {high:.2f}")
+    return "plan regime (" + ", ".join(parts) + ")"
+
+
 def _prepend_header(table: str, header: str) -> str:
     """把摘要行放到表格上方；比表格窄时右补空格，保持「所有行等宽」。
 
@@ -913,7 +1087,10 @@ def format_report(result: dict, theoretical: dict | None, *,
                   invest: float | None = None,
                   exhaust: bool | None = None,
                   pick: str | None = None,
-                  seed: int | None = None) -> str:
+                  seed: int | None = None,
+                  exposure_mean: float | None = None,
+                  exposure_min: float | None = None,
+                  exposure_max: float | None = None) -> str:
     """把回放结果排成定宽 ASCII 表；有理论值时并排列出实际值与差额。
 
     理论值口径来自 `pool_buy_hold_detail`（`ret` / `dd`，百分数）；它没有
@@ -923,6 +1100,9 @@ def format_report(result: dict, theoretical: dict | None, *,
     `exhaust` 同理（`invest 0.80 (exhaust off)`）。全默认时不加任何摘要行，
     返回与加这些参数之前逐字节相同的表格。`invest` / `exhaust` 传 None 时
     回落到 `result` 里的同名字段（`simulate` 会写回实际使用的值）。
+    `exposure_mean` / `exposure_min` / `exposure_max` 也一样：None 时回落到
+    `result` 里的 `exposure_*`，只有计划真的生效时才会多出
+    `plan regime (mean ..., min ..., max ...)` 这一行。
     """
     result = result if isinstance(result, dict) else {}
     theory = theoretical if isinstance(theoretical, dict) else None
@@ -935,6 +1115,12 @@ def format_report(result: dict, theoretical: dict | None, *,
         pick = result.get("pick", DEFAULT_PICK)
     if seed is None:
         seed = result.get("seed")
+    if exposure_mean is None:
+        exposure_mean = result.get("exposure_mean")
+    if exposure_min is None:
+        exposure_min = result.get("exposure_min")
+    if exposure_max is None:
+        exposure_max = result.get("exposure_max")
 
     actual_ret = _finite_or_none(result.get("ret"))
     actual_dd = _finite_or_none(result.get("dd"))
@@ -980,6 +1166,7 @@ def format_report(result: dict, theoretical: dict | None, *,
     lines.append(border)
     table = "\n".join(lines)
     header = "\n".join(part for part in (
+        _exposure_header(exposure_mean, exposure_min, exposure_max),
         _cost_header(cost_bps, slippage_bps),
         _invest_header(invest, exhaust),
         _pick_header(pick, seed),
@@ -1018,11 +1205,15 @@ def format_segments(records: list[dict], *, cost_bps: float = 0.0,
                     invest: float | None = None,
                     exhaust: bool | None = None,
                     pick: str | None = None,
-                    seed: int | None = None) -> str:
+                    seed: int | None = None,
+                    exposure_mean: float | None = None,
+                    exposure_min: float | None = None,
+                    exposure_max: float | None = None) -> str:
     """把分段结果排成定宽 ASCII 表；成本 / 仓位非默认时表头上方多摘要行。
 
     `invest` / `exhaust` 传 None 时按默认（1.0 / True）处理：分段记录里不带
-    仓位字段，摘要由调用方（`_run_segmented`）显式传进来。
+    仓位字段，摘要由调用方（`_run_segmented`）显式传进来。暴露计划同理：
+    `exposure_*` 全 None 时不加行，有计划时多一行 `plan regime (...)`。
     """
     rows: list[tuple[str, ...]] = []
     for record in records or ():
@@ -1054,6 +1245,7 @@ def format_segments(records: list[dict], *, cost_bps: float = 0.0,
     lines.append(border)
     table = "\n".join(lines)
     header = "\n".join(part for part in (
+        _exposure_header(exposure_mean, exposure_min, exposure_max),
         _cost_header(cost_bps, slippage_bps),
         _invest_header(DEFAULT_INVEST if invest is None else invest,
                        True if exhaust is None else exhaust),
@@ -1085,6 +1277,36 @@ def _read_codes(path: str) -> list[str]:
             seen.add(text)
             codes.append(text)
     return codes
+
+
+def _load_exposure_plan(path) -> dict:
+    """读 `--exposure-plan` 的 JSON：`{"name": str, "points": [[date, ratio], ...]}`。
+
+    返回 `{"name": str | None, "points": [...]}`，点位已由 `_plan_points` 归一
+    （升序、坏点已跳过、比例已夹到 [0, 1]）。文件读不了 / JSON 坏了 / 一个合法
+    点位都没有都抛 `ValueError`（中文消息），由 `_validate_args` 翻成
+    `parser.error` -> rc 2：坏计划宁可当场报错，也不要静默跑成满仓。
+    """
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            payload = json.load(handle)
+    except OSError as exc:
+        raise ValueError(f"读不了 --exposure-plan 文件 {path}：{exc}") from None
+    except ValueError as exc:
+        # json.JSONDecodeError / UnicodeDecodeError 都是 ValueError 的子类。
+        raise ValueError(
+            f"--exposure-plan 不是合法 JSON（{path}）：{exc}") from None
+
+    if not isinstance(payload, (dict, list)):
+        raise ValueError(
+            "--exposure-plan 需要 {\"name\": ..., \"points\": [...]} 或点位数组"
+            f"（{path}）")
+    points = _plan_points(payload)
+    if not points:
+        raise ValueError(
+            f"--exposure-plan 里没有一个可用点位（{path}）：points 需要 "
+            "[[\"YYYY-MM-DD\", 0~1 的比例], ...]")
+    return {"name": _exposure_plan_name(payload), "points": points}
 
 
 def _rows_from_bars(bars) -> list:
@@ -1241,6 +1463,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-exhaust", dest="exhaust", action="store_false",
                         default=True,
                         help="余数不再补整手，留着当现金（默认会把余数补完）")
+    parser.add_argument("--exposure-plan", dest="exposure_plan", default=None,
+                        help="暴露计划 JSON：{\"name\": str, \"points\": "
+                             "[[\"YYYY-MM-DD\", 0.72], ...]}；每个再平衡日取"
+                             "最后一个日期 ≤ 当日的比例，0 = 全换现金")
     parser.add_argument("--pick", dest="pick", choices=PICK_MODES,
                         default=DEFAULT_PICK,
                         help="从池子里挑哪 N 只：order=按代码序取前 N（默认），"
@@ -1278,6 +1504,16 @@ def _validate_args(parser: argparse.ArgumentParser,
             parser.error(f"{flag} 必须是非负数（0 = 不计成本）")
     if not math.isfinite(args.invest) or not 0 < args.invest <= 1:
         parser.error("--invest 必须是 (0, 1] 内的有限数")
+    if args.exposure_plan:
+        try:
+            args.exposure_plan_data = _load_exposure_plan(args.exposure_plan)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.invest != DEFAULT_INVEST:
+            # 计划优先：--invest 只在计划开始之前兜底。两者允许共存，但非默认
+            # 的 --invest 多半不是本意，因此在 stderr 明确提示一次。
+            print(f"warning: --exposure-plan 与 --invest {args.invest:g} "
+                  "同时给出；计划优先，--invest 只作兜底", file=sys.stderr)
     if _pick_mode(args.pick) == "random" and args.seed is None:
         parser.error("--pick random 必须同时给 --seed（否则结果不可复现）")
     if args.segment_months < 0 or args.step_months < 0:
@@ -1312,6 +1548,9 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
 
     # 先把「窗口 → 窗口内交易日」算完：既能在建文件之前就判定有没有可用段，
     # 也能让空窗口的 warning 在写盘之前全部落 stderr。
+    plan = getattr(args, "exposure_plan_data", None)
+    plan_points = _plan_points(plan)
+    plan_ratios: list[float] = []  # 表头摘要用：各段再平衡日实际生效的比例
     planned: list[tuple[dict, list[str]]] = []
     for segment in segments:
         window = [day for day in dates
@@ -1342,12 +1581,18 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
                 rebalance = rebalance_dates(_monthly_first_days(window))
                 if window[0] not in rebalance:
                     rebalance.insert(0, window[0])
+            if plan_points:
+                # 与 `simulate` 同口径：窗口首日也是再平衡日（--once 时只有它）。
+                plan_ratios.extend(
+                    _plan_ratio(plan_points, day, _invest_ratio(args.invest))
+                    for day in sorted({window[0], *rebalance}))
             result = simulate(
                 prices, window, args.cash, lot=args.lot,
                 rebalance=rebalance, max_names=args.max_names,
                 cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
                 invest=args.invest, exhaust=args.exhaust,
                 pick=args.pick, seed=args.seed,
+                exposure_plan=plan,
             )
             names = segment_names(prices, window[0], args.cash, args.lot,
                                   args.max_names)
@@ -1362,10 +1607,14 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
         if handle is not None:
             handle.close()
 
+    exposure_mean, exposure_min, exposure_max = _exposure_stats(plan_ratios)
     print(format_segments(records, cost_bps=args.cost_bps,
                           slippage_bps=args.slippage_bps,
                           invest=args.invest, exhaust=args.exhaust,
-                          pick=args.pick, seed=args.seed))
+                          pick=args.pick, seed=args.seed,
+                          exposure_mean=exposure_mean,
+                          exposure_min=exposure_min,
+                          exposure_max=exposure_max))
     print(f"segments: {len(records)}")
     if args.out_path:
         print(f"out: {args.out_path}")
@@ -1418,6 +1667,7 @@ def main(argv=None) -> int:
         print("error: no trading days in window", file=sys.stderr)
         return 1
 
+    plan = getattr(args, "exposure_plan_data", None)
     # 分段模式走独立路径；默认（0/0）不进这个分支，下面的整段回放逐字节不变。
     if args.segment_months > 0 or args.step_months > 0:
         return _run_segmented(args, prices, dates)
@@ -1430,6 +1680,7 @@ def main(argv=None) -> int:
         cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
         invest=args.invest, exhaust=args.exhaust,
         pick=args.pick, seed=args.seed,
+        exposure_plan=plan,
     )
     try:
         theoretical = _theoretical(codes, args.start, args.end)
@@ -1460,11 +1711,13 @@ def main(argv=None) -> int:
             "codes": len(prices),
             "days": len(dates),
             "theoretical": theoretical,
-            # 逐字节兼容：仓位字段只出现在非默认的 params 里；result 里的
-            # invest/exhaust 是给调用方读的，不写进 JSON（默认输出因此不变）。
+            # 逐字节兼容：仓位 / 挑标的 / 暴露计划字段只出现在非默认的 params
+            # 里；result 里的同名字段是给调用方读的，不写进 JSON（默认输出不变）。
             "result": {
                 key: value for key, value in result.items()
-                if key not in ("invest", "exhaust", "pick", "seed")
+                if key not in ("invest", "exhaust", "pick", "seed",
+                               "exposure_plan_name", "exposure_mean",
+                               "exposure_min", "exposure_max")
             },
         }
         if result["invest"] != DEFAULT_INVEST or not result["exhaust"]:
@@ -1473,6 +1726,10 @@ def main(argv=None) -> int:
         if result.get("pick") not in (None, DEFAULT_PICK):
             payload["params"]["pick"] = result["pick"]
             payload["params"]["seed"] = result.get("seed")
+        if plan is not None:
+            # 有计划才写这两个键：默认 JSON 因此逐字节不变。
+            payload["params"]["plan"] = result.get("exposure_plan_name")
+            payload["params"]["exposure_mean"] = result.get("exposure_mean")
         try:
             with open(args.json_path, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False,
