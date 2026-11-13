@@ -2711,15 +2711,15 @@ egime_position_scale，不是闸门。
 
 **67.4 本轮代码（commit 14aa973，已 push）**
 
-- ackend/engine/exec_metrics.py（新）：把决策记录聚合成「执行层」一行，接进每日日报
+- backend/engine/exec_metrics.py（新）：把决策记录聚合成「执行层」一行，接进每日日报
   （job_defs._exec_stats_for_report，失败只 warning 不打断日报）。这样「买不起一手」
   从此在日报里可见，不用再靠回测事后推断。
 - 
 isk.py：screener_cap_includes_regime_scale 打开时，下单额度不再二次乘档位系数
   （calc_buy_quantity_real 的百分比与 ATR 两支 + 模拟盘两支），与 screener 的口径统一。
-- acktest.py：
+- backtest.py：
 egime_position_scale（默认 True，关掉只取消系数、保留拦截）；
-  score_cache（默认关，ackend/engine/score_cache.py，权重签名+快照集合名做命名空间）。
+  score_cache（默认关，backend/engine/score_cache.py，权重签名+快照集合名做命名空间）。
 - qbot_strategies.prefetch_bars(..., allow_late_start=True)：修复「成交时点取决于这只票
   今天有没有被评过分」的复现性 bug。
 
@@ -2729,10 +2729,9 @@ egime_position_scale（默认 True，关掉只取消系数、保留拦截）；
 第一次是第 29 轮的 −61.60%，根因是生产在盘中重写历史日线；这一次复跑稳定、查不出确定
 原因，所以**不再猜**，改成制度：任何 
 et < −35% 或笔数明显偏低的格子，先当污染，
-单独复跑确认后才进统计（带替换值另存 *_fixed.jsonl 并写 
-ote）。
+单独复跑确认后才进统计（带替换值另存 *_fixed.jsonl 并写 note）。
 
-下一步要做 acktest_verify.py 把这条纪律自动化，而不是靠人眼发现。
+下一步要做 backtest_verify.py 把这条纪律自动化，而不是靠人眼发现。
 
 **67.6 生产建议（等确认，不擅自改线上）**
 
@@ -2741,3 +2740,62 @@ egime_position_scale: false —— 保留拦截，取消系数（相对现价 +5
 2. 可选 max_stocks: 3（回撤 −3.62 显著，收益不变）。
 3. 改完必须 docker compose up -d --force-recreate quant-scheduler quant-backend，
    否则 config 的 bind mount 还指着已删除的 inode（§66.5），改了等于没改。
+
+## §68 第 4 轮（自动循环）：排序到底有没有信息 —— 有，4.9σ
+
+**68.1 结论先行**
+
+在 15 段 walk-forward 尺子上（pool_777、cash 5600、冻结快照、intraday ruler、score 排序），
+技术分排序**确实在贡献收益**：
+
+| | 均值 |
+|---|---|
+| base（技术分排序） | **+5.70** |
+| 随机点名 5 次的均值 | +1.10（+1.26 / +1.83 / +1.93 / −0.38 / +0.84） |
+| 差 | **+4.60pp** |
+| 随机抽签之间的 sd | 0.94pp |
+| ratio | **4.9σ** |
+| 最幸运的一次抽签仍落后 | +3.77pp |
+
+回撤方向：base 9.19 vs 随机 10.52，base 低 1.33pp（抽签间 sd 0.48pp，约 2.8σ）。
+
+**68.2 为什么这条结果重要**
+
+第 28 轮曾写下「技术分只有过滤作用（0.6 线），没有排序信息」，依据是 4 窗口口径下
+score 落在 random 区间 [−5.43, −0.51] 内。那是工具不够灵敏：4 窗口每格只有半年、
+5 个仓位，段内噪声 10–14pp，随机抽两次的区间自然什么都包得住。换成 15 段 + 5 次
+抽签，信号立刻显形。这是本项目第一次「换尺子后结论反转」，方向是好消息：
+收益不是靠暴露或运气，选股排序在贡献。
+
+**68.3 因此不再做的事**
+
+- 不再做任何「换排序」的变体（rel20 已判负、reverse 正在跑但只作机制验证）；
+- 不再用「4 窗口口径」判断任何小于 5pp 的差异；
+- 所有候选改进必须过 `backtest_noise_sweep`：advantage ≥ 3pp **且** ≥ 2×抽签 sd。
+
+**68.4 本轮代码（均已 push）**
+
+- `90ed196` exec_metrics 的 `other_skips`：买入信号没成交、原因不在钱的三桶里
+  （风控拦截、待确认）现在会出现在日报上，保证
+  `buy_total == buy_ok + lot + cash + alloc + other`。实盘 2026-11-12 验证：
+  15 条决策里有 1 条买入被防御档拦下，日报从「决策 15 条」变成
+  「决策 15 条，其他未成交 1 次」。
+- `7fc2c5e` `backend/scripts/backtest_noise_sweep.py`：基准 vs N 次 null 抽签，
+  输出每窗口跨抽签统计 + 配对优势 + verdict（informative / noise / inconclusive）。
+- `3cba32b` `--verify`：walk-forward 跑完自动用 MAD/floor 体检，可疑格打一行
+  WARNING，不改 rc、不自动重跑。本轮所有新跑批都带这个开关。
+
+**68.5 顺手修的两个文档地雷**
+
+`HANDOFF.md` §67 与 journal 里有 8 处控制字符（`\b`、`\f` 被当成转义解释，
+把「backend」「backtest」「find_suspects」吃掉了首字母）。已逐个修复；
+以后写文档脚本一律用 raw 字符串，避免再犯。
+
+**68.6 正在跑 / 下一步**
+
+1. `wf_rev`（reverse 排序）：如果「反着买」也显著高于随机，说明 4.6pp 来自
+   「确定性选择」而非「分数方向」，需要用更细的因子消融来定位。
+2. `wf_t055` / `wf_t065`：买入线 0.55 / 0.65 的 15 段读数，画完整阈值曲线。
+3. 因子消融：`_get_custom_weights()` 走全局 config，回测里无法按 run 覆盖 ——
+   需要一个 `score_weights` 运行级参数（并把它并进缓存命名空间，否则会串味）。
+   这是下一轮的主要工程。
