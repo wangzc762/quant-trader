@@ -8181,3 +8181,36 @@ ret=13.188326 dd=11.668443 trades=20 cash_left=1208.7363   <- run2
 - (c) 若成立，生产侧的三条实施路径：①降低买入线只为补仓（不改新开仓）；②卖出后立刻用最强候选补位；③现金停泊宽基 ETF。
 
 预登记（写在这里，跑之前不改）：以 `f4_base` 为基准、45 段、同尺子，目标仓位 A/B 需 **ret 差 ≥ +1.0pp 且胜率 ≥ 60% 且 dd 均值不劣于 +1.5pp** 才算成立；不成立就记「暴露不可通过规则内调整改善」，转产品层（篮子/ETF 停泊）而不是继续调参。
+## 第 15 轮 test：默认路径零回归，`--invest/--pick` 语义与文档一致
+
+### 容器全量（`quant-scheduler`，commit `db5d0ad`）
+
+```
+Ran 5131 tests in 184.729s
+OK (skipped=24)
+rc=0
+```
+
+无 ERROR / FAIL。上一轮 5033 → 本轮 5131（+98：`basket_replay` 13、`pool_by_kind` 30、`exposure_report` 28、`factor_ic` 分组 20、`basket_replay` invest 27 中的并集）。
+
+### 默认输出逐位不变（basket_r1，45 段、5600、整手、含成本、离线）
+
+| 对比 | 结果 |
+|---|---|
+| `r15_default_a` vs `r15_default_b`（同命令跑两次） | **IDENTICAL** |
+| `r15_default_a` vs `--invest 1.0` | **IDENTICAL** |
+| `r15_default_a` vs `--pick order` | **IDENTICAL** |
+| `r15_default_a` vs 第 14 轮的 `r14_basket_r1` | **IDENTICAL** |
+
+四条 `rc=0`。所以：①同一命令可复现；②`--invest 1.0` 与不传完全等价（实现里 `invest==1.0` 直接用 cash，不做乘法）；③`--pick order` 与默认等价；④本轮新增的 CLI 没有改动历史读数。
+
+### 由此确认的两件小事
+
+- 「默认逐位不变」这条纪律在 `basket_replay` 上也成立，和 `backtest_walk_forward` 的口径一致 —— 以后加旋钮可以继续沿用「非默认才写 params」的写法并靠这四行 diff 守住。
+- 全量 5131 例 184.7 秒，低于 200 秒，可以按需在每轮 test 相位跑一次全量（不必只跑子集）。
+
+### 下一相位优先级（第 16 轮 optimize）
+
+1. **目标仓位旋钮**（本轮 test 暴露出的第一优先级）：在 `BacktestEngine` 里加 `risk_overrides.target_invested`（默认关闭），卖出后若实际仓位低于目标，用当时候选（允许跌破 0.60 的补仓通道单独计数）补仓；按第 14 轮预登记判定（ret ≥ +1.0pp、胜率 ≥ 60%、dd 不劣于 +1.5pp）。
+2. 若目标仓位不成立，改用「现金停泊宽基 ETF」在 `basket_replay` 上做产品级对照（不改引擎）。
+3. 顺手项：`exposure_report` 的 `inv_mean` 目前只在一份 orders 上量过（`wf_orders_base.jsonl`，61–70%）；目标仓位旋钮落地后需要用同一工具复测，确认它真的把仓位推上去而不是只改了下单金额。
