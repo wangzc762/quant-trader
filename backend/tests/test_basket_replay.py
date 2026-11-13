@@ -1075,5 +1075,507 @@ class BasketReplaySegmentCliTest(unittest.TestCase):
         self.assertIn("cannot write out", err.getvalue())
 
 
+# ── 仓位比例（invest / exhaust） ──────────────────────────────────────────
+
+
+class BasketInvestAllocateTest(unittest.TestCase):
+    """`allocate` 的 `invest` / `exhaust`：额度上限与余数口径。"""
+
+    PRICES = {"a": 3.0, "b": 3.0, "c": 3.0}
+    UNIT = {"a": 1.0, "b": 1.0, "c": 1.0}
+
+    def test_default_matches_legacy_call(self):
+        # 固定小样本：显式默认参数与不带新参数的调用逐位相同。
+        for cash in (1000.0, 1200.0, 5600.0):
+            with self.subTest(cash=cash):
+                legacy = br.allocate(cash, self.PRICES)
+                explicit = br.allocate(cash, self.PRICES, invest=1.0,
+                                       exhaust=True)
+                self.assertEqual(explicit, legacy)
+        self.assertEqual(br.allocate(1000.0, self.PRICES),
+                         {"a": 100, "b": 100, "c": 100})
+
+    def test_invest_half_caps_spend_and_leaves_cash(self):
+        cash = 1000.0
+        allocation = br.allocate(cash, self.PRICES, invest=0.5)
+        spend = _cost(allocation, self.PRICES)
+        self.assertLessEqual(spend, cash * 0.5 + 1e-9)
+        self.assertGreaterEqual(cash - spend, cash * 0.5 - 1e-9)
+        # 每只预算 500/3 = 166.67，买不起 300 元一手；余数只够补 a 一手。
+        self.assertEqual(allocation, {"a": 100, "b": 0, "c": 0})
+
+    def test_no_exhaust_stops_after_first_round(self):
+        allocation = br.allocate(1000.0, self.UNIT, invest=0.5,
+                                 exhaust=False)
+        self.assertEqual(allocation, {"a": 100, "b": 100, "c": 100})
+        self.assertEqual(_cost(allocation, self.UNIT), 300.0)
+        # 余下 200 元留在现金里（celling 500 元，但整手只花得掉 300）。
+        self.assertLessEqual(_cost(allocation, self.UNIT), 500.0)
+
+    def test_exhaust_only_redistributes_the_remainder(self):
+        off = br.allocate(1000.0, self.UNIT, invest=0.5, exhaust=False)
+        on = br.allocate(1000.0, self.UNIT, invest=0.5, exhaust=True)
+        self.assertEqual(set(off), set(on))
+        self.assertEqual(on, {"a": 200, "b": 200, "c": 100})
+        self.assertEqual(_cost(off, self.UNIT), 300.0)
+        self.assertEqual(_cost(on, self.UNIT), 500.0)
+        # 两只的差异只有「余数是否再投」：多出来的股数都是整手。
+        for code, quantity in off.items():
+            self.assertGreaterEqual(on[code], quantity)
+            self.assertEqual((on[code] - quantity) % 100, 0)
+
+    def test_no_exhaust_leaves_remainder_even_when_a_lot_is_affordable(self):
+        off = br.allocate(1200.0, self.PRICES, exhaust=False)
+        on = br.allocate(1200.0, self.PRICES, exhaust=True)
+        self.assertEqual(off, {"a": 100, "b": 100, "c": 100})
+        self.assertEqual(_cost(off, self.PRICES), 900.0)  # 余 300 留现金
+        self.assertEqual(on, {"a": 200, "b": 100, "c": 100})
+        self.assertEqual(_cost(on, self.PRICES), 1200.0)
+
+    def test_max_names_still_applies(self):
+        allocation = br.allocate(1000.0, self.PRICES, max_names=1,
+                                 invest=0.5)
+        self.assertEqual(allocation, {"a": 100})
+
+    def test_invalid_invest_falls_back_to_one(self):
+        baseline = br.allocate(1000.0, self.PRICES)
+        for bad in (None, True, False, 0, -0.5, 1.5, float("nan"),
+                    float("inf"), "not-a-number", object()):
+            with self.subTest(invest=bad):
+                self.assertEqual(
+                    br.allocate(1000.0, self.PRICES, invest=bad), baseline)
+
+    def test_invest_ratio_normalizes_quietly(self):
+        self.assertEqual(br._invest_ratio(0.5), 0.5)
+        self.assertEqual(br._invest_ratio(1), 1.0)
+        self.assertEqual(br._invest_ratio("0.25"), 0.25)
+        for bad in (None, True, False, 0, -1, 1.0001, float("nan"),
+                    float("inf"), "x"):
+            with self.subTest(value=bad):
+                self.assertEqual(br._invest_ratio(bad), 1.0)
+
+
+class BasketInvestSimulateTest(unittest.TestCase):
+    """`simulate` 的 `invest` / `exhaust`：现金留存、成本与返回值。"""
+
+    DATES = ["2024-01-02", "2024-02-01"]
+    FLAT = {
+        "AAA": {"2024-01-02": 1.0, "2024-02-01": 1.0},
+        "BBB": {"2024-01-02": 1.0, "2024-02-01": 1.0},
+        "CCC": {"2024-01-02": 1.0, "2024-02-01": 1.0},
+    }
+
+    def _run(self, **kwargs):
+        return br.simulate(self.FLAT, self.DATES, 1000.0,
+                           rebalance=[self.DATES[1]], **kwargs)
+
+    def test_default_result_matches_legacy_call(self):
+        base = self._run()
+        explicit = self._run(invest=1.0, exhaust=True)
+        self.assertEqual(explicit, base)
+        # 默认读数钉住：全仓买满、现金 0、9 笔委托。
+        self.assertEqual(base["cash_left"], 0.0)
+        self.assertEqual(base["trades"], 9)
+        self.assertEqual(base["invest"], 1.0)
+        self.assertIs(base["exhaust"], True)
+        self.assertTrue(all(value == 1000.0 for _, value in base["nav"]))
+
+    def test_invest_half_holds_half_cash(self):
+        result = self._run(invest=0.5)
+        self.assertEqual(result["invest"], 0.5)
+        self.assertEqual(result["cash_left"], 500.0)
+        self.assertEqual(result["trades"], 9)
+        self.assertTrue(all(value == 1000.0 for _, value in result["nav"]))
+
+    def test_no_exhaust_difference_is_the_remainder_only(self):
+        on = self._run(invest=0.5)
+        off = self._run(invest=0.5, exhaust=False)
+        self.assertEqual(on["cash_left"], 500.0)
+        self.assertEqual(off["cash_left"], 700.0)
+        self.assertIs(off["exhaust"], False)
+        # 净值完全一样，只是现金 / 持仓构成不同；差额正好是余数 200 元。
+        self.assertEqual(on["nav"], off["nav"])
+        self.assertEqual(off["cash_left"] - on["cash_left"], 200.0)
+
+    def test_cost_path_respects_invest_ceiling(self):
+        prices = {"AAA": {"2024-01-02": 1.0},
+                  "BBB": {"2024-01-02": 1.0},
+                  "CCC": {"2024-01-02": 1.0}}
+        result = br.simulate(prices, ["2024-01-02"], 1000.0, invest=0.5,
+                             cost_bps=30, slippage_bps=10)
+        # 500 元额度只买得起 a/b 各 200 股，c 被额度挡掉、没有成交。
+        self.assertEqual(result["trades"], 2)
+        self.assertAlmostEqual(result["cash_left"], 598.3988, places=5)
+        spend = 1000.0 - result["cash_left"]
+        self.assertLessEqual(spend, 500.0 + 1e-9)
+        self.assertGreater(spend, 400.0)
+        # 对照全仓：同样成本下买得更多、剩的现金更少。
+        full = br.simulate(prices, ["2024-01-02"], 1000.0,
+                           cost_bps=30, slippage_bps=10)
+        self.assertLess(full["cash_left"], result["cash_left"])
+
+    def test_invalid_invest_reports_effective_one(self):
+        base = self._run()
+        for bad in (None, True, 0, 2.0, float("nan")):
+            with self.subTest(invest=bad):
+                result = self._run(invest=bad)
+                self.assertEqual(result, base)
+                self.assertEqual(result["invest"], 1.0)
+
+    def test_max_names_still_limits_holdings(self):
+        prices = {code: {"2024-01-02": 1.0}
+                  for code in ("AAA", "BBB", "CCC")}
+        result = br.simulate(prices, ["2024-01-02"], 1000.0,
+                             max_names=1, invest=0.5)
+        self.assertEqual(result["cash_left"], 500.0)
+        self.assertEqual(result["trades"], 1)
+        self.assertEqual(result["nav"], [("2024-01-02", 1000.0)])
+
+
+class BasketInvestReportTest(unittest.TestCase):
+    """`format_report` / `format_segments` 的仓位摘要行。"""
+
+    RESULT = {"ret": 10.0, "dd": 5.0, "calmar": 2.0, "trades": 4,
+              "cash_left": 100.0}
+    BORDER = "+------------+------------+"
+    EXPECTED = "\n".join([
+        BORDER,
+        "| metric     | actual     |",
+        BORDER,
+        "| ret        |    +10.00% |",
+        "| dd         |     +5.00% |",
+        "| calmar     |     +2.000 |",
+        "| trades     |          4 |",
+        "| cash_left  |     100.00 |",
+        BORDER,
+    ])
+
+    def test_default_report_is_byte_identical(self):
+        self.assertEqual(br.format_report(self.RESULT, None), self.EXPECTED)
+        self.assertEqual(
+            br.format_report(self.RESULT, None, invest=1.0, exhaust=True),
+            self.EXPECTED)
+        # result 里带着默认的 invest/exhaust 也不改变一个字节。
+        with_keys = dict(self.RESULT, invest=1.0, exhaust=True)
+        self.assertEqual(br.format_report(with_keys, None), self.EXPECTED)
+        self.assertNotIn("invest", self.EXPECTED)
+
+    def test_non_default_adds_one_line_above_the_table(self):
+        text = br.format_report(self.RESULT, None, invest=0.5)
+        lines = text.splitlines()
+        self.assertEqual(lines[0].rstrip(), "invest 0.50")
+        self.assertEqual("\n".join(lines[1:]), self.EXPECTED)
+
+    def test_exhaust_off_is_called_out(self):
+        text = br.format_report(self.RESULT, None, invest=0.8, exhaust=False)
+        self.assertEqual(text.splitlines()[0].rstrip(),
+                         "invest 0.80 (exhaust off)")
+
+    def test_report_reads_invest_from_result(self):
+        result = dict(self.RESULT, invest=0.5, exhaust=False)
+        text = br.format_report(result, None)
+        self.assertTrue(text.startswith("invest 0.50 (exhaust off)"))
+
+    def test_cost_and_invest_headers_stack_with_equal_width(self):
+        text = br.format_report(self.RESULT, None, cost_bps=3,
+                                slippage_bps=10, invest=0.8, exhaust=False)
+        lines = text.splitlines()
+        self.assertEqual(lines[0].rstrip(), "cost 3bp + slip 10bp")
+        self.assertEqual(lines[1].rstrip(), "invest 0.80 (exhaust off)")
+        self.assertEqual(lines[2], self.BORDER)
+        self.assertEqual(len({len(line) for line in lines[:3]}), 1)
+
+    def test_segments_report_header(self):
+        records = [{"label": "2024-01-01_2024-04-01", "ret": 5.0,
+                    "dd": 2.0, "calmar": 2.5, "trades": 4,
+                    "cash_left": 100.0, "names": 2}]
+        default = br.format_segments(records)
+        self.assertNotIn("invest", default)
+        self.assertEqual(default,
+                         br.format_segments(records, invest=1.0,
+                                            exhaust=True))
+        text = br.format_segments(records, invest=0.8, exhaust=False)
+        self.assertTrue(text.startswith("invest 0.80 (exhaust off)"))
+
+
+class BasketInvestCliTest(unittest.TestCase):
+    """CLI 的 `--invest` / `--no-exhaust`：校验、现金留存与 JSON。"""
+
+    DATES = ["2024-01-02"]
+
+    def _codes_file(self, directory: str) -> str:
+        path = os.path.join(directory, "codes.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("AAA\nBBB\nCCC\n")
+        return path
+
+    @staticmethod
+    def _flat_prices(price: float, dates: list[str]) -> dict:
+        return {code: {day: price for day in dates}
+                for code in ("AAA", "BBB", "CCC")}
+
+    def _run(self, extra: list[str], *, prices: dict | None = None,
+             dates: list[str] | None = None,
+             start: str = "2024-01-02", end: str = "2024-01-02",
+             json_path: str | None = None, codes: str | None = None):
+        dates = dates if dates is not None else list(self.DATES)
+        prices = prices if prices is not None \
+            else self._flat_prices(3.0, dates)
+        out, err = io.StringIO(), io.StringIO()
+        tmp = None
+        if codes is None:
+            tmp = tempfile.TemporaryDirectory()
+            codes = self._codes_file(tmp.name)
+        try:
+            argv = ["--codes-file", codes, "--start", start,
+                    "--end", end] + extra
+            if json_path is not None:
+                argv += ["--json", json_path]
+            with mock.patch.object(br, "_load_prices", return_value=prices), \
+                    mock.patch.object(br, "_load_calendar",
+                                      return_value=dates), \
+                    mock.patch.object(br, "_theoretical",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = br.main(argv)
+        finally:
+            if tmp is not None:
+                tmp.cleanup()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_parser_defaults(self):
+        args = br.build_parser().parse_args([
+            "--codes-file", "x", "--start", "2024-01-01",
+            "--end", "2024-01-31",
+        ])
+        self.assertEqual(args.invest, 1.0)
+        self.assertIs(args.exhaust, True)
+
+    def test_invalid_invest_returns_2(self):
+        for value in ("0", "1.5", "-0.5", "nan", "inf"):
+            with self.subTest(invest=value):
+                rc, _, err = self._run(["--invest", value])
+                self.assertEqual(rc, 2)
+                self.assertIn("usage", err.lower())
+
+    def test_no_exhaust_keeps_remainder_cash(self):
+        rc, out, err = self._run(["--cash", "1200"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cash left: 0.00", out)
+        rc, out, err = self._run(["--cash", "1200", "--no-exhaust"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cash left: 300.00", out)
+
+    def test_invest_option_keeps_cash(self):
+        prices = self._flat_prices(1.0, list(self.DATES))
+        rc, out, err = self._run(["--cash", "1200", "--invest", "0.5"],
+                                 prices=prices)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cash left: 600.00", out)
+        self.assertIn("invest 0.50", out)
+
+    def test_json_default_is_byte_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = os.path.join(tmp, "plain.json")
+            explicit = os.path.join(tmp, "explicit.json")
+            # 两次运行共用同一个 codes 路径，params 里的路径才不会变化。
+            codes = self._codes_file(tmp)
+            rc, _, err = self._run([], json_path=plain, codes=codes)
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self._run(["--invest", "1.0"], json_path=explicit,
+                                   codes=codes)
+            self.assertEqual(rc, 0, err)
+            with open(plain, "rb") as handle:
+                plain_bytes = handle.read()
+            with open(explicit, "rb") as handle:
+                explicit_bytes = handle.read()
+            payload = json.loads(plain_bytes)
+        self.assertEqual(plain_bytes, explicit_bytes)
+        self.assertNotIn("invest", payload["params"])
+        self.assertNotIn("exhaust", payload["params"])
+        self.assertNotIn("invest", payload["result"])
+        self.assertNotIn("exhaust", payload["result"])
+
+    def test_json_non_default_records_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "basket.json")
+            rc, _, err = self._run(
+                ["--cash", "1000", "--invest", "0.5", "--no-exhaust"],
+                json_path=out_path)
+            self.assertEqual(rc, 0, err)
+            with open(out_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["params"]["invest"], 0.5)
+        self.assertIs(payload["params"]["exhaust"], False)
+        self.assertNotIn("invest", payload["result"])
+        self.assertNotIn("exhaust", payload["result"])
+
+    def test_segment_report_shows_invest_header(self):
+        dates = ["2024-01-02", "2024-04-02"]
+        prices = self._flat_prices(1.0, dates)
+        rc, out, err = self._run(
+            ["--segment-months", "3", "--step-months", "1",
+             "--invest", "0.5"],
+            prices=prices, dates=dates,
+            start="2024-01-01", end="2024-04-02")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("invest 0.50", out)
+        self.assertIn("segments: 2", out)
+
+        rc, out, err = self._run(
+            ["--segment-months", "3", "--step-months", "1"],
+            prices=prices, dates=dates,
+            start="2024-01-01", end="2024-04-02")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("invest", out)
+
+
+class BasketPickTest(unittest.TestCase):
+    """`--pick` / `--seed`：默认顺序口径与确定性随机抽样。"""
+
+    CODES = ("AAA", "BBB", "CCC", "DDD", "EEE")
+
+    @classmethod
+    def _prices(cls, price: float = 1.0) -> dict[str, float]:
+        return {code: price for code in cls.CODES}
+
+    def test_pick_mode_normalization(self):
+        self.assertEqual(br._pick_mode(None), "order")
+        self.assertEqual(br._pick_mode("random"), "random")
+        self.assertEqual(br._pick_mode(" RANDOM "), "random")
+        self.assertEqual(br._pick_mode("bogus"), "order")
+        self.assertEqual(br._pick_mode(3), "order")
+
+    def test_default_matches_order(self):
+        prices = self._prices()
+        self.assertEqual(br.allocate(5000.0, prices, 100, 2),
+                         br.allocate(5000.0, prices, 100, 2, pick="order"))
+
+    def test_random_pick_is_deterministic(self):
+        prices = self._prices()
+        first = br.allocate(5000.0, prices, 100, 2, pick="random", seed=7,
+                            pick_key="2024-01-02")
+        second = br.allocate(5000.0, prices, 100, 2, pick="random", seed=7,
+                             pick_key="2024-01-02")
+        self.assertEqual(first, second)
+        self.assertLessEqual(len(first), 2)
+        self.assertTrue(set(first) <= set(self.CODES))
+
+    def test_random_pick_varies_across_seeds(self):
+        prices = self._prices()
+        picks = {
+            frozenset(br.allocate(5000.0, prices, 100, 2, pick="random",
+                                  seed=seed, pick_key="2024-01-02"))
+            for seed in range(1, 12)
+        }
+        self.assertGreater(len(picks), 1)
+
+    def test_random_without_seed_falls_back_to_order(self):
+        prices = self._prices()
+        self.assertEqual(
+            br.allocate(5000.0, prices, 100, 2, pick="random", seed=None),
+            br.allocate(5000.0, prices, 100, 2))
+
+    def test_simulate_records_pick_fields(self):
+        dates = ["2024-01-02", "2024-01-03"]
+        prices = {code: {day: 1.0 for day in dates} for code in self.CODES}
+        default = br.simulate(prices, dates, 5000.0, max_names=2)
+        self.assertEqual(default["pick"], "order")
+        self.assertIsNone(default["seed"])
+        chosen = br.simulate(prices, dates, 5000.0, max_names=2,
+                             pick="random", seed=5)
+        self.assertEqual(chosen["pick"], "random")
+        self.assertEqual(chosen["seed"], 5)
+
+    def test_report_header_only_for_random(self):
+        result = {"ret": 1.0, "dd": 2.0, "calmar": 0.5, "trades": 3,
+                  "cash_left": 10.0}
+        self.assertNotIn("pick", br.format_report(result, None))
+        text = br.format_report(dict(result, pick="random", seed=101), None)
+        self.assertTrue(text.startswith("pick random seed=101"))
+
+
+class BasketPickCliTest(unittest.TestCase):
+    """CLI 的 `--pick` / `--seed`：校验、透传与 JSON。"""
+
+    DATES = ["2024-01-02"]
+
+    def _codes_file(self, directory: str) -> str:
+        path = os.path.join(directory, "codes.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("AAA\nBBB\nCCC\n")
+        return path
+
+    def _run(self, extra: list[str], *, json_path: str | None = None):
+        dates = list(self.DATES)
+        prices = {code: {day: 3.0 for day in dates}
+                  for code in ("AAA", "BBB", "CCC")}
+        out, err = io.StringIO(), io.StringIO()
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            argv = ["--codes-file", self._codes_file(tmp.name),
+                    "--start", "2024-01-02", "--end", "2024-01-02"] + extra
+            if json_path is not None:
+                argv += ["--json", json_path]
+            with mock.patch.object(br, "_load_prices", return_value=prices), \
+                    mock.patch.object(br, "_load_calendar",
+                                      return_value=dates), \
+                    mock.patch.object(br, "_theoretical",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = br.main(argv)
+        finally:
+            tmp.cleanup()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_parser_defaults(self):
+        args = br.build_parser().parse_args([
+            "--codes-file", "x", "--start", "2024-01-01",
+            "--end", "2024-01-31",
+        ])
+        self.assertEqual(args.pick, "order")
+        self.assertIsNone(args.seed)
+
+    def test_random_requires_seed(self):
+        rc, _, err = self._run(["--pick", "random"])
+        self.assertEqual(rc, 2)
+        self.assertIn("seed", err)
+
+    def test_unknown_pick_is_rejected(self):
+        rc, _, err = self._run(["--pick", "shuffle"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid", err.lower())
+
+    def test_random_seed_reaches_report(self):
+        rc, out, err = self._run(["--pick", "random", "--seed", "101"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("pick random seed=101", out)
+
+    def test_json_omits_pick_when_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "out.json")
+            rc, _, err = self._run([], json_path=path)
+            self.assertEqual(rc, 0, err)
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertNotIn("pick", payload["params"])
+        self.assertNotIn("seed", payload["params"])
+        self.assertNotIn("pick", payload["result"])
+
+    def test_json_records_random_pick(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "out.json")
+            rc, _, err = self._run(["--pick", "random", "--seed", "3"],
+                                   json_path=path)
+            self.assertEqual(rc, 0, err)
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(payload["params"]["pick"], "random")
+        self.assertEqual(payload["params"]["seed"], 3)
+        self.assertNotIn("pick", payload["result"])
+
+
 if __name__ == "__main__":
     unittest.main()

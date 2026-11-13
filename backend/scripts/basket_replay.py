@@ -30,6 +30,21 @@
   的全部支出 ≤ 可用现金」；一手都买不起就跳过该只，现金留在账上。所以现金
   不会被成本扣成负数；`trades` 仍只数「真的成交了的委托」（跳过的标的不计）。
 
+仓位比例（`--invest` / `--no-exhaust`）
+--------------------------------------
+- `invest` 是目标投入比例，只认 `(0, 1]`；可投放上限
+  `ceiling = cash * invest`。第一轮每只预算按 `ceiling / n` 算，余数再分配
+  同样不许把总支出推过 `ceiling`。成本路径也尊重 `ceiling`：含滑点与佣金的
+  支出同样以剩余额度为上限，不会先按全仓买再被成本顶穿。
+- `exhaust=False` 时只做第一轮：余款留现金，不再补整手。`exhaust=True`
+  （默认）保持旧的「把余数继续分完」。
+- 默认 `invest=1.0, exhaust=True` 与加这两个参数之前**逐位一致**：
+  `ceiling` 直接复用 `cash`（不做乘法），计算路径与旧算式完全相同。
+- 非法 `invest`（`None` / `bool` / 非数值 / `<= 0` / NaN / `> 1`）一律回落
+  1.0，不抛异常；`exhaust` 按真值处理。
+- 报表在非默认时于表头上方多一行，例如 `invest 0.80 (exhaust off)`；默认
+  仍然一个字节都不多。`--json` 的 `params` 也只在非默认时记这两个键。
+
 分段回放（`--segment-months` / `--step-months` / `--out`）
 ---------------------------------------------------------
 - 切窗口径与 `backend.scripts.backtest_walk_forward.generate_segments` 一致：
@@ -49,6 +64,9 @@
         --codes-file codes.txt --start 2023-11-01 --end 2024-10-31 \\
         --cash 5600 --json basket.json
     .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
+        --codes-file codes.txt --start 2023-11-01 --end 2024-10-31 \\
+        --cash 5600 --invest 0.8 --no-exhaust
+    .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
         --codes-file codes.txt --start 2023-01-01 --end 2026-11-01 \\
         --segment-months 3 --step-months 1 --cost-bps 3 --slippage-bps 10 \\
         --out segments.jsonl
@@ -63,6 +81,7 @@ import argparse
 import calendar
 import json
 import math
+import random
 import sys
 from datetime import date, datetime
 
@@ -73,6 +92,13 @@ CALENDAR_CODE = "IDX000300"
 #: 成本参数的默认值：0 表示不计成本（默认路径因此与加成本之前逐位一致）。
 DEFAULT_COST_BPS = 0.0
 DEFAULT_SLIPPAGE_BPS = 0.0
+
+#: 目标投入比例的默认值：1.0 = 可用现金全部纳入分配（旧行为）。
+DEFAULT_INVEST = 1.0
+
+#: 「从池子里挑哪 N 只」的默认策略：`order` = 按代码排序取前 N（旧行为）。
+DEFAULT_PICK = "order"
+PICK_MODES = ("order", "random")
 
 #: 1bp = 万分之一；bps 换成乘数时用这个基数。
 BPS_PER_UNIT = 10_000.0
@@ -132,6 +158,35 @@ def _finite_or_none(value) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _invest_ratio(value) -> float:
+    """目标投入比例：只认 (0, 1] 内的有限数，其余一律回落 1.0。
+
+    `None` / `bool`（`True`/`False` 都不当数字）/ 非数值 / `<= 0` / NaN / inf /
+    `> 1` 都按 1.0 处理：调用方传错时保持旧的「全仓」行为，而不是抛异常把整个
+    回放打断。合法值原样返回（不做任何取整），保证 `invest=1.0` 时后续乘法可
+    以被跳过。
+    """
+    if isinstance(value, bool):
+        return 1.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(number) or number <= 0.0 or number > 1.0:
+        return 1.0
+    return number
+
+
+def _pick_mode(value) -> str:
+    """挑标的口径：只认 `order` / `random`，其余（含 `None`）一律回落 `order`。
+
+    `order` 是加这两个参数之前的行为（按代码排序取前 N），所以传错值不会让
+    旧调用变成随机池子；随机模式在 `seed` 缺失时也回落 `order`（见 `allocate`）。
+    """
+    text = str(value or "").strip().lower()
+    return text if text in PICK_MODES else DEFAULT_PICK
+
+
 def _date_key(value) -> str:
     """把交易日压成 `YYYY-MM-DD`；带时间的 datetime/Timestamp 只取前 10 位。"""
     text = str(value)
@@ -174,24 +229,39 @@ def lot_qty(budget: float, price: float, lot: int = 100) -> int:
 
 
 def allocate(cash: float, prices: dict[str, float], lot: int = 100,
-             max_names: int | None = None) -> dict[str, int]:
+             max_names: int | None = None, *,
+             invest: float = DEFAULT_INVEST,
+             exhaust: bool = True,
+             pick: str = DEFAULT_PICK,
+             seed: int | None = None,
+             pick_key: str | None = None) -> dict[str, int]:
     """把现金按等权预算换成整手持仓，返回 `{code: qty}`。
 
     规则
     ----
-    1. 只保留有限且为正的价格，按代码排序，取前 `max_names` 个（`None` 表示
-       不限制）；n 是参与分配的标的数。
-    2. 第一轮：每只预算 `cash / n`，按 `lot_qty` 买入。
-    3. 余数继续分配：先补给「一手都还没买到」的标的（避免等权预算被整手
-       粒度悄悄挤掉某只），再轮到所有还买得起一手的标的；每轮仍按等权
-       预算。若等分后没人买得起一手（金额够、但不够分），就给「持仓手数
-       最少、价格最低、代码最小」的标的补一手，打破粒度死锁。
-    4. 一轮下来没人能再买就停。
+    1. 只保留有限且为正的价格，按代码排序，再由 `pick` 决定取哪 `max_names`
+       个（`None` 表示不限制）；n 是参与分配的标的数。`pick="order"` 取前 N
+       （旧行为），`pick="random"` 用 `seed` + `pick_key` 做确定性抽样；
+       不是合法值、或 `random` 但没给 `seed` 时一律回落 `order`。
+    2. 可投放上限 `ceiling = cash * invest`（`invest` 只认 (0, 1]，非法值按
+       1.0 处理）。第一轮：每只预算 `ceiling / n`，按 `lot_qty` 买入。
+    3. 余数继续分配（仅 `exhaust=True`）：先补给「一手都还没买到」的标的
+       （避免等权预算被整手粒度悄悄挤掉某只），再轮到所有还买得起一手的
+       标的；每轮仍按等权预算，且总支出不许超过 `ceiling`。若等分后没人
+       买得起一手（金额够、但不够分），就给「持仓手数最少、价格最低、代码
+       最小」的标的补一手，打破粒度死锁。
+    4. 一轮下来没人能再买就停；`exhaust=False` 时第一轮结束就返回，余款
+       留在现金里。
+
+    默认不变
+    --------
+    `invest=1.0` 时 `ceiling` 直接复用 `cash`（不做乘法），`exhaust=True`
+    时第一轮 / 余数再分配的算式与加这两个参数之前逐位相同。
 
     循环上界
     --------
-    第 3 步每轮至少买一手，所以总手数不超过 `cash // 最便宜一手`；理论上界
-    取 `int(cash // min_lot_cost) + n + 1`，再用 `MAX_ALLOC_ROUNDS` 硬顶。
+    第 3 步每轮至少买一手，所以总手数不超过 `ceiling // 最便宜一手`；理论上界
+    取 `int(ceiling // min_lot_cost) + n + 1`，再用 `MAX_ALLOC_ROUNDS` 硬顶。
 
     返回的字典包含所有参与分配（价格有效且在 `max_names` 内）的代码，最终
     一手都没买到的代码值为 0。
@@ -199,6 +269,11 @@ def allocate(cash: float, prices: dict[str, float], lot: int = 100,
     cash_value = _positive_float(cash)
     if cash_value is None or not isinstance(prices, dict):
         return {}
+
+    invest_value = _invest_ratio(invest)
+    exhaust_flag = bool(exhaust)
+    # invest=1.0 时直接复用 cash：连一次乘法都不做，浮点逐位不变。
+    ceiling = cash_value if invest_value == 1.0 else cash_value * invest_value
 
     considered: list[tuple[str, float]] = []
     for code, price in prices.items():
@@ -214,7 +289,16 @@ def allocate(cash: float, prices: dict[str, float], lot: int = 100,
             return {}
         if limit <= 0:
             return {}
-        considered = considered[:limit]
+        if (len(considered) > limit and _pick_mode(pick) == "random"
+                and seed is not None):
+            # 确定性抽样：同一个 (seed, pick_key, 候选数) 永远挑同一批代码，
+            # 挑完再按代码排序，保证「等权分配」的顺序与 pick=order 一致。
+            rng = random.Random(f"{seed}|{pick_key or ''}|{len(considered)}")
+            chosen = rng.sample(considered, limit)
+            chosen.sort(key=lambda item: item[0])
+            considered = chosen
+        else:
+            considered = considered[:limit]
     if not considered:
         return {}
 
@@ -226,7 +310,7 @@ def allocate(cash: float, prices: dict[str, float], lot: int = 100,
     if lot_value <= 0:
         return qty
 
-    remaining = cash_value
+    remaining = ceiling
     share = remaining / len(considered)
 
     # 第一轮：等权预算，逐只买整手。
@@ -240,6 +324,10 @@ def allocate(cash: float, prices: dict[str, float], lot: int = 100,
         qty[code] = bought
         remaining = max(0.0, remaining - cost)
 
+    if not exhaust_flag:
+        # 不补余数：第一轮的份额就是最终结果，余款留现金。
+        return qty
+
     min_cost = min(price * lot_value for _, price in considered)
     if min_cost <= 0 or not math.isfinite(min_cost):
         return qty
@@ -250,7 +338,8 @@ def allocate(cash: float, prices: dict[str, float], lot: int = 100,
         estimated = MAX_ALLOC_ROUNDS
     max_rounds = min(MAX_ALLOC_ROUNDS, estimated + len(considered) + 1)
 
-    # 第二轮：余数再分配。每轮至少买一手，轮数有明确上界。
+    # 第二轮：余数再分配（只在 ceiling 的剩余额度里花）。每轮至少买一手，
+    # 轮数有明确上界。
     for _ in range(max_rounds):
         if remaining < min_cost - 1e-9:
             break
@@ -379,7 +468,11 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
              rebalance: list[str] | None = None,
              max_names: int | None = None, *,
              cost_bps: float = 0.0,
-             slippage_bps: float = 0.0) -> dict:
+             slippage_bps: float = 0.0,
+             invest: float = DEFAULT_INVEST,
+             exhaust: bool = True,
+             pick: str = DEFAULT_PICK,
+             seed: int | None = None) -> dict:
     """按日盯市回放整手持仓。
 
     参数
@@ -393,6 +486,13 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     cost_bps       : 佣金，1bp = 万分之一，买卖**双边各收**；默认 0.0。
     slippage_bps   : 成交价的不利滑点，买入 ×(1+bps/1e4)、卖出 ×(1-bps/1e4)；
                      默认 0.0。
+    invest         : 目标投入比例，透传给 `allocate`；只认 (0, 1]，非法值按
+                     1.0 处理。每次重建的可投上限是「当时现金 × invest」。
+    exhaust        : 是否把余数继续补整手（透传给 `allocate`）；`False` 时
+                     第一轮结束就停，余款留现金。
+    pick           : 挑标的口径（透传给 `allocate`）：`order` 取代码序前 N，
+                     `random` 用 `seed` + 当日日期做确定性抽样。
+    seed           : `pick="random"` 的随机种子；`None` 时回落 `order`。
 
     成本参数都是仅关键字参数，非法 / 负数按 0 处理。默认 `0.0` 时走
     `has_costs is False` 分支，逐日现金流与未加成本时**完全同一个算式**，
@@ -405,16 +505,20 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     - 买入先用「不含成本的现金」跑 `allocate` 拿到候选股数，再按整手下调到
       支出 ≤ 现金（`_affordable_quantity`）；一手都买不起就跳过该只、现金留
       在账上。因此现金永远不会被成本扣成负数，`cash_left >= 0`；
+    - 有 `invest` 时这一层同样以「可投上限的剩余额度」为上限：含滑点与佣金
+      的支出也不会越过 `现金 × invest`；
     - `trades` 仍是**委托笔数**：清仓时每只持仓计 1 笔卖出，实际成交的每只
       买入计 1 笔；因为买不起而跳过的标的不计。
 
     返回
     ----
     `{"nav": [(date, value)], "ret": %, "dd": %, "calmar": ratio|None,
-      "trades": int, "cash_left": float}`
+      "trades": int, "cash_left": float, "invest": float, "exhaust": bool,
+      "pick": str, "seed": int | None}`
 
-    `trades` 记委托笔数：清仓时每只持仓计 1 笔卖出，重建时每只买入计 1 笔
-    买入；同一只代码在再平衡日先卖后买会各计 1 笔。
+    `invest` 是**实际使用**的比例（非法值已回落成 1.0），`exhaust` 是规范化
+    后的布尔值。`trades` 记委托笔数：清仓时每只持仓计 1 笔卖出，重建时每只
+    买入计 1 笔买入；同一只代码在再平衡日先卖后买会各计 1 笔。
     """
     cash_value = _positive_float(cash)
     if cash_value is None:
@@ -423,6 +527,13 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
         lot_value = int(lot)
     except (TypeError, ValueError, OverflowError):
         lot_value = 0
+
+    invest_value = _invest_ratio(invest)
+    exhaust_flag = bool(exhaust)
+    pick_value = _pick_mode(pick)
+    if pick_value == "random" and seed is None:
+        # 没有种子就没有可复现的随机，回落旧行为（按代码序取前 N）。
+        pick_value = DEFAULT_PICK
 
     buy_multiplier, sell_multiplier, fee_rate = cost_rates(cost_bps,
                                                            slippage_bps)
@@ -487,8 +598,15 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                 trades += 1
             holdings = {}
 
-            # 后买：同样的现金按等权整手规则重建。
-            allocation = allocate(cash_left, marks, lot_value, max_names)
+            # 后买：同样的现金按等权整手规则重建；invest<1 时只动可投额度。
+            # invest=1.0 时 budget_left 与 cash_left 同一个值（不做乘法），
+            # 下面的判定与扣减因此与加 invest 之前逐位一致。
+            budget_left = (cash_left if invest_value == 1.0
+                           else cash_left * invest_value)
+            allocation = allocate(cash_left, marks, lot_value, max_names,
+                                  invest=invest_value, exhaust=exhaust_flag,
+                                  pick=pick_value, seed=seed,
+                                  pick_key=day)
             for code, quantity in allocation.items():
                 if quantity <= 0:
                     continue
@@ -496,9 +614,9 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                 if price is None:
                     continue
                 if has_costs:
-                    # 现金不够就按整手下调；一手都买不起则跳过该只。
+                    # 额度不够就按整手下调；一手都买不起则跳过该只。
                     quantity = _affordable_quantity(
-                        quantity, price, cash_left, lot_value,
+                        quantity, price, budget_left, lot_value,
                         buy_multiplier, fee_rate)
                     if quantity <= 0:
                         continue
@@ -506,9 +624,10 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                                            fee_rate)
                 else:
                     cost = quantity * price
-                if cost > cash_left + 1e-9:
+                if cost > budget_left + 1e-9:
                     continue
                 cash_left = max(0.0, cash_left - cost)
+                budget_left = max(0.0, budget_left - cost)
                 holdings[code] = quantity
                 trades += 1
 
@@ -545,6 +664,10 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
         "calmar": calmar,
         "trades": trades,
         "cash_left": max(0.0, cash_left),
+        "invest": invest_value,
+        "exhaust": exhaust_flag,
+        "pick": pick_value,
+        "seed": seed,
     }
 
 
@@ -741,27 +864,77 @@ def _cost_header(cost_bps=0.0, slippage_bps=0.0) -> str:
     return " + ".join(parts)
 
 
+def _invest_header(invest=DEFAULT_INVEST, exhaust: bool = True) -> str:
+    """仓位控制的一行摘要，例如 `invest 0.80 (exhaust off)`。
+
+    `invest=1.0` 且 `exhaust=True`（默认）时返回**空串**：默认路径的报表
+    因此逐字节不变。比例按两位小数显示（`0.8` → `0.80`），非法值先按
+    `_invest_ratio` 归一到 1.0。
+    """
+    invest_value = _invest_ratio(invest)
+    exhaust_flag = bool(exhaust)
+    if invest_value == 1.0 and exhaust_flag:
+        return ""
+    text = f"invest {invest_value:.2f}"
+    if not exhaust_flag:
+        text += " (exhaust off)"
+    return text
+
+
+def _pick_header(pick=DEFAULT_PICK, seed: int | None = None) -> str:
+    """挑标的口径摘要，例如 `pick random seed=101`。
+
+    `pick="order"`（默认）返回**空串**，默认报表因此逐字节不变；`random`
+    但没给种子时也不打这一行（`simulate` 会把它回落成 `order`）。
+    """
+    pick_value = _pick_mode(pick)
+    if pick_value == DEFAULT_PICK or seed is None:
+        return ""
+    return f"pick {pick_value} seed={seed}"
+
+
 def _prepend_header(table: str, header: str) -> str:
-    """把成本摘要放到表格上方；比表格窄时右补空格，保持「所有行等宽」。"""
+    """把摘要行放到表格上方；比表格窄时右补空格，保持「所有行等宽」。
+
+    允许 `header` 含多行（成本摘要 + 仓位摘要）：逐行补齐到表格宽度，
+    单行时的结果与旧版完全一致。
+    """
     if not header:
         return table
     width = max(len(line) for line in table.splitlines())
-    return f"{header.ljust(width) if len(header) < width else header}\n{table}"
+    lines = [line.ljust(width) if len(line) < width else line
+             for line in header.splitlines()]
+    return "\n".join(lines) + "\n" + table
 
 
 def format_report(result: dict, theoretical: dict | None, *,
                   cost_bps: float = 0.0,
-                  slippage_bps: float = 0.0) -> str:
+                  slippage_bps: float = 0.0,
+                  invest: float | None = None,
+                  exhaust: bool | None = None,
+                  pick: str | None = None,
+                  seed: int | None = None) -> str:
     """把回放结果排成定宽 ASCII 表；有理论值时并排列出实际值与差额。
 
     理论值口径来自 `pool_buy_hold_detail`（`ret` / `dd`，百分数）；它没有
     `calmar` 时由 `ret / dd` 补算。所有行宽都 ≤ 100，且只含 ASCII 字符。
 
-    成本参数只影响**表头上方那一行**（`cost 3bp + slip 10bp`）：两项都是 0 时
-    不加这一行，返回与加成本之前逐字节相同的表格。
+    成本参数只影响**表头上方那一行**（`cost 3bp + slip 10bp`）；`invest` /
+    `exhaust` 同理（`invest 0.80 (exhaust off)`）。全默认时不加任何摘要行，
+    返回与加这些参数之前逐字节相同的表格。`invest` / `exhaust` 传 None 时
+    回落到 `result` 里的同名字段（`simulate` 会写回实际使用的值）。
     """
     result = result if isinstance(result, dict) else {}
     theory = theoretical if isinstance(theoretical, dict) else None
+
+    if invest is None:
+        invest = result.get("invest", DEFAULT_INVEST)
+    if exhaust is None:
+        exhaust = result.get("exhaust", True)
+    if pick is None:
+        pick = result.get("pick", DEFAULT_PICK)
+    if seed is None:
+        seed = result.get("seed")
 
     actual_ret = _finite_or_none(result.get("ret"))
     actual_dd = _finite_or_none(result.get("dd"))
@@ -806,7 +979,12 @@ def format_report(result: dict, theoretical: dict | None, *,
         lines.append(_table_line(row, widths, left_aligned))
     lines.append(border)
     table = "\n".join(lines)
-    return _prepend_header(table, _cost_header(cost_bps, slippage_bps))
+    header = "\n".join(part for part in (
+        _cost_header(cost_bps, slippage_bps),
+        _invest_header(invest, exhaust),
+        _pick_header(pick, seed),
+    ) if part)
+    return _prepend_header(table, header)
 
 
 #: 分段报表的列；`names` 是该段参与分配的标的数（见 `segment_names`）。
@@ -836,8 +1014,16 @@ def _fmt_trades(value) -> int:
 
 
 def format_segments(records: list[dict], *, cost_bps: float = 0.0,
-                    slippage_bps: float = 0.0) -> str:
-    """把分段结果排成定宽 ASCII 表；成本非零时表头上方多一行摘要。"""
+                    slippage_bps: float = 0.0,
+                    invest: float | None = None,
+                    exhaust: bool | None = None,
+                    pick: str | None = None,
+                    seed: int | None = None) -> str:
+    """把分段结果排成定宽 ASCII 表；成本 / 仓位非默认时表头上方多摘要行。
+
+    `invest` / `exhaust` 传 None 时按默认（1.0 / True）处理：分段记录里不带
+    仓位字段，摘要由调用方（`_run_segmented`）显式传进来。
+    """
     rows: list[tuple[str, ...]] = []
     for record in records or ():
         if not isinstance(record, dict):
@@ -867,7 +1053,13 @@ def format_segments(records: list[dict], *, cost_bps: float = 0.0,
         lines.append(_table_line(row, widths, left_aligned))
     lines.append(border)
     table = "\n".join(lines)
-    return _prepend_header(table, _cost_header(cost_bps, slippage_bps))
+    header = "\n".join(part for part in (
+        _cost_header(cost_bps, slippage_bps),
+        _invest_header(DEFAULT_INVEST if invest is None else invest,
+                       True if exhaust is None else exhaust),
+        _pick_header(DEFAULT_PICK if pick is None else pick, seed),
+    ) if part)
+    return _prepend_header(table, header)
 
 
 # ── 真实数据接入（惰性 import，单测打桩） ─────────────────────────────────
@@ -1043,6 +1235,18 @@ def build_parser() -> argparse.ArgumentParser:
                         default=DEFAULT_SLIPPAGE_BPS,
                         help="成交价不利滑点 bps（买入价上浮、卖出价下调），"
                              "默认 0")
+    parser.add_argument("--invest", dest="invest", type=float,
+                        default=DEFAULT_INVEST,
+                        help="目标投入比例，取值 (0, 1]，默认 1.0（全仓）")
+    parser.add_argument("--no-exhaust", dest="exhaust", action="store_false",
+                        default=True,
+                        help="余数不再补整手，留着当现金（默认会把余数补完）")
+    parser.add_argument("--pick", dest="pick", choices=PICK_MODES,
+                        default=DEFAULT_PICK,
+                        help="从池子里挑哪 N 只：order=按代码序取前 N（默认），"
+                             "random=按 --seed 做确定性抽样")
+    parser.add_argument("--seed", dest="seed", type=int, default=None,
+                        help="--pick random 的随机种子（必填，保证可复现）")
     parser.add_argument("--segment-months", dest="segment_months", type=int,
                         default=DEFAULT_SEGMENT_MONTHS,
                         help="分段回放：每段长度（月）。0 表示关闭分段")
@@ -1072,6 +1276,10 @@ def _validate_args(parser: argparse.ArgumentParser,
                         ("--slippage-bps", args.slippage_bps)):
         if not math.isfinite(value) or value < 0:
             parser.error(f"{flag} 必须是非负数（0 = 不计成本）")
+    if not math.isfinite(args.invest) or not 0 < args.invest <= 1:
+        parser.error("--invest 必须是 (0, 1] 内的有限数")
+    if _pick_mode(args.pick) == "random" and args.seed is None:
+        parser.error("--pick random 必须同时给 --seed（否则结果不可复现）")
     if args.segment_months < 0 or args.step_months < 0:
         parser.error("--segment-months / --step-months 不能为负")
     if (args.segment_months > 0) != (args.step_months > 0):
@@ -1138,6 +1346,8 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
                 prices, window, args.cash, lot=args.lot,
                 rebalance=rebalance, max_names=args.max_names,
                 cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
+                invest=args.invest, exhaust=args.exhaust,
+                pick=args.pick, seed=args.seed,
             )
             names = segment_names(prices, window[0], args.cash, args.lot,
                                   args.max_names)
@@ -1153,7 +1363,9 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
             handle.close()
 
     print(format_segments(records, cost_bps=args.cost_bps,
-                          slippage_bps=args.slippage_bps))
+                          slippage_bps=args.slippage_bps,
+                          invest=args.invest, exhaust=args.exhaust,
+                          pick=args.pick, seed=args.seed))
     print(f"segments: {len(records)}")
     if args.out_path:
         print(f"out: {args.out_path}")
@@ -1216,6 +1428,8 @@ def main(argv=None) -> int:
         prices, dates, args.cash, lot=args.lot,
         rebalance=rebalance, max_names=args.max_names,
         cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
+        invest=args.invest, exhaust=args.exhaust,
+        pick=args.pick, seed=args.seed,
     )
     try:
         theoretical = _theoretical(codes, args.start, args.end)
@@ -1246,8 +1460,19 @@ def main(argv=None) -> int:
             "codes": len(prices),
             "days": len(dates),
             "theoretical": theoretical,
-            "result": result,
+            # 逐字节兼容：仓位字段只出现在非默认的 params 里；result 里的
+            # invest/exhaust 是给调用方读的，不写进 JSON（默认输出因此不变）。
+            "result": {
+                key: value for key, value in result.items()
+                if key not in ("invest", "exhaust", "pick", "seed")
+            },
         }
+        if result["invest"] != DEFAULT_INVEST or not result["exhaust"]:
+            payload["params"]["invest"] = result["invest"]
+            payload["params"]["exhaust"] = result["exhaust"]
+        if result.get("pick") not in (None, DEFAULT_PICK):
+            payload["params"]["pick"] = result["pick"]
+            payload["params"]["seed"] = result.get("seed")
         try:
             with open(args.json_path, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False,
