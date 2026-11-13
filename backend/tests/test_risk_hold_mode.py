@@ -52,7 +52,7 @@ def _real_holdings() -> list[dict]:
     ]
 
 
-class ParseTest(unittest.TestCase):
+class HoldModeParseTest(unittest.TestCase):
     def test_missing_is_empty(self):
         self.assertEqual(_parse_regime_set(None), frozenset())
 
@@ -87,7 +87,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(_parse_regime_set("  "), frozenset())
 
 
-class ActiveTest(unittest.TestCase):
+class HoldModeActiveTest(unittest.TestCase):
     def test_empty_never_asks_market(self):
         eng = _engine(hold_mode_regimes=[])
         with mock.patch("backend.engine.market_regime.get_regime",
@@ -113,17 +113,7 @@ class ActiveTest(unittest.TestCase):
             self.assertFalse(eng.hold_mode_active())
 
 
-class SimScanTest(unittest.TestCase):
-    def _run(self, *, hold: bool):
-        eng = _engine(hold_mode_regimes=["进攻"] if hold else [])
-        prices = {"600000": 8.0, "510300": 5.0}
-        with mock.patch("backend.engine.risk.storage.list_positions",
-                        return_value=_sim_positions()), \
-             mock.patch("backend.engine.risk.get_batch_prices",
-                        return_value=prices), \
-             mock.patch.object(eng, "hold_mode_active", return_value=hold):
-            return eng.generate_stop_signals()
-
+class HoldModeSimScanTest(unittest.TestCase):
     def test_hold_mode_suppresses_orders_but_still_scans(self):
         eng = _engine(hold_mode_regimes=["进攻"])
         prices = {"600000": 8.0, "510300": 5.0}
@@ -153,7 +143,7 @@ class SimScanTest(unittest.TestCase):
         self.assertIn("止盈触发", reasons)
 
 
-class RealScanTest(unittest.TestCase):
+class HoldModeRealScanTest(unittest.TestCase):
     def test_hold_mode_suppresses_orders_but_still_scans(self):
         eng = _engine(hold_mode_regimes=["中性"])
         prices = {"600000": 8.0, "510300": 5.0}

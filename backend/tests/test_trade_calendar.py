@@ -58,11 +58,23 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(tc.last_trading_day("2026-09-30"), "2026-09-30")
 
     def test_out_of_range_falls_back_to_weekday(self):
-        """超出日历范围时退回工作日判断，而不是瞎猜或报错。"""
-        self.assertFalse(tc.covers("2020-01-01"))
-        self.assertTrue(tc.is_trading_day("2020-01-01"))    # 周三，按工作日算开市
-        self.assertFalse(tc.is_trading_day("2020-01-04"))   # 周六
-        self.assertIsNone(tc.last_trading_day("2020-01-01"))
+        """超出日历范围时退回工作日判断，而不是瞎猜或报错。
+
+        降级链是三级：Tushare 日历 → 本地 K 线反推 → 周一到周五。这里把
+        **后两级都屏蔽掉**，否则跑在真库上时本地 K 线会覆盖 2020 年
+        （2020-01-01 是元旦休市），测的就不是「超出范围退回工作日」了
+        —— 这正是它在部署机上红、在开发机上绿的原因。
+        """
+        save_local = (tc._local_days, tc._local_range, tc._local_at)
+        tc._local_days, tc._local_range = set(), None
+        tc._local_at = float("inf")
+        try:
+            self.assertFalse(tc.covers("2020-01-01"))
+            self.assertTrue(tc.is_trading_day("2020-01-01"))    # 周三，按工作日算开市
+            self.assertFalse(tc.is_trading_day("2020-01-04"))   # 周六
+            self.assertIsNone(tc.last_trading_day("2020-01-01"))
+        finally:
+            tc._local_days, tc._local_range, tc._local_at = save_local
 
     def test_no_calendar_is_safe(self):
         """两级日历都没有时也不能崩，退回工作日判断。"""
