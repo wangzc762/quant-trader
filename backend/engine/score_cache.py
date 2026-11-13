@@ -38,6 +38,18 @@ _CACHE_READY = "ready"
 _CACHE_FAILED = "failed"
 
 
+def weights_signature(weights: dict | None) -> str:
+    """显式权重覆盖的短签名；`None`/空字典 = 默认口径。
+
+    回测把「本次运行的权重覆盖」折进命名空间，缓存里存的是**分数本身**，不同
+    权重的分数混进同一个命名空间就是直接复用错误结果。
+    """
+    if not weights:
+        return "default"
+    blob = json.dumps(weights, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
+
+
 def weight_signature() -> str:
     """因子权重的短签名，用来隔离「同一份 K 线、不同权重」的分数。"""
     try:
@@ -46,21 +58,24 @@ def weight_signature() -> str:
         weights = _get_custom_weights()
     except Exception:  # noqa: BLE001 - 权重读不到就按默认口径算
         weights = None
-    if not weights:
-        return "default"
-    blob = json.dumps(weights, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
+    return weights_signature(weights)
 
 
-def default_namespace() -> str:
-    """``<bars 集合>:<权重签名>``，换快照或换权重都会换掉它。"""
+def default_namespace(extra: str = "") -> str:
+    """``<bars 集合>:<权重签名>``，换快照或换权重都会换掉它。
+
+    `extra` 是可选附加分量（如本次单次权重覆盖的签名）：为空时返回的字符串与
+    历史逐字节一致（既有用例与已落库的缓存都依赖它），非空时追加 `:<extra>`。
+    """
     try:
         from backend.engine import bar_store
 
         coll = getattr(bar_store, "COLL", "daily_bars")
     except Exception:  # noqa: BLE001
         coll = "daily_bars"
-    return f"{coll}:{weight_signature()}"
+    base = f"{coll}:{weight_signature()}"
+    tag = str(extra or "").strip()
+    return f"{base}:{tag}" if tag else base
 
 
 def slim_result(result: dict | None) -> dict:

@@ -7,6 +7,8 @@ future extensions rather than guessed here.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import logging
 import math
 import threading
@@ -173,11 +175,16 @@ def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
 
 
 def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
-                              *, as_of_date: str | None = None) -> dict:
+                              *, as_of_date: str | None = None,
+                              weights: dict[str, float] | None = None) -> dict:
     """Return strategy votes and summary for a stock/ETF code (no caching).
 
     返回值显式带 `evaluable` / `data_gap`：下游只看到 score=0.5 时分不清「真的
     中性」和「根本没数据」，回测会因此在空窗日成交（已造成过假收益）。
+
+    `weights` 是**单次调用**的因子权重覆盖（回测消融用）：给 None 时完全沿用
+    全局配置（`screening.factor_weights`），与历史行为逐位一致；给字典时把它
+    合并到 `builtin_weights()` 上，完全绕开全局配置 —— 批量消融不能改全局配置。
     """
     df = _fetch_daily_bars(code, instrument_type, as_of_date=as_of_date)
     if df is None or len(df) < 35:
@@ -215,8 +222,11 @@ def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
         pass
     signals = [s for s in signals if s]
 
-    # 优先用「策略工坊→应用到选股」的自定义因子权重，未配置则用内置权重
-    custom_weights = _get_custom_weights()
+    # 优先用「策略工坊→应用到选股」的自定义因子权重；调用方带 weights 时按次覆盖
+    if weights is not None:
+        custom_weights = _resolve_weights(weights)
+    else:
+        custom_weights = _get_custom_weights()
     if custom_weights:
         from backend.engine.factor_composer import compose_score
         score = compose_score(signals, custom_weights)
@@ -261,12 +271,17 @@ def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
 
 
 def evaluate_symbol(code: str, instrument_type: str | None = None,
-                    *, as_of_date: str | None = None) -> dict:
+                    *, as_of_date: str | None = None,
+                    weights: dict[str, float] | None = None) -> dict:
     """`_evaluate_symbol_uncached` 的进程内 TTL 缓存包装。
 
     缓存键只取「代码(归一成 6 位) + 口径 + 日期」：这三样相同，结果必然相同；
     日期不同必须分开（回测要按天重放，不能拿今天的分数算昨天）。TTL 按日期
     分档，见 `_cache_ttl`：历史日期 6 小时，当天/无日期 45 秒。
+
+    带 `weights`（单次权重覆盖）时，键再追加 `("w", <权重摘要>)`：同一
+    (代码, 日期) 在不同消融权重下分数不同，只用三元组会让第一份权重的结果
+    污染后面所有运行。权重为 None 时仍是纯三元组 —— 既有用例直接断言键的形状。
 
     键里不带代际（`test_eval_cache` 等用例直接断言键的形状），代际记在条目值里：
     条目是 `(写入时刻, TTL, 代际, 结果)`。`reset_runtime_caches()` 换代后，旧
@@ -281,6 +296,9 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     # 记（而不是按「写回那一刻」的新代），于是结果不会再被下一代命中。
     generation = _EVAL_CACHE_GENERATION
     key = (str(code).split(".")[0].zfill(6), instrument_type or "", as_of_date or "")
+    weights_tag = _weights_cache_tag(weights)
+    if weights_tag is not None:
+        key = key + ("w", weights_tag)
     entry = _EVAL_CACHE.get(key)
     if entry is not None:
         ts, ttl, entry_generation, cached = entry
@@ -294,7 +312,11 @@ def evaluate_symbol(code: str, instrument_type: str | None = None,
     # 先计数再计算：`_evaluate_symbol_uncached` 返回空窗结果（evaluable=False）
     # 或抛异常时，这次调用同样只留下 1 次 miss，不会被漏计或重复计。
     _bump_cache_stat("eval_miss")
-    result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
+    if weights is None:
+        result = _evaluate_symbol_uncached(code, instrument_type, as_of_date=as_of_date)
+    else:
+        result = _evaluate_symbol_uncached(code, instrument_type,
+                                           as_of_date=as_of_date, weights=weights)
     # 存副本、把刚算出来的那份交给调用方：首次调用的返回值同样不能反过来污染缓存。
     entry = (time.monotonic(), _cache_ttl(as_of_date), generation, copy.deepcopy(result))
     with _EVAL_CACHE_LOCK:
@@ -354,6 +376,61 @@ def _get_custom_weights() -> dict | None:
     except Exception as e:
         logger.warning("读取自定义因子权重失败，按内置权重处理: %s", e)
     return None
+
+
+def _resolve_weights(weights: dict[str, float]) -> dict[str, float]:
+    """把单次权重覆盖合并到内置权重上，语义与配置路径一致。
+
+    - `weights` 里没写的因子沿用 `builtin_weights()`（少配 ≠ 关掉）；
+    - 显式 0 表示关闭该因子，负权重表示反着用；
+    - 不在因子目录里的名字只告警一次并忽略（拼写错误不该静默生效）；
+    - 非数字值告警后按内置权重处理。
+
+    返回的字典一定含全部内置因子：`compose_score()` 把「字典里没有」当成 0，
+    做过部分消融后若把结果字典当权重传回去，缺项会被误读成「关闭」。
+    """
+    from backend.engine.factor_composer import builtin_weights
+
+    merged = builtin_weights()
+    applied: dict[str, float] = {}
+    for name, value in dict(weights or {}).items():
+        key = str(name or "").strip()
+        if not key:
+            logger.warning("因子权重名称不能为空，已忽略（%r）", name)
+            continue
+        if key not in merged:
+            logger.warning("因子权重 %s 不在因子目录里（拼写或版本差异），已忽略", key)
+            continue
+        try:
+            applied[key] = float(value)
+        except (TypeError, ValueError):
+            logger.warning("因子权重 %s 不是数字（%r），按默认值处理", key, value)
+            continue
+    merged.update(applied)
+    return merged
+
+
+def _weights_cache_tag(weights: dict[str, float] | None) -> str | None:
+    """单次权重覆盖的稳定短标签；`None` 表示没有覆盖（沿用三元组缓存键）。
+
+    标签只由「排序后的 (因子名, 权重) 对」决定：字典顺序不影响结果，因此同一份
+    权重必须得到同一个标签（否则缓存永远命中不了）；不同权重得到不同标签
+    （否则消融运行互相串味）。取 sha1 前 12 位（48 bit）——一次回测里权重组合
+    只有个位数到几十种，碰撞概率可以忽略；即使真撞了，也只是复用了一份别的
+    权重算出的分数。键里额外的 `"w"` 分量与长度差还保证带覆盖的键永远不会
+    撞上「无覆盖」的历史三元组键。
+    """
+    if weights is None:
+        return None
+    pairs: list[list[str]] = []
+    for name, value in dict(weights).items():
+        try:
+            normalized = repr(float(value))
+        except (TypeError, ValueError):
+            normalized = f"raw:{value!r}"
+        pairs.append([str(name), normalized])
+    blob = json.dumps(sorted(pairs), ensure_ascii=False)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
 
 
 # Umpire 裁判特征列（顺序固定，训练与预测必须一致；

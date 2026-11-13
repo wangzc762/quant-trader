@@ -703,14 +703,34 @@ class BacktestEngine:
         ]
         # 自定义因子权重 {因子名: 权重}，为空时用 evaluate_symbol 默认权重
         self.factor_weights: dict[str, float] | None = config.get("factor_weights") or None
+        # 单次运行的评分权重覆盖（消融实验用）：非 None 时逐次传给 evaluate_symbol，
+        # 缺项按内置权重补齐（语义见 `qbot_strategies._resolve_weights`）。与
+        # `factor_weights` 的区别：后者是引擎在拿到 signals 后重算，前者直接进
+        # 评分函数，因此能影响 `score` 本身（缓存/指标/换仓都读它）。两者同时给时
+        # 以本键为准（消融必须能覆盖全局口径）。
+        raw_score_weights = config.get("score_weights")
+        self.score_weights: dict[str, float] | None = None
+        if isinstance(raw_score_weights, dict) and raw_score_weights:
+            self.score_weights = dict(raw_score_weights)
+        elif raw_score_weights:
+            logger.warning("score_weights 必须是 {因子名: 权重} 字典，已忽略：%r",
+                           raw_score_weights)
 
         # ── 跨进程评分缓存（默认关）───────────────────────────────
         # 关掉时这条路径逐字节不变：不建连接、不查库、metrics 不多键。
         # 打开后同一 (代码, 日期) 的分数在**同一命名空间**内复用；命名空间默认
         # 含 bars 集合名与权重签名，所以换快照/换权重不会读到旧的分数。
+        cache_namespace = str(config.get("score_cache_namespace") or "")
+        if self.score_weights is not None:
+            # 显式 score_weights 必须进命名空间：缓存里存的就是分数，跨权重复用
+            # 等于直接拿别的消融格的结果。用户给了自定义命名空间也照样追加，
+            # 「不会串味」比「命名空间好看」重要。
+            weights_tag = f"w{score_cache.weights_signature(self.score_weights)}"
+            cache_namespace = (f"{cache_namespace}:{weights_tag}" if cache_namespace
+                               else score_cache.default_namespace(extra=weights_tag))
         self.score_cache = score_cache.ScoreCache(
             enabled=bool(config.get("score_cache", False)),
-            namespace=str(config.get("score_cache_namespace") or ""),
+            namespace=cache_namespace,
         )
 
         self.task_id: str = ""
@@ -773,11 +793,19 @@ class BacktestEngine:
 
         命中返回的是**副本**（`ScoreCache.get` 复制过）：调用方会往结果里补字段，
         共享同一份对象会把这天之后的所有命中都写脏。
+
+        `score_weights` 非 None 时原样传给 `evaluate_symbol`（单次权重覆盖）；
+        为 None 时调用形状与历史完全一致（位置参数 + as_of_date），既有测试
+        直接断言这个调用签名。
         """
         cached = self.score_cache.get(code, date_str) if self.score_cache.enabled else None
         if cached is not None:
             return cached
-        result = evaluate_symbol(code, as_of_date=date_str)
+        if self.score_weights is not None:
+            result = evaluate_symbol(code, as_of_date=date_str,
+                                     weights=self.score_weights)
+        else:
+            result = evaluate_symbol(code, as_of_date=date_str)
         if self.score_cache.enabled:
             self.score_cache.put(code, date_str, result)
         return result
@@ -964,7 +992,9 @@ class BacktestEngine:
                     )
                     continue
                 evaluable_count += 1
-                if self.factor_weights:
+                # score_weights 已由 evaluate_symbol 算进 score；再按 factor_weights
+                # 重算会把本次消融覆盖掉，所以只有没给 score_weights 时才走旧路径。
+                if self.factor_weights and self.score_weights is None:
                     from backend.engine.factor_composer import compose_score
                     score = compose_score(result.get("signals", []), self.factor_weights)
                 else:
@@ -1643,8 +1673,12 @@ class BacktestEngine:
         })
 
     def _score_of(self, result: dict) -> float:
-        """与选股循环同一口径的评分（自定义权重时走 compose_score）。"""
-        if self.factor_weights:
+        """与选股循环同一口径的评分（自定义权重时走 compose_score）。
+
+        `score_weights` 已经体现在 `result["score"]` 上，不再重算；否则同一份
+        结果会被 factor_weights 二次加权，消融运行读到的就不是覆盖后的分。
+        """
+        if self.factor_weights and self.score_weights is None:
             from backend.engine.factor_composer import compose_score
             return compose_score(result.get("signals", []), self.factor_weights)
         return result.get("score", 0.5)

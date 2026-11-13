@@ -76,6 +76,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import json
+import math
 import statistics
 import sys
 import time
@@ -162,6 +163,7 @@ _CONFIG_LEVEL_HINTS.update({
     "market_regime": "--modes on",
     "score_cache": "--score-cache on",
     "score_cache_namespace": "--score-cache-namespace",
+    "score_weights": "--weight NAME=VALUE",
 })
 
 
@@ -281,7 +283,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    selection_seed: int | None = None,
                    regime_position_scale: bool | None = None,
                    score_cache: bool | None = None,
-                   score_cache_namespace: str | None = None) -> dict:
+                   score_cache_namespace: str | None = None,
+                   score_weights: dict | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -343,6 +346,27 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     if score_cache_namespace:
         config["score_cache"] = True
         config["score_cache_namespace"] = str(score_cache_namespace)
+    # 单次因子权重覆盖（消融）：只在真的给了权重时落键，历史产物形状不变。
+    # 缺项由引擎侧按内置权重补齐，显式 0 = 关闭该因子，负权重 = 反向。
+    if score_weights:
+        if not isinstance(score_weights, dict):
+            raise RegimeAbError(
+                f"score_weights 必须是 {{因子名: 权重}} 字典，收到 {score_weights!r}")
+        normalized: dict[str, float] = {}
+        for name, value in score_weights.items():
+            factor = str(name or "").strip()
+            if not factor:
+                raise RegimeAbError("score_weights 里不能有空因子名")
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise RegimeAbError(
+                    f"score_weights[{factor!r}] 不是数字：{value!r}") from None
+            if not math.isfinite(number):
+                raise RegimeAbError(
+                    f"score_weights[{factor!r}] 必须是有限数字：{value!r}")
+            normalized[factor] = number
+        config["score_weights"] = normalized
     return config
 
 
@@ -386,6 +410,46 @@ def _lot_skips(result) -> int | None:
     return (lot or 0) + (cash or 0)
 
 
+def _parse_weight_overrides(items) -> dict[str, float]:
+    """解析可重复的 `--weight NAME=VALUE`；重复键**后者覆盖前者**。
+
+    空串、缺 `=`、缺因子名、非数字或非有限值都抛 `WalkForwardError`
+    （main 转成 rc 2）。允许负权重（表示反向使用），也允许 0（关闭因子）。
+    """
+    weights: dict[str, float] = {}
+    for raw in items or ():
+        text = _text(raw)
+        if not text:
+            raise WalkForwardError("--weight 不能为空，应形如 因子名=权重")
+        name, sep, value = text.partition("=")
+        if not sep:
+            raise WalkForwardError(
+                f"--weight {text!r} 缺少 '='，应形如 因子名=权重"
+                "（如 --weight 布林线均值回归=0）")
+        name = name.strip()
+        if not name:
+            raise WalkForwardError(
+                f"--weight {text!r} 缺少因子名，应形如 因子名=权重")
+        try:
+            number = float(value.strip())
+        except (TypeError, ValueError):
+            raise WalkForwardError(
+                f"--weight {text!r} 的权重不是数字：{value.strip()!r}") from None
+        if not math.isfinite(number):
+            raise WalkForwardError(
+                f"--weight {text!r} 的权重必须是有限数字：{value.strip()!r}")
+        weights[name] = number
+    return weights
+
+
+def _format_score_weights(weights: dict[str, float] | None) -> str:
+    """日志里的权重摘要：`default` 或按因子名排序的 `{名=权重,...}`。"""
+    if not weights:
+        return "default"
+    pairs = ",".join(f"{name}={weights[name]:g}" for name in sorted(weights))
+    return "{" + pairs + "}"
+
+
 def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  top_n: int = DEFAULT_TOP_N,
                  max_stocks: int = DEFAULT_MAX_STOCKS,
@@ -396,6 +460,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  regime_position_scale: bool | None = None,
                  score_cache: bool | None = None,
                  score_cache_namespace: str | None = None,
+                 score_weights: dict | None = None,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
@@ -421,7 +486,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             selection_rank=selection_rank, selection_seed=selection_seed,
             regime_position_scale=regime_position_scale,
             score_cache=score_cache,
-            score_cache_namespace=score_cache_namespace)
+            score_cache_namespace=score_cache_namespace,
+            score_weights=score_weights)
         started = time.perf_counter()
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
@@ -776,6 +842,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None, metavar="TEXT",
                         help=("评分缓存的命名空间，默认 `<bars 集合>:<权重签名>`；"
                               "换快照/换权重必须换它，否则会读到别的快照算的分"))
+    parser.add_argument("--weight", dest="weight_overrides",
+                        action="append", default=None, metavar="NAME=VALUE",
+                        help=("覆盖单个因子的评分权重，可重复；如 --weight "
+                              "布林线均值回归=0 --weight RSRS择时=-0.5。未列出的"
+                              "因子沿用内置权重，0=关闭该因子，负值=反向使用；"
+                              "不给则完全沿用全局配置（产物与历史一致）"))
     parser.add_argument("--risk-override", dest="risk_overrides",
                         action="append", default=None, metavar="KEY=VALUE",
                         help=("附加风控覆盖，可重复；如 --risk-override "
@@ -847,6 +919,12 @@ def main(argv: list[str] | None = None) -> int:
     cache_namespace = _text(getattr(args, "score_cache_namespace", "") or "").strip() or None
     if cache_namespace:
         cache_flag = True
+    # 单次因子权重覆盖：空 dict = 不落键（与历史产物逐字节一致）。
+    try:
+        weight_overrides = _parse_weight_overrides(
+            getattr(args, "weight_overrides", None))
+    except WalkForwardError as exc:
+        return _fail(str(exc))
     # `--verify-floor` 的 None = 「不覆盖」，沿用体检器自己的硬下限（−35）；显式
     # 给值才覆盖。在这里解析一次，跑批循环里就不用再判断 None。
     verify_floor = (backtest_verify.DEFAULT_FLOOR
@@ -984,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"regime_position_scale={args.regime_position_scale or 'default'} "
                 f"score_cache={args.score_cache or 'default'} "
                 f"score_cache_namespace={cache_namespace or '-'} "
+                f"score_weights={_format_score_weights(weight_overrides)} "
                 f"label={config_label} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
@@ -1000,6 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
                 regime_position_scale=regime_scale,
                 score_cache=cache_flag,
                 score_cache_namespace=cache_namespace,
+                score_weights=weight_overrides,
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None)
 
