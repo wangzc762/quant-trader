@@ -79,6 +79,46 @@ def _cap_scale_applied_by_screener() -> bool:
     return _config_bool(raw)
 
 
+#: 大盘档位名（与 `market_regime.get_regime()` 的取值一一对应）。
+_REGIME_NAMES = ("进攻", "中性", "防御", "未知")
+
+#: `hold_mode_regimes` 的分隔符：配置里可以写「进攻,中性」，也可以写成列表。
+_REGIME_SEPARATORS = ",，、/|;； \t"
+
+
+def _parse_regime_set(value) -> frozenset:
+    """把 `risk.hold_mode_regimes` 解析成档位集合；看不懂就当没配置。
+
+    为什么容错到这种程度：这个键决定「牛市里还要不要砍仓」，配错了要么
+    完全不生效（用户以为打开了），要么把防御档也关掉（那是把保险丝拔了）。
+    所以：认不出的名字逐个 warning 后丢弃，类型不对整条关闭 —— 绝不让一个
+    写错的字符串变成「所有档位都不离场」。
+    """
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        raw_items = [value]
+        for sep in _REGIME_SEPARATORS:
+            raw_items = [part for item in raw_items for part in item.split(sep)]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = [str(item) for item in value]
+    else:
+        logger.warning("risk.hold_mode_regimes 的取值 %r 不是字符串或列表，"
+                       "已按「不启用」处理", value)
+        return frozenset()
+    picked = set()
+    for item in raw_items:
+        name = str(item).strip()
+        if not name:
+            continue
+        if name in _REGIME_NAMES:
+            picked.add(name)
+        else:
+            logger.warning("risk.hold_mode_regimes 里有无法识别的档位 %r"
+                           "（可选：%s），已忽略", name, "、".join(_REGIME_NAMES))
+    return frozenset(picked)
+
+
 class RiskEngine:
     def __init__(self):
         cfg = get_config()["risk"]
@@ -115,6 +155,15 @@ class RiskEngine:
         # 的 15 段读数是收益 +5.28%、回撤 5.66%，优于满配的 +4.94%/9.29%）。
         self.regime_position_scale: bool = bool(
             cfg.get("regime_position_scale", True))
+        # 进攻/中性档暂停个股离场（止损/止盈）——默认关闭 = 现行行为。
+        #
+        # 为什么加这个键（2026-11-13，第 5 轮）：离线快照 + 5600 元口径下，
+        # 同一批买入只因为多了「−8% 止损 / +20% 止盈」，15 段收益从 +6.71%/段
+        # 掉到 −0.92%/段；把「进攻/中性档不生成离场信号、防御档照旧」打开后
+        # 是 +8.06%/段、12/15 段更好，代价是回撤 12.60% vs 10.46%。
+        # 空集（默认）时两条扫描路径逐字节不变。
+        self.hold_mode_regimes: frozenset = _parse_regime_set(
+            cfg.get("hold_mode_regimes"))
         # 手续费也吃现金：算「最多能买多少股」时必须把它算进去，否则最后一笔
         # 会算出一个「金额刚好等于现金」的数量，下单时再被资金不足拒掉。
         mcfg = get_config().get("matching", {}) or {}
@@ -220,6 +269,25 @@ class RiskEngine:
             return float(get_regime().get("position_scale", 0.5))
         except Exception:
             return 0.5
+
+    def hold_mode_active(self) -> bool:
+        """当前大盘档位是否处于「暂停离场」模式（`risk.hold_mode_regimes`）。
+
+        只影响**个股价格触发**的卖出（止损/止盈）：仍然扫描、仍然记账，
+        只是不生成卖出信号。时间型/风控型离场不受影响。
+
+        取不到档位时必须返回 False —— 判断不了大盘就按现行规则砍仓，宁可
+        多卖一次，也不要因为指数接口挂了而把止损长期关掉。
+        """
+        if not self.hold_mode_regimes:
+            return False
+        try:
+            from backend.engine.market_regime import get_regime
+            regime = (get_regime() or {}).get("regime")
+        except Exception as e:
+            logger.debug("hold_mode: 读取大盘档位失败，按不启用处理: %s", e)
+            return False
+        return regime in self.hold_mode_regimes
 
     def calc_buy_quantity(self, stock_code: str, price: float,
                           instrument_type: str | None = None) -> int:
@@ -445,6 +513,12 @@ class RiskEngine:
                           "atr_fallback": []}
         if not holdings:
             return []
+        hold_mode = self.hold_mode_active()
+        if hold_mode:
+            self.stop_scan["hold_mode"] = True
+            logger.info("[REAL STOP] 大盘档位在 %s，本次暂停止损/止盈判断"
+                        "（hold_mode_regimes）",
+                        "、".join(sorted(self.hold_mode_regimes)))
 
         codes = [str(h["stock_code"]).zfill(6) for h in holdings if h.get("stock_code")]
         prices_live = get_batch_prices(codes) if codes else {}
@@ -470,6 +544,11 @@ class RiskEngine:
             if stale:
                 self.stop_scan["stale"].append(code)
             self.stop_scan["priced"] += 1
+
+            if hold_mode:
+                # 档位保持：只记录，不判止损/止盈（与回测 `hold_mode_regimes`
+                # 同口径 —— 那边也是「保留计数器、跳过三条价格触发分支」）。
+                continue
 
             pnl_pct = (price - cost) / cost
             itype = h.get("instrument_type") or self._infer_instrument_type(code)
@@ -646,6 +725,12 @@ class RiskEngine:
                           "unpriced": [], "cost_missing": [], "atr_fallback": []}
         if not positions:
             return []
+        hold_mode = self.hold_mode_active()
+        if hold_mode:
+            self.stop_scan["hold_mode"] = True
+            logger.info("[STOP] 大盘档位在 %s，本次暂停止损/止盈判断"
+                        "（hold_mode_regimes）",
+                        "、".join(sorted(self.hold_mode_regimes)))
 
         codes = [str(p.get("stock_code", "")) for p in positions if p.get("stock_code")]
         prices = get_batch_prices(codes) if codes else {}
@@ -667,6 +752,10 @@ class RiskEngine:
                 self.stop_scan["unpriced"].append(code)
                 continue
             self.stop_scan["priced"] += 1
+
+            if hold_mode:
+                # 档位保持：只记录，不判止损/止盈（与实盘、回测同口径）。
+                continue
 
             pnl_pct = (price - cost) / cost
 
