@@ -4,7 +4,7 @@ import unittest
 
 import pandas as pd
 
-from backend.scripts.warm_wide_universe import select_universe
+from backend.scripts.warm_wide_universe import select_from_meta, select_universe
 
 
 def _df(rows):
@@ -64,6 +64,40 @@ class SelectUniverseTest(unittest.TestCase):
             ("600001", "b", float("nan")),
         ])
         self.assertEqual(select_universe(df, top=10, min_amount=1e8), ["600000"])
+
+
+class SelectFromMetaTest(unittest.TestCase):
+    def test_keeps_stock_prefixes_and_orders_by_list_date(self):
+        docs = [
+            {"code": "600000", "list_date": "1999-11-10"},
+            {"code": "300750", "list_date": "2018-06-11"},
+            {"code": "510300", "list_date": "2012-05-28"},
+            {"code": "688981", "list_date": "2020-07-16"},
+        ]
+        self.assertEqual(
+            select_from_meta(docs, top=10),
+            ["600000", "300750", "688981"],
+        )
+
+    def test_top_limit_and_missing_list_date_last(self):
+        docs = [
+            {"code": "600002", "list_date": ""},
+            {"code": "600001", "list_date": "2001-01-01"},
+        ]
+        self.assertEqual(select_from_meta(docs, top=1), ["600001"])
+        self.assertEqual(select_from_meta(docs, top=10), ["600001", "600002"])
+
+    def test_listed_before_filter_and_dedupe(self):
+        docs = [
+            {"code": "600001", "list_date": "2001-01-01"},
+            {"code": "600003", "list_date": "2022-01-01"},
+            {"code": "600001", "list_date": "2001-01-01"},
+        ]
+        self.assertEqual(select_from_meta(docs, top=10, listed_before="2020-01-01"), ["600001"])
+
+    def test_empty_input(self):
+        self.assertEqual(select_from_meta(None, top=5), [])
+        self.assertEqual(select_from_meta([], top=5), [])
 
 
 if __name__ == "__main__":

@@ -75,8 +75,38 @@ def select_universe(df, *, top: int, min_amount: float) -> list[str]:
     return out
 
 
+def select_from_meta(docs, *, top: int, listed_before: str = "") -> list[str]:
+    """从 `stock_meta` 的文档里挑代码：只要 A 股主体，按上市日升序（老票优先）。
+
+    为什么按上市日而不是成交额：东财快照接口在本机/容器里经常被掐（
+    `RemoteDisconnected`），拿不到全市场成交额；`stock_meta` 是本地已有的全 A 名单，
+    上市日越早、历史越长，越适合做多窗口回测。纯函数，方便单测。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    rows = []
+    for doc in docs or []:
+        code = str((doc or {}).get("code") or "").strip()
+        if not code.startswith(_STOCK_PREFIXES) or code in seen:
+            continue
+        listed = str((doc or {}).get("list_date") or "")[:10]
+        if listed_before and listed and listed >= listed_before:
+            continue
+        seen.add(code)
+        rows.append((listed or "9999-99-99", code))
+    rows.sort()
+    for _listed, code in rows:
+        out.append(code)
+        if len(out) >= max(0, int(top)):
+            break
+    return out
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="预热更宽的股票宇宙到独立集合")
+    p.add_argument("--source", choices=("spot", "meta"), default="meta",
+                   help="宇宙来源：spot=东财快照（需联网）；meta=本地 stock_meta 名单（默认）")
+    p.add_argument("--listed-before", default="", help="meta 来源时只要这个日期之前上市的")
     p.add_argument("--top", type=int, default=1200, help="按成交额取前 N 只（默认 1200）")
     p.add_argument("--min-amount", type=float, default=1e8, help="成交额下限（默认 1 亿）")
     p.add_argument("--years", type=int, default=3, help="回补年数（默认 3）")
@@ -95,14 +125,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     from backend.engine.qbot_strategies import _fetch_daily_bars_extended
-    from backend.engine.screener import _fetch_stock_spot_em
 
     bar_store.COLL = args.collection        # 之后所有 save_bars 都写到这里
     print(f"target collection = {bar_store.COLL}")
 
-    spot = _fetch_stock_spot_em()
-    codes = select_universe(spot, top=args.top, min_amount=args.min_amount)
-    print(f"spot rows={0 if spot is None else len(spot)} selected={len(codes)}")
+    if args.source == "meta":
+        from backend.db import get_db
+        docs = list(get_db()["stock_meta"].find({}, {"code": 1, "list_date": 1}))
+        codes = select_from_meta(docs, top=args.top, listed_before=args.listed_before)
+        print(f"stock_meta docs={len(docs)} selected={len(codes)}")
+    else:
+        from backend.engine.screener import _fetch_stock_spot_em
+        spot = _fetch_stock_spot_em()
+        codes = select_universe(spot, top=args.top, min_amount=args.min_amount)
+        print(f"spot rows={0 if spot is None else len(spot)} selected={len(codes)}")
     if not codes:
         print("没有选出任何代码（快照为空或门槛太严）", file=sys.stderr)
         return 1
