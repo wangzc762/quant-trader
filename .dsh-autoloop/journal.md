@@ -7110,3 +7110,44 @@ base 高出 4.60pp = **4.9σ**。
 `git reset --hard` 换了 inode，单文件 bind mount 还指向被删的旧文件。今天行为无差异
 （代码默认值相同），但**任何改值都不会生效**。跑批空档要
 `docker compose up -d --force-recreate quant-scheduler quant-backend`。
+
+## 第 5 轮 analyze（iteration 1）：尺子换了以后，先重建「基准」和「对手」
+
+### 当前状态
+- 官方尺子已换成**离线快照**（`--bars-offline` + `QUANT_BARS_COLLECTION=daily_bars_frozen`）。
+  同一段重复跑逐位相同；单段 10–30 秒；15 段约 9 分钟。
+- 离线基线 `wf_base_off` 15 段：收益均值 **−0.92**、回撤 10.46。
+- 零假设（2 次抽签）：advantage **−0.09** → 技术分排序在离线口径下**没有可测的排序信息**。
+- 第 1–4 轮所有「差 X pp」的结论都建立在在线口径上，**全部作废，待重验**。
+- 排队中的 15 条离线带还在跑（rand1..3 已完成，rand4 在跑，9 个消融未开始）。
+
+### 这一轮要解决的问题
+1. **策略在自己池子上到底赢不赢「什么都不做」？** 之前算过 BH（`data/bh_segments.py`），
+   但那是在线/活库口径。离线快照 + 5600 本金下，等权买入持有是多少？如果 BH 也是负的，
+   说明这段池子本身在下行，策略 −0.92 不算糟；如果 BH 是正的，那策略就是净亏钱的机器，
+   优先级要转向「少交易」。
+2. **离线口径下，风控三件套（止损 8% / 止盈 20% / 替换最弱）到底是加分还是减分？**
+   第 34–36 轮的结论（nostop +4.33、trail −0.15、stop12 平局）全在在线口径上，必须重跑。
+3. **把「基准 vs 一堆带」的对照表产品化**：现在每次靠 `/tmp/bt2.py` 手搓，容易口径漂移
+   （谁对谁配对、dd 方向、缺段怎么算），需要进仓库、有测试。
+
+### 并行拆分（本轮 optimize 相位执行）
+- **worker-bh · `backend/scripts/backtest_walk_forward.py` + 新测试**：给每段记录加 `bh` 字段
+   （同池同窗口等权买入持有，复用 `backtest_regime_ab.pool_buy_hold`，只在 `--pool-bh` 时计算，
+   默认不改变任何输出），并在汇总表加 `bh` 列；交付：`--pool-bh` 开关 + 3 个测试。
+- **worker-bands · 新建 `backend/scripts/backtest_bands_report.py` + 新测试**：吃一个 base 和 N 个
+  带，按 label 交集做配对，输出 `band/n/ret/dd/diff/sd/dd_diff/win` 定宽表 + `--json`；
+   坏行跳过计数；同 label 后者胜；零交集 rc 2。交付：脚本 + ≥18 个测试。
+- **我（串行）**：①盯 15 条离线带跑完 ②用 `--pool-bh` 出 BH 对照 ③把风控三件套的离线带
+  （`nostop`/`tpx`/`stop12`/`trail`/`hold_mid`/`gate_ns`）排进队列 ④写完第 5 轮 HANDOFF。
+
+### 判据（跑前写死）
+- 策略 vs BH：离线 15 段配对，`mean(strategy − bh) > 0` 且胜率 ≥ 60% 才算「选股有超额」；
+  否则承认「这套选股在本池上没有超额」，转向执行层与容量。
+- 风控三件套：任一变体要对 `wf_base_off` 配对 `mean_diff ≥ 1.5pp` 且 `win ≥ 60%` 且
+  `dd_mean` 不劣 0.5pp 才进候选；否则默认值不动。
+- 所有结论必须给 CI（bootstrap 或 t），单带 p 值单独看没有意义。
+
+### 已知待办（不属本轮）
+- 容器 `config.yaml` inode 陈旧，需在跑批空档 `docker compose up -d --force-recreate`。
+- `backtest_verify` 的 MAD 阈值在离线口径下要重新校准（离线窗口波动更小）。
