@@ -8214,3 +8214,48 @@ rc=0
 1. **目标仓位旋钮**（本轮 test 暴露出的第一优先级）：在 `BacktestEngine` 里加 `risk_overrides.target_invested`（默认关闭），卖出后若实际仓位低于目标，用当时候选（允许跌破 0.60 的补仓通道单独计数）补仓；按第 14 轮预登记判定（ret ≥ +1.0pp、胜率 ≥ 60%、dd 不劣于 +1.5pp）。
 2. 若目标仓位不成立，改用「现金停泊宽基 ETF」在 `basket_replay` 上做产品级对照（不改引擎）。
 3. 顺手项：`exposure_report` 的 `inv_mean` 目前只在一份 orders 上量过（`wf_orders_base.jsonl`，61–70%）；目标仓位旋钮落地后需要用同一工具复测，确认它真的把仓位推上去而不是只改了下单金额。
+## 第 16 轮 analyze：目标仓位（target_invested）—— 只读诊断与拆分
+
+### 当前状态（承第 14/15 轮）
+
+- 45 段尺子上：策略 `f4_base` = **1.81 / dd 7.54**；全池等权 `bh` = **3.18 / 8.74**；策略实测暴露 **61–70%**（`exposure_report`，现金闲置 1,500–2,700 元）。
+- 恒等式 `bh × 0.65 ≈ 2.07` ≈ 篮子 65% 均值 2.09 ≈ 策略上限 → 收益的差距**全部来自暴露差**，不是选股。
+- 第 14 轮预登记：目标仓位 A/B 需 ret ≥ +1.0pp、胜率 ≥ 60%、dd 不劣于 +1.5pp。
+
+### 只读诊断：仓位为什么上不去（代码口径）
+
+`backend/engine/backtest.py`：
+
+- 选股在收盘做（`_simulate_day`，L988 起），`occupied = len(positions) - len(pending_sells) + len(pending_buys)`（L989），**只有 `occupied < max_stocks` 才进选股循环**（L997）。
+- 循环里唯一的准入门槛是 `score >= self.buy_score_threshold`（L1050）——低于 0.60 的候选**连 `scores` 列表都进不去**，后面的 top_n/配额/闸门根本看不到它们。
+- 于是「卖出后现金躺着」的机制是：止损/止盈清仓 → 当日 candidates 全部 <0.60 → `picks=[]` → `pending_buys` 不变 → 空槽一直空到某天出现 ≥0.60 的标的。
+- `_execute_buy`（L1566）里的 `max_by_pct = int(total_assets * max_position_pct * position_scale / price / lot_size) * lot_size`（L1583）是**单笔上限**，5 个名额 × 20% = 100%，所以名义上不缺额度 —— 缺的是「填槽的人」。
+- `nav_curve` 每天已记 `cash` 与 `total_assets`（L1182-1189）→ **暴露可以直接从已有数据算出**（`1 - cash/total_assets` 的日均），不需要新口径。
+
+结论：要动的是「准入门槛的补位通道」，不是额度、不是名额、不是排序。
+
+### 设计（本轮要实现的，范围尽量小）
+
+1. 新 `risk_overrides.target_invested`（float，(0,1]，默认 **None = 关闭**）：目标仓位。
+2. 新 `risk_overrides.topup_gap`（默认 **0.10**）：补位通道的**下限** = `buy_score_threshold - topup_gap`（即 0.50），低于它仍然不许买 —— 避免用垃圾标的填仓。
+3. 逻辑（只加在选股出口、`pending_buys` 追加之前）：
+   - 算 `invested_ratio = 1 - cash / total_assets`（与 `nav_curve` 同日口径）。
+   - 若 `target_invested` 打开且 `invested_ratio < target` 且 `slots = max_stocks - occupied > 0`：
+     - 需要的仓位缺口 `gap = (target - invested_ratio) * total_assets`，单笔预算 `unit = total_assets * max_position_pct`，补位只数 `need = min(slots - len(picks), ceil(gap / unit))`。
+     - 从「**低于 0.60 但 ≥ 0.50** 的可评候选」里按同一 `_rank_candidates` 取前 `need` 只，追加进 `picks` 并 `self.topup_buys += 1`。
+     - 补位标的**不占用** `max_etf_picks` / `max_sector_etf` 的语义争议点：仍然走同一段配额检查（复用现有循环），只是放宽了分数门槛。
+4. metrics（仅开启时）：`{"target_invested": 0.95, "topup_buys": n, "exposure_avg": 0.87}`；`exposure_avg` 从 `nav_curve` 直接算，**关闭时一个键都不加**。
+5. 默认关闭时，`orders/nav_curve/metrics` 必须逐字节不变（这是本项目的硬纪律，靠 `r15_test.sh` 那套四条 diff 守）。
+
+### 并行拆分（文件域不相交）
+
+- **worker-engine** · `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_target_invested.py` · 交付：`target_invested`/`topup_gap` 解析、补位逻辑、`topup_buys` 计数、`metrics["exposure"]` 三键（仅开启）、≥14 个用例（含默认逐字节不变、gap 边界、slots 用尽、现金不足、与闸门/配额共存）。
+- **worker-report** · `backend/scripts/exposure_report.py` + 其测试 · 交付：新增 `--band-orders PATH` 模式（读 walk_forward `--orders` 的 `{"label","orders"}` JSONL，逐段算 `inv_mean/inv_min/inv_max`，输出每段一行 + 汇总），用于事后验证「补位真的把仓位推上去了」，而不是只改了下单金额。
+- **我** · journal/HANDOFF + 跑 A/B 三组（`target_invested` 0.80 / 0.95 / 关闭）× 45 段 + 显著性 + 判定。
+
+### 判定（跑之前写死）
+
+对照组 = `f4_base`（45 段、离线冻结、5600、整手、含 3bp+10bp）。
+- A（0.80）与 B（0.95）各自与 `f4_base` 配对：**ret 差 ≥ +1.0pp、胜率 ≥ 60%、dd 均值不劣于 +1.5pp** 三条全过 → 采纳更优的一档进默认（并按开关写进 `config.yaml`，默认仍关）。
+- 只过 1–2 条 → 记「补位无效/有代价」，保留开关不改默认，转下一题（现金停泊 ETF 的产品级对照）。
+- 诊断项：B 的 `exposure_avg` 应 ≥0.90，`topup_buys` 应显著 >0；若 `exposure_avg` 没上去，说明补位被现金/整手卡住，机制判断错了。
