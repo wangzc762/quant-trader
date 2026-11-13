@@ -8,7 +8,10 @@
   - `paired_diff` 的交集配对、跳过单边 label、以及空输入不除零；
   - CLI 的参数错误 rc 2、单段失败仍 rc 0、JSONL 行数与配置口径；
   - `--verify` 的接线：开关没给时绝不体检、可疑批次打印表格与 `WARNING`、
-    体检失败只 warning 且不改退出码、`--verify-mad-z` 0 与 4.0 的语义差。
+    体检失败只 warning 且不改退出码、`--verify-mad-z` 0 与 4.0 的语义差；
+  - `--require-complete-bars`（默认开）的守卫：`bars_missing` > 0 的段被打上
+    `incomplete` 键 + stderr 一行 `[incomplete]`、整批照跑完但 rc 3；干净段与
+    缺键的老产物一个键都不多、rc 0；关掉开关时行为与历史逐字节一致。
 
 真回测要读 Mongo/K 线并跑满整段，这里一律 patch `BacktestEngine`。
 """
@@ -39,6 +42,19 @@ def _metrics(total_return: float = 10.0, max_drawdown: float = -8.0) -> dict:
         "sharpe": 0.8,
         "total_trades": 12,
     }
+
+
+def _metrics_with_missing(missing, total_return: float = 10.0,
+                          max_drawdown: float = -8.0) -> dict:
+    """引擎读数 + 预取缺口：`bars_missing` 的唯一来源是 `metrics.prefetch`。
+
+    `missing=None` 表示老引擎（没有 `prefetch` 键）→ 记录里 `bars_missing` 是
+    None，守卫必须按 0 处理；`prefetch` 的形状与真引擎一致（`missing_count`）。
+    """
+    metrics = _metrics(total_return, max_drawdown)
+    if missing is not None:
+        metrics["prefetch"] = {"missing_count": missing}
+    return metrics
 
 
 class SegmentGenerationTest(unittest.TestCase):
@@ -903,6 +919,211 @@ class WalkForwardVerifyCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("体检失败", stderr)
         self.assertNotIn("Traceback", stderr)
+
+
+class CompleteBarsRecordTest(unittest.TestCase):
+    """`run_segments(require_complete_bars=...)`：标记哪一条、stderr 打几行。
+
+    直接调函数（不经 CLI）：CLI 的退出码聚合在 `CompleteBarsCliTest` 里单独验，
+    这里只钉记录形状，两件事分开看，坏掉时一眼知道是哪一层。
+    """
+
+    SEGMENTS = (
+        {"label": "2023-01-01_2023-04-01",
+         "start": "2023-01-01", "end": "2023-04-01"},
+        {"label": "2023-04-01_2023-07-01",
+         "start": "2023-04-01", "end": "2023-07-01"},
+    )
+
+    def _run(self, missing_values, *, require: bool = True):
+        pending = list(missing_values)
+
+        def runner(config, task_id):
+            return {"metrics": _metrics_with_missing(pending.pop(0))}
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            records = wf.run_segments(["000001"], list(self.SEGMENTS),
+                                      runner=runner,
+                                      require_complete_bars=require)
+        return records, stderr.getvalue()
+
+    def test_dirty_segment_is_marked_and_reported_once(self) -> None:
+        records, stderr = self._run([0, 382])
+        self.assertNotIn("incomplete", records[0])
+        self.assertIs(records[1]["incomplete"], True)
+        # 新键追加在最后：原成功行的键顺序不动（按位置解析的老消费方也不受影响）
+        self.assertEqual(list(records[1])[-1], "incomplete")
+        self.assertEqual(
+            stderr,
+            "[incomplete] label=2023-04-01_2023-07-01 bars_missing=382\n")
+
+    def test_clean_batch_prints_nothing_and_adds_nothing(self) -> None:
+        records, stderr = self._run([0, 0])
+        self.assertEqual(stderr, "")
+        for record in records:
+            self.assertNotIn("incomplete", record)
+            self.assertEqual(record["bars_missing"], 0)
+
+    def test_disabled_check_leaves_records_and_stderr_alone(self) -> None:
+        """关掉守卫 = 今天的行为：数字照写，但绝不落键、绝不打 stderr。"""
+        records, stderr = self._run([0, 382], require=False)
+        self.assertEqual(stderr, "")
+        self.assertEqual([record["bars_missing"] for record in records],
+                         [0, 382])
+        self.assertTrue(all("incomplete" not in record for record in records))
+
+    def test_failed_segment_is_not_marked(self) -> None:
+        """失败段只有 label/error：没有 bars_missing 就是「不知道」，不是污染。"""
+
+        def runner(config, task_id):
+            raise RuntimeError("boom")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            records = wf.run_segments(["000001"], list(self.SEGMENTS),
+                                      runner=runner,
+                                      require_complete_bars=True)
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all("error" in record for record in records))
+        self.assertTrue(all("incomplete" not in record for record in records))
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_bars_missing_is_zero_unless_a_positive_number(self) -> None:
+        """缺键 / None / 非数字 / 非正数一律按 0：老 JSONL 不该被误判成污染。"""
+        self.assertEqual(wf._bars_missing({"bars_missing": 382}), 382)
+        self.assertEqual(wf._bars_missing({"bars_missing": "382"}), 382)
+        for value in (None, 0, -5, "", "abc", True, float("nan"),
+                      float("inf"), object()):
+            self.assertEqual(wf._bars_missing({"bars_missing": value}), 0,
+                             value)
+        self.assertEqual(wf._bars_missing({}), 0)
+        self.assertEqual(wf._bars_missing(None), 0)
+
+
+class CompleteBarsCliTest(unittest.TestCase):
+    """`--require-complete-bars` 的端到端契约（引擎 stub，不碰 Mongo）。
+
+    统一跑三段：2023-01-01 → 2023-10-01，段长 3、步长 3，所以 label 依次是
+    01-01_04-01 / 04-01_07-01 / 07-01_10-01。
+    """
+
+    SEGMENTS = ("--start", "2023-01-01", "--end", "2023-10-01",
+                "--segment-months", "3", "--step-months", "3")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="walk_forward_complete_bars_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.codes_path = os.path.join(self.tmp, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8") as handle:
+            handle.write("000001\n600519\n")
+        self.out_path = os.path.join(self.tmp, "wf.jsonl")
+
+    def _run(self, missing_values, *extra: str):
+        """跑一批三段；`missing_values[i]` 是第 i 段引擎上报的预取缺口。"""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics_with_missing(missing)}
+                for missing in missing_values]
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = wf.main(["--codes-file", self.codes_path,
+                                "--out", self.out_path,
+                                *self.SEGMENTS, *extra])
+        return code, stdout.getvalue(), stderr.getvalue(), engine_cls
+
+    def _records(self) -> list[dict]:
+        with open(self.out_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_default_is_on(self) -> None:
+        parser = wf._build_parser()
+        self.assertEqual(wf.DEFAULT_REQUIRE_COMPLETE, "on")
+        self.assertEqual(parser.get_default("require_complete_bars"), "on")
+
+    def test_all_segments_complete_keep_records_and_rc_clean(self) -> None:
+        code, stdout, stderr, engine = self._run([0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(engine.return_value.run.call_count, 3)
+        records = self._records()
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertNotIn("incomplete", record)
+            self.assertEqual(record["bars_missing"], 0)
+        # 干净行的键集合/顺序与历史逐字节一致（一个键都不多）
+        self.assertEqual(list(records[0]), [
+            "label", "start", "end", "sec", "ret", "dd", "trades", "sharpe",
+            "bars_missing", "lot_skips", "config_label"])
+        self.assertNotIn("incomplete", stdout)
+
+    def test_contaminated_segment_marks_key_prints_and_exits_3(self) -> None:
+        """默认（不给 flag）就是开：中段有缺口 → 打标 + stderr 一行 + rc 3。"""
+        code, stdout, stderr, engine = self._run([0, 382, 0])
+        self.assertEqual(code, 3)
+        # 后面那一段照跑：整批跑完才折退出码，不能中途 abort
+        self.assertEqual(engine.return_value.run.call_count, 3)
+        records = self._records()
+        self.assertEqual([record["label"] for record in records], [
+            "2023-01-01_2023-04-01",
+            "2023-04-01_2023-07-01",
+            "2023-07-01_2023-10-01",
+        ])
+        self.assertNotIn("incomplete", records[0])
+        self.assertIs(records[1]["incomplete"], True)
+        self.assertNotIn("incomplete", records[2])
+        self.assertEqual([record.get("ret") for record in records],
+                         [10.0, 10.0, 10.0])      # 三段都有读数
+        self.assertEqual(
+            stderr,
+            "[incomplete] label=2023-04-01_2023-07-01 bars_missing=382\n")
+        self.assertIn('"incomplete": true', stdout)
+
+    def test_missing_bars_missing_key_is_treated_as_complete(self) -> None:
+        """老引擎/老产物没有 prefetch → 记录里 bars_missing 是 null，按 0 处理。"""
+        code, stdout, stderr, _ = self._run([None, None, None])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        records = self._records()
+        self.assertEqual(len(records), 3)
+        for record in records:
+            self.assertIsNone(record["bars_missing"])
+            self.assertNotIn("incomplete", record)
+        self.assertNotIn("[incomplete]", stdout)
+
+    def test_guard_off_ignores_missing_bars(self) -> None:
+        code, stdout, stderr, _ = self._run(
+            [0, 382, 0], "--require-complete-bars", "off")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        records = self._records()
+        self.assertEqual([record["bars_missing"] for record in records],
+                         [0, 382, 0])
+        self.assertTrue(all("incomplete" not in record for record in records))
+        self.assertNotIn("incomplete", stdout)
+
+    def test_explicit_on_matches_the_default(self) -> None:
+        code, _, stderr, _ = self._run(
+            [0, 382, 0], "--require-complete-bars", "on")
+        self.assertEqual(code, 3)
+        self.assertIn("[incomplete] label=2023-04-01_2023-07-01", stderr)
+
+    def test_garbage_flag_value_is_rc2_before_touching_output(self) -> None:
+        code, _, stderr, _ = self._run(
+            [0, 0, 0], "--require-complete-bars", "maybe")
+        self.assertEqual(code, 2)
+        self.assertIn("--require-complete-bars", stderr)
+        self.assertIn("invalid choice", stderr)
+        self.assertFalse(os.path.exists(self.out_path))
+
+    def test_help_lists_the_flag_without_crashing(self) -> None:
+        """`--help` 里任何 `%` 都会被 argparse 当格式符 —— 帮助串只许出现 `%%`。"""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = wf.main(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("--require-complete-bars", stdout.getvalue())
 
 
 if __name__ == "__main__":

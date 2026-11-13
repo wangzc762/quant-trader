@@ -7,9 +7,12 @@
 Mongo，下一次直接命中 —— 这是让「一小时一格」降到「几分钟一格」的唯一办法。
 
 正确性靠两件事：
-1. 命名空间写清**K 线快照与全局因子权重口径**（默认由调用方拼成
-   ``<bars 集合>:<全局权重签名>``）。换了快照或改了全局权重 → 命名空间变 →
-   自然不命中，不会读到上一份 K 线算出的分。
+1. 命名空间写清**K 线快照、全局因子权重与取数口径**（默认由调用方拼成
+   ``<bars 集合>:<全局权重签名>:<取数口径 bo0/bo1>``）。换了快照、改了全局权重
+   或换了「是否允许联网回补」→ 命名空间变 → 自然不命中，不会读到上一份 K 线
+   算出的分。取数口径必须进命名空间的理由见 `bars_mode_token`：同一个集合名下，
+   离线跑只读冻结快照，联网跑会把缺失的格子从网上补齐，两者对同一个
+   (代码, 日期) 根本不是同一个答案。
 2. 单次运行的权重覆盖（消融实验）**不进命名空间**，而是把口径写进每条记录
    （`WEIGHTS_KEY`）。因为 `signals` 与权重无关，不同权重的变体可以共用同一份
    冷跑结果；命中时口径不符就用 `rescore_signals` 就地重算分数。这样「跑一次
@@ -72,11 +75,38 @@ def weight_signature() -> str:
     return weights_signature(weights)
 
 
-def default_namespace(extra: str = "") -> str:
-    """``<bars 集合>:<权重签名>``，换快照或换权重都会换掉它。
+BARS_MODE_ONLINE = "bo0"
+BARS_MODE_OFFLINE = "bo1"
 
-    `extra` 是可选附加分量（如本次单次权重覆盖的签名）：为空时返回的字符串与
-    历史逐字节一致（既有用例与已落库的缓存都依赖它），非空时追加 `:<extra>`。
+
+def bars_mode_token() -> str:
+    """K 线来源口径的短标记：离线钉快照 `bo1`，可联网回补 `bo0`。
+
+    为什么必须进命名空间：集合名相同不代表读到的是同一份 K 线。离线跑
+    （`QUANT_BARS_OFFLINE=1`）只读冻结快照，库里没有就认「当时没有」；联网跑会
+    走 AkShare/BaoStock 把缺的格子补回来。同一个 (代码, 日期) 在两种口径下可能是
+    「数据不足、不算」与「有数据、算出一个分」的差别，所以以前只按集合名共享
+    命名空间时，离线跑会静默吃掉联网跑写下的分 —— 读数是别人的。
+
+    口径只取 `bars_offline()` 这个布尔值，**不含任何随时间变化的分量**（快照末日、
+    当天日期都不进来）：同一口径的两次跑必须继续共用缓存，否则缓存就没意义了。
+
+    按调用时读取（不缓存、不在 import 时求值），这样测试翻环境变量、脚本中途切
+    口径都能立刻生效；读不到该模块时按联网口径（历史默认）降级。
+    """
+    try:
+        from backend.engine.qbot_strategies import bars_offline
+
+        return BARS_MODE_OFFLINE if bars_offline() else BARS_MODE_ONLINE
+    except Exception:  # noqa: BLE001 - 读不到就按历史口径（联网）
+        return BARS_MODE_ONLINE
+
+
+def default_namespace(extra: str = "") -> str:
+    """``<bars 集合>:<权重签名>:<取数口径>``，换快照、换权重或换口径都会换掉它。
+
+    `extra` 是可选附加分量（如本次单次权重覆盖的签名）：为空时返回 `base` 本身，
+    非空时追加 `:<extra>`，即 ``<集合>:<权重>:<口径>:<extra>``。
     """
     try:
         from backend.engine import bar_store
@@ -84,7 +114,7 @@ def default_namespace(extra: str = "") -> str:
         coll = getattr(bar_store, "COLL", "daily_bars")
     except Exception:  # noqa: BLE001
         coll = "daily_bars"
-    base = f"{coll}:{weight_signature()}"
+    base = f"{coll}:{weight_signature()}:{bars_mode_token()}"
     tag = str(extra or "").strip()
     return f"{base}:{tag}" if tag else base
 

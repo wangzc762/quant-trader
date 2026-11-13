@@ -455,7 +455,8 @@ class ScoreWeightsNamespaceTest(unittest.TestCase):
             base = sc.default_namespace()
             self.assertEqual(sc.default_namespace(extra=""), base)
             self.assertEqual(sc.default_namespace(extra="   "), base)
-            self.assertEqual(base.split(":", 1)[1], sc.weight_signature())
+            self.assertEqual(base.split(":", 1)[1],
+                             f"{sc.weight_signature()}:{sc.bars_mode_token()}")
 
     def test_extra_is_appended(self) -> None:
         with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",

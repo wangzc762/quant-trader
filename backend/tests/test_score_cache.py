@@ -6,6 +6,9 @@
 3. `put` 排队、`flush` 一次 bulk 写，写失败只加 error 不抛。
 """
 
+import contextlib
+import os
+import sys
 import unittest
 from unittest import mock
 
@@ -43,6 +46,18 @@ class FakeCollection:
         if self.fail_write:
             raise RuntimeError("写挂了")
         self.ops.extend(ops)
+        # 真把文档落进 docs：这样「一个口径写、另一个口径读」的用例才有东西可读。
+        # 按 (namespace, date, code) 覆盖，与真实集合的唯一索引口径一致。
+        for op in ops:
+            doc = dict(op._doc["$set"])
+            key = (doc.get("namespace"), doc.get("date"), doc.get("code"))
+            for index, old in enumerate(self.docs):
+                if (old.get("namespace"), old.get("date"),
+                        old.get("code")) == key:
+                    self.docs[index] = doc
+                    break
+            else:
+                self.docs.append(doc)
         return mock.Mock(upserted_count=len(ops), modified_count=0)
 
 
@@ -56,6 +71,21 @@ def _payload(score=0.7):
         "summary": "给人看的，不该进库",
         "model_extensions": ["x"],
     }
+
+
+@contextlib.contextmanager
+def _offline_env(offline: bool):
+    """把 `QUANT_BARS_OFFLINE` 临时钉在某个口径上（离线 / 联网），退出即还原。
+
+    `bars_mode_token` 是**调用时**读环境变量的，所以只有真的翻环境变量才能
+    验证「两种口径拿不到同一个命名空间」；这里不碰网络，只改 env。
+    """
+    env = {key: value for key, value in os.environ.items()
+           if key != "QUANT_BARS_OFFLINE"}
+    if offline:
+        env["QUANT_BARS_OFFLINE"] = "1"
+    with mock.patch.dict(os.environ, env, clear=True):
+        yield
 
 
 class DisabledByDefaultTest(unittest.TestCase):
@@ -174,14 +204,101 @@ class PutAndFlushTest(unittest.TestCase):
 
 
 class NamespaceTest(unittest.TestCase):
-    def test_default_namespace_mentions_collection_and_weights(self):
+    def test_default_namespace_mentions_collection_weights_and_bars_mode(self):
         with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen", create=True):
             name = sc.default_namespace()
+        # 集合名仍是第一段（运维按前缀 grep 命名空间清缓存，不能挪位）
         self.assertTrue(name.startswith("daily_bars_frozen:"), name)
-        self.assertTrue(name.split(":", 1)[1])
+        # 形状固定为 集合 : 权重签名 : 取数口径，末段恒为 bo0/bo1
+        self.assertRegex(name, r"^daily_bars_frozen:[^:]+:bo[01]$")
 
     def test_weight_signature_is_stable(self):
         self.assertEqual(sc.weight_signature(), sc.weight_signature())
+
+
+class BarsModeNamespaceTest(unittest.TestCase):
+    """命名空间必须带 K 线来源口径：同一个集合名下，离线快照与联网补齐不是一份数据。
+
+    离线跑只读冻结快照，缺的格子认「当时没有」；联网跑会把缺的格子补回来再算。
+    以前两者共用 `<集合>:<权重>`，于是离线跑能静默读到联网跑写下的分。
+    """
+
+    def test_offline_and_online_namespaces_differ(self):
+        with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                        create=True):
+            with _offline_env(True):
+                offline_name = sc.default_namespace()
+            with _offline_env(False):
+                online_name = sc.default_namespace()
+        self.assertNotEqual(offline_name, online_name)
+        # 差异只来自口径标记：集合名与权重签名两段必须完全一样
+        self.assertEqual(offline_name.rsplit(":", 1)[0],
+                         online_name.rsplit(":", 1)[0])
+        self.assertTrue(offline_name.endswith(":bo1"), offline_name)
+        self.assertTrue(online_name.endswith(":bo0"), online_name)
+
+    def test_namespace_is_stable_within_one_mode(self):
+        with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                        create=True):
+            with _offline_env(True):
+                first = sc.default_namespace()
+                second = sc.default_namespace()
+                # 空 namespace 的 ScoreCache 走同一个默认值（构造时不连库）
+                from_cache = sc.ScoreCache(enabled=False).namespace
+                exact = f"daily_bars_frozen:{sc.weight_signature()}:bo1"
+        self.assertEqual(first, second)
+        self.assertEqual(from_cache, first)
+        # 逐字节钉死形状：口径是布尔值，不含时间/快照末日之类会漂的分量
+        self.assertEqual(first, exact)
+
+    def test_extra_suffix_is_appended_after_mode_token(self):
+        tag = "w" + sc.weights_signature({"RSRS择时": -0.5})
+        with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                        create=True):
+            with _offline_env(True):
+                base = sc.default_namespace()
+                exact = sc.default_namespace(extra=tag)
+                padded = sc.default_namespace(extra=f"  {tag}  ")
+                blank = sc.default_namespace(extra=" ")   # 空 extra 不追加
+        # 完整形状：<集合>:<权重>:<口径>:<extra>，extra 在新标记之后
+        self.assertEqual(exact,
+                         f"daily_bars_frozen:{sc.weight_signature()}:bo1:{tag}")
+        self.assertEqual(exact, f"{base}:{tag}")
+        self.assertEqual(padded, exact)          # extra 两端空白照旧被 strip
+        self.assertEqual(blank, base)
+
+    def test_entry_written_in_one_mode_is_invisible_in_the_other(self):
+        """离线口径写下的分，联网口径必须一条都读不到（查询过滤就不同）。"""
+        coll = FakeCollection()
+        with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                        create=True):
+            with _offline_env(True):
+                offline_ns = sc.default_namespace()
+                writer = sc.ScoreCache(enabled=True, collection=coll)
+                writer.put("600000", "2024-01-02", _payload(0.93))
+                self.assertEqual(writer.flush(), 1)
+                # 同一口径自己还读得到，说明不是把写入弄丢了
+                self.assertEqual(
+                    sc.ScoreCache(enabled=True, collection=coll)
+                    .prefetch("2024-01-02", ["600000"]), 1)
+            with _offline_env(False):
+                online_ns = sc.default_namespace()
+                reader = sc.ScoreCache(enabled=True, collection=coll)
+                self.assertEqual(reader.prefetch("2024-01-02", ["600000"]), 0)
+                self.assertIsNone(reader.get("600000", "2024-01-02"))
+        self.assertNotEqual(offline_ns, online_ns)
+        self.assertEqual(writer.namespace, offline_ns)
+        self.assertEqual(reader.namespace, online_ns)
+        self.assertEqual(coll.docs[0]["namespace"], offline_ns)
+        # 挡住它的是查询里的 namespace 过滤，不是 payload 比对
+        self.assertEqual(coll.find_calls[0]["namespace"], offline_ns)
+        self.assertEqual(coll.find_calls[-1]["namespace"], online_ns)
+
+    def test_mode_token_falls_back_to_online(self):
+        """读不到 qbot_strategies（导入失败）时按历史口径降级，不能抛。"""
+        with mock.patch.dict(sys.modules,
+                             {"backend.engine.qbot_strategies": None}):
+            self.assertEqual(sc.bars_mode_token(), "bo0")
 
 
 class MetricsTest(unittest.TestCase):

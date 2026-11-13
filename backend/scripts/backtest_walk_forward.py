@@ -66,11 +66,27 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
 
 不带这个开关时，记录、汇总表、日志与历史产物逐字节一致。
 
+完整 bars 守卫（默认开）
+------------------------
+`--require-complete-bars on`（**默认**）时，每段跑完立刻看这条记录的
+`bars_missing`（引擎预取没覆盖到的标的数，0 = 完整）：
+
+- 大于 0 说明这段的候选池被数据缺口缩过水，读数看着正常但少了一批标的：往
+  stderr 打一行 `[incomplete] label=2023-01-01_2023-07-01 bars_missing=382`，
+  并给**这一条**记录加 `"incomplete": true`（干净的段不落这个键，老产物形状
+  不变）；
+- 缺 `bars_missing` 键、或值不是数字（老 JSONL 没有这个字段）按 0 处理 ——
+  「不知道」不等于「有缺口」，否则每一份历史对照都会突然变红；
+- 照常跑完剩下的段（中途 abort 会让人拿不到剩下的读数），但整批结束后退出码
+  是 3 而不是 0；
+- 给 `off` 就完全不检查：记录、stderr、退出码与历史一致。这条守卫只回答
+  「这批读数敢不敢信」，不重跑任何一段，也不改 `--out` 里的其它字段。
+
 退出码
 ------
 0 正常跑完（含个别/全部段失败）；2 参数、代码清单或输出/对照文件错误
-（stderr 一行「错误：...」）。`--verify` 的体检结果、`--pool-bh` 的基准失败
-都不影响退出码。
+（stderr 一行「错误：...」）；3 有段的 `bars_missing` > 0 且完整 bars 守卫
+开着（默认）。`--verify` 的体检结果、`--pool-bh` 的基准失败都不影响退出码。
 
 用法
 ----
@@ -142,6 +158,10 @@ DEFAULT_TOP_N = 3
 DEFAULT_MAX_STOCKS = 5
 DEFAULT_MODES = "off"
 DEFAULT_SELECTION_RANK = "score"
+#: `--require-complete-bars` 的默认值：**默认开**。静默产出「少了一批标的」的
+#: 收益率是这套脚本最贵的失败方式，宁可让跑批以 rc 3 收场，也不要一条好看的
+#: 均值躺在 JSONL 里等人当真。
+DEFAULT_REQUIRE_COMPLETE = "on"
 
 #: 一段至少要有 60 个自然日才进样本：再短的话样本里可能只有两三个交易日，
 #: 「这一段的收益」就退化成「某一天恰好买了什么」，不是窗口读数。
@@ -179,6 +199,15 @@ DIFF_FIELDS = ("ret", "dd", "sharpe", "trades")
 #: `--verify` 发现可疑格时的告警行（刻意用英文 `WARNING`，便于日志/CI 里 grep）。
 VERIFY_WARNING = ("WARNING: {count} suspect cell(s) - "
                   "rerun them before trusting the band")
+
+#: 完整 bars 守卫命中的 stderr 行。前缀固定、一行一段，便于在日志/CI 里 grep；
+#: `label` 用窗口 label（与 `--compare` 配对键同一个字符串），别改成序号 ——
+#: 人拿到这行要能直接去 JSONL 里定位。
+INCOMPLETE_LINE = "[incomplete] label={label} bars_missing={missing}"
+
+#: 守卫命中时的退出码：整批已经跑完，只是「这批读数里有被数据缺口污染的段」。
+#: 与 2（参数错误、根本没跑）分开，脚本调用方才能安全地只把 2 当重跑信号。
+RC_INCOMPLETE = 3
 
 #: `--risk-override` 里属于顶层配置的键 → 本脚本里的正确写法。前四项与 A/B
 #: 脚本的提示不同（它按窗口名，这里按滚动区间），所以复制一份再覆盖。
@@ -419,6 +448,25 @@ def default_label(selection_rank: str = DEFAULT_SELECTION_RANK,
     return f"{rank}|{pairs}" if pairs else rank
 
 
+def _bars_missing(record) -> int:
+    """这条记录的 `bars_missing`；缺键 / 非数字 / 非正数一律按 0（= 完整）。
+
+    为什么缺键按 0：`bars_missing` 是引擎预取那一轮才落进 JSONL 的字段，老产物
+    根本没有这个键。把「没有这个字段」当失败，会让每一份历史对照突然变红，而
+    它真正的含义是「当时还没统计」——不知道 ≠ 有缺口。真·缺口由引擎自己数
+    （`metrics.prefetch.missing_count`），它只会是非负整数；负数、NaN、字符串
+    垃圾同样按「没有可用信息」处理，绝不因为脏值把整批判成失败。
+
+    返回 int 而不是 None，是为了让调用点只判断一次 `> 0`。
+    """
+    if not isinstance(record, dict):
+        return 0
+    value = _as_int(record.get("bars_missing"))
+    if value is None or value <= 0:
+        return 0
+    return value
+
+
 def _lot_skips(result) -> int | None:
     """这一段的「买不起」次数：一手门槛 + 现金不足，取不到就 None。
 
@@ -515,7 +563,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  score_weights: dict | None = None,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None,
-                 pool_bh: bool = False) -> list[dict]:
+                 pool_bh: bool = False,
+                 require_complete_bars: bool = False) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
 
     `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
@@ -531,6 +580,12 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     补一个 `bh` 键（算不出来是 `None`，绝不省略、绝不写 0）：基准只依赖 codes
     与窗口，与引擎无关，所以失败段也带 `bh` —— 失败段仍然没有 `ret`，两个键
     各说各的。默认 False 时记录形状与历史逐字节一致。
+
+    `require_complete_bars=True`（`--require-complete-bars on`，CLI 默认）时，
+    `bars_missing > 0` 的段会被打上 `incomplete` 键并往 stderr 打一行
+    `[incomplete] ...`，其余行为不变（**不中断**整批）。失败段没有 `bars_missing`
+    键 → 按 0 处理，不受这条守卫影响。默认 False 时记录里绝不出现这个键，
+    产物与历史逐字节一致。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -574,6 +629,16 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
         # 是 None）。放在记录最后，成功行的键顺序因此与历史完全一致。
         if pool_bh:
             record["bh"] = bh
+        # 完整 bars 守卫：`bars_missing > 0` 说明这段的候选池被数据缺口缩过水，
+        # 读数看着正常其实少了一批标的。只给被污染的段打标（干净段不落键）并打
+        # 一行 stderr，然后**照常跑下一段** —— 中途 abort 会让人拿不到剩下的读数。
+        # 失败段没有 `bars_missing` 键 → 按 0 处理，与「单段失败不中断整批」并存。
+        if require_complete_bars:
+            missing = _bars_missing(record)
+            if missing:
+                record["incomplete"] = True
+                print(INCOMPLETE_LINE.format(label=label, missing=missing),
+                      file=sys.stderr, flush=True)
         records.append(record)
         if on_record is not None:
             on_record(record)
@@ -973,6 +1038,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=("禁止联网回补 K 线（`QUANT_BARS_OFFLINE=1`）：库里没有"
                               "就判数据不足。跑历史段时应当打开 —— 联网补齐会让"
                               "同一段每次跑出不同结果，而且缺数据的格子一次要几秒"))
+    parser.add_argument("--require-complete-bars", dest="require_complete_bars",
+                        choices=("on", "off"),
+                        default=DEFAULT_REQUIRE_COMPLETE,
+                        help=("每段跑完检查 bars_missing（引擎预取没覆盖到的标的数，"
+                              "0=完整）：大于 0 时给该段记录加 incomplete=true、往 "
+                              "stderr 打一行 [incomplete]，整批照常跑完后退出码 3；"
+                              "缺键或非数字按 0 处理。默认 on；off=不检查，记录与"
+                              "退出码都与历史一致"))
     parser.add_argument("--pool-bh", dest="pool_bh", action="store_true",
                         help=("每段多算一次「同一代码清单、同一窗口的等权买入持有」"
                               "收益（%%），复用 backtest_regime_ab.pool_buy_hold："
@@ -1133,6 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
     # 路径与历史逐字节一致）；打开时每段多算一次同池买入持有。
     pool_bh_on = bool(getattr(args, "pool_bh", False))
 
+    # 完整 bars 守卫：默认 on，只有显式写 off 才关（拼错的值由 argparse 的
+    # choices 挡在 rc 2，绝不会被当成 off —— 静默关掉守卫比报错危险得多）。
+    require_complete = args.require_complete_bars == "on"
+
     def _emit(record: dict) -> None:
         # 基准行先于记录行：与 A/B 脚本「先报这段池子基准、再报这一格的读数」
         # 同序，看日志的人先有对照再看收益。`None` 照原样打出来（与 A/B 一致），
@@ -1190,7 +1267,8 @@ def main(argv: list[str] | None = None) -> int:
                 score_weights=weight_overrides,
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None,
-                pool_bh=pool_bh_on)
+                pool_bh=pool_bh_on,
+                require_complete_bars=require_complete)
 
             summary = summarize(records)
             table = format_summary(summary, pool_bh=pool_bh_on)
@@ -1228,6 +1306,12 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             return _fail(f"写输出文件失败（{out_path} / {log_path}）：{exc}")
 
+    # 退出码 3 的聚合点：进程只有一个退出码，所以「哪几段缺 bars」只能看 stderr 的
+    # `[incomplete]` 行与 JSONL 里的 `incomplete` 键，这里只把「有」折成 3。守卫关掉
+    # 时记录里根本没有这个键，rc 因此与历史完全一致；段失败（error 行）照旧不影响
+    # 退出码 —— 那是「这一段没跑成」，不是「这一段的数据被污染了」。
+    if any(record.get("incomplete") for record in records):
+        return RC_INCOMPLETE
     return 0
 
 
