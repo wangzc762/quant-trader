@@ -18,26 +18,75 @@
 - 纯标准库核心；真实数据路径才惰性 import `backend.engine.bar_store`，
   单测不需要 pandas，也不连 Mongo。脚本只读，不写库、不联网。
 
+成本模型（`cost_bps` / `slippage_bps`）
+--------------------------------------
+- `cost_bps` 是佣金，1bp = 万分之一，**买卖双边各收**，按成交金额计。
+- `slippage_bps` 是成交价的不利滑点：买入价 × `(1 + bps/10000)`，卖出价 ×
+  `(1 - bps/10000)`；`bps >= 10000` 时卖出价按 0 计（不让现金变负）。
+- 两者都是 `simulate` 的**仅关键字**参数，默认 `0.0`；默认路径一次成本运算
+  都不做（`has_costs` 分支），因此返回与加成本之前逐位一致。
+- 非法值 / 负数按 0 处理（`_nonnegative_float`，0 合法）。
+- 买入时先用不含成本的现金跑 `allocate`，再按整手把股数下调到「含滑点与佣金
+  的全部支出 ≤ 可用现金」；一手都买不起就跳过该只，现金留在账上。所以现金
+  不会被成本扣成负数；`trades` 仍只数「真的成交了的委托」（跳过的标的不计）。
+
+分段回放（`--segment-months` / `--step-months` / `--out`）
+---------------------------------------------------------
+- 切窗口径与 `backend.scripts.backtest_walk_forward.generate_segments` 一致：
+  起点每 `--step-months` 前进一次，段尾 = 起点 + `--segment-months`；段尾超过
+  `--end` 截断到 `--end`，月末夹到当月最后一天；不足 60 个自然日的窗口跳过
+  并向 stderr 打一行 warning。label 形如 `2023-01-01_2023-04-01`。
+- 每段只用窗口内的交易日、窗口内的月末再平衡日（`--once` 时只建仓）；价格表
+  仍按整段加载，窗口之前的收盘价沿用 `simulate` 的前向填充。
+- `--out` 写 JSONL：一段一行、逐行 flush，字段 `label` / `start` / `end` /
+  `ret` / `dd` / `calmar` / `trades` / `cash_left` / `names`，其中 `names` 是
+  该段首日参与分配的标的数（`len(allocate(...))`）。
+- 不开分段时走原路径，输出与之前完全一致。
+
 用法
 ----
     .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
         --codes-file codes.txt --start 2023-11-01 --end 2024-10-31 \\
         --cash 5600 --json basket.json
+    .venv\\Scripts\\python.exe -m backend.scripts.basket_replay \\
+        --codes-file codes.txt --start 2023-01-01 --end 2026-11-01 \\
+        --segment-months 3 --step-months 1 --cost-bps 3 --slippage-bps 10 \\
+        --out segments.jsonl
     .venv\\Scripts\\python.exe -m backend.scripts.basket_replay --help
 
-退出码：0 正常；2 参数 / 代码清单错误；1 行情数据缺失。
+退出码：0 正常；2 参数 / 代码清单错误（含分段区间里一个可用窗口都没有）；
+1 行情数据缺失 / 输出文件写不了。
 """
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import math
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 DEFAULT_CASH = 5600.0
 DEFAULT_LOT = 100
 CALENDAR_CODE = "IDX000300"
+
+#: 成本参数的默认值：0 表示不计成本（默认路径因此与加成本之前逐位一致）。
+DEFAULT_COST_BPS = 0.0
+DEFAULT_SLIPPAGE_BPS = 0.0
+
+#: 1bp = 万分之一；bps 换成乘数时用这个基数。
+BPS_PER_UNIT = 10_000.0
+
+#: 分段参数的默认值：0/0 表示关闭分段，走原来的整段回放。
+DEFAULT_SEGMENT_MONTHS = 0
+DEFAULT_STEP_MONTHS = 0
+
+#: 一段至少 60 个自然日才进样本（与 `backtest_walk_forward.MIN_SEGMENT_DAYS`
+#: 同口径）：再短的话窗口里可能只有两三个交易日，不是「这一段」的读数。
+MIN_SEGMENT_DAYS = 60
+
+#: 现金比较的容差，与 `allocate` / `simulate` 里既有的 `1e-9` 保持一致。
+CASH_EPS = 1e-9
 
 #: `allocate` 余数再分配轮数的硬上界。正常输入的轮数由
 #: `int(cash // 最便宜一手) + n + 1` 决定，远小于这个数；它只防
@@ -56,6 +105,21 @@ def _positive_float(value) -> float | None:
         return None
     if not math.isfinite(number) or number <= 0:
         return None
+    return number
+
+
+def _nonnegative_float(value) -> float:
+    """转成非负的有限浮点数；非法、NaN、inf、负数都返回 0.0。
+
+    `_positive_float` 的姊妹版：成本参数（bps）允许 0（= 不计成本），所以不能
+    沿用「非正即非法」的判定，否则 `cost_bps=0` 会被当成无效值。
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(number) or number <= 0:
+        return 0.0
     return number
 
 
@@ -237,10 +301,85 @@ def rebalance_dates(month_ends: list[str]) -> list[str]:
     return list(month_ends or [])
 
 
+def cost_rates(cost_bps: float = 0.0,
+               slippage_bps: float = 0.0) -> tuple[float, float, float]:
+    """把 bps 折成乘数：返回 `(买入价乘数, 卖出价乘数, 佣金率)`。
+
+    - 买入价乘数 = `1 + slippage_bps / 10000`（滑点让买入更贵）；
+    - 卖出价乘数 = `1 - slippage_bps / 10000`，下夹到 0（`slippage_bps >=
+      10000` 时卖出价按 0 计，否则回款会变成负数）；
+    - 佣金率 = `cost_bps / 10000`，买卖两边都按成交金额乘这个率；上夹到
+      100%（`cost_bps > 10000` 时按 10000 算），否则卖出净回款会变负。
+
+    非法值 / 负数一律按 0 处理；默认 `0.0 / 0.0` 返回 `(1.0, 1.0, 0.0)`。
+    """
+    cost_rate = _nonnegative_float(cost_bps) / BPS_PER_UNIT
+    slip_rate = _nonnegative_float(slippage_bps) / BPS_PER_UNIT
+    buy_multiplier = 1.0 + slip_rate
+    sell_multiplier = 1.0 - slip_rate
+    if sell_multiplier < 0.0:
+        sell_multiplier = 0.0
+    if cost_rate > 1.0:
+        # 佣金率上夹到 100%（10000bp）：再高卖出净回款就会变成负数，现金会被
+        # 「成本」扣穿。夹住之后 `proceeds * (1 - fee_rate) >= 0` 恒成立。
+        cost_rate = 1.0
+    return buy_multiplier, sell_multiplier, cost_rate
+
+
+def _gross_buy_cost(quantity: int, price: float, buy_multiplier: float,
+                    fee_rate: float) -> float:
+    """买入总支出：含滑点的成交额 + 买入边佣金。"""
+    gross = quantity * price * buy_multiplier
+    return gross + gross * fee_rate
+
+
+def _net_sell_proceeds(gross: float, sell_multiplier: float,
+                       fee_rate: float) -> float:
+    """卖出净回款：先按不利滑点打折，再扣卖出边佣金。"""
+    proceeds = gross * sell_multiplier
+    if fee_rate > 0:
+        proceeds -= proceeds * fee_rate
+    return proceeds
+
+
+def _affordable_quantity(quantity: int, price: float, cash: float, lot: int,
+                         buy_multiplier: float, fee_rate: float) -> int:
+    """把 `allocate` 给的股数按整手下调，直到含滑点 + 佣金的支出 ≤ 现金。
+
+    只在成本非零时被调用（默认路径不需要这一层，保证逐位不变）。返回 0 表示
+    连一手都买不起，调用方应跳过该只、把现金留在账上。
+    """
+    if quantity <= 0 or price <= 0 or lot <= 0 or cash <= 0:
+        return 0
+    per_lot = price * lot * buy_multiplier * (1.0 + fee_rate)
+    if not math.isfinite(per_lot) or per_lot <= 0:
+        return 0
+
+    try:
+        lots = int(quantity) // int(lot)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    try:
+        affordable = int((cash + CASH_EPS) // per_lot)
+    except (OverflowError, ValueError):
+        affordable = 0
+    lots = min(lots, max(0, affordable))
+
+    # `per_lot` 与 `_gross_buy_cost` 的舍入可能差 1 ulp：逐手回退到真买得起为止。
+    while lots > 0:
+        if _gross_buy_cost(lots * lot, price, buy_multiplier,
+                           fee_rate) <= cash + CASH_EPS:
+            break
+        lots -= 1
+    return lots * lot
+
+
 def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
              cash: float, lot: int = 100,
              rebalance: list[str] | None = None,
-             max_names: int | None = None) -> dict:
+             max_names: int | None = None, *,
+             cost_bps: float = 0.0,
+             slippage_bps: float = 0.0) -> dict:
     """按日盯市回放整手持仓。
 
     参数
@@ -251,6 +390,23 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     lot            : 每手股数，默认 100。
     rebalance      : 后续再平衡日；首个交易日总是建仓日。
     max_names      : 每次重建时最多参与的标的数（`allocate` 的参数）。
+    cost_bps       : 佣金，1bp = 万分之一，买卖**双边各收**；默认 0.0。
+    slippage_bps   : 成交价的不利滑点，买入 ×(1+bps/1e4)、卖出 ×(1-bps/1e4)；
+                     默认 0.0。
+
+    成本参数都是仅关键字参数，非法 / 负数按 0 处理。默认 `0.0` 时走
+    `has_costs is False` 分支，逐日现金流与未加成本时**完全同一个算式**，
+    所以返回逐位一致（连浮点舍入都不动）。
+
+    成本口径
+    --------
+    - 卖出回款 = 持仓 × 当日价 × 卖出乘数 × (1 - 佣金率)；
+    - 买入支出 = 股数 × 当日价 × 买入乘数 × (1 + 佣金率)；
+    - 买入先用「不含成本的现金」跑 `allocate` 拿到候选股数，再按整手下调到
+      支出 ≤ 现金（`_affordable_quantity`）；一手都买不起就跳过该只、现金留
+      在账上。因此现金永远不会被成本扣成负数，`cash_left >= 0`；
+    - `trades` 仍是**委托笔数**：清仓时每只持仓计 1 笔卖出，实际成交的每只
+      买入计 1 笔；因为买不起而跳过的标的不计。
 
     返回
     ----
@@ -267,6 +423,12 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
         lot_value = int(lot)
     except (TypeError, ValueError, OverflowError):
         lot_value = 0
+
+    buy_multiplier, sell_multiplier, fee_rate = cost_rates(cost_bps,
+                                                           slippage_bps)
+    # 默认 0/0 时这里恒为 False：下面所有成本算式都不执行，连乘法都不多一次。
+    has_costs = buy_multiplier != 1.0 or sell_multiplier != 1.0 \
+        or fee_rate > 0
 
     series: dict[str, list[tuple[str, float]]] = {}
     for code, points in (prices_by_code or {}).items():
@@ -317,7 +479,11 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                 price = marks.get(code)
                 if price is None:
                     continue
-                cash_left += quantity * price
+                proceeds = quantity * price
+                if has_costs:
+                    proceeds = _net_sell_proceeds(proceeds, sell_multiplier,
+                                                  fee_rate)
+                cash_left += proceeds
                 trades += 1
             holdings = {}
 
@@ -329,7 +495,17 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                 price = marks.get(code)
                 if price is None:
                     continue
-                cost = quantity * price
+                if has_costs:
+                    # 现金不够就按整手下调；一手都买不起则跳过该只。
+                    quantity = _affordable_quantity(
+                        quantity, price, cash_left, lot_value,
+                        buy_multiplier, fee_rate)
+                    if quantity <= 0:
+                        continue
+                    cost = _gross_buy_cost(quantity, price, buy_multiplier,
+                                           fee_rate)
+                else:
+                    cost = quantity * price
                 if cost > cash_left + 1e-9:
                     continue
                 cash_left = max(0.0, cash_left - cost)
@@ -370,6 +546,125 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
         "trades": trades,
         "cash_left": max(0.0, cash_left),
     }
+
+
+# ── 纯函数：分段窗口 ──────────────────────────────────────────────────────
+
+
+def add_months(day: date, months: int) -> date:
+    """加 N 个月并**按月末对齐**：1-31 + 1 月 → 2-28（闰年 2-29）。
+
+    与 `backtest_walk_forward.add_months` 同一个算法：先把 (年, 月) 折成月序号
+    相加，再把「日」夹到目标月最后一天。不能用 `timedelta(days=30*N)` —— 月份
+    长度不等会让每段边界慢慢漂移，重叠窗口就失去同一个日历锚点。
+    """
+    index = day.year * 12 + (day.month - 1) + int(months)
+    year, month = divmod(index, 12)
+    month += 1
+    if not 1 <= year <= 9999:
+        raise ValueError(f"{day.isoformat()} 加 {months} 个月后超出可表示范围")
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def _warn(message: str, sink=None) -> None:
+    """warning 出口：给了回调就交给它，否则打到 stderr；绝不中断窗口生成。"""
+    if sink is not None:
+        sink(message)
+        return
+    print(f"warning: {message}", file=sys.stderr)
+
+
+def generate_segments(start, end, segment_months: int = 0,
+                      step_months: int = 0, *, on_warning=None) -> list[dict]:
+    """生成滚动窗口序列 `[{"label", "start", "end"}, ...]`；`0/0` 表示关闭。
+
+    口径与 `backtest_walk_forward.generate_segments` 逐条对齐：
+
+    - 起点每 `step_months` 前进一次，段尾 = 起点 + `segment_months`；
+    - 段尾超过 `end` 截断到 `end`（末段因此可以短于段长）；
+    - 段长 < `MIN_SEGMENT_DAYS`（60 个自然日）的窗口跳过，并发一条 warning；
+    - 起点 == `end` 的那一段长度为 0，直接不生成（连残段都不是）；
+    - `label` 是 `起点_终点`，与 walk_forward 的 `--compare` 配对键同名同形。
+
+    `segment_months` / `step_months` 任一 ≤ 0 都视为关闭，返回 `[]`。日期非法
+    或月份加法溢出抛 `ValueError`（`main` 把它翻成 rc 2）。
+
+    终止性：`step_months ≥ 1` 保证每次至少前进 28 天，循环必然结束。
+    """
+    try:
+        segment = int(segment_months)
+        step = int(step_months)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            "--segment-months / --step-months 只认整数，收到 "
+            f"{segment_months!r} / {step_months!r}") from None
+    if segment <= 0 or step <= 0:
+        return []
+
+    try:
+        first = datetime.strptime(_date_key(start), "%Y-%m-%d").date()
+        last = datetime.strptime(_date_key(end), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise ValueError(f"--start / --end 只认 YYYY-MM-DD，收到 "
+                         f"{start!r} / {end!r}") from None
+    if first > last:
+        raise ValueError(
+            f"--start（{first.isoformat()}）不能晚于 --end（{last.isoformat()}）")
+
+    segments: list[dict] = []
+    cursor = first
+    # 严格小于：`cursor == last` 时这一段长度是 0 天，永远到不了 60 天。
+    while cursor < last:
+        stop = add_months(cursor, segment)
+        if stop > last:
+            stop = last
+        days = (stop - cursor).days
+        label = f"{cursor.isoformat()}_{stop.isoformat()}"
+        if days < MIN_SEGMENT_DAYS:
+            _warn(f"跳过 {label}：只有 {days} 个自然日"
+                  f"（< {MIN_SEGMENT_DAYS}）", on_warning)
+        else:
+            segments.append({"label": label,
+                             "start": cursor.isoformat(),
+                             "end": stop.isoformat()})
+        cursor = add_months(cursor, step)
+    return segments
+
+
+def _marks_asof(prices_by_code: dict[str, dict[str, float]],
+                day: str) -> dict[str, float]:
+    """取 `day` 当日或之前最近一次有效收盘价（与 `simulate` 前向填充同口径）。"""
+    cutoff = _date_key(day)
+    marks: dict[str, float] = {}
+    for code, points in (prices_by_code or {}).items():
+        if not isinstance(points, dict):
+            continue
+        last = None
+        for when, price in points.items():
+            key = _date_key(when)
+            if key > cutoff:
+                continue
+            price_value = _positive_float(price)
+            if price_value is None:
+                continue
+            if last is None or key >= last[0]:
+                last = (key, price_value)
+        if last is not None:
+            marks[str(code)] = last[1]
+    return marks
+
+
+def segment_names(prices_by_code: dict[str, dict[str, float]], day: str,
+                  cash: float, lot: int = 100,
+                  max_names: int | None = None) -> int:
+    """该段首日参与分配的标的数：`len(allocate(...))`（含 0 股的在册代码）。
+
+    口径与 `simulate` 在首日重建时喂给 `allocate` 的 `marks` 一致：用前向填充
+    拿到当日可用的收盘价，所以窗口开始前有价、窗口内停牌的标的也算参与。
+    """
+    return len(allocate(cash, _marks_asof(prices_by_code, day),
+                        lot, max_names))
 
 
 # ── 报表 ──────────────────────────────────────────────────────────────────
@@ -420,11 +715,50 @@ def _table_line(cells: tuple[str, ...], widths: list[int],
     return "| " + " | ".join(parts) + " |"
 
 
-def format_report(result: dict, theoretical: dict | None) -> str:
+def _fmt_bps(value) -> str:
+    """bps 的紧凑写法：`3` / `2.5` / `0`（非法或负数按 0 显示）。"""
+    number = _finite_or_none(value)
+    if number is None or number <= 0:
+        return "0"
+    return f"{number:g}"
+
+
+def _cost_header(cost_bps=0.0, slippage_bps=0.0) -> str:
+    """成本模型的一行摘要，例如 `cost 3bp + slip 10bp`（只列非零项）。
+
+    两项都 ≤ 0（默认）时返回**空串**：默认路径的报表因此逐字节不变，既有断言
+    （所有行等宽）也不会被这行摘要打破。
+    """
+    cost_value = _finite_or_none(cost_bps)
+    slip_value = _finite_or_none(slippage_bps)
+    has_cost = cost_value is not None and cost_value > 0
+    has_slip = slip_value is not None and slip_value > 0
+    parts = []
+    if has_cost:
+        parts.append(f"cost {_fmt_bps(cost_value)}bp")
+    if has_slip:
+        parts.append(f"slip {_fmt_bps(slip_value)}bp")
+    return " + ".join(parts)
+
+
+def _prepend_header(table: str, header: str) -> str:
+    """把成本摘要放到表格上方；比表格窄时右补空格，保持「所有行等宽」。"""
+    if not header:
+        return table
+    width = max(len(line) for line in table.splitlines())
+    return f"{header.ljust(width) if len(header) < width else header}\n{table}"
+
+
+def format_report(result: dict, theoretical: dict | None, *,
+                  cost_bps: float = 0.0,
+                  slippage_bps: float = 0.0) -> str:
     """把回放结果排成定宽 ASCII 表；有理论值时并排列出实际值与差额。
 
     理论值口径来自 `pool_buy_hold_detail`（`ret` / `dd`，百分数）；它没有
     `calmar` 时由 `ret / dd` 补算。所有行宽都 ≤ 100，且只含 ASCII 字符。
+
+    成本参数只影响**表头上方那一行**（`cost 3bp + slip 10bp`）：两项都是 0 时
+    不加这一行，返回与加成本之前逐字节相同的表格。
     """
     result = result if isinstance(result, dict) else {}
     theory = theoretical if isinstance(theoretical, dict) else None
@@ -471,7 +805,69 @@ def format_report(result: dict, theoretical: dict | None) -> str:
     for row in body:
         lines.append(_table_line(row, widths, left_aligned))
     lines.append(border)
-    return "\n".join(lines)
+    table = "\n".join(lines)
+    return _prepend_header(table, _cost_header(cost_bps, slippage_bps))
+
+
+#: 分段报表的列；`names` 是该段参与分配的标的数（见 `segment_names`）。
+SEGMENT_HEADERS = ("label", "ret", "dd", "calmar", "trades", "cash_left",
+                   "names")
+
+
+def segment_record(segment: dict, result: dict, names: int) -> dict:
+    """拼一行 JSONL 记录（字段顺序即写盘顺序，与文档一致）。"""
+    return {
+        "label": segment.get("label"),
+        "start": segment.get("start"),
+        "end": segment.get("end"),
+        "ret": _finite_or_none(result.get("ret")),
+        "dd": _finite_or_none(result.get("dd")),
+        "calmar": _finite_or_none(result.get("calmar")),
+        "trades": _fmt_trades(result.get("trades")),
+        "cash_left": _finite_or_none(result.get("cash_left")),
+        "names": int(names),
+    }
+
+
+def _fmt_trades(value) -> int:
+    """把 `trades` 收成整数（非法按 0），JSONL 里要的是 int 不是 float。"""
+    number = _finite_or_none(value)
+    return 0 if number is None else int(number)
+
+
+def format_segments(records: list[dict], *, cost_bps: float = 0.0,
+                    slippage_bps: float = 0.0) -> str:
+    """把分段结果排成定宽 ASCII 表；成本非零时表头上方多一行摘要。"""
+    rows: list[tuple[str, ...]] = []
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        rows.append((
+            str(record.get("label") or "-"),
+            _fmt_pct(record.get("ret")),
+            _fmt_pct(record.get("dd")),
+            _fmt_ratio(record.get("calmar")),
+            _fmt_int(record.get("trades")),
+            _fmt_money(record.get("cash_left")),
+            _fmt_int(record.get("names")),
+        ))
+
+    widths = [
+        max([len(SEGMENT_HEADERS[index])]
+            + [len(row[index]) for row in rows])
+        for index in range(len(SEGMENT_HEADERS))
+    ]
+    left_aligned = [True] + [False] * (len(SEGMENT_HEADERS) - 1)
+
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    lines = [border,
+             _table_line(SEGMENT_HEADERS, widths, [True] * len(SEGMENT_HEADERS)),
+             border]
+    for row in rows:
+        lines.append(_table_line(row, widths, left_aligned))
+    lines.append(border)
+    table = "\n".join(lines)
+    return _prepend_header(table, _cost_header(cost_bps, slippage_bps))
 
 
 # ── 真实数据接入（惰性 import，单测打桩） ─────────────────────────────────
@@ -640,6 +1036,22 @@ def build_parser() -> argparse.ArgumentParser:
                        help="只在首日建仓，之后不再平衡")
     parser.add_argument("--json", dest="json_path", default=None,
                         help="把参数、理论值和回放结果写到该 JSON 文件")
+    parser.add_argument("--cost-bps", dest="cost_bps", type=float,
+                        default=DEFAULT_COST_BPS,
+                        help="佣金 bps，1bp = 万分之一，买卖双边各收，默认 0")
+    parser.add_argument("--slippage-bps", dest="slippage_bps", type=float,
+                        default=DEFAULT_SLIPPAGE_BPS,
+                        help="成交价不利滑点 bps（买入价上浮、卖出价下调），"
+                             "默认 0")
+    parser.add_argument("--segment-months", dest="segment_months", type=int,
+                        default=DEFAULT_SEGMENT_MONTHS,
+                        help="分段回放：每段长度（月）。0 表示关闭分段")
+    parser.add_argument("--step-months", dest="step_months", type=int,
+                        default=DEFAULT_STEP_MONTHS,
+                        help="分段回放：相邻段起点步进（月），小于段长即为"
+                             "重叠窗口。0 表示关闭分段")
+    parser.add_argument("--out", dest="out_path", default=None,
+                        help="分段模式下把每段一行写进该 JSONL 文件")
     return parser
 
 
@@ -656,6 +1068,96 @@ def _validate_args(parser: argparse.ArgumentParser,
         parser.error("--lot 必须为正整数")
     if args.max_names is not None and args.max_names <= 0:
         parser.error("--max-names 必须为正整数")
+    for flag, value in (("--cost-bps", args.cost_bps),
+                        ("--slippage-bps", args.slippage_bps)):
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"{flag} 必须是非负数（0 = 不计成本）")
+    if args.segment_months < 0 or args.step_months < 0:
+        parser.error("--segment-months / --step-months 不能为负")
+    if (args.segment_months > 0) != (args.step_months > 0):
+        parser.error("--segment-months 与 --step-months 必须同时为正"
+                     "（0/0 = 关闭分段）")
+    if args.out_path is not None and args.segment_months <= 0:
+        parser.error("--out 只在 --segment-months/--step-months 开启时有效")
+    if args.json_path and args.segment_months > 0:
+        parser.error("分段模式下不支持 --json（每段一行请用 --out）")
+
+
+def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]],
+                   dates: list[str]) -> int:
+    """分段回放主路径：切窗 → 逐段 `simulate` → 可选 JSONL；返回退出码。
+
+    每段只用窗口内的交易日和窗口内的再平衡日（首个交易日 + 每月的第一个交易
+    日，`--once` 时只建仓）；价格表仍是整段加载的，窗口之前的收盘价由
+    `simulate` 的前向填充沿用。`--max-names` 与成本参数照原样传下去。
+    """
+    try:
+        segments = generate_segments(args.start, args.end,
+                                     args.segment_months, args.step_months)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not segments:
+        print("error: no usable segment in window（每段至少 "
+              f"{MIN_SEGMENT_DAYS} 个自然日）", file=sys.stderr)
+        return 2
+
+    # 先把「窗口 → 窗口内交易日」算完：既能在建文件之前就判定有没有可用段，
+    # 也能让空窗口的 warning 在写盘之前全部落 stderr。
+    planned: list[tuple[dict, list[str]]] = []
+    for segment in segments:
+        window = [day for day in dates
+                  if segment["start"] <= day <= segment["end"]]
+        if not window:
+            print(f"warning: {segment['label']} has no trading days; "
+                  "skipped", file=sys.stderr)
+            continue
+        planned.append((segment, window))
+    if not planned:
+        print("error: none of the segments has trading days", file=sys.stderr)
+        return 2
+
+    handle = None
+    if args.out_path:
+        try:
+            handle = open(args.out_path, "w", encoding="utf-8")
+        except OSError as exc:
+            print(f"error: cannot write out: {exc}", file=sys.stderr)
+            return 1
+
+    records: list[dict] = []
+    try:
+        for segment, window in planned:
+            if args.once:
+                rebalance: list[str] = []
+            else:
+                rebalance = rebalance_dates(_monthly_first_days(window))
+                if window[0] not in rebalance:
+                    rebalance.insert(0, window[0])
+            result = simulate(
+                prices, window, args.cash, lot=args.lot,
+                rebalance=rebalance, max_names=args.max_names,
+                cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
+            )
+            names = segment_names(prices, window[0], args.cash, args.lot,
+                                  args.max_names)
+            record = segment_record(segment, result, names)
+            records.append(record)
+            if handle is not None:
+                handle.write(json.dumps(record, ensure_ascii=False,
+                                        allow_nan=False))
+                handle.write("\n")
+                handle.flush()  # 逐行 flush：跑到一半被打断也能拿到完整前缀
+    finally:
+        if handle is not None:
+            handle.close()
+
+    print(format_segments(records, cost_bps=args.cost_bps,
+                          slippage_bps=args.slippage_bps))
+    print(f"segments: {len(records)}")
+    if args.out_path:
+        print(f"out: {args.out_path}")
+    return 0
 
 
 def main(argv=None) -> int:
@@ -704,18 +1206,25 @@ def main(argv=None) -> int:
         print("error: no trading days in window", file=sys.stderr)
         return 1
 
+    # 分段模式走独立路径；默认（0/0）不进这个分支，下面的整段回放逐字节不变。
+    if args.segment_months > 0 or args.step_months > 0:
+        return _run_segmented(args, prices, dates)
+
     rebalance = [] if args.once else rebalance_dates(
         _monthly_first_days(dates))
     result = simulate(
         prices, dates, args.cash, lot=args.lot,
         rebalance=rebalance, max_names=args.max_names,
+        cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
     )
     try:
         theoretical = _theoretical(codes, args.start, args.end)
     except Exception:  # noqa: BLE001 - 理论值只是对照，任何失败都跳过
         theoretical = None
 
-    print(format_report(result, theoretical))
+    print(format_report(result, theoretical,
+                        cost_bps=args.cost_bps,
+                        slippage_bps=args.slippage_bps))
     print(f"codes: {len(prices)}")
     print(f"trading days: {len(dates)}")
     print(f"trades: {result['trades']}")
@@ -731,6 +1240,8 @@ def main(argv=None) -> int:
                 "lot": args.lot,
                 "max_names": args.max_names,
                 "monthly": not args.once,
+                "cost_bps": args.cost_bps,
+                "slippage_bps": args.slippage_bps,
             },
             "codes": len(prices),
             "days": len(dates),

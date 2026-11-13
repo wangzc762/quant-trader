@@ -11,7 +11,9 @@ import io
 import json
 import os
 import statistics
+import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -450,6 +452,394 @@ class FactorIcCliTest(unittest.TestCase):
                                os.path.join(self.tmp.name, "ic.json")))
         self.assertEqual(rc, 2)
         self.assertIn("disk full", err)
+
+
+# ── 按标的类别分组（--group-by kind）────────────────────────────────────────
+
+#: `--group-by none`（默认）的 JSON 顶层键，冻结在加分组之前的那一组。
+FROZEN_NONE_TOP_LEVEL_KEYS = ["config", "diagnostics", "ic", "month_ends",
+                              "quantiles"]
+#: `kind` 模式只是在上面多一个 `groups`。
+FROZEN_KIND_TOP_LEVEL_KEYS = ["config", "diagnostics", "groups", "ic",
+                              "month_ends", "quantiles"]
+#: `cross_section_ic()` 的返回键；分组里的 `ic` 也必须是这七个。
+FROZEN_IC_KEYS = ["ic_by_month", "mean", "median", "n_months", "n_points",
+                  "std", "t"]
+FROZEN_CONFIG_KEYS = ["codes", "codes_file", "end", "horizon", "limit",
+                      "quantiles", "start"]
+FROZEN_GROUP_KEYS = ["ic", "n_months", "n_points", "name", "quantiles"]
+
+#: 加分组之前跑出来的黄金报告（`--quantiles 2`，8 个点，两个观测月）。
+#: `main()` 用 `print(report)` 输出，所以期望的 stdout 是它再加一个换行。
+FROZEN_NONE_REPORT = """\
+IC report: technical score vs forward return
+
+summary
+metric      value
+--------  -------
+mean      +1.0000
+median    +1.0000
+std       +0.0000
+t               -
+n_months        2
+n_points        8
+
+IC by month
+month            ic
+----------  -------
+2024-01-31  +1.0000
+2024-02-29  +1.0000
+
+quantile forward returns (percent)
+q  n    mean%  median%
+-  -  -------  -------
+1  4   +8.25%   +6.00%
+2  4  +31.75%  +17.00%"""
+
+
+def _pairs(date, rows):
+    """一行一个 `(code, score, fwd)` 的观测点，用于需要真实代码的用例。"""
+    return [
+        {"date": date, "code": code, "score": score, "fwd": forward}
+        for code, score, forward in rows
+    ]
+
+
+def _fake_kind_module(is_etf):
+    """`backend.engine.instrument_kind` 的替身：单测绝不加载真引擎。"""
+    module = types.ModuleType("backend.engine.instrument_kind")
+    module.is_etf_code = is_etf
+    return module
+
+
+class FactorIcGroupingTest(unittest.TestCase):
+    """分组纯函数：切点、固定顺序、组内独立算 IC、空组不丢。"""
+
+    @staticmethod
+    def _classify(code):
+        """测试用判定器：51/15 开头算 ETF；只验证分组路径，不碰真前缀表。"""
+        return "etf" if str(code)[:2] in ("51", "15") else "stock"
+
+    def _group(self, points, n=3):
+        """注入判定器后跑 `group_statistics()`，全程不 import 引擎。"""
+        with mock.patch.object(factor_ic, "classify_code", self._classify):
+            return factor_ic.group_statistics(points, n)
+
+    @staticmethod
+    def _six(month="2024-01-31"):
+        """3 个 ETF + 3 个个股；两组 score 与 fwd 的相关性反号。"""
+        return _pairs(month, [
+            ("510300", 1.0, 0.01), ("510500", 2.0, 0.02),
+            ("159915", 3.0, 0.03),
+            ("600519", 1.0, 0.03), ("000001", 2.0, 0.02),
+            ("300750", 3.0, 0.01),
+        ])
+
+    def test_kind_splits_three_etf_and_three_stock(self):
+        etf_codes = {"510300", "510500", "159915"}
+        fake = _fake_kind_module(lambda code: str(code) in etf_codes)
+        with mock.patch.dict(sys.modules,
+                             {"backend.engine.instrument_kind": fake}):
+            buckets = factor_ic.split_by_kind(self._six())
+        self.assertEqual(len(buckets["etf"]), 3)
+        self.assertEqual(len(buckets["stock"]), 3)
+        self.assertEqual(len(buckets["etf"]) + len(buckets["stock"]), 6)
+        self.assertEqual({point["code"] for point in buckets["etf"]},
+                         etf_codes)
+
+    def test_classifier_is_called_once_per_point(self):
+        with mock.patch.object(factor_ic, "classify_code",
+                               return_value="stock") as classifier:
+            buckets = factor_ic.split_by_kind(self._six())
+        self.assertEqual(classifier.call_count, 6)
+        self.assertEqual(len(buckets["stock"]), 6)
+        self.assertEqual(buckets["etf"], [])
+
+    def test_classify_code_delegates_to_instrument_kind(self):
+        """判定只走仓库既有函数；假模块顶替，真引擎一次都不 import。"""
+        seen = []
+
+        def is_etf(code):
+            seen.append(code)
+            return str(code).startswith("51")
+
+        fake = _fake_kind_module(is_etf)
+        with mock.patch.dict(sys.modules,
+                             {"backend.engine.instrument_kind": fake}):
+            self.assertEqual(factor_ic.classify_code("510300"), "etf")
+            self.assertEqual(factor_ic.classify_code("600519"), "stock")
+        self.assertEqual(seen, ["510300", "600519"])
+
+    def test_unknown_classification_falls_back_to_stock(self):
+        with mock.patch.object(factor_ic, "classify_code",
+                               return_value=None):
+            buckets = factor_ic.split_by_kind(self._six())
+        self.assertEqual(len(buckets["stock"]), 6)
+        self.assertEqual(buckets["etf"], [])
+
+    def test_non_dict_points_are_skipped(self):
+        points = self._six() + ["junk", None, 42]
+        classifier = mock.Mock(side_effect=self._classify)
+        with mock.patch.object(factor_ic, "classify_code", classifier):
+            buckets = factor_ic.split_by_kind(points)
+        self.assertEqual(sum(len(value) for value in buckets.values()), 6)
+        self.assertEqual(classifier.call_count, 6)
+
+    def test_group_order_is_etf_then_stock(self):
+        groups = self._group(self._six())
+        self.assertEqual([group["name"] for group in groups],
+                         ["etf", "stock"])
+        for group in groups:
+            self.assertEqual(sorted(group), FROZEN_GROUP_KEYS)
+
+    def test_each_group_gets_its_own_monthly_ic(self):
+        points = self._six("2024-01-31") + self._six("2024-02-29")
+        etf, stock = self._group(points)
+        self.assertEqual(etf["n_points"], 6)
+        self.assertEqual(stock["n_points"], 6)
+        self.assertEqual(etf["n_months"], 2)
+        self.assertEqual(stock["n_months"], 2)
+        self.assertAlmostEqual(etf["ic"]["mean"], 1.0, places=12)
+        self.assertAlmostEqual(stock["ic"]["mean"], -1.0, places=12)
+        # 每组仍然按「月内横截面」算：两个月各一个 IC，不是混起来一个。
+        self.assertEqual(sorted(etf["ic"]["ic_by_month"]),
+                         ["2024-01-31", "2024-02-29"])
+        # 混在一起算正负抵消成 0 —— 这正是必须分组算的理由。
+        pooled = factor_ic.cross_section_ic(points)
+        self.assertAlmostEqual(pooled["mean"], 0.0, places=12)
+
+    def test_each_group_gets_its_own_quantiles(self):
+        points = []
+        for month in ("2024-01-31", "2024-02-29"):
+            points += _pairs(month, [
+                ("510300", 1.0, 0.01), ("510500", 2.0, 0.02),
+                ("159915", 3.0, 0.03), ("510600", 4.0, 0.04),
+                ("600519", 1.0, 0.04), ("600520", 2.0, 0.03),
+                ("601398", 3.0, 0.02), ("000001", 4.0, 0.01),
+            ])
+        etf, stock = self._group(points, n=2)
+        self.assertEqual([row["quantile"] for row in etf["quantiles"]], [1, 2])
+        self.assertEqual([row["n"] for row in etf["quantiles"]], [4, 4])
+        self.assertGreater(etf["quantiles"][1]["mean_fwd"],
+                           etf["quantiles"][0]["mean_fwd"])
+        self.assertLess(stock["quantiles"][1]["mean_fwd"],
+                        stock["quantiles"][0]["mean_fwd"])
+
+    def test_empty_group_is_kept_with_zero_points(self):
+        points = _pairs("2024-01-31", [("600519", 1.0, 0.01),
+                                       ("000001", 2.0, 0.02),
+                                       ("601398", 3.0, 0.03)])
+        etf, stock = self._group(points, n=2)
+        self.assertEqual(etf["name"], "etf")
+        self.assertEqual(etf["n_points"], 0)
+        self.assertEqual(etf["n_months"], 0)
+        self.assertIsNone(etf["ic"]["mean"])
+        self.assertIsNone(etf["ic"]["median"])
+        self.assertIsNone(etf["ic"]["std"])
+        self.assertIsNone(etf["ic"]["t"])
+        self.assertEqual(etf["ic"]["ic_by_month"], {})
+        self.assertEqual(etf["quantiles"], [])
+        self.assertEqual(stock["n_points"], 3)
+
+
+class FactorIcGroupReportTest(unittest.TestCase):
+    """分组报告：空组/单月要打 `n/a`，ASCII 定宽，不能静默丢组。"""
+
+    def test_empty_group_reports_na(self):
+        report = factor_ic.format_group_report(
+            "etf", factor_ic.cross_section_ic([]), [])
+        self.assertIn("group: etf", report)
+        self.assertIn("n/a: too few observations", report)
+        self.assertIn("n_points", report)
+        self.assertNotIn("None", report)
+        self.assertNotIn("nan", report.lower())
+        for line in report.splitlines():
+            self.assertLessEqual(len(line), 100, line)
+            line.encode("ascii")
+
+    def test_single_month_group_keeps_mean_but_marks_na(self):
+        points = _day("2024-01-31", [1, 2, 3], [0.01, 0.02, 0.03])
+        report = factor_ic.format_group_report(
+            "stock", factor_ic.cross_section_ic(points), [])
+        self.assertIn("n/a: too few observations", report)
+        # 单月的 mean 算得出来：`n/a` 标的是「样本不足」，不是抹掉读数。
+        self.assertIn("+1.0000", report)
+
+    def test_two_month_group_has_no_na_banner(self):
+        points = _day("2024-01-31", [1, 2, 3], [0.01, 0.02, 0.03])
+        points += _day("2024-02-29", [1, 2, 3], [0.01, 0.02, 0.03])
+        report = factor_ic.format_group_report(
+            "etf", factor_ic.cross_section_ic(points), [])
+        self.assertNotIn("n/a: too few observations", report)
+        self.assertIn("+1.0000", report)
+
+    def test_report_tolerates_unknown_shapes(self):
+        report = factor_ic.format_group_report("stock", {}, [None, "junk"])
+        self.assertIn("group: stock", report)
+        self.assertIn("(none)", report)
+
+
+class FactorIcGroupCliTest(unittest.TestCase):
+    """CLI 契约：none 逐字节不变、kind 的 groups 结构与顺序、bogus → rc 2。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.codes_path = os.path.join(self.tmp.name, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("510300\n510500\n600519\n000001\n")
+
+    def _argv(self, *extra):
+        return ["--codes-file", self.codes_path, *extra]
+
+    @staticmethod
+    def _classify(code):
+        return "etf" if str(code)[:2] in ("51", "15") else "stock"
+
+    @staticmethod
+    def _frozen_points():
+        """与 `FROZEN_NONE_REPORT` 同一份输入：4 个代码 × 2 个月。"""
+        codes = ["510300", "510500", "600519", "000001"]
+        points = []
+        for month, forwards in (("2024-01-31", [0.01, 0.02, 0.03, 0.04]),
+                                ("2024-02-29", [0.10, 0.20, 0.30, 0.90])):
+            for code, score, forward in zip(codes, [1.0, 2.0, 3.0, 4.0],
+                                            forwards):
+                points.append({"date": month, "code": code,
+                               "score": score, "fwd": forward})
+        return points
+
+    def test_none_mode_report_matches_frozen_baseline(self):
+        """黄金文本：加分组之前跑出来的报告，逐字节不许变。"""
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value={"points": self._frozen_points()}):
+            rc, out, err = _run_main(self._argv("--quantiles", "2"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out, FROZEN_NONE_REPORT + "\n")
+
+    def test_none_mode_json_keys_are_frozen(self):
+        json_path = os.path.join(self.tmp.name, "none.json")
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value={"points": self._frozen_points()}):
+            rc, out, err = _run_main(
+                self._argv("--quantiles", "2", "--json", json_path))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("group:", out)
+        with open(json_path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        self.assertEqual(sorted(document), FROZEN_NONE_TOP_LEVEL_KEYS)
+        self.assertEqual(sorted(document["ic"]), FROZEN_IC_KEYS)
+        self.assertEqual(sorted(document["config"]), FROZEN_CONFIG_KEYS)
+        self.assertNotIn("groups", document)
+        self.assertEqual(document["ic"], {
+            "ic_by_month": {"2024-01-31": 1.0, "2024-02-29": 1.0},
+            "mean": 1.0,
+            "median": 1.0,
+            "std": 0.0,
+            "t": None,
+            "n_months": 2,
+            "n_points": 8,
+        })
+
+    def test_explicit_group_by_none_is_byte_identical_to_default(self):
+        first = os.path.join(self.tmp.name, "default.json")
+        second = os.path.join(self.tmp.name, "explicit.json")
+        stub = {"points": self._frozen_points()}
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value=stub):
+            rc_a, out_a, err_a = _run_main(
+                self._argv("--quantiles", "2", "--json", first))
+            rc_b, out_b, err_b = _run_main(
+                self._argv("--group-by", "none", "--quantiles", "2",
+                           "--json", second))
+        self.assertEqual((rc_a, rc_b), (0, 0))
+        self.assertEqual(out_a, out_b)
+        self.assertEqual(err_a, err_b)
+        with open(first, "rb") as handle_a, open(second, "rb") as handle_b:
+            self.assertEqual(handle_a.read(), handle_b.read())
+
+    def test_kind_mode_json_has_groups_in_fixed_order(self):
+        json_path = os.path.join(self.tmp.name, "kind.json")
+        classifier = mock.Mock(side_effect=self._classify)
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value={"points": self._frozen_points()}):
+            with mock.patch("backend.scripts.factor_ic.classify_code",
+                            classifier):
+                rc, out, err = _run_main(self._argv(
+                    "--quantiles", "2", "--group-by", "kind",
+                    "--json", json_path))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        # 每个点判定一次：8 个点，不能重复判定、也不能漏判。
+        self.assertEqual(classifier.call_count, 8)
+        self.assertIn("group: etf", out)
+        self.assertIn("group: stock", out)
+        # 总体先打，小组按 etf、stock 依次跟在后面。
+        self.assertLess(out.index("IC report"), out.index("group: etf"))
+        self.assertLess(out.index("group: etf"), out.index("group: stock"))
+        with open(json_path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        self.assertEqual(sorted(document), FROZEN_KIND_TOP_LEVEL_KEYS)
+        groups = document["groups"]
+        self.assertEqual([group["name"] for group in groups],
+                         ["etf", "stock"])
+        for group in groups:
+            self.assertEqual(sorted(group), FROZEN_GROUP_KEYS)
+            self.assertEqual(sorted(group["ic"]), FROZEN_IC_KEYS)
+            self.assertEqual(group["n_points"], group["ic"]["n_points"])
+            self.assertEqual(group["n_months"], group["ic"]["n_months"])
+        self.assertEqual([group["n_points"] for group in groups], [4, 4])
+        self.assertEqual(document["ic"]["n_points"], 8)
+
+    def test_empty_group_appears_in_report_and_json(self):
+        json_path = os.path.join(self.tmp.name, "empty_group.json")
+        points = _pairs("2024-01-31", [("600519", 1.0, 0.01),
+                                       ("000001", 2.0, 0.02),
+                                       ("601398", 3.0, 0.03)])
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value={"points": points}):
+            with mock.patch("backend.scripts.factor_ic.classify_code",
+                            self._classify):
+                rc, out, err = _run_main(
+                    self._argv("--group-by", "kind", "--json", json_path))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("group: etf", out)
+        self.assertIn("group: stock", out)
+        self.assertIn("n/a", out)
+        with open(json_path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        etf = document["groups"][0]
+        self.assertEqual(etf["name"], "etf")
+        self.assertEqual(etf["n_points"], 0)
+        self.assertEqual(etf["n_months"], 0)
+        self.assertIsNone(etf["ic"]["mean"])
+        self.assertEqual(etf["quantiles"], [])
+        self.assertEqual(document["groups"][1]["n_points"], 3)
+        for line in out.splitlines():
+            self.assertLessEqual(len(line), 100, line)
+            line.encode("ascii")
+
+    def test_kind_mode_with_no_points_prints_both_groups(self):
+        with mock.patch("backend.scripts.factor_ic.load_market_data",
+                        return_value={"points": []}):
+            with mock.patch("backend.scripts.factor_ic.classify_code",
+                            self._classify):
+                rc, out, err = _run_main(self._argv("--group-by", "kind"))
+        self.assertEqual(rc, 0)
+        self.assertIn("no usable observations", err)
+        self.assertIn("group: etf", out)
+        self.assertIn("group: stock", out)
+        self.assertEqual(out.count("n/a: too few observations"), 2)
+
+    def test_group_by_bogus_returns_2(self):
+        with mock.patch("backend.scripts.factor_ic.load_market_data") as provider:
+            rc, _out, err = _run_main(self._argv("--group-by", "bogus"))
+        self.assertEqual(rc, 2)
+        self.assertIn("bogus", err)
+        provider.assert_not_called()
 
 
 if __name__ == "__main__":

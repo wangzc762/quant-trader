@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+import calendar
 import contextlib
 import io
 import json
 import os
 import tempfile
 import unittest
+from datetime import date
 from unittest import mock
 
 from backend.scripts import basket_replay as br
@@ -518,6 +520,559 @@ class BasketReplayCliTest(unittest.TestCase):
 
         self.assertIn("trades: 6", monthly)
         self.assertIn("trades: 2", once)
+
+
+# ── 成本模型 ──────────────────────────────────────────────────────────────
+
+
+class BasketReplayCostModelTest(unittest.TestCase):
+    """`simulate` 的 `cost_bps` / `slippage_bps`：默认不变、成本让收益变小。"""
+
+    DATES = ["2024-01-02", "2024-02-01", "2024-03-01", "2024-04-01"]
+    PRICES = {
+        "AAA": {"2024-01-02": 3.0, "2024-02-01": 3.6, "2024-03-01": 4.2,
+                "2024-04-01": 4.8},
+        "BBB": {"2024-01-02": 5.0, "2024-02-01": 5.5, "2024-03-01": 6.0,
+                "2024-04-01": 6.6},
+    }
+    CASH = 5600.0
+
+    def _run(self, **kwargs):
+        return br.simulate(self.PRICES, self.DATES, self.CASH,
+                           rebalance=self.DATES[1:], **kwargs)
+
+    def test_zero_cost_default_matches_explicit_zero(self):
+        base = self._run()
+        # 零成本基准读数（改动前就长这样，钉住它防止默认路径被顺手改掉）。
+        self.assertAlmostEqual(base["ret"], 45.357143, places=6)
+        self.assertEqual(base["trades"], 14)
+        self.assertEqual(base["cash_left"], 340.0)
+
+        for kwargs in ({"cost_bps": 0.0, "slippage_bps": 0.0},
+                       {"cost_bps": 0, "slippage_bps": 0},
+                       {"cost_bps": -3.0, "slippage_bps": -10.0},
+                       {"cost_bps": float("nan"),
+                        "slippage_bps": float("inf")}):
+            with self.subTest(**kwargs):
+                other = self._run(**kwargs)
+                # 连 nav 的每个浮点数都逐位相等，不是近似。
+                self.assertEqual(other, base)
+
+    def test_commission_reduces_return(self):
+        base = self._run()
+        comm = self._run(cost_bps=30)
+        self.assertAlmostEqual(comm["ret"], 43.209815, places=6)
+        self.assertLess(comm["ret"], base["ret"])
+        self.assertLess(comm["cash_left"], base["cash_left"])
+        # 成本不改「委托笔数」的语义：卖 2 + 买 2 每期照旧。
+        self.assertEqual(comm["trades"], base["trades"])
+
+    def test_slippage_reduces_return(self):
+        base = self._run()
+        slip = self._run(slippage_bps=10)
+        self.assertAlmostEqual(slip["ret"], 44.642774, places=6)
+        self.assertLess(slip["ret"], base["ret"])
+        self.assertLess(slip["cash_left"], base["cash_left"])
+        self.assertEqual(slip["trades"], base["trades"])
+
+    def test_combined_costs_reduce_return_more_than_either(self):
+        base = self._run()
+        comm = self._run(cost_bps=30)
+        slip = self._run(slippage_bps=10)
+        both = self._run(cost_bps=30, slippage_bps=10)
+        self.assertAlmostEqual(both["ret"], 42.491354, places=6)
+        self.assertLess(both["ret"], comm["ret"])
+        self.assertLess(both["ret"], slip["ret"])
+        self.assertLess(comm["ret"], base["ret"])
+        self.assertEqual(both["trades"], 14)
+        self.assertLess(both["cash_left"], slip["cash_left"])
+
+    def test_costs_never_make_cash_negative(self):
+        for kwargs in ({"cost_bps": 30, "slippage_bps": 10},
+                       {"cost_bps": 2000, "slippage_bps": 500},
+                       {"cost_bps": 100000},
+                       {"slippage_bps": 50000},
+                       {"cost_bps": 10000, "slippage_bps": 10000}):
+            with self.subTest(**kwargs):
+                result = self._run(**kwargs)
+                self.assertGreaterEqual(result["cash_left"], 0.0)
+                self.assertGreaterEqual(min(value for _, value in
+                                            result["nav"]), 0.0)
+                self.assertGreaterEqual(result["trades"], 0)
+
+    def test_unaffordable_lots_are_skipped_not_bought_on_credit(self):
+        # 佣金 10000bp（= 100%）时买入支出翻倍：5600 只够一手 900 股 AAA，
+        # 买不起的 BBB 被跳过而不是把现金买成负数。
+        result = self._run(cost_bps=100000)
+        self.assertEqual(result["trades"], 2)  # 买 1 笔 + 次日卖 1 笔
+        self.assertAlmostEqual(result["cash_left"], 200.0, places=6)
+        self.assertLess(result["ret"], self._run()["ret"])
+
+    def test_affordable_quantity_caps_to_whole_lots(self):
+        # 5600 / (3.0 * 100 * 1.0 * 1.1) = 16 手，但候选只有 10 手。
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 5600.0, 100, 1.0, 0.1), 1000)
+        # 佣金 100%：一手要 600，5600 只买得起 9 手。
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 5600.0, 100, 1.0, 1.0), 900)
+        # 滑点 10bp：一手 300.3，18 手封顶，候选 10 手。
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 5600.0, 100, 1.001, 0.0),
+            1000)
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 560.0, 100, 1.001, 0.0), 100)
+        # 一手都买不起 / 输入非法 → 0，调用方跳过。
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 300.0, 100, 1.0, 1.0), 0)
+        self.assertEqual(
+            br._affordable_quantity(0, 3.0, 5600.0, 100, 1.0, 0.0), 0)
+        self.assertEqual(
+            br._affordable_quantity(1000, 3.0, 5600.0, 0, 1.0, 0.0), 0)
+
+    def test_cost_rates_and_clamping(self):
+        self.assertEqual(br.cost_rates(), (1.0, 1.0, 0.0))
+        buy, sell, fee = br.cost_rates(3.0, 10.0)
+        self.assertAlmostEqual(buy, 1.001, places=12)
+        self.assertAlmostEqual(sell, 0.999, places=12)
+        self.assertAlmostEqual(fee, 0.0003, places=12)
+        # 非法 / 负数按 0 处理。
+        self.assertEqual(br.cost_rates(-1, float("nan")), (1.0, 1.0, 0.0))
+        # 滑点 ≥ 10000bp 时卖出乘数夹到 0，回款不会变负。
+        self.assertEqual(br.cost_rates(0, 20000)[1], 0.0)
+        # 佣金率上夹到 100%：否则卖出净回款会被扣成负数。
+        self.assertEqual(br.cost_rates(50000)[2], 1.0)
+
+
+# ── 分段窗口 ──────────────────────────────────────────────────────────────
+
+
+class BasketReplaySegmentWindowTest(unittest.TestCase):
+    """`generate_segments` / `add_months` / `segment_record` 的切窗口径。"""
+
+    START = "2023-01-01"
+    END = "2026-11-01"
+    MONTHS = 3
+    STEP = 1
+
+    @staticmethod
+    def _shift(day: date, months: int) -> date:
+        """独立实现的「加 N 个月、夹到月末」，不复用被测代码。"""
+        index = day.year * 12 + (day.month - 1) + months
+        year, month = divmod(index, 12)
+        month += 1
+        return date(year, month,
+                    min(day.day, calendar.monthrange(year, month)[1]))
+
+    def _windows(self) -> list[tuple[date, date]]:
+        """用真实日历逐窗遍历：不调用 `br.generate_segments` / `add_months`。"""
+        cursor = date.fromisoformat(self.START)
+        last = date.fromisoformat(self.END)
+        windows = []
+        while cursor < last:
+            stop = min(self._shift(cursor, self.MONTHS), last)
+            windows.append((cursor, stop))
+            cursor = self._shift(cursor, self.STEP)
+        return windows
+
+    def test_three_month_windows_over_four_years(self):
+        windows = self._windows()
+        # 2023-01-01 起每 1 个月一个起点、3 个月一段，到 2026-11-01 共 46 个
+        # 候选窗口；末尾 2026-10-01_2026-11-01 只有 31 天，被 60 天门槛挡掉。
+        self.assertEqual(len(windows), 46)
+        kept = [(a, b) for a, b in windows if (b - a).days >= br.MIN_SEGMENT_DAYS]
+        self.assertEqual(len(kept), 45)
+
+        segments = br.generate_segments(self.START, self.END, self.MONTHS,
+                                        self.STEP)
+        self.assertEqual(len(segments), 45)
+        self.assertEqual(
+            [segment["label"] for segment in segments],
+            [f"{a.isoformat()}_{b.isoformat()}" for a, b in kept],
+        )
+        self.assertEqual([segment["start"] for segment in segments],
+                         [a.isoformat() for a, _ in kept])
+        self.assertEqual([segment["end"] for segment in segments],
+                         [b.isoformat() for _, b in kept])
+
+    def test_first_and_last_labels(self):
+        segments = br.generate_segments(self.START, self.END, self.MONTHS,
+                                        self.STEP)
+        self.assertEqual(segments[0]["label"], "2023-01-01_2023-04-01")
+        # 末段被 `--end` 截断：09-01 + 3 个月 = 12-01 > 11-01，所以只到 11-01。
+        self.assertEqual(segments[-1]["label"], "2026-09-01_2026-11-01")
+
+    def test_short_window_is_skipped_with_warning(self):
+        warnings = []
+        segments = br.generate_segments(self.START, self.END, self.MONTHS,
+                                        self.STEP,
+                                        on_warning=warnings.append)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("2026-10-01_2026-11-01", warnings[0])
+        self.assertIn("31", warnings[0])
+        self.assertIn("60", warnings[0])
+        labels = {segment["label"] for segment in segments}
+        self.assertNotIn("2026-10-01_2026-11-01", labels)
+
+    def test_warning_goes_to_stderr_by_default(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            br.generate_segments(self.START, self.END, self.MONTHS, self.STEP)
+        text = err.getvalue()
+        self.assertIn("warning:", text)
+        self.assertIn("2026-10-01_2026-11-01", text)
+
+    def test_month_end_is_clamped_like_walk_forward(self):
+        self.assertEqual(br.add_months(date(2023, 1, 31), 1),
+                         date(2023, 2, 28))
+        self.assertEqual(br.add_months(date(2024, 1, 31), 1),
+                         date(2024, 2, 29))
+        self.assertEqual(br.add_months(date(2024, 3, 31), -1),
+                         date(2024, 2, 29))
+        self.assertEqual(br.add_months(date(2023, 11, 30), 3),
+                         date(2024, 2, 29))
+
+    def test_segments_stay_inside_bounds_and_never_short(self):
+        segments = br.generate_segments(self.START, self.END, self.MONTHS,
+                                        self.STEP)
+        start_bound = date.fromisoformat(self.START)
+        end_bound = date.fromisoformat(self.END)
+        previous = None
+        for segment in segments:
+            start = date.fromisoformat(segment["start"])
+            end = date.fromisoformat(segment["end"])
+            self.assertGreaterEqual(start, start_bound)
+            self.assertLessEqual(end, end_bound)
+            self.assertLess(start, end)
+            self.assertGreaterEqual((end - start).days,
+                                    br.MIN_SEGMENT_DAYS)
+            self.assertEqual(segment["label"],
+                             f"{segment['start']}_{segment['end']}")
+            if previous is not None:
+                self.assertGreater(start, previous)
+            previous = start
+        self.assertEqual(len({segment["label"] for segment in segments}),
+                         len(segments))
+
+    def test_zero_or_half_configuration_is_disabled(self):
+        self.assertEqual(br.generate_segments(self.START, self.END, 0, 0), [])
+        self.assertEqual(br.generate_segments(self.START, self.END, 3, 0), [])
+        self.assertEqual(br.generate_segments(self.START, self.END, 0, 1), [])
+
+    def test_invalid_bounds_raise_value_error(self):
+        with self.assertRaises(ValueError):
+            br.generate_segments("2023/01/01", self.END, 3, 1)
+        with self.assertRaises(ValueError):
+            br.generate_segments("2024-01-01", "2023-01-01", 3, 1)
+
+    def test_segment_record_matches_simulate_reading(self):
+        dates = [day.isoformat() for day in (
+            date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 29),
+            date(2024, 4, 30), date(2024, 6, 28),
+        )]
+        prices = {
+            "AAA": dict(zip(dates, [3.0, 3.2, 3.4, 3.6, 3.8])),
+            "BBB": dict(zip(dates, [5.0, 5.1, 5.3, 5.4, 5.6])),
+        }
+        segments = br.generate_segments("2024-01-01", "2024-04-01", 3, 1)
+        segment = segments[0]
+        window = [day for day in dates
+                  if segment["start"] <= day <= segment["end"]]
+        self.assertEqual(window, dates[:3])
+
+        rebalance = br.rebalance_dates(br._monthly_first_days(window))
+        if window[0] not in rebalance:
+            rebalance.insert(0, window[0])
+        result = br.simulate(prices, window, 5600.0, rebalance=rebalance)
+        record = br.segment_record(
+            segment, result,
+            br.segment_names(prices, window[0], 5600.0),
+        )
+
+        self.assertEqual(list(record), ["label", "start", "end", "ret", "dd",
+                                        "calmar", "trades", "cash_left",
+                                        "names"])
+        self.assertEqual(record["label"], "2024-01-01_2024-04-01")
+        self.assertEqual(record["ret"], result["ret"])  # 百分数，同口径
+        self.assertEqual(record["dd"], result["dd"])
+        self.assertEqual(record["trades"], result["trades"])
+        self.assertEqual(record["cash_left"], result["cash_left"])
+        self.assertEqual(record["names"], 2)
+        # 只用窗口内的交易日：nav 的天数等于窗口天数。
+        self.assertEqual(len(result["nav"]), len(window))
+
+
+# ── 成本报表 ──────────────────────────────────────────────────────────────
+
+
+class BasketReplayCostReportTest(unittest.TestCase):
+    """`format_report` / `format_segments` 的成本表头与等宽不变式。"""
+
+    def setUp(self):
+        self.result = {"ret": 12.3456, "dd": 8.9, "calmar": 1.387,
+                       "trades": 42, "cash_left": 1234.5}
+
+    def test_zero_cost_report_is_unchanged(self):
+        base = br.format_report(self.result, None)
+        explicit = br.format_report(self.result, None, cost_bps=0.0,
+                                    slippage_bps=0.0)
+        invalid = br.format_report(self.result, None, cost_bps=-5,
+                                   slippage_bps=float("nan"))
+        self.assertEqual(base, explicit)
+        self.assertEqual(base, invalid)
+        self.assertNotIn("cost", base)
+        self.assertNotIn("slip", base)
+
+    def test_cost_header_line_above_the_unchanged_table(self):
+        base = br.format_report(self.result, None)
+        text = br.format_report(self.result, None, cost_bps=3,
+                                slippage_bps=10)
+        lines = text.splitlines()
+        self.assertEqual(lines[0].rstrip(), "cost 3bp + slip 10bp")
+        self.assertEqual(lines[1:], base.splitlines())
+        # 头部行右补空格到表格宽度：所有行仍然等宽。
+        self.assertEqual(len({len(line) for line in lines}), 1)
+        self.assertTrue(all(line.isascii() for line in lines))
+
+    def test_only_non_zero_parts_are_listed(self):
+        cost_only = br.format_report(self.result, None, cost_bps=3)
+        slip_only = br.format_report(self.result, None, slippage_bps=2.5)
+        self.assertEqual(cost_only.splitlines()[0].rstrip(), "cost 3bp")
+        self.assertEqual(slip_only.splitlines()[0].rstrip(), "slip 2.5bp")
+
+    def test_segments_table_has_all_columns(self):
+        record = br.segment_record(
+            {"label": "2024-01-01_2024-04-01", "start": "2024-01-01",
+             "end": "2024-04-01"},
+            {"ret": 5.5, "dd": 2.0, "calmar": 2.75, "trades": 7,
+             "cash_left": 12.5},
+            2,
+        )
+        text = br.format_segments([record], cost_bps=3, slippage_bps=10)
+        lines = text.splitlines()
+        self.assertEqual(lines[0].rstrip(), "cost 3bp + slip 10bp")
+        self.assertEqual(len({len(line) for line in lines}), 1)
+        self.assertIn("2024-01-01_2024-04-01", text)
+        self.assertIn("+5.50%", text)
+        self.assertIn("+2.750", text)
+        self.assertTrue(all(header in lines[2] for header in
+                            br.SEGMENT_HEADERS))
+
+    def test_empty_segments_table_does_not_crash(self):
+        text = br.format_segments([])
+        self.assertIn("label", text)
+        self.assertEqual(len({len(line) for line in text.splitlines()}), 1)
+        self.assertIn("cost 3bp",
+                      br.format_segments([], cost_bps=3).splitlines()[0])
+
+
+# ── 分段 CLI ──────────────────────────────────────────────────────────────
+
+
+class BasketReplaySegmentCliTest(unittest.TestCase):
+    """`--segment-months` / `--step-months` / `--out`：切窗、warning、JSONL。"""
+
+    START = "2023-01-01"
+    END = "2026-11-01"
+
+    def _codes_file(self, directory: str, text: str = "AAA\nBBB\n") -> str:
+        path = os.path.join(directory, "codes.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    @staticmethod
+    def _month_ends(start=(2023, 1), end=(2026, 10)) -> list[str]:
+        """每月的最后一个交易日（这里取自然月最后一天，回放不挑周末）。"""
+        days = []
+        year, month = start
+        while (year, month) <= end:
+            day = calendar.monthrange(year, month)[1]
+            days.append(f"{year:04d}-{month:02d}-{day:02d}")
+            month += 1
+            if month > 12:
+                year, month = year + 1, 1
+        return days
+
+    def _prices(self, dates: list[str]) -> dict[str, dict[str, float]]:
+        return {
+            "AAA": {day: round(3.0 + index * 0.02, 4)
+                    for index, day in enumerate(dates)},
+            "BBB": {day: round(5.0 + index * 0.03, 4)
+                    for index, day in enumerate(dates)},
+        }
+
+    def _run(self, extra: list[str], dates: list[str] | None = None,
+             prices: dict | None = None, end: str | None = None):
+        dates = dates if dates is not None else self._month_ends()
+        prices = prices if prices is not None else self._prices(dates)
+        end = end or self.END
+        with tempfile.TemporaryDirectory() as tmp:
+            codes = self._codes_file(tmp)
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(br, "_load_prices", return_value=prices), \
+                    mock.patch.object(br, "_load_calendar",
+                                      return_value=dates), \
+                    mock.patch.object(br, "_theoretical",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = br.main([
+                    "--codes-file", codes, "--start", self.START,
+                    "--end", end, "--cash", "5600",
+                ] + extra)
+            return rc, out.getvalue(), err.getvalue(), tmp
+
+    def _run_with_out(self, extra: list[str], **kwargs):
+        """跑一次 CLI 并把 `--out` 的 JSONL 读回来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "segments.jsonl")
+            rc, stdout, stderr, _ = self._run(extra + ["--out", out_path],
+                                              **kwargs)
+            records = []
+            if os.path.exists(out_path):
+                with open(out_path, "r", encoding="utf-8") as handle:
+                    records = [json.loads(line) for line in handle]
+            return rc, stdout, stderr, records
+
+    def test_segment_jsonl_has_one_line_per_segment(self):
+        rc, stdout, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"])
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("segments: 45", stdout)
+        self.assertIn("out:", stdout)
+        self.assertIn("| label", stdout)
+        self.assertEqual(len(records), 45)
+        # 唯一的 warning 是末尾 31 天那段（2026-10-01_2026-11-01）。
+        self.assertIn("warning:", stderr)
+        self.assertIn("2026-10-01_2026-11-01", stderr)
+
+    def test_jsonl_fields_and_values(self):
+        rc, _, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"])
+        self.assertEqual(rc, 0, stderr)
+        required = ["label", "start", "end", "ret", "dd", "calmar", "trades",
+                    "cash_left", "names"]
+        for record in records:
+            self.assertEqual(list(record), required)
+            self.assertEqual(record["label"],
+                             f"{record['start']}_{record['end']}")
+            self.assertEqual(record["names"], 2)
+            self.assertIsInstance(record["trades"], int)
+            self.assertIsInstance(record["ret"], float)
+            self.assertIsInstance(record["dd"], float)
+            self.assertGreaterEqual(record["cash_left"], 0.0)
+
+    def test_segment_bounds_are_respected(self):
+        rc, _, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"])
+        self.assertEqual(rc, 0, stderr)
+        start_bound = date.fromisoformat(self.START)
+        end_bound = date.fromisoformat(self.END)
+        previous_start = None
+        for record in records:
+            start = date.fromisoformat(record["start"])
+            end = date.fromisoformat(record["end"])
+            self.assertGreaterEqual(start, start_bound)
+            self.assertLessEqual(end, end_bound)
+            self.assertLess(start, end)
+            self.assertGreaterEqual((end - start).days,
+                                    br.MIN_SEGMENT_DAYS)
+            if previous_start is not None:
+                self.assertGreater(start, previous_start)
+            previous_start = start
+
+    def test_short_windows_are_skipped_with_warning(self):
+        dates = self._month_ends(start=(2023, 1), end=(2024, 1))
+        rc, stdout, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"],
+            dates=dates, end="2024-01-15")
+        self.assertEqual(rc, 0, stderr)
+        # 2023-01 起每步 1 个月到 2024-01-15 共 13 个候选窗口：12-01 起 45 天、
+        # 01-01 起 14 天，双双不足 60 天被跳过 → 11 段、2 条 warning。
+        self.assertIn("segments: 11", stdout)
+        self.assertEqual(len(records), 11)
+        self.assertIn("warning:", stderr)
+        self.assertIn("2023-12-01_2024-01-15", stderr)
+        self.assertIn("2024-01-01_2024-01-15", stderr)
+        self.assertNotIn("2023-12-01_2024-01-15",
+                         {record["label"] for record in records})
+
+    def test_costs_flow_into_segment_readings(self):
+        _, _, _, plain = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"])
+        rc, stdout, stderr, charged = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1",
+             "--cost-bps", "30", "--slippage-bps", "10"])
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(len(charged), len(plain))
+        self.assertIn("cost 30bp + slip 10bp", stdout)
+        for base, cost in zip(plain, charged):
+            self.assertEqual(base["label"], cost["label"])
+            self.assertLessEqual(cost["ret"], base["ret"])
+        # 至少有一段真的被成本压低了（全 0 收益的矩阵不成立）。
+        self.assertTrue(any(cost["ret"] < base["ret"]
+                            for base, cost in zip(plain, charged)))
+
+    def test_max_names_flows_into_names_column(self):
+        rc, _, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1",
+             "--max-names", "1"])
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual({record["names"] for record in records}, {1})
+
+    def test_out_requires_segments(self):
+        rc, _, stderr, _ = self._run_with_out([])
+        self.assertEqual(rc, 2)
+        self.assertIn("usage", stderr.lower())
+
+    def test_segment_flags_must_come_together(self):
+        for extra in (["--segment-months", "3"], ["--step-months", "1"]):
+            with self.subTest(extra=extra):
+                rc, _, stderr, _ = self._run_with_out(extra)
+                self.assertEqual(rc, 2)
+                self.assertIn("usage", stderr.lower())
+
+    def test_json_is_rejected_in_segment_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _, stderr, _ = self._run_with_out(
+                ["--segment-months", "3", "--step-months", "1",
+                 "--json", os.path.join(tmp, "x.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("usage", stderr.lower())
+
+    def test_no_usable_segment_returns_2(self):
+        # 2023-01-01 → 2023-02-15：两个候选窗口分别只有 45 / 14 天，全被
+        # 60 天门槛挡掉，一段都跑不了 → rc 2，并且不留下空文件。
+        rc, _, stderr, records = self._run_with_out(
+            ["--segment-months", "3", "--step-months", "1"],
+            dates=self._month_ends(start=(2023, 1), end=(2023, 2)),
+            end="2023-02-15")
+        self.assertEqual(rc, 2)
+        self.assertIn("no usable segment", stderr)
+        self.assertEqual(records, [])
+
+    def test_unwritable_out_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codes = self._codes_file(tmp)
+            dates = self._month_ends()
+            prices = self._prices(dates)
+            missing = os.path.join(tmp, "nope", "segments.jsonl")
+            err = io.StringIO()
+            with mock.patch.object(br, "_load_prices", return_value=prices), \
+                    mock.patch.object(br, "_load_calendar",
+                                      return_value=dates), \
+                    mock.patch.object(br, "_theoretical",
+                                      return_value=None), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = br.main([
+                    "--codes-file", codes, "--start", self.START,
+                    "--end", self.END, "--segment-months", "3",
+                    "--step-months", "1", "--out", missing,
+                ])
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot write out", err.getvalue())
 
 
 if __name__ == "__main__":

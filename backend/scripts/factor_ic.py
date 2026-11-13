@@ -41,6 +41,18 @@
 `mock.patch("backend.scripts.factor_ic.load_market_data", ...)` 之后 `main()` 走的
 仍是完整的校验 → 汇总 → 报告 → JSON 路径，不需要 Mongo 或 pandas。
 
+按类别分组（--group-by kind）
+------------------------------
+`--group-by kind` 把观测点按标的类别拆成 `etf` / `stock` 两组：先打总体（与
+`--group-by none` 逐字节一致），再逐组打小结与分桶表。类别判定只有一处来源：
+`backend.engine.instrument_kind.is_etf_code()`，在 `classify_code()` 内部才
+惰性 import（模块顶层仍然只有标准库）。无法判定的代码归 `stock` —— 把「不
+认识」当成个股，好过当成第三类资产。
+
+JSON 在 `kind` 模式下多一个 `groups` 键，顺序固定 `etf`、`stock`；某组一个点
+都没有时它照常出现（`n_points=0`、`n_months=0`、`mean=None`），报告里写
+`n/a`，不静默丢组、也不崩。
+
 输出
 ----
 表头与报告是纯 ASCII（定宽，行宽 <= 100）；中文只出现在注释与文档字符串里。
@@ -75,6 +87,9 @@ DEFAULT_QUANTILES = 5
 
 #: 交易日历用的基准指数。它只用来取「哪些天开市」，不参与评分。
 CALENDAR_CODE = "IDX000300"
+
+#: `--group-by kind` 的分组键，顺序即报告与 JSON 里的固定顺序（ETF 在前）。
+GROUP_KEYS = ("etf", "stock")
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -376,6 +391,75 @@ def quantile_returns(points: list[dict], n: int = 5) -> list[dict]:
     return result
 
 
+# ── 分组：按标的类别 ────────────────────────────────────────────────────────
+
+def classify_code(code) -> str:
+    """单个代码 → `"etf"` / `"stock"`；无法判定的代码归 `"stock"`。
+
+    判定口径只有一处：`backend.engine.instrument_kind.is_etf_code()`。它只读
+    代码前缀，不查库、不联网；这里**在函数内部**才 import（模块顶层仍然只有
+    标准库），所以 `--help`、纯函数与单测都不会因为要分组而加载引擎。
+
+    这个函数就是注入点：单测用
+    `mock.patch("backend.scripts.factor_ic.classify_code")` 整段替换它，
+    真实的 `is_etf_code` 一次都不会被调用，也就不会连带 pandas/pymongo。
+
+    `is_etf_code()` 认得 `None`、空串、`sh600519`、`600519.SH` 这些写法；实在
+    认不出的（不足 6 位数字）它判 False，于是落到 `"stock"`。组名固定
+    `etf`/`stock` 是有意的：下游按名字取数，不必先列举可能的取值。
+    """
+    from backend.engine.instrument_kind import is_etf_code
+
+    return "etf" if is_etf_code(code) else "stock"
+
+
+def split_by_kind(points: list[dict], classify=None) -> dict[str, list[dict]]:
+    """按标的类别拆点：`{"etf": [...], "stock": [...]}`，两个键总是存在。
+
+    `classify(code) -> "etf"|"stock"`，默认 `classify_code()`；显式传参是为了
+    让单测注入一个不 import 引擎的桩。返回的两组都在（哪怕是空表），调用方不必
+    判空。判定器给出预期外的值（含 None）时归 `stock`，不新造第三组。
+
+    非 dict 的点直接跳过：没有 `code` 就无从分组，也不该被算进任何一组。
+    """
+    resolver = classify or classify_code
+    buckets: dict[str, list[dict]] = {key: [] for key in GROUP_KEYS}
+    for point in points or ():
+        if not isinstance(point, dict):
+            continue
+        kind = resolver(point.get("code"))
+        if kind not in buckets:
+            kind = "stock"
+        buckets[kind].append(point)
+    return buckets
+
+
+def group_statistics(points: list[dict], n_quantiles: int,
+                     classify=None) -> list[dict]:
+    """分组统计：`[{"name", "ic", "quantiles", "n_points", "n_months"}]`。
+
+    顺序固定 `etf`、`stock`。两组的 IC 与分桶各自独立计算：每组内部再按「同一
+    月份内横截面」做秩相关，绝不会把两组混在一起排序（混起来算出来的只是「组间
+    风格差」，不是因子在组内的预测力）。
+
+    某组没有点时 `cross_section_ic([])` 已给出 `n_points=0 / n_months=0 /
+    mean=None`；这个组照常留在结果里，报告与 JSON 不需要特判就能打出 `n/a`。
+    """
+    buckets = split_by_kind(points, classify=classify)
+    result: list[dict] = []
+    for name in GROUP_KEYS:
+        group_points = buckets[name]
+        ic = cross_section_ic(group_points)
+        result.append({
+            "name": name,
+            "ic": ic,
+            "quantiles": quantile_returns(group_points, n_quantiles),
+            "n_points": ic["n_points"],
+            "n_months": ic["n_months"],
+        })
+    return result
+
+
 # ── 纯函数：定宽 ASCII 报告 ─────────────────────────────────────────────────
 
 def _table_line(cells: tuple[str, ...], widths: list[int],
@@ -399,25 +483,29 @@ def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]],
     return "\n".join(lines)
 
 
-def format_report(ic: dict, quant: list[dict]) -> str:
-    """把 IC 汇总与分层收益排成定宽 ASCII 报告（行宽 <= 100，末行无换行）。
+def _report_body(summary: dict, quantiles: list[dict],
+                 missing: str = "-") -> list[str]:
+    """报告正文（标题之外）：小结 → 逐月 IC → 分层收益。
 
-    报告只负责排版，不重算统计：数值一律来自 `cross_section_ic()` /
-    `quantile_returns()`。缺值写 `-`，不写 `None`；空表只留表头加一行
-    `(none)`，避免把「没数据」误读成「表没打印出来」。
+    `missing` 决定缺值怎么排：总体报告写 `-`（「没这个数」），分组报告写
+    `n/a`（「这一组量不出来」）。两者都不写 `None` / `nan`。
     """
-    summary = ic if isinstance(ic, dict) else {}
-    quantiles = [row for row in (quant or ()) if isinstance(row, dict)]
+    def num(value, digits: int = 4) -> str:
+        text = _fmt(value, digits=digits)
+        return missing if text == "-" else text
 
-    lines = ["IC report: technical score vs forward return", ""]
+    def count(value) -> str:
+        text = _fmt_int(value)
+        return missing if text == "-" else text
 
+    lines: list[str] = []
     metric_rows = [
-        ("mean", _fmt(summary.get("mean"))),
-        ("median", _fmt(summary.get("median"))),
-        ("std", _fmt(summary.get("std"))),
-        ("t", _fmt(summary.get("t"), digits=3)),
-        ("n_months", _fmt_int(summary.get("n_months"))),
-        ("n_points", _fmt_int(summary.get("n_points"))),
+        ("mean", num(summary.get("mean"))),
+        ("median", num(summary.get("median"))),
+        ("std", num(summary.get("std"))),
+        ("t", num(summary.get("t"), digits=3)),
+        ("n_months", count(summary.get("n_months"))),
+        ("n_points", count(summary.get("n_points"))),
     ]
     lines.append("summary")
     lines.append(_table(("metric", "value"), metric_rows, (False, True)))
@@ -427,7 +515,7 @@ def format_report(ic: dict, quant: list[dict]) -> str:
     month_rows: list[tuple[str, ...]] = []
     if isinstance(by_month, dict):
         for date in sorted(by_month):
-            month_rows.append((str(date), _fmt(by_month[date])))
+            month_rows.append((str(date), num(by_month[date])))
     lines.append("IC by month")
     lines.append(_table(("month", "ic"), month_rows, (False, True)))
     if not month_rows:
@@ -437,8 +525,8 @@ def format_report(ic: dict, quant: list[dict]) -> str:
     quant_rows: list[tuple[str, ...]] = []
     for row in quantiles:
         quant_rows.append((
-            _fmt_int(row.get("quantile")),
-            _fmt_int(row.get("n")),
+            count(row.get("quantile")),
+            count(row.get("n")),
             _fmt_pct(row.get("mean_fwd")),
             _fmt_pct(row.get("median_fwd")),
         ))
@@ -447,6 +535,45 @@ def format_report(ic: dict, quant: list[dict]) -> str:
                         (True, True, True, True)))
     if not quant_rows:
         lines.append("(none)")
+    return lines
+
+
+def format_report(ic: dict, quant: list[dict]) -> str:
+    """把 IC 汇总与分层收益排成定宽 ASCII 报告（行宽 <= 100，末行无换行）。
+
+    报告只负责排版，不重算统计：数值一律来自 `cross_section_ic()` /
+    `quantile_returns()`。缺值写 `-`，不写 `None`；空表只留表头加一行
+    `(none)`，避免把「没数据」误读成「表没打印出来」。
+
+    这是总体报告：`--group-by none` 只走这条路，输出与加分组之前逐字节一致。
+    """
+    summary = ic if isinstance(ic, dict) else {}
+    quantiles = [row for row in (quant or ()) if isinstance(row, dict)]
+    lines = ["IC report: technical score vs forward return", ""]
+    lines.extend(_report_body(summary, quantiles))
+    return "\n".join(lines)
+
+
+def _insufficient(ic: dict) -> bool:
+    """样本不足给一个可读的 IC：一个点都没有，或有效月份 < 2。"""
+    points = _as_float(ic.get("n_points")) or 0.0
+    months = _as_float(ic.get("n_months")) or 0.0
+    return points < 1.0 or months < 2.0
+
+
+def format_group_report(name: str, ic: dict, quant: list[dict]) -> str:
+    """单个分组的小结 + 分桶表；样本不足时多一行 `n/a`，绝不省略整组。
+
+    缺值一律写 `n/a` 而不是 `-`：分组可能「一个点都没有」，那不是「少了个
+    数字」，而是「这一组量不出来」。行宽同样 <= 100，纯 ASCII。
+    """
+    summary = ic if isinstance(ic, dict) else {}
+    quantiles = [row for row in (quant or ()) if isinstance(row, dict)]
+    lines = [f"group: {name}"]
+    if _insufficient(summary):
+        lines.append("n/a: too few observations for a usable IC")
+    lines.append("")
+    lines.extend(_report_body(summary, quantiles, missing="n/a"))
     return "\n".join(lines)
 
 
@@ -591,6 +718,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quantiles", type=int, default=DEFAULT_QUANTILES,
                         metavar="N",
                         help=f"number of score quantiles (default {DEFAULT_QUANTILES})")
+    parser.add_argument("--group-by", dest="group_by", default="none",
+                        choices=("none", "kind"), metavar="{none,kind}",
+                        help="split the report by instrument kind "
+                             "(default none; kind = ETF vs stock)")
     parser.add_argument("--json", dest="json_path", default=None, metavar="PATH",
                         help="write the summary (IC + quantiles) as JSON")
     parser.add_argument("--limit", type=int, default=0, metavar="N",
@@ -633,6 +764,7 @@ def _plan(args) -> dict:
         "horizon": args.horizon,
         "quantiles": args.quantiles,
         "limit": args.limit,
+        "group_by": args.group_by,
     }
 
 
@@ -722,6 +854,16 @@ def main(argv: list[str] | None = None) -> int:
     ic = cross_section_ic(points)
     quantiles = quantile_returns(points, plan["quantiles"])
     print(format_report(ic, quantiles))
+
+    # 分组只增加输出：总体报告与 JSON 主体在 none/kind 两种模式下完全相同，
+    # 所以 none 模式（默认）的字节不会变。
+    groups = None
+    if plan["group_by"] == "kind":
+        groups = group_statistics(points, plan["quantiles"])
+        for group in groups:
+            print()
+            print(format_group_report(group["name"], group["ic"],
+                                      group["quantiles"]))
     if not points:
         print("[ic] warning: no usable observations", file=sys.stderr)
 
@@ -743,6 +885,8 @@ def main(argv: list[str] | None = None) -> int:
             "month_ends": month_ends,
             "diagnostics": diagnostics,
         }
+        if groups is not None:
+            document["groups"] = groups
         try:
             _write_json(args.json_path, document)
         except OSError as exc:
