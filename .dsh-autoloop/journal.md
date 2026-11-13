@@ -7566,3 +7566,13 @@ base 高出 4.60pp = **4.9σ**。
 2. 审计其它前视/口径风险：`--score-cache` 的负样本、`_bars_cache` 与 `_dates_cache` 的过期阈值、
    停牌日 `has_bar_on` 的三态在离线模式下的行为。
 3. 把 `bars_missing != 0` 做成跑批硬失败（不只是警告），从工具层面防止再出这种污染。
+
+### 7. 线上只读探针（同相位补充验证）
+
+- `backend.config.get_config()` 的生效值：`take_profit_pct 0.35`、`stop_loss_pct 0.08`、`stop_loss_mode pct`、
+  `max_stocks 5`、`max_position_pct 0.2`、`regime_position_scale false`、`hold_mode_regimes []`
+  —— 与 Mongo `user_config` 一致，说明本轮两项线上改动都真的生效了（不是只改了仓库文件）。
+- `RiskEngine()`：`hold_mode_active() = False`（空集不查大盘）、`market_position_scale() = 1.0`（开关关掉）。
+- 两条止损扫描入口在空账本下都不炸：实盘 `generate_stop_signals_real([])` → `[]`，
+  模拟 `generate_stop_signals()` → `0` 条，`stop_scan` 返回 `holdings=0`。
+- 结论：「hold_mode_regimes 默认关 + 折扣已关」这两件事在生产进程里的实际行为与代码一致。
