@@ -8259,3 +8259,49 @@ rc=0
 - A（0.80）与 B（0.95）各自与 `f4_base` 配对：**ret 差 ≥ +1.0pp、胜率 ≥ 60%、dd 均值不劣于 +1.5pp** 三条全过 → 采纳更优的一档进默认（并按开关写进 `config.yaml`，默认仍关）。
 - 只过 1–2 条 → 记「补位无效/有代价」，保留开关不改默认，转下一题（现金停泊 ETF 的产品级对照）。
 - 诊断项：B 的 `exposure_avg` 应 ≥0.90，`topup_buys` 应显著 >0；若 `exposure_avg` 没上去，说明补位被现金/整手卡住，机制判断错了。
+## 第 17 轮 optimize：补位通道落地，但被「下单尺寸」卡死（否决）
+
+### 本轮实现（commit `73db19f`）
+
+- `backend/engine/backtest.py`：`risk_overrides.target_invested`（默认 None=关闭）+ `topup_gap`（默认 0.10，floor = 0.6 − gap = 0.50）；`_topup_picks()` 在 picks/闸门之后、入队之前补位；配额判定抽成 `_quota_allows()` 与正式选股共用；`topup_buys` 计数 + `metrics["target_invested"] = {target, topup_gap, topup_buys, exposure_avg}`（仅开启）。
+- `backend/scripts/exposure_report.py`：新增 `--band-orders`（读 walk_forward `--orders` 的 `{"label","orders"}` JSONL，逐段算仓位，ALL 行按天加权）。
+- 测试：新增 43 例（engine 22 + report 21）；本地 `test_backtest_*.py` 1244 OK、`test_suite_integrity` 4 OK。
+
+### 45 段 A/B（离线冻结、5600、整手、tp35、intraday、score）
+
+| band | ret/段 | dd | 对 base 差 | sd | 95% CI | 胜率 |
+|---|---|---|---|---|---|---|
+| `r17_base`（关闭） | **1.82** | 7.61 | — | — | — | — |
+| `r17_inv80`（target 0.80） | 2.17 | 7.81 | +0.35 | 3.34 | [−0.62, +1.31] | 17/45 |
+| `r17_inv95`（target 0.95） | 2.17 | 7.81 | +0.35 | 3.34 | [−0.62, +1.31] | 17/45 |
+
+dd 差 +0.21（CI [−0.20, +0.64]）。**预登记三条判据：收益差 +0.35 < +1.0 不过、胜率 37.8% < 60% 不过、dd +0.21 不劣于 +1.5 过 → 2/3 不成立，补位不采纳，默认保持关闭。**
+
+### 为什么 0.80 与 0.95 逐位相同（机制事故）
+
+`need = min(slots, max(1, ceil(gap/unit)))`，`unit` = 20% 总资产。仓位低于 0.80 时缺口 ≥ 20% 通常已经 ≥ 1 个 `unit`，两种目标都只补「填满剩余名额」那几只，所以结果必然一样 —— 这不是 bug，是设计上目标值几乎不参与决策。
+
+### 真正的原因：补位订单排队即死（诊断脚本 `data/diag_topup.py`，单段 2026-03→06）
+
+```
+== target 0.95 ret 0 orders 22
+   target_invested: {"target": 0.95, "topup_gap": 0.1, "topup_buys": 4, "exposure_avg": 0.7862}
+   lot_skips 29 cash_skips None
+   exposure mean 0.7862 min 0.0000 max 0.9511
+== target off  ret 0 orders 22
+   exposure mean 0.7862 min 0.0000 max 0.9511
+```
+
+- `topup_buys=4` 确实补了 4 单，但 `lot_skips` 从 25 涨到 29（**正好 +4**）→ 4 单全部在次日开盘因为「一手都买不起」被静默丢弃。
+- 暴露一行没变（0.7862），`orders` 也只有 22 条 —— **补位对成交零贡献，只是占掉了 `pending_buys` 的名额**（`occupied` 提前变满），挤掉原本能成交的正式候选。这才是 +0.35 的来源，不是「多买了票」。
+- 根因：补位只按「目标仓位缺口 ÷ 单笔预算」算只数，**没有按当时的可用现金定尺寸**。`_execute_buy` 用 `int(total_assets × max_position_pct / price / lot)` 算股数，现金不够就返回 0 股。
+
+### 顺带发现：旧 45 段带的部分格子不可复现（尺子要重建基线）
+
+`r17_base`（1.82/7.61）与第 5 轮的 `f4_base`（1.81/7.54）在 45 段里差 2 段（例：`2026-05-01_2026-08-01` f4 是 −1.49，本轮是 −3.16）。用 `--score-cache off` 单跑该段得到 **−3.16**（与 r17 一致）→ 差异来自第 8 轮 `_signals_of` 修复前写进 `score_cache` 的**无 signals 记录**（后续重叠段读到它们 → `compose_score([])` 折成 0.5 → 选股与现在不同）。结论：**第 5–16 轮里带 `--score-cache on` 的 45 段读数有轻微污染，以 `r17_base` 为新基线**，历史 delta 只在「同批生成、同缓存状态」内部可比。
+
+### 下一轮（第 18 轮）方向
+
+1. **补位 v2：按可用现金定尺寸** —— 入队时给订单带 `position_scale = min(1, cash_available / unit)`（`_execute_buy` 已经支持这个键），并按 `floor(cash / (price × lot))` 过滤掉一手都买不起的候选；只有 v2 才谈得上「暴露可调」。
+2. 若 v2 仍不成立，就承认「规则内改不了暴露」，转产品层：现金停泊宽基 ETF（`basket_replay` 加 `--park-in CODE`，不动引擎）。
+3. 顺手项：把 `exposure_report --band-orders` 接进跑批脚本，以后每条带都自带暴露读数（本轮靠手工补跑才拿到）。
