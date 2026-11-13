@@ -289,7 +289,7 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual([value for _, value in result["nav"]], [0.0] * 3)
 
 
-class FormatReportTest(unittest.TestCase):
+class BasketReplayReportTest(unittest.TestCase):
     """`format_report`：定宽、ASCII、行宽与差额列。"""
 
     def setUp(self):
@@ -345,7 +345,7 @@ class FormatReportTest(unittest.TestCase):
         self.assertIn("+2.000", text)
 
 
-class CliTest(unittest.TestCase):
+class BasketReplayCliTest(unittest.TestCase):
     """CLI：rc 2 参数错、rc 0 正常、rc 1 数据缺失；数据入口全部打桩。"""
 
     def _codes_file(self, directory: str, text: str = "AAA\nBBB\n") -> str:

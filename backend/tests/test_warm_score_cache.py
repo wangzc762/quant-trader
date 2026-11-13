@@ -152,6 +152,7 @@ class WarmScoreBatchTest(unittest.TestCase):
         self.assertEqual(rows, [{
             "code": "600000", "date": "2024-01-02",
             "score": 0.71, "evaluable": True, "data_gap": None,
+            "signals": [], "coverage": None,
         }])
 
     def test_keeps_unevaluable_point_with_placeholder_score(self):
@@ -165,7 +166,9 @@ class WarmScoreBatchTest(unittest.TestCase):
         self.assertEqual(rows[0]["evaluable"], False)
         self.assertEqual(rows[0]["data_gap"], "bars")
         self.assertEqual(rows[0]["score"], 0.5)
-        self.assertEqual(set(rows[0]), {"code", "date", "score", "evaluable", "data_gap"})
+        self.assertEqual(set(rows[0]),
+                         {"code", "date", "score", "evaluable", "data_gap",
+                          "signals", "coverage"})
 
     def test_point_exception_becomes_error_row_and_batch_continues(self):
         fake = mock.Mock(side_effect=[
@@ -180,16 +183,29 @@ class WarmScoreBatchTest(unittest.TestCase):
         self.assertEqual(rows[1]["score"], 0.8)
         self.assertNotIn("error", rows[1])
 
-    def test_rows_are_slim_and_picklable(self):
+    def test_rows_carry_signals_but_drop_display_fields(self):
         fake = mock.Mock(return_value={
             "score": 0.66, "evaluable": True, "data_gap": None,
-            "signals": [{"name": "macd", "vote": 1}], "summary": "ok", "coverage": {},
+            "signals": [{"name": "macd", "vote": 1}], "summary": "ok", "coverage": 0.86,
         })
         with mock.patch("backend.engine.qbot_strategies.evaluate_symbol", fake):
             rows = warm.score_batch([("600000", "2024-01-02")])
-        self.assertNotIn("signals", rows[0])
+        # `signals` 必须留下（引擎要用它按 factor_weights 重算分数），
+        # 展示字段（summary）不落缓存。
+        self.assertEqual(rows[0]["signals"], [{"name": "macd", "vote": 1}])
+        self.assertEqual(rows[0]["coverage"], 0.86)
         self.assertNotIn("summary", rows[0])
         self.assertEqual(pickle.loads(pickle.dumps(rows)), rows)
+
+    def test_signals_of_rejects_non_list_payloads(self):
+        self.assertEqual(warm._signals_of({"signals": "oops"}), [])
+        self.assertEqual(warm._signals_of({"signals": None}), [])
+        self.assertEqual(warm._signals_of({}), [])
+        self.assertEqual(warm._signals_of(["not", "a", "dict"]), [])
+        self.assertEqual(
+            warm._signals_of({"signals": [{"name": "rsi"}, None, "x"]}),
+            [{"name": "rsi"}],
+        )
 
 
 class WarmScoreWriteTest(unittest.TestCase):
@@ -220,6 +236,29 @@ class WarmScoreWriteTest(unittest.TestCase):
         warm.write_points(cache, [{"code": "600000", "date": "2024-01-02",
                                    "score": None, "evaluable": True, "data_gap": None}])
         self.assertEqual(cache.puts[0][2]["score"], 0.5)
+
+    def test_signals_are_written_so_engine_can_rescore(self):
+        cache = RecordingCache()
+        signals = [{"name": "macd", "vote": 1}, {"name": "rsi", "vote": -1}]
+        warm.write_points(cache, [{
+            "code": "600000", "date": "2024-01-02", "score": 0.71,
+            "evaluable": True, "data_gap": None,
+            "signals": signals, "coverage": 0.86,
+        }])
+        payload = cache.puts[0][2]
+        self.assertEqual(payload["signals"], signals)
+        self.assertEqual(payload["coverage"], 0.86)
+        self.assertEqual(payload["score"], 0.71)
+
+    def test_empty_signals_are_omitted_to_force_fresh_compute(self):
+        cache = RecordingCache()
+        warm.write_points(cache, [{
+            "code": "600000", "date": "2024-01-02", "score": 0.71,
+            "evaluable": True, "data_gap": None, "signals": [],
+        }])
+        # 没有 signals 就不写这个键：引擎的 `_rescore_cached` 会返回 None，
+        # 从而「当作未命中、现算覆盖」，而不是用 0.5 悄悄改写读数。
+        self.assertNotIn("signals", cache.puts[0][2])
 
     def test_rows_without_code_or_date_are_skipped(self):
         cache = RecordingCache()

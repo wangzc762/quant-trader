@@ -128,7 +128,7 @@ class MonthEndTest(unittest.TestCase):
             ["2024-01-31"])
 
 
-class ForwardReturnTest(unittest.TestCase):
+class FactorIcForwardReturnTest(unittest.TestCase):
     """前向收益：尾部不足 horizon 的日期不出现，horizon=1 是相邻日收益。"""
 
     def test_horizon_two_truncates_tail(self):
@@ -295,7 +295,7 @@ class QuantileReturnsTest(unittest.TestCase):
             factor_ic.quantile_returns([], 0)
 
 
-class FormatReportTest(unittest.TestCase):
+class FactorIcReportTest(unittest.TestCase):
     """报告是 ASCII 定宽表，行宽不得超过 100。"""
 
     def _report(self):
@@ -333,7 +333,7 @@ class FormatReportTest(unittest.TestCase):
         self.assertNotIn("nan", report.lower())
 
 
-class CliTest(unittest.TestCase):
+class FactorIcCliTest(unittest.TestCase):
     """CLI 契约：参数错误 rc 2；打桩 provider 下 rc 0、JSON 落盘。"""
 
     def setUp(self):

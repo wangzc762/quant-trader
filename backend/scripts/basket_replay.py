@@ -486,6 +486,10 @@ def _read_codes(path: str) -> list[str]:
             text = line.strip()
             if not text or text.startswith("#"):
                 continue
+            if "#" in text:
+                text = text.split("#", 1)[0].strip()
+            if not text:
+                continue
             if "," in text:
                 text = text.split(",", 1)[0].strip()
             if not text or text in seen:

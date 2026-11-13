@@ -173,6 +173,21 @@ def _as_text(value) -> str | None:
     return text or None
 
 
+def _signals_of(result) -> list:
+    """取出可缓存的 `signals` 列表；不是 list 或为空一律返回 `[]`。
+
+    缓存里存 `signals` 是为了让引擎能按当前 `factor_weights` 重算分数
+    （`BacktestEngine._score_of`）。这里只做形状校验，不复制内容 —— 子进程
+    pickle 过来的就是普通 dict/list，父进程直接还给缓存即可。
+    """
+    if not isinstance(result, dict):
+        return []
+    signals = result.get("signals")
+    if not isinstance(signals, list):
+        return []
+    return [s for s in signals if isinstance(s, dict)]
+
+
 def score_batch(points) -> list[dict]:
     """算一批点；这是**子进程入口**，只返回可 pickle 的精简 dict。
 
@@ -200,6 +215,12 @@ def score_batch(points) -> list[dict]:
                 # 拿中性分去成交。
                 "evaluable": bool(result.get("evaluable", False)),
                 "data_gap": _as_text(result.get("data_gap")),
+                # `signals` 必须一起存：引擎的 `_score_of` 在配了
+                # `screening.factor_weights`（生产就是这样）且没配 `score_weights`
+                # 时，会用 `compose_score(result["signals"], factor_weights)` 重算
+                # 分数；只存 score 的话它拿到空列表会折成 0.5，回测读数被悄悄改写。
+                "signals": _signals_of(result),
+                "coverage": _as_float(result.get("coverage")),
             })
         except Exception as exc:                      # noqa: BLE001 - 单点失败不中断整批
             rows.append({
@@ -230,11 +251,21 @@ def write_points(cache, rows) -> int:
         if not code or not date:
             continue
         score = _as_float(row.get("score"))
-        cache.put(code, date, {
+        payload = {
             "score": 0.5 if score is None else score,
             "evaluable": bool(row.get("evaluable")),
             "data_gap": _as_text(row.get("data_gap")),
-        })
+        }
+        # 见 `score_batch` 的注释：`signals` 决定引擎能否按当前 factor_weights
+        # 重算分数，缺了就会折成 0.5。空列表视为「没有」，不写这个键，让引擎
+        # 走「当作未命中、现算覆盖」的安全分支。
+        signals = _signals_of(row)
+        if signals:
+            payload["signals"] = signals
+        coverage = _as_float(row.get("coverage"))
+        if coverage is not None:
+            payload["coverage"] = coverage
+        cache.put(code, date, payload)
         written += 1
     return written
 
