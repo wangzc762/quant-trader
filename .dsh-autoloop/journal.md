@@ -8345,3 +8345,64 @@ fail/error lines: 0
 1. **暴露规则的正面测试**：既然「策略 ≈ 市场 × 仓位」，就直接问「仓位该由什么决定」——用 `basket_replay` 加 `--exposure-plan`（月度目标仓位表，可由大盘档位/波动率/回撤生成），对比恒定 0.65：判据仍是 45 段配对 + CI 不含零。
 2. **补位 v2（按现金定尺寸）** 降级为次要：即使修好，它也只能把仓位推到 ~0.79（一手门槛），上限收益有限；先看 1 是否有信号再决定要不要修。
 3. 顺手：跑批脚本一律带 `--orders`，让每条带都自带暴露读数（本轮是手工补跑才拿到）。
+
+## 第 19 轮 analyze：把「暴露」从规则里搬到产品层（月度仓位计划）
+
+### 现状与待办核对（journal 第 18 轮尾部）
+
+- 第 17 轮已证：规则内加补位通道无效（订单排队即死在「一手买不起」），A/B +0.35pp、胜率 37.8%，默认保持关闭。
+- 第 14 轮已证：策略 `f4_base` 1.81/dd 7.54；`bh` 3.18/8.74；10 条随机 5 只篮子 3.19/10.11；原始 `bh × 0.65 ≈ 2.07` ≈ 所有等暴露变体的上限。
+- 待办第 1 项 = 「暴露规则的正面测试」：仓位该由什么决定。本轮把它拆成可执行的三件事。
+
+### 只读诊断（本轮实测）
+
+1. **指数数据在冻结快照里可用**：`bar_store.load_bars("IDX000300", "2020-01-01", "2026-11-06")` → **1,658 行、2020-01-02 → 2026-11-06**；`market_regime.regime_as_of(day)` 在 `QUANT_BARS_OFFLINE=1` 下可用、`source="库存(历史)"`、`degraded` 全为假。
+   抽样：2023-01-03 中性 0.5 / 2023-06-01 **防御** / 2024-01-02 中性 / 2024-10-08 中性 / 2025-04-01 **防御** / 2026-01-05 **进攻** / 2026-10-09 **防御**。
+   → 「按档位调节仓位」所需的一切都能离线算，不需要联网，也不需要改引擎。
+2. **篮子的仓位是每次再平衡日重算的**：`basket_replay.simulate()` 在 `rebalance_set` 的日期先卖后买，`budget_left = cash_left * invest`（`basket_replay.py:604-607`），`allocate(..., invest=...)` 负责把 `ceiling = cash * invest` 分完。
+   → **每个再平衡日单独给一个比例**是天然支持的，只需把常量 `invest` 换成「按日期查表」。
+3. **月度再平衡 + 45 段尺子的关系**：`--segment-months 3 --step-months 1` 里每段只有 3 个月、3 个再平衡日；计划是月度粒度，正好每段 2–3 次决策 —— 与真实产品的调仓频率一致，不会引入「回测里高频择时」的假象。
+4. **口径提醒（写死，防止事后搬门框）**：第 17 轮的 `r17_base`（1.82/7.61）与第 5 轮 `f4_base`（1.81/7.54）有 2 段不可复现，原因是旧 `score_cache` 里的无 signals 记录（已修）。**本轮一律用 `r17_base` 当基准，且所有带必须同批同口径重跑**（离线冻结、5600、整手、`--score-cache on`、`--pool-bh`）。
+
+### 本轮要提出的假设（可证伪）
+
+**H19：仓位择时（按大盘档位/回撤/波动率/均线）能超过「恒定 0.65 仓位」。**
+
+- 若成立：产品层加一层「目标仓位」即可把 1.81 → 2.5~3.0，且不需要动选股规则。
+- 若不成话：说明这份池子里**仓位择时也没有信号**，那么产品的最优解是「恒定仓位 + 更便宜的执行」，最优方向从「调参」转向「降本/降换手/降跟踪误差」。
+
+### 实现设计（下一相位照此落地，范围尽量小）
+
+1. 新 `backend/scripts/exposure_plans.py`（纯函数 + CLI，只读 `bar_store`）：
+   - `load_index_frame(start, end) -> list[tuple[str, float]]`（`IDX000300`，失败返回空列表并 warning）；
+   - `plan_constant(ratio, days) -> list[tuple[str, float]]`；
+   - `plan_by_regime(days, mapping=None)`（`market_regime.regime_as_of` → 进攻 1.00 / 中性 0.65 / 防御 0.35 / 未知 0.65，未知档按中性）；
+   - `plan_by_drawdown(days, window=250)`（相对 250 日收盘高点的回撤：<5% → 0.90、<10% → 0.65、<20% → 0.35、否则 0.15 / 上限 1.0）；
+   - `plan_by_vol(days, target=0.15, window=20)`（`exposure = clamp(target / 已实现年化波动, 0.20, 1.00)`）；
+   - `plan_by_ma(days, fast=20, slow=60)`（`close>MA20>MA60` → 0.90；`close<MA20<MA60` → 0.35；其余 0.65）；
+   - `write_plan(path, name, points)` → `{"name": ..., "points": [["YYYY-MM-DD", 0.72], ...]}`（LF、两位小数、按日期升序）；
+   - CLI `--mode constant|regime|drawdown|vol|ma --start --end --ratio --out --json`。
+2. 改 `backend/scripts/basket_replay.py`：`simulate(..., exposure_plan=None)`，`exposure_plan` 是 `[(date, ratio)]`；每次再平衡日取「不晚于该日的最后一点」，取不到用 `invest`；`--exposure-plan PATH` 与 `--invest` 互斥检查（给了 plan 就以 plan 为准，`--invest` 只当兜底并 warning）；报表头多 `plan <name> (mean 0.72, min 0.35, max 1.00)`；`--json` 的 `params` 仅在用时加 `plan`。**默认路径逐字节不变**（`exposure_plan=None` 时与现在完全一致）。
+3. 实验（下一相位真跑）：3 条篮子（`basket_b1/b2/b3.txt`）× 5 个计划（constant0.65 / regime / drawdown / vol / ma）× 45 段 = **15 条带**，全部 `--bars-offline --score-cache on` 之外的参数与第 17 轮一致，`--cost-bps 3 --slippage-bps 10`。
+
+### 判定（跑之前写死）
+
+对照 = `constant0.65` 同篮子同段。三条全过才算成立：
+1. 配对收益差 `mean_diff ≥ +1.0pp`；
+2. 胜率 `≥ 60%`（≥27/45）；
+3. 回撤均值不比对照差 `> +1.0pp`；
+4. 补充：bootstrap 95% CI 不含零（`backtest_significance`），且 3 条篮子里 ≥2 条同向。
+
+任一计划成立 → 该计划进 journal 结论并考虑产品层落地；全部不成立 → 记录「仓位择时无信号」，第 20 轮转向「降本/降换手」。
+
+### 并行拆分（文件域不相交）
+
+- **worker-plan** · 新建 `backend/scripts/exposure_plans.py` + `backend/tests/test_exposure_plans.py` · 交付五个计划生成器 + `write_plan` + CLI + ≥30 用例（含空/坏数据、日期对齐、边界比例、JSON 形状、`--json` 逐字节稳定）。
+- **worker-replay** · 只改 `backend/scripts/basket_replay.py` + `backend/tests/test_basket_replay.py` · 交付 `--exposure-plan`（`simulate` 参数、CLI、报表头、JSON 参数），并保证 `exposure_plan=None` 时 **orders/nav/ret 逐位不变**（现有 120 例全绿 + ≥12 新例）。
+- **我** · journal/HANDOFF + `data/r19_run.sh` 跑批脚本 + 15 条带的配对与显著性 + 判定（不碰上面两个文件）。
+
+### 下一轮优先级（第 20 轮，若 H19 全否）
+
+1. 降本：`--cost-bps/--slippage-bps` 做敏感度（成本从 3+10bp 加到 6+20bp 时各计划与对照的相对排序是否翻转）。
+2. 降换手：月度 vs 双月 vs 季度再平衡的收益/回撤/成本三角。
+3. 跟踪误差：篮子 vs `bh` 的日收益相关与偏离，量「跟踪池子」要付多少阿尔法税。
