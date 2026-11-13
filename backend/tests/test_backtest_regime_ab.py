@@ -339,6 +339,80 @@ class PoolBuyHoldTest(unittest.TestCase):
         self.assertIsNone(ab.pool_buy_hold([], "2024-01-01", "2024-12-31"))
 
 
+class PoolBuyHoldDetailTest(unittest.TestCase):
+    """池子基准的「收益 + 最大回撤」：等权、逐日前向填充、缺数据当天不参与。"""
+
+    @staticmethod
+    def _store(mapping):
+        class _Bars:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def to_dict(self, _orient="records"):
+                return list(self._rows)
+
+        def _load(code, start=None, end=None):
+            value = mapping[code]
+            if isinstance(value, Exception):
+                raise value
+            return value if value is None else _Bars(value)
+
+        store = mock.MagicMock()
+        store.load_bars.side_effect = _load
+        return store
+
+    def test_returns_ret_and_drawdown(self) -> None:
+        # A: 1.0 → 1.5 → 1.1；B: 1.0 → 0.9 → 1.1；等权净值 1.0 → 1.2 → 1.1
+        store = self._store({
+            "A": [{"close": 10.0}, {"close": 15.0}, {"close": 11.0}],
+            "B": [{"close": 20.0}, {"close": 18.0}, {"close": 22.0}],
+        })
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            detail = ab.pool_buy_hold_detail(["A", "B"], "2024-01-01",
+                                             "2024-12-31")
+        self.assertIsNotNone(detail)
+        self.assertAlmostEqual(detail["ret"], 10.0)
+        self.assertAlmostEqual(detail["dd"], (1.2 - 1.1) / 1.2 * 100.0, places=2)
+
+    def test_single_series_has_zero_drawdown_when_monotone(self) -> None:
+        store = self._store({"A": [{"close": 10.0}, {"close": 11.0}]})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            detail = ab.pool_buy_hold_detail(["A"], "2024-01-01", "2024-12-31")
+        self.assertAlmostEqual(detail["ret"], 10.0)
+        self.assertAlmostEqual(detail["dd"], 0.0)
+
+    def test_missing_day_is_forward_filled_not_dropped(self) -> None:
+        # B 缺中间那天：净值应沿用上一已知值，而不是把 B 踢出组合
+        store = self._store({
+            "A": [{"date": "2024-01-01", "close": 10.0},
+                  {"date": "2024-01-02", "close": 10.0},
+                  {"date": "2024-01-03", "close": 10.0}],
+            "B": [{"date": "2024-01-01", "close": 10.0},
+                  {"date": "2024-01-03", "close": 20.0}],
+        })
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            detail = ab.pool_buy_hold_detail(["A", "B"], "2024-01-01",
+                                             "2024-12-31")
+        # 1.0 → 1.0（B 沿用 1.0）→ 1.5（A 1.0、B 2.0）
+        self.assertAlmostEqual(detail["ret"], 50.0)
+        self.assertAlmostEqual(detail["dd"], 0.0)
+
+    def test_returns_none_when_nothing_usable(self) -> None:
+        store = self._store({"A": None, "B": RuntimeError("boom"),
+                             "C": [{"close": 10.0}]})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            self.assertIsNone(
+                ab.pool_buy_hold_detail(["A", "B", "C"], "2024-01-01",
+                                        "2024-12-31"))
+        self.assertIsNone(ab.pool_buy_hold_detail([], "2024-01-01", "2024-12-31"))
+
+    def test_wrapper_matches_detail(self) -> None:
+        store = self._store({"A": [{"close": 10.0}, {"close": 12.0}]})
+        with mock.patch("backend.engine.bar_store", store, create=True):
+            self.assertAlmostEqual(
+                ab.pool_buy_hold(["A"], "2024-01-01", "2024-12-31"), 20.0)
+
+
 class RiskOverrideTest(unittest.TestCase):
     """`--risk-override` 的字面量解析与 build_config 合并语义。"""
 

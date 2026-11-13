@@ -473,6 +473,88 @@ def pool_buy_hold(codes, start: str, end: str) -> float | None:
     return round(sum(returns) / len(returns) * 100.0, 2)
 
 
+def pool_buy_hold_detail(codes, start: str, end: str) -> dict | None:
+    """池子等权买入持有的「收益 + 最大回撤」，用来做风险调整后的对照。
+
+    为什么要有回撤：`pool_buy_hold` 只给裸收益，于是「策略 1.81% vs 篮子 3.18%」这种
+    读数无法判断谁更值得持有 —— 篮子可能是用双倍回撤换来的。这里按同一批 K 线构造
+    一条**等权、每日再平衡**的净值曲线（每只先归一到自己的首日收盘，缺数据的标的当天
+    不参与、权重自然重新分配），再取首末收益与峰谷回撤。
+
+    只认 `close`，日期列缺失时退回行序（测试里的假数据只有收盘价）。
+    取不到任何可用标的返回 None；单只失败只跳过。
+    """
+    try:
+        from backend.engine import bar_store  # 惰性：本地跑测试时不需要行情库
+    except Exception:  # noqa: BLE001
+        return None
+    series = []
+    for code in codes or ():
+        try:
+            bars = bar_store.load_bars(code, start=start, end=end)
+        except Exception:  # noqa: BLE001 - 单只取数失败不该毁掉整个基准
+            continue
+        if bars is None:
+            continue
+        if hasattr(bars, "to_dict"):
+            rows = bars.to_dict("records")
+        else:
+            rows = list(bars)
+        points = []
+        for index, row in enumerate(rows):
+            try:
+                close = float(row["close"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if close <= 0:
+                continue
+            key = row.get("date")
+            points.append((str(key) if key is not None else index, close))
+        if len(points) < 2:
+            continue
+        base = points[0][1]
+        series.append([(key, close / base) for key, close in points])
+    if not series:
+        return None
+
+    # 时间轴取并集；每只按「最近一次已知值」补齐（前向填充），再逐日等权平均。
+    keys = sorted({key for points in series for key, _ in points},
+                  key=lambda value: (isinstance(value, str), value))
+    latest = [None] * len(series)
+    cursors = [0] * len(series)
+    curve = []
+    for key in keys:
+        for index, points in enumerate(series):
+            while cursors[index] < len(points) and points[cursors[index]][0] <= key:
+                latest[index] = points[cursors[index]][1]
+                cursors[index] += 1
+        available = [value for value in latest if value is not None]
+        if available:
+            curve.append(sum(available) / len(available))
+    if len(curve) < 2 or curve[0] <= 0:
+        return None
+
+    peak = curve[0]
+    max_dd = 0.0
+    for value in curve:
+        peak = max(peak, value)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - value) / peak)
+    return {
+        "ret": round((curve[-1] / curve[0] - 1.0) * 100.0, 2),
+        "dd": round(max_dd * 100.0, 2),
+    }
+
+
+def pool_buy_hold(codes, start: str, end: str) -> float | None:
+    """同一标的池的等权买入持有收益（%）；回撤口径见 `pool_buy_hold_detail`。
+
+    保留这个薄封装是为了让既有调用/测试不用改：内部改走 detail 的口径。
+    """
+    detail = pool_buy_hold_detail(codes, start, end)
+    return None if detail is None else detail["ret"]
+
+
 def build_record(win: str, mode: str, result, seconds: float,
                  pool_bh: float | None = None) -> dict:
     """把一次 `run()` 的返回值折成固定 13 键记录；契约不符抛 `RegimeAbError`。
