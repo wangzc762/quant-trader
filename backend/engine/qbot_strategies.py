@@ -1158,6 +1158,26 @@ def _cached_frame_for_uncounted(symbol: str, as_of_date: str | None = None,
     return frame
 
 
+_first_bar_dates: dict[str, str | None] = {}
+
+
+def _first_bar_date(symbol: str) -> str | None:
+    """库里该标的的最早日线，进程内缓存（`None` 表示查过、确实没有）。
+
+    只给 `_fetch_daily_bars` 的「as_of 早于上市」短路用：这些格子注定
+    evaluable=False，不值得读库更不值得联网。快照不变时最早日线也不变，
+    真追加了更早的历史就重启进程（回测都是短命进程）。
+    """
+    if symbol in _first_bar_dates:
+        return _first_bar_dates[symbol]
+    try:
+        first = bar_store.first_date(symbol)
+    except Exception:  # noqa: BLE001 - 查不到就按未知处理，不影响原有路径
+        first = None
+    _first_bar_dates[symbol] = first
+    return first
+
+
 def _fetch_daily_bars(code: str, instrument_type: str | None,
                       *, as_of_date: str | None = None):
     import pandas as pd
@@ -1180,6 +1200,16 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             anchor_dt = min(anchor_dt, datetime.strptime(as_of, "%Y-%m-%d"))
         except ValueError:
             as_of = None
+
+    # ── 上市日短路：as_of 早于该标的第一根日线 → 直接判「没有数据」 ──────
+    # 回测里约 20% 的 (代码, 日期) 落在上市之前。原来这些格子每次都走
+    # `load_bars` + 联网回补，一段 6 个月能白烧 500 秒，而结论注定是
+    # evaluable=False。最早日线在快照里不会变，进程内缓存一份即可。
+    if as_of:
+        first = _first_bar_date(symbol)
+        if first is not None and as_of < first:
+            return None
+
     start_dt = anchor_dt - timedelta(days=400)
     start = start_dt.strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")

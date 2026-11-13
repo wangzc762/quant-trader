@@ -251,6 +251,23 @@ def coverage(code: str) -> tuple[str | None, str | None, int]:
         return None, None, 0
 
 
+def first_date(code: str) -> str | None:
+    """该标的在库里的最早一根日线（没有数据返回 None）。
+
+    只查一条，给「as_of 早于上市日」的短路用：回测里 20% 的 (代码, 日期)
+    落在标的上市之前，若每次都走 `load_bars` + 联网回补，一个 6 个月段能白烧
+    500 秒，而这些格子本来就注定 evaluable=False。
+    """
+    c = _coll()
+    if c is None:
+        return None
+    try:
+        doc = c.find({"code": _norm(code)}, {"date": 1}).sort("date", 1).limit(1)[0]
+        return str(doc.get("date"))
+    except Exception:
+        return None
+
+
 def _unsettled_today(now: datetime | None = None) -> set[str]:
     """今天已落库、但还没定稿的代码集合（一次查询，供预热排优先级）。"""
     c = _coll()
