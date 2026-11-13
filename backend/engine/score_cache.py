@@ -6,9 +6,14 @@
 时间窗、换个风险开关重跑，都会把**同样的**格子再算一遍。于是把结果落到
 Mongo，下一次直接命中 —— 这是让「一小时一格」降到「几分钟一格」的唯一办法。
 
-正确性靠命名空间：`namespace` 里必须写清快照与权重口径（默认由调用方拼成
-``<bars 集合>:<权重签名>``）。换了快照或改了因子权重 → 命名空间变 → 自然
-不命中，不会读到上一份 K 线算出的分。
+正确性靠两件事：
+1. 命名空间写清**K 线快照与全局因子权重口径**（默认由调用方拼成
+   ``<bars 集合>:<全局权重签名>``）。换了快照或改了全局权重 → 命名空间变 →
+   自然不命中，不会读到上一份 K 线算出的分。
+2. 单次运行的权重覆盖（消融实验）**不进命名空间**，而是把口径写进每条记录
+   （`WEIGHTS_KEY`）。因为 `signals` 与权重无关，不同权重的变体可以共用同一份
+   冷跑结果；命中时口径不符就用 `rescore_signals` 就地重算分数。这样「跑一次
+   冷缓存、之后所有权重变体都免费」成为可能，也不会把别人的分数当自己的。
 
 只缓存 `evaluable=True` 的结果：K 线不足的结果重算极便宜（一次取数就返回），
 存下来只会把库撑大、还会把「那一刻缺数据」固化成一天的结论。
@@ -32,6 +37,10 @@ DEFAULT_BATCH = 500
 # `extract_features` 用 signals 里的 vote）；summary/model_extensions 是给人看的，
 # 存下来只是把文档撑大。
 _KEPT_KEYS = ("score", "evaluable", "data_gap", "coverage", "signals")
+# 这条记录是「哪套权重」算出来的。`signals` 与权重无关，所以不同权重的变体
+# 可以共用同一份缓存；命中时若口径不同，用 `rescore_signals` 就地重算分数。
+WEIGHTS_KEY = "__w"
+DEFAULT_TAG = "default"
 
 _CACHE_DISABLED = "disabled"
 _CACHE_READY = "ready"
@@ -39,10 +48,10 @@ _CACHE_FAILED = "failed"
 
 
 def weights_signature(weights: dict | None) -> str:
-    """显式权重覆盖的短签名；`None`/空字典 = 默认口径。
+    """单次权重覆盖的短签名；`None`/空字典 = 默认口径。
 
-    回测把「本次运行的权重覆盖」折进命名空间，缓存里存的是**分数本身**，不同
-    权重的分数混进同一个命名空间就是直接复用错误结果。
+    只用来给缓存记录打标签（`WEIGHTS_KEY`），**不进命名空间**：记录里的
+    `signals` 与权重无关，读取时按标签判断要不要用 `rescore_signals` 重算。
     """
     if not weights:
         return "default"
@@ -170,7 +179,11 @@ class ScoreCache:
         return len(self._memo)
 
     def get(self, code: str, date_str: str) -> dict | None:
-        """命中返回副本（调用方会就地加工结果），未命中返回 None。"""
+        """命中返回副本（调用方会就地加工结果），未命中返回 None。
+
+        副本里带 `WEIGHTS_KEY`（这条记录是哪个权重口径算出来的）：调用方口径
+        不同时应当用 `signals` 重算分数，而不是直接采信 `score`。
+        """
         if not self.enabled or self._memo_date != date_str:
             return None
         key = str(code).split(".")[0].zfill(6)
@@ -183,8 +196,12 @@ class ScoreCache:
                 for field, value in payload.items()}
 
     # ------------------------------------------------------------------ 写
-    def put(self, code: str, date_str: str, result: dict | None) -> None:
-        """把刚算出来的结果排队；evaluable=False 的不存。"""
+    def put(self, code: str, date_str: str, result: dict | None,
+            tag: str = DEFAULT_TAG) -> None:
+        """把刚算出来的结果排队；evaluable=False 的不存。
+
+        `tag` 写明这份分数用的是哪套权重口径（`DEFAULT_TAG` = 全局配置口径）。
+        """
         if not self.enabled:
             return
         if isinstance(result, dict) and result.get("evaluable") is False:
@@ -192,6 +209,7 @@ class ScoreCache:
         payload = slim_result(result)
         if not payload:
             return
+        payload[WEIGHTS_KEY] = str(tag or DEFAULT_TAG)
         key = str(code).split(".")[0].zfill(6)
         if self._memo_date == date_str:
             self._memo[key] = payload

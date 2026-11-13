@@ -174,6 +174,24 @@ def calc_atr(code: str, instrument_type: str | None = None, period: int = 14,
     return round(float(val), 4) if val == val else None
 
 
+def rescore_signals(signals: list[dict], weights: dict[str, float] | None = None) -> float:
+    """只凭因子投票重算分数，口径与 `_evaluate_symbol_uncached` 完全一致。
+
+    存在的理由：跨进程评分缓存存 `signals`（与权重无关），权重在读取时再合成。
+    一次冷跑之后，任何权重变体（消融/调参）都不必重算指标，也不会把别的权重
+    算出的分数当成自己的。两处共用同一个函数，避免「缓存里的分数」和「现算的
+    分数」在某个分支上悄悄分叉。
+    """
+    if weights is not None:
+        from backend.engine.factor_composer import compose_score
+        return compose_score(signals, _resolve_weights(weights))
+    custom_weights = _get_custom_weights()
+    if custom_weights:
+        from backend.engine.factor_composer import compose_score
+        return compose_score(signals, custom_weights)
+    return _combine_votes(signals)
+
+
 def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
                               *, as_of_date: str | None = None,
                               weights: dict[str, float] | None = None) -> dict:
@@ -223,15 +241,7 @@ def _evaluate_symbol_uncached(code: str, instrument_type: str | None = None,
     signals = [s for s in signals if s]
 
     # 优先用「策略工坊→应用到选股」的自定义因子权重；调用方带 weights 时按次覆盖
-    if weights is not None:
-        custom_weights = _resolve_weights(weights)
-    else:
-        custom_weights = _get_custom_weights()
-    if custom_weights:
-        from backend.engine.factor_composer import compose_score
-        score = compose_score(signals, custom_weights)
-    else:
-        score = _combine_votes(signals)
+    score = rescore_signals(signals, weights)
     positive = [s["name"] for s in signals if s["vote"] > 0]
     negative = [s["name"] for s in signals if s["vote"] < 0]
     neutral = [s["name"] for s in signals if s["vote"] == 0]

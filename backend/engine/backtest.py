@@ -718,16 +718,13 @@ class BacktestEngine:
 
         # ── 跨进程评分缓存（默认关）───────────────────────────────
         # 关掉时这条路径逐字节不变：不建连接、不查库、metrics 不多键。
-        # 打开后同一 (代码, 日期) 的分数在**同一命名空间**内复用；命名空间默认
-        # 含 bars 集合名与权重签名，所以换快照/换权重不会读到旧的分数。
+        # 打开后同一 (代码, 日期) 的 `signals` 在**同一命名空间**内复用；命名空间
+        # 只含 bars 集合名与全局权重签名，**单次 score_weights 不进命名空间**
+        # （见下）：signals 与权重无关，口径不同时读取端用 rescore 重算即可，
+        # 这样一次冷跑之后任何权重变体都不用再算指标。
+        self._weights_tag = (score_cache.DEFAULT_TAG if self.score_weights is None
+                             else "w" + score_cache.weights_signature(self.score_weights))
         cache_namespace = str(config.get("score_cache_namespace") or "")
-        if self.score_weights is not None:
-            # 显式 score_weights 必须进命名空间：缓存里存的就是分数，跨权重复用
-            # 等于直接拿别的消融格的结果。用户给了自定义命名空间也照样追加，
-            # 「不会串味」比「命名空间好看」重要。
-            weights_tag = f"w{score_cache.weights_signature(self.score_weights)}"
-            cache_namespace = (f"{cache_namespace}:{weights_tag}" if cache_namespace
-                               else score_cache.default_namespace(extra=weights_tag))
         self.score_cache = score_cache.ScoreCache(
             enabled=bool(config.get("score_cache", False)),
             namespace=cache_namespace,
@@ -794,21 +791,50 @@ class BacktestEngine:
         命中返回的是**副本**（`ScoreCache.get` 复制过）：调用方会往结果里补字段，
         共享同一份对象会把这天之后的所有命中都写脏。
 
+        缓存里存的是 `signals` + 一条「这套分数由哪套权重算出」的标签。标签与本次
+        运行一致 → 直接采信；不一致 → 用 `rescore_signals` 就地重算分数（指标不重算），
+        这样消融实验共用同一份冷跑结果，既快也不会串味。
+
         `score_weights` 非 None 时原样传给 `evaluate_symbol`（单次权重覆盖）；
         为 None 时调用形状与历史完全一致（位置参数 + as_of_date），既有测试
         直接断言这个调用签名。
         """
         cached = self.score_cache.get(code, date_str) if self.score_cache.enabled else None
         if cached is not None:
-            return cached
+            stored_tag = str(cached.pop(score_cache.WEIGHTS_KEY,
+                                        score_cache.DEFAULT_TAG))
+            if stored_tag == self._weights_tag:
+                return cached
+            rescored = self._rescore_cached(cached)
+            if rescored is not None:
+                return rescored
+            # 没有 signals 就没法重算：当作未命中，照旧现算一份覆盖掉。
         if self.score_weights is not None:
             result = evaluate_symbol(code, as_of_date=date_str,
                                      weights=self.score_weights)
         else:
             result = evaluate_symbol(code, as_of_date=date_str)
         if self.score_cache.enabled:
-            self.score_cache.put(code, date_str, result)
+            self.score_cache.put(code, date_str, result, tag=self._weights_tag)
         return result
+
+    def _rescore_cached(self, cached: dict) -> dict | None:
+        """用缓存里的 `signals` 按本次权重口径重算分数；无法重算返回 None。
+
+        只换 `score`，其余字段（evaluable/coverage/signals）与缓存里逐字相同；
+        取整口径与 `_evaluate_symbol_uncached` 的 `round(score, 3)` 一致。
+        """
+        signals = cached.get("signals")
+        if not isinstance(signals, list) or not signals:
+            return None
+        try:
+            from backend.engine.qbot_strategies import rescore_signals
+
+            cached["score"] = round(rescore_signals(signals, self.score_weights), 3)
+        except Exception as exc:  # noqa: BLE001 - 重算失败宁可现算一份
+            logger.debug("缓存分数重算失败（%s），改为重新计算", exc)
+            return None
+        return cached
 
     def _simulate_day(self, date_str: str):
         from backend.engine.qbot_strategies import get_close_price, get_open_price

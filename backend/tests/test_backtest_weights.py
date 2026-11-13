@@ -362,24 +362,76 @@ class ScoreWeightsEngineTest(unittest.TestCase):
         engine = _engine(factor_weights={"布林线均值回归": 1.0})
         self.assertEqual(engine._score_of({"score": 0.42, "signals": signals}), 0.85)
 
-    def test_cache_namespace_folds_in_weights(self) -> None:
+    def test_namespace_is_shared_across_weights(self) -> None:
+        """权重覆盖不进命名空间：signals 与权重无关，缓存可以共用、读取时重算。"""
         plain = _engine(score_cache=True)
         one = _engine(score_cache=True, score_weights={"布林线均值回归": 0.0})
         two = _engine(score_cache=True, score_weights={"RSRS择时": -0.5})
-        same = _engine(score_cache=True, score_weights={"布林线均值回归": 0.0})
         self.assertEqual(plain.score_cache.namespace, sc.default_namespace())
-        self.assertNotEqual(one.score_cache.namespace, plain.score_cache.namespace)
-        self.assertNotEqual(one.score_cache.namespace, two.score_cache.namespace)
-        self.assertEqual(one.score_cache.namespace, same.score_cache.namespace)
-        self.assertIn(sc.weights_signature({"布林线均值回归": 0.0}),
-                      one.score_cache.namespace)
+        self.assertEqual(one.score_cache.namespace, plain.score_cache.namespace)
+        self.assertEqual(two.score_cache.namespace, plain.score_cache.namespace)
+        # 但每条记录带着自己的口径标签，命中后会据此判断要不要重算。
+        self.assertEqual(plain._weights_tag, sc.DEFAULT_TAG)
+        self.assertEqual(one._weights_tag,
+                         "w" + sc.weights_signature({"布林线均值回归": 0.0}))
+        self.assertNotEqual(one._weights_tag, two._weights_tag)
 
-    def test_explicit_namespace_gets_weights_appended(self) -> None:
+    def test_explicit_namespace_is_kept_verbatim(self) -> None:
         engine = _engine(score_cache=True, score_cache_namespace="frozen",
                          score_weights={"RSRS择时": -0.5})
-        expected = ("frozen:w"
-                    + sc.weights_signature({"RSRS择时": -0.5}))
-        self.assertEqual(engine.score_cache.namespace, expected)
+        self.assertEqual(engine.score_cache.namespace, "frozen")
+        self.assertEqual(engine._weights_tag,
+                         "w" + sc.weights_signature({"RSRS择时": -0.5}))
+
+    def test_cached_signals_are_rescored_for_other_weights(self) -> None:
+        """缓存里存的是「另一套权重」算出的分数：必须用 signals 重算，不能照抄。"""
+        engine = _engine(score_weights={"布林线均值回归": 0.0})
+        cached = {"score": 0.999, "evaluable": True,
+                  "signals": [{"name": "RSRS择时", "vote": 1.0, "detail": ""}],
+                  sc.WEIGHTS_KEY: "w" + "0" * 12}
+        engine.score_cache = mock.Mock(enabled=True, get=lambda *_: dict(cached))
+        with mock.patch.object(bt, "evaluate_symbol") as patched:
+            result = engine._evaluate_with_cache("600000", "2024-01-02")
+        patched.assert_not_called()
+        self.assertNotEqual(result["score"], 0.999)
+        self.assertNotIn(sc.WEIGHTS_KEY, result)
+
+    def test_rescored_score_equals_a_fresh_weighted_evaluation(self) -> None:
+        """重算路径必须与「现算一份带权重的结果」逐位相同，否则缓存会悄悄改读数。"""
+        from backend.engine.qbot_strategies import rescore_signals
+
+        weights = {"布林线均值回归": 0.0, "RSRS择时": -0.5}
+        signals = [{"name": "布林线均值回归", "vote": -1.0, "detail": ""},
+                   {"name": "RSRS择时", "vote": 1.0, "detail": ""},
+                   {"name": "均线/EMA", "vote": 0.0, "detail": ""}]
+        engine = _engine(score_weights=weights)
+        cached = {"score": 0.5, "evaluable": True, "signals": signals,
+                  sc.WEIGHTS_KEY: "w" + "f" * 12}
+        engine.score_cache = mock.Mock(enabled=True, get=lambda *_: dict(cached))
+        result = engine._evaluate_with_cache("600000", "2024-01-02")
+        self.assertEqual(result["score"], round(rescore_signals(signals, weights), 3))
+
+    def test_same_tag_hit_is_used_as_is(self) -> None:
+        engine = _engine()
+        cached = {"score": 0.777, "evaluable": True, "signals": [{"name": "x", "vote": 1}],
+                  sc.WEIGHTS_KEY: sc.DEFAULT_TAG}
+        engine.score_cache = mock.Mock(enabled=True, get=lambda *_: dict(cached))
+        with mock.patch.object(bt, "evaluate_symbol") as patched:
+            result = engine._evaluate_with_cache("600000", "2024-01-02")
+        patched.assert_not_called()
+        self.assertEqual(result["score"], 0.777)
+        self.assertNotIn(sc.WEIGHTS_KEY, result)
+
+    def test_hit_without_signals_falls_back_to_fresh_evaluation(self) -> None:
+        engine = _engine(score_weights={"RSRS择时": -0.5})
+        engine.score_cache = mock.Mock(
+            enabled=True,
+            get=lambda *_: {"score": 0.5, sc.WEIGHTS_KEY: "w" + "1" * 12})
+        fresh = _payload()
+        with mock.patch.object(bt, "evaluate_symbol", return_value=fresh) as patched:
+            result = engine._evaluate_with_cache("600000", "2024-01-02")
+        patched.assert_called_once()
+        self.assertEqual(result, fresh)
 
 
 class ScoreWeightsNamespaceTest(unittest.TestCase):

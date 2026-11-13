@@ -53,8 +53,10 @@ class FakeCache:
         self.hits += 1
         return dict(hit)
 
-    def put(self, code, date_str, result):
+    def put(self, code, date_str, result, tag="default"):
         self.puts.append((code, date_str, result.get("score") if result else None))
+        self.tags = getattr(self, "tags", [])
+        self.tags.append(tag)
 
     def flush(self):
         self.flushed += 1
