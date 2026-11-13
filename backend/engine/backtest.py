@@ -37,6 +37,11 @@ _SELECTION_RANKS = ("score", "reverse", "random", "rel20")
 # 而漂移后 reason 会把「其实没到线」记成别的态 —— 静默的归因错误。
 _BUY_SCORE_THRESHOLD = 0.6
 
+# 目标仓位补位的默认宽度（`risk_overrides.topup_gap`）：补位下限 =
+# 买入线 - 0.10 = 0.50。为什么是 0.10：0.5 附近还是「有信号、只是不够强」的
+# 边缘，再往下就是噪声了 —— 补位是「把闲置现金填进仓位」，不是「降标买票」。
+_TOPUP_GAP_DEFAULT = 0.10
+
 # 候选归因四态（reason 的全部取值，也是 metrics["candidate_reasons"] 的键序）。
 # 顺序固定：ok → no_signal → below_threshold → no_slot，跨轮比较时不能改。
 _CANDIDATE_REASONS = ("ok", "no_signal", "below_threshold", "no_slot")
@@ -97,6 +102,18 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 用于「半仓 vs 满仓」的纯仓位对照。它与大盘档位的动态 position_scale
     # 相乘（只在选股出口乘一次），不动评分/买入线/排序/择时。
     "position_scale",
+    # 目标仓位补位（默认 None = 关闭，实验通道）：账户目标仓位按
+    # 「总资产 × target_invested」算，收盘时若实际仓位低于它，就从**没过买入线
+    # 但 >= floor** 的候选里按同一 `_rank_candidates` 补几只进去。要解决的是
+    # 「止损/止盈清仓后当天候选全在 0.6 以下，picks 为空、现金一直躺着」——
+    # 实测仓位长期只有 61~70%。它默认关闭：买入线/排序/配额一个字节不改，
+    # 关闭时选股路径与改动前逐字节一致，所以只能当实验通道。
+    "target_invested",
+    # 补位下限的宽度（默认 0.10，target_invested 的从属参数）：floor =
+    # buy_score_threshold - topup_gap。单给不生效（没有主开关就没有补位），
+    # 但它写错时只回落 0.10、不会把主开关悄悄关掉 —— 与 target_invested
+    # 「非法即关闭」不同，理由见 `_parse_topup_gap`。
+    "topup_gap",
 })
 
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
@@ -191,6 +208,34 @@ def _parse_fraction(value, key: str) -> float | None:
     if not math.isfinite(number) or not 0.0 < number < 1.0:
         logger.warning("%s 超出 (0, 1)（%r），按关闭处理", key, value)
         return None
+    return number
+
+
+def _parse_topup_gap(value) -> float:
+    """解析补位下限的宽度（`risk_overrides.topup_gap`），非法值回落 0.10。
+
+    为什么不能复用 `_parse_fraction`：那个 parser 的语义是「非法 = 关掉这个
+    功能」，而 topup_gap 是 target_invested 的**从属参数** —— 主开关已经由
+    target_invested 决定，一个写错的小数不该把整条补位通道悄悄关掉（读数会
+    看起来像「补位没用」，正是最难查的一类实验事故）。所以这里唯一的兜底
+    是回到默认宽度 0.10；缺省/None 不 warning（绝大多数轮次根本不补位）。
+    """
+    if value is None:
+        return _TOPUP_GAP_DEFAULT
+    if isinstance(value, bool):
+        logger.warning("topup_gap 不接受 bool（%r），回落 %.2f",
+                       value, _TOPUP_GAP_DEFAULT)
+        return _TOPUP_GAP_DEFAULT
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("topup_gap 不是数值（%r），回落 %.2f",
+                       value, _TOPUP_GAP_DEFAULT)
+        return _TOPUP_GAP_DEFAULT
+    if not math.isfinite(number) or not 0.0 < number < 1.0:
+        logger.warning("topup_gap 超出 (0, 1)（%r），回落 %.2f",
+                       value, _TOPUP_GAP_DEFAULT)
+        return _TOPUP_GAP_DEFAULT
     return number
 
 
@@ -667,6 +712,27 @@ class BacktestEngine:
             risk_overrides.get("position_scale"), "position_scale")
         self.position_scale: float = (
             1.0 if _raw_position_scale is None else _raw_position_scale)
+        # 目标仓位补位（默认关闭）：旧路径只看 0.6 买入线 —— 某天候选全在
+        # 0.50~0.59 时 picks 为空、现金原地不动，止损/止盈清仓后仓位长期只有
+        # 61~70%。打开后按「总资产 × target_invested」算目标仓位，差额用
+        # **没过线但 >= floor** 的候选按同一 `_rank_candidates` 补进去。
+        # 解析复用 `_parse_fraction`：(0, 1) 内的数值/数值字符串生效，
+        # None/bool/非数值/<=0/>=1/NaN 一律 None = 关闭（parser 会 warning）。
+        # 注意 1.0 也被 parser 判非法：「满仓」本来就不可能做到（手数取整 +
+        # 手续费），按关闭处理比跑出半条通道更诚实。
+        self.target_invested: float | None = _parse_fraction(
+            risk_overrides.get("target_invested"), "target_invested")
+        # 补位下限的宽度（默认 0.10）：floor = buy_score_threshold - topup_gap。
+        # 它是从属参数，单给 topup_gap 不产生任何补位（主开关还是 None）。
+        self.topup_gap: float = _parse_topup_gap(
+            risk_overrides.get("topup_gap"))
+        # 补位下限：低于这条线的候选即使开了补位也不买 —— 补位只填仓位，
+        # 不负责把「明显没信号」的票买进来。
+        self.topup_floor: float = max(
+            0.0, self.buy_score_threshold - self.topup_gap)
+        # 补位买入的只数（只在 target_invested 打开时进 metrics）：与
+        # pending_buys 的增量对照读，差出来的部分就是被配额/买不起吃掉的。
+        self.topup_buys: int = 0
 
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
         # position_scale = 决策日大盘档位给的仓位系数（默认 1.0）。它必须跟着
@@ -997,6 +1063,11 @@ class BacktestEngine:
         if occupied < self.max_stocks:
             pending_sell_codes = {o["code"] for o in self.pending_sells}
             scores = []
+            # 补位候选池（只在 target_invested 打开时收集）：没过 0.6 线、但
+            # score >= floor 的那批。关闭时它保持空列表，打分循环里一次判断都
+            # 不多做 —— 默认路径不为补位付任何收集/排序成本。元素与 scores 同形
+            # (code, score, result)，排序口径也共用 `_rank_candidates`。
+            below_threshold = []
             evaluable_count = 0
             skipped_today = 0
             # 一天只查一次库：把「这一天、这批代码」已算过的分数一次性拿回来。
@@ -1049,6 +1120,13 @@ class BacktestEngine:
                         cand_top_unbuyable = score
                 if score >= self.buy_score_threshold:
                     scores.append((code, score, result))
+                elif (self.target_invested is not None
+                      and score >= self.topup_floor):
+                    # 补位池只收「够得着下限」的候选：floor 以下的票即使补位
+                    # 也不会买，收进来只是白付一次排序。score 必须是
+                    # compose_score 之后的原始值 —— 拿 0.5 占位分排序会把真正
+                    # 接近 0.6 的票和 0.45 的噪声混成一个队列。
+                    below_threshold.append((code, score, result))
             if skipped_today and not evaluable_count:
                 # 整日全部标的都不可评：scores 为空 → 当天空仓，不报错。
                 # 但必须留痕，否则净值曲线上一段「完全不交易」会被误读成策略主动空仓。
@@ -1088,17 +1166,16 @@ class BacktestEngine:
                 for item in scores:
                     if len(picks) >= limit:
                         break
-                    if self.skip_unaffordable and not self._affordable(item[0], date_str):
-                        self.unaffordable_skips += 1
+                    # 配额判定收在 `_quota_allows` 里，补位通道共用同一个入口：
+                    # 两处各写一遍「上限满了没有」迟早漂移，漂移后补位就能突破
+                    # ETF 上限，而这种越界在 orders 里根本看不出来。
+                    allowed, item_etf, item_sector = self._quota_allows(
+                        item[0], held_etf, held_sector,
+                        picked_etf, picked_sector, cap, sector_cap, date_str)
+                    if not allowed:
                         continue
-                    if is_etf_code(item[0]):
-                        if cap is not None and held_etf + picked_etf >= cap:
-                            continue
-                        if self._is_sector_etf(item[0]):
-                            if (sector_cap is not None
-                                    and held_sector + picked_sector >= sector_cap):
-                                self.sector_etf_skips += 1
-                                continue
+                    if item_etf:
+                        if item_sector:
                             picked_sector += 1
                         picked_etf += 1
                     picks.append(item)
@@ -1122,6 +1199,14 @@ class BacktestEngine:
                 # （`_candidate_reason` 的口径本来就包含「风控拦下」），
                 # 不新造 reason 字符串。
                 cand_buyable = len(picks)
+            # ── 4.6 目标仓位补位（默认关闭，只有 target_invested 设了才执行）──
+            # 位置在 picks / 配额 / 大盘闸门之后、入队之前：补位只决定「今天还该
+            # 买谁」，不改已算好的 cand_passed / cand_buyable（它们回答的是正式
+            # 候选的口径），也不动买入线与排序。关闭时整段不执行 —— 默认路径的
+            # orders / nav_curve / metrics 因此逐字节不变。
+            if self.target_invested is not None:
+                picks = self._topup_picks(
+                    picks, below_threshold, date_str, occupied, cap, sector_cap)
             for code, score, result in picks:
                 self.pending_buys.append(
                     # eval_date 记住「这条评分是哪天算的」：买入在次日开盘执行，
@@ -1187,6 +1272,81 @@ class BacktestEngine:
             "cash": round(self.cash, 2),
             "position_count": len(self.positions),
         })
+
+    # ── 目标仓位补位（只有 target_invested 设了才会被调用）──────────────
+    def _topup_picks(self, picks: list[tuple], pool: list[tuple], date_str: str,
+                     occupied: int, cap: int | None,
+                     sector_cap: int | None) -> list[tuple]:
+        """把「没过买入线但够得着 floor」的候选补进 picks，返回新的 picks。
+
+        只在 `target_invested is not None` 时被调用（关闭时连这个函数都不进）。
+        它只解决一件事：止损/止盈清仓后当天没人过 0.6，picks 为空、现金一直
+        躺到下一根大阳线。买入线、排序模式、ETF/行业配额、top_n 的正式切片
+        口径一概不动，补进来的只是「名额本来空着、仓位又低于目标」的那部分。
+
+        口径：
+        - 目标仓位按总资产算（与 `_execute_buy` / nav_curve 同口径）：
+          `invested_ratio = 1 - cash / total_assets`；总资产 <= 0 直接跳过
+          （空账户没有「仓位」可谈，也避免除零）；
+        - 差额按 `unit = total_assets × max_position_pct` 折算成只数，
+          `need = min(slots, max(1, ceil(gap / unit)))`：差额不足一个仓位单位
+          时也补 1 只 —— 否则「只差 2% 仓位」永远不会被补，目标形同虚设；
+        - `slots = max_stocks - occupied - len(picks)`：大盘闸门可能已经把
+          picks 拦短，用真实剩余名额；top_n 不约束补位（它管的是「每天正式
+          新开几仓」，补位补的是「仓位缺口」，口径不同）；
+        - 排序共用 `_rank_candidates`、配额共用 `_quota_allows`：补位绝不能
+          变成绕过 ETF 上限 / 买不起检查的旁路。
+        """
+        if self.target_invested is None:
+            return picks
+        if not pool:
+            return picks
+        total_assets = self.cash
+        for pos in self.positions.values():
+            total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
+        if total_assets <= 0:
+            return picks
+        invested_ratio = 1 - self.cash / total_assets
+        if invested_ratio >= self.target_invested:
+            return picks
+        slots = self.max_stocks - occupied - len(picks)
+        if slots <= 0:
+            return picks
+        gap = (self.target_invested - invested_ratio) * total_assets
+        unit = total_assets * self.max_position_pct
+        if unit <= 0:
+            # max_position_pct 非正时按仓位上限算出来的手数本来就是 0，
+            # `_execute_buy` 只会记一笔 lot_size_skips —— 别往队列里塞废单。
+            return picks
+        need = min(slots, max(1, math.ceil(gap / unit)))
+        ranked = _rank_candidates(
+            pool, self.selection_rank, date_str, self.selection_random_seed)
+        # 已持有的 ETF/行业 ETF 先占配额（与正式 picks 同一口径）；今天已选中
+        # 的那几只也要算进去，否则同一天补两只 ETF 会把上限直接翻倍。
+        held_etf = sum(1 for code in self.positions if is_etf_code(code))
+        held_sector = sum(1 for code in self.positions
+                          if self._is_sector_etf(code))
+        picked_etf = sum(1 for code, _, _ in picks if is_etf_code(code))
+        picked_sector = sum(1 for code, _, _ in picks
+                            if self._is_sector_etf(code))
+        topped = list(picks)
+        added = 0
+        for code, score, result in ranked:
+            if added >= need:
+                break
+            allowed, item_etf, item_sector = self._quota_allows(
+                code, held_etf, held_sector, picked_etf, picked_sector,
+                cap, sector_cap, date_str)
+            if not allowed:
+                continue
+            if item_etf:
+                if item_sector:
+                    picked_sector += 1
+                picked_etf += 1
+            topped.append((code, score, result))
+            self.topup_buys += 1
+            added += 1
+        return topped
 
     # ── 盘中成交模型（只有 intraday_stops=True 时才会被调用）────────────
     def _intraday_exit(self, code: str, date_str: str,
@@ -1424,6 +1584,33 @@ class BacktestEngine:
         unit = total_assets * self.max_position_pct
         return unit >= price * self.lot_size
 
+    def _quota_allows(self, code: str, held_etf: int, held_sector: int,
+                      picked_etf: int, picked_sector: int,
+                      cap: int | None, sector_cap: int | None,
+                      date_str: str) -> tuple[bool, bool, bool]:
+        """候选能否进 picks；返回 (放行, 是否ETF, 是否行业ETF)。
+
+        正式选股与目标仓位补位共用这一个入口：两边各写一遍「上限满了没有」，
+        迟早会漂移，而漂移后补位就能悄悄突破 ETF 上限 —— 这种越界在 orders
+        里看不出来，只能等复盘时才发现。判定顺序也是固定的，写死别改：
+        买不起（`skip_unaffordable` 打开时）→ ETF 只数上限 → 行业 ETF 上限。
+        计数只在真的拦下时加，与重构前的行为逐笔一致。
+        """
+        if self.skip_unaffordable and not self._affordable(code, date_str):
+            self.unaffordable_skips += 1
+            return False, False, False
+        if not is_etf_code(code):
+            return True, False, False
+        if cap is not None and held_etf + picked_etf >= cap:
+            return False, True, False
+        sector = self._is_sector_etf(code)
+        if sector:
+            if (sector_cap is not None
+                    and held_sector + picked_sector >= sector_cap):
+                self.sector_etf_skips += 1
+                return False, True, True
+        return True, True, sector
+
     def _is_hold_mode(self, date_str: str) -> bool:
         """当天是否处于「暂停离场」档位（默认关闭时恒 False，不碰行情）。
 
@@ -1452,6 +1639,27 @@ class BacktestEngine:
             "enabled": True,
             "regimes": sorted(self.hold_mode_regimes),
             "days": int(self.hold_mode_days),
+        }
+
+    def _topup_metrics(self) -> dict:
+        """目标仓位补位的可观测快照（只在 target_invested 打开时进 metrics）。
+
+        键与顺序固定：target / topup_gap / topup_buys / exposure_avg。
+        `exposure_avg` 用与持仓判定同一口径（1 - cash / total_assets）对整段
+        nav_curve 取均值 —— 回测结束时它回答「这条通道到底把仓位推上去没有」，
+        单看 topup_buys 只能说明补了几笔、说明不了仓位。
+        total_assets <= 0 的行（亏空到负资产）跳过，否则均值会被除零带飞；
+        一行有效数据都没有时记 None，而不是 0.0 —— 0.0 会被读成「满仓空转」。
+        """
+        exposures = [1 - row["cash"] / row["total_assets"]
+                     for row in self.nav_curve if row["total_assets"] > 0]
+        exposure_avg = (round(sum(exposures) / len(exposures), 4)
+                        if exposures else None)
+        return {
+            "target": self.target_invested,
+            "topup_gap": self.topup_gap,
+            "topup_buys": int(self.topup_buys),
+            "exposure_avg": exposure_avg,
         }
 
     def _is_sector_etf(self, code: str) -> bool:
@@ -2050,6 +2258,11 @@ class BacktestEngine:
         # 默认 1.0 时键表与改动前逐字节一致，若干测试对精确键表断言）。
         if self.position_scale != 1.0 and "position_scale" not in metrics:
             metrics["position_scale"] = self.position_scale
+        # 目标仓位补位：同上兜底 error / 空曲线路径（`_calc_metrics` 在空曲线时
+        # 整块 return {}，那时这条通道的读数只能在这里补）。形状与 done 路径
+        # 完全一致，`exposure_avg` 仍是同一套算法（无 nav_curve 时为 None）。
+        if self.target_invested is not None and "target_invested" not in metrics:
+            metrics["target_invested"] = self._topup_metrics()
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -2244,6 +2457,10 @@ class BacktestEngine:
         cache_metrics = self.score_cache.metrics() if getattr(self, "score_cache", None) else {}
         if cache_metrics:
             metrics["score_cache"] = cache_metrics
+        # 目标仓位补位：只在开启时加键（默认 None = 关闭，既有关键键表一字节不变，
+        # 既有测试对 metrics 的精确键表断言全在默认路径上跑）。
+        if self.target_invested is not None:
+            metrics["target_invested"] = self._topup_metrics()
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:

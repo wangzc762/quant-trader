@@ -414,5 +414,359 @@ class ExposureReportCliTest(unittest.TestCase):
         self.assertIn("--initial-cash", err)
 
 
+# ── 分段跑批（--band-orders） ──────────────────────────────────────────────
+
+#: `--orders` 逐字节基线的固定 fixture。
+FIXED_ORDERS_RECORDS = [
+    {"label": "2024-01-01_2024-04-01",
+     "orders": [
+         {"date": "2024-01-02", "code": "000001", "action": "买入",
+          "price": 10.0, "quantity": 50, "amount": 500.0},
+         {"date": "2024-02-05", "code": "000001", "action": "卖出",
+          "price": 12.0, "quantity": 20, "amount": 240.0}]},
+    {"label": "2024-04-01_2024-07-01",
+     "orders": [
+         {"date": "2024-04-03", "code": "600000", "action": "买入",
+          "price": 8.0, "quantity": 100, "amount": 800.0}]},
+]
+
+#: `--orders` 模式的逐字节基线：由**改动前**的版本（git HEAD 的
+#: `backend/scripts/exposure_report.py`）在这份 fixture + `--initial-cash 1000`
+#: 上跑出来。加 `--band-orders` 时动了共用的渲染（`_cells`）与过滤（`_keep_label`），
+#: 这串字符是「没有顺手改坏老模式」的唯一证据 —— **不要**按新输出重新生成它。
+EXPECTED_ORDERS_STDOUT = "\n".join([
+    "label                  days  inv_mean  inv_min  inv_max  cash_mean  buys  sells",
+    "-" * 79,
+    "2024-01-01_2024-04-01     2    39.42%   28.85%   50.00%     620.00     1      1",
+    "2024-04-01_2024-07-01     1    80.00%   80.00%   80.00%     200.00     1      0",
+    "",
+])
+
+
+class ExposureBandLoadTest(unittest.TestCase):
+    """`load_band_orders`：分段 JSONL 的读取、坏行 / 坏段计数与 label 兜底。"""
+
+    def test_reads_two_segments_and_keeps_file_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "2024-01-01_2024-07-01",
+                 "orders": [_buy("2024-01-02")]},
+                {"label": "2024-07-01_2025-01-01",
+                 "orders": [_buy("2024-07-02"), _sell("2024-08-02")]},
+            ])
+            loaded = er.load_band_orders(path)
+        segments, skipped = loaded.segments, loaded.skipped
+        self.assertEqual([label for label, _ in segments],
+                         ["2024-01-01_2024-07-01", "2024-07-01_2025-01-01"])
+        self.assertEqual([len(orders) for _, orders in segments], [1, 2])
+        self.assertEqual(skipped, 0)
+        self.assertEqual(loaded.skipped_lines, 0)
+
+    def test_bad_json_lines_are_skipped_and_counted(self):
+        # 空行与「不以 { 开头」的行静默跳过（分段跑批的目录里常混着别的东西）；
+        # 只有以 { 开头却解不开的行才算坏行。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "seg-a", "orders": [_buy("2024-01-02")]},
+                None,                                    # 空行
+                "{not-json",                             # 坏行
+                "[1, 2, 3]",                             # 不以 { 开头
+                "label 不是 JSON 的杂行",                 # 同上
+                {"label": "seg-b", "orders": [_buy("2024-02-02")]},
+            ])
+            loaded = er.load_band_orders(path)
+        segments, skipped = loaded.segments, loaded.skipped
+        self.assertEqual([label for label, _ in segments], ["seg-a", "seg-b"])
+        self.assertEqual(skipped, 0)             # 坏行不算坏段
+        self.assertEqual(loaded.skipped_lines, 1)
+
+    def test_segments_without_orders_list_are_counted_as_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "no-orders"},
+                {"label": "orders-is-str", "orders": "nope"},
+                {"label": "ok", "orders": [_buy("2024-01-02")]},
+            ])
+            segments, skipped = er.load_band_orders(path)
+        self.assertEqual([label for label, _ in segments], ["ok"])
+        self.assertEqual(skipped, 2)
+
+    def test_missing_label_uses_physical_line_number(self):
+        # 缺 label 时用文件里的物理行号：表格和 warning 才能对回原文件那一行。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "seg-a", "orders": []},
+                {"orders": [_buy("2024-01-02")]},
+            ])
+            segments, _ = er.load_band_orders(path)
+        self.assertEqual(segments[1][0], "line 2")
+
+    def test_missing_file_raises_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nope.jsonl")
+            with self.assertRaises(OSError):
+                er.load_band_orders(path)
+
+    def test_returns_unpackable_pair_with_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "seg", "orders": [_buy("2024-01-02")]},
+                {"label": "bad", "orders": 3},
+            ])
+            loaded = er.load_band_orders(path)
+        self.assertIsInstance(loaded, tuple)
+        self.assertEqual(len(loaded), 2)
+        self.assertEqual(loaded[0], loaded.segments)
+        self.assertEqual(loaded[1], loaded.skipped)
+        self.assertEqual(loaded.skipped, 1)
+
+    def test_utf8_bom_at_file_start_is_tolerated(self):
+        # Windows 导出带 BOM 时，第一行不能被整段丢掉（与 load_orders 同理）。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            payload = {"label": "seg", "orders": [_buy("2024-01-02")]}
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\ufeff" + json.dumps(payload, ensure_ascii=False)
+                             + "\n")
+            segments, skipped = er.load_band_orders(path)
+        self.assertEqual(skipped, 0)
+        self.assertEqual([label for label, _ in segments], ["seg"])
+
+
+class ExposureBandReportTest(unittest.TestCase):
+    """`band_report` / `format_band_report`：段内统计、按天加权、极值与渲染。"""
+
+    def test_rows_use_band_field_names_and_per_segment_stats(self):
+        # 段 a：两天各买 200（初始 1000）→ 20% / 40%，均值 30%、现金均值 700。
+        report = er.band_report([
+            ("seg-a", [_buy("2024-01-02", qty=20),
+                       _buy("2024-01-03", qty=20)]),
+            ("seg-b", [_buy("2024-02-02", qty=90)]),
+        ], initial_cash=1000.0)
+        self.assertEqual(report["mode"], "band")
+        self.assertEqual(report["skipped_segments"], 0)
+        self.assertEqual(list(report["segments"][0]),
+                         ["label", "days", "inv_mean", "inv_min", "inv_max",
+                          "cash_mean", "buys", "sells"])
+        first = report["segments"][0]
+        self.assertEqual(first["label"], "seg-a")
+        self.assertEqual(first["days"], 2)
+        self.assertAlmostEqual(first["inv_mean"], 0.3)
+        self.assertAlmostEqual(first["inv_min"], 0.2)
+        self.assertAlmostEqual(first["inv_max"], 0.4)
+        self.assertAlmostEqual(first["cash_mean"], 700.0)
+        self.assertEqual((first["buys"], first["sells"]), (2, 0))
+
+    def test_total_inv_mean_is_day_weighted(self):
+        # 段 a：3 天，比例 20% / 40% / 60%，均值 40%；段 b：1 天，90%。
+        # 按天加权 = (3*0.4 + 1*0.9) / 4 = 52.5%；按段等权会得到 65%。
+        # 用「不等权」的差值反过来证明加权真的发生了。
+        total = er.band_report([
+            ("seg-a", [_buy("2024-01-02", qty=20),
+                       _buy("2024-01-03", qty=20),
+                       _buy("2024-01-04", qty=20)]),
+            ("seg-b", [_buy("2024-02-02", qty=90)]),
+        ], initial_cash=1000.0)["total"]
+        self.assertEqual(total["label"], "ALL")
+        self.assertEqual(total["days"], 4)
+        self.assertAlmostEqual(total["inv_mean"], 0.525, places=6)
+        self.assertNotAlmostEqual(total["inv_mean"], 0.65, places=6)
+        # 现金均值同样按天加权：(3*600 + 1*100) / 4 = 475。
+        self.assertAlmostEqual(total["cash_mean"], 475.0, places=6)
+
+    def test_total_uses_global_extremes_and_sums_counts(self):
+        # 段 b 只卖 10 股（留 80 股），这样它的最高比例仍在买入当天（90%），
+        # 又贡献一笔卖出；若清仓，段 b 的 min 会变成 0，极值断言就测不到东西了。
+        segments = [
+            ("seg-a", [_buy("2024-01-02", qty=20),
+                       _buy("2024-01-03", qty=20),
+                       _buy("2024-01-04", qty=20)]),
+            ("seg-b", [_buy("2024-02-02", qty=90),
+                       _sell("2024-02-03", qty=10)]),
+        ]
+        report = er.band_report(segments, initial_cash=1000.0)
+        rows = report["segments"]
+        total = report["total"]
+        self.assertAlmostEqual(total["inv_min"],
+                               min(row["inv_min"] for row in rows))
+        self.assertAlmostEqual(total["inv_max"],
+                               max(row["inv_max"] for row in rows))
+        self.assertAlmostEqual(total["inv_min"], 0.2)     # 段 a 第一天
+        self.assertAlmostEqual(total["inv_max"], 0.9)     # 段 b 买入当天
+        self.assertEqual(total["days"], 5)
+        self.assertEqual((total["buys"], total["sells"]), (4, 1))
+
+    def test_label_filter_is_case_insensitive(self):
+        report = er.band_report([
+            ("wf_us_a", [_buy("2024-01-02")]),
+            ("WF_US_B", [_buy("2024-01-02")]),
+            ("wf_eu_c", [_buy("2024-01-02")]),
+        ], label_filter="Us")
+        self.assertEqual([row["label"] for row in report["segments"]],
+                         ["wf_us_a", "WF_US_B"])
+        self.assertEqual(report["total"]["days"], 2)
+
+    def test_empty_segments_report_is_zero_and_none(self):
+        report = er.band_report([], skipped_segments=2)
+        self.assertEqual(report["segments"], [])
+        total = report["total"]
+        self.assertEqual(total["days"], 0)
+        self.assertIsNone(total["inv_mean"])
+        self.assertIsNone(total["inv_min"])
+        self.assertIsNone(total["inv_max"])
+        self.assertEqual(total["cash_mean"], 0.0)
+        self.assertEqual((total["buys"], total["sells"]), (0, 0))
+        self.assertEqual(report["skipped_segments"], 2)
+
+    def test_format_escapes_non_ascii_and_fits_100_columns(self):
+        segments = [
+            ("第3段|中文", [_buy("2024-01-02")]),
+            ("x" * 60, [_buy("2024-01-02")]),
+            ("seg-b", [_buy("2024-01-02"), _buy("2024-01-03")]),
+        ]
+        text = er.format_band_report(
+            er.band_report(segments, initial_cash=5600.0))
+        lines = text.splitlines()
+        for column in er._COLUMNS:
+            self.assertIn(column, lines[0])
+        for line in lines:
+            self.assertLessEqual(len(line), 100, line)
+        # 中文转成可见 ASCII，40 字符截断后再长的 label 也不撑破列。
+        self.assertIn("\\u7b2c3\\u6bb5", text)     # 第3段
+        self.assertNotIn("第3段", text)
+        self.assertIn("x" * 40, text)
+        self.assertNotIn("x" * 41, text)
+        self.assertEqual(lines[-1].split()[0], "ALL")
+
+
+class ExposureBandCliTest(unittest.TestCase):
+    """`main` 的 `--band-orders` 分支：互斥、退出码、JSON 结构与老模式基线。"""
+
+    def test_json_output_structure_and_field_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            json_path = os.path.join(tmp, "band.json")
+            _write_jsonl(path, [
+                {"label": "2024-01-01_2024-07-01",
+                 "orders": [_buy("2024-01-02", qty=20)]},
+                {"label": "bad", "orders": "nope"},
+            ])
+            code, out, err = _run(["--band-orders", path,
+                                   "--initial-cash", "1000",
+                                   "--json", json_path])
+            with open(json_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(payload),
+                         ["mode", "segments", "total", "skipped_segments"])
+        self.assertEqual(payload["mode"], "band")
+        self.assertEqual(payload["skipped_segments"], 1)
+        self.assertEqual(len(payload["segments"]), 1)
+        self.assertEqual(list(payload["segments"][0]),
+                         ["label", "days", "inv_mean", "inv_min", "inv_max",
+                          "cash_mean", "buys", "sells"])
+        self.assertEqual(list(payload["total"]), list(payload["segments"][0]))
+        self.assertEqual(payload["total"]["label"], "ALL")
+        self.assertEqual(payload["total"]["days"], 1)
+        self.assertAlmostEqual(payload["total"]["inv_mean"], 0.2)
+        self.assertIn("ALL", out)
+
+    def test_label_filter_limits_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            json_path = os.path.join(tmp, "band.json")
+            _write_jsonl(path, [
+                {"label": "2024-01-01_2024-04-01",
+                 "orders": [_buy("2024-01-02")]},
+                {"label": "2024-04-01_2024-07-01",
+                 "orders": [_buy("2024-04-02")]},
+            ])
+            code, out, err = _run(["--band-orders", path,
+                                   "--label-filter", "2024-07",
+                                   "--json", json_path])
+            with open(json_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([row["label"] for row in payload["segments"]],
+                         ["2024-04-01_2024-07-01"])
+        self.assertEqual(payload["total"]["days"], 1)
+        self.assertNotIn("2024-01-01_2024-04-01", out)
+
+    def test_band_and_orders_together_return_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [{"label": "seg", "orders": [_buy("2024-01-02")]}])
+            code, out, err = _run(["--orders", path, "--band-orders", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("互斥", err)
+        self.assertEqual(err.count("\n"), 1, err)
+
+    def test_missing_band_file_returns_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "nope.jsonl")
+            code, out, err = _run(["--band-orders", path])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("读不了 --band-orders", err)
+        self.assertEqual(err.count("\n"), 1, err)
+
+    def test_non_positive_initial_cash_returns_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [{"label": "seg", "orders": [_buy("2024-01-02")]}])
+            for value in ("0", "-1"):
+                with self.subTest(initial_cash=value):
+                    code, out, err = _run(["--band-orders", path,
+                                           f"--initial-cash={value}"])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("--initial-cash", err)
+
+    def test_empty_band_file_prints_all_row_and_returns_0(self):
+        # 0 段不是错误：分段跑批可能整体没有成交，照样要给一行可读的 ALL。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [])
+            code, out, err = _run(["--band-orders", path])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)          # 表头 / 分隔线 / ALL
+        self.assertEqual(lines[-1].split(),
+                         ["ALL", "0", "n/a", "n/a", "n/a", "0.00", "0", "0"])
+
+    def test_bad_lines_warn_on_stderr_and_still_return_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "band.jsonl")
+            _write_jsonl(path, [
+                {"label": "seg", "orders": [_buy("2024-01-02")]},
+                "{broken",
+                {"label": "bad", "orders": 3},
+            ])
+            code, out, err = _run(["--band-orders", path])
+        self.assertEqual(code, 0, err)
+        self.assertIn("跳过 1 条坏行", err)
+        self.assertIn("1 个坏段", err)
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertIn("seg", out)
+
+    def test_orders_mode_stdout_is_byte_identical(self):
+        # 加 --band-orders 时改了共用的 _cells / _column_widths / label 过滤：
+        # 这条用例钉住「老模式的 stdout 一个字节都没动」。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "orders.jsonl")
+            _write_jsonl(path, FIXED_ORDERS_RECORDS)
+            code, out, err = _run(["--orders", path, "--initial-cash", "1000"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, EXPECTED_ORDERS_STDOUT)
+        self.assertEqual(err, "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -74,6 +74,26 @@
 - 卖出数量大于持仓（拆股 / 数据错位）：按持仓上限成交，成交金额按比例
   折算，费用照记 —— 宁可少算成交额，也不让现金凭空变多。
 
+分段跑批（``--band-orders``）
+-----------------------------
+``backtest_walk_forward.py --orders`` 写的是**每段一份独立订单列表**的 JSONL，
+一行一段：``{"label": "2024-01-01_2024-07-01", "orders": [...]}``。``--orders``
+模式本来就能按行分段，但它把「一段都没有成交」这种情形整体判死；分段跑批要的
+是「每段各有读数、最后再看整体」，所以单开一个模式：
+
+- 每段一行，口径与 ``--orders`` 的行完全一致，只是字段名从 ``ratio_*`` 换成
+  ``inv_*``（``inv`` = invested，即成本法投入比例）。
+- 最后一行 ``ALL`` 是跨段汇总：``days`` / ``buys`` / ``sells`` 求和，
+  ``inv_min`` / ``inv_max`` 取全段极值，``inv_mean`` / ``cash_mean`` 按
+  **各段 ``days`` 加权**。
+- 为什么按天加权而不是按段等权：分段长度差很多时（2 天的短段 vs 120 天的长
+  段），按段平均等于给短段灌了不成比例的权重，整体均值会被几段短样本拽偏；
+  按 ``days`` 加权等价于「把所有段的有成交交易日拼成一个池子再求平均」。
+- ``days`` 是**有成交的交易日数**（``position_flow`` 只输出有成交的日终快照），
+  不是自然日跨度。所以「段长 180 天」和「days=120」并不矛盾。
+- ``--label-filter`` 与 ``--orders`` 模式共用同一份实现（大小写不敏感的子串
+  匹配），过滤只影响报表里的段，不影响 ``skipped_segments`` 计数。
+
 函数
 ----
 ``load_orders(path)``
@@ -99,6 +119,19 @@
     定宽 ASCII 表：``label / days / inv_mean / inv_min / inv_max /
     cash_mean / buys / sells``；百分比两位小数、金额两位小数、缺失打
     ``n/a``；每行宽度 <= 100。
+``load_band_orders(path)``
+    读 ``--band-orders`` 的 JSONL → ``(segments, skipped)``：``segments`` 是
+    ``[(label, orders), ...]``（保持文件顺序），``skipped`` 是坏段数
+    （``orders`` 缺失 / 不是列表）。坏行数挂在返回值的 ``skipped_lines`` 上
+    （返回值是 ``BandOrders``，``tuple`` 子类，可直接按二元组解包）。
+``band_report(segments, initial_cash=5600, label_filter=None)``
+    逐段 ``position_flow`` + ``summarize`` → ``{"mode": "band", "segments":
+    [...], "total": {...}, "skipped_segments": n}``。行键是
+    ``label / days / inv_mean / inv_min / inv_max / cash_mean / buys /
+    sells``；``total`` 的 label 固定是 ``ALL``，均值按 ``days`` 加权。
+``format_band_report(report)``
+    每段一行 + 最后一行 ``ALL``；label 的非 ASCII 字符转义成 ASCII 可见字符
+    （``backslashreplace``）再截断 40 字符，每行宽度 <= 100。
 ``main(argv=None)``
     CLI 入口，返回退出码。
 
@@ -109,9 +142,18 @@
         --initial-cash 5600 --json exposure.json
     python -m backend.scripts.exposure_report --orders wf_orders.jsonl \\
         --label-filter 2024-01
+    python -m backend.scripts.exposure_report --band-orders wf_orders.jsonl
+    python -m backend.scripts.exposure_report --band-orders wf_orders.jsonl \\
+        --label-filter 2024-07 --json bands.json
+
+``--orders`` 与 ``--band-orders`` 互斥，两个都不给按参数错处理。
 
 退出码：0 正常；1 ``--orders`` 文件不存在 / 读不了、没有任何可用记录
 （含 ``--label-filter`` 过滤后为空）、``--json`` 写不了、参数错。
+``--band-orders`` 模式的参数错返回 2（两个模式同时给、文件不存在 /
+读不了、``--initial-cash <= 0``）：这个模式是给分段跑批脚本调用的，调用方
+需要把「参数给错」和「跑完了但数据空」分开。``--band-orders`` 下 0 段
+（空文件）不算错 —— 照样打 ``ALL`` 行（``days=0``）、返回 0。
 
 硬约束
 ------
@@ -142,6 +184,18 @@ MAX_ROW_WIDTH = 100
 MIN_LABEL_WIDTH = 8
 MAX_LABEL_WIDTH = 32
 COLUMN_GAP = 2
+
+#: ``--band-orders`` 的 label 列上限：分段跑批的 label 是 ``起点_终点``，
+#: 32 列装不下两个日期，放宽到 40。40 + 其余列最小宽 44 + 7 个列间距 14 = 98，
+#: 仍在 MAX_ROW_WIDTH 以内，不需要动别的列。
+MAX_BAND_LABEL_WIDTH = 40
+
+#: ``--band-orders`` 模式的参数错退出码。与 ``--orders`` 模式的 1 分开：
+#: 分段跑批脚本要能区分「参数给错」和「跑完了但数据是空的」。
+EXIT_USAGE = 2
+
+#: ``--json`` 里的模式标记，别写成 ``"--band-orders"``：消费方按这个字段选口径。
+BAND_MODE = "band"
 
 _BUY_WORDS = frozenset({"buy", "b", "买入", "买"})
 _SELL_WORDS = frozenset({"sell", "s", "卖出", "卖"})
@@ -190,6 +244,26 @@ def _text(value) -> str:
 def _label(value) -> str:
     """记录 / 订单行的展示名；缺失时用 ``(unlabeled)``，保证行键可排序可比。"""
     return _text(value) or UNLABELED
+
+
+def _filter_needle(value) -> str:
+    """``--label-filter`` 归一化：去首尾空白、转小写；空串表示不过滤。
+
+    只在入口归一化一次，比较时不再重复 strip/lower：段多的时候那是 O(段数)
+    次多余的字符串拷贝。
+    """
+    return _text(value).lower()
+
+
+def _keep_label(label, needle: str) -> bool:
+    """label 是否含 ``needle``（大小写不敏感）；``needle`` 为空时一律保留。
+
+    两个模式共用这一份判断。``--orders`` 与 ``--band-orders`` 各写一份过滤
+    逻辑，迟早会漂移成「一个区分大小写、一个不区分」，那种不一致查起来很贵。
+    """
+    if not needle:
+        return True
+    return needle in _label(label).lower()
 
 
 def _day_of(value):
@@ -509,27 +583,44 @@ def _money_cell(value) -> str:
     return "n/a" if number is None else f"{number:.2f}"
 
 
+def _pick(row: dict, *keys):
+    """按顺序返回第一个**存在**的键值；都不存在返回 ``None``。
+
+    ``--orders`` 的行用 ``ratio_mean/ratio_min/ratio_max``，``--band-orders``
+    的行用 ``inv_mean/inv_min/inv_max``。两者共用同一套渲染，字段名的差异只在
+    取数时抹平 —— 否则就要么复制一份 ``format_*``，要么让其中一边改名。
+    """
+    for key in keys:
+        if key in row:
+            return row.get(key)
+    return None
+
+
 def _cells(row: dict) -> tuple:
     """一行报表的 8 个单元格（顺序同 ``_COLUMNS``）。"""
     return (
         _label(row.get("label")),
         _as_int(row.get("days")),
-        _pct_cell(row.get("ratio_mean")),
-        _pct_cell(row.get("ratio_min")),
-        _pct_cell(row.get("ratio_max")),
+        _pct_cell(_pick(row, "ratio_mean", "inv_mean")),
+        _pct_cell(_pick(row, "ratio_min", "inv_min")),
+        _pct_cell(_pick(row, "ratio_max", "inv_max")),
         _money_cell(row.get("cash_mean")),
         _as_int(row.get("buys")),
         _as_int(row.get("sells")),
     )
 
 
-def _column_widths(rows) -> list[int]:
-    """按内容算列宽；总宽超 ``MAX_ROW_WIDTH`` 时只压 label 列。"""
+def _column_widths(rows, max_label_width=MAX_LABEL_WIDTH) -> list[int]:
+    """按内容算列宽；总宽超 ``MAX_ROW_WIDTH`` 时只压 label 列。
+
+    ``max_label_width`` 只有 ``--band-orders`` 会传更大的值（日期区间的 label
+    更长）；默认值就是 ``--orders`` 的口径，输出逐字节不变。
+    """
     widths = list(_MIN_WIDTHS)
     for row in rows:
         for index, cell in enumerate(_cells(row)):
             widths[index] = max(widths[index], _disp_width(str(cell)))
-    widths[0] = min(widths[0], MAX_LABEL_WIDTH)
+    widths[0] = min(widths[0], max_label_width)
     total = sum(widths) + COLUMN_GAP * (len(widths) - 1)
     if total > MAX_ROW_WIDTH:
         widths[0] = max(MIN_LABEL_WIDTH,
@@ -563,6 +654,161 @@ def format_report(report) -> str:
         lines.append("(no rows)")
         return "\n".join(lines)
     for row in rows:
+        lines.append(_format_row(_cells(row), widths))
+    return "\n".join(lines)
+
+
+# ── 纯函数：分段跑批（--band-orders） ───────────────────────────────────────
+
+def _weighted_mean(rows, key: str):
+    """按 ``days`` 加权求 ``key`` 的均值；没有可加权的行返回 ``None``。
+
+    权重用「有成交的天数」而不是「段数」：段长差很多时按段等权会让 2 天的短段
+    和 120 天的长段一样重，整体均值被短样本拽偏；按 ``days`` 加权等价于把所有
+    段的有成交交易日拼成一个池子再求平均。
+
+    ``days <= 0`` 或值缺失的行直接跳过：它们对均值没有贡献，也不该把分母撑大。
+    """
+    total = 0.0
+    weight_sum = 0.0
+    for row in rows:
+        value = _number(row.get(key))
+        weight = _number(row.get("days"), 0.0)
+        if value is None or weight is None or weight <= 0:
+            continue
+        total += value * weight
+        weight_sum += weight
+    if weight_sum <= 0:
+        return None
+    return round(total / weight_sum, _PRECISION)
+
+
+def _extreme(rows, key: str, pick=min):
+    """跨段极值：忽略 ``None``；一个可比值都没有时返回 ``None``（不是 0）。"""
+    values = [value for value in (_number(row.get(key)) for row in rows)
+              if value is not None]
+    return round(pick(values), _PRECISION) if values else None
+
+
+def _band_row(label, summary: dict) -> dict:
+    """``summarize`` 的结果 → 一行 ``inv_*`` 报表行（键名与表头一致）。"""
+    return {
+        "label": _label(label),
+        "days": _as_int(summary.get("days")),
+        "inv_mean": summary.get("ratio_mean"),
+        "inv_min": summary.get("ratio_min"),
+        "inv_max": summary.get("ratio_max"),
+        "cash_mean": summary.get("cash_mean"),
+        "buys": _as_int(summary.get("buys")),
+        "sells": _as_int(summary.get("sells")),
+    }
+
+
+def _band_total(rows) -> dict:
+    """跨段汇总（``ALL`` 行）：求和 / 全段极值 / 按天加权均值。
+
+    ``cash_mean`` 在 0 段时出口 0.0（与 ``summarize`` 对空输入的口径一致：
+    「没有现金可平均」是 0）；``inv_mean`` 在 0 段时是 ``None``（没有比例
+    样本，不能当成「投入 0%」）。
+    """
+    cash_mean = _weighted_mean(rows, "cash_mean")
+    return {
+        "label": "ALL",
+        "days": sum(_as_int(row.get("days")) for row in rows),
+        "inv_mean": _weighted_mean(rows, "inv_mean"),
+        "inv_min": _extreme(rows, "inv_min", min),
+        "inv_max": _extreme(rows, "inv_max", max),
+        "cash_mean": 0.0 if cash_mean is None else cash_mean,
+        "buys": sum(_as_int(row.get("buys")) for row in rows),
+        "sells": sum(_as_int(row.get("sells")) for row in rows),
+    }
+
+
+def band_report(segments, initial_cash=DEFAULT_INITIAL_CASH, label_filter=None,
+                *, skipped_segments: int = 0) -> dict:
+    """逐段重放分段跑批的成交流水，返回每段读数 + 跨段汇总。
+
+    每段独立重放：``position_flow(orders, initial_cash)`` 之后走 ``summarize``，
+    与 ``--orders`` 模式**同一套**成本法 / 现金法，不重算一遍。段与段之间不接续
+    现金 —— 分段跑批本来就是各段独立起跑，接续会把上一段的盈亏带进下一段。
+
+    Args:
+        segments: ``[(label, orders), ...]``（``load_band_orders`` 的返回值即可），
+            也接受 ``{"label", "orders"}`` 形状的 dict。``orders`` 不是列表按空
+            列表处理（等价「这段没有成交」）。
+        initial_cash: 每段初始现金；非法值退回默认 5600（与 ``build_report``
+            一致，``main`` 已经在入口挡掉非正数）。
+        label_filter: 子串过滤（大小写不敏感）；``None`` / 空串不过滤。
+        skipped_segments: 读文件时判定的坏段数，原样带进返回值（过滤不改它）。
+
+    Returns:
+        ``{"mode": "band", "segments": [行...], "total": 行,
+        "skipped_segments": int}``。行的键是 ``label / days / inv_mean /
+        inv_min / inv_max / cash_mean / buys / sells``。``segments`` 保持输入
+        顺序：分段跑批是时间序列，按 label 重排会看不出仓位随分段推进的走向。
+    """
+    cash = _number(initial_cash, DEFAULT_INITIAL_CASH)
+    if cash is None or cash < 0:
+        cash = DEFAULT_INITIAL_CASH
+    needle = _filter_needle(label_filter)
+
+    rows = []
+    for item in segments or ():
+        if isinstance(item, dict):
+            label, orders = item.get("label"), item.get("orders")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            label, orders = item
+        else:
+            continue
+        if not _keep_label(label, needle):
+            continue
+        flows = position_flow(orders if isinstance(orders, list) else (), cash)
+        rows.append(_band_row(label, summarize(flows)))
+    return {
+        "mode": BAND_MODE,
+        "segments": rows,
+        "total": _band_total(rows),
+        "skipped_segments": _as_int(skipped_segments),
+    }
+
+
+def _ascii_label(value, limit: int = MAX_BAND_LABEL_WIDTH) -> str:
+    """label 渲染成纯 ASCII 并截断：中文转成 ``\\uXXXX`` 形式的可见字符。
+
+    为什么要转义：这张表会被贴进日志 / issue / 终端。中文 label（``第3段``）
+    在这些地方要么被终端编码压成乱码，要么让「行宽 <= 100」的约束按字符数算
+    不准。``backslashreplace`` 只动非 ASCII，ASCII label 原样保留。
+
+    截断放在转义**之后**：先截断再转义可能把一个汉字劈成半个，也可能让转义
+    序列断在中间（``\\u4e``），读起来像坏数据。
+    """
+    text = _label(value).encode("ascii", "backslashreplace").decode("ascii")
+    return text[:limit] if limit > 0 else ""
+
+
+def format_band_report(report) -> str:
+    """把 ``band_report`` 的返回值渲染成定宽 ASCII 表：每段一行 + ``ALL``。
+
+    表头与 ``--orders`` 的表完全相同（``_COLUMNS``），两份输出可以直接拼在一起
+    对比。label 先转义非 ASCII、再截断 40 字符，保证每行展示宽度 <= 100；
+    0 段时只剩表头 + 分隔线 + ``ALL`` 行（``days=0``、均值 ``n/a``），不抛异常。
+    """
+    data = report if isinstance(report, dict) else {}
+    rows = [row for row in data.get("segments") or () if isinstance(row, dict)]
+    # 复制再改 label：报表数据本身要保留原 label，转义 / 截断只是渲染口径。
+    rendered = [dict(row, label=_ascii_label(row.get("label")))
+                for row in rows]
+    total = data.get("total")
+    if isinstance(total, dict):
+        rendered.append(dict(total,
+                             label=_ascii_label(total.get("label") or "ALL")))
+    widths = _column_widths(rendered, max_label_width=MAX_BAND_LABEL_WIDTH)
+    header = _format_row(_COLUMNS, widths)
+    lines = [header, "-" * _disp_width(header)]
+    if not rendered:                      # 连 total 都没有：report 形状不对
+        lines.append("(no rows)")
+        return "\n".join(lines)
+    for row in rendered:
         lines.append(_format_row(_cells(row), widths))
     return "\n".join(lines)
 
@@ -621,6 +867,73 @@ def load_orders(path) -> OrderRecords:
     return records
 
 
+class BandOrders(tuple):
+    """``load_band_orders`` 的返回值：``(segments, skipped)`` 二元组 + 坏行计数。
+
+    用 ``tuple`` 子类而不是新造一个 dict：调用方最常写
+    ``segments, skipped = load_band_orders(path)``，多包一层 dict 就得记住键名，
+    而解包是最不容易写错的形状。
+
+    坏行（以 ``{`` 开头但 JSON 解析失败）与坏段（``orders`` 缺失 / 不是列表）
+    是两种不同的毛病，分开计数 —— warning 里才能说清到底丢了什么。
+
+    Attributes:
+        segments: ``[(label, orders), ...]``，保持文件顺序。
+        skipped: 坏段数（``orders`` 缺失 / 不是列表）。
+        skipped_lines: 坏行数（JSON 解析失败）。
+    """
+
+    def __new__(cls, segments=(), *, skipped: int = 0,
+                skipped_lines: int = 0):
+        self = super().__new__(cls, (list(segments), skipped))
+        self.segments = self[0]
+        self.skipped = skipped
+        self.skipped_lines = skipped_lines
+        return self
+
+
+def load_band_orders(path) -> BandOrders:
+    """读 ``--band-orders`` 的分段 JSONL，返回 ``(segments, skipped)``。
+
+    形状：每行 ``{"label": ..., "orders": [...]}``，即
+    ``backtest_walk_forward.py --orders`` 的产物。容错口径：
+
+    - 空行、首字符不是 ``{`` 的行（数组 / 表头 / 垃圾）**静默**跳过，不计坏行；
+    - 以 ``{`` 开头但 JSON 解析失败 → 计 ``skipped_lines``，由 ``main`` 统一
+      warning 到 stderr；
+    - ``orders`` 缺失或不是列表 → 计 ``skipped``（坏段）。这一行的 ``label``
+      也不保留：没有订单的段算不出任何读数，留着只会让表里多一行 0；
+    - 缺 ``label`` 用 ``line <n>``（文件里的**物理行号**，从 1 数），这样表格
+      和 warning 能对回原文件的那一行；
+    - ``orders`` 里的坏订单不在这里剔：``position_flow`` 自己会跳过并容错，
+      在这里再筛一遍等于把同一套字段检查算两次。
+
+    文件不存在 / 读不了抛 ``OSError``（``main`` 兜成退出码 2）。编码用
+    ``utf-8-sig``：Windows 导出带 BOM 时 ``utf-8`` 会把第一行整行解析失败、
+    悄悄丢掉一段 —— 与 ``load_orders`` 同一个理由。
+    """
+    segments = []
+    skipped = 0
+    skipped_lines = 0
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        for number, line in enumerate(handle, 1):
+            text = line.strip()
+            if not text or not text.startswith("{"):
+                continue
+            try:
+                payload = json.loads(text)
+            except (TypeError, ValueError):
+                skipped_lines += 1
+                continue
+            orders = payload.get("orders")
+            if not isinstance(orders, list):
+                skipped += 1
+                continue
+            label = _text(payload.get("label")) or f"line {number}"
+            segments.append((label, orders))
+    return BandOrders(segments, skipped=skipped, skipped_lines=skipped_lines)
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 class _ArgError(Exception):
@@ -635,13 +948,20 @@ class _Parser(argparse.ArgumentParser):
 def _build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="python -m backend.scripts.exposure_report",
-        description="从 --orders 的成交流水算出每段的实际投入比例（成本法，"
-                    "不盯市）。只读 JSONL，不连库、不联网。",
+        description="从 --orders / --band-orders 的成交流水算出每段的实际投入"
+                    "比例（成本法，不盯市）。只读 JSONL，不连库、不联网。",
         epilog="示例：python -m backend.scripts.exposure_report "
-               "--orders wf_orders.jsonl --initial-cash 5600 --json exposure.json",
+               "--orders wf_orders.jsonl --initial-cash 5600 --json exposure.json"
+               " ；python -m backend.scripts.exposure_report "
+               "--band-orders wf_orders.jsonl --label-filter 2024-07",
     )
-    parser.add_argument("--orders", required=True, metavar="PATH",
-                        help="成交流水 JSONL（每行 {\"label\", \"orders\"}）")
+    parser.add_argument("--orders", default=None, metavar="PATH",
+                        help="成交流水 JSONL（每行 {\"label\", \"orders\"}）；"
+                             "与 --band-orders 互斥")
+    parser.add_argument("--band-orders", default=None, metavar="PATH",
+                        help="分段跑批的成交流水 JSONL（每段一行 "
+                             "{\"label\", \"orders\"}）：每段独立重放，"
+                             "最后按天加权汇总；与 --orders 互斥")
     parser.add_argument("--initial-cash", type=float,
                         default=DEFAULT_INITIAL_CASH, metavar="FLOAT",
                         help=f"每段初始现金（默认 {DEFAULT_INITIAL_CASH:g}）")
@@ -663,6 +983,16 @@ def _fatal(message: str) -> int:
     return 1
 
 
+def _usage_error(message: str) -> int:
+    """``--band-orders`` 的参数错：stderr 一行、返回 2。
+
+    不并入 ``_fatal``（返回 1）：分段跑批脚本要能区分「参数 / 输入路径给错」
+    和「跑完了但数据是空的」—— 后者是合法结果（打 ``ALL`` 行、返回 0）。
+    """
+    print(f"[error] {_one_line(message)}", file=sys.stderr)
+    return EXIT_USAGE
+
+
 def _write_json(path, payload: dict) -> None:
     """写 UTF-8 JSON（无 BOM、行尾 ``\\n``，Windows 上不会被翻成 CRLF）。"""
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
@@ -670,12 +1000,63 @@ def _write_json(path, payload: dict) -> None:
         handle.write("\n")
 
 
+def _run_band(args) -> int:
+    """``--band-orders`` 模式：逐段重放 → 每段一行 + ``ALL`` 汇总。
+
+    参数错返回 2：这个模式是给分段跑批脚本调的，调用方要能把「参数 / 输入
+    路径给错」和「跑完了但一段成交都没有」分开 —— 后者照打 ``ALL`` 行、返回 0。
+    """
+    cash = _number(args.initial_cash)
+    if cash is None or cash <= 0:
+        return _usage_error(f"--band-orders 模式下 --initial-cash 必须是正数，"
+                            f"收到 {args.initial_cash!r}")
+
+    path = args.band_orders
+    try:
+        loaded = load_band_orders(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _usage_error(f"读不了 --band-orders {path}：{_one_line(exc)}")
+
+    report = band_report(loaded.segments, initial_cash=cash,
+                         label_filter=args.label_filter,
+                         skipped_segments=loaded.skipped)
+    if _filter_needle(args.label_filter) and not report["segments"]:
+        return _fatal(f"没有 label 含 {args.label_filter!r} 的段：{path}")
+
+    json_path = (args.json or "").strip()
+    if json_path:
+        try:
+            _write_json(json_path, report)
+        except OSError as exc:
+            return _fatal(f"写不了 --json {json_path}：{_one_line(exc)}")
+
+    if loaded.skipped_lines or loaded.skipped:
+        print(f"[warn] 跳过 {loaded.skipped_lines} 条坏行 / "
+              f"{loaded.skipped} 个坏段", file=sys.stderr)
+    print(format_band_report(report))
+    return 0
+
+
 def main(argv=None) -> int:
-    """CLI 入口：返回退出码（0 正常 / 1 任何「读不了、算不出、写不了」）。"""
+    """CLI 入口：返回退出码。
+
+    0 正常；1 ``--orders`` 模式的读不了 / 算不出 / 写不了与参数错；
+    2 ``--band-orders`` 模式的参数错（两个模式同时给、文件读不了、
+    ``--initial-cash <= 0``）。
+    """
     try:
         args = _build_parser().parse_args(argv)
     except _ArgError as exc:
         return _fatal(f"参数错误：{exc}")
+
+    # 互斥与「都没给」都在这里判：--orders 不再交给 argparse 的 required，
+    # 否则只给 --band-orders 时会先被「--orders 是必填项」拦下。
+    if args.orders is not None and args.band_orders is not None:
+        return _usage_error("--orders 与 --band-orders 互斥，只能给一个")
+    if args.band_orders is not None:
+        return _run_band(args)
+    if args.orders is None:
+        return _fatal("参数错误：必须给 --orders 或 --band-orders 之一")
 
     cash = _number(args.initial_cash)
     if cash is None or cash < 0:
@@ -687,10 +1068,10 @@ def main(argv=None) -> int:
         return _fatal(f"读不了 --orders {args.orders}：{_one_line(exc)}")
 
     records = list(loaded)
-    needle = (args.label_filter or "").strip().lower()
+    needle = _filter_needle(args.label_filter)
     if needle:
         records = [record for record in records
-                   if needle in _label(record.get("label")).lower()]
+                   if _keep_label(record.get("label"), needle)]
 
     report = build_report(records, initial_cash=cash, field=DEFAULT_FIELD)
     if not any(row["days"] > 0 for row in report["rows"]):
