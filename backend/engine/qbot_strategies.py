@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import threading
 import time
 from datetime import datetime, timedelta
@@ -1159,6 +1160,23 @@ def _cached_frame_for_uncounted(symbol: str, as_of_date: str | None = None,
 
 
 _first_bar_dates: dict[str, str | None] = {}
+# 离线模式下被挡住的联网回补次数（只用来打日志，不回传结果）
+_offline_misses = [0]
+
+
+def bars_offline() -> bool:
+    """是否禁用联网回补（`QUANT_BARS_OFFLINE=1`）。
+
+    回测必须钉在快照上：联网补齐会让「同一个 (代码, 日期)」每次跑出不同结果，
+    而这些格子本来就是「快照里没有」——缺失本身就是当时的信息。
+    """
+    value = str(os.environ.get("QUANT_BARS_OFFLINE", "") or "").strip().lower()
+    return value not in ("", "0", "false", "no", "off")
+
+
+def offline_misses() -> int:
+    """本进程里因为离线而放弃联网的取数次数（供脚本打日志）。"""
+    return int(_offline_misses[0])
 
 
 def _first_bar_date(symbol: str) -> str | None:
@@ -1241,6 +1259,14 @@ def _fetch_daily_bars(code: str, instrument_type: str | None,
             and db_first <= as_of_date):
         _bars_cache[symbol] = (db_df, time.time())
         return db_df[db_df["date"] <= as_of_date].tail(180)
+
+    # ── 离线模式：库里没有就到此为止，绝不联网回补 ────────────
+    # 回测/因子研究要的是「快照里当时有什么」，联网拉今天的全市场数据既不可
+    # 复现（同一段昨天跑和今天跑不一样），也慢（缺数据的格子一次几秒）。默认
+    # 关闭，跑批脚本用 `QUANT_BARS_OFFLINE=1` 打开。
+    if bars_offline():
+        _offline_misses[0] += 1
+        return None
 
     # 库里有旧数据 → 只拉缺的那一段，而不是重拉 260 天
     full_start = start

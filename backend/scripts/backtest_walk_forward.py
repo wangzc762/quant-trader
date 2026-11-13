@@ -886,6 +886,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=("体检的硬下限：读数低于它算可疑（默认 None = 沿用"
                               f"体检器的 {backtest_verify.DEFAULT_FLOOR:g}；"
                               "想关掉这条就给个极低值，如 -1e9）"))
+    parser.add_argument("--bars-offline", dest="bars_offline", action="store_true",
+                        help=("禁止联网回补 K 线（`QUANT_BARS_OFFLINE=1`）：库里没有"
+                              "就判数据不足。跑历史段时应当打开 —— 联网补齐会让"
+                              "同一段每次跑出不同结果，而且缺数据的格子一次要几秒"))
     return parser
 
 
@@ -944,6 +948,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(problem)
     if args.selection_seed is not None and args.selection_seed < 0:
         return _fail(f"--selection-seed 必须 ≥ 0，收到 {args.selection_seed}")
+
+    # 离线取数：`qbot_strategies` 在取数时读环境变量，所以必须在跑第一段之前设好。
+    if getattr(args, "bars_offline", False):
+        os.environ["QUANT_BARS_OFFLINE"] = "1"
 
     warnings: list[str] = []
 
@@ -1063,6 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"score_cache={args.score_cache or 'default'} "
                 f"score_cache_namespace={cache_namespace or '-'} "
                 f"score_weights={_format_score_weights(weight_overrides)} "
+                f"bars_offline={'on' if getattr(args, 'bars_offline', False) else 'off'} "
                 f"label={config_label} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
