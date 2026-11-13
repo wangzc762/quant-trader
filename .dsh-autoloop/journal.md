@@ -8099,3 +8099,50 @@ ret=13.188326 dd=11.668443 trades=20 cash_left=1208.7363   <- run2
 2. **个股池（409 只）单独跑 IC 与篮子**：§11.5 的 ETF/个股 IC 符号相反，需要经济意义检验（不只是统计）。
 3. 若配平后仍胜：把「篮子 + 月度再平衡」作为 `position_mode: basket` 的候选，先写设计文档再实现（需用户确认上线）。
 4. 工程债：`--max-names` 代码序切片 → 加 `--pick {order,random} --seed`，避免再踩 §9.4 的坑。
+
+## 第 13 轮 analyze：把「暴露」从「规则」里剥出来 —— 读码定位 + 并行拆分
+
+### 13.1 当前状态（接手时）
+- 45 段尺子（3 个月长 / 1 个月步长、离线冻结快照、5600 元、含 3bp+10bp）：
+  `f4_base`（现行规则 tp35、无闸门、5×20%）= **1.81 / 7.54**；
+  三条随机 5 只篮子 = **7.13/9.90、7.34/11.10、5.12/11.60**（b2 的收益差 CI [+2.17,+8.94]、p 0.0025）。
+- 预登记三条判据：收益 ✅、胜率 ✅、**回撤 ❌**（篮子深 +2.2~+4.1pp，b1 的 dd 差 p=0.016）→ 2/3，未通过。
+- 第 11 轮试过用 `--cash 4480` 配平暴露，**失败**：现金变少同时改变了买得起的标的集合。
+- 第 12 轮 test：容器 5033 例全绿、篮子回放两次逐位相同、成本按笔结算（14.2bp/笔）。
+
+### 13.2 读码结论（为什么 `--cash` 配不平）
+`backend/scripts/basket_replay.py`：
+
+- `allocate(cash, prices, lot, max_names)`（L176）先按代码序取前 N，再**把全部现金**分完：
+  第一轮每只 `cash/n` 买整手（L229-241），第二轮把余数继续补给还买得起一手的标的（L253-290）。
+  也就是说**它没有「留现金」这个概念**，`cash` 一降，每只预算就降，整手取整后「哪些票买得起」整体改写。
+- `simulate(...)`（L377）每次再平衡先**清仓**（L476-488）再 `allocate(cash_left, marks, lot, max_names)`（L491），
+  所以策略侧的「持仓比例」不是参数，而是**整手取整的副产物**：5600 元 / 5 只 / 20% 上限时，
+  一手门槛会把一部分钱永久留在场外（历史读数 `lot_skips` 633~1003 次）。
+- 结论：要分离「暴露」与「规则」，必须显式给两个量 —— **目标投入比例**（`invest`）和
+  **是否榨干余数**（`exhaust`）。当前两者都是隐式的，无法独立控制。
+
+### 13.3 本轮要做的三件事（都是工具，不改生产默认）
+1. **`--invest RATIO` + `--no-exhaust`**：`invest` 决定「可投放现金 = 现金 × RATIO」；
+   `--no-exhaust` 让第一轮等权买入后**余数留现金**（不再补仓）。两者组合起来可以做到
+   「同一批标的、同样的相对权重、只把仓位从 100% 调到 80%」，且**不改变持仓成分**（整手粒度内的最小扰动）。
+2. **`--pick {order,random} --seed N`**：把「按代码序取前 N」变成显式选项。§9.4 踩过一次
+   （逆序池子跑出完全相同的数），这次直接做成参数并默认 `order` 保持兼容。
+3. **策略侧暴露测量**：从 `backtest_walk_forward --orders` 的成交流水算每段「平均市值 / 平均总资产」，
+   输出到带里。没有这个数，「篮子收益高是因为仓位高」永远只是推断。
+
+### 13.4 并行拆分（文件域不相交）
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| W1 `invest-exhaust` | `backend/scripts/basket_replay.py`、`backend/tests/test_basket_replay.py` | `allocate(..., invest=1.0, exhaust=True)`、`simulate(..., invest=1.0, exhaust=True)`、CLI `--invest/--no-exhaust`、报告与 JSON 带 `invest`、非法值 rc 2；旧调用逐位不变（默认 1.0/True）；新增 ≥10 例 |
+| W2 `pick-seed` | `backend/scripts/pool_by_kind.py`（新）、`backend/tests/test_pool_by_kind.py`（新） | 把代码清单按 `factor_ic.classify_code` 拆成 `*_stock.txt`/`*_etf.txt`，CLI `--source/--out-dir/--prefix/--json`；纯函数 `split_codes`、`format_report`；≥10 例 |
+| W3 `exposure-report` | `backend/scripts/exposure_report.py`（新）、`backend/tests/test_exposure_report.py`（新） | 读 `--orders` JSONL + `--band` JSONL，逐段算「平均持仓市值 / 平均总资产」与「平均现金占比」，输出 `label/invested_mean/invested_min/cash_mean/trades` 表 + `--json`；≥10 例 |
+| 我 | `backend/scripts/basket_replay.py` 的 `--pick/--seed`（与 W1 同文件，**串行改**） | 等 W1 落地后再动这一处，避免同文件撞车 |
+
+### 13.5 本轮判据（跑批前写死）
+- 配平实验：b1/b2/b3 各跑 `--invest 0.8 --no-exhaust`，与 `f4_base` 配对 45 段。
+- 若「篮子 80%」的收益差落到 ±1.0pp 内、回撤差落到 ±1.0pp 内 → **规则与篮子等价**，
+  产品决策转为「谁更简单」（选规则）。
+- 若收益差仍 ≥ +2.0pp 且回撤差 ≤ +2.0pp → 规则确实减分，进入 `position_mode: basket` 的设计与用户确认。
+- 若收益差 ≥ +2.0pp 但回撤差仍 > +2.0pp → 说明篮子的高收益来自更高的**波动暴露**而非规则缺陷，
+  下一步转向「波动率目标仓位」而不是换策略。
