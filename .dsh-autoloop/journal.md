@@ -8472,3 +8472,36 @@ H19 否掉后，剩下的可动空间只有「成本、换手、跟踪误差」�
 2. **换手频率**：月度 vs 双月 vs 季度再平衡（`--segment-months` 不变、改再平衡日历需要一个 `--rebalance-months N` 参数）。
 3. **跟踪误差**：篮子 vs `bh` 的日收益相关，量「每月重抽」要付多少阿尔法税。
 4. 补位 v2（按现金定尺寸）仍挂起：它最多把暴露推到 ~0.79，而本轮已证明「提高暴露 = 等比例放大回撤」，优先级下调。
+
+## 第 21 轮 analyze：autoloop 插件修好 + 成本敏感度（新发现：两边成本口径不对称）
+
+### 0. 环境：autoloop-live 恢复
+
+- 现象：`autoloop_start` 报 `ctx.agents.roots is not a function`，`autoloop_status` 恒 `active:false`。
+- 根因：DSH 升级到 `0.2.2-rc.3` 后，`@deepseek-ai/dsh-agent` **删除了 `AgentRegistry.roots()`、`isOwnedBy()` 与 `enter()` 的 owner 参数**（asar 内 changelog 原文：「removes the create/resume runtime-owner parameter … `AgentRegistry.isOwnedBy()`, `AgentRegistry.roots()`」）。插件 `D:\project\dsh\dsh-autoloop\index.js:495` 仍在调 `ctx.agents.roots()`。
+- 修法（已改、已通过 disable/enable 热重载并实测 `autoloop_start` 返回 active）：把根代理判定降级为「登记表还提供 `roots()` 就照旧校验，否则以 `requireCallingAgent()` 的 live-initiator 证明作为契约」。
+- 教训：插件与宿主是跨版本耦合的；升级 DSH 后要先跑一次 `autoloop_start/status` 冒烟，而不是等用户发现循环停了。
+
+### 1. 成本敏感度（`data/r21_cost.sh`，3 篮子 × constant 0.65 × 45 段，13bp vs 26bp）
+
+| 篮子 | 13bp 收益/回撤 | 26bp 收益/回撤 | Δ收益 | 笔数 13→26bp |
+|---|---|---|---|---|
+| b1 | 6.517 / 6.213 | 5.489 / 6.323 | **−1.028pp** | 684 → 677 |
+| b2 | 4.267 / 7.444 | 3.919 / 7.558 | −0.348pp | 611 → 610 |
+| b3 | 4.815 / 5.666 | 4.002 / 5.759 | −0.812pp | 297 → 295 |
+
+- 成本翻倍（13→26bp）平均吃掉 **0.73pp/段**（3 个月），笔数几乎不变（整手粒度使然，不是「成本高就少交易」）。
+- 参照第 20 轮的效应量级：`regime −1.53`、`drawdown −1.24`、`ma −1.56`、`vol +1.38`。**成本模型的不确定度 ≈ 被判定效应的一半**：任何 |Δ| < 1pp 的结论都应标注「可能被成本口径改写」。
+
+### 2. 真正的问题：两边的成本口径不对称
+
+- `basket_replay` 有成本（`--cost-bps/--slippage-bps`，本轮用 13bp），而**回测引擎（`BacktestEngine`）完全没有成本模型**：`_execute_buy/_execute_sell` 只按 `price × qty` 记账，既无佣金也无印花税/滑点。
+- 因此第 11–20 轮所有「策略 vs 篮子」比较都是**策略毛收益 vs 篮子净收益**，方向对策略有利（多算给策略 0.4–0.8pp/段）。即使如此，等暴露下篮子仍略胜（2.09 vs 1.81）——这反而加强「选股无贡献」的判断，但绝对数值全部偏高。
+- 生产侧真实成本可查（`exposure_report` 用的订单里有 `commission`/`stamp_duty` 字段）：小幅账户每笔 1,120 元、佣金 5 元起、卖出印花税 0.05%，单边实际约 45–50bp 而不是 13bp。**如果按生产真实费率，策略要再掉 2–3pp/段**，这也解释了为什么实盘净值与回测差距大。
+
+### 3. 第 21 轮预登记（optimize 相位做）
+
+- 目标：给 `BacktestEngine` 加成本模型，让两边可比；再量「策略在真实成本下的绝对收益」。
+- 设计：`config["cost_bps"]`（单边，默认 0 = 关闭）与 `config["slippage_bps"]`；买入花费 `amount × (1 + (cost+slip)/1e4)`、卖出收入 `amount × (1 − (cost+slip)/1e4)`；默认 0 时 orders/nav/metrics **逐字节不变**（同 `--score-cache` 那套「关闭即不进入分支」的写法）；`backtest_walk_forward` 加 `--cost-bps/--slippage-bps` 透传，启动日志打印。
+- 判据：①默认路径 45 段读数逐位不变；②13bp 下 `r17_base` 掉幅应与「16 笔 × 1,120 元 × 13bp ≈ 0.4pp/段」同量级；③26bp 下重跑 `tp35` 与 `tp20` 的配对差，看第 4 轮「tp35 胜 1.07pp」是否仍成立（成本对称、笔数不同 → 若 tp20 换手更高，成本会惩罚它，结论方向只会更强）。
+- 不做：不改线上 `config.yaml`/Mongo（成本模型只进回测，生产走真实券商费用，不需要这个参数）。
