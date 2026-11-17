@@ -1153,12 +1153,48 @@ def _cost_segment(value) -> str:
     return "｜≈%s 元" % f"{amount:,.2f}"
 
 
+def _period_amount_text(value) -> str:
+    """本周/本月窗口金额 → ``20.82``；不可信时返回空串。
+
+    口径与 :func:`_cost_segment` 完全一致（布尔、非数值、``NaN`` / ``inf``、
+    负数都不算数），只是不含「｜」与「元」—— 周和月要拼进同一段，单位只写
+    一次。千分位与金额段一致：周花费上万时 ``1,234.56`` 比 ``1234.56`` 好读。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return ""
+    return f"{amount:,.2f}"
+
+
+def _period_segment(week_cost, month_cost) -> str:
+    """把周/月金额拼成 ``｜本周≈20.82 元、本月≈79.78 元``；都不可信时空串。
+
+    ``week_cost`` / ``month_cost`` 来自 :func:`_deep_budget_for_report`
+    （单位：元，算不出来是 ``None``）。两个都可写时按「周、月」顺序拼，只有
+    一个可用就只写那一个 —— 缺一个不写「未知」：周/月是附加信息，不是账本
+    字段，写「本周≈未知 元」既难看又容易被读成「这周没花钱」。
+
+    返回 ``""`` 时整行与没有这个功能时**逐字节相同**（既有快照断言依赖）。
+    """
+    parts = []
+    week_text = _period_amount_text(week_cost)
+    if week_text:
+        parts.append(f"本周≈{week_text} 元")
+    month_text = _period_amount_text(month_cost)
+    if month_text:
+        parts.append(f"本月≈{month_text} 元")
+    return "｜" + "、".join(parts) if parts else ""
+
+
 def format_deep_budget(budget) -> str:
     """把预算 dict 渲染成日报正文里的一行（纯函数）。
 
     ``budget`` 来自 :func:`_deep_budget_for_report`，键为 ``limit_tokens`` /
     ``used_tokens`` / ``remaining_tokens`` / ``calls`` / ``allow`` /
-    ``unavailable``。四种形态（数字千分位，``None`` 写「未知」）：
+    ``unavailable``（以及可选的 ``cost`` / ``eta_segment`` / ``week_cost`` /
+    ``month_cost``）。四种形态（数字千分位，``None`` 写「未知」）：
 
     - 已设限额：``深度分析预算：已用 264,498 / 600,000 token（剩余 335,502），
       今日 11 次调用``；
@@ -1167,6 +1203,12 @@ def format_deep_budget(budget) -> str:
     - 今日零用量：``深度分析预算：今日尚未使用（限额 600,000 token）``；
     - 取不到账（``unavailable``）：``深度分析预算：暂时不可读（<reason>）``。
 
+    ``week_cost`` / ``month_cost`` 都是合格数值时，在**今日金额段之后、
+    ``　⚠ 接近上限`` 之前**插一段 ``｜本周≈20.82 元、本月≈79.78 元``（只有
+    一个可用就只写那一个）。两者都不可用时整行与没有这段功能时**逐字节
+    相同**。这段只在「已用 / 限额」形态里出现：``今日尚未使用`` / ``限额未知``
+    / ``未设限`` 三个分支既没有今日金额段，也不写周/月金额。
+
     用量达到限额的 ``DEEP_BUDGET_WARN_PCT``（90%）时行尾追加
     ``　⚠ 接近上限``（全角空格分隔，与正文中文标点一致）。这只是展示层提示：
     **不**改变日报的 partial 判定，也不进 ``warnings`` —— 预算描述的是成本，
@@ -1174,9 +1216,9 @@ def format_deep_budget(budget) -> str:
 
     ``budget["eta_segment"]`` 是非空字符串时，原样拼在整行最末尾（内容由
     :func:`_deep_eta_segment` 算、由 :func:`_deep_budget_for_report` 取数放进
-    dict，本函数仍是纯函数）：``…今日 5 次调用｜按最近 p90 ≈ 还能跑 0 次``。
-    为空 / 类型不对 / 整块「暂时不可读」时不拼 —— 输出与没有这个功能时
-    **逐字节相同**。
+    dict，本函数仍是纯函数）：``…今日 5 次调用｜按最近 p90 ≈ 还能跑 0 次
+    （今日深度分析已停止，其余候选只做快速分析）``。为空 / 类型不对 / 整块
+    「暂时不可读」时不拼 —— 输出与没有这个功能时**逐字节相同**。
     """
     data = budget if isinstance(budget, dict) else {}
 
@@ -1218,6 +1260,10 @@ def format_deep_budget(budget) -> str:
             f"（剩余 {_budget_num_text(data.get('remaining_tokens'))}），"
             f"今日 {_budget_num_text(calls)} 次调用")
     line += cost_segment
+    # 周/月金额是今日金额的注脚：紧随其后、告警之前（告警与 p90 尾段都属于
+    # 「今天怎么样了」，周/月属于「这个窗口花了多少」）。没有合格数值时
+    # _period_segment 返回 ""，整行与改动前逐字节相同。
+    line += _period_segment(data.get("week_cost"), data.get("month_cost"))
     # 用乘法比较避免浮点边界：limit=600_000 时 540_000 必须告警。
     if used is not None and used * 100 >= limit * DEEP_BUDGET_WARN_PCT:
         line += "　⚠ 接近上限"
@@ -1228,8 +1274,12 @@ def _deep_eta_segment(limits: dict, spend: dict) -> str:
     """「按最近 p90 估算今天还能跑几次」的尾段；算不出确定的次数就返回空串。
 
     返回形如 ``｜按最近 p90 ≈ 还能跑 3 次``：次数 **0 也要写**（那正是「今天
-    到此为止」的有效信息）。``""`` 表示「这条信息不可得」，调用方据此让预算行
-    与没有这个功能时逐字节相同。
+    到此为止」的有效信息），并且在 0 次后面补一句结论 ——
+    ``｜按最近 p90 ≈ 还能跑 0 次（今日深度分析已停止，其余候选只做快速分析）``。
+    只写「0 次」会被读成「p90 算不出来」或「额度还够但今天不跑了」；补上这句
+    才能说清「深度分析已经停了，剩下的候选走快速分析」。``left > 0`` 时不加
+    这句。``""`` 表示「这条信息不可得」，调用方据此让预算行与没有这个功能时
+    逐字节相同。
 
     数据来源全部在 :mod:`backend.engine.deep_budget`，日报不自己再算一套：
 
@@ -1268,7 +1318,12 @@ def _deep_eta_segment(limits: dict, spend: dict) -> str:
     # bool 是 int 的子类：True 不该被写成「还能跑 1 次」。
     if isinstance(left, bool) or not isinstance(left, int) or left < 0:
         return ""
-    return f"｜按最近 p90 ≈ 还能跑 {left} 次"
+    text = f"｜按最近 p90 ≈ 还能跑 {left} 次"
+    if left == 0:
+        # 「0 次」是结论不是数据：读者要知道剩下的候选改走快速分析，而不是
+        # 「日报少了一行数字」。left > 0 与所有降级路径保持原样。
+        text += "（今日深度分析已停止，其余候选只做快速分析）"
+    return text
 
 
 def deep_budget_section(budget) -> str:
@@ -1286,6 +1341,42 @@ def deep_budget_section(budget) -> str:
     return f"{DEEP_BUDGET_TITLE}（今日）\n{detail}"
 
 
+def _period_cost(name: str) -> float | None:
+    """取 ``deep_budget`` 的窗口金额（``week_cost`` / ``month_cost``），单位元。
+
+    与 :func:`_deep_eta_segment` 同一套降级口径：这只是日报里的附加信息，
+    绝不能因为它让整行降级、更别说让日报失败。以下情况一律返回 ``None``，
+    由展示层决定「不写这一段」：
+
+    - 模块缺失（``backend.engine.deep_budget`` import 失败）—— 老部署 / 测试里
+      被摘掉；
+    - 函数缺失（不是 callable，包括 ``None`` 这个「明确摘掉」的桩）；
+    - 调用抛异常；
+    - 返回值不是**有限非负**数值：``None``、``bool``（``True`` 会被 ``float()``
+      当成 1，写成「本周≈1.00 元」比不写更糟）、``str``、``NaN`` / ``inf``、
+      负数。
+
+    惰性 import：本模块导入时不碰 ``deep_budget``，普通任务不必为日报多背
+    一次 Mongo 连接。
+    """
+    try:
+        from backend.engine import deep_budget
+        getter = getattr(deep_budget, name, None)
+        if not callable(getter):
+            return None
+        value = getter()
+    except Exception as exc:          # noqa: BLE001 - 周/月金额只少一段话
+        logger.debug("[日报] 深度分析 %s 取数失败，跳过该段: %s: %s",
+                     name, type(exc).__name__, exc)
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
 def _deep_budget_for_report() -> dict:
     """取数 + 降级：返回日报用的预算块（本模块唯一碰预算 IO 的点）。
 
@@ -1300,9 +1391,16 @@ def _deep_budget_for_report() -> dict:
         "allow", "eta_segment", "unavailable": False}``（``remaining_tokens`` 在
         未设限时为 ``None``，与 ``deep_budget.allow`` 的 ``tokens_left`` 同义；
         ``eta_segment`` 是「｜按最近 p90 ≈ 还能跑 N 次」尾段，算不出来时为空串，
-        见 :func:`_deep_eta_segment`）；
+        见 :func:`_deep_eta_segment`；另有两个附加键 ``week_cost`` /
+        ``month_cost``：本周（周一 00:00 起）/本月（1 日 00:00 起）至今的
+        总花费，单位元，取不到时均为 ``None``，见 :func:`_period_cost`）；
         任何异常/读不到账时 ``{"unavailable": True, "reason": str(exc)[:200]}``。
         **永不抛异常**：预算只是日报的旁路信息，取不到就少一行数字。
+
+    周/月金额与 ``cost`` 一样只是附注：先调 ``deep_budget.week_cost()`` /
+    ``month_cost()``，拿不到（老部署 / 读库失败 / 脏值）就写 ``None``，不会
+    把整块降级成「暂时不可读」—— 今天的账读得到，就没有理由因为周窗口读不到
+    而说「暂时不可读」。
     """
     from backend.engine import deep_budget
 
@@ -1328,6 +1426,10 @@ def _deep_budget_for_report() -> dict:
                 cost = None
         except Exception:             # noqa: BLE001
             cost = None
+        # 周/月金额同样是附注：函数缺失（老部署）或读库失败都只写 None，
+        # 由 format_deep_budget 决定不写那一段。
+        week_cost = _period_cost("week_cost")
+        month_cost = _period_cost("month_cost")
         return {
             "limit_tokens": int((limits or {}).get("token_limit") or 0),
             "used_tokens": int(spend.get("tokens") or 0),
@@ -1337,6 +1439,8 @@ def _deep_budget_for_report() -> dict:
             "allow": bool(decision.get("allow")),
             "eta_segment": eta_segment,
             "cost": cost,
+            "week_cost": week_cost,
+            "month_cost": month_cost,
             "unavailable": False,
         }
     except Exception as exc:          # noqa: BLE001 - 日报绝不因预算取数失败而挂

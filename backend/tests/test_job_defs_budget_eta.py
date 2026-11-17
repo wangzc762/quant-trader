@@ -96,7 +96,8 @@ class JobDefsBudgetEtaSegmentTest(unittest.TestCase):
                             reserve_from_history=lambda: 480_000)
         with mock.patch.object(backend.engine, "deep_budget", fake):
             self.assertEqual(job_defs._deep_eta_segment(LIMITS, SPEND),
-                             "｜按最近 p90 ≈ 还能跑 0 次")
+                             "｜按最近 p90 ≈ 还能跑 0 次"
+                             "（今日深度分析已停止，其余候选只做快速分析）")
 
     def test_normal_value_renders_full_segment(self):
         fake = _fake_module(runs_left=lambda **kwargs: 3,
@@ -276,8 +277,10 @@ class JobDefsBudgetEtaRealModuleTest(unittest.TestCase):
                                return_value=480_000) as reserve:
             segment = job_defs._deep_eta_segment(LIMITS, SPEND)
         reserve.assert_called_once_with()
-        # 60 万限额已用 257 万 → 0 次（不是负数，也不是空串）。
-        self.assertEqual(segment, "｜按最近 p90 ≈ 还能跑 0 次")
+        # 60 万限额已用 257 万 → 0 次（不是负数，也不是空串），并补一句
+        # 「今天已经停了、剩下只做快速分析」，否则 0 次会被读成「还能跑」。
+        self.assertEqual(segment, "｜按最近 p90 ≈ 还能跑 0 次"
+                                 "（今日深度分析已停止，其余候选只做快速分析）")
 
     def test_remaining_budget_is_floored_by_the_real_runs_left(self):
         spend = {"tokens": 100_000, "calls": 1, "failed": 0, "unavailable": False}

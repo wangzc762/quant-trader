@@ -109,6 +109,10 @@ class DeepBudgetForReportCostTest(unittest.TestCase):
             mock.patch("backend.engine.deep_budget.read_limits", return_value=limits),
             mock.patch("backend.engine.deep_budget.spend_today", return_value=spend),
             mock.patch("backend.engine.deep_budget.allow", return_value=allow),
+            # 周/月金额是本文件之外的段（见 test_job_defs_budget_periods），
+            # 但真算会连 Mongo：桩成 None，保证断言的是「没有这两个段」的旧行。
+            mock.patch("backend.engine.deep_budget.week_cost", None),
+            mock.patch("backend.engine.deep_budget.month_cost", None),
             # p90 尾段与本文件无关，且真算会连 Mongo：直接桩成空。
             mock.patch.object(job_defs, "_deep_eta_segment", return_value=""),
         ]

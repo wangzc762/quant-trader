@@ -392,6 +392,34 @@ def _deep_skip_all_candidates(cfg: dict, candidate_map: dict, codes, mode: str,
     return False, ""
 
 
+def _apply_deep_skip_gate(cfg: dict, candidate_map: dict, codes, mode: str, *,
+                          total_assets: float | None = None,
+                          position_codes=None, state=None) -> bool:
+    """把「今天要不要整批跳过深度分析」判定接到调用点上，并把结论记进 ``state``。
+
+    这个函数存在的唯一理由是**让接线本身可被单测**。判定逻辑
+    （``_deep_skip_all_candidates``）早就被单测覆盖了，但真正决定护栏是否生效的，
+    是调用点有没有把 ``position_codes`` 传下去 —— 谁把这一行改成不传，护栏就静默
+    失效，而既有测试全绿、日志里也看不出异常。把「调用 + 记账」收成一个小函数后，
+    测试就能 ``mock.patch.object`` 掉底层，断言 kwargs 里 ``position_codes`` /
+    ``total_assets`` 原样透传、``skip`` 原样返回、``state`` 的两个键写入时机不变。
+
+    为什么护栏必须在有持仓时生效：持仓日深度分析产出的是**卖出建议**，跳过它省下的
+    那点 token 钱，抵不上一个没卖出去的仓位。护栏本身在 ``_deep_skip_all_candidates``
+    里（``position_codes`` 非空即返回 ``False``），这里只负责别在接线时把它弄丢。
+
+    ``state`` 非 dict（含 ``None``）时跳过记账、不报错：不是每条调用路径都有状态字典，
+    接线不该因此抛异常。底层已保证自己不抛，所以这里也不包 try/except。
+    """
+    skip, reason = _deep_skip_all_candidates(
+        cfg, candidate_map, codes, mode,
+        total_assets=total_assets, position_codes=position_codes)
+    if isinstance(state, dict):
+        state["skip_deep"] = skip
+        state["skip_reason"] = reason
+    return skip
+
+
 def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = False):
     """
     盘前主流程。
@@ -794,11 +822,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                 gate_assets = total_assets        # 上面用 account_equity 算过
             except NameError:
                 gate_assets = None
-        skip_deep_today, skip_deep_reason = _deep_skip_all_candidates(
-            cfg, candidate_map, screened, mode, total_assets=gate_assets,
-            position_codes=position_codes)
-        deep_state["skip_deep"] = skip_deep_today
-        deep_state["skip_reason"] = skip_deep_reason
+        skip_deep_today = _apply_deep_skip_gate(
+            cfg, candidate_map, screened, mode,
+            total_assets=gate_assets, position_codes=position_codes, state=deep_state)
+        skip_deep_reason = deep_state.get("skip_reason") or ""
         if skip_deep_today:
             logger.warning("[%s] 今日没有可执行候选（%s），%s 只候选全部降级为快速分析",
                            mode, skip_deep_reason, len(screened))
