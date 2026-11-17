@@ -748,9 +748,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                         deep_limits.get("token_limit"), deep_limits.get("call_limit"),
                         deep_reserve)
             token_limit = int(deep_limits.get("token_limit") or 0)
-            if token_limit and deep_reserve > token_limit:
+            if token_limit and deep_reserve > token_limit and not fast:
                 # 一次深析就超过整天的额度：这不是「预留太保守」，而是额度配错了。
                 # 不在这里改额度（钱是用户的），只把事实喊出来。
+                # fast=True 时压根不会选深度分析器，喊这句只会变成噪声
+                # （既有用例 test_fast_mode_bypasses_gate_when_budget_exhausted
+                # 就断言 fast 模式不产生 WARNING）。
                 logger.warning(
                     "[%s] 单只预留 %s token 已超过日限额 %s：今天最多跑 0~1 次深度分析，"
                     "其余会降级为快速分析。要恢复多只深析请提高 QT_DEEP_DAILY_TOKEN_BUDGET",

@@ -10543,3 +10543,71 @@ p90 是 **4.7 倍**。`_reserve_deep_slot()` 只在批开始读一次库，之�
 - 容器全量绿（基线 6026 例）。
 
 Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m00002 / m05230 / m06455 / m08985 / m09078）。
+
+## 第 32 轮 optimize（2026-11-17）：把深度分析的账算对 —— 自适应预留 + 批内重读 + 「今天值不值得跑」
+
+### 32.1 落地三件事（commit `c792f72`，push + 服务器 reset）
+
+1. **预留值按 p90 自适应**（`backend/scheduler.py` 新增 `_resolve_deep_reserve()`）：
+   取值顺序「显式 `analysis.deep_token_reserve` > `deep_reserve_mode: static` > 默认
+   `max(120k, 最近 14 天 p90)`」。真机实测：p90 = **572,721**，旧常量 120,000（4.8 倍）。
+   当单只预留 > 日限额时打一条 warning，把「今天最多跑 0~1 次深析」这个事实喊出来，
+   而不是偷偷把预留压回限额以下。
+2. **批内定期重读**（`_refresh_deep_spend_if_stale()`，默认每 60 秒）：一批 6 只并发跑
+   40 分钟，只在批首读一次库等于「批内烧穿无人知晓」。重读时把 `reserved`
+   （已预扣、还没落库的 token）加回去，避免把自己刚预扣的额度当成「还没花」。
+   读不到账（`unavailable`）保持原值 —— 读不到 ≠ 花完了。
+3. **「今天值不值得跑」**（新模块 `backend/engine/deep_gate.py` + `_deep_skip_all_candidates()`）：
+   `analysis.deep_skip_when_no_executable`（默认 **false**）。当日没有任何「闸门允许 +
+   一手买得起」的候选时，整批降级为快速分析，日志一行说明原因。只在「必跑清单全是
+   候选」时判定（有持仓巡检的日子照旧，因为卖出建议确实影响决策）。
+
+### 32.2 真机证据（`data/r32_probe.py`，只读）
+
+```
+环境限额: {'token_limit': 600000, 'call_limit': 0}
+最近深度调用样本数: 57      p90 估算: 572721      静态口径（旧）: 120000
+预留[adaptive] = 572721    预留[static] = 120000   预留[显式 500k] = 500000
+今日已用: {'tokens': 2570600, 'calls': 5}            按 p90 还能跑: 0
+最新一批候选: 15      前 5 个: 001283 600267 603379 688223 688411
+总资产(实盘): 5582.36  持仓: 0
+开关打开 → skip: True | reason: 候选既不满足大盘闸门，也买不起一手
+开关关闭 → skip: (False, '')
+```
+
+即：今天这批 15 只候选，**5 只深析 ≈ 2.57M token ≈ 10.7 元，一笔成交都不会有**；
+开关打开时会被整批降级（省 5 次深析），关闭时行为与今天完全一致。
+
+### 32.3 日报多说一句
+
+`backend/job_defs.py` 新增 `_deep_eta_segment(limits, spend)`，预算行末尾追加
+`｜按最近 p90 ≈ 还能跑 N 次`（N=0 也写）。算不出/模块缺失/脏值时为空串，输出与
+没有这个功能时**逐字节相同**（有冻结旧文案断言）。
+真机示例：`深度分析预算：已用 2,570,600 / 600,000 token（剩余 0），今日 5 次调用　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次`
+
+### 32.4 测试
+
+- 新模块 4 个、新用例 **126** 例：`test_deep_budget_reserve`(38)、`test_deep_gate`(37)、
+  `test_job_defs_budget_eta`(26)、`test_scheduler_deep_gate`(25)。
+- 本地回归：`test_job_defs*` 104 例 OK；`test_daily_report + test_daily_deep_budget +
+  test_scheduler_deep_gate` 50 例 OK（`test_daily_report` 走真实 Mongo 超时路径要 208 秒，属既有现象）。
+- 容器全量（基线 6026）在下一相位跑；预期 6152。
+
+### 32.5 踩坑与决定
+
+- `from backend.engine import deep_budget` 这种写法**先取包属性**，所以单测要同时
+  `patch.object(backend.engine, "deep_budget", …)`，只 `patch.dict(sys.modules)` 无效
+  （第 24 轮已踩过一次，本轮 worker 又踩一次，已写进两份测试的注释）。
+- `_refresh_deep_spend_if_stale` 的时间戳解析失败时**当作「早就该读了」**（`-inf`），
+  而不是「刚读过」——宁可多读一次库，不要揣着过期余额放行。
+- 本轮**没有**改 `QT_DEEP_DAILY_TOKEN_BUDGET`（钱是用户的）。按现在 600k 的额度，
+  自适应预留会诚实地只放 1 次深析/天；要恢复「5 只全深析」必须把额度提到 ≈3M
+  （≈10.7 元/天）。这条留给 HANDOFF §88 由用户选。
+
+### 32.6 下一轮候选
+
+1. 把「深度分析花了多少钱」写进日报（token → 元，按 `QT_PRICE_*` 或默认价），让成本可见；
+2. `deep_skip_when_no_executable` 打开后连续观察 5 个交易日：日志里的「省 N 次」与实际 token 差值；
+3. 若用户同意降本：把 `deep_analyze_limit` 从 5 降到 2，验证「少分析几只」是否影响信号质量（可用已有的 `signals` 与后续收益对照）。
+
+Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m00002 / m05230 / m06455 / m08985 / m09078）。
