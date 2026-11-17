@@ -323,6 +323,9 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             patch.object(job_defs, "_exec_stats_for_report", return_value=None),
             patch.object(job_defs, "_audit_line_for_report", return_value=AUDIT_LINE),
             patch.object(job_defs, "_shadow_line_for_report", shadow),
+            # 「为什么没买」是另一条旁路（第 26 轮加的）：不桩它的话容器里
+            # 真实取数会多出一行，把「影子紧跟体检」的断言挤开。
+            patch.object(job_defs, "_no_trade_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()
