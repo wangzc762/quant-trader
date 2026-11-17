@@ -10611,3 +10611,16 @@ Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m0000
 3. 若用户同意降本：把 `deep_analyze_limit` 从 5 降到 2，验证「少分析几只」是否影响信号质量（可用已有的 `signals` 与后续收益对照）。
 
 Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m00002 / m05230 / m06455 / m08985 / m09078）。
+
+### 32.7 容器全量与一处「既有契约」冲突（已修，`c3a3ef9`）
+
+- 首跑：`Ran 6152 tests / FAILED (failures=1, skipped=24)`，唯一红是既有用例
+  `test_pre_market_deep_budget.PreMarketDeepBudgetIntegrationTest::test_fast_mode_bypasses_gate_when_budget_exhausted`
+  —— 它用 `assertNoLogs("backend.scheduler", level="WARNING")` 钉住「fast 模式不产生告警」，
+  而我新加的「单只预留 > 日限额」告警在它的夹具（limit=111k、reserve=120k）里触发了。
+- 修法：该告警只在 `not fast` 时输出（fast 模式根本不选深度分析器，喊这句是纯噪声）。
+  不把告警降成 info、也不改既有用例 —— 契约没错，是我的新日志越界。
+- 复跑（`c3a3ef9`）：容器定点 130 例 OK；**容器全量 `Ran 6152 tests in 171.987s / OK (skipped=24)`、
+  `^(FAIL|ERROR):` 0 行、rc=0**。基线 6026 → 6152 = 新增 126 例，与四个新模块的用例数一致。
+- 又一条同型教训（第四类「容器红」）：**新增 warning 会踩到既有 `assertNoLogs`**。
+  以后在热路径加 warning 前，先在仓库里搜 `assertNoLogs` 看有没有同行约定。
