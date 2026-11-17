@@ -261,6 +261,9 @@ class JobDefsAuditReportWiringTest(unittest.TestCase):
                                             "reason": "test"}),
             mock.patch("backend.storage.list_signals", return_value=[]),
             mock.patch.object(job_defs, "_audit_line_for_report", audit_mock),
+            # 影子行会接在体检行之后；这里只验体检行接线，把它打桩成空串，
+            # 否则在容器里（影子能算出来）断言「最后一行是体检行」会假红。
+            mock.patch.object(job_defs, "_shadow_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()
