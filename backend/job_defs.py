@@ -1669,10 +1669,40 @@ def _shadow_history_append(reports=None) -> int:
         return 0
 
 
+def _no_trade_line_for_report(day: str, *, days: int = 7) -> str:
+    """日报「为什么没买」一行：空仓时把拦截原因压成一句话。
+
+    形状（由 :func:`backend.scripts.audit_production.no_trade_reason` 决定）::
+
+        为什么没买：防御档拦截 15 只候选（其中买得起 0 只）
+
+    与 :func:`_audit_line_for_report` 同一个取数口径（``load_screening_docs`` +
+    ``summarize_screening``），但**不读账户**：判定只需要候选与档位。
+    只读、绝不抛异常，取不到数或「今天其实买得动」时返回 ``""``。
+    """
+    try:
+        from backend.scripts.audit_production import (
+            load_screening_docs, no_trade_reason, slot_budget, summarize_screening)
+
+        window = max(1, int(days))
+        docs = load_screening_docs(days=window)
+        stats = summarize_screening(docs or [], budget=slot_budget(0))
+        if not isinstance(stats, dict) or not stats:
+            logger.debug("[日报] %s 无可执行原因：筛选汇总为空，跳过该行", day)
+            return ""
+        line = no_trade_reason({"screening": stats})
+        return str(line or "")
+    except Exception as exc:          # noqa: BLE001 - 日报绝不因这一行而挂
+        logger.debug("[日报] %s 无可执行原因降级，跳过该行: %s: %s",
+                     day, type(exc).__name__, exc)
+        return ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
+                       no_trade_line: str = "",
                        audit_line: str = "",
                        shadow_line: str = "",
                        maturity_line: str = "") -> str:
@@ -1695,6 +1725,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
 
     ``maturity_line`` 为空时同样逐字节不变；非空时紧跟标题行（第一行）之后，
     用来回答「净值还要记多久才够 60 日窗口」。
+
+    ``no_trade_line`` 为空时逐字节不变；非空时紧跟体检行之后（顺序：新闻 →
+    预算 → 体检 → 为什么没买 → 影子 → 执行层）：空仓时读者第一个想问的是
+    「为什么没买」，它比影子对比更靠前。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -1718,6 +1752,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(budget_text))
     if audit_line:
         lines.append(str(audit_line))
+    if no_trade_line:
+        lines.append(str(no_trade_line))
     if shadow_line:
         lines.append(str(shadow_line))
     if exec_stats:
@@ -1859,7 +1895,8 @@ def _job_daily_report(ctx):
                                      budget_text, exec_stats,
                                      audit_line=_audit_line_for_report(today),
                                      shadow_line=_shadow_line_for_report(),
-                                     maturity_line=_equity_maturity_line())
+                                     maturity_line=_equity_maturity_line(),
+                                     no_trade_line=_no_trade_line_for_report(today))
 
     return JobResult(
         status=status,

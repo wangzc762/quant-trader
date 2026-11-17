@@ -78,6 +78,11 @@ DEFENSE = "防御"
 # 防御档放行的 ETF 类型前缀（与 screener._DEFENSE_ETF_TYPES 同源）。
 DEFENSE_ETF_PREFIXES = ("etf_broad", "etf_strategy")
 
+#: 「为什么没买」的兜底文案：读不出明确的拦截原因时就这一句，不猜。
+#: 空仓日报要回答「今天为什么一笔都没成交」，原因分不出时也得说人话，
+#: 不能留空 —— 留空会被读成「没有问题」。
+NO_TRADE_FALLBACK = "为什么没买：今天没有可买标的（原因未细分）"
+
 
 # ── 基础数值工具（纯函数，不碰库）──────────────────────────────────────────
 
@@ -462,6 +467,91 @@ def _regime_view(regime: Any) -> dict:
     }
 
 
+def _last_screening_day(screening: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """``per_day`` 里日期最大的那一行；全都没有日期时退回列表最后一行。
+
+    为什么不直接取列表最后一项：``per_day`` 由 :func:`summarize_screening`
+    排过序，但调用方也可能塞一份手写/旧格式的 report 进来。「最近一天」的
+    定义是 ``date`` 最大，不是「数组尾部」。日期读不出来（缺键 / 脏值）的行
+    既不算最近、也不让排序抛异常；一行日期都没有时才退回入参顺序的最后一行
+    —— 有总比没有强，但绝不猜日期。
+    """
+    rows = screening.get("per_day")
+    if not isinstance(rows, (list, tuple)):
+        return None
+    best: Mapping[str, Any] | None = None
+    best_day: date | None = None
+    fallback: Mapping[str, Any] | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        fallback = row
+        day = _parse_date(row.get("date"))
+        if day is None:
+            continue
+        if best_day is None or day >= best_day:
+            best, best_day = row, day
+    return best if best is not None else fallback
+
+
+def no_trade_reason(report) -> str:
+    """「今天为什么没买」一句话（空串 = 今天其实买得动，不需要解释）。
+
+    判定顺序（先命中先返回，与空仓日报的读法一致：档位 → 过线 → 买得起 →
+    成交）：
+
+    1. ``screening["executable_now"] > 0`` → ``""``；
+    2. ``per_day`` 最近一行是「防御」且有候选 →
+       ``为什么没买：防御档拦截 N 只候选（其中买得起 M 只）``；
+    3. 该行 ``passing == 0`` → ``为什么没买：没有候选过 0.60 线（最高分不足）``；
+    4. 该行 ``affordable == 0`` →
+       ``为什么没买：N 只过线但一手买不起（单价高于预算）``；
+    5. 该行 ``executable == 0`` →
+       ``为什么没买：N 只过线、M 只买得起，但未成交``；
+    6. 其余（缺 ``screening`` / ``per_day`` 为空 / 读不出这一行）→
+       :data:`NO_TRADE_FALLBACK`。
+
+    字段别名：契约里的 ``candidates`` / ``executable`` 在
+    :func:`summarize_screening` 的现行输出里叫 ``n`` / ``executable_now``。
+    取数时**先认契约名、再退回现行名**（``candidates`` → ``n``，
+    ``executable`` → ``executable_now``），两种形状都能读，空仓日报接的是
+    后者。键存在但值脏（字符串 / None / NaN）时按 0 计，不静默解析 ——
+    与 :func:`_as_int` 的口径一致。
+
+    异常:
+        不抛。``report`` 不是 Mapping、缺键、``per_day`` 元素缺键都按「读不出」
+        处理：这一行是日报的补充说明，让它把日报带下水比少一行更糟。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    screening = data.get("screening")
+    screening = screening if isinstance(screening, Mapping) else {}
+
+    if _as_int(screening.get("executable_now")) > 0:
+        return ""
+
+    row = _last_screening_day(screening)
+    if row is None:
+        return NO_TRADE_FALLBACK
+
+    passing = _as_int(row.get("passing"))
+    affordable = _as_int(row.get("affordable"))
+
+    if _text(row.get("regime")) == DEFENSE:
+        candidates = _as_int(row.get("candidates", row.get("n")))
+        if candidates > 0:
+            return (f"为什么没买：防御档拦截 {candidates} 只候选"
+                    f"（其中买得起 {affordable} 只）")
+
+    if passing == 0:
+        return "为什么没买：没有候选过 0.60 线（最高分不足）"
+    if affordable == 0:
+        return f"为什么没买：{passing} 只过线但一手买不起（单价高于预算）"
+    executable = _as_int(row.get("executable", row.get("executable_now")))
+    if executable == 0:
+        return f"为什么没买：{passing} 只过线、{affordable} 只买得起，但未成交"
+    return NO_TRADE_FALLBACK
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
@@ -482,7 +572,7 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
 
     Returns:
         {"bars": {...}, "screening": {...}, "account": {...}, "regime": {...},
-         "budget": float, "warnings": [str]}
+         "budget": float, "warnings": [str], "no_trade_reason": str}
     """
     stale_days = max(0, _as_int(kwargs.get("stale_days", 3), default=3))
     buy_line = _num(kwargs.get("buy_line", 0.60))
@@ -518,7 +608,7 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     if account_block["holdings"] == 0 and account_block["available_cash"] > 0:
         warnings.append("空仓")
 
-    return {
+    report = {
         "bars": {
             "newest": newest_date.isoformat() if newest_date else None,
             "codes": _count_codes(bars_codes),
@@ -533,6 +623,10 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         "budget": _money(budget),
         "warnings": warnings,
     }
+    # 新键**只准追加在末尾**：上面六个键的名字/顺序/类型是契约（单测按键序
+    # 比对），新键一律往后挂，既有位置一个都不许动。
+    report["no_trade_reason"] = no_trade_reason(report)
+    return report
 
 
 # ── 公开 API：影子与净值告警 ───────────────────────────────────────────────
