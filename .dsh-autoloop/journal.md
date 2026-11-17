@@ -8995,3 +8995,66 @@ r6_def_a  vs r6_eq (显式 position_sizing=equal_cash):  IDENTICAL
 1. 若 B 不过：把「防御=现金」写进产品说明，并把观察重点转向「进攻档里的可执行性」（价格锁）——例如按预算反推 `min_price` 过滤。
 2. 若 B 过：把 0.45 那档接进生产（`user_config` + `config.yaml` 双写），并做一次端到端演练（用真实接口跑一次筛选 → 下单预览，不下真单）。
 3. 长期：`audit_production` 接进日报/定时任务，让「0 可执行日」这类问题当天可见，而不是隔三周被人肉发现。
+
+## 第 8 轮 optimize（2026-11-17）——防御档放宽线落地了，但它是空的
+
+### 8.1 交付（commit 0d509c3，已 push + 服务器 reset）
+1. `backend/scripts/audit_production.py`（753 行 + 56 例）：一条命令回答「按现行规则，最近 N 天有几天真的下得了单」。
+   口径三档：`executable_now`（现状）/ `executable_affordability_only`（只看钱）/ `executable_defense_etf`（防御放宽宽基）。
+2. `backend/engine/screener.py`：每个候选补 `lot_cost`（一手成本），summary 补
+   `unaffordable_count`/`affordable_count`/`budget_per_slot`/`affordable_filtered`；
+   `buyable_count` 改成「在 buyable 集合里扣买不起」（原实现用全体 unaffordable 去减，
+   2 只可买 + 13 只买不起会算成 0 —— 我在合并时改掉了）；新增
+   `screening.affordable_only`（默认关，打开后连给调度器的 codes 也一起裁）。
+3. `backend/engine/backtest.py`：`risk_overrides.defense_etf_min_score`（默认 None）——
+   只在「开关开 + 当日防御 + etf_broad/etf_strategy」这一格把买入线降下来；默认路径逐字节不变。
+
+### 8.2 生产体检（真实数据，只读）
+```
+日线      最新 2026-11-16  新鲜度 1 天  覆盖 777 只  正常
+筛选      最近 24 天  有档位 17 天  最新 2026-11-17
+档位分布  进攻 0  中性 0  防御 17  未知 7
+可执行    现状 0 天  只看买得起 14 天  防御放宽宽基 12 天
+账户      净投入 5893.06 元  可用 5582.36 元  市值 0.00 元  持仓 0 只
+大盘      防御  allow_buy=False  收盘 3979.80  MA20 4059.79  MA60 4340.68  回撤 16.06%
+单笔预算  1116.47 元
+告警      2 条：最近 24 天没有可执行买点 / 空仓
+```
+读法：**「没买点」不是没有候选，是两道锁叠加** —— 17 个有档位的日子全是防御档，
+闸门只放行宽基/策略 ETF；而 1,116 元的单笔预算只买得起股价 ≤11.16 元的票。
+把闸门拿掉（只看钱）能救回 14 天，把防御档对宽基开口子能救回 12 天。
+
+### 8.3 A/B：`defense_etf_min_score` 无效（负结果）
+15 段（6 月长/3 月步长，闸门开、无档位折扣、5600、离线冻结、tp35、intraday）：
+
+| band | ret/段 | dd | calmar | cost/段 | 对 base 差 | sd | 胜率 |
+|---|---|---|---|---|---|---|---|
+| `r8_gate_base`（不放宽） | 5.5227 | 7.556 | 0.73 | 105.58 | — | — | — |
+| `r8_gate_de45`（0.45） | 5.5847 | 7.547 | 0.74 | 105.58 | +0.062 | 0.24 | 1/15 |
+| `r8_gate_de35`（0.35） | 5.5847 | 7.547 | 0.74 | 105.58 | +0.062 | 0.24 | 1/15 |
+
+diff 只有 +0.06pp、sd 0.24、且 45/35 两档**逐位相同** → 与噪声无法区分，**默认保持 None**。
+
+### 8.4 为什么无效（机制，单段实测 2025-10-01→2026-04-01）
+```
+de_off: defense_etf {}
+de_35 : {"enabled": true, "min_score": 0.35, "allowed": 370, "fills": 0}
+```
+`allowed=370` 说明放宽线**确实放进了候选**，`fills=0` 说明**一笔都没成交**。原因在闸门的
+语义：`_apply_market_regime_gate` 是「只拦不补」——选股先按分数取前 3，防御档把它们拦掉后
+不会从更低名次回填。被放宽线放进来的宽基 ETF 排在第 4 名以后，永远轮不到。
+追踪 10 个有 picks 的防御日：top-3 全是「分数 ≥0.68 的个股或行业 ETF」，宽基从未进前 3。
+
+### 8.5 结论与下一轮
+- 本轮两个「让生产能开仓」的候选里，**只有 screener 侧的可买性证据是纯收益**（它让页面不再
+  骗人、也让 `affordable_only` 成为可选的开关）；回测侧的放宽线**必须与「闸门回填」一起做**才有意义。
+- 下一轮预登记（H26）：给引擎加 `gate_backfill`（默认 False）——防御档拦下 picks 后，从当日
+  候选里按分数顺序回填，只允许被放宽线放行的那批（宽基/策略 ETF），回填仍需过配额与一手门槛。
+  判据：45 段（或 15 段先筛）配对差 ≥ +1.0pp、胜率 ≥60%、dd 差 ≤+1.0pp、CI 不含零，
+  且 `defense_etf_fills > 0`；不过就只留开关。
+- 顺手记：`audit_production` 以后每轮都跑一次，作为「生产是否还活着」的哨兵。
+
+### 8.6 测试
+- 本地：`test_screener_affordable` 30、`test_audit_production` 56、`test_backtest_defense_etf` 29、
+  `test_suite_integrity` 4 全绿；`test_backtest_*.py` 1365 OK。
+- 容器（`quant-scheduler`，同一 commit）：四个模块 119 例 OK。

@@ -3118,3 +3118,53 @@ score 钀藉湪 random 鍖洪棿 [鈭?.43, 鈭?.51] 鍐呫€傞偅鏄伐鍏�
 
 ### 77.4 判据
 45 段（基准 `r25_base` 1.75/7.61）：收益差 ≥+1.0pp、胜率 ≥60%、回撤差 ≤+1.0pp、CI 不含零；机制检查 `defense_etf_fills > 0`。不过则保持 None，并写明「防御 = 空仓」是产品决定。
+
+## §76 第 8 轮：生产一个月 0 个买点，回测侧的「放宽线」是空转（2026-11-17）
+
+### 76.1 一句话
+生产侧的问题被量化了：最近 24 天里 17 天有档位、**全部是防御档**，按现行规则
+可执行买点 **0 天**；同时把「防御档放宽宽基 ETF 买入线」实现出来并跑了 A/B ——
+读数与基线差 +0.06pp（sd 0.24），`fills=0`，**开关是空转的**，原因见 76.4。
+
+### 76.2 生产体检（`python -m backend.scripts.audit_production --days 30`）
+```
+日线      最新 2026-11-16  新鲜度 1 天  覆盖 777 只
+筛选      最近 24 天  有档位 17 天  最新 2026-11-17
+档位分布  进攻 0  中性 0  防御 17  未知 7
+可执行    现状 0 天  只看买得起 14 天  防御放宽宽基 12 天
+账户      净投入 5893.06  可用 5582.36  市值 0  持仓 0 只
+大盘      防御  close 3979.80  MA20 4059.79  MA60 4340.68  回撤 16.06%
+单笔预算  1116.47 元（股价 ≤11.16 元才买得起一手）
+```
+- 「现状 0 天」= 档位允许 + 技术分 ≥0.60 + 一手买得起，三者同时成立的日子数。
+- 「只看买得起 14 天」把闸门那一层拿掉 —— 说明候选是有的，是闸门在拦。
+- 「防御放宽 12 天」= 若防御档对 etf_broad/etf_strategy 放宽到 0.45，能救回 12 天。
+
+### 76.3 本轮代码（commit 0d509c3）
+| 文件 | 改动 |
+|---|---|
+| `backend/scripts/audit_production.py`（新 753 行） | 只读体检：三档可执行日、日线新鲜度、账户、档位、告警 |
+| `backend/engine/screener.py` | 候选加 `lot_cost`；summary 加 `unaffordable_count`/`affordable_count`/`budget_per_slot`/`affordable_filtered`；`buyable_count` 在 buyable 集合里扣买不起；新增 `screening.affordable_only`（默认关，连 codes 一起裁） |
+| `backend/engine/backtest.py` | `risk_overrides.defense_etf_min_score`（默认 None，合法 (0,1]）；`metrics["defense_etf"]={enabled,min_score,allowed,fills}`；默认路径逐字节不变 |
+
+### 76.4 为什么放宽线空转（要记住的机制）
+`_apply_market_regime_gate` 是**只拦不补**：选股先按分数取前 `top_n`，防御档把不合规的
+picks 拦掉后，不会从更低名次回填。被放宽线放进来的宽基 ETF 分数在 0.45–0.60 之间，
+排在第 4 名以后 —— 永远轮不到。单段实测：`allowed=370`、`fills=0`、`blocked_buys` 与
+交易笔数一字未变。**任何「放宽某类标的」的开关，都必须和「闸门回填」配套才有作用面。**
+
+### 76.5 数字（15 段，闸门开、无档位折扣、5600、离线冻结、tp35、intraday）
+| band | ret/段 | dd | cost/段 | 对 base | sd | 胜率 |
+|---|---|---|---|---|---|---|
+| base（不放宽） | 5.5227 | 7.556 | 105.58 | — | — | — |
+| de45 / de35 | 5.5847 | 7.547 | 105.58 | +0.062 | 0.24 | 1/15 |
+
+### 76.6 下一轮
+H26：`gate_backfill`（默认 False）—— 防御档拦下后从当日候选回填，只允许放宽线放行的
+宽基/策略 ETF，仍需过配额与一手门槛；判据 45 段配对差 ≥+1.0pp、胜率 ≥60%、dd 差 ≤+1.0pp、
+CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每轮必跑的哨兵。
+
+### 76.7 踩坑
+- `BacktestEngine.run(task_id)` 只接受 task_id，清单走 `config["universe"]`，`start_date`/`end_date` 也是配置键 —— 直接 `run(codes, start, end)` 会 `TypeError`。
+- PowerShell 的 `-replace` 参数是（pattern, replacement）两元，写多个会被当成 6 个元素报错；改文件一律用 write 工具。
+- 铁律仍然有效：长文档只用 write 工具或 `open(..., encoding="utf-8", newline="\n")` 追加，别用 PowerShell `>>`（会写成 UTF-16LE，把整份 md 弄成非法 UTF-8）。
