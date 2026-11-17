@@ -3463,3 +3463,25 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 **83.4 下一轮**：`shadow_history_report.py`（只读画超额曲线）；60 日窗口还差 39 个交易日；
 覆盖率阈值待序列变长后回看；更深的「收益目标 vs 风险预算」仍待决策。
 
+
+## §84 第 26 轮 optimize：影子历史报表 + 「为什么没买」
+
+**84.1 新增两个只读工具**：`backend/scripts/shadow_history_report.py`（读
+`data/shadow_history.jsonl`，按窗口出表/JSON，坏行计数）与 `audit_production.no_trade_reason`
+（六条判定把「空仓原因」压成一句话）；日报在体检行后多一行「为什么没买」。
+
+**84.2 真机读数**：影子 20 日篮子 −1.09%／现行 +0.00%／超额 +1.09pp（可信）；60 日因净值只覆盖
+20/60 天仍是 `n/a`。日报那行：`为什么没买：防御档拦截 15 只候选（其中买得起 2 只）`。
+
+**84.3 两次「本机绿、容器红」**
+- 第一版接线用 `slot_budget(0)` → 同一份 `per_day` 里 `affordable=2` 被写成 0 只；改成与体检行
+  同源预算，并加用例钉住。
+- `test_job_defs_shadow` 两例：夹具只桩了 audit/shadow 两行，没桩新的 `_no_trade_line_for_report`。
+  纪律：**新增任何 `*_line_for_report` 旁路，都要同步给既有报告测试的 helper 补桩。**
+
+**84.4 数字口径提醒**：体检行「只看买得起 4 天」是 7 天累计，今天那一行「买得起 2 只」是当日；
+两者不是同一件事，日报里并排出现时不要互相解释。
+
+**84.5 下一轮**：容器全量（约 6003 例）；影子 10 天后写判读规则；把「为什么没买」接进
+`audit_production` 的文本报告。
+

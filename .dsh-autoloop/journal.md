@@ -10130,3 +10130,98 @@ path=data/shadow_history.jsonl before=2 written=0 second=0 after=2
 2. 影子曲线攒够 10 天后写「现金领先扩大/收窄」的判读规则；
 3. 若真要再动策略，只剩「暴露/集中度」这条可复现的轴——需要先决定收益目标还是风险预算。
 
+
+## 第 26 轮 optimize：影子历史报表 + 「为什么没买」一行（两处只在容器里炸的接线）
+
+### 26.1 两个 worker 交付
+
+- `shadow-history-report` → 新建 `backend/scripts/shadow_history_report.py`（510 行，纯标准库、
+  不 import 任何 backend 模块，本机无 Mongo 也能跑）+ `backend/tests/test_shadow_history_report.py`
+  （32 例）。契约：`HISTORY_DEFAULT_PATH`、`load_history(path) -> (rows, skipped)`、
+  `report_rows(rows, *, days=None, limit=None)`、`format_report(rows)`、`build_json(rows)`、
+  `main(argv=None) -> int`（`--path/--days/--limit/--json`；参数错 rc 2、缺文件 rc 1）。
+  坏行（空行/非 JSON/缺 day/days 非正整数）计入 `skipped`，`sufficient` 缺省按 False。
+- `no-trade-reason` → 改 `backend/scripts/audit_production.py`（+96/−2）：`NO_TRADE_FALLBACK`、
+  `_last_screening_day()`、`no_trade_reason(report) -> str`（六条判定），`build_report` 末尾多挂
+  `no_trade_reason` 键；`format_report` 不变。新测试 21 例。
+  **worker 发现的口径差**：现行 `per_day` 的候选数叫 `n`、「今天买得动」叫 `executable_now`
+  （不是我简报里写的 `candidates`/`executable`），它按「先认契约名、再退回现行名」取值 ——
+  否则日报永远出兜底句。这个纠正是对的。
+
+### 26.2 我的接线（`backend/job_defs.py`）
+
+`_no_trade_line_for_report(day, *, days=7)`：与体检行**同源**取数（`load_screening_docs` +
+`summarize_screening`），预算 = `(现金 + 持仓市值) × 单标的上限`；异常/空结果 → `""`。
+`_daily_report_text` 多一个 `no_trade_line` 参数（**声明位置放在 `exec_stats` 之后**，
+保持既有契约测试「最后三个参数是 audit/shadow/maturity」不变），输出顺序：
+新闻 → 预算 → 体检 → **为什么没买** → 影子 → 执行层。`_job_daily_report` 传进去。
+新测试 `backend/tests/test_job_defs_no_trade.py` 10 例。
+
+### 26.3 第一版接线是错的（真机抓到的）
+
+第一版我传了 `slot_budget(0)`，容器里真实数据输出：
+
+```
+no_trade_reason -> 为什么没买：防御档拦截 15 只候选（其中买得起 2 只）
+job_defs 那一行 -> '为什么没买：防御档拦截 15 只候选（其中买得起 0 只）'
+```
+
+同一份 `per_day`（`affordable=2`）被说成 0 只 —— 预算传 0 时所有候选都「买不起」。
+改成与体检行同源后两边一致，并补了一条钉住该口径的用例
+（`test_budget_uses_cash_plus_market_value`：断言 `slot_budget` 收到的是 5582.36）。
+教训：**同一屏上的两行数字必须来自同一个预算**，否则读者会以为系统自相矛盾。
+
+### 26.4 第二类坑：既有测试的「最后一行」断言
+
+容器里 `test_job_defs_shadow` 两例变红：
+
+```
+FAIL: test_report_text_embeds_shadow_line_after_audit
+AssertionError: 6 != 5      # 影子行不再紧跟体检行
+FAIL: test_report_without_shadow_line_appends_nothing
+AssertionError: False is not true   # 末尾多了一行「为什么没买」
+```
+
+根因不是我的代码错，而是**测试夹具只桩了 `_audit_line_for_report` 与 `_shadow_line_for_report`，
+没桩新加的 `_no_trade_line_for_report`** —— 本机没有真实筛选文档所以它返回空串，容器里有数据
+就多一行。修法：在该 helper 里补一条 `patch.object(job_defs, "_no_trade_line_for_report",
+return_value="")`，并注释为什么必须桩。
+
+这是同一个月里**第三次**「本机绿、容器红」，三次都是「旁路功能默认返回空」造成的：
+本机缺数据 → 空 → 断言恰好成立；容器有数据 → 非空 → 断言崩。纪律：
+**新增任何 `*_line_for_report` 旁路，都要同时把既有报告测试的 helper 补桩。**
+
+### 26.5 真机验证
+
+```
+日期        窗口  篮子%   现行%   超额pp  覆盖   可信
+2026-11-17    20   -1.09   +0.00   +1.09  20/20  是
+2026-11-17    60   -7.46     n/a     n/a  20/60  否
+共 2 行，窗口 [20, 60]，最近一天 2026-11-17，其中可信 1 行
+```
+
+```
+2026-11-17 日报（交易日）
+净值已记录 21 个交易日（60 日窗口还差 39 天）
+已运行任务 1 个；无缺失阶段
+预算：今日已用 0/30 次
+体检：近7天 可执行0天（只看买得起4天）｜持仓0只｜现金5582元
+为什么没买：防御档拦截 15 只候选（其中买得起 2 只）
+影子：近20日 篮子-1.09%（区间-2.31%~-0.19%/65%仓位）｜现行+0.00%｜超额+1.09pp；近60日 篮子-7.46%…｜现行 n/a（净值覆盖 20/60 天）｜超额 n/a
+```
+
+（更正第 25 轮验收判据里我写的「今天应输出买得起 0 只」：真实是 **2 只**，
+体检行「只看买得起 4 天」是 7 天累计、与今天的 2 只不是同一口径。）
+
+### 26.6 测试与提交
+
+- 本地：两个新模块 53 例、加上 audit/job_defs 系 **122 例 OK**；`test_suite_integrity` 4 OK。
+- 容器（生产 `quant-scheduler`）：7 个模块 **169 例 OK**（修完两处夹具之后）。
+- commits：`fd414ba`（两个工具 + 接线）、`b9ddc82`（预算同源）、`7b987f2`（影子测试夹具补桩）。
+
+### 26.7 下一轮
+
+1. 容器全量（预计 5940 + 53 + 10 ≈ 6003 例），并抽查日报在「有可执行买点」的夹具下**不出**这行；
+2. 影子历史攒到 10 天后写「现金领先扩大/收窄」的判读；
+3. 若继续做产品面：把「为什么没买」也接进 `audit_production` 的文本报告（现在只在日报里）。
+
