@@ -83,6 +83,32 @@ inf 都算）时**两个键都不出现**：没有读数 ≠ 这段免费，绝�
 脚本不按开关二次判断「要不要记成本」：引擎给了就记、没给就不记 —— 否则脚本与
 引擎会各有一套「有没有读数」的口径，迟早漂移。
 
+闸门回补（可选）
+----------------
+`--gate-backfill on` 时每段的引擎配置落 `config["gate_backfill"] = True`：
+防御档把 top_n 里的候选拦掉后，引擎会**沿当日评分全序**继续往下找
+「闸门允许（宽基/策略 ETF）+ 配额允许 + 一手买得起」的标的填补空出的名额，
+已选成员的名次不动、被拦掉的候选也不会因此获准买入，并在
+`metrics["gate_backfill"]` 里报 `{"enabled", "requested_slots", "added",
+"skipped_quota", "skipped_unaffordable"}`。该段记录**末尾**因此追加一个
+`backfilled`（int）= `added` —— 判定「这个开关到底有没有生效」不能只看
+配置里写了 true。
+
+口径（`_backfilled`，与 `_cost_reading` 同一条）：
+
+- `metrics["gate_backfill"]["added"]` 是**真正的 int 且 ≥ 0** 才落键；
+- `metrics` 没有这个键 / 不是 dict / `gate_backfill` 不是 dict / `added` 缺失、
+  是 bool（`True` 不是「回补了 1 个」）、字符串、浮点、负数或 NaN 时，
+  `backfilled` **整键不出现**：没有读数 ≠ 回补了 0 个，绝不写 0、也绝不写
+  null 冒充；
+- `added = 0` 是**合法读数**（开关开了但一个都没回补），照记 0 —— 这正是
+  「开关生效但无候选可回补」与「引擎根本没给读数」的分界；
+- 失败段仍然只有 `label`/`error`，不带这个键。
+
+`off`（**默认**）时引擎配置里完全不落这个键（引擎缺省就是 False），记录与历史
+逐字节一致；启动日志记 `gate_backfill=on|off`（`default` 只在程序化调用传
+None 时出现），与 `regime_position_scale=` 同格式、紧跟在它后面。
+
 完整 bars 守卫（默认开）
 ------------------------
 `--require-complete-bars on`（**默认**）时，每段跑完立刻看这条记录的
@@ -121,6 +147,8 @@ inf 都算）时**两个键都不出现**：没有读数 ≠ 这段免费，绝�
         --codes-file codes.txt --out /app/data/wf_bh.jsonl --pool-bh
     .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
         --codes-file codes.txt --out /app/data/wf_costs.jsonl --track-costs on
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --out /app/data/wf_bf.jsonl --gate-backfill on
 """
 from __future__ import annotations
 
@@ -185,6 +213,10 @@ DEFAULT_REQUIRE_COMPLETE = "on"
 #: 印花税），不开就是零额外开销；而且 off 时配置里完全不落键，默认产物形状与
 #: 历史逐字节一致。
 DEFAULT_TRACK_COSTS = "off"
+#: `--gate-backfill` 的默认值：**默认 off**。off 时引擎配置里完全不落这个键
+#: （引擎缺省就是 False），默认产物形状与历史逐字节一致；on 才落 True，并把
+#: 引擎报的 `metrics["gate_backfill"]["added"]` 记进每段记录的 `backfilled`。
+DEFAULT_GATE_BACKFILL = "off"
 
 #: 一段至少要有 60 个自然日才进样本：再短的话样本里可能只有两三个交易日，
 #: 「这一段的收益」就退化成「某一天恰好买了什么」，不是窗口读数。
@@ -365,7 +397,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    score_cache_namespace: str | None = None,
                    score_weights: dict | None = None,
                    rotation: dict | None = None,
-                   track_costs: bool | None = None) -> dict:
+                   track_costs: bool | None = None,
+                   gate_backfill: bool | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -377,6 +410,9 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     要由引擎自己记录，脚本不替它编种子。
     `track_costs` 同理：None = 不落键（引擎默认不记成本，历史产物形状不变），
     True/False = 显式落键（`bool(track_costs)`）—— 实验配置必须自证。
+    `gate_backfill` 与它同一条约定：None = 不落键（引擎默认关闭），显式
+    True/False 才落键；`--gate-backfill off`（默认）走的是 None，配置形状因此
+    与历史一致。两个键都追加在配置末尾，历史键序一位都不动。
     """
     key = _text(mode).lower()
     if key not in MODE_FLAGS:
@@ -461,6 +497,10 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     # 放在配置末尾，历史键序因此一位都不动。
     if track_costs is not None:
         config["track_costs"] = bool(track_costs)
+    # 闸门回补：None = 不落键（引擎默认关闭，历史产物形状不变）；显式 True/False
+    # 才落键。同样放在末尾，历史键序一位都不动。
+    if gate_backfill is not None:
+        config["gate_backfill"] = bool(gate_backfill)
     return config
 
 
@@ -572,6 +612,33 @@ def _cost_reading(result, cash) -> dict | None:
     return {"cost": cost, "cost_pct": percent}
 
 
+def _backfilled(result) -> int | None:
+    """这一段的闸门回补段数：`metrics["gate_backfill"]["added"]`，取不到就 None。
+
+    只在引擎**真的给了**这个读数时返回 int：`metrics` 缺失 / 不是 dict、
+    `gate_backfill` 缺失 / 不是 dict、`added` 缺失 / 是 bool（`True` 不是「回补了
+    1 个」）/ 是字符串或浮点 / 是负数 / 是 NaN，一律 None —— 调用点据此整键不落：
+    没有读数 ≠ 回补了 0 个，绝不写 0、也绝不写 null 冒充。
+
+    为什么不复用 `_as_int`：它会把 `"3"` 与 `3.0` 洗成 3，等于替引擎把脏值修成
+    「看起来正常」的回补数。这个数要用来判定「开关到底有没有生效」，宁可缺，
+    不可假（与 `_cost_reading` 同一条理由）。
+
+    0 是**合法读数**（开关开了、但没有候选可回补），所以调用点只能用
+    `is not None` 判断，不能看真值 —— 否则「回补了 0 个」会被误当成「没读数」。
+    """
+    metrics = result.get("metrics") if isinstance(result, dict) else None
+    if not isinstance(metrics, dict):
+        return None
+    info = metrics.get("gate_backfill")
+    if not isinstance(info, dict):
+        return None
+    added = info.get("added")
+    if isinstance(added, bool) or not isinstance(added, int) or added < 0:
+        return None
+    return added
+
+
 def _parse_weight_overrides(items) -> dict[str, float]:
     """解析可重复的 `--weight NAME=VALUE`；重复键**后者覆盖前者**。
 
@@ -653,7 +720,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  on_record=None, entries_sink=None,
                  pool_bh: bool = False,
                  require_complete_bars: bool = False,
-                 track_costs: bool | None = None) -> list[dict]:
+                 track_costs: bool | None = None,
+                 gate_backfill: bool | None = None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
 
     `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
@@ -681,6 +749,13 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     引擎返回的 `metrics["costs"]`：有就追加在记录最末尾，没有/是脏值就一个键
     都不落（`_cost_reading`）。引擎在 `track_costs` 关闭时本就不挂这个键，所以
     默认路径的记录形状与历史逐字节一致；失败段永远只有 `label`/`error`。
+
+    `gate_backfill` 原样透传给 `segment_config`（None = 不落键）。记录是否带
+    `backfilled` 同样**不按这个开关二次判断**，只看引擎返回的
+    `metrics["gate_backfill"]["added"]`：合法 int（含 0）就追加在记录最末尾
+    （`cost`/`cost_pct` 之后），缺键/脏值就一个键都不落（`_backfilled`）。
+    `added=0` 照记 0 —— 「开关生效但无候选可回补」是读数，不是「没有读数」；
+    失败段永远没有这个键。默认路径的记录形状与历史逐字节一致。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -698,10 +773,11 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             score_cache=score_cache,
             score_cache_namespace=score_cache_namespace,
             score_weights=score_weights, rotation=rotation,
-            track_costs=track_costs)
+            track_costs=track_costs, gate_backfill=gate_backfill)
         started = time.perf_counter()
-        # 成本读数的兜底值：只有这一段成功、且真的从引擎拿到成本时才会被改写。
+        # 读数兜底值：只有这一段成功、且真的从引擎拿到读数时才会被改写。
         cost_reading = None
+        backfilled = None
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
             base = build_record(label, mode, result,
@@ -721,9 +797,10 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             }
             if entries_sink is not None:
                 entries_sink(label, list(result.get("orders") or ()))
-            # 成本放在最后取：`entries_sink` 抛异常时这一行不会执行，记录退化成
-            # 失败行，两个成本键因此绝不会挂到失败行上。
+            # 成本/回补都放在最后取：`entries_sink` 抛异常时这两行不会执行，记录
+            # 退化成失败行，读数键因此绝不会挂到失败行上。
             cost_reading = _cost_reading(result, cash)
+            backfilled = _backfilled(result)
         except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
             record = {"label": label, "error": str(exc)[:ERROR_LIMIT]}
         # 基准与引擎无关，放在 try 外面补键：成功段和失败段都带 `bh`（算不出来
@@ -744,6 +821,10 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
         # 历史键序断言因此不受影响。失败行没有读数 → 一个键都不加。
         if cost_reading is not None and "error" not in record:
             record.update(cost_reading)
+        # 回补读数排在成本键**之后**（记录最后一个键）：`0` 是合法读数，所以判
+        # `is not None` 而不是真值 —— 「回补了 0 个」与「没有读数」必须分得开。
+        if backfilled is not None and "error" not in record:
+            record["backfilled"] = backfilled
         records.append(record)
         if on_record is not None:
             on_record(record)
@@ -1040,6 +1121,17 @@ def _non_negative_float(value: str) -> float:
     return number
 
 
+def _on_off(value: str) -> str:
+    """`--gate-backfill` 的取值归一：去首尾空白 + 转小写，未知值仍交给 choices。
+
+    ` ON ` / `Off` 这种写法是同一个开关，不该因为大小写或手滑多打的空格落到
+    默认值上（静默跑成 off 的对照是最贵的失败方式）。**不在 type 回调里自己抛
+    `ArgumentTypeError`**：`choices` 已经负责「未知值 → rc 2 + 可选值列表」，
+    两处各报一次只会让人看到半截文案（与 `--modes` 的 choices 校验同一条路径）。
+    """
+    return _text(value).lower()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m backend.scripts.backtest_walk_forward",
@@ -1083,6 +1175,16 @@ def _build_parser() -> argparse.ArgumentParser:
                         choices=("on", "off"), default=None,
                         help="闸门开启时仓位是否跟随档位打折（on=默认，"
                              "off=照旧拦截但系数恒 1.0）")
+    parser.add_argument("--gate-backfill", dest="gate_backfill",
+                        type=_on_off, choices=("on", "off"),
+                        default=DEFAULT_GATE_BACKFILL, metavar="{on,off}",
+                        help=("每段的闸门回补开关（引擎 config['gate_backfill']）："
+                              "on 时防御档拦掉名额后，引擎沿当日评分全序补"
+                              "「闸门允许 + 配额允许 + 一手买得起」的标的，并在 "
+                              "metrics.gate_backfill 里报 added；每段记录末尾因此多"
+                              "一个 backfilled（= added，引擎没给合法读数时不出现）"
+                              "。off（默认）= 配置里完全不落这个键，记录与历史逐"
+                              "字节一致"))
     parser.add_argument("--selection-seed", dest="selection_seed", type=int,
                         default=None, metavar="N",
                         help="随机排序的种子（只有 --selection-rank random 用得上）")
@@ -1198,6 +1300,19 @@ def main(argv: list[str] | None = None) -> int:
     regime_scale = None
     if getattr(args, "regime_position_scale", None) is not None:
         regime_scale = args.regime_position_scale == "on"
+    # 闸门回补：on → 每段落 `config["gate_backfill"] = True`；off（默认）→ **完全
+    # 不落键**。`None` 而不是 `False` 是刻意的：`False` 也是「显式落键」，默认
+    # 产物会多一个键（引擎那边两者等价，但配置要拿去对照）。日志的 `default`
+    # 只在程序化调用把 parser 默认值改成 None 时出现，与 regime_position_scale
+    # 的 `default|on|off` 同一个读法。
+    raw_gate = getattr(args, "gate_backfill", DEFAULT_GATE_BACKFILL)
+    if raw_gate is None:
+        gate_backfill_flag = None
+        gate_backfill_text = "default"
+    else:
+        gate_backfill_on = _text(raw_gate).lower() == "on"
+        gate_backfill_flag = True if gate_backfill_on else None
+        gate_backfill_text = "on" if gate_backfill_on else "off"
     # 评分缓存：on/off → bool，None = 不落键（引擎默认关）。
     cache_flag = None
     if getattr(args, "score_cache", None) is not None:
@@ -1381,6 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"selection_rank={args.selection_rank} "
                 f"selection_seed={args.selection_seed} "
                 f"regime_position_scale={args.regime_position_scale or 'default'} "
+                f"gate_backfill={gate_backfill_text} "
                 f"score_cache={args.score_cache or 'default'} "
                 f"score_cache_namespace={cache_namespace or '-'} "
                 f"track_costs={track_costs_text} "
@@ -1409,7 +1525,8 @@ def main(argv: list[str] | None = None) -> int:
                 entries_sink=_emit_orders if orders_fh is not None else None,
                 pool_bh=pool_bh_on,
                 require_complete_bars=require_complete,
-                track_costs=track_costs_flag)
+                track_costs=track_costs_flag,
+                gate_backfill=gate_backfill_flag)
 
             summary = summarize(records)
             table = format_summary(summary, pool_bh=pool_bh_on)

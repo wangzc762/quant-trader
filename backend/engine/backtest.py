@@ -615,6 +615,15 @@ class BacktestEngine:
         # 这样才能把「拦不拦」和「打不打折」两条通道分开定价。
         self.regime_position_scale: bool = bool(
             config.get("regime_position_scale", True))
+        # 闸门回填（默认关闭，顶层键 `gate_backfill`，与 market_regime /
+        # regime_position_scale 同级）：防御档把 top_n 里的候选拦掉后，是否从
+        # 当日全序里按名次往下补「闸门允许 + 配额允许 + 一手买得起」的标的。
+        # 背景：生产过去 24 天里 17 天防御档，闸门只放行宽基/策略 ETF，前 3 名
+        # 被拦后**不回填** → 连续 8 个防御日 kept=0；而同期每天其实有 39–41 只
+        # 「允许且一手买得起」的 ETF，只是排不进 top-3。默认关闭时整段不执行，
+        # orders/nav_curve/metrics 与改动前逐字节一致（连 _defense_etf_allowed
+        # 都不会被回填通道多调一次）。
+        self.gate_backfill: bool = bool(config.get("gate_backfill", False))
         # 决策日 → 档位结果的本地缓存：一个交易日只问一次 regime_as_of，不能
         # 277 只标的各问一次（那会按日重复读指数 K 线）。None = 那天取档失败，
         # 也要缓存，否则同一天多只候选会反复重试同一个坏实现。
@@ -625,6 +634,13 @@ class BacktestEngine:
         self.blocked_buys: int = 0
         self.scaled_buys: int = 0
         self.regime_errors: int = 0
+        # 闸门回填的读数（默认关闭时恒 0、不进 metrics；同一实例复跑由 run()
+        # 归零）。requested = 闸门后还差的名额数，added = 真正补上的只数，
+        # 其余按「配额满 / 买不起」分账，三者之差就是被闸门本身拦掉的候选。
+        self.gate_backfill_added: int = 0
+        self.gate_backfill_skipped_quota: int = 0
+        self.gate_backfill_skipped_unaffordable: int = 0
+        self.gate_backfill_requested: int = 0
 
         _raw_seed = config.get("selection_random_seed")
         _seed: int | None = None
@@ -1003,6 +1019,12 @@ class BacktestEngine:
         self.defense_etf_allowed = 0
         self.defense_etf_fills = 0
         self._defense_etf_seen.clear()
+        # 闸门回填的读数同样按轮次归零：同一实例复跑时第二轮不能继承第一轮的
+        # 计数（与 defense_etf_allowed / fills 同一个理由）。
+        self.gate_backfill_added = 0
+        self.gate_backfill_skipped_quota = 0
+        self.gate_backfill_skipped_unaffordable = 0
+        self.gate_backfill_requested = 0
         self._update_progress(0, "预取K线数据...")
 
         from backend.engine.qbot_strategies import prefetch_bars
@@ -1418,6 +1440,18 @@ class BacktestEngine:
                 if regime is not None:
                     picks, pick_scales = self._apply_market_regime_gate(
                         picks, regime, date_str)
+            # ── 闸门回填（默认关闭，只有 config["gate_backfill"]=True 才生效）──
+            # 位置在闸门之后、record_candidates 之前：cand_buyable 必须反映最终
+            # 会入队的只数，否则「闸门拦掉 3 只、回填补满 3 只」的那天 UI 上仍
+            # 显示 kept=0。回填只补名额，不改评分/买入线/排序/已选成员；配额仍
+            # 然逐只过 `_quota_allows`（ETF 上限与行业上限都不能被回填绕过）。
+            # 档位走同一个缓存入口：闸门当天已经问过就是缓存命中，不会多读一次
+            # 指数 K 线；limit<=0（没有空位）时连档位都不问。
+            if self.gate_backfill and self.market_regime and limit > 0:
+                gate_regime = self._regime_as_of_day(date_str)
+                if gate_regime is not None:
+                    picks, pick_scales = self._gate_backfill_picks(
+                        picks, pick_scales, scores, gate_regime, date_str, limit)
             if self.record_candidates:
                 cand_passed = len(scores)
                 # buyable = 通过额度/档位/大盘闸门后真正排进买入队列的只数（次日
@@ -1989,21 +2023,41 @@ class BacktestEngine:
             return self.buy_score_threshold
         return self.defense_etf_min_score
 
+    def _gate_position_scale(self, regime: dict) -> float:
+        """档位对应的仓位系数（闸门与回填共用，防止两套口径漂移）。
+
+        `regime_position_scale=False` 只关「打折」：拦截仍按 allow_buy 走，
+        系数一律 1.0。回填算「一手买不买得起」时必须用同一个系数 —— 否则
+        打五折的日子会按满仓预算补进一批实际下不了单的标的。
+        """
+        scale = _safe_position_scale(regime.get("position_scale"))
+        if not self.regime_position_scale:
+            scale = 1.0
+        return scale
+
+    def _gate_allows(self, code: str, regime: dict) -> bool:
+        """防御档下这只候选能不能开新仓（闸门与回填共用同一个判定）。
+
+        allow_buy 缺失按放行；只有明确的 False 才进防御分支，且必须
+        allow_buy_broad 为真、`_defense_etf_allowed` 判为宽基/策略 ETF 才放行。
+        回填从这里过而不是另写一套，是为了保证「闸门放行集合」只有一份定义。
+        """
+        if regime.get("allow_buy") is not False:
+            return True
+        return (bool(regime.get("allow_buy_broad"))
+                and self._defense_etf_allowed(code))
+
     def _apply_market_regime_gate(self, picks: list[tuple], regime: dict,
                                   date_str: str) -> tuple[list[tuple], dict[str, float]]:
         """对**已经选出**的 picks 做防御档拦截 / 全档位仓位打折。
 
         picks 的顺序与成员只减不增：评分、0.60 买入线、排序、top_n/ETF 配额
         都不在这里改，也不从更低名次回填 —— 生产里风控拒掉一只信号就是拒掉，
-        不会拿下一名补位。返回 (放行的 picks, {code: 仓位系数})；系数只对
-        != 1.0 的标的留痕，默认 1.0 由调用方补。
+        不会拿下一名补位。（`_gate_backfill_picks` 是显式打开的另一条通道，
+        只补名额、不改已选成员，且默认关闭。）返回 (放行的 picks, {code: 仓位
+        系数})；系数只对 != 1.0 的标的留痕，默认 1.0 由调用方补。
         """
-        scale = _safe_position_scale(regime.get("position_scale"))
-        if not self.regime_position_scale:
-            # 只关「打折」：拦截仍然按 allow_buy 走。生产对应
-            # config.regime_position_scale=false → market_position_scale() 恒 1.0，
-            # 档位再差也不会把仓位减半，但防御档照样不允许开新仓。
-            scale = 1.0
+        scale = self._gate_position_scale(regime)
         if scale <= 0:
             # 市场宽度极差时 position_scale 会是 0：这一档等于「不许开新仓」。
             # 不逐只判 ETF —— 0 仓位买 0 股没有意义，统一按全部拦下计数。
@@ -2011,15 +2065,11 @@ class BacktestEngine:
             logger.debug("回测大盘闸门 %s: 仓位系数 0，拦下 %d 只候选",
                          date_str, len(picks))
             return [], {}
-        # allow_buy 缺失时按「放行」：档位字段不全不等于风控要求停买，
-        # 宁可只按 position_scale 打折。只有明确的 False 才进防御分支。
-        allow = regime.get("allow_buy") is not False
-        broad_ok = bool(regime.get("allow_buy_broad"))
         kept: list[tuple] = []
         scales: dict[str, float] = {}
         for item in picks:
             code = item[0]
-            if not allow and not (broad_ok and self._defense_etf_allowed(code)):
+            if not self._gate_allows(code, regime):
                 self.blocked_buys += 1
                 logger.debug("回测大盘闸门 %s: 防御档拦下 %s（%s）",
                              date_str, code, regime.get("reason", ""))
@@ -2028,6 +2078,122 @@ class BacktestEngine:
             if scale != 1.0:
                 scales[code] = scale
         return kept, scales
+
+    def _gate_backfill_picks(self, picks: list[tuple],
+                             pick_scales: dict[str, float],
+                             scores: list[tuple], regime: dict,
+                             date_str: str,
+                             limit: int) -> tuple[list[tuple], dict[str, float]]:
+        """防御档拦掉名额后，从当日全序里回填「允许 + 配额 + 买得起」的候选。
+
+        只在 config["gate_backfill"]=True 时由选股段调用；默认路径一次都不进。
+        扫描顺序是 `scores` 的全序（评分/排序已由 `_rank_candidates` 定好），
+        跳过已在 picks / 持仓里的代码 —— 回填永远只能补名额，不能改变已选成员
+        的名次，也不能把同一只票买两次。
+
+        三道判定逐只按固定顺序过（与 `_apply_market_regime_gate` /
+        `_quota_allows` 同源，不另写一套）：
+          1. `_gate_allows`：防御档只放行宽基/策略 ETF。非防御档全员放行，
+             此时 picks 通常已满（`len(picks) < limit` 只可能来自配额约束），
+             回填自然空转；
+          2. `_quota_allows`：ETF 总数 / 行业 ETF 上限，按「已接受」逐只累加，
+             回填不能绕过任何一条；
+          3. 一手买得起：用决策日收盘价估算。取不到价与超预算都算买不起 ——
+             取不到价时下单同样会失败，不能把名额浪费在上面。
+
+        两个计数器回答「名额去哪了」：skipped_quota 是配额满，
+        skipped_unaffordable 是价格/预算不够；被闸门本身拦掉的候选不计入
+        任何回填计数（它本来就不在「可回填」集合里）。
+        """
+        needed = max(0, limit - len(picks))
+        if needed <= 0:
+            return picks, pick_scales
+        self.gate_backfill_requested += needed
+        scale = self._gate_position_scale(regime)
+        total_assets = self.cash + sum(
+            (pos.get("quantity", 0) or 0) * (pos.get("current_price", 0) or 0)
+            for pos in self.positions.values())
+        budget = total_assets * self.max_position_pct * scale
+        cap = self.max_etf_picks
+        sector_cap = self.max_sector_etf
+        # held_* 从 self.positions 现算：它已经包含 pending_sells 里的仓位
+        # （与选股段同口径），所以「今天挂卖」不会让配额提前腾出来。
+        held_etf = sum(1 for code in self.positions if is_etf_code(code))
+        held_sector = sum(1 for code in self.positions
+                          if self._is_sector_etf(code))
+        picked_etf = sum(1 for code, _, _ in picks if is_etf_code(code))
+        picked_sector = sum(1 for code, _, _ in picks
+                            if self._is_sector_etf(code))
+        picked_codes = {code for code, _, _ in picks}
+        for item in scores:
+            if len(picks) >= limit:
+                break
+            code = item[0]
+            if code in picked_codes or code in self.positions:
+                continue
+            if not code.isdigit() or len(code) != 6:
+                continue
+            if not self._gate_allows(code, regime):
+                continue
+            allowed, item_etf, item_sector = self._quota_allows(
+                code, held_etf, held_sector, picked_etf, picked_sector,
+                cap, sector_cap, date_str)
+            if not allowed:
+                # `_quota_allows` 返回 (False, False, False) 只来自「买不起」
+                # 分支（skip_unaffordable），其余拒绝都是 ETF/行业上限。
+                if item_etf:
+                    self.gate_backfill_skipped_quota += 1
+                else:
+                    self.gate_backfill_skipped_unaffordable += 1
+                continue
+            price = self._decision_close_price(code, date_str)
+            if price is None or price * self.lot_size > budget:
+                self.gate_backfill_skipped_unaffordable += 1
+                continue
+            picks.append(item)
+            picked_codes.add(code)
+            if item_etf:
+                picked_etf += 1
+                if item_sector:
+                    picked_sector += 1
+            # 与闸门返回值同一个键：`pick_scales` 的键就是代码，默认 1.0 由
+            # 入队段补；这里显式写入，回填与正式成员的系数口径完全一致。
+            pick_scales[code] = scale
+            self.gate_backfill_added += 1
+        return picks, pick_scales
+
+    def _decision_close_price(self, code: str, date_str: str) -> float | None:
+        """决策日收盘价；取不到/坏值返回 None（回填据此算「一手买不买得起」）。
+
+        成交在次日开盘，这里只做预算估算，不追求精确 —— 与 `_affordable` 同
+        一个思路，但方向相反：**取不到价格按买不起处理**（下单同样会失败），
+        而不是放行。惰性 import：patch("backend.engine.qbot_strategies
+        .get_close_price") 才能生效，也避免模块缺失时 import 期就炸。
+        """
+        try:
+            from backend.engine.qbot_strategies import get_close_price
+            price = float(get_close_price(code, date_str))
+        except Exception:  # noqa: BLE001 - 取价/导入失败等同取不到价
+            return None
+        if not math.isfinite(price) or price <= 0:
+            return None
+        return price
+
+    def _gate_backfill_metrics(self) -> dict:
+        """闸门回填的可观测快照（只有开关打开时才进 metrics）。
+
+        键与顺序固定：enabled / requested_slots / added / skipped_quota /
+        skipped_unaffordable。requested_slots 是「这些天一共差多少个名额」，
+        added 是真正补上的只数；两者之差按两个 skipped_* 分账 —— 差得对不上
+        就说明有候选被闸门本身拦掉（那部分不计入回填口径）。
+        """
+        return {
+            "enabled": True,
+            "requested_slots": int(self.gate_backfill_requested),
+            "added": int(self.gate_backfill_added),
+            "skipped_quota": int(self.gate_backfill_skipped_quota),
+            "skipped_unaffordable": int(self.gate_backfill_skipped_unaffordable),
+        }
 
     def _market_regime_metrics(self) -> dict:
         """大盘闸门的可观测快照（只有开关打开时才进 metrics）。
@@ -2696,6 +2862,11 @@ class BacktestEngine:
         if (self.defense_etf_min_score is not None
                 and "defense_etf" not in metrics):
             metrics["defense_etf"] = self._defense_etf_metrics()
+        # 闸门回填：只在开关打开时回显（done 路径已由 `_calc_metrics` 挂过，
+        # 这里兜底 error / 空曲线路径；关闭时不加键，既有 metrics 键表逐字节
+        # 不变）。位置紧跟 market_regime / defense_etf —— 读的是同一条闸门链路。
+        if self.gate_backfill and "gate_backfill" not in metrics:
+            metrics["gate_backfill"] = self._gate_backfill_metrics()
         # 盘中成交模型：同样只在开关打开时回显。done 路径已由 `_calc_metrics`
         # 挂过，这里兜底 error / 空曲线路径 —— 跑失败了也得能看出开关开没开，
         # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
@@ -2901,6 +3072,10 @@ class BacktestEngine:
         # 不问，这里也不挂全零结构（既有 metrics 的键表逐字节不变）。
         if self.defense_etf_min_score is not None:
             metrics["defense_etf"] = self._defense_etf_metrics()
+        # 闸门回填：只在开关打开时加键（默认关闭，键表逐字节不变）。位置紧跟
+        # market_regime / defense_etf —— 三个读数看的是同一条闸门链路。
+        if self.gate_backfill:
+            metrics["gate_backfill"] = self._gate_backfill_metrics()
         # 盘中成交模型：同样只在开关打开时加键。关闭时 orders 里一笔「（盘中）」
         # 都不会有、计数器恒为 0，这里再挂一个全零结构只会污染既有 metrics 键表
         # （若干测试对精确键表断言）。
