@@ -340,7 +340,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    regime_position_scale: bool | None = None,
                    score_cache: bool | None = None,
                    score_cache_namespace: str | None = None,
-                   score_weights: dict | None = None) -> dict:
+                   score_weights: dict | None = None,
+                   rotation: dict | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -423,6 +424,13 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                     f"score_weights[{factor!r}] 必须是有限数字：{value!r}")
             normalized[factor] = number
         config["score_weights"] = normalized
+    # 换手旋钮（rotation.*）是顶层配置块，`--risk-override` 读不到它；
+    # 显式给值时才落键，默认产物形状不变。
+    if rotation:
+        if not isinstance(rotation, dict):
+            raise RegimeAbError(
+                f"rotation 必须是 {{键: 值}} 字典，收到 {rotation!r}")
+        config["rotation"] = {str(k): v for k, v in rotation.items()}
     return config
 
 
@@ -561,6 +569,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  score_cache: bool | None = None,
                  score_cache_namespace: str | None = None,
                  score_weights: dict | None = None,
+                 rotation: dict | None = None,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None,
                  pool_bh: bool = False,
@@ -602,7 +611,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             regime_position_scale=regime_position_scale,
             score_cache=score_cache,
             score_cache_namespace=score_cache_namespace,
-            score_weights=score_weights)
+            score_weights=score_weights, rotation=rotation)
         started = time.perf_counter()
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
@@ -1001,6 +1010,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=("附加风控覆盖，可重复；如 --risk-override "
                               "intraday_stops=true。值按字面量解析"
                               "（true/false/int/float）"))
+    parser.add_argument("--rotation", dest="rotation",
+                        action="append", default=None, metavar="KEY=VALUE",
+                        help=("换手旋钮（顶层 config['rotation']），可重复；如 "
+                              "--rotation replace_weakest_gap=0.15 "
+                              "--rotation max_hold_days=120。值按字面量解析。"
+                              "这些键放进 --risk-override 是静默空转（引擎只读 "
+                              "config['rotation']）"))
     parser.add_argument("--out", required=True, metavar="PATH",
                         help="JSONL 输出（一行一段，逐行 flush；必需）")
     parser.add_argument("--log", default=None, metavar="PATH",
@@ -1097,6 +1113,18 @@ def main(argv: list[str] | None = None) -> int:
     verify_floor = (backtest_verify.DEFAULT_FLOOR
                     if getattr(args, "verify_floor", None) is None
                     else float(args.verify_floor))
+    # 换手旋钮走顶层 config['rotation']：放进 risk_overrides 同样读不到。
+    try:
+        rotation_overrides = parse_risk_overrides(
+            getattr(args, "rotation", None))
+    except RegimeAbError as exc:
+        return _fail(str(exc))
+    for name in rotation_overrides:
+        if name in extra_risk:
+            return _fail(
+                f"rotation 键 {name!r} 同时出现在 --risk-override 里；"
+                "这两个来源指向不同的配置块，请只保留 --rotation 那份")
+
     # 顶层配置键放进 risk_overrides 是昂贵的静默空转（引擎根本不读），
     # 在跑第一段之前就挡住，别拿几十段回测换一个「读数和没加开关逐位相同」。
     for name in extra_risk:
@@ -1249,6 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"score_weights={_format_score_weights(weight_overrides)} "
                 f"bars_offline={'on' if getattr(args, 'bars_offline', False) else 'off'} "
                 f"label={config_label} "
+                f"rotation={json.dumps(rotation_overrides, ensure_ascii=False, default=str)} "
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path} "
                 f"orders={orders_path or '-'} "
@@ -1265,6 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
                 score_cache=cache_flag,
                 score_cache_namespace=cache_namespace,
                 score_weights=weight_overrides,
+                rotation=rotation_overrides,
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None,
                 pool_bh=pool_bh_on,

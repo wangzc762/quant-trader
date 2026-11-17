@@ -766,6 +766,76 @@ class WalkForwardVerificationTest(unittest.TestCase):
         self.assertIn("未发现可疑格子", log.getvalue())
 
 
+class RotationOverrideTest(unittest.TestCase):
+    """`--rotation`：换手旋钮走顶层 config['rotation']，不能混进 risk_overrides。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="walk_forward_rotation_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.codes_path = os.path.join(self.tmp, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8") as handle:
+            handle.write("000001\n")
+        self.out_path = os.path.join(self.tmp, "wf.jsonl")
+
+    def _run(self, *extra: str):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["--codes-file", self.codes_path, "--out", self.out_path, *extra]
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = wf.main(argv)
+        return code, stderr.getvalue()
+
+    def test_segment_config_carries_rotation_only_when_given(self) -> None:
+        plainer = wf.segment_config(["000001"], "2024-01-01", "2024-04-01")
+        self.assertNotIn("rotation", plainer)
+
+        tuned = wf.segment_config(["000001"], "2024-01-01", "2024-04-01",
+                                  rotation={"replace_weakest_gap": 0.15,
+                                            "max_hold_days": 120})
+        self.assertEqual(tuned["rotation"],
+                         {"replace_weakest_gap": 0.15, "max_hold_days": 120})
+        # 其余字段不受影响。
+        self.assertEqual(tuned["risk_overrides"], plainer["risk_overrides"])
+
+    def test_segment_config_rejects_non_dict_rotation(self) -> None:
+        with self.assertRaises(wf.RegimeAbError):
+            wf.segment_config(["000001"], "2024-01-01", "2024-04-01",
+                              rotation="replace_weakest_gap=0.15")  # type: ignore[arg-type]
+
+    def test_rotation_values_are_parsed_as_literals(self) -> None:
+        parsed = wf.parse_risk_overrides(
+            ["replace_weakest_gap=0.15", "max_hold_days=120",
+             "enabled=true"])
+        self.assertEqual(parsed, {"replace_weakest_gap": 0.15,
+                                  "max_hold_days": 120, "enabled": True})
+
+    def test_rotation_conflicting_with_risk_override_is_rc2(self) -> None:
+        code, stderr = self._run(
+            "--rotation", "replace_weakest_gap=0.15",
+            "--risk-override", "replace_weakest_gap=0.15")
+        self.assertEqual(code, 2)
+        self.assertIn("replace_weakest_gap", stderr)
+
+    def test_malformed_rotation_is_rc2(self) -> None:
+        code, stderr = self._run("--rotation", "replace_weakest_gap")
+        self.assertEqual(code, 2)
+        self.assertIn("KEY=VALUE", stderr)
+
+    def test_rotation_reaches_the_engine_config(self) -> None:
+        """端到端：解析后的 rotation 原样进了每段的引擎配置。"""
+        seen: list[dict] = []
+
+        def fake_runner(config, task_id):
+            seen.append(config)
+            return {"orders": [], "nav": [], "metrics": {}}
+
+        segments = wf.generate_segments("2024-01-01", "2024-07-01", 3, 3)
+        wf.run_segments(["000001"], segments, rotation={"max_hold_days": 90},
+                        runner=fake_runner)
+        self.assertTrue(seen)
+        for config in seen:
+            self.assertEqual(config["rotation"], {"max_hold_days": 90})
+
+
 class WalkForwardVerifyCliTest(unittest.TestCase):
     """`--verify` 的接线：开关没给绝不体检；给了也只报告，不重跑、不改退出码。"""
 
