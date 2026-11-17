@@ -9058,3 +9058,58 @@ de_35 : {"enabled": true, "min_score": 0.35, "allowed": 370, "fills": 0}
 - 本地：`test_screener_affordable` 30、`test_audit_production` 56、`test_backtest_defense_etf` 29、
   `test_suite_integrity` 4 全绿；`test_backtest_*.py` 1365 OK。
 - 容器（`quant-scheduler`，同一 commit）：四个模块 119 例 OK。
+
+## 第 9 轮 test（2026-11-17）——四条验证全过，顺手记两个调用口径
+
+### 9.1 容器全量（生产容器 quant-scheduler，commit e855b02）
+```
+Ran 5562 tests in 180.020s
+OK (skipped=24)
+rc=0
+```
+`^(ERROR|FAIL):` 零命中。比第 8 轮 optimize 前的 5447 例多 115 例，正是本轮三个新模块
+（56 + 30 + 29）。尾部那条 `MongoClient` 报错是 `test_job_registry.test_all_ok` 故意触发的
+日志（`job_defs._job_preflight` 探测失败路径），不是失败。
+
+### 9.2 audit_production 确定性
+同一命令连跑两次，`cmp` 结果 **SAME**；两次 rc 均为 **1**（有告警时的约定返回码）。
+输出与第 8 轮 optimize 记录一致（现状 0 天 / 只看钱 14 天 / 防御放宽 12 天）。
+
+### 9.3 真实 screening 文档的买得起性重放（只读，不落库）
+用 2026-11-17 的最新一份 `screening_results`（15 个候选）重放
+`screener._annotate_affordability(cands, budget=1178.61)`：
+```
+stats={'unaffordable_count': 13, 'affordable_count': 2, 'affordable_filtered': 0}
+lot_cost(first5)=[5097.0, 1283.0, 4647.0, 390.0, 16367.0]
+price(first5)=[50.97, 12.83, 46.47, 3.9, 163.67]
+```
+13/2 与体检报告里「买得起 2」逐位吻合 —— 两个独立实现（screener 侧 / audit 侧）互证。
+`affordable_filtered=0` 说明默认（`affordable_only` 关）不会剔除任何候选。
+
+### 9.4 引擎默认路径逐字段一致
+同段 `2025-10-01→2026-04-01` 单跑一次（`track_costs` 开）：
+```
+metrics.total_return 11.53  == r8_gate_base.ret 11.53
+metrics.sharpe       1.754  == r8_gate_base.sharpe 1.754
+卖出笔数              12     == r8_gate_base.trades 12
+metrics.costs.total  122.99 == r8_gate_base.cost 122.99
+defense_etf 键不存在   → 开关默认关闭时不多出任何键
+```
+`defense_etf_min_score=None` 的默认路径没有被 `_candidate_threshold` 改动。
+
+### 9.5 两个调用口径（省下别人十分钟）
+- `BacktestEngine.run(task_id)` 的返回**不是** `{"total_return": ...}`：收益/回撤在
+  `result["metrics"]["total_return"]` / `["max_drawdown"]`（没有 `max_dd`、没有 `calmar`），
+  `orders` 是买卖混排（`trades` 口径 = 卖出笔数）。我第一次按 `res["total_return"]` 取，
+  得到 0 + 24 笔，差点误判「默认路径被改坏」。
+- 清单/日期都是**配置键**（`universe`、`start_date`、`end_date`），不是 `run()` 的参数；
+  `run(codes, start, end)` 会 `TypeError`。
+
+### 9.6 下一轮优先级
+1. **H26 `gate_backfill`**（第 8 轮已预登记）：防御档拦下后按分数回填，只允许放宽线放行的
+   宽基/策略 ETF，仍需过配额与一手门槛；判据 45 段配对差 ≥+1.0pp、胜率 ≥60%、dd 差 ≤+1.0pp、
+   CI 不含零、`defense_etf_fills > 0`。
+2. 把 `audit_production` 接进每日报告（一行摘要：可执行 0 天 / 空仓 N 天），让「生产停摆」
+   在日报里直接可见，而不是等人去查。
+3. 若 H26 也不过，结论收敛为：「防御档 + 1,116 元预算」下的正确做法是**不交易**，
+   转去做配置层（现金/货币基金/宽基定投），而不是继续在选股规则上加旋钮。
