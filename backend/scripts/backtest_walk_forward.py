@@ -66,6 +66,23 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
 
 不带这个开关时，记录、汇总表、日志与历史产物逐字节一致。
 
+成本读数（可选）
+----------------
+`--track-costs on` 时每段的引擎配置落 `config["track_costs"] = True`，引擎据此
+在 `metrics["costs"]` 里挂 `{"commission", "stamp_duty", "total"}`；该段记录
+**末尾**追加两个键（旧键一个都不动）：
+
+- `cost`：`metrics["costs"]["total"]` 四舍五入到分（元）；
+- `cost_pct`：`cost / 初始资金 × 100`（初始资金 = 该段的 `--cash`），两位小数；
+  资金为 0 或非法时记 `null`（不是 0，也不是省略）。
+
+`metrics["costs"]` 不存在 / 不是 dict / `total` 不是数字（字符串、布尔、NaN、
+inf 都算）时**两个键都不出现**：没有读数 ≠ 这段免费，绝不写 0 冒充。失败段仍然
+只有 `label`/`error`，不带这两个键。`off`（**默认**）时引擎配置里完全不落
+`track_costs` 键，引擎因此不返回 `metrics["costs"]`，记录与历史逐字节一致。
+脚本不按开关二次判断「要不要记成本」：引擎给了就记、没给就不记 —— 否则脚本与
+引擎会各有一套「有没有读数」的口径，迟早漂移。
+
 完整 bars 守卫（默认开）
 ------------------------
 `--require-complete-bars on`（**默认**）时，每段跑完立刻看这条记录的
@@ -102,6 +119,8 @@ JSONL，再用 `--compare` 做**逐段配对差分** —— 重叠窗口共享�
         --compare /app/data/wf_off.jsonl
     .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
         --codes-file codes.txt --out /app/data/wf_bh.jsonl --pool-bh
+    .venv\\Scripts\\python.exe -m backend.scripts.backtest_walk_forward ^
+        --codes-file codes.txt --out /app/data/wf_costs.jsonl --track-costs on
 """
 from __future__ import annotations
 
@@ -162,6 +181,10 @@ DEFAULT_SELECTION_RANK = "score"
 #: 收益率是这套脚本最贵的失败方式，宁可让跑批以 rc 3 收场，也不要一条好看的
 #: 均值躺在 JSONL 里等人当真。
 DEFAULT_REQUIRE_COMPLETE = "on"
+#: `--track-costs` 的默认值：**默认 off**。成本读数要求引擎多记一笔账（佣金 +
+#: 印花税），不开就是零额外开销；而且 off 时配置里完全不落键，默认产物形状与
+#: 历史逐字节一致。
+DEFAULT_TRACK_COSTS = "off"
 
 #: 一段至少要有 60 个自然日才进样本：再短的话样本里可能只有两三个交易日，
 #: 「这一段的收益」就退化成「某一天恰好买了什么」，不是窗口读数。
@@ -341,7 +364,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    score_cache: bool | None = None,
                    score_cache_namespace: str | None = None,
                    score_weights: dict | None = None,
-                   rotation: dict | None = None) -> dict:
+                   rotation: dict | None = None,
+                   track_costs: bool | None = None) -> dict:
     """拼一段的引擎配置（纯函数，单测直接调）。
 
     字段顺序与语义照抄 `backtest_regime_ab.build_config`；唯一区别是起止日来自
@@ -351,6 +375,8 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     实验配置必须自证，不能靠「键缺失 = 关闭」这种隐式约定。
     `selection_seed` 只在给了非 None 时落键 —— 「random 但没有合法 seed」的退化
     要由引擎自己记录，脚本不替它编种子。
+    `track_costs` 同理：None = 不落键（引擎默认不记成本，历史产物形状不变），
+    True/False = 显式落键（`bool(track_costs)`）—— 实验配置必须自证。
     """
     key = _text(mode).lower()
     if key not in MODE_FLAGS:
@@ -431,6 +457,10 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
             raise RegimeAbError(
                 f"rotation 必须是 {{键: 值}} 字典，收到 {rotation!r}")
         config["rotation"] = {str(k): v for k, v in rotation.items()}
+    # 成本读数：None = 不落键（引擎默认不记成本）；显式 True/False 才落键。
+    # 放在配置末尾，历史键序因此一位都不动。
+    if track_costs is not None:
+        config["track_costs"] = bool(track_costs)
     return config
 
 
@@ -491,6 +521,55 @@ def _lot_skips(result) -> int | None:
     if lot is None and cash is None:
         return None
     return (lot or 0) + (cash or 0)
+
+
+def _cost_reading(result, cash) -> dict | None:
+    """这一段「交了多少过路费」：`{"cost": 元, "cost_pct": 占初始资金 %}`。
+
+    只在引擎**真的给了** `metrics["costs"]["total"]` 时才返回两个键；缺键、不是
+    dict、`total` 不是数字（字符串 / 布尔 / NaN / inf 都算）一律返回 None ——
+    调用点据此一个键都不落：没有读数 ≠ 这段免费，绝不写 0、也绝不写 null 冒充。
+
+    为什么不用 `_as_float`：它会把 `"168.0"` 这类字符串也转成数字，等于替引擎
+    把脏值洗成一个「看起来正常」的成本读数。成本是要拿去和收益对照的，宁可缺，
+    不可假。
+
+    `cost` 四舍五入到分；`cost_pct` 用**同一个**（已取整的）`cost` 除以该段的
+    `cash`（`--cash`，与 `config["initial_cash"]` 同源），再保留两位小数。
+    资金为 0 或非法时 `cost_pct` 记 None（除零没有意义），`cost` 照记 ——
+    「不知道占比」不该把「交了多少钱」也一起丢掉。
+    """
+    metrics = result.get("metrics") if isinstance(result, dict) else None
+    if not isinstance(metrics, dict):
+        return None
+    costs = metrics.get("costs")
+    if not isinstance(costs, dict):
+        return None
+    total = costs.get("total")
+    # 只认真正的数字：bool 是 int 的子类，`True` 不是「1 元成本」。
+    if isinstance(total, bool) or not isinstance(total, (int, float)):
+        return None
+    try:
+        number = float(total)
+    except (TypeError, ValueError, OverflowError):  # 天文数字的 int 会 Overflow
+        return None
+    if not math.isfinite(number):
+        return None
+    cost = round(number, 2)
+    percent = None
+    base = None
+    if not isinstance(cash, bool):
+        try:
+            base = float(cash)
+        except (TypeError, ValueError, OverflowError):
+            base = None
+    if base is not None and math.isfinite(base) and base != 0:
+        percent = round(cost / base * 100, 2)
+        # 极端比值（1e308 元 / 1e-300 元）会溢出成 inf；JSON 里那是不合法的
+        # `Infinity`，下游 `json.loads` 直接炸 —— 记 None 比记一个坏数安全。
+        if not math.isfinite(percent):
+            percent = None
+    return {"cost": cost, "cost_pct": percent}
 
 
 def _parse_weight_overrides(items) -> dict[str, float]:
@@ -573,7 +652,8 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  config_label: str = "", runner=None,
                  on_record=None, entries_sink=None,
                  pool_bh: bool = False,
-                 require_complete_bars: bool = False) -> list[dict]:
+                 require_complete_bars: bool = False,
+                 track_costs: bool | None = None) -> list[dict]:
     """逐段跑回测，返回明细记录（失败段是 `{"label", "error"}` 形状）。
 
     `runner(config, task_id)` 可注入，默认 `BacktestEngine(config).run(task_id)`；
@@ -595,6 +675,12 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     `[incomplete] ...`，其余行为不变（**不中断**整批）。失败段没有 `bars_missing`
     键 → 按 0 处理，不受这条守卫影响。默认 False 时记录里绝不出现这个键，
     产物与历史逐字节一致。
+
+    `track_costs` 原样透传给 `segment_config`（None = 不落键，True/False =
+    显式落键）。记录是否带 `cost`/`cost_pct` **不按这个开关二次判断**，只看
+    引擎返回的 `metrics["costs"]`：有就追加在记录最末尾，没有/是脏值就一个键
+    都不落（`_cost_reading`）。引擎在 `track_costs` 关闭时本就不挂这个键，所以
+    默认路径的记录形状与历史逐字节一致；失败段永远只有 `label`/`error`。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -611,8 +697,11 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             regime_position_scale=regime_position_scale,
             score_cache=score_cache,
             score_cache_namespace=score_cache_namespace,
-            score_weights=score_weights, rotation=rotation)
+            score_weights=score_weights, rotation=rotation,
+            track_costs=track_costs)
         started = time.perf_counter()
+        # 成本读数的兜底值：只有这一段成功、且真的从引擎拿到成本时才会被改写。
+        cost_reading = None
         try:
             result = run(config, f"{TASK_PREFIX}-{label}")
             base = build_record(label, mode, result,
@@ -632,6 +721,9 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             }
             if entries_sink is not None:
                 entries_sink(label, list(result.get("orders") or ()))
+            # 成本放在最后取：`entries_sink` 抛异常时这一行不会执行，记录退化成
+            # 失败行，两个成本键因此绝不会挂到失败行上。
+            cost_reading = _cost_reading(result, cash)
         except Exception as exc:            # noqa: BLE001 - 单段失败不中断整批
             record = {"label": label, "error": str(exc)[:ERROR_LIMIT]}
         # 基准与引擎无关，放在 try 外面补键：成功段和失败段都带 `bh`（算不出来
@@ -648,6 +740,10 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                 record["incomplete"] = True
                 print(INCOMPLETE_LINE.format(label=label, missing=missing),
                       file=sys.stderr, flush=True)
+        # 成本键追加在**记录最末尾**：既有键（含 `bh`/`incomplete`）一个都不动，
+        # 历史键序断言因此不受影响。失败行没有读数 → 一个键都不加。
+        if cost_reading is not None and "error" not in record:
+            record.update(cost_reading)
         records.append(record)
         if on_record is not None:
             on_record(record)
@@ -1062,6 +1158,13 @@ def _build_parser() -> argparse.ArgumentParser:
                               "stderr 打一行 [incomplete]，整批照常跑完后退出码 3；"
                               "缺键或非数字按 0 处理。默认 on；off=不检查，记录与"
                               "退出码都与历史一致"))
+    parser.add_argument("--track-costs", dest="track_costs",
+                        choices=("on", "off"), default=DEFAULT_TRACK_COSTS,
+                        help=("每段让引擎记交易成本（佣金 + 印花税）：on 时引擎配置落 "
+                              "track_costs=true，记录末尾多 cost（元）与 cost_pct"
+                              "（占初始资金 %%）两个键；引擎没返回成本读数时两个键"
+                              "都不出现。off（默认）= 配置里完全不落这个键，记录与"
+                              "历史逐字节一致"))
     parser.add_argument("--pool-bh", dest="pool_bh", action="store_true",
                         help=("每段多算一次「同一代码清单、同一窗口的等权买入持有」"
                               "收益（%%），复用 backtest_regime_ab.pool_buy_hold："
@@ -1102,6 +1205,12 @@ def main(argv: list[str] | None = None) -> int:
     cache_namespace = _text(getattr(args, "score_cache_namespace", "") or "").strip() or None
     if cache_namespace:
         cache_flag = True
+    # 成本读数：on → 每段落 `config["track_costs"] = True`；off（默认）→ **完全
+    # 不落键**。传 None 而不是 False 是刻意的：`False` 也是「显式落键」，会让
+    # 默认产物的配置形状与历史差一个键（引擎那边两者等价，但配置是要拿去对照的）。
+    track_costs_on = getattr(args, "track_costs", DEFAULT_TRACK_COSTS) == "on"
+    track_costs_flag = True if track_costs_on else None
+    track_costs_text = "on" if track_costs_on else "off"
     # 单次因子权重覆盖：空 dict = 不落键（与历史产物逐字节一致）。
     try:
         weight_overrides = _parse_weight_overrides(
@@ -1274,6 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"regime_position_scale={args.regime_position_scale or 'default'} "
                 f"score_cache={args.score_cache or 'default'} "
                 f"score_cache_namespace={cache_namespace or '-'} "
+                f"track_costs={track_costs_text} "
                 f"score_weights={_format_score_weights(weight_overrides)} "
                 f"bars_offline={'on' if getattr(args, 'bars_offline', False) else 'off'} "
                 f"label={config_label} "
@@ -1298,7 +1408,8 @@ def main(argv: list[str] | None = None) -> int:
                 config_label=config_label, on_record=_emit,
                 entries_sink=_emit_orders if orders_fh is not None else None,
                 pool_bh=pool_bh_on,
-                require_complete_bars=require_complete)
+                require_complete_bars=require_complete,
+                track_costs=track_costs_flag)
 
             summary = summarize(records)
             table = format_summary(summary, pool_bh=pool_bh_on)

@@ -763,6 +763,16 @@ class BacktestEngine:
         self.stamp_duty_rate: float = match_cfg.get("stamp_duty_rate", 0.001)
         self.lot_size: int = match_cfg.get("lot_size", 100)
 
+        # 过路费自证（顶层配置键 `track_costs`，默认关闭）：开启后在 metrics 里
+        # 多一个 `costs` 键，累计本轮真正花出去的佣金/印花税。关闭时 orders /
+        # nav_curve / metrics 逐字节不变 —— 已有大量测试对精确键表断言。
+        # 累加的是**订单里记的数**（都先 round 到分），这样
+        # `metrics["costs"]["commission"] == sum(o["commission"] for o in orders)`
+        # 严格成立，事后对账不会出现「差一分钱」的争论。
+        self.track_costs: bool = bool(config.get("track_costs", False))
+        self.cost_commission: float = 0.0
+        self.cost_stamp_duty: float = 0.0
+
         self.strategies: list[str] = config.get("strategies") or [
             "布林线均值回归", "均线/EMA", "KDJ+MACD", "RSI/StochRSI",
             "ARBR情绪", "Aroon趋势", "RSRS择时",
@@ -801,6 +811,10 @@ class BacktestEngine:
 
     def run(self, task_id: str) -> dict:
         self.task_id = task_id
+        # 同一实例可能被连续跑多次（脚本里复用引擎）：成本累计必须每轮归零，
+        # 否则第二轮的 metrics 会把上一轮的过路费也算进来。
+        self.cost_commission = 0.0
+        self.cost_stamp_duty = 0.0
         self._update_progress(0, "预取K线数据...")
 
         from backend.engine.qbot_strategies import prefetch_bars
@@ -1818,6 +1832,10 @@ class BacktestEngine:
                 return
 
         self.cash -= total_cost
+        # 过路费自证：只累加真正成交的这笔（上面所有提前 return 的路径都还没花钱）。
+        # 用订单里记的那个 round 值，保证与 orders 求和严格一致。
+        if self.track_costs:
+            self.cost_commission += round(commission, 2)
         # 入场时锁定止损线：ATR 模式 = 成本 - N×入场ATR；pct 模式 = 成本×(1-止损比例)
         if self.stop_loss_mode == "atr" and entry_atr and entry_atr > 0:
             stop_line = price - self.atr_stop_multiplier * entry_atr
@@ -1905,6 +1923,11 @@ class BacktestEngine:
         stamp_duty = amount * stamp_duty_rate_for(code)
         net = amount - commission - stamp_duty
         self.cash += net
+        # 卖出两头都收：佣金（含最低 5 元）+ 印花税（ETF/可转债为 0）。
+        # `_close_all_positions` 收尾清仓走的也是这里，所以那笔真花出去的钱同样计入。
+        if self.track_costs:
+            self.cost_commission += round(commission, 2)
+            self.cost_stamp_duty += round(stamp_duty, 2)
 
         pnl = (price - pos["cost_price"]) * qty - commission - stamp_duty
         self.orders.append({
@@ -1915,6 +1938,22 @@ class BacktestEngine:
             "pnl": round(pnl, 2),
             "hold_days": self._hold_days(pos["buy_date"], date_str),
         })
+
+    def _costs_metrics(self) -> dict:
+        """本轮回测的过路费汇总（只在 `track_costs` 开启时被读取）。
+
+        键序固定 commission → stamp_duty → total：下游脚本按顺序读/直接
+        `json.dumps` 落盘，顺序变了 diff 会噪声化。三个值都 round 到分，
+        `total` 用**已 round 的两个数**相加再 round，避免出现
+        `commission + stamp_duty != total` 的分位争议。
+        """
+        commission = round(self.cost_commission, 2)
+        stamp_duty = round(self.cost_stamp_duty, 2)
+        return {
+            "commission": commission,
+            "stamp_duty": stamp_duty,
+            "total": round(commission + stamp_duty, 2),
+        }
 
     def _score_of(self, result: dict) -> float:
         """与选股循环同一口径的评分（自定义权重时走 compose_score）。
@@ -2263,6 +2302,10 @@ class BacktestEngine:
         # 完全一致，`exposure_avg` 仍是同一套算法（无 nav_curve 时为 None）。
         if self.target_invested is not None and "target_invested" not in metrics:
             metrics["target_invested"] = self._topup_metrics()
+        # 过路费自证：`_calc_metrics` 在空曲线时整块 return {}，error / 无成交
+        # 路径的读数只能在这里补；形状与 done 路径完全一致（全 0 也照挂）。
+        if self.track_costs and "costs" not in metrics:
+            metrics["costs"] = self._costs_metrics()
         # 替换最弱持仓：只在开启时回显（关闭时不加键，既有 metrics 逐字节
         # 不变 —— 若干测试对精确键表断言）。sells = 真正排队卖出的笔数，
         # 不等于检查次数：多数检查日差值不够就什么都不做。
@@ -2461,6 +2504,10 @@ class BacktestEngine:
         # 既有测试对 metrics 的精确键表断言全在默认路径上跑）。
         if self.target_invested is not None:
             metrics["target_invested"] = self._topup_metrics()
+        # 过路费自证：只在开启时加这一个键，且放在最后 —— 关闭时既有键表
+        # （含顺序）一字节不变，精确键表断言全部照旧。
+        if self.track_costs:
+            metrics["costs"] = self._costs_metrics()
         return metrics
 
     def _benchmark_metrics(self, strategy_return_pct: float) -> dict:
