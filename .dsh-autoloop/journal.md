@@ -9113,3 +9113,76 @@ defense_etf 键不存在   → 开关默认关闭时不多出任何键
    在日报里直接可见，而不是等人去查。
 3. 若 H26 也不过，结论收敛为：「防御档 + 1,116 元预算」下的正确做法是**不交易**，
    转去做配置层（现金/货币基金/宽基定投），而不是继续在选股规则上加旋钮。
+
+## 第 10 轮 analyze（2026-11-17）——H26 的可行性先被量出来了：防御档里躺着 39–41 只买得起的宽基
+
+### 10.1 只读探针（`data/r10_probe.py`，2025-10-01→2026-04-01，闸门开、放宽线 0.45、5600）
+在每个「防御档且有 picks」的交易日，把当日**全序候选**里「名次在 picks 之后、且闸门允许」的
+宽基/策略 ETF 全部列出来：
+
+| 日期 | 被拦 picks | 闸门放行 | 可回填宽基 | 买得起 | 榜首三只（代码/类/分/价/一手成本） |
+|---|---|---|---|---|---|
+| 2025-11-24 | 0 | 1 | 41 | 41 | 512890 strategy 0.660 1.202 120.2 |
+| 2025-12-11 | 1 | 0 | 41 | 41 | 512890 strategy 0.620 1.173 117.3 |
+| 2026-03-23 | 1 | 0 | 41 | 41 | 561580 strategy 0.649 1.215 121.5 |
+| 2026-03-24 | 1 | 0 | 41 | 41 | 159915 **broad** 0.637 3.237 323.7 |
+| 2026-03-25 | 1 | 0 | 41 | 41 | 159201 strategy 0.615 1.318 131.8 |
+| 2026-03-26 | 1 | 0 | 41 | 41 | 159915 broad 0.637 3.263 326.3 |
+| 2026-03-27 | 1 | 0 | 41 | 41 | 515300 strategy 0.588 1.337 133.7 |
+| 2026-03-30 | 1 | 0 | 39 | 39 | 159915 broad 0.637 3.264 326.4 |
+| 2026-03-31 | 1 | 0 | 39 | 39 | 159915 broad 0.622 3.182 318.2 |
+| 2026-04-01 | 1 | 0 | 39 | 39 | 515300 strategy 0.649 1.333 133.3 |
+
+三件事被这张表钉死：
+1. **闸门在这些天把仓位清空了**：9 次拦下里 8 次「放行 0 只」，2026-03-23 之后连续 8 个防御日
+   一笔都没买（`kept=0`）。这不是「少买」，是**完全不建仓**。
+2. **替补不但存在，而且极其充裕**：每天 39–41 只「闸门允许 + 一手买得起」的宽基/策略 ETF，
+   一手成本 107–340 元 —— 对 1,116 元的单笔预算来说绰绰有余。所谓「没东西买」是伪命题。
+3. **放宽线不是必需的**：榜首三只里 159915/159952/159949/512890/561580 的分数在 0.60–0.66，
+   本来就过 0.60 的买入线，只是**排不进 top-3**。所以 H26 应该先测「只加回填、不动放宽线」，
+   把两个变量拆开。
+
+### 10.2 顺带确认的代码事实（读码，不猜）
+- `_simulate_day` 里 `scores` 是**全序**（`_rank_candidates` 之后），`picks = scores[:limit]`；
+  闸门 `_apply_market_regime_gate` 只吃 `picks`、返回 `(picks, pick_scales)` —— 回填所需的
+  全序和下单预算都在当前作用域里，不需要改函数签名之外的东西。
+- 配额判定已有公共入口 `_quota_allows(code, held_etf, held_sector, picked_etf, picked_sector,
+  cap, sector_cap, date_str)`，回填必须复用它（否则能绕过 ETF 上限，且 orders 里看不出来）。
+- `_execute_buy` 的一手门槛（`lot_size_skips`）会**静默丢弃**买不起的委托 —— 回填如果不先做
+   affordability 预检，就会重演第 17 轮 topup 的「占名额不成交」。
+
+### 10.3 本轮选定（H26）
+**给闸门加回填**：`config["gate_backfill"]`（默认 False）。语义：
+- 只在 `market_regime` 打开时生效；闸门过滤后若 `len(picks) < min(top_n, slots)`，
+  按**当日全序**继续往下扫，取「闸门允许 + 配额允许 + 一手买得起」的候选补齐；
+- 每只回填候选沿用闸门给它的 `position_scale`（与正常 picks 同口径）；
+- 计数写进 `metrics["gate_backfill"] = {enabled, requested_slots, added, skipped_quota,
+  skipped_unaffordable}`，默认关闭时不多出任何键；
+- 关闭时 `orders`/`nav_curve`/`metrics` 逐字节不变（硬要求）。
+
+### 10.4 预登记判据（跑前写死）
+尺子：45 段（`--segment-months 3 --step-months 1`）、5600、离线冻结、tp35、intraday、闸门开、
+`--regime-position-scale off`、`--track-costs on`、`--pool-bh`、`--score-cache on`。
+- 对照组 A = `r10_gate_base`（现生产等价：闸门、无回填、放宽线 None）。
+- 处理组 B = `r10_gate_bf`（闸门 + 回填，**不放宽**买入线）。
+- 处理组 C = `r10_gate_bf45`（闸门 + 回填 + `defense_etf_min_score=0.45`）。
+判据（B vs A，全部满足才算成立）：
+① 配对均值 ≥ +1.0pp/段；
+② 胜率 ≥ 60%（≥27/45）；
+③ 回撤差 ≤ +1.0pp（不能靠加杠杆换收益）；
+④ 收益差 bootstrap 95% CI 不含零；
+⑤ 机制检查：`metrics.gate_backfill.added` 在 45 段里累计 > 0，且 `skipped_unaffordable`
+  不应占绝大多数（否则说明预检口径写错了）。
+C 只在 B 成立后再评估，用来回答「放宽线是否还有增量」。
+
+### 10.5 并行拆分（第 11 轮 optimize）
+| worker | 文件域 | 交付物 |
+|---|---|---|
+| `gate-backfill` | `backend/engine/backtest.py` + 新建 `backend/tests/test_backtest_gate_backfill.py` | 回填通道、`_gate_backfill_metrics`、5 个计数器、默认路径逐字节不变的 6 类用例 |
+| `backfill-record` | `backend/scripts/backtest_walk_forward.py` + 新建 `backend/tests/test_backtest_walk_forward_backfill.py` | 记录键 `backfilled`（取 `metrics.gate_backfill.added`，缺失=不落键），`--gate-backfill {on,off}` 直通 |
+| （我） | journal/HANDOFF + 跑批 + 判定 + `audit_production` 日报接入 | 三组 45 段读数、显著性、结论 |
+
+### 10.6 如果 B 也不过
+那么结论收敛为：**「防御档 + 1,116 元预算」下唯一正确的动作是不交易**，后续把精力放到
+配置层（现金管理/货币基金/宽基定投清单），不再在选股规则上加旋钮。这条已经提前写好，
+避免到时候又去找下一个开关。
