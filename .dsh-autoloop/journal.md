@@ -9426,3 +9426,62 @@ H27：给「新开仓」加波动上限：`vol_20 > max_entry_vol` 的候选 **�
 2. **成本侧的最后一个未试项**：把「5 元最低佣金」在换手统计上显式摊平（`cost_bp_per_trade` 进日报），看真实费率是否已经高到「减少一次再平衡」就有意义 —— 若每笔摊薄 45bp，那么把再平衡从月度改成双月能省 0.4pp/段，这次用 45 段直接测（`basket_replay --rebalance-months` 需要新参数）。
 3. **回到生产事实**：账户 89 个交易日无成交、全部现金 —— 即使「防御不买」是对的，也需要一个「防御档到期复查」机制（例如每 20 个交易日重新评估一次档位跃迁），否则策略可能在长时间里彻底停摆。这条要先量化「防御档平均持续多久」再决定是否值得做。
 
+
+## 第 15 轮 test：容器全量 5649 例绿；默认路径逐键干净；日报体检行在真实账户上可用
+
+### 15.1 容器全量（生产容器 `quant-scheduler`，HEAD `012b319`）
+
+```
+Ran 5649 tests in 182.881s
+OK (skipped=24)
+rc=0
+```
+
+`^ERROR:` 0 条、`^FAIL:` 0 条。比第 12 轮的 5611 例多 38 例，正好是本轮新增的两个文件（`test_backtest_entry_vol` 19 例 + `test_job_defs_audit` 19 例）。全量仍在正式容器里跑，没有创建任何测试容器。
+
+### 15.2 默认路径逐键检查（真跑引擎，冻结快照，2023-01-01→2023-04-01）
+
+```
+ret 14.84 dd 3.31
+has entry_vol key: False
+has gate_backfill key: False
+keys: [annual_return, avg_hold_days, benchmark_note, benchmark_return,
+       benchmark_symbol, benchmark_window, breakeven_trades, data_snapshot,
+       excess_return, exit_reasons, final_assets, intraday_stops,
+       lot_size_skips, market_regime, max_drawdown, max_etf_picks,
+       max_etf_picks_requested, prefetch, profit_factor, score_cache,
+       selection_random_seed, selection_rank, selection_rank_requested,
+       sharpe, skipped_no_data, skipped_no_price, total_days, total_return,
+       total_trades, win_rate]
+orders: 14
+```
+
+- `entry_vol` / `gate_backfill` 两键都**不存在**（默认关闭时不挂任何新键）。
+- 该段收益 **14.84** 与第 14 轮 `data/r14_skipcheck.py` 的 off 档**逐位相同**（同配置同快照），说明新开关没有动到默认路径。
+- 跑批日志里 `risk_extra={"intraday_stops": true, "take_profit_pct": 0.35, "max_entry_vol": 0.45}`，且 `未识别键` 出现 **0 次** —— `_KNOWN_RISK_OVERRIDES` 注册生效，不会再误导性 warning。
+
+### 15.3 日报体检行的真实输出（只读真实 Mongo/MySQL）
+
+```
+audit_line = "体检：近7天 可执行0天（只看买得起4天）｜持仓0只｜现金5582元"
+
+2026-11-17 日报（交易日）
+已运行任务 2 个；无缺失阶段
+深度分析预算：1116 元（12 条候选）
+体检：近7天 可执行0天（只看买得起4天）｜持仓0只｜现金5582元
+执行层：决策 15 条，买不起一手 1 次
+```
+
+- 位置、文案、数字都对：`可执行0天` 与第 7/8 轮的体检结论一致（17 个交易日、0 个可执行买点），`只看买得起4天` 是最近 7 天的子集，`现金5582元` 与 MySQL `available_cash 5582.36` 一致。
+- 空 `audit_line` 时正文**没有**「体检」字样、既有行序不变（脚本里两条断言均 True）。
+
+### 15.4 本轮没有改动代码
+
+测试相位只验证、不改代码；两个新模块与两处既有文件改动都在第 14 轮已提交（`ad2eed1`），本轮只追加文档。
+
+### 15.5 下一轮（第 16 轮）优先级
+
+1. **影子基准进日报**（产品价值 > alpha）：体检行已能显示「可执行 N 天」，下一步把「现行规则 vs 等价被动篮子（5 名等权、同暴露、月度再平衡）」的滚动收益并列出来。45 段上两者差 +0.53pp（噪声）但成本差 3 倍 —— 把这个差价变成每天可见的数字，才能回答「这套机器值不值得继续维护」。实现上只需一个只读脚本 + 一行报表，不改交易逻辑。
+2. **防御档停摆量化**：账户已 89 个交易日无成交。先量「连续防御天数分布 / 防御档中位持续时间」，决定是否需要「每 N 个交易日复查档位跃迁」。若中位只有 10–15 天，这条不做。
+3. **成本侧最后一个未试项**：委托金额下限（≥1,500 元/笔）压低 5 元最低佣金占比，与 5×20% 直接冲突，必须 45 段配对验证；预计空间 0.3–0.5pp/段。
+
