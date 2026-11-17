@@ -8605,3 +8605,60 @@ H19 否掉后，剩下的可动空间只有「成本、换手、跟踪误差」�
 1. **用新旋钮做真正的换手扫描**：`replace_weakest_gap ∈ {0, 0.1, 0.2}` × `max_hold_days ∈ {0, 120}`，六格 45 段；判据仍是「配对均值 +1.0pp、胜率 60%、回撤不劣 1.0pp、CI 不含零」。
 2. **把成本记账进回测产物**：`build_record` 加 `cost`（佣金+印花税合计）与 `cost_pct`，让每条带自带「这段交了多少过路费」，避免下次又要在外部脚本里重算。
 3. 生产侧待决策（仍未动）：`regime_position_scale` 已关、`tp 0.35` 已上；「5 元最低佣金」这条对小账户是硬伤，但**降换手就得降离场频率，而离场频率目前没有证据支持改**。
+
+# 第 1 轮 analyze：把「名额 × 单笔比例」提到台面（一次买得起的钱决定能买什么）
+
+## 1. 当前状态（读 §73 与上一轮产物）
+
+- 尺子定稿：45 段（2023-01→2026-11，3 个月长 / 1 个月步长）、现金 5,600、整手、离线冻结快照、`intraday_stops=true`、`take_profit_pct=0.35`。基线 `r17_base` = **1.82 / dd 7.61**，每段 9.6 笔委托。
+- 已确认的机制：引擎按生产口径收 `3bp + 5 元最低 + 个股 5bp 印花税`，小额账户单边 ≈ **45–54bp**；每段成本 ≈ **3.0%**；`nostop` 把换手砍半只换来 +0.73pp/段（≈ 省下的手续费本身，无 α）。
+- 已否掉：排序类（rel20/反向/随机）、离场类（移动止损/档位暂停/关止损止盈）、仓位择时（档位/回撤/波动率/均线计划）、补位（target_invested）、扩宇宙（1,500 只无筛选反而 −25%/段）。
+- 可用旋钮（都是 `risk_overrides`）：`max_stocks`、`max_position_pct`、`stop_loss_pct`、`take_profit_pct`、`buy_score_threshold`、`position_scale`、`skip_unaffordable`；换手旋钮走新的 `--rotation`（`replace_weakest_gap` / `max_hold_days` / `stop_losers_after_days`）。
+
+## 2. 本轮新证据（只读，冻结快照 2026-10-30、pool_777、收盘价）
+
+**「一手买不起」不是边缘情况，而是主约束**：
+
+| 单笔预算（总资产 × pct） | 预算（元） | 买得起一手的标的 | 占比 | 最高可买股价 |
+|---|---|---|---|---|
+| 20%（现行，5 名额） | 1,120 | 443 / 776 | **57.1%** | 11.15 |
+| 25%（4 名额） | 1,400 | 473 / 776 | 61.0% | 13.94 |
+| 33.3%（3 名额） | 1,867 | 519 / 776 | **66.9%** | 18.60 |
+| 50%（2 名额） | 2,800 | 577 / 776 | **74.4%** | 27.90 |
+
+- 池子中位价 8.12 元、p90 = 100 元（含大量高价 ETF/白马），所以「20% 名额」等于**在池子里删掉了 43% 的标的**，且被删的是价格更高的那一段（不是随机删）。
+- 每笔委托固定 5 元：5 个名额 → 每段 9.6 笔；2 个名额 → 委托数大致减半，过路费同样减半，而**目标暴露不变**（2 × 50%）。
+- 两条机制同向：**少名额 = 少手续费 + 更大的可选集合**。这与之前所有「加旋钮」的尝试不同 —— 它不改选股逻辑、不改离场规则，只改「一笔钱分几份」。
+
+## 3. 本轮要做的事（写死）
+
+**实验 A（主线，45 段，四格，同一份池子/判据）**：
+| band | 配置 | 目标暴露 | 可买占比 |
+|---|---|---|---|
+| `r23_ms5`（= 基线 `r17_base` 形状） | `max_stocks=5`, `max_position_pct=0.20` | 100% | 57.1% |
+| `r23_ms4` | 4 × 0.25 | 100% | 61.0% |
+| `r23_ms3w` | 3 × 0.3333 | 100% | 66.9% |
+| `r23_ms2` | 2 × 0.50 | 100% | 74.4% |
+
+判据（跑前写死，沿用第 22 轮）：
+1. 对 `r17_base` 的配对收益差 `mean_diff ≥ +1.0pp`；
+2. 胜率 `≥ 60%`；
+3. 回撤均值不劣 `> +1.0pp`；
+4. bootstrap 95% CI 不含零。
+机制检查（不是判据）：`lot_skips` 应随名额减少而单调下降；委托数应单调下降。
+
+**实验 B（辅线，验证成本记账）**：给回测加「这段交了多少过路费」的自证字段，让以后每条 band 自带成本读数，不再靠外部脚本。
+
+## 4. 并行拆分（optimize 相位直接照此派发）
+
+- **worker-cost-engine** · `backend/engine/backtest.py`（+ 新建 `backend/tests/test_backtest_costs.py`）· 交付：`config["track_costs"]`（默认关，关闭时 orders/nav/metrics 逐字节不变）；开启时累计 `commission_paid` / `stamp_duty_paid`，在 `metrics["costs"] = {"commission":…, "stamp_duty":…, "total":…}` 暴露（键序固定），并保证买卖两条路径都累加、清仓路径不漏。
+- **worker-cost-record** · `backend/scripts/backtest_walk_forward.py`（+ 新建 `backend/tests/test_backtest_walk_forward_costs.py`）· 交付：`--track-costs {on,off}`（默认 off）、`segment_config`/`run_segments` 透传、每段记录在**有 `metrics["costs"]` 时**追加 `cost`（元）与 `cost_pct`（占初始现金 %）两键，没有就完全不出现（产物形状向后兼容）；`--json` 不受影响。
+- **我（lead）** · `data/r23_slots.sh`、`.dsh-autoloop/journal.md`、`HANDOFF.md` · 交付：四格跑批、配对表、判定、文档。
+
+契约（两人都按这个写，不要自由发挥）：`metrics["costs"]` 只在 `track_costs` 为真时出现；`cost = commission + stamp_duty`（元，两位小数），`cost_pct = cost / initial_cash * 100`（两位小数）；`cost` 缺失时 `cost_pct` 也缺失。
+
+## 5. 待办（本轮之后）
+
+1. 若实验 A 通过 → 把 `max_stocks/max_position_pct` 的组合写进 HANDOFF 的生产建议（不动线上，等用户决定）。
+2. 实验 A 与 `--rotation` 的六格换手扫描交叉：确认「少名额」的收益来自手续费还是可选集合（用 `skip_unaffordable=true` 做对照，把「买得起」这一半单独隔离）。
+3. 把 `cost`/`cost_pct` 接进 `backtest_bands_report` 的对比表（等 worker 的键落地后再做，避免同文件冲突）。
