@@ -29,6 +29,7 @@ from unittest.mock import Mock, patch
 
 from backend import job_defs
 from backend import scripts as scripts_pkg
+from backend.tests._report_order import assert_before, assert_has
 
 SB_NAME = "backend.scripts.shadow_benchmark"
 
@@ -122,8 +123,10 @@ class JobDefsShadowReportTextTest(unittest.TestCase):
             "2026-11-17", True, {}, [], [], "", "",
             {"total": 1}, shadow_line=SHADOW_LINE)
         lines = text.splitlines()
-        self.assertEqual(lines[-2], SHADOW_LINE)
-        self.assertTrue(lines[-1].startswith("执行层："), lines[-1])
+        self.assertIn(SHADOW_LINE, lines)
+        # 没有体检行时，影子行仍然排在执行层之前；执行层之后还有没有别的
+        # 段落不归这条断言管（那是以后新增旁路的自由）。
+        assert_before(self, lines, "影子：", "执行层：")
 
     def test_empty_shadow_line_without_exec_stats_is_unchanged(self):
         base = job_defs._daily_report_text("2026-11-17", True, {}, [], [], "", "")
@@ -310,7 +313,7 @@ class JobDefsShadowCacheTest(unittest.TestCase):
 class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
     """日报调用点：影子行确实被传进去，且落在体检与执行层之间。"""
 
-    def _report(self, shadow: Mock):
+    def _report(self, shadow: Mock, *, exec_stats=None):
         patches = [
             patch.object(job_defs, "_calendar_trusted", return_value=True),
             patch.object(job_defs, "_safe_is_trading_day", return_value=True),
@@ -320,7 +323,8 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
                          return_value=(None, "")),
             patch.object(job_defs, "_deep_budget_for_report",
                          return_value={"unavailable": True, "reason": "test"}),
-            patch.object(job_defs, "_exec_stats_for_report", return_value=None),
+            patch.object(job_defs, "_exec_stats_for_report",
+                         return_value=exec_stats),
             patch.object(job_defs, "_audit_line_for_report", return_value=AUDIT_LINE),
             patch.object(job_defs, "_shadow_line_for_report", shadow),
             # 「为什么没买」是另一条旁路（第 26 轮加的）：不桩它的话容器里
@@ -345,12 +349,34 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
 
     def test_report_without_shadow_line_appends_nothing(self):
         shadow = Mock(return_value="")
-        result = self._report(shadow)
+        # 给一个执行层统计，让「体检行之后的段落」真的存在：以前体检行是最后
+        # 一行，只是因为执行层统计恰好为空，而不是它本来就该待在末尾。
+        result = self._report(shadow, exec_stats={"total": 1})
         shadow.assert_called_once_with()
         text = result.summary["report_text"]
         self.assertNotIn("影子", text)
-        # 空影子行不追加任何内容：体检行仍是最后一行。
-        self.assertTrue(text.endswith(AUDIT_LINE), text)
+        lines = text.splitlines()
+        assert_has(lines, AUDIT_LINE)
+        assert_before(self, lines, AUDIT_LINE, "执行层：")
+
+
+class JobDefsShadowNewSectionOrderRobustTest(unittest.TestCase):
+    """执行层之后再长出一段旁路，「影子 → 执行层」的相对顺序仍然成立。
+
+    历史故障：``lines[-1].startswith("执行层：")`` 与 ``text.endswith(体检行)``
+    都把某一段钉成正文最后一行；以后在末尾再加一段（成熟度、回撤……）就红。
+    """
+
+    def test_new_trailing_section_keeps_relative_order(self):
+        text = job_defs._daily_report_text(
+            "2026-11-17", True, {}, [], [], "", "",
+            {"total": 1}, shadow_line=SHADOW_LINE)
+        lines = text.splitlines()
+        self.assertIn(SHADOW_LINE, lines)
+        # 生产代码还没有这最后一段，直接追加来模拟它以后出现。
+        lines.append("成熟度：净值已记 12/60 日（还差 48 天）")
+        assert_before(self, lines, "影子：", "执行层：")
+        assert_before(self, lines, "执行层：", "成熟度：")
 
 
 class JobDefsShadowContractTest(unittest.TestCase):

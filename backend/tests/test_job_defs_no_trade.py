@@ -20,6 +20,7 @@ from unittest import mock
 import backend
 import backend.scripts
 from backend import job_defs
+from backend.tests._report_order import assert_before, index_of
 
 
 def _fake_module(**kwargs):
@@ -95,19 +96,28 @@ class NoTradeLineTest(unittest.TestCase):
         self.assertAlmostEqual(seen_budget[0]["total_assets"], 5582.36, places=2)
 
 
+def _text(**kwargs) -> str:
+    """``_daily_report_text`` 的最小输入：标题 + 事实 + 新闻，其余段落按需传。"""
+    return job_defs._daily_report_text(
+        "2026-11-17", True, {"x": {"status": "done"}}, [], [], "新闻", **kwargs)
+
+
 class DailyReportOrderTest(unittest.TestCase):
     def _text(self, **kwargs):
-        return job_defs._daily_report_text(
-            "2026-11-17", True, {"x": {"status": "done"}}, [], [], "新闻", **kwargs)
+        return _text(**kwargs)
 
     def test_line_sits_between_audit_and_shadow(self):
-        text = self._text(audit_line="体检：近7天 可执行0天",
-                          no_trade_line="为什么没买：没有候选过 0.60 线（最高分不足）",
-                          shadow_line="影子：近20日 篮子-1.09%")
-        lines = text.split("\n")
-        self.assertEqual(lines[-3], "体检：近7天 可执行0天")
-        self.assertEqual(lines[-2], "为什么没买：没有候选过 0.60 线（最高分不足）")
-        self.assertEqual(lines[-1], "影子：近20日 篮子-1.09%")
+        audit = "体检：近7天 可执行0天"
+        no_trade = "为什么没买：没有候选过 0.60 线（最高分不足）"
+        shadow = "影子：近20日 篮子-1.09%"
+        text = self._text(audit_line=audit, no_trade_line=no_trade,
+                          shadow_line=shadow)
+        lines = text.splitlines()
+        # 三行都必须原样生成（少一行就在这里红）。
+        for line in (audit, no_trade, shadow):
+            self.assertIn(line, lines)
+        assert_before(self, lines, "体检：", "为什么没买：")
+        assert_before(self, lines, "为什么没买：", "影子：")
 
     def test_empty_line_is_byte_identical(self):
         with_empty = self._text(audit_line="体检：x", shadow_line="影子：y", no_trade_line="")
@@ -115,8 +125,36 @@ class DailyReportOrderTest(unittest.TestCase):
         self.assertEqual(with_empty, without)
 
     def test_line_alone_is_appended(self):
-        text = self._text(no_trade_line="为什么没买：今天没有可买标的（原因未细分）")
-        self.assertTrue(text.endswith("为什么没买：今天没有可买标的（原因未细分）"))
+        line = "为什么没买：今天没有可买标的（原因未细分）"
+        text = self._text(no_trade_line=line)
+        lines = text.splitlines()
+        self.assertIn(line, lines)
+        # 「追加」= 排在事实行之后，而不是插到标题/事实行前面。
+        assert_before(self, lines, "已运行任务", "为什么没买：")
+
+
+class NoTradeNewSectionOrderRobustTest(unittest.TestCase):
+    """影子后面再插一段旁路（例如回撤），「为什么没买」的相对顺序仍成立。
+
+    历史故障：``lines[-3] / lines[-2] / lines[-1]`` 把「体检 / 为什么没买 /
+    影子」钉成正文末尾三段，只要后面再长出一段就整体变红。这里模拟的正是
+    「第 27 轮又加了一段」：把新段落插在影子与执行层之间，旧断言会红，相对
+    顺序断言不会。
+    """
+
+    def test_new_section_between_shadow_and_exec_keeps_order(self):
+        text = _text(
+            audit_line="体检：近7天 可执行0天",
+            no_trade_line="为什么没买：没有候选过 0.60 线（最高分不足）",
+            shadow_line="影子：近20日 篮子-1.09%",
+            exec_stats={"total": 1})
+        lines = text.splitlines()
+        # 生产代码还没有「回撤」这一段，直接插进行列表来模拟它以后出现。
+        lines.insert(index_of(lines, "执行层："), "回撤：近20日 -1.2%（最大回撤）")
+        assert_before(self, lines, "体检：", "为什么没买：")
+        assert_before(self, lines, "为什么没买：", "影子：")
+        assert_before(self, lines, "影子：", "回撤：")
+        assert_before(self, lines, "回撤：", "执行层：")
 
 
 if __name__ == "__main__":  # pragma: no cover

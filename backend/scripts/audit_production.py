@@ -1089,6 +1089,33 @@ def _fmt_int(value: Any) -> str:
     return "-" if number is None else str(int(number))
 
 
+def _clip_line(text: str, width: int = LINE_WIDTH) -> str:
+    """截到 ``width`` 个字符；真截断时用 ``…`` 收尾（截后仍 <= width）。"""
+    if len(text) <= width:
+        return text
+    return text[:width - 1] + "…"
+
+
+def _no_trade_line(report) -> str:
+    """「为什么没买」一行；不需要渲染时返回空串（缺键 / None / 非 str / 空白）。
+
+    ``no_trade_reason`` 自己已经带 ``为什么没买：`` 前缀（空仓日报正文直接用它），
+    报表这里先剥掉前缀，再按既有标签的「标签 + 两个空格」拼，免得同一句出现两遍。
+    ``为什么没买`` 是 5 个汉字（10 列，与既有标签块同宽），所以后面只补 2 个空格。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    reason = data.get("no_trade_reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return ""
+    body = reason.strip()
+    for prefix in ("为什么没买：", "为什么没买:"):
+        rest = body[len(prefix):].strip()
+        if body.startswith(prefix) and rest:
+            body = rest
+            break
+    return _clip_line(f"为什么没买  {body}")
+
+
 def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
@@ -1108,6 +1135,8 @@ def format_report(report: dict) -> str:
     fresh_days = bars.get("fresh_days")
     bars_state = "过期" if bars.get("stale") else "正常"
     screening_days = _fmt_int(screening.get("days"))
+    # 只在真有一句话时插入，否则整份报表逐字节不变（位置：单笔预算之后、分隔线之前）。
+    reason_line = _no_trade_line(data)
 
     lines = [
         _HEADER,
@@ -1135,6 +1164,7 @@ def format_report(report: dict) -> str:
          f"MA60 {_fmt(regime.get('ma60'))}  "
          f"回撤 {_fmt(regime.get('drawdown_pct'))}%"),
         f"单笔预算  {_fmt(data.get('budget'))} 元",
+        *([reason_line] if reason_line else []),
         _DIVIDER,
     ]
 

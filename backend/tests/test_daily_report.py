@@ -16,6 +16,7 @@ from backend import job_defs
 from backend.engine.exec_metrics import summarize_decisions
 from backend.job_defs import _job_daily_report, _stage_due
 from backend.jobs import SHANGHAI
+from backend.tests._report_order import assert_before
 
 
 def _at(hour: int, minute: int) -> datetime:
@@ -219,7 +220,9 @@ class ExecMetricsDailyReportTextTest(unittest.TestCase):
         base = self._text()
         self.assertTrue(text.startswith(base))
         self.assertEqual(text, base + "\n" + "执行层：决策 2 条，成交 1 笔，买不起一手 1 次")
-        self.assertTrue(text.splitlines()[-1].startswith("执行层："))
+        lines = text.splitlines()
+        self.assertIn("执行层：决策 2 条，成交 1 笔，买不起一手 1 次", lines)
+        assert_before(self, lines, "已运行任务", "执行层：")
 
     def test_report_uses_today_signals_only(self):
         today = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
@@ -242,6 +245,37 @@ class ExecMetricsDailyReportTextTest(unittest.TestCase):
         self.assertNotIn("执行层", result.summary["report_text"])
         self.assertTrue(any("执行层统计取数失败" in line for line in logs.output),
                         logs.output)
+
+
+class ExecLineNewSectionOrderRobustTest(unittest.TestCase):
+    """执行层之后再长出一段，「执行层排在正文各段之后」仍然成立。
+
+    历史故障：``text.splitlines()[-1].startswith("执行层：")`` 把执行层钉成
+    最后一行；以后在它后面再加一段（成熟度、回撤……）就红。这里把日报的
+    所有旁路段落都填上，再在末尾模拟一段新旁路。
+    """
+
+    def test_new_trailing_section_keeps_exec_line_order(self):
+        stats = summarize_decisions([_filled(), _lot_skip()])
+        text = job_defs._daily_report_text(
+            "2026-11-12", True, {"pre_market_sim": {"status": "succeeded"}},
+            [], [], "新闻：解析 3 条（100%）", "深度分析预算：未设限", stats,
+            audit_line="体检：近7天 可执行0天",
+            no_trade_line="为什么没买：没有候选过 0.60 线",
+            shadow_line="影子：近20日 篮子-1.09%")
+        lines = text.splitlines()
+        self.assertIn("执行层：决策 2 条，成交 1 笔，买不起一手 1 次", lines)
+        # 生产代码还没有这最后一段，直接追加来模拟它以后出现。
+        lines.append("成熟度：净值已记 12/60 日（还差 48 天）")
+        for first, second in (
+            ("新闻：", "深度分析预算："),
+            ("深度分析预算：", "体检："),
+            ("体检：", "为什么没买："),
+            ("为什么没买：", "影子："),
+            ("影子：", "执行层："),
+            ("执行层：", "成熟度："),
+        ):
+            assert_before(self, lines, first, second)
 
 
 if __name__ == "__main__":

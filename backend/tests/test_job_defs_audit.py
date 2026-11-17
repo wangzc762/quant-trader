@@ -19,6 +19,7 @@ from backend import job_defs, storage
 from backend.engine.exec_metrics import summarize_decisions
 from backend.jobs import SHANGHAI
 from backend.scripts import audit_production
+from backend.tests._report_order import assert_before
 
 #: 契约格式（默认 7 天）：全角冒号 + 一个空格，数字不带千分位。
 AUDIT_LINE_RE = re.compile(
@@ -244,37 +245,47 @@ class JobDefsAuditImportFailureTest(unittest.TestCase):
         self.assertFalse(line.startswith("体检："))
 
 
+def _wired_report(audit_mock, *, shadow_line="", no_trade_line=""):
+    """跑一次 ``_job_daily_report``：只验体检行的接线，其余旁路按需打桩。
+
+    ``shadow_line`` / ``no_trade_line`` 默认空串（本机口径：算不出来就是空）；
+    传非空串就是容器里的真实形态 —— 体检行后面会多出段落，正好用来验证
+    「多一段旁路也不会把顺序断言挤红」。
+    """
+    patches = [
+        mock.patch.object(job_defs, "_calendar_trusted", return_value=True),
+        mock.patch.object(job_defs, "_safe_is_trading_day", return_value=True),
+        mock.patch("backend.scheduler_store.list_runs", return_value=[]),
+        mock.patch.object(job_defs, "_stage_due", return_value=False),
+        # 新闻/预算/执行层都要连库；这里只验体检行的接线。
+        mock.patch.object(job_defs, "_news_quality_for_report",
+                          return_value=(None, "")),
+        mock.patch.object(job_defs, "_deep_budget_for_report",
+                          return_value={"unavailable": True,
+                                        "reason": "test"}),
+        mock.patch("backend.storage.list_signals", return_value=[]),
+        mock.patch.object(job_defs, "_audit_line_for_report", audit_mock),
+        # 影子行与「为什么没买」都接在体检行之后；默认桩成空串，正文里就只剩
+        # 体检行。以前正是这两条在容器里非空，把「最后一行是体检行」挤红。
+        mock.patch.object(job_defs, "_shadow_line_for_report",
+                          return_value=shadow_line),
+        mock.patch.object(job_defs, "_no_trade_line_for_report",
+                          return_value=no_trade_line),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        return job_defs._job_daily_report({"dry_run": False})
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
 class JobDefsAuditReportWiringTest(unittest.TestCase):
     """调用点：``_job_daily_report`` 用当天的日期变量把体检行接进正文。"""
 
     def _report(self, audit_mock):
-        patches = [
-            mock.patch.object(job_defs, "_calendar_trusted", return_value=True),
-            mock.patch.object(job_defs, "_safe_is_trading_day", return_value=True),
-            mock.patch("backend.scheduler_store.list_runs", return_value=[]),
-            mock.patch.object(job_defs, "_stage_due", return_value=False),
-            # 新闻/预算/执行层都要连库；这里只验体检行的接线。
-            mock.patch.object(job_defs, "_news_quality_for_report",
-                              return_value=(None, "")),
-            mock.patch.object(job_defs, "_deep_budget_for_report",
-                              return_value={"unavailable": True,
-                                            "reason": "test"}),
-            mock.patch("backend.storage.list_signals", return_value=[]),
-            mock.patch.object(job_defs, "_audit_line_for_report", audit_mock),
-            # 影子行会接在体检行之后；这里只验体检行接线，把它打桩成空串，
-            # 否则在容器里（影子能算出来）断言「最后一行是体检行」会假红。
-            mock.patch.object(job_defs, "_shadow_line_for_report", return_value=""),
-            # 「为什么没买」同样接在体检行之后（第 26 轮加的旁路）：不桩它，
-            # 容器里真实取数会多一行，把「最后一行是体检行」的断言挤掉。
-            mock.patch.object(job_defs, "_no_trade_line_for_report", return_value=""),
-        ]
-        for p in patches:
-            p.start()
-        try:
-            return job_defs._job_daily_report({"dry_run": False})
-        finally:
-            for p in reversed(patches):
-                p.stop()
+        return _wired_report(audit_mock)
 
     def test_report_contains_audit_line_for_today(self):
         fake = mock.Mock(return_value=_EXPECTED_LINE)
@@ -282,14 +293,36 @@ class JobDefsAuditReportWiringTest(unittest.TestCase):
         today = datetime.now(SHANGHAI).strftime("%Y-%m-%d")
         fake.assert_called_once_with(today)
         lines = result.summary["report_text"].splitlines()
-        self.assertEqual(lines[-1], _EXPECTED_LINE)
-        self.assertTrue(lines[-2].startswith("深度分析预算："), lines)
+        # 体检行必须原样生成，且排在预算行之后；后面再有什么段落都不影响这条。
+        self.assertIn(_EXPECTED_LINE, lines)
+        assert_before(self, lines, "深度分析预算：", "体检：")
 
     def test_empty_audit_line_changes_nothing(self):
         result = self._report(mock.Mock(return_value=""))
         text = result.summary["report_text"]
         self.assertNotIn("体检", text)
         self.assertNotIn("\n\n", text)
+
+
+class JobDefsAuditNewSectionOrderRobustTest(unittest.TestCase):
+    """体检行后面再长出段落（容器里的真实形态）也不打碎顺序断言。
+
+    历史故障：``lines[-1] == 体检行`` 在本机绿、在容器红 —— 容器里影子行和
+    「为什么没买」都算得出来，体检行后面就多了两段。换成相对顺序后，这两段
+    在不在都不影响「预算 → 体检」这条断言，而「体检行没生成」仍然会红。
+    """
+
+    def test_extra_sections_after_audit_keep_relative_order(self):
+        fake = mock.Mock(return_value=_EXPECTED_LINE)
+        result = _wired_report(
+            fake,
+            shadow_line="影子：近20日 篮子-1.09%",
+            no_trade_line="为什么没买：没有候选过 0.60 线（最高分不足）")
+        lines = result.summary["report_text"].splitlines()
+        self.assertIn(_EXPECTED_LINE, lines)
+        assert_before(self, lines, "深度分析预算：", "体检：")
+        assert_before(self, lines, "体检：", "为什么没买：")
+        assert_before(self, lines, "为什么没买：", "影子：")
 
 
 if __name__ == "__main__":
