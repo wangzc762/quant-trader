@@ -1217,8 +1217,10 @@ def format_deep_budget(budget) -> str:
     ``budget["eta_segment"]`` 是非空字符串时，原样拼在整行最末尾（内容由
     :func:`_deep_eta_segment` 算、由 :func:`_deep_budget_for_report` 取数放进
     dict，本函数仍是纯函数）：``…今日 5 次调用｜按最近 p90 ≈ 还能跑 0 次
-    （今日深度分析已停止，其余候选只做快速分析）``。为空 / 类型不对 / 整块
-    「暂时不可读」时不拼 —— 输出与没有这个功能时**逐字节相同**。
+    （今日深度分析已停止，其余候选只做快速分析）``。括号里那句只在
+    ``left == 0`` 且 ``allow is False``（调度器确实停了）时才出现，见
+    :func:`_deep_eta_segment`。为空 / 类型不对 / 整块「暂时不可读」时不拼 ——
+    输出与没有这个功能时**逐字节相同**。
     """
     data = budget if isinstance(budget, dict) else {}
 
@@ -1270,16 +1272,40 @@ def format_deep_budget(budget) -> str:
     return line + segment
 
 
-def _deep_eta_segment(limits: dict, spend: dict) -> str:
+def _deep_eta_segment(limits: dict, spend: dict, *, allow=None) -> str:
     """「按最近 p90 估算今天还能跑几次」的尾段；算不出确定的次数就返回空串。
 
     返回形如 ``｜按最近 p90 ≈ 还能跑 3 次``：次数 **0 也要写**（那正是「今天
-    到此为止」的有效信息），并且在 0 次后面补一句结论 ——
-    ``｜按最近 p90 ≈ 还能跑 0 次（今日深度分析已停止，其余候选只做快速分析）``。
+    到此为止」的有效信息）。``left == 0`` 且 ``allow is False`` 时再补一句结论
+    —— ``｜按最近 p90 ≈ 还能跑 0 次（今日深度分析已停止，其余候选只做快速分析）``。
     只写「0 次」会被读成「p90 算不出来」或「额度还够但今天不跑了」；补上这句
-    才能说清「深度分析已经停了，剩下的候选走快速分析」。``left > 0`` 时不加
-    这句。``""`` 表示「这条信息不可得」，调用方据此让预算行与没有这个功能时
-    逐字节相同。
+    才能说清「深度分析已经停了，剩下的候选走快速分析」。
+
+    **为什么必须同时看 ``allow``**：``left`` 来自
+    ``runs_left(limits, spend, reserve)``，``reserve`` 是按最近 p90 估的单次
+    成本，所以 ``left`` 只是「按一次 p90 还能跑满几次」（整除、向下取整）；而
+    调度器真正看的是 ``allow(spend, limits)``。两者会在「账上还有钱、但不够
+    一次 p90」时分开：
+
+    - ``tokens_left = 50_000``：``allow()`` 的口径，账上确实还剩 5 万；
+    - ``reserve = 120_000``：最近 p90 单次成本；
+    - ``runs_left = 0``：``50_000 // 120_000``；
+    - ``allow = True``：``allow()`` 只看「已用是否达到限额」，没到就放行。
+
+    此时调度器**还会继续跑**，写「今日深度分析已停止」是事实错误。所以短语的
+    条件是 ``left == 0 and allow is False``：
+
+    - ``allow is True`` → 不追加：只是「按 p90 一次都跑不满」，不是停机；
+    - ``allow is None`` → 不追加。省略该参数（老调用点）等于「停机与否未知」；
+      「已经停机」是事实断言，不知道就不说；
+    - ``left > 0`` → 与从前完全一样（次数不是 0，谈不上停不停）。
+
+    判断一律用 ``is False`` / ``is True``：``0`` / ``""`` 这类假值不是「已停机」
+    的证据，按真值判断会把它们当成 ``False`` 写出假话。
+
+    ``allow`` 由调用方从**已经算过**的 ``deep_budget.allow()`` 决策里取
+    （见 :func:`_deep_budget_for_report`），本函数不再查一次：日报不为一句
+    附注多打一趟库。
 
     数据来源全部在 :mod:`backend.engine.deep_budget`，日报不自己再算一套：
 
@@ -1319,9 +1345,13 @@ def _deep_eta_segment(limits: dict, spend: dict) -> str:
     if isinstance(left, bool) or not isinstance(left, int) or left < 0:
         return ""
     text = f"｜按最近 p90 ≈ 还能跑 {left} 次"
-    if left == 0:
+    if left == 0 and allow is False:
         # 「0 次」是结论不是数据：读者要知道剩下的候选改走快速分析，而不是
-        # 「日报少了一行数字」。left > 0 与所有降级路径保持原样。
+        # 「日报少了一行数字」。但「已停止」是事实断言，只有调度器真的不放行
+        # （allow is False）才能写：left 是按 p90 单次成本整除出来的，账上
+        # 还剩 5 万、p90 是 12 万时 left 也是 0，而 allow() 仍会放行。
+        # allow is True = 只是不够一次 p90；allow is None = 不知道停没停，
+        # 两者都不写。left > 0 与所有降级路径保持原样。
         text += "（今日深度分析已停止，其余候选只做快速分析）"
     return text
 
@@ -1390,8 +1420,9 @@ def _deep_budget_for_report() -> dict:
         正常时 ``{"limit_tokens", "used_tokens", "remaining_tokens", "calls",
         "allow", "eta_segment", "unavailable": False}``（``remaining_tokens`` 在
         未设限时为 ``None``，与 ``deep_budget.allow`` 的 ``tokens_left`` 同义；
-        ``eta_segment`` 是「｜按最近 p90 ≈ 还能跑 N 次」尾段，算不出来时为空串，
-        见 :func:`_deep_eta_segment`；另有两个附加键 ``week_cost`` /
+        ``eta_segment`` 是「｜按最近 p90 ≈ 还能跑 N 次」尾段（``allow`` 取自
+        同一个 ``decision`` 一并传进去，见 :func:`_deep_eta_segment`），
+        算不出来时为空串；另有两个附加键 ``week_cost`` /
         ``month_cost``：本周（周一 00:00 起）/本月（1 日 00:00 起）至今的
         总花费，单位元，取不到时均为 ``None``，见 :func:`_period_cost`）；
         任何异常/读不到账时 ``{"unavailable": True, "reason": str(exc)[:200]}``。
@@ -1414,8 +1445,11 @@ def _deep_budget_for_report() -> dict:
         decision = deep_budget.allow(spend, limits)
         # p90 尾段只是附加说明：即便 _deep_eta_segment 违反「永不抛异常」的
         # 契约，也只该少一段话，不能让整行降级成「暂时不可读」。
+        # allow 取自上面同一个 decision：既保证「已停止」与调度器的判断同源，
+        # 也避免为一句附注再调一次 allow()（那可能又去读库）。
         try:
-            eta_segment = _deep_eta_segment(limits, spend)
+            eta_segment = _deep_eta_segment(limits, spend,
+                                            allow=decision.get("allow"))
         except Exception:             # noqa: BLE001 - 附注失败就当作没有
             eta_segment = ""
         # 金额也是附注：计价器缺失/异常只该少一段话（老部署没有 cost_of_spend）。

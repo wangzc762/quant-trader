@@ -11,7 +11,12 @@
 这一侧的契约（尾段文案、拼接位置、缺失/脏值时逐字节回到旧文案），不假设
 ``deep_budget`` 里 ``runs_left`` / ``reserve_from_history`` 一定存在；最后由
 ``JobDefsBudgetEtaRealModuleTest`` 拿真 ``runs_left`` 校一次关键字参数对得上
-（只桩掉读库那一半，仍然不连库）。跑法：
+（只桩掉读库那一半，仍然不连库）。
+
+「0 次」后面那句结论还多看一个 ``allow``：``left`` 是按最近 p90 的**单次成本**
+整除出来的，账上还有钱但不够一次 p90 时 ``left == 0`` 而调度器仍会跑（见
+``JobDefsBudgetEtaAllowTest``）—— 「已停止」是事实断言，只有 ``allow is False``
+才写。跑法：
 
     .venv\\Scripts\\python.exe -m unittest backend.tests.test_job_defs_budget_eta -v
 """
@@ -95,7 +100,8 @@ class JobDefsBudgetEtaSegmentTest(unittest.TestCase):
         fake = _fake_module(runs_left=lambda **kwargs: 0,
                             reserve_from_history=lambda: 480_000)
         with mock.patch.object(backend.engine, "deep_budget", fake):
-            self.assertEqual(job_defs._deep_eta_segment(LIMITS, SPEND),
+            self.assertEqual(job_defs._deep_eta_segment(LIMITS, SPEND,
+                                                        allow=False),
                              "｜按最近 p90 ≈ 还能跑 0 次"
                              "（今日深度分析已停止，其余候选只做快速分析）")
 
@@ -258,6 +264,107 @@ class JobDefsBudgetEtaReportTest(unittest.TestCase):
                          "深度分析预算：暂时不可读（mongo down）")
 
 
+class JobDefsBudgetEtaAllowTest(unittest.TestCase):
+    """``left == 0`` 只是「按 p90 一次都跑不满」，不等于「调度器已停机」。
+
+    ``left`` 来自 ``runs_left(limits, spend, reserve)``，``reserve`` 是按最近
+    p90 估的**单次成本**，整除向下取整；调度器看的是 ``allow()``。两者在「账上
+    还有钱、但不够一次 p90」时会分开：``tokens_left=50_000`` / ``reserve=120_000``
+    → ``runs_left=0`` 而 ``allow=True``。此时写「今日深度分析已停止」是事实
+    错误，所以短语的条件是 ``left == 0 and allow is False``。
+    """
+
+    ZERO_RUNS = "｜按最近 p90 ≈ 还能跑 0 次"
+    STOPPED = "（今日深度分析已停止，其余候选只做快速分析）"
+
+    def _segment(self, *, left=0, reserve=120_000, **kwargs):
+        fake = _fake_module(runs_left=lambda _v=left, **_kw: _v,
+                            reserve_from_history=lambda _r=reserve: _r)
+        with mock.patch.object(backend.engine, "deep_budget", fake):
+            return job_defs._deep_eta_segment(LIMITS, SPEND, **kwargs)
+
+    def test_zero_left_with_allow_true_does_not_claim_stopped(self):
+        # 账上还剩 5 万、p90 单次 12 万：0 次只是「跑不满一次 p90」，
+        # allow() 仍放行 → 调度器还会跑，不能写「已停止」。
+        segment = self._segment(allow=True)
+        self.assertEqual(segment, self.ZERO_RUNS)
+        self.assertNotIn("已停止", segment)
+
+    def test_zero_left_with_unknown_allow_does_not_claim_stopped(self):
+        # 不传 allow 的调用点 = 「停机与否未知」：不知道就不说。
+        segment = self._segment()
+        self.assertEqual(segment, self.ZERO_RUNS)
+        self.assertNotIn("已停止", segment)
+
+    def test_zero_left_with_allow_false_claims_stopped(self):
+        self.assertEqual(self._segment(allow=False),
+                         self.ZERO_RUNS + self.STOPPED)
+
+    def test_positive_left_never_carries_the_conclusion(self):
+        # 次数不是 0 就谈不上停不停：allow 给 False 也一样。
+        segment = self._segment(left=3, allow=False)
+        self.assertEqual(segment, SEGMENT)
+        self.assertNotIn("已停止", segment)
+
+    def test_only_exact_false_counts_as_stopped(self):
+        # 用 ``is False`` 而不是真值判断：0 / "" 不是「已停机」的证据。
+        for value in (0, "", [], "False", None):
+            with self.subTest(allow=value):
+                segment = self._segment(allow=value)
+                self.assertEqual(segment, self.ZERO_RUNS)
+                self.assertNotIn("已停止", segment)
+
+    def test_allow_is_keyword_only(self):
+        with self.assertRaises(TypeError):
+            job_defs._deep_eta_segment(LIMITS, SPEND, False)
+
+    def test_report_marks_stopped_when_decision_forbids(self):
+        # 已超支（真 allow() 判 False）+ runs_left=0：这才是「已停止」。
+        # 这条同时证明 allow 确实从 decision 传进去了：漏传（None）时 phrase
+        # 不会出现，断言立刻红。
+        fake = _fake_module(runs_left=lambda **kwargs: 0,
+                            reserve_from_history=lambda: 120_000)
+        with mock.patch.object(backend.engine, "deep_budget", fake):
+            budget = job_defs._deep_budget_for_report()
+        self.assertFalse(budget["allow"])
+        self.assertEqual(budget["eta_segment"], self.ZERO_RUNS + self.STOPPED)
+        self.assertTrue(
+            job_defs.format_deep_budget(budget).endswith(self.STOPPED))
+
+    def test_report_calls_allow_only_once(self):
+        # allow 的决策复用给尾段：日报不为一句附注再查一次（这里 allow 可能
+        # 还要读库）。
+        calls = []
+
+        def allow(spend, limits):
+            calls.append((spend, limits))
+            return real_deep_budget.allow(spend, limits)
+
+        fake = _fake_module(runs_left=lambda **kwargs: 0,
+                            reserve_from_history=lambda: 120_000)
+        fake.allow = allow
+        with mock.patch.object(backend.engine, "deep_budget", fake):
+            budget = job_defs._deep_budget_for_report()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(budget["eta_segment"], self.ZERO_RUNS + self.STOPPED)
+
+    def test_report_keeps_running_with_money_left_but_zero_runs(self):
+        # 原缺陷的复现：已用 550,000 / 限额 600,000 → tokens_left=50,000，
+        # 真 allow() 判 True；reserve=120,000 → runs_left=0（50,000 // 120,000）。
+        # 调度器还会跑，所以整行不能出现「已停止」。
+        spend = {"tokens": 550_000, "calls": 3, "failed": 0,
+                 "unavailable": False}
+        fake = _fake_module(runs_left=lambda **kwargs: 0,
+                            reserve_from_history=lambda: 120_000,
+                            spend=spend)
+        with mock.patch.object(backend.engine, "deep_budget", fake):
+            budget = job_defs._deep_budget_for_report()
+        self.assertTrue(budget["allow"])
+        self.assertEqual(budget["remaining_tokens"], 50_000)
+        self.assertEqual(budget["eta_segment"], self.ZERO_RUNS)
+        self.assertNotIn("已停止", job_defs.format_deep_budget(budget))
+
+
 class JobDefsBudgetEtaRealModuleTest(unittest.TestCase):
     """与 ``backend.engine.deep_budget`` 真实契约的接线（只桩掉读库那一半）。
 
@@ -275,10 +382,11 @@ class JobDefsBudgetEtaRealModuleTest(unittest.TestCase):
     def test_over_budget_yields_zero_runs(self):
         with mock.patch.object(real_deep_budget, "reserve_from_history",
                                return_value=480_000) as reserve:
-            segment = job_defs._deep_eta_segment(LIMITS, SPEND)
+            segment = job_defs._deep_eta_segment(LIMITS, SPEND, allow=False)
         reserve.assert_called_once_with()
         # 60 万限额已用 257 万 → 0 次（不是负数，也不是空串），并补一句
         # 「今天已经停了、剩下只做快速分析」，否则 0 次会被读成「还能跑」。
+        # ``allow=False`` 就是真 allow() 对这个账本的判断（已用 >= 限额）。
         self.assertEqual(segment, "｜按最近 p90 ≈ 还能跑 0 次"
                                  "（今日深度分析已停止，其余候选只做快速分析）")
 

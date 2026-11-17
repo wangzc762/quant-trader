@@ -9,8 +9,9 @@
 1. ``_period_segment`` / ``format_deep_budget``：周/月金额只在「今日金额之后、
    告警之前」出现；缺一个就只写一个；两个都不可用时整行与改动前**逐字节**相同
    （用同一份 dict 去掉新键做对照，而不是放宽成「包含即可」）；
-2. ``_deep_eta_segment``：``left == 0`` 补一句「今日深度分析已停止，其余候选只做
-   快速分析」；``left > 0`` 与所有降级路径一个字都不加；
+2. ``_deep_eta_segment``：``left == 0`` 且 ``allow is False``（调度器确实不放行）
+   才补一句「今日深度分析已停止，其余候选只做快速分析」；``left > 0``、``allow``
+   为 ``True`` / 省略（不知道停没停）以及所有降级路径一个字都不加；
 3. ``_deep_budget_for_report``：新键只做附注 —— 函数缺失 / 抛异常 / 脏值（``str``
    / ``NaN`` / ``inf`` / 负数 / ``bool``）都只写 ``None``，不影响其余键，也绝不
    把整块降级成「暂时不可读」。
@@ -208,11 +209,15 @@ class JobDefsBudgetPeriodsLineTest(unittest.TestCase):
 
 
 class JobDefsBudgetPeriodsZeroRunsTest(unittest.TestCase):
-    """`_deep_eta_segment`：0 次才是「今天已经停了」，>0 与降级路径不加话。"""
+    """`_deep_eta_segment`：0 次且 ``allow is False`` 才是「今天已经停了」。"""
 
     def _segment(self, module) -> str:
         with mock.patch.object(backend.engine, "deep_budget", module):
-            return job_defs._deep_eta_segment(LIMITS, SPEND)
+            # SPEND 已用 2,570,600 / 限额 600,000：对这份账本真 ``allow()`` 判
+            # False。结论句要求 ``left == 0`` **且** ``allow is False``（见
+            # ``JobDefsBudgetEtaAllowTest``）：``left`` 是按 p90 单次成本整除
+            # 出来的，账上还有钱但不够一次 p90 时也是 0，调度器却还在跑。
+            return job_defs._deep_eta_segment(LIMITS, SPEND, allow=False)
 
     def test_zero_runs_explains_that_deep_analysis_stopped(self):
         module = _fake_deep_budget(runs_left=lambda **kwargs: 0)
