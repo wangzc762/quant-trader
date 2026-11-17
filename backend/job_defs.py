@@ -1682,11 +1682,25 @@ def _no_trade_line_for_report(day: str, *, days: int = 7) -> str:
     """
     try:
         from backend.scripts.audit_production import (
-            load_screening_docs, no_trade_reason, slot_budget, summarize_screening)
+            load_account_state, load_screening_docs, no_trade_reason, slot_budget,
+            summarize_screening)
 
         window = max(1, int(days))
         docs = load_screening_docs(days=window)
-        stats = summarize_screening(docs or [], budget=slot_budget(0))
+        account, holdings = load_account_state()
+        account = account if isinstance(account, dict) else {}
+        holdings = list(holdings) if isinstance(holdings, (list, tuple, set)) else []
+        cash = _audit_num(account.get("available_cash")) or 0.0
+        market_value = _audit_num(account.get("total_current_value"))
+        if market_value is None:
+            market_value = _audit_num(account.get("market_value"))
+        if market_value is None or market_value <= 0:
+            market_value = _audit_holdings_value(holdings)
+        # 预算必须与体检行同源（现金 + 持仓市值）× 单标的上限：
+        # 预算传 0 会让「买得起」恒为 0，把「防御档拦了 15 只里买得起 2 只」
+        # 说成「买得起 0 只」——这行字就是错的。
+        stats = summarize_screening(
+            docs or [], budget=slot_budget(cash + (market_value or 0.0)))
         if not isinstance(stats, dict) or not stats:
             logger.debug("[日报] %s 无可执行原因：筛选汇总为空，跳过该行", day)
             return ""

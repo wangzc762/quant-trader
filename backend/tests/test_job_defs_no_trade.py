@@ -30,16 +30,24 @@ def _fake_module(**kwargs):
 
 
 class NoTradeLineTest(unittest.TestCase):
-    def _call(self, reason, *, docs=None, exc=None):
+    def _call(self, reason, *, docs=None, exc=None, cash=5582.36, market_value=0.0,
+              seen_budget=None):
         def fake_summarize(docs_arg, budget=None):
             if exc is not None:
                 raise exc
+            if seen_budget is not None:
+                seen_budget.append(budget)
             return {"executable_now": 0, "per_day": []}
+
+        def fake_slot_budget(total, max_position_pct=0.20):
+            return {"total_assets": total, "budget": total * max_position_pct}
 
         fake = _fake_module(
             load_screening_docs=lambda days=7: docs if docs is not None else [{"x": 1}],
+            load_account_state=lambda: (
+                {"available_cash": cash, "total_current_value": market_value}, []),
             summarize_screening=fake_summarize,
-            slot_budget=lambda total, max_position_pct=0.20: {"budget": 0},
+            slot_budget=fake_slot_budget,
             no_trade_reason=reason,
         )
         with mock.patch.dict(sys.modules, {"backend.scripts.audit_production": fake}), \
@@ -75,6 +83,16 @@ class NoTradeLineTest(unittest.TestCase):
         self._call(capture)
         self.assertIn("screening", seen)
         self.assertEqual(seen["screening"]["executable_now"], 0)
+
+    def test_budget_uses_cash_plus_market_value(self):
+        # 预算传 0 会让「买得起」恒为 0（2026-11-17 真机上把 2 只说成 0 只），
+        # 所以这里钉住「预算 = (现金 + 市值) × 单标的上限」这条同源口径。
+        seen_budget = []
+        self._call(lambda report: "", cash=5582.36, market_value=0.0,
+                   seen_budget=seen_budget)
+        self.assertEqual(len(seen_budget), 1)
+        self.assertAlmostEqual(seen_budget[0]["budget"], 5582.36 * 0.20, places=2)
+        self.assertAlmostEqual(seen_budget[0]["total_assets"], 5582.36, places=2)
 
 
 class DailyReportOrderTest(unittest.TestCase):
