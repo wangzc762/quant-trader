@@ -3765,3 +3765,12 @@ attribution: {"code": "601398", "instrument_type": "stock",
 - 护栏接线在真机路径跑通（`_apply_deep_skip_gate` 的 `state` 两键都写对），不再是纯粹源码探针。
 - 接口坑：`_job_daily_report()` 返回 `JobResult`，正文在 `summary["report_text"]`。
 - 下一步：①「已停止」改为 `runs_left == 0 且 allow is False` 才写（更准确，约 3 行 + 4 用例）②额度 A/B/C 待用户 ③归因攒 5 天算超额 ④`deep_cost_report` 两位小数清口径债。
+
+### §95 第 44 轮：「已停止」只在真停机时说；归因工具就位（2026-11-17）
+
+- `_deep_eta_segment(..., allow=None)`：短语条件从 `left == 0` 收紧到 **`left == 0 and allow is False`**；`allow` 未知时不写（fail-closed）。真机那一行逐字节未变（今天恰好 `allow=False`）；构造「剩 5 万额度、p90 12 万」的账本（`runs_left=0` 但 `allow=True`）已验证**不再谎称停机**。
+- 新增 `backend/scripts/deep_attribution.py`（941 行）+ 50 例测试：入场 = 记录日之后下一个交易日收盘，持有 1/5/20 日，超额扣沪深300，越界/缺价记 `None`（不补 0）；`n < 5` 时首行明确「样本不足，结论不可用」。真机 1 条记录 → `n=0`（还没有下一个交易日）。
+- 测试：合并后定向 `Ran 157 tests / OK`；eta 相关 107（基线 98 + 9）；归因 54（50 + 4）。
+- 教训：**验条件要用条件所在的函数做输入边界**。我第一版探针把 `eta_segment` 手工拼进 dict，于是「allow=True 也带短语」的假象一直存在 —— 它验证的是我写死的字符串。
+- 已知行为差：日报用 `allow()`，调度器闸门还多一条 headroom 判断；方向安全（日报最多少说停机，不会多说）。
+- 下一步：容器全量（基线 6343）；归因等「下个交易日 + n≥5」；额度 A/B/C 待用户；2 位小数口径债。
