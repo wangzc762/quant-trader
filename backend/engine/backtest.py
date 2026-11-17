@@ -150,6 +150,11 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 默认 —— 上下界反转的 clamp 是个说不清的口径，不能带着跑。
     "vol_weight_floor",
     "vol_weight_cap",
+    # 入场波动过滤（默认 None = 关闭）：候选的 20 日年化波动高于阈值就**整只
+    # 不买**（不是缩小金额）。取不到波动一律放行 —— 缺数据不能当拒买理由。
+    # 与 vol_* / position_sizing 同属波动旋钮，放在一起；不注册进这张表会让
+    # 引擎打「未识别键…会忽略」的 warning，跑批日志会误导人以为它没生效。
+    "max_entry_vol",
 })
 
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
@@ -358,6 +363,46 @@ def _parse_vol_weight(value, key: str, default: float) -> float:
     if not math.isfinite(number) or number <= 0:
         logger.warning("%s 必须是有限正数（%r），回落 %s", key, value, default)
         return default
+    return number
+
+
+def _parse_entry_vol(value) -> float | None:
+    """解析入场波动上限（`risk_overrides.max_entry_vol`），非法值返回 None（关闭）。
+
+    语义：候选的**年化已实现波动率**高于这个值就整只不买（0.45 = 45%）。
+    合法区间是 (0, 3]：0 会让「任何有波动」的标的全被拒（等于停止开仓），
+    >3 在年化口径下几乎不可能触发（写了也像没写），两者都不是用户想表达的东西。
+
+    解析口径与同文件其它 parser 一致：None → None（关闭，**不** warning ——
+    绝大多数轮次根本不打开这个旋钮）；bool 显式排除（`True` 是 int 的子类，
+    会被当成 1.0，等于「几乎不拦」）；数值字符串（"0.45" / " 0.45 "）按
+    `float(value)` 接受 —— 与 `_parse_vol_weight` / `_parse_fraction` /
+    `_parse_buy_threshold` 同一个惯例（CLI 传参也会走到这条路径）；其余非数值、
+    NaN、inf、<=0、>3 一律 warning 后按关闭处理（回测是长任务，一个配置笔误
+    不该抛错）。
+
+    刻意的**不对称**（别偷偷补齐）：这个过滤器只作用在主选股循环
+    （`_simulate_day` 里 `if score >= cand_threshold:` 分支、进 `scores` 之前）。
+    换仓通道 `_pick_replacement` / `_maybe_queue_weakest_replacement` **不**做
+    入场波动检查 —— 那条通道默认关闭（`replace_weakest_gap > 0` 才开），替换的
+    是「已持有的最弱仓位」，语义是「换掉谁」而不是「新开仓买不买」；把同一个
+    阈值套进去会引入「高波动持仓永远换不掉」这种新失败模式，把两件事混进同一
+    格读数。本次实验只量「新开仓时高波动就不买」，所以换仓保持原样；读
+    metrics 时应知道 `skips` 只统计主选股通道。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        logger.warning("max_entry_vol 不接受 bool（%r），按关闭处理", value)
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("max_entry_vol 不是数值（%r），按关闭处理", value)
+        return None
+    if not math.isfinite(number) or not 0.0 < number <= 3.0:
+        logger.warning("max_entry_vol 超出 (0, 3]（%r），按关闭处理", value)
+        return None
     return number
 
 
@@ -931,6 +976,22 @@ class BacktestEngine:
         # 「这一轮到底有多少只标的真的被加权」，全部同波动率时它保持 0。
         self.weighted_buys: int = 0
 
+        # 入场波动过滤（默认 None = 关闭）：候选的年化已实现波动高于阈值就
+        # **整只不买**（不是缩小金额）—— 45 段回测的 346 笔配对成交里，波动
+        # 36.8% / 69.6% 两个桶的中位收益都是 −8.00%、止损率 50.7% / 56.5%，
+        # 而 11%~25% 三个桶的中位是 +0.35%~+2.77%、止损率 16%~35%。过滤位置在
+        # 过买入线之后、进 scores 之前：买入线/排序/名额/配额/止损止盈/闸门/回填
+        # 一概不动，被跳过的候选只是从当天候选序列里消失（不重排、不拿下一名
+        # 顶替）。取不到波动（None）一律放行 —— 缺数据不能当拒买理由（与
+        # skip_unaffordable 那种硬约束相反）。换仓通道刻意不接这个开关，不对称
+        # 的理由写在不对称处（见 `_parse_entry_vol`）。
+        self.max_entry_vol: float | None = _parse_entry_vol(
+            risk_overrides.get("max_entry_vol"))
+        # 被入场波动过滤跳过的候选次数（只在开关打开时进 metrics）：按
+        # 「候选 × 日」计，不是按最终成交计 —— 同一只票连续多天高波动会被数
+        # 多次；被跳过也不代表省下一笔成交（它本来也可能买不起/没名额）。
+        self.entry_vol_skips: int = 0
+
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
         # position_scale = 决策日大盘档位给的仓位系数（默认 1.0）。它必须跟着
         # 队列一起走：D 日定档、D+1 开盘只负责成交，不能到执行日再问一次档位。
@@ -1025,6 +1086,9 @@ class BacktestEngine:
         self.gate_backfill_skipped_quota = 0
         self.gate_backfill_skipped_unaffordable = 0
         self.gate_backfill_requested = 0
+        # 入场波动过滤的读数同样按轮次归零：同一实例复跑时第二轮不能继承
+        # 第一轮的计数（与上面的计数器同一个理由）。
+        self.entry_vol_skips = 0
         self._update_progress(0, "预取K线数据...")
 
         from backend.engine.qbot_strategies import prefetch_bars
@@ -1358,6 +1422,22 @@ class BacktestEngine:
                                  or score > cand_top_unbuyable)):
                         cand_top_unbuyable = score
                 if score >= cand_threshold:
+                    # 入场波动过滤（默认关闭）：判在「过买入线之后、进 scores
+                    # 之前」—— 低于线的候选不该为这个旋钮付一次 _realized_vol，
+                    # 也绝不能因为「波动低」被从线下拉进候选池。严格大于才跳过，
+                    # 等于阈值放行；取不到波动（None）一律放行，缺数据不是拒买
+                    # 理由。continue 只跳过这一只：不重排、不拿下一名顶替，排序
+                    # 与名额仍由下面的 `_rank_candidates` / limit 决定。
+                    if self.max_entry_vol is not None:
+                        vol = self._realized_vol(
+                            code, date_str, self.vol_lookback_days)
+                        if vol is not None and vol > self.max_entry_vol:
+                            self.entry_vol_skips += 1
+                            logger.debug(
+                                "[BACKTEST %s] %s %s 入场波动 %.3f > 上限 %.3f，"
+                                "跳过不买", self.task_id[:8], date_str, code,
+                                vol, self.max_entry_vol)
+                            continue
                     scores.append((code, score, result))
                     if score < self.buy_score_threshold:
                         # 严格按旧线会被拒、靠放宽线才进来的那一批才算「放行」：
@@ -2352,6 +2432,20 @@ class BacktestEngine:
             "weighted_buys": int(self.weighted_buys),
         }
 
+    def _entry_vol_metrics(self) -> dict:
+        """入场波动过滤的可观测快照（只有开关打开时才进 metrics）。
+
+        键与顺序固定：enabled / max_vol / skips。`skips` 是「过了买入线、但
+        年化波动高于阈值而被整只跳过」的候选次数（按候选 × 日计）；它不统计
+        换仓通道，也不等于省下的成交笔数 —— 被跳过的候选本来也可能买不起或
+        没名额。默认 None（关闭）时整块不出现，metrics 键表逐字节不变。
+        """
+        return {
+            "enabled": True,
+            "max_vol": float(self.max_entry_vol),
+            "skips": int(self.entry_vol_skips),
+        }
+
     def _execute_buy(self, code: str, price: float, date_str: str, score: float,
                      eval_result: dict | None = None,
                      eval_date: str | None = None,
@@ -2867,6 +2961,12 @@ class BacktestEngine:
         # 不变）。位置紧跟 market_regime / defense_etf —— 读的是同一条闸门链路。
         if self.gate_backfill and "gate_backfill" not in metrics:
             metrics["gate_backfill"] = self._gate_backfill_metrics()
+        # 入场波动过滤：与上面两个开关同一兜底口径 —— done 路径已在
+        # `_calc_metrics` 挂过（"not in" 防重），error / 空曲线/ `_calc_metrics`
+        # 提前 return {} 的分支在这里补，保证「开了开关就一定看得到读数」。
+        # 关闭时不加键，默认路径的 metrics 键表与顺序逐字节不变。
+        if self.max_entry_vol is not None and "entry_vol" not in metrics:
+            metrics["entry_vol"] = self._entry_vol_metrics()
         # 盘中成交模型：同样只在开关打开时回显。done 路径已由 `_calc_metrics`
         # 挂过，这里兜底 error / 空曲线路径 —— 跑失败了也得能看出开关开没开，
         # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
@@ -3076,6 +3176,10 @@ class BacktestEngine:
         # market_regime / defense_etf —— 三个读数看的是同一条闸门链路。
         if self.gate_backfill:
             metrics["gate_backfill"] = self._gate_backfill_metrics()
+        # 入场波动过滤：只在开关打开时加键（默认 None = 关闭，键表逐字节不变）。
+        # 位置紧跟闸门回填 —— 两者都是「过线之后、入队之前」的候选筛选读数。
+        if self.max_entry_vol is not None:
+            metrics["entry_vol"] = self._entry_vol_metrics()
         # 盘中成交模型：同样只在开关打开时加键。关闭时 orders 里一笔「（盘中）」
         # 都不会有、计数器恒为 0，这里再挂一个全零结构只会污染既有 metrics 键表
         # （若干测试对精确键表断言）。

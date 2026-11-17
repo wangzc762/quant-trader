@@ -14,6 +14,7 @@
 """
 import json
 import logging
+import math
 import os
 from datetime import datetime, timezone, timedelta
 
@@ -1297,12 +1298,116 @@ def _exec_stats_for_report(day: str) -> dict | None:
     return stats if stats.get("total") else None
 
 
+# ── 日报：账户体检（近 N 天可执行 / 持仓 / 现金） ────────────────────────────
+#
+# 生产账户连续多日 0 可执行买点、长期空仓，而日报正文只有「今日筛选 N 只」——
+# 「一直空仓」和「一直在做」在文本里长得一模一样。这一行把账户状态直接写进
+# 日报：近 N 天有几天真的下得了单、持仓几只、现金多少。
+#
+# 取数与判定复用 ``backend.scripts.audit_production``（同一套口径，不再复制一遍
+# 「买得起」的算法），但只在函数体内惰性 import：那个模块会连 Mongo/MySQL，
+# 普通任务不该为日报多背一个启动依赖，也避免与 scripts 层形成循环 import。
+
+
+def _audit_num(value) -> float | None:
+    """账本数值字段 → float；``None`` / ``bool`` / 空串 / 非有限值一律 None（未知）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _audit_holdings_value(holdings) -> float:
+    """持仓市值（元）：优先 ``current_amount``，否则 ``count * current_price``。"""
+    total = 0.0
+    for row in holdings:
+        if not isinstance(row, dict):
+            continue
+        amount = _audit_num(row.get("current_amount"))
+        if amount is None or amount <= 0:
+            amount = ((_audit_num(row.get("count")) or 0.0)
+                      * (_audit_num(row.get("current_price")) or 0.0))
+        total += amount
+    return total
+
+
+def _audit_line_for_report(day: str, *, days: int = 7) -> str:
+    """日报体检行：近 ``days`` 天可执行天数 + 持仓只数 + 可用现金。
+
+    输出固定一行（全角冒号后一个空格，数字不带千分位）：
+
+        体检：近7天 可执行2天（只看买得起3天）｜持仓1只｜现金12000元
+
+    口径全部来自 :mod:`backend.scripts.audit_production`：天数取
+    ``summarize_screening`` 的 ``executable_now`` /
+    ``executable_affordability_only``，预算按「可用现金 + 持仓市值」×
+    单标的上限（``slot_budget``）算 —— 与生产审计命令同一个数，不另立口径。
+
+    函数**只读、绝不抛异常**：模块缺失、Mongo/MySQL 不可用、字段缺失、
+    ``summarize_screening`` 返回空 dict，一律返回 ``""``（日报少一行）并记
+    ``logger.debug`` —— 宁可没有这一行，也不能出现「现金None元」这种半截文本。
+    不写库、不发网络请求、不调 LLM，也不改变日报的 status/warnings。
+
+    Args:
+        day: 日报日期（``"2026-11-12"`` 形式），只用于日志定位。
+        days: 回看窗口（自然日，含今天）。
+
+    Returns:
+        一行体检文本；取不到数时为空串。
+    """
+    try:
+        from backend.scripts.audit_production import (
+            load_account_state, load_screening_docs, slot_budget,
+            summarize_screening)
+
+        window = max(1, int(days))
+        docs = load_screening_docs(days=window)
+        account, holdings = load_account_state()
+        account = account if isinstance(account, dict) else {}
+        holdings = list(holdings) if isinstance(holdings, (list, tuple, set)) else []
+
+        cash = _audit_num(account.get("available_cash"))
+        if cash is None:
+            # 现金读不出来就整行不要：缺这一格的体检比没有体检更容易误导。
+            return ""
+        market_value = _audit_num(account.get("total_current_value"))
+        if market_value is None:
+            market_value = _audit_num(account.get("market_value"))
+        if market_value is None or market_value <= 0:
+            market_value = _audit_holdings_value(holdings)
+
+        stats = summarize_screening(
+            docs or [], budget=slot_budget(cash + market_value))
+        if not isinstance(stats, dict) or not stats:
+            logger.debug("[日报] %s 账户体检汇总结果为空，跳过该行", day)
+            return ""
+        for key in ("executable_now", "executable_affordability_only",
+                    "zero_affordable_days"):
+            if key not in stats:
+                logger.debug("[日报] %s 账户体检字段缺失（%s），跳过该行", day, key)
+                return ""
+
+        executable = int(stats["executable_now"])
+        affordable_only = int(stats["executable_affordability_only"])
+        return (f"体检：近{window}天 可执行{executable}天"
+                f"（只看买得起{affordable_only}天）"
+                f"｜持仓{len(holdings)}只｜现金{round(cash)}元")
+    except Exception as exc:          # noqa: BLE001 - 日报绝不因体检而挂
+        logger.debug("[日报] %s 账户体检降级，跳过该行: %s: %s",
+                     day, type(exc).__name__, exc)
+        return ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
-                       exec_stats: dict | None = None) -> str:
+                       exec_stats: dict | None = None,
+                       audit_line: str = "") -> str:
     """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算
-    + 执行层统计。
+    + 账户体检 + 执行层统计。
 
     正文落到 ``summary["report_text"]``，是任务中心展开运行记录时人会读的那段
     字符串；同一份数字仍分别挂在 ``summary`` 的 ``missing`` / ``failed`` /
@@ -1310,6 +1415,9 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
 
     ``exec_stats`` 走可选参数而不是在这里查库：拿不到（默认 None）、空字典或
     统计全 0 时，输出与没有这个参数时**逐字节相同**。
+
+    ``audit_line`` 同理：为空时输出与改动前逐字节相同；非空时插在预算行之后、
+    执行层统计行之前（顺序：新闻 → 预算 → 体检 → 执行层）。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -1329,6 +1437,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(news_text))
     if budget_text:
         lines.append(str(budget_text))
+    if audit_line:
+        lines.append(str(audit_line))
     if exec_stats:
         try:
             from backend.engine.exec_metrics import format_exec_line
@@ -1465,7 +1575,8 @@ def _job_daily_report(ctx):
 
     report_text = _daily_report_text(today, trading_day, by_job,
                                      missing, failed, news_text,
-                                     budget_text, exec_stats)
+                                     budget_text, exec_stats,
+                                     audit_line=_audit_line_for_report(today))
 
     return JobResult(
         status=status,
