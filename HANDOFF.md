@@ -3749,3 +3749,11 @@ attribution: {"code": "601398", "instrument_type": "stock",
 - 定向验证：计费报表两次运行 `cmp` = SAME；护栏真机（今天 15 个候选、防御档）无持仓 `skip=true`、有持仓 `skip=false`；周/月窗口 11.22 / 20.82 / 48.37 / 79.78；`_run_pre_market_impl` 里闸门调用点唯一且传了 `position_codes=position_codes`。
 - 坑：`run_pre_market` 是 24 行壳，真流程在 `_run_pre_market_impl`（`scheduler.py:395`）——用 `getsource` 找接线时别拿壳函数。
 - 下一步：①日报接周/月金额 ②预算耗尽写人话 ③额度 A/B/C 待用户定 ④把闸门调用抽成可测函数替掉 source 探针 ⑤攒 5 天归因算深析超额。
+
+### §93 第 41 轮：预算行会说话了，护栏接线有测试了（2026-11-17）
+
+- 日报预算行新增两段：`｜本周≈20.82 元、本月≈79.78 元`（只在有值时出现），以及 `left == 0` 时的「（今日深度分析已停止，其余候选只做快速分析）」。改前改后老文案逐字节不变（`legacy_identical: True`）。
+- `backend/scheduler.py` 抽出 `_apply_deep_skip_gate()`：底层判定函数一行未改，包装层负责传参 + 写 `deep_state`；调用点收口并从 state 取回 reason（否则跳过日的告警会印空原因）。新增单测 10 例，并用变异测试证明「删掉 `position_codes` 传参 → 测试变红」。
+- 合并后定向测试 `Ran 160 tests … OK`；真机行四段信息齐全；只改 2 处「0 次」精确断言 + 1 处夹具补桩。
+- 三个边界：日报多两次 Mongo 聚合（一天一次，可接受）；「已停止」是按 p90 推断；real 模式缺 `total_assets` 时闸门永不生效（既有行为）。
+- 下一步：容器全量；额度 A/B/C 待用户定；归因攒 5 天算深析超额。

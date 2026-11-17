@@ -11083,3 +11083,42 @@ bad_count: 0     # ^(FAIL|ERROR): 计数
 2. 深析 1/5/20 日超额：归因字段从今天才开始写，攒够 5 个交易日再算。
 3. `deep_cost_report` 显示 2 位小数（清「假精度」口径债）：要同步 25 处期望 + golden 文本，单独一轮做。
 4. 日报三行（体检/影子/执行层）的措辞再压缩——低价值，排在最后。
+
+## 第 41 轮 optimize（2026-11-17 18:55）—— 预算行会说话了，护栏接线有测试了
+
+### 41.1 今天的真机对比（同一份账，改前 / 改后）
+```
+改前：…今日 6 次调用｜≈11.17 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次
+改后：…今日 6 次调用｜≈11.17 元｜本周≈20.82 元、本月≈79.78 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次（今日深度分析已停止，其余候选只做快速分析）
+```
+两个新信息都是这行以前没有的：**这一周/这一个月花了多少**，以及**「0 次」意味着深度分析已经停了**（不是「额度还够但今天不跑了」）。
+
+### 41.2 代码（commit `24e5cab`）
+| 文件 | 改动 |
+|---|---|
+| `backend/job_defs.py`（+112/−8） | `_period_amount_text()`（只认有限非负实数、拒 bool/str/NaN/inf、千分位两位小数）、`_period_segment()`（`｜本周≈X 元、本月≈Y 元`，缺一个只写一个，都不可用返回 `""`）、`_period_cost()`（惰性取 `deep_budget.week_cost/month_cost`，模块缺失/异常/脏值 → `None`）；`_deep_budget_for_report()` 多两个键 `week_cost`/`month_cost`；`format_deep_budget()` 在今日金额之后、告警之前插该段；`_deep_eta_segment()` 在 `left == 0` 时补「（今日深度分析已停止，其余候选只做快速分析）」 |
+| `backend/scheduler.py`（+32/−5） | 新增 `_apply_deep_skip_gate(cfg, candidate_map, codes, mode, *, total_assets, position_codes, state)`：底层 `_deep_skip_all_candidates` 一行未改，包装层负责传参 + 写 `deep_state["skip_deep"]` / `["skip_reason"]`；调用点收成一行，并从 state 取回 reason |
+| 新测试 | `backend/tests/test_job_defs_budget_periods.py`（28 例）、`backend/tests/test_scheduler_deep_skip_gate.py`（10 例） |
+
+**为什么调用点没有「只留一行」**：`skip_deep_reason` 在后面还有两个消费点（`:830` 的告警、`:893` 返回值里的 `deep_skip_reason`）。严格只留一行会让本地变量停在 `""`，跳过日的告警就印空原因 —— 正是这轮要防的静默失效。所以多了一行从 `deep_state` 取回，写入时机不变。
+
+### 41.3 验证
+| 项 | 结果 |
+|---|---|
+| 合并后定向测试（10 个模块） | `Ran 160 tests in 244.356s / OK / rc=0` |
+| 真机预算行 | 见 41.1，四段信息齐全、顺序正确 |
+| 老文案逐字节不变 | `legacy_identical: True`（同 dict 去掉新键 → 与改动前完全相等） |
+| 新段「只追加」 | `periods_expected: True`（= 旧行 + `｜本周≈20.82 元、本月≈79.78 元`） |
+| 护栏接线 | 单测 10 例；worker 用**变异测试**证明有效：删掉调用点的 `position_codes=position_codes,` → `FAIL: test_call_site_passes_position_codes_and_state`，还原后 42 OK |
+| 既有断言 | 只改 2 处「0 次」精确断言（新短语落在其字符串内，属功能定义）+ 1 处夹具补 `week_cost/month_cost` 桩（否则夹具会连真 Mongo） |
+
+### 41.4 三个需要记住的边界
+1. **日报每次构建多两次 Mongo 聚合**（周/月各一次）。日报一天一次，可接受；但如果以后有人把 `format_deep_budget` 用到高频路径，要改成缓存。
+2. **「已停止」是按 p90 推断，不是读调度器状态**：若账上恰好还够一次便宜调用，这句会略微夸大。语义上仍是「按最近 p90 的余量为 0」，与 p90 尾段同源。
+3. **real 模式 `total_assets` 可能未定义**（`scheduler.py:821-824` 用 `except NameError` 兜成 `None`）→ 底层因拿不到总资产直接返回 `False`，即**实盘缺资产数据时闸门永不生效**（安全方向，但永远省不下钱）。这是既有行为，本轮没改，已记在这里。
+
+### 41.5 下一步
+1. 容器全量（基线 6305 例）—— 下一相位。
+2. 深度额度 A/B/C 等用户定；不擅自改钱的上限。
+3. 归因攒够 5 个交易日 → 算深析 1/5/20 日超额。
+4. `deep_cost_report` 显示 2 位小数（清假精度口径债，需改 25 处期望 + golden）。
