@@ -3414,3 +3414,34 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 1. 等 60 个交易日，让 `n/a` 自然变数字；**不要**为了让行好看去放宽 `COVERAGE_MIN_RATIO`。
 2. 日报标题加「本策略上线第 N 个交易日」，读者不必自己算。
 3. 持仓级归因（重新开仓后）。
+
+## §82 第 23 轮 optimize：影子历史留痕 + 净值缺口/覆盖率 + 抬头成熟度
+
+**82.1 一句话**：把「影子读数只有当天一行」「净值中间缺了没人发现」「读者不知道还要等多久」三件事
+一起补上 —— 三处都只多一行/一个文件，默认路径逐字节不变。
+
+**82.2 代码**
+- `backend/scripts/shadow_benchmark.py`：`HISTORY_KEYS` / `history_record` / `history_records` /
+  `append_history`（按 `(day,days)` 去重）/ `shadow_reports` / CLI `--append-history`。
+- `backend/scripts/audit_production.py`：`equity_gap_days` / `equity_gap_warnings`（连续段按交易日历
+  相邻位置判，≥2 天才报）、`equity_coverage` / `equity_coverage_warnings`（从首行日起 `recorded/expected`，
+  <80% 且样本 ≥5 天时报）、`load_equity_trading_dates`、`collect_warnings(trading_dates=...)`。
+- `backend/job_defs.py`：`_equity_maturity_line`、`_shadow_history_append`、`_shadow_fresh_line`、
+  `_daily_report_text(..., maturity_line="")`、`SHADOW_HISTORY_PATH`。
+
+**82.3 真机读数**（2026-11-17）：`净值已记录 21 个交易日（60 日窗口还差 39 天）`；影子近 20 日
+超额 +1.09pp、近 60 日 n/a（20/60）；历史文件首跑写 2 条、同日重跑 0 条；体检缺口 0、覆盖率 1.00。
+
+**82.4 为什么加覆盖率**：缺口按「连续 ≥2 天」判，隔天落库每段都只有 1 天，永远不响。覆盖率按总量
+判，补上这条缝；两条同时满足时各报一条，不互相掩盖。
+
+**82.5 测试**：`test_shadow_benchmark_history`(36) + `test_audit_equity_gaps`(32) +
+`test_audit_equity_coverage`(16) + `test_job_defs_maturity`(18) = 102 例；连同既有 audit/job_defs
+套件共 216 例本地 OK（容器全量留到 test 相位）。
+
+**82.6 踩坑**：`patch.dict(sys.modules, …)` 不改变包属性，假模块要同时 `patch.object(backend.scripts, …)`；
+「没有某入口」的假模块用子类置 `None`，不要 `del`；测试夹具日期必须跟交易日历走。
+
+**82.7 下一轮**：拿 `shadow_history.jsonl` 画「现金 vs 篮子」逐日曲线；60 日窗口够数那天复核
+`n/a → 数字` 的文案切换。
+

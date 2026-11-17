@@ -9943,3 +9943,44 @@ JSON 里的完整告警列表（真机）：
 - 拿 `shadow_history.jsonl` 做「现金 vs 篮子」的逐日曲线，判断「闸门该不该被行情软化」（现在只有两个窗口的两个点）。
 - 若权益缺口真的出现，顺手加「自动补记当天权益」（从 `account_summary` 推）。
 
+
+### 23.1 落地内容（commit `b3a054d`）
+
+| 件 | 文件 | 说明 |
+|---|---|---|
+| 影子历史留痕 | `backend/scripts/shadow_benchmark.py` | `HISTORY_KEYS`（八键）、`history_record()`、`history_records()`、`append_history()`（mkdir / 按 `(day,days)` 去重 / 坏行跳过 / 单次写 / 返回条数）、`shadow_reports()`（`shadow_lines` 的「只要报告」版）、CLI `--append-history PATH` |
+| 缺口检测 | `backend/scripts/audit_production.py` | `EQUITY_GAP_MIN_DAYS=2`、`equity_gap_days()`、`equity_gap_warnings()`；连续段按**交易日历相邻位置**判（周五+下周一都缺算一段 2 天），多段只报最长段、天数写总和 |
+| 覆盖率检测 | `backend/scripts/audit_production.py` | `EQUITY_COVERAGE_MIN_RATIO=0.80`、`EQUITY_COVERAGE_MIN_DAYS=5`、`equity_coverage()`、`equity_coverage_warnings()`；并进 `collect_warnings`，顺序 **既有 → 影子覆盖 → 影子超额 → 缺口 → 净值覆盖率 → 净值行数/停更** |
+| 抬头成熟度 | `backend/job_defs.py` | `_equity_maturity_line()`、`SHADOW_HISTORY_PATH="data/shadow_history.jsonl"`、`_shadow_history_append()`、`_shadow_fresh_line()`（一次算完两窗口，既渲染又留痕）、`_daily_report_text(..., maturity_line="")` |
+| 测试 | 4 个新文件 | `test_shadow_benchmark_history.py`（36）、`test_audit_equity_gaps.py`（32）、`test_audit_equity_coverage.py`（16）、`test_job_defs_maturity.py`（18） |
+
+**为什么要覆盖率这一条**：缺口规则是「连续段 ≥ 2 天」，而「隔天落库」每个缺口都只有 1 天，永远不触发 —— 这正是最容易长期不被发现的那种坏法。覆盖率按总量判（`recorded / expected`，从首行日起算，`expected ≥ 5` 才判），补上这条缝。
+
+### 23.2 真机验证（生产容器、冻结快照、只读 MySQL + 追加一个 JSONL）
+
+```
+抬头句   净值已记录 21 个交易日（60 日窗口还差 39 天）
+影子行   近20日 篮子-1.09%｜现行+0.00%｜超额+1.09pp；近60日 篮子-7.46%｜现行 n/a（净值覆盖 20/60 天）
+历史     首次写 2 条、同日再跑写 0 条（去重生效），文件 2 行：
+         {'day':'2026-11-17','days':20,'strategy_ret':0.0,'basket_mean':-1.09,'excess':1.09,'covered':20,'required':20,'sufficient':true}
+         {'day':'2026-11-17','days':60,'strategy_ret':null,'excess':null,'covered':20,'required':60,'sufficient':false}
+体检     交易日历 20 天、覆盖率 20/20=1.00、缺口 0 条、覆盖率 0 条
+人为删两行  缺口 1 条（连续 2026-11-12 ~ 2026-11-13）、覆盖率 18/20=90% 不报（不重复开火）
+```
+
+`None` 落成 `null` 而不是 0：60 日窗口的 `strategy_ret` 是「没数据」，写成 0 会在历史里永久留下一个假的「这段没赚没亏」。
+
+### 23.3 踩坑
+
+1. **`sys.modules` 打桩对 `from backend.scripts import x as y` 无效**：`patch.dict(sys.modules, {...})` 只让 `import backend.scripts.x` 命中假模块，包属性仍是真模块。必须同时 `patch.object(backend.scripts, "shadow_benchmark", fake)`（`test_job_defs_shadow.py` 早就这么干，我第一版漏了）。
+2. **假模块要「没有某入口」时不能 `del instance.attr`**：方法在类上，`del` 抛 `AttributeError`。用子类把该属性置 `None`。
+3. **测试夹具的日期必须跟着交易日历走**：我按「连续自然日」造了 15 行，日历只有 15 个交易日（中间有周末）→ 覆盖率算出 11/15，测试假红。
+4. **缺口与覆盖率会同时开火**：删两行时缺口报、覆盖率不报（18/20=90%）；只有缺口够多（≥ 20% 缺失）才两条一起出。这是有意的「一个现象一条主告警」，不是重复。
+5. `audit_production --json` 有告警时 rc=1 是既有约定，新告警沿用。
+
+### 23.4 下一轮候选
+
+- 用 `shadow_history.jsonl` 做「现金 vs 篮子」的逐日曲线：现在只有两个窗口的两个点，看不出「超额是在扩大还是收敛」。
+- 若 60 日窗口够数（还差 39 个交易日），影子行会自己从 `n/a` 变成数字 —— 那天要复核「n/a → 数字」的文案切换是否别扭。
+- 覆盖率阈值 0.80 是拍的（现在 1.00）；等序列长到 60 天以上再回看是否需要调到 0.90。
+
