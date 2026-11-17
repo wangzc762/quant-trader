@@ -96,6 +96,11 @@ class DailyReportStatusTest(unittest.TestCase):
             # 执行层统计会读 signals 表；这些用例只关心状态口径，打桩成「当日
             # 没有决策记录」，既不多一行日报，也不让单测去碰真库。
             patch("backend.storage.list_signals", return_value=[]),
+            # 体检行与影子行都要读真库（Mongo/MySQL + 行情），本机没有库时会各等
+            # 5s DNS 超时；这里只关心「状态口径与正文结构」，两行都打桩成空串，
+            # 各自的正文行为由 test_job_defs_audit / test_job_defs_shadow 覆盖。
+            patch.object(job_defs, "_audit_line_for_report", return_value=""),
+            patch.object(job_defs, "_shadow_line_for_report", return_value=""),
         ]
         if due is not None:
             patches.append(patch.object(job_defs, "_stage_due", side_effect=due))

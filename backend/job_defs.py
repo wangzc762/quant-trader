@@ -1401,13 +1401,152 @@ def _audit_line_for_report(day: str, *, days: int = 7) -> str:
         return ""
 
 
+# ── 日报：影子对比（不空仓的等价被动篮子同期收益） ──────────────────────────
+#
+# 生产已连续空仓 58 个交易日，日报正文每天都长成「今天筛了 N 只、可执行 0 天」——
+# 「一直空仓」和「一直在做」在文本上一模一样，于是「这套机器值不值得维护」永远
+# 只能靠感觉回答。影子对比把「如果当时按等价被动篮子持仓」的同期收益并排写进
+# 日报，这个比较每天可见。
+#
+# 计算本身在 ``backend.scripts.shadow_benchmark``（由并行的另一个模块维护），
+# 本模块只负责「取一行文本 + 落盘缓存」。因此那个模块**只在函数体内惰性
+# import**：它会读行情数据，日报任务不该为一行文本多背一个启动依赖，也避免与
+# scripts 层形成循环 import；模块还没落地时，这里只是安静地少一行。
+
+#: 影子对比行的缓存文件（相对仓库根目录）。6 小时内复用，避免同一天两次日报
+#: 各算一遍 60 天回放。测试里 monkeypatch 这个常量到临时目录。
+SHADOW_CACHE_PATH = "data/shadow_report.json"
+
+
+def _shadow_cache_read(cache_hours: float) -> str:
+    """读影子对比缓存；缺失 / 过期 / 损坏 / ``line`` 为空一律返回 ``""``（未命中）。
+
+    Args:
+        cache_hours: 缓存有效期（小时）。``<= 0`` 表示永不命中。
+
+    Returns:
+        缓存里的那一行文本；未命中时为空串。
+    """
+    if cache_hours <= 0:
+        return ""
+    path = SHADOW_CACHE_PATH
+    try:
+        mtime = os.path.getmtime(path)
+        age_hours = (datetime.now(timezone.utc)
+                     - datetime.fromtimestamp(mtime, timezone.utc)
+                     ).total_seconds() / 3600.0
+        if max(0.0, age_hours) > cache_hours:
+            logger.debug("[日报] 影子对比缓存已过期（%.1f 小时 > %.1f 小时），重算",
+                         age_hours, cache_hours)
+            return ""
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except FileNotFoundError:
+        return ""
+    except Exception as exc:          # noqa: BLE001 - 缓存坏了只当未命中
+        logger.debug("[日报] 影子对比缓存不可读，按未命中处理: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    line = payload.get("line") if isinstance(payload, dict) else None
+    if not isinstance(line, str) or not line.strip():
+        logger.debug("[日报] 影子对比缓存里没有有效 line，按未命中处理")
+        return ""
+    return line
+
+
+def _shadow_cache_write(line: str) -> None:
+    """把影子对比行写入 :data:`SHADOW_CACHE_PATH`；失败只记 debug。"""
+    path = SHADOW_CACHE_PATH
+    payload = {"line": line,
+               "saved_at": datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.write("\n")
+    except Exception as exc:          # noqa: BLE001 - 缓存写不进去不影响日报
+        logger.debug("[日报] 影子对比缓存写入失败（不影响日报）: %s: %s",
+                     type(exc).__name__, exc)
+
+
+def _shadow_source_line(days: int) -> str:
+    """惰性 import ``backend.scripts.shadow_benchmark`` 并取一行文本。
+
+    入口按 ``shadow_line(days=...)`` → ``build_line(days=...)`` 的顺序探测
+    （两个模块版本可能只有一个）；都没有、import 失败、调用抛异常、返回非
+    字符串或空白串，一律返回 ``""``。
+    """
+    try:
+        from backend.scripts import shadow_benchmark as sb
+    except Exception as exc:          # noqa: BLE001 - 模块缺席只是少一行
+        logger.debug("[日报] 影子对比模块不可用，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    entry = getattr(sb, "shadow_line", None)
+    if not callable(entry):
+        entry = getattr(sb, "build_line", None)
+    if not callable(entry):
+        logger.debug("[日报] 影子对比模块既无 shadow_line 也无 build_line，跳过该行")
+        return ""
+    try:
+        line = entry(days=days)
+    except Exception as exc:          # noqa: BLE001 - 旁路一行，失败就当没有
+        logger.debug("[日报] 影子对比取数失败，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    if not isinstance(line, str) or not line.strip():
+        logger.debug("[日报] 影子对比返回空行，跳过该行")
+        return ""
+    return line
+
+
+def _shadow_line_for_report(*, days: int = 60,
+                            cache_hours: float = 6.0) -> str:
+    """日报影子对比行：等价被动篮子的同期收益（只读旁路，绝不抛异常）。
+
+    先看缓存：``SHADOW_CACHE_PATH`` 存在、``mtime`` 在 ``cache_hours`` 内、且
+    里面的 ``line`` 是非空字符串，就直接返回它（**不重算**）。否则调
+    :func:`_shadow_source_line` 拿一行；拿到非空就写缓存再返回，拿到空就直接
+    返回 ``""`` 且不写缓存（避免把「今天算不出来」缓存成 6 小时的空白）。
+
+    不做网络请求、不写库、不调 LLM；除缓存外没有任何 IO，也不改变日报的
+    status/warnings。
+
+    Args:
+        days: 回看窗口（自然日），透传给 ``shadow_benchmark`` 的入口。
+        cache_hours: 缓存有效期（小时）；``0`` 表示永不命中、每次都重算。
+
+    Returns:
+        一行影子对比文本；数组件缺失 / 取数为空 / 任何异常时为空串。
+    """
+    try:
+        window = max(1, int(days))
+    except (TypeError, ValueError):
+        window = 60
+    try:
+        hours = float(cache_hours)
+    except (TypeError, ValueError):
+        hours = 6.0
+    cached = _shadow_cache_read(hours)
+    if cached:
+        return cached
+    line = _shadow_source_line(window)
+    if not line:
+        return ""
+    _shadow_cache_write(line)
+    return line
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
-                       audit_line: str = "") -> str:
+                       audit_line: str = "",
+                       shadow_line: str = "") -> str:
     """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算
-    + 账户体检 + 执行层统计。
+    + 账户体检 + 影子对比 + 执行层统计。
 
     正文落到 ``summary["report_text"]``，是任务中心展开运行记录时人会读的那段
     字符串；同一份数字仍分别挂在 ``summary`` 的 ``missing`` / ``failed`` /
@@ -1418,6 +1557,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
 
     ``audit_line`` 同理：为空时输出与改动前逐字节相同；非空时插在预算行之后、
     执行层统计行之前（顺序：新闻 → 预算 → 体检 → 执行层）。
+
+    ``shadow_line`` 也走可选参数：为空时输出与改动前逐字节相同；非空时插在
+    体检行之后、执行层统计行之前（顺序：新闻 → 预算 → 体检 → 影子 → 执行层）。
+    它是「如果当时按等价被动篮子持仓」的同期收益，与体检行并排看才有意义。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -1439,6 +1582,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(budget_text))
     if audit_line:
         lines.append(str(audit_line))
+    if shadow_line:
+        lines.append(str(shadow_line))
     if exec_stats:
         try:
             from backend.engine.exec_metrics import format_exec_line
@@ -1576,7 +1721,8 @@ def _job_daily_report(ctx):
     report_text = _daily_report_text(today, trading_day, by_job,
                                      missing, failed, news_text,
                                      budget_text, exec_stats,
-                                     audit_line=_audit_line_for_report(today))
+                                     audit_line=_audit_line_for_report(today),
+                                     shadow_line=_shadow_line_for_report())
 
     return JobResult(
         status=status,

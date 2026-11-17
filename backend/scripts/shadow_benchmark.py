@@ -1,0 +1,705 @@
+"""影子基准：现行规则 vs 等价被动篮子的同期收益。
+
+为什么需要这个影子比较：现行规则可能长期 100% 空仓，而日报里的「空仓」和
+「没在做事」看起来一模一样；用户无法回答「这段空仓到底躲过了下跌，还是错过
+了上涨」。本模块用同一窗口、同一笔资金、同一套成本，把「如果当时买一个等价
+被动篮子」的收益并排算出来，让空仓的机会成本每天都有一个可复核的数字。
+
+所有行情和账本读取都集中在 ``load_*`` 函数里；下面的纯函数不碰数据库、不碰
+网络，单测可以直接注入数据。脚本只读，不下单、不写库。
+
+用法示例::
+
+    python -m backend.scripts.shadow_benchmark --json
+    python -m backend.scripts.shadow_benchmark --days 58 --out data/shadow.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+from datetime import date, datetime, timedelta
+from typing import Callable, Iterable, Sequence
+
+from backend.scripts.basket_replay import simulate
+
+DEFAULT_SEEDS = (101, 102, 103, 104, 105)
+DEFAULT_INVEST = 0.65
+DEFAULT_DAYS = 60
+DEFAULT_CASH = 5600.0
+
+#: 池文件缺省路径（服务器上是 /app/data/pool_777.txt）。
+DEFAULT_POOL = "/app/data/pool_777.txt"
+#: 每次抽签抽几只。
+PICK = 5
+#: 每手股数。
+DEFAULT_LOT = 100
+#: 佣金、最低佣金、滑点，与现行规则的回放口径保持一致。
+DEFAULT_COST_BPS = 3.0
+DEFAULT_COMMISSION_MIN = 5.0
+DEFAULT_SLIPPAGE_BPS = 10.0
+#: 账本历史最多取多少行；60 个交易日只需要其中一小段。
+EQUITY_HISTORY_DAYS = 400
+#: 找交易日历时向前回看的自然日数（至少覆盖 days 的两倍）。
+CALENDAR_LOOKBACK_DAYS = 400
+
+
+class _ParamError(Exception):
+    """命令行参数对应的文件/输入错误，``main`` 翻成 rc 2。"""
+
+
+class _DataError(Exception):
+    """行情或账本不足以确定窗口，``main`` 翻成 rc 1。"""
+
+
+def _finite(value: object) -> float | None:
+    """把值归一成有限 float；None、布尔、非数值、NaN/Inf 都返回 None。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _round2(value: object) -> float | None:
+    """四舍五入到两位小数，并把 ``-0.0`` 归一成 ``0.0``。"""
+    number = _finite(value)
+    if number is None:
+        return None
+    rounded = round(number, 2)
+    return 0.0 if rounded == 0 else rounded
+
+
+def _date_key(value: object) -> str:
+    """把 date/datetime/字符串归一成 ``YYYY-MM-DD``。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip() if value is not None else ""
+    return text[:10] if len(text) >= 10 else text
+
+
+def window_dates(rows: Iterable[str], days: int) -> list[str]:
+    """取交易日列表的最后 ``days`` 个。
+
+    参数:
+        rows: 升序交易日字符串；允许为空。
+        days: 需要保留的交易日数；``<= 0`` 或非法时返回空列表。
+
+    返回:
+        最后 ``days`` 个交易日；不足 ``days`` 时返回全部。
+    """
+    if not rows:
+        return []
+    try:
+        count = int(days)
+    except (TypeError, ValueError):
+        return []
+    if count <= 0:
+        return []
+    return [str(day) for day in list(rows)[-count:]]
+
+
+def _equity_value(row: object) -> float | None:
+    """从一行 ``get_daily_equity`` 里取 ``total_assets``。"""
+    if not isinstance(row, dict):
+        return None
+    return _finite(row.get("total_assets"))
+
+
+def strategy_return(rows: Sequence[dict]) -> tuple[float, str]:
+    """用账本首尾 ``total_assets`` 算现行规则的区间收益（百分数）。
+
+    现行规则长期 100% 空仓，账本快照仍是判断「这段时间到底赚没赚」最直接的
+    依据；没有两行可用快照时按现金处理，收益记 0.0。
+
+    参数:
+        rows: ``get_daily_equity`` 形状的升序记录。
+
+    返回:
+        ``(收益百分数, 来源)``；来源为 ``"equity-history"`` 或 ``"cash-only"``。
+    """
+    if not isinstance(rows, (list, tuple)) or len(rows) < 2:
+        return 0.0, "cash-only"
+    first = _equity_value(rows[0])
+    last = _equity_value(rows[-1])
+    if first is None or last is None or first == 0:
+        return 0.0, "cash-only"
+    rounded = _round2((last / first - 1.0) * 100.0)
+    if rounded is None:
+        return 0.0, "cash-only"
+    return rounded, "equity-history"
+
+
+def basket_stats(results: Iterable[dict | None]) -> dict:
+    """汇总一批 ``simulate`` 结果，坏项直接忽略。
+
+    参数:
+        results: ``simulate`` 返回的 dict，允许混入 ``None`` 或残缺项。
+
+    返回:
+        ``{"n", "mean", "min", "max", "per_basket"}``；没有有效项时统计量为
+        ``None``，``per_basket`` 为空列表。
+    """
+    cleaned: list[tuple[float, float]] = []
+    for result in results or []:
+        if not isinstance(result, dict):
+            continue
+        ret = _finite(result.get("ret"))
+        if ret is None:
+            continue
+        drawdown = _finite(result.get("dd"))
+        cleaned.append((ret, 0.0 if drawdown is None else drawdown))
+    if not cleaned:
+        return {
+            "n": 0,
+            "mean": None,
+            "min": None,
+            "max": None,
+            "per_basket": [],
+        }
+    rets = [ret for ret, _ in cleaned]
+    return {
+        "n": len(cleaned),
+        "mean": _round2(sum(rets) / len(rets)),
+        "min": _round2(min(rets)),
+        "max": _round2(max(rets)),
+        "per_basket": [
+            {"ret": _round2(ret), "dd": _round2(drawdown)}
+            for ret, drawdown in cleaned
+        ],
+    }
+
+
+def build_report(
+    *,
+    start: str,
+    end: str,
+    strategy_ret: float,
+    strategy_source: str,
+    basket: dict,
+    invest: float,
+    seeds: Sequence[int],
+) -> dict:
+    """组装影子报告；键集合固定，方便 ``--json`` 稳定输出。
+
+    参数:
+        start: 窗口首个交易日。
+        end: 窗口最后一个交易日。
+        strategy_ret: 现行规则区间收益（百分数）。
+        strategy_source: ``"equity-history"`` 或 ``"cash-only"``。
+        basket: :func:`basket_stats` 的返回；也接受原始结果列表。
+        invest: 仓位比例（0, 1]。
+        seeds: 本次使用的随机种子。
+
+    返回:
+        固定 11 个键的报告 dict；``basket_mean`` 为空时 ``excess`` 也为空。
+    """
+    stats = basket if isinstance(basket, dict) else basket_stats(basket)
+    mean = _finite(stats.get("mean"))
+    minimum = _finite(stats.get("min"))
+    maximum = _finite(stats.get("max"))
+    if mean is None:
+        minimum = None
+        maximum = None
+    try:
+        n_baskets = int(stats.get("n", 0))
+    except (TypeError, ValueError):
+        n_baskets = 0
+    strategy_raw = _finite(strategy_ret)
+    if strategy_raw is None:
+        strategy_raw = 0.0
+    strategy = _round2(strategy_raw)
+    # 超额按调用方给的原始收益算，避免先把策略收益四舍五入再相减产生 0.01 偏差。
+    excess = None if mean is None else _round2(strategy_raw - mean)
+    invest_value = _finite(invest)
+    if invest_value is None:
+        invest_value = DEFAULT_INVEST
+    seed_values: list[int] = []
+    for seed in seeds or []:
+        try:
+            seed_values.append(int(seed))
+        except (TypeError, ValueError):
+            seed_values.append(seed)  # type: ignore[arg-type]
+    return {
+        "start": str(start),
+        "end": str(end),
+        "strategy_ret": strategy,
+        "strategy_source": str(strategy_source),
+        "basket_mean": mean,
+        "basket_min": minimum,
+        "basket_max": maximum,
+        "n_baskets": n_baskets,
+        "invest": invest_value,
+        "seeds": seed_values,
+        "excess": excess,
+    }
+
+
+def format_line(report: dict) -> str:
+    """把报告渲染成日报里的一行中文；数据不足时返回空串。
+
+    参数:
+        report: :func:`build_report` 的返回，并额外带 ``days``（交易日数）。
+
+    返回:
+        严格格式的一行文本；``basket_mean``/``excess`` 或 ``days`` 缺失时为空串。
+    """
+    if not isinstance(report, dict):
+        return ""
+    mean = _finite(report.get("basket_mean"))
+    excess = _finite(report.get("excess"))
+    strategy = _finite(report.get("strategy_ret"))
+    invest = _finite(report.get("invest"))
+    seed_values = report.get("seeds")
+    days = report.get("days")
+    n_baskets = report.get("n_baskets")
+    if mean is None or excess is None:
+        return ""
+    if days is None or strategy is None or invest is None or n_baskets is None:
+        return ""
+    if not isinstance(seed_values, (list, tuple)) or not seed_values:
+        return ""
+    try:
+        day_count = int(days)
+        basket_count = int(n_baskets)
+    except (TypeError, ValueError):
+        return ""
+    if day_count < 0 or basket_count < 0:
+        return ""
+    return (
+        f"影子：近{day_count}交易日 被动篮子{mean:+.1f}%（{basket_count}只×"
+        f"{len(seed_values)}次抽签/{invest:.0%}仓位）｜现行规则{strategy:+.1f}%"
+        f"｜超额{excess:+.1f}pp"
+    )
+
+
+# ── 数据接入（只有这里碰文件/数据库/行情） ────────────────────────────────
+
+def load_pool(path: str) -> list[str]:
+    """读代码清单（一行一个，支持 # 注释与 ``code,...`` CSV 行）。"""
+    from backend.scripts.basket_replay import _read_codes
+
+    return _read_codes(path)
+
+
+def load_trading_dates(start: str, end: str) -> list[str]:
+    """用现有回放的交易日历（IDX000300）取 ``[start, end]`` 的交易日。"""
+    from backend.scripts.basket_replay import _load_calendar
+
+    return _load_calendar(start, end)
+
+
+def load_prices(codes: list[str], start: str, end: str) -> dict[str, list[float]] | None:
+    """读若干代码的收盘价，按窗口交易日对齐成等长列表。
+
+    列表里用 ``0.0`` 表示当天没有价格（停牌/缺数据）；``simulate`` 会忽略
+    非正价格并沿用前值，因此不会把停牌误当成跌到 0。
+    """
+    from backend.scripts.basket_replay import _load_calendar, _load_prices
+
+    raw = _load_prices(list(codes), start, end)
+    calendar = _load_calendar(start, end)
+    days = [day for day in calendar if start <= day <= end]
+    if not days:
+        days = sorted({
+            day
+            for series in raw.values()
+            for day in series
+            if start <= day <= end
+        })
+    if not days:
+        return None
+    return {
+        str(code): [series.get(day, 0.0) for day in days]
+        for code, series in raw.items()
+    }
+
+
+def load_equity(days: int) -> list[dict]:
+    """读账本每日权益快照（升序）；模块级可 mock，单测不连库。"""
+    from backend import mysql_db
+
+    return mysql_db.get_daily_equity(days)
+
+
+# ── 组合计算 ──────────────────────────────────────────────────────────────
+
+def _monthly_rebalance(dates: list[str]) -> list[str]:
+    """按月再平衡的日期（首月只建仓）；复用回放模块的同一口径。"""
+    from backend.scripts.basket_replay import _monthly_first_days
+
+    return _monthly_first_days(dates)
+
+
+def _normalise_prices(
+    raw: object, dates: list[str]
+) -> dict[str, dict[str, float]]:
+    """把 ``load_prices`` 的列表/字典两种形状统一成 ``code -> {date: price}``。"""
+    result: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return result
+    allowed = set(dates)
+    for code, series in raw.items():
+        mapping: dict[str, float] = {}
+        if isinstance(series, dict):
+            pairs: Iterable[tuple[object, object]] = series.items()
+        elif isinstance(series, (list, tuple)):
+            pairs = zip(dates, series)
+        else:
+            continue
+        for day, value in pairs:
+            key = _date_key(day)
+            price = _finite(value)
+            if key in allowed and price is not None and price > 0:
+                mapping[key] = price
+        if mapping:
+            result[str(code)] = mapping
+    return result
+
+
+def _row_date(row: object) -> str:
+    """取账本行的 ``record_date``，非 dict 返回空串。"""
+    if not isinstance(row, dict):
+        return ""
+    return _date_key(row.get("record_date"))
+
+
+def _resolve_baskets(
+    codes_files: Sequence[str] | None,
+    pool: str,
+    seeds: Sequence[int],
+) -> list[tuple[str, list[str]]]:
+    """确定要回放的篮子：显式文件各算一只，否则按 seed 从池里抽 5 只。"""
+    if codes_files:
+        baskets: list[tuple[str, list[str]]] = []
+        for path in codes_files:
+            try:
+                codes = load_pool(path)
+            except Exception as exc:  # noqa: BLE001 - 文件问题统一翻成 rc 2
+                raise _ParamError(f"读不了代码清单 {path}：{exc}") from None
+            if not codes:
+                raise _ParamError(f"代码清单为空：{path}")
+            baskets.append((str(path), list(codes)))
+        return baskets
+    try:
+        pool_codes = load_pool(pool)
+    except Exception as exc:  # noqa: BLE001 - 池文件缺失/损坏统一翻成 rc 2
+        raise _ParamError(f"读不了池文件 {pool}：{exc}") from None
+    if not pool_codes:
+        raise _ParamError(f"池文件为空：{pool}")
+    if len(pool_codes) < PICK:
+        raise _ParamError(
+            f"池文件只有 {len(pool_codes)} 只，抽 {PICK} 只至少要 {PICK} 只：{pool}"
+        )
+    baskets = []
+    ordered = sorted(pool_codes)
+    for seed in seeds:
+        picked = random.Random(int(seed)).sample(ordered, PICK)
+        baskets.append((f"seed={seed}", picked))
+    return baskets
+
+
+def _compute(
+    *,
+    codes_files: Sequence[str] | None = None,
+    pool: str = DEFAULT_POOL,
+    seeds: Sequence[int] = DEFAULT_SEEDS,
+    invest: float = DEFAULT_INVEST,
+    days: int = DEFAULT_DAYS,
+    cash: float = DEFAULT_CASH,
+    lot: int = DEFAULT_LOT,
+    cost_bps: float = DEFAULT_COST_BPS,
+    commission_min: float = DEFAULT_COMMISSION_MIN,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    monthly: bool = True,
+    today: date | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> dict:
+    """跑一次影子比较，返回报告（含 ``days``/``errors`` 两个运行期键）。
+
+    这个函数会调用 ``load_*`` 和 ``simulate``，不是纯函数；纯函数只有
+    ``window_dates`` / ``strategy_return`` / ``basket_stats`` /
+    ``build_report`` / ``format_line``。
+    """
+    count = max(1, int(days))
+    current = today or date.today()
+    lookback = max(CALENDAR_LOOKBACK_DAYS, count * 2 + 30)
+    end_hint = current.isoformat()
+    start_hint = (current - timedelta(days=lookback)).isoformat()
+
+    # 先解析篮子文件：池文件不存在属于参数错误（rc 2），应在任何行情/账本
+    # 访问之前失败，这样离线环境下也能得到确定的参数错误。
+    baskets = _resolve_baskets(codes_files, pool, seeds)
+
+    try:
+        trading_days = load_trading_dates(start_hint, end_hint)
+    except Exception as exc:  # noqa: BLE001 - 数据层失败统一翻成 rc 1
+        raise _DataError(f"读交易日历失败：{exc}") from None
+    window = window_dates(trading_days, count)
+    if not window:
+        raise _DataError("交易日历为空，无法确定影子窗口")
+    start, end = window[0], window[-1]
+
+    try:
+        equity_rows = load_equity(EQUITY_HISTORY_DAYS)
+    except Exception:  # noqa: BLE001 - 账本读不到时按现金 0% 处理
+        equity_rows = []
+    if not isinstance(equity_rows, (list, tuple)):
+        equity_rows = []
+    window_rows = [
+        row for row in equity_rows
+        if start <= _row_date(row) <= end
+    ]
+    strategy_ret, strategy_source = strategy_return(window_rows)
+
+    all_codes = sorted({code for _, codes in baskets for code in codes})
+    try:
+        raw_prices = load_prices(all_codes, start, end)
+    except Exception as exc:  # noqa: BLE001 - 单批价格失败只让篮子全跳过
+        if warn is not None:
+            warn(f"读价格失败，本次篮子全部跳过：{type(exc).__name__}: {exc}")
+        raw_prices = None
+    price_maps = _normalise_prices(raw_prices, window)
+
+    rebalance = _monthly_rebalance(window) if monthly else []
+    results: list[dict] = []
+    errors = 0
+    for label, codes in baskets:
+        missing = [code for code in codes if code not in price_maps]
+        if missing:
+            errors += 1
+            if warn is not None:
+                warn(f"跳过篮子 {label}：缺少价格 {','.join(missing)}")
+            continue
+        subset = {code: price_maps[code] for code in codes}
+        try:
+            result = simulate(
+                subset,
+                window,
+                cash,
+                lot=lot,
+                rebalance=rebalance,
+                cost_bps=cost_bps,
+                slippage_bps=slippage_bps,
+                commission_min=commission_min,
+                invest=invest,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单只篮子失败不影响其他篮子
+            errors += 1
+            if warn is not None:
+                warn(f"跳过篮子 {label}：{type(exc).__name__}: {exc}")
+            continue
+        if not isinstance(result, dict):
+            errors += 1
+            if warn is not None:
+                warn(f"跳过篮子 {label}：simulate 返回了非 dict")
+            continue
+        results.append(result)
+
+    stats = basket_stats(results)
+    report = build_report(
+        start=start,
+        end=end,
+        strategy_ret=strategy_ret,
+        strategy_source=strategy_source,
+        basket=stats,
+        invest=invest,
+        seeds=seeds,
+    )
+    report["days"] = len(window)
+    report["errors"] = errors
+    return report
+
+
+def shadow_line(days: int = DEFAULT_DAYS) -> str:
+    """日报调用的静默入口：返回一行影子文本，失败时返回空串且绝不抛异常。
+
+    不打印任何内容、不写文件；行情/账本读取仍只发生在 ``load_*`` 内。
+    """
+    try:
+        count = max(1, int(days))
+    except (TypeError, ValueError):
+        count = DEFAULT_DAYS
+    try:
+        return format_line(_compute(days=count))
+    except Exception:  # noqa: BLE001 - 日报旁路一行，失败就当没有
+        return ""
+
+
+#: 兼容旧入口名（job_defs 会按 ``shadow_line`` → ``build_line`` 探测）。
+build_line = shadow_line
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行解析器（单独暴露给单测）。"""
+    parser = argparse.ArgumentParser(
+        prog="shadow_benchmark",
+        description="现行规则 vs 等价被动篮子的同期收益（只读影子比较）。",
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--codes-file",
+        action="append",
+        metavar="PATH",
+        help="显式篮子文件，可重复；与 --pool 二选一",
+    )
+    source.add_argument(
+        "--pool",
+        default=DEFAULT_POOL,
+        metavar="PATH",
+        help=f"代码池文件，默认 {DEFAULT_POOL}",
+    )
+    parser.add_argument(
+        "--seeds",
+        default=",".join(str(seed) for seed in DEFAULT_SEEDS),
+        help="逗号分隔的随机种子，默认 101,102,103,104,105",
+    )
+    parser.add_argument("--invest", type=float, default=DEFAULT_INVEST,
+                        help=f"仓位比例，默认 {DEFAULT_INVEST}")
+    parser.add_argument("--days", type=int, default=DEFAULT_DAYS,
+                        help=f"回看的交易日数，默认 {DEFAULT_DAYS}")
+    parser.add_argument("--cash", type=float, default=DEFAULT_CASH,
+                        help=f"初始现金，默认 {DEFAULT_CASH:.0f}")
+    parser.add_argument("--lot", type=int, default=DEFAULT_LOT,
+                        help=f"每手股数，默认 {DEFAULT_LOT}")
+    parser.add_argument("--cost-bps", type=float, default=DEFAULT_COST_BPS,
+                        help=f"佣金 bps（双边），默认 {DEFAULT_COST_BPS}")
+    parser.add_argument("--commission-min", type=float,
+                        default=DEFAULT_COMMISSION_MIN,
+                        help=f"每笔最低佣金，默认 {DEFAULT_COMMISSION_MIN:.0f}")
+    parser.add_argument("--slippage-bps", type=float,
+                        default=DEFAULT_SLIPPAGE_BPS,
+                        help=f"滑点 bps，默认 {DEFAULT_SLIPPAGE_BPS}")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--monthly", dest="monthly", action="store_true",
+                      default=True, help="按月再平衡（默认）")
+    mode.add_argument("--once", dest="monthly", action="store_false",
+                      help="只在首日建仓，之后不再平衡")
+    parser.add_argument("--json", action="store_true",
+                        help="输出确定性的 JSON（sort_keys）")
+    parser.add_argument("--out", metavar="PATH", default=None,
+                        help="把同一份输出写入文件（--dry-run 时不写）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只计算并打印，不写 --out 文件")
+    return parser
+
+
+def _parse_seeds(text: str) -> tuple[int, ...]:
+    """解析逗号分隔的整数种子；空项或非整数抛 ``ValueError``。"""
+    parts = [part.strip() for part in str(text).split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("--seeds 需要逗号分隔的整数，例如 101,102")
+    values: list[int] = []
+    for part in parts:
+        try:
+            values.append(int(part))
+        except ValueError:
+            raise ValueError(
+                f"--seeds 里的 {part!r} 不是整数，例如 101,102"
+            ) from None
+    return tuple(values)
+
+
+def _validated_seeds(parser: argparse.ArgumentParser, text: str) -> tuple[int, ...]:
+    """解析种子，失败时走 ``parser.error``（rc 2）。"""
+    try:
+        return _parse_seeds(text)
+    except ValueError as exc:
+        parser.error(str(exc))
+        raise AssertionError("parser.error 不会返回") from None
+
+
+def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """校验数值参数；非法值一律 ``parser.error``（rc 2）。"""
+    if not (0.0 < args.invest <= 1.0):
+        parser.error("--invest 必须在 (0, 1] 之间")
+    if args.days <= 0:
+        parser.error("--days 必须是正整数")
+    if not math.isfinite(args.cash) or args.cash <= 0:
+        parser.error("--cash 必须大于 0")
+    if args.lot <= 0:
+        parser.error("--lot 必须是正整数")
+    for name in ("cost_bps", "commission_min", "slippage_bps"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} 不能为负")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """命令行入口。
+
+    参数:
+        argv: 参数列表；``None`` 时读 ``sys.argv[1:]``。
+
+    返回:
+        ``0`` 成功；``2`` 参数/池文件错误；``1`` 数据不足或输出失败。
+    """
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+        seeds = _validated_seeds(parser, args.seeds)
+        _validate_args(parser, args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 0
+
+    try:
+        report = _compute(
+            codes_files=args.codes_file,
+            pool=args.pool,
+            seeds=seeds,
+            invest=args.invest,
+            days=args.days,
+            cash=args.cash,
+            lot=args.lot,
+            cost_bps=args.cost_bps,
+            commission_min=args.commission_min,
+            slippage_bps=args.slippage_bps,
+            monthly=args.monthly,
+            warn=lambda message: print(f"影子基准：{message}", file=sys.stderr),
+        )
+    except _ParamError as exc:
+        print(f"影子基准：{exc}", file=sys.stderr)
+        return 2
+    except _DataError as exc:
+        print(f"影子基准：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - CLI 最外层兜底，避免堆栈噪声
+        print(f"影子基准：运行失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        try:
+            text = json.dumps(
+                report, ensure_ascii=False, sort_keys=True, allow_nan=False
+            ) + "\n"
+        except (TypeError, ValueError) as exc:
+            print(f"影子基准：JSON 序列化失败：{exc}", file=sys.stderr)
+            return 1
+    else:
+        line = format_line(report)
+        text = line + "\n" if line else ""
+
+    if text:
+        sys.stdout.write(text)
+    if args.out and not args.dry_run:
+        try:
+            with open(args.out, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+        except OSError as exc:
+            print(f"影子基准：写不了 {args.out}：{exc}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
