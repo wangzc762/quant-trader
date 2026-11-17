@@ -9543,3 +9543,43 @@ audit_line = "体检：近7天 可执行0天（只看买得起4天）｜持仓0�
 2. 账号净值历史只有 21 行（2026-10-20 起），且全是现金 —— 影子比较里「现行规则」一侧的信息量太低。下一轮应补「策略净值序列」的持久化（`account_equity_history` 已有表，只需确认每日任务在跑），否则影子行会被现金的 0% 长期压住。
 3. 防御档 p90 是 26 天、最长 61 天 → 若未来出现 >90 天的防御段，应提一条「档位长期不变」的告警，而不是改规则。
 
+
+## 第 16 轮 optimize：影子基准上线 —— 日报开始每天回答「不空仓会怎样」
+
+### 16.7 交付（commit `12c5917` + `d4c5a1e`）
+
+- `backend/scripts/shadow_benchmark.py`（705 行）+ `backend/tests/test_shadow_benchmark.py`（36 例）：`window_dates`、`strategy_return`、`basket_stats`、`build_report`、`format_line`、`shadow_line`（静默入口，失败返回空串）、CLI（`--codes-file/--pool/--seeds/--invest/--days/--cash/--cost-bps/--commission-min/--slippage-bps/--monthly|--once/--json/--out`）；所有取数集中在 `load_pool/load_trading_dates/load_prices/load_equity` 四个函数里，纯函数不碰外部依赖。
+- `backend/job_defs.py`：`_shadow_line_for_report(*, days=60, cache_hours=6.0)` + `_shadow_cache_read/_shadow_cache_write/_shadow_source_line`；`data/shadow_report.json` 缓存 6 小时；`_daily_report_text(..., shadow_line="")` 插在体检行之后、执行层之前；顶层不 import 该脚本。
+- 修 `backend/tests/test_daily_report.py` 的 helper：把 `_audit_line_for_report` 与 `_shadow_line_for_report` 打桩成空串，单测不再各等 5s DNS（227s → 114s）。
+
+### 16.8 真实读数（容器内、冻结快照、只读 MySQL/Mongo）
+
+```
+影子：近60交易日 被动篮子-7.5%（5只×5次抽签，区间-13.0%~-4.5%/65%仓位）｜现行规则+0.0%｜超额+7.5pp
+```
+
+| 项 | 值 |
+|---|---|
+| 窗口 | 2026-08-17 → 2026-11-16（60 个交易日） |
+| 被动篮子（种子 101–105，65% 仓位，月度再平衡，含 3bp+5 元最低+10bp） | 均值 **−7.46%**，区间 **−12.99% ~ −4.46%** |
+| 现行规则（全现金，`strategy_source="equity-history"`） | **0.00%** |
+| 超额 | **+7.46pp** |
+
+- 缓存有效：首次 0.69s，命中 0.000s；`data/shadow_report.json` 内容为 `{"line": ..., "saved_at": ...}`。
+- 日报正文实际拼装（容器内真跑）：`预算 → 体检 → 影子 → 执行层`，顺序与格式都对。
+
+### 16.9 两条必须记住的口径
+
+1. **窗口边缘很敏感**：同样 5 个种子，58 个交易日（起点 08-19）是 **−4.77%**，60 个交易日（起点 08-17）是 **−7.46%** —— 只差 2 天就差 2.7pp。所以这个数字只能读成「最近 60 个交易日」，不能当成「空仓以来的真实机会成本」；真正的问题是这段区间的起点恰好卡在一根大阴线前后。
+2. **5 只篮子的区间比均值更重要**：同一窗口 −13.0% ~ −4.5%，跨度 8.5pp。这正是前面几十轮反复验证的「5 个仓位的结果基本是运气」——把区间直接写进行里，是为了防止把均值当成稳定事实。
+
+### 16.10 本轮没有改任何交易逻辑
+
+只加观测量：没有动买入线、止损止盈、闸门、名额、仓位；`config.yaml` 与 Mongo `user_config` 均未改。影子行在 `shadow_benchmark` 不可用、篮子算不出、MySQL 无净值序列三种情况下都退化为空串（有 26 个用例覆盖）。
+
+### 16.11 下一轮（第 17 轮）优先级
+
+1. **策略侧净值序列太薄**：`account_equity_history` 只有 21 行（2026-10-20 起）、且全是现金 → 影子行的「现行规则」一栏永远是 0.00%，信息量低。先确认「每日净值落库」任务在跑；若没有，这是产品缺陷（用户看不到自己的净值曲线），比任何策略微调都重要。
+2. **把影子超额变成告警**：连续 N 个交易日跑输篮子 ≥5pp 时给一条 warning（`audit_production` 已有告警通道），让「机器不工作」不再依赖人去看数字。
+3. **窗口稳健性**：日报里并列 20 日 / 60 日两个窗口的影子超额，避免单窗口边缘效应误导。
+
