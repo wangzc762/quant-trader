@@ -11122,3 +11122,47 @@ bad_count: 0     # ^(FAIL|ERROR): 计数
 2. 深度额度 A/B/C 等用户定；不擅自改钱的上限。
 3. 归因攒够 5 个交易日 → 算深析 1/5/20 日超额。
 4. `deep_cost_report` 显示 2 位小数（清假精度口径债，需改 25 处期望 + golden）。
+
+## 第 42 轮 test（2026-11-17 19:05）—— 全量绿 + 真机日报九行
+
+### 42.1 容器全量（HEAD `0e44c25`，生产容器 `quant-scheduler`）
+```
+Ran 6343 tests in 190.733s
+OK (skipped=24)
+rc=0        # ^(FAIL|ERROR): 0
+```
+比第 39 轮的 6305 多 **38** 例 = 本轮新增（`test_job_defs_budget_periods` 28 + `test_scheduler_deep_skip_gate` 10）。**零红灯，本轮没为变绿改过任何断言**。
+
+增量模块定向：`test_job_defs_budget_periods + test_scheduler_deep_skip_gate + test_job_defs_budget_eta + test_job_defs_budget_cost` → `Ran 80 tests / OK / rc=0`。
+
+### 42.2 真机日报（`data/r42_report.py`，真实取数、`dry_run`）
+```
+01 2026-11-17 日报（交易日）
+02 净值已记录 21 个交易日（60 日窗口还差 39 天）
+03 已运行任务 13 个；无缺失阶段
+04 新闻研判质量（近 7 天）：运行 6 次，共 12 批，覆盖 87/90（96.7%），解析失败 0 批，调用失败 0 次，墙钟 p50 17.8s。
+05 深度分析预算：已用 2,699,284 / 600,000 token（剩余 0），今日 6 次调用｜≈11.17 元｜本周≈20.82 元、本月≈79.78 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次（今日深度分析已停止，其余候选只做快速分析）
+06 体检：近7天 可执行0天（只看买得起4天）｜持仓0只｜现金5582元
+07 为什么没买：防御档拦截 15 只候选（其中买得起 2 只）
+08 影子：近20日 篮子-1.09%（区间-2.31%~-0.19%/65%仓位）｜现行+0.00%｜超额+1.09pp；近60日 篮子-7.46%（区间-12.99%~-4.46%/65%仓位）｜现行 n/a（净值覆盖 20/60 天）｜超额 n/a
+09 执行层：决策 15 条，其他未成交 3 次
+```
+第 05 行四段齐全、顺序正确（今日 → 本周/本月 → 告警 → p90 结论）。这张表本身就是「钱去哪了」的答案：**本周 20.82 元、本月 79.78 元，换来 0 个可执行日、0 笔成交**。
+
+### 42.3 护栏接线（真机 `_apply_deep_skip_gate`，不是桩）
+```
+no holdings : {"skip": true,  "state": {"skip_deep": true,  "skip_reason": "候选既不满足大盘闸门，也买不起一手"}}
+with holdings: {"skip": false, "state": {"skip_deep": false, "skip_reason": ""}, "held": ["001283"]}
+RESULT: PASS
+```
+上一轮只能用 `inspect.getsource` 探针钉接线，这轮同一个函数已经在真机路径上跑通，且 `deep_state` 两个键都写对了。
+
+### 42.4 一个接口坑（留给以后写探针的人）
+`job_defs._job_daily_report(cfg)` 返回的是 **`JobResult`**（`status` / `summary` / `metrics` / `warnings`），**不是**字符串；正文在 `result.summary["report_text"]`。我先按字符串写了 `text.splitlines()`，直接 `AttributeError: 'JobResult' object has no attribute 'splitlines'`。
+
+### 42.5 下一轮优先级
+1. **「已停止」要和真实状态对齐**（小而准）：现在只要 `runs_left == 0` 就写「已停止」，但「余量为 0」仍可能剩一点额度够跑一次便宜调用。改成 **`runs_left == 0` 且 `allow is False`** 才写；`allow` 已在预算 dict 里（`deep_budget.allow()`），不需要新查询。预计改 3 行 + 4 个用例。
+2. 深度额度 A/B/C 仍待用户定（600k / 3M / 3M+前 2 名）。
+3. 归因攒够 5 个交易日 → 算深析 1/5/20 日超额。
+4. `deep_cost_report` 显示 2 位小数（清「假精度」口径债，需同步 25 处期望 + golden）。
+5. 周/月金额进「影子」那行？不做——两行各司其职，日报已经 9 行。
