@@ -3623,3 +3623,39 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 1. 日报把 token 换成**元**（用 `QT_PRICE_*` 或默认价），让成本每天可见；
 2. 打开 `deep_skip_when_no_executable` 后观察 5 个交易日：日志「省 N 次」与实际 token 差值；
 3. 若要降本，先测「深析前 2 名 vs 前 5 名」对信号质量的影响（用 `signals` 与后续 5 日收益对照）。
+
+## §89 深度分析：钱看得见了，票也认得了（2026-11-17，第 34–35 轮）
+
+### 89.1 一句话
+
+日报现在会写「今天深度分析花了 ≈10.66 元」，而且从今天起每条深度分析都会记下
+**是哪只票、模型给了什么方向与置信度** —— 后者是「深析到底值不值」的唯一前提。
+
+### 89.2 改了什么
+
+| 位置 | 内容 |
+|---|---|
+| `backend/engine/deep_budget.py` | 计价常量与 `QT_PRICE_*` 覆盖、`price_in_per_mtok()` / `price_out_per_mtok()` / `estimate_cost()` / `cost_of_spend()`；`spend_today()` 追加 `prompt_tokens` / `completion_tokens` / `cost`（**不加查询**） |
+| `backend/engine/analyst.py` | 纯函数 `_deep_record_extra()`；深析记录补 `code` / `instrument_type` / `decision_action` / `decision_confidence` |
+| `backend/job_defs.py` | `_cost_segment()` + `format_deep_budget` 插入金额段 + `_deep_budget_for_report` 探测计价器（缺失/异常只丢一段） |
+
+### 89.3 实测数字（真机、只读）
+
+- 单次深析：`estimate_cost(360172, 204923)` = **2.36 元**；
+- 今天 5 次：prompt 1,650,109 + completion 920,491 → **10.66 元**、2,570,600 token（限额 4.28×）；
+- 日报行：`… 今日 5 次调用｜≈10.66 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次`。
+
+### 89.4 三个容易踩的坑（都已写进代码注释/测试）
+
+1. `decision` 在记账点是 **dict**（`SignalProcessor.process_signal` 的返回），不是 `Signal`；
+   只写 `getattr` 在生产上永远拿 None。
+2. `str(Action.BUY)` == `"Action.BUY"`（3.12），枚举必须取 `.value`。
+3. `spend_today()` 的旧 5 键是硬契约（既有用例用整 dict 相等断言），新键只能追加；
+   计价器缺失时展示层必须与改动前逐字节相同。
+
+### 89.5 未做与下一步
+
+- 还没验证「深析有没有选股价值」：`code` 从今天才开始落库，需要攒 5 个交易日；
+- 日报只有当天成本，没有周/月累计；
+- `deep_cost_report.py` 尚未复用 `deep_budget.estimate_cost`（两边默认价一致，改价会漂）；
+- 日额度（600k）与「每天深析几只」仍等用户在 A/B/C 里选。

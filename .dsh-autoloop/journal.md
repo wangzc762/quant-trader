@@ -10720,3 +10720,72 @@ Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m0000
   超额，回答「深析有没有选股价值」；没有就砍到 2 次/天（配合 `deep_analyze_limit`）。
 - **日报成本预算**：把「本周花了多少、本月花了多少」也放一行（现在只有当天）。
 - **`deep_cost_report` 与日报口径统一**：两者应共用 `deep_budget` 的计价函数，避免各算一套。
+
+## 第 35 轮 optimize：钱看得见了，票也认得了
+
+### 35.1 两个 worker 的交付（合并 `a66299f`）
+
+**① `cost-in-yuan` · `backend/engine/deep_budget.py` +292/−31**
+- `DEFAULT_PRICE_IN_PER_MTOK = 2.0`、`DEFAULT_PRICE_OUT_PER_MTOK = 8.0`，
+  `QT_PRICE_IN_PER_MTOK` / `QT_PRICE_OUT_PER_MTOK` **每次调用现读**（import 期读会
+  在容器里踩「env 设得比 import 晚」的坑）；
+- `price_in_per_mtok()` / `price_out_per_mtok()`：脏值回落默认价；显式传参脏值按 0（与
+  `deep_cost_report` 同口径）；`bool` 一律非法（否则 `True` 会被当成 1 元/百万）；
+- `estimate_cost(prompt, completion, *, price_in=None, price_out=None) -> float`（元，两位小数）；
+- `spend_today()` 在原有 5 键之后追加 `prompt_tokens` / `completion_tokens` / `cost`，
+  `unavailable=True` 时三键为 `0/0/0.0`；**没有多发一次 Mongo 查询**（原投影里就有这两列，
+  遍历抽成 `_aggregate_docs()` 一趟出 5 个数，测试直接断言 `len(collection.calls) == 1`）；
+- `cost_of_spend(spend)`：按**当前**价格重算（调价后同一份账本要按新价算），永不抛。
+
+**② `deep-attribution` · `backend/engine/analyst.py` +96/−1**
+- 抽出纯函数 `_deep_record_extra(stock_code, instrument_type, decision) -> dict`，
+  两个调用点（成功路径的 `finally`、propagate/import 失败的兜底记录）；
+- 写 `code`（`.strip().upper()`）、`instrument_type`、`decision_action`（枚举取
+  `getattr(action, "value", action)` —— **不是** `str(Action.BUY)`，那在 3.12 上等于
+  `"Action.BUY"`）、`decision_confidence`（只认 int/float 且排除 bool，保留原精度）；
+- 取不到就不写键（`llm_usage.record` 会静默丢 None/空串，不能指望它兜底）。
+- **worker 发现的关键事实**：记账点手里的 `decision` 是 `SignalProcessor.process_signal`
+  返回的 **dict**，不是 `Signal` 对象（Signal 要到函数末尾才构造）——只写 `getattr`
+  在生产上永远拿 None。实现 dict/对象双路径 + 用例钉住。
+
+**③ 我的接线 · `backend/job_defs.py`**
+- 新增 `_cost_segment(value) -> str`：渲染 `｜≈10,123.45 元`；`None`/`bool`/负值/NaN/inf/
+  非数值 → 空串（展示路径「算不出来就不写」）；
+- `format_deep_budget` 在「正数用量」的两个分支里把金额段插在**告警之前**、
+  `eta_segment` 之前；`今日尚未使用` 分支不写 `≈0.00 元`（那是噪声）；
+- `_deep_budget_for_report` 用 `getattr(deep_budget, "cost_of_spend", None)` 探测，
+  缺失/异常只丢金额段 —— 老部署（没有计价器）输出与今天**逐字节相同**。
+
+### 35.2 真机读数（`data/r35_probe.py`，只读）
+
+```
+price in/out: 2.0 8.0
+estimate_cost(360172, 204923): 2.36
+spend_today: {'tokens': 2570600, 'calls': 5, 'failed': 0, 'unavailable': False,
+              'prompt_tokens': 1650109, 'completion_tokens': 920491, 'cost': 10.66}
+line: 深度分析预算：已用 2,570,600 / 600,000 token（剩余 0），今日 5 次调用｜≈10.66 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次
+extra(dict decision): {'code': '600519', 'instrument_type': 'stock',
+                       'decision_action': '买入', 'decision_confidence': 0.72}
+extra(no decision): {'code': 'SZ000001'}
+== 结果: PASS
+```
+
+五条验收判据全部满足：2.36 元 ✓、今日 10.66 元 ✓、日报行含金额且位置正确 ✓、
+归因键齐全且无决策时不写决策键 ✓、容器全量见 35.3。
+
+### 35.3 测试与容器
+
+- 本地合并跑：`Ran 248 tests / OK`（`test_deep_budget_cost` 41 + `test_deep_budget` 56 +
+  `test_deep_budget_reserve` 38 + `test_analyst_deep_attribution` 20 +
+  `test_job_defs_budget_cost` 11 + `test_job_defs_budget_eta` 26 +
+  `test_job_defs_shadow` / `test_job_defs_audit` + `test_suite_integrity`）。
+- 容器全量（66299f）：Ran 6227 tests in 180.612s / OK (skipped=24)、^(FAIL|ERROR): 0 行、rc=0（基线 6152 → 6227 = +75 例）。
+
+### 35.4 下一步（价值排序）
+
+1. **深析值不值**：`code` 从今天起才落库，攒 5 个交易日（≈25 次）后用 `bar_store` 算
+   深析后 1/5/20 日超额；若无优势，配合 `deep_analyze_limit` 砍到 2 次/天。
+2. **成本进日报的长期视图**：再补「本周 / 本月累计」一行（现在只有当天）。
+3. **口径统一**：让 `deep_cost_report` 直接复用 `deep_budget.estimate_cost`，
+   避免 CLI 与日报各算一套（今天两边的默认价一致，但改价时会漂）。
+4. 额度三选一（A/B/C）仍等用户决定；在那之前 `QT_DEEP_DAILY_TOKEN_BUDGET` 不动。
