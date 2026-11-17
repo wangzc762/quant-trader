@@ -3168,3 +3168,40 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 - `BacktestEngine.run(task_id)` 只接受 task_id，清单走 `config["universe"]`，`start_date`/`end_date` 也是配置键 —— 直接 `run(codes, start, end)` 会 `TypeError`。
 - PowerShell 的 `-replace` 参数是（pattern, replacement）两元，写多个会被当成 6 个元素报错；改文件一律用 write 工具。
 - 铁律仍然有效：长文档只用 write 工具或 `open(..., encoding="utf-8", newline="\n")` 追加，别用 PowerShell `>>`（会写成 UTF-16LE，把整份 md 弄成非法 UTF-8）。
+
+## §78 第 11 轮：闸门回填（H26）实现并判负 —— 「防御档不买」被数据证明是对的（2026-11-17）
+
+### 78.1 一句话
+给引擎加了「防御档拦掉名额后沿全序回填」的通道（默认关闭），45 段 A/B 实测**收益 −1.31pp、回撤 +1.54pp、胜率 26.7%**：在防御档买宽基/策略 ETF 是负期望。**生产连续 8 个防御日不买不是 bug，是策略在做对的事**；这条路封死，默认保持 `False`。
+
+### 78.2 代码（commit `183b8bc`）
+- `backend/engine/backtest.py`（+201）：顶层 `config["gate_backfill"]`（默认 False）；`_gate_position_scale` / `_gate_allows` 收敛闸门与回填的判定（`_apply_market_regime_gate` 改为调用、行为逐字节不变）；`_gate_backfill_picks`（全序扫描 + 闸门 + `_quota_allows` + 一手买得起）；`_decision_close_price`；四个计数器；`_gate_backfill_metrics` 键序 `enabled/requested_slots/added/skipped_quota/skipped_unaffordable`，只在开启时进 metrics。
+- `backend/scripts/backtest_walk_forward.py`（+127）：`--gate-backfill {on,off}`（默认 off 不落键）、记录末尾 `backfilled`（引擎没给合法 int 就整键不出现，0 是合法读数）、启动日志 `gate_backfill=on|off`。
+- 测试：`test_backtest_gate_backfill.py` 22 例 + `test_backtest_walk_forward_backfill.py` 27 例；`test_backtest_*.py` **1414 OK**、`test_suite_integrity` OK。
+
+### 78.3 读数（45 段、5600、离线冻结、tp35、intraday、闸门开、无档位折扣）
+| band | ret/段 | 中位 | dd | 成本/段 | 委托/段 | 回填只数 |
+|---|---|---|---|---|---|---|
+| A 现状 `r11_gate_base` | **+1.2987** | +0.91 | **5.779** | 79.08 | 7.69 | 0 |
+| B 只加回填 `r11_gate_bf` | **−0.0069** | −1.18 | 7.319 | 85.55 | 8.42 | 176 |
+| C 回填+放宽 0.45 `r11_gate_bf45` | +0.2789 | −2.10 | 7.832 | 90.13 | 8.89 | 226 |
+
+配对显著性（base 为基准）：B `−1.3056`，CI **[−2.3909, −0.3497]**，胜率 26.7%，p 0.065；C `−1.0198`，CI [−2.5071, +0.3601]，胜率 40.0%，p 0.871。
+
+### 78.4 为什么失败（机制，不是数据问题）
+回填每段补进 3.9–5.0 只，全部发生在防御档日子。它把「空仓」换成了「有仓位的负期望」：回撤 +1.5~2.1pp、成本 +6~11 元/段。第 10 轮探针只回答了「能不能买」（每天 39–41 只允许且一手买得起），本轮回答了「买了之后」：更差。与第 20 轮（档位调仓=巧合加杠杆）、第 23 轮（少名额=只降暴露）拼起来，指向同一个结论：**防御档唯一正确的动作是保持低暴露**。
+
+### 78.5 因此不再做的事
+- 不再加「防御档兜底仓 / 宽基定投 / 放宽线 / 回填」这类旋钮（B、C 都负）。
+- 不再用「指数在防御档之后涨了」推断「应该买 ETF」：指数不可交易、且不扣最低佣金（实测 54bp/边）。
+- 现金机会成本（货币基金）留作数据缺口待办：冻结库里没有货币基金净值序列，不造数据。
+
+### 78.6 下一轮
+1. test 相位：容器全量（`183b8bc`）+ 默认路径逐字段复核（`backfilled` 不出现）。
+2. 成本侧（唯一还没认真攻的正期望方向）：5 元最低佣金在千元单上约 45–50bp/边；测「单笔委托金额下限」（如 ≥1,500 元才下单）能否把委托密度与最低佣金占比同时压下来（与 5 名额 × 20% 冲突，必须 45 段配对验证）。
+3. 跑批纪律：一条带一个文件名（本轮 `r11_*` 三件套）；`--track-costs on`、`--pool-bh` 默认带。
+
+### 78.7 踩坑
+- PowerShell 里 `git commit -m "…--gate-backfill…"` 会把消息里的 `--` 当命令行选项（双引号内的 `\"` 也不是转义）→ 提交信息一律写文件 + `git commit -F`。
+- 合并子代理文档时要读语义：harness 原文把回填写成「把被拦候选补回来」，方向是反的，已改。
+- `backtest_bands_report` 的参数是 `--base PATH --band PATH`（可重复），不是位置参数。

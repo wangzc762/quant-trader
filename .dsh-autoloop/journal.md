@@ -9186,3 +9186,47 @@ C 只在 B 成立后再评估，用来回答「放宽线是否还有增量」。
 那么结论收敛为：**「防御档 + 1,116 元预算」下唯一正确的动作是不交易**，后续把精力放到
 配置层（现金管理/货币基金/宽基定投清单），不再在选股规则上加旋钮。这条已经提前写好，
 避免到时候又去找下一个开关。
+
+## 第 11 轮 optimize（2026-11-17）：闸门回填实现 → 判负；「防御档不买」被数据证明是对的
+
+### 11.1 实现（commit `183b8bc`，已 push + 服务器 reset）
+- **引擎**（`backend/engine/backtest.py`，+201 行）：顶层 `config["gate_backfill"]`（默认 False，不进 `_KNOWN_RISK_OVERRIDES`）。把闸门与回填的判定收敛成一份定义——`_gate_position_scale(regime)`（`regime_position_scale=false` 时恒 1.0）与 `_gate_allows(code, regime)`（防御档 + `allow_buy_broad` + `_defense_etf_allowed`），`_apply_market_regime_gate` 改为调用它们、行为逐字节不变。
+- 新增 `_gate_backfill_picks(picks, pick_scales, scores, regime, date_str, limit)`：在闸门之后、`record_candidates` 之前（所以 `cand_buyable` 反映最终入队只数），沿 `scores` 全序扫描，跳过已选/已持仓/非 6 位数字，逐只过「闸门允许 → `_quota_allows`（held/picked 现算、接受一只就累加）→ 一手买得起」；`budget = total_assets * max_position_pct * 闸门scale`，`_decision_close_price` 取不到价也算买不起（下单会失败）。
+- 计数 `gate_backfill_added/skipped_quota/skipped_unaffordable/requested`（`run()` 归零）；`_gate_backfill_metrics()` 键序 `enabled/requested_slots/added/skipped_quota/skipped_unaffordable`，只在开启时挂 metrics（`_calc_metrics` + `_build_result` 兜底）。
+- **harness**（`backend/scripts/backtest_walk_forward.py`，+127 行）：`--gate-backfill {on,off}`（默认 off = 配置里不落键）、`segment_config/run_segments` 透传、记录末尾 `backfilled`（严格口径：引擎没给合法 int 就整键不出现；0 是合法读数）、启动日志 `gate_backfill=on|off`。
+- 测试：`test_backtest_gate_backfill.py` 22 例 + `test_backtest_walk_forward_backfill.py` 27 例；`test_backtest_*.py` **1414 OK**、`test_suite_integrity` OK。
+- 我合并时改了一处**文档口径错误**：harness docstring 原文写「把闸门拦下的候选按配额回补进候选池」——这是反的，被拦候选不会获准买入；已改成「沿当日评分全序补『闸门允许 + 配额允许 + 一手买得起』的标的」。
+
+### 11.2 三组 45 段读数（5600、离线冻结、tp35、intraday、闸门开、`--regime-position-scale off`、`--track-costs on`、`--pool-bh`）
+| band | ret/段 | ret 中位 | dd | 成本/段 | 委托/段 | `backfilled` 合计 |
+|---|---|---|---|---|---|---|
+| `r11_gate_base`（A 现状） | **+1.2987** | +0.91 | **5.779** | 79.08 | 7.69 | 0 |
+| `r11_gate_bf`（B 只加回填） | **−0.0069** | −1.18 | 7.319 | 85.55 | 8.42 | **176**（45/45 段都有） |
+| `r11_gate_bf45`（C 回填 + 放宽线 0.45） | +0.2789 | −2.10 | 7.832 | 90.13 | 8.89 | **226** |
+
+配对显著性（base 为基准，bootstrap 4000）：
+- B：`mean_diff −1.3056`，CI **[−2.3909, −0.3497]**，胜率 **26.7%**，p 0.065 → 方向为负且接近显著；
+- C：`mean_diff −1.0198`，CI [−2.5071, +0.3601]，胜率 40.0%，p 0.871 → 噪声内、但仍为负。
+
+### 11.3 判定
+预登记三条（≥+1.0pp、胜率 ≥60%、dd 差 ≤+1.0pp）**一条都不成立**，且收益为负、回撤变差 1.5–2.1pp。**`gate_backfill` 默认保持 False**，不写生产配置。
+
+### 11.4 机制：回填把「空仓」换成了「负期望仓位」
+回填在 45 段里补了 176（B）/226（C）只，约 **3.9–5.0 只/段**，全部落在防御档的日子。结果是：收益 −1.0~−1.3pp、回撤 +1.5~2.1pp、成本 +6~11 元/段。也就是说，**在防御档买宽基/策略 ETF 是负期望**——不是「买贵了」，是「不该买」。
+
+这解释了本轮最关键的一件事：**生产账户连续 8 个防御日一笔未买、24 天里 0 个可执行日，不是 bug，而是策略在做对的事**。第 10 轮探针只回答了「能不能买」（39–41 只允许且买得起），没回答「买了之后怎么样」；本轮补上：买了更差。
+
+### 11.5 与前几轮证据拼起来
+- 第 20 轮 `regime_fwd`：防御档之后 20 日**指数**均值 +0.84% —— 但那是不可交易的指数，不是 ETF 组合，更没扣 5 元最低佣金（第 22 轮实测约 54bp/边）。
+- 第 20 轮同时证明「按档位调仓位」全靠巧合且会放大回撤。
+- 第 23 轮证明「少名额」只降暴露不提质（`ms2` 收益 +0.26、dd +3.87）。
+- 于是本轮结论与它们一致：**防御档唯一正确的动作是保持低暴露/空仓**，任何「想办法买进去」的规则都会把回撤买回来。
+
+### 11.6 由此收敛的产品判断
+账户空仓 80 天不是配置错误。若真要在防御档放钱，正确工具是货币基金/短融（第 5 轮实测低波 ETF 正贡献 +306~3,846 元），而不是行业/策略 ETF；但冻结库里没有货币基金收益序列，这条留作待办而不是现在去造数据。
+
+### 11.7 下一轮优先级
+1. **test 相位**：容器全量（`183b8bc`）+ 默认路径逐字段复核（`backfilled` 不出现、orders/nav 不变）。
+2. **成本侧**（唯一还没认真攻的正期望方向）：5 元最低佣金 = 千元级单子约 45–50bp/边，是第一大成本；可研究「单笔委托金额下限」（例如 ≥1,500 元才下单）把委托密度与最低佣金占比同时压下来，但要与「5 名额 × 20%」冲突，必须用 45 段配对验证。
+3. **停止在「防御档怎么买」上做题**：本轮已把这条路封死（B、C 都负），不要再加放宽线/兜底仓/宽基定投之类的旋钮。
+4. 现金机会成本（货币基金）留作数据缺口待办，不造序列。
