@@ -3485,3 +3485,21 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 **84.5 下一轮**：容器全量（约 6003 例）；影子 10 天后写判读规则；把「为什么没买」接进
 `audit_production` 的文本报告。
 
+
+## §85 第 27 轮 test：6003 例、反向对照、两个工具确定性
+
+**85.1 全量**：`Ran 6003 tests in 178.930s / OK (skipped=24)`，`^(FAIL|ERROR):` = 0。
+首跑有一例 `test_report_contains_audit_line_for_today` 因「最后一行是体检行」的代理断言被新旁路挤掉；
+与本轮上一处同源（夹具没桩 `_no_trade_line_for_report`）。
+
+**85.2 纪律**：位置断言（`lines[-1] == X`）对新增旁路零容忍。要么改成相对顺序断言
+（`index(A) < index(B)` / 包含），要么把所有旁路桩掉。这个月已经因此红了三次。
+
+**85.3 反向对照**：`executable_now=1` 时该行返回空串；复原后与真机文本逐字相同 —— 正反两向都被覆盖。
+
+**85.4 确定性**：`shadow_history_report`（253 字节）与 `audit_production --no-shadow`（2691 字节）
+同参数两次输出逐字节相同；`--no-shadow` 输出里「影子」出现 0 次。
+
+**85.5 下一轮**：影子攒够 10 天后写判读规则；60 日窗口还差 38 个交易日；
+把「为什么没买」接进 `audit_production` 的文本报告。
+
