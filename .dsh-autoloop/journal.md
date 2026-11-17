@@ -11263,3 +11263,37 @@ rc 0
 2. 归因等数据：每条深析要等「下一个交易日」才有入场价，且 `n ≥ 5` 才有结论。
 3. 额度 A/B/C 仍待用户定。
 4. 2 位小数口径债（25 处期望 + golden）单独一轮。
+
+## 第 45 轮 test（2026-11-17 19:35）—— 全量 6402 绿 + 归因 CLI 真机三项
+
+### 45.1 容器全量（HEAD `ba3a7e1`，生产容器 `quant-scheduler`）
+```
+Ran 6402 tests in 301.832s
+OK (skipped=24)
+rc=0        # ^(FAIL|ERROR): 0
+```
+比第 42 轮的 6343 多 **59** 例 = 本轮新增（`test_job_defs_budget_eta` +9、`test_deep_attribution` +50）。**零红灯**，本轮没改过断言。
+
+增量定向：`test_job_defs_budget_eta + test_job_defs_budget_periods + test_deep_attribution + test_suite_integrity` → `Ran 117 tests in 0.184s / OK / rc=0`。
+
+### 45.2 归因 CLI 真机（`python -m backend.scripts.deep_attribution --days 90`）
+```
+样本不足（n=0<5），结论不可用；以下仅为描述性统计，不构成操作依据。
+口径：入场=记录日之后的下一个交易日收盘；收益为百分数，超额=个股收益−沪深300收益。
+…
+数据：token_usage 读取 1 条（无 code 跳过 0，坏 created_at 0，窗口外 0）；归因 0 条，未归因 1 条（无入场日 1，缺价格 0）
+rc=0
+```
+- 连跑两次正文**逐行相同**（10 行，`SAME`）。
+- 参数错误：`--days abc` → `[fatal] 参数错误：argument --days: invalid int value: 'abc'`、**rc=2**（不是 0，也不是 traceback）。
+- 「样本不足仍 rc 0」符合设计：数据少不是错误。
+
+### 45.3 一次「假 DIFF」的教训
+第一次比较两次运行结果，`cmp` 报 `ATTR_DIFF`（`EOF on r45_attr_b.txt after byte 787`）—— 因为我的脚本只给 A 文件追加了 `rc=0` 这一诊断行。**比较两份输出前，先剥掉自己加的诊断行**，否则会把「我多写的一行」当成不确定性。剥掉后 `SAME`。
+
+### 45.4 下一轮优先级
+1. **额度 A/B/C 仍待用户定**（600k / 3M / 3M+前 2 名）—— 唯一还在等指令的事。
+2. **归因等数据**：每条深析要等「下一个交易日」才有入场价；`n ≥ 5` 才出结论。今天 1 条、`n=0`。
+3. **`allow` 口径小一致性问题**：`_deep_budget_for_report` 存 `"allow": bool(decision.get("allow"))`，而 eta 段用原始值做 `is False` 判断；若底层将来返回非 bool，会出现「dict 里 False 但尾段不写」。当前契约严格 bool，属预防性修补（约 3 行 + 1 用例）。
+4. **2 位小数口径债**：`deep_cost_report` 显示 4 位而数值按分取整，要同步 25 处期望 + golden 文本，单独一轮。
+5. 日报「为什么没买」是否要累计成「连续 N 天」——体检行已有「近 7 天可执行 0 天」，重复，**不做**。
