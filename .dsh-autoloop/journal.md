@@ -8936,3 +8936,62 @@ r6_def_a  vs r6_eq (显式 position_sizing=equal_cash):  IDENTICAL
 1. **暴露四档曲线**：45 段 × 暴露 40%/55%/70%/85%，输出（收益, 回撤, calmar, 成本）表 —— 这是唯一能改变产品风险画像的操作。
 2. **生产健康审计（只读）**：最近任务运行时间、`daily_bars` 新鲜度、`screening_results` 与 `signals` 的落库一致性、昨日决策是否有「被静默丢弃」的成交（第 22 轮的 5 元最低佣金就是从算术里翻出来的）。
 3. 组合层止损：机制上等于条件性降暴露，而条件性择时已被三次证伪，排最后。
+
+## 第 7 轮 analyze：生产侧「买入路径结构性不可达」——0 个可执行日
+
+### 7.1 只读体检（`data/r7_health.py`、`r7_health2.py`、`r7_afford_hist.py`、`r7_executable.py`、`r7_regime.py`，均不写库）
+
+| 项目 | 实测 |
+|---|---|
+| 生产日线 | `daily_bars` 最新 **2026-11-16 15:25**，777 只、702,436 根、144.7 MB（今天尚未收盘，属正常） |
+| 调度器 | 今天 **08:52:45** 跑过筛选（`screening_results` 85 份，mode=real） |
+| 账户（MySQL） | `total_investment 5893.06`、`available_cash 5582.36`、`total_current_value 0`、**持仓 0 条**；最近一笔成交是 **2026-08-28**（手动模块卖出） |
+| 当前档位 | **防御**：沪深300 收盘 3979.80 < MA20 4059.79 < MA60 4340.68，距 60 日高点回撤 **16.06%**；`allow_buy=false`、`allow_buy_broad=true`、`position_scale=0.5` |
+| 今日候选 | 15 只**全是股票**（`instrument_type=stock`），仅 2 只一手买得起（688223 390 元、601398 905 元），`regime_blocked_count=15`、`buyable_in_regime_count=0` |
+| 单笔预算 | 5,893.06 × 20% = **1,178.61 元** → 股价 ≤ **11.79 元**才买得起一手 |
+
+### 7.2 关键量化：最近 17 个有档位记录的日子里，可执行日为 0
+
+| 策略 | 可执行日 | 说明 |
+|---|---|---|
+| **A 现状**（非防御 + tech ≥0.60 + 买得起） | **0 / 17** | 17 天全是防御档，而防御只放行宽基/策略 ETF —— 这些从未进入前 15 名 |
+| B 只加「买得起」过滤（忽略闸门） | 14 / 17 | 说明挡路的主要是闸门，不是价格 |
+| C 防御档放宽（宽基/策略 ETF 在 tech ≥0.45 时半仓） | 12 / 17 | 每天有 2–7 只宽基候选，放宽即可成交 |
+| D 防御档兜底沪深300ETF | 5 / 17 | 只在「连宽基候选都没有」的 4–5 天用得上 |
+
+补充：83 份筛选中 66 份没有 `summary.regime`（历史字段缺失），有档位记录的 17 天全部是防御；`etf_broad` 候选在 10-27 之后逐日下降（5→7→0），11-12 起连续 0 只。
+
+### 7.3 诊断：两个锁扣在一起，导致「系统在跑但永远不买」
+
+1. **闸门锁**：`risk._check_market_regime` 在防御档只放行 `etf_broad`/`etf_strategy`；而综合分排序把这两类推到 15 名之外（宽基技术分均值最低，第 5 轮测过 etf_broad 0.433）。
+2. **价格锁**：即便闸门打开，20% 预算 = 1,179 元只覆盖股价 ≤11.79 的标的；今日 15 只里 13 只一手买不起，`_execute_buy` 会**静默跳过**（第 34 轮加过 `lot_size_skips` 计数，但生产日报里看不到）。
+
+结果：账户自 8 月起 0 持仓、0 成交，`buyable_count` 却报 2–4 只（它没扣「一手买不起」和「防御只放行宽基」两个条件）。
+
+### 7.4 本轮要改什么（写死，optimize 相位执行）
+
+- **A（观测/正确性，默认开）**：`screener` 输出里给每个候选加 `lot_cost`、汇总加 `unaffordable_count`，并让 `buyable_count` 扣掉「一手买不起」；新增只读开关 `affordable_only`（默认关）用于「候选不够时也能给出可下单清单」。这不会改变选股分数，只让页面/日报不再骗人。
+- **B（策略，默认关）**：回测引擎加 `risk_overrides.defense_etf_min_score`（默认 None = 沿用 0.60），只在防御档 + 宽基/策略 ETF 上生效；用 45 段尺子 A/B（0.60 / 0.45 / 0.35）判断「防御档半仓买宽基」是否真的比空仓好。若不过 → 只留开关，并在文档写「防御 = 现金」是刻意选择。
+- **C（工具）**：新增 `backend/scripts/audit_production.py`，把本轮 5 个临时脚本合并成一个只读体检工具（数据新鲜度 / 昨日筛选是否为空 / 可执行日统计 / 账户与持仓 / 当前档位），带 `--json`，以后每轮都能一条命令跑完。
+
+### 7.5 并行拆分（文件域不相交）
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| W1 观测 | `backend/engine/screener.py`、`backend/tests/test_screener_affordable.py`（新） | 候选 `lot_cost`、`unaffordable_count`、`buyable_count` 扣减、`affordable_only` 开关（默认关） |
+| W2 策略 | `backend/engine/backtest.py`、`backend/tests/test_backtest_defense_etf.py`（新） | `defense_etf_min_score`（默认 None）+ metrics 键；`--risk-override` 可传 |
+| W3 工具 | `backend/scripts/audit_production.py`（新）、`backend/tests/test_audit_production.py`（新） | 只读体检 CLI（`--json`、`--days`、rc 0/1/2），纯标准库 + 惰性 import |
+| 我 | journal、HANDOFF、45 段跑批 | A/B 读数与判定 |
+
+### 7.6 判据（B 项，跑前写死）
+
+- 45 段、5,600、离线冻结、tp35、5×20%、基准 `r25_base`（1.75 / 7.61）。
+- 通过需同时满足：①收益差 ≥ +1.0pp ②胜率 ≥60% ③回撤差 ≤ +1.0pp ④bootstrap CI 不含零。
+- 机制检查：`defense_etf_fills`（防御档实际买到的宽基笔数）> 0，且开档后总成交笔数上升。
+- 若不过 → `defense_etf_min_score` 保持 None，并在 HANDOFF 明确「防御档 = 空仓」是产品决定，不是缺陷。
+
+### 7.7 下一轮优先级（跑完 B 之后）
+
+1. 若 B 不过：把「防御=现金」写进产品说明，并把观察重点转向「进攻档里的可执行性」（价格锁）——例如按预算反推 `min_price` 过滤。
+2. 若 B 过：把 0.45 那档接进生产（`user_config` + `config.yaml` 双写），并做一次端到端演练（用真实接口跑一次筛选 → 下单预览，不下真单）。
+3. 长期：`audit_production` 接进日报/定时任务，让「0 可执行日」这类问题当天可见，而不是隔三周被人肉发现。
