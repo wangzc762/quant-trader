@@ -11035,3 +11035,51 @@ bad_count: 0     # ^(FAIL|ERROR): 计数
 3. **额度 A/B/C 仍待用户选**：A 维持 600k（自适应后约 1 次/天）、B 提到 3M、C 3M + `deep_analyze_limit: 2`。不擅自改钱的上限。
 4. **把闸门调用抽成可测函数**（`_plan_deep_skip(...)`）以便用单测覆盖接线，替掉 source 探针 —— 探针只挡「明显改坏」，挡不住「传了但传错」。
 5. 攒够 5 个交易日的归因数据后，算深析的 1/5/20 日超额，再决定要不要限制分析只数。
+
+## 第 40 轮 analyze（2026-11-17 18:40）—— 把「花了多少」说清楚 + 给护栏接线补测试
+
+### 40.1 只读诊断：三个具体缺口
+**① 预算行只有「今日」。** 当前结构（`backend/job_defs.py:1216-1224`）：
+```
+深度分析预算：已用 2,570,600 / 600,000 token（剩余 0），今日 5 次调用｜≈11.22 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次
+```
+`deep_budget.week_cost()` / `month_cost()` 上一轮已落地（48 个单测，实测 20.82 / 79.78），但**没有任何地方调用**——用户仍然只看得见「今天」。一个每天 5–11 元、年化 30% 的支出，只报「今天」等于没报。
+
+**② 「剩余 0」读不出「已经停了」。** 语义证据：`backend/scheduler.py:294-301` 的 `_want_deep_analysis(fast, skip_deep_today, holdings_fast, is_holding)` 在 `skip_deep_today=True` 时返回 `False` → 剩下的候选走**快速分析**。日报只写「剩余 0」，用户会以为只是「额度用完了但还在跑」。
+
+**③ 护栏的接线没有测试兜着。** `_deep_skip_all_candidates(..., position_codes=None)` 的护栏是上一轮加的，但 `position_codes` 是**默认参数**，唯一的接线在 `_run_pre_market_impl`（`scheduler.py:797-800`，一行跨行调用）。函数本身有 3 个单测，**调用点没有**：谁把这一行改回不传 `position_codes`，护栏就静默失效，而全部测试仍然绿。上一轮只能用 `inspect.getsource` 探针人工钉住。
+
+### 40.2 本轮做什么（两件，文件不重叠）
+**A. 日报补周/月 + 耗尽说人话**（`backend/job_defs.py`）
+- `_deep_budget_for_report()` 的返回 dict 增加 `week_cost` / `month_cost`（来自 `deep_budget.week_cost()` / `month_cost()`；缺失/异常 → `None`）。
+- `format_deep_budget()` 只在**有值**时渲染 `｜本周≈20.82 元、本月≈79.78 元`（插在今日金额之后、告警之前）。
+- `runs_left == 0` 且今日有用量时追加 `｜今日深度分析已停止（预算耗尽），其余候选只做快速分析`。
+- 设计原则：**新内容只在有值时出现**，传 dict 的老测试（不含新键）逐字节不变。
+
+**B. 护栏接线抽成可单测函数**（`backend/scheduler.py`）
+- 新增 `_apply_deep_skip_gate(cfg, candidate_map, codes, mode, *, total_assets, position_codes, state)`：内部调 `_deep_skip_all_candidates(..., position_codes=position_codes)`，把结果写进 `state["skip_deep"]` / `state["skip_reason"]` 并返回 `skip`。
+- 调用点（L797-800）压成一行，只负责传参。
+- 新测试直接覆盖「position_codes 被透传」「state 被写入」「返回判定」——这才是能挡住「传了但传错」的那层。
+
+### 40.3 影响面（先数过再动手）
+全仓 24 处断言含「深度分析预算」：`test_daily_deep_budget.py`(7)、`test_daily_report.py`(3)、`test_job_defs_audit.py`(5)、`test_job_defs_budget_cost.py`(3)、`test_job_defs_budget_eta.py`(5)、`test_pre_market_deep_budget.py`(1)；其中带「还能跑」的整行断言 11 处在 `test_job_defs_budget_eta.py`。
+→ 只要坚持「有值才渲染」，这些用例里**传 dict 的**应全部保持绿；会红的只有「patch 了 `deep_budget` 再断言整行」的那几条，需要显式补键（预计 ≤6 处，动手前先跑这 6 个模块拿到基线）。
+
+### 40.4 预登记验收
+**A**：①今天真机行同时出现 `11.22` / `20.82` / `79.78`，与 `data/r38_window_probe.py` 一致；②无 week/month 值时输出与今天**逐字节相同**；③耗尽时多出「已停止」短语、未耗尽时没有；④6 个预算相关测试模块全绿。
+**B**：①真机 skip 判定与改动前**完全一致**（同一探针输出 diff 为空）；②新测试覆盖 position_codes 透传 + state 写入；③容器全量绿（基线 6305 例）。
+
+### 40.5 并行拆分
+| worker | 文件 / 范围 | 交付物 |
+|---|---|---|
+| `budget-periods` | `backend/job_defs.py` + 新建 `backend/tests/test_job_defs_budget_periods.py` | 周/月金额段、耗尽短语、对应单测 |
+| `deep-skip-gate` | `backend/scheduler.py` + 新建 `backend/tests/test_scheduler_deep_skip_gate.py` | `_apply_deep_skip_gate()`、调用点收口、接线单测 |
+| 我（串行） | journal / HANDOFF / 容器全量 / 真机复核 | 判定与文档 |
+
+两个 worker 都不碰对方的文件；`config.yaml`、`deep_budget.py` 本轮不动。
+
+### 40.6 不进本轮（留给下一轮或用户）
+1. 深度额度 A/B/C（600k / 3M / 3M+前2名）——改的是用户的钱，等指令。
+2. 深析 1/5/20 日超额：归因字段从今天才开始写，攒够 5 个交易日再算。
+3. `deep_cost_report` 显示 2 位小数（清「假精度」口径债）：要同步 25 处期望 + golden 文本，单独一轮做。
+4. 日报三行（体检/影子/执行层）的措辞再压缩——低价值，排在最后。
