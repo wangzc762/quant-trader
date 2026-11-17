@@ -30,6 +30,28 @@
   调用数——失败的重试同样烧钱、同样占用盘前时间窗。``total_tokens`` 字段
   有意忽略：它与前两项重复，再加一遍会翻倍。
 
+金额口径（2026-11 起）
+--------------------
+
+日报除了 token 还要给出「今天大概花了多少钱」。``token_usage`` 的
+``prompt_tokens`` / ``completion_tokens`` 是 ``provider:meter``（服务端计量）
+写进来的，是本模块能拿到的最准的数据，所以金额按
+**输入 token × 2.0 + 输出 token × 8.0（元 / 百万 token）** 折算。这两个数
+抄自 :mod:`backend.scripts.deep_cost_report`（deepseek-reasoner 的量级），
+口径必须与那个 CLI 一致，否则同一天的两个报表会报出两个价钱；但本模块
+**不 import 它** —— 脚本为了渲染报表会拖进 ``argparse`` / 格式化代码，
+盘前关键路径不该背这个依赖。
+
+单价允许用 ``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK`` 覆盖：厂商
+调价、换模型、走代理折扣都不该为了一个数字发一次版，而写死在代码里的单价
+迟早会和真实账单对不上。反过来，单价会漂移，所以这里的金额**永远只是估算**
+（函数名 ``estimate_cost`` 就是在说这件事），不能拿去财务对账。
+
+也正因为只是估算，:func:`estimate_cost` / :func:`cost_of_spend` **一律不抛
+异常**：日报每天都要出，一行旁路金额算不出来时宁可显示 0 元，也不能让整篇
+日报失败，更不能因为部署环境里一个 ``QT_PRICE_*="abc"`` 就把「今天没花钱」
+写成脏值。
+
 调用示例::
 
     from backend.engine import deep_budget as budget
@@ -63,6 +85,19 @@ DEFAULT_DAILY_CALL_LIMIT = 0
 ENV_TOKEN_LIMIT = "QT_DEEP_DAILY_TOKEN_BUDGET"
 ENV_CALL_LIMIT = "QT_DEEP_DAILY_CALL_LIMIT"
 
+# ── 金额口径（元 / 百万 token）────────────────────────────────────────────────
+# 默认值与 ``backend/scripts/deep_cost_report.py``（DEFAULT_PRICE_IN / OUT）
+# 保持一致：同一批 ``deep_signal`` 文档在日报和成本报表里必须是同一个价钱。
+# 2.0 / 8.0 对应 deepseek-reasoner 的量级，只用于估算，不是账单。
+DEFAULT_PRICE_IN_PER_MTOK = 2.0
+DEFAULT_PRICE_OUT_PER_MTOK = 8.0
+# 环境变量优先于默认值：调价 / 换模型 / 代理折扣改一行 env 即可，不用发版。
+PRICE_IN_ENV = "QT_PRICE_IN_PER_MTOK"
+PRICE_OUT_ENV = "QT_PRICE_OUT_PER_MTOK"
+
+# 「百万 token」的分母。写成常量而不是字面量，避免各处数量级不一致。
+_MTOK = 1_000_000.0
+
 # 判定原因。调用方按字符串分支即可，不必依赖本模块内部实现。
 REASON_TOKEN_EXHAUSTED = "token_budget_exhausted"
 REASON_CALL_EXHAUSTED = "call_budget_exhausted"
@@ -82,11 +117,19 @@ __all__ = [
     "DEFAULT_DAILY_CALL_LIMIT",
     "ENV_TOKEN_LIMIT",
     "ENV_CALL_LIMIT",
+    "DEFAULT_PRICE_IN_PER_MTOK",
+    "DEFAULT_PRICE_OUT_PER_MTOK",
+    "PRICE_IN_ENV",
+    "PRICE_OUT_ENV",
     "REASON_TOKEN_EXHAUSTED",
     "REASON_CALL_EXHAUSTED",
     "REASON_INSUFFICIENT_HEADROOM",
     "spend_from_docs",
     "spend_today",
+    "price_in_per_mtok",
+    "price_out_per_mtok",
+    "estimate_cost",
+    "cost_of_spend",
     "read_limits",
     "allow",
     "deep_call_reservation",
@@ -167,6 +210,62 @@ def _is_failed(value) -> bool:
     return False
 
 
+def _aggregate_docs(docs) -> dict:
+    """一次遍历汇总 token 总量、调用数与 prompt/completion 拆分。
+
+    内部函数，是 :func:`spend_from_docs` 与 :func:`spend_today` 的**唯一**
+    计数实现 —— 两个口径各写一遍迟早会漂移（例如一处兼容 ``input_tokens``
+    别名、另一处忘了）。
+
+    为什么需要拆分：金额的输入价与输出价不同（2.0 / 8.0 元每百万 token），
+    只拿 ``tokens`` 总数是算不出来的。好在 :func:`spend_today` 的 Mongo 投影
+    本来就取了 ``prompt_tokens`` / ``completion_tokens``，所以在同一批文档上
+    多累加两个变量即可，**不需要为「钱」再发一次查询**。
+
+    Returns:
+        ``{"tokens", "calls", "failed", "prompt_tokens", "completion_tokens"}``，
+        其中 ``tokens == prompt_tokens + completion_tokens``；脏数据口径与
+        :func:`spend_from_docs` 完全一致（非 mapping 整条跳过，字段坏值按 0，
+        该条仍算一次调用）。**永不抛异常**。
+    """
+    prompt_total = 0
+    completion_total = 0
+    calls = 0
+    failed = 0
+    if docs is None:
+        return {"tokens": 0, "calls": 0, "failed": 0,
+                "prompt_tokens": 0, "completion_tokens": 0}
+    try:
+        iterator = iter(docs)
+    except TypeError:
+        # 传了 int / object 之类不可迭代的东西：按「今天还没花钱」处理。
+        return {"tokens": 0, "calls": 0, "failed": 0,
+                "prompt_tokens": 0, "completion_tokens": 0}
+
+    for doc in iterator:
+        if not isinstance(doc, Mapping):
+            continue
+        # 单条文档内部也不允许把异常漏出去（自定义 mapping 的 get 可能抛错）。
+        try:
+            prompt = _token_value(doc, _PROMPT_KEYS)
+            completion = _token_value(doc, _COMPLETION_KEYS)
+            is_failed = _is_failed(doc.get("ok"))
+        except Exception:  # noqa: BLE001 - 预算判定绝不能因脏数据失败
+            continue
+        calls += 1
+        prompt_total += prompt
+        completion_total += completion
+        if is_failed:
+            failed += 1
+    return {
+        "tokens": prompt_total + completion_total,
+        "calls": calls,
+        "failed": failed,
+        "prompt_tokens": prompt_total,
+        "completion_tokens": completion_total,
+    }
+
+
 def spend_from_docs(docs) -> dict:
     """把 ``token_usage`` 文档汇总成 ``{"tokens", "calls", "failed"}``。
 
@@ -186,33 +285,19 @@ def spend_from_docs(docs) -> dict:
     任何脏数据都不会抛异常：非 mapping 元素（``None`` / 字符串 / list /
     残缺记录）整条跳过，既不计入 ``calls`` 也不计入 ``failed``；字段级的
     坏值（``None``、``"abc"``、负数、布尔）按 0 处理，但该条仍算一次调用。
-    """
-    tokens = 0
-    calls = 0
-    failed = 0
-    if docs is None:
-        return {"tokens": 0, "calls": 0, "failed": 0}
-    try:
-        iterator = iter(docs)
-    except TypeError:
-        # 传了 int / object 之类不可迭代的东西：按「今天还没花钱」处理。
-        return {"tokens": 0, "calls": 0, "failed": 0}
 
-    for doc in iterator:
-        if not isinstance(doc, Mapping):
-            continue
-        # 单条文档内部也不允许把异常漏出去（自定义 mapping 的 get 可能抛错）。
-        try:
-            prompt = _token_value(doc, _PROMPT_KEYS)
-            completion = _token_value(doc, _COMPLETION_KEYS)
-            is_failed = _is_failed(doc.get("ok"))
-        except Exception:  # noqa: BLE001 - 预算判定绝不能因脏数据失败
-            continue
-        calls += 1
-        tokens += prompt + completion
-        if is_failed:
-            failed += 1
-    return {"tokens": tokens, "calls": calls, "failed": failed}
+    只返回这三个键：金额要按输入价/输出价分别折算，输入/输出的拆分只在
+    :func:`spend_today` 的返回值里（见 :func:`cost_of_spend`）；本函数的
+    签名与返回值保持不变。
+    """
+    summary = _aggregate_docs(docs)
+    # 只投影原来的三个键：``spend_from_docs`` 的返回值是既有契约（既有调用方
+    # 与测试都按这三个键断言），输入/输出拆分只从 :func:`spend_today` 出去。
+    return {
+        "tokens": summary["tokens"],
+        "calls": summary["calls"],
+        "failed": summary["failed"],
+    }
 
 
 def _read_env_limit(env, key: str) -> int:
@@ -328,18 +413,186 @@ def _usage_collection() -> str:
         return DEFAULT_COLLECTION
 
 
+# ── 金额（元 / 百万 token）────────────────────────────────────────────────────
+# token 是「消耗」，钱才是「成本」。这一节只做纯计算：单价从环境变量读，
+# token 数由调用方给，不碰 Mongo、不 import 报表脚本，随时可以单测。
+
+def _finite_nonneg(value) -> float | None:
+    """单个值 → 有限非负 ``float``；不可用返回 ``None``。
+
+    ``None`` / 布尔 / 非数值字符串 / 负数 / ``NaN`` / ``inf`` 都不算数。布尔
+    必须单独排除：``True`` 会被 ``float()`` 当成 1，而「字段填成了 true」在
+    这里意味着 1 token 或 1 元 / 百万 token —— 金额看着正常，其实全是假的。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _price_from_env(env_key: str, default: float) -> float:
+    """读一个「元 / 百万 token」单价；任何可疑取值都回退 ``default``。
+
+    单价是**部署侧的旋钮**：厂商调价、换模型、走代理折扣都不该为了一个数字
+    发一次版，所以默认值写死在代码里、覆盖走环境变量。也正因为它来自部署
+    环境，一个笔误（``"abc"`` / ``"-1"`` / ``"inf"``）不能让日报里的钱变成
+    负数、``inf`` 或 0（0 会被读成「免费」）—— 这些情况一律回默认值，并在
+    文档里说明「金额是估算」。``"0"`` 是**合法**配置（自建推理 / 赠送额度），
+    必须原样返回 0.0。
+
+    读取发生在**每次调用时**，不在 import 期：测试与容器都可能先 import
+    再改环境变量，缓存住就会让覆盖看起来「没生效」。
+    """
+    try:
+        raw = os.environ.get(env_key)
+    except Exception:            # noqa: BLE001 - os.environ 都不可用时按未配置
+        return default
+    if raw is None:
+        return default
+    try:
+        text = str(raw).strip()
+    except Exception:            # noqa: BLE001 - 极端对象的 __str__ 可能抛
+        return default
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    return value
+
+
+def price_in_per_mtok() -> float:
+    """输入侧单价（元 / 百万 token）：``QT_PRICE_IN_PER_MTOK``，默认 2.0。
+
+    未设置、空串、非数值、负数、``inf`` / ``NaN`` → 2.0；``0`` 合法（免费）。
+    """
+    return _price_from_env(PRICE_IN_ENV, DEFAULT_PRICE_IN_PER_MTOK)
+
+
+def price_out_per_mtok() -> float:
+    """输出侧单价（元 / 百万 token）：``QT_PRICE_OUT_PER_MTOK``，默认 8.0。
+
+    未设置、空串、非数值、负数、``inf`` / ``NaN`` → 8.0；``0`` 合法（免费）。
+    """
+    return _price_from_env(PRICE_OUT_ENV, DEFAULT_PRICE_OUT_PER_MTOK)
+
+
+def estimate_cost(prompt_tokens, completion_tokens, *, price_in=None,
+                  price_out=None) -> float:
+    """按 token 数与单价折算金额（单位：元），结果 ``round(..., 2)``。
+
+    Args:
+        prompt_tokens: 输入（prompt）token 数。允许 ``int`` / ``float`` /
+            ``None`` / 字符串数字（``"360172"``）；``None``、非法值、负数、
+            ``NaN`` / ``inf`` 一律按 0 计 —— 脏值只该让金额偏小，绝不该抛。
+        completion_tokens: 输出（completion）token 数，口径同上。
+        price_in: 输入单价（元 / 百万 token）。``None``（默认）表示「按配置
+            来」，即 :func:`price_in_per_mtok`（环境变量或 2.0）；显式传入
+            即按传入值算（``0`` 表示免费），非有限值 / 负数按 0 计。
+        price_out: 输出单价，口径同 ``price_in``（默认 8.0）。
+
+    Returns:
+        元，两位小数。0 输入返回 ``0.0`` 而不是 ``None`` —— 日报要能直接
+        ``f"¥{cost:.2f}"``。
+
+    为什么是两位小数：按 2.0 / 8.0 的单价，1 分钱约合 3,000~5,000 token，
+    再细的位数在日报里没有意义；需要完整精度的场景（例如按天对账）请读
+    :func:`spend_today` 的 ``prompt_tokens`` / ``completion_tokens`` 自己算。
+
+    为什么可以「算不准」：token 是 ``provider:meter`` 的真实计数，但单价会
+    随模型、折扣、调价漂移，所以这里报的是**估算**（函数名就是 ``estimate_``），
+    用于「今天大概花了几个钱」的量级信号，不是财务账单。
+    """
+    tokens_in = _finite_nonneg(prompt_tokens) or 0.0
+    tokens_out = _finite_nonneg(completion_tokens) or 0.0
+    unit_in = (price_in_per_mtok() if price_in is None
+               else (_finite_nonneg(price_in) or 0.0))
+    unit_out = (price_out_per_mtok() if price_out is None
+                else (_finite_nonneg(price_out) or 0.0))
+    return round((tokens_in * unit_in + tokens_out * unit_out) / _MTOK, 2)
+
+
+def cost_of_spend(spend) -> float:
+    """从 :func:`spend_today` 的返回值里算金额（元）；算不出来返回 ``0.0``。
+
+    日报用：``spend_today()`` 已经把输入/输出拆好放进返回值，这里把「取字段 +
+    计价」收进模块，避免日报自己再抄一份单价逻辑（抄一份就会和
+    ``/api/llm/usage``、``deep_cost_report`` 的口径漂移）。
+
+    以下情况一律返回 ``0.0``，**绝不抛异常**（日报每天都得出，不能因为一行
+    金额少一个字段就整篇失败）：
+
+    - ``spend`` 不是 mapping（``None`` / 字符串 / 数字 / list）；
+    - ``unavailable`` 为真 —— 读不到账时「0 元」只是可展示的降级值，日报同时
+      会写「暂时不可读」，不会把它当成「今天没花钱」；
+    - 缺 ``prompt_tokens`` / ``completion_tokens`` 键，或值不是数字；
+    - 任何意外异常（包括计价函数被坏 env 影响）。
+
+    注意：本函数**重新计价**，不读 ``spend["cost"]``。同一份账本在不同部署
+    （不同 ``QT_PRICE_*``）下应该算出不同的钱，缓存住旧价反而会说谎。
+    """
+    try:
+        if not isinstance(spend, Mapping):
+            return 0.0
+        if spend.get("unavailable"):
+            return 0.0
+        return estimate_cost(spend.get("prompt_tokens"),
+                             spend.get("completion_tokens"))
+    except Exception:            # noqa: BLE001 - 日报不能因一行金额失败
+        return 0.0
+
+
+def _empty_spend() -> dict:
+    """``spend_today`` 的「读不到账」返回值：七个键齐全、数字全 0。
+
+    键序与成功路径逐字一致（``tokens`` / ``calls`` / ``failed`` /
+    ``unavailable`` / ``prompt_tokens`` / ``completion_tokens`` / ``cost``），
+    调用方按下标或 ``*spend.values()`` 取值都不会错位。
+
+    金额这里是 ``0.0`` 而不是 ``None``：``f"¥{None:.2f}"`` 会直接抛
+    ``TypeError``，而日报的降级路径恰恰是最容易被忽略、也最不能崩的那条。
+    """
+    return {
+        "tokens": 0,
+        "calls": 0,
+        "failed": 0,
+        "unavailable": True,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost": 0.0,
+    }
+
+
 def spend_today(db=_DB_UNSET, now=None) -> dict:
-    """今天（上海自然日）已经花在深度分析上的额度。
+    """今天（上海自然日）已经花在深度分析上的额度与金额。
 
     这是本模块唯一碰 IO 的函数。返回::
 
-        {"tokens": int, "calls": int, "failed": int, "unavailable": bool}
+        {"tokens": int, "calls": int, "failed": int, "unavailable": bool,
+         "prompt_tokens": int, "completion_tokens": int, "cost": float}
+
+    前四个键的顺序与语义**没有任何变化**；后三个是追加的：
 
     - ``tokens`` / ``calls`` / ``failed`` 语义同 :func:`spend_from_docs`；
     - ``unavailable``：读不到账（Mongo 不可用、查询报错、缺 pymongo）时为
       ``True``。**调用方要按「没花过钱」处理并放行** —— 读不到账不等于已经
       花完，把深度分析全关掉会让盘前直接降级成瞎子；准确性由调用方的
       warning 日志兜底。
+    - ``prompt_tokens`` / ``completion_tokens``：当天输入/输出 token 的拆分，
+      是算钱的前提（两者单价不同）。**不额外查库**：下面的 ``find`` 投影本来
+      就取了这两个字段（``spend_from_docs`` 之前只是为了求和才把它们相加），
+      现在由 :func:`_aggregate_docs` 在同一次遍历里同时累加总量与拆分。
+    - ``cost``：元，``estimate_cost(prompt_tokens, completion_tokens)`` 的
+      结果（两位小数，单价取调用时刻的环境变量）。``unavailable=True`` 时
+      是 ``0.0`` 而不是 ``None``，日报可以直接格式化。
 
     Args:
         db: 数据库句柄。**不传**时惰性 ``get_db()``；显式传 ``None`` 表示
@@ -348,9 +601,11 @@ def spend_today(db=_DB_UNSET, now=None) -> dict:
             于是同一个测试在本机（无 Mongo）通过、在容器里（有 Mongo）失败。
         now: 可选，判定「今天」的基准时间（测试用）。
 
-    本函数**永不抛异常**。
+    本函数**永不抛异常**。金额算不出来（例如 ``os.environ`` 本身不可用）时
+    只把 ``cost`` 降级成 ``0.0``，token 数字照常返回 —— 不能因为一行金额让
+    整块账本变成「暂时不可读」。
     """
-    empty = {"tokens": 0, "calls": 0, "failed": 0, "unavailable": True}
+    empty = _empty_spend()
     if db is _DB_UNSET:
         try:
             from backend.db import get_db
@@ -365,11 +620,23 @@ def spend_today(db=_DB_UNSET, now=None) -> dict:
             {"scene": DEEP_SCENE, "created_at": {"$gte": _beijing_midnight_utc_iso(now)}},
             {"_id": 0, "prompt_tokens": 1, "completion_tokens": 1, "ok": 1},
         )
-        spend = spend_from_docs(list(cursor))
+        summary = _aggregate_docs(list(cursor))
     except Exception:            # noqa: BLE001 - 查询失败同样按「读不到」处理
         return empty
-    spend["unavailable"] = False
-    return spend
+    try:
+        cost = estimate_cost(summary["prompt_tokens"],
+                             summary["completion_tokens"])
+    except Exception:            # noqa: BLE001 - 金额只是附加信息，别拖垮账本
+        cost = 0.0
+    return {
+        "tokens": summary["tokens"],
+        "calls": summary["calls"],
+        "failed": summary["failed"],
+        "unavailable": False,
+        "prompt_tokens": summary["prompt_tokens"],
+        "completion_tokens": summary["completion_tokens"],
+        "cost": cost,
+    }
 
 
 def deep_call_reservation(est_tokens, spend, limits) -> dict:

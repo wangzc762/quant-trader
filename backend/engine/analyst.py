@@ -469,6 +469,91 @@ def _deep_usage_meta(usage: Optional[dict]) -> Optional[dict]:
     return meta
 
 
+def _deep_record_extra(stock_code, instrument_type, decision) -> dict:
+    """组装 ``deep_signal`` 记账的归因字段：这是哪只票、模型给了什么结论。
+
+    背景：``token_usage`` 里 57 条 ``scene="deep_signal"`` 全都没有 ``code`` /
+    ``signals``。一次深析 ~50 万 token ~2 元、7 分钟，落库后归因不到标的，
+    「深析过的票后来涨没涨」「深析值不值」都答不了。``stock_code`` /
+    ``instrument_type`` / ``decision`` 本来就和记账在同一作用域里，只是没写进
+    ``_extra``。返回的 dict 由调用方并进 ``_extra``，``llm_usage.record`` 会把它
+    **平铺**进落库文档（不嵌套一层 extra）。
+
+    约定（都是为了「归因字段不能反过来搞坏主流程」）：
+
+    - ``code``：``str(stock_code).strip().upper()``，归因主键，**总是尽力写**；
+      None / 空串 / 转换失败时不写这个键。
+    - ``instrument_type``：去空白后非空才写。
+    - ``decision_action``：取 ``decision.action`` 的**可读字符串**。有 ``.value``
+      的（``backend.models.Action``）取 ``.value``，即 ``"买入"/"卖出"/"持有"``，
+      与 ``process_signal`` 返回的 dict 里的字符串口径一致；``str(Action.BUY)``
+      在 3.12 上是 ``"Action.BUY"``，落库后既不可读也不可查，故不用它。
+      普通字符串原样保留（不映射、不校验 —— 记账发生在结论校验之前，模型给了
+      个系统不认的方向时，那个原值本身就是诊断线索）。
+    - ``decision_confidence``：``confidence`` 是 ``int``/``float`` 且不是 ``bool``
+      时原样写入（不 round，保留模型自评精度）；``"0.8"`` 这类字符串**不转换**
+      （转坏了就把「模型给的是字符串」这个事实抹掉了），与 bool / None / 缺失
+      一样不写键。
+
+    ``decision`` 的两种形状都要认：``SignalProcessor.process_signal`` 返回的
+    **dict**（``analyze_stock`` 记账时 ``decision`` 就是它，不是 ``Signal``），
+    以及 ``Signal`` 对象（属性访问）。取不到、形状异常、属性访问抛错一律当作
+    「没有」，绝不抛 —— ``_record_llm`` 的契约是「计量失败绝不能影响主流程」，
+    新增字段同样。``decision`` 为 None（``process_signal`` 返回空，或还没跑到
+    那一步就失败）时只写 ``code`` / ``instrument_type``：宁缺勿造。
+    """
+    extra: dict = {}
+
+    def _text(value, *, upper: bool = False) -> str:
+        """转成去空白的字符串；None / 转换失败 → 空串。"""
+        if value is None:
+            return ""
+        try:
+            text = str(value).strip()
+        except Exception:
+            return ""
+        return text.upper() if upper else text
+
+    def _field(source, name: str):
+        """从 dict / 对象上取一个字段；取不到或形状异常一律 None。"""
+        if source is None:
+            return None
+        try:
+            if isinstance(source, dict):
+                return source.get(name)
+            value = getattr(source, name, None)
+            if value is not None:
+                return value
+            # Mapping 但不是 dict（MappingProxyType 等）：再试一次 .get
+            getter = getattr(source, "get", None)
+            return getter(name) if callable(getter) else None
+        except Exception:
+            return None
+
+    code = _text(stock_code, upper=True)
+    if code:
+        extra["code"] = code
+    itype = _text(instrument_type)
+    if itype:
+        extra["instrument_type"] = itype
+
+    action = _field(decision, "action")
+    if action is not None:
+        try:
+            readable = getattr(action, "value", action)
+        except Exception:      # pragma: no cover - 属性访问异常的兜底
+            readable = action
+        action_text = _text(readable)
+        if action_text:
+            extra["decision_action"] = action_text
+
+    confidence = _field(decision, "confidence")
+    # bool 是 int 子类，必须单独排除：True 不是「置信度 1.0」。
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        extra["decision_confidence"] = confidence
+    return extra
+
+
 # OpenAI 兼容厂商列表（用 custom_openai 路由）
 _OPENAI_COMPAT = {"kimi", "minimax", "siliconflow", "openrouter",
                   "aihubmix", "qianfan", "oneapi", "opencode"}
@@ -696,6 +781,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 # 历史文档结构不变。
                 _usage = _deep_usage_payload(_deep_usage)
                 _extra = {"agent_timing": _agent_timing(pm)}
+                # 归因：这条 deep_signal 记的是哪只票、模型给了什么结论。
+                # 此处 decision 还是 process_signal 返回的 dict（Signal 对象在
+                # 函数末尾才构造），_deep_record_extra 两种形状都认；process_signal
+                # 抛异常时 locals() 里没有 decision，退化成只写 code/类型。
+                _extra.update(_deep_record_extra(stock_code, instrument_type,
+                                                 locals().get("decision")))
                 if _usage is not None:
                     _extra.update(_deep_usage_meta(_deep_usage) or {})
                 _record_llm(
@@ -732,6 +823,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                     # propagate 期间主力是 deep_think_llm：失败照样按 deep_model
                     # 记账，否则同一条链路成功/失败会落成两个模型，成本报表
                     # 按便宜单价折算失败的那半边。
+                    # 失败记录同样要能归因到标的：这条路径（import / 构造 Graph /
+                    # propagate 失败）还没有结论，只有 code 与标的类型。
+                    _extra = _deep_record_extra(stock_code, instrument_type, None)
+                    _extra.update(_deep_usage_meta(_deep_usage) or {})
                     _record_llm(llm_cfg["deep_model"], llm_cfg, "deep_signal",
                                 _total_ms, 0, 0, False,
                                 f"{type(exc).__name__}: {exc}"[:300],
@@ -739,7 +834,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                                 stages={"data_ms": _data_ms,
                                         "agents_ms": _agents_ms,
                                         "signal_ms": _signal_ms},
-                                extra=_deep_usage_meta(_deep_usage))
+                                extra=_extra)
                 except Exception as _rec_err:  # pragma: no cover - 记账是旁路
                     logger.debug("[deep_signal] 失败记账异常: %s", _rec_err)
                 _recorded = True

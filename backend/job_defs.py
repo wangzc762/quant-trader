@@ -1137,6 +1137,22 @@ def _budget_num_text(value) -> str:
     return "未知" if number is None else f"{number:,}"
 
 
+def _cost_segment(value) -> str:
+    """把「今日深度分析花了多少钱」渲染成 ``｜≈10.66 元``；不可信时返回空串。
+
+    ``value`` 来自 :func:`_deep_budget_for_report` 的 ``cost``（单位：元）。
+    展示路径的硬约定是「算不出来就不写」：返回 ``""`` 时预算行与没有这个功能
+    时**逐字节相同**（既有快照断言依赖这一点）。负值、inf、布尔、非数值一律
+    当作没有 —— 一串 ``≈-3.00 元`` 比不显示更糟。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return ""
+    return "｜≈%s 元" % f"{amount:,.2f}"
+
+
 def format_deep_budget(budget) -> str:
     """把预算 dict 渲染成日报正文里的一行（纯函数）。
 
@@ -1168,6 +1184,8 @@ def format_deep_budget(budget) -> str:
     segment = data.get("eta_segment")
     if data.get("unavailable") or not isinstance(segment, str):
         segment = ""
+    # 金额同理：算不出来或不可信时不拼，输出与没有这个功能时逐字节相同。
+    cost_segment = _cost_segment(data.get("cost"))
 
     if data.get("unavailable"):
         reason = str(data.get("reason") or "").strip()[:200]
@@ -1182,12 +1200,13 @@ def format_deep_budget(budget) -> str:
         # 限额字段缺失/不可读：既不能说「未设限」，也不能假装额度是 0。
         return (f"{DEEP_BUDGET_TITLE}：限额未知"
                 f"（今日已用 {_budget_num_text(used)} token，"
-                f"{_budget_num_text(calls)} 次调用）" + segment)
+                f"{_budget_num_text(calls)} 次调用）" + cost_segment + segment)
     if limit <= 0:
         return (f"{DEEP_BUDGET_TITLE}：未设限"
                 f"（今日已用 {_budget_num_text(used)} token，"
-                f"{_budget_num_text(calls)} 次调用）" + segment)
+                f"{_budget_num_text(calls)} 次调用）" + cost_segment + segment)
     if used == 0:
+        # 一分钱没花时不写「≈0.00 元」：那是噪声，不是信息。
         return (f"{DEEP_BUDGET_TITLE}：今日尚未使用"
                 f"（限额 {_budget_num_text(limit)} token）" + segment)
 
@@ -1195,6 +1214,7 @@ def format_deep_budget(budget) -> str:
             f"{_budget_num_text(limit)} token"
             f"（剩余 {_budget_num_text(data.get('remaining_tokens'))}），"
             f"今日 {_budget_num_text(calls)} 次调用")
+    line += cost_segment
     # 用乘法比较避免浮点边界：limit=600_000 时 540_000 必须告警。
     if used is not None and used * 100 >= limit * DEEP_BUDGET_WARN_PCT:
         line += "　⚠ 接近上限"
@@ -1297,6 +1317,14 @@ def _deep_budget_for_report() -> dict:
             eta_segment = _deep_eta_segment(limits, spend)
         except Exception:             # noqa: BLE001 - 附注失败就当作没有
             eta_segment = ""
+        # 金额也是附注：计价器缺失/异常只该少一段话（老部署没有 cost_of_spend）。
+        try:
+            cost_of_spend = getattr(deep_budget, "cost_of_spend", None)
+            cost = float(cost_of_spend(spend)) if callable(cost_of_spend) else None
+            if cost is not None and not math.isfinite(cost):
+                cost = None
+        except Exception:             # noqa: BLE001
+            cost = None
         return {
             "limit_tokens": int((limits or {}).get("token_limit") or 0),
             "used_tokens": int(spend.get("tokens") or 0),
@@ -1305,6 +1333,7 @@ def _deep_budget_for_report() -> dict:
             "calls": int(spend.get("calls") or 0),
             "allow": bool(decision.get("allow")),
             "eta_segment": eta_segment,
+            "cost": cost,
             "unavailable": False,
         }
     except Exception as exc:          # noqa: BLE001 - 日报绝不因预算取数失败而挂
