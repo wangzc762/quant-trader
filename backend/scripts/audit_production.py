@@ -18,6 +18,11 @@
   能 ``import backend.scripts.audit_production`` 并跑纯函数单测；
 - **不算收益率**：所有金额一律「元」、两位小数；不混百分比。回撤字段来自
   market_regime，已经是百分数（16.06 表示 16.06%），字段名带 ``_pct``。
+- **会喊「机器没在干活」**：除上面几项指标外，还把「影子超额落后被动篮子」
+  （任一窗口 ``excess <= -5.0pp``）和「净值序列过短/停更」写进 ``warnings``。
+  影子计算或净值读取失败本身也算一条告警（``影子：计算失败（ExcType）`` /
+  ``净值：读取失败（ExcType）``）—— 「这项没做成」不能静默成「这项没问题」。
+  ``--no-shadow`` 可跳过影子计算（离线快跑），``--equity-days`` 调净值回看行数。
 
 退出码
 ------
@@ -27,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import sys
@@ -35,6 +41,15 @@ from typing import Any, Mapping
 
 DEFAULT_MAX_POSITION_PCT = 0.20
 DEFAULT_SLOTS = 5
+
+# 影子超额落后阈值（百分点）：<= -5.0pp 就喊一声。取 -5 而不是 0，是因为
+# 5 只持仓的抽签离散度本身就有 ±4pp（见 shadow_benchmark.format_line 的区间），
+# 阈值贴着 0 会把运气当信号。
+SHADOW_EXCESS_WARN_PP = -5.0
+# 净值序列告警门槛：少于 10 行算不出像样的区间收益（首尾两点足以被一笔出入金
+# 带偏）；最新一行超过 7 天没更新，说明每日净值落库任务停了。
+EQUITY_MIN_ROWS = 10
+EQUITY_MAX_STALE_DAYS = 7
 
 # 报告里用到的档位名，顺序即展示顺序。
 REGIME_NAMES = ("进攻", "中性", "防御")
@@ -501,6 +516,139 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     }
 
 
+# ── 公开 API：影子与净值告警 ───────────────────────────────────────────────
+#
+# 上面那些告警说的是「今天的读数难不难看」，这里两条说的是「机器在不在干活」：
+#
+# - 影子：现行规则与等价被动篮子的同期收益差。规则长期空仓时，这个差值就是
+#   机会成本 —— 落后超过阈值说明「不做事」正在付出代价，而不是中性等待。
+# - 净值：账户净值曲线是影子对比里「现行规则」一侧唯一的依据。行数太少算不出
+#   区间收益，或最新一行很久没更新（每日落库任务停了），影子行会被静默压成
+#   0.00% —— 那比没有更糟，所以序列本身要单独体检。
+#
+# 都是纯函数：只读入参，不碰库、不自己取当前时间（``today`` 由调用方给），
+# 便于离线快跑与单测。
+
+
+def shadow_warnings(reports, *, threshold: float = SHADOW_EXCESS_WARN_PP) -> list[str]:
+    """影子超额告警：``excess <= threshold`` 的窗口各一条，按天数升序。
+
+    参数:
+        reports: ``shadow_benchmark._compute`` 的多窗口报告列表；每份含
+            ``days`` / ``strategy_ret`` / ``excess``（百分数，单位 pp）。
+            缺键、非 Mapping、``excess`` 为字符串/布尔/NaN 的报告一律跳过 ——
+            读不懂的窗口不能冒充「没落后」，也不能让体检挂掉。
+        threshold: 落后阈值（pp，默认 :data:`SHADOW_EXCESS_WARN_PP`）；
+            ``excess == threshold`` 也算命中（``<=``）。
+
+    返回:
+        形如 ``影子：近60日 超额-7.46pp 落后被动篮子（阈值-5.0pp）`` 的列表。
+        多个窗口各一条，按 ``days`` 升序；同一天数保持入参顺序。
+    """
+    limit = _num(threshold)
+    if limit is None:
+        # 阈值读不懂时退回常量，而不是「一条都不报」：调用方出错不该变成静默。
+        limit = SHADOW_EXCESS_WARN_PP
+
+    hits: list[tuple[int, int, float]] = []
+    for index, item in enumerate(reports or ()):
+        if not isinstance(item, Mapping):
+            continue
+        excess = _num(item.get("excess"))
+        if excess is None:
+            continue
+        days = _as_int(item.get("days"), default=0)
+        if days <= 0:
+            continue
+        if excess > limit:
+            continue
+        hits.append((days, index, excess))
+    # days 升序（index 只用来让同天数保持原顺序，sort 是稳定的但也写明）。
+    hits.sort(key=lambda hit: (hit[0], hit[1]))
+    return [
+        f"影子：近{days}日 超额{excess:+.2f}pp 落后被动篮子（阈值{limit:.1f}pp）"
+        for days, _index, excess in hits
+    ]
+
+
+def equity_warnings(rows, today, *, min_rows: int = EQUITY_MIN_ROWS,
+                    max_stale_days: int = EQUITY_MAX_STALE_DAYS) -> list[str]:
+    """净值序列告警：行数过短在前，最新一行停更在后（顺序固定）。
+
+    - 行数 < ``min_rows`` → ``净值序列只有 N 行（<10），无法计算区间收益``；
+    - 最新一行距今 > ``max_stale_days`` 天 →
+      ``净值序列最新一天是 YYYY-MM-DD，已 M 天未更新``。
+
+    参数:
+        rows: ``get_daily_equity`` 形状的升序记录（含 ``record_date``）。
+        today: ``date`` / ``datetime`` / ISO 字符串；读不懂时退回
+            :func:`datetime.date.today`。
+        min_rows / max_stale_days: 门槛，默认取模块常量。
+
+    空 rows 只报行数那条（没有「最新一天」可报）。记录日期读不出来的行会被
+    跳过：宁可少报一条「停更」，也不拿解析失败当「陈旧」误报。
+    """
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+    minimum = _as_int(min_rows, default=EQUITY_MIN_ROWS)
+    stale_limit = _as_int(max_stale_days, default=EQUITY_MAX_STALE_DAYS)
+
+    warnings: list[str] = []
+    if len(items) < minimum:
+        warnings.append(f"净值序列只有 {len(items)} 行（<{minimum}），无法计算区间收益")
+        # 注意：不 return，行数不足时「停更」依然可能是事实（例如 3 行里最新
+        # 那行还是半年前的），两条一起报更接近真相。
+
+    newest: date | None = None
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        stamp = _parse_date(item.get("record_date"))
+        if stamp is None:
+            continue
+        if newest is None or stamp > newest:
+            newest = stamp
+    if newest is not None:
+        today_date = _parse_date(today) or date.today()
+        stale_days = (today_date - newest).days
+        if stale_days < 0:
+            # 未来日期（时钟偏了）不当成「停更」，否则会报出负天数。
+            stale_days = 0
+        if stale_days > stale_limit:
+            warnings.append(
+                f"净值序列最新一天是 {newest.isoformat()}，已 {stale_days} 天未更新")
+    return warnings
+
+
+def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
+                     today=None) -> list[str]:
+    """把影子/净值告警并到 ``report["warnings"]`` 之后。
+
+    参数:
+        report: :func:`build_report` 的产物；缺 ``warnings`` 键（或值不是
+            序列）时按空列表处理。
+        shadow_reports: 影子多窗口报告列表；空表示「没算影子」
+            （``--no-shadow`` 或计算失败，失败本身由调用方单独报警），
+            此时不会凭空多出告警。
+        equity_rows: ``get_daily_equity`` 的记录。传 ``None`` 表示「没读到」
+            （调用方已自行报 ``净值：读取失败``），这里跳过净值规则，
+            避免再补一条误导性的「只有 0 行」。
+        today: ``date`` / ISO 字符串，默认 :func:`datetime.date.today`。
+
+    返回:
+        新列表（不改 ``report``）：既有告警原序在前，随后影子超额、净值序列。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    existing = data.get("warnings")
+    warnings: list[str] = []
+    if isinstance(existing, (list, tuple)):
+        warnings = [str(item) for item in existing]
+    warnings.extend(shadow_warnings(shadow_reports))
+    if equity_rows is not None:
+        today_date = _parse_date(today) or date.today()
+        warnings.extend(equity_warnings(equity_rows, today_date))
+    return warnings
+
+
 # ── 公开 API：文本报表 ─────────────────────────────────────────────────────
 
 LINE_WIDTH = 100
@@ -679,6 +827,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="输出 JSON（sort_keys=True, indent=2）而不是文本报表")
     parser.add_argument("--screening-collection", default="screening_results",
                         metavar="NAME", help="筛选取数集合（默认 screening_results）")
+    parser.add_argument("--no-shadow", action="store_true",
+                        help="跳过影子基准计算（离线快跑）；此时不报影子超额告警")
+    parser.add_argument("--equity-days", type=int, default=60, metavar="N",
+                        help="读最近 N 行账户净值快照，供净值序列体检（默认 60）")
     return parser
 
 
@@ -696,6 +848,8 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             parser.error(f"{flag} 必须在 (0, 1] 之间")
     if args.stale_days < 0:
         parser.error("--stale-days 不能为负")
+    if args.equity_days <= 0:
+        parser.error("--equity-days 必须是正整数")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -741,6 +895,43 @@ def main(argv: list[str] | None = None) -> int:
         defense_line=args.defense_line,
         lot=100,
     )
+
+    # 影子/净值两条「机器在不在干活」的体检：都在打印/返回 JSON 之前并入。
+    # 取数失败不往上抛（体检本身不能挂），但必须留一条告警 —— 否则「这项检查
+    # 没做成」会被读成「这项检查没问题」。
+    extra_warnings: list[str] = []
+    shadow_reports: list[dict] = []
+    if not args.no_shadow:
+        try:
+            shadow_module = importlib.import_module(
+                "backend.scripts.shadow_benchmark")
+            windows = getattr(shadow_module, "DEFAULT_WINDOWS", (20, 60))
+            try:
+                windows = tuple(int(day) for day in windows)
+            except (TypeError, ValueError):
+                windows = (20, 60)
+            windows = windows or (20, 60)
+            shadow_reports = [shadow_module._compute(days=day) for day in windows]
+        except Exception as exc:               # noqa: BLE001 - 影子失败只报警
+            shadow_reports = []
+            extra_warnings.append(f"影子：计算失败（{type(exc).__name__}）")
+
+    equity_rows = None
+    try:
+        mysql_db = importlib.import_module("backend.mysql_db")
+        equity_rows = list(mysql_db.get_daily_equity(days=args.equity_days))
+    except Exception as exc:                   # noqa: BLE001 - 净值失败只报警
+        equity_rows = None
+        extra_warnings.append(f"净值：读取失败（{type(exc).__name__}）")
+
+    # 既有告警原序在前 → 影子超额 → 净值序列 → 取数失败说明（失败项此时确实
+    # 没有规则告警，放末尾读起来就是一句「这项没检查成」）。
+    report["warnings"] = collect_warnings(
+        report=report,
+        shadow_reports=shadow_reports,
+        equity_rows=equity_rows,
+        today=today,
+    ) + extra_warnings
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))

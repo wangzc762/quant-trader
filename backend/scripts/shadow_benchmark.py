@@ -28,6 +28,10 @@ from backend.scripts.basket_replay import simulate
 DEFAULT_SEEDS = (101, 102, 103, 104, 105)
 DEFAULT_INVEST = 0.65
 DEFAULT_DAYS = 60
+#: 日报多窗口影子的默认窗口（交易日，小的在前）。单窗口 60 日对窗口边缘极其
+#: 敏感（实测 58 个交易日 -4.77% vs 60 个交易日 -7.46%），并排 20 日能看出
+#: 短期与中期的方向是否一致。
+DEFAULT_WINDOWS = (20, 60)
 DEFAULT_CASH = 5600.0
 
 #: 池文件缺省路径（服务器上是 /app/data/pool_777.txt）。
@@ -288,6 +292,79 @@ def format_line(report: dict) -> str:
     )
 
 
+def format_window_segment(report: dict) -> str:
+    """把一个窗口的报告渲染成多窗口行里的一段中文。
+
+    与 :func:`format_line` 的差别只有两处：段首是「近N日」而不是「近N交易日」，
+    数字保留两位小数（20 日窗口的均值常在 ±1% 内，一位小数会把两段压成同一个
+    数字）；分隔符 ``｜``、正负号、单位 ``%`` / ``pp``、``{invest:.0%}仓位`` 的
+    写法与 :func:`format_line` 完全一致。
+
+    降级规则与 :func:`format_line` 同一风格：``basket_min`` / ``basket_max``
+    任一缺失或非数值时，丢掉「区间X%~Y%」子句、只保留「（65%仓位）」——就像
+    ``format_line`` 丢掉 ``spread`` 但保留仓位子句；``n_baskets`` 存在且小于 2 时
+    同样不写区间（与 ``format_line`` 的 ``basket_count >= 2`` 一致），缺失时按两
+    界处理（本段不印抽签只数，不猜）。``days`` / ``basket_mean`` /
+    ``strategy_ret`` / ``invest`` / ``excess`` 任一缺失时整段返回空串（多窗口行
+    里少一段，好过印一个半截数字）。
+
+    参数:
+        report: :func:`build_report` 的返回，并额外带 ``days``（实际交易日数）。
+
+    返回:
+        形如 ``近20日 篮子-3.12%（区间-5.00%~-1.00%/65%仓位）｜现行-0.00%``
+        ``｜超额-3.12pp`` 的一段文本；关键字段缺失或非法时为空串。
+    """
+    if not isinstance(report, dict):
+        return ""
+    days = report.get("days")
+    mean = _finite(report.get("basket_mean"))
+    strategy = _finite(report.get("strategy_ret"))
+    invest = _finite(report.get("invest"))
+    excess = _finite(report.get("excess"))
+    if mean is None or strategy is None or invest is None or excess is None:
+        return ""
+    if days is None:
+        return ""
+    try:
+        day_count = int(days)
+    except (TypeError, ValueError):
+        return ""
+    if day_count < 0:
+        return ""
+    # 区间只描述抽签离散度：两界缺一就只报仓位（避免「区间-5.00%~」这种断头
+    # 文本），少于两个篮子也不写（与 format_line 的 basket_count >= 2 对齐）。
+    low = _finite(report.get("basket_min"))
+    high = _finite(report.get("basket_max"))
+    count = _finite(report.get("n_baskets"))
+    detail = f"{invest:.0%}仓位"
+    if low is not None and high is not None and (count is None or count >= 2):
+        detail = f"区间{low:+.2f}%~{high:+.2f}%/{detail}"
+    return (
+        f"近{day_count}日 篮子{mean:+.2f}%（{detail}）"
+        f"｜现行{strategy:+.2f}%｜超额{excess:+.2f}pp"
+    )
+
+
+def format_multi_line(reports: Sequence[dict]) -> str:
+    """把多份报告拼成日报里的一行；只拼接，不做任何计算。
+
+    参数:
+        reports: 若干份 :func:`build_report` 的返回，允许混入非 dict 或缺键项。
+
+    返回:
+        ``'影子：'`` + 各段用 ``'；'`` 连接；没有任何可用段时返回空串。
+    """
+    segments: list[str] = []
+    for report in reports or []:
+        segment = format_window_segment(report)
+        if segment:
+            segments.append(segment)
+    if not segments:
+        return ""
+    return "影子：" + "；".join(segments)
+
+
 # ── 数据接入（只有这里碰文件/数据库/行情） ────────────────────────────────
 
 def load_pool(path: str) -> list[str]:
@@ -543,6 +620,36 @@ def shadow_line(days: int = DEFAULT_DAYS) -> str:
 
 #: 兼容旧入口名（job_defs 会按 ``shadow_line`` → ``build_line`` 探测）。
 build_line = shadow_line
+
+
+def shadow_lines(windows: Sequence[int] = DEFAULT_WINDOWS) -> str:
+    """日报静默入口（多窗口）：每个窗口各算一份报告，再拼成一行。
+
+    与 :func:`shadow_line` 一样静默：不打印、不写文件、不写日志。单个窗口的
+    ``_compute`` 抛异常（行情缺失、账本读不到、参数非法……）只丢那一段，其余
+    窗口照常输出；全部失败返回空串。这里只接 ``Exception``，``KeyboardInterrupt``
+    等 ``BaseException`` 仍然向上冒泡，不会被日报旁路吞掉。
+
+    参数:
+        windows: 要比较的交易日窗口；默认 :data:`DEFAULT_WINDOWS`。
+
+    返回:
+        :func:`format_multi_line` 的一行文本；没有任何可用窗口时为空串。
+    """
+    try:
+        requested = list(windows) if windows is not None else []
+    except TypeError:  # 传了不可迭代的窗口列表（如单个 int），当作没有窗口
+        return ""
+    reports: list[dict] = []
+    for days in requested:
+        try:
+            reports.append(_compute(days=days))
+        except Exception:  # noqa: BLE001 - 日报旁路一段，失败就当这个窗口没有
+            continue
+    try:
+        return format_multi_line(reports)
+    except Exception:  # noqa: BLE001 - 兜底：渲染失败也不抛，免得拖垮日报
+        return ""
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────

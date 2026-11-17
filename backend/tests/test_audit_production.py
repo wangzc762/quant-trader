@@ -44,8 +44,14 @@ def _doc(day, regime=_MISSING, candidates=None):
 
 @contextlib.contextmanager
 def _stubbed(*, docs=(), newest=None, codes=0, account=None, holdings=(),
-             regime=None, fail=None):
-    """把 main 的四个取数函数全部打桩。fail 指定哪个函数抛 RuntimeError。"""
+             regime=None, fail=None, shadow_exc=None, equity_rows=None,
+             equity_exc=None):
+    """把 main 的四个取数函数 + 影子/净值两个旁路模块全部打桩。
+
+    fail 指定哪个取数函数抛 RuntimeError；shadow_exc / equity_exc 让对应旁路
+    模块抛异常（用来测「检查没做成就得报警」）；equity_rows 默认给 12 行
+    「现金不变」的健康序列，避免空表被当成「净值序列过短」。
+    """
     account = {"total_investment": 10000.0, "available_cash": 5000.0,
                "total_current_value": 5000.0} if account is None else account
     stubs = {
@@ -56,7 +62,37 @@ def _stubbed(*, docs=(), newest=None, codes=0, account=None, holdings=(),
     }
     if fail:
         stubs[fail] = mock.Mock(side_effect=RuntimeError("boom"))
-    with mock.patch.multiple(m, **stubs) as patched:
+    today = date.today()
+    if equity_rows is None:
+        equity_rows = [{"record_date": (today - timedelta(days=offset)).isoformat(),
+                        "total_assets": 10000.0,
+                        "available_cash": 5000.0,
+                        "market_value": 5000.0,
+                        "holdings_count": 1}
+                       for offset in range(11, -1, -1)]
+
+    shadow_mod = mock.Mock()
+    shadow_mod.DEFAULT_WINDOWS = (20, 60)
+    if shadow_exc is None:
+        shadow_mod._compute = mock.Mock(
+            side_effect=lambda days=60: {"days": int(days), "basket_mean": 1.0,
+                                         "strategy_ret": 4.0, "excess": 3.0,
+                                         "invest": 0.65})
+    else:
+        shadow_mod._compute = mock.Mock(side_effect=shadow_exc)
+    # 同理：允许调用方传异常实例/异常类，测两条告警分支。
+    equity_mod = mock.Mock()
+    if equity_exc is None:
+        equity_mod.get_daily_equity = mock.Mock(
+            side_effect=lambda days=60: list(equity_rows))
+    else:
+        equity_mod.get_daily_equity = mock.Mock(side_effect=equity_exc)
+    modules = {"backend.scripts.shadow_benchmark": shadow_mod,
+               "backend.mysql_db": equity_mod}
+    shim = mock.Mock()
+    shim.import_module = mock.Mock(side_effect=lambda name: modules[name])
+    with mock.patch.multiple(m, **stubs) as patched, \
+            mock.patch.object(m, "importlib", shim, create=True):
         yield patched
 
 

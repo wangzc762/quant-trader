@@ -1474,9 +1474,10 @@ def _shadow_cache_write(line: str) -> None:
 def _shadow_source_line(days: int) -> str:
     """惰性 import ``backend.scripts.shadow_benchmark`` 并取一行文本。
 
-    入口按 ``shadow_line(days=...)`` → ``build_line(days=...)`` 的顺序探测
-    （两个模块版本可能只有一个）；都没有、import 失败、调用抛异常、返回非
-    字符串或空白串，一律返回 ``""``。
+    入口按 ``shadow_lines()``（多窗口：20 日 + 60 日）→ ``shadow_line(days=...)``
+    → ``build_line(days=...)`` 的顺序探测；多窗口那版返回空串时才退回单窗口，
+    保证老模块仍可用。都没有、import 失败、调用抛异常、返回非字符串或空白串，
+    一律返回 ``""``。
     """
     try:
         from backend.scripts import shadow_benchmark as sb
@@ -1484,6 +1485,18 @@ def _shadow_source_line(days: int) -> str:
         logger.debug("[日报] 影子对比模块不可用，跳过该行: %s: %s",
                      type(exc).__name__, exc)
         return ""
+    # 多窗口版优先：20 日与 60 日并列，避免窗口边缘（58 vs 60 交易日差 2.7pp）
+    # 让日报数字忽大忽小。老版本模块只有 shadow_line(days=...) 时退回单窗口。
+    multi = getattr(sb, "shadow_lines", None)
+    if callable(multi):
+        try:
+            line = multi()
+        except Exception as exc:      # noqa: BLE001 - 旁路一行，失败就当没有
+            logger.debug("[日报] 多窗口影子对比失败，退回单窗口: %s: %s",
+                         type(exc).__name__, exc)
+            line = ""
+        if isinstance(line, str) and line.strip():
+            return line
     entry = getattr(sb, "shadow_line", None)
     if not callable(entry):
         entry = getattr(sb, "build_line", None)
