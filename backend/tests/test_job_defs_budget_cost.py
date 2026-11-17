@@ -73,6 +73,20 @@ class FormatDeepBudgetCostTest(unittest.TestCase):
         budget = {"limit_tokens": 600000, "used_tokens": 0, "calls": 0, "cost": 0.0}
         self.assertNotIn("元", job_defs.format_deep_budget(budget))
 
+    def test_unknown_usage_never_carries_cost(self):
+        """限额不可读时用量也是未知 —— 未知的用量不写金额（写了就是假精确）。"""
+        budget = {"used_tokens": None, "calls": None, "cost": 10.66}
+        line = job_defs.format_deep_budget(budget)
+        self.assertIn("限额未知", line)
+        self.assertNotIn("元", line)
+
+    def test_unlimited_zero_usage_never_carries_cost(self):
+        """未设限 + 今天没跑：与「今日尚未使用」分支同口径，不写 ≈0.00 元。"""
+        budget = {"limit_tokens": 0, "used_tokens": 0, "calls": 0, "cost": 0.0}
+        line = job_defs.format_deep_budget(budget)
+        self.assertIn("未设限", line)
+        self.assertNotIn("元", line)
+
     def test_bad_cost_falls_back_to_the_old_line(self):
         for value in (None, True, "10.66", -1.0, math.nan):
             with self.subTest(value=value):

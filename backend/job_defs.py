@@ -1185,7 +1185,10 @@ def format_deep_budget(budget) -> str:
     if data.get("unavailable") or not isinstance(segment, str):
         segment = ""
     # 金额同理：算不出来或不可信时不拼，输出与没有这个功能时逐字节相同。
-    cost_segment = _cost_segment(data.get("cost"))
+    # 没有用量就没有钱可算：``used`` 是 ``None``（限额不可读）或 0（今天没跑）
+    # 时写「≈0.00 元」只是噪声，与「今日尚未使用」分支的口径保持一致。
+    used_tokens = _budget_int(data.get("used_tokens"))
+    cost_segment = _cost_segment(data.get("cost")) if used_tokens else ""
 
     if data.get("unavailable"):
         reason = str(data.get("reason") or "").strip()[:200]
@@ -1193,7 +1196,7 @@ def format_deep_budget(budget) -> str:
         return f"{DEEP_BUDGET_TITLE}：暂时不可读{suffix}"
 
     limit = _budget_int(data.get("limit_tokens"))
-    used = _budget_int(data.get("used_tokens"))
+    used = used_tokens
     calls = _budget_int(data.get("calls"))
 
     if limit is None:
