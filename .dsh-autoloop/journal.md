@@ -9898,3 +9898,48 @@ JSON 里的完整告警列表（真机）：
 3. **持仓级归因**：重新开仓后才有价值（每笔贡献、胜率、平均持有天数）。
 4. **观察 2026-11-18 起的日常**：`account_equity_history` 每天 +1 行，40 个交易日后 60 日窗口自然成立；在此之前如果 20 日窗口出现 `n/a`，说明权益落库断了 —— 那是比影子行更严重的问题，值得单独告警。
 
+
+## 第 22 轮 analyze：净值序列体检 + 影子覆盖留痕
+
+### 22.1 只读诊断（`data/r22_probe.py`）
+
+| 项 | 读数 |
+|---|---|
+| 权益行数 | **21 行**，2026-10-20 → 2026-11-17 |
+| 每行内容 | `total_assets 5582.36 / available_cash 5582.36 / market_value 0 / holdings_count 0` |
+| 首个有记录日之后的交易日 | **20 天，缺 0 天** |
+| 20 日窗口覆盖 | **20/20**（够） |
+| 60 日窗口覆盖 | 20/60，**还差 40 个交易日** |
+| 账户 | `total_investment 5893.06`、`available_cash 5582.36`、`update_time 2026-11-17 14:55` |
+
+「非交易日却有记录 1 天」是冻结快照只到 2026-11-06 造成的假象（11-17 在快照日历外），不是数据问题。
+
+**结论：今天的权益序列是完整的（0 缺口）**。所以「20 日窗口 n/a」今天不会发生，但**没有任何机制保证明天不缺口**：`price_sync` 一旦停，行就停；现有告警只在「最新一行超过 7 天」时才响 —— 一个「隔天跑一次」的坏状态可以一直新鲜、一直缺口。
+
+### 22.2 本轮做什么（三件小事，都是「让报告说实话」）
+
+1. **影子历史留痕**：每天把两份窗口的读数追加一行到 `data/shadow_history.jsonl`（`{day, days, strategy_ret, basket_mean, excess, coverage{covered,required,sufficient}}`）。现在只有当天一行缓存，明天覆盖上来以后，谁也说不清「60 日窗口是哪天开始有的数字」。
+2. **体检加缺口检测**：`equity_gap_warnings(rows, trading_dates)` —— 从首行日期起，若窗口日历里有交易日没有权益记录，且**连续缺失 ≥ 2 天**（容忍单日补记失败），报 `净值序列有 N 天缺口（最近 2026-11-13）`。与现有「行数 <10」「最新 >7 天」互补：那两条管两端，这条管中间。
+3. **日报抬头写成熟度**：标题行后加一句 `净值已记录 21 个交易日（60 日窗口还差 40 天）`。读者不必自己算「还差多久才不是 n/a」。
+
+### 22.3 并行拆分（文件不相交）
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `shadow-history` | `backend/scripts/shadow_benchmark.py` + 新建 `backend/tests/test_shadow_benchmark_history.py` | `history_record(report, *, day) -> dict`（六个键、`None` 保留为 `null`）；`append_history(path, records) -> int`（mkdir -p、LF、按 `(day, days)` 去重——同一天重跑不写重复行、坏行跳过、返回写入条数）；CLI `--append-history PATH`（默认不写）；不影响现有输出 |
+| `audit-equity-gaps` | `backend/scripts/audit_production.py` + 新建 `backend/tests/test_audit_equity_gaps.py` | `EQUITY_GAP_MIN_DAYS = 2`、`equity_gap_warnings(rows, trading_dates) -> list[str]`（从首行日期起算；`trading_dates` 为空/`None` 时静默；缺口 <2 天不报；文案带连续缺失天数与最后一天）；并入 `collect_warnings`（顺序：既有 → 覆盖 → 超额 → 缺口 → 净值） |
+
+我自己：`job_defs` 抬头句 + 把 `append_history` 接进日报生成路径（失败静默，绝不影响日报），以及 journal/HANDOFF。
+
+### 22.4 验收判据（写死）
+
+1. 历史文件：同一天跑两次只有 2 行（两个窗口各一行），字段固定 7 个键，`None` 落成 `null`。
+2. 缺口检测：今天真机（0 缺口）**0 条告警**；人为把某天从 rows 里删掉 → 1 条；只缺 1 天 → 0 条（容忍）。
+3. 抬头句：`净值已记录 21 个交易日（60 日窗口还差 40 天）`，且 60 日覆盖够了以后这句自动变成「已满 60 日」而不是负数。
+4. 容器全量绿（下一相位）。
+
+### 22.5 再下一轮候选
+
+- 拿 `shadow_history.jsonl` 做「现金 vs 篮子」的逐日曲线，判断「闸门该不该被行情软化」（现在只有两个窗口的两个点）。
+- 若权益缺口真的出现，顺手加「自动补记当天权益」（从 `account_summary` 推）。
+
