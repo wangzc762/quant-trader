@@ -34,6 +34,11 @@ DEFAULT_DAYS = 60
 DEFAULT_WINDOWS = (20, 60)
 DEFAULT_CASH = 5600.0
 
+#: 覆盖率下限：窗口里至少 90% 的交易日要有权益快照，才敢报「现行」收益。
+#: 账本 ``account_equity_history`` 只有最近 21 个交易日，60 日窗口必然不够；
+#: 旧实现拿唯一能拿到的一个点算出 ``0.00%``，把「没数据」印成了「收益为零」。
+COVERAGE_MIN_RATIO = 0.9
+
 #: 池文件缺省路径（服务器上是 /app/data/pool_777.txt）。
 DEFAULT_POOL = "/app/data/pool_777.txt"
 #: 每次抽签抽几只。
@@ -111,6 +116,147 @@ def window_dates(rows: Iterable[str], days: int) -> list[str]:
     return [str(day) for day in list(rows)[-count:]]
 
 
+def _strict_date_key(value: object) -> str:
+    """严格归一成 ``YYYY-MM-DD``；不是真实日历日期时返回空串。
+
+    与 :func:`_date_key` 的分工：``_date_key`` 对已信任的行情/账本键做尽力截断，
+    图的是「别抛」；覆盖率必须把坏日期算作「缺席」而不是「多一天」，所以这里要
+    真解析一遍。``bool``、数字、``None``、``"2026-02-30"`` 这类值都返回空串，
+    不抛异常。
+    """
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) < 10:
+        return ""
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def _window_day_list(dates: object) -> list[str]:
+    """把窗口交易日归一成 ``YYYY-MM-DD`` 列表；坏值跳过，不可迭代当空。"""
+    if dates is None:
+        return []
+    if isinstance(dates, (str, bytes)):
+        items: list[object] = [dates]
+    else:
+        try:
+            items = list(dates)  # type: ignore[call-overload]
+        except TypeError:
+            return []
+    days: list[str] = []
+    for item in items:
+        key = _strict_date_key(item)
+        if key:
+            days.append(key)
+    return days
+
+
+def _coverage_int(value: object) -> int:
+    """把覆盖率计数归一成非负 int；布尔或非法值当 0。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _coverage_sufficient(coverage: object) -> bool:
+    """``coverage`` 是否算覆盖充足；非 dict 或 ``required == 0`` 都算不足。
+
+    优先相信 ``sufficient`` 布尔位（那是 :func:`strategy_coverage` 的结论）；
+    手写报告只给了 ``covered`` / ``required`` 时按同一公式重算，免得出现「数字
+    不够却标着充足」的自相矛盾报告。
+    """
+    if not isinstance(coverage, dict):
+        return False
+    flag = coverage.get("sufficient")
+    if isinstance(flag, bool):
+        return flag
+    covered = _coverage_int(coverage.get("covered"))
+    required = _coverage_int(coverage.get("required"))
+    needed = max(1, int(round(required * COVERAGE_MIN_RATIO)))
+    return required > 0 and covered >= needed
+
+
+def strategy_coverage(equity_rows: object, dates: object) -> dict:
+    """统计窗口里有多少个交易日真的有权益快照。
+
+    为什么需要这个数字：账本 ``account_equity_history`` 只有最近 21 个交易日，
+    而日报要跑 60 个交易日窗口。旧实现用唯一能拿到的一个点算出 ``0.00%``——
+    「没数据」被渲染成「收益为零」，形态是错的（今天这个 0 碰巧对，换个窗口就
+    会撒谎）。覆盖率把「有多少天真的有快照」变成显式数字，调用方据此输出
+    ``n/a`` 而不是假数字。
+
+    参数:
+        equity_rows: ``load_equity`` 返回的升序记录；每行至少含 ``record_date``
+            （``datetime.date`` 或 ``"YYYY-MM-DD"`` 字符串）。``None``、非可迭代
+            对象、非 dict 行、缺 ``record_date``、坏日期字符串一律跳过，不抛异常。
+        dates: 该窗口的交易日列表（升序字符串）；``None`` / 空 / 不可迭代时
+            ``required == 0``。
+
+    返回:
+        ``{"covered": int, "required": int, "sufficient": bool}``。``covered``
+        按日期去重（同一天多行只算一天），``required`` 是窗口交易日数，
+        ``sufficient`` 要求 ``required > 0`` 且覆盖天数达到
+        ``max(1, round(required * 0.9))``（即 ≥90%）。
+    """
+    days = _window_day_list(dates)
+    allowed = set(days)
+    if equity_rows is None or isinstance(equity_rows, (str, bytes)):
+        rows: list[object] = []
+    else:
+        try:
+            rows = list(equity_rows)  # type: ignore[call-overload]
+        except TypeError:
+            rows = []
+    covered_days: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = _strict_date_key(row.get("record_date"))
+        if key and key in allowed:
+            covered_days.add(key)
+    required = len(days)
+    needed = max(1, int(round(required * COVERAGE_MIN_RATIO)))
+    return {
+        "covered": len(covered_days),
+        "required": required,
+        "sufficient": required > 0 and len(covered_days) >= needed,
+    }
+
+
+def _coverage_gap(coverage: object) -> str | None:
+    """覆盖不足时返回 ``"21/60"`` 形式的天数；充足或未提供（``None``）返回 None。"""
+    if coverage is None:
+        return None
+    if _coverage_sufficient(coverage):
+        return None
+    numbers = coverage if isinstance(coverage, dict) else {}
+    covered = _coverage_int(numbers.get("covered"))
+    required = _coverage_int(numbers.get("required"))
+    return f"{covered}/{required}"
+
+
+def _normalise_coverage(coverage: object) -> dict:
+    """把外部传入的 ``coverage`` 归一成三键 dict（坏值当 0/0/False）。"""
+    if not isinstance(coverage, dict):
+        return {"covered": 0, "required": 0, "sufficient": False}
+    return {
+        "covered": _coverage_int(coverage.get("covered")),
+        "required": _coverage_int(coverage.get("required")),
+        "sufficient": _coverage_sufficient(coverage),
+    }
+
+
 def _equity_value(row: object) -> float | None:
     """从一行 ``get_daily_equity`` 里取 ``total_assets``。"""
     if not isinstance(row, dict):
@@ -118,18 +264,29 @@ def _equity_value(row: object) -> float | None:
     return _finite(row.get("total_assets"))
 
 
-def strategy_return(rows: Sequence[dict]) -> tuple[float, str]:
+def strategy_return(
+    rows: Sequence[dict], coverage: object = None
+) -> tuple[float | None, str]:
     """用账本首尾 ``total_assets`` 算现行规则的区间收益（百分数）。
 
     现行规则长期 100% 空仓，账本快照仍是判断「这段时间到底赚没赚」最直接的
     依据；没有两行可用快照时按现金处理，收益记 0.0。
 
+    覆盖不足时返回 ``None``（而不是 ``0.0``）：60 日窗口只有 21 天快照时，首尾
+    两点算不出这 60 天的收益，用唯一一个点算出的 ``0.00%`` 是「没数据」而不是
+    「收益为零」。``coverage`` 为 ``None`` 表示调用方不提供覆盖率信息，按旧口径
+    处理（旧单测与旧调用点据此保持逐字节兼容）。
+
     参数:
         rows: ``get_daily_equity`` 形状的升序记录。
+        coverage: :func:`strategy_coverage` 的返回；``None`` 表示不检查覆盖率。
 
     返回:
-        ``(收益百分数, 来源)``；来源为 ``"equity-history"`` 或 ``"cash-only"``。
+        ``(收益百分数, 来源)``；收益为 ``None`` 表示覆盖不足算不出，来源为
+        ``"equity-history"`` / ``"cash-only"`` / ``"insufficient-coverage"``。
     """
+    if _coverage_gap(coverage) is not None:
+        return None, "insufficient-coverage"
     if not isinstance(rows, (list, tuple)) or len(rows) < 2:
         return 0.0, "cash-only"
     first = _equity_value(rows[0])
@@ -186,25 +343,33 @@ def build_report(
     *,
     start: str,
     end: str,
-    strategy_ret: float,
+    strategy_ret: float | None,
     strategy_source: str,
     basket: dict,
     invest: float,
     seeds: Sequence[int],
+    coverage: object = None,
 ) -> dict:
     """组装影子报告；键集合固定，方便 ``--json`` 稳定输出。
 
     参数:
         start: 窗口首个交易日。
         end: 窗口最后一个交易日。
-        strategy_ret: 现行规则区间收益（百分数）。
-        strategy_source: ``"equity-history"`` 或 ``"cash-only"``。
+        strategy_ret: 现行规则区间收益（百分数）；``None`` 表示覆盖不足算不出。
+        strategy_source: ``"equity-history"`` / ``"cash-only"`` /
+            ``"insufficient-coverage"``。
         basket: :func:`basket_stats` 的返回；也接受原始结果列表。
         invest: 仓位比例（0, 1]。
         seeds: 本次使用的随机种子。
+        coverage: :func:`strategy_coverage` 的返回。传了就在报告里带上
+            ``coverage`` 键（``required == 0`` 时也是
+            ``{"covered": 0, "required": 0, "sufficient": False}``）；``None``
+            表示调用方不提供覆盖率信息，报告保持旧的 11 键集合。
 
     返回:
-        固定 11 个键的报告 dict；``basket_mean`` 为空时 ``excess`` 也为空。
+        旧口径 11 个键的报告 dict；带 ``coverage`` 时 12 个键。``basket_mean``
+        为空时 ``excess`` 也为空；覆盖不足时 ``strategy_ret`` / ``excess`` 一律
+        为 ``None``——不拿 ``0.0`` 冒充数字。
     """
     stats = basket if isinstance(basket, dict) else basket_stats(basket)
     mean = _finite(stats.get("mean"))
@@ -217,12 +382,18 @@ def build_report(
         n_baskets = int(stats.get("n", 0))
     except (TypeError, ValueError):
         n_baskets = 0
-    strategy_raw = _finite(strategy_ret)
-    if strategy_raw is None:
+    # 覆盖不足时既不报数字也不报 0.0：报告里的 None 会一路渲染成 n/a。
+    insufficient = _coverage_gap(coverage) is not None
+    strategy_raw = None if insufficient else _finite(strategy_ret)
+    if strategy_raw is None and not insufficient:
         strategy_raw = 0.0
-    strategy = _round2(strategy_raw)
+    strategy = None if strategy_raw is None else _round2(strategy_raw)
     # 超额按调用方给的原始收益算，避免先把策略收益四舍五入再相减产生 0.01 偏差。
-    excess = None if mean is None else _round2(strategy_raw - mean)
+    excess = (
+        None
+        if mean is None or strategy_raw is None
+        else _round2(strategy_raw - mean)
+    )
     invest_value = _finite(invest)
     if invest_value is None:
         invest_value = DEFAULT_INVEST
@@ -232,7 +403,7 @@ def build_report(
             seed_values.append(int(seed))
         except (TypeError, ValueError):
             seed_values.append(seed)  # type: ignore[arg-type]
-    return {
+    report = {
         "start": str(start),
         "end": str(end),
         "strategy_ret": strategy,
@@ -245,16 +416,24 @@ def build_report(
         "seeds": seed_values,
         "excess": excess,
     }
+    if coverage is not None:
+        report["coverage"] = _normalise_coverage(coverage)
+    return report
 
 
 def format_line(report: dict) -> str:
     """把报告渲染成日报里的一行中文；数据不足时返回空串。
 
+    覆盖充足（或报告不带 ``coverage``）时输出与旧版逐字节相同。覆盖不足时把
+    「现行规则+0.0%」换成 ``现行 n/a（净值覆盖 21/60 天）``、把「超额+0.0pp」
+    换成 ``超额 n/a``；篮子收益、区间、仓位子句照常。
+
     参数:
         report: :func:`build_report` 的返回，并额外带 ``days``（交易日数）。
 
     返回:
-        严格格式的一行文本；``basket_mean``/``excess`` 或 ``days`` 缺失时为空串。
+        严格格式的一行文本；``basket_mean`` 或 ``days`` 缺失时为空串。覆盖不足
+        时不再要求 ``strategy_ret`` / ``excess`` 是数字（它们本就该是 ``None``）。
     """
     if not isinstance(report, dict):
         return ""
@@ -265,9 +444,12 @@ def format_line(report: dict) -> str:
     seed_values = report.get("seeds")
     days = report.get("days")
     n_baskets = report.get("n_baskets")
-    if mean is None or excess is None:
+    gap = _coverage_gap(report.get("coverage"))
+    if mean is None:
         return ""
-    if days is None or strategy is None or invest is None or n_baskets is None:
+    if gap is None and (excess is None or strategy is None):
+        return ""
+    if days is None or invest is None or n_baskets is None:
         return ""
     if not isinstance(seed_values, (list, tuple)) or not seed_values:
         return ""
@@ -285,10 +467,16 @@ def format_line(report: dict) -> str:
     spread = ""
     if basket_count >= 2 and low is not None and high is not None:
         spread = f"，区间{low:+.1f}%~{high:+.1f}%"
+    if gap is None:
+        strategy_text = f"现行规则{strategy:+.1f}%"
+        excess_text = f"超额{excess:+.1f}pp"
+    else:
+        strategy_text = f"现行 n/a（净值覆盖 {gap} 天）"
+        excess_text = "超额 n/a"
     return (
         f"影子：近{day_count}交易日 被动篮子{mean:+.1f}%（{basket_count}只×"
-        f"{len(seed_values)}次抽签{spread}/{invest:.0%}仓位）｜现行规则{strategy:+.1f}%"
-        f"｜超额{excess:+.1f}pp"
+        f"{len(seed_values)}次抽签{spread}/{invest:.0%}仓位）｜{strategy_text}"
+        f"｜{excess_text}"
     )
 
 
@@ -304,9 +492,11 @@ def format_window_segment(report: dict) -> str:
     任一缺失或非数值时，丢掉「区间X%~Y%」子句、只保留「（65%仓位）」——就像
     ``format_line`` 丢掉 ``spread`` 但保留仓位子句；``n_baskets`` 存在且小于 2 时
     同样不写区间（与 ``format_line`` 的 ``basket_count >= 2`` 一致），缺失时按两
-    界处理（本段不印抽签只数，不猜）。``days`` / ``basket_mean`` /
-    ``strategy_ret`` / ``invest`` / ``excess`` 任一缺失时整段返回空串（多窗口行
-    里少一段，好过印一个半截数字）。
+    界处理（本段不印抽签只数，不猜）。``days`` / ``basket_mean`` / ``invest``
+    任一缺失时整段返回空串（多窗口行里少一段，好过印一个半截数字）；覆盖充足
+    （或报告不带 ``coverage``）时 ``strategy_ret`` / ``excess`` 也必须齐备，覆盖
+    不足时它们本就该是 ``None``，改印 ``现行 n/a（净值覆盖 21/60 天）`` 与
+    ``超额 n/a``。
 
     参数:
         report: :func:`build_report` 的返回，并额外带 ``days``（实际交易日数）。
@@ -322,7 +512,10 @@ def format_window_segment(report: dict) -> str:
     strategy = _finite(report.get("strategy_ret"))
     invest = _finite(report.get("invest"))
     excess = _finite(report.get("excess"))
-    if mean is None or strategy is None or invest is None or excess is None:
+    gap = _coverage_gap(report.get("coverage"))
+    if mean is None or invest is None:
+        return ""
+    if gap is None and (strategy is None or excess is None):
         return ""
     if days is None:
         return ""
@@ -340,10 +533,11 @@ def format_window_segment(report: dict) -> str:
     detail = f"{invest:.0%}仓位"
     if low is not None and high is not None and (count is None or count >= 2):
         detail = f"区间{low:+.2f}%~{high:+.2f}%/{detail}"
-    return (
-        f"近{day_count}日 篮子{mean:+.2f}%（{detail}）"
-        f"｜现行{strategy:+.2f}%｜超额{excess:+.2f}pp"
-    )
+    if gap is None:
+        tail = f"现行{strategy:+.2f}%｜超额{excess:+.2f}pp"
+    else:
+        tail = f"现行 n/a（净值覆盖 {gap} 天）｜超额 n/a"
+    return f"近{day_count}日 篮子{mean:+.2f}%（{detail}）｜{tail}"
 
 
 def format_multi_line(reports: Sequence[dict]) -> str:
@@ -510,8 +704,8 @@ def _compute(
     """跑一次影子比较，返回报告（含 ``days``/``errors`` 两个运行期键）。
 
     这个函数会调用 ``load_*`` 和 ``simulate``，不是纯函数；纯函数只有
-    ``window_dates`` / ``strategy_return`` / ``basket_stats`` /
-    ``build_report`` / ``format_line``。
+    ``window_dates`` / ``strategy_coverage`` / ``strategy_return`` /
+    ``basket_stats`` / ``build_report`` / ``format_line``。
     """
     count = max(1, int(days))
     current = today or date.today()
@@ -538,11 +732,14 @@ def _compute(
         equity_rows = []
     if not isinstance(equity_rows, (list, tuple)):
         equity_rows = []
+    # 先算覆盖率再算收益：21/60 天快照时 strategy_return 会返回 None，日报据此
+    # 印 n/a，而不是拿唯一一个点算出的 0.00% 冒充「这段没赚没亏」。
+    coverage = strategy_coverage(equity_rows, window)
     window_rows = [
         row for row in equity_rows
         if start <= _row_date(row) <= end
     ]
-    strategy_ret, strategy_source = strategy_return(window_rows)
+    strategy_ret, strategy_source = strategy_return(window_rows, coverage)
 
     all_codes = sorted({code for _, codes in baskets for code in codes})
     try:
@@ -597,6 +794,7 @@ def _compute(
         basket=stats,
         invest=invest,
         seeds=seeds,
+        coverage=coverage,
     )
     report["days"] = len(window)
     report["errors"] = errors

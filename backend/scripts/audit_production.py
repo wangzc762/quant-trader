@@ -19,7 +19,8 @@
 - **不算收益率**：所有金额一律「元」、两位小数；不混百分比。回撤字段来自
   market_regime，已经是百分数（16.06 表示 16.06%），字段名带 ``_pct``。
 - **会喊「机器没在干活」**：除上面几项指标外，还把「影子超额落后被动篮子」
-  （任一窗口 ``excess <= -5.0pp``）和「净值序列过短/停更」写进 ``warnings``。
+  （按窗口取阈值，见 :data:`SHADOW_EXCESS_WARN_PP_BY_WINDOW`）、「净值覆盖不足，
+  超额不可信」和「净值序列过短/停更」写进 ``warnings``。
   影子计算或净值读取失败本身也算一条告警（``影子：计算失败（ExcType）`` /
   ``净值：读取失败（ExcType）``）—— 「这项没做成」不能静默成「这项没问题」。
   ``--no-shadow`` 可跳过影子计算（离线快跑），``--equity-days`` 调净值回看行数。
@@ -42,10 +43,18 @@ from typing import Any, Mapping
 DEFAULT_MAX_POSITION_PCT = 0.20
 DEFAULT_SLOTS = 5
 
-# 影子超额落后阈值（百分点）：<= -5.0pp 就喊一声。取 -5 而不是 0，是因为
+# 影子超额落后阈值（百分点）：excess <= 阈值就喊一声。取 -5 而不是 0，是因为
 # 5 只持仓的抽签离散度本身就有 ±4pp（见 shadow_benchmark.format_line 的区间），
 # 阈值贴着 0 会把运气当信号。
+#
+# 这个常量现在只当**未知窗口的回落值**（以及显式 threshold 读不懂时的兜底）。
 SHADOW_EXCESS_WARN_PP = -5.0
+# 两个窗口的噪声不是一个量级：776 只池、930 个交易日、65% 仓位折算后，滚动
+# 超额的 sd 是 20 日 3.89pp / 60 日 6.55pp。同一个 -5.0pp 落在它们身上分别是
+# -1.29σ（几乎不响）与 -0.76σ（经常误响）—— 「同一个数」在两个窗口里说的
+# 根本不是同一件事。所以按窗口取 -1.5σ：20 日 -6.0pp、60 日 -10.0pp。
+# 表里没有的窗口（例如临时算 45 日）回落到上面那个常量，不猜。
+SHADOW_EXCESS_WARN_PP_BY_WINDOW = {20: -6.0, 60: -10.0}
 # 净值序列告警门槛：少于 10 行算不出像样的区间收益（首尾两点足以被一笔出入金
 # 带偏）；最新一行超过 7 天没更新，说明每日净值落库任务停了。
 EQUITY_MIN_ROWS = 10
@@ -518,10 +527,11 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
 
 # ── 公开 API：影子与净值告警 ───────────────────────────────────────────────
 #
-# 上面那些告警说的是「今天的读数难不难看」，这里两条说的是「机器在不在干活」：
+# 上面那些告警说的是「今天的读数难不难看」，这里三条说的是「机器在不在干活」：
 #
-# - 影子：现行规则与等价被动篮子的同期收益差。规则长期空仓时，这个差值就是
-#   机会成本 —— 落后超过阈值说明「不做事」正在付出代价，而不是中性等待。
+# - 影子覆盖：窗口前段没有权益快照时，超额根本不是这个窗口的读数，先喊「不可信」。
+# - 影子超额：现行规则与等价被动篮子的同期收益差。规则长期空仓时，这个差值就是
+#   机会成本 —— 落后超过该窗口的阈值说明「不做事」正在付出代价，而不是中性等待。
 # - 净值：账户净值曲线是影子对比里「现行规则」一侧唯一的依据。行数太少算不出
 #   区间收益，或最新一行很久没更新（每日落库任务停了），影子行会被静默压成
 #   0.00% —— 那比没有更糟，所以序列本身要单独体检。
@@ -530,27 +540,84 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
 # 便于离线快跑与单测。
 
 
-def shadow_warnings(reports, *, threshold: float = SHADOW_EXCESS_WARN_PP) -> list[str]:
-    """影子超额告警：``excess <= threshold`` 的窗口各一条，按天数升序。
+def _excess_limit(days: int, threshold: float | None) -> float:
+    """某个窗口的落后阈值（pp）：显式阈值优先，否则查窗口表，最后回落常量。
+
+    显式 ``threshold`` 给了但读不懂（字符串 / bool / NaN）时不静默放行，而是
+    退回 :data:`SHADOW_EXCESS_WARN_PP` —— 调用方写错阈值不该变成「一条都不报」。
+    """
+    if threshold is not None:
+        explicit = _num(threshold)
+        return SHADOW_EXCESS_WARN_PP if explicit is None else explicit
+    return SHADOW_EXCESS_WARN_PP_BY_WINDOW.get(days, SHADOW_EXCESS_WARN_PP)
+
+
+def shadow_coverage_warnings(reports) -> list[str]:
+    """净值覆盖不足告警：``coverage.sufficient is False`` 的窗口各一条。
+
+    60 日窗口的起点在 60 个交易日之前，而 ``account_equity_history`` 只有最近
+    一个月 —— 窗口前段根本没有权益快照。此时「现行规则收益」只是某个能拿到的
+    点的读数，超额无从谈起。这条告警说的是「这个数不可信」，不是「这个数很糟」，
+    所以它排在超额告警**前面**：先读「别信」，再读「差多少」。
+
+    参数:
+        reports: 同 :func:`shadow_warnings`。``coverage`` 由 ``shadow_benchmark``
+            写入，形如 ``{"covered": 21, "required": 60, "sufficient": False}``。
+            该键缺失（旧报告，或另一路还没上线）、不是 Mapping、``sufficient``
+            不是明确的 ``False`` 时**不报警、不抛异常** —— 向前兼容优先于多喊
+            一声：读不懂的字段不能冒充「覆盖不足」，也不能让体检挂掉。
+
+    返回:
+        形如 ``影子：近60日 净值只覆盖 21/60 天，超额不可信`` 的列表，按
+        ``days`` 升序，同一天数保持入参顺序。``covered`` / ``required`` 缺失
+        （或读不成整数）按 0 计。
+    """
+    hits: list[tuple[int, int, int, int]] = []
+    for index, item in enumerate(reports or ()):
+        if not isinstance(item, Mapping):
+            continue
+        coverage = item.get("coverage")
+        if not isinstance(coverage, Mapping):
+            continue
+        # 只有明确的 False 才算不足：缺键 / None / 0 / 字符串都按「没说不」处理。
+        if coverage.get("sufficient") is not False:
+            continue
+        days = _as_int(item.get("days"), default=0)
+        if days <= 0:
+            # 读不出窗口就没法写出「近 N 日」，不硬凑一条「近0日」。
+            continue
+        covered = _as_int(coverage.get("covered"), default=0)
+        required = _as_int(coverage.get("required"), default=0)
+        hits.append((days, index, covered, required))
+    hits.sort(key=lambda hit: (hit[0], hit[1]))
+    return [
+        f"影子：近{days}日 净值只覆盖 {covered}/{required} 天，超额不可信"
+        for days, _index, covered, required in hits
+    ]
+
+
+def shadow_warnings(reports, *, threshold: float | None = None) -> list[str]:
+    """影子超额告警：``excess <= 该窗口阈值`` 的窗口各一条，按天数升序。
 
     参数:
         reports: ``shadow_benchmark._compute`` 的多窗口报告列表；每份含
             ``days`` / ``strategy_ret`` / ``excess``（百分数，单位 pp）。
-            缺键、非 Mapping、``excess`` 为字符串/布尔/NaN 的报告一律跳过 ——
-            读不懂的窗口不能冒充「没落后」，也不能让体检挂掉。
-        threshold: 落后阈值（pp，默认 :data:`SHADOW_EXCESS_WARN_PP`）；
-            ``excess == threshold`` 也算命中（``<=``）。
+            缺键、非 Mapping、``excess`` 为 ``None`` / 字符串 / 布尔 / NaN
+            的报告一律跳过 —— 读不懂的窗口不能冒充「没落后」，更不能凑出一条
+            ``-0.00pp`` 的假警，也不能让体检挂掉。
+        threshold: 落后阈值（pp）。默认 ``None`` 表示**按窗口取**：
+            ``days == 20`` → -6.0pp、``days == 60`` → -10.0pp
+            （:data:`SHADOW_EXCESS_WARN_PP_BY_WINDOW`，按各自 sd 的 -1.5σ），
+            表里没有的天数回落 :data:`SHADOW_EXCESS_WARN_PP`（-5.0pp）。
+            显式给出数字则所有窗口都用它（旧口径，便于复现历史结论）。
+            ``excess == 阈值`` 也算命中（``<=``）。
 
     返回:
-        形如 ``影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）`` 的列表。
+        形如 ``影子：近60日 超额-11.20pp 低于阈值-10.0pp（被动篮子为基准）``
+        的列表 —— 文案里写的是该窗口**实际**用的阈值，读者不必回头查表。
         多个窗口各一条，按 ``days`` 升序；同一天数保持入参顺序。
     """
-    limit = _num(threshold)
-    if limit is None:
-        # 阈值读不懂时退回常量，而不是「一条都不报」：调用方出错不该变成静默。
-        limit = SHADOW_EXCESS_WARN_PP
-
-    hits: list[tuple[int, int, float]] = []
+    hits: list[tuple[int, int, float, float]] = []
     for index, item in enumerate(reports or ()):
         if not isinstance(item, Mapping):
             continue
@@ -560,14 +627,15 @@ def shadow_warnings(reports, *, threshold: float = SHADOW_EXCESS_WARN_PP) -> lis
         days = _as_int(item.get("days"), default=0)
         if days <= 0:
             continue
+        limit = _excess_limit(days, threshold)
         if excess > limit:
             continue
-        hits.append((days, index, excess))
+        hits.append((days, index, excess, limit))
     # days 升序（index 只用来让同天数保持原顺序，sort 是稳定的但也写明）。
     hits.sort(key=lambda hit: (hit[0], hit[1]))
     return [
         f"影子：近{days}日 超额{excess:+.2f}pp 低于阈值{limit:.1f}pp（被动篮子为基准）"
-        for days, _index, excess in hits
+        for days, _index, excess, limit in hits
     ]
 
 
@@ -635,13 +703,16 @@ def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
         today: ``date`` / ISO 字符串，默认 :func:`datetime.date.today`。
 
     返回:
-        新列表（不改 ``report``）：既有告警原序在前，随后影子超额、净值序列。
+        新列表（不改 ``report``）：既有告警原序在前，随后影子覆盖不足、影子超额、
+        净值序列。覆盖不足排在超额前面，是因为它说的是「这个超额不可信」——
+        先别信，再谈差多少。
     """
     data = report if isinstance(report, Mapping) else {}
     existing = data.get("warnings")
     warnings: list[str] = []
     if isinstance(existing, (list, tuple)):
         warnings = [str(item) for item in existing]
+    warnings.extend(shadow_coverage_warnings(shadow_reports))
     warnings.extend(shadow_warnings(shadow_reports))
     if equity_rows is not None:
         today_date = _parse_date(today) or date.today()

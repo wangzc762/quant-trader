@@ -1,4 +1,4 @@
-﻿"""``audit_production`` 的影子超额 / 净值序列告警（第 17 轮新增）。
+"""``audit_production`` 的影子超额 / 净值序列告警（第 17 轮新增）。
 
 这些用例只喂纯数据：不连 Mongo/MySQL、不读行情，也不 import 真的
 ``shadow_benchmark`` / ``backend.mysql_db``（用 ``sys.modules`` 里的假模块顶替）。
@@ -109,26 +109,28 @@ def _run_main(argv, loaders):
 
 class AuditShadowWarnTest(unittest.TestCase):
     def test_hit_produces_exact_sentence(self):
-        warnings = m.shadow_warnings([_shadow_report(60, -7.46)])
+        # 阈值按窗口取：60 日是 -10.0pp（20 日是 -6.0pp），见
+        # SHADOW_EXCESS_WARN_PP_BY_WINDOW 的 sd 依据。
+        warnings = m.shadow_warnings([_shadow_report(60, -10.46)])
         self.assertEqual(
             warnings,
-            ["影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）"])
+            ["影子：近60日 超额-10.46pp 低于阈值-10.0pp（被动篮子为基准）"])
 
     def test_above_threshold_is_silent(self):
-        self.assertEqual(m.shadow_warnings([_shadow_report(60, -4.99)]), [])
+        self.assertEqual(m.shadow_warnings([_shadow_report(60, -9.99)]), [])
 
     def test_boundary_equal_to_threshold_counts_as_hit(self):
-        # 口径是 <=：正好 -5.0pp 也要喊。
+        # 口径是 <=：正好碰到该窗口的阈值也要喊（20 日阈值 -6.0pp）。
         self.assertEqual(
-            m.shadow_warnings([_shadow_report(20, -5.0)]),
-            ["影子：近20日 超额-5.00pp 低于阈值-5.0pp（被动篮子为基准）"])
+            m.shadow_warnings([_shadow_report(20, -6.0)]),
+            ["影子：近20日 超额-6.00pp 低于阈值-6.0pp（被动篮子为基准）"])
 
     def test_multiple_windows_sorted_by_days(self):
         warnings = m.shadow_warnings(
-            [_shadow_report(60, -8.0), _shadow_report(20, -6.0)])
+            [_shadow_report(60, -10.5), _shadow_report(20, -6.0)])
         self.assertEqual(warnings, [
-            "影子：近20日 超额-6.00pp 低于阈值-5.0pp（被动篮子为基准）",
-            "影子：近60日 超额-8.00pp 低于阈值-5.0pp（被动篮子为基准）",
+            "影子：近20日 超额-6.00pp 低于阈值-6.0pp（被动篮子为基准）",
+            "影子：近60日 超额-10.50pp 低于阈值-10.0pp（被动篮子为基准）",
         ])
 
     def test_skips_missing_or_invalid_reports(self):
@@ -226,13 +228,13 @@ class AuditCollectWarningsTest(unittest.TestCase):
         report = {"warnings": ["甲", "乙"]}
         got = m.collect_warnings(
             report=report,
-            shadow_reports=[_shadow_report(60, -7.46)],
+            shadow_reports=[_shadow_report(60, -10.46)],
             equity_rows=_equity_rows(3, newest=TODAY),
             today=TODAY,
         )
         self.assertEqual(got, [
             "甲", "乙",
-            "影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）",
+            "影子：近60日 超额-10.46pp 低于阈值-10.0pp（被动篮子为基准）",
             "净值序列只有 3 行（<10），无法计算区间收益",
         ])
         # 返回新列表，不改入参。
@@ -261,10 +263,10 @@ class AuditCollectWarningsTest(unittest.TestCase):
         # main() 在「读取失败」时传 None：失败已单独报警，这里不该再补一条
         # 误导性的「只有 0 行」。
         got = m.collect_warnings(
-            report={}, shadow_reports=[_shadow_report(60, -9.0)],
+            report={}, shadow_reports=[_shadow_report(60, -10.2)],
             equity_rows=None)
         self.assertEqual(
-            got, ["影子：近60日 超额-9.00pp 低于阈值-5.0pp（被动篮子为基准）"])
+            got, ["影子：近60日 超额-10.20pp 低于阈值-10.0pp（被动篮子为基准）"])
 
     def test_all_returned_items_are_str(self):
         got = m.collect_warnings(
