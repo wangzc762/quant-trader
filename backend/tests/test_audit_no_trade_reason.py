@@ -268,15 +268,27 @@ class AuditNoTradeReasonBuildReportTest(unittest.TestCase):
         self.assertEqual(report["no_trade_reason"],
                          "为什么没买：没有候选过 0.60 线（最高分不足）")
 
-    def test_format_report_gains_no_new_line(self):
-        # 体检表不许多一行：新键只给日报用，format_report 的渲染逐字不变。
+    def test_format_report_renders_the_reason_once(self):
+        # 第 29 轮起体检表也渲染这一行（位置：单笔预算之后、分隔线之前），
+        # 但只渲染一次、且不带重复的「为什么没买：」前缀。
         kwargs = _green_kwargs()
         kwargs["screening_docs"] = [_doc("2026-11-16", "防御", [
             _cand(price=100.0, tech=0.90)])]
         report = m.build_report(**kwargs)
         text = m.format_report(report)
-        self.assertNotIn("为什么没买", text)
+        lines = [ln for ln in text.splitlines() if ln.startswith("为什么没买")]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("为什么没买：", lines[0])
         self.assertIn("生产体检报告", text)
+
+    def test_format_report_stays_silent_when_there_is_a_trade(self):
+        # 有可执行买点时 reason 是空串 → 整张表不许多一行（旧契约仍然成立）。
+        kwargs = _green_kwargs()
+        kwargs["screening_docs"] = [_doc("2026-11-16", "进攻", [
+            _cand(price=3.00, tech=0.90)])]
+        report = m.build_report(**kwargs)
+        self.assertEqual(report.get("no_trade_reason"), "")
+        self.assertNotIn("为什么没买", m.format_report(report))
 
 
 if __name__ == "__main__":
