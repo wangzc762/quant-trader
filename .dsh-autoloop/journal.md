@@ -9798,3 +9798,56 @@ PowerShell 里 `ssh host "sh -c 'cmd; echo rc=\$?'"` —— `$?` 会被 **PowerS
 - **日报加「本周期已运行天数」**：让人一眼看出「这个 60 日窗口其实只有 21 天数据」。
 - **持仓级归因**（重新开仓后）。
 
+
+### 20.1 交付（commit `50f7eea`）
+
+| 文件 | 改动 |
+|---|---|
+| `backend/scripts/shadow_benchmark.py` | `COVERAGE_MIN_RATIO=0.9`、`_strict_date_key`/`_window_day_list`/`_coverage_int`/`_coverage_sufficient`/`strategy_coverage`/`_coverage_gap`/`_normalise_coverage`；`strategy_return(rows, coverage=None)` 覆盖不足 → `(None, "insufficient-coverage")`；`build_report(..., coverage=None)`；`format_line`/`format_window_segment` 二选一渲染；`_compute` 每窗口先算 coverage |
+| `backend/scripts/audit_production.py` | `SHADOW_EXCESS_WARN_PP_BY_WINDOW={20:-6.0, 60:-10.0}`（未知窗口回落 `-5.0`）、`_excess_limit`、`shadow_coverage_warnings`、`shadow_warnings(..., threshold=None)` 按窗口取阈值、`collect_warnings` 顺序：既有 → 覆盖 → 超额 → 净值 |
+| 测试 | 新增 `test_shadow_benchmark_coverage.py`（37 例）、`test_audit_window_thresholds.py`（31 例）；改 `test_audit_shadow.py` 5 处旧断言（它们硬编码了「所有窗口都用 −5.0」） |
+
+### 20.2 真机形态（改动后第一次跑，`data/r20_verify.py`）
+
+```
+影子：近20日 篮子-1.09%（区间-2.31%~-0.19%/65%仓位）｜现行+0.00%｜超额+1.09pp；
+      近60日 篮子-7.46%（区间-12.99%~-4.46%/65%仓位）｜现行 n/a（净值覆盖 20/60 天）｜超额 n/a
+```
+
+报告结构：20 日 `{strategy_ret 0.0, excess 1.09, coverage {20/20, sufficient True}}`、60 日 `{strategy_ret None, excess None, coverage {20/60, sufficient False}}`。
+
+告警：`影子：近60日 净值只覆盖 20/60 天，超额不可信` —— **恰好 1 条**，且超额告警 0 条（因为超额在覆盖不足时本身是 `None`，不会凑出 `-0.00pp` 的假警）。合并顺序实测：覆盖告警 → 净值过短告警。
+
+20 日窗口今天覆盖 20/20：`account_equity_history` 21 行，窗口正好取最近 20 个交易日，所以 20 日那一半是有据的、60 日那一半没有 —— 同一行里一半数字一半 `n/a`，正是想要的样子。
+
+### 20.3 「覆盖充足时逐字节不变」的证据
+
+worker 用「HEAD 版快照 vs 新版」做了穷举对拍（`format_line` 15,360 组、`format_window_segment` 15,360 组、带 sufficient 覆盖的报告 800 组、`build_report` 不带 coverage 50 组、`format_multi_line` 150 批、`strategy_return` 旧行集 9 组）→ `MISMATCHES: 0`、`BYTE-IDENTICAL: OK`。
+
+设计取舍：`build_report` 的 `coverage` 做成 opt-in（不传时报告仍是旧 11 键），因为 `test_shadow_benchmark.py::ShadowBenchBuildReportTest::test_key_set_is_fixed` 断言键集合恰好 11 个；`_compute` 永远传 → 日报与 `--json` 是 12 键、必带 coverage。这样旧断言一字未改，新语义只在真实路径生效。
+
+### 20.4 旧断言为什么必须改（5 处）
+
+`test_audit_shadow.py` 里 5 条用例把 `-5.0pp` 写进了期望字符串，而新语义下：60 日阈值是 −10.0、20 日是 −6.0。于是像 `60 日 −7.46pp` 这种输入**按设计不再告警**（−7.46 > −10.0），旧断言红是正确行为。
+
+改法不是放宽断言，而是让每条用例落在**它自己窗口**的边界上：60 日样本移到 −10.5/−10.46/−10.2，20 日边界移到 −6.0，并保留「`<=` 含等号」的语义。改后 286 例全绿（本机 + 容器各跑一遍）。
+
+顺带确认一个方向性误解：我上一轮在拆解里写的「同一 −7pp 在 20 日不触发、60 日触发」是**反的** —— −7.0 ≤ −6.0 在 20 日触发，−7.0 > −10.0 在 60 日不触发。已经按正确方向写测试。
+
+### 20.5 测试
+
+| 范围 | 结果 |
+|---|---|
+| 本机 10 个相关模块 | `Ran 286 tests in 113.916s` / **OK** |
+| 容器同 10 个模块 | `Ran 286 tests in 1.882s` / **OK** |
+| 新增用例 | 37（覆盖）+ 31（阈值）= 68 |
+| 改动旧断言 | 5 处（`test_audit_shadow.py`） |
+
+容器里快 60 倍，因为 `test_daily_report` 的打桩在本机仍要走几次 Mongo DNS 超时；容器内有库，直接返回。
+
+### 20.6 下一轮
+
+1. **等 60 个交易日**：`account_equity_history` 每天在涨，60 个交易日后那条告警会自然消失、`n/a` 变数字；在那之前不要为了让数字好看去放宽 `COVERAGE_MIN_RATIO`。
+2. **日报加「已运行天数」**：现在 `n/a（净值覆盖 20/60 天）` 已经说清楚，下一步可以把「本策略上线第 40 个交易日」也写进标题，让读者不必自己算。
+3. **持仓级归因**：重新开仓后才有价值。
+
