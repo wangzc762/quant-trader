@@ -3712,3 +3712,33 @@ attribution: {"code": "601398", "instrument_type": "stock",
 2. 量「过去 30 天有多少天本来没有可执行标的」，作为 `deep_skip_when_no_executable` 默认开/关的依据；
 3. 日报补「本周 / 本月累计花费」；
 4. `deep_cost_report.py` 复用 `deep_budget.estimate_cost`。
+
+## §91 第 38 轮：深度分析「先护栏，再省钱」（2026-11-17）
+
+### 91.1 一句话
+`deep_skip_when_no_executable` 已在 YAML 与生产 Mongo 打开，但新增了一条**优先于开关**的护栏：有持仓时永不跳过深度分析。同时把「今天花了多少钱」做成可查的周/月窗口，并把 `deep_cost_report` 的单价合并到 `deep_budget`（同一批文档两个报表不再各算各的）。
+
+### 91.2 为什么（数据）
+- 2026-11-03 起的 11 个交易日：58 次深析、17,283,264 token、**79.10 元**，**100% 落在 `executable_now == 0` 的日子**；同期成交 **0 笔**（账户 2026-08-28 后无交易）。
+- 折算年化 ≈30% 本金；一次深析实测 128,684 token ≈0.7 元（历史 p50 294,980、p90 565,095 —— 长尾）。
+- 跳过只是把这一批候选降级为**快速分析**，不是不分析。
+
+### 91.3 三个改动
+1. `backend/scheduler.py::_deep_skip_all_candidates(..., position_codes=None)`：`held` 非空 → `(False, "")`，连档位都不读；docstring 记录「原先靠 `fixed_stocks` 命名巧合成立」的风险与「strict 读持仓失败会终止整轮，所以空集合=真空仓」。
+2. `backend/engine/deep_budget.py`：`cost_between(days)` / `week_cost()` / `month_cost()`，上海自然日窗口；`cost` 缺失/脏值用 `estimate_cost` 重算（脏字段不代表免费）；库不可用 → `None`（绝不 0.0）。
+3. `backend/scripts/deep_cost_report.py`：删 25 行自带计价，复用 `deep_budget`；模块缺席时逐位相等的兜底；`--price-in/--price-out` 优先级不变。
+
+### 91.4 验证
+- 护栏真机：今天 15 个候选 / 防御档 —— 无持仓 `skip=true`（`候选既不满足大盘闸门，也买不起一手`），有持仓 `skip=false`。
+- 开关真机：Mongo `$set analysis.deep_skip_when_no_executable` 后 `get_config()` 为 `true`。
+- 计价：改动前后 `deep_cost_report --days 14 --json` **逐字节相同**。
+- 测试：新增 76 例，合并后 254 例本地全绿；容器全量留到 test 相位。
+
+### 91.5 两个注意
+- **金额显示仍是 4 位小数，但数值按分取整**（`estimate_cost` 末行 `round(...,2)`）→ 尾两位恒为 0。改显示位数要同步 25 处期望 + golden 文本，记作「以后清的口径债」。
+- **配置真身是 Mongo `user_config`**，改 `config.yaml` 只影响「没有 Mongo 覆盖时」的默认值；本轮两处都改了。
+
+### 91.6 下一步
+1. 攒 5 个交易日后用归因（`code/decision_action/decision_confidence`）算深析 1/5/20 日超额，再决定 `deep_analyze_limit`。
+2. 日报补本周/本月金额（窗口函数已就绪）。
+3. 额度 A/B/C 交用户选：A 600k（自适应后 ≈1 次/天）、B 3M、C 3M + `deep_analyze_limit: 2`。

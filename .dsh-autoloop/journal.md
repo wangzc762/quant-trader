@@ -10947,3 +10947,47 @@ RESULT: PASS
 - 深析价值评估仍缺样本（`code` 从 11-17 才有），至少再攒 4 个交易日；
 - 结构性观察：账户 58 个交易日空仓，日报已能解释「为什么没买」，下一步该回答
   **「防御档还要不要每天跑筛选」** —— 筛选不花钱，但每天 5 次深析 + 新闻预热才是成本。
+
+## 第 38 轮 optimize（2026-11-17 18:15）—— 深度分析：先加护栏，再省钱
+
+### 38.1 一句话
+把 `deep_skip_when_no_executable` 打开（YAML + 生产 Mongo 都改了），但**先给「有持仓」加显式护栏**：持仓日的深度分析产出的是卖出建议，跳过它省下的钱抵不上一个没卖出去的仓位。同时把「花掉多少钱」从日报扩到周/月，并让 `deep_cost_report` 复用同一份计价。
+
+### 38.2 数据（为什么值得关）
+`data/r37_deep_days.py`（只读）把 `token_usage` 的 `deep_signal` 按上海自然日聚合，并对齐当天 `screening_results` 的 `executable_now`（预算 1,116.47 元）：
+
+| 区间 | 深析次数 | token | 金额 | 其中「可执行数 = 0」的日子 |
+|---|---|---|---|---|
+| 2026-11-03 → 11-17（11 个交易日） | 58 | 17,283,264 | **79.10 元** | **100.0%** |
+| 同期成交 | — | — | — | **0 笔** |
+
+单日 7.28–11.17 元；79.10 元 ≈ 本金 1.34%，按 11 天折算年化 ≈30%。今天（11-17）实测：15 个候选全被防御档拦下，其中只有 2 只一手买得起（688223 390 元、601398 905 元）。
+
+### 38.3 代码
+| 文件 | 改动 |
+|---|---|
+| `backend/scheduler.py` | `_deep_skip_all_candidates(..., position_codes=None)` 新增护栏：`held` 非空 → 直接 `(False, "")`，连档位都不读；调用点传 real 的券商持仓 / sim 的本地持仓；docstring 写明「原先只是靠 `fixed_stocks` 的变量名巧合成立」，以及「`get_holdings(strict=True)` 读不到会终止整轮，所以空集合是可信的真空仓」 |
+| `backend/engine/deep_budget.py` | `cost_between(days)` / `week_cost()` / `month_cost()`：上海自然日窗口，`[今天-(span-1) 天 00:00, 明天 00:00)`；单条金额优先用库里的 `cost`（含 0），缺失/脏值用 `estimate_cost` 按当前 env 单价重算；库不可用 → `None`（**不返回 0.0**）；空窗口 `0.0`；先求和再 `round(x, 2)` |
+| `backend/scripts/deep_cost_report.py` | 删掉自带的单价常量与 `estimate_cost`，改为惰性探测并复用 `deep_budget` 的 `price_in_per_mtok()` / `estimate_cost()`；模块缺席时用逐位相等的兜底；`--price-in/--price-out` 仍优先 |
+| `config.yaml` + Mongo `user_config` | `analysis.deep_skip_when_no_executable: false → true` |
+
+新增测试 48（窗口）+ 25（报表计价）+ 3（护栏）= 76 例；合并后本地 `test_deep_budget_* + test_deep_cost_report* + test_scheduler_deep_gate + test_suite_integrity` = **254 例 OK**。
+
+### 38.4 真机验证（`quant-scheduler`，只读 + 一次真实深析）
+- 护栏（`data/r38_guard_probe.py`，今天的 15 个候选、档位防御）：
+  - 无持仓 → `{"skip": true, "reason": "候选既不满足大盘闸门，也买不起一手"}`
+  - 有持仓（`001283`）→ `{"skip": false, "reason": ""}` → **RESULT PASS**
+- 开关生效：Mongo `before {holdings_fast: true}` → `after {deep_skip_when_no_executable: true, holdings_fast: true}`，`get_config()` 读到 `true`。
+- 计价统一：同一批 58 条文档，`deep_cost_report --days 14 --json` 改动前后 **JSON 逐字节相同**（`cmp` = SAME）。
+- 顺带确认一次真实深析（`601398`、11.7 分钟、128,684 token ≈0.7 元）能落进 `token_usage` 的 `code/decision_action/decision_confidence`。
+
+### 38.5 三个坑
+1. **`python /app/data/xxx.py` 里 `import scheduler` 会失败** —— 得写 `from backend import scheduler`（脚本目录在 `sys.path[0]`，`/app` 不在）。
+2. **PowerShell 5.1 的 `Get-Content -Raw` 按 ANSI 读**，把 UTF-8 中文写成乱码再存回去 → 文本文件一律用 write 工具或 python 写，别用 `Get-Content`/`Set-Content` 改中文。
+3. **金额取整口径**：`deep_budget.estimate_cost` 末行 `round(..., 2)`（按分），而报表渲染 4 位小数 → 文本里会出现 `¥79.0800` 这种「两位尾数恒为 0」的假精度。已写进 `_money` 的 docstring，并标为「以后要清的口径债」：改显示位数要同时改 25 处测试期望和整份 golden 文本，不划算。
+
+### 38.6 下一步（优先级）
+1. **攒 5 个交易日**后用新归因算深析的 1/5/20 日超额：值不值再决定 `deep_analyze_limit`（前 2 名 vs 前 5 名）。
+2. 日报补「本周 / 本月 ≈X 元」（窗口函数已就绪，接线 + 测试即可）。
+3. 额度 A/B/C 留给用户选：A 维持 600k（自适应后一天只够 1 次深析）、B 提到 3M、C 3M + `deep_analyze_limit: 2`。
+4. 深析耗尽后的「当天静默降级」要在日报里说人话（现在只显示「剩余 0」）。
