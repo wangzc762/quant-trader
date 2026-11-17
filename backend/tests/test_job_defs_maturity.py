@@ -58,7 +58,12 @@ class MaturityLineTest(unittest.TestCase):
                     raise exc
                 return rows
 
-        with patch.dict(sys.modules, {"backend.mysql_db": FakeDb}):
+        import backend
+
+        # 只 patch sys.modules 不够：`from backend import mysql_db` 先取包属性，
+        # 容器里真实模块早就 import 过，假模块会被静默忽略（本机过得去、容器红）。
+        with patch.dict(sys.modules, {"backend.mysql_db": FakeDb}), \
+                patch.object(backend, "mysql_db", FakeDb, create=True):
             return job_defs._equity_maturity_line()
 
     def test_counts_partial_window(self):
