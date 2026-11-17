@@ -3503,3 +3503,35 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 **85.5 下一轮**：影子攒够 10 天后写判读规则；60 日窗口还差 38 个交易日；
 把「为什么没买」接进 `audit_production` 的文本报告。
 
+
+## 86. 第 29 轮：体检表补「为什么没买」；日报位置断言改成相对顺序
+
+### 86.1 一句话
+
+文本体检表现在会多一行 `为什么没买  防御档拦截 15 只候选（其中买得起 2 只）`；日报的 6 处「末尾第 N 行」断言换成了相对顺序断言，以后再加旁路不会再假红。
+
+### 86.2 体检表新增的一行
+
+- `backend/scripts/audit_production.py`：`_clip_line`、`_no_trade_line(report)`；`format_report` 在「单笔预算」之后插入，空串时不产生元素（逐字节不变）。
+- 真机 `diff`：`10a11` 一行新增，2,757 → 2,830 字节，rc 仍 1。
+- 八种「没有理由」的形态（缺键/None/空串/空白/int/0/True/list）整串相等。
+- 对齐：`为什么没买` 是 10 个显示列，按既有 pad 规则会得到 0 空格，取「标签 + 2 空格」（值从第 12 列起）。
+
+### 86.3 位置断言 → 相对顺序
+
+- 新增 `backend/tests/_report_order.py`：`index_of` / `assert_has` / `assert_before`。
+- 改 6 处（audit / no_trade×2 / shadow×2 / daily_report），另加 4 个「新旁路仍绿」用例。
+- 覆盖不削弱：找不到行即抛 `AssertionError`，顺序反了 `assertLess` 抓。
+
+### 86.4 这轮的红是「契约变了」
+
+- `test_audit_no_trade_reason::test_format_report_gains_no_new_line` 断言「体检表不许多一行」，本轮正是要改它 → 拆成「渲染一次」与「有成交时不渲染」两条。
+- 三种红的成因要分开记：①位置断言被新旁路挤掉（→ 相对顺序）；②旧契约用例没同步（→ 改契约先搜旧断言）；③环境差异（→ 桩掉旁路或同源取数）。**都不该靠「把新功能桩掉」消红。**
+
+### 86.5 提交
+
+`bc8b07c`（功能+测试）、`eb42494`（旧契约用例）、`3777c8b`（docstring）；已推 gitee，服务器 `3777c8b`，工作树干净；容器全量 **6026 tests / OK (skipped=24)**。
+
+### 86.6 下一步
+
+① 影子判定规则（等历史留痕 ~10 条）；② `shadow_history_report` 接进日报看趋势；③ 在线集中度/波动率指标（等有持仓）；④ `no_trade_reason` 的新路径（配额拦截等）。

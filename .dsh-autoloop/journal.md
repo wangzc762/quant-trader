@@ -10352,3 +10352,73 @@ AssertionError: '为什么没买：今天没有可买标的（原因未细分）
 1. **影子判定规则**（需要历史留痕积累到 ~10 条才能定规则；当前只有 2 行，先挂起）；
 2. `shadow_history_report` 接进日报附件（历史趋势，而非单日读数）；
 3. 组合级风险指标（相关性/集中度的在线版本，第 39 轮那套只做过离线版）。
+
+## 第 29 轮 optimize（体检表补「为什么没买」+ 位置断言还债）
+
+两条并行都落地了，而且**容器全量第一次抓到的红，是「契约变了但旧测试没改」，不是环境差异** —— 这是这轮最值钱的一句话。
+
+### 29.1 `audit_production` 文本报表新增一行
+
+`build_report` 早就有 `no_trade_reason`（第 26 轮加的），但只有 `--json` 和空仓日报看得到，文本体检表里没有。现在补上：
+
+```
+单笔预算  1116.47 元
+为什么没买  防御档拦截 15 只候选（其中买得起 2 只）
+----------------------------------------------------------------------
+告警      3 条
+```
+
+- 新增 `_clip_line(text, width=LINE_WIDTH)`（超 100 列截断 + `…`）与 `_no_trade_line(report)`（缺键 / None / 非 str / 空白 → 空串；剥掉句子里自带的 `为什么没买：` 前缀再拼，避免同一句出现两遍）。
+- 位置：紧跟「单笔预算」之后、分隔线之前。空串时**不产生列表元素**（`*([line] if line else [])`），所以整份输出逐字节不变。
+- 对齐取舍：既有标签都 pad 到 10 个显示列（CJK 记 2 列），`为什么没买` 恰好 10 列、按规则会得到 0 空格 → **取「标签 + 2 空格」**，值从第 12 列起（其它行第 10 列）。宁可与相邻行差 2 列，也不让标签和值黏在一起；注释写在代码里。
+- 验证三件：
+  1. 本地 `test_audit_no_trade_line`（18 例）+ `test_audit_production` + `test_suite_integrity` = 60 例 OK；
+  2. 容器真机 `diff` 旧输出 vs 新输出：**只有 `10a11` 一行新增**（2,757 → 2,830 字节），rc 仍是 1（有告警的约定码）；
+  3. 手写 report 对拍：缺键/None/空串/纯空白/int/0/True/list/dict 八种情况整串相等，行数不变。
+
+### 29.2 位置断言改成相对顺序
+
+新增 `backend/tests/_report_order.py`（55 行，非 test 模块）：`index_of(lines, prefix)`、`assert_has`、`assert_before(case, lines, first, second)`。6 处改成「两段都存在 + 相对顺序」：
+
+| 文件 | 原来 | 现在 |
+|---|---|---|
+| `test_job_defs_audit.py` | `lines[-1] == 体检行`、`lines[-2].startswith("深度分析预算：")` | `assertIn(体检行)` + `预算 → 体检` |
+| `test_job_defs_no_trade.py` | `lines[-2] / lines[-1]` 钉死「为什么没买 → 影子」 | 三行逐个 `assertIn` + `体检 → 为什么没买 → 影子` |
+| `test_job_defs_no_trade.py` | `text.endswith("为什么没买：…")` | `assertIn` + `已运行任务 → 为什么没买` |
+| `test_job_defs_shadow.py` | `lines[-2] == 影子`、`lines[-1].startswith("执行层：")` | `assertIn(影子)` + `影子 → 执行层` |
+| `test_job_defs_shadow.py` | `text.endswith(AUDIT_LINE)` | `assert_has(AUDIT_LINE)` + `体检 → 执行层` |
+| `test_daily_report.py` | `splitlines()[-1].startswith("执行层：")` | 保留逐字节相等 + `assert_before("已运行任务", "执行层：")` |
+
+外加 4 个「新旁路仍绿」用例，各自模拟一种「以后又加了一段」：体检后加影子/理由、影子与执行层之间插一段「回撤」、末尾追加「成熟度」、全参数填满后再追一段。**这些用例在旧写法下会红，在新写法下绿。**
+
+覆盖没有削弱：`index_of` 找不到就抛 `AssertionError`（「这行没生成」照样红），`assertLess` 抓顺序反了。
+
+### 29.3 容器全量：先红后绿（红的原因值得记）
+
+第一次跑（`bc8b07c`）：`Ran 6025 tests / FAILED (failures=1)`，唯一的红是
+`test_audit_no_trade_reason.AuditNoTradeReasonBuildReportTest::test_format_report_gains_no_new_line`
+—— 它是第 26 轮那个 worker 写的，断言**「体检表不许多一行」**，正是本轮要改掉的契约。
+
+这不是环境差异，是**契约变更没同步测试**。修法：拆成两条
+`test_format_report_renders_the_reason_once`（恰好一行、不带重复前缀）与
+`test_format_report_stays_silent_when_there_is_a_trade`（有可执行买点时仍不许出现）。
+第二次跑（`eb42494`）：**`Ran 6026 tests in 195.839s / OK (skipped=24)`**，`^(ERROR|FAIL):` 计数 0。
+
+> 记一笔：前三轮的红都是「位置断言被新旁路挤掉」，这一轮的红是「旧契约用例」。前者的正解是本节的相对顺序断言，后者的正解是**改契约时先搜旧断言**。两种红都不该靠「把新功能桩掉」来消。
+
+### 29.4 提交
+
+| commit | 内容 |
+|---|---|
+| `bc8b07c` | feat：体检表渲染「为什么没买」；测试改相对顺序断言 |
+| `eb42494` | test：旧契约用例改成「渲染一次 / 有成交时不渲染」 |
+| `3777c8b` | docs：`format_report` docstring 写清该行的契约 |
+
+均已 push，服务器 `git reset --hard` 到 `3777c8b`，工作树干净。
+
+### 29.5 下一轮候选（按价值排序）
+
+1. **影子判定规则**：`data/shadow_history.jsonl` 现在 2 行，等积累到 ~10 条（约两周）再定「超额连续 N 天为负就降仓/停手」的阈值，否则规则会被 2 个样本带偏；
+2. **`shadow_history_report` 接进日报**：现在它是个独立脚本，日报只有当日两条窗口读数，没有趋势；
+3. **在线集中度/波动率指标**：第 39 轮那套相关性体检只有离线版（读 `wf_orders_base.jsonl`），生产持仓为空时无意义，等有持仓再补；
+4. **`no_trade_reason` 的第七种情形**：现在兜底是「原因未细分」，等出现「过线但被配额拦住」这类新路径时再扩。
