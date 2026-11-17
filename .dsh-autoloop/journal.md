@@ -10789,3 +10789,89 @@ extra(no decision): {'code': 'SZ000001'}
 3. **口径统一**：让 `deep_cost_report` 直接复用 `deep_budget.estimate_cost`，
    避免 CLI 与日报各算一套（今天两边的默认价一致，但改价时会漂）。
 4. 额度三选一（A/B/C）仍等用户决定；在那之前 `QT_DEEP_DAILY_TOKEN_BUDGET` 不动。
+
+## 第 36 轮 test：金额段的四个边界、一次真跑的深析、以及顺手修掉的「≈0.00 元」
+
+第 35 轮把 `≈元` 放进预算行，本轮按 test 相位把它按边界逐个戳一遍，并在过程中发现一个
+自己写的展示层缺陷（已当场修掉）。
+
+### 36.1 边界验证（真实容器 `quant-scheduler`、只读）
+
+| 场景 | 结果 |
+|---|---|
+| 默认价（2.0/M 入、8.0/M 出） | `…今日 5 次调用｜≈10.66 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次` |
+| `QT_PRICE_IN_PER_MTOK=abc`、`QT_PRICE_OUT_PER_MTOK=-1` | 回落默认 `2.0 / 8.0`，金额仍 `10.66` |
+| `QT_PRICE_IN_PER_MTOK=0` | `price_in 0.0` → 金额 `7.36`（= 920,491 / 1M × 8），证明**每次调用现读 env** |
+| 同一行连算两次 | `SAME: True`（确定性） |
+| `cost_of_spend` 被摘掉（老部署） | 行内无「元」，其余逐字节不变 |
+| `used=0 / 限额>0` | `今日尚未使用（限额 600,000 token）`，无「元」 |
+| `used=0 / 限额=0` | `未设限（今日已用 0 token，0 次调用）`，无「元」 |
+| `used>0 / 限额=0` | `未设限（今日已用 120,000 token，1 次调用）｜≈0.48 元` |
+| `used=None`（限额不可读） | `限额未知（今日已用 未知 token，未知 次调用）`，无「元」 |
+| `unavailable` | `暂时不可读`，无「元」 |
+
+### 36.2 顺手修掉：用量未知/为零时不该写 `≈0.00 元`
+
+戳边界时发现「限额未知」和「未设限 + 今天没跑」两个分支仍会拼上 `｜≈0.00 元` —— 而同一函数
+的「今日尚未使用」分支早就明确不写它（「一分钱没花时不写，那是噪声」）。同一份文案里两套口径。
+
+修法（`backend/job_defs.py`）：把 `used_tokens` 的解析提到金额段之前，**只有 `used` 为真**才拼
+金额（`cost_segment = _cost_segment(data.get("cost")) if used_tokens else ""`）。
+
+- 为什么不是「只对 `used is None` 特殊处理」：`used == 0` 且 `limit == 0` 时写 `≈0.00 元` 同样是噪声，
+  而且它和「今日尚未使用」表达的是同一件事 —— 一处写一处不写，读日报的人会以为两处口径不同。
+- 为什么不会掩盖真实成本：`cost` 只由 `prompt_tokens/completion_tokens` 推出来，没有 token 就没有钱。
+- 兼容性：今天这条真实行的输出逐字节不变（`used=2,570,600`，金额照写）。
+
+新增 2 例（`test_unknown_usage_never_carries_cost`、`test_unlimited_zero_usage_never_carries_cost`），
+本地 `test_job_defs_budget_cost + test_job_defs_budget_eta + test_daily_report + test_suite_integrity`
+= 65 例 OK。commit `075ffd7`（push + 服务器 reset 到该 commit）。
+
+### 36.3 真跑一次深度分析：`code` 归因在真实链路上成立
+
+第 35 轮的归因改动只有单测（打桩 `_record_llm`），没有证据说明**线上那条路**真的会把标的写进去。
+本轮花了 11.7 分钟、约 0.7 元跑了**一次真实深析**（`601398 工商银行`，`analyst.analyze_stock`），
+然后回查 `token_usage` 里最新一条 `deep_signal`：
+
+```
+elapsed_s: 699.2
+signal:   {"stock_code": "601398", "action": "卖出", "confidence": 0.6}
+attribution: {"code": "601398", "instrument_type": "stock",
+              "decision_action": "卖出", "decision_confidence": 0.6,
+              "total_tokens": 128684}
+RESULT: PASS
+```
+
+三条结论：
+
+1. **归因键确实落库**：`code` / `instrument_type` / `decision_action`（中文枚举 `卖出`，不是 `Action.SELL`）/
+   `decision_confidence`（0.6，float 原样），说明 worker 那个「记账点手里其实是 dict、不是 Signal」的判断是对的，
+   双路径实现有效。
+2. **单次 token 128,684**，远低于历史 p50 294,980 —— 同一套代码、同一个模型，差别来自这一次辩论没有跑满
+   （日志里 `history: 2,143 字符`、Risk Manager 输入仅 ~4,655 tokens）。也就是说真实分布**跨量级**，
+   p90 预留（572,721）必然偏保守：它买的是「不会悄悄烧穿」，代价是额度小时一天只放 1 次。
+3. 这次调用本身也是第 35 轮那笔「钱花在买不进的标的上」的样本：`601398` 在今日候选里（一手 905 元、
+   买得起），但当天档位是防御档 → 结论是「卖出」，而账户本来就没有持仓。**深析产出的动作在空仓 + 防御档时
+   没有任何执行出口**，这正是 `deep_skip_when_no_executable` 想拦的场景。
+
+### 36.4 本轮结论与下一步
+
+- 展示层：金额段四个边界全部正确，另修掉「用量未知/为零仍写 ≈0.00 元」的口径分裂（`075ffd7`）。
+- 归因：真实链路 PASS，从今天起每条 `deep_signal` 都带标的，**第 34 轮留下的「深析值不值」终于可算了**。
+- 成本：真实单次 128,684 token / 约 0.7 元，与静态预估（120,000）同量级，与 p90（573,000）差 4.5 倍 ——
+  两种口径各有用处：静态适合「一次大概多少钱」，p90 适合「今天还够跑几次」。
+
+下一轮优先级（analyze）：
+
+1. **攒样本**：`code` 从今天起才有，够 5 个交易日（≈25 条）后用 `bar_store` 算深析后 1/5/20 日超额，
+   与「同池随机」对照 —— 这是判断 `deep_analyze_limit` 该不该从 5 降到 2 的唯一依据；
+2. **深析触发条件**：把 `deep_skip_when_no_executable` 从「默认关」改为「默认开」的 A/B 证据还不够，
+   先量「过去 30 天里有多少天本来就没有可执行标的」（已知最近 24 天里 17 天防御档、`executable_now=0` 有 24 天）；
+3. **日报周/月累计花费**：单日 10.66 元看着还行，按月要 200+ 元 —— 需要一行「本周 / 本月」；
+4. `deep_cost_report.py` 复用 `deep_budget.estimate_cost`，避免 CLI 与日报两套价格口径。
+
+### 36.5 全量（含本轮修复）
+
+`075ffd7` 上在 `quant-scheduler` 里跑全量：**`Ran 6229 tests in 179.765s / OK (skipped=24)`**，
+`^(FAIL|ERROR):` 计数 0（6227 + 本轮新增 2 例）。唯一的环境噪声是 `docker exec` 里 `$?` 被 PowerShell
+先展开（`rc=True`），所以退出码一律写进文件再读 —— 这是第 18 轮记过、这轮又踩一次的坑。

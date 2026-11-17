@@ -3659,3 +3659,56 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 - 日报只有当天成本，没有周/月累计；
 - `deep_cost_report.py` 尚未复用 `deep_budget.estimate_cost`（两边默认价一致，改价会漂）；
 - 日额度（600k）与「每天深析几只」仍等用户在 A/B/C 里选。
+
+## §90 金额段的边界与一次真实深析（2026-11-17，第 36 轮 test）
+
+### 90.1 一句话
+
+金额段四个边界全对；顺手修掉「用量未知/为零仍写 ≈0.00 元」的口径分裂；真跑一次深析证明
+**标的归因在线上链路成立**（`code=601398 / decision_action=卖出 / 0.6`），单次 128,684 token。
+
+### 90.2 验证清单（真实容器、只读）
+
+| 场景 | 结果 |
+|---|---|
+| 默认价 2.0/M 入、8.0/M 出 | `｜≈10.66 元`，位置在告警与 p90 段之前 |
+| `QT_PRICE_IN_PER_MTOK=abc` / `OUT=-1` | 回落默认价，金额不变 |
+| `QT_PRICE_IN_PER_MTOK=0` | `price_in 0.0` → `≈7.36 元`（920,491/1M×8），证明 env **每次调用现读** |
+| 连算两次 | 逐字节相同 |
+| `cost_of_spend` 缺失 | 无「元」，其余逐字节不变 |
+| `used=0`（有限额 / 无限额） | 无「元」 |
+| `used=None`（限额不可读） | 无「元」 |
+| `unavailable` | `暂时不可读`，无「元」 |
+| 容器全量 `075ffd7` | `Ran 6229 / OK (skipped=24)`、0 FAIL/ERROR |
+
+### 90.3 修掉的口径分裂（`075ffd7`）
+
+`format_deep_budget` 的「今日尚未使用」分支本来就不写 `≈0.00 元`（注释：那是噪声），但
+「限额未知」与「未设限 + 今天没跑」两个分支仍会写。同一份文案两套口径。
+现在只有 `used` 为真才拼金额：没有 token 就没有钱，未知的用量写金额是假精确。
+今天那条真实行（`used=2,570,600`）逐字节不变。
+
+### 90.4 一次真实深析（11.7 分钟、约 0.7 元）
+
+```
+elapsed_s: 699.2
+signal:   {"stock_code": "601398", "action": "卖出", "confidence": 0.6}
+attribution: {"code": "601398", "instrument_type": "stock",
+              "decision_action": "卖出", "decision_confidence": 0.6,
+              "total_tokens": 128684}
+```
+
+- **归因成立**：`decision_action` 是中文枚举而不是 `Action.SELL`，`confidence` 保留 float —— 双路径
+  （dict / 对象）实现有效，worker 关于「记账点手里是 dict」的判断被真实链路证实。
+- **token 形状是长尾**：这一次只有 128,684，历史 p50 是 294,980、p90 是 565,095。同代码同模型，
+  差别在辩论轮次与输入长度。结论：静态 12 万「一次大概多少钱」没错，p90 57 万「今天还够跑几次」也没错，
+  但**两者不能互相替代**。
+- 这次结论是「卖出」，而账户空仓且当天防御档 —— 深析产出的动作没有执行出口，正是
+  `deep_skip_when_no_executable` 要拦的场景（默认仍关，等 A/B 证据）。
+
+### 90.5 下一步
+
+1. 攒 5 个交易日（≈25 条带 `code` 的深析）后算 1/5/20 日超额，与同池随机对照，再决定 `deep_analyze_limit`；
+2. 量「过去 30 天有多少天本来没有可执行标的」，作为 `deep_skip_when_no_executable` 默认开/关的依据；
+3. 日报补「本周 / 本月累计花费」；
+4. `deep_cost_report.py` 复用 `deep_budget.estimate_cost`。
