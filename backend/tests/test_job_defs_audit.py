@@ -264,6 +264,9 @@ class JobDefsAuditReportWiringTest(unittest.TestCase):
             # 影子行会接在体检行之后；这里只验体检行接线，把它打桩成空串，
             # 否则在容器里（影子能算出来）断言「最后一行是体检行」会假红。
             mock.patch.object(job_defs, "_shadow_line_for_report", return_value=""),
+            # 「为什么没买」同样接在体检行之后（第 26 轮加的旁路）：不桩它，
+            # 容器里真实取数会多一行，把「最后一行是体检行」的断言挤掉。
+            mock.patch.object(job_defs, "_no_trade_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()
