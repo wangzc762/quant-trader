@@ -3445,3 +3445,21 @@ CI 不含零、`defense_etf_fills > 0`。顺带把 `audit_production` 变成每�
 **82.7 下一轮**：拿 `shadow_history.jsonl` 画「现金 vs 篮子」逐日曲线；60 日窗口够数那天复核
 `n/a → 数字` 的文案切换。
 
+
+## §83 第 24 轮 test：5940 例容器全量（先红后绿）+ 三处端到端
+
+**83.1 一次只在容器里发生的失败**：`test_job_defs_maturity` 6 例在容器红、本机绿。根因是
+`from backend import mysql_db` 取的是**包属性**，`patch.dict(sys.modules, …)` 无效；容器里真实模块
+已 import → 函数读到真实 21 行。修法：同时 `patch.object(backend, "mysql_db", FakeDb)`。这类坑
+（`sys.modules` vs 包属性）已出现两次，写测试时默认两条都打。
+
+**83.2 最终读数**：`Ran 5940 tests in 185.780s / OK (skipped=24)`，`^(FAIL|ERROR):` = 0。
+
+**83.3 端到端**
+- 体检：3 条既有告警（无可执行买点 / 空仓 / 影子 60 日覆盖不足），新加的缺口与覆盖率**没有误报**。
+- 留痕：跨进程去重成立（昨天 2 行，今天 `written=0`）。
+- 日报：6 行，抬头句在第 2 行，影子行里 20 日有数、60 日 `n/a` 并排。
+
+**83.4 下一轮**：`shadow_history_report.py`（只读画超额曲线）；60 日窗口还差 39 个交易日；
+覆盖率阈值待序列变长后回看；更深的「收益目标 vs 风险预算」仍待决策。
+
