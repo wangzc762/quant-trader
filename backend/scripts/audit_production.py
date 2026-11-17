@@ -1119,6 +1119,9 @@ def _no_trade_line(report) -> str:
 def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
+    ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
+    该键缺失 / None / 非 str / 空白时整份输出逐字节不变。
+
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
     data = report if isinstance(report, Mapping) else {}
