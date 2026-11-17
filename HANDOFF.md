@@ -3742,3 +3742,10 @@ attribution: {"code": "601398", "instrument_type": "stock",
 1. 攒 5 个交易日后用归因（`code/decision_action/decision_confidence`）算深析 1/5/20 日超额，再决定 `deep_analyze_limit`。
 2. 日报补本周/本月金额（窗口函数已就绪）。
 3. 额度 A/B/C 交用户选：A 600k（自适应后 ≈1 次/天）、B 3M、C 3M + `deep_analyze_limit: 2`。
+
+### §92 第 39 轮 test：全量绿 + 四项真机验证（2026-11-17）
+
+- 容器全量（`quant-scheduler`，HEAD `1b15ff2`）：`Ran 6305 tests in 186.776s / OK (skipped=24) / rc=0`，`^(FAIL|ERROR):` 计数 0。比上轮 6229 多 76 例＝新增测试数（48+25+3），零红灯。
+- 定向验证：计费报表两次运行 `cmp` = SAME；护栏真机（今天 15 个候选、防御档）无持仓 `skip=true`、有持仓 `skip=false`；周/月窗口 11.22 / 20.82 / 48.37 / 79.78；`_run_pre_market_impl` 里闸门调用点唯一且传了 `position_codes=position_codes`。
+- 坑：`run_pre_market` 是 24 行壳，真流程在 `_run_pre_market_impl`（`scheduler.py:395`）——用 `getsource` 找接线时别拿壳函数。
+- 下一步：①日报接周/月金额 ②预算耗尽写人话 ③额度 A/B/C 待用户定 ④把闸门调用抽成可测函数替掉 source 探针 ⑤攒 5 天归因算深析超额。

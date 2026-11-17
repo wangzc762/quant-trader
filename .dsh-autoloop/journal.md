@@ -11003,3 +11003,35 @@ RESULT: PASS
 | `month_cost()` | **79.78 元** | 11-01 起（本轮深析从 11-03 才开始） |
 
 四个数与 `deep_cost_report` 的按天表逐日加总能对上（差值是探针运行期间新写入的一条深析）。注意 `week_cost()` 与 `cost_between(7)` **本就不该相等**（周一/周二时前者只覆盖 1–2 天）—— 我的第一版探针把它们写成相等断言，FAIL 是探针的错，不是函数的错。
+
+## 第 39 轮 test（2026-11-17 18:25）—— 全量绿、计费确定、护栏接线确认
+
+### 39.1 容器全量（生产容器 `quant-scheduler`，HEAD `1b15ff2`）
+```
+Ran 6305 tests in 186.776s
+OK (skipped=24)
+rc=0
+bad_count: 0     # ^(FAIL|ERROR): 计数
+```
+比第 36 轮的 6229 例多 **76** 例，正好等于本轮新增：`test_deep_budget_window` 48 + `test_deep_cost_report_price` 25 + `test_scheduler_deep_gate` 3。**零红灯，本轮没改任何测试**。
+
+### 39.2 四项定向验证（都是真实数据、只读）
+| 检查 | 命令 / 探针 | 真实输出 |
+|---|---|---|
+| 计费报表确定性 | `deep_cost_report --days 14 --json` 连跑两次 `cmp` | **COST_SAME** |
+| 护栏（无持仓） | `data/r38_guard_probe.py` | `{"skip": true, "reason": "候选既不满足大盘闸门，也买不起一手"}` |
+| 护栏（有持仓 `001283`） | 同上 | `{"skip": false, "reason": ""}` → **PASS** |
+| 周/月窗口 | `data/r38_window_probe.py` | 今天 11.22、本周 20.82、近 7 日 48.37、本月 79.78 |
+| 调用点接线 | `data/r39_wiring.py`（`inspect.getsource`） | `call_sites: 1`、`position_codes=position_codes` → **PASS** |
+
+接线这条以前只能靠人读代码：闸门函数本身有 3 个单测，但「调用点有没有把持仓传进去」没有测试兜着 —— 一旦有人改调用点，护栏会静默失效。本轮先用 source 探针把它钉住（见 39.4 第 4 条，下一步做成真正的测试）。
+
+### 39.3 一个读代码的坑
+`run_pre_market` 只有 **24 行**，是壳；真正的流程在 `_run_pre_market_impl`（`backend/scheduler.py:395`）。第一版探针拿 `run_pre_market` 做 `getsource` 得到 `call_sites: 0`，看着像「护栏没接线」，其实是找错了函数。排查顺序建议：`grep -n "^def "` 找「最后一个 ≤ 目标行的 def」。
+
+### 39.4 下一轮优先级（按价值排序）
+1. **日报接周/月金额**：`deep_budget.week_cost()` / `month_cost()` 已上线并有 48 个单测，只差 `job_defs` 里拼一句 `本周≈20.82 元、本月≈79.78 元`。
+2. **深析耗尽后说人话**：现在日报只显示「剩余 0」，用户看不出「今天已经没有深度分析了」；应写成「今日深度分析已停（预算耗尽），剩余候选只做快速分析」。
+3. **额度 A/B/C 仍待用户选**：A 维持 600k（自适应后约 1 次/天）、B 提到 3M、C 3M + `deep_analyze_limit: 2`。不擅自改钱的上限。
+4. **把闸门调用抽成可测函数**（`_plan_deep_skip(...)`）以便用单测覆盖接线，替掉 source 探针 —— 探针只挡「明显改坏」，挡不住「传了但传错」。
+5. 攒够 5 个交易日的归因数据后，算深析的 1/5/20 日超额，再决定要不要限制分析只数。
