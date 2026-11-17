@@ -629,6 +629,36 @@ class BasketReplayCostModelTest(unittest.TestCase):
         self.assertEqual(
             br._affordable_quantity(1000, 3.0, 5600.0, 0, 1.0, 0.0), 0)
 
+    def test_commission_min_default_matches_engine_off(self):
+        """默认 0 = 不设下限：与显式 0 / 负值逐位相同，像没加这个参数。"""
+        base = self._run()
+        for kwargs in ({"commission_min": 0.0}, {"commission_min": 0},
+                       {"commission_min": -5.0},
+                       {"commission_min": float("nan")}):
+            with self.subTest(**kwargs):
+                self.assertEqual(self._run(**kwargs), base)
+
+    def test_commission_min_bites_small_orders(self):
+        """小额买单：3bp 佣金只有 0.34 元，5 元起步后实际费率 ≈45bp。"""
+        base = self._run(cost_bps=3)
+        floored = self._run(cost_bps=3, commission_min=5.0)
+        self.assertLess(floored["ret"], base["ret"])
+        self.assertLess(floored["cash_left"], base["cash_left"])
+        # 一手 1,120 元的 3bp = 0.336 元，被抬到 5 元 ≈ 45bp，量级是 0.78pp。
+        self.assertGreater(base["ret"] - floored["ret"], 0.5)
+
+    def test_commission_min_is_capped_by_cash(self):
+        """最低佣金不能让现金变负，也不能买出超过预算的手数。"""
+        result = self._run(cost_bps=3, commission_min=5.0)
+        self.assertGreaterEqual(result["cash_left"], 0.0)
+
+    def test_cost_header_shows_commission_min(self):
+        header = br._cost_header(3.0, 10.0, 5.0)
+        self.assertEqual(header, "cost 3bp + slip 10bp + min 5.00")
+        self.assertEqual(br._cost_header(3.0, 10.0, 0.0),
+                         "cost 3bp + slip 10bp")
+        self.assertEqual(br._cost_header(0.0, 0.0, 0.0), "")
+
     def test_cost_rates_and_clamping(self):
         self.assertEqual(br.cost_rates(), (1.0, 1.0, 0.0))
         buy, sell, fee = br.cost_rates(3.0, 10.0)

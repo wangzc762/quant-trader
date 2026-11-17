@@ -8505,3 +8505,40 @@ H19 否掉后，剩下的可动空间只有「成本、换手、跟踪误差」�
 - 设计：`config["cost_bps"]`（单边，默认 0 = 关闭）与 `config["slippage_bps"]`；买入花费 `amount × (1 + (cost+slip)/1e4)`、卖出收入 `amount × (1 − (cost+slip)/1e4)`；默认 0 时 orders/nav/metrics **逐字节不变**（同 `--score-cache` 那套「关闭即不进入分支」的写法）；`backtest_walk_forward` 加 `--cost-bps/--slippage-bps` 透传，启动日志打印。
 - 判据：①默认路径 45 段读数逐位不变；②13bp 下 `r17_base` 掉幅应与「16 笔 × 1,120 元 × 13bp ≈ 0.4pp/段」同量级；③26bp 下重跑 `tp35` 与 `tp20` 的配对差，看第 4 轮「tp35 胜 1.07pp」是否仍成立（成本对称、笔数不同 → 若 tp20 换手更高，成本会惩罚它，结论方向只会更强）。
 - 不做：不改线上 `config.yaml`/Mongo（成本模型只进回测，生产走真实券商费用，不需要这个参数）。
+
+# 第 22 轮 analyze：成本口径更正 —— 引擎本来就有成本模型
+
+**一句话**：第 21 轮「`BacktestEngine` 完全没有成本模型」是**错的**。引擎一直在收 3bp 佣金 + 5 元最低 + 个股 5bp 印花税（ETF 免），真实成本约 45–54bp/边；反而是 `basket_replay` 之前用 13bp 且**没有最低佣金**，是**篮子被少扣了钱**，不是策略被优待。上一段结论要按本节更正。
+
+## 1. 证据（读码，逐行核对）
+
+- `backend/engine/backtest.py`（`__init__`）：
+  - `self.commission_rate = match_cfg.get("commission_rate", 0.0003)`（3bp）
+  - `self.commission_min = match_cfg.get("commission_min", 5.0)`（**每笔 5 元起步**）
+  - `self.stamp_duty_rate = match_cfg.get("stamp_duty_rate", 0.001)`
+- 买入 `_execute_buy`：`commission = max(amount * self.commission_rate, self.commission_min)`；卖出 `_execute_sell`：同样佣金 **再加** `stamp_duty = amount * stamp_duty_rate_for(code)`。
+- `backend/config.py::stamp_duty_rate_for`：ETF / 可转债返回 **0**，个股取 `matching.stamp_duty_rate`（配置里是 **0.0005 = 5bp**，`self.stamp_duty_rate` 的 0.001 只是默认兜底）。
+- 也就是说引擎的每笔成本 ≈ `max(3bp, 5 元/金额) + (个股 ? 5bp : 0)`。**5,600 元账户每笔 1,120 元 → 5 元最低 = 45bp**，是 3bp 的 15 倍。
+
+## 2. 真实成本实测（`data/cost_audit.py` 跑 `wf_orders_base.jsonl`，15 段在线口径）
+
+| 段 | 收益 | 佣金 | 印花税 | 每段成本 | 占初始 5,600 |
+|---|---|---|---|---|---|
+| 2024-01→07 | 0.37% | 270.00 | 8.25 | **278.25** | 4.97% |
+| 2024-07→2025-01 | 13.97% | 155.31 | 4.39 | 159.70 | 2.85% |
+| 2025-01→07 | 22.60% | 141.66 | 2.45 | 144.11 | 2.57% |
+
+- 每段成本 **92.76–278.25 元**、均值 **169.4 元 = 初始本金的 3.02%**（6 个月）；**佣金占绝对多数**（最低佣金把费率从 3bp 抬到 ~45bp）。
+- `cost_bps_of_turnover` = **54.3bp**；`turnover_mean` = 31,201 元/段。
+- 结论：**5 元最低佣金是 5,600 元账户的头号成本**，换手就是花钱。这解释了此前三个孤立现象：(a) `ms3`（3 名额）calmar 更高、`nostop`（几乎不交易）在 45 段上最好；(b) 「篮子完胜」在等暴露后消失（篮子换手低）；(c) tp35（少卖一次）比 tp20 好。
+
+## 3. 因此本轮要做的（optimize）
+
+- 给 `basket_replay` 加 `--commission-min`（默认 0 = 逐字节不变），让篮子能按引擎口径计费；用 `--cost-bps 3 --commission-min 5`（佣金同口径）与 `--cost-bps 8 --commission-min 5`（再叠 5bp 印花税）两档重跑 b1/b2/b3。
+- 判据：①默认输出逐字节不变（有测试）；②同口径下篮子的优势若整体缩到 ±0.5pp 内，则第 11–20 轮「篮子略胜」也归入噪声；③若仍胜 ≥1pp 且胜率 ≥60%，才允许把「篮子化」写进下轮候选。
+- 不做：不改线上（生产走真实券商费用，只把回测口径对齐）。
+
+## 4. 教训（写给自己）
+
+- **凡是「A 比 B 好 X pp」的结论，先确认两边的成本/暴露/池子口径一致**。本轮三个月的多次翻案（篮子完胜 → 运气；离场摧毁价值 → 噪声；引擎无成本 → 引擎有成本）全部源于口径。
+- 读码时不要停在函数名：`commission` / `stamp_duty` 就写在 `_execute_buy` 里，第 17 轮做补位时甚至读到过同一段代码却没注意。

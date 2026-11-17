@@ -113,6 +113,9 @@ CALENDAR_CODE = "IDX000300"
 #: 成本参数的默认值：0 表示不计成本（默认路径因此与加成本之前逐位一致）。
 DEFAULT_COST_BPS = 0.0
 DEFAULT_SLIPPAGE_BPS = 0.0
+#: 每笔最低佣金（元）。0 = 不设下限，保持默认输出逐字节不变；要跟回测引擎
+#: （`matching.commission_min` 默认 5.0）对齐时用 `--commission-min 5`。
+DEFAULT_COMMISSION_MIN = 0.0
 
 #: 目标投入比例的默认值：1.0 = 可用现金全部纳入分配（旧行为）。
 DEFAULT_INVEST = 1.0
@@ -531,23 +534,30 @@ def cost_rates(cost_bps: float = 0.0,
 
 
 def _gross_buy_cost(quantity: int, price: float, buy_multiplier: float,
-                    fee_rate: float) -> float:
-    """买入总支出：含滑点的成交额 + 买入边佣金。"""
+                    fee_rate: float, commission_min: float = 0.0) -> float:
+    """买入总支出：含滑点的成交额 + 买入边佣金（含每笔最低佣金）。"""
     gross = quantity * price * buy_multiplier
-    return gross + gross * fee_rate
+    fee = gross * fee_rate
+    if commission_min > 0.0:
+        fee = max(fee, commission_min)
+    return gross + fee
 
 
 def _net_sell_proceeds(gross: float, sell_multiplier: float,
-                       fee_rate: float) -> float:
-    """卖出净回款：先按不利滑点打折，再扣卖出边佣金。"""
+                       fee_rate: float, commission_min: float = 0.0) -> float:
+    """卖出净回款：先按不利滑点打折，再扣卖出边佣金（含每笔最低佣金）。"""
     proceeds = gross * sell_multiplier
-    if fee_rate > 0:
-        proceeds -= proceeds * fee_rate
+    fee = proceeds * fee_rate
+    if commission_min > 0.0:
+        fee = max(fee, commission_min)
+    if fee > 0:
+        proceeds -= fee
     return proceeds
 
 
 def _affordable_quantity(quantity: int, price: float, cash: float, lot: int,
-                         buy_multiplier: float, fee_rate: float) -> int:
+                         buy_multiplier: float, fee_rate: float,
+                         commission_min: float = 0.0) -> int:
     """把 `allocate` 给的股数按整手下调，直到含滑点 + 佣金的支出 ≤ 现金。
 
     只在成本非零时被调用（默认路径不需要这一层，保证逐位不变）。返回 0 表示
@@ -555,7 +565,13 @@ def _affordable_quantity(quantity: int, price: float, cash: float, lot: int,
     """
     if quantity <= 0 or price <= 0 or lot <= 0 or cash <= 0:
         return 0
-    per_lot = price * lot * buy_multiplier * (1.0 + fee_rate)
+    per_lot_gross = price * lot * buy_multiplier
+    per_lot_fee = per_lot_gross * fee_rate
+    if commission_min > 0.0:
+        # 最低佣金让「一手成本」不是线性的：小额账户上 5 元最低佣金 ≈ 45bp，
+        # 不把这个下限算进去会高估可买手数、进而高估成交。
+        per_lot_fee = max(per_lot_fee, commission_min)
+    per_lot = per_lot_gross + per_lot_fee
     if not math.isfinite(per_lot) or per_lot <= 0:
         return 0
 
@@ -572,7 +588,7 @@ def _affordable_quantity(quantity: int, price: float, cash: float, lot: int,
     # `per_lot` 与 `_gross_buy_cost` 的舍入可能差 1 ulp：逐手回退到真买得起为止。
     while lots > 0:
         if _gross_buy_cost(lots * lot, price, buy_multiplier,
-                           fee_rate) <= cash + CASH_EPS:
+                           fee_rate, commission_min) <= cash + CASH_EPS:
             break
         lots -= 1
     return lots * lot
@@ -584,6 +600,7 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
              max_names: int | None = None, *,
              cost_bps: float = 0.0,
              slippage_bps: float = 0.0,
+             commission_min: float = 0.0,
              invest: float = DEFAULT_INVEST,
              exhaust: bool = True,
              pick: str = DEFAULT_PICK,
@@ -602,6 +619,10 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
     cost_bps       : 佣金，1bp = 万分之一，买卖**双边各收**；默认 0.0。
     slippage_bps   : 成交价的不利滑点，买入 ×(1+bps/1e4)、卖出 ×(1-bps/1e4)；
                      默认 0.0。
+    commission_min : 每笔最低佣金（元，双边各收），默认 0.0 = 不设下限。小额
+                     账户上这是主要成本：1,120 元的票按 3bp 只要 0.34 元，但
+                     券商 5 元起步 → 实际约 45bp。回测引擎的 `commission_min`
+                     默认就是 5.0，篮子要跟它对齐才可比。
     invest         : 目标投入比例，透传给 `allocate`；只认 (0, 1]，非法值按
                      1.0 处理。每次重建的可投上限是「当时现金 × invest」。
     exhaust        : 是否把余数继续补整手（透传给 `allocate`）；`False` 时
@@ -676,7 +697,7 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                                                            slippage_bps)
     # 默认 0/0 时这里恒为 False：下面所有成本算式都不执行，连乘法都不多一次。
     has_costs = buy_multiplier != 1.0 or sell_multiplier != 1.0 \
-        or fee_rate > 0
+        or fee_rate > 0 or commission_min > 0.0
 
     series: dict[str, list[tuple[str, float]]] = {}
     for code, points in (prices_by_code or {}).items():
@@ -731,7 +752,7 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                 proceeds = quantity * price
                 if has_costs:
                     proceeds = _net_sell_proceeds(proceeds, sell_multiplier,
-                                                  fee_rate)
+                                                  fee_rate, commission_min)
                 cash_left += proceeds
                 trades += 1
             holdings = {}
@@ -765,11 +786,11 @@ def simulate(prices_by_code: dict[str, dict[str, float]], dates: list[str],
                     # 额度不够就按整手下调；一手都买不起则跳过该只。
                     quantity = _affordable_quantity(
                         quantity, price, budget_left, lot_value,
-                        buy_multiplier, fee_rate)
+                        buy_multiplier, fee_rate, commission_min)
                     if quantity <= 0:
                         continue
                     cost = _gross_buy_cost(quantity, price, buy_multiplier,
-                                           fee_rate)
+                                           fee_rate, commission_min)
                 else:
                     cost = quantity * price
                 if cost > budget_left + 1e-9:
@@ -999,7 +1020,7 @@ def _fmt_bps(value) -> str:
     return f"{number:g}"
 
 
-def _cost_header(cost_bps=0.0, slippage_bps=0.0) -> str:
+def _cost_header(cost_bps=0.0, slippage_bps=0.0, commission_min=0.0) -> str:
     """成本模型的一行摘要，例如 `cost 3bp + slip 10bp`（只列非零项）。
 
     两项都 ≤ 0（默认）时返回**空串**：默认路径的报表因此逐字节不变，既有断言
@@ -1007,13 +1028,17 @@ def _cost_header(cost_bps=0.0, slippage_bps=0.0) -> str:
     """
     cost_value = _finite_or_none(cost_bps)
     slip_value = _finite_or_none(slippage_bps)
+    min_value = _finite_or_none(commission_min)
     has_cost = cost_value is not None and cost_value > 0
     has_slip = slip_value is not None and slip_value > 0
+    has_min = min_value is not None and min_value > 0
     parts = []
     if has_cost:
         parts.append(f"cost {_fmt_bps(cost_value)}bp")
     if has_slip:
         parts.append(f"slip {_fmt_bps(slip_value)}bp")
+    if has_min:
+        parts.append(f"min {min_value:.2f}")
     return " + ".join(parts)
 
 
@@ -1084,6 +1109,7 @@ def _prepend_header(table: str, header: str) -> str:
 def format_report(result: dict, theoretical: dict | None, *,
                   cost_bps: float = 0.0,
                   slippage_bps: float = 0.0,
+                  commission_min: float = 0.0,
                   invest: float | None = None,
                   exhaust: bool | None = None,
                   pick: str | None = None,
@@ -1167,7 +1193,7 @@ def format_report(result: dict, theoretical: dict | None, *,
     table = "\n".join(lines)
     header = "\n".join(part for part in (
         _exposure_header(exposure_mean, exposure_min, exposure_max),
-        _cost_header(cost_bps, slippage_bps),
+        _cost_header(cost_bps, slippage_bps, commission_min),
         _invest_header(invest, exhaust),
         _pick_header(pick, seed),
     ) if part)
@@ -1202,6 +1228,7 @@ def _fmt_trades(value) -> int:
 
 def format_segments(records: list[dict], *, cost_bps: float = 0.0,
                     slippage_bps: float = 0.0,
+                    commission_min: float = 0.0,
                     invest: float | None = None,
                     exhaust: bool | None = None,
                     pick: str | None = None,
@@ -1246,7 +1273,7 @@ def format_segments(records: list[dict], *, cost_bps: float = 0.0,
     table = "\n".join(lines)
     header = "\n".join(part for part in (
         _exposure_header(exposure_mean, exposure_min, exposure_max),
-        _cost_header(cost_bps, slippage_bps),
+        _cost_header(cost_bps, slippage_bps, commission_min),
         _invest_header(DEFAULT_INVEST if invest is None else invest,
                        True if exhaust is None else exhaust),
         _pick_header(DEFAULT_PICK if pick is None else pick, seed),
@@ -1453,6 +1480,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cost-bps", dest="cost_bps", type=float,
                         default=DEFAULT_COST_BPS,
                         help="佣金 bps，1bp = 万分之一，买卖双边各收，默认 0")
+    parser.add_argument("--commission-min", dest="commission_min", type=float,
+                        default=DEFAULT_COMMISSION_MIN,
+                        help="每笔最低佣金（元，双边各收）；默认 0 = 不设下限。"
+                             "与回测引擎 commission_min 对齐后两边才可比")
     parser.add_argument("--slippage-bps", dest="slippage_bps", type=float,
                         default=DEFAULT_SLIPPAGE_BPS,
                         help="成交价不利滑点 bps（买入价上浮、卖出价下调），"
@@ -1499,6 +1530,7 @@ def _validate_args(parser: argparse.ArgumentParser,
     if args.max_names is not None and args.max_names <= 0:
         parser.error("--max-names 必须为正整数")
     for flag, value in (("--cost-bps", args.cost_bps),
+                        ("--commission-min", args.commission_min),
                         ("--slippage-bps", args.slippage_bps)):
         if not math.isfinite(value) or value < 0:
             parser.error(f"{flag} 必须是非负数（0 = 不计成本）")
@@ -1590,6 +1622,7 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
                 prices, window, args.cash, lot=args.lot,
                 rebalance=rebalance, max_names=args.max_names,
                 cost_bps=args.cost_bps, slippage_bps=args.slippage_bps,
+                commission_min=args.commission_min,
                 invest=args.invest, exhaust=args.exhaust,
                 pick=args.pick, seed=args.seed,
                 exposure_plan=plan,
@@ -1610,6 +1643,7 @@ def _run_segmented(args: argparse.Namespace, prices: dict[str, dict[str, float]]
     exposure_mean, exposure_min, exposure_max = _exposure_stats(plan_ratios)
     print(format_segments(records, cost_bps=args.cost_bps,
                           slippage_bps=args.slippage_bps,
+                          commission_min=args.commission_min,
                           invest=args.invest, exhaust=args.exhaust,
                           pick=args.pick, seed=args.seed,
                           exposure_mean=exposure_mean,
@@ -1689,7 +1723,8 @@ def main(argv=None) -> int:
 
     print(format_report(result, theoretical,
                         cost_bps=args.cost_bps,
-                        slippage_bps=args.slippage_bps))
+                        slippage_bps=args.slippage_bps,
+                        commission_min=args.commission_min))
     print(f"codes: {len(prices)}")
     print(f"trading days: {len(dates)}")
     print(f"trades: {result['trades']}")
@@ -1707,6 +1742,7 @@ def main(argv=None) -> int:
                 "monthly": not args.once,
                 "cost_bps": args.cost_bps,
                 "slippage_bps": args.slippage_bps,
+                "commission_min": args.commission_min,
             },
             "codes": len(prices),
             "days": len(dates),
