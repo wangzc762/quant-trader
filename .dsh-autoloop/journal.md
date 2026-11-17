@@ -8884,3 +8884,9 @@ H19 否掉后，剩下的可动空间只有「成本、换手、跟踪误差」�
 1. **接受「回撤 = 暴露」这条结论，做一次显式的暴露选择**：把 45 段在暴露 40%/55%/70%/85% 四档上跑出（收益, 回撤, calmar）曲线，交给用户按风险偏好挑一档——这是唯一能改变产品风险画像的操作，且不需要新信号。
 2. **生产健康审计**（只读）：核对定时任务的最近运行、数据新鲜度、决策与执行是否落库一致 —— 第 22 轮那个「5 元最低佣金」就是从算术里翻出来的，系统层可能还有同类问题。
 3. 组合层止损：机制上它就是「条件性降暴露」，而条件性择时已被三次证伪（档位/波动/均线），预期收益低，排到最后。
+
+### 5.7 收尾记录（本轮 optimize 完成）
+
+- 本地 `test_backtest_*.py` **1336 OK**；容器内定向 **133 例 OK**（`test_backtest_position_sizing` + `test_vol_profile` + `test_backtest_bands_report` + `test_suite_integrity`）。
+- 顺手修掉一个文档层面的真 bug：`journal.md` 与 `HANDOFF.md` 里各有一段被 PowerShell `>>` 写成 **UTF-16LE** 的区块（journal 18,180 字节、HANDOFF 4,254 字节），导致全文不是合法 UTF-8、按行读会读到 NUL、`open(encoding="utf-8")` 直接抛 `UnicodeDecodeError`。已按「UTF-8 边界 + UTF-16LE 解码」双向对齐还原成正常中文并转 UTF-8；两份文件现在零 NUL、零替换字符，`git ls-files '*.md'` 全量复查 14 个文件全部合法。
+- 教训：**长文档一律用 write 工具或 python `open(..., encoding="utf-8", newline="\n")` 追加，禁止 PowerShell `>>` / `Add-Content` 直接追加中文**（会写成 UTF-16LE）。
