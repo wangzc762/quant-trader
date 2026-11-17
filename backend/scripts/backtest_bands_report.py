@@ -8,12 +8,17 @@ three paired numbers -- `diff` (the mean of band ret - base ret on the shared
 windows) with `sd`, the sample stdev of those differences; `dd_diff` (the mean
 of band dd - base dd, where positive means the band digs deeper, so smaller is
 better); and `win` (the fraction of shared windows the band won) -- next to the
-band's own `ret` / `dd` means, so a gain is not mistaken for a level. The table
-is sorted by `diff`, so the leader board is the first thing you read, and a band
-with fewer than `--min-pairs` overlapping labels is shown with dashes instead of
-a mean one window could flip. It describes rather than tests: walk-forward
-windows overlap, so n pairs are not n independent samples, and there is no
-p-value here -- that is `backtest_significance`'s job.
+band's own `ret` / `dd` means, so a gain is not mistaken for a level. Those
+levels get a risk-aware reading from two more columns: `calmar` is the band's
+mean `ret` over its own mean `dd` (bigger is better, `-` unless `dd` is
+positive) and `cost` is the mean of the per-segment `cost` field the
+walk-forward harness writes only with `--track-costs on` (yuan, `-` when no
+compared record carries one). The table is sorted by `diff`, so the leader
+board is the first thing you read, and a band with fewer than `--min-pairs`
+overlapping labels is shown with dashes instead of a mean one window could
+flip. It describes rather than tests: walk-forward windows overlap, so n pairs
+are not n independent samples, and there is no p-value here -- that is
+`backtest_significance`'s job.
 """
 from __future__ import annotations
 
@@ -37,18 +42,22 @@ DASH = "-"
 #: untruncated path stays available in `--json`.
 BAND_CELL_WIDTH = 32
 
-#: Table columns in print order: (title, alignment). The `n` column switches to
-#: `n=<k>` for a band that did not reach `--min-pairs` (see `_table_cells`).
+#: Table columns in print order: (title, alignment). `calmar` and `cost` sit
+#: between the band's own levels and the paired `diff`, so a row reads
+#: level -> risk-adjusted level -> cost -> comparison. The `n` column switches
+#: to `n=<k>` for a band that did not reach `--min-pairs` (see `_table_cells`).
 TABLE_COLUMNS = (
     ("band", "left"), ("n", "right"), ("ret", "right"), ("dd", "right"),
-    ("diff", "right"), ("sd", "right"), ("dd_diff", "right"), ("win", "right"),
+    ("calmar", "right"), ("cost", "right"), ("diff", "right"),
+    ("sd", "right"), ("dd_diff", "right"), ("win", "right"),
 )
 
 #: Keys of one band object in `--json`, in output order. `n` and `pairs` are the
 #: same count under two names (the table names the column `n`, `pairs` says what
 #: it counts), and `win` is the rate `wins / pairs` those operands produce.
-JSON_KEYS = ("band", "n", "ret", "dd", "diff", "sd", "dd_diff", "win", "wins",
-             "pairs")
+#: `calmar` / `cost` are null exactly where the table prints `-`.
+JSON_KEYS = ("band", "n", "ret", "dd", "calmar", "cost", "diff", "sd",
+             "dd_diff", "win", "wins", "pairs")
 
 #: Fixed footnote: the definition of the two difference columns. `--json` omits
 #: it (a machine does not need the legend), the table always ends with it.
@@ -58,6 +67,10 @@ FOOTNOTE = ("note: diff = band - base; sd is the sample stdev of the paired "
 #: Header note: dd is the one column where a bigger number is worse, so the sign
 #: of `dd_diff` is spelled out instead of left to the reader.
 DD_NOTE = "dd: smaller is better (dd_diff > 0 = band drawdown is deeper)"
+
+#: Header note for the risk-adjusted ratio: unlike `dd`, bigger is better here,
+#: and it is the band's own ret / dd -- not a difference against the base.
+CALMAR_NOTE = "calmar: ret / dd, bigger is better"
 
 
 class Band(list):
@@ -107,6 +120,11 @@ def load_band(path) -> Band:
 
     `dd` is optional: a row with a `ret` but no usable `dd` still counts for the
     ret columns, it just cannot take part in `dd_diff` (see `summarize_band`).
+
+    `cost` is optional too and is kept exactly as the harness wrote it (only
+    `--track-costs on` writes the field at all); `summarize_band` coerces and
+    averages the usable ones, so a missing or unparsable `cost` never drops a
+    row.
 
     Unlike `backtest_noise_sweep.load_band`, an empty file returns an empty
     `Band` instead of raising: `--band` is a list, and one empty file must not
@@ -165,9 +183,24 @@ def paired_rows(base, band) -> list:
             for row in base or () if row.get("label") in index]
 
 
-def _mean(values):
+def _mean(values, digits: int = 4):
     """Rounded mean of `values`, or None when there is nothing to average."""
-    return _round(statistics.mean(values)) if values else None
+    return _round(statistics.mean(values), digits) if values else None
+
+
+def _calmar(ret, dd):
+    """`ret / dd` rounded to 2 dp; None unless both exist and `dd` > 0.
+
+    Both operands are already means in percent, so the ratio is dimensionless.
+    A non-positive `dd` has no usable reading -- zero would divide by zero, and
+    a negative drawdown would turn a loss into a winning-looking ratio -- so it
+    prints `-` like a missing value instead of inventing a number.
+    """
+    ret_value = _as_float(ret)
+    dd_value = _as_float(dd)
+    if ret_value is None or dd_value is None or dd_value <= 0:
+        return None
+    return _round(ret_value / dd_value, 2)
 
 
 def _sd(values):
@@ -200,6 +233,14 @@ def summarize_band(base, band, *, path="",
     `wins / pairs`, where `wins` counts strictly positive differences -- a tie
     is not a win.
 
+    `calmar` is `ret / dd` on those same own-means: None unless both exist and
+    `dd > 0`, otherwise the ratio rounded to 2 dp. `cost` is the mean, in yuan
+    and rounded to 2 dp, of the per-segment `cost` field over the compared
+    labels that recorded one (the harness writes it only under
+    `--track-costs on`, so a band may carry it on some rows or none). Both are
+    withheld with the other statistics when `ranked` is False, so a row never
+    mixes numbers the table publishes with numbers it refuses to.
+
     `ranked` is the internal flag behind `--min-pairs`: when it is False every
     statistic is None (the table prints dashes) while `n`, `pairs` and `wins`
     stay filled, so "how much data is there" is never hidden by "we refuse to
@@ -208,6 +249,7 @@ def summarize_band(base, band, *, path="",
     """
     band_rets: list[float] = []
     band_dds: list[float] = []
+    band_costs: list[float] = []
     ret_diffs: list[float] = []
     dd_diffs: list[float] = []
     for _, base_row, band_row in paired_rows(base, band):
@@ -222,14 +264,21 @@ def summarize_band(base, band, *, path="",
         if base_dd is not None and band_dd is not None:
             band_dds.append(band_dd)
             dd_diffs.append(band_dd - base_dd)
+        cost = _as_float(band_row.get("cost"))
+        if cost is not None:
+            band_costs.append(cost)
     n = len(ret_diffs)
     wins = sum(1 for value in ret_diffs if value > 0)
     ranked = n > 0 and n >= int(min_pairs)
+    ret_mean = _mean(band_rets) if ranked else None
+    dd_mean = _mean(band_dds) if ranked else None
     return {
         "band": str(path or getattr(band, "path", "")),
         "n": n,
-        "ret": _mean(band_rets) if ranked else None,
-        "dd": _mean(band_dds) if ranked else None,
+        "ret": ret_mean,
+        "dd": dd_mean,
+        "calmar": _calmar(ret_mean, dd_mean),
+        "cost": _mean(band_costs, 2) if ranked else None,
         "diff": _mean(ret_diffs) if ranked else None,
         "sd": _sd(ret_diffs) if ranked else None,
         "dd_diff": _mean(dd_diffs) if ranked else None,
@@ -297,8 +346,8 @@ def _fmt_num(value, digits: int = 4, *, signed: bool = False) -> str:
     """Fixed-point cell; `-` when there is no number.
 
     `signed` adds an explicit `+`, used by the difference columns so a gain is
-    not silently guessed from the absence of a minus. `ret` / `dd` are levels
-    and print plain.
+    not silently guessed from the absence of a minus. `ret` / `dd` / `calmar` /
+    `cost` are levels and print plain.
     """
     number = _as_float(value)
     if number is None:
@@ -311,7 +360,7 @@ def _fmt_num(value, digits: int = 4, *, signed: bool = False) -> str:
 
 
 def _table_cells(row) -> list:
-    """One row dict -> the 8 cell strings, in `TABLE_COLUMNS` order."""
+    """One row dict -> the 10 cell strings, in `TABLE_COLUMNS` order."""
     row = row or {}
     try:
         n = int(row.get("n") or 0)
@@ -330,6 +379,8 @@ def _table_cells(row) -> list:
         n_cell,
         _fmt_num(row.get("ret")),
         _fmt_num(row.get("dd")),
+        _fmt_num(row.get("calmar"), 2),
+        _fmt_num(row.get("cost"), 2),
         _fmt_num(row.get("diff"), signed=True),
         _fmt_num(row.get("sd"), signed=True),
         _fmt_num(row.get("dd_diff"), signed=True),
@@ -365,6 +416,7 @@ def format_table(rows, *, base=None, min_pairs: int = DEFAULT_MIN_PAIRS) -> str:
         f"bands report  base={_ascii_safe(_basename(base))}  "
         f"bands={len(rows)}  min-pairs={int(min_pairs)}",
         DD_NOTE,
+        CALMAR_NOTE,
         "=" * table_width,
     ]
     if rows:

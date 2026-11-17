@@ -42,6 +42,22 @@ _BUY_SCORE_THRESHOLD = 0.6
 # 边缘，再往下就是噪声了 —— 补位是「把闲置现金填进仓位」，不是「降标买票」。
 _TOPUP_GAP_DEFAULT = 0.10
 
+# 仓位口径（`risk_overrides.position_sizing`）。默认 equal_cash = 老行为：
+# 每只标的都拿 `total_assets * max_position_pct` 的预算。inverse_vol 时改成
+# 按 1/波动率 加权 —— 同样一笔钱，高波动的票少给、低波动的票多给。
+# 只认这两个小写字面量，其它值 warning 一次后回落 equal_cash。
+_POSITION_SIZING_MODES = ("equal_cash", "inverse_vol")
+# 波动率窗口（默认 20 个交易日）：2 个日收益是样本标准差的绝对下限。
+_VOL_LOOKBACK_DEFAULT = 20
+# 年化波动率目标（默认 0.25 = 25%）：raw = vol_target / vol。
+_VOL_TARGET_DEFAULT = 0.25
+# 权重夹取上下界（默认 0.5 / 1.5）：单只最多半仓、最多 1.5 倍标准预算，
+# 归一化之后平均权重仍严格是 1.0。
+_VOL_WEIGHT_FLOOR_DEFAULT = 0.5
+_VOL_WEIGHT_CAP_DEFAULT = 1.5
+# 日收益年化：A 股一年约 252 个交易日（与 metrics 的 Sharpe 年化同一口径）。
+_VOL_ANNUALIZATION_DAYS = 252
+
 # 候选归因四态（reason 的全部取值，也是 metrics["candidate_reasons"] 的键序）。
 # 顺序固定：ok → no_signal → below_threshold → no_slot，跨轮比较时不能改。
 _CANDIDATE_REASONS = ("ok", "no_signal", "below_threshold", "no_slot")
@@ -114,6 +130,20 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 但它写错时只回落 0.10、不会把主开关悄悄关掉 —— 与 target_invested
     # 「非法即关闭」不同，理由见 `_parse_topup_gap`。
     "topup_gap",
+    # 仓位口径（默认 equal_cash = 老行为）：inverse_vol 时每只标的的资金预算按
+    # 1/波动率 加权（高波动少给钱）。它只改「每只给多少钱」——选谁、评分、
+    # 买入线、排序、ETF 配额全都不动，默认关闭时 orders / nav_curve / metrics
+    # 与改动前逐字节一致。
+    "position_sizing",
+    # 波动率窗口（默认 20 个交易日）：至少要 2 个日收益才算得出一段离散度。
+    # 它是从属参数，写错只回落默认、不会把主开关悄悄关掉。
+    "vol_lookback_days",
+    # 年化波动率目标（默认 0.25 = 25%）：raw = vol_target / vol。
+    "vol_target",
+    # 权重下界/上界（默认 0.5 / 1.5）：cap 必须 >= floor，冲突时两者一起回落
+    # 默认 —— 上下界反转的 clamp 是个说不清的口径，不能带着跑。
+    "vol_weight_floor",
+    "vol_weight_cap",
 })
 
 # 进程内「这个环境没有 Mongo」的负缓存：get_db() 每次失败都要等 5s 超时，
@@ -236,6 +266,85 @@ def _parse_topup_gap(value) -> float:
         logger.warning("topup_gap 超出 (0, 1)（%r），回落 %.2f",
                        value, _TOPUP_GAP_DEFAULT)
         return _TOPUP_GAP_DEFAULT
+    return number
+
+
+def _parse_position_sizing(value) -> str:
+    """解析仓位口径（`risk_overrides.position_sizing`），只认两种小写字面量。
+
+    缺省/None 静默取 equal_cash（绝大多数轮次不开这个通道）；其它任何值都先
+    warning 一次再回落 equal_cash —— 静默把 `"inverse_vol "` 之类写错的值当成
+    默认，会让整轮实验得出「这个旋钮没用」的结论，而其实是它根本没生效。
+    只做首尾空白裁剪，不做大小写宽松匹配（与 `_SELECTION_RANKS` 同口径）。
+    """
+    if value is None:
+        return "equal_cash"
+    if isinstance(value, str):
+        mode = value.strip()
+        if mode in _POSITION_SIZING_MODES:
+            return mode
+    logger.warning("position_sizing 只接受 %s（收到 %r），按 equal_cash 处理",
+                   " / ".join(_POSITION_SIZING_MODES), value)
+    return "equal_cash"
+
+
+def _parse_vol_lookback(value) -> int:
+    """解析波动率窗口（`risk_overrides.vol_lookback_days`），非法值回落 20。
+
+    合法值是 >= 2 的整数（整值浮点 20.0 与数值字符串 "20" 也算：值本身是整数，
+    不存在截断歧义）；2.5 按脏值处理而不四舍五入 —— 悄悄改掉用户给的窗口比
+    报错更难查。bool 是 int 的子类，`True` 会被当成 1 天，必须显式排除。
+    少于 2 个收益算不出样本离散度，所以 < 2 一律回落默认。
+    """
+    if value is None:
+        return _VOL_LOOKBACK_DEFAULT
+    if isinstance(value, bool):
+        logger.warning("vol_lookback_days 不接受 bool（%r），回落 %d",
+                       value, _VOL_LOOKBACK_DEFAULT)
+        return _VOL_LOOKBACK_DEFAULT
+    if isinstance(value, int):
+        number = value
+    else:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("vol_lookback_days 不是数值（%r），回落 %d",
+                           value, _VOL_LOOKBACK_DEFAULT)
+            return _VOL_LOOKBACK_DEFAULT
+        if not math.isfinite(parsed) or not parsed.is_integer():
+            logger.warning("vol_lookback_days 不是整数（%r），回落 %d",
+                           value, _VOL_LOOKBACK_DEFAULT)
+            return _VOL_LOOKBACK_DEFAULT
+        number = int(parsed)
+    if number < 2:
+        logger.warning("vol_lookback_days 小于 2（%r），回落 %d",
+                       value, _VOL_LOOKBACK_DEFAULT)
+        return _VOL_LOOKBACK_DEFAULT
+    return number
+
+
+def _parse_vol_weight(value, key: str, default: float) -> float:
+    """解析波动率加权的正数参数（target / floor / cap），非法值回落默认。
+
+    为什么不能复用 `_parse_fraction`：这三个数没有「(0, 1) 区间」语义 ——
+    vol_target 是年化波动率目标（0.25 = 25%，允许 >1 的高波动目标），
+    floor/cap 是权重上下界（可以 >1）。所以只要求有限正数；bool / 非数值 /
+    NaN / inf / <=0 一律 warning 后回落默认值。它们全是从属参数：写错只回落
+    默认，绝不悄悄把主开关关掉（那样读数会看起来像「加权没用」）。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        logger.warning("%s 不接受 bool（%r），回落 %s", key, value, default)
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("%s 不是数值（%r），回落 %s", key, value, default)
+        return default
+    if not math.isfinite(number) or number <= 0:
+        logger.warning("%s 必须是有限正数（%r），回落 %s", key, value, default)
+        return default
     return number
 
 
@@ -734,10 +843,53 @@ class BacktestEngine:
         # pending_buys 的增量对照读，差出来的部分就是被配额/买不起吃掉的。
         self.topup_buys: int = 0
 
+        # 仓位口径（默认 equal_cash = 老行为）：inverse_vol 时每只标的的资金
+        # 预算按 1/波动率 加权，高波动少给钱。它只改「每只给多少钱」，选谁、
+        # 评分、买入线、排序、ETF 配额全都不动；默认 equal_cash 时整段不执行，
+        # orders / nav_curve / metrics 与改动前逐字节一致。
+        self.position_sizing: str = _parse_position_sizing(
+            risk_overrides.get("position_sizing"))
+        # 波动率窗口（默认 20 个交易日）：至少 2 个日收益才算得出一段离散度，
+        # 非法值 warning 后回落 20（从属参数写错不该把主开关悄悄关掉）。
+        self.vol_lookback_days: int = _parse_vol_lookback(
+            risk_overrides.get("vol_lookback_days"))
+        # 年化波动率目标（默认 0.25 = 25%）：raw = vol_target / vol，再夹到
+        # [floor, cap]；归一化后当天平均权重仍严格是 1.0。
+        self.vol_target: float = _parse_vol_weight(
+            risk_overrides.get("vol_target"), "vol_target", _VOL_TARGET_DEFAULT)
+        # 权重下界/上界（默认 0.5 / 1.5）：cap 必须 >= floor，否则 clamp 的
+        # 上下界反转、权重变成一个说不清的口径。冲突时按「cap 先回落默认
+        # 1.5」处理；若 floor 本身 > 1.5（默认 cap 也压不住），floor 再回落
+        # 默认 0.5 —— 这样单个键写错只影响自己，不会顺手抹掉另一个合法值。
+        _vol_floor = _parse_vol_weight(
+            risk_overrides.get("vol_weight_floor"), "vol_weight_floor",
+            _VOL_WEIGHT_FLOOR_DEFAULT)
+        _vol_cap = _parse_vol_weight(
+            risk_overrides.get("vol_weight_cap"), "vol_weight_cap",
+            _VOL_WEIGHT_CAP_DEFAULT)
+        if _vol_cap < _vol_floor:
+            logger.warning(
+                "vol_weight_cap (%r) 小于 vol_weight_floor (%r)，cap 回落默认 "
+                "%.2f", risk_overrides.get("vol_weight_cap"),
+                risk_overrides.get("vol_weight_floor"),
+                _VOL_WEIGHT_CAP_DEFAULT)
+            _vol_cap = _VOL_WEIGHT_CAP_DEFAULT
+        if _vol_cap < _vol_floor:
+            logger.warning(
+                "vol_weight_floor (%r) 大于默认 cap %.2f，floor 也回落默认 "
+                "%.2f", risk_overrides.get("vol_weight_floor"),
+                _VOL_WEIGHT_CAP_DEFAULT, _VOL_WEIGHT_FLOOR_DEFAULT)
+            _vol_floor = _VOL_WEIGHT_FLOOR_DEFAULT
+        self.vol_weight_floor: float = _vol_floor
+        self.vol_weight_cap: float = _vol_cap
+        # 排队时权重 != 1.0 的买单数（只在 inverse_vol 下进 metrics）：回答
+        # 「这一轮到底有多少只标的真的被加权」，全部同波动率时它保持 0。
+        self.weighted_buys: int = 0
+
         # T 日收盘决策 → T+1 开盘执行（消除前视偏差）
         # position_scale = 决策日大盘档位给的仓位系数（默认 1.0）。它必须跟着
         # 队列一起走：D 日定档、D+1 开盘只负责成交，不能到执行日再问一次档位。
-        self.pending_buys: list[dict] = []    # {code, score, eval_result, position_scale}
+        self.pending_buys: list[dict] = []    # {code, score, eval_result, position_scale[, risk_weight]}
         self.pending_sells: list[dict] = []   # {code, reason}
         # 因 K 线不足（evaluate_symbol 返回 evaluable=False）被跳过、没进排名的
         # 标的次数，逐日累加。以前这类标的拿占位分 0.5 照样参与排名，回测里
@@ -815,6 +967,8 @@ class BacktestEngine:
         # 否则第二轮的 metrics 会把上一轮的过路费也算进来。
         self.cost_commission = 0.0
         self.cost_stamp_duty = 0.0
+        # 同理：加权成交计数也是「本轮」的读数，复跑同一实例时不能累加。
+        self.weighted_buys = 0
         self._update_progress(0, "预取K线数据...")
 
         from backend.engine.qbot_strategies import prefetch_bars
@@ -957,7 +1111,10 @@ class BacktestEngine:
                                   eval_date=order.get("eval_date"),
                                   # 决策日（D）算出的系数，原样带到成交；缺失按
                                   # 1.0（旧队列/手工构造的 order 不因新键失效）。
-                                  position_scale=order.get("position_scale", 1.0))
+                                  position_scale=order.get("position_scale", 1.0),
+                                  # 波动率权重同样按决策日算好再带过来；缺失按
+                                  # 1.0，旧队列的成交口径不受影响。
+                                  risk_weight=order.get("risk_weight", 1.0))
             else:
                 # 买入错过开盘就作废：信号已经隔了一天，不该再追。
                 self.skipped_no_price += 1
@@ -1221,8 +1378,16 @@ class BacktestEngine:
             if self.target_invested is not None:
                 picks = self._topup_picks(
                     picks, below_threshold, date_str, occupied, cap, sector_cap)
-            for code, score, result in picks:
-                self.pending_buys.append(
+            # ── 4.7 波动率倒数加权（默认关闭，只有 position_sizing=inverse_vol）──
+            # 位置在 picks 最终确定之后（配额/大盘闸门/补位都已跑完）、入队之前：
+            # 这里只决定「每只给多少预算」，不再改动 picks 本身。关闭时整段不
+            # 执行，默认路径的 pending_buys 里连 risk_weight 这个键都不会出现。
+            # 权重与 picks 同序：平均权重被归一化成 1.0，当天总投入不变。
+            risk_weights: list[float] = []
+            if self.position_sizing == "inverse_vol" and picks:
+                risk_weights = self._inverse_vol_weights(picks, date_str)
+            for index, (code, score, result) in enumerate(picks):
+                order = {
                     # eval_date 记住「这条评分是哪天算的」：买入在次日开盘执行，
                     # 若用执行日去拼特征，价格指标是 D+1、score 是 D，两个日期混在
                     # 同一条样本里，裁判/IC 学到的就是错位的事实。
@@ -1231,11 +1396,20 @@ class BacktestEngine:
                     # 大盘档位系数 × 常量 position_scale 在这里乘**一次**，并夹紧
                     # 到 [0, 1]（两者都在 [0,1] 内时结果天然在区间内，夹紧只是
                     # 兜底）；_execute_buy 只按收到的系数算仓位，不再二次相乘。
-                    {"code": code, "score": score, "eval_result": result,
-                     "eval_date": date_str,
-                     "position_scale": min(
-                         1.0, max(0.0, pick_scales.get(code, 1.0)
-                                  * self.position_scale))})
+                    "code": code, "score": score, "eval_result": result,
+                    "eval_date": date_str,
+                    "position_scale": min(
+                        1.0, max(0.0, pick_scales.get(code, 1.0)
+                                 * self.position_scale)),
+                }
+                if risk_weights:
+                    weight = float(risk_weights[index])
+                    order["risk_weight"] = weight
+                    # 只有真的被加权的买单才计数：全部同波动率时归一化后人人
+                    # 都是 1.0，这个数保持 0，读数才说明「加权确实发生了」。
+                    if weight != 1.0:
+                        self.weighted_buys += 1
+                self.pending_buys.append(order)
 
         if self.record_candidates:
             # 每个交易日恰好一条，与「当天有没有买卖」无关。仓位已满时上面整段
@@ -1785,10 +1959,132 @@ class BacktestEngine:
             metrics["position_scale_disabled"] = True
         return metrics
 
+    # ── 波动率倒数加权（只有 position_sizing="inverse_vol" 时才会被调用）──
+    def _realized_vol(self, code: str, date_str: str, lookback: int) -> float | None:
+        """截至 `date_str`（含当天）的年化已实现波动率；算不出来返回 None。
+
+        口径：
+        - 取 `date <= date_str` 的收盘价并按日期升序排；`date_str` 之后的行一根
+          都不许进来 —— 前视偏差不会抛错，只会给出一条漂亮但不可复现的曲线；
+        - 需要 `lookback + 1` 根有效收盘才能得到 `lookback` 个日收益，不够返回
+          None（调用方按「无波动率」给 1.0 权重，不拿半个窗口硬算）；
+        - 日收益是 close-to-close 简单收益 `(c[i] - c[i-1]) / c[i-1]`；非正 /
+          NaN / inf 收盘价整根跳过，绝不从脏值里编一个收益出来；
+        - 离散度用**样本**标准差（除以 n-1，与 `statistics.stdev` 同口径），
+          再乘 `sqrt(252)` 年化 —— 日波动不能直接和年化 vol_target 比大小。
+        数据来源与 `trailing_return` 一致：先看 `qbot_strategies._bars_cache`
+        里预取好的帧（只读，不写回缓存），没有才 `bar_store.load_bars`（只读，
+        不联网）。任何异常都吞掉返回 None：加权是实验旋钮，一只坏标的不能把
+        整轮回测变成 error。
+        """
+        try:
+            if isinstance(lookback, bool) or not isinstance(lookback, int):
+                return None
+            if lookback < 2:
+                return None
+            target = str(date_str)[:10]
+            if not target or target.lower() in ("none", "nan", "nat"):
+                return None
+            symbol = str(code).split(".")[0].zfill(6)
+            from backend.engine import bar_store
+            from backend.engine.qbot_strategies import _bars_cache
+
+            cached = _bars_cache.get(symbol)
+            frame = (cached[0] if isinstance(cached, tuple) and cached
+                     and cached[0] is not None else None)
+            if frame is None:
+                frame = bar_store.load_bars(symbol)
+            if frame is None or len(frame) == 0:
+                return None
+            if "date" in frame.columns:
+                date_col = "date"
+            elif "trade_date" in frame.columns:
+                date_col = "trade_date"
+            else:
+                return None
+            if "close" not in frame.columns:
+                return None
+            # 按日期去重（同一交易日重复写库时保留最后一条），只留 <= 目标日的
+            # 行；排序只依赖日期，不依赖帧本身的行序（缓存帧可能未排序）。
+            closes_by_day: dict[str, float] = {}
+            for raw_day, raw_close in zip(frame[date_col], frame["close"]):
+                day = str(raw_day)[:10]
+                if not day or day > target:
+                    continue
+                try:
+                    close = float(raw_close)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(close) or close <= 0:
+                    continue
+                closes_by_day[day] = close
+            if len(closes_by_day) < lookback + 1:
+                return None
+            closes = [closes_by_day[day] for day in sorted(closes_by_day)]
+            closes = closes[-(lookback + 1):]
+            returns = [(closes[i] - closes[i - 1]) / closes[i - 1]
+                       for i in range(1, len(closes))]
+            if len(returns) < lookback:
+                return None
+            mean = sum(returns) / len(returns)
+            variance = sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
+            vol = math.sqrt(variance) * math.sqrt(_VOL_ANNUALIZATION_DAYS)
+            return vol if math.isfinite(vol) else None
+        except Exception:  # noqa: BLE001 - 算不出波动率只退化权重，不能拖垮回测
+            logger.debug("回测波动率计算失败（%s %s），按无波动率处理",
+                         code, date_str, exc_info=True)
+            return None
+
+    def _inverse_vol_weights(self, picks: list[tuple], date_str: str) -> list[float]:
+        """当天 picks 的波动率权重（与 picks 同序）：clamp 后再归一化。
+
+        两步口径固定：
+        1. 每只 raw = clamp(vol_target / vol, floor, cap)；取不到波动率
+           （None / 0 / 负数 / 非有限）时 raw = 1.0 —— 按「平均仓位」处理，
+           不因为一次数据缺失把这只票打成满仓或空仓；
+        2. 除以当天 raw 的均值，使平均权重 = 1.0。这一步保证「加权只改变钱在
+           标的之间的分配，不改变当天总投入」—— 否则平均仓位会跟着 vol_target
+           漂，收益差就分不清是选股还是隐性加杠杆。
+        raw 全是 1.0（全部无波动率数据）时归一化后仍是 1.0，调用方据此把
+        `weighted_buys` 留成 0。
+        """
+        raw: list[float] = []
+        for item in picks:
+            vol = self._realized_vol(item[0], date_str, self.vol_lookback_days)
+            if vol is None or not math.isfinite(vol) or vol <= 0:
+                raw.append(1.0)
+                continue
+            ratio = self.vol_target / vol
+            raw.append(min(self.vol_weight_cap,
+                           max(self.vol_weight_floor, ratio)))
+        if not raw:
+            return []
+        mean_raw = sum(raw) / len(raw)
+        if mean_raw > 0:
+            return [value / mean_raw for value in raw]
+        return [1.0] * len(raw)
+
+    def _position_sizing_metrics(self) -> dict:
+        """仓位口径的可观测快照（只有 inverse_vol 时才进 metrics）。
+
+        键与顺序固定：enabled / lookback / target / floor / cap / weighted_buys。
+        equal_cash 时整块不出现 —— 默认路径的 metrics 键表与改动前完全一致。
+        """
+        return {
+            "enabled": True,
+            "lookback": self.vol_lookback_days,
+            "target": self.vol_target,
+            "floor": self.vol_weight_floor,
+            "cap": self.vol_weight_cap,
+            "weighted_buys": int(self.weighted_buys),
+        }
+
     def _execute_buy(self, code: str, price: float, date_str: str, score: float,
                      eval_result: dict | None = None,
                      eval_date: str | None = None,
-                     position_scale: float = 1.0):
+                     position_scale: float = 1.0,
+                     *,
+                     risk_weight: float = 1.0):
         total_assets = self.cash
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
@@ -1802,7 +2098,10 @@ class BacktestEngine:
         # 仓位系数来自决策日的大盘档位（进攻 1.0 / 中性 0.5 / 未知 0.5），只作用
         # 在「按仓位上限」这条路径上；下面的现金不足回退绝不能再乘一次 —— 否则
         # 0.5 会被打两次折（变成 0.25），看起来像「中性档只买四分之一仓」。
-        max_by_pct = int(total_assets * self.max_position_pct * position_scale / price / self.lot_size) * self.lot_size
+        # risk_weight 是决策日算好的波动率权重（默认 1.0 = 不加权），同样只乘
+        # 这一处；它和 position_scale 一样是「预算系数」而不是新的仓位通道。
+        max_by_pct = int(total_assets * self.max_position_pct * position_scale
+                         * risk_weight / price / self.lot_size) * self.lot_size
         if self.position_mode == "atr" and entry_atr and entry_atr > 0:
             # 每笔风险 = 总资产 × atr_risk_pct，quantity = 风险额 / ATR（受仓位上限约束）
             risk_amount = total_assets * self.atr_risk_pct
@@ -2297,6 +2596,12 @@ class BacktestEngine:
         # 默认 1.0 时键表与改动前逐字节一致，若干测试对精确键表断言）。
         if self.position_scale != 1.0 and "position_scale" not in metrics:
             metrics["position_scale"] = self.position_scale
+        # 波动率倒数加权：只在 inverse_vol 时回显（done 路径已由 `_calc_metrics`
+        # 挂过，这里兜底 error / 空曲线路径 —— 与 `_calc_metrics` 用同一个条件；
+        # equal_cash 时键表与改动前逐字节一致，若干测试对精确键表断言）。
+        if (self.position_sizing == "inverse_vol"
+                and "position_sizing" not in metrics):
+            metrics["position_sizing"] = self._position_sizing_metrics()
         # 目标仓位补位：同上兜底 error / 空曲线路径（`_calc_metrics` 在空曲线时
         # 整块 return {}，那时这条通道的读数只能在这里补）。形状与 done 路径
         # 完全一致，`exposure_avg` 仍是同一套算法（无 nav_curve 时为 None）。
@@ -2495,6 +2800,10 @@ class BacktestEngine:
         # 浮点原样回显，便于事后核对「这一格到底打了几折」。
         if self.position_scale != 1.0:
             metrics["position_scale"] = self.position_scale
+        # 波动率倒数加权：只在 inverse_vol 时加这一个键。位置放在仓位系数之后、
+        # 缓存读数之前；equal_cash 时既有键表（含顺序）逐字节不变。
+        if self.position_sizing == "inverse_vol":
+            metrics["position_sizing"] = self._position_sizing_metrics()
         # 跨进程评分缓存：只在开启时加键。命中率低的格子说明命名空间错了
         # （换过快照/权重），这时候读数仍然正确，只是没省下时间。
         cache_metrics = self.score_cache.metrics() if getattr(self, "score_cache", None) else {}

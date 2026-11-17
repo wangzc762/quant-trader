@@ -1,5 +1,9 @@
 """Unit tests for `backtest_bands_report`: loading, pairing, sorting, report, CLI.
 
+Also pins the two derived columns: `calmar` (the band's own ret / dd) and `cost`
+(the mean per-segment `cost` the walk-forward harness writes with
+`--track-costs on`).
+
 Run (in PowerShell redirect to a file first -- piping to Select-String rewrites
 the exit code):
     .venv\\Scripts\\python.exe -m unittest backend.tests.test_backtest_bands_report -v
@@ -22,6 +26,12 @@ from backend.scripts import backtest_bands_report as bands
 def rows(*triples):
     """`(label, ret, dd)` triples -> row dicts, so fixtures read like a table."""
     return [{"label": label, "ret": ret, "dd": dd} for label, ret, dd in triples]
+
+
+def cost_rows(*quadruples):
+    """`(label, ret, dd, cost)` quadruples -> row dicts carrying a `cost`."""
+    return [{"label": label, "ret": ret, "dd": dd, "cost": cost}
+            for label, ret, dd, cost in quadruples]
 
 
 class BandsReportTestCase(unittest.TestCase):
@@ -231,7 +241,8 @@ class BandsReportSummaryTest(BandsReportTestCase):
         thin = bands.summarize_band(base7, band7)
         self.assertFalse(thin["ranked"])
         self.assertEqual(thin["n"], 7)
-        for key in ("ret", "dd", "diff", "sd", "dd_diff", "win"):
+        for key in ("ret", "dd", "calmar", "cost", "diff", "sd", "dd_diff",
+                    "win"):
             self.assertIsNone(thin[key], key)
         self.assertEqual(thin["wins"], 7)
 
@@ -255,6 +266,138 @@ class BandsReportSummaryTest(BandsReportTestCase):
         self.assertIsNone(row["diff"])
         self.assertIsNone(row["win"])
         self.assertFalse(row["ranked"])
+
+
+class BandsReportCalmarCostTest(BandsReportTestCase):
+    """The two derived columns: `calmar` (own ret / dd) and `cost` (mean yuan).
+
+    Cell indexes follow `TABLE_COLUMNS`: 0 band, 1 n, 2 ret, 3 dd, 4 calmar,
+    5 cost, 6 diff, 7 sd, 8 dd_diff, 9 win.
+    """
+
+    def test_calmar_is_ret_over_dd_rounded_to_2dp(self):
+        base = rows(("w1", 0.0, 0.0), ("w2", 0.0, 0.0))
+        band = rows(("w1", 1.0, 4.0), ("w2", 3.0, 12.0))
+        row = self.summarize(base, band)
+        self.assertAlmostEqual(row["ret"], 2.0)
+        self.assertAlmostEqual(row["dd"], 8.0)
+        self.assertEqual(row["calmar"], 0.25)            # 2.0 / 8.0
+        self.assertEqual(bands._table_cells(row)[4], "0.25")
+        third = self.summarize(rows(("w1", 0.0, 0.0)),
+                               rows(("w1", 1.0, 3.0)))
+        self.assertEqual(third["calmar"], 0.33)          # 2 dp, not 0.3333
+
+    def test_calmar_is_none_without_a_positive_dd(self):
+        base = rows(("w1", 1.0, 0.5))
+        for dd in (0.0, -2.0, None):                     # zero / negative / absent
+            with self.subTest(dd=dd):
+                row = self.summarize(base, rows(("w1", 2.0, dd)))
+                self.assertIsNone(row["calmar"])
+                self.assertEqual(bands._table_cells(row)[4], bands.DASH)
+        # mixed signs that average to exactly zero are refused too
+        zero_mean = self.summarize(
+            rows(("w1", 1.0, 0.5), ("w2", 1.0, 0.5)),
+            rows(("w1", 2.0, 1.0), ("w2", 2.0, -1.0)))
+        self.assertEqual(zero_mean["dd"], 0.0)
+        self.assertIsNone(zero_mean["calmar"])
+
+    def test_cost_is_the_mean_when_every_record_has_it(self):
+        base = rows(("w1", 1.0, 0.5), ("w2", 1.0, 0.5))
+        band = cost_rows(("w1", 1.0, 0.5, 10.0), ("w2", 1.0, 0.5, 15.5))
+        row = self.summarize(base, band)
+        self.assertEqual(row["cost"], 12.75)
+        self.assertEqual(bands._table_cells(row)[5], "12.75")
+        # yuan is cut at 2 dp, unlike the 4 dp ratio/return columns
+        one = self.summarize(rows(("w1", 1.0, 0.5)),
+                             cost_rows(("w1", 1.0, 0.5, 12.3449)))
+        self.assertEqual(one["cost"], 12.34)
+
+    def test_cost_averages_only_the_records_that_have_it(self):
+        base = rows(("w1", 1.0, 0.5), ("w2", 1.0, 0.5), ("w3", 1.0, 0.5))
+        band = [
+            {"label": "w1", "ret": 1.0, "dd": 0.5, "cost": 10.0},
+            {"label": "w2", "ret": 1.0, "dd": 0.5},             # no cost key
+            {"label": "w3", "ret": 1.0, "dd": 0.5, "cost": "20.5"},  # string
+        ]
+        row = self.summarize(base, band)
+        self.assertEqual(row["n"], 3)
+        self.assertEqual(row["cost"], 15.25)             # (10 + 20.5) / 2
+        self.assertEqual(bands._table_cells(row)[5], "15.25")
+
+    def test_cost_is_none_and_prints_dash_when_never_recorded(self):
+        base = rows(("w1", 1.0, 0.5))
+        row = self.summarize(base, rows(("w1", 2.0, 0.4)))
+        self.assertIsNone(row["cost"])
+        self.assertEqual(bands._table_cells(row)[5], bands.DASH)
+        # an explicit null or an unusable value counts as "not recorded"
+        for cost in (None, "oops"):
+            with self.subTest(cost=cost):
+                band = [{"label": "w1", "ret": 2.0, "dd": 0.4, "cost": cost}]
+                self.assertIsNone(self.summarize(base, band)["cost"])
+
+    def test_band_with_cost_but_no_dd_renders_cost_and_dash_calmar(self):
+        base = rows(("w1", 1.0, 0.5))
+        band = [{"label": "w1", "ret": 2.0, "cost": 7.25}]   # no dd at all
+        row = self.summarize(base, band, path=str(self.tmp / "cost_only.jsonl"))
+        self.assertEqual(row["cost"], 7.25)
+        self.assertIsNone(row["dd"])
+        self.assertIsNone(row["calmar"])
+        cells = bands._table_cells(row)
+        self.assertEqual(cells[3], bands.DASH)               # dd
+        self.assertEqual(cells[4], bands.DASH)               # calmar
+        self.assertEqual(cells[5], "7.25")                   # cost still renders
+        report = bands.format_table([row], base=str(self.tmp / "base.jsonl"))
+        self.assertEqual(self.band_line(report, "cost_only.jsonl")[5], "7.25")
+        self.assertTrue(report.isascii())
+
+    def test_cost_ignores_records_outside_the_comparison(self):
+        base = rows(("w1", 1.0, 0.5))
+        band = cost_rows(("w1", 1.0, 0.5, 10.0), ("w9", 1.0, 0.5, 1000.0))
+        row = self.summarize(base, band)
+        self.assertEqual(row["n"], 1)
+        self.assertEqual(row["cost"], 10.0)              # not (10 + 1000) / 2
+
+    def test_json_carries_calmar_and_cost_as_null_when_unknown(self):
+        base = self.write_jsonl("base.jsonl", [
+            {"label": "w1", "ret": 1.0, "dd": 2.0}])
+        with_cost = self.write_jsonl("with_cost.jsonl", [
+            {"label": "w1", "ret": 2.0, "dd": 4.0, "cost": 12.5}])
+        no_cost = self.write_jsonl("no_cost.jsonl", [
+            {"label": "w1", "ret": 3.0, "dd": 0.0}])
+        code, out, err = self.run_main("--base", base, "--band", with_cost,
+                                       "--band", no_cost, "--json",
+                                       "--min-pairs", "1")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(len(payload["bands"]), 2)
+        for row in payload["bands"]:
+            self.assertEqual(list(row), list(bands.JSON_KEYS))
+        by_name = {Path(row["band"]).name: row for row in payload["bands"]}
+        self.assertEqual(by_name["with_cost.jsonl"]["calmar"], 0.5)   # 2 / 4
+        self.assertEqual(by_name["with_cost.jsonl"]["cost"], 12.5)
+        self.assertIsNone(by_name["no_cost.jsonl"]["cost"])           # no field
+        self.assertIsNone(by_name["no_cost.jsonl"]["calmar"])         # dd == 0
+
+    def test_column_and_json_key_order_is_exact(self):
+        titles = ["band", "n", "ret", "dd", "calmar", "cost", "diff", "sd",
+                  "dd_diff", "win"]
+        self.assertEqual([title for title, _ in bands.TABLE_COLUMNS], titles)
+        self.assertEqual(list(bands.JSON_KEYS), titles + ["wins", "pairs"])
+        row = self.summarize(rows(("w1", 1.0, 0.5)), rows(("w1", 1.5, 0.4)),
+                             path=str(self.tmp / "band-a.jsonl"))
+        # every published key must exist on the row, or --json would print a
+        # silent null where the table has a number
+        self.assertEqual([key for key in bands.JSON_KEYS if key in row],
+                         list(bands.JSON_KEYS))
+        report = bands.format_table([row], base=str(self.tmp / "base.jsonl"))
+        header = [line for line in report.splitlines()
+                  if line.startswith("band ")][0]
+        self.assertEqual(header.split(), titles)
+        self.assertEqual(len(bands._table_cells(row)), len(titles))
+        self.assertEqual(bands.CALMAR_NOTE,
+                         "calmar: ret / dd, bigger is better")
+        self.assertIn(bands.CALMAR_NOTE, report)
+        self.assertIn(bands.DD_NOTE, report)
 
 
 class BandsReportSortTest(BandsReportTestCase):
@@ -316,7 +459,7 @@ class BandsReportTableTest(BandsReportTestCase):
         cells = [line for line in report.splitlines()
                  if line.startswith("thin.jsonl")][0].split()
         self.assertEqual(cells[1], "n=2")
-        self.assertEqual(cells[2:], [bands.DASH] * 6)
+        self.assertEqual(cells[2:], [bands.DASH] * 8)
         self.assertIn("stats withheld", report)
 
     def test_ascii_safe_escapes_non_ascii(self):
@@ -350,6 +493,9 @@ class BandsReportCliTest(BandsReportTestCase):
         self.assertIn(bands.FOOTNOTE, out)
         self.assertIn("skipped_lines=0", out)
         self.assertTrue(out.isascii())
+        # a: ret mean 3.0 over dd mean 0.5 -> calmar 6.00; no cost recorded
+        self.assertEqual(self.band_line(out, "a.jsonl")[4], "6.00")
+        self.assertEqual(self.band_line(out, "a.jsonl")[5], bands.DASH)
 
     def test_cli_default_min_pairs_withholds_stats(self):
         base, (good, _, _) = self.cli_files()
@@ -357,7 +503,7 @@ class BandsReportCliTest(BandsReportTestCase):
         self.assertEqual(code, 0, err)
         cells = self.band_line(out, "a.jsonl")
         self.assertEqual(cells[1], "n=3")
-        self.assertEqual(cells[2:], [bands.DASH] * 6)
+        self.assertEqual(cells[2:], [bands.DASH] * 8)
         self.assertNotIn("+1.0000", out)
 
     def test_cli_zero_pair_band_is_reported_rc0(self):
@@ -456,6 +602,8 @@ class BandsReportJsonTest(BandsReportTestCase):
         self.assertEqual((row["n"], row["pairs"], row["wins"]), (3, 3, 3))
         self.assertAlmostEqual(row["ret"], 3.0)
         self.assertAlmostEqual(row["dd"], 0.5)
+        self.assertEqual(row["calmar"], 6.0)              # 3.0 / 0.5
+        self.assertIsNone(row["cost"])                    # never recorded
         self.assertAlmostEqual(row["diff"], 1.0)
         self.assertEqual(row["sd"], 0.0)
         self.assertAlmostEqual(row["dd_diff"], -0.1)
@@ -467,7 +615,8 @@ class BandsReportJsonTest(BandsReportTestCase):
         self.assertEqual(code, 0, err)
         row = json.loads(out)["bands"][0]
         self.assertEqual((row["n"], row["pairs"], row["wins"]), (3, 3, 3))
-        for key in ("ret", "dd", "diff", "sd", "dd_diff", "win"):
+        for key in ("ret", "dd", "calmar", "cost", "diff", "sd", "dd_diff",
+                    "win"):
             self.assertIsNone(row[key], key)
 
     def test_json_keeps_non_ascii_path_round_trip(self):
