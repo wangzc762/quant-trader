@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 from datetime import date, datetime, timedelta
@@ -559,6 +560,226 @@ def format_multi_line(reports: Sequence[dict]) -> str:
     return "影子：" + "；".join(segments)
 
 
+# ── 历史留痕（日报每天追加两个窗口的读数） ────────────────────────────────
+#
+# 日报每天只展示当天的一份缓存，半年后没人说得清「60 日窗口是哪天开始有数字
+# 的」「超额是在扩大还是缩小」。这里把每份报告压成一行固定键的 JSONL 追加到
+# 长期文件里；写入是幂等的：同一 ``(day, days)`` 重跑不会写出重复行。
+
+#: 历史行固定键与顺序。JSONL 是长期文件，键顺序稳定才方便人眼 diff 与外部脚本。
+HISTORY_KEYS = (
+    "day",
+    "days",
+    "strategy_ret",
+    "basket_mean",
+    "excess",
+    "covered",
+    "required",
+    "sufficient",
+)
+
+
+def _history_days(value: object) -> int | None:
+    """``days`` 必须是正整数（``bool`` 不算）；其它类型/非正值返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _history_count(value: object) -> int | None:
+    """把覆盖天数归一成非负 int；None、布尔、小数、非法值返回 None（不编 0）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and value >= 0:
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _history_day(value: object) -> str:
+    """把 day/date 归一成 ``YYYY-MM-DD``；无法识别时返回空串。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, str):
+        return value.strip()
+    # 不用 isinstance(value, date)：测试常 monkeypatch 模块级 date 来冻结「今天」，
+    # 那会把 date 换成非类型对象。带 isoformat 的日期对象直接取值即可。
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        try:
+            return str(isoformat())
+        except (TypeError, ValueError):
+            return ""
+    return ""
+
+
+def _history_key(record: object) -> tuple[str, int] | None:
+    """取去重键 ``(day, days)``；非 dict、缺键或坏值返回 None。"""
+    if not isinstance(record, dict):
+        return None
+    day = _history_day(record.get("day"))
+    days = _history_days(record.get("days"))
+    if not day or days is None:
+        return None
+    return day, days
+
+
+def history_record(report: dict, *, day: str | None = None) -> dict | None:
+    """把一份影子报告压成一行历史记录（八个固定键）。
+
+    只做扁平化，不做任何计算或补零：报告里缺失的数值在历史行里仍是 ``None``
+    （落 JSON 是 ``null``），这样「那天没数据」和「那天收益为零」不会混成同一
+    个数。``coverage`` 缺失时三个覆盖键都是 ``None``；``days`` 缺失或不是正
+    整数时整条记录不可用，返回 ``None`` 让调用方跳过。
+
+    参数:
+        report: :func:`build_report` 的返回，并额外带 ``days``；``day`` /
+            ``date`` 用于确定记录日期。
+        day: 记录日期（``YYYY-MM-DD``）；``None`` 时依次取 ``report["day"]``、
+            ``report["date"]``，都没有则用当天。
+
+    返回:
+        键顺序固定为 :data:`HISTORY_KEYS` 的 dict；``days`` 不可用时为 ``None``。
+    """
+    if not isinstance(report, dict):
+        return None
+    days = _history_days(report.get("days"))
+    if days is None:
+        return None
+
+    chosen: object = day
+    if chosen is None:
+        chosen = report.get("day")
+        if chosen in (None, ""):
+            chosen = report.get("date")
+    if chosen in (None, ""):
+        chosen = date.today().isoformat()
+    day_key = _history_day(chosen)
+
+    coverage = report.get("coverage")
+    if isinstance(coverage, dict):
+        covered = _history_count(coverage.get("covered"))
+        required = _history_count(coverage.get("required"))
+        flag = coverage.get("sufficient")
+        if isinstance(flag, bool):
+            sufficient = flag
+        elif covered is None or required is None:
+            sufficient = None
+        else:
+            # 与 build_report 一样相信布尔位；只有计数没有布尔位时按同一公式
+            # 重算，避免历史行里出现「数字不够却标着充足」。
+            sufficient = _coverage_sufficient(coverage)
+    else:
+        covered = required = sufficient = None
+
+    return {
+        "day": day_key,
+        "days": days,
+        "strategy_ret": _finite(report.get("strategy_ret")),
+        "basket_mean": _finite(report.get("basket_mean")),
+        "excess": _finite(report.get("excess")),
+        "covered": covered,
+        "required": required,
+        "sufficient": sufficient,
+    }
+
+
+def history_records(reports, *, day: str | None = None) -> list[dict]:
+    """把若干报告压成历史记录，丢掉不可用项并保持输入顺序。
+
+    参数:
+        reports: 可迭代的 report；允许混入 ``None`` 或缺少 ``days`` 的坏项。
+        day: 统一记录日期；``None`` 时逐条从报告里取/退化为当天。
+
+    返回:
+        :func:`history_record` 的非空结果列表；``reports`` 不可迭代时为空列表。
+    """
+    if reports is None or isinstance(reports, (str, bytes, dict)):
+        return []
+    try:
+        items = list(reports)
+    except TypeError:
+        return []
+    records: list[dict] = []
+    for report in items:
+        record = history_record(report, day=day)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def append_history(path, records) -> int:
+    """把记录追加到 JSONL 历史文件；按 ``(day, days)`` 去重并返回实际写入行数。
+
+    已有的坏行（非 JSON、非 dict、缺 ``day`` / ``days``）只跳过、不修改；同一
+    批里的重复项也只写第一条。所有待写行先拼成一个字符串，再以追加模式一次
+    ``write`` 完成——中途失败不会留下半行。父目录不存在时自动创建；读文件时
+    只把 ``FileNotFoundError`` 当作「没有历史」，其余 IO 异常照常上抛。
+
+    参数:
+        path: JSONL 文件路径（``str`` 或路径对象）。
+        records: 可迭代的记录 dict；坏项跳过。
+
+    返回:
+        实际写入的行数；全是重复项时返回 ``0``（此时不创建文件/目录）。
+    """
+    if records is None or isinstance(records, (str, bytes, dict)):
+        items: list[object] = []
+    else:
+        try:
+            items = list(records)
+        except TypeError:
+            items = []
+
+    existing_text = ""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            existing_text = handle.read()
+    except FileNotFoundError:
+        existing_text = ""
+
+    seen: set[tuple[str, int]] = set()
+    for line in existing_text.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        key = _history_key(record)
+        if key is not None:
+            seen.add(key)
+
+    lines: list[str] = []
+    for record in items:
+        key = _history_key(record)
+        if key is None or key in seen:
+            continue
+        lines.append(json.dumps(record, ensure_ascii=False, sort_keys=False) + "\n")
+        seen.add(key)
+    if not lines:
+        return 0
+
+    parent = os.path.dirname(os.fspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = "".join(lines)
+    if existing_text and not existing_text.endswith("\n"):
+        # 上一行没换行就续写会在同一行拼出坏 JSON；先补一个换行再写。
+        payload = "\n" + payload
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(payload)
+    return len(lines)
+
+
 # ── 数据接入（只有这里碰文件/数据库/行情） ────────────────────────────────
 
 def load_pool(path: str) -> list[str]:
@@ -850,6 +1071,37 @@ def shadow_lines(windows: Sequence[int] = DEFAULT_WINDOWS) -> str:
         return ""
 
 
+def shadow_reports(windows: Sequence[int] = DEFAULT_WINDOWS) -> list[dict]:
+    """日报静默入口（只要报告，不要文本）：失败窗口直接丢掉。
+
+    :func:`shadow_lines` 的「只差一层渲染」版本。日报需要同一批报告做两件事：
+    拼一行文本给人看、把八个键追加进 ``data/shadow_history.jsonl`` 留痕。先算
+    文本再倒推报告是不可能的，所以这里把报告本身暴露出来。
+
+    与其它静默入口一样：不打印、不写文件、不写日志；单个窗口失败只丢那一段，
+    全部失败返回空列表；``BaseException``（如 ``KeyboardInterrupt``）照常冒泡。
+
+    参数:
+        windows: 要比较的交易日窗口；默认 :data:`DEFAULT_WINDOWS`。
+
+    返回:
+        按 ``windows`` 顺序排列的报告列表（可能为空）。
+    """
+    try:
+        requested = list(windows) if windows is not None else []
+    except TypeError:
+        return []
+    reports: list[dict] = []
+    for days in requested:
+        try:
+            report = _compute(days=days)
+        except Exception:  # noqa: BLE001 - 日报旁路一段，失败就当这个窗口没有
+            continue
+        if isinstance(report, dict):
+            reports.append(report)
+    return reports
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────
 
 def build_parser() -> argparse.ArgumentParser:
@@ -901,6 +1153,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="输出确定性的 JSON（sort_keys）")
     parser.add_argument("--out", metavar="PATH", default=None,
                         help="把同一份输出写入文件（--dry-run 时不写）")
+    parser.add_argument("--append-history", metavar="PATH", default=None,
+                        help="把本次窗口读数追加到 JSONL 历史文件（默认不写）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只计算并打印，不写 --out 文件")
     return parser
@@ -989,10 +1243,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"影子基准：运行失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
+    # 历史留痕：本命令一次只算一个窗口（--days），所以这里是一份报告；日报那
+    # 侧会把 20/60 两个窗口的报告一起交给 history_records。写失败按输出失败处理
+    # （rc 1），但不影响已经算出来的 stdout —— 顺序上先写历史再渲染。
+    reports = [report]
+    history_written: int | None = None
+    if args.append_history:
+        try:
+            history_written = append_history(
+                args.append_history, history_records(reports)
+            )
+        except OSError as exc:
+            print(
+                f"影子基准：写不了历史文件 {args.append_history}：{exc}",
+                file=sys.stderr,
+            )
+            return 1
+
     if args.json:
+        payload = report
+        if history_written is not None:
+            payload = dict(report)
+            payload["history"] = {
+                "path": args.append_history,
+                "written": history_written,
+            }
         try:
             text = json.dumps(
-                report, ensure_ascii=False, sort_keys=True, allow_nan=False
+                payload, ensure_ascii=False, sort_keys=True, allow_nan=False
             ) + "\n"
         except (TypeError, ValueError) as exc:
             print(f"影子基准：JSON 序列化失败：{exc}", file=sys.stderr)
@@ -1000,6 +1278,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         line = format_line(report)
         text = line + "\n" if line else ""
+        if history_written is not None:
+            text += (
+                f"历史：写入 {history_written} 条 → {args.append_history}\n"
+            )
 
     if text:
         sys.stdout.write(text)

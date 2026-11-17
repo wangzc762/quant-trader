@@ -1555,11 +1555,118 @@ def _shadow_line_for_report(*, days: int = 60,
     cached = _shadow_cache_read(hours)
     if cached:
         return cached
-    line = _shadow_source_line(window)
+    line, reports = _shadow_fresh_line(window)
     if not line:
         return ""
     _shadow_cache_write(line)
+    # 只在「今天真的算过一遍」时留痕：命中缓存的日子不重复算、也不重复写。
+    _shadow_history_append(reports)
     return line
+
+
+def _shadow_fresh_line(window: int) -> tuple[str, list | None]:
+    """算一份新的影子文本，顺带把报告带出来供历史留痕。
+
+    优先走 ``shadow_benchmark.shadow_reports()``（一次算完两个窗口，既渲染又留痕）；
+    模块没有这个入口（老版本）就退回 :func:`_shadow_source_line`，此时报告为
+    ``None``，历史留痕自然跳过。任何异常都返回 ``("", None)``。
+    """
+    try:
+        from backend.scripts import shadow_benchmark as sb
+    except Exception as exc:          # noqa: BLE001 - 模块缺席只是少一行
+        logger.debug("[日报] 影子对比模块不可用，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return "", None
+    gather = getattr(sb, "shadow_reports", None)
+    if callable(gather):
+        try:
+            reports = gather()
+        except Exception as exc:      # noqa: BLE001 - 旁路一行，失败就当没有
+            logger.debug("[日报] 影子报告计算失败: %s: %s",
+                         type(exc).__name__, exc)
+            reports = None
+        if isinstance(reports, list) and reports:
+            render = getattr(sb, "format_multi_line", None)
+            try:
+                text = render(reports) if callable(render) else sb.shadow_lines()
+            except Exception as exc:  # noqa: BLE001 - 渲染失败退回空行
+                logger.debug("[日报] 影子多窗口渲染失败: %s: %s",
+                             type(exc).__name__, exc)
+                text = ""
+            if isinstance(text, str) and text.strip():
+                return text.strip(), reports
+    return _shadow_source_line(window), None
+
+
+def _equity_maturity_line(window: int = 60) -> str:
+    """日报抬头句：净值序列已经记录了多少个交易日、离窗口够用还差几天。
+
+    读者看到影子行里的 ``n/a（净值覆盖 20/60 天）`` 会问「还要等多久」，这行
+    直接回答。行数就是「有记录的交易日个数」（``account_equity_history`` 每天
+    一行，缺口由体检的缺口检测负责，不在这里重复判断）。
+
+    拿不到库、行数为 0、任何异常 → 返回 ``""``（抬头退回原样，不显示半句话）。
+    """
+    try:
+        span = max(1, int(window))
+    except (TypeError, ValueError):
+        span = 60
+    try:
+        from backend import mysql_db
+
+        rows = mysql_db.get_daily_equity(400) or []
+    except Exception as exc:          # noqa: BLE001 - 抬头一句，读不到就当没有
+        logger.debug("[日报] 净值序列读取失败，抬头不显示成熟度: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    days = 0
+    for row in rows:
+        try:
+            text = str(row.get("record_date") or "")[:10]
+        except AttributeError:
+            continue
+        if len(text) == 10 and text[4] == "-":
+            days += 1
+    if days <= 0:
+        return ""
+    if days >= span:
+        return f"净值已记录 {days} 个交易日（{span} 日窗口已满）"
+    return f"净值已记录 {days} 个交易日（{span} 日窗口还差 {span - days} 天）"
+
+
+SHADOW_HISTORY_PATH = "data/shadow_history.jsonl"
+
+
+def _shadow_history_append(reports=None) -> int:
+    """把影子读数追加到 :data:`SHADOW_HISTORY_PATH`，返回写入条数。
+
+    留痕的动机：日报只有当天一行缓存，明天覆盖上来之后，没人说得清「60 日窗口
+    是哪天开始有数字的」「超额在扩大还是缩小」。文件是 JSONL，一行一个窗口。
+
+    失败静默（模块缺席、没有 ``history_records``/``append_history``、IO 异常），
+    绝不影响日报；``reports`` 为 None 时自己去算（``shadow_reports``）。
+    """
+    try:
+        from backend.scripts import shadow_benchmark as sb
+
+        record = getattr(sb, "history_records", None)
+        append = getattr(sb, "append_history", None)
+        if not callable(record) or not callable(append):
+            return 0
+        items = reports
+        if items is None:
+            gather = getattr(sb, "shadow_reports", None)
+            if not callable(gather):
+                return 0
+            items = gather()
+        records = record(items)
+        if not records:
+            return 0
+        return int(append(SHADOW_HISTORY_PATH, records) or 0)
+    except Exception as exc:          # noqa: BLE001 - 留痕失败只是少一条历史
+        logger.debug("[日报] 影子历史写入失败，跳过: %s: %s",
+                     type(exc).__name__, exc)
+        return 0
 
 
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
@@ -1567,7 +1674,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
                        audit_line: str = "",
-                       shadow_line: str = "") -> str:
+                       shadow_line: str = "",
+                       maturity_line: str = "") -> str:
     """拼日报正文（纯函数）：任务概况 + 缺失/失败 + 新闻研判质量 + 深度分析预算
     + 账户体检 + 影子对比 + 执行层统计。
 
@@ -1584,11 +1692,16 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
     ``shadow_line`` 也走可选参数：为空时输出与改动前逐字节相同；非空时插在
     体检行之后、执行层统计行之前（顺序：新闻 → 预算 → 体检 → 影子 → 执行层）。
     它是「如果当时按等价被动篮子持仓」的同期收益，与体检行并排看才有意义。
+
+    ``maturity_line`` 为空时同样逐字节不变；非空时紧跟标题行（第一行）之后，
+    用来回答「净值还要记多久才够 60 日窗口」。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
     missing = [str(j) for j in (missing or ())]
     lines = [f"{date} 日报（{'交易日' if trading_day else '非交易日'}）"]
+    if maturity_line:
+        lines.append(str(maturity_line))
 
     facts = [f"已运行任务 {len(jobs)} 个"]
     if failed:
@@ -1745,7 +1858,8 @@ def _job_daily_report(ctx):
                                      missing, failed, news_text,
                                      budget_text, exec_stats,
                                      audit_line=_audit_line_for_report(today),
-                                     shadow_line=_shadow_line_for_report())
+                                     shadow_line=_shadow_line_for_report(),
+                                     maturity_line=_equity_maturity_line())
 
     return JobResult(
         status=status,

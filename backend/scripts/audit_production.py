@@ -1,4 +1,4 @@
-﻿"""生产体检（只读）：一条命令回答「今天到底能不能买」。
+"""生产体检（只读）：一条命令回答「今天到底能不能买」。
 
 为什么要有这个脚本
 ------------------
@@ -20,7 +20,9 @@
   market_regime，已经是百分数（16.06 表示 16.06%），字段名带 ``_pct``。
 - **会喊「机器没在干活」**：除上面几项指标外，还把「影子超额落后被动篮子」
   （按窗口取阈值，见 :data:`SHADOW_EXCESS_WARN_PP_BY_WINDOW`）、「净值覆盖不足，
-  超额不可信」和「净值序列过短/停更」写进 ``warnings``。
+  超额不可信」、「净值序列中间缺口」和「净值序列过短/停更」写进 ``warnings``。
+  缺口按交易日历数：只查行数与最新一天时，一个「隔天跑一次」的坏状态可以永远
+  新鲜、永远有缺口。
   影子计算或净值读取失败本身也算一条告警（``影子：计算失败（ExcType）`` /
   ``净值：读取失败（ExcType）``）—— 「这项没做成」不能静默成「这项没问题」。
   ``--no-shadow`` 可跳过影子计算（离线快跑），``--equity-days`` 调净值回看行数。
@@ -59,6 +61,14 @@ SHADOW_EXCESS_WARN_PP_BY_WINDOW = {20: -6.0, 60: -10.0}
 # 带偏）；最新一行超过 7 天没更新，说明每日净值落库任务停了。
 EQUITY_MIN_ROWS = 10
 EQUITY_MAX_STALE_DAYS = 7
+# 净值中间缺口门槛：单个交易日缺失按「补记失败」容忍，连续 >=2 个交易日缺失
+# 才是「每日落库任务在漏跑」。只看行数与最新一天时，「隔天跑一次」的坏状态
+# 可以永远新鲜、永远有缺口 —— 两端都正常不代表中间没断。
+EQUITY_GAP_MIN_DAYS = 2
+#: 从首行日期起的净值记录覆盖率下限（低于它报「一直在漏」）。
+EQUITY_COVERAGE_MIN_RATIO = 0.80
+#: 覆盖率告警的最小样本：期望交易日少于此数不判（上线头几天会误报）。
+EQUITY_COVERAGE_MIN_DAYS = 5
 
 # 报告里用到的档位名，顺序即展示顺序。
 REGIME_NAMES = ("进攻", "中性", "防御")
@@ -687,8 +697,235 @@ def equity_warnings(rows, today, *, min_rows: int = EQUITY_MIN_ROWS,
     return warnings
 
 
+def _equity_day(value: Any) -> str | None:
+    """单日归一成 ``YYYY-MM-DD``；读不出来返回 ``None``。
+
+    ``record_date`` 可能是 ``date`` / ``datetime`` / ``'2026-11-16 00:00:00'``，
+    统一按 ``str(...)[:10]`` 的口径截到日（:func:`_parse_date` 就是这么做的），
+    再校验成合法日期 —— 读不出来的值既不能当「有记录」，也不能当缺口起点。
+    """
+    parsed = _parse_date(value)
+    return parsed.isoformat() if parsed is not None else None
+
+
+def equity_gap_days(rows, trading_dates) -> list[str]:
+    """交易日历里「该有、却没有」净值记录的日期（升序、去重）。
+
+    起点是 ``rows`` 里**最早**的日期：更早的交易日没有快照是历史遗留，不算
+    缺口；从那以后每个交易日都应该有一行。
+
+    参数:
+        rows: ``get_daily_equity`` 形状的记录（每项含 ``record_date``，
+            ``date`` / ``datetime`` / 字符串都行）。非 Mapping 项跳过。
+        trading_dates: 交易日历（``YYYY-MM-DD`` 字符串列表）。乱序、重复都
+            没关系，内部排序去重。``None`` / 空 / 读不出任何合法日期 →
+            返回空列表。非交易日出现在 ``rows`` 里直接忽略：那天本来就不该有行，
+            它既不算缺口，也不因为「多记了一行」掩盖附近真正的缺口。
+
+    返回:
+        形如 ``['2026-11-09', '2026-11-10']`` 的列表。
+
+    注意:
+        这里**只算日期**，不判断连续段 —— 相邻两个交易日中间隔着周末时，
+        两个日期本身在自然日上并不连续（见 :func:`equity_gap_warnings`）。
+    """
+    if trading_dates is None:
+        return []
+    try:
+        raw_calendar = list(trading_dates)
+    except Exception:                       # noqa: BLE001 - 见「异常」
+        return []                           # 不可迭代（数字 / 对象），当作没给
+    calendar = {day for day in map(_equity_day, raw_calendar) if day is not None}
+    if not calendar:
+        return []
+
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+    covered = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        day = _equity_day(item.get("record_date"))
+        if day is not None:
+            covered.add(day)
+    if not covered:
+        return []                           # 没有起点，就没有「中间」可查
+
+    start = min(covered)
+    return sorted(day for day in calendar
+                  if day >= start and day not in covered)
+
+
+def _gap_segments(days, rank: Mapping[str, int]) -> list[list[str]]:
+    """把缺口日期按**交易日历里的位置**切成连续段。
+
+    为什么不用「日期 +1 天」判断连续：周五与下周一都是交易日，中间只隔着
+    周末。按自然日判断会把「周五 + 周一都缺」拆成两段各 1 天，恰好躲过
+    「连续 2 天」的门槛 —— 这正是「隔天跑一次」最典型的缺口形状。
+    """
+    segments: list[list[str]] = []
+    previous: int | None = None
+    for day in days:
+        position = rank.get(day)
+        if position is None:
+            continue
+        if previous is not None and position == previous + 1:
+            segments[-1].append(day)
+        else:
+            segments.append([day])
+        previous = position
+    return segments
+
+
+def equity_gap_warnings(rows, trading_dates, *,
+                        min_gap_days: int = EQUITY_GAP_MIN_DAYS) -> list[str]:
+    """净值中间缺口告警：只有**最长连续段** >= ``min_gap_days`` 才返回一条。
+
+    单日缺失容忍（视为补记失败）；连续缺失说明每日落库任务在漏跑。多段都
+    过线时也只报最长的那一段（文案里的总天数仍是全部缺口之和），因为一条
+    告警只需要说「最坏的地方断成什么样」，逐段罗列会把报告读成流水账。
+
+    参数:
+        rows / trading_dates: 同 :func:`equity_gap_days`。
+        min_gap_days: 连续多少天算告警，默认 :data:`EQUITY_GAP_MIN_DAYS`（2）。
+            读不出整数（字符串 / bool / None）按默认值；<1 按 1（否则传 0 会
+            静默变成「单日也报」，与「单日容忍」的口径相反）。
+
+    返回:
+        0 或 1 条，文案固定：
+
+        - 只有一段（总缺口 == 最长段）::
+
+              净值序列有 2 天缺口（连续 2026-11-09 ~ 2026-11-10）
+
+        - 多段::
+
+              净值序列有 3 天缺口（2026-11-09 ~ 2026-11-10，最长连续 2 天）
+
+        「~」两侧各一个空格，日期都是 ``YYYY-MM-DD``。
+
+    异常:
+        不抛。缺口检查是体检的加分项，任何失败都退回「没有告警」，不能让它
+        把整份体检带下水（「这项没做成」由调用方的取数失败告警负责）。
+    """
+    try:
+        if trading_dates is None:
+            return []
+        raw_calendar = list(trading_dates)
+        gaps = equity_gap_days(rows, raw_calendar)
+        if not gaps:
+            return []
+
+        minimum = _as_int(min_gap_days, default=EQUITY_GAP_MIN_DAYS)
+        if minimum < 1:
+            minimum = 1
+
+        calendar = sorted({day for day in map(_equity_day, raw_calendar)
+                           if day is not None})
+        rank = {day: index for index, day in enumerate(calendar)}
+        segments = _gap_segments(gaps, rank)
+        if not segments:
+            return []
+
+        longest = segments[0]
+        for segment in segments[1:]:
+            if len(segment) > len(longest):
+                longest = segment              # 并列时保留更早那段（先到先得）
+        if len(longest) < minimum:
+            return []
+
+        total = len(gaps)
+        span = f"{longest[0]} ~ {longest[-1]}"
+        if total == len(longest):
+            return [f"净值序列有 {total} 天缺口（连续 {span}）"]
+        return [f"净值序列有 {total} 天缺口（{span}，最长连续 {len(longest)} 天）"]
+    except Exception:                       # noqa: BLE001 - 见「异常」
+        return []
+
+
+def equity_coverage(rows, trading_dates) -> dict:
+    """从首行日期起重算覆盖率：``{"recorded": n, "expected": m, "ratio": r}``。
+
+    为什么除了缺口还要这一条：缺口规则按「连续段 >= 2 天」判，**隔天落库**
+    （每个交易日之间都缺一个交易日）每段都只有 1 天，永远不触发。覆盖率是按
+    总量的判据，正好补上这种「一直在跑、一直在漏」的形状。
+
+    口径：``expected`` = 日历里 ``>= rows 最早日期`` 的交易日数，``recorded`` =
+    这些日期里真正有记录的天数（非交易日记录不计），``ratio = recorded/expected``。
+    ``expected == 0``（rows 为空 / 日历为空 / 日历全在首行之前）时返回 ``{}``。
+
+    异常:
+        不抛；解析失败一律按「没有数据」返回 ``{}``。
+    """
+    try:
+        if not trading_dates:
+            return {}
+        calendar = sorted({day for day in map(_equity_day, trading_dates)
+                           if day is not None})
+        if not calendar:
+            return {}
+        have: list[str] = []
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                continue
+            day = _equity_day(row.get("record_date"))
+            if day is not None:
+                have.append(day)
+        if not have:
+            return {}
+        start = min(have)
+        expected_days = [day for day in calendar if day >= start]
+        if not expected_days:
+            return {}
+        recorded = sum(1 for day in expected_days if day in set(have))
+        return {"recorded": recorded, "expected": len(expected_days),
+                "ratio": recorded / len(expected_days)}
+    except Exception:                       # noqa: BLE001 - 见「异常」
+        return {}
+
+
+def equity_coverage_warnings(rows, trading_dates, *,
+                             min_ratio: float = EQUITY_COVERAGE_MIN_RATIO,
+                             min_days: int = EQUITY_COVERAGE_MIN_DAYS) -> list[str]:
+    """覆盖率告警：从首行日起记录比例低于 ``min_ratio`` 时返回一条。
+
+    样本太小不报（``expected < min_days``）：上线头几天 2/3 会被读成「漏了
+    三分之一」，其实是序列还没长出来。
+
+    参数:
+        rows / trading_dates: 同 :func:`equity_gap_days`。
+        min_ratio: 覆盖率下限，默认 :data:`EQUITY_COVERAGE_MIN_RATIO`（0.8）。
+            非数值 / NaN / 不在 (0,1] 内按默认值。
+        min_days: 期望交易日少于这个数就不判。
+
+    返回:
+        0 或 1 条，文案固定::
+
+            净值只记录了 16/20 个交易日（覆盖率 80%）
+
+    异常:
+        不抛。
+    """
+    try:
+        stats = equity_coverage(rows, trading_dates)
+        if not stats:
+            return []
+        expected = int(stats["expected"])
+        if expected < max(1, _as_int(min_days, default=EQUITY_COVERAGE_MIN_DAYS)):
+            return []
+        limit = _num(min_ratio)
+        if limit is None or not (0.0 < limit <= 1.0):
+            limit = EQUITY_COVERAGE_MIN_RATIO
+        ratio = float(stats["ratio"])
+        if ratio >= limit:
+            return []
+        return [f"净值只记录了 {int(stats['recorded'])}/{expected} 个交易日"
+                f"（覆盖率 {ratio:.0%}）"]
+    except Exception:                       # noqa: BLE001 - 见「异常」
+        return []
+
+
 def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
-                     today=None) -> list[str]:
+                     trading_dates=None, today=None) -> list[str]:
     """把影子/净值告警并到 ``report["warnings"]`` 之后。
 
     参数:
@@ -700,12 +937,18 @@ def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
         equity_rows: ``get_daily_equity`` 的记录。传 ``None`` 表示「没读到」
             （调用方已自行报 ``净值：读取失败``），这里跳过净值规则，
             避免再补一条误导性的「只有 0 行」。
+        trading_dates: 交易日历（``YYYY-MM-DD`` 列表），用于净值中间缺口检查。
+            默认 ``None`` = 不做缺口检查（既有调用零变化）。取不到日历时调用方
+            传 ``None``，不要传空列表冒充「日历是空的」—— 两者在这里都跳过，
+            但含义不同：空列表说的是「这段时间没有交易日」，那本来就不会
+            有缺口。缺口检查自身失败只是安静跳过，不影响其它告警。
         today: ``date`` / ISO 字符串，默认 :func:`datetime.date.today`。
 
     返回:
         新列表（不改 ``report``）：既有告警原序在前，随后影子覆盖不足、影子超额、
-        净值序列。覆盖不足排在超额前面，是因为它说的是「这个超额不可信」——
-        先别信，再谈差多少。
+        净值缺口、净值覆盖率、净值序列。覆盖不足排在超额前面，是因为它说的是
+        「这个超额不可信」—— 先别信，再谈差多少；缺口/覆盖率排在净值序列前面，
+        是因为两端（行数够不够、停没停更）正常时，中间断掉才是唯一的读数。
     """
     data = report if isinstance(report, Mapping) else {}
     existing = data.get("warnings")
@@ -715,6 +958,19 @@ def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
     warnings.extend(shadow_coverage_warnings(shadow_reports))
     warnings.extend(shadow_warnings(shadow_reports))
     if equity_rows is not None:
+        # 缺口排在「行数/停更」前面：先读「中间断了哪里」，再读「两端怎么
+        # 样」。没有交易日历（或取不到）就整条跳过 —— 既有调用零变化。
+        if trading_dates is not None:
+            try:
+                warnings.extend(equity_gap_warnings(equity_rows, trading_dates))
+            except Exception:               # noqa: BLE001 - 缺口失败不影响体检
+                pass
+            # 覆盖率紧跟缺口：缺口说「断成什么样」，覆盖率说「总体上漏了多少」，
+            # 后者负责「隔天落库」这种每段只缺 1 天、缺口规则永远抓不到的形状。
+            try:
+                warnings.extend(equity_coverage_warnings(equity_rows, trading_dates))
+            except Exception:               # noqa: BLE001 - 同上
+                pass
         today_date = _parse_date(today) or date.today()
         warnings.extend(equity_warnings(equity_rows, today_date))
     return warnings
@@ -871,6 +1127,51 @@ def load_regime() -> dict:
     return get_regime() or {}
 
 
+def load_equity_trading_dates(rows, *, today: Any = None) -> list[str] | None:
+    """净值区间 ``[最早一行, today]`` 的交易日历；拿不到返回 ``None``。
+
+    只向 ``shadow_benchmark.load_trading_dates`` 要 —— 它已经有回放用的同一份
+    日历数据源（IDX000300），不在这里另开一条取数路径。任何失败都静默返回
+    ``None``：缺口检查是体检的加分项，不能让它把 rc 从 0 变成 2，也不能被读成
+    「净值读取失败」（那是另一条告警）。
+
+    参数:
+        rows: ``get_daily_equity`` 的记录；空 / 全读不出日期 → ``None``
+            （没有起点就没有「中间」，不必白读日历）。
+        today: 区间右端，默认 :func:`datetime.date.today`；``rows`` 里出现
+            未来日期（时钟偏了）时区间会是反的，直接当作取不到。
+
+    返回:
+        ``YYYY-MM-DD`` 字符串列表（``load_trading_dates`` 的原样输出），或
+        ``None``。
+    """
+    try:
+        items = list(rows) if isinstance(rows, (list, tuple)) else []
+        start: str | None = None
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            day = _equity_day(item.get("record_date"))
+            if day is not None and (start is None or day < start):
+                start = day
+        if start is None:
+            return None
+        end = _parse_date(today) or date.today()
+        if start > end.isoformat():
+            return None
+        shadow_module = importlib.import_module(
+            "backend.scripts.shadow_benchmark")
+        loader = getattr(shadow_module, "load_trading_dates", None)
+        if not callable(loader):
+            return None                     # 假模块 / 旧版本：没有就走开
+        dates = loader(start, end.isoformat())
+        if isinstance(dates, (str, bytes)):
+            return None
+        return list(dates)                  # 非可迭代（Mock 等）会抛，被下面吞掉
+    except Exception:                       # noqa: BLE001 - 取不到就跳过
+        return None
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -995,12 +1296,17 @@ def main(argv: list[str] | None = None) -> int:
         equity_rows = None
         extra_warnings.append(f"净值：读取失败（{type(exc).__name__}）")
 
-    # 既有告警原序在前 → 影子超额 → 净值序列 → 取数失败说明（失败项此时确实
-    # 没有规则告警，放末尾读起来就是一句「这项没检查成」）。
+    # 缺口体检要交易日历：只向 shadow_benchmark 要，取不到就是 None（跳过）。
+    # 放在净值 try 之外 —— 日历失败不能被读成「净值读取失败」，也不加告警。
+    trading_dates = load_equity_trading_dates(equity_rows, today=today)
+
+    # 既有告警原序在前 → 影子覆盖/超额 → 净值缺口 → 净值序列 → 取数失败说明
+    # （失败项此时确实没有规则告警，放末尾读起来就是一句「这项没检查成」）。
     report["warnings"] = collect_warnings(
         report=report,
         shadow_reports=shadow_reports,
         equity_rows=equity_rows,
+        trading_dates=trading_dates,
         today=today,
     ) + extra_warnings
 

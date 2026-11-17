@@ -377,8 +377,11 @@ class JobDefsShadowContractTest(unittest.TestCase):
 
     def test_report_text_signature_has_shadow_line_last(self):
         sig = inspect.signature(job_defs._daily_report_text)
-        self.assertEqual(list(sig.parameters)[-1], "shadow_line")
-        self.assertEqual(sig.parameters["shadow_line"].default, "")
+        # 尾部三个可选旁路参数：体检行 → 影子行 → 抬头成熟度；都必须是空串默认。
+        self.assertEqual(list(sig.parameters)[-3:],
+                         ["audit_line", "shadow_line", "maturity_line"])
+        for name in ("audit_line", "shadow_line", "maturity_line"):
+            self.assertEqual(sig.parameters[name].default, "")
 
 
 if __name__ == "__main__":
