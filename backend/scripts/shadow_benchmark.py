@@ -274,9 +274,16 @@ def format_line(report: dict) -> str:
         return ""
     if day_count < 0 or basket_count < 0:
         return ""
+    # 5 只持仓的抽签离散度很大（实测同一窗口 -4.5% ~ -13.0%），只报均值会让
+    # 人误以为这是个稳定数字；有两条以上篮子时把区间一起写出来。
+    low = _finite(report.get("basket_min"))
+    high = _finite(report.get("basket_max"))
+    spread = ""
+    if basket_count >= 2 and low is not None and high is not None:
+        spread = f"，区间{low:+.1f}%~{high:+.1f}%"
     return (
         f"影子：近{day_count}交易日 被动篮子{mean:+.1f}%（{basket_count}只×"
-        f"{len(seed_values)}次抽签/{invest:.0%}仓位）｜现行规则{strategy:+.1f}%"
+        f"{len(seed_values)}次抽签{spread}/{invest:.0%}仓位）｜现行规则{strategy:+.1f}%"
         f"｜超额{excess:+.1f}pp"
     )
 

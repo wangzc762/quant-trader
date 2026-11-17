@@ -293,10 +293,14 @@ class ShadowBenchFormatLineTest(unittest.TestCase):
 
     def test_exact_line_matches_required_format(self):
         expected = (
-            "影子：近58交易日 被动篮子-8.5%（5只×5次抽签/65%仓位）"
+            "影子：近58交易日 被动篮子-8.5%（5只×5次抽签，区间-18.3%~-2.7%/65%仓位）"
             "｜现行规则+0.0%｜超额+8.5pp"
         )
         self.assertEqual(sb.format_line(self._report()), expected)
+
+    def test_single_basket_omits_range(self):
+        report = self._report(n_baskets=1, seeds=[101])
+        self.assertNotIn("区间", sb.format_line(report))
 
     def test_none_mean_returns_empty(self):
         self.assertEqual(
@@ -464,7 +468,7 @@ class ShadowBenchShadowLineTest(unittest.TestCase):
             line = sb.shadow_line(days=3)
         self.assertEqual(
             line,
-            "影子：近3交易日 被动篮子+1.0%（5只×5次抽签/65%仓位）"
+            "影子：近3交易日 被动篮子+1.0%（5只×5次抽签，区间+1.0%~+1.0%/65%仓位）"
             "｜现行规则+0.0%｜超额-1.0pp",
         )
         self.assertEqual(out.getvalue(), "")
