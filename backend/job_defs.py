@@ -1155,8 +1155,19 @@ def format_deep_budget(budget) -> str:
     ``　⚠ 接近上限``（全角空格分隔，与正文中文标点一致）。这只是展示层提示：
     **不**改变日报的 partial 判定，也不进 ``warnings`` —— 预算描述的是成本，
     不是「今天哪个阶段没跑」。
+
+    ``budget["eta_segment"]`` 是非空字符串时，原样拼在整行最末尾（内容由
+    :func:`_deep_eta_segment` 算、由 :func:`_deep_budget_for_report` 取数放进
+    dict，本函数仍是纯函数）：``…今日 5 次调用｜按最近 p90 ≈ 还能跑 0 次``。
+    为空 / 类型不对 / 整块「暂时不可读」时不拼 —— 输出与没有这个功能时
+    **逐字节相同**。
     """
     data = budget if isinstance(budget, dict) else {}
+
+    # 尾段只是附加说明：类型不对就当没有，绝不在这里抛异常（展示路径）。
+    segment = data.get("eta_segment")
+    if data.get("unavailable") or not isinstance(segment, str):
+        segment = ""
 
     if data.get("unavailable"):
         reason = str(data.get("reason") or "").strip()[:200]
@@ -1171,14 +1182,14 @@ def format_deep_budget(budget) -> str:
         # 限额字段缺失/不可读：既不能说「未设限」，也不能假装额度是 0。
         return (f"{DEEP_BUDGET_TITLE}：限额未知"
                 f"（今日已用 {_budget_num_text(used)} token，"
-                f"{_budget_num_text(calls)} 次调用）")
+                f"{_budget_num_text(calls)} 次调用）" + segment)
     if limit <= 0:
         return (f"{DEEP_BUDGET_TITLE}：未设限"
                 f"（今日已用 {_budget_num_text(used)} token，"
-                f"{_budget_num_text(calls)} 次调用）")
+                f"{_budget_num_text(calls)} 次调用）" + segment)
     if used == 0:
         return (f"{DEEP_BUDGET_TITLE}：今日尚未使用"
-                f"（限额 {_budget_num_text(limit)} token）")
+                f"（限额 {_budget_num_text(limit)} token）" + segment)
 
     line = (f"{DEEP_BUDGET_TITLE}：已用 {_budget_num_text(used)} / "
             f"{_budget_num_text(limit)} token"
@@ -1187,7 +1198,54 @@ def format_deep_budget(budget) -> str:
     # 用乘法比较避免浮点边界：limit=600_000 时 540_000 必须告警。
     if used is not None and used * 100 >= limit * DEEP_BUDGET_WARN_PCT:
         line += "　⚠ 接近上限"
-    return line
+    return line + segment
+
+
+def _deep_eta_segment(limits: dict, spend: dict) -> str:
+    """「按最近 p90 估算今天还能跑几次」的尾段；算不出确定的次数就返回空串。
+
+    返回形如 ``｜按最近 p90 ≈ 还能跑 3 次``：次数 **0 也要写**（那正是「今天
+    到此为止」的有效信息）。``""`` 表示「这条信息不可得」，调用方据此让预算行
+    与没有这个功能时逐字节相同。
+
+    数据来源全部在 :mod:`backend.engine.deep_budget`，日报不自己再算一套：
+
+    - ``reserve_from_history()``：按最近若干次深度调用的 p90 估算「单次要吃
+      多少 token」；
+    - ``runs_left(limits=..., spend=..., reserve=...)``：真实账本 + 该 p90 →
+      剩余可跑次数。
+
+    之所以必须按最近的 p90 而不是静态预估：静态 12 万/次把 60 万额度当成能跑
+    5 次，实际每次 42~57 万，当天烧到 257 万（4.28×）后才停 —— 「还能跑几次」
+    写错比不写更糟。
+
+    ``deep_budget`` / ``runs_left`` / ``reserve_from_history`` 任一缺失（旧部署、
+    测试里被摘掉）或抛异常，以及返回值不是非负 ``int``（``None`` / ``bool`` /
+    ``float`` / 负数）都降级成 ``""``：这只是展示层附加说明，绝不能因为它让
+    日报少一行，更不能让日报变 partial。惰性 import：本模块导入时不碰
+    ``deep_budget``。
+    """
+    try:
+        from backend.engine import deep_budget
+    except Exception as exc:          # noqa: BLE001 - 预算模块缺失只少一段话
+        logger.debug("[日报] 深度分析 p90 余量推算不可用: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    runs_left = getattr(deep_budget, "runs_left", None)
+    reserve_from_history = getattr(deep_budget, "reserve_from_history", None)
+    if not callable(runs_left) or not callable(reserve_from_history):
+        return ""
+    try:
+        reserve = reserve_from_history()
+        left = runs_left(limits=limits, spend=spend, reserve=reserve)
+    except Exception as exc:          # noqa: BLE001 - 推算失败只少一段话
+        logger.debug("[日报] 深度分析 p90 余量推算失败，跳过该段: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    # bool 是 int 的子类：True 不该被写成「还能跑 1 次」。
+    if isinstance(left, bool) or not isinstance(left, int) or left < 0:
+        return ""
+    return f"｜按最近 p90 ≈ 还能跑 {left} 次"
 
 
 def deep_budget_section(budget) -> str:
@@ -1216,8 +1274,10 @@ def _deep_budget_for_report() -> dict:
 
     Returns:
         正常时 ``{"limit_tokens", "used_tokens", "remaining_tokens", "calls",
-        "allow", "unavailable": False}``（``remaining_tokens`` 在未设限时为
-        ``None``，与 ``deep_budget.allow`` 的 ``tokens_left`` 同义）；
+        "allow", "eta_segment", "unavailable": False}``（``remaining_tokens`` 在
+        未设限时为 ``None``，与 ``deep_budget.allow`` 的 ``tokens_left`` 同义；
+        ``eta_segment`` 是「｜按最近 p90 ≈ 还能跑 N 次」尾段，算不出来时为空串，
+        见 :func:`_deep_eta_segment`）；
         任何异常/读不到账时 ``{"unavailable": True, "reason": str(exc)[:200]}``。
         **永不抛异常**：预算只是日报的旁路信息，取不到就少一行数字。
     """
@@ -1231,6 +1291,12 @@ def _deep_budget_for_report() -> dict:
         if spend.get("unavailable"):
             raise RuntimeError("token_usage 读不到：Mongo 未配置或查询失败")
         decision = deep_budget.allow(spend, limits)
+        # p90 尾段只是附加说明：即便 _deep_eta_segment 违反「永不抛异常」的
+        # 契约，也只该少一段话，不能让整行降级成「暂时不可读」。
+        try:
+            eta_segment = _deep_eta_segment(limits, spend)
+        except Exception:             # noqa: BLE001 - 附注失败就当作没有
+            eta_segment = ""
         return {
             "limit_tokens": int((limits or {}).get("token_limit") or 0),
             "used_tokens": int(spend.get("tokens") or 0),
@@ -1238,6 +1304,7 @@ def _deep_budget_for_report() -> dict:
             "remaining_tokens": decision.get("tokens_left"),
             "calls": int(spend.get("calls") or 0),
             "allow": bool(decision.get("allow")),
+            "eta_segment": eta_segment,
             "unavailable": False,
         }
     except Exception as exc:          # noqa: BLE001 - 日报绝不因预算取数失败而挂

@@ -44,6 +44,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -89,6 +90,14 @@ __all__ = [
     "read_limits",
     "allow",
     "deep_call_reservation",
+    "MIN_RESERVE_TOKENS",
+    "RESERVE_HISTORY_DAYS",
+    "RESERVE_HISTORY_LIMIT",
+    "percentile",
+    "reserve_from_tokens",
+    "recent_call_tokens",
+    "reserve_from_history",
+    "runs_left",
 ]
 
 
@@ -397,3 +406,277 @@ def deep_call_reservation(est_tokens, spend, limits) -> dict:
         decision["allow"] = False
         decision["reason"] = REASON_INSUFFICIENT_HEADROOM
     return decision
+
+
+# ── 储备估算 ────────────────────────────────────────────────────────────────
+# 上面的 read_limits / allow / deep_call_reservation 回答的是「今天还能不能
+# 跑」；这一节回答另外两个问题：「一次深度分析大概要占多少额度」「按这个口
+# 径今天还够跑几次」。
+#
+# 为什么不用常数：单次深度分析实测约 111k token，但这个数字随标的、模型、
+# 行情复杂度漂移；写死一个值要么高估（本来能跑的被降级），要么低估（跑到一
+# 半才发现预算不够，盘前任务照样超时）。所以按最近 days 天的真实调用取
+# **p90** 当预留值：p90 天然覆盖「偶尔一次特别贵」，又不会被单次异常拉爆。
+
+MIN_RESERVE_TOKENS = 120_000   # 与 scheduler.DEFAULT_DEEP_TOKEN_RESERVE 同源的兜底下限
+RESERVE_HISTORY_DAYS = 14
+RESERVE_HISTORY_LIMIT = 200
+
+
+def _round_half_up(value: float) -> int:
+    """四舍五入到整数（**不用** ``round``：它是银行家舍入，2.5 会变成 2）。"""
+    return int(math.floor(value + 0.5))
+
+
+def _finite_nonneg_numbers(values) -> list[float]:
+    """把任意可迭代对象收敛成「有限、非负」的数字列表。
+
+    非 ``int`` / ``float``（含 ``"111000"`` 字符串、``Decimal``）、布尔、负数、
+    ``NaN`` / ``inf`` 一律丢弃；``None``、不可迭代对象返回空列表。**永不抛
+    异常**——脏样本只该让分位数更保守，不该让盘前失败。
+    """
+    numbers: list[float] = []
+    if values is None:
+        return numbers
+    try:
+        iterator = iter(values)
+    except TypeError:
+        return numbers
+    for value in iterator:
+        # bool 是 int 的子类，必须先排除：True 几乎总是「字段填错了」。
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(number) or number < 0:
+            continue
+        numbers.append(number)
+    return numbers
+
+
+def percentile(values, quantile: float) -> int | None:
+    """最近秩法分位数（升序取 ``ceil(q*n)-1``），空 / 全非法 → ``None``。
+
+    用最近秩法而不是插值，是因为这里的样本是「一次调用花了多少 token」的
+    真实计量：插值会造出一个从没发生过的数字，取实际样本更好解释。
+
+    Args:
+        values: 任意可迭代对象。非数字 / 布尔 / 负数 / ``NaN`` 会被丢弃后再
+            参与计算（见 :func:`_finite_nonneg_numbers`）。
+        quantile: ``0.0`` ~ ``1.0``；越界会夹到端点（``0`` → 最小值，
+            ``1`` → 最大值），非数字按默认 ``0.9``。
+
+    Returns:
+        分位数的整数近似（四舍五入）；没有可用样本（``[]`` / ``None`` /
+        全是脏值）时返回 ``None``——调用方据此回退到兜底预留值。
+
+    注意：偶数个样本且 ``quantile=0.5`` 时，``ceil(0.5*n)-1`` 落在**下中位**；
+    ``quantile`` 略大于 0.5 才会取到上中位。这是最近秩法的定义，不是 bug。
+    """
+    samples = sorted(_finite_nonneg_numbers(values))
+    if not samples:
+        return None
+    try:
+        q = float(quantile)
+    except (TypeError, ValueError, OverflowError):
+        q = 0.9
+    if not math.isfinite(q):
+        q = 0.9
+    q = min(1.0, max(0.0, q))
+    rank = math.ceil(q * len(samples))
+    index = min(len(samples) - 1, max(0, rank - 1))
+    return _round_half_up(samples[index])
+
+
+def _coerce_bound(value, default):
+    """把 floor / ceiling 收敛成 int；坏值（含布尔）回退 ``default``。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def reserve_from_tokens(tokens, *, floor: int = MIN_RESERVE_TOKENS,
+                        ceiling: int | None = None, quantile: float = 0.9) -> int:
+    """纯函数：从一串单次用量里取分位数当预留值。
+
+    规则（顺序即优先级）：
+
+    1. ``tokens`` 里非 ``int`` / ``float``、布尔、负数、``NaN`` 全部丢弃；
+    2. 没有可用样本 → ``floor``；
+    3. 结果 ``< floor`` → ``floor``；``> ceiling``（``ceiling`` 非 ``None``
+       时）→ ``ceiling``；
+    4. 结果四舍五入到整数。
+
+    Args:
+        tokens: 单次调用的 token 用量样本（可迭代）。
+        floor: 兜底下限，默认 :data:`MIN_RESERVE_TOKENS`（=120k，与
+            ``scheduler.DEFAULT_DEEP_TOKEN_RESERVE`` 同源）。传 0 表示不设
+            下限；负数按 0 处理。
+        ceiling: 上限，``None`` 表示不封顶（例如用当日剩余额度反过来压预留
+            值，避免「预留得比总预算还多」）。
+        quantile: 分位数，默认 0.9。
+
+    Returns:
+        非负整数。永不抛异常：``tokens`` 传 ``None`` / 数字 / 怪对象都按
+        「没有样本」处理，返回 ``floor``。
+    """
+    floor_value = max(0, _coerce_bound(floor, MIN_RESERVE_TOKENS))
+    estimate = percentile(tokens, quantile)
+    value = floor_value if estimate is None else max(estimate, floor_value)
+    cap = _coerce_bound(ceiling, None)
+    if cap is not None:
+        value = min(value, max(0, cap))
+    return int(value)
+
+
+def _parse_created_at(value) -> datetime | None:
+    """把 ``token_usage.created_at`` 解析成带时区的 datetime。
+
+    库里可能存 ISO 字符串（``llm_usage`` 就是 ``isoformat`` 写进去的），也可能
+    是 ``datetime``（手工导入 / 别的服务写的）。``datetime`` 无时区按 UTC 解释；
+    字符串解析失败返回 ``None``（该条样本跳过）。永不抛异常。
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return None
+
+
+def recent_call_tokens(days: int = RESERVE_HISTORY_DAYS,
+                       limit: int = RESERVE_HISTORY_LIMIT) -> list[int]:
+    """只读查询：最近 ``days`` 天 ``scene=DEEP_SCENE`` 的单次 token 用量。
+
+    返回 ``prompt_tokens + completion_tokens`` 的列表（按 ``created_at``
+    降序，最多 ``limit`` 条）。调用方拿它算 p90 预留值。
+
+    这是本模块第二个碰 IO 的函数，所以和 :func:`spend_today` 一样：
+
+    - ``backend.db.get_db()`` **惰性 import**，任何异常（缺 pymongo、配置错、
+      查询报错、库不可用）→ ``[]``，绝不抛给盘前调度；
+    - 不写库、不改 ``token_usage``。
+
+    ``created_at`` 同时支持 ISO 字符串与 ``datetime``：查询条件用 ISO 串（与
+    ``llm_usage`` 的写法一致），取回后再在 Python 侧按解析后的时间过滤，避免
+    库里混存两种类型时把旧数据算进来。
+
+    ``days`` / ``limit`` 非正或脏值 → 回退默认值（0 在本模块的语义是「没配」，
+    不是「只要今天」）。
+
+    脏文档（非 mapping、时间为空/解析失败、token 非正、缺字段）整条跳过：
+    一条 0 token 的记录只会把 p90 拉低，让预留值偏小。
+    """
+    try:
+        window = _as_nonneg_int(days) or RESERVE_HISTORY_DAYS
+        cap = _as_nonneg_int(limit) or RESERVE_HISTORY_LIMIT
+        cutoff = datetime.now(timezone.utc) - timedelta(days=window)
+        cutoff_iso = cutoff.isoformat(timespec="milliseconds")
+        from backend.db import get_db          # 惰性 import：没装 pymongo 也能 import 本模块
+        db = get_db()
+        if db is None:
+            return []
+        collection = db[_usage_collection()]
+        cursor = collection.find(
+            {"scene": DEEP_SCENE, "created_at": {"$gte": cutoff_iso}},
+            {"_id": 0, "prompt_tokens": 1, "completion_tokens": 1, "created_at": 1},
+        )
+        cursor = cursor.sort("created_at", -1).limit(cap)
+        docs = list(cursor)
+    except Exception:            # noqa: BLE001 - 读不到历史就退回兜底预留值
+        return []
+
+    rows: list[tuple[datetime, int]] = []
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        try:
+            created = _parse_created_at(doc.get("created_at"))
+            if created is None or created < cutoff:
+                continue
+            total = _token_value(doc, _PROMPT_KEYS) + _token_value(doc, _COMPLETION_KEYS)
+        except Exception:        # noqa: BLE001 - 单条脏文档不能毁掉整次估算
+            continue
+        if total > 0:
+            rows.append((created, total))
+    rows.sort(key=lambda row: row[0], reverse=True)
+    return [total for _created, total in rows[:cap]]
+
+
+def reserve_from_history(*, days=RESERVE_HISTORY_DAYS, floor=MIN_RESERVE_TOKENS,
+                         ceiling=None, quantile=0.9) -> int:
+    """按最近 ``days`` 天的真实用量估算单次深度分析的预留值。
+
+    等价于 ``reserve_from_tokens(recent_call_tokens(days=days), ...)``；
+    查询为空（或读库失败）时两者都回到 ``floor``。``ceiling`` 仍会生效——
+    例如当天额度比 p90 还小时，用剩余额度把预留值压下来。
+
+    Returns:
+        非负整数；本函数永不抛异常（读库失败只会让结果更保守）。
+    """
+    try:
+        samples = recent_call_tokens(days=days, limit=RESERVE_HISTORY_LIMIT)
+    except Exception:            # noqa: BLE001 - recent_call_tokens 已兜底，这里是双保险
+        samples = []
+    return reserve_from_tokens(samples, floor=floor, ceiling=ceiling, quantile=quantile)
+
+
+def runs_left(spend: dict, limits: dict, reserve: int) -> int | None:
+    """还能跑几次：``token_limit`` 或 ``reserve`` 非正 → ``None``。
+
+    :func:`allow` 回答「现在能不能跑」，本函数回答「按一次 ``reserve`` 的
+    口径，今天大概还能跑几次」，用来在界面上显示「今日余量：约 N 次」，或者
+    在盘前把候选数砍到额度以内。
+
+    Args:
+        spend: ``{"tokens": int, "calls": int, ...}``（见 :func:`spend_from_docs`）。
+            ``used`` 取 ``spend["tokens"]``，坏值按 0。
+        limits: ``{"token_limit": int, "call_limit": int}``（见
+            :func:`read_limits`）。``token_limit=0`` 表示 token 不限，此时
+            没有可算的比率，返回 ``None``。
+        reserve: 单次预留 token。``<= 0`` 或脏值 → ``None``（无法作分母）。
+
+    Returns:
+        ``max(0, ...)`` 的整数，或 ``None``：
+
+        - token 维度：``(token_limit - used_tokens) // reserve``（整除，向下取整
+          ——「还能跑满几次」，不是「几次的开头」）；
+        - ``call_limit > 0`` 时再与「剩余调用数」取较小值，两个维度哪个先
+          卡住就报哪个；
+        - 已用额度超过限额 → 0（不会出现负数）。
+
+    本函数是纯函数，不读库、不改入参。
+    """
+    spend_map = _mapping_or_empty(spend)
+    limits_map = _mapping_or_empty(limits)
+    if isinstance(reserve, bool):
+        return None
+    try:
+        reserve_value = int(reserve)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if reserve_value <= 0:
+        return None
+    token_limit = _as_unlimited_or_int(limits_map.get("token_limit"))
+    if token_limit <= 0:
+        return None
+    used_tokens = _as_nonneg_int(spend_map.get("tokens"))
+    remaining = (token_limit - used_tokens) // reserve_value
+    call_limit = _as_unlimited_or_int(limits_map.get("call_limit"))
+    if call_limit > 0:
+        used_calls = _as_nonneg_int(spend_map.get("calls"))
+        remaining = min(remaining, call_limit - used_calls)
+    return max(0, int(remaining))

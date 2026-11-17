@@ -2,6 +2,7 @@
 import logging
 import os
 import threading
+import time
 import uuid
 from datetime import date, datetime, timezone, timedelta
 
@@ -140,7 +141,14 @@ def _umpire_state_error(exc) -> dict:
 # 一步做一次闸门判定，超预算就把这只降级成快速分析 —— 宁可少一份深度观点，
 # 也不能让盘前任务烧穿额度或跑过开盘。
 
-DEFAULT_DEEP_TOKEN_RESERVE = 120000   # 单只深度分析的保守预估（实测 111k）
+# 单只深度分析的兜底预估。历史值 111k 是「fast 路径」的旧数据：第 31 轮实测
+# 57 次 deep_signal 的 p50 是 295k、p90 是 565k（多智能体辩论 + 风险讨论）。
+# 因此这个常量只当**下限**用，实际预留由 ``_resolve_deep_reserve()`` 按最近
+# p90 抬上去 —— 常量与实测差 4 倍时，批内预扣会「看起来没超线、实际烧了 4 倍」。
+DEFAULT_DEEP_TOKEN_RESERVE = 120000
+# 批内重读「今日已用」的间隔（秒）。一批 6 只并发跑 40 分钟，只在批首读一次库
+# 的话，中途已经烧穿也无人知晓。
+DEEP_SPEND_REFRESH_SECONDS = 60.0
 
 
 def _beijing_day_start_utc_iso() -> str:
@@ -211,6 +219,158 @@ def _reserve_deep_slot(limits: dict, spend: dict, reserve: int) -> dict:
             pass
     return verdict
 
+
+def _resolve_deep_reserve(analysis_cfg: dict, limits: dict, *,
+                          default: int = DEFAULT_DEEP_TOKEN_RESERVE) -> int:
+    """单只深度分析要预留多少 token。
+
+    第 31 轮事故：预留写死 120k，而实测 p50 295k / p90 565k（一次 analyze_stock
+    是「多智能体辩论全部内部调用」的聚合）。批内按 120k 预扣，5 只「恰好 600k
+    不超线」，真实烧到 2.57M = 限额的 4.28 倍，下一批读库剩 0 直接停机。
+
+    取值顺序：
+    1. ``analysis.deep_token_reserve`` 显式配置（人说了算，可为 0 = 不预扣）；
+    2. ``analysis.deep_reserve_mode = "static"`` → 退回旧的常量口径；
+    3. 默认（adaptive）→ ``max(兜底值, 最近 14 天 p90)``，读不到历史就退回兜底值。
+
+    注意上限不在函数里做：若 p90 本身就超过日限额，说明「一天只够一次深析」是
+    事实，应当如实拦下来并让日志说清楚，而不是偷偷把预留压回限额以下。
+    """
+    try:
+        explicit = (analysis_cfg or {}).get("deep_token_reserve")
+        if explicit not in (None, ""):
+            return max(0, int(explicit))
+    except (TypeError, ValueError):
+        pass
+    floor = max(0, int(default or 0))
+    mode = str((analysis_cfg or {}).get("deep_reserve_mode") or "adaptive").strip().lower()
+    if mode == "static":
+        return floor
+    try:
+        from backend.engine import deep_budget
+        estimate = int(deep_budget.reserve_from_history(floor=floor))
+    except Exception as e:      # 预算模块缺失/读库失败：退回兜底值，不拦分析
+        logger.debug("[deep_budget] 预留估算失败，退回 %s: %s", floor, e)
+        return floor
+    return max(floor, max(0, estimate))
+
+
+def _refresh_deep_spend_if_stale(state: dict, *, now: float | None = None,
+                                 interval: float = DEEP_SPEND_REFRESH_SECONDS) -> bool:
+    """批内到期时重读「今日已用」，返回是否真的重读。
+
+    ``state`` 由调用方持有：``{"spend": dict, "reserved": int, "at": float}``。
+    ``reserved`` 是「已预扣但还没落库」的 token（一次深析要跑几分钟，库里要等
+    结束才有一条记录），重读时把它加回去，否则会把自己刚预扣的额度又当成
+    「还没花」而重复放行。
+    """
+    now = time.monotonic() if now is None else float(now)
+    try:
+        last = float(state.get("at") or 0.0)
+    except (TypeError, ValueError):
+        # 时间戳坏了 = 不知道上次什么时候读的 → 当作「早就该读了」，
+        # 宁可多读一次库，也不要揣着一个可能过期的余额继续放行。
+        last = float("-inf")
+    if interval > 0 and (now - last) < interval:
+        return False
+    fresh = _deep_spend_today()
+    if fresh.get("unavailable"):
+        # 读不到账不等于花完了：保持原值，等下一个周期再试。
+        return False
+    try:
+        in_flight = max(0, int(state.get("reserved") or 0))
+    except (TypeError, ValueError):
+        in_flight = 0
+    try:
+        fresh["tokens"] = int(fresh.get("tokens") or 0) + in_flight
+    except (TypeError, ValueError):
+        pass
+    state["spend"] = fresh
+    state["reserved"] = 0
+    state["at"] = now
+    return True
+
+
+def _want_deep_analysis(*, fast: bool, skip_deep_today: bool,
+                        holdings_fast: bool, is_holding: bool) -> bool:
+    """这一只是否走深度分析（纯函数，便于单测三个开关的组合）。"""
+    if fast or skip_deep_today:
+        return False
+    if holdings_fast and is_holding:
+        return False
+    return True
+
+
+def _sim_total_assets() -> float | None:
+    """模拟账户总资产（现金 + 持仓市值）；算不出来返回 None。"""
+    try:
+        from backend import storage
+        account = storage.get_account() or {}
+        cash = float(account.get("cash") or 0.0)
+        value = 0.0
+        for pos in storage.list_positions() or []:
+            price = pos.get("current_price") or pos.get("avg_cost") or 0
+            value += float(price or 0) * float(pos.get("quantity") or 0)
+        return cash + value
+    except Exception as e:
+        logger.debug("[deep_gate] 模拟账户总资产读取失败: %s", e)
+        return None
+
+
+def _deep_skip_all_candidates(cfg: dict, candidate_map: dict, codes, mode: str,
+                              total_assets: float | None = None) -> tuple[bool, str]:
+    """当日没有任何「闸门允许 + 一手买得起」的候选时，是否该整批跳过深度分析。
+
+    ``analysis.deep_skip_when_no_executable`` 为真才生效（默认关）。返回值是
+    ``(是否跳过, 原因)``；任何异常都返回 ``(False, "")``（宁可按原样跑，也不
+    因为判定器自己出错而少分析）。
+
+    为什么这么做：深度分析一次 ≈50 万 token ≈2 元，而最近 24 天里 17 天是防御档、
+    17 天「可执行数 = 0」—— 这些天上分析不会产生任何一笔成交，纯烧钱。
+    """
+    analysis_cfg = (cfg or {}).get("analysis", {}) or {}
+    if not analysis_cfg.get("deep_skip_when_no_executable"):
+        return False, ""
+    try:
+        from backend.engine import deep_gate
+        from backend.engine import market_regime
+        from backend.engine import screener
+    except Exception as e:
+        logger.debug("[deep_gate] 模块不可用，按原样跑: %s", e)
+        return False, ""
+    try:
+        risk_cfg = (cfg or {}).get("risk", {}) or {}
+        pct = float(risk_cfg.get("max_position_pct") or 0.0)
+    except (TypeError, ValueError):
+        pct = 0.0
+    if total_assets is None and mode != "real":
+        total_assets = _sim_total_assets()
+    if not total_assets or total_assets <= 0 or pct <= 0:
+        return False, ""
+    try:
+        regime = market_regime.get_regime() or {}
+    except Exception as e:
+        logger.debug("[deep_gate] 档位读取失败，按未知档位放行: %s", e)
+        regime = {}
+    items = []
+    for code in codes or []:
+        key = _norm_code(code)
+        cand = (candidate_map or {}).get(key) or {}
+        items.append({
+            "code": key,
+            "price": cand.get("price"),
+            "instrument_type": cand.get("instrument_type"),
+        })
+    try:
+        verdict = deep_gate.should_skip_deep(
+            items, budget=total_assets * pct, regime=regime,
+            classify=screener._classify_etf)
+    except Exception as e:
+        logger.debug("[deep_gate] 判定失败，按原样跑: %s", e)
+        return False, ""
+    if verdict.get("skip"):
+        return True, str(verdict.get("reason") or "没有可执行候选")
+    return False, ""
 
 
 def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = False):
@@ -407,20 +567,30 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         return _build_error_signal(code, reason, mode, batch_id)
 
     def _analyze_one(code: str):
+        nonlocal deep_spend          # 批内重读「今日已用」会换掉这个 dict
         ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
         update_step(code, "running", f"正在分析 {code}...", mode=mode)
         try:
             candidate = candidate_map.get(_norm_code(code))
             itype = (candidate or {}).get("instrument_type")
             # 混合模式：持仓走快速巡检，候选走深度分析
-            want_deep = not fast and not (holdings_fast and code in holding_codes)
+            want_deep = _want_deep_analysis(
+                fast=fast, skip_deep_today=skip_deep_today,
+                holdings_fast=holdings_fast, is_holding=code in holding_codes)
             if want_deep and (deep_limits.get("token_limit")
                               or deep_limits.get("call_limit")):
                 verdict = {"allow": True, "reason": None}
                 try:
                     with deep_budget_lock:
+                        if _refresh_deep_spend_if_stale(deep_state):
+                            deep_spend = deep_state["spend"]
+                        before = int(deep_spend.get("tokens") or 0)
                         verdict = _reserve_deep_slot(deep_limits, deep_spend,
                                                      deep_reserve)
+                        after = int(deep_spend.get("tokens") or 0)
+                        if after > before:
+                            deep_state["reserved"] = (int(deep_state.get("reserved") or 0)
+                                                      + (after - before))
                 except Exception as e:   # 预算模块异常不能挡住分析
                     logger.debug("[%s] 深度分析预算判定失败，放行: %s", mode, e)
                 if not verdict.get("allow"):
@@ -563,26 +733,50 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     deep_reserve = DEFAULT_DEEP_TOKEN_RESERVE
     deep_budget_skips: list[str] = []
     deep_budget_lock = threading.Lock()
+    deep_state: dict = {"spend": deep_spend, "reserved": 0, "at": time.monotonic()}
     try:
         from backend.engine import deep_budget as _deep_budget
         deep_limits = _deep_budget.read_limits()
         _analysis_cfg = cfg.get("analysis", {}) or {}
-        try:
-            deep_reserve = max(0, int(_analysis_cfg.get(
-                "deep_token_reserve", DEFAULT_DEEP_TOKEN_RESERVE) or 0))
-        except (TypeError, ValueError):
-            deep_reserve = DEFAULT_DEEP_TOKEN_RESERVE
+        deep_reserve = _resolve_deep_reserve(_analysis_cfg, deep_limits)
         if deep_limits.get("token_limit") or deep_limits.get("call_limit"):
             deep_spend = _deep_spend_today()
+            deep_state = {"spend": deep_spend, "reserved": 0, "at": time.monotonic()}
             logger.info("[%s] 深度分析预算：今日已用 %s token / %s 次，"
                         "限额 %s token / %s 次，单只预留 %s token",
                         mode, deep_spend.get("tokens"), deep_spend.get("calls"),
                         deep_limits.get("token_limit"), deep_limits.get("call_limit"),
                         deep_reserve)
+            token_limit = int(deep_limits.get("token_limit") or 0)
+            if token_limit and deep_reserve > token_limit:
+                # 一次深析就超过整天的额度：这不是「预留太保守」，而是额度配错了。
+                # 不在这里改额度（钱是用户的），只把事实喊出来。
+                logger.warning(
+                    "[%s] 单只预留 %s token 已超过日限额 %s：今天最多跑 0~1 次深度分析，"
+                    "其余会降级为快速分析。要恢复多只深析请提高 QT_DEEP_DAILY_TOKEN_BUDGET",
+                    mode, deep_reserve, token_limit)
             if deep_spend.get("unavailable"):
                 logger.warning("[%s] 今日深度分析用量读不到，本轮不做预算拦截", mode)
     except Exception as e:
         logger.warning("[%s] 深度分析预算初始化失败，不做拦截: %s", mode, e)
+
+    # ── 当日「没有任何可执行标的」时整批跳过深度分析（默认关）─────────
+    # 深度分析一次 ≈50 万 token ≈2 元；防御档 / 买不起一手的日子，它产生的
+    # 观点不可能变成成交。开关打开才生效，且只在「必跑清单」全是候选时判定
+    # （有持仓巡检的日子照旧，因为卖出建议确实影响决策）。
+    skip_deep_today, skip_deep_reason = False, ""
+    if not fast and not manual and not fixed_stocks:
+        gate_assets = None
+        if mode == "real":
+            try:
+                gate_assets = total_assets        # 上面用 account_equity 算过
+            except NameError:
+                gate_assets = None
+        skip_deep_today, skip_deep_reason = _deep_skip_all_candidates(
+            cfg, candidate_map, screened, mode, total_assets=gate_assets)
+        if skip_deep_today:
+            logger.warning("[%s] 今日没有可执行候选（%s），%s 只候选全部降级为快速分析",
+                           mode, skip_deep_reason, len(screened))
 
     # ── 新闻预热：顺序打分 15 只要 30+ 秒，先并发把缓存填好 ──
     # 放在分析循环之前、候选已定的位置；失败不影响主流程（缓存自然冷启动）。
@@ -644,6 +838,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             "screened": bool(do_screen),
             "umpire_unavailable": len(umpire_gaps),
             "deep_budget_skips": len(deep_budget_skips),
+            "deep_skip_reason": skip_deep_reason,
+            "deep_reserve": int(deep_reserve or 0),
             "stop_scan": dict(getattr(risk, "stop_scan", {}) or {})}
 
 

@@ -65,6 +65,18 @@ analysis:
   # 的决策 —— 每天省 5 只持仓 × 7 次推理模型调用。想全深度就改回 false。
   holdings_fast: true
 
+  # 深度分析的日预算与预留（2026-11-17 起）。
+  # 一次 analyze_stock 是「多智能体辩论 + 风险讨论」全部内部调用的聚合：
+  # 57 次实测 p50 295k、p90 565k token（旧的 120k 是 fast 路径的老数据）。
+  # 预留值默认按「max(120k, 最近 14 天 p90)」自动抬升，否则批内按 120k 预扣会
+  # 出现「看起来没超线、实际烧了 4 倍」——2026-11-17 真实烧到限额的 4.28 倍。
+  # 想锁死旧口径：deep_reserve_mode: static；想手动指定：deep_token_reserve: 500000。
+  deep_reserve_mode: adaptive
+  # 当天没有任何「闸门允许 + 一手买得起」的候选时，把整批候选降级为快速分析。
+  # 这类日子深度分析不可能产生成交（最近 24 天里 17 天可执行数 = 0），
+  # 5 次深析 ≈ 10 元 ≈ 纯烧钱。默认关：打开前请确认你不需要当天的深度观点。
+  deep_skip_when_no_executable: false
+
   # TradingAgents-CN 的长期记忆（bull/bear 的历史反思库）。
   # 它靠 embeddings 检索：每轮辩论读一次、写一次。当前 LLM 网关（opencode zen）
   # 没有 /embeddings 接口（实测 403），真实现每次分析会打十几条
