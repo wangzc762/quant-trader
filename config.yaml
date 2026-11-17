@@ -73,9 +73,10 @@ analysis:
   # 想锁死旧口径：deep_reserve_mode: static；想手动指定：deep_token_reserve: 500000。
   deep_reserve_mode: adaptive
   # 当天没有任何「闸门允许 + 一手买得起」的候选时，把整批候选降级为快速分析。
-  # 这类日子深度分析不可能产生成交（最近 24 天里 17 天可执行数 = 0），
-  # 5 次深析 ≈ 10 元 ≈ 纯烧钱。默认关：打开前请确认你不需要当天的深度观点。
-  deep_skip_when_no_executable: false
+  # 这类日子深度分析不可能产生成交：2026-11-03 起的 11 个交易日共花 79.10 元，
+  # **100% 落在「可执行数 = 0」的日子**（同期成交 0 笔）。跳过只是降级为快速分析，
+  # 不是不分析。有持仓时永远不跳过（卖出建议的唯一来源），见 scheduler 的护栏。
+  deep_skip_when_no_executable: true
 
   # TradingAgents-CN 的长期记忆（bull/bear 的历史反思库）。
   # 它靠 embeddings 检索：每轮辩论读一次、写一次。当前 LLM 网关（opencode zen）

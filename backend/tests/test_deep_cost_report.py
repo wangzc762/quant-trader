@@ -27,6 +27,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from unittest import mock
 
+# 计价口径的唯一来源：脚本把单价与金额都委托给它（一致性由
+# test_deep_cost_report_price 专门钉住）。
+from backend.engine import deep_budget
 from backend.scripts import deep_cost_report as report
 
 # 固定「现在」：2026-11-04 12:00 北京时间。窗口下界 = 2026-10-28 12:00。
@@ -289,12 +292,21 @@ class EstimateCostTest(unittest.TestCase):
         self.assertEqual(report.estimate_cost(-100, 0, 2.0, 8.0), 0.0)
         self.assertEqual(report.estimate_cost(-100, -100, 2.0, 8.0), 0.0)
 
-    def test_fractional_units(self):
-        # 500 token × 2 元/M = 0.001；250 token × 8 元/M = 0.002。
-        self.assertAlmostEqual(
-            report.estimate_cost(500, 250, 2.0, 8.0), 0.003, places=12)
-        self.assertAlmostEqual(
-            report.estimate_cost(1, 1, 0.5, 0.25), 0.00000075, places=12)
+    def test_sub_cent_amounts_round_like_deep_budget(self):
+        # 500 token × 2 元/M + 250 token × 8 元/M = 0.003 元。deep_budget 按分
+        # 舍入（0.0），脚本现在走同一条代码路径，所以也必须是 0.0 —— 以前这里
+        # 断言的是「全精度 0.003」，两套口径统一后该精度不再存在（见
+        # test_deep_cost_report_price 的逐位相等断言）。
+        self.assertEqual(
+            report.estimate_cost(500, 250, 2.0, 8.0),
+            deep_budget.estimate_cost(500, 250, price_in=2.0, price_out=8.0))
+        self.assertEqual(report.estimate_cost(500, 250, 2.0, 8.0), 0.0)
+        # 够一分钱的零头照常保留，且仍与 deep_budget 一致。
+        self.assertEqual(report.estimate_cost(1_000_000, 0, 0.5, 0.25), 0.5)
+        self.assertEqual(
+            report.estimate_cost(12_345, 6_789, 2.0, 8.0),
+            deep_budget.estimate_cost(12_345, 6_789, price_in=2.0,
+                                      price_out=8.0))
 
 
 # ── 分位 ───────────────────────────────────────────────────────────────────
@@ -431,7 +443,8 @@ class DeepCostRenderTest(unittest.TestCase):
         self.assertIn("scene=deep_signal", text)
         self.assertIn("调用：1 次（成功 1 / 失败 0）", text)
         self.assertIn("111,000", text)
-        self.assertIn("¥0.2880", text)
+        # 金额与 deep_budget 同口径（按分舍入）：0.288 元 → 0.29，展示补到 4 位。
+        self.assertIn("¥0.2900", text)
         self.assertIn("p50 350,000 ms", text)
         self.assertIn("p90 350,000 ms", text)
         self.assertIn("按天", text)
@@ -621,7 +634,10 @@ class CliJsonTest(unittest.TestCase):
         self.assertEqual(payload["total"]["calls"], 1)
         self.assertEqual(payload["total"]["tokens"], 111_000)
         self.assertEqual(payload["by_day"][0]["date"], "2026-11-04")
-        self.assertEqual(payload["by_day"][0]["cost"], 0.288)
+        # 值跟着 deep_budget 的舍入走（0.288 → 0.29），键名与结构不变。
+        self.assertEqual(payload["by_day"][0]["cost"],
+                         deep_budget.estimate_cost(100_000, 11_000,
+                                                   price_in=2.0, price_out=8.0))
         self.assertEqual(payload["by_model"][0]["model"], "deepseek-reasoner")
         self.assertEqual(payload["warnings"], [])
         self.assertIn("since", payload["window"])
@@ -643,7 +659,7 @@ class CliJsonTest(unittest.TestCase):
     def test_env_price_override(self):
         code, _, err, payload = self._load(
             [], [_doc(prompt=1_000_000, completion=0)],
-            env={report.PRICE_IN_ENV: "3.5"})
+            env={deep_budget.PRICE_IN_ENV: "3.5"})
         self.assertEqual(code, 0)
         self.assertEqual(payload["prices"]["in"], 3.5)
         self.assertEqual(payload["by_model"][0]["cost"], 3.5)
@@ -652,14 +668,14 @@ class CliJsonTest(unittest.TestCase):
     def test_cli_price_beats_env(self):
         code, _, _, payload = self._load(
             ["--price-in", "1.0"], [_doc(prompt=1_000_000, completion=0)],
-            env={report.PRICE_IN_ENV: "9.0"})
+            env={deep_budget.PRICE_IN_ENV: "9.0"})
         self.assertEqual(code, 0)
         self.assertEqual(payload["prices"]["in"], 1.0)
         self.assertEqual(payload["by_model"][0]["cost"], 1.0)
 
     def test_invalid_env_falls_back_with_warning(self):
         code, _, err, payload = self._load(
-            [], [_doc()], env={report.PRICE_IN_ENV: "abc"})
+            [], [_doc()], env={deep_budget.PRICE_IN_ENV: "abc"})
         self.assertEqual(code, 0)
         self.assertIn("[warn]", err)
         self.assertEqual(payload["prices"]["in"], 2.0)

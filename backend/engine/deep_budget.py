@@ -37,10 +37,11 @@
 ``prompt_tokens`` / ``completion_tokens`` 是 ``provider:meter``（服务端计量）
 写进来的，是本模块能拿到的最准的数据，所以金额按
 **输入 token × 2.0 + 输出 token × 8.0（元 / 百万 token）** 折算。这两个数
-抄自 :mod:`backend.scripts.deep_cost_report`（deepseek-reasoner 的量级），
-口径必须与那个 CLI 一致，否则同一天的两个报表会报出两个价钱；但本模块
-**不 import 它** —— 脚本为了渲染报表会拖进 ``argparse`` / 格式化代码，
-盘前关键路径不该背这个依赖。
+是 deepseek-reasoner 的量级。**本模块是唯一实现**：``backend.scripts.
+deep_cost_report`` 反过来 import 这里的 ``price_in_per_mtok()`` /
+``estimate_cost()``（2026-11-17 第 38 轮改的），所以日报与成本报表不会报出
+两个价钱。本模块也**不 import 那个脚本** —— 脚本为了渲染报表会拖进
+``argparse`` / 格式化代码，盘前关键路径不该背这个依赖。
 
 单价允许用 ``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK`` 覆盖：厂商
 调价、换模型、走代理折扣都不该为了一个数字发一次版，而写死在代码里的单价
@@ -66,10 +67,13 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 # 预算口径按**上海自然日**清零：盘前 08:50 触发时，UTC 还是前一天 00:50，
 # 用 UTC 日期会把「今天的钱」算到昨天头上。
@@ -86,8 +90,9 @@ ENV_TOKEN_LIMIT = "QT_DEEP_DAILY_TOKEN_BUDGET"
 ENV_CALL_LIMIT = "QT_DEEP_DAILY_CALL_LIMIT"
 
 # ── 金额口径（元 / 百万 token）────────────────────────────────────────────────
-# 默认值与 ``backend/scripts/deep_cost_report.py``（DEFAULT_PRICE_IN / OUT）
-# 保持一致：同一批 ``deep_signal`` 文档在日报和成本报表里必须是同一个价钱。
+# 这里是单价的**唯一来源**：``backend/scripts/deep_cost_report.py`` 已改为调用
+# 本模块的 ``price_in_per_mtok()`` / ``estimate_cost()``（第 38 轮），它自己只
+# 保留一份「模块缺席时」的兜底字面量。改这里的数会同时改日报和成本报表。
 # 2.0 / 8.0 对应 deepseek-reasoner 的量级，只用于估算，不是账单。
 DEFAULT_PRICE_IN_PER_MTOK = 2.0
 DEFAULT_PRICE_OUT_PER_MTOK = 8.0
@@ -141,6 +146,9 @@ __all__ = [
     "recent_call_tokens",
     "reserve_from_history",
     "runs_left",
+    "cost_between",
+    "week_cost",
+    "month_cost",
 ]
 
 
@@ -947,3 +955,273 @@ def runs_left(spend: dict, limits: dict, reserve: int) -> int | None:
         used_calls = _as_nonneg_int(spend_map.get("calls"))
         remaining = min(remaining, call_limit - used_calls)
     return max(0, int(remaining))
+
+
+# ── 按时间窗口汇总花费 ──────────────────────────────────────────────────────
+# :func:`spend_today` 只回答「今天」；周报 / 月报 / 「最近 7 天趋势」要的是另一
+# 个窗口。三个公开函数的差别**只有窗口起点**，取数、容错、单条金额口径全部共
+# 用 :func:`_cost_over_window` —— 各写一遍迟早会漂移（一处兼容 ``cost`` 字段、
+# 另一处忘了，同一天的两个报表就会报出两个价钱）。
+#
+# 窗口一律是**上海自然日**上的半开区间 ``[start, end)``：上界取「明天 00:00」
+# 而不是 ``now``。窗口按自然日切，别的进程刚写进来的当天记录不该因为本进程时
+# 钟慢几秒就忽隐忽现；而「今天还没到的时间」本来就不可能有数据，所以这与
+# 「至今」的语义并不矛盾，却能让三个函数的口径完全一致。
+#
+# 与 :func:`spend_today` 的两个刻意差异：
+#
+# - **不按 scene 过滤**：调用方问的是「这段时间一共花了多少钱」，快速分析、
+#   深度分析、失败重试都是钱。``spend_today`` 只算 ``deep_signal`` 是因为它要
+#   回答「深度分析预算还剩多少」，口径不同是有意的。
+# - **单条金额优先读 ``cost`` 字段**：``spend_today`` 是「这批 token 按今天的
+#   价重新算」，而窗口汇总要能反映**当时**真实记下的账。``cost`` 缺失（旧文
+#   档 / 别的写入方）时才退回按当前 env 单价现算 :func:`estimate_cost`；因此
+#   调价后同一份历史数据重算会变，这是预期行为，会在 docstring 里说清。
+
+
+def _resolve_moment(now) -> datetime:
+    """把注入的 ``now`` 收敛成带时区的 ``datetime``；缺省按当前 UTC 时间。
+
+    - ``None``（默认）→ ``datetime.now(timezone.utc)``；
+    - naive（``tzinfo is None``）→ 按 UTC 解释，与 ``llm_usage`` 写
+      ``created_at`` 的口径一致（它写的就是 UTC ISO 串）；
+    - aware → 原样返回，调用方再 ``astimezone`` 到上海（偏移不影响「哪一天」，
+      因为判定发生在换算之后的上海时间上）；
+    - 其它类型（字符串 / 数字 / ``date``）→ 记一条 debug 并按当前时间处理。
+      **不抛异常**：窗口算不出来时退化成「现在」仍能给出一个可用的金额，比让
+      日报整篇失败强；真实调用方传的永远是 datetime，这里兜的是测试与误用。
+    """
+    if isinstance(now, datetime):
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    if now is not None:
+        logger.debug("now 不是 datetime（%s），按当前时间处理",
+                     type(now).__name__)
+    return datetime.now(timezone.utc)
+
+
+def _shanghai_day_start(moment: datetime) -> datetime:
+    """``moment`` 所在上海自然日的 00:00（带 ``+08:00``）。
+
+    用 ``replace(hour=0, ...)`` 而不是减掉时分秒：后者要处理进位，一旦哪天真
+    引入带夏令时的时区就会错位。
+    """
+    return moment.astimezone(_SHANGHAI).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+
+
+def _window_days(days) -> int:
+    """把 ``days`` 收敛成 ``>= 1`` 的 int；脏值按 1 处理并记 debug。
+
+    ``days<=1`` 表示「只算今天」（1 是窗口的最小单位，0 与负数没有意义）。
+
+    只接受真正的 ``int``（``bool`` 除外）：``"3"`` / ``2.7`` / ``Decimal(3)``
+    这类输入几乎总是调用方传错了参数，静默 ``int()`` 强转会**把窗口悄悄放
+    大**，而窗口放大 = 多算钱，比「只算今天」更难在报表里发现。``True`` 同理
+    （它会被当成 1，但语义是「字段填错了」，所以也记一条 debug）。
+    """
+    if isinstance(days, bool):
+        logger.debug("days 是 bool（%r），按 1 处理", days)
+        return 1
+    if not isinstance(days, int):
+        logger.debug("days 不是 int（%s），按 1 处理", type(days).__name__)
+        return 1
+    if days < 1:
+        logger.debug("days=%d 非正，按 1 处理", days)
+        return 1
+    return days
+
+
+def _iso_utc(moment: datetime) -> str:
+    """UTC ISO 串（毫秒），与 ``llm_usage`` 写入 ``created_at`` 的格式一致。"""
+    return moment.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _doc_cost(doc: Mapping) -> float:
+    """单条 ``token_usage`` 文档的金额（元，未四舍五入）。
+
+    取数顺序：
+
+    1. ``cost`` 字段可用（有限非负数，**含 0**）→ 直接用它。它是写入时按当时
+       单价算出来的账，最接近「这笔调用真的花了多少」。
+    2. 否则按 ``prompt_tokens`` / ``completion_tokens`` 用**当前** env 单价现算
+       （:func:`estimate_cost`）。旧文档没有 ``cost`` 字段，只能这样估；于是
+       调价后同一份历史数据的重算值会变 —— 这是有意的（``cost`` 记的是当时，
+       重算记的是按今天的价这批 token 值多少）。
+
+    ``cost`` 是脏值（``None`` / ``"abc"`` / 负数 / ``NaN`` / ``inf`` / 布尔）
+    时**退回重算**，而不是按 0：脏字段只说明这条没记好账，不代表这次调用免费。
+    """
+    stored = _finite_nonneg(doc.get("cost"))
+    if stored is not None:
+        return stored
+    return estimate_cost(_token_value(doc, _PROMPT_KEYS),
+                         _token_value(doc, _COMPLETION_KEYS))
+
+
+def _cost_over_window(start: datetime, end: datetime, db) -> float | None:
+    """汇总半开区间 ``[start, end)`` 内的总花费；读不到账返回 ``None``。
+
+    Args:
+        start / end: 带时区的窗口边界（内部折算成 UTC 再比较），
+            ``start`` 含、``end`` 不含。
+        db: 同 :func:`spend_today` —— ``_DB_UNSET`` 表示惰性 ``get_db()``，
+            显式 ``None`` 表示调用方已确认没有可用的库。
+
+    Returns:
+        - ``0.0``：查询成功、但窗口内没有任何可计入的文档；
+        - ``None``：数据库不可用 / 查询抛异常。**不能返回 0.0** —— 那会把
+          「读不到账」说成「这段时间没花钱」，正是本模块最想避免的那种谎；
+        - 其余情况是 ``round(总金额, 2)``。
+
+    只 ``find`` 一次：时间过滤与金额汇总都在这一批文档上算完，绝不为单条文档
+    再查库（否则 1000 条记录就是 1001 次往返）。
+
+    容错口径与 :func:`spend_today` 一致，但多一道**Python 侧时间过滤**：查询
+    条件已经用 ``$gte`` / ``$lt`` 限了窗口，可库里可能混存 ISO 字符串与 BSON
+    ``datetime``（手工导入 / 别的服务写的），字符串比较对后者不成立，所以取回
+    后按解析结果再判一次。``created_at`` 缺失 / 空串 / 非 ISO / 类型不认识 →
+    跳过该条并记一条 debug；一条时间不明的记录没法归入任何窗口，把它算进
+    「最近 7 天」只会制造假账。
+    """
+    if db is _DB_UNSET:
+        try:
+            from backend.db import get_db
+            db = get_db()
+        except Exception as exc:   # noqa: BLE001 - 缺 pymongo / 配置错都算读不到
+            logger.debug("成本窗口读不到 db（已忽略）: %s: %s",
+                         type(exc).__name__, exc)
+            return None
+    if db is None:
+        return None
+    try:
+        collection = db[_usage_collection()]
+        cursor = collection.find(
+            {"created_at": {"$gte": _iso_utc(start), "$lt": _iso_utc(end)}},
+            {"_id": 0, "created_at": 1, "cost": 1,
+             "prompt_tokens": 1, "completion_tokens": 1},
+        )
+        docs = list(cursor)
+    except Exception as exc:       # noqa: BLE001 - 查询失败同样按「读不到」处理
+        logger.debug("成本窗口查询失败（已忽略）: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+
+    total = 0.0
+    skipped = 0
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            skipped += 1
+            continue
+        try:
+            created = _parse_created_at(doc.get("created_at"))
+            if created is None or not (start <= created < end):
+                skipped += 1
+                continue
+            total += _doc_cost(doc)
+        except Exception:          # noqa: BLE001 - 单条脏文档不能毁掉整次汇总
+            skipped += 1
+            continue
+    if skipped:
+        logger.debug("成本窗口跳过 %d 条记录（created_at 缺失/无法解析/不在窗口"
+                     "内，或不是 mapping）", skipped)
+    return round(total, 2)
+
+
+def cost_between(days: int, *, db=_DB_UNSET, now=None) -> float | None:
+    """最近 ``days`` 个上海自然日（**含今天**）的总花费，单位元。
+
+    窗口是 ``[今天-(days-1) 天 00:00, 明天 00:00)``（上海时间），所以
+    ``days=1`` 就是「今天」、``days=7`` 是「今天 + 前 6 天」。
+
+    Args:
+        days: 窗口天数。``<= 1`` 按 1；非 int（含 ``"3"`` / ``2.7`` / ``NaN``）
+            与 ``bool`` 也按 1，并各记一条 debug —— 见 :func:`_window_days`。
+        db: 同 :func:`spend_today`（不传则惰性 ``get_db()``，``None`` 表示
+            没有可用的库）。每个函数最多 ``find`` 一次。
+        now: 可选，窗口基准时间（测试用）。naive 按 UTC 解释，aware 按其时区
+            换算到上海再切日；非 datetime → 记 debug 并按当前时间处理。
+
+    Returns:
+        ``0.0``：窗口内没有任何文档；``None``：库不可用 / 查询抛异常（**不是
+        0.0**，读不到 ≠ 没花钱）；否则 ``round(总金额, 2)``。
+
+    金额口径（两条，按顺序）：
+
+    1. 文档有 ``cost`` 且为有限非负数 → 用它（写入时的真实账，含 ``0``）；
+    2. 否则用 ``estimate_cost(prompt_tokens, completion_tokens)`` 按**当前**
+       env 单价（``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK``）现算。
+       因此调价后同一份历史数据重算出的金额会变，这是有意为之：旧文档没有
+       ``cost``，只有 token 数可依据。
+
+    **不按 ``scene`` 过滤**：这里是「这段时间一共烧了多少钱」，快速分析
+    （``quick_analysis``）、深度分析、以及 ``ok=False`` 的失败调用全都算进去
+    —— 失败的重试同样花钱。要看「深度分析预算还剩多少」，用
+    :func:`spend_today`（它按 ``scene=DEEP_SCENE`` 过滤）。
+    """
+    span = _window_days(days)
+    try:
+        today = _shanghai_day_start(_resolve_moment(now))
+        start = today - timedelta(days=span - 1)
+        end = today + timedelta(days=1)
+    except Exception as exc:       # noqa: BLE001 - 窗口算不出来按「读不到」处理
+        logger.debug("成本窗口计算失败（已忽略）: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+    return _cost_over_window(start, end, db)
+
+
+def week_cost(*, db=_DB_UNSET, now=None) -> float | None:
+    """本周（**周一 00:00 起**，上海自然日）至今的总花费，单位元。
+
+    窗口是 ``[本周一 00:00, 明天 00:00)``。``weekday()`` 周一 = 0，所以起点
+    就是「今天 00:00 往前 ``weekday()`` 天」——周一当天调用时窗口从今天 00:00
+    开始，周日的花费属于**上一周**，不会被算进来。
+
+    Args:
+        db / now: 同 :func:`cost_between`。
+
+    Returns:
+        同 :func:`cost_between`：``0.0`` 表示窗口内没有文档，``None`` 表示读
+        不到账（库不可用 / 查询异常），否则两位小数的元。
+
+    口径与 :func:`cost_between` 完全一致：单条优先 ``cost`` 字段、缺失时按当前
+    env 单价重算；**不限 ``scene``**，快速分析与 ``ok=False`` 的失败调用同样
+    计入（它们一样烧钱）。
+    """
+    try:
+        today = _shanghai_day_start(_resolve_moment(now))
+        start = today - timedelta(days=today.weekday())
+        end = today + timedelta(days=1)
+    except Exception as exc:       # noqa: BLE001
+        logger.debug("本周成本窗口计算失败（已忽略）: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+    return _cost_over_window(start, end, db)
+
+
+def month_cost(*, db=_DB_UNSET, now=None) -> float | None:
+    """本月（**1 日 00:00 起**，上海自然日）至今的总花费，单位元。
+
+    窗口是 ``[本月 1 日 00:00, 明天 00:00)``：``replace(day=1)`` 直接落到月
+    初，不需要处理月份减法（12 月 31 日往前一个月是 11 月 30 日这种麻烦留给
+    ``replace`` 自己，它只改日、不溢出）。
+
+    Args:
+        db / now: 同 :func:`cost_between`。
+
+    Returns:
+        同 :func:`cost_between`：``0.0`` 表示窗口内没有文档，``None`` 表示读
+        不到账，否则两位小数的元。
+
+    口径与 :func:`cost_between` 一致：单条优先 ``cost`` 字段、缺失时按当前 env
+    单价重算；**不限 ``scene``**（含快速分析与失败调用）。
+    """
+    try:
+        today = _shanghai_day_start(_resolve_moment(now))
+        start = today.replace(day=1)
+        end = today + timedelta(days=1)
+    except Exception as exc:       # noqa: BLE001
+        logger.debug("本月成本窗口计算失败（已忽略）: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+    return _cost_over_window(start, end, db)

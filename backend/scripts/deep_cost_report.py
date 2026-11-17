@@ -24,10 +24,15 @@
   只在 ``main()`` 里惰性导入，``--help`` 和纯函数调用不会触发建连。
 - **不抛栈**：参数错、连不上 Mongo、读库失败都打一行 ``[fatal] ...`` 并返回
   退出码 2。
-- **单价口径**：元 / 百万 token。默认输入 2.0、输出 8.0，可用
-  ``--price-in`` / ``--price-out`` 覆盖，也可用环境变量
-  ``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK`` 覆盖；优先级为
-  **命令行 > 环境变量 > 默认值**。
+- **单价口径只有一份实现**：元 / 百万 token 的单价与「token → 金额」都来自
+  :mod:`backend.engine.deep_budget`（``price_in_per_mtok`` /
+  ``price_out_per_mtok`` / ``estimate_cost``）。脚本自己**不存**单价常量、
+  也**不算**成本 —— 同一件事两个口径迟早会让日报和成本报表报出两个价钱。
+  ``--price-in`` / ``--price-out`` 仍可覆盖，环境变量
+  ``QT_PRICE_IN_PER_MTOK`` / ``QT_PRICE_OUT_PER_MTOK`` 也照旧生效，优先级为
+  **命令行 > 环境变量 > 默认值**（后两者由 ``deep_budget`` 决定）。
+  ``deep_budget`` 是**惰性**探测的（``_budget_module``），模块缺席 / 装不上时
+  回落内置兜底（同价、同公式、同舍入），报表照出，绝不因此让 CLI 崩。
 
 用法::
 
@@ -59,6 +64,7 @@ Mongo 连不上 / 读库失败。
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import math
@@ -84,12 +90,22 @@ KNOWN_SCENES = ("deep_signal", "news_assess", "candidate_review",
                 "email_digest", "ab_fast_quick")
 DEFAULT_QUICK_MODEL = "deepseek-v4.1-flash"
 
-# 单价：元 / 百万 token。默认值对应 deepseek-reasoner 的量级，仅用于估算。
-DEFAULT_PRICE_IN = 2.0
-DEFAULT_PRICE_OUT = 8.0
-PRICE_IN_ENV = "QT_PRICE_IN_PER_MTOK"
-PRICE_OUT_ENV = "QT_PRICE_OUT_PER_MTOK"
-_PRICE_ENV_KEYS = (PRICE_IN_ENV, PRICE_OUT_ENV)
+# ── 单价 / 计价：唯一来源是 backend.engine.deep_budget ──────────────────────
+# 本脚本**不再**自带单价常量与成本公式：同一个「(prompt, completion) → 元」
+# 如果写两遍，改一处就会让 ``backend.engine.deep_budget`` 的日报和这里的成本
+# 报表报出两个价钱。单价、默认价、金额一律问 ``deep_budget``。
+#
+# 下面三项是**兜底**：只在 ``deep_budget`` 缺席（模块被摘掉 / 依赖装不上 /
+# 引擎包被裁剪）时生效，与 ``deep_budget`` 的默认值、环境变量名逐字一致，
+# 保证最坏情况下两套口径仍然算出同一个数，且 CLI 不会因为缺模块而崩。
+_FALLBACK_PRICE = {"in": 2.0, "out": 8.0}          # 元 / 百万 token
+_FALLBACK_ENV = {"in": "QT_PRICE_IN_PER_MTOK",
+                 "out": "QT_PRICE_OUT_PER_MTOK"}
+_PRICE_ENV_KEYS = (_FALLBACK_ENV["in"], _FALLBACK_ENV["out"])
+
+# 计价实现所在的模块路径（惰性 import 用，不在 import 期加载）。
+_BUDGET_MODULE = "backend.engine.deep_budget"
+_MTOK = 1_000_000.0
 
 # 告警阈值：estimate 占比 >= 50% 且样本 >= 3 才提示「按字符估算」。
 ESTIMATE_SHARE_ALERT = 0.5
@@ -292,23 +308,144 @@ def _doc_tokens(doc: dict) -> tuple[int, int]:
     return _as_tokens(doc.get("total_tokens")), 0
 
 
-# ── 纯函数：金额 ───────────────────────────────────────────────────────────
+# ── 纯函数：单价 / 金额（唯一实现是 backend.engine.deep_budget）────────────
 
-def estimate_cost(prompt_tokens, completion_tokens, price_in, price_out) -> float:
-    """按「元 / 百万 token」折算一次调用（或一组汇总）的金额，单位元。
+def _budget_module():
+    """惰性拿到 :mod:`backend.engine.deep_budget`；不可用时返回 ``None``。
 
-    ``price_in`` 作用于 ``prompt_tokens``，``price_out`` 作用于
-    ``completion_tokens``。任一侧的 token 或单价为 0 / 负数时，**该侧按 0
-    计**（不参与金额），另一个正常的一侧照常计费；因此全 0 输入返回 ``0.0``。
+    每次调用现探一次（``importlib.import_module`` 命中 ``sys.modules``，代价
+    可忽略），**不在 import 期缓存**：
 
-    不做四舍五入：展示层的 ``¥x.xxxx`` 与 ``summarize_docs`` 的 ``cost``
-    才负责取整，直接调用本函数能拿到完整精度。
+    - import 期不碰 ``backend.engine`` 包 —— ``--help``、纯函数单测、参数错
+      都不该把引擎拖进来，更不该因为引擎装不上而导入失败；
+    - ``sys.modules`` 里被摘掉（部署裁剪 / 测试注入）时，下一条报表立刻走
+      兜底，不需要重启进程。
+
+    探测失败一律返回 ``None``，绝不抛：报表的价值是「能出数」，不是「报错」。
     """
+    try:
+        module = importlib.import_module(_BUDGET_MODULE)
+    except Exception:            # noqa: BLE001 - 缺依赖 / 循环 import 都算缺席
+        return None
+    return module if callable(getattr(module, "estimate_cost", None)) else None
+
+
+def _budget_attr(name: str, default=None):
+    """``deep_budget`` 的模块级属性；模块缺席（或属性缺失）时返回 ``default``。"""
+    module = _budget_module()
+    return default if module is None else getattr(module, name, default)
+
+
+def _env_name(side: str) -> str:
+    """单价环境变量名：优先 ``deep_budget.PRICE_*_ENV``，缺席时用兜底字面量。"""
+    name = _budget_attr("PRICE_IN_ENV" if side == "in" else "PRICE_OUT_ENV")
+    return name if isinstance(name, str) and name.strip() else _FALLBACK_ENV[side]
+
+
+def _fallback_price_from_env(side: str) -> float:
+    """兜底路径读单价：非法值（非数字 / 负数 / inf）回默认价，永不抛。"""
+    literal = _FALLBACK_PRICE[side]
+    try:
+        raw = os.environ.get(_FALLBACK_ENV[side])
+    except Exception:            # noqa: BLE001 - 连 os.environ 都用不了
+        return literal
+    value = _num(raw)
+    return literal if value is None or value < 0 else value
+
+
+def default_price(side: str) -> float:
+    """默认单价（元 / 百万 token）：``deep_budget.DEFAULT_PRICE_*_PER_MTOK``。
+
+    与 ``deep_budget`` 的常量**同源**，不是脚本自己的口径；模块缺席 / 常量
+    不可用时才退回兜底字面量（2.0 / 8.0，与 ``deep_budget`` 的默认值一致）。
+    """
+    literal = _FALLBACK_PRICE[side]
+    value = _num(_budget_attr("DEFAULT_PRICE_IN_PER_MTOK" if side == "in"
+                              else "DEFAULT_PRICE_OUT_PER_MTOK"), literal)
+    return literal if value is None or value < 0 else value
+
+
+def price_per_mtok(side: str) -> float:
+    """当前生效单价（元 / 百万 token）：环境变量 > 默认值。
+
+    正常路径直接问 ``deep_budget.price_in_per_mtok()`` /
+    ``price_out_per_mtok()``（它们每次调用现读 ``QT_PRICE_*``，未设置 / 空串 /
+    非数字 / 负数 / ``inf`` 一律回默认价，``"0"`` 是合法价格）；模块缺席时按
+    同一套规则自己读同一个环境变量，落点完全相同。
+    """
+    reader = _budget_attr("price_in_per_mtok" if side == "in"
+                          else "price_out_per_mtok")
+    if callable(reader):
+        try:
+            value = _num(reader())
+            if value is not None and value >= 0:
+                return value
+        except Exception:        # noqa: BLE001 - 计价旁路不能阻断报表
+            pass
+    return _fallback_price_from_env(side)
+
+
+def price_in_per_mtok() -> float:
+    """输入单价（元 / 百万 token）：与 ``deep_budget.price_in_per_mtok`` 同源。"""
+    return price_per_mtok("in")
+
+
+def price_out_per_mtok() -> float:
+    """输出单价（元 / 百万 token）：与 ``deep_budget.price_out_per_mtok`` 同源。"""
+    return price_per_mtok("out")
+
+
+def default_price_in() -> float:
+    """默认输入价（元 / 百万 token），取自 ``deep_budget`` 的常量。"""
+    return default_price("in")
+
+
+def default_price_out() -> float:
+    """默认输出价（元 / 百万 token），取自 ``deep_budget`` 的常量。"""
+    return default_price("out")
+
+
+def _fallback_estimate_cost(prompt_tokens, completion_tokens,
+                            price_in=None, price_out=None) -> float:
+    """``deep_budget`` 缺席时的兜底计价：与它**同一公式、同一舍入**（元）。
+
+    ``None`` 表示「按环境变量 / 默认价」；显式传入则按传入值算（bool / 负数 /
+    非有限值按 0，``0`` 是合法价格）。脏 token 一律按 0，失败不抛。
+    """
+    unit_in = (_fallback_price_from_env("in") if price_in is None
+               else max(0.0, _num(price_in, 0.0)))
+    unit_out = (_fallback_price_from_env("out") if price_out is None
+                else max(0.0, _num(price_out, 0.0)))
     tokens_in = max(0.0, _num(prompt_tokens, 0.0))
     tokens_out = max(0.0, _num(completion_tokens, 0.0))
-    unit_in = max(0.0, _num(price_in, 0.0))
-    unit_out = max(0.0, _num(price_out, 0.0))
-    return (tokens_in * unit_in + tokens_out * unit_out) / 1_000_000.0
+    return round((tokens_in * unit_in + tokens_out * unit_out) / _MTOK, 2)
+
+
+def estimate_cost(prompt_tokens, completion_tokens, price_in=None,
+                  price_out=None) -> float:
+    """折算一次调用（或一组汇总）的金额，单位元，**与 deep_budget 同源**。
+
+    这里没有自己的公式：正常路径直接调
+    ``backend.engine.deep_budget.estimate_cost``（同一个函数、同一条代码路径，
+    因此两边算出来的金额逐位相等，不是「接近」）；模块缺席时才走
+    ``_fallback_estimate_cost``，后者是同一公式的兜底副本。
+
+    ``price_in`` 作用于 ``prompt_tokens``，``price_out`` 作用于
+    ``completion_tokens``；``None`` 表示「用环境变量 / 默认价」。任一侧的
+    token 或单价为 0 / 负数时该侧按 0 计，``0`` 是合法价格（不是「没设置」）。
+
+    返回两位小数（``deep_budget`` 按分舍入）：展示层的 ``¥x.xxxx`` 与
+    ``summarize_docs`` 的 ``cost``（保留 6 位）都只是在这上面补零。
+    """
+    module = _budget_module()
+    if module is not None:
+        try:
+            return module.estimate_cost(prompt_tokens, completion_tokens,
+                                        price_in=price_in, price_out=price_out)
+        except Exception:        # noqa: BLE001 - 兜底也要能出数
+            pass
+    return _fallback_estimate_cost(prompt_tokens, completion_tokens,
+                                   price_in, price_out)
 
 
 # ── 纯函数：聚合 ───────────────────────────────────────────────────────────
@@ -343,8 +480,8 @@ def _bucket_sort_key(buckets: dict):
     return key
 
 
-def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
-                   price_out: float = DEFAULT_PRICE_OUT,
+def summarize_docs(docs, *, price_in: float | None = None,
+                   price_out: float | None = None,
                    scene=None) -> dict:
     """聚合 ``token_usage`` 文档（纯函数，不碰 Mongo）。
 
@@ -354,7 +491,10 @@ def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
             非 dict 元素直接跳过；token 负数归 0。
         price_in / price_out: 单价（元/百万 token），只影响 ``cost`` 字段。
             做成关键字参数是为了让 ``summarize_docs(docs)`` 仍可按规格单独
-            调用，同时 CLI 又能用 ``--price-*`` 覆盖。
+            调用，同时 CLI 又能用 ``--price-*`` 覆盖。``None`` = 用
+            ``deep_budget`` 的**默认价**（**不读**环境变量：纯函数不该看部署
+            环境 —— 环境变量由 CLI 的 ``_resolve_price`` 解析成具体数字再
+            传进来）。
         scene: 可选的 scene 过滤（``None`` = 不过滤，保持既有调用兼容）。
             取值同 ``_parse_scene_arg``：``"deep_signal"`` 单选、``"a,b"``
             或 ``["a", "b"]`` 多选、``"all"`` / 空串 = 全部。过滤发生在
@@ -377,6 +517,8 @@ def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
 
         ``cost`` 都是元、保留 6 位小数；``tokens`` 是输入 + 输出之和。
     """
+    price_in = default_price_in() if price_in is None else price_in
+    price_out = default_price_out() if price_out is None else price_out
     total_prompt = 0
     total_completion = 0
     calls = 0
@@ -441,15 +583,16 @@ def summarize_docs(docs, *, price_in: float = DEFAULT_PRICE_IN,
 
 # ── 纯函数：按 scene 聚合 / estimate 占比 ───────────────────────────────────
 
-def scene_breakdown(docs, *, price_in: float = DEFAULT_PRICE_IN,
-                    price_out: float = DEFAULT_PRICE_OUT) -> dict:
+def scene_breakdown(docs, *, price_in: float | None = None,
+                    price_out: float | None = None) -> dict:
     """按 scene 聚合：``{scene: {n, tokens, cost, p50_ms}}``（纯函数）。
 
     Args:
         docs: 文档列表；``None``、非 dict 元素跳过，token / 延迟口径与
             ``summarize_docs`` 完全一致（负数归 0、坏延迟忽略）。
         price_in / price_out: 单价（元/百万 token），只影响 ``cost``。
-            0 / 负数按 0 计（``estimate_cost`` 的既有口径）。
+            0 / 负数按 0 计；``None`` = 用 ``deep_budget`` 的默认价（不读
+            环境变量，理由同 ``summarize_docs``）。
 
     Returns:
         普通 dict，**插入序即展示序**（tokens 降序、平票 scene 名升序）：
@@ -463,6 +606,8 @@ def scene_breakdown(docs, *, price_in: float = DEFAULT_PRICE_IN,
         缺失 scene 归 ``"(unknown)"``；**没有数据返回空 dict**（不给每个
         scene 补 0 行 —— 「今天没跑」和「跑了但花 0」必须能区分）。
     """
+    price_in = default_price_in() if price_in is None else price_in
+    price_out = default_price_out() if price_out is None else price_out
     buckets: dict[str, dict] = {}
     latencies: dict[str, list[float]] = {}
     for doc in docs or ():
@@ -591,7 +736,15 @@ def model_warnings(docs, quick_model, deep_model=None) -> list[str]:
 # ── 纯函数：渲染 ───────────────────────────────────────────────────────────
 
 def _money(value) -> str:
-    """金额展示：``¥0.2880``（4 位小数；JSON 里保留完整精度）。"""
+    """金额展示：``¥79.0840``（4 位小数）。
+
+    注意：**数值本身已按分取整**（计价唯一实现
+    :func:`backend.engine.deep_budget.estimate_cost` 末行是 ``round(..., 2)``），
+    所以这两位尾数恒为 0。之所以仍显示 4 位：报表文本与 JSON 的输出形状被
+    一批 golden 断言钉住，改成 2 位会同时改动 25 处期望与整份 golden 文本；
+    属于「以后要清的口径债」，不是现在的破口。想读到真实精度请看 JSON，
+    那里是同一个 2 位小数。
+    """
     return f"¥{_num(value, 0.0):.4f}"
 
 
@@ -698,8 +851,8 @@ def render(report, *, prices, warnings) -> str:
     data = report if isinstance(report, dict) else {}
     total = data.get("total") if isinstance(data.get("total"), dict) else {}
     prices = prices if isinstance(prices, dict) else {}
-    price_in = _num(prices.get("in", prices.get("price_in")), DEFAULT_PRICE_IN)
-    price_out = _num(prices.get("out", prices.get("price_out")), DEFAULT_PRICE_OUT)
+    price_in = _num(prices.get("in", prices.get("price_in")), default_price_in())
+    price_out = _num(prices.get("out", prices.get("price_out")), default_price_out())
 
     calls = _as_int(total.get("calls"))
     ok_calls = _as_int(total.get("ok"))
@@ -905,12 +1058,12 @@ def _build_parser() -> argparse.ArgumentParser:
              f"未知名字不报错，按「0 条」输出并以退出码 0 结束")
     parser.add_argument(
         "--price-in", type=_price_arg, default=None, metavar="YUAN",
-        help=f"输入单价，元/百万 token（默认 {DEFAULT_PRICE_IN}；"
-             f"环境变量 {PRICE_IN_ENV} 可覆盖）")
+        help=f"输入单价，元/百万 token（默认 {default_price_in()}；"
+             f"环境变量 {_env_name('in')} 可覆盖；与 deep_budget 同源）")
     parser.add_argument(
         "--price-out", type=_price_arg, default=None, metavar="YUAN",
-        help=f"输出单价，元/百万 token（默认 {DEFAULT_PRICE_OUT}；"
-             f"环境变量 {PRICE_OUT_ENV} 可覆盖）")
+        help=f"输出单价，元/百万 token（默认 {default_price_out()}；"
+             f"环境变量 {_env_name('out')} 可覆盖；与 deep_budget 同源）")
     parser.add_argument(
         "--quick-model", default=DEFAULT_QUICK_MODEL, metavar="NAME",
         help=f"快速模型名，用于识别 deep 记账错位（默认 {DEFAULT_QUICK_MODEL}）")
@@ -936,24 +1089,31 @@ def _fatal(message: str) -> int:
     return 2
 
 
-def _resolve_price(cli_value: float | None, env_name: str, default: float
+def _resolve_price(cli_value: float | None, *, side: str
                    ) -> tuple[float, str | None]:
     """单价解析：命令行 > 环境变量 > 默认值。
 
+    数字本身**永远**来自 ``deep_budget``（``price_per_mtok`` 调它的
+    ``price_in/out_per_mtok()``，非法 env 已在那边静默回退默认价）；本函数只
+    负责两件脚本独有的事：命令行优先级最高，以及「env 写了但没生效」时给一条
+    提示。
+
     环境变量非法时**不**让整张报表失败（部署环境的笔误不该阻断排查），
-    回退默认值并返回一条 warning 文本，由 ``main()`` 打到 stderr。
+    返回的 warning 由 ``main()`` 打到 stderr。
     """
     if cli_value is not None:
         return float(cli_value), None
-    raw = (os.getenv(env_name) or "").strip()
-    if not raw:
-        return default, None
+    value = price_per_mtok(side)
+    env_name = _env_name(side)
     try:
-        value = float(raw)
-    except ValueError:
-        return default, f"{env_name}={raw!r} 不是数字，已回退默认 {default}"
-    if not math.isfinite(value) or value < 0:
-        return default, f"{env_name}={raw!r} 不是非负有限数，已回退默认 {default}"
+        raw = (os.environ.get(env_name) or "").strip()
+    except Exception:            # noqa: BLE001 - 读不了 env 就按已解析的值走
+        return value, None
+    if not raw:
+        return value, None
+    parsed = _num(raw)
+    if parsed is None or parsed < 0:
+        return value, f"{env_name}={raw!r} 不是非负有限数，已回退默认 {value}"
     return value, None
 
 
@@ -1048,10 +1208,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
-    price_in, warn_in = _resolve_price(args.price_in, PRICE_IN_ENV,
-                                       DEFAULT_PRICE_IN)
-    price_out, warn_out = _resolve_price(args.price_out, PRICE_OUT_ENV,
-                                         DEFAULT_PRICE_OUT)
+    price_in, warn_in = _resolve_price(args.price_in, side="in")
+    price_out, warn_out = _resolve_price(args.price_out, side="out")
     for warning in (warn_in, warn_out):
         if warning:
             print(f"[warn] {warning}", file=sys.stderr)

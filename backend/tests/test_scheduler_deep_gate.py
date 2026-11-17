@@ -194,6 +194,52 @@ class DeepSkipAllCandidatesTest(unittest.TestCase):
             cfg, self.CANDIDATES, ["600000"], "sim", total_assets=5600)
         self.assertFalse(skip)
 
+    def test_holdings_never_skip_even_when_nothing_is_executable(self):
+        """有持仓时永不跳过：跳过的是卖出建议的唯一来源（第 37 轮 analyze 的护栏）。"""
+        regime = {"allow_buy": False, "allow_buy_broad": False}
+        fake_gate = mock.MagicMock()
+        fake_gate.should_skip_deep.return_value = {"skip": True, "reason": "全部拦下"}
+        fake_regime = mock.MagicMock()
+        fake_regime.get_regime.return_value = regime
+        fake_screener = mock.MagicMock()
+        fake_screener._classify_etf.return_value = "etf_broad"
+        with mock.patch.object(backend.engine, "deep_gate", fake_gate, create=True), \
+             mock.patch.object(backend.engine, "market_regime", fake_regime, create=True), \
+             mock.patch.object(backend.engine, "screener", fake_screener, create=True):
+            skip, reason = scheduler._deep_skip_all_candidates(
+                self._cfg(), self.CANDIDATES, ["600000"], "real",
+                total_assets=5600, position_codes={"600000"})
+        self.assertFalse(skip)
+        self.assertEqual(reason, "")
+        # 护栏先于判定器：连档位都不该读。
+        fake_gate.should_skip_deep.assert_not_called()
+        fake_regime.get_regime.assert_not_called()
+
+    def test_empty_position_codes_do_not_block_the_skip(self):
+        fake_gate = mock.MagicMock()
+        fake_gate.should_skip_deep.return_value = {"skip": True, "reason": "候选全部拦下"}
+        fake_regime = mock.MagicMock()
+        fake_regime.get_regime.return_value = {"allow_buy": False}
+        fake_screener = mock.MagicMock()
+        fake_screener._classify_etf.return_value = "etf_broad"
+        with mock.patch.object(backend.engine, "deep_gate", fake_gate, create=True), \
+             mock.patch.object(backend.engine, "market_regime", fake_regime, create=True), \
+             mock.patch.object(backend.engine, "screener", fake_screener, create=True):
+            for empty in (None, set(), {"", None}):
+                with self.subTest(empty=empty):
+                    skip, _ = scheduler._deep_skip_all_candidates(
+                        self._cfg(), self.CANDIDATES, ["600000"], "real",
+                        total_assets=5600, position_codes=empty)
+                    self.assertTrue(skip)
+
+    def test_holdings_guard_beats_switch_off(self):
+        """护栏与开关无关：开关关着也返回 (False, "")，且不读库。"""
+        skip, reason = scheduler._deep_skip_all_candidates(
+            self._cfg(on=False), self.CANDIDATES, ["600000"], "real",
+            total_assets=5600, position_codes={"600000"})
+        self.assertFalse(skip)
+        self.assertEqual(reason, "")
+
     def test_gate_exception_never_skips(self):
         fake_gate = mock.MagicMock()
         fake_gate.should_skip_deep.side_effect = RuntimeError("boom")

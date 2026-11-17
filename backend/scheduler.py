@@ -318,16 +318,35 @@ def _sim_total_assets() -> float | None:
 
 
 def _deep_skip_all_candidates(cfg: dict, candidate_map: dict, codes, mode: str,
-                              total_assets: float | None = None) -> tuple[bool, str]:
+                              total_assets: float | None = None,
+                              position_codes=None) -> tuple[bool, str]:
     """当日没有任何「闸门允许 + 一手买得起」的候选时，是否该整批跳过深度分析。
 
     ``analysis.deep_skip_when_no_executable`` 为真才生效（默认关）。返回值是
     ``(是否跳过, 原因)``；任何异常都返回 ``(False, "")``（宁可按原样跑，也不
     因为判定器自己出错而少分析）。
 
-    为什么这么做：深度分析一次 ≈50 万 token ≈2 元，而最近 24 天里 17 天是防御档、
-    17 天「可执行数 = 0」—— 这些天上分析不会产生任何一笔成交，纯烧钱。
+    **有持仓时永不跳过**（``position_codes`` 非空即返回 False）：持仓日的深度分析
+    产出的是卖出建议，跳过它省下的钱远远抵不上一个没卖出去的仓位。
+
+    这条护栏原先只是「碰巧」成立 —— 调用点的 ``fixed_stocks`` 在 real 模式下恰好
+    就是持仓清单，于是 ``not fixed_stocks`` 顺带排除了有持仓的日子。可 ``fixed_stocks``
+    的语义是「必跑清单」（sim 模式下是自选股），不是「持仓」；一旦有人重构它，
+    跳过就会在持仓日悄悄生效，而且日志里看不出异常。所以这里改成显式判定。
+
+    空集合是可信的「真空仓」：real 模式的持仓来自 ``get_holdings(strict=True)``，
+    读不到会直接抛错终止整轮（见 ``run_analysis`` 开头），所以走到这里时
+    ``position_codes`` 为空只可能是真的没持仓。
+
+    为什么值得跳：深度分析一次 ≈50 万 token ≈2 元，而 2026-11-03 起的 11 个交易日
+    共花 79.10 元、**100% 落在「可执行数 = 0」的日子**（`data/r37_deep_days.py`）。
     """
+    # 护栏优先于开关：与开关是否打开无关，这条永远成立。
+    held = {c for c in (position_codes or ()) if c}
+    if held:
+        logger.debug("[deep_gate] 有持仓 %d 只（%s），不跳过深度分析",
+                     len(held), ",".join(sorted(held)[:5]))
+        return False, ""
     analysis_cfg = (cfg or {}).get("analysis", {}) or {}
     if not analysis_cfg.get("deep_skip_when_no_executable"):
         return False, ""
@@ -776,7 +795,10 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             except NameError:
                 gate_assets = None
         skip_deep_today, skip_deep_reason = _deep_skip_all_candidates(
-            cfg, candidate_map, screened, mode, total_assets=gate_assets)
+            cfg, candidate_map, screened, mode, total_assets=gate_assets,
+            position_codes=position_codes)
+        deep_state["skip_deep"] = skip_deep_today
+        deep_state["skip_reason"] = skip_deep_reason
         if skip_deep_today:
             logger.warning("[%s] 今日没有可执行候选（%s），%s 只候选全部降级为快速分析",
                            mode, skip_deep_reason, len(screened))
