@@ -1,4 +1,4 @@
-"""``audit_production`` 的影子超额 / 净值序列告警（第 17 轮新增）。
+﻿"""``audit_production`` 的影子超额 / 净值序列告警（第 17 轮新增）。
 
 这些用例只喂纯数据：不连 Mongo/MySQL、不读行情，也不 import 真的
 ``shadow_benchmark`` / ``backend.mysql_db``（用 ``sys.modules`` 里的假模块顶替）。
@@ -112,7 +112,7 @@ class AuditShadowWarnTest(unittest.TestCase):
         warnings = m.shadow_warnings([_shadow_report(60, -7.46)])
         self.assertEqual(
             warnings,
-            ["影子：近60日 超额-7.46pp 落后被动篮子（阈值-5.0pp）"])
+            ["影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）"])
 
     def test_above_threshold_is_silent(self):
         self.assertEqual(m.shadow_warnings([_shadow_report(60, -4.99)]), [])
@@ -121,14 +121,14 @@ class AuditShadowWarnTest(unittest.TestCase):
         # 口径是 <=：正好 -5.0pp 也要喊。
         self.assertEqual(
             m.shadow_warnings([_shadow_report(20, -5.0)]),
-            ["影子：近20日 超额-5.00pp 落后被动篮子（阈值-5.0pp）"])
+            ["影子：近20日 超额-5.00pp 低于阈值-5.0pp（被动篮子为基准）"])
 
     def test_multiple_windows_sorted_by_days(self):
         warnings = m.shadow_warnings(
             [_shadow_report(60, -8.0), _shadow_report(20, -6.0)])
         self.assertEqual(warnings, [
-            "影子：近20日 超额-6.00pp 落后被动篮子（阈值-5.0pp）",
-            "影子：近60日 超额-8.00pp 落后被动篮子（阈值-5.0pp）",
+            "影子：近20日 超额-6.00pp 低于阈值-5.0pp（被动篮子为基准）",
+            "影子：近60日 超额-8.00pp 低于阈值-5.0pp（被动篮子为基准）",
         ])
 
     def test_skips_missing_or_invalid_reports(self):
@@ -149,7 +149,7 @@ class AuditShadowWarnTest(unittest.TestCase):
             [_shadow_report(20, -3.0), _shadow_report(60, -1.0)], threshold=-2.0)
         self.assertEqual(
             warnings,
-            ["影子：近20日 超额-3.00pp 落后被动篮子（阈值-2.0pp）"])
+            ["影子：近20日 超额-3.00pp 低于阈值-2.0pp（被动篮子为基准）"])
 
 
 # ── 净值序列 ───────────────────────────────────────────────────────────────
@@ -232,7 +232,7 @@ class AuditCollectWarningsTest(unittest.TestCase):
         )
         self.assertEqual(got, [
             "甲", "乙",
-            "影子：近60日 超额-7.46pp 落后被动篮子（阈值-5.0pp）",
+            "影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）",
             "净值序列只有 3 行（<10），无法计算区间收益",
         ])
         # 返回新列表，不改入参。
@@ -264,7 +264,7 @@ class AuditCollectWarningsTest(unittest.TestCase):
             report={}, shadow_reports=[_shadow_report(60, -9.0)],
             equity_rows=None)
         self.assertEqual(
-            got, ["影子：近60日 超额-9.00pp 落后被动篮子（阈值-5.0pp）"])
+            got, ["影子：近60日 超额-9.00pp 低于阈值-5.0pp（被动篮子为基准）"])
 
     def test_all_returned_items_are_str(self):
         got = m.collect_warnings(
@@ -329,3 +329,4 @@ class AuditShadowCliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

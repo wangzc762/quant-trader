@@ -1,4 +1,4 @@
-"""生产体检（只读）：一条命令回答「今天到底能不能买」。
+﻿"""生产体检（只读）：一条命令回答「今天到底能不能买」。
 
 为什么要有这个脚本
 ------------------
@@ -542,7 +542,7 @@ def shadow_warnings(reports, *, threshold: float = SHADOW_EXCESS_WARN_PP) -> lis
             ``excess == threshold`` 也算命中（``<=``）。
 
     返回:
-        形如 ``影子：近60日 超额-7.46pp 落后被动篮子（阈值-5.0pp）`` 的列表。
+        形如 ``影子：近60日 超额-7.46pp 低于阈值-5.0pp（被动篮子为基准）`` 的列表。
         多个窗口各一条，按 ``days`` 升序；同一天数保持入参顺序。
     """
     limit = _num(threshold)
@@ -566,7 +566,7 @@ def shadow_warnings(reports, *, threshold: float = SHADOW_EXCESS_WARN_PP) -> lis
     # days 升序（index 只用来让同天数保持原顺序，sort 是稳定的但也写明）。
     hits.sort(key=lambda hit: (hit[0], hit[1]))
     return [
-        f"影子：近{days}日 超额{excess:+.2f}pp 落后被动篮子（阈值{limit:.1f}pp）"
+        f"影子：近{days}日 超额{excess:+.2f}pp 低于阈值{limit:.1f}pp（被动篮子为基准）"
         for days, _index, excess in hits
     ]
 
@@ -942,3 +942,5 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

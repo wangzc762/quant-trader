@@ -1416,6 +1416,10 @@ def _audit_line_for_report(day: str, *, days: int = 7) -> str:
 #: 影子对比行的缓存文件（相对仓库根目录）。6 小时内复用，避免同一天两次日报
 #: 各算一遍 60 天回放。测试里 monkeypatch 这个常量到临时目录。
 SHADOW_CACHE_PATH = "data/shadow_report.json"
+# 影子行的输出格式版本：多窗口（20 日 + 60 日）是第 2 版。写缓存时带上，
+# 读到版本不符就当未命中重算 —— 否则改了格式后旧文本还会继续被展示 6 小时。
+# 老缓存（没有 version 键）仍然命中：升级那一刻不该让日报突然空一行。
+SHADOW_CACHE_VERSION = 2
 
 
 def _shadow_cache_read(cache_hours: float) -> str:
@@ -1451,6 +1455,11 @@ def _shadow_cache_read(cache_hours: float) -> str:
     if not isinstance(line, str) or not line.strip():
         logger.debug("[日报] 影子对比缓存里没有有效 line，按未命中处理")
         return ""
+    version = payload.get("version")
+    if version is not None and version != SHADOW_CACHE_VERSION:
+        logger.debug("[日报] 影子对比缓存格式版本 %s 与当前 %s 不符，重算",
+                     version, SHADOW_CACHE_VERSION)
+        return ""
     return line
 
 
@@ -1458,6 +1467,7 @@ def _shadow_cache_write(line: str) -> None:
     """把影子对比行写入 :data:`SHADOW_CACHE_PATH`；失败只记 debug。"""
     path = SHADOW_CACHE_PATH
     payload = {"line": line,
+               "version": SHADOW_CACHE_VERSION,
                "saved_at": datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")}
     try:
         parent = os.path.dirname(path)

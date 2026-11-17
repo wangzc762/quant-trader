@@ -189,6 +189,26 @@ class JobDefsShadowCacheTest(unittest.TestCase):
         self.assertEqual(line, "影子：新行")
         entry.assert_called_once_with(days=60)
 
+    # ── 缓存格式版本 ─────────────────────────────────────────────────────
+    def test_version_mismatch_forces_recompute(self):
+        """改了输出格式后，旧版本缓存必须当未命中，否则旧文本继续展示 6 小时。"""
+        self._write_payload({"line": "影子：旧格式行", "version": 1})
+        entry = Mock(return_value="影子：新格式行")
+        with _inject(_fake_sb(shadow_line=entry)):
+            line = job_defs._shadow_line_for_report()
+        self.assertEqual(line, "影子：新格式行")
+        entry.assert_called_once_with(days=60)
+        self.assertEqual(self._read_payload()["version"], job_defs.SHADOW_CACHE_VERSION)
+
+    def test_payload_without_version_still_hits(self):
+        """升级那一刻的老缓存（没有 version 键）仍然命中：不该让日报突然空一行。"""
+        self._write_payload({"line": "影子：老缓存行", "saved_at": "2026-11-17 09:00:00"})
+        entry = Mock(return_value="影子：不该被调用")
+        with _inject(_fake_sb(shadow_line=entry)):
+            line = job_defs._shadow_line_for_report()
+        self.assertEqual(line, "影子：老缓存行")
+        entry.assert_not_called()
+
     # ── 写缓存 ───────────────────────────────────────────────────────────
     def test_non_empty_source_line_is_cached(self):
         entry = Mock(return_value=SHADOW_LINE)
