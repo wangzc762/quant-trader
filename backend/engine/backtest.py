@@ -93,6 +93,12 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 它只改回测判据，不动生产：阈值是「过滤器」而不是排序，随 seed 的噪声
     # 不抵消它的效果，所以是当前最值得量的旋钮（第 29 轮）。
     "buy_score_threshold",
+    # 防御档宽基/策略 ETF 的单独买入线（默认 None = 关闭，合法范围 (0, 1]）：
+    # 生产在防御档只放行 etf_broad/etf_strategy，但 0.60 的买入线对这两类同样
+    # 生效，而宽基 ETF 的技术分均值只有 0.43 —— 防御档过去 17 个交易日 0 笔
+    # 买入。这个键只放宽「开关开 + 当日防御 + 宽基/策略 ETF」那一格，其余候选
+    # 仍用 buy_score_threshold；关闭时选股/闸门/metrics 逐字节不变。
+    "defense_etf_min_score",
     # 移动止损（默认关闭）：盈利达到 trailing_stop_pct 后转向「从最高点回撤
     # trailing_give_back_pct 就卖」，两个键必须同时合法才生效。它不是又一个
     # 排序旋钮 —— 第 28 轮的后验证据是「止损砍对了（卖出后继续跑输）、止盈砍早了
@@ -218,12 +224,17 @@ def _parse_buy_threshold(value) -> float:
     return number
 
 
-def _parse_fraction(value, key: str) -> float | None:
+def _parse_fraction(value, key: str, *, allow_one: bool = False) -> float | None:
     """解析 `trailing_*` 这类「(0, 1) 区间内的小数」，非法值返回 None（= 关掉）。
 
     与 `_parse_buy_threshold` 的区别：这里没有「合理的默认值」，缺省就应该是
     关闭，所以非法/缺失一律 None，由调用方决定要不要 warning。0 也不算合法：
     「回撤 0% 就卖」等价于「一涨就卖」，不是用户想表达的东西。
+
+    `allow_one=True` 把上界改成闭区间 (0, 1]：买入线类的键（如
+    `defense_etf_min_score`）里 1.0 是合法配置（「不再另设一条线」）。默认值
+    保持 False，`trailing_*`/仓位系数仍然只认 (0, 1) —— 0.999 与 1.0 在那里
+    语义不同（前者几乎不触发，后者等于关闭），既有调用点逐字节不变。
     """
     if value is None:
         return None
@@ -235,8 +246,10 @@ def _parse_fraction(value, key: str) -> float | None:
     except (TypeError, ValueError):
         logger.warning("%s 不是数值（%r），按关闭处理", key, value)
         return None
-    if not math.isfinite(number) or not 0.0 < number < 1.0:
-        logger.warning("%s 超出 (0, 1)（%r），按关闭处理", key, value)
+    upper_ok = number <= 1.0 if allow_one else number < 1.0
+    if not math.isfinite(number) or not 0.0 < number or not upper_ok:
+        logger.warning("%s 超出 %s（%r），按关闭处理", key,
+                       "(0, 1]" if allow_one else "(0, 1)", value)
         return None
     return number
 
@@ -533,6 +546,22 @@ class BacktestEngine:
         # 静默接受 0 会把整段回测变成「永不买入」，读数看起来像策略不想买。
         self.buy_score_threshold: float = _parse_buy_threshold(
             risk_overrides.get("buy_score_threshold"))
+        # 防御档宽基/策略 ETF 的单独买入线（默认 None = 关闭）：生产在防御档
+        # 只放行 etf_broad/etf_strategy，但 0.60 的买入线对它们同样生效，而宽基
+        # ETF 的技术分均值只有 0.43 → 防御档实际一笔都买不到。开启后这批候选
+        # 的买入线降到本值，其余候选仍用 buy_score_threshold。合法范围 (0, 1]
+        # （1.0 = 防御档 ETF 不再受线约束）；非法值 warning 后按关闭处理，
+        # 与 trailing_* 同一套 parser，只是上界闭区间。
+        self.defense_etf_min_score: float | None = _parse_fraction(
+            risk_overrides.get("defense_etf_min_score"),
+            "defense_etf_min_score", allow_one=True)
+        # 读数：allowed = 被放宽线放行的候选次数（按 (代码, 日期) 去重），
+        # fills = 这些候选**真正成交**的买入笔数（在 _execute_buy 成功路径里数）。
+        # 只在开关开启时进 metrics；同一实例复跑时在 run() 开头归零，
+        # `_defense_etf_seen` 也必须清空，否则第二轮同一 (代码, 日期) 会漏计。
+        self.defense_etf_allowed: int = 0
+        self.defense_etf_fills: int = 0
+        self._defense_etf_seen: set[tuple[str, str]] = set()
         # 盘中成交计数（只在开关打开时进 metrics）：exit_fills = 盘中成交的卖出
         # 笔数；gap_fills = 开盘就越过止损/止盈线、按 open 成交的笔数；
         # tp_fills = 盘中止盈成交笔数（含跳空高开）。
@@ -969,6 +998,11 @@ class BacktestEngine:
         self.cost_stamp_duty = 0.0
         # 同理：加权成交计数也是「本轮」的读数，复跑同一实例时不能累加。
         self.weighted_buys = 0
+        # 防御档 ETF 放宽线的读数同样按轮次重置：allowed 的去重集合必须一起
+        # 清空，否则第二轮里同一 (代码, 日期) 会被当成「已经计过」而漏计。
+        self.defense_etf_allowed = 0
+        self.defense_etf_fills = 0
+        self._defense_etf_seen.clear()
         self._update_progress(0, "预取K线数据...")
 
         from backend.engine.qbot_strategies import prefetch_bars
@@ -1114,7 +1148,11 @@ class BacktestEngine:
                                   position_scale=order.get("position_scale", 1.0),
                                   # 波动率权重同样按决策日算好再带过来；缺失按
                                   # 1.0，旧队列的成交口径不受影响。
-                                  risk_weight=order.get("risk_weight", 1.0))
+                                  risk_weight=order.get("risk_weight", 1.0),
+                                  # 防御档放宽线的成交标记：只有被放宽线放行的
+                                  # 委托才带；旧队列没有这个键 → False，成交
+                                  # 计数口径不变。
+                                  defense_etf=bool(order.get("defense_etf")))
             else:
                 # 买入错过开盘就作废：信号已经隔了一天，不该再追。
                 self.skipped_no_price += 1
@@ -1234,6 +1272,9 @@ class BacktestEngine:
         if occupied < self.max_stocks:
             pending_sell_codes = {o["code"] for o in self.pending_sells}
             scores = []
+            # 当天按放宽线进队的代码（只在「防御档 ETF 买入线」生效时非空）。
+            # 默认路径恒为空集合，入队时一个键都不加。
+            relaxed_codes: set[str] = set()
             # 补位候选池（只在 target_invested 打开时收集）：没过 0.6 线、但
             # score >= floor 的那批。关闭时它保持空列表，打分循环里一次判断都
             # 不多做 —— 默认路径不为补位付任何收集/排序成本。元素与 scores 同形
@@ -1277,6 +1318,11 @@ class BacktestEngine:
                     score = compose_score(result.get("signals", []), self.factor_weights)
                 else:
                     score = result.get("score", 0.5)
+                # 逐候选买入线（默认恒为 buy_score_threshold）：只有「开关开 +
+                # 决策日防御档 + 宽基/策略 ETF」三者同时成立时才降到
+                # defense_etf_min_score。必须在这个位置判 —— 低于买入线的候选
+                # 根本进不了 scores，闸门阶段已经看不到它们了。
+                cand_threshold = self._candidate_threshold(code, date_str)
                 # top_score 口径 = 当天所有可评标的里的最高排名分（不论是否过线）。
                 # 这样 passed=0 时还能看出「离买入线多近」：0.59 说明是阈值问题，
                 # 若只统计过线的候选，这条信息就没了（永远是 None）。
@@ -1285,12 +1331,22 @@ class BacktestEngine:
                 if self.record_candidates:
                     if cand_top_score is None or score > cand_top_score:
                         cand_top_score = score
-                    if (score < self.buy_score_threshold
+                    if (score < cand_threshold
                             and (cand_top_unbuyable is None
                                  or score > cand_top_unbuyable)):
                         cand_top_unbuyable = score
-                if score >= self.buy_score_threshold:
+                if score >= cand_threshold:
                     scores.append((code, score, result))
+                    if score < self.buy_score_threshold:
+                        # 严格按旧线会被拒、靠放宽线才进来的那一批才算「放行」：
+                        # 0.65 的宽基 ETF 本来就能买，计进来只会虚增 allowed。
+                        # allowed 按 (代码, 日期) 去重 —— 同一天同一标的只算
+                        # 一次（补位池等路径可能重复看到同一只）。
+                        relaxed_codes.add(code)
+                        seen_key = (code, date_str)
+                        if seen_key not in self._defense_etf_seen:
+                            self._defense_etf_seen.add(seen_key)
+                            self.defense_etf_allowed += 1
                 elif (self.target_invested is not None
                       and score >= self.topup_floor):
                     # 补位池只收「够得着下限」的候选：floor 以下的票即使补位
@@ -1409,6 +1465,11 @@ class BacktestEngine:
                     # 都是 1.0，这个数保持 0，读数才说明「加权确实发生了」。
                     if weight != 1.0:
                         self.weighted_buys += 1
+                if code in relaxed_codes:
+                    # 仅放宽路径才加这个键：默认队列的键集（code/score/
+                    # eval_result/eval_date/position_scale）与旧结果逐字节一致。
+                    # 成交时 _execute_buy 靠它把「真正成交的放宽笔数」数出来。
+                    order["defense_etf"] = True
                 self.pending_buys.append(order)
 
         if self.record_candidates:
@@ -1899,6 +1960,35 @@ class BacktestEngine:
             return False
         return itype in _DEFENSE_ETF_TYPES
 
+    def _candidate_threshold(self, code: str, date_str: str) -> float:
+        """该候选当天的买入线（默认恒为 `buy_score_threshold`）。
+
+        只有三个条件同时成立才降到 `defense_etf_min_score`：开关不是 None、
+        **决策日**（date_str，不是成交日）档位是「防御」、候选是宽基/策略 ETF。
+        任何一个不成立 —— 包括档位取不到（None）、返回格式异常、分类器抛异常
+        —— 都回落到原买入线：一个读到坏数据的阈值只该让回测「少放松」，绝不该
+        改变既有选股结果。
+
+        为什么必须在收集候选时判、不能只改 `_apply_market_regime_gate`：候选
+        过滤发生在打分循环里（`score < 买入线` 的候选压根不进 scores），闸门
+        运行时它们早已不在 picks 里，看不见也就改不了。
+
+        默认路径的成本：开关为 None 时第一行就返回，`regime_as_of` 一次都不问、
+        `_classify_etf` 一次都不碰 —— 关闭时选股与改动前逐字节一致。开启后档位
+        走 `_regime_as_of_day` 的按日缓存，一天最多问一次，与闸门共用缓存。
+
+        `defense_etf_min_score` 高于 `buy_score_threshold` 时这条是更严的线
+        （语义仍成立：防御档 ETF 要更高分才买），不会被计成「放宽放行」。
+        """
+        if self.defense_etf_min_score is None:
+            return self.buy_score_threshold
+        regime = self._regime_as_of_day(date_str)
+        if not isinstance(regime, dict) or regime.get("regime") != "防御":
+            return self.buy_score_threshold
+        if not self._defense_etf_allowed(code):
+            return self.buy_score_threshold
+        return self.defense_etf_min_score
+
     def _apply_market_regime_gate(self, picks: list[tuple], regime: dict,
                                   date_str: str) -> tuple[list[tuple], dict[str, float]]:
         """对**已经选出**的 picks 做防御档拦截 / 全档位仓位打折。
@@ -1958,6 +2048,23 @@ class BacktestEngine:
         if not self.regime_position_scale:
             metrics["position_scale_disabled"] = True
         return metrics
+
+    def _defense_etf_metrics(self) -> dict:
+        """防御档 ETF 放宽线的可观测快照（只有开关打开时才进 metrics）。
+
+        键与顺序固定：enabled / min_score / allowed / fills。
+        allowed 是「被放宽线放行的候选次数」（严格按旧线会被拒、靠放宽才过线的
+        那批，按 (代码, 日期) 去重），fills 是其中真正成交的买入笔数。它回答的
+        是「这个开关到底多买了几笔」，而不是「防御档买了几只 ETF」—— 本来就能
+        过 0.60 的候选不进这两个数。allowed 明显大于 fills 时，问题不在买入线，
+        而在额度/仓位/现金（lot_size_skips / cash_skips 能看到细分）。
+        """
+        return {
+            "enabled": True,
+            "min_score": self.defense_etf_min_score,
+            "allowed": int(self.defense_etf_allowed),
+            "fills": int(self.defense_etf_fills),
+        }
 
     # ── 波动率倒数加权（只有 position_sizing="inverse_vol" 时才会被调用）──
     def _realized_vol(self, code: str, date_str: str, lookback: int) -> float | None:
@@ -2084,7 +2191,8 @@ class BacktestEngine:
                      eval_date: str | None = None,
                      position_scale: float = 1.0,
                      *,
-                     risk_weight: float = 1.0):
+                     risk_weight: float = 1.0,
+                     defense_etf: bool = False):
         total_assets = self.cash
         for pos in self.positions.values():
             total_assets += pos.get("current_price", pos["cost_price"]) * pos["quantity"]
@@ -2179,6 +2287,11 @@ class BacktestEngine:
         # 不该算成「按档位减仓成交」。1.0（进攻档/闸门关闭）永远不计。
         if position_scale != 1.0:
             self.scaled_buys += 1
+        # 防御档放宽线的真实成交笔数：只有走到这里的买单才算（上面「取不到价 /
+        # 买不起一手 / 现金不足」都在半路 return 了，那些不该算成交）。按 order
+        # 上的标记区分，不按成交日重判档位 —— 成交日是 D+1，档位可能已经变了。
+        if defense_etf:
+            self.defense_etf_fills += 1
 
     def _close_all_positions(self, date_str: str, reason: str = "回测结束平仓"):
         """按 date_str 收盘价平掉全部持仓，并回写当日 NAV。
@@ -2270,7 +2383,9 @@ class BacktestEngine:
 
         判定分两步，都用**当日 as_of** 重新评分（不是入场分，也不是最近缓存）：
         1. 全池扫一遍（跳过已持仓、非 6 位代码、evaluable=False），取最高分，
-           并且它必须过买入线 —— 否则「买进来也不会买」的票没资格换仓；
+           并且它必须过**当天该候选的买入线**（`_candidate_threshold`：防御档
+           宽基/策略 ETF 开关生效时是放宽后的线）—— 否则「买进来也不会买」的
+           票没资格换仓；
         2. 每个持仓当日重评分，取最弱（平票按代码升序，保持与选股同一全序）。
         差值 >= replace_weakest_gap 才排队卖出。
 
@@ -2289,7 +2404,10 @@ class BacktestEngine:
             if not result.get("evaluable", True):
                 continue
             score = self._score_of(result)
-            if score < self.buy_score_threshold:
+            # 换仓资格线必须与选股用同一条逐候选阈值：否则防御档 ETF 可能
+            # 「选股时够格、换仓时却嫌它不够格」，两条路径对同一只标的给出
+            # 相反的判断。这里不计 allowed —— 它只是换仓资格，不是候选入队。
+            if score < self._candidate_threshold(code, date_str):
                 continue
             if (best is None or score > best[1]
                     or (score == best[1] and code < best[0])):
@@ -2572,6 +2690,12 @@ class BacktestEngine:
         # error / 空曲线路径：跑失败了也得看出闸门到底开没开、错了几次。
         if self.market_regime and "market_regime" not in metrics:
             metrics["market_regime"] = self._market_regime_metrics()
+        # 防御档 ETF 放宽线：与 market_regime 同一兜底口径 —— done 路径已在
+        # _calc_metrics 里挂过（"not in" 防重），error/空 metrics 分支在这里补，
+        # 保证「开了开关就一定看得到读数」，而不是只在成功回测里可见。
+        if (self.defense_etf_min_score is not None
+                and "defense_etf" not in metrics):
+            metrics["defense_etf"] = self._defense_etf_metrics()
         # 盘中成交模型：同样只在开关打开时回显。done 路径已由 `_calc_metrics`
         # 挂过，这里兜底 error / 空曲线路径 —— 跑失败了也得能看出开关开没开，
         # 以及到底有几笔是按盘中口径成交的。关闭时不加键（精确键表断言）。
@@ -2773,6 +2897,10 @@ class BacktestEngine:
         # metrics 的键表与数值逐字节不变。
         if self.market_regime:
             metrics["market_regime"] = self._market_regime_metrics()
+        # 防御档 ETF 放宽线：同样只在开关打开时加键。关闭时选股路径连档位都
+        # 不问，这里也不挂全零结构（既有 metrics 的键表逐字节不变）。
+        if self.defense_etf_min_score is not None:
+            metrics["defense_etf"] = self._defense_etf_metrics()
         # 盘中成交模型：同样只在开关打开时加键。关闭时 orders 里一笔「（盘中）」
         # 都不会有、计数器恒为 0，这里再挂一个全零结构只会污染既有 metrics 键表
         # （若干测试对精确键表断言）。

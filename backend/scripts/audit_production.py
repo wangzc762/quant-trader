@@ -1,0 +1,753 @@
+"""生产体检（只读）：一条命令回答「今天到底能不能买」。
+
+为什么要有这个脚本
+------------------
+第 7 轮解读发现：过去 17 个有档位记录的交易日，按现行规则**一个买点都产生
+不了** —— 防御档只放行宽基/策略 ETF，而宽基从未进过前 15；即便进了，1,179
+元预算也只买得起股价 <=11.79 的票。这个结论当时是靠人肉翻 5 个临时脚本拼
+出来的，下次行情变化还得再翻一遍。这里把同一组问题固化成一条命令：
+
+    python -m backend.scripts.audit_production --days 30
+    python -m backend.scripts.audit_production --days 30 --json
+
+设计约束
+--------
+- **只读**：只 ``find`` / ``aggregate``，不写库、不下单、不发邮件；
+- **零业务 import**：模块顶层只有标准库。``backend.db`` / ``backend.engine.*``
+  / ``backend.mysql_db`` 都在真正取数时才 import —— 没有 Mongo 的机器上也
+  能 ``import backend.scripts.audit_production`` 并跑纯函数单测；
+- **不算收益率**：所有金额一律「元」、两位小数；不混百分比。回撤字段来自
+  market_regime，已经是百分数（16.06 表示 16.06%），字段名带 ``_pct``。
+
+退出码
+------
+0 = 全绿；1 = 有 warning；2 = 参数错误 / 连不上库 / 取数失败。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from datetime import date, datetime, time, timedelta
+from typing import Any, Mapping
+
+DEFAULT_MAX_POSITION_PCT = 0.20
+DEFAULT_SLOTS = 5
+
+# 报告里用到的档位名，顺序即展示顺序。
+REGIME_NAMES = ("进攻", "中性", "防御")
+REGIME_UNKNOWN = "未知"
+DEFENSE = "防御"
+
+# 防御档放行的 ETF 类型前缀（与 screener._DEFENSE_ETF_TYPES 同源）。
+DEFENSE_ETF_PREFIXES = ("etf_broad", "etf_strategy")
+
+
+# ── 基础数值工具（纯函数，不碰库）──────────────────────────────────────────
+
+def _num(value: Any) -> float | None:
+    """把 JSON/BSON 里的数字转成有限 float；bool、字符串、NaN 一律当「没有」。
+
+    为什么不接受字符串：``screening_results`` 里的 price / score 是落库时的
+    数值字段，出现字符串说明数据已经坏了。审计工具若悄悄 ``float("12.3")``，
+    坏数据就会被洗成正常读数 —— 「看起来一切正常」正是它要防的事。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    return None
+
+
+def _round2(value: float) -> float:
+    """四舍五入到分（两位小数），避免 ``round(2.675, 2) == 2.67`` 的二进制坑。"""
+    scaled = float(value) * 100.0
+    if scaled >= 0:
+        rounded = math.floor(scaled + 0.5 + 1e-9)
+    else:
+        rounded = math.ceil(scaled - 0.5 - 1e-9)
+    return rounded / 100.0
+
+
+def _money(value: Any) -> float:
+    """金额口径：非数字按 0.00 处理。"""
+    number = _num(value)
+    return _round2(number) if number is not None else 0.0
+
+
+def _parse_date(value: Any) -> date | None:
+    """把 date/datetime/'YYYY-MM-DD...' 统一成 ``date``；解析不出来返回 None。
+
+    只取前 10 个字符：screener 的 ``date`` 是 ISO 日期，历史文档里也出现过
+    ``"2026-11-16 00:00:00"``，用 ``fromisoformat`` 整串解析会直接失败。
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        head = value.strip()[:10]
+        try:
+            return date.fromisoformat(head)
+        except ValueError:
+            return None
+    return None
+
+
+def _doc_date(doc: Mapping[str, Any]) -> str | None:
+    """文档日期：优先 ``date`` 字段，缺失时退回 ``screened_at``。"""
+    for key in ("date", "screened_at"):
+        parsed = _parse_date(doc.get(key))
+        if parsed is not None:
+            return parsed.isoformat()
+    return None
+
+
+def _text(value: Any) -> str | None:
+    """非空字符串才算「有值」；空白串按缺失处理。"""
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    return None
+
+
+def _is_defense_etf(candidate: Mapping[str, Any]) -> bool:
+    """宽基/策略 ETF：``instrument_type`` 以 etf_broad / etf_strategy 开头。"""
+    itype = candidate.get("instrument_type")
+    if not isinstance(itype, str):
+        return False
+    return itype.strip().startswith(DEFENSE_ETF_PREFIXES)
+
+
+def _tech_score(candidate: Mapping[str, Any]) -> float | None:
+    """技术分：``qbot_strategy_score``，bool/字符串/NaN 都不算分。"""
+    return _num(candidate.get("qbot_strategy_score"))
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    number = _num(value)
+    if number is None:
+        return default
+    return int(number)
+
+
+# ── 公开 API：预算与一手成本 ────────────────────────────────────────────────
+
+def slot_budget(total_assets: float,
+                max_position_pct: float = DEFAULT_MAX_POSITION_PCT) -> float:
+    """单笔预算（元，两位小数）。
+
+    与风控同口径：总资产 × 单标的上限。总资产是「可用现金 + 持仓市值」，
+    不是 ``total_investment``（净投入）—— 后者会把仓位上限算得随盈亏漂移。
+    非正输入返回 0.0（负预算没有意义，CLI 那一层也会先拦掉）。
+    """
+    assets = _num(total_assets)
+    pct = _num(max_position_pct)
+    if assets is None or pct is None or assets <= 0 or pct <= 0:
+        return 0.0
+    return _round2(assets * pct)
+
+
+def max_affordable_price(budget: float, lot: int = 100) -> float:
+    """一手买得起的价格上限（两位小数）。
+
+    ``budget / lot`` 四舍五入到分。注意这是「展示上限」：恰好等于这个价格时
+    一手成本可能比预算多几分钱，真正的判定始终是 ``candidate_lot_cost <= budget``。
+    """
+    amount = _num(budget)
+    lots = _as_int(lot, default=0)
+    if amount is None or amount <= 0 or lots <= 0:
+        return 0.0
+    return _round2(amount / lots)
+
+
+def candidate_lot_cost(candidate: dict, lot: int = 100) -> float | None:
+    """候选一手成本；price 缺失/非法/<=0 → None。
+
+    返回 None 与返回 0 是两件事：None 表示「这只票没法判断」，0 会被当成
+    「免费」，进而错误地算进「买得起」。所以坏价格一律 None。
+    """
+    if not isinstance(candidate, Mapping):
+        return None
+    price = _num(candidate.get("price"))
+    lots = _as_int(lot, default=0)
+    if price is None or price <= 0 or lots <= 0:
+        return None
+    cost = price * lots
+    if not math.isfinite(cost):
+        return None
+    return _round2(cost)
+
+
+# ── 公开 API：筛选可执行性 ──────────────────────────────────────────────────
+
+def summarize_screening(docs: list[dict], *, budget: float, buy_line: float = 0.60,
+                        defense_line: float = 0.45, lot: int = 100) -> dict:
+    """把 screening_results 文档总结成可执行性统计。
+
+    返回：
+    {
+      "days": int,                       # candidates 为列表的文档数
+      "with_regime": int,                # summary.regime 非空的文档数
+      "regime_counts": {"进攻": n, "中性": n, "防御": n, "未知": n},
+      "affordable_days": int,            # 至少 1 只一手买得起的文档数
+      "zero_affordable_days": int,
+      "passing_days": int,               # 至少 1 只 tech>=buy_line
+      "executable_now": int,             # 非防御 + tech>=buy_line + 买得起
+      "executable_affordability_only": int,   # 忽略档位，只看 tech+买得起
+      "executable_defense_etf": int,     # 现状 或（防御 + 宽基/策略ETF +
+                                         #   tech>=defense_line + 买得起）
+      "last_date": str | None,
+      "per_day": [ {...}, ... ]          # 每天一行，见下
+    }
+
+    per_day 的每行：{"date","regime","n","affordable","passing","broad",
+                     "executable_now","executable_affordability_only",
+                     "executable_defense_etf"}
+
+    ── 「可执行日」的统计口径（务必按这三档读，不要混用）──────────────────
+    1. executable_now（现状）：regime 存在且不是「防御」，并且当天至少一只
+       候选 tech >= buy_line 且一手成本 <= budget。它回答「按现行规则，今天
+       真的下得了单吗」。
+    2. executable_affordability_only（只看钱）：在 1 的基础上去掉档位这一层，
+       只问「tech 过线且一手买得起」。它把「规则拦住了」和「钱不够」两种 0
+       拆开 —— 两者是同一天可能同时成立的两道锁，但绝不能当成同一个数。
+    3. executable_defense_etf（防御放宽）：在 1 的基础上，允许「防御」档买
+       etf_broad / etf_strategy，条件是 tech >= defense_line（比 buy_line 松）
+       且一手买得起。它回答「如果只给宽基/策略 ETF 开口子，能救回几天」。
+       防御日不会同时出现在 1 和 3 里（1 在防御日必为 0）。
+
+    口径边界（别人最容易读错的地方）：
+    - 三个数都是「天」不是「只」：一天有 10 只可执行也只记 1 天。per_day 里
+      同名字段是 0/1 标记，逐日求和恰好等于顶层计数。
+    - regime 缺失/为 None 的文档计入 days、affordable/passing/zero 等计数，
+      但不计入 with_regime；三个 executable 一律记 0 —— 「没记录档位」不等于
+      「档位允许」。
+    - 「未知」档位（regime 字段存在但不是进攻/中性/防御）按非防御处理，与
+      market_regime 在数据不足时返回 allow_buy=True 的降级口径一致。
+    - 买得起 = candidate_lot_cost(price, lot) <= budget（含等号，按四舍五入到
+      分的一手成本比较）；tech 取 qbot_strategy_score，bool/字符串/NaN 不算分。
+    - passing 只看 tech >= buy_line，不看买得起；affordable 只看成本，不看
+      tech；两者都满足才可能进入 executable_*。
+    - candidates 字段是列表的文档都算一天，哪怕列表是空的 —— 「0 候选」本身就是
+      最严重的不可执行，不能从报表里消失。
+    """
+    budget_value = _num(budget)
+    budget_value = budget_value if budget_value is not None else 0.0
+    buy_value = _num(buy_line)
+    defense_value = _num(defense_line)
+    buy_value = 0.60 if buy_value is None else buy_value
+    defense_value = 0.45 if defense_value is None else defense_value
+    lots = _as_int(lot, default=100)
+    if lots <= 0:
+        lots = 100
+
+    regime_counts = {name: 0 for name in REGIME_NAMES}
+    regime_counts[REGIME_UNKNOWN] = 0
+
+    days = 0
+    with_regime = 0
+    affordable_days = 0
+    zero_affordable_days = 0
+    passing_days = 0
+    executable_now = 0
+    executable_affordability_only = 0
+    executable_defense_etf = 0
+    last_date: str | None = None
+    per_day: list[dict] = []
+
+    for doc in docs or []:
+        if not isinstance(doc, Mapping):
+            continue
+        candidates = doc.get("candidates")
+        if not isinstance(candidates, list):
+            continue                      # 不是选股文档（或字段损坏），不冒充一天
+
+        days += 1
+        summary = doc.get("summary")
+        summary = summary if isinstance(summary, Mapping) else {}
+        regime = _text(summary.get("regime"))
+        if regime is not None:
+            with_regime += 1
+            regime_counts[regime if regime in REGIME_NAMES else REGIME_UNKNOWN] += 1
+        else:
+            regime_counts[REGIME_UNKNOWN] += 1
+
+        n = affordable = passing = broad = 0
+        tech_affordable = False
+        defense_etf_pass = False
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            n += 1
+            cost = candidate_lot_cost(dict(candidate), lots)
+            can_afford = cost is not None and cost <= budget_value
+            tech = _tech_score(candidate)
+            tech_pass = tech is not None and tech >= buy_value
+            is_broad = _is_defense_etf(candidate)
+
+            if can_afford:
+                affordable += 1
+            if tech_pass:
+                passing += 1
+            if is_broad:
+                broad += 1
+            if tech_pass and can_afford:
+                tech_affordable = True
+            if (regime == DEFENSE and is_broad and can_afford
+                    and tech is not None and tech >= defense_value):
+                defense_etf_pass = True
+
+        if affordable > 0:
+            affordable_days += 1
+        else:
+            zero_affordable_days += 1
+        if passing > 0:
+            passing_days += 1
+
+        # regime 为 None 时三个 executable 都是 0（见上面的口径边界）。
+        day_affordability_only = int(tech_affordable and regime is not None)
+        day_now = int(day_affordability_only and regime != DEFENSE)
+        day_defense = int(day_now or (regime == DEFENSE and defense_etf_pass))
+        executable_affordability_only += day_affordability_only
+        executable_now += day_now
+        executable_defense_etf += day_defense
+
+        day_date = _doc_date(doc)
+        if day_date is not None and (last_date is None or day_date > last_date):
+            last_date = day_date
+        per_day.append({
+            "date": day_date,
+            "regime": regime,
+            "n": n,
+            "affordable": affordable,
+            "passing": passing,
+            "broad": broad,
+            "executable_now": day_now,
+            "executable_affordability_only": day_affordability_only,
+            "executable_defense_etf": day_defense,
+        })
+
+    # 按日期升序；没有日期的排最后并保持输入顺序（sort 是稳定的）。
+    per_day.sort(key=lambda row: (row["date"] is None, row["date"] or ""))
+
+    return {
+        "days": days,
+        "with_regime": with_regime,
+        "regime_counts": regime_counts,
+        "affordable_days": affordable_days,
+        "zero_affordable_days": zero_affordable_days,
+        "passing_days": passing_days,
+        "executable_now": executable_now,
+        "executable_affordability_only": executable_affordability_only,
+        "executable_defense_etf": executable_defense_etf,
+        "last_date": last_date,
+        "per_day": per_day,
+    }
+
+
+# ── 公开 API：报告组装 ─────────────────────────────────────────────────────
+
+def _count_codes(bars_codes: Any) -> int:
+    """``bars_codes`` 既可能是计数，也可能是代码序列；统一成只数。"""
+    if bars_codes is None:
+        return 0
+    if isinstance(bars_codes, bool):
+        return 0
+    if isinstance(bars_codes, int):
+        return max(0, bars_codes)
+    if isinstance(bars_codes, (str, bytes)):
+        return 0
+    try:
+        return max(0, len(list(bars_codes)))
+    except TypeError:
+        return 0
+
+
+def _holdings_rows(holdings: Any) -> list:
+    if isinstance(holdings, (list, tuple)):
+        return list(holdings)
+    return []
+
+
+def _holdings_count(holdings: Any) -> int:
+    if holdings is None or isinstance(holdings, bool):
+        return 0
+    if isinstance(holdings, int):
+        return max(0, holdings)
+    if isinstance(holdings, (list, tuple, set)):
+        return len(holdings)
+    return 0
+
+
+def _holdings_market_value(holdings: Any) -> float:
+    """持仓市值：优先 ``current_amount``，否则 ``count * current_price``。"""
+    total = 0.0
+    for row in _holdings_rows(holdings):
+        if not isinstance(row, Mapping):
+            continue
+        amount = _num(row.get("current_amount"))
+        if amount is None or amount <= 0:
+            shares = _num(row.get("count")) or 0.0
+            price = _num(row.get("current_price")) or 0.0
+            amount = shares * price
+        total += amount
+    return _round2(total)
+
+
+def _account_view(account: Any, holdings: Any) -> dict:
+    """账户块：净投入 / 可用现金 / 持仓市值 / 持仓只数（全部金额为元）。"""
+    acc = account if isinstance(account, Mapping) else {}
+    available_cash = _money(acc.get("available_cash"))
+    market_value = _num(acc.get("total_current_value"))
+    if market_value is None:
+        market_value = _num(acc.get("market_value"))
+    if market_value is None or (market_value <= 0 and _holdings_rows(holdings)):
+        market_value = _holdings_market_value(holdings)
+    return {
+        "total_investment": _money(acc.get("total_investment")),
+        "available_cash": available_cash,
+        "total_current_value": _round2(market_value or 0.0),
+        "holdings": _holdings_count(holdings),
+    }
+
+
+def _regime_view(regime: Any) -> dict:
+    data = regime if isinstance(regime, Mapping) else {}
+    allow = data.get("allow_buy")
+    return {
+        "regime": _text(data.get("regime")),
+        "allow_buy": None if allow is None else bool(allow),
+        "close": _num(data.get("close")),
+        "ma20": _num(data.get("ma20")),
+        "ma60": _num(data.get("ma60")),
+        "drawdown_pct": _num(data.get("drawdown_pct")),
+    }
+
+
+def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
+                 today, budget, **kwargs) -> dict:
+    """组装四块体检结果 + 顶层 warnings。
+
+    Args:
+        screening_docs: ``screening_results`` 文档列表（或等价 dict 列表）。
+        bars_newest: 日线库里最新的一根 K 线的日期（``str``/``date``）。
+        bars_codes: 日线覆盖的代码数（也接受代码序列，内部取长度）。
+        account: ``account_summary`` 行（含 total_investment / available_cash /
+            total_current_value）。
+        holdings: 持仓行列表（也接受一个整数只数）。
+        regime: ``market_regime.get_regime()`` 的返回值。
+        today: 审计日（``date`` 或 ISO 字符串）。
+        budget: 单笔预算（元）。
+        **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
+            ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
+            配置整包透传。
+
+    Returns:
+        {"bars": {...}, "screening": {...}, "account": {...}, "regime": {...},
+         "budget": float, "warnings": [str]}
+    """
+    stale_days = max(0, _as_int(kwargs.get("stale_days", 3), default=3))
+    buy_line = _num(kwargs.get("buy_line", 0.60))
+    defense_line = _num(kwargs.get("defense_line", 0.45))
+    buy_line = 0.60 if buy_line is None else buy_line
+    defense_line = 0.45 if defense_line is None else defense_line
+    lot = _as_int(kwargs.get("lot", 100), default=100)
+    if lot <= 0:
+        lot = 100
+
+    today_date = _parse_date(today) or date.today()
+    newest_date = _parse_date(bars_newest)
+    fresh_days = (today_date - newest_date).days if newest_date is not None else None
+    if fresh_days is not None and fresh_days < 0:
+        fresh_days = 0                     # 时钟偏差：未来日期不报「负的过期天数」
+    stale = fresh_days is None or fresh_days > stale_days
+
+    warnings: list[str] = []
+    if newest_date is None:
+        warnings.append("日线日期缺失，无法判断新鲜度")
+    elif fresh_days is not None and fresh_days > stale_days:
+        warnings.append(f"日线过期 {fresh_days} 天")
+
+    screening = summarize_screening(
+        screening_docs, budget=budget, buy_line=buy_line,
+        defense_line=defense_line, lot=lot)
+    if screening["executable_now"] == 0:
+        # N 取「带 candidates 的文档数」而不是 --days：窗口里可能只有 17 天有
+        # 选股记录，说「最近 30 天」会把没数据的 13 天也算成没买点。
+        warnings.append(f"最近 {screening['days']} 天没有可执行买点")
+
+    account_block = _account_view(account, holdings)
+    if account_block["holdings"] == 0 and account_block["available_cash"] > 0:
+        warnings.append("空仓")
+
+    return {
+        "bars": {
+            "newest": newest_date.isoformat() if newest_date else None,
+            "codes": _count_codes(bars_codes),
+            "fresh_days": fresh_days,
+            "stale": bool(stale),
+        },
+        "screening": screening,
+        "account": account_block,
+        "regime": _regime_view(regime),
+        # 报表要能自我解释：不给预算，format_report 就只能看见「可执行 0 天」，
+        # 看不见「因为每手 1,179 元买不起」这一半原因。
+        "budget": _money(budget),
+        "warnings": warnings,
+    }
+
+
+# ── 公开 API：文本报表 ─────────────────────────────────────────────────────
+
+LINE_WIDTH = 100
+_HEADER = "=" * 70
+_DIVIDER = "-" * 70
+
+
+def _fmt(value: Any, digits: int = 2) -> str:
+    number = _num(value)
+    if number is None:
+        return "-"
+    return f"{number:.{digits}f}"
+
+
+def _fmt_int(value: Any) -> str:
+    number = _num(value)
+    return "-" if number is None else str(int(number))
+
+
+def format_report(report: dict) -> str:
+    """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
+
+    只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    bars = data.get("bars") if isinstance(data.get("bars"), Mapping) else {}
+    screening = data.get("screening") if isinstance(data.get("screening"), Mapping) else {}
+    account = data.get("account") if isinstance(data.get("account"), Mapping) else {}
+    regime = data.get("regime") if isinstance(data.get("regime"), Mapping) else {}
+    counts = screening.get("regime_counts")
+    counts = counts if isinstance(counts, Mapping) else {}
+    warnings = data.get("warnings")
+    warnings = [str(w) for w in warnings] if isinstance(warnings, (list, tuple)) else []
+
+    newest = bars.get("newest") or "-"
+    fresh_days = bars.get("fresh_days")
+    bars_state = "过期" if bars.get("stale") else "正常"
+    screening_days = _fmt_int(screening.get("days"))
+
+    lines = [
+        _HEADER,
+        "生产体检报告",
+        _HEADER,
+        (f"日线      最新 {newest}  新鲜度 {_fmt_int(fresh_days)} 天  "
+         f"覆盖 {_fmt_int(bars.get('codes'))} 只  {bars_state}"),
+        (f"筛选      最近 {screening_days} 天  有档位 {_fmt_int(screening.get('with_regime'))} 天  "
+         f"最新 {screening.get('last_date') or '-'}"),
+        (f"档位分布  进攻 {_fmt_int(counts.get('进攻', 0))}  "
+         f"中性 {_fmt_int(counts.get('中性', 0))}  "
+         f"防御 {_fmt_int(counts.get('防御', 0))}  "
+         f"未知 {_fmt_int(counts.get('未知', 0))}"),
+        (f"可执行    现状 {_fmt_int(screening.get('executable_now'))} 天  "
+         f"只看买得起 {_fmt_int(screening.get('executable_affordability_only'))} 天  "
+         f"防御放宽宽基 {_fmt_int(screening.get('executable_defense_etf'))} 天"),
+        (f"账户      净投入 {_fmt(account.get('total_investment'))} 元  "
+         f"可用 {_fmt(account.get('available_cash'))} 元  "
+         f"市值 {_fmt(account.get('total_current_value'))} 元  "
+         f"持仓 {_fmt_int(account.get('holdings'))} 只"),
+        (f"大盘      {regime.get('regime') or '-'}  "
+         f"allow_buy={regime.get('allow_buy')}  "
+         f"收盘 {_fmt(regime.get('close'))}  "
+         f"MA20 {_fmt(regime.get('ma20'))}  "
+         f"MA60 {_fmt(regime.get('ma60'))}  "
+         f"回撤 {_fmt(regime.get('drawdown_pct'))}%"),
+        f"单笔预算  {_fmt(data.get('budget'))} 元",
+        _DIVIDER,
+    ]
+
+    if warnings:
+        lines.append(f"告警      {len(warnings)} 条")
+        lines.extend(f"  - {warning}" for warning in warnings)
+    else:
+        lines.append("告警      无")
+
+    lines.append(_DIVIDER)
+    lines.append("每日明细（末尾三列是 0/1 标记，逐日求和 = 上面的「天」数）")
+    lines.append("日期        档位  候选  买得起  过线  宽基  现状  只看钱  防御放宽")
+    rows = screening.get("per_day")
+    rows = rows if isinstance(rows, (list, tuple)) else []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        lines.append(
+            f"{str(row.get('date') or '-'):<10}  "
+            f"{str(row.get('regime') or '-'):<4}  "
+            f"{_fmt_int(row.get('n')):>4}  "
+            f"{_fmt_int(row.get('affordable')):>6}  "
+            f"{_fmt_int(row.get('passing')):>4}  "
+            f"{_fmt_int(row.get('broad')):>4}  "
+            f"{_fmt_int(row.get('executable_now')):>4}  "
+            f"{_fmt_int(row.get('executable_affordability_only')):>6}  "
+            f"{_fmt_int(row.get('executable_defense_etf')):>8}")
+
+    # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
+    return "\n".join(line[:LINE_WIDTH] for line in lines)
+
+
+# ── 取数（惰性 import；单测一律打桩，绝不连库）──────────────────────────────
+
+def load_screening_docs(collection: str = "screening_results", days: int = 30,
+                        today: date | None = None) -> list[dict]:
+    """读最近 ``days`` 个自然日的 screening_results 文档（含今天）。
+
+    按 ``date`` 字符串查，同时给 ``screened_at`` 一个 naive datetime 下界兼容
+    历史文档；``date`` 缺失的老文档不在窗口内，本报表也不该猜。
+    """
+    from backend.db import get_db
+
+    db = get_db()
+    if db is None:
+        raise RuntimeError("MongoDB 不可用（get_db() 返回 None）")
+    end = today or date.today()
+    since = end - timedelta(days=max(1, int(days)) - 1)
+    query = {"$or": [
+        {"date": {"$gte": since.isoformat()}},
+        {"screened_at": {"$gte": datetime.combine(since, time.min)}},
+    ]}
+    projection = {"date": 1, "screened_at": 1, "summary": 1,
+                  "candidates": 1, "result_status": 1}
+    cursor = db[collection].find(query, projection).sort("date", 1)
+    return [doc for doc in cursor if isinstance(doc, dict)]
+
+
+def load_bars_state() -> tuple[str | None, int]:
+    """日线库的（最新日期，覆盖代码数）。"""
+    from backend.engine import bar_store
+
+    stats = bar_store.stats() or {}
+    if not stats.get("available"):
+        raise RuntimeError("日线库不可用（bar_store.stats() 返回 available=False）")
+    return stats.get("newest"), int(stats.get("codes") or 0)
+
+
+def load_account_state() -> tuple[dict, list[dict]]:
+    """实盘账户快照：(account_summary 行, holdings 行列表)。"""
+    from backend import mysql_db
+
+    summary = mysql_db.get_account_summary()
+    if summary is None:
+        raise RuntimeError("account_summary 为空（MySQL 不可用或未初始化）")
+    holdings = mysql_db.get_holdings(strict=True) or []
+    return summary, holdings
+
+
+def load_regime() -> dict:
+    """当前大盘档位（market_regime.get_regime()）。"""
+    from backend.engine.market_regime import get_regime
+
+    return get_regime() or {}
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.scripts.audit_production",
+        description="只读生产体检：日线新鲜度、筛选可执行性、账户与大盘档位。"
+                    "不写库、不下单、不发邮件。",
+        epilog="退出码：0 全绿 / 1 有告警 / 2 参数错误或取数失败。",
+    )
+    parser.add_argument("--days", type=int, default=30, metavar="N",
+                        help="回看最近 N 个自然日（默认 30，必须是正整数）")
+    parser.add_argument("--cash", type=float, default=None, metavar="AMOUNT",
+                        help="覆盖用于计算单笔预算的总资产（元）；缺省用"
+                             "账户的 可用现金+持仓市值")
+    parser.add_argument("--max-position-pct", type=float,
+                        default=DEFAULT_MAX_POSITION_PCT, metavar="PCT",
+                        help="单标的上限，占总数比例，(0,1]（默认 0.2）")
+    parser.add_argument("--buy-line", type=float, default=0.60, metavar="SCORE",
+                        help="买入线（默认 0.60）")
+    parser.add_argument("--defense-line", type=float, default=0.45, metavar="SCORE",
+                        help="防御档宽基/策略 ETF 的放宽线（默认 0.45）")
+    parser.add_argument("--stale-days", type=int, default=3, metavar="N",
+                        help="日线超过 N 天算过期（默认 3）")
+    parser.add_argument("--json", action="store_true",
+                        help="输出 JSON（sort_keys=True, indent=2）而不是文本报表")
+    parser.add_argument("--screening-collection", default="screening_results",
+                        metavar="NAME", help="筛选取数集合（默认 screening_results）")
+    return parser
+
+
+def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """语义校验。全部走 ``parser.error``（rc 2），不用 assert。"""
+    if args.days <= 0:
+        parser.error("--days 必须是正整数")
+    if args.cash is not None:
+        if not math.isfinite(args.cash) or args.cash < 0:
+            parser.error("--cash 必须是 >=0 的有限数")
+    for flag, value in (("--max-position-pct", args.max_position_pct),
+                        ("--buy-line", args.buy_line),
+                        ("--defense-line", args.defense_line)):
+        if not math.isfinite(value) or not (0.0 < value <= 1.0):
+            parser.error(f"{flag} 必须在 (0, 1] 之间")
+    if args.stale_days < 0:
+        parser.error("--stale-days 不能为负")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：返回退出码，不把 argparse 的 SystemExit 漏给调用方。"""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+        _validate_args(parser, args)
+    except SystemExit as exc:                  # --help(0) / parser.error(2)
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    today = date.today()
+    try:
+        screening_docs = load_screening_docs(
+            collection=args.screening_collection, days=args.days, today=today)
+        bars_newest, bars_codes = load_bars_state()
+        account, holdings = load_account_state()
+        regime = load_regime()
+    except Exception as exc:                   # noqa: BLE001 - 取数失败统一 rc 2
+        detail = str(exc).strip() or type(exc).__name__
+        print(f"审计失败: {detail}", file=sys.stderr)
+        return 2
+
+    account_block = _account_view(account, holdings)
+    if args.cash is not None:
+        total_assets = args.cash
+    else:
+        total_assets = (account_block["available_cash"]
+                        + account_block["total_current_value"])
+    budget = slot_budget(total_assets, args.max_position_pct)
+
+    report = build_report(
+        screening_docs=screening_docs,
+        bars_newest=bars_newest,
+        bars_codes=bars_codes,
+        account=account,
+        holdings=holdings,
+        regime=regime,
+        today=today,
+        budget=budget,
+        stale_days=args.stale_days,
+        buy_line=args.buy_line,
+        defense_line=args.defense_line,
+        lot=100,
+    )
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+    else:
+        print(format_report(report))
+    return 1 if report["warnings"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

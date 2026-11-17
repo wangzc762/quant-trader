@@ -492,6 +492,11 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             universe_rows=int(len(df)), gates=gates, skipped_gates=skipped_gates,
         ),
     )
+    # affordable_only 打开时，返回给调用方的 codes 也必须同步裁剪：scheduler.py
+    # 就是 `screened = run_screening(mode=mode)` 后直接拿 codes 去跑深度分析，
+    # 只过滤 doc 而不裁 codes，开关就只改了页面、照样分析买不起的票。
+    # 默认关闭时 affordable_filtered=0，codes 原样返回。
+    codes = _codes_after_affordable_filter(codes, result_doc)
     result_doc["buy_line"] = BUY_MIN
     result_doc["above_buy_line"] = above_buy_line
     result_doc["min_factor_coverage"] = MIN_FACTOR_COVERAGE
@@ -877,6 +882,153 @@ def _candidate_gap_fields(row) -> dict:
     }
 
 
+# ── 一手成本与「买得起」证据（summary / screening.affordable_only）──────────
+# 2026-11 生产账户总资产约 5,893 元、max_position_pct=0.20 → 单笔预算（= 单标
+# 总持仓上限）约 1,178 元，只有股价 ≤11.79 元的标的买得起 100 股。15 个候选里
+# 13 只一手买不起，summary["buyable_count"] 却仍报 2–4 只 —— 页面/日报在骗人。
+# 这里给每个候选补 lot_cost（一手成本）、给 summary 补买得起/买不起计数，并加
+# 一个默认关闭的 screening.affordable_only 开关（打开才剔除买不起的候选）。
+# 纯观测：不改分数/顺序/名额/金额；默认路径只多键，选股结果逐字节一致。
+
+def _lot_cost(price, lot_size: int = 100) -> Optional[float]:
+    """一手成本 = round(price × lot_size, 2)；价格非法/≤0/非有限值 → None。
+
+    lot_size 默认 100（A 股/场内 ETF 一手），与 `_money_rule_text` 的
+    「每手 lot_size」同口径；调用方传 `_get_lot_size()`。
+    """
+    value = _to_float(price)
+    if value is None or not math.isfinite(value) or value <= 0:
+        return None
+    try:
+        shares = int(lot_size)
+    except (TypeError, ValueError):
+        shares = 100
+    if shares <= 0:
+        shares = 100
+    raw = value * shares
+    if not math.isfinite(raw) or raw <= 0:
+        return None
+    return round(raw, 2)
+
+
+def _annotate_affordability(candidates, budget, lot_size: int = 100,
+                            *, drop_unaffordable: bool = False):
+    """纯函数：给候选补一手成本，统计买得起/买不起，按需剔除买不起的。
+
+    参数：
+    - candidates：候选 dict 列表（`_screening_doc_from_records` 的 records）；
+    - budget：本轮「单笔预算」= 单标总持仓上限（元），见 `_budget_per_slot`；
+    - lot_size：一手股数，默认 100；
+    - drop_unaffordable：`screening.affordable_only` 打开时为 True —— 返回的
+      list 只留买得起的，被剔除的只数记在 `affordable_filtered`。
+
+    返回 (candidates_after, stats)：
+    - candidates_after：新的 list[dict]，原 list / 原 dict 不被改动，每个 dict
+      末尾多一个 `lot_cost`；
+    - stats：`unaffordable_count` / `affordable_count` / `affordable_filtered`，
+      统计的是**返回的** candidates（剔除后 unaffordable_count 自然是 0）。
+
+    边界：
+    - price 非法（None/NaN/≤0）→ `lot_cost=None`：既不算买得起，也不算买不起；
+    - budget 读不到或 ≤0（账户上下文不可用）→ 无法判断：两个计数都是 0，且
+      绝不过滤 —— 账户读取失败不能把候选全剔掉；
+    - 一手成本严格大于预算才算买不起，恰好相等算买得起。
+    """
+    budget_value = _to_float(budget)
+    if budget_value is None or not math.isfinite(budget_value) or budget_value <= 0:
+        budget_value = None
+
+    annotated: list[dict] = []
+    for row in candidates or []:
+        item = dict(row)
+        item["lot_cost"] = _lot_cost(item.get("price"), lot_size)
+        annotated.append(item)
+
+    def _is_unaffordable(item: dict) -> bool:
+        cost = item.get("lot_cost")
+        return budget_value is not None and cost is not None and cost > budget_value
+
+    kept = annotated
+    filtered = 0
+    if drop_unaffordable and budget_value is not None:
+        kept = [it for it in annotated if not _is_unaffordable(it)]
+        filtered = len(annotated) - len(kept)
+    unaffordable_count = sum(1 for it in kept if _is_unaffordable(it))
+    affordable_count = sum(
+        1 for it in kept
+        if budget_value is not None and it.get("lot_cost") is not None
+        and it["lot_cost"] <= budget_value)
+    return kept, {
+        "unaffordable_count": int(unaffordable_count),
+        "affordable_count": int(affordable_count),
+        "affordable_filtered": int(filtered),
+    }
+
+
+def _budget_per_slot(ctx: Optional[AccountContext]) -> float:
+    """本轮「单笔预算」= 单标总持仓上限（元），与 `_allocate` 的 stock_cap 同源。
+
+    = 账户总资产 × max_position_pct（`_get_max_position_pct()`，与
+    `_attach_recommendations` 一样至少按 0.01 算）；打开
+    `screener_cap_includes_regime_scale` 时再乘 `_get_cap_scale()`，与
+    `_allocate` 的 cap_scale 完全同口径 —— 不另写一套预算算法。
+
+    账户上下文不可用（ctx.ok=False / 读不到总资产）→ 0.0：调用方据此把
+    「买不买得起」判为未知，绝不能把 0 当成「一只都买不起」。
+    """
+    if ctx is None or not getattr(ctx, "ok", False):
+        return 0.0
+    total_assets = _to_float(getattr(ctx, "total_assets", 0.0))
+    if total_assets is None or not math.isfinite(total_assets) or total_assets <= 0:
+        return 0.0
+    pct = _to_float(_get_max_position_pct())
+    if pct is None or not math.isfinite(pct):
+        pct = 0.2
+    cap = total_assets * max(pct, 0.01)
+    scale = _get_cap_scale()
+    if scale is not None:
+        scale_value = _to_float(scale)
+        if scale_value is None or not math.isfinite(scale_value):
+            scale_value = 1.0
+        cap *= max(scale_value, 0.0)
+    if not math.isfinite(cap) or cap <= 0:
+        return 0.0
+    return round(cap, 2)
+
+
+def _get_affordable_only() -> bool:
+    """`screening.affordable_only` 开关（默认 False）。
+
+    默认关闭：候选列表与改动前一致，只在 summary 里多写证据键。打开后才把
+    「一手成本 > 单笔预算」的候选从 candidates 里剔除，剔除只数写进
+    summary["affordable_filtered"]。兼容 YAML 字符串写法（"false"/"0" 是假，
+    见 `_config_bool`）。
+    """
+    try:
+        from backend.config import get_config
+        screening_cfg = (get_config() or {}).get("screening")
+        if not isinstance(screening_cfg, dict):
+            return False
+        return _config_bool(screening_cfg.get("affordable_only", False))
+    except Exception as e:
+        logger.warning("读取 affordable_only 失败，按关闭处理: %s", e)
+        return False
+
+
+def _codes_after_affordable_filter(codes: list[str], result_doc: dict) -> list[str]:
+    """按需把返回的 codes 裁到 doc 里剩下的候选；未过滤时原样返回。
+
+    `run_screening(..., return_result=False)` 返回的是 codes 而不是 doc，而
+    `scheduler.py` 正是拿这份 codes 去跑深度分析。affordable_only 打开时只过滤
+    doc 不裁 codes，开关就只改了页面、照样分析买不起的票。
+    """
+    summary = result_doc.get("summary") or {}
+    if not summary.get("affordable_filtered"):
+        return codes
+    return [r.get("code") for r in result_doc.get("candidates") or []
+            if r.get("code")]
+
+
 def _build_screening_doc(df, codes: list[str], mode: str = "sim",
                          ctx: Optional[AccountContext] = None,
                          deploy_cash_pct: Optional[float] = None,
@@ -942,17 +1094,33 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     - available_cash / total_recommend_amount / remaining_cash / usage_pct
       全部按生成时的账户上下文计算并落库（历史查询不得改写，见 get_latest_screening）；
     - ctx 提供时附 deploy_budget / budget_used_pct / snapshot=true。
+    - 每个候选补 `lot_cost`（一手成本）；summary 补 `unaffordable_count` /
+      `affordable_count` / `budget_per_slot` / `affordable_filtered`，并把
+      `buyable_count` 再扣掉买不起一手的只数（见 `_annotate_affordability`）。
+      `screening.affordable_only` 打开时买不起的候选在这里就被剔除。
     """
-    total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
-    avail = float(records[0].get("available_cash") or 0) if records else 0
-    if ctx is not None and getattr(ctx, "ok", False):
-        avail = round(getattr(ctx, "available_cash", 0.0) or 0.0, 2)
-    remaining = round(avail - total_recommend, 2)
     # 「可买」= 真能买（技术分过买入线 + 因子覆盖够）且仓位分得出钱。
     # 以前这里只数 can_buy（分到仓位就算「可买」），于是「0 只越过买入线」的
     # 日子里页面照样显示「15/15 只可买」—— 和真正可买的一天长得一样。
     for r in records:
         r["buyable"] = _row_buyable(r)
+    # 一手成本 / 买得起证据：lot_cost 落在每个候选 dict 末尾；买不起的只数从
+    # buyable_count 里扣掉。默认关闭 affordable_only 时只加键、不动候选；
+    # 打开时在这里就把买不起的剔掉，后面的金额/计数/候选都描述最终列表。
+    budget_per_slot = _budget_per_slot(ctx)
+    records, afford = _annotate_affordability(
+        records, budget_per_slot, lot_size=_get_lot_size(),
+        drop_unaffordable=_get_affordable_only())
+    affordable_filtered = afford["affordable_filtered"]
+    if affordable_filtered:
+        logger.info(
+            "选股：单笔预算 %.2f 元，%d 只候选一手买不起已剔除（剩余 %d 只）",
+            budget_per_slot, affordable_filtered, len(records))
+    total_recommend = sum(float(r.get("recommend_amount") or 0) for r in records)
+    avail = float(records[0].get("available_cash") or 0) if records else 0
+    if ctx is not None and getattr(ctx, "ok", False):
+        avail = round(getattr(ctx, "available_cash", 0.0) or 0.0, 2)
+    remaining = round(avail - total_recommend, 2)
     allocatable = [r for r in records if r.get("can_buy")]
     buyable = [r for r in records if r.get("buyable")]
     buy_count = len([r for r in allocatable if r.get("buyable")])
@@ -966,7 +1134,15 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
         "remaining_cash":         remaining,
         "usage_pct":              round(total_recommend / avail * 100, 2) if avail else 0,
         "buy_count":              buy_count,
-        "buyable_count":          len(buyable),
+        # 「可买」再扣一手买不起：必须在 *buyable 里* 扣，不能拿全体
+        # unaffordable_count 去减 —— 后者含本来就不 buyable 的候选，会把真
+        # 买得起的那些一起抹掉（2 只可买 + 13 只不可买且买不起 → 减成 0）。
+        # 预算未知（budget_per_slot<=0）或价格缺失时一律按「买得起」算，
+        # 与 `_annotate_affordability` 的「不知道该不该剔就绝不剔」同口径。
+        "buyable_count":          sum(
+            1 for r in buyable
+            if r.get("lot_cost") is None or budget_per_slot <= 0
+            or r["lot_cost"] <= budget_per_slot),
         "allocatable_count":      len(allocatable),
         "qbot_unevaluable":       qbot_unevaluable,
         "total_count":            len(records),
@@ -976,6 +1152,13 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
     # 「今天名额满了」在摘要里长得一模一样。单轮路径随后会用分配阶段算好的
     # 值覆盖这里（见 run_screening），零候选/降级路径就靠这一份兜底。
     _apply_slots_summary(summary, ctx=ctx)
+    # 一手成本/买得起证据：追加在既有键（含 slots）之后，关闭 affordable_only
+    # 时既有键的位置/顺序一个都不动。buyable_count 已在上面扣掉买不起的只数
+    # （生产 15 只候选里有 13 只买不起一手，原来的 2–4 只是假的可买）。
+    summary["unaffordable_count"] = afford["unaffordable_count"]
+    summary["affordable_count"] = afford["affordable_count"]
+    summary["budget_per_slot"] = budget_per_slot
+    summary["affordable_filtered"] = affordable_filtered
     if qbot_unevaluable:
         logger.warning(
             "选股：%d 只候选因K线数据不足（data_gap）被排除，本轮不参与推荐",
@@ -990,11 +1173,14 @@ def _screening_doc_from_records(records: list[dict], codes: list[str], mode: str
         summary["deploy_budget"] = budget
         summary["budget_used_pct"] = round(total_recommend / budget * 100, 2) if budget else 0
         summary["total_assets_snapshot"] = round(getattr(ctx, "total_assets", 0.0) or 0.0, 2)
+    # 过滤开关打开时 total 必须等于剩下的候选数，否则页面又会出现「15 只候选 /
+    # 2 条记录」；默认路径 len(records) == len(codes)，保持原值不动。
+    total = len(records) if affordable_filtered else len(codes)
     doc = {
         "screened_at": datetime.now(),
         "date":        date.today().isoformat(),
         "mode":        mode,
-        "total":       len(codes),
+        "total":       total,
         "candidates":  _clean_value(records),
         "summary":     summary,
     }
