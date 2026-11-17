@@ -10624,3 +10624,47 @@ Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m0000
   `^(FAIL|ERROR):` 0 行、rc=0**。基线 6026 → 6152 = 新增 126 例，与四个新模块的用例数一致。
 - 又一条同型教训（第四类「容器红」）：**新增 warning 会踩到既有 `assertNoLogs`**。
   以后在热路径加 warning 前，先在仓库里搜 `assertNoLogs` 看有没有同行约定。
+
+### 33.1 第 33 轮 test：三件改动端到端复核（11 项全过）
+
+**跑法**：`data/r33_verify.py` 在 `quant-scheduler` 里跑（只读 Mongo/配置，不写库）。
+
+| 检查 | 结果 |
+|---|---|
+| 环境限额 | `{'token_limit': 600000, 'call_limit': 0}` |
+| 今日已用 | `{'tokens': 2570600, 'calls': 5, 'unavailable': False}` |
+| p90 估算 / adaptive / static / explicit 预留 | **572,721 / 572,721 / 120,000 / 500,000** |
+| 按 p90 还能跑 | **0** |
+| 日报预算行 | `深度分析预算：已用 2,570,600 / 600,000 token（剩余 0），今日 5 次调用　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次` |
+| 开关关闭 | `(False, '')` —— 行为与改动前一致 |
+| 开关打开 | `(True, '候选既不满足大盘闸门，也买不起一手')` |
+| 闸门分桶（今日 15 只） | `executable=[]`、`blocked_by_regime=2`、`unaffordable=13`、`priced=15` |
+| 档位 | 防御、`allow_buy=False`、`position_scale=0.5` |
+| 汇总 | **11 项，0 失败** |
+
+三点值得记住：
+
+1. **`deep_gate.executable_candidates()` 的 `executable` 是「代码列表」而不是计数**
+   （计数在同级的 `blocked_by_regime` / `unaffordable` / `priced` / `unknown_price`）。
+   我第一版验证脚本把它当整数比较，直接 `TypeError` —— 这也解释了为什么一个 15 只
+   候选的日子会同时出现「拦 2 + 买不起 13」：分类是互斥的，两者相加等于候选数。
+2. 今日 15 只候选里 **13 只是「一手买不起」**（预算 = 5,582.36 × 20% ≈ 1,116 元 → 股价
+   ≤ 11.16 元），另外 2 只被防御档拦下 —— 即使不看档位，也只有 2 只买得动。
+3. `audit_production` 的「防御档拦截 15 只（其中买得起 2 只）」与这里的「拦 2 + 买不起 13」
+   是**两套口径**（前者先按档位判、后者按「先看闸门再看钱」分桶），数字不同但结论一致：
+   今天没有可执行买点。
+
+**容器全量**（`b2fdb50`，含本轮代码 `c792f72` + `c3a3ef9`）：
+`Ran 6152 tests in 171.987s / OK (skipped=24)`、`^(FAIL|ERROR):` 0 行、rc=0。
+定点 130 例（deep_budget/deep_gate/budget_eta/scheduler_deep_gate/pre_market_deep_budget）全 OK。
+
+### 33.2 下一轮优先级
+
+1. **成本可见化**：日报把 token 折算成元（用 `QT_PRICE_IN_PER_MTOK`/`QT_PRICE_OUT_PER_MTOK`，
+   缺省 2.0/8.0），让「今天花了多少钱」和「还能跑几次」并排出现；
+2. **打开开关的观察实验**：`deep_skip_when_no_executable: true` 跑 5 个交易日，对比
+   「跳过次数 × 2.13 元」与实际 token 差值，确认没有误跳过「其实买得进」的日子；
+3. **降低单次成本**：先量「前 2 名 vs 前 5 名深度分析」对后续 5 日收益的差异（`deep_signal`
+   的 `signals` 与 `bar_store` 对齐），再决定是否加 `deep_analyze_limit`；
+4. **额度问题的默认值**：等用户在 A/B/C 三条路里选一个；在那之前不改
+   `QT_DEEP_DAILY_TOKEN_BUDGET`。
