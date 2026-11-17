@@ -10668,3 +10668,55 @@ Open objectives: 继续 autoloop 迭代 quant-trader 选股/回测算法（m0000
    的 `signals` 与 `bar_store` 对齐），再决定是否加 `deep_analyze_limit`；
 4. **额度问题的默认值**：等用户在 A/B/C 三条路里选一个；在那之前不改
    `QT_DEEP_DAILY_TOKEN_BUDGET`。
+
+## 第 34 轮 analyze（只读诊断）：成本能算到元，但「花在哪只票上」根本没记
+
+### 34.1 三条事实（探针 `data/r34_probe.py`，只读 Mongo）
+
+1. **成本可以算准**：`token_usage` 里 `scene=deep_signal` 的文档带
+   `prompt_tokens` 与 `completion_tokens`（最新一条 360,172 / 204,923，
+   `total_tokens 565,095`、`token_source="provider:meter"`）→ 按 2.0/8.0 元每百万
+   即可逐条算出金额，不需要估。
+2. **`deep_budget` 里没有任何计价函数**（`price_per_mtok` / `cost_of` /
+   `PRICE_IN` 全是 `None`），日报的预算行只有 token、没有钱。
+3. **`deep_signal` 文档里没有 `code`、也没有 `signals`**（各 0 条 / 57 条）。
+   也就是说：一次 2 元、7 分钟的深度分析，落库后**无法回答「这是哪只票的分析」**。
+   这直接堵死了两个问题——「深析过的票后来涨没涨」和「前 2 名 vs 前 5 名深析值不值」。
+   根因看代码：`analyst.py:701-714` 的 `_record_llm(..., extra=_extra)` 只塞了
+   `agent_timing` 与 token 元信息，而 `stock_code` 就在同一作用域里（L536）。
+
+### 34.2 本轮要做的事（两件，都可当场验证）
+
+**① 成本可见化（钱）**：`deep_budget` 加计价，日报预算行加 `≈X.XX 元`。
+- 现状：`深度分析预算：已用 2,570,600 / 600,000 token（剩余 0），今日 5 次调用　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次`
+- 目标：`… 今日 5 次调用｜≈10.66 元　⚠ 接近上限｜按最近 p90 ≈ 还能跑 0 次`
+- 金额口径必须与 `deep_cost_report` 一致（2.0 入 / 8.0 出，`QT_PRICE_IN_PER_MTOK` /
+  `QT_PRICE_OUT_PER_MTOK` 可覆盖），否则两个数字打架会更糟。
+
+**② 深析可归因（人）**：`analyst.py` 的 `deep_signal` 记录补 `code`（顺带
+`instrument_type` 与决策结果），空值/取不到时不写键，保证旧文档形状不变。
+- 这是「深析值不值」的唯一前置条件；不补，未来十天也只能继续瞎烧。
+
+### 34.3 并行拆分（文件域不相交）
+
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `cost-in-yuan` | `backend/engine/deep_budget.py` + 新建 `backend/tests/test_deep_budget_cost.py` | `price_in_per_mtok()` / `price_out_per_mtok()`（env 覆盖、非法回落默认 2.0/8.0）、`estimate_cost(prompt_tokens, completion_tokens, *, price_in=None, price_out=None) -> float`（两位小数）、`spend_today()` 增加 `prompt_tokens` / `completion_tokens` / `cost` 三个键（旧键与顺序不变）、`cost_of_spend(spend) -> float` |
+| `deep-attribution` | `backend/engine/analyst.py` + 新建 `backend/tests/test_analyst_deep_attribution.py` | `_extra` 里加 `code`（`_norm_code` 归一）/ `instrument_type` / `decision_action` / `decision_confidence`；任一取不到就不写该键；`_record_llm` 的 `extra` 平铺语义、保留字段不可覆盖（已有 `llm_usage._RESERVED_FIELDS`） |
+| 我（串行） | `backend/job_defs.py` + journal/HANDOFF | 预算行拼 `≈X.XX 元`（成本取不到时逐字节不变）；容器全量与真机复核 |
+
+### 34.4 验收判据（写死，避免事后找理由）
+
+1. `estimate_cost(360172, 204923)` == **2.36 元**（0.7203 + 1.6394），单位是元不是分；
+2. 今日 5 条深析的 prompt/completion 合计算出的金额 == **10.66 元**（与手算一致，±0.01）；
+3. 日报行在能算出成本时含 `≈10.66 元`；把 `deep_budget` 换成「无数」桩时与今天逐字节相同；
+4. 新写一条深析文档必须带 `code`；旧文档（57 条）跑报表不因缺键报错；
+5. 容器全量绿（基线 6152 例），且 `test_deep_budget_reserve` / `test_job_defs_budget_eta`
+   的既有断言不因新增键失效。
+
+### 34.5 下一轮候选（按价值）
+
+- **深析 vs 快析的前瞻对比**：等 `code` 攒够 5 个交易日，用 `bar_store` 算深析后 1/5/20 日
+  超额，回答「深析有没有选股价值」；没有就砍到 2 次/天（配合 `deep_analyze_limit`）。
+- **日报成本预算**：把「本周花了多少、本月花了多少」也放一行（现在只有当天）。
+- **`deep_cost_report` 与日报口径统一**：两者应共用 `deep_budget` 的计价函数，避免各算一套。
