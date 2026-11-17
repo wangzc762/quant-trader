@@ -8890,3 +8890,49 @@ H19 否掉后，剩下的可动空间只有「成本、换手、跟踪误差」�
 - 本地 `test_backtest_*.py` **1336 OK**；容器内定向 **133 例 OK**（`test_backtest_position_sizing` + `test_vol_profile` + `test_backtest_bands_report` + `test_suite_integrity`）。
 - 顺手修掉一个文档层面的真 bug：`journal.md` 与 `HANDOFF.md` 里各有一段被 PowerShell `>>` 写成 **UTF-16LE** 的区块（journal 18,180 字节、HANDOFF 4,254 字节），导致全文不是合法 UTF-8、按行读会读到 NUL、`open(encoding="utf-8")` 直接抛 `UnicodeDecodeError`。已按「UTF-8 边界 + UTF-16LE 解码」双向对齐还原成正常中文并转 UTF-8；两份文件现在零 NUL、零替换字符，`git ls-files '*.md'` 全量复查 14 个文件全部合法。
 - 教训：**长文档一律用 write 工具或 python `open(..., encoding="utf-8", newline="\n")` 追加，禁止 PowerShell `>>` / `Add-Content` 直接追加中文**（会写成 UTF-16LE）。
+
+## 第 6 轮 test（真实命令与输出）
+
+### 6.1 容器全量（HEAD `76d6920`，生产容器 `quant-scheduler`）
+
+```
+docker exec -w /app quant-scheduler sh -c 'python -m unittest discover -s backend/tests -t .'
+Ran 5447 tests in 167.526s
+OK (skipped=24)
+grep -cE '^(ERROR|FAIL):'  →  0
+```
+
+比 `af7025f` 的 5353 例多 94 例，全部来自本轮的 `position_sizing` / `vol_profile` / `bands_report` 新用例。
+
+### 6.2 可复现性（同配置跑两次，2026-01→2026-07 两段）
+
+```
+r6_def_a  vs r6_def_b:  IDENTICAL (2 rows)     # 忽略 sec / config_label
+r6_def_a  vs r6_eq (显式 position_sizing=equal_cash):  IDENTICAL
+```
+
+### 6.3 默认路径未被新代码扰动（跨版本回归）
+
+把 `r6_def_a` 与历史带按 label 对齐：
+
+| 对比对象 | 共同段 | 结论 |
+|---|---|---|
+| `r17_base` | 2 | 交易字段（ret/dd/trades/sharpe/lot_skips/bars_missing）**全同**；差异只有 `bh`（r17 时代还没有这一列） |
+| `r25_base` | 2 | 交易字段**全同**；差异只有 `cost`/`cost_pct`（r25 跑时开了 `--track-costs`） |
+
+→ 从第 17 轮到本轮，引擎默认路径**逐字段稳定**，本轮新增的配仓/成本/报告代码没有改变任何一次默认成交。
+
+### 6.4 机制与健壮性
+
+- 同窗口 `r6_iv`（1/vol）委托 12 → **9** 笔、`lot_skips` 31（与等现金一致），说明权重确实压低了贵/高波动票的成交量；该窗口收益 −11.38 → −8.01 属单窗口噪声，不足以推翻 45 段的判定。
+- 非法值 `--risk-override position_sizing=bogus_mode` → 日志 `position_sizing 只接受 equal_cash / inverse_vol（收到 'bogus_mode'），按 equal_cash 处理`，且输出与 `equal_cash` 那段逐字段相同（ret 2.44 / dd 10.23 / trades 10）。
+
+### 6.5 本轮 test 结论
+
+全绿、可复现、默认路径稳定、非法输入有兜底 —— 本轮代码可以留在仓库（`position_sizing` 仍默认关闭，不进生产默认值）。
+
+### 6.6 下一轮优先级（写死）
+
+1. **暴露四档曲线**：45 段 × 暴露 40%/55%/70%/85%，输出（收益, 回撤, calmar, 成本）表 —— 这是唯一能改变产品风险画像的操作。
+2. **生产健康审计（只读）**：最近任务运行时间、`daily_bars` 新鲜度、`screening_results` 与 `signals` 的落库一致性、昨日决策是否有「被静默丢弃」的成交（第 22 轮的 5 元最低佣金就是从算术里翻出来的）。
+3. 组合层止损：机制上等于条件性降暴露，而条件性择时已被三次证伪，排最后。

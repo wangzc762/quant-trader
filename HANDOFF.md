@@ -3086,3 +3086,16 @@ score 钀藉湪 random 鍖洪棿 [鈭?.43, 鈭?.51] 鍐呫€傞偅鏄伐鍏�
 `journal.md`（18,180 字节）与 `HANDOFF.md`（4,254 字节）各有一段历史区块是 UTF-16LE（PowerShell `>>` 的默认编码），混进 UTF-8 文件后表现为：文件不是合法 UTF-8、按行读取出现 NUL、python `open(encoding="utf-8")` 抛 `UnicodeDecodeError`（journal 在 pm.splice 处直接崩）。修复方式：定位 NUL 首尾 → 在 ±8 字节内搜索「左侧是合法 UTF-8 边界、右侧整段能被 UTF-16LE 严格解码、并且右侧剩余也是合法 UTF-8」的对齐点 → 解码后按 UTF-8 拼回。修复后两份文件零 NUL、零替换字符，仓库 14 个 md 全部合法。
 
 规则：**以后所有长文档用 write 工具或 python `open(..., encoding="utf-8", newline="\n")` 追加；不要用 PowerShell `>>`/`Add-Content` 追加中文**。
+
+## §76 第 6 轮 test：全绿与跨版本回归
+
+### 76.1 第 6 轮 test 结果（真实输出）
+
+- 容器全量（`quant-scheduler`，HEAD `76d6920`）：`Ran 5447 tests in 167.526s / OK (skipped=24)`，`^(ERROR|FAIL):` 计数 0。
+- 同配置重跑两次 → **IDENTICAL**；显式 `position_sizing=equal_cash` 与默认 → **IDENTICAL**。
+- 跨版本回归：`r6_def_a` 与 `r17_base` / `r25_base` 在共同段上的交易字段**全同**（只差 `bh` 与 `cost` 两列，那是后加的记录字段）→ 默认路径逐字段稳定。
+- 健壮性：非法 `position_sizing` 值 → warning + 回落 `equal_cash`，输出与显式 `equal_cash` 相同。
+
+### 76.2 因此
+
+本轮改动可以留在仓库，`position_sizing` 维持默认关闭；下一轮做「暴露四档曲线 + 生产健康审计」。
