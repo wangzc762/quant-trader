@@ -11166,3 +11166,51 @@ RESULT: PASS
 3. 归因攒够 5 个交易日 → 算深析 1/5/20 日超额。
 4. `deep_cost_report` 显示 2 位小数（清「假精度」口径债，需同步 25 处期望 + golden）。
 5. 周/月金额进「影子」那行？不做——两行各司其职，日报已经 9 行。
+
+## 第 43 轮 analyze（2026-11-17 19:15）—— 「已停止」别说过头；给归因先备好工具
+
+### 43.1 只读诊断
+**① 「已停止」可能说过头（有证据的逻辑缺口）**
+预算行的短语由 `_deep_eta_segment()` 在 `left == 0` 时无条件追加。但 `left` 来自 `runs_left(limits, spend, reserve)`，而 `reserve` 是**按最近 p90 估算的单次成本**。于是存在这种情形：
+```
+tokens_left = 50,000      # 账上还有额度
+reserve     = 120,000     # p90 单次要吃 12 万
+runs_left   = 0           # 按 p90 算是 0 次
+allow       = True        # 但 deep_budget.allow() 仍允许继续（还有钱）
+```
+此时日报会写「今日深度分析已停止」，而调度器其实还会跑 —— **短语把「按 p90 的余量为 0」说成了「已经停机」**。`budget["allow"]` 已经在 dict 里（`job_defs.py:1439` 存的就是 `deep_budget.allow()` 的 `allow`，其返回键已核对为 `{allow, reason, tokens_left, calls_left}`），不需要任何新查询。
+正确条件：**`left == 0` 且 `allow is False`**。今天真机恰好两者同时成立（已用 2,699,284 / 600,000 → `tokens_left=0` → `allow=False`），所以今天的行是对的 —— 但这是数据碰巧，不是逻辑保证。
+
+**② 归因数据只有 1 条**
+`token_usage` 里 `scene="deep_signal"` 共 **58** 条，**带 `code` 的只有 1 条**（`601398 / 卖出 / 0.6 / 2026-11-17T09:42Z`）—— 归因字段是第 35 轮才写的。所以「深析值不值 79 元/月」现在**算不出来**，但工具可以先建：等记录攒到 ≥5 条，直接跑就有答案。
+
+**③ 其余待办的状态**
+额度 A/B/C 要用户定；`deep_cost_report` 的两位小数要改 25 处期望 + golden 文本；这两条都不适合塞进一个「小步可验证」的轮次。
+
+### 43.2 本轮做什么（两件，文件不重叠）
+**A. 收紧「已停止」**（`backend/job_defs.py`）
+- `_deep_eta_segment(limits, spend, *, allow=None)` 增加关键字 `allow`；短语条件改为 `left == 0 and allow is False`。
+- `_deep_budget_for_report()` 把 `bool(decision.get("allow"))` 传进去（同一次 `allow()` 调用，不加查询）。
+- `allow is None`（未知）时**不写短语** —— 「已经停机」是事实断言，不知道就不说。
+
+**B. 归因工具**（新建 `backend/scripts/deep_attribution.py` + 测试）
+- 读 `token_usage` 里带 `code` 的 `deep_signal`，取 `created_at`（北京时间）当日或次一交易日的**开盘**为入场、持有 1/5/20 个交易日后收盘为出场，扣沪深 300 同段收益 → 每条一条超额。
+- 汇总：`n`、均值/中位、胜率、按 `decision_action` 分组的均值；`n < 5` 时明确打印「样本不足，结论不可用」而不是给一个像样的数字。
+- 纯标准库 + 惰性 `bar_store`；`--days/--horizon/--json`；读不到数据 rc 2、样本不足 rc 0（不是错误）。
+- 现在跑它应该输出：**1 条记录、样本不足**；这本身就是验收的一部分。
+
+### 43.3 预登记验收
+**A**：①今天真机行**字节不变**（`allow=False` 时短语照旧）；②构造 `left=0 / allow=True` → **没有**短语；③`left>0` → 没有短语；④`allow=None` → 没有短语；⑤2 个既有「0 次」断言同步改成显式传 `allow=False`。
+**B**：①真机跑 → `样本 1 条`、打印「样本不足」、rc 0；②单测覆盖「正常 3 条算超额」「n<5 拒绝下结论」「缺 code 的记录被跳过」「坏 `created_at` 跳过」「JSON 结构」；③容器全量绿（基线 6343 例）。
+
+### 43.4 并行拆分
+| worker | 文件 / 范围 | 交付物 |
+|---|---|---|
+| `stopped-condition` | `backend/job_defs.py` + `backend/tests/test_job_defs_budget_eta.py` | `allow` 关键字 + 收紧条件 + 4 类边界用例 |
+| `deep-attr-tool` | 新建 `backend/scripts/deep_attribution.py` + `backend/tests/test_deep_attribution.py` | 归因脚本 + 单测（不碰任何既有文件） |
+| 我（串行） | journal / HANDOFF / 容器全量 / 真机复核 | 判定与文档 |
+
+### 43.5 明确不做
+- 深度额度 A/B/C：动的是用户的钱。
+- 2 位小数口径债：要同步 25 处期望 + golden 文本，单独一轮做。
+- 再加减仓/排序旋钮：45 段尺子上已连续 10 多个变体落在噪声内（见第 41 轮的合流结论「组合结果 ≈ 暴露 × 市场 beta」）。
