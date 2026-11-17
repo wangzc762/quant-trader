@@ -10875,3 +10875,75 @@ RESULT: PASS
 `075ffd7` 上在 `quant-scheduler` 里跑全量：**`Ran 6229 tests in 179.765s / OK (skipped=24)`**，
 `^(FAIL|ERROR):` 计数 0（6227 + 本轮新增 2 例）。唯一的环境噪声是 `docker exec` 里 `$?` 被 PowerShell
 先展开（`rc=True`），所以退出码一律写进文件再读 —— 这是第 18 轮记过、这轮又踩一次的坑。
+
+## 第 37 轮 analyze：79 元深析费 100% 花在「一单也成交不了」的日子
+
+### 37.1 事实（只读，`data/r37_deep_days.py`，最近 30 个自然日）
+
+把 `token_usage` 的 `deep_signal` 按上海自然日聚合，再与当天 `screening_results` 的
+`executable_now`（闸门允许 + 一手买得起，预算 = 现金 + 持仓市值 × 20% = 1,116.47 元）对齐：
+
+| 日期 | 深析次数 | token | 费用(元) | executable_now |
+|---|---|---|---|---|
+| 2026-11-03 | 1 | 3,074 | 0.01 | 0 |
+| 2026-11-04 | 11 | 264,498 | 1.06 | 0 |
+| 2026-11-05 | 5 | 1,406,327 | 7.51 | 0 |
+| 2026-11-06 | 5 | 1,439,148 | 7.50 | 0 |
+| 2026-11-09 | 5 | 1,452,388 | 7.67 | 0 |
+| 2026-11-10 | 5 | 1,381,342 | 7.28 | 0 |
+| 2026-11-11 | 5 | 1,445,983 | 7.64 | 0 |
+| 2026-11-12 | 5 | 2,113,928 | 8.70 | 0 |
+| 2026-11-13 | 5 | 2,712,430 | 11.03 | 0 |
+| 2026-11-16 | 5 | 2,364,862 | 9.53 | 0 |
+| 2026-11-17 | 6 | 2,699,284 | 11.17 | 0 |
+
+汇总：**11 天 / 58 次 / 17,283,264 token / 79.10 元**；其中
+**「当天 executable_now == 0」占 100.0%**。2026-10-19 → 11-02 的 12 个筛选日一次深析都没有
+（那段时间还没开自动深析），所以 79.10 元就是「开关打开以来的全部花费」。
+
+按这份数据：**每 11 个交易日烧 79 元 ≈ 本金的 1.34%**，年化 ≈30%，而同期成交 **0 笔**
+（账户 2026-08-28 之后没有交易）。本周（11-16 起）两天已花 20.70 元；11 月至今 79.10 元。
+
+### 37.2 结论：护栏其实已经有了，但它是「隐式」的
+
+我原以为 `backend/scheduler.py:770-782` 的
+`if not fast and not manual and not fixed_stocks:` 没排除「今天有持仓」—— 查了一下，
+**在 `mode="real"` 里 `fixed_stocks` 就是持仓清单**（`scheduler.py:422`：
+`fixed_stocks = [h["stock_code"] for h in real_holdings ...]`），所以有持仓的日子
+`not fixed_stocks` 为假、**根本不会进跳过分支**；sim 模式下 `fixed_stocks` 是自选股，只会更保守。
+
+也就是说默认打开 `deep_skip_when_no_executable` 在语义上是安全的，但这条安全来自一个
+**易碎的偶然**：哪天有人把 `fixed_stocks` 改成「自选股 + 持仓」之外的东西（或者 real 模式改用
+别的变量传必跑清单），跳过就会在持仓日生效 —— 而它跳的是卖出建议的唯一来源。
+这种「靠变量名巧合成立的安全」必须写成断言，否则下一次重构会把 79 元省成一个更贵的错误。
+
+另外两个边界（已确认）：
+- 跳过不等于不分析：`scheduler.py:601` 会改用 `analyze_stock_fast`，只是**不记账**（`_record_llm`
+  只被 deep 路径调用），所以跳过的成本≈0；
+- `fast` / `manual` / `fixed_stocks` 三种既有豁免保持不变。
+
+### 37.3 并行拆分（optimize 相位）
+
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `deep-skip-guard`（我串行改） | `backend/scheduler.py` + `backend/tests/test_scheduler_deep_gate.py` | 把「有持仓不跳过」从变量巧合变成显式判定（real 模式传入 `holding_codes`，非空直接返回 `(False, "")` 并记 debug 日志）；判定原因写进 `deep_state`；3 个新用例（有持仓不跳 / 无持仓跳 / sim 自选不跳） |
+| `cost-window` | `backend/engine/deep_budget.py` + 新 `backend/tests/test_deep_budget_window.py` | `cost_between(days)` / `week_cost()` / `month_cost()`（按上海自然日切、缺 `cost` 字段时用 `estimate_cost` 现算、异常返回 `None`） |
+| `cost-report-dedupe` | `backend/scripts/deep_cost_report.py` + 新 `backend/tests/test_deep_cost_report_price.py` | 删掉自己那套 `DEFAULT_PRICE_IN/OUT` 与 `PRICE_*_ENV`，复用 `deep_budget.price_in_per_mtok/price_out_per_mtok/estimate_cost`；`--price-in/--price-out` 仍最优先 |
+
+护栏落地后**同一轮**把 `config.yaml` 的 `deep_skip_when_no_executable` 改成 `true`：
+依据是 37.1 的「100% 花在没有成交出口的日子」，改动一行、随时可回退，且跳过只降到快速分析。
+
+### 37.4 验收判据（下一相位按此判）
+
+1. 护栏：有持仓 + 无候选 → 不跳过；无持仓 + 无候选 → 跳过；`fast/manual` 与 sim 自选行为不变；
+2. 周/月聚合：本周（2026-11-16 起）20.70 元、本月 79.10 元，与 37.1 的表逐位相同；
+3. 报告去重价：同一份数据在 `deep_cost_report` 与 `deep_budget` 下算出**完全相同的金额**，
+   `--price-in 0` 时两边都变 0；
+4. 容器全量绿（基线 6229 例）。
+
+### 37.5 下一个更高价值的目标（待办）
+
+- 打开开关后观察 5 个交易日：确认「跳过日」确实没有成交，再把 `deep_analyze_limit` 从 5 降到 2；
+- 深析价值评估仍缺样本（`code` 从 11-17 才有），至少再攒 4 个交易日；
+- 结构性观察：账户 58 个交易日空仓，日报已能解释「为什么没买」，下一步该回答
+  **「防御档还要不要每天跑筛选」** —— 筛选不花钱，但每天 5 次深析 + 新闻预热才是成本。
