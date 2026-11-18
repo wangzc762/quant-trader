@@ -23,13 +23,16 @@ _BENCHMARK_SYMBOL = "IDX000300"
 # 10 天能容下周末+短假，但挡得住「基准历史缺一大段」这种数量级的错位。
 _BENCHMARK_ALIGN_DAYS = 10
 
-# 选股排名模式（对照实验用）：只认这四个小写字面量，别的一律按 "score"。
+# 选股排名模式（对照实验用）：只认这五个小写字面量，别的一律按 "score"。
 # 只做去首尾空白，不做大小写宽松匹配——"REVERSE "（大写）按非法处理，会以
 # selection_rank_requested 回显，而不是悄悄跑成另一组对照；"reverse " 这种
 # 只多了空白的手写配置则会被接受（空白不是语义）。
 # "rel20" = 按 20 日动量（qbot_strategies.trailing_return）从高到低排，
 # 用来验证「横截面动量排序是否比技术分排序有信息」；买入线不受它影响。
-_SELECTION_RANKS = ("score", "reverse", "random", "rel20")
+# "lowvol" = 按 20 日收益率的标准差（qbot_strategies.trailing_volatility）
+# 从低到高排，验证「低波动优先是否比技术分排序有信息」；同样只换过线之后的
+# 排序，买入线（技术分 >= 0.6）一个字没改。
+_SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol")
 
 # 买入线：当天排名分 >= 0.6 的候选才算「过线」，才有资格排进买入队列。
 # 抽成常量是因为「过线/不过线」现在有两个读者：选股循环的 `score >= ...`
@@ -474,8 +477,8 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
     """按 `selection_rank` 对**已过线**的候选排序，返回新列表（不改入参）。
 
     `scores` 是 `[(code, score, result), ...]`，只包含 `score >=
-    buy_score_threshold` 的标的 —— 排序发生在买入线之后，四种模式都不能把
-    0.59 的票放进来，也不改 `score` 本身。四种口径：
+    buy_score_threshold` 的标的 —— 排序发生在买入线之后，五种模式都不能把
+    0.59 的票放进来，也不改 `score` 本身。五种口径：
 
     - `"score"`（默认）：`(-score, code)`，与改动前逐字节一致；
     - `"reverse"`：`(score, code)`，在过线候选里挑分数最低的；
@@ -488,7 +491,13 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
       `qbot_strategies.trailing_return(code, date_str, 20)` 惰性导入计算（只读
       已加载的帧/库，不联网）。取不到的候选按「动量 = -inf」处理（所以排序键
       是 `+inf`），沉到队尾；平票与 None 之间都再按 code 升序定序，因此仍是
-      全序，与 universe 输入顺序无关。
+      全序，与 universe 输入顺序无关；
+    - `"lowvol"`：键 = `(20日波动率, code)`，**升序**（低波动优先）。波动率由
+      `qbot_strategies.trailing_volatility(code, date_str, 20)` 同样惰性导入
+      计算，单位是「每交易日」、不年化（排序只看单调性）。取不到的（None /
+      bool / 非数 / 非有限）按「波动率 = +inf」处理，沉到队尾但**不剔除**候选
+      —— 排序只决定先后，不改变谁过线；平票与「取不到」之间同样按 code 升序
+      定序，仍是全序。
 
     平票必须显式按代码升序定序：Python 排序是稳定的，只按分数排时同分标的会
     保留 universe 的插入顺序 —— 同一批标的换个输入顺序就会选出不同的票
@@ -521,6 +530,23 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
                 rk[code] = float("inf")
             else:
                 rk[code] = -float(ret)
+        return sorted(scores, key=lambda x: (rk[x[0]], x[0]))
+    if mode == "lowvol":
+        # 惰性导入：与 rel20 同一个理由（qbot_strategies 会拉起 pandas 等重依赖，
+        # 模块加载期不能碰）。
+        from backend.engine import qbot_strategies
+        rk: dict[str, float] = {}
+        for code, _score, _result in scores:
+            vol = qbot_strategies.trailing_volatility(code, date_str, 20)
+            # bool 是 int 的子类；NaN/inf 也不能进排序键（比较全为 False 时
+            # sorted 的顺序取决于输入顺序，等于把全序破坏掉）。取不到波动率按
+            # 「波动率 = +inf」处理 → 沉到队尾，但**不剔除**候选：排序只决定
+            # 先后，谁过线仍由买入线决定。
+            if (isinstance(vol, bool) or not isinstance(vol, (int, float))
+                    or not math.isfinite(float(vol))):
+                rk[code] = float("inf")
+            else:
+                rk[code] = float(vol)
         return sorted(scores, key=lambda x: (rk[x[0]], x[0]))
     # "score"（默认）：与改动前逐字节一致
     return sorted(scores, key=lambda x: (-x[1], x[0]))
@@ -623,10 +649,12 @@ class BacktestEngine:
         # ["candidate_reasons"]，既有输出不变。
         self.record_candidates: bool = bool(config.get("record_candidates", False))
         # 评分排序对照组（默认关闭）：买入线判定仍用真实 score（该不该有候选
-        # 不变），只换「过线候选内部的排序」。三种模式互斥：
+        # 不变），只换「过线候选内部的排序」。五种模式互斥：
         #   score   = (-score, code) 降序，与改动前逐字节一致，默认；
         #   reverse = (score, code) 升序，过线候选里挑分数最低的（反向对照）；
-        #   random  = (seed, 日期, code) 派生随机键降序，必须给合法 seed。
+        #   random  = (seed, 日期, code) 派生随机键降序，必须给合法 seed；
+        #   rel20   = (-20日动量, code) 升序，横截面动量最高的先买；
+        #   lowvol  = (20日波动率, code) 升序，低波动先买（不年化，只做排序键）。
         # 随机不再是「给 seed 就开」：rank 缺失/非法一律 score，单独给 seed
         # 不生效（seed 仍会被解析，但只有 rank="random" 才采用）。这样正/反向
         # 对照的开关只有一个，不会出现「设了种子却忘了改 rank」的错实验。
@@ -693,7 +721,7 @@ class BacktestEngine:
                 and not isinstance(_raw_seed, bool)
                 and _raw_seed >= 0):
             _seed = _raw_seed
-        # rank 只认三个字面量；requested 是给人看的（去首尾空白，不转小写），
+        # rank 只认 `_SELECTION_RANKS` 里的五个字面量；requested 是给人看的（去首尾空白，不转小写），
         # 缺失/空串视同没配，与生效值一致。非字符串（123/True/None）也回显，
         # 事后能分清「配错了」和「根本没配」。
         _raw_rank = config.get("selection_rank")
@@ -1466,7 +1494,7 @@ class BacktestEngine:
             # 平票必须按代码升序显式定序：Python 排序是稳定的，只按分数排时
             # 同分标的会保留 universe 的插入顺序 —— 同一批标的换个输入顺序
             # 就会选出不同的票（实测同一 277 只池，CSV 行序 11 笔/+3.04%，
-            # 按 (-bars, code) 重排后 9 笔/+3.85%）。四种模式的完整口径见
+            # 按 (-bars, code) 重排后 9 笔/+3.85%）。五种模式的完整口径见
             # `_rank_candidates`：它返回全序，选股结果与 universe 输入顺序无关。
             scores = _rank_candidates(
                 scores, self.selection_rank, date_str, self.selection_random_seed)
@@ -2932,7 +2960,7 @@ class BacktestEngine:
         # 没有 _calc_metrics 的键，这个键不能跟着丢）。
         metrics["selection_random_seed"] = self.selection_random_seed
         # 排名模式（无条件回显，与 status/record_candidates 无关）：
-        # - selection_rank = 实际生效的模式（score/reverse/random）；
+        # - selection_rank = 实际生效的模式（score/reverse/random/rel20/lowvol）；
         # - selection_rank_requested = 原始请求（去首尾空白的字符串）。缺失时
         #   等于生效值；请求 random 但没种子时这里是 "random"、生效值是
         #   "score" —— 两个键一起看就能发现「配置没按预期生效」。

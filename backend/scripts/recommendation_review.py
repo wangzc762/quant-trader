@@ -31,6 +31,12 @@
 - **重叠窗口**：相邻文档只差 1 个交易日，86 个日观测远不是 86 个独立样本。
   汇总里固定打印 ``≈ N 个独立 5 日块``（N = 有效文档数 / 5，向下取整），免得
   有人把 86 天当成 86 次独立试验。
+- **按类型分组**（``--group-by instrument_type``）：在「可买 / 池子」两个口径上
+  再按候选的 ``instrument_type`` 拆分，取值 ``stock`` / ``etf_broad`` /
+  ``etf_sector`` / ``etf_strategy``；缺失、``None``、空串、``"nan"`` 以及认不
+  出的值一律归 ``unknown``。拆分同样**按日聚合**：先算同一天同类型的等权收
+  益，再进窗口统计（不是把所有观测直接摊平）；指数不拆。某类型在某周期没有
+  有效样本 → ``n/a``（不是 0），该类型行仍按固定顺序保留。
 
 数据来源（全部只读）
 -------------------
@@ -45,7 +51,8 @@
     python -m backend.scripts.recommendation_review
     python -m backend.scripts.recommendation_review --start 2026-06-25 --end 2026-11-18
     python -m backend.scripts.recommendation_review --horizons 5,10,20 --limit 20
-    python -m backend.scripts.recommendation_review --json > review.json
+    python -m backend.scripts.recommendation_review --group-by instrument_type
+    python -m backend.scripts.recommendation_review --group-by instrument_type --json > review.json
 
 退出码
 ------
@@ -77,6 +84,17 @@ LINE_WIDTH = 100
 #: 三个口径，顺序即渲染顺序（也决定了 JSON 的键序）。
 GROUP_KEYS = ("can_buy", "pool", "index")
 GROUP_LABELS = {"can_buy": "可买", "pool": "池子", "index": "指数"}
+
+#: ``--group-by`` 的取值；``none`` 是默认（输出与旧版逐字节一致）。
+GROUP_BY_CHOICES = ("none", "instrument_type")
+
+#: 按类型拆分只针对这两个口径（指数不拆），顺序即渲染顺序。
+TYPED_GROUP_KEYS = ("can_buy", "pool")
+
+#: 标的类型：顺序固定，``unknown`` 兜底且**永远占一行**（即使样本为 0）。
+TYPE_KEYS = ("stock", "etf_broad", "etf_sector", "etf_strategy", "unknown")
+#: 分组表的标题（括号里用 JSON 口径键，和 ``--json`` 的键一一对应）。
+TYPE_TITLES = {"can_buy": "按类型分组（can_buy）", "pool": "按类型分组（pool）"}
 
 #: 两行对比：(键, 左口径, 右口径, 标签)。标签照需求原文写，和 JSON 键一一对应。
 COMPARISONS = (
@@ -231,6 +249,25 @@ def _truthy(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "y", "是")
     return False
+
+
+def _instrument_type(candidate) -> str:
+    """候选的标的类型，一律落进 ``TYPE_KEYS`` 之一（认不出 → ``unknown``）。
+
+    缺失 / ``None`` / 空串 / ``"nan"``（pandas 把 object 列的缺失值写成这个
+    字符串，JSON 里也可能出现）/ 大写写法都归一；**不抛异常** —— 类型只是
+    分组维度，坏值不该让整天的复盘失败。
+    """
+    if not isinstance(candidate, Mapping):
+        return "unknown"
+    raw = candidate.get("instrument_type")
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+    elif raw is None:
+        text = ""
+    else:
+        text = str(raw).strip().lower()     # 数字 / 布尔等一律转文本再判
+    return text if text in TYPE_KEYS else "unknown"
 
 
 # ── 纯函数：持有期解析 ─────────────────────────────────────────────────────
@@ -417,8 +454,14 @@ def _member_closes(bars, code) -> dict[str, float | None] | None:
 
 # ── 纯函数：逐日复盘 ───────────────────────────────────────────────────────
 
-def _review_day(day, candidates, pos, calendar, index_closes, horizons, skipped, bars):
-    """算一天的三组收益；返回明细行（该日已确认落在交易日历上）。"""
+def _review_day(day, candidates, pos, calendar, index_closes, horizons, skipped, bars,
+                with_types=False):
+    """算一天的三组收益；返回明细行（该日已确认落在交易日历上）。
+
+    ``with_types=True`` 时额外算 ``{口径: {类型: {周期: {"ret", "n"}}}}`` 并挂在
+    行的 ``by_type`` 上 —— 同一天同一类型多只候选**先取等权均值**，与「三组」
+    口径一致；这样汇总到窗口时一天只贡献一个观测。
+    """
     members = []
     for candidate in candidates:
         code = candidate.get("code")
@@ -431,9 +474,13 @@ def _review_day(day, candidates, pos, calendar, index_closes, horizons, skipped,
             "can_buy": _truthy(candidate.get("can_buy")),
             "closes": closes,
             "entry": entry,
+            "type": _instrument_type(candidate),
         })
 
     groups: dict[str, dict[int, dict]] = {name: {} for name in GROUP_KEYS}
+    typed: dict[str, dict[str, dict[int, dict]]] = {
+        name: {} for name in TYPED_GROUP_KEYS
+    } if with_types else {}
     for horizon in horizons:
         exit_idx = pos + horizon
         exit_day = calendar[exit_idx] if exit_idx < len(calendar) else None
@@ -452,19 +499,34 @@ def _review_day(day, candidates, pos, calendar, index_closes, horizons, skipped,
                 continue
             returns.append((exit_price - member["entry"]) / member["entry"])
 
-        for name in ("can_buy", "pool"):
+        for name in TYPED_GROUP_KEYS:
             picked = [
                 value for member, value in zip(members, returns)
                 if value is not None and (name == "pool" or member["can_buy"])
             ]
             groups[name][horizon] = {"ret": _round(_mean(picked)), "n": len(picked)}
+            if not with_types:
+                continue
+            # 同一天同一类型先等权平均；没有有效值的类型留空（渲染成 n/a），
+            # 但仍然占一行 —— 分组表是「按类型看输赢」，没有样本本身是结论。
+            buckets: dict[str, list[float]] = {tkey: [] for tkey in TYPE_KEYS}
+            for member, value in zip(members, returns):
+                if value is None:
+                    continue
+                if name == "pool" or member["can_buy"]:
+                    buckets[member["type"]].append(value)
+            for tkey in TYPE_KEYS:
+                typed[name].setdefault(tkey, {})[horizon] = {
+                    "ret": _round(_mean(buckets[tkey])),
+                    "n": len(buckets[tkey]),
+                }
         index_ret = forward_return(index_closes, pos, horizon)
         groups["index"][horizon] = {
             "ret": _round(index_ret),
             "n": 1 if index_ret is not None else 0,
         }
 
-    return {
+    row = {
         "day": day,
         "candidates": len(candidates),
         "can_buy": sum(1 for row in candidates if _truthy(row.get("can_buy"))),
@@ -474,9 +536,12 @@ def _review_day(day, candidates, pos, calendar, index_closes, horizons, skipped,
                               if _truthy(row.get("regime_blocked"))),
         "groups": groups,
     }
+    if with_types:
+        row["by_type"] = typed
+    return row
 
 
-def review_documents(docs, bars, index, horizons) -> dict:
+def review_documents(docs, bars, index, horizons, group_by="none") -> dict:
     """把筛选文档 × 日线 × 指数压成逐日明细行（纯函数，不碰 Mongo）。
 
     Args:
@@ -485,17 +550,23 @@ def review_documents(docs, bars, index, horizons) -> dict:
             ``bar_store.load_bars`` 的 DataFrame，或 ``[{"date", "close"}]``。
         index: ``IDX000300`` 的 frame；它的日期序列就是交易日历。
         horizons: 持有期（交易日），如 ``[5, 10, 20]``。
+        group_by: ``"none"``（默认）或 ``"instrument_type"``。后者会在每行多挂
+            一个 ``by_type = {口径: {类型: {周期: {"ret", "n"}}}}``（口径固定
+            ``can_buy`` / ``pool``，类型固定 ``TYPE_KEYS`` 顺序），默认不挂 ——
+            保证旧版 JSON 逐字节不变。
 
     Returns:
         ``{"rows": [...], "skipped": {...}}``。``rows`` 按 ``day`` 升序，每行
         固定键 ``day / candidates / can_buy / buyable / regime_blocked /
-        groups``；``groups[口径][周期] = {"ret": 小数|None, "n": int}``。
+        groups``（``group_by="instrument_type"`` 时再加 ``by_type``）；
+        ``groups[口径][周期] = {"ret": 小数|None, "n": int}``。
         ``skipped`` 是 ``SKIP_KEYS`` 的计数，用来解释「为什么样本少了」。
 
     返回 dict 而不是裸 list：跳过计数必须和明细一起交出去，否则报表只能
     显示「n/a」，说不出是哪一段缺口。
     """
     periods = _normalize_horizons(horizons)
+    with_types = isinstance(group_by, str) and group_by.strip().lower() == "instrument_type"
     skipped = {key: 0 for key in SKIP_KEYS}
     rows: list[dict] = []
     if not periods:
@@ -536,7 +607,7 @@ def review_documents(docs, bars, index, horizons) -> dict:
             continue
         try:
             row = _review_day(day, candidates, pos, calendar, index_closes,
-                              periods, skipped, bars)
+                              periods, skipped, bars, with_types=with_types)
         except Exception as exc:          # noqa: BLE001 - 单日坏数据不拖垮整表
             logger.warning("复盘 %s 失败，按无数据处理：%s", day, exc)
             skipped["no_date"] += 1
@@ -647,6 +718,74 @@ def summarize(rows, horizons) -> dict:
         "comparisons": comparisons,
         "overlap": {"valid_days": valid_days, "block": 5, "blocks": valid_days // 5},
     }
+
+
+def _type_cell(row, name, tkey, horizon) -> dict:
+    """取 ``row["by_type"][name][tkey][horizon]``；缺失 / 坏形状 → 空单元。"""
+    empty = {"ret": None, "n": 0}
+    typed = row.get("by_type") if isinstance(row, Mapping) else None
+    if not isinstance(typed, Mapping):
+        return empty
+    bucket = typed.get(name)
+    if not isinstance(bucket, Mapping):
+        return empty
+    cells = bucket.get(tkey)
+    if not isinstance(cells, Mapping):
+        return empty
+    cell = cells.get(horizon)
+    if cell is None:
+        # JSON 往返后周期键会变成字符串，顺手兼容一下。
+        cell = cells.get(str(horizon))
+    if not isinstance(cell, Mapping):
+        return empty
+    count = cell.get("n")
+    return {
+        "ret": _finite(cell.get("ret")),
+        "n": count if isinstance(count, int) and not isinstance(count, bool)
+        and count >= 0 else 0,
+    }
+
+
+def summarize_by_type(rows, horizons) -> dict:
+    """按标的类型汇总「可买 / 池子」两个口径的均值 / 胜率 / 样本数。
+
+    逐日明细里的 ``by_type`` 已经**按日等权**（同一天同一类型多只候选先取
+    均值），所以这里每个有值的天只贡献一个观测 —— 与 ``summarize`` 的「日
+    观测」口径一致，不会因为某类型一天里候选多就被放大权重。
+
+    Args:
+        rows: ``review_documents(..., group_by="instrument_type")`` 的 ``rows``。
+        horizons: 持有期列表。
+
+    Returns:
+        ``{口径: {类型: {周期: {"mean", "win_rate", "days", "obs"}}}}``，
+        口径固定 ``can_buy`` / ``pool``，类型固定 ``TYPE_KEYS`` 顺序且**总是
+        全部出现**（没有样本的类型每个周期都是 ``mean=None`` / ``days=0``）。
+        ``days`` 是该类型在该周期有值的天数，``obs`` 是标的观测数。
+    """
+    periods = _normalize_horizons(horizons)
+    items = [row for row in (rows or ()) if isinstance(row, Mapping)]
+
+    summary: dict[str, dict[str, dict[int, dict]]] = {}
+    for name in TYPED_GROUP_KEYS:
+        summary[name] = {}
+        for tkey in TYPE_KEYS:
+            summary[name][tkey] = {}
+            for horizon in periods:
+                values, obs = [], 0
+                for row in items:
+                    cell = _type_cell(row, name, tkey, horizon)
+                    if cell["ret"] is None:
+                        continue      # 没有收益就没有观测，别把 n 也算进 obs
+                    obs += cell["n"]
+                    values.append(cell["ret"])
+                summary[name][tkey][horizon] = {
+                    "mean": _round(_mean(values)),
+                    "win_rate": _round(_win_rate(values), 4),
+                    "days": len(values),
+                    "obs": obs,
+                }
+    return summary
 
 
 # ── 纯函数：渲染 ───────────────────────────────────────────────────────────
@@ -792,10 +931,77 @@ def format_summary(summary) -> str:
     return "\n".join(_fit("\n".join(lines)))
 
 
+def format_by_type(by_type, horizons) -> str:
+    """按 ``instrument_type`` 拆分的两张汇总表（``can_buy`` / ``pool``）。
+
+    Args:
+        by_type: ``summarize_by_type`` 的输出（``--json`` 里的同名键）。
+        horizons: 持有期列表（``payload["horizons"]``）。
+
+    Returns:
+        定宽文本，列与汇总表一致（均值 / 胜率 / 样本数），每行 <= 100 显示列。
+        ``by_type`` 为空或没有周期时返回 ``""``，调用方据此决定是否追加。
+
+    ``n`` 列 = 该类型在**各周期中最大的样本天数**：数据完整时就是天数；某个
+    周期样本更少（例如日历末尾凑不满 20 日）也不会让 n 变小。某类型在某周期
+    没有有效样本 → 该格 ``n/a``，该行仍按 ``TYPE_KEYS`` 顺序保留。
+    """
+    data = by_type if isinstance(by_type, Mapping) else {}
+    periods = _normalize_horizons(horizons)
+    if not periods or not data:
+        return ""
+
+    # 类型列宽按最长的 ``etf_strategy``（12 列）与汇总表对齐。
+    label_width = max([12] + [display_width(key) for key in TYPE_KEYS])
+    count_width, mean_width, rate_width = 5, 10, 7
+
+    def _cell_of(buckets, tkey, horizon) -> dict:
+        cells = buckets.get(tkey) if isinstance(buckets, Mapping) else None
+        if not isinstance(cells, Mapping):
+            return {}
+        cell = cells.get(horizon)
+        if cell is None:
+            # JSON 往返后周期键会变成字符串，顺手兼容一下。
+            cell = cells.get(str(horizon))
+        return cell if isinstance(cell, Mapping) else {}
+
+    head = _pad("类型", label_width, "left") + "  " + _pad("n", count_width)
+    for horizon in periods:
+        head += ("  " + _pad(f"{horizon}日 均值", mean_width)
+                 + "  " + _pad("胜率", rate_width))
+
+    blocks: list[str] = []
+    for name in TYPED_GROUP_KEYS:
+        buckets = data.get(name)
+        buckets = buckets if isinstance(buckets, Mapping) else {}
+        lines = [TYPE_TITLES[name], head]
+        for tkey in TYPE_KEYS:
+            cells, days = [], []
+            for horizon in periods:
+                cell = _cell_of(buckets, tkey, horizon)
+                cells.append(_pad(_pct(cell.get("mean")), mean_width)
+                             + "  " + _pad(_pct(cell.get("win_rate"), digits=1),
+                                           rate_width))
+                count = cell.get("days")
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    days.append(count)
+            lines.append(
+                _pad(tkey, label_width, "left") + "  "
+                + _pad(str(max(days) if days else 0), count_width) + "  "
+                + "  ".join(cells)
+            )
+        blocks.append("\n".join(lines))
+    return "\n".join(_fit("\n".join(blocks)))
+
+
 def build_payload(*, rows, summary, skipped, horizons, documents,
-                  start=None, end=None) -> dict:
-    """``--json`` 的唯一形状（键序固定，两次运行逐字节相同）。"""
-    return {
+                  start=None, end=None, by_type=None) -> dict:
+    """``--json`` 的唯一形状（键序固定，两次运行逐字节相同）。
+
+    ``by_type`` 只在 ``--group-by instrument_type`` 时传入；为 ``None`` 时
+    **不**添加这个键，默认 JSON 的键集合与旧版逐字节一致。
+    """
+    payload = {
         "start": start,
         "end": end,
         "horizons": list(_normalize_horizons(horizons)),
@@ -807,6 +1013,9 @@ def build_payload(*, rows, summary, skipped, horizons, documents,
         "summary": summary,
         "skipped": {key: int((skipped or {}).get(key) or 0) for key in SKIP_KEYS},
     }
+    if by_type is not None:
+        payload["by_type"] = by_type
+    return payload
 
 
 def format_report(payload) -> str:
@@ -831,6 +1040,10 @@ def format_report(payload) -> str:
         format_table(rows),
         format_summary(summary),
     ]
+    if isinstance(data.get("by_type"), Mapping):
+        block = format_by_type(data.get("by_type"), data.get("horizons"))
+        if block:
+            lines.append(block)
     return "\n".join(_fit("\n".join(lines)))
 
 
@@ -923,6 +1136,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--limit", type=int, default=None, metavar="N",
                         help="只取最近 N 份文档")
+    parser.add_argument(
+        "--group-by", choices=GROUP_BY_CHOICES, default="none",
+        help="分组口径：none（默认，三组汇总）或 instrument_type"
+             "（按标的类型拆 can_buy / 池子）",
+    )
     parser.add_argument("--json", action="store_true",
                         help="输出 JSON（键序固定，便于逐字节比对）")
     return parser
@@ -1013,15 +1231,18 @@ def main(argv=None) -> int:
     except Exception as exc:              # noqa: BLE001 - 与指数同属取数失败
         return _fail(f"日线取数器初始化失败：{exc}", 1)
 
-    result = review_documents(docs, bars, index, horizons)
+    result = review_documents(docs, bars, index, horizons,
+                              group_by=args.group_by)
     rows = result["rows"]
     skipped = result["skipped"]
     summary = summarize(rows, horizons)
     usable = int((summary.get("overlap") or {}).get("valid_days") or 0)
+    by_type = (summarize_by_type(rows, horizons)
+               if args.group_by == "instrument_type" else None)
 
     payload = build_payload(
         rows=rows, summary=summary, skipped=skipped, horizons=horizons,
-        documents=len(docs), start=start, end=end,
+        documents=len(docs), start=start, end=end, by_type=by_type,
     )
 
     if usable == 0:

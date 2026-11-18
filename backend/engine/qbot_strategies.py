@@ -946,6 +946,105 @@ def trailing_return(code: str, date_str: str, days: int = 20) -> float | None:
         return None
 
 
+def trailing_volatility(code: str, date_str: str, days: int = 20) -> float | None:
+    """截至 `date_str` 的 `days` 个日收益率的**样本**标准差（`ddof=1`）。
+
+    `selection_rank="lowvol"` 用它做「过线之后怎么排」的低波动对照：买入线仍是
+    `technical score >= buy_score_threshold`，本函数只提供排序键，**不参与**
+    「能不能买」的判定（0.59 分的票不会因为它波动低就变成候选）。
+
+    口径：
+
+    - 返回值单位是「**每交易日**」，**不年化**（要年化请调用方自己乘
+      `sqrt(252)`；排序键只需要单调，乘常数不改变名次，反而容易让人把读数
+      误当成年化波动率）；
+    - 只取 `date <= date_str` 的 K 线（日期先正则化成 `YYYY-MM-DD` 再比较），
+      `date_str` 之后的行一根都不进来。前视偏差不会抛错，只会给出一条漂亮但
+      不可复现的曲线，所以这里必须自己挡住；
+    - 需要 `days + 1` 根收盘价（得到 `days` 个日收益率）；不够返回 `None`
+      （由调用方决定排最后）；
+    - 日收益率 = `diff(closes) / closes[:-1]`，再取 `np.std(..., ddof=1)`。
+      窗口内任一收盘价非有限、分母为 0、收益率出现非有限值（inf/NaN）一律
+      返回 `None` —— 不让一个脏点静默算出一个「看起来很低」的波动率；
+    - 缺 `date`（或 `trade_date`）/`close` 列、`close` 非数值、空帧、
+      `days <= 0`（含 `True` 这种 bool，以及 `2.5` 这种非 int）一律返回
+      `None`。异常在这里吞掉并记 `logger.debug`：波动排序是实验旋钮，一只坏
+      标的不能把整轮回测变成 error。
+
+    数据来源是**只读**的（与 `trailing_return` 同一个契约）：先看已加载的
+    `_bars_cache[symbol]`（值仍是 `(df, ts)` 二元组），没有才
+    `bar_store.load_bars(symbol)`（只读库，不联网、不 save），且**不写回**
+    `_bars_cache`：`_bars_cache` 的键只有 symbol、没有日期区间，把「为算波动
+    临时读出来的」帧留在缓存里，会改掉后续窗口/其它调用看到的帧，同一份参数
+    跑第二遍就可能读到第一遍留下的数据。代价是库读路径每只每交易日重读一次；
+    正常回测里 `prefetch_bars(write=False)` 已把库覆盖的帧放进缓存，走的是
+    上面的命中分支。
+
+    不校验 `_CACHE_TTL`：历史日线不会过期，而「绝不使用未来」由 `date_str`
+    过滤保证，与帧是什么时候取的无关。
+    """
+    try:
+        # bool 是 int 的子类：`days=True` 是笔误，不能当 1 天用；`2.5` 这种
+        # 非 int 也不能悄悄截断成 2。
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            return None
+        symbol = str(code).split(".")[0].zfill(6)
+        cached = _bars_cache.get(symbol)
+        if isinstance(cached, tuple) and cached and cached[0] is not None:
+            df = cached[0]
+        else:
+            # 只读路径：load_bars 不联网、不落库；结果**不**回填 `_bars_cache`。
+            df = bar_store.load_bars(symbol)
+        if df is None or len(df) == 0:
+            return None
+        date_col = "date" if "date" in df.columns else (
+            "trade_date" if "trade_date" in df.columns else None)
+        if date_col is None or "close" not in df.columns:
+            return None
+        dates = _frame_dates(df, date_col)
+        if dates is None or len(dates) != len(df):
+            return None
+        # 整列转 float：任何非数值（"abc"、None、字符串脏值）都会抛错 → None，
+        # 而不是让窗口里恰好干净的那几根静默算出一个数。
+        closes = np.asarray(df["close"], dtype=float)
+        target = str(date_str)[:10]
+        if _dates_monotonic(dates):
+            # 单调帧：`dates <= target` 的根数恰好是 searchsorted(right) 的位置。
+            count = int(np.searchsorted(dates, target, side="right"))
+            if count < days + 1:
+                return None
+            window = closes[count - days - 1:count]
+        else:
+            # 乱序帧：先按日期排好再取窗口末尾，不能拿文件里的行序当时间序。
+            mask = dates <= target
+            if int(mask.sum()) < days + 1:
+                return None
+            picked = np.flatnonzero(mask)
+            picked = picked[np.argsort(dates[mask], kind="stable")]
+            window = closes[picked[-days - 1:]]
+        base_close = float(window[0])
+        last_close = float(window[-1])
+        if not (math.isfinite(base_close) and math.isfinite(last_close)):
+            return None
+        # 分母为 0 会得到 inf/NaN（numpy 默认还会打 RuntimeWarning）：这里显式
+        # 静音，再统一用 isfinite 判掉，和「端点非有限 → None」同一个口径。
+        with np.errstate(divide="ignore", invalid="ignore"):
+            returns = np.diff(window) / window[:-1]
+        # ddof=1 至少要 2 个观测；`days=1` 只有 1 个收益率，样本标准差无定义。
+        if returns.size != days or returns.size < 2:
+            return None
+        if not np.all(np.isfinite(returns)):
+            return None
+        vol = float(np.std(returns, ddof=1))
+        if not math.isfinite(vol):
+            return None
+        return vol
+    except Exception as exc:  # 脏帧/脏列不该让整轮回测变成 error
+        logger.debug("trailing_volatility 失败 %s@%s(%r): %s",
+                     code, date_str, days, exc)
+        return None
+
+
 def _get_cached_price(code: str, date_str: str, col: str) -> float | None:
     """从缓存帧取某个价位；帧过期、或根本没走到那一天，一律返回 None。
 

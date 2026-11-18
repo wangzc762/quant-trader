@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import unittest
@@ -681,6 +682,383 @@ class RecommendationReviewCliTest(unittest.TestCase):
         text_first = _invoke([], docs=docs, bars=bars, index=_index())[1]
         text_second = _invoke([], docs=docs, bars=bars, index=_index())[1]
         self.assertEqual(text_first, text_second)
+
+
+# ── 按标的类型分组（--group-by instrument_type）─────────────────────────────
+
+#: 加 ``--group-by`` **之前**默认报表的逐字节快照（``_world()`` + 无参数运行，
+#: 含 ``print`` 追加的收尾换行）。默认输出必须逐字节不变，所以这里用整段
+#: golden 文本守着 —— 改渲染逻辑时这张表要跟着一起改，不许悄悄变了。
+GOLDEN_REPORT_TEXT = (
+    '生产推荐复盘 - ~ -\n'
+    '文档 1 份，可用 1 份\n'
+    '跳过：缺价 1、未来数据不足 3、非交易日 0、无日期 0、无候选 0\n'
+    '（缺价按标的计，未来数据不足按标的×周期计；跳过的样本不进均值）\n'
+    '逐日明细（收益单位 %，括号内为该周期有效样本数；n/a = 数据不足）\n'
+    '日期        口径           5日          10日          20日\n'
+    '2026-06-01  可买     +15.00(2)     +15.00(2)     +15.00(2)\n'
+    '            池子     +15.00(2)     +15.00(2)     +15.00(2)\n'
+    '            指数         +5.00        +10.00        +20.00\n'
+    '汇总（均值 = 逐日等权收益的均值，胜率 = 收益 > 0 的天数占比；单位 %）\n'
+    '口径              5日 均值     胜率   10日 均值     胜率   20日 均值     胜率\n'
+    '可买                +15.00   +100.0      +15.00   +100.0      +15.00   +100.0\n'
+    '池子                +15.00   +100.0      +15.00   +100.0      +15.00   +100.0\n'
+    '指数                 +5.00   +100.0      +10.00   +100.0      +20.00   +100.0\n'
+    '样本天数             5日 1      10日 1      20日 1\n'
+    '对比（逐日配对差值，只有两侧都有值的日子才配对；单位 %）\n'
+    'can_buy − 池子       +0.00     +0.0       +0.00     +0.0       +0.00     +0.0\n'
+    '池子 − 指数         +10.00   +100.0       +5.00   +100.0       -5.00     +0.0\n'
+    '提示：日观测是重叠窗口，≈ 0 个独立 5 日块（1 个有效文档 / 5）。\n'
+)
+
+#: 同上，默认 ``--json`` 输出的 sha256（键序、浮点格式、跳过计数全都锁住）。
+GOLDEN_JSON_SHA256 = "f3996e2cf950e68b95ad575ef7077e373f31b08e0ab91f2069113f17d2bb89ac"
+
+#: 3 天 × 每天 2–3 只不同类型候选：``(文档日下标, code, 类型, can_buy, 5/10/20 日价)``。
+#: 入场价一律 10.0，所以出场价减 10 再除以 10 就是该周期的收益率。
+TYPED_SPECS = (
+    (0, "A", "stock", True, 11.0, 12.0, 13.0),        # +10% / +20% / +30%
+    (0, "B", "etf_broad", True, 12.0, 13.0, 14.0),    # +20% / +30% / +40%
+    (0, "C", "stock", False, 9.0, 8.0, 7.0),          # -10% / -20% / -30%
+    (1, "D", "stock", True, 13.0, 14.0, 15.0),        # +30% / +40% / +50%
+    (1, "E", "etf_sector", True, 11.0, 11.0, 11.0),   # +10% / +10% / +10%
+    (1, "I", None, False, 12.0, 13.0, 14.0),          # 缺字段 → unknown
+    (2, "F", "etf_strategy", True, 11.0, 12.0, 13.0),  # +10% / +20% / +30%
+    (2, "G", "etf_broad", True, 14.0, 15.0, 16.0),    # +40% / +50% / +60%
+    (2, "H", "nan", True, 10.0, 10.0, 10.0),          # "nan" → unknown，0%
+)
+
+
+def _typed_world():
+    """3 天、每天 2–3 只不同类型的候选（价位见 ``TYPED_SPECS``）。
+
+    手算的 5 日期望：
+
+    - ``can_buy``：stock = (10% + 30%) / 2 = **20%**（C 非可买，不进）；
+      etf_broad = (20% + 40%) / 2 = **30%**；etf_sector = **10%**；
+      etf_strategy = **10%**；unknown = **0%**（只有 H）
+    - ``pool``：stock 先按日等权 —— 第 0 天 (10% − 10%) / 2 = 0%，第 1 天 30%，
+      所以 (0% + 30%) / 2 = **15%**、胜率 **50%**（直接摊平会得到 10%）；
+      unknown = (20% + 0%) / 2 = **10%**、胜率 **50%**（I 只在池子里）
+    """
+    bars, per_day = {}, {}
+    for day_idx, code, tkey, can_buy, price5, price10, price20 in TYPED_SPECS:
+        extra = {} if tkey is None else {"instrument_type": tkey}
+        per_day.setdefault(day_idx, []).append(
+            _row(code, can_buy=can_buy, **extra))
+        bars[code] = _frame([
+            (DAYS[day_idx], 10.0),
+            (DAYS[day_idx + 5], price5),
+            (DAYS[day_idx + 10], price10),
+            (DAYS[day_idx + 20], price20),
+        ])
+    docs = [_doc(DAYS[i], rows) for i, rows in sorted(per_day.items())]
+    return docs, bars
+
+
+def _typed_by_type(horizons=(5, 10, 20)):
+    """跑一遍 ``_typed_world()``，返回 ``(rows, summarize_by_type 结果)``。"""
+    docs, bars = _typed_world()
+    periods = list(horizons)
+    rows = rr.review_documents(docs, bars, _index(), periods,
+                               group_by="instrument_type")["rows"]
+    return rows, rr.summarize_by_type(rows, periods)
+
+
+class ReviewGroupTypeTest(unittest.TestCase):
+    """类型归一化、按日聚合的数值、缺样本的 ``unknown`` 兜底。"""
+
+    def test_instrument_type_normalizes_to_fixed_keys(self):
+        self.assertEqual(rr._instrument_type({"instrument_type": "stock"}), "stock")
+        self.assertEqual(rr._instrument_type({"instrument_type": " ETF_Broad "}),
+                         "etf_broad")
+        self.assertEqual(rr._instrument_type({"instrument_type": "etf_sector"}),
+                         "etf_sector")
+        self.assertEqual(rr._instrument_type({"instrument_type": "etf_strategy"}),
+                         "etf_strategy")
+        self.assertEqual(rr._instrument_type({"instrument_type": "unknown"}),
+                         "unknown")
+
+        for raw in (None, "", "   ", "nan", "NaN", float("nan"), 3, "reits",
+                    "etf", True):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    rr._instrument_type({"instrument_type": raw}), "unknown")
+        self.assertEqual(rr._instrument_type({}), "unknown")
+        self.assertEqual(rr._instrument_type({"instrument_type": ["stock"]}),
+                         "unknown")
+        self.assertEqual(rr._instrument_type(None), "unknown")
+
+    def test_daily_type_means_match_hand_computed_values(self):
+        _rows, by_type = _typed_by_type()
+        self.assertEqual(list(by_type), list(rr.TYPED_GROUP_KEYS))
+        can_buy, pool = by_type["can_buy"], by_type["pool"]
+        for name in rr.TYPED_GROUP_KEYS:
+            self.assertEqual(list(by_type[name]), list(rr.TYPE_KEYS))
+
+        # can_buy：每天同类先等权，再对天取均值。
+        self.assertAlmostEqual(can_buy["stock"][5]["mean"], 0.20)
+        self.assertEqual(can_buy["stock"][5]["win_rate"], 1.0)
+        self.assertEqual(can_buy["stock"][5]["days"], 2)
+        self.assertEqual(can_buy["stock"][5]["obs"], 2)
+        self.assertAlmostEqual(can_buy["etf_broad"][5]["mean"], 0.30)
+        self.assertEqual(can_buy["etf_broad"][5]["days"], 2)    # B + G
+        self.assertAlmostEqual(can_buy["etf_sector"][5]["mean"], 0.10)
+        self.assertEqual(can_buy["etf_sector"][5]["obs"], 1)
+        self.assertAlmostEqual(can_buy["etf_strategy"][5]["mean"], 0.10)
+        self.assertAlmostEqual(can_buy["unknown"][5]["mean"], 0.0)
+        self.assertEqual(can_buy["unknown"][5]["days"], 1)      # 只有 H
+        self.assertEqual(can_buy["unknown"][5]["win_rate"], 0.0)
+
+        # 池子：第 0 天两只 stock 先等权（0%），再和 30% 平均 → 15% / 50%。
+        self.assertAlmostEqual(pool["stock"][5]["mean"], 0.15)
+        self.assertEqual(pool["stock"][5]["win_rate"], 0.5)
+        self.assertEqual(pool["stock"][5]["days"], 2)
+        self.assertEqual(pool["stock"][5]["obs"], 3)           # C 只在池子里
+        self.assertAlmostEqual(pool["unknown"][5]["mean"], 0.10)
+        self.assertEqual(pool["unknown"][5]["win_rate"], 0.5)
+        self.assertEqual(pool["unknown"][5]["days"], 2)
+        self.assertEqual(pool["unknown"][5]["obs"], 2)         # I + H
+
+        # 10 / 20 日同样只换价位，抽查 stock 与 etf_broad。
+        self.assertAlmostEqual(can_buy["stock"][10]["mean"], 0.30)   # (20+40)/2
+        self.assertAlmostEqual(can_buy["stock"][20]["mean"], 0.40)   # (30+50)/2
+        self.assertAlmostEqual(pool["stock"][10]["mean"], 0.20)      # (0+40)/2
+        self.assertAlmostEqual(pool["stock"][20]["mean"], 0.25)      # (0+50)/2
+        self.assertAlmostEqual(can_buy["etf_broad"][20]["mean"], 0.50)
+
+    def test_by_type_is_only_attached_when_requested(self):
+        docs, bars = _typed_world()
+        plain = rr.review_documents(docs, bars, _index(), [5])
+        self.assertNotIn("by_type", plain["rows"][0])
+        typed = rr.review_documents(docs, bars, _index(), [5],
+                                    group_by="instrument_type")
+        row = typed["rows"][0]
+        self.assertIn("by_type", row)
+        self.assertEqual(set(row["by_type"]), set(rr.TYPED_GROUP_KEYS))
+        for name in rr.TYPED_GROUP_KEYS:
+            self.assertEqual(list(row["by_type"][name]), list(rr.TYPE_KEYS))
+            self.assertEqual(list(row["by_type"][name]["stock"]), [5])
+        # 未知 group_by 只是不分组，不抛错。
+        self.assertNotIn("by_type", rr.review_documents(
+            docs, bars, _index(), [5], group_by="sector")["rows"][0])
+
+    def test_type_without_samples_keeps_row_with_na(self):
+        docs = [_doc(DAYS[0], [_row("A", instrument_type="stock"),
+                              _row("B", instrument_type="etf_broad")])]
+        bars = {
+            "A": _frame([(DAYS[0], 10.0), (DAYS[5], 11.0)]),
+            "B": _frame([(DAYS[0], 10.0), (DAYS[5], 12.0)]),
+        }
+        rows = rr.review_documents(docs, bars, _index(), [5],
+                                   group_by="instrument_type")["rows"]
+        by_type = rr.summarize_by_type(rows, [5])
+        for tkey in ("etf_sector", "etf_strategy", "unknown"):
+            cell = by_type["can_buy"][tkey][5]
+            self.assertIsNone(cell["mean"])
+            self.assertIsNone(cell["win_rate"])
+            self.assertEqual(cell["days"], 0)
+            self.assertEqual(cell["obs"], 0)
+
+        text = rr.format_by_type(by_type, [5])
+        line = next(item for item in text.splitlines()
+                    if item.startswith("etf_sector"))
+        self.assertEqual(line.split(), ["etf_sector", "0", "n/a", "n/a"])
+        self.assertIn("unknown", text)
+        # 顺序固定：即使没有样本，类型行也按 TYPE_KEYS 排。
+        positions = [text.index(key) for key in rr.TYPE_KEYS]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_missing_one_horizon_only_that_cell_is_na(self):
+        # 只有 5 日价位：10/20 日该格必须是 n/a，5 日那两格照常有值。
+        docs = [_doc(DAYS[0], [_row("A", instrument_type="stock")])]
+        bars = {"A": _frame([(DAYS[0], 10.0), (DAYS[5], 11.0)])}
+        rows = rr.review_documents(docs, bars, _index(), [5, 10, 20],
+                                   group_by="instrument_type")["rows"]
+        by_type = rr.summarize_by_type(rows, [5, 10, 20])
+        self.assertAlmostEqual(by_type["can_buy"]["stock"][5]["mean"], 0.10)
+        for horizon in (10, 20):
+            cell = by_type["can_buy"]["stock"][horizon]
+            self.assertIsNone(cell["mean"])
+            self.assertIsNone(cell["win_rate"])
+            self.assertEqual(cell["days"], 0)
+
+        text = rr.format_by_type(by_type, [5, 10, 20])
+        line = next(item for item in text.splitlines()
+                    if item.startswith("stock"))
+        self.assertEqual(line.split(), ["stock", "1", "+10.00", "+100.0",
+                                        "n/a", "n/a", "n/a", "n/a"])
+        _assert_within_width(self, text)
+
+    def test_empty_input_yields_zeroed_cells(self):
+        summary = rr.summarize_by_type([], [5, 10])
+        for name in rr.TYPED_GROUP_KEYS:
+            for tkey in rr.TYPE_KEYS:
+                for horizon in (5, 10):
+                    cell = summary[name][tkey][horizon]
+                    self.assertIsNone(cell["mean"])
+                    self.assertIsNone(cell["win_rate"])
+                    self.assertEqual(cell["days"], 0)
+        self.assertEqual(rr.summarize_by_type(None, [5])["pool"]["stock"][5]["days"], 0)
+
+
+class ReviewGroupFormatTest(unittest.TestCase):
+    """分组表的排版：两块标题、类型顺序、n/a、列宽、报表挂载。"""
+
+    def test_table_has_two_blocks_and_fixed_type_order(self):
+        _rows, by_type = _typed_by_type()
+        text = rr.format_by_type(by_type, [5, 10, 20])
+        self.assertTrue(text.startswith("按类型分组（can_buy）"))
+        self.assertIn("按类型分组（pool）", text)
+        for tkey in rr.TYPE_KEYS:
+            self.assertEqual(text.count(tkey), 2, f"{tkey} 应各占一行（两块）")
+        _assert_within_width(self, text)
+
+        can_buy_block, pool_block = text.split("按类型分组（pool）")
+        can_buy_stock = next(item for item in can_buy_block.splitlines()
+                             if item.startswith("stock"))
+        self.assertEqual(can_buy_stock.split()[:4],
+                         ["stock", "2", "+20.00", "+100.0"])
+        pool_stock = next(item for item in pool_block.splitlines()
+                          if item.startswith("stock"))
+        self.assertEqual(pool_stock.split()[:4],
+                         ["stock", "2", "+15.00", "+50.0"])
+        # 只有 5 日一个周期时列数收敛到 4 个单元格。
+        text5 = rr.format_by_type(by_type, [5])
+        self.assertNotIn("10日", text5)
+        _assert_within_width(self, text5)
+
+    def test_report_includes_group_section_only_when_requested(self):
+        docs, bars = _typed_world()
+        rows = rr.review_documents(docs, bars, _index(), [5],
+                                   group_by="instrument_type")["rows"]
+        summary = rr.summarize(rows, [5])
+        skipped = rr.review_documents(docs, bars, _index(), [5])["skipped"]
+        plain = rr.build_payload(rows=rows, summary=summary, skipped=skipped,
+                                 horizons=[5], documents=3,
+                                 start=DAYS[0], end=DAYS[2])
+        typed = rr.build_payload(rows=rows, summary=summary, skipped=skipped,
+                                 horizons=[5], documents=3,
+                                 start=DAYS[0], end=DAYS[2],
+                                 by_type=rr.summarize_by_type(rows, [5]))
+        self.assertNotIn("by_type", plain)
+        self.assertNotIn("按类型分组", rr.format_report(plain))
+        report = rr.format_report(typed)
+        self.assertIn("按类型分组（can_buy）", report)
+        self.assertIn("按类型分组（pool）", report)
+        _assert_within_width(self, report)
+
+    def test_string_horizon_keys_are_tolerated(self):
+        # JSON 往返后周期键会变成字符串；渲染不能因此整行变 n/a。
+        by_type = json.loads(json.dumps({
+            "can_buy": {"stock": {5: {"mean": 0.0123, "win_rate": 1.0,
+                                      "days": 1, "obs": 1}}},
+        }))
+        text = rr.format_by_type(by_type, [5])
+        self.assertIn("+1.23", text)
+        self.assertIn("+100.0", text)
+
+    def test_format_by_type_tolerates_empty_input(self):
+        self.assertEqual(rr.format_by_type(None, [5]), "")
+        self.assertEqual(rr.format_by_type({}, [5]), "")
+        self.assertEqual(rr.format_by_type({"can_buy": {}}, []), "")
+
+
+class ReviewGroupCliTest(unittest.TestCase):
+    """``--group-by`` 的参数校验、JSON 结构、文本输出。"""
+
+    def test_json_without_group_by_has_no_by_type(self):
+        docs, bars = _typed_world()
+        payload = json.loads(_invoke(["--json"], docs=docs, bars=bars,
+                                     index=_index())[1])
+        self.assertNotIn("by_type", payload)
+        self.assertNotIn("by_type", payload["rows"][0])
+
+    def test_json_with_group_by_adds_by_type(self):
+        docs, bars = _typed_world()
+        code, out, err = _invoke(["--group-by", "instrument_type", "--json"],
+                                 docs=docs, bars=bars, index=_index())
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(list(payload)[-1], "by_type")     # 新增键排在最后
+        by_type = payload["by_type"]
+        self.assertEqual(list(by_type), list(rr.TYPED_GROUP_KEYS))
+        for name in rr.TYPED_GROUP_KEYS:
+            self.assertEqual(list(by_type[name]), list(rr.TYPE_KEYS))
+            for tkey in rr.TYPE_KEYS:
+                self.assertEqual(list(by_type[name][tkey]), ["5", "10", "20"])
+                self.assertEqual(set(by_type[name][tkey]["5"]),
+                                 {"mean", "win_rate", "days", "obs"})
+        self.assertAlmostEqual(by_type["pool"]["stock"]["5"]["mean"], 0.15)
+        self.assertAlmostEqual(by_type["can_buy"]["unknown"]["5"]["mean"], 0.0)
+        self.assertEqual(by_type["can_buy"]["etf_sector"]["5"]["days"], 1)
+
+    def test_group_by_respects_horizon_subset(self):
+        docs, bars = _typed_world()
+        payload = json.loads(_invoke(
+            ["--group-by", "instrument_type", "--horizons", "10", "--json"],
+            docs=docs, bars=bars, index=_index())[1])
+        self.assertEqual(list(payload["by_type"]["pool"]["stock"]), ["10"])
+        self.assertAlmostEqual(
+            payload["by_type"]["pool"]["stock"]["10"]["mean"], 0.20)
+
+    def test_text_output_prints_both_group_blocks(self):
+        docs, bars = _typed_world()
+        code, out, err = _invoke(["--group-by", "instrument_type"],
+                                 docs=docs, bars=bars, index=_index())
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("按类型分组（can_buy）", out)
+        self.assertIn("按类型分组（pool）", out)
+        self.assertIn("etf_strategy", out)
+        _assert_within_width(self, out)
+
+    def test_group_by_none_matches_default(self):
+        docs, bars = _typed_world()
+        default = _invoke([], docs=docs, bars=bars, index=_index())[1]
+        explicit = _invoke(["--group-by", "none"], docs=docs, bars=bars,
+                           index=_index())[1]
+        self.assertEqual(default, explicit)
+        self.assertNotIn("按类型分组", explicit)
+
+    def test_invalid_group_by_returns_two(self):
+        for bad in (["--group-by", "sector"], ["--group-by", ""],
+                    ["--group-by"]):
+            with self.subTest(argv=bad):
+                code, out, _err = _capture(bad)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+
+
+class ReviewGroupDefaultOutputTest(unittest.TestCase):
+    """默认输出（不带 ``--group-by``）必须与加功能之前逐字节相同。"""
+
+    def test_default_text_report_matches_golden(self):
+        docs, bars = _world()
+        code, out, err = _invoke([], docs=docs, bars=bars, index=_index())
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out, GOLDEN_REPORT_TEXT)
+
+    def test_default_json_matches_golden_hash(self):
+        docs, bars = _world()
+        out = _invoke(["--json"], docs=docs, bars=bars, index=_index())[1]
+        self.assertEqual(hashlib.sha256(out.encode("utf-8")).hexdigest(),
+                         GOLDEN_JSON_SHA256)
+
+    def test_default_json_key_sets_are_still_the_old_ones(self):
+        docs, bars = _world()
+        payload = json.loads(_invoke(["--json"], docs=docs, bars=bars,
+                                     index=_index())[1])
+        self.assertEqual(list(payload),
+                         ["start", "end", "horizons", "documents",
+                          "usable_documents", "rows", "summary", "skipped"])
+        self.assertEqual(list(payload["rows"][0]),
+                         ["day", "candidates", "can_buy", "buyable",
+                          "regime_blocked", "groups"])
+        self.assertEqual(list(payload["summary"]),
+                         ["horizons", "groups", "comparisons", "overlap"])
 
 
 if __name__ == "__main__":   # pragma: no cover

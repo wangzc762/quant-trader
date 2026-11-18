@@ -262,7 +262,8 @@ class Rel20ConfigTest(unittest.TestCase):
 
     def test_rank_literal_is_registered(self):
         self.assertEqual(
-            bt._SELECTION_RANKS, ("score", "reverse", "random", "rel20"))
+            bt._SELECTION_RANKS,
+            ("score", "reverse", "random", "rel20", "lowvol"))
 
     def test_engine_accepts_rel20_and_ignores_seed(self):
         eng = self._engine(selection_rank="rel20", selection_random_seed=7)

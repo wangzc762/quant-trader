@@ -102,7 +102,7 @@ MODE_FLAGS = {"off": False, "on": True}
 #: `random` 与引擎同口径，缺 seed 时引擎会落回 score，脚本不替它编种子；
 #: `rel20` = 按 20 日动量从高到低排，验证「横截面动量排序是否比技术分排序有
 #: 信息」——买入线仍是 0.60，只换过线之后的排序。
-SELECTION_RANKS = ("score", "reverse", "random", "rel20")
+SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol")
 DEFAULT_SELECTION_RANK = "score"
 
 #: 成功记录固定的 15 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。

@@ -1169,7 +1169,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="off=原口径，on=打开大盘闸门（同 A/B 脚本）")
     parser.add_argument("--selection-rank", dest="selection_rank",
                         default=DEFAULT_SELECTION_RANK, choices=SELECTION_RANKS,
-                        metavar="{score,reverse,random,rel20}",
+                        metavar="{score,reverse,random,rel20,lowvol}",
                         help=f"选股排序口径（默认 {DEFAULT_SELECTION_RANK}）")
     parser.add_argument("--regime-position-scale", dest="regime_position_scale",
                         choices=("on", "off"), default=None,
