@@ -11481,3 +11481,50 @@ JSON 顶层键是 `{"base", "bands"}`（`bands` 是数组）—— 第一次探�
 2. 归因（`deep_attribution`）等「下个交易日 + n≥5」。
 3. 深度额度 A/B/C 待用户定。
 4. 挂起、不再重复：止损/止盈宽度、按档位/波动率改仓位、最小单笔金额、排序变体（都已在 45 段尺子上判负或落在噪声内）。
+
+## 第 4 轮 analyze（2026-11-18 09:05）—— 生产侧没有成本数据；改做「离买入还差多远」
+
+### 4.1 生产侧成本账本：做不了（数据不存在）
+只读探针（`data/r4_probe.py`，`mysql_db.get_transactions(limit=5000)`）：
+```
+available: True    transactions: 16
+keys: [amount, created_at, id, module, price, purchase_date, quantity, stock_code, stock_name, trans_type]
+first: 2026-05-25 买 588200 100 股 @3.819（金额 381.9）
+last : 2026-08-28 卖 510210 1000 股 @1.009（金额 1009.0）
+sides: {'?': 16}   ← trans_type 是 buy/sell，我的探测键名写错了，不是数据问题
+账户: total_investment 5893.06 / available_cash 5582.36 / 市值 0 / 持仓 0
+```
+- 16 条全是 `module="手动"` —— **算法上线以来一笔实盘成交都没有**（最后一条也是手动卖）。
+- 没有 `commission` / `stamp_duty` 字段 → 算不出真实手续费，只能按规则估，而 16 条手工单估出来没有统计意义。
+→ **撤回上一轮待办 #1**：生产侧成本账本在这套库里没有数据支撑，不是工程问题。
+
+### 4.2 那这两周真正卡住用户的是什么
+`market_regime.get_regime()` 实测（09:05）：
+```
+regime=防御  allow_buy=False  close=3976.46  ma20=4051.00  ma60=4327.93
+drawdown=15.86%  →  隐含 60 日高点 4726.00
+需要收盘 ≥ 4253.40 才把回撤压到 10% 以下（+6.97%）
+或 60 日高点回落到 ≤ 4418.29（现在 4726.00）
+均线条件：站上 4051.00 即可（+1.87%）
+宽度 breadth=None（不阻断）
+```
+判据来自 `backend/engine/market_regime.py:213-239`（只读核对过）：防御 = `close<ma20 且 close<ma60` **或** `回撤≥10%` **或** `宽度<0.20`。所以**当前唯一的硬约束是回撤 +6.97%**，均线只差 1.87%。
+
+用户现在从日报里只能看到「0 天可执行」，看不出「还差多少、差在哪」。这是这一轮要做的东西。
+
+### 4.3 本轮实现（两个 worker + 我）
+| worker | 文件 | 交付 |
+|---|---|---|
+| `regime-gap` | 新建 `backend/engine/regime_gap.py` + 新建 `backend/tests/test_regime_gap.py` | 纯函数 `resume_conditions(regime: dict) -> dict`：`{"blocked": bool, "conditions": [{key,label,ok,detail}], "line": str}`；三条条件（均线 / 回撤 / 宽度），全部满足时 `blocked=False` 且 `line=""`；非防御档直接 `blocked=False`；数值缺失/非数值一律 `ok=True`（不知道就不阻断），但 detail 要写明「未知」 |
+| `resume-line` | `backend/job_defs.py` + 新建 `backend/tests/test_job_defs_resume.py` | 日报在「为什么没买」之后插入一行 `离买入还差：…`（只在 `blocked` 时出现）；`_resume_line_for_report()` 惰性 import + 异常静默返回 `""`；既有行序与逐字节输出不变 |
+| 我 | `backend/scripts/audit_production.py` + `data/` 跑批 + journal | 体检报表加同名小节；真机验证；容器全量留到 test 相位 |
+
+**契约（写死，两个 worker 都按这个写）**
+`resume_conditions(regime)` 返回：
+- `conditions` 顺序固定 `("ma", "drawdown", "breadth")`；
+- `ma.ok = not (close < ma20 and close < ma60)`；`detail` 形如 `收盘 3976.46，需站上 4051.00（+1.87%）`（已满足时 `detail` 写 `已站上 MA20 4051.00`）；
+- `drawdown.ok = drawdown_pct < 10`；未满足时 `detail` 形如 `回撤 15.86%，需低于 10%：收盘 ≥4253.40（+6.97%）或 60 日高点回落到 ≤4418.29`；
+- `breadth.ok = breadth is None or breadth >= 20`（注意 regime dict 里的 `breadth` 是 0..1 小数还是百分数要先确认，不确定就按「≤1 视为小数」归一）；未知时 `detail` 写 `市场宽度未知`；
+- `line` = `离买入还差：均线 +1.87%、回撤 +6.97%`（只列未满足项，两位小数，用 `、` 连接）；全满足 → `""`。
+
+**预登记**：①非防御档：`line == ""` 且日报逐字节不变；②防御档：行只出现一次、位于「为什么没买」之后；③容器全量绿（基线 6436）；④真机输出与 4.2 的数字一致（±0.01）。
