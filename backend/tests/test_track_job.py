@@ -308,7 +308,7 @@ MERGE_STATS = {"added": 3, "updated": 4, "kept": 5, "dropped": 1, "total": 11}
 
 
 class TrackJobRunRebuildTest(unittest.TestCase):
-    """周六重建：``merge_track`` 计数平铺进结果，默认窗口 90 天。"""
+    """周六重建：``merge_track`` 计数平铺进结果，默认窗口 180 天。"""
 
     def _run(self, *, path="data/track.jsonl", recorder=None, days=_UNSET,
              load_documents=None):
@@ -331,12 +331,18 @@ class TrackJobRunRebuildTest(unittest.TestCase):
         self.assertNotIn("error", result)
         self.assertNotIn("written", result)      # 重建报计数，不报 written
 
-    def test_default_window_is_ninety_days(self):
+    def test_default_window_covers_sixty_trading_days(self):
+        """180 个自然日：60 个交易日的收益才等得到（90 天会卡在边界上）。
+
+        2026-11-18 实测 `--days 90` 的 60 日样本 n=0，所以默认窗口放大一倍；
+        `merge_track` 只覆盖主键、窗口外的旧行照旧保留。
+        """
         seen = []
         result, _recorder = self._run(load_documents=_loader(_docs(), seen))
-        start = (FIXED_TODAY - timedelta(days=89)).isoformat()
+        start = (FIXED_TODAY - timedelta(days=179)).isoformat()
         self.assertEqual(seen, [(start, "2026-11-18")])
-        self.assertEqual(result["start"], "2026-08-21")
+        self.assertEqual(result["start"], "2026-05-23")
+        self.assertEqual(job.REBUILD_DAYS, 180)
 
     def test_rows_and_path_are_forwarded(self):
         _result, recorder = self._run(path="data/custom.jsonl")
