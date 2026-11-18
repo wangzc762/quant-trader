@@ -13638,3 +13638,64 @@ test_job_defs_track_line.py                1         1        True
 2. 明天 08:45 后的三项核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
 3. 用户决策仍欠：`score` vs `lowvol`（回撤 7.54pp / 5.04pp）；
 4. 更远的：把「推荐留痕」也接进 `audit_production --json` 的稳定契约说明（现在 `track` 键在末尾，未写进 docstring 契约表）。
+
+## 第 37 轮 analyze（2026-11-18 晚，接第 36 轮 test）
+
+### 37.1 先看状态与待办
+
+- 代码状态：HEAD `f126b0a`，容器全量 7527 绿（第 36 轮验过），工作树干净。
+- 待办四条：①「旁路桩」做成可执行检查（第 36 轮清点出来的）；②明天 08:45 后的三项核对；③用户决策 `score` vs `lowvol`；④`track` 键写进 `audit_production` 的契约说明。
+- ②做不了：现在是 19:0x，盘前那一班是 11-19 08:45。③要等用户。**①和④本轮可做，且互不相干。**
+
+### 37.2 ① 为什么值得做：这类回归只能在容器里发现
+
+第 36 轮真的红了一次：`test_job_defs_shadow` 的夹具把其它旁路都桩了、漏了新加的留痕行；本机没有台账文件 → 那行本来就空 → 绿；容器有真实台账 → 多一行 → 位置断言被挤开。
+
+清点结果：**10 个会构造日报正文的测试文件里只有 2 个桩了留痕**，其余 8 个靠「断言用相对顺序」或「根本不数行」活着。这不是当下的 bug，是**下一个人加旁路时必踩的坑**，而坑只在容器里显形。
+
+设计（自维护，不靠手写清单）：
+
+```python
+候选 = [name for name in dir(job_defs) if name.startswith("_") and name.endswith("_for_report")]
+检查对象 = 源码里出现 `_job_daily_report(` 或 `_daily_report_text(` 的测试文件
+要求 = 每个检查对象桩掉候选里的每一个
+基线 = 当前已知的 8 个文件 × 缺失集合（冻结，不修）
+判据 = 只对**基线之外的缺失**报红；基线里已修好的应同时从基线移除
+```
+
+为什么用「基线 + 棘轮」而不是一次性修好 8 个文件：修它们是 8 个互不相干的文件、几十条断言，风险与收益不成比例；而**防止新增**只需要一条测试。等哪天真的因为某文件红了，再逐个改。
+
+### 37.3 ④ 为什么值得做：`build_report` 的键序是事实契约
+
+`backend/scripts/audit_production.py:build_report()` 现在返回：
+
+```
+bars, screening, account, regime, budget, warnings,   # 六键主体
+no_trade_reason, resume,                              # 追加（只准追加末尾）
+[track]                                               # 可选，最后
+```
+
+但 **docstring 的 `Returns` 只写了六键**，`resume` 是第 27 轮加的时候漏掉的。注释里写着「新键只准追加在末尾」，却没有一条测试守着它 —— 而 CLI 的 `--json` 是给人（和下游脚本）读的。
+
+### 37.4 本轮要做的两件事
+
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `bypass-guard` | 新建 `backend/tests/test_report_bypass_guard.py` | 动态枚举 `_*_for_report` 旁路 + 基线棘轮，只对新增缺失报红 |
+| `report-contract` | 新建 `backend/tests/test_audit_contract.py`、`backend/scripts/audit_production.py`（只改 docstring） | 钉住 `build_report` 键序（含 `resume`、可选 `track`）与 `format_report` 行序 |
+| 我（串行） | journal、HANDOFF、容器全量、真机 | 验收与文档 |
+
+两件都在测试侧，不碰生产行为；文件互斥。
+
+### 37.5 预登记判据
+
+1. `bypass-guard`：对当前 HEAD **是绿的**（基线覆盖了 8 个已知缺失）；人为给某个已桩好的文件删掉一条桩 → **变红**，并把文件名与缺失的旁路名打出来；
+2. `report-contract`：`list(build_report(...))` 严格等于 8 键（不传 track）/ 9 键（传 track，且 `track` 在最后）；`format_report` 对一个固定 dict 输出行数与顺序固定；docstring 的 `Returns` 与实测键集一致；
+3. 两件都不改动生产逻辑（`git diff --stat` 只能出现在测试文件与 docstring）；
+4. 容器全量 ≥7527 且 0 失败。
+
+### 37.6 欠着的事
+
+- 明天 08:45 后：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘。
+- 用户决策：`score` vs `lowvol`（回撤 7.54pp / 5.04pp）。
+- 更远：`REPORT_BYPASSES` 若真被证明好用，可以考虑把「旁路」这件事本身文档化到 HANDOFF 的开发须知里。
