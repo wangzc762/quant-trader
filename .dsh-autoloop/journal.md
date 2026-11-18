@@ -12942,3 +12942,37 @@ etf_strategy    3    +0.92   +66.7     +1.61  +100.0       n/a     n/a
 **保留但不启用**：`selection_rank="volblend"` 与 `selection_prefilter_top` 都作为默认关闭的设施留在代码里（`_SELECTION_RANKS` 末尾 + 显式配置才生效），并在配置文档里写清「prefilter 在候选数中位 6 时几乎不绑」。
 
 **这一轮真正回答了什么问题**：选股维度已经探到边界 —— score（收益优先）、lowvol（回撤优先）两点构成前沿，中间的混法都在前沿内侧。下一步不该再调排序，而该决定**站在前沿的哪一点**（这是用户的风险偏好，不是算法能替他决定的），或者去动前沿本身（本金 2 万才能纳入个股，见 `capital_scan`）。
+
+
+## 第 26 轮
+
+### 26.1 开工前的口径核对（生产配置到底开了什么）
+
+上一轮把选股维度探到了边界，所以这一轮先确认「还有哪些旋钮在生产里真的在生效」，免得又做一堆惰性开关：
+
+```
+risk: max_stocks=5, max_position_pct=0.2, stop_loss_pct=0.08, take_profit_pct=0.35,
+      regime_position_scale（键存在）, hold_mode_regimes（键存在）
+screening: deploy_cash_pct=0.75（YAML 里写 0.70，Mongo 覆盖成 0.75）, top_n=15
+不存在：rotation（→ max_hold_days=0、replace_weakest_gap=0 都关）、
+        max_etf_picks、max_sector_etf、selection_rank
+```
+
+两个直接结论：
+
+1. **换仓类旋钮在生产里是惰性的**。`replace_weakest_gap` 与 `max_hold_days` 都在 `rotation` 下，生产没配 → 卖出只有「止损 8% / 止盈 35%」两条路。所以我本来想做的 `min_hold_days`（最短持有期，防 churn）**没有作用面**，本轮不做 —— 这个判断用一次只读探针就砍掉了一整块工作。
+2. **选股排序走默认 score**，`max_etf_picks` / `max_sector_etf` 都没开。也就是说生产就是「每天取综合分前 15、买得起且未被闸门拦的前 5，止损 8%/止盈 35%」。
+
+### 26.2 本轮选定的方向：把「推荐清单的表现」变成可累积的留痕
+
+理由：26 轮下来，回测能问的问题基本问完了（选股无 alpha、择时无信号、仓位只是杠杆、成本与本金是硬约束）。唯一还没被系统利用的证据源是**线上的推荐流本身** —— 6 月以来每天 08:52 都在写 `screening_results`，但我们只做过两次一次性研究（第 19 轮前瞻收益、第 24 轮按类型分组）。一次性研究的结论会随样本漂移，而**留痕会自己长大**：每天追加一行，三个月后就能回答「这套推荐在真实时间轴上到底有没有超额」。
+
+设计（append-only，不改生产行为）：
+
+- 新模块 `backend/engine/recommendation_track.py`：把一份文档展开成「每天每只候选 × 每个 horizon」的行，入场 = 文档日收盘、出场 = 其后第 n 个交易日收盘（与第 19 轮同口径，便于对照），带基准超额。
+- 新 CLI `backend/scripts/recommendation_track.py`：读文档 → 取 K 线 → 追加 JSONL → 打印汇总（按 horizon 的均值/中位/胜率/超额）。
+- 主键 `(day, code, horizon)` 去重 → 同一天重跑幂等。
+
+并行拆分（文件互斥）：`track-engine`（`backend/engine/recommendation_track.py` + 新测试）、`track-cli`（`backend/scripts/recommendation_track.py` + 新测试）；我负责真机回填 86 份文档、口径核对、journal/HANDOFF、容器全量。
+
+预登记判据：①同一天跑两次，第二次写入 0 行；②`--json` 键序稳定且 `generated_at` 为北京时间；③86 份文档回填后，5 日超额应与第 19 轮探针（can_buy − 同批等权 = −0.17）同号同量级；④本地新增测试全绿、容器 ≥7249 且 0 失败。
