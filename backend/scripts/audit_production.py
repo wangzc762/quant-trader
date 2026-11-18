@@ -626,7 +626,34 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     # 新键**只准追加在末尾**：上面六个键的名字/顺序/类型是契约（单测按键序
     # 比对），新键一律往后挂，既有位置一个都不许动。
     report["no_trade_reason"] = no_trade_reason(report)
+    report["resume"] = _resume_view(regime)
     return report
+
+
+def _resume_view(regime: Any) -> dict:
+    """「离买入还差」视图（`backend.engine.regime_gap.resume_conditions`）。
+
+    为什么放在脚本里而不是直接调：`regime_gap` 是后加的模块，老部署里可能
+    不存在。这里的契约是「拿不到就当没有」—— 返回 `line` 为空串，报表不上
+    这一行，其它输出逐字节不变。任何异常（ImportError / 属性缺失 / 脏 dict）
+    都降级成空视图，不让体检因为一行提示而 rc 2。
+    """
+    empty = {"blocked": False, "line": "", "conditions": []}
+    try:  # 惰性：模块缺席时导入本身就会抛，必须包住
+        from backend.engine import regime_gap
+        result = regime_gap.resume_conditions(regime if isinstance(regime, Mapping) else {})
+    except Exception:  # noqa: BLE001 - 一行提示不值得中断体检
+        return empty
+    if not isinstance(result, Mapping):
+        return empty
+    conditions = result.get("conditions")
+    conditions = [dict(item) for item in conditions if isinstance(item, Mapping)] \
+        if isinstance(conditions, (list, tuple)) else []
+    return {
+        "blocked": bool(result.get("blocked")),
+        "line": _text(result.get("line")) or "",
+        "conditions": conditions,
+    }
 
 
 # ── 公开 API：影子与净值告警 ───────────────────────────────────────────────
@@ -1140,6 +1167,10 @@ def format_report(report: dict) -> str:
     screening_days = _fmt_int(screening.get("days"))
     # 只在真有一句话时插入，否则整份报表逐字节不变（位置：单笔预算之后、分隔线之前）。
     reason_line = _no_trade_line(data)
+    # 「离买入还差」：`build_report` 已经算好（模块缺席时是空视图），这里只取
+    # 现成的字符串，不在渲染期再调一次模型。
+    resume = data.get("resume") if isinstance(data.get("resume"), Mapping) else {}
+    resume_line = _clip_line(_text(resume.get("line")) or "")
 
     lines = [
         _HEADER,
@@ -1166,6 +1197,7 @@ def format_report(report: dict) -> str:
          f"MA20 {_fmt(regime.get('ma20'))}  "
          f"MA60 {_fmt(regime.get('ma60'))}  "
          f"回撤 {_fmt(regime.get('drawdown_pct'))}%"),
+        *([resume_line] if resume_line else []),
         f"单笔预算  {_fmt(data.get('budget'))} 元",
         *([reason_line] if reason_line else []),
         _DIVIDER,

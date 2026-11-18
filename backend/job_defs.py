@@ -1949,11 +1949,53 @@ def _no_trade_line_for_report(day: str, *, days: int = 7) -> str:
         return ""
 
 
+def _resume_line_for_report(*, regime=None, days: int = 0) -> str:
+    """日报「离买入还差」一行：防御档时把还差多少写清楚。
+
+    文案由 :func:`backend.engine.regime_gap.resume_conditions` 决定::
+
+        离买入还差：均线 +1.87%、回撤 +6.97%
+
+    ``regime`` 不传时惰性调 ``market_regime.get_regime()``；``regime_gap`` 是与
+    日报并行开发的旁路模块，尚未落地时这里必须当作「没有这一行」：import 失败、
+    调用入口缺失、调用抛异常、返回非 dict、``line`` 非字符串或纯空白，一律返回
+    ``""`` 且只留一条 debug 日志 —— 日报不能因为一句话而挂，模块不在时正文必须
+    与今天逐字节相同。
+
+    ``days`` 只为与其它 ``_*_for_report`` 的签名保持一致（有的按窗口取数）；
+    本行不使用它：「离买入还差」是此刻的事，与回看窗口无关。
+    """
+    try:
+        if regime is None:
+            from backend.engine import market_regime
+
+            regime = market_regime.get_regime()
+    except Exception as exc:          # noqa: BLE001 - 日报旁路，失败就当没有
+        logger.debug("[日报] 市场档位取不到，跳过「离买入还差」: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+
+    try:
+        from backend.engine import regime_gap
+
+        result = regime_gap.resume_conditions(regime)
+    except Exception as exc:          # noqa: BLE001 - 模块未落地/入口缺失/调用失败
+        logger.debug("[日报] 「离买入还差」不可用，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+
+    if not isinstance(result, dict):
+        return ""
+    line = result.get("line")
+    return line.strip() if isinstance(line, str) else ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
                        no_trade_line: str = "",
+                       resume_line: str = "",
                        audit_line: str = "",
                        shadow_line: str = "",
                        maturity_line: str = "") -> str:
@@ -1980,6 +2022,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
     ``no_trade_line`` 为空时逐字节不变；非空时紧跟体检行之后（顺序：新闻 →
     预算 → 体检 → 为什么没买 → 影子 → 执行层）：空仓时读者第一个想问的是
     「为什么没买」，它比影子对比更靠前。
+
+    ``resume_line`` 为空时同样逐字节不变；非空时紧跟「为什么没买」之后、
+    影子行之前（顺序：新闻 → 预算 → 体检 → 为什么没买 → 离买入还差 → 影子 →
+    执行层）：它回答的是「为什么没买」之后紧接着的「那还差多少」。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -2005,6 +2051,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(audit_line))
     if no_trade_line:
         lines.append(str(no_trade_line))
+    if resume_line:
+        lines.append(str(resume_line))
     if shadow_line:
         lines.append(str(shadow_line))
     if exec_stats:
@@ -2147,7 +2195,8 @@ def _job_daily_report(ctx):
                                      audit_line=_audit_line_for_report(today),
                                      shadow_line=_shadow_line_for_report(),
                                      maturity_line=_equity_maturity_line(),
-                                     no_trade_line=_no_trade_line_for_report(today))
+                                     no_trade_line=_no_trade_line_for_report(today),
+                                     resume_line=_resume_line_for_report())
 
     return JobResult(
         status=status,

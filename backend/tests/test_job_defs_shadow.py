@@ -330,6 +330,10 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             # 「为什么没买」是另一条旁路（第 26 轮加的）：不桩它的话容器里
             # 真实取数会多出一行，把「影子紧跟体检」的断言挤开。
             patch.object(job_defs, "_no_trade_line_for_report", return_value=""),
+            # 「离买入还差」同理（第 27 轮加的）：防御档时它会插在「为什么没买」
+            # 与影子之间（本用例里前者为空，于是落在体检与影子之间）；本用例只
+            # 验证影子行的接线，同样桩成空串。
+            patch.object(job_defs, "_resume_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()
