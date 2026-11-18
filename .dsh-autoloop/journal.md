@@ -869,7 +869,7 @@ NAV {"reqEnd":85,"domStart":786,"domEnd":786,"load":1494}
 
 **本轮当场修掉的事故**
 - 我用 PowerShell `(Get-Content -Raw …) -replace … | Set-Content -Encoding utf8` 改 `frontend/nginx.conf` 时写进了 **BOM**，构建出的镜像 nginx 报
-  `[emerg] unknown directive "﻿server"` 并进入 restart 循环（8090 短暂不可用）。修法：用 Python 以 `utf-8`（无 BOM）重写、只删两行 `expires`，提交 `fd7b97e` 重建后恢复；
+  `[emerg] unknown directive "server"` 并进入 restart 循环（8090 短暂不可用）。修法：用 Python 以 `utf-8`（无 BOM）重写、只删两行 `expires`，提交 `fd7b97e` 重建后恢复；
   教训写进日志：**改配置/源码一律不用 Set-Content 写 UTF-8**（要么 `edit` 工具，要么 `[IO.File]::WriteAllText(..., UTF8Encoding(False))`）。
 - 顺手清掉重复的 `Cache-Control`（`expires` + `add_header` 双发），现在每个路径只一条。
 
@@ -12744,3 +12744,53 @@ alpha 的置信区间跨零跨得很干脆（±2pp），没有任何证据说选
 3. `pool_beta` 对 `f4_base.jsonl` 的输出必须与我本轮手算一致（beta 0.559、sd 比 0.845、
    每单位 1.51、alpha +0.03）；
 4. 三个新模块单测全绿，容器全量 ≥7054 且 0 失败。
+
+### 23.1 派发与交付（第 23 轮 optimize）
+
+三个 worker 文件互斥，全部按契约交付（只 `git add`、不 commit）：
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `lowvol-rank` | `backend/engine/qbot_strategies.py`、`backend/engine/backtest.py`、新建 `backend/tests/test_backtest_lowvol_rank.py` | `trailing_volatility(code, date_str, days=20)`（与 `trailing_return` 同构的只读取数、`ddof=1`、单位「每交易日」不年化）；`_SELECTION_RANKS` 加 `lowvol`；`_rank_candidates` 新增分支（`(vol, code)` 升序，取不到 → `+inf` 沉底不剔除）；28 例 |
+| `pool-beta` | 新建 `backend/scripts/pool_beta.py`、`backend/tests/test_pool_beta.py` | `regression/bootstrap_alpha_ci/summarize/format_report`；CLI `--jsonl/--vs-bh-from/--bootstrap/--json`；30 例 |
+| `review-group` | `backend/scripts/recommendation_review.py`、`backend/tests/test_recommendation_review.py` | `--group-by {none,instrument_type}`，按「天×类型」聚合、缺失归 `unknown`、无样本格 `n/a`；默认输出逐字节不变（19 例，48 → 67） |
+
+我串行做的两处 CLI 注册（worker 没权限碰）：`backend/scripts/backtest_regime_ab.py:105` 的 `SELECTION_RANKS` 加 `lowvol`、`backend/scripts/backtest_walk_forward.py:1172` 的 `metavar`。
+
+**一个流程事故**：`git commit`（不带 `-a`）会把**已 staged 的别人的改动**一起提交 —— review-group 的 247+378 行被并进了 `6f1a3d4`（提交信息只写了 lowvol）。以后多 worker 并行时，提交前必须 `git status` 确认暂存区只有自己那部分。
+
+### 23.2 验收
+
+- `test_pool_beta + test_recommendation_review + test_backtest_lowvol_rank`：`Ran 125 tests / OK`（28+30+67）。
+- `pool_beta` 对 `f4_base.jsonl` 复现第 22 轮手算：beta **0.559**、sd 比 0.845、每单位暴露波动 **1.51**、alpha +0.03 CI [−1.89, +2.02] → 预登记第 3 条 PASS（bootstrap 实现差异让上界 2.07 → 2.02，不影响判定）。
+- 提交：`6f1a3d4`（lowvol + review-group）、`278473f`（pool_beta），已 push + 服务器 reset。
+
+### 23.3 lowvol 的四十五段读数
+
+| 口径 | 收益/段 | sd | 回撤均值 | 最差回撤 | 收益/波动 |
+|---|---|---|---|---|---|
+| `f4_base`（score） | **+1.81** | 8.90 | 7.54 | 17.75 | 0.203 |
+| `r23_lowvol` | +1.09 | 4.76 | **5.04** | **11.02** | **0.229** |
+
+配对（45 段按 label 交集）：
+- 收益差 **−0.72**，sd 8.60，bootstrap CI **[−3.28, +1.75]**，胜 22/45；最差三段 `2025-11→2026-02 −18.23`、`2024-08→2024-11 −16.94`、`2024-07→2024-10 −15.60`，最好三段 `2023-08→2023-11 +18.18`、`2023-03→2023-06 +12.97`、`2026-01→2026-04 +11.80`；
+- 回撤差 **−2.50**，sd 3.99，**30/45 更小**。
+- `pool_beta`：beta **0.168**、sd 比 0.452、**每单位暴露波动 2.69**、alpha +0.56 CI [−0.68, +1.82]。
+
+**预登记判定**：①「每单位暴露波动 ≤1.3」→ **FAIL**（2.69）；②「beta ≥0.459」→ **FAIL**（0.168）；③「收益差 ∈[−1.5,+1.5]」→ PASS（−0.72）。→ **不升级默认，`selection_rank` 仍是 `score`**。
+
+### 23.4 解读：它砍掉的是 beta，不是波动
+
+每单位暴露波动反而从 1.51 涨到 2.69 —— 因为这个指标的分母是 beta。低波组合把 beta 从 0.559 压到 0.168，等于「只承担 17% 的市场暴露」，所以「每 1 单位暴露的波动」当然更高。**用这个指标评判一个刻意降 beta 的变体，是尺子选错了。**
+
+按「自己的波动」量：
+- 收益/波动 0.203 → **0.229**（略好，但 −0.72 的收益差在噪声内，不足以下结论）；
+- 真正显著的是**回撤**：均值 7.54 → 5.04（−33%）、最差 17.75 → 11.02（−38%）、30/45 更小。
+
+和「直接半仓」对照（第 39 轮 `half` band，同 45 段口径不太一样但量级可比）：半仓为 −3.02pp 回撤付了 **−5.72pp** 收益；lowvol 为 −2.50pp 回撤只付 **−0.72pp** 收益 —— **每减少 1pp 回撤的成本，lowvol 约为半仓的 1/6.5**。这是本轮最有价值的一条：想要低风险，换标的比降仓位便宜得多。
+
+### 23.5 下一步
+
+1. **lowvol 作为「风险预算旋钮」单独留档**（不进默认），在 HANDOFF 里写成「想要 −2.5pp 回撤、可以接受 −0.7pp 收益时选它，别选半仓」。
+2. **混合排序**：先按 `score` 取前 8–10 名，再在其中挑波动最低的 5 只（`lowvol` 现在是全池按波动排，会把高分但高波的票整体挤掉）。这是下一轮最值得试的一条。
+3. `pool_beta` 的 `by_year` 暴露了一个更值得追的问题：`f4_base` 的 beta 逐年从 1.243（2023）→ 0.615（2024）→ 0.100（2025）→ 0.130（2026）**单调下沉**，而 2025 年池子 +10.40、策略只有 +5.69 —— 这不像「杠杆」，像「2025 年起策略与池子脱钩了」。下一轮先查这个（是不是 ETF 占比上升导致）。
