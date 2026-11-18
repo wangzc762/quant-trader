@@ -529,5 +529,126 @@ class SelectionSeedTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class AbPrefilterTest(unittest.TestCase):
+    """`--selection-prefilter-top` → `config["selection_prefilter_top"]`（纯函数层）。
+
+    口径与 walk-forward 侧一致：None = **不落键**（默认配置形状与历史逐字节
+    一致）；`0` 是合法值，照原样落 0（「显式不过滤」由引擎解释）；负数与非整数
+    （含 bool）抛 `RegimeAbError`，与 CLI 的 rc 2 同一个判据。
+    """
+
+    CODES = ["600519"]
+
+    def test_absent_by_default(self) -> None:
+        self.assertNotIn("selection_prefilter_top",
+                         ab.build_config(self.CODES, "y2", "off"))
+
+    def test_default_key_order_unchanged(self) -> None:
+        """默认配置的键序一位不动（历史 JSONL 才能逐字节对照）。"""
+        self.assertEqual(
+            tuple(ab.build_config(self.CODES, "y2", "off")),
+            ("start_date", "end_date", "initial_cash", "top_n", "universe",
+             "risk_overrides", "prefetch_write", "market_regime",
+             "selection_rank"))
+
+    def test_positive_value_is_written(self) -> None:
+        cfg = ab.build_config(self.CODES, "y2", "off",
+                              selection_prefilter_top=10)
+        self.assertEqual(cfg["selection_prefilter_top"], 10)
+
+    def test_zero_is_written_as_explicit_no_filter(self) -> None:
+        cfg = ab.build_config(self.CODES, "y2", "off",
+                              selection_prefilter_top=0)
+        self.assertIn("selection_prefilter_top", cfg)
+        self.assertEqual(cfg["selection_prefilter_top"], 0)
+
+    def test_negative_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            ab.build_config(self.CODES, "y2", "off",
+                            selection_prefilter_top=-1)
+        self.assertIn("selection_prefilter_top", str(ctx.exception))
+
+    def test_bool_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError):
+            ab.build_config(self.CODES, "y2", "off",
+                            selection_prefilter_top=True)
+
+    def test_risk_override_hint_points_at_flag(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            ab.build_config(self.CODES, "y2", "off",
+                            extra_risk={"selection_prefilter_top": 10})
+        self.assertIn("--selection-prefilter-top", str(ctx.exception),
+                      "报错要直接告诉用户该用 --selection-prefilter-top")
+
+
+class AbPrefilterCliTest(RegimeAbTestCase):
+    """端到端：预筛参数落进 config、回显在启动日志，边界值按 rc 2 挡住。"""
+
+    ARGS = ("--windows", "y1a", "--modes", "off")
+
+    def _run_once(self, *extra: str):
+        """跑一个窗口一个模式，返回 (rc, stderr, 引擎配置列表, 启动日志首行)。"""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(ab, "BacktestEngine") as engine_cls, \
+                self._stub_pool_bh():
+            engine_cls.return_value.run.return_value = {
+                "status": "done", "metrics": _metrics()}
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = ab.main(["--codes-file", self.codes_path,
+                                "--out", self.out_path,
+                                "--log", self.log_path, *self.ARGS, *extra])
+            configs = [call.args[0] for call in engine_cls.call_args_list]
+        start_line = ""
+        if os.path.exists(self.log_path):
+            with open(self.log_path, encoding="utf-8") as handle:
+                start_line = handle.readline()
+        return code, stderr.getvalue(), configs, start_line
+
+    def test_absent_by_default_keeps_config_and_log_unchanged(self) -> None:
+        code, stderr, configs, start_line = self._run_once()
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(len(configs), 1)
+        self.assertNotIn("selection_prefilter_top", configs[0])
+        self.assertIn("selection_seed=None", start_line)
+        self.assertNotIn("selection_prefilter_top", start_line)
+
+    def test_value_is_written_and_logged(self) -> None:
+        code, stderr, configs, start_line = self._run_once(
+            "--selection-prefilter-top", "10")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(configs[0]["selection_prefilter_top"], 10)
+        self.assertIn("selection_prefilter_top=10", start_line)
+
+    def test_zero_is_accepted_and_kept(self) -> None:
+        """0 = 显式「不过滤」，合法：键照落 0、日志照显 0，不熔成「没传」。"""
+        code, stderr, configs, start_line = self._run_once(
+            "--selection-prefilter-top", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(configs[0]["selection_prefilter_top"], 0)
+        self.assertIn("selection_prefilter_top=0", start_line)
+
+    def test_negative_is_rc2_before_touching_output(self) -> None:
+        code, stderr, configs, _ = self._run_once(
+            "--selection-prefilter-top", "-1")
+        self.assertEqual(code, 2)
+        self.assertIn("--selection-prefilter-top", stderr)
+        self.assertIn("-1", stderr)
+        self.assertEqual(configs, [])
+        self.assertFalse(os.path.exists(self.out_path))
+
+    def test_non_numeric_is_rc2(self) -> None:
+        code, stderr, configs, _ = self._run_once(
+            "--selection-prefilter-top", "ten")
+        self.assertEqual(code, 2)
+        self.assertIn("--selection-prefilter-top", stderr)
+        self.assertIn("invalid int value", stderr)
+        self.assertEqual(configs, [])
+        self.assertFalse(os.path.exists(self.out_path))
+
+
 if __name__ == "__main__":
     unittest.main()

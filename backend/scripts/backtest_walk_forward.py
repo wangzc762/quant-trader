@@ -392,6 +392,7 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
                    mode: str = DEFAULT_MODES,
                    selection_rank: str = DEFAULT_SELECTION_RANK,
                    selection_seed: int | None = None,
+                   selection_prefilter_top: int | None = None,
                    regime_position_scale: bool | None = None,
                    score_cache: bool | None = None,
                    score_cache_namespace: str | None = None,
@@ -408,6 +409,10 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     实验配置必须自证，不能靠「键缺失 = 关闭」这种隐式约定。
     `selection_seed` 只在给了非 None 时落键 —— 「random 但没有合法 seed」的退化
     要由引擎自己记录，脚本不替它编种子。
+    `selection_prefilter_top` 与它同一条约定：None = **不落键**（引擎缺省不过滤，
+    历史产物形状逐字节不变）；给了就落键，`0` 是合法值（显式「先取前 0 名」=
+    不过滤，引擎自己这么解释，脚本不二次翻译），负数才是参数错误（与 CLI 的
+    rc 2 同一个判据）。
     `track_costs` 同理：None = 不落键（引擎默认不记成本，历史产物形状不变），
     True/False = 显式落键（`bool(track_costs)`）—— 实验配置必须自证。
     `gate_backfill` 与它同一条约定：None = 不落键（引擎默认关闭），显式
@@ -428,6 +433,16 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
             raise RegimeAbError(
                 f"selection_seed 必须是非负整数，收到 {selection_seed!r}")
         seed = int(selection_seed)
+    # 预筛名额：None = 不落键；0 是合法值（显式不过滤），只有负数/非整数才拒。
+    prefilter: int | None = None
+    if selection_prefilter_top is not None:
+        if (not isinstance(selection_prefilter_top, int)
+                or isinstance(selection_prefilter_top, bool)
+                or selection_prefilter_top < 0):
+            raise RegimeAbError(
+                "selection_prefilter_top 必须是非负整数，收到 "
+                f"{selection_prefilter_top!r}")
+        prefilter = int(selection_prefilter_top)
 
     risk_overrides = {"max_stocks": int(max_stocks)}
     # 额外开关并进来；`max_stocks` 若在 extra 里重复出现，以 --risk-override 为准
@@ -454,6 +469,9 @@ def segment_config(codes, start, end, *, cash: float = DEFAULT_CASH,
     }
     if seed is not None:
         config["selection_random_seed"] = seed
+    # 预筛名额：只在显式给值时落键（含 0），缺省不出现该键，历史键序不变。
+    if prefilter is not None:
+        config["selection_prefilter_top"] = prefilter
     # 闸门开着时「仓位打不打折」：只在显式给值时落键，None = 沿用引擎默认 True，
     # 历史产物形状不变。
     if regime_position_scale is not None:
@@ -711,6 +729,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
                  mode: str = DEFAULT_MODES,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
                  selection_seed: int | None = None,
+                 selection_prefilter_top: int | None = None,
                  regime_position_scale: bool | None = None,
                  score_cache: bool | None = None,
                  score_cache_namespace: str | None = None,
@@ -756,6 +775,9 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
     （`cost`/`cost_pct` 之后），缺键/脏值就一个键都不落（`_backfilled`）。
     `added=0` 照记 0 —— 「开关生效但无候选可回补」是读数，不是「没有读数」；
     失败段永远没有这个键。默认路径的记录形状与历史逐字节一致。
+
+    `selection_prefilter_top` 原样透传给 `segment_config`（None = 不落键，
+    含 0 的合法值 = 显式不过滤，负数在那里就抛 `RegimeAbError`）。
     """
     tag = config_label or default_label(selection_rank, extra_risk,
                                         max_stocks=max_stocks)
@@ -769,6 +791,7 @@ def run_segments(codes, segments, *, cash: float = DEFAULT_CASH,
             codes, segment["start"], segment["end"], cash=cash, top_n=top_n,
             max_stocks=max_stocks, extra_risk=extra_risk, mode=mode,
             selection_rank=selection_rank, selection_seed=selection_seed,
+            selection_prefilter_top=selection_prefilter_top,
             regime_position_scale=regime_position_scale,
             score_cache=score_cache,
             score_cache_namespace=score_cache_namespace,
@@ -1188,6 +1211,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--selection-seed", dest="selection_seed", type=int,
                         default=None, metavar="N",
                         help="随机排序的种子（只有 --selection-rank random 用得上）")
+    parser.add_argument("--selection-prefilter-top",
+                        dest="selection_prefilter_top", type=int,
+                        default=None, metavar="N",
+                        help=("先按综合分取前 N 名，再在 N 名内按 "
+                              "--selection-rank 排序；缺省不过滤（0 也等于不过滤，"
+                              "负数按参数错误处理）"))
     parser.add_argument("--score-cache", dest="score_cache",
                         choices=("on", "off"), default=None,
                         help=("跨进程复用「代码×日期→技术分」（on=读写 Mongo 的 "
@@ -1326,6 +1355,11 @@ def main(argv: list[str] | None = None) -> int:
     track_costs_on = getattr(args, "track_costs", DEFAULT_TRACK_COSTS) == "on"
     track_costs_flag = True if track_costs_on else None
     track_costs_text = "on" if track_costs_on else "off"
+    # 预筛名额：None（默认）= 键不落、日志片段为空（启动日志与历史逐字节一致）；
+    # 非 None（含 0）→ 落键并在 `selection_seed=` 之后回显。负数在下面统一挡。
+    prefilter_top = getattr(args, "selection_prefilter_top", None)
+    prefilter_log = (f"selection_prefilter_top={prefilter_top} "
+                     if prefilter_top is not None else "")
     # 单次因子权重覆盖：空 dict = 不落键（与历史产物逐字节一致）。
     try:
         weight_overrides = _parse_weight_overrides(
@@ -1363,6 +1397,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(problem)
     if args.selection_seed is not None and args.selection_seed < 0:
         return _fail(f"--selection-seed 必须 ≥ 0，收到 {args.selection_seed}")
+    # 预筛名额：None = 不落键；0 合法（= 显式不过滤）；负数才是参数错误。
+    if prefilter_top is not None and prefilter_top < 0:
+        return _fail(
+            f"--selection-prefilter-top 必须 ≥ 0，收到 {prefilter_top}")
 
     # 离线取数：`qbot_strategies` 在取数时读环境变量，所以必须在跑第一段之前设好。
     if getattr(args, "bars_offline", False):
@@ -1495,6 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"max_stocks={args.max_stocks} mode={args.modes} "
                 f"selection_rank={args.selection_rank} "
                 f"selection_seed={args.selection_seed} "
+                f"{prefilter_log}"
                 f"regime_position_scale={args.regime_position_scale or 'default'} "
                 f"gate_backfill={gate_backfill_text} "
                 f"score_cache={args.score_cache or 'default'} "
@@ -1516,6 +1555,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_stocks=args.max_stocks, extra_risk=extra_risk,
                 mode=args.modes, selection_rank=args.selection_rank,
                 selection_seed=args.selection_seed,
+                selection_prefilter_top=prefilter_top,
                 regime_position_scale=regime_scale,
                 score_cache=cache_flag,
                 score_cache_namespace=cache_namespace,

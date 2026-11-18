@@ -102,7 +102,7 @@ MODE_FLAGS = {"off": False, "on": True}
 #: `random` 与引擎同口径，缺 seed 时引擎会落回 score，脚本不替它编种子；
 #: `rel20` = 按 20 日动量从高到低排，验证「横截面动量排序是否比技术分排序有
 #: 信息」——买入线仍是 0.60，只换过线之后的排序。
-SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol")
+SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol", "volblend")
 DEFAULT_SELECTION_RANK = "score"
 
 #: 成功记录固定的 15 个键；顺序即 JSON 行里的键序，方便跨窗口按列对齐。
@@ -293,6 +293,7 @@ _CONFIG_LEVEL_KEYS = {
     "top_n": "--top-n",
     "selection_rank": "--selection-rank",
     "selection_random_seed": "--selection-seed",
+    "selection_prefilter_top": "--selection-prefilter-top",
     "regime_position_scale": "--regime-position-scale",
 }
 
@@ -303,6 +304,7 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
                  extra_risk: dict | None = None,
                  selection_rank: str = DEFAULT_SELECTION_RANK,
                  selection_seed: int | None = None,
+                 selection_prefilter_top: int | None = None,
                  regime_position_scale: bool | None = None) -> dict:
     """拼一条回测配置（纯函数，单测直接调）。
 
@@ -317,6 +319,9 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     `selection_seed` 只在给了非 None 时落键：引擎把「random 但没有合法 seed」
     落回 score，这个退化必须由引擎自己记录（requested 字段），脚本不能替它编
     一个种子 —— 否则「随机」会变成一条固定的伪随机曲线，看着像对照其实不是。
+    `selection_prefilter_top` 同样只在给了非 None 时落键：None = 引擎缺省不过滤，
+    历史批次的配置形状不变；给了（含 `0`）就落键，`0` 是合法值（显式「不过滤」，
+    由引擎解释），负数是参数错误（与 CLI 的 rc 2 同一个判据）。
     """
     key = _text(mode).lower()
     if key not in MODE_FLAGS:
@@ -332,6 +337,15 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
             raise RegimeAbError(
                 f"selection_seed 必须是非负整数，收到 {selection_seed!r}")
         seed = int(selection_seed)
+    prefilter: int | None = None
+    if selection_prefilter_top is not None:
+        if (not isinstance(selection_prefilter_top, int)
+                or isinstance(selection_prefilter_top, bool)
+                or selection_prefilter_top < 0):
+            raise RegimeAbError(
+                "selection_prefilter_top 必须是非负整数，收到 "
+                f"{selection_prefilter_top!r}")
+        prefilter = int(selection_prefilter_top)
     name = _text(win).lower()
     if name not in WINDOW_RANGES:
         raise RegimeAbError(
@@ -361,6 +375,9 @@ def build_config(codes, win: str, mode: str, cash: float = DEFAULT_CASH,
     }
     if seed is not None:
         config["selection_random_seed"] = seed
+    # 预筛名额：只在显式给值时落键（含 0），缺省不出现该键，历史键序不变。
+    if prefilter is not None:
+        config["selection_prefilter_top"] = prefilter
     # `regime_position_scale`：闸门开着时「仓位打不打折」。只在显式给了布尔值
     # 时落键 —— None 表示沿用引擎默认（True），历史批次的配置形状不变。
     if regime_position_scale is not None:
@@ -801,6 +818,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None, metavar="N",
                         help=("随机排序的种子（只有 --selection-rank random 用得上）。"
                               "不给时引擎会落回 score 并在 requested 里记 random"))
+    parser.add_argument("--selection-prefilter-top",
+                        dest="selection_prefilter_top", type=int,
+                        default=None, metavar="N",
+                        help=("先按综合分取前 N 名，再在 N 名内按 "
+                              "--selection-rank 排序；缺省不过滤（0 也等于不过滤，"
+                              "负数按参数错误处理）"))
     parser.add_argument("--out", default=DEFAULT_OUT, metavar="PATH",
                         help=("逐条 JSON 落盘路径（JSONL，一行一条；默认 "
                               f"{DEFAULT_OUT}）"))
@@ -841,6 +864,13 @@ def main(argv: list[str] | None = None) -> int:
                      f"收到 {args.selection_rank!r}")
     if args.selection_seed is not None and args.selection_seed < 0:
         return _fail(f"--selection-seed 必须 ≥ 0，收到 {args.selection_seed}")
+    # 预筛名额：None = 不落键、日志不出现这一项；0 合法（= 显式不过滤）。
+    prefilter_top = args.selection_prefilter_top
+    if prefilter_top is not None and prefilter_top < 0:
+        return _fail(
+            f"--selection-prefilter-top 必须 ≥ 0，收到 {prefilter_top}")
+    prefilter_log = (f"selection_prefilter_top={prefilter_top} "
+                     if prefilter_top is not None else "")
 
     out_path = _text(args.out)
     if not out_path:
@@ -888,6 +918,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"max_stocks={args.max_stocks} "
                 f"selection_rank={args.selection_rank} "
                 f"selection_seed={args.selection_seed} "
+                f"{prefilter_log}"
                 f"risk_extra={json.dumps(extra_risk, ensure_ascii=False, default=str)} "
                 f"out={out_path}")
             for win in windows:
@@ -901,7 +932,8 @@ def main(argv: list[str] | None = None) -> int:
                         codes, win, mode, cash=args.cash, top_n=args.top_n,
                         max_stocks=args.max_stocks, extra_risk=extra_risk,
                         selection_rank=args.selection_rank,
-                        selection_seed=args.selection_seed)
+                        selection_seed=args.selection_seed,
+                        selection_prefilter_top=prefilter_top)
                     task_id = f"{TASK_PREFIX}-{win}-{mode}"
                     started = time.perf_counter()
                     try:

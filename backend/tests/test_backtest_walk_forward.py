@@ -1196,5 +1196,139 @@ class CompleteBarsCliTest(unittest.TestCase):
         self.assertIn("--require-complete-bars", stdout.getvalue())
 
 
+class WalkPrefilterTest(unittest.TestCase):
+    """`--selection-prefilter-top` → `config["selection_prefilter_top"]`（纯函数层）。
+
+    口径：None = **不落键**（默认配置形状与历史逐字节一致）；`0` 是合法值，照
+    原样落 0（「显式不过滤」由引擎解释，脚本不替它二次翻译）；负数与非整数
+    （含 bool）在拼配置时就抛 `RegimeAbError`，与 CLI 的 rc 2 同一个判据。
+    """
+
+    CODES = ["000001"]
+
+    def _config(self, **kwargs) -> dict:
+        return wf.segment_config(self.CODES, "2023-01-01", "2023-07-01", **kwargs)
+
+    def test_default_config_has_no_prefilter_key(self) -> None:
+        self.assertNotIn("selection_prefilter_top", self._config())
+
+    def test_positive_value_is_written(self) -> None:
+        config = self._config(selection_prefilter_top=10)
+        self.assertEqual(config["selection_prefilter_top"], 10)
+
+    def test_zero_is_written_as_explicit_no_filter(self) -> None:
+        config = self._config(selection_prefilter_top=0)
+        self.assertIn("selection_prefilter_top", config)
+        self.assertEqual(config["selection_prefilter_top"], 0)
+
+    def test_negative_is_rejected(self) -> None:
+        with self.assertRaises(ab.RegimeAbError) as ctx:
+            self._config(selection_prefilter_top=-1)
+        self.assertIn("selection_prefilter_top", str(ctx.exception))
+
+    def test_bool_is_rejected_not_treated_as_int(self) -> None:
+        with self.assertRaises(ab.RegimeAbError):
+            self._config(selection_prefilter_top=True)
+
+    def test_run_segments_forwards_it_to_every_segment(self) -> None:
+        seen: list[dict] = []
+
+        def runner(config, task_id):
+            seen.append(dict(config))
+            return {"metrics": _metrics()}
+
+        wf.run_segments(
+            self.CODES, wf.generate_segments("2023-01-01", "2023-07-01", 3, 3),
+            selection_prefilter_top=10, runner=runner)
+        self.assertEqual(
+            [config["selection_prefilter_top"] for config in seen], [10, 10])
+
+
+class WalkPrefilterCliTest(unittest.TestCase):
+    """端到端：预筛参数落进每段 config、回显在启动日志，边界值按 rc 2 挡住。"""
+
+    ARGS = ("--start", "2023-01-01", "--end", "2023-07-01",
+            "--segment-months", "3", "--step-months", "3")
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="walk_prefilter_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.codes_path = os.path.join(self.tmp, "codes.txt")
+        with open(self.codes_path, "w", encoding="utf-8") as handle:
+            handle.write("000001\n600519\n")
+        self.out_path = os.path.join(self.tmp, "wf.jsonl")
+        self.log_path = os.path.join(self.tmp, "wf.log")
+
+    def _run(self, *extra: str):
+        """跑两段，返回 (rc, stderr, 引擎配置列表, 启动日志首行)。"""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(wf, "BacktestEngine") as engine_cls:
+            engine_cls.return_value.run.side_effect = [
+                {"metrics": _metrics()}, {"metrics": _metrics()}]
+            with contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = wf.main(["--codes-file", self.codes_path,
+                                "--out", self.out_path,
+                                "--log", self.log_path, *self.ARGS, *extra])
+            configs = [call.args[0] for call in engine_cls.call_args_list]
+        start_line = ""
+        if os.path.exists(self.log_path):
+            with open(self.log_path, encoding="utf-8") as handle:
+                start_line = handle.readline()
+        return code, stderr.getvalue(), configs, start_line
+
+    def test_absent_by_default_keeps_config_and_log_unchanged(self) -> None:
+        code, stderr, configs, start_line = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(len(configs), 2)
+        for config in configs:
+            self.assertNotIn("selection_prefilter_top", config)
+        self.assertIn("selection_seed=None", start_line)
+        self.assertNotIn("selection_prefilter_top", start_line)
+
+    def test_value_is_written_to_every_segment_and_logged(self) -> None:
+        code, stderr, configs, start_line = self._run(
+            "--selection-prefilter-top", "10")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            [config["selection_prefilter_top"] for config in configs], [10, 10])
+        self.assertIn("selection_prefilter_top=10", start_line)
+
+    def test_zero_is_accepted_and_kept(self) -> None:
+        """0 = 显式「不过滤」，合法：键照落 0、日志照显 0，不熔成「没传」。"""
+        code, stderr, configs, start_line = self._run(
+            "--selection-prefilter-top", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(
+            [config["selection_prefilter_top"] for config in configs], [0, 0])
+        self.assertIn("selection_prefilter_top=0", start_line)
+
+    def test_negative_is_rc2_before_touching_output(self) -> None:
+        code, stderr, configs, _ = self._run("--selection-prefilter-top", "-1")
+        self.assertEqual(code, 2)
+        self.assertIn("--selection-prefilter-top", stderr)
+        self.assertIn("-1", stderr)
+        self.assertEqual(configs, [])
+        self.assertFalse(os.path.exists(self.out_path))
+
+    def test_non_numeric_is_rc2(self) -> None:
+        code, stderr, configs, _ = self._run("--selection-prefilter-top", "ten")
+        self.assertEqual(code, 2)
+        self.assertIn("--selection-prefilter-top", stderr)
+        self.assertIn("invalid int value", stderr)
+        self.assertEqual(configs, [])
+        self.assertFalse(os.path.exists(self.out_path))
+
+    def test_help_mentions_the_flag(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = wf.main(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("--selection-prefilter-top", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

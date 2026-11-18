@@ -261,9 +261,11 @@ class Rel20ConfigTest(unittest.TestCase):
         return bt.BacktestEngine(cfg)
 
     def test_rank_literal_is_registered(self):
+        # 追加式契约：新口径只能往末尾加，既有五个的字面量与顺序不能动
+        # （配置里存的是字面量，历史 JSONL 的 config_label 也是）。
         self.assertEqual(
             bt._SELECTION_RANKS,
-            ("score", "reverse", "random", "rel20", "lowvol"))
+            ("score", "reverse", "random", "rel20", "lowvol", "volblend"))
 
     def test_engine_accepts_rel20_and_ignores_seed(self):
         eng = self._engine(selection_rank="rel20", selection_random_seed=7)

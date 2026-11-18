@@ -32,7 +32,7 @@ _BENCHMARK_ALIGN_DAYS = 10
 # "lowvol" = 按 20 日收益率的标准差（qbot_strategies.trailing_volatility）
 # 从低到高排，验证「低波动优先是否比技术分排序有信息」；同样只换过线之后的
 # 排序，买入线（技术分 >= 0.6）一个字没改。
-_SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol")
+_SELECTION_RANKS = ("score", "reverse", "random", "rel20", "lowvol", "volblend")
 
 # 买入线：当天排名分 >= 0.6 的候选才算「过线」，才有资格排进买入队列。
 # 抽成常量是因为「过线/不过线」现在有两个读者：选股循环的 `score >= ...`
@@ -92,6 +92,10 @@ _KNOWN_RISK_OVERRIDES = frozenset({
     # 与 max_etf_picks 同属「选股配额」，但那个是顶层配置、这个是 risk_overrides
     # —— 它还没有生产侧对应物，先只当作实验通道；认错层级会被警告而不是静默失效。
     "max_sector_etf",
+    # 混合排序系数 λ（第 25 轮，只被 selection_rank="volblend" 读到）。放在
+    # risk_overrides 顶层是为了走 `--risk-override` 这条现成通道做 λ 扫描：
+    # 它和 max_sector_etf 一样还没有生产侧对应物，先只当实验通道。
+    "selection_vol_penalty",
     # 买入线（默认沿用模块常量 0.6 = 生产 signal_history.BUY_MIN）。
     # 它只改回测判据，不动生产：阈值是「过滤器」而不是排序，随 seed 的噪声
     # 不抵消它的效果，所以是当前最值得量的旋钮（第 29 轮）。
@@ -473,7 +477,8 @@ def evaluate_symbol(*args, **kwargs):
     return _impl(*args, **kwargs)
 
 
-def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
+def _rank_candidates(scores, mode: str, date_str: str, seed=None,
+                     top_k=None, vol_penalty: float = 0.1) -> list:
     """按 `selection_rank` 对**已过线**的候选排序，返回新列表（不改入参）。
 
     `scores` 是 `[(code, score, result), ...]`，只包含 `score >=
@@ -499,6 +504,20 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
       —— 排序只决定先后，不改变谁过线；平票与「取不到」之间同样按 code 升序
       定序，仍是全序。
 
+    `top_k`（默认 None = 不粗筛）：先按综合分 `(-score, code)` 取前 `top_k` 个，
+    再在这个子集上跑上面 `mode` 的排序。它是「用综合分做粗筛、用另一个口径做
+    细排」—— 用来回答「在好票里挑低波动的」是否比「直接按波动率排全池」更好：
+    粗筛只决定谁能进入细排，细排只决定子集内的先后，两个口径都只决定先后，
+    谁过线仍由买入线决定（粗筛不会把 0.59 的票放进来，也不改 `score` 本身）。
+    `top_k` 为 None / `<= 0` / `>= len(scores)` 时完全不做粗筛，行为与不传该
+    参数逐字节一致（空池与「K 大于候选数」都走原路径）。
+
+    `vol_penalty`（默认 0.1）：只被 `"volblend"` 读到的混合系数 λ。该模式按
+    `-(score - λ × 波动分位)` 排序，分位 0 = 当天最低波动、1 = 最高（取不到的
+    按 1 处理，沉底但不剔除）。λ=0 等价于 `"score"`，λ 越大越接近 `"lowvol"`；
+    用分位而不是原波动是因为量纲差极大（ETF 0.5% vs 个股 3%），原值会让个股
+    整片沉底。λ 非正/非数/非有限时按 0 处理（= score），不做隐式放大。
+
     平票必须显式按代码升序定序：Python 排序是稳定的，只按分数排时同分标的会
     保留 universe 的插入顺序 —— 同一批标的换个输入顺序就会选出不同的票
     （实测同一 277 只池，CSV 行序 11 笔/+3.04%，按 (-bars, code) 重排后
@@ -507,6 +526,17 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
     未知 `mode` 一律按 `"score"`（与 `__init__` 的解析口径一致：非法值回退
     score，由 `selection_rank_requested` 回显原始请求）。
     """
+    if top_k is not None:
+        # 粗筛：先按综合分 (-score, code) 取前 K 个，再让下面的 mode 分支在
+        # 子集上细排。只决定先后，不改变谁过线，也不改 score 本身。
+        # 整值浮点（2.0）按 2 处理，与 `__init__` 的解析口径一致；bool 是 int
+        # 的子类，必须显式排除（True 不能变成「取前 1 个」）。
+        _k = int(top_k) if (isinstance(top_k, float)
+                            and math.isfinite(top_k)
+                            and top_k.is_integer()) else top_k
+        if (not isinstance(_k, bool) and isinstance(_k, int)
+                and 0 < _k < len(scores)):
+            scores = sorted(scores, key=lambda x: (-x[1], x[0]))[:_k]
     if mode == "random":
         rk = {
             code: random.Random(f"{seed}:{date_str}:{code}").random()
@@ -548,6 +578,38 @@ def _rank_candidates(scores, mode: str, date_str: str, seed=None) -> list:
             else:
                 rk[code] = float(vol)
         return sorted(scores, key=lambda x: (rk[x[0]], x[0]))
+    if mode == "volblend":
+        # 综合分与波动率的**加权混合**：键 = -(score - λ × 波动分位)，波动分位
+        # 0 = 当天最低波动、1 = 最高（取不到的按 1 = 最差处理，沉底但不剔除）。
+        # 与 "lowvol" 的区别：lowvol 完全无视 score，volblend 只按波动扣分，
+        # 所以「分数高很多」的票仍可能排在「波动低一点」的票前面 —— 这是
+        # 「保住收益、只削回撤」的唯一连续旋钮。λ=0 等价于 "score"，
+        # λ→∞ 逼近 "lowvol"。分位而不是原值：波动率跨标度量纲差很大
+        # （ETF 0.5% vs 个股 3%），原值会让个股整片沉底。
+        from backend.engine import qbot_strategies
+        # λ 的脏值一律按 0 处理（= 纯 score）：小于 0 会把高波动标的推到前面，
+        # 那是另一个实验，不该由一个笔误触发。
+        try:
+            _lam = float(vol_penalty)
+        except (TypeError, ValueError):
+            _lam = 0.0
+        if isinstance(vol_penalty, bool) or not math.isfinite(_lam) or _lam <= 0:
+            _lam = 0.0
+        vols: dict[str, float] = {}
+        for code, _score, _result in scores:
+            vol = qbot_strategies.trailing_volatility(code, date_str, 20)
+            if (isinstance(vol, bool) or not isinstance(vol, (int, float))
+                    or not math.isfinite(float(vol))):
+                vols[code] = float("inf")
+            else:
+                vols[code] = float(vol)
+        order = sorted(vols, key=lambda c: (vols[c], c))
+        denom = max(len(order) - 1, 1)
+        pct = {code: (idx / denom) for idx, code in enumerate(order)}
+        return sorted(
+            scores,
+            key=lambda x: (-(x[1] - _lam * pct.get(x[0], 1.0)), x[0]),
+        )
     # "score"（默认）：与改动前逐字节一致
     return sorted(scores, key=lambda x: (-x[1], x[0]))
 
@@ -721,7 +783,7 @@ class BacktestEngine:
                 and not isinstance(_raw_seed, bool)
                 and _raw_seed >= 0):
             _seed = _raw_seed
-        # rank 只认 `_SELECTION_RANKS` 里的五个字面量；requested 是给人看的（去首尾空白，不转小写），
+        # rank 只认 `_SELECTION_RANKS` 里的六个字面量；requested 是给人看的（去首尾空白，不转小写），
         # 缺失/空串视同没配，与生效值一致。非字符串（123/True/None）也回显，
         # 事后能分清「配错了」和「根本没配」。
         _raw_rank = config.get("selection_rank")
@@ -743,6 +805,52 @@ class BacktestEngine:
         # None = 本轮没有随机成分，而不是「随机但种子丢了」）。
         self.selection_random_seed: int | None = (
             _seed if self.selection_rank == "random" else None)
+        # 选股粗筛（默认关闭）：先用综合分 (-score, code) 取前 K 个，再在 K 个
+        # 里按 selection_rank 细排 —— 用来验证「在好票里挑低波动的」是否比
+        # 「直接按波动率排全池」更好。两个口径都只决定先后，谁过线仍由买入线
+        # 决定。解析口径：只有正整数才生效；缺省 / None / 0 / 负数一律 =
+        # 不过滤（0 与负数就是显式关掉，不警告）；整值浮点（2.0）按 2 处理
+        # （与 max_etf_picks 一致：值本身是整数，不存在 int(1.5) 那种悄悄截断）；
+        # 其它脏值（"10" / True / 1.5 / NaN / inf / 其它类型）也只 warning 一次、
+        # 按不过滤处理，不抛错 —— 回测是长任务，一个配置笔误不该让整轮变 error。
+        _raw_top = config.get("selection_prefilter_top")
+        _top: int | None = None
+        if _raw_top is None:
+            pass
+        elif isinstance(_raw_top, int) and not isinstance(_raw_top, bool):
+            _top = _raw_top if _raw_top > 0 else None
+        elif isinstance(_raw_top, float):
+            if (math.isfinite(_raw_top) and _raw_top.is_integer()
+                    and _raw_top > 0):
+                _top = int(_raw_top)
+            else:
+                logger.warning(
+                    "selection_prefilter_top 只接受正整数（收到 %r），按不过滤处理",
+                    _raw_top)
+        else:
+            logger.warning(
+                "selection_prefilter_top 只接受正整数（收到 %r），按不过滤处理",
+                _raw_top)
+        self.selection_prefilter_top: int | None = _top
+        # 混合排序系数（只被 selection_rank="volblend" 读到）：键 =
+        # -(score - λ × 当日波动分位)。λ=0 等价于 score，越大越接近 lowvol。
+        # 读取路径：risk_overrides 顶层优先（实验通道，走 --risk-override），
+        # 其次顶层配置，缺省 0.1。
+        # 解析口径：接受 (0, 1] 的实数；缺省 = 0.1；bool / 非数 / NaN / inf /
+        # <=0 / >1 一律 warning 一次后按 0.1 —— 不做隐式放大，「故意关掉混合」
+        # 请直接用 selection_rank="score"。
+        _raw_lam = risk_overrides.get(
+            "selection_vol_penalty", config.get("selection_vol_penalty", 0.1))
+        self.selection_vol_penalty: float = 0.1
+        if (not isinstance(_raw_lam, bool)
+                and isinstance(_raw_lam, (int, float))
+                and math.isfinite(float(_raw_lam))
+                and 0 < float(_raw_lam) <= 1.0):
+            self.selection_vol_penalty = float(_raw_lam)
+        elif _raw_lam != 0.1:
+            logger.warning(
+                "selection_vol_penalty 只接受 (0, 1]（收到 %r），按 0.1 处理",
+                _raw_lam)
         # 同类资产配额（默认不限）：每个交易日买入后，持仓里的 ETF 只数不得超过
         # max_etf_picks。背景：2026 年 mixed 池 23 笔交易里 18 笔是 ETF，五个仓位
         # 可以全押在相关性极高的宽基 ETF 上 —— 同一快照「只做个股」+0.94%、
@@ -1497,7 +1605,9 @@ class BacktestEngine:
             # 按 (-bars, code) 重排后 9 笔/+3.85%）。五种模式的完整口径见
             # `_rank_candidates`：它返回全序，选股结果与 universe 输入顺序无关。
             scores = _rank_candidates(
-                scores, self.selection_rank, date_str, self.selection_random_seed)
+                scores, self.selection_rank, date_str, self.selection_random_seed,
+                top_k=self.selection_prefilter_top,
+                vol_penalty=self.selection_vol_penalty)
             slots = self.max_stocks - occupied
             limit = min(self.top_n, slots)
             cap = self.max_etf_picks
@@ -1711,7 +1821,9 @@ class BacktestEngine:
             return picks
         need = min(slots, max(1, math.ceil(gap / unit)))
         ranked = _rank_candidates(
-            pool, self.selection_rank, date_str, self.selection_random_seed)
+            pool, self.selection_rank, date_str, self.selection_random_seed,
+            top_k=self.selection_prefilter_top,
+            vol_penalty=self.selection_vol_penalty)
         # 已持有的 ETF/行业 ETF 先占配额（与正式 picks 同一口径）；今天已选中
         # 的那几只也要算进去，否则同一天补两只 ETF 会把上限直接翻倍。
         held_etf = sum(1 for code in self.positions if is_etf_code(code))
@@ -2966,6 +3078,15 @@ class BacktestEngine:
         #   "score" —— 两个键一起看就能发现「配置没按预期生效」。
         metrics["selection_rank"] = self.selection_rank
         metrics["selection_rank_requested"] = self.selection_rank_requested
+        # 选股粗筛：只在真的设置时落键（默认关闭时不加键，既有 metrics 键表
+        # 逐字节不变 —— 若干测试对精确键集做过断言）。None = 不过滤，等价于
+        # 改动前；error / 空曲线路径也回显，事后能分清「配错了」和「没配」。
+        if self.selection_prefilter_top is not None:
+            metrics["selection_prefilter_top"] = self.selection_prefilter_top
+        # 混合排序系数：只在 volblend 模式下落键（其它模式的 λ 不参与计算，
+        # 落键会让「同样曲线、不同键表」看起来像两组配置）。
+        if self.selection_rank == "volblend":
+            metrics["selection_vol_penalty"] = self.selection_vol_penalty
         # 同类资产配额（无条件回显，与 status 无关）：只看 orders 分不出「这轮
         # 是不是被配额限制过」—— 不限和「K 大于候选数」成交完全一样。
         # max_etf_picks = 实际生效的 K（None = 不限）；
