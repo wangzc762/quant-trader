@@ -1,8 +1,10 @@
 """Unit tests for `backtest_bands_report`: loading, pairing, sorting, report, CLI.
 
-Also pins the two derived columns: `calmar` (the band's own ret / dd) and `cost`
-(the mean per-segment `cost` the walk-forward harness writes with
-`--track-costs on`).
+Also pins the derived columns: `calmar` (the band's own ret / dd), `cost` (the
+mean per-segment `cost` the walk-forward harness writes with
+`--track-costs on`) and `cost%` (`cost_pct / (ret + cost_pct)`: how much of the
+gross gain the costs ate, published as a 0..1 fraction and printed as a
+percent).
 
 Run (in PowerShell redirect to a file first -- piping to Select-String rewrites
 the exit code):
@@ -32,6 +34,13 @@ def cost_rows(*quadruples):
     """`(label, ret, dd, cost)` quadruples -> row dicts carrying a `cost`."""
     return [{"label": label, "ret": ret, "dd": dd, "cost": cost}
             for label, ret, dd, cost in quadruples]
+
+
+def cost_pct_rows(*quintuples):
+    """`(label, ret, dd, cost, cost_pct)` -> rows with both cost readings."""
+    return [{"label": label, "ret": ret, "dd": dd, "cost": cost,
+             "cost_pct": cost_pct}
+            for label, ret, dd, cost, cost_pct in quintuples]
 
 
 class BandsReportTestCase(unittest.TestCase):
@@ -241,8 +250,8 @@ class BandsReportSummaryTest(BandsReportTestCase):
         thin = bands.summarize_band(base7, band7)
         self.assertFalse(thin["ranked"])
         self.assertEqual(thin["n"], 7)
-        for key in ("ret", "dd", "calmar", "cost", "diff", "sd", "dd_diff",
-                    "win"):
+        for key in ("ret", "dd", "calmar", "cost", "cost_pct", "cost_share",
+                    "diff", "sd", "dd_diff", "win"):
             self.assertIsNone(thin[key], key)
         self.assertEqual(thin["wins"], 7)
 
@@ -269,10 +278,10 @@ class BandsReportSummaryTest(BandsReportTestCase):
 
 
 class BandsReportCalmarCostTest(BandsReportTestCase):
-    """The two derived columns: `calmar` (own ret / dd) and `cost` (mean yuan).
+    """The derived columns: `calmar` (own ret / dd) and `cost` (mean yuan).
 
     Cell indexes follow `TABLE_COLUMNS`: 0 band, 1 n, 2 ret, 3 dd, 4 calmar,
-    5 cost, 6 diff, 7 sd, 8 dd_diff, 9 win.
+    5 cost, 6 cost%, 7 diff, 8 sd, 9 dd_diff, 10 win.
     """
 
     def test_calmar_is_ret_over_dd_rounded_to_2dp(self):
@@ -379,10 +388,14 @@ class BandsReportCalmarCostTest(BandsReportTestCase):
         self.assertIsNone(by_name["no_cost.jsonl"]["calmar"])         # dd == 0
 
     def test_column_and_json_key_order_is_exact(self):
-        titles = ["band", "n", "ret", "dd", "calmar", "cost", "diff", "sd",
-                  "dd_diff", "win"]
+        titles = ["band", "n", "ret", "dd", "calmar", "cost", "cost%", "diff",
+                  "sd", "dd_diff", "win"]
         self.assertEqual([title for title, _ in bands.TABLE_COLUMNS], titles)
-        self.assertEqual(list(bands.JSON_KEYS), titles + ["wins", "pairs"])
+        # `cost%` is one table column fed by two JSON keys: the fraction
+        # (`cost_share`) and its numerator's mean (`cost_pct`).
+        self.assertEqual(list(bands.JSON_KEYS),
+                         titles[:6] + ["cost_pct", "cost_share"] + titles[7:]
+                         + ["wins", "pairs"])
         row = self.summarize(rows(("w1", 1.0, 0.5)), rows(("w1", 1.5, 0.4)),
                              path=str(self.tmp / "band-a.jsonl"))
         # every published key must exist on the row, or --json would print a
@@ -398,6 +411,145 @@ class BandsReportCalmarCostTest(BandsReportTestCase):
                          "calmar: ret / dd, bigger is better")
         self.assertIn(bands.CALMAR_NOTE, report)
         self.assertIn(bands.DD_NOTE, report)
+        self.assertIn(bands.COST_SHARE_NOTE, report)
+
+
+class BandsReportCostShareTest(BandsReportTestCase):
+    """The `cost%` column: `cost_pct / (ret + cost_pct)` against the gross gain.
+
+    Cell indexes follow `TABLE_COLUMNS`: 0 band, 1 n, 2 ret, 3 dd, 4 calmar,
+    5 cost, 6 cost%, 7 diff, 8 sd, 9 dd_diff, 10 win.
+    """
+
+    def test_cost_share_is_cost_over_gross_return(self):
+        base = rows(("w1", 0.0, 0.0), ("w2", 0.0, 0.0))
+        band = cost_pct_rows(("w1", 14.84, 0.5, 72.0, 1.29),
+                             ("w2", 14.84, 0.5, 72.0, 1.29))
+        row = self.summarize(base, band)
+        self.assertAlmostEqual(row["ret"], 14.84)
+        self.assertAlmostEqual(row["cost_pct"], 1.29)
+        # `ret` is the *net* return and `cost_pct` the cost, so the gross gain
+        # is their sum: 1.29 / (14.84 + 1.29) = 1.29 / 16.13 = 0.079975...
+        self.assertAlmostEqual(row["cost_share"], 1.29 / 16.13, places=4)
+        self.assertEqual(row["cost_share"], 0.08)        # 4 dp, a fraction
+        self.assertEqual(bands._table_cells(row)[6], "8.00%")   # x100 for print
+
+    def test_negative_net_return_still_publishes_a_share_above_one(self):
+        """The case the column exists for: costs ate 200% of a 0.5% gross gain."""
+        base = rows(("w1", 0.0, 0.5))
+        band = cost_pct_rows(("w1", -0.5, 0.4, 10.0, 1.0))
+        row = self.summarize(base, band)
+        self.assertEqual(row["ret"], -0.5)
+        self.assertEqual(row["cost_pct"], 1.0)
+        # gross = -0.5 + 1.0 = 0.5 > 0, so the ratio is meaningful (and > 1)
+        self.assertEqual(row["cost_share"], 2.0)
+        self.assertEqual(bands._table_cells(row)[6], "200.00%")
+
+    def test_cost_share_is_none_without_a_positive_gross_return(self):
+        base = rows(("w1", 0.0, 0.5))
+        for ret in (-2.0, -1.0):            # gross < 0, then gross == 0
+            with self.subTest(ret=ret):
+                band = cost_pct_rows(("w1", ret, 0.4, 10.0, 1.0))
+                row = self.summarize(base, band)
+                self.assertIsNone(row["cost_share"])
+                self.assertEqual(bands._table_cells(row)[6], bands.DASH)
+                # the numerator is still reported: the cost reading is real
+                self.assertEqual(row["cost_pct"], 1.0)
+
+    def test_cost_share_is_none_without_any_cost_pct(self):
+        base = rows(("w1", 1.0, 0.5), ("w2", 1.0, 0.5))
+        band = [
+            {"label": "w1", "ret": 2.0, "dd": 0.4},                 # no key
+            {"label": "w2", "ret": 3.0, "dd": 0.4, "cost_pct": "oops"},
+        ]
+        row = self.summarize(base, band)
+        self.assertIsNone(row["cost_pct"])
+        self.assertIsNone(row["cost_share"])
+        self.assertEqual(bands._table_cells(row)[6], bands.DASH)
+        # a null / NaN / unparsable reading is "not recorded", never a 0% cost
+        for value in (None, float("nan"), "1,29"):
+            with self.subTest(value=value):
+                band = [{"label": "w1", "ret": 2.0, "dd": 0.4,
+                         "cost_pct": value}]
+                self.assertIsNone(self.summarize(base[:1], band)["cost_pct"])
+
+    def test_cost_pct_mean_skips_rows_without_it(self):
+        base = rows(("w1", 1.0, 0.5), ("w2", 1.0, 0.5), ("w3", 1.0, 0.5))
+        band = [
+            {"label": "w1", "ret": 1.0, "dd": 0.5, "cost_pct": 1.0},
+            {"label": "w2", "ret": 1.0, "dd": 0.5},                 # skipped
+            {"label": "w3", "ret": 1.0, "dd": 0.5, "cost_pct": "2.0"},
+        ]
+        row = self.summarize(base, band)
+        self.assertEqual(row["n"], 3)
+        self.assertEqual(row["cost_pct"], 1.5)      # (1.0 + 2.0) / 2
+        self.assertEqual(row["cost_share"], 0.6)    # 1.5 / (1.0 + 1.5)
+
+    def test_cost_columns_are_withheld_when_not_ranked(self):
+        base = rows(("w1", 0.0, 0.5), ("w2", 0.0, 0.5))
+        band = cost_pct_rows(("w1", 14.84, 0.4, 72.0, 1.29),
+                             ("w2", 14.84, 0.4, 72.0, 1.29))
+        row = bands.summarize_band(base, band)          # default min-pairs = 8
+        self.assertFalse(row["ranked"])
+        self.assertIsNone(row["cost_pct"])
+        self.assertIsNone(row["cost_share"])
+        self.assertEqual(bands._table_cells(row)[6], bands.DASH)
+
+    def test_table_header_puts_cost_percent_between_cost_and_diff(self):
+        titles = [title for title, _ in bands.TABLE_COLUMNS]
+        self.assertIn("cost%", titles)
+        index = titles.index("cost%")
+        self.assertEqual(titles[index - 1:index + 2], ["cost", "cost%", "diff"])
+        self.assertEqual(bands.TABLE_COLUMNS[index], ("cost%", "right"))
+        row = self.summarize(rows(("w1", 0.0, 0.5)),
+                             cost_pct_rows(("w1", 14.78, 0.4, 72.0, 1.29)),
+                             path=str(self.tmp / "band-a.jsonl"))
+        report = bands.format_table([row], base=str(self.tmp / "base.jsonl"))
+        header = [line for line in report.splitlines()
+                  if line.startswith("band ")][0]
+        self.assertEqual(header.split(), titles)
+        # 1.29 / (14.78 + 1.29) = 0.080273... -> 8.03%, and the dash when None
+        self.assertEqual(self.band_line(report, "band-a.jsonl")[6], "8.03%")
+        self.assertIn(bands.COST_SHARE_NOTE, report)
+        self.assertTrue(report.isascii())
+
+    def test_json_carries_cost_pct_and_a_fractional_cost_share(self):
+        base = self.write_jsonl("base.jsonl", [
+            {"label": "w1", "ret": 0.0, "dd": 0.5}])
+        band = self.write_jsonl("band.jsonl", [
+            {"label": "w1", "ret": 14.78, "dd": 0.4, "cost": 72.0,
+             "cost_pct": 1.29}])
+        code, out, err = self.run_main("--base", base, "--band", band,
+                                       "--json", "--min-pairs", "1")
+        self.assertEqual(code, 0, err)
+        row = json.loads(out)["bands"][0]
+        self.assertEqual(list(row), list(bands.JSON_KEYS))
+        self.assertEqual(row["cost_pct"], 1.29)
+        self.assertEqual(row["cost_share"], 0.0803)    # 8.03% as a fraction
+        self.assertLess(row["cost_share"], 1.0)        # not 8.03 / not 803
+
+    def test_existing_columns_are_unchanged_by_the_new_column(self):
+        """Pre-`cost%` expectations, copied verbatim: the new column must not
+        move a single value of ret/dd/calmar/cost/diff/sd/dd_diff/win."""
+        base = rows(("w1", 1.0, 0.5), ("w2", 2.0, 0.6), ("w3", 3.0, 0.7))
+        band = cost_pct_rows(("w1", 2.0, 0.4, 10.0, 1.0),
+                             ("w2", 3.0, 0.5, 20.0, 2.0),
+                             ("w3", 4.0, 0.6, None, None))
+        row = self.summarize(base, band)
+        self.assertEqual(row["ret"], 3.0)        # (2 + 3 + 4) / 3
+        self.assertEqual(row["dd"], 0.5)         # (0.4 + 0.5 + 0.6) / 3
+        self.assertEqual(row["calmar"], 6.0)     # 3.0 / 0.5
+        self.assertEqual(row["cost"], 15.0)      # (10 + 20) / 2
+        self.assertEqual(row["diff"], 1.0)       # every window +1.0
+        self.assertEqual(row["sd"], 0.0)         # three identical diffs
+        self.assertEqual(row["dd_diff"], -0.1)   # every window 0.1 shallower
+        self.assertEqual(row["win"], 1.0)        # wins / pairs = 3 / 3
+        self.assertEqual((row["n"], row["pairs"], row["wins"]), (3, 3, 3))
+        cells = bands._table_cells(row)
+        self.assertEqual(cells[2:8], ["3.0000", "0.5000", "6.00", "15.00",
+                                      "33.33%", "+1.0000"])
+        self.assertEqual(cells[10], "3/3")
+        self.assertEqual(len(cells), len(bands.TABLE_COLUMNS))
 
 
 class BandsReportSortTest(BandsReportTestCase):
@@ -459,7 +611,7 @@ class BandsReportTableTest(BandsReportTestCase):
         cells = [line for line in report.splitlines()
                  if line.startswith("thin.jsonl")][0].split()
         self.assertEqual(cells[1], "n=2")
-        self.assertEqual(cells[2:], [bands.DASH] * 8)
+        self.assertEqual(cells[2:], [bands.DASH] * 9)
         self.assertIn("stats withheld", report)
 
     def test_ascii_safe_escapes_non_ascii(self):
@@ -503,7 +655,7 @@ class BandsReportCliTest(BandsReportTestCase):
         self.assertEqual(code, 0, err)
         cells = self.band_line(out, "a.jsonl")
         self.assertEqual(cells[1], "n=3")
-        self.assertEqual(cells[2:], [bands.DASH] * 8)
+        self.assertEqual(cells[2:], [bands.DASH] * 9)
         self.assertNotIn("+1.0000", out)
 
     def test_cli_zero_pair_band_is_reported_rc0(self):
@@ -604,6 +756,8 @@ class BandsReportJsonTest(BandsReportTestCase):
         self.assertAlmostEqual(row["dd"], 0.5)
         self.assertEqual(row["calmar"], 6.0)              # 3.0 / 0.5
         self.assertIsNone(row["cost"])                    # never recorded
+        self.assertIsNone(row["cost_pct"])                # never recorded either
+        self.assertIsNone(row["cost_share"])              # so no share
         self.assertAlmostEqual(row["diff"], 1.0)
         self.assertEqual(row["sd"], 0.0)
         self.assertAlmostEqual(row["dd_diff"], -0.1)
@@ -615,8 +769,8 @@ class BandsReportJsonTest(BandsReportTestCase):
         self.assertEqual(code, 0, err)
         row = json.loads(out)["bands"][0]
         self.assertEqual((row["n"], row["pairs"], row["wins"]), (3, 3, 3))
-        for key in ("ret", "dd", "calmar", "cost", "diff", "sd", "dd_diff",
-                    "win"):
+        for key in ("ret", "dd", "calmar", "cost", "cost_pct", "cost_share",
+                    "diff", "sd", "dd_diff", "win"):
             self.assertIsNone(row[key], key)
 
     def test_json_keeps_non_ascii_path_round_trip(self):

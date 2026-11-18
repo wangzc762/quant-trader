@@ -13,12 +13,24 @@ levels get a risk-aware reading from two more columns: `calmar` is the band's
 mean `ret` over its own mean `dd` (bigger is better, `-` unless `dd` is
 positive) and `cost` is the mean of the per-segment `cost` field the
 walk-forward harness writes only with `--track-costs on` (yuan, `-` when no
-compared record carries one). The table is sorted by `diff`, so the leader
-board is the first thing you read, and a band with fewer than `--min-pairs`
-overlapping labels is shown with dashes instead of a mean one window could
-flip. It describes rather than tests: walk-forward windows overlap, so n pairs
-are not n independent samples, and there is no p-value here -- that is
-`backtest_significance`'s job.
+compared record carries one). Yuan alone does not say how much of the gain the
+fees ate, so `cost%` sits next to it: `cost_share` is
+`cost_pct / (ret + cost_pct)`, a 0..1 fraction (0.08 = costs ate 8% of the
+gross gain, printed `8.00%`), where `cost_pct` is that harness field as a
+percent of the segment's starting cash. The denominator is a sum because `ret`
+is the *net* return percent (the engine has already deducted the costs) while
+`cost_pct` is the cost percent: only their sum is the gross return, the base a
+cost can honestly be a share of. The share is `-` when either mean is missing
+or that gross return is not positive -- a band that lost enough to eat its own
+fees too has no gain left to take a share of, and dividing by a non-positive
+base would print a sign-flipped number. A net return that is merely negative
+is still published, as a share above 100% (the gross gain is positive but
+smaller than the fee), which is exactly the case the column exists to expose.
+The table is sorted by `diff`, so the leader board is the first thing you read,
+and a band with fewer than `--min-pairs` overlapping labels is shown with
+dashes instead of a mean one window could flip. It describes rather than
+tests: walk-forward windows overlap, so n pairs are not n independent samples,
+and there is no p-value here -- that is `backtest_significance`'s job.
 """
 from __future__ import annotations
 
@@ -39,25 +51,31 @@ DASH = "-"
 
 #: Widest a band cell may get. A longer basename is clipped with `...` so one
 #: pathologically long file name cannot push the table past 100 columns; the
-#: untruncated path stays available in `--json`.
-BAND_CELL_WIDTH = 32
+#: untruncated path stays available in `--json`. 28 is what the 11 columns of a
+#: nominal row (4 dp numbers, 2 dp percents) need to land on 100 columns:
+#: 28 + 1 + 6 + 6 + 6 + 4 + 5 + 7 + 7 + 7 + 3 = 80, plus 10 `  ` separators.
+BAND_CELL_WIDTH = 28
 
-#: Table columns in print order: (title, alignment). `calmar` and `cost` sit
-#: between the band's own levels and the paired `diff`, so a row reads
-#: level -> risk-adjusted level -> cost -> comparison. The `n` column switches
-#: to `n=<k>` for a band that did not reach `--min-pairs` (see `_table_cells`).
+#: Table columns in print order: (title, alignment). `calmar`, `cost` and the
+#: derived `cost%` sit between the band's own levels and the paired `diff`, so
+#: a row reads level -> risk-adjusted level -> cost -> cost share ->
+#: comparison. The `n` column switches to `n=<k>` for a band that did not reach
+#: `--min-pairs` (see `_table_cells`).
 TABLE_COLUMNS = (
     ("band", "left"), ("n", "right"), ("ret", "right"), ("dd", "right"),
-    ("calmar", "right"), ("cost", "right"), ("diff", "right"),
-    ("sd", "right"), ("dd_diff", "right"), ("win", "right"),
+    ("calmar", "right"), ("cost", "right"), ("cost%", "right"),
+    ("diff", "right"), ("sd", "right"), ("dd_diff", "right"),
+    ("win", "right"),
 )
 
 #: Keys of one band object in `--json`, in output order. `n` and `pairs` are the
 #: same count under two names (the table names the column `n`, `pairs` says what
 #: it counts), and `win` is the rate `wins / pairs` those operands produce.
-#: `calmar` / `cost` are null exactly where the table prints `-`.
-JSON_KEYS = ("band", "n", "ret", "dd", "calmar", "cost", "diff", "sd",
-             "dd_diff", "win", "wins", "pairs")
+#: `calmar` / `cost` / `cost_share` are null exactly where the table prints `-`;
+#: `cost_pct` is the mean the `cost%` column is derived from and has no column
+#: of its own, so it is null wherever the other statistics are withheld.
+JSON_KEYS = ("band", "n", "ret", "dd", "calmar", "cost", "cost_pct",
+             "cost_share", "diff", "sd", "dd_diff", "win", "wins", "pairs")
 
 #: Fixed footnote: the definition of the two difference columns. `--json` omits
 #: it (a machine does not need the legend), the table always ends with it.
@@ -71,6 +89,12 @@ DD_NOTE = "dd: smaller is better (dd_diff > 0 = band drawdown is deeper)"
 #: Header note for the risk-adjusted ratio: unlike `dd`, bigger is better here,
 #: and it is the band's own ret / dd -- not a difference against the base.
 CALMAR_NOTE = "calmar: ret / dd, bigger is better"
+
+#: Header note for the cost share: a share above 100% is not a bug, it is the
+#: normal reading for a band whose net return is negative, so the note says so
+#: instead of leaving the reader to wonder whether the arithmetic broke.
+COST_SHARE_NOTE = ("cost%: cost_pct / (ret + cost_pct); > 100% = the band lost "
+                   "money")
 
 
 class Band(list):
@@ -124,7 +148,8 @@ def load_band(path) -> Band:
     `cost` is optional too and is kept exactly as the harness wrote it (only
     `--track-costs on` writes the field at all); `summarize_band` coerces and
     averages the usable ones, so a missing or unparsable `cost` never drops a
-    row.
+    row. `cost_pct` (the same cost as a percent of the segment's starting cash)
+    follows the identical rule and is likewise left untouched here.
 
     Unlike `backtest_noise_sweep.load_band`, an empty file returns an empty
     `Band` instead of raising: `--band` is a list, and one empty file must not
@@ -203,6 +228,35 @@ def _calmar(ret, dd):
     return _round(ret_value / dd_value, 2)
 
 
+def _cost_share(ret, cost_pct):
+    """Cost as a share of the gross return: `cost_pct / (ret + cost_pct)`.
+
+    `ret` is the net return percent (the engine has already taken the costs out
+    of cash) and `cost_pct` is the cost as a percent of the segment's starting
+    cash, so `ret + cost_pct` is the gross return percent -- the only base a
+    cost can honestly be a share of. The result is a fraction rounded to 4 dp
+    like the other ratios (0.08 = costs ate 8% of the gross gain), never a
+    percent: `--json` carries the fraction and `_fmt_share` does the x100 for
+    the table.
+
+    None when either operand is missing, or when `ret + cost_pct <= 0`: with no
+    positive gross return there is no gain left to take a share of, and the
+    ratio would be either a division by zero or a sign-flipped number. A
+    *negative* `ret` is fine while the gross return stays positive -- that
+    reads as a share above 1.0 (e.g. ret = -0.5, cost_pct = 1.0 -> 2.0, the
+    cost was 200% of a 0.5% gross gain), which is exactly the reading the
+    column exists to surface.
+    """
+    ret_value = _as_float(ret)
+    pct_value = _as_float(cost_pct)
+    if ret_value is None or pct_value is None:
+        return None
+    gross = ret_value + pct_value
+    if gross <= 0:
+        return None
+    return _round(pct_value / gross, 4)
+
+
 def _sd(values):
     """Rounded sample stdev; 0.0 for one value, None for none.
 
@@ -237,9 +291,27 @@ def summarize_band(base, band, *, path="",
     `dd > 0`, otherwise the ratio rounded to 2 dp. `cost` is the mean, in yuan
     and rounded to 2 dp, of the per-segment `cost` field over the compared
     labels that recorded one (the harness writes it only under
-    `--track-costs on`, so a band may carry it on some rows or none). Both are
-    withheld with the other statistics when `ranked` is False, so a row never
-    mixes numbers the table publishes with numbers it refuses to.
+    `--track-costs on`, so a band may carry it on some rows or none).
+
+    `cost_pct` is the mean, in percent and rounded to 2 dp, of the per-segment
+    `cost_pct` field (`cost / that segment's starting cash * 100`) over the same
+    compared labels, skipping the rows that carry no usable value. `cost_share`
+    is `cost_pct / (ret + cost_pct)` on those two *means*, a 0..1 fraction
+    rounded to 4 dp (0.08 = costs ate 8% of the gross gain), never a percent:
+    `--json` keeps the fraction and the table multiplies it by 100 for the
+    `cost%` cell. The denominator is the sum because `ret` is the net return
+    percent (the engine has already deducted the costs) while `cost_pct` is the
+    cost percent, so only `ret + cost_pct` is the gross return the cost was
+    paid out of. It is None when either mean is missing, or when
+    `ret + cost_pct <= 0`: with no positive gross return a "share" would be a
+    division by zero or a sign-flipped number. A net return that is merely
+    negative still publishes a value -- a share above 1.0, e.g. ret = -0.5 with
+    cost_pct = 1.0 gives 2.0 -- because "the costs ate more than the net gain"
+    is exactly what the column is for.
+
+    Every statistic -- `calmar`, `cost`, `cost_pct`, `cost_share` included -- is
+    withheld when `ranked` is False, so a row never mixes numbers the table
+    publishes with numbers it refuses to.
 
     `ranked` is the internal flag behind `--min-pairs`: when it is False every
     statistic is None (the table prints dashes) while `n`, `pairs` and `wins`
@@ -250,6 +322,7 @@ def summarize_band(base, band, *, path="",
     band_rets: list[float] = []
     band_dds: list[float] = []
     band_costs: list[float] = []
+    band_cost_pcts: list[float] = []
     ret_diffs: list[float] = []
     dd_diffs: list[float] = []
     for _, base_row, band_row in paired_rows(base, band):
@@ -267,11 +340,15 @@ def summarize_band(base, band, *, path="",
         cost = _as_float(band_row.get("cost"))
         if cost is not None:
             band_costs.append(cost)
+        cost_pct = _as_float(band_row.get("cost_pct"))
+        if cost_pct is not None:
+            band_cost_pcts.append(cost_pct)
     n = len(ret_diffs)
     wins = sum(1 for value in ret_diffs if value > 0)
     ranked = n > 0 and n >= int(min_pairs)
     ret_mean = _mean(band_rets) if ranked else None
     dd_mean = _mean(band_dds) if ranked else None
+    cost_pct_mean = _mean(band_cost_pcts, 2) if ranked else None
     return {
         "band": str(path or getattr(band, "path", "")),
         "n": n,
@@ -279,6 +356,8 @@ def summarize_band(base, band, *, path="",
         "dd": dd_mean,
         "calmar": _calmar(ret_mean, dd_mean),
         "cost": _mean(band_costs, 2) if ranked else None,
+        "cost_pct": cost_pct_mean,
+        "cost_share": _cost_share(ret_mean, cost_pct_mean),
         "diff": _mean(ret_diffs) if ranked else None,
         "sd": _sd(ret_diffs) if ranked else None,
         "dd_diff": _mean(dd_diffs) if ranked else None,
@@ -347,7 +426,8 @@ def _fmt_num(value, digits: int = 4, *, signed: bool = False) -> str:
 
     `signed` adds an explicit `+`, used by the difference columns so a gain is
     not silently guessed from the absence of a minus. `ret` / `dd` / `calmar` /
-    `cost` are levels and print plain.
+    `cost` are levels and print plain; the `cost%` cell is `_fmt_share`'s job
+    because it is the one column measured in percent.
     """
     number = _as_float(value)
     if number is None:
@@ -359,8 +439,25 @@ def _fmt_num(value, digits: int = 4, *, signed: bool = False) -> str:
     return f"{number:.{digits}f}"
 
 
+def _fmt_share(value) -> str:
+    """`cost_share` (a 0..1 fraction) as a percent cell; `-` when absent.
+
+    Only this cell multiplies by 100: `--json` keeps the fraction, so the two
+    views can never disagree about the unit. A share above 1.0 (the costs ate
+    more than the gross gain, which happens while the net return is negative)
+    prints as e.g. `200.00%` instead of being clipped at 100 -- that reading is
+    the point of the column.
+    """
+    number = _as_float(value)
+    if number is None:
+        return DASH
+    if number == 0:
+        number = 0.0                    # never print "-0.00%"
+    return f"{number * 100:.2f}%"
+
+
 def _table_cells(row) -> list:
-    """One row dict -> the 10 cell strings, in `TABLE_COLUMNS` order."""
+    """One row dict -> the 11 cell strings, in `TABLE_COLUMNS` order."""
     row = row or {}
     try:
         n = int(row.get("n") or 0)
@@ -381,6 +478,7 @@ def _table_cells(row) -> list:
         _fmt_num(row.get("dd")),
         _fmt_num(row.get("calmar"), 2),
         _fmt_num(row.get("cost"), 2),
+        _fmt_share(row.get("cost_share")),
         _fmt_num(row.get("diff"), signed=True),
         _fmt_num(row.get("sd"), signed=True),
         _fmt_num(row.get("dd_diff"), signed=True),
@@ -417,6 +515,7 @@ def format_table(rows, *, base=None, min_pairs: int = DEFAULT_MIN_PAIRS) -> str:
         f"bands={len(rows)}  min-pairs={int(min_pairs)}",
         DD_NOTE,
         CALMAR_NOTE,
+        COST_SHARE_NOTE,
         "=" * table_width,
     ]
     if rows:
