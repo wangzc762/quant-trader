@@ -4337,3 +4337,45 @@ AssertionError: 6 != 5
 1. **把「日报夹具必须桩掉所有旁路」做成可执行检查**（8 个文件仍是靠断言方式活着）；
 2. 明天 08:45 后的三项核对仍欠着：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
 3. 用户决策未回：站在 `score` 还是 `lowvol`（回撤 7.54pp vs 5.04pp）。
+
+### §104 第 38 轮 optimize：把两条隐性契约变成可执行测试（2026-11-18 晚）
+
+#### 104.1 一句话
+
+日报的「可选行」打桩欠账和体检 JSON 的键序，这两条一直只写在注释里的约定，现在各有一个可执行测试守着；生产逻辑一行没动。
+
+#### 104.2 为什么
+
+第 36 轮在容器里红过一次，开发机上完全看不见：新增了一个 `_*_for_report` 旁路，某个老 fixture 没给它打桩 —— 开发机上该行因缺数据本来就空，容器里数据齐全才显形。清点结果：11 个会构造日报的测试文件，只有 2 个把 9 个旁路全桩了。
+
+同一天还发现 `build_report` 的 docstring `Returns:` 只写了六个键，`no_trade_reason` / `resume` 是后来加的、漏记了；而代码注释里明明写着「新键只准追加在末尾」——**没有测试守着的话，这句话等于没有**。
+
+#### 104.3 新增能力
+
+| 文件 | 内容 |
+|---|---|
+| `backend/tests/test_report_bypass_guard.py`（156 行 / 6 例） | 动态枚举 `_*_for_report`（今天 9 个）+ 基线棘轮 |
+| `backend/tests/test_audit_contract.py`（142 行 / 6 例） | 八键键序、`track` 末尾追加、`format_report` 19 行行序、docstring 列全键 |
+| `backend/scripts/audit_production.py`（docstring +14/−3） | `Returns:` 补 `no_trade_reason` / `resume` / `track` |
+
+#### 104.4 棘轮的三条护栏
+
+1. **不许空转**：扫到的文件数 ≥10、基线条数 ≥10；
+2. **检测器自检**：合成「只打一个桩」的源码，必须报出其余全部；
+3. **欠账只能缩**：谁把老文件真修好了，基线里的条目就变过期、测试变红提醒删除 —— 不允许靠基线长期放行。
+
+#### 104.5 一个坑
+
+`test_report_bypass_guard.py` 必须跳过它自己：自检用例里含 `_job_daily_report(` 字面量，不跳过会把「构造日报的文件数」虚高成 12，让 `test_guard_is_not_vacuous` 的下界失去意义。以后写静态检查都要防这一手。
+
+#### 104.6 验收
+
+- 本机 `test_report_bypass_guard + test_audit_contract + test_audit_production + test_audit_track + test_suite_integrity` → `Ran 101 / OK`；
+- 容器全量（`9ce05e2`）→ **`Ran 7539 tests in 199.405s / OK (skipped=24) / rc=0`**，失败计数 0（7527 + 12）；
+- 两次反向演练：塞一个假旁路 → 9 个文件被点名；清空基线 → 逐文件打印「新增未打桩」。
+
+#### 104.7 下一步
+
+1. 明天 08:45 后三项核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
+2. 用户决策 `score` vs `lowvol`（回撤 7.54pp vs 5.04pp）仍未定，是唯一开着的策略分叉；
+3. 若修掉老文件，记得同步删基线条目。

@@ -13699,3 +13699,64 @@ no_trade_reason, resume,                              # 追加（只准追加末
 - 明天 08:45 后：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘。
 - 用户决策：`score` vs `lowvol`（回撤 7.54pp / 5.04pp）。
 - 更远：`REPORT_BYPASSES` 若真被证明好用，可以考虑把「旁路」这件事本身文档化到 HANDOFF 的开发须知里。
+
+## 第 38 轮 optimize（2026-11-18 晚）：把两条隐性契约变成可执行测试
+
+### 38.1 交付物（只改测试侧 + 一行 docstring）
+
+| 文件 | 变化 | 作用 |
+|---|---|---|
+| `backend/tests/test_report_bypass_guard.py` | 新增 156 行 / 6 例 | 日报旁路打桩守卫（棘轮） |
+| `backend/tests/test_audit_contract.py` | 新增 142 行 / 6 例 | `build_report` 键序 + `format_report` 行序契约 |
+| `backend/scripts/audit_production.py` | docstring +14/−3 | `Returns:` 补 `no_trade_reason` / `resume` / `track` |
+
+`git diff --stat`：3 files changed, 312 insertions(+), 3 deletions(-)。**没有一行生产逻辑变化。**
+
+### 38.2 守卫怎么工作（以及为什么是棘轮）
+
+动态枚举比手写清单耐用：旁路集合来自 `backend/job_defs.py` 源码里的顶层 `def (_\w+_for_report)\(`，今天是 9 个：
+
+```
+_audit_line_for_report     _deep_budget_for_report   _exec_stats_for_report
+_news_quality_for_report   _no_trade_line_for_report _resume_line_for_report
+_shadow_line_for_report    _streak_line_for_report   _track_line_for_report
+```
+
+「构造日报的文件」= `backend/tests/test_*.py` 里出现 `_job_daily_report(` 或 `_daily_report_text(` 的，今天 11 个。判定只有一条：**除基线外的缺失即为红**。
+
+基线冻结了 9 个文件的欠账（`test_job_defs_shadow.py` 与 `test_job_defs_track_line.py` 是干净的，缺集合为空）。三条护栏防止它退化成摆设：
+
+1. `test_guard_is_not_vacuous`：扫到的文件数 ≥10、基线条数 ≥10 —— 目录改了/glob 坏了不许空转变绿；
+2. `test_detector_catches_a_removed_stub`：合成「只打了一个桩」的源码，检测器必须报出其余全部（今天 8 个）；
+3. `test_baseline_is_not_stale`：**故意反过来盯人** —— 谁把欠账真修好了，基线里那条就成了过期条目，必须删掉。欠账只能缩，不能靠基线长期放行。
+
+### 38.3 契约钉住了什么
+
+`build_report` 不传 `track` 时恰好 8 键，顺序固定：
+
+```
+bars, screening, account, regime, budget, warnings, no_trade_reason, resume
+```
+
+`track` 是 `Mapping`（**空 dict 也算**）才追加，且必须在最后一位、前 8 键顺序不动；`None`/`[]`/`"x"` 一律不出现。`format_report` 的 19 行文本连标签顺序一起钉住，并要求无行尾空格。最后一条 `test_docstring_lists_every_key` 把 docstring 也纳入契约：**漏写一个键就红** —— 这正是本轮要修的那个 docstring 问题的根治办法。
+
+### 38.4 验证
+
+- 本机 `test_report_bypass_guard + test_audit_contract + test_audit_production + test_audit_track + test_suite_integrity` → **`Ran 101 tests / OK`**（6 + 6 + 85 + 4）。
+- worker 做的两次反向演练：①给旁路集合塞一个假的 `_brand_new_for_report` → 9 个不合规文件全被点名；②清空基线 → 失败信息逐文件打印「新增未打桩 [...]」。
+- 容器全量：见 38.5。
+
+### 38.5 容器全量与文档
+
+容器全量（9ce05e2）：Ran 7539 tests in 199.405s / OK (skipped=24) / rc=0，失败计数 0（7527 + 12 = 守卫 6 + 契约 6）。
+
+### 38.6 一个值得记的细节
+
+`test_report_bypass_guard.py` 必须**跳过它自己**：自检用例里含有 `_job_daily_report(` 字面量，不跳过的话「构造日报的文件数」会虚高成 12，`test_guard_is_not_vacuous` 的下界就失去意义。这类「守卫自己污染统计」的坑，以后新增静态检查时要照抄这条。
+
+### 38.7 下一轮优先级
+
+1. 明天 08:45 后三项核对（护栏 `deep_signal` 5 → 0–1、日成本 ≤1.6 元；07:50 台账首跑；周报 `## 11` 落盘）；
+2. 用户决策 `score` vs `lowvol` 仍未定 —— 这是唯一还开着的**策略**分叉；
+3. 若哪天把 8 个老文件真修了，记得同步删基线条目（`test_baseline_is_not_stale` 会提醒）；
+4. 可考虑把「守卫类测试不许把自身算进样本」写进 HANDOFF 的开发须知。
