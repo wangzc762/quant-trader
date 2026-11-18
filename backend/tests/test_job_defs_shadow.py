@@ -336,6 +336,10 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             patch.object(job_defs, "_resume_line_for_report", return_value=""),
             # 「闸门」统计（第 10 轮加的）也会插在影子之前，同样桩成空串。
             patch.object(job_defs, "_streak_line_for_report", return_value=""),
+            # 「推荐留痕」（第 34 轮加的）同样插在影子之前。不桩它的话，
+            # 容器里（真实台账存在）会多出一行，而本机（没有台账）不会 ——
+            # 这正是「本机绿、容器红」的那类位置断言。
+            patch.object(job_defs, "_track_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()
