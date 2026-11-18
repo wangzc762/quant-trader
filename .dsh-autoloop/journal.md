@@ -11382,3 +11382,14 @@ gross=+8,857.52   成本=4,577.08   net=+4,280.44
 - 代码项：容器全量绿（基线 6402）、`test_suite_integrity` 绿、两个新模块类名唯一。
 
 **不做**：最小单笔金额（46.3 已算效应 −0.15pp/段，低于 ±2pp 噪声）；再调止损/止盈宽度；按档位/波动率改仓位（第 20 轮已证伪）。
+
+### 第 1 轮 analyze（重启后，2026-11-18 08:12）——前提已核对，按 46.8 的拆分执行
+
+只读核对 `data/r25_base.jsonl` 第一行字段：
+```
+bars_missing, bh, config_label, cost, cost_pct, dd, end, label, lot_skips, ret, sec, sharpe, start, trades
+{'ret': 14.84, 'dd': 3.31, 'cost': 72.12, 'cost_pct': 1.29, 'bh': 10.99, 'bars_missing': 0}
+```
+→ **`cost_pct`（成本占初始资金的百分比）已经落库**，所以 `band-cost-ratio` 不需要改 harness，直接 `cost_pct / (ret + cost_pct)` 就是「成本吃掉毛收益的比例」（该段 = 8.0%）。
+
+拆分与预登记沿用 46.8：`cost-ledger`（新工具）、`band-cost-ratio`（报表加列）、我跑 `nostop` 45 段（成本为主指标）。不再重复分析。
