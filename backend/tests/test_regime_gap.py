@@ -244,10 +244,10 @@ class RegimeGapDrawdownTest(unittest.TestCase):
         self.assertIs(dd["ok"], False)
         self.assertEqual(
             dd["detail"],
-            "回撤 10.00%，需低于 10%：收盘 ≥4000.00（+0.00%）"
-            "或 60 日高点回落到 ≤4444.44")
-        # 边界上的自洽性：按收盘价算的缺口是 0，说明要等的是「高点回落」。
-        self.assertEqual(got["line"], "离买入还差：回撤 +0.00%")
+            "回撤 10.00%，已到上限：需 60 日高点回落到 ≤4444.44（收盘再涨不再改善）")
+        # 边界上要等的是「高点回落」，不是收盘再涨：不能把 +0.00% 写进日报，
+        # 那会被读成「已经满足了」。
+        self.assertEqual(got["line"], "离买入还差：回撤 已到上限")
 
     def test_just_below_ten_percent_is_ok(self):
         got = resume_conditions(_today(drawdown_pct=9.99))

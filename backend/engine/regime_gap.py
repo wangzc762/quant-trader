@@ -117,6 +117,15 @@ def _drawdown_condition(close: float | None,
     close_needed = high60 * 0.9
     gap = (close_needed - close) / close * 100.0
     peak_needed = close / 0.9
+    if round(gap, 2) <= 0.0:
+        # dd 恰好 10.00%（dd 由上游 round 到 2 位，所以这是唯一能出现「缺口为 0
+        # 但没低于 10%」的情形）：收盘价已经等于「回到 9 折」所需的价位，但判定是
+        # `dd >= 10` 即防御 —— 此时该等的是高点回落，不是收盘再涨。
+        # 写成「+0.00%」会让人读成「已经满足」，这里改成明确的一句话。
+        return (_cond("drawdown", "回撤", False,
+                      f"回撤 {drawdown_pct:.2f}%，已到上限："
+                      f"需 60 日高点回落到 ≤{peak_needed:.2f}（收盘再涨不再改善）"),
+                "回撤 已到上限")
     detail = (f"回撤 {drawdown_pct:.2f}%，需低于 10%：收盘 ≥{close_needed:.2f}"
               f"（{gap:+.2f}%）或 60 日高点回落到 ≤{peak_needed:.2f}")
     return _cond("drawdown", "回撤", False, detail), f"回撤 {gap:+.2f}%"
