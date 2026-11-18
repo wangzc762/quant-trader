@@ -4275,3 +4275,65 @@ can_buy 里 32/56 是行业 ETF 且最差（5 日 −2.06、20 日 −8.41）；
 
 - `test_research` 的 3 个 `QualityGateTest`：本机红、容器绿（无 Mongo + 依赖真实星期几），与本轮同类问题，留待下一轮找漏桩。
 - 明天 08:45 的三项核对（护栏效果 / 07:50 台账首跑 / 周报 `## 11` 落盘）。
+## §103 日报多一行「推荐留痕」，并让 `QualityGateTest` 不再依赖运行环境
+
+### 103.1 一句话
+
+两条独立的小改动：把推荐台账接到用户每天看的日报上（此前只有周报和体检能看到它），以及把三个「本机红、容器绿」的质量门用例改成与环境无关。验收：容器全量 **7527 例绿**，真机日报 12 项断言全过。
+
+### 103.2 为什么这两件事排在一起
+
+它们解决的是同一类问题：**「有没有数据」被写进了行为**。
+
+- `QualityGateTest` 断言 `succeeded`，但分母来源取决于这台机器有没有接 `trade_calendar`；本机没有 → 退回基准日历 → 按设计降级 `partial` → 断言假红。
+- 日报的留痕行，本机（没有台账文件）永远不出现，于是**所有靠「行数/位置」的断言在容器里才会红** —— 本轮真的红了一次（§103.5）。
+
+### 103.3 改动
+
+| 文件 | 内容 |
+|---|---|
+| `backend/tests/test_research.py` | `QualityGateTest.setUp` 用假 `trade_calendar.covers` / `is_trading_day`（周一至周五），断言不改 |
+| `backend/scripts/audit_production.py` | `_track_line` → 公开 `track_line`，`_track_line = track_line` 别名 |
+| `backend/job_defs.py` | `_track_line_for_report()`（缺台账/异常 → `""`）+ `_daily_report_text(..., track_line="")` 插在「闸门」之后「影子」之前 |
+| 新测试 | `test_job_defs_track_line.py`（11 例）、`test_audit_track.py` +2 例、`test_job_defs_shadow.py` 补一条桩 |
+
+「台账拿不到就整行不出现」这条与影子行、闸门行、离买入还差行一致 —— **旁路信息的默认值是「安静」**。
+
+### 103.4 三层逐字节证明
+
+1. 用 AST 从 `HEAD` 载入旧版 `_daily_report_text`，12 组输入新旧输出全等；
+2. 新测试断言「不传 `track_line`」与「传 `""`」字节相同；
+3. 真机取正文、把留痕行删掉后，与无台账版本逐字节相同。
+
+### 103.5 第七类「容器红」：新增旁路挤开位置断言
+
+首跑 `Ran 7527 / FAILED (failures=1)`：
+
+```
+FAIL: test_report_text_embeds_shadow_line_after_audit
+  self.assertEqual(lines.index(SHADOW_LINE), lines.index(AUDIT_LINE) + 1)
+AssertionError: 6 != 5
+```
+
+`JobDefsShadowDailyReportWiringTest._report()` 逐条桩掉了「为什么没买」「离买入还差」「闸门」（每条都有注释解释为什么必须桩），**新加的留痕没桩**：本机没有台账 → 这行本来就是空 → 绿；容器有真实台账 → 多一行 → 断言被挤开。
+
+修法是补桩（`571ec43`），断言不动 —— 它断言的是「影子紧跟体检」，在其他旁路都桩空的前提下仍然成立。
+
+**判据（写进备忘）**：凡是 `_job_daily_report` 的夹具，新增旁路就要补一条桩；位置断言优先用相对顺序（`backend/tests/_report_order.py`）。
+
+现存 10 个会构造日报正文的测试文件里，只有 2 个桩了留痕（`test_job_defs_shadow.py`、`test_job_defs_track_line.py`），其余 8 个靠「相对顺序」或「不数行」活着 —— 下一轮值得做成一条**可执行的防回归检查**。
+
+### 103.6 验收
+
+| 项 | 结果 |
+|---|---|
+| `test_research`（本机） | `Ran 106 / OK`；负控（去掉假日历）三例立刻回红 |
+| `test_job_defs_shadow` | `Ran 29 / OK` |
+| 容器全量（`571ec43`） | `Ran 7527 tests in 193.653s / OK (skipped=24) / rc=0`，`^(FAIL|ERROR):` 计数 **0** |
+| 真机端到端 `r36_verify.py` | **12/12 PASS**：行 `留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）`（44 列）、`alias_identity`、`same_as_audit`、`appears_once=1`、`order_ok`（闸门 → 留痕 → 影子）、`empty_byte_identical`、`missing_ledger_empty`、`broken_ledger_empty`（带 WARNING） |
+
+### 103.7 下一步
+
+1. **把「日报夹具必须桩掉所有旁路」做成可执行检查**（8 个文件仍是靠断言方式活着）；
+2. 明天 08:45 后的三项核对仍欠着：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
+3. 用户决策未回：站在 `score` 还是 `lowvol`（回撤 7.54pp vs 5.04pp）。

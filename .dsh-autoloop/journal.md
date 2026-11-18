@@ -13575,3 +13575,66 @@ AssertionError: 6 != 5
 复跑（`571ec43`）：`Ran 7527 tests in 193.653s / OK (skipped=24) / rc=0`，`grep -cE '^(FAIL|ERROR):'` = **0**。
 
 > 这是本项目第 **七** 类「容器红」：**新增旁路 → 位置断言被挤开，且只在容器里红（因为只有容器有真实数据文件）**。判据很简单：凡是 `_job_daily_report` 的夹具，新增旁路就要补一条桩；位置断言尽量改相对顺序（`backend/tests/_report_order.py` 就是为此写的）。
+
+## 第 36 轮 test（2026-11-18 晚，接第 35 轮 optimize）
+
+### 36.1 跑什么
+
+本相位要验的是上一轮那两条改动，所以分三层：本机定向 → 容器全量（已在 optimize 末尾跑过，本轮复核 HEAD 一致）→ 真机端到端。
+
+| 命令 | 结果 |
+|---|---|
+| `python -m unittest discover -s backend/tests -p "test_research.py"` | `Ran 106 tests in 232.549s / OK` |
+| `... -p "test_job_defs_shadow.py"` | `Ran 29 tests / OK` |
+| 容器 `python -m unittest discover -s backend/tests -t .`（HEAD `571ec43`） | `Ran 7527 tests in 193.653s / OK (skipped=24) / rc=0`，`grep -cE '^(FAIL\|ERROR):'` = **0** |
+| 真机 `r36_verify.py` | **12/12 PASS** |
+
+### 36.2 真机 12 项（容器内、只读台账）
+
+```
+PASS line_nonempty '留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）'
+PASS line_width len=44
+PASS alias_identity
+PASS same_as_audit
+PASS appears_once n=1
+PASS order_ok
+PASS max_width max=44
+PASS empty_byte_identical
+PASS empty_line_invisible
+PASS missing_ledger_empty
+PASS broken_ledger_empty      ← 同时打出 [日报] 推荐留痕行取数失败，跳过该行: RuntimeError: boom
+```
+
+`broken_ledger_empty` 那条的 stderr 是**预期**的：异常路径要留一行 WARNING，正文里不出现该行。
+
+### 36.3 顺手做的一次清点
+
+```
+文件                                      job 调用  text 调用  桩了留痕
+test_daily_news_quality.py                 2         0        False
+test_daily_report.py                       2         2        False
+test_daily_report_quality.py               1         0        False
+test_job_defs_audit.py                     1         1        False
+test_job_defs_gap_history.py               1         0        False
+test_job_defs_maturity.py                  0         1        False
+test_job_defs_no_trade.py                  0         1        False
+test_job_defs_resume.py                    1         1        False
+test_job_defs_shadow.py                    1         5        True
+test_job_defs_streak.py                    1         3        False
+test_job_defs_track_line.py                1         1        True
+```
+
+10 个文件会构造日报正文，只有 2 个桩了留痕。其余 8 个目前靠「断言用相对顺序」或者「根本不数行」活着 —— 一旦有人写出 `assertEqual(len(lines), 11)`，就会立刻复现今天的红。**这是下一轮最值得做的事**：把这条约束变成一条可执行检查，而不是靠注释提醒。
+
+### 36.4 结论
+
+- 两条改动都按预登记落地，没有一条判据落空；
+- 容器全量在 HEAD 上绿，真机 12/12；
+- 本轮没有产生新的技术债，只在文档里记了一条「夹具必须桩旁路」的约束。
+
+### 36.5 下一轮优先级
+
+1. **可执行的「旁路桩」检查**（见 36.3）——预期收益最高，因为它防的是「只在容器里红」这类最难在本地发现的回归；
+2. 明天 08:45 后的三项核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
+3. 用户决策仍欠：`score` vs `lowvol`（回撤 7.54pp / 5.04pp）；
+4. 更远的：把「推荐留痕」也接进 `audit_production --json` 的稳定契约说明（现在 `track` 键在末尾，未写进 docstring 契约表）。
