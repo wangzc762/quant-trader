@@ -13087,3 +13087,56 @@ CLI 的默认 `--append` 目标是 `data/recommendation_track.jsonl`（相对 `/
 2. **把 `--append` 挂到盘后任务**（15:25 之后），否则台账停在这次回填、不会自己长大。
 3. 明天 08:45 核对重启后的护栏效果（`deep_signal` 5 → 0–1、日成本 ≈8 → ≤1.6 元）—— 这是第 16–18 轮唯一没被实测验证的预测。
 4. `restart_check` 看门狗（每天一次，rc=3 时在日报里喊）与周报加推荐对比，都还欠着。
+
+## 第 28 轮 · analyze：留痕的「自增长」缺口与汇总的表达缺口
+
+### 28.1 只读诊断（容器、`daily_bars` 线上集合、16:25）
+
+```
+bench(IDX000300) 6032 根 last=2026-11-17
+510300           1144 根 last=2026-11-17
+159915           1145 根 last=2026-11-18   ← 当日只到了一部分
+track rows=4440 skipped=0 / pending=1904
+pending_by_horizon={1:181, 5:246, 10:321, 20:415, 60:741}
+newest_day_by_horizon 全是 2026-11-18
+summary[5] 字段 = ['mean_excess','mean_ret','median_ret','n','sample','win_rate','win_rate_excess']
+rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
+```
+
+三条结论：
+
+1. **当日日线在 16:25 还没到齐**（基准与 510300 停在 11-17，只有 159915 有 11-18）。所以**不能把留痕挂在 15:25 或 16:20**：那时今天这根收盘价还不存在，写进去的行 `price=None`、`ret_pct=None`，且 append 不会升级，只能等下一次 `--rebuild` 补救。正确时点是**次日 07:30 `calendar_refresh` 之后**（那个任务本来就在补上一交易日）。
+2. **汇总缺两样东西**：`summary[h]` 有 `median_ret` 但**没有 `median_excess`**（均值被右尾拉高，中位数才回答「一半候选跑赢指数吗」）；也没有按 `instrument_type` 的分组。
+3. **分组只有短周期有意义**：成熟样本 etf_sector 2090、etf_broad 347、etf_strategy 53、stock 46，而 stock 与 etf_strategy 的 20/60 日样本是 **0**。分组表因此只报 1/5/10 日，20/60 日标 `样本不足`。
+
+### 28.2 为什么这两件事是当前最值得做的
+
+- 第 26 轮建了台账、第 27 轮验了契约，但**台账只长了一次**：不挂进调度器，它永远停在这次回填的 4440 行，「三个月后回答推荐值不值」就落空。
+- 汇总现在只能回答「所有候选平均如何」。第 24 轮已经看到类型之间差异极大（`etf_sector` 20 日 −8.41、`etf_strategy` +0.92），但那是按 `can_buy` 子集算的一次性研究；台账能做的是**按类型全样本、随时间累积**。
+- 两条都不改任何生产选股行为（一个是加阶段、一个是加输出列），风险低、可回滚。
+
+### 28.3 并行拆分（文件互斥）
+
+- `track-summary` · `backend/engine/recommendation_track.py` + `backend/tests/test_recommendation_track.py` · `summarize(rows, *, group_by=None)` 新增 `median_excess`；`format_summary` 支持分组块；类名前缀 `TrackSummary*`。
+- `track-hook` · `backend/job_defs.py` + `backend/schedule_spec.py` + `backend/tests/test_job_defs_track_hook.py` · 新任务 `recommendation_track`（07:50，周一至周五）对最近 5 个自然日做幂等 append；周六 09:10 新任务 `recommendation_rebuild` 走 `--rebuild`。
+- 我 · `backend/scripts/recommendation_track.py`（加 `--by-type`）+ schema 接线 + journal/HANDOFF + 容器全量。
+
+### 28.4 预登记（写死，下一相位对账）
+
+1. 新 `median_excess` 与手工 `statistics.median` 逐位一致；不含零样本时是 `None`。
+2. 分组块的行数之和等于总行数；`stock`/`etf_strategy` 的 20/60 日显示「样本不足」。
+3. 新任务在 `register_all()` 后 `get_job("recommendation_track")` 非空、`DEFAULT_SCHEDULE` 有 07:50 排期；`test_schedule_stage_consistency` 仍全绿（新任务**不**进 `_EXPECTED_STAGE_TIMES`，它不影响日报完整性）。
+4. 干跑一次 append：第二次运行 `0 行新增`；日志里能看到任务名。
+5. 容器全量 ≥7405 且 0 失败；本地新增测试全绿。
+
+### 28.5 风险与回滚
+
+- 挂调度器意味着生产每天多跑一次读 Mongo + 读 K 线的任务（约 40 秒）。失败只写 partial、不影响盘后主链路（append 是非 critical 阶段）。
+- `--rebuild` 每周一次会整份重写台账（约 4440 行、几百 KB），写文件是 `os.replace` 原子替换，旧文件不会半截。
+- 回滚：`config.yaml` 里 `scheduler.jobs.recommendation_track.paused: true` 即停，不需要改代码。
+
+### 28.6 下一轮候选（若本轮顺利）
+
+1. 明日 08:45 核对重启后的护栏效果（`deep_signal` 5 → 0–1、日成本 ≈8 → ≤1.6 元）。
+2. `restart_check` 看门狗（每天一次，陈旧时在日报里喊）。
+3. 周报加「本周推荐 vs 指数」一段（数据已在新台账里）。
