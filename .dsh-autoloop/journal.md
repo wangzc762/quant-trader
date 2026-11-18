@@ -13823,3 +13823,84 @@ allow(now): {"allow": false, "reason": "token_budget_exhausted"}
 2. 明天 08:45 后核对三项（护栏实际效果、07:50 台账首跑、周报 `## 11` 落盘）；
 3. 用户决策 `score` vs `lowvol` 仍未定；
 4. 一个观察：`spend_today()` 读到的今日 5 次调用发生在 12:34 重启**之前**（08:52 那批），明天才能看到新代码的真实行为。
+
+## 第 40 轮 analyze（2026-11-18 晚）：把「预留饿死深析」从事故变成一次显式选择
+
+### 40.1 机制：不是 `runs_left`，是预扣时的余量判断
+
+上一轮我按 `runs_left` 推算，方向对、定位偏了一格。真正的闸门在 `backend/scheduler.py:189 _reserve_deep_slot()`：
+
+```python
+if need and token_limit and used + need > token_limit:
+    return {"allow": False, "reason": "insufficient_headroom", ...}
+```
+
+`need` 就是 `_resolve_deep_reserve()` 给出的预留。今天实测 `need = 629,411`、`token_limit = 600,000`，于是 `0 + 629,411 > 600,000` 恒成立 → **当天一次深析也不会放行，且每天如此**。
+
+顺带一个诚实的发现：`backend/scheduler.py:1008` 早就有这条 WARNING——
+
+> 单只预留 X token 已超过日限额 Y：今天最多跑 0~1 次深度分析，其余会降级为快速分析。
+
+也就是说这个状态**不是没人看见**，而是被接受成「0~1 次」。问题在「0」那一侧是永久的：p90 只要还在 62 万以上，就一天也不会跑。而 `_resolve_deep_reserve()` 的 docstring 又写着「若 p90 超过日限额，说明一天只够一次」——**两处判断互相矛盾**：docstring 说「一次」，闸门实现是「零次」。
+
+### 40.2 为什么这次必须动它
+
+1. 深析归因（第 33 轮起才有 `code` 字段）**永远攒不到样本**，「深析值不值 1.4 元/次」这个问题会被永久搁置；
+2. `deep_skip_when_no_executable` 这条护栏（第 38 轮上线）在真实环境里**没有被执行检验的机会** —— 闸门先一步把整批降级了；
+3. 现在的「省钱」是**沉默的**：日志只说「预算不足」，看不出是「额度配小了」还是「预留算大了」。
+
+### 40.3 决定：夹到日限额，得到「恰好一次」
+
+`deep_budget.reserve_from_history()` 本来就支持 `ceiling` 参数（docstring 写着「例如当天额度比 p90 还小时，用剩余额度把预留值压下来」），只是 `_resolve_deep_reserve()` 从没传过。修法只需传进去：
+
+| 输入 | 现在 | 改后 |
+|---|---|---|
+| `token_limit=600,000`、p90=629,411 | 629,411 → **0 次/天** | 600,000 → **1 次/天**（≈1.4 元） |
+| `token_limit=0`（不限） | 629,411 | 629,411（不变） |
+| `token_limit=50,000` | 629,411 → 0 次 | 50,000 → 1 次 |
+| `analysis.deep_token_reserve=200000`（显式） | 200,000 | 200,000（显式仍然最高优先） |
+
+边界要盯住：`used + need > token_limit`，所以 `0 + 600000 > 600000` 是 **False** → 放行一只。这个等号必须被测试钉住，否则「夹到限额」会变成「夹到限额也跑不了」。
+
+同时要把那条 WARNING 的措辞改掉（「已按日限额夹到 1 次」），并把 docstring 里「上限不在函数里做」那段改写成「夹到日限额，保证恰好一次；要彻底关掉请显式配 `deep_token_reserve` 高于日限额」。
+
+### 40.4 顺手还一笔债：打桩基线从 9 个文件缩到 6 个
+
+第 38 轮冻结的欠账，实测（不是凭记忆）：
+
+| 文件 | 缺的旁路 |
+|---|---|
+| `test_job_defs_maturity.py` | 9 |
+| `test_daily_report_quality.py` | 8 |
+| `test_job_defs_no_trade.py` | 8 |
+| `test_daily_news_quality.py` | 7 |
+| `test_daily_report.py` | 4 |
+| `test_job_defs_audit.py` | 3 |
+| `test_job_defs_resume.py` | 2（`_exec_stats_for_report`、`_track_line_for_report`） |
+| `test_job_defs_gap_history.py` | 1（`_track_line_for_report`） |
+| `test_job_defs_streak.py` | 1（`_track_line_for_report`） |
+
+挑最便宜的三只（共 4 个桩）先还：`gap_history`、`streak`、`resume`。基线随之从 9 条降到 6 条 —— 棘轮的本意就是「欠账只能缩」，本轮正好验证它会提醒。
+
+### 40.5 本轮拆分
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `deep-reserve-cap` | `backend/scheduler.py`、`backend/tests/test_scheduler_deep_gate.py` | 预留夹到日限额 + 措辞/文档 + 边界用例 |
+| `stub-debt-3` | `backend/tests/test_job_defs_{gap_history,streak,resume}.py`、`backend/tests/test_report_bypass_guard.py` | 补 4 个桩、基线 9 → 6 |
+| 我（串行） | journal、HANDOFF、容器全量、真机 | 验收与文档 |
+
+### 40.6 预登记判据
+
+1. `ceiling` 四种输入（限额 60 万 / 不限 / 5 万 / 显式 20 万）结果如上表；
+2. 闸门边界：`used=0, need=600000, limit=600000` → **放行**；`used=1` → `insufficient_headroom`；
+3. WARNING 措辞与 docstring 不再自相矛盾（grep 不到「上限不在函数里做」）；
+4. 守卫在 6 条基线下仍绿，且 `test_baseline_is_not_stale` 绿（说明删条目这件事被正确要求）；
+5. 容器全量 ≥ 7539 + 新增例数，0 失败；
+6. 真机（部署后）：日志出现「按日限额夹到 600000」，`runs_left` 在零花费时为 1。
+
+### 40.7 欠着的事
+
+- 明天 08:45 后核对：本轮修完才有意义（否则深析仍是 0 次），要看的是「放行 1 次、成本 ≈1.4 元、跳过闸门是否触发」；
+- 用户决策 `score` vs `lowvol`（回撤 7.54pp / 5.04pp）仍未定；
+- 若哪天要彻底关掉深析，正规做法是显式配 `analysis.deep_token_reserve` 大于日限额，而不是让 p90 去撞限额。
