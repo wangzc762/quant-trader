@@ -11613,3 +11613,81 @@ FAILED_COUNT= 0
 2. 档位从防御转中性那天，用历史对比「提前 1 天 vs 当天」的差别；提前没有收益 → 这行只是解释，不是信号。
 3. `deep_attribution` 样本：带 `code` 的记录要攒到 ≥5 个交易日（现在 1 条）。
 4. 影子 60 日窗口覆盖 21/60，等 ≥40 天再当结论用。
+
+---
+
+## 第 7 轮 analyze（2026-11-18 10:00–10:12）：把「离买入还差」变成时间序列
+
+### 7.1 只读诊断
+
+**上一轮状态**：`regime_gap` 已上线（日报第 8 行、体检表第 10 行），容器 6492 例绿、20 项真机检查全过。今天读数 `离买入还差：均线 +1.87%、回撤 +6.96%`。
+
+**问题**：这一行是**快照**。账户空仓 59 个交易日，每天看到的都是「还差多少」，但没人回答得了：
+- 这个缺口在收窄还是在扩大？收窄速度是多少？
+- 防御档一共持续了多少天？历史上从防御转中性用了几天？
+- 「提前一天知道要转档」有没有价值（如果每次都是当天才知道，这个提示就只是解释，不是信号）。
+
+**数据可得性（`data/r7_probe.py` 在生产容器里实测）**：
+```text
+regime keys: allow_buy, allow_buy_broad, breadth, close, date, degraded,
+             drawdown_pct, ma20, ma60, position_scale, reason, regime, source
+今天: {'regime': '防御', 'allow_buy': False, 'position_scale': 0.5, 'source': '库存',
+      'date': '2026-11-17', 'close': 3976.46, 'ma20': 4051.0, 'ma60': 4327.93,
+      'drawdown_pct': 15.86, 'breadth': None, 'degraded': False}
+data/shadow_history.jsonl exists=True size=580   cwd=/app  data 目录可写
+```
+三个关键事实：
+1. **`regime` dict 自带 `date`（它是哪天的档位）**，与「日报哪天写的」不是同一个东西 —— 周末/停更时两者会叉开，历史里必须两个都记。
+2. `breadth` 目前是 `None`（宽度快照还没接上），所以宽度这一项在历史里恒为「未知」，不能把它当 0 或 20。
+3. `data/` 在容器里可写，`shadow_history.jsonl` 已有先例（JSONL + 按天去重 + 失败静默）。直接沿用那套，不再发明第二种留痕方式。
+
+### 7.2 本轮做什么
+
+**把「离买入还差」写进 `data/regime_gap_history.jsonl`，每天一行，并给一个能读历史的命令行工具。**
+
+一行长这样（键固定顺序，便于人眼和 `jq`）：
+```json
+{"day": "2026-11-18", "regime_date": "2026-11-17", "regime": "防御",
+ "allow_buy": false, "blocked": true, "degraded": false, "source": "库存",
+ "ma_gap_pct": 1.87, "dd_gap_pp": 5.86, "breadth_gap_pp": null,
+ "ma_ok": false, "dd_ok": false, "breadth_ok": true,
+ "line": "离买入还差：均线 +1.87%、回撤 +6.96%"}
+```
+
+**数字口径（要能跨天比较，所以用「signed distance」而不是字符串）**：
+| 键 | 定义 | 符号 |
+|---|---|---|
+| `ma_gap_pct` | `(min(ma20,ma60) - close) / close * 100` | 正 = 还差多远才站上；负 = 已站上多少 |
+| `dd_gap_pp` | `drawdown_pct - 10.0` | 正 = 超标多少个百分点；负 = 距上限还有多少余量 |
+| `breadth_gap_pp` | `20.0 - pct`（`breadth` 按 ≤1 视为小数、否则百分数） | 正 = 还差多少 pp；负 = 超出多少 |
+
+拿不到的数字一律 `null`（不是 0）：0 会被当成「刚好卡在阈值上」，那是完全不同的一天。
+
+### 7.3 并行拆分（三份文件互不相交）
+
+| worker | 负责的文件 | 交付物 |
+|---|---|---|
+| `gap-numbers` | `backend/engine/regime_gap.py` + `backend/tests/test_regime_gap.py` | 新增 `gap_numbers(regime) -> {"ma_gap_pct", "dd_gap_pp", "breadth_gap_pp"}`：纯函数、只读 dict、拿不到给 `None`、**不抛异常**；文字输出（`resume_conditions`）逐字节不变 |
+| `gap-history` | 新建 `backend/engine/regime_gap_history.py` + 新建 `backend/tests/test_regime_gap_history.py` | `RECORD_KEYS`、`gap_record(regime, *, day)`、`append_history(path, records)`（按 `day` 去重、原子写、坏行跳过）、`load_history(path, limit=None)`、`format_history(rows)`（表格 + 一句趋势）；纯标准库 |
+| `gap-report` | 新建 `backend/scripts/regime_gap_report.py` + 新建 `backend/tests/test_regime_gap_report.py` | CLI：`--path/--days/--json`；表格列 `日期 档位 均线 回撤 宽度 结论`；`--json` 输出 `{"rows": [...], "summary": {...}}`；样本 <2 行时明说「样本不足」 |
+| 我 | `backend/job_defs.py` + 新建 `backend/tests/test_job_defs_gap_history.py` | `_gap_history_append(regime=None)`（失败静默、返回写入条数），在 `_job_daily_report` 算完 resume 行后调用；**日报正文逐字节不变**（留痕不占屏） |
+
+**契约（喂给三个 worker 的同一份，写死）**
+- `gap_numbers` 返回三个键，值类型 `float | None`；`regime` 非 dict 或数值脏 → 对应键 `None`。
+- `gap_record(regime, *, day)` 的 `day` 缺省 = 北京时间今天（`date.today()`），格式 `YYYY-MM-DD`；`regime_date` 取 `regime["date"]`，没有就 `null`。
+- `append_history` 返回**实际新写入**的行数（同一天第二次写返回 0）；文件不存在时创建父目录；坏行跳过不抛。
+- `format_history` 输出 ≤100 列，空历史输出「暂无留痕」而不是空字符串。
+
+### 7.4 预登记（下一相位验收）
+
+1. 同一份 regime、同一天调两次 `append_history` → 第二次写 0 行，文件仍只有 1 行。
+2. 日报在**有**留痕与**无**留痕两种情况下正文逐字节相同。
+3. 真机连跑两天不可能（要等），改为：手工写一行昨天的记录 + 今天跑一次 → 2 行、按日期升序、报告能读出「回撤缺口 6.96 → 5.86」这类变化。
+4. 容器全量绿（基线 6492）；新增用例 ≥ 55。
+5. `gap_numbers` 的脏值矩阵（`close` 缺失、`ma` 为 0、`drawdown_pct` 为字符串、`breadth` 为 `"x"`）全部给 `None`、不抛。
+
+### 7.5 本轮不做
+
+- 不做「提前一天预测转档」（没有历史序列就没有样本，等两周数据）。
+- 不改 `market_regime` 的判定或阈值。
+- 不把宽度补上（需要外部宽度快照，另开一轮）。
