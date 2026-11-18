@@ -135,6 +135,10 @@ __all__ = [
     "price_out_per_mtok",
     "estimate_cost",
     "cost_of_spend",
+    "TRADING_DAYS_PER_YEAR",
+    "NAV_PCT_MAX",
+    "budget_from_nav",
+    "tokens_for_yuan",
     "read_limits",
     "allow",
     "deep_call_reservation",
@@ -556,6 +560,156 @@ def cost_of_spend(spend) -> float:
                              spend.get("completion_tokens"))
     except Exception:            # noqa: BLE001 - 日报不能因一行金额失败
         return 0.0
+
+
+# ── 按总资产比例折算日预算 ───────────────────────────────────────────────────
+# 上面几节回答「今天已经花了多少 / 还能跑几次」；这一节回答「今天**最多该花
+# 多少**」。原来的日预算只有 token 上限（``QT_DEEP_DAILY_TOKEN_BUDGET``），是
+# 一个与账户规模无关的绝对数：5 万的账户和 5000 的账户共用同一个限额，前者可
+# 能太松、后者明显太贵。改成「按总资产年化 x%」折算成**每天多少元**，额度就
+# 随账户规模自动缩放，运营侧只需要定一个比例。
+#
+# 两个函数都是纯算术：不写配置、不记账、不碰库。唯一的外部依赖是
+# :func:`tokens_for_yuan` 省略 ``price`` 时调用的 :func:`price_in_per_mtok`
+# （它读 ``QT_PRICE_IN_PER_MTOK``），与 :func:`estimate_cost` 的口径完全一致。
+
+TRADING_DAYS_PER_YEAR = 250
+# 年化比例的上限。100% 已经离谱到不像是预算（一年把总资产全花在分析上），
+# 但它是「换算公式仍然有意义」的边界；真正的合理性判断留给调用方。
+NAV_PCT_MAX = 100.0
+
+
+def _finite_number(value) -> float | None:
+    """``int`` / ``float``（不含 ``bool``）→ 有限 ``float``；其它一律 ``None``。
+
+    与 :func:`_finite_nonneg` 的两点差别都是有意的：
+
+    - **接受负数**：nav 要判「> 0」、annual_pct 要判区间，得先把符号原样带
+      出来，负数在这里不是坏值，而是「交给调用方拒绝」。
+    - **拒绝数字字符串**：``"0.5"`` 会被 :func:`_finite_nonneg` 收下（它服务
+      于库里可能存成字符串的 token 数），但总资产与年化比例来自账户接口和
+      部署配置，字符串几乎总是单位或格式填错了，静默强转只会让预算悄悄算错。
+
+    布尔先于 ``float()`` 挡掉：``True`` 会在 ``float()`` 里变成 1，而「字段填
+    成了 true」在这里意味着 1 元总资产或 1% 年化 —— 数字看着正常，其实全是
+    假的。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def budget_from_nav(nav, annual_pct, *,
+                    trading_days=TRADING_DAYS_PER_YEAR) -> float | None:
+    """按总资产与年化比例折算「每天可花多少元」。
+
+    公式：``nav * annual_pct / 100 / trading_days``。例：总资产 5582.36 元、
+    年化 0.5%、每年 250 个交易日 → ``0.1116`` 元/天。
+
+    为什么保留 **4 位小数**：万级账户按 0.5% / 250 天折算，一天只有 0.1 元上
+    下。保留 2 位会把 ``0.1116`` 抹成 ``0.11``（少 1.4%），把 558 元级账户的
+    ``0.0112`` 抹成 ``0.01``（少 11%），再小就直接变成 ``0.0`` —— 日预算归
+    零、深度分析被整体关掉。4 位在「元」这个单位下不会造成精度幻觉。
+
+    Args:
+        nav: 账户总资产（元）。必须是**有限的真数**且 ``> 0``；``bool``、数字
+            字符串、``None``、``NaN`` / ``inf``、``0``、负数 → ``None``。
+            超大的 ``int``（``10**400``）在 ``float()`` 处溢出，同样 ``None``
+            而不是抛异常。
+        annual_pct: 年化上限（百分数，``0.5`` 表示 0.5%）。必须满足
+            ``0 < annual_pct <= NAV_PCT_MAX``（=100.0）；``0``、负数、``100``
+            以上的值、``bool``、非数值 → ``None``。
+        trading_days: 每年的交易日数，默认 :data:`TRADING_DAYS_PER_YEAR`
+            （250，A 股口径）。必须是**正 ``int``**；``bool``、``0``、负数、
+            ``250.0`` / ``2.5`` 这类浮点 → ``None``。浮点交易日若被 ``int()``
+            截断（``2.5`` → 2）等于把日预算放大 25%，比直接拒绝更危险，所以
+            这里只收 int。
+
+    Returns:
+        ``round(..., 4)`` 的元/天；任一入参不合法返回 ``None``，**不抛异常**。
+
+        调用方拿到 ``None`` 应当回退到「不设金额预算」并留一条日志，而不是按
+        0 元处理：0 元会把当天所有深度分析都降级掉，而 ``None`` 只表示「这次
+        算不出来」。这个 ``None`` 与 :func:`read_limits` 里 ``0 = 不限`` 的约
+        定是两套语义，别混用（详见 :func:`tokens_for_yuan` 的说明）。
+
+        结果大到 ``float`` 溢出的极端总资产（如 ``1e308`` 元 × 100%）同样返回
+        ``None``：``inf`` 不是可用的日预算，不该流进后续的比较和取小。
+    """
+    nav_value = _finite_number(nav)
+    if nav_value is None or nav_value <= 0:
+        return None
+    pct_value = _finite_number(annual_pct)
+    if pct_value is None or not (0 < pct_value <= NAV_PCT_MAX):
+        return None
+    if isinstance(trading_days, bool) or not isinstance(trading_days, int):
+        return None
+    if trading_days <= 0:
+        return None
+    amount = nav_value * pct_value / 100.0 / trading_days
+    if not math.isfinite(amount):
+        # 极端总资产（如 1e308 元）乘上 100% 会在 float 里溢出成 inf。日预算
+        # 是「多少钱」，inf 既不可用也不该拿去和账单比，按「算不出来」处理。
+        return None
+    return round(amount, 4)
+
+
+def tokens_for_yuan(yuan, *, price=None) -> int | None:
+    """把每天可花的元换算成输入 token 上限（向下取整）。
+
+    公式：``floor(yuan / price * 1_000_000)``，``price`` 是「元 / 百万 token」
+    的输入单价，与 :func:`estimate_cost` 的 ``price_in`` 同口径。
+
+    为什么向下取整：token 上限只能保守不能激进 —— 向上取整会让最后一次调用
+    多烧一点，正好越过日预算那条线。另外不能图省事用 ``int()``：它对负数
+    向零取整（``int(-1.5) == -1``），所以这里用 ``math.floor``，并且先把负数
+    挡在门外，不依赖截断方向。
+
+    为什么 ``yuan == 0`` 单独短路：0 除以任何正单价都是 0，但走 floor 分支要
+    多做一次转换；更重要的是「预算为 0」需要一个明确的返回值，而不是落进
+    ``None``（``None`` 在这里表示「算不出来」）。
+
+    **注意 0 的语义**：本函数返回 ``0``，而 :func:`read_limits` 的
+    ``token_limit=0`` 是「不限」。把「0 元预算」的结果直接当 ``token_limit``
+    用，会把限额变成不限 —— 调用方必须自己区分「没配预算」与「预算为 0」。
+
+    Args:
+        yuan: 每天可花的元。必须是**有限非负数**；``bool``、数字字符串、
+            ``None``、负数、``NaN`` / ``inf`` → ``None``（不抛异常）。
+        price: 输入单价（元 / 百万 token）。省略时按
+            :func:`price_in_per_mtok`（``QT_PRICE_IN_PER_MTOK``，默认 2.0）；
+            显式传入必须是**有限正数**，``0`` / 负数 / ``NaN`` / ``inf`` /
+            ``bool`` / 字符串 → ``None``。``price=0`` 不能理解成「免费送无限
+            token」：公式会除零，而且「免费」本身就不该导出 token 上限。
+
+    Returns:
+        非负 int；``yuan == 0`` 时为 ``0``。入参不合法、或比值大到 ``float``
+        溢出的极端值（如 ``1e308`` 元）→ ``None``。
+
+    ``price`` 先于 ``yuan == 0`` 校验：``tokens_for_yuan(0, price=0)`` 是
+    ``None`` 而不是 0。单价写错时，哪怕当天预算是 0，也不该让「坏配置」看起
+    来生效了。
+    """
+    yuan_value = _finite_number(yuan)
+    if yuan_value is None or yuan_value < 0:
+        return None
+    price_value = price_in_per_mtok() if price is None else _finite_number(price)
+    if price_value is None or price_value <= 0:
+        return None
+    if yuan_value == 0:
+        return 0
+    try:
+        return int(math.floor(yuan_value / price_value * _MTOK))
+    except (OverflowError, ValueError):
+        # yuan / price * 1e6 溢出成 inf（floor 抛 OverflowError）：这个量级
+        # 已经不是「日预算」，返回 None 让调用方回退，而不是抛给盘前调度。
+        return None
 
 
 def _empty_spend() -> dict:

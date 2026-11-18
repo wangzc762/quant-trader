@@ -1,5 +1,6 @@
 """定时任务：盘前分析 + 盘后结算 + 盘中价格同步。"""
 import logging
+import math
 import os
 import threading
 import time
@@ -253,6 +254,124 @@ def _resolve_deep_reserve(analysis_cfg: dict, limits: dict, *,
         logger.debug("[deep_budget] 预留估算失败，退回 %s: %s", floor, e)
         return floor
     return max(floor, max(0, estimate))
+
+
+def _nav_budget(analysis_cfg: dict, total_assets) -> dict | None:
+    """按资产比例折算深度分析日预算；未配置/算不出 → None。
+
+    返回 ``{"pct": float, "yuan": float, "tokens": int}``。
+
+    ``analysis.deep_budget_pct_of_nav`` 是**年化**百分比（``0.5`` = 一年最多拿
+    总资产的 0.5% 付推理费），除以每年的交易日数得到「每天可花多少元」，再按
+    输入 token 单价折成 token 上限。两步换算都在
+    :mod:`backend.engine.deep_budget` 里（``budget_from_nav`` /
+    ``tokens_for_yuan``），调度器不复制一份单价逻辑 —— 单价的唯一来源在那边，
+    抄一份就会和日报的金额漂移。
+
+    **永不抛异常**：配置缺失/写成脏值、账户总资产读不到、预算模块还没升级到
+    带这两个函数的版本（惰性 import + ``getattr`` 兜底）一律返回 ``None`` =
+    「未配置」，调用方按原限额走。深度分析是旁路能力，一个新旋钮不能把整轮
+    盘前分析搞失败。
+
+    数值口径与 :mod:`backend.engine.deep_budget` 一致：只收 ``int`` / ``float``
+    的真数（``bool``、数字字符串都算配置写错，不当数字用），``pct <= 0`` /
+    ``NAV_PCT_MAX`` 之外 / ``total_assets <= 0`` 都返回 ``None``。
+    """
+    if not isinstance(analysis_cfg, dict):
+        return None
+    raw_pct = analysis_cfg.get("deep_budget_pct_of_nav")
+    if raw_pct is None or isinstance(raw_pct, bool):
+        return None
+    if not isinstance(raw_pct, (int, float)):
+        return None
+    try:
+        pct = float(raw_pct)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(pct) or pct <= 0:
+        return None
+    if total_assets is None or isinstance(total_assets, bool):
+        return None
+    if not isinstance(total_assets, (int, float)):
+        return None
+    try:
+        nav = float(total_assets)
+    except (TypeError, ValueError, OverflowError):
+        # 超大的 int（10**400）在 float() 处溢出：算不出来，不是配置错误。
+        return None
+    if not math.isfinite(nav) or nav <= 0:
+        return None
+    try:
+        from backend.engine import deep_budget
+        budget_from_nav = getattr(deep_budget, "budget_from_nav", None)
+        tokens_for_yuan = getattr(deep_budget, "tokens_for_yuan", None)
+    except Exception as e:      # 预算模块本身缺失：按未配置处理
+        logger.debug("[deep_budget] 按资产折算预算不可用: %s", e)
+        return None
+    if budget_from_nav is None or tokens_for_yuan is None:
+        # 部署里装着旧版 deep_budget（或测试替身）。绝不能抛异常：盘前分析
+        # 的主路径不该因为「预算模块少一个函数」而整体失败。
+        logger.debug("[deep_budget] 按资产折算预算不可用：deep_budget 缺 "
+                     "budget_from_nav / tokens_for_yuan（未升级？）")
+        return None
+    try:
+        yuan = budget_from_nav(nav, pct)
+        if yuan is None:
+            return None
+        tokens = tokens_for_yuan(yuan)
+        if tokens is None:
+            return None
+        yuan = float(yuan)
+        tokens = int(tokens)
+    except Exception as e:      # 换算函数内部抛错也只降级
+        logger.debug("[deep_budget] 按资产折算预算失败: %s", e)
+        return None
+    if not math.isfinite(yuan) or yuan < 0 or tokens < 0:
+        return None
+    return {"pct": pct, "yuan": yuan, "tokens": tokens}
+
+
+def _merge_nav_limit(deep_limits: dict, nav_budget: dict | None) -> dict:
+    """把「按资产折算的 token 上限」并进日限额，与配置上限**取小**。
+
+    Args:
+        deep_limits: ``deep_budget.read_limits()`` 的返回值（``token_limit=0``
+            在 :mod:`backend.engine.deep_budget` 里表示「不限」）。
+        nav_budget: :func:`_nav_budget` 的返回值。``None`` / 空 dict → 原样
+            返回**同一个对象**：未配置 ``deep_budget_pct_of_nav`` 时，键集合、
+            值与后续日志行都必须和改动前完全一致（既有用例逐项断言）。
+
+    Returns:
+        新的 dict（不改入参）：``token_limit`` 取两者较小值，并带上
+        ``nav_budget`` 键供调用方打日志。配置侧为 0（不限）时直接采用资产
+        折算值，否则取 ``min``。
+
+    注意 ``nav_budget["tokens"] == 0`` 的情形：合并后 ``token_limit`` 也是 0，
+    而下游 ``deep_budget.allow(..., token_limit=0)`` 的语义是「不限」—— 这里是
+    如实按「取小」公式落值，调用方必须用日志/闸门把「0 元预算」和「没配预算」
+    区分开（:func:`tokens_for_yuan` 的文档也专门提醒过这一点）。
+    """
+    if not nav_budget:
+        return deep_limits
+    try:
+        existing = int((deep_limits or {}).get("token_limit") or 0)
+    except (TypeError, ValueError):
+        existing = 0
+    try:
+        nav_tokens = int(nav_budget.get("tokens") or 0)
+    except (TypeError, ValueError):
+        nav_tokens = 0
+    merged = dict(deep_limits or {})
+    merged["token_limit"] = (nav_tokens if existing <= 0
+                             else min(existing, nav_tokens))
+    if nav_tokens <= 0:
+        # 下游 ``token_limit == 0`` 是「不限」，把「折算出来是 0 元/天」原样
+        # 落下去会**放开**闸门（正好相反）。落 1 让闸门保持启用：第一只跑完
+        # 之后 ``used_tokens >= 1``，当天不会再放行 —— 这是既有 ``allow()``
+        # 语义下能做到的最紧一档，配合调用方的 WARNING 足以说明「额度为 0」。
+        merged["token_limit"] = 1
+    merged["nav_budget"] = nav_budget
+    return merged
 
 
 def _refresh_deep_spend_if_stale(state: dict, *, now: float | None = None,
@@ -785,6 +904,37 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         from backend.engine import deep_budget as _deep_budget
         deep_limits = _deep_budget.read_limits()
         _analysis_cfg = cfg.get("analysis", {}) or {}
+
+        # 按资产比例折算日预算：token 花的是账户的钱，配置里写「年化最多
+        # 0.5% 总资产」比写死一个 token 数更贴近用户真正在意的东西；资产变了
+        # 额度自己跟着变。与配置上限取小 —— 配置是硬上限，资产折算只是把
+        # 上限再压低，绝不会放宽。
+        nav_budget = None
+        try:
+            nav_budget = _nav_budget(_analysis_cfg, total_assets)
+        except NameError:
+            # fast / manual 路径在 real 分支之前就返回了，没有 total_assets。
+            nav_budget = None
+        if nav_budget:
+            deep_limits = _merge_nav_limit(deep_limits, nav_budget)
+            try:
+                nav_days = int(getattr(_deep_budget, "TRADING_DAYS_PER_YEAR",
+                                       250) or 250)
+            except (TypeError, ValueError):
+                nav_days = 250
+            logger.info("[%s] 深度分析预算按资产折算：资产 %.2f 元 × %.2f%%/年 "
+                        "÷ %s 天 = %.4f 元/天，折合 %s token；与配置上限取小后 = %s token",
+                        mode, total_assets, nav_budget["pct"], nav_days,
+                        nav_budget["yuan"], nav_budget["tokens"],
+                        deep_limits.get("token_limit"))
+            if int(nav_budget.get("tokens") or 0) <= 0:
+                # 0 元预算（资产极小 / 单价极高）。下游 token_limit=0 的语义是
+                # 「不限」，_merge_nav_limit 已把它夹到 1（只放开第一只），这句
+                # WARNING 负责把「额度其实是 0」说清楚。
+                logger.warning("[%s] 按资产折算的日额度为 0（%.6f 元/天），"
+                               "今天最多放行 1 次深度分析", mode,
+                               nav_budget.get("yuan") or 0)
+
         deep_reserve = _resolve_deep_reserve(_analysis_cfg, deep_limits)
         if deep_limits.get("token_limit") or deep_limits.get("call_limit"):
             deep_spend = _deep_spend_today()

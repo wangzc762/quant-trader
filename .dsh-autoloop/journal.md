@@ -12124,3 +12124,33 @@ PASS append_same_day_zero | 0
 - `r13_gate_hysteresis.py`：D=1…5 天迟滞对防御占比与放行日收益的影响。
 - `r13_cost_vs_nav.py` / `r13_token_usage.py`：成本窗口、按 scene 汇总、逐日 token 与金额。
 - 全部只读、在容器内跑（`QUANT_BARS_COLLECTION=daily_bars_frozen`）。
+
+### 14.1 本轮 optimize 做了什么
+
+三个 worker 并行（文件互斥）+ 我串行接线，全部落在「把推理费变成看得见、管得住的数字」上：
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `nav-budget` | `backend/engine/deep_budget.py`、`backend/tests/test_deep_budget_nav.py` | `budget_from_nav(nav, annual_pct, *, trading_days=250)`、`tokens_for_yuan(yuan, *, price=None)`、`TRADING_DAYS_PER_YEAR=250`、`NAV_PCT_MAX=100.0`；30 例 |
+| `nav-wire` | `backend/scheduler.py`、`backend/tests/test_scheduler_nav_budget.py` | `_nav_budget()` + `_merge_nav_limit()` + 预算块接线；34 例（含真跑 `_run_pre_market_impl`） |
+| `nav-report` | `backend/job_defs.py`、`backend/tests/test_job_defs_burn_rate.py` | `_burn_rate_segment()` + `_burn_rate_info()`，日报预算行追加「成本≈19%/年」；39 例 |
+
+我：`config.yaml` 增 `analysis.deep_budget_pct_of_nav: null`（默认关）、修 0 值语义、补测试套件的 Mongo 桩、journal。
+
+### 14.2 三个口径决定（都写进代码注释）
+
+1. **年化成本的窗口是 30 个自然日**：`cost_between(30)` 得 87.83 元 → `87.83 / 30 × 365 = 1,068.6 元/年 ÷ 5,582.36 = 19.1%`。第 13 轮我口头说的「43%/年」是**最近 5 个交易日的日均速率 × 250 个交易日**（9.7 × 250 ÷ 5,582 = 43.4%）；若按「实际有数据的 12 个交易日」折算则是 32.8%。三个数都对，分母不同：**日报写 30 日口径**（保守、任何人可复现），「最近 5 日速率」留在 journal 供判断预算紧不紧。
+2. **`tokens == 0` 不能落 0**：`deep_budget.allow()` 里 `token_limit == 0` 是「不限」，把「资产折算为 0 元」原样落下去等于**放开**闸门。`_merge_nav_limit()` 夹到 1（第一只跑完 `used_tokens >= 1` 就被拦），并打 WARNING「按资产折算的日额度为 0」。
+3. **默认关闭、关闭即逐字节不变**：`deep_budget_pct_of_nav` 缺省为 `null`；`_merge_nav_limit(None)` 返回**同一对象**、`_burn_rate_info()` 读不到就返回 None 且不加键。既有 24 处预算行断言不需要改。
+
+### 14.3 测试与代价
+
+- 新增 **103 例**（nav 30 + wire 34 + report 39），改 2 处断言（0 值语义从「落 0」变「夹 1」）。
+- **顺手修了一个既有测试的隐性成本**：`test_job_defs_budget_periods._report()` 没桩 `deep_budget.cost_between`，新代码让每个用例多一次 6.7 秒 DNS 超时 → 该套件 0.009s 变 113.5s。加一行 `mock.patch(..., cost_between, return_value=None, create=True)` 后回到 20.1s（其余 20s 是同类真实调用，按同一模式还能再压，但不在本轮范围）。
+- 教训：**给「展示路径」加取数，等于给所有构造该展示的测试加一次 IO**。新增 IO 时必须同时扫一遍既有夹具。
+
+### 14.4 下一步
+
+- 容器全量与真机复核（下一相位）：确认未配置时预算行逐字节不变、配置后 `min(配置, 资产折算)` 真的进闸门、日报出现「成本≈19%/年」。
+- 若容器全量绿，HANDOFF 写 §95；生产侧是否启用 `0.5%/年` 由用户决定（0.1116 元/天 ≈ 25k token，意味着深度分析一周多才能跑一次）。
+- 更值得做的下一步：**把「成本」从日报挪到决策链上** —— 现在只是展示；真正的杠杆是「一次深析 1.38 元、预期成交概率极低时别调」，这需要第 39 轮的归因样本攒到 n≥30 才能做。

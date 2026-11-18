@@ -1119,6 +1119,9 @@ def _news_quality_for_report(days: int = NEWS_QUALITY_DAYS):
 # 在这里可见 —— 而且只占一行，取不到账也只多一句「暂时不可读」。
 DEEP_BUDGET_WARN_PCT = 90.0
 DEEP_BUDGET_TITLE = "深度分析预算"
+#: 年化成本段的口径：近 N 个自然日（含今天）的总花费折成一年，再除账户总资产。
+#: 与 ``deep_budget.cost_between(30)`` 的窗口一致（该窗口不含 ``scene`` 过滤）。
+_BURN_RATE_WINDOW_DAYS = 30
 
 
 def _budget_int(value):
@@ -1209,6 +1212,14 @@ def format_deep_budget(budget) -> str:
     相同**。这段只在「已用 / 限额」形态里出现：``今日尚未使用`` / ``限额未知``
     / ``未设限`` 三个分支既没有今日金额段，也不写周/月金额。
 
+    ``budget["burn_rate"]``（``{"nav", "cost", "days"}``，来自
+    :func:`_burn_rate_info`）可算时，在**周/月段之后、``　⚠ 接近上限`` 之前**
+    再拼一段 ``｜成本≈19%/年（资产 5,582.36 元，近 30 天 87.83 元）``（见
+    :func:`_burn_rate_segment`）。它与今日/周/月金额同属「这个窗口花了多少」，
+    所以**只在带今日金额的两个分支**拼：``已用 / 限额`` 与 ``未设限``；
+    ``今日尚未使用`` / ``暂时不可读`` / ``限额未知`` 没有金额语境，一律不拼。
+    键缺失或不可信时是空串，整行与没有这段功能时**逐字节相同**。
+
     用量达到限额的 ``DEEP_BUDGET_WARN_PCT``（90%）时行尾追加
     ``　⚠ 接近上限``（全角空格分隔，与正文中文标点一致）。这只是展示层提示：
     **不**改变日报的 partial 判定，也不进 ``warnings`` —— 预算描述的是成本，
@@ -1233,6 +1244,9 @@ def format_deep_budget(budget) -> str:
     # 时写「≈0.00 元」只是噪声，与「今日尚未使用」分支的口径保持一致。
     used_tokens = _budget_int(data.get("used_tokens"))
     cost_segment = _cost_segment(data.get("cost")) if used_tokens else ""
+    # 年化成本段只在下面两个带今日金额的分支里拼（口径见 docstring）：它回答
+    # 的是「这个窗口花掉的钱折成年化是多少」，脱离金额语境就没有意义。
+    burn_segment = _burn_rate_segment(data.get("burn_rate"))
 
     if data.get("unavailable"):
         reason = str(data.get("reason") or "").strip()[:200]
@@ -1251,7 +1265,8 @@ def format_deep_budget(budget) -> str:
     if limit <= 0:
         return (f"{DEEP_BUDGET_TITLE}：未设限"
                 f"（今日已用 {_budget_num_text(used)} token，"
-                f"{_budget_num_text(calls)} 次调用）" + cost_segment + segment)
+                f"{_budget_num_text(calls)} 次调用）" + cost_segment
+                + burn_segment + segment)
     if used == 0:
         # 一分钱没花时不写「≈0.00 元」：那是噪声，不是信息。
         return (f"{DEEP_BUDGET_TITLE}：今日尚未使用"
@@ -1266,6 +1281,9 @@ def format_deep_budget(budget) -> str:
     # 「今天怎么样了」，周/月属于「这个窗口花了多少」）。没有合格数值时
     # _period_segment 返回 ""，整行与改动前逐字节相同。
     line += _period_segment(data.get("week_cost"), data.get("month_cost"))
+    # 年化成本紧随周/月：同属「这个窗口花了多少」，告警与 p90 尾段则属于
+    # 「今天怎么样了」。空串时整行与没有这段功能时逐字节相同。
+    line += burn_segment
     # 用乘法比较避免浮点边界：limit=600_000 时 540_000 必须告警。
     if used is not None and used * 100 >= limit * DEEP_BUDGET_WARN_PCT:
         line += "　⚠ 接近上限"
@@ -1407,6 +1425,128 @@ def _period_cost(name: str) -> float | None:
     return number
 
 
+def _burn_rate_segment(info) -> str:
+    """把「近 N 天推理花费折成年化、占账户总资产多少」渲染成一段（纯函数）。
+
+    ``info`` 来自 :func:`_burn_rate_info`，形如
+    ``{"nav": 5582.36, "cost": 87.83, "days": 30}``：
+
+    - ``nav``：账户总资产（元，必须为正）；
+    - ``cost``：近 ``days`` 天（含今天）的总花费（元，非负）；
+    - ``days``：窗口天数，缺省 :data:`_BURN_RATE_WINDOW_DAYS`（30）。
+
+    年化 = ``cost / days * 365``；占比 = ``年化 / nav * 100``。返回
+    ``｜成本≈19%/年（资产 5,582.36 元，近 30 天 87.83 元）``。
+
+    百分比小于 1 时保留一位小数（``≈0.4%/年``）：一个每天烧几毛钱的小账户
+    折成年化可能只有零点几个百分点，``0%/年`` 会把它写成「免费」，而这条
+    信息的全部价值就在于「它不是免费的」。
+
+    任何不可信输入（``None`` / 非 dict / 布尔 / 非数值 / ``NaN`` / ``inf`` /
+    ``nav <= 0`` / ``cost < 0`` / ``days <= 0``）都返回 ``""`` —— 返回空串时
+    预算行与没有这个功能时**逐字节相同**（既有快照断言依赖这一点）。这与
+    :func:`_cost_segment` / :func:`_period_segment` 的降级口径一致：展示路径
+    宁可少一段话，也不写一串自己都不信的百分比。
+    """
+    if not isinstance(info, dict):
+        return ""
+    nav = info.get("nav")
+    if isinstance(nav, bool) or not isinstance(nav, (int, float)):
+        return ""
+    nav = float(nav)
+    if not math.isfinite(nav) or nav <= 0:
+        return ""
+    cost = info.get("cost")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return ""
+    cost = float(cost)
+    if not math.isfinite(cost) or cost < 0:
+        return ""
+    days = info.get("days", _BURN_RATE_WINDOW_DAYS)
+    if isinstance(days, bool) or not isinstance(days, (int, float)):
+        return ""
+    days = float(days)
+    if not math.isfinite(days) or days <= 0:
+        return ""
+    try:
+        pct = cost / days * 365 / nav * 100
+    except (OverflowError, ZeroDivisionError):   # 极端值不该让日报挂
+        return ""
+    if not math.isfinite(pct):                   # cost 极大时年化可能溢出成 inf
+        return ""
+    pct_text = f"{pct:.1f}" if pct < 1 else f"{pct:.0f}"
+    return (f"｜成本≈{pct_text}%/年"
+            f"（资产 {nav:,.2f} 元，近 {days:g} 天 {cost:,.2f} 元）")
+
+
+def _burn_rate_info() -> dict | None:
+    """取「近 30 天花费 + 账户总资产」，供年化成本段使用；取不到返回 ``None``。
+
+    两个数来自两个不同的库，任一读不到就整段不写（半句话不如没有）：
+
+    - 花费：``deep_budget.cost_between(30)``（元；``None`` 表示读不到账，**不是
+      0**）。注意它的口径是「这段时间一共烧了多少钱」—— 含快速分析与
+      ``ok=False`` 的失败调用，不按 ``scene`` 过滤；
+    - 资产：``mysql_db.get_daily_equity(1)`` 的**最近一行** ``total_assets``
+      （与 :func:`_equity_maturity_line` 同一个取数入口；``get_daily_equity``
+      返回按日期升序，所以「最近」是最后一行的值）。
+
+    两个模块都是惰性 import：本模块导入时不碰 Mongo / MySQL，普通任务不必为
+    日报多背一次连接。任何异常（模块缺失、函数缺失、抛异常、缺字段、脏值）
+    都只记一条 ``logger.debug`` 并返回 ``None``，**绝不抛** —— 年化成本只是
+    日报里的一句附注，取不到就不说。
+    """
+    # 先读账：读不到就不用再白连一次 MySQL（无库环境下每次连接都要等超时）。
+    try:
+        from backend.engine import deep_budget
+
+        cost_between = getattr(deep_budget, "cost_between", None)
+        if not callable(cost_between):
+            logger.debug("[日报] deep_budget 没有 cost_between，跳过年化成本段")
+            return None
+        cost = cost_between(_BURN_RATE_WINDOW_DAYS)
+    except Exception as exc:          # noqa: BLE001 - 年化成本只少一段话
+        logger.debug("[日报] 深度分析近 %d 天花费读取失败，跳过年化成本段: %s: %s",
+                     _BURN_RATE_WINDOW_DAYS, type(exc).__name__, exc)
+        return None
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        logger.debug("[日报] 近 %d 天花费不是数值（%r），跳过年化成本段",
+                     _BURN_RATE_WINDOW_DAYS, cost)
+        return None
+    cost = float(cost)
+    if not math.isfinite(cost) or cost < 0:
+        logger.debug("[日报] 近 %d 天花费不是有效的非负数（%r），跳过年化成本段",
+                     _BURN_RATE_WINDOW_DAYS, cost)
+        return None
+
+    try:
+        from backend import mysql_db
+
+        rows = mysql_db.get_daily_equity(1) or []
+    except Exception as exc:          # noqa: BLE001 - 同上，只是少一段话
+        logger.debug("[日报] 账户总资产读取失败，跳过年化成本段: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+    if not rows:
+        logger.debug("[日报] 权益快照为空，跳过年化成本段")
+        return None
+    try:
+        nav = rows[-1].get("total_assets")
+    except Exception as exc:          # noqa: BLE001 - 形状不对也只是少一段话
+        logger.debug("[日报] 权益快照形状异常，跳过年化成本段: %s: %s",
+                     type(exc).__name__, exc)
+        return None
+    if isinstance(nav, bool) or not isinstance(nav, (int, float)):
+        logger.debug("[日报] 权益快照缺 total_assets 或不是数值（%r），"
+                     "跳过年化成本段", nav)
+        return None
+    nav = float(nav)
+    if not math.isfinite(nav) or nav <= 0:
+        logger.debug("[日报] 账户总资产不是有效的正数（%r），跳过年化成本段", nav)
+        return None
+    return {"nav": nav, "cost": cost, "days": _BURN_RATE_WINDOW_DAYS}
+
+
 def _deep_budget_for_report() -> dict:
     """取数 + 降级：返回日报用的预算块（本模块唯一碰预算 IO 的点）。
 
@@ -1424,7 +1564,10 @@ def _deep_budget_for_report() -> dict:
         同一个 ``decision`` 一并传进去，见 :func:`_deep_eta_segment`），
         算不出来时为空串；另有两个附加键 ``week_cost`` /
         ``month_cost``：本周（周一 00:00 起）/本月（1 日 00:00 起）至今的
-        总花费，单位元，取不到时均为 ``None``，见 :func:`_period_cost`）；
+        总花费，单位元，取不到时均为 ``None``，见 :func:`_period_cost`；
+        以及**可选的** ``burn_rate``：``{"nav", "cost", "days"}``（近 N 天
+        花费与账户总资产，见 :func:`_burn_rate_info`），**算不出来时这个键
+        根本不存在** —— 展示层据此保持老输出逐字节不变）；
         任何异常/读不到账时 ``{"unavailable": True, "reason": str(exc)[:200]}``。
         **永不抛异常**：预算只是日报的旁路信息，取不到就少一行数字。
 
@@ -1464,7 +1607,15 @@ def _deep_budget_for_report() -> dict:
         # 由 format_deep_budget 决定不写那一段。
         week_cost = _period_cost("week_cost")
         month_cost = _period_cost("month_cost")
-        return {
+        # 年化成本同样是附注（近 30 天花费 ÷ 账户总资产），而且它在**能算出来
+        # 时才有键**：算不出来就不加，保证老输出逐字节不变。
+        try:
+            burn_rate = _burn_rate_info()
+        except Exception as exc:      # noqa: BLE001 - 附注失败就当作没有
+            logger.debug("[日报] 深度分析年化成本取数失败，跳过该段: %s: %s",
+                         type(exc).__name__, exc)
+            burn_rate = None
+        budget = {
             "limit_tokens": int((limits or {}).get("token_limit") or 0),
             "used_tokens": int(spend.get("tokens") or 0),
             # allow() 对「未设限」返回 None，展示层据此写「未设限」。
@@ -1477,6 +1628,9 @@ def _deep_budget_for_report() -> dict:
             "month_cost": month_cost,
             "unavailable": False,
         }
+        if burn_rate:
+            budget["burn_rate"] = burn_rate
+        return budget
     except Exception as exc:          # noqa: BLE001 - 日报绝不因预算取数失败而挂
         logger.warning(
             "[日报] 深度分析预算取数失败，降级为「暂时不可读」: %s: %s",

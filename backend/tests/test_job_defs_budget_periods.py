@@ -282,6 +282,11 @@ class JobDefsBudgetPeriodsReportTest(unittest.TestCase):
                        mock.Mock(return_value=10.66), create=True),
             mock.patch("backend.engine.deep_budget.week_cost", week_mock),
             mock.patch("backend.engine.deep_budget.month_cost", month_mock),
+            # 年化成本段（近 30 天花费）与本文件无关，且真算会连 Mongo：
+            # 每个用例多 6~7 秒 DNS 超时。桩成 None = 这一段不出现，
+            # 与「没有这个功能」逐字节相同。
+            mock.patch("backend.engine.deep_budget.cost_between",
+                       return_value=None, create=True),
             # p90 尾段与本文件无关，且真算会连 Mongo：直接桩成空。
             mock.patch.object(job_defs, "_deep_eta_segment", return_value=""),
         ]
