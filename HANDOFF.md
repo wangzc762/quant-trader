@@ -4057,3 +4057,38 @@ token**；未配置时 `_merge_nav_limit(limits, None) is limits`。
 - 明天 08:45 核对修复首次生效（防御档下策略 ETF 是否出现数量）。
 - `recommendation_review` 加按类型分组，回答「输给池子是不是因为都是 ETF」。
 - 「该不该直接持池子」需要一个与 45 段同口径的对照实验。
+
+
+## 97. 第 23–24 轮：低波排序、池子 beta 工具、推荐按类型复盘
+
+**97.1 一句话**
+`selection_rank="lowvol"` 实测「用 −0.72pp 收益换 −2.50pp 回撤」（30/45 段更小），成本只有「直接半仓」的 1/6.5，但 beta 从 0.559 掉到 0.168，按预登记判据不升级默认；同时把「策略 vs 池子」的 beta/alpha 分解与「推荐按标的类型」两件事固化成 CLI。
+
+**97.2 新增能力**
+
+| 能力 | 位置 | 说明 |
+|---|---|---|
+| `selection_rank="lowvol"` | `backend/engine/backtest.py`、`backend/engine/qbot_strategies.py` | 按 20 日已实现波动升序；`trailing_volatility` 与 `trailing_return` 同构的只读取数 |
+| `pool_beta` CLI | `backend/scripts/pool_beta.py` | beta/alpha/R²/sd 比/每单位暴露波动 + bootstrap CI + 按年表 |
+| `recommendation_review --group-by instrument_type` | `backend/scripts/recommendation_review.py` | 按「天×类型」聚合，缺失归 unknown，无样本格 n/a |
+
+**97.3 四十五段读数（同口径对比 `f4_base`）**
+
+| 口径 | 收益/段 | sd | 回撤均值 | 最差回撤 | 收益/波动 | beta |
+|---|---|---|---|---|---|---|
+| `score`（默认） | +1.81 | 8.90 | 7.54 | 17.75 | 0.203 | 0.559 |
+| `lowvol` | +1.09 | 4.76 | **5.04** | **11.02** | **0.229** | 0.168 |
+
+配对收益差 −0.72（CI [−3.28, +1.75]，22/45 胜）、回撤差 −2.50（30/45 更小）。预登记两条 FAIL（每单位暴露波动 2.69 > 1.3、beta 0.168 < 0.459）→ **默认不变**。
+
+**97.4 尺子教训**
+「每单位暴露波动」的分母是 beta，用来评判一个**刻意降 beta** 的变体必然给出坏结论。评判降风险变体应当看「自己的波动」或「回撤/收益的兑换率」：lowvol 是每 1pp 回撤 −0.29pp 收益，半仓是 −1.89pp 收益。下次先想清楚「这个指标会不会被变体本身改变的分母影响」。
+
+**97.5 真实数据第一次读数（推荐按类型）**
+can_buy 里 32/56 是行业 ETF 且最差（5 日 −2.06、20 日 −8.41）；策略 ETF 两口径都为正（n=3/8，10 日胜率 100%）；个股在池子里 5 日 +4.45 但几乎进不了 can_buy（n=1）。
+
+**97.6 验收**
+容器全量 `Ran 7131 tests / OK (skipped=24) / rc=0`（7054 + 77）；lowvol 单段复现逐位一致；三个新 CLI 在真实数据上跑通。
+
+**97.7 下一步**
+①混合排序（score 前 N 挑低波）；②策略 ETF 的正收益是真超额还是样本集中；③个股进不了 can_buy 的具体通道（按类型分理由）。
