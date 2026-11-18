@@ -13265,3 +13265,42 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
 `backend/tests/test_scheduler_registration.py` 的 `PausedJobTest` 里，`_gate_for("chip_monthly_check")` 断言依赖「任务已注册」，而注册是别的测试顺手做的 —— 单独跑本类会假红（本机 2 例失败，容器按字母序先注册所以一直绿）。
 
 修法：`PausedJobTest.setUp()` 里显式 `job_defs.register_all()`（该函数本就幂等）。验证：本机单跑该模块 `Ran 35 tests / OK`；容器单跑同样 **35 例 OK（0.955s）**；提交 `9f5d3af`。
+
+## 第 30 轮 analyze（2026-11-18 傍晚）
+
+### 30.1 先看昨天的待办
+
+29.5 里列了四条，其中两条今天就能判断：
+
+- ② `restart_check` 看门狗 —— **已经存在**：日报的体检行会追加 `｜代码早于进程(N)`（`_stale_code_suffix()`，第 17 轮做的），`restart_check.py` 是独立 CLI。缺的不是能力，是「没人每天看」。→ 本轮不从代码上加东西。
+- ④ `per_doc` 明细只进 metrics —— 现在没有消费方，做了也没人读 → 先不做。
+
+真正值得做的是另一条：**台账已经能自己长了，但没人看得见**。`recommendation_track` 每天 07:50 写、周六 09:10 重建，数据在 `data/recommendation_track.jsonl` 里，而日报、周报、体检三个入口一个都没读它。
+
+### 30.2 两个入口的现状（只读复核）
+
+- `backend/job_defs.py:_job_weekly_report` 只有 40 行：校验开关 → `wr.generate(week)` → 拿 `payload["status"]`。内容全在 `backend/research/weekly_report.py`（444 行）。
+- `build_payload()` 的键：`report_type/iso_week/generated_at/status/disclaimer/summary/task_statistics/data_freshness/accounts/signals/backtests/alerts/backup/environment`（`_signal_stats()` 已经是一个现成的「从 store 里捞一段数据 → 小 dict」范式，可以照抄）。
+- `backend/scripts/audit_production.py:build_report()` 的六个键是**契约**（单测按键序比对），新键只能追加在末尾 —— 这条注释就写在函数里。
+- `format_report()` 的排列：日线 → 档位 → 账户 → 选股 → 预算/可执行 → 告警。
+
+### 30.3 本轮要做什么
+
+①**周报加「推荐留痕」段**：`build_payload()` 追加 `recommendations` 块（本周若干自然日内、按周期 n / 均值 / 中位数 / 超额），`render_markdown()` 加一节。数据从台账读，读不到就整段省略（不得让周报 status 因它变 partial）。
+②**体检加一行**：`build_report()` 末尾追加 `track` 视图（行数、最新日、近 5 日超额），`format_report()` 在影子之后插一行；台账缺失时**整行省略**，不新增 warnings（新任务明天才首跑，现在告警只会是噪声）。
+
+### 30.4 并行拆分（文件互斥）
+
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `weekly-track` | `backend/research/weekly_report.py` + 新建 `backend/tests/test_weekly_report_track.py` | `build_payload` 的 `recommendations` 块 + `render_markdown` 一节 + 测试 |
+| `audit-track` | `backend/scripts/audit_production.py` + 新建 `backend/tests/test_audit_track.py` | `track` 视图 + `format_report` 一行 + 测试 |
+| 我 | `backend/job_defs.py`（如需）、journal/HANDOFF、容器全量 | 接线与验收 |
+
+### 30.5 预登记
+
+①周报 `recommendations` 键只在拿到行时出现，既有键的顺序与前缀一个不动；`status` 不因它变化；②体检新行在台账缺失时**不出现**（老夹具逐字节不变）；③两个新工具都只读台账，不写；④容器 ≥7470 且 0 失败；⑤真机：周报能打印本周 n/均值/超额，体检那行与 `--json` 同源。
+
+### 30.6 回滚
+
+周报/体检都是只读展示层，出问题回滚一次提交即可；不涉及调度与交易路径。
