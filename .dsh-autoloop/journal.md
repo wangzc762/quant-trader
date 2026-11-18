@@ -13426,3 +13426,79 @@ status 同为 partial、warnings 同为 2 条、键序前缀一致，只多 "rec
 ### 32.5 下一轮优先级
 
 ①明天 08:45 之后的三项核对照旧：护栏（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 在真实周报文件里；②`test_research` 的 3 个 `QualityGateTest` 本机红/容器绿 —— 同一类环境依赖，可照今天的方法找漏桩；③体检输出里 `留痕` 行与影子行将来若同时出现，插入顺序需要重新核对（现在影子在后）。
+
+## 第 33 轮 analyze（2026-11-18 傍晚，接第 32 轮 test）
+
+### 33.1 先核对待办
+
+- 「明天 08:45 之后的三项核对」——**现在还做不了**（现在 18:2x，下一次盘前是 11-19 08:45）。
+- 「`test_research` 三个 `QualityGateTest` 本机红/容器绿」——本轮真正能查的东西。
+- 「体检里 `留痕` 行与影子行的顺序」——查完发现**体检根本没有影子行**，两者不会撞车；留痕行插在「为什么没买」之后、分隔线之前（`audit_production.py` 的 `lines` 列表里 `track_line` 紧跟 `reason_line`）。
+
+### 33.2 `test_research` 三个红：又是「靠环境绿」
+
+本机跑 `python -m unittest discover -s backend/tests -p "test_research.py"` → `Ran 106 tests in 232.549s / FAILED (failures=3)`，三例都是同一句断言失败：
+
+```
+FAIL: test_all_ok (QualityGateTest)
+FAIL: test_exactly_120_days_is_ok (QualityGateTest)
+FAIL: test_missing_rate_boundary (QualityGateTest)
+AssertionError: 'partial' != 'succeeded'
+ : ['缺口率分母来自样本并集（无可用基准/日历），无法检测全市场同日缺失']
+```
+
+顺着 warning 找到源头 `backend/research/backtest.py:1029`：
+
+```python
+gap = gap_rate_of(data, codes, expected, source=cal_src)
+if gap.get("degraded"):
+    reasons.append("缺口率分母来自样本并集（无可用基准/日历），无法检测全市场同日缺失")
+```
+
+`expected_trading_days()` 的取历优先级是：①`backend.engine.trade_calendar`（Tushare 日历，与 K 线采集链路独立，唯一能自证）；②基准指数日历（同源，**只能兜底且必须标 degraded**）；③样本并集（同样 degraded）。
+
+测试的 `_clean_data()` 给了假基准 `000300`，所以本地走 ② → `degraded=True` → 按设计降级成 `partial`；容器里 ① 可用 → 不降级 → `succeeded`。**测试把「当前机器有没有接真日历」写进了断言**，与上一轮 `_metrics_freshness` 漏桩是同一类问题。
+
+### 33.3 第二个发现：台账在「用户每天真正看的那份文字」里不存在
+
+| 入口 | 有没有留痕 |
+|---|---|
+| 周报 `render_markdown()` | ✅ `## 11. 推荐留痕`（第 31 轮） |
+| 体检 `audit_production.format_report()` | ✅ `留痕：4440 行｜…｜5 日超额 +0.73pp（n=642）` |
+| **日报 `job_defs._daily_report_text()`** | ❌ 完全没有 |
+
+日报是每天 17:00 落在用户眼前的那份（现在 11 行），却看不到「我的推荐清单最近表现如何」。而 `backend/job_defs.py` 里已经有 `_shadow_line_for_report()` 这样的旁路范式，加一行成本很低：拿不到台账就整行不出现。
+
+### 33.4 本轮要做的事
+
+**A. 让 `QualityGateTest` 与环境无关**（`backend/tests/test_research.py`）
+用假的 `trade_calendar`（`covers` 恒真、`is_trading_day` 按「周一至周五」判）替换真日历，让 ① 生效；这样无论机器有没有 Mongo，取历来源都是 trusted、不会 degraded。断言一个字不改。
+
+**B. 日报加「留痕」一行**（`backend/scripts/audit_production.py` + `backend/job_defs.py`）
+- 把体检里私有的 `_track_line(data)` 提成公开 `track_line(data)`（`_track_line` 保留为别名，内部调用与既有测试逐字节不变）；
+- `backend/job_defs.py` 新增 `_track_line_for_report()`：惰性 import 体检模块的 `load_track_state` + `track_line`，拿不到台账 / 模块缺失 / 抛异常 → `""`；
+- `_daily_report_text(..., track_line="")` 插在「为什么没买」之后、影子之前（与体检的相对位置一致）；
+- 新测试 `backend/tests/test_job_defs_track_line.py`（空台账整行不出现、有台账出现一次、`track` 缺失键不出现、模块抛异常仍不出现）。
+
+### 33.5 并行拆分
+
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `research-gate` | `backend/tests/test_research.py` | `QualityGateTest` 用假日历，本机 `test_research` 全绿 |
+| `daily-track` | `backend/scripts/audit_production.py`、`backend/job_defs.py`、`backend/tests/test_audit_track.py`、新建 `backend/tests/test_job_defs_track_line.py` | 公开 `track_line()` + 日报留痕行 + 测试 |
+| 我（串行） | journal、HANDOFF、容器全量、真机验证 | 验收与文档 |
+
+两个 worker 的文件不相交（`test_research.py` vs 那三个），可以同时起。
+
+### 33.6 预登记判据
+
+1. `test_research` 本机 `Ran 106 / OK`，且**断掉 `trade_calendar` 后仍然绿**（用假日历，真日历可用与否都不影响）；
+2. 日报：台账缺失 → 正文逐字节不变；有台账 → 只多一行且出现一次；新行在「为什么没买」之后、「影子」之前；
+3. `audit_production` 的外部行为不变（`_track_line` 别名仍可用，`test_audit_track` 27 例全绿）；
+4. 容器全量 ≥7514 且 0 失败；
+5. 真机日报能看到 `留痕：4440 行｜…` 且行长 ≤100。
+
+### 33.7 欠着的事（累计）
+
+- 明天 08:45 后核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘。
+- 第 26 轮起就挂着的用户决策：站在 `score` 还是 `lowvol`（敞口不同，回撤换收益的斜率分别是 7.54pp / 5.04pp）。
