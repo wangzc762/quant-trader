@@ -7,13 +7,24 @@
 持续了几天」「最近一次转成可以买是哪天」。本脚本只做**读取 / 排序 / 渲染**，
 不重算任何档位，也不写文件（``--json`` 打到 stdout，重定向由调用方决定）。
 
-依赖与缺席时的口径
-------------------
-留痕模块 ``backend.engine.regime_gap_history`` 由并行 worker 提供，可能还没
-落地。这里在 import 时用 try/except 兜住：模块缺席、没有 ``load_history``、
-或 ``load_history`` 自己抛异常，都退回本文件的 ``_load_fallback()``。两条路
-的口径必须一致，否则「有没有这个模块」会改变报表数字。``_load_fallback()``
-刻意与 ``regime_gap_history.load_history()`` 逐条对齐：
+渲染口径只有一份
+----------------
+表格与趋势句的实现都住在 ``backend.engine.regime_gap_history``：
+:func:`~backend.engine.regime_gap_history.render_table`、
+:func:`~backend.engine.regime_gap_history.trend_sentence`、``row_cells`` /
+``signed_cell`` / ``display_width``。本文件不再留第二份文案 —— 两处各写一遍，
+改一处忘一处是迟早的事。代价是这个模块成了**硬依赖**：它缺席时本脚本连渲染
+都没有实现，所以不再用 try/except 把 import 吞掉（吞掉只会把「模块不在」变成
+更难查的 NameError）。留痕模块已是同仓库常驻代码，删除它属于另一件事。
+
+两处渲染的**字节并不相同，也不该相同**：留痕表按内容自适应列宽（前五列封顶、
+总宽 ≤100 列、全左对齐），本报表用固定列宽 + 数字右对齐（94 列），这样多天
+输出才能上下对齐。差别以参数形式传给共用渲染器（``widths`` / ``limits`` /
+``aligns``），不强行统一 —— 统一任何一侧都会改掉那一侧的每一行字节。
+
+保留的是**读取兜底**：``load_history()`` 在 ``gh`` 缺席（测试会 ``patch`` 成
+``None``）、没有 ``load_history``、返回值形状不对或它自己抛异常时，仍退回
+:func:`_load_fallback` 自己读 JSONL。这条独立能力与渲染无关，口径逐条对齐：
 
 * 按 ``day`` 升序；
 * 同一天只留一行，**后出现的覆盖先出现的**（并发重跑时最后一次写入才代表
@@ -34,11 +45,11 @@
 
 趋势与转档
 ----------
-``summary.trend`` 与 ``regime_gap_history.format_history()`` 末尾那句同口径
-（最近 3 行、按 回撤→均线→宽度 的优先级挑第一个有两期以上数字的缺口），
-但由本文件自己算：模块缺席时也要有这句话，而且不能因为换了渲染器就让
-``--json`` 的字段漂移。文本表也由本文件渲染（列宽固定），不调用
-``format_history`` —— 这样两条路径的输出逐字节一致。
+``summary.trend`` 与 ``format_history()`` 末尾那句由同一个
+:func:`~backend.engine.regime_gap_history.trend_sentence` 生成，逐字节相同
+（最近 3 行、按 回撤→均线→宽度 的优先级挑第一个有两期以上数字的缺口）。
+差别只在放置：留痕表把它接在表格末尾，``--json`` 放进 ``summary.trend``，
+文本模式不重复渲染 —— 同一句话在一份报表里出现两次，只会让人以为数不同。
 
 用法::
 
@@ -54,182 +65,53 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import sys
-import unicodedata
-from datetime import date
 
-# 依赖可能还没落地：任何 import 失败都降级成「自己读」，不能让报表整体不可用。
-try:  # pragma: no cover - 正常路径由 test_regime_gap_report 的另一支覆盖
-    from backend.engine import regime_gap_history as gh
-except Exception:  # noqa: BLE001 - 缺依赖只是换一条读法
-    gh = None
+# 渲染与字段归一只有一份实现，住在留痕模块里（见模块 docstring 的
+# 「渲染口径只有一份」）。这里直接 import，不再 try/except 兜住 —— 吞掉
+# ImportError 只会把「模块不在」变成渲染时才炸的 NameError。
+from backend.engine import regime_gap_history as gh
+from backend.engine.regime_gap_history import (
+    COLUMNS,
+    EMPTY_TEXT,
+    MISSING_CELL,
+    RECORD_KEYS,
+    conclusion_cell,
+    day_key,
+    display_width,
+    normalise_record,
+    row_cells,
+    signed_cell,
+    trend_sentence,
+)
+from backend.engine.regime_gap_history import render_table as _render_table
 
 #: 留痕文件缺省路径（相对 cwd；容器里 cwd=/app）。
 DEFAULT_PATH = "data/regime_gap_history.jsonl"
 
-#: 历史行的固定键（与 ``regime_gap_history.RECORD_KEYS`` 同序）。
-RECORD_KEYS = (
-    "day",
-    "regime_date",
-    "regime",
-    "allow_buy",
-    "blocked",
-    "degraded",
-    "source",
-    "ma_gap_pct",
-    "dd_gap_pp",
-    "breadth_gap_pp",
-    "ma_ok",
-    "dd_ok",
-    "breadth_ok",
-    "line",
-)
-
-#: 表头六列（顺序固定）。
-COLUMNS = ("日期", "档位", "均线", "回撤", "宽度", "结论")
-
 #: 各列展示宽度（非 ASCII 字符算 2 列）。合计 84 + 5 个两空格间距 = 94 列，
-#: 低于 100 列上限；「结论」列会被 :func:`_truncate` 截断，防止 ``line``
-#: 过长把整张表撑爆终端。
+#: 低于 100 列上限；「结论」列由共用渲染器截断，防止 ``line`` 过长把整张表
+#: 撑爆终端。
 COLUMN_WIDTHS = (10, 6, 8, 8, 8, 44)
+
+#: 列间隔两个空格（与留痕表一致，即 ``regime_gap_history._SEPARATOR``）。
 COLUMN_GAP = 2
+
+#: 每列对齐方式：数字列右对齐，多天输出才能上下对齐（留痕表是全左对齐）。
 _COLUMN_ALIGN = ("left", "left", "right", "right", "right", "left")
 
-#: 空文件 / 没有可展示行时文本模式的唯一一行。
-EMPTY_TEXT = "暂无留痕"
 
-#: 缺失值占位符（数字 / 档位通用）。
-MISSING_CELL = "-"
-
-#: 趋势候选列与展示标签（顺序与 ``regime_gap_history._TREND_FIELDS`` 一致）。
-_TREND_FIELDS = (
-    ("dd_gap_pp", "回撤缺口", "pp"),
-    ("ma_gap_pct", "均线缺口", "%"),
-    ("breadth_gap_pp", "宽度缺口", "pp"),
-)
-_TREND_WINDOW = 3
-
-_DAY_LEN = 10
-
-
-# ── 纯函数：字段归一化（与 regime_gap_history 的 _record 对齐） ─────────────
+# ── 纯函数：字段读取（归一化在 regime_gap_history.normalise_record） ────────
 
 def _field(record: object, key: str):
     """取一行的字段；非 dict 一律当没有这个字段（坏行不该让渲染抛异常）。"""
     return record.get(key) if isinstance(record, dict) else None
 
 
-def _finite(value: object) -> float | None:
-    """尽力转成有限 float；None / 布尔 / 坏值 / NaN / Inf 一律 None。"""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        try:
-            number = float(value.strip())
-        except ValueError:
-            return None
-    else:
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _signed(value: object, unit: str) -> str:
-    """带符号单元格：``+1.87%`` / ``+5.86pp``；缺失 / 坏值打 ``-``。
-
-    与 ``regime_gap_history._signed`` 一致：只在**恰好为 0** 时把 ``-0.0``
-    归一成 ``0.0``；``-0.004`` 仍显示 ``-0.00``，不替数据四舍五入改符号。
-    """
-    number = _finite(value)
-    if number is None:
-        return MISSING_CELL
-    if number == 0:
-        number = 0.0
-    return f"{number:+.2f}{unit}"
-
-
-def _text_value(value: object) -> str | None:
-    """文本字段：非字符串 / 空白串都算「没有」（返回 None）。"""
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    return text or None
-
-
-def _flag_value(value: object) -> bool | None:
-    """三态布尔：只认真正的 True/False；1、``"false"``、[] 都是 None。"""
-    if value is True:
-        return True
-    if value is False:
-        return False
-    return None
-
-
-def _line_value(value: object) -> str:
-    """``line`` 是给人看的一句话；缺了就写空串（不是 None）。"""
-    return value if isinstance(value, str) else ""
-
-
-def _day_key(value: object) -> str:
-    """把 day 归一成严格的 ``YYYY-MM-DD``；认不出来返回空串。
-
-    先卡长度和分隔符再交给 ``date.fromisoformat``：后者在 3.11+ 也接受
-    ``20261118`` 这种紧凑写法，而报表要的是「一眼能看出是哪一天」。
-    """
-    isoformat = getattr(value, "isoformat", None) if not isinstance(value, str) else None
-    if isinstance(value, str):
-        text = value.strip()
-    elif callable(isoformat):
-        try:
-            text = str(isoformat())
-        except (TypeError, ValueError):
-            return ""
-    else:
-        return ""
-    if len(text) != _DAY_LEN or text[4] != "-" or text[7] != "-":
-        return ""
-    if not (text[0:4].isdigit() and text[5:7].isdigit() and text[8:10].isdigit()):
-        return ""
-    try:
-        date.fromisoformat(text)
-    except ValueError:
-        return ""
-    return text
-
-
-_FIELD_CAST = {
-    "day": _day_key,
-    "regime_date": _text_value,
-    "regime": _text_value,
-    "allow_buy": _flag_value,
-    "blocked": _flag_value,
-    "degraded": _flag_value,
-    "source": _text_value,
-    "ma_gap_pct": _finite,
-    "dd_gap_pp": _finite,
-    "breadth_gap_pp": _finite,
-    "ma_ok": _flag_value,
-    "dd_ok": _flag_value,
-    "breadth_ok": _flag_value,
-    "line": _line_value,
-}
-
-
-def _normalise_record(raw: dict) -> dict:
-    """把任意 dict 压成「键恰好是 RECORD_KEYS、顺序一致」的一行。
-
-    与 ``regime_gap_history._record()`` 同一口径。自读路径也归一化，是为了
-    让 ``--json`` 的 ``rows`` 不因依赖是否在场而多键/少键。
-    """
-    return {key: _FIELD_CAST[key](raw.get(key)) for key in RECORD_KEYS}
-
-
 def _day_of(record: object) -> str:
-    """行里的合法日期；没有 / 不合法返回空串。"""
-    return _day_key(_field(record, "day"))
+    """行里的合法日期；没有 / 不合法返回空串（归一化用共用 :func:`day_key`）。"""
+    return day_key(_field(record, "day"))
 
 
 def _is_blocked(record: object) -> bool | None:
@@ -252,24 +134,6 @@ def _is_blocked(record: object) -> bool | None:
     if isinstance(regime, str) and regime.strip():
         return False
     return None
-
-
-def _regime_text(record: object) -> str:
-    """档位列：原始 ``regime``；缺失打 ``-``（与 format_history 一致）。"""
-    value = _field(record, "regime")
-    return value.strip() if isinstance(value, str) and value.strip() else MISSING_CELL
-
-
-def _conclusion_text(record: object) -> str:
-    """结论列：``line`` 有就照抄，没有写「可以买」。
-
-    这是 ``regime_gap_history.format_history`` 的既有约定：``line`` 只在
-    防御且确有未满足项时非空，空串就意味着「没有可说的缺口」。
-    """
-    line = _field(record, "line")
-    if isinstance(line, str) and line.strip():
-        return line.strip()
-    return "可以买"
 
 
 # ── 读取：优先用留痕模块，缺席时自读 ──────────────────────────────────────
@@ -302,12 +166,12 @@ def _load_fallback(path) -> tuple[list[dict], int]:
             if not isinstance(payload, dict):
                 skipped += 1
                 continue
-            day = _day_key(payload.get("day"))
+            day = day_key(payload.get("day"))
             if not day:
                 skipped += 1
                 continue
             # 同一天后出现的覆盖先出现的；排序放在最后，与文件顺序无关。
-            by_day[day] = _normalise_record(payload)
+            by_day[day] = normalise_record(payload)
 
     return [by_day[day] for day in sorted(by_day)], skipped
 
@@ -405,44 +269,10 @@ def _transition_text(transition: dict | None) -> str:
     )
 
 
-def _trend(rows) -> str:
-    """趋势一句：与 ``regime_gap_history._trend_line`` 同口径。
-
-    只看最近 :data:`_TREND_WINDOW`（3）行，按 回撤 → 均线 → 宽度 的优先级
-    挑第一个「至少有两期数字」的缺口，比较首尾：
-
-    * 差 < -0.005：``近 3 行：回撤缺口 5.86 → 3.20（收窄 2.66pp）``；
-    * 差 > 0.005：``（走阔 ...）``；
-    * 否则 ``（持平）``。
-
-    不足两行、或三个缺口都没有两期数字时写 ``样本不足（N 行）``；空历史
-    写 ``暂无留痕``（与 ``format_history([])`` 的整句一致）。
-    """
-    items = list(rows or ())
-    if not items:
-        return EMPTY_TEXT
-    window = items[-_TREND_WINDOW:]
-    if len(items) < 2:
-        return f"样本不足（{len(items)} 行）"
-
-    for key, label, unit in _TREND_FIELDS:
-        series = [
-            value
-            for value in (_finite(_field(record, key)) for record in window)
-            if value is not None
-        ]
-        if len(series) < 2:
-            continue
-        delta = series[-1] - series[0]
-        arrow = " → ".join(f"{value:.2f}" for value in series)
-        if abs(delta) < 0.005:
-            tail = "（持平）"
-        elif delta < 0:
-            tail = f"（收窄 {abs(delta):.2f}{unit}）"
-        else:
-            tail = f"（走阔 {delta:.2f}{unit}）"
-        return f"近 {len(window)} 行：{label} {arrow}{tail}"
-    return f"样本不足（{len(items)} 行）"
+# 趋势句只有一份实现：直接指向共用函数，本文件不再维护第二套文案。
+# 空历史仍是「暂无留痕」，单行仍是「样本不足（1 行）」，与留痕表末尾那句逐
+# 字节相同；差别只在放置（见模块 docstring 的「趋势与转档」）。
+_trend = trend_sentence
 
 
 def build_summary(rows) -> dict:
@@ -457,84 +287,24 @@ def build_summary(rows) -> dict:
     }
 
 
-# ── 纯函数：定宽渲染 ──────────────────────────────────────────────────────
+# ── 渲染：拼装交给共用实现，本文件只决定列宽与对齐 ────────────────────────
 
-def _char_width(char: str) -> int:
-    """单个字符的终端宽度；全角/宽字符算 2（与模块同一张 East Asian 表）。"""
-    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-
-
-def _disp_width(text: str) -> int:
-    """展示宽度：全角/宽字符算 2 列，其余算 1 列。"""
-    return sum(_char_width(char) for char in text)
-
-
-def _pad(text: str, width: int, align: str = "right") -> str:
-    """按展示宽度补空格到 ``width``；超宽时原样返回（截断由调用方负责）。"""
-    gap = width - _disp_width(text)
-    if gap <= 0:
-        return text
-    if align == "left":
-        return text + " " * gap
-    return " " * gap + text
-
-
-def _truncate(text: str, width: int) -> str:
-    """按展示宽度截断并补 ``…``；保证结果宽度 ``<= width``。
-
-    省略号按 1 列算（与模块一致），正文预算按 ``width - 1``；宽度小到放不
-    下省略号时退回 ASCII 的 ``-``（宁可看不懂，也不让一行超宽）。
-    """
-    if _disp_width(text) <= width:
-        return text
-    if width < 2:
-        return MISSING_CELL
-    budget = width - 1
-    kept: list[str] = []
-    used = 0
-    for char in text:
-        size = _char_width(char)
-        if used + size > budget:
-            break
-        kept.append(char)
-        used += size
-    return "".join(kept) + "…"
-
-
-def _flatten(text: str) -> str:
-    """把单元格压成一行：换行/制表符不能把表格撑成两行。"""
-    return " ".join(text.split())
-
-
-def _row_cells(record: object) -> tuple[str, ...]:
-    """一行报表的六个单元格，顺序与 :data:`COLUMNS` 一致。"""
-    return (
-        _day_of(record) or MISSING_CELL,
-        _regime_text(record),
-        _signed(_field(record, "ma_gap_pct"), "%"),
-        _signed(_field(record, "dd_gap_pp"), "pp"),
-        _signed(_field(record, "breadth_gap_pp"), "pp"),
-        _conclusion_text(record),
-    )
-
-
-def _format_row(cells: tuple[str, ...]) -> str:
-    """按固定列宽拼一行；最后一列去掉尾随空格，避免视觉上「右边还有东西」。"""
-    parts: list[str] = []
-    for index, (cell, width) in enumerate(zip(cells, COLUMN_WIDTHS)):
-        flat = _flatten(cell)
-        parts.append(_pad(_truncate(flat, width), width, _COLUMN_ALIGN[index]))
-    return (" " * COLUMN_GAP).join(parts).rstrip()
+# 这几个私有名是历史入口（既有测试按它们取值）；实现只有一份，直接别名到
+# 共用函数，避免再写出第二套行为。
+_signed = signed_cell
+_row_cells = row_cells
+_conclusion_text = conclusion_cell
+_disp_width = display_width
 
 
 def render_table(rows) -> str:
-    """表头 + 数据行；没有行时返回空串（由调用方决定打 ``暂无留痕``）。"""
-    items = list(rows or ())
-    if not items:
-        return ""
-    lines = [_format_row(COLUMNS)]
-    lines.extend(_format_row(_row_cells(record)) for record in items)
-    return "\n".join(lines)
+    """表头 + 数据行（固定列宽、数字右对齐）；没有行时返回空串。
+
+    列宽与对齐是本报表的**策略**，作为参数交给共用的
+    :func:`~backend.engine.regime_gap_history.render_table`。留痕表走自适应
+    列宽，两者不共用宽度 —— 见模块 docstring。
+    """
+    return _render_table(rows, widths=COLUMN_WIDTHS, aligns=_COLUMN_ALIGN)
 
 
 def format_text(path, rows, skipped: int) -> str:

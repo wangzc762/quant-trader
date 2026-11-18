@@ -334,6 +334,8 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             # 与影子之间（本用例里前者为空，于是落在体检与影子之间）；本用例只
             # 验证影子行的接线，同样桩成空串。
             patch.object(job_defs, "_resume_line_for_report", return_value=""),
+            # 「闸门」统计（第 10 轮加的）也会插在影子之前，同样桩成空串。
+            patch.object(job_defs, "_streak_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()

@@ -271,6 +271,9 @@ def _wired_report(audit_mock, *, shadow_line="", no_trade_line=""):
                           return_value=shadow_line),
         mock.patch.object(job_defs, "_no_trade_line_for_report",
                           return_value=no_trade_line),
+        # 闸门统计（第 10 轮）也在体检之后，桩空串保持一致。
+        mock.patch.object(job_defs, "_streak_line_for_report",
+                          return_value=""),
     ]
     for p in patches:
         p.start()

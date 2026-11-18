@@ -301,6 +301,8 @@ class JobResumeDailyReportWiringTest(unittest.TestCase):
                              return_value=NO_TRADE),
             mock.patch.object(job_defs, "_resume_line_for_report",
                              return_value=resume),
+            mock.patch.object(job_defs, "_streak_line_for_report",
+                             return_value=""),
         ]
         with ExitStack() as stack:
             for patcher in patches:

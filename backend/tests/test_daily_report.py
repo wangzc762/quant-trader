@@ -102,6 +102,8 @@ class DailyReportStatusTest(unittest.TestCase):
             # 各自的正文行为由 test_job_defs_audit / test_job_defs_shadow 覆盖。
             patch.object(job_defs, "_audit_line_for_report", return_value=""),
             patch.object(job_defs, "_shadow_line_for_report", return_value=""),
+            # 闸门统计（第 10 轮）要读指数日线并逐日判档位，本机同样会等超时。
+            patch.object(job_defs, "_streak_line_for_report", return_value=""),
         ]
         if due is not None:
             patches.append(patch.object(job_defs, "_stage_due", side_effect=due))

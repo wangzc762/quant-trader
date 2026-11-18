@@ -2035,12 +2035,99 @@ def _resume_line_for_report(*, regime=None, days: int = 0) -> str:
     return line.strip() if isinstance(line, str) else ""
 
 
+STREAK_WINDOW_DAYS = 900
+
+
+def _regime_days(limit: int = STREAK_WINDOW_DAYS) -> list[dict]:
+    """把指数日线变成「逐日档位」列表，供 :func:`_streak_line_for_report` 用。
+
+    为什么不用留痕文件 ``data/regime_gap_history.jsonl``：它从 2026-11-18 才开始
+    写，现在只有两行，读它只能说「已关 1 天」，而人真正想知道的是「这次关得比
+    历史上任何一次都久吗」——那需要历史。``market_regime.regime_as_of()`` 只读
+    库存、不联网、不写库，与线上判定共用同一段阈值代码（第 24 轮就是为回测做的），
+    正是这里要的口径。
+
+    成本：进程内第一次 ~0.6 秒（指数序列只读一次），之后每 ~0.5 毫秒/天；900 天
+    约 1~2 秒，而日报每天只跑一次。取不到数（库存空、列名不对、调用抛异常）一律
+    返回 ``[]``，调用方据此不显示这一行 —— 日报不能为一行统计而挂。
+
+    ``limit`` 只保留最近若干交易日：900 ≈ 3.5 年，够覆盖 2023 年以来的样本；
+    传 0 或负数表示不截断（测试用）。
+    """
+    try:
+        from backend.engine import bar_store, market_regime
+
+        key = getattr(market_regime, "BAR_KEY", "IDX000300")
+        frame = bar_store.load_bars(key)
+        if frame is None or getattr(frame, "empty", True):
+            return []
+        raw = frame["date"].tolist()
+    except Exception as exc:          # noqa: BLE001 - 旁路统计，失败就当没有
+        logger.debug("[日报] 档位日历取数失败，跳过闸门行: %s: %s",
+                     type(exc).__name__, exc)
+        return []
+
+    days = sorted({str(item)[:10] for item in raw if str(item)[:4].isdigit()})
+    if limit and limit > 0:
+        days = days[-limit:]
+
+    rows: list[dict] = []
+    try:
+        for day in days:
+            data = market_regime.regime_as_of(day)
+            if isinstance(data, dict) and data.get("regime"):
+                rows.append({"day": day,
+                             "regime": str(data["regime"]),
+                             "allow_buy": bool(data.get("allow_buy"))})
+    except Exception as exc:          # noqa: BLE001 - 同上
+        logger.debug("[日报] 档位日历逐日判定失败，跳过闸门行: %s: %s",
+                     type(exc).__name__, exc)
+        return []
+    return rows
+
+
+def _streak_line_for_report(*, rows=None) -> str:
+    """日报「闸门」一行：这次关了多少天、历史上最长多少天。
+
+    文案由 :func:`backend.engine.regime_streak.format_line` 决定::
+
+        闸门：已关 52 天（历史最长防御 52 天）
+
+    为什么日报需要它：2023 年以来 41% 的交易日都是防御档（第 10 轮 analyze 量的
+    930 天里 385 天），空仓是常态；没有这句话，读者每天看到「没有可执行买点」都
+    会怀疑系统坏了。有了它，读者一眼能判断「这次是不是异常」。
+
+    ``rows`` 不传时调 :func:`_regime_days`；``regime_streak`` 尚未落地 / import
+    失败 / 返回非 dict / 文案非字符串或空白，一律返回 ``""`` —— 与其它旁路一样，
+    正文在不显示这一行时必须与改动前逐字节相同。
+    """
+    try:
+        from backend.engine import regime_streak
+    except Exception as exc:          # noqa: BLE001 - 模块未落地，跳过该行
+        logger.debug("[日报] 闸门统计不可用，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+
+    try:
+        data = rows if rows is not None else _regime_days()
+        if not data:
+            return ""
+        summary = regime_streak.summarize(data)
+        line = regime_streak.format_line(summary)
+    except Exception as exc:          # noqa: BLE001 - 同上
+        logger.debug("[日报] 闸门统计失败，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+    return line.strip() if isinstance(line, str) else ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
                        no_trade_line: str = "",
                        resume_line: str = "",
+                       streak_line: str = "",
                        audit_line: str = "",
                        shadow_line: str = "",
                        maturity_line: str = "") -> str:
@@ -2071,6 +2158,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
     ``resume_line`` 为空时同样逐字节不变；非空时紧跟「为什么没买」之后、
     影子行之前（顺序：新闻 → 预算 → 体检 → 为什么没买 → 离买入还差 → 影子 →
     执行层）：它回答的是「为什么没买」之后紧接着的「那还差多少」。
+
+    ``streak_line`` 为空时逐字节不变；非空时紧跟「离买入还差」之后、影子行之前
+    （顺序：…… → 离买入还差 → 闸门 → 影子 → 执行层）：「还差多少」回答的是
+    「今天」，闸门回答的是「这次关了多久、历史上算不算久」。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -2098,6 +2189,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(no_trade_line))
     if resume_line:
         lines.append(str(resume_line))
+    if streak_line:
+        lines.append(str(streak_line))
     if shadow_line:
         lines.append(str(shadow_line))
     if exec_stats:
@@ -2247,7 +2340,8 @@ def _job_daily_report(ctx):
                                      shadow_line=_shadow_line_for_report(),
                                      maturity_line=_equity_maturity_line(),
                                      no_trade_line=_no_trade_line_for_report(today),
-                                     resume_line=resume_line)
+                                     resume_line=resume_line,
+                                     streak_line=_streak_line_for_report())
 
     return JobResult(
         status=status,

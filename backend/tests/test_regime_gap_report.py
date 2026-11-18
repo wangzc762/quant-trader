@@ -19,6 +19,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from backend.engine import regime_gap_history as gh
 from backend.scripts import regime_gap_report as report
 
 
@@ -668,6 +669,61 @@ class RegimeGapReportFallbackTest(_ReportFixture, unittest.TestCase):
         with patch.object(report, "gh", SimpleNamespace(load_history=loader)):
             rows, skipped = report.load_history(self.path)
         self.assertEqual((len(rows), skipped), (1, 0))
+
+
+# ── 渲染去重：报表只提供列宽/对齐策略 ────────────────────────────────────
+
+class RegimeRenderReportLayoutTest(unittest.TestCase):
+    """报表的表格与趋势句都编译自 engine 的共用实现，本文件只挑列宽/对齐。
+
+    两处输出**故意不同**：留痕表自适应列宽、全左对齐、总宽 ≤100 且趋势句
+    接在表格末尾；报表固定列宽、数字右对齐、文本模式不重复渲染趋势句。
+    差别走 ``widths`` / ``aligns`` 参数，不是两份文案。
+    """
+
+    ROWS = [
+        _row("2026-11-20"),
+        _row("2026-11-21", dd=4.10, ma=0.95, line="离买入还差：均线 +0.95%"),
+        _row("2026-11-24", regime="进攻", allow_buy=True, blocked=False,
+             ma=None, dd=None, breadth=None, line=""),
+    ]
+
+    def test_table_bytes_unchanged(self):
+        self.assertEqual(
+            report.render_table(self.ROWS),
+            "日期        档位        均线      回撤      宽度  结论\n"
+            "2026-11-20  防御      +1.87%   +5.86pp   +3.20pp  离买入还差：均线 +1.87%、回撤 +5.86pp\n"
+            "2026-11-21  防御      +0.95%   +4.10pp   +3.20pp  离买入还差：均线 +0.95%\n"
+            "2026-11-24  进攻           -         -         -  可以买")
+
+    def test_table_is_shared_renderer_with_fixed_policy(self):
+        self.assertEqual(
+            report.render_table(self.ROWS),
+            gh.render_table(self.ROWS, widths=report.COLUMN_WIDTHS,
+                            aligns=report._COLUMN_ALIGN))
+
+    def test_helpers_are_aliases_not_second_copies(self):
+        self.assertIs(report._signed, gh.signed_cell)
+        self.assertIs(report._row_cells, gh.row_cells)
+        self.assertIs(report._conclusion_text, gh.conclusion_cell)
+        self.assertIs(report._disp_width, gh.display_width)
+        self.assertIs(report._trend, gh.trend_sentence)
+
+    def test_empty_history_contract(self):
+        self.assertEqual(report.render_table([]), "")
+        self.assertEqual(report.format_text("p", [], 0), "暂无留痕")
+
+    def test_layout_difference_is_deliberate(self):
+        report_lines = report.render_table(self.ROWS).splitlines()
+        history_lines = gh.format_history(self.ROWS).splitlines()
+        self.assertEqual(len(history_lines), len(report_lines) + 1,
+                         "趋势句只接在留痕表末尾，报表文本模式不重复渲染")
+        self.assertNotEqual(report_lines[0], history_lines[0],
+                            "留痕表自适应列宽，报表固定列宽")
+
+    def test_summary_trend_is_the_shared_sentence(self):
+        self.assertEqual(report.build_summary(self.ROWS)["trend"],
+                         gh.trend_sentence(self.ROWS))
 
 
 if __name__ == "__main__":

@@ -505,5 +505,82 @@ class GapHistoryFormatTest(unittest.TestCase):
         self.assertIn("2026-11-16", lines[2])
 
 
+# ── 渲染去重：共用拼装函数 ────────────────────────────────────────────────
+
+class RegimeRenderSharedHelpersTest(unittest.TestCase):
+    """`render_table` / `trend_sentence` 是留痕表与 CLI 报表唯一的一份拼装实现。
+
+    这里锁的是「共用」本身：字节、参数化的列宽/对齐、空句归属，以及
+    「留痕表滤掉坏行、报表如实渲染」这个故意的差异。
+    """
+
+    ROWS = [
+        _row("2026-11-16", ma_gap_pct=1.87, dd_gap_pp=6.96, breadth_gap_pp=3.2,
+             line="离买入还差：均线 +1.87%"),
+        _row("2026-11-17", ma_gap_pct=1.20, dd_gap_pp=5.86, breadth_gap_pp=2.4,
+             line="离买入还差：均线 +1.20%"),
+        _row("2026-11-18", regime="中性", allow_buy=True, ma_gap_pct=0.95,
+             dd_gap_pp=4.10, line=""),
+    ]
+
+    def test_history_bytes_unchanged(self):
+        self.assertEqual(
+            gh.format_history(self.ROWS),
+            "日期        档位  均线    回撤     宽度     结论\n"
+            "2026-11-16  防御  +1.87%  +6.96pp  +3.20pp  离买入还差：均线 +1.87%\n"
+            "2026-11-17  防御  +1.20%  +5.86pp  +2.40pp  离买入还差：均线 +1.20%\n"
+            "2026-11-18  中性  +0.95%  +4.10pp  -        可以买\n"
+            "近 3 行：回撤缺口 6.96 → 5.86 → 4.10（收窄 2.86pp）")
+
+    def test_format_history_is_table_plus_trend(self):
+        self.assertEqual(
+            gh.format_history(self.ROWS),
+            "\n".join([gh.render_table(self.ROWS), gh.trend_sentence(self.ROWS)]))
+
+    def test_empty_contract_belongs_to_the_caller(self):
+        self.assertEqual(gh.render_table([]), "")
+        self.assertEqual(gh.format_history([]), gh.EMPTY_TEXT)
+        self.assertEqual(gh.trend_sentence([]), gh.EMPTY_TEXT)
+
+    def test_render_table_takes_width_and_alignment_policy(self):
+        rows = [_row("2026-11-18", ma_gap_pct=1.0, line="x")]
+        table = gh.render_table(
+            rows, widths=(10, 6, 8, 8, 8, 20),
+            aligns=("left", "left", "right", "right", "right", "left"))
+        self.assertEqual(table.splitlines()[1],
+                         "2026-11-18  防御      +1.00%         -         -  x")
+
+    def test_fitted_widths_stay_within_max_width(self):
+        cells = [gh.row_cells(row) for row in self.ROWS]
+        widths = gh._fit_widths(cells, gh._CELL_LIMITS, gh._MAX_WIDTH)
+        self.assertLessEqual(sum(widths) + 2 * (len(widths) - 1), gh._MAX_WIDTH)
+        self.assertEqual(widths[-1], gh._MAX_WIDTH - sum(widths[:-1]) - 2 * 5)
+
+    def test_trend_sentence_short_samples(self):
+        self.assertEqual(gh.trend_sentence(self.ROWS[:1]), "样本不足（1 行）")
+        self.assertEqual(gh.trend_sentence([]), gh.EMPTY_TEXT)
+
+    def test_trend_prefers_drawdown_over_ma(self):
+        rows = [_row("2026-11-17", dd_gap_pp=3.0, ma_gap_pct=2.0),
+                _row("2026-11-18", dd_gap_pp=1.0, ma_gap_pct=1.0)]
+        self.assertEqual(gh.trend_sentence(rows),
+                         "近 2 行：回撤缺口 3.00 → 1.00（收窄 2.00pp）")
+
+    def test_display_width_alias_and_wide_chars(self):
+        self.assertIs(gh._display_width, gh.display_width)
+        self.assertEqual(gh.display_width("日期"), 4)
+        self.assertEqual(gh.display_width("ab"), 2)
+
+    def test_signed_and_conclusion_cells(self):
+        self.assertEqual(gh.signed_cell(1.234, "pp"), "+1.23pp")
+        self.assertEqual(gh.signed_cell(None, "pp"), gh.MISSING_CELL)
+        self.assertEqual(gh.signed_cell(True, "pp"), gh.MISSING_CELL)
+        self.assertEqual(gh.conclusion_cell({"line": "  "}), "可以买")
+
+    def test_only_format_history_drops_non_dict_rows(self):
+        self.assertEqual(gh.render_table([None]).count("\n"), 1)
+        self.assertEqual(gh.format_history([None]), gh.EMPTY_TEXT)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -219,6 +219,8 @@ class _ReportMixin:
             mock.patch.object(job_defs, "_stage_due", return_value=False),
             mock.patch.object(job_defs, "_safe_is_trading_day", return_value=True),
             mock.patch.object(job_defs, "_calendar_trusted", return_value=True),
+            # 闸门统计（第 10 轮）会读真库/真日线；本组用例只关心新闻品质。
+            mock.patch.object(job_defs, "_streak_line_for_report", return_value=""),
         ]
         if loader_error is not None:
             patches.append(mock.patch.object(

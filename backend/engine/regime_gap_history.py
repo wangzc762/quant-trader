@@ -22,6 +22,29 @@
 
 写盘失败一律上抛：要不要静默由调用方决定（`job_defs._gap_history_append`
 自己 catch —— 少一条历史可以，日报发不出去不行）。
+
+展示口径只有一份
+----------------
+两个入口都要渲染同一批行：本模块的 `format_history()`（日报末尾的表）和
+``backend/scripts/regime_gap_report.py``（CLI 报表）。文案各写一遍就一定会
+「改一处忘一处」，所以表格与趋势句只在这里实现：
+
+* :func:`render_table` —— 表头 + 数据行，``backend/scripts/regime_gap_report``
+  在用。
+* :func:`trend_sentence` —— 末尾那句趋势 / 「样本不足」，上面两个入口都在用
+  （本模块接在表格末尾，CLI 放进 ``--json`` 的 ``summary.trend``）。
+* :func:`row_cells`、:func:`signed_cell`、:func:`display_width`、:data:`COLUMNS`
+  —— 单元格内容与宽度口径，两个入口共用。
+* :func:`normalise_record`、:func:`day_key` —— 字段归一，CLI 的自读兜底
+  （``_load_fallback``）也走这两个，避免「模块在 / 模块不在」读出两种口径。
+
+**列宽故意没有统一**：本模块按内容自适应（前五列封顶，总宽 ≤100 列，整表左对
+齐），CLI 用固定列宽 + 数字右对齐（94 列，多天输出才上下对齐）。两种布局是两
+种用途，共用的是单元格、截断/补白与行拼装，宽度与对齐作为 ``widths`` /
+``limits`` / ``aligns`` 参数传入 —— 强行统一会改掉其中一侧的每一行字节。
+
+空历史同样由调用方定：:func:`render_table` 返回空串，:func:`format_history`
+返回 :data:`EMPTY_TEXT`（「暂无留痕」），CLI 拿空串自己决定要不要打印。
 """
 from __future__ import annotations
 
@@ -115,7 +138,7 @@ def _num(value) -> float | None:
     return number
 
 
-def _day_key(value) -> str:
+def day_key(value) -> str:
     """把 day 归一成严格的 ``YYYY-MM-DD``；认不出来返回空串。
 
     先卡长度和分隔符再交给 ``date.fromisoformat``：后者在 3.11+ 也接受
@@ -145,10 +168,10 @@ def _day_key(value) -> str:
     return text
 
 
-# 字段 → 归一函数。`_record()` 按 RECORD_KEYS 逐键套用，键集合与顺序因此
-# 不可能被某个分支写歪。
+# 字段 → 归一函数。`normalise_record()` 按 RECORD_KEYS 逐键套用，键集合与顺序
+# 因此不可能被某个分支写歪。
 _FIELD_CAST = {
-    "day": _day_key,
+    "day": day_key,
     "regime_date": _text,
     "regime": _text,
     "allow_buy": _flag,
@@ -165,8 +188,12 @@ _FIELD_CAST = {
 }
 
 
-def _record(raw: dict) -> dict:
-    """把任意 dict 压成「键恰好是 RECORD_KEYS、顺序一致」的一行。"""
+def normalise_record(raw: dict) -> dict:
+    """把任意 dict 压成「键恰好是 RECORD_KEYS、顺序一致」的一行。
+
+    缺键补 ``None``（``line`` 补空串）、多余键丢掉。CLI 的自读兜底也调用它，
+    这样「模块在 / 模块不在」两条路读出来的行形状一致。
+    """
     return {key: _FIELD_CAST[key](raw.get(key)) for key in RECORD_KEYS}
 
 
@@ -247,7 +274,7 @@ def gap_record(regime, *, day: str | None = None) -> dict:
         "breadth_ok": flags["breadth"],
         "line": resume.get("line"),
     }
-    return _record(raw)
+    return normalise_record(raw)
 
 
 def _parse_record(text: str) -> dict | None:
@@ -298,7 +325,7 @@ def append_history(path, records) -> int:
         record = _parse_record(line)
         if record is None:
             continue
-        day = _day_key(record.get("day"))
+        day = day_key(record.get("day"))
         if day:
             seen.add(day)
 
@@ -306,7 +333,7 @@ def append_history(path, records) -> int:
     for record in items:
         if not isinstance(record, dict):
             continue
-        day = _day_key(record.get("day"))
+        day = day_key(record.get("day"))
         if not day or day in seen:
             continue
         lines.append(json.dumps(record, ensure_ascii=False, sort_keys=False) + "\n")
@@ -361,11 +388,11 @@ def load_history(path, *, limit: int | None = None) -> tuple[list[dict], int]:
         if not isinstance(record, dict):
             skipped += 1
             continue
-        day = _day_key(record.get("day"))
+        day = day_key(record.get("day"))
         if not day:
             skipped += 1
             continue
-        by_day[day] = _record(record)
+        by_day[day] = normalise_record(record)
 
     rows = [by_day[day] for day in sorted(by_day)]
     if limit is not None:
@@ -375,48 +402,61 @@ def load_history(path, *, limit: int | None = None) -> tuple[list[dict], int]:
     return rows, skipped
 
 
-# ── 展示 ──────────────────────────────────────────────────────────────────
+# ── 展示：表格 / 趋势句（两个入口共用，宽度策略是参数） ────────────────────
 
-def _display_width(text: str) -> int:
+#: 表头六列，顺序固定。`format_history()` 与 CLI 报表引用的都是这一份。
+COLUMNS = ("日期", "档位", "均线", "回撤", "宽度", "结论")
+
+#: 缺失值占位符（日期 / 档位 / 数字通用）。
+MISSING_CELL = "-"
+
+#: 空历史的整句（`format_history([])` 的输出）。
+EMPTY_TEXT = "暂无留痕"
+
+#: 自适应布局下结论列的最小宽度（其余各列封顶后至少还剩 40 列，够用）。
+_MIN_CONCLUSION_WIDTH = 4
+
+
+def _char_width(char: str) -> int:
+    """单个字符的终端宽度；全角/宽字符算 2 列。"""
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def display_width(text: str) -> int:
     """终端里的显示宽度（中日韩全角字符算 2 列）。"""
-    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-               for char in text)
+    return sum(_char_width(char) for char in text)
 
 
-def _cell(text: str, width: int) -> str:
-    """截断/补齐到给定显示宽度；截断处补一个省略号。"""
-    flat = " ".join(text.split())      # 手工写入的换行/制表符不能把表格撑破
-    if _display_width(flat) > width:
-        kept: list[str] = []
-        used = 0
-        for char in flat:
-            char_width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-            if used + char_width > width - 1:
-                break
-            kept.append(char)
-            used += char_width
-        flat = "".join(kept) + "…"
-    return flat + " " * max(width - _display_width(flat), 0)
+# 旧名保留：既有测试与调用方按 `_display_width` 引用它。
+_display_width = display_width
 
 
-def _signed(value, unit: str) -> str:
-    """带符号的数字；没有数字写 ``-``（不是 0，也不是空白）。"""
-    number = _num(value)
-    if number is None:
-        return "-"
-    if number == 0:
-        number = 0.0                 # 别让 -0.0 显示成 "-0.00"
-    return f"{number:+.2f}{unit}"
+def _field(record, key: str):
+    """取一行的字段；非 dict 一律当没有这个字段（坏行不该让渲染抛异常）。"""
+    return record.get(key) if isinstance(record, dict) else None
 
 
-def _conclusion(record: dict) -> str:
-    """结论列：`line` 有就照抄，没有就是「可以买」。"""
-    line = _line(record.get("line")).strip()
-    return line or "可以买"
+def _items(rows) -> list:
+    """把入参收敛成 list；``None`` / 不可迭代当空。
+
+    刻意**不筛元素**：非 dict 的一行会被渲染成整行 ``-``，与 CLI 自读路径对
+    坏行的处理一致；要不要先过滤由调用方决定（`format_history` 会滤）。
+    """
+    if rows is None:
+        return []
+    try:
+        return list(rows)
+    except TypeError:
+        return []
 
 
 def _rows(rows) -> list[dict]:
-    """把入参收敛成 dict 列表；不是可迭代的就当空。"""
+    """把入参收敛成 dict 列表；不是可迭代的、或整段是字符串/字节/dict 都当空。
+
+    `format_history` 用它先滤掉坏行：直接在日报正文里写一行 ``-`` 没有意义，
+    而 CLI 报表要如实反映「文件里有这一行但字段全缺」，那边走
+    :func:`render_table` 的「不筛元素」路径。
+    """
     if rows is None or isinstance(rows, (str, bytes, dict)):
         return []
     try:
@@ -426,13 +466,151 @@ def _rows(rows) -> list[dict]:
     return [item for item in items if isinstance(item, dict)]
 
 
-def _trend_line(records: list[dict]) -> str:
-    """末尾的趋势总结：只看最近 3 行，挑第一个有两期以上数字的缺口。"""
-    window = records[-_TREND_WINDOW:]
-    if len(records) < 2:
-        return f"样本不足（{len(records)} 行）"
+def _tidy_cell(text: str) -> str:
+    """单元格先压成一行：手工写入的换行/制表符不能把表格撑成两行。"""
+    return " ".join(text.split())
+
+
+def _truncate_cell(text: str, width: int) -> str:
+    """按显示宽度截断并补一个省略号；结果宽度不超过 ``width``。"""
+    if display_width(text) <= width:
+        return text
+    if width < 2:
+        # 放不下省略号时退回占位符；两种实际布局的列宽都 ≥ 4，走不到这里。
+        return MISSING_CELL
+    budget = width - 1
+    kept: list[str] = []
+    used = 0
+    for char in text:
+        size = _char_width(char)
+        if used + size > budget:
+            break
+        kept.append(char)
+        used += size
+    return "".join(kept) + "…"
+
+
+def _pad_cell(text: str, width: int, align: str) -> str:
+    """按显示宽度补空格到 ``width``；已超宽就原样返回（截断由调用方先做）。"""
+    gap = width - display_width(text)
+    if gap <= 0:
+        return text
+    if align == "left":
+        return text + " " * gap
+    return " " * gap + text
+
+
+def render_row(cells, widths, aligns=None) -> str:
+    """把六个单元格按给定列宽/对齐拼成一行，并去掉行尾空格。"""
+    parts: list[str] = []
+    for index, (cell, width) in enumerate(zip(cells, widths)):
+        align = aligns[index] if aligns is not None else "left"
+        parts.append(_pad_cell(_truncate_cell(_tidy_cell(cell), width), width, align))
+    return _SEPARATOR.join(parts).rstrip()
+
+
+def signed_cell(value, unit: str) -> str:
+    """带符号的数字；没有数字写 ``-``（不是 0，也不是空白）。"""
+    number = _num(value)
+    if number is None:
+        return MISSING_CELL
+    if number == 0:
+        number = 0.0                 # 别让 -0.0 显示成 "-0.00"
+    return f"{number:+.2f}{unit}"
+
+
+def conclusion_cell(record) -> str:
+    """结论列：`line` 有就照抄，没有就是「可以买」。"""
+    return _line(_field(record, "line")).strip() or "可以买"
+
+
+def row_cells(record) -> tuple[str, ...]:
+    """一行报表的六个单元格，顺序与 :data:`COLUMNS` 一致。
+
+    缺日期/档位写 ``-``，缺数字写 ``-``；``line`` 为空表示「可以买」。
+    非 dict 的记录整行都是缺失值，不抛异常。
+    """
+    return (
+        day_key(_field(record, "day")) or MISSING_CELL,
+        _text(_field(record, "regime")) or MISSING_CELL,
+        signed_cell(_field(record, "ma_gap_pct"), "%"),
+        signed_cell(_field(record, "dd_gap_pp"), "pp"),
+        signed_cell(_field(record, "breadth_gap_pp"), "pp"),
+        conclusion_cell(record),
+    )
+
+
+def _fit_widths(cells, limits, max_width: int) -> list[int]:
+    """按内容自适应列宽：前五列取「表头与内容」的较大值再封顶，其余给结论列。"""
+    widths: list[int] = []
+    for index, header in enumerate(COLUMNS[:5]):
+        natural = max([display_width(header)]
+                      + [display_width(row[index]) for row in cells])
+        widths.append(min(natural, limits[index]))
+    # 六个列之间有五个分隔符，剩下全给结论列（上面各列已封顶，至少还剩 40 列）。
+    used = sum(widths) + len(_SEPARATOR) * (len(COLUMNS) - 1)
+    widths.append(max(max_width - used, _MIN_CONCLUSION_WIDTH))
+    return widths
+
+
+def render_table(rows, *, widths=None, limits=_CELL_LIMITS, aligns=None,
+                 max_width: int = _MAX_WIDTH) -> str:
+    """表头 + 数据行；没有行时返回空串（空历史的整句由调用方决定）。
+
+    两个入口共用这一份拼装，但**列宽策略不同**，所以宽度是对外参数：
+
+    * :func:`format_history`（日报留痕）不传 ``widths``：按内容自适应 —— 前五列
+      自然宽度封顶 :data:`_CELL_LIMITS`，结论列吃掉剩余宽度，总宽 ≤ ``max_width``
+      （100），整表左对齐。短表不会在日报正文里拖出一条长尾。
+    * ``backend/scripts/regime_gap_report.py`` 传 ``widths=COLUMN_WIDTHS`` 与
+      ``aligns=...``：固定列宽、数字右对齐（94 列），多天输出才能上下对齐。
+
+    两种布局的字节不同是**有意的**（同一份内容，两种用途）；共用的是单元格
+    内容、截断/补白与行拼装，不是宽度 —— 把宽度统一成一种会改掉另一侧每一行。
+
+    参数:
+        rows: 可迭代的记录；``None`` 或不可迭代当空。非 dict 的元素不会丢，
+            而是渲染成整行 ``-``；要不要先滤掉坏行由调用方决定。
+        widths: 六列显示宽度；``None`` 走自适应。
+        limits: 自适应时前五列的宽度上限（仅 ``widths is None`` 时使用）。
+        aligns: 六列对齐方式（``"left"``/``"right"``）；``None`` 全左对齐。
+        max_width: 自适应的总宽上限（仅 ``widths is None`` 时使用）。
+    """
+    items = _items(rows)
+    if not items:
+        return ""
+    cells = [row_cells(item) for item in items]
+    if widths is None:
+        widths = _fit_widths(cells, limits, max_width)
+    lines = [render_row(COLUMNS, widths, aligns)]
+    lines.extend(render_row(cell, widths, aligns) for cell in cells)
+    return "\n".join(lines)
+
+
+def trend_sentence(rows) -> str:
+    """末尾的趋势总结 / 「样本不足」；空历史是 :data:`EMPTY_TEXT`。
+
+    只看最近 :data:`_TREND_WINDOW`（3）行，按 回撤 → 均线 → 宽度 的优先级挑第一
+    个「至少有两期数字」的缺口，比较首尾：
+
+    * 差 < -0.005：``近 3 行：回撤缺口 5.86 → 3.20（收窄 2.66pp）``；
+    * 差 > 0.005：``（走阔 ...）``；
+    * 否则 ``（持平）``。
+
+    行数不足 2、或三个缺口都凑不出两期数字时写 ``样本不足（N 行）``，``N`` 是
+    **传入的行数**（含坏行 —— 本函数不筛元素，与逐行渲染保持一致）。
+
+    调用方：:func:`format_history` 把它接在表格末尾；``regime_gap_report`` 的
+    ``--json`` 把它放进 ``summary.trend``。同一句话只在这一点生成。
+    """
+    items = _items(rows)
+    if not items:
+        return EMPTY_TEXT
+    window = items[-_TREND_WINDOW:]
+    if len(items) < 2:
+        return f"样本不足（{len(items)} 行）"
     for key, label, unit in _TREND_FIELDS:
-        series = [value for value in (_num(record.get(key)) for record in window)
+        series = [value for value in (_num(_field(record, key)) for record in window)
                   if value is not None]
         if len(series) < 2:
             continue
@@ -445,7 +623,7 @@ def _trend_line(records: list[dict]) -> str:
         else:
             tail = f"（走阔 {delta:.2f}{unit}）"
         return f"近 {len(window)} 行：{label} {arrow}{tail}"
-    return f"样本不足（{len(records)} 行）"
+    return f"样本不足（{len(items)} 行）"
 
 
 def format_history(rows) -> str:
@@ -455,35 +633,11 @@ def format_history(rows) -> str:
     ``-``，均线带 ``%``、回撤/宽度带 ``pp`` 且都带符号。空历史返回
     ``"暂无留痕"``。行的顺序就是入参顺序（``load_history`` 已按日期升序给好，
     这里不重排 —— 展示不该偷偷改调用方给的东西）。
+
+    表格与趋势句都来自共用实现（:func:`render_table` / :func:`trend_sentence`），
+    CLI 报表用同一份，只是换了列宽策略。
     """
     records = _rows(rows)
     if not records:
-        return "暂无留痕"
-
-    headers = ("日期", "档位", "均线", "回撤", "宽度", "结论")
-    cells = [(
-        _day_key(record.get("day")) or "-",
-        _text(record.get("regime")) or "-",
-        _signed(record.get("ma_gap_pct"), "%"),
-        _signed(record.get("dd_gap_pp"), "pp"),
-        _signed(record.get("breadth_gap_pp"), "pp"),
-        _conclusion(record),
-    ) for record in records]
-
-    widths = []
-    for index, header in enumerate(headers[:5]):
-        natural = max([_display_width(header)]
-                      + [_display_width(row[index]) for row in cells])
-        widths.append(min(natural, _CELL_LIMITS[index]))
-    # 六个列之间有五个分隔符，剩下全给结论列（上面各列已封顶，至少还剩 40 列）。
-    used = sum(widths) + len(_SEPARATOR) * (len(headers) - 1)
-    widths.append(max(_MAX_WIDTH - used, 4))
-
-    def _render(row: tuple[str, ...]) -> str:
-        return _SEPARATOR.join(_cell(text, width) for text, width in zip(row, widths))
-
-    lines = [_render(headers).rstrip()]
-    for row in cells:
-        lines.append(_render(row).rstrip())
-    lines.append(_trend_line(records))
-    return "\n".join(lines)
+        return EMPTY_TEXT
+    return "\n".join([render_table(records), trend_sentence(records)])
