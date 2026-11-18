@@ -38,6 +38,7 @@ import argparse
 import importlib
 import json
 import math
+import os
 import sys
 from datetime import date, datetime, time, timedelta
 from typing import Any, Mapping
@@ -553,7 +554,7 @@ def no_trade_reason(report) -> str:
 
 
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
-                 today, budget, **kwargs) -> dict:
+                 today, budget, track=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -566,6 +567,8 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         regime: ``market_regime.get_regime()`` 的返回值。
         today: 审计日（``date`` 或 ISO 字符串）。
         budget: 单笔预算（元）。
+        track: 推荐留痕总览（:func:`load_track_state` 的返回值）。给了才追加
+            ``"track"`` 键；``None`` 时一个键都不加，既有输出逐字节不变。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -573,6 +576,7 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     Returns:
         {"bars": {...}, "screening": {...}, "account": {...}, "regime": {...},
          "budget": float, "warnings": [str], "no_trade_reason": str}
+        （``track`` 只在其非 ``None`` 时追加在最末尾。）
     """
     stale_days = max(0, _as_int(kwargs.get("stale_days", 3), default=3))
     buy_line = _num(kwargs.get("buy_line", 0.60))
@@ -627,6 +631,10 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     # 比对），新键一律往后挂，既有位置一个都不许动。
     report["no_trade_reason"] = no_trade_reason(report)
     report["resume"] = _resume_view(regime)
+    # 留痕是「附加视图」：没传就一个键都不加（既有夹具逐字节不变），传了也只
+    # 挂在最末尾 —— 上面六个契约键的位置一个都不许动。
+    if isinstance(track, Mapping):
+        report["track"] = track
     return report
 
 
@@ -1143,11 +1151,81 @@ def _no_trade_line(report) -> str:
     return _clip_line(f"为什么没买  {body}")
 
 
+def _fmt_signed(value: Any, digits: int = 2) -> str:
+    """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
+
+    与 :func:`_fmt` 的区别只在两处：缺失不用 ``-``（报表里 ``-`` 已经是「字段
+    没有」的既有记号，这里要能区分「没有样本」和「就是负号」），以及零不写成
+    ``+0.00``/``-0.00``（「正数带 +」不包含 0，负零更是个脏输出）。
+    """
+    number = _num(value)
+    if number is None:
+        return "n/a"
+    rounded = round(number, digits)
+    if rounded == 0:
+        return f"{0:.{digits}f}"
+    sign = "+" if rounded > 0 else "-"
+    return f"{sign}{abs(rounded):.{digits}f}"
+
+
+def _horizon_int(value: Any) -> int | None:
+    """持有期键：``int`` 直接用；被 JSON 往返成 ``"5"`` 的也认（引擎的展示约定）。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 1 else None
+
+
+def _track_horizon_cell(horizons: Mapping, horizon: int) -> Mapping:
+    """取某一期的汇总 cell；JSON 往返过的键是字符串，两种都认。"""
+    for key in (horizon, str(horizon)):
+        cell = horizons.get(key)
+        if isinstance(cell, Mapping):
+            return cell
+    return {}
+
+
+def _track_line(report) -> str:
+    """「推荐留痕」一行；``report`` 里没有 track 视图时返回空串。
+
+    只读 ``report["track"]``，不重新读台账 —— 文本报表和 ``--json`` 因此天然
+    同源。展示周期优先 5 日（历史复盘和告警都用它）；只有别的周期时退到最小
+    的那个，并在行内写明是几日的超额。缺行数/日期/样本时写 ``n/a``，不猜 0。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    track = data.get("track")
+    if not isinstance(track, Mapping):
+        return ""
+
+    rows = _num(track.get("rows"))
+    rows_text = "n/a" if rows is None else str(int(rows))
+    latest = _text(track.get("latest_day")) or "n/a"
+
+    horizons = track.get("horizons")
+    horizons = horizons if isinstance(horizons, Mapping) else {}
+    periods = sorted({number for number in map(_horizon_int, horizons.keys())
+                      if number is not None})
+    horizon = 5 if 5 in periods else (periods[0] if periods else 5)
+    cell = _track_horizon_cell(horizons, horizon)
+
+    excess = _num(cell.get("mean_excess"))
+    excess_text = "n/a" if excess is None else f"{_fmt_signed(excess)}pp"
+    sample = _num(cell.get("n"))
+    sample_text = "n/a" if sample is None else str(int(sample))
+    return _clip_line(
+        f"留痕：{rows_text} 行｜最新 {latest}"
+        f"｜{horizon} 日超额 {excess_text}（n={sample_text}）")
+
+
 def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
     ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
-    该键缺失 / None / 非 str / 空白时整份输出逐字节不变。
+    ``report["track"]`` 是映射时，再补一行「推荐留痕」（没有该键则整行不出现）。
+    这两项缺失 / None / 类型不对时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1171,6 +1249,8 @@ def format_report(report: dict) -> str:
     # 现成的字符串，不在渲染期再调一次模型。
     resume = data.get("resume") if isinstance(data.get("resume"), Mapping) else {}
     resume_line = _clip_line(_text(resume.get("line")) or "")
+    # 推荐留痕：台账缺失（部署里还没有这个文件）时整行为空，报表逐字节不变。
+    track_line = _track_line(data)
 
     lines = [
         _HEADER,
@@ -1200,6 +1280,7 @@ def format_report(report: dict) -> str:
         *([resume_line] if resume_line else []),
         f"单笔预算  {_fmt(data.get('budget'))} 元",
         *([reason_line] if reason_line else []),
+        *([track_line] if track_line else []),
         _DIVIDER,
     ]
 
@@ -1284,6 +1365,66 @@ def load_regime() -> dict:
     from backend.engine.market_regime import get_regime
 
     return get_regime() or {}
+
+
+#: 台账汇总里要搬进报表的字段：``summarize()`` 每期还给中位数收益率、胜率、
+#: 样本充足性标记 —— 这一行只回答「超额赚没赚」，其余不往 JSON 里塞。
+TRACK_CELL_KEYS = ("n", "mean_ret", "mean_excess", "median_excess", "win_rate_excess")
+#: 推荐留痕台账，和 ``backend/scripts/recommendation_track.DEFAULT_APPEND`` 是
+#: 同一份文件（那边按 cwd 解析）。体检可能被 cron 从任意目录拉起，所以这里按
+#: **仓库根**拼绝对路径 —— 裸相对路径会安静地读到「没有台账」。
+TRACK_DEFAULT_PATH = "data/recommendation_track.jsonl"
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+
+
+def _default_track_path() -> str:
+    """台账默认路径的绝对形式（``<仓库根>/data/recommendation_track.jsonl``）。"""
+    return os.path.join(_REPO_ROOT, TRACK_DEFAULT_PATH)
+
+
+def load_track_state(path: Any = None) -> dict | None:
+    """推荐留痕总览：``{"rows", "latest_day", "horizons"}``；读不到返回 ``None``。
+
+    ``horizons`` 的键是持有期（int），值只保留 :data:`TRACK_CELL_KEYS` 里确实
+    存在的字段 —— 缺字段就跳过，不拿 0 去编一个。
+
+    契约是「没有台账 = 没有这一行」，不是「出错了」：文件不存在、空文件、行
+    全坏、引擎模块缺席、``summarize`` 抛异常 …… 一律 ``None``，绝不往上冒泡。
+    体检的退出码只由告警决定，一行展示信息不配把 rc 从 0 变成 2。坏行数
+    （``load_track`` 的 ``skipped``）有意不展示：这一行回答「推荐赚没赚」，
+    台账健康度不属于生产体检的告警口径（坏行本来也进不了汇总）。
+    """
+    try:
+        from backend.engine.recommendation_track import load_track, summarize
+
+        target = _default_track_path() if path is None else os.fspath(path)
+        rows, _skipped = load_track(target)
+        if not rows:
+            return None                     # 没台账 / 空台账 / 全坏行
+
+        summary = summarize(rows)
+        periods = summary.get("horizons")
+        periods = periods if isinstance(periods, (list, tuple)) else []
+        horizons: dict[int, dict] = {}
+        for item in periods:
+            horizon = _horizon_int(item)
+            if horizon is None:
+                continue
+            cell = summary.get(horizon, summary.get(str(horizon)))
+            if not isinstance(cell, Mapping):
+                continue
+            horizons[horizon] = {key: cell[key] for key in TRACK_CELL_KEYS
+                                 if key in cell}
+
+        days = [row["day"] for row in rows if isinstance(row.get("day"), str)]
+        return {
+            "rows": len(rows),
+            "latest_day": max(days) if days else None,
+            "horizons": horizons,
+        }
+    except Exception:                       # noqa: BLE001 - 只读展示，读不到就是没有
+        return None
 
 
 def load_equity_trading_dates(rows, *, today: Any = None) -> list[str] | None:
@@ -1412,6 +1553,14 @@ def main(argv: list[str] | None = None) -> int:
                         + account_block["total_current_value"])
     budget = slot_budget(total_assets, args.max_position_pct)
 
+    # 推荐留痕：只读台账、纯展示。读不到（没有文件 / 空文件 / 引擎缺席）就是
+    # 没有这一行 —— 不进 warnings、不动 rc。load_track_state 自己已经全兜底，
+    # 外面这层只防「将来它开始抛」把整个体检带崩。
+    try:
+        track = load_track_state()
+    except Exception:                           # noqa: BLE001 - 展示层不配拖垮体检
+        track = None
+
     report = build_report(
         screening_docs=screening_docs,
         bars_newest=bars_newest,
@@ -1421,6 +1570,7 @@ def main(argv: list[str] | None = None) -> int:
         regime=regime,
         today=today,
         budget=budget,
+        track=track,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,

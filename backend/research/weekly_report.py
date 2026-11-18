@@ -12,6 +12,9 @@
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from backend.engine import recommendation_track as track
 
 logger = logging.getLogger(__name__)
 SHANGHAI = timezone(timedelta(hours=8))
@@ -26,6 +29,14 @@ KEY_STAGES = (
 
 # 醒目标识（§9.6 第 10 项）
 DISCLAIMER = "本报告仅供研究参考，不构成投资建议，系统不会自动成交。"
+
+# 推荐留痕台账的默认路径（仓库根下的 data/，与 track_job 写入位置一致）。
+# 只读；测试用 `track_path` 参数或 patch 这个常量指到临时文件。
+TRACK_PATH = Path(__file__).resolve().parents[2] / "data" / "recommendation_track.jsonl"
+
+# 周报透传的周期统计字段，顺序即 payload 里每个周期 dict 的键序。
+RECOMMENDATION_FIELDS = ("n", "mean_ret", "median_ret", "mean_excess",
+                         "median_excess", "win_rate", "win_rate_excess")
 
 
 def iso_week_of(day: date) -> str:
@@ -191,9 +202,71 @@ def _brief_reports(st, start, end) -> dict:
     return out
 
 
+def _day_in_range(day, start: date, end: date) -> bool:
+    """``day`` 是否落在 ``[start, end]``；认不出来（含 ``None``）一律不算。"""
+    try:
+        parsed = date.fromisoformat(str(day)[:10])
+    except (TypeError, ValueError):
+        return False
+    return start <= parsed <= end
+
+
+def _track_periods(summary) -> list[int]:
+    """``summarize()`` 结果里的持有期（升序；兼容 JSON 往返后的字符串键）。"""
+    raw = summary.get("horizons") if isinstance(summary, dict) else None
+    found = set()
+    for item in raw or []:
+        try:
+            horizon = int(item)
+        except (TypeError, ValueError):
+            continue
+        if horizon >= 1:
+            found.add(horizon)
+    return sorted(found)
+
+
+def _track_block(start: date, end: date, track_path=None) -> dict | None:
+    """本周的推荐留痕（**只读**台账）。没有可用数据时返回 ``None``。
+
+    台账缺失 / 空 / 读挂了（含 ``load_track`` 抛错）都让整块消失，而不是返回
+    空 dict：周报的 ``status`` 与 ``warnings`` 只由任务运行情况决定，旁路观测
+    缺数据不能把一份完整的周报标成 partial。
+    """
+    try:
+        rows, _skipped = track.load_track(
+            TRACK_PATH if track_path is None else track_path)
+        in_week = [row for row in rows
+                   if isinstance(row, dict)
+                   and _day_in_range(row.get("day"), start, end)]
+        if not in_week:
+            return None
+        summary = track.summarize(in_week)
+        horizons = {}
+        for horizon in _track_periods(summary):
+            cell = summary.get(horizon)
+            if not isinstance(cell, dict):
+                cell = summary.get(str(horizon))
+            if not isinstance(cell, dict):
+                continue
+            kept = {key: cell[key] for key in RECOMMENDATION_FIELDS if key in cell}
+            if kept:
+                horizons[horizon] = kept
+        if not horizons:
+            return None
+        return {"start": start.isoformat(), "end": end.isoformat(),
+                "rows": len(in_week), "horizons": horizons}
+    except Exception as e:  # noqa: BLE001 - 留痕是旁路，坏了不能拖垮周报
+        logger.warning("读取推荐留痕失败: %s", e)
+        return None
+
+
 def build_payload(iso_week: str, store=None,
-                  generated_at: datetime | None = None) -> dict:
-    """构造周报数据对象。JSON 与 Markdown 都由它生成（§9.6）。"""
+                  generated_at: datetime | None = None,
+                  track_path=None) -> dict:
+    """构造周报数据对象。JSON 与 Markdown 都由它生成（§9.6）。
+
+    ``track_path`` 只覆盖推荐留痕台账的路径（测试用），不传就用 ``TRACK_PATH``。
+    """
     from backend import scheduler_store as st
     st = store or st
 
@@ -245,7 +318,7 @@ def build_payload(iso_week: str, store=None,
         "backtest_count": len(data["backtests"]),
     }
 
-    return {
+    payload = {
         "report_type": "weekly",
         "iso_week": iso_week,
         "generated_at": generated_at.isoformat(),
@@ -275,6 +348,12 @@ def build_payload(iso_week: str, store=None,
         "warnings": warnings,
     }
 
+    # 推荐留痕追加在末尾：没有数据时连键都不出现，既有键序一个不动。
+    block = _track_block(start, end, track_path)
+    if block is not None:
+        payload["recommendations"] = block
+    return payload
+
 
 def _signal_stats(st, start: date, end: date) -> dict:
     """候选、卖出信号、冲突归零数量（§9.6 第 5 项）。"""
@@ -302,6 +381,77 @@ def _signal_stats(st, start: date, end: date) -> dict:
 
 
 # ── Markdown 渲染（同一数据对象）────────────────────────────────────────────
+
+def _track_number(value) -> str:
+    """收益率单元格：两位小数、正数带 ``+``、缺值 ``n/a``。"""
+    if value is None:
+        return "n/a"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{number:+.2f}"
+
+
+def _track_rate(value) -> str:
+    """胜率单元格：``66.67%``；缺值 ``n/a``（胜率不是正负号的概念）。"""
+    if value is None:
+        return "n/a"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{number * 100:.2f}%"
+
+
+def _track_count(value) -> str:
+    """样本数单元格：整数；缺值 ``n/a``。"""
+    if value is None:
+        return "n/a"
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _horizon_number(value) -> int:
+    """周期键归一成 int（JSON 往返后键会变成字符串）。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _render_recommendations(block) -> list[str]:
+    """``## 11. 推荐留痕`` 一节；没有可用数据时返回空列表（整节省略）。"""
+    if not isinstance(block, dict):
+        return []
+    horizons = block.get("horizons")
+    if not isinstance(horizons, dict) or not horizons:
+        return []
+    lines = [
+        "## 11. 推荐留痕",
+        "",
+        f"本周 {block.get('start')} ~ {block.get('end')}，"
+        f"{_track_count(block.get('rows'))} 行",
+        "",
+        "| 周期 | n | 均值 | 中位数 | 超额均值 | 超额中位数 | 超额胜率 |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for key in sorted(horizons, key=_horizon_number):
+        cell = horizons.get(key)
+        if not isinstance(cell, dict):
+            continue
+        lines.append(
+            f"| {_horizon_number(key)} 日 | {_track_count(cell.get('n'))} | "
+            f"{_track_number(cell.get('mean_ret'))} | "
+            f"{_track_number(cell.get('median_ret'))} | "
+            f"{_track_number(cell.get('mean_excess'))} | "
+            f"{_track_number(cell.get('median_excess'))} | "
+            f"{_track_rate(cell.get('win_rate_excess'))} |")
+    lines.append("")
+    return lines
+
 
 def render_markdown(payload: dict) -> str:
     """把周报数据对象渲染为 Markdown。不得引入 payload 之外的数据。"""
@@ -422,6 +572,8 @@ def render_markdown(payload: dict) -> str:
         for w in payload["warnings"]:
             lines.append(f"- {w}")
         lines.append("")
+
+    lines += _render_recommendations(payload.get("recommendations"))
 
     lines += ["---", "", f"**{payload['disclaimer']}**", ""]
     return "\n".join(lines)
