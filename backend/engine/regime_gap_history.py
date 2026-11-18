@@ -28,9 +28,14 @@ from __future__ import annotations
 import json
 import os
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from backend.engine import regime_gap
+
+# 与仓库其他模块（job_defs/scheduler/retention…）同一口径：业务日期一律北京时间。
+# 不用 `date.today()` —— 那是进程本地时区，容器或开发机换了 TZ 之后 `day` 会整体
+# 错位一天，而 `append_history` 是按 `day` 去重的：错位一天就会写成两条。
+SHANGHAI = timezone(timedelta(hours=8))
 
 # 一行记录的全部键，顺序固定。落盘/读回/展示都以这个元组为准。
 RECORD_KEYS = ("day", "regime_date", "regime", "allow_buy", "blocked", "degraded",
@@ -56,8 +61,14 @@ _TREND_WINDOW = 3
 # ── 取值归一：只接受「真的像这个字段」的值，其余一律 None ──────────────────
 
 def _today() -> str:
-    """今天的本地日期。单独成函数，测试才能钉住「今天」。"""
-    return date.today().isoformat()
+    """今天的**北京时间**日期（``YYYY-MM-DD``）。
+
+    单独成函数，测试才能钉住「今天」。刻意不用 ``date.today()``：那是进程本地
+    时区，UTC 容器的 00:30（北京 08:30）会被记成前一天，而 ``append_history``
+    按 ``day`` 去重 —— 错位一天就等于两天的记录互相覆盖不了，还会被报表当成
+    「防御持续了两天」。
+    """
+    return datetime.now(SHANGHAI).date().isoformat()
 
 
 def _text(value) -> str | None:

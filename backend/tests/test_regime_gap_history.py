@@ -15,7 +15,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from unittest import mock
 
 from backend.engine import regime_gap
@@ -79,8 +79,25 @@ class GapRecordTest(unittest.TestCase):
         self.assertEqual(set(record), set(gh.RECORD_KEYS))
         self.assertEqual(len(record), 14)
 
-    def test_day_defaults_to_local_today(self):
-        self.assertEqual(gh.gap_record(REGIME)["day"], date.today().isoformat())
+    def test_day_defaults_to_beijing_today(self):
+        self.assertEqual(gh.gap_record(REGIME)["day"],
+                         datetime.now(gh.SHANGHAI).date().isoformat())
+
+    def test_day_is_beijing_not_process_timezone(self):
+        """UTC 16:30 = 北京 00:30（次日）：`day` 必须落在北京那一天。
+
+        `date.today()` 在 UTC 容器里会写前一天，而留痕按 `day` 去重 —— 错位一天
+        会让两天互相覆盖不了，报表还会把「同一档位」读成「持续了两天」。
+        """
+
+        class _Frozen:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 11, 17, 16, 30, tzinfo=timezone.utc).astimezone(tz)
+
+        with mock.patch.object(gh, "datetime", _Frozen):
+            self.assertEqual(gh._today(), "2026-11-18")
+            self.assertEqual(gh.gap_record(REGIME)["day"], "2026-11-18")
 
     def test_today_can_be_pinned(self):
         with mock.patch.object(gh, "_today", return_value="2026-01-02"):
