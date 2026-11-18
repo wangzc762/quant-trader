@@ -13198,3 +13198,18 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
    的样本不足提示是否按预期出现。
 4. 每阶段测试纪律：新增旁路夹具要扫一遍 7 个 `_job_daily_report` 夹具（本轮没动
    日报，无需）。
+
+### 29.5 生产重启与排期生效（16:56，同一轮内完成）
+
+- 重启前进程启动于 **12:34:51**（第 17 轮那次重启），新任务不在它的注册表里 ——
+  不重启的话，明天 07:50 那一班根本不会触发。
+- `docker restart quant-scheduler` 后日志证据：
+  - `[recommendation_track] 已注册：07:50 交易日`
+  - `[recommendation_rebuild] 已注册：周六 09:10`
+  - `Added job "推荐留痕（到期收益追加）"` / `Added job "推荐留痕重建（补到期收益）"`
+  - `调度服务已启动：owner=3f8758eb1c9c-754145d6，任务数=18`（19 个注册、1 个
+    `nightly_backtest` 暂停）
+  - 17:00 的 `[daily_report] 调度执行完成: succeeded` —— 新代码上的日报也跑通了
+- `tracebacks=0`。
+- 仍待验证（test 相位后）：明天 07:50 的 `recommendation_track` 是否在 `jobs` 台账里
+  留下 `succeeded`、以及 `--by-type` 在真机的分组输出。
