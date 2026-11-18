@@ -115,6 +115,10 @@ class DeepBudgetForReportCostTest(unittest.TestCase):
             mock.patch("backend.engine.deep_budget.month_cost", None),
             # p90 尾段与本文件无关，且真算会连 Mongo：直接桩成空。
             mock.patch.object(job_defs, "_deep_eta_segment", return_value=""),
+            # 年化成本段（第 14 轮加）同理：它走 cost_between + 账户总资产，
+            # 容器里有真库会算出「成本≈6%/年」，本文件断言的是「没有越界段」
+            # 的旧行，所以必须桩掉，否则只在本机（无库）绿、容器里红。
+            mock.patch.object(job_defs, "_burn_rate_info", return_value=None),
         ]
         if cost_present:
             cost_mock = mock.Mock(return_value=10.66)
