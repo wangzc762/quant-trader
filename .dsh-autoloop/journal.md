@@ -12323,3 +12323,51 @@ rc=0
 2. `_stale_code_suffix` 每次日报扫 55 个文件（0.04s）—— 一天一次可接受，若将来页面也调要按 `(day)` 缓存。
 3. `restart_check.py` 可以挂进看门狗（rc=3 才重启），但要先确认重启不会打断盘前任务（现在 12:35 重启是安全的，
    08:45–09:00 之间就不能这么干）。
+
+### 18.1 容器全量
+
+`32c76b0`（代码与 17 轮提交相同，只多 journal）上：
+
+```
+Ran 6979 tests in 211.207s
+OK (skipped=24)
+rc=0
+```
+
+对比上一相位 `6904`，多出的 **75** 正好是两个 worker 的 30 + 28 加上我接线的 10 + 7。
+`grep -c FAILED` = 0。尾部那段 pymongo 析构堆栈是噪声（在 `OK` 之后，容器里连不上 Mongo 时的
+`Call MongoClient.close()` 提示）。
+
+### 18.2 陈旧检测的端到端验证（10/10 PASS）
+
+探针 `r18_verify.py` 跑在**生产容器里**（只读）：
+
+| # | 验证点 | 结果 |
+|---|---|---|
+| A | 活着的调度器进程 pid=1 vs 代码 | `up_to_date=True`、`stale=0`、`started=2026-11-18T12:34:51`、跟踪 **55** 个文件 |
+| B | 新进程里 `_stale_code_suffix()` | `''`（不误报） |
+| C | 强制陈旧（3 个文件） | `'｜代码早于进程(3)'` |
+| D | 无法判断（`up_to_date=None`） | `''`（不猜） |
+| E | `_log_build_status` 陈旧 | WARNING 原文 `[pre_market] 进程启动于 2026-11-18T12:00:00，但有 3 个文件在那之后被修改（backend/scheduler.py, bac…`，且**没有** DEBUG |
+| E | 同一函数新鲜 | 无 WARNING、DEBUG `代码版本检查：started=… up_to_date=True` |
+| F | `restart_check --pid 1` | rc=0 |
+
+**探针自己的两个 bug（记录备查，不是产品 bug）**：
+1. `build_status()["files"]` 是 **dict**（路径 → mtime），我按 int 比较 → `TypeError`；
+2. 我先 patch 成陈旧跑 C，再 patch 成「未知」跑 D，**忘了在 E 之前改回陈旧** → E 走了 debug 分支、
+   报了 2 个假红。修好后 10/10。**教训：一个探针里多次替换桩，每次断言前都要显式设置成该断言需要的那一版。**
+
+### 18.3 生产现状（重启后 40 分钟）
+
+- `restart_check` rc=0、「无需重启」，`StartedAt=12:34:51`；
+- 服务健康：16 个任务注册、`Scheduler started`、领导权 `owner=3f8758eb1c9c-d7f444c3 ttl=90s`；
+- 盘前任务今天已经跑过（08:45），所以**新代码要到明天 08:45 才会第一次真正执行**；届时日志里应出现
+  `代码版本检查` 的 DEBUG 行，以及（如果又开始陈旧）WARNING。
+
+### 18.4 下一轮优先级
+
+1. **核对第 17 轮的预测**（最高优先级）：明天 `token_usage` 里 `deep_signal` 是否从 5 次降到 0–1 次、
+   日成本是否从 ≈8 元降到 ≈1.6 元以下。若仍是 5 次 → 自适应预留/跳过闸门没进热路径，继续查。
+2. `restart_check.py` 挂看门狗的可行性：必须是「rc=3 才重启」且避开 08:45–09:00 与 14:50–15:10 两个窗口。
+3. `runtime_build.file_mtimes` 的 2000 文件上限在仓库变大后需要复核（现在 55 个）。
+4. `_stale_code_suffix` 一天一次可接受；若页面也开始调用，按 `(day)` 缓存。
