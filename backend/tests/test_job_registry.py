@@ -307,6 +307,15 @@ class DependencyPreflightTest(unittest.TestCase):
     CLEAN = {"status": "ok", "target": "2026-10-22", "checked": 3,
              "missing": [], "missing_total": 0}
 
+    def setUp(self):
+        # 预检会顺带核对「上一交易日资金流/基本面是否入库」，那条路要连 Mongo
+        # 与交易日历。本类验证的是阶段编排，外部数据用 CLEAN 代表；不打桩时
+        # 容器 DNS 抖一下就会把 succeeded 变成 partial（假红，2026-11-18 出现过）。
+        patcher = mock.patch.object(job_defs, "_metrics_freshness",
+                                    return_value=dict(self.CLEAN))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_all_ok(self):
         report = {"status": "ok", "critical_failed": [], "non_critical_failed": [],
                   "dependencies": {"mysql": {"ok": True, "critical": True,

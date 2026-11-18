@@ -67,6 +67,10 @@ class SuspendTodayTest(unittest.TestCase):
                                return_value={"status": "ok", "target": "2026-10-22",
                                              "checked": 3, "missing": [],
                                              "missing_total": 0}), \
+             mock.patch.object(job_defs, "_metrics_freshness",
+                               return_value={"status": "ok", "target": "2026-10-22",
+                                             "checked": 3, "missing": [],
+                                             "missing_total": 0}), \
              mock.patch("backend.engine.metrics_ingest.ingest_suspend_today",
                         return_value={"ok": True, "date": "2026-10-23",
                                       "取到": 8, "入库": 0}), \
@@ -84,6 +88,10 @@ class SuspendTodayTest(unittest.TestCase):
                   "dependencies": {}}
         with mock.patch("backend.health.check_all", return_value=report), \
              mock.patch.object(job_defs, "_bars_freshness",
+                               return_value={"status": "ok", "target": "2026-10-22",
+                                             "checked": 3, "missing": [],
+                                             "missing_total": 0}), \
+             mock.patch.object(job_defs, "_metrics_freshness",
                                return_value={"status": "ok", "target": "2026-10-22",
                                              "checked": 3, "missing": [],
                                              "missing_total": 0}), \
