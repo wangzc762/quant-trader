@@ -1188,12 +1188,16 @@ def _track_horizon_cell(horizons: Mapping, horizon: int) -> Mapping:
     return {}
 
 
-def _track_line(report) -> str:
+def track_line(report) -> str:
     """「推荐留痕」一行；``report`` 里没有 track 视图时返回空串。
 
     只读 ``report["track"]``，不重新读台账 —— 文本报表和 ``--json`` 因此天然
     同源。展示周期优先 5 日（历史复盘和告警都用它）；只有别的周期时退到最小
     的那个，并在行内写明是几日的超额。缺行数/日期/样本时写 ``n/a``，不猜 0。
+
+    公开给日报复用：``backend.job_defs._track_line_for_report`` 用它把同一份
+    台账视图渲染成日报正文里的那一行；``_track_line`` 保留为别名，既有内部
+    调用与老测试继续可用。
     """
     data = report if isinstance(report, Mapping) else {}
     track = data.get("track")
@@ -1218,6 +1222,10 @@ def _track_line(report) -> str:
     return _clip_line(
         f"留痕：{rows_text} 行｜最新 {latest}"
         f"｜{horizon} 日超额 {excess_text}（n={sample_text}）")
+
+
+# 兼容旧名：既有内部调用与老测试继续可用。
+_track_line = track_line
 
 
 def format_report(report: dict) -> str:
@@ -1250,7 +1258,7 @@ def format_report(report: dict) -> str:
     resume = data.get("resume") if isinstance(data.get("resume"), Mapping) else {}
     resume_line = _clip_line(_text(resume.get("line")) or "")
     # 推荐留痕：台账缺失（部署里还没有这个文件）时整行为空，报表逐字节不变。
-    track_line = _track_line(data)
+    track_text = track_line(data)
 
     lines = [
         _HEADER,
@@ -1280,7 +1288,7 @@ def format_report(report: dict) -> str:
         *([resume_line] if resume_line else []),
         f"单笔预算  {_fmt(data.get('budget'))} 元",
         *([reason_line] if reason_line else []),
-        *([track_line] if track_line else []),
+        *([track_text] if track_text else []),
         _DIVIDER,
     ]
 

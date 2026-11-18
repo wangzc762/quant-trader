@@ -376,6 +376,15 @@ class AuditTrackFormat(unittest.TestCase):
         }})
         self.assertIn("5 日超额 -1.23pp（n=2）", line)
 
+    def test_public_track_line_keeps_the_private_alias(self):
+        # 日报复用公开名；老调用方仍走 _track_line，两者必须是同一个函数。
+        self.assertTrue(callable(m.track_line))
+        self.assertIs(m._track_line, m.track_line)
+
+    def test_public_track_line_returns_empty_without_useful_track(self):
+        for report in ({}, {"track": None}, {"track": "x"}):
+            self.assertEqual(m.track_line(report), "")
+
 
 class AuditTrackWarnings(unittest.TestCase):
     """留痕只读：不新增告警、不改 rc、``--json`` 不另开字段。"""

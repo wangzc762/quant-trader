@@ -2358,6 +2358,33 @@ def _streak_line_for_report(*, rows=None) -> str:
     return line.strip() if isinstance(line, str) else ""
 
 
+def _track_line_for_report() -> str:
+    """日报「推荐留痕」一行：我的推荐清单最近赚没赚（只读旁路，绝不抛异常）。
+
+    台账 ``data/recommendation_track.jsonl`` 每天 07:50 追加、周六 09:10 重建；
+    这一行只是把 :func:`backend.scripts.audit_production.load_track_state` 的
+    汇总交给同模块的 :func:`backend.scripts.audit_production.track_line` 渲染，
+    不在日报里另算一份数字 —— 周报、体检 CLI 与日报因此读的是同一份视图。
+
+    台账不存在 / 读不到（``load_track_state`` 返回 ``None``）、模块缺席、返回
+    非 dict、渲染抛异常，一律返回 ``""``：与其它旁路一样，正文在不显示这一行
+    时必须与改动前逐字节相同。不做网络请求、不写库，也不改变日报的
+    status/warnings。
+    """
+    try:
+        from backend.scripts.audit_production import load_track_state, track_line
+
+        state = load_track_state()
+        if not isinstance(state, dict):
+            return ""
+        line = track_line({"track": state})
+        return line if isinstance(line, str) else ""
+    except Exception as exc:          # noqa: BLE001 - 旁路一行，失败就当没有
+        logger.warning("[日报] 推荐留痕行取数失败，跳过该行: %s: %s",
+                       type(exc).__name__, exc)
+        return ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
@@ -2365,6 +2392,7 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        no_trade_line: str = "",
                        resume_line: str = "",
                        streak_line: str = "",
+                       track_line: str = "",
                        audit_line: str = "",
                        shadow_line: str = "",
                        maturity_line: str = "") -> str:
@@ -2399,6 +2427,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
     ``streak_line`` 为空时逐字节不变；非空时紧跟「离买入还差」之后、影子行之前
     （顺序：…… → 离买入还差 → 闸门 → 影子 → 执行层）：「还差多少」回答的是
     「今天」，闸门回答的是「这次关了多久、历史上算不算久」。
+
+    ``track_line`` 为空时同样逐字节不变；非空时紧跟「闸门」之后、影子行之前
+    （顺序：…… → 闸门 → 推荐留痕 → 影子 → 执行层）：它回答「我的推荐清单
+    最近赚没赚」，与影子行并排看才知道推荐本身和等价被动篮子谁更好。
     """
     jobs = jobs if isinstance(jobs, dict) else {}
     failed = [str(j) for j in (failed or ())]
@@ -2428,6 +2460,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(resume_line))
     if streak_line:
         lines.append(str(streak_line))
+    if track_line:
+        lines.append(str(track_line))
     if shadow_line:
         lines.append(str(shadow_line))
     if exec_stats:
@@ -2578,7 +2612,8 @@ def _job_daily_report(ctx):
                                      maturity_line=_equity_maturity_line(),
                                      no_trade_line=_no_trade_line_for_report(today),
                                      resume_line=resume_line,
-                                     streak_line=_streak_line_for_report())
+                                     streak_line=_streak_line_for_report(),
+                                     track_line=_track_line_for_report())
 
     return JobResult(
         status=status,

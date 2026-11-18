@@ -295,6 +295,38 @@ class QualityGateTest(unittest.TestCase):
     （"无法校验"不等于"校验通过"）。
     """
 
+    @staticmethod
+    def _weekday_calendar(day=None):
+        """假交易日历：周一至周五为交易日（不看法定节假日）。"""
+        if isinstance(day, str):
+            day = date.fromisoformat(day[:10])
+        return isinstance(day, date) and day.weekday() < 5
+
+    def setUp(self):
+        """注入可信交易日历，让取历来源恒为 trusted。
+
+        `expected_trading_days()` 按独立性排序：
+        ①`trade_calendar`（真日历，需 Mongo/Tushare）→ ②基准指数 →
+        ③样本并集，只有 ① 不标 `degraded`。
+
+        本机没接真日历时会退到 ②，`apply_quality_gates` 依设计把状态
+        降成 `partial`；容器里有日历就是 `succeeded`。断言本身没错，
+        错的是这些用例依赖了"这台机器有没有接真日历"。这里把 ① 钉成
+        "周一至周五即交易日"：`make_bars` 造的正是连续工作日，分母来自
+        这个假日历、与样本无关，因此两种环境下结果一致。
+
+        只打在本测试类，不影响其它类的真实日历行为。
+        """
+        calendar_patches = (
+            mock.patch("backend.engine.trade_calendar.covers",
+                       return_value=True),
+            mock.patch("backend.engine.trade_calendar.is_trading_day",
+                       side_effect=self._weekday_calendar),
+        )
+        for patcher in calendar_patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def _cfg(self, benchmark=None):
         return bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
                                  universe=("600000",), benchmark=benchmark)
