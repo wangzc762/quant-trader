@@ -24,6 +24,9 @@
    `breadth is None`：那表示真的没有宽度快照，写「市场宽度未知」）：本模块是
    解释器，不是第二道闸门。行情坏了应该由 `degraded` 报警，而不是让它在这里
    顺手把买入永久关掉，更不能抛异常把日报整篇打没。
+
+文字结论之外，`gap_numbers()` 只把同样的三个缺口换算成带符号数字（供时间序列
+/ 画图用），不产出文案，也不影响 `resume_conditions()` 的任何输出。
 """
 from __future__ import annotations
 
@@ -48,7 +51,10 @@ def _num(value) -> float | None:
         return None
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：`float(10**400)` 抛它。一个 400 位整数同样属于
+        # 「没有这个数」，但它是**数值**类坏输入，不是缺失 —— 都当 None 处理，
+        # 且绝不能让它把日报正文或留痕整条打断。
         return None
     if not (v > float("-inf") and v < float("inf")):
         return None
@@ -184,3 +190,65 @@ def resume_conditions(regime: dict) -> dict:
     gaps = [s for s in (ma_gap, dd_gap, b_gap) if s]
     line = "离买入还差：" + "、".join(gaps) if gaps else ""
     return {"blocked": True, "conditions": conditions, "line": line}
+
+
+def gap_numbers(regime: dict) -> dict:
+    """三个带符号的「距离阈值」数字，拿不到给 None（不是 0）。
+
+    返回 `{"ma_gap_pct": float|None, "dd_gap_pp": float|None,
+    "breadth_gap_pp": float|None}`，键序固定；只做数值换算，不产出任何文案，
+    也不改变 `resume_conditions()` 的返回。
+
+    口径（正 = 还差多少，负 = 已超出多少）：
+
+      ma_gap_pct      `(min(ma20, ma60) - close) / close * 100`。正值 = 收盘
+                      还差多少百分比才站上更近的那根均线，负值 = 已站上多少。
+                      close/ma20/ma60 任一缺失或非有限数、close <= 0 → None。
+      dd_gap_pp       `drawdown_pct - 10`。正值 = 超过 10% 上限几个百分点，
+                      负值 = 距上限还剩多少余量。**只依赖 drawdown_pct，不看
+                      close** —— 这里不需要反推高点，少一个收盘价不该让整段
+                      回撤缺口断掉（文字结论那边缺 close 才只能写「数据缺失」）。
+                      drawdown_pct 缺失/非数值/NaN/inf → None；>= 100 或 < 0
+                      → None（与 `_drawdown_condition()` 的异常口径一致）。
+      breadth_gap_pp  `20 - pct`。两种口径都认：`<= 1.0` 视为小数
+                      （0.45 → 45%），否则视为百分数（45 → 45%）。注意 1.2
+                      属于百分数口径 = 1.2%，缺口 18.8pp（不是 120%）。
+                      breadth 为 None、非数值、NaN/inf、bool → None。
+
+    「真值 0」与「缺失」分得开：`ma_gap_pct == 0.0` 只在 close 恰好等于
+    min(ma20, ma60) 时出现；拿不到数字一律 None，绝不拿 0 顶替。坏输入只
+    降级、不抛异常（超大整数转 float 的 OverflowError 也按缺失处理）。
+    """
+    r = regime if isinstance(regime, dict) else {}
+
+    def _safe(key: str) -> float | None:
+        # `float(10**400)` 抛 OverflowError，而 `_num()` 只挡 TypeError/ValueError；
+        # 一个 400 位整数同样属于「没有这个数」，不能让它打断整条时间序列。
+        try:
+            return _num(r.get(key))
+        except OverflowError:
+            return None
+
+    close = _safe("close")
+    ma20 = _safe("ma20")
+    ma60 = _safe("ma60")
+
+    ma_gap_pct = None
+    if close is not None and close > 0 and ma20 is not None and ma60 is not None:
+        ma_gap_pct = (min(ma20, ma60) - close) / close * 100.0
+
+    dd = _safe("drawdown_pct")
+    dd_gap_pp = None
+    if dd is not None and 0.0 <= dd < 100.0:
+        # 只看 drawdown_pct 本身：0 ≤ dd < 100 才是能换算的区间。
+        dd_gap_pp = dd - DRAWDOWN_LIMIT_PCT
+
+    b = _safe("breadth")
+    breadth_gap_pp = None
+    if b is not None:
+        # 与 `_breadth_condition()` 同一把尺子：<= 1.0 是小数口径，否则百分数。
+        pct = b * 100.0 if b <= 1.0 else b
+        breadth_gap_pp = BREADTH_LIMIT_PCT - pct
+
+    return {"ma_gap_pct": ma_gap_pct, "dd_gap_pp": dd_gap_pp,
+            "breadth_gap_pp": breadth_gap_pp}

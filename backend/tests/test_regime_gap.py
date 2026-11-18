@@ -8,12 +8,12 @@
 2. 今天的真实数字能算出唯一一行结论（见 `test_today_line` 的逐位推导）；
 3. 坏输入只降级、不抛异常 —— 这是解释器，不是第二道闸门。
 
-不连 Mongo / 不联网：只调纯函数 `resume_conditions()`。
+不连 Mongo / 不联网：只调纯函数 `resume_conditions()` 与 `gap_numbers()`。
 """
 import re
 import unittest
 
-from backend.engine.regime_gap import resume_conditions
+from backend.engine.regime_gap import gap_numbers, resume_conditions
 
 
 def _today(**over) -> dict:
@@ -404,6 +404,232 @@ class RegimeGapRobustnessTest(unittest.TestCase):
             for num in re.findall(r"[-+]?\d+\.\d+", c["detail"]):
                 self.assertRegex(num, r"^[-+]?\d+\.\d{2}$",
                                  f"{c['key']} 的 {num} 不是两位小数")
+
+    def test_huge_int_does_not_raise(self):
+        """`float(10**400)` 抛 OverflowError：解释器宁可说「数据缺失」也不能炸。
+
+        留痕（`_gap_history_append`）与日报都直接吃这个函数的输出，上游真塞进
+        一个超大整数时，异常会一路冒到「今天没有留痕」而不是「数字不可用」。
+        """
+        got = resume_conditions(_today(close=10 ** 400, ma20=10 ** 400,
+                                       ma60=10 ** 400, drawdown_pct=10 ** 400,
+                                       breadth=10 ** 400))
+        self.assertIs(got["blocked"], True)
+        self.assertEqual([c["ok"] for c in got["conditions"]], [True, True, True])
+        self.assertEqual(got["line"], "")
+
+
+class RegimeGapNumbersTest(unittest.TestCase):
+    """`gap_numbers()`：三个带符号数字；键序、None 口径、真值 0 都是契约。
+
+    与文字接口共用同一套阈值，但不共用返回值：这里只给数，缺失一律 None
+    （**不拿 0 顶替**），且调用它不能改变 `resume_conditions()` 的任何输出。
+    真值逐位计算见各用例注释。
+    """
+
+    KEYS = ["ma_gap_pct", "dd_gap_pp", "breadth_gap_pp"]
+
+    def test_keys_and_order(self):
+        """恰好三个键，顺序固定 —— 时间序列按位置解包也不会错。"""
+        got = gap_numbers(_today())
+        self.assertEqual(list(got), self.KEYS)
+        self.assertEqual(set(got), set(self.KEYS))
+        self.assertEqual(len(got), 3)
+        for key, value in got.items():
+            self.assertTrue(value is None or isinstance(value, float),
+                            f"{key} 既不是 float 也不是 None：{value!r}")
+
+    def test_today_ma_gap(self):
+        """今天：min(4051.00, 4327.93) - 3976.46 = 74.54 → /3976.46*100 = 1.874532。"""
+        got = gap_numbers(_today())
+        self.assertAlmostEqual(got["ma_gap_pct"], 1.8745, places=3)
+        # 与 line 里的「均线 +1.87%」同源：同一份 dict 不许出两套口径。
+        self.assertEqual(round(got["ma_gap_pct"], 2), 1.87)
+
+    def test_today_dd_gap(self):
+        """dd_gap_pp = 15.86 - 10 = 5.86pp。
+
+        注意别和 line 里的「回撤 +6.96%」混了：那个是收盘价缺口（%），这里
+        是回撤百分点（pp），两个数本来就不同。
+        """
+        got = gap_numbers(_today())
+        self.assertAlmostEqual(got["dd_gap_pp"], 5.86, places=6)
+        self.assertEqual(round(got["dd_gap_pp"], 2), 5.86)
+
+    def test_today_breadth_gap_is_none(self):
+        """今天没有宽度快照：None，不是 0，也不是 -20。"""
+        self.assertIsNone(gap_numbers(_today())["breadth_gap_pp"])
+
+    def test_zero_ma_gap_is_zero_not_none(self):
+        """close 恰好等于更近的那根均线：必须给 0.0，而不是 None。
+
+        两种情况分别让 close 等于 min(MA20, MA60) 的两个来源。
+        """
+        for over in ({"close": 4051.00}, {"close": 3900.00, "ma20": 4000.00,
+                                          "ma60": 3900.00}):
+            with self.subTest(over=over):
+                got = gap_numbers(_today(**over))["ma_gap_pct"]
+                self.assertIsNotNone(got)
+                self.assertIsInstance(got, float)
+                self.assertEqual(got, 0.0)
+
+    def test_ma_gap_negative_when_above_both(self):
+        """_fits()：close=4020 站在两根均线上方 → 负值 = 已高出多少。"""
+        got = gap_numbers(_fits())["ma_gap_pct"]
+        self.assertAlmostEqual(got, -2.9851, places=3)
+        self.assertLess(got, 0.0)
+
+    def test_ma_gap_uses_nearer_ma(self):
+        """目标永远是 min(MA20, MA60)，与哪根叫 MA20 无关。"""
+        near = gap_numbers(_today())["ma_gap_pct"]
+        far = gap_numbers(_today(ma20=4327.93, ma60=4051.00))["ma_gap_pct"]
+        self.assertAlmostEqual(near, far, places=12)
+        self.assertAlmostEqual(far, 1.8745, places=3)
+
+    def test_ma_gap_none_when_any_input_missing(self):
+        """close/ma20/ma60 缺一个就是 None —— 不能拿 0 顶替。"""
+        for over in ({"close": None}, {"ma20": None}, {"ma60": None},
+                     {"close": 0}, {"close": -1.0}):
+            with self.subTest(over=over):
+                self.assertIsNone(gap_numbers(_today(**over))["ma_gap_pct"])
+        # 三个字段整块缺失（历史回放的裁剪 dict）也一样。
+        self.assertIsNone(gap_numbers({"regime": "防御"})["ma_gap_pct"])
+
+    def test_ma_gap_none_for_non_finite_or_non_numeric(self):
+        """NaN/inf/非数字字符串/bool/list 全按缺失（bool 是 int 子类，_num 专门挡）。"""
+        for over in ({"close": float("nan")}, {"close": float("inf")},
+                     {"ma20": float("nan")}, {"ma60": float("-inf")},
+                     {"ma20": "abc"}, {"ma20": True}, {"close": []}):
+            with self.subTest(over=over):
+                self.assertIsNone(gap_numbers(_today(**over))["ma_gap_pct"])
+
+    def test_ma_gap_accepts_numeric_strings_like_resume_conditions(self):
+        """上游偶尔把数写成字符串：`_num` 认，这里就认（与文字接口同源）。"""
+        got = gap_numbers(_today(ma20="4051.00"))["ma_gap_pct"]
+        self.assertAlmostEqual(got, 1.8745, places=3)
+
+    def test_breadth_decimal_and_percent_scales_agree(self):
+        """0.45 与 45 是同一件事 → 都是 20 - 45 = -25.0。"""
+        for breadth in (0.45, 45, 45.0):
+            with self.subTest(breadth=breadth):
+                self.assertEqual(gap_numbers(_fits(breadth=breadth))["breadth_gap_pp"],
+                                 -25.0)
+
+    def test_breadth_zero_point_twelve_gap(self):
+        """0.12 → 12% → 还差 8pp（正数）。"""
+        self.assertEqual(gap_numbers(_fits(breadth=0.12))["breadth_gap_pp"], 8.0)
+
+    def test_breadth_one_point_two_is_percent_scale(self):
+        """1.2 > 1.0 → 按百分数口径 = 1.2%（不是 120%）→ 缺口 20 - 1.2 = 18.8pp。
+
+        若误当小数口径（×100 = 120%），这里会得到 -100，日报也会把极差的
+        宽度读成「宽度很好」，所以这条必须钉死。
+        """
+        got = gap_numbers(_fits(breadth=1.2))["breadth_gap_pp"]
+        self.assertAlmostEqual(got, 18.8, places=6)
+        self.assertGreater(got, 18.0)
+
+    def test_breadth_boundary_one_and_twenty(self):
+        """1.0 是小数口径上界（100% → -80.0）；0.20 恰在阈值上 → 0.0。"""
+        self.assertEqual(gap_numbers(_fits(breadth=1.0))["breadth_gap_pp"], -80.0)
+        at_limit = gap_numbers(_fits(breadth=0.20))["breadth_gap_pp"]
+        self.assertIsNotNone(at_limit)
+        self.assertEqual(at_limit, 0.0)
+
+    def test_breadth_none_and_bad_values(self):
+        """None / 非数字字符串 / True / False / NaN / inf 一律 None。"""
+        for breadth in (None, "x", True, False, float("nan"), float("inf")):
+            with self.subTest(breadth=breadth):
+                self.assertIsNone(gap_numbers(_fits(breadth=breadth))["breadth_gap_pp"])
+
+    def test_dd_gap_matrix(self):
+        """0→-10、5→-5、9.99→-0.01、10→0、99.9→+89.9；-1/100/150/非数→None。"""
+        for dd, want in ((0, -10.0), (5, -5.0), (9.99, -0.01), (10, 0.0),
+                         (99.9, 89.9), (99.99, 89.99)):
+            with self.subTest(drawdown_pct=dd):
+                got = gap_numbers(_today(drawdown_pct=dd))["dd_gap_pp"]
+                self.assertIsNotNone(got)
+                self.assertAlmostEqual(got, want, places=6)
+        # dd < 0（收盘高于 60 日高点）与 dd >= 100（反推高点会除零）都不自洽。
+        for dd in (-1, -0.01, 100, 100.5, 150, "abc", None, float("nan"),
+                   float("inf"), True):
+            with self.subTest(drawdown_pct=dd):
+                self.assertIsNone(gap_numbers(_today(drawdown_pct=dd))["dd_gap_pp"])
+
+    def test_dd_gap_does_not_need_close(self):
+        """close 缺失时 dd_gap_pp 仍给数 —— 口径只依赖 drawdown_pct。
+
+        与文字接口刻意不同的一处：`_drawdown_condition()` 要反推 60 日高点，
+        缺 close 只能写「数据缺失」；这里只是 dd - 10，不需要 close，时间序列
+        不该因为少一个收盘价就整段断掉。这也是与 `resume_conditions()` 唯一的
+        已知「同 dict 不同 None 判断」的地方。
+        """
+        got = gap_numbers({"drawdown_pct": 15.86})
+        self.assertAlmostEqual(got["dd_gap_pp"], 5.86, places=6)
+        self.assertIsNone(got["ma_gap_pct"])
+
+    def test_non_dict_input_gives_three_nones(self):
+        """非 dict：三个键都在、全是 None（形状不随输入变）。"""
+        for bad in (None, "防御", [], 42, 3.14, ({"close": 1.0},)):
+            with self.subTest(regime=bad):
+                got = gap_numbers(bad)
+                self.assertEqual(list(got), self.KEYS)
+                self.assertEqual(got, {"ma_gap_pct": None, "dd_gap_pp": None,
+                                       "breadth_gap_pp": None})
+
+    def test_huge_int_does_not_raise(self):
+        """10**400 转 float 会抛 OverflowError：必须降级成 None，不能冒出去。"""
+        got = gap_numbers(_today(close=10 ** 400, ma20=10 ** 400,
+                                 drawdown_pct=10 ** 400,
+                                 breadth=10 ** 400))
+        self.assertEqual(got, {"ma_gap_pct": None, "dd_gap_pp": None,
+                               "breadth_gap_pp": None})
+
+    def test_no_shared_state_between_calls(self):
+        """每次返回新的 dict：改上一次的结果不影响下一次调用。"""
+        first = gap_numbers(_today())
+        first["ma_gap_pct"] = 999.0
+        self.assertAlmostEqual(gap_numbers(_today())["ma_gap_pct"], 1.8745,
+                               places=3)
+
+    def test_does_not_mutate_input(self):
+        """只读：调用前后 regime dict 逐键相等、键数不变。"""
+        regime = _today()
+        before = dict(regime)
+        gap_numbers(regime)
+        self.assertEqual(regime, before)
+        self.assertEqual(len(regime), len(before))
+
+    def test_numbers_agree_with_text_gaps(self):
+        """数值接口与文字短标签同源：同一个 dict 不允许两套口径。"""
+        regime = _today(drawdown_pct=25.0, breadth=0.10)
+        line = resume_conditions(regime)["line"]
+        nums = gap_numbers(regime)
+        self.assertIn(f"均线 {nums['ma_gap_pct']:+.2f}%", line)
+        self.assertEqual(nums["breadth_gap_pp"], 10.0)
+        self.assertIn("宽度 10pp", line)
+
+    def test_gap_numbers_does_not_change_resume_conditions_output(self):
+        """回归：先取文字结论 → 反复调 `gap_numbers` → 文字逐字节不变。"""
+        regime = _today()
+        before = resume_conditions(regime)
+        for _ in range(3):
+            gap_numbers(regime)
+            gap_numbers(_fits(breadth=1.2))
+        after = resume_conditions(regime)
+
+        self.assertEqual(before, after)
+        self.assertEqual(after["line"], "离买入还差：均线 +1.87%、回撤 +6.96%")
+        self.assertEqual(
+            [c["detail"] for c in after["conditions"]],
+            ["收盘 3976.46，需站上 4051.00（+1.87%）",
+             "回撤 15.86%，需低于 10%：收盘 ≥4253.40（+6.96%）"
+             "或 60 日高点回落到 ≤4418.29",
+             "市场宽度未知（不阻断）"])
+        self.assertEqual([c["key"] for c in after["conditions"]],
+                         ["ma", "drawdown", "breadth"])
+        self.assertEqual([c["ok"] for c in after["conditions"]],
+                         [False, False, True])
 
 
 if __name__ == "__main__":

@@ -1872,6 +1872,51 @@ def _equity_maturity_line(window: int = 60) -> str:
 
 
 SHADOW_HISTORY_PATH = "data/shadow_history.jsonl"
+# 「离买入还差」的时间序列：一天一行，用来回答「缺口在收窄还是扩大」。
+# 与影子历史分开两个文件：一个记录**能不能买**的距阈值距离，一个记录**买了会怎样**。
+GAP_HISTORY_PATH = "data/regime_gap_history.jsonl"
+
+
+def _today_regime() -> dict:
+    """当前大盘档位（拿不到就给空 dict，绝不抛）。"""
+    try:
+        from backend.engine import market_regime
+
+        data = market_regime.get_regime()
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:          # noqa: BLE001 - 档位拿不到只是少一行留痕
+        logger.debug("[日报] 读取大盘档位失败: %s: %s", type(exc).__name__, exc)
+        return {}
+
+
+def _gap_history_append(regime=None) -> int:
+    """把今天的「离买入还差」追加到 :data:`GAP_HISTORY_PATH`，返回新写入条数。
+
+    动机：日报里那一行是**快照**，明天就被覆盖。没有序列就回答不了「缺口在
+    收窄还是在扩大」「防御档一般持续几天」，也就没资格谈「提前一天知道有没有
+    价值」。留痕与正文完全解耦：失败静默、成功也不往日报里加任何字符。
+
+    `regime` 为 None 时自己去取（同一份 dict 能复用就不要读两次，行情源冷启动
+    一次要几秒）。
+    """
+    try:
+        from backend.engine import regime_gap_history as history
+
+        build = getattr(history, "gap_record", None)
+        append = getattr(history, "append_history", None)
+        if not callable(build) or not callable(append):
+            return 0
+        target = _today_regime() if regime is None else regime
+        if not isinstance(target, dict) or not target:
+            return 0
+        record = build(target)
+        if not isinstance(record, dict) or not record:
+            return 0
+        return int(append(GAP_HISTORY_PATH, [record]) or 0)
+    except Exception as exc:          # noqa: BLE001 - 留痕失败只是少一条历史
+        logger.debug("[日报] 离买入留痕写入失败，跳过: %s: %s",
+                     type(exc).__name__, exc)
+        return 0
 
 
 def _shadow_history_append(reports=None) -> int:
@@ -2189,6 +2234,12 @@ def _job_daily_report(ctx):
         # 数据缺口也是 partial：日线/指标没到齐，选股与复盘用的就是旧数
         status = "partial"
 
+    # 档位只取一次：日报的「离买入还差」与留痕用的是同一份快照，否则两处可能
+    # 在行情源刚刷新时显出不一致的数字。
+    regime_now = _today_regime()
+    resume_line = _resume_line_for_report(regime=regime_now or None)
+    _gap_history_append(regime_now)
+
     report_text = _daily_report_text(today, trading_day, by_job,
                                      missing, failed, news_text,
                                      budget_text, exec_stats,
@@ -2196,7 +2247,7 @@ def _job_daily_report(ctx):
                                      shadow_line=_shadow_line_for_report(),
                                      maturity_line=_equity_maturity_line(),
                                      no_trade_line=_no_trade_line_for_report(today),
-                                     resume_line=_resume_line_for_report())
+                                     resume_line=resume_line)
 
     return JobResult(
         status=status,
