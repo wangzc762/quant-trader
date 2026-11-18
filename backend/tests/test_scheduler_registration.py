@@ -247,6 +247,14 @@ class PausedJobTest(unittest.TestCase):
     也避免暂停被无声移除。
     """
 
+    def setUp(self):
+        # 这里的断言依赖「任务已注册」：`_gate_for()` 读的是 Job 上的门，
+        # 注册表空着就会返回 None。以前靠同批次更早的测试顺手注册，
+        # 单独跑本类时 `test_gate_does_not_leak_into_other_jobs` 会假红。
+        from backend import job_defs
+
+        job_defs.register_all()
+
     def tearDown(self):
         os.environ.pop("SCHEDULER_ENABLE_PAUSED_JOBS", None)
 
