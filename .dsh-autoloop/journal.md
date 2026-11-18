@@ -13259,3 +13259,9 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
 ### 29.5 下一轮优先级
 
 ①明天 08:45 之后核对两件事：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）与 07:50 台账是否真的多了行；②`PausedJobTest` 的顺序依赖改成 `setUp` 里显式 `register_all()`；③`restart_check` 做成每日看门狗（rc=3 时写进日报告警）；④周报加「推荐 vs 篮子」对比。
+
+### 29.6 顺手修掉顺序依赖
+
+`backend/tests/test_scheduler_registration.py` 的 `PausedJobTest` 里，`_gate_for("chip_monthly_check")` 断言依赖「任务已注册」，而注册是别的测试顺手做的 —— 单独跑本类会假红（本机 2 例失败，容器按字母序先注册所以一直绿）。
+
+修法：`PausedJobTest.setUp()` 里显式 `job_defs.register_all()`（该函数本就幂等）。验证：本机单跑该模块 `Ran 35 tests / OK`；容器单跑同样 **35 例 OK（0.955s）**；提交 `9f5d3af`。
