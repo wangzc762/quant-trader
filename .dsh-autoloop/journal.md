@@ -11443,3 +11443,41 @@ cost_per_trade_median=10.38   cost_rate_median=1.08%   gross_win_rate=44.44%
 2. 归因数据（`deep_attribution`）等「下个交易日 + n≥5」。
 3. 深度额度 A/B/C 仍待用户定。
 4. 长期挂在待办、但不再重复做：止损/止盈宽度、按档位/波动率改仓位、最小单笔金额、排序变体。
+
+## 第 3 轮 test（2026-11-18 08:58）—— 6436 绿；两个工具的真机端到端
+
+### 3.1 容器全量（HEAD `535ca6f`，生产容器）
+```
+Ran 6436 tests in 194.853s
+OK (skipped=24)
+rc=0            # ^(FAIL|ERROR): 0
+```
+比上轮 6402 多 **34** 例（`test_cost_ledger` 25 + `test_backtest_bands_report` 9）。零红灯。
+
+### 3.2 `cost_ledger` 真机
+| 检查 | 结果 |
+|---|---|
+| `--orders r25_base_orders.jsonl --json` 连跑两次 | 正文**逐字节相同**（2,995 字节） |
+| `--json` 结构 | `by_hold / by_notional / stats / summary` |
+| `summary` | `n=432 gross=8857.52 cost=4450.62 net=4406.90 cost_share=0.5025` |
+| 另一份订单（`r25_ivol_orders.jsonl`） | `rc=0`（不是只对一份文件有效） |
+| 不存在的文件 | `rc=2`（不吞错） |
+
+### 3.3 `bands_report` 的 `cost%` 真机
+`--base r25_base.jsonl --band r2_nostop_45.jsonl --json`：
+```
+band row: {ret -0.2169, dd 7.5056, calmar -0.03, cost 146.37,
+           cost_pct 2.61, cost_share 1.0906, diff -1.9653, win 0.3556}
+```
+`cost_share = 1.0906` 与表格里的 `109.06%` 一致；`cost_pct` 是新增的「成本占初始资金百分比」均值（2.61%）。
+JSON 顶层键是 `{"base", "bands"}`（`bands` 是数组）—— 第一次探针按 `rows[0]` 读成 dict 了，属我读错，不是工具问题。
+
+### 3.4 又一次「假 DIFF」，同一个坑（第二次）
+`cmp r3_ledger_a.json r3_ledger_b.json` 报 `LEDGER_DIFF`，原因还是**我给 A 文件追加了 `rc=0` 诊断行**。剥掉后逐字节相同。
+→ **纪律**：拿 `cmp` 比对「程序输出」时，绝不要把退出码写进被比对的文件；退出码单独存 `.rc` 或直接看 `$?`。
+
+### 3.5 下一轮优先级
+1. **生产侧成本账本**：把 `cost_ledger` 思路用到**真实成交**上（MySQL 账户流水），给用户「这套算法过去实际花了多少手续费」。先只读确认表结构与行数。
+2. 归因（`deep_attribution`）等「下个交易日 + n≥5」。
+3. 深度额度 A/B/C 待用户定。
+4. 挂起、不再重复：止损/止盈宽度、按档位/波动率改仓位、最小单笔金额、排序变体（都已在 45 段尺子上判负或落在噪声内）。
