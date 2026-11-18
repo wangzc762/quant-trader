@@ -1425,7 +1425,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         decision = r.get("multi_round", {}).get("decision", "暂不采用")
         executable = decision in ("优先买入", "重点观察")
         block_note = _multi_round_block_reason(r, executable)
-        if not block_note and _blocked_by_regime(r.get("instrument_type"), allow_broad):
+        if not block_note and _blocked_by_regime(_row_type(r), allow_broad,
+                                                 code=code):
             block_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
         it = {
             "rank": len(prepared) + 1, "row": r, "code": code,
@@ -2612,7 +2613,8 @@ def _attach_recommendations(df, ctx: AccountContext,
 
     口径见 AccountContext docstring 与 _allocate。资金/持仓读取失败时所有标的
     降级为不可执行（ctx.ok=False 时 can_buy 恒 False 且有明确原因）。
-    命中近期信号冲突/风控拦截的标的（can_buy 已被前置清零）不参与资金分配。
+    只有能说明原因的前置拦截（signal_conflict / 数据不足 / 防御档类型）才不参与
+    资金分配；裸的 can_buy=False 会重新评估，并在 detail["pre_stage_note"] 留痕。
     ``cap_scale`` 原样透传给 `_allocate`（None = 旧口径），由调用方按开关取数。
     """
     if df.empty:
@@ -2646,19 +2648,32 @@ def _attach_recommendations(df, ctx: AccountContext,
         detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
         raw_can_buy = row.get("can_buy")
         # 注意：np.bool_(False) is False 不成立，必须走 bool() 转换
-        pre_blocked = (raw_can_buy is not None and not bool(raw_can_buy)) \
-            or bool(detail.get("signal_conflict"))
-        regime_note = ""
-        if _blocked_by_regime(row.get("instrument_type"), regime_allow_broad):
+        # 上一阶段的 can_buy=False 不再无条件继承：能说出原因（信号冲突/数据
+        # 不足/防御档类型）的才继续拦；没有原因的重新评估，只留一条 trace。
+        # 11-10 正是「类型列读空 → 防御档误判」被当成既成事实，策略 ETF 被清零。
+        pre_blocked = False
+        allocation_note = ""
+        pre_stage_note = ""
+        if detail.get("signal_conflict"):
             pre_blocked = True
-            regime_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
+            allocation_note = "命中近期卖出信号/风控拦截，不分配资金"
+        elif raw_can_buy is not None and not bool(raw_can_buy):
+            pre_stage_note = "上一阶段已判定不可买（原因未知），本轮重新评估"
+            logger.debug("%s 上一阶段 can_buy=False 但无明确原因，重新评估", code)
+        # 候选帧的类型列叫 _itype，落库文档才叫 instrument_type；两者都缺时
+        # 再由 code 兜底识别（否则防御档会把策略 ETF 当成类型不明全部拦下）。
+        regime_blocked = _blocked_by_regime(_row_type(row), regime_allow_broad,
+                                            code=code)
+        if regime_blocked:
+            pre_blocked = True
+            if not allocation_note:
+                allocation_note = "防御档暂停新开仓（只有宽基/策略 ETF 可买）"
         # 数据不足（K 线不够等）：上游给的 0.5 只是中性占位，不是评估结论。
         # 本轮先清零资金与名额，并把原因（含 data_gap）原样带出去；这不同于
         # 风控拦截，不能复用「命中近期卖出信号/风控拦截」那套文案。
         qbot_evaluable = _qbot_evaluable_value(row.get("qbot_evaluable"))
-        data_gap = row.get("data_gap")
-        allocation_note = regime_note
-        if not qbot_evaluable:
+        data_gap = _data_gap_value(row.get("data_gap"))
+        if not qbot_evaluable or data_gap:
             pre_blocked = True
             allocation_note = _qbot_unevaluable_note(data_gap)
         prepared.append({
@@ -2666,8 +2681,8 @@ def _attach_recommendations(df, ctx: AccountContext,
             "score_norm": score_norm, "price": price,
             "lot_amount": lot_amount, "lot_size": lot_size,
             "quantity": 0, "_is_held": bool(held), "_pre_blocked": pre_blocked,
-            "_regime_blocked": bool(regime_note),
-            "_qbot_unevaluable": not qbot_evaluable,
+            "_regime_blocked": regime_blocked,
+            "_qbot_unevaluable": not qbot_evaluable or bool(data_gap),
             "qbot_evaluable": qbot_evaluable,
             "data_gap": data_gap,
             "held_mv": float(held.get("market_value") or 0) if held else 0.0,
@@ -2705,10 +2720,6 @@ def _attach_recommendations(df, ctx: AccountContext,
                 note = f"{note}；账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
         elif not ctx_ok:
             note = f"账户数据读取失败（{ctx.error}），本轮不给出可执行建议"
-        elif item["_pre_blocked"]:
-            note = ("防御档暂停新开仓（只有宽基/策略 ETF 可买）"
-                    if item.get("_regime_blocked")
-                    else "命中近期卖出信号/风控拦截，不分配资金")
 
         money_rule = _money_rule_text(total_assets, available_cash, deploy_cash_pct,
                                       max_position_pct, max_stocks, lot_size,
@@ -2727,6 +2738,8 @@ def _attach_recommendations(df, ctx: AccountContext,
             }
             old_detail["qbot_evaluable"] = item["qbot_evaluable"]
             old_detail["data_gap"] = item.get("data_gap")
+            if pre_stage_note:
+                old_detail["pre_stage_note"] = pre_stage_note
             row = row.copy()
             row["recommend_amount"] = 0.0
             row["recommend_quantity"] = 0
@@ -2785,6 +2798,9 @@ def _attach_recommendations(df, ctx: AccountContext,
                 "held_count": held_count,
             },
         }
+        if pre_stage_note:
+            # 上一阶段判过不可买、本轮又没有明确拦截原因：留痕，便于回溯。
+            detail["pre_stage_note"] = pre_stage_note
 
         row = row.copy()
         row["recommend_amount"] = recommend_amount
@@ -4026,16 +4042,59 @@ def _etf_theme(name: str) -> str:
     return plain[:4] or raw[:4]
 
 
-def _blocked_by_regime(itype: str, allow_buy_broad: bool) -> bool:
+_MISSING_TYPE_TEXTS = frozenset(("", "nan", "none", "null", "<na>", "nat", "n/a"))
+
+
+def _clean_type(value) -> str:
+    """标的类型统一成小写字符串；缺失（None/NaN/空）一律返回空串。
+
+    NaN 不能直接 `str()` 后参与判断：`str(float("nan")) == "nan"` 会被当成一种
+    未知类型，正是 11-10 防御档把策略 ETF 误判成「类型不明」的触发方式之一。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip().lower()
+    return "" if text in _MISSING_TYPE_TEXTS else text
+
+
+def _row_type(row) -> str:
+    """取候选行类型：候选帧用 `_itype`，落库文档用 `instrument_type`。
+
+    候选帧只有 `_itype`（建帧时写入），`instrument_type` 只在落库文档里；分配
+    阶段直接读 `instrument_type` 会恒为空，防御档于是把策略 ETF 全部拦下。
+    """
+    try:
+        getter = row.get
+    except AttributeError:
+        return ""
+    for key in ("_itype", "instrument_type"):
+        itype = _clean_type(getter(key))
+        if itype:
+            return itype
+    return ""
+
+
+def _blocked_by_regime(itype: str, allow_buy_broad: bool,
+                       code: str | None = None) -> bool:
     """防御档会不会把这一类标的拦在门外。
 
     风控 `risk._check_market_regime` 的口径：防御档只放行宽基/策略型 ETF，
     个股与行业主题 ETF 一律「暂停新开仓」。选股侧先把这条算出来，
     页面上的「N 只可买」才不会把注定买不了的也算进去。
+
+    `code` 可选：类型缺失时（候选帧只有代码、上游没填类型）用代码识别宽基/
+    策略 ETF；仍然认不出才按拦处理——宁可少买，也不误放行。
     """
     if not allow_buy_broad:
         return False
-    return str(itype or "") not in ("etf_broad", "etf_strategy")
+    itype = _clean_type(itype)
+    if not itype and code is not None:
+        try:
+            itype = _clean_type(_classify_etf(_norm_code(code)))
+        except Exception as e:  # 识别失败按缺失处理，最终仍会保守拦下
+            logger.debug("防御档按代码识别 ETF 类型失败（按拦处理）: %s", e)
+            itype = ""
+    return itype not in _DEFENSE_ETF_TYPES
 
 
 def _amount_breakdown(rows) -> tuple[float, float, float]:
