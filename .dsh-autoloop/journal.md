@@ -13760,3 +13760,66 @@ bars, screening, account, regime, budget, warnings, no_trade_reason, resume
 2. 用户决策 `score` vs `lowvol` 仍未定 —— 这是唯一还开着的**策略**分叉；
 3. 若哪天把 8 个老文件真修了，记得同步删基线条目（`test_baseline_is_not_stale` 会提醒）；
 4. 可考虑把「守卫类测试不许把自身算进样本」写进 HANDOFF 的开发须知。
+
+## 第 39 轮 test（2026-11-18 晚）：容器 11 项验收 + 守卫实战演练 + 一个「预留饿死深析」的发现
+
+### 39.1 容器侧验收（`r39_verify.py`）
+
+```
+PASS module_test_report_bypass_guard   Ran 6 tests / OK
+PASS module_test_audit_contract        Ran 6 tests / OK
+PASS module_test_audit_production      Ran 56 tests / OK
+PASS module_test_audit_track           Ran 29 tests / OK
+PASS cfg_deep_skip_gate                True
+PASS cfg_pct_of_nav_unset              None
+PASS ledger_exists                     /app/data/recommendation_track.jsonl
+PASS ledger_rows                       4440
+PASS job_registered                    recommendation_track
+PASS job_schedule                      07:50 交易日
+PASS rebuild_registered                recommendation_rebuild 周六 09:10
+0 failure(s)
+```
+
+容器全量此前已在同一代码点（`9ce05e2`）验过：`Ran 7539 / OK / rc=0`；HEAD 现为文档提交 `4c241f2`，代码未变。
+
+### 39.2 守卫实战演练（不是单测，是真删一行）
+
+`.dsh-autoloop/tmp/r39_guard_drill.py`：把 `backend/tests/test_job_defs_shadow.py` 里那条 `patch.object(job_defs, "_track_line_for_report", ...)` 真删掉 → 跑守卫 → 恢复。
+
+```
+drill rc=1 mentions_file=True names_bypass=True
+AssertionError: ... test_job_defs_shadow.py: 新增未打桩 ['_track_line_for_report']
+Runner: Ran 6 tests in 0.214s / FAILED (failures=1)
+restored rc=0 ok=True
+```
+
+这正是第 36 轮真红过的那个场景，现在**改一行就红、还原就绿**，且失败信息直接点名文件与旁路。
+
+### 39.3 发现：自适应预留把深度分析永久关掉了（预期是「一天一次」）
+
+```
+limits:  {"token_limit": 600000, "call_limit": 0}
+spend:   {"tokens": 1623820, "calls": 5, "cost": 7.99}
+p90:     629411  → adaptive_reserve: 629411
+runs_left(adaptive):  0     ← 此刻之下的关键是：**即使此刻花 0 元也是 0**
+allow(now): {"allow": false, "reason": "token_budget_exhausted"}
+```
+
+`_resolve_deep_reserve()` 的 docstring 写着：
+
+> 注意上限不在函数里做：若 p90 本身就超过日限额，说明「一天只够一次深析」是事实，应当如实拦下来并让日志说清楚，而不是偷偷把预留压回限额以下。
+
+意图是「一天最多一次」，但 `runs_left = (limit - spend) // reserve = 600000 // 629411 = 0` —— **实际是零次，而且是永久零次**：每天 00:00 spend 归零后，整除仍然是 0。深度分析这个功能从明天起会静默地一次也不跑，日志里只会写「预算不足」。
+
+这不是「省钱」，是「把功能关掉但不承认」。两个后果：①深析的归因样本（第 33 轮起才加 `code` 字段）永远攒不到；②`deep_skip_when_no_executable` 这条护栏从此没有被真实执行检验的机会。
+
+**修法（下一轮做，本轮不改行为）**：在 `_resolve_deep_reserve()` 里把预留夹到 `min(p90, limits["token_limit"])`。零花费时 `600000 // 600000 = 1`，正好对上 docstring 的意图：**一天一次**，成本约 1.4 元/天（一次深析 ≈0.9–1.4 元）。同时日志措辞要改：从「预算不足」改成「按历史 p90 只够一次/零次」。
+
+为什么不在 test 相位直接改：这会**开启真实花钱的调用**，属于行为变更，应当按项目纪律（先预登记、过容器全量、可回滚）在 optimize 相位做。
+
+### 39.4 下一轮优先级
+
+1. **预留上限**（上面 39.3）：夹到 `min(p90, limit)`，预登记「零花费时 runs_left == 1」「一次调用后 exhausting」「容器全量 ≥7539」；
+2. 明天 08:45 后核对三项（护栏实际效果、07:50 台账首跑、周报 `## 11` 落盘）；
+3. 用户决策 `score` vs `lowvol` 仍未定；
+4. 一个观察：`spend_today()` 读到的今日 5 次调用发生在 12:34 重启**之前**（08:52 那批），明天才能看到新代码的真实行为。

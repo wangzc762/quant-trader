@@ -4379,3 +4379,11 @@ AssertionError: 6 != 5
 1. 明天 08:45 后三项核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘；
 2. 用户决策 `score` vs `lowvol`（回撤 7.54pp vs 5.04pp）仍未定，是唯一开着的策略分叉；
 3. 若修掉老文件，记得同步删基线条目。
+
+### §105 第 39 轮 test：守卫的实战演练 + 一个「预留饿死深析」的发现
+
+- **容器 11 项验收全 PASS**：两个新测试模块在容器里 6+6 例绿、`audit_production` 56 例、`audit_track` 29 例；`deep_skip_when_no_executable=True`、`deep_budget_pct_of_nav=None`；台账 4440 行；`recommendation_track` 07:50 / `recommendation_rebuild` 周六 09:10 均已注册。
+- **守卫实战演练**：真删掉 `test_job_defs_shadow.py` 里那条 `_track_line_for_report` 打桩 → 守卫报 `test_job_defs_shadow.py: 新增未打桩 ['_track_line_for_report']`、`FAILED (failures=1)`；还原 → `OK`。第 36 轮那次真红现在可复现、可点名。
+- **发现（下一轮首项）**：`_resolve_deep_reserve()` 取 `max(120k, 最近 14 天 p90)`，实测 p90 = **629,411** > 日限额 **600,000** → `runs_left = 600000 // 629411 = 0`，**即使当天还一分没花也是 0**，且每天都如此 → 深度分析从此一次也不会跑。docstring 的意图是「一天只够一次、如实拦下来」，实际是「零次且永远」。
+  修法：预留夹到 `min(p90, limits["token_limit"])`，零花费时恰好 1 次（≈1.4 元/天），与 docstring 意图一致；日志措辞同步。**本轮不改**，因为这会开启真实花钱的调用，按纪律留到 optimize 相位预登记后做。
+- 容器全量仍为同一代码点的 `Ran 7539 / OK / rc=0`（HEAD 后续只有文档提交）。
