@@ -539,6 +539,59 @@ def _apply_deep_skip_gate(cfg: dict, candidate_map: dict, codes, mode: str, *,
     return skip
 
 
+def _repo_root() -> str:
+    """仓库根目录（跟踪路径的基准）。
+
+    不让 ``build_status`` 用 cwd：调度器进程的工作目录由镜像的 WORKDIR 决定，
+    而 ``docker exec -w /app`` 手动跑脚本时又是另一个 cwd —— 同一个检查在两处
+    得出不同答案最难排查。这里统一从 ``backend`` 包的位置推，永远指向代码根。
+    """
+    try:
+        import backend as _backend_pkg
+        return os.path.dirname(os.path.dirname(
+            os.path.abspath(_backend_pkg.__file__)))
+    except Exception:                 # noqa: BLE001 - 推不出来就退回 cwd
+        return "."
+
+
+def _log_build_status(mode: str) -> None:
+    """打一行「进程启动时间 vs 跟踪文件 mtime」，陈旧时升级为 WARNING。
+
+    生产代码经 bind mount 进容器，改文件**不会**重启进程：2026-11-18 发现调度器
+    已经 5 天没重启，那 5 天合并的功能（深度跳过闸门、三行日报）一行都没生效，
+    日志里也没有任何提示。容器里没有 git、没有 ps，所以用 ``/proc/<pid>`` 目录的
+    mtime 当启动时间，与关键文件的 mtime 比 —— 不依赖仓库、只读、毫秒级。
+
+    pid 取**当前进程**：这段代码跑在调度器里，它的启动时间就是服务启动时间；
+    在测试或 CLI 里则等于本进程启动时刻，不会误报。**永不抛异常**：这是一个
+    旁路提示，不能把盘前主流程带挂。
+    """
+    try:
+        from backend.engine import runtime_build
+
+        root = _repo_root()
+        # 跟踪路径必须传**绝对**路径：file_mtimes 用 target 直接做存在性检查
+        # （相对 cwd），root 只决定返回键的相对形式。只给 root 不给绝对路径，
+        # 在 cwd≠仓库根时（如 docker exec -w /tmp）会扫到 0 个文件而误判「新」。
+        paths = tuple(os.path.join(root, p)
+                      for p in runtime_build.DEFAULT_TRACKED)
+        status = runtime_build.build_status(pid=os.getpid(), paths=paths,
+                                            root=root)
+        stale = status.get("stale") or []
+        if status.get("up_to_date") is False and stale:
+            logger.warning(
+                "[%s] 进程启动于 %s，但有 %s 个文件在那之后被修改（%s）—— "
+                "新代码尚未生效，请 docker restart quant-scheduler",
+                mode, status.get("started_at"), len(stale),
+                ", ".join(stale[:3]))
+        else:
+            logger.debug("[%s] 代码版本检查：started=%s up_to_date=%s",
+                         mode, status.get("started_at"),
+                         status.get("up_to_date"))
+    except Exception as e:            # noqa: BLE001 - 旁路提示绝不拖垮主流程
+        logger.debug("[%s] 代码版本检查不可用: %s", mode, e)
+
+
 def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = False):
     """
     盘前主流程。
@@ -562,6 +615,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     from backend.config import get_watch_codes
     from backend.models import Action
 
+    _log_build_status(mode)
     cfg      = get_config()
     sim_cfg  = cfg.get("sim",  {})
     real_cfg = cfg.get("real", {})

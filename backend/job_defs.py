@@ -1725,6 +1725,50 @@ def _audit_holdings_value(holdings) -> float:
     return total
 
 
+def _repo_root() -> str:
+    """仓库根目录：跟踪路径（``backend/scheduler.py`` 等）的基准。
+
+    不从 cwd 推 —— 日报既可能在调度器进程里跑（镜像是 WORKDIR），也可能在
+    ``docker exec -w /app`` 的临时进程里跑，两处 cwd 不同会得出不同结论。
+    """
+    try:
+        import backend as _backend_pkg
+        return os.path.dirname(os.path.dirname(
+            os.path.abspath(_backend_pkg.__file__)))
+    except Exception:                 # noqa: BLE001 - 推不出来就退回 cwd
+        return "."
+
+
+def _stale_code_suffix() -> str:
+    """进程启动后代码又被改过 → 返回体检行后缀；否则空串。
+
+    生产代码通过 bind mount 进容器，改文件不会重启进程（2026-11-18 发现进程
+    已经 5 天没重启，那 5 天的改动一行都没生效）。容器里没有 git，唯一可靠的
+    信号是「文件 mtime 晚于进程启动时间」——启动时间取 ``/proc/<pid>`` 目录的
+    mtime，pid 用**当前进程**：日报就跑在调度器里，它的启动时间就是服务的启动
+    时间；在测试/CLI 里则自然等于本进程启动时刻，不会误报。
+
+    只在**确认为陈旧**时返回内容，其余（无法判断、模块缺失、异常）一律空串：
+    日报的既有断言与生产日志都按「没这回事就逐字节不变」的约定维护。
+    """
+    try:
+        from backend.engine import runtime_build
+
+        root = _repo_root()
+        # 绝对路径 + root：file_mtimes 用给定路径做存在性检查（相对 cwd），
+        # root 只负责把返回键变回相对形式。只传 root 会在 cwd≠仓库根时扫空。
+        paths = tuple(os.path.join(root, p)
+                      for p in runtime_build.DEFAULT_TRACKED)
+        status = runtime_build.build_status(pid=os.getpid(), paths=paths,
+                                            root=root)
+        stale = status.get("stale") or []
+        if status.get("up_to_date") is False and stale:
+            return f"｜代码早于进程({len(stale)})"
+    except Exception as exc:          # noqa: BLE001 - 一行提示不值得让日报失败
+        logger.debug("[日报] 代码陈旧检查不可用: %s: %s", type(exc).__name__, exc)
+    return ""
+
+
 def _audit_line_for_report(day: str, *, days: int = 7) -> str:
     """日报体检行：近 ``days`` 天可执行天数 + 持仓只数 + 可用现金。
 
@@ -1785,7 +1829,8 @@ def _audit_line_for_report(day: str, *, days: int = 7) -> str:
         affordable_only = int(stats["executable_affordability_only"])
         return (f"体检：近{window}天 可执行{executable}天"
                 f"（只看买得起{affordable_only}天）"
-                f"｜持仓{len(holdings)}只｜现金{round(cash)}元")
+                f"｜持仓{len(holdings)}只｜现金{round(cash)}元"
+                f"{_stale_code_suffix()}")
     except Exception as exc:          # noqa: BLE001 - 日报绝不因体检而挂
         logger.debug("[日报] %s 账户体检降级，跳过该行: %s: %s",
                      day, type(exc).__name__, exc)
