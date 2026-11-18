@@ -11747,3 +11747,70 @@ load: 1 skipped: 0
 3. `regime_gap_report` 与 `format_history` 各有一套渲染 → 抽公共格式化，避免趋势文案
    改一处忘一处。
 4. 额度 A/B/C（600k / 3M / 3M+2 次深析）仍待用户定。
+
+## 第 9 轮 test（2026-11-18）：留痕的 23 项端到端检查，抓到「日期跟着进程 TZ 走」
+
+### 9.1 一句话
+
+第 8 轮的实现本身没问题，但**留痕的 `day` 用的是 `date.today()`（进程本地时区）**，
+而日报日期用的是北京时间。容器今天恰好是 CST 所以看不出来；一旦有人把容器 `TZ`
+设成 `UTC`，00:00–08:00（北京）这段跑日报就会写成前一天，而 `append_history` 是按
+`day` 去重的 —— 两天的记录会互相覆盖不了，报表还会把「同一档位」读成「持续两天」。
+
+### 9.2 修法与证据
+
+- `backend/engine/regime_gap_history.py`：`SHANGHAI = timezone(timedelta(hours=8))`，
+  `_today()` 改成 `datetime.now(SHANGHAI).date().isoformat()`；模块头部写明为什么不用
+  `date.today()`（与 `job_defs`/`scheduler`/`retention` 同一口径）。
+- 新用例 `test_day_is_beijing_not_process_timezone`：把 `gh.datetime` 冻在
+  `2026-11-17T16:30Z`（= 北京 2026-11-18 00:30），断言 `_today()` 与
+  `gap_record()["day"]` 都是 `2026-11-18`。
+- `backend/tests/test_regime_gap_history.py` 65 例 OK（原 64 + 1）。
+
+### 9.3 端到端 23 项（生产容器，全 PASS）
+
+```
+PASS twice_same_text | 507 vs 507 bytes
+PASS second_run_adds_no_row | before=1 after=1
+PASS resume_line_once
+PASS day_matches_report_date | report=2026-11-18 history_day=2026-11-18
+PASS write_failure_keeps_text | 507 vs 507 bytes        # 把路径指向目录，append 必抛
+PASS load_sorts_by_day | 2026-11-16,2026-11-17,2026-11-18,2026-11-19,2026-11-20
+PASS load_skipped_zero | 0
+PASS trend_mentions_narrowing | 近 3 行：回撤缺口 4.10 → 2.00 → -1.00（收窄 5.10pp）
+PASS format_width_le_100 | 53
+PASS report_rc0 | 0
+PASS report_deterministic | 462 bytes
+PASS report_counts | 防御 4 天 / 可买 1 天
+PASS report_transition
+PASS json_rows | 5
+PASS json_transition | 2026-11-16 防御 → 2026-11-20 可以买（间隔 4 行）
+PASS json_keys
+PASS no_bom / ends_with_newline / one_line / keys_ordered / no_null_day
+PASS append_new_day | 1
+PASS append_same_day_zero | 0
+```
+
+容器全量：`Ran 6661 tests in 184.459s / OK (skipped=24)`、`^(FAIL|ERROR):` 0。
+
+### 9.4 一处需要记住的语义
+
+`last_transition.from_day` 是**最近一段防御的起始日**，不是「转档前一天」。
+上面的例子：11-16 起防御、11-19 是最后一天防御、11-20 转可买，输出
+`2026-11-16 防御 → 2026-11-20 可以买（间隔 4 行）` —— 句子读作「防御从 16 号开始，
+持续 4 行后转为可买」，与「间隔」一词自洽。若以后想要「转档发生在 19 号晚上」这种
+写法，是另一列（`last_defense_day`），不是改这一列的含义。
+
+### 9.5 一个操作坑
+
+`ssh host 'docker exec … > /app/data/x.txt'` 的重定向发生在**宿主机**上，宿主机没有
+`/app` 目录 → `No such file or directory`。重定向必须进容器：
+`docker exec … sh -c '… > /app/data/x.txt'`，或写成远端脚本再 `sh` 执行。
+
+### 9.6 下一轮优先级
+
+1. 留痕已有 2 天（11-17 的日报没留痕，从 11-18 开始），继续攒；两周后再算
+   「防御档平均持续几天」。
+2. `breadth` 长期 `null`：要么接宽度数据源，要么在报表页脚明说「这一条永远未知」。
+3. `regime_gap_report` 与 `format_history` 两套渲染抽公共函数（趋势文案改一处忘一处的风险）。
+4. 深析额度 A/B/C 仍待用户定。
