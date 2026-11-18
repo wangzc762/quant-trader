@@ -238,7 +238,9 @@ class AuditNoTradeReasonBuildReportTest(unittest.TestCase):
         report = m.build_report(**_green_kwargs())
         keys = list(report)
         self.assertEqual(keys[:len(_OLD_REPORT_KEYS)], _OLD_REPORT_KEYS)
-        self.assertEqual(keys[len(_OLD_REPORT_KEYS):], ["no_trade_reason"])
+        # 追加账本：每加一个键就在这里记一笔（顺序即契约）。`resume` 是第 5 轮
+        # 加的「离买入还差」视图，排在 `no_trade_reason` 之后。
+        self.assertEqual(keys[len(_OLD_REPORT_KEYS):], ["no_trade_reason", "resume"])
         self.assertIsInstance(report["no_trade_reason"], str)
 
     def test_green_report_needs_no_explanation(self):
