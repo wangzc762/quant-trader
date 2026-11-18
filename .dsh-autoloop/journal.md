@@ -11691,3 +11691,59 @@ data/shadow_history.jsonl exists=True size=580   cwd=/app  data 目录可写
 - 不做「提前一天预测转档」（没有历史序列就没有样本，等两周数据）。
 - 不改 `market_regime` 的判定或阈值。
 - 不把宽度补上（需要外部宽度快照，另开一轮）。
+
+## 第 8 轮 optimize（2026-11-18）：把「离买入还差」变成一条能看趋势的序列
+
+### 8.1 一句话
+
+日报里那句「离买入还差：均线 +1.87%、回撤 +6.96%」每天覆盖一次，等于没有记忆；
+本轮把它落成 `data/regime_gap_history.jsonl`（一天一行、14 个键），并给了能读历史的
+`backend/scripts/regime_gap_report.py`。日报正文**一个字符都没变**。
+
+### 8.2 交付物（四个文件 + 一个接线）
+
+| 文件 | 内容 |
+|---|---|
+| `backend/engine/regime_gap.py` | 新增 `gap_numbers(regime) -> {ma_gap_pct, dd_gap_pp, breadth_gap_pp}`（带符号、缺失给 `None`）；`_num()` 补 `OverflowError`（`float(10**400)` 曾让 `resume_conditions` 抛异常） |
+| `backend/engine/regime_gap_history.py` | `RECORD_KEYS`、`gap_record()`、`append_history()`（按天去重、批内去重、原子追加）、`load_history()`（同天最后一行胜、坏行计数）、`format_history()`（≤100 列表格 + 趋势句） |
+| `backend/scripts/regime_gap_report.py` | CLI `--path/--days/--json`；输出「防御 N 天 / 可买 M 天」「最近转档」「趋势」；缺文件 rc=1、参数错 rc=2 |
+| `backend/job_defs.py` | `GAP_HISTORY_PATH`、`_today_regime()`、`_gap_history_append()`；`_job_daily_report` 里档位只取一次（resume 行与留痕同源） |
+| 测试 | `test_regime_gap.py` 62、`test_regime_gap_history.py` 64、`test_regime_gap_report.py` 59、`test_job_defs_gap_history.py` 21 |
+
+### 8.3 真机验证（生产容器 `quant-scheduler`，只读接口 + 新建一个 JSONL）
+
+```
+path: /app/data/regime_gap_history.jsonl
+first: 1 second: 0                     # 同一天写两次，第二次 0 行
+row: {"day": "2026-11-18", "regime_date": "2026-11-17", "regime": "防御",
+      "allow_buy": false, "blocked": true, "degraded": false, "source": "库存",
+      "ma_gap_pct": 1.8745, "dd_gap_pp": 5.86, "breadth_gap_pp": null,
+      "ma_ok": false, "dd_ok": false, "breadth_ok": true,
+      "line": "离买入还差：均线 +1.87%、回撤 +6.96%"}
+load: 1 skipped: 0
+```
+
+`regime_gap_report` 与日报正文（10 行，留痕行恰好在第 8 行）都按预期；容器全量
+`Ran 6660 tests in 191.549s / OK (skipped=24)`、`^(FAIL|ERROR):` 计数 0。
+
+### 8.4 三个坑
+
+1. **PowerShell 改写 .py 会把中文读坏**：`Get-Content -Raw` 在 PS 5.1 默认按 ANSI 解码
+   UTF-8，再 `Set-Content -Encoding utf8` 写回就成了乱码（`SyntaxError: invalid
+   non-printable character U+E18F`）。改仓库里的 .py 只用 `edit`/`write` 工具。
+2. **跨模块 TestCase 重名会被套件守卫抓住**：我新建的 `_Base` 与 `test_preflight_bars.py`
+   的 `_Base` 重名 → `test_testcase_class_names_are_unique` 红。命名一律带模块前缀
+   （改成 `_GapHistoryBase`）。
+3. **`_num` 只挡 `TypeError/ValueError`**：`float(10**400)` 抛 `OverflowError`，而
+   「解释器绝不抛」是 `regime_gap` 的立身之本（它喂日报和留痕）。已补第三个异常类型，
+   并加用例钉住。
+
+### 8.5 下一轮优先级
+
+1. **留痕攒够 2 周后回答真问题**：防御档一般持续几天？缺口收窄到转档通常几天？
+   （现在只有 1 行，任何统计都是噪声。）
+2. 宽度缺口长期 `null`（`breadth` 无快照）→ 要么接一个宽度数据源，要么在报表里明说
+   「宽度三条件里这一条永远未知」。
+3. `regime_gap_report` 与 `format_history` 各有一套渲染 → 抽公共格式化，避免趋势文案
+   改一处忘一处。
+4. 额度 A/B/C（600k / 3M / 3M+2 次深析）仍待用户定。

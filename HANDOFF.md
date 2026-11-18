@@ -3849,3 +3849,44 @@ line=离买入还差：均线 +1.87%、回撤 +6.96%
 1. 把这一行每天落盘（`regime_gap_history.jsonl`），才能看「恢复速度」，而不是只有今天的快照。
 2. 档位从防御转中性那天，用历史对比「提前 1 天 vs 当天」的差别 —— 如果提前没有收益，这一行就只是解释，不是信号。
 3. `deep_attribution` 样本攒够 5 天后算 1/5/20 日超额。
+
+## §93. 「离买入还差」时间序列（2026-11-18）
+
+**93.1 一句话**：日报里「离买入还差」那句话现在每天落一行到
+`data/regime_gap_history.jsonl`，`python -m backend.scripts.regime_gap_report`
+可以看趋势；日报正文逐字节不变。
+
+**93.2 改了什么**
+
+- `backend/engine/regime_gap.py`：新增 `gap_numbers(regime)`，返回
+  `{"ma_gap_pct": float|None, "dd_gap_pp": float|None, "breadth_gap_pp": float|None}`；
+  正 = 还差多少，负 = 已超出多少；缺失一律 `None`（0 代表「正好卡在阈值」）。
+  `_num()` 增加 `OverflowError`，`resume_conditions()` 不再被 `10**400` 打断。
+- `backend/engine/regime_gap_history.py`：`RECORD_KEYS`（14 键）、`gap_record(regime, *,
+  day=None)`、`append_history(path, records) -> int`（按天去重、坏行跳过、一次追加写）、
+  `load_history(path, *, limit=None) -> (rows, skipped)`、`format_history(rows) -> str`。
+- `backend/scripts/regime_gap_report.py`：`--path/--days/--json`；文本含「防御 N 天 /
+  可买 M 天」「最近转档」「趋势」；空文件「暂无留痕」；缺文件 rc=1、参数错 rc=2。
+- `backend/job_defs.py`：`GAP_HISTORY_PATH`、`_today_regime()`、`_gap_history_append()`；
+  `_job_daily_report` 只取一次档位，resume 行与留痕共用同一份 dict。
+
+**93.3 实测数字**
+
+- 真机首写 1 行、同日再跑 0 行；行内容 `ma_gap_pct 1.8745 / dd_gap_pp 5.86 /
+  breadth_gap_pp null`，`line` 与日报完全一致。
+- 报表：`防御 1 天 / 可买 0 天`、`样本不足（1 行）`。
+- 容器全量 `Ran 6660 tests / OK (skipped=24)`，`^(FAIL|ERROR):` 0。
+
+**93.4 三个坑**
+
+1. PS 5.1 的 `Get-Content -Raw` 按 ANSI 读 UTF-8 → `Set-Content` 写回即乱码；改 .py
+   只能用 `edit`/`write`。
+2. 跨模块 TestCase 基类重名会踩 `test_testcase_class_names_are_unique`。
+3. `bool` 是 `int` 子类、`10**400` 抛 `OverflowError` —— 数值入口要把这两类都挡掉。
+
+**93.5 未做 / 下一步**
+
+- 序列只有 1 行，任何「防御档平均持续几天」的统计都是噪声，攒两周再算。
+- `breadth` 无快照 → 宽度缺口长期 `null`，要么接数据源，要么在报表里明说。
+- `regime_gap_report` 与 `format_history` 的渲染可抽公共函数。
+- 深析额度 A/B/C 仍待用户选择。
