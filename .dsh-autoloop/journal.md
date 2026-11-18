@@ -12197,3 +12197,57 @@ mock.patch.object(job_defs, "_burn_rate_info", return_value=None),
   2. `_burn_rate_info()` 的两次查询做按日缓存（若页面/接口开始调用）。
   3. 深析额度 A/B/C 待用户决定。
   4. sim 模式接线（低优先级，生产只跑 real）。
+
+### 16.1 诊断：生产进程已经 5 天没重启，改的代码全是「纸面生效」
+
+只读探针（容器内）：`docker inspect` 给出 `StartedAt=2026-11-13T05:00:23Z`，PID 1 =
+`python -m backend.scheduler_service`；而 `/app/backend/scheduler.py`、`job_defs.py` 的
+mtime 已是 `2026-11-18 11:55:58`，`engine/deep_gate.py` 是 `2026-11-17 16:59:53`。
+容器里没有 git、也没有 `/app/.git`，所以**没有任何机制会提醒「你改的行没在跑」**。
+
+对照提交时间：`_apply_deep_skip_gate` 与 `deep_skip_when_no_executable` 首次出现在
+`c792f72`（**2026-11-17 16:59**）—— 比容器启动晚 4 天。证据链：
+
+| 检查 | 读数 |
+|---|---|
+| `/proc/1` 里有没有 `deep_gate`（新版才 import） | `0` |
+| 96 小时日志里有「闸门：已关 / 离买入还差 / 成本≈」 | **一条都没有** |
+| 今天（11-18）08:52 的预算日志 | `今日已用 0 token / 0 次，限额 600000，单只预留 120000` |
+| 同日降级告警 | 10 只 `token_budget_exhausted 降级为快速分析` |
+
+最后一行是关键：`600000 / 120000 = 5`，所以每天恰好跑 **5 次深度分析**、其余降级 ——
+与 `token_usage` 里逐日 `deep_signal=5` 完全吻合（11-03 起每天如此，单日 7.3–11.2 元）。
+
+### 16.2 这件事为什么最值得做
+
+1. **护栏空转**：`deep_skip_when_no_executable=true` 只在 Mongo 里，进程里根本没有那段代码
+   → 防御档 + 空仓 + 0 成交的日子里，每天照样烧 ≈7 元做 5 次深度分析。9 天 ≈63 元，占 12 天
+   推理费 87.83 元的大头。
+2. **反馈全断**：第 12–16 轮加的所有日报行（闸门天数、离买入还差、成本≈19%/年、净值成熟度）
+   用户一条都没收到 —— 他在看 11-13 那版日报。
+3. **风险不对称**：再正确的改动，只要不重启就等于没做；而重启这件事在仓库里没有任何文档、
+   任何检查、任何提示。
+
+### 16.3 本轮决定（只做「让陈旧可见 + 补重启纪律」，不动策略）
+
+- 从 `/proc/<pid>` 目录的 mtime 取进程启动时间（容器里没 git、没 ps，这是唯一可靠来源），
+  与关键文件的 mtime 对比 → 「代码比进程新」= 需要重启。
+- 这个判断要出现在三个地方：**启动日志**（当天就知道）、**日报体检行**（只在陈旧时追加，
+  不陈旧时逐字节不变）、**独立 CLI**（`restart_check.py`，退出码 3 表示该重启，与
+  `--require-complete-bars` 的 rc=3 同一约定）。
+- 重启本身放到 optimize 相位做，并在之后验证「新代码真的在跑」（日志里出现新版句子）。
+
+### 16.4 并行拆分（下一相位）
+
+| worker | 范围 | 交付 |
+|---|---|---|
+| `runtime-build` | 新建 `backend/engine/runtime_build.py` + `backend/tests/test_runtime_build.py` | `process_started_at()`（读 `/proc/<pid>` mtime）、`module_mtimes()`、`stale_modules()`、`build_status()`；纯函数、坏输入 `None`、绝不抛 |
+| `restart-check` | 新建 `backend/scripts/restart_check.py` + `backend/tests/test_restart_check.py` | CLI `--pid/--json`，输出「进程启动 / 最新文件 / 是否需重启」，rc 0/3；容器里无 git 也要能跑 |
+| `lead` | `backend/scheduler.py`（启动日志）、`backend/job_defs.py`（体检行后缀）、journal/HANDOFF、重启生产 | 三处提示 + 重启 + 验证 |
+
+### 16.5 待确认（下一相位顺手做）
+
+- `backend/mysql_db.get_token_usage` 不存在（我用错了名字），读 token_usage 只能走 Mongo
+  `db["token_usage"]`；`get_screening_documents` 也不存在 —— 探针里两处 `AttributeError`
+  都已绕开，但说明我对 mysql_db 的 API 记忆有偏差，写探针前先 `dir()` 一下更省事。
+- 重启时机：现在是盘中（12:20），无持仓、无挂单，盘前任务已跑完 —— 重启风险最低。
