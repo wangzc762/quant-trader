@@ -1,0 +1,142 @@
+"""``build_report`` 的 JSON 键契约守卫。
+
+为什么单开一个文件：``--json`` 的输出被日报、看板与外部脚本直接消费，键的
+**名字、顺序、有无** 都是契约，却只写在代码注释（「新键只准追加在末尾」）和
+``build_report`` 的 docstring 里，谁也没有真的断言过。这里把它钉成可执行契约：
+
+1. 不传 ``track`` 时恰好 8 个键，顺序固定（六键主体 + ``no_trade_reason`` +
+   ``resume``）；
+2. ``track`` 是 Mapping 时追加到**最末尾**，前面 8 个键一个不动；``{}`` 也是
+   Mapping（实现是 ``isinstance(track, Mapping)``），非 Mapping 一律不出现；
+3. 文本报表的行数与标签顺序固定（标签顺序就是读者读到的顺序）；
+4. ``build_report`` 的 docstring 必须按同一顺序列全所有键 —— 契约文档漏一个
+   键，这里就红；
+5. 未知键不影响 ``format_report``：新键只往后挂，老渲染器无视它们。
+
+全部在进程内跑：不打桩、不连库、不写文件、不依赖当前时钟（``today`` 由夹具
+给定）。
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from backend.scripts import audit_production as m
+
+#: 契约键序：前六个是历史契约，后两个（``no_trade_reason`` / ``resume``）
+#: 只准追加在末尾；``track`` 再往它们后面挂，且只在传了 Mapping 时出现。
+CONTRACT_KEYS = ["bars", "screening", "account", "regime", "budget", "warnings",
+                 "no_trade_reason", "resume"]
+
+
+def _build(**overrides):
+    """用一组固定的离线假数据组装报告；``overrides`` 覆盖任意入参。"""
+    kwargs = {
+        "screening_docs": [],
+        "bars_newest": "2026-11-14",
+        "bars_codes": ["a", "b"],
+        "account": {"total_investment": 5893.06, "available_cash": 5582.36,
+                    "total_current_value": 0.0},
+        "holdings": [],
+        "regime": {"regime": "防御"},
+        "today": "2026-11-18",
+        "budget": 1116.47,
+    }
+    kwargs.update(overrides)
+    return m.build_report(**kwargs)
+
+
+def _rendered_lines():
+    """``_build()`` 渲染出的非空行（报表本身没有空行，过滤只是防御）。"""
+    return [line for line in m.format_report(_build()).split("\n") if line.strip()]
+
+
+class AuditContractKeyOrder(unittest.TestCase):
+    """键名与键序：不传 ``track`` 时 8 个键，顺序就是契约。"""
+
+    def test_key_order_without_track(self):
+        report = _build()
+        self.assertEqual(list(report), CONTRACT_KEYS)
+        self.assertNotIn("track", report)
+
+    def test_track_is_appended_last(self):
+        baseline = list(_build())
+        report = _build(track={"rows": 1})
+        keys = list(report)
+        self.assertEqual(len(keys), len(baseline) + 1)
+        self.assertEqual(keys[-1], "track")
+        # 前 8 个键顺序不变（新键只准往后挂，既有位置一个都不许动）。
+        self.assertEqual(keys[:-1], baseline)
+        self.assertEqual(keys[:6], CONTRACT_KEYS[:6])
+
+    def test_track_requires_mapping(self):
+        # 实现是 ``isinstance(track, Mapping)``：空 dict 也是 Mapping，所以键会
+        # 出现（值为 ``{}``），不能想当然地当它「没给」。
+        empty = _build(track={})
+        self.assertIn("track", empty)
+        self.assertEqual(list(empty)[-1], "track")
+        self.assertEqual(empty["track"], {})
+        for junk in (None, [], "x"):
+            self.assertNotIn("track", _build(track=junk))
+
+
+class AuditContractFormat(unittest.TestCase):
+    """文本报表：行数、标签顺序、尾随空格都不许漂。"""
+
+    def test_format_report_line_order(self):
+        lines = _rendered_lines()
+        self.assertEqual(len(lines), 19)
+
+        # 表头三行 → 八条标签行 → 分隔线 → 告警区 → 明细表头，顺序固定。
+        # 假 regime 一个数字都没有，``resume.line`` 是空串，所以「大盘」后面
+        # 直接接「单笔预算」——「先预算、后追加行」这个位置关系也在这里钉住。
+        self.assertEqual(lines[0], m._HEADER)
+        self.assertEqual(lines[1:3], ["生产体检报告", m._HEADER])
+        labels = [line.split("  ")[0] for line in lines[3:11]]
+        self.assertEqual(labels, ["日线", "筛选", "档位分布", "可执行", "账户",
+                                  "大盘", "单笔预算", "为什么没买"])
+        self.assertEqual(lines[11], m._DIVIDER)
+
+        # 告警区：标题行 + 逐条 ``  - `` 明细，顺序即 ``warnings`` 的顺序。
+        tail = len(lines) - 3               # 倒数第三行是收尾的分隔线
+        self.assertEqual(lines[12].split("  ")[0], "告警")
+        self.assertEqual(lines[tail], m._DIVIDER)
+        bullets = lines[13:tail]
+        self.assertEqual(len(bullets), 3)
+        self.assertTrue(all(line.startswith("  - ") for line in bullets))
+        self.assertEqual([line[4:] for line in bullets],
+                         ["日线过期 4 天", "最近 0 天没有可执行买点", "空仓"])
+
+        # 明细表头两行（当天 0 候选，所以没有逐日数据行）。
+        self.assertTrue(lines[tail + 1].startswith("每日明细"))
+        self.assertTrue(lines[tail + 2].startswith("日期        "))
+
+        # 定宽报表靠格式串对齐，不靠尾随空格。
+        self.assertEqual([index for index, line in enumerate(lines)
+                          if line != line.rstrip()], [])
+
+    def test_format_report_ignores_unknown_keys(self):
+        report = _build()
+        before = m.format_report(report)
+        report["future_key"] = 1
+        # 未知键必须被无视：新键只往后挂，老渲染器的输出逐字节不变。
+        self.assertEqual(m.format_report(report), before)
+
+
+class AuditContractDocstring(unittest.TestCase):
+    """docstring 是给人读的契约：漏键、乱序都等于没有契约。"""
+
+    def test_docstring_lists_every_key(self):
+        doc = m.build_report.__doc__ or ""
+        for key in CONTRACT_KEYS + ["track"]:
+            self.assertIn(key, doc, f"build_report 的 docstring 漏了键 {key}")
+
+        self.assertIn("Returns:", doc)
+        tail = doc.split("Returns:", 1)[1]
+        positions = [tail.index(key) for key in CONTRACT_KEYS + ["track"]]
+        self.assertEqual(positions, sorted(positions),
+                         "Returns 段的键顺序与契约不一致（track 必须在最后）")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

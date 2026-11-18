@@ -574,9 +574,20 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
             配置整包透传。
 
     Returns:
-        {"bars": {...}, "screening": {...}, "account": {...}, "regime": {...},
-         "budget": float, "warnings": [str], "no_trade_reason": str}
-        （``track`` 只在其非 ``None`` 时追加在最末尾。）
+        按插入顺序（即 ``--json`` 的键序，本身就是契约）：
+
+        - ``"bars"``：日线视图（newest / codes / fresh_days / stale）；
+        - ``"screening"``：可执行性统计（见 :func:`summarize_screening`）；
+        - ``"account"``：账户块（净投入 / 可用现金 / 持仓市值 / 持仓只数）；
+        - ``"regime"``：档位视图（regime / allow_buy / 收盘 / MA20 / MA60 / 回撤）；
+        - ``"budget"``：单笔预算（元）；
+        - ``"warnings"``：告警文案列表（顺序即展示顺序）；
+        - ``"no_trade_reason"``：为什么没买一句话（空串 = 今天买得动）；
+        - ``"resume"``：离买入还差视图（blocked / line / conditions）；
+        - ``"track"``：仅在 ``track`` 是 Mapping 时追加在最末尾（留痕总览）。
+
+        前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
+        不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
     """
     stale_days = max(0, _as_int(kwargs.get("stale_days", 3), default=3))
     buy_line = _num(kwargs.get("buy_line", 0.60))
