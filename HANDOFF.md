@@ -4242,3 +4242,36 @@ can_buy 里 32/56 是行业 ETF 且最差（5 日 −2.06、20 日 −8.41）；
 ### 101.6 下一步
 
 ①明天 08:45 后核对护栏效果与 07:50 台账首跑；②手动触发一次周报生成到临时目录，确认 `## 11` 出现在真实 markdown 文件；③`test_research` 的 3 个 `QualityGateTest` 在本机红、容器绿（与无 Mongo/真实日期有关），找个窗口改成不依赖真实星期几。
+
+## §102 周报/体检留痕的验收与三处环境依赖（第 32 轮 test）
+
+### 102.1 一句话
+
+7514 例容器全量绿；周报只在末尾多一节（剥离后与无台账版本逐字节相同）、体检只多一行；顺带把三个依赖 Mongo/交易日历的预检用例改成打桩。
+
+### 102.2 验收数据
+
+| 项 | 结果 |
+|---|---|
+| 容器全量（`f324110`） | `Ran 7514 tests in 190.584s / OK (skipped=24) / rc=0`、0 失败 |
+| 增量 | 7470 → 7514（+44 = 周报 17 + 体检 27） |
+| 周报差异 | md 1910 → 2329 字节（+419），剥离新段后与无台账版本逐字节相同 |
+| 周报不变量 | `status` 同为 `partial`、`warnings` 同为 2 条、键序前缀一致，只多 `recommendations` |
+| 体检差异 | 只多一行 `留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）`，无删除，行宽 70 |
+| 台账缺失/损坏 | `load_track_state()` → `None`，整行不出现 |
+
+### 102.3 三个预检用例的假红
+
+首跑 3 例红：`DependencyPreflightTest.test_all_ok`、`BarsPendingNotMissingTest.test_pending_is_skipped_not_failed`、`SuspendTodayTest.test_preflight_has_suspend_stage`，都是 `partial != succeeded`。单独跑直接抛栈，栈顶是 `db.get_mongo_client()` —— 容器 DNS 抖动。
+
+根因不是代码：`_job_dependency_preflight` 的四条外部取数里，这三个用例桩了三条、**漏了 `_metrics_freshness`**。补桩后本地 `Ran 11 / OK`（0.047s，原来要等 Mongo 超时）。
+
+### 102.4 两条探针教训
+
+1. 剥周报段落时，`section` 要**连同其后的空行**一起删，否则少一个换行、比对永远 False；
+2. JSON 往返把 `horizons` 的 int 键变成 str，比内存对象与读盘对象必须两边都过一遍 `json.loads(json.dumps(...))`。
+
+### 102.5 已知遗留
+
+- `test_research` 的 3 个 `QualityGateTest`：本机红、容器绿（无 Mongo + 依赖真实星期几），与本轮同类问题，留待下一轮找漏桩。
+- 明天 08:45 的三项核对（护栏效果 / 07:50 台账首跑 / 周报 `## 11` 落盘）。

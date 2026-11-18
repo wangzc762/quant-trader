@@ -13359,3 +13359,70 @@ sum = 2536   ← 与第 27 轮「ret 非 None 行数 = 2536」独立核对一致
 ### 31.5 下一轮优先级
 
 ①明天 08:45 后核对三件事：护栏（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑是否多行、周报 `## 11` 是否出现在真实周报文件里（周六 09:00 才生成，可手动触发一次到 `/tmp` 验证）；②`test_research` 里 3 个 `QualityGateTest` 在**本机**红、在容器绿（第 40 轮前就存在）—— 与「本机无 Mongo + 当天日期」有关，等有闲时改成不依赖真实星期几；③体检行将来若加「影子」行，位置需要与 `_track_line` 的插入点重新核对。
+
+## 第 32 轮 test（2026-11-18 傍晚，接第 31 轮 optimize）
+
+### 32.1 首跑：7514 例，3 例红 —— 全是环境抖动，不是本轮改动
+
+```
+start 2026-11-18 18:01:01 CST
+Ran 7514 tests in 207.501s
+FAILED (failures=3, skipped=24)
+rc=1
+```
+
+三例都是 `_job_dependency_preflight` 期望 `succeeded` 实得 `partial`：
+
+```
+FAIL: test_all_ok (test_job_registry.DependencyPreflightTest)
+FAIL: test_pending_is_skipped_not_failed (test_preflight_pending.BarsPendingNotMissingTest)
+FAIL: test_preflight_has_suspend_stage (test_suspend_today.SuspendTodayTest)
+```
+
+单独跑这三例时直接抛异常，栈顶是 `db.get_mongo_client()` → `MongoClient(...)` —— 容器内的 Mongo DNS 又开始抖了（这类日志今天已出现过多次）。预检会顺带核对「上一交易日资金流/基本面是否入库」，那条路要连 Mongo 与交易日历；DNS 一抖，指标核对降级，整条预检就从 `succeeded` 变成 `partial`。
+
+**这是测试的环境依赖，不是代码缺陷**：这三个用例验证的是阶段编排，外部数据本该打桩。而上一轮 7470 例能全绿，只是因为当时 DNS 恰好正常。
+
+### 32.2 修法：三个用例补 `_metrics_freshness` 打桩
+
+`_job_dependency_preflight` 里共四条外部取数：`health.check_all`、`_bars_freshness`、`_metrics_freshness`、`ingest_suspend_today`。前三个用例都桩了其它三条，**只漏了 `_metrics_freshness`**。
+
+- `backend/tests/test_job_registry.py`：`DependencyPreflightTest` 加类级 `setUp`，把 `_metrics_freshness` 打桩成 `CLEAN`（带 `addCleanup`）。
+- `backend/tests/test_preflight_pending.py`：`_run()` 的 with 块补一条。
+- `backend/tests/test_suspend_today.py`：两处预检用例各补一条。
+
+本地三个文件 → `Ran 11 tests in 0.047s / OK`（原来是 6.7 秒起、要等 Mongo 超时）。
+
+### 32.3 复跑：7514 例全绿
+
+```
+start 2026-11-18 18:08:28 CST
+Ran 7514 tests in 190.584s
+OK (skipped=24)
+rc=0
+```
+
+比上轮 7470 多 44，正好是本轮新增（`test_weekly_report_track` 17 + `test_audit_track` 27）。commit `f324110`。
+
+### 32.4 端到端：周报只多一节，其它逐字节不变
+
+探针连踩两次自己的坑，最后用「剥离该段后与无台账版本比对」定案：
+
+```
+base = build_payload(W46, track_path=<missing>)   → md 1910 字节
+full = build_payload(W46, track_path=<ledger>)    → md 2329 字节（+419）
+full 去掉 "## 11. 推荐留痕 …\n\n" → 与 base 逐字节相同
+status 同为 partial、warnings 同为 2 条、键序前缀一致，只多 "recommendations"
+```
+
+体检：有/无 `track` 键的文本差异**只有那一行**（`removed: []`），行宽 70 列；台账缺失或损坏时 `load_track_state()` 返回 `None`、整行不出现。
+
+`generate()` 端到端（把落盘目录改到 `/tmp`）也能正常生成：md 里 `## 11. 推荐留痕` 出现一次，JSON 里 `recommendations` 与 `build_payload` 的口径一致。
+
+两个探针自坑记在这里，避免下次再犯：
+1. **剥离段落要连它后面的空行一起去掉**，否则 `md.replace(section, "")` 会少一个换行，比对永远 False；
+2. **JSON 往返会把 int 键变成 str**（`horizons: {1: …}` → `{"1": …}`），内存对象与读盘对象不能直接 `==`，得两边都过一遍 `json.loads(json.dumps(...))`。
+
+### 32.5 下一轮优先级
+
+①明天 08:45 之后的三项核对照旧：护栏（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 在真实周报文件里；②`test_research` 的 3 个 `QualityGateTest` 本机红/容器绿 —— 同一类环境依赖，可照今天的方法找漏桩；③体检输出里 `留痕` 行与影子行将来若同时出现，插入顺序需要重新核对（现在影子在后）。
