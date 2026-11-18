@@ -13904,3 +13904,59 @@ if need and token_limit and used + need > token_limit:
 - 明天 08:45 后核对：本轮修完才有意义（否则深析仍是 0 次），要看的是「放行 1 次、成本 ≈1.4 元、跳过闸门是否触发」；
 - 用户决策 `score` vs `lowvol`（回撤 7.54pp / 5.04pp）仍未定；
 - 若哪天要彻底关掉深析，正规做法是显式配 `analysis.deep_token_reserve` 大于日限额，而不是让 p90 去撞限额。
+
+## 第 41 轮 optimize（2026-11-18 晚）：预留夹到日限额 + 打桩基线还债
+
+### 41.1 交付
+
+| 文件 | 变化 | 作用 |
+|---|---|---|
+| `backend/scheduler.py` | +60/−17 | `_deep_token_ceiling()`；`_resolve_deep_reserve` 的 adaptive 分支把日限额作为 `ceiling` 传给 `reserve_from_history`，并在本地再夹一次（不依赖被调方支持该形参）；WARNING 阈值 `>` → `>=` 且重写文案 |
+| `backend/tests/test_scheduler_deep_gate.py` | +9 例 | 夹取四种输入 + static 不受夹 + 闸门边界（`0+need == limit` 放行、`1+need` 拦截） |
+| `backend/tests/test_job_defs_{gap_history,streak,resume}.py` | +6 行 | 补 4 个旁路桩 |
+| `backend/tests/test_report_bypass_guard.py` | +3/−5 | 基线 9 → 6；「不许空转」改成结构化判据 |
+
+**为什么改「不许空转」**：它原来断言 `len(BASELINE) >= 10`，而基线随还债合法缩到 8，这条反而成了还债的障碍。改为结构性判据——条目必须都是真的构造者、条数不超过构造者数量——不再用欠账条数当证据。
+
+### 41.2 验证
+
+- 本机：`test_report_bypass_guard + test_scheduler_deep_gate + 三个 fixture 模块` → **`Ran 108 / OK`**；`test_scheduler*.py` → **`Ran 290 / OK`**（351.7s）；`test_pre_market*.py` → `Ran 11 / OK`。
+- 容器全量（`af93a19`）→ **`Ran 7548 tests in 207.442s / OK (skipped=24) / rc=0`**（7539 + 9）。
+- 容器真机探针：`token_limit=600000`、`reserve=572721`（≤ 限额）、`slot@spend0 → allow=True`、`slot@spend1 → allow=True`、`显式 900k → 900000`（不被夹）、今日已用 1.62M → `token_budget_exhausted`。
+- 生产重启（19:30:29）：`restart_check` → 「无需重启（进程已包含最新代码）」；任务数 18、领导权正常。
+
+### 41.3 一处必须更正的结论（详见 41.x）
+
+上一轮我说「预留 629,411 > 限额 600,000 → 深析永久 0 次」。**这是量错单位算出来的**：`percentile(values, quantile)` 的 `quantile` 是 0–1，我传了 `90`，越界夹到 1.0 = 最大值。容器里用模块自己的函数核对：p90 = **572,721**，`reserve_from_history()` 也是 572,721 → **本来就会放行第一次**。
+
+所以本轮的夹取在今天的配置下是**惰性的**（`ceiling=600000` 对 572,721 无影响），价值变成两道：①防御——51 个样本里最大已 629,411，若贵调用再多几次把 p90 顶过 600,000，夹取能保住「仍然有一次」；②措辞——原文「0~1 次」在真拦死时是 0 次，现在说清楚了。
+
+### 41.4 下一轮优先级
+
+1. 明天 08:45 后核对：深析放行 1 次、成本 ≈1.4 元、`deep_skip_when_no_executable` 是否按预期跳过；07:50 台账首跑；周报 `## 11` 落盘；
+2. 用户决策 `score` vs `lowvol` 仍未定（这是唯一开着的策略分叉）；
+3. W1 提的边角：`deep_reserve_mode="static"` + `QT_DEEP_DAILY_TOKEN_BUDGET < 120000` 仍会「永久 0 次」；现在 `>=` 的 WARNING 会喊出来，暂不改 static 语义（它是「退回旧口径」的逃生门），记录在案；
+4. 打桩基线还剩 6 个文件 / 43 个桩，下轮可继续还 2–3 个便宜的。
+
+### 41.x 更正：我上一轮的「永久 0 次」是量错单位算出来的
+
+`deep_budget.percentile(values, quantile)` 的 `quantile` 是 **0–1**，越界会夹到端点（1.0 → 最大值）。第 39/40 轮我的探针写的是 `percentile(samples, 90)`，于是拿到了 **最大值 629,411**，而不是 p90。容器里当场核对：
+
+```
+samples n = 51
+min / max = 128684 / 629411
+percentile(0.9) = 572721   ← 模块自己的 p90
+percentile(90)  = 629411   ← 我上一轮的错误用法（夹到 1.0 = max）
+reserve_from_history() = 572721
+reserve_from_history(ceiling=600000) = 572721
+```
+
+所以真实情况是：**`572,721 < 600,000`，第一次深析本来就会被放行**，`0 + 572721 > 600000` 不成立。第 40 轮「预留超过日限额 → 每天 0 次 → 深析永久关掉」这个结论是**错的**，起因是我在一次探针里量错单位，而不是代码有问题。
+
+那本轮这个改动还有价值吗？有，但价值要重新表述：
+
+1. **它今天是惰性的**：`ceiling=600000` 对 572,721 不产生任何影响，生产行为与改前逐位相同；
+2. 它是一道**防御**：一旦某天单次用量把 p90 顶到限额以上（51 个样本里最大已经 629,411，只要再多几次贵的调用，p90 就会越过 600,000），预留会变成 > 限额，闸门就会真的把当天拦成 0 次 —— 那种情况下夹到限额能保证「仍然有一次」；
+3. 那条 WARNING 的措辞确实该改：原文「今天最多跑 0~1 次」在 `deep_reserve > limit` 时实际是 0 次，现在阈值改成 `>=` 且文案说清「最多 1 次 / 全部拦下（=关掉深析）」。
+
+**要记的教训（比改动本身重要）**：验证一个派生指标时，先调**模块自己的公开函数**（这里就是 `reserve_from_history()`），不要手搓公式；手搓就得核对单位。这已经是本项目第三次栽在「量出来的数不是我以为的那个数」（前两次：`created_at` 字段不存在、`list_documents` 方法名不存在）。
