@@ -11897,3 +11897,77 @@ PASS append_same_day_zero | 0
 - 留痕攒到两周后算「防御档平均持续几天 / 恢复后 20 日的市场收益」。
 - `breadth` 长期 `null`：接数据源，或在报表页脚注明「这一条永远未知」。
 - 深析额度 A/B/C（第 32 轮 §88）仍待用户定。
+
+## 第 11 轮 optimize（2026-11-18）：把「关了多久」变成日报的一行与一条命令
+
+### 11.1 一句话
+
+新增 `regime_streak`（纯函数）与 `regime_calendar`（只读 CLI），日报多一行
+`闸门：已关 59 天（历史最长防御 59 天）`；顺手把留痕与报表的两套渲染合成一份，
+**2362 组对照逐字节相同**。
+
+### 11.2 交付
+
+| 文件 | 规模 | 内容 |
+|---|---|---|
+| `backend/engine/regime_streak.py`（新） | 269 行 · 60 例 | `streaks/current/summarize/format_line`，只 import `collections.abc`+`datetime` |
+| `backend/scripts/regime_calendar.py`（新） | 523 行 · 42 例 | `collect_days/format_calendar/build_json/main`，`--start/--end/--json` |
+| `backend/job_defs.py`（改） | `_regime_days`+`_streak_line_for_report`+`STREAK_WINDOW_DAYS=900` | 日报一行 + 两条降级路径 |
+| `backend/engine/regime_gap_history.py`、`backend/scripts/regime_gap_report.py`（改） | −382/+546 | 渲染抽公共函数：`render_table/trend_sentence/row_cells/signed_cell/conclusion_cell/render_row/display_width/day_key/normalise_record`，CLI 删掉 18 个私有副本 |
+
+`render-dedup` 保留下来的**故意不一致**（都写成参数，不是「看起来统一」）：
+列宽（留痕自适应 vs CLI 固定 6 列）、对齐（全左 vs 数字右对齐）、趋势句位置
+（表尾 vs 只在 `--json` 里）、空历史文案、坏行（留痕先滤、CLI 如实展示）。
+
+### 11.3 真机读数（生产容器，冻结快照 + 线上日线）
+
+- `regime_calendar --start 2023-01-03 --end 2026-11-06`：
+  `区间 930 个交易日｜防御 385 (41%) / 中性 272 (29%) / 进攻 273 (29%)`；
+  `最长防御：52 天（2026-08-19 ~ 2026-11-06）`、`最长可买：45 天（2025-08-04 ~ 2025-10-13）`。
+- `--json` 键序 `days/counts/shares/current/longest_defense/longest_allow`，
+  `shares {0.414, 0.292, 0.294}`。
+- 非法日期 → rc=2 + 一行 stderr；`2020-01-01..2020-02-01` → 16 个交易日、
+  防御 0 天、`最长防御：无`。
+- 日报正文 11 行，第 9 行 `闸门：已关 59 天（历史最长防御 59 天）`；取数
+  **900 天用 1.52 秒**、格式化 0.002 秒；连跑两次正文逐字节相同。
+- **52 与 59 的差别不是 bug**：CLI 跑冻结快照（止于 2026-11-06，52 天），日报读
+  线上 `daily_bars`（到 2026-11-17，59 天）。同一套代码、两个窗口，段起点都是
+  2026-08-19。
+
+### 11.4 预登记对账
+
+1. ✅ `summarize` 给出 385/272/273、最长 52、当前 52（真机 CLI 与单测夹具都钉住）。
+2. ✅ CLI 打印同组数字、`--json` 可解析、非法日期 rc=2、空区间 rc=0。
+3. ✅ 正文只多一行；`regime_streak` 缺模块/抛异常/脏返回值 → 空串，正文与改动前
+   逐字节相同（3 个降级用例 + 1 个幂等用例）。
+4. ✅ 2362 组对照 0 差异（旧模块用 `git show HEAD:` 载入，400 轮固定种子 fuzz），
+   两个套件 144 例全绿。
+5. ✅ 容器全量 **`Ran 6801 tests in 202.700s / OK (skipped=24)`、rc=0**
+   （基线 6661 → +140：`regime_streak` 60 + `regime_calendar` 42 +
+   `job_defs_streak` 22 + 渲染去重 16）。
+
+### 11.5 踩坑
+
+1. **第六次「新旁路」**：`_job_daily_report` 的夹具要补
+   `_streak_line_for_report`，这次一口气涉及 7 个测试文件
+   （`test_job_defs_{shadow,audit,resume,gap_history}`、`test_daily_report*`）。
+   规律已经很清楚了：**凡是接 `_job_daily_report` 的夹具，新增旁路就要补桩**。
+2. 我自己写的 `test_no_resume_line_in_report` 上一轮就是这么红的（桩了却没桩住），
+   本轮把「空串 → 无行 / 有串 → 恰好一行」拆成两个用例。
+3. `_regime_days` 用 `str(item)[:4].isdigit()` 过滤脏日期，不靠 `datetime.strptime`
+   逐条试 —— 900 条要是全解析失败会白烧时间。
+4. CLI 侧把软 import 改硬了（worker 的取舍）：渲染实现只住在引擎模块里，
+   吞掉 ImportError 只会把「模块不在」变成渲染时的 NameError；「gh 缺席自读
+   JSONL」的兜底仍然保留。
+5. `docker exec … sh -c '… > /app/data/x'` 的重定向仍在容器内；本轮第一次写
+   全量日志用了 PowerShell 双引号包 ssh，`$?` 被 PowerShell 先展开成 `True`，
+   日志文件也没落盘 —— **改成上传一个 `.sh` 再 `sh` 执行**，退出码才可信。
+
+### 11.6 下一步优先级
+
+1. 留痕继续攒（现有 3 天：11-18 起）；两周后算「防御档平均持续几天 / 转档后
+   20 日市场收益」。
+2. `breadth` 长期 `null`：接数据源，或报表页脚注明「这条永远未知」。
+3. 深析额度 A/B/C（第 32 轮 §88）仍等用户定。
+4. 日历只覆盖 900 天（≈3.7 年）：若要看更长历史，把 `STREAK_WINDOW_DAYS` 提到
+   1600 并测一次耗时（线性，预计 2.7 秒）。
