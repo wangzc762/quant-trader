@@ -13502,3 +13502,58 @@ if gap.get("degraded"):
 
 - 明天 08:45 后核对：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑、周报 `## 11` 落盘。
 - 第 26 轮起就挂着的用户决策：站在 `score` 还是 `lowvol`（敞口不同，回撤换收益的斜率分别是 7.54pp / 5.04pp）。
+
+## 第 34 轮 optimize（2026-11-18 傍晚）
+
+### 34.1 本轮做了什么
+
+两个 worker 并行、文件互斥，我串行做接线核验、journal、容器全量。
+
+| worker | 文件 | 结果 |
+|---|---|---|
+| `research-gate` | `backend/tests/test_research.py` | `QualityGateTest` 加 `setUp`，把 `backend.engine.trade_calendar.covers` 桩成恒真、`is_trading_day` 桩成「周一至周五」；断言一字未改。三个红转绿，整模块 `Ran 106 / OK` |
+| `daily-track` | `backend/scripts/audit_production.py`、`backend/job_defs.py`、`backend/tests/test_audit_track.py`、新建 `backend/tests/test_job_defs_track_line.py` | `_track_line` → 公开 `track_line`（保留别名）；`_track_line_for_report()`；日报多一行「推荐留痕」；11 + 2 个新用例 |
+| 我 | journal/HANDOFF、容器全量、真机 | 见下 |
+
+### 34.2 为什么这么改
+
+- **测试侧**：`QualityGateTest` 断言的是「数据质量门应该判 succeeded」，但 `expected_trading_days()` 在拿不到可信日历时会**故意**降级（这是它存在的理由：宁可报 partial 也不要漏过真实缺失）。测试把「这台机器有没有接真日历」写进了期望。修法是给测试一份假日历，让「可信来源」恒成立，而不是放宽断言。
+- **产品侧**：台账每天 07:50 追加、周六重建，却只在周报和体检 CLI 里露面；日报（用户每天真的会读的那份）没有。日报里已有「影子」行（等价被动篮子），把「留痕」放在它前面，读者就能连着看「我的推荐赚没赚」与「买篮子会怎样」。
+
+### 34.3 关键实现细节
+
+- `track_line(report)` 保持纯函数语义（只读 `report["track"]`），所以体检文本、`--json`、日报三处天然同源；`_track_line` 别名保留，老测试与内部调用零改动。
+- `_track_line_for_report()` 的四条降级：模块缺席、`load_track_state()` 返回 `None`、返回非 dict、渲染抛异常 → 一律 `""`（并 `logger.warning`）。日报的 status/warnings 不受影响。
+- `_daily_report_text` 的参数插在 `streak_line` 之后、`audit_line` 之前（渲染顺序仍是 闸门 → 留痕 → 影子），既有「末尾三参数必须是 `audit_line/shadow_line/maturity_line`」的约束没有被破坏。
+- 逐字节验证做了三层：①新旧 `_daily_report_text` 用 AST 从 `HEAD` 载入、12 组输入差分全等；②新测试断言「不传」与「传 `""`」全文相等；③真机把留痕行从正文剔除后与无该行的正文相同。
+
+### 34.4 真机验证（容器内、只读）
+
+```
+alias_identity=True
+line='留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）'
+line_len=44
+same_as_audit=True                 # 与体检同一函数同源
+empty_byte_identical=True          # 不传 vs 传 ""
+appears_once=True
+order_ok=True                      # 闸门 → 留痕 → 影子
+report_lines=10
+track_line_index=[8]
+```
+台账缺失 / 空台账 / 渲染抛异常三条降级路径也逐条验过：`''`、`''`、`''`（后者带一行 WARNING）。
+
+### 34.5 验收对照预登记
+
+| 判据 | 结果 |
+|---|---|
+| ① `test_research` 本机全绿、且断掉真日历仍绿 | PASS（负控：把 `setUp` 置空后三个用例立刻回红，证明绿是假日历带来的） |
+| ② 日报逐字节不变 / 只多一行 / 位置正确 | PASS |
+| ③ `audit_production` 外部行为不变 | PASS（`test_audit_*` 231 例 OK，`FIXED_TEXT` 基线未变） |
+| ④ 容器 ≥7514 且 0 失败 | 见 test 相位 |
+| ⑤ 真机日报有该行且 ≤100 列 | PASS（44 列） |
+
+### 34.6 下一轮候选（按价值排序）
+
+1. **明天 08:45 的三项核对**（唯一有时间窗的事）：护栏 `deep_signal` 5 → 0–1、日成本 ≤1.6 元；07:50 台账首跑；周报 `## 11` 落盘。
+2. 周报的「推荐留痕」目前只按周期汇总，缺「按类型」一块（第 25 轮发现 `etf_sector` 20 日 −8.41 而 `stock` +4.45）——把 `--by-type` 的结论搬进周报，用户才看得见「哪类推荐在拖后腿」。
+3. `test_research` 之外，还有几处测试靠「容器有 Mongo」才绿（第 32 轮修的 `_metrics_freshness` 是同类）；可以顺着 `get_db()` 的调用面做一次体检式排查。
