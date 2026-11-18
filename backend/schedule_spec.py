@@ -11,6 +11,13 @@ APScheduler —— 测试、文档、巡检脚本想核对时刻时，不必装�
 # 任务表（§7.1）：默认时间全部可配置
 DEFAULT_SCHEDULE = {
     "calendar_refresh":      {"hour": 7,  "minute": 30, "days": "*"},
+    # 推荐留痕（07:50）：必须晚于 calendar_refresh。
+    #
+    # 存在理由：15:25 盘后任务跑的时候，当日收盘价还没进库（实测 T 日
+    # 16:25 时 IDX000300/510300 的最后一根仍是 T-1），那时写台账只会写进
+    # price=None；而 append 按主键去重、不升级。等到次日 07:30 补完上一
+    # 交易日，这里再按主键追加，缺的那天就会被真正测出来（重跑 0 行新增）。
+    "recommendation_track":  {"hour": 7,  "minute": 50, "days": "mon-fri"},
     "dependency_preflight":  {"hour": 8,  "minute": 20, "days": "*"},
     "pre_market_sim":        {"hour": 8,  "minute": 40, "days": "mon-fri"},
     # 实盘盘前放在 08:50，不是 09:00。
@@ -36,6 +43,10 @@ DEFAULT_SCHEDULE = {
     "nightly_backtest":      {"hour": 2,  "minute": 10, "days": "*"},
     # 周报每周六 09:00，汇总上一自然周（§9.6）。
     "weekly_report":         {"hour": 9,  "minute": 0,  "days": "sat"},
+    # 推荐留痕重建（周六 09:10）：把 90 天内「当时还没到期」的 None 补成真实
+    # 收益（merge_track 按主键覆盖，且不用 None 冲掉已测出的数）。排在周报
+    # 之后，避免和它抢 Mongo。
+    "recommendation_rebuild": {"hour": 9, "minute": 10, "days": "sat"},
     # 保留清理（§10.1）：放在 03:30，避开备份(02:00)与回测(02:10)。
     "retention_maintenance": {"hour": 3,  "minute": 30, "days": "*"},
 }

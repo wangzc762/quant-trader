@@ -7,6 +7,7 @@
 
 import json
 import os
+import statistics
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -492,7 +493,7 @@ class RecTrackSummarizeTest(unittest.TestCase):
         self.assertEqual(
             list(summary[1]),
             ["n", "mean_ret", "median_ret", "win_rate",
-             "mean_excess", "win_rate_excess", "sample"])
+             "mean_excess", "median_excess", "win_rate_excess", "sample"])
 
     def test_stats_match_the_rows(self):
         summary = track.summarize(
@@ -758,6 +759,183 @@ class RecTrackMergeTrackTest(unittest.TestCase):
     def test_bad_path_returns_zero_stats(self):
         stats = track.merge_track(None, [self._row(ret=1.0)])
         self.assertEqual(stats["total"], 0)
+
+
+# ---------------------------------------------------------------------------
+# 汇总增强：median_excess / group_rows / format_median_excess_line
+# 类名统一 TrackSummaryExtra 前缀：test_suite_integrity 要求全仓库 TestCase 类名唯一。
+# ---------------------------------------------------------------------------
+
+
+class TrackSummaryExtraMedianExcessTest(unittest.TestCase):
+    """``median_excess``：真正的逐位中位数，不是均值的别名。"""
+
+    def _row(self, horizon, ret=None, excess=None):
+        return {
+            "day": "2026-03-02", "code": "600010", "name": None,
+            "instrument_type": "stock", "rank": 1, "tech_score": None,
+            "score": None, "can_buy": True, "qty": 100, "price": 10.0,
+            "horizon": horizon, "ret_pct": ret, "bench_ret_pct": None,
+            "excess_pct": excess,
+        }
+
+    def test_matches_statistics_median_not_the_mean(self):
+        values = [1.0, 2.0, 100.0]   # 中位数 2.0，均值 34.33…，两者必须明显不同
+        cell = track.summarize(
+            [self._row(1, ret=value, excess=value) for value in values])[1]
+        self.assertEqual(cell["median_excess"], statistics.median(values))
+        self.assertEqual(cell["median_excess"], 2.0)
+        self.assertAlmostEqual(cell["mean_excess"], 34.333333, places=6)
+        self.assertNotEqual(cell["median_excess"], round(cell["mean_excess"], 6))
+
+    def test_even_sample_uses_the_middle_two(self):
+        values = [-0.5, 0.0, 2.0, 100.0]   # 中位数 (0.0+2.0)/2，均值 25.375
+        cell = track.summarize(
+            [self._row(5, ret=1.0, excess=value) for value in values])[5]
+        self.assertEqual(cell["median_excess"], statistics.median(values))
+        self.assertEqual(cell["median_excess"], 1.0)
+        self.assertAlmostEqual(cell["mean_excess"], 25.375, places=6)
+
+    def test_key_sits_right_after_mean_excess(self):
+        keys = list(track.summarize([self._row(1, 1.0, 0.5)])[1])
+        position = keys.index("median_excess")
+        self.assertEqual(keys[position - 1], "mean_excess")
+        self.assertEqual(keys[position + 1], "win_rate_excess")
+        self.assertEqual(
+            keys, ["n", "mean_ret", "median_ret", "win_rate", "mean_excess",
+                   "median_excess", "win_rate_excess", "sample"])
+
+    def test_missing_excess_is_none_but_ret_stats_still_count(self):
+        # excess_pct 全为 None：中位数是 None（不是 0），n / 均值仍按 ret_pct 算。
+        rows = [self._row(1, ret=value, excess=None) for value in (1.0, 2.0, 3.0)]
+        cell = track.summarize(rows, min_sample=1)[1]
+        self.assertIsNone(cell["median_excess"])
+        self.assertIsNone(cell["mean_excess"])
+        self.assertEqual(cell["n"], 3)
+        self.assertAlmostEqual(cell["mean_ret"], 2.0, places=6)
+        self.assertAlmostEqual(cell["median_ret"], 2.0, places=6)
+        self.assertEqual(cell["sample"], "ok")
+
+    def test_mixed_none_excess_is_ignored(self):
+        # 只算有超额的行（1.0 与 3.0）；n 仍按 ret_pct 的三行算。
+        rows = [self._row(10, ret=1.0, excess=1.0),
+                self._row(10, ret=5.0, excess=None),
+                self._row(10, ret=9.0, excess=3.0)]
+        cell = track.summarize(rows, min_sample=1)[10]
+        self.assertEqual(cell["n"], 3)
+        self.assertEqual(cell["median_excess"], 2.0)
+        self.assertAlmostEqual(cell["mean_excess"], 2.0, places=6)
+
+
+class TrackSummaryExtraGroupRowsTest(unittest.TestCase):
+    """``group_rows``：只收 Mapping、脏值进 unknown、组名升序且 unknown 最后。"""
+
+    def test_normal_groups_are_sorted(self):
+        rows = [
+            {"code": "A", "instrument_type": "stock"},
+            {"code": "B", "instrument_type": "etf"},
+            {"code": "C", "instrument_type": "stock"},
+        ]
+        groups = track.group_rows(rows)
+        self.assertIs(type(groups), dict)      # 普通 dict 而不是 defaultdict
+        self.assertEqual(list(groups), ["etf", "stock"])
+        self.assertEqual([row["code"] for row in groups["stock"]], ["A", "C"])
+        self.assertEqual([row["code"] for row in groups["etf"]], ["B"])
+
+    def test_missing_key_goes_to_unknown_and_stays_last(self):
+        rows = [
+            {"code": "A", "instrument_type": "zzz"},     # 字典序在 unknown 之后
+            {"code": "B"},                               # 缺键
+            {"code": "C", "instrument_type": ""},        # 空串
+            {"code": "D", "instrument_type": "   "},     # 空白
+            {"code": "E", "instrument_type": 3},         # 非字符串
+            {"code": "F", "instrument_type": None},      # None
+            {"code": "G", "instrument_type": ["x"]},     # 非字符串容器
+        ]
+        groups = track.group_rows(rows)
+        self.assertEqual(list(groups), ["zzz", "unknown"])
+        self.assertEqual([row["code"] for row in groups["unknown"]],
+                         ["B", "C", "D", "E", "F", "G"])
+
+    def test_dirty_rows_do_not_raise(self):
+        rows = [None, "2026-01-05", 3, [], {"code": "A", "instrument_type": "stock"}]
+        groups = track.group_rows(rows)
+        self.assertEqual(list(groups), ["stock"])
+        self.assertEqual(len(groups["stock"]), 1)
+        self.assertEqual(track.group_rows([None, "x", 1]), {})
+
+    def test_custom_group_by_key(self):
+        rows = [{"market": "sh"}, {"market": "sz"}, {"market": "sh"},
+                {"instrument_type": "stock"}]
+        groups = track.group_rows(rows, group_by="market")
+        self.assertEqual(list(groups), ["sh", "sz", "unknown"])
+        self.assertEqual(len(groups["sh"]), 2)
+        self.assertEqual(len(groups["unknown"]), 1)
+
+    def test_rows_are_returned_by_reference_and_not_modified(self):
+        row = {"code": "A", "instrument_type": "stock"}
+        before = dict(row)
+        groups = track.group_rows([row])
+        self.assertIs(groups["stock"][0], row)   # 原引用，不是复制
+        self.assertEqual(row, before)            # 没有写回任何键
+
+    def test_empty_and_non_batch_input(self):
+        self.assertEqual(track.group_rows([]), {})
+        self.assertEqual(track.group_rows(None), {})
+        # 单个 dict 是「一行」，不是「一批行」，按空批处理。
+        self.assertEqual(track.group_rows({"instrument_type": "stock"}), {})
+
+
+class TrackSummaryExtraFormatLineTest(unittest.TestCase):
+    """``format_median_excess_line``：一行、带符号、缺值是 ``-``、超宽截断。"""
+
+    def _summary(self, values):
+        summary = {"horizons": list(values)}
+        for horizon, value in values.items():
+            summary[horizon] = {"n": 10, "median_excess": value}
+        return summary
+
+    def test_formats_all_periods_with_signs(self):
+        line = track.format_median_excess_line(self._summary(
+            {1: 0.42, 5: 0.61, 10: 0.88, 20: -0.30, 60: -0.95}))
+        self.assertEqual(
+            line,
+            "超额中位数：1 日 +0.42 ｜ 5 日 +0.61 ｜ 10 日 +0.88"
+            " ｜ 20 日 -0.30 ｜ 60 日 -0.95")
+        self.assertIn("+0.42", line)
+        self.assertIn("-0.95", line)
+
+    def test_none_value_renders_as_the_placeholder(self):
+        line = track.format_median_excess_line(self._summary({1: None}))
+        self.assertEqual(line, f"超额中位数：1 日 {track.MISSING}")
+
+    def test_empty_summary_returns_empty_string(self):
+        self.assertEqual(track.format_median_excess_line(None), "")
+        self.assertEqual(track.format_median_excess_line({}), "")
+        self.assertEqual(track.format_median_excess_line({"horizons": []}), "")
+
+    def test_long_line_is_clipped_to_line_width(self):
+        values = {horizon: 1234.5678 for horizon in range(1, 41)}
+        line = track.format_median_excess_line(self._summary(values))
+        self.assertLessEqual(track._display_width(line), track.LINE_WIDTH)
+        self.assertTrue(line.endswith("…"))    # 确实截断了，而不是恰好没超
+        self.assertTrue(line.startswith("超额中位数："))
+
+    def test_json_roundtrip_string_keys(self):
+        summary = json.loads(json.dumps(self._summary({1: 0.42, 5: -0.61})))
+        line = track.format_median_excess_line(summary)
+        self.assertIn("+0.42", line)
+        self.assertIn("-0.61", line)
+
+    def test_periods_follow_summary_horizons(self):
+        # 复用 _summary_horizons：乱序 / 字符串 / 重复的 horizons 归一成升序。
+        summary = {"horizons": ["60", 1, 5, "1"],
+                   1: {"median_excess": 1.0},
+                   5: {"median_excess": 5.0},
+                   60: {"median_excess": 60.0}}
+        self.assertEqual(
+            track.format_median_excess_line(summary),
+            "超额中位数：1 日 +1.00 ｜ 5 日 +5.00 ｜ 60 日 +60.00")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,11 @@
     python -m backend.scripts.recommendation_track --start 2026-06-01 --end 2026-11-18
     python -m backend.scripts.recommendation_track --days 90 --append - --json
     python -m backend.scripts.recommendation_track --verbose --bench IDX000300
+    python -m backend.scripts.recommendation_track --days 90 --by-type
+
+``--by-type`` 按 ``instrument_type`` 再出一组小表（每组「行数 + 汇总表 +
+超额中位数」）；组内样本不足的周期由引擎标 ``insufficient``，不在这里另做
+裁剪。它需要引擎提供 ``group_rows``，老引擎会 rc=1 并说明缺哪个入口。
 
 ``--start`` 优先；没给 ``--start`` 才用 ``--days`` 往前推（``--days 30`` = 含
 今天在内的 30 个自然日，即 ``start = today - 29 天``，与 ``audit_production``
@@ -85,6 +90,9 @@ ENGINE_API = ("track_rows", "append_track", "summarize", "format_summary")
 
 #: 只有 ``--rebuild`` 才需要的入口（老引擎没有它也不该影响普通追加）。
 REBUILD_API = ("merge_track",)
+
+#: 只有 ``--by-type`` 才需要的入口（同上：老引擎照常跑，只是不支持分组）。
+BY_TYPE_API = ("group_rows",)
 
 
 # ── 纯函数：日期 ───────────────────────────────────────────────────────────
@@ -306,9 +314,14 @@ def format_verbose(per_doc) -> list[str]:
 
 # ── 纯函数：输出形状 ───────────────────────────────────────────────────────
 
-def build_payload(*, generated_at, start, end, docs, rows, summary) -> dict:
-    """``--json`` 的唯一形状（键序固定，两次运行逐字节相同）。"""
-    return {
+def build_payload(*, generated_at, start, end, docs, rows, summary,
+                  by_type=None) -> dict:
+    """``--json`` 的唯一形状（键序固定，两次运行逐字节相同）。
+
+    ``by_type`` 只在 ``--by-type`` 时给出：为 ``None`` 就**不落这个键**，
+    保证老调用的输出逐字节不变。
+    """
+    payload = {
         "generated_at": generated_at,
         "start": start,
         "end": end,
@@ -316,6 +329,9 @@ def build_payload(*, generated_at, start, end, docs, rows, summary) -> dict:
         "rows": list(rows or ()),
         "summary": summary,
     }
+    if by_type is not None:
+        payload["by_type"] = by_type
+    return payload
 
 
 def _clip(text: str, width: int = LINE_WIDTH) -> str:
@@ -430,6 +446,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-sample", type=int, default=DEFAULT_MIN_SAMPLE, metavar="N",
         help=f"透传给 summarize 的最小样本数，默认 {DEFAULT_MIN_SAMPLE}",
     )
+    parser.add_argument(
+        "--by-type", action="store_true",
+        help="按 instrument_type 分组，每组单独一张汇总表（样本少的组只报有数据的周期）",
+    )
     parser.add_argument("--json", action="store_true",
                         help="输出 JSON（键序固定，便于逐字节比对）")
     parser.add_argument("--verbose", action="store_true",
@@ -470,6 +490,58 @@ def _resolve_window(args, today: date) -> tuple[str, str] | str:
 def _span_days(start: str, end: str) -> int:
     """窗口覆盖多少个自然日（含两端）。"""
     return (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+
+
+def _median_line(engine, summary) -> str:
+    """超额中位数那一行；老引擎没有该入口时返回空串（少一行，不算失败）。"""
+    render = getattr(engine, "format_median_excess_line", None)
+    if not callable(render):
+        return ""
+    try:
+        return str(render(summary) or "")
+    except Exception:                 # noqa: BLE001 - 纯展示，不该让命令失败
+        return ""
+
+
+def group_by_type(engine, rows, *, min_sample: int):
+    """``--by-type`` 的正文：返回 ``(blocks, by_type, error)``。
+
+    每个类型一块：``【etf_sector】3330 行`` + 一张汇总表 +（可选）超额中位数行。
+    ``error`` 非 None 时调用方以 rc=1 退出，且 ``blocks``/``by_type`` 都为空 ——
+    不把半截输出混进结果。分组顺序由引擎决定（组名升序，``unknown`` 最后）。
+    """
+    missing = [name for name in BY_TYPE_API
+               if not callable(getattr(engine, name, None))]
+    if missing:
+        return [], {}, (f"引擎缺少 {', '.join(missing)}"
+                        "（--by-type 需要它按 instrument_type 分组）")
+    try:
+        groups = engine.group_rows(rows)
+    except Exception as exc:          # noqa: BLE001 - 分组失败 → rc=1，不抛栈
+        return [], {}, f"按类型分组失败：{exc}"
+    if not isinstance(groups, Mapping):
+        return [], {}, "按类型分组失败：group_rows 没有返回映射"
+
+    blocks: list[str] = []
+    by_type: dict = {}
+    for name, group in groups.items():
+        items = list(group or ())
+        try:
+            summary = engine.summarize(items, min_sample=min_sample)
+        except Exception as exc:      # noqa: BLE001 - 单个分组失败就算整体失败
+            return [], {}, f"{name} 分组汇总失败：{exc}"
+        try:
+            table = str(engine.format_summary(summary))
+        except Exception as exc:      # noqa: BLE001
+            return [], {}, f"{name} 分组渲染失败：{exc}"
+        key = str(name)
+        by_type[key] = summary
+        blocks.append(f"【{key}】{len(items)} 行")
+        blocks.append(table)
+        line = _median_line(engine, summary)
+        if line:
+            blocks.append(line)
+    return blocks, by_type, None
 
 
 def main(argv=None) -> int:
@@ -527,6 +599,15 @@ def main(argv=None) -> int:
     except Exception as exc:          # noqa: BLE001 - 汇总失败 → rc=1，不抛栈
         return _fail(f"汇总失败：{exc}", 1)
 
+    type_blocks: list[str] = []
+    by_type = None
+    if getattr(args, "by_type", False):
+        # 先算分组再落盘：标志打错时不该留半份台账在磁盘上。
+        type_blocks, by_type, type_error = group_by_type(
+            engine, rows, min_sample=args.min_sample)
+        if type_error:
+            return _fail(type_error, 1)
+
     append_text = _append_rows(engine, args.append, rows,
                                rebuild=bool(getattr(args, "rebuild", False)))
     if isinstance(append_text, int):
@@ -544,7 +625,7 @@ def main(argv=None) -> int:
             _note(line, True)
         payload = build_payload(generated_at=_generated_at(now), start=start,
                                 end=end, docs=len(docs), rows=rows,
-                                summary=summary)
+                                summary=summary, by_type=by_type)
         try:
             _print_json(payload)
         except (TypeError, ValueError) as exc:
@@ -558,7 +639,8 @@ def main(argv=None) -> int:
 
     _emit([f"推荐留痕 {start} ~ {end}（{_span_days(start, end)} 个自然日）",
            f"文档 {len(docs)} 份、候选 {candidates} 只 → 行 {len(rows)} 行"]
-          + commentary + [summary_text])
+          + commentary + [summary_text]
+          + ([""] + type_blocks if type_blocks else []))
     return 0
 
 

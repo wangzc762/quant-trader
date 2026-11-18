@@ -805,6 +805,11 @@ def summarize(rows, *, min_sample: int = DEFAULT_MIN_SAMPLE) -> dict:
 
     返回 ``{"horizons": [1, 5, ...], <周期>: {...}, ...}``：``horizons`` 是
     升序列表，周期键是 int（JSON 往返后会变字符串，展示层两种都认）。
+
+    超额的中位数（``median_excess``）和均值分开给：超额分布常被几只极端跑赢
+    的票拉高，均值看着不错、中位数却可能是负的，两个数一起看才知道「典型
+    的那笔」到底赚没赚。它和 ``mean_excess`` 共用同一批样本（只算
+    ``excess_pct`` 非 ``None`` 的行），没有样本时是 ``None`` 而不是 0。
     """
     threshold = _as_int(min_sample)
     if threshold is None or threshold < 0:
@@ -839,10 +844,44 @@ def summarize(rows, *, min_sample: int = DEFAULT_MIN_SAMPLE) -> dict:
             "median_ret": _round(statistics.median(sample)) if count else None,
             "win_rate": _round(_win_rate(sample), 4),
             "mean_excess": _round(statistics.mean(excess_sample)) if excess_sample else None,
+            "median_excess": (_round(statistics.median(excess_sample))
+                              if excess_sample else None),
             "win_rate_excess": _round(_win_rate(excess_sample), 4),
             "sample": "ok" if count and count >= threshold else "insufficient",
         }
     return summary
+
+
+def group_rows(rows, *, group_by: str = "instrument_type") -> dict[str, list[dict]]:
+    """按 ``group_by`` 字段把留痕行分组：组名升序，``"unknown"`` 固定排最后。
+
+    只收 ``Mapping``（台账行可能是 JSON 读回的 dict，也可能是调用方手里的
+    其它映射）；``None`` / 字符串 / 数字这类脏行直接跳过，不抛异常。
+
+    分组值必须是**非空字符串**（去空白后）：缺键、空串、数字 / 布尔 / 列表
+    一律进 ``"unknown"`` —— 生产的 ``instrument_type`` 偶尔为空，把空串单独
+    列成一组没有意义，还会让「未知类型」被拆成好几个桶。数据里真的有一组的
+    名字就是 ``"unknown"`` 时，它和兜底桶合并（本来也区分不开）。
+
+    返回普通 ``dict``，值是**原来的行对象**：不复制、不写回，调用方拿到分组
+    后仍能按原引用读到同一行。空输入返回 ``{}``。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in _items(rows):
+        if not isinstance(row, Mapping):
+            continue
+        try:
+            name = _text(row.get(group_by))
+        except (KeyError, TypeError):
+            name = None
+        groups.setdefault(name or "unknown", []).append(row)
+
+    ordered: dict[str, list[dict]] = {}
+    for name in sorted(key for key in groups if key != "unknown"):
+        ordered[name] = groups[name]
+    if "unknown" in groups:
+        ordered["unknown"] = groups["unknown"]
+    return ordered
 
 
 # ---------------------------------------------------------------------------
@@ -995,6 +1034,28 @@ def _total_cell(summary, periods) -> dict:
             _weighted([_num(cell.get("win_rate_excess")) for cell in cells], counts), 4),
         "sample": None,
     }
+
+
+def format_median_excess_line(summary) -> str:
+    """把各周期的 ``median_excess`` 渲染成一行；没有周期时返回空串。
+
+    例：``超额中位数：1 日 +0.42 ｜ 5 日 +0.61 ｜ 10 日 +0.88``。周期来源与
+    顺序复用 ``_summary_horizons()``（升序、去重），数值格式复用
+    ``_number_cell()`` —— 和表格里的超额列逐字一致（正数带 ``+``、两位小数、
+    缺值 ``-``）。
+
+    整行过 ``_clip()``：超过 ``LINE_WIDTH`` 显示列时截断并以 ``…`` 收尾，
+    绝不折行。没有周期（空 summary / 坏输入）返回 ``""``，调用方可以据此
+    决定要不要打印这一行。
+    """
+    periods = _summary_horizons(summary)
+    if not periods:
+        return ""
+    cells = []
+    for horizon in periods:
+        cell = _cell_for(summary, horizon) or {}
+        cells.append(f"{horizon} 日 {_number_cell(cell.get('median_excess'))}")
+    return _clip("超额中位数：" + " ｜ ".join(cells))
 
 
 def format_summary(summary) -> str:

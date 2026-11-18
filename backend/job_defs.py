@@ -823,6 +823,44 @@ def _job_portfolio_review(ctx):
     return JobResult(status=_overall(stages), summary={"stages": stages})
 
 
+def _track_job_result(result):
+    """`track_job` 的失败是 ``error`` 键而不是异常；翻成 `_stage` 认的自报失败。
+
+    不翻的话，「Mongo 连不上 → run_append 返回 error」会被记成 succeeded ——
+    正是 `_self_reported_failure` 那个 docstring 里写的假成功事故形状。
+    """
+    if isinstance(result, dict) and result.get("error"):
+        return dict(result, ok=False)
+    return result
+
+
+def _job_recommendation_track(ctx):
+    """07:50 的留痕追加：补「最近 5 个自然日」里还没写的行（按主键幂等）。
+
+    非 critical：这是旁路观测，Mongo 抖一下不该让盘前那一班岗整体变红；
+    取数/落盘失败由 `track_job.run_append` 降级成结果里的 `error`，
+    `_track_job_result` 再把它标成该阶段失败（但不拖垮整体）。
+    """
+    stages = {}
+    _stage(stages, "recommendation_track",
+           lambda: _track_job_result(
+               __import__("backend.engine.track_job",
+                          fromlist=["x"]).run_append()),
+           critical=False, dry_run=ctx.get("dry_run"))
+    return JobResult(status=_overall(stages), summary={"stages": stages})
+
+
+def _job_recommendation_rebuild(ctx):
+    """周六 09:10：90 天窗口重建，把到期的 None 补成真实收益。"""
+    stages = {}
+    _stage(stages, "recommendation_rebuild",
+           lambda: _track_job_result(
+               __import__("backend.engine.track_job",
+                          fromlist=["x"]).run_rebuild()),
+           critical=False, dry_run=ctx.get("dry_run"))
+    return JobResult(status=_overall(stages), summary={"stages": stages})
+
+
 # 日报依赖的阶段时点。正常情况下从 scheduler_service.DEFAULT_SCHEDULE 读，
 # 但那个模块会拉起 apscheduler（本地/轻量环境不一定装），所以留一份兜底，
 # 并有一条测试在容器里断言两者一致 —— 避免悄悄漂移。
@@ -3147,6 +3185,14 @@ def register_all():
             mode=MODE_SYSTEM, description="组合相关性复盘",
             schedule_hint="16:30 交易日", timeout_seconds=1200,
             misfire_grace_seconds=7200),
+        Job(job_id="recommendation_track", func=_job_recommendation_track,
+            mode=MODE_SYSTEM, description="推荐留痕（到期收益追加）",
+            schedule_hint="07:50 交易日", timeout_seconds=900,
+            requires_trading_day=True, misfire_grace_seconds=7200),
+        Job(job_id="recommendation_rebuild", func=_job_recommendation_rebuild,
+            mode=MODE_SYSTEM, description="推荐留痕重建（补到期收益）",
+            schedule_hint="周六 09:10", timeout_seconds=1800,
+            misfire_grace_seconds=86400),
         Job(job_id="daily_report", func=_job_daily_report,
             mode=MODE_SYSTEM, description="当日汇总报告",
             schedule_hint="17:00 每日", timeout_seconds=300, read_only=True),

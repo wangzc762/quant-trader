@@ -76,7 +76,9 @@ class _FakeEngine:
     def __init__(self, *, rows=None, track_error=None, summary=None,
                  summarize_error=None, append_result=None, append_error=None,
                  format_error=None, summary_text=SUMMARY_TEXT,
-                 merge_result=None, merge_error=None, with_merge=True):
+                 merge_result=None, merge_error=None, with_merge=True,
+                 group_map=None, group_error=None, median_line=None,
+                 with_group=True):
         self.rows = rows if rows is not None else _default_rows
         self.track_error = track_error
         self.summary = summary if summary is not None else {"horizons": [1, 5]}
@@ -91,6 +93,13 @@ class _FakeEngine:
         if not with_merge:
             # 模拟「老引擎没有 merge_track」：删掉实例方法后 getattr 拿不到
             self.merge_track = None
+        self.group_map = group_map
+        self.group_error = group_error
+        self.median_line = median_line
+        if not with_group:
+            # 同上：模拟没有分组能力的老引擎
+            self.group_rows = None
+            self.format_median_excess_line = None
         self.track_calls = []
         self.series_seen = []
         self.bench_seen = []
@@ -98,6 +107,7 @@ class _FakeEngine:
         self.merge_calls = []
         self.summarize_calls = []
         self.format_calls = []
+        self.group_calls = []
 
     def track_rows(self, doc, *, series_for, bench_series=None, **kwargs):
         self.track_calls.append({"doc": doc, "series_for": series_for,
@@ -140,6 +150,17 @@ class _FakeEngine:
         if self.format_error is not None:
             raise self.format_error
         return self.summary_text
+
+    def group_rows(self, rows, *, group_by="instrument_type"):
+        self.group_calls.append({"rows": list(rows), "group_by": group_by})
+        if self.group_error is not None:
+            raise self.group_error
+        if self.group_map is not None:
+            return self.group_map
+        return {"etf_sector": list(rows)}
+
+    def format_median_excess_line(self, summary):
+        return self.median_line if self.median_line is not None else ""
 
 
 def _invoke(argv, *, docs=(), bars=None, engine=None, load_error=None,
@@ -772,6 +793,85 @@ class RecTrackCliRebuildTest(unittest.TestCase):
             "--end", "2026-02-28"], docs=[_doc("2026-02-02")], engine=engine)
         self.assertEqual(code, 1)
         self.assertIn("重建", err)
+
+
+class RecTrackCliByTypeTest(unittest.TestCase):
+    """``--by-type``：每个类型一块、JSON 形状、老引擎缺入口。
+
+    分组本身（组名归一、``unknown`` 沉底）由引擎的
+    ``test_recommendation_track.GroupRowsTest`` 覆盖；这里只管 CLI 怎么把
+    分组结果摆到屏幕上、以及「不支持分组」时怎么失败。
+    """
+
+    _GROUPS = {"etf_sector": [{"code": "A"}], "stock": [{"code": "B"}, {"code": "C"}]}
+
+    def test_blocks_are_printed_per_type(self):
+        engine = _FakeEngine(group_map=self._GROUPS)
+        code, out, err = _invoke(["--by-type", "--start", "2026-02-01",
+                                  "--end", "2026-02-28"],
+                                 docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(engine.group_calls), 1)
+        lines = _lines(out)
+        self.assertIn("【etf_sector】1 行", lines)
+        self.assertIn("【stock】2 行", lines)
+        # 一次总汇总 + 两次分组汇总
+        self.assertEqual(len(engine.summarize_calls), 3)
+        self.assertNotIn("【", "".join(line for line in lines
+                                     if line not in ("【etf_sector】1 行",
+                                                     "【stock】2 行")))
+
+    def test_without_flag_prints_no_blocks(self):
+        engine = _FakeEngine(group_map=self._GROUPS)
+        code, out, _err = _invoke(["--start", "2026-02-01", "--end", "2026-02-28"],
+                                  docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 0)
+        self.assertNotIn("【", out)
+        self.assertEqual(engine.group_calls, [])
+        self.assertEqual(len(engine.summarize_calls), 1)
+
+    def test_median_line_is_appended_per_group(self):
+        engine = _FakeEngine(group_map=self._GROUPS,
+                             median_line="超额中位数：1 日 +0.42")
+        code, out, _err = _invoke(["--by-type", "--start", "2026-02-01",
+                                   "--end", "2026-02-28"],
+                                  docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("超额中位数"), 2)
+
+    def test_group_error_is_rc1(self):
+        engine = _FakeEngine(group_error=RuntimeError("boom"))
+        code, _out, err = _invoke(["--by-type", "--start", "2026-02-01",
+                                   "--end", "2026-02-28"],
+                                  docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 1)
+        self.assertIn("分组", err)
+
+    def test_missing_group_api_is_rc1_and_writes_nothing(self):
+        engine = _FakeEngine(with_group=False)
+        code, _out, err = _invoke(["--by-type", "--start", "2026-02-01",
+                                   "--end", "2026-02-28"],
+                                  docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 1)
+        self.assertIn("group_rows", err)
+        self.assertEqual(engine.append_calls, [])   # 先算分组再落盘
+
+    def test_json_carries_by_type_only_when_asked(self):
+        engine = _FakeEngine(group_map=self._GROUPS)
+        code, out, _err = _invoke(["--by-type", "--json", "--start", "2026-02-01",
+                                   "--end", "2026-02-28"],
+                                  docs=[_doc("2026-02-02")], engine=engine)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(list(payload)[-1], "by_type")
+        self.assertEqual(list(payload["by_type"]), ["etf_sector", "stock"])
+
+        plain = _FakeEngine(group_map=self._GROUPS)
+        code2, out2, _err2 = _invoke(["--json", "--start", "2026-02-01",
+                                      "--end", "2026-02-28"],
+                                     docs=[_doc("2026-02-02")], engine=plain)
+        self.assertEqual(code2, 0)
+        self.assertNotIn("by_type", json.loads(out2))
 
 
 if __name__ == "__main__":

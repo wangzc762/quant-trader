@@ -13140,3 +13140,61 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
 1. 明日 08:45 核对重启后的护栏效果（`deep_signal` 5 → 0–1、日成本 ≈8 → ≤1.6 元）。
 2. `restart_check` 看门狗（每天一次，陈旧时在日报里喊）。
 3. 周报加「本周推荐 vs 指数」一段（数据已在新台账里）。
+
+### 29.1 本轮交付（第 29 轮 optimize：推荐留痕进调度 + 分组汇总）
+
+1. **`backend/engine/recommendation_track.py`**（+61 行）：`summarize()` 每个周期多一个
+   `median_excess`（与 `mean_excess` 同一批样本、空样本 `None`）；新增
+   `group_rows(rows, *, group_by="instrument_type")`（组名升序、`unknown` 沉底、
+   只收 `Mapping`、空值/数字/布尔一律进 `unknown`，返回原行对象不复制）；新增
+   `format_median_excess_line(summary)`（一行「超额中位数：1 日 +0.42 ｜ …」，
+   走 `_clip` 不折行）。测试 88 → 105。
+2. **`backend/engine/track_job.py`**（新，404 行）+ `backend/tests/test_track_job.py`
+   （35 例）：`window_days()`（默认 5 天追加 / 90 天重建，参数错当场 `ValueError`）、
+   `collect_rows()`（只回计数：`start/end/docs/rows/per_doc`，取数链路上任何异常
+   降级成 `error` 键且**五键恒在**）、`run_append()` / `run_rebuild()`（分别走
+   `append_track` / `merge_track`，落盘失败也降级、不抛栈）。
+   测试零 Mongo / 零 K 线：任一取数依赖被注入就不去读真基准（`track_job.py:212`）。
+3. **我串行改的接线**：`backend/schedule_spec.py` 加两条排期（`recommendation_track`
+   07:50 周一至周五、`recommendation_rebuild` 周六 09:10）；`backend/job_defs.py` 加
+   `_job_recommendation_track` / `_job_recommendation_rebuild` 与两条 `Job` 注册
+   （非 critical、`requires_trading_day=True`）；`backend/scripts/recommendation_track.py`
+   加 `--by-type`（每个类型一块「【类型】N 行 + 汇总表 + 超额中位数」，`--json` 时
+   末尾多一个 `by_type` 键，**不带该标志时输出逐字节不变**）。
+
+### 29.2 三个关键决定与理由
+
+- **为什么是 07:50 而不是 15:25/16:20**：第 28 轮实测 T 日 16:25 时
+  `IDX000300`/`510300` 的最后一根仍是 T-1（只有 `159915` 到了 T 日），
+  盘后写台账只会写进 `price=None`；而 `append_track` 按主键去重、**不升级**。
+  放在 `calendar_refresh`（07:30）之后，那天的收盘价已经在库里，追加就能真正测出来。
+- **为什么 `error` 要翻译成「阶段失败」**：`track_job` 用 `error` 键报错（不抛异常），
+  而 `_stage` 的红线是「返回结构化结果自报失败」才算失败。不翻译的话，
+  「Mongo 连不上 → run_append 返回 error」会被记成 `succeeded` —— 正是
+  `_self_reported_failure` docstring 里那种假成功事故。现在非 critical 只退到
+  `partial`，不会拖垮整班岗，但台账里看得见失败。
+- **为什么 `median_excess` 比均值更重要**：台账里 20/60 日的均值被少数极端票拉偏
+  （第 26 轮回填 20 日均值 −6.72、中位 −5.27），只报均值会把「典型那笔」说好。
+
+### 29.3 自检（本地，未跑容器全量——留给 test 相位）
+
+- `test_recommendation_track.py` 105 OK；`test_recommendation_track_cli.py` 74 OK
+  （新增 6 例：分组块、无标志不出块、中位数行、分组异常、缺 `group_rows` 时 rc=1
+  且**不落盘**、JSON 仅在带标志时出现 `by_type`）。
+- `test_track_job.py` 35 OK、`test_job_defs_track_jobs.py` 7 OK（含
+  「error → failed 阶段」「非 critical 只退 partial」「dry_run 不触发」）。
+- `test_job_*.py` 全量 327 OK（其中 `test_job_registry` 的任务总数 17 → 19，
+  已同步注释）；`test_schedule_truth` + `test_schedule_stage_consistency` 通过
+  （新增排期不进 `_EXPECTED_STAGE_TIMES`，日报的必需阶段不受影响）。
+- `test_suite_integrity` 4 OK。
+
+### 29.4 留待下一轮
+
+1. **明天 08:45 之后**核对：07:50 的 `recommendation_track` 是否真的在 `jobs` 台账里
+   留下一条 `succeeded`（若 `paused` 或排期没生效，这里会暴露）。
+2. 明天 08:45 盘前第一次执行新代码（自适应预留 + 深度跳过闸门 + 三行日报）→ 核对
+   `deep_signal` 是否从 5 次降到 0–1、日成本是否从 ≈8 元降到 ≤1.6 元。
+3. 台账的 `median_excess` 在真机跑一次 `--by-type`，看 `stock`/`etf_strategy`
+   的样本不足提示是否按预期出现。
+4. 每阶段测试纪律：新增旁路夹具要扫一遍 7 个 `_job_daily_report` 夹具（本轮没动
+   日报，无需）。

@@ -56,9 +56,10 @@ class RegistryTest(unittest.TestCase):
     def test_register_all_is_idempotent(self):
         job_defs.register_all()
         job_defs.register_all()      # 不应抛「ID 重复注册」
-        # 第一阶段 14 个 + 第二阶段 3 个
-        # （nightly_backtest / weekly_report / retention_maintenance）
-        self.assertEqual(len(jobs.all_jobs()), 17)
+        # 第一阶段 14 个 + 第二阶段 3 个（nightly_backtest / weekly_report /
+        # retention_maintenance）+ 推荐留痕 2 个（recommendation_track /
+        # recommendation_rebuild）
+        self.assertEqual(len(jobs.all_jobs()), 19)
 
     def test_research_jobs_registered(self):
         """第二阶段新增的研究与维护任务必须注册（规格书 §9 / §10.1）。"""
