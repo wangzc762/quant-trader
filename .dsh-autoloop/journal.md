@@ -13557,3 +13557,21 @@ track_line_index=[8]
 1. **明天 08:45 的三项核对**（唯一有时间窗的事）：护栏 `deep_signal` 5 → 0–1、日成本 ≤1.6 元；07:50 台账首跑；周报 `## 11` 落盘。
 2. 周报的「推荐留痕」目前只按周期汇总，缺「按类型」一块（第 25 轮发现 `etf_sector` 20 日 −8.41 而 `stock` +4.45）——把 `--by-type` 的结论搬进周报，用户才看得见「哪类推荐在拖后腿」。
 3. `test_research` 之外，还有几处测试靠「容器有 Mongo」才绿（第 32 轮修的 `_metrics_freshness` 是同类）；可以顺着 `get_db()` 的调用面做一次体检式排查。
+
+### 34.7 容器全量：又一处「本机绿、容器红」的位置断言
+
+首跑（`24040ab`）：`Ran 7527 tests in 219.372s / FAILED (failures=1, skipped=24)`，唯一红：
+
+```
+FAIL: test_report_text_embeds_shadow_line_after_audit (test_job_defs_shadow)
+  self.assertEqual(lines.index(SHADOW_LINE), lines.index(AUDIT_LINE) + 1)
+AssertionError: 6 != 5
+```
+
+原因还是同一类：`JobDefsShadowDailyReportWiringTest._report()` 把每条旁路都桩成空串（「为什么没买」「离买入还差」「闸门」各有一句注释说明为什么必须桩），**新加的「推荐留痕」没桩**。本机没有台账文件 → 这一行本来就是空的 → 绿；容器里台账真实存在 → 多一行 → 位置断言被挤开。
+
+修法（`571ec43`）：给夹具补 `patch.object(job_defs, "_track_line_for_report", return_value="")`，并在旁边写清「不桩它的话，容器里有台账会多一行、本机不会」。断言本身没动 —— 它断言的是「影子紧跟体检」，在把其它旁路都桩空的前提下这个命题仍然成立。
+
+复跑（`571ec43`）：`Ran 7527 tests in 193.653s / OK (skipped=24) / rc=0`，`grep -cE '^(FAIL|ERROR):'` = **0**。
+
+> 这是本项目第 **七** 类「容器红」：**新增旁路 → 位置断言被挤开，且只在容器里红（因为只有容器有真实数据文件）**。判据很简单：凡是 `_job_daily_report` 的夹具，新增旁路就要补一条桩；位置断言尽量改相对顺序（`backend/tests/_report_order.py` 就是为此写的）。
