@@ -4,7 +4,8 @@
 批内只信内存预扣 —— 5 只「恰好 600k 不超线」实际烧了 2.57M（限额 4.28 倍），
 下一批读库剩 0 直接停机。这里覆盖三条修复：
 
-1. ``_resolve_deep_reserve``：默认 ``max(兜底, 最近 p90)``，显式配置优先；
+1. ``_resolve_deep_reserve``：默认 ``max(兜底, 最近 p90)`` 再夹到日限额，
+   显式配置优先且不被夹；
 2. ``_refresh_deep_spend_if_stale``：批内到期重读，且把「已预扣未落库」加回去；
 3. ``_deep_skip_all_candidates`` / ``_want_deep_analysis``：当天没有可执行标的时
    整批降级（默认关，开关打开才生效）。
@@ -64,6 +65,101 @@ class ResolveDeepReserveTest(unittest.TestCase):
         del broken.reserve_from_history
         with mock.patch.object(backend.engine, "deep_budget", broken, create=True):
             self.assertEqual(scheduler._resolve_deep_reserve({}, {}, default=120000), 120000)
+
+    # ── 日限额当 ceiling：生产上是 p90=629411 / 限额=600000 ─────────────
+    def test_adaptive_clamps_p90_to_token_limit(self):
+        """629411 > 600000 时不夹会恒被拦（0 + need > limit），夹到限额才放行一次。"""
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411) as patched:
+            self.assertEqual(
+                scheduler._resolve_deep_reserve({}, {"token_limit": 600000}),
+                600000)
+        patched.assert_called_once_with(floor=120000, ceiling=600000)
+
+    def test_zero_token_limit_does_not_clamp(self):
+        """token_limit=0 的语义是「不限」，ceiling 必须失效。"""
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411) as patched:
+            self.assertEqual(
+                scheduler._resolve_deep_reserve({}, {"token_limit": 0}),
+                629411)
+        patched.assert_called_once_with(floor=120000, ceiling=None)
+
+    def test_missing_or_dirty_token_limit_does_not_clamp(self):
+        for limits in ({}, {"token_limit": None}, {"token_limit": "abc"}):
+            with self.subTest(limits=limits):
+                with mock.patch.object(deep_budget, "reserve_from_history",
+                                       return_value=629411) as patched:
+                    self.assertEqual(
+                        scheduler._resolve_deep_reserve({}, limits, default=120000),
+                        629411)
+                patched.assert_called_once_with(floor=120000, ceiling=None)
+
+    def test_ceiling_below_floor_wins(self):
+        """限额比兜底值还小时，预留必须跟限额（否则一天一次也跑不了）。"""
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411):
+            self.assertEqual(
+                scheduler._resolve_deep_reserve({}, {"token_limit": 50000},
+                                                default=120000),
+                50000)
+
+    def test_explicit_reserve_is_not_clamped(self):
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411):
+            self.assertEqual(
+                scheduler._resolve_deep_reserve(
+                    {"deep_token_reserve": 200000}, {"token_limit": 600000}),
+                200000)
+
+    def test_explicit_reserve_may_exceed_limit_to_disable_deep(self):
+        """显式配得比限额还高 = 故意关掉深析；夹持不能把用户的意思改掉。"""
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411):
+            self.assertEqual(
+                scheduler._resolve_deep_reserve(
+                    {"deep_token_reserve": 900000}, {"token_limit": 600000}),
+                900000)
+
+    def test_static_mode_is_not_clamped(self):
+        """static 分支口径不变：就是兜底常量，不读历史也不夹限额。"""
+        with mock.patch.object(deep_budget, "reserve_from_history",
+                               return_value=629411) as patched:
+            self.assertEqual(
+                scheduler._resolve_deep_reserve(
+                    {"deep_reserve_mode": "static"}, {"token_limit": 50000},
+                    default=120000),
+                120000)
+        patched.assert_not_called()
+
+
+class ReserveSlotBoundaryTest(unittest.TestCase):
+    """闸门边界：恰好用满额度的那一次必须放行，多 1 token 就拒。
+
+    预留夹到日限额之后，生产上第一次深析落在 ``used=0, need=limit`` 这个
+    等号上；闸门若写成 ``>=`` 就会把这一天唯一的一次也拦掉（就是「永久 0 次」
+    那个 bug 的另一种写法）。
+    """
+
+    LIMITS = {"token_limit": 600000, "call_limit": 0}
+
+    def test_exact_fit_at_limit_is_allowed(self):
+        spend = {"tokens": 0, "calls": 0}
+        verdict = scheduler._reserve_deep_slot(self.LIMITS, spend, 600000)
+        self.assertIs(verdict["allow"], True)
+        # 放行即预扣：额度顶到 limit，下一次判定由 allow() 的 used >= limit 拦。
+        self.assertEqual(spend["tokens"], 600000)
+        self.assertEqual(spend["calls"], 1)
+
+    def test_one_token_over_limit_denies(self):
+        spend = {"tokens": 1, "calls": 0}
+        verdict = scheduler._reserve_deep_slot(self.LIMITS, spend, 600000)
+        self.assertIs(verdict["allow"], False)
+        self.assertEqual(verdict["reason"], "insufficient_headroom")
+        self.assertEqual(verdict["tokens_left"], 599999)
+        # 拒绝时不预扣。
+        self.assertEqual(spend["tokens"], 1)
+        self.assertEqual(spend["calls"], 0)
 
 
 class RefreshDeepSpendTest(unittest.TestCase):

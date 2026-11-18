@@ -30,7 +30,6 @@ BASELINE = {
         "_shadow_line_for_report", "_track_line_for_report"}),
     "test_job_defs_audit.py": frozenset({
         "_exec_stats_for_report", "_resume_line_for_report", "_track_line_for_report"}),
-    "test_job_defs_gap_history.py": frozenset({"_track_line_for_report"}),
     "test_job_defs_maturity.py": frozenset({
         "_audit_line_for_report", "_deep_budget_for_report", "_exec_stats_for_report",
         "_news_quality_for_report", "_no_trade_line_for_report", "_resume_line_for_report",
@@ -39,10 +38,7 @@ BASELINE = {
         "_audit_line_for_report", "_deep_budget_for_report", "_exec_stats_for_report",
         "_news_quality_for_report", "_resume_line_for_report", "_shadow_line_for_report",
         "_streak_line_for_report", "_track_line_for_report"}),
-    "test_job_defs_resume.py": frozenset({
-        "_exec_stats_for_report", "_track_line_for_report"}),
     "test_job_defs_shadow.py": frozenset(),
-    "test_job_defs_streak.py": frozenset({"_track_line_for_report"}),
     "test_job_defs_track_line.py": frozenset(),
 }
 
@@ -149,7 +145,13 @@ class ReportBypassGuardStaticTest(unittest.TestCase):
         # 扫描本身失效（目录改了、glob 坏了）时，别让上面几条用例空转成绿灯。
         builders = _report_builders(_repo_root() / "backend" / "tests")
         self.assertGreaterEqual(len(builders), 10, f"只扫到 {len(builders)} 个构造日报的文件")
-        self.assertGreaterEqual(len(BASELINE), 10, f"BASELINE 只剩 {len(BASELINE)} 条")
+        # 基线是「欠账快照」，随还债一路缩到 0 是它的正常归宿 —— 所以**不能**用
+        # 条数当「没空转」的证据（第 41 轮还掉三只欠账时，写死的下界 10 反而成了
+        # 还债的障碍）。只校验结构：条目都是真的构造者，且不超过构造者数量。
+        self.assertLessEqual(len(BASELINE), len(builders),
+                             f"BASELINE 有 {len(BASELINE)} 条，但只扫到 {len(builders)} 个构造者")
+        unknown = sorted(set(BASELINE) - set(builders))
+        self.assertEqual(unknown, [], f"BASELINE 里这些文件已不再构造日报：{unknown}")
 
 
 if __name__ == "__main__":

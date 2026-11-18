@@ -311,6 +311,7 @@ class JobDefsStreakReportTest(unittest.TestCase):
                                   return_value=(None, "")), \
                 mock.patch.object(job_defs, "_deep_budget_for_report", return_value={}), \
                 mock.patch.object(job_defs, "_exec_stats_for_report", return_value={}), \
+                mock.patch.object(job_defs, "_track_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_streak_line_for_report",
                                   return_value="闸门：已关 52 天（历史最长防御 52 天）"):
             result = job_defs._job_daily_report({"dry_run": False})

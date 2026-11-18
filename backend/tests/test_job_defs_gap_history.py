@@ -188,6 +188,7 @@ class DailyReportUnaffectedTest(_GapHistoryBase):
                 mock.patch.object(job_defs, "_news_quality_for_report", return_value=(None, "")), \
                 mock.patch.object(job_defs, "_deep_budget_for_report", return_value={}), \
                 mock.patch.object(job_defs, "_exec_stats_for_report", return_value={}), \
+                mock.patch.object(job_defs, "_track_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_calendar_trusted", return_value=False), \
                 mock.patch.object(scheduler_store, "list_runs", return_value=[]):
             result = job_defs._job_daily_report({"dry_run": True})

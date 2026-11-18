@@ -221,6 +221,21 @@ def _reserve_deep_slot(limits: dict, spend: dict, reserve: int) -> dict:
     return verdict
 
 
+def _deep_token_ceiling(limits: dict) -> int | None:
+    """日限额作为预留值的上限：``> 0`` 才算，缺失/0/脏值 → ``None``（不封顶）。"""
+    try:
+        raw = (limits or {}).get("token_limit")
+    except AttributeError:
+        return None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > 0 else None
+
+
 def _resolve_deep_reserve(analysis_cfg: dict, limits: dict, *,
                           default: int = DEFAULT_DEEP_TOKEN_RESERVE) -> int:
     """单只深度分析要预留多少 token。
@@ -230,12 +245,17 @@ def _resolve_deep_reserve(analysis_cfg: dict, limits: dict, *,
     不超线」，真实烧到 2.57M = 限额的 4.28 倍，下一批读库剩 0 直接停机。
 
     取值顺序：
-    1. ``analysis.deep_token_reserve`` 显式配置（人说了算，可为 0 = 不预扣）；
+    1. ``analysis.deep_token_reserve`` 显式配置（人说了算，可为 0 = 不预扣；
+       配得比日限额还高 = 彻底关掉深度分析，下面的封顶不作用于显式配置）；
     2. ``analysis.deep_reserve_mode = "static"`` → 退回旧的常量口径；
-    3. 默认（adaptive）→ ``max(兜底值, 最近 14 天 p90)``，读不到历史就退回兜底值。
+    3. 默认（adaptive）→ ``max(兜底值, 最近 14 天 p90)``，读不到历史就退回兜底值，
+       最后**夹到日限额**（``limits["token_limit"]``，``> 0`` 才生效）。
 
-    注意上限不在函数里做：若 p90 本身就超过日限额，说明「一天只够一次深析」是
-    事实，应当如实拦下来并让日志说清楚，而不是偷偷把预留压回限额以下。
+    为什么 adaptive 必须夹：生产 p90 = 629411 而日限额 = 600000，
+    ``0 + 629411 > 600000`` 恒成立，闸门会把深度分析永久拦成 **0 次**；而真实
+    情况是「额度恰好够一次」。夹到限额后 ``0 + 600000 > 600000`` 不成立，第一次
+    放行、第二次因已用 >= 限额被拦 —— 正是「一天一次」。要彻底关掉深析，请显式
+    配 ``analysis.deep_token_reserve`` 高于日限额（显式配置最高优先，不被夹）。
     """
     try:
         explicit = (analysis_cfg or {}).get("deep_token_reserve")
@@ -247,13 +267,22 @@ def _resolve_deep_reserve(analysis_cfg: dict, limits: dict, *,
     mode = str((analysis_cfg or {}).get("deep_reserve_mode") or "adaptive").strip().lower()
     if mode == "static":
         return floor
+    ceiling = _deep_token_ceiling(limits)
     try:
         from backend.engine import deep_budget
-        estimate = int(deep_budget.reserve_from_history(floor=floor))
+        try:
+            estimate = int(deep_budget.reserve_from_history(floor=floor,
+                                                           ceiling=ceiling))
+        except TypeError:
+            # 旧版 deep_budget 还没有 ceiling 形参：退回两参调用，下面照样夹。
+            estimate = int(deep_budget.reserve_from_history(floor=floor))
     except Exception as e:      # 预算模块缺失/读库失败：退回兜底值，不拦分析
         logger.debug("[deep_budget] 预留估算失败，退回 %s: %s", floor, e)
         return floor
-    return max(floor, max(0, estimate))
+    value = max(floor, max(0, estimate))
+    # 夹同样在这里做一遍：ceiling 已交给 deep_budget，但预留值不能依赖被调用方
+    # 一定支持这个形参（旧部署 / 桩）。
+    return value if ceiling is None else min(value, ceiling)
 
 
 def _nav_budget(analysis_cfg: dict, total_assets) -> dict | None:
@@ -999,16 +1028,21 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                         deep_limits.get("token_limit"), deep_limits.get("call_limit"),
                         deep_reserve)
             token_limit = int(deep_limits.get("token_limit") or 0)
-            if token_limit and deep_reserve > token_limit and not fast:
-                # 一次深析就超过整天的额度：这不是「预留太保守」，而是额度配错了。
-                # 不在这里改额度（钱是用户的），只把事实喊出来。
+            if token_limit and deep_reserve >= token_limit and not fast:
+                # 单只预留已经顶到（或超过）整天的额度：今天最多跑 1 次深析，
+                # 显式预留高于限额时连 1 次都跑不了。这不是「预留太保守」，而是
+                # 额度（QT_DEEP_DAILY_TOKEN_BUDGET）本身就只够一次；不在这里改
+                # 额度（钱是用户的），只把事实喊出来。
                 # fast=True 时压根不会选深度分析器，喊这句只会变成噪声
                 # （既有用例 test_fast_mode_bypasses_gate_when_budget_exhausted
                 # 就断言 fast 模式不产生 WARNING）。
+                runs_hint = ("今天最多 1 次深度分析" if deep_reserve <= token_limit
+                             else "深度分析会被全部拦下（显式预留高于限额 = 关掉深析）")
                 logger.warning(
-                    "[%s] 单只预留 %s token 已超过日限额 %s：今天最多跑 0~1 次深度分析，"
-                    "其余会降级为快速分析。要恢复多只深析请提高 QT_DEEP_DAILY_TOKEN_BUDGET",
-                    mode, deep_reserve, token_limit)
+                    "[%s] 单只预留 %s token 已达日限额 %s token：%s，"
+                    "其余会降级为快速分析。这不是预留太保守，而是额度只够一次；"
+                    "要提高额度请改 QT_DEEP_DAILY_TOKEN_BUDGET",
+                    mode, deep_reserve, token_limit, runs_hint)
             if deep_spend.get("unavailable"):
                 logger.warning("[%s] 今日深度分析用量读不到，本轮不做预算拦截", mode)
     except Exception as e:
