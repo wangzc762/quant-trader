@@ -12436,3 +12436,101 @@ rc=0
 1. 明天的成本预测核对（第 17/18 轮遗留）：`deep_signal` 是否从 5 次降到 0–1 次。
 2. `restart_check.py` 挂看门狗（避开 08:45–09:00、14:50–15:10）。
 3. 19.2 的工具化后，考虑把「近 20 日推荐 vs 指数」加进周报（现在周报只有篮子/现行对比）。
+
+### 20.1 根因：防御档读错了列名，宽基/策略 ETF 的豁免从来没生效过
+
+第 19 轮看到的矛盾（`regime_blocked=False` 但理由是「防御档暂停新开仓」）根因非常简单：
+
+**候选帧里标的类型的列名是 `_itype`，`instrument_type` 只存在于落库文档里。**
+
+- `backend/engine/screener.py:262/266`、`4713/4717` 建帧时写的是 `df["_itype"]`；
+- `backend/engine/screener.py:1041`、`3527` 落库时才映射成 `"instrument_type": row.get("_itype")`。
+
+而两个分配阶段的拦截判断读的是 `instrument_type`：
+
+- `backend/engine/screener.py:1428`（多轮）：`_blocked_by_regime(r.get("instrument_type"), allow_broad)`
+- `backend/engine/screener.py:2652`（单轮）：`_blocked_by_regime(row.get("instrument_type"), regime_allow_broad)`
+
+候选帧里没有这个键 → `row.get(...)` 恒为 `None` → `str(None or "")` 得 `""` → 不在
+`("etf_broad", "etf_strategy")` 里 → **恒判「拦」**。于是只要处在防御档且 `allow_buy_broad=True`，
+**所有候选（包括本该放行的宽基/策略 ETF）都被标成「防御档暂停新开仓」、数量 0**。
+落库前 `screener.py:540` 用的是文档行（有 `instrument_type`），所以字段又显示「不拦」——
+这就是「字段说放行、理由说拦截」的完整解释。
+
+影响：第 19 轮统计的「防御档里放行类型 + 过线 + 买得起 = 8/29 天，但 `can_buy>0` 只有 5 天」
+以及 11-03 之后连续 12 个交易日 0 可买，主要都是这条造成的（不是策略不想买）。
+
+### 20.2 修复（commit `639088d`）
+
+- 新增 `_clean_type()` / `_row_type()`（`backend/engine/screener.py:4045-4075`）：统一按
+  `_itype` → `instrument_type` 取类型，`NaN`/`None`/`""`/`"nan"` 一律视为缺失。
+- `_blocked_by_regime(itype, allow_buy_broad, code=None)`（4077-4097）：类型缺失时用
+  `_classify_etf(_norm_code(code))` 按代码兜底，仍判不出才拦；`allow_buy_broad=False`
+  仍直接 `return False`（原语义不变）。
+- 两处调用点改成 `_row_type(...)` 并传 `code=`（多轮 1428-1429、单轮 2665-2666）。
+- 单轮 2648-2688：不再无条件继承裸 `can_buy=False`；`signal_conflict`、`qbot_evaluable=False`、
+  `data_gap` 三条仍然硬拦；纯「上一阶段不可买」的原因落到 `detail["pre_stage_note"]`，
+  不再被 2714-2721 硬编码成防御档文案。
+- 新测试 `backend/tests/test_screening_regime_broad.py` 27 例（含 `510880`/`510720` 的真实矛盾、
+  `159887` 行业 ETF 作为负控、「上一阶段 can_buy=False 但无原因」应重新评估）。
+
+修复前的红灯（worker 在干净 HEAD 的临时 worktree 复跑）：`FAILED (failures=9, errors=18)`，
+原文 `AssertionError: False is not true : 510880 应可买，实际 reason=防御档暂停新开仓（只有宽基/策略 ETF 可买）`。
+
+### 20.3 用 2026-11-10 的真实文档回放
+
+探针 `r20_replay.py`（容器内、只读）：把该文档 15 个候选还原成**分配前的输入帧**
+（只留 `code/name/_itype/price/score/qbot_strategy_score/qbot_evaluable/data_gap`，不带 `can_buy`），
+再调 `_attach_recommendations(..., regime_allow_broad=True)`：
+
+| 标的 | 类型 | 修复前 | 修复后 |
+|---|---|---|---|
+| `510880` 红利ETF | etf_strategy | qty 0、can_buy False、理由「防御档暂停新开仓」 | **qty 300、can_buy True** |
+| `510720` A50ETF | etf_strategy | qty 0、can_buy False | **qty 700、can_buy True** |
+| `159887` 银行ETF | etf_sector | qty 0（正确） | qty 0（仍正确，负控） |
+
+合计建议数量 0 → 2,900 股/份（≈1,736 元，未超 2×1,116 的单标上限）。
+
+### 20.4 新工具 `recommendation_review`（把 19.2 固化）
+
+`backend/scripts/recommendation_review.py`（1,044 行）+ `backend/tests/test_recommendation_review.py`（48 例）。
+口径：入场 = 文档日收盘（**不用文档里的 `price` 字段**）、出场 = 以 `IDX000300` 交易日序列为准的第
+n 个交易日收盘；三组（`can_buy` 候选 / 当天全部候选 / 指数）；缺价、未来数据不足分别计数、不进均值。
+
+真机首跑（冻结快照、`QUANT_BARS_COLLECTION=daily_bars_frozen`）：
+
+```
+文档 86 份，可用 41 份
+跳过：缺价 122、未来数据不足 457、非交易日 1、无日期 0、无候选 0
+口径          5日 均值   胜率   10日 均值   胜率   20日 均值   胜率
+可买            -1.39   +35.3     -2.65   +34.4     -6.88   +19.2
+池子            -0.26   +46.3     -1.92   +36.1     -5.67   +22.2
+指数            -1.39   +20.4     -2.60   +12.8     -6.23    +3.5
+can_buy − 池子  -0.36   +47.1     -0.43   +53.1     -0.99   +34.6
+池子 − 指数     +1.11   +65.8     +0.86   +55.6     +0.69   +70.4
+提示：≈ 8 个独立 5 日块（41 个有效文档 / 5）
+```
+
+两点解读：
+1. **`can_buy` 这一档再次全面输给自己的池子**（−0.36/−0.43/−0.99），与第 19 轮探针
+   （−0.17/−0.15/−0.60）方向一致、量级相当 —— 两次口径不同（样本 41 vs 67）都指向同一结论。
+2. 「池子 − 指数」这次三个窗口都是**正**的（+1.11/+0.86/+0.69），而第 19 轮探针 20 日是 −1.01。
+   差别在样本区间：冻结快照只到 **2026-11-06**，晚于它的文档全部因「缺价」被跳过，
+   所以这份汇总实际只覆盖 8 月中旬前 → 10 月中旬（≈8 个独立 5 日块）。
+   这提醒我：**别把 8 个独立块的均值当结论**，工具里那行「≈ N 个独立 5 日块」就是为此留的。
+
+确定性：连跑两次输出 163 行、`Get-FileHash` 相同。
+
+### 20.5 剩余风险与下一步
+
+1. `159887` 这类行业 ETF 在 `_itype` 为 NaN 时按 `_classify_etf` 兜底仍会被拦（正确），但
+   `510720` 不在 `_STRATEGY_ETF` 名单里 → 代码兜底会判 `etf_sector`。生产帧有 `_itype` 不受影响，
+   这条只是「类型彻底丢失时」的第二道保险，已写进 worker 的风险说明。
+2. 「裸 `can_buy=False` 不再无条件继承」放松了一点：若未来某个阶段只靠这个字段否决、却不写
+   `signal_conflict`/`pre_stage_note`，会被「复活」。当前仓库只有 `signal_conflict` 这么写，已有用例守着。
+3. `recommendation_review` 的样本受快照截止日限制；要评估 11 月以后的日子，需要另跑一次
+   `daily_bars`（但那条路径有 partial bar 风险）或等快照重建。
+4. 下一步优先级：①修完后跑一遍「如果 11-03 之后按新口径，会推荐什么」的只读回放（需要重算候选，
+   成本较高，先估工）②把 `regime_blocked` 的数字口径在日报里对齐（现在 summary 用的是文档行，
+   与分配阶段同源，修完应一致）③`recommendation_review` 加「按类型分组」（ETF vs 个股），
+   回答「输给池子是因为买了 ETF 吗」。
