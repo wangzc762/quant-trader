@@ -4169,3 +4169,42 @@ can_buy 里 32/56 是行业 ETF 且最差（5 日 −2.06、20 日 −8.41）；
 ### 99.6 下一步
 
 ①汇总加「超额中位数」并按 `instrument_type` 拆分；②把 `--append` 挂到盘后任务，让台账自己长；③明天 08:45 核对重启后的护栏效果（`deep_signal` 5 → 0–1、日成本 ≈8 → ≤1.6 元）；④`restart_check` 看门狗与周报推荐对比仍欠着。
+
+## §100 推荐留痕进调度：台账开始自己长（第 28–29 轮）
+
+### 100.1 一句话
+
+线上推荐台账从「手工跑一次」变成「每天 07:50 自己追、每周六 09:10 自己重建」，汇总也补上了超额中位数与按标的类型分组。
+
+### 100.2 为什么是这个时点
+
+第 27 轮留下两件事：汇总缺 `median_excess` 与类型分组；台账只长过一次（4440 行、1904 行未到期）。
+
+本轮先量了「挂在哪个时点安全」：16:25 时 `IDX000300` 最新一根还是 2026-11-17，只有 `159915` 有 11-18 的收盘 —— **盘后写台账会把今天的行写成 `price=None`**，而 `append_track` 按主键跳过、不升级，这些洞只能等 `--rebuild` 才能补。所以任务挂在**次日 07:50**（`calendar_refresh` 07:30 之后，那时上一交易日的收盘价已经到了）。
+
+### 100.3 新增能力
+
+| 能力 | 位置 | 说明 |
+|---|---|---|
+| `median_excess` | `backend/engine/recommendation_track.py` `summarize()` | 与 `mean_excess` 同样本；空样本 `None` |
+| `group_rows()` | 同文件 | 按 `instrument_type` 分组，`unknown` 沉底 |
+| `format_median_excess_line()` | 同文件 | 一行「超额中位数：…」 |
+| `--by-type` | `backend/scripts/recommendation_track.py` | 每类型一块；老引擎缺 `group_rows` → rc=1 |
+| `track_job` 模块 | `backend/engine/track_job.py`（新） | `collect_rows` / `run_append` / `run_rebuild`，取数异常降级成 `error` 键 |
+| 两个调度任务 | `backend/schedule_spec.py` | `recommendation_track` 07:50 交易日；`recommendation_rebuild` 周六 09:10 |
+| 失败翻译 | `backend/job_defs.py` `_track_job_result()` | `error` → `ok: False`，避免 Mongo 挂掉被记成 succeeded |
+
+### 100.4 一个被真机抓到的缺口
+
+`--days 90` 的总表 60 日 `n=0`：60 个交易日约需 85 个自然日才到期，90 天窗口卡在边界。`REBUILD_DAYS` 改 180 后真机 60 日 **n=379 / 均值 −9.67 / 中位 −10.31 / 超额 −1.20**，与第 26 轮首次回填逐位一致 —— 说明重建与首次回填是同一套口径。
+
+### 100.5 验收
+
+- 容器全量：`Ran 7470 tests in 199.729s / OK (skipped=24) / rc=0`、0 失败（7405 + 65）。
+- 端到端 17/17：注册表 19 任务、`next_fire_time` 周五 07:50 / 周六 09:10、`window_days`、append 幂等（第二次 0 行）、rebuild 计数四键、`_track_job_result` 的失败翻译。
+- 生产：17:05:49 重启后 `[recommendation_track] 已注册：07:50 交易日`、`[recommendation_rebuild] 已注册：周六 09:10`、`任务数=18`（19 注册、1 暂停）、`tracebacks=0`；`restart_check`「无需重启」。
+- 提交 `c5c14cf`（功能）+ `ff2e943`（重启证据）+ `a4d52fd`（窗口修复）。
+
+### 100.6 下一步
+
+①明天 08:45 后核对护栏效果与 07:50 台账首跑；②`PausedJobTest` 的顺序依赖改成 `setUp` 显式注册；③`restart_check` 做每日看门狗；④周报加「推荐 vs 篮子」对比。

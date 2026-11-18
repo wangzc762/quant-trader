@@ -13226,3 +13226,36 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
 - 真机复验 `--days 180`：60 日 n=379、均值 −9.67、中位 −10.31、超额 −1.20
   —— 与第 26 轮首次回填的 4440 行完全一致（说明口径自洽）。
 - 代价：周六重建多读约一个月文档（86 份 → 约 130 份），仍是几十秒级。
+
+## 第 29 轮 test（2026-11-18 傍晚）
+
+### 29.1 容器全量与端到端
+
+- 容器全量（`a4d52fd`）：`Ran 7470 tests in 199.729s / OK (skipped=24) / rc=0`，`grep -cE '^(FAIL|ERROR):'` = 0。
+- 预期 7405 + 65 = 7470，命中（引擎 105−88 = 17、`track_job` 35、`job_defs_track_jobs` 7、CLI 6）。
+- 端到端 `r30_verify.py` **17/17 PASS**：
+  - 注册表 19 个任务包含 `recommendation_track` / `recommendation_rebuild`；两者 `_gate_for(...)` 都是 `None`；`DEFAULT_PAUSED_JOBS` 仍只有 `nightly_backtest`。
+  - `next_fire_time` 从 2026-11-19 10:00 起算 → track `2026-11-20 07:50`、rebuild `2026-11-21 09:10`（周五/周六，符合预期）。
+  - `window_days(5, today=2026-11-19)` → `("2026-11-15", "2026-11-19")`。
+  - `run_append(days=5, path=/tmp/…)` → `docs=3 / rows=225 / written=225`，同一命令再跑一次 `written=0`（幂等）。
+  - `run_rebuild(days=180)` → `added=4215 / updated=2235 / kept=0 / dropped=0 / total=4440`。
+  - `_track_job_result({"error": "boom"})` → `ok=False`；正常 dict 原样透传。
+- 验证全程用临时路径 `/tmp/r30_track_verify.jsonl`，**没有碰线上台账**。
+
+### 29.2 5 个自然日只能拿到 3 份文档
+
+- 窗口 11-15 ~ 11-19 内只有 3 份 `screening_results`，算出 225 行。这也是窗口按「自然日」而不是「交易日」的原因 —— 周一早上要能覆盖到上周五。
+
+### 29.3 两个自己的坑
+
+1. `Set-Content` 写出来的 `.sh` 是 CRLF，`sh` 把 `\r` 带进路径 → `grep: /app/data/full_suite_r30.txt\r: No such file`；而 `Set-Content` 命令里的 `|` 又会被 PowerShell 先解释掉。**结论**：远端脚本一律用 write 工具写 LF 文件再 scp。
+2. `ssh host 'docker exec … | grep …'` 的管道同样由 PowerShell 解释 → 检查逻辑必须放进 `.sh`，ssh 侧只执行 `sh /tmp/x.sh`。
+
+### 29.4 这个改动带来的真实收益
+
+- 明天 07:50 起台账会自己长：每天覆盖最近 5 个自然日，`merge_track` 保留「昨天写了但还没到期」的行；周六 09:10 用 180 天窗口重建，顺带补齐 60 日样本（n=379）。
+- 今天补跑 `--days 90` 暴露的「60 日 n=0」是窗口与到期时间不匹配，已在 `a4d52fd` 修掉，180 天复验与首次回填逐位一致。
+
+### 29.5 下一轮优先级
+
+①明天 08:45 之后核对两件事：护栏效果（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）与 07:50 台账是否真的多了行；②`PausedJobTest` 的顺序依赖改成 `setUp` 里显式 `register_all()`；③`restart_check` 做成每日看门狗（rc=3 时写进日报告警）；④周报加「推荐 vs 篮子」对比。
