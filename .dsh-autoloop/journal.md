@@ -13304,3 +13304,58 @@ rows_by_type: etf_sector 3330 / stock 465 / etf_broad 440 / etf_strategy 205
 ### 30.6 回滚
 
 周报/体检都是只读展示层，出问题回滚一次提交即可；不涉及调度与交易路径。
+
+### 31.1 交付（commit `5dabc5b`）
+
+| 位置 | 内容 |
+|---|---|
+| `backend/research/weekly_report.py` | `TRACK_PATH`、`_track_block()`、`build_payload(..., track_path=None)` 末尾追加 `recommendations`、`render_markdown()` 追加 `## 11. 推荐留痕` |
+| `backend/scripts/audit_production.py` | `load_track_state()`、`build_report(..., track=None)` 末尾追加 `track` 键、`format_report()` 在「为什么没买」之后插一行 `留痕：…`；`main()` 里取数并传入 |
+| 新测试 | `test_weekly_report_track.py`（17 例）、`test_audit_track.py`（27 例） |
+
+两条原则都落实了：**没有数据时整块/整行不出现**（不是空 dict、不是 `n/a` 一行），**不改 `status`/`warnings`/`rc`**。本地 `test_weekly_report_track + test_audit_track + test_audit_production + test_suite_integrity` → `Ran 104 / OK`。
+
+### 31.2 真机验证（`/app/data/recommendation_track.jsonl`，只读）
+
+周报（W46 = 2026-11-09 ~ 11-15）：`recommendations` 在 payload **最后一位**，`rows=380`，`horizons` 里 1 日 n=15、其余 n=0 —— 因为 11-09~11-13 那批的 5 日出场日还没到（11-13 + 5 个交易日 ≈ 11-20）。这正是「只报可测量的」应有的样子。
+
+```
+## 11. 推荐留痕
+
+本周 2026-11-09 ~ 2026-11-15，380 行
+
+| 周期 | n | 均值 | 中位数 | 超额均值 | 超额中位数 | 超额胜率 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 日 | 15 | -0.41 | -0.31 | -0.33 | -0.40 | 46.67% |
+| 5 日 | 0 | n/a | n/a | n/a | n/a | n/a |
+...
+```
+
+体检行：
+
+```
+留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）
+```
+
+`--json` 与文本同源（都读 `report["track"]`）；没有 `track` 键时整行不出现、报表逐字节不变。
+
+### 31.3 一处口径更正（重要）
+
+第 26 轮我记的「5 日 n=972、超额 +0.95」是**去重前**（6450 行）的数字。去重后 4440 行的真实样本（本轮直接在容器里数了一遍）：
+
+```
+each horizon rows: 888
+measured:  1 日 707 / 5 日 642 / 10 日 567 / 20 日 473 / 60 日 147
+sum = 2536   ← 与第 27 轮「ret 非 None 行数 = 2536」独立核对一致
+```
+
+所以体检行显示的 `+0.73pp / n=642` 才是当前口径；`summary_n` 与逐行计数逐位相同，说明汇总没有算错。
+
+### 31.4 两个小设计决定
+
+- **周报里 0 样本的周期也列出来**（显示 `n/a`）：读者需要知道「5 日还没到期」，而不是以为工具坏了；但整块 0 行时**整块省略**。
+- **体检行固定看 5 日**（没有 5 日就退到最小的可用周期，并在行内写明是几日）：与历史复盘、影子基准的窗口一致。
+
+### 31.5 下一轮优先级
+
+①明天 08:45 后核对三件事：护栏（`deep_signal` 5 → 0–1、日成本 ≤1.6 元）、07:50 台账首跑是否多行、周报 `## 11` 是否出现在真实周报文件里（周六 09:00 才生成，可手动触发一次到 `/tmp` 验证）；②`test_research` 里 3 个 `QualityGateTest` 在**本机**红、在容器绿（第 40 轮前就存在）—— 与「本机无 Mongo + 当天日期」有关，等有闲时改成不依赖真实星期几；③体检行将来若加「影子」行，位置需要与 `_track_line` 的插入点重新核对。

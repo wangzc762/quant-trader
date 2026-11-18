@@ -4208,3 +4208,37 @@ can_buy 里 32/56 是行业 ETF 且最差（5 日 −2.06、20 日 −8.41）；
 ### 100.6 下一步
 
 ①明天 08:45 后核对护栏效果与 07:50 台账首跑；②`PausedJobTest` 的顺序依赖改成 `setUp` 显式注册；③`restart_check` 做每日看门狗；④周报加「推荐 vs 篮子」对比。
+
+## §101 周报与体检接入推荐留痕（第 30–31 轮）
+
+### 101.1 一句话
+
+推荐留痕台账此前只在文件里，现在周报有一节（`## 11. 推荐留痕`）、体检有一行（`留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）`），两处都只读、缺数据时整块/整行不出现。
+
+### 101.2 为什么
+
+台账从第 29 轮起由 `recommendation_track`（07:50）与 `recommendation_rebuild`（周六 09:10）自动维护，但日报、周报、体检三个入口一个都没读它 —— 数据在长，没人看得见。选择周报 + 体检而不是日报：周报是「复盘」的天然位置，体检是用户每天手工跑的那条命令。
+
+### 101.3 实现要点
+
+| 文件 | 改动 |
+|---|---|
+| `backend/research/weekly_report.py` | `build_payload(..., track_path=None)` 末尾追加 `recommendations`；`render_markdown()` 追加 `## 11.` 一节；`_track_block()` 全兜底，读挂/缺失/窗口内 0 行 → 整块不出现 |
+| `backend/scripts/audit_production.py` | `load_track_state()`、`build_report(..., track=None)`、`format_report()` 插一行、`main()` 取数透传 |
+| 测试 | `test_weekly_report_track.py` 17 例、`test_audit_track.py` 27 例 |
+
+三条不变量：新键只追加在末尾（`recommendations` 在 `warnings` 之后、`track` 在 `resume` 之后）；缺数据不改变 `status`/`warnings`/`rc`；文本与 `--json` 同源（渲染层不重新取数）。
+
+### 101.4 口径更正
+
+第 26 轮记的「5 日 n=972 / 超额 +0.95」是**去重前 6450 行**的数字。去重后 4440 行的真实样本：1 日 707 / 5 日 642 / 10 日 567 / 20 日 473 / 60 日 147，合计 **2536** —— 与第 27 轮独立核对的 2536 一致。体检行显示 +0.73pp / n=642 是当前口径。
+
+### 101.5 验收
+
+- 本地：`test_weekly_report_track + test_audit_track + test_audit_production + test_suite_integrity` → `Ran 104 / OK`。
+- 真机：周报 W46 块出现、`recommendations` 在最后一位、`rows=380`、1 日 n=15（其余未到期）；体检行 `留痕：4440 行｜最新 2026-11-18｜5 日超额 +0.73pp（n=642）`、行长 ≤100、`--json` 同源、无 `track` 键时整行不出现。
+- commit `5dabc5b`，服务器 reset 同点。
+
+### 101.6 下一步
+
+①明天 08:45 后核对护栏效果与 07:50 台账首跑；②手动触发一次周报生成到临时目录，确认 `## 11` 出现在真实 markdown 文件；③`test_research` 的 3 个 `QualityGateTest` 在本机红、容器绿（与无 Mongo/真实日期有关），找个窗口改成不依赖真实星期几。
