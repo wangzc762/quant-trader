@@ -4012,3 +4012,48 @@ token**；未配置时 `_merge_nav_limit(limits, None) is limits`。
   可接受；若将来页面/接口也调它，要按 `(day)` 缓存。
 - sim 模式尚未接线（`total_assets` 只在 real 分支有值，模块里已有 `_sim_total_assets()`）。
 - 深析额度 A/B/C（§88）仍待用户定。
+
+## §96 防御档的宽基/策略 ETF 豁免从来没生效过（第 20–21 轮）
+
+**96.1 一句话**
+
+候选帧里类型列叫 `_itype`，`instrument_type` 只出现在落库文档里；而防御档的两处拦截
+判断读的是 `instrument_type` → 恒 `None` → 恒不豁免。于是防御档下**所有**候选都被标成
+「防御档暂停新开仓」、数量 0，而落库字段又显示 `regime_blocked=False` —— 从 11-03 起连续
+12 个交易日 0 可买，一半原因在这里。
+
+**96.2 改了什么（`639088d`）**
+
+| 位置 | 改动 |
+|---|---|
+| `backend/engine/screener.py:4045-4075` | 新增 `_clean_type()` / `_row_type()`，统一按 `_itype` → `instrument_type` 取类型，`NaN/None/""/"nan"` 视为缺失 |
+| `backend/engine/screener.py:4077-4097` | `_blocked_by_regime(..., code=None)`：类型缺失时按代码 `_classify_etf` 兜底 |
+| `backend/engine/screener.py:1428`、`2665` | 两处调用点改用 `_row_type(...)` 并传 `code=` |
+| `backend/engine/screener.py:2648-2688` | 单轮不再无条件继承裸 `can_buy=False`；`signal_conflict`/`qbot_evaluable`/`data_gap` 仍硬拦，其余原因落到 `detail["pre_stage_note"]` |
+
+**96.3 新增能力**
+
+- `backend/scripts/recommendation_review.py`：推荐清单前瞻收益复盘（`can_buy` 候选 /
+  当天全部候选 / 沪深300 三组，5/10/20 日），入场 = 文档日收盘、出场按 `IDX000300`
+  交易日序列；真机首跑 86 份文档 → 可用 41 份，`can_buy − 池子 = −0.36/−0.43/−0.99`。
+- `backend/scripts/regime_streak.py`…（见 §94）
+
+**96.4 验收**
+
+- 容器全量 `d820c69`：`Ran 7054 / OK (skipped=24) / rc=0`（0 个 FAIL/ERROR）。
+- 端到端 8/8：11-10 回放五只策略 ETF 拿到 300/700/600/600/500 股、行业 ETF 仍 0；
+  11-18 文档 13 只行业 ETF 全 0、两只策略 ETF 虽有数量但低于 `BUY_MIN`（上游会挡，正确）。
+- `recommendation_review` 连跑两次 md5 相同（163 行）、非法参数 rc=2。
+
+**96.5 已知边界**
+
+- `510720`（A50ETF）不在 `_STRATEGY_ETF` 名单，**类型彻底丢失**时按代码兜底会判
+  `etf_sector` 而被拦；生产帧有 `_itype`，不受影响。
+- 裸 `can_buy=False` 不再无条件继承，理论上给「只靠这个字段否决却不写原因」的路径开了
+  一道口子；当前仓库只有 `signal_conflict` 这么写，且有用例守着。
+
+**96.6 下一步**
+
+- 明天 08:45 核对修复首次生效（防御档下策略 ETF 是否出现数量）。
+- `recommendation_review` 加按类型分组，回答「输给池子是不是因为都是 ETF」。
+- 「该不该直接持池子」需要一个与 45 段同口径的对照实验。

@@ -12568,3 +12568,91 @@ can_buy − 池子  -0.36   +47.1     -0.43   +53.1     -0.99   +34.6
 - `05865ef`：journal 20.1–20.8。
 - 本地与服务器 HEAD 均为 `05865ef`，工作树干净；容器回放与工具首跑都是在 `639088d` 上做的。
 - 容器全量测试留到 test 相位（基线 6979，本轮新增 75 例 → 预期 7054）。
+
+### 21.1 容器全量
+
+`d820c69`（修复 + 两个新模块 + journal）上：
+
+```
+0                     <- grep -cE "^(FAIL|ERROR):"
+Ran 7054 tests in 215.239s
+OK (skipped=24)
+rc=0
+```
+
+比上一相位 `6979` 多 **75**，正好是 `test_screening_regime_broad` 27 例 +
+`test_recommendation_review` 48 例。预测 7054 命中。
+
+### 21.2 端到端 8/8 PASS（`r21_verify.py`，容器内、只读 Mongo + 冻结快照）
+
+**A. 2026-11-10 回放（防御档、`regime_allow_broad=True`）**
+
+| 标的 | 类型 | 数量 |
+|---|---|---|
+| `510880` 红利ETF | etf_strategy | **300** |
+| `510720` A50ETF | etf_strategy | **700** |
+| `512040` | etf_strategy | **600** |
+| `515300` | etf_strategy | **600** |
+| `563020` | etf_strategy | **500** |
+| `159887` 银行ETF | etf_sector | 0（负控通过） |
+
+合计 2,700 股/份。修复前这五只全是 0（第 20 轮回放只列了两只，这次把整帧都打出来了）。
+
+**B. 2026-11-18 文档：修复只放开「类型」，不放开门槛**
+
+- 13 只 `etf_sector` 全部 0（正确被拦）；
+- 拿到数量的只有两只 `etf_strategy`：`563020`（技术分 0.531）、`561580`（0.554）；
+- 两只都**低于** `BUY_MIN=0.6` —— 说明买入线是**上游**的过滤（`screener.py:460` 的
+  `_buyable`），分配阶段本来就不管分数。今天生产仍然 0 可买是**正确的**，不是残留 bug。
+
+这条区分很重要：本轮修的是「类型豁免读错列」，不是「放宽买入线」。我在第一版探针里
+把它当成 bug 报了（`today_no_fake_buys` FAIL、以及「合计 2,900」对不上），复查后确认
+是**探针自己错了**：`_attach_recommendations` 只做资金分配，不负责买入线。
+
+**C. 代码兜底的事实（记录，不作判断）**
+
+```
+510880: etf_strategy   <- 兜底也能放行
+510720: etf_sector     <- 不在 _STRATEGY_ETF 名单里，兜底会拦
+159887: etf_sector
+515290: etf_sector
+```
+
+生产帧有 `_itype`，走不到兜底；只有「类型彻底丢失」时才会用到，而那时 `510720` 会被
+误拦 —— 这是 worker 提过的已知边界，属于「退化但安全」的方向。
+
+**D. 没有 `_itype` 的帧**
+
+`510880` 仍拿到 300（按代码兜底生效），`510720`/`159887` 被拦并给出防御档理由。符合预期。
+
+### 21.3 探针本身的三个坑（都值得记）
+
+1. `backend.db` 是**模块**（`db.py`）不是包 → `from backend.db import mysql_db` 直接
+   `ImportError`，正确写法是 `from backend import mysql_db`。
+2. `mysql_db` 没有 `list_documents`；读 `screening_results` 应复用
+   `backend/scripts/recommendation_review.load_documents(start, end)`（第 20 轮刚写的）。
+3. `_attach_recommendations` 签名是 `(df, ctx, max_position_pct, max_stocks,
+   deploy_cash_pct, lot_size, regime_allow_broad=False, cap_scale=None)`，输出列名是
+   `recommend_quantity`，不是 `qty`。
+
+另：两次「失败」都是我写死的期望错（总股数固定值、以为分配阶段会挡分数），
+**探针报错先怀疑探针** —— 这条已经第四次出现了。
+
+### 21.4 明天要核对的事（唯一还开着的验证）
+
+生产容器已在 `2026-11-18T12:34:51` 重启并跑在含本修复的代码上，但**盘前 08:45 才是
+第一次真正执行**。明天看：
+
+1. 若当天仍是防御档，`screening_results` 里 `etf_strategy` 的行应出现 `recommend_quantity > 0`
+   且 `recommend_reason` 不再写「防御档暂停新开仓」；`etf_sector` 仍应为 0。
+2. 若仍是 0，先查该帧 `_itype` 是否为空（走兜底）——那是另一条分支，不是本修复失败。
+3. 顺手核对第 17 轮的成本预测（`deep_signal` 5 → 0–1、日成本 ≈8 → ≈1.6 元）。
+
+### 21.5 下一轮优先级
+
+1. **核对 21.4**（成本预测 + 修复首次生效），两条都是一句话能验的。
+2. `recommendation_review` 加「按类型分组」（ETF vs 个股）——回答「输给池子是不是因为
+   买的都是 ETF」，这是上一轮遗留的 ③。
+3. `_stale_code_suffix` / `_regime_days` 的按天缓存（都还是一次性调用，暂不必要）。
+4. `can_buy` 档没有超额这件事，已经用两种口径量过两次；再往下要回答的是「那该不该
+   直接持池子」—— 这需要一个和 45 段同口径的对照实验，属于下一轮 analyze 的选题。
