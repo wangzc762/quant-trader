@@ -12251,3 +12251,75 @@ mtime 已是 `2026-11-18 11:55:58`，`engine/deep_gate.py` 是 `2026-11-17 16:59
   `db["token_usage"]`；`get_screening_documents` 也不存在 —— 探针里两处 `AttributeError`
   都已绕开，但说明我对 mysql_db 的 API 记忆有偏差，写探针前先 `dir()` 一下更省事。
 - 重启时机：现在是盘中（12:20），无持仓、无挂单，盘前任务已跑完 —— 重启风险最低。
+
+### 17.1 本轮做了什么
+
+两个 worker + 我接线，目标只有一个：**让「代码比进程新」这件事可见，并把生产跑起来**。
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `runtime-build` | 新建 `backend/engine/runtime_build.py` + `backend/tests/test_runtime_build.py` | `process_started_at(pid=1)`（`/proc/<pid>` 目录 mtime）、`file_mtimes(paths, root=...)`（目录递归、跳过 `__pycache__`/隐藏目录、上限 2000）、`stale_files()`（严格 `>`、格式校验）、`build_status()`（六键、`up_to_date: bool\|None` 三态）；30 例 |
+| `restart-check` | 新建 `backend/scripts/restart_check.py` + `backend/tests/test_restart_check.py` | CLI `--pid/--json`，文本 ≤100 列，rc `0` 无需重启 / `3` 需重启 / `1` 无法判断 / `2` 参数错；模块缺失或异常一律降级 unknown（不抛栈）；28 例 |
+| `lead` | `backend/scheduler.py`（`_log_build_status` + `_repo_root`）、`backend/job_defs.py`（`_stale_code_suffix` + `_repo_root`）、两个新测试文件 | 盘前一行日志 + 体检行后缀；10 + 7 例 |
+
+接线时踩到并修掉的一个真坑：`file_mtimes` 的存在性检查用**给定路径**（相对 cwd），`root` 只决定返回键的写法
+—— 只传 `root=/app` 而 cwd 不是 `/app` 时会扫到 0 个文件、`up_to_date=True`，**静默误判「最新」**。
+两处接线改成「绝对路径 + root」，并各写了一条用例钉死（`test_passes_current_pid_and_repo_root`）。
+
+### 17.2 三处提示的分工
+
+1. **盘前日志**（`_log_build_status`）：每次盘前跑批一行；陈旧时 WARNING 到日志（运维看日志就能发现），
+   正常时只在 DEBUG。
+2. **日报体检行**：`体检：…｜现金12000元｜代码早于进程(12)` —— 只在**确认为陈旧**时追加，其余逐字节不变
+   （既有 24 处体检行断言不用改）。
+3. **`restart_check.py`**：给脚本/看门狗用，rc=3 才建议重启；rc=1 是「判断不了」，**不要**当成陈旧去重启
+   （否则监控抖动会变成重启循环）。
+
+### 17.3 生产重启（本轮真正的高价值动作）
+
+重启前先跑检查 —— 它自己给出了结论：
+
+```
+进程：PID 1 启动于 2026-11-13T13:00:23
+代码：最新改动 2026-11-18T12:34:21（backend/scheduler.py）
+结论：需要重启 quant-scheduler（12 个文件在进程启动后被修改）
+rc=3
+```
+
+`docker restart quant-scheduler` 之后：
+
+```
+进程：PID 1 启动于 2026-11-18T12:34:51
+代码：最新改动 2026-11-18T12:34:21（backend/scheduler.py）
+结论：无需重启（进程已包含最新代码）
+rc=0
+```
+
+启动日志确认服务健康：16 个任务注册完成、`Scheduler started`、领导权
+`owner=3f8758eb1c9c-d7f444c3 ttl=90s`。
+
+### 17.4 重启后行为会发生什么（重要，明天要核对）
+
+新进程第一次装上了这几样 11-17/18 才写的东西，**明天 08:45 的盘前跑批会和过去 5 天明显不同**：
+
+- **自适应预留**（§88）：单只预留从 120,000 变成「最近 14 天 p90」= **572,721**。日限额 600,000 下
+  这意味着一整天最多跑 1 次深度分析（不只是 5 次）。
+- **深度跳过闸门**：防御档 + 无买得起的候选时直接跳过深度分析（Mongo 配置已开）。
+- **日报三行**：闸门天数、离买入还差、成本≈19%/年。
+
+预期明天 `deep_signal` 从 5 次降到 0–1 次，日成本从 ≈8 元降到 ≈1.6 元以下。**这是我的预测，不是结论**，
+下一轮第一件事是拿 `token_usage` 核对；若 `deep_signal` 仍是 5 次，说明闸门没进热路径，要继续查。
+
+### 17.5 验收与提交
+
+- 新增 **75 例**（30 + 28 + 10 + 7）；`test_job_defs*` 全量 **271 例 OK（48.3s）**；
+  `test_scheduler*` 全量 **281 例 OK（351.9s，慢在无库时的 Mongo 超时，与本改动无关）**。
+- commit `780c015`（含两个新模块与两个新测试文件），push + 服务器 reset；随后重启容器并验证。
+
+### 17.6 下一步
+
+1. **明天核对预测**（见 17.4）：`token_usage` 的 `deep_signal` 次数与日成本；盘前日志里应有
+   `代码版本检查` 的 DEBUG 行与（若仍在陈旧）WARNING。
+2. `_stale_code_suffix` 每次日报扫 55 个文件（0.04s）—— 一天一次可接受，若将来页面也调要按 `(day)` 缓存。
+3. `restart_check.py` 可以挂进看门狗（rc=3 才重启），但要先确认重启不会打断盘前任务（现在 12:35 重启是安全的，
+   08:45–09:00 之间就不能这么干）。
