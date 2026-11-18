@@ -11528,3 +11528,49 @@ drawdown=15.86%  →  隐含 60 日高点 4726.00
 - `line` = `离买入还差：均线 +1.87%、回撤 +6.97%`（只列未满足项，两位小数，用 `、` 连接）；全满足 → `""`。
 
 **预登记**：①非防御档：`line == ""` 且日报逐字节不变；②防御档：行只出现一次、位于「为什么没买」之后；③容器全量绿（基线 6436）；④真机输出与 4.2 的数字一致（±0.01）。
+
+---
+
+## 第 5 轮 optimize + test（2026-11-18 09:00–09:50）：「离买入还差」进日报与体检表
+
+### 5.1 交付
+
+| 谁 | 文件 | 内容 |
+|---|---|---|
+| W1 `regime-gap` | `backend/engine/regime_gap.py`（177 行，零依赖）+ `backend/tests/test_regime_gap.py`（34 例） | `resume_conditions(regime) -> {"blocked", "conditions", "line"}`；三条件固定顺序 `ma / drawdown / breadth`；非防御档 `blocked=False`、`line=""` |
+| W2 `resume-line` | `backend/job_defs.py`（+51/−1）+ `backend/tests/test_job_defs_resume.py`（22 例） | `_resume_line_for_report(*, regime=None, days=0)`；日报在「为什么没买」之后、「影子」之前插入；空串逐字节不变 |
+| 我 | `backend/scripts/audit_production.py`（+49/−2） | `build_report` 追加 `report["resume"]`（在 `no_trade_reason` 之后）；`format_report` 在「大盘」之后渲染一行 |
+
+真机输出（2026-11-18 09:40，生产容器）：
+
+```text
+体检：近7天 可执行0天（只看买得起5天）｜持仓0只｜现金5582元
+为什么没买：防御档拦截 15 只候选（其中买得起 15 只）
+离买入还差：均线 +1.87%、回撤 +6.96%
+影子：近20日 篮子-2.89%（区间-5.40%~-0.28%/65%仓位）｜现行+0.00%｜超额+2.89pp；…
+```
+
+### 5.2 与派单的三处偏差（W1 主动纠的，方向都对）
+
+1. **`+6.97%` 拿不到，真值是 `+6.96%`**：`drawdown_pct` 上游已 round 到 2 位；`dd=15.86 → high60=3976.46/0.8414=4726.004 → close_needed=4253.404 → +6.9646%`。2 位 dd 每差 0.01pp 缺口差 ≈0.013pp（15.85→+6.95、15.87→+6.98），**任何两位小数的 dd 都到不了 +6.97**；要 6.97 得让 `market_regime` 带未舍入的 high60 —— 不改上游，按实际输出写死 6.96。
+2. **均线 `ok` 分支不能写「已站上 MA20」**：`ok` 只表示「不是双破」，`close` 可能站上 MA60 仍在 MA20 下方 → 文案按实际关系写（`已站上 MA60 …，仍在 MA20 … 下方`）。
+3. **未知 vs 脏值分开**：`breadth is None` → 「市场宽度未知（不阻断）」；字符串/NaN/bool → 「数据缺失（不阻断）」；`dd < 0`（数据不自洽）→ `ok=True` + 「回撤数据异常」；`dd >= 1` → `ok=False` + 无数字短标签（硬套 gap 会出 inf）。
+
+### 5.3 集成时踩到的两件事
+
+- **`build_report` 的追加账本**：容器首跑 6492 例唯一红是 `test_audit_no_trade_reason::test_old_keys_keep_order_and_new_key_is_appended`，它断言「旧键之后只剩 `no_trade_reason`」→ 追加键必须同步账本（改成 `["no_trade_reason", "resume"]` 并注释）。这是第五类「容器红」：**append-only 契约用例要把新键记进账**。
+- **`no_trade_reason` 依赖 `budget` 参数**：同一份 `per_day` 传 `budget=0.0` 时「买得起 0 只」，传真预算 1116.6 时「买得起 15 只」（11-16 → 1、11-17 → 2、11-18 → 15）。自己写探针时必须传真实预算，否则会得出与日报相反的结论。
+- **冷启动代价**：`_job_daily_report` 现在同步调 `get_regime()`，首次 21s（取指数行情，之后缓存 30 分钟）；失败降级 `""`，日报照出。
+
+### 5.4 测试
+
+- 本地 8 模块 `Ran 195 tests / OK`（242s，慢在既有未打桩的 `_no_trade_line_for_report` 6.8s/次、`_equity_maturity_line` 2.7s/次）。
+- 容器全量（`d852e54`）：`Ran 6492 tests in 195.795s / OK (skipped=24)`、`FAIL:` 计数 0（6436 → +56 = 34 + 22）。
+- 提交：`6c7681f`（功能 + W1/W2 测试）、`d852e54`（契约账本）；均已 push、服务器 `reset --hard`。
+
+### 5.5 下一步（写进 HANDOFF §92）
+
+1. 「离买入还差」历史化：每天落一行（`regime_gap_history.jsonl`），才能回答「档位恢复要多久」，否则永远是快照。
+2. `deep_attribution` 样本攒够 5 个交易日后再算 1/5/20 日超额；现在 n=0。
+3. 影子基准 60 日窗口覆盖 21/60，等覆盖到 40 天再把「现行 vs 篮子」当结论用。
+

@@ -3798,3 +3798,54 @@ attribution: {"code": "601398", "instrument_type": "stock",
 - `bands_report`：`--json` 里 `cost_pct 2.61`、`cost_share 1.0906`，与表格 `109.06%` 一致；JSON 顶层是 `{"base","bands"}`。
 - 第二次「假 DIFF」：`cmp` 差异来自我往被比对文件里追加了 `rc=0`。**纪律：退出码不要写进被比对的文件**。
 - 下一步：①生产侧成本账本（真实成交）②归因等数据 ③深度额度 A/B/C 待用户。
+
+---
+
+## §92 「离买入还差」：日报从「没买」走到「差多少」（2026-11-18，第 4–5 轮）
+
+### 92.1 一句话
+
+日报和体检表现都多一行 `离买入还差：均线 +1.87%、回撤 +6.96%` —— 只在大盘防御档出现，非防御档逐字节不变。
+
+### 92.2 为什么做这个
+
+账户空仓 58 个交易日，日报只说「可执行 0 天」。用户看不出「今天差 8%，明天就能买」还是「差 30%，这个月都别想」。
+`market_regime.get_regime()` 其实已经给了 `close / ma20 / ma60 / drawdown_pct / breadth`，缺的只是把「还差多少」算出来。
+
+### 92.3 改了什么
+
+- 新建 `backend/engine/regime_gap.py`（177 行，零依赖）：`resume_conditions(regime)` → `{"blocked", "conditions"[3], "line"}`。
+  - 均线：`ok = not (close < ma20 and close < ma60)`；
+  - 回撤：`ok = drawdown_pct < 10`，未满足时同时给「收盘要涨到多少」和「60 日高点要回落到多少」两条路；
+  - 宽度：`breadth is None` 不阻断，`>= 20`（百分数口径）放行。
+- `backend/job_defs.py`：`_resume_line_for_report()`（惰性 import、异常静默 `""`），日报插在「为什么没买」之后。
+- `backend/scripts/audit_production.py`：`build_report` 追加 `resume` 键，`format_report` 在「大盘」之后渲染。
+- 测试：`test_regime_gap.py` 34 例、`test_job_defs_resume.py` 22 例、`test_audit_no_trade_reason.py` 追加账本 1 行。
+
+### 92.4 实测数字（2026-11-18）
+
+```
+regime={'regime': '防御', 'allow_buy': False, 'close': 3976.46, 'ma20': 4051.0, 'ma60': 4327.93, 'drawdown_pct': 15.86}
+line=离买入还差：均线 +1.87%、回撤 +6.96%
+```
+
+- 判据核对（`backend/engine/market_regime.py:213-239`）：防御 = 破两条均线 **或** 回撤 ≥10% **或** 宽度 <0.20；当前唯一硬约束是回撤（均线只差 1.87%，宽度未知）。
+- **`+6.96%` 不是 `+6.97%`**：`drawdown_pct` 在上游已舍入到 2 位，任何 2 位 dd 都到不了 +6.97（见 §92.5）。
+
+### 92.5 三个坑
+
+1. **舍入在链路上游**：`high60 = close / (1 - dd)` 用的是已 round 的 `dd`，所以 gap 只能显示 2 位 dd 能表达的值。要更精确得改 `market_regime` 带未舍入 high60 —— 不值得为 0.01pp 动上游。
+2. **`breadth` 口径**：dict 里是 0..1 小数（`0.2` = 20%），代码里两种情况都认（`<=1` 视为小数），测试 `test_percent_scale_one_point_two_is_one_percent` 锁住这条。
+3. **`build_report` 追加键的账本**：`test_audit_no_trade_reason` 断言「旧键之后只剩 `no_trade_reason`」→ 新键要同步记账，否则容器红、本机绿。
+
+### 92.6 验证
+
+- 容器全量 `Ran 6492 tests in 195.795s / OK (skipped=24)`（`d852e54`），0 失败。
+- 真机日报 9 行，顺序：标题 → 净值成熟度 → 任务 → 新闻 → 预算 → 体检 → 为什么没买 → **离买入还差** → 影子 → 执行层。
+- 体检表同一行渲染正常（宽 78 列 ≤ 100）。
+
+### 92.7 下一步
+
+1. 把这一行每天落盘（`regime_gap_history.jsonl`），才能看「恢复速度」，而不是只有今天的快照。
+2. 档位从防御转中性那天，用历史对比「提前 1 天 vs 当天」的差别 —— 如果提前没有收益，这一行就只是解释，不是信号。
+3. `deep_attribution` 样本攒够 5 天后算 1/5/20 日超额。
