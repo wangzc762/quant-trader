@@ -3955,3 +3955,60 @@ normalise_record`），CLI 删掉 18 个私有副本。**2362 组对照 0 差异
 - `breadth` 长期 `null`：接数据源或报表注明「永远未知」。
 - 深析额度 A/B/C（§88）仍待用户定。
 - 日历窗口 900 天（≈3.7 年），要看更长就调 `STREAK_WINDOW_DAYS`（线性耗时）。
+
+## §95 深度分析预算：从「写死 token」到「按资产年化」
+
+**95.1 一句话**
+
+推理费一年能吃掉半个账户（30 日口径 19%、最近 5 日速率 43%），所以把「每天能
+花多少钱」变成可配置的年化比例：`analysis.deep_budget_pct_of_nav: 0.5` 表示
+「一年最多拿总资产的 0.5% 付推理费」，调度器再与写死的 token 上限**取小**。
+
+**95.2 新增能力**
+
+| 文件 | 内容 |
+|---|---|
+| `backend/engine/deep_budget.py` | `budget_from_nav(nav, annual_pct, *, trading_days=250)`、`tokens_for_yuan(yuan, *, price=None)`、`TRADING_DAYS_PER_YEAR=250`、`NAV_PCT_MAX=100.0`（纯函数，坏输入一律 `None`） |
+| `backend/scheduler.py` | `_nav_budget()`（配置 → 元/天 → token）、`_merge_nav_limit()`（与配置上限取小；未配置返回**同一对象**）、预算块接线 + INFO/WARNING |
+| `backend/job_defs.py` | 日报预算行追加 `｜成本≈19%/年（资产 5,582.36 元，近 30 天 87.83 元）` |
+| `config.yaml` | `analysis.deep_budget_pct_of_nav: null`（默认关；**容器里改它不生效**，真身是 Mongo `user_config`） |
+
+真机：`budget_from_nav(5582.36, 0.5) = 0.1116` 元/天 → `tokens_for_yuan` = **55,800
+token**；未配置时 `_merge_nav_limit(limits, None) is limits`。
+
+**95.3 三个口径（写进代码注释）**
+
+1. **年化窗口 = 30 个自然日**：`87.83 / 30 × 365 ÷ 5,582.36 = 19.1%`。§13 里说过的
+   「43%/年」是**最近 5 个交易日日均 × 250**（9.7 × 250 ÷ 5,582 = 43.4%）；按「实际
+   有数据的 12 个交易日」折算是 32.8%。三个数分母不同，日报用最保守的 30 日口径。
+2. **`tokens == 0` 必须夹到 1**：`deep_budget.allow()` 里 `token_limit == 0` 是
+   「不限」——把「资产折算为 0 元」原样落下去等于**放开**闸门。夹到 1 后第一只跑完
+   `used_tokens >= 1` 即被拦（`allow({"tokens": 1}, ...) → token_budget_exhausted`）。
+3. **默认关闭即逐字节不变**：`_burn_rate_info()` 读不到就返回 `None` 且不新增键；
+   既有 24 处预算行断言不需要改。
+
+**95.4 两个坑**
+
+- **展示路径的 IO 代价**：给日报加一个取数，等于给所有构造该日报的测试加一次 IO。
+  第 14 轮把 `test_job_defs_budget_periods` 从 0.009s 拖到 113.5s（每次 6.7s DNS），
+  第 15 轮又把 `test_job_defs_budget_cost` 在容器里打红（真库算出「成本≈6%/年」而
+  断言是「没有该段」的旧行）。两处都靠给夹具补桩解决，不是改断言。
+- **本机绿、容器红**：这两个文件在本机（无 MySQL）恰好不触发真实取数，只有容器里
+  有真库才暴露 —— 与「`patch.dict(sys.modules)` 对包属性无效」同属一类。
+
+**95.5 验收**
+
+- 容器全量（`ec27420`）：`Ran 6904 tests in 208.651s / OK (skipped=24) / rc=0`
+  （首跑 2  red，见 95.4；修完复跑绿）。
+- 真机端到端 12/12 PASS：生产配置里**没有**该键 → 折算为 `None`、行为不变；行内
+  `成本≈19%/年` 只出现一次，去掉该段与「不传 burn_rate」逐字节相同；配置 0.5 时
+  `token_limit=55,800`；0 元时夹 1 且第二只被 `token_budget_exhausted` 拦住。
+
+**95.6 下一步**
+
+- **把成本挪到决策链上**：现在只是展示。真正的杠杆是「一次深析 1.38 元、预期成交
+  概率极低时别调」，需要 §39 的归因样本攒到 n≥30。
+- `_burn_rate_info()` 每渲染一次查两次库（`cost_between` + 最新权益），日报一天一次
+  可接受；若将来页面/接口也调它，要按 `(day)` 缓存。
+- sim 模式尚未接线（`total_assets` 只在 real 分支有值，模块里已有 `_sim_total_assets()`）。
+- 深析额度 A/B/C（§88）仍待用户定。
