@@ -242,9 +242,16 @@ def _pct(count: int, total: int) -> float:
 
 
 def _share_diff(rows, field: str, action_key: str) -> tuple[list[dict], int]:
+    items = list(_iter_items(rows))
+    counts = day_arm_counts(items, field=field)
+    # 有信号、但那一臂根本判不出来（例如 market_context 还是 NULL）的日子：
+    # 它们不会出现在 day_arm_counts 里，如果只按「单臂」记跳过，这些天就会
+    # 彻底消失 —— 上线头几天正是这个形状，报表上会看不出「为什么是 0 天」。
+    seen_days = {day for day in (_day_of(row) for row in items) if day}
+    classified_days = {item["day"] for item in counts}
     diffs: list[dict] = []
-    skipped = 0
-    for item in day_arm_counts(rows, field=field):
+    skipped = len(seen_days - classified_days)
+    for item in counts:
         on = item["on"]
         off = item["off"]
         on_n = on["n"]
@@ -271,7 +278,8 @@ def hold_share_diff(rows, *, field: str = "action") -> tuple[list[dict], int]:
 
     返回 ``(diffs, skipped_days)``。diffs 每条含 day / n_on / n_off /
     on_share / off_share / diff，占比与差值都是 2 位小数的百分数；
-    skipped_days 是「有信号但只有一臂」的天数。
+    skipped_days 是**用不上的交易日**：只有一臂的日子，加上「有信号但连
+    实验臂都判不出来」的日子（后者上线初期很常见）。
     """
     return _share_diff(rows, field, "hold")
 

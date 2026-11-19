@@ -263,11 +263,34 @@ class ContextAbShareDiffTest(unittest.TestCase):
         diffs, skipped = ab.hold_share_diff(PAIR_ROWS)
         self.assertEqual([item["day"] for item in diffs],
                          ["2026-11-20", "2026-11-21"])
-        self.assertEqual(skipped, 2)   # 11-22 只有 on，11-23 只有 off
+        # 11-22 只有 on、11-23 只有 off，11-24 连臂都判不出来（market_context
+        # 是 None）—— 第三天过去会整条消失，现在也记一笔跳过。
+        self.assertEqual(skipped, 3)
         diffs, skipped = ab.buy_share_diff(PAIR_ROWS)
         self.assertEqual([item["day"] for item in diffs],
                          ["2026-11-20", "2026-11-21"])
-        self.assertEqual(skipped, 2)
+        self.assertEqual(skipped, 3)
+
+    def test_unclassifiable_day_counts_as_skipped(self):
+        """上线头几天的真实形状：整天的 market_context 都是 NULL。"""
+        rows = [
+            {"day": "2026-11-27", "market_context": None, "action": "持有"},
+            {"day": "2026-11-27", "market_context": None, "action": "买入"},
+        ]
+        diffs, skipped = ab.hold_share_diff(rows)
+        self.assertEqual(diffs, [])
+        self.assertEqual(skipped, 1)
+
+    def test_partially_unclassifiable_day_is_not_double_counted(self):
+        """同一天既有可判臂也有 NULL 行：这一天仍能配对，不算跳过。"""
+        rows = [
+            {"day": "2026-11-28", "market_context": 1, "action": "持有"},
+            {"day": "2026-11-28", "market_context": 0, "action": "买入"},
+            {"day": "2026-11-28", "market_context": None, "action": "持有"},
+        ]
+        diffs, skipped = ab.hold_share_diff(rows)
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(skipped, 0)
 
     def test_hold_shares_and_precision(self):
         diffs, _ = ab.hold_share_diff(PAIR_ROWS)
