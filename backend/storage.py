@@ -178,9 +178,9 @@ def save_signal(s: dict) -> int:
                                 final_amount,final_quantity,decision_stage,decision_status,
                                 decision_reason,umpire,batch,mode,analysis_kind,
                                 decision_source,
-                                raw_action,raw_confidence,
+                                raw_action,raw_confidence,market_context,
                                 created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -197,7 +197,8 @@ def save_signal(s: dict) -> int:
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
               _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"),
               s.get("analysis_kind"), s.get("decision_source"),
-              s.get("raw_action"), s.get("raw_confidence"), _now()))
+              s.get("raw_action"), s.get("raw_confidence"),
+              _bool_or_none(s.get("market_context")), _now()))
         return cur.lastrowid
 
 
@@ -326,6 +327,17 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _bool_or_none(value):
+    """三态布尔落库：True→1、False→0、其余（含 None）→NULL。
+
+    `signals.market_context` 用得到：NULL 表示「不知道」（分析失败或历史行），
+    不能与「明确没给档位」（0）混为一谈。SQLite 没有布尔类型，落 0/1 即可。
+    """
+    if value is None:
+        return None
+    return 1 if value else 0
+
+
 def _ensure_signal_columns(conn):
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(signals)").fetchall()}
     columns = {
@@ -379,6 +391,11 @@ def _ensure_signal_columns(conn):
         # 读方须按「未知」处理并自行从 reasoning 反推（analysis_value 这么做）。
         "raw_action": "TEXT",
         "raw_confidence": "REAL",
+        # 「这次分析有没有把大盘档位交给模型」（1 给了 / 0 没给 / NULL 未知）。
+        # 生产 15 只候选里 14 只走快速分析，而档位原本只注入深度路径 ——
+        # `analysis.fast_market_context` 打开后本列才可能出现 1；`split` 模式下
+        # 按代码分两臂，本列就是臂标签。老库补列后历史行是 NULL，不伪造。
+        "market_context": "INTEGER",
     }
     for name, ddl in columns.items():
         if name not in existing:

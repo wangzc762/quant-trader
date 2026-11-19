@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+import zlib
 from datetime import date
 from typing import Optional
 
@@ -972,6 +973,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             # 旁路：规则改写之前的模型原判（见上面 raw_action_value 的注释）。
             raw_action=raw_action_value,
             raw_confidence=raw_confidence_value,
+            # 深度路径的档位是**始终注入**的（经 ``_local_evidence`` 里的
+            # ``_market_context()``），所以成功构造的这条恒为 True。
+            market_context=True,
         )
         logger.info(f"分析完成 {stock_code}: {action} 置信度={signal.confidence:.2f}")
         return signal
@@ -991,6 +995,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             # 不能让「没有结论」在统计里变成一条「模型判持有」。
             raw_action=None,
             raw_confidence=None,
+            # 分析没成功，不知道档位有没有送到模型面前：留 None（未知）。
+            market_context=None,
         )
 
 
@@ -1190,6 +1196,64 @@ def _market_context() -> str:
     except Exception as e:  # pragma: no cover
         logger.debug("大盘状态附加失败: %s", e)
         return ""
+
+
+# ── 快速分析要不要带大盘档位：三态开关 ────────────────────────────────
+# ``analysis.fast_market_context`` 写在 YAML 里，人手可能写成 true / "on" /
+# 1 / "split" 各种形状。Python 里非空串恒真，所以 "false" 会被当成打开 ——
+# 与其在各调用点各自猜，不如在这里一次性归一。未知取值一律回落 off（即改动
+# 前的行为），且只警告一次：本函数每次分析都会调，逐次 warning 会刷满日志。
+CONTEXT_MODE_OFF = "off"
+CONTEXT_MODE_ON = "on"
+CONTEXT_MODE_SPLIT = "split"
+
+_CONTEXT_MODE_WARNED = False   # 「未知取值只警告一次」的标志位；无需加锁
+
+
+def _context_mode(value) -> str:
+    """把 ``analysis.fast_market_context`` 的取值归一成 off / on / split。
+
+    - ``None`` / ``False`` / ``0`` / 空串 / ``"off"`` / ``"false"`` / ``"no"`` /
+      ``"0"``（不分大小写、允许首尾空白）→ ``off``
+    - ``True`` / ``1`` / ``"on"`` / ``"true"`` / ``"yes"`` / ``"1"`` → ``on``
+    - ``"split"`` → ``split``
+    - 其它任何值 → ``off``，并 ``logger.warning`` 一次（模块级标志位，只报一次）
+    """
+    global _CONTEXT_MODE_WARNED
+    # bool 是 int 的子类：先判 bool，否则 True 会被当成数字 1（结果虽同为 on，
+    # 但显式分开写，读代码的人不必自己回忆这个语言细节）。
+    if isinstance(value, bool):
+        return CONTEXT_MODE_ON if value else CONTEXT_MODE_OFF
+    if value is None:
+        return CONTEXT_MODE_OFF
+    if isinstance(value, int):
+        if value == 1:
+            return CONTEXT_MODE_ON
+        if value == 0:
+            return CONTEXT_MODE_OFF
+    elif isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("on", "true", "yes", "1"):
+            return CONTEXT_MODE_ON
+        if text in ("", "off", "false", "no", "0"):
+            return CONTEXT_MODE_OFF
+        if text == CONTEXT_MODE_SPLIT:
+            return CONTEXT_MODE_SPLIT
+    if not _CONTEXT_MODE_WARNED:
+        _CONTEXT_MODE_WARNED = True
+        logger.warning(
+            "analysis.fast_market_context 取值无法识别（%r），按 off 处理；"
+            "可选值：on / off / split", value)
+    return CONTEXT_MODE_OFF
+
+
+def _context_arm(code) -> bool:
+    """按代码稳定分臂：同一代码永远落同一臂，A/B 两臂各约一半。
+
+    用 ``crc32`` 而不是 ``hash()``：后者受 ``PYTHONHASHSEED`` 影响，同一只票
+    在不同进程里会换臂，实验组/对照组就串了。
+    """
+    return zlib.crc32(code.encode("utf-8")) % 2 == 0
 
 
 def _local_evidence(stock_code: str, instrument_type: Optional[str]) -> str:
@@ -1530,17 +1594,27 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         logger.debug("[快速分析] %s 取历史结论失败: %s", code, e)
 
     from backend.engine.signal_history import PROMPT_RULE
-    # 档位默认不进快速分析（``analysis.fast_market_context`` 开关，默认 False）：
-    # 15 只候选里只有 1 只走深度分析，其余都走这条快速路径 —— 它们原本完全看不到
-    # 「今天处于防御档、本档暂停新开仓」，只能被风控事后拦掉。开关关着时连
-    # ``_market_context()`` 都不调用（不读库、不产生副作用），prompt 逐字节不变。
+    # ``analysis.fast_market_context`` 是三态开关（见 ``_context_mode``）：
+    #   off   —— 默认值。连 ``_market_context()`` 都不调用（不读库、不产生
+    #            副作用），prompt 逐字节不变；
+    #   on    —— 每只标的都带上「当前档位」；
+    #   split —— 按代码稳定分臂（``_context_arm``）：A 臂带档位、B 臂不带，
+    #            两臂各约一半，用于把「模型知道了才谨慎」和「行情本来就变了」
+    #            分开。同一代码恒定落同一臂。
+    # 原来只有布尔开关：15 只候选里只有 1 只走深度分析，其余 14 只原本完全
+    # 看不到「今天处于防御档、本档暂停新开仓」，只能被风控事后拦掉。
+    mode = _context_mode(get_config().get("analysis", {}).get("fast_market_context"))
+    use_context = mode == CONTEXT_MODE_ON or (
+        mode == CONTEXT_MODE_SPLIT and _context_arm(code))
     market_line = ""
-    if get_config().get("analysis", {}).get("fast_market_context", False):
+    if use_context:
         try:
             market_line = _market_context() or ""
         except Exception as e:  # 拿不到档位绝不该拖垮分析（有专门用例覆盖）
             logger.debug("[快速分析] %s 取大盘状态失败: %s", code, e)
             market_line = ""
+    # 三态落库标签：True=这次真把档位给了模型，False=明确没给（含取了但为空）。
+    market_context = bool(market_line) if use_context else False
     prompt = build_fast_prompt(
         code=code, name=name, instrument_type=instrument_type,
         analysis_date=analysis_date, price=price, tech=tech, news=news,
@@ -1560,7 +1634,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                       # 模型没给出结论，也没有规则改写过它：留空。
                       decision_source=None,
                       # 同上：占位不是模型判断，原判与原始置信度都不伪造。
-                      raw_action=None, raw_confidence=None)
+                      raw_action=None, raw_confidence=None,
+                      # 没分析成功，不知道模型有没有看到档位：留 None（未知）。
+                      market_context=None)
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
     raw_action = str(decision.get("action", "持有"))
@@ -1710,6 +1786,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         # 旁路：规则改写之前的模型原判（见上面 raw_action_value 的注释）。
         raw_action=raw_action_value,
         raw_confidence=raw_confidence_value,
+        # 这次到底有没有把档位摆到模型面前：命中（on，或 split 落在带档位那臂）
+        # 且真拿到了文本才是 True；关闭/未命中/取到空串都是 False。
+        market_context=market_context,
     )
     logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
     return signal

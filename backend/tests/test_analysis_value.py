@@ -3121,6 +3121,35 @@ class AnalysisValueRawActionCliTest(unittest.TestCase):
 _BASELINE_REV = "6990de4"
 
 
+def _load_rev_module(rev, name):
+    """把 ``rev`` 版本的 analysis_value.py 当独立模块载入（对照测试用）。
+
+    ``git show <rev>:backend/scripts/analysis_value.py`` 取源码，落到临时目录
+    再 import，所以和仓库里现在的模块互不影响；git 不可用（没有 .git、浅克隆
+    缺这个提交…）时整组对照测试 SkipTest，不误报失败。
+    """
+
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        completed = subprocess.run(
+            ["git", "show", f"{rev}:backend/scripts/analysis_value.py"],
+            cwd=repo,
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise unittest.SkipTest(f"git 不可用，跳过旧模块对照：{exc}")
+    directory = tempfile.TemporaryDirectory()
+    path = Path(directory.name) / f"{name}.py"
+    path.write_bytes(completed.stdout)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    module._test_tempdir = directory  # 让目录活到测试结束
+    return module
+
+
 def _load_head_module():
     """把**基线提交**的 analysis_value.py 当独立模块载入（对照测试用）。
 
@@ -3129,25 +3158,7 @@ def _load_head_module():
     功能提交之后旧模块就等于新模块，对照会退化成自己比自己、永远通过。
     """
 
-    repo = Path(__file__).resolve().parents[2]
-    try:
-        completed = subprocess.run(
-            ["git", "show", f"{_BASELINE_REV}:backend/scripts/analysis_value.py"],
-            cwd=repo,
-            capture_output=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise unittest.SkipTest(f"git 不可用，跳过旧模块对照：{exc}")
-    directory = tempfile.TemporaryDirectory()
-    path = Path(directory.name) / "analysis_value_head.py"
-    path.write_bytes(completed.stdout)
-    spec = importlib.util.spec_from_file_location("analysis_value_head", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    module._test_tempdir = directory  # 让目录活到测试结束
-    return module
+    return _load_rev_module(_BASELINE_REV, "analysis_value_head")
 
 
 def _is_score_ic_row(line: str) -> bool:
@@ -4954,3 +4965,484 @@ class AnalysisValueTypeLoaderTest(unittest.TestCase):
             [bucket["type"] for bucket in payload["types"]["buckets"]],
             ["unknown"],
         )
+
+
+# ---------------------------------------------------------------------------
+# 任务三：--by-context 按 market_context（档位有没有交给模型）分组
+# ---------------------------------------------------------------------------
+
+_CONTEXT_BASELINE_REV = "3691c70"
+
+
+def _load_context_baseline():
+    """载入引入 ``--by-context`` 之前的那一版（``3691c70``）当独立模块。
+
+    ``3691c70`` 已经含 ``--by-type`` / 分数 IC，所以对照时**不需要**
+    ``_strip_score_ic``：不传 ``--by-context`` 时 rc / stdout / stderr 必须与
+    它逐字节相同（这是任务给 ``--by-context`` 定的硬约束）。
+    """
+
+    return _load_rev_module(
+        _CONTEXT_BASELINE_REV, "analysis_value_context_base"
+    )
+
+
+def _context_record(day, code, action, confidence=0.5, context=_NO_COLUMN):
+    """带 / 不带 ``market_context`` 的信号行；``_NO_COLUMN`` 表示缺列。"""
+    record = _record(day, code, action, confidence)
+    if context is not _NO_COLUMN:
+        record["market_context"] = context
+    return record
+
+
+def _context_signals():
+    """5 行：给了 2、没给 1、未知 2（NULL 与脏值各一条）。"""
+    return [
+        _context_record("2026-01-05", "A", "买入", 0.8, 1),
+        _context_record("2026-01-05", "B", "卖出", 0.3, True),
+        _context_record("2026-01-06", "A", "买入", 0.7, 0),
+        _context_record("2026-01-06", "B", "卖出", 0.4, None),
+        _context_record("2026-01-06", "A", "持有", 0.6, "yes"),
+    ]
+
+
+class AnalysisValueContextTest(unittest.TestCase):
+    """``normalise_context`` 三态、``context_of`` 兜底、``context_groups`` 顺序。"""
+
+    def test_normalise_context_matrix(self):
+        # 任务点名的 9 种输入：4 给 / 4 没给 / 1 未知（bool 必须先于 int 判）。
+        cases = (
+            (True, av.CONTEXT_GIVEN),
+            (1, av.CONTEXT_GIVEN),
+            (1.0, av.CONTEXT_GIVEN),
+            ("1", av.CONTEXT_GIVEN),
+            (False, av.CONTEXT_NOT_GIVEN),
+            (0, av.CONTEXT_NOT_GIVEN),
+            (0.0, av.CONTEXT_NOT_GIVEN),
+            ("0", av.CONTEXT_NOT_GIVEN),
+            (None, av.CONTEXT_UNKNOWN),
+        )
+        self.assertEqual(len(cases), 9)
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_context(value), expected)
+
+    def test_normalise_context_rejects_other_values(self):
+        for value in (
+            "yes",
+            2,
+            -1,
+            0.5,
+            "",
+            "   ",
+            "1.0",
+            float("nan"),
+            float("inf"),
+            b"1",
+            [],
+            {},
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    av.normalise_context(value), av.CONTEXT_UNKNOWN
+                )
+        # 老库缺列：raw 行里连键都没有，get() 给 None。
+        self.assertEqual(
+            av.normalise_context({}.get("market_context")),
+            av.CONTEXT_UNKNOWN,
+        )
+
+    def test_context_of_falls_back_to_unknown(self):
+        self.assertEqual(av.context_of({"context": "给了"}), "给了")
+        self.assertEqual(av.context_of({"context": "没给"}), "没给")
+        self.assertEqual(av.context_of({}), av.CONTEXT_UNKNOWN)
+        self.assertEqual(av.context_of({"context": "随便"}), av.CONTEXT_UNKNOWN)
+        self.assertEqual(av.context_of({"context": None}), av.CONTEXT_UNKNOWN)
+        self.assertEqual(av.context_of(None), av.CONTEXT_UNKNOWN)
+        self.assertEqual(av.context_of("给了"), av.CONTEXT_UNKNOWN)
+
+    def test_context_groups_fixed_order_and_tags_every_row(self):
+        records = [
+            {"market_context": 1},
+            {"market_context": True},
+            {"market_context": 0},
+            {},
+            {"market_context": "yes"},
+            {"market_context": None},
+        ]
+        groups = av.context_groups(records)
+        self.assertEqual(
+            [name for name, _ in groups], list(av.CONTEXT_ORDER)
+        )
+        self.assertEqual([len(subset) for _, subset in groups], [2, 1, 3])
+        self.assertEqual(
+            sum(len(subset) for _, subset in groups), len(records)
+        )
+        # 每行都就地打标（纯函数入口也成立），缺列 / 脏值落「未知」。
+        self.assertEqual(
+            [record["context"] for record in records],
+            ["给了", "给了", "没给", "未知", "未知", "未知"],
+        )
+
+    def test_context_groups_skips_empty_groups(self):
+        self.assertEqual(av.context_groups([]), [])
+        groups = av.context_groups([{"market_context": 1}])
+        self.assertEqual([name for name, _ in groups], [av.CONTEXT_GIVEN])
+        groups = av.context_groups([{"context": "没给"}])
+        self.assertEqual([name for name, _ in groups], ["没给"])
+
+
+class AnalysisValueContextReportTest(unittest.TestCase):
+    """``--by-context`` 报告块：键序、固定顺序、计数、文本块、宽度。"""
+
+    def test_analyse_by_context_appends_contexts_last(self):
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            _context_signals(), series_for, horizons=(1,), by_context=True
+        )
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["contexts"])
+        block = payload["contexts"]
+        self.assertEqual(list(block), list(av.CONTEXTS_KEYS))
+        self.assertEqual(block["note"], av.CONTEXT_NOTE)
+        buckets = block["buckets"]
+        self.assertEqual(
+            [bucket["context"] for bucket in buckets],
+            ["给了", "没给", "未知"],
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [2, 1, 2])
+        self.assertEqual(
+            sum(bucket["n"] for bucket in buckets), payload["rows"]
+        )
+        self.assertEqual(payload["rows"], 5)
+        for bucket in buckets:
+            self.assertEqual(list(bucket), list(av.CONTEXT_KEYS))
+            self.assertEqual(len(bucket["horizons"]), 1)
+            for section in bucket["horizons"]:
+                self.assertEqual(list(section), list(av.CONTEXT_SECTION_KEYS))
+
+    def test_flag_off_does_not_change_payload(self):
+        _, _, series_for = _source_market()
+        off = av.analyse(_context_signals(), series_for, horizons=(1,))
+        explicit = av.analyse(
+            _context_signals(), series_for, horizons=(1,), by_context=False
+        )
+        self.assertEqual(off, explicit)
+        self.assertEqual(list(off), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("contexts", off)
+
+    def test_missing_column_lands_in_unknown(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-05", "B", "卖出", 0.3),
+        ]
+        payload = av.analyse(
+            signals, series_for, horizons=(1,), by_context=True
+        )
+        self.assertEqual(
+            [bucket["context"] for bucket in payload["contexts"]["buckets"]],
+            ["未知"],
+        )
+        self.assertEqual(payload["contexts"]["buckets"][0]["n"], 2)
+        text = "\n".join(av.render_text(payload))
+        self.assertIn(av.CONTEXT_TITLE, text)
+        self.assertIn("未知  观测 2 条（组内 2 行）", text)
+
+    def test_text_block_title_counts_and_groups(self):
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            _context_signals(), series_for, horizons=(1,), by_context=True
+        )
+        lines = av.render_text(payload)
+        self.assertIn(av.CONTEXT_TITLE, lines)
+        counts = lines[lines.index(av.CONTEXT_TITLE) + 1]
+        self.assertTrue(counts.startswith(av.CONTEXT_COUNTS_PREFIX))
+        for part in ("给了=2", "没给=1", "未知=2", "（合计 5）"):
+            self.assertIn(part, counts)
+        text = "\n".join(lines)
+        for bucket in payload["contexts"]["buckets"]:
+            first = bucket["horizons"][0]
+            # horizons=(1,) 时三组都到期可算：观测数 == 组内行数。
+            self.assertEqual(first["observations"], bucket["n"])
+            self.assertIn(
+                "{}  观测 {} 条（组内 {} 行）".format(
+                    bucket["context"], first["observations"], bucket["n"]
+                ),
+                text,
+            )
+            self.assertIn(
+                "1 日 均值 {}".format(
+                    av._signed_percent(first["summary"]["mean"])
+                ),
+                text,
+            )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_text_block_without_bars_says_no_observations(self):
+        payload = av.analyse(
+            _context_signals(), lambda code: None, horizons=(1,),
+            by_context=True,
+        )
+        text = "\n".join(av.render_text(payload))
+        for bucket in payload["contexts"]["buckets"]:
+            self.assertIn(
+                "{}  观测 0 条（组内 {} 行）  1 日 无观测".format(
+                    bucket["context"], bucket["n"]
+                ),
+                text,
+            )
+
+    def test_empty_payload_contexts_block(self):
+        payload = av._empty_payload(
+            None, av.DEFAULT_BENCHMARK, by_context=True
+        )
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["contexts"])
+        self.assertEqual(
+            payload["contexts"], {"buckets": [], "note": av.CONTEXT_NOTE}
+        )
+        text = "\n".join(av.render_text(payload))
+        self.assertIn(av.CONTEXT_TITLE, text)
+        self.assertIn("给了=0", text)
+        self.assertIn("没给=0", text)
+        self.assertIn("未知=0", text)
+        self.assertIn("（合计 0）", text)
+        # 空数据 + --action + --by-risk + --by-type 同用：contexts 仍是最后。
+        payload = av._empty_payload(
+            None,
+            av.DEFAULT_BENCHMARK,
+            by_risk=True,
+            by_type=True,
+            by_context=True,
+            action="买入",
+        )
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["action", "risks", "types", "contexts"],
+        )
+
+    def test_action_filter_totals_match(self):
+        _, _, series_for = _source_market()
+        signals = av.filter_by_action(_context_signals(), "买入")
+        payload = av.analyse(
+            signals, series_for, horizons=(1,), by_context=True
+        )
+        self.assertEqual(payload["rows"], 2)
+        self.assertEqual(
+            sum(bucket["n"] for bucket in payload["contexts"]["buckets"]),
+            payload["rows"],
+        )
+        self.assertEqual(
+            [
+                (bucket["context"], bucket["n"])
+                for bucket in payload["contexts"]["buckets"]
+            ],
+            [("给了", 1), ("没给", 1)],
+        )
+
+
+class AnalysisValueContextCliTest(unittest.TestCase):
+    """``--by-context`` 的 CLI 契约：默认关逐字节不变、JSON 追加在最后。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.baseline = _load_context_baseline()
+
+    def _capture(self, module, argv, signals):
+        _, _, series_for = _source_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_text_block_is_appended_only_with_flag(self):
+        signals = _context_signals()
+        base = self._capture(av, ["--horizons", "1"], signals)
+        self.assertNotIn(av.CONTEXT_TITLE, base[1])
+        code, out, err = self._capture(
+            av, ["--horizons", "1", "--by-context"], signals
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertTrue(out.startswith(base[1]))
+        self.assertIn(av.CONTEXT_TITLE, out)
+        self.assertIn(av.CONTEXT_COUNTS_PREFIX, out)
+
+    def test_flag_off_matches_baseline_byte_for_byte(self):
+        signals = _context_signals()
+        # --by-regime 第一次 import market_regime 时可能往 stderr 打一条 Mongo
+        # 不可用提示（进程级只打一次）。先热身一次，免得「谁先跑谁多一条」，
+        # 对照就变成比较 import 顺序而不是比较输出。
+        self._capture(av, ["--horizons", "1", "--by-regime"], signals)
+        for argv in (
+            ["--horizons", "1"],
+            ["--json", "--horizons", "1"],
+            ["--horizons", "5", "--action", "卖出"],
+            ["--json", "--horizons", "1", "--by-type", "--by-risk"],
+            [
+                "--horizons",
+                "1",
+                "--by-kind",
+                "--stability",
+                "--by-source",
+                "--by-raw-action",
+                "--by-regime",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                old = self._capture(self.baseline, argv, signals)
+                new = self._capture(av, argv, signals)
+                # rc / stdout / stderr 三个都比；3691c70 已含分数 IC，无需剥离。
+                self.assertEqual(new, old)
+
+    def test_json_contexts_is_last_after_types(self):
+        signals = _context_signals()
+        code, out, err = self._capture(
+            av,
+            ["--json", "--horizons", "1", "--by-context"],
+            signals,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["contexts"])
+        code, out, err = self._capture(
+            av,
+            ["--json", "--horizons", "1", "--by-type", "--by-context"],
+            signals,
+        )
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["types", "contexts"]
+        )
+        self.assertEqual(
+            [bucket["context"] for bucket in payload["contexts"]["buckets"]],
+            ["给了", "没给", "未知"],
+        )
+        self.assertEqual(
+            sum(bucket["n"] for bucket in payload["contexts"]["buckets"]),
+            payload["rows"],
+        )
+        # 与 --action 同用：action → types → contexts。
+        code, out, err = self._capture(
+            av,
+            [
+                "--json",
+                "--horizons",
+                "1",
+                "--by-type",
+                "--by-context",
+                "--action",
+                "买入",
+            ],
+            signals,
+        )
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["action", "types", "contexts"],
+        )
+        self.assertEqual(
+            sum(bucket["n"] for bucket in payload["contexts"]["buckets"]),
+            payload["rows"],
+        )
+
+
+class AnalysisValueContextLoaderTest(unittest.TestCase):
+    """``market_context`` 列：有就随行读出；老库缺列时 --by-context 仍返回 0。"""
+
+    def _db(self, path, contexts):
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+            "created_at TEXT, analysis_kind TEXT, decision_source TEXT, "
+            "raw_action TEXT, reasoning TEXT, candidate_score REAL, "
+            "candidate_type TEXT, passed_risk INTEGER, reject_reason TEXT, "
+            "market_context INTEGER)"
+        )
+        for index, value in enumerate(contexts):
+            conn.execute(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, market_context) VALUES (?, '买入', 0.5, 'real', "
+                "?, ?)",
+                (
+                    "00000{}".format(index + 1),
+                    "2026-01-05 09:0{}:00".format(index),
+                    value,
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+    def test_load_signals_reads_market_context(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, [1, 0, None])
+            loaded = av.load_signals(db_path=path)
+        self.assertEqual(
+            [raw["market_context"] for raw in loaded], [1, 0, None]
+        )
+        payload = av.analyse(
+            loaded, lambda code: None, horizons=(1,), by_context=True
+        )
+        self.assertEqual(
+            [
+                (bucket["context"], bucket["n"])
+                for bucket in payload["contexts"]["buckets"]
+            ],
+            [("给了", 1), ("没给", 1), ("未知", 1)],
+        )
+
+    def test_old_database_without_column_still_returns_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, [1, 0, None])
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE signals DROP COLUMN market_context")
+            conn.commit()
+            conn.close()
+            loaded = av.load_signals(db_path=path)
+            self.assertNotIn("market_context", loaded[0])
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-context"],
+                signals_loader=lambda since=None: loaded,
+                series_for_factory=lambda: lambda code: None,
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["contexts"])
+        self.assertEqual(
+            [
+                (bucket["context"], bucket["n"])
+                for bucket in payload["contexts"]["buckets"]
+            ],
+            [("未知", 3)],
+        )
+        self.assertEqual(
+            sum(bucket["n"] for bucket in payload["contexts"]["buckets"]),
+            payload["rows"],
+        )
+
+    def test_old_database_text_mode_still_returns_zero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, [1, 0, None])
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE signals DROP COLUMN market_context")
+            conn.commit()
+            conn.close()
+            loaded = av.load_signals(db_path=path)
+            code, out, err = _run(
+                ["--horizons", "1", "--by-context"],
+                signals_loader=lambda since=None: loaded,
+                series_for_factory=lambda: lambda code: None,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn(av.CONTEXT_TITLE, out)
+        self.assertIn("未知=3", out)
+        self.assertIn("（合计 3）", out)

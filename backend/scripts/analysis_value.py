@@ -158,6 +158,29 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   时 ``action`` / ``risks`` 排在 ``types`` 之前，保证 ``types`` 仍是最后一个
   键。buckets 每项 ``type`` / ``n`` / ``horizons``。
 
+按档位注入分组（``--by-context``，默认关闭）：
+
+* 分组键读 ``signals.market_context`` —— 这一次分析有没有把大盘档位交给模型：
+  ``1`` / ``True`` / ``1.0`` / ``"1"`` 记「给了」，``0`` / ``False`` /
+  ``0.0`` / ``"0"`` 记「没给」；``NULL`` / 缺列 / 其它任何取值（``"yes"`` /
+  ``2`` / 空串 …）记「未知」。``bool`` 是 ``int`` 的子类，先判 ``bool`` 再判
+  数值，免得 ``True`` 走整数分支。
+* 组顺序固定「给了」→「没给」→「未知」，空组不出现；每组 ``n`` 是信号行数
+  （不看 K 线），各组之和恒等于 ``rows``。每行都打 ``context`` 标记（与
+  ``--by-type`` 一样），所以老库没有 ``market_context`` 列时全部落「未知」，
+  ``contexts`` 块照常出现、不报错 —— 这是设计选择，与 ``types`` 缺列时的行为
+  一致（``--by-risk`` 是缺列即整块省略，两者口径不同）。
+* 文本块放在 ``--by-type`` 之后：第一行形如
+  ``上下文行数：给了=3  没给=1  未知=2（合计 6）``（三组都列，含 0）；每组
+  一行各周期均值 / 胜率，某个周期没有有效观测时写 ``{h} 日 无观测``。行格式
+  与 ``_type_block`` 完全一致 —— 这一维和 ``--by-type`` 一样只出「行数 + 各
+  horizon 均值 / 胜率」，不算分数分布（分数已由 ``--by-source`` /
+  ``--by-raw-action`` / ``--by-regime`` 承担；``type_report`` 不带分数，这里也
+  不带，保持同构）。
+* JSON 的 ``contexts`` 键**追加在 ``types`` 之后**（整个 payload 的最后一个
+  键）；与 ``--action`` 同用时 ``action`` / ``risks`` / ``types`` 都排在
+  ``contexts`` 之前。buckets 每项 ``context`` / ``n`` / ``horizons``。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -174,14 +197,15 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
-``--by-risk`` / ``--by-type`` 关闭时（默认）不追加任何分组键（唯一常驻变化
-是 IC 的「分数」行 / ``score`` 键）；打开时新增键 ``kinds`` / ``stability`` /
-``sources`` / ``raw_actions`` / ``regimes`` / ``risks`` / ``types``
-**追加在既有键之后**（顺序固定为 ``kinds`` → ``stability`` → ``sources`` →
-``raw_actions`` → ``regimes`` → ``risks`` → ``types``），不改既有键序。
-``--action`` 同理只在过滤时把 ``action`` 追加在最后；若同时打开 ``--by-risk``
-/ ``--by-type``，``action`` 插在 ``risks`` / ``types`` 之前，``types`` 保持
-最后一个键。
+``--by-risk`` / ``--by-type`` / ``--by-context`` 关闭时（默认）不追加任何分组
+键（唯一常驻变化是 IC 的「分数」行 / ``score`` 键）；打开时新增键 ``kinds`` /
+``stability`` / ``sources`` / ``raw_actions`` / ``regimes`` / ``risks`` /
+``types`` / ``contexts`` **追加在既有键之后**（顺序固定为 ``kinds`` →
+``stability`` → ``sources`` → ``raw_actions`` → ``regimes`` → ``risks`` →
+``types`` → ``contexts``），不改既有键序。``--action`` 同理只在过滤时把
+``action`` 追加在最后；若同时打开 ``--by-risk`` / ``--by-type`` /
+``--by-context``，``action`` 插在 ``risks`` / ``types`` / ``contexts`` 之前，
+``contexts`` 保持最后一个键。
 """
 from __future__ import annotations
 
@@ -425,6 +449,27 @@ TYPES_KEYS = ("buckets", "note")
 TYPE_KEYS = ("type", "n", "horizons")
 TYPE_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
 
+# --by-context：按 signals.market_context（这次分析有没有把大盘档位交给模型）
+# 分「给了 / 没给 / 未知」三组。这一列是 SQLite INTEGER 三态：1 / True=给了，
+# 0 / False=没给；NULL、缺列或其它任何取值一律「未知」。组顺序固定（给了 →
+# 没给 → 未知），空组不出现，各组行数之和恒等于 rows。整块与 --by-type 同构：
+# 缺列不是错误，contexts 照常出现、全部落「未知」（设计选择，与 types 一致；
+# 这点和 --by-risk 缺列即整块省略不同）。也只出「行数 + 各 horizon 均值 /
+# 胜率」，不算分数分布 —— type_report 不带分数，这里保持一致。
+CONTEXT_GIVEN = "给了"
+CONTEXT_NOT_GIVEN = "没给"
+CONTEXT_UNKNOWN = "未知"
+CONTEXT_ORDER = (CONTEXT_GIVEN, CONTEXT_NOT_GIVEN, CONTEXT_UNKNOWN)
+CONTEXT_TITLE = "按档位注入分组（market_context；缺列/NULL 归未知）"
+CONTEXT_COUNTS_PREFIX = "上下文行数："
+CONTEXT_NOTE = (
+    "market_context=1/True 记「给了」，0/False 记「没给」；"
+    "NULL、缺列或其它取值记「未知」。"
+)
+CONTEXTS_KEYS = ("buckets", "note")
+CONTEXT_KEYS = ("context", "n", "horizons")
+CONTEXT_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
+
 _ACTION_ALIASES = {
     "buy": "买入",
     "hold": "持有",
@@ -553,6 +598,45 @@ def normalise_type(value) -> str:
     if text in TYPE_VALUES:
         return text
     return TYPE_UNKNOWN
+
+
+def normalise_context(value) -> str:
+    """把 ``signals.market_context`` 收成 ``给了`` / ``没给`` / ``未知``。
+
+    这一列是 SQLite INTEGER 三态：``1`` = 这次分析把大盘档位交给了模型，
+    ``0`` = 明确没给，``NULL`` = 未知（分析失败或历史行）。规则（测试按这个
+    验收）：
+
+    * ``bool`` 是 ``int`` 的子类，**先判 bool**：``True`` → 给了、``False``
+      → 没给，不会因为 ``True == 1`` 走进整数分支；
+    * ``int`` / ``float`` 只认值 1 / 0（``1.0`` / ``0.0`` 命中；``2`` /
+      ``-1`` / ``0.5`` / NaN / inf 都不命中）；
+    * 字符串只认去掉首尾空白后恰好是 ``"1"`` / ``"0"`` 的文本（``"1.0"`` /
+      ``"yes"`` / 空串都不命中）—— 列是 INTEGER，出现别的字符串说明数据脏了，
+      不去猜；
+    * ``None`` / 缺列 / ``bytes`` / 容器等其它一切取值 → ``未知``。
+    """
+    if isinstance(value, bool):
+        return CONTEXT_GIVEN if value else CONTEXT_NOT_GIVEN
+    if isinstance(value, int):
+        if value == 1:
+            return CONTEXT_GIVEN
+        if value == 0:
+            return CONTEXT_NOT_GIVEN
+        return CONTEXT_UNKNOWN
+    if isinstance(value, float):
+        if value == 1.0:
+            return CONTEXT_GIVEN
+        if value == 0.0:
+            return CONTEXT_NOT_GIVEN
+        return CONTEXT_UNKNOWN
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "1":
+            return CONTEXT_GIVEN
+        if text == "0":
+            return CONTEXT_NOT_GIVEN
+    return CONTEXT_UNKNOWN
 
 
 def normalise_risk(value) -> str:
@@ -867,6 +951,34 @@ def type_groups(records) -> list[tuple[str, list]]:
     for record in items:
         grouped[type_of(record)].append(record)
     return [(name, grouped[name]) for name in TYPE_ORDER if grouped[name]]
+
+
+def context_of(record) -> str:
+    """一条记录的档位注入组名；缺 ``context`` 标记 / 认不出的值一律 ``未知``。"""
+    value = record.get("context") if isinstance(record, Mapping) else None
+    return value if value in CONTEXT_ORDER else CONTEXT_UNKNOWN
+
+
+def context_groups(records) -> list[tuple[str, list]]:
+    """按档位注入分组：``[(组名, 记录), ...]``，固定顺序、空组不出现。
+
+    记录里一般已经有 ``analyse`` 打好的 ``context`` 标记（与 ``--by-type``
+    同一路径）；直接拿 ``load_signals`` 的原始行调用时，这里会就地补打
+    ``record["context"] = normalise_context(record.get("market_context"))``
+    —— 所以「老库缺列 → 全部落未知」在纯函数层也成立（缺列时 ``get`` 返回
+    ``None``，归一成「未知」，不报错）。
+
+    每行只进一个组，各组行数之和恒等于输入行数；组顺序固定为
+    给了 → 没给 → 未知。非 ``dict`` 的行（例如只读的 Mapping）打不了标记，
+    缺 ``context`` 时按「未知」计入。
+    """
+    items = list(records)
+    grouped: dict[str, list] = {name: [] for name in CONTEXT_ORDER}
+    for record in items:
+        if isinstance(record, dict) and "context" not in record:
+            record["context"] = normalise_context(record.get("market_context"))
+        grouped[context_of(record)].append(record)
+    return [(name, grouped[name]) for name in CONTEXT_ORDER if grouped[name]]
 
 
 def normalise_signal(raw) -> dict | None:
@@ -1580,6 +1692,48 @@ def type_report(
     return {"buckets": buckets, "note": TYPE_NOTE}
 
 
+def context_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+) -> dict:
+    """``--by-context`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
+
+    与 ``type_report`` 同构：``records`` 必须是 ``analyse`` 里已经打好
+    ``context`` 标记的记录（``items_by_horizon`` 的观测继承了同一个键）。
+    ``n`` 是归到该组的**信号行数**（不看 K 线），各组之和等于 ``rows``；
+    ``summary`` 是组内全部动作的有效观测汇总（文本那一段的均值 / 胜率就取
+    它）。组顺序固定为 给了 → 没给 → 未知，空组不出现；缺列 / 整列 NULL 时
+    全部归「未知」，不报错（``contexts`` 块照常出现，与 ``types`` 一致）。
+
+    与 ``type_report`` 一样**不带**分数分布：分数已由 ``--by-source`` /
+    ``--by-raw-action`` / ``--by-regime`` 承担，这里保持同构（keys 固定为
+    ``buckets`` / ``note``，bucket 固定为 ``context`` / ``n`` / ``horizons``）。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    for name, subset in context_groups(items):
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if context_of(item) == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                }
+            )
+        buckets.append(
+            {"context": name, "n": len(subset), "horizons": sections}
+        )
+    return {"buckets": buckets, "note": CONTEXT_NOTE}
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -1592,6 +1746,7 @@ def _empty_payload(
     by_regime: bool = False,
     by_risk: bool = False,
     by_type: bool = False,
+    by_context: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -1632,12 +1787,15 @@ def _empty_payload(
         payload["regimes"] = {"buckets": [], "note": REGIME_NOTE}
     if action:
         payload[PAYLOAD_ACTION_KEY] = action
-    # --by-risk 的 risks 在 action 之后；--by-type 的 types 再排在 risks 之后。
+    # --by-risk 的 risks 在 action 之后；--by-type 的 types 再排在 risks 之后，
+    # --by-context 的 contexts 排在最末（整个 payload 的最后一个分组键）。
     # 全部默认关闭时键序与旧版完全一致。
     if by_risk:
         payload["risks"] = {"buckets": [], "note": RISK_NOTE}
     if by_type:
         payload["types"] = {"buckets": [], "note": TYPE_NOTE}
+    if by_context:
+        payload["contexts"] = {"buckets": [], "note": CONTEXT_NOTE}
     return payload
 
 
@@ -1655,6 +1813,7 @@ def analyse(
     by_regime: bool = False,
     by_risk: bool = False,
     by_type: bool = False,
+    by_context: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -1663,13 +1822,15 @@ def analyse(
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
     ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` /
-    ``by_regime`` / ``by_risk`` / ``by_type`` 默认 ``False``：此时返回的键序
-    与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` →
-    ``raw_actions`` → ``regimes`` → ``risks`` → ``types`` 的顺序追加到末尾。
+    ``by_regime`` / ``by_risk`` / ``by_type`` / ``by_context`` 默认 ``False``：
+    此时返回的键序与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` →
+    ``sources`` → ``raw_actions`` → ``regimes`` → ``risks`` → ``types`` →
+    ``contexts`` 的顺序追加到末尾。
     ``risk`` 标记只在整批原始行里**至少有一行**带 ``passed_risk`` 键（即真实
     库里有这一列）时打；全都没有（老库缺列）时 ``risks`` 整块不出现，避免把
-    「没读到」误报成 unknown。``type`` 标记则每行都打：``candidate_type`` 缺列
-    或整列 NULL 时全部归 ``unknown``（这是任务要求的口径，块本身照常出现）。
+    「没读到」误报成 unknown。``type`` / ``context`` 标记则每行都打：
+    ``candidate_type`` / ``market_context`` 缺列或整列 NULL 时分别全部归
+    ``unknown`` / 「未知」（这是任务要求的口径，两块本身照常出现）。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -1692,6 +1853,11 @@ def analyse(
     if by_type:
         for record, raw in zip(records, raw_rows):
             record["type"] = normalise_type(raw.get("candidate_type"))
+    if by_context:
+        # 与 type 一样每行都打：老库缺 market_context 列时 get() 给 None，
+        # 全部落「未知」，contexts 块照常出现。
+        for record, raw in zip(records, raw_rows):
+            record["context"] = normalise_context(raw.get("market_context"))
     if by_raw_action:
         for record, raw in zip(records, raw_rows):
             record["raw_action"] = normalise_raw_action(raw)
@@ -1791,6 +1957,13 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
         )
+    if by_context:
+        # contexts 永远排在 types 之后，是整个 payload 的最后一个分组键。
+        payload["contexts"] = context_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+        )
     return payload
 
 
@@ -1806,12 +1979,14 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
 
     ``analysis_kind`` / ``decision_source`` / ``raw_action`` / ``reasoning`` /
     ``candidate_score`` / ``candidate_type`` / ``passed_risk`` /
-    ``reject_reason`` 八列都可能还不存在（``raw_action`` 是后补的模型原判列，
-    历史库也没有 reasoning，``candidate_score`` / ``candidate_type`` 是后补的
-    候选列，``passed_risk`` / ``reject_reason`` 是风控列），所以先看
-    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
-    归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记 ``unknown`` / 行里没有
-    风控键，脚本照常可用。
+    ``reject_reason`` / ``market_context`` 九列都可能还不存在（``raw_action``
+    是后补的模型原判列，历史库也没有 reasoning，``candidate_score`` /
+    ``candidate_type`` 是后补的候选列，``passed_risk`` / ``reject_reason`` 是
+    风控列，``market_context`` 是后补的「这次分析有没有把大盘档位交给模型」
+    三态列），所以先看 ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列
+    —— 缺列时历史行归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记
+    ``unknown`` / 行里没有风控键 / 上下文记「未知」，脚本照常可用（老库上
+    ``--by-context`` 不报错，全部落「未知」）。
     """
     from backend import storage
 
@@ -1839,6 +2014,7 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             "candidate_type",
             "passed_risk",
             "reject_reason",
+            "market_context",
         ):
             if optional in columns:
                 selected += f", {optional}"
@@ -2370,6 +2546,52 @@ def _type_block(payload: dict) -> list[str]:
     return lines
 
 
+def _context_block(payload: dict) -> list[str]:
+    """``--by-context`` 文本块：固定三组计数 + 每组各周期收益。
+
+    与 ``_type_block`` 同构：组行把 ``--horizons`` 的所有周期拼在一行
+    （``1 日 … 5 日 …``），超宽由 ``_counts_line`` 折行；「观测 N 条」取第一
+    个周期的有效观测数（该周期到期可算的条数），「组内 M 行」是该组的信号
+    行数。空组不出现；计数行把三组（含 0）都列出来再加合计，方便核对各组之
+    和等于 ``rows``。标题已写明缺列 / NULL 归「未知」，所以不再单独印 note。
+    """
+    block = payload["contexts"]
+    buckets = block["buckets"]
+    counts = {bucket["context"]: bucket["n"] for bucket in buckets}
+    lines = ["", CONTEXT_TITLE]
+    parts = [f"{name}={counts.get(name, 0)}" for name in CONTEXT_ORDER]
+    lines.extend(
+        _counts_line(
+            CONTEXT_COUNTS_PREFIX,
+            parts,
+            "（合计 {}）".format(sum(counts.values())),
+        )
+    )
+    for bucket in buckets:
+        sections = bucket["horizons"]
+        first = sections[0] if sections else None
+        prefix = "{}  观测 {} 条（组内 {} 行）  ".format(
+            bucket["context"],
+            first["observations"] if first is not None else 0,
+            bucket["n"],
+        )
+        segments: list[str] = []
+        for section in sections:
+            summary = section["summary"]
+            if section["observations"] <= 0:
+                segments.append(f"{section['horizon']} 日 无观测")
+                continue
+            segments.append(
+                "{} 日 均值 {} 胜率 {}".format(
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+        lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -2408,6 +2630,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_risk_block(payload))
         if "types" in payload:
             lines.extend(_type_block(payload))
+        if "contexts" in payload:
+            lines.extend(_context_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -2458,6 +2682,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_risk_block(payload))
     if "types" in payload:
         lines.extend(_type_block(payload))
+    if "contexts" in payload:
+        lines.extend(_context_block(payload))
     return lines
 
 
@@ -2589,6 +2815,16 @@ def build_parser() -> argparse.ArgumentParser:
             "etf_strategy、stock、unknown；缺列、NULL、空串或非字符串归 unknown"
         ),
     )
+    parser.add_argument(
+        "--by-context",
+        action="store_true",
+        dest="by_context",
+        help=(
+            "追加按 signals.market_context（这次分析有没有把大盘档位交给模型）"
+            "分组的条数 / 各周期均值与胜率，顺序固定为 给了、没给、未知；"
+            "NULL、缺列或其它取值归未知（老库缺列时整块仍是「未知」）"
+        ),
+    )
     return parser
 
 
@@ -2629,6 +2865,7 @@ def main(
             by_regime=args.by_regime,
             by_risk=args.by_risk,
             by_type=args.by_type,
+            by_context=args.by_context,
             action=args.action,
         )
         if args.as_json:
@@ -2652,6 +2889,7 @@ def main(
             by_regime=args.by_regime,
             by_risk=args.by_risk,
             by_type=args.by_type,
+            by_context=args.by_context,
             action=args.action,
         )
         if args.as_json:
@@ -2681,16 +2919,20 @@ def main(
         by_regime=args.by_regime,
         by_risk=args.by_risk,
         by_type=args.by_type,
+        by_context=args.by_context,
     )
     # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions/regimes
-    # 之后）；--by-risk / --by-type 同时打开时把 risks / types 依次移回最后，
-    # 保证 JSON 键序稳定：... regimes, action, risks, types。
+    # 之后）；--by-risk / --by-type / --by-context 同时打开时把 risks / types /
+    # contexts 依次移回最后，保证 JSON 键序稳定：
+    # ... regimes, action, risks, types, contexts。
     if args.action:
         payload[PAYLOAD_ACTION_KEY] = args.action
         if "risks" in payload:
             payload["risks"] = payload.pop("risks")
         if "types" in payload:
             payload["types"] = payload.pop("types")
+        if "contexts" in payload:
+            payload["contexts"] = payload.pop("contexts")
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:

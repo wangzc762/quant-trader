@@ -44,6 +44,14 @@ class Signal(BaseModel):
     # 这两个字段是旁路记录：`action` / `confidence` 的最终值不受影响。
     raw_action: Optional[str] = None
     raw_confidence: Optional[float] = None
+    # 这次分析有没有把「今天的大盘档位」摆到模型面前（True 给了 / False 没给 /
+    # None 分析失败或历史行）。生产里 15 只候选只有 1 只走深度分析，其余走快速
+    # 路径；档位原本只注入深度路径，于是 93% 的信号在看不到「本档暂停新开仓」
+    # 的情况下给出建议 —— 45 条买入里 35 条被风控以「大盘防御」拦掉。
+    # `analysis.fast_market_context` 打开后本列为 True；`split` 模式下按代码
+    # 分两臂，本列就是那一臂的标签。没有它就无法把「模型知道了才谨慎」与
+    # 「行情本来就变了」分开。
+    market_context: Optional[bool] = None
 
 
 class Order(BaseModel):
