@@ -14157,3 +14157,84 @@ log_line 深析名额 1/15：给 688772（候选评分 0.658）
 3. `analysis_value` 读取失败是否改 rc=3（先问清楚有没有脚本依赖 rc）；
 4. 深析名额未覆盖边界里，补一个「批内 token 被外部刷新」的集成测试；
 5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
+
+### 44.1 本轮的问题：分析层的输出到底控制了什么
+
+用户的指令是「针对现有的分析逻辑进行优化」。在动手改之前先回答了一个更基本的问题：**分析器写进 `signals` 表的东西，被谁读了、影响了什么决定。**
+
+全仓搜 `list_signals` / `save_signal` / `signal_history.*` 的调用点，去掉测试后有 36 处，真正参与决策的只有三处：
+
+| 消费方 | 位置 | 影响 |
+|---|---|---|
+| 提示词记忆 | `backend/engine/analyst.py:1187`、`:1478` → `signal_history.for_prompt()` | 同一只票的历史结论喂回下一次分析（自我一致性） |
+| 选股冲突拦截 | `backend/engine/screener.py:2916` → `_recent_sell_signal_map()` | 最近 `signal_conflict_days=3` 天内、置信度 ≥0.65 且 `passed_risk` 的**卖出**信号，会把该代码的 `can_buy` 直接压成 False |
+| 展示 / 复盘 | `backend/api/routes.py`、`backend/scripts/signal_review.py`、`execution_sync.py` | 前端列表、日报、执行同步 |
+
+（`real_account.trade_*` 仍然只有用户点按钮那条路，调度器不会自动下单 —— 与 19 轮结论一致。）
+
+需要注意的一个细节：`_analyze_one` 在空仓时会把 `卖出` 降级成 `持有`（`downgrade_unheld_sell`），所以冲突拦截实际上只对**持仓过的代码**生效；候选池里绝大多数是空仓票，这条路径命中的机会很小。
+
+**结论**：分析层对自动化决策的真实影响面只有「冲突拦截」这一条窄缝，其余价值是**给人和给模型自己看的文本**。这个事实决定了本轮该做什么 —— 不是调提示词，而是先把「分析结果可被区分、可被度量」这件事补上。
+
+### 44.2 发现一：深析与快速分析在台账里分不开
+
+`signals` 表的列（37 个）里**没有任何字段记录这次分析是深度还是快速**：
+
+```
+id stock_code action target_price confidence risk_score reasoning passed_risk
+reject_reason mode created_at candidate_* available_cash final_amount
+final_quantity decision_stage decision_status decision_reason umpire batch
+exec_status exec_reason instrument_type holding_*
+```
+
+唯一的痕迹是 `reasoning` 开头的方括号文本。实测 546 行的前缀分布：
+
+| 模式 | 前缀 | 行数 |
+|---|---|---|
+| real | `[快速分析]` | 129 |
+| real | 无前缀 | 361 |
+| sim | `[快速分析]` | 48 |
+| sim | 无前缀 | 8 |
+
+而且**深度分析没有自己的前缀**（`analyst.py` 里 `[快速分析]` 是显式加的，深析没有对应标记），所以那 369 条「无前缀」里混着深析、早期快速分析、以及别的入口写入的信号 —— 无法回填分类。
+
+后果很直接：任何「深析值不值」的评估都会把两种模型混在一起算。第 42 轮做的 IC 表就是这个问题的受害者。
+
+### 44.3 发现二：深析样本天生有选择偏差
+
+第 43 轮刚把名额改成「持仓按市值 → 候选按评分」，于是**深析永远落在当天评分最高的那 1 只**上。这意味着：
+
+- 「深析 vs 快速」的差异里，混着「高分 vs 低分」的差异；
+- 想比较两者，必须按评分分层或做配对（同一 decile 内比较），否则得出的结论一定是「深析更好」——因为它的样本本来就是高分票。
+
+这条必须写进工具的提示里，否则以后一定会被人（包括我）误读。
+
+### 44.4 本轮计划（两个 worker + 我串行）
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `signal-kind` | `backend/storage.py`（`signals` 补列机制已有 `columns` 字典 + `ALTER TABLE` 幂等补列）、`backend/scheduler.py`（`_analyze_one` 里写 `analysis_kind`）、`backend/engine/analyst.py`（深析路径补 `[深度分析]` 前缀，只影响新数据）、新测试 | 台账能区分 `deep` / `fast` / `unknown` |
+| `value-stability` | `backend/scripts/analysis_value.py` + `backend/tests/test_analysis_value.py` | ①按 `analysis_kind` 分组（无该列的历史行记 `unknown`）；②新增「稳定性」块：同一代码相邻结论的翻转率、平均连续同向长度 |
+| 我（串行） | journal/HANDOFF、容器全量、真机复核 | 把 44.1–44.3 的结论落文档 |
+
+**预登记判据**：
+
+1. 老库（无 `analysis_kind` 列）启动后自动补列，546 行全部 `unknown`，读写不报错、`get_conn` 幂等；
+2. 新写入的深析信号 `analysis_kind='deep'`、快速为 `'fast'`，且 `reasoning` 前缀同步（深析新加 `[深度分析]`）；
+3. `analysis_value` 分组块的行数之和 = 总行数；`unknown` 桶单独成行；
+4. 稳定性块对已知序列（A,A,B,B,B）给出翻转 2 次、平均长度 2.5；
+5. 容器全量 ≥ 7612 且 0 失败；真机 `analysis_value` 仍能复现 42.2 的 5 日数字。
+
+### 44.5 不做的事
+
+- **不改提示词**：样本还不够判断哪种提示更好（42.2 的 IC 全在噪声带）。
+- **不调深析额度**：1 次/天是当前唯一能跑满一年的配置，调高会把年成本推到账户的 6%+。
+- **不动冲突拦截参数**（`signal_conflict_days` / `min_confidence`）：命中样本太少，改了也测不出来。
+
+### 44.6 下一轮优先级（写在前面，避免忘记）
+
+1. 明天 08:52 复核「深析名额 1/15：给 …」真出现在生产日志；
+2. 明天 07:50 `recommendation_track` 首跑、周六 09:10 `recommendation_rebuild` 首跑；
+3. `analysis_value` 读取失败是否改 rc=3（需要确认没有脚本依赖 rc）；
+4. 补「批内 token 被外部刷新」的集成测试；
+5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
