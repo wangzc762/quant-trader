@@ -14238,3 +14238,69 @@ exec_status exec_reason instrument_type holding_*
 3. `analysis_value` 读取失败是否改 rc=3（需要确认没有脚本依赖 rc）；
 4. 补「批内 token 被外部刷新」的集成测试；
 5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
+
+### 45.1 本轮做了什么（iteration=5 · optimize）
+
+| 交付 | 文件 | 内容 |
+|---|---|---|
+| `signal-kind` | `backend/storage.py`（INSERT 加列 + 幂等 `ALTER`）、`backend/scheduler.py`（`_analysis_kind` + 写入）、`backend/engine/analyst.py`（`DEEP_REASONING_PREFIX` / `with_kind_prefix`）、新建 `backend/tests/test_signal_kind.py`（20 例） | 台账能区分 `deep` / `fast` / `NULL` |
+| `value-stability` | `backend/scripts/analysis_value.py`、`backend/tests/test_analysis_value.py`（41 → 63 例） | `--by-kind`（deep/fast/unknown 三桶）+ `--stability`（翻转率/平均段长） |
+| 我（串行） | 3 处既有断言、journal/HANDOFF、容器全量、真机读数 | 见下 |
+
+提交 `e267d6b`。
+
+### 45.2 一个需要拍板的地方：前缀加在哪一层
+
+worker 报告：按原计划在 `analyst.py` 给深析 reasoning 加 `[深度分析]` 前缀后，3 个既有测试的断言红了（它们断言的是旧文案）：
+
+```
+test_analysis_failures.py:61      assertEqual(s.reasoning, "valid hold")
+test_deep_token_meter.py:535      assertTrue(signal.reasoning.startswith("维持持有"))
+test_deep_stage_timing.py:126     startswith("维持持有")   # 注释写着「计时改动不能碰 reasoning 文案」
+```
+
+两个选项：A 保留前缀、更新那 3 处断言；B 撤回 analyst 前缀，改在 scheduler 落库时加。
+
+**选 A**。理由：前缀是分析器对外契约的一部分，`analyze_stock()` 的返回值和落库文本必须一致；放在 scheduler 会让「API 返回」与「台账」分叉，未来排查时更难对账。3 处断言只改期望值，并在 `test_deep_stage_timing.py` 的注释里写明「前缀是 2026-11-19 有意加的对外契约，本条只守计时」。
+
+### 45.3 我上一轮预登记写错的一条
+
+44.4 里我写「稳定性块对 A,A,B,B,B 给出翻转 2 次、平均长度 2.5」——**翻转数是 1，不是 2**。线性定义下只有 A→B 那一次切换；`flips=2` 只有把序列首尾接成环才数得出来。
+
+worker 按线性定义实现并写进了 docstring：`runs = flips + 1`（非空序列）、`mean_run = 总信号数 / 总段数`、跨 code 先汇总再相除。实测 `A,A,B,B,B` → `flips=1, runs=2, mean_run=2.5`。验收按 worker 的定义走，我那条预登记作废。
+
+（这已经是第三类「我写的判据本身有问题」：预登记能防事后解释，但预登记也得先被试一遍。）
+
+### 45.4 验收
+
+- 本地：`test_signal_kind + test_analysis_value + test_suite_integrity` → **`Ran 87 tests / OK`**（20 + 63 + 4）。
+- 容器全量（`e267d6b`）：**`Ran 7654 tests in 221.483s / OK (skipped=24) / rc=0`**、失败计数 0（7612 + 22 + 20）。
+- 真机 `analysis_value --horizons 5 --by-kind --stability`（冻结快照）：
+
+```
+按 analysis_kind 分组（deep / fast / unknown）
+分组行数：deep=0  fast=0  unknown=490（合计 490）
+unknown   买入  19  +2.16  +1.98  78.9%   19  +3.36
+unknown   持有 222  -0.35  +0.00  50.9%  222  +1.06
+unknown   卖出  33  -0.38  +0.00  54.5%   33  +0.03
+
+动作稳定性（同一 code 按日排序）
+全样本   184 序列 / 490 信号 / flips 66 / runs 250 / 平均段长 1.96
+```
+
+  - `deep=0 / fast=0 / unknown=490` 是**预期**：历史行本来就没有这一列，要等明天新写入才会有 deep/fast。
+  - 稳定性读数是本轮最有信息量的新数字：**同一个代码的分析结论平均只维持 1.96 次观测就翻转**（184 个序列共翻转 66 次）。这和 42.2 里「IC 在噪声带」是同一个现象的两面 —— 结论在抖。
+
+### 45.5 一个新发现的卫生问题（记进待办）
+
+worker 报告：部分既有测试**不隔离 `QUANT_DB_PATH`**，跑测试时会打开生产库 `data/quant.db`，于是新加的 `analysis_kind` 列被这些测试「顺手」ALTER 到了生产库上（数据没动，196 行仍是 NULL）。
+
+本次无害（只是补了个空列），但性质是「跑单测会改生产库结构」。待办：给这些模块加 `QUANT_DB_PATH` 指向临时库的夹具，或者在 `storage.get_conn()` 里对测试环境做一次硬拦截。
+
+### 45.6 下一轮优先级
+
+1. 明天 08:52 之后跑一次 `analysis_value --by-kind`，确认台账里真的出现 `deep=1 / fast=14` 这类分布；同时确认生产日志里有 `深析名额 1/15：给 …`。
+2. 明天 07:50 `recommendation_track` 首跑；周六 09:10 `recommendation_rebuild` 首跑。
+3. 稳定性读数（平均段长 1.96）值得做成告警线：如果某天 < 1.5，说明分析器在乱跳。
+4. 修「单测会改生产库结构」这个卫生问题。
+5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
