@@ -15742,3 +15742,61 @@ analyze_stock（深度）:768  →  _local_evidence(...) :1195  →  _market_con
 3. `market_line=""` 时 `build_fast_prompt` 输出与 `HEAD` 逐字节相同；
 4. `fast_market_context` 未开时 `analyze_stock_fast` 不调用 `_market_context`（用 mock 计数）；
 5. 容器全量 ≥ 7829 且 0 失败。
+
+## 第 29 轮 · optimize（2026-11-19 16:20）—— `--by-risk` 与「让快速分析看见档位」（2026-11 迭代）
+
+### 29.1 两件都落地了
+
+| 改动 | 文件 | 规模 |
+|---|---|---|
+| `--by-risk` 分组 | `backend/scripts/analysis_value.py` | +238/−13 |
+| | `backend/tests/test_analysis_value.py` | +575（148→165 例） |
+| 快速分析注入档位（默认关） | `backend/engine/analyst.py` | +26/−7 |
+| | `backend/tests/test_fast_market_context.py` | 新建 240 行 9 例 |
+| 配置文档 | `config.yaml` | `analysis.fast_market_context: false` |
+
+commit `28cc0dc`。
+
+### 29.2 真机 12/12 PASS
+
+```
+风控行数：通过=431  被拦=59  unknown=0（合计 490）
+buckets: [('通过', 431), ('被拦', 59)]
+JSON 键序：... horizons, error, risks     ← risks 在最后
+```
+
+（431/59 是按**全部动作**分的：持有大多通过，被拦的 59 条里 36 条是买入 —— 与第 28 轮那张表的口径不同，两者都对，只是分母不同。）
+
+快速分析这一侧：
+
+```
+PASS prompt_empty_identical   sha=f9f208eaafc6b9ed len=609
+PASS switch_absent_no_call    ← 开关缺省时 _market_context 一次也不调
+PASS switch_on_prompt_has_regime
+   regime lines: ['- 当前 防御档（截至 2026-11-18 收盘）：沪深300 收盘 3984 同时跌破
+                  MA20(4045) 与 MA60(4316)，距60日高点回撤 14.0% —— 暂停新开仓（宽基/策略型 ETF 例外：半仓）',
+                  '- 本档暂停新开仓（只有宽基/策略型 ETF 例外，且半仓）；仓位系数 0.5']
+PASS switch_on_regime_once / switch_on_longer
+```
+
+### 29.3 「空串时逐字节不变」的四重证据
+
+1. 代码层：`+ (f"\n{market_line}\n" if market_line else "")`，空串分支拼接的是 `""`；
+2. `build_fast_prompt` 不传参 vs 传 `""` → 同一对象内容、长度 609、sha 相同；
+3. worker 用 `git worktree` 取 `HEAD=42e087d` 的旧代码对拍：旧 `no-arg` 与新的 `no-arg`/`""`
+   三者 sha256 完全一致（`89bd56ff…`，995 字符的那组入参）；
+4. `test_prompt_budget.py` 的 prompt 金标（长度 1110 + sha256）仍然通过。
+
+### 29.4 探针自己的三个错（都记下来）
+
+1. `patch.object(analyst, "_market_context", side_effect=lambda: "")` 在「想用真实实现」时
+   仍然把真函数挡住了 —— 我第一次跑出的 `switch_on_prompt_has_regime FAIL` 是假红；
+2. 桩住的 mock 没有 `call_args`，第二次又在同一处崩（`market_real is None`）；
+3. `analysis_value.load_signals()` 收的是**路径/None**，不是已开的连接 —— 传 connection 会
+   `Error binding parameter`；`make_series_for(collection)` 返回的是**取数函数**，不是 `(dates, closes)`。
+
+### 29.5 下一轮
+
+1. **明天 08:52**：`decision_source` / `analysis_kind` / `raw_action` + 漏斗行（连续第 7 轮挂着）；
+2. 明天盘前跑完后，用 `--by-risk` 看**买入子集**（不是全部动作）的通过/被拦分布，确认口径；
+3. 决定是否把 `fast_market_context` 打开：至少要先有 10 个交易日的基线对照。
