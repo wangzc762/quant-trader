@@ -723,6 +723,30 @@ class ContextAbCliRealEngineTest(unittest.TestCase):
         self.assertEqual(set(payload["summary"]),
                          set(captured["summary"]) | {"metric"})
 
+    def test_real_engine_gets_ready_days_so_hint_says_twenty(self):
+        """正式读数是 20 天：`ready_days` 必须传 READY_DAYS，否则提示写成 10 天。"""
+        engine = self._engine()
+        self.assertEqual(engine.READY_DAYS, 20)
+        captured = {}
+        real_summarize = engine.summarize
+
+        def summarize(diffs_arg, skipped_days, *args, **kwargs):
+            summary = real_summarize(diffs_arg, skipped_days, *args, **kwargs)
+            captured["kwargs"] = kwargs
+            captured["summary"] = summary
+            return summary
+
+        with mock.patch.object(engine, "hold_share_diff",
+                               return_value=([], 0)), \
+                mock.patch.object(engine, "summarize", summarize):
+            code, out, err = _invoke(["--json"], rows=_rows(_day_list(2)),
+                                     engine=engine)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(captured["kwargs"].get("ready_days"), 20)
+        payload = json.loads(out)
+        self.assertIn("20 天", payload["summary"]["verdict"])
+
     def test_real_format_report_end_to_end(self):
         engine = self._engine()
         diffs = _real_diffs()

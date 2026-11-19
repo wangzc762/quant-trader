@@ -334,7 +334,8 @@ def main(argv=None) -> int:
                              skipped_days=skipped_days)
 
     try:
-        summary = engine.summarize(diffs, skipped_days)
+        summary = engine.summarize(diffs, skipped_days,
+                                   **_summarize_kwargs(engine))
     except Exception as exc:          # noqa: BLE001 - 汇总失败 → rc=1，不抛栈
         return _fail(f"汇总失败：{exc}", 1)
     if not isinstance(summary, Mapping):
@@ -360,6 +361,21 @@ def main(argv=None) -> int:
     return 0
 
 
+def _summarize_kwargs(engine) -> dict:
+    """把引擎的「推荐读数天数」传进去，让 ready 与提示都按 20 天算。
+
+    引擎 ``summarize`` 的 ``ready_days`` 默认等于 ``MIN_DAYS``（10 天）——那是
+    「可以开始看」的闸门；我们预登记的**正式读数**是 20 天，所以这里显式传
+    ``READY_DAYS``。老版本引擎没有这个常量时就不传，保持向后兼容。
+    """
+    value = getattr(engine, "READY_DAYS", None)
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        return {}
+    return {"ready_days": days} if days > 0 else {}
+
+
 def _empty_summary(engine, args, skipped_days: int) -> dict:
     """没有可配对的交易日时的汇总：**键序与正常情况完全一致**（days=0）。
 
@@ -370,7 +386,8 @@ def _empty_summary(engine, args, skipped_days: int) -> dict:
     """
     if engine is not None:
         try:
-            summary = engine.summarize([], int(skipped_days))
+            summary = engine.summarize([], int(skipped_days),
+                                       **_summarize_kwargs(engine))
         except Exception:             # noqa: BLE001 - 兜底不该再抛
             summary = None
         if isinstance(summary, Mapping):
