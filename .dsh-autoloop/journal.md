@@ -16080,3 +16080,84 @@ unknown       观测  57 条（组内  59 行）  1 日 均值 -0.16% 胜率 50.
 - 不改提示词正文（只决定「给不给档位」，不改怎么写）。
 - 不改 `_market_context()` 的文案（改了就无法与第 29 轮的真机读数对比）。
 - 不碰深度分析的名额分配与额度。
+
+## 第 35 轮 · optimize（2026-11 迭代）
+
+### 35.1 交付
+
+| 文件 | 改动 |
+|---|---|
+| `backend/models.py` | `Signal.market_context: Optional[bool] = None` |
+| `backend/storage.py` | INSERT 加列（占位符 37→38）、`_bool_or_none()`（True→1 / False→0 / None→NULL）、`_ensure_signal_columns` 补 `INTEGER` |
+| `backend/engine/analyst.py` | `CONTEXT_MODE_OFF/ON/SPLIT`、`_context_mode()`（`:1213`，bool 优先、未知值回落 off 且只 warning 一次）、`_context_arm()`（`:1250`，`crc32(code)%2==0`）；快速路径改四步（`:1596-1617`）；四条 `Signal` 路径带上 `market_context`（深度成功 True / 深度异常 None / 快速成功 取值 / 快速失败 None） |
+| `backend/scripts/analysis_value.py` | `normalise_context`/`context_of`/`context_groups`/`context_report`/`_context_block`、`--by-context`、JSON `contexts` 追加在 `types` 之后 |
+| 测试 | `test_signal_market_context.py` 6、`test_analyst_context_ab.py` 20、`test_analysis_value.py` 190→208 |
+
+本机合并回归 `Ran 238 tests / OK`。
+
+### 35.2 分臂（今天 15 个真实代码）
+
+```
+crc32(code) % 2 == 0 → 给档位：688411 601398 159915 512040 515300   （5 只）
+                     → 不给：  688772 688518 600519 000858 510880
+                               563020 561580 511090 000921 601012   （10 只）
+```
+
+同码 20 次调用恒定；与手算 `crc32` 逐一对上。**今天偏了 5:10**，`crc32` 在小样本上
+不会精确对半。实验要按「臂」聚合几百个信号才有意义，不指望每天 7:8。
+
+### 35.3 三态解析
+
+14 个输入全过：`None/False/0/"false"/"OFF"/[]/2` → off，`True/1/" true "/"yes"` → on，
+`"split"/"SPLIT"` → split，`"maybe"` → off 且只警告一次（日志里能看到那一条）。
+
+### 35.4 真机两臂各跑一次真实模型（成本 <1 元）
+
+| 臂 | 代码 | 档位进了 prompt | `market_context` | 结论 | 置信度 |
+|---|---|---|---|---|---|
+| 给 | `688411` | 是（175 字符，含「当前 防御档（截至 2026-11-19 收盘）…」） | `True` | 持有 | 0.56 |
+| 不给 | `688772` | 否（空串） | `False` | **买入** | 0.70 |
+
+方向正是猜想的那样：知道「今天防御档、个股暂停新开仓」的那只判了持有，不知道的
+那只判了买入。**但这是 n=1 的轶事，不是证据**——明天、后天继续攒，攒到每臂
+几十条再看买入率。写在这里只是为了说明链路是通的（档位确实进了 prompt、确实
+影响了输出、确实落了库）。
+
+### 35.5 生产开关已置 `split`
+
+```
+改前：analysis.fast_market_context = False（读出来是 False，Mongo 里没这个键）
+改后：'split'（save_config 写入 Mongo user_config，并 invalidate_cache）
+```
+
+跨进程最迟 30 秒生效（`CACHE_TTL_SECONDS = 30.0`），不需要为改配置重启。
+**回滚**：把该键删掉或置 `false` 即可，代码不用回滚。
+
+### 35.6 台账与工具
+
+`signals` 现 41 列；546 行历史 `market_context` 全 NULL（不伪造）。
+`--by-context` 真机：`上下文行数：给了=0  没给=0  未知=490（合计 490）` —— 历史行
+未知是正确读数，明天的 15 条才会出现 `给了` / `没给`。
+
+### 35.7 部署
+
+`restart_check` → 「1 个文件在进程启动后被修改」→ `docker restart quant-scheduler`
+→ 进程 `2026-11-19T17:48:09`、`结论：无需重启`。**这次的坑与上一轮同源**：
+`restart_check` 只看 `backend/engine`、`backend/job_defs.py`、`backend/scheduler.py`，
+而这次改的 `analyst.py` 正好在 `backend/engine` 里所以没漏；**但 `backend/scripts`
+仍然不在跟踪列表**——那个盲区还欠着。
+
+### 35.8 明天怎么读（预登记）
+
+1. `--by-context` 应出现 `给了≈7 没给≈8`（候选数的实际分臂）；
+2. 两臂的 `raw_action` 买入率差 > 0（给档位的那臂更少说买入）才算方向成立，
+   **单日不算数**，至少攒 10 个交易日；
+3. 若某天 `_market_context()` 取不到档位，那臂的 `market_context` 会落 False
+   而不是 True —— 这会让「给了」组混进「本想给但没给成」的样本，读的时候
+   用 `prompt` 里有没有档位文本判断更准。
+
+### 35.9 又一次被 PowerShell 吃引号
+
+`docker exec … sh -c "sed -i s/r33/r35/ /tmp/x.sh"` 里的 `s/r33/r35/` 被 PowerShell
+解释掉了，`sed` 收到空脚本报 usage。这个坑本项目已经踩了第 N 次：**容器内的命令
+一律写成 `.sh`/`.py` 落盘再执行**，不在 ssh 字符串里拼管道、括号、斜杠。
