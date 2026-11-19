@@ -67,6 +67,16 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 * 每组 ``n`` 是**信号行数**（不看 K 线），各组之和恒等于 ``rows``；文本块
   放在 ``--by-kind`` / ``--stability`` 之后，每行形如
   ``model  12 条 5 日 +1.02% 胜率 33.3%``（条 = 该 horizon 的有效观测数）。
+* 每组所有周期行之后追加一行分数分布（分数取 ``signals.candidate_score``）：
+  ``分数 均值 0.6394 中位 0.6398（n=27，缺 0）``。分数只认真正的数字，
+  ``bool`` / ``None`` / NaN / inf / 字符串都算「缺」。**只有至少一个组读到有效
+  分数时**才追加这些行；整列缺失或整列 NULL 时这一段完全不出现，输出与旧版
+  逐字节一致（老库不许被这段改动）。
+* 小样本提示：组内所有周期 ``observations`` 的最小值（没有周期算 0）小于
+  ``SMALL_SAMPLE_MIN``（20）时，在该组的分数行末尾追加
+  ``｜样本不足（<20），不作结论``；该组一个有效分数都没有时单独补一行
+  ``组名  样本不足（<20），不作结论``。提示按组只出现一次，不按周期重复——
+  目的是拦住「n=3 也敢下结论」的读法。
 
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
@@ -92,6 +102,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -207,6 +218,19 @@ SOURCES_KEYS = ("buckets", "inferred", "note")
 SOURCE_KEYS = ("source", "n", "horizons")
 SOURCE_SECTION_KEYS = ("horizon", "observations", "summary", "tiers", "excess")
 SOURCE_SUMMARY_KEYS = ("n", "mean", "median", "win_rate")
+
+# --by-source 的分数分布：分数取 signals.candidate_score（真正的 int/float 才算，
+# bool / None / NaN / inf / 字符串一律算缺）。新键与新文本行整体门控在「至少一个
+# 来源组有有效分数」上——老库缺列或整列 NULL 时，文本与 JSON 必须逐字节不变，
+# 所以不能无条件追加 score / small_sample / small_sample_min。
+SMALL_SAMPLE_MIN = 20
+SOURCE_SCORE_DIGITS = 4
+SOURCE_SCORE_KEYS = ("mean", "median", "n", "missing")
+SOURCE_FULL_KEYS = SOURCE_KEYS + ("score", "small_sample")
+SOURCES_FULL_KEYS = SOURCES_KEYS + ("small_sample_min",)
+SOURCE_SMALL_TEXT = f"样本不足（<{SMALL_SAMPLE_MIN}），不作结论"
+SOURCE_SMALL_MARK = "｜" + SOURCE_SMALL_TEXT
+SOURCE_SCORE_EMPTY = "分数 无可用值"
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -442,6 +466,23 @@ def normalise_signal(raw) -> dict | None:
     }
 
 
+def normalise_score(value) -> float | None:
+    """把 ``signals.candidate_score`` 收成有限浮点；不合格返回 ``None``。
+
+    只认真正的 ``int`` / ``float``：``bool``（``True``/``False`` 是整数的子类，
+    但显然不是分数）、``None``、NaN、±inf、字符串都算「缺」。字符串不转数字是
+    有意的 —— 分数列是 REAL，读到字符串说明数据脏了，宁可记缺也不要猜。
+    """
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
 def filter_by_action(rows, action: str | None):
     """只保留动作等于 ``action`` 的原始信号行；``action`` 为 ``None`` 原样返回。
 
@@ -479,6 +520,37 @@ def summarise(values: Iterable[float]) -> dict:
         "mean": _round(fmean(items), 2),
         "median": _round(median(items), 2),
         "win_rate": _round(sum(1 for value in items if value > 0) / len(items) * 100.0, 1),
+    }
+
+
+def score_summary(records) -> dict | None:
+    """来源组内 ``candidate_score`` 的 n / 均值 / 中位 / 缺失数。
+
+    分组记录优先取 ``score``（``analyse`` 按 ``normalise_score`` 打好的归一
+    值）；直接调用时也认原始 ``candidate_score``。有效分数按 4 位小数取整
+    （分数本身通常 4 位，2 位会把 0.6394 和 0.6398 抹成同一个数）。
+    一个有效分数都没有 → ``None``（文本写「分数 无可用值」，JSON 写 ``null``）；
+    ``missing`` 是组内「有行但没有有效分数」的行数。
+    """
+    items = list(records)
+    values: list[float] = []
+    for record in items:
+        if not isinstance(record, Mapping):
+            continue
+        if "score" in record:
+            number = normalise_score(record.get("score"))
+        else:
+            number = normalise_score(record.get("candidate_score"))
+        if number is None:
+            continue
+        values.append(number)
+    if not values:
+        return None
+    return {
+        "mean": _round(fmean(values), SOURCE_SCORE_DIGITS),
+        "median": _round(median(values), SOURCE_SCORE_DIGITS),
+        "n": len(values),
+        "missing": len(items) - len(values),
     }
 
 
@@ -749,6 +821,18 @@ def kind_report(
     return {"buckets": buckets, "note": KIND_NOTE}
 
 
+def is_small_sample(bucket) -> bool:
+    """组内所有周期的 ``observations`` 最小值 < ``SMALL_SAMPLE_MIN``。
+
+    没有周期（组里全是取不到 K 线的行）视为 0，同样算小样本：一行都没被验证
+    过的组，比「验证了 3 条」更不该下结论。
+    """
+    sections = bucket.get("horizons") or []
+    if not sections:
+        return True
+    return min(section["observations"] for section in sections) < SMALL_SAMPLE_MIN
+
+
 def source_report(
     records,
     items_by_horizon: dict[int, list[dict]],
@@ -762,9 +846,14 @@ def source_report(
     各组之和等于 ``rows``；``summary`` 是组内全部动作的有效观测汇总（文本
     那一行的均值 / 胜率就取它），``tiers`` / ``excess`` 与主报表同口径。
     ``inferred`` 表示整表只出现推断组（即没读到任何可识别的 ``decision_source``）。
+
+    分数分布与 ``small_sample`` 只在**至少一组有有效分数**时才追加：老库没有
+    ``candidate_score`` 列（或整列 NULL）时 ``score`` / ``small_sample`` /
+    ``small_sample_min`` 三个键都不出现，JSON 与旧版逐字节一致。
     """
     items = list(records)
     buckets: list[dict] = []
+    scored: dict[str, dict | None] = {}
     for name in SOURCE_ORDER:
         subset = [record for record in items if record.get("source") == name]
         if not subset:
@@ -792,12 +881,23 @@ def source_report(
         buckets.append(
             {"source": name, "n": len(subset), "horizons": sections}
         )
+        scored[name] = score_summary(subset)
+
+    has_scores = any(stats is not None for stats in scored.values())
+    if has_scores:
+        for bucket in buckets:
+            bucket["score"] = scored[bucket["source"]]
+            bucket["small_sample"] = is_small_sample(bucket)
+
     present = {record.get("source") for record in items}
-    return {
+    report = {
         "buckets": buckets,
         "inferred": bool(present) and present <= set(SOURCE_INFERRED_GROUPS),
         "note": SOURCE_NOTE,
     }
+    if has_scores:
+        report["small_sample_min"] = SMALL_SAMPLE_MIN
+    return report
 
 
 def _empty_payload(
@@ -878,6 +978,7 @@ def analyse(
         inferred = source_is_inferred(raw_rows)
         for record, raw in zip(records, raw_rows):
             record["source"] = normalise_source(raw, infer=inferred)
+            record["score"] = normalise_score(raw.get("candidate_score"))
 
     cache: dict[str, object] = {}
 
@@ -948,10 +1049,11 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     不用 ``storage.get_conn()``：它会在首次连接时建表/补列（写操作），而这里
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
-    ``analysis_kind`` / ``decision_source`` / ``reasoning`` 三列都可能还不存在
-    （另一个 worker 正在加前两者，历史库也没有 reasoning），所以先看
-    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
-    归一成 ``unknown`` / 回退推断，脚本照常可用。
+    ``analysis_kind`` / ``decision_source`` / ``reasoning`` / ``candidate_score``
+    四列都可能还不存在（另一个 worker 正在加前两者，历史库也没有 reasoning，
+    ``candidate_score`` 是后补的分数列），所以先看 ``PRAGMA table_info``：有就
+    一起 SELECT，没有就少读一列 —— 缺列时历史行归一成 ``unknown`` / 回退推断 /
+    分数记缺，脚本照常可用。
     """
     from backend import storage
 
@@ -970,7 +1072,12 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             row[1] for row in conn.execute("PRAGMA table_info(signals)")
         }
         selected = "stock_code, action, confidence, created_at"
-        for optional in ("analysis_kind", "decision_source", "reasoning"):
+        for optional in (
+            "analysis_kind",
+            "decision_source",
+            "reasoning",
+            "candidate_score",
+        ):
             if optional in columns:
                 selected += f", {optional}"
         sql = (
@@ -1202,7 +1309,8 @@ def _stability_block(payload: dict) -> list[str]:
 
 def _source_block(payload: dict) -> list[str]:
     """``--by-source`` 文本块：每组每 horizon 一行
-    ``组名  N 条 h 日 +x.xx% 胜率 y%``。
+    ``组名  N 条 h 日 +x.xx% 胜率 y%``；组末再一行
+    ``分数 均值 … 中位 …（n=…，缺 …）``（整份报告没读到分数时省略）。
     """
     block = payload["sources"]
     buckets = block["buckets"]
@@ -1233,6 +1341,25 @@ def _source_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+        # 分数分布按组只印一行，放在该组所有周期行之后。没有 score 键说明这
+        # 份报告根本没读到分数列，整段不出现（老库输出逐字节不变）。
+        if "score" not in bucket:
+            continue
+        score = bucket["score"]
+        if score is None:
+            lines.append(SOURCE_SCORE_EMPTY)
+            if bucket["small_sample"]:
+                lines.append(f"{bucket['source']}  {SOURCE_SMALL_TEXT}")
+            continue
+        score_line = "分数 均值 {} 中位 {}（n={}，缺 {}）".format(
+            _plain(score["mean"], SOURCE_SCORE_DIGITS),
+            _plain(score["median"], SOURCE_SCORE_DIGITS),
+            score["n"],
+            score["missing"],
+        )
+        if bucket["small_sample"]:
+            score_line += SOURCE_SMALL_MARK
+        lines.append(score_line)
     return lines
 
 
@@ -1397,7 +1524,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="by_source",
         help=(
             "追加按结论来源（decision_source；缺列时按 reasoning 推断）分组的"
-            "条数 / 均值 / 胜率"
+            "条数 / 均值 / 胜率 / 分数分布，并对小样本组标注「样本不足」"
         ),
     )
     return parser

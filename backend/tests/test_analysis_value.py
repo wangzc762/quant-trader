@@ -1355,17 +1355,26 @@ horizon 2 交易日 · 有效观测 3
 
 
 def _source_record(
-    day, code, action, confidence=0.5, source=_NO_COLUMN, reasoning=None
+    day,
+    code,
+    action,
+    confidence=0.5,
+    source=_NO_COLUMN,
+    reasoning=None,
+    score=_NO_COLUMN,
 ):
-    """带 / 不带 ``decision_source``、可选 ``reasoning`` 的信号行。
+    """带 / 不带 ``decision_source``、可选 ``reasoning`` / ``candidate_score``。
 
-    ``source=_NO_COLUMN``（默认）表示老库：行里没有这一列。
+    ``source=_NO_COLUMN``（默认）表示老库：行里没有这一列；``score`` 同理，
+    默认表示老库没有 ``candidate_score`` 列（传 ``None`` 才是「列在、值为 NULL」）。
     """
     record = _record(day, code, action, confidence)
     if source is not _NO_COLUMN:
         record["decision_source"] = source
     if reasoning is not None:
         record["reasoning"] = reasoning
+    if score is not _NO_COLUMN:
+        record["candidate_score"] = score
     return record
 
 
@@ -2238,4 +2247,371 @@ class AnalysisValueActionFilterTest(unittest.TestCase):
                 )
             ),
             list(av.PAYLOAD_KEYS) + ["kinds", "stability", "sources", "action"],
+        )
+
+
+# ---------------------------------------------------------------------------
+# --by-source：分数分布（candidate_score）与小样本提示
+# ---------------------------------------------------------------------------
+
+class AnalysisValueScoreUnitTest(unittest.TestCase):
+    """分数归一 / 统计 / 小样本判定的纯函数。"""
+
+    def test_normalise_score_accepts_only_finite_numbers(self):
+        for value in (0.6394, 0, 1, -0.25, 3):
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_score(value), float(value))
+        for value in (
+            None,
+            True,
+            False,
+            "0.6394",
+            "",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            object(),
+            [0.5],
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(av.normalise_score(value))
+
+    def test_score_summary_mean_median_and_missing(self):
+        summary = av.score_summary(
+            [
+                {"score": 0.6394},
+                {"score": 0.6398},
+                {"score": None},
+                {},
+                {"score": True},
+                {"score": "0.7"},
+                {"score": float("nan")},
+                {"candidate_score": 0.2},
+            ]
+        )
+        self.assertEqual(list(summary), list(av.SOURCE_SCORE_KEYS))
+        self.assertEqual(summary["n"], 3)
+        self.assertEqual(summary["missing"], 5)
+        self.assertEqual(summary["mean"], 0.4931)
+        self.assertEqual(summary["median"], 0.6394)
+
+    def test_score_summary_returns_none_without_any_valid_value(self):
+        self.assertIsNone(av.score_summary([]))
+        self.assertIsNone(av.score_summary([{"score": None}, {"score": False}]))
+        self.assertIsNone(av.score_summary([{}, {"score": float("inf")}]))
+        self.assertIsNone(av.score_summary([{"candidate_score": "0.6"}]))
+
+    def test_is_small_sample_uses_min_observations(self):
+        self.assertTrue(av.is_small_sample({"horizons": []}))
+        self.assertTrue(
+            av.is_small_sample({"horizons": [{"observations": 19}]})
+        )
+        self.assertFalse(
+            av.is_small_sample({"horizons": [{"observations": 20}]})
+        )
+        self.assertTrue(
+            av.is_small_sample(
+                {"horizons": [{"observations": 20}, {"observations": 3}]}
+            )
+        )
+        self.assertFalse(
+            av.is_small_sample(
+                {"horizons": [{"observations": 27}, {"observations": 20}]}
+            )
+        )
+
+
+class AnalysisValueScoreReportTest(unittest.TestCase):
+    """``source_report`` / ``analyse`` 的 score 与 small_sample 键。"""
+
+    def test_source_report_appends_score_keys_only_when_scored(self):
+        records = [
+            {"source": "model", "score": 0.6394},
+            {"source": "model", "score": 0.6398},
+            {"source": "rule_floor", "score": None},
+        ]
+        report = av.source_report(records, {1: []}, (1,), False)
+        self.assertEqual(list(report), list(av.SOURCES_FULL_KEYS))
+        self.assertEqual(report["small_sample_min"], 20)
+        model, floor = report["buckets"]
+        self.assertEqual(list(model), list(av.SOURCE_FULL_KEYS))
+        self.assertEqual(list(model["score"]), list(av.SOURCE_SCORE_KEYS))
+        self.assertEqual(
+            model["score"],
+            {"mean": 0.6396, "median": 0.6396, "n": 2, "missing": 0},
+        )
+        self.assertTrue(model["small_sample"])
+        self.assertIsNone(floor["score"])
+        self.assertTrue(floor["small_sample"])
+
+    def test_source_report_without_scores_keeps_legacy_keys(self):
+        records = [
+            {"source": "model"},
+            {"source": "model", "candidate_score": None},
+        ]
+        items = [
+            {"source": "model", "action": "买入", "ret": 0.1, "excess": None}
+        ]
+        report = av.source_report(records, {1: items}, (1,), False)
+        self.assertEqual(list(report), list(av.SOURCES_KEYS))
+        self.assertEqual(list(report["buckets"][0]), list(av.SOURCE_KEYS))
+        self.assertNotIn("small_sample", report["buckets"][0])
+
+    def test_analyse_by_source_score_text_matches_json(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record(
+                "2026-01-05", "A", "买入", 0.8, source="model", score=0.60
+            ),
+            _source_record(
+                "2026-01-05", "B", "卖出", 0.4, source="model", score=0.70
+            ),
+            _source_record(
+                "2026-01-05",
+                "B",
+                "卖出",
+                0.4,
+                source="rule_upgrade",
+                score=None,
+            ),
+        ]
+        payload = av.analyse(signals, series_for, horizons=(1,), by_source=True)
+        sources = payload["sources"]
+        self.assertEqual(list(sources), list(av.SOURCES_FULL_KEYS))
+        model = sources["buckets"][0]
+        self.assertEqual(list(model), list(av.SOURCE_FULL_KEYS))
+        self.assertEqual(
+            model["score"],
+            {"mean": 0.65, "median": 0.65, "n": 2, "missing": 0},
+        )
+        self.assertTrue(model["small_sample"])
+        floor = sources["buckets"][1]
+        self.assertIsNone(floor["score"])
+        self.assertTrue(floor["small_sample"])
+
+        lines = av.render_text(payload)
+        self.assertIn(
+            "model  观测 2 条（组内 2 行）  1 日 +2.50% 胜率 50.0%", lines
+        )
+        self.assertIn(
+            "分数 均值 0.6500 中位 0.6500（n=2，缺 0）"
+            + av.SOURCE_SMALL_MARK,
+            lines,
+        )
+        self.assertIn("分数 无可用值", lines)
+        self.assertIn("rule_upgrade  " + av.SOURCE_SMALL_TEXT, lines)
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_analyse_all_null_scores_keeps_legacy_shape(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record(
+                "2026-01-05", "A", "买入", 0.8, source="model", score=None
+            ),
+            _source_record(
+                "2026-01-06", "A", "买入", 0.7, source="model", score=None
+            ),
+        ]
+        payload = av.analyse(signals, series_for, horizons=(1,), by_source=True)
+        self.assertEqual(list(payload["sources"]), list(av.SOURCES_KEYS))
+        self.assertEqual(
+            list(payload["sources"]["buckets"][0]), list(av.SOURCE_KEYS)
+        )
+        text = "\n".join(av.render_text(payload))
+        self.assertNotIn("分数", text)
+        self.assertNotIn("样本不足", text)
+
+    def test_small_sample_marker_disappears_at_20_observations(self):
+        payload = {
+            "sources": {
+                "buckets": [
+                    {
+                        "source": "model",
+                        "n": 27,
+                        "horizons": [
+                            {
+                                "horizon": 1,
+                                "observations": 20,
+                                "summary": {
+                                    "n": 20,
+                                    "mean": 1.0,
+                                    "median": 1.0,
+                                    "win_rate": 50.0,
+                                },
+                            }
+                        ],
+                        "score": {
+                            "mean": 0.6394,
+                            "median": 0.6398,
+                            "n": 27,
+                            "missing": 0,
+                        },
+                        "small_sample": False,
+                    }
+                ],
+                "inferred": False,
+                "note": av.SOURCE_NOTE,
+                "small_sample_min": 20,
+            }
+        }
+        lines = av._source_block(payload)
+        self.assertEqual(
+            lines[-1], "分数 均值 0.6394 中位 0.6398（n=27，缺 0）"
+        )
+        self.assertNotIn(av.SOURCE_SMALL_MARK, lines[-1])
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+
+class AnalysisValueScoreCliTest(unittest.TestCase):
+    """CLI / SQLite：缺列兼容、candidate_score 读取、键序。"""
+
+    def test_load_signals_reads_candidate_score_column(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "scored.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, decision_source TEXT, candidate_score REAL)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, decision_source, candidate_score) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "A",
+                        "买入",
+                        0.8,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "model",
+                        0.6,
+                    ),
+                    (
+                        "B",
+                        "卖出",
+                        0.4,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "rule_upgrade",
+                        0.7,
+                    ),
+                    (
+                        "A",
+                        "买入",
+                        0.7,
+                        "real",
+                        "2026-01-06 09:00:00",
+                        None,
+                        None,
+                    ),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(
+                [row["candidate_score"] for row in loaded], [0.6, 0.7, None]
+            )
+
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--horizons", "1", "--by-source"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn(
+                "model  观测 1 条（组内 1 行）  1 日 +10.00% 胜率 100.0%",
+                out,
+            )
+            self.assertIn(
+                "分数 均值 0.6000 中位 0.6000（n=1，缺 0）"
+                + av.SOURCE_SMALL_MARK,
+                out,
+            )
+            self.assertIn("分数 无可用值", out)
+            self.assertIn("unknown  " + av.SOURCE_SMALL_TEXT, out)
+
+    def test_cli_without_candidate_score_column_keeps_old_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "legacy_score.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, decision_source TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, decision_source) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("A", "买入", 0.8, "real", "2026-01-05 09:00:00", "model"),
+                    (
+                        "B",
+                        "卖出",
+                        0.4,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "rule_upgrade",
+                    ),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertNotIn("candidate_score", loaded[0])
+
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--horizons", "1", "--by-source"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertNotIn("分数", out)
+            self.assertNotIn("样本不足", out)
+
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-source"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            self.assertEqual(list(payload["sources"]), list(av.SOURCES_KEYS))
+            for bucket in payload["sources"]["buckets"]:
+                self.assertEqual(list(bucket), list(av.SOURCE_KEYS))
+
+    def test_cli_json_score_keys_are_appended_in_order(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record(
+                "2026-01-05", "A", "买入", 0.8, source="model", score=0.6394
+            )
+        ]
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-source"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        sources = payload["sources"]
+        self.assertEqual(list(sources), list(av.SOURCES_FULL_KEYS))
+        self.assertEqual(list(sources)[-1], "small_sample_min")
+        bucket = sources["buckets"][0]
+        self.assertEqual(list(bucket), list(av.SOURCE_FULL_KEYS))
+        self.assertEqual(list(bucket["score"]), list(av.SOURCE_SCORE_KEYS))
+        self.assertEqual(bucket["score"]["mean"], 0.6394)
+        self.assertEqual(
+            list(bucket), ["source", "n", "horizons", "score", "small_sample"]
         )
