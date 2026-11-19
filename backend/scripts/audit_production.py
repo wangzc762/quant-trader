@@ -30,6 +30,10 @@
   （``分析失败：近 7 天 N/M（x%）``，见 :func:`summarize_failures`）。只在这 N
   天窗口里确实有失败行时才出现 —— 0 失败不写 0.0%，免得把「窗口里没有样本」
   读成「分析一切正常」。
+- **看得见「今天深析给了谁」**：``signals`` 里 ``analysis_kind == "deep"`` 的
+  行单列一行（``深析：今日 N 只（策略 random｜688772、…）``，见
+  :func:`summarize_deep_slot`）。只在当天确实有深析行时才出现；策略取
+  ``analysis.deep_slot_strategy``，未知值不往报表上搬。
 
 退出码
 ------
@@ -109,6 +113,10 @@ FUNNEL_REJECT_LABELS = (
 FAILURE_PREFIX = "分析异常"
 #: 分析失败率的默认回看窗口（自然日，含今天）。
 FAILURE_WINDOW_DAYS = 7
+#: 深析名额分配策略的合法取值：``top``（按分数取前 N）/ ``random``（在合格候选
+#: 里随机抽签）。体检只展示配置了什么，不在这里校验或改写 —— 未知值原样带回并
+#: 标成「不知道」，报表因此不会把脏配置当策略印出来。
+DEEP_SLOT_STRATEGY_KEYS = ("top", "random")
 #: 北京时间固定偏移（项目里不用 tzdata：容器不保证装得上，见 ``job_defs``）。
 SHANGHAI = timezone(timedelta(hours=8))
 
@@ -801,8 +809,74 @@ def _failure_line_text(block: Mapping) -> str:
     return f"分析失败：近 {days} 天 {failures}/{total}（{ratio_text}%）"
 
 
+def summarize_deep_slot(rows, *, day: Any = None, strategy: Any = None) -> dict:
+    """今天深析给了谁：去重后的标的数 / 代码（最多 3 个）/ 分配策略。
+
+    为什么单列一块：调度器支持「随机分配深析名额」之后，「今天深析的是谁」
+    不再能从筛选分数反推 —— 体检得直接把分配结果摊开，否则要回答「为什么
+    深析的是这只」就只能去翻调度日志。
+
+    口径：
+
+    1. 只算 ``analysis_kind == "deep"`` 的行（精确匹配；``fast`` / ``NULL``
+       都不算）。老行没有这一列时一律跳过 —— 猜一个「大概是深析」比少算更糟；
+    2. 日期取 ``created_at`` 的**前 10 个字符**（``YYYY-MM-DD``，与漏斗 /
+       失败率同一口径）；读不出合法日期的行（``None`` / 空串 / 脏值）跳过，
+       既不计数也不抛；
+    3. 代码取 ``stock_code``（``signals`` 表的主键列，不是 ``code``），
+       去重、保序（按行出现顺序），``codes`` 只留前 3 个；
+    4. ``count`` 是**去重后**的总数，不是 ``len(codes)`` —— 超过 3 只时报表
+       仍要能说「等 N 只」。
+
+    返回键序固定（``--json`` 里也是这个顺序）::
+
+        {"day", "count", "codes", "strategy", "strategy_known"}
+
+    ``strategy`` 原样带回（``None`` / 未知值都允许），``strategy_known`` 表示
+    它是否取 :data:`DEEP_SLOT_STRATEGY_KEYS` 里的值 —— 渲染只在认识这个策略时
+    才写「策略 xxx」，不把配置里的脏值搬上报表。
+
+    参数:
+        rows: 信号行（``storage.list_signals`` 的输出或等价手写列表）。
+            ``None`` / 非序列按「一行都没读到」处理（``count=0``、``codes=[]``）。
+        day: ``date`` / ``datetime`` / ISO 字符串；``None`` 时用**北京时间**
+            的今天（:func:`_beijing_today`，与失败率窗口同一把尺）。
+        strategy: 配置里的分配策略（``analysis.deep_slot_strategy``），原样
+            带回，不校验、不改写。
+
+    异常:
+        不抛。脏行 / 脏日期 / 脏代码只让某一行不算，不让体检整体挂掉。
+    """
+    target = _parse_date(day) or _beijing_today()
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+
+    codes: list[str] = []
+    seen: set[str] = set()
+    for row in items:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("analysis_kind") != "deep":
+            continue
+        if _parse_date(row.get("created_at")) != target:
+            continue
+        code = _text(row.get("stock_code"))
+        if code is None or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+
+    return {
+        "day": target.isoformat(),
+        "count": len(codes),
+        "codes": codes[:3],
+        "strategy": strategy,
+        "strategy_known": bool(strategy in DEEP_SLOT_STRATEGY_KEYS),
+    }
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
-                 today, budget, track=None, signal_rows=None, **kwargs) -> dict:
+                 today, budget, track=None, signal_rows=None,
+                 deep_slot_strategy=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -821,6 +895,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
             信号行才追加 ``"funnel"`` 键；近 :data:`FAILURE_WINDOW_DAYS` 天窗口
             里确实有分析失败行才追加 ``"failures"`` 键。``None`` / 读不到时两
             块都省略（不伪造 0）。
+        deep_slot_strategy: 深析名额分配策略（``analysis.deep_slot_strategy``）。
+            原样透传给 :func:`summarize_deep_slot`，``None`` / 未知值都允许 ——
+            只影响「深析」那一行的括号，不影响任何读数。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -841,6 +918,8 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           见 :func:`summarize_funnel`）。
         - ``"failures"``：仅在窗口内确实有分析失败行时追加在**最末尾**（失败率
           视图 + 报表用的 ``line``，见 :func:`summarize_failures`）。
+        - ``"deep_slot"``：仅在当天确实有深析行时追加在**最末尾**（今日深析
+          标的与分配策略，见 :func:`summarize_deep_slot`）。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -915,6 +994,13 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     if failure_block["failures"] > 0:
         report["failures"] = dict(
             failure_block, line=_failure_line_text(failure_block))
+    # 今日深析：只在**确实有 deep 行**时才追加（位置在最末尾，failures 之后）。
+    # 锚点显式传 today_date —— 与 funnel / failures 同一条规矩：报表的「今天」
+    # 由调用方给定，纯函数不在这里另取一次「现在」。
+    deep_slot = summarize_deep_slot(
+        signal_rows, day=today_date, strategy=deep_slot_strategy)
+    if deep_slot["count"] > 0:
+        report["deep_slot"] = deep_slot
     return report
 
 
@@ -1481,6 +1567,54 @@ def failures_line(report) -> str:
     return _clip_line(_text(block.get("line")) or "")
 
 
+def deep_slot_line(report: dict) -> str:
+    """「今天深析给了谁」一行；``report`` 里没有 deep_slot 视图时返回空串。
+
+    只读 ``report["deep_slot"]``，不重新读台账 —— 文本报表与 ``--json`` 因此
+    天然同源。渲染口径::
+
+        深析：今日 1 只（策略 random｜688772）
+        深析：今日 1 只（688772）
+        深析：今日 3 只（策略 random｜688772、688411、688518）
+        深析：今日 5 只（策略 random｜688772、688411、688518 等 5 只）
+
+    策略未知（``strategy_known`` 为假）时省略「策略 xxx｜」这一段，不把配置里
+    的脏值搬上报表；``count <= 0`` / 没有可用代码时整行不出现（不硬凑括号）。
+
+    行宽：本文件没有终端显示宽度助手，这里按 ``len()`` 近似（与 :func:`_clip_line`
+    及报表末尾的 ``line[:LINE_WIDTH]`` 同一口径）；本行最多 3 个代码 + 一句
+    「等 N 只」，正常长度远小于 100。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("deep_slot")
+    if not isinstance(block, Mapping):
+        return ""
+    count = _as_int(block.get("count"))
+    if count <= 0:
+        return ""
+
+    raw_codes = block.get("codes")
+    codes: list[str] = []
+    if isinstance(raw_codes, (list, tuple)):
+        for code in raw_codes:
+            text = _text(code)
+            if text is not None:
+                codes.append(text)
+    # 最多 3 个，也不超过 count（手写 dict 里两者可能不一致）：报的是「今天
+    # 深析了 N 只」，多印出来的代码会跟 N 打架。
+    codes = codes[:min(3, count)]
+    if not codes:
+        return ""
+
+    body = "、".join(codes)
+    if count > len(codes):
+        body += f" 等 {count} 只"
+    strategy = _text(block.get("strategy"))
+    if block.get("strategy_known") and strategy:
+        body = f"策略 {strategy}｜{body}"
+    return _clip_line(f"深析：今日 {count} 只（{body}）")
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1564,8 +1698,9 @@ def format_report(report: dict) -> str:
     ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
     ``report["funnel"]`` 是映射时紧跟其后补一行「漏斗」；``report["track"]`` 是
     映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
-    在**最后一行之后**补一行「分析失败」。这几项缺失 / None / 类型不对时，整份
-    输出逐字节不变。
+    在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
+    再补一行「深析」（排在「分析失败」之后，仍是最后一行）。这几项缺失 / None /
+    类型不对时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1595,6 +1730,8 @@ def format_report(report: dict) -> str:
     funnel_text = funnel_line(data)
     # 分析失败：只读 ``report["failures"]["line"]``（窗口里没失败行时整行不出现）。
     failure_text = failures_line(data)
+    # 今日深析：只读 ``report["deep_slot"]``（当天没有 deep 行时整块缺席）。
+    deep_text = deep_slot_line(data)
 
     lines = [
         _HEADER,
@@ -1658,6 +1795,11 @@ def format_report(report: dict) -> str:
     # 不插进上面按天 / 按块的读数中间（那里每一行都属于同一天的快照）。
     if failure_text:
         lines.append(failure_text)
+
+    # 深析分配同样是旁注，排在「分析失败」之后：最后一行始终是「今天」的
+    # 一句话，而不是按天快照的一部分。
+    if deep_text:
+        lines.append(deep_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
@@ -1903,6 +2045,26 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         parser.error("--equity-days 必须是正整数")
 
 
+def _load_deep_slot_strategy() -> str | None:
+    """从配置读 ``analysis.deep_slot_strategy``；读不到 / 形状不对 → ``None``。
+
+    本文件自身不读配置（模块顶层零业务 import）：沿用 ``main`` 里影子 / 净值
+    那两处的做法，惰性 ``importlib.import_module("backend.config")``。配置缺席、
+    Mongo 连不上、``analysis`` 段没配这一项，都只是「不知道策略」—— 报表因此
+    只省略策略段，绝不把这一行旁注变成 rc 2。
+    """
+    try:
+        config_module = importlib.import_module("backend.config")
+        config = config_module.get_config()
+        if isinstance(config, Mapping):
+            analysis = config.get("analysis")
+            if isinstance(analysis, Mapping):
+                return _text(analysis.get("deep_slot_strategy"))
+    except Exception:                           # noqa: BLE001 - 旁注不配拖垮体检
+        return None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口：返回退出码，不把 argparse 的 SystemExit 漏给调用方。"""
     parser = _build_parser()
@@ -1947,6 +2109,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                           # noqa: BLE001 - 同上
         signal_rows = None
 
+    # 深析分配策略：只影响「深析」那一行的括号。今天没有 deep 行时整行根本
+    # 不渲染，就不去拉配置 —— 离线 / 单测场景不必为一行旁注去碰 Mongo。
+    deep_slot_strategy = None
+    if summarize_deep_slot(signal_rows, day=today)["count"] > 0:
+        deep_slot_strategy = _load_deep_slot_strategy()
+
     report = build_report(
         screening_docs=screening_docs,
         bars_newest=bars_newest,
@@ -1958,6 +2126,7 @@ def main(argv: list[str] | None = None) -> int:
         budget=budget,
         track=track,
         signal_rows=signal_rows,
+        deep_slot_strategy=deep_slot_strategy,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,

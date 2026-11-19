@@ -2,9 +2,11 @@
 import logging
 import math
 import os
+import random
 import threading
 import time
 import uuid
+import zlib
 from datetime import date, datetime, timezone, timedelta
 
 from backend.config import get_config
@@ -528,12 +530,50 @@ def _deep_slot_quota(limits: dict, spend: dict, reserve: int) -> int | None:
     return min(slots) if slots else None
 
 
+DEEP_SLOT_STRATEGY_DEFAULT = "top"
+_DEEP_SLOT_STRATEGIES = ("top", "random")
+_deep_slot_strategy_warned = False          # 只 warning 一次
+
+
+def _deep_slot_strategy(value) -> str:
+    """解析 analysis.deep_slot_strategy；未知值 warning 一次后回落 top。
+
+    ``None`` / 空串 = 没配（默认 top，静默）；字符串会先 strip + lower，
+    所以 ``" RANDOM "`` 也是 random。非字符串（``True``、``1`` 之类，YAML
+    里写错类型很常见）与未知字符串同待遇：warning 一次、回落 top，绝不抛
+    异常 —— 这个开关只影响名额分给谁，不该让整轮盘前分析失败。
+    """
+    global _deep_slot_strategy_warned
+    if value is None:
+        return DEEP_SLOT_STRATEGY_DEFAULT
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return DEEP_SLOT_STRATEGY_DEFAULT
+        if text in _DEEP_SLOT_STRATEGIES:
+            return text
+    # 到这里只剩「未知字符串」和「非字符串」；各模块只 warning 一次，
+    # 盘前每 5 分钟一轮，重复刷屏没有信息量。
+    if not _deep_slot_strategy_warned:
+        _deep_slot_strategy_warned = True
+        logger.warning("深析名额策略未知（%r），回落到 top", value)
+    return DEEP_SLOT_STRATEGY_DEFAULT
+
+
 def _deep_slot_plan(*, codes, position_codes, holding_values, candidate_map,
-                    limits: dict, spend: dict, reserve: int) -> dict | None:
+                    limits: dict, spend: dict, reserve: int,
+                    strategy: str = DEEP_SLOT_STRATEGY_DEFAULT,
+                    day: str | None = None) -> dict | None:
     """把今日深析名额排成一个固定次序（纯函数，不碰数据库/文件）。
 
     次序：持仓按市值降序 → 候选按评分降序 → 其余不在名单里的标的没有 rank。
     排序是稳定的：市值/评分相同就保持分析队列里的原顺序，复盘时次序可复现。
+
+    ``strategy="random"`` 时在**这个既有次序**上做确定性无放回抽样：种子只取
+    ``day``（``zlib.crc32``），同一天反复调用结果完全一致，不同日期则把名额
+    摊到不同分数排名上 —— 否则「深析 vs 快速」的对照永远只落在当天评分最高
+    的那只候选上，样本被分数排名污染。``day`` 缺失/非字符串时退回 top 次序
+    （纯函数不猜日期）。``strategy`` 不是已知值同样走 top。
 
     Returns:
         ``None`` 表示**不启用**名额计划，调用方必须原样走既有的预算闸门
@@ -542,7 +582,8 @@ def _deep_slot_plan(*, codes, position_codes, holding_values, candidate_map,
         * 名额 ≥ 标的数（没有稀缺到需要分配，全员照旧可深析）；
         * 名单里一只都没有（例如 sim 自选股 + 当日无候选的批次 —— 此时
           拦掉未排名的标的等于把整批深析关掉，不能这么干）。
-        否则返回 ``{"order", "ranks", "quota", "total", "labels"}``。
+        否则返回 ``{"order", "ranks", "quota", "total", "labels", "strategy"}``；
+        ``"strategy"`` 是**实际生效**的策略（random 因缺 day 回落时写 top）。
     """
     quota = _deep_slot_quota(limits, spend, reserve)
     if quota is None or quota <= 0:
@@ -565,11 +606,20 @@ def _deep_slot_plan(*, codes, position_codes, holding_values, candidate_map,
             (candidate_map.get(c) or {}).get("score"))
     if not order:
         return None
+    used = strategy if strategy in _DEEP_SLOT_STRATEGIES else DEEP_SLOT_STRATEGY_DEFAULT
+    if used == "random":
+        if isinstance(day, str) and day.strip():
+            # 种子只取日期：同一天内多轮盘前/重跑都拿到同一个次序。
+            rnd = random.Random(zlib.crc32(str(day).encode("utf-8")))
+            order = rnd.sample(order, len(order))
+        else:
+            used = DEEP_SLOT_STRATEGY_DEFAULT   # 没有日期就不猜：退回 top 次序
     return {"order": order,
             "ranks": {c: i for i, c in enumerate(order)},
             "quota": int(quota),
             "total": len(base),
-            "labels": labels}
+            "labels": labels,
+            "strategy": used}
 
 
 def _deep_slot_rank(plan: dict | None, code) -> int | None:
@@ -605,9 +655,11 @@ def _log_deep_slot_plan(plan: dict | None, mode: str) -> str | None:
         return None
     head = order[0]
     label = (plan.get("labels") or {}).get(head) or ""
-    message = "深析名额 %d/%d：给 %s（%s）" % (
+    # random 只在名额后面加标记，top 的文案连空格都不变（既有日志被断言钉住）
+    suffix = "（random）" if plan.get("strategy") == "random" else ""
+    message = "深析名额 %d/%d%s：给 %s（%s）" % (
         min(int(plan.get("quota") or 0), len(order)),
-        int(plan.get("total") or 0), head, label)
+        int(plan.get("total") or 0), suffix, head, label)
     logger.info("[%s] %s", mode, message)
     return message
 
@@ -1265,10 +1317,16 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                                    holdings_fast=holdings_fast,
                                    is_holding=c in holding_codes)
         ]
+        # 策略开关只影响「名额给谁」；day 取本批次 batch_id 的日期前缀
+        # （上面按 datetime.now().strftime("%Y-%m-%d %H:%M:%S") 生成，与同一次
+        # 盘前流程的批次日期天然一致，不另取时钟）。
+        deep_slot_strategy = _deep_slot_strategy(
+            (cfg.get("analysis") or {}).get("deep_slot_strategy"))
         deep_plan = _deep_slot_plan(
             codes=deep_slot_codes, position_codes=position_codes,
             holding_values=holding_values, candidate_map=candidate_map,
-            limits=deep_limits, spend=deep_spend, reserve=deep_reserve)
+            limits=deep_limits, spend=deep_spend, reserve=deep_reserve,
+            strategy=deep_slot_strategy, day=(batch_id or "")[:10])
         _log_deep_slot_plan(deep_plan, mode)
     except Exception as e:        # 排序是旁路，算不出来就按原样跑
         logger.debug("[%s] 深析名额排序失败，按原预算闸门执行: %s", mode, e)

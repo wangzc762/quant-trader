@@ -192,5 +192,50 @@ class AuditContractDocstring(unittest.TestCase):
                          "（track → funnel → failures 必须在最后）")
 
 
+class AuditContractDeepSlot(unittest.TestCase):
+    """``deep_slot``（今日深析视图）是第 10 个键：有 deep 行才出现，且永远在最后。"""
+
+    @staticmethod
+    def _deep_row(day="2026-11-18", *, code="688772", kind="deep"):
+        """一条深析行（默认日期与 ``_build()`` 的 ``today`` 同一天）。"""
+        return {"stock_code": code, "analysis_kind": kind,
+                "created_at": f"{day} 09:31:00"}
+
+    def test_no_deep_slot_key_without_deep_rows(self):
+        # 没信号行 / 空列表 / 只有 fast 行 / 只有前一天的 deep 行 —— 都整块省略。
+        for rows in (None, [], [self._deep_row(kind="fast")],
+                     [self._deep_row(day="2026-11-17")]):
+            with self.subTest(signal_rows=rows):
+                self.assertNotIn("deep_slot", _build(signal_rows=rows))
+
+    def test_deep_slot_is_appended_after_failures(self):
+        rows = [_failure_row(day="2026-11-17"), self._deep_row()]
+        keys = list(_build(signal_rows=rows))
+        self.assertEqual(keys[:8], CONTRACT_KEYS)      # 前 8 个键一个不动
+        # 当天的 deep 行同时也是漏斗候选，所以只钉最后两个的相对位置。
+        self.assertEqual(keys[-2:], ["failures", "deep_slot"])
+
+    def test_deep_slot_stays_after_track_and_funnel(self):
+        # 附加键的固定顺序再往后延一位：track → funnel → deep_slot。
+        rows = [self._deep_row(),
+                {"stock_code": "600000", "action": "买入", "passed_risk": True,
+                 "created_at": "2026-11-18 09:31:00"}]
+        report = _build(track={"rows": 1}, signal_rows=rows)
+        self.assertEqual(list(report)[-3:], ["track", "funnel", "deep_slot"])
+
+    def test_format_report_puts_deep_line_last(self):
+        rows = [_failure_row(day="2026-11-17"), self._deep_row()]
+        text = m.format_report(_build(signal_rows=rows))
+        # 当天的 deep 行也是一条 real 信号行：失败率分母含它（1/2）。
+        self.assertTrue(text.endswith(
+            "\n分析失败：近 7 天 1/2（50.0%）\n深析：今日 1 只（688772）"))
+
+    def test_docstring_mentions_deep_slot_last(self):
+        doc = m.build_report.__doc__ or ""
+        self.assertIn("deep_slot", doc)
+        tail = doc.split("Returns:", 1)[1]
+        self.assertLess(tail.index("failures"), tail.index("deep_slot"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
