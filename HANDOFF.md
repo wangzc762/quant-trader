@@ -4478,3 +4478,45 @@ reserve_from_history() = 572721
 3. `analysis_value` 每月跑一次，20 日窗口成熟块到 30 个再判定分析层价值；
 4. 深析名额未覆盖边界：批内 token 被外部刷新时计划与实际发放可能不一致（最值得补集成测试）、只配 `call_limit`、real 市值全 0、quota>1 整链路、8 线程并发；
 5. 用户未决策：`score`（回撤 7.54pp）还是 `lowvol`（回撤 5.04pp）。
+
+---
+
+## §106 信号台账区分深析/快速 + 分析稳定性读数（第 45 轮 optimize）
+
+### 106.1 一句话
+
+给每条信号记下「这次是深度分析还是快速分析」，并把分析器的结论稳定性（同一代码多久翻一次）变成报表里的一个固定数字。
+
+### 106.2 为什么
+
+第 44 轮诊断发现：`signals` 表 37 列里没有任何字段记录分析模式，唯一痕迹是 `reasoning` 的文本前缀，而**深析根本没有前缀** —— 546 行里 369 行「无前缀」混着深析、早期快速和别的入口，无法回填。任何「深析值不值」的评估都会把两种模型混着算（第 42 轮的 IC 表就是这么被污染的）。
+
+### 106.3 新增能力
+
+| 位置 | 内容 |
+|---|---|
+| `backend/storage.py` | `signals` 补 `analysis_kind TEXT`（幂等 `ALTER`），`save_signal` 写入；老库历史行读回 `None` |
+| `backend/scheduler.py` | `_analysis_kind(want_deep)`；深析 → `deep`，快速/降级/名额未轮到 → `fast`，analyzer 前置异常 → `NULL` |
+| `backend/engine/analyst.py` | `DEEP_REASONING_PREFIX = "[深度分析]"`、`with_kind_prefix()`；深析与快速返回的 `reasoning` 前缀对称 |
+| `backend/scripts/analysis_value.py` | `--by-kind`（deep/fast/unknown 三桶，含选择偏差提示）+ `--stability`（flips / runs / mean_run） |
+
+两个开关默认关闭；关闭时输出与改动前逐字节一致；JSON 新键只追加末尾。
+
+### 106.4 两个口径说明
+
+- **`flips` 是线性定义**：只看相邻两项（`s[i]` vs `s[i+1]`），不把首尾接成环。所以 `A,A,B,B,B` → `flips=1, runs=2, mean_run=2.5`。原来预登记里写的「flips=2」是错的，已作废。
+- **kind 归一**：`deep` / `fast` 不分大小写与首尾空白；缺列、`NULL`、空串、其它任何值 → `unknown`。三桶 `n` 之和恒等于总行数。
+
+### 106.5 验收
+
+- 本地 `test_signal_kind + test_analysis_value + test_suite_integrity` → `Ran 87 / OK`。
+- 容器全量（`e267d6b`）→ `Ran 7654 tests in 221.483s / OK (skipped=24) / rc=0`。
+- 真机 `analysis_value --horizons 5 --by-kind --stability`：`deep=0 fast=0 unknown=490`（历史行没有该列，预期）；稳定性 **184 个序列 / 490 条信号 / flips 66 / runs 250 / 平均段长 1.96**。
+- 「平均段长 1.96」的含义：同一代码的分析结论平均只维持不到 2 次观测就翻转 —— 与 42.2 里「同日 IC 在噪声带」是同一现象的两面。
+
+### 106.6 风险与待办
+
+- 前缀是**对外契约变更**：仓库内 3 处断言已同步（只改期望值）；仓库外若有「深析 reasoning 等于模型原文」的消费方需同步。
+- `NULL` 同时表示「历史行」「手工/止损记录」「analyzer 前置异常」三件事；按 kind 统计已用 `unknown` 兜住。
+- **新发现的卫生问题**：部分既有测试不隔离 `QUANT_DB_PATH`，跑单测会打开生产库并顺手 `ALTER` 表结构（本次只是补了个空列）。待办：给这些模块加临时库夹具，或在 `get_conn()` 里对测试环境硬拦截。
+- 明天 08:52 之后复核：台账出现 `deep≥1`、生产日志出现 `深析名额 1/15：给 …`。
