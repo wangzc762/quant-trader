@@ -6564,9 +6564,9 @@ def _monthly_signals(*, all_buy=False):
 class AnalysisValueMonthlyIcTest(unittest.TestCase):
     """``monthly_ic`` 与 ``--by-month``：分月、保空月、脏 day、默认不变。"""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.baseline = _load_head_module()
+    # 基线模块只在需要它的那一个用例里加载：容器里没有 git，如果在
+    # setUpClass 里加载，整组 12 个用例都会被 SkipTest 吞掉，等于新代码
+    # 在容器全量里完全没有被测过。
 
     def _capture(self, argv, signals, module=av):
         _, _, series_for = _monthly_market()
@@ -6775,7 +6775,7 @@ class AnalysisValueMonthlyIcTest(unittest.TestCase):
         signals = _monthly_signals()
         for argv in (["--horizons", "1"], ["--json", "--horizons", "1"]):
             with self.subTest(argv=argv):
-                old = self._capture(argv, signals, self.baseline)
+                old = self._capture(argv, signals, _load_head_module())
                 new = self._capture(argv, signals)
                 self.assertEqual(_strip_score_ic(new), _strip_score_ic(old))
 
