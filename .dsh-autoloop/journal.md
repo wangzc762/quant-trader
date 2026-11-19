@@ -16314,3 +16314,35 @@ crc32(code) % 2 == 0 → 给档位：688411 601398 159915 512040 515300   （5 �
    `decision_source` 有值、`raw_action` 有值 —— 四件事同一天兑现；
 2. `--by-context` 届时第一次出现两臂收益（现在是 0 观测），那时才谈「给档位有没有用」；
 3. 「两臂构成」的可买比例差若超过 10pp，应先控制再比较收益。
+
+### 第 39 轮 · test（2026-11 迭代）
+
+#### 39.1 验收结果：15/17，两条「失败」是我自己的单位错误
+
+`r39_verify.py`（容器内）跑完 17 项：
+
+- **守卫负控通过**：从 `DEFAULT_TRACKED` 里摘掉 `shadow_benchmark.py`，扫描器立刻报
+  `negative_control_detects ['shadow_benchmark']` —— 证明这个守卫不是空转。
+- 定向回归 `Ran 230 tests / OK (skipped=8)`（`test_runtime_build` + `test_analysis_value`）。
+- 构成段 JSON 结构确认：`contexts` 仍是最后一个顶层键；每臂 `composition` 四键
+  `rows / buyable_ratio / types / score_mean`；`给了 rows=3`、`没给 rows=2`，
+  `types` 五类齐全（0 也写，便于对齐）。
+- 老库（`DROP COLUMN candidate_price`）rc=0、无 `no such column`，构成段因单臂自然不出现。
+
+两条 FAIL 是 `on_buyable_2of3` / `off_buyable_1of2`：代码返回 **66.7 / 50.0**，我按「比例」
+断言 2/3 与 0.5。**`buyable_ratio` 的单位是百分数**，不是小数。代码正确，探针错。
+
+这已经是第五次「探针期望写错、被当成代码红」。共同点都是**我对既有单位/签名的假设没先核对**：
+`load_signals(limit=…)`、`summarize()["total"]`、`buyable_ratio` 的小数/百分数……
+所以下一步把「先读签名/单位」写进探针模板，而不是每次都靠撞。
+
+#### 39.2 HEAD 与测试代码点一致
+
+`git diff --stat 3db1eac..HEAD` → 只有 `.dsh-autoloop/journal.md` 与 `HANDOFF.md`。
+所以上一相位那轮 `Ran 7961 tests / OK (skipped=32) / rc=0` 对当前 HEAD 依然成立，未重跑。
+
+#### 39.3 下一轮
+
+1. 明天 08:52 之后四字段同日兑现，`--by-context` 第一次有两臂收益；
+2. 那时先看「两臂构成」的可买比例差是否 >10pp，超了就先控制再比收益；
+3. `--by-risk` / `--by-context` 目前都是「事后分组」，等真实分级样本够 20 条成熟观测再谈结论。
