@@ -6490,3 +6490,301 @@ class AnalysisValueFailureLoaderTest(unittest.TestCase):
                 code, out, err = self._capture(["--horizons", "1"])
             self.assertEqual((code, err), (0, ""))
             self.assertNotIn("已排除分析失败", out)
+
+
+# ---------------------------------------------------------------------------
+# 按月切分横截面 IC（monthly_ic / --by-month）
+# ---------------------------------------------------------------------------
+
+
+def _monthly_ic_item(day, code, ret, confidence=0.5, action="持有", score=None):
+    item = {
+        "day": day,
+        "code": code,
+        "ret": ret,
+        "confidence": confidence,
+        "action": action,
+    }
+    if score is not None:
+        item["score"] = score
+    return item
+
+
+def _monthly_day_items(day, *, base=0.0):
+    """一天 5 条：置信度/分数/动作序数都与收益同向，IC 应为 +1。"""
+    actions = ("卖出", "卖出", "持有", "买入", "买入")
+    return [
+        _monthly_ic_item(
+            day,
+            code,
+            base + index * 0.01,
+            confidence=0.1 + index * 0.2,
+            action=actions[index],
+            score=0.1 + index * 0.1,
+        )
+        for index, code in enumerate(("A", "B", "C", "D", "E"))
+    ]
+
+
+def _monthly_market():
+    """跨 1/2 月的日线；1 月两个信号日、2 月一个，horizon=1 都有收益。"""
+    days = ["2026-01-29", "2026-01-30", "2026-02-02", "2026-02-03"]
+    frames = {}
+    for code, step in zip(
+        ("A", "B", "C", "D", "E"), (2.0, 4.0, 6.0, 8.0, 10.0)
+    ):
+        frames[code] = _series(
+            days, [100.0 + step * index for index in range(len(days))]
+        )
+    frames["IDX000300"] = _series(days, [100.0, 100.5, 101.0, 101.5])
+    return days, frames, lambda code: frames.get(code)
+
+
+def _monthly_signals(*, all_buy=False):
+    actions = (
+        ("买入",) * 5
+        if all_buy
+        else ("买入", "买入", "持有", "卖出", "卖出")
+    )
+    rows = []
+    for day in ("2026-01-29", "2026-01-30", "2026-02-02"):
+        for index, code in enumerate(("A", "B", "C", "D", "E")):
+            rows.append(
+                {
+                    "day": day,
+                    "stock_code": code,
+                    "action": actions[index],
+                    "confidence": 0.9 - index * 0.2,
+                    "candidate_score": 0.1 + index * 0.1,
+                }
+            )
+    return rows
+
+
+class AnalysisValueMonthlyIcTest(unittest.TestCase):
+    """``monthly_ic`` 与 ``--by-month``：分月、保空月、脏 day、默认不变。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.baseline = _load_head_module()
+
+    def _capture(self, argv, signals, module=av):
+        _, _, series_for = _monthly_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def _json(self, argv, signals):
+        code, out, err = self._capture(argv, signals)
+        self.assertEqual((code, err), (0, ""))
+        return json.loads(out, object_pairs_hook=OrderedDict)
+
+    def test_groups_by_month_and_matches_cross_section_ic(self):
+        jan = _monthly_day_items("2026-01-05")
+        feb = _monthly_day_items("2026-02-03", base=0.05)
+        result = av.monthly_ic(jan + feb)
+        self.assertEqual(
+            [entry["month"] for entry in result["months"]],
+            ["2026-01", "2026-02"],
+        )
+        for entry, group in zip(result["months"], (jan, feb)):
+            self.assertEqual(entry["sections"], 1)
+            expected = av.cross_section_ic(group)
+            for key in av.MONTHLY_METRIC_KEYS:
+                self.assertEqual(entry["metrics"][key], expected[key])
+
+    def test_months_are_sorted_ascending(self):
+        items = (
+            _monthly_day_items("2026-07-01")
+            + _monthly_day_items("2026-05-01")
+            + _monthly_day_items("2026-06-01")
+        )
+        result = av.monthly_ic(items)
+        self.assertEqual(
+            [entry["month"] for entry in result["months"]],
+            ["2026-05", "2026-06", "2026-07"],
+        )
+
+    def test_month_without_valid_section_is_kept(self):
+        items = _monthly_day_items("2026-06-05") + _monthly_day_items(
+            "2026-07-01"
+        )[:2]
+        result = av.monthly_ic(items)
+        self.assertEqual(
+            [entry["month"] for entry in result["months"]],
+            ["2026-06", "2026-07"],
+        )
+        july = result["months"][1]
+        self.assertEqual(july["sections"], 0)
+        for key in av.MONTHLY_METRIC_KEYS:
+            self.assertEqual(
+                july["metrics"][key],
+                {"n": 0, "mean": None, "median": None, "positive": 0},
+            )
+
+    def test_empty_input_returns_no_months(self):
+        expected = {"months": [], "note": av.MONTHLY_NOTE}
+        self.assertEqual(av.monthly_ic([]), expected)
+        self.assertEqual(av.monthly_ic(iter(())), expected)
+
+    def test_single_month_single_day(self):
+        result = av.monthly_ic(_monthly_day_items("2026-06-05"))
+        self.assertEqual(len(result["months"]), 1)
+        entry = result["months"][0]
+        self.assertEqual((entry["month"], entry["sections"]), ("2026-06", 1))
+        self.assertEqual(entry["metrics"]["confidence"]["n"], 1)
+        self.assertEqual(entry["metrics"]["confidence"]["mean"], 1.0)
+        self.assertEqual(entry["metrics"]["score"]["mean"], 1.0)
+
+    def test_dirty_days_go_to_unknown_month(self):
+        items = list(_monthly_day_items("2026-06-05"))
+        dirty_days = [None] * 5 + [
+            20260605,
+            "2026/06/05",
+            "2026-13-05",
+            "2026-00-05",
+        ]
+        for index, day in enumerate(dirty_days):
+            items.append(
+                _monthly_ic_item(
+                    day,
+                    f"X{index}",
+                    0.01 * index,
+                    confidence=0.1 + 0.05 * index,
+                    action=("卖出", "持有", "买入")[index % 3],
+                    score=0.1 + 0.05 * index,
+                )
+            )
+        items.append("not-a-mapping")
+        result = av.monthly_ic(items)
+        self.assertEqual(
+            [entry["month"] for entry in result["months"]],
+            ["2026-06", "unknown"],
+        )
+        unknown = result["months"][-1]
+        self.assertEqual(unknown["sections"], 1)
+        self.assertEqual(unknown["metrics"]["confidence"]["n"], 1)
+        self.assertEqual(unknown["metrics"]["confidence"]["mean"], 1.0)
+        self.assertNotIn(
+            "2026-13", [entry["month"] for entry in result["months"]]
+        )
+
+    def test_metric_keys_selects_and_orders_metrics(self):
+        items = _monthly_day_items("2026-06-05")
+        selected = av.monthly_ic(items, metric_keys=("confidence",))
+        self.assertEqual(
+            list(selected["months"][0]["metrics"]), ["confidence"]
+        )
+        self.assertEqual(
+            selected["months"][0]["metrics"]["confidence"]["mean"], 1.0
+        )
+        unknown = av.monthly_ic(items, metric_keys=("bogus",))
+        self.assertEqual(
+            unknown["months"][0]["metrics"]["bogus"],
+            {"n": 0, "mean": None, "median": None, "positive": 0},
+        )
+        as_string = av.monthly_ic(items, metric_keys="score")
+        self.assertEqual(list(as_string["months"][0]["metrics"]), ["score"])
+
+    def test_by_month_appends_text_block(self):
+        code, out, err = self._capture(
+            ["--horizons", "1", "--by-month"], _monthly_signals()
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(av.MONTHLY_TITLE, out)
+        lines = out.splitlines()
+        start = lines.index(av.MONTHLY_TITLE)
+        month_lines = [
+            line
+            for line in lines[start + 1 :]
+            if line.startswith(("2026-", "unknown"))
+        ]
+        self.assertEqual(len(month_lines), 2)
+        self.assertIn("2026-01", month_lines[0])
+        self.assertIn("截面 2", month_lines[0])
+        self.assertIn("分数", month_lines[0])
+        self.assertIn("置信度", month_lines[0])
+        self.assertIn("2026-02", month_lines[1])
+        self.assertIn("截面 1", month_lines[1])
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+        payload = av.analyse(
+            _monthly_signals(),
+            _monthly_market()[2],
+            horizons=(1,),
+            by_month=True,
+        )
+        raw_month_lines = [
+            line
+            for line in av.render_text(payload)
+            if line.startswith(("2026-", "unknown"))
+        ]
+        self.assertTrue(raw_month_lines)
+        for line in raw_month_lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_json_months_is_last_key_and_shape(self):
+        payload = self._json(
+            ["--json", "--horizons", "1", "--by-month"], _monthly_signals()
+        )
+        self.assertEqual(list(payload)[-1], "months")
+        self.assertEqual(len(payload["months"]), 1)
+        block = payload["months"][0]
+        self.assertEqual(list(block), ["horizon", "months", "note"])
+        self.assertEqual((block["horizon"], block["note"]), (1, av.MONTHLY_NOTE))
+        months = block["months"]
+        self.assertEqual(
+            [entry["month"] for entry in months], ["2026-01", "2026-02"]
+        )
+        self.assertEqual([entry["sections"] for entry in months], [2, 1])
+        self.assertEqual(list(months[0]), ["month", "sections", "metrics"])
+        self.assertEqual(
+            list(months[0]["metrics"]), ["score", "confidence", "action"]
+        )
+
+    def test_months_stays_last_after_failures_and_action(self):
+        signals = _monthly_signals(all_buy=True)
+        signals.insert(0, _failure_record("2026-01-29", "F"))
+        payload = self._json(
+            [
+                "--json",
+                "--horizons",
+                "1",
+                "--by-month",
+                "--by-context",
+                "--action",
+                "买入",
+            ],
+            signals,
+        )
+        keys = list(payload)
+        self.assertEqual(keys[-1], "months")
+        self.assertEqual(keys[-2], "failures")
+        self.assertEqual(payload["action"], "买入")
+        self.assertIn("contexts", payload)
+        months = payload["months"][0]["months"]
+        self.assertEqual([entry["sections"] for entry in months], [2, 1])
+
+    def test_default_output_matches_baseline_module(self):
+        signals = _monthly_signals()
+        for argv in (["--horizons", "1"], ["--json", "--horizons", "1"]):
+            with self.subTest(argv=argv):
+                old = self._capture(argv, signals, self.baseline)
+                new = self._capture(argv, signals)
+                self.assertEqual(_strip_score_ic(new), _strip_score_ic(old))
+
+    def test_flag_defaults_off_and_analyse_omits_months(self):
+        parser = av.build_parser()
+        self.assertFalse(parser.parse_args([]).by_month)
+        self.assertTrue(parser.parse_args(["--by-month"]).by_month)
+        payload = av.analyse(
+            _monthly_signals(), _monthly_market()[2], horizons=(1,)
+        )
+        self.assertNotIn("months", payload)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))

@@ -195,6 +195,20 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   ``buyable_ratio`` / ``types`` / ``score_mean``）。「未知」不算臂，不带这个
   键。
 
+按月切分横截面 IC（``--by-month``，默认关闭）：
+
+* ``monthly_ic(items)`` 先按 ``day[:7]``（``YYYY-MM``）分组，再对每个月单独
+  调用 ``cross_section_ic``；所以每月内部仍是「单日 >= 5 条」的同日截面。
+* 某月有信号但没有任何有效截面时，该月条目**保留**：``sections=0``、各指标
+  ``mean=None``；不静默丢月份，否则「没数据」和「被跳过」分不清。
+* ``day`` 缺失 / 非字符串 / 前 7 位不是合法 ``YYYY-MM`` 的条目统一归
+  ``unknown`` 月，排在所有真实月份之后。
+* 文本段追加在每个 horizon 的「同日横截面 rank IC」表之后，形如
+  ``2026-06  截面 5  分数 -0.312（有效 4 天） ...``，每行不超过 100 显示列。
+* ``--json`` 在 payload **最末尾**追加 ``months``：每个 horizon 一个
+  ``{"horizon", "months", "note"}`` 块，块内 ``months`` 按月份升序。默认关闭
+  时不追加该键，输出与旧版逐字节一致。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -232,15 +246,17 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
-``--by-risk`` / ``--by-type`` / ``--by-context`` 关闭时（默认）不追加任何分组
-键（唯一常驻变化是 IC 的「分数」行 / ``score`` 键）；打开时新增键 ``kinds`` /
-``stability`` / ``sources`` / ``raw_actions`` / ``regimes`` / ``risks`` /
-``types`` / ``contexts`` **追加在既有键之后**（顺序固定为 ``kinds`` →
-``stability`` → ``sources`` → ``raw_actions`` → ``regimes`` → ``risks`` →
-``types`` → ``contexts``），不改既有键序。``--action`` 同理只在过滤时把
-``action`` 追加在最后；若同时打开 ``--by-risk`` / ``--by-type`` /
-``--by-context``，``action`` 插在 ``risks`` / ``types`` / ``contexts`` 之前，
-``contexts`` 保持最后一个键。
+``--by-risk`` / ``--by-type`` / ``--by-context`` / ``--by-month`` 关闭时
+（默认）不追加任何分组键（唯一常驻变化是 IC 的「分数」行 / ``score`` 键）；
+打开时新增键 ``kinds`` / ``stability`` / ``sources`` / ``raw_actions`` /
+``regimes`` / ``risks`` / ``types`` / ``contexts`` / ``months`` **追加在既有键
+之后**（顺序固定为 ``kinds`` → ``stability`` → ``sources`` → ``raw_actions``
+→ ``regimes`` → ``risks`` → ``types`` → ``contexts``；``--by-month`` 的
+``months`` 永远最后），不改既有键序。``--action`` 同理只在过滤时把 ``action``
+追加在最后；若同时打开 ``--by-risk`` / ``--by-type`` / ``--by-context``，
+``action`` 插在 ``risks`` / ``types`` / ``contexts`` 之前，``contexts`` 保持
+最后一个分组键；再开 ``--by-month`` 时 ``months`` 排在 ``failures`` 之后，是
+整个 payload 的最后一个键。
 """
 from __future__ import annotations
 
@@ -328,6 +344,29 @@ IC_SCORE_KEY = "score"
 IC_FULL_KEYS = IC_KEYS + (IC_SCORE_KEY,)
 METRIC_KEYS = ("n", "mean", "median", "positive")
 BUCKET_KEYS = ("bucket", "low", "high", "n", "mean", "median", "win_rate")
+
+# --by-month：把同日 IC 再按自然月切开，看均值符号逐月是否稳定。月份键直接
+# 取 `day[:7]`；脏 day 统一归 unknown 月并排在最后。`months` 只在开关打开时
+# 追加，且永远是 payload 的最后一个键，默认输出逐字节不变。
+MONTHLY_PAYLOAD_KEY = "months"
+MONTHLY_UNKNOWN = "unknown"
+# 顺序与文本示例一致：分数、置信度、动作（不是 _ic_table 的置信度/动作/分数）。
+MONTHLY_METRIC_KEYS = (IC_SCORE_KEY, "confidence", "action")
+MONTHLY_METRIC_LABELS = {
+    IC_SCORE_KEY: "分数",
+    "confidence": "置信度",
+    "action": "动作",
+}
+MONTHLY_TITLE = "按月横截面 rank IC（单日 >=5 条）"
+MONTHLY_EMPTY_TEXT = "（没有可用观测，无法按月切分）"
+MONTHLY_NOTE = (
+    "按 day[:7] 分月，每月独立调用 cross_section_ic（单日仍要求 >=5 条）；"
+    "sections 是该月有效截面天数。无有效截面的月份保留，各指标 mean=None；"
+    "day 缺失/非字符串/月份格式非法的条目归 unknown 月并排在最后。"
+)
+MONTHLY_KEYS = ("months", "note")
+MONTHLY_MONTH_KEYS = ("month", "sections", "metrics")
+MONTHLY_HORIZON_KEYS = ("horizon",) + MONTHLY_KEYS
 
 # --by-kind：桶顺序固定；每个观测只进一个桶，n 之和恒等于 rows。
 KIND_ORDER = ("deep", "fast", "unknown")
@@ -1384,6 +1423,86 @@ def cross_section_ic(items: list[dict]) -> dict:
     return result
 
 
+def _month_of(item: Mapping) -> str:
+    """取 ``day[:7]``；不是合法 ``YYYY-MM`` 时归 ``unknown``。"""
+    day = item.get("day")
+    if isinstance(day, str) and len(day) >= 7:
+        head = day[:7]
+        if (
+            head[4] == "-"
+            and head[:4].isdigit()
+            and head[5:7].isdigit()
+            and 1 <= int(head[5:7]) <= 12
+        ):
+            return head
+    return MONTHLY_UNKNOWN
+
+
+def monthly_ic(
+    items: Iterable[Mapping], *, metric_keys=None
+) -> dict:
+    """按月切分同日横截面 rank IC。
+
+    输入与 :func:`cross_section_ic` 同构：每项至少含 ``day`` / ``ret`` /
+    ``confidence`` / ``action``（``score`` 可选）。先按 ``day[:7]``（即
+    ``YYYY-MM``）分月，再对每个月单独调用 ``cross_section_ic``，所以每月内部
+    仍按「单日 >= 5 条」筛截面。
+
+    返回 ``{"months": [...], "note": "..."}``；``months`` 按时间升序，每项为
+    ``{"month": "2026-06", "sections": 5, "metrics": {...}}``。``sections`` 是
+    该月有效截面天数；``metrics`` 默认含 ``score`` / ``confidence`` /
+    ``action`` 三个指标（每项是 ``_metric`` 的完整结果，空指标 ``n=0``、
+    ``mean=None``）。即使某月一个有效截面都没有，该月条目也会保留，用于区分
+    「没数据」和「被跳过」。空输入返回 ``{"months": [], "note": ...}``。
+
+    脏 ``day`` 的处理：``None`` / 非字符串 / ``day[:7]`` 不是合法 ``YYYY-MM``
+    （含月份 00 或 13+）的条目统一归入 ``unknown`` 月，排在所有真实月份之后；
+    非 Mapping 条目直接跳过（它连一条信号都不算）。``metric_keys`` 可覆盖要
+    输出的指标及其顺序；未知指标给空指标。
+
+    ``items`` 里的每项仍需带 ``cross_section_ic`` 需要的 ``ret`` /
+    ``confidence`` / ``action`` 键，否则（与直接调用 ``cross_section_ic``
+    一样）会抛 ``KeyError``；本函数只兜 ``day`` 的脏值。
+    """
+    if metric_keys is None:
+        keys = MONTHLY_METRIC_KEYS
+    elif isinstance(metric_keys, str):
+        keys = (metric_keys,)
+    else:
+        keys = tuple(metric_keys)
+
+    grouped: dict[str, list[Mapping]] = defaultdict(list)
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        grouped[_month_of(item)].append(item)
+
+    real_months = sorted(
+        month for month in grouped if month != MONTHLY_UNKNOWN
+    )
+    order = real_months
+    if MONTHLY_UNKNOWN in grouped:
+        order.append(MONTHLY_UNKNOWN)
+
+    months: list[dict] = []
+    for month in order:
+        section = cross_section_ic(list(grouped[month]))
+        metrics: dict[str, dict] = {}
+        for key in keys:
+            metric = section.get(key)
+            metrics[key] = (
+                dict(metric) if isinstance(metric, Mapping) else _metric(())
+            )
+        months.append(
+            {
+                "month": month,
+                "sections": section["sections"],
+                "metrics": metrics,
+            }
+        )
+    return {"months": months, "note": MONTHLY_NOTE}
+
+
 def confidence_buckets(items: list[dict]) -> list[dict]:
     """置信度分位 → 同日 demean 收益；固定四档，空档也保留。"""
     by_day: dict[str, list[float]] = defaultdict(list)
@@ -1953,6 +2072,7 @@ def _empty_payload(
     by_risk: bool = False,
     by_type: bool = False,
     by_context: bool = False,
+    by_month: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -1995,13 +2115,16 @@ def _empty_payload(
         payload[PAYLOAD_ACTION_KEY] = action
     # --by-risk 的 risks 在 action 之后；--by-type 的 types 再排在 risks 之后，
     # --by-context 的 contexts 排在最末（整个 payload 的最后一个分组键）。
-    # 全部默认关闭时键序与旧版完全一致。
+    # --by-month 的 months 先放空列表，main() 会在 _note_failures 之后把它移到
+    # 最末。全部默认关闭时键序与旧版完全一致。
     if by_risk:
         payload["risks"] = {"buckets": [], "note": RISK_NOTE}
     if by_type:
         payload["types"] = {"buckets": [], "note": TYPE_NOTE}
     if by_context:
         payload["contexts"] = {"buckets": [], "note": CONTEXT_NOTE}
+    if by_month:
+        payload[MONTHLY_PAYLOAD_KEY] = []
     return payload
 
 
@@ -2010,11 +2133,19 @@ def _note_failures(payload: dict, count: int | None) -> dict:
 
     ``count`` 为 ``None``（``--include-failures``，没过滤）或 0（干净库，一行
     都没剔）时不落键：前者要求输出与改动前逐字节一致，后者没剔掉任何行、不该
-    凭空多一个键。真剔掉行时它永远是整个 payload 的最后一个键（排在
-    ``contexts`` / ``action`` 之后），既有键与键序一个不动。
+    凭空多一个键。真剔掉行时它排在 ``contexts`` / ``action`` 之后；若同时开了
+    ``--by-month``，``main`` 随后会把 ``months`` 移到它后面，让 ``months`` 仍是
+    整个 payload 的最后一个键。
     """
     if count:
         payload[PAYLOAD_FAILURES_KEY] = count
+    return payload
+
+
+def _move_months_last(payload: dict) -> dict:
+    """把 ``--by-month`` 的 ``months`` 移到 payload 最末；没有该键时不动。"""
+    if MONTHLY_PAYLOAD_KEY in payload:
+        payload[MONTHLY_PAYLOAD_KEY] = payload.pop(MONTHLY_PAYLOAD_KEY)
     return payload
 
 
@@ -2033,6 +2164,7 @@ def analyse(
     by_risk: bool = False,
     by_type: bool = False,
     by_context: bool = False,
+    by_month: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -2041,10 +2173,13 @@ def analyse(
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
     ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` /
-    ``by_regime`` / ``by_risk`` / ``by_type`` / ``by_context`` 默认 ``False``：
-    此时返回的键序与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` →
-    ``sources`` → ``raw_actions`` → ``regimes`` → ``risks`` → ``types`` →
-    ``contexts`` 的顺序追加到末尾。
+    ``by_regime`` / ``by_risk`` / ``by_type`` / ``by_context`` / ``by_month``
+    默认 ``False``：此时返回的键序与旧版**完全一致**。打开后按 ``kinds`` →
+    ``stability`` → ``sources`` → ``raw_actions`` → ``regimes`` → ``risks`` →
+    ``types`` → ``contexts`` 的顺序追加到末尾；``by_month`` 再追加 ``months``
+    （每个 horizon 一个 ``{"horizon", "months", "note"}`` 块，``months`` 来自
+    :func:`monthly_ic`）。``main`` 会把 ``months`` 移到 ``failures`` 之后，
+    保证它永远是 payload 的最后一个键。
     ``risk`` 标记只在整批原始行里**至少有一行**带 ``passed_risk`` 键（即真实
     库里有这一列）时打；全都没有（老库缺列）时 ``risks`` 整块不出现，避免把
     「没读到」误报成 unknown。``type`` / ``context`` 标记则每行都打：
@@ -2189,6 +2324,11 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
         )
+    if by_month:
+        payload[MONTHLY_PAYLOAD_KEY] = [
+            {"horizon": horizon, **monthly_ic(items_by_horizon[horizon])}
+            for horizon in parsed_horizons
+        ]
     return payload
 
 
@@ -2382,6 +2522,52 @@ def _ic_table(section: dict) -> list[str]:
         [10, 8, 8, 9, 9, 9],
         body,
     )
+
+
+def _month_lines(entry: Mapping) -> list[str]:
+    """一个月一行：``2026-06  截面 5  分数 -0.312（有效 4 天） ...``。"""
+    month = str(entry.get("month") or MONTHLY_UNKNOWN)
+    sections = entry.get("sections")
+    sections = sections if isinstance(sections, int) else 0
+    metrics = entry.get("metrics")
+    metrics = metrics if isinstance(metrics, Mapping) else {}
+
+    parts = [month, f"截面 {sections}"]
+    compact_parts = [month, f"截面{sections}"]
+    for key, metric in metrics.items():
+        label = MONTHLY_METRIC_LABELS.get(key, str(key))
+        if not isinstance(metric, Mapping):
+            metric = {}
+        mean = metric.get("mean")
+        n = metric.get("n")
+        n = n if isinstance(n, int) else 0
+        parts.append(f"{label} {_signed(mean, 3)}（有效 {n} 天）")
+        compact_parts.append(f"{label}{_signed(mean, 3)}/{n}")
+
+    line = "  ".join(parts)
+    if _display_width(line) > LINE_WIDTH:
+        # 月份行极端情况下（截面/有效天数很多）会超宽：去掉空格和「有效天」
+        # 说明，保留全部数字；仍然超宽就交给 _clip 截断。
+        line = " ".join(compact_parts)
+    return [_clip(line, LINE_WIDTH)]
+
+
+def _month_block(blocks: Iterable[Mapping]) -> list[str]:
+    """渲染 ``--by-month`` 的月块；每个 horizon 一个块，块间空一行。"""
+    lines: list[str] = []
+    for block in blocks or ():
+        if not isinstance(block, Mapping):
+            continue
+        lines.append("")
+        lines.append(MONTHLY_TITLE)
+        months = block.get("months") or []
+        if not months:
+            lines.append(MONTHLY_EMPTY_TEXT)
+            continue
+        for entry in months:
+            if isinstance(entry, Mapping):
+                lines.extend(_month_lines(entry))
+    return lines
 
 
 def _bucket_table(rows: list[dict]) -> list[str]:
@@ -2924,6 +3110,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_type_block(payload))
         if "contexts" in payload:
             lines.extend(_context_block(payload))
+        if MONTHLY_PAYLOAD_KEY in payload:
+            lines.extend(_month_block(payload[MONTHLY_PAYLOAD_KEY]))
         return lines
 
     for section in payload["horizons"]:
@@ -2952,6 +3140,12 @@ def render_text(payload: dict) -> list[str]:
             "同日横截面 rank IC（单日 >=5 条；动作序数 买入=2/持有=1/卖出=0）"
         )
         lines.extend(_ic_table(section["ic"]))
+        if MONTHLY_PAYLOAD_KEY in payload:
+            blocks = [
+                block for block in payload[MONTHLY_PAYLOAD_KEY]
+                if isinstance(block, Mapping) and block.get("horizon") == horizon
+            ]
+            lines.extend(_month_block(blocks))
 
         lines.append("")
         lines.append("置信度分位（同日 demean，%）")
@@ -3129,6 +3323,17 @@ def build_parser() -> argparse.ArgumentParser:
             "类型分布 / 分数均值）"
         ),
     )
+    parser.add_argument(
+        "--by-month",
+        action="store_true",
+        dest="by_month",
+        help=(
+            "追加按月切分的同日 rank IC：先按 day[:7]（YYYY-MM）分月，再对每个月"
+            "单独算 IC（每月内部仍要求单日 >=5 条）；用各月均值看 IC 符号是否"
+            "稳定。没有有效截面的月份保留（均值 n/a），脏 day 归 unknown 月。"
+            "默认关闭，不传时输出与旧版逐字节一致"
+        ),
+    )
     return parser
 
 
@@ -3170,8 +3375,10 @@ def main(
             by_risk=args.by_risk,
             by_type=args.by_type,
             by_context=args.by_context,
+            by_month=args.by_month,
             action=args.action,
         )
+        _move_months_last(payload)
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note(message)
@@ -3204,9 +3411,11 @@ def main(
             by_risk=args.by_risk,
             by_type=args.by_type,
             by_context=args.by_context,
+            by_month=args.by_month,
             action=args.action,
         )
         _note_failures(payload, failure_count)
+        _move_months_last(payload)
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
@@ -3235,6 +3444,7 @@ def main(
         by_risk=args.by_risk,
         by_type=args.by_type,
         by_context=args.by_context,
+        by_month=args.by_month,
     )
     # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions/regimes
     # 之后）；--by-risk / --by-type / --by-context 同时打开时把 risks / types /
@@ -3250,6 +3460,8 @@ def main(
             payload["contexts"] = payload.pop("contexts")
     # 默认口径剔掉的分析失败行数：真剔掉行时才是最后一个键（在 action 之后）。
     _note_failures(payload, failure_count)
+    # --by-month 的 months 永远排在最末（failures 之后），键序稳定。
+    _move_months_last(payload)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:
