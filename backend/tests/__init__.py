@@ -59,9 +59,20 @@ os.environ.setdefault(
 # 导入第一个测试模块之前执行，那时 `backend.storage` 还没被导入，所以 DB_PATH
 # 从第一次 import 起就指向临时库，不需要 reload 也生效。少数用例自己
 # `patch.dict` + `importlib.reload(st)` 的照旧按自己的路径工作（优先级更高）。
-os.environ.setdefault(
-    "QUANT_DB_PATH",
-    os.path.join(tempfile.gettempdir(), "quant-trader-test.db"))
+#
+# 每次进程启动先删掉上一次留下的临时库：SQLite 文件会在 /tmp 里跨进程存活，
+# 不删的话「空库」类断言会随套件被跑过几次而涨落（2026-11-19 实测：连跑两次
+# 同一批用例，signals 由 5 涨到 6）。只在环境变量还没被外部指定时才删，
+# 免得把别人显式给的文件一起干掉。
+if not os.environ.get("QUANT_DB_PATH"):
+    _test_db_path = os.path.join(tempfile.gettempdir(), "quant-trader-test.db")
+    for _suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(_test_db_path + _suffix)
+        except OSError:
+            pass
+    os.environ.setdefault("QUANT_DB_PATH", _test_db_path)
+
 
 
 def _noop_send(*_args, **_kwargs) -> bool:
