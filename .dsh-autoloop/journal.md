@@ -14626,3 +14626,59 @@ idle_days=2/10
 3. 「平均段长 < 1.5」告警线。
 4. 修「单测会打开生产库」的卫生问题。
 5. 用户仍未决策 `score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
+
+### 第 52 轮 optimize（iteration=11）— 结论一行接线：把「今天买了几只」放进日报
+
+**做了什么**
+
+1. `backend/engine/result_line.py` 增加 `quiet_when_idle` 参数：买卖都是 0 的日子返回空串。
+   默认 False，老调用方字节级不变。空转日（11-06、11-11 这类）日报里「为什么没买」
+   已经在解释原因，再挂一行「买入 0｜卖出 0｜持有 15」是纯噪声。
+2. `backend/job_defs.py` 新增旁路 `_result_line_for_report(day="")`：惰性 import
+   `backend.storage` 与 `backend.engine.result_line`，读 `list_signals(limit=_EXEC_SIGNAL_SCAN_LIMIT)`，
+   `format_line(rows, day=target, quiet_when_idle=True)`；任何异常 → WARNING + 空串。
+   `_daily_report_text` 新增 `result_text` 参数，渲染在 `no_trade_line` **之前**。
+3. `backend/tests/test_job_defs_result_line.py` 9 例：买入日出声、空转日静默、跨天过滤、
+   取数异常降级、非字符串降级、默认日期取北京时间；以及接线层「多一行 / 只多一行 /
+   排在为什么没买之前 / 不传参逐字节相同」。
+
+**顺手修的守卫精度（这条比功能本身重要）**
+
+`backend/tests/test_report_bypass_guard.py` 原来把「文本里出现 `_daily_report_text(`」也算作
+「会构造日报的模块」。但直接调 `_daily_report_text(...)` 的模块把所有行当参数显式传进去，
+**永远碰不到 `_*_for_report` 旁路** —— 于是 `test_job_defs_maturity.py` 与
+`test_job_defs_no_trade.py` 被要求给 9 个旁路打无用的桩，而它们其实一条也用不上。
+
+本轮把 `_BUILD_MARKERS` 收窄成只看 `_job_daily_report(`，从 `BASELINE` 删掉这两个文件
+（欠账条目从 8 降到 6），`test_guard_is_not_vacuous` 的下界从 10 改成 9。
+守卫的判定因此更贴近它想防的事：**只有真正走接线路径的夹具才会被旁路顶歪**。
+
+**给 9 个走接线的夹具补桩**：`test_daily_news_quality.py`(2)、`test_daily_report.py`(2)、
+`test_daily_report_quality.py`、`test_job_defs_audit.py`、`test_job_defs_gap_history.py`、
+`test_job_defs_resume.py`、`test_job_defs_shadow.py`、`test_job_defs_streak.py`、
+`test_job_defs_track_line.py` 各 1 处。全部是「加一行 patch，断言一字不改」。
+
+**自己踩的三个坑**
+
+- 机械插桩脚本对 `with a, \ ... , b:` 这种续行写法判断错了插入点，把桩插到了 `with` **上面**
+  （三处语法错误：`test_daily_report_quality.py`、`test_job_defs_gap_history.py`、
+  `test_job_defs_streak.py`）；还有一处插进了上一个 `mock.patch.object(...)` 的续行里
+  （`test_job_defs_audit.py`），缩进错但语法合法。
+- 用 PowerShell 的 `-replace ... | Set-Content -Encoding utf8` 改 `.py` 会把中文注释写成乱码
+  （`SyntaxError: invalid character U+2516`）。**仓库里的 .py 只能走 edit/write 工具**，这条踩过两次。
+- 写测试时又抓到自己一个断言错：卖出日买入名单为空时 `format_line` 输出「买入 0」而**不带括号**，
+  我却断言 `startswith("今日买入 0（")`。
+
+**验收**
+
+- 本机：`test_report_bypass_guard + test_result_line + test_job_defs_result_line +
+  test_job_defs_track_line + test_daily_report_quality + test_job_defs_audit` → `Ran 84 / OK`
+  （147.7s，慢在无 Mongo 时的 DNS 超时）。
+- 其余 6 个夹具（news_quality / daily_report / gap_history / resume / shadow / streak）随后单独跑。
+- 容器全量留到 test 相位。
+
+**下一轮**
+
+- 若测试全绿：把「今日结论」也在 `--json` 里给出结构化字段（现在是纯文本一行），便于前端/推送复用。
+- 「卖出信号为 0」仍未解释：44 个有信号的日子一条卖出都没有。要么策略不产生卖出结论，
+  要么结论没落库。下一轮值得直接读 `scheduled` / `analysis` 日志确认一次。

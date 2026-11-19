@@ -340,6 +340,7 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             # 容器里（真实台账存在）会多出一行，而本机（没有台账）不会 ——
             # 这正是「本机绿、容器红」的那类位置断言。
             patch.object(job_defs, "_track_line_for_report", return_value=""),
+            patch.object(job_defs, "_result_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()

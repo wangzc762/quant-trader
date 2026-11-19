@@ -30,22 +30,17 @@ BASELINE = {
         "_shadow_line_for_report", "_track_line_for_report"}),
     "test_job_defs_audit.py": frozenset({
         "_exec_stats_for_report", "_resume_line_for_report", "_track_line_for_report"}),
-    "test_job_defs_maturity.py": frozenset({
-        "_audit_line_for_report", "_deep_budget_for_report", "_exec_stats_for_report",
-        "_news_quality_for_report", "_no_trade_line_for_report", "_resume_line_for_report",
-        "_shadow_line_for_report", "_streak_line_for_report", "_track_line_for_report"}),
-    "test_job_defs_no_trade.py": frozenset({
-        "_audit_line_for_report", "_deep_budget_for_report", "_exec_stats_for_report",
-        "_news_quality_for_report", "_resume_line_for_report", "_shadow_line_for_report",
-        "_streak_line_for_report", "_track_line_for_report"}),
     "test_job_defs_shadow.py": frozenset(),
     "test_job_defs_track_line.py": frozenset(),
 }
 
 # 顶层 def，名字以 _for_report 结尾；不带前导空白，避免把嵌套/带缩进的 def 算进来
 _BYPASS_RE = re.compile(r"^def\s+(_[A-Za-z0-9_]+_for_report)\s*\(", re.M)
-# 只要文本里出现这两个调用之一，就认定该模块会构造日报
-_BUILD_MARKERS = ("_job_daily_report(", "_daily_report_text(")
+# 只有真正走 `_job_daily_report`（接线路径）的模块才可能撞上旁路。
+# 直接调 `_daily_report_text(...)` 的模块把所有行当参数显式传进去，永远碰不到
+# `_xxx_for_report`（第 52 轮把 `_daily_report_text(` 从标记里去掉，之前它把
+# test_job_defs_maturity / test_job_defs_no_trade 也算成「构造者」，逼它们打无用的桩）。
+_BUILD_MARKERS = ("_job_daily_report(",)
 
 
 def _repo_root() -> Path:
@@ -144,7 +139,7 @@ class ReportBypassGuardStaticTest(unittest.TestCase):
     def test_guard_is_not_vacuous(self):
         # 扫描本身失效（目录改了、glob 坏了）时，别让上面几条用例空转成绿灯。
         builders = _report_builders(_repo_root() / "backend" / "tests")
-        self.assertGreaterEqual(len(builders), 10, f"只扫到 {len(builders)} 个构造日报的文件")
+        self.assertGreaterEqual(len(builders), 9, f"只扫到 {len(builders)} 个构造日报的文件")
         # 基线是「欠账快照」，随还债一路缩到 0 是它的正常归宿 —— 所以**不能**用
         # 条数当「没空转」的证据（第 41 轮还掉三只欠账时，写死的下界 10 反而成了
         # 还债的障碍）。只校验结构：条目都是真的构造者，且不超过构造者数量。

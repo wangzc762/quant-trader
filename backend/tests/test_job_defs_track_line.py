@@ -139,6 +139,7 @@ class DailyTrackLineWiringTest(unittest.TestCase):
             mock.patch.object(job_defs, "_exec_stats_for_report", return_value={}),
             mock.patch.object(job_defs, "_streak_line_for_report", return_value=""),
             mock.patch.object(job_defs, "_track_line_for_report", return_value=line),
+            mock.patch.object(job_defs, "_result_line_for_report", return_value=""),
         ]
         for patch_ in patches:
             patch_.start()

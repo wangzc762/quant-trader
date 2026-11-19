@@ -307,6 +307,8 @@ class JobResumeDailyReportWiringTest(unittest.TestCase):
                              return_value=""),
             mock.patch.object(job_defs, "_track_line_for_report",
                              return_value=""),
+            mock.patch.object(job_defs, "_result_line_for_report",
+                             return_value=""),
         ]
         with ExitStack() as stack:
             for patcher in patches:

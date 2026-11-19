@@ -121,14 +121,21 @@ def _codes_text(codes: list[str]) -> str:
     return text
 
 
-def format_line(rows: Iterable[Mapping], *, day: Optional[str] = None) -> str:
+def format_line(rows: Iterable[Mapping], *, day: Optional[str] = None,
+                quiet_when_idle: bool = False) -> str:
     """把当天结论压成一行；没有任何可识别信号时返回空串。
 
     形如 ``今日结论：买入 2（600519、000858）｜卖出 1（601398）｜持有 12｜修订 3``。
     ``day`` 非空时只统计该交易日（推荐总是传，否则跨天的重复代码会被算成修订）。
+
+    ``quiet_when_idle=True`` 时，买卖都是 0 的日子返回空串 —— 日报里那一段
+    已经有「为什么没买」在解释空仓原因，再挂一行「买入 0｜卖出 0｜持有 15」
+    就是纯噪声。默认 False，保持老调用方的字节级行为不变。
     """
     summary = summarize(rows, day=day)
     if not summary["合计"]:
+        return ""
+    if quiet_when_idle and not summary[BUY] and not summary[SELL]:
         return ""
     parts = []
     for action in (BUY, SELL):

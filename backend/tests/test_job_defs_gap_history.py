@@ -181,6 +181,7 @@ class DailyReportUnaffectedTest(_GapHistoryBase):
         with mock.patch.object(job_defs, "_today_regime", return_value=self.REGIME), \
                 mock.patch.object(job_defs, "_resume_line_for_report", return_value=resume_line), \
                 mock.patch.object(job_defs, "_streak_line_for_report", return_value=""), \
+                mock.patch.object(job_defs, "_result_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_no_trade_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_audit_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_shadow_line_for_report", return_value=""), \

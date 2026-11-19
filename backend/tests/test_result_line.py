@@ -167,6 +167,32 @@ class ResultLineDayFilterTest(unittest.TestCase):
         self.assertEqual(rl.format_line(self._rows(), day="2020-01-01"), "")
 
 
+class ResultLineQuietTest(unittest.TestCase):
+    """quiet_when_idle：空转日不出声。"""
+
+    def test_idle_day_is_silent_when_asked(self):
+        rows = [_row("600036", rl.HOLD), _row("600519", rl.HOLD)]
+        self.assertEqual(rl.format_line(rows), "今日结论：买入 0｜卖出 0｜持有 2")
+        self.assertEqual(rl.format_line(rows, quiet_when_idle=True), "")
+
+    def test_sell_only_day_still_speaks(self):
+        rows = [_row("601398", rl.SELL)]
+        # 买入名单为空时不带括号（只有「买入 0」），卖出那一段才列代码
+        self.assertTrue(rl.format_line(rows, quiet_when_idle=True)
+                        .startswith("今日结论：买入 0｜卖出 1（601398）"))
+
+    def test_buy_day_still_speaks(self):
+        rows = [_row("600519", rl.BUY), _row("600036", rl.HOLD)]
+        self.assertIn("买入 1（600519）", rl.format_line(rows, quiet_when_idle=True))
+
+    def test_empty_rows_still_empty(self):
+        self.assertEqual(rl.format_line([], quiet_when_idle=True), "")
+
+    def test_default_keeps_old_behaviour(self):
+        rows = [_row("600036", rl.HOLD)]
+        self.assertNotEqual(rl.format_line(rows), "")
+
+
 class ResultLineIntegrationTest(unittest.TestCase):
     """从 SQLite 读真表跑一遍（用仓库自带的开发库，只读）。"""
 

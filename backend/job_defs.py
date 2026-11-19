@@ -2385,10 +2385,36 @@ def _track_line_for_report() -> str:
         return ""
 
 
+def _result_line_for_report(day: str = "") -> str:
+    """日报「今日结论」一行：今天买了几只、卖了几只、哪几只（只读旁路，绝不抛异常）。
+
+    读的是同一张信号台账（SQLite ``signals``），渲染交给
+    :func:`backend.engine.result_line.format_line`，``quiet_when_idle=True``：
+    买卖都是 0 的日子返回空串 —— 那种日子「为什么没买」那一段已经在解释原因，
+    再挂一行「买入 0｜卖出 0｜持有 15」只是噪声。
+
+    ``day`` 为空时按 ``_today()`` 取；查询失败、模块缺席、返回非 str，一律 ``""``，
+    保证正文在不显示这一行时与改动前逐字节相同。
+    """
+    try:
+        from backend import storage
+        from backend.engine import result_line
+
+        target = str(day or datetime.now(SHANGHAI).date().isoformat())[:10]
+        rows = storage.list_signals(limit=_EXEC_SIGNAL_SCAN_LIMIT) or []
+        line = result_line.format_line(rows, day=target, quiet_when_idle=True)
+        return line if isinstance(line, str) else ""
+    except Exception as exc:          # noqa: BLE001 - 旁路一行，失败就当没有
+        logger.warning("[日报] 今日结论行取数失败，跳过该行: %s: %s",
+                       type(exc).__name__, exc)
+        return ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
+                       result_text: str = "",
                        no_trade_line: str = "",
                        resume_line: str = "",
                        streak_line: str = "",
@@ -2419,6 +2445,9 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
     ``no_trade_line`` 为空时逐字节不变；非空时紧跟体检行之后（顺序：新闻 →
     预算 → 体检 → 为什么没买 → 影子 → 执行层）：空仓时读者第一个想问的是
     「为什么没买」，它比影子对比更靠前。
+
+    ``result_text`` 走同一套约定：为空时逐字节不变；非空时插在「为什么没买」
+    之前 —— 先告诉读者「今天买了几只、卖了几只」，再解释没买的原因。
 
     ``resume_line`` 为空时同样逐字节不变；非空时紧跟「为什么没买」之后、
     影子行之前（顺序：新闻 → 预算 → 体检 → 为什么没买 → 离买入还差 → 影子 →
@@ -2454,6 +2483,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(budget_text))
     if audit_line:
         lines.append(str(audit_line))
+    if result_text:
+        lines.append(str(result_text))
     if no_trade_line:
         lines.append(str(no_trade_line))
     if resume_line:
@@ -2610,6 +2641,7 @@ def _job_daily_report(ctx):
                                      audit_line=_audit_line_for_report(today),
                                      shadow_line=_shadow_line_for_report(),
                                      maturity_line=_equity_maturity_line(),
+                                     result_text=_result_line_for_report(today),
                                      no_trade_line=_no_trade_line_for_report(today),
                                      resume_line=resume_line,
                                      streak_line=_streak_line_for_report(),
