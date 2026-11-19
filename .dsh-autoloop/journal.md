@@ -14102,3 +14102,58 @@ rel_strength, score, total_mv, vol_ratio
 3. `analysis_value` 定为每月跑一次（样本不够时它自己会写「样本不足」），成熟块到 30 个再判定分析层价值；
 4. 深析名额的五个未覆盖边界里，「批内 token 被外部刷新」最值得补一个集成测试；
 5. 用户仍未决策：`score`（回撤 7.54pp）还是 `lowvol`（回撤 5.04pp）。
+
+### 43.6 test 相位（iteration=3 · test）
+
+**A. 容器全量（HEAD `e59d084`）**
+
+```
+Ran 7612 tests in 219.287s
+OK (skipped=24)
+rc=0
+fail_markers: 0
+```
+
+与 optimize 相位在 `de35fb0` 上跑的 7612 完全一致（之后只有文档提交）。
+
+**B. 深析名额：用生产真实限额/花费/预留算了一遍**
+
+```
+limits  {"token_limit": 600000, "call_limit": 0}
+spend   {"tokens": 0, "calls": 0}
+reserve 597090                     # 自适应 p90，两天里从 572721 涨到 597090（新增样本）
+quota   1
+doc_day 2026-11-19   candidates 15
+plan    quota=1 total=15
+log_line 深析名额 1/15：给 688772（候选评分 0.658）
+```
+
+今天候选评分前三：`688772 0.6575` / `688518 0.6471` / `688411 0.6309` —— 名额确实给了第一名。
+注：`reserve` 从 572,721 涨到 597,090 说明自适应预留**会随新样本收紧**，而 `600000 // 597090` 仍是 1，行为不变；若某天 p90 超过 600,000，第 41 轮的夹取会把它压回 600,000（保住 1 次而不是 0 次）。
+
+**C. `analysis_value` 的运行时契约（真机）**
+
+| 用例 | 结果 |
+|---|---|
+| `--horizons 0` | **rc=2**（参数校验生效） |
+| `--since 2099-01-01` | rc=0，`信号=0  信号日=0  since=2099-01-01`，`基准不可用（超额留空）` |
+| 指向没有 `signals` 表的空库（子进程设 `QUANT_DB_PATH`） | rc=0，正文第 4 行 `错误：读取信号失败：读取 signals 失败：no such table: signals` |
+| `--horizons 1 --json` | rc=0，键序固定 `mode/benchmark/benchmark_available/since/rows/days/first_day/last_day/horizons/error` |
+
+**D. 本轮抓到的一个真问题（尺寸不大但会误导人）**
+
+`backend/storage.py` 的 `DB_PATH` 是 **import 期常量**。我第一次的探针在同一进程里 `os.environ["QUANT_DB_PATH"]=空库` 再调 `av.main()`，它照样读到了生产 490 条信号 —— 看起来像「空库也能出数」。改成子进程设环境变量后才是真读到空库（`no such table: signals`）。
+
+→ 结论：**这个工具换库必须在新进程里设 `QUANT_DB_PATH`**，进程内改环境变量无效。已记进待办（若要支持进程内切换，需要把 `DB_PATH` 改成函数）。
+
+**E. 一个待定的设计选择**
+
+读取失败时工具返回 **rc=0**（只在正文写「错误：…」）。作为报表工具这样是「尽力出数」，但如果有脚本按 rc 判成败就会误判。下一轮可选：读取失败 → rc=3，与 `--require-complete-bars` 的约定一致。**本轮不改**（会改变既有契约，先记着）。
+
+**F. 下一轮优先级**
+
+1. 明天 08:52 复核 `深析名额 1/15：给 …` 是否真的出现在生产日志里（今天这次是手工算的，不是调度器打的）；
+2. 明天 07:50 `recommendation_track` 首跑 / 周六 09:10 `recommendation_rebuild` 首跑；
+3. `analysis_value` 读取失败是否改 rc=3（先问清楚有没有脚本依赖 rc）；
+4. 深析名额未覆盖边界里，补一个「批内 token 被外部刷新」的集成测试；
+5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
