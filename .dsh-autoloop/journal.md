@@ -16007,3 +16007,76 @@ unknown       观测  57 条（组内  59 行）  1 日 均值 -0.16% 胜率 50.
 `buckets`/`rows` 两个键、两边都是 `None` 于是**假通过**。改成按真实结构断言
 （`candidates`/`buys`/`passed`/`rejected` 的数量关系 + 被拦时必有 `reject_label`）。
 教训：断言「A 等于 B」之前先确认 A、B 都存在——两边都缺失的相等是最廉价的假绿。
+
+## 第 34 轮 · analyze（2026-11 迭代）
+
+### 34.1 现状核对
+
+| 项 | 值 |
+|---|---|
+| HEAD / 服务器 | `3691c70`，工作树 0 变更 |
+| 生产容器 | 进程 `2026-11-19T17:12:43`，`restart_check` 报「无需重启」，任务数 18 |
+| 新字段 | `decision_source` / `analysis_kind` / `raw_action` 已上线，但**今天的 15 条信号仍是空值**（08:52 跑在 13:12 重启之前） |
+| 首次干净读数 | 明天 08:52 |
+
+### 34.2 诊断：快速分析（93% 的信号）完全看不见「今天能不能买」
+
+上次测量的事实（第 28 轮）：15 只候选里只有 1 只走深度分析，其余 14 只走
+`analyze_stock_fast`。而档位只在 `_local_evidence()` 里注入，那条路径**只被
+`analyze_stock`（深度）调用**（`backend/engine/analyst.py:1195` ← `:768`）。
+
+于是快速分析生成的「买入」信号，会撞上风控的事后拦截：第 25 轮实测 45 条买入里
+**35 条**的拒绝理由是「大盘防御」。也就是说，分析器在一个它看不见的约束下做建议，
+其中 78% 的建议注定不可执行。
+
+`analysis.fast_market_context` 开关（第 29 轮实现，默认 false）能让快速分析看到档位，
+但一直没打开，原因是**没有对照**：全量打开之后，所有信号都变了，无法把
+「模型因为知道档位而变谨慎」与「行情本身变了」分开。
+
+### 34.3 方案：`split` 模式（按代码确定性分两臂）
+
+不新建开关，给现有开关加第三种取值：
+
+| 取值 | 行为 |
+|---|---|
+| `false` / `"off"`（默认） | 现状：快速分析不带档位 |
+| `true` / `"on"` | 全部快速分析带档位 |
+| **`"split"`** | 按代码分臂：`zlib.crc32(code) % 2 == 0` → 带档位，否则不带 |
+
+分臂键用代码而不是日期/序号：同一只标的每天都落在同一臂，避免同一标的在
+「知情/不知情」之间来回切换污染归因；代码本身与标的质地无关，近似随机。
+
+**为什么要落 `market_context` 列**：光有 split 只能看「臂 A 的买入率 vs 臂 B 的
+买入率」，但明天的代码、后天的配置都可能变。把「这次分析到底有没有把档位给模型」
+写进信号行，两年后回看仍然分得清。取值：`True`（给了）/ `False`（没给）/
+`None`（分析失败，不知道）。
+
+### 34.4 并行拆分（下一相位）
+
+| worker | 文件范围 | 交付 |
+|---|---|---|
+| `context-ab` | `backend/engine/analyst.py`、新建 `backend/tests/test_analyst_context_ab.py` | 模式解析（`off/on/split`，未知值回落 off 并 WARNING 一次）、`_context_arm(code)` 确定性分臂、把 `market_context` 传给 `Signal`（快速两条路径 + 深度两条路径） |
+| `by-context` | `backend/scripts/analysis_value.py`、`backend/tests/test_analysis_value.py` | `--by-context`（`给了/没给/未知` 三组，行数恒等于载入行数）、JSON `contexts` 追加末尾 |
+| 我 | `backend/models.py`、`backend/storage.py`、新建 `backend/tests/test_signal_market_context.py` | `Signal.market_context: Optional[bool]`、`market_context INTEGER` 列、INSERT 占位符 +1、`_ensure_signal_columns` 补列；journal/HANDOFF、容器全量、真机验证、生产 `user_config` 开关置 `"split"` |
+
+### 34.5 预登记（下一相位验收）
+
+1. 三种取值解析：`false`/`None`/`"off"` → off；`true`/`"on"` → on；`"split"` → split；
+   其它（`"yes"`、`1`、`[]`）→ off **且只 WARNING 一次**。
+2. `_context_arm` 对同一代码恒定，两个臂都非空（用今天 15 个真实代码验证）。
+3. 关闭时 `_market_context()` 调用 0 次、prompt 逐字节不变（沿用第 29 轮的
+   `git worktree` 三方同 sha 手法）。
+4. 新信号带 `market_context`（`True`/`False`），LLM 失败为 `None`；老库 546 行保持 NULL。
+5. `--by-context` 行数之和 = 载入行数；不传该参数时输出逐字节不变。
+6. 容器全量 ≥ 7907 且 0 失败。
+
+### 34.6 回滚
+
+- 生产：`user_config.analysis.fast_market_context` 删掉或置 `false` 即回到现状，不用改代码。
+- 代码：`market_context` 列留着无害（老行 NULL），`split` 分支不生效时行为等于现状。
+
+### 34.7 本轮明确不做
+
+- 不改提示词正文（只决定「给不给档位」，不改怎么写）。
+- 不改 `_market_context()` 的文案（改了就无法与第 29 轮的真机读数对比）。
+- 不碰深度分析的名额分配与额度。
