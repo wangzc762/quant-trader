@@ -14059,3 +14059,46 @@ rel_strength, score, total_mv, vol_ratio
 | `analysis-value` | 新建 `backend/scripts/analysis_value.py` + `backend/tests/test_analysis_value.py` | 分层均值 + 同日 IC + 置信度分位；内部按 `(day, code)` 连 `signals`；`--horizons/--since/--json` |
 | `deep-slot-plan` | `backend/scheduler.py` + 新建 `backend/tests/test_scheduler_deep_slot_plan.py` | 名额按优先级预分配 + 一行可审计日志 |
 | 我（串行） | journal/HANDOFF、容器全量、真机对照 | 把 42.2 的数字与新脚本输出逐项对齐 |
+
+### 43.1 本轮做了什么（iteration=2 · optimize）
+
+两件交付并行（文件互斥），我做接线、验收、文档：
+
+| 交付 | 文件 | 内容 |
+|---|---|---|
+| `analysis-value` | 新建 `backend/scripts/analysis_value.py`（817 行）+ `backend/tests/test_analysis_value.py`（693 行，41 例） | 把 42.2 手算的三张表固化成命令：分层均值 / 相对基准超额 / 同日横截面 rank IC / 置信度分位 |
+| `deep-slot-plan` | `backend/scheduler.py`（+188/−1）+ 新建 `backend/tests/test_scheduler_deep_slot_plan.py`（415 行，23 例） | 深析名额开跑前按「持仓市值 → 候选评分」排定次序，名额只发给 `rank < quota` 的标的 |
+
+提交 `de35fb0`（功能）。
+
+### 43.2 `analysis_value`：口径与复现
+
+- 信号源：`sqlite3` 只读 URI 打开 `backend.storage.DB_PATH`（`mode=ro` + `PRAGMA query_only=ON`），不走 `storage.get_conn()`（它会 `_apply_schema`，不是只读）。
+- K 线：`bar_store.load_bars`，默认切到 `daily_bars_frozen`（42.2 的口径）；要看活库用 `QUANT_BARS_COLLECTION=daily_bars`。
+- **冻结快照下逐项复现 42.2**：买入 5 日 n=19 / +2.16% / 中位 +1.98% / 胜率 78.9%，持有 −0.35%（n=222），卖出 −0.38%（n=33）；超额买入 +3.36pp（78.9%）、持有 +1.06pp；IC 置信度 −0.033（18 个有效天）、动作 −0.033（13 天）。全部对上。
+- **活库与冻结库的数字不同，是 vintage 不是口径**：活库在 42.2 之后补过数据，5 日 n 变成 23/310/33、有效天 24。所以这个工具的报告必须写明用的是哪个集合 —— 文本首行已打印集合名。
+- 20 日买入 n=3、卖出 20 日 n=31 是「还没满 20 个交易日」，不是丢信号。
+
+### 43.3 `deep-slot-plan`：机制与三种不启用情形
+
+- 机制：`_deep_slot_quota` 照抄 `_reserve_deep_slot` 的 headroom 口径（token 维度 `(limit-used)//reserve`、call 维度 `call_limit-calls`，取小；两维都为 0 → `None`）；`_deep_slot_plan` 生成 `{"order","ranks","quota","total","labels"}`；`_analyze_one` 里 `rank < quota` 才允许深析。**并发抢锁不再决定结果**。
+- 不启用（原样走既有预算闸门、零新增日志）：① `quota is None or <= 0`；② `quota >= len(base)`（名额够所有人）；③ 有序名单为空（例如今天 `skip_deep_today=True`、15 只候选全被闸门降级）。
+- 日志一行：`深析名额 1/15：给 000858（候选评分 0.617）` / `… 给 600519（持仓市值 12345.00 元）`；只在「确实有竞争」时出现。
+- 生产参数换算：`(600000-0)//572721 = 1` → quota 1；今天若闸门放行 15 只候选，日志会是 `深析名额 1/15：给 <评分最高者>`。
+- worker 主动报告未覆盖的边界（记进待办）：批内 token 被外部刷新时计划与实际发放可能不一致；只配 `call_limit` 未端到端跑；real 市值全 0 时排序退化为原顺序；quota>1 的整链路未跑；无 8 线程并发回归。
+
+### 43.4 我做的接线与验证
+
+- 本地：`test_analysis_value + test_scheduler_deep_slot_plan + test_suite_integrity` → **`Ran 68 tests / OK`**。
+- 容器全量（`de35fb0`）：**`Ran 7612 tests in 238.661s / OK (skipped=24) / rc=0`**（7548 + 41 + 23，与预期一致）。
+- 容器真机 `analysis_value --horizons 1,5,10,20`（冻结快照）：119 行、首行 `信号=490 信号日=50 2026-06-25 ~ 2026-11-19`、`基准 IDX000300：可用`、最大显示宽度 ≤100；5 日那段与 42.2 逐位一致。
+- 活库 `--json` rc=0，`horizons` 是列表、`mode/benchmark/rows/days/first_day/last_day` 键序固定。
+- 踩坑：宿主侧 `> /app/data/x` 会失败（`/app` 只在容器里存在）—— 重定向必须放进 `docker exec … sh -c '…'`。第一次验收脚本就是这么打空的。
+
+### 43.5 下一步（写进待办）
+
+1. 明天 08:52 盘前跑完，确认 `深析名额 1/15：给 …` 这一行真实出现（今天那次在部署之前）；
+2. 明天 07:50 `recommendation_track` 首跑、周六 09:10 `recommendation_rebuild` 首跑；
+3. `analysis_value` 定为每月跑一次（样本不够时它自己会写「样本不足」），成熟块到 30 个再判定分析层价值；
+4. 深析名额的五个未覆盖边界里，「批内 token 被外部刷新」最值得补一个集成测试；
+5. 用户仍未决策：`score`（回撤 7.54pp）还是 `lowvol`（回撤 5.04pp）。
