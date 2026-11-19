@@ -16792,3 +16792,21 @@ analysis_value --json → 没有 failures 键；rows 仍是 362（real 口径不
 2. 明天 08:52 后确认 `market_context`/`analysis_kind`/`decision_source`/`raw_action`
    四字段同日兑现，`context_ab --days 5` 应出现第一批点；
 3. 仍待用户决策：`score`（回撤 7.54pp）vs `lowvol`（5.04pp）。
+
+### 补记：容器全量一开始根本没测到新代码
+
+第一版交付后容器全量是 `Ran 8158 tests` —— **和上一轮一模一样**，而本机是 256 例
+（上一轮 244）。差 12 例，正好是新增的用例数。
+
+原因：新测试类把 `_load_head_module()` 写在 `setUpClass` 里，而那个函数在没有 git 的
+容器里抛 `SkipTest` → **整组 12 个用例一起被跳过**，容器绿是「跳过」换来的，
+`monthly_ic` 在容器里一次都没被真正执行过。
+
+修法：把基线加载下沉到唯一需要它的那个用例里，其余 11 个照常跑。
+容器复验：`AnalysisValueMonthlyIcTest → Ran 12 tests / OK (skipped=2)`。
+
+修完重跑容器全量：**`Ran 8170 tests in 226.908s / OK (skipped=38) / rc=0`**
+（8158 + 12，与新增用例数吻合）。
+
+教训（第 13 次同类）：**全量数字没涨，就是「新测试没跑」的信号**，不是「跑得更快」。
+以后每轮交付都要先对一眼「新增用例数 vs 容器总数增量」。
