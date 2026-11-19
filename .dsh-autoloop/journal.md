@@ -14682,3 +14682,18 @@ idle_days=2/10
 - 若测试全绿：把「今日结论」也在 `--json` 里给出结构化字段（现在是纯文本一行），便于前端/推送复用。
 - 「卖出信号为 0」仍未解释：44 个有信号的日子一条卖出都没有。要么策略不产生卖出结论，
   要么结论没落库。下一轮值得直接读 `scheduled` / `analysis` 日志确认一次。
+
+**真机验证（容器 `quant-scheduler`，只读）**
+
+```
+A. has_result_line_for_report: True
+B. 2026-11-19: '今日结论：买入 4（000921、601012、605117、688772）｜卖出 0｜持有 11' (49 列)
+C. 近 6 个交易日全部出声（这些天都有买入，没有空转日可验静默；静默路径由单测覆盖）
+D. 正文第 2 行「今日结论」、第 3 行「为什么没买」→ result_idx [2] < no_trade_idx [3]
+E. 不传 result_text：base_has_result=False；传空串与不传逐字节相同（identical_when_empty=True）
+```
+
+**一个部署细节（老坑复发）**：`ssh … 'git reset --hard origin/main'` 之前必须先
+`git fetch origin`，否则服务器上的 `origin/main` 还是上次 fetch 的旧引用 —— 我第一次
+reset 后服务器仍停在 `9e60b2f`，探针报 `has_result_line_for_report: False`。
+补 fetch 后立刻正确。**以后同步服务器一律 `git fetch -q origin && git reset --hard origin/main`。**
