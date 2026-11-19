@@ -14891,3 +14891,72 @@ analyst_decision_source 8 + analysis_value 23，与预登记一致。
 2. `make_series_for(collection=None)` 只收集合名，没有 `benchmark` 参数；
 3. `sources` 的结构是 `{buckets, inferred, note}`，**没有 `total`**，总计要自己加；
 4. 显示宽度函数在测试文件里（`_display_width`），模块里没有，探针要自己算。
+
+## 第 16 轮 · analyze（2026-11-19 13:20）—— 两件「已经发生」的事（2026-11 迭代）
+
+### 16.1 现状核对
+
+HEAD `4eeee48`、生产容器 `13:12:00` 重启后 `任务数=18`、`restart_check` 报「无需重启」。
+`decision_source` 已随代码上线，但**还没有一条真实信号带它** —— 要等明天 08:52。
+
+### 16.2 卫生问题：证据链已经完整，修法也定位到了
+
+上一轮发现「重启前生产库就有 `decision_source` 列」，今天把链路走完了：
+
+`backend/storage.py:11` 的 `DB_PATH` 是**导入期常量**，
+
+```python
+DB_PATH = Path(os.getenv("QUANT_DB_PATH") or (DATA_DIR / "quant.db"))
+```
+
+所以运行期改环境变量对已导入的模块无效。真正隔离的只有 4 个会在
+`patch.dict(os.environ, {"QUANT_DB_PATH": ...})` **内部 `importlib.reload(st)`** 的用例
+（`test_fresh_database`、`test_ledger_downstream`、`test_order_realized_pnl`、`test_t1_unlock`）。
+其余直接 `from backend import storage` 再调 `save_signal()` 的用例，写的就是生产库。
+
+`backend/tests/__init__.py` 里已经有同款护栏，但漏了这一条：
+
+```python
+os.environ.setdefault("QUANT_TEST_NO_OUTBOUND_EMAIL", "1")
+os.environ.setdefault("APP_LOG_DIR", ...)
+os.environ.setdefault("WATCHDOG_STATE_PATH", ...)
+os.environ.setdefault("SCHEDULER_DB_PATH", ...)
+os.environ.setdefault("TARGET_RECORD_PATH", ...)
+# ← 没有 QUANT_DB_PATH
+```
+
+**修法**：在同一个文件里补一条 `os.environ.setdefault("QUANT_DB_PATH", <临时文件>)`。
+包 `__init__` 在 `unittest discover` 导入第一个测试模块之前执行，而 `backend.storage`
+尚未被导入 —— 于是 `DB_PATH` 从一开始就是临时库；那 4 个自己 reload 的用例照旧生效
+（它们在 `patch.dict` 里设 env 再 reload，优先级更高）。
+
+风险点：容器里跑全量时，如果某个用例**依赖生产库里的真实数据**，它会开始读到空临时库
+然后失败。这正是要用容器全量验证的事 —— 如果真有这种用例，说明它本来就该自己打桩。
+
+### 16.3 `--by-source` 的动作混杂：现在有具体数字了
+
+`rule_upgrade` 那 15 行**全部是买入**（只有候选被 `enforce_ceiling` 从「持有」升上来才会打这个标），
+而 `model` 的 202 行里绝大多数是「持有」。两边放一起比，比的是「买入」对「持有」。
+
+**修法**：给 `analysis_value` 加一个 `--action 买入|卖出|持有` 过滤器（在 `analyse()` 之前过滤行），
+`--by-source --action 买入` 才是同口径对比。比「在 source 块里再嵌一层动作」简单得多，
+而且对其它块（置信度分位、稳定性、IC）同样有用。
+
+### 16.4 并行拆分
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `db-isolation` | `backend/tests/__init__.py`、新建 `backend/tests/test_db_isolation.py` | 测试进程默认落临时库；断言 `storage.DB_PATH` 在临时目录下、且新开子进程（不带 env）仍指向 `data/quant.db` |
+| `action-filter` | `backend/scripts/analysis_value.py`、`backend/tests/test_analysis_value.py` | `--action` 过滤（非法值 rc=2）；JSON 末尾追加 `action` 键；默认不带时逐字节不变 |
+| 我 | journal/HANDOFF、容器全量、真机 `--by-source --action 买入` | 三份验证 |
+
+### 16.5 预登记
+
+1. 容器全量在补 `QUANT_DB_PATH` 之后仍 ≥7727 且 0 失败；若有用例因读不到生产数据而红，逐个判定「该打桩」而不是回滚护栏。
+2. `test_db_isolation` 在容器与本机都过；子进程断言用 `python -c` 且显式 `env.pop("QUANT_DB_PATH")`。
+3. `--action 买入` 时 `来源行数` 之和 = 该动作的信号数；不带 `--action` 输出逐字节不变。
+4. 真机 `--by-source --action 买入` 能打印 rule_upgrade 与 model 的买入口径对比。
+
+### 16.6 回滚
+
+两处都独立成一小块：`tests/__init__.py` 删一行即恢复原状；`--action` 是新参数，不传等于不存在。
