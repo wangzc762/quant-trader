@@ -330,7 +330,8 @@ def main(argv=None) -> int:
         return _fail(f"计算 A/B 差异失败：{exc}", 1)
 
     if not diffs:                     # 有信号但没有任何一天两臂齐全
-        return _empty_report(args, now=now)
+        return _empty_report(args, now=now, engine=engine,
+                             skipped_days=skipped_days)
 
     try:
         summary = engine.summarize(diffs, skipped_days)
@@ -359,7 +360,37 @@ def main(argv=None) -> int:
     return 0
 
 
-def _empty_report(args, *, now) -> int:
+def _empty_summary(engine, args, skipped_days: int) -> dict:
+    """没有可配对的交易日时的汇总：**键序与正常情况完全一致**（days=0）。
+
+    这里的坑：第一版在空数据时把 ``summary`` 写成 ``{"metric": ...}``，键少了
+    七个 —— 下游按 ``summary["days"]`` 读会 KeyError，而「没数据」恰恰是上线头
+    几天最常见的分支。所以优先问引擎要（它知道自己该有哪些键），引擎不可用时
+    退到这份同构的兜底。
+    """
+    if engine is not None:
+        try:
+            summary = engine.summarize([], int(skipped_days))
+        except Exception:             # noqa: BLE001 - 兜底不该再抛
+            summary = None
+        if isinstance(summary, Mapping):
+            out = dict(summary)
+            out["metric"] = args.metric
+            return out
+    return {
+        "metric": args.metric,
+        "days": 0,
+        "skipped_days": int(skipped_days),
+        "mean_diff": None,
+        "ci_low": None,
+        "ci_high": None,
+        "positive_days": 0,
+        "ready": False,
+        "verdict": "样本不足（0/10 天），不作结论",
+    }
+
+
+def _empty_report(args, *, now, engine=None, skipped_days: int = 0) -> int:
     """没有两臂齐全的日子：一行提示 + rc=0；``--json`` 仍给完整骨架。"""
     label = METRIC_LABELS.get(args.metric, args.metric)
     note = f"{EMPTY_TEXT}（最近 {args.days} 个有信号的自然日 · {label}）"
@@ -367,7 +398,8 @@ def _empty_report(args, *, now) -> int:
         _note(note, True)
         payload = build_payload(generated_at=_generated_at(now), days=args.days,
                                 metric=args.metric, field=args.field,
-                                summary={"metric": args.metric}, points=[])
+                                summary=_empty_summary(engine, args, skipped_days),
+                                points=[])
         try:
             _print_json(payload)
         except (TypeError, ValueError) as exc:

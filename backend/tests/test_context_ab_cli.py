@@ -515,9 +515,26 @@ class ContextAbCliJsonTest(unittest.TestCase):
                          ["generated_at", "days", "metric", "field",
                           "summary", "points"])
         self.assertEqual(payload["points"], [])
-        self.assertEqual(payload["summary"], {"metric": "hold"})
+        # 「没数据」不能把汇总的键也吃掉：下游按 summary["days"] 读会 KeyError
+        self.assertEqual(list(payload["summary"]),
+                         ["metric", "days", "skipped_days", "mean_diff",
+                          "ci_low", "ci_high", "positive_days", "ready",
+                          "verdict"])
+        self.assertEqual(payload["summary"]["days"], 0)
+        self.assertFalse(payload["summary"]["ready"])
+        self.assertIn("样本不足", payload["summary"]["verdict"])
         self.assertEqual(payload["generated_at"], "2026-11-19T18:30:00+08:00")
         json.loads(out)
+
+    def test_empty_report_prefers_engine_summary_schema(self):
+        engine = _FakeEngine(diffs=[], summary={"days": 0, "ready": False,
+                                               "verdict": "引擎口径"})
+        payload, _, _ = self._payload(["--json"], rows=_rows(_day_list(3)),
+                                      engine=engine)
+        self.assertEqual(payload["summary"],
+                         {"days": 0, "ready": False, "verdict": "引擎口径",
+                          "metric": "hold"})
+        self.assertEqual(engine.summarize_calls[0]["diffs"], [])
 
     def test_empty_data_hint_goes_to_stderr(self):
         code, out, err = _invoke(["--json"], rows=[])
