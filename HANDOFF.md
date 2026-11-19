@@ -4434,3 +4434,47 @@ reserve_from_history() = 572721
 2. 用户决策 `score` vs `lowvol` 仍未定；
 3. `static` 模式在同一条件下的「永久 0 次」边角仍然存在（WARNING 会喊），暂不改语义；
 4. 打桩基线还剩 6 个文件 / 43 个桩。
+
+---
+
+## §104 分析价值度量工具 + 深析名额预分配（第 43 轮 optimize）
+
+### 104.1 一句话
+
+把「分析器到底有没有信息量」做成一条可每月重跑的命令，并把每天唯一一个深度分析名额从「谁先抢到锁」改成「开跑前按持仓市值 / 候选评分排定」。
+
+### 104.2 为什么是这两件
+
+- 42 轮实测：买入信号 5 日 +2.16%（n=19）、相对指数 +3.36pp、胜率 79%，但样本集中在少数几天；同日 rank IC 三个窗口正负横跳（−0.033 / +0.107 / −0.131）。**证明不了也证伪不了**。在这种状态下改提示词或调额度等于用噪声校准噪声。
+- 深析一次约 1.4 元、每天只够 1 次（600k 限额 / 573k 预留），却由 8 路并发抢锁决定给谁 —— 事后无法复盘。
+
+### 104.3 新增能力
+
+| 工具 | 用法 | 说明 |
+|---|---|---|
+| `python -m backend.scripts.analysis_value --horizons 1,5,10,20` | 文本报告 | 分层均值（按动作 × 周期）、相对 `IDX000300` 超额、同日横截面 rank IC、置信度分位；默认读 `daily_bars_frozen` |
+| 同上 `--json` | 固定键序 JSON | `mode/benchmark/benchmark_available/since/rows/days/first_day/last_day/horizons/error` |
+| `--since YYYY-MM-DD` | 限定起始日 | 非法日期 rc=2 |
+
+深析名额：`_deep_slot_quota` / `_deep_slot_plan` / `_deep_slot_rank` / `_deep_slot_allows` / `_log_deep_slot_plan`（`backend/scheduler.py`），日志一行 `深析名额 1/15：给 000858（候选评分 0.617）`。
+
+### 104.4 三条不变量
+
+1. **名额 ≥ 标的数时计划不启用** —— 每个都能深析，与改动前逐字节一致。
+2. **名单为空时计划不启用** —— 例如 `skip_deep_today=True` 且候选全被闸门降级（今天生产就是这个形态）。
+3. **不预扣、不计 `deep_budget_skips`** —— 「没排上」不是「预算用尽」，后者才该是 WARNING。
+
+### 104.5 验收
+
+- 本地：`test_analysis_value + test_scheduler_deep_slot_plan + test_suite_integrity` → `Ran 68 / OK`。
+- 容器全量（`de35fb0`）：`Ran 7612 tests in 238.661s / OK (skipped=24) / rc=0`（7548 + 41 + 23）。
+- 容器真机 `analysis_value`（冻结快照）：119 行，5 日段与 42.2 逐位一致（买入 n=19 / +2.16% / 中位 +1.98% / 胜率 78.9%；持有 −0.35% n=222；IC 置信度 −0.033、动作 −0.033）。
+- 活库与冻结库数字不同是 **vintage**（活库补过数据）：5 日 n 变成 23/310/33。工具首行会打印所用集合。
+
+### 104.6 下一步
+
+1. 明天 08:52 确认 `深析名额 1/15：给 …` 真实出现（今天那次在部署之前）；
+2. 明天 07:50 `recommendation_track` 首跑、周六 09:10 `recommendation_rebuild` 首跑；
+3. `analysis_value` 每月跑一次，20 日窗口成熟块到 30 个再判定分析层价值；
+4. 深析名额未覆盖边界：批内 token 被外部刷新时计划与实际发放可能不一致（最值得补集成测试）、只配 `call_limit`、real 市值全 0、quota>1 整链路、8 线程并发；
+5. 用户未决策：`score`（回撤 7.54pp）还是 `lowvol`（回撤 5.04pp）。
