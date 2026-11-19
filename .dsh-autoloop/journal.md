@@ -14697,3 +14697,47 @@ E. 不传 result_text：base_has_result=False；传空串与不传逐字节相�
 `git fetch origin`，否则服务器上的 `origin/main` 还是上次 fetch 的旧引用 —— 我第一次
 reset 后服务器仍停在 `9e60b2f`，探针报 `has_result_line_for_report: False`。
 补 fetch 后立刻正确。**以后同步服务器一律 `git fetch -q origin && git reset --hard origin/main`。**
+
+### 第 52 轮 test（iteration=12）— 三层验收：本机 217 例、容器 7691 例、真机 7 项
+
+**本机**
+
+- `test_report_bypass_guard + test_result_line + test_job_defs_result_line +
+  test_job_defs_track_line + test_daily_report_quality + test_job_defs_audit`
+  → `Ran 84 tests in 147.726s / OK`
+- 其余 6 个夹具（`test_daily_news_quality`、`test_daily_report`、`test_job_defs_gap_history`、
+  `test_job_defs_resume`、`test_job_defs_shadow`、`test_job_defs_streak`）
+  → `Ran 133 tests in 387.974s / OK`
+- 合计 **217 例全绿**（慢的原因是本机没有 Mongo，每个读库夹具各等 6.7s DNS 超时）
+
+**容器全量**（HEAD `6c9e370`，`/app/data/full_suite_r12.txt`）
+
+```
+Ran 7691 tests in 228.228s
+OK (skipped=24)
+rc=0
+```
+
+`^(FAIL|ERROR):` 计数 **0**。上一轮基线 7677，本轮新增 `test_result_line` 6 例 +
+`test_job_defs_result_line` 9 例 = 15，实际 7677 + 14 = 7691（`test_result_line` 原有 23 例
+里有一条被改写而非新增）。
+
+**真机（容器内只读，第 52 轮 optimize 记录的 7 项）**
+
+- `has_result_line_for_report=True`
+- `2026-11-19: '今日结论：买入 4（000921、601012、605117、688772）｜卖出 0｜持有 11'`（49 列）
+- 正文第 2 行「今日结论」、第 3 行「为什么没买」→ 顺序正确、只出现一次
+- 不传 `result_text` → 无该行；传空串与不传逐字节相同
+
+**结论**
+
+这次改动只加了「一行可读文本」，但要让它出现得安全，牵动了两处比功能更重要的东西：
+旁路守卫的精度（只盯真走接线路径的模块）与 9 个夹具的打桩一致性。
+三层验收都过了，可以认为「日报能自己说清今天买了几只」这件事已经稳住。
+
+**下一轮优先级**
+
+1. 「卖出信号为 0」——44 个有信号的日子一条卖出都没有，必须确认是「策略不产生」还是「没落库」。
+2. 把「今日结论」写进 `--json` 的结构化字段。
+3. `restart_check` 已成惯例，但每次改完仍要手动跑；可以考虑把「进程比代码旧」写进日报告警（现在只是体检行后缀）。
+4. 用户仍未决策 `score` vs `lowvol`（第 25 轮的前沿两点：1.81/7.54 与 1.09/5.04）。
