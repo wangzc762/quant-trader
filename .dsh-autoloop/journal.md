@@ -14960,3 +14960,55 @@ os.environ.setdefault("TARGET_RECORD_PATH", ...)
 ### 16.6 回滚
 
 两处都独立成一小块：`tests/__init__.py` 删一行即恢复原状；`--action` 是新参数，不传等于不存在。
+
+## 第 17 轮 · optimize（2026-11-19 13:45）—— 同口径终于能比了（2026-11 迭代）
+
+### 17.1 两件交付
+
+| 文件 | 改动 |
+|---|---|
+| `backend/scripts/analysis_value.py` | 新增 `--action 买入|卖出|持有`：`filter_by_action()` 在 `analyse()` **之前**过滤一次，主表/分位/IC/稳定性/来源分组自动同口径；文本在标题后补 `动作：仅买入`；`--json` 只在该参数出现时把 `action` 追加到 payload 末尾 |
+| `backend/tests/__init__.py` | 补 `os.environ.setdefault("QUANT_DB_PATH", <临时库>)` —— 测试进程的 SQLite 库从此不碰生产 `data/quant.db` |
+| `backend/tests/test_db_isolation.py`（新） | 4 例：临时目录、不等于生产路径、真读写、负控（无 env 的子进程仍回落 `data/quant.db`） |
+| `backend/tests/test_analysis_value.py` | 新增 `AnalysisValueActionFilterTest` 10 例 |
+
+### 17.2 同口径之后的真数字（`--by-source --action 买入`，2026-06-25 起）
+
+| 来源 | 信号行 | 1 日 | 5 日 | 10 日 |
+|---|---|---|---|---|
+| `rule_upgrade`（推断） | 27 | **+1.60%**（87.5%，n=16） | **+2.69%**（81.8%，n=11） | **+4.65%**（100%，n=4） |
+| `model`（推断） | 18 | **−1.02%**（33.3%，n=9） | +1.43%（75.0%，n=8） | **−4.61%**（40%，n=5） |
+
+三个周期方向一致：**规则升级出来的买入，比模型自己判的买入表现好**。
+
+但要立刻按住三件事，别让这张表变成新的一轮幻觉：
+1. **n 很小**（11 / 8 / 4），且日期高度重叠（同一批日子里的不同标的，不是独立样本）；
+2. 全部标着「推断」—— 历史 45 条 `decision_source` 都是 NULL，靠 reasoning 前缀
+   `［自动升级］` 反推的，不是列里读出来的；
+3. 这不代表「规则升级」是个好策略。它只说明：**在同一批被选进候选的标的里，
+   规则在「高分但模型说持有」时改成买入，事后没吃亏**。样本攒够之前不进任何默认值。
+
+### 17.3 验收
+
+- 容器全量（HEAD `bd6dc51`）：`Ran 7741 tests in 217.350s` / `OK (skipped=24)` / `rc=0`
+  （7727 + 14 = action-filter 10 + db-isolation 4）。
+- **关键判据**：加了库隔离护栏之后**没有任何用例因为读到空临时库而失败** ——
+  说明之前没有测试真的依赖生产库里的数据（只是它们的写操作会污染生产库）。
+- 本机定向：直接 `import backend.storage` 的 5 个模块 `Ran 182 / OK`；
+  worker 侧另跑 `test_suite_integrity` 与 7 个模块合并 `Ran 55 / OK`。
+- 真机：`--by-source --action 买入` 在容器里跑通，就是 17.2 那张表。
+
+### 17.4 顺带修掉的两个小坑
+
+1. `test_t1_unlock.tearDown` 只清 `_SCHEMA_READY` 不 reload，会把 `DB_PATH` 留在自己的临时库 →
+   `test_db_isolation.setUp` 检测漂移时按环境变量 reload 恢复基线（而不是掩盖失败）。
+2. `--action` 的合法值只有中文三种；英文别名只在 `canonical_action` 里认，
+   CLI 传 `buy` 会被 argparse 判 rc=2 —— 有意为之。
+
+### 17.5 下一轮
+
+1. 明天 08:52 复核：`decision_source` 真的落库了吗（第一批真实带标信号）、
+   `深析名额 1/15：给 …` 是否出现。
+2. 用 `--by-source --action 买入` 建一个「样本量够不够」的检查：当 `rule_upgrade`
+   成熟观测 <20 时，输出里直接标「样本不足，不作结论」。
+3. 60 日周期：现在 10 日只有 4 条观测，60 日永远不会有 —— 要么接受，要么只报 1/5/10。
