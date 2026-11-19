@@ -14436,3 +14436,52 @@ Get-ChildItem -Recurse backend -Filter *.py | Select-String "^def send_message" 
 3. 「平均段长 < 1.5」告警线。
 4. 修「单测会打开生产库」的卫生问题。
 5. 用户仍未决策：`score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
+
+### 48.1 本轮交付（iteration=8 · optimize）
+
+- 新增 `backend/engine/result_line.py`（纯函数，无副作用、无 IO）。
+- 新增 `backend/tests/test_result_line.py`（17 例）。
+- 修正 journal 47.1 的记录错误（上一轮关于「消息中心」的描述是虚构的，已在 47.1 写明）。
+
+### 48.2 验证
+
+本机：
+
+```
+python -m unittest backend.tests.test_result_line
+Ran 17 tests in 0.010s
+OK
+rc=0
+```
+
+容器全量（`007019d`，`/app/data/full_suite_r8.txt`）：
+
+```
+Ran 7671 tests in 210.008s
+OK (skipped=24)
+rc=0
+fail markers: 0
+```
+
+7654 + 17 = 7671，与预期一致。
+
+### 48.3 这一行为什么不接线
+
+`backend/tests/test_report_bypass_guard.py` 冻结了「哪些测试文件没给哪些旁路打桩」的基线（6 个文件，欠账 9 项以内）。日报正文每加一个 `_xxx_for_report` 旁路，所有构造日报的夹具都会变成「新增未打桩」，守卫立刻红。要接线就得同时给 9 个夹具补桩，那是另一件事。
+
+所以本轮只交付一个可以独立验证的纯函数模块：**它已经能给出「今天买了几只、卖了几只、哪几只在修订」，只是还没出现在任何人的屏幕上**。接线成本先算清楚，再决定值不值。
+
+### 48.4 两个坑（都已修）
+
+1. **`合计` 重复计数**：`len(pairs) + unknown` 里 `pairs` 已含未知动作代码 → 测试报 `3 != 2`。
+2. **宽度测试假的绿**：`MAX_CODES=5` 截断后单行根本到不了 100 字符，原来的断言永远成立。改成 11 字符长代码后才是真测试。
+
+这两条说明一件事：**只测「不超上限」的断言容易永远成立**，必须同时构造一个「本来就超限」的输入。
+
+### 48.5 下一轮优先级
+
+1. 明天 08:52 后复核：调度器日志出现 `深析名额 1/15：给 …`、台账出现 `deep≥1`、07:50 的 `recommendation_track` 首跑。
+2. 算清「给 9 个日报夹具补桩」的成本；<60 行就一次做掉，把 `result_line` 接进日报。
+3. 「平均段长 < 1.5」告警线。
+4. 修「单测会打开生产库」的卫生问题。
+5. 用户仍未决策 `score` vs `lowvol`。
