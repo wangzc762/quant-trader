@@ -208,6 +208,27 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   ``sources`` 之后），不传时输出与旧版逐字节一致。过滤后 0 行走既有的
   「没有可分析的信号」路径，不新增特判。
 
+默认剔除「分析失败」占位行（``--include-failures`` 可还原）：
+
+* 生产库 ``signals`` 里有一类失败占位行：``action=持有``、
+  ``confidence=0.0``、``reasoning`` 以 ``分析异常`` 开头、
+  ``reject_reason='分析失败，禁止作为交易建议'``。它们不是决策，却会被旧口径
+  当成「持有 + 低置信度」记进每一张统计表（490 条 real 里 128 条这种行）。
+* 判定只看 ``reasoning``（``is_failure_row``）：是字符串且 ``lstrip()`` 后以
+  ``分析异常`` 开头才是失败行；**不看** ``confidence == 0`` —— 正常给分也可能
+  正好是 0。``None`` / 非 Mapping / 缺列 / 空串 / 其它取值一律当正常行。
+* 过滤点只有一个：``main()`` 取到行之后、``--action`` 与 ``analyse()`` 之前调
+  一次 ``split_failures``，所以主表、同日 IC、置信度分位、``--stability`` 与
+  全部 ``--by-*`` 分组自动同口径。``analyse()`` 本身不判失败行（单元测试直接
+  喂行时口径不变）。
+* 计数在 ``--action`` 之前取：``--action 买入`` 时报的仍是「库里剔掉了多少
+  行」，不会被动作过滤抢先减掉。
+* 只有真剔掉 >0 行时输出才变：文本在标题行（和 ``--action`` 提示行）之后、
+  「基准」行之前多一句 ``已排除分析失败 128 行（--include-failures 可还原）``；
+  ``--json`` 在 payload **最末尾**多一个整数键 ``failures``。干净库（0 行
+  失败）上默认输出仍与旧版逐字节一致。``--include-failures`` 则不过滤、不打
+  印、不落键，全部行照旧参与统计，输出与改动前逐字节一致。
+
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
@@ -289,6 +310,13 @@ PAYLOAD_KEYS = (
 # 之后）；不传时 payload 的键序与旧版完全一致，默认输出逐字节不变。
 PAYLOAD_ACTION_KEY = "action"
 ACTION_FILTER_LINE = "动作：仅{}"
+# 分析失败占位行（reasoning 以「分析异常」开头；生产库 490 条 real 里 128 条）：
+# 不是决策，默认整行剔除。判据只认 reasoning —— confidence==0 也可能是正常给分。
+# 只有真剔掉 >0 行时才多一行提示 / 一个 `failures` 键（干净库上默认输出仍与
+# 旧版逐字节一致）；--include-failures 完全回到旧口径。
+FAILURE_PREFIX = "分析异常"
+PAYLOAD_FAILURES_KEY = "failures"
+FAILURE_FILTER_LINE = "已排除分析失败 {} 行（--include-failures 可还原）"
 SECTION_KEYS = ("horizon", "observations", "tiers", "excess", "ic", "buckets")
 TIER_KEYS = ("action", "ordinal", "n", "mean", "median", "win_rate")
 EXCESS_KEYS = ("available", "rows")
@@ -1114,6 +1142,55 @@ def filter_by_action(rows, action: str | None):
     ]
 
 
+def is_failure_row(row) -> bool:
+    """这一行是不是「分析失败」占位行（``reasoning`` 以 ``分析异常`` 开头）。
+
+    生产库 ``signals`` 里的失败占位行长这样：``action=持有``、
+    ``confidence=0.0``、``reasoning`` 以 ``分析异常`` 开头、
+    ``reject_reason='分析失败，禁止作为交易建议'``。它们不是决策，旧口径却把
+    它们当成「持有 + 低置信度」记进每一张表，所以默认要剔掉。
+
+    判据**只有 ``reasoning`` 一处**：
+
+    * 必须是 ``str``，且 ``lstrip()`` 之后以 ``FAILURE_PREFIX`` 开头 —— 前置
+      空白 / 换行（``"\\n  分析异常：..."``）也算，前缀后接什么内容都算；
+    * 刻意**不看** ``confidence == 0``：正常给分也可能正好是 0，拿它当判据会
+      误伤真决策；
+    * ``None`` / 非 ``Mapping``（数字、字符串、列表、``object()``…）/ 缺
+      ``reasoning`` 键 / ``reasoning`` 不是字符串 / 空串一律 ``False``，
+      绝不抛异常 —— 脏行交给下游的归一逻辑去丢。
+    """
+    if not isinstance(row, Mapping):
+        return False
+    reasoning = row.get("reasoning")
+    if not isinstance(reasoning, str):
+        return False
+    return reasoning.lstrip().startswith(FAILURE_PREFIX)
+
+
+def split_failures(rows) -> tuple[list, list]:
+    """把行拆成 ``(kept, failures)``：两边都保持原顺序，不重排不去重。
+
+    ``failures`` 是 ``is_failure_row`` 判真的原始行（供调用方计数 / 排查），
+    ``kept`` 是其余全部行。非 ``Mapping`` 的行无从判断，按「不是失败行」放进
+    ``kept`` —— 与 ``filter_by_action`` 的「看不懂就原样放过」一致，让下游的
+    ``normalise_signal`` 自己去丢弃。
+
+    这是默认口径的唯一过滤点：``main()`` 取数之后、``--action`` 与
+    ``analyse()`` 之前调一次，后面的主表 / IC / 分位 / 稳定性 / 所有
+    ``--by-*`` 分组就都只看到 ``kept``。``analyse()`` 不重复判，避免
+    ``--include-failures`` 时被这里二次过滤。
+    """
+    kept: list = []
+    failures: list = []
+    for row in rows or ():
+        if is_failure_row(row):
+            failures.append(row)
+        else:
+            kept.append(row)
+    return kept, failures
+
+
 # ---------------------------------------------------------------------------
 # 统计原语（全部可注入假数据，测试直接调用）
 # ---------------------------------------------------------------------------
@@ -1925,6 +2002,19 @@ def _empty_payload(
         payload["types"] = {"buckets": [], "note": TYPE_NOTE}
     if by_context:
         payload["contexts"] = {"buckets": [], "note": CONTEXT_NOTE}
+    return payload
+
+
+def _note_failures(payload: dict, count: int | None) -> dict:
+    """默认口径下把「已排除的分析失败行数」追加到 payload 最末尾。
+
+    ``count`` 为 ``None``（``--include-failures``，没过滤）或 0（干净库，一行
+    都没剔）时不落键：前者要求输出与改动前逐字节一致，后者没剔掉任何行、不该
+    凭空多一个键。真剔掉行时它永远是整个 payload 的最后一个键（排在
+    ``contexts`` / ``action`` 之后），既有键与键序一个不动。
+    """
+    if count:
+        payload[PAYLOAD_FAILURES_KEY] = count
     return payload
 
 
@@ -2801,6 +2891,10 @@ def render_text(payload: dict) -> list[str]:
     # --action 的提示紧跟标题行；不过滤时 payload 里没有这个键，输出不变。
     if payload.get(PAYLOAD_ACTION_KEY):
         lines.append(ACTION_FILTER_LINE.format(payload[PAYLOAD_ACTION_KEY]))
+    # 默认剔掉的分析失败行数：为 0（或 --include-failures）时 payload 里没有
+    # 这个键，不打印；放在 --action 提示之后、「基准」行之前。
+    if payload.get(PAYLOAD_FAILURES_KEY):
+        lines.append(FAILURE_FILTER_LINE.format(payload[PAYLOAD_FAILURES_KEY]))
     lines.append(
         "基准 {}：{}".format(
             payload["benchmark"] or "-",
@@ -2948,6 +3042,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--include-failures",
+        action="store_true",
+        dest="include_failures",
+        help=(
+            "把「分析失败」占位行（reasoning 以「分析异常」开头、action=持有、"
+            "confidence=0）也算进统计；默认整行剔除（它们不是决策），"
+            "带这个开关时输出与旧版逐字节一致"
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -3075,6 +3179,16 @@ def main(
             _emit(render_text(payload))
         return 0
 
+    # 「分析失败」占位行不是决策：默认在 --action 之前先整行剔掉，只留计数。
+    # 计数按**全部载入行**算，所以 --action 时报的仍是「库里剔掉了多少行」；
+    # 之后的 --action 过滤与 analyse() 都只看 kept，全部统计自动同口径。
+    # --include-failures 时不过滤（failure_count=None → 不打印、不落键）。
+    if args.include_failures:
+        failure_count = None
+    else:
+        signals, failure_rows = split_failures(signals)
+        failure_count = len(failure_rows)
+
     # --action：只在这里过滤一次，analyse() 之后的所有统计自动同口径。
     signals = filter_by_action(signals, args.action)
 
@@ -3092,6 +3206,7 @@ def main(
             by_context=args.by_context,
             action=args.action,
         )
+        _note_failures(payload, failure_count)
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
@@ -3133,6 +3248,8 @@ def main(
             payload["types"] = payload.pop("types")
         if "contexts" in payload:
             payload["contexts"] = payload.pop("contexts")
+    # 默认口径剔掉的分析失败行数：真剔掉行时才是最后一个键（在 action 之后）。
+    _note_failures(payload, failure_count)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:

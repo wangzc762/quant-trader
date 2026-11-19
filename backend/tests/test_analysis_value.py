@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import io
 import json
@@ -3120,6 +3121,10 @@ class AnalysisValueRawActionCliTest(unittest.TestCase):
 
 _BASELINE_REV = "6990de4"
 
+# 对照测试载入的旧模块临时目录：留在进程里、由 atexit 统一清理，避免模块被回收
+# 时抛出的 ResourceWarning 污染其它用例对 stderr 的断言。
+_REV_TEMPDIRS: list = []
+
 
 def _load_rev_module(rev, name):
     """把 ``rev`` 版本的 analysis_value.py 当独立模块载入（对照测试用）。
@@ -3146,7 +3151,12 @@ def _load_rev_module(rev, name):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    module._test_tempdir = directory  # 让目录活到测试结束
+    # 目录活到进程结束、并显式 cleanup：若只挂在模块对象上，模块被回收时会由
+    # TemporaryDirectory 的析构函数抛 ResourceWarning，而这条 warning 会写进
+    # stderr，把「随后某个断言 stderr 为空」的用例打成假红（取决于 GC 时机）。
+    module._test_tempdir = directory
+    _REV_TEMPDIRS.append(directory)
+    atexit.register(directory.cleanup)
     return module
 
 
@@ -5771,12 +5781,24 @@ class AnalysisValueCompositionJsonTest(unittest.TestCase):
         self.assertEqual(list(payload)[-1], "contexts")
 
 
+# 两臂构成段（``CONTEXT_COMPOSITION_TITLE``）是 ``3db1eac`` 引进来的；这里要的是
+# 「有 --by-context、但还没有构成段」的那一版，固定成 ``3db1eac`` 的父提交
+# ``936076a``（--by-context / --by-type / 风控 / 档位 / 分数 IC 都已齐备）。
+# **不能再用 HEAD**：``3db1eac`` 提交之后 HEAD 就等于当前模块，
+# ``new.startswith(old)`` 退化成自己比自己、suffix 恒为空 —— 该用例曾经因此在
+# HEAD 上恒红（'' 里找不到构成标题）。也不能用更早的 ``3691c70``：它缺
+# --by-type / 分数 IC，flag-off 的逐字节对照会反过来红。
+_COMPOSITION_BASELINE_REV = "936076a"
+
+
 class AnalysisValueCompositionBaselineTest(unittest.TestCase):
-    """不传 ``--by-context`` 时 rc / stdout / stderr 与 HEAD 那一版逐字节相同。"""
+    """不传 ``--by-context`` 时 rc / stdout / stderr 与引入构成段之前逐字节相同。"""
 
     @classmethod
     def setUpClass(cls):
-        cls.head = _load_rev_module("HEAD", "analysis_value_composition_head")
+        cls.head = _load_rev_module(
+            _COMPOSITION_BASELINE_REV, "analysis_value_composition_head"
+        )
 
     def _capture(self, module, argv, signals):
         _, _, series_for = _source_market()
@@ -5913,3 +5935,558 @@ class AnalysisValueCompositionLoaderTest(unittest.TestCase):
         # 类型 / 分数不受缺价格列影响。
         self.assertIn("类型 etf_sector 100%", text)
         self.assertIn("分数 0.600", text)
+
+
+# ---------------------------------------------------------------------------
+# 任务四：默认剔除「分析失败」占位行（--include-failures 可还原）
+# ---------------------------------------------------------------------------
+
+# 生产库 signals 里失败占位行的原样：action=持有 + confidence=0.0 + reasoning
+# 以「分析异常」开头 + 固定的 reject_reason。它们不是决策，旧口径却把它们当
+# 「持有 + 低置信度」记进每一张统计表（490 条 real 里 128 条）。
+FAILURE_REASONING = "分析异常：TimeoutError: 模型调用超时"
+FAILURE_REJECT = "分析失败，禁止作为交易建议"
+
+# 引入过滤之前的模块：`git show HEAD:`；HEAD 已经带 FAILURE_PREFIX（本功能提交
+# 之后）就退回固定基线 2c04841 —— 否则 --include-failures 的逐字节对照会退化成
+# 「自己比自己」。两个版本都取不到（浅克隆）时 _load_rev_module 会 SkipTest。
+_FAILURE_BASELINE_REV = "2c04841"
+
+
+def _load_pre_failure_module():
+    """载入**还没有**失败行过滤的那一版 analysis_value.py（逐字节对照用）。"""
+
+    module = _load_rev_module("HEAD", "analysis_value_pre_failure_head")
+    if hasattr(module, "FAILURE_PREFIX"):
+        module = _load_rev_module(
+            _FAILURE_BASELINE_REV, "analysis_value_pre_failure_base"
+        )
+    return module
+
+
+def _failure_record(
+    day, code, action="持有", confidence=0.0, reasoning=FAILURE_REASONING
+):
+    """生产库口径的「分析失败」占位行。"""
+
+    record = _record(day, code, action, confidence)
+    record["reasoning"] = reasoning
+    record["reject_reason"] = FAILURE_REJECT
+    return record
+
+
+def _failure_signals():
+    """5 行：2 条失败占位行夹在中间 + 3 条真决策（买入 / 卖出 / 持有）。"""
+
+    return [
+        _failure_record("2026-01-05", "A"),
+        _record("2026-01-05", "A", "买入", 0.8),
+        _failure_record("2026-01-06", "B"),
+        _record("2026-01-06", "B", "卖出", 0.4),
+        _record("2026-01-07", "A", "持有", 0.55),
+    ]
+
+
+def _bucket_sum(block):
+    """一个分组块里各桶 ``n`` 之和（``n`` 是信号行数，应恒等于 ``rows``）。"""
+
+    return sum(int(bucket.get("n") or 0) for bucket in block["buckets"])
+
+
+class AnalysisValueFailureRowTest(unittest.TestCase):
+    """失败行的判定与拆分：只看 ``reasoning``，脏输入一律不抛异常。"""
+
+    def test_constants_and_flag_wiring(self):
+        self.assertEqual(av.FAILURE_PREFIX, "分析异常")
+        self.assertEqual(av.PAYLOAD_FAILURES_KEY, "failures")
+        self.assertEqual(
+            av.FAILURE_FILTER_LINE.format(128),
+            "已排除分析失败 128 行（--include-failures 可还原）",
+        )
+        parser = av.build_parser()
+        self.assertFalse(parser.parse_args([]).include_failures)
+        self.assertTrue(
+            parser.parse_args(["--include-failures"]).include_failures
+        )
+
+    def test_is_failure_row_accepts_production_shape(self):
+        row = _failure_record("2026-01-05", "A")
+        self.assertEqual(row["action"], "持有")
+        self.assertEqual(row["confidence"], 0.0)
+        self.assertEqual(row["reject_reason"], FAILURE_REJECT)
+        self.assertTrue(av.is_failure_row(row))
+
+    def test_is_failure_row_true_with_leading_whitespace(self):
+        for reasoning in (
+            "分析异常",
+            "分析异常：TimeoutError",
+            "分析异常: 模型返回空",
+            "  分析异常：x",
+            "\n\t 分析异常：x",
+            "\u3000分析异常（全角空格开头）",
+        ):
+            with self.subTest(reasoning=reasoning):
+                self.assertTrue(av.is_failure_row({"reasoning": reasoning}))
+
+    def test_is_failure_row_false_for_non_mapping(self):
+        for row in (None, 0, 1.5, True, [], ["分析异常"], object(),
+                    "分析异常：x", b"\xe5\x88\x86"):
+            with self.subTest(row=row):
+                self.assertFalse(av.is_failure_row(row))
+
+    def test_is_failure_row_false_for_bad_reasoning(self):
+        for row in (
+            {},
+            {"reasoning": None},
+            {"reasoning": 0},
+            {"reasoning": b"analysis failed"},
+            {"reasoning": ["分析异常"]},
+            {"reasoning": ""},
+            {"reasoning": "   "},
+            {"reasoning": "\n\t"},
+            {"reasoning": "此前分析异常"},
+            {"reasoning": "【分析异常】"},
+            {"reasoning": "分析 异常"},
+            {"reasoning": "分析正常，未发现异常"},
+            {"confidence": 0.0, "action": "持有", "reasoning": None},
+            {"confidence": 0.0, "action": "持有",
+             "reject_reason": FAILURE_REJECT},
+        ):
+            with self.subTest(row=row):
+                self.assertFalse(av.is_failure_row(row))
+
+    def test_is_failure_row_ignores_confidence(self):
+        # 正常给分正好 0 不能误伤；反过来失败行也不靠 confidence 判。
+        self.assertFalse(
+            av.is_failure_row(_record("2026-01-05", "A", "持有", 0.0))
+        )
+        self.assertFalse(
+            av.is_failure_row(
+                {
+                    "action": "持有",
+                    "confidence": 0.0,
+                    "reasoning": "量化评分 0.00，趋势向下，暂不参与",
+                }
+            )
+        )
+        self.assertTrue(
+            av.is_failure_row({"reasoning": "分析异常：x", "confidence": 0.83})
+        )
+
+    def test_split_failures_keeps_order_and_identity(self):
+        signals = _failure_signals()
+        kept, failures = av.split_failures(signals)
+        self.assertEqual([row["stock_code"] for row in kept], ["A", "B", "A"])
+        self.assertEqual(
+            [row["action"] for row in kept], ["买入", "卖出", "持有"]
+        )
+        self.assertEqual(
+            [row["stock_code"] for row in failures], ["A", "B"]
+        )
+        # 原顺序 + 同一个对象（不复制、不重排）。
+        self.assertIs(failures[0], signals[0])
+        self.assertIs(failures[1], signals[2])
+        self.assertIs(kept[0], signals[1])
+        self.assertIs(kept[1], signals[3])
+        self.assertIs(kept[2], signals[4])
+
+    def test_split_failures_puts_non_mapping_in_kept(self):
+        failure = _failure_record("2026-01-05", "A")
+        rows = [
+            None,
+            failure,
+            42,
+            {"reasoning": "量化评分 0.8"},
+            "分析异常：字符串不是行",
+        ]
+        kept, failures = av.split_failures(rows)
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(failures, [failure])
+        self.assertIs(failures[0], failure)
+        self.assertEqual(kept[0], None)
+        self.assertEqual(kept[1], 42)
+        self.assertEqual(kept[2], {"reasoning": "量化评分 0.8"})
+        self.assertEqual(kept[3], "分析异常：字符串不是行")
+
+    def test_split_failures_handles_empty_and_lazy_inputs(self):
+        for rows in (None, (), [], iter(())):
+            with self.subTest(rows=rows):
+                self.assertEqual(av.split_failures(rows), ([], []))
+        kept, failures = av.split_failures(iter(_failure_signals()))
+        self.assertEqual([row["action"] for row in kept], ["买入", "卖出", "持有"])
+        self.assertEqual(len(failures), 2)
+
+    def test_split_failures_counts_match_is_failure_row(self):
+        rows = _failure_signals() + [None, 7]
+        kept, failures = av.split_failures(rows)
+        self.assertEqual(
+            len(failures), sum(1 for row in rows if av.is_failure_row(row))
+        )
+        self.assertEqual(len(kept), len(rows) - len(failures))
+
+
+class AnalysisValueFailureCliTest(unittest.TestCase):
+    """默认剔除 + 提示行 / ``failures`` 键；``--include-failures`` 回到旧口径。"""
+
+    def setUp(self):
+        _, _, self.series_for = _source_market()
+
+    def _capture(self, argv, signals, module=av):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: self.series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def _json(self, argv, signals, module=av):
+        code, out, err = self._capture(argv, signals, module)
+        self.assertEqual((code, err), (0, ""))
+        return json.loads(out, object_pairs_hook=OrderedDict)
+
+    def test_default_text_notes_excluded_rows_before_first_table(self):
+        code, out, err = self._capture(["--horizons", "1"], _failure_signals())
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("analysis_value"))
+        self.assertIn("信号=3", lines[0])
+        self.assertIn("信号日=3", lines[0])
+        self.assertEqual(lines[1], av.FAILURE_FILTER_LINE.format(2))
+        self.assertEqual(lines[1], "已排除分析失败 2 行（--include-failures 可还原）")
+        self.assertTrue(lines[2].startswith("基准"))
+        self.assertEqual(lines[3], "=" * 88)
+        # 提示行不会把表格顶出线宽（数字位数变了也一样）。
+        for count in (1, 2, 128, 490):
+            with self.subTest(count=count):
+                self.assertLessEqual(
+                    _display_width(av.FAILURE_FILTER_LINE.format(count)), 100
+                )
+
+    def test_default_json_drops_rows_and_appends_failures_key(self):
+        payload = self._json(
+            ["--json", "--horizons", "1", "--by-type", "--by-context"],
+            _failure_signals(),
+        )
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["types", "contexts", "failures"],
+        )
+        self.assertEqual(payload["rows"], 3)
+        self.assertEqual(payload["failures"], 2)
+        self.assertEqual(payload["error"], None)
+        # 失败行不再冒充「持有 + 低置信度」。
+        tiers = {row["action"]: row for row in payload["horizons"][0]["tiers"]}
+        self.assertEqual(tiers["持有"]["n"], 0)
+        buckets = {
+            row["bucket"]: row for row in payload["horizons"][0]["buckets"]
+        }
+        self.assertEqual(buckets["<0.50"]["n"], 1)
+
+    def test_include_failures_restores_low_confidence_and_hold_counts(self):
+        payload = self._json(
+            ["--json", "--horizons", "1", "--include-failures"],
+            _failure_signals(),
+        )
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("failures", payload)
+        self.assertEqual(payload["rows"], 5)
+        tiers = {row["action"]: row for row in payload["horizons"][0]["tiers"]}
+        self.assertEqual(tiers["持有"]["n"], 2)
+        buckets = {
+            row["bucket"]: row for row in payload["horizons"][0]["buckets"]
+        }
+        self.assertEqual(buckets["<0.50"]["n"], 3)
+
+    def test_note_follows_action_line(self):
+        code, out, err = self._capture(
+            ["--horizons", "1", "--action", "卖出"], _failure_signals()
+        )
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual(lines[1], av.ACTION_FILTER_LINE.format("卖出"))
+        self.assertEqual(lines[2], av.FAILURE_FILTER_LINE.format(2))
+        self.assertTrue(lines[3].startswith("基准"))
+
+    def test_reported_count_is_independent_of_action_filter(self):
+        # 计数在 --action 之前取：报的是「库里剔掉了多少行」。
+        payload = self._json(
+            ["--json", "--horizons", "1", "--action", "卖出"],
+            _failure_signals(),
+        )
+        self.assertEqual(payload["rows"], 1)
+        self.assertEqual(payload["failures"], 2)
+        self.assertEqual(list(payload)[-2:], ["action", "failures"])
+
+    def test_all_failure_rows_hit_empty_path_with_note(self):
+        signals = [
+            _failure_record("2026-01-05", "A"),
+            _failure_record("2026-01-06", "B"),
+        ]
+        code, out, err = self._capture(["--horizons", "1"], signals)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertIn("信号=0", lines[0])
+        self.assertEqual(lines[1], av.FAILURE_FILTER_LINE.format(2))
+        self.assertIn("没有可分析的信号", out)
+        # --json 的空库分支照旧往 stderr 写一句提示（既有行为，未改动）。
+        code, out, err = self._capture(["--json", "--horizons", "1"], signals)
+        self.assertEqual(code, 0)
+        self.assertIn("没有可分析的信号", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["failures"])
+        self.assertEqual(payload["rows"], 0)
+        self.assertEqual(payload["failures"], 2)
+
+    def test_include_failures_is_byte_identical_to_old_module(self):
+        signals = _failure_signals()
+        old = _load_pre_failure_module()
+        # 先热身：避免首次 import / 首次建缓存带来的 stderr 差异（既有 CLI
+        # 对照测试也是这么做的）。
+        self._capture(["--horizons", "1", "--include-failures"], signals)
+        self._capture(["--horizons", "1"], signals, old)
+        for argv in (
+            ["--horizons", "1"],
+            ["--json", "--horizons", "1"],
+            ["--horizons", "5", "--action", "卖出"],
+            ["--json", "--horizons", "1", "--by-type", "--by-risk"],
+            [
+                "--horizons",
+                "1",
+                "--by-kind",
+                "--stability",
+                "--by-source",
+                "--by-raw-action",
+            ],
+            ["--horizons", "1", "--by-context"],
+        ):
+            with self.subTest(argv=argv):
+                new = self._capture(argv + ["--include-failures"], signals)
+                self.assertEqual(new, self._capture(argv, signals, old))
+                self.assertEqual(new[0], 0)
+        # 对照不是自欺：这两种口径下默认输出确实和旧版不同（错了 2 行 /
+        # 多一个 failures 键）；--action 卖出 那一档两条失败行本来就会被动作
+        # 过滤掉，默认与旧版相同是正确行为。
+        for argv in (
+            ["--horizons", "1"],
+            ["--json", "--horizons", "1"],
+        ):
+            with self.subTest(contrast=argv):
+                self.assertNotEqual(
+                    self._capture(argv, signals),
+                    self._capture(argv + ["--include-failures"], signals),
+                )
+
+    def test_include_failures_is_byte_identical_with_regime_block(self):
+        signals = _failure_signals()
+        old = _load_pre_failure_module()
+        table = {
+            "2026-01-05": "进攻",
+            "2026-01-06": "中性",
+            "2026-01-07": "防御",
+        }
+        argv = ["--json", "--horizons", "1", "--by-regime"]
+        with _patch_regime(_regime_lookup_from(table)):
+            new = self._capture(argv + ["--include-failures"], signals)
+        with _patch_regime(_regime_lookup_from(table)):
+            previous = self._capture(argv, signals, old)
+        self.assertEqual(new, previous)
+        payload = json.loads(new[1], object_pairs_hook=OrderedDict)
+        self.assertEqual(_bucket_sum(payload["regimes"]), 5)
+
+    def test_include_failures_has_no_note_in_text(self):
+        code, out, err = self._capture(
+            ["--horizons", "1", "--include-failures"], _failure_signals()
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("已排除分析失败", out)
+        self.assertIn("信号=5", out.splitlines()[0])
+
+    def test_clean_data_is_verbatim_legacy_output(self):
+        # 一行失败都没有时默认输出必须与旧版逐字节一致（不打印提示、不落键），
+        # 否则老库 / 干净库上所有既有黄金文本都会漂移。
+        signals = [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-06", "B", "卖出", 0.4),
+        ]
+        old = _load_pre_failure_module()
+        self._capture(["--horizons", "1"], signals)
+        self._capture(["--horizons", "1"], signals, old)
+        for argv in (["--horizons", "1"], ["--json", "--horizons", "1"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._capture(argv, signals),
+                    self._capture(argv, signals, old),
+                )
+        payload = self._json(["--json", "--horizons", "1"], signals)
+        self.assertNotIn("failures", payload)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+
+    def test_every_group_and_stability_sees_filtered_rows(self):
+        # 过滤发生在 main() 取数之后、统计之前：所有分组 / 稳定性只应看到 3 行。
+        table = {
+            "2026-01-05": "进攻",
+            "2026-01-06": "中性",
+            "2026-01-07": "防御",
+        }
+        argv = [
+            "--json",
+            "--horizons",
+            "1",
+            "--by-kind",
+            "--stability",
+            "--by-source",
+            "--by-raw-action",
+            "--by-regime",
+            "--by-type",
+            "--by-context",
+        ]
+        with _patch_regime(_regime_lookup_from(table)):
+            payload = self._json(argv, _failure_signals())
+        self.assertEqual(payload["rows"], 3)
+        self.assertEqual(payload["failures"], 2)
+        for key in (
+            "kinds",
+            "sources",
+            "raw_actions",
+            "regimes",
+            "types",
+            "contexts",
+        ):
+            with self.subTest(block=key):
+                self.assertEqual(_bucket_sum(payload[key]), 3)
+        self.assertEqual(payload["stability"]["overall"]["signals"], 3)
+        # 失败行不会作为「持有」进任何一张动作分层表。
+        for section in payload["horizons"]:
+            tiers = {row["action"]: row["n"] for row in section["tiers"]}
+            self.assertEqual(tiers["持有"], 0)
+
+    def test_risk_report_uses_filtered_rows(self):
+        signals = [
+            _risk_record("2026-01-05", "A", "买入", 0.8, 1),
+            _failure_record("2026-01-05", "B"),
+            _risk_record("2026-01-06", "B", "卖出", 0.4, 0),
+            _risk_record("2026-01-07", "A", "持有", 0.6, 1),
+        ]
+        payload = self._json(["--json", "--horizons", "1", "--by-risk"], signals)
+        self.assertEqual(payload["rows"], 3)
+        self.assertEqual(payload["failures"], 1)
+        self.assertEqual(_bucket_sum(payload["risks"]), 3)
+        payload = self._json(
+            ["--json", "--horizons", "1", "--by-risk", "--include-failures"],
+            signals,
+        )
+        self.assertEqual(payload["rows"], 4)
+        self.assertEqual(_bucket_sum(payload["risks"]), 4)
+
+
+class AnalysisValueFailureLoaderTest(unittest.TestCase):
+    """真 SQLite：``reasoning`` 随行读出，失败行在 ``main()`` 里被剔掉。"""
+
+    def _db(self, path, rows):
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+            "created_at TEXT, reasoning TEXT, reject_reason TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO signals (stock_code, action, confidence, mode, "
+            "created_at, reasoning, reject_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def _rows(self):
+        return [
+            ("A", "买入", 0.8, "real", "2026-01-05 09:30:00",
+             "量化评分 0.80", None),
+            ("B", "持有", 0.0, "real", "2026-01-05 09:31:00",
+             "分析异常：TimeoutError", FAILURE_REJECT),
+            ("B", "卖出", 0.4, "real", "2026-01-06 09:30:00",
+             "量化评分 0.40", None),
+            ("A", "持有", 0.55, "real", "2026-01-06 09:31:00",
+             "  \n分析异常：ContextWindowExceeded", FAILURE_REJECT),
+            ("C", "买入", 0.9, "backtest", "2026-01-06 09:32:00",
+             "量化评分 0.90", None),
+        ]
+
+    def _capture(self, argv, module=av):
+        _, _, series_for = _source_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(argv, series_for_factory=lambda: series_for)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_loader_keeps_reasoning_and_main_drops_failures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, self._rows())
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 4)  # backtest 行本来就进不来
+            self.assertEqual(
+                loaded[1]["reasoning"], "分析异常：TimeoutError"
+            )
+            with mock.patch("backend.storage.DB_PATH", path):
+                code, out, err = self._capture(
+                    ["--json", "--horizons", "1"]
+                )
+                self.assertEqual((code, err), (0, ""))
+                payload = json.loads(out, object_pairs_hook=OrderedDict)
+                self.assertEqual(
+                    list(payload), list(av.PAYLOAD_KEYS) + ["failures"]
+                )
+                self.assertEqual(payload["rows"], 2)
+                self.assertEqual(payload["failures"], 2)
+                # 前置空白 / 换行的那条失败行（真库原样落库的样子）也被剔掉。
+                code, out, err = self._capture(["--horizons", "1"])
+            self.assertEqual((code, err), (0, ""))
+            lines = out.splitlines()
+            self.assertEqual(lines[1], av.FAILURE_FILTER_LINE.format(2))
+            self.assertIn("信号=2", lines[0])
+
+    def test_include_failures_is_byte_identical_through_real_database(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, self._rows())
+            old = _load_pre_failure_module()
+            argv = ["--json", "--horizons", "1", "--by-type"]
+            # 热身：首次读库 / 首次 import 可能各写一次 stderr。
+            with mock.patch("backend.storage.DB_PATH", path):
+                self._capture(argv + ["--include-failures"])
+            with mock.patch("backend.storage.DB_PATH", path):
+                self._capture(argv, old)
+            with mock.patch("backend.storage.DB_PATH", path):
+                new = self._capture(argv + ["--include-failures"])
+            with mock.patch("backend.storage.DB_PATH", path):
+                previous = self._capture(argv, old)
+            self.assertEqual(new, previous)
+            payload = json.loads(new[1], object_pairs_hook=OrderedDict)
+            self.assertEqual(payload["rows"], 4)
+            self.assertNotIn("failures", payload)
+
+    def test_old_database_without_reasoning_column_has_no_failures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, self._rows())
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE signals DROP COLUMN reasoning")
+            conn.commit()
+            conn.close()
+            loaded = av.load_signals(db_path=path)
+            self.assertNotIn("reasoning", loaded[0])
+            with mock.patch("backend.storage.DB_PATH", path):
+                code, out, err = self._capture(
+                    ["--json", "--horizons", "1"]
+                )
+                self.assertEqual((code, err), (0, ""))
+                payload = json.loads(out, object_pairs_hook=OrderedDict)
+                self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+                self.assertEqual(payload["rows"], 4)
+                # 缺 reasoning 列：没有可判的失败行，默认输出与旧版一致。
+                code, out, err = self._capture(["--horizons", "1"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertNotIn("已排除分析失败", out)

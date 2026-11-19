@@ -4,14 +4,17 @@
 **名字、顺序、有无** 都是契约，却只写在代码注释（「新键只准追加在末尾」）和
 ``build_report`` 的 docstring 里，谁也没有真的断言过。这里把它钉成可执行契约：
 
-1. 不传 ``track`` 时恰好 8 个键，顺序固定（六键主体 + ``no_trade_reason`` +
-   ``resume``）；
+1. 不传 ``track`` / ``signal_rows`` 时恰好 8 个键，顺序固定（六键主体 +
+   ``no_trade_reason`` + ``resume``）；
 2. ``track`` 是 Mapping 时追加到**最末尾**，前面 8 个键一个不动；``{}`` 也是
    Mapping（实现是 ``isinstance(track, Mapping)``），非 Mapping 一律不出现；
 3. 文本报表的行数与标签顺序固定（标签顺序就是读者读到的顺序）；
 4. ``build_report`` 的 docstring 必须按同一顺序列全所有键 —— 契约文档漏一个
    键，这里就红；
-5. 未知键不影响 ``format_report``：新键只往后挂，老渲染器无视它们。
+5. 未知键不影响 ``format_report``：新键只往后挂，老渲染器无视它们；
+6. ``failures`` 只在近 7 天窗口里确实有分析失败行时出现，且永远在 ``track`` /
+   ``funnel`` 之后（附加键的固定顺序：``track`` → ``funnel`` → ``failures``）；
+   没有失败行时整块省略 —— 键集合仍是上面那 8 个。
 
 全部在进程内跑：不打桩、不连库、不写文件、不依赖当前时钟（``today`` 由夹具
 给定）。
@@ -24,7 +27,8 @@ import unittest
 from backend.scripts import audit_production as m
 
 #: 契约键序：前六个是历史契约，后两个（``no_trade_reason`` / ``resume``）
-#: 只准追加在末尾；``track`` 再往它们后面挂，且只在传了 Mapping 时出现。
+#: 只准追加在末尾；``track`` / ``funnel`` / ``failures`` 再往它们后面挂，且都
+#: 只在各自的输入存在时出现。
 CONTRACT_KEYS = ["bars", "screening", "account", "regime", "budget", "warnings",
                  "no_trade_reason", "resume"]
 
@@ -49,6 +53,18 @@ def _build(**overrides):
 def _rendered_lines():
     """``_build()`` 渲染出的非空行（报表本身没有空行，过滤只是防御）。"""
     return [line for line in m.format_report(_build()).split("\n") if line.strip()]
+
+
+def _failure_row(day="2026-11-17", reasoning="分析异常: 端点没配"):
+    """一条分析失败占位行（``reasoning`` 以「分析异常」开头，``mode`` 缺省 = real）。"""
+    return {"stock_code": "600000", "action": "持有", "confidence": 0.0,
+            "reasoning": reasoning, "created_at": f"{day} 09:31:00"}
+
+
+def _healthy_row(day="2026-11-17"):
+    """一条正常分析出来的信号行（不进失败数，也不构成当天的漏斗）。"""
+    return {"stock_code": "600000", "action": "持有", "confidence": 0.63,
+            "reasoning": "分析正常：防御档，减仓", "created_at": f"{day} 09:31:00"}
 
 
 class AuditContractKeyOrder(unittest.TestCase):
@@ -123,19 +139,57 @@ class AuditContractFormat(unittest.TestCase):
         self.assertEqual(m.format_report(report), before)
 
 
+class AuditContractFailures(unittest.TestCase):
+    """``failures``（分析失败视图）是第 9 个键：有失败行才出现，且永远在最末尾。"""
+
+    def test_no_failures_key_without_failed_rows(self):
+        # 没信号行 / 空列表 / 有行但一条都没失败 —— 都整块省略，不写 0.0%。
+        for rows in (None, [], [_healthy_row()], [_failure_row(day="2026-10-01")]):
+            with self.subTest(signal_rows=rows):
+                report = _build(signal_rows=rows)
+                self.assertNotIn("failures", report)
+                self.assertEqual(list(report), CONTRACT_KEYS)
+
+    def test_failures_is_appended_last(self):
+        report = _build(signal_rows=[_failure_row()])
+        keys = list(report)
+        self.assertEqual(keys[:8], CONTRACT_KEYS)      # 前 8 个键一个不动
+        self.assertEqual(keys[8:], ["failures"])
+        self.assertEqual(report["failures"]["total"], 1)
+        self.assertEqual(report["failures"]["failures"], 1)
+        self.assertEqual(report["failures"]["ratio"], 100.0)
+        self.assertEqual(report["failures"]["line"],
+                         "分析失败：近 7 天 1/1（100.0%）")
+
+    def test_track_and_funnel_stay_before_failures(self):
+        # 三个附加键的固定顺序：track → funnel → failures（都只往后挂）。
+        rows = [_failure_row(day="2026-11-17"),
+                {"stock_code": "600000", "action": "买入", "passed_risk": True,
+                 "created_at": "2026-11-18 09:31:00"}]
+        report = _build(track={"rows": 1}, signal_rows=rows)
+        self.assertEqual(list(report)[-3:], ["track", "funnel", "failures"])
+
+    def test_format_report_puts_the_line_last(self):
+        plain = m.format_report(_build())
+        text = m.format_report(_build(signal_rows=[_failure_row()]))
+        self.assertEqual(text, plain + "\n分析失败：近 7 天 1/1（100.0%）")
+
+
 class AuditContractDocstring(unittest.TestCase):
     """docstring 是给人读的契约：漏键、乱序都等于没有契约。"""
 
     def test_docstring_lists_every_key(self):
         doc = m.build_report.__doc__ or ""
-        for key in CONTRACT_KEYS + ["track"]:
+        ordered = CONTRACT_KEYS + ["track", "funnel", "failures"]
+        for key in ordered:
             self.assertIn(key, doc, f"build_report 的 docstring 漏了键 {key}")
 
         self.assertIn("Returns:", doc)
         tail = doc.split("Returns:", 1)[1]
-        positions = [tail.index(key) for key in CONTRACT_KEYS + ["track"]]
+        positions = [tail.index(key) for key in ordered]
         self.assertEqual(positions, sorted(positions),
-                         "Returns 段的键顺序与契约不一致（track 必须在最后）")
+                         "Returns 段的键顺序与契约不一致"
+                         "（track → funnel → failures 必须在最后）")
 
 
 if __name__ == "__main__":

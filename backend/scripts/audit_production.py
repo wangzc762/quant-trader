@@ -26,6 +26,10 @@
   影子计算或净值读取失败本身也算一条告警（``影子：计算失败（ExcType）`` /
   ``净值：读取失败（ExcType）``）—— 「这项没做成」不能静默成「这项没问题」。
   ``--no-shadow`` 可跳过影子计算（离线快跑），``--equity-days`` 调净值回看行数。
+- **看得见「分析器整月没干活」**：``signals`` 里的「分析异常」占位行单列一行
+  （``分析失败：近 7 天 N/M（x%）``，见 :func:`summarize_failures`）。只在这 N
+  天窗口里确实有失败行时才出现 —— 0 失败不写 0.0%，免得把「窗口里没有样本」
+  读成「分析一切正常」。
 
 退出码
 ------
@@ -40,7 +44,7 @@ import json
 import math
 import os
 import sys
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
 
 DEFAULT_MAX_POSITION_PCT = 0.20
@@ -97,6 +101,16 @@ FUNNEL_REJECT_LABELS = (
     ("资金不足", ("现金", "资金")),
     ("其它", ()),
 )
+
+#: 「分析失败」占位行的 ``reasoning`` 前缀。分析器没配好（端点没设、依赖没装）
+#: 时落库的不是一次决策，而是失败留痕：``action=持有``、``confidence=0.0``、
+#: ``reasoning="分析异常: …"``。任何按动作 / 置信度分组的统计只要把它当样本，
+#: 读数立刻失真 —— 128 条 0 置信度的「持有」足以把置信度分布填满。
+FAILURE_PREFIX = "分析异常"
+#: 分析失败率的默认回看窗口（自然日，含今天）。
+FAILURE_WINDOW_DAYS = 7
+#: 北京时间固定偏移（项目里不用 tzdata：容器不保证装得上，见 ``job_defs``）。
+SHANGHAI = timezone(timedelta(hours=8))
 
 
 # ── 基础数值工具（纯函数，不碰库）──────────────────────────────────────────
@@ -654,6 +668,139 @@ def summarize_funnel(rows, day: Any = None) -> dict | None:
     }
 
 
+# ── 公开 API：分析失败视图（signals 里的「分析异常」占位行）────────────────
+
+def _beijing_today() -> date:
+    """北京时间的「今天」（与 ``job_defs`` / ``track_job`` 同一口径）。
+
+    为什么不用 ``date.today()``：机器跑在 UTC 容器里时，北京时间 08:00 之前
+    ``date.today()`` 还是「昨天」，近 7 天窗口会整体偏一天 —— 周一的体检把
+    上周一算进窗口、把本周一漏掉。台账里的 ``created_at`` 写的是北京时间，
+    窗口右端必须用同一把尺。
+    """
+    return datetime.now(SHANGHAI).date()
+
+
+def _is_real_signal(row: Mapping) -> bool:
+    """``signals.mode`` 为 ``real`` / 空 / 缺键时算实盘行；``sim`` 等不算。
+
+    体检只回答「真金白银的建议可不可靠」：模拟盘的分析失败不影响这个判断，
+    混进来只会把分母做大、把失败率稀释掉。老行与手工补的行没有 ``mode``，
+    按 real 处理（``scripts/analysis_value.py`` 的 SQL 也是这个口径）。
+    """
+    mode = row.get("mode")
+    if mode is None:
+        return True
+    if isinstance(mode, str):
+        return mode.strip() in ("", "real")
+    return False
+
+
+def _is_failure_row(row: Any) -> bool:
+    """分析失败占位行：``reasoning`` 是字符串、且去前导空白后以「分析异常」开头。
+
+    只看 ``reasoning`` 前缀，不看 ``action`` / ``confidence``：成功分析也可能
+    给「持有 + 低置信度」，拿那些字段判失败会误伤真实决策。没有 ``reasoning``
+    （``None`` / 非字符串 / 行不是 Mapping）一律不算失败，也不抛。
+    """
+    if not isinstance(row, Mapping):
+        return False
+    reasoning = row.get("reasoning")
+    if not isinstance(reasoning, str):
+        return False
+    return reasoning.lstrip().startswith(FAILURE_PREFIX)
+
+
+def summarize_failures(rows, *, today: Any = None,
+                       window_days: int = FAILURE_WINDOW_DAYS) -> dict:
+    """信号台账里的「分析失败」占位行：窗口内失败数 / 占比 / 最近一天。
+
+    为什么单列一块：``signals`` 里有 ``action=持有``、``confidence=0.0``、
+    ``reasoning`` 以 :data:`FAILURE_PREFIX`（``分析异常``）开头的行 —— 分析器
+    没配好时写下的失败留痕，不是一次决策。2026-08 / 2026-09 两个月**双双
+    100% 失败**，490 条 real 里 128 条是这种行。按动作 / 置信度聚合时它们把
+    读数拉成「一直空仓、置信度很低」，体检里却完全看不见「分析器整月没干活」
+    这件事。
+
+    口径：
+
+    1. 失败行 = ``reasoning`` 是字符串，``lstrip()`` 后以 :data:`FAILURE_PREFIX`
+       开头（容忍前导空白）。非 Mapping / 没有 ``reasoning`` / 非字符串不算；
+    2. 窗口 = ``[today - window_days + 1, today]``（含首尾，自然日）。日期取
+       ``created_at`` 的**前 10 个字符**（``YYYY-MM-DD``，与漏斗同一口径）；
+       读不出合法日期的行既不进 ``total`` 也不进 ``failures`` —— 猜一个日期
+       比少算一行更糟；
+    3. ``total`` = 窗口内全部 **real** 行数（``mode`` 为 ``"real"`` / 空 /
+       缺键；``sim`` 不进来，见 :func:`_is_real_signal`）；
+    4. ``ratio`` = ``failures / total * 100``，百分数、保留 1 位小数。
+       ``total == 0`` 时是 ``None`` 而不是 ``0.0`` —— 0.0% 会被读成「一条都
+       没失败」，而真相是「窗口里没有样本」；
+    5. ``last_failure_day`` = 窗口内最近一次失败的日期字符串，没有则 ``None``
+       （不看窗口外的旧失败：那正是这一行要区分的东西）。
+
+    返回键序固定（``--json`` 里也是这个顺序，本身就是契约）::
+
+        {"window_days", "total", "failures", "ratio", "last_failure_day"}
+
+    参数:
+        rows: 信号行（``storage.list_signals`` 的输出或等价手写列表）。
+            ``None`` / 非序列按「一行都没读到」处理（``total=0``、
+            ``ratio=None``）；调用方据此不追加 ``failures`` 键。
+        today: ``date`` / ``datetime`` / ISO 字符串；缺省用**北京时间**的今天
+            （:func:`_beijing_today`）。``build_report`` 会显式传它自己的
+            ``today`` —— 口径锚点跟着体检走，不在这里另取一次「现在」。
+        window_days: 回看自然日数（含今天），默认 :data:`FAILURE_WINDOW_DAYS`。
+            读不懂 / 小于 1 时回落到默认值 —— 不把「参数传错了」静默变成
+            「窗口为空、零失败」。
+
+    异常:
+        不抛。脏行、脏 ``created_at``、脏 ``window_days`` 都只让某一行不算，
+        不让体检整体挂掉。
+    """
+    days = _as_int(window_days, default=FAILURE_WINDOW_DAYS)
+    if days < 1:
+        days = FAILURE_WINDOW_DAYS
+    end = _parse_date(today) or _beijing_today()
+    start = end - timedelta(days=days - 1)
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+
+    total = 0
+    failures = 0
+    last_failure: date | None = None
+    for row in items:
+        if not isinstance(row, Mapping) or not _is_real_signal(row):
+            continue
+        day = _parse_date(row.get("created_at"))
+        if day is None or day < start or day > end:
+            continue
+        total += 1
+        if _is_failure_row(row):
+            failures += 1
+            if last_failure is None or day > last_failure:
+                last_failure = day
+
+    ratio = None if total == 0 else round(failures * 100.0 / total, 1)
+    return {
+        "window_days": days,
+        "total": total,
+        "failures": failures,
+        "ratio": ratio,
+        "last_failure_day": last_failure.isoformat() if last_failure else None,
+    }
+
+
+def _failure_line_text(block: Mapping) -> str:
+    """把 :func:`summarize_failures` 的读数拼成报表那一行；``total == 0`` 空串。"""
+    total = _as_int(block.get("total"))
+    if total <= 0:
+        return ""
+    days = _as_int(block.get("window_days"), default=FAILURE_WINDOW_DAYS)
+    failures = _as_int(block.get("failures"))
+    ratio = _num(block.get("ratio"))
+    ratio_text = "0.0" if ratio is None else f"{ratio:.1f}"
+    return f"分析失败：近 {days} 天 {failures}/{total}（{ratio_text}%）"
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
@@ -671,8 +818,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         track: 推荐留痕总览（:func:`load_track_state` 的返回值）。给了才追加
             ``"track"`` 键；``None`` 时一个键都不加，既有输出逐字节不变。
         signal_rows: 信号台账行（:func:`load_signal_rows` 的返回值）。当天有
-            信号行才追加 ``"funnel"`` 键；``None`` / 空列表 / 当天没信号时
-            整块省略（不伪造 0）。
+            信号行才追加 ``"funnel"`` 键；近 :data:`FAILURE_WINDOW_DAYS` 天窗口
+            里确实有分析失败行才追加 ``"failures"`` 键。``None`` / 读不到时两
+            块都省略（不伪造 0）。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -691,6 +839,8 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         - ``"track"``：仅在 ``track`` 是 Mapping 时追加（留痕总览）。
         - ``"funnel"``：仅在当天读得到信号行时追加在**最末尾**（漏斗视图，
           见 :func:`summarize_funnel`）。
+        - ``"failures"``：仅在窗口内确实有分析失败行时追加在**最末尾**（失败率
+          视图 + 报表用的 ``line``，见 :func:`summarize_failures`）。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -758,6 +908,13 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     funnel = summarize_funnel(signal_rows, day=today_date)
     if funnel is not None:
         report["funnel"] = funnel
+    # 分析失败：窗口内**确实有失败行**才追加（位置在最末尾）。0 失败时整块
+    # 省略 —— 「没有失败」和「没读到台账」都不该伪造一行读数，既有夹具也因此
+    # 逐字节不变（与 track / funnel 同一条规矩）。
+    failure_block = summarize_failures(signal_rows, today=today_date)
+    if failure_block["failures"] > 0:
+        report["failures"] = dict(
+            failure_block, line=_failure_line_text(failure_block))
     return report
 
 
@@ -1306,6 +1463,24 @@ def funnel_line(report) -> str:
     return _clip_line(line)
 
 
+def failures_line(report) -> str:
+    """「分析失败」一行；``report`` 里没有 failures 视图时返回空串。
+
+    只读 ``report["failures"]["line"]``，不重新读台账 —— 文本报表与 ``--json``
+    因此天然同源。行文本由 :func:`summarize_failures` 的读数拼出::
+
+        分析失败：近 7 天 2/165（1.2%）
+
+    窗口里 0 条 real 行时 ``line`` 是空串；``build_report`` 也不会挂
+    ``failures`` 键。``line`` 缺失 / 非字符串同样整行不出现（不猜）。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("failures")
+    if not isinstance(block, Mapping):
+        return ""
+    return _clip_line(_text(block.get("line")) or "")
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1388,8 +1563,9 @@ def format_report(report: dict) -> str:
 
     ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
     ``report["funnel"]`` 是映射时紧跟其后补一行「漏斗」；``report["track"]`` 是
-    映射时再补一行「推荐留痕」。这三项缺失 / None / 类型不对时，整份输出
-    逐字节不变。
+    映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
+    在**最后一行之后**补一行「分析失败」。这几项缺失 / None / 类型不对时，整份
+    输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1417,6 +1593,8 @@ def format_report(report: dict) -> str:
     track_text = track_line(data)
     # 信号漏斗：只读 ``report["funnel"]``（当天没信号时整块缺席 → 整行不出现）。
     funnel_text = funnel_line(data)
+    # 分析失败：只读 ``report["failures"]["line"]``（窗口里没失败行时整行不出现）。
+    failure_text = failures_line(data)
 
     lines = [
         _HEADER,
@@ -1475,6 +1653,11 @@ def format_report(report: dict) -> str:
             f"{_fmt_int(row.get('executable_now')):>4}  "
             f"{_fmt_int(row.get('executable_affordability_only')):>6}  "
             f"{_fmt_int(row.get('executable_defense_etf')):>8}")
+
+    # 分析失败是「这台机器最近有没有在分析」的旁注：放在**最后一行之后**，
+    # 不插进上面按天 / 按块的读数中间（那里每一行都属于同一天的快照）。
+    if failure_text:
+        lines.append(failure_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
