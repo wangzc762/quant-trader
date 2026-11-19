@@ -13,21 +13,57 @@
 期望值一律用 `_ts(epoch)` 现算，不写死 `"2026-11-18T12:00:00"` 之类的字面量 ——
 `time.localtime` 依赖本机时区，写死字面量会让测试在别的时区挂掉。
 
-覆盖范围见 `RuntimeBuild*Test` 三个类：启动时间读取、文件扫描、陈旧判定与
-`build_status` 汇总。
+覆盖范围见 `RuntimeBuild*Test` 四个类：启动时间读取、文件扫描、陈旧判定与
+`build_status` 汇总，以及「job_defs 惰性 import 的脚本必须进 DEFAULT_TRACKED」
+守卫（`RuntimeBuildTrackedScriptsTest`）。
 """
 import os
+import re
 import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
 from backend.engine import runtime_build as rb
 
+#: 仓库根：守卫用例要读**真实**的 job_defs.py，不能依赖跑测试时的当前目录。
+REPO_ROOT = Path(__file__).resolve().parents[2]
+JOB_DEFS_SOURCE = REPO_ROOT / "backend" / "job_defs.py"
+
 # 固定基准时刻（2023-11-14T22:13:20Z 附近）：只在同一台机器内做相对比较，
 # 具体是几号不重要，重要的是所有用例都用它加减秒数，可读且稳定。
 BASE = 1_700_000_000
+
+#: job_defs.py 里惰性 import 脚本的两种写法：
+#:     from backend.scripts import shadow_benchmark as sb
+#:     from backend.scripts.audit_production import (
+#:         load_account_state, ...)
+#: 括号体可以换行，所以第二组用 ``\([^)]*\)`` 整体吃掉；只认 ``from`` 形式，
+#: 与任务声明的扫描口径一致。
+_LAZY_SCRIPT_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+backend\.scripts(?:\.([A-Za-z_][A-Za-z0-9_]*))?"
+    r"[ \t]+import[ \t]+(\([^)]*\)|[^\n]+)",
+    re.MULTILINE,
+)
+
+
+def _lazy_script_imports(source: str) -> set[str]:
+    """返回源码里所有 ``backend.scripts`` 惰性 import 的模块名（去重）。"""
+    names: set[str] = set()
+    for match in _LAZY_SCRIPT_IMPORT_RE.finditer(source):
+        module = match.group(1)
+        if module:
+            names.add(module)
+            continue
+        body = match.group(2).strip().strip("()")
+        for part in body.split(","):
+            # 别名（`x as y`）只取真实模块名；`*` 不是具体脚本，忽略
+            name = re.split(r"\s+as\s+", part.strip())[0].strip()
+            if name and name != "*":
+                names.add(name)
+    return names
 
 
 def _ts(epoch: float) -> str:
@@ -292,6 +328,62 @@ class RuntimeBuildStatusTest(unittest.TestCase):
         self.assertEqual(status["stale"], [])
         # 一个文件都没扫到、但启动时间已知：没有发现陈旧，按 API 约定为 True
         self.assertTrue(status["up_to_date"])
+
+class RuntimeBuildTrackedScriptsTest(unittest.TestCase):
+    """守卫：job_defs 惰性 import 的脚本必须逐个进 DEFAULT_TRACKED。
+
+    为什么必须测：`backend/job_defs.py` 在函数体内 `from backend.scripts import ...`，
+    这些模块只在**任务真正跑起来的那一次**才会被 import。运行中的进程不会因为
+    脚本文件变了就重新加载，而 `backend/engine` 这个目录项覆盖不到
+    `backend/scripts/*` —— 漏登记的后果是 `restart_check` 在跑旧脚本时报「ok」。
+    所以清单不能手抄在测试里（会和源码一起忘），而是每次扫源码现算。
+    """
+
+    def test_scan_handles_both_import_forms(self):
+        # 先证明扫描器本身没坏：别名、括号换行、纯 import 都要按预期处理
+        source = (
+            "from backend.scripts import shadow_benchmark as sb\n"
+            "from backend.scripts.audit_production import (\n"
+            "    load_account_state, load_screening_docs)\n"
+            "from backend.scripts import news_quality_report\n"
+            "import backend.scripts.unused_by_any_job\n"
+        )
+        self.assertEqual(
+            _lazy_script_imports(source),
+            {"shadow_benchmark", "audit_production", "news_quality_report"})
+
+    def test_every_lazily_imported_script_is_tracked(self):
+        modules = _lazy_script_imports(JOB_DEFS_SOURCE.read_text(encoding="utf-8"))
+        # 空集合往往意味着正则被改坏了（或文件搬走了），不能让它静默通过
+        self.assertTrue(modules, f"从 {JOB_DEFS_SOURCE} 扫不到任何 backend.scripts import")
+        missing = sorted(name for name in modules
+                         if f"backend/scripts/{name}.py" not in rb.DEFAULT_TRACKED)
+        self.assertEqual(
+            missing, [],
+            f"job_defs 惰性 import 了但 DEFAULT_TRACKED 没登记：{missing}")
+
+    def test_scanned_scripts_exist_on_disk(self):
+        # 扫出来的名字必须对得上真实文件，否则 tracked 里加的是死路径
+        for name in sorted(_lazy_script_imports(
+                JOB_DEFS_SOURCE.read_text(encoding="utf-8"))):
+            path = REPO_ROOT / "backend" / "scripts" / f"{name}.py"
+            self.assertTrue(path.is_file(), f"job_defs 引用了不存在的脚本：{path}")
+
+    def test_tracked_file_entries_scan_with_repo_root(self):
+        # 路径相对仓库根（与生产 restart_check 的 root 一致）；给绝对路径扫描，
+        # 断言 5 个显式文件都真实存在且归一出来的键与常量里写的一字不差
+        tracked_files = [p for p in rb.DEFAULT_TRACKED if p.endswith(".py")]
+        self.assertIn("backend/scripts/audit_production.py", tracked_files)
+        self.assertIn("backend/scripts/news_quality_report.py", tracked_files)
+        self.assertIn("backend/scripts/shadow_benchmark.py", tracked_files)
+        files = rb.file_mtimes([str(REPO_ROOT / p) for p in tracked_files],
+                               root=str(REPO_ROOT))
+        self.assertEqual(sorted(files), sorted(tracked_files))
+
+    def test_scripts_directory_is_not_tracked_wholesale(self):
+        # 整目录会跟踪到没有任何任务 import 的脚本，改了就误报「需要重启」
+        self.assertNotIn("backend/scripts", rb.DEFAULT_TRACKED)
+        self.assertNotIn("backend/scripts/", rb.DEFAULT_TRACKED)
 
 
 if __name__ == "__main__":

@@ -41,9 +41,21 @@ from datetime import datetime
 # 统一的时间字符串格式：定宽零填充，字符串序 == 时间序
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
-# 默认跟踪范围：调度器入口、任务表、以及整个 engine 包（递归展开 *.py）。
-# 刻意不用 "."：仓库根下还有 frontend/node_modules 之类几十万文件的目录。
-DEFAULT_TRACKED = ("backend/scheduler.py", "backend/job_defs.py", "backend/engine")
+# 默认跟踪范围：调度器入口、任务表、job_defs 函数内惰性 import 的脚本、以及
+# 整个 engine 包（递归展开 *.py）。脚本必须逐个点名：backend/engine 覆盖不到
+# backend/scripts，而整目录又会把「没有任何任务 import 的脚本」也算进来，
+# 那些改了并不需要重启。刻意不用 "."：仓库根下还有 frontend/node_modules
+# 之类几十万文件的目录。
+DEFAULT_TRACKED = (
+    "backend/scheduler.py",
+    "backend/job_defs.py",
+    # 与 backend/job_defs.py 里的惰性 import 一一对应，由
+    # tests/test_runtime_build.py::RuntimeBuildTrackedScriptsTest 守着。
+    "backend/scripts/audit_production.py",
+    "backend/scripts/news_quality_report.py",
+    "backend/scripts/shadow_benchmark.py",
+    "backend/engine",
+)
 
 # 单次扫描的文件数上限。engine 包目前 ~50 个模块，2000 是给「误传了仓库根」
 # 兜底用的：宁可少报，也不要把一次状态查询变成几十万次 stat。

@@ -5115,7 +5115,14 @@ class AnalysisValueContextReportTest(unittest.TestCase):
         )
         self.assertEqual(payload["rows"], 5)
         for bucket in buckets:
-            self.assertEqual(list(bucket), list(av.CONTEXT_KEYS))
+            # 两臂都有行时 给了 / 没给 多一个 composition（文本那段同判据）；
+            # 「未知」永远不带它。
+            if bucket["context"] in av.CONTEXT_COMPOSITION_ARMS:
+                self.assertEqual(list(bucket), list(av.CONTEXT_FULL_KEYS))
+                self.assertEqual(list(bucket["composition"]),
+                                 list(av.COMPOSITION_KEYS))
+            else:
+                self.assertEqual(list(bucket), list(av.CONTEXT_KEYS))
             self.assertEqual(len(bucket["horizons"]), 1)
             for section in bucket["horizons"]:
                 self.assertEqual(list(section), list(av.CONTEXT_SECTION_KEYS))
@@ -5446,3 +5453,463 @@ class AnalysisValueContextLoaderTest(unittest.TestCase):
         self.assertIn(av.CONTEXT_TITLE, out)
         self.assertIn("未知=3", out)
         self.assertIn("（合计 3）", out)
+
+
+# ---------------------------------------------------------------------------
+# 两臂构成：给了 / 没给都至少 1 行时，文本多一段、JSON 每个 bucket 多一个
+# composition；只有一臂时两个出口都不出现。
+# ---------------------------------------------------------------------------
+
+def _composition_record(
+    day,
+    code,
+    action,
+    context=_NO_COLUMN,
+    *,
+    confidence=0.5,
+    price=_NO_COLUMN,
+    type_name=_NO_COLUMN,
+    score=_NO_COLUMN,
+):
+    """构成段用的信号行；价格 / 类型 / 分数都能整键缺省（模拟老库缺列）。"""
+    record = _record(day, code, action, confidence)
+    if context is not _NO_COLUMN:
+        record["market_context"] = context
+    if price is not _NO_COLUMN:
+        record["candidate_price"] = price
+    if type_name is not _NO_COLUMN:
+        record["candidate_type"] = type_name
+    if score is not _NO_COLUMN:
+        record["candidate_score"] = score
+    return record
+
+
+def _composition_signals():
+    """两臂都有：给了 3 行（10.00 / 11.20 买得起、12.00 买不起）、没给 2 行。"""
+    return [
+        _composition_record(
+            "2026-01-05", "A", "买入", 1,
+            price=10.0, type_name="etf_sector", score=0.6,
+        ),
+        _composition_record(
+            "2026-01-05", "B", "卖出", True,
+            price=12.0, type_name="stock", score=0.7,
+        ),
+        _composition_record(
+            "2026-01-06", "A", "持有", 1,
+            price=11.2, type_name="etf_sector", score=0.5,
+        ),
+        _composition_record(
+            "2026-01-06", "B", "卖出", 0,
+            price=20.0, type_name="etf_broad", score=0.4,
+        ),
+        _composition_record(
+            "2026-01-06", "A", "持有", 0, type_name="etf_strategy",
+        ),
+    ]
+
+
+class AnalysisValueCompositionReportTest(unittest.TestCase):
+    """两臂构成：出现条件、数值口径、脏值兜底、文本形状。"""
+
+    def test_two_arms_append_composition_in_json_and_text(self):
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            _composition_signals(), series_for, horizons=(1,),
+            by_context=True,
+        )
+        buckets = payload["contexts"]["buckets"]
+        self.assertEqual(
+            [bucket["context"] for bucket in buckets], ["给了", "没给"]
+        )
+        given, not_given = buckets
+        # 键序固定：bucket 内 context → n → horizons → composition。
+        self.assertEqual(list(given), list(av.CONTEXT_FULL_KEYS))
+        self.assertEqual(
+            given["composition"],
+            {
+                "rows": 3,
+                # 分母只算有价格的行：10.00 与 11.20 各 100 股 <= 1120 元。
+                "buyable_ratio": 66.7,
+                "types": {
+                    "etf_sector": 2,
+                    "etf_broad": 0,
+                    "etf_strategy": 0,
+                    "stock": 1,
+                    "unknown": 0,
+                },
+                # fmean([0.6, 0.7, 0.5]) = 0.6，保留 3 位。
+                "score_mean": 0.6,
+            },
+        )
+        self.assertEqual(
+            not_given["composition"],
+            {
+                "rows": 2,
+                # 20.00 一手 2000 元超预算 → 0.0%；缺价格那行不进分母。
+                "buyable_ratio": 0.0,
+                "types": {
+                    "etf_sector": 0,
+                    "etf_broad": 1,
+                    "etf_strategy": 1,
+                    "stock": 0,
+                    "unknown": 0,
+                },
+                "score_mean": 0.4,
+            },
+        )
+        lines = av.render_text(payload)
+        self.assertIn(av.CONTEXT_COMPOSITION_TITLE, lines)
+        # 构成段接在分组收益行之后，前面空一行（与其它段一致）。
+        self.assertEqual(
+            lines[lines.index(av.CONTEXT_COMPOSITION_TITLE) - 1], ""
+        )
+        text = "\n".join(lines)
+        self.assertIn(
+            "给了  3 行｜可买 66.7%｜类型 etf_sector 67% stock 33%"
+            "｜分数 0.600",
+            text,
+        )
+        self.assertIn(
+            "没给  2 行｜可买 0.0%｜类型 etf_broad 50% etf_strategy 50%"
+            "｜分数 0.400",
+            text,
+        )
+        # 类型按 TYPE_ORDER 顺序、0 个的类型不印。
+        self.assertLess(
+            text.index("给了  3 行"), text.index("没给  2 行")
+        )
+
+    def test_one_arm_omits_composition_everywhere(self):
+        signals = [
+            _composition_record(
+                "2026-01-05", "A", "买入", 1,
+                price=10.0, type_name="etf_sector", score=0.6,
+            ),
+            # 第二行落「未知」，于是只有「给了」一臂。
+            _composition_record(
+                "2026-01-06", "B", "卖出", None,
+                price=20.0, type_name="stock", score=0.4,
+            ),
+        ]
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            signals, series_for, horizons=(1,), by_context=True
+        )
+        buckets = payload["contexts"]["buckets"]
+        self.assertEqual(
+            [bucket["context"] for bucket in buckets], ["给了", "未知"]
+        )
+        for bucket in buckets:
+            self.assertNotIn("composition", bucket)
+            self.assertEqual(list(bucket), list(av.CONTEXT_KEYS))
+        lines = av.render_text(payload)
+        self.assertNotIn(av.CONTEXT_COMPOSITION_TITLE, lines)
+        text = "\n".join(lines)
+        # 原收益行照常。
+        self.assertIn("给了  观测 1 条（组内 1 行）", text)
+        self.assertIn("未知  观测 1 条（组内 1 行）", text)
+
+    def test_dirty_values_do_not_raise(self):
+        signals = [
+            _composition_record(
+                "2026-01-05", "A", "买入", 1,
+                price=-5.0, type_name="?", score=None,
+            ),
+            _composition_record(
+                "2026-01-05", "B", "卖出", True,
+                price="12.0", score="bad",
+            ),
+            _composition_record(
+                "2026-01-06", "A", "持有", 0,
+                price=0.0, type_name=None, score=float("nan"),
+            ),
+            _composition_record(
+                "2026-01-06", "B", "卖出", 0,
+                price=float("nan"), score=float("inf"),
+            ),
+        ]
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            signals, series_for, horizons=(1,), by_context=True
+        )
+        for bucket in payload["contexts"]["buckets"]:
+            composition = bucket["composition"]
+            self.assertEqual(list(composition), list(av.COMPOSITION_KEYS))
+            self.assertIsNone(composition["buyable_ratio"])
+            self.assertIsNone(composition["score_mean"])
+            # 类型全是脏值 / 缺失 → 全部归 unknown。
+            self.assertEqual(
+                composition["types"]["unknown"], composition["rows"]
+            )
+            self.assertEqual(composition["types"]["etf_sector"], 0)
+        text = "\n".join(av.render_text(payload))
+        self.assertEqual(text.count("可买 n/a"), 2)
+        self.assertEqual(text.count("分数 n/a"), 2)
+        self.assertIn("类型 unknown 100%", text)
+        # 脏值走 CLI + JSON 也不抛（null 可以正常序列化）。
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-context"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        decoded = json.loads(out)
+        self.assertIsNone(
+            decoded["contexts"]["buckets"][0]["composition"]["buyable_ratio"]
+        )
+
+    def test_buyable_ratio_matches_hand_calculation(self):
+        # 单标预算 1120 元、一手 100 股：10.00 / 11.20 买得起，
+        # 11.21 / 20.00 买不起；价格脏值 / ≤0 / 缺失不进分母。
+        composition = av.composition_of(
+            [
+                {"candidate_price": 10.0, "candidate_type": "etf_sector",
+                 "candidate_score": 0.6},
+                {"candidate_price": 11.2, "candidate_type": "etf_sector",
+                 "candidate_score": 0.7},
+                {"candidate_price": 11.21, "candidate_type": "stock",
+                 "candidate_score": 0.5},
+                {"candidate_price": 20.0, "candidate_type": "stock",
+                 "candidate_score": 0.4},
+                {"candidate_price": -1.0, "candidate_type": "etf_broad"},
+                {"candidate_price": "12.0"},
+                {},
+                # 非 Mapping 的脏行整行跳过（不抛、也不进 rows）。
+                "not-a-row",
+            ]
+        )
+        self.assertEqual(composition["rows"], 7)
+        # 分母 4（两个脏价格剔掉），买得起 2 → 50.0%。
+        self.assertEqual(composition["buyable_ratio"], 50.0)
+        self.assertEqual(
+            composition["types"],
+            {
+                "etf_sector": 2,
+                "etf_broad": 1,
+                "etf_strategy": 0,
+                "stock": 2,
+                "unknown": 2,
+            },
+        )
+        self.assertEqual(composition["score_mean"], 0.55)
+        # 边界就压在一手成本等于预算的那一分钱上（整数分判定）。
+        self.assertTrue(av._lot_affordable(11.2))
+        self.assertFalse(av._lot_affordable(11.21))
+        self.assertFalse(av._lot_affordable(0.0))
+        self.assertEqual(av.COMPOSITION_BUDGET, 1120.0)
+
+    def test_composition_text_folds_within_line_width(self):
+        rows = []
+        for context, total in ((1, 190), (0, 200)):
+            for index in range(total):
+                rows.append(
+                    _composition_record(
+                        "2026-01-05",
+                        "A" if index % 2 == 0 else "B",
+                        "买入" if index % 3 else "卖出",
+                        context,
+                        price=5.0 + index,
+                        type_name=av.TYPE_ORDER[
+                            index % len(av.TYPE_ORDER)
+                        ],
+                        score=0.5,
+                    )
+                )
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            rows, series_for, horizons=(1,), by_context=True
+        )
+        lines = av.render_text(payload)
+        self.assertIn(av.CONTEXT_COMPOSITION_TITLE, lines)
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+        block = av._context_block(payload)
+        self.assertLessEqual(
+            max(_display_width(line) for line in block), av.LINE_WIDTH
+        )
+        # 五种类型都出现时一行放不下，分数折到缩进 2 列的续行。
+        self.assertTrue(
+            any(
+                line.startswith("  分数 0.500")
+                for line in block
+            )
+        )
+
+
+class AnalysisValueCompositionJsonTest(unittest.TestCase):
+    """``--json`` 里的键序：composition 在 bucket 内，contexts 仍是最后顶层键。"""
+
+    def test_composition_key_order(self):
+        signals = _composition_signals()
+        _, _, series_for = _source_market()
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-type", "--by-context"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["types", "contexts"]
+        )
+        self.assertEqual(list(payload["contexts"]), list(av.CONTEXTS_KEYS))
+        buckets = payload["contexts"]["buckets"]
+        self.assertEqual(
+            [bucket["context"] for bucket in buckets], ["给了", "没给"]
+        )
+        for bucket in buckets:
+            self.assertEqual(list(bucket), list(av.CONTEXT_FULL_KEYS))
+            self.assertEqual(
+                list(bucket["composition"]), list(av.COMPOSITION_KEYS)
+            )
+            self.assertEqual(
+                list(bucket["composition"]["types"]), list(av.TYPE_ORDER)
+            )
+        self.assertEqual(list(payload)[-1], "contexts")
+
+
+class AnalysisValueCompositionBaselineTest(unittest.TestCase):
+    """不传 ``--by-context`` 时 rc / stdout / stderr 与 HEAD 那一版逐字节相同。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.head = _load_rev_module("HEAD", "analysis_value_composition_head")
+
+    def _capture(self, module, argv, signals):
+        _, _, series_for = _source_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_flag_off_matches_head_byte_for_byte(self):
+        signals = _context_signals()
+        # 与既有 CLI 对照测试同理：先热身，避免 import 顺序带来的 stderr 差异。
+        self._capture(av, ["--horizons", "1", "--by-regime"], signals)
+        for argv in (
+            ["--horizons", "1"],
+            ["--json", "--horizons", "1"],
+            ["--horizons", "5", "--action", "卖出"],
+            ["--json", "--horizons", "1", "--by-type", "--by-risk"],
+            [
+                "--horizons",
+                "1",
+                "--by-kind",
+                "--stability",
+                "--by-source",
+                "--by-raw-action",
+                "--by-regime",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._capture(av, argv, signals),
+                    self._capture(self.head, argv, signals),
+                )
+
+    def test_one_arm_by_context_matches_head_byte_for_byte(self):
+        # 只有一臂：原收益行与 HEAD 完全一致，构成段不出现。
+        signals = [
+            _composition_record("2026-01-05", "A", "买入", 1, price=10.0),
+            _composition_record(
+                "2026-01-06", "B", "卖出", None, price=20.0
+            ),
+        ]
+        for argv in (
+            ["--horizons", "1", "--by-context"],
+            ["--json", "--horizons", "1", "--by-context"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._capture(av, argv, signals),
+                    self._capture(self.head, argv, signals),
+                )
+
+    def test_two_arms_text_is_head_output_plus_composition(self):
+        # 两臂：既有行（收益行 / 计数行）一字不改，只在末尾追加构成段。
+        signals = _composition_signals()
+        argv = ["--horizons", "1", "--by-context"]
+        old = self._capture(self.head, argv, signals)[1]
+        new = self._capture(av, argv, signals)[1]
+        self.assertTrue(new.startswith(old))
+        suffix = new[len(old):]
+        self.assertIn(av.CONTEXT_COMPOSITION_TITLE, suffix)
+        self.assertIn("给了  3 行", suffix)
+        self.assertIn("没给  2 行", suffix)
+
+
+class AnalysisValueCompositionLoaderTest(unittest.TestCase):
+    """``signals.candidate_price``：有列就随行读出、进构成；缺列时写 n/a。"""
+
+    def _db(self, path, rows):
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+            "created_at TEXT, analysis_kind TEXT, decision_source TEXT, "
+            "raw_action TEXT, reasoning TEXT, candidate_score REAL, "
+            "candidate_type TEXT, candidate_price REAL, passed_risk INTEGER, "
+            "reject_reason TEXT, market_context INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO signals (stock_code, action, confidence, mode, "
+            "created_at, candidate_score, candidate_type, candidate_price, "
+            "market_context) VALUES (?, ?, ?, 'real', ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def _rows(self):
+        return [
+            ("000001", "买入", 0.8, "2026-01-05 09:00:00", 0.6,
+             "etf_sector", 10.0, 1),
+            ("000002", "卖出", 0.3, "2026-01-05 09:05:00", 0.4,
+             "stock", 20.0, 0),
+        ]
+
+    def test_load_signals_reads_candidate_price_into_composition(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, self._rows())
+            loaded = av.load_signals(db_path=path)
+        self.assertEqual(
+            [raw["candidate_price"] for raw in loaded], [10.0, 20.0]
+        )
+        payload = av.analyse(
+            loaded, lambda code: None, horizons=(1,), by_context=True
+        )
+        given, not_given = payload["contexts"]["buckets"]
+        # 10.00 一手 1000 元 <= 1120 买得起；20.00 一手 2000 元买不起。
+        self.assertEqual(given["composition"]["buyable_ratio"], 100.0)
+        self.assertEqual(given["composition"]["score_mean"], 0.6)
+        self.assertEqual(not_given["composition"]["buyable_ratio"], 0.0)
+        self.assertEqual(not_given["composition"]["score_mean"], 0.4)
+
+    def test_old_database_without_price_column_writes_na(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, self._rows())
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE signals DROP COLUMN candidate_price")
+            conn.commit()
+            conn.close()
+            loaded = av.load_signals(db_path=path)
+            self.assertNotIn("candidate_price", loaded[0])
+        payload = av.analyse(
+            loaded, lambda code: None, horizons=(1,), by_context=True
+        )
+        for bucket in payload["contexts"]["buckets"]:
+            self.assertIsNone(bucket["composition"]["buyable_ratio"])
+        text = "\n".join(av.render_text(payload))
+        self.assertEqual(text.count("可买 n/a"), 2)
+        # 类型 / 分数不受缺价格列影响。
+        self.assertIn("类型 etf_sector 100%", text)
+        self.assertIn("分数 0.600", text)

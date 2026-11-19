@@ -173,13 +173,27 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 * 文本块放在 ``--by-type`` 之后：第一行形如
   ``上下文行数：给了=3  没给=1  未知=2（合计 6）``（三组都列，含 0）；每组
   一行各周期均值 / 胜率，某个周期没有有效观测时写 ``{h} 日 无观测``。行格式
-  与 ``_type_block`` 完全一致 —— 这一维和 ``--by-type`` 一样只出「行数 + 各
-  horizon 均值 / 胜率」，不算分数分布（分数已由 ``--by-source`` /
-  ``--by-raw-action`` / ``--by-regime`` 承担；``type_report`` 不带分数，这里也
-  不带，保持同构）。
+  与 ``_type_block`` 完全一致 —— 这一维只出「行数 + 各 horizon 均值 / 胜率」，
+  不算分数分布（分数分布已由 ``--by-source`` / ``--by-raw-action`` /
+  ``--by-regime`` 承担）。
+* 「两臂构成」诊断：**只在「给了」「没给」两臂都有行时**出现（只有一臂、或
+  全部落「未知」时整段省略 —— 没有第二臂就没有「失衡」可看）。在组行之后
+  追加两行，形如
+  ``给了  218 行｜可买 52.7%｜类型 etf_sector 48% stock 41%｜分数 0.649``，
+  用来核对 A/B 两组是不是同一批货色：构成差太远时，两臂的收益差不能当
+  「档位注入」的因果。可买比例 = 组内**有价格**的行里一手（100 股）买得起
+  的占比，单标预算 1120 元（5600 × 0.2，与 ``capital_scan`` 同口径），价格
+  取 ``signals.candidate_price``；一行价格都没有时写 ``可买 n/a``。类型按
+  ``etf_sector`` → ``etf_broad`` → ``etf_strategy`` → ``stock`` →
+  ``unknown`` 固定顺序、0 个的类型不印；分数均值取 ``candidate_score``
+  的真实数值（全缺写 ``n/a``），保留 3 位小数。整行超过 100 显示列时按
+  ``｜`` 折行，续行缩进 2 列。
 * JSON 的 ``contexts`` 键**追加在 ``types`` 之后**（整个 payload 的最后一个
   键）；与 ``--action`` 同用时 ``action`` / ``risks`` / ``types`` 都排在
-  ``contexts`` 之前。buckets 每项 ``context`` / ``n`` / ``horizons``。
+  ``contexts`` 之前。buckets 每项 ``context`` / ``n`` / ``horizons``；两臂
+  都有行时「给了」「没给」两项再各多一个 ``composition`` 键（``rows`` /
+  ``buyable_ratio`` / ``types`` / ``score_mean``）。「未知」不算臂，不带这个
+  键。
 
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
@@ -454,8 +468,9 @@ TYPE_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
 # 0 / False=没给；NULL、缺列或其它任何取值一律「未知」。组顺序固定（给了 →
 # 没给 → 未知），空组不出现，各组行数之和恒等于 rows。整块与 --by-type 同构：
 # 缺列不是错误，contexts 照常出现、全部落「未知」（设计选择，与 types 一致；
-# 这点和 --by-risk 缺列即整块省略不同）。也只出「行数 + 各 horizon 均值 /
-# 胜率」，不算分数分布 —— type_report 不带分数，这里保持一致。
+# 这点和 --by-risk 缺列即整块省略不同）。收益行只出「行数 + 各 horizon 均值 /
+# 胜率」，不算分数分布 —— type_report 不带分数，这里保持同构。额外的一段
+# 「两臂构成」只在给了 / 没给两臂**都有行**时出现（见 COMPOSITION_*）。
 CONTEXT_GIVEN = "给了"
 CONTEXT_NOT_GIVEN = "没给"
 CONTEXT_UNKNOWN = "未知"
@@ -469,6 +484,25 @@ CONTEXT_NOTE = (
 CONTEXTS_KEYS = ("buckets", "note")
 CONTEXT_KEYS = ("context", "n", "horizons")
 CONTEXT_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
+
+# 「两臂构成」诊断（给 --by-context 看的 A/B 失衡检查）。两臂 = 给了 / 没给；
+# 只有两臂**都**有行时才落键与打印 —— 只有一臂时「两臂是否失衡」根本无从谈
+# 起，硬印一行反而误导。口径与 capital_scan 的默认参数对齐：本金 5600 元 ×
+# 单标上限 20% = 单标可动用 1120 元，一手 = 100 股，所以单价 ≤ 11.2 元算
+# 「一手可买」。判定走整数分（112000 分），避免 11.2 * 100 的浮点边界翻脸。
+CONTEXT_COMPOSITION_TITLE = "两臂构成（用于检查分组是否失衡）"
+CONTEXT_COMPOSITION_ARMS = (CONTEXT_GIVEN, CONTEXT_NOT_GIVEN)
+COMPOSITION_CAPITAL = 5600.0
+COMPOSITION_POSITION_PCT = 0.2
+COMPOSITION_LOT_SIZE = 100
+COMPOSITION_BUDGET_CENTS = int(
+    round(COMPOSITION_CAPITAL * COMPOSITION_POSITION_PCT * 100)
+)
+COMPOSITION_BUDGET = COMPOSITION_BUDGET_CENTS / 100.0
+COMPOSITION_RATIO_DIGITS = 1
+COMPOSITION_SCORE_DIGITS = 3
+COMPOSITION_KEYS = ("rows", "buyable_ratio", "types", "score_mean")
+CONTEXT_FULL_KEYS = CONTEXT_KEYS + ("composition",)
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -1035,6 +1069,24 @@ def normalise_score(value) -> float | None:
         return None
     number = float(value)
     if not math.isfinite(number):
+        return None
+    return number
+
+
+def normalise_price(value) -> float | None:
+    """把 ``signals.candidate_price`` 收成正的有限浮点；不合格返回 ``None``。
+
+    与 ``capital_scan.candidate_price`` 同口径：只认真正的 ``int`` / ``float``
+    （``bool`` 排除 —— ``True`` 不是 1 元），且必须 ``> 0`` 且有限。``None`` /
+    字符串 / ``0`` / 负数 / NaN / ±inf 一律算「没有价格」：构成段把这类行排除
+    出可买比例的分母，而不是当成 0 元「免费买得起」。
+    """
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
         return None
     return number
 
@@ -1692,6 +1744,71 @@ def type_report(
     return {"buckets": buckets, "note": TYPE_NOTE}
 
 
+def _lot_affordable(price: float) -> bool:
+    """一手（``COMPOSITION_LOT_SIZE`` 股）买不买得起单标预算（整数分判定）。"""
+    cents = int(round(price * 100))
+    if cents <= 0:
+        return False
+    return cents * COMPOSITION_LOT_SIZE <= COMPOSITION_BUDGET_CENTS
+
+
+def composition_of(rows) -> dict:
+    """一组信号行的「构成」：行数 / 一手可买比例 / 类型分布 / 分数均值。
+
+    ``--by-context`` 的「两臂构成」段与 ``contexts.buckets[*].composition``
+    都用这一个函数。行里一般已经有 ``analyse`` 打好的 ``price`` / ``type`` /
+    ``score`` 标记；直接拿 ``load_signals`` 的原始行调用时，这里按
+    ``candidate_price`` / ``candidate_type`` / ``candidate_score`` 现归一
+    （与 ``context_groups`` 就地补标记同一套路），脏值不抛异常。口径：
+
+    * ``rows``：组内可读的信号行数（不看 K 线；非 Mapping 的脏行跳过），与
+      bucket 的 ``n`` 相同；
+    * ``buyable_ratio``：**有价格**的行里一手（100 股）买得起的占比（%，一位
+      小数，``COMPOSITION_RATIO_DIGITS``）。分母只算价格可用的行 —— 缺价格的
+      行无从判断，算进分母只会把比例压低成假的失衡；一行价格都没有时记
+      ``None``（JSON 里是 ``null``，文本印 ``可买 n/a``）。判定用整数分，见
+      ``_lot_affordable``；
+    * ``types``：五个类型键**总是**都在（顺序 = ``TYPE_ORDER``，含 0；文本那
+      一段才省略 0 个的类型），各键之和等于 ``rows``；
+    * ``score_mean``：组内 ``candidate_score`` 的均值（只认真实有限数值，缺 /
+      字符串 / NaN 跳过），保留 ``COMPOSITION_SCORE_DIGITS`` 位小数；一条都
+      没有时 ``None``。用 ``fmean``（不加偏样本修正），与 ``summarise`` 同口径。
+    """
+    items = [row for row in rows if isinstance(row, Mapping)]
+    counts = {name: 0 for name in TYPE_ORDER}
+    priced = 0
+    affordable = 0
+    scores: list[float] = []
+    for row in items:
+        if isinstance(row, dict) and "type" not in row:
+            # 与 context_groups 一样就地补标记：原始行直接进来时也认类型。
+            row["type"] = normalise_type(row.get("candidate_type"))
+        counts[type_of(row)] += 1
+        price = normalise_price(row.get("price"))
+        if price is None:
+            price = normalise_price(row.get("candidate_price"))
+        if price is not None:
+            priced += 1
+            if _lot_affordable(price):
+                affordable += 1
+        score = normalise_score(row.get("score"))
+        if score is None:
+            score = normalise_score(row.get("candidate_score"))
+        if score is not None:
+            scores.append(score)
+    ratio = None
+    if priced:
+        ratio = round(affordable / priced * 100.0, COMPOSITION_RATIO_DIGITS)
+    return {
+        "rows": len(items),
+        "buyable_ratio": ratio,
+        "types": counts,
+        "score_mean": (
+            round(fmean(scores), COMPOSITION_SCORE_DIGITS) if scores else None
+        ),
+    }
+
+
 def context_report(
     records,
     items_by_horizon: dict[int, list[dict]],
@@ -1706,13 +1823,24 @@ def context_report(
     它）。组顺序固定为 给了 → 没给 → 未知，空组不出现；缺列 / 整列 NULL 时
     全部归「未知」，不报错（``contexts`` 块照常出现，与 ``types`` 一致）。
 
-    与 ``type_report`` 一样**不带**分数分布：分数已由 ``--by-source`` /
+    与 ``type_report`` 一样**不带**分数分布表：分数分布已由 ``--by-source`` /
     ``--by-raw-action`` / ``--by-regime`` 承担，这里保持同构（keys 固定为
     ``buckets`` / ``note``，bucket 固定为 ``context`` / ``n`` / ``horizons``）。
+
+    唯一额外的是「两臂构成」：给了 / 没给**都**至少 1 行时，这两个 bucket 各
+    多一个 ``composition`` 键（``COMPOSITION_KEYS`` 顺序，见
+    ``composition_of``），文本那一段也只在同一个条件下打印；只有一臂时两个
+    出口都不出现它 —— 文本与 JSON 的判据必须一致，否则消费方会按错的假设
+    解析。
     """
     items = list(records)
+    groups = context_groups(items)
+    two_arms = all(
+        any(name == arm and subset for name, subset in groups)
+        for arm in CONTEXT_COMPOSITION_ARMS
+    )
     buckets: list[dict] = []
-    for name, subset in context_groups(items):
+    for name, subset in groups:
         sections: list[dict] = []
         for horizon in horizons:
             horizon_items = [
@@ -1728,9 +1856,10 @@ def context_report(
                     ),
                 }
             )
-        buckets.append(
-            {"context": name, "n": len(subset), "horizons": sections}
-        )
+        bucket = {"context": name, "n": len(subset), "horizons": sections}
+        if two_arms and name in CONTEXT_COMPOSITION_ARMS:
+            bucket["composition"] = composition_of(subset)
+        buckets.append(bucket)
     return {"buckets": buckets, "note": CONTEXT_NOTE}
 
 
@@ -1855,9 +1984,15 @@ def analyse(
             record["type"] = normalise_type(raw.get("candidate_type"))
     if by_context:
         # 与 type 一样每行都打：老库缺 market_context 列时 get() 给 None，
-        # 全部落「未知」，contexts 块照常出现。
+        # 全部落「未知」，contexts 块照常出现。构成段还要行级的价格 / 类型 /
+        # 分数，所以顺手一起打：`price` 归一成「正的有限浮点 or None」，
+        # `type` 已经由 --by-type 打过时不覆盖（同一个 normalise_type，同口径），
+        # 分数上面已无条件打过。
         for record, raw in zip(records, raw_rows):
             record["context"] = normalise_context(raw.get("market_context"))
+            record["price"] = normalise_price(raw.get("candidate_price"))
+            if "type" not in record:
+                record["type"] = normalise_type(raw.get("candidate_type"))
     if by_raw_action:
         for record, raw in zip(records, raw_rows):
             record["raw_action"] = normalise_raw_action(raw)
@@ -1978,15 +2113,16 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
     ``analysis_kind`` / ``decision_source`` / ``raw_action`` / ``reasoning`` /
-    ``candidate_score`` / ``candidate_type`` / ``passed_risk`` /
-    ``reject_reason`` / ``market_context`` 九列都可能还不存在（``raw_action``
-    是后补的模型原判列，历史库也没有 reasoning，``candidate_score`` /
-    ``candidate_type`` 是后补的候选列，``passed_risk`` / ``reject_reason`` 是
-    风控列，``market_context`` 是后补的「这次分析有没有把大盘档位交给模型」
-    三态列），所以先看 ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列
-    —— 缺列时历史行归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记
-    ``unknown`` / 行里没有风控键 / 上下文记「未知」，脚本照常可用（老库上
-    ``--by-context`` 不报错，全部落「未知」）。
+    ``candidate_score`` / ``candidate_type`` / ``candidate_price`` /
+    ``passed_risk`` / ``reject_reason`` / ``market_context`` 十列都可能还不存在
+    （``raw_action`` 是后补的模型原判列，历史库也没有 reasoning，
+    ``candidate_score`` / ``candidate_type`` / ``candidate_price`` 是后补的候选
+    列，``passed_risk`` / ``reject_reason`` 是风控列，``market_context`` 是
+    后补的「这次分析有没有把大盘档位交给模型」三态列），所以先看
+    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
+    归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记 ``unknown`` / 价格记缺
+    （构成段写「可买 n/a」）/ 行里没有风控键 / 上下文记「未知」，脚本照常
+    可用（老库上 ``--by-context`` 不报错，全部落「未知」）。
     """
     from backend import storage
 
@@ -2012,6 +2148,7 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             "reasoning",
             "candidate_score",
             "candidate_type",
+            "candidate_price",
             "passed_risk",
             "reject_reason",
             "market_context",
@@ -2546,14 +2683,74 @@ def _type_block(payload: dict) -> list[str]:
     return lines
 
 
+def _composition_arm_lines(name: str, composition: dict) -> list[str]:
+    """一条臂的构成行：``给了  218 行｜可买 52.7%｜类型 …｜分数 0.649``。
+
+    ``可买`` / ``分数`` 没有值时印 ``n/a``（不拖 ``%`` / 小数位）；类型按
+    ``TYPE_ORDER`` 顺序、0 个的类型不印（全部为 0 时印 ``类型 无``，正常数据
+    不会走到）。整行超过 ``LINE_WIDTH`` 时按 ``｜`` 折行、续行缩进 2 列 ——
+    直接 ``_clip`` 会把「分数」截掉，而那一截正是要看的东西。
+    """
+    head = "{}  {} 行".format(name, composition["rows"])
+    counts = composition["types"]
+    total = composition["rows"] or sum(counts.values())
+    pieces = [
+        "{} {}%".format(
+            type_name, int(round(counts[type_name] * 100.0 / total))
+        )
+        for type_name in TYPE_ORDER
+        if total and counts[type_name] > 0
+    ]
+    parts = [
+        "可买 {}".format(_rate(composition["buyable_ratio"])),
+        "类型 {}".format(" ".join(pieces) if pieces else "无"),
+        "分数 {}".format(
+            _plain(composition["score_mean"], COMPOSITION_SCORE_DIGITS)
+        ),
+    ]
+    lines: list[str] = []
+    current = head
+    for part in parts:
+        candidate = current + "｜" + part
+        if _display_width(candidate) <= LINE_WIDTH or current == head:
+            current = candidate
+            continue
+        lines.append(current)
+        current = "  " + part
+    lines.append(current)
+    return lines
+
+
+def _composition_lines(buckets) -> list[str]:
+    """「两臂构成」段：标题 + 给了 / 没给 各一行；只有一臂时整段不返回。
+
+    bucket 里没有 ``composition`` 键就整段省略 —— 这正是 ``context_report``
+    的落键条件（两臂都有行），所以文本不会印出 JSON 里没有的东西。
+    """
+    compositions = {
+        bucket["context"]: bucket["composition"]
+        for bucket in buckets
+        if "composition" in bucket
+    }
+    arms = [arm for arm in CONTEXT_COMPOSITION_ARMS if arm in compositions]
+    if len(arms) < len(CONTEXT_COMPOSITION_ARMS):
+        return []
+    lines = ["", CONTEXT_COMPOSITION_TITLE]
+    for arm in arms:
+        lines.extend(_composition_arm_lines(arm, compositions[arm]))
+    return lines
+
+
 def _context_block(payload: dict) -> list[str]:
-    """``--by-context`` 文本块：固定三组计数 + 每组各周期收益。
+    """``--by-context`` 文本块：固定三组计数 + 每组各周期收益 + 两臂构成。
 
     与 ``_type_block`` 同构：组行把 ``--horizons`` 的所有周期拼在一行
     （``1 日 … 5 日 …``），超宽由 ``_counts_line`` 折行；「观测 N 条」取第一
     个周期的有效观测数（该周期到期可算的条数），「组内 M 行」是该组的信号
     行数。空组不出现；计数行把三组（含 0）都列出来再加合计，方便核对各组之
     和等于 ``rows``。标题已写明缺列 / NULL 归「未知」，所以不再单独印 note。
+    末尾的「两臂构成」段只在给了 / 没给都有数据时出现（见
+    ``_composition_lines``），只有一臂时整份输出与加这段之前逐字节相同。
     """
     block = payload["contexts"]
     buckets = block["buckets"]
@@ -2589,6 +2786,7 @@ def _context_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+    lines.extend(_composition_lines(buckets))
     return lines
 
 
@@ -2822,7 +3020,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "追加按 signals.market_context（这次分析有没有把大盘档位交给模型）"
             "分组的条数 / 各周期均值与胜率，顺序固定为 给了、没给、未知；"
-            "NULL、缺列或其它取值归未知（老库缺列时整块仍是「未知」）"
+            "NULL、缺列或其它取值归未知（老库缺列时整块仍是「未知」）；"
+            "给了 / 没给都有数据时再附一段「两臂构成」（行数 / 一手可买比例 / "
+            "类型分布 / 分数均值）"
         ),
     )
     return parser
