@@ -78,6 +78,29 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   ``组名  样本不足（<20），不作结论``。提示按组只出现一次，不按周期重复——
   目的是拦住「n=3 也敢下结论」的读法。
 
+按模型原始判断分组（``--by-raw-action``，默认关闭）：
+
+* 分组键优先读 ``signals.raw_action`` 列 —— 规则改写**之前**模型给的动作；
+  NULL / 空串（历史行、刚补列）时按 ``reasoning`` 文本反推，组名带
+  ``(推断)``：含 ``［自动升级］`` 且含 ``原结论「持有」`` → ``持有(推断)``；
+  含 ``［自动降级］`` 且含 ``当前未持有该标的`` → ``卖出(推断)``；含
+  ``［自动降级］`` 且含 ``原结论「买入」`` → ``买入(推断)``；不含任何规则
+  标记的行原判就是最终 ``action``（``买入(推断)`` / ``持有(推断)`` /
+  ``卖出(推断)``，表示「没被改写过」）。带规则标记但对不上上述文案 →
+  ``unknown(推断)``；列里有值但认不出 → ``unknown``（不带后缀）。
+* 逐行判定，所以同一张表可以同时出现列口径组和 ``(推断)`` 组；列值为
+  NULL 的历史行不会因为新行有列值就变成 ``unknown``。
+* 组顺序固定：``买入`` → ``买入(推断)`` → ``持有`` → ``持有(推断)`` →
+  ``卖出`` → ``卖出(推断)`` → ``unknown`` → ``unknown(推断)``，空组不出现；
+  每组 ``n`` 是信号行数，各组之和恒等于 ``rows``。
+* 文本块放在 ``--by-source`` 之后，每行形如
+  ``买入(推断)  观测 2 条（组内 3 行）  5 日 +1.02% 胜率 33.3%``；分数
+  分布口径与 ``--by-source`` 相同（``candidate_score``，至少一组有有效分数
+  时才出现）。``--action`` 先过滤最终动作，再按原判分组。
+* JSON 的 ``raw_actions`` 键追加在 ``sources`` 之后、``action`` 之前，结构
+  与 ``sources`` 对齐（``buckets`` / ``inferred`` / ``note``）；``inferred``
+  表示至少有一行是推断出来的。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -93,10 +116,11 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
-``--stability`` / ``--by-source`` 关闭时（默认）输出与旧版逐字节一致；打开时
-新增键 ``kinds`` / ``stability`` / ``sources`` **追加在既有键之后**（顺序固定
-为 ``kinds`` → ``stability`` → ``sources``），不改既有键序。``--action``
-同理只在过滤时把 ``action`` 追加在最后。
+``--stability`` / ``--by-source`` / ``--by-raw-action`` 关闭时（默认）输出与
+旧版逐字节一致；打开时新增键 ``kinds`` / ``stability`` / ``sources`` /
+``raw_actions`` **追加在既有键之后**（顺序固定为 ``kinds`` → ``stability``
+→ ``sources`` → ``raw_actions``），不改既有键序。``--action`` 同理只在过滤
+时把 ``action`` 追加在最后。
 """
 from __future__ import annotations
 
@@ -124,6 +148,7 @@ from backend.engine.factor_ic import _spearman  # noqa: E402
 from backend.engine.recommendation_track import (  # noqa: E402
     LINE_WIDTH,
     _clip,
+    _display_width,
     _fetch_series,
     _iso_day,
     _num,
@@ -231,6 +256,38 @@ SOURCES_FULL_KEYS = SOURCES_KEYS + ("small_sample_min",)
 SOURCE_SMALL_TEXT = f"样本不足（<{SMALL_SAMPLE_MIN}），不作结论"
 SOURCE_SMALL_MARK = "｜" + SOURCE_SMALL_TEXT
 SOURCE_SCORE_EMPTY = "分数 无可用值"
+
+# --by-raw-action：按模型**原判**分组。列口径直接读 signals.raw_action（规则
+# 改动作之前的值）；该列为 NULL / 空串时按 reasoning 反推（历史行没有新列，
+# 刚补列时也全是 NULL）。推断规则只认 signal_history 里两类固定文案，认不出
+# 就记 unknown，不猜。组顺序固定为 买入 → 持有 → 卖出 → unknown，同一动作
+# 内列口径在前、推断组在后；组名带 (推断) 的永远不会和列口径混在一起。
+RAW_ACTION_UNKNOWN = "unknown"
+RAW_ACTION_BASE_ORDER = ACTION_ORDER + (RAW_ACTION_UNKNOWN,)
+RAW_ACTION_INFERRED_SUFFIX = "(推断)"
+RAW_ACTION_UPGRADE_MARK = "［自动升级］"
+RAW_ACTION_DOWNGRADE_MARK = "［自动降级］"
+RAW_ACTION_UPGRADE_ORIGINAL = "原结论「持有」"
+RAW_ACTION_DOWNGRADE_UNHELD = "当前未持有该标的"
+RAW_ACTION_DOWNGRADE_ORIGINAL = "原结论「买入」"
+RAW_ACTION_ORDER = tuple(
+    name
+    for base in RAW_ACTION_BASE_ORDER
+    for name in (base, base + RAW_ACTION_INFERRED_SUFFIX)
+)
+RAW_ACTION_NOTE = (
+    "NULL 时按 reasoning 推断：升级→持有、降级未持有→卖出、"
+    "降级原判买入→买入；带 (推断) 为反推。"
+)
+RAW_ACTIONS_KEYS = ("buckets", "inferred", "note")
+RAW_ACTION_KEYS = ("raw_action", "n", "horizons")
+RAW_ACTION_SECTION_KEYS = ("horizon", "observations", "summary")
+RAW_ACTION_SUMMARY_KEYS = SOURCE_SUMMARY_KEYS
+RAW_ACTION_FULL_KEYS = RAW_ACTION_KEYS + ("score", "small_sample")
+RAW_ACTIONS_FULL_KEYS = RAW_ACTIONS_KEYS + ("small_sample_min",)
+RAW_ACTION_SCORE_EMPTY = SOURCE_SCORE_EMPTY
+RAW_ACTION_SMALL_TEXT = SOURCE_SMALL_TEXT
+RAW_ACTION_SMALL_MARK = SOURCE_SMALL_MARK
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -422,6 +479,104 @@ def source_groups(rows) -> list[tuple[str, list]]:
         grouped[normalise_source(row, infer=infer)].append(row)
     return [
         (name, grouped[name]) for name in SOURCE_ORDER if grouped[name]
+    ]
+
+
+def raw_action_value(row) -> str | None:
+    """行里 ``raw_action`` 列的归一值；缺字段 / NULL / 认不出 → ``None``。
+
+    只认 ``买入`` / ``持有`` / ``卖出`` 及英文别名（``canonical_action`` 同一
+    口径）；比较宽松是有意的 —— 列由本仓库写入，出现别名说明数据脏了，能收
+    就收，收不了再由调用方记 ``unknown``。
+    """
+    if not isinstance(row, Mapping) or "raw_action" not in row:
+        return None
+    return canonical_action(row.get("raw_action"))
+
+
+def raw_action_is_inferred(row) -> bool:
+    """这一行的原判是否只能靠 ``reasoning`` 推断（而不是从列里读出来）。
+
+    ``raw_action`` **字段整个不存在**（老库没补列）、值为 NULL、空串 / 空白串
+    时都是推断；列里只要有非空值（哪怕认不出，如 ``加仓``）就走列口径，记
+    ``unknown``，不再拿 reasoning 猜 —— 「列里写了但看不懂」和「列里没有」是
+    两回事，混在一起会掩盖数据问题。
+    """
+    if not isinstance(row, Mapping):
+        return True
+    if "raw_action" not in row:
+        return True
+    value = row.get("raw_action")
+    if value is None:
+        return True
+    if isinstance(value, str) and not value.strip():
+        return True
+    return False
+
+
+def infer_raw_action(row) -> str:
+    """从 ``reasoning`` 反推模型原判（``买入`` / ``持有`` / ``卖出`` /
+    ``unknown``）。
+
+    规则与生产文案（``backend/engine/signal_history.py``）逐字对应：
+
+    * ``［自动升级］`` + ``原结论「持有」`` → 模型原判``持有``（升成买入）；
+    * ``［自动降级］`` + ``当前未持有该标的`` → 模型原判``卖出``（降成持有）；
+    * ``［自动降级］`` + ``原结论「买入」`` → 模型原判``买入``（降成持有）；
+    * 没有任何规则标记 → 原判 = 最终 ``action``（说明这一行没被改写）；
+    * 有标记但对不上文案、或最终动作也认不出 → ``unknown``（不猜）。
+
+    只认全角方括号 ``［］``：半角 ``[自动升级]`` 是别的模块的日志，不是这里的
+    规则标记，出现时按「没有标记」处理。
+    """
+    if not isinstance(row, Mapping):
+        return RAW_ACTION_UNKNOWN
+    reasoning = row.get("reasoning")
+    text = reasoning if isinstance(reasoning, str) else ""
+    upgraded = RAW_ACTION_UPGRADE_MARK in text
+    downgraded = RAW_ACTION_DOWNGRADE_MARK in text
+    if upgraded and RAW_ACTION_UPGRADE_ORIGINAL in text:
+        return "持有"
+    if downgraded and RAW_ACTION_DOWNGRADE_UNHELD in text:
+        return "卖出"
+    if downgraded and RAW_ACTION_DOWNGRADE_ORIGINAL in text:
+        return "买入"
+    if upgraded or downgraded:
+        return RAW_ACTION_UNKNOWN
+    return canonical_action(row.get("action")) or RAW_ACTION_UNKNOWN
+
+
+def normalise_raw_action(row, *, infer: bool | None = None) -> str:
+    """把一行信号收成「模型原判」组名（固定取值见 ``RAW_ACTION_ORDER``）。
+
+    ``infer=None``（默认）逐行自动判断：``raw_action`` 缺字段 / NULL / 空串
+    才推断，其余走列口径。``infer=True`` 强制推断、``infer=False`` 强制读列
+    （读不到就 ``unknown``），主要给纯函数测试和特殊调用方用。
+
+    推断结果统一带 ``(推断)`` 后缀（含反推不出来的 ``unknown(推断)``）；列口径
+    认不出的值记 ``unknown``，两者不会混。非 Mapping 的行记 ``unknown``。
+    """
+    if not isinstance(row, Mapping):
+        return RAW_ACTION_UNKNOWN
+    if infer is None:
+        infer = raw_action_is_inferred(row)
+    if infer:
+        return infer_raw_action(row) + RAW_ACTION_INFERRED_SUFFIX
+    return raw_action_value(row) or RAW_ACTION_UNKNOWN
+
+
+def raw_action_groups(rows) -> list[tuple[str, list]]:
+    """按模型原判分组：``[(组名, 行), ...]``，固定顺序、空组不出现。
+
+    逐行判定（不是整表二选一），所以列口径组和 ``(推断)`` 组可以同时出现；
+    每行只会进一个组，各组行数之和恒等于输入行数。
+    """
+    items = list(rows)
+    grouped: dict[str, list] = {name: [] for name in RAW_ACTION_ORDER}
+    for row in items:
+        grouped[normalise_raw_action(row)].append(row)
+    return [
+        (name, grouped[name]) for name in RAW_ACTION_ORDER if grouped[name]
     ]
 
 
@@ -900,6 +1055,70 @@ def source_report(
     return report
 
 
+def raw_action_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+) -> dict:
+    """``--by-raw-action`` 的报告块：每组每 horizon 的观测数 / 汇总。
+
+    ``records`` 必须是 ``analyse`` 里已经打好 ``raw_action`` 标记的记录
+    （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该组的**信号
+    行数**（不看 K 线），各组之和等于 ``rows``。``inferred`` 表示至少有一行
+    是推断出来的（不是「整表都推断」：历史行和新行列值可以同表共存）。
+
+    分数分布与 ``small_sample`` 只在**至少一组有有效分数**时才追加，门控与
+    ``source_report`` 完全一致：缺 ``candidate_score`` 列时 ``score`` /
+    ``small_sample`` / ``small_sample_min`` 三个键都不出现。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    scored: dict[str, dict | None] = {}
+    for name in RAW_ACTION_ORDER:
+        subset = [record for record in items if record.get("raw_action") == name]
+        if not subset:
+            continue
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if item.get("raw_action") == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                }
+            )
+        buckets.append(
+            {"raw_action": name, "n": len(subset), "horizons": sections}
+        )
+        scored[name] = score_summary(subset)
+
+    has_scores = any(stats is not None for stats in scored.values())
+    if has_scores:
+        for bucket in buckets:
+            bucket["score"] = scored[bucket["raw_action"]]
+            bucket["small_sample"] = is_small_sample(bucket)
+
+    present = {record.get("raw_action") for record in items}
+    inferred = any(
+        isinstance(name, str) and name.endswith(RAW_ACTION_INFERRED_SUFFIX)
+        for name in present
+    )
+    report = {
+        "buckets": buckets,
+        "inferred": inferred,
+        "note": RAW_ACTION_NOTE,
+    }
+    if has_scores:
+        report["small_sample_min"] = SMALL_SAMPLE_MIN
+    return report
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -908,6 +1127,7 @@ def _empty_payload(
     by_kind: bool = False,
     stability: bool = False,
     by_source: bool = False,
+    by_raw_action: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -938,6 +1158,12 @@ def _empty_payload(
             "inferred": False,
             "note": SOURCE_NOTE,
         }
+    if by_raw_action:
+        payload["raw_actions"] = {
+            "buckets": [],
+            "inferred": False,
+            "note": RAW_ACTION_NOTE,
+        }
     if action:
         payload[PAYLOAD_ACTION_KEY] = action
     return payload
@@ -953,6 +1179,7 @@ def analyse(
     by_kind: bool = False,
     stability: bool = False,
     by_source: bool = False,
+    by_raw_action: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -960,9 +1187,9 @@ def analyse(
     带 ``.get("date")/.get("close")`` 的 DataFrame；异常或坏形状按「没有行情」
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
-    ``by_kind`` / ``stability`` / ``by_source`` 默认 ``False``：此时返回的键序
-    与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` 的
-    顺序追加到末尾。
+    ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` 默认
+    ``False``：此时返回的键序与旧版**完全一致**。打开后按 ``kinds`` →
+    ``stability`` → ``sources`` → ``raw_actions`` 的顺序追加到末尾。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -978,7 +1205,13 @@ def analyse(
         inferred = source_is_inferred(raw_rows)
         for record, raw in zip(records, raw_rows):
             record["source"] = normalise_source(raw, infer=inferred)
+    if by_source or by_raw_action:
+        # 分数行两边共用：只打开 --by-raw-action 时也要能读 candidate_score。
+        for record, raw in zip(records, raw_rows):
             record["score"] = normalise_score(raw.get("candidate_score"))
+    if by_raw_action:
+        for record, raw in zip(records, raw_rows):
+            record["raw_action"] = normalise_raw_action(raw)
 
     cache: dict[str, object] = {}
 
@@ -1036,6 +1269,12 @@ def analyse(
             parsed_horizons,
             bench is not None,
         )
+    if by_raw_action:
+        payload["raw_actions"] = raw_action_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+        )
     return payload
 
 
@@ -1049,11 +1288,11 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     不用 ``storage.get_conn()``：它会在首次连接时建表/补列（写操作），而这里
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
-    ``analysis_kind`` / ``decision_source`` / ``reasoning`` / ``candidate_score``
-    四列都可能还不存在（另一个 worker 正在加前两者，历史库也没有 reasoning，
-    ``candidate_score`` 是后补的分数列），所以先看 ``PRAGMA table_info``：有就
-    一起 SELECT，没有就少读一列 —— 缺列时历史行归一成 ``unknown`` / 回退推断 /
-    分数记缺，脚本照常可用。
+    ``analysis_kind`` / ``decision_source`` / ``raw_action`` / ``reasoning`` /
+    ``candidate_score`` 五列都可能还不存在（``raw_action`` 是后补的模型原判
+    列，历史库也没有 reasoning，``candidate_score`` 是后补的分数列），所以先看
+    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
+    归一成 ``unknown`` / 回退推断 / 分数记缺，脚本照常可用。
     """
     from backend import storage
 
@@ -1075,6 +1314,7 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
         for optional in (
             "analysis_kind",
             "decision_source",
+            "raw_action",
             "reasoning",
             "candidate_score",
         ):
@@ -1363,6 +1603,90 @@ def _source_block(payload: dict) -> list[str]:
     return lines
 
 
+def _counts_line(prefix: str, parts: list[str], suffix: str) -> list[str]:
+    """把 ``prefix + parts + suffix`` 折成不超过 ``LINE_WIDTH`` 显示列的行。
+
+    分组最多 8 个（买入/持有/卖出/unknown 的列口径与推断口径），一行放不下，
+    直接 ``_clip`` 会把「（合计 N）」截掉。这里按段折行，续行缩进到 ``prefix``
+    之后的列，信息不丢；一段都放不下时独占一行（单段最长约 20 列，不会溢出）。
+    """
+    if not parts:
+        return [prefix + suffix]
+    lines: list[str] = []
+    indent = " " * _display_width(prefix)
+    current = prefix
+    first = True
+    for index, part in enumerate(parts):
+        joiner = "" if first else "  "
+        is_last = index == len(parts) - 1
+        tail = suffix if is_last else ""
+        if _display_width(current + joiner + part + tail) <= LINE_WIDTH:
+            current += joiner + part
+        else:
+            lines.append(current)
+            current = indent + part
+        first = False
+    lines.append(current + suffix)
+    return lines
+
+
+def _raw_action_block(payload: dict) -> list[str]:
+    """``--by-raw-action`` 文本块：每组每 horizon 一行
+    ``组名  N 条（组内 M 行）  h 日 +x.xx% 胜率 y%``；组末再一行分数分布
+    （整份报告没读到分数时省略）。格式与 ``_source_block`` 保持一致。
+    """
+    block = payload["raw_actions"]
+    buckets = block["buckets"]
+    lines = [
+        "",
+        "按模型原始判断分组（raw_action；缺列/NULL 时按 reasoning 推断）",
+        block["note"],
+    ]
+    counts = [f"{bucket['raw_action']}={bucket['n']}" for bucket in buckets]
+    lines.extend(
+        _counts_line(
+            "模型原判行数：",
+            counts or ["无"],
+            "（合计 {}）".format(sum(bucket["n"] for bucket in buckets)),
+        )
+    )
+    for bucket in buckets:
+        for section in bucket["horizons"]:
+            summary = section["summary"]
+            lines.append(
+                "{}  观测 {} 条（组内 {} 行）  {} 日 {} 胜率 {}".format(
+                    bucket["raw_action"],
+                    section["observations"],
+                    bucket["n"],
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+        # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
+        # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
+        if "score" not in bucket:
+            continue
+        score = bucket["score"]
+        if score is None:
+            lines.append(RAW_ACTION_SCORE_EMPTY)
+            if bucket["small_sample"]:
+                lines.append(
+                    f"{bucket['raw_action']}  {RAW_ACTION_SMALL_TEXT}"
+                )
+            continue
+        score_line = "分数 均值 {} 中位 {}（n={}，缺 {}）".format(
+            _plain(score["mean"], SOURCE_SCORE_DIGITS),
+            _plain(score["median"], SOURCE_SCORE_DIGITS),
+            score["n"],
+            score["missing"],
+        )
+        if bucket["small_sample"]:
+            score_line += RAW_ACTION_SMALL_MARK
+        lines.append(score_line)
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -1393,6 +1717,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_stability_block(payload))
         if "sources" in payload:
             lines.extend(_source_block(payload))
+        if "raw_actions" in payload:
+            lines.extend(_raw_action_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -1435,6 +1761,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_stability_block(payload))
     if "sources" in payload:
         lines.extend(_source_block(payload))
+    if "raw_actions" in payload:
+        lines.extend(_raw_action_block(payload))
     return lines
 
 
@@ -1527,6 +1855,15 @@ def build_parser() -> argparse.ArgumentParser:
             "条数 / 均值 / 胜率 / 分数分布，并对小样本组标注「样本不足」"
         ),
     )
+    parser.add_argument(
+        "--by-raw-action",
+        action="store_true",
+        dest="by_raw_action",
+        help=(
+            "追加按模型原始判断（raw_action；缺列/NULL 时按 reasoning 推断）"
+            "分组的条数 / 均值 / 胜率 / 分数分布，推断行以「(推断)」标注"
+        ),
+    )
     return parser
 
 
@@ -1563,6 +1900,7 @@ def main(
             by_kind=args.by_kind,
             stability=args.stability,
             by_source=args.by_source,
+            by_raw_action=args.by_raw_action,
             action=args.action,
         )
         if args.as_json:
@@ -1582,6 +1920,7 @@ def main(
             by_kind=args.by_kind,
             stability=args.stability,
             by_source=args.by_source,
+            by_raw_action=args.by_raw_action,
             action=args.action,
         )
         if args.as_json:
@@ -1607,8 +1946,10 @@ def main(
         by_kind=args.by_kind,
         stability=args.stability,
         by_source=args.by_source,
+        by_raw_action=args.by_raw_action,
     )
-    # --action 追加在 payload 末尾（kinds/stability/sources 之后），不传则不加键。
+    # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions 之后），
+    # 不传则不加键。
     if args.action:
         payload[PAYLOAD_ACTION_KEY] = args.action
     if args.as_json:

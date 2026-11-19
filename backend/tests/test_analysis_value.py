@@ -4,9 +4,12 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections import OrderedDict
@@ -2615,3 +2618,551 @@ class AnalysisValueScoreCliTest(unittest.TestCase):
         self.assertEqual(
             list(bucket), ["source", "n", "horizons", "score", "small_sample"]
         )
+
+
+# --- --by-raw-action -------------------------------------------------------
+
+_RAW_UPGRADE = (
+    "［自动升级］量化因子综合评分 0.700 已达买入线 0.65，无重大利空，"
+    "原结论「持有」升为「买入」。"
+)
+_RAW_DOWNGRADE_UNHELD = "［自动降级］当前未持有该标的，「卖出」没有执行含义，已降为「持有」。"
+_RAW_DOWNGRADE_BUY = (
+    "［自动降级］量化因子综合评分 0.100 未达买入线 0.65，原结论「买入」降为「持有」。"
+)
+
+
+def _raw_record(
+    day,
+    code,
+    action,
+    confidence=0.5,
+    raw=_NO_COLUMN,
+    reasoning=None,
+    score=_NO_COLUMN,
+):
+    """带 / 不带 ``raw_action`` 列的信号行。
+
+    ``raw=_NO_COLUMN``（默认）表示老库：行里根本没有这一列；``raw=None`` 表示
+    列在、值是 NULL；``raw=""`` 表示列在、空串。``score`` 同 ``_source_record``。
+    """
+    record = _record(day, code, action, confidence)
+    if raw is not _NO_COLUMN:
+        record["raw_action"] = raw
+    if reasoning is not None:
+        record["reasoning"] = reasoning
+    if score is not _NO_COLUMN:
+        record["candidate_score"] = score
+    return record
+
+
+class AnalysisValueRawActionInferenceTest(unittest.TestCase):
+    """``raw_action`` 缺列 / NULL 时的推理规则（纯函数）。"""
+
+    def test_upgrade_mark_means_original_hold(self):
+        row = {"action": "买入", "reasoning": _RAW_UPGRADE}
+        self.assertEqual(av.infer_raw_action(row), "持有")
+        self.assertTrue(av.raw_action_is_inferred(row))
+        self.assertEqual(av.normalise_raw_action(row), "持有(推断)")
+
+    def test_downgrade_unheld_means_original_sell(self):
+        row = {"action": "持有", "reasoning": _RAW_DOWNGRADE_UNHELD}
+        self.assertEqual(av.infer_raw_action(row), "卖出")
+        self.assertEqual(av.normalise_raw_action(row), "卖出(推断)")
+
+    def test_downgrade_buy_means_original_buy(self):
+        row = {"action": "持有", "reasoning": _RAW_DOWNGRADE_BUY}
+        self.assertEqual(av.infer_raw_action(row), "买入")
+        self.assertEqual(av.normalise_raw_action(row), "买入(推断)")
+
+    def test_without_marker_raw_equals_final_action(self):
+        for action in av.ACTION_ORDER:
+            with self.subTest(action=action):
+                row = {"action": action, "reasoning": "趋势走弱，按计划调仓。"}
+                self.assertEqual(av.infer_raw_action(row), action)
+                self.assertEqual(
+                    av.normalise_raw_action(row), action + av.RAW_ACTION_INFERRED_SUFFIX
+                )
+        # reasoning 整列缺失也一样：没有标记就当没被改写。
+        self.assertEqual(av.infer_raw_action({"action": "卖出"}), "卖出")
+
+    def test_marker_without_known_caption_is_unknown(self):
+        row = {"action": "持有", "reasoning": "［自动升级］评分触发，但文案不认识。"}
+        self.assertEqual(av.infer_raw_action(row), "unknown")
+        self.assertEqual(av.normalise_raw_action(row), "unknown(推断)")
+
+    def test_half_width_brackets_are_not_markers(self):
+        row = {"action": "买入", "reasoning": "[自动升级] 原结论「持有」升为「买入」"}
+        self.assertEqual(av.infer_raw_action(row), "买入")
+        self.assertEqual(av.normalise_raw_action(row), "买入(推断)")
+
+    def test_column_value_wins_over_reasoning(self):
+        row = {
+            "raw_action": "持有",
+            "action": "买入",
+            "reasoning": _RAW_UPGRADE,
+        }
+        self.assertFalse(av.raw_action_is_inferred(row))
+        self.assertEqual(av.normalise_raw_action(row), "持有")
+
+    def test_null_blank_or_missing_raw_action_falls_back_to_inference(self):
+        for raw in (_NO_COLUMN, None, "", "   "):
+            with self.subTest(raw=raw):
+                row = {"action": "持有", "reasoning": _RAW_DOWNGRADE_UNHELD}
+                if raw is not _NO_COLUMN:
+                    row["raw_action"] = raw
+                self.assertTrue(av.raw_action_is_inferred(row))
+                self.assertEqual(av.normalise_raw_action(row), "卖出(推断)")
+
+    def test_unrecognised_column_value_is_unknown_not_inferred(self):
+        row = {"raw_action": "加仓", "action": "持有"}
+        self.assertFalse(av.raw_action_is_inferred(row))
+        self.assertIsNone(av.raw_action_value(row))
+        self.assertEqual(av.normalise_raw_action(row), "unknown")
+
+    def test_force_infer_flag_overrides_detection(self):
+        self.assertEqual(
+            av.normalise_raw_action(
+                {"raw_action": "买入", "action": "卖出"}, infer=True
+            ),
+            "卖出(推断)",
+        )
+        # infer=False 只看列；列里没有就 unknown（不再拿 reasoning 猜）。
+        self.assertEqual(
+            av.normalise_raw_action({"action": "买入", "reasoning": _RAW_UPGRADE},
+                                    infer=False),
+            "unknown",
+        )
+
+    def test_non_mapping_rows_are_unknown(self):
+        for row in (None, "买入", 1):
+            with self.subTest(row=row):
+                self.assertEqual(av.infer_raw_action(row), "unknown")
+                self.assertEqual(av.normalise_raw_action(row), "unknown")
+                self.assertTrue(av.raw_action_is_inferred(row))
+
+
+class AnalysisValueRawActionGroupTest(unittest.TestCase):
+    """``--by-raw-action`` 的分组键序、行数守恒与报告结构。"""
+
+    def test_group_order_is_fixed(self):
+        rows = [
+            _raw_record("2026-01-05", "A", "持有", raw=None,
+                        reasoning="［自动升级］不完整文案"),
+            _raw_record("2026-01-05", "B", "卖出", raw="卖出"),
+            _raw_record("2026-01-05", "A", "买入", raw=None,
+                        reasoning=_RAW_UPGRADE),
+            _raw_record("2026-01-05", "B", "持有", raw="持有"),
+            _raw_record("2026-01-05", "A", "买入", raw="买入"),
+            _raw_record("2026-01-05", "B", "持有", raw=None),
+            _raw_record("2026-01-05", "A", "持有", raw=None,
+                        reasoning=_RAW_DOWNGRADE_UNHELD),
+        ]
+        groups = av.raw_action_groups(rows)
+        self.assertEqual(
+            [name for name, _ in groups],
+            [
+                "买入",
+                "持有",
+                "持有(推断)",
+                "卖出",
+                "卖出(推断)",
+                "unknown(推断)",
+            ],
+        )
+        self.assertEqual(sum(len(items) for _, items in groups), len(rows))
+        self.assertEqual(
+            [name for name, _ in groups],
+            [name for name in av.RAW_ACTION_ORDER
+             if name in {n for n, _ in groups}],
+        )
+
+    def test_group_sizes_sum_to_input_even_with_bad_rows(self):
+        rows = [
+            _raw_record("2026-01-05", "A", "买入", raw="买入"),
+            _raw_record("2026-01-05", "B", "持有", raw="加仓"),
+            None,
+        ]
+        groups = av.raw_action_groups(rows)
+        self.assertEqual(sum(len(items) for _, items in groups), len(rows))
+        self.assertEqual([name for name, _ in groups],
+                         ["买入", "unknown"])
+
+    def test_report_counts_match_rows_and_horizon_observations(self):
+        records = [
+            {"raw_action": "买入", "score": 0.71},
+            {"raw_action": "买入", "score": None},
+            {"raw_action": "卖出(推断)", "score": 0.33},
+            {"raw_action": "unknown", "score": None},
+        ]
+        items = {
+            1: [
+                {"raw_action": "买入", "ret": 2.0},
+                {"raw_action": "买入", "ret": -1.0},
+                {"raw_action": "卖出(推断)", "ret": 1.0},
+            ]
+        }
+        report = av.raw_action_report(records, items, (1,))
+        self.assertEqual(
+            [bucket["raw_action"] for bucket in report["buckets"]],
+            ["买入", "卖出(推断)", "unknown"],
+        )
+        self.assertEqual(sum(bucket["n"] for bucket in report["buckets"]), 4)
+        self.assertEqual(report["buckets"][0]["horizons"][0]["observations"], 2)
+        self.assertEqual(report["buckets"][0]["horizons"][0]["summary"]["mean"], 0.5)
+        self.assertTrue(report["inferred"])
+        self.assertEqual(list(report), list(av.RAW_ACTIONS_FULL_KEYS))
+        self.assertEqual(list(report["buckets"][0]), list(av.RAW_ACTION_FULL_KEYS))
+        self.assertEqual(
+            list(report["buckets"][0]["horizons"][0]),
+            list(av.RAW_ACTION_SECTION_KEYS),
+        )
+        self.assertEqual(
+            list(report["buckets"][0]["horizons"][0]["summary"]),
+            list(av.RAW_ACTION_SUMMARY_KEYS),
+        )
+        self.assertTrue(report["buckets"][0]["small_sample"])
+
+    def test_report_without_score_column_omits_score_keys(self):
+        records = [{"raw_action": "买入"}, {"raw_action": "卖出"}]
+        items = {1: [{"raw_action": "买入", "ret": 1.0}]}
+        report = av.raw_action_report(records, items, (1,))
+        self.assertEqual(list(report), list(av.RAW_ACTIONS_KEYS))
+        for bucket in report["buckets"]:
+            self.assertEqual(list(bucket), list(av.RAW_ACTION_KEYS))
+        self.assertFalse(report["inferred"])
+        self.assertEqual(
+            [bucket["raw_action"] for bucket in report["buckets"]],
+            ["买入", "卖出"],
+        )
+
+
+def _raw_db(path, rows, *, raw_column=True, score_column=True):
+    """临时 SQLite：``raw_column=False`` / ``score_column=False`` 模拟缺列老库。"""
+    names = [
+        "stock_code",
+        "action",
+        "confidence",
+        "mode",
+        "created_at",
+        "reasoning",
+    ]
+    if score_column:
+        names.append("candidate_score")
+    if raw_column:
+        names.append("raw_action")
+    columns = ", ".join(
+        [
+            "id INTEGER PRIMARY KEY AUTOINCREMENT",
+            "stock_code TEXT",
+            "action TEXT",
+            "confidence REAL",
+            "mode TEXT",
+            "created_at TEXT",
+            "reasoning TEXT",
+        ]
+        + (["candidate_score REAL"] if score_column else [])
+        + (["raw_action TEXT"] if raw_column else [])
+    )
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(f"CREATE TABLE signals ({columns})")
+        placeholders = ", ".join("?" for _ in names)
+        conn.executemany(
+            f"INSERT INTO signals ({', '.join(names)}) VALUES ({placeholders})",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _raw_db_rows():
+    """7 行覆盖：列口径 / 三类推断 / 不认识的列值 / unknown(推断)。"""
+    return [
+        ("A", "买入", 0.8, "real", "2026-01-05 09:00:00", "", 0.71, "买入"),
+        ("B", "买入", 0.7, "real", "2026-01-05 09:01:00", _RAW_UPGRADE, None, None),
+        ("A", "持有", 0.5, "real", "2026-01-05 09:02:00", _RAW_DOWNGRADE_UNHELD, None, None),
+        ("B", "持有", 0.4, "real", "2026-01-05 09:03:00", _RAW_DOWNGRADE_BUY, None, None),
+        ("A", "卖出", 0.6, "real", "2026-01-05 09:04:00", "", 0.33, "卖出"),
+        ("B", "持有", 0.5, "real", "2026-01-05 09:05:00", "", None, "加仓"),
+        ("A", "持有", 0.5, "real", "2026-01-05 09:06:00", "［自动升级］不完整文案", None, None),
+    ]
+
+
+class AnalysisValueRawActionCliTest(unittest.TestCase):
+    """CLI：文本块、JSON 键序、与 --action / --by-source 叠加、缺列降级。"""
+
+    def test_cli_text_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signals.db")
+            _raw_db(path, _raw_db_rows(), raw_column=True)
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--horizons", "1", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("按模型原始判断分组", out)
+            self.assertIn("模型原判行数：", out)
+            self.assertIn("分数 均值 0.7100", out)
+            self.assertIn("样本不足", out)
+            block = out[out.index("按模型原始判断分组"):]
+            names = [
+                "买入",
+                "买入(推断)",
+                "持有(推断)",
+                "卖出",
+                "卖出(推断)",
+                "unknown",
+                "unknown(推断)",
+            ]
+            positions = []
+            for name in names:
+                marker = name + "  "
+                self.assertIn(marker, block)
+                positions.append(block.index(marker))
+            self.assertEqual(positions, sorted(positions))
+            for line in out.splitlines():
+                self.assertLessEqual(_display_width(line), 100, line)
+
+    def test_cli_json_appends_raw_actions_after_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signals.db")
+            _raw_db(path, _raw_db_rows(), raw_column=True)
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-source", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            self.assertEqual(
+                list(payload),
+                list(av.PAYLOAD_KEYS) + ["sources", "raw_actions"],
+            )
+            raw = payload["raw_actions"]
+            self.assertEqual(list(raw), list(av.RAW_ACTIONS_FULL_KEYS))
+            self.assertTrue(raw["inferred"])
+            self.assertEqual(
+                [bucket["raw_action"] for bucket in raw["buckets"]],
+                [
+                    "买入",
+                    "买入(推断)",
+                    "持有(推断)",
+                    "卖出",
+                    "卖出(推断)",
+                    "unknown",
+                    "unknown(推断)",
+                ],
+            )
+            for bucket in raw["buckets"]:
+                self.assertEqual(list(bucket), list(av.RAW_ACTION_FULL_KEYS))
+                self.assertEqual(
+                    list(bucket["horizons"][0]),
+                    list(av.RAW_ACTION_SECTION_KEYS),
+                )
+            self.assertEqual(
+                sum(bucket["n"] for bucket in raw["buckets"]), payload["rows"]
+            )
+
+    def test_cli_action_filter_composes_and_action_stays_last(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signals.db")
+            _raw_db(path, _raw_db_rows(), raw_column=True)
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-raw-action",
+                 "--action", "买入"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            self.assertEqual(
+                list(payload),
+                list(av.PAYLOAD_KEYS) + ["raw_actions", "action"],
+            )
+            self.assertEqual(payload["action"], "买入")
+            self.assertEqual(payload["rows"], 2)
+            names = [
+                bucket["raw_action"] for bucket in payload["raw_actions"]["buckets"]
+            ]
+            self.assertEqual(names, ["买入", "持有(推断)"])
+            self.assertEqual(
+                sum(bucket["n"] for bucket in payload["raw_actions"]["buckets"]),
+                payload["rows"],
+            )
+
+    def test_cli_missing_raw_action_column_degrades_to_inference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signals.db")
+            rows = []
+            for row in _raw_db_rows():
+                # 老库：没有 raw_action 列，其余列照旧（去掉最后一项）。
+                rows.append(row[:-1])
+            _raw_db(path, rows, raw_column=False)
+
+            loaded = av.load_signals(db_path=path)
+            self.assertTrue(loaded)
+            for row in loaded:
+                self.assertNotIn("raw_action", row)
+
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--horizons", "1", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("持有(推断)", out)
+            self.assertIn("卖出(推断)", out)
+            self.assertIn("买入(推断)", out)
+            self.assertIn("unknown(推断)", out)
+            for line in out.splitlines():
+                self.assertLessEqual(_display_width(line), 100, line)
+
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            raw = payload["raw_actions"]
+            self.assertTrue(raw["inferred"])
+            self.assertEqual(
+                sum(bucket["n"] for bucket in raw["buckets"]), payload["rows"]
+            )
+            for bucket in raw["buckets"]:
+                self.assertTrue(
+                    bucket["raw_action"].endswith(av.RAW_ACTION_INFERRED_SUFFIX)
+                )
+
+    def test_cli_without_score_column_omits_score_keys_and_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "signals.db")
+            # 两个新列都没有：raw_action 走推断，candidate_score 整列缺。
+            rows = [row[:6] for row in _raw_db_rows()]
+            _raw_db(path, rows, raw_column=False, score_column=False)
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            raw = payload["raw_actions"]
+            self.assertEqual(list(raw), list(av.RAW_ACTIONS_KEYS))
+            for bucket in raw["buckets"]:
+                self.assertEqual(list(bucket), list(av.RAW_ACTION_KEYS))
+
+            code, out, err = _run(
+                ["--horizons", "1", "--by-raw-action"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            block = out[out.index("按模型原始判断分组"):]
+            self.assertNotIn("分数", block)
+            self.assertNotIn("样本不足", block)
+            self.assertIn("（合计 7）", block)
+
+    def test_cli_empty_payload_keeps_raw_actions_block(self):
+        _, _, series_for = _source_market()
+        code, out, err = _run(
+            ["--json", "--by-raw-action"],
+            signals_loader=lambda since=None: [],
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["raw_actions"]
+        )
+        self.assertEqual(payload["raw_actions"]["buckets"], [])
+        self.assertFalse(payload["raw_actions"]["inferred"])
+
+        code, out, err = _run(
+            ["--by-raw-action"],
+            signals_loader=lambda since=None: [],
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("按模型原始判断分组", out)
+        self.assertIn("模型原判行数：无（合计 0）", out)
+
+
+def _load_head_module():
+    """把 ``HEAD`` 版本的 analysis_value.py 当独立模块载入（对照测试用）。"""
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        completed = subprocess.run(
+            ["git", "show", "HEAD:backend/scripts/analysis_value.py"],
+            cwd=repo,
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise unittest.SkipTest(f"git 不可用，跳过旧模块对照：{exc}")
+    directory = tempfile.TemporaryDirectory()
+    path = Path(directory.name) / "analysis_value_head.py"
+    path.write_bytes(completed.stdout)
+    spec = importlib.util.spec_from_file_location("analysis_value_head", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    module._test_tempdir = directory  # 让目录活到测试结束
+    return module
+
+
+class AnalysisValueRawActionCompatTest(unittest.TestCase):
+    """不带 ``--by-raw-action`` 时，输出必须与 HEAD 旧模块逐字节一致。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def _capture(self, module, argv, signals, series_for):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_and_existing_flags_match_head_module_byte_for_byte(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model",
+                           reasoning="量化评分 0.8，趋势向上。", score=0.71),
+            _source_record("2026-01-05", "B", "卖出", 0.3, source="rule_floor",
+                           reasoning="量化评分 0.1，触发下限。", score=0.23),
+            _source_record("2026-01-05", "A", "持有", 0.5, source="rule_upgrade",
+                           reasoning=_RAW_UPGRADE),
+            _source_record("2026-01-06", "B", "买入", 0.6, source="model"),
+        ]
+        for argv in (
+            ["--horizons", "1"],
+            ["--horizons", "1", "--json"],
+            ["--horizons", "1", "--by-source", "--json"],
+            ["--horizons", "5", "--action", "卖出"],
+            ["--horizons", "1", "--by-kind", "--stability"],
+        ):
+            with self.subTest(argv=argv):
+                old = self._capture(self.old, argv, signals, series_for)
+                new = self._capture(av, argv, signals, series_for)
+                self.assertEqual(old, new)
+        # 不带参数时文本里不该出现新块。
+        _, text, _ = self._capture(av, ["--horizons", "1"], signals, series_for)
+        self.assertNotIn("按模型原始判断分组", text)

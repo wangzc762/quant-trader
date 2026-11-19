@@ -178,8 +178,9 @@ def save_signal(s: dict) -> int:
                                 final_amount,final_quantity,decision_stage,decision_status,
                                 decision_reason,umpire,batch,mode,analysis_kind,
                                 decision_source,
+                                raw_action,raw_confidence,
                                 created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -195,7 +196,8 @@ def save_signal(s: dict) -> int:
               s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
               _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"),
-              s.get("analysis_kind"), s.get("decision_source"), _now()))
+              s.get("analysis_kind"), s.get("decision_source"),
+              s.get("raw_action"), s.get("raw_confidence"), _now()))
         return cur.lastrowid
 
 
@@ -371,6 +373,12 @@ def _ensure_signal_columns(conn):
         # reasoning 里 grep `［自动升级］` 猜，文案一改统计就断。老库刚补列时历史
         # 行全是 NULL（= 未知），不伪造。
         "decision_source": "TEXT",
+        # 模型**原始**判断与原始置信度（规则改写之前）。`decision_source` 只回答
+        # 「谁改了动作」，回答不了「改之前是什么」；而 490 条 real 信号里 115 条
+        # （23.5%）被动过，原判只留在 reasoning 里。老库补列后历史行是 NULL，
+        # 读方须按「未知」处理并自行从 reasoning 反推（analysis_value 这么做）。
+        "raw_action": "TEXT",
+        "raw_confidence": "REAL",
     }
     for name, ddl in columns.items():
         if name not in existing:

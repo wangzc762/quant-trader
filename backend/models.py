@@ -37,6 +37,13 @@ class Signal(BaseModel):
     # 「评分≥0.6 + 新闻≥0.45」把模型的「持有」改写成「买入」，置信度还会被
     # `buy_confidence_guard` 抬到 0.7。此前只能靠 reasoning 前缀猜来源。
     decision_source: Optional[str] = None
+    # 模型**原始**判断与原始置信度（规则改写之前）。`decision_source` 只说
+    # 「谁改了动作」，说不出「改之前是什么」；而生产实测 490 条 real 信号里
+    # 115 条（23.5%）被规则改写（88 条降级、27 条升级），模型原判只留在
+    # reasoning 的散文里 —— 任何「模型判得准不准」的统计都得先解析文本。
+    # 这两个字段是旁路记录：`action` / `confidence` 的最终值不受影响。
+    raw_action: Optional[str] = None
+    raw_confidence: Optional[float] = None
 
 
 class Order(BaseModel):

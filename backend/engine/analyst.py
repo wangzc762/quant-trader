@@ -863,6 +863,14 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         action = action_map.get(raw_action, Action.HOLD)
         reasoning = decision.get("reasoning", "")
         confidence = float(decision.get("confidence", 0.5))
+        # 模型原判与原始置信度的旁路记录：必须在下面任何 floor / ceiling /
+        # 置信度保底之前取值。这些规则会改写 action / confidence，改写之后
+        # 就只剩 reasoning 的散文能看出模型原本怎么判 —— 统计「规则改写了
+        # 多少、模型原判准不准」需要的是改之前的值。这两个变量不参与后续
+        # 任何计算，只原样传给 Signal（raw_action=None / raw_confidence=None
+        # 的异常占位路径见函数末尾）。
+        raw_action_value = raw_action
+        raw_confidence_value = confidence
         # 结论来源：默认模型原样输出。下面 floor / ceiling 分支谁最后改动了
         # 动作就覆盖成谁 —— 两条都命中时以最终生效的那条为准。
         decision_source = "model"
@@ -961,6 +969,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             # 变成一条「正常结论」，那是行为改动，不是标注。
             reasoning=with_kind_prefix(reasoning, DEEP_REASONING_PREFIX),
             decision_source=decision_source,
+            # 旁路：规则改写之前的模型原判（见上面 raw_action_value 的注释）。
+            raw_action=raw_action_value,
+            raw_confidence=raw_confidence_value,
         )
         logger.info(f"分析完成 {stock_code}: {action} 置信度={signal.confidence:.2f}")
         return signal
@@ -976,6 +987,10 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             reasoning=f"分析异常: {e}",
             # 异常占位不是模型输出、也没有任何规则改写过它：留空，不要冒充 model。
             decision_source=None,
+            # 占位结论同样不是模型判断：原判与原始置信度一律为空，
+            # 不能让「没有结论」在统计里变成一条「模型判持有」。
+            raw_action=None,
+            raw_confidence=None,
         )
 
 
@@ -1524,7 +1539,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                       action=Action.HOLD, confidence=0.0,
                       risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {llm_err}",
                       # 模型没给出结论，也没有规则改写过它：留空。
-                      decision_source=None)
+                      decision_source=None,
+                      # 同上：占位不是模型判断，原判与原始置信度都不伪造。
+                      raw_action=None, raw_confidence=None)
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
     raw_action = str(decision.get("action", "持有"))
@@ -1534,6 +1551,11 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     # 反转只标注不拦截 —— 真反转必须允许（大盘转向、止损击穿都该立刻改口），
     # 但要让人看见「这是 16 小时内的第 2 次改口」。
     confidence = _clamp01(decision.get("confidence"), 0.5)
+    # 模型原判与原始置信度的旁路记录：在下面的双模型投票 / floor / ceiling /
+    # 置信度保底之前取值。投票只改置信度、规则会改动作，改完就只剩 reasoning
+    # 的散文能看出模型原本怎么判。这两个变量不参与后续计算。
+    raw_action_value = raw_action
+    raw_confidence_value = confidence
     # 结论来源：默认模型原样输出。下面 floor / ceiling 分支谁最后改动了动作
     # 就覆盖成谁 —— 第二模型投票只改置信度，不算改结论。
     decision_source = "model"
@@ -1666,6 +1688,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         risk_score=_clamp01(decision.get("risk_score"), 0.5),
         reasoning=final_reasoning,
         decision_source=decision_source,
+        # 旁路：规则改写之前的模型原判（见上面 raw_action_value 的注释）。
+        raw_action=raw_action_value,
+        raw_confidence=raw_confidence_value,
     )
     logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
     return signal
