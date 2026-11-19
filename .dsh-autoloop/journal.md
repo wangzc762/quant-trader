@@ -16620,3 +16620,53 @@ SOURCE_SAME    # --by-source --since 2026-10-01
 3. 用干净口径重算一遍 `--by-type` / `--by-risk` / `--by-context`，看之前的
    定性结论有没有被失败行带偏；
 4. 仍待用户决策：`score`（回撤 7.54pp）vs `lowvol`（5.04pp）。
+
+## 第 45 轮 · test（2026-11-19 晚，失败行剔除的运行时契约）
+
+### 23/23 全过
+
+**生产库（有失败行）**
+
+```
+analysis_value --horizons 1 --since 2026-06-01
+  → 信号=362  第 2 行「已排除分析失败 128 行（--include-failures 可还原）」
+--include-failures  → 信号=490，且没有那一行
+--json              → 末尾键 failures=128、rows=362
+--by-type --json    → 五个类型桶的 n 之和 = 362
+audit_production    → failures 块六键齐、末行「分析失败：近 7 天 1/75（1.3%）」
+```
+
+**干净窗口（临时库副本，删掉全部失败行）**
+
+```
+DELETE ... WHERE reasoning LIKE '分析异常%'  → 删掉 132 行（real 128 + sim 4）
+audit --json → 没有 failures 键；文本末行不是「分析失败：」
+analysis_value --json → 没有 failures 键；rows 仍是 362（real 口径不受 sim 影响）
+```
+
+**只读性**：跑完前后生产库仍是 546 行。
+
+### 四条「失败」全是我的期望写错（第 8–11 次）
+
+| 断言 | 我的期望 | 实际 | 谁错 |
+|---|---|---|---|
+| `prod_audit_rc0` | rc=0 | rc=1 | 我：有告警时体检本来就 rc=1 |
+| `prod_audit_failures_keys` | 插入序 | 字母序 | 我：JSON 用 `sort_keys=True` |
+| `clean_db_removed_128` | 128 | 132 | 我：546 行里有 56 行 sim，失败共 132 |
+| `clean_db_left_418` | 418 | 414 | 同上 |
+
+连同前面几轮，这已经是第 8–11 次「探针期望写错被当成代码红」。共同点很稳定：
+**我在用记忆里的接口/口径写断言，而不是先读一遍真实输出**。已写进 journal：
+先跑一次看原始输出，再写断言。
+
+### 代码点核对
+
+`git diff --stat d753c8b..HEAD` 只有 journal（62 行新增）→ 优化相位的
+`Ran 8158 / OK (skipped=36) / rc=0` 对当前 HEAD 依然成立。
+容器内定向：`Ran 263 tests in 1.365s / OK (skipped=12)`。
+
+### 下一步
+
+1. 明天 08:52 后：`--by-source` 两组之和 = 信号数 − 失败数；体检失败行应为 0/15 或不出现；
+2. 用干净口径重算 `--by-type` / `--by-risk` / `--by-context`，确认定性结论没被失败行带偏；
+3. 仍待用户决策：`score`（回撤 7.54pp）vs `lowvol`（5.04pp）。
