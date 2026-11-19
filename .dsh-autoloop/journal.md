@@ -14857,3 +14857,37 @@ model(推断)  观测 13 条（组内 202 行）  5 日 +4.45% 胜率 76.9%
 这是下一轮要做的第一件事 —— 本轮先把显示修对，不在这条命令上做结论。
 
 **验收**：`test_analysis_value` `Ran 86 / OK`；服务器已同步到该提交并在容器里跑出上面的输出。
+
+## 第 15 轮 · test（2026-11-19 13:10）—— decision_source 端到端（2026-11 迭代）
+
+**容器全量**（HEAD `066feb0`）：`Ran 7727 tests in 221.350s` / `OK (skipped=24)` /
+`fail_markers: 0` / `rc=0`。基线 7691 → +36 = signal_decision_source 5 +
+analyst_decision_source 8 + analysis_value 23，与预登记一致。
+
+**端到端 9/9 PASS**（`r15_verify.py`，容器内、冻结快照）：
+
+| 检查 | 结果 |
+|---|---|
+| `prod_column_present` | 38 列（`analysis_kind` 36、`decision_source` 37） |
+| `temp_write_read` | 三种来源写读回 `[('000858','model'), ('600519','rule_upgrade'), ('601398', None)]` |
+| `temp_column_present` / `temp_column_position` | 临时库同样 38 列、顺序正确 |
+| `by_source_present` / `by_source_labels_show_group_rows` | 文本有「按结论来源分组」与「组内 N 行」 |
+| `by_source_rows_match` | 各组合计 317 = 载入信号 317 |
+| `by_source_width` | 最宽 94 列（≤100） |
+| `payload_sources_last` | `sources` 仍是 payload 最后一个键 |
+
+**部署**：`restart_check` 报「1 个文件在进程启动后被修改」（`analyst.py`）→
+`docker restart` → 新进程 `2026-11-19T13:12:00`、`结论：无需重启`、`任务数=18`、
+`Scheduler started`。**明天 08:52 起，新信号会带 `decision_source`。**
+
+**一条意外发现，正好坐实了待办里的卫生问题**：重启前生产库就已经有
+`decision_source` 列（38 列）。这条列只可能由 `_ensure_signal_columns()` 在
+`storage.get_conn()` 时补上，而重启前跑过新代码的只有**测试套件** —— 说明
+「单测会打开生产库并顺手 ALTER」不是理论风险，是已经发生过的写操作。
+本轮它只加了个空列（546 行仍 NULL），但这就是要修的那件事。
+
+**探针自身的四个错**（记下来免得再犯）：
+1. `Signal` 的必填字段是 `stock_code`/`risk_score`/`created_at`，`save_signal` 收的是 **dict** 不是模型；
+2. `make_series_for(collection=None)` 只收集合名，没有 `benchmark` 参数；
+3. `sources` 的结构是 `{buckets, inferred, note}`，**没有 `total`**，总计要自己加；
+4. 显示宽度函数在测试文件里（`_display_width`），模块里没有，探针要自己算。
