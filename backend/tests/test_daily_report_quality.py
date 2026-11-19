@@ -78,6 +78,7 @@ class DailyReportTest(unittest.TestCase):
                 mock.patch.object(job_defs, "_safe_is_trading_day", return_value=True), \
                 mock.patch.object(job_defs, "_streak_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_result_line_for_report", return_value=""), \
+                mock.patch.object(job_defs, "_funnel_line_for_report", return_value=""), \
                 mock.patch.object(job_defs, "_calendar_trusted", return_value=True):
             return job_defs._job_daily_report({})
 

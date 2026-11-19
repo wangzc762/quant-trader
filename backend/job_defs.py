@@ -2410,11 +2410,92 @@ def _result_line_for_report(day: str = "") -> str:
         return ""
 
 
+#: 日报「信号漏斗」的取数上限：signals 表按 id 倒序取最近 N 条再按日期过滤。
+#: 一天的台账是「每个候选一条」（同一代码在不同批次各算一条），几百条量级；
+#: 2000 足够覆盖当日全部分批，又不至于把历史整表拉进内存。
+_FUNNEL_SIGNAL_SCAN_LIMIT = 2000
+
+#: 被拒买入按 ``reject_reason`` 归类：元组顺序即并列时的优先级（先命中先算）。
+#: 文案来源见 ``backend/engine/risk.py``：「大盘防御：…」「单日亏损超限…」
+#: 「置信度 0.55 低于买入阈值 0.60」「可用资金 ¥… 不足一手」。
+#: 最后一项「其它」没有关键词，是归不进前四类时的兜底，优先级也最低。
+_FUNNEL_REJECT_LABELS = (
+    ("大盘防御", ("大盘防御",)),
+    ("单日亏损超限", ("亏损超限",)),
+    ("置信度不足", ("置信度",)),
+    ("资金不足", ("现金", "资金")),
+    ("其它", ()),
+)
+
+
+def _funnel_reject_label(reason: object) -> str:
+    """被拒理由 → 固定标签；空理由返回 ``""``（不参与归类，也不占「其它」）。"""
+    text = str(reason or "").strip()
+    if not text:
+        return ""
+    for label, keys in _FUNNEL_REJECT_LABELS:
+        if any(key in text for key in keys):
+            return label
+    return "其它"
+
+
+def _funnel_line_for_report(day: str = "") -> str:
+    """日报「信号漏斗」一行：候选 → 买入 → 风控通过（+ 被拒最多的一类原因）。
+
+    读的是同一张信号台账（SQLite ``signals``），口径与正文其余段落一致：
+
+    * ``candidates`` = 当日台账行数。台账本来就是「一条决策一行」，同一代码在
+      不同批次/轮次会各记一条，这里**不去重** —— 这样「候选 15 → 买入 4」能与
+      台账逐行对上，读者不会怀疑数字被合并过。
+    * ``buys`` = ``action == "买入"`` 的行数；``passed`` = 其中 ``passed_risk``
+      为真的行数（风控放行，不代表成交）；``rejected = buys - passed``。
+    * 被拒的买入按 ``reject_reason`` 归类，取条数最多的一类；并列时按
+      ``_FUNNEL_REJECT_LABELS`` 的固定顺序取靠前者，保证同一天多次渲染一致。
+      全部理由为空时只报通过数，不硬塞「其它 0」。
+
+    ``day`` 为空时用北京时间的今天；当日无信号、取数异常、模块缺席一律 ``""``
+    （只记 ``logger.debug``），保证「不显示这一行」时正文与改动前逐字节相同。
+    行宽由上限 2000 条/四个数字与 5 字标签约束在 ~70 列内，不会顶破 100 列。
+    """
+    try:
+        from backend import storage
+
+        target = str(day or datetime.now(SHANGHAI).date().isoformat())[:10]
+        rows = storage.list_signals(limit=_FUNNEL_SIGNAL_SCAN_LIMIT) or []
+        today_rows = [row for row in rows
+                      if str(row.get("created_at") or "")[:10] == target]
+        if not today_rows:
+            return ""
+        buys = [row for row in today_rows if row.get("action") == "买入"]
+        rejected_rows = [row for row in buys if not bool(row.get("passed_risk"))]
+        passed = len(buys) - len(rejected_rows)
+        line = (f"漏斗：候选 {len(today_rows)} → 买入 {len(buys)} → "
+                f"风控通过 {passed}/{len(buys)}")
+        if rejected_rows:
+            counts: dict[str, int] = {}
+            for row in rejected_rows:
+                label = _funnel_reject_label(row.get("reject_reason"))
+                if label:
+                    counts[label] = counts.get(label, 0) + 1
+            top_label, top_count = "", 0
+            for label, _keys in _FUNNEL_REJECT_LABELS:
+                if counts.get(label, 0) > top_count:
+                    top_label, top_count = label, counts[label]
+            if top_label:
+                line += f"（{top_label} {top_count}）"
+        return line
+    except Exception as exc:          # noqa: BLE001 - 旁路一行，失败就当没有
+        logger.debug("[日报] 信号漏斗行取数失败，跳过该行: %s: %s",
+                     type(exc).__name__, exc)
+        return ""
+
+
 def _daily_report_text(date: str, trading_day: bool, jobs: dict,
                        missing, failed, news_text: str,
                        budget_text: str = "",
                        exec_stats: dict | None = None,
                        result_text: str = "",
+                       funnel_text: str = "",
                        no_trade_line: str = "",
                        resume_line: str = "",
                        streak_line: str = "",
@@ -2448,6 +2529,10 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
 
     ``result_text`` 走同一套约定：为空时逐字节不变；非空时插在「为什么没买」
     之前 —— 先告诉读者「今天买了几只、卖了几只」，再解释没买的原因。
+
+    ``funnel_text`` 同样为空时逐字节不变；非空时**紧跟在「今日结论」之后**、
+    「为什么没买」之前：先给结论（今天买了几只），再给漏斗（候选多少、买入
+    多少被风控拦下、拦在哪个理由），最后才是「为什么没买」那段长解释。
 
     ``resume_line`` 为空时同样逐字节不变；非空时紧跟「为什么没买」之后、
     影子行之前（顺序：新闻 → 预算 → 体检 → 为什么没买 → 离买入还差 → 影子 →
@@ -2485,6 +2570,8 @@ def _daily_report_text(date: str, trading_day: bool, jobs: dict,
         lines.append(str(audit_line))
     if result_text:
         lines.append(str(result_text))
+    if funnel_text:
+        lines.append(str(funnel_text))
     if no_trade_line:
         lines.append(str(no_trade_line))
     if resume_line:
@@ -2642,6 +2729,7 @@ def _job_daily_report(ctx):
                                      shadow_line=_shadow_line_for_report(),
                                      maturity_line=_equity_maturity_line(),
                                      result_text=_result_line_for_report(today),
+                                     funnel_text=_funnel_line_for_report(today),
                                      no_trade_line=_no_trade_line_for_report(today),
                                      resume_line=resume_line,
                                      streak_line=_streak_line_for_report(),

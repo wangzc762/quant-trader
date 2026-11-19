@@ -275,6 +275,8 @@ def _wired_report(audit_mock, *, shadow_line="", no_trade_line=""):
         mock.patch.object(job_defs, "_streak_line_for_report",
                           return_value=""),
         mock.patch.object(job_defs, "_result_line_for_report", return_value=""),
+        # 漏斗行也接在「今日结论」之后；本文件只验体检行的接线，桩空串。
+        mock.patch.object(job_defs, "_funnel_line_for_report", return_value=""),
     ]
     for p in patches:
         p.start()

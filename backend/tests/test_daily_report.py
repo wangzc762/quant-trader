@@ -105,6 +105,8 @@ class DailyReportStatusTest(unittest.TestCase):
             # 闸门统计（第 10 轮）要读指数日线并逐日判档位，本机同样会等超时。
             patch.object(job_defs, "_streak_line_for_report", return_value=""),
             patch.object(job_defs, "_result_line_for_report", return_value=""),
+            # 漏斗行接在「今日结论」之后；状态口径用例里同样桩空串。
+            patch.object(job_defs, "_funnel_line_for_report", return_value=""),
         ]
         if due is not None:
             patches.append(patch.object(job_defs, "_stage_due", side_effect=due))
@@ -198,6 +200,9 @@ class ExecMetricsDailyReportTextTest(unittest.TestCase):
                          return_value={"unavailable": True, "reason": "test"}),
             storage_patch,
             patch.object(job_defs, "_result_line_for_report", return_value=""),
+            # 漏斗行与执行层统计读同一张 signals 表；本文件只验执行层统计，
+            # 桩空串，避免它在真库里多出一行影响正文断言。
+            patch.object(job_defs, "_funnel_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()

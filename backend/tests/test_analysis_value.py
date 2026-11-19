@@ -3166,3 +3166,600 @@ class AnalysisValueRawActionCompatTest(unittest.TestCase):
         # 不带参数时文本里不该出现新块。
         _, text, _ = self._capture(av, ["--horizons", "1"], signals, series_for)
         self.assertNotIn("按模型原始判断分组", text)
+
+
+_REGIME_NO_CREATED_AT = object()
+
+
+def _regime_record(
+    day,
+    code,
+    action,
+    confidence=0.5,
+    *,
+    created_at=_REGIME_NO_CREATED_AT,
+    score=_NO_COLUMN,
+    raw=_NO_COLUMN,
+    source=_NO_COLUMN,
+):
+    """带 ``created_at`` / ``candidate_score`` / ``raw_action`` 的信号行。
+
+    ``created_at=_REGIME_NO_CREATED_AT``（默认）表示行里根本没有这一列（老库
+    或 ``_record`` 注入的行）；档位分组此时退到归一后的 ``day``。``score`` /
+    ``raw`` / ``source`` 的 ``_NO_COLUMN`` 语义同 ``_source_record``。
+    """
+    record = _record(day, code, action, confidence)
+    if created_at is not _REGIME_NO_CREATED_AT:
+        record["created_at"] = created_at
+    if score is not _NO_COLUMN:
+        record["candidate_score"] = score
+    if raw is not _NO_COLUMN:
+        record["raw_action"] = raw
+    if source is not _NO_COLUMN:
+        record["decision_source"] = source
+    return record
+
+
+def _regime_lookup_from(table):
+    """``{day: 档位}`` → ``regime_as_of`` 替身；查不到返回数据不足的「未知」。"""
+    return lambda day: {"regime": table.get(day, "未知")}
+
+
+def _patch_regime(replacement):
+    """patch ``market_regime.regime_as_of``（惰性 import 取模块属性）。"""
+    return mock.patch(
+        "backend.engine.market_regime.regime_as_of",
+        side_effect=replacement,
+    )
+
+
+class AnalysisValueRegimeGroupTest(unittest.TestCase):
+    """``--by-regime``：档位归一、缓存、分组与报告块（不碰真库）。"""
+
+    def test_groups_three_regimes_and_counts_sum_to_rows(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00",
+            ),
+            _regime_record(
+                "2026-01-05", "B", "卖出",
+                created_at="2026-01-05 10:00:00",
+            ),
+            _regime_record(
+                "2026-01-06", "A", "持有",
+                created_at="2026-01-06 09:30:00",
+            ),
+            _regime_record(
+                "2026-01-07", "B", "买入",
+                created_at="2026-01-07 09:30:00",
+            ),
+        ]
+        table = {
+            "2026-01-05": "进攻",
+            "2026-01-06": "中性",
+            "2026-01-07": "防御",
+        }
+        with _patch_regime(_regime_lookup_from(table)) as as_of:
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        block = payload["regimes"]
+        self.assertEqual(list(block), list(av.REGIMES_KEYS))
+        buckets = block["buckets"]
+        self.assertEqual(
+            [bucket["regime"] for bucket in buckets],
+            ["进攻", "中性", "防御"],
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [2, 1, 1])
+        self.assertEqual(payload["rows"], 4)
+        self.assertEqual(
+            sum(bucket["n"] for bucket in buckets), payload["rows"]
+        )
+        self.assertEqual(as_of.call_count, 3)
+        for bucket in buckets:
+            self.assertEqual(list(bucket), list(av.REGIME_KEYS))
+            self.assertEqual(len(bucket["horizons"]), 1)
+            section = bucket["horizons"][0]
+            self.assertEqual(list(section), list(av.REGIME_SECTION_KEYS))
+            self.assertEqual(section["horizon"], 1)
+        # 2026-01-07 是行情最后一天，1 日持有期没有下一天 → 0 观测。
+        self.assertEqual(
+            [
+                section["observations"]
+                for bucket in buckets
+                for section in bucket["horizons"]
+            ],
+            [2, 1, 0],
+        )
+        self.assertEqual(block["buckets"][2]["horizons"][0]["summary"]["mean"],
+                         None)
+
+    def test_regime_as_of_exception_is_unknown_and_never_raises(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00",
+            ),
+            _regime_record(
+                "2026-01-06", "B", "卖出",
+                created_at="2026-01-06 09:30:00",
+            ),
+        ]
+        with _patch_regime(RuntimeError("bar_store 读库失败")):
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        buckets = payload["regimes"]["buckets"]
+        self.assertEqual([bucket["regime"] for bucket in buckets],
+                         ["unknown"])
+        self.assertEqual(buckets[0]["n"], 2)
+        self.assertEqual(buckets[0]["horizons"][0]["observations"], 2)
+        self.assertEqual(payload["rows"], 2)
+
+    def test_non_dict_and_unrecognised_values_fall_back_to_unknown(self):
+        _, _, series_for = _source_market()
+        days = [
+            "2026-01-05",
+            "2026-01-06",
+            "2026-01-07",
+            "2026-01-08",
+            "2026-01-09",
+        ]
+        signals = [
+            _regime_record(day, "A", "买入", created_at=f"{day} 09:30:00")
+            for day in days
+        ]
+        replies = {
+            "2026-01-05": None,                  # 非 dict
+            "2026-01-06": "进攻",                 # 非 dict 的字符串
+            "2026-01-07": {"regime": "未知"},     # 数据不足时的哨兵值
+            "2026-01-08": {"regime": "进攻 "},    # 带空格，不算三档之一
+            "2026-01-09": {},                     # 缺 regime 键
+        }
+        with _patch_regime(lambda day: replies[day]):
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        buckets = payload["regimes"]["buckets"]
+        self.assertEqual([bucket["regime"] for bucket in buckets],
+                         ["unknown"])
+        self.assertEqual(buckets[0]["n"], 5)
+
+    def test_each_signal_day_is_judged_only_once(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00",
+            ),
+            _regime_record(
+                "2026-01-05", "B", "卖出",
+                created_at="2026-01-05 15:00:00",
+            ),
+            _regime_record(
+                "2026-01-06", "A", "持有",
+                created_at="2026-01-06 09:30:00",
+            ),
+        ]
+        table = {"2026-01-05": {"regime": "进攻"},
+                 "2026-01-06": {"regime": "中性"}}
+        with _patch_regime(table.get) as as_of:
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        self.assertEqual(as_of.call_count, 2)
+        self.assertEqual(
+            [call.args for call in as_of.call_args_list],
+            [("2026-01-05",), ("2026-01-06",)],
+        )
+        self.assertEqual(payload["rows"], 3)
+
+    def test_regime_day_is_created_at_prefix_not_row_day(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-06", "A", "买入",
+                created_at="2026-01-05T23:59:59",
+            ),
+        ]
+        table = {"2026-01-05": "进攻"}
+        with _patch_regime(_regime_lookup_from(table)) as as_of:
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        as_of.assert_called_once_with("2026-01-05")
+        self.assertEqual(
+            [bucket["regime"]
+             for bucket in payload["regimes"]["buckets"]],
+            ["进攻"],
+        )
+
+    def test_regime_day_helper_shapes(self):
+        self.assertEqual(
+            av.regime_day({"created_at": "2026-01-05 09:30:00"}),
+            "2026-01-05",
+        )
+        self.assertEqual(
+            av.regime_day({"created_at": "2026-01-05T09:30:00"}),
+            "2026-01-05",
+        )
+        self.assertEqual(av.regime_day({"created_at": "2026-01-05"}),
+                         "2026-01-05")
+        self.assertEqual(av.regime_day({"created_at": None}), "")
+        self.assertEqual(av.regime_day({}), "")
+        self.assertEqual(av.regime_day(None), "")
+        # 整列不存在时才退到归一后的 day。
+        self.assertEqual(av.regime_day({"day": "2026-01-06"}), "")
+        self.assertEqual(
+            av.regime_day({"day": "2026-01-06"}, {"day": "2026-01-06"}),
+            "2026-01-06",
+        )
+        # 列在但为空串：以列口径为准，不偷偷退回 day。
+        self.assertEqual(
+            av.regime_day(
+                {"created_at": "", "day": "2026-01-06"},
+                {"day": "2026-01-06"},
+            ),
+            "",
+        )
+
+    def test_regime_groups_fixed_order_and_unknown_fallback(self):
+        groups = av.regime_groups(
+            [
+                {"regime": "防御"},
+                {"regime": "进攻"},
+                {"regime": "暴涨"},
+                {},
+                {"regime": "中性"},
+            ]
+        )
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["进攻", "中性", "防御", "unknown"],
+        )
+        self.assertEqual([len(rows) for _, rows in groups], [1, 1, 1, 2])
+
+    def test_score_keys_only_when_candidate_score_present(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00", score=55,
+            ),
+            _regime_record(
+                "2026-01-06", "B", "卖出",
+                created_at="2026-01-06 09:30:00", score=45.5,
+            ),
+        ]
+        table = {"2026-01-05": "进攻", "2026-01-06": "中性"}
+        with _patch_regime(_regime_lookup_from(table)):
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        block = payload["regimes"]
+        self.assertEqual(list(block), list(av.REGIMES_FULL_KEYS))
+        self.assertEqual(block["small_sample_min"], av.SMALL_SAMPLE_MIN)
+        for bucket in block["buckets"]:
+            self.assertEqual(list(bucket), list(av.REGIME_FULL_KEYS))
+            self.assertTrue(bucket["small_sample"])
+            self.assertEqual(list(bucket["score"]),
+                             list(av.SOURCE_SCORE_KEYS))
+            self.assertEqual(bucket["score"]["n"], 1)
+        self.assertEqual(
+            [bucket["score"]["mean"] for bucket in block["buckets"]],
+            [55.0, 45.5],
+        )
+
+    def test_no_score_keys_when_column_absent(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00",
+            ),
+        ]
+        table = {"2026-01-05": "进攻"}
+        with _patch_regime(_regime_lookup_from(table)):
+            payload = av.analyse(
+                signals, series_for, horizons=(1,), by_regime=True
+            )
+        block = payload["regimes"]
+        self.assertEqual(list(block), list(av.REGIMES_KEYS))
+        self.assertEqual(list(block["buckets"][0]), list(av.REGIME_KEYS))
+
+
+class AnalysisValueRegimeCliTest(unittest.TestCase):
+    """``--by-regime`` 的文本 / JSON 输出，以及和既有开关的组合。"""
+
+    def _signals(self):
+        return [
+            _regime_record(
+                "2026-01-05", "A", "买入",
+                created_at="2026-01-05 09:30:00", score=55,
+                source="model", raw="买入",
+            ),
+            _regime_record(
+                "2026-01-05", "B", "卖出",
+                created_at="2026-01-05 10:00:00", score=45,
+                source="rule_floor", raw="卖出",
+            ),
+            _regime_record(
+                "2026-01-06", "A", "持有",
+                created_at="2026-01-06 09:30:00",
+                source="model", raw="持有",
+            ),
+            _regime_record(
+                "2026-01-07", "B", "买入",
+                created_at="2026-01-07 09:30:00", score=70,
+                source="model", raw="买入",
+            ),
+        ]
+
+    def _run_regime(self, argv, signals=None, table=None):
+        signals = self._signals() if signals is None else signals
+        if table is None:
+            table = {
+                "2026-01-05": "进攻",
+                "2026-01-06": "中性",
+                "2026-01-07": "防御",
+            }
+        _, _, series_for = _source_market()
+        with _patch_regime(_regime_lookup_from(table)):
+            return _run(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+
+    def test_text_block_title_counts_and_group_order(self):
+        code, out, err = self._run_regime(
+            ["--horizons", "1", "--by-regime"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        title = "按大盘档位分组（regime；取不到的归 unknown）"
+        counts = "档位行数：进攻=2  中性=1  防御=1（合计 4）"
+        self.assertIn(title, lines)
+        self.assertIn(counts, lines)
+        self.assertLess(lines.index(title), lines.index(counts))
+        group_lines = [
+            line for line in lines[lines.index(counts) + 1:]
+            if "观测" in line
+        ]
+        self.assertEqual(
+            group_lines,
+            [
+                "进攻  观测 2 条（组内 2 行）  1 日 +2.50% 胜率 50.0%",
+                "中性  观测 1 条（组内 1 行）  1 日 +9.09% 胜率 100.0%",
+                "防御  观测 0 条（组内 1 行）  1 日 n/a 胜率 n/a",
+            ],
+        )
+        score_lines = [
+            line for line in lines[lines.index(counts) + 1:]
+            if line.startswith("分数 均值 ")
+        ]
+        self.assertEqual(len(score_lines), 2)
+        self.assertTrue(
+            score_lines[0].startswith(
+                "分数 均值 50.0000 中位 50.0000（n=2，缺 0）"
+            )
+        )
+        self.assertIn("分数 无可用值", lines)
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_zero_observation_horizon_prints_na(self):
+        signals = [
+            _regime_record(
+                "2026-01-07", "A", "买入",
+                created_at="2026-01-07 09:30:00",
+            ),
+        ]
+        code, out, err = self._run_regime(
+            ["--horizons", "5", "--by-regime"],
+            signals=signals,
+            table={"2026-01-07": "进攻"},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "进攻  观测 0 条（组内 1 行）  5 日 n/a 胜率 n/a",
+            out.splitlines(),
+        )
+        # 没有 candidate_score 列时节末的分数行不出现。
+        self.assertNotIn("分数", out)
+
+    def test_regime_exception_degrades_to_unknown_without_crash(self):
+        signals = self._signals()
+        _, _, series_for = _source_market()
+        with _patch_regime(RuntimeError("bar_store 读库失败")):
+            code, out, err = _run(
+                ["--horizons", "1", "--by-regime"],
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertIn("档位行数：unknown=4（合计 4）", lines)
+        self.assertIn(
+            "unknown  观测 3 条（组内 4 行）  1 日 +4.70% 胜率 66.7%",
+            lines,
+        )
+
+    def test_json_appends_regimes_after_raw_actions(self):
+        code, out, err = self._run_regime(
+            [
+                "--horizons", "1", "--json", "--by-kind", "--stability",
+                "--by-source", "--by-raw-action", "--by-regime",
+            ]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS)
+            + ["kinds", "stability", "sources", "raw_actions", "regimes"],
+        )
+        self.assertEqual(list(payload)[-1], "regimes")
+        self.assertLess(
+            list(payload).index("raw_actions"),
+            list(payload).index("regimes"),
+        )
+        block = payload["regimes"]
+        self.assertEqual(list(block), list(av.REGIMES_FULL_KEYS))
+        for bucket in block["buckets"]:
+            self.assertEqual(list(bucket), list(av.REGIME_FULL_KEYS))
+            for section in bucket["horizons"]:
+                self.assertEqual(list(section),
+                                 list(av.REGIME_SECTION_KEYS))
+
+    def test_action_key_stays_last_after_regimes(self):
+        code, out, err = self._run_regime(
+            ["--horizons", "1", "--json", "--action", "买入", "--by-regime"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload)[-1], "action")
+        self.assertEqual(list(payload)[-2], "regimes")
+        self.assertEqual(payload["action"], "买入")
+
+    def test_combines_with_source_and_raw_action_blocks(self):
+        code, out, err = self._run_regime(
+            [
+                "--horizons", "1", "--by-source", "--by-raw-action",
+                "--by-regime",
+            ]
+        )
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        source_title = (
+            "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning "
+            "推断）"
+        )
+        raw_title = (
+            "按模型原始判断分组（raw_action；缺列/NULL 时按 reasoning 推断）"
+        )
+        regime_title = "按大盘档位分组（regime；取不到的归 unknown）"
+        for title in (source_title, raw_title, regime_title):
+            self.assertIn(title, lines)
+        self.assertLess(
+            lines.index(source_title), lines.index(raw_title)
+        )
+        self.assertLess(
+            lines.index(raw_title), lines.index(regime_title)
+        )
+        self.assertEqual(
+            [line for line in lines if line.startswith("档位行数：")],
+            ["档位行数：进攻=2  中性=1  防御=1（合计 4）"],
+        )
+
+    def test_empty_data_with_regime_flag(self):
+        code, out, err = self._run_regime(["--by-regime"], signals=[])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertIn("没有可分析的信号（mode='real'，action 买入/持有/卖出）。",
+                      lines)
+        self.assertIn("按大盘档位分组（regime；取不到的归 unknown）", lines)
+        self.assertIn("档位行数：无（合计 0）", lines)
+
+        code, out, err = self._run_regime(
+            ["--json", "--by-regime"], signals=[]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload),
+                         list(av.PAYLOAD_KEYS) + ["regimes"])
+        self.assertEqual(
+            payload["regimes"],
+            {"buckets": [], "note": av.REGIME_NOTE},
+        )
+        self.assertIn("没有可分析的信号", err)
+
+    def test_flag_off_keeps_output_and_never_touches_market_regime(self):
+        signals = self._signals()
+        _, _, series_for = _source_market()
+        with _patch_regime(AssertionError("默认不该判档位")) as as_of:
+            code, out, err = _run(
+                ["--horizons", "1"],
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+            code_json, out_json, err_json = _run(
+                ["--horizons", "1", "--json"],
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        self.assertEqual((code, code_json), (0, 0))
+        self.assertEqual(as_of.call_count, 0)
+        self.assertNotIn("按大盘档位分组", out)
+        self.assertNotIn("档位行数", out)
+        payload = json.loads(out_json, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("regimes", payload)
+
+
+class AnalysisValueRegimeCompatTest(unittest.TestCase):
+    """不带 ``--by-regime`` 时，输出必须与 HEAD 旧模块逐字节一致。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def _capture(self, module, argv, signals, series_for):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_and_existing_flags_match_head_module_byte_for_byte(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _regime_record(
+                "2026-01-05", "A", "买入", 0.8,
+                created_at="2026-01-05 09:30:00",
+                source="model", raw="买入", score=0.71,
+            ),
+            _regime_record(
+                "2026-01-05", "B", "卖出", 0.3,
+                created_at="2026-01-05 10:00:00",
+                source="rule_floor", raw="卖出", score=0.23,
+            ),
+            _regime_record(
+                "2026-01-06", "A", "持有", 0.5,
+                created_at="2026-01-06 09:30:00",
+                source="rule_upgrade", raw=None,
+            ),
+            _regime_record(
+                "2026-01-06", "B", "买入", 0.6,
+                created_at="2026-01-06 14:00:00",
+                source="model", raw="买入",
+            ),
+        ]
+        for argv in (
+            [],
+            ["--horizons", "1"],
+            ["--horizons", "1", "--json"],
+            ["--horizons", "1", "--by-kind", "--stability"],
+            ["--horizons", "1", "--by-source", "--by-raw-action", "--json"],
+            ["--horizons", "5", "--action", "卖出"],
+            ["--horizons", "1", "--since", "2026-01-06", "--by-source"],
+        ):
+            with self.subTest(argv=argv):
+                old = self._capture(self.old, argv, signals, series_for)
+                new = self._capture(av, argv, signals, series_for)
+                self.assertEqual(old, new)
+        # 默认关闭时文本里不该出现档位块。
+        _, text, _ = self._capture(
+            av, ["--horizons", "1"], signals, series_for
+        )
+        self.assertNotIn("按大盘档位分组", text)
+        self.assertNotIn("档位行数", text)

@@ -222,6 +222,8 @@ class _ReportMixin:
             # 闸门统计（第 10 轮）会读真库/真日线；本组用例只关心新闻品质。
             mock.patch.object(job_defs, "_streak_line_for_report", return_value=""),
             mock.patch.object(job_defs, "_result_line_for_report", return_value=""),
+            # 漏斗行插在「今日结论」之后；本文件只关心新闻品质，桩空串。
+            mock.patch.object(job_defs, "_funnel_line_for_report", return_value=""),
         ]
         if loader_error is not None:
             patches.append(mock.patch.object(
@@ -278,6 +280,7 @@ class DailyReportNewsQualityTest(_ReportMixin, unittest.TestCase):
                 mock.patch.object(job_defs, "_load_news_quality_docs",
                                   side_effect=RuntimeError("mongo gone")), \
                 mock.patch.object(job_defs, "_result_line_for_report", return_value=""), \
+                mock.patch.object(job_defs, "_funnel_line_for_report", return_value=""), \
                 self.assertLogs("backend.job_defs", level="WARNING"):
             result = job_defs._job_daily_report({})
         self.assertIn("近 7 天没有选股记录", result.summary["report_text"])

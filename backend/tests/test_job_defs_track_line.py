@@ -140,6 +140,8 @@ class DailyTrackLineWiringTest(unittest.TestCase):
             mock.patch.object(job_defs, "_streak_line_for_report", return_value=""),
             mock.patch.object(job_defs, "_track_line_for_report", return_value=line),
             mock.patch.object(job_defs, "_result_line_for_report", return_value=""),
+            # 漏斗行（第 53 轮加的）插在「今日结论」之后；本文件不关心它，桩空串。
+            mock.patch.object(job_defs, "_funnel_line_for_report", return_value=""),
         ]
         for patch_ in patches:
             patch_.start()

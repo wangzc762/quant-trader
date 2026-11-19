@@ -309,6 +309,10 @@ class JobResumeDailyReportWiringTest(unittest.TestCase):
                              return_value=""),
             mock.patch.object(job_defs, "_result_line_for_report",
                              return_value=""),
+            # 漏斗行插在「今日结论」之后、「为什么没买」之前；本文件只验后者，
+            # 桩空串，免得容器里真实台账多出一行把相对顺序挤开。
+            mock.patch.object(job_defs, "_funnel_line_for_report",
+                             return_value=""),
         ]
         with ExitStack() as stack:
             for patcher in patches:

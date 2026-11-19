@@ -26,7 +26,11 @@ class ResultLineHelperTest(unittest.TestCase):
         if side_effect is not None:
             kwargs = {"side_effect": side_effect}
         # storage 是函数里惰性 import 的，patch 要打在真模块上
-        with mock.patch("backend.storage.list_signals", **kwargs):
+        with mock.patch("backend.storage.list_signals", **kwargs), \
+                mock.patch.object(job_defs, "_funnel_line_for_report",
+                                  return_value=""):
+            # 漏斗行同属日报旁路（第 53 轮加的）：本文件只测「今日结论」，
+            # 照例桩成空串，避免以后复用它构造整篇日报时静默多一行。
             if logs is None:
                 return job_defs._result_line_for_report(day)
             with self.assertLogs("backend.job_defs", level="WARNING") as captured:

@@ -341,6 +341,9 @@ class JobDefsShadowDailyReportWiringTest(unittest.TestCase):
             # 这正是「本机绿、容器红」的那类位置断言。
             patch.object(job_defs, "_track_line_for_report", return_value=""),
             patch.object(job_defs, "_result_line_for_report", return_value=""),
+            # 漏斗行插在「今日结论」之后；它同样是「本机空、容器非空」的旁路，
+            # 不桩的话容器里会多一行，把「影子紧跟体检」的断言挤开。
+            patch.object(job_defs, "_funnel_line_for_report", return_value=""),
         ]
         for p in patches:
             p.start()

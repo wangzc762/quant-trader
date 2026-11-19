@@ -101,6 +101,25 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   与 ``sources`` 对齐（``buckets`` / ``inferred`` / ``note``）；``inferred``
   表示至少有一行是推断出来的。
 
+按大盘档位分组（``--by-regime``，默认关闭）：
+
+* 档位取**信号日**当天的大盘判定：信号日 = 该行 ``created_at`` 的前 10 个
+  字符（``YYYY-MM-DD``，不解析不校验）；行里没有这一列时才退到归一后的
+  ``day``。判定惰性调用 ``market_regime.regime_as_of(day)``（只读库存、
+  不联网），**每个信号日只算一次**（dict 缓存）。
+* 任何异常、返回非 dict、``regime`` 取不到、或值不是 ``进攻`` / ``中性`` /
+  ``防御`` 之一（比如数据不足时的「未知」）一律记 ``unknown``，绝不向上抛
+  —— 档位是附加维度，取不到不该让整份报告失败。
+* 组顺序固定 ``进攻`` → ``中性`` → ``防御`` → ``unknown``，空组不出现；每组
+  ``n`` 是信号行数（不看 K 线），各组之和恒等于 ``rows``。
+* 文本块放在 ``--by-raw-action`` 之后，每行形如
+  ``防御  观测 17 条（组内 30 行）  5 日 +2.90% 胜率 88.2%``；某个 horizon
+  没有有效观测时均值 / 胜率写 ``n/a``。分数分布与 ``--by-source`` 同口径
+  （``candidate_score``，至少一组有有效分数时才出现）。
+* JSON 的 ``regimes`` 键追加在 ``raw_actions`` 之后、``action`` 之前，结构
+  与 ``sources`` 对齐（``buckets`` / ``note``；buckets 每项
+  ``regime`` / ``n`` / ``horizons``）。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -116,11 +135,11 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
-``--stability`` / ``--by-source`` / ``--by-raw-action`` 关闭时（默认）输出与
-旧版逐字节一致；打开时新增键 ``kinds`` / ``stability`` / ``sources`` /
-``raw_actions`` **追加在既有键之后**（顺序固定为 ``kinds`` → ``stability``
-→ ``sources`` → ``raw_actions``），不改既有键序。``--action`` 同理只在过滤
-时把 ``action`` 追加在最后。
+``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime``
+关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` / ``stability`` /
+``sources`` / ``raw_actions`` / ``regimes`` **追加在既有键之后**（顺序固定为
+``kinds`` → ``stability`` → ``sources`` → ``raw_actions`` → ``regimes``），
+不改既有键序。``--action`` 同理只在过滤时把 ``action`` 追加在最后。
 """
 from __future__ import annotations
 
@@ -288,6 +307,33 @@ RAW_ACTIONS_FULL_KEYS = RAW_ACTIONS_KEYS + ("small_sample_min",)
 RAW_ACTION_SCORE_EMPTY = SOURCE_SCORE_EMPTY
 RAW_ACTION_SMALL_TEXT = SOURCE_SMALL_TEXT
 RAW_ACTION_SMALL_MARK = SOURCE_SMALL_MARK
+
+# --by-regime：按**信号日**（created_at 前 10 位）当天的大盘档位分组。档位判定
+# 惰性走 market_regime.regime_as_of()（只读库存、不联网），每个信号日只算一次；
+# 异常 / 非 dict / 取不到 / 不是三档之一（数据不足时它返回「未知」）都记
+# unknown，绝不抛出——档位是附加维度，取不到不该让整份报告失败。组顺序固定为
+# 进攻 → 中性 → 防御 → unknown，各组之和恒等于 rows。
+REGIME_ATTACK = "进攻"
+REGIME_NEUTRAL = "中性"
+REGIME_DEFENSE = "防御"
+REGIME_UNKNOWN = "unknown"
+REGIME_VALUES = (REGIME_ATTACK, REGIME_NEUTRAL, REGIME_DEFENSE)
+REGIME_ORDER = REGIME_VALUES + (REGIME_UNKNOWN,)
+REGIME_TITLE = "按大盘档位分组（regime；取不到的归 unknown）"
+REGIME_COUNTS_PREFIX = "档位行数："
+REGIME_NOTE = (
+    "信号日（created_at 前 10 位）当天的大盘档位；非进攻/中性/防御"
+    "或缺数据一律记 unknown。"
+)
+REGIMES_KEYS = ("buckets", "note")
+REGIME_KEYS = ("regime", "n", "horizons")
+REGIME_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
+REGIME_SUMMARY_KEYS = SOURCE_SUMMARY_KEYS
+REGIME_FULL_KEYS = REGIME_KEYS + ("score", "small_sample")
+REGIMES_FULL_KEYS = REGIMES_KEYS + ("small_sample_min",)
+REGIME_SCORE_EMPTY = SOURCE_SCORE_EMPTY
+REGIME_SMALL_TEXT = SOURCE_SMALL_TEXT
+REGIME_SMALL_MARK = SOURCE_SMALL_MARK
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -578,6 +624,84 @@ def raw_action_groups(rows) -> list[tuple[str, list]]:
     return [
         (name, grouped[name]) for name in RAW_ACTION_ORDER if grouped[name]
     ]
+
+
+def regime_day(raw, record: Mapping | None = None) -> str:
+    """取一行的**信号日**：``created_at`` 的前 10 个字符（``YYYY-MM-DD``）。
+
+    只截前 10 位，不解析、不校验：坏日期交给 ``regime_as_of`` 自己兜（它返回
+    「未知」，再由 ``make_regime_lookup`` 归到 ``unknown``）。行里**有**
+    ``created_at`` 列（哪怕是 NULL / 空串）就以它为准，取不到就是空串；只有整
+    列不存在时才退到 ``normalise_signal`` 归一后的 ``day``——真实库
+    ``load_signals`` 只 SELECT ``created_at``，测试注入的行则常用 ``day``。
+    """
+    if isinstance(raw, Mapping) and "created_at" in raw:
+        value = raw.get("created_at")
+        return "" if value is None else str(value).strip()[:10]
+    if isinstance(record, Mapping):
+        day = record.get("day")
+        return day if isinstance(day, str) else ""
+    return ""
+
+
+def make_regime_lookup():
+    """返回 ``day -> 档位`` 的查询函数：每个信号日只真正判一次（dict 缓存）。
+
+    ``market_regime`` 只有打开 ``--by-regime`` 时才 import（它会拉
+    ``bar_store``）；导入失败 / ``regime_as_of`` 抛异常 / 返回非 dict /
+    ``regime`` 取不到或不是 ``进攻`` / ``中性`` / ``防御`` 之一，一律返回
+    ``unknown``，绝不向上抛。空信号日不调用判定，直接用缓存记 ``unknown``。
+    """
+    cache: dict[str, str] = {}
+    module = None
+    loaded = False
+
+    def lookup(day) -> str:
+        nonlocal module, loaded
+        key = day.strip()[:10] if isinstance(day, str) else ""
+        if key in cache:
+            return cache[key]
+        if not key:
+            cache[key] = REGIME_UNKNOWN
+            return REGIME_UNKNOWN
+        if not loaded:
+            loaded = True
+            try:
+                from backend.engine import market_regime
+            except Exception:  # noqa: BLE001 - 缺模块只影响这一维，按 unknown
+                market_regime = None
+            module = market_regime
+        regime = REGIME_UNKNOWN
+        if module is not None:
+            try:
+                info = module.regime_as_of(key)
+            except Exception:  # noqa: BLE001 - 单日判定失败只影响这一天
+                info = None
+            if isinstance(info, Mapping):
+                value = info.get("regime")
+                if isinstance(value, str) and value in REGIME_VALUES:
+                    regime = value
+        cache[key] = regime
+        return regime
+
+    return lookup
+
+
+def regime_groups(records) -> list[tuple[str, list]]:
+    """按大盘档位分组：``[(档位, 记录), ...]``，固定顺序、空组不出现。
+
+    记录里必须已经有 ``regime`` 标记（``analyse`` 用 ``make_regime_lookup``
+    打的）；缺标记 / 认不出的值一律记 ``unknown``，每行只进一个组，各组行数
+    之和恒等于输入行数。
+    """
+    items = list(records)
+    grouped: dict[str, list] = {name: [] for name in REGIME_ORDER}
+    for record in items:
+        regime = record.get("regime") if isinstance(record, Mapping) else None
+        if regime not in REGIME_VALUES:
+            regime = REGIME_UNKNOWN
+        grouped[regime].append(record)
+    return [(name, grouped[name]) for name in REGIME_ORDER if grouped[name]]
 
 
 def normalise_signal(raw) -> dict | None:
@@ -1119,6 +1243,61 @@ def raw_action_report(
     return report
 
 
+def regime_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+) -> dict:
+    """``--by-regime`` 的报告块：每组每 horizon 的观测数 / 汇总。
+
+    ``records`` 必须是 ``analyse`` 里已经打好 ``regime`` 标记的记录
+    （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该档位的**信号
+    行数**（不看 K 线），各组之和等于 ``rows``；档位顺序固定为 进攻 → 中性 →
+    防御 → unknown，空组不出现。
+
+    分数分布与 ``small_sample`` 的门控与 ``source_report`` 完全一致：至少一组
+    有有效分数时才追加 ``score`` / ``small_sample`` / ``small_sample_min``，
+    整表没有分数（老库缺列）时三个键都不出现。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    scored: dict[str, dict | None] = {}
+    for name in REGIME_ORDER:
+        subset = [record for record in items if record.get("regime") == name]
+        if not subset:
+            continue
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if item.get("regime") == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                }
+            )
+        buckets.append(
+            {"regime": name, "n": len(subset), "horizons": sections}
+        )
+        scored[name] = score_summary(subset)
+
+    has_scores = any(stats is not None for stats in scored.values())
+    if has_scores:
+        for bucket in buckets:
+            bucket["score"] = scored[bucket["regime"]]
+            bucket["small_sample"] = is_small_sample(bucket)
+
+    report = {"buckets": buckets, "note": REGIME_NOTE}
+    if has_scores:
+        report["small_sample_min"] = SMALL_SAMPLE_MIN
+    return report
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -1128,6 +1307,7 @@ def _empty_payload(
     stability: bool = False,
     by_source: bool = False,
     by_raw_action: bool = False,
+    by_regime: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -1164,6 +1344,8 @@ def _empty_payload(
             "inferred": False,
             "note": RAW_ACTION_NOTE,
         }
+    if by_regime:
+        payload["regimes"] = {"buckets": [], "note": REGIME_NOTE}
     if action:
         payload[PAYLOAD_ACTION_KEY] = action
     return payload
@@ -1180,6 +1362,7 @@ def analyse(
     stability: bool = False,
     by_source: bool = False,
     by_raw_action: bool = False,
+    by_regime: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -1187,9 +1370,10 @@ def analyse(
     带 ``.get("date")/.get("close")`` 的 DataFrame；异常或坏形状按「没有行情」
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
-    ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` 默认
-    ``False``：此时返回的键序与旧版**完全一致**。打开后按 ``kinds`` →
-    ``stability`` → ``sources`` → ``raw_actions`` 的顺序追加到末尾。
+    ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` /
+    ``by_regime`` 默认 ``False``：此时返回的键序与旧版**完全一致**。打开后按
+    ``kinds`` → ``stability`` → ``sources`` → ``raw_actions`` → ``regimes``
+    的顺序追加到末尾。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -1205,13 +1389,18 @@ def analyse(
         inferred = source_is_inferred(raw_rows)
         for record, raw in zip(records, raw_rows):
             record["source"] = normalise_source(raw, infer=inferred)
-    if by_source or by_raw_action:
-        # 分数行两边共用：只打开 --by-raw-action 时也要能读 candidate_score。
+    if by_source or by_raw_action or by_regime:
+        # 分数行共用：只打开 --by-raw-action / --by-regime 时也要读
+        # candidate_score。
         for record, raw in zip(records, raw_rows):
             record["score"] = normalise_score(raw.get("candidate_score"))
     if by_raw_action:
         for record, raw in zip(records, raw_rows):
             record["raw_action"] = normalise_raw_action(raw)
+    if by_regime:
+        regime_of = make_regime_lookup()
+        for record, raw in zip(records, raw_rows):
+            record["regime"] = regime_of(regime_day(raw, record))
 
     cache: dict[str, object] = {}
 
@@ -1271,6 +1460,12 @@ def analyse(
         )
     if by_raw_action:
         payload["raw_actions"] = raw_action_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+        )
+    if by_regime:
+        payload["regimes"] = regime_report(
             records,
             items_by_horizon,
             parsed_horizons,
@@ -1687,6 +1882,58 @@ def _raw_action_block(payload: dict) -> list[str]:
     return lines
 
 
+def _regime_block(payload: dict) -> list[str]:
+    """``--by-regime`` 文本块：每档每 horizon 一行
+    ``档位  N 条（组内 M 行）  h 日 +x.xx% 胜率 y%``；组末再一行分数分布
+    （整份报告没读到分数时省略）。行格式与 ``_source_block`` 一致；标题行
+    已经写明「取不到的归 unknown」，所以这里不再单独印 note。
+    """
+    block = payload["regimes"]
+    buckets = block["buckets"]
+    lines = ["", REGIME_TITLE]
+    counts = [f"{bucket['regime']}={bucket['n']}" for bucket in buckets]
+    lines.extend(
+        _counts_line(
+            REGIME_COUNTS_PREFIX,
+            counts or ["无"],
+            "（合计 {}）".format(sum(bucket["n"] for bucket in buckets)),
+        )
+    )
+    for bucket in buckets:
+        for section in bucket["horizons"]:
+            summary = section["summary"]
+            lines.append(
+                "{}  观测 {} 条（组内 {} 行）  {} 日 {} 胜率 {}".format(
+                    bucket["regime"],
+                    section["observations"],
+                    bucket["n"],
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+        # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
+        # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
+        if "score" not in bucket:
+            continue
+        score = bucket["score"]
+        if score is None:
+            lines.append(REGIME_SCORE_EMPTY)
+            if bucket["small_sample"]:
+                lines.append(f"{bucket['regime']}  {REGIME_SMALL_TEXT}")
+            continue
+        score_line = "分数 均值 {} 中位 {}（n={}，缺 {}）".format(
+            _plain(score["mean"], SOURCE_SCORE_DIGITS),
+            _plain(score["median"], SOURCE_SCORE_DIGITS),
+            score["n"],
+            score["missing"],
+        )
+        if bucket["small_sample"]:
+            score_line += REGIME_SMALL_MARK
+        lines.append(score_line)
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -1719,6 +1966,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_source_block(payload))
         if "raw_actions" in payload:
             lines.extend(_raw_action_block(payload))
+        if "regimes" in payload:
+            lines.extend(_regime_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -1763,6 +2012,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_source_block(payload))
     if "raw_actions" in payload:
         lines.extend(_raw_action_block(payload))
+    if "regimes" in payload:
+        lines.extend(_regime_block(payload))
     return lines
 
 
@@ -1864,6 +2115,16 @@ def build_parser() -> argparse.ArgumentParser:
             "分组的条数 / 均值 / 胜率 / 分数分布，推断行以「(推断)」标注"
         ),
     )
+    parser.add_argument(
+        "--by-regime",
+        action="store_true",
+        dest="by_regime",
+        help=(
+            "追加按信号日（created_at 前 10 位）当天大盘档位"
+            "（进攻/中性/防御）分组的条数 / 均值 / 胜率 / 分数分布，"
+            "取不到档位的归 unknown"
+        ),
+    )
     return parser
 
 
@@ -1901,6 +2162,7 @@ def main(
             stability=args.stability,
             by_source=args.by_source,
             by_raw_action=args.by_raw_action,
+            by_regime=args.by_regime,
             action=args.action,
         )
         if args.as_json:
@@ -1921,6 +2183,7 @@ def main(
             stability=args.stability,
             by_source=args.by_source,
             by_raw_action=args.by_raw_action,
+            by_regime=args.by_regime,
             action=args.action,
         )
         if args.as_json:
@@ -1947,9 +2210,10 @@ def main(
         stability=args.stability,
         by_source=args.by_source,
         by_raw_action=args.by_raw_action,
+        by_regime=args.by_regime,
     )
-    # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions 之后），
-    # 不传则不加键。
+    # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions/regimes
+    # 之后），不传则不加键。
     if args.action:
         payload[PAYLOAD_ACTION_KEY] = args.action
     if args.as_json:
