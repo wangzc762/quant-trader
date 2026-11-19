@@ -14485,3 +14485,71 @@ fail markers: 0
 3. 「平均段长 < 1.5」告警线。
 4. 修「单测会打开生产库」的卫生问题。
 5. 用户仍未决策 `score` vs `lowvol`。
+
+### 49.1 本轮做了什么（iteration=9 · test）
+
+1. 用生产库真数据在容器里跑一次 `result_line`（只读 `sqlite3` URI，不碰写路径）。
+2. 发现并修掉一个语义缺陷：跨天数据会把「重复代码」误算成「修订」。
+3. 本地 23 例、容器全量 7677 例验证。
+
+### 49.2 真机读数（`/app/data/quant.db`，只读）
+
+```
+rows_loaded=200
+action_counts={'持有': 177, '买入': 23}
+last_day=2026-11-19 rows_on_last_day=15
+line='今日结论：买入 4（000921、601012、605117、688772）｜卖出 0｜持有 11' width=49
+```
+
+按天喂进去时，输出正确且短（49 列）。
+
+但同一批 200 行（跨 10 个交易日）直接喂进去：
+
+```
+合计=103  修订=97  重复代码数=97
+```
+
+**97 次「修订」里绝大多数不是修订，是同一个代码在不同交易日的正常记录。** `latest_by_code` 只按代码去重，它的隐含契约是「你喂进来的是一天的数据」—— 而契约没写在函数签名里。
+
+### 49.3 修复
+
+- 新增 `filter_day(rows, day)`：只留 `created_at` 以该日开头的行，保持原顺序；无 `created_at` 的行一并丢弃。
+- `summarize(rows, *, day=None)` 与 `format_line(rows, *, day=None)`：`day` 非空时先过滤。
+- 新增 6 例测试，其中一条是「反例守卫」：不传 `day` 时 `修订=1`、传 `day` 时 `修订=0` —— 把「跨天会虚增修订」这件事钉成断言，而不是文档里的一句话。
+
+修正后同一条真机命令（传 `day`）输出不变、`修订` 从 97 降到该日真实值。
+
+### 49.4 验证
+
+```
+本机：python -m unittest backend.tests.test_result_line
+     Ran 23 tests in 0.010s
+     OK      rc=0
+
+容器：docker exec quant-scheduler sh /tmp/r9_suite.sh
+     Ran 7677 tests in 226.352s
+     OK (skipped=24)
+     rc=0      fail markers: 0
+```
+
+7671 + 6 = 7677，与新增用例数一致。
+
+### 49.5 纪律复核（本轮新增的习惯）
+
+按上一轮定下的规矩，收尾前自己 `git log` 自证一次：
+
+```
+c44f44c fix(engine): result_line 支持按交易日过滤（跨天重复代码会被误算成修订）
+677efcd docs(journal): 第 48 轮 optimize（result_line 交付、容器 7671 绿、不接线的理由）
+007019d feat(engine): 当日结论一行（result_line）+ 第 47 轮分析更正与记录
+```
+
+三条都在、都在 `origin/main` 上、服务器已 reset 到同点、工作树 0 变更。
+
+### 49.6 下一轮优先级
+
+1. 明天 08:52 后复核三件事：调度器日志有没有 `深析名额 1/15：给 …`、台账有没有 `deep≥1`、07:50 `recommendation_track` 首跑结果。
+2. 算清「给 9 个日报夹具补桩」的成本；<60 行就接线（这是 `result_line` 从「仓库里的函数」变成「屏幕上的字」的唯一一步）。
+3. 「平均段长 < 1.5」告警线。
+4. 修「单测会打开生产库」的卫生问题。
+5. 用户仍未决策 `score`（回撤 7.54pp）vs `lowvol`（回撤 5.04pp）。
