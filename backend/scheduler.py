@@ -449,6 +449,159 @@ def _want_deep_analysis(*, fast: bool, skip_deep_today: bool,
     return True
 
 
+# ── 深析名额排序 ──────────────────────────────────────────────────
+# 日额度通常只够 1 次深析（600k 限额 / 单只预留约 573k），而 8 路并发下
+# 「谁先抢到锁谁拿名额」纯看调度顺序：日志里只剩「预算用尽，X 降级」，
+# 事后无法回答「为什么是它」。这里在开跑前先按「持仓市值 → 候选评分」
+# 排一个固定次序，名额只发给排在前面（rank < 名额）的标的；名额够所有
+# 标的时计划不启用，行为与改动前完全一致。
+
+
+def _to_float(value) -> float:
+    """排序用的脏值一律当 0：市值/评分写坏了也不能把盘前主流程带挂。"""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _position_market_values(positions) -> dict[str, float]:
+    """sim 持仓 → ``{代码: 市值}``；现价缺失时回落成本价（与总资产同口径）。"""
+    values: dict[str, float] = {}
+    for pos in positions or ():
+        if not isinstance(pos, dict):
+            continue
+        code = _norm_code(pos.get("stock_code"))
+        price = pos.get("current_price") or pos.get("avg_cost") or 0
+        values[code] = _to_float(price) * _to_float(pos.get("quantity"))
+    return values
+
+
+def _deep_slot_quota(limits: dict, spend: dict, reserve: int) -> int | None:
+    """今天按 ``reserve`` 的口径还能放行几次深析；``None`` = 不设名额。
+
+    口径必须与 ``_reserve_deep_slot`` 一致，否则会出现「计划说还能跑 N 次、
+    闸门却因为预扣越线拦掉」：token 维度 ``(token_limit - used) // reserve``，
+    调用维度 ``call_limit - calls``，两个维度取小；某维度限额为 0（= 不限）
+    就不参与。
+
+    ``None`` 的两种情况都表示「不构成名额」：两项限额都没配（原本就是全放
+    行）；或只配了 token 限额而 ``reserve <= 0``（不预扣 = 花不出 token）。
+    """
+    try:
+        token_limit = int((limits or {}).get("token_limit") or 0)
+    except (TypeError, ValueError):
+        token_limit = 0
+    try:
+        call_limit = int((limits or {}).get("call_limit") or 0)
+    except (TypeError, ValueError):
+        call_limit = 0
+    if token_limit <= 0 and call_limit <= 0:
+        return None
+    try:
+        need = int(reserve or 0)
+    except (TypeError, ValueError):
+        need = 0
+    slots: list[int] = []
+    if token_limit > 0 and need > 0:
+        try:
+            used = int((spend or {}).get("tokens") or 0)
+        except (TypeError, ValueError):
+            used = 0
+        slots.append(max(0, token_limit - used) // need)
+    if call_limit > 0:
+        try:
+            used_calls = int((spend or {}).get("calls") or 0)
+        except (TypeError, ValueError):
+            used_calls = 0
+        slots.append(max(0, call_limit - used_calls))
+    return min(slots) if slots else None
+
+
+def _deep_slot_plan(*, codes, position_codes, holding_values, candidate_map,
+                    limits: dict, spend: dict, reserve: int) -> dict | None:
+    """把今日深析名额排成一个固定次序（纯函数，不碰数据库/文件）。
+
+    次序：持仓按市值降序 → 候选按评分降序 → 其余不在名单里的标的没有 rank。
+    排序是稳定的：市值/评分相同就保持分析队列里的原顺序，复盘时次序可复现。
+
+    Returns:
+        ``None`` 表示**不启用**名额计划，调用方必须原样走既有的预算闸门
+        （也因此不新增日志）：
+        * 未配限额 / 今天一次都放不了（quota 为 ``None`` 或 ``<= 0``）；
+        * 名额 ≥ 标的数（没有稀缺到需要分配，全员照旧可深析）；
+        * 名单里一只都没有（例如 sim 自选股 + 当日无候选的批次 —— 此时
+          拦掉未排名的标的等于把整批深析关掉，不能这么干）。
+        否则返回 ``{"order", "ranks", "quota", "total", "labels"}``。
+    """
+    quota = _deep_slot_quota(limits, spend, reserve)
+    if quota is None or quota <= 0:
+        return None
+    base = list(dict.fromkeys(
+        _norm_code(c) for c in (codes or ()) if c))
+    if not base or quota >= len(base):
+        return None
+    held = {_norm_code(c) for c in (position_codes or ()) if c}
+    values = holding_values or {}
+    order: list[str] = [c for c in base if c in held]
+    order.sort(key=lambda c: -_to_float(values.get(c)))
+    labels = {c: "持仓市值 %.2f 元" % _to_float(values.get(c)) for c in order}
+    picked = set(order)
+    rest = [c for c in base if c not in picked and c in (candidate_map or {})]
+    rest.sort(key=lambda c: -_to_float((candidate_map.get(c) or {}).get("score")))
+    for c in rest:
+        order.append(c)
+        labels[c] = "候选评分 %.3f" % _to_float(
+            (candidate_map.get(c) or {}).get("score"))
+    if not order:
+        return None
+    return {"order": order,
+            "ranks": {c: i for i, c in enumerate(order)},
+            "quota": int(quota),
+            "total": len(base),
+            "labels": labels}
+
+
+def _deep_slot_rank(plan: dict | None, code) -> int | None:
+    """这只标的在今日深析次序里的 rank；不在名单里返回 ``None``。"""
+    if not plan:
+        return None
+    try:
+        return (plan.get("ranks") or {}).get(_norm_code(code))
+    except Exception:             # 脏 code 不该挡住分析
+        return None
+
+
+def _deep_slot_allows(plan: dict | None, code) -> bool:
+    """这只标的是否被名额计划允许走深析（``plan is None`` = 不启用，都允许）。"""
+    if not plan:
+        return True
+    rank = _deep_slot_rank(plan, code)
+    if rank is None:
+        return False
+    return rank < int(plan.get("quota") or 0)
+
+
+def _log_deep_slot_plan(plan: dict | None, mode: str) -> str | None:
+    """把「这个名额给了谁、按什么排的」打成一行 INFO。
+
+    不启用计划时静默（名额 0 / 全部被闸门跳过 / 名额够所有人都不打印）。
+    返回消息串，便于测试直接断言格式。
+    """
+    if not plan:
+        return None
+    order = list(plan.get("order") or ())
+    if not order:
+        return None
+    head = order[0]
+    label = (plan.get("labels") or {}).get(head) or ""
+    message = "深析名额 %d/%d：给 %s（%s）" % (
+        min(int(plan.get("quota") or 0), len(order)),
+        int(plan.get("total") or 0), head, label)
+    logger.info("[%s] %s", mode, message)
+    return message
+
+
 def _sim_total_assets() -> float | None:
     """模拟账户总资产（现金 + 持仓市值）；算不出来返回 None。"""
     try:
@@ -754,8 +907,13 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     # 不能用 holding_codes —— sim 的 fixed_stocks 是自选股，不是持仓。
     if mode == "real":
         position_codes = {_norm_code(h.get("stock_code")) for h in (real_holdings or [])}
+        # 名额排序用：portfolio_ctx 里已按现价（缺失回落成本价）算好每只的市值。
+        holding_values = {c: _to_float((portfolio_ctx.get(c) or {}).get("market_value"))
+                          for c in position_codes}
     else:
-        position_codes = {_norm_code(p.get("stock_code")) for p in storage.list_positions()}
+        _sim_positions = storage.list_positions() or []
+        position_codes = {_norm_code(p.get("stock_code")) for p in _sim_positions}
+        holding_values = _position_market_values(_sim_positions)
     mode_label = ("快速巡检" if fast else
                   "深度分析（持仓快速巡检）" if holdings_fast else "深度分析")
     logger.info(f"[{mode}] 分析队列（{mode_label}）：{all_stocks}")
@@ -826,6 +984,12 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             want_deep = _want_deep_analysis(
                 fast=fast, skip_deep_today=skip_deep_today,
                 holdings_fast=holdings_fast, is_holding=code in holding_codes)
+            if want_deep and not _deep_slot_allows(deep_plan, code):
+                # 名额不够时只做快速分析：次序在开跑前就定了，先抢到锁不再有用。
+                # 不预扣、也不计入 deep_budget_skips —— 这是「没排上」，不是
+                # 「预算用尽」，后者才该是 WARNING。
+                logger.debug("[%s] 深析名额未轮到 %s，走快速分析", mode, code)
+                want_deep = False
             if want_deep and (deep_limits.get("token_limit")
                               or deep_limits.get("call_limit")):
                 verdict = {"allow": True, "reason": None}
@@ -983,6 +1147,9 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
     deep_budget_skips: list[str] = []
     deep_budget_lock = threading.Lock()
     deep_state: dict = {"spend": deep_spend, "reserved": 0, "at": time.monotonic()}
+    # 今日深析名额次序（None = 不启用计划，走原有预算闸门）；稍后按
+    # 「持仓市值 → 候选评分」排好再填，_analyze_one 只读它。
+    deep_plan: dict | None = None
     try:
         from backend.engine import deep_budget as _deep_budget
         deep_limits = _deep_budget.read_limits()
@@ -1067,6 +1234,25 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         if skip_deep_today:
             logger.warning("[%s] 今日没有可执行候选（%s），%s 只候选全部降级为快速分析",
                            mode, skip_deep_reason, len(screened))
+
+    # ── 深析名额排序：开跑前定好「谁配拿这一个名额」，并发抢锁不再决定结果 ──
+    # 只对「本来就有资格深析」的标的排序（fast / 全部跳过 / holdings_fast 的
+    # 持仓天然不参与）；排序/打日志失败都不许挡住分析，退回原预算闸门。
+    try:
+        deep_slot_codes = [
+            c for c in all_stocks
+            if _want_deep_analysis(fast=fast, skip_deep_today=skip_deep_today,
+                                   holdings_fast=holdings_fast,
+                                   is_holding=c in holding_codes)
+        ]
+        deep_plan = _deep_slot_plan(
+            codes=deep_slot_codes, position_codes=position_codes,
+            holding_values=holding_values, candidate_map=candidate_map,
+            limits=deep_limits, spend=deep_spend, reserve=deep_reserve)
+        _log_deep_slot_plan(deep_plan, mode)
+    except Exception as e:        # 排序是旁路，算不出来就按原样跑
+        logger.debug("[%s] 深析名额排序失败，按原预算闸门执行: %s", mode, e)
+        deep_plan = None
 
     # ── 新闻预热：顺序打分 15 只要 30+ 秒，先并发把缓存填好 ──
     # 放在分析循环之前、候选已定的位置；失败不影响主流程（缓存自然冷启动）。

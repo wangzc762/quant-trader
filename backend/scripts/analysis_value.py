@@ -1,0 +1,817 @@
+"""分析层信号的信息量：分层收益 / 基准超额 / 同日 rank IC / 置信度分位。
+
+结论只落在 SQLite 的 ``signals`` 表（Mongo 里没有 action/confidence），所以这个
+脚本直接只读打开 ``backend.storage.DB_PATH``（可用 ``QUANT_DB_PATH`` 覆盖），把
+``mode='real'`` 的买入/持有/卖出记录当成观测，再用 ``bar_store.load_bars`` 的
+日线算未来收益。
+
+K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；线上
+``daily_bars`` 在 42.2 之后又补过数据，读数会变）。需要看活库时设
+``QUANT_BARS_COLLECTION=daily_bars``。
+
+口径（与第 42 轮 42.2 的测量脚本一致，复现 A/B/C/D 数字）：
+
+* 入场 = 信号当日收盘，出场 = **个股自身日线序列**里其后第 n 个交易日收盘；
+  持有期还没走完 / 停牌缺价一律记 ``None``，不拿更晚的价格凑数。
+* 基准超额 = 个股收益 − 基准（默认 ``IDX000300``）自身序列同日的 n 日收益；
+  基准缺 K 线时只跳过超额，分层收益和 IC 照算。
+* 同日横截面 rank IC：每个信号日一个截面，置信度 / 动作序数与未来收益做
+  Spearman；单日少于 ``MIN_CROSS_SECTION``（5）条不参与。动作序数按用户约定
+  ``买入=2 / 持有=1 / 卖出=0``（Spearman 对仿射变换不变）。
+* 置信度分位：``<0.50`` / ``0.50-0.60`` / ``0.60-0.70`` / ``>=0.70``；先减去
+  当日全部有效观测的均值（demean），再看组均值和胜率（demeaned > 0）。
+* **不按 (day, code) 去重**：一天内可能对同一标的做多次分析（盘前/盘中），
+  42.2 的 n=19/222/33 就是行数；这里保持同一口径，避免悄悄换掉基线。
+
+只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
+返回 0；``--json`` 的键序固定，便于跨机器 diff。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from datetime import date
+from pathlib import Path
+from statistics import fmean, median
+
+# 直接 `python backend/scripts/analysis_value.py` 时把仓库根目录放回 sys.path；
+# `python -m backend.scripts.analysis_value` 和测试导入时 __package__ 非空，不动。
+if __package__ in (None, ""):
+    _here = Path(__file__).resolve()
+    if len(_here.parents) >= 3:
+        sys.path.insert(0, str(_here.parents[2]))
+
+from backend.engine import bar_store  # noqa: E402
+from backend.engine.factor_ic import _spearman  # noqa: E402
+from backend.engine.recommendation_track import (  # noqa: E402
+    LINE_WIDTH,
+    _clip,
+    _fetch_series,
+    _iso_day,
+    _num,
+    _pad_cell,
+    _round,
+    forward_return,
+)
+
+DEFAULT_BENCHMARK = "IDX000300"
+DEFAULT_HORIZONS = (5, 10, 20)
+DEFAULT_BARS_COLLECTION = "daily_bars_frozen"
+ACTION_ORDER = ("买入", "持有", "卖出")
+ACTION_ORDINAL = {"买入": 2, "持有": 1, "卖出": 0}
+MIN_CROSS_SECTION = 5
+
+# 分位边界：正好 0.50 / 0.60 / 0.70 归后一档（与 42.2 的 `q=` 链一致）。
+BUCKETS = (
+    ("<0.50", None, 0.50),
+    ("0.50-0.60", 0.50, 0.60),
+    ("0.60-0.70", 0.60, 0.70),
+    (">=0.70", 0.70, None),
+)
+
+PAYLOAD_KEYS = (
+    "mode",
+    "benchmark",
+    "benchmark_available",
+    "since",
+    "rows",
+    "days",
+    "first_day",
+    "last_day",
+    "horizons",
+    "error",
+)
+SECTION_KEYS = ("horizon", "observations", "tiers", "excess", "ic", "buckets")
+TIER_KEYS = ("action", "ordinal", "n", "mean", "median", "win_rate")
+EXCESS_KEYS = ("available", "rows")
+IC_KEYS = ("min_obs", "sections", "days", "confidence", "action")
+METRIC_KEYS = ("n", "mean", "median", "positive")
+BUCKET_KEYS = ("bucket", "low", "high", "n", "mean", "median", "win_rate")
+
+_ACTION_ALIASES = {
+    "buy": "买入",
+    "hold": "持有",
+    "sell": "卖出",
+}
+
+
+class SignalDataError(RuntimeError):
+    """信号库读不了（文件不存在 / 没有 signals 表 / 只读打开失败）。"""
+
+
+# ---------------------------------------------------------------------------
+# 参数与字段归一
+# ---------------------------------------------------------------------------
+
+def parse_horizons(value) -> tuple[int, ...]:
+    """把 ``"1,5,10"`` / ``(1, 5)`` 归一成去重升序的正整数元组。
+
+    0、负数、小数、空串都算非法，抛 ``ValueError``（CLI 会把它变成 rc=2）。
+    """
+    if value is None:
+        return DEFAULT_HORIZONS
+    if isinstance(value, str):
+        parts: list = value.split(",")
+    else:
+        try:
+            parts = list(value)
+        except TypeError:
+            raise ValueError("horizons 必须是逗号分隔的正整数") from None
+    numbers: set[int] = set()
+    for part in parts:
+        text = str(part).strip()
+        if not text:
+            raise ValueError("horizons 里有空项")
+        try:
+            number = int(text, 10)
+        except ValueError:
+            raise ValueError(f"非法 horizon：{text!r}（必须是正整数）") from None
+        if number < 1:
+            raise ValueError(f"非法 horizon：{number}（必须 >= 1）")
+        numbers.add(number)
+    if not numbers:
+        raise ValueError("horizons 不能为空")
+    return tuple(sorted(numbers))
+
+
+def parse_day(value) -> str | None:
+    """严格 ``YYYY-MM-DD``；``2026-1-5`` / ``2026/01/05`` 都不认。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) != 10:
+        return None
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.isoformat() if parsed.isoformat() == text else None
+
+
+def canonical_action(value) -> str | None:
+    """把动作收成 ``买入/持有/卖出``；英文别名也认，未知动作返回 ``None``。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text in ACTION_ORDINAL:
+        return text
+    return _ACTION_ALIASES.get(text.casefold())
+
+
+def action_ordinal(value) -> int | None:
+    """动作序数：买入=2 / 持有=1 / 卖出=0；未知动作 ``None``。"""
+    canonical = canonical_action(value)
+    if canonical is None:
+        return None
+    return ACTION_ORDINAL[canonical]
+
+
+def bucket_index(confidence) -> int:
+    """置信度落在第几档；``None`` 当 0（与 ``confidence or 0`` 同口径）。"""
+    number = _num(confidence)
+    if number is None:
+        number = 0.0
+    if number < 0.50:
+        return 0
+    if number < 0.60:
+        return 1
+    if number < 0.70:
+        return 2
+    return 3
+
+
+def normalise_signal(raw) -> dict | None:
+    """把一行 signals 记录收成 ``{day, code, action, confidence}``。
+
+    日期优先取 ``day``（注入的测试数据常用），没有再取 ``created_at`` 的前
+    10 位；取不到日期 / 代码 / 动作的行直接丢掉，confidence 缺失按 0。
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    day = _iso_day(raw.get("day"))
+    if day is None:
+        day = _iso_day(raw.get("created_at"))
+    if day is None:
+        return None
+
+    code_value = raw.get("stock_code")
+    if code_value is None or not str(code_value).strip():
+        code_value = raw.get("code")
+    if code_value is None:
+        return None
+    code = str(code_value).strip()
+    if not code:
+        return None
+
+    action = canonical_action(raw.get("action"))
+    if action is None:
+        return None
+
+    confidence = _num(raw.get("confidence"))
+    if confidence is None:
+        confidence = 0.0
+    return {"day": day, "code": code, "action": action, "confidence": confidence}
+
+
+# ---------------------------------------------------------------------------
+# 统计原语（全部可注入假数据，测试直接调用）
+# ---------------------------------------------------------------------------
+
+def summarise(values: Iterable[float]) -> dict:
+    """收益序列的 n / 均值 / 中位 / 胜率（>0 占比，百分数）。"""
+    items = [float(value) for value in values if value is not None]
+    if not items:
+        return {"n": 0, "mean": None, "median": None, "win_rate": None}
+    return {
+        "n": len(items),
+        "mean": _round(fmean(items), 2),
+        "median": _round(median(items), 2),
+        "win_rate": _round(sum(1 for value in items if value > 0) / len(items) * 100.0, 1),
+    }
+
+
+def _metric(values: Iterable[float]) -> dict:
+    """IC 序列：n 个有定义的 IC、均值/中位、>0 的天数。"""
+    items = [float(value) for value in values if value is not None]
+    if not items:
+        return {"n": 0, "mean": None, "median": None, "positive": 0}
+    return {
+        "n": len(items),
+        "mean": _round(fmean(items), 3),
+        "median": _round(median(items), 3),
+        "positive": sum(1 for value in items if value > 0),
+    }
+
+
+def observations(records, series_for, bench, horizon: int) -> list[dict]:
+    """给每个信号补上个股 n 日收益和（有基准时的）超额，算不出的丢掉。"""
+    result: list[dict] = []
+    for record in records:
+        series = _fetch_series(series_for, record["code"])
+        if series is None:
+            continue
+        ret = forward_return(series[0], series[1], record["day"], horizon)
+        if ret is None:
+            continue
+        excess = None
+        if bench is not None:
+            bench_ret = forward_return(bench[0], bench[1], record["day"], horizon)
+            if bench_ret is not None:
+                excess = _round(ret - bench_ret, 6)
+        result.append({**record, "ret": ret, "excess": excess})
+    return result
+
+
+def tier_rows(items: list[dict]) -> list[dict]:
+    """按动作分层的原始收益表（固定 买入/持有/卖出 三行）。"""
+    rows: list[dict] = []
+    for action in ACTION_ORDER:
+        stats = summarise(
+            item["ret"] for item in items if item["action"] == action
+        )
+        rows.append(
+            {
+                "action": action,
+                "ordinal": ACTION_ORDINAL[action],
+                "n": stats["n"],
+                "mean": stats["mean"],
+                "median": stats["median"],
+                "win_rate": stats["win_rate"],
+            }
+        )
+    return rows
+
+
+def excess_rows(items: list[dict]) -> list[dict]:
+    """按动作分层的基准超额（pp）；没有超额的行不计入。"""
+    rows: list[dict] = []
+    for action in ACTION_ORDER:
+        stats = summarise(
+            item["excess"]
+            for item in items
+            if item["action"] == action and item["excess"] is not None
+        )
+        rows.append(
+            {
+                "action": action,
+                "ordinal": ACTION_ORDINAL[action],
+                "n": stats["n"],
+                "mean": stats["mean"],
+                "median": stats["median"],
+                "win_rate": stats["win_rate"],
+            }
+        )
+    return rows
+
+
+def cross_section_ic(items: list[dict]) -> dict:
+    """同日横截面 rank IC。
+
+    ``sections`` 是「单日 >= MIN_CROSS_SECTION 条」的截面天数；``days`` 是
+    置信度 IC 真正有定义的「有效天」（与 42.2 的 C 表一致，也等于
+    ``confidence.n``）。动作 IC 有定义的天数可能更少，见 ``action.n``。
+    """
+    by_day: dict[str, list[dict]] = defaultdict(list)
+    for item in items:
+        by_day[item["day"]].append(item)
+
+    sections = [
+        group for group in by_day.values()
+        if len(group) >= MIN_CROSS_SECTION
+    ]
+    confidence_ics: list[float] = []
+    action_ics: list[float] = []
+    for group in sections:
+        returns = [item["ret"] for item in group]
+        confidence_ic = _spearman(
+            [item["confidence"] for item in group], returns
+        )
+        if confidence_ic is not None:
+            confidence_ics.append(confidence_ic)
+        action_ic = _spearman(
+            [ACTION_ORDINAL[item["action"]] for item in group], returns
+        )
+        if action_ic is not None:
+            action_ics.append(action_ic)
+
+    return {
+        "min_obs": MIN_CROSS_SECTION,
+        "sections": len(sections),
+        "days": len(confidence_ics),
+        "confidence": _metric(confidence_ics),
+        "action": _metric(action_ics),
+    }
+
+
+def confidence_buckets(items: list[dict]) -> list[dict]:
+    """置信度分位 → 同日 demean 收益；固定四档，空档也保留。"""
+    by_day: dict[str, list[float]] = defaultdict(list)
+    for item in items:
+        by_day[item["day"]].append(item["ret"])
+    day_means = {
+        day: fmean(returns) for day, returns in by_day.items()
+    }
+
+    groups: list[list[float]] = [[] for _ in BUCKETS]
+    for item in items:
+        index = bucket_index(item["confidence"])
+        groups[index].append(item["ret"] - day_means[item["day"]])
+
+    rows: list[dict] = []
+    for (label, low, high), values in zip(BUCKETS, groups):
+        stats = summarise(values)
+        rows.append(
+            {
+                "bucket": label,
+                "low": low,
+                "high": high,
+                "n": stats["n"],
+                "mean": stats["mean"],
+                "median": stats["median"],
+                "win_rate": stats["win_rate"],
+            }
+        )
+    return rows
+
+
+def _empty_payload(
+    since: str | None,
+    benchmark: str,
+    *,
+    error: str | None = None,
+) -> dict:
+    return {
+        "mode": "real",
+        "benchmark": benchmark,
+        "benchmark_available": False,
+        "since": since,
+        "rows": 0,
+        "days": 0,
+        "first_day": None,
+        "last_day": None,
+        "horizons": [],
+        "error": error,
+    }
+
+
+def analyse(
+    signals: Iterable[Mapping],
+    series_for,
+    *,
+    horizons=DEFAULT_HORIZONS,
+    benchmark: str = DEFAULT_BENCHMARK,
+    since: str | None = None,
+) -> dict:
+    """把 signals 行 + K 线取数器变成固定键序的报告 dict。
+
+    ``series_for(code)`` 返回 ``(dates, closes)`` / ``{"dates","closes"}`` /
+    带 ``.get("date")/.get("close")`` 的 DataFrame；异常或坏形状按「没有行情」
+    处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
+    """
+    parsed_horizons = parse_horizons(horizons)
+
+    records: list[dict] = []
+    for raw in signals or ():
+        record = normalise_signal(raw)
+        if record is not None:
+            records.append(record)
+
+    cache: dict[str, object] = {}
+
+    def get_series(code: str):
+        if code not in cache:
+            cache[code] = _fetch_series(series_for, code)
+        return cache[code]
+
+    bench = get_series(benchmark) if (benchmark and records) else None
+    days = {record["day"] for record in records}
+    sections: list[dict] = []
+    for horizon in parsed_horizons:
+        items = observations(records, get_series, bench, horizon)
+        sections.append(
+            {
+                "horizon": horizon,
+                "observations": len(items),
+                "tiers": tier_rows(items),
+                "excess": {
+                    "available": bench is not None,
+                    "rows": excess_rows(items),
+                },
+                "ic": cross_section_ic(items),
+                "buckets": confidence_buckets(items),
+            }
+        )
+
+    return {
+        "mode": "real",
+        "benchmark": benchmark,
+        "benchmark_available": bench is not None,
+        "since": since,
+        "rows": len(records),
+        "days": len(days),
+        "first_day": min(days) if days else None,
+        "last_day": max(days) if days else None,
+        "horizons": sections,
+        "error": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 真实数据源（只读；测试用注入替身，不碰 Mongo / 真库）
+# ---------------------------------------------------------------------------
+
+def load_signals(since: str | None = None, db_path=None) -> list[dict]:
+    """只读读取 ``signals`` 表的 real 分析记录。
+
+    不用 ``storage.get_conn()``：它会在首次连接时建表/补列（写操作），而这里
+    只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
+    """
+    from backend import storage
+
+    path = Path(db_path) if db_path is not None else Path(storage.DB_PATH)
+    if not path.exists():
+        raise SignalDataError(f"信号库不存在：{path}")
+    uri = path.resolve().as_uri() + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        raise SignalDataError(f"无法只读打开信号库 {path}：{exc}") from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        sql = (
+            "SELECT stock_code, action, confidence, created_at "
+            "FROM signals "
+            "WHERE mode='real' AND action IN ('买入', '持有', '卖出')"
+        )
+        params: list[str] = []
+        if since:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY created_at, id"
+        return [dict(row) for row in conn.execute(sql, params)]
+    except sqlite3.Error as exc:
+        raise SignalDataError(f"读取 signals 失败：{exc}") from exc
+    finally:
+        conn.close()
+
+
+def make_series_for(collection: str | None = None):
+    """返回带缓存的 ``bar_store.load_bars`` 取数器（异常降级成无行情）。
+
+    默认读 ``daily_bars_frozen``：42.2 的 A/B/C/D 就是这份冻结快照。线上
+    ``daily_bars`` 在 42.2 之后补过数据，直接读它会得到另一组 n。需要对照
+    活库时传 ``collection="daily_bars"`` 或设 ``QUANT_BARS_COLLECTION``。
+
+    ``bar_store.load_bars`` 只认模块级 ``COLL``，这里在单次取数前后临时
+    切换并恢复；CLI 是单线程，不会和别的取数并发。
+    """
+    target = (
+        collection
+        or os.getenv("QUANT_BARS_COLLECTION")
+        or DEFAULT_BARS_COLLECTION
+    ).strip()
+    cache: dict[str, object] = {}
+
+    def series_for(code: str):
+        key = str(code).strip()
+        if key not in cache:
+            original = bar_store.COLL
+            try:
+                if original != target:
+                    bar_store.COLL = target
+                cache[key] = bar_store.load_bars(key)
+            except Exception:  # noqa: BLE001 - 单只票读挂了不该拖垮整批
+                cache[key] = None
+            finally:
+                if bar_store.COLL != original:
+                    bar_store.COLL = original
+        return cache[key]
+
+    return series_for
+
+
+# ---------------------------------------------------------------------------
+# 文本报告（行宽 <= LINE_WIDTH 显示列；中文按 2 列）
+# ---------------------------------------------------------------------------
+
+def _signed(value, digits: int = 2) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+.{digits}f}"
+
+
+def _rate(value) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.1f}%"
+
+
+def _table(headers, widths, rows) -> list[str]:
+    aligns = ["left"] + ["right"] * (len(widths) - 1)
+    lines = [
+        "  ".join(
+            _pad_cell(text, width, align)
+            for text, width, align in zip(headers, widths, aligns)
+        ),
+        "-" * (sum(widths) + 2 * (len(widths) - 1)),
+    ]
+    for row in rows:
+        lines.append(
+            "  ".join(
+                _pad_cell(str(cell), width, align)
+                for cell, width, align in zip(row, widths, aligns)
+            )
+        )
+    return lines
+
+
+def _tier_table(rows: list[dict]) -> list[str]:
+    body = [
+        [
+            row["action"],
+            str(row["n"]),
+            _signed(row["mean"]),
+            _signed(row["median"]),
+            _rate(row["win_rate"]),
+        ]
+        for row in rows
+    ]
+    return _table(["动作", "n", "均值", "中位", "胜率"], [6, 6, 9, 9, 8], body)
+
+
+def _ic_table(section: dict) -> list[str]:
+    body = []
+    for label, key in (("置信度", "confidence"), ("动作", "action")):
+        metric = section[key]
+        positive = (
+            f"{metric['positive']}/{metric['n']}" if metric["n"] else "-"
+        )
+        body.append(
+            [
+                label,
+                str(section["sections"]),
+                str(metric["n"]),
+                _signed(metric["mean"], 3),
+                _signed(metric["median"], 3),
+                positive,
+            ]
+        )
+    return _table(
+        ["指标", "截面≥5", "有效天", "均值", "中位", "正/总"],
+        [10, 8, 8, 9, 9, 9],
+        body,
+    )
+
+
+def _bucket_table(rows: list[dict]) -> list[str]:
+    body = [
+        [
+            row["bucket"],
+            str(row["n"]),
+            _signed(row["mean"]),
+            _signed(row["median"]),
+            _rate(row["win_rate"]),
+        ]
+        for row in rows
+    ]
+    return _table(["区间", "n", "均值", "中位", "胜率"], [12, 6, 9, 9, 8], body)
+
+
+def render_text(payload: dict) -> list[str]:
+    """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
+    head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
+    if payload["since"]:
+        head += f"  since={payload['since']}"
+    if payload["first_day"] and payload["last_day"]:
+        head += f"  {payload['first_day']} ~ {payload['last_day']}"
+    lines = [head]
+    lines.append(
+        "基准 {}：{}".format(
+            payload["benchmark"] or "-",
+            "可用" if payload["benchmark_available"] else "不可用（超额留空）",
+        )
+    )
+    lines.append("=" * 88)
+
+    if payload["error"]:
+        lines.append(f"错误：{payload['error']}")
+        return lines
+    if not payload["horizons"]:
+        lines.append("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
+        return lines
+
+    for section in payload["horizons"]:
+        horizon = section["horizon"]
+        lines.append("")
+        lines.append(
+            f"horizon {horizon} 交易日 · 有效观测 {section['observations']}"
+        )
+        if section["observations"] == 0:
+            lines.append("  没有可用收益：K 线缺失或持有期尚未走完。")
+
+        lines.append("分层均值（%）")
+        lines.extend(_tier_table(section["tiers"]))
+
+        lines.append("")
+        if section["excess"]["available"]:
+            lines.append(f"超额（相对 {payload['benchmark']}，pp）")
+            lines.extend(_tier_table(section["excess"]["rows"]))
+        else:
+            lines.append(
+                f"超额（相对 {payload['benchmark']}）：基准无 K 线，已跳过"
+            )
+
+        lines.append("")
+        lines.append(
+            "同日横截面 rank IC（单日 >=5 条；动作序数 买入=2/持有=1/卖出=0）"
+        )
+        lines.extend(_ic_table(section["ic"]))
+
+        lines.append("")
+        lines.append("置信度分位（同日 demean，%）")
+        lines.extend(_bucket_table(section["buckets"]))
+
+    if all(section["observations"] == 0 for section in payload["horizons"]):
+        lines.append("")
+        lines.append("提示：没有可用 K 线，检查 Mongo daily_bars / 代码覆盖。")
+    return lines
+
+
+def _emit(lines: list[str]) -> None:
+    for line in lines:
+        print(_clip(line, LINE_WIDTH))
+
+
+def _stderr_note(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _tolerant_streams() -> None:
+    """Windows 控制台编码不一定是 UTF-8，坏字符替换掉，别让报告崩。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _horizons_arg(value: str) -> tuple[int, ...]:
+    try:
+        return parse_horizons(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _since_arg(value: str) -> str:
+    day = parse_day(value)
+    if day is None:
+        raise argparse.ArgumentTypeError("日期必须是 YYYY-MM-DD")
+    return day
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="analysis_value",
+        description="分析 signals 的 n 日收益 / 基准超额 / 同日 IC / 置信度分位",
+    )
+    parser.add_argument(
+        "--horizons",
+        type=_horizons_arg,
+        default="5,10,20",
+        help="持有期（交易日），逗号分隔，默认 5,10,20",
+    )
+    parser.add_argument(
+        "--since",
+        type=_since_arg,
+        default=None,
+        help="只看该日期（含）之后的信号，YYYY-MM-DD",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="输出固定键序的 JSON；提示走 stderr",
+    )
+    return parser
+
+
+def main(
+    argv=None,
+    *,
+    signals_loader=None,
+    series_for_factory=None,
+) -> int:
+    """CLI 入口；返回码：0 正常（含空数据/取数失败），2 参数非法。"""
+    _tolerant_streams()
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else 2
+
+    try:
+        horizons = parse_horizons(args.horizons)
+    except ValueError as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        return 2
+
+    loader = signals_loader or load_signals
+    try:
+        signals = list(loader(since=args.since))
+    except Exception as exc:  # noqa: BLE001 - 数据源失败只提示，不崩
+        message = f"读取信号失败：{exc}"
+        payload = _empty_payload(args.since, DEFAULT_BENCHMARK, error=message)
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+            _stderr_note(message)
+        else:
+            _emit(render_text(payload))
+        return 0
+
+    if not signals:
+        payload = _empty_payload(args.since, DEFAULT_BENCHMARK)
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+            _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
+        else:
+            _emit(render_text(payload))
+        return 0
+
+    factory = series_for_factory or make_series_for
+    try:
+        series_for = factory()
+    except Exception as exc:  # noqa: BLE001 - 取数器初始化失败按无行情处理
+        series_for = lambda code: None  # noqa: E731
+        _stderr_note(f"K 线取数器初始化失败：{exc}")
+
+    payload = analyse(
+        signals,
+        series_for,
+        horizons=horizons,
+        benchmark=DEFAULT_BENCHMARK,
+        since=args.since,
+    )
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+        if not payload["benchmark_available"]:
+            _stderr_note(f"基准 {DEFAULT_BENCHMARK} 没有 K 线，超额列留空。")
+        if all(section["observations"] == 0 for section in payload["horizons"]):
+            _stderr_note("没有可用 K 线：检查 bar_store（Mongo daily_bars）。")
+    else:
+        _emit(render_text(payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
