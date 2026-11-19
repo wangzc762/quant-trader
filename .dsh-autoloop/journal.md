@@ -14032,3 +14032,30 @@ reserve_from_history(ceiling=600000) = 572721
 2. `deep-slot-plan`：给定 15 只候选 + 1 个名额 → 分配给出评分最高者，日志出现且只出现一行「深析名额」；名额 ≥ 候选数时行为与今天完全一致（全部深析）；
 3. 留痕两列：老台账读入后新列缺省 `null`，重跑不改变既有行；`TRACK_KEYS` 追加在末尾；
 4. 容器全量 ≥7548 + 新增，0 失败。
+
+### 42.7 落实前的一次实测修正：候选里根本没有 `action` / `confidence`
+
+计划 ③ 打算「在留痕里加 action/confidence 两列」，先去看候选到底带不带这两个字段 —— 读最近 20 份 `screening_results` 的候选键（40 个 key）：
+
+```
+_is_held, amount, amount_is_proxy, amount_proxy_kind, available_cash, buyable,
+can_buy, code, data_gap, detail, factor_scores, instrument_type, lot_cost, name,
+news_headlines, news_llm_risk_flag, news_llm_sentiment, news_llm_summary,
+news_sentiment_score, news_sentiment_summary, pb, pct_chg, pe, price,
+qbot_evaluable, qbot_factor_coverage, qbot_model_extensions, qbot_strategy_score,
+qbot_strategy_signals, qbot_strategy_summary, recommend_amount, recommend_lots,
+recommend_quantity, recommend_reason, recommend_weight_pct, regime_blocked,
+rel_strength, score, total_mv, vol_ratio
+```
+
+**没有 `action`、没有 `confidence`、也没有 `decision_*`** —— 分析器的结论只落在 SQLite `signals` 表，从没回写到筛选文档。
+
+所以 ③ 改成：**不加台账列**，让 `analysis_value` 自己按 `(day, code)` 连 `signals`。这样做还有两个好处：①台账保持「量化快照」的单一职责；②`analysis_value` 能同时对「候选池」与「观察池（持仓）」测 IC，不必依赖文档里的 15 只。
+
+计划最终版：
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `analysis-value` | 新建 `backend/scripts/analysis_value.py` + `backend/tests/test_analysis_value.py` | 分层均值 + 同日 IC + 置信度分位；内部按 `(day, code)` 连 `signals`；`--horizons/--since/--json` |
+| `deep-slot-plan` | `backend/scheduler.py` + 新建 `backend/tests/test_scheduler_deep_slot_plan.py` | 名额按优先级预分配 + 一行可审计日志 |
+| 我（串行） | journal/HANDOFF、容器全量、真机对照 | 把 42.2 的数字与新脚本输出逐项对齐 |
