@@ -15150,3 +15150,75 @@ deep_prefix_rows: 0
 
 - **不改提示词、不改 0.6 阈值、不改 `enforce_ceiling` 的参数** —— n 太小，改任何参数都是
   用噪声校准噪声。这一轮只加观测手段。
+
+## 第 20 轮 · optimize（2026-11-19 14:25）—— 分数分布进来源分组，并挡住小样本（2026-11 迭代）
+
+### 20.1 计划被现实改了：不需要新列
+
+上一轮我打算给 `signals` 加一列 `signal_score`。开工前先查了生产库：
+
+```
+has candidate_score: True
+counts: (546 rows, 431 non-null)
+real buys: (45 rows, 45 non-null)     ← 45 条真实买入全部有分数
+```
+
+**`candidate_score` 早就在了**，而且抽 12 条与当天筛选文档的 `score` 逐条比对：
+
+```
+same: 12  diff: 0  missing: 0
+```
+
+所以这一轮不加任何列，直接把这个已有字段接进 `--by-source` 的展示。省钱、少一次
+迁移、也少一个「历史行是 NULL」的坑。
+
+### 20.2 交付（`2b7a8a4`）
+
+| 位置 | 内容 |
+|---|---|
+| `analysis_value.score_summary` | 组内 `candidate_score` 的 n / 均值 / 中位 / 缺失数；只认真正的 int/float（`bool`/`None`/NaN/inf/字符串都算缺） |
+| `analysis_value.is_small_sample` | 组内所有周期 `observations` 的最小值 < `SMALL_SAMPLE_MIN=20`（无周期视为 0） |
+| `_source_block` | 每组周期行之后追加一行分数；小样本标记并到行尾；全组无分数时写「分数 无可用值」并单独补提示行 |
+| JSON | bucket 追加 `score` / `small_sample`，`sources` 追加 `small_sample_min`，**只在这两处有真实分数时才出现** |
+| 测试 | 96 → 108（`AnalysisValueScoreUnitTest` 4 + `AnalysisValueScoreReportTest` 5 + `AnalysisValueScoreCliTest` 3） |
+
+**逐字节兼容做了 19 组对拍**（旧模块从 `git show HEAD:` 载入）：
+`--by-source` 关闭 5 组、无 `candidate_score` 列 6 组、列在但全 NULL / 全非法 4 组、
+真实临时 SQLite 缺列与全 NULL 4 组 —— 文本与 JSON **全部 `SAME`**。
+
+### 20.3 真机输出（生产库、真实数据）
+
+```
+来源行数：rule_upgrade(推断)=27  model(推断)=18（合计 45）
+rule_upgrade(推断)  观测 16 条（组内 27 行）  1 日 +1.60% 胜率 87.5%
+rule_upgrade(推断)  观测 11 条（组内 27 行）  5 日 +2.69% 胜率 81.8%
+rule_upgrade(推断)  观测 4 条（组内 27 行）  10 日 +4.65% 胜率 100.0%
+分数 均值 0.6395 中位 0.6398（n=27，缺 0）｜样本不足（<20），不作结论
+model(推断)  观测 9 条（组内 18 行）  1 日 -1.02% 胜率 33.3%
+model(推断)  观测 8 条（组内 18 行）  5 日 +1.43% 胜率 75.0%
+model(推断)  观测 5 条（组内 18 行）  10 日 -4.61% 胜率 40.0%
+分数 均值 0.6516 中位 0.6480（n=18，缺 0）｜样本不足（<20），不作结论
+```
+
+**这两个分数是这一轮最有信息量的一行**：模型自判买入的那批票，分数**更高**
+（0.6516 vs 0.6395），事后表现却更差（5 日 +1.43% vs +2.69%）。
+
+也就是说「规则升级赢在挑到了更高分的票」这个解释被彻底排除 —— 它挑到的票分数**更低**。
+剩下的解释仍然指向「模型在高分候选上判持有，判错了」。
+
+`｜样本不足（<20），不作结论` 现在就挂在两行末尾：`rule_upgrade` 10 日只有 4 条观测、
+`model` 10 日 5 条 —— 这个提示是给三个月后的自己看的。
+
+### 20.4 验收
+
+- 本机 `test_analysis_value` `Ran 108 / OK`、`test_suite_integrity` `Ran 4 / OK`。
+- 容器全量 `Ran 7753 tests in 217.682s / OK (skipped=24) / rc=0`（7741 + 12）。
+- 真机输出即 20.3；`--by-source` 关闭时输出与改动前逐字节相同（19 组对拍）。
+
+### 20.5 下一轮
+
+1. **明天 08:52**：`decision_source` / `analysis_kind` 第一批真实带标信号。
+2. 样本量够不够的判据已经能显示；下一步是**在样本不足时不让用户误读**——
+   日报/周报里引用这些数字时也要带上同样的提示。
+3. 「模型在高分候选中偏保守」值得单独量化：把 `score ≥ 0.6` 的候选按模型动作分开，
+   看「说持有」的那批事后收益是不是系统性偏高。
