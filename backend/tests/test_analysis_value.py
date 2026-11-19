@@ -3118,12 +3118,21 @@ class AnalysisValueRawActionCliTest(unittest.TestCase):
         self.assertIn("模型原判行数：无（合计 0）", out)
 
 
+_BASELINE_REV = "6990de4"
+
+
 def _load_head_module():
-    """把 ``HEAD`` 版本的 analysis_value.py 当独立模块载入（对照测试用）。"""
+    """把**基线提交**的 analysis_value.py 当独立模块载入（对照测试用）。
+
+    基线固定为引入「分数 IC」之前的那一版（``6990de4``），而不是 ``HEAD``：
+    这几组测试要证明的是「新代码相对旧代码只多了什么」。一旦用 ``HEAD``，
+    功能提交之后旧模块就等于新模块，对照会退化成自己比自己、永远通过。
+    """
+
     repo = Path(__file__).resolve().parents[2]
     try:
         completed = subprocess.run(
-            ["git", "show", "HEAD:backend/scripts/analysis_value.py"],
+            ["git", "show", f"{_BASELINE_REV}:backend/scripts/analysis_value.py"],
             cwd=repo,
             capture_output=True,
             check=True,
@@ -4471,12 +4480,13 @@ class AnalysisValueScoreIcTest(unittest.TestCase):
         signals[3]["candidate_score"] = "0.4"  # 非数（字符串不许强转）
         payload = av.analyse(signals, series_for, horizons=(1,))
         ic = payload["horizons"][0]["ic"]
-        # A=0.1 / C=0.3 / E=0.5 三行仍与收益同序，分数 IC 定义为 +1。
+        # 只剩 3 行有分数，低于截面门槛（5）→ 这一天的分数 IC 不定义。
+        # 置信度 / 动作两列不受影响，仍按整组 5 行算。
         self.assertEqual(
             ic["score"],
-            {"n": 1, "mean": 1.0, "median": 1.0, "positive": 1},
+            {"n": 0, "mean": None, "median": None, "positive": 0},
         )
-        # 另两列拿 HEAD 对同一批观测复算，数字必须完全一致。
+        # 另两列拿旧模块对同一批观测复算，数字必须完全一致。
         records = [av.normalise_signal(raw) for raw in signals]
         items = av.observations(records, series_for, None, 1)
         old = self.old.cross_section_ic(items)
@@ -4484,6 +4494,30 @@ class AnalysisValueScoreIcTest(unittest.TestCase):
         self.assertEqual(ic["action"], old["action"])
         self.assertEqual(ic["days"], old["days"])
         self.assertEqual(ic["sections"], old["sections"])
+
+    def test_dirty_scores_still_count_when_enough_rows_left(self):
+        """门槛按「有分数的行」算：5 行有效就照算，脏值只从分数列剔除。"""
+        _, _, series_for = _score_market()
+        signals = _score_signals()
+        signals[0]["candidate_score"] = None    # 少一行，剩 4 行
+        payload = av.analyse(signals, series_for, horizons=(1,))
+        self.assertEqual(payload["horizons"][0]["ic"]["score"]["n"], 0)
+        # 补一行同样有分数的记录（收益方向与分数一致）→ 恢复到 5 行。
+        signals.append({
+            "day": "2026-01-05",
+            "stock_code": "F",
+            "action": "买入",
+            "confidence": 0.5,
+            "candidate_score": 0.60,
+        })
+        market = _score_market()[1]
+        market["F"] = _series(
+            ["2026-01-05", "2026-01-06", "2026-01-07"], [100.0, 160.0, 220.0]
+        )
+        payload = av.analyse(signals, lambda code: market.get(code), horizons=(1,))
+        score = payload["horizons"][0]["ic"]["score"]
+        self.assertEqual(score["n"], 1)
+        self.assertEqual(score["mean"], 1.0)
 
     def test_fewer_than_three_valid_scores_leave_score_undefined(self):
         _, _, series_for = _score_market()

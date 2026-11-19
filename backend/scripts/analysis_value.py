@@ -1108,10 +1108,15 @@ def cross_section_ic(items: list[dict]) -> dict:
         if action_ic is not None:
             action_ics.append(action_ic)
         # 分数逐行过滤：缺分数的行不参与分数 IC，但仍在上面两列的样本里。
+        # 截面门槛对分数同样成立：一个只有 3 行有分数的日子，它的分数 IC
+        # 不该和 15 行的日子混在一起（2026-11-19 实测：按整组门槛算 1 日
+        # −0.073，按有分数的行单独设门槛算 −0.185，后者才是同口径）。
         scored = [
             item for item in group
             if normalise_score(item.get("score")) is not None
         ]
+        if len(scored) < MIN_CROSS_SECTION:
+            continue
         score_ic = _spearman(
             [normalise_score(item.get("score")) for item in scored],
             [item["ret"] for item in scored],
