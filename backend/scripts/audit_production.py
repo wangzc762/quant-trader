@@ -84,6 +84,20 @@ DEFENSE_ETF_PREFIXES = ("etf_broad", "etf_strategy")
 #: 不能留空 —— 留空会被读成「没有问题」。
 NO_TRADE_FALLBACK = "为什么没买：今天没有可买标的（原因未细分）"
 
+#: 信号台账的扫描上限：与日报 ``backend.job_defs._FUNNEL_SIGNAL_SCAN_LIMIT`` 同值。
+#: 两处必须看同一段窗口 —— 窗口不同，同一天就会数出两个「候选」数。
+FUNNEL_SIGNAL_SCAN_LIMIT = 2000
+#: 「主要拒绝理由」归并表：**顺序即优先级**，与日报同一套（那边叫
+#: ``_FUNNEL_REJECT_LABELS``）。值是 ``reject_reason`` 文本里要被包含的键；
+#: 「其它」没有键，只做兜底 —— 所以它必须留在最后。
+FUNNEL_REJECT_LABELS = (
+    ("大盘防御", ("大盘防御",)),
+    ("单日亏损超限", ("亏损超限",)),
+    ("置信度不足", ("置信度",)),
+    ("资金不足", ("现金", "资金")),
+    ("其它", ()),
+)
+
 
 # ── 基础数值工具（纯函数，不碰库）──────────────────────────────────────────
 
@@ -553,8 +567,95 @@ def no_trade_reason(report) -> str:
     return NO_TRADE_FALLBACK
 
 
+def funnel_reject_label(reason: Any) -> str:
+    """把一条 ``reject_reason`` 归并成「主要拒绝理由」标签。
+
+    口径与日报 ``backend.job_defs._funnel_reject_label`` 逐条一致：先 ``strip``，
+    空理由返回空串（不归类 —— 「被拦了但没写理由」不该算进任何一个理由）；
+    否则按 :data:`FUNNEL_REJECT_LABELS` 的顺序，第一个「键出现在文本里」的
+    标签胜出，都不命中才是「其它」。顺序就是优先级：一句话里同时出现
+    「大盘防御」和「亏损超限」时，先归「大盘防御」。
+
+    为什么复制一份而不是 import 日报那边：``job_defs`` 是调度层的业务模块，
+    体检脚本的第一条约束是「模块顶层零业务 import」，为一行展示去拉起整个
+    调度模块不划算；两条实现的口径由 ``test_audit_funnel`` 逐条钉住。
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return ""
+    for label, keys in FUNNEL_REJECT_LABELS:
+        if any(key in text for key in keys):
+            return label
+    return "其它"
+
+
+def summarize_funnel(rows, day: Any = None) -> dict | None:
+    """信号漏斗视图：候选 / 买入 / 风控通过 / 被拦与主要理由。
+
+    口径照搬日报那一行（``backend.job_defs._funnel_line_for_report``）：
+
+    1. 只算 ``created_at`` 的日期部分（前 10 个字符）等于 ``day`` 的行；
+    2. 候选 = 这些行的条数，不看动作；
+    3. 买入 = 其中 ``action == "买入"`` 的条数（精确匹配，不 strip）；
+    4. 风控通过 = 买入里 ``passed_risk`` 为真的条数；被拦 = 买入 - 通过；
+    5. 被拦按 :func:`funnel_reject_label` 归并计数，取条数最多的那个，
+       并列时取 :data:`FUNNEL_REJECT_LABELS` 里靠前的（严格 ``>`` 比较）；
+    6. 一条被拦都没有（或被拦行全都没写理由）时 ``reject_label`` 为空串 ——
+       报表据此不写括号。
+
+    返回 ``None`` = **算不出来**，不是「0」：``rows`` 不是列表、当天一行信号
+    都没有、台账没读到（``rows is None``）都算。调用方据此整块省略漏斗，
+    绝不拿 0 冒充读数 —— 「今天 0 条信号」和「今天没读到信号」是两件事。
+
+    参数:
+        rows: 信号行（``list[dict]``，``storage.list_signals`` 的输出或等价
+            手写列表）。非 Mapping 的行跳过，不让一条脏行带走整块视图。
+        day: ``date`` / ISO 字符串，缺省取 :func:`datetime.date.today`。口径
+            锚点跟着体检自己的 ``today`` 走（``build_report`` 会显式传），
+            不在这里另取一次「现在」。
+    """
+    if not isinstance(rows, (list, tuple)):
+        return None
+    if isinstance(day, datetime):
+        target = day.date().isoformat()
+    elif isinstance(day, date):
+        target = day.isoformat()
+    else:
+        target = (_text(day) or date.today().isoformat())[:10]
+
+    day_rows = [row for row in rows
+                if isinstance(row, Mapping)
+                and str(row.get("created_at") or "")[:10] == target]
+    if not day_rows:
+        return None
+
+    buys = [row for row in day_rows if row.get("action") == "买入"]
+    rejected_rows = [row for row in buys if not bool(row.get("passed_risk"))]
+    counts: dict[str, int] = {}
+    for row in rejected_rows:
+        label = funnel_reject_label(row.get("reject_reason"))
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+
+    top_label, top_count = "", 0
+    for label, _keys in FUNNEL_REJECT_LABELS:
+        count = counts.get(label, 0)
+        if count > top_count:               # 严格大于：并列取优先级靠前的
+            top_label, top_count = label, count
+
+    return {
+        "day": target,
+        "candidates": len(day_rows),
+        "buys": len(buys),
+        "passed": len(buys) - len(rejected_rows),
+        "rejected": len(rejected_rows),
+        "reject_label": top_label,
+        "reject_count": top_count,
+    }
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
-                 today, budget, track=None, **kwargs) -> dict:
+                 today, budget, track=None, signal_rows=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -569,6 +670,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         budget: 单笔预算（元）。
         track: 推荐留痕总览（:func:`load_track_state` 的返回值）。给了才追加
             ``"track"`` 键；``None`` 时一个键都不加，既有输出逐字节不变。
+        signal_rows: 信号台账行（:func:`load_signal_rows` 的返回值）。当天有
+            信号行才追加 ``"funnel"`` 键；``None`` / 空列表 / 当天没信号时
+            整块省略（不伪造 0）。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -584,7 +688,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         - ``"warnings"``：告警文案列表（顺序即展示顺序）；
         - ``"no_trade_reason"``：为什么没买一句话（空串 = 今天买得动）；
         - ``"resume"``：离买入还差视图（blocked / line / conditions）；
-        - ``"track"``：仅在 ``track`` 是 Mapping 时追加在最末尾（留痕总览）。
+        - ``"track"``：仅在 ``track`` 是 Mapping 时追加（留痕总览）。
+        - ``"funnel"``：仅在当天读得到信号行时追加在**最末尾**（漏斗视图，
+          见 :func:`summarize_funnel`）。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -643,9 +749,15 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     report["no_trade_reason"] = no_trade_reason(report)
     report["resume"] = _resume_view(regime)
     # 留痕是「附加视图」：没传就一个键都不加（既有夹具逐字节不变），传了也只
-    # 挂在最末尾 —— 上面六个契约键的位置一个都不许动。
+    # 挂在既有契约键之后 —— 上面六个契约键的位置一个都不许动。
     if isinstance(track, Mapping):
         report["track"] = track
+    # 信号漏斗：日报那一行的只读版本。当天没有信号行 / 台账没读到（None）时
+    # 整块省略 —— 不拿 0 冒充「今天一条都没买」。位置在最末尾：它是最后一个
+    # 新键，既有键（含 track）的相对顺序一个都不动。
+    funnel = summarize_funnel(signal_rows, day=today_date)
+    if funnel is not None:
+        report["funnel"] = funnel
     return report
 
 
@@ -1162,6 +1274,38 @@ def _no_trade_line(report) -> str:
     return _clip_line(f"为什么没买  {body}")
 
 
+def funnel_line(report) -> str:
+    """「漏斗」一行；``report`` 里没有 funnel 视图时返回空串。
+
+    只读 ``report["funnel"]``，不重新读台账 —— 文本报表与 ``--json`` 因此
+    天然同源。渲染口径与日报那一行逐条一致::
+
+        漏斗：候选 15 → 买入 4 → 风控通过 0/4（大盘防御 4）
+
+    被拦数为 0、或被拦行都没写理由（``reject_label`` 空）时**不写括号**。
+    数字缺失 / 脏值时整行不出现（缺 ``candidates``/``buys``/``passed`` 说明
+    这份 dict 不是 :func:`summarize_funnel` 产的，猜一个反而更糟）。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    funnel = data.get("funnel")
+    if not isinstance(funnel, Mapping):
+        return ""
+    candidates = _num(funnel.get("candidates"))
+    buys = _num(funnel.get("buys"))
+    passed = _num(funnel.get("passed"))
+    if candidates is None or buys is None or passed is None:
+        return ""
+    line = (f"漏斗：候选 {int(candidates)} → 买入 {int(buys)}"
+            f" → 风控通过 {int(passed)}/{int(buys)}")
+    rejected = _num(funnel.get("rejected"))
+    label = _text(funnel.get("reject_label"))
+    count = _num(funnel.get("reject_count"))
+    if (rejected is not None and rejected > 0 and label
+            and count is not None and count > 0):
+        line += f"（{label} {int(count)}）"
+    return _clip_line(line)
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1243,8 +1387,9 @@ def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
     ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
-    ``report["track"]`` 是映射时，再补一行「推荐留痕」（没有该键则整行不出现）。
-    这两项缺失 / None / 类型不对时，整份输出逐字节不变。
+    ``report["funnel"]`` 是映射时紧跟其后补一行「漏斗」；``report["track"]`` 是
+    映射时再补一行「推荐留痕」。这三项缺失 / None / 类型不对时，整份输出
+    逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1270,6 +1415,8 @@ def format_report(report: dict) -> str:
     resume_line = _clip_line(_text(resume.get("line")) or "")
     # 推荐留痕：台账缺失（部署里还没有这个文件）时整行为空，报表逐字节不变。
     track_text = track_line(data)
+    # 信号漏斗：只读 ``report["funnel"]``（当天没信号时整块缺席 → 整行不出现）。
+    funnel_text = funnel_line(data)
 
     lines = [
         _HEADER,
@@ -1299,6 +1446,7 @@ def format_report(report: dict) -> str:
         *([resume_line] if resume_line else []),
         f"单笔预算  {_fmt(data.get('budget'))} 元",
         *([reason_line] if reason_line else []),
+        *([funnel_text] if funnel_text else []),
         *([track_text] if track_text else []),
         _DIVIDER,
     ]
@@ -1384,6 +1532,35 @@ def load_regime() -> dict:
     from backend.engine.market_regime import get_regime
 
     return get_regime() or {}
+
+
+def load_signal_rows(limit: int = FUNNEL_SIGNAL_SCAN_LIMIT) -> list[dict] | None:
+    """读信号台账最近 ``limit`` 行；台账不存在 / 读不到一律返回 ``None``。
+
+    路径不在本文件里拼：``backend.storage.DB_PATH`` 已经按 ``QUANT_DB_PATH``
+    环境变量解析过一次（cron 从任意 cwd 拉起也读得对），这里只消费它。
+
+    为什么先 ``os.path.exists`` 再 ``list_signals``：``storage.get_conn()`` 在
+    库文件缺席时会**建库**、对缺列的库会 ``ALTER TABLE``。体检的第一条约束是
+    「只读」，所以文件不在就直接当「没有台账」—— 既不会凭空造出一个空库，
+    也不会把「没有台账」读成「今天 0 条信号」。
+
+    ``None`` 与 ``[]`` 在调用方眼里是同一件事（都省略漏斗块），这里仍分开
+    表达：``[]`` 是「读了，确实没有」，``None`` 是「没读到 / 不知道」。
+    """
+    try:
+        from backend import storage
+
+        path = getattr(storage, "DB_PATH", None)
+        if path is not None and not os.path.exists(os.fspath(path)):
+            return None
+        scan = _as_int(limit, default=FUNNEL_SIGNAL_SCAN_LIMIT)
+        rows = storage.list_signals(limit=scan if scan > 0 else FUNNEL_SIGNAL_SCAN_LIMIT)
+        if rows is None:
+            return None
+        return list(rows)
+    except Exception:                       # noqa: BLE001 - 一行展示不配拖垮体检
+        return None
 
 
 #: 台账汇总里要搬进报表的字段：``summarize()`` 每期还给中位数收益率、胜率、
@@ -1580,6 +1757,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                           # noqa: BLE001 - 展示层不配拖垮体检
         track = None
 
+    # 信号漏斗：同样只读、纯展示。台账缺失 / 读失败 → None → 整块省略，
+    # 不进 warnings、不动 rc（「今天 0 条信号」绝不能由读不到伪造出来）。
+    try:
+        signal_rows = load_signal_rows()
+    except Exception:                           # noqa: BLE001 - 同上
+        signal_rows = None
+
     report = build_report(
         screening_docs=screening_docs,
         bars_newest=bars_newest,
@@ -1590,6 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
         today=today,
         budget=budget,
         track=track,
+        signal_rows=signal_rows,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,
