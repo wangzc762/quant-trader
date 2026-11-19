@@ -16921,3 +16921,66 @@ months 每 horizon 一块（本例 1 块）
 - 风险：随机化会让「当天最好的那只」不被深析 —— 但已证明分数无预测力，且深析每日仅 1 次、
   产出只影响信号建议不影响自动下单（本项目没有自动下单路径）；
 - 回滚：删掉 `analysis.deep_slot_strategy` 键即回到 `top`。
+
+## 第 51 轮 · 深析名额可随机分配（2026-11-19）
+
+### 为什么改这个
+
+`_deep_slot_plan()` 的次序是「持仓按市值降序 → 候选按评分降序」，配合名额
+`600000 / 597090 = 1`，**每天那唯一的深析名额永远是当天评分最高的候选**。
+于是「深析 vs 快速」的对照同时被「分数排名」污染；而第 46 轮已经测出分数在池内
+1 日 IC 四个月全为负 —— 把最贵的一次分析固定给最高分，既没有依据，也把样本
+压在了同一个 rank 上。
+
+### 交付（commit `4ca3a42`）
+
+| 文件 | 改动 |
+|---|---|
+| `backend/scheduler.py` | +64/−6：`_deep_slot_strategy()`、`_deep_slot_plan(..., strategy, day)`、日志后缀、`_run_pre_market_impl` 接线 |
+| `backend/scripts/audit_production.py` | +172/−3：`summarize_deep_slot()`、`deep_slot_line()`、`build_report` 末尾键、`format_report` 末行 |
+| `backend/tests/test_scheduler_deep_slot_strategy.py` | 新建 447 行 / 28 例 |
+| `backend/tests/test_audit_deep_slot.py` | 新建 353 行 / 31 例 |
+| `backend/tests/test_audit_contract.py` | +45：新类 `AuditContractDeepSlot` 5 例，原断言一字未改 |
+
+### 验收
+
+- 本机：新用例 `Ran 74 / OK`；邻近回归（4 个 scheduler deep + 4 个 audit + 完整性）`Ran 247 / OK`。
+- 容器全量：`Ran 8234 tests in 235.287s / OK (skipped=38) / rc=0`（8170 + 64）。
+- 容器内行为探针：解析 5/5、计划 11/11、日志 4/4 —— `top` 次序与手工期望逐位相同，
+  `random` 同日可复现（两次 order 全等）、成员集合不变、100 个日期上首位落在原首位的
+  比例 **0.05**（期望 1/14≈0.071）、出现 **14 种**不同首位、`order` 100 种全不同、
+  `day=None` 回落 top 并把 `strategy` 写成实际生效值。
+- 体检渲染：`深析：今日 2 只（策略 random｜688772、688411）`；>3 只时 `（c0、c1、c2 等 5 只）`；
+  无深析时整行/整键不出现；行长 ≤100。
+- 真机 CLI（生产库）：rc=1（有告警）、`--json` 无 `deep_slot` 键、文本无「深析：」
+  —— 今天 15 条信号的 `analysis_kind` 全是 NULL，**没有深析行才是对的**。
+- 真机 CLI（临时库副本插两条今日 deep 行）：`--json` 出现 `deep_slot`，`count=2`、
+  `codes=['688411','688772']`（`list_signals` 按 id 倒序，所以是插入的逆序）、
+  `strategy='random'`；文本最后一行就是深析行。
+
+### 生产切换与部署
+
+- Mongo `user_config.analysis.deep_slot_strategy`：`<absent>` → `random`；
+  邻居键 `fast_market_context='split'`、`deep_reserve_mode='adaptive'`、
+  `deep_skip_when_no_executable=True` 全部原样保留。
+- `restart_check`：重启前 `需要重启（3 个文件）` rc=3 → `docker restart` →
+  进程 `2026-11-19T20:55:24`、`结论：无需重启`、`任务数=18`、`Scheduler started`。
+- 重启后读回：`config_random random`、`_deep_slot_strategy('random')='random'`。
+- **明天 08:52 才会出现第一批带 `analysis_kind='deep'` 的真实信号**，届时体检会第一次
+  印出深析行，日志里也会出现 `深析名额 1/15（random）：给 …`。
+
+### 我自己的错（第 13、14 次「承诺的期望值」）
+
+1. 第一次容器探针用 `c0..c14` 当代码，引擎把代码归一化成 `0000C0` 之类，
+   于是「手工期望次序」与真实 plan 对不上 —— 4 条假红。换成真实代码后 15/15。
+2. 临时库里我按插入顺序期望 `codes=['688772','688411']`，实际 `list_signals`
+   是 `ORDER BY id DESC`（逆序）；另外 CLI 的 `--json` 用 `sort_keys=True`，
+   所以 JSON 里 `deep_slot` 的键是字母序，而函数返回的 dict 才是插入序
+   （进程内断言 `list(view0)` 已确认是 `[day,count,codes,strategy,strategy_known]`）。
+
+### 下一步
+
+1. 明天 08:52：确认日志出现 `（random）` 后缀、体检出现深析行、`signals.analysis_kind`
+   出现第一批 `deep`；
+2. 两周后统计「深析落在各分数名次的分布」，确认 `crc32(day)` 没有系统偏斜；
+3. 深析样本攒到 20 个后再谈「深析值不值」—— 那时候才第一次有可比的跨排名样本。

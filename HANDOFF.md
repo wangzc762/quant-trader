@@ -4763,3 +4763,49 @@ docker exec -w /app quant-scheduler python -m backend.scripts.analysis_value --h
 1. 周报里加一行月度 IC 观察，让这个方向每月自证一次；
 2. 等四字段同日兑现后，`context_ab` 出第一批点；
 3. `score` vs `lowvol` 仍待用户拍板（回撤 7.54pp vs 5.04pp）。
+
+## §112 深析名额可随机分配 + 体检显示今日深析
+
+### 112.1 一句话
+
+深析名额从「永远给当天最高分」改成可配置（`top` 默认 / `random` 按日期确定性抽签），
+体检新增一行「今天深析给了谁」；生产已切到 `random`，明天盘前第一次真实生效。
+
+### 112.2 为什么
+
+- 名额算法：`quota = min(可用槽位) = 600000 / 597090 = 1`，而 `_deep_slot_plan` 的次序
+  是「持仓市值降序 → 候选评分降序」→ 唯一名额永远落在评分第一名。
+- 后果一：深析 vs 快速的对照与「分数排名」完全共线，无法归因。
+- 后果二：分数在池内 1 日 IC 四个月全为负（第 46 轮），「给最高分」没有依据。
+- 后果三：20 个交易日只攒到约 20 个样本，且全在同一个 rank。
+
+### 112.3 新增能力
+
+| 能力 | 位置 | 说明 |
+|---|---|---|
+| `analysis.deep_slot_strategy` | 配置 → `backend/scheduler.py:_deep_slot_strategy` | `top`（默认，逐字节不变）/ `random`；未知值 warning 一次后回落 `top`，不抛 |
+| 随机抽签 | `_deep_slot_plan(..., strategy, day)` | 种子 = `zlib.crc32(day)`，同一天重跑次序一致、跨天分散；`day` 缺失回落 `top` |
+| 日志后缀 | `_log_deep_slot_plan` | 仅 `random` 时在名额后加 `（random）` |
+| 体检深析行 | `audit_production.deep_slot_line` | `深析：今日 N 只（策略 random｜代号…）`，无深析不出现 |
+
+### 112.4 验收
+
+- 容器全量 `Ran 8234 / OK (skipped=38) / rc=0`。
+- 行为探针 15/15：`top` 次序逐位等于手工期望；`random` 同日可复现、成员不变、
+  100 天首位比例 0.05、14 种首位、order 100 种不同；`day=None` 回落 top。
+- 体检：有深析 → 末行 / 末尾键；无深析 → 整行整键不出现；宽度 ≤100。
+- 生产：`deep_slot_strategy: <absent> → random`；重启 `20:55:24`；`restart_check` 干净。
+
+### 112.5 风险与回滚
+
+- 分数已被证明无预测力，且本项目**没有自动下单路径**，深析产出只影响建议 → 风险低。
+- 回滚：把 `analysis.deep_slot_strategy` 从 Mongo `user_config` 删掉（或置 `top`），
+  30 秒缓存过期即恢复，无需重启。
+- 已知口径：日志里 `深析名额 1/5` 的两个数是 `min(quota, len(order))` 与
+  `total`（去重后全名单），名单里有「无 rank 标的」时会显示 `1/7` 而 order 只有 5 只。
+
+### 112.6 下一步
+
+1. 明天 08:52 验证三件事：日志带 `（random）`、体检有深析行、`analysis_kind='deep'` 落库；
+2. 两周后统计深析在各分数名次的分布（验 `crc32(day)` 无系统偏斜）；
+3. 深析样本 ≥20 后第一次做「深析 vs 快速 vs 分数排名」三重对照。
