@@ -1291,7 +1291,9 @@ class AnalysisValueStabilityTest(unittest.TestCase):
 _NO_COLUMN = object()
 
 # 旧版（--by-source 之前）默认关闭时的完整文本输出，逐字节基准。改动
-# ``render_text`` 的既有行都会让这个字符串对不上——这是故意的。
+# ``render_text`` 的既有行都会让这个字符串对不上——这是故意的。任务一给 IC
+# 表加了「分数」行（数据没有 candidate_score，所以整列 n/a），是基准里唯一
+# 相对 HEAD 的变化。
 _LEGACY_TEXT = """\
 analysis_value  信号=3  信号日=2  2026-01-05 ~ 2026-01-06
 基准 IDX000300：可用
@@ -1317,6 +1319,7 @@ horizon 1 交易日 · 有效观测 3
 ---------------------------------------------------------------
 置信度             0         0        n/a        n/a          -
 动作               0         0        n/a        n/a          -
+分数               0         0        n/a        n/a          -
 
 置信度分位（同日 demean，%）
 区间               n       均值       中位      胜率
@@ -1346,6 +1349,7 @@ horizon 2 交易日 · 有效观测 3
 ---------------------------------------------------------------
 置信度             0         0        n/a        n/a          -
 动作               0         0        n/a        n/a          -
+分数               0         0        n/a        n/a          -
 
 置信度分位（同日 demean，%）
 区间               n       均值       中位      胜率
@@ -1656,7 +1660,12 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
         self.assertEqual(out, _LEGACY_TEXT)
-        self.assertEqual(len(out.splitlines()), 61)
+        self.assertEqual(len(out.splitlines()), 63)
+        # 任务一新增的第三行：数据没有 candidate_score，整列 n/a 但行必须在。
+        self.assertIn(
+            "分数               0         0        n/a        n/a          -",
+            out.splitlines(),
+        )
 
     def test_flag_off_keeps_text_and_json_without_sources(self):
         _, _, series_for = _source_market()
@@ -2422,7 +2431,9 @@ class AnalysisValueScoreReportTest(unittest.TestCase):
             list(payload["sources"]["buckets"][0]), list(av.SOURCE_KEYS)
         )
         text = "\n".join(av.render_text(payload))
-        self.assertNotIn("分数", text)
+        # 来源块的分数行仍不出现；IC 表的「分数」行是任务一的固定行，另算。
+        self.assertNotIn("分数 均值", text)
+        self.assertNotIn("分数 无可用值", text)
         self.assertNotIn("样本不足", text)
 
     def test_small_sample_marker_disappears_at_20_observations(self):
@@ -2579,7 +2590,13 @@ class AnalysisValueScoreCliTest(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertEqual(err, "")
-            self.assertNotIn("分数", out)
+            # 来源块不出现分数行；IC 表的「分数」行照旧有（n/a）。
+            self.assertNotIn("分数 均值", out)
+            self.assertNotIn("分数 无可用值", out)
+            self.assertIn(
+                "分数               0         0        n/a        n/a          -",
+                out.splitlines(),
+            )
             self.assertNotIn("样本不足", out)
 
             code, out, err = _run(
@@ -3124,6 +3141,42 @@ def _load_head_module():
     return module
 
 
+def _is_score_ic_row(line: str) -> bool:
+    """IC 表的「分数」行：``分数  截面数  有效天  均值  中位  正/总``。
+
+    来源 / 档位 / 风控块也有 ``分数 均值 …`` / ``分数 无可用值`` 行，那些是
+    HEAD 就有的内容，不能剥，所以要求第二、三列都是整数。
+    """
+    parts = line.split()
+    return (
+        len(parts) >= 3
+        and parts[0] == "分数"
+        and parts[1].isdigit()
+        and parts[2].isdigit()
+    )
+
+
+def _strip_score_ic(capture):
+    """剥掉任务一给 IC 新增的「分数」行 / ``score`` 键，再和 HEAD 对照。
+
+    HEAD 还没有这一行 / 这个键，所以 compat 测试先剥掉它，剩下的部分仍要求
+    逐字节相等——这样才能证明除任务一外，默认与既有开关的输出没有别的变化。
+    """
+    code, out, err = capture
+    if out.lstrip().startswith("{"):
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        for section in payload.get("horizons") or []:
+            ic = section.get("ic")
+            if isinstance(ic, dict):
+                ic.pop("score", None)
+        rendered = json.dumps(
+            payload, ensure_ascii=False, indent=2, allow_nan=False
+        )
+        return code, rendered + ("\n" if out.endswith("\n") else ""), err
+    lines = [line for line in out.splitlines() if not _is_score_ic_row(line)]
+    return code, "\n".join(lines) + ("\n" if out.endswith("\n") else ""), err
+
+
 class AnalysisValueRawActionCompatTest(unittest.TestCase):
     """不带 ``--by-raw-action`` 时，输出必须与 HEAD 旧模块逐字节一致。"""
 
@@ -3162,7 +3215,9 @@ class AnalysisValueRawActionCompatTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 old = self._capture(self.old, argv, signals, series_for)
                 new = self._capture(av, argv, signals, series_for)
-                self.assertEqual(old, new)
+                self.assertEqual(
+                    _strip_score_ic(old), _strip_score_ic(new)
+                )
         # 不带参数时文本里不该出现新块。
         _, text, _ = self._capture(av, ["--horizons", "1"], signals, series_for)
         self.assertNotIn("按模型原始判断分组", text)
@@ -3569,8 +3624,12 @@ class AnalysisValueRegimeCliTest(unittest.TestCase):
             "进攻  观测 0 条（组内 1 行）  5 日 n/a 胜率 n/a",
             out.splitlines(),
         )
-        # 没有 candidate_score 列时节末的分数行不出现。
-        self.assertNotIn("分数", out)
+        # 没有 candidate_score 列时节末的分数行不出现；IC 表的「分数」行照旧。
+        self.assertNotIn("分数 无可用值", out)
+        self.assertIn(
+            "分数               0         0        n/a        n/a          -",
+            out.splitlines(),
+        )
 
     def test_regime_exception_degrades_to_unknown_without_crash(self):
         signals = self._signals()
@@ -3756,7 +3815,9 @@ class AnalysisValueRegimeCompatTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 old = self._capture(self.old, argv, signals, series_for)
                 new = self._capture(av, argv, signals, series_for)
-                self.assertEqual(old, new)
+                self.assertEqual(
+                    _strip_score_ic(old), _strip_score_ic(new)
+                )
         # 默认关闭时文本里不该出现档位块。
         _, text, _ = self._capture(
             av, ["--horizons", "1"], signals, series_for
@@ -4332,9 +4393,530 @@ class AnalysisValueRiskCompatTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 old = self._capture(self.old, argv, signals, series_for)
                 new = self._capture(av, argv, signals, series_for)
-                self.assertEqual(old, new)
+                self.assertEqual(
+                    _strip_score_ic(old), _strip_score_ic(new)
+                )
         _, text, _ = self._capture(
             av, ["--horizons", "1"], signals, series_for
         )
         self.assertNotIn(av.RISK_TITLE, text)
         self.assertNotIn("风控行数", text)
+
+
+# ---------------------------------------------------------------------------
+# 任务一：candidate_score 成为 IC 的第三个排序变量
+# ---------------------------------------------------------------------------
+
+def _score_market():
+    """A–E 两日收益按 10%/日 递增；基准只涨 1%，超额照常可用。"""
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    frames = {}
+    for code, step in zip(
+        ("A", "B", "C", "D", "E"), (10.0, 20.0, 30.0, 40.0, 50.0)
+    ):
+        frames[code] = _series(
+            days, [100.0, 100.0 + step, 100.0 + 2 * step]
+        )
+    frames["IDX000300"] = _series(days, [100.0, 101.0, 102.0])
+    return days, frames, (lambda code: frames.get(code))
+
+
+def _score_signals():
+    """置信度递减、动作序数递减、分数递增，三个变量方向互不相同。"""
+    rows = [
+        ("A", "买入", 0.90, 0.10),
+        ("B", "买入", 0.70, 0.20),
+        ("C", "持有", 0.50, 0.30),
+        ("D", "卖出", 0.30, 0.40),
+        ("E", "卖出", 0.10, 0.50),
+    ]
+    return [
+        {
+            "day": "2026-01-05",
+            "stock_code": code,
+            "action": action,
+            "confidence": confidence,
+            "candidate_score": score,
+        }
+        for code, action, confidence, score in rows
+    ]
+
+
+class AnalysisValueScoreIcTest(unittest.TestCase):
+    """分数列：独立剔除脏值、追加为第三行、全空时维持旧结构。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def test_score_is_third_sort_variable(self):
+        _, _, series_for = _score_market()
+        payload = av.analyse(_score_signals(), series_for, horizons=(1,))
+        ic = payload["horizons"][0]["ic"]
+        self.assertEqual(list(ic), list(av.IC_FULL_KEYS))
+        self.assertEqual(list(ic["score"]), list(av.METRIC_KEYS))
+        # 分数与收益同序：IC = +1；置信度反向（不在这里断言具体数字，
+        # 由下面的 HEAD 对照测试保证没变）。
+        self.assertEqual(
+            ic["score"],
+            {"n": 1, "mean": 1.0, "median": 1.0, "positive": 1},
+        )
+        self.assertEqual(ic["confidence"]["n"], 1)
+        self.assertEqual(ic["action"]["n"], 1)
+
+    def test_dirty_scores_are_skipped_only_for_score_column(self):
+        _, _, series_for = _score_market()
+        signals = _score_signals()
+        signals[1]["candidate_score"] = None   # 缺失
+        signals[3]["candidate_score"] = "0.4"  # 非数（字符串不许强转）
+        payload = av.analyse(signals, series_for, horizons=(1,))
+        ic = payload["horizons"][0]["ic"]
+        # A=0.1 / C=0.3 / E=0.5 三行仍与收益同序，分数 IC 定义为 +1。
+        self.assertEqual(
+            ic["score"],
+            {"n": 1, "mean": 1.0, "median": 1.0, "positive": 1},
+        )
+        # 另两列拿 HEAD 对同一批观测复算，数字必须完全一致。
+        records = [av.normalise_signal(raw) for raw in signals]
+        items = av.observations(records, series_for, None, 1)
+        old = self.old.cross_section_ic(items)
+        self.assertEqual(ic["confidence"], old["confidence"])
+        self.assertEqual(ic["action"], old["action"])
+        self.assertEqual(ic["days"], old["days"])
+        self.assertEqual(ic["sections"], old["sections"])
+
+    def test_fewer_than_three_valid_scores_leave_score_undefined(self):
+        _, _, series_for = _score_market()
+        signals = _score_signals()
+        # 只有 2 行带有限分数：Spearman 至少要 3 对，分数 IC 定义不了；但置信度 /
+        # 动作两列仍按 5 行整截面计算，不受影响。
+        for raw in signals[2:]:
+            raw["candidate_score"] = None
+        payload = av.analyse(signals, series_for, horizons=(1,))
+        ic = payload["horizons"][0]["ic"]
+        self.assertEqual(list(ic), list(av.IC_FULL_KEYS))
+        self.assertEqual(
+            ic["score"],
+            {"n": 0, "mean": None, "median": None, "positive": 0},
+        )
+        self.assertEqual(ic["sections"], 1)
+        self.assertEqual(ic["confidence"]["n"], 1)
+        self.assertEqual(ic["action"]["n"], 1)
+
+    def test_non_numeric_scores_are_ignored_not_coerced(self):
+        for value in (
+            True, False, float("nan"), float("inf"), "0.5", [0.5], {"x": 1}
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(av.normalise_score(value))
+
+    def test_all_variables_empty_keeps_legacy_ic_structure(self):
+        _, _, series_for = _score_market()
+        # 同一日只有 2 行，不构成截面：三个变量都没有有效天。
+        payload = av.analyse(_score_signals()[:2], series_for, horizons=(1,))
+        ic = payload["horizons"][0]["ic"]
+        self.assertEqual(list(ic), list(av.IC_KEYS))
+        self.assertNotIn("score", ic)
+        # 文本表仍固定三行，分数行显示 n/a。
+        text = "\n".join(av.render_text(payload))
+        self.assertIn(
+            "分数               0         0        n/a        n/a          -",
+            text,
+        )
+
+    def test_missing_scores_keep_score_key_with_zero_rows(self):
+        _, _, series_for = _score_market()
+        signals = _score_signals()
+        for raw in signals:
+            raw.pop("candidate_score")
+        payload = av.analyse(signals, series_for, horizons=(1,))
+        ic = payload["horizons"][0]["ic"]
+        # 置信度 / 动作有数据 ⇒ score 键要出现，只是 n=0。
+        self.assertEqual(list(ic), list(av.IC_FULL_KEYS))
+        self.assertEqual(
+            ic["score"],
+            {"n": 0, "mean": None, "median": None, "positive": 0},
+        )
+
+    def test_text_score_row_is_aligned_and_within_width(self):
+        _, _, series_for = _score_market()
+        payload = av.analyse(_score_signals(), series_for, horizons=(1,))
+        lines = av.render_text(payload)
+        header = "指标          截面≥5    有效天       均值       中位      正/总"
+        self.assertIn(header, lines)
+        # 表头之后是分隔线，再依次是置信度 / 动作 / 分数。
+        score_row = lines[lines.index(header) + 4]
+        self.assertTrue(score_row.startswith("分数"))
+        self.assertIn("1", score_row.split())
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_cli_json_appends_score_after_action(self):
+        _, _, series_for = _score_market()
+        code, out, err = _run(
+            ["--json", "--horizons", "1"],
+            signals_loader=lambda since=None: _score_signals(),
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        ic = payload["horizons"][0]["ic"]
+        self.assertEqual(list(ic), list(av.IC_FULL_KEYS))
+        self.assertEqual(list(ic)[-1], "score")
+        # 旧两列的每个数字都必须与 HEAD 相同。
+        records = [av.normalise_signal(raw) for raw in _score_signals()]
+        items = av.observations(records, series_for, None, 1)
+        old = self.old.cross_section_ic(items)
+        self.assertEqual({key: ic[key] for key in av.IC_KEYS}, old)
+
+
+class AnalysisValueScoreIcCompatTest(unittest.TestCase):
+    """默认输出相对 HEAD 只多 IC「分数」行 / ``score`` 键，别的字节不变。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def _capture(self, module, argv):
+        _, _, series_for = _score_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: _score_signals(),
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_text_diff_is_exactly_one_score_row(self):
+        old = self._capture(self.old, ["--horizons", "1"])
+        new = self._capture(av, ["--horizons", "1"])
+        old_lines = old[1].splitlines()
+        new_lines = new[1].splitlines()
+        self.assertEqual(len(new_lines), len(old_lines) + 1)
+        self.assertFalse(any(_is_score_ic_row(line) for line in old_lines))
+        self.assertEqual(
+            sum(1 for line in new_lines if _is_score_ic_row(line)), 1
+        )
+        self.assertEqual(_strip_score_ic(new), old)
+
+    def test_default_json_diff_is_exactly_the_score_key(self):
+        old = self._capture(self.old, ["--horizons", "1", "--json"])
+        new = self._capture(av, ["--horizons", "1", "--json"])
+        old_ic = json.loads(old[1])["horizons"][0]["ic"]
+        new_ic = json.loads(new[1])["horizons"][0]["ic"]
+        self.assertEqual(list(old_ic), list(av.IC_KEYS))
+        self.assertEqual(list(new_ic), list(av.IC_FULL_KEYS))
+        self.assertEqual({key: new_ic[key] for key in av.IC_KEYS}, old_ic)
+        self.assertEqual(_strip_score_ic(new), old)
+
+
+# ---------------------------------------------------------------------------
+# 任务二：--by-type 按候选的 instrument_type 分组
+# ---------------------------------------------------------------------------
+
+def _type_record(day, code, action, confidence=0.5, type_value=_NO_COLUMN):
+    """带 / 不带 ``candidate_type`` 的信号行；``_NO_COLUMN`` 表示缺列。"""
+    record = _record(day, code, action, confidence)
+    if type_value is not _NO_COLUMN:
+        record["candidate_type"] = type_value
+    return record
+
+
+def _type_signals():
+    return [
+        _type_record("2026-01-05", "A", "买入", 0.8, "etf_sector"),
+        _type_record("2026-01-05", "B", "卖出", 0.3, "etf_broad"),
+        _type_record("2026-01-06", "A", "买入", 0.7, "stock"),
+        _type_record("2026-01-06", "B", "卖出", 0.4, None),
+        _type_record("2026-01-06", "A", "持有", 0.6, ""),
+    ]
+
+
+class AnalysisValueTypeTest(unittest.TestCase):
+    """candidate_type 归一、固定顺序与 unknown 兜底。"""
+
+    def test_normalise_type_matrix(self):
+        cases = (
+            ("etf_sector", "etf_sector"),
+            (" ETF_BROAD ", "etf_broad"),
+            ("Etf_Strategy", "etf_strategy"),
+            ("stock", "stock"),
+            ("unknown", "unknown"),
+            ("etf_index", "unknown"),
+            ("", "unknown"),
+            ("   ", "unknown"),
+            (None, "unknown"),
+            (1, "unknown"),
+            (True, "unknown"),
+            (["stock"], "unknown"),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_type(value), expected)
+
+    def test_type_of_falls_back_to_unknown(self):
+        self.assertEqual(av.type_of({"type": "stock"}), "stock")
+        self.assertEqual(av.type_of({}), "unknown")
+        self.assertEqual(av.type_of({"type": "etf_index"}), "unknown")
+        self.assertEqual(av.type_of(None), "unknown")
+        self.assertEqual(av.type_of("stock"), "unknown")
+
+    def test_type_groups_fixed_order_and_disjoint(self):
+        records = [
+            {"type": "stock"},
+            {"type": "etf_sector"},
+            {},
+            {"type": "bogus"},
+            {"type": "etf_strategy"},
+            {"type": "etf_broad"},
+        ]
+        groups = av.type_groups(records)
+        self.assertEqual([name for name, _ in groups], list(av.TYPE_ORDER))
+        self.assertEqual(sum(len(subset) for _, subset in groups), len(records))
+        self.assertEqual([len(subset) for _, subset in groups], [1, 1, 1, 1, 2])
+
+
+class AnalysisValueTypeReportTest(unittest.TestCase):
+    """``--by-type`` 的报告块：键序、固定顺序、计数、文本块。"""
+
+    def test_analyse_by_type_appends_types_last(self):
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            _type_signals(), series_for, horizons=(1,), by_type=True
+        )
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["types"])
+        block = payload["types"]
+        self.assertEqual(list(block), list(av.TYPES_KEYS))
+        self.assertEqual(block["note"], av.TYPE_NOTE)
+        buckets = block["buckets"]
+        self.assertEqual(
+            [bucket["type"] for bucket in buckets],
+            ["etf_sector", "etf_broad", "stock", "unknown"],
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 1, 2])
+        self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
+        for bucket in buckets:
+            self.assertEqual(list(bucket), list(av.TYPE_KEYS))
+            for section in bucket["horizons"]:
+                self.assertEqual(list(section), list(av.TYPE_SECTION_KEYS))
+
+    def test_flag_off_does_not_change_payload(self):
+        _, _, series_for = _source_market()
+        off = av.analyse(_type_signals(), series_for, horizons=(1,))
+        explicit = av.analyse(
+            _type_signals(), series_for, horizons=(1,), by_type=False
+        )
+        self.assertEqual(off, explicit)
+        self.assertEqual(list(off), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("types", off)
+
+    def test_missing_or_null_type_column_lands_in_unknown(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-05", "B", "卖出", 0.3),
+        ]
+        payload = av.analyse(signals, series_for, horizons=(1,), by_type=True)
+        self.assertEqual(
+            [bucket["type"] for bucket in payload["types"]["buckets"]],
+            ["unknown"],
+        )
+        self.assertEqual(payload["types"]["buckets"][0]["n"], 2)
+        text = "\n".join(av.render_text(payload))
+        self.assertIn(av.TYPE_TITLE, text)
+        self.assertIn("unknown  观测 2 条（组内 2 行）", text)
+
+    def test_text_block_counts_and_rows(self):
+        _, _, series_for = _source_market()
+        payload = av.analyse(
+            _type_signals(), series_for, horizons=(1,), by_type=True
+        )
+        lines = av.render_text(payload)
+        self.assertIn(av.TYPE_TITLE, lines)
+        counts = lines[lines.index(av.TYPE_TITLE) + 1]
+        self.assertTrue(counts.startswith(av.TYPE_COUNTS_PREFIX))
+        self.assertIn("（合计 5）", counts)
+        for part in (
+            "etf_sector=1",
+            "etf_broad=1",
+            "etf_strategy=0",
+            "stock=1",
+            "unknown=2",
+        ):
+            self.assertIn(part, counts)
+        self.assertIn(
+            "etf_sector  观测 1 条（组内 1 行）  1 日 均值 +10.00% 胜率 100.0%",
+            lines,
+        )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_empty_payload_types_block(self):
+        payload = av._empty_payload(None, av.DEFAULT_BENCHMARK, by_type=True)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["types"])
+        self.assertEqual(
+            payload["types"], {"buckets": [], "note": av.TYPE_NOTE}
+        )
+        lines = av.render_text(payload)
+        self.assertIn(av.TYPE_TITLE, lines)
+        self.assertIn("（合计 0）", "\n".join(lines))
+        # 空数据 + --action + --by-risk 同用时仍是 action → risks → types。
+        payload = av._empty_payload(
+            None,
+            av.DEFAULT_BENCHMARK,
+            by_risk=True,
+            by_type=True,
+            action="买入",
+        )
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["action", "risks", "types"],
+        )
+
+
+class AnalysisValueTypeCliTest(unittest.TestCase):
+    """``--by-type`` 的 CLI 契约：默认关逐字节不变、JSON 追加在最后。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def _capture(self, module, argv):
+        _, _, series_for = _source_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: _type_signals(),
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_text_block_is_appended_only_with_flag(self):
+        base = self._capture(av, ["--horizons", "1"])
+        self.assertNotIn(av.TYPE_TITLE, base[1])
+        code, out, err = self._capture(av, ["--horizons", "1", "--by-type"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertTrue(out.startswith(base[1]))
+        self.assertIn(av.TYPE_TITLE, out)
+        self.assertIn(av.TYPE_COUNTS_PREFIX, out)
+
+    def test_json_types_is_after_risks_and_action(self):
+        code, out, err = self._capture(
+            av,
+            ["--json", "--horizons", "1", "--by-type", "--action", "买入"],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["action", "types"]
+        )
+        self.assertEqual(payload["types"]["buckets"][0]["type"], "etf_sector")
+        _, out, _ = self._capture(av, ["--json", "--horizons", "1", "--by-type"])
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["types"])
+
+    def test_flag_off_matches_head_except_score_row(self):
+        old = self._capture(self.old, ["--horizons", "1"])
+        new = self._capture(av, ["--horizons", "1"])
+        self.assertEqual(_strip_score_ic(old), _strip_score_ic(new))
+        self.assertNotIn("types", new[1])
+        old_json = self._capture(self.old, ["--horizons", "1", "--json"])
+        new_json = self._capture(av, ["--horizons", "1", "--json"])
+        self.assertEqual(_strip_score_ic(old_json), _strip_score_ic(new_json))
+        self.assertNotIn("types", json.loads(new_json[1]))
+
+    def test_json_types_stays_last_with_risk_and_action(self):
+        # --action 过滤 + --by-risk + --by-type 同用时，types 仍是最后一个键。
+        _, _, series_for = _source_market()
+        signals = [dict(raw, passed_risk=True) for raw in _type_signals()]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = av.main(
+                [
+                    "--json",
+                    "--horizons",
+                    "1",
+                    "--by-type",
+                    "--by-risk",
+                    "--action",
+                    "买入",
+                ],
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        payload = json.loads(out.getvalue(), object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["action", "risks", "types"],
+        )
+        self.assertEqual(payload["types"]["buckets"][0]["type"], "etf_sector")
+
+
+class AnalysisValueTypeLoaderTest(unittest.TestCase):
+    """``candidate_type`` 列：有就随行读出，老库缺列时不报错也不补键。"""
+
+    def _db(self, path, with_column):
+        conn = sqlite3.connect(path)
+        extra = ", candidate_type TEXT" if with_column else ""
+        conn.execute(
+            "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+            "created_at TEXT" + extra + ")"
+        )
+        if with_column:
+            conn.execute(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, candidate_type) VALUES "
+                "('000001', '买入', 0.8, 'real', '2026-01-05 09:00:00', "
+                "'etf_sector')"
+            )
+            conn.execute(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, candidate_type) VALUES "
+                "('000002', '卖出', 0.3, 'real', '2026-01-05 09:10:00', NULL)"
+            )
+        else:
+            conn.execute(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at) VALUES ('000001', '买入', 0.8, 'real', "
+                "'2026-01-05 09:00:00')"
+            )
+        conn.commit()
+        conn.close()
+
+    def test_load_signals_reads_candidate_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, with_column=True)
+            loaded = av.load_signals(db_path=path)
+        self.assertEqual(loaded[0]["candidate_type"], "etf_sector")
+        self.assertIsNone(loaded[1]["candidate_type"])
+        # 列在但值为 NULL：analyse 归 unknown，不报错。
+        payload = av.analyse(
+            loaded, lambda code: None, horizons=(1,), by_type=True
+        )
+        self.assertEqual(
+            [bucket["type"] for bucket in payload["types"]["buckets"]],
+            ["etf_sector", "unknown"],
+        )
+
+    def test_load_signals_without_candidate_type_column(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "signals.db"
+            self._db(path, with_column=False)
+            loaded = av.load_signals(db_path=path)
+        self.assertNotIn("candidate_type", loaded[0])
+        payload = av.analyse(
+            loaded, lambda code: None, horizons=(1,), by_type=True
+        )
+        self.assertEqual(
+            [bucket["type"] for bucket in payload["types"]["buckets"]],
+            ["unknown"],
+        )

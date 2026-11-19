@@ -15,9 +15,13 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   持有期还没走完 / 停牌缺价一律记 ``None``，不拿更晚的价格凑数。
 * 基准超额 = 个股收益 − 基准（默认 ``IDX000300``）自身序列同日的 n 日收益；
   基准缺 K 线时只跳过超额，分层收益和 IC 照算。
-* 同日横截面 rank IC：每个信号日一个截面，置信度 / 动作序数与未来收益做
-  Spearman；单日少于 ``MIN_CROSS_SECTION``（5）条不参与。动作序数按用户约定
-  ``买入=2 / 持有=1 / 卖出=0``（Spearman 对仿射变换不变）。
+* 同日横截面 rank IC：每个信号日一个截面，置信度 / 动作序数 / 分数
+  （``candidate_score``）与未来收益做 Spearman；单日少于
+  ``MIN_CROSS_SECTION``（5）条不参与。动作序数按用户约定
+  ``买入=2 / 持有=1 / 卖出=0``（Spearman 对仿射变换不变）。分数只接受有限
+  数字：缺列 / NULL / 脏值的行只从分数这一列剔除，不影响置信度与动作两列；
+  三个变量都没有有定义的 IC 时（例如没有截面）JSON 不追加 ``score`` 键，
+  保持旧结构，文本表则固定三行（分数行显示 ``n/a``）。
 * 置信度分位：``<0.50`` / ``0.50-0.60`` / ``0.60-0.70`` / ``>=0.70``；先减去
   当日全部有效观测的均值（demean），再看组均值和胜率（demeaned > 0）。
 * **不按 (day, code) 去重**：一天内可能对同一标的做多次分析（盘前/盘中），
@@ -137,6 +141,23 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   同用时 ``action`` 排在 ``risks`` 之前，保证 ``risks`` 仍是最后一个键。
   buckets 每项 ``risk`` / ``n`` / ``horizons`` / ``actions``。
 
+按资产类型分组（``--by-type``，默认关闭）：
+
+* 分组键读 ``signals.candidate_type``（候选的 ``instrument_type``）：
+  ``etf_sector`` / ``etf_broad`` / ``etf_strategy`` / ``stock``；大小写与
+  首尾空白先归一（``ETF_SECTOR`` / ``" stock "`` 都命中），空串 / NULL /
+  非字符串 / 其它取值一律 ``unknown``。
+* 组顺序固定 ``etf_sector`` → ``etf_broad`` → ``etf_strategy`` → ``stock``
+  → ``unknown``，空组不出现；每组 ``n`` 是信号行数（不看 K 线），各组之和
+  恒等于 ``rows``。老库没有 ``candidate_type`` 列或整列为 NULL 时全部归
+  ``unknown``，不报错（块照常出现；这点和 ``--by-risk`` 缺列即整块省略不同）。
+* 文本块放在 ``--by-risk`` 之后：说明行形如
+  ``类型行数：etf_sector=3  etf_broad=0  …（合计 12）``（五组都列，含 0）；
+  每组一行各周期均值 / 胜率；某个周期没有有效观测时写 ``{h} 日 无观测``。
+* JSON 的 ``types`` 键**追加在最后**（``risks`` 之后）；与 ``--action`` 同用
+  时 ``action`` / ``risks`` 排在 ``types`` 之前，保证 ``types`` 仍是最后一个
+  键。buckets 每项 ``type`` / ``n`` / ``horizons``。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -153,12 +174,14 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
-``--by-risk`` 关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` /
-``stability`` / ``sources`` / ``raw_actions`` / ``regimes`` / ``risks``
+``--by-risk`` / ``--by-type`` 关闭时（默认）不追加任何分组键（唯一常驻变化
+是 IC 的「分数」行 / ``score`` 键）；打开时新增键 ``kinds`` / ``stability`` /
+``sources`` / ``raw_actions`` / ``regimes`` / ``risks`` / ``types``
 **追加在既有键之后**（顺序固定为 ``kinds`` → ``stability`` → ``sources`` →
-``raw_actions`` → ``regimes`` → ``risks``），不改既有键序。``--action``
-同理只在过滤时把 ``action`` 追加在最后；若同时打开 ``--by-risk``，``action``
-插在 ``risks`` 之前，``risks`` 保持最后一个键。
+``raw_actions`` → ``regimes`` → ``risks`` → ``types``），不改既有键序。
+``--action`` 同理只在过滤时把 ``action`` 追加在最后；若同时打开 ``--by-risk``
+/ ``--by-type``，``action`` 插在 ``risks`` / ``types`` 之前，``types`` 保持
+最后一个键。
 """
 from __future__ import annotations
 
@@ -232,6 +255,11 @@ SECTION_KEYS = ("horizon", "observations", "tiers", "excess", "ic", "buckets")
 TIER_KEYS = ("action", "ordinal", "n", "mean", "median", "win_rate")
 EXCESS_KEYS = ("available", "rows")
 IC_KEYS = ("min_obs", "sections", "days", "confidence", "action")
+# 同日 IC 的第三个排序变量：分数（signals.candidate_score）。`score` 只作为
+# 附加键追加在 `action` 之后；三个变量全都没有有定义的 IC 时保持旧结构
+# （`IC_KEYS` 不变），所以无截面数据的老报告仍然逐字节一致。
+IC_SCORE_KEY = "score"
+IC_FULL_KEYS = IC_KEYS + (IC_SCORE_KEY,)
 METRIC_KEYS = ("n", "mean", "median", "positive")
 BUCKET_KEYS = ("bucket", "low", "high", "n", "mean", "median", "win_rate")
 
@@ -375,6 +403,28 @@ RISK_KEYS = ("risk", "n", "horizons", "actions")
 RISK_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
 RISK_SUMMARY_KEYS = SOURCE_SUMMARY_KEYS
 
+# --by-type：按 signals.candidate_type（即候选的 instrument_type）分组。取值
+# 固定四类 etf_sector / etf_broad / etf_strategy / stock；缺列、NULL、空串或
+# 非字符串一律 unknown。组顺序固定（不随字典序 / 读入顺序变化），空组不出现，
+# 各组行数之和恒等于 rows。这一块只出「行数 + 各 horizon 均值 / 胜率」，不算
+# 分数分布 —— 分数已经由 --by-source / --by-raw-action / --by-regime 承担。
+TYPE_ETF_SECTOR = "etf_sector"
+TYPE_ETF_BROAD = "etf_broad"
+TYPE_ETF_STRATEGY = "etf_strategy"
+TYPE_STOCK = "stock"
+TYPE_UNKNOWN = "unknown"
+TYPE_VALUES = (TYPE_ETF_SECTOR, TYPE_ETF_BROAD, TYPE_ETF_STRATEGY, TYPE_STOCK)
+TYPE_ORDER = TYPE_VALUES + (TYPE_UNKNOWN,)
+TYPE_TITLE = "按资产类型分组（candidate_type；缺列/NULL 归 unknown）"
+TYPE_COUNTS_PREFIX = "类型行数："
+TYPE_NOTE = (
+    "candidate_type 即候选的 instrument_type；缺列、NULL、空串或"
+    "非字符串一律记 unknown。"
+)
+TYPES_KEYS = ("buckets", "note")
+TYPE_KEYS = ("type", "n", "horizons")
+TYPE_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
+
 _ACTION_ALIASES = {
     "buy": "买入",
     "hold": "持有",
@@ -484,6 +534,25 @@ def normalise_kind(value) -> str:
     if text in ("deep", "fast"):
         return text
     return KIND_UNKNOWN
+
+
+def normalise_type(value) -> str:
+    """把 ``signals.candidate_type`` 收成固定组名。
+
+    规则与 ``normalise_kind`` 一致（测试按这个验收）：
+
+    * 只有字符串才可能命中；``None``、数字、布尔、bytes 一律 ``unknown``；
+    * 先 ``strip`` 再 ``casefold``：``"ETF_SECTOR"`` / ``" etf_sector "`` 都
+      归一成 ``etf_sector``，其余三类同理；
+    * 空串 / 空白串 / 其它取值（含字面量 ``"unknown"``）都归 ``unknown``；
+    * signals 表没有 ``candidate_type`` 列时调用方拿不到值，也走 ``unknown``。
+    """
+    if not isinstance(value, str):
+        return TYPE_UNKNOWN
+    text = value.strip().casefold()
+    if text in TYPE_VALUES:
+        return text
+    return TYPE_UNKNOWN
 
 
 def normalise_risk(value) -> str:
@@ -779,6 +848,27 @@ def risk_groups(records) -> list[tuple[str, list]]:
     return [(name, grouped[name]) for name in RISK_ORDER if grouped[name]]
 
 
+def type_of(record) -> str:
+    """一条记录的资产类型组名；缺 ``type`` 标记 / 认不出的值一律 ``unknown``。"""
+    value = record.get("type") if isinstance(record, Mapping) else None
+    return value if value in TYPE_ORDER else TYPE_UNKNOWN
+
+
+def type_groups(records) -> list[tuple[str, list]]:
+    """按资产类型分组：``[(组名, 记录), ...]``，固定顺序、空组不出现。
+
+    记录里必须已经有 ``type`` 标记（``analyse`` 用 ``normalise_type`` 打的）；
+    缺标记 / 认不出的值一律记 ``unknown``。每行只进一个组，各组行数之和恒等于
+    输入行数：``etf_sector`` → ``etf_broad`` → ``etf_strategy`` → ``stock``
+    → ``unknown``。缺列 / 整列 NULL 时全部落在 ``unknown``，不报错。
+    """
+    items = list(records)
+    grouped: dict[str, list] = {name: [] for name in TYPE_ORDER}
+    for record in items:
+        grouped[type_of(record)].append(record)
+    return [(name, grouped[name]) for name in TYPE_ORDER if grouped[name]]
+
+
 def normalise_signal(raw) -> dict | None:
     """把一行 signals 记录收成 ``{day, code, action, confidence, kind}``。
 
@@ -988,6 +1078,11 @@ def cross_section_ic(items: list[dict]) -> dict:
     ``sections`` 是「单日 >= MIN_CROSS_SECTION 条」的截面天数；``days`` 是
     置信度 IC 真正有定义的「有效天」（与 42.2 的 C 表一致，也等于
     ``confidence.n``）。动作 IC 有定义的天数可能更少，见 ``action.n``。
+
+    第三个排序变量是**分数**（``signals.candidate_score``，``analyse`` 已归
+    一到 ``score`` 键）：只有有限数字的行进入这一列的 IC，缺分数 / 脏值的行
+    只从分数里剔除，不影响置信度 / 动作两列。三个变量都没有有定义的 IC 时
+    不追加 ``score`` 键，保持旧结构。
     """
     by_day: dict[str, list[dict]] = defaultdict(list)
     for item in items:
@@ -999,6 +1094,7 @@ def cross_section_ic(items: list[dict]) -> dict:
     ]
     confidence_ics: list[float] = []
     action_ics: list[float] = []
+    score_ics: list[float] = []
     for group in sections:
         returns = [item["ret"] for item in group]
         confidence_ic = _spearman(
@@ -1011,14 +1107,35 @@ def cross_section_ic(items: list[dict]) -> dict:
         )
         if action_ic is not None:
             action_ics.append(action_ic)
+        # 分数逐行过滤：缺分数的行不参与分数 IC，但仍在上面两列的样本里。
+        scored = [
+            item for item in group
+            if normalise_score(item.get("score")) is not None
+        ]
+        score_ic = _spearman(
+            [normalise_score(item.get("score")) for item in scored],
+            [item["ret"] for item in scored],
+        )
+        if score_ic is not None:
+            score_ics.append(score_ic)
 
-    return {
+    result = {
         "min_obs": MIN_CROSS_SECTION,
         "sections": len(sections),
         "days": len(confidence_ics),
         "confidence": _metric(confidence_ics),
         "action": _metric(action_ics),
     }
+    score_metric = _metric(score_ics)
+    # 全空（无截面 / 三列都没有有定义的 IC）时维持旧结构；只要任一变量有
+    # 数据，score 就作为第三行追加在 action 之后。
+    if (
+        score_metric["n"]
+        or result["confidence"]["n"]
+        or result["action"]["n"]
+    ):
+        result[IC_SCORE_KEY] = score_metric
+    return result
 
 
 def confidence_buckets(items: list[dict]) -> list[dict]:
@@ -1420,6 +1537,44 @@ def risk_report(
     return {"buckets": buckets, "note": RISK_NOTE}
 
 
+def type_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+) -> dict:
+    """``--by-type`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
+
+    ``records`` 必须是 ``analyse`` 里已经打好 ``type`` 标记的记录
+    （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该组的**信号
+    行数**（不看 K 线），各组之和等于 ``rows``；``summary`` 是组内全部动作的
+    有效观测汇总（文本那一段的均值 / 胜率就取它）。组顺序固定为
+    ``etf_sector`` → ``etf_broad`` → ``etf_strategy`` → ``stock`` →
+    ``unknown``，空组不出现；缺列 / 整列 NULL 时全部归 ``unknown``，不报错。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    for name, subset in type_groups(items):
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if type_of(item) == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                }
+            )
+        buckets.append(
+            {"type": name, "n": len(subset), "horizons": sections}
+        )
+    return {"buckets": buckets, "note": TYPE_NOTE}
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -1431,6 +1586,7 @@ def _empty_payload(
     by_raw_action: bool = False,
     by_regime: bool = False,
     by_risk: bool = False,
+    by_type: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -1471,10 +1627,12 @@ def _empty_payload(
         payload["regimes"] = {"buckets": [], "note": REGIME_NOTE}
     if action:
         payload[PAYLOAD_ACTION_KEY] = action
-    # --by-risk 的 risks 必须仍是最后一个键：空数据/读库失败时也先放 action，
-    # 再放 risks。不打开 --by-risk 时键序与旧版完全一致。
+    # --by-risk 的 risks 在 action 之后；--by-type 的 types 再排在 risks 之后。
+    # 全部默认关闭时键序与旧版完全一致。
     if by_risk:
         payload["risks"] = {"buckets": [], "note": RISK_NOTE}
+    if by_type:
+        payload["types"] = {"buckets": [], "note": TYPE_NOTE}
     return payload
 
 
@@ -1491,6 +1649,7 @@ def analyse(
     by_raw_action: bool = False,
     by_regime: bool = False,
     by_risk: bool = False,
+    by_type: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -1499,11 +1658,13 @@ def analyse(
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
     ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` /
-    ``by_regime`` / ``by_risk`` 默认 ``False``：此时返回的键序与旧版**完全
-    一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` → ``raw_actions``
-    → ``regimes`` → ``risks`` 的顺序追加到末尾。``risk`` 标记只在整批原始行
-    里**至少有一行**带 ``passed_risk`` 键（即真实库里有这一列）时打；全都没有
-    （老库缺列）时 ``risks`` 整块不出现，避免把「没读到」误报成 unknown。
+    ``by_regime`` / ``by_risk`` / ``by_type`` 默认 ``False``：此时返回的键序
+    与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` →
+    ``raw_actions`` → ``regimes`` → ``risks`` → ``types`` 的顺序追加到末尾。
+    ``risk`` 标记只在整批原始行里**至少有一行**带 ``passed_risk`` 键（即真实
+    库里有这一列）时打；全都没有（老库缺列）时 ``risks`` 整块不出现，避免把
+    「没读到」误报成 unknown。``type`` 标记则每行都打：``candidate_type`` 缺列
+    或整列 NULL 时全部归 ``unknown``（这是任务要求的口径，块本身照常出现）。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -1519,11 +1680,13 @@ def analyse(
         inferred = source_is_inferred(raw_rows)
         for record, raw in zip(records, raw_rows):
             record["source"] = normalise_source(raw, infer=inferred)
-    if by_source or by_raw_action or by_regime:
-        # 分数行共用：只打开 --by-raw-action / --by-regime 时也要读
-        # candidate_score。
+    # 分数既用于 --by-* 的分数分布，也是同日 IC 的第三个排序变量，所以不管
+    # 开不开分组都打这一列；缺列 / 脏值记 None，只影响分数自己的统计。
+    for record, raw in zip(records, raw_rows):
+        record["score"] = normalise_score(raw.get("candidate_score"))
+    if by_type:
         for record, raw in zip(records, raw_rows):
-            record["score"] = normalise_score(raw.get("candidate_score"))
+            record["type"] = normalise_type(raw.get("candidate_type"))
     if by_raw_action:
         for record, raw in zip(records, raw_rows):
             record["raw_action"] = normalise_raw_action(raw)
@@ -1617,6 +1780,12 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
         )
+    if by_type:
+        payload["types"] = type_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+        )
     return payload
 
 
@@ -1631,11 +1800,12 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
     ``analysis_kind`` / ``decision_source`` / ``raw_action`` / ``reasoning`` /
-    ``candidate_score`` / ``passed_risk`` / ``reject_reason`` 七列都可能还不
-    存在（``raw_action`` 是后补的模型原判列，历史库也没有 reasoning，
-    ``candidate_score`` 是后补的分数列，``passed_risk`` / ``reject_reason``
-    是风控列），所以先看 ``PRAGMA table_info``：有就一起 SELECT，没有就少读
-    一列 —— 缺列时历史行归一成 ``unknown`` / 回退推断 / 分数记缺 / 行里没有
+    ``candidate_score`` / ``candidate_type`` / ``passed_risk`` /
+    ``reject_reason`` 八列都可能还不存在（``raw_action`` 是后补的模型原判列，
+    历史库也没有 reasoning，``candidate_score`` / ``candidate_type`` 是后补的
+    候选列，``passed_risk`` / ``reject_reason`` 是风控列），所以先看
+    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
+    归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记 ``unknown`` / 行里没有
     风控键，脚本照常可用。
     """
     from backend import storage
@@ -1661,6 +1831,7 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             "raw_action",
             "reasoning",
             "candidate_score",
+            "candidate_type",
             "passed_risk",
             "reject_reason",
         ):
@@ -1775,9 +1946,16 @@ def _tier_table(rows: list[dict]) -> list[str]:
 
 
 def _ic_table(section: dict) -> list[str]:
+    empty = {"n": 0, "mean": None, "median": None, "positive": 0}
     body = []
-    for label, key in (("置信度", "confidence"), ("动作", "action")):
-        metric = section[key]
+    for label, key in (
+        ("置信度", "confidence"),
+        ("动作", "action"),
+        ("分数", IC_SCORE_KEY),
+    ):
+        # 三个变量全空时 JSON 里没有 score 键（保持旧结构），文本仍要有
+        # 「分数」这一行——所以这里用 get 兜底成空指标。
+        metric = section.get(key) or empty
         positive = (
             f"{metric['positive']}/{metric['n']}" if metric["n"] else "-"
         )
@@ -2140,6 +2318,53 @@ def _risk_block(payload: dict) -> list[str]:
     return lines
 
 
+def _type_block(payload: dict) -> list[str]:
+    """``--by-type`` 文本块：固定五组计数 + 每组各周期收益。
+
+    组行把 ``--horizons`` 的所有周期拼在一行（``1 日 … 5 日 …``），超宽由
+    ``_counts_line`` 折行；「观测 N 条」取第一个周期的有效观测数（与
+    ``_source_block`` / ``_risk_block`` 同义：该周期到期可算的条数），「组内
+    M 行」是该组的信号行数。空组不出现；计数行把五组（含 0）都列出来再加
+    合计，方便核对各组之和等于 ``rows``。标题已写明 NULL/缺列归 unknown，
+    所以不再单独印 note。
+    """
+    block = payload["types"]
+    buckets = block["buckets"]
+    counts = {bucket["type"]: bucket["n"] for bucket in buckets}
+    lines = ["", TYPE_TITLE]
+    parts = [f"{name}={counts.get(name, 0)}" for name in TYPE_ORDER]
+    lines.extend(
+        _counts_line(
+            TYPE_COUNTS_PREFIX,
+            parts,
+            "（合计 {}）".format(sum(counts.values())),
+        )
+    )
+    for bucket in buckets:
+        sections = bucket["horizons"]
+        first = sections[0] if sections else None
+        prefix = "{}  观测 {} 条（组内 {} 行）  ".format(
+            bucket["type"],
+            first["observations"] if first is not None else 0,
+            bucket["n"],
+        )
+        segments: list[str] = []
+        for section in sections:
+            summary = section["summary"]
+            if section["observations"] <= 0:
+                segments.append(f"{section['horizon']} 日 无观测")
+                continue
+            segments.append(
+                "{} 日 均值 {} 胜率 {}".format(
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+        lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -2176,6 +2401,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_regime_block(payload))
         if "risks" in payload:
             lines.extend(_risk_block(payload))
+        if "types" in payload:
+            lines.extend(_type_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -2224,6 +2451,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_regime_block(payload))
     if "risks" in payload:
         lines.extend(_risk_block(payload))
+    if "types" in payload:
+        lines.extend(_type_block(payload))
     return lines
 
 
@@ -2345,6 +2574,16 @@ def build_parser() -> argparse.ArgumentParser:
             "老库没有这一列时整块省略"
         ),
     )
+    parser.add_argument(
+        "--by-type",
+        action="store_true",
+        dest="by_type",
+        help=(
+            "追加按 candidate_type（候选的 instrument_type）分组的条数 / "
+            "各周期均值与胜率，顺序固定为 etf_sector、etf_broad、"
+            "etf_strategy、stock、unknown；缺列、NULL、空串或非字符串归 unknown"
+        ),
+    )
     return parser
 
 
@@ -2384,6 +2623,7 @@ def main(
             by_raw_action=args.by_raw_action,
             by_regime=args.by_regime,
             by_risk=args.by_risk,
+            by_type=args.by_type,
             action=args.action,
         )
         if args.as_json:
@@ -2406,6 +2646,7 @@ def main(
             by_raw_action=args.by_raw_action,
             by_regime=args.by_regime,
             by_risk=args.by_risk,
+            by_type=args.by_type,
             action=args.action,
         )
         if args.as_json:
@@ -2434,13 +2675,17 @@ def main(
         by_raw_action=args.by_raw_action,
         by_regime=args.by_regime,
         by_risk=args.by_risk,
+        by_type=args.by_type,
     )
     # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions/regimes
-    # 之后）；--by-risk 同时打开时把 risks 移回最后，保证 JSON 键序稳定。
+    # 之后）；--by-risk / --by-type 同时打开时把 risks / types 依次移回最后，
+    # 保证 JSON 键序稳定：... regimes, action, risks, types。
     if args.action:
         payload[PAYLOAD_ACTION_KEY] = args.action
         if "risks" in payload:
             payload["risks"] = payload.pop("risks")
+        if "types" in payload:
+            payload["types"] = payload.pop("types")
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:
