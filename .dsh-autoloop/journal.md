@@ -15012,3 +15012,78 @@ os.environ.setdefault("TARGET_RECORD_PATH", ...)
 2. 用 `--by-source --action 买入` 建一个「样本量够不够」的检查：当 `rule_upgrade`
    成熟观测 <20 时，输出里直接标「样本不足，不作结论」。
 3. 60 日周期：现在 10 日只有 4 条观测，60 日永远不会有 —— 要么接受，要么只报 1/5/10。
+
+## 第 18 轮 · test（2026-11-19 14:00）—— 库隔离到底隔离了什么（2026-11 迭代）
+
+### 18.1 先给结论
+
+容器里 14/14 验证通过，其中最关键的一条是：
+
+```
+PASS control_idle_data_stable   mtime 1795067438.623 -> 1795067469.487
+PASS prod_db_data_untouched     {'signals': 546, 'orders': 0, 'positions': 0, 'account': 1}
+                                / 84b9982fbfa9  ->  同上 / 84b9982fbfa9
+PASS storage_points_to_temp_in_test_process   /tmp/quant-trader-test.db
+```
+
+跑完 125 个会碰 `storage` 的用例之后，生产库的**行数与内容校验和完全没变**。
+
+### 18.2 但我第一版验证是「假红」的，得记下来
+
+第一版报了 2 个 FAIL，复查后都不是代码问题，是我的探针错：
+
+1. `prod_db_untouched` 用 `size + mtime` 判等 → 失败。因为**容器里常驻的调度器本身在写库**：
+   25 秒空闲对照显示 mtime 也会变（`1795067438` → `1795067469`），但数据没变。
+   → 改成「大小 + 四张表行数 + signals 内容 sha1」，并把 mtime 排除在判据之外。
+2. `storage_points_to_temp` 在探针进程里判 `storage.DB_PATH` → 失败。因为探针**早就 import 过
+   `backend.storage`** 了（阶段 A 要用它），导入期常量已经指向生产库。
+   → 改成**子进程**验证：`python -c "import backend.tests; from backend import storage; print(storage.DB_PATH)"`
+   → `/tmp/quant-trader-test.db`。
+
+这两条正好是「验证一个关于导入顺序的护栏」时最容易踩的两个坑：用 mtime 当数据指纹、
+在同一进程里验证只对**新进程**生效的机制。
+
+### 18.3 连跑两次，抓到一个真问题
+
+```
+run1: rc=0  Ran 125 tests OK  temp_counts={'signals': 5, ...}
+run2: rc=0  Ran 125 tests OK  temp_counts={'signals': 6, ...}
+```
+
+临时库在 `/tmp` 里跨进程存活，**每跑一次就多攒几条数据**。这轮用例恰好不依赖空库所以都过，
+但「空库断言」类用例会随套件被跑过几次而涨落 —— 是典型的环境依赖型 flaky 温床。
+
+修法（`ce8b33d`）：包 `__init__` 在设 `QUANT_DB_PATH` 之前，先删掉上次留下的
+`quant-trader-test.db` 及其 `-wal/-shm/-journal`；只在环境变量**未被外部指定**时才删。
+复验（同一脚本再跑）：
+
+```
+run1: temp_counts={'signals': 1, ...}
+run2: temp_counts={'signals': 1, ...}
+```
+
+两次起点一致。容器全量 `Ran 7741 tests in 207.343s / OK (skipped=24) / rc=0`。
+
+### 18.4 `--action` 的契约验证（生产库、真实数据）
+
+```
+PASS action_bad_value_rc2            2
+PASS action_line_in_text             文本第二行「动作：仅买入」
+PASS action_rows_sum                 total=45 sum=45
+PASS legacy_output_identical         3 组不带 --action 的调用与旧模块逐字节相同
+PASS json_action_last_key            payload 最后一个键是 action，值「买入」
+PASS json_no_action_key_when_absent  不带参数时 JSON 里没有 action 键
+```
+
+`--by-source --action 买入` 在生产数据上的结果（第 17 轮已记录）：
+
+| 来源 | 行 | 1 日 | 5 日 | 10 日 |
+|---|---|---|---|---|
+| rule_upgrade | 27 | +1.60%（87.5%，n=16） | +2.69%（81.8%，n=11） | +4.65%（100%，n=4） |
+| model | 18 | −1.02%（33.3%，n=9） | +1.43%（75%，n=8） | −4.61%（40%，n=5） |
+
+### 18.5 下一轮
+
+1. 明天 08:52：`decision_source` 第一批真实带标信号、`深析名额 1/15：给 …`。
+2. `--by-source --action 买入` 在成熟观测 <20 时输出「样本不足，不作结论」（现在只有 11/8/4）。
+3. 找一找还有没有别的「导入期常量」型环境依赖（`storage.DB_PATH` 是第一个抓到的）。
