@@ -16405,3 +16405,53 @@ deep_analyze_limit: 15
 3. bootstrap 用固定种子，同输入两次运行结果逐位一致；
 4. 只读：不写 `signals`、不改配置；
 5. 容器全量 ≥7961 且 0 失败。
+
+## 第 41 轮 · optimize（2026-11-19，档位 A/B 工具）
+
+### 交付
+
+| 文件 | 行数 | 内容 |
+|---|---|---|
+| `backend/engine/context_ab.py` | 455 | 纯函数：三态分臂、按日聚合、两类份额差、配对、bootstrap、版面 |
+| `backend/tests/test_context_ab.py` | 651 | 69 例（类名统一 `ContextAb` 前缀） |
+| `backend/scripts/context_ab.py` | 约 450 | CLI：窗口裁剪、口径透传、文本/JSON、rc 约定 |
+| `backend/tests/test_context_ab_cli.py` | 约 790 | 64 例（类名统一 `ContextAbCli` 前缀） |
+
+本机 `python -m unittest backend.tests.test_context_ab backend.tests.test_context_ab_cli`
+→ `Ran 133 tests / OK`；容器全量 → `Ran 8094 tests in 233.967s / OK (skipped=32) / rc=0`。
+
+### 集成时抓到的两个真问题
+
+**① `signals` 表没有 `day` 列。** 引擎按 `row["day"]` 分组，但 `storage.list_signals`
+返回的行只有 `created_at`（`2026-11-19 08:52:00` 这种 TEXT）。两个 worker 各自发现了：
+引擎加了 `created_at` 兜底（`day` 优先），CLI 又在交出去之前用同一个归日函数补上 `day`。
+两处都留着 —— 引擎单独被调用时也能用，CLI 的窗口裁剪与分臂口径用的是同一个函数，
+不会各算各的。代价是多了一层「谁优先」的隐式约定，已写进两边 docstring。
+
+**② 空数据时 JSON 汇总少了七个键。** 第一次真机跑（546 行 `market_context` 全 NULL）
+就撞上了 —— `summary` 只有 `{"metric": "hold"}`，没有 `days/skipped_days/mean_diff/
+ci_low/ci_high/positive_days/ready/verdict`。而「没数据」恰恰是上线头几天最常见的
+分支，下游按 `summary["days"]` 读会直接 KeyError。修法：空数据也走引擎的 `summarize([])`，
+引擎不可用时退到同构兜底；补了两个用例把键序钉住。
+
+**顺带对齐预登记**：引擎 `summarize` 的 `ready_days` 默认等于 `MIN_DAYS`（10 天，那是
+「可以开始看」的闸门），而第 40 轮预登记的**正式读数**是 20 天。现在 CLI 显式传
+`READY_DAYS=20`，输出变成「样本不足（0/10 天），不作结论（建议至少 20 天再读数）」。
+
+### 真机现状
+
+```
+$ python -m backend.scripts.context_ab --days 30
+还没有两臂齐全的日子（最近 30 个有信号的自然日 · 持有占比）
+rc=0
+```
+
+`--json` 骨架完整、`ready=false`、`points=[]`。这正是**闸门按预期工作**的样子：
+今天 546 行历史全是 NULL，明天才有第一批带 `market_context` 的信号。
+
+### 下一步
+
+1. 明天 08:52 之后跑 `context_ab --days 5`，确认两臂都有数据、`points` 非空；
+2. 到第 10 个交易日之前只做「数据在不在」的检查，不看差值；
+3. 第 20 个交易日（约 12 月中）做第一次正式读数；
+4. 是否挂进周报，等端点有结论再定。
