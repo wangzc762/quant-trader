@@ -16558,3 +16558,65 @@ points = 12   skipped_days = 18（窗口里混进来的真实日）
 
 - 不去修那些历史失败行（已经结束的时代，改库只会制造新的不一致）；
 - 不把失败行从 `signals` 删掉 —— 它们是「分析器可靠性」的证据，将来要算失败率。
+
+## 第 44 轮 · optimize（2026-11-19，把「分析失败」从统计里剔出去）
+
+### 交付
+
+| 文件 | 改动 | 例数 |
+|---|---|---|
+| `backend/scripts/analysis_value.py` | +117：`FAILURE_PREFIX`、`is_failure_row`、`split_failures`、`--include-failures`、提示行、`failures` 键 | — |
+| `backend/tests/test_analysis_value.py` | +571 | 219 → 244 |
+| `backend/scripts/audit_production.py` | +188/−5：`summarize_failures`、`failures_line`、末行追加 | — |
+| `backend/tests/test_audit_failures.py` | 新建 347 行 | 33 |
+| `backend/tests/test_audit_contract.py` | 契约扩到 `failures` | 6 → 10 |
+
+容器全量：`Ran 8158 tests in 248.618s / OK (skipped=36) / rc=0`（8096 + 62）。
+
+### 真机验证（最关键的三条）
+
+**① 剔除生效**：`信号=490 → 362`，正文第 2 行
+`已排除分析失败 128 行（--include-failures 可还原）`。
+持有行数 **410 → 282**；置信度 `<0.50` 档从 **130 → 2**
+（此前那 130 里有 128 条就是失败行）。
+
+**② 旧口径可以逐字节还原**（这是预登记里我最在意的一条）：
+
+```
+TEXT_SAME      # --horizons 1,5,10 --since 2026-06-01
+JSON_SAME      # --json
+SOURCE_SAME    # --by-source --since 2026-10-01
+```
+
+三个 `cmp` 全部与改动前的基线文件一致 —— 用 `--include-failures` 能把历史
+数字一分不差地复现出来，以后的更正才有对照物。
+
+**③ 体检看得见了**：最后一行
+`分析失败：近 7 天 1/75（1.3%）`（窗口内只有 11-13 那一次失败）；
+`--json` 的 `failures` 块含 `window_days/total/failures/ratio/last_failure_day/line`，
+且**只在窗口内真有失败时才出现**（干净窗口不出键、不出行）。
+
+### 集成时修掉的一个测试级假红
+
+两个 worker 各自全绿，合起来跑 6 个模块时 `test_note_follows_action_line`
+红了一次 —— 报错是 `AssertionError: (0, '<ResourceWarning…>') != (0, '')`。
+根因不在被测代码：`_load_rev_module` 把 `TemporaryDirectory` 挂在旧模块对象上，
+模块被 GC 时由析构函数抛 `ResourceWarning`，这条 warning 写进 stderr，正好撞翻
+随后那个「stderr 必须为空」的断言。修法是把临时目录放进模块级列表并 `atexit`
+显式 cleanup（commit 一并提交）。**这类「GC 时机决定红绿」的问题在容器里更难复现，
+所以修在源头比放宽断言好。**
+
+### 口径更正的记录
+
+第 42 轮 journal 里「置信度分位 → 同日 demean 收益：`<0.50` +0.05%（n=130）」
+这一行**作废** —— n=130 里 128 条是失败行。同理，「持有 410 条」应为 282。
+已在 journal 里标注，不改历史段落，避免抹掉曾经的错误。
+
+### 下一步
+
+1. 明天 08:52 后：`analysis_value --by-source` 的 `model/rule_upgrade` 两组之和
+   应等于「信号数 − 失败数」；
+2. `audit_production` 的失败行在明天之后应该是「0/15」或者不出现；
+3. 用干净口径重算一遍 `--by-type` / `--by-risk` / `--by-context`，看之前的
+   定性结论有没有被失败行带偏；
+4. 仍待用户决策：`score`（回撤 7.54pp）vs `lowvol`（5.04pp）。
