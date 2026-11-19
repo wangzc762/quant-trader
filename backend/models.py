@@ -32,6 +32,11 @@ class Signal(BaseModel):
     # 风控判断「防御档能不能开仓」要用它，但这个字段此前不存在 —— getattr(signal,
     # "instrument_type") 永远拿到 None，于是「防御档放行宽基 ETF」的例外从未生效。
     instrument_type: Optional[str] = None
+    # 「这条结论归谁」：model / rule_upgrade / rule_floor（None = 未知/历史行）。
+    # 实测 45 条买入里 28 条不是模型给的 —— `signal_history.enforce_ceiling` 按
+    # 「评分≥0.6 + 新闻≥0.45」把模型的「持有」改写成「买入」，置信度还会被
+    # `buy_confidence_guard` 抬到 0.7。此前只能靠 reasoning 前缀猜来源。
+    decision_source: Optional[str] = None
 
 
 class Order(BaseModel):

@@ -863,6 +863,9 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
         action = action_map.get(raw_action, Action.HOLD)
         reasoning = decision.get("reasoning", "")
         confidence = float(decision.get("confidence", 0.5))
+        # 结论来源：默认模型原样输出。下面 floor / ceiling 分支谁最后改动了
+        # 动作就覆盖成谁 —— 两条都命中时以最终生效的那条为准。
+        decision_source = "model"
         try:
             from backend.engine import signal_history
             note = signal_history.reversal_note(stock_code, str(raw_action))
@@ -894,6 +897,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
                 action = action_map.get(final, Action.HOLD)
                 reasoning = downgrade + reasoning
                 confidence = min(confidence, 0.5)
+                decision_source = "rule_floor"
                 logger.warning("%s %s", stock_code, downgrade)
             # 对称兜底：评分过线、新闻无重大利空时，把「持有」升为「买入」。
             # 深度分析看不到我们的因子，这条和 enforce_floor 一起构成硬边界。
@@ -910,6 +914,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             if upgrade:
                 action = action_map.get(final_up, Action.HOLD)
                 reasoning = upgrade + reasoning
+                decision_source = "rule_upgrade"
                 bumped = signal_history.upgrade_confidence(
                     confidence,
                     get_config().get("risk", {}).get("min_confidence", 0.65))
@@ -955,6 +960,7 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             # scheduler 靠 `startswith("分析异常:")` 分流错误记录，前缀会把它
             # 变成一条「正常结论」，那是行为改动，不是标注。
             reasoning=with_kind_prefix(reasoning, DEEP_REASONING_PREFIX),
+            decision_source=decision_source,
         )
         logger.info(f"分析完成 {stock_code}: {action} 置信度={signal.confidence:.2f}")
         return signal
@@ -968,6 +974,8 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             confidence=0.0,
             risk_score=1.0,
             reasoning=f"分析异常: {e}",
+            # 异常占位不是模型输出、也没有任何规则改写过它：留空，不要冒充 model。
+            decision_source=None,
         )
 
 
@@ -1514,7 +1522,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         logger.error(f"[快速分析] {code} LLM 失败: {llm_err}")
         return Signal(stock_code=code, instrument_type=_code_to_type(code),
                       action=Action.HOLD, confidence=0.0,
-                      risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {llm_err}")
+                      risk_score=1.0, reasoning=f"分析异常: 快速分析失败: {llm_err}",
+                      # 模型没给出结论，也没有规则改写过它：留空。
+                      decision_source=None)
 
     action_map = {"买入": Action.BUY, "卖出": Action.SELL, "持有": Action.HOLD}
     raw_action = str(decision.get("action", "持有"))
@@ -1524,6 +1534,9 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     # 反转只标注不拦截 —— 真反转必须允许（大盘转向、止损击穿都该立刻改口），
     # 但要让人看见「这是 16 小时内的第 2 次改口」。
     confidence = _clamp01(decision.get("confidence"), 0.5)
+    # 结论来源：默认模型原样输出。下面 floor / ceiling 分支谁最后改动了动作
+    # 就覆盖成谁 —— 第二模型投票只改置信度，不算改结论。
+    decision_source = "model"
 
     # 双模型投票：quick_model2 配了就独立再判一次，一致加置信、分歧降置信
     # （若上面就是靠 quick_model2 兜底才出结果的，跳过投票 —— 否则等于自己
@@ -1588,6 +1601,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
             action = action_map.get(final, Action.HOLD)
             reasoning = downgrade + reasoning
             confidence = min(confidence, 0.5)
+            decision_source = "rule_floor"
             logger.warning("[快速分析] %s %s", code, downgrade)
     except Exception as e:
         logger.debug("[快速分析] %s 因子对照失败: %s", code, e)
@@ -1603,6 +1617,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         if upgrade:
             action = action_map.get(final_up, Action.HOLD)
             reasoning = upgrade + reasoning
+            decision_source = "rule_upgrade"
             bumped = signal_history.upgrade_confidence(
                 confidence,
                 get_config().get("risk", {}).get("min_confidence", 0.65))
@@ -1650,6 +1665,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         confidence=confidence,
         risk_score=_clamp01(decision.get("risk_score"), 0.5),
         reasoning=final_reasoning,
+        decision_source=decision_source,
     )
     logger.info(f"快速分析完成 {code}: {action} 置信度={signal.confidence:.2f}")
     return signal

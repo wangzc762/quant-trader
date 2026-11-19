@@ -177,8 +177,9 @@ def save_signal(s: dict) -> int:
                                 holding_weight_pct,holding_name,
                                 final_amount,final_quantity,decision_stage,decision_status,
                                 decision_reason,umpire,batch,mode,analysis_kind,
+                                decision_source,
                                 created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -194,7 +195,7 @@ def save_signal(s: dict) -> int:
               s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
               _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"),
-              s.get("analysis_kind"), _now()))
+              s.get("analysis_kind"), s.get("decision_source"), _now()))
         return cur.lastrowid
 
 
@@ -364,6 +365,12 @@ def _ensure_signal_columns(conn):
         # 按分析模式拆分命中率只能靠字符串猜；盘中止损/手工下单这类非分析记录
         # 本来就没有模式，保持 NULL。老库刚补列时历史行全是 NULL，读出来是 None。
         "analysis_kind": "TEXT",
+        # 「这条结论归谁」：model / rule_upgrade / rule_floor。
+        # 45 条买入里有 28 条不是模型给的，而是 `signal_history.enforce_ceiling`
+        # 按「评分≥0.6 + 新闻≥0.45」把模型的「持有」改写成「买入」；以前只能去
+        # reasoning 里 grep `［自动升级］` 猜，文案一改统计就断。老库刚补列时历史
+        # 行全是 NULL（= 未知），不伪造。
+        "decision_source": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

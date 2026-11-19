@@ -52,10 +52,27 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 稳定性只取决于动作和日期，与 K 线是否取到、horizon 是多少无关，所以整份报告
 只算一次，不按 horizon 重复。
 
+按结论来源分组（``--by-source``，默认关闭）：
+
+* 来源优先读 ``signals.decision_source`` 列（``model`` / ``rule_upgrade`` /
+  ``rule_floor``，NULL / 空串 / 认不出的值记 ``unknown``）。该列**不存在**、
+  或整列都是 NULL / 空串（刚补列、历史行还没回填）时，整表回退到
+  ``reasoning`` 文本推断：含 ``［自动升级］``（中文全角方括号）记
+  ``rule_upgrade(推断)``，其余一律 ``model(推断)``。``［自动降级］`` /
+  ``评分不足`` 这类降级文案**不猜** ``rule_floor`` —— 降级不止一种来源，
+  猜错比留白更糟；组名带 ``(推断)`` 就是让人一眼看出这组不是列里读出来的。
+* 整表只走一种口径：只要有一行给出可识别的列值就按列分组（同表的 NULL 行
+  记 ``unknown``，不再猜），否则全部按推断。所以不会混着 ``rule_upgrade``
+  和 ``rule_upgrade(推断)`` 两组。
+* 每组 ``n`` 是**信号行数**（不看 K 线），各组之和恒等于 ``rows``；文本块
+  放在 ``--by-kind`` / ``--stability`` 之后，每行形如
+  ``model  12 条 5 日 +1.02% 胜率 33.3%``（条 = 该 horizon 的有效观测数）。
+
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
-返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` / ``--stability``
-关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` / ``stability``
-**追加在既有键之后**，不改既有键序。
+返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
+``--stability`` / ``--by-source`` 关闭时（默认）输出与旧版逐字节一致；打开时
+新增键 ``kinds`` / ``stability`` / ``sources`` **追加在既有键之后**（顺序固定
+为 ``kinds`` → ``stability`` → ``sources``），不改既有键序。
 """
 from __future__ import annotations
 
@@ -139,6 +156,37 @@ KIND_SECTION_KEYS = ("horizon", "observations", "tiers", "excess")
 STABILITY_KEYS = ("overall", "by_kind")
 STABILITY_STAT_KEYS = ("signals", "sequences", "flips", "runs", "mean_run")
 STABILITY_KIND_KEYS = ("kind",) + STABILITY_STAT_KEYS
+
+# --by-source：来源组名。列口径只认 model / rule_upgrade / rule_floor；缺列或
+# 整列全 NULL 时回退到 reasoning 推断，且只敢认「自动升级」——降级文案（
+# ［自动降级］/评分不足…）来源不止一种，不猜 rule_floor。空组的顺序也固定，
+# 便于跨机器 diff；推断组名带 (推断) 后缀，绝不会和列口径的组混在一起。
+SOURCE_MODEL = "model"
+SOURCE_RULE_UPGRADE = "rule_upgrade"
+SOURCE_RULE_FLOOR = "rule_floor"
+SOURCE_UNKNOWN = "unknown"
+SOURCE_INFERRED_SUFFIX = "(推断)"
+SOURCE_UPGRADE_MARK = "［自动升级］"
+SOURCE_COLUMN_VALUES = (SOURCE_MODEL, SOURCE_RULE_UPGRADE, SOURCE_RULE_FLOOR)
+SOURCE_INFERRED_UPGRADE = SOURCE_RULE_UPGRADE + SOURCE_INFERRED_SUFFIX
+SOURCE_INFERRED_MODEL = SOURCE_MODEL + SOURCE_INFERRED_SUFFIX
+SOURCE_ORDER = (
+    SOURCE_MODEL,
+    SOURCE_RULE_UPGRADE,
+    SOURCE_RULE_FLOOR,
+    SOURCE_INFERRED_UPGRADE,
+    SOURCE_INFERRED_MODEL,
+    SOURCE_UNKNOWN,
+)
+SOURCE_INFERRED_GROUPS = (SOURCE_INFERRED_UPGRADE, SOURCE_INFERRED_MODEL)
+SOURCE_NOTE = (
+    "缺列或整列 NULL 时按 reasoning 推断；只认［自动升级］，其余一律 "
+    "model(推断)，不猜 rule_floor。"
+)
+SOURCES_KEYS = ("buckets", "inferred", "note")
+SOURCE_KEYS = ("source", "n", "horizons")
+SOURCE_SECTION_KEYS = ("horizon", "observations", "summary", "tiers", "excess")
+SOURCE_SUMMARY_KEYS = ("n", "mean", "median", "win_rate")
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -249,6 +297,88 @@ def normalise_kind(value) -> str:
     if text in ("deep", "fast"):
         return text
     return KIND_UNKNOWN
+
+
+def normalise_source_value(value) -> str | None:
+    """把 ``decision_source`` 列的原始值收成 ``model`` / ``rule_upgrade`` /
+    ``rule_floor``。
+
+    只有字符串才可能命中（``strip`` + ``casefold``，``" Model "`` / ``"RULE_UPGRADE"``
+    都归一成规范小写值）；``NULL`` / 空串 / 其它取值（含字面量 ``unknown``）
+    一律返回 ``None``，由调用方决定记 ``unknown`` 还是回退推断。
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().casefold()
+    if text in SOURCE_COLUMN_VALUES:
+        return text
+    return None
+
+
+def source_value(row) -> str | None:
+    """行里 ``decision_source`` 的归一值；**缺这个字段** / 值为 NULL /
+    认不出 → ``None``。
+
+    注意「缺字段」和「字段为 NULL」在这里都返回 ``None``，区别只在
+    ``normalise_source`` 的自动口径里用：缺字段才回退推断。
+    """
+    if not isinstance(row, Mapping) or "decision_source" not in row:
+        return None
+    return normalise_source_value(row.get("decision_source"))
+
+
+def source_is_inferred(rows) -> bool:
+    """整表是否只能靠推断：没有任何一行给出可识别的 ``decision_source``。
+
+    * 表里没有这一列（历史库）→ ``True``；
+    * 有列但整列是 NULL / 空串（刚补列、历史行没回填）→ ``True``；
+    * 只要有一行是 ``model`` / ``rule_upgrade`` / ``rule_floor`` → ``False``，
+      此时 NULL 行记 ``unknown``，不再拿 reasoning 猜 —— 同一张表里「列里读的」
+      和「推断的」混着放，比多一个 ``unknown`` 更容易误读。
+    """
+    items = list(rows)
+    return not any(source_value(row) is not None for row in items)
+
+
+def normalise_source(row, *, infer: bool | None = None) -> str:
+    """把一行信号收成「结论来源」组名（固定取值见 ``SOURCE_ORDER``）。
+
+    ``infer=None``（默认）按行自动判断：行里**带** ``decision_source`` 字段
+    （哪怕值是 NULL）就走列口径，字段整个不存在才回退到 ``reasoning`` 推断。
+    ``source_groups`` / ``analyse`` 会在整表口径下显式传 ``infer``，让「整列
+    全 NULL」的老库统一切到推断。
+
+    推断口径只认 ``［自动升级］``（全角方括号）→ ``rule_upgrade(推断)``，
+    其余一律 ``model(推断)``：``［自动降级］`` / ``评分不足`` 这类降级文案
+    不猜 ``rule_floor``。非 Mapping 的行记 ``unknown``。
+    """
+    if not isinstance(row, Mapping):
+        return SOURCE_UNKNOWN
+    if infer is None:
+        infer = "decision_source" not in row
+    if infer:
+        reasoning = row.get("reasoning")
+        text = reasoning if isinstance(reasoning, str) else ""
+        if SOURCE_UPGRADE_MARK in text:
+            return SOURCE_INFERRED_UPGRADE
+        return SOURCE_INFERRED_MODEL
+    return source_value(row) or SOURCE_UNKNOWN
+
+
+def source_groups(rows) -> list[tuple[str, list]]:
+    """按结论来源分组：``[(组名, 行), ...]``，固定顺序、空组不出现。
+
+    整表口径由 ``source_is_inferred`` 决定（要么全按列、要么全按推断），
+    每行只会进一个组，所以各组行数之和恒等于输入行数。
+    """
+    items = list(rows)
+    infer = source_is_inferred(items)
+    grouped: dict[str, list] = {name: [] for name in SOURCE_ORDER}
+    for row in items:
+        grouped[normalise_source(row, infer=infer)].append(row)
+    return [
+        (name, grouped[name]) for name in SOURCE_ORDER if grouped[name]
+    ]
 
 
 def normalise_signal(raw) -> dict | None:
@@ -576,6 +706,57 @@ def kind_report(
     return {"buckets": buckets, "note": KIND_NOTE}
 
 
+def source_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+    benchmark_available: bool,
+) -> dict:
+    """``--by-source`` 的报告块：每组每 horizon 的观测数 / 汇总 / 分层 / 超额。
+
+    ``records`` 必须是 ``analyse`` 里已经打好 ``source`` 标记的记录
+    （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该组的**信号行数**（不看 K 线），
+    各组之和等于 ``rows``；``summary`` 是组内全部动作的有效观测汇总（文本
+    那一行的均值 / 胜率就取它），``tiers`` / ``excess`` 与主报表同口径。
+    ``inferred`` 表示整表只出现推断组（即没读到任何可识别的 ``decision_source``）。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    for name in SOURCE_ORDER:
+        subset = [record for record in items if record.get("source") == name]
+        if not subset:
+            continue
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if item.get("source") == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                    "tiers": tier_rows(horizon_items),
+                    "excess": {
+                        "available": benchmark_available,
+                        "rows": excess_rows(horizon_items),
+                    },
+                }
+            )
+        buckets.append(
+            {"source": name, "n": len(subset), "horizons": sections}
+        )
+    present = {record.get("source") for record in items}
+    return {
+        "buckets": buckets,
+        "inferred": bool(present) and present <= set(SOURCE_INFERRED_GROUPS),
+        "note": SOURCE_NOTE,
+    }
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -583,6 +764,7 @@ def _empty_payload(
     error: str | None = None,
     by_kind: bool = False,
     stability: bool = False,
+    by_source: bool = False,
 ) -> dict:
     payload = {
         "mode": "real",
@@ -606,6 +788,12 @@ def _empty_payload(
         }
     if stability:
         payload["stability"] = stability_report([])
+    if by_source:
+        payload["sources"] = {
+            "buckets": [],
+            "inferred": False,
+            "note": SOURCE_NOTE,
+        }
     return payload
 
 
@@ -618,6 +806,7 @@ def analyse(
     since: str | None = None,
     by_kind: bool = False,
     stability: bool = False,
+    by_source: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -625,16 +814,24 @@ def analyse(
     带 ``.get("date")/.get("close")`` 的 DataFrame；异常或坏形状按「没有行情」
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
-    ``by_kind`` / ``stability`` 默认 ``False``：此时返回的键序与旧版**完全
-    一致**。打开后分别把 ``kinds`` / ``stability`` 追加到末尾。
+    ``by_kind`` / ``stability`` / ``by_source`` 默认 ``False``：此时返回的键序
+    与旧版**完全一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` 的
+    顺序追加到末尾。
     """
     parsed_horizons = parse_horizons(horizons)
 
     records: list[dict] = []
+    raw_rows: list[Mapping] = []
     for raw in signals or ():
         record = normalise_signal(raw)
         if record is not None:
             records.append(record)
+            raw_rows.append(raw)
+
+    if by_source:
+        inferred = source_is_inferred(raw_rows)
+        for record, raw in zip(records, raw_rows):
+            record["source"] = normalise_source(raw, infer=inferred)
 
     cache: dict[str, object] = {}
 
@@ -685,6 +882,13 @@ def analyse(
         )
     if stability:
         payload["stability"] = stability_report(records)
+    if by_source:
+        payload["sources"] = source_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+            bench is not None,
+        )
     return payload
 
 
@@ -698,9 +902,10 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     不用 ``storage.get_conn()``：它会在首次连接时建表/补列（写操作），而这里
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
-    ``analysis_kind`` 列可能还不存在（另一个 worker 正在加），所以先看
-    ``PRAGMA table_info``：有就一起 SELECT，没有就只读旧列 —— 缺列时历史行
-    归一成 ``unknown``，脚本照常可用。
+    ``analysis_kind`` / ``decision_source`` / ``reasoning`` 三列都可能还不存在
+    （另一个 worker 正在加前两者，历史库也没有 reasoning），所以先看
+    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
+    归一成 ``unknown`` / 回退推断，脚本照常可用。
     """
     from backend import storage
 
@@ -719,8 +924,9 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             row[1] for row in conn.execute("PRAGMA table_info(signals)")
         }
         selected = "stock_code, action, confidence, created_at"
-        if "analysis_kind" in columns:
-            selected += ", analysis_kind"
+        for optional in ("analysis_kind", "decision_source", "reasoning"):
+            if optional in columns:
+                selected += f", {optional}"
         sql = (
             f"SELECT {selected} FROM signals "
             "WHERE mode='real' AND action IN ('买入', '持有', '卖出')"
@@ -786,6 +992,13 @@ def _rate(value) -> str:
     if value is None:
         return "n/a"
     return f"{value:.1f}%"
+
+
+def _signed_percent(value) -> str:
+    """带百分号的均值：``+1.02%`` / ``-1.00%``；没有值 ``n/a``（不拖 ``%``）。"""
+    if value is None:
+        return "n/a"
+    return f"{value:+.2f}%"
 
 
 def _table(headers, widths, rows, aligns=None) -> list[str]:
@@ -941,6 +1154,38 @@ def _stability_block(payload: dict) -> list[str]:
     ]
 
 
+def _source_block(payload: dict) -> list[str]:
+    """``--by-source`` 文本块：每组每 horizon 一行
+    ``组名  N 条 h 日 +x.xx% 胜率 y%``。
+    """
+    block = payload["sources"]
+    buckets = block["buckets"]
+    lines = [
+        "",
+        "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning 推断）",
+        block["note"],
+    ]
+    counts = "  ".join(
+        f"{bucket['source']}={bucket['n']}" for bucket in buckets
+    )
+    lines.append(
+        f"来源行数：{counts or '无'}（合计 {sum(bucket['n'] for bucket in buckets)}）"
+    )
+    for bucket in buckets:
+        for section in bucket["horizons"]:
+            summary = section["summary"]
+            lines.append(
+                "{}  {} 条 {} 日 {} 胜率 {}".format(
+                    bucket["source"],
+                    section["observations"],
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -966,6 +1211,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_kind_block(payload))
         if "stability" in payload:
             lines.extend(_stability_block(payload))
+        if "sources" in payload:
+            lines.extend(_source_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -1006,6 +1253,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_kind_block(payload))
     if "stability" in payload:
         lines.extend(_stability_block(payload))
+    if "sources" in payload:
+        lines.extend(_source_block(payload))
     return lines
 
 
@@ -1080,6 +1329,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="stability",
         help="追加动作稳定性：flips / runs / mean_run（全样本 + 按 analysis_kind）",
     )
+    parser.add_argument(
+        "--by-source",
+        action="store_true",
+        dest="by_source",
+        help=(
+            "追加按结论来源（decision_source；缺列时按 reasoning 推断）分组的"
+            "条数 / 均值 / 胜率"
+        ),
+    )
     return parser
 
 
@@ -1115,6 +1373,7 @@ def main(
             error=message,
             by_kind=args.by_kind,
             stability=args.stability,
+            by_source=args.by_source,
         )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
@@ -1129,6 +1388,7 @@ def main(
             DEFAULT_BENCHMARK,
             by_kind=args.by_kind,
             stability=args.stability,
+            by_source=args.by_source,
         )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
@@ -1152,6 +1412,7 @@ def main(
         since=args.since,
         by_kind=args.by_kind,
         stability=args.stability,
+        by_source=args.by_source,
     )
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))

@@ -1279,3 +1279,703 @@ class AnalysisValueStabilityTest(unittest.TestCase):
             [bucket["n"] for bucket in payload["kinds"]["buckets"]],
             [2, 1, 0],
         )
+
+
+# ---------------------------------------------------------------------------
+# --by-source：按结论来源分组
+# ---------------------------------------------------------------------------
+
+_NO_COLUMN = object()
+
+# 旧版（--by-source 之前）默认关闭时的完整文本输出，逐字节基准。改动
+# ``render_text`` 的既有行都会让这个字符串对不上——这是故意的。
+_LEGACY_TEXT = """\
+analysis_value  信号=3  信号日=2  2026-01-05 ~ 2026-01-06
+基准 IDX000300：可用
+========================================================================================
+
+horizon 1 交易日 · 有效观测 3
+分层均值（%）
+动作         n       均值       中位      胜率
+----------------------------------------------
+买入         2      +9.55      +9.55    100.0%
+持有         1      +0.00      +0.00      0.0%
+卖出         0        n/a        n/a       n/a
+
+超额（相对 IDX000300，pp）
+动作         n       均值       中位      胜率
+----------------------------------------------
+买入         2      +8.55      +8.55    100.0%
+持有         1      -1.00      -1.00      0.0%
+卖出         0        n/a        n/a       n/a
+
+同日横截面 rank IC（单日 >=5 条；动作序数 买入=2/持有=1/卖出=0）
+指标          截面≥5    有效天       均值       中位      正/总
+---------------------------------------------------------------
+置信度             0         0        n/a        n/a          -
+动作               0         0        n/a        n/a          -
+
+置信度分位（同日 demean，%）
+区间               n       均值       中位      胜率
+----------------------------------------------------
+<0.50              0        n/a        n/a       n/a
+0.50-0.60          1      -5.00      -5.00      0.0%
+0.60-0.70          0        n/a        n/a       n/a
+>=0.70             2      +2.50      +2.50     50.0%
+
+horizon 2 交易日 · 有效观测 3
+分层均值（%）
+动作         n       均值       中位      胜率
+----------------------------------------------
+买入         2     +19.09     +19.09    100.0%
+持有         1      -5.00      -5.00      0.0%
+卖出         0        n/a        n/a       n/a
+
+超额（相对 IDX000300，pp）
+动作         n       均值       中位      胜率
+----------------------------------------------
+买入         2     +17.10     +17.10    100.0%
+持有         1      -7.00      -7.00      0.0%
+卖出         0        n/a        n/a       n/a
+
+同日横截面 rank IC（单日 >=5 条；动作序数 买入=2/持有=1/卖出=0）
+指标          截面≥5    有效天       均值       中位      正/总
+---------------------------------------------------------------
+置信度             0         0        n/a        n/a          -
+动作               0         0        n/a        n/a          -
+
+置信度分位（同日 demean，%）
+区间               n       均值       中位      胜率
+----------------------------------------------------
+<0.50              0        n/a        n/a       n/a
+0.50-0.60          1     -12.50     -12.50      0.0%
+0.60-0.70          0        n/a        n/a       n/a
+>=0.70             2      +6.25      +6.25     50.0%
+"""
+
+
+def _source_record(
+    day, code, action, confidence=0.5, source=_NO_COLUMN, reasoning=None
+):
+    """带 / 不带 ``decision_source``、可选 ``reasoning`` 的信号行。
+
+    ``source=_NO_COLUMN``（默认）表示老库：行里没有这一列。
+    """
+    record = _record(day, code, action, confidence)
+    if source is not _NO_COLUMN:
+        record["decision_source"] = source
+    if reasoning is not None:
+        record["reasoning"] = reasoning
+    return record
+
+
+def _source_market():
+    """三日行情：A 涨、B 跌、基准小涨；返回 (days, frames, series_for)。"""
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    frames = {
+        "A": _series(days, [10.0, 11.0, 12.0]),
+        "B": _series(days, [20.0, 19.0, 18.0]),
+        "IDX000300": _series(days, [100.0, 101.0, 102.0]),
+    }
+    return days, frames, (lambda code: frames.get(code))
+
+
+class AnalysisValueSourceTest(unittest.TestCase):
+    """``--by-source``：来源归一、整表口径、分组与报告块。"""
+
+    def test_normalise_source_value_matrix(self):
+        self.assertEqual(av.normalise_source_value("model"), "model")
+        self.assertEqual(av.normalise_source_value(" Model "), "model")
+        self.assertEqual(
+            av.normalise_source_value("RULE_UPGRADE"), "rule_upgrade"
+        )
+        self.assertEqual(av.normalise_source_value("rule_floor"), "rule_floor")
+        for value in (None, "", "   ", "unknown", "manual", 1, True, ["model"]):
+            with self.subTest(value=value):
+                self.assertIsNone(av.normalise_source_value(value))
+
+    def test_normalise_source_auto_detects_missing_column(self):
+        # 行里没有 decision_source 字段（老库）→ 推断，组名带 (推断)。
+        self.assertEqual(
+            av.normalise_source({"reasoning": "［自动升级］ 规则命中"}),
+            "rule_upgrade(推断)",
+        )
+        self.assertEqual(
+            av.normalise_source({"reasoning": "评分不足"}), "model(推断)"
+        )
+        self.assertEqual(av.normalise_source({}), "model(推断)")
+        # 有字段但值是 NULL / 空串 → 列口径，记 unknown（不是推断）。
+        self.assertEqual(
+            av.normalise_source({"decision_source": None}), "unknown"
+        )
+        self.assertEqual(av.normalise_source({"decision_source": ""}), "unknown")
+        self.assertEqual(
+            av.normalise_source({"decision_source": " model "}), "model"
+        )
+        # 非 Mapping 一律 unknown。
+        self.assertEqual(av.normalise_source(None), "unknown")
+        self.assertEqual(av.normalise_source(["model"]), "unknown")
+
+    def test_normalise_source_never_guesses_rule_floor(self):
+        for text in (
+            "［自动降级］ 置信度不足",
+            "评分不足，降级",
+            "rule_floor",
+            "",
+            None,
+            123,
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    av.normalise_source({"reasoning": text}), "model(推断)"
+                )
+        # 只认中文全角方括号的升级标记，半角不认。
+        self.assertEqual(
+            av.normalise_source({"reasoning": "[自动升级] 半角"}),
+            "model(推断)",
+        )
+        self.assertEqual(
+            av.normalise_source({"reasoning": "前面［自动升级］后面"}),
+            "rule_upgrade(推断)",
+        )
+
+    def test_normalise_source_infer_override(self):
+        row = {"reasoning": "［自动升级］"}
+        self.assertEqual(
+            av.normalise_source(row, infer=True), "rule_upgrade(推断)"
+        )
+        self.assertEqual(av.normalise_source(row, infer=False), "unknown")
+        row = {"reasoning": "x", "decision_source": "rule_upgrade"}
+        self.assertEqual(av.normalise_source(row, infer=False), "rule_upgrade")
+        self.assertEqual(av.normalise_source(row, infer=True), "model(推断)")
+
+    def test_source_is_inferred_truth_table(self):
+        self.assertTrue(av.source_is_inferred([]))
+        self.assertTrue(av.source_is_inferred([{"reasoning": "x"}]))
+        self.assertTrue(av.source_is_inferred([{"decision_source": None}]))
+        self.assertTrue(av.source_is_inferred([{"decision_source": ""}]))
+        self.assertTrue(av.source_is_inferred([{"decision_source": "unknown"}]))
+        self.assertFalse(av.source_is_inferred([{"decision_source": "model"}]))
+        self.assertFalse(
+            av.source_is_inferred(
+                [{"decision_source": None}, {"decision_source": "rule_floor"}]
+            )
+        )
+
+    def test_source_groups_fixed_order_and_no_empty_groups(self):
+        rows = [
+            {"decision_source": None},
+            {"decision_source": "rule_floor"},
+            {"decision_source": "model"},
+            {"decision_source": "rule_upgrade"},
+            {"decision_source": "MODEL"},
+        ]
+        groups = av.source_groups(rows)
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["model", "rule_upgrade", "rule_floor", "unknown"],
+        )
+        self.assertEqual([len(items) for _, items in groups], [2, 1, 1, 1])
+        self.assertEqual(sum(len(items) for _, items in groups), len(rows))
+
+    def test_source_groups_inferred_when_column_missing(self):
+        groups = av.source_groups(
+            [
+                {"reasoning": "［自动升级］ 规则命中"},
+                {"reasoning": "评分不足"},
+                {},
+            ]
+        )
+        self.assertEqual(
+            [name for name, _ in groups], ["rule_upgrade(推断)", "model(推断)"]
+        )
+        self.assertEqual([len(items) for _, items in groups], [1, 2])
+        self.assertTrue(all(name.endswith("(推断)") for name, _ in groups))
+
+    def test_source_report_direct(self):
+        records = [
+            {
+                "day": "2026-01-05",
+                "code": "A",
+                "action": "买入",
+                "confidence": 0.8,
+                "kind": "unknown",
+                "source": "model",
+            },
+            {
+                "day": "2026-01-05",
+                "code": "B",
+                "action": "卖出",
+                "confidence": 0.4,
+                "kind": "unknown",
+                "source": "rule_upgrade",
+            },
+        ]
+        items = [
+            {**records[0], "ret": 1.0, "excess": None},
+            {**records[1], "ret": 3.0, "excess": None},
+        ]
+        report = av.source_report(records, {1: items}, (1,), False)
+        self.assertEqual(list(report), list(av.SOURCES_KEYS))
+        self.assertEqual(
+            [bucket["source"] for bucket in report["buckets"]],
+            ["model", "rule_upgrade"],
+        )
+        self.assertEqual([bucket["n"] for bucket in report["buckets"]], [1, 1])
+        self.assertFalse(report["inferred"])
+        section = report["buckets"][0]["horizons"][0]
+        self.assertEqual(list(section), list(av.SOURCE_SECTION_KEYS))
+        self.assertEqual(section["horizon"], 1)
+        self.assertEqual(section["observations"], 1)
+        self.assertEqual(list(section["summary"]), list(av.SOURCE_SUMMARY_KEYS))
+        self.assertEqual(section["summary"]["mean"], 1.0)
+        self.assertEqual(section["summary"]["win_rate"], 100.0)
+        self.assertFalse(section["excess"]["available"])
+
+    def test_source_report_marks_inferred(self):
+        report = av.source_report(
+            [{"source": "model(推断)"}, {"source": "rule_upgrade(推断)"}],
+            {},
+            (),
+            False,
+        )
+        self.assertTrue(report["inferred"])
+        self.assertEqual([bucket["n"] for bucket in report["buckets"]], [1, 1])
+        self.assertEqual(report["note"], av.SOURCE_NOTE)
+        # 整表只有一行 unknown 时不算推断。
+        report = av.source_report([{"source": "unknown"}], {}, (), False)
+        self.assertFalse(report["inferred"])
+
+    def test_analyse_by_source_counts_sum_to_rows(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-05", "B", "卖出", 0.4, source="rule_upgrade"
+            ),
+            _source_record("2026-01-06", "A", "买入", 0.7, source=None),
+            # 列口径下 NULL 行即使 reasoning 带升级标记也不推断。
+            _source_record(
+                "2026-01-06",
+                "B",
+                "卖出",
+                0.6,
+                source="",
+                reasoning="［自动升级］ 不该被采纳",
+            ),
+        ]
+        payload = av.analyse(
+            signals, series_for, horizons=(1,), by_source=True
+        )
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["sources"])
+        buckets = payload["sources"]["buckets"]
+        self.assertEqual(
+            [bucket["source"] for bucket in buckets],
+            ["model", "rule_upgrade", "unknown"],
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 2])
+        self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
+        self.assertFalse(payload["sources"]["inferred"])
+
+    def test_analyse_by_source_off_by_default(self):
+        _, _, series_for = _source_market()
+        signals = [_source_record("2026-01-05", "A", "买入", 0.8)]
+        payload = av.analyse(signals, series_for, horizons=(1,))
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("sources", payload)
+        explicit = av.analyse(
+            signals, series_for, horizons=(1,), by_source=False
+        )
+        self.assertEqual(payload, explicit)
+
+    def test_empty_payload_with_by_source(self):
+        empty = av._empty_payload(None, av.DEFAULT_BENCHMARK, by_source=True)
+        self.assertEqual(list(empty), list(av.PAYLOAD_KEYS) + ["sources"])
+        self.assertEqual(
+            empty["sources"],
+            {"buckets": [], "inferred": False, "note": av.SOURCE_NOTE},
+        )
+        payload = av.analyse([], lambda code: None, horizons=(1,), by_source=True)
+        self.assertEqual(payload["sources"], empty["sources"])
+
+    def test_source_note_and_text_lines_fit_display_width(self):
+        self.assertLessEqual(_display_width(av.SOURCE_NOTE), av.LINE_WIDTH)
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-05", "B", "卖出", 0.4, source="rule_upgrade"
+            ),
+        ]
+        payload = av.analyse(
+            signals, series_for, horizons=(1, 5), by_source=True
+        )
+        lines = av.render_text(payload)
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+        self.assertTrue(
+            any(line.startswith("model  1 条 1 日 +10.00%") for line in lines)
+        )
+
+
+class AnalysisValueSourceCliTest(unittest.TestCase):
+    """``--by-source`` 的 CLI 契约：缺列回退、列口径、JSON 追加、旧输出逐字节兼容。"""
+
+    def test_legacy_text_is_byte_identical_when_flag_off(self):
+        days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
+        frames = {
+            "A": _series(days, [10.0, 11.0, 12.0, 13.0]),
+            "B": _series(days, [20.0, 20.0, 19.0, 18.0]),
+            "IDX000300": _series(days, [100.0, 101.0, 102.0, 103.0]),
+        }
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.80, kind="deep"),
+            _kind_record("2026-01-05", "B", "持有", 0.55, kind=None),
+            _record("2026-01-06", "A", "买入", 0.70),
+        ]
+        code, out, err = _run(
+            ["--horizons", "1,2"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: (lambda code: frames.get(code)),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out, _LEGACY_TEXT)
+        self.assertEqual(len(out.splitlines()), 61)
+
+    def test_flag_off_keeps_text_and_json_without_sources(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model")
+        ]
+        code, out, err = _run(
+            ["--horizons", "1"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("按结论来源分组", out)
+        code, out, err = _run(
+            ["--json", "--horizons", "1"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("sources", payload)
+
+    def test_cli_by_source_text_block_is_appended(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-05", "B", "卖出", 0.4, source="rule_upgrade"
+            ),
+            _source_record("2026-01-06", "A", "买入", 0.7, source=None),
+        ]
+        argv = ["--horizons", "1"]
+        code, baseline, _ = _run(
+            argv,
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        code, out, err = _run(
+            argv + ["--by-source"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        # 旧内容原样保留，新块只追加在末尾。
+        self.assertTrue(out.startswith(baseline))
+        extra = out[len(baseline):].splitlines()
+        self.assertEqual(extra[0], "")
+        self.assertEqual(
+            extra[1],
+            "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning 推断）",
+        )
+        self.assertEqual(extra[2], av.SOURCE_NOTE)
+        self.assertEqual(
+            extra[3], "来源行数：model=1  rule_upgrade=1  unknown=1（合计 3）"
+        )
+        self.assertEqual(
+            extra[4:],
+            [
+                "model  1 条 1 日 +10.00% 胜率 100.0%",
+                "rule_upgrade  1 条 1 日 -5.00% 胜率 0.0%",
+                "unknown  1 条 1 日 +9.09% 胜率 100.0%",
+            ],
+        )
+        for line in out.splitlines():
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_cli_by_source_json_appends_sources_last(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-05", "B", "卖出", 0.4, source="rule_upgrade"
+            ),
+            _source_record("2026-01-06", "A", "买入", 0.7, source=None),
+        ]
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-kind", "--stability", "--by-source"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability", "sources"],
+        )
+        sources = payload["sources"]
+        self.assertEqual(list(sources), list(av.SOURCES_KEYS))
+        for bucket in sources["buckets"]:
+            self.assertEqual(list(bucket), list(av.SOURCE_KEYS))
+            self.assertEqual(
+                list(bucket["horizons"][0]), list(av.SOURCE_SECTION_KEYS)
+            )
+            self.assertEqual(
+                list(bucket["horizons"][0]["summary"]),
+                list(av.SOURCE_SUMMARY_KEYS),
+            )
+        self.assertEqual(
+            [bucket["source"] for bucket in sources["buckets"]],
+            ["model", "rule_upgrade", "unknown"],
+        )
+        self.assertEqual(
+            sum(bucket["n"] for bucket in sources["buckets"]), payload["rows"]
+        )
+        self.assertFalse(sources["inferred"])
+
+    def test_source_counts_include_rows_without_bars(self):
+        _, _, series_for = _source_market()
+        signals = [
+            _source_record("2026-01-07", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-07", "B", "卖出", 0.4, source="rule_upgrade"
+            ),
+        ]
+        payload = av.analyse(
+            signals, series_for, horizons=(5,), by_source=True
+        )
+        self.assertEqual(payload["rows"], 2)
+        buckets = payload["sources"]["buckets"]
+        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1])
+        self.assertEqual(
+            [bucket["horizons"][0]["observations"] for bucket in buckets],
+            [0, 0],
+        )
+        self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
+        self.assertIsNone(buckets[0]["horizons"][0]["summary"]["mean"])
+
+    def test_cli_without_decision_source_column_infers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "legacy_source.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, reasoning TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, reasoning) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "A",
+                        "买入",
+                        0.8,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "［自动升级］ 规则命中",
+                    ),
+                    (
+                        "B",
+                        "卖出",
+                        0.4,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "［自动降级］ 评分不足",
+                    ),
+                    ("A", "买入", 0.7, "real", "2026-01-06 09:00:00", None),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 3)
+            self.assertNotIn("decision_source", loaded[0])
+            self.assertEqual(
+                [av.normalise_source(row) for row in loaded],
+                ["rule_upgrade(推断)", "model(推断)", "model(推断)"],
+            )
+
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--horizons", "1", "--by-source"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("按结论来源分组", out)
+            self.assertIn(
+                "来源行数：rule_upgrade(推断)=1  model(推断)=2（合计 3）",
+                out,
+            )
+            self.assertNotIn("unknown", out)
+
+    def test_cli_with_decision_source_column_groups_by_column(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sources.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, decision_source TEXT, reasoning TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, decision_source, reasoning) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "A",
+                        "买入",
+                        0.8,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "model",
+                        None,
+                    ),
+                    (
+                        "B",
+                        "卖出",
+                        0.4,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        "RULE_UPGRADE",
+                        None,
+                    ),
+                    (
+                        "A",
+                        "买入",
+                        0.7,
+                        "real",
+                        "2026-01-06 09:00:00",
+                        None,
+                        "［自动升级］ 列表里没它，不推断",
+                    ),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 3)
+            self.assertFalse(av.source_is_inferred(loaded))
+            self.assertEqual(
+                [av.normalise_source(row) for row in loaded],
+                ["model", "rule_upgrade", "unknown"],
+            )
+            _, _, series_for = _source_market()
+            code, out, err = _run(
+                ["--json", "--horizons", "1", "--by-source"],
+                signals_loader=lambda since=None: av.load_signals(db_path=path),
+                series_for_factory=lambda: series_for,
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads(out, object_pairs_hook=OrderedDict)
+            buckets = payload["sources"]["buckets"]
+            self.assertEqual(
+                [bucket["source"] for bucket in buckets],
+                ["model", "rule_upgrade", "unknown"],
+            )
+            self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 1])
+            self.assertFalse(payload["sources"]["inferred"])
+
+    def test_all_null_column_falls_back_to_reasoning(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "null_source.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, decision_source TEXT, reasoning TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, decision_source, reasoning) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "A",
+                        "买入",
+                        0.8,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        None,
+                        "［自动升级］ 规则命中",
+                    ),
+                    (
+                        "B",
+                        "卖出",
+                        0.4,
+                        "real",
+                        "2026-01-05 09:00:00",
+                        None,
+                        "［自动升级］ 也是升级",
+                    ),
+                    ("A", "买入", 0.7, "real", "2026-01-06 09:00:00", None, "评分不足"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            # 整列 NULL → 整表回退推断（单行看字段在不在会误判成 unknown）。
+            self.assertTrue(av.source_is_inferred(loaded))
+            self.assertEqual(
+                [name for name, _ in av.source_groups(loaded)],
+                ["rule_upgrade(推断)", "model(推断)"],
+            )
+            _, _, series_for = _source_market()
+            payload = av.analyse(
+                loaded, series_for, horizons=(1,), by_source=True
+            )
+            self.assertTrue(payload["sources"]["inferred"])
+            self.assertEqual(
+                [bucket["source"] for bucket in payload["sources"]["buckets"]],
+                ["rule_upgrade(推断)", "model(推断)"],
+            )
+            self.assertEqual(
+                sum(
+                    bucket["n"] for bucket in payload["sources"]["buckets"]
+                ),
+                payload["rows"],
+            )
+
+    def test_cli_empty_data_with_by_source(self):
+        code, out, err = _run(
+            ["--by-source"], signals_loader=lambda since=None: []
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("没有可分析的信号", out)
+        self.assertIn("按结论来源分组", out)
+        self.assertIn("来源行数：无（合计 0）", out)
+        code, out, err = _run(
+            ["--json", "--by-source"], signals_loader=lambda since=None: []
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("没有可分析的信号", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["sources"])
+        self.assertEqual(payload["sources"]["buckets"], [])
+        self.assertFalse(payload["sources"]["inferred"])
