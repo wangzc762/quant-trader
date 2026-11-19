@@ -1174,10 +1174,14 @@ def _source_block(payload: dict) -> list[str]:
     for bucket in buckets:
         for section in bucket["horizons"]:
             summary = section["summary"]
+            # 「观测 N 条」是该周期**到期可算**的观测数，「组内 M 行」是归到该组的
+            # 信号行数 —— 两者不等（近几天的信号还没到期），只印前者会让读者以为
+            # 分组数错了（来源行数 2，明细 0 条）。
             lines.append(
-                "{}  {} 条 {} 日 {} 胜率 {}".format(
+                "{}  观测 {} 条（组内 {} 行）  {} 日 {} 胜率 {}".format(
                     bucket["source"],
                     section["observations"],
+                    bucket["n"],
                     section["horizon"],
                     _signed_percent(summary["mean"]),
                     _rate(summary["win_rate"]),

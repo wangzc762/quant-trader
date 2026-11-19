@@ -1614,7 +1614,10 @@ class AnalysisValueSourceTest(unittest.TestCase):
         for line in lines:
             self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
         self.assertTrue(
-            any(line.startswith("model  1 条 1 日 +10.00%") for line in lines)
+            any(
+                line.startswith("model  观测 1 条（组内 1 行）  1 日 +10.00%")
+                for line in lines
+            )
         )
 
 
@@ -1704,13 +1707,31 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
         self.assertEqual(
             extra[4:],
             [
-                "model  1 条 1 日 +10.00% 胜率 100.0%",
-                "rule_upgrade  1 条 1 日 -5.00% 胜率 0.0%",
-                "unknown  1 条 1 日 +9.09% 胜率 100.0%",
+                "model  观测 1 条（组内 1 行）  1 日 +10.00% 胜率 100.0%",
+                "rule_upgrade  观测 1 条（组内 1 行）  1 日 -5.00% 胜率 0.0%",
+                "unknown  观测 1 条（组内 1 行）  1 日 +9.09% 胜率 100.0%",
             ],
         )
         for line in out.splitlines():
             self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_cli_by_source_shows_group_rows_when_horizon_unexpired(self):
+        """信号落在行情最后一天：观测 0 条，但分组行数必须照实显示 1 行。
+
+        真机第一次跑 --by-source 就撞上这个场景：来源行数写着 2，明细却印「0 条」，
+        看着像分组数错了 —— 其实是「还没到期」。两件事必须并列显示。
+        """
+        _, _, series_for = _source_market()
+        signals = [_source_record("2026-01-07", "A", "买入", 0.8, source="model")]
+        code, out, err = _run(
+            ["--horizons", "1", "--by-source"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: series_for,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("来源行数：model=1（合计 1）", out)
+        self.assertIn("model  观测 0 条（组内 1 行）  1 日", out)
 
     def test_cli_by_source_json_appends_sources_last(self):
         _, _, series_for = _source_market()
