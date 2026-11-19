@@ -63,12 +63,35 @@ def latest_by_code(rows: Iterable[Mapping]) -> tuple[list[tuple[str, str]], int]
     return [(code, seen[code]) for code in order], revised
 
 
-def summarize(rows: Iterable[Mapping]) -> dict:
+def filter_day(rows: Iterable[Mapping], day: str) -> list:
+    """只留 ``created_at`` 以 ``day``（``YYYY-MM-DD``）开头的行，保持原顺序。
+
+    为什么必须有这个函数：``latest_by_code`` 只按代码去重，如果拿跨天的行喂进来，
+    同一个代码在不同交易日的记录会被误记成「修订」。调用方要么自己先按天过滤，
+    要么把 ``day`` 传给 :func:`summarize` / :func:`format_line`。
+    """
+    if not day:
+        return [row for row in rows or []]
+    prefix = str(day)[:10]
+    kept = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        created = row.get("created_at")
+        if isinstance(created, str) and created[:10] == prefix:
+            kept.append(row)
+    return kept
+
+
+def summarize(rows: Iterable[Mapping], *, day: Optional[str] = None) -> dict:
     """归纳当天结论。
 
+    ``day`` 非空时先按 :func:`filter_day` 过滤，避免跨天数据把重复成交当成修订。
     返回键序固定：``买入 / 卖出 / 持有 / 代码 / 修订 / 合计``。
     ``代码`` 只列买入与卖出（持有太多、且不是「今天做了什么」）。
     """
+    if day:
+        rows = filter_day(rows, day)
     pairs, revised = latest_by_code(rows)
     buckets: dict[str, list[str]] = {BUY: [], SELL: [], HOLD: []}
     unknown = 0
@@ -98,13 +121,13 @@ def _codes_text(codes: list[str]) -> str:
     return text
 
 
-def format_line(rows: Iterable[Mapping]) -> str:
+def format_line(rows: Iterable[Mapping], *, day: Optional[str] = None) -> str:
     """把当天结论压成一行；没有任何可识别信号时返回空串。
 
     形如 ``今日结论：买入 2（600519、000858）｜卖出 1（601398）｜持有 12｜修订 3``。
+    ``day`` 非空时只统计该交易日（推荐总是传，否则跨天的重复代码会被算成修订）。
     """
-    rows = list(rows or [])
-    summary = summarize(rows)
+    summary = summarize(rows, day=day)
     if not summary["合计"]:
         return ""
     parts = []

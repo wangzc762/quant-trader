@@ -130,6 +130,43 @@ class ResultLineFormatTest(unittest.TestCase):
         self.assertTrue(line.endswith("…"))
 
 
+class ResultLineDayFilterTest(unittest.TestCase):
+    """跨天数据必须显式按天过滤，否则重复代码会被算成修订。"""
+
+    def _rows(self):
+        return [
+            _row("600519", rl.BUY, created_at="2026-11-19T09:00:00"),
+            _row("600519", rl.HOLD, created_at="2026-11-18T09:00:00"),
+            _row("000858", rl.SELL, created_at="2026-11-19T09:05:00"),
+            _row("601398", rl.BUY),  # 没有 created_at
+        ]
+
+    def test_filter_keeps_only_the_day(self):
+        kept = rl.filter_day(self._rows(), "2026-11-19")
+        self.assertEqual([r["stock_code"] for r in kept], ["600519", "000858"])
+
+    def test_empty_day_returns_everything(self):
+        self.assertEqual(len(rl.filter_day(self._rows(), "")), 4)
+
+    def test_cross_day_inflates_revisions_without_day(self):
+        rows = self._rows()
+        self.assertEqual(rl.summarize(rows)["修订"], 1)  # 600519 被跨天合并
+        self.assertEqual(rl.summarize(rows, day="2026-11-19")["修订"], 0)
+
+    def test_format_with_day_equals_prescreened_rows(self):
+        rows = self._rows()
+        self.assertEqual(
+            rl.format_line(rows, day="2026-11-19"),
+            rl.format_line(rl.filter_day(rows, "2026-11-19")))
+
+    def test_rows_without_created_at_dropped_when_day_given(self):
+        line = rl.format_line(self._rows(), day="2026-11-19")
+        self.assertNotIn("601398", line)
+
+    def test_day_with_no_rows_returns_empty(self):
+        self.assertEqual(rl.format_line(self._rows(), day="2020-01-01"), "")
+
+
 class ResultLineIntegrationTest(unittest.TestCase):
     """从 SQLite 读真表跑一遍（用仓库自带的开发库，只读）。"""
 
