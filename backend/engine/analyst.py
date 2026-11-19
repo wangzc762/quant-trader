@@ -1358,7 +1358,8 @@ def _fast_data_gap(tech: dict) -> Optional[str]:
 
 def build_fast_prompt(*, code: str, name: str, instrument_type: str,
                       analysis_date: str, price, tech: dict, news: dict,
-                      history, calibration: str, prompt_rule: str) -> str:
+                      history, calibration: str, prompt_rule: str,
+                      market_line: str = "") -> str:
     """组装快速分析的 user prompt —— 纯函数：不读库、不读环境变量、不调模型。
 
     Args:
@@ -1376,11 +1377,15 @@ def build_fast_prompt(*, code: str, name: str, instrument_type: str,
         calibration: 历史战绩文本（``_review_calibration()`` 的结果，可为 ""）。
         prompt_rule: ``signal_history.PROMPT_RULE``（调用方导入后传入，
             避免本模块顶层反向依赖 signal_history）。
+        market_line: 当前大盘择时档位（``_market_context()`` 的结果）。默认空串
+            —— 此时输出与不带这个参数时逐字节相同；非空时整段插在
+            ``calibration`` 之后、``_FAST_PROMPT_OUTPUT_SPEC`` 之前，两侧各补
+            一个换行，不碰 payload 键序。
 
-    拼接顺序固定为：固定前言 → prompt_rule → calibration → 输出格式 →
-    ``输入JSON：`` + payload（``"数据缺口"`` 紧跟 ``"技术摘要"``）。**改动这里
-    会改变线上模型的行为**，所以函数既不排序也不裁剪这段文本；字数统计另见
-    ``fast_prompt_sections``。
+    拼接顺序固定为：固定前言 → prompt_rule → calibration →（可选大盘状态）→
+    输出格式 → ``输入JSON：`` + payload（``"数据缺口"`` 紧跟 ``"技术摘要"``）。
+    **改动这里会改变线上模型的行为**，所以函数既不排序也不裁剪这段文本；
+    字数统计另见 ``fast_prompt_sections``（注入段落在 system 段内）。
     """
     tech = tech or {}
     news = news or {}
@@ -1410,6 +1415,9 @@ def build_fast_prompt(*, code: str, name: str, instrument_type: str,
         _FAST_PROMPT_PREAMBLE
         + prompt_rule
         + calibration
+        # 空串时不加任何字符（逐字节不变）；非空时两侧各一个换行，避免与
+        # 相邻段落粘连。注入内容落在 system 段，段落切分的标记不受影响。
+        + (f"\n{market_line}\n" if market_line else "")
         + _FAST_PROMPT_OUTPUT_SPEC
         + f"输入JSON：\n{json.dumps(payload, ensure_ascii=False)}"
     )
@@ -1522,11 +1530,22 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
         logger.debug("[快速分析] %s 取历史结论失败: %s", code, e)
 
     from backend.engine.signal_history import PROMPT_RULE
+    # 档位默认不进快速分析（``analysis.fast_market_context`` 开关，默认 False）：
+    # 15 只候选里只有 1 只走深度分析，其余都走这条快速路径 —— 它们原本完全看不到
+    # 「今天处于防御档、本档暂停新开仓」，只能被风控事后拦掉。开关关着时连
+    # ``_market_context()`` 都不调用（不读库、不产生副作用），prompt 逐字节不变。
+    market_line = ""
+    if get_config().get("analysis", {}).get("fast_market_context", False):
+        try:
+            market_line = _market_context() or ""
+        except Exception as e:  # 拿不到档位绝不该拖垮分析（有专门用例覆盖）
+            logger.debug("[快速分析] %s 取大盘状态失败: %s", code, e)
+            market_line = ""
     prompt = build_fast_prompt(
         code=code, name=name, instrument_type=instrument_type,
         analysis_date=analysis_date, price=price, tech=tech, news=news,
         history=history, calibration=_review_calibration(),
-        prompt_rule=PROMPT_RULE,
+        prompt_rule=PROMPT_RULE, market_line=market_line,
     )
     prompt_sections = fast_prompt_sections(prompt)
 

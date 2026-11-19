@@ -3763,3 +3763,578 @@ class AnalysisValueRegimeCompatTest(unittest.TestCase):
         )
         self.assertNotIn("按大盘档位分组", text)
         self.assertNotIn("档位行数", text)
+
+
+_RISK_NO_COLUMN = object()
+
+
+def _risk_record(
+    day,
+    code,
+    action,
+    confidence=0.5,
+    passed_risk=_RISK_NO_COLUMN,
+    reject_reason=_RISK_NO_COLUMN,
+):
+    """带 / 不带 ``passed_risk``、``reject_reason`` 的信号行。
+
+    ``passed_risk=_RISK_NO_COLUMN``（默认）模拟老库：整批行里没有这一列。
+    传 ``None`` 才是「列在、值为 NULL」。
+    """
+    record = _record(day, code, action, confidence)
+    if passed_risk is not _RISK_NO_COLUMN:
+        record["passed_risk"] = passed_risk
+    if reject_reason is not _RISK_NO_COLUMN:
+        record["reject_reason"] = reject_reason
+    return record
+
+
+def _risk_market_signals():
+    """覆盖 通过 / 被拦 / unknown 三组；配合 ``_source_market`` 三日行情。"""
+    return [
+        _risk_record(
+            "2026-01-05", "A", "买入", 0.8,
+            passed_risk=1, reject_reason=None,
+        ),
+        _risk_record(
+            "2026-01-05", "B", "卖出", 0.3,
+            passed_risk=0, reject_reason="仓位超限",
+        ),
+        _risk_record("2026-01-06", "A", "持有", 0.5, passed_risk=True),
+        _risk_record("2026-01-07", "B", "买入", 0.6, passed_risk=None),
+    ]
+
+
+def _risk_rows():
+    """``_risk_db`` 的三行：通过 1、被拦 0、unknown NULL。"""
+    return [
+        {
+            "stock_code": "A",
+            "action": "买入",
+            "confidence": 0.8,
+            "mode": "real",
+            "created_at": "2026-01-05 09:00:00",
+            "reasoning": "",
+            "passed_risk": 1,
+            "reject_reason": None,
+        },
+        {
+            "stock_code": "B",
+            "action": "卖出",
+            "confidence": 0.3,
+            "mode": "real",
+            "created_at": "2026-01-05 10:00:00",
+            "reasoning": "",
+            "passed_risk": 0,
+            "reject_reason": "仓位超限",
+        },
+        {
+            "stock_code": "A",
+            "action": "持有",
+            "confidence": 0.5,
+            "mode": "real",
+            "created_at": "2026-01-06 09:00:00",
+            "reasoning": "",
+            "passed_risk": None,
+            "reject_reason": None,
+        },
+    ]
+
+
+def _risk_db(path, rows, *, risk_column=True, reason_column=True):
+    """临时 SQLite：``risk_column`` / ``reason_column`` 为假时模拟缺列老库。"""
+    names = [
+        "stock_code",
+        "action",
+        "confidence",
+        "mode",
+        "created_at",
+        "reasoning",
+    ]
+    if risk_column:
+        names.append("passed_risk")
+    if reason_column:
+        names.append("reject_reason")
+    columns = ", ".join(
+        [
+            "id INTEGER PRIMARY KEY AUTOINCREMENT",
+            "stock_code TEXT",
+            "action TEXT",
+            "confidence REAL",
+            "mode TEXT",
+            "created_at TEXT",
+            "reasoning TEXT",
+        ]
+        + (["passed_risk INTEGER"] if risk_column else [])
+        + (["reject_reason TEXT"] if reason_column else [])
+    )
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(f"CREATE TABLE signals ({columns})")
+        placeholders = ", ".join("?" for _ in names)
+        conn.executemany(
+            f"INSERT INTO signals ({', '.join(names)}) VALUES ({placeholders})",
+            [tuple(row.get(name) for name in names) for row in rows],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class AnalysisValueRiskUnitTest(unittest.TestCase):
+    """``--by-risk``：取值归一、可选列读取、分组守恒与报告结构。"""
+
+    def test_normalise_risk_three_values(self):
+        self.assertEqual(av.normalise_risk(1), av.RISK_PASS)
+        self.assertEqual(av.normalise_risk(True), av.RISK_PASS)
+        self.assertEqual(av.normalise_risk(0), av.RISK_BLOCKED)
+        self.assertEqual(av.normalise_risk(False), av.RISK_BLOCKED)
+        # 只认 SQLite 会给出的 bool / 0|1 整数，其它一律 unknown，不猜。
+        for value in (
+            None, "1", "0", "true", "通过", 2, -1, 1.0, 0.0, [], {}, ["1"],
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_risk(value), av.RISK_UNKNOWN)
+
+    def test_load_signals_reads_risk_columns_when_present(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "risk.db"
+            _risk_db(path, _risk_rows())
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 3)
+            self.assertIn("passed_risk", loaded[0])
+            self.assertIn("reject_reason", loaded[0])
+            self.assertEqual(
+                [row["passed_risk"] for row in loaded], [1, 0, None]
+            )
+            self.assertIsNone(loaded[0]["reject_reason"])
+            self.assertEqual(loaded[1]["reject_reason"], "仓位超限")
+            self.assertIsNone(loaded[2]["reject_reason"])
+
+    def test_load_signals_omits_risk_columns_when_absent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.db"
+            rows = [
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in ("passed_risk", "reject_reason")
+                }
+                for row in _risk_rows()
+            ]
+            _risk_db(path, rows, risk_column=False, reason_column=False)
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 3)
+            for row in loaded:
+                self.assertNotIn("passed_risk", row)
+                self.assertNotIn("reject_reason", row)
+
+    def test_risk_groups_cover_every_row_once(self):
+        records = [
+            {"risk": av.normalise_risk(value)}
+            for value in (1, True, 0, False, None, 2, "1")
+        ]
+        records.append({})  # 没有 risk 标记 → unknown
+        groups = av.risk_groups(records)
+        self.assertEqual(
+            [name for name, _ in groups],
+            [av.RISK_PASS, av.RISK_BLOCKED, av.RISK_UNKNOWN],
+        )
+        counts = {name: len(subset) for name, subset in groups}
+        self.assertEqual(
+            counts,
+            {av.RISK_PASS: 2, av.RISK_BLOCKED: 2, av.RISK_UNKNOWN: 4},
+        )
+        self.assertEqual(sum(counts.values()), len(records))
+        by_id = sorted(
+            id(record) for _, subset in groups for record in subset
+        )
+        self.assertEqual(by_id, sorted(id(record) for record in records))
+        # risk_of 对缺标记 / 非 Mapping 一律 unknown。
+        self.assertEqual(av.risk_of({}), av.RISK_UNKNOWN)
+        self.assertEqual(av.risk_of(None), av.RISK_UNKNOWN)
+        self.assertEqual(
+            av.risk_of({"risk": av.RISK_BLOCKED}), av.RISK_BLOCKED
+        )
+
+    def test_risk_report_skips_empty_groups_and_keeps_action_keys(self):
+        records = [
+            {"action": "买入", "risk": av.RISK_PASS},
+            {"action": "持有", "risk": av.RISK_PASS},
+            {"action": "卖出", "risk": av.RISK_BLOCKED},
+        ]
+        items = {
+            1: [dict(record, ret=1.0) for record in records],
+            5: [],
+        }
+        report = av.risk_report(records, items, (1, 5))
+        self.assertEqual(list(report), ["buckets", "note"])
+        self.assertEqual(report["note"], av.RISK_NOTE)
+        self.assertEqual(
+            [bucket["risk"] for bucket in report["buckets"]],
+            [av.RISK_PASS, av.RISK_BLOCKED],
+        )
+        passed = report["buckets"][0]
+        self.assertEqual(list(passed), ["risk", "n", "horizons", "actions"])
+        self.assertEqual(passed["n"], 2)
+        self.assertEqual(
+            passed["actions"], {"买入": 1, "持有": 1, "卖出": 0}
+        )
+        self.assertEqual(
+            [section["horizon"] for section in passed["horizons"]], [1, 5]
+        )
+        self.assertEqual(
+            [section["observations"] for section in passed["horizons"]],
+            [2, 0],
+        )
+        self.assertEqual(
+            passed["horizons"][1]["summary"], av.summarise([])
+        )
+
+
+class AnalysisValueRiskReportTest(unittest.TestCase):
+    """文本块：计数行、组行、动作分布、无观测与缺列省略。"""
+
+    def _run_risk(self, argv, signals=None):
+        signals = _risk_market_signals() if signals is None else signals
+        _, _, series_for = _source_market()
+        return _run(
+            argv,
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda series_for=series_for: series_for,
+        )
+
+    def test_text_block_counts_groups_and_actions(self):
+        code, out, err = self._run_risk(
+            ["--horizons", "1,5", "--by-risk"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertIn(av.RISK_TITLE, lines)
+        self.assertIn(
+            "风控行数：通过=2  被拦=1  unknown=1（合计 4）", lines
+        )
+        self.assertIn(
+            "通过  观测 2 条（组内 2 行）  "
+            "1 日 均值 +9.55% 胜率 100.0%  5 日 无观测",
+            lines,
+        )
+        self.assertIn(
+            "被拦  观测 1 条（组内 1 行）  "
+            "1 日 均值 -5.00% 胜率 0.0%  5 日 无观测",
+            lines,
+        )
+        self.assertIn(
+            "unknown  观测 0 条（组内 1 行）  "
+            "1 日 无观测  5 日 无观测",
+            lines,
+        )
+        block = lines[lines.index(av.RISK_TITLE):]
+        self.assertEqual(
+            [line for line in block if line.startswith("动作 ")],
+            [
+                "动作 买入=1  持有=1",
+                "动作 卖出=1",
+                "动作 买入=1",
+            ],
+        )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_block_omitted_when_column_missing(self):
+        signals = [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-06", "B", "卖出", 0.4),
+        ]
+        code, out, err = self._run_risk(
+            ["--horizons", "1", "--by-risk"], signals=signals
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn(av.RISK_TITLE, out)
+        self.assertNotIn("风控行数", out)
+        code, out, err = self._run_risk(
+            ["--horizons", "1", "--json", "--by-risk"], signals=signals
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("risks", payload)
+
+    def test_actions_line_prints_none_when_all_zero(self):
+        payload = {
+            "risks": {
+                "buckets": [
+                    {
+                        "risk": av.RISK_UNKNOWN,
+                        "n": 1,
+                        "horizons": [
+                            {
+                                "horizon": 1,
+                                "observations": 0,
+                                "summary": av.summarise([]),
+                            }
+                        ],
+                        "actions": {"买入": 0, "持有": 0, "卖出": 0},
+                    }
+                ],
+                "note": av.RISK_NOTE,
+            }
+        }
+        lines = av._risk_block(payload)
+        self.assertIn("动作 无", lines)
+        self.assertIn(
+            "unknown  观测 0 条（组内 1 行）  1 日 无观测", lines
+        )
+        self.assertIn(
+            "风控行数：通过=0  被拦=0  unknown=1（合计 1）", lines
+        )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_many_horizons_wrap_within_line_width(self):
+        code, out, err = self._run_risk(
+            ["--horizons", "1,2,5,10,20", "--by-risk"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("风控行数：通过=2  被拦=1  unknown=1（合计 4）", out)
+        for line in out.splitlines():
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+
+class AnalysisValueRiskCliTest(unittest.TestCase):
+    """SQLite / CLI：列读取、返回码、JSON 键序与叠加开关。"""
+
+    def _run_db(
+        self, argv, *, risk_column=True, reason_column=True, table=None
+    ):
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "risk.db")
+            _risk_db(
+                path,
+                _risk_rows(),
+                risk_column=risk_column,
+                reason_column=reason_column,
+            )
+            _, _, series_for = _source_market()
+            if table is None:
+                return _run(
+                    argv,
+                    signals_loader=lambda since=None: av.load_signals(
+                        db_path=path
+                    ),
+                    series_for_factory=lambda: series_for,
+                )
+            with _patch_regime(_regime_lookup_from(table)):
+                return _run(
+                    argv,
+                    signals_loader=lambda since=None: av.load_signals(
+                        db_path=path
+                    ),
+                    series_for_factory=lambda: series_for,
+                )
+
+    def test_cli_text_block(self):
+        code, out, err = self._run_db(
+            ["--horizons", "1", "--by-risk"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertIn(av.RISK_TITLE, lines)
+        self.assertIn(
+            "风控行数：通过=1  被拦=1  unknown=1（合计 3）", lines
+        )
+        self.assertIn(
+            "通过  观测 1 条（组内 1 行）  "
+            "1 日 均值 +10.00% 胜率 100.0%",
+            lines,
+        )
+        self.assertIn(
+            "被拦  观测 1 条（组内 1 行）  "
+            "1 日 均值 -5.00% 胜率 0.0%",
+            lines,
+        )
+        self.assertIn(
+            "unknown  观测 1 条（组内 1 行）  "
+            "1 日 均值 +9.09% 胜率 100.0%",
+            lines,
+        )
+        self.assertIn("动作 买入=1", lines)
+        self.assertIn("动作 卖出=1", lines)
+        self.assertIn("动作 持有=1", lines)
+
+    def test_cli_json_appends_risks_last(self):
+        table = {
+            "2026-01-05": "进攻",
+            "2026-01-06": "中性",
+            "2026-01-07": "防御",
+        }
+        code, out, err = self._run_db(
+            [
+                "--horizons", "1", "--json", "--by-kind", "--stability",
+                "--by-source", "--by-raw-action", "--by-regime", "--by-risk",
+            ],
+            table=table,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS)
+            + [
+                "kinds",
+                "stability",
+                "sources",
+                "raw_actions",
+                "regimes",
+                "risks",
+            ],
+        )
+        self.assertEqual(list(payload)[-1], "risks")
+        block = payload["risks"]
+        self.assertEqual(list(block), ["buckets", "note"])
+        self.assertEqual(block["note"], av.RISK_NOTE)
+        self.assertEqual(
+            [bucket["risk"] for bucket in block["buckets"]],
+            [av.RISK_PASS, av.RISK_BLOCKED, av.RISK_UNKNOWN],
+        )
+        self.assertEqual(
+            sum(bucket["n"] for bucket in block["buckets"]),
+            payload["rows"],
+        )
+        for bucket in block["buckets"]:
+            self.assertEqual(
+                list(bucket), ["risk", "n", "horizons", "actions"]
+            )
+            self.assertEqual(
+                list(bucket["actions"]), ["买入", "持有", "卖出"]
+            )
+            for section in bucket["horizons"]:
+                self.assertEqual(
+                    list(section),
+                    ["horizon", "observations", "summary"],
+                )
+
+    def test_cli_json_risks_last_with_action(self):
+        code, out, err = self._run_db(
+            ["--horizons", "1", "--json", "--action", "买入", "--by-risk"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["action", "risks"]
+        )
+        self.assertEqual(payload["rows"], 1)
+        self.assertEqual(
+            [bucket["risk"] for bucket in payload["risks"]["buckets"]],
+            [av.RISK_PASS],
+        )
+
+    def test_cli_missing_column_omits_block(self):
+        code, out, err = self._run_db(
+            ["--horizons", "1", "--by-risk"],
+            risk_column=False,
+            reason_column=False,
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn(av.RISK_TITLE, out)
+        self.assertNotIn("风控行数", out)
+        code, out, err = self._run_db(
+            ["--horizons", "1", "--json", "--by-risk"],
+            risk_column=False,
+            reason_column=False,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+
+    def test_cli_empty_data_keeps_risks_block(self):
+        code, out, err = _run(
+            ["--by-risk"],
+            signals_loader=lambda since=None: [],
+        )
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertIn(av.RISK_TITLE, lines)
+        self.assertIn(
+            "风控行数：通过=0  被拦=0  unknown=0（合计 0）", lines
+        )
+        code, out, err = _run(
+            ["--json", "--by-risk"],
+            signals_loader=lambda since=None: [],
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["risks"]
+        )
+        self.assertEqual(
+            payload["risks"],
+            {"buckets": [], "note": av.RISK_NOTE},
+        )
+
+    def test_cli_loader_error_returns_zero(self):
+        def boom(since=None):
+            raise av.SignalDataError("库挂了")
+
+        code, out, err = _run(["--json", "--by-risk"], signals_loader=boom)
+        self.assertEqual(code, 0)
+        self.assertIn("库挂了", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["risks"]
+        )
+        self.assertIn("库挂了", payload["error"])
+        self.assertEqual(payload["risks"]["buckets"], [])
+
+        code, out, err = _run(["--by-risk"], signals_loader=boom)
+        self.assertEqual(code, 0)
+        self.assertIn("错误：", out)
+        self.assertNotIn(av.RISK_TITLE, out)
+
+    def test_cli_invalid_horizons_returns_two(self):
+        code, out, err = _run(
+            ["--horizons", "0", "--by-risk"],
+            signals_loader=lambda since=None: [],
+        )
+        self.assertEqual(code, 2)
+
+
+class AnalysisValueRiskCompatTest(unittest.TestCase):
+    """不带 ``--by-risk`` 时，输出必须与 HEAD 旧模块逐字节一致。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_head_module()
+
+    def _capture(self, module, argv, signals, series_for):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: signals,
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_flag_off_matches_head_module_byte_for_byte(self):
+        _, _, series_for = _source_market()
+        signals = _risk_market_signals()
+        for argv in (
+            [],
+            ["--horizons", "1"],
+            ["--horizons", "1", "--json"],
+            ["--horizons", "1", "--by-source", "--json"],
+            ["--horizons", "1", "--by-kind", "--stability"],
+            ["--horizons", "5", "--action", "卖出"],
+        ):
+            with self.subTest(argv=argv):
+                old = self._capture(self.old, argv, signals, series_for)
+                new = self._capture(av, argv, signals, series_for)
+                self.assertEqual(old, new)
+        _, text, _ = self._capture(
+            av, ["--horizons", "1"], signals, series_for
+        )
+        self.assertNotIn(av.RISK_TITLE, text)
+        self.assertNotIn("风控行数", text)

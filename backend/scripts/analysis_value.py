@@ -120,6 +120,23 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   与 ``sources`` 对齐（``buckets`` / ``note``；buckets 每项
   ``regime`` / ``n`` / ``horizons``）。
 
+按风控结果分组（``--by-risk``，默认关闭）：
+
+* 分组键读 ``signals.passed_risk``：``1`` / ``True`` 记「通过」，``0`` /
+  ``False`` 记「被拦」，``NULL`` / 缺列 / 其它取值记 ``unknown``。
+  ``reject_reason`` 列一起读出（缺列时行里没有这个键），但本报告只按
+  通过 / 被拦分组，不展开拒绝原因。
+* 组顺序固定 ``通过`` → ``被拦`` → ``unknown``，空组不出现；每组 ``n`` 是
+  信号行数（不看 K 线），各组之和恒等于 ``rows``。老库没有 ``passed_risk``
+  列时整块省略，不拿 ``reject_reason`` 或动作去猜。
+* 文本块放在 ``--by-regime`` 之后：第一行形如
+  ``风控行数：通过=9  被拦=36  unknown=0（合计 490）``（三组都列，含 0）；
+  每组一行各周期均值 / 胜率，再一行动作分布（只列非零项，全零写「无」）；
+  某个周期没有有效观测时写 ``{h} 日 无观测``。
+* JSON 的 ``risks`` 键**追加在最后**（``regimes`` 之后）；与 ``--action``
+  同用时 ``action`` 排在 ``risks`` 之前，保证 ``risks`` 仍是最后一个键。
+  buckets 每项 ``risk`` / ``n`` / ``horizons`` / ``actions``。
+
 按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
 
 * 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
@@ -135,11 +152,13 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
-``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime``
-关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` / ``stability`` /
-``sources`` / ``raw_actions`` / ``regimes`` **追加在既有键之后**（顺序固定为
-``kinds`` → ``stability`` → ``sources`` → ``raw_actions`` → ``regimes``），
-不改既有键序。``--action`` 同理只在过滤时把 ``action`` 追加在最后。
+``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
+``--by-risk`` 关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` /
+``stability`` / ``sources`` / ``raw_actions`` / ``regimes`` / ``risks``
+**追加在既有键之后**（顺序固定为 ``kinds`` → ``stability`` → ``sources`` →
+``raw_actions`` → ``regimes`` → ``risks``），不改既有键序。``--action``
+同理只在过滤时把 ``action`` 追加在最后；若同时打开 ``--by-risk``，``action``
+插在 ``risks`` 之前，``risks`` 保持最后一个键。
 """
 from __future__ import annotations
 
@@ -335,6 +354,27 @@ REGIME_SCORE_EMPTY = SOURCE_SCORE_EMPTY
 REGIME_SMALL_TEXT = SOURCE_SMALL_TEXT
 REGIME_SMALL_MARK = SOURCE_SMALL_MARK
 
+# --by-risk：按 signals.passed_risk 分「风控通过 / 被风控拦 / unknown」三组。
+# 这一列是 SQLite INTEGER：1/True=通过、0/False=被拦；NULL、缺列或其它取值
+# 一律 unknown。reject_reason 一起读出备用，不参与分组。组顺序固定为
+# 通过 → 被拦 → unknown，各组之和恒等于 rows；老库没有 passed_risk 列时
+# 整块省略，不猜。
+RISK_PASS = "通过"
+RISK_BLOCKED = "被拦"
+RISK_UNKNOWN = "unknown"
+RISK_ORDER = (RISK_PASS, RISK_BLOCKED, RISK_UNKNOWN)
+RISK_TITLE = "按风控结果分组（passed_risk；NULL/缺列归 unknown）"
+RISK_COUNTS_PREFIX = "风控行数："
+RISK_ACTION_PREFIX = "动作 "
+RISK_NOTE = (
+    "passed_risk=1/True 记通过，0/False 记被拦；"
+    "NULL、缺列或其它取值记 unknown。"
+)
+RISKS_KEYS = ("buckets", "note")
+RISK_KEYS = ("risk", "n", "horizons", "actions")
+RISK_SECTION_KEYS = RAW_ACTION_SECTION_KEYS
+RISK_SUMMARY_KEYS = SOURCE_SUMMARY_KEYS
+
 _ACTION_ALIASES = {
     "buy": "买入",
     "hold": "持有",
@@ -444,6 +484,21 @@ def normalise_kind(value) -> str:
     if text in ("deep", "fast"):
         return text
     return KIND_UNKNOWN
+
+
+def normalise_risk(value) -> str:
+    """把 ``signals.passed_risk`` 收成 ``通过`` / ``被拦`` / ``unknown``。
+
+    SQLite 里这一列是 INTEGER：``1`` / ``True`` 是通过，``0`` / ``False`` 是
+    被拦；``NULL``、缺列、字符串 / 浮点 / 其它整数一律 ``unknown``。只认
+    SQLite 会原样给出的 bool / int 两种类型，不把 ``"1"`` / ``1.0`` 这类脏值
+    猜成通过 —— 风控状态是会拿来下结论的维度，宁可留白。
+    """
+    if isinstance(value, bool):
+        return RISK_PASS if value else RISK_BLOCKED
+    if isinstance(value, int) and value in (0, 1):
+        return RISK_PASS if value else RISK_BLOCKED
+    return RISK_UNKNOWN
 
 
 def normalise_source_value(value) -> str | None:
@@ -702,6 +757,26 @@ def regime_groups(records) -> list[tuple[str, list]]:
             regime = REGIME_UNKNOWN
         grouped[regime].append(record)
     return [(name, grouped[name]) for name in REGIME_ORDER if grouped[name]]
+
+
+def risk_of(record) -> str:
+    """一条记录的风控组名；缺 ``risk`` 标记 / 认不出的值一律 ``unknown``。"""
+    value = record.get("risk") if isinstance(record, Mapping) else None
+    return value if value in RISK_ORDER else RISK_UNKNOWN
+
+
+def risk_groups(records) -> list[tuple[str, list]]:
+    """按风控结果分组：``[(组名, 记录), ...]``，固定顺序、空组不出现。
+
+    记录里必须已经有 ``risk`` 标记（``analyse`` 用 ``normalise_risk`` 打的）；
+    缺标记 / 认不出的值一律记 ``unknown``，每行只进一个组，各组行数之和恒等于
+    输入行数。
+    """
+    items = list(records)
+    grouped: dict[str, list] = {name: [] for name in RISK_ORDER}
+    for record in items:
+        grouped[risk_of(record)].append(record)
+    return [(name, grouped[name]) for name in RISK_ORDER if grouped[name]]
 
 
 def normalise_signal(raw) -> dict | None:
@@ -1298,6 +1373,53 @@ def regime_report(
     return report
 
 
+def risk_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+) -> dict:
+    """``--by-risk`` 的报告块：每组的行数 / 各 horizon 观测 / 动作分布。
+
+    ``records`` 必须是 ``analyse`` 里已经打好 ``risk`` 标记的记录
+    （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该组的**信号
+    行数**（不看 K 线），各组之和等于 ``rows``；``actions`` 固定按
+    买入/持有/卖出 列出组内行数（含 0，JSON 消费方可以直接取值）。组顺序固定
+    为 通过 → 被拦 → unknown，空组不出现；老库缺列时由调用方整块省略。
+    """
+    items = list(records)
+    buckets: list[dict] = []
+    for name, subset in risk_groups(items):
+        sections: list[dict] = []
+        for horizon in horizons:
+            horizon_items = [
+                item for item in items_by_horizon[horizon]
+                if risk_of(item) == name
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(horizon_items),
+                    "summary": summarise(
+                        item["ret"] for item in horizon_items
+                    ),
+                }
+            )
+        actions = {action: 0 for action in ACTION_ORDER}
+        for record in subset:
+            action = record.get("action")
+            if action in actions:
+                actions[action] += 1
+        buckets.append(
+            {
+                "risk": name,
+                "n": len(subset),
+                "horizons": sections,
+                "actions": actions,
+            }
+        )
+    return {"buckets": buckets, "note": RISK_NOTE}
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
@@ -1308,6 +1430,7 @@ def _empty_payload(
     by_source: bool = False,
     by_raw_action: bool = False,
     by_regime: bool = False,
+    by_risk: bool = False,
     action: str | None = None,
 ) -> dict:
     payload = {
@@ -1348,6 +1471,10 @@ def _empty_payload(
         payload["regimes"] = {"buckets": [], "note": REGIME_NOTE}
     if action:
         payload[PAYLOAD_ACTION_KEY] = action
+    # --by-risk 的 risks 必须仍是最后一个键：空数据/读库失败时也先放 action，
+    # 再放 risks。不打开 --by-risk 时键序与旧版完全一致。
+    if by_risk:
+        payload["risks"] = {"buckets": [], "note": RISK_NOTE}
     return payload
 
 
@@ -1363,6 +1490,7 @@ def analyse(
     by_source: bool = False,
     by_raw_action: bool = False,
     by_regime: bool = False,
+    by_risk: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
@@ -1371,9 +1499,11 @@ def analyse(
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
 
     ``by_kind`` / ``stability`` / ``by_source`` / ``by_raw_action`` /
-    ``by_regime`` 默认 ``False``：此时返回的键序与旧版**完全一致**。打开后按
-    ``kinds`` → ``stability`` → ``sources`` → ``raw_actions`` → ``regimes``
-    的顺序追加到末尾。
+    ``by_regime`` / ``by_risk`` 默认 ``False``：此时返回的键序与旧版**完全
+    一致**。打开后按 ``kinds`` → ``stability`` → ``sources`` → ``raw_actions``
+    → ``regimes`` → ``risks`` 的顺序追加到末尾。``risk`` 标记只在整批原始行
+    里**至少有一行**带 ``passed_risk`` 键（即真实库里有这一列）时打；全都没有
+    （老库缺列）时 ``risks`` 整块不出现，避免把「没读到」误报成 unknown。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -1401,6 +1531,17 @@ def analyse(
         regime_of = make_regime_lookup()
         for record, raw in zip(records, raw_rows):
             record["regime"] = regime_of(regime_day(raw, record))
+    risk_available = False
+    if by_risk:
+        # 只按「整批行里有没有这个键」判断列是否存在：loader 要么全 SELECT
+        # 这一列，要么全不 SELECT；注入的测试数据逐行缺键时也由这里兜底。
+        risk_available = any(
+            isinstance(raw, Mapping) and "passed_risk" in raw
+            for raw in raw_rows
+        )
+        if risk_available:
+            for record, raw in zip(records, raw_rows):
+                record["risk"] = normalise_risk(raw.get("passed_risk"))
 
     cache: dict[str, object] = {}
 
@@ -1470,6 +1611,12 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
         )
+    if risk_available:
+        payload["risks"] = risk_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+        )
     return payload
 
 
@@ -1484,10 +1631,12 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
 
     ``analysis_kind`` / ``decision_source`` / ``raw_action`` / ``reasoning`` /
-    ``candidate_score`` 五列都可能还不存在（``raw_action`` 是后补的模型原判
-    列，历史库也没有 reasoning，``candidate_score`` 是后补的分数列），所以先看
-    ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
-    归一成 ``unknown`` / 回退推断 / 分数记缺，脚本照常可用。
+    ``candidate_score`` / ``passed_risk`` / ``reject_reason`` 七列都可能还不
+    存在（``raw_action`` 是后补的模型原判列，历史库也没有 reasoning，
+    ``candidate_score`` 是后补的分数列，``passed_risk`` / ``reject_reason``
+    是风控列），所以先看 ``PRAGMA table_info``：有就一起 SELECT，没有就少读
+    一列 —— 缺列时历史行归一成 ``unknown`` / 回退推断 / 分数记缺 / 行里没有
+    风控键，脚本照常可用。
     """
     from backend import storage
 
@@ -1512,6 +1661,8 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
             "raw_action",
             "reasoning",
             "candidate_score",
+            "passed_risk",
+            "reject_reason",
         ):
             if optional in columns:
                 selected += f", {optional}"
@@ -1934,6 +2085,61 @@ def _regime_block(payload: dict) -> list[str]:
     return lines
 
 
+def _risk_block(payload: dict) -> list[str]:
+    """``--by-risk`` 文本块：固定三组计数 + 每组各周期收益 + 动作分布。
+
+    组行把 ``--horizons`` 的所有周期拼在一行（``1 日 … 5 日 …``），超宽由
+    ``_counts_line`` 折行；「观测 N 条」取第一个周期的有效观测数（与
+    ``_source_block`` 同义：该周期到期可算的条数），「组内 M 行」是该组的信号
+    行数。动作分布只列非零项，全零写「无」。空组不出现；标题已写明
+    NULL/缺列归 unknown，所以不再单独印 note。
+    """
+    block = payload["risks"]
+    buckets = block["buckets"]
+    counts = {bucket["risk"]: bucket["n"] for bucket in buckets}
+    lines = ["", RISK_TITLE]
+    parts = [f"{name}={counts.get(name, 0)}" for name in RISK_ORDER]
+    lines.extend(
+        _counts_line(
+            RISK_COUNTS_PREFIX,
+            parts,
+            "（合计 {}）".format(sum(counts.values())),
+        )
+    )
+    for bucket in buckets:
+        sections = bucket["horizons"]
+        first = sections[0] if sections else None
+        prefix = "{}  观测 {} 条（组内 {} 行）  ".format(
+            bucket["risk"],
+            first["observations"] if first is not None else 0,
+            bucket["n"],
+        )
+        segments: list[str] = []
+        for section in sections:
+            summary = section["summary"]
+            if section["observations"] <= 0:
+                segments.append(f"{section['horizon']} 日 无观测")
+                continue
+            segments.append(
+                "{} 日 均值 {} 胜率 {}".format(
+                    section["horizon"],
+                    _signed_percent(summary["mean"]),
+                    _rate(summary["win_rate"]),
+                )
+            )
+        lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+        actions = bucket.get("actions") or {}
+        action_parts = [
+            f"{action}={actions[action]}"
+            for action in ACTION_ORDER
+            if actions.get(action)
+        ]
+        lines.extend(
+            _counts_line(RISK_ACTION_PREFIX, action_parts or ["无"], "")
+        )
+    return lines
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -1968,6 +2174,8 @@ def render_text(payload: dict) -> list[str]:
             lines.extend(_raw_action_block(payload))
         if "regimes" in payload:
             lines.extend(_regime_block(payload))
+        if "risks" in payload:
+            lines.extend(_risk_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -2014,6 +2222,8 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_raw_action_block(payload))
     if "regimes" in payload:
         lines.extend(_regime_block(payload))
+    if "risks" in payload:
+        lines.extend(_risk_block(payload))
     return lines
 
 
@@ -2125,6 +2335,16 @@ def build_parser() -> argparse.ArgumentParser:
             "取不到档位的归 unknown"
         ),
     )
+    parser.add_argument(
+        "--by-risk",
+        action="store_true",
+        dest="by_risk",
+        help=(
+            "追加按 signals.passed_risk（风控通过/被拦）分组的条数 / "
+            "各周期均值与胜率 / 动作分布；NULL、缺列或其它取值归 unknown，"
+            "老库没有这一列时整块省略"
+        ),
+    )
     return parser
 
 
@@ -2163,6 +2383,7 @@ def main(
             by_source=args.by_source,
             by_raw_action=args.by_raw_action,
             by_regime=args.by_regime,
+            by_risk=args.by_risk,
             action=args.action,
         )
         if args.as_json:
@@ -2184,6 +2405,7 @@ def main(
             by_source=args.by_source,
             by_raw_action=args.by_raw_action,
             by_regime=args.by_regime,
+            by_risk=args.by_risk,
             action=args.action,
         )
         if args.as_json:
@@ -2211,11 +2433,14 @@ def main(
         by_source=args.by_source,
         by_raw_action=args.by_raw_action,
         by_regime=args.by_regime,
+        by_risk=args.by_risk,
     )
     # --action 追加在 payload 末尾（kinds/stability/sources/raw_actions/regimes
-    # 之后），不传则不加键。
+    # 之后）；--by-risk 同时打开时把 risks 移回最后，保证 JSON 键序稳定。
     if args.action:
         payload[PAYLOAD_ACTION_KEY] = args.action
+        if "risks" in payload:
+            payload["risks"] = payload.pop("risks")
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:
