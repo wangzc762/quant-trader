@@ -176,8 +176,9 @@ def save_signal(s: dict) -> int:
                                 holding_cost,holding_quantity,holding_pnl_pct,
                                 holding_weight_pct,holding_name,
                                 final_amount,final_quantity,decision_stage,decision_status,
-                                decision_reason,umpire,batch,mode,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                decision_reason,umpire,batch,mode,analysis_kind,
+                                created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (s["stock_code"], s["action"], s.get("target_price"),
               s["confidence"], s["risk_score"], s.get("reasoning"),
               int(s.get("passed_risk", False)), s.get("reject_reason"),
@@ -192,7 +193,8 @@ def save_signal(s: dict) -> int:
               s.get("holding_name"),
               s.get("final_amount"), s.get("final_quantity"),
               s.get("decision_stage"), s.get("decision_status"), s.get("decision_reason"),
-              _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"), _now()))
+              _json_or_none(s.get("umpire")), s.get("batch"), s.get("mode", "sim"),
+              s.get("analysis_kind"), _now()))
         return cur.lastrowid
 
 
@@ -357,6 +359,11 @@ def _ensure_signal_columns(conn):
         "holding_pnl_pct": "REAL",
         "holding_weight_pct": "REAL",
         "holding_name": "TEXT",
+        # 「这次信号是深度分析还是快速巡检」的结构化标记（"deep" / "fast"）。
+        # 台账原来只有 reasoning 的文本前缀（快速有 `[快速分析]`、深析没有），
+        # 按分析模式拆分命中率只能靠字符串猜；盘中止损/手工下单这类非分析记录
+        # 本来就没有模式，保持 NULL。老库刚补列时历史行全是 NULL，读出来是 None。
+        "analysis_kind": "TEXT",
     }
     for name, ddl in columns.items():
         if name not in existing:

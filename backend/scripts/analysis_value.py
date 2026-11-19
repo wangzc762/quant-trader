@@ -23,8 +23,39 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 * **不按 (day, code) 去重**：一天内可能对同一标的做多次分析（盘前/盘中），
   42.2 的 n=19/222/33 就是行数；这里保持同一口径，避免悄悄换掉基线。
 
+按 ``analysis_kind`` 分组（``--by-kind``，默认关闭）：
+
+* 桶固定 ``deep`` / ``fast`` / ``unknown``，按这个顺序输出；每个观测只进一个
+  桶，所以三桶 ``n`` 之和恒等于 ``rows``。
+* 归一规则（``normalise_kind``）：``deep`` / ``fast`` 不区分大小写、允许首尾
+  空白（``Deep`` / ``DEEP`` / ``" fast "`` 都归一成规范小写值）；``signals``
+  表**没有** ``analysis_kind`` 列、值为 ``NULL`` / 空串 / 其它任何取值
+  （包括 ``unknown`` 本身）一律记 ``unknown``。缺列不是错误，加列之前的历史
+  行就全落在 ``unknown``。
+* **选择偏差**：深析名额现在只给当天评分最高的 1 只，``deep`` 组天然偏高
+  分、``fast`` / ``unknown`` 组偏低分，两组的均值不能直接比较；文本报表里
+  固定打一行提示，JSON 的 ``kinds.note`` 也带同一句话。
+
+动作稳定性（``--stability``，默认关闭）：把同一 ``code`` 的信号按 ``day``
+升序排成动作序列（同一天多条按读入顺序，即 SQL 的 ``created_at, id``），定义
+写死如下：
+
+* ``flips`` = **相邻两项动作不同**的次数，只看线性相邻对，不把序列首尾接成
+  环；
+* ``runs`` = 连续同向段数，等价于非空序列的 ``flips + 1``（空序列为 0）；
+* ``mean_run`` = 总信号数 / 总段数，先跨 ``code`` 汇总再相除（不是「每个
+  code 的均值再平均」）；空序列给 ``None``。
+
+参考序列 ``A,A,B,B,B``：``flips=1``（只有 A→B 这一处）、``runs=2``、
+``mean_run=2.5``。注意非空序列恒有 ``flips = runs - 1``，所以「2 段 + 2 次
+切换」不可能同时成立；只有把首尾相接当环数才会得到 2，本工具不做环形计数。
+稳定性只取决于动作和日期，与 K 线是否取到、horizon 是多少无关，所以整份报告
+只算一次，不按 horizon 重复。
+
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
-返回 0；``--json`` 的键序固定，便于跨机器 diff。
+返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` / ``--stability``
+关闭时（默认）输出与旧版逐字节一致；打开时新增键 ``kinds`` / ``stability``
+**追加在既有键之后**，不改既有键序。
 """
 from __future__ import annotations
 
@@ -92,6 +123,22 @@ EXCESS_KEYS = ("available", "rows")
 IC_KEYS = ("min_obs", "sections", "days", "confidence", "action")
 METRIC_KEYS = ("n", "mean", "median", "positive")
 BUCKET_KEYS = ("bucket", "low", "high", "n", "mean", "median", "win_rate")
+
+# --by-kind：桶顺序固定；每个观测只进一个桶，n 之和恒等于 rows。
+KIND_ORDER = ("deep", "fast", "unknown")
+KIND_UNKNOWN = "unknown"
+KIND_NOTE = (
+    "注意：深析名额只给当天评分最高的 1 只，deep/fast 混着"
+    "「高分 vs 低分」的选择偏差，不能直接比较。"
+)
+KINDS_KEYS = ("buckets", "note")
+KIND_KEYS = ("kind", "n", "horizons")
+KIND_SECTION_KEYS = ("horizon", "observations", "tiers", "excess")
+
+# --stability：flips 只看线性相邻对，不首尾相接；runs = flips + 1。
+STABILITY_KEYS = ("overall", "by_kind")
+STABILITY_STAT_KEYS = ("signals", "sequences", "flips", "runs", "mean_run")
+STABILITY_KIND_KEYS = ("kind",) + STABILITY_STAT_KEYS
 
 _ACTION_ALIASES = {
     "buy": "买入",
@@ -185,11 +232,32 @@ def bucket_index(confidence) -> int:
     return 3
 
 
+def normalise_kind(value) -> str:
+    """把 ``analysis_kind`` 收成 ``deep`` / ``fast`` / ``unknown``。
+
+    规则（与模块 docstring 一致，测试按这个验收）：
+
+    * 只有字符串才可能命中；``None``、数字、布尔、bytes 一律 ``unknown``；
+    * 先 ``strip`` 再 ``casefold``：``"Deep"`` / ``"DEEP"`` / ``" deep "``
+      都归一成 ``deep``，``fast`` 同理；
+    * 空串 / 空白串 / 其它取值（含字面量 ``"unknown"``）都归 ``unknown``；
+    * signals 表没有这一列时，调用方拿不到值，也走 ``unknown``。
+    """
+    if not isinstance(value, str):
+        return KIND_UNKNOWN
+    text = value.strip().casefold()
+    if text in ("deep", "fast"):
+        return text
+    return KIND_UNKNOWN
+
+
 def normalise_signal(raw) -> dict | None:
-    """把一行 signals 记录收成 ``{day, code, action, confidence}``。
+    """把一行 signals 记录收成 ``{day, code, action, confidence, kind}``。
 
     日期优先取 ``day``（注入的测试数据常用），没有再取 ``created_at`` 的前
     10 位；取不到日期 / 代码 / 动作的行直接丢掉，confidence 缺失按 0。
+    ``analysis_kind`` 缺失 / 非法时 ``kind`` 记 ``unknown``（归一规则见
+    ``normalise_kind``），所以缺列的历史数据照常参与统计。
     """
     if not isinstance(raw, Mapping):
         return None
@@ -215,7 +283,13 @@ def normalise_signal(raw) -> dict | None:
     confidence = _num(raw.get("confidence"))
     if confidence is None:
         confidence = 0.0
-    return {"day": day, "code": code, "action": action, "confidence": confidence}
+    return {
+        "day": day,
+        "code": code,
+        "action": action,
+        "confidence": confidence,
+        "kind": normalise_kind(raw.get("analysis_kind")),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -379,13 +453,138 @@ def confidence_buckets(items: list[dict]) -> list[dict]:
     return rows
 
 
+def action_sequences(records) -> dict[str, list[str]]:
+    """按 ``code`` 分组、按 ``day`` 升序排好的动作序列。
+
+    同一天有多条信号时用**输入顺序**作次级键（真实数据就是 SQL 的
+    ``ORDER BY created_at, id``），所以结果是稳定的、可复现的。
+    """
+    grouped: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+    for position, record in enumerate(records):
+        grouped[record["code"]].append(
+            (record["day"], position, record["action"])
+        )
+    sequences: dict[str, list[str]] = {}
+    for code, entries in grouped.items():
+        entries.sort(key=lambda item: (item[0], item[1]))
+        sequences[code] = [action for _day, _position, action in entries]
+    return sequences
+
+
+def sequence_stability(actions) -> dict:
+    """单条动作序列的 ``signals / flips / runs / mean_run``。
+
+    ``flips`` 数的是「相邻两项动作不同」的次数（线性相邻对，不首尾相接）；
+    ``runs`` 是连续同向段数（非空序列 = ``flips + 1``）；``mean_run`` 是
+    序列长度 / 段数，空序列给 ``None``。
+    """
+    items = list(actions)
+    length = len(items)
+    if not length:
+        return {"signals": 0, "flips": 0, "runs": 0, "mean_run": None}
+    flips = sum(1 for left, right in zip(items, items[1:]) if left != right)
+    runs = flips + 1
+    return {
+        "signals": length,
+        "flips": flips,
+        "runs": runs,
+        "mean_run": _round(length / runs, 2),
+    }
+
+
+def stability_stats(records) -> dict:
+    """跨 ``code`` 汇总的稳定性：``mean_run`` 用总长度 / 总段数。"""
+    sequences = action_sequences(records)
+    total_signals = 0
+    total_flips = 0
+    total_runs = 0
+    for actions in sequences.values():
+        stats = sequence_stability(actions)
+        total_signals += stats["signals"]
+        total_flips += stats["flips"]
+        total_runs += stats["runs"]
+    return {
+        "signals": total_signals,
+        "sequences": len(sequences),
+        "flips": total_flips,
+        "runs": total_runs,
+        "mean_run": (
+            _round(total_signals / total_runs, 2) if total_runs else None
+        ),
+    }
+
+
+def stability_report(records) -> dict:
+    """``--stability`` 的报告块：全样本 + 只列出现过的 kind 桶。
+
+    ``by_kind`` 按 ``deep`` / ``fast`` / ``unknown`` 排序，只保留至少有一条
+    信号的桶；``analysis_kind`` 缺列时全部记录都是 ``unknown``，于是这里只剩
+    一行 ``unknown``（与「全样本」并列），不会出现 deep/fast 的空行。
+    """
+    items = list(records)
+    by_kind: list[dict] = []
+    for kind in KIND_ORDER:
+        subset = [
+            record for record in items
+            if normalise_kind(record.get("kind")) == kind
+        ]
+        if not subset:
+            continue
+        row = {"kind": kind}
+        row.update(stability_stats(subset))
+        by_kind.append(row)
+    return {"overall": stability_stats(items), "by_kind": by_kind}
+
+
+def kind_report(
+    records,
+    items_by_horizon: dict[int, list[dict]],
+    horizons,
+    benchmark_available: bool,
+) -> dict:
+    """``--by-kind`` 的报告块：三个固定桶各自的 n + 动作分层均值 / 超额。
+
+    ``n`` 是归一到该桶的**信号行数**（不看 K 线），所以三桶之和等于
+    ``rows``；``horizons`` 里的 ``observations`` / ``tiers`` / ``excess``
+    与主报表同口径，只对桶内观测重算，不重复算 IC / 置信度分位。
+    """
+    buckets: list[dict] = []
+    for kind in KIND_ORDER:
+        subset = [
+            record for record in records if record["kind"] == kind
+        ]
+        sections: list[dict] = []
+        for horizon in horizons:
+            items = [
+                item for item in items_by_horizon[horizon]
+                if item["kind"] == kind
+            ]
+            sections.append(
+                {
+                    "horizon": horizon,
+                    "observations": len(items),
+                    "tiers": tier_rows(items),
+                    "excess": {
+                        "available": benchmark_available,
+                        "rows": excess_rows(items),
+                    },
+                }
+            )
+        buckets.append(
+            {"kind": kind, "n": len(subset), "horizons": sections}
+        )
+    return {"buckets": buckets, "note": KIND_NOTE}
+
+
 def _empty_payload(
     since: str | None,
     benchmark: str,
     *,
     error: str | None = None,
+    by_kind: bool = False,
+    stability: bool = False,
 ) -> dict:
-    return {
+    payload = {
         "mode": "real",
         "benchmark": benchmark,
         "benchmark_available": False,
@@ -397,6 +596,17 @@ def _empty_payload(
         "horizons": [],
         "error": error,
     }
+    if by_kind:
+        payload["kinds"] = {
+            "buckets": [
+                {"kind": kind, "n": 0, "horizons": []}
+                for kind in KIND_ORDER
+            ],
+            "note": KIND_NOTE,
+        }
+    if stability:
+        payload["stability"] = stability_report([])
+    return payload
 
 
 def analyse(
@@ -406,12 +616,17 @@ def analyse(
     horizons=DEFAULT_HORIZONS,
     benchmark: str = DEFAULT_BENCHMARK,
     since: str | None = None,
+    by_kind: bool = False,
+    stability: bool = False,
 ) -> dict:
     """把 signals 行 + K 线取数器变成固定键序的报告 dict。
 
     ``series_for(code)`` 返回 ``(dates, closes)`` / ``{"dates","closes"}`` /
     带 ``.get("date")/.get("close")`` 的 DataFrame；异常或坏形状按「没有行情」
     处理。``benchmark`` 也从同一个取数器取，取不到就把超额标成不可用。
+
+    ``by_kind`` / ``stability`` 默认 ``False``：此时返回的键序与旧版**完全
+    一致**。打开后分别把 ``kinds`` / ``stability`` 追加到末尾。
     """
     parsed_horizons = parse_horizons(horizons)
 
@@ -431,8 +646,10 @@ def analyse(
     bench = get_series(benchmark) if (benchmark and records) else None
     days = {record["day"] for record in records}
     sections: list[dict] = []
+    items_by_horizon: dict[int, list[dict]] = {}
     for horizon in parsed_horizons:
         items = observations(records, get_series, bench, horizon)
+        items_by_horizon[horizon] = items
         sections.append(
             {
                 "horizon": horizon,
@@ -447,7 +664,7 @@ def analyse(
             }
         )
 
-    return {
+    payload = {
         "mode": "real",
         "benchmark": benchmark,
         "benchmark_available": bench is not None,
@@ -459,6 +676,16 @@ def analyse(
         "horizons": sections,
         "error": None,
     }
+    if by_kind:
+        payload["kinds"] = kind_report(
+            records,
+            items_by_horizon,
+            parsed_horizons,
+            bench is not None,
+        )
+    if stability:
+        payload["stability"] = stability_report(records)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +697,10 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
 
     不用 ``storage.get_conn()``：它会在首次连接时建表/补列（写操作），而这里
     只需要读。用 SQLite URI 的 ``mode=ro`` + ``PRAGMA query_only=ON`` 双保险。
+
+    ``analysis_kind`` 列可能还不存在（另一个 worker 正在加），所以先看
+    ``PRAGMA table_info``：有就一起 SELECT，没有就只读旧列 —— 缺列时历史行
+    归一成 ``unknown``，脚本照常可用。
     """
     from backend import storage
 
@@ -484,9 +715,14 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(signals)")
+        }
+        selected = "stock_code, action, confidence, created_at"
+        if "analysis_kind" in columns:
+            selected += ", analysis_kind"
         sql = (
-            "SELECT stock_code, action, confidence, created_at "
-            "FROM signals "
+            f"SELECT {selected} FROM signals "
             "WHERE mode='real' AND action IN ('买入', '持有', '卖出')"
         )
         params: list[str] = []
@@ -552,8 +788,9 @@ def _rate(value) -> str:
     return f"{value:.1f}%"
 
 
-def _table(headers, widths, rows) -> list[str]:
-    aligns = ["left"] + ["right"] * (len(widths) - 1)
+def _table(headers, widths, rows, aligns=None) -> list[str]:
+    if aligns is None:
+        aligns = ["left"] + ["right"] * (len(widths) - 1)
     lines = [
         "  ".join(
             _pad_cell(text, width, align)
@@ -623,6 +860,87 @@ def _bucket_table(rows: list[dict]) -> list[str]:
     return _table(["区间", "n", "均值", "中位", "胜率"], [12, 6, 9, 9, 8], body)
 
 
+def _plain(value, digits: int = 2) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.{digits}f}"
+
+
+def _kind_block(payload: dict) -> list[str]:
+    """``--by-kind`` 文本块：固定三桶 + 每 horizon 一张 kind×动作表。"""
+    block = payload["kinds"]
+    buckets = block["buckets"]
+    lines = ["", "按 analysis_kind 分组（deep / fast / unknown）", block["note"]]
+    counts = "  ".join(f"{bucket['kind']}={bucket['n']}" for bucket in buckets)
+    lines.append(
+        f"分组行数：{counts}（合计 {sum(bucket['n'] for bucket in buckets)}）"
+    )
+    if not buckets or not buckets[0]["horizons"]:
+        return lines
+
+    for index, first in enumerate(buckets[0]["horizons"]):
+        horizon = first["horizon"]
+        lines.append("")
+        lines.append(f"horizon {horizon} 交易日 · 按 analysis_kind")
+        body = []
+        for bucket in buckets:
+            section = bucket["horizons"][index]
+            tiers = {row["action"]: row for row in section["tiers"]}
+            excess = {row["action"]: row for row in section["excess"]["rows"]}
+            for action in ACTION_ORDER:
+                tier = tiers[action]
+                extra = excess[action]
+                body.append(
+                    [
+                        bucket["kind"],
+                        action,
+                        str(tier["n"]),
+                        _signed(tier["mean"]),
+                        _signed(tier["median"]),
+                        _rate(tier["win_rate"]),
+                        str(extra["n"]),
+                        _signed(extra["mean"]),
+                    ]
+                )
+        lines.extend(
+            _table(
+                ["kind", "动作", "n", "均值", "中位", "胜率", "超额n", "超额均值"],
+                [8, 6, 6, 9, 9, 8, 7, 9],
+                body,
+                ["left", "left", "right", "right", "right", "right", "right", "right"],
+            )
+        )
+    return lines
+
+
+def _stability_cells(stats: dict) -> list[str]:
+    return [
+        str(stats["sequences"]),
+        str(stats["signals"]),
+        str(stats["flips"]),
+        str(stats["runs"]),
+        _plain(stats["mean_run"]),
+    ]
+
+
+def _stability_block(payload: dict) -> list[str]:
+    """``--stability`` 文本块：全样本一行，随后只列出现过的 kind。"""
+    block = payload["stability"]
+    body = [["全样本"] + _stability_cells(block["overall"])]
+    for row in block["by_kind"]:
+        body.append([row["kind"]] + _stability_cells(row))
+    return [
+        "",
+        "动作稳定性（同一 code 按日排序）",
+        "flips=相邻动作变化次数  runs=连续同向段数  mean_run=信号总数/总段数",
+        *_table(
+            ["样本", "序列", "信号", "flips", "runs", "平均段长"],
+            [10, 6, 6, 7, 6, 9],
+            body,
+        ),
+    ]
+
+
 def render_text(payload: dict) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
@@ -644,6 +962,10 @@ def render_text(payload: dict) -> list[str]:
         return lines
     if not payload["horizons"]:
         lines.append("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
+        if "kinds" in payload:
+            lines.extend(_kind_block(payload))
+        if "stability" in payload:
+            lines.extend(_stability_block(payload))
         return lines
 
     for section in payload["horizons"]:
@@ -680,6 +1002,10 @@ def render_text(payload: dict) -> list[str]:
     if all(section["observations"] == 0 for section in payload["horizons"]):
         lines.append("")
         lines.append("提示：没有可用 K 线，检查 Mongo daily_bars / 代码覆盖。")
+    if "kinds" in payload:
+        lines.extend(_kind_block(payload))
+    if "stability" in payload:
+        lines.extend(_stability_block(payload))
     return lines
 
 
@@ -742,6 +1068,18 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="输出固定键序的 JSON；提示走 stderr",
     )
+    parser.add_argument(
+        "--by-kind",
+        action="store_true",
+        dest="by_kind",
+        help="追加按 analysis_kind（deep/fast/unknown）分组的动作分层均值与超额",
+    )
+    parser.add_argument(
+        "--stability",
+        action="store_true",
+        dest="stability",
+        help="追加动作稳定性：flips / runs / mean_run（全样本 + 按 analysis_kind）",
+    )
     return parser
 
 
@@ -771,7 +1109,13 @@ def main(
         signals = list(loader(since=args.since))
     except Exception as exc:  # noqa: BLE001 - 数据源失败只提示，不崩
         message = f"读取信号失败：{exc}"
-        payload = _empty_payload(args.since, DEFAULT_BENCHMARK, error=message)
+        payload = _empty_payload(
+            args.since,
+            DEFAULT_BENCHMARK,
+            error=message,
+            by_kind=args.by_kind,
+            stability=args.stability,
+        )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note(message)
@@ -780,7 +1124,12 @@ def main(
         return 0
 
     if not signals:
-        payload = _empty_payload(args.since, DEFAULT_BENCHMARK)
+        payload = _empty_payload(
+            args.since,
+            DEFAULT_BENCHMARK,
+            by_kind=args.by_kind,
+            stability=args.stability,
+        )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
@@ -801,6 +1150,8 @@ def main(
         horizons=horizons,
         benchmark=DEFAULT_BENCHMARK,
         since=args.since,
+        by_kind=args.by_kind,
+        stability=args.stability,
     )
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))

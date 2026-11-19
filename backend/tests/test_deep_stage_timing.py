@@ -122,8 +122,9 @@ class DeepStageTimingTest(unittest.TestCase):
         self.assertEqual(doc["total_tokens"],
                          doc["prompt_tokens"] + doc["completion_tokens"])
 
-        # 计时/记账改动不能碰 reasoning 文案
-        self.assertTrue(signal.reasoning.startswith("维持持有"),
+        # 计时/记账改动不能碰 reasoning 文案。深析的 `[深度分析]` 前缀是
+        # 2026-11-19 有意加的对外契约（与 `[快速分析]` 对称），本条只守计时。
+        self.assertTrue(signal.reasoning.startswith("[深度分析] 维持持有"),
                         msg=f"reasoning 被改动: {signal.reasoning!r}")
 
     def test_propagate_failure_keeps_agents_stage(self):

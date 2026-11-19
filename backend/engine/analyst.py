@@ -15,6 +15,21 @@ from backend.models import Action, Signal
 
 logger = logging.getLogger(__name__)
 
+# ── reasoning 的分析模式前缀 ──────────────────────────────────────────
+# 台账里能一眼分辨「这条是深析还是快速」的文本标记（2026-11 起另有
+# `signals.analysis_kind` 列，历史行只有文本）。快速分析原来就有
+# `[快速分析]`，深析没有 —— 看起来像「没前缀=深析」的隐含约定，实际是漏写。
+# 两条路径都用 `with_kind_prefix` 拼，空格口径只有一处；只影响新写入的数据，
+# 不回填历史（历史 reasoning 是复盘/邮件里唯一的文字依据，不能改写）。
+DEEP_REASONING_PREFIX = "[深度分析]"
+FAST_REASONING_PREFIX = "[快速分析]"
+
+
+def with_kind_prefix(reasoning: Optional[str], prefix: str) -> str:
+    """在理由开头加模式前缀：空理由不留尾随空格，理由本身原样保留。"""
+    text = "" if reasoning is None else str(reasoning)
+    return f"{prefix} {text}" if text.strip() else prefix
+
 
 def _record_llm(model: str, llm_cfg: dict, scene: str, latency_ms: int,
                 prompt_chars: int, completion_chars: int, ok: bool,
@@ -935,7 +950,11 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
             target_price=decision.get("target_price"),
             confidence=confidence,
             risk_score=float(decision.get("risk_score", 0.5)),
-            reasoning=reasoning,
+            # 前缀只在最后拼一次：上面的对账 / 降级 / 升级分支都会往 reasoning
+            # 前插说明，早加会被挤到中间。异常路径（下面的 except）故意不加：
+            # scheduler 靠 `startswith("分析异常:")` 分流错误记录，前缀会把它
+            # 变成一条「正常结论」，那是行为改动，不是标注。
+            reasoning=with_kind_prefix(reasoning, DEEP_REASONING_PREFIX),
         )
         logger.info(f"分析完成 {stock_code}: {action} 置信度={signal.confidence:.2f}")
         return signal
@@ -1617,7 +1636,7 @@ def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
     # 数据缺口提示只在这里拼一次：上面的对账 / 降级 / 升级分支都会往 reasoning
     # 前后插说明，在那些分支里加前缀会重复或顺序错乱。evaluable 缺键（旧返回
     # 值）按可评处理，不加前缀。
-    final_reasoning = f"[快速分析] {reasoning}"
+    final_reasoning = with_kind_prefix(reasoning, FAST_REASONING_PREFIX)
     data_gap = _fast_data_gap(tech)
     if data_gap:
         final_reasoning = (f"数据不足（K线缺口 data_gap={data_gap}），"

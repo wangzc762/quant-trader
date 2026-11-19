@@ -532,7 +532,7 @@ class AnalyzeStockMeterIntegrationTest(_MeterTestBase):
         self.assertNotIn("usage_source", kwargs["extra"] or {})
         # 分析本身正常走完：quick_llm 的导入不受影响，结论仍是假处理器给的持有。
         self.assertEqual(signal.action.value, "持有")
-        self.assertTrue(signal.reasoning.startswith("维持持有"))
+        self.assertTrue(signal.reasoning.startswith("[深度分析] 维持持有"))
 
 
 if __name__ == "__main__":

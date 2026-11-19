@@ -449,6 +449,16 @@ def _want_deep_analysis(*, fast: bool, skip_deep_today: bool,
     return True
 
 
+def _analysis_kind(want_deep: bool) -> str:
+    """这次分析**实际**走的是深度还是快速（写进 `signals.analysis_kind`）。
+
+    必须在所有降级分支之后再调用：`fast=True`、`skip_deep_today`、深析名额
+    没轮到、预算不足都会把 ``want_deep`` 改成 False，此时台账应记 "fast"。
+    记成 "deep" 就成了「本来想深析」，按分析模式拆分命中率会全错。
+    """
+    return "deep" if want_deep else "fast"
+
+
 # ── 深析名额排序 ──────────────────────────────────────────────────
 # 日额度通常只够 1 次深析（600k 限额 / 单只预留约 573k），而 8 路并发下
 # 「谁先抢到锁谁拿名额」纯看调度顺序：日志里只剩「预算用尽，X 降级」，
@@ -977,6 +987,9 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
         nonlocal deep_spend          # 批内重读「今日已用」会换掉这个 dict
         ensure_attached()   # 防止第三方库清空 root handlers 导致日志捕获中断
         update_step(code, "running", f"正在分析 {code}...", mode=mode)
+        # 走到分析器之后才知道真实模式（降级会改写 want_deep）；异常若发生在
+        # 这个点之前就保持 None —— 那时「实际用了哪种分析」根本不成立。
+        analysis_kind = None
         try:
             candidate = candidate_map.get(_norm_code(code))
             itype = (candidate or {}).get("instrument_type")
@@ -1012,10 +1025,14 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
                     logger.warning("[%s] 深度分析预算用尽（%s）：%s 降级为快速分析",
                                    mode, verdict.get("reason"), code)
             analyzer = analyze_stock if want_deep else analyze_stock_fast
+            # 降级（名额 / 预算 / fast）已经把 want_deep 改成 False，这里取到
+            # 的就是真正跑的分析模式，台账按它记，而不是按「本来想跑哪种」。
+            analysis_kind = _analysis_kind(want_deep)
             signal = analyzer(code, instrument_type=itype)
             if signal.reasoning.startswith("分析异常:"):
                 sig_dict = _error_signal(
                     code, signal.reasoning.split(":", 1)[-1].strip())
+                sig_dict["analysis_kind"] = analysis_kind
                 storage.save_signal(sig_dict)
                 collected_signals.append(sig_dict)
                 analysis_errors.append(code)
@@ -1068,6 +1085,7 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             sig_dict = signal.model_dump()
             sig_dict["mode"] = mode          # 记录模式，前端按模式隔离
             sig_dict["batch"] = batch_id     # 分析批次，前端据此分组
+            sig_dict["analysis_kind"] = analysis_kind   # deep / fast，事后可按模式复盘
             if umpire_verdict:
                 sig_dict["umpire"] = umpire_verdict
             elif umpire_state:
@@ -1123,6 +1141,8 @@ def _run_pre_market_impl(mode: str = "sim", manual: bool = False, fast: bool = F
             # 库里没有记录、复盘看不到，邮件里也只能显示成一次 0% 的持有。
             try:
                 sig_dict = _error_signal(code, f"标的处理失败: {e}")
+                if analysis_kind:
+                    sig_dict["analysis_kind"] = analysis_kind
                 storage.save_signal(sig_dict)
             except Exception as e2:   # 落库失败不能再炸一次
                 logger.error(f"写入异常信号失败 {code}: {e2}")

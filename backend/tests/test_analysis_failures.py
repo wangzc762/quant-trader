@@ -58,7 +58,7 @@ class AnalysisFailureTests(unittest.TestCase):
             processor.process_signal.return_value = {"action": "持有", "confidence": 0.7,
                                                     "risk_score": 0.3, "reasoning": "valid hold"}
             s = analyze_stock("512800", instrument_type="etf_sector")
-            self.assertEqual(s.reasoning, "valid hold")
+            self.assertEqual(s.reasoning, "[深度分析] valid hold")
             processor.process_signal.return_value = {}
             s = analyze_stock("512800", instrument_type="etf_sector")
             self.assertTrue(s.reasoning.startswith("分析异常:"))

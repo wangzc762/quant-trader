@@ -31,6 +31,13 @@ def _record(day, code, action, confidence=0.5):
     }
 
 
+def _kind_record(day, code, action, confidence=0.5, kind=None):
+    """带 ``analysis_kind`` 的信号行；``kind=None`` 表示写 NULL。"""
+    record = _record(day, code, action, confidence)
+    record["analysis_kind"] = kind
+    return record
+
+
 def _run(argv, **kwargs):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -89,7 +96,13 @@ class AnalysisValueParsingTest(unittest.TestCase):
         )
         self.assertEqual(
             first,
-            {"day": "2026-01-05", "code": "000001", "action": "买入", "confidence": 0.66},
+            {
+                "day": "2026-01-05",
+                "code": "000001",
+                "action": "买入",
+                "confidence": 0.66,
+                "kind": "unknown",
+            },
         )
         second = av.normalise_signal(
             {
@@ -100,7 +113,13 @@ class AnalysisValueParsingTest(unittest.TestCase):
         )
         self.assertEqual(
             second,
-            {"day": "2026-01-06", "code": "000002", "action": "持有", "confidence": 0.0},
+            {
+                "day": "2026-01-06",
+                "code": "000002",
+                "action": "持有",
+                "confidence": 0.0,
+                "kind": "unknown",
+            },
         )
 
     def test_normalise_signal_drops_bad_rows(self):
@@ -691,3 +710,572 @@ class AnalysisValueRenderTest(unittest.TestCase):
         payload = av._empty_payload(None, av.DEFAULT_BENCHMARK, error="读不了")
         text = "\n".join(av.render_text(payload))
         self.assertIn("错误：读不了", text)
+
+
+class AnalysisValueKindTest(unittest.TestCase):
+    """``--by-kind``：归一规则、三桶 n 守恒、统计拆分与输出契约。"""
+
+    def test_normalise_kind_matrix(self):
+        for value, expected in (
+            ("deep", "deep"),
+            ("Deep", "deep"),
+            ("DEEP", "deep"),
+            (" deep ", "deep"),
+            ("fast", "fast"),
+            ("FAST", "fast"),
+            (" fast\n", "fast"),
+            (None, "unknown"),
+            ("", "unknown"),
+            ("   ", "unknown"),
+            ("unknown", "unknown"),
+            ("full", "unknown"),
+            ("deep_analysis", "unknown"),
+            (0, "unknown"),
+            (True, "unknown"),
+            (b"deep", "unknown"),
+            (["deep"], "unknown"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_kind(value), expected)
+
+    def test_normalise_signal_carries_canonical_kind(self):
+        first = av.normalise_signal(
+            {
+                "day": "2026-01-05",
+                "stock_code": "A",
+                "action": "买入",
+                "analysis_kind": "DEEP",
+            }
+        )
+        self.assertEqual(first["kind"], "deep")
+        second = av.normalise_signal(
+            {
+                "day": "2026-01-05",
+                "stock_code": "A",
+                "action": "买入",
+                "analysis_kind": " Fast ",
+            }
+        )
+        self.assertEqual(second["kind"], "fast")
+        missing = av.normalise_signal(
+            {"day": "2026-01-05", "stock_code": "A", "action": "买入"}
+        )
+        self.assertEqual(missing["kind"], "unknown")
+        empty = av.normalise_signal(
+            {
+                "day": "2026-01-05",
+                "stock_code": "A",
+                "action": "买入",
+                "analysis_kind": "",
+            }
+        )
+        self.assertEqual(empty["kind"], "unknown")
+
+    def _payload(self):
+        days = ["2026-01-05", "2026-01-06"]
+        frames = {
+            "A": _series(days, [10.0, 11.0]),
+            "B": _series(days, [20.0, 22.0]),
+            "C": _series(days, [30.0, 24.0]),
+            "IDX000300": _series(days, [100.0, 101.0]),
+        }
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.8, kind="deep"),
+            _kind_record("2026-01-05", "B", "买入", 0.7, kind="FAST"),
+            _kind_record("2026-01-05", "C", "卖出", 0.4, kind=" Deep "),
+            _kind_record("2026-01-05", "B", "持有", 0.5, kind=None),
+        ]
+        return av.analyse(
+            signals,
+            lambda code: frames.get(code),
+            horizons=(1,),
+            by_kind=True,
+        )
+
+    def test_kind_buckets_fixed_order_and_n_sum(self):
+        payload = self._payload()
+        kinds = payload["kinds"]
+        self.assertEqual(list(kinds), list(av.KINDS_KEYS))
+        buckets = kinds["buckets"]
+        self.assertEqual(
+            [bucket["kind"] for bucket in buckets], ["deep", "fast", "unknown"]
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [2, 1, 1])
+        self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
+        self.assertEqual(payload["rows"], 4)
+
+        per_bucket_obs = [
+            bucket["horizons"][0]["observations"] for bucket in buckets
+        ]
+        self.assertEqual(per_bucket_obs, [2, 1, 1])
+        self.assertEqual(
+            sum(per_bucket_obs), payload["horizons"][0]["observations"]
+        )
+
+    def test_kind_stats_match_manual_split(self):
+        payload = self._payload()
+        kinds = {bucket["kind"]: bucket for bucket in payload["kinds"]["buckets"]}
+
+        deep = kinds["deep"]["horizons"][0]
+        self.assertEqual(list(deep), list(av.KIND_SECTION_KEYS))
+        deep_tiers = {row["action"]: row for row in deep["tiers"]}
+        self.assertEqual(deep_tiers["买入"]["n"], 1)
+        self.assertEqual(deep_tiers["买入"]["mean"], 10.0)
+        self.assertEqual(deep_tiers["卖出"]["mean"], -20.0)
+        deep_excess = {row["action"]: row for row in deep["excess"]["rows"]}
+        self.assertTrue(deep["excess"]["available"])
+        self.assertEqual(deep_excess["买入"]["mean"], 9.0)
+        self.assertEqual(deep_excess["卖出"]["mean"], -21.0)
+
+        fast = kinds["fast"]["horizons"][0]
+        fast_tiers = {row["action"]: row for row in fast["tiers"]}
+        self.assertEqual(fast_tiers["买入"]["n"], 1)
+        self.assertEqual(fast_tiers["买入"]["mean"], 10.0)
+        self.assertEqual(fast_tiers["持有"]["n"], 0)
+
+        unknown = kinds["unknown"]["horizons"][0]
+        unknown_tiers = {row["action"]: row for row in unknown["tiers"]}
+        self.assertEqual(unknown_tiers["持有"]["n"], 1)
+        self.assertEqual(unknown_tiers["持有"]["mean"], 10.0)
+        self.assertEqual(unknown_tiers["卖出"]["n"], 0)
+
+    def test_missing_kind_column_all_rows_unknown(self):
+        signals = [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-05", "B", "持有", 0.5),
+        ]
+        payload = av.analyse(
+            signals, lambda code: None, horizons=(1,), by_kind=True
+        )
+        buckets = payload["kinds"]["buckets"]
+        self.assertEqual(
+            [bucket["kind"] for bucket in buckets], ["deep", "fast", "unknown"]
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [0, 0, 2])
+        self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
+
+    def test_by_kind_text_has_note_and_fixed_order(self):
+        payload = self._payload()
+        lines = av.render_text(payload)
+        text = "\n".join(lines)
+        self.assertIn("按 analysis_kind 分组", text)
+        self.assertIn("选择偏差", text)
+        self.assertIn("不能直接比较", text)
+        self.assertIn(av.KIND_NOTE, text)
+        self.assertLessEqual(_display_width(av.KIND_NOTE), av.LINE_WIDTH)
+        counts = text.index(
+            "分组行数：deep=2  fast=1  unknown=1（合计 4）"
+        )
+        self.assertGreater(counts, text.index("按 analysis_kind 分组"))
+        self.assertIn("horizon 1 交易日 · 按 analysis_kind", text)
+        self.assertIn("超额均值", text)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_flags_off_keeps_legacy_payload_and_text(self):
+        days = ["2026-01-05", "2026-01-06"]
+        signals = [_kind_record("2026-01-05", "A", "买入", 0.8, kind="deep")]
+        frames = {"A": _series(days, [10.0, 11.0])}
+
+        off = av.analyse(signals, lambda code: frames.get(code), horizons=(1,))
+        explicit = av.analyse(
+            signals,
+            lambda code: frames.get(code),
+            horizons=(1,),
+            by_kind=False,
+            stability=False,
+        )
+        self.assertEqual(off, explicit)
+        self.assertEqual(list(off), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("kinds", off)
+        self.assertNotIn("stability", off)
+        self.assertEqual(
+            list(av._empty_payload(None, av.DEFAULT_BENCHMARK)),
+            list(av.PAYLOAD_KEYS),
+        )
+        text = "\n".join(av.render_text(off))
+        self.assertNotIn("analysis_kind", text)
+        self.assertNotIn("动作稳定性", text)
+
+    def test_json_new_keys_are_appended_in_order(self):
+        days = ["2026-01-05", "2026-01-06"]
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.8, kind="deep"),
+            _kind_record("2026-01-05", "B", "卖出", 0.4, kind="fast"),
+        ]
+        frames = {
+            "A": _series(days, [10.0, 11.0]),
+            "B": _series(days, [20.0, 19.0]),
+            "IDX000300": _series(days, [100.0, 101.0]),
+        }
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-kind", "--stability"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: (lambda code: frames.get(code)),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability"],
+        )
+        kinds = payload["kinds"]
+        self.assertEqual(list(kinds), list(av.KINDS_KEYS))
+        for bucket in kinds["buckets"]:
+            self.assertEqual(list(bucket), list(av.KIND_KEYS))
+            self.assertEqual(
+                list(bucket["horizons"][0]), list(av.KIND_SECTION_KEYS)
+            )
+            self.assertEqual(
+                list(bucket["horizons"][0]["tiers"][0]), list(av.TIER_KEYS)
+            )
+            self.assertEqual(
+                list(bucket["horizons"][0]["excess"]), list(av.EXCESS_KEYS)
+            )
+        stability = payload["stability"]
+        self.assertEqual(list(stability), list(av.STABILITY_KEYS))
+        self.assertEqual(
+            list(stability["overall"]), list(av.STABILITY_STAT_KEYS)
+        )
+        # 旧键序没有被新块挤动：horizons 仍在 error 之前。
+        self.assertLess(
+            list(payload).index("horizons"), list(payload).index("error")
+        )
+
+    def test_empty_data_with_both_flags(self):
+        code, out, err = _run(
+            ["--json", "--by-kind", "--stability"],
+            signals_loader=lambda since=None: [],
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("没有可分析的信号", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability"],
+        )
+        buckets = payload["kinds"]["buckets"]
+        self.assertEqual(
+            [bucket["kind"] for bucket in buckets], ["deep", "fast", "unknown"]
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [0, 0, 0])
+        self.assertEqual([bucket["horizons"] for bucket in buckets], [[], [], []])
+        self.assertEqual(
+            payload["stability"]["overall"],
+            {
+                "signals": 0,
+                "sequences": 0,
+                "flips": 0,
+                "runs": 0,
+                "mean_run": None,
+            },
+        )
+        self.assertEqual(payload["stability"]["by_kind"], [])
+
+    def test_single_row_signal_with_both_flags(self):
+        days = ["2026-01-05", "2026-01-06"]
+        signals = [_kind_record("2026-01-05", "A", "买入", 0.8, kind="deep")]
+        frames = {"A": _series(days, [10.0, 11.0])}
+        payload = av.analyse(
+            signals,
+            lambda code: frames.get(code),
+            horizons=(1,),
+            by_kind=True,
+            stability=True,
+        )
+        self.assertEqual(payload["rows"], 1)
+        self.assertEqual(payload["horizons"][0]["observations"], 1)
+        self.assertEqual(
+            [bucket["n"] for bucket in payload["kinds"]["buckets"]],
+            [1, 0, 0],
+        )
+        self.assertEqual(
+            payload["stability"]["overall"],
+            {
+                "signals": 1,
+                "sequences": 1,
+                "flips": 0,
+                "runs": 1,
+                "mean_run": 1.0,
+            },
+        )
+        self.assertEqual(
+            [row["kind"] for row in payload["stability"]["by_kind"]],
+            ["deep"],
+        )
+
+    def test_load_signals_reads_analysis_kind_when_present(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "kinds.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT, analysis_kind TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at, analysis_kind) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("000001", "买入", 0.8, "real", "2026-01-05 09:00:00", "Deep"),
+                    ("000002", "持有", 0.5, "real", "2026-01-06 09:00:00", "FAST"),
+                    ("000003", "卖出", 0.6, "real", "2026-01-07 09:00:00", None),
+                    ("000004", "买入", 0.7, "real", "2026-01-08 09:00:00", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(
+                [av.normalise_kind(row["analysis_kind"]) for row in loaded],
+                ["deep", "fast", "unknown", "unknown"],
+            )
+            self.assertEqual(
+                [row["kind"] for row in map(av.normalise_signal, loaded)],
+                ["deep", "fast", "unknown", "unknown"],
+            )
+
+    def test_load_signals_without_analysis_kind_column_still_works(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "legacy.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "stock_code TEXT, action TEXT, confidence REAL, mode TEXT, "
+                "created_at TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO signals (stock_code, action, confidence, mode, "
+                "created_at) VALUES ('000001', '买入', 0.8, 'real', "
+                "'2026-01-05 09:00:00')"
+            )
+            conn.commit()
+            conn.close()
+
+            loaded = av.load_signals(db_path=path)
+            self.assertEqual(len(loaded), 1)
+            self.assertNotIn("analysis_kind", loaded[0])
+            record = av.normalise_signal(loaded[0])
+            self.assertEqual(record["kind"], "unknown")
+
+
+class AnalysisValueStabilityTest(unittest.TestCase):
+    """``--stability``：flips / runs / mean_run 的定义与输出契约。"""
+
+    def test_reference_sequence_aabb(self):
+        ref = av.sequence_stability(["A", "A", "B", "B", "B"])
+        self.assertEqual(
+            ref,
+            {"signals": 5, "flips": 1, "runs": 2, "mean_run": 2.5},
+        )
+        self.assertEqual(list(ref), ["signals", "flips", "runs", "mean_run"])
+        self.assertEqual(ref["flips"], ref["runs"] - 1)
+        self.assertEqual(ref["mean_run"], ref["signals"] / ref["runs"])
+
+    def test_sequence_stability_boundaries(self):
+        self.assertEqual(
+            av.sequence_stability([]),
+            {"signals": 0, "flips": 0, "runs": 0, "mean_run": None},
+        )
+        self.assertEqual(
+            av.sequence_stability(["A"]),
+            {"signals": 1, "flips": 0, "runs": 1, "mean_run": 1.0},
+        )
+        self.assertEqual(
+            av.sequence_stability(["A", "B", "A", "B"]),
+            {"signals": 4, "flips": 3, "runs": 4, "mean_run": 1.0},
+        )
+        self.assertEqual(
+            av.sequence_stability(["A", "A", "A", "A"]),
+            {"signals": 4, "flips": 0, "runs": 1, "mean_run": 4.0},
+        )
+
+    def test_action_sequences_sort_by_day_and_keep_input_order(self):
+        records = [
+            {"day": "2026-01-03", "code": "A", "action": "卖出"},
+            {"day": "2026-01-01", "code": "A", "action": "买入"},
+            {"day": "2026-01-02", "code": "A", "action": "持有"},
+            {"day": "2026-01-02", "code": "A", "action": "买入"},
+            {"day": "2026-01-01", "code": "B", "action": "卖出"},
+        ]
+        sequences = av.action_sequences(records)
+        self.assertEqual(list(sequences), ["A", "B"])
+        self.assertEqual(sequences["A"], ["买入", "持有", "买入", "卖出"])
+        self.assertEqual(sequences["B"], ["卖出"])
+
+    def test_stability_stats_pool_mean_run(self):
+        records = [
+            {"day": "2026-01-01", "code": "A", "action": "买入"},
+            {"day": "2026-01-02", "code": "A", "action": "持有"},
+            {"day": "2026-01-03", "code": "A", "action": "持有"},
+            {"day": "2026-01-01", "code": "B", "action": "卖出"},
+            {"day": "2026-01-02", "code": "B", "action": "卖出"},
+        ]
+        self.assertEqual(
+            av.stability_stats(records),
+            {
+                "signals": 5,
+                "sequences": 2,
+                "flips": 1,
+                "runs": 3,
+                "mean_run": 1.67,
+            },
+        )
+
+    def test_stability_report_splits_by_kind(self):
+        records = [
+            {"day": "2026-01-01", "code": "A", "action": "买入", "kind": "deep"},
+            {"day": "2026-01-02", "code": "A", "action": "持有", "kind": "deep"},
+            {"day": "2026-01-01", "code": "B", "action": "卖出", "kind": "fast"},
+            {"day": "2026-01-01", "code": "C", "action": "持有", "kind": "unknown"},
+        ]
+        report = av.stability_report(records)
+        self.assertEqual(list(report), list(av.STABILITY_KEYS))
+        self.assertEqual(
+            report["overall"],
+            {
+                "signals": 4,
+                "sequences": 3,
+                "flips": 1,
+                "runs": 4,
+                "mean_run": 1.0,
+            },
+        )
+        self.assertEqual(
+            [row["kind"] for row in report["by_kind"]],
+            ["deep", "fast", "unknown"],
+        )
+        for row in report["by_kind"]:
+            self.assertEqual(list(row), list(av.STABILITY_KIND_KEYS))
+        deep = report["by_kind"][0]
+        self.assertEqual(deep["signals"], 2)
+        self.assertEqual(deep["sequences"], 1)
+        self.assertEqual(deep["flips"], 1)
+        self.assertEqual(deep["runs"], 2)
+        self.assertEqual(deep["mean_run"], 1.0)
+
+    def test_stability_report_missing_kind_only_unknown(self):
+        records = [
+            {"day": "2026-01-01", "code": "A", "action": "买入"},
+            {"day": "2026-01-02", "code": "A", "action": "卖出"},
+        ]
+        report = av.stability_report(records)
+        self.assertEqual(report["overall"]["signals"], 2)
+        self.assertEqual(
+            [row["kind"] for row in report["by_kind"]], ["unknown"]
+        )
+        self.assertEqual(report["by_kind"][0]["flips"], 1)
+
+    def test_stability_counts_rows_even_without_bars(self):
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.8, kind="deep"),
+            _kind_record("2026-01-06", "A", "持有", 0.8, kind="deep"),
+            _kind_record("2026-01-05", "B", "卖出", 0.4, kind="fast"),
+        ]
+        payload = av.analyse(
+            signals,
+            lambda code: None,
+            horizons=(1,),
+            stability=True,
+        )
+        self.assertEqual(payload["rows"], 3)
+        self.assertEqual(payload["horizons"][0]["observations"], 0)
+        overall = payload["stability"]["overall"]
+        self.assertEqual(overall["signals"], payload["rows"])
+        self.assertEqual(overall["sequences"], 2)
+        self.assertEqual(overall["flips"], 1)
+        self.assertEqual(overall["runs"], 3)
+        self.assertEqual(overall["mean_run"], 1.0)
+        self.assertEqual(
+            [row["kind"] for row in payload["stability"]["by_kind"]],
+            ["deep", "fast"],
+        )
+
+    def test_stability_text_block_and_width(self):
+        days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+        frames = {"A": _series(days, [10.0, 11.0, 12.0])}
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.8, kind="deep"),
+            _kind_record("2026-01-06", "A", "卖出", 0.6, kind="deep"),
+        ]
+        payload = av.analyse(
+            signals,
+            lambda code: frames.get(code),
+            horizons=(1,),
+            stability=True,
+        )
+        lines = av.render_text(payload)
+        text = "\n".join(lines)
+        self.assertIn("动作稳定性（同一 code 按日排序）", text)
+        self.assertIn("全样本", text)
+        self.assertIn("deep", text)
+        self.assertIn("平均段长", text)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            av._emit(lines)
+        for line in out.getvalue().splitlines():
+            with self.subTest(line=line):
+                self.assertLessEqual(_display_width(line), av.LINE_WIDTH)
+
+    def test_stability_empty_input(self):
+        payload = av.analyse(
+            [], lambda code: None, horizons=(1,), stability=True
+        )
+        self.assertEqual(
+            payload["stability"],
+            {
+                "overall": {
+                    "signals": 0,
+                    "sequences": 0,
+                    "flips": 0,
+                    "runs": 0,
+                    "mean_run": None,
+                },
+                "by_kind": [],
+            },
+        )
+        empty = av._empty_payload(None, av.DEFAULT_BENCHMARK, stability=True)
+        self.assertEqual(list(empty), list(av.PAYLOAD_KEYS) + ["stability"])
+        self.assertEqual(empty["stability"], payload["stability"])
+
+    def test_stability_cli_json_both_flags(self):
+        days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+        signals = [
+            _kind_record("2026-01-05", "A", "买入", 0.8, kind="deep"),
+            _kind_record("2026-01-06", "A", "持有", 0.8, kind="deep"),
+            _kind_record("2026-01-05", "B", "卖出", 0.4, kind="fast"),
+        ]
+        frames = {
+            "A": _series(days, [10.0, 11.0, 12.0]),
+            "B": _series(days, [20.0, 19.0, 18.0]),
+        }
+        code, out, err = _run(
+            ["--json", "--horizons", "1", "--by-kind", "--stability"],
+            signals_loader=lambda since=None: signals,
+            series_for_factory=lambda: (lambda code: frames.get(code)),
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("基准 IDX000300 没有 K 线", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability"],
+        )
+        overall = payload["stability"]["overall"]
+        self.assertEqual(overall["signals"], payload["rows"])
+        self.assertEqual(overall["sequences"], 2)
+        self.assertEqual(overall["flips"], 1)
+        self.assertEqual(overall["runs"], 3)
+        self.assertEqual(
+            [row["kind"] for row in payload["stability"]["by_kind"]],
+            ["deep", "fast"],
+        )
+        deep = payload["stability"]["by_kind"][0]
+        self.assertEqual(deep["mean_run"], 1.0)
+        self.assertEqual(
+            [bucket["n"] for bucket in payload["kinds"]["buckets"]],
+            [2, 1, 0],
+        )
