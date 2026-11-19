@@ -68,11 +68,25 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   放在 ``--by-kind`` / ``--stability`` 之后，每行形如
   ``model  12 条 5 日 +1.02% 胜率 33.3%``（条 = 该 horizon 的有效观测数）。
 
+按动作过滤（``--action 买入|卖出|持有``，默认不过滤）：
+
+* 过滤发生在 ``analyse()`` **之前**：``load_signals`` 载入的行先过一遍
+  ``filter_by_action``，之后的主表、置信度分位、同日 IC、``--stability`` 与
+  ``--by-source`` 分组就自动只算这一个动作。
+* 这解决的口径问题：``rule_upgrade`` 只可能出现在「买入」（候选被
+  ``enforce_ceiling`` 从持有升上来），而 ``model`` 组里绝大多数是「持有」；
+  不过滤时直接比两组的均值，等于拿「持有 vs 买入」当「来源差异」，同义反复。
+* 文本输出只在标题行后补一句 ``动作：仅买入``；``--json`` 只在过滤时把
+  ``action`` 键追加到 payload **末尾**（排在 ``kinds`` / ``stability`` /
+  ``sources`` 之后），不传时输出与旧版逐字节一致。过滤后 0 行走既有的
+  「没有可分析的信号」路径，不新增特判。
+
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` 关闭时（默认）输出与旧版逐字节一致；打开时
 新增键 ``kinds`` / ``stability`` / ``sources`` **追加在既有键之后**（顺序固定
-为 ``kinds`` → ``stability`` → ``sources``），不改既有键序。
+为 ``kinds`` → ``stability`` → ``sources``），不改既有键序。``--action``
+同理只在过滤时把 ``action`` 追加在最后。
 """
 from __future__ import annotations
 
@@ -112,6 +126,8 @@ DEFAULT_HORIZONS = (5, 10, 20)
 DEFAULT_BARS_COLLECTION = "daily_bars_frozen"
 ACTION_ORDER = ("买入", "持有", "卖出")
 ACTION_ORDINAL = {"买入": 2, "持有": 1, "卖出": 0}
+# --action 的 choices：只公开中文动作（英文别名只在归一函数里认，不进 CLI）。
+ACTION_FILTER_CHOICES = ("买入", "卖出", "持有")
 MIN_CROSS_SECTION = 5
 
 # 分位边界：正好 0.50 / 0.60 / 0.70 归后一档（与 42.2 的 `q=` 链一致）。
@@ -134,6 +150,10 @@ PAYLOAD_KEYS = (
     "horizons",
     "error",
 )
+# --action：只有过滤时才追加这个键，且永远排在最后（kinds/stability/sources
+# 之后）；不传时 payload 的键序与旧版完全一致，默认输出逐字节不变。
+PAYLOAD_ACTION_KEY = "action"
+ACTION_FILTER_LINE = "动作：仅{}"
 SECTION_KEYS = ("horizon", "observations", "tiers", "excess", "ic", "buckets")
 TIER_KEYS = ("action", "ordinal", "n", "mean", "median", "win_rate")
 EXCESS_KEYS = ("available", "rows")
@@ -420,6 +440,29 @@ def normalise_signal(raw) -> dict | None:
         "confidence": confidence,
         "kind": normalise_kind(raw.get("analysis_kind")),
     }
+
+
+def filter_by_action(rows, action: str | None):
+    """只保留动作等于 ``action`` 的原始信号行；``action`` 为 ``None`` 原样返回。
+
+    这是 ``--action`` 的唯一过滤点，必须在 ``analyse()`` **之前**调用一次：
+    ``analyse`` 内部的主表、置信度分位、同日 IC、``--stability`` 与
+    ``--by-source`` 分组全都从这同一批行派生，所以只过滤这一次就自动同口径。
+
+    行里的动作用 ``canonical_action`` 归一（与 ``normalise_signal`` 同一口径），
+    所以 ``buy`` / ``BUY`` 这类别名也能命中；无法归一的行直接丢掉 —— 它们
+    本来也会被 ``normalise_signal`` 丢弃。``action`` 应是 ``买入`` / ``持有`` /
+    ``卖出`` 之一（CLI 由 ``choices`` 保证），给别的值只会得到空结果，不会
+    静默退化成「不过滤」。
+    """
+    if action is None:
+        return list(rows)
+    return [
+        row
+        for row in rows
+        if isinstance(row, Mapping)
+        and canonical_action(row.get("action")) == action
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +808,7 @@ def _empty_payload(
     by_kind: bool = False,
     stability: bool = False,
     by_source: bool = False,
+    action: str | None = None,
 ) -> dict:
     payload = {
         "mode": "real",
@@ -794,6 +838,8 @@ def _empty_payload(
             "inferred": False,
             "note": SOURCE_NOTE,
         }
+    if action:
+        payload[PAYLOAD_ACTION_KEY] = action
     return payload
 
 
@@ -1198,6 +1244,9 @@ def render_text(payload: dict) -> list[str]:
     if payload["first_day"] and payload["last_day"]:
         head += f"  {payload['first_day']} ~ {payload['last_day']}"
     lines = [head]
+    # --action 的提示紧跟标题行；不过滤时 payload 里没有这个键，输出不变。
+    if payload.get(PAYLOAD_ACTION_KEY):
+        lines.append(ACTION_FILTER_LINE.format(payload[PAYLOAD_ACTION_KEY]))
     lines.append(
         "基准 {}：{}".format(
             payload["benchmark"] or "-",
@@ -1316,6 +1365,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="只看该日期（含）之后的信号，YYYY-MM-DD",
     )
     parser.add_argument(
+        "--action",
+        choices=ACTION_FILTER_CHOICES,
+        default=None,
+        help=(
+            "只统计单一动作（买入/卖出/持有）：在进入 analyse 之前过滤，"
+            "主表 / 分位 / IC / 稳定性 / 来源分组全部只算这个动作；默认不过滤"
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -1378,6 +1436,7 @@ def main(
             by_kind=args.by_kind,
             stability=args.stability,
             by_source=args.by_source,
+            action=args.action,
         )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
@@ -1386,6 +1445,9 @@ def main(
             _emit(render_text(payload))
         return 0
 
+    # --action：只在这里过滤一次，analyse() 之后的所有统计自动同口径。
+    signals = filter_by_action(signals, args.action)
+
     if not signals:
         payload = _empty_payload(
             args.since,
@@ -1393,6 +1455,7 @@ def main(
             by_kind=args.by_kind,
             stability=args.stability,
             by_source=args.by_source,
+            action=args.action,
         )
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
@@ -1418,6 +1481,9 @@ def main(
         stability=args.stability,
         by_source=args.by_source,
     )
+    # --action 追加在 payload 末尾（kinds/stability/sources 之后），不传则不加键。
+    if args.action:
+        payload[PAYLOAD_ACTION_KEY] = args.action
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:

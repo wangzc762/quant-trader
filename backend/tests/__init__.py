@@ -52,6 +52,17 @@ os.environ.setdefault(
     "TARGET_RECORD_PATH",
     os.path.join(tempfile.gettempdir(), "quant-trader-test-runtime-target.json"))
 
+# 行情/台账 SQLite 库（`backend/storage.py` 的 DB_PATH）同样是 import 期常量。
+# 忘了打桩的用例 `from backend import storage` 后直接 `save_signal()` /
+# `get_conn()`，写的就是生产 data/quant.db —— 2026-11-19 在生产库里发现被测试
+# 顺手 ALTER 加出来的列，是同一类事故。本包 `__init__` 在 `unittest discover`
+# 导入第一个测试模块之前执行，那时 `backend.storage` 还没被导入，所以 DB_PATH
+# 从第一次 import 起就指向临时库，不需要 reload 也生效。少数用例自己
+# `patch.dict` + `importlib.reload(st)` 的照旧按自己的路径工作（优先级更高）。
+os.environ.setdefault(
+    "QUANT_DB_PATH",
+    os.path.join(tempfile.gettempdir(), "quant-trader-test.db"))
+
 
 def _noop_send(*_args, **_kwargs) -> bool:
     """替代真实发送：一律返回成功，不做任何网络动作。"""

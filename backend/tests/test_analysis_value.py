@@ -2000,3 +2000,242 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
         self.assertEqual(list(payload), list(av.PAYLOAD_KEYS) + ["sources"])
         self.assertEqual(payload["sources"]["buckets"], [])
         self.assertFalse(payload["sources"]["inferred"])
+
+
+# ---------------------------------------------------------------------------
+# --action：按动作过滤（在 analyse() 之前一次性过滤）
+# ---------------------------------------------------------------------------
+
+class AnalysisValueActionFilterTest(unittest.TestCase):
+    """``--action``：过滤点、文本/JSON 契约、``--by-source`` 口径。
+
+    这一组守的是「来源差异不能混进动作差异」：``rule_upgrade`` 天然只出现在
+    买入，而 ``model`` 组里大量是持有，不过滤时比较两组的均值其实是拿
+    「持有 vs 买入」冒充「来源差异」。
+    """
+
+    def series_for(self):
+        days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+        frames = {
+            "A": _series(days, [10.0, 11.0, 12.0]),
+            "B": _series(days, [20.0, 19.0, 18.0]),
+            "IDX000300": _series(days, [100.0, 101.0, 102.0]),
+        }
+        return lambda code: frames.get(code)
+
+    def signals(self):
+        """买入 1 条 + 持有 2 条（动作分布正是真库里的样子）。"""
+        return [
+            _record("2026-01-05", "A", "买入", 0.8),
+            _record("2026-01-05", "B", "持有", 0.55),
+            _record("2026-01-06", "B", "持有", 0.5),
+        ]
+
+    def run_cli(self, argv, signals=None):
+        return _run(
+            argv,
+            signals_loader=(
+                lambda since=None: self.signals() if signals is None else signals
+            ),
+            series_for_factory=lambda: self.series_for(),
+        )
+
+    def test_filter_by_action_keeps_only_matching_rows(self):
+        rows = self.signals()
+        self.assertEqual(av.filter_by_action(rows, None), rows)
+        self.assertEqual(len(av.filter_by_action(rows, "买入")), 1)
+        self.assertEqual(
+            [row["stock_code"] for row in av.filter_by_action(rows, "持有")],
+            ["B", "B"],
+        )
+        self.assertEqual(av.filter_by_action(rows, "卖出"), [])
+        # 行里的动作按 canonical_action 归一，英文别名也命中。
+        self.assertEqual(
+            len(av.filter_by_action([{"action": "BUY"}], "买入")), 1
+        )
+        # 归不出的动作在过滤阶段就丢掉（analyse 本来也会丢）。
+        self.assertEqual(av.filter_by_action([{"action": "加仓"}], "买入"), [])
+        self.assertEqual(av.filter_by_action([None, "x"], "买入"), [])
+
+    def test_cli_action_keeps_only_that_action(self):
+        code, out, err = self.run_cli(
+            ["--json", "--horizons", "1", "--action", "买入"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(payload["rows"], 1)
+        self.assertEqual(payload["days"], 1)
+        self.assertEqual(payload["first_day"], "2026-01-05")
+        self.assertEqual(payload["last_day"], "2026-01-05")
+        section = payload["horizons"][0]
+        self.assertEqual(section["observations"], 1)
+        tiers = {row["action"]: row for row in section["tiers"]}
+        self.assertEqual(tiers["买入"]["n"], 1)
+        self.assertEqual(tiers["买入"]["mean"], 10.0)
+        self.assertEqual(tiers["持有"]["n"], 0)
+        self.assertEqual(tiers["卖出"]["n"], 0)
+        self.assertEqual(sum(row["n"] for row in section["tiers"]), 1)
+
+    def test_filter_runs_before_analyse_for_stability_and_kinds(self):
+        code, out, err = self.run_cli(
+            [
+                "--json",
+                "--horizons",
+                "1",
+                "--stability",
+                "--by-kind",
+                "--action",
+                "持有",
+            ]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(payload["rows"], 2)
+        # 稳定性 / by-kind 都只看到过滤后的两行持有。
+        self.assertEqual(payload["stability"]["overall"]["signals"], 2)
+        self.assertEqual(
+            [bucket["n"] for bucket in payload["kinds"]["buckets"]], [0, 0, 2]
+        )
+
+    def test_invalid_action_returns_two_without_loading(self):
+        def loader(since=None):
+            raise AssertionError("loader should not be called")
+
+        for argv in (
+            ["--action", "加仓"],
+            ["--action", "buy"],
+            ["--action", ""],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = _run(argv, signals_loader=loader)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("--action", err)
+
+    def test_default_output_has_no_action_marker(self):
+        code, out, err = self.run_cli(["--horizons", "1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("动作：", out)
+        self.assertNotIn("action=", out)
+
+        code, out, err = self.run_cli(["--json", "--horizons", "1"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+        self.assertNotIn("action", payload)
+
+    def test_json_action_is_appended_last(self):
+        code, out, err = self.run_cli(
+            [
+                "--json",
+                "--horizons",
+                "1",
+                "--by-kind",
+                "--stability",
+                "--by-source",
+                "--action",
+                "买入",
+            ]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability", "sources", "action"],
+        )
+        self.assertEqual(list(payload)[-1], "action")
+        self.assertEqual(payload["action"], "买入")
+        # 旧键序没有被改动：horizons 仍在 error 之前。
+        self.assertLess(
+            list(payload).index("horizons"), list(payload).index("error")
+        )
+
+    def test_text_action_line_follows_title(self):
+        code, out, err = self.run_cli(["--horizons", "1", "--action", "持有"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("analysis_value"))
+        self.assertEqual(lines[1], "动作：仅持有")
+        self.assertIn("基准 IDX000300", lines[2])
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_by_source_counts_match_action_rows(self):
+        signals = [
+            _source_record("2026-01-05", "A", "买入", 0.8, source="model"),
+            _source_record(
+                "2026-01-06", "A", "买入", 0.7, source="rule_upgrade"
+            ),
+            _source_record("2026-01-05", "B", "持有", 0.5, source="model"),
+        ]
+        code, out, err = self.run_cli(
+            ["--json", "--horizons", "1", "--by-source", "--action", "买入"],
+            signals=signals,
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(payload["rows"], 2)
+        buckets = payload["sources"]["buckets"]
+        self.assertEqual(
+            [bucket["source"] for bucket in buckets], ["model", "rule_upgrade"]
+        )
+        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1])
+        # 来源行数之和 == 买入信号数（这正是这轮要解决的口径问题）。
+        self.assertEqual(
+            sum(bucket["n"] for bucket in buckets), payload["rows"]
+        )
+        # 同一批信号不过滤时是 3 行，持有会被混进 model 组。
+        unfiltered = av.analyse(
+            signals, self.series_for(), horizons=(1,), by_source=True
+        )
+        self.assertEqual(unfiltered["rows"], 3)
+        self.assertEqual(
+            [bucket["n"] for bucket in unfiltered["sources"]["buckets"]],
+            [2, 1],
+        )
+
+    def test_filter_to_zero_rows_uses_existing_empty_path(self):
+        code, out, err = self.run_cli(["--horizons", "1", "--action", "卖出"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("动作：仅卖出", out)
+        self.assertIn("没有可分析的信号", out)
+
+        code, out, err = self.run_cli(
+            ["--json", "--horizons", "1", "--by-source", "--action", "卖出"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("没有可分析的信号", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(
+            list(payload), list(av.PAYLOAD_KEYS) + ["sources", "action"]
+        )
+        self.assertEqual(payload["rows"], 0)
+        self.assertEqual(payload["horizons"], [])
+        self.assertEqual(payload["action"], "卖出")
+
+    def test_empty_payload_action_is_optional_and_last(self):
+        self.assertEqual(
+            list(av._empty_payload(None, av.DEFAULT_BENCHMARK)),
+            list(av.PAYLOAD_KEYS),
+        )
+        self.assertEqual(
+            list(av._empty_payload(None, av.DEFAULT_BENCHMARK, action="买入")),
+            list(av.PAYLOAD_KEYS) + ["action"],
+        )
+        self.assertEqual(
+            list(
+                av._empty_payload(
+                    None,
+                    av.DEFAULT_BENCHMARK,
+                    by_kind=True,
+                    stability=True,
+                    by_source=True,
+                    action="买入",
+                )
+            ),
+            list(av.PAYLOAD_KEYS) + ["kinds", "stability", "sources", "action"],
+        )
