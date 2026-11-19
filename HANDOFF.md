@@ -4695,3 +4695,27 @@ docker exec -w /app quant-scheduler python -m backend.scripts.analysis_value --h
 2. `backend/scripts` 仍不在 `runtime_build.DEFAULT_TRACKED` 里 —— 改脚本不触发
    「需要重启」，这是已知盲区；
 3. 分数 IC 的按类型拆分样本仍不足（stock 97 行、非 sector 7 天）。
+
+## §110 · 分析侧的两处「看不见」补上了（2026-11-19 第 38 轮）
+
+### 110.1 一句话
+`--by-context` 现在会报两臂构成（可买比例/类型/分数），`runtime_build` 也会跟踪被
+`job_defs` 惰性 import 的三个脚本 —— 改脚本不重启这件事，从此会被 `restart_check` 点名。
+
+### 110.2 为什么是这两件
+上一轮把 `split` 的平衡性量了一遍：类型与分数平衡，但**可买比例差 7.5pp**（52.7% vs 45.2%）。
+这个差在随机波动内，但它足以让「两臂买入数量」的对比失真。同时发现
+`DEFAULT_TRACKED` 覆盖不到 `backend/scripts`，而调度器确实会惰性 import 其中三个脚本。
+
+### 110.3 改动
+- `backend/scripts/analysis_value.py`：`--by-context` 双门控（两臂都有数据）追加
+  `两臂构成` 段与 JSON `composition`；`load_signals` 增读 `candidate_price`。
+- `backend/engine/runtime_build.py`：`DEFAULT_TRACKED` 增加三条脚本路径并说明为何逐个点名。
+- `backend/tests/test_runtime_build.py`：新增 `RuntimeBuildTrackedScriptsTest`（5 例），
+  直接扫 `job_defs.py` 源码做守卫；`backend/tests/test_analysis_value.py` 增 11 例。
+
+### 110.4 验收
+`11/11` 真机检查通过；容器全量 `7961 OK (skipped=32) rc=0`；生产 18:25:06 重启、18 个任务。
+
+### 110.5 下一步
+等明天 08:52 的四字段同日兑现，再谈 A/B；构成段的可买比例差 >10pp 时要先控制再比较。

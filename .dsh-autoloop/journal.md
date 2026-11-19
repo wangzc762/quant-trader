@@ -16274,3 +16274,43 @@ crc32(code) % 2 == 0 → 给档位：688411 601398 159915 512040 515300   （5 �
 4. `runtime_build.DEFAULT_TRACKED` 新增的路径都在仓库里存在，且 `restart_check` 对
    「只改 `backend/scripts/audit_production.py`」报「需要重启」；
 5. 容器全量 ≥7948 且 0 失败。
+
+### 第 38 轮 · optimize（2026-11 迭代）
+
+#### 38.1 做了什么
+
+| 改动 | 文件 | 为什么 |
+|---|---|---|
+| `--by-context` 增加「两臂构成」段 | `backend/scripts/analysis_value.py` | 上一轮量出两臂可买比例 52.7% vs 45.2%，需要每次看结果时顺手复核分组 |
+| 惰性脚本纳入重启检测 | `backend/engine/runtime_build.py` + 新守卫测试 | 上一轮改 `audit_production.py` 后进程不重启也无提示，靠手工发现 |
+
+`DEFAULT_TRACKED` 现在是显式元组，逐个点名 `job_defs` 函数内惰性 import 的三个脚本：
+`audit_production.py`、`news_quality_report.py`、`shadow_benchmark.py`。整目录没有纳入 —— 那会把
+「没有任何任务 import 的脚本」也算进来，改了并不需要重启。
+
+守卫测试 `RuntimeBuildTrackedScriptsTest` 扫描真实 `backend/job_defs.py` 的 import 语句，
+断言每个被惰性 import 的脚本都在 tracked 里。以后 `job_defs` 接入新脚本忘了登记，会立刻红。
+
+#### 38.2 真机验收（`r38_verify.py`，容器内）11/11 PASS
+
+- tracked 覆盖三个脚本、且没有整目录；
+- `build_status()` 的 `files` 里能看到 `backend/scripts/audit_production.py`；
+- **重启检测真的生效了**：部署后 `restart_check` 报
+  `进程 启动于 2026-11-19T17:48:09｜代码最新改动 2026-11-19T18:16:49（backend/engine/runtime_build.py）｜需要重启`。
+  注意它报的是 `runtime_build.py` 本身 —— 这个文件本来就在 tracked 里；新脚本路径的可探测性由
+  `files` 键覆盖验证。
+- 构成段在临时库（`给了 3 行｜可买 66.7%｜类型 etf_sector 67% stock 33%｜分数 0.640`、
+  `没给 2 行｜可买 50.0%｜类型 etf_sector 50% stock 50%｜分数 0.640`）正确出现；
+  生产库因 546 行 `market_context` 全 NULL（单臂）**不出现**，与原收益行共存无碍。
+
+#### 38.3 部署
+
+`docker restart` → 进程 `2026-11-19T18:25:06`、`任务数=18`、`结论：无需重启`。
+容器全量 `Ran 7961 tests in 221.752s / OK (skipped=32) / rc=0`。
+
+#### 38.4 下一轮
+
+1. 明天 08:52 之后第一次能同时看到：`market_context` 有值、`analysis_kind` 有值、
+   `decision_source` 有值、`raw_action` 有值 —— 四件事同一天兑现；
+2. `--by-context` 届时第一次出现两臂收益（现在是 0 观测），那时才谈「给档位有没有用」；
+3. 「两臂构成」的可买比例差若超过 10pp，应先控制再比较收益。
