@@ -31,6 +31,7 @@ EXPECTED_PAIR_KEYS = (
 EXPECTED_SUMMARY_KEYS = [
     "pairs", "with_both", "agree_action", "agree_raw_action",
     "agreement_rate", "mean_delta_confidence", "matrix", "codes",
+    "agreement_ci", "action_confusion",
 ]
 
 SIDE_KEYS = ("action", "confidence", "raw_action", "raw_confidence", "error")
@@ -403,7 +404,7 @@ class PairCompareFormatTableTest(unittest.TestCase):
     def test_mean_delta_uses_sign(self):
         lines = pc.format_table(self.summary)
         # delta = -0.08（0.62-0.70）与 -0.07（0.51-0.58）→ 均值 -0.0750
-        self.assertIn("-0.0750", lines[2])
+        self.assertIn("-0.0750", lines[4])
 
     def test_empty_summary_still_prints_all_lines(self):
         lines = pc.format_table(pc.summarize([]))
@@ -423,7 +424,7 @@ class PairCompareFormatTableTest(unittest.TestCase):
             pc.pair_record("600519", "2026-11-20", _side("卖出"), _side("持有")),
             pc.pair_record("600519", "2026-11-20", _side("持有"), _side("持有")),
         ]
-        line = pc.format_table(pc.summarize(pairs))[3]
+        line = pc.format_table(pc.summarize(pairs))[5]
         self.assertEqual(line.count("->"), 3, line)
         self.assertIn("等 2 种", line, "5 种组合只列 3 种，剩下 2 种要折起来")
         self.assertLessEqual(_width(line), 100)

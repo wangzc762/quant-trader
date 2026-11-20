@@ -24,10 +24,21 @@ analyst / deep_budget / pair_compare 都在函数体内用 importlib 加载，�
     python -m backend.scripts.deep_paired --codes 688772,688518 --dry-run
     python -m backend.scripts.deep_paired --codes 688772 --day 2026-11-20
     python -m backend.scripts.deep_paired --codes 688772 --json
+    python -m backend.scripts.deep_paired --codes 688772,688518 --plan
+    python -m backend.scripts.deep_paired --codes 688772,688518 --loop 3
+
+批量（``--loop``）与计划（``--plan``）
+-------------------------------------
+深度一次约 11 分钟，所以攒样本得靠批量跑：``--loop N`` 顺序跑 N 只，**每只之前
+都重新读一遍预算**（一次跑完再算已经太晚），余量不足就停下并报「已跑几只、还差
+几只」，退出码 3。已经写在 ``--out`` 里的代码按 ``code`` 字段跳过，因此同一批
+命令重跑是幂等的，不会产生重复配对。每只跑完立刻 append + flush，中途崩了也不
+丢已经花掉的钱。``--plan`` 只回答「今天余量还能跑几次」，零模型调用、零写盘。
 
 退出码
 ------
-0 正常；1 内部分依赖缺失或运行中断；2 参数错误；3 预算不足。
+0 正常；1 内部分依赖缺失、运行中断或（``--loop`` 下）有单只失败；
+2 参数错误；3 预算不足（``--loop`` 下可能已跑了几只才停）。
 """
 
 from __future__ import annotations
@@ -61,6 +72,11 @@ EXIT_BUDGET = 3
 
 BUDGET_DENY_FMT = "预算不允许深度分析：{}"
 BUDGET_HEADROOM_FMT = "预算按单次预留算已不够再跑一次（今日余量 {} 次，单次预留 {} token）：今天不再发起深度分析"
+PLAN_TODAY_FMT = "今天还能跑 {} 次（今日余量 {} 次，单次预留 {} token）"
+SKIP_DONE_FMT = "跳过已配对：{}"
+LOOP_CAP_FMT = "按 --loop {} 只执行，另有 {} 只本轮不跑"
+LOOP_STOP_FMT = "预算不足提前停止：已跑 {} 只，还差 {} 只"
+LOOP_DRY_FMT = "批量模式（loop）：最多跑 {} 只，已配对跳过 {} 只"
 
 
 class MissingDependency(Exception):
@@ -107,6 +123,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=DEFAULT_MAX_CODES,
         help="最多跑几只，默认 {}".format(DEFAULT_MAX_CODES),
+    )
+    # default=None 是「没有显式给 --loop」的哨兵：只有显式给了才走新批量路径，
+    # 不带时默认行为与旧版逐字节一致（连 --loop 1 也不等于旧路径：批量会跳过
+    # 已配对的代码，旧路径不会）。
+    parser.add_argument(
+        "--loop",
+        type=_positive_int,
+        default=None,
+        help="顺序跑 N 只（默认 1，即不带时只跑一只）：每只之前重算预算，已配对跳过",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="只打印「今天余量还能跑几次」，不调模型、不写文件",
     )
     parser.add_argument(
         "--dry-run",
@@ -232,6 +262,48 @@ def _plan_values(budget, spend, limits):
     return reserve, runs_left
 
 
+def _budget_gate(budget, snapshot=None):
+    """跑**一只之前**过一遍预算闸；返回 ``(limits, spend, decision, reserve,
+    runs_left, reason)``，``reason is None`` 表示可以跑。
+
+    ``--loop`` 每一轮都必须重新调用本函数：一次跑完再算已经太晚，第 4 只就会
+    撞日限额。判定顺序与 ``main`` 原来的内联写法逐字一致（先 ``allow``、再按
+    单次预留算余量），两条停跑文案沿用既有常量，所以默认路径的输出不变。
+
+    ``snapshot`` 可以传 ``main`` 开头已经读过的 ``(limits, spend, decision)``，
+    免得默认路径为了复用这里再读一次库（``spend_today`` 是真实查询）。
+    """
+    if snapshot is None:
+        limits, spend, decision = _budget_snapshot(budget)
+    else:
+        limits, spend, decision = snapshot
+    if not decision.get("allow"):
+        reason = BUDGET_DENY_FMT.format(decision.get("reason") or "unknown")
+        return limits, spend, decision, None, None, reason
+    reserve, runs_left = _plan_values(budget, spend, limits)
+    if runs_left is not None and runs_left < 1:
+        reason = BUDGET_HEADROOM_FMT.format(runs_left, reserve)
+        return limits, spend, decision, reserve, runs_left, reason
+    return limits, spend, decision, reserve, runs_left, None
+
+
+def _plan_info(runs_left, reserve) -> dict:
+    """``--plan`` 的机器可读部分：今天还能跑几次、按什么预留算出来的。"""
+    return {"runs": runs_left, "runs_left": runs_left, "reserve": reserve}
+
+
+def _plan_text(plan) -> str:
+    """把 :func:`_plan_info` 压成一行；算不出的值显示 n/a，绝不抛。"""
+    runs = plan.get("runs")
+    left = plan.get("runs_left")
+    reserve = plan.get("reserve")
+    return PLAN_TODAY_FMT.format(
+        "n/a" if runs is None else runs,
+        "n/a" if left is None else left,
+        "n/a" if reserve is None else reserve,
+    )
+
+
 def _print_plan(
     codes,
     day,
@@ -242,6 +314,7 @@ def _print_plan(
     runs_left,
     out,
     as_json,
+    plan=None,
 ) -> None:
     out_text = str(out)
     if as_json:
@@ -260,6 +333,9 @@ def _print_plan(
             "runs_left": runs_left,
             "out": out_text,
         }
+        # --plan 时把「今天还能跑几次」放到最后一个键，既有键一个都不动。
+        if plan is not None:
+            payload["plan"] = dict(plan)
         print(json.dumps(payload, ensure_ascii=False, default=str))
         return
 
@@ -371,6 +447,129 @@ def _print_summary(pair_compare, summary, as_json: bool) -> int:
     return EXIT_OK
 
 
+def _read_done_codes(path) -> set:
+    """读出 JSONL 里已经配对过的 ``code``（``--loop`` 幂等跳过用）。
+
+    文件不存在、读不动、编码坏了都当「没有历史」—— 这只会让工具多跑一只，
+    不会让它写坏文件；单行不是 JSON 或不是对象则跳过，不因为一行脏数据停摆。
+    """
+    done: set = set()
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return done
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        code = record.get("code")
+        if isinstance(code, str) and code:
+            done.add(code)
+    return done
+
+
+def _record_error(record) -> bool:
+    """这一只是不是「失败」：快速/深度任一侧报错，或配对记录本身失败。"""
+    return any(record.get(key) for key in ("fast_error", "deep_error", "pair_error"))
+
+
+def _run_loop(args, codes, day, budget) -> int:
+    """``--loop``：顺序跑最多 N 只，返回退出码。
+
+    契约：
+    * 每只之前重新 :func:`_budget_gate`，余量不足就停（rc=3，报已跑/还差几只）；
+    * ``--out`` 里已有的 ``code`` 跳过，stderr 一行一只（幂等，不产生重复配对）；
+    * 单只失败记录后继续，最后有失败则 rc=1；
+    * 每只跑完立刻 append + flush；一只都没跑起来就不建输出文件。
+    """
+    try:
+        pair_compare = _load_module(PAIR_COMPARE_MODULE, PAIR_COMPARE_FILE)
+        analyst = _load_module(ANALYST_MODULE, ANALYST_FILE)
+    except MissingDependency as exc:
+        _err(str(exc))
+        return EXIT_MISSING
+
+    done = _read_done_codes(args.out)
+    skipped = [code for code in codes if code in done]
+    for code in skipped:
+        _err(SKIP_DONE_FMT.format(code))
+    pending = [code for code in codes if code not in done]
+    target = pending[: args.loop]
+    if len(pending) > len(target):
+        _err(LOOP_CAP_FMT.format(args.loop, len(pending) - len(target)))
+
+    out_path = Path(args.out)
+    handle = None
+    records: list[dict] = []
+    failures: list[str] = []
+    stopped = False
+    try:
+        for code in target:
+            try:
+                _, _, _, _, _, blocked = _budget_gate(budget)
+            except Exception as exc:  # noqa: BLE001 - 预算读不出来不能硬跑
+                _err("读取预算失败：{}".format(_short_error(exc)))
+                return EXIT_MISSING
+            if blocked is not None:
+                _err(blocked)
+                stopped = True
+                break
+            if handle is None:
+                try:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    handle = out_path.open("a", encoding="utf-8", newline="\n")
+                except OSError as exc:
+                    _err(
+                        "无法写入输出文件 {}：{}".format(
+                            out_path, _short_error(exc)
+                        )
+                    )
+                    return EXIT_MISSING
+            record = _analyze_one(code, day, analyst, pair_compare)
+            _write_record(handle, record)
+            records.append(record)
+            if _record_error(record):
+                failures.append(code)
+    except Exception as exc:  # noqa: BLE001 - 写盘等意外统一 rc=1
+        _err("运行中断：{}".format(_short_error(exc)))
+        return EXIT_MISSING
+    finally:
+        if handle is not None:
+            handle.close()
+
+    if stopped:
+        _err(LOOP_STOP_FMT.format(len(records), len(target) - len(records)))
+
+    try:
+        summary = pair_compare.summarize(records)
+    except Exception as exc:  # noqa: BLE001 - 记录已落盘，汇总失败单独报
+        _err("汇总失败：{}".format(_short_error(exc)))
+        return EXIT_BUDGET if stopped else EXIT_MISSING
+
+    rc = EXIT_OK
+    if args.json:
+        payload = {
+            "day": day,
+            "codes": codes,
+            "records": records,
+            "summary": summary,
+        }
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+    else:
+        rc = _print_summary(pair_compare, summary, False)
+    if failures:
+        rc = EXIT_MISSING
+    if stopped:
+        rc = EXIT_BUDGET
+    return rc
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     try:
@@ -400,7 +599,49 @@ def main(argv=None) -> int:
         _err("读取预算失败：{}".format(_short_error(exc)))
         return EXIT_MISSING
 
+    if args.plan:
+        # 只算今天余量：不加载 analyst/pair_compare，一个模型都不调，也不建输出文件。
+        reserve, runs_left = _plan_values(budget, spend, limits)
+        plan = _plan_info(runs_left, reserve)
+        if args.json:
+            _print_plan(
+                codes,
+                day,
+                limits,
+                spend,
+                decision,
+                reserve,
+                runs_left,
+                args.out,
+                True,
+                plan=plan,
+            )
+        else:
+            _print_line(_plan_text(plan))
+        return EXIT_OK
+
     if args.dry_run:
+        if args.loop is not None:
+            # 组合 --loop：只打印「将要跑哪些代码」，读 --out 算跳过但不写盘。
+            done = _read_done_codes(args.out)
+            pending = [code for code in codes if code not in done]
+            reserve, runs_left = _plan_values(budget, spend, limits)
+            if not args.json:
+                _print_line(
+                    LOOP_DRY_FMT.format(args.loop, len(codes) - len(pending))
+                )
+            _print_plan(
+                pending[: args.loop],
+                day,
+                limits,
+                spend,
+                decision,
+                reserve,
+                runs_left,
+                args.out,
+                args.json,
+            )
+            return EXIT_OK
         reserve, runs_left = _plan_values(budget, spend, limits)
         _print_plan(
             codes,
@@ -415,13 +656,14 @@ def main(argv=None) -> int:
         )
         return EXIT_OK
 
-    if not decision.get("allow"):
-        _err(BUDGET_DENY_FMT.format(decision.get("reason") or "unknown"))
-        return EXIT_BUDGET
+    if args.loop is not None:
+        return _run_loop(args, codes, day, budget)
 
-    reserve, runs_left = _plan_values(budget, spend, limits)
-    if runs_left is not None and runs_left < 1:
-        _err(BUDGET_HEADROOM_FMT.format(runs_left, reserve))
+    # 默认路径的预算闸：复用同一套判定（不另写一份），并把 main 开头读到的
+    # 快照传进去，避免为了复用再查一次 spend_today。
+    _, _, _, _, _, blocked = _budget_gate(budget, (limits, spend, decision))
+    if blocked is not None:
+        _err(blocked)
         return EXIT_BUDGET
 
     try:
