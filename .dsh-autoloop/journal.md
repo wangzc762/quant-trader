@@ -17887,3 +17887,84 @@ staged 的文件一起提交了。发现后立即 `--amend` 把标题改成覆�
 
 代价也要说清楚：**这段时间深析一次都没跑**，所以「深析值不值」这个问题的
 样本仍然是 0。省钱与取证在这一点上是冲突的，这个矛盾要留给用户拍板。
+
+## 第 12 轮 · test（2026-11-20 下午）：restart_check 漏掉了 backend/research
+
+### 一、开场就抓到问题
+
+按惯例先跑部署检查：
+
+```
+进程：PID 1 启动于 2026-11-20T12:52:38
+代码：最新改动 2026-11-20T12:44:43（backend/engine/analyst.py）
+结论：无需重启（进程已包含最新代码）   rc=0
+```
+
+但 `backend/research/weekly_report.py` 明明在 13:2x 改过（这一轮的功能就在那儿）。
+「最新改动」是 12:44 —— 意味着**这个文件根本没被扫描**。
+
+根因：`backend/engine/runtime_build.py` 的
+
+```python
+DEFAULT_TRACKED = (
+    "backend/scheduler.py",
+    "backend/job_defs.py",
+    "backend/scripts/audit_production.py",   # 上一轮补的三个惰性脚本
+    "backend/scripts/news_quality_report.py",
+    "backend/scripts/shadow_benchmark.py",
+    "backend/engine",
+)
+```
+
+`backend/research` 不在里面。而 `job_defs._job_weekly_report` 是**函数体内惰性
+import** `from backend.research import weekly_report as wr`，进程不会因为文件变了
+就重新加载 —— 结论：**周六 09:00 的周报会继续跑旧代码，新加的「机会成本」节不会出现**，
+而 `restart_check` 会一直说「无需重启」。
+
+这和上一轮 `backend/scripts` 是同一个坑，只是换了个包。
+
+### 二、修法与守卫
+
+1. `DEFAULT_TRACKED` 加入 `backend/research/weekly_report.py`；
+2. 加守卫 `RuntimeBuildTrackedResearchTest`（3 例）：扫真实 `job_defs.py` 的
+   `from backend.research…`，逐个要求登记在 `DEFAULT_TRACKED` 里；
+3. **守卫第一次跑就抓到 4 个漏网的**：
+
+```
+job_defs 惰性 import 了但 DEFAULT_TRACKED 没登记：
+['backtest', 'resources', 'store', 'strategy_version']
+```
+
+（`nightly_backtest` 任务用的那一套 —— 虽然该任务当前是暂停状态，但暂停不等于
+永远不会被打开。）补齐后 `test_runtime_build` 38 例 OK。
+
+### 三、修完的现场验证
+
+```
+进程：PID 1 启动于 2026-11-20T12:52:38
+代码：最新改动 2026-11-20T13:35:52（backend/engine/runtime_build.py）
+结论：需要重启 quant-scheduler（2 个文件在进程启动后被修改）  rc=3
+```
+
+`docker restart` 之后：
+
+```
+进程：PID 1 启动于 2026-11-20T13:36:06
+结论：无需重启（进程已包含最新代码）  rc=0
+```
+
+—— 放宽跟踪面之后，检测器第一次就正确报出了「周报文件过期」。
+
+### 四、容器全量
+
+`Ran 8402 tests in 222.655s / OK (skipped=44) / rc=0`（8399 + 3 个新守卫用例）。
+
+### 五、这一轮的教训
+
+**「无需重启」本身也要能被检验。** 之前七次都是「检查器报了要重启，我忘了重启」；
+这一次是反面：检查器看不见那个文件，于是它一直说没问题。
+两次的根因其实是同一个 —— `DEFAULT_TRACKED` 是**手写清单**，漏一个就静默失效。
+现在两份清单（scripts 与 research）都有扫描源码的守卫，下一次加新包时会被逼着登记。
+
+下一轮优先级不变：①查冻结快照被写入（指数到 11-19、个股停在 11-05）；
+②明天 08:52 的真实读数（深析随机分配 / 空转行 / deep-fast 分布）。

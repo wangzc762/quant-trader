@@ -4895,3 +4895,17 @@ docker exec -w /app quant-scheduler python -m backend.scripts.analysis_value --h
 1. 查「冻结快照被写入」：指数被更新到 11-19，个股停在 11-05；
 2. 深析 0 样本的窘境要拍板（省钱 vs 取证）；
 3. 机会成本读数要等两三周才有判断力。
+
+### 114.7 补记：`backend/research` 的改动此前不被 `restart_check` 发现
+
+周报加了「机会成本」节之后，`restart_check` 仍报「无需重启」——
+因为 `DEFAULT_TRACKED` 只覆盖 `scheduler.py` / `job_defs.py` / 三个脚本 / `engine` 目录，
+不含 `backend/research`。而周报模块是惰性 import 的，**周六 09:00 会继续跑旧代码**。
+
+修法：把 `backend/research` 里被任务惰性 import 的五个模块逐个点名
+（`weekly_report` / `backtest` / `resources` / `store` / `strategy_version`），
+并加守卫测试扫 `job_defs.py` 的真实 import 语句 —— 守卫第一次跑就发现后四个是漏登记的。
+
+启发式规则：**`DEFAULT_TRACKED` 里出现过的包，就再也不会被漏掉；
+没出现过的包，一个都不在保护范围。** 所以每新增一个「任务函数体内 import 的包」，
+都要同时补一条源码扫描守卫。
