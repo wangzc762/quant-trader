@@ -18693,3 +18693,60 @@ python -m unittest backend.tests.test_analysis_value     → Ran 263 tests / OK 
 
 **结论**：两个功能都按设计工作。`--include-legacy` 的真实删除仍未执行
 （1,402,457 份，不可逆），命令见 HANDOFF §115.5，等用户点头。
+
+### 第 28 轮 · analyze（深析与快速从未在同一候选上对照过）
+
+**只读读数（容器、生产库、2026-11-20 17:10）**
+
+```
+limits      {'token_limit': 600000, 'call_limit': 0}
+spend_today {'tokens': 0, 'calls': 0, 'failed': 0, ...}
+allow       {'allow': True, 'reason': None, 'tokens_left': 600000}
+reserve(p90) 597090      runs_left 1      今日成本 0.06 元
+今日 kind 分布  fast 15 / 其余 0
+历史 analysis_kind='deep' 的行数：0
+历史 reasoning 含 '[深度分析]' 的行数：0
+```
+
+也就是说：**深析这条路一次都没在信号表里留下过记录**。上一轮的随机名额分配、
+再上一轮的自适应预留，都对准了一条至今没有一次真实执行的路径。
+
+原因不是配置，是闸门：`deep_skip_when_no_executable` 在防御档没有可执行候选时
+整批降级为快速分析，而防御档已经连续 61 天。所以「深析值不值 1.4 元/次」这个问题，
+按现在的调度方式永远不会有样本。
+
+**这轮要回答的问题**（不需要等收益数据，当天就能读出）：
+
+> 同一个候选、同一天，深度分析给出的动作与置信度，和快速分析一致吗？
+
+一致率、分歧方向、以及分歧时的置信度差，都可以在 1–2 次配对里读出来。它不能证明
+深析更准，但能回答「这套钱花出去，模型到底会不会说出不同的话」—— 如果一致率接近
+100%，那 1.4 元/次基本是白花；如果不一致，才有必要设计收益口径的比较。
+
+**预算账**：今天 `allow=True`、`runs_left=1`、reserve 597,090、限额 600,000 ——
+刚好够一次。按历史实测（699 秒 / 128,684 token ≈ 1.38 元）估算，一次配对跑
+约 11–12 分钟、1.4 元。
+
+**并行拆分（下一相位，两个 worker 文件互斥）**
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `pair-engine` | 新建 `backend/engine/pair_compare.py` + `backend/tests/test_pair_compare.py` | 纯函数：`pair_record(code, day, fast, deep)` 归一化两条 Signal 成一条记录（动作、置信度、原判、是否一致、Δ置信度、耗时）；`summarize(pairs)` 给一致率、混淆矩阵、平均 \|Δconf\|；`format_table`。零依赖、不读库 |
+| `deep-paired-cli` | 新建 `backend/scripts/deep_paired.py` + `backend/tests/test_deep_paired.py` | CLI：`--codes`、`--day`、`--out jsonl`、`--max-codes 3`、`--dry-run`；先查 `deep_budget.allow()`，不允许 → rc=3 不动；**只测量不落 signals**；逐码调 `analyze_stock_fast` 与 `analyze_stock`，写记录 |
+
+我负责：串行集成、真机跑一次配对（2 个代码）、journal/HANDOFF、容器全量。
+
+**预登记**
+
+1. `--dry-run` 不调用任何模型（用 mock 断言两个函数零调用）；
+2. 预算不允许时 rc=3 且同样零调用；
+3. `pair_record` 对 `None` / 异常对象 / 缺字段都不抛，一致率按「双方都有 action」计；
+4. 真机配对结果写进 journal，**不写 signals 表**（跑前跑后 546 行不变）；
+5. 容器 ≥8564 且 0 失败。
+
+**如果一致率很高**（比如 ≥80%）：结论是深析在当前候选池上没有增量信息，后续应把
+精力放回选股/暴露，而不是优化深析 prompt。
+**如果分歧多**：下一步再设计「分歧样本的收益对照」，那时才需要 20+ 个样本。
+
+**不做**：不改调度、不改 prompt、不打开 `deep_skip_when_no_executable`（那会让
+深析在没有可执行候选的日子照跑，把成本又拉回 8–12 元/天）。
