@@ -34,6 +34,14 @@ logger = logging.getLogger(__name__)
 # 实验时先 `daily_bars` → `daily_bars_frozen` 服务端复制一次，再用
 # `QUANT_BARS_COLLECTION=daily_bars_frozen` 跑批，读数才可横比。
 COLL = os.environ.get("QUANT_BARS_COLLECTION") or "daily_bars"
+# 实验快照默认拒写（2026-11-20 实测）：`COLL` 是**导入期**常量，回测引擎补数据时
+# 照样会调 `save_bars()`，它根本不知道自己写的是哪份集合 —— 于是
+# `QUANT_BARS_COLLECTION=daily_bars_frozen` 的跑批把线上行情写进了冻结快照。
+# 实测 `daily_bars_frozen` 里已经有 790 份 `date > 2026-11-06` 的行、涉及
+# 195 个代码，「同一份数据跑两遍」的横比前提就此失效。快照要写必须显式开门。
+LIVE_COLLECTION = "daily_bars"
+ALLOW_SNAPSHOT_WRITE_ENV = "QUANT_BARS_ALLOW_SNAPSHOT_WRITE"
+_write_warned = False
 _COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
 _index_ready = False
 
@@ -168,8 +176,36 @@ def _row_changed(old: dict | None, doc: dict) -> bool:
     return False
 
 
+def write_allowed() -> bool:
+    """当前集合是否允许写入：线上集合恒放行，其它集合默认拒写。
+
+    只对线上集合放行，是因为 `COLL` 在导入期就定死了：一次
+    `QUANT_BARS_COLLECTION=daily_bars_frozen` 的跑批里，进程内再也没有别的
+    信号能说明「这是快照」，`save_bars()` 会照常把行情源刚拉的线上数据写进去
+    （实测污染 790 行 / 195 个代码）。所以非线上集合先在这里被拦下，真需要
+    往里写（例如手工重建快照）就显式设 `QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1`。
+
+    环境变量在**调用时**读，不缓存成模块常量：否则同一进程里先跑只读实验、
+    再显式开闸补数据就做不到。告警只打一次，免得回测每写一只标的刷一行。
+    """
+    if COLL == LIVE_COLLECTION:
+        return True                     # 线上集合：连环境变量都不看
+    value = os.environ.get(ALLOW_SNAPSHOT_WRITE_ENV)
+    if value is not None and value.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    global _write_warned
+    if not _write_warned:
+        _write_warned = True
+        logger.warning(
+            "当前集合 %s 不是线上集合 %s，已拒写（实验快照应保持冻结）；"
+            "如确需写入设 %s=1", COLL, LIVE_COLLECTION, ALLOW_SNAPSHOT_WRITE_ENV)
+    return False
+
+
 def save_bars(code: str, df, src: str = "em") -> int:
     """把 DataFrame 落库（按 code_date upsert，重复写不会产生冗余）。
+
+    非线上集合（实验快照）默认整批拒写并返回 0，见 `write_allowed()`。
 
     src 记录数据来源（em=东财 / bs=BaoStock）。两家的前复权基准不一样，
     混在一条序列里会留下价格接缝，所以必须存下来以便区分。
@@ -184,6 +220,10 @@ def save_bars(code: str, df, src: str = "em") -> int:
     数值相同，也会因为 `partial` 从 True 翻成 False 而被重写。
     """
     if df is None or len(df) == 0 or "date" not in df.columns:
+        return 0
+    # 闸门放在早退检查之后、_coll() 之前：空写入依旧静默返回 0（不告警），
+    # 被拦时连库都不碰 —— 不建索引、不读已有行、不 upsert。
+    if not write_allowed():
         return 0
     c = _coll()
     if c is None:
