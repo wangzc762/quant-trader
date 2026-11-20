@@ -17413,3 +17413,82 @@ commits 里集体变成 `unknown` —— 没有任何报错、没有任何日志
 `--bench pool` 本身工作正常（`配平：22/49`、`买入 n=18 均值 +1.41%`），
 但当分组维度集体退化成 `unknown` 时，池内基准也救不回来 —— 数据口径的问题必须在
 口径层解决，换基准只能换掉分母，换不掉分组。
+
+## 第 5 轮 · optimize（2026-11-20 中午）：`--by-source` 改成逐行推断
+
+### 一、改了什么
+
+`backend/scripts/analysis_value.py`：
+
+- 新增 `source_needs_inference(row)`：**缺字段 / NULL / 空串或纯空白** → 需要推断；
+  **非空但认不出**（`加仓` / `manual` / `unknown`）→ 不需要，走列口径记 `unknown`。
+- `normalise_source()` 默认逐行判断（`infer=None` → 问上面那个函数）。
+- `source_groups()` 逐行调，删掉整表 `infer`；行数之和恒等于输入行数。
+- `source_is_inferred()` 语义改成「表里是否存在需要推断的行」（混表为 True），
+  已无生产调用点，只留给提示语和测试。
+- `source_report()` 的 `inferred` 标志改为从**出现的组名**推导（有 `(推断)` 组即 True），
+  与 `--by-raw-action` 同口径。
+- 文案同步：标题变成「缺列/NULL/空串时按 reasoning 推断」，note 补上「认不出记 unknown」。
+
+`backend/tests/test_analysis_value.py`：改写 12 处受影响的断言 + 新增 1 例混合表用例
+（289 → 290）。
+
+新建 `backend/tests/test_analysis_value_source_mixed.py`（10 例）：混合表、整列 NULL、
+缺字段、认不出的值、reasoning 脏值、非 Mapping 行、行数守恒、组序。
+
+### 二、真机对照
+
+改前（今天字段刚开始写入）：
+
+```
+来源行数：model=13  rule_upgrade=2  unknown=362（合计 377）
+```
+
+改后：
+
+```
+来源行数：model=13  rule_upgrade=2  rule_upgrade(推断)=27  model(推断)=335（合计 377）
+```
+
+**那 27 条历史「规则升级」回来了**，与第 20 轮记录的 `rule_upgrade(推断)=27`
+逐位一致。含失败行时（505 行）的分组是 `model 13 / rule_upgrade 2 /
+rule_upgrade(推断) 27 / model(推断) 463`，其中 463 = 335 + 128 条失败行 —— 两套
+口径互相对得上。
+
+### 三、TDD 是有效的
+
+对抗用例是先写的，改前跑出 **6 failures / 4 个方法红**，其中最关键的一条：
+
+```
+[('model', 1), ('unknown', 3)] != [('model', 1), ('rule_upgrade(推断)', 1), ('model(推断)', 2)]
+```
+
+写测试的人还点出了我最初没想清楚的分界：**「NULL/空串 = 没写」和「非空但认不出
+= 写了但看不懂」** 必须分开。如果实现时图省事用 `source_value(row) is None`
+当推断开关，`加仓` 会被悄悄推断成 `model(推断)` —— 那是把「历史行作废」换成另一种
+误读，而且更难发现。所以最后按 `raw_action_is_inferred` 的写法对齐了。
+
+### 四、一个必须承认的取舍
+
+旧模块逐字节对照测试里，我加了一个 `_align_source_wording()`：把本轮**有意**改写的
+标题与 note 还原成旧文案再比对，其余（桶、计数、键序、行数）仍逐字节比。
+
+这不是放宽标准，而是那两行文案确实按计划变了；但它也意味着**这两行的措辞不再受
+对照测试保护**，以后被人改动不会有红灯。记在这里，免得以后有人以为它们被守着。
+
+### 五、验收
+
+- 本机 `test_analysis_value + test_analysis_value_source_mixed + test_suite_integrity`
+  → `Ran 304 tests / OK`；
+- 真机：`来源行数 … rule_upgrade(推断)=27 …（合计 377）`；
+- 容器全量：Ran 8329 tests in 220.834s / OK (skipped=39) / rc=0、ail_markers=0
+  （8318 + 11 = 	est_analysis_value 新增 1 + source_mixed 10）。
+
+commits：`82fa337`（逐行推断）。服务器已 reset 同点。
+
+### 六、下一步
+
+1. 容器全量已绿（8329）；
+2. 用 `--bench pool --by-source` 重跑「规则升级 vs 模型原生」——**这才是第 53 轮
+   真正想回答的问题**，之前被口径 bug 挡住；
+3. `--by-raw-action` 与 `--by-source` 现在都逐行了，可以交叉核对两组是否一致。
