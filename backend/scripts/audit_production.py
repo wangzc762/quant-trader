@@ -34,6 +34,13 @@
   行单列一行（``深析：今日 N 只（策略 random｜688772、…）``，见
   :func:`summarize_deep_slot`）。只在当天确实有深析行时才出现；策略取
   ``analysis.deep_slot_strategy``，未知值不往报表上搬。
+- **看得见「深析连着多天空转」**：配置开了、代码上了，但深析路径一次没被走到
+  时，前面那行永远是空的 —— 报表读起来像「没什么可深析」，实际是「深析没跑」。
+  这里按台账里**出现过**的日子倒着数连续空转天数，攒够
+  :data:`DEEP_DORMANT_MIN_DAYS` 天就在末尾补一行（``深析：已连续 N 天 0 次
+  （跳过闸门：无可执行候选）``，见 :func:`summarize_deep_dormant`）。没跑批的
+  日子（周末/节假日/停更）既不打断也不计数 —— 深析是「跟着批次走」的路径，
+  空档不该算成空转。
 
 退出码
 ------
@@ -117,6 +124,10 @@ FAILURE_WINDOW_DAYS = 7
 #: 里随机抽签）。体检只展示配置了什么，不在这里校验或改写 —— 未知值原样带回并
 #: 标成「不知道」，报表因此不会把脏配置当策略印出来。
 DEEP_SLOT_STRATEGY_KEYS = ("top", "random")
+#: 「深析空转」报警门槛：连续这么多个**台账里出现过**、却一条 deep 行都没有的
+#: 日子才出一行。取 3 而不是 1：周末 + 节假日连休两天不跑批是常态，第 3 天还
+#: 没有深析行才说明「深析这条路径根本没被走到」。
+DEEP_DORMANT_MIN_DAYS = 3
 #: 北京时间固定偏移（项目里不用 tzdata：容器不保证装得上，见 ``job_defs``）。
 SHANGHAI = timezone(timedelta(hours=8))
 
@@ -874,6 +885,78 @@ def summarize_deep_slot(rows, *, day: Any = None, strategy: Any = None) -> dict:
     }
 
 
+def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
+    """深析连续空转天数。返回 ``{"days", "last_deep_day", "checked_days"}``。
+
+    为什么单列一块：生产上「没有可执行候选」时调度器会把候选**全部降级**成快速
+    分析来省钱 —— 于是深析这条路径可以连续几十天一次都没走到，而配置是开的、
+    代码是上的、报表是空的。:func:`summarize_deep_slot` 只回答「今天深析了谁」；
+    今天空着的时候，它和「台账没读到」长得一模一样。这一块回答的是「已经空了
+    多久」，把静默失效变成一行看得见的字。
+
+    口径（日子与 :func:`summarize_deep_slot` 同一把尺）：
+
+    1. 日子取 ``created_at`` 的**前 10 个字符**（``YYYY-MM-DD``）；读不出合法
+       日期的行（``None`` / 空串 / ``"not-a-date"``）跳过，既不计数也不抛；
+    2. 从 ``day`` 往前，只看**台账里出现过**的日子（``day`` 之后的未来日期
+       不算）：某天有 >=1 条信号、其中 ``analysis_kind == "deep"`` 的行数为 0
+       → 空转 +1；
+    3. 走到第一个「有 deep 行」的日子就停，把它记成 ``last_deep_day``；一条
+       deep 行都没有时 ``last_deep_day=None``（这不等于「空转 0 天」）；
+    4. 台账里**没出现过**的日子（周末 / 节假日 / 没跑批）既不打断也不计数 ——
+       只按出现过的日子算连续性，否则每周都会被周末打断、永远攒不到门槛；
+    5. ``checked_days`` = 一共看了多少个出现过的日子（含最后那个有 deep 的）。
+
+    返回键序固定（``--json`` 里也是这个顺序）::
+
+        {"days", "last_deep_day", "checked_days"}
+
+    参数:
+        rows: 信号行（``storage.list_signals`` 的输出或等价手写列表）。
+            ``None`` / 非序列 / 空列表按「一行都没读到」处理（``days=0``）。
+        day: ``date`` / ``datetime`` / ISO 字符串；``None`` 时用**北京时间**
+            的今天（:func:`_beijing_today`，与失败率窗口 / 深析名额同一把尺）。
+
+    异常:
+        不抛。脏行 / 脏日期只让某一行不算，不让体检整体挂掉。
+    """
+    target = _parse_date(day) or _beijing_today()
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+
+    # 一天一条读数：出现过的日子（有 >=1 条合法 created_at）各记 deep 行数。
+    # 没出现的日子根本不在 dict 里 —— 这正是「不打断、不计数」的实现方式：
+    # 连续性只按出现过的日子算，而不是按自然日历逐日查空。
+    deep_by_day: dict[str, int] = {}
+    for row in items:
+        if not isinstance(row, Mapping):
+            continue
+        stamp = _parse_date(row.get("created_at"))
+        if stamp is None:
+            continue
+        key = stamp.isoformat()
+        deep_by_day[key] = deep_by_day.get(key, 0) + (
+            1 if row.get("analysis_kind") == "deep" else 0)
+
+    target_key = target.isoformat()
+    days = 0
+    checked_days = 0
+    last_deep_day = None
+    # ISO 日期等长，字典序 == 时间序：倒序遍历就是「从今天往前」。
+    for key in sorted(deep_by_day, reverse=True):
+        if key > target_key:
+            continue                        # 未来日期不属于「今天往前」
+        checked_days += 1
+        if deep_by_day[key] > 0:
+            last_deep_day = key
+            break                           # 见到 deep 就停：再往前不是「连续」
+        days += 1
+    return {
+        "days": days,
+        "last_deep_day": last_deep_day,
+        "checked_days": checked_days,
+    }
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None,
                  deep_slot_strategy=None, **kwargs) -> dict:
@@ -920,6 +1003,10 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           视图 + 报表用的 ``line``，见 :func:`summarize_failures`）。
         - ``"deep_slot"``：仅在当天确实有深析行时追加在**最末尾**（今日深析
           标的与分配策略，见 :func:`summarize_deep_slot`）。
+        - ``"deep_dormant"``：仅在台账里连续 :data:`DEEP_DORMANT_MIN_DAYS` 天
+          以上「有信号、零深析行」时追加在**最末尾**（深析连续空转，见
+          :func:`summarize_deep_dormant`）。空转没到门槛时不挂这个键，既有夹具
+          因此逐字节不变。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -1001,6 +1088,12 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         signal_rows, day=today_date, strategy=deep_slot_strategy)
     if deep_slot["count"] > 0:
         report["deep_slot"] = deep_slot
+    # 深析空转：连续 N 天「有信号、零 deep 行」才追加（位置在最末尾，
+    # deep_slot 之后）。没到门槛就一个键都不加 —— 与 track / funnel /
+    # failures / deep_slot 同一条规矩：没有可说的就不挂键，不拿 0 占位。
+    deep_dormant = summarize_deep_dormant(signal_rows, day=today_date)
+    if deep_dormant["days"] >= DEEP_DORMANT_MIN_DAYS:
+        report["deep_dormant"] = deep_dormant
     return report
 
 
@@ -1615,6 +1708,41 @@ def deep_slot_line(report: dict) -> str:
     return _clip_line(f"深析：今日 {count} 只（{body}）")
 
 
+def deep_dormant_line(report: dict) -> str:
+    """「深析已连续 N 天 0 次」一行；没有这块 / 没到门槛时返回空串。
+
+    只读 ``report["deep_dormant"]``（:func:`summarize_deep_dormant` 的读数）和
+    当天的 ``report["funnel"]``，不重新读台账 —— 文本报表与 ``--json`` 因此
+    天然同源。渲染口径::
+
+        深析：已连续 24 天 0 次（跳过闸门：无可执行候选）
+        深析：已连续 5 天 0 次（无深析行）
+
+    归因只看**当天**的漏斗：候选全被风控拦下（``rejected > 0`` 且
+    ``passed == 0``）→ 深析名额本来就会被整批跳过，写「跳过闸门」；否则说明
+    当天确实跑过分析、只是没走深析，写「无深析行」。漏斗缺失 / 类型不对时退回
+    「无深析行」—— 「不知道」不该冒充成一个具体的闸门原因。
+
+    行宽：与 :func:`deep_slot_line` 同一口径（``len()`` 近似 + :func:`_clip_line`），
+    因此也 <= :data:`LINE_WIDTH`。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("deep_dormant")
+    if not isinstance(block, Mapping):
+        return ""
+    days = _as_int(block.get("days"))
+    if days < DEEP_DORMANT_MIN_DAYS:
+        return ""                           # 没到门槛：与「没有这块」一样不出行
+    funnel = data.get("funnel")
+    if (isinstance(funnel, Mapping)
+            and _as_int(funnel.get("rejected")) > 0
+            and _as_int(funnel.get("passed")) == 0):
+        reason = "跳过闸门：无可执行候选"
+    else:
+        reason = "无深析行"
+    return _clip_line(f"深析：已连续 {days} 天 0 次（{reason}）")
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1699,8 +1827,9 @@ def format_report(report: dict) -> str:
     ``report["funnel"]`` 是映射时紧跟其后补一行「漏斗」；``report["track"]`` 是
     映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
     在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
-    再补一行「深析」（排在「分析失败」之后，仍是最后一行）。这几项缺失 / None /
-    类型不对时，整份输出逐字节不变。
+    再补一行「深析」；``report["deep_dormant"]`` 的 ``days`` 到了门槛时补最后
+    一行「深析空转」（``深析：已连续 N 天 0 次（…）``）。这几项缺失 / None /
+    类型不对 / 没到门槛时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1732,6 +1861,8 @@ def format_report(report: dict) -> str:
     failure_text = failures_line(data)
     # 今日深析：只读 ``report["deep_slot"]``（当天没有 deep 行时整块缺席）。
     deep_text = deep_slot_line(data)
+    # 深析空转：只读 ``report["deep_dormant"]``（连续空转没到门槛时整块缺席）。
+    dormant_text = deep_dormant_line(data)
 
     lines = [
         _HEADER,
@@ -1800,6 +1931,11 @@ def format_report(report: dict) -> str:
     # 一句话，而不是按天快照的一部分。
     if deep_text:
         lines.append(deep_text)
+
+    # 深析空转排在最后：它说的是「连续多少天」，是整份报表里唯一跨天的一句
+    # 旁注，放在所有逐日读数与逐块读数之后才不会被当成又一条当天快照。
+    if dormant_text:
+        lines.append(dormant_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)

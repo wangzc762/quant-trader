@@ -237,5 +237,70 @@ class AuditContractDeepSlot(unittest.TestCase):
         self.assertLess(tail.index("failures"), tail.index("deep_slot"))
 
 
+class AuditContractDeepDormant(unittest.TestCase):
+    """``deep_dormant``（深析连续空转）排在 ``deep_slot`` 之后，且只在 days>=3 时出现。
+
+    它是 ``build_report`` 目前最后一个键，规矩与前几个附加键完全一样：只在
+    「确实有话要说」时追加 —— 连续空转没到 :data:`DEEP_DORMANT_MIN_DAYS` 天就
+    一个键都不加（不拿 0 占位），既有夹具因此逐字节不变。
+
+    注意：``deep_dormant`` 与 ``deep_slot`` 在真实数据下**互斥** —— 今天有 deep
+    行时 ``days`` 必然是 0，``deep_slot`` 才会出现。所以「在 ``deep_slot`` 之后」
+    这一条既钉运行时（它是最后一个键），也钉 ``build_report`` 里两次追加的先后。
+    """
+
+    #: 与 ``_build()`` 的 ``today``（2026-11-18）对得上的 5 天空转 + 1 天 deep。
+    DORMANT_DAYS = ("2026-11-13", "2026-11-14", "2026-11-15",
+                    "2026-11-16", "2026-11-17")
+    DEEP_DAY = "2026-11-12"
+
+    @classmethod
+    def _dormant_rows(cls):
+        """11-12 有 deep，之后 11-13..11-17 只有普通分析行 → 连续空转 5 天。"""
+        rows = [{"stock_code": "688772", "analysis_kind": "deep",
+                 "created_at": f"{cls.DEEP_DAY} 09:31:00"}]
+        rows.extend(_healthy_row(day) for day in cls.DORMANT_DAYS)
+        return rows
+
+    def test_no_key_below_threshold(self):
+        cases = [
+            None,
+            [],
+            [_healthy_row("2026-11-17")],                        # 1 天
+            [_healthy_row("2026-11-16"), _healthy_row("2026-11-17")],  # 2 天
+        ]
+        for rows in cases:
+            with self.subTest(signal_rows=rows):
+                self.assertNotIn("deep_dormant", _build(signal_rows=rows))
+
+    def test_key_is_appended_after_the_contract_keys(self):
+        report = _build(signal_rows=self._dormant_rows())
+        keys = list(report)
+        self.assertEqual(keys[:8], CONTRACT_KEYS)        # 前 8 个键一个不动
+        self.assertEqual(keys[8:], ["deep_dormant"])     # 挂在这 8 个之后
+        self.assertEqual(report["deep_dormant"],
+                         {"days": 5, "last_deep_day": self.DEEP_DAY,
+                          "checked_days": 6})
+        # 今天（11-18）没有 deep 行 → 今日深析整块缺席，两个键在真实数据下互斥。
+        self.assertNotIn("deep_slot", report)
+
+    def test_key_is_appended_after_deep_slot(self):
+        import inspect
+        src = inspect.getsource(m.build_report)
+        self.assertLess(src.index('report["deep_slot"]'),
+                        src.index('report["deep_dormant"]'),
+                        "deep_dormant 必须追加在 deep_slot 之后")
+
+    def test_format_report_puts_the_line_last(self):
+        text = m.format_report(_build(signal_rows=self._dormant_rows()))
+        self.assertTrue(text.endswith("\n深析：已连续 5 天 0 次（无深析行）"))
+
+    def test_docstring_mentions_deep_dormant_last(self):
+        doc = m.build_report.__doc__ or ""
+        self.assertIn("deep_dormant", doc)
+        tail = doc.split("Returns:", 1)[1]
+        self.assertLess(tail.index("deep_slot"), tail.index("deep_dormant"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
