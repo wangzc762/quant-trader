@@ -18750,3 +18750,53 @@ reserve(p90) 597090      runs_left 1      今日成本 0.06 元
 
 **不做**：不改调度、不改 prompt、不打开 `deep_skip_when_no_executable`（那会让
 深析在没有可执行候选的日子照跑，把成本又拉回 8–12 元/天）。
+
+### 第 29 轮 · optimize（深析与快速的第一次真实配对）
+
+**交付（commits `3e4bf70` 引擎 + CLI、`c2af30e` 余量闸）**
+
+| 文件 | 内容 | 测试 |
+|---|---|---|
+| `backend/engine/pair_compare.py`（428 行，纯标准库） | `PAIR_KEYS` / `normalise_side` / `pair_record` / `summarize` / `format_table` | 48 例 |
+| `backend/scripts/deep_paired.py`（约 470 行） | CLI：预算闸 + 配对 + JSONL，**不可能写 signals** | 20 例 |
+
+`pair_compare` 的一个语义决定：`agree_action` 有三态 —— `True` 一致、`False` 观测到分歧、
+`None` 不可比（某侧没跑出来）。`agreement_rate = 一致 / 可比`，**不是 / 输入条数**，
+否则一侧跑挂会把一致率拽低，看起来像「深度和快速看法不同」。0 可比时返回 `None` 而不是 0。
+
+`deep_paired` 的约束用 AST 测试钉死：模块源码里不出现 `save_signal`、不顶层 import
+`backend.storage`；dry-run 与预算拒绝两条路径都断言输出文件未被创建。
+
+**第一次真实配对（688772 珠海冠宇，2026-11-20，线上数据）**
+
+| 侧 | 动作 | 置信度 | 原判 | 耗时 | 备注 |
+|---|---|---|---|---|---|
+| 快速 | 持有 | 0.62 | 持有 | **15.0 秒** | 技术分 0.554，新闻偏多/资金流出 |
+| 深度 | 持有 | 0.55 | 持有 | **774.2 秒** | 给出目标价 ¥17.0、止损 ¥13.5、支撑位、防御档不宜追买 |
+
+`agree_action=true`、`agree_raw_action=true`，置信度差 −0.07。
+**耗时差 52 倍，成本差约 1.38 元 vs 0.02 元。**
+
+一次配对不能下结论，但它把问题从「无法测量」变成了「可以按次买」。
+
+**顺带修掉一个口径 bug（`c2af30e`）**
+
+真机 dry-run 暴露：`allow()` 说「允许」（今天只用了 117k / 600k），但
+`runs_left=0`（按单次预留 597,090 算，剩 482,887 不够一次）。原实现只看
+`allow()`，于是会**中途撞日限额**。现在改成两道闸：`allow` 为假 → rc=3；
+`runs_left < 1` → 同样 rc=3，文案说明「按单次预留算已不够再跑一次」。
+真机复核：`python -m backend.scripts.deep_paired --codes 688772` → **rc=3**，
+一个模型都没调，输出文件未创建。
+
+这已经是本项目第四次遇到「`allow` 与 reserve 不是一回事」—— 前三次分别在
+调度器、日报、体检。规律记在这里：**凡是「今天还能不能跑」的判断，必须同时看
+allow 与 reserve 折算的余量**。
+
+**验收**：本机 `test_pair_compare + test_deep_paired + test_suite_integrity`
+→ `Ran 72 / OK`；容器全量留给 test 相位。
+
+**下一步**
+
+1. 再攒 9 次配对（约 12.6 元）看一致率是否稳定 —— 若一致率 ≥80%，深析的钱基本可以省；
+2. 配对只在有预算时做，一次一只，不占用生产深析名额；
+3. 周一 08:52 的生产读数（深析随机分配 / 空转行 / `analysis_kind` 分布）仍是独立的一条线。
