@@ -318,5 +318,8 @@ class AuditContractDeepDormant(unittest.TestCase):
         self.assertLess(tail.index("deep_slot"), tail.index("deep_dormant"))
 
 
+class AuditContractPairs(unittest.TestCase):
+    def test_pairs_key_is_appended_last(self):
+        self.assertEqual(list(_build(pairs={"n": 1}))[-1], "pairs")
 if __name__ == "__main__":
     unittest.main(verbosity=2)

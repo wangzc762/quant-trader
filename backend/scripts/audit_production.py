@@ -973,7 +973,7 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
 
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None,
-                 deep_slot_strategy=None, **kwargs) -> dict:
+                 deep_slot_strategy=None, pairs=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -995,6 +995,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         deep_slot_strategy: 深析名额分配策略（``analysis.deep_slot_strategy``）。
             原样透传给 :func:`summarize_deep_slot`，``None`` / 未知值都允许 ——
             只影响「深析」那一行的括号，不影响任何读数。
+        pairs: 深析配对总览（:func:`summarize_pairs` 的返回值）。给了才追加
+            ``"pairs"`` 键（**最末尾**）；``None`` 时一个键都不加，既有输出与
+            既有夹具逐字节不变。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -1021,6 +1024,8 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           以上「有信号、零深析行」时追加在**最末尾**（深析连续空转，见
           :func:`summarize_deep_dormant`）。空转没到门槛时不挂这个键，既有夹具
           因此逐字节不变。
+        - ``"pairs"``：仅在传了 :func:`summarize_pairs` 的读数时追加在**最末尾**
+          （深度 vs 快速配对：次数 / 可比样本 / 一致命中 / Wilson 区间）。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -1108,6 +1113,11 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     deep_dormant = summarize_deep_dormant(signal_rows, day=today_date)
     if deep_dormant["days"] >= DEEP_DORMANT_MIN_DAYS:
         report["deep_dormant"] = deep_dormant
+    # 深析配对：调用方读到台账才挂这个键（位置在最末尾，deep_dormant 之后）。
+    # 没传就一个键都不加 —— 与 track / funnel / failures / deep_slot /
+    # deep_dormant 同一条规矩：没有可说的就不占位。
+    if pairs is not None:
+        report["pairs"] = pairs
     return report
 
 
@@ -1757,6 +1767,44 @@ def deep_dormant_line(report: dict) -> str:
     return _clip_line(f"深析空转：已连续 {days} 天 0 次（{reason}）")
 
 
+def pairs_line(report) -> str:
+    """「深度 vs 快速配对」一行；``report`` 里没有 pairs 视图时返回空串。
+
+    只读 :func:`summarize_pairs` 的读数，不重新读台账 —— 文本报表和 ``--json``
+    因此天然同源。渲染口径::
+
+        配对：3/10 次（暂无可比样本）
+        配对：3/10 次（一致 1/2，95% 区间 0.10–0.91）
+
+    分母固定 :data:`PAIR_TARGET`：攒够 10 对之前，这一行回答的是「还差多少」
+    而不是「一致率是多少」。区间取 ``agreement_ci`` 的 Wilson 上下界、保留两位
+    小数；上下界缺失（无可比样本时是 ``(None, None)``）就整段省略，不印 ``n/a``
+    —— 那句话已经在括号前半句里了。
+
+    行宽：与 :func:`track_line` 同一口径（``len()`` 近似 + :func:`_clip_line`），
+    因此也 <= :data:`LINE_WIDTH`。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("pairs")
+    if not isinstance(block, Mapping):
+        return ""
+    total = _as_int(block.get("n"))
+    if total <= 0:
+        return ""                           # 空台账：与「没有这一块」一样不出行
+    comparable = _as_int(block.get("comparable"))
+    if comparable <= 0:
+        return _clip_line(f"配对：{total}/{PAIR_TARGET} 次（暂无可比样本）")
+
+    hits = _as_int(block.get("agreement_hits"))
+    low = _num(block.get("ci_low"))
+    high = _num(block.get("ci_high"))
+    interval = ""
+    if low is not None and high is not None:
+        interval = f"，95% 区间 {_fmt(low)}–{_fmt(high)}"
+    return _clip_line(
+        f"配对：{total}/{PAIR_TARGET} 次（一致 {hits}/{comparable}{interval}）")
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1842,7 +1890,8 @@ def format_report(report: dict) -> str:
     映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
     在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
     再补一行「深析」；``report["deep_dormant"]`` 的 ``days`` 到了门槛时补最后
-    一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）。这几项缺失 / None /
+    一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）；``report["pairs"]``
+    是映射且 ``n > 0`` 时再在**所有既有行之后**补一行「配对」。这几项缺失 / None /
     类型不对 / 没到门槛时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
@@ -1877,6 +1926,8 @@ def format_report(report: dict) -> str:
     deep_text = deep_slot_line(data)
     # 深析空转：只读 ``report["deep_dormant"]``（连续空转没到门槛时整块缺席）。
     dormant_text = deep_dormant_line(data)
+    # 深析配对：只读 ``report["pairs"]``（没有台账 / 空台账时整块缺席）。
+    pairs_text = pairs_line(data)
 
     lines = [
         _HEADER,
@@ -1950,6 +2001,12 @@ def format_report(report: dict) -> str:
     # 旁注，放在所有逐日读数与逐块读数之后才不会被当成又一条当天快照。
     if dormant_text:
         lines.append(dormant_text)
+
+    # 深析配对排在所有行之后：它说的是「这段时间攒了多少对、一致率多少」，
+    # 既不是某一天的快照，也不是「连续多少天」的空转旁注，放在最末才不会被
+    # 读成又一条当天读数。
+    if pairs_text:
+        lines.append(pairs_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
@@ -2096,6 +2153,89 @@ def load_track_state(path: Any = None) -> dict | None:
         }
     except Exception:                       # noqa: BLE001 - 只读展示，读不到就是没有
         return None
+
+
+#: 深析配对台账，和 ``backend/scripts/deep_paired.py`` 逐条 append 的是同一份文件
+#: （那边按 cwd 解析）。理由与 :data:`TRACK_DEFAULT_PATH` 相同：体检可能被 cron 从
+#: 任意目录拉起，裸相对路径会安静地读到「没有台账」。
+PAIR_LEDGER_REL = "data/deep_paired.jsonl"
+#: 攒够这么多对才有判读意义：行里写 ``n/PAIR_TARGET``，不到 10 对时这一行回答的
+#: 是「还差多少」，不是「一致率是多少」。
+PAIR_TARGET = 10
+
+
+def _default_pair_path() -> str:
+    """配对台账默认路径的绝对形式（``<仓库根>/data/deep_paired.jsonl``）。"""
+    return os.path.join(_REPO_ROOT, PAIR_LEDGER_REL)
+
+
+def load_pairs(path: str | None = None) -> tuple[list[dict], str | None]:
+    """读配对台账：``(rows, None)``；没有文件 ``([], None)``；读失败 ``([], 错误)``。
+
+    一行一个 JSON 对象（``deep_paired`` 逐条 append）。坏行 —— 不是合法 JSON、
+    或解出来不是对象（被截断的尾行正是这种）—— **跳过不抛**：台账是追加写的，
+    半行是常态，不该让一行脏数据把整份台账报废。文件不存在返回 ``([], None)``：
+    那是「还没有台账」，不是错误；只有打开/读取失败才把异常文本带回。
+
+    错误文本给调用方做「不出这一行」的判断（:func:`main` 就是据此传 ``None``），
+    体检不为它加告警、也不动 rc。路径口径与 :func:`load_track_state` 一致：
+    ``None`` = 仓库根下的默认文件；相对路径按**进程 cwd** 解析。
+    """
+    target = _default_pair_path() if path is None else os.fspath(path)
+    if not os.path.exists(target):
+        return ([], None)                   # 还没有台账：不是错误
+    rows: list[dict] = []
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    item = json.loads(text)
+                except ValueError:          # 坏行（含被截断的尾行）：跳过
+                    continue
+                if isinstance(item, dict):
+                    rows.append(item)
+    except Exception as exc:                # noqa: BLE001 - 目录 / 权限 / 编码
+        return ([], f"{type(exc).__name__}: {exc}")
+    return (rows, None)
+
+
+def summarize_pairs(rows) -> dict | None:
+    """把配对台账压成报表用的一小块；``rows`` 为空返回 ``None``。
+
+    统计全部复用 :func:`backend.engine.pair_compare.summarize`（一致率与 Wilson
+    区间都不在这里重写），只挑报表要的字段并按本文件的口径改名：
+    ``with_both`` → 可比样本、``agree_action`` → 一致命中、``agreement_ci`` →
+    区间上下界。``ci`` 可能是 ``(None, None)``（无可比样本），原样带出，渲染层
+    据此省略区间。
+
+    ``last_day`` 取台账里最大的 ``day``（ISO 日期字符串可直接比），没有就空串 ——
+    报表这一行不印日期，它是给 ``--json`` 消费者看的「台账截止到哪天」。
+
+    引擎模块缺席 / ``summarize`` 抛异常都**不**在这层吞：调用方（:func:`main`）
+    的契约是「拿不到就当没有」，这里保持纯函数、可单独测。
+    """
+    items = list(rows) if isinstance(rows, (list, tuple)) else []
+    if not items:
+        return None
+
+    from backend.engine import pair_compare      # 惰性 import：顶层零业务依赖
+
+    summary = pair_compare.summarize(items)
+    interval = summary.get("agreement_ci")
+    interval = interval if isinstance(interval, Mapping) else {}
+    days = [_text(row.get("day")) for row in items if isinstance(row, Mapping)]
+    days = [day for day in days if day is not None]
+    return {
+        "n": len(items),
+        "comparable": _as_int(summary.get("with_both")),
+        "agreement_hits": _as_int(summary.get("agree_action")),
+        "ci_low": _num(interval.get("low")),
+        "ci_high": _num(interval.get("high")),
+        "last_day": max(days) if days else "",
+    }
 
 
 def load_equity_trading_dates(rows, *, today: Any = None) -> list[str] | None:
@@ -2252,6 +2392,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                           # noqa: BLE001 - 展示层不配拖垮体检
         track = None
 
+    # 深析配对台账：同样只读、纯展示。文件缺席（``([], None)``）与读失败
+    # （``([], 错误文本)``）都落到「没有这一行」—— 不进 warnings、不动 rc，
+    # 「攒了 0 对」不能由读不到伪造出来。
+    try:
+        pair_rows, pair_error = load_pairs()
+        pairs = summarize_pairs(pair_rows) if pair_error is None else None
+    except Exception:                           # noqa: BLE001 - 同上
+        pairs = None
+
     # 信号漏斗：同样只读、纯展示。台账缺失 / 读失败 → None → 整块省略，
     # 不进 warnings、不动 rc（「今天 0 条信号」绝不能由读不到伪造出来）。
     try:
@@ -2277,6 +2426,7 @@ def main(argv: list[str] | None = None) -> int:
         track=track,
         signal_rows=signal_rows,
         deep_slot_strategy=deep_slot_strategy,
+        pairs=pairs,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,

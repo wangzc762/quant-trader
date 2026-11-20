@@ -184,7 +184,14 @@ class DeepPairedLoopDefaultCompatTest(DeepPairedBaseTest):
                 self.assertIsNone(result["old_file"])
 
     def test_usage_errors_differ_only_by_the_new_flags(self):
-        """argparse 的 usage 行必然多出新开关，除此之外错误输出不许有差异。"""
+        """错误输出不许有差异；usage 行也不许再悄悄多出**可见**开关。
+
+        `--loop`/`--plan` 当初是相对 HEAD 的新开关，现在已在 HEAD 里，所以这里的
+        `added` 必须是空列表：任何新增的可见参数都要让人显式改这一行（`--status`
+        是 `argparse.SUPPRESS`，本来就不改 usage）。改动前这个断言写死了
+        `["[--loop LOOP] [--plan]"]`，一旦那两个开关进了 HEAD 就会自失效 ——
+        这和 `_load_head_module()` 取 HEAD 的毛病是同一类，用「必须为空」把它固定住。
+        """
         cases = [
             ["--dry-run"],  # 缺 --codes
             ["--codes", "688772", "--max-codes", "0", "--day", "2026-11-20"],
@@ -206,7 +213,7 @@ class DeepPairedLoopDefaultCompatTest(DeepPairedBaseTest):
                     if line not in old_err.splitlines()
                 ]
                 self.assertEqual(removed, [])
-                self.assertEqual(added, ["[--loop LOOP] [--plan]"])
+                self.assertEqual(added, [])
 
     def test_budget_denial_matches_head_byte_for_byte(self):
         self.allow.return_value = {

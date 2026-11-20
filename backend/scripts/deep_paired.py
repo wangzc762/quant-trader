@@ -26,6 +26,8 @@ analyst / deep_budget / pair_compare 都在函数体内用 importlib 加载，�
     python -m backend.scripts.deep_paired --codes 688772 --json
     python -m backend.scripts.deep_paired --codes 688772,688518 --plan
     python -m backend.scripts.deep_paired --codes 688772,688518 --loop 3
+    python -m backend.scripts.deep_paired --status
+    python -m backend.scripts.deep_paired --status --json
 
 批量（``--loop``）与计划（``--plan``）
 -------------------------------------
@@ -35,10 +37,27 @@ analyst / deep_budget / pair_compare 都在函数体内用 importlib 加载，�
 命令重跑是幂等的，不会产生重复配对。每只跑完立刻 append + flush，中途崩了也不
 丢已经花掉的钱。``--plan`` 只回答「今天余量还能跑几次」，零模型调用、零写盘。
 
+状态查询（``--status``，零成本）
+--------------------------------
+只读 ``--out`` 的 JSONL，回答「攒了几对」：先打一行台账绝对路径与条数，正文直接
+复用 ``pair_compare.format_table()`` 的输出行（不另写一套统计格式）。它**不**
+import ``deep_budget`` / ``analyst``、不调用 ``_budget_gate()``、不写盘，也不要求
+``--codes`` —— 读台账不需要任何模型或预算。台账不存在时只打印
+``台账：未找到（还没有配对样本）`` 并 rc=0；台账里全是坏行（非 JSON、非对象）
+则按 0 条统计，同样 rc=0。``--status --json`` 在 ``records`` / ``summary`` 之后
+追加 ``status`` 键（绝对路径、行数、``summarize`` 的原样结果）。
+
+这个开关用 ``argparse.SUPPRESS`` 注册（``--help`` / usage 里看不到它）：
+``--status`` 是新增能力，但其他模式的 ``--help``、usage、错误输出必须与改动前
+逐字节相同，而任何可见的 option 都会改动 usage 行。仓库里
+``backend/scripts/backtest_matrix.py`` 对内部开关用的是同一套办法。
+
 退出码
 ------
 0 正常；1 内部分依赖缺失、运行中断或（``--loop`` 下）有单只失败；
 2 参数错误；3 预算不足（``--loop`` 下可能已跑了几只才停）。
+``--status`` 是只读查询：台账缺失或全是坏行都仍是 0，只有 ``pair_compare``
+缺失这类内部依赖问题才是 1。
 """
 
 from __future__ import annotations
@@ -77,6 +96,8 @@ SKIP_DONE_FMT = "跳过已配对：{}"
 LOOP_CAP_FMT = "按 --loop {} 只执行，另有 {} 只本轮不跑"
 LOOP_STOP_FMT = "预算不足提前停止：已跑 {} 只，还差 {} 只"
 LOOP_DRY_FMT = "批量模式（loop）：最多跑 {} 只，已配对跳过 {} 只"
+STATUS_LEDGER_FMT = "台账：{}（{} 条）"
+STATUS_MISSING_TEXT = "台账：未找到（还没有配对样本）"
 
 
 class MissingDependency(Exception):
@@ -98,14 +119,19 @@ def _positive_int(text: str) -> int:
     return value
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(require_codes: bool = True) -> argparse.ArgumentParser:
+    """构造 CLI 解析器。
+
+    ``require_codes=False`` 只给 ``--status`` 用：读台账不需要候选列表。默认值保证
+    其他模式的解析器（以及它的 usage 文本）与改动前完全一致。
+    """
     parser = argparse.ArgumentParser(
         prog="python -m backend.scripts.deep_paired",
         description="同一候选上同时跑快速与深度分析，只写自己的 JSONL。",
     )
     parser.add_argument(
         "--codes",
-        required=True,
+        required=require_codes,
         help="逗号分隔的股票代码，去重保序，例如 688772,688518",
     )
     parser.add_argument(
@@ -137,6 +163,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--plan",
         action="store_true",
         help="只打印「今天余量还能跑几次」，不调模型、不写文件",
+    )
+    # 查询开关：新增能力，但必须让其他模式的 --help/usage/错误输出一个字节都不变，
+    # 所以用 SUPPRESS 从 usage 与 help 里隐藏（backtest_matrix 的内部开关同款）。
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--dry-run",
@@ -447,6 +480,39 @@ def _print_summary(pair_compare, summary, as_json: bool) -> int:
     return EXIT_OK
 
 
+def _absolute_path(path) -> str:
+    """绝对路径（``--status`` 的台账行与 JSON 都用它）；解析失败就退回原样。"""
+    try:
+        return str(Path(path).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return str(path)
+
+
+def _read_ledger_rows(path) -> list[dict]:
+    """读出 JSONL 里的全部配对行（``--status`` 统计用）。
+
+    坏行的判定与 :func:`_read_done_codes` 完全一致：空行、不是 JSON、不是 JSON
+    对象都跳过；文件不存在、读不动、编码坏了则返回空列表。区别只是这里保留整条
+    ``dict``（统计要用全部字段），而不是只取 ``code``。绝不抛异常。
+    """
+    rows: list[dict] = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return rows
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            rows.append(record)
+    return rows
+
+
 def _read_done_codes(path) -> set:
     """读出 JSONL 里已经配对过的 ``code``（``--loop`` 幂等跳过用）。
 
@@ -477,6 +543,59 @@ def _read_done_codes(path) -> set:
 def _record_error(record) -> bool:
     """这一只是不是「失败」：快速/深度任一侧报错，或配对记录本身失败。"""
     return any(record.get(key) for key in ("fast_error", "deep_error", "pair_error"))
+
+
+def _run_status(args) -> int:
+    """``--status``：只读台账并打印摘要，返回退出码。
+
+    契约（「零成本」的全部含义）：
+    * 只加载 ``pair_compare``，**不** import ``analyst`` / ``deep_budget``：
+      本函数在 ``main`` 读预算之前就返回了；
+    * 不调 ``_budget_gate()`` / 不调任何模型 / 不写盘；
+    * 台账不存在：一行「未找到」，rc=0；存在但全是坏行：按 0 条统计，rc=0；
+    * 正文复用 :func:`_print_summary`（即 ``pair_compare.format_table``），
+      统计格式只此一份。
+
+    存在性用 ``Path.exists()`` 判断，而不是「摘要是否为空」：坏行台账是真的存在、
+    只是没有一条能读出来，那种情况按 0 条打印。
+    """
+    path = Path(args.out)
+    exists = path.exists()
+    rows = _read_ledger_rows(path)
+
+    try:
+        pair_compare = _load_module(PAIR_COMPARE_MODULE, PAIR_COMPARE_FILE)
+    except MissingDependency as exc:
+        _err(str(exc))
+        return EXIT_MISSING
+
+    try:
+        summary = pair_compare.summarize(rows)
+    except Exception as exc:  # noqa: BLE001 - 台账已读出，汇总失败单独报
+        _err("汇总失败：{}".format(_short_error(exc)))
+        return EXIT_MISSING
+
+    path_text = _absolute_path(path)
+    if args.json:
+        # 既有键（records / summary）在前，status 固定在最后 —— 与 --plan 追加
+        # plan 键的口径一致；新键永远只加在末尾。
+        payload = {
+            "records": [],
+            "summary": summary,
+            "status": {
+                "path": path_text,
+                "rows": len(rows),
+                "summary": summary,
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False, default=str))
+        return EXIT_OK
+
+    if not exists:
+        _print_line(STATUS_MISSING_TEXT)
+        return EXIT_OK
+    _print_line(STATUS_LEDGER_FMT.format(path_text, len(rows)))
+    return _print_summary(pair_compare, summary, False)
 
 
 def _run_loop(args, codes, day, budget) -> int:
@@ -571,11 +690,19 @@ def _run_loop(args, codes, day, budget) -> int:
 
 
 def main(argv=None) -> int:
-    parser = build_parser()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # --status 在 usage 里是隐藏的（见 build_parser），所以先探一眼：只有它需要
+    # 免掉 --codes。探不到时 require_codes=True，解析器与改动前完全一致。
+    parser = build_parser(require_codes="--status" not in raw)
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_ARGS
+
+    if args.status:
+        # 只读台账：不解析 --codes/--day、不读预算、不加载 analyst。这个 return
+        # 必须留在预算模块加载之前，否则「零成本」就不成立了。
+        return _run_status(args)
 
     try:
         codes = parse_codes(args.codes)
