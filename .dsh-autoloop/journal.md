@@ -18287,3 +18287,56 @@ FAIL: 0   ERROR: 0   rc=0
   指纹变化就自动换命名空间（旧条目自然不再命中，不删数据）；
 - `cache-warn`：显式 `--score-cache-namespace` 复用时，若指纹对不上就打一条 WARNING（不阻断）；
 - 我：把这条写进 runbook，并把「缓存开/关必须报两个数」列为实验纪律。
+
+### 20.4 落地：缓存命名空间加入数据指纹
+
+- `backend/engine/score_cache.py`（302 → 451 行）：新增 `data_fingerprint()`（「文档数 + 最大日期」，
+  `estimated_document_count()` 优先、失败回落 `count_documents`；取不到一律返回 `""`、不记日志）；
+  `default_namespace()` 把它作为**第四段**（`<集合>:<权重>:<口径>:<指纹>`，`extra` 仍最后）；
+  显式 namespace 的调用方在首次 `prefetch` 做一次体检——同 namespace 里有 `fingerprint` 字段
+  且与当前不符就 warning 一次；`flush()` 每条 `$set` 带 `fingerprint`（取不到时不写该字段）。
+- 指纹按进程永久缓存（成功结果），**失败结果 60 秒冷却**（`FINGERPRINT_RETRY_SECONDS`）：
+  一次 DNS 抽风不该让整批回测的命名空间永久钉在旧形状，也不该在每个 `ScoreCache` 构造上
+  重复等 5 秒。这是本轮唯一一处「为正确性而额外做的缓存」。
+- `backend/scripts/backtest_walk_forward.py`：`--score-cache-fingerprint {auto,off}`（默认 auto），
+  启动日志只在 `score_cache_namespace=` 之后插入一个 `fingerprint=auto|off` 字段；`off` 不改
+  命名空间（避免与 `score_cache` 的口径漂移），只打一条 WARNING + 标日志。
+
+### 20.5 验证
+
+| 项 | 读数 |
+|---|---|
+| `data_fingerprint()` | `700385-2026-11-06` |
+| `default_namespace()` | `daily_bars_frozen:ba71fdf25724:bo0:700385-2026-11-06` |
+| 同配置跑两次（新命名空间冷跑 → 热跑） | `-1.85 / dd 7.08 / 6 笔`，两次**逐位相同** |
+| 对照：第 19 轮「关缓存」 | `-1.85 / 7.08 / 6 笔` |
+| 修复前「缓存开 + 旧命名空间」 | `-3.99 / 9.02 / 7 笔` |
+
+→ 指纹命名空间把「命中旧数据」这条路堵住了：冷跑与热跑同值，且等于关缓存。
+
+### 20.6 事故：提交查无此物（第三次）
+
+- 我为这两个 worker 的改动执行了 `git commit`，输出打印了 `9dd5c3b` 与 `2b094d4` 两个哈希，
+  并照例 push + 重置服务器。几分钟后核对容器代码时发现 `score_cache.py` 里**没有**新函数。
+- 查证：`git cat-file -t 9dd5c3b` → `fatal: Not a valid object name`；`git reflog` 里**没有**
+  这两条提交记录，HEAD 仍停在 `cd446dc`；工作区改动完好（未丢一行代码）。
+- 重新提交为 `1ac9511`，这次提交后立刻 `git rev-parse --short HEAD` + `git cat-file -t` 双验，
+  再 push、再 `ssh … git rev-parse --short HEAD` 对端复核。
+- **纪律（第三次踩，必须固化）**：`git commit` 打印的哈希**不能作为证据**。每次提交后必须
+  `git cat-file -t $(git rev-parse HEAD)` 返回 `commit`，推送后必须在服务器上再 `rev-parse`
+  一次；两者一致才算「已提交、已同步」。这次正是「容器里 grep 不到新函数」暴露的。
+
+### 20.7 顺手修掉一个定时炸弹
+
+- `backend/tests/test_backtest_weights.py:452` 断言命名空间只有三段（`<权重>:<口径>`）。
+  本机无 Mongo → 指纹为空 → 仍是绿；**在有数据的容器里会多出第四段而失败**。
+- 改成显式 `patch.object(sc, "data_fingerprint", return_value="")` 保住原命题，并新增
+  `test_default_namespace_carries_fingerprint_as_fourth_segment` 钉住新形状。
+- 本机 `test_backtest_weights + test_score_cache + test_score_cache_fingerprint +
+  test_walk_forward_cache_line` → `Ran 104 / OK`。
+
+### 20.8 一个附带读数
+
+- 该 3 个月段现在 `bars_missing=1`（`rc=3`，`incomplete=True`），两次跑都是 1。不是本轮引入
+  （本轮只动了缓存命名空间），但说明池子里有 1 只在这一窗口缺 K 线；记档，下一轮若做
+  「复现性」专题时一并查清是哪只。
