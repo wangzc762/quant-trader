@@ -17554,3 +17554,81 @@ rule_upgrade(推断)  观测 11 条（组内 27 行）  5 日 +2.69% 胜率 81.8
 2. 池内口径的有效样本只有 22 条，未来任何「来源/风控/档位」比较都要同时报两个 n；
 3. `decision_source` 现在只有今天 15 条是真值，等积累到两周再看「列口径 vs 推断口径」
    是否给出同样的结论 —— 那是对推断规则本身的检验。
+
+## 第 7 轮 · analyze（2026-11-20 下午）：快速分析没法回溯，`analysis_date` 只是个标签
+
+### 一、我差点做错的实验
+
+这一轮本来想做一件看起来最划算的事：**拿历史筛选文档重放一遍分析层**，用
+30 个已知未来收益的 `(日, 代码)` 让模型「盲猜」，直接测出分析层有没有增量信息 ——
+不用等两周、成本只有几十次快模型调用。
+
+动手前先读了一遍 `analyze_stock_fast` 的取数路径（`backend/engine/analyst.py:1535`）：
+
+| 输入 | 取数方式 | 是否按 `analysis_date` 截断 |
+|---|---|---|
+| 技术面 | `evaluate_symbol(code, instrument_type)`（`:1563`，**不传 `as_of_date`**） | 否 |
+| 新闻面 | `score_news_sentiment(code, instrument_type)`（`:1571`） | 否 |
+| 现价 | `get_batch_quotes([code])`（`:1580`） | 否（真实行情） |
+| 历史结论 | `signal_history.for_prompt(code)`（`:1592`） | 否（含未来） |
+| 大盘档位 | `_market_context()`（`:1612`） | 否（当前档位） |
+
+而 `analysis_date` 在这条路径上唯一的用处是**拼进 prompt 文本**（`:1620` →
+`build_fast_prompt` 的 `"日期": analysis_date`）。
+
+也就是说：**给一个过去日期，得到的是「今天的数据 + 过去的日期标签」。** 这种
+实验做出来会把未来信息当预测卖出，结论必然漂亮且必然错误。
+
+### 二、深层路径不是这样
+
+`analyze_stock`（`:637`）把 `analysis_date` 交给 TradingAgents
+（`:733`）和 `ta_data_bridge.market_data(code, analysis_date, analysis_date)`
+（`:698`），由外部代理按该日期取数 —— 所以深度分析**是**按日点的，只是单次
+约 1.38 元、699 秒（第 39 轮实测）。用它对 30 个历史点做重放要 ≈41 元、6 小时。
+
+**两条路径的日期语义不对称**，而且这个不对称没有任何地方写下来。
+
+### 三、本轮要做的事
+
+**A. 显示层：`--bench pool` 时分组行要印池内超额**（上一轮 test 发现）
+
+现在文本分组行印的是裸收益：
+
+```
+rule_upgrade(推断)  观测 11 条（组内 27 行）  5 日 +2.69% 胜率 81.8%
+```
+
+开着 `--bench pool` 会让人误以为超额也已对齐；JSON 里其实有两套（`excess.rows`）。
+改法：池内口径下分组行追加一段池内超额（均值/中位/胜率/n），裸收益保留并标注。
+
+**B. 把「快速分析不可回溯」变成运行时会响的事**
+
+在 `analyze_stock_fast` 里，当 `analysis_date` 不是今天时打一条 WARNING，说明
+「取数仍是当前值，本函数不支持按日点重放」；并在 docstring 里写清两条路径的
+日期语义差异。配一个测试把行为钉住（传过去日期 → 有 warning；技术面调用**不带**
+`as_of_date`）。
+
+### 四、并行拆分（文件互斥）
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `pool-excess-text` | `backend/scripts/analysis_value.py` + `backend/tests/test_analysis_value.py` | 分组行印池内超额（`--bench pool` 时），默认口径逐字节不变 |
+| `fast-date-warning` | `backend/engine/analyst.py` + 新建 `backend/tests/test_analyst_fast_date.py` | 过去日期 → WARNING（每进程一次）+ docstring 写清语义 + 行为钉住 |
+| 我 | journal/HANDOFF、容器全量、真机验收 | 两个改动合并后统一验证 |
+
+### 五、预登记
+
+1. `--bench index`（默认）时，分组行输出**逐字节不变**；
+2. `--bench pool` 时分组行出现池内超额，且数值与 JSON `excess.rows` 一致
+   （真机：`rule_upgrade(推断)` 5 日 +1.76%、`model(推断)` +0.86%）；
+3. 行宽 ≤100 列；
+4. `analyze_stock_fast(code, "2026-01-02")` → 一条 WARNING、且
+   `evaluate_symbol` 收到的 kwargs 里**没有** `as_of_date`；
+5. 传今天或不传日期 → 不产生 WARNING；
+6. 容器全量 ≥8357 且 0 失败。
+
+### 六、不做
+
+- 不做 `analyze_stock_fast` 的按日点改造：技术面有 `as_of_date` 可用，但新闻/行情/
+  历史结论/档位都没有历史快照，改一半只会产出「半真半假」的 prompt，比不能回溯更危险；
+- 不重放深度分析（41 元 + 6 小时，收益还没证明存在）。
