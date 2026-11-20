@@ -2894,8 +2894,11 @@ class BacktestEngine:
             all_dates.update(df["date"].astype(str).tolist())
 
         if loaded == 0:
-            return (f"universe={len(self.universe)} 只，但 K 线缓存为空："
+            text = (f"universe={len(self.universe)} 只，但 K 线缓存为空："
                     f"prefetch 没有取到数据（检查 bar_store/日线库）")
+            # 只在这一态追加：缓存不空（帧在、只是日期不在窗口内）与可写集合
+            # 都不是「拒写导致预取落空」，多一句提示只会让人查错方向。
+            return text + self._snapshot_readonly_hint()
 
         if all_dates:
             ordered = sorted(all_dates)
@@ -2907,6 +2910,49 @@ class BacktestEngine:
             coverage = "帧无 date 列，无法确定覆盖区间"
         return (f"K 线已加载 {loaded} 只，窗口 "
                 f"[{self.start_date}, {self.end_date}] 内无交易日（{coverage}）")
+
+    # 追加提示必须仍然读得下去：集合名来自环境变量（可能很长 / 带空白），
+    # 而原报错本身就在一行里。两个上限一起保证「附加 ≤200 字符、不起换行」。
+    _SNAPSHOT_HINT_MAX_CHARS = 200
+    _SNAPSHOT_COLL_MAX_CHARS = 48
+
+    def _snapshot_readonly_hint(self) -> str:
+        """缓存为空且本进程的集合不可写时，返回一句补救提示；否则空串。
+
+        背景（2026-11-20 实测）：`bar_store.save_bars()` 对非线上集合
+        （`QUANT_BARS_COLLECTION=daily_bars_frozen` 这类实验快照）默认整批拒写
+        并返回 0。于是 prefetch 明明取到了帧，却一行都没落库，`_bars_cache`
+        为空，`run()` 直接 `status="error"`。fail-closed 的方向是对的，但原文本
+        只说「检查 bar_store/日线库」——库是好的，正确动作是加 `--bars-offline`
+        （只读离线模式），或显式 `QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1` 放行写入。
+
+        只做旁路探测，不改变任何原有语义：
+        - import 失败 / `write_allowed()` 抛异常 → 按「可写」处理，返回空串；
+        - 拿不到 `COLL` → 只写「当前集合」，不编造集合名；
+        - 调用点只有 `_empty_days_reason()` 的「缓存为空」分支，「不可写但缓存
+          不空」「可写但缓存为空」都不追加。
+
+        副作用：`write_allowed()` 首次调用会打一条 WARNING（每进程一次），与
+        `save_bars()` 里那条同源，只是提前到诊断时刻。
+        """
+        try:
+            from backend.engine import bar_store
+
+            if bar_store.write_allowed():
+                return ""
+            coll = str(getattr(bar_store, "COLL", "") or "")
+            env_key = str(getattr(bar_store, "ALLOW_SNAPSHOT_WRITE_ENV", "") or
+                          "QUANT_BARS_ALLOW_SNAPSHOT_WRITE")
+        except Exception:
+            # 探测失败按「可写」处理：宁可少一句提示，也不要凭空造一个建议。
+            return ""
+        coll = " ".join(coll.split())          # 压掉换行/空白，保证仍是单行
+        if len(coll) > self._SNAPSHOT_COLL_MAX_CHARS:
+            coll = coll[:self._SNAPSHOT_COLL_MAX_CHARS] + "…"
+        target = f"当前集合 {coll} " if coll else "当前集合"
+        hint = (f"（{target}是实验快照，默认只读；"
+                f"请加 --bars-offline，或设 {env_key}=1）")
+        return hint[:self._SNAPSHOT_HINT_MAX_CHARS]
 
     def _hold_days(self, buy_date: str, sell_date: str) -> int:
         try:
