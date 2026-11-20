@@ -11,6 +11,7 @@
 """
 import json
 import logging
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,6 +38,38 @@ TRACK_PATH = Path(__file__).resolve().parents[2] / "data" / "recommendation_trac
 # 周报透传的周期统计字段，顺序即 payload 里每个周期 dict 的键序。
 RECOMMENDATION_FIELDS = ("n", "mean_ret", "median_ret", "mean_excess",
                          "median_excess", "win_rate", "win_rate_excess")
+
+# Markdown 章节标题，**顺序即编号**：`## N.` 由 `_section_heading` 按位置算出来。
+# 新节只追加在末尾（编号自动顺延），既有各节的标题字符串一个都不用动。
+SECTION_TITLES = (
+    "任务执行统计",
+    "失败与耗时",
+    "数据新鲜度（截至目前，不限本周）",
+    "账户分析摘要",
+    "信号与安全门",
+    "回测",
+    "告警",
+    "备份",
+    "版本信息",
+    "警告",
+    "推荐留痕",
+    "机会成本",
+)
+
+# 正文行的显示宽度上限（东亚宽字符算 2 列）：机会成本那一行要能塞进终端。
+LINE_WIDTH = 100
+
+# 机会成本块里三个「臂」的顺序与键名（引擎 `summarize` 的口径）。
+HOLDING_COST_ARMS = ("affordable", "top", "index")
+
+
+def _section_heading(title: str) -> str:
+    """``title`` → ``## N. title``；编号取自 ``SECTION_TITLES`` 里的位置。"""
+    try:
+        number = SECTION_TITLES.index(title) + 1
+    except ValueError:  # 标题没登记：不加编号也比抛异常强
+        return f"## {title}"
+    return f"## {number}. {title}"
 
 
 def iso_week_of(day: date) -> str:
@@ -260,6 +293,166 @@ def _track_block(start: date, end: date, track_path=None) -> dict | None:
         return None
 
 
+# ── 机会成本：不空仓会怎样（旁路，只读）──────────────────────────────────────
+
+def _as_float(value) -> float | None:
+    """宽松转 float；``None`` / 布尔 / 非数值 / ``nan`` / ``inf`` 一律 ``None``。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _as_int(value) -> int | None:
+    """宽松转 int；认不出来返回 ``None``（不把「缺值」读成 0）。"""
+    number = _as_float(value)
+    return None if number is None else int(number)
+
+
+def _holding_cost_module():
+    """惰性 import 机会成本引擎；还没落地 / 坏了都返回 ``None``。"""
+    try:
+        from backend.research import holding_cost
+    except Exception as e:  # noqa: BLE001 - 引擎缺席只是少一节
+        logger.warning("机会成本引擎不可用: %s", e)
+        return None
+    return holding_cost
+
+
+def _load_documents(start: date, end: date) -> list[dict]:
+    """本周的筛选文档（只读 Mongo）；Mongo 缺席 / 读失败都当「没有文档」。"""
+    try:
+        from backend.scripts import recommendation_review
+        documents = recommendation_review.load_documents(
+            start.isoformat(), end.isoformat())
+    except Exception as e:  # noqa: BLE001 - 旁路缺数据不能拖垮周报
+        logger.warning("读取筛选文档失败: %s", e)
+        return []
+    return [doc for doc in (documents or []) if isinstance(doc, dict)]
+
+
+def _make_series_for():
+    """行情取数器：``code -> {YYYY-MM-DD: 收盘}``（带缓存）；失败返回 ``None``。
+
+    ``analysis_value.make_series_for()`` 背后是 ``bar_store.load_bars``，返回的是
+    DataFrame（``(dates, closes)`` 二元组同族）；而机会成本引擎
+    ``holding_cost.summarize`` 的契约是 ``code -> {日期: 收盘}``（与
+    ``analysis_value.pool_returns`` 同口径）。仓库里已经有这个适配器
+    ``analysis_value._pool_series``（``pool_means_for`` 用的就是它），直接复用，
+    避免两套「日期 / 价格归一」逻辑漂移。
+    """
+    try:
+        from backend.scripts import analysis_value
+        return analysis_value._pool_series(analysis_value.make_series_for())
+    except Exception as e:  # noqa: BLE001 - 行情库缺席 → 整节省略
+        logger.warning("初始化行情取数器失败: %s", e)
+        return None
+
+
+def _total_assets() -> float | None:
+    """实盘账户总资产（可用现金 + 持仓市值）；读不到返回 ``None``。
+
+    读法照抄 ``backend/scripts/audit_production.py`` 的账户块：
+    ``load_account_state()`` 取 ``(account_summary, holdings)``，``_account_view``
+    归一成可用现金与持仓市值。**不能用** ``total_investment``（那是净投入）。
+    只读；MySQL 缺席 / 表为空 / 字段缺失都在这里兜底成 ``None``。
+    """
+    try:
+        from backend.scripts import audit_production as audit
+        account, holdings = audit.load_account_state()
+        view = audit._account_view(account, holdings)
+        cash = _as_float(view.get("available_cash")) or 0.0
+        value = _as_float(view.get("total_current_value")) or 0.0
+    except Exception as e:  # noqa: BLE001 - 账户读不到 → 整节省略
+        logger.warning("读取账户总资产失败: %s", e)
+        return None
+    total = cash + value
+    return total if total > 0 else None
+
+
+def _holding_cost_cell(cell) -> dict:
+    """单个「组 × 周期」单元格 → ``{"mean", "win", "n"}``（缺的键不写）。"""
+    if not isinstance(cell, dict):
+        return {}
+    out = {}
+    mean = _as_float(cell.get("mean"))
+    if mean is not None:
+        out["mean"] = round(mean, 2)
+    win = _as_float(cell.get("win"))
+    if win is not None:
+        out["win"] = round(win, 1)
+    out["n"] = max(_as_int(cell.get("n")) or 0, 0)
+    return out
+
+
+def _holding_cost_normalised(payload) -> dict | None:
+    """把引擎输出裁成周报口径；没有可渲染的数字就返回 ``None``（整节省略）。"""
+    if not isinstance(payload, dict):
+        return None
+    days = _as_int(payload.get("days")) or 0
+    raw = payload.get("horizons")
+    if days <= 0 or not isinstance(raw, dict):
+        return None
+    horizons = {}
+    for key, cell in raw.items():
+        horizon = _horizon_number(key)
+        if horizon < 1 or not isinstance(cell, dict):
+            continue
+        arms = {}
+        for arm in HOLDING_COST_ARMS:
+            stats = _holding_cost_cell(cell.get(arm))
+            if stats:
+                arms[arm] = stats
+        if arms:
+            horizons.setdefault(horizon, arms)
+    if not horizons:
+        return None
+    means = [stats.get("mean") for arms in horizons.values()
+             for stats in arms.values()]
+    if not any(mean is not None for mean in means):
+        return None
+    return {
+        "days": days,
+        "affordable_days": max(_as_int(payload.get("affordable_days")) or 0, 0),
+        "horizons": dict(sorted(horizons.items())),
+    }
+
+
+def _holding_cost_block(start: date, end: date, documents=None,
+                        series_for=None, cash=None) -> dict | None:
+    """本周「机会成本」块：如果买下本周买得起的候选，会怎样。**只读**。
+
+    任何一环不可用（引擎 import 失败、没有文档、没有账户资产、行情库缺席、
+    ``summarize`` 抛异常、返回 ``days=0``）都让整块消失 —— 省略而不是打印 0，
+    更不能让周报生成失败：旁路观测坏掉不该拖垮主报告。
+
+    ``documents`` / ``series_for`` / ``cash`` 只给测试注入假数据用，不传就取真源。
+    """
+    module = _holding_cost_module()
+    if module is None:
+        return None
+    try:
+        documents = _load_documents(start, end) if documents is None else documents
+        if not documents:
+            return None
+        total = _as_float(_total_assets() if cash is None else cash)
+        if total is None or total <= 0:
+            return None
+        series_for = _make_series_for() if series_for is None else series_for
+        if series_for is None:
+            return None
+        payload = module.summarize(documents, series_for, cash=total)
+        return _holding_cost_normalised(payload)
+    except Exception as e:  # noqa: BLE001 - 机会成本是旁路，坏了不能拖垮周报
+        logger.warning("计算机会成本失败: %s", e)
+        return None
+
+
 def build_payload(iso_week: str, store=None,
                   generated_at: datetime | None = None,
                   track_path=None) -> dict:
@@ -352,6 +545,10 @@ def build_payload(iso_week: str, store=None,
     block = _track_block(start, end, track_path)
     if block is not None:
         payload["recommendations"] = block
+    # 机会成本同样只追加在**最后**：拿不到数据就整节省略，键也不出现。
+    holding = _holding_cost_block(start, end)
+    if holding is not None:
+        payload["holding_cost"] = holding
     return payload
 
 
@@ -430,7 +627,7 @@ def _render_recommendations(block) -> list[str]:
     if not isinstance(horizons, dict) or not horizons:
         return []
     lines = [
-        "## 11. 推荐留痕",
+        _section_heading("推荐留痕"),
         "",
         f"本周 {block.get('start')} ~ {block.get('end')}，"
         f"{_track_count(block.get('rows'))} 行",
@@ -449,6 +646,119 @@ def _render_recommendations(block) -> list[str]:
             f"{_track_number(cell.get('mean_excess'))} | "
             f"{_track_number(cell.get('median_excess'))} | "
             f"{_track_rate(cell.get('win_rate_excess'))} |")
+    lines.append("")
+    return lines
+
+
+def _display_width(text) -> int:
+    """显示宽度：东亚宽 / 全角字符算 2 列（``east_asian_width`` 的 W/F）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in str(text))
+
+
+def _holding_cost_pct(value) -> str | None:
+    """收益率单元格：``-1.49%``（引擎给的就是百分数，不再乘 100）。"""
+    number = _as_float(value)
+    return None if number is None else f"{number:+.2f}%"
+
+
+def _holding_cost_win(value) -> str | None:
+    """胜率单元格：``30.4%``。
+
+    引擎口径是 0–100 的百分数；这里额外兼容 0..1 的小数（两种口径都出现过），
+    否则 ``0.304`` 会被渲染成 ``0.3%``。
+    """
+    number = _as_float(value)
+    if number is None:
+        return None
+    if 0.0 <= number <= 1.0:
+        number *= 100.0
+    return f"{number:.1f}%"
+
+
+def _holding_cost_arm(label: str, stats, *, win: bool = False) -> str | None:
+    """一个臂的文本：``买得起 5 日 -1.49%（胜 30.4%，n=23）``；无均值就省略。"""
+    if not isinstance(stats, dict):
+        return None
+    mean = _holding_cost_pct(stats.get("mean"))
+    if mean is None:
+        return None
+    extras = []
+    if win:
+        rate = _holding_cost_win(stats.get("win"))
+        if rate is not None:
+            extras.append(f"胜 {rate}")
+    n = _as_int(stats.get("n"))
+    if n is not None and n > 0:
+        extras.append(f"n={n}")
+    tail = "（" + "，".join(extras) + "）" if extras else ""
+    return f"{label} {mean}{tail}"
+
+
+def _holding_cost_has_mean(cell) -> bool:
+    """这个周期下是否至少有一个臂带着均值（全是 ``None`` 就没法渲染）。"""
+    return any(isinstance(stats, dict) and stats.get("mean") is not None
+               for stats in (cell or {}).values())
+
+
+def _holding_cost_pick(horizons: dict) -> int | None:
+    """展示用的周期：优先 5 日，否则取最小的「有数字」的周期。"""
+    usable = [h for h in sorted(horizons) if _holding_cost_has_mean(horizons[h])]
+    if not usable:
+        return None
+    return 5 if 5 in usable else usable[0]
+
+
+def _holding_cost_wrap(head: str, arms: list[str],
+                       width: int = LINE_WIDTH) -> list[str]:
+    """把各臂拼成每行不超过 ``width`` 显示列的 1~N 行（``｜`` 分隔）。
+
+    只有数据真的长到 100 列放不下时才换行 —— 正常一周就是示例里那一行。
+    """
+    lines = []
+    current = head
+    started = False  # 当前行是否已经放了臂
+    for arm in arms:
+        candidate = f"{current}{'｜' if started else ''}{arm}"
+        if started and _display_width(candidate) > width:
+            lines.append(current)
+            current = "  " + arm
+        else:
+            current = candidate
+        started = True
+    lines.append(current)
+    return lines
+
+
+def _render_holding_cost(block) -> list[str]:
+    """``## 12. 机会成本`` 一节；没有可用数据时返回空列表（整节省略）。"""
+    if not isinstance(block, dict):
+        return []
+    days = _as_int(block.get("days")) or 0
+    horizons = block.get("horizons")
+    if days <= 0 or not isinstance(horizons, dict):
+        return []
+    table = {}
+    for key, cell in horizons.items():
+        horizon = _horizon_number(key)
+        if horizon >= 1 and isinstance(cell, dict):
+            table.setdefault(horizon, cell)
+    horizon = _holding_cost_pick(table)
+    if horizon is None:
+        return []
+    cell = table[horizon]
+    arms = []
+    bought = _holding_cost_arm(f"买得起 {horizon} 日",
+                               cell.get("affordable"), win=True)
+    if bought:
+        arms.append(bought)
+    for arm, label in (("top", "前 5 只"), ("index", "沪深300")):
+        text = _holding_cost_arm(label, cell.get(arm))
+        if text:
+            arms.append(text)
+    arms.append("现金 0.00%")
+    lines = [_section_heading("机会成本"), ""]
+    lines += _holding_cost_wrap(f"本周 {days} 个交易日：", arms)
     lines.append("")
     return lines
 
@@ -574,6 +884,7 @@ def render_markdown(payload: dict) -> str:
         lines.append("")
 
     lines += _render_recommendations(payload.get("recommendations"))
+    lines += _render_holding_cost(payload.get("holding_cost"))
 
     lines += ["---", "", f"**{payload['disclaimer']}**", ""]
     return "\n".join(lines)
