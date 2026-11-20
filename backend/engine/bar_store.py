@@ -762,6 +762,41 @@ def guess_type(code: str) -> str | None:
     return None
 
 
+def _last_date_by_code(codes, *, with_counts: bool = False):
+    """一次聚合取 {code: 最大日期}；失败返回 {}（调用方回落旧排序）。
+
+    给 `warmup()` 的候选轮换用。以前「库里其它标的」按代码字母序截取
+    `max_refresh` 只，而字母序几乎不随时间变化，于是每天被刷的永远是同一批
+    字母序靠前的代码（实测库里 777 个代码，209 只自 2026-11-05 起再没更新
+    过）。要做到「最旧的先刷」就得知道每只标的的最后日期，逐只 `coverage()`
+    是 N 次往返，这里用一条 `$group` + `$max` 一次取完，走 (code, date)
+    复合索引。
+
+    任何异常（代码列表为空、集合不可用、文档缺字段）都返回 `{}`：不抛出、
+    也不记 warning —— 轮换只是让配额分配更公平，取不到日期就退回原有排序，
+    不该因为一个排序优化让整个预热失败。
+    """
+    try:
+        codes = [str(c) for c in codes]
+        if not codes:
+            return {}
+        c = _coll()
+        if c is None:
+            return {}
+        rows = c.aggregate([
+            {"$match": {"code": {"$in": list(codes)}}},
+            {"$group": {"_id": "$code", "last": {"$max": "$date"},
+                        "n": {"$sum": 1}}},
+        ])
+        if with_counts:
+            return {row["_id"]: (row.get("last"), int(row.get("n") or 0))
+                    for row in rows}
+        return {row["_id"]: row["last"] for row in rows}
+    except Exception as e:
+        logger.debug("读取各标的最后日线日期失败，回落按代码排序: %s", e)
+        return {}
+
+
 def warmup(years: int = 3, refresh_stored: bool = True,
            max_refresh: int = 300) -> dict:
     """把自选池+持仓的历史日线一次性拉全落库。
@@ -769,6 +804,17 @@ def warmup(years: int = 3, refresh_stored: bool = True,
     一次性把请求集中付掉，之后选股/分析/回测每天最多补一根当日 K 线。
     refresh_stored=True 时顺带把库里其它标的（选股候选等）也补到最新，
     否则它们会一直停在上次被分析的那天。
+
+    「其它标的」按**最后日期最旧优先**轮换（2026-11-20 改）。原因：这段
+    以前按代码字母序排序再取前 `max_refresh` 只，而字母序几乎不随时间变化，
+    于是每天被刷的永远是同一批字母序靠前的代码 —— 实测库里 777 个代码、
+    `max_refresh` 300，当天更新的 285 只里 281 只代码 < 400000，209 只自
+    2026-11-05 起再没动过（科创板 688xxx、ETF 5xxxxx 首当其冲），63.7% 的
+    池子日线陈旧，而技术分照旧在这些旧帧上算出来。现在先一次聚合取每只
+    标的的最后日期，按日期升序排序后截断，配额就会自然轮转，最陈旧的先补
+    上；未定稿（`hot`）的仍排最前，同日期按代码升序，完全取不到日期的
+    （`""`）排在同一档最前。聚合失败时**回落旧的字母序排序** —— 轮换是
+    配额分配上的优化，不能因为它让预热整体失败。
     """
     import time
     from backend.engine.qbot_strategies import _fetch_daily_bars, _fetch_daily_bars_extended
@@ -843,7 +889,24 @@ def warmup(years: int = 3, refresh_stored: bool = True,
             # 未定稿的排前面：max_refresh 是硬上限，库里 300+ 只候选时
             # 排在后面的会被截掉。盘中写坏的那几根是最该优先重抓的。
             hot = _unsettled_today()
-            others.sort(key=lambda x: (0 if x in hot else 1, x))
+            # 其余按「最后日期升序」轮换（最旧的先刷），同日期按代码升序。
+            # 不能只按代码排：那个顺序几乎不随时间变化，配额会被永久砸在
+            # 同一批字母序靠前的代码上（实测 209 只自 2026-11-05 起没动过）。
+            # 但「最旧优先」会把历史只有十几根的次新标的（日期很新）挤到队尾，
+            # 它们本来靠字母序还能轮上一半机会去补深。所以在同一个聚合里把
+            # 条数也取回来，给「条数不足 MIN_BARS」单独一档，排在 literally
+            # 陈旧的那批之前 —— 否则修好陈旧率的同时会饿死次新股。
+            summary = _last_date_by_code(others, with_counts=True)
+            if summary:
+                def _rotation_key(code):
+                    last, have = summary.get(code, ("", 0))
+                    return (0 if code in hot else 1,
+                            0 if have < MIN_BARS else 1,
+                            last or "", code)
+                others.sort(key=_rotation_key)
+            else:
+                # 取不到日期就保持原行为：轮换失效好过预热失败。
+                others.sort(key=lambda x: (0 if x in hot else 1, x))
             others = others[:max_refresh]
         except Exception:
             others = []

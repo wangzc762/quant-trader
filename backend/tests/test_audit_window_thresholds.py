@@ -74,6 +74,8 @@ def _green_loaders():
         "load_regime": mock.Mock(return_value={
             "regime": "进攻", "allow_buy": True, "close": 4000.0,
             "ma20": 3900.0, "ma60": 3800.0, "drawdown_pct": 2.5}),
+        # 体检新增「日线陈旧」取数：不桩会连库，无 Mongo 时污染 stderr
+        "summarize_staleness": mock.Mock(return_value=None),
     }
 
 

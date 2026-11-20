@@ -128,6 +128,11 @@ DEEP_SLOT_STRATEGY_KEYS = ("top", "random")
 #: 日子才出一行。取 3 而不是 1：周末 + 节假日连休两天不跑批是常态，第 3 天还
 #: 没有深析行才说明「深析这条路径根本没被走到」。
 DEEP_DORMANT_MIN_DAYS = 3
+#: 「日线陈旧」的展示门槛：池子里超过这个比例的股票日线还停在「最新交易日」之前
+#: 老远，才在报表末尾出一行。取 0.20 而不是 0：每天都有几只停牌 / 退市 / 刚入池
+#: 还没补历史的票，个位数比例的陈旧是刷新节奏的正常抖动；天天印一行只会让人对
+#: 「陈旧」两个字脱敏，真到六成的时候反而不看了。
+STALE_RATIO_WARN = 0.20
 #: 北京时间固定偏移（项目里不用 tzdata：容器不保证装得上，见 ``job_defs``）。
 SHANGHAI = timezone(timedelta(hours=8))
 
@@ -971,9 +976,70 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
     }
 
 
+def summarize_staleness(staleness: dict | None = None) -> dict | None:
+    """把 ``bar_store.staleness()`` 压成报表用的那一小块；取不到 → ``None``。
+
+    为什么单开一格：日线那一行只报「最新日期 + 覆盖只数」，这两项都好看着呢
+    —— 只要**还有一根**当天的 K 线，覆盖数就是满的。可线上是 777 只里有 495 只
+    停在更早的日子（63.7%）：技术分是在两周前的帧上算的，却照样进排名、照样
+    被深析挑走。这个视图回答的就是「多少只的日线其实已经是旧的、最旧是哪天」，
+    让「覆盖 777 只」不再冒充「777 只都新鲜」。
+
+    参数:
+        staleness: ``bar_store.staleness()`` 的原始读数。``None`` 时**自己调**
+            一次（惰性 import：本文件顶层零业务依赖）；调用抛异常、模块缺席、
+            库不可用都当作「没有这一块」，绝不往上冒泡。
+
+    返回:
+        ``None``，或按插入顺序（``--json`` 的键序）：
+
+        - ``"symbols"``：池子里有日线的只数（``int``，> 0）；
+        - ``"stale_count"``：其中日线陈旧、不再参与「今天」的只数（``int``）；
+        - ``"stale_ratio"``：陈旧占比（原样透传，不在这里重算 / 四舍五入）；
+        - ``"last_trading_day"``：库里的最新交易日（``YYYY-MM-DD``，缺失时空串）；
+        - ``"oldest_day"``：``oldest`` 列表里最旧的那一天（缺失时空串）。
+
+    ``available`` 为假、``symbols <= 0``（空池子没有「占比」可言）、
+    ``stale_ratio`` 缺失 / 脏值 —— 一律 ``None``：没有读数就整行不出现，不拿
+    0% 冒充「都新鲜」。
+    """
+    if staleness is None:
+        try:
+            from backend.engine import bar_store
+
+            staleness = bar_store.staleness()
+        except Exception:                   # noqa: BLE001 - 一行展示不配拖垮体检
+            return None
+    if not isinstance(staleness, Mapping):
+        return None
+    if not staleness.get("available"):
+        return None
+    symbols = _as_int(staleness.get("symbols"))
+    ratio = _num(staleness.get("stale_ratio"))
+    if symbols <= 0 or ratio is None:
+        return None                     # 空池子 / 没有占比：不渲染，也不伪造 0
+
+    oldest_day = ""
+    oldest = staleness.get("oldest")
+    if isinstance(oldest, (list, tuple)):
+        days = [_text(item.get("last")) for item in oldest
+                if isinstance(item, Mapping)]
+        days = [day for day in days if day is not None]
+        if days:
+            oldest_day = min(days)      # ISO 日期串：字典序即时间序
+    return {
+        "symbols": symbols,
+        "stale_count": _as_int(staleness.get("stale_count")),
+        "stale_ratio": ratio,
+        "last_trading_day": _text(staleness.get("last_trading_day")) or "",
+        "oldest_day": oldest_day,
+    }
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None,
-                 deep_slot_strategy=None, pairs=None, **kwargs) -> dict:
+                 deep_slot_strategy=None, pairs=None, staleness=None,
+                 **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -998,6 +1064,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         pairs: 深析配对总览（:func:`summarize_pairs` 的返回值）。给了才追加
             ``"pairs"`` 键（**最末尾**）；``None`` 时一个键都不加，既有输出与
             既有夹具逐字节不变。
+        staleness: 日线陈旧视图（:func:`summarize_staleness` 的返回值）。给了才
+            追加 ``"staleness"`` 键（**最末尾**，``pairs`` 之后）；``None`` 时
+            一个键都不加 —— 取不到读数的日子不该多出一块空读数。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -1026,6 +1095,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           因此逐字节不变。
         - ``"pairs"``：仅在传了 :func:`summarize_pairs` 的读数时追加在**最末尾**
           （深度 vs 快速配对：次数 / 可比样本 / 一致命中 / Wilson 区间）。
+        - ``"staleness"``：仅在传了 :func:`summarize_staleness` 的读数时追加在
+          **最末尾**（日线陈旧：陈旧只数 / 池子只数 / 占比 / 最新交易日 / 最旧
+          的一天）。它是现有最后一个键，``pairs`` 也在它前面。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -1118,6 +1190,12 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     # deep_dormant 同一条规矩：没有可说的就不占位。
     if pairs is not None:
         report["pairs"] = pairs
+    # 日线陈旧：调用方读到读数才挂这个键（位置在最末尾，pairs 之后）。没传就
+    # 一个键都不加 —— 与 track / funnel / failures / deep_slot / deep_dormant /
+    # pairs 同一条规矩：没有可说的就不占位。它说的是「池子里有多少只的日线已经
+    # 是旧的」，既不是某一天的快照，也不是某段窗口的统计，所以永远排在最后。
+    if staleness is not None:
+        report["staleness"] = staleness
     return report
 
 
@@ -1805,6 +1883,44 @@ def pairs_line(report) -> str:
         f"配对：{total}/{PAIR_TARGET} 次（一致 {hits}/{comparable}{interval}）")
 
 
+def staleness_line(report) -> str:
+    """「日线陈旧」一行；没有这块 / 没超门槛时返回空串。
+
+    只读 ``report["staleness"]``（:func:`summarize_staleness` 的读数），不重新
+    取数 —— 文本报表与 ``--json`` 因此天然同源。渲染口径::
+
+        日线陈旧：495/777 只（63.7%｜最新交易日 2026-11-20｜最旧 2026-09-10）
+        日线陈旧：495/777 只（63.7%｜最新交易日 2026-11-20）
+
+    只有陈旧率**超过** :data:`STALE_RATIO_WARN` 才出行：20% 以内是刷新节奏的
+    正常抖动，天天印一行等于把门槛取消。行里三项必须都在 —— 陈旧只数 / 池子
+    只数、占比、最新交易日；缺一项就整行不出（那张表不是本视图产的，猜一个
+    反而更糟）。``oldest_day`` 只是锦上添花：空串时省略「｜最旧 …」这一段。
+
+    行宽：按 ``len()`` 近似（与 :func:`_clip_line` 及报表末尾的
+    ``line[:LINE_WIDTH]`` 同一口径）。示例行 52 字符，远在 :data:`LINE_WIDTH`
+    以内；只有日期字段本身是脏值（超长串）时 :func:`_clip_line` 才会动手，截掉
+    的是尾巴上的「最旧」那一段 —— 前面三项才是这一行的论点。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("staleness")
+    if not isinstance(block, Mapping):
+        return ""
+    ratio = _num(block.get("stale_ratio"))
+    if ratio is None or ratio <= STALE_RATIO_WARN:
+        return ""                           # 没超门槛：与「没有这块」一样不出行
+    symbols = _as_int(block.get("symbols"))
+    stale_count = _as_int(block.get("stale_count"))
+    last_day = _text(block.get("last_trading_day"))
+    if symbols <= 0 or stale_count < 0 or last_day is None:
+        return ""                           # 三项缺一：不硬凑一行读数
+    oldest_day = _text(block.get("oldest_day"))
+    tail = f"｜最旧 {oldest_day}" if oldest_day else ""
+    return _clip_line(
+        f"日线陈旧：{stale_count}/{symbols} 只"
+        f"（{ratio * 100:.1f}%｜最新交易日 {last_day}{tail}）")
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -1891,8 +2007,9 @@ def format_report(report: dict) -> str:
     在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
     再补一行「深析」；``report["deep_dormant"]`` 的 ``days`` 到了门槛时补最后
     一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）；``report["pairs"]``
-    是映射且 ``n > 0`` 时再在**所有既有行之后**补一行「配对」。这几项缺失 / None /
-    类型不对 / 没到门槛时，整份输出逐字节不变。
+    是映射且 ``n > 0`` 时再在**所有既有行之后**补一行「配对」；``report["staleness"]``
+    的陈旧率超过 :data:`STALE_RATIO_WARN` 时补**最后**一行「日线陈旧」。这几项缺
+    失 / None / 类型不对 / 没到门槛时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
     """
@@ -1928,6 +2045,8 @@ def format_report(report: dict) -> str:
     dormant_text = deep_dormant_line(data)
     # 深析配对：只读 ``report["pairs"]``（没有台账 / 空台账时整块缺席）。
     pairs_text = pairs_line(data)
+    # 日线陈旧：只读 ``report["staleness"]``（陈旧率没超门槛时整行不出现）。
+    stale_text = staleness_line(data)
 
     lines = [
         _HEADER,
@@ -2007,6 +2126,12 @@ def format_report(report: dict) -> str:
     # 读成又一条当天读数。
     if pairs_text:
         lines.append(pairs_text)
+
+    # 日线陈旧压在最末：前面每一行说的都是「今天怎么样」，只有这一行说的是
+    # 「池子里有多少只的日线根本还没到今天」。读报表的人从上往下读，最后落下
+    # 的一眼就是「六成是旧帧」—— 这正是要让人看见的那件事。
+    if stale_text:
+        lines.append(stale_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
@@ -2401,6 +2526,14 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                           # noqa: BLE001 - 同上
         pairs = None
 
+    # 日线陈旧：同样只读、纯展示。bar_store 不在 / 库不可用 / 空池子都落到
+    # 「没有这一行」—— 不进 warnings、不动 rc。「覆盖 777 只」与「777 只都
+    # 新鲜」是两件事，这里只负责把后者单独说出来。
+    try:
+        staleness = summarize_staleness()
+    except Exception:                           # noqa: BLE001 - 同上
+        staleness = None
+
     # 信号漏斗：同样只读、纯展示。台账缺失 / 读失败 → None → 整块省略，
     # 不进 warnings、不动 rc（「今天 0 条信号」绝不能由读不到伪造出来）。
     try:
@@ -2427,6 +2560,7 @@ def main(argv: list[str] | None = None) -> int:
         signal_rows=signal_rows,
         deep_slot_strategy=deep_slot_strategy,
         pairs=pairs,
+        staleness=staleness,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,

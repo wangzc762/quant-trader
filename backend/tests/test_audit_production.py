@@ -59,6 +59,9 @@ def _stubbed(*, docs=(), newest=None, codes=0, account=None, holdings=(),
         "load_bars_state": mock.Mock(return_value=(newest, codes)),
         "load_account_state": mock.Mock(return_value=(account, list(holdings))),
         "load_regime": mock.Mock(return_value=regime or {}),
+        # 体检新增的「日线陈旧」也要连库；无 Mongo 环境会走 DNS 重试并往
+        # stderr 写一行，让「全部绿色」类用例的 assertEqual(err, "") 失败。
+        "summarize_staleness": mock.Mock(return_value=None),
     }
     if fail:
         stubs[fail] = mock.Mock(side_effect=RuntimeError("boom"))
