@@ -191,9 +191,23 @@ def namespace_prefix(namespace: str) -> str:
     return str(namespace or "")
 
 
+def is_legacy_prefix(namespace: str, current_namespace: str) -> bool:
+    """``namespace`` 是不是当前命名空间的**严格段级前缀**（加指纹段之前的老键）。
+
+    默认查询永远构造当前完整名字，因此这类老键已经命中不到 —— 它们是死数据。
+    但删不删仍交给 ``--include-legacy`` 决定：显式传 ``--score-cache-namespace``
+    的人可能确实在用某个老名字。
+    """
+    ns = str(namespace or "")
+    current = str(current_namespace or "")
+    if not ns or not current or ns == current:
+        return False
+    return current.startswith(ns + ":")
+
+
 def classify_namespace(namespace: str, current_namespace: str,
                        current_fingerprint: str,
-                       sample_fingerprint="") -> str:
+                       sample_fingerprint="", *, include_legacy: bool = False) -> str:
     """返回 ``current`` / ``stale`` / ``unknown`` 三态之一。
 
     判定顺序很重要：
@@ -206,7 +220,11 @@ def classify_namespace(namespace: str, current_namespace: str,
     3. 配置前缀不同（换了 K 线集合 / 权重 / 取数口径）→ ``unknown``：
        指纹自然不同，但那不是「这份数据过期」，交给人工判断。
     4. 任一指纹证据不等于当前指纹 → ``stale``。
-    5. 其余（没有指纹段、或指纹恰好等于当前但名字不同 —— 例如同一份数据换个
+    5. **``include_legacy`` 打开时**：名字是当前命名空间的严格前缀（例如加指纹段
+       之前的老键 ``daily_bars_frozen:<sig>:bo1``）→ ``stale``。这类键的唯一用途
+       是「查询时被过滤掉」—— 默认查询永远构造当前完整名字，所以它们再也命中
+       不到，等同于死数据。
+    6. 其余（没有指纹段、或指纹恰好等于当前但名字不同 —— 例如同一份数据换个
        权重签名/extra 标签）→ ``unknown``：不能证明作废。
     """
     if str(namespace or "") == str(current_namespace or ""):
@@ -214,6 +232,10 @@ def classify_namespace(namespace: str, current_namespace: str,
     current = _text(current_fingerprint)
     if not current:
         return STATE_UNKNOWN
+    if include_legacy and is_legacy_prefix(namespace, current_namespace):
+        # 段级前缀判定先做：老键可能只有两段（``<集合>:<权重>``），它的
+        # ``namespace_prefix`` 就是整个名字，按「配置前缀相等」那道门会被挡掉。
+        return STATE_STALE
     if namespace_prefix(namespace) != namespace_prefix(current_namespace):
         return STATE_UNKNOWN
     evidence = fingerprint_evidence(namespace, sample_fingerprint)
@@ -225,7 +247,7 @@ def classify_namespace(namespace: str, current_namespace: str,
 # ── 报告组装（纯函数，测试的主力）───────────────────────────────────────────
 
 def build_report(raw_rows, current_namespace: str,
-                 current_fingerprint: str) -> list[dict]:
+                 current_fingerprint: str, *, include_legacy: bool = False) -> list[dict]:
     """把 ``load_namespaces`` 的原始行补上状态并排序。
 
     入参每项：``{"namespace", "count", "fingerprint"}``（fingerprint 是文档样本
@@ -249,7 +271,7 @@ def build_report(raw_rows, current_namespace: str,
             "fingerprint": evidence[0] if evidence else "",
             "state": classify_namespace(
                 namespace, current_namespace, current_fingerprint,
-                item.get("fingerprint")),
+                item.get("fingerprint"), include_legacy=include_legacy),
         })
     rows.sort(key=lambda row: (_STATE_ORDER[row["state"]],
                                -row["count"], row["namespace"]))
@@ -496,6 +518,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--delete-stale", action="store_true",
         help="真删「陈旧」命名空间（默认 dry-run，绝不写库）")
+    parser.add_argument(
+        "--include-legacy", action="store_true",
+        help="连「当前命名空间的严格前缀」老键一起算作陈旧（加指纹段之前写的死数据）")
     return parser
 
 
@@ -503,12 +528,14 @@ def _run(args, collection: str) -> int:
     """扫描 →（可选）删除 → 输出。异常由 ``main`` 统一转成 rc 1。"""
     json_mode = bool(getattr(args, "json", False))
     delete_mode = bool(getattr(args, "delete_stale", False))
+    include_legacy = bool(getattr(args, "include_legacy", False))
 
     current_namespace = default_namespace()
     current_fingerprint = data_fingerprint()
 
     rows = build_report(load_namespaces(collection),
-                        current_namespace, current_fingerprint)
+                        current_namespace, current_fingerprint,
+                        include_legacy=include_legacy)
     summary = summarize(rows)
     unknown_rows = [row for row in rows if row["state"] == STATE_UNKNOWN]
 
@@ -532,7 +559,8 @@ def _run(args, collection: str) -> int:
             # 文本里再打一行删除后的复查，方便人工确认没有残留。
             try:
                 after_rows = build_report(load_namespaces(collection),
-                                          current_namespace, current_fingerprint)
+                                          current_namespace, current_fingerprint,
+                                          include_legacy=include_legacy)
                 after_summary = summarize(after_rows)
             except Exception as exc:              # noqa: BLE001 - 已删完，别报成失败
                 print(f"警告：删除后复查失败：{type(exc).__name__}: {exc}",

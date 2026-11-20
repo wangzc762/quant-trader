@@ -421,5 +421,76 @@ class ScoreCachePruneWidthTest(unittest.TestCase):
         self.assertIn("陈旧", out)
 
 
+class ScoreCachePruneLegacyTest(unittest.TestCase):
+    """``--include-legacy``：当前命名空间的严格段级前缀才算死数据。"""
+
+    def test_is_legacy_prefix_shapes(self):
+        self.assertTrue(prune.is_legacy_prefix(
+            "daily_bars_frozen:ba71fdf25724", CURRENT_NS))
+        self.assertTrue(prune.is_legacy_prefix(OLD_NS, CURRENT_NS))
+        # 自己不是自己的前缀；换个集合的键也不是。
+        self.assertFalse(prune.is_legacy_prefix(CURRENT_NS, CURRENT_NS))
+        self.assertFalse(prune.is_legacy_prefix(
+            "daily_bars:ba71fdf25724:bo1", CURRENT_NS))
+        self.assertFalse(prune.is_legacy_prefix("r19_fresh_a", CURRENT_NS))
+
+    def test_legacy_is_unknown_by_default(self):
+        legacy = "daily_bars_frozen:ba71fdf25724"
+        self.assertEqual(
+            prune.classify_namespace(legacy, CURRENT_NS, CURRENT_FP, ""),
+            prune.STATE_UNKNOWN)
+
+    def test_legacy_becomes_stale_when_enabled(self):
+        legacy = "daily_bars_frozen:ba71fdf25724"
+        self.assertEqual(
+            prune.classify_namespace(legacy, CURRENT_NS, CURRENT_FP, "",
+                                     include_legacy=True),
+            prune.STATE_STALE)
+        self.assertEqual(
+            prune.classify_namespace(OLD_NS, CURRENT_NS, CURRENT_FP, "",
+                                     include_legacy=True),
+            prune.STATE_STALE)
+
+    def test_legacy_flag_never_touches_current_or_other_collections(self):
+        self.assertEqual(
+            prune.classify_namespace(CURRENT_NS, CURRENT_NS, CURRENT_FP,
+                                     "", include_legacy=True),
+            prune.STATE_CURRENT)
+        self.assertEqual(
+            prune.classify_namespace("daily_bars:ba71fdf25724:bo1", CURRENT_NS,
+                                     CURRENT_FP, "", include_legacy=True),
+            prune.STATE_UNKNOWN)
+
+    def test_cli_counts_legacy_only_with_flag(self):
+        legacy = "daily_bars_frozen:ba71fdf25724"
+        rows = _rows((CURRENT_NS, 10, ""), (legacy, 500, ""),
+                     ("r19_fresh_a", 7, ""))
+        with _cli_env([rows]):
+            rc, out, _err = _run_cli([])
+        self.assertEqual(rc, 0)
+        self.assertIn("可清理 0 个", out)
+        with _cli_env([rows]):
+            rc, out, _err = _run_cli(["--include-legacy"])
+        self.assertEqual(rc, 0)
+        self.assertIn("可清理 1 个（500 份文档）", out)
+
+    def test_delete_legacy_requires_both_flags(self):
+        legacy = "daily_bars_frozen:ba71fdf25724"
+        rows = _rows((CURRENT_NS, 10, ""), (legacy, 500, ""))
+        with _cli_env([rows], delete_returns=[500]) as (_loader, deleter):
+            rc, _out, _err = _run_cli(["--delete-stale", "--include-legacy"])
+        self.assertEqual(rc, 0)
+        deleter.assert_called_once_with("score_cache", legacy)
+
+    def test_delete_without_include_legacy_skips_it(self):
+        legacy = "daily_bars_frozen:ba71fdf25724"
+        rows = _rows((CURRENT_NS, 10, ""), (legacy, 500, ""))
+        with _cli_env([rows]) as (_loader, deleter):
+            rc, _out, _err = _run_cli(["--delete-stale"])
+        deleter.assert_not_called()
+        # 还有 unknown（这个老键），所以 rc 是 3。
+        self.assertEqual(rc, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
