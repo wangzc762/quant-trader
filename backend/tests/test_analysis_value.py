@@ -7198,7 +7198,18 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
         self.assertTrue(section["excess"]["available"])
         self.assertEqual(payload["pool_unmatched"], 0)
         self.assertEqual(payload["bench"], "pool")
-        self.assertEqual(list(payload)[-2:], ["pool_unmatched", "bench"])
+        # 未配平原因拆分（out_of_range / no_pool）与取数集合都在 bench 之前，
+        # bench 仍必须是最后一个键。
+        self.assertEqual(
+            list(payload)[-5:],
+            [
+                "pool_unmatched",
+                "pool_out_of_range",
+                "pool_no_pool",
+                "bench_bars",
+                "bench",
+            ],
+        )
 
     def test_unmatched_day_counts_once_per_signal(self):
         signals = [
@@ -7235,10 +7246,9 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
         )
         lines = av.render_text(payload)
         self.assertEqual(lines[1], av.BENCH_POOL_LINE)
-        self.assertEqual(
-            lines[2], "配平：1/2（池子缺失或不足 5 只）"
-        )
-        self.assertTrue(lines[3].startswith("基准 IDX000300："))
+        self.assertEqual(lines[2], "池内基准取数：daily_bars_frozen")
+        self.assertEqual(lines[3], "配平：1/2（池子缺失 1）")
+        self.assertTrue(lines[4].startswith("基准 IDX000300："))
         self.assertIn("超额（相对 同日候选池，pp）", lines)
 
     def test_pool_unavailable_text_reason(self):
@@ -7269,8 +7279,20 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
         payload = av._empty_payload(
             None, av.DEFAULT_BENCHMARK, bench=av.BENCH_POOL
         )
-        self.assertEqual(list(payload)[-2:], ["pool_unmatched", "bench"])
+        self.assertEqual(
+            list(payload)[-5:],
+            [
+                "pool_unmatched",
+                "pool_out_of_range",
+                "pool_no_pool",
+                "bench_bars",
+                "bench",
+            ],
+        )
         self.assertEqual(payload["pool_unmatched"], 0)
+        self.assertEqual(payload["pool_out_of_range"], 0)
+        self.assertEqual(payload["pool_no_pool"], 0)
+        self.assertEqual(payload["bench_bars"], av.BENCH_BARS_FROZEN)
         self.assertEqual(payload["bench"], "pool")
         index_payload = av._empty_payload(None, av.DEFAULT_BENCHMARK)
         self.assertEqual(list(index_payload), list(av.PAYLOAD_KEYS))
@@ -7326,9 +7348,12 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         payload = json.loads(out, object_pairs_hook=OrderedDict)
         self.assertEqual(list(payload)[-1], "bench")
-        self.assertEqual(list(payload)[-2], "pool_unmatched")
+        self.assertEqual(list(payload)[-2], "bench_bars")
+        self.assertEqual(list(payload)[-5], "pool_unmatched")
         self.assertEqual(payload["bench"], "pool")
         self.assertEqual(payload["pool_unmatched"], 0)
+        self.assertEqual(payload["pool_out_of_range"], 0)
+        self.assertEqual(payload["pool_no_pool"], 0)
         section = payload["horizons"][0]
         excess = {row["action"]: row for row in section["excess"]["rows"]}
         # AAA +5 → 3pp，BBB +2 → 0pp，买入均值 1.5pp。
@@ -7387,7 +7412,9 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
             if line.startswith("基准 IDX000300")
         )
         self.assertLess(pool_at, index_at)
-        self.assertEqual(lines[pool_at + 1], "配平：5/5（池子缺失或不足 5 只）")
+        # 基准行之后紧跟取数注记，再是配平；全部配上时不写括号。
+        self.assertEqual(lines[pool_at + 1], "池内基准取数：daily_bars_frozen")
+        self.assertEqual(lines[pool_at + 2], "配平：5/5")
 
     def test_json_pool_keeps_bench_last_with_action_and_months(self):
         code, out, err = self._run_pool(
@@ -7407,9 +7434,12 @@ class AnalysisValuePoolBenchCliTest(unittest.TestCase):
         payload = json.loads(out, object_pairs_hook=OrderedDict)
         keys = list(payload)
         self.assertEqual(keys[-1], "bench")
-        self.assertEqual(keys[-2], "pool_unmatched")
-        self.assertEqual(keys[-3], "months")
-        self.assertEqual(keys[-4], "action")
+        self.assertEqual(keys[-2], "bench_bars")
+        self.assertEqual(keys[-3], "pool_no_pool")
+        self.assertEqual(keys[-4], "pool_out_of_range")
+        self.assertEqual(keys[-5], "pool_unmatched")
+        self.assertEqual(keys[-6], "months")
+        self.assertEqual(keys[-7], "action")
         self.assertEqual(payload["action"], "买入")
 
     def test_cli_rejects_unknown_bench(self):

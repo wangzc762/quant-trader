@@ -262,12 +262,19 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   入超额统计；``pool_unmatched``（文本「配平」行）按**信号**计 —— 一条信号
   只要有一个周期配不上就算未配平，它在配得上的周期里仍照常计入。分母是
   payload 的 ``rows``，所以文本能直接读成「能配平 x / 总信号 y」。
+* 未配平再按原因拆两段（``pool_out_of_range`` / ``pool_no_pool``，两者之和
+  恒等于 ``pool_unmatched``）：全部周期的出场日都越过交易日历末日（信号日在
+  日历末尾、其后不足 n 个交易日，或信号日整个晚于日历末日）记「未到期」；
+  至少一个周期窗口在范围内、只是当天没有池子（文档缺失 / 可用候选 <5 只）
+  记「池子缺失」。日历取不到时判断不了窗口，全部记「池子缺失」。
 * 池子取数失败（Mongo 不可用、文档读不到、指数没有 K 线、单只 K 线缺失）一律
   降级：缺的候选不进均值、缺的 ``(day, horizon)`` 不出现、全空就超额列留空
   —— 只读分析器不能因为基准取不到就崩，``pool_returns`` 也不抛异常。
-* 文本模式只在 pool 模式下补两行：``基准：同日候选池（等权，池子不足 5 只的
-  日子不计）`` 与 ``配平：x/y（池子缺失或不足 5 只）``，插在 ``--action`` /
-  ``--failures`` 提示之后、原有的 ``基准 IDX000300：…`` 行之前；超额表头改成
+* 文本模式只在 pool 模式下补三行：``基准：同日候选池（等权，池子不足 5 只的
+  日子不计）``、``池内基准取数：daily_bars_frozen（截至 YYYY-MM-DD）`` 与
+  ``配平：x/y（未到期 a｜池子缺失 b）``（两段各自只在 >0 时出现，都 0 时退回
+  ``配平：x/y``），插在 ``--action`` / ``--failures`` 提示之后、原有的
+  ``基准 IDX000300：…`` 行之前；超额表头改成
   ``超额（相对 同日候选池，pp）``，池子不可用时写「池子不可用，已跳过」。
 * 分组块（``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
   ``--by-risk`` / ``--by-type`` / ``--by-context``）的分组行印的仍是**裸收益**
@@ -279,12 +286,18 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   逐周期一行，补充行紧跟对应分组行。组内一条超额观测都没有（池子缺失或不足
   5 只）时写 ``池内超额 n/a``。``--by-kind`` 的桶表本来就有超额列，不重复
   印；``index``（默认）模式一行都不加，六个块的文本与旧版逐字节一致。
-* ``--json`` 只在 pool 模式把 ``pool_unmatched`` 与 ``bench``（值 ``"pool"``）
-  追加到 payload **最末尾**，``bench`` 是最后一个键；同时上述六个分组 section
-  各多一个 ``pool_excess``（``{"n","mean","median","win_rate"}``，组内没有超额
-  观测时是 ``null``）。``index`` 模式不追加任何键（含 ``pool_excess``），输出
-  与旧版逐字节一致。``--bench`` 的取值只有 ``index`` / ``pool``，给错由
-  argparse 返回 2。
+* ``--bench-bars frozen|live``（默认 ``frozen``）只换 pool 的池内基准取数集合：
+  ``frozen`` = ``daily_bars_frozen``（42.2 的冻结快照，可复现；仍受
+  ``QUANT_BARS_COLLECTION`` 影响），``live`` = 线上 ``daily_bars``（数据补得
+  更近，会随时间漂移）。日历（``IDX000300``）与候选 K 线都取这个集合，个股
+  收益仍按原取数器；``--bench index`` 时忽略且不告警。
+* ``--json`` 只在 pool 模式把 ``pool_unmatched`` / ``pool_out_of_range`` /
+  ``pool_no_pool`` / ``bench_bars``（``"frozen"`` / ``"live"``）与 ``bench``
+  （值 ``"pool"``）追加到 payload **最末尾**，``bench`` 是最后一个键；同时上述
+  六个分组 section 各多一个 ``pool_excess``（``{"n","mean","median","win_rate"}``，
+  组内没有超额观测时是 ``null``）。``index`` 模式不追加任何键（含
+  ``pool_excess``），输出与旧版逐字节一致。``--bench`` 的取值只有 ``index`` /
+  ``pool``、``--bench-bars`` 只有 ``frozen`` / ``live``，给错由 argparse 返回 2。
 
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
@@ -300,7 +313,8 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 ``action`` 插在 ``risks`` / ``types`` / ``contexts`` 之前，``contexts`` 保持
 最后一个分组键；再开 ``--by-month`` 时 ``months`` 排在 ``failures`` 之后。整个
 payload 的最后一个键默认是 ``months``（或 ``failures``）；``--bench pool`` 时
-``pool_unmatched`` / ``bench`` 追加在它们之后，``bench`` 永远最后。
+``pool_unmatched`` / ``pool_out_of_range`` / ``pool_no_pool`` / ``bench_bars`` /
+``bench`` 追加在它们之后，``bench`` 永远最后。
 """
 from __future__ import annotations
 
@@ -356,6 +370,16 @@ BENCH_CHOICES = (BENCH_INDEX, BENCH_POOL)
 MIN_POOL_SIZE = 5
 BENCH_INDEX_LINE = "基准：沪深300"
 BENCH_POOL_LINE = "基准：同日候选池（等权，池子不足 %d 只的日子不计）" % MIN_POOL_SIZE
+# --bench-bars：只换 ``--bench pool`` 的池内基准取数集合（建日历的指数与池子
+# K 线都跟着换）；个股收益仍按 ``make_series_for`` 的默认/环境变量取数，所以
+# ``--bench index`` 时整组参数忽略（不告警、不进 JSON）。
+BENCH_BARS_FROZEN = "frozen"
+BENCH_BARS_LIVE = "live"
+BENCH_BARS_CHOICES = (BENCH_BARS_FROZEN, BENCH_BARS_LIVE)
+LIVE_BARS_COLLECTION = "daily_bars"
+# 池内基准行后面的取数注记：集合名 + 日历末日（末日未知时用无截止日的那条）。
+POOL_BARS_LINE = "池内基准取数：{}（截至 {}）"
+POOL_BARS_LINE_NO_CUTOFF = "池内基准取数：{}"
 
 # 分位边界：正好 0.50 / 0.60 / 0.70 归后一档（与 42.2 的 `q=` 链一致）。
 BUCKETS = (
@@ -385,7 +409,17 @@ ACTION_FILTER_LINE = "动作：仅{}"
 # 在 bench 之前，bench 是最后一个键）；index 模式不出现，默认输出逐字节不变。
 PAYLOAD_BENCH_KEY = "bench"
 PAYLOAD_POOL_UNMATCHED_KEY = "pool_unmatched"
-POOL_MATCH_LINE = "配平：{}/{}（池子缺失或不足 {} 只）"
+# 未配平的两段原因：out_of_range = 信号日 + horizon 越过日历末日（还没到期）；
+# no_pool = 信号日在范围内，但当天没有池子均值（文档缺失 / 可用候选 <5 只）。
+# 两者之和恒等于 pool_unmatched。
+PAYLOAD_POOL_OUT_OF_RANGE_KEY = "pool_out_of_range"
+PAYLOAD_POOL_NO_POOL_KEY = "pool_no_pool"
+# --bench-bars：只在 pool 模式追加，排在 bench 之前（bench 仍是最后一个键）。
+PAYLOAD_BENCH_BARS_KEY = "bench_bars"
+POOL_MATCH_LINE = "配平：{}/{}"
+POOL_MATCH_SEGMENT_SEP = "｜"
+POOL_OUT_OF_RANGE_LABEL = "未到期 {}"
+POOL_NO_POOL_LABEL = "池子缺失 {}"
 # 分析失败占位行（reasoning 以「分析异常」开头；生产库 490 条 real 里 128 条）：
 # 不是决策，默认整行剔除。判据只认 reasoning —— confidence==0 也可能是正常给分。
 # 只有真剔掉 >0 行时才多一行提示 / 一个 `failures` 键（干净库上默认输出仍与
@@ -714,6 +748,67 @@ def normalise_bench(value) -> str:
 def bench_label(bench) -> str:
     """文本「基准：…」行用的一句话口径名。"""
     return BENCH_POOL_LINE if normalise_bench(bench) == BENCH_POOL else BENCH_INDEX_LINE
+
+
+def normalise_bench_bars(value) -> str:
+    """池内基准取数集合归一：``live``（大小写 / 首尾空白宽容）之外一律 ``frozen``。"""
+    if isinstance(value, str) and value.strip().casefold() == BENCH_BARS_LIVE:
+        return BENCH_BARS_LIVE
+    return BENCH_BARS_FROZEN
+
+
+def bench_bars_collection(choice=None) -> str:
+    """``--bench-bars`` 对应的 bar_store 集合名。
+
+    ``frozen`` 仍尊重 ``QUANT_BARS_COLLECTION``（与 :func:`make_series_for` 同
+    口径：两者都不给时读 ``daily_bars_frozen``）；``live`` 固定读线上
+    ``daily_bars``，不受环境变量影响。
+    """
+    if normalise_bench_bars(choice) == BENCH_BARS_LIVE:
+        return LIVE_BARS_COLLECTION
+    target = (os.getenv("QUANT_BARS_COLLECTION") or DEFAULT_BARS_COLLECTION).strip()
+    return target or DEFAULT_BARS_COLLECTION
+
+
+def pool_bars_line(choice=None, last_day=None) -> str:
+    """池内基准那一行后面的取数注记：``池内基准取数：<集合>（截至 <末日>）``。
+
+    末日未知时（取数失败 / 调用方直接喂 dict）省略「（截至 …）」—— 印一个
+    ``（截至 -）`` 只会让读者以为是解析出错。
+    """
+    collection = bench_bars_collection(choice)
+    day = _iso_day(last_day)
+    if not day:
+        return POOL_BARS_LINE_NO_CUTOFF.format(collection)
+    return POOL_BARS_LINE.format(collection, day)
+
+
+def _count(value) -> int:
+    """payload 里的计数：只认非 ``bool`` 的 ``int``，其余（缺键 / None）按 0。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return 0
+
+
+def pool_match_line(payload: Mapping) -> str:
+    """``配平：a/b``；两段未配平原因只在对应计数 >0 时写进括号。
+
+    括号里的顺序固定为「未到期｜池子缺失」，两段都 0（全部配平）时只留旧式
+    ``配平：a/b``。分隔符用全角竖线，和文本里其它并列项一致。
+    """
+    total = _count(payload.get("rows"))
+    unmatched = _count(payload.get(PAYLOAD_POOL_UNMATCHED_KEY))
+    line = POOL_MATCH_LINE.format(total - unmatched, total)
+    segments: list[str] = []
+    out_of_range = _count(payload.get(PAYLOAD_POOL_OUT_OF_RANGE_KEY))
+    if out_of_range > 0:
+        segments.append(POOL_OUT_OF_RANGE_LABEL.format(out_of_range))
+    no_pool = _count(payload.get(PAYLOAD_POOL_NO_POOL_KEY))
+    if no_pool > 0:
+        segments.append(POOL_NO_POOL_LABEL.format(no_pool))
+    if segments:
+        line += "（" + POOL_MATCH_SEGMENT_SEP.join(segments) + "）"
+    return line
 
 
 def canonical_action(value) -> str | None:
@@ -1477,6 +1572,113 @@ def pool_mean(pool_means, day, horizon) -> float | None:
     if value is None:
         value = by_day.get(str(horizon))
     return _num(value)
+
+
+def _last_calendar_day(calendar) -> str | None:
+    """日历里最后一个有效交易日（ISO 字符串）；空 / 坏日历返回 ``None``。"""
+    last = None
+    try:
+        for day in calendar or ():
+            iso = _iso_day(day)
+            if iso is not None and (last is None or iso > last):
+                last = iso
+    except TypeError:
+        return None
+    return last
+
+
+def _calendar_index(calendar) -> tuple[dict[str, int], int]:
+    """``(day -> 位置, 日历长度)``；同一交易日重复出现时取第一次的位置。
+
+    位置与 ``forward_return`` 的 ``entry + horizon < len(dates)`` 同一坐标系
+    （含 ``None`` 占位），所以长度用原始序列长度而不是有效日个数。
+    """
+    positions: dict[str, int] = {}
+    length = 0
+    try:
+        for position, day in enumerate(calendar or ()):
+            length = position + 1
+            iso = _iso_day(day)
+            if iso is not None and iso not in positions:
+                positions[iso] = position
+    except TypeError:
+        return {}, 0
+    return positions, length
+
+
+def pool_unmatched_split(
+    records,
+    pool_means,
+    horizons,
+    calendar=None,
+) -> tuple[int, int]:
+    """把 pool 的未配平信号拆成 ``(out_of_range, no_pool)``，两段之和 = 未配平数。
+
+    逐条信号看**全部**周期：至少一个周期配上了池子均值就不算未配平（与
+    ``analyse`` 的 ``pool_unmatched`` 同口径）。一个都没配上时：
+
+    * ``out_of_range``：所有周期的出场日都越界 —— 信号日在日历里但其后不足
+      ``horizon`` 个交易日，或者信号日整个晚于日历末日（冻结快照没补到）；
+    * ``no_pool``：至少一个周期的窗口在范围内（含信号日是范围内的非交易日），
+      但当天没有池子均值（筛选文档缺失 / 可用候选 <5 只）。
+
+    没有日历（取数失败、测试直接喂 dict）时判断不了窗口，全部记 ``no_pool``。
+    """
+    positions, length = _calendar_index(calendar)
+    if not positions:
+        # 没有日历（取数失败、或调用方直接喂一个普通 dict）：判不出窗口边界，
+        # 只能按「所有周期都没有池子均值」记 no_pool —— 已经配上的信号不能算未配平。
+        unmatched = sum(
+            1
+            for record in records
+            if all(pool_mean(pool_means, record["day"], h) is None for h in horizons)
+        )
+        return 0, unmatched
+    first_day = min(positions)
+    last_day = max(positions)
+    out_of_range = 0
+    no_pool = 0
+    for record in records:
+        day = record["day"]
+        in_range = False
+        matched = False
+        for horizon in horizons:
+            if pool_mean(pool_means, day, horizon) is not None:
+                matched = True
+                break
+            position = positions.get(day)
+            if position is not None and position + horizon < length:
+                in_range = True
+        if matched:
+            continue
+        if in_range:
+            no_pool += 1
+        elif day in positions:
+            # 在交易日历里，但该日之后不足 horizon 个交易日：窗口还没走完。
+            out_of_range += 1
+        elif first_day <= day <= last_day:
+            # 范围内的非交易日（周末/节假日）：当天本来就没有池子。
+            no_pool += 1
+        else:
+            # 早于日历首日或晚于末日：日历覆盖不到，按「未到期」算。
+            out_of_range += 1
+    return out_of_range, no_pool
+
+
+class PoolMeans(dict):
+    """``pool_returns`` 的结果 + 建日历用的集合名 / 日历本体。
+
+    dict 语义完全不变（``== {}`` / ``== {day: {horizon: 均值}}`` 照旧可比）；
+    ``calendar`` 供 :func:`analyse` 把未配平拆成「未到期 / 池子缺失」，
+    ``collection`` / ``last_day`` 供文本注明取数集合与截止日。取数失败时是
+    一个带 ``collection``、空日历的空 dict。
+    """
+
+    def __init__(self, means=None, *, collection=None, calendar=None):
+        super().__init__(means or {})
+        self.collection = collection
+        self.calendar = tuple(calendar or ())
+        self.last_day = _last_calendar_day(self.calendar)
 
 
 def pool_returns(documents, series_for, calendar, horizons) -> dict:
@@ -2412,6 +2614,7 @@ def _empty_payload(
     by_month: bool = False,
     action: str | None = None,
     bench: str = BENCH_INDEX,
+    bench_bars: str = BENCH_BARS_FROZEN,
 ) -> dict:
     payload = {
         "mode": "real",
@@ -2464,8 +2667,12 @@ def _empty_payload(
     if by_month:
         payload[MONTHLY_PAYLOAD_KEY] = []
     if normalise_bench(bench) == BENCH_POOL:
-        # 空 payload 也保持 pool 模式的键序：pool_unmatched 在前、bench 最后。
+        # 空 payload 也保持 pool 模式的键序：pool_unmatched → 两段原因 →
+        # bench_bars → bench（bench 最后）。
         payload[PAYLOAD_POOL_UNMATCHED_KEY] = 0
+        payload[PAYLOAD_POOL_OUT_OF_RANGE_KEY] = 0
+        payload[PAYLOAD_POOL_NO_POOL_KEY] = 0
+        payload[PAYLOAD_BENCH_BARS_KEY] = normalise_bench_bars(bench_bars)
         payload[PAYLOAD_BENCH_KEY] = BENCH_POOL
     return payload
 
@@ -2492,13 +2699,20 @@ def _move_months_last(payload: dict) -> dict:
 
 
 def _move_bench_last(payload: dict) -> dict:
-    """把 pool 模式的 ``pool_unmatched`` / ``bench`` 移到 payload 最末。
+    """把 pool 模式追加的五个键按固定顺序移到 payload 最末。
 
     ``analyse`` 之后 ``main`` 还会追加 ``action`` / ``failures`` / ``months``，
-    所以这里统一收口：``bench`` 永远是最后一个键，``pool_unmatched`` 紧挨它
-    之前；``index`` 模式没有这两个键，调用无副作用。
+    所以这里统一收口：``bench`` 永远是最后一个键，顺序固定为
+    ``pool_unmatched`` → ``pool_out_of_range`` → ``pool_no_pool`` →
+    ``bench_bars`` → ``bench``；``index`` 模式没有这些键，调用无副作用。
     """
-    for key in (PAYLOAD_POOL_UNMATCHED_KEY, PAYLOAD_BENCH_KEY):
+    for key in (
+        PAYLOAD_POOL_UNMATCHED_KEY,
+        PAYLOAD_POOL_OUT_OF_RANGE_KEY,
+        PAYLOAD_POOL_NO_POOL_KEY,
+        PAYLOAD_BENCH_BARS_KEY,
+        PAYLOAD_BENCH_KEY,
+    ):
         if key in payload:
             payload[key] = payload.pop(key)
     return payload
@@ -2511,7 +2725,9 @@ def analyse(
     horizons=DEFAULT_HORIZONS,
     benchmark: str = DEFAULT_BENCHMARK,
     bench: str = BENCH_INDEX,
+    bench_bars: str = BENCH_BARS_FROZEN,
     pool_means=None,
+    pool_calendar=None,
     since: str | None = None,
     by_kind: bool = False,
     stability: bool = False,
@@ -2540,8 +2756,12 @@ def analyse(
     ``bench`` 选超额基准：``index``（默认）= 沪深300 自身收益；``pool`` = 同日
     候选池等权收益，此时由 ``pool_means`` 传入已算好的 :func:`pool_returns`
     结果（``{day: {horizon: 均值}}``，百分数）；缺的 ``(day, horizon)`` 那条
-    信号在该周期超额留空、但计入 ``pool_unmatched``。``index`` 模式返回值与
-    改动前逐字节一致（不追加任何键）。
+    信号在该周期超额留空、并计入 ``pool_unmatched``（= ``pool_out_of_range``
+    + ``pool_no_pool``：前者是窗口越过日历末日、后者是当天没有池子）。
+    ``pool_calendar`` 是建池子用的交易日历（``PoolMeans.calendar`` 会自动带上；
+    直接喂 dict 时缺省为空，未配平全部记 ``no_pool``）。``bench_bars`` 只写进
+    ``bench_bars`` 键供文本注明取数集合，不改变取数本身。``index`` 模式返回值
+    与改动前逐字节一致（不追加任何键）。
     ``risk`` 标记只在整批原始行里**至少有一行**带 ``passed_risk`` 键（即真实
     库里有这一列）时打；全都没有（老库缺列）时 ``risks`` 整块不出现，避免把
     「没读到」误报成 unknown。``type`` / ``context`` 标记则每行都打：
@@ -2550,9 +2770,15 @@ def analyse(
     """
     parsed_horizons = parse_horizons(horizons)
     bench_mode = normalise_bench(bench)
+    bars_mode = normalise_bench_bars(bench_bars)
     use_pool = bench_mode == BENCH_POOL
     # pool_means 由调用方算好注入（测试直接喂）；形状不对就当成空池。
     pool = pool_means if isinstance(pool_means, Mapping) else {}
+    # 拆「未到期 / 池子缺失」要用建池子时那份日历：PoolMeans 自带；测试直接
+    # 喂 dict 时看 pool_calendar；都没有就判断不了窗口，全部记 no_pool。
+    calendar = pool_calendar
+    if calendar is None:
+        calendar = getattr(pool_means, "calendar", None)
 
     records: list[dict] = []
     raw_rows: list[Mapping] = []
@@ -2645,6 +2871,8 @@ def analyse(
         )
 
     pool_unmatched = 0
+    pool_out_of_range = 0
+    pool_no_pool = 0
     if use_pool:
         # 按信号计，但口径是「**一个周期都配不上**」才算未配平。
         #
@@ -2652,12 +2880,16 @@ def analyse(
         # 而 1 日的超额表明明有 23 条观测。差额来自 10 日周期：那些信号的池子
         # 好端端的，只是 10 个交易日还没到期。把「还没到期」说成「池子缺失」
         # 会让读者以为数据有问题，去看根本不存在的东西。
-        unmatched: set[int] = set()
-        for record in records:
-            if all(pool_mean(pool, record["day"], horizon) is None
-                   for horizon in parsed_horizons):
-                unmatched.add(id(record))
-        pool_unmatched = len(unmatched)
+        #
+        # 所以未配平再拆两段：窗口越过日历末日（未到期）与当天没有池子分开报，
+        # 两段之和就是 pool_unmatched（每个信号只进一段）。
+        pool_out_of_range, pool_no_pool = pool_unmatched_split(
+            records,
+            pool,
+            parsed_horizons,
+            calendar,
+        )
+        pool_unmatched = pool_out_of_range + pool_no_pool
 
     payload = {
         "mode": "real",
@@ -2730,8 +2962,12 @@ def analyse(
             for horizon in parsed_horizons
         ]
     if use_pool:
-        # 只追加到最末：pool_unmatched 在 bench 之前，bench 是最后一个键。
+        # 只追加到最末：pool_unmatched → 两段原因 → bench_bars → bench
+        # （bench 永远是最后一个键）。
         payload[PAYLOAD_POOL_UNMATCHED_KEY] = pool_unmatched
+        payload[PAYLOAD_POOL_OUT_OF_RANGE_KEY] = pool_out_of_range
+        payload[PAYLOAD_POOL_NO_POOL_KEY] = pool_no_pool
+        payload[PAYLOAD_BENCH_BARS_KEY] = bars_mode
         payload[PAYLOAD_BENCH_KEY] = bench_mode
     return payload
 
@@ -2856,19 +3092,30 @@ def _pool_series(series_for):
     return closes
 
 
-def pool_means_for(series_for, signals, horizons, *, since=None) -> dict:
+def pool_means_for(
+    series_for,
+    signals,
+    horizons,
+    *,
+    since=None,
+    collection=None,
+) -> PoolMeans:
     """pool 模式的池子均值（真实数据源：Mongo 筛选文档 + K 线）。
 
-    日历用 ``IDX000300`` 的日期序列（与 ``--bench index`` 同一个取数器），文档
-    窗口按信号日的最小 / 最大取。``load_documents`` 惰性 import，避免
-    ``recommendation_review`` 与本模块的环依赖。任何一步取数失败（Mongo 不可
-    用、指数没 K 线、文档读挂）都降级成空池 ``{}``：分析器只读，不能因为基准
-    取不到就崩。
+    日历用 ``IDX000300`` 的日期序列（与 ``--bench index`` 同一种取数，但
+    ``series_for`` 可能绑在 ``--bench-bars`` 选的集合上），文档窗口按信号日的
+    最小 / 最大取。``load_documents`` 惰性 import，避免 ``recommendation_review``
+    与本模块的环依赖。任何一步取数失败（Mongo 不可用、指数没 K 线、文档读挂）
+    都降级成空池（:class:`PoolMeans`，空 dict）：分析器只读，不能因为基准取
+    不到就崩。
+
+    ``collection`` 只用于文本注明取数集合；日历与末日跟着返回值一起带出，
+    供 ``analyse`` 拆分「未到期 / 池子缺失」。
     """
     try:
         index = _fetch_series(series_for, DEFAULT_BENCHMARK)
         if index is None:
-            return {}
+            return PoolMeans(collection=collection)
         calendar = [_iso_day(day) for day in index[0]]
         records = [
             record
@@ -2882,9 +3129,13 @@ def pool_means_for(series_for, signals, horizons, *, since=None) -> dict:
             start=days[0] if days else since,
             end=days[-1] if days else None,
         )
-        return pool_returns(documents, _pool_series(series_for), calendar, horizons)
+        return PoolMeans(
+            pool_returns(documents, _pool_series(series_for), calendar, horizons),
+            collection=collection,
+            calendar=calendar,
+        )
     except Exception:  # noqa: BLE001 - 池子取不到就留空，由文本 / JSON 提示
-        return {}
+        return PoolMeans(collection=collection)
 
 
 # ---------------------------------------------------------------------------
@@ -3574,8 +3825,13 @@ def _context_block(payload: dict) -> list[str]:
     return lines
 
 
-def render_text(payload: dict) -> list[str]:
-    """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。"""
+def render_text(payload: dict, *, pool_bars: str | None = None) -> list[str]:
+    """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。
+
+    ``pool_bars`` 是 ``--bench pool`` 的池内基准取数注记（集合名 + 日历末日），
+    ``main`` 把真实末日传进来；直接调用（测试 / 分析器）拿不到日历时用 ``-``
+    占位，集合名从 payload 的 ``bench_bars`` 推。index 模式这个参数被忽略。
+    """
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
     if payload["since"]:
         head += f"  since={payload['since']}"
@@ -3589,20 +3845,18 @@ def render_text(payload: dict) -> list[str]:
     # 这个键，不打印；放在 --action 提示之后、「基准」行之前。
     if payload.get(PAYLOAD_FAILURES_KEY):
         lines.append(FAILURE_FILTER_LINE.format(payload[PAYLOAD_FAILURES_KEY]))
-    # --bench pool：补一行口径说明 + 一行配平计数。index 模式 payload 里没有
-    # bench 键，一行都不打印，输出与改动前逐字节一致。
+    # --bench pool：补一行口径说明 + 一行取数注记 + 一行配平计数。index 模式
+    # payload 里没有 bench 键，一行都不打印，输出与改动前逐字节一致。
     pool_mode = payload.get(PAYLOAD_BENCH_KEY) == BENCH_POOL
     if pool_mode:
         lines.append(BENCH_POOL_LINE)
+        # 取数集合 + 日历末日：这一行同时说明「为什么没到期」（冻结快照截止日）。
+        lines.append(
+            pool_bars
+            or pool_bars_line(payload.get(PAYLOAD_BENCH_BARS_KEY))
+        )
         if payload["rows"]:
-            unmatched = payload.get(PAYLOAD_POOL_UNMATCHED_KEY, 0)
-            lines.append(
-                POOL_MATCH_LINE.format(
-                    payload["rows"] - unmatched,
-                    payload["rows"],
-                    MIN_POOL_SIZE,
-                )
-            )
+            lines.append(pool_match_line(payload))
     lines.append(
         "基准 {}：{}".format(
             payload["benchmark"] or "-",
@@ -3752,8 +4006,21 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "超额基准：index = 沪深300（默认，旧口径）；pool = 同日候选池等权"
             "（当天筛选文档里的 candidates 逐只算 n 日收益再取均值，"
-            "可用候选 <5 只的日子不计）。pool 模式文本多两行提示，"
-            "JSON 末尾多 pool_unmatched / bench 两个键"
+            "可用候选 <5 只的日子不计）。pool 模式文本多三行提示，"
+            "JSON 末尾多 pool_unmatched / pool_out_of_range / pool_no_pool / "
+            "bench_bars / bench 五个键"
+        ),
+    )
+    parser.add_argument(
+        "--bench-bars",
+        choices=BENCH_BARS_CHOICES,
+        default=BENCH_BARS_FROZEN,
+        dest="bench_bars",
+        help=(
+            "池内基准（--bench pool）的取数集合：frozen = 冻结快照 "
+            "daily_bars_frozen（默认，42.2 的 A/B/C/D 就是它，可复现）；"
+            "live = 线上 daily_bars（补过数据、日期更近，但会随时间漂移）。"
+            "只影响池子的日历与候选 K 线；--bench index 时忽略"
         ),
     )
     parser.add_argument(
@@ -3895,6 +4162,9 @@ def main(
         print(f"{parser.prog}: error: {exc}", file=sys.stderr)
         return 2
     bench_mode = normalise_bench(args.bench)
+    # --bench-bars 只对 pool 生效；index 模式照常解析但不使用、也不告警，
+    # 所以默认输出（含 --bench index）逐字节不变。
+    bars_mode = normalise_bench_bars(args.bench_bars)
 
     loader = signals_loader or load_signals
     try:
@@ -3916,6 +4186,7 @@ def main(
             by_month=args.by_month,
             action=args.action,
             bench=args.bench,
+            bench_bars=bars_mode,
         )
         _move_months_last(payload)
         _move_bench_last(payload)
@@ -3954,6 +4225,7 @@ def main(
             by_month=args.by_month,
             action=args.action,
             bench=args.bench,
+            bench_bars=bars_mode,
         )
         _note_failures(payload, failure_count)
         _move_months_last(payload)
@@ -3973,13 +4245,22 @@ def main(
         _stderr_note(f"K 线取数器初始化失败：{exc}")
 
     # pool 模式的池子是真实数据源（筛选文档 + K 线）；取不到就空池，超额留空。
+    # --bench-bars live 只换池子的日历与候选 K 线（个股收益仍走上面那个取数器，
+    # 与旧口径一致）；注入的取数器（测试）没有集合概念，保持原样。
     pool_means = None
+    pool_series_for = series_for
     if bench_mode == BENCH_POOL:
+        if bars_mode == BENCH_BARS_LIVE and series_for_factory is None:
+            try:
+                pool_series_for = make_series_for(collection=LIVE_BARS_COLLECTION)
+            except Exception:  # noqa: BLE001 - 建不起来就退回默认集合
+                pool_series_for = series_for
         pool_means = pool_means_for(
-            series_for,
+            pool_series_for,
             signals,
             horizons,
             since=args.since,
+            collection=bench_bars_collection(bars_mode),
         )
 
     payload = analyse(
@@ -3988,6 +4269,7 @@ def main(
         horizons=horizons,
         benchmark=DEFAULT_BENCHMARK,
         bench=bench_mode,
+        bench_bars=bars_mode,
         pool_means=pool_means,
         since=args.since,
         by_kind=args.by_kind,
@@ -4028,7 +4310,15 @@ def main(
         if all(section["observations"] == 0 for section in payload["horizons"]):
             _stderr_note("没有可用 K 线：检查 bar_store（Mongo daily_bars）。")
     else:
-        _emit(render_text(payload))
+        _emit(
+            render_text(
+                payload,
+                pool_bars=pool_bars_line(
+                    bars_mode,
+                    getattr(pool_means, "last_day", None),
+                ),
+            )
+        )
     return 0
 
 
