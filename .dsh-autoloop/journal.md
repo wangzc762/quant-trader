@@ -18594,3 +18594,66 @@ audit_production.py:2308  mysql_db = importlib.import_module("backend.mysql_db")
 今天是周五（2026-11-20），下一次盘前任务在**周一 11-23 08:52**。所有「明天见分晓」的
 验证（深析随机分配、深析空转行、`analysis_kind` 分布、`--by-source` 真值口径）都要等
 三天。这三天里能做的只有回测、工具与文档，不要再排「等明天读数」的事项。
+
+### 第 26 轮 · optimize（2026-11-20 迭代）
+
+**做了什么**
+
+| 交付 | 文件 | 测试 |
+|---|---|---|
+| `--dual-bench`：`--bench pool` 下每个分组块同时印「指数超额」与「池内超额」 | `backend/scripts/analysis_value.py`、`backend/tests/test_analysis_value.py` | +16 例 |
+| 评分缓存命名空间审计/清理工具（默认 dry-run） | `backend/scripts/score_cache_prune.py`、`backend/tests/test_score_cache_prune.py` | 48 例 |
+
+`--dual-bench` 的关键实现细节：改造前 pool 模式把 `item["excess"]` 覆盖成池内值，
+全仓库没有 `pool_excess` 键。所以 dual 模式下改成 `item["excess"]`=指数、
+`item["pool_excess"]`=池内，并用 `_excess_value()` 让主报表维持池内口径；
+非 dual 路径一行未动（用固定 rev `804f3ed` 对拍，文本+JSON+stderr 逐字节相同）。
+
+**真机读数（`--by-regime --dual-bench`，`--since 2026-06-01 --horizons 5`）**
+
+```
+进攻  观测 14 条  5 日 -4.90%
+  指数超额 -2.34%（n=14）   池内超额 +0.97%（n=5）
+中性  观测 17 条  5 日 -1.19%
+  指数超额 +1.32%（n=17）   池内超额 +2.39%（n=12）
+防御  观测 103 条 5 日 +1.95%
+  指数超额 +1.73%（n=103）  池内超额 +0.50%（n=94）
+```
+
+防御档的「超额」从 +1.73% 掉到 +0.50% —— 三分之二来自候选池本身在涨。
+
+**`--include-legacy` 的设计（我自己加的，worker 原始版本没有）**
+
+worker 第一版把「配置前缀不同」的命名空间一律判 `unknown`（只读、安全），
+但这样 140 万份死数据永远清不掉。真正该判死的是**当前命名空间的严格段级前缀**：
+默认查询永远构造当前完整名字，那些老键再也命中不到。
+
+判定顺序改成：current → 取不到指纹 → `include_legacy` 且段级前缀 → 配置前缀不同 →
+指纹不符 → unknown。段级前缀必须**先**做，因为两段老键
+（`<集合>:<权重>`）的 `namespace_prefix()` 就是整个名字，按「前缀相等」那道门会被挡掉。
+
+**真机读数（生产库，只读）**
+
+```
+默认：        合计 8 个命名空间 / 2105822 份文档；可清理 0 个
+--include-legacy：可清理 2 个（1402457 份文档）
+  709054  陈旧  daily_bars_frozen:ba71fdf25724
+  693403  陈旧  daily_bars_frozen:ba71fdf25724:bo1
+  375934  未知  daily_bars_wide_frozen:…（另一个集合的谱系）
+  241408  未知  daily_bars:…:bo1（线上集合）
+```
+
+跑前跑后集合总数都是 2105822 —— dry-run 一份没删。
+
+**没有执行真实删除**：140 万份不可逆，且它省的是磁盘不是正确性。命令写在
+HANDOFF §115 里，等用户点头。
+
+**验收**：本机 `test_analysis_value` 313 例、`test_score_cache_prune` 44 例、
+`test_suite_integrity` 4 例全绿；容器全量见下一相位。
+
+**下一步**
+
+1. 明天（周一 2026-11-23 08:52）第一批真实读数：深析随机分配、深析空转行、
+   `analysis_kind` 分布、`--by-source` 真值口径；
+2. `--include-legacy --delete-stale` 是否执行；
+3. 深析样本 ≥20 后做「深析 / 快速 / 分数排名」三重对照。
