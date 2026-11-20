@@ -18657,3 +18657,39 @@ HANDOFF §115 里，等用户点头。
    `analysis_kind` 分布、`--by-source` 真值口径；
 2. `--include-legacy --delete-stale` 是否执行；
 3. 深析样本 ≥20 后做「深析 / 快速 / 分数排名」三重对照。
+
+### 第 27 轮 · test（2026-11-20 迭代）
+
+**容器全量**（HEAD `9efcb0e`）：`Ran 8564 tests in 224.535s / OK (skipped=47) / rc=0`，
+`^(FAIL|ERROR):` 0。上一相位是 8520，+44 来自 `--dual-bench` 与清理工具的新用例。
+
+单模块复核（容器内，确认新测试真的跑了 —— 上一轮的教训是「全量没涨 = 测试被跳过」）：
+
+```
+python -m unittest backend.tests.test_score_cache_prune  → Ran 44 tests / OK
+python -m unittest backend.tests.test_analysis_value     → Ran 263 tests / OK (skipped=19)
+```
+
+本机同文件是 313 例 —— 差的 50 例是「与固定 rev 逐字节对拍」那一类，容器里没有 git
+所以 `SkipTest`。这不是异常，但**报数字时必须说明是哪台机器的口径**。
+
+**运行时契约（容器内、生产库、只读）**
+
+| 检查 | 结果 |
+|---|---|
+| dual 时每档 horizon 项键尾 | `['summary', 'index_excess', 'pool_excess']`（紧邻，3 档全对） |
+| 非 dual 时 | 无 `index_excess` 键，键尾 `['observations','summary','pool_excess']` |
+| 文本行数 | dual 印 3 行「指数超额」，非 dual 0 行 |
+| `--bench index --dual-bench` | 与不带 flag 逐字节 SAME |
+| prune 默认 | rc=0 |
+| prune `--delete-stale`（无 stale 但有 7 个 unknown） | **rc=3**，删 0 个，集合文档数不变 2,105,822 |
+
+**两个探针错误（我的）**
+
+1. 以为 `regimes.buckets[].horizons[].sections[]` 有 sections 层，实际
+   `index_excess`/`pool_excess` 直接在 horizon 项上 → 第一版判定「0 个配对」。
+2. 在 sh 脚本里把公共参数塞进 `$BASE` 再展开，两次跑批写出了空的 JSON
+   （stderr 被丢进 /dev/null，看不见）→ 改回显式写全参数并保留 stderr。
+
+**结论**：两个功能都按设计工作。`--include-legacy` 的真实删除仍未执行
+（1,402,457 份，不可逆），命令见 HANDOFF §115.5，等用户点头。

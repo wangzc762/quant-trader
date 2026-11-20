@@ -4909,3 +4909,67 @@ docker exec -w /app quant-scheduler python -m backend.scripts.analysis_value --h
 启发式规则：**`DEFAULT_TRACKED` 里出现过的包，就再也不会被漏掉；
 没出现过的包，一个都不在保护范围。** 所以每新增一个「任务函数体内 import 的包」，
 都要同时补一条源码扫描守卫。
+
+## §115 第 26–27 轮：双基准对照与评分缓存清理工具（2026-11-20）
+
+### 115.1 一句话
+
+分析工具现在能同时给「相对沪深300」与「相对同批候选池」两个超额（`--dual-bench`），
+并且有一个默认只读的缓存命名空间审计工具（`score_cache_prune`）能指出哪些缓存已经
+再也命中不到。
+
+### 115.2 为什么做这两件
+
+- 前面几轮反复出现「指数口径看到差异、换池内口径就消失」的情况（风控通过/被拦、
+  进攻/防御档）。没有并排显示，读者永远会误读组间差异。
+- 评分缓存按命名空间隔离，数据指纹上线前写下的老键**永远不会再命中**，却仍占着
+  140 万份文档、也让「缓存是否有效」难以判断。
+
+### 115.3 能力表
+
+| 能力 | 用法 | 说明 |
+|---|---|---|
+| 双基准分组 | `analysis_value ... --bench pool --dual-bench` | 每个分组块先印指数超额、再印池内超额；`--bench index` 下完全无效果 |
+| 缓存审计 | `python -m backend.scripts.score_cache_prune` | 默认 dry-run，列出 8 个命名空间的状态与文档数 |
+| 死键识别 | `... --include-legacy` | 把「当前命名空间的严格段级前缀」判为陈旧（段级，不是字符串前缀） |
+| 真删 | `... --delete-stale [--include-legacy]` | 当前键永不入候选；仍有 unknown 时 rc=3 |
+
+### 115.4 关键实现细节
+
+- dual 模式改变了 `item` 的键语义：`excess`=指数、`pool_excess`=池内，主报表用
+  `_excess_value()` 保持池内口径。非 dual 路径一行未动（固定 rev `804f3ed` 对拍）。
+- `include_legacy` 的判定顺序：current → 指纹取不到 → 段级前缀 → 配置前缀不同 →
+  指纹不符 → unknown。**段级前缀必须先判**，两段老键的 `namespace_prefix()` 是整个
+  名字，按「前缀相等」那道门会被挡掉。
+
+### 115.5 现场数字（2026-11-20 17:00，只读）
+
+```
+默认：            8 个命名空间 / 2,105,822 份文档；可清理 0
+--include-legacy：可清理 2 个（1,402,457 份文档）
+   709,054  陈旧  daily_bars_frozen:ba71fdf25724
+   693,403  陈旧  daily_bars_frozen:ba71fdf25724:bo1
+   375,934  未知  daily_bars_wide_frozen:…   ← 另一个集合谱系，不动
+   241,408  未知  daily_bars:…:bo1           ← 线上集合缓存，不动
+```
+
+要真删时执行（**未执行，等确认**）：
+
+```
+QUANT_BARS_COLLECTION=daily_bars_frozen QUANT_BARS_OFFLINE=1 \
+  python -m backend.scripts.score_cache_prune --include-legacy --delete-stale
+```
+
+删完预期剩 6 个命名空间 / 703,365 份文档。
+
+### 115.6 验收
+
+容器全量 `Ran 8564 / OK (skipped=47) / rc=0`；dual 键序与文本行数、prune 的
+rc=0/3 与「不删」都真机验证过。
+
+### 115.7 下一步
+
+1. 周一 2026-11-23 08:52 第一批真实读数（深析随机分配、深析空转行、
+   `analysis_kind` 分布、`--by-source` 真值口径）；
+2. 140 万份死缓存删不删，要用户拍板；
+3. 深析样本 ≥20 后做「深析 / 快速 / 分数排名」三重对照。
