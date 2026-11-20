@@ -22,6 +22,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import types
 import unicodedata
 import unittest
 from unittest import mock
@@ -30,6 +31,8 @@ from backend.scripts import snapshot_integrity as si
 
 COLLECTION = "daily_bars_frozen"
 CUTOFF = "2026-11-06"
+#: 线上集合名（``bar_store.LIVE_COLLECTION`` 当前值）。
+LIVE = "daily_bars"
 
 
 def _comparable(value):
@@ -172,6 +175,31 @@ def _run(argv, db):
     """注入假库并跑 ``main``；``db=None`` 模拟连不上 Mongo。"""
     with mock.patch.object(si, "get_db", return_value=db):
         return _capture(argv)
+
+
+def _warning_store(**attrs):
+    """假 ``bar_store`` 模块：只带被体检工具读的属性，不 import 真引擎层。
+
+    ``_warning_store(LIVE_COLLECTION=LIVE)`` 是正常引擎层；
+    ``_warning_store()`` 模拟「这个属性被删了」，用来钉回落常量那条路径。
+    """
+    return types.SimpleNamespace(**attrs)
+
+
+def _run_with_store(argv, db, store):
+    """注入假库 + 假 ``bar_store``，跑 ``main``。
+
+    patch 的是 ``_import_bar_store`` 而不是 ``sys.modules``：既不真的导入
+    引擎层，也不影响同一进程里其它用例。
+    """
+    with mock.patch.object(si, "_import_bar_store", return_value=store), \
+            mock.patch.object(si, "get_db", return_value=db):
+        return _capture(argv)
+
+
+def _run_live(argv, db, *, live=LIVE):
+    """``_run_with_store`` 的常用形态：引擎层的线上集合名是 ``live``。"""
+    return _run_with_store(argv, db, _warning_store(LIVE_COLLECTION=live))
 
 
 def _width(text: str) -> int:
@@ -410,6 +438,199 @@ class SnapshotIntegrityMainTest(unittest.TestCase):
         rc, out, _err = _capture(["--help"])
         self.assertEqual(rc, 0)
         self.assertIn("snapshot_integrity", out)
+
+
+class SnapshotIntegrityLiveGuard(unittest.TestCase):
+    """线上集合豁免：只允许改「线上集合名 + 没有 --force」这一条路径。
+
+    ``daily_bars`` 每天都在长，拿固定 ``--cutoff`` 去数它必然越界；如果直接挂
+    进日检，线上集合会让工具永远红，然后所有人学会忽略它。豁免的契约是：
+
+    1. **数字照打**：越界份数/代码数/指数数一个都不许少，不隐藏事实；
+    2. **多一行说明**：rc 固定 0，说明里带 ``--force`` 这条逃生门；
+    3. **``--force`` 恢复旧语义**：线上集合也按越界判 rc=3；
+    4. **冻结集合完全不受影响**：默认路径逐字节不变；
+    5. **``--json`` 只追加**：``live_collection`` / ``exempted`` 两个布尔在末尾，
+       已有键的位置不动。
+
+    假 ``bar_store`` 通过 patch ``si._import_bar_store`` 注入，真引擎层和真
+    Mongo 都不碰。
+    """
+
+    # ---- 线上集合 + 没有 --force：豁免 ----
+
+    def test_live_collection_without_force_is_rc0_and_keeps_numbers(self):
+        db = _db(_polluted_rows(), collection=LIVE)
+        rc, out, err = _run_live(["--collection", LIVE, "--cutoff", CUTOFF], db)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        lines = out.rstrip("\n").split("\n")
+        self.assertEqual(len(lines), 4)
+        # 前 3 行与冻结集合同格式：越界数字照实打印，一个字都不少。
+        self.assertEqual(lines[0], f"集合 {LIVE}｜共 10 份｜最大日期 2026-11-19")
+        self.assertEqual(
+            lines[1],
+            "越界：date > 2026-11-06 共 4 份、3 个代码（其中指数 1 份）")
+        self.assertEqual(lines[2], "结论：被污染（快照建立后有数据写入）")
+        self.assertEqual(lines[3], si.LIVE_EXEMPT_NOTE)
+        self.assertIn("--force", lines[3])  # 逃生门必须出现在说明里
+        for line in lines:
+            self.assertLessEqual(_width(line), si.MAX_LINE_WIDTH, msg=line)
+
+    def test_live_collection_exempted_json_flags(self):
+        db = _db(_polluted_rows(), collection=LIVE)
+        rc, out, err = _run_live(
+            ["--collection", LIVE, "--cutoff", CUTOFF, "--json"], db)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out.count("\n"), 1)  # 说明行不进 JSON，保持单行可解析
+        payload = json.loads(out)
+        self.assertEqual(list(payload.keys()), list(si.JSON_KEYS))
+        self.assertIs(payload["live_collection"], True)
+        self.assertIs(payload["exempted"], True)
+        # 豁免不等于改数字：越界 4 份、clean 仍是 false。
+        self.assertEqual(payload["after_cutoff"], 4)
+        self.assertIs(payload["clean"], False)
+
+    def test_live_collection_clean_without_force_is_rc0(self):
+        db = _db(_clean_rows(), collection=LIVE)
+        rc, out, _err = _run_live(["--collection", LIVE, "--cutoff", CUTOFF], db)
+        self.assertEqual(rc, 0)
+        self.assertIn("共 0 份", out)
+        self.assertEqual(out.rstrip("\n").split("\n")[-1], si.LIVE_EXEMPT_NOTE)
+
+    # ---- 线上集合 + --force：旧语义 ----
+
+    def test_live_collection_with_force_is_rc3(self):
+        db = _db(_polluted_rows(), collection=LIVE)
+        rc, out, err = _run_live(
+            ["--collection", LIVE, "--cutoff", CUTOFF, "--force"], db)
+        self.assertEqual(rc, 3)
+        self.assertEqual(err, "")
+        lines = out.rstrip("\n").split("\n")
+        self.assertEqual(len(lines), 3)  # 不豁免就不打说明行
+        self.assertNotIn("豁免", out)
+        self.assertIn("共 4 份、3 个代码", lines[1])
+
+    def test_live_collection_with_force_json_flags(self):
+        db = _db(_polluted_rows(), collection=LIVE)
+        rc, out, _err = _run_live(
+            ["--collection", LIVE, "--cutoff", CUTOFF, "--force", "--json"], db)
+        self.assertEqual(rc, 3)
+        payload = json.loads(out)
+        self.assertIs(payload["live_collection"], True)
+        self.assertIs(payload["exempted"], False)
+
+    # ---- 冻结集合：不受影响 ----
+
+    def test_frozen_collection_polluted_is_rc3_without_note(self):
+        rc, out, err = _run_live(
+            ["--collection", COLLECTION, "--cutoff", CUTOFF],
+            _db(_polluted_rows(), collection=COLLECTION))
+        self.assertEqual(rc, 3)
+        self.assertEqual(err, "")
+        self.assertEqual(len(out.rstrip("\n").split("\n")), 3)
+        self.assertNotIn("豁免", out)
+        self.assertIn("结论：被污染", out)
+
+    def test_frozen_collection_clean_is_rc0(self):
+        rc, out, err = _run_live(
+            ["--collection", COLLECTION, "--cutoff", CUTOFF],
+            _db(_clean_rows(), collection=COLLECTION))
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertIn("结论：干净（没有越界数据）", out)
+        self.assertEqual(len(out.rstrip("\n").split("\n")), 3)
+
+    def test_frozen_collection_with_force_keeps_rc3(self):
+        rc, out, _err = _run_live(
+            ["--collection", COLLECTION, "--cutoff", CUTOFF, "--force"],
+            _db(_polluted_rows(), collection=COLLECTION))
+        self.assertEqual(rc, 3)
+        self.assertIn("结论：被污染", out)
+        self.assertEqual(len(out.rstrip("\n").split("\n")), 3)
+
+    def test_frozen_collection_json_flags_are_false(self):
+        rc, out, _err = _run_live(
+            ["--collection", COLLECTION, "--cutoff", CUTOFF, "--json"],
+            _db(_polluted_rows(), collection=COLLECTION))
+        self.assertEqual(rc, 3)
+        payload = json.loads(out)
+        self.assertIs(payload["live_collection"], False)
+        self.assertIs(payload["exempted"], False)
+
+    # ---- JSON 键序与类型 ----
+
+    def test_json_keys_append_new_flags_after_existing_ones(self):
+        legacy = ("collection", "cutoff", "total", "after_cutoff",
+                  "codes_after_cutoff", "index_after_cutoff", "max_date",
+                  "clean")
+        # 已有键一个都不许挪位置，新键只能追加在末尾。
+        self.assertEqual(si.JSON_KEYS[:len(legacy)], legacy)
+        self.assertEqual(si.JSON_KEYS[len(legacy):],
+                         ("live_collection", "exempted"))
+        payload = json.loads(si.format_json(
+            si.collect(_db(_polluted_rows()), COLLECTION, CUTOFF)))
+        self.assertEqual(list(payload.keys()), list(si.JSON_KEYS))
+
+    def test_json_flags_are_booleans_even_when_missing(self):
+        for stats in ({}, {"after_cutoff": 0, "clean": True}):
+            with self.subTest(stats=stats):
+                payload = json.loads(si.format_json(stats))
+                self.assertIs(payload["live_collection"], False)
+                self.assertIs(payload["exempted"], False)
+
+    # ---- 回落：bar_store 缺属性 / 导入失败 / 脏值 ----
+
+    def test_missing_live_collection_attribute_falls_back(self):
+        store = _warning_store()  # 没有 LIVE_COLLECTION
+        with mock.patch.object(si, "_import_bar_store", return_value=store):
+            self.assertEqual(si.live_collection(), si.FALLBACK_LIVE_COLLECTION)
+        # 回落值仍然认出线上集合：不因为引擎层缺常量就变得不可用。
+        db = _db(_polluted_rows(), collection=si.FALLBACK_LIVE_COLLECTION)
+        rc, out, _err = _run_with_store(
+            ["--collection", si.FALLBACK_LIVE_COLLECTION, "--cutoff", CUTOFF],
+            db, store)
+        self.assertEqual(rc, 0)
+        self.assertIn("豁免", out)
+
+    def test_import_failure_falls_back_without_raising(self):
+        with mock.patch.object(si, "_import_bar_store",
+                               side_effect=ImportError("boom")):
+            self.assertEqual(si.live_collection(), si.FALLBACK_LIVE_COLLECTION)
+
+    def test_dirty_live_collection_value_falls_back(self):
+        for value in (None, "", "   ", 0, 123, b"daily_bars"):
+            with self.subTest(value=value):
+                store = _warning_store(LIVE_COLLECTION=value)
+                with mock.patch.object(si, "_import_bar_store",
+                                       return_value=store):
+                    self.assertEqual(si.live_collection(),
+                                     si.FALLBACK_LIVE_COLLECTION)
+
+    def test_fallback_matches_real_bar_store_constant(self):
+        # 需要与真实引擎层同一个名字，否则豁免会静默失效（工具永远红）。
+        from backend.engine import bar_store
+
+        self.assertEqual(si.FALLBACK_LIVE_COLLECTION, bar_store.LIVE_COLLECTION)
+        self.assertEqual(si.live_collection(), "daily_bars")
+
+    # ---- 「完全相等」的边界 ----
+
+    def test_match_is_exact_not_prefix_or_case(self):
+        for name in ("daily_bars_v2", "daily_bars ", " daily_bars",
+                     "DAILY_BARS", "daily_bar", "daily_bars_frozen"):
+            with self.subTest(collection=name):
+                db = _db(_polluted_rows(), collection=name)
+                rc, out, _err = _run_live(
+                    ["--collection", name, "--cutoff", CUTOFF], db)
+                self.assertEqual(rc, 3)
+                self.assertNotIn("豁免", out)
+
+    def test_help_mentions_force(self):
+        rc, out, _err = _capture(["--help"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--force", out)
 
 
 if __name__ == "__main__":
