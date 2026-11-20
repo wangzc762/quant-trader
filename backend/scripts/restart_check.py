@@ -10,7 +10,7 @@
 没有 ps**，唯一可靠的启动时间信号是 ``/proc/<pid>`` 目录的 mtime（内核在
 创建进程时建这个目录，之后不再动它）。
 
-本工具只读：不重启、不写文件、不连库、不发网络请求。它把
+本工具只读：不重启、不写文件、不发网络请求。它把
 :mod:`backend.engine.runtime_build` 的判定翻译成三/四行中文结论，并按结论
 给退出码：
 
@@ -19,12 +19,30 @@
 ======  ==========================================================
 0       无需重启（进程已包含最新代码）
 3       需要重启（进程启动后有关键文件被改过）
+4       需要重启，但守卫拦下了（有任务在跑 / 正在调度窗口内）
 1       无法判断（runtime_build 缺失、/proc 读不到等）
 2       ``--pid`` 参数不合法
 ======  ==========================================================
 
 rc=3 沿用仓库里 ``--require-complete-bars`` 的约定：「查出来有问题」既不是
 成功也不是崩溃，调用方（CI、看门狗、部署脚本）能单独判它。
+
+重启前的窗口守卫（2026-11-20 加）
+--------------------------------
+出过事：重启时恰好有调度任务在跑（``post_market_data`` 15:25），进程被
+腰斩，重启后那条记录被标成 ``StaleRun`` 失败。所以「确实需要重启」不再
+等于「立刻重启」—— 判定为 restart 之后还要过一道守卫：
+
+1. 先看任务库（``--jobs-db``，默认 ``data/scheduler.sqlite3``）里有没有
+   ``status='running'`` 的行：有就说明此刻重启必然打断它；
+2. 再看时刻表窗口：用 :mod:`backend.engine.job_window` 算 ``now`` 是否落在
+   某个任务的时间窗内（前后各留余量）。
+
+任一命中 → 打印原因并返回 :data:`EXIT_BUSY` (4)，调用方据此延后重启。
+**守卫查不到东西时一律放行**（``job_window`` / ``schedule_spec`` 没落地、
+sqlite 读失败、文件不存在……都只当「没有证据」）：这是运维在事故现场敲的
+第一条命令，不能因为守卫自己读不到库就变得不可用。``--force``（明知在窗口
+内也要重启）与 ``--no-job-guard``（CI 里完全不查）回到原来的 rc=3。
 
 为什么不在本模块里自己读 /proc
 ------------------------------
@@ -40,20 +58,43 @@ rc=3 沿用仓库里 ``--require-complete-bars`` 的约定：「查出来有问�
     python -m backend.scripts.restart_check             # 文本
     python -m backend.scripts.restart_check --json      # 机器可读
     python -m backend.scripts.restart_check --pid 42    # 查别的进程（测试/旁路）
+    python -m backend.scripts.restart_check --force     # 忽略守卫，照旧 rc=3
+    python -m backend.scripts.restart_check --no-job-guard --jobs-db d.sqlite3
 """
 from __future__ import annotations
 
 import argparse
 import importlib
 import json
+import sqlite3
 import sys
 import unicodedata
+from datetime import datetime
+from pathlib import Path
 
 #: 需要重启时建议重启的 compose 服务名（与 docker-compose.yml 一致）。
 CONTAINER = "quant-scheduler"
 
 #: 被翻译的模块；缺失/半成品时降级，不影响其它功能。
 RUNTIME_BUILD_MODULE = "backend.engine.runtime_build"
+
+#: 调度窗口守卫依赖的时刻表模块；缺失/导入失败只表示「窗口未知」。
+JOB_WINDOW_MODULE = "backend.engine.job_window"
+
+#: 调度时刻表（唯一真相）；守卫只读它的 ``DEFAULT_SCHEDULE``。
+SCHEDULE_SPEC_MODULE = "backend.schedule_spec"
+
+#: 任务库默认位置；相对当前工作目录（容器里就是仓库根）。
+DEFAULT_JOBS_DB = "data/scheduler.sqlite3"
+
+#: 守卫拦下重启时兜底的一句话（拿不到窗口细节、或 running 行没名字时用）。
+JOB_BUSY_LINE = "当前有任务正在运行，重启会打断它"
+
+#: 库里有 running 行、但行里既没 ``job_id`` 也没 ``job_name`` 时的占位。
+UNKNOWN_JOB = "未知任务"
+
+#: 打开任务库时最多等多久（秒）：守卫是重启前最后一步，不能在库锁上挂住。
+JOBS_DB_TIMEOUT = 2.0
 
 #: 文本输出的显示宽度上限（终端列数，CJK 算 2 列）。
 MAX_LINE_WIDTH = 100
@@ -74,6 +115,9 @@ EXIT_OK = 0
 EXIT_UNKNOWN = 1
 EXIT_USAGE = 2
 EXIT_RESTART = 3
+#: 确实需要重启，但此刻有任务在跑 / 正在调度窗口内：守卫拒绝。
+#: ``--force`` 与 ``--no-job-guard`` 都能绕过它回到 :data:`EXIT_RESTART`。
+EXIT_BUSY = 4
 
 #: verdict → 退出码；表里没有的一律按「无法判断」处理。
 EXIT_CODES = {"ok": EXIT_OK, "restart": EXIT_RESTART}
@@ -128,7 +172,12 @@ def _positive_pid(raw: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """CLI 参数：只有 ``--pid`` 与 ``--json``，不给运维多余旋钮。"""
+    """CLI 参数：查什么（``--pid``）、怎么打印（``--json``）、要不要过守卫。
+
+    守卫的三个旋钮默认都朝「安全」那一侧：查库、查时刻表，命中就拒绝。
+    ``--force`` 是运维现场「我知道有任务在跑，但我必须现在重启」的出口；
+    ``--no-job-guard`` 是 CI / 沙箱里「任务库和时刻表都不存在」的出口。
+    """
     parser = RestartCheckParser(
         prog="python -m backend.scripts.restart_check",
         description="检查调度器进程是否已包含最新代码（只读，不重启任何东西）",
@@ -139,6 +188,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json", action="store_true",
         help="输出单行 JSON（键序固定，便于 jq / 脚本消费）")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="需要重启时不查调度任务，直接返回 3（明知在窗口内也要重启）")
+    parser.add_argument(
+        "--no-job-guard", dest="no_job_guard", action="store_true",
+        help="完全不查任务库与时刻表（CI 用，等价于 --force 的效果）")
+    parser.add_argument(
+        "--jobs-db", default=DEFAULT_JOBS_DB, metavar="PATH",
+        help=f"调度任务库（sqlite）路径，默认 {DEFAULT_JOBS_DB}")
     return parser
 
 
@@ -366,8 +424,9 @@ def format_text(info: dict) -> str:
 def format_json(info: dict) -> str:
     """单行 JSON，键序固定为 :data:`JSON_KEYS`。
 
-    只输出契约里的 9 个键：``files`` 可能很大且运维只关心「哪个最新」，
-    ``reason`` 是给人看的，都不进机器可读输出。
+    只输出契约里的 8 个键（守卫触发时由 :func:`format_json_with_guard` 在
+    末尾追加第 9 个 ``job_guard``）：``files`` 可能很大且运维只关心「哪个
+    最新」，``reason`` 是给人看的，都不进机器可读输出。
     """
     source = info if isinstance(info, dict) else {}
     payload = {key: source.get(key) for key in JSON_KEYS}
@@ -378,11 +437,228 @@ def format_json(info: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _guard_active(guard) -> bool:
+    """守卫是否真的拦下了这次重启；只有 ``active is True`` 才算。
+
+    ``None`` / 非 dict / ``active`` 是字符串 ``"true"`` 都不算 —— 宁可放行，
+    也不要把一次读不到当成「有任务在跑」。
+    """
+    return isinstance(guard, dict) and guard.get("active") is True
+
+
+def _guard_payload(guard: dict) -> dict:
+    """``--json`` 里的 ``job_guard`` 三键（键序固定：active → reason → job）。"""
+    reason = guard.get("reason")
+    job = guard.get("job")
+    return {
+        "active": True,
+        "reason": reason if isinstance(reason, str) and reason
+        else JOB_BUSY_LINE,
+        "job": job if isinstance(job, str) and job else None,
+    }
+
+
+def format_text_with_guard(info: dict, guard: dict | None = None) -> str:
+    """``format_text`` + 守卫触发时在**最后**追加一行原因。
+
+    未触发守卫时原样返回 :func:`format_text` —— 守卫不该让原有三/四行的
+    任何一个字节发生变化（脚本/监控按行取字段的不能被打乱）。追加行同样过
+    :func:`_fit`：窗口行里就算带了奇怪的任务名也不会撑成两行。
+    """
+    text = format_text(info)
+    if not _guard_active(guard):
+        return text
+    line = guard.get("line")
+    line = line if isinstance(line, str) and line.strip() else JOB_BUSY_LINE
+    return f"{text}\n{_fit(line)}"
+
+
+def format_json_with_guard(info: dict, guard: dict | None = None) -> str:
+    """``format_json`` + 守卫触发时在**末尾**追加 ``job_guard`` 键。
+
+    未触发时原样返回 :func:`format_json`（键序与字节都不动）。触发时只做
+    字符串拼接而不是 ``json.loads`` / ``dumps`` 一轮：原有 8 个键的序列化
+    结果因此一个字节都不会变，只是在右花括号前多一段尾巴。
+    """
+    payload = format_json(info)
+    if not _guard_active(guard):
+        return payload
+    tail = json.dumps(_guard_payload(guard), ensure_ascii=False)
+    return payload[:-1] + ', "job_guard": ' + tail + "}"
+
+
+def _load_job_window():
+    """取 ``backend.engine.job_window``；缺失/导入失败返回 ``None``。
+
+    与 :func:`_load_runtime_build` 同一个理由用 ``importlib``：测试往
+    ``sys.modules`` 注入替身时一定命中。该模块由另一个任务维护，此刻可能
+    还没落地 —— 守卫只能因此「窗口未知」，不能因此抛栈。
+    """
+    try:
+        return importlib.import_module(JOB_WINDOW_MODULE)
+    except Exception:  # noqa: BLE001 - 窗口模块缺失一律降级
+        return None
+
+
+def _load_schedule() -> dict | None:
+    """取 ``backend.schedule_spec.DEFAULT_SCHEDULE``；取不到返回 ``None``。
+
+    时刻表是「唯一真相」，本模块不复制一份默认值（两处口径必然漂移）。
+    导入失败或形状不对都只表示「算不了窗口」。
+    """
+    try:
+        module = importlib.import_module(SCHEDULE_SPEC_MODULE)
+        schedule = getattr(module, "DEFAULT_SCHEDULE", {})
+    except Exception:  # noqa: BLE001 - 时刻表缺失一律降级
+        return None
+    return schedule if isinstance(schedule, dict) else None
+
+
+def _job_label(row: dict) -> str | None:
+    """running 行的任务名：优先 ``job_id``，退回 ``job_name``。
+
+    不同部署的台账 schema 不完全一样（有的只有 ``job_name``），取不到就返回
+    ``None``，由调用方换成 :data:`UNKNOWN_JOB` 占位 —— 名字缺失不该让守卫
+    从「拦住」变成「放行」。
+    """
+    for key in ("job_id", "job_name"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _running_job(jobs_db: str) -> str | None:
+    """任务库里第一条 ``status='running'`` 的任务名；没有/读不到返回 ``None``。
+
+    只读 URI（``file:...?mode=ro``）+ ``timeout=2``：绝不写库、绝不在库锁上
+    挂住。文件不存在、没有 ``scheduled_job_runs`` 表、schema 不同、sqlite
+    报错，全部静默降级成「没有 running 任务」—— 守卫查不到东西时放行。
+
+    用 ``SELECT *`` 而不是点名 ``job_id, started_at``：多点一列不存在的列
+    会让整条查询报错，从而把真正的 running 任务漏掉；``SELECT *`` 只要求
+    ``status`` 这一列存在。
+    """
+    try:
+        uri = Path(str(jobs_db)).expanduser().resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=JOBS_DB_TIMEOUT)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            row = conn.execute(
+                "SELECT * FROM scheduled_job_runs"
+                " WHERE status = 'running' LIMIT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 库读不到一律当「没有 running 任务」
+        return None
+    if row is None:
+        return None
+    return _job_label(dict(row)) or UNKNOWN_JOB
+
+
+def _jobs_db_present(jobs_db: str) -> bool:
+    """任务库文件是否存在；存在才说明这台机器真的在跑调度。
+
+    窗口守卫只对「本机有调度器」有意义：开发机、CI、临时容器里没有
+    ``data/scheduler.sqlite3``，此刻就算落在 15:25 的窗口上也打断不了任何
+    东西。以文件存在为门槛，既避免误拦，也让不带库的环境（本地跑单测）
+    永远得到与旧版一致的 rc=3。
+    """
+    try:
+        return Path(str(jobs_db)).expanduser().is_file()
+    except Exception:  # noqa: BLE001 - 路径异常也当「没有库」
+        return False
+
+
+def _active_window(now) -> dict | None:
+    """``now`` 落在某个调度窗口内时返回 ``{job, start, end, line}``，否则 None。
+
+    三重降级：``job_window`` 没落地、``schedule_spec`` 取不到、窗口函数抛
+    异常或返回形状不对，一律当「窗口未知」（返回 ``None`` = 不触发守卫）。
+    ``schedule_windows`` 的 ``slack_minutes`` 用它自己的默认值（15 分钟），
+    本模块不覆盖 —— 窗口宽度是时刻表的属性，不该在这里另立一份。
+    """
+    module = _load_job_window()
+    if module is None:
+        return None
+    schedule = _load_schedule()
+    if schedule is None:
+        return None
+    try:
+        windows = module.schedule_windows(schedule)
+        window = module.window_for(now, windows)
+    except Exception:  # noqa: BLE001 - 时刻表算不出来一律当「窗口未知」
+        return None
+    if not isinstance(window, dict):
+        return None
+
+    job = window.get("job")
+    job = job.strip() if isinstance(job, str) and job.strip() else None
+    start, end = window.get("start"), window.get("end")
+    try:
+        line = module.format_window_line(job, start, end)
+    except Exception:  # noqa: BLE001 - 排版失败用兜底一句话，不拦着守卫
+        line = None
+    if not isinstance(line, str) or not line.strip():
+        line = f"调度窗口：{job or UNKNOWN_JOB} 正在窗口内，重启会打断它"
+    return {"job": job, "start": start, "end": end, "line": line}
+
+
+def check_job_guard(jobs_db: str = DEFAULT_JOBS_DB, *, now=None) -> dict:
+    """重启前的窗口守卫：返回 ``{active, reason, job, line}`` 四键判定。
+
+    只在 :func:`collect` 已经判定 ``verdict == "restart"`` 之后调用：守卫要
+    回答的不是「要不要重启」，而是「**现在**能不能重启」。顺序即证据强弱：
+
+    1. 库里有 ``status='running'`` 的行 —— 此刻重启必然腰斩它（生产事故就是
+       这么来的：``post_market_data`` 被重启打断，记录被标成 ``StaleRun``）；
+    2. 否则看 ``now`` 是否落在时刻表窗口内 —— 任务可能刚起步或正在收尾，
+       台账上却还没有 running 行。
+
+    ``now`` 为 ``None`` 时用 :func:`datetime.now`（本地时区，与时刻表同口径）。
+    任何一步查不到都只意味着「这一步没有证据」：守卫的最后一道原则是
+    **查不到就放行**，绝不能把体检命令变成不可用。
+
+    时间窗口这一支还多一道门槛：**任务库文件不存在时整支跳过**。没有库说明
+    这台机器没在跑调度器，窗口再对也打断不了任何东西（开发机/CI 因此不会被
+    15:25 的窗口误拦）。running 那一支本来就是读库，库不存在自然查不到。
+    """
+    if now is None:
+        now = datetime.now()
+
+    label = _running_job(jobs_db)
+    if label is not None:
+        return {
+            "active": True,
+            "reason": f"有任务正在运行：{label}",
+            "job": None if label == UNKNOWN_JOB else label,
+            "line": JOB_BUSY_LINE,
+        }
+
+    if not _jobs_db_present(jobs_db):
+        return {"active": False, "reason": None, "job": None, "line": None}
+
+    window = _active_window(now)
+    if window is None:
+        return {"active": False, "reason": None, "job": None, "line": None}
+    return {
+        "active": True,
+        "reason": f"当前处于调度窗口内：{window['job'] or UNKNOWN_JOB}",
+        "job": window["job"],
+        "line": window["line"],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    """入口：返回退出码（0/3/1/2），不在这里 ``sys.exit``。
+    """入口：返回退出码（0/3/4/1/2），不在这里 ``sys.exit``。
 
     ``--help`` 仍会让 argparse 走 ``SystemExit(0)``，这里接住并转成返回值，
     保证 ``main()`` 对调用方永远是「返回 int」，测试也不必接异常。
+
+    守卫只在 ``verdict == "restart"`` 时跑（其它结论本来就不用重启，查任务库
+    纯属浪费）：命中且没给 ``--force`` / ``--no-job-guard`` 就返回
+    :data:`EXIT_BUSY`，输出照旧，只在末尾多一行（文本）或一个键（JSON）。
     """
     parser = build_parser()
     try:
@@ -394,10 +670,18 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK if exc.code in (0, None) else EXIT_USAGE
 
     info = collect(args.pid)
+    guard = None
+    if (info.get("verdict") == "restart"
+            and not args.force and not args.no_job_guard):
+        guard = check_job_guard(args.jobs_db)
+
     if args.json:
-        print(format_json(info))
+        print(format_json_with_guard(info, guard))
     else:
-        print(format_text(info))
+        print(format_text_with_guard(info, guard))
+
+    if _guard_active(guard):
+        return EXIT_BUSY
     return EXIT_CODES.get(info.get("verdict"), EXIT_UNKNOWN)
 
 

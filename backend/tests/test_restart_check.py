@@ -439,6 +439,20 @@ class RestartCheckJsonTest(unittest.TestCase):
 class RestartCheckMainTest(unittest.TestCase):
     """``main``：rc 映射、stdout/stderr 分流、参数错误。"""
 
+    def setUp(self):
+        """把窗口守卫钉成「不拦」：本类测的是 rc 映射，不该随时钟变化。
+
+        生产容器里 ``data/scheduler.sqlite3`` 确实存在，若在 15:25–15:40 之间
+        跑这份单测，真实守卫会把 rc 从 3 变成 4。守卫自身的行为由
+        ``backend/tests/test_restart_check_guard.py`` 覆盖，这里只关心原有映射。
+        """
+        patcher = patch.object(
+            restart_check, "check_job_guard",
+            return_value={"active": False, "reason": None,
+                          "job": None, "line": None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _main_with(self, status, argv):
         with _inject(_fake_module(status)):
             return _run(argv)
