@@ -17968,3 +17968,67 @@ job_defs 惰性 import 了但 DEFAULT_TRACKED 没登记：
 
 下一轮优先级不变：①查冻结快照被写入（指数到 11-19、个股停在 11-05）；
 ②明天 08:52 的真实读数（深析随机分配 / 空转行 / deep-fast 分布）。
+
+## 第 13 轮 · analyze（2026-11-20 下午）：冻结快照被写了 790 行 —— 是我自己写的
+
+### 一、先把上一轮那句「冻结不成立了」量清楚
+
+| 集合 | 文档数 | `date > 2026-11-06` | 其中指数 | 最大 date |
+|---|---|---|---|---|
+| `daily_bars_frozen` | 701,175 | **790**（0.11%） | 9 | 2026-11-19 |
+| `daily_bars` | 703,522 | 3,759 | 9 | 2026-11-20 |
+
+790 份分布在 **195 个代码**上，每个 4–5 天：
+
+```
+IDX000300   9 份  11-09 ~ 11-19   updated 11-17 10:34 .. 11-19 20:56   src=sina
+001246      5 份  11-09 ~ 11-13   updated 11-13 10:25                  src=em
+511070      4 份  11-09 ~ 11-12   updated 11-09 16:19 .. 11-12 16:36   src=tx
+…
+```
+
+### 二、是谁写的
+
+`save_bars()` 只认模块级 `COLL`（`os.environ["QUANT_BARS_COLLECTION"]` 在 import
+时定死）。也就是说：**任何在 `QUANT_BARS_COLLECTION=daily_bars_frozen` 的进程里
+执行「预取并写回」的代码，都会把线上行情写进快照。**
+
+时间戳（11-09 16:19 / 11-12 16:36 / 11-13 10:25 / 11-17~19）与我跑回测带的
+那几批 band 对得上 —— 那些 `docker exec -e QUANT_BARS_COLLECTION=daily_bars_frozen
+python -m backend.scripts.backtest_walk_forward ...` 没加 `--bars-offline` 的运行，
+引擎补数据时写了 195 个「最近几天缺行」的代码。
+
+**所以这不是别人污染，是我自己的实验过程写进去的。**
+
+### 三、影响有多大（结论：历史回测不受影响，但口径已经不纯）
+
+- 所有 band 的区间终点都 ≤ 2026-11-06，写进去的行日期都在 11-07 之后 →
+  **对这些回测没有任何影响**；
+- 但只要有人跑终点晚于 11-06 的区间，就会在 195 个代码上读到「未来的」数据，
+  且这些行的 `src` 与快照里原有的一致（`em`/`tx`/`sina`），**看不出区别**；
+- 快照自身的「同一时点」承诺已经破了，且没有元数据记录它被追加过。
+
+### 四、下一相位：把它变成「写不进去」+「查得出来」
+
+拆两个 worker（文件互斥）：
+
+| worker | 范围 | 交付 |
+|---|---|---|
+| `snapshot-write-guard` | `backend/engine/bar_store.py` + 新建测试 | 写库前判断：当前集合不是线上集合时，**默认拒写**并 warning（每进程一次），只有显式 `QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1` 才放行；`save_bars` 返回值语义不变 |
+| `snapshot-report` | 新建 `backend/scripts/snapshot_integrity.py` + 新建测试 | `python -m backend.scripts.snapshot_integrity --collection daily_bars_frozen --cutoff 2026-11-06`：打印超界行数/代码数/最新日期，rc=3 表示被污染、rc=0 干净；`--json` 输出结构 |
+
+我负责：接线说明、journal/HANDOFF、容器全量、真机复核（现在跑该工具应报 790 行污染）。
+
+预登记：
+1. 线上集合写入行为逐字节不变（默认路径不受影响）；
+2. 快照集合无 `QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1` 时 `save_bars` 返回 0 且只 warning 一次；
+3. 设了该变量后恢复写入（测试用临时集合名，不碰真实快照）；
+4. `snapshot_integrity` 对 `daily_bars_frozen --cutoff 2026-11-06` 报 `rows=790, codes=195`，rc=3；
+5. 容器 ≥8402 且 0 失败。
+
+### 五、为什么值得做这件事
+
+不是因为它现在有害（现在没有），而是因为**它已经悄悄发生过一次**：
+如果哪天有人拿 `daily_bars_frozen` 跑一个终点在 11-20 的回测，会得到一份
+「用 11-19 的收盘价决定 11-07 该不该买」的结果，而且完全看不出问题。
+写保护和体检这两个东西，就是为了让「快照」这个词重新可信。
