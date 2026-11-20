@@ -217,6 +217,13 @@ DEFAULT_TRACK_COSTS = "off"
 #: （引擎缺省就是 False），默认产物形状与历史逐字节一致；on 才落 True，并把
 #: 引擎报的 `metrics["gate_backfill"]["added"]` 记进每段记录的 `backfilled`。
 DEFAULT_GATE_BACKFILL = "off"
+#: `--score-cache-fingerprint` 的默认值：**默认 auto**（沿用
+#: `score_cache.default_namespace()` 解析出的命名空间，它带指纹段就带）。
+DEFAULT_SCORE_CACHE_FINGERPRINT = "auto"
+#: `--score-cache-fingerprint off` 的 WARNING 文案：只在缓存真的开着、且没显式
+#: 给 `--score-cache-namespace` 时打。**只告警不改命名空间** —— 命名空间由
+#: score_cache 自己拼，脚本这边改写它等于复制一份口径，两边很快就会漂移。
+SCORE_CACHE_FINGERPRINT_WARNING = "已禁用缓存数据指纹，命中可能是旧数据算出的分数"
 
 #: 一段至少要有 60 个自然日才进样本：再短的话样本里可能只有两三个交易日，
 #: 「这一段的收益」就退化成「某一天恰好买了什么」，不是窗口读数。
@@ -1226,6 +1233,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         default=None, metavar="TEXT",
                         help=("评分缓存的命名空间，默认 `<bars 集合>:<权重签名>`；"
                               "换快照/换权重必须换它，否则会读到别的快照算的分"))
+    parser.add_argument("--score-cache-fingerprint",
+                        dest="score_cache_fingerprint", type=_on_off,
+                        choices=("auto", "off"),
+                        default=DEFAULT_SCORE_CACHE_FINGERPRINT,
+                        metavar="{auto,off}",
+                        help=("评分缓存命名空间里的「数据指纹」段（默认 auto）："
+                              "auto=沿用 default_namespace() 解析出的命名空间；"
+                              "off=不用指纹段，启动日志标 fingerprint=off、"
+                              "stderr 打一条 WARNING（命中可能是旧数据算出的"
+                              "分数）。只在 --score-cache on 时有意义，off 时"
+                              "忽略且不告警；给了 --score-cache-namespace 时"
+                              "命名空间完全由你决定，不再告警"))
     parser.add_argument("--weight", dest="weight_overrides",
                         action="append", default=None, metavar="NAME=VALUE",
                         help=("覆盖单个因子的评分权重，可重复；如 --weight "
@@ -1349,6 +1368,21 @@ def main(argv: list[str] | None = None) -> int:
     cache_namespace = _text(getattr(args, "score_cache_namespace", "") or "").strip() or None
     if cache_namespace:
         cache_flag = True
+    # 数据指纹：只有缓存真的开着、且没显式给 namespace 时才谈得上「用不用指纹」。
+    # `off` **不改 score_cache 的行为**（`default_namespace()` 自己拼命名空间，
+    # 脚本这边改写它等于复制一份口径，两边迟早漂移），只做两件可观测的事：
+    # stderr 一条 WARNING + 启动日志标 `fingerprint=off`。缓存没开时这个开关没有
+    # 意义 —— 一律按 auto 记、不告警，默认输出因此只多出 `fingerprint=auto`。
+    fingerprint_requested = (
+        _text(getattr(args, "score_cache_fingerprint",
+                      DEFAULT_SCORE_CACHE_FINGERPRINT)).lower()
+        or DEFAULT_SCORE_CACHE_FINGERPRINT)
+    fingerprint_mode = "auto"
+    fingerprint_warning: str | None = None
+    if cache_flag is True and fingerprint_requested == "off":
+        fingerprint_mode = "off"
+        if not cache_namespace:
+            fingerprint_warning = SCORE_CACHE_FINGERPRINT_WARNING
     # 成本读数：on → 每段落 `config["track_costs"] = True`；off（默认）→ **完全
     # 不落键**。传 None 而不是 False 是刻意的：`False` 也是「显式落键」，会让
     # 默认产物的配置形状与历史差一个键（引擎那边两者等价，但配置是要拿去对照的）。
@@ -1524,6 +1558,11 @@ def main(argv: list[str] | None = None) -> int:
 
     with out_fh, log_fh, (nullcontext() if orders_fh is None else orders_fh):
         try:
+            # 指纹告警在「真的要开跑」之后才打：参数错 / 打不开产物时应当只看到
+            # 那一条错误，不该多一条关于缓存的 warning。它落在 开始 行之后的
+            # 告警块里（与 generate_segments 的告警同一处），stderr 立刻可见。
+            if fingerprint_warning is not None:
+                _warn_sink(fingerprint_warning)
             _write_log(
                 log_fh,
                 f"开始 segments={len(segments)} start={args.start} "
@@ -1538,6 +1577,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"gate_backfill={gate_backfill_text} "
                 f"score_cache={args.score_cache or 'default'} "
                 f"score_cache_namespace={cache_namespace or '-'} "
+                f"fingerprint={fingerprint_mode} "
                 f"track_costs={track_costs_text} "
                 f"score_weights={_format_score_weights(weight_overrides)} "
                 f"bars_offline={'on' if getattr(args, 'bars_offline', False) else 'off'} "

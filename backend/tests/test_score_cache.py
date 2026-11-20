@@ -14,6 +14,23 @@ from unittest import mock
 
 from backend.engine import score_cache as sc
 
+# 这个文件里的用例钉的都是「数据指纹取不到」时的形状与行为（等价于改造前）。
+# 不钉住的话，跑测试的机器上只要连得上库、`daily_bars` 里有数据，默认命名空间就
+# 会多出一段指纹，`assertRegex(...:bo[01]$)` 这类逐字符断言会随环境漂。
+# 指纹本身的用例在 `test_score_cache_fingerprint.py`。
+_fingerprint_patcher = None
+
+
+def setUpModule():
+    global _fingerprint_patcher
+    _fingerprint_patcher = mock.patch.object(sc, "data_fingerprint", return_value="")
+    _fingerprint_patcher.start()
+
+
+def tearDownModule():
+    if _fingerprint_patcher is not None:
+        _fingerprint_patcher.stop()
+
 
 class FakeCollection:
     """够用的假集合：find 返回预置文档，bulk_write 记录 ops。"""
