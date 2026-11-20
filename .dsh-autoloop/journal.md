@@ -19282,3 +19282,42 @@ rc=3，我就重启了 —— 结果是盘后数据任务被腰斩，且当天�
 
 **下一交易日的两个观察点**（与本轮无关，但记在一起）：
 15:25 盘后跑完后看 `stale_count` 是否从 492 下降；以及**如果我又要重启，先看这条守卫的提醒**。
+
+### 第 41 轮 · optimize（重启窗口守卫落地）
+
+**交付（commit `b448712`，5 个文件 +1670/−7）**
+
+| 文件 | 内容 | 测试 |
+|---|---|---|
+| `backend/engine/job_window.py`（新，241 行） | 纯函数：`parse_entry` / `schedule_windows` / `window_for` / `format_window_line`，跨午夜、按 `days` 过滤、非法项跳过、脏窗口跳过 | 61 例 |
+| `backend/scripts/restart_check.py`（+270/−7，现 668 行） | `EXIT_BUSY=4`、`--force`、`--no-job-guard`、`--jobs-db`；`check_job_guard()` 先查 `status='running'`、再看时刻表窗口；未触发时文本/JSON 逐字节不变 | 34 例 |
+| `backend/tests/test_restart_check.py` | `RestartCheckMainTest.setUp` 把守卫钉成「不拦」，让原有用例不随时钟变化 | 28 例仍绿 |
+
+**我在集成时加的一道门槛（关键）**：窗口分支必须**先确认任务库文件存在**。
+
+理由：开发机、CI、临时容器里没有 `data/scheduler.sqlite3`，但时刻表是代码里的常量。
+如果不加这道门槛，任何人在 15:25–15:40 之间跑一遍本机单测，`restart_check` 就会返回 4 ——
+**工具会因为「现在是几点」而变得不可用**。加了门槛之后：没有库 = 这台机器没在跑调度器 =
+窗口再对也打断不了任何东西，一律放行。生产容器里库是存在的，守卫照常生效。
+
+**验收**
+
+- 本机 `test_job_window + test_restart_check_guard + test_restart_check + test_suite_integrity`
+  → `Ran 127 tests / OK`（rc=0）。
+- 本机探针 5/5 PASS：无库不拦、有库且 15:28 拦（`post_market_core`）、12:00 不拦、
+  库里有 running 行时即使不在窗口也拦。
+- 容器真机探针 **6/6 PASS**（用真实的 `/app/data/scheduler.sqlite3`）：
+  `in_window_blocks` / `in_window_job_name=post_market_core` / `in_window_line_has_text` /
+  `outside_window_ok` / `saturday_window_blocks`（周六 09:12 命中 `weekly_report`）/
+  `missing_db_ignores_window`。
+- 真机 CLI 四形态：重启前 `结论：需要重启（1 个文件：job_window.py）`，重启后
+  `无需重启`、rc=0；`--json` 仍是契约的 8 个键；`--force` / `--no-job-guard` 均 rc=0。
+
+**生产动作**：20:09:53 重启了一次 —— 这次是**在窗口外**（下一个窗口是 02:00 的 `backup_verify`），
+而且正是守卫自己在提醒「`job_window.py` 比进程新」。这算是这个工具第一次派上用场。
+
+**下一轮优先级**
+
+1. 下一交易日 15:25 之后核对 `stale_count` 是否从 492 下降（预热轮换的真实证据）。
+2. 把守卫用进日常流程：每次准备 `docker restart` 之前先跑它，rc=4 就等窗口过去。
+3. 观察守护是否该进 `job_defs` 的盘前简报（现在还是纯 CLI）。
