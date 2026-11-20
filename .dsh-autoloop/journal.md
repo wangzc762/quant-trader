@@ -19169,3 +19169,41 @@ NEW top20：515440(1 根/09-10) 301660(19/11-06) 001246(33/11-20) 158051(25/11-2
 **下一轮先看一件事**：下一交易日 15:25 的 `post_market_data` 跑完后，
 `stale_count` 是否从 492 开始下降、以及 11-05 那批是否开始换到 11-06→…→当天。
 在此之前不改 `max_refresh`（300 个名额在 777 只的池子里大约三天能轮完一轮）。
+
+### 第 39 轮 · test（日线陈旧行与轮换顺序的运行时契约）
+
+**容器全量**：代码点 `3becc1c` 的 `Ran 8778 tests in 221.460s / OK (skipped=51) / rc=0`
+仍然有效（本轮只有文档提交），`^FAIL:` / `^ERROR:` 均为 0。
+
+**运行时契约 12/12 PASS**（容器内、`QUANT_BARS_OFFLINE=1`、只读）
+
+```
+日线陈旧：492/777 只（63.3%｜最新交易日 2026-11-20｜最旧 2026-09-10）
+PASS json_has_staleness / json_is_sorted / staleness_fields / staleness_ratio_matches
+PASS text_line_present / text_line_width(≤100) / text_line_has_numbers
+PASS low_ratio_hidden（5% 陈旧 → 整行不出现）
+PASS high_ratio_shown（50% → 出现且前缀正确）
+PASS rotation_skips_fresh（新排序前 20 里没有「已最新且历史够长」的标的）
+PASS rotation_front_is_shallow（前 5 名全是历史不足 MIN_BARS 的）
+PASS stuck_batch_near_front（卡在 11-05 的那批排在前 320 位内）
+```
+
+最后三条是本轮真正要验的东西：**旧的字母序排序在真实数据上从未被
+「前 20 里混进已最新的标的」或「次新股被饿死」这两件事绊住**，新排序两条都守住了。
+
+**我这一轮的第 21 次期望错（两个）**
+
+1. 断言「JSON 的最后一个键是 `staleness`」—— 实际 CLI 用 `sort_keys=True` 输出，
+   键序是字母序（`… screening, staleness, track, warnings`）。**同一个坑我踩过三次**
+   （第 22、30 轮，以及本次），判定应该改成「键序等于 `sorted(keys)`」。
+2. 断言 `abs(stale_ratio - stale_count/symbols) < 1e-6` —— `stale_ratio` 是 **3 位小数**的
+   `0.633`，而 `492/777 = 0.633205…`，差 2e-4。容差应为 `<= 5e-4`。
+
+两点都是探针写错，代码与工具都没问题。改完立刻 12/12。
+
+**下一轮优先级**
+
+1. 下一交易日 15:25 `post_market_data` 跑完后核对：`stale_count` 是否从 492 开始下降、
+   卡在 11-05 的 209 只是否开始前移（这是轮换修复的第一个真实证据）。
+2. `泽` 类浅历史标的是否都补齐到 `MIN_BARS`（今天有 5 只：515440/301660/001246/158051/158055）。
+3. 陈旧率是否进告警（现在只显示，不告警）—— 等确认它会下降再说。
