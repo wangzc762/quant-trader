@@ -18151,3 +18151,57 @@ wf_rc=0（段记录），但段结果 error：
 | `integrity-live-guard` | `backend/scripts/snapshot_integrity.py` + 其测试 | 线上集合默认 rc=0 + 提示行；`--force` 保留旧行为 |
 | `refuse-message` | `backend/engine/backtest.py`（缓存为空那条报错）+ 新建测试 | 报错带上「快照只读，请加 --bars-offline 或 opt-in」 |
 | 我 | 数据清理 + journal/HANDOFF + 容器全量 | 790 行备份并删除，复验 rc=0 |
+
+### 第 17 轮 · optimize —— 清理 790 行与两处语义修正（2026-11-20 迭代）
+
+**1. 快照里的 790 行越界数据已清理（先备份）**
+
+- 导出：`date > 2026-11-06` 的 **790 份** → `data/frozen_overflow_backup.jsonl`（790 行 / 192,257 字节），
+  导出后回读校验行数 == 越界份数，不等就中止；
+- 删除：按同一条件 `delete_many`，`deleted=790`（与预期一致）；
+- 复验：`daily_bars_frozen` 从 **701,175 → 700,385** 份，最大日期回到 **2026-11-06**，
+  `snapshot_integrity` → 越界 **0**、`clean=true`、`rc=0`；
+- 抽样确认 `600519` 行数 1137（未受影响）。
+
+**2. 清理没有改变任何回测结果（复现实验）**
+
+用同一配置重跑 `2023-01-01_2023-04-01` 一段（`--cash 5600 --bars-offline --score-cache on
+--risk-override intraday_stops=true --risk-override take_profit_pct=0.35 --pool-bh`）：
+
+| 指标 | 清理前（`f4_base.jsonl`） | 清理后重跑 |
+|---|---|---|
+| ret | 14.84 | **14.84** |
+| dd | 3.31 | **3.31** |
+| trades | 7 | **7** |
+| sharpe | 3.972 | **3.972** |
+| bars_missing | 0 | **0** |
+| lot_skips | 9 | **9** |
+| bh | 10.99 | **10.99** |
+
+除 `sec`（运行秒数）与 `config_label` 外逐位相同 —— 说明删掉的确实只是「终点之后」的数据。
+
+**3. `snapshot_integrity` 对线上集合豁免（`236df7d`）**
+
+```
+集合 daily_bars｜共 703521 份｜最大日期 2026-11-19
+越界：date > 2026-11-06 共 3758 份、504 个代码（其中指数 9 份）
+结论：被污染（快照建立后有数据写入）
+说明：这是线上集合，越界检查只对冻结集合有意义；加 --force 可强制判定（本次豁免 rc=0）
+rc=0
+```
+
+`--force` → rc=3（旧语义保留）；冻结集合 → rc=0（现在确实干净）。`--json` 末尾追加
+`live_collection` / `exempted` 两键，`clean` 仍只由越界数决定（不隐藏事实）。
+
+**4. 「拒写导致缓存为空」的报错带上补救动作（`f07276c`）**
+
+原文逐字保留，只在「缓存为空 + 本集合不可写」时追加一句：
+
+> （当前集合 daily_bars_frozen 是实验快照，默认只读；请加 --bars-offline，或设 QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1）
+
+追加后单行、总长 146 字符。缓存不空、或集合可写、或探测失败，都保持原文不变。
+
+**5. 验收**
+
+本机 `test_snapshot_integrity + test_backtest_snapshot_hint + test_bar_store_snapshot_guard`
+→ `Ran 68 tests / OK`。容器全量留到 test 相位。
