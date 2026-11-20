@@ -2509,15 +2509,17 @@ def analyse(
 
     pool_unmatched = 0
     if use_pool:
-        # 按信号计：任意一个周期拿不到池子均值，这条信号就算未配平。配平看的是
-        # 「当天有没有池子基准」，与信号自身 K 线是否齐全无关；配得上的周期照常
-        # 进超额统计（周期级不丢）。
+        # 按信号计，但口径是「**一个周期都配不上**」才算未配平。
+        #
+        # 曾经写成「任意一个周期配不上就算未配平」，结果真机打出「配平：14/49」——
+        # 而 1 日的超额表明明有 23 条观测。差额来自 10 日周期：那些信号的池子
+        # 好端端的，只是 10 个交易日还没到期。把「还没到期」说成「池子缺失」
+        # 会让读者以为数据有问题，去看根本不存在的东西。
         unmatched: set[int] = set()
         for record in records:
-            for horizon in parsed_horizons:
-                if pool_mean(pool, record["day"], horizon) is None:
-                    unmatched.add(id(record))
-                    break
+            if all(pool_mean(pool, record["day"], horizon) is None
+                   for horizon in parsed_horizons):
+                unmatched.add(id(record))
         pool_unmatched = len(unmatched)
 
     payload = {
