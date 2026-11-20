@@ -5115,3 +5115,39 @@ rc=0
 
 一个记录在案的探针错误：用 `python ... | tail -2; echo rc=$?` 读退出码，拿到的是 `tail` 的状态，
 把 rc=3 误读成 rc=0。**管道会替换退出码**。
+
+## §118 配对进度进体检 + `deep_paired --status`（2026-11-20）
+
+### 118.1 一句话
+
+配对样本从今天起有两处可见：体检末尾一行 `配对：N/10 次（一致 x/y，95% 区间 a–b）`，
+以及 `deep_paired --status`（不调模型、不读预算、rc 恒 0）。
+
+### 118.2 为什么现在做
+
+`data/deep_paired.jsonl` 之前**根本不存在** —— 第 29 轮那次真实配对用的是临时路径。
+也就是说「深析 vs 快速」跑了三次，一次也没留下可判读的证据。这和 §113 的
+「推荐留痕没人看得见」是同一个毛病：**有工具产出，没有消费方**。
+
+### 118.3 用法
+
+```bash
+# 看攒了几对（零成本）
+python -m backend.scripts.deep_paired --status
+python -m backend.scripts.deep_paired --status --json | python -m json.tool
+
+# 体检里看（有台账时才会出现这一行）
+python -m backend.scripts.audit_production --json | python -c "import json,sys;print(json.load(sys.stdin).get('pairs'))"
+```
+
+### 118.4 口径
+
+- 目标 10 对：少于这个数，Wilson 区间宽到无法判读（0/10 的上界是 0.278）。
+- 分母是**可比条数**（`with_both`），不是台账条数；一侧失败的记录只计入 `n`。
+- 区间来自 `pair_compare.wilson_interval()`，`0.095→0.10`、`0.905→0.91`（两位小数）。
+- 台账缺失/读失败：体检**整行不出现、不新增 warning、rc 不变**。
+
+### 118.5 投票式取舍（写下来免得以后争论）
+
+`--status` 故意不出现在 `--help` 里。理由是「其他模式的输出必须逐字节不变」——
+任何可见 option 都会改 usage 行。代价是可发现性差，补偿手段是模块 docstring + 本节。

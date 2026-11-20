@@ -18982,3 +18982,50 @@ rc=3          FILE_CREATED=no        ← 一只没跑就不建文件
 
 **不做**：不改配对口径（一侧失败仍记不可比）；不给台账加目标数之外的元数据；
 不在体检里替用户触发配对（花钱的事必须由人显式发起）。
+
+### 第 35 轮 · optimize（配对进度看得见 + 零成本 `--status`）
+
+**交付（commit `7d42d8b`）**
+
+| 文件 | 改动 | 测试 |
+|---|---|---|
+| `backend/scripts/audit_production.py` | +150：`PAIR_LEDGER_REL`/`PAIR_TARGET`/`load_pairs`/`summarize_pairs`/`pairs_line`、`build_report(pairs=)` 末尾键、`format_report` 末行、`main` 接线 | `test_audit_pairs.py` 36 例 |
+| `backend/scripts/deep_paired.py` | +131/−4：`--status`（`argparse.SUPPRESS`，不改 usage）、`_run_status`、`_read_ledger_rows` | `test_deep_paired_status.py` 18 例 |
+| `backend/tests/test_audit_contract.py` | +3 | 契约类 `AuditContractPairs` |
+| `backend/tests/test_deep_paired_loop.py` | 修一条自失效断言 | — |
+
+**真机读数（容器内、零模型调用）**
+
+```
+配对：3/10 次（一致 1/2，95% 区间 0.10–0.91）        ← 合成台账
+$ deep_paired --status
+台账：未找到（还没有配对样本）                        ← 真实台账（确实不存在）
+```
+
+`--status` 的零成本是四层证明的：真实子进程里 `analyst_loaded False / budget_loaded False /
+pair_loaded True`；炸弹 mock（把 `_budget_gate` 换成抛异常）仍 rc=0；AST 断言 `_run_status`
+不引用预算/分析模块；跑完台账文件字节不变、缺失时不会被创建。
+
+**验收**：本机七模块 `Ran 178 / OK`；容器全量 `Ran 8740 / OK (skipped=51) / rc=0`
+（8685 + 55 = 36 + 18 + 1）；运行时 14/14 PASS。
+
+**我这一轮的三个教训**
+
+1. **我又编了数字**：任务书里写「3 对/可比 2/一致 1 → 95% 区间 0.05–0.95」，
+   而 Wilson 实际给的是 `wilson_interval(1,2) = (0.095, 0.905)` → `0.10–0.91`。
+   worker 直接指出「0.05–0.95 无法由 Wilson 得出」，并把测试拆成两条：真实行断言 0.10–0.91，
+   手写 view 断言任务书字面量。**这是第 18 次期望错，而且是第一次「凭空写了个看起来合理的区间」** ——
+   比写错键名更危险，因为它看起来完全像是从工具里跑出来的。
+2. **worker 报出引擎键名与我的假设不符**：`summarize()` 的真实键是
+   `pairs / with_both / agree_action / agree_raw_action / agreement_rate /
+   mean_delta_confidence / matrix / codes / agreement_ci / action_confusion` ——
+   没有 `comparable`、没有 `agreement_hits`。我按记忆写的接口名又错了一次。
+3. **修掉一条会自己失效的测试**：`test_usage_errors_differ_only_by_the_new_flags`
+   断言 `added == ["[--loop LOOP] [--plan]"]`，但那两个开关已经进了 HEAD，
+   于是「新增可见开关」变成空列表 → 用例永久红。改成 `added == []`
+   并写清楚「任何新增可见参数都必须显式改这一行」。这和第 30 轮
+   `_load_head_module()` 取 HEAD 的毛病同源：**基线跟着 HEAD 走，就会自己失效**。
+
+**已知取舍**：`--status` 用 `argparse.SUPPRESS` 注册，所以 `--help` 里看不到它 ——
+否则任何可见 option 都会改动 usage 行，破坏「其他模式逐字节不变」。
+仓库同款先例是 `backend/scripts/backtest_matrix.py:645`；模块 docstring 已写清怎么用。
