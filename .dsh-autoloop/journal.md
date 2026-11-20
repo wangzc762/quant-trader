@@ -17325,3 +17325,91 @@ rc=3
 2. 明天 08:52 后核对：`--bench pool` 的 `配平` 分母、深析空转行、`analysis_kind`
    的 deep/fast 分布；
 3. 用 `--bench pool` 重跑 `--by-source` / `--by-risk`，看哪几条结论会翻。
+
+## 第 4 轮 · analyze（2026-11-20 中午）：字段一填上，96% 的历史行同时失效
+
+### 一、只读诊断：`--by-source` 突然只剩 unknown
+
+用 `--bench pool` 重跑 `--by-source`，预期能拿到「同批候选口径下 rule_upgrade 与
+model 的差别」。实际输出：
+
+```
+来源行数：model=2  rule_upgrade=2  unknown=45（合计 49）      ← 只看买入
+来源行数：model=13 rule_upgrade=2  unknown=362（合计 377）    ← 全部动作
+```
+
+而第 20 轮同一命令给出的是：
+
+```
+来源行数：rule_upgrade(推断)=27  model(推断)=18（合计 45）
+```
+
+**362 / 377 = 96% 变成了 unknown。**
+
+### 二、根因：`decision_source` 用的是「整表推断」，`raw_action` 用的是「逐行推断」
+
+`backend/scripts/analysis_value.py:855 normalise_source()` 的默认判断是：
+
+```python
+if infer is None:
+    infer = "decision_source" not in row          # 字段不存在才推断
+if infer:
+    ... 拿 reasoning 猜
+return source_value(row) or SOURCE_UNKNOWN         # 有字段但值是 NULL → unknown
+```
+
+而整表口径由 `:920 source_is_inferred()` 决定：
+
+> 「只要有一行是 `model`/`rule_upgrade`/`rule_floor` → `False`，此时 NULL 行记
+> `unknown`，不再拿 reasoning 猜 —— 同一张表里『列里读的』和『推断的』混着放，
+> 比多一个 `unknown` 更容易误读。」
+
+这个理由在**只有一种来源**时成立；但它有一个没被考虑的后果：**字段开始写入的那一天，
+所有历史行同时失去可推断性，而且不可逆**（历史行永远不会有真实值）。
+
+今天正是那一天：15 条新信号带上了真实 `decision_source`，于是另外 362 行在同一个
+commits 里集体变成 `unknown` —— 没有任何报错、没有任何日志。
+
+对比 `:960 normalise_raw_action()`：它是**逐行**判断的（这一行有没有值），所以
+`--by-raw-action` 至今仍能读出 35/221/106。同一个文件里两套口径，一套坏了一套好的。
+
+### 三、为什么这不是「设计权衡」，而是缺陷
+
+1. **信息丢了就找不回来**：历史行的 `decision_source` 永远是 NULL，没有回填来源。
+   整表口径等于「一旦开始记录，既往数据作废」。
+2. **区分手段本来就有**：`SOURCE_ORDER` 里本来就同时有 `model` 与 `model(推断)`。
+   逐行回退时，列里读出的记 `model`、推断的记 `model(推断)`，混着放是**可见的**，
+   不是「更容易误读」。
+3. **它静默**：没有 warning、没有计数提示，只有人肉对比两轮输出才发现。
+
+### 四、下一相位计划
+
+**契约**：`--by-source` 改为逐行判定 ——
+- 该行 `decision_source` 非空且认得出 → 用列值（不带「推断」后缀）；
+- 否则回退 `reasoning` 推断（带「(推断)」后缀）；
+- 两者同时出现时各自成组，各组行数之和仍恒等于输入行数。
+
+**拆分（文件互斥）**：
+- `source-per-row`（`backend/scripts/analysis_value.py` + `backend/tests/test_analysis_value.py`）：
+  改 `normalise_source` / `source_groups` / `source_is_inferred` 的职责，更新文档串；
+- `source-mixed-tests`（新建 `backend/tests/test_analysis_value_source_mixed.py`）：
+  写混合表的对抗用例（1 行有值 + N 行 NULL、整列 NULL、无列、值认不出、空 reasoning、
+  非 Mapping 行），先在改前跑出红，改后转绿；
+- 我：journal/HANDOFF、容器全量、真机对比改前改后计数。
+
+**预登记**：
+1. 改后真机 `--by-source`（全部动作）应有 `model(推断)` 与 `rule_upgrade(推断)` 两组，
+   且行数之和 = 377；
+2. 只看买入时 `rule_upgrade(推断)` 回到 27 附近（第 20 轮的 27 条）；
+3. 「整列 NULL 的老库」行为与改前**逐字节相同**（那条路径本来就是推断）；
+4. 「列里写了认不出的值」仍记 `unknown`，不被当成 NULL 去推断；
+5. 容器全量 ≥8357 且 0 失败。
+
+**不做**：不动 `--by-raw-action`（它已经是逐行的）；不给历史行回填 `decision_source`
+（没有依据，编出来就是伪造）。
+
+### 五、顺带记录
+
+`--bench pool` 本身工作正常（`配平：22/49`、`买入 n=18 均值 +1.41%`），
+但当分组维度集体退化成 `unknown` 时，池内基准也救不回来 —— 数据口径的问题必须在
+口径层解决，换基准只能换掉分母，换不掉分组。
