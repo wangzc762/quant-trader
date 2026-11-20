@@ -442,6 +442,17 @@ POOL_EXCESS_LABEL = "池内超额"
 # 两个空格缩进 + 标签（拼行块自带周期时是「池内超额 5 日」）。
 POOL_EXCESS_FULL_LINE = "  {} {}（中位 {}，胜率 {}，n={}）"
 POOL_EXCESS_EMPTY_LINE = "  {} n/a"
+# --dual-bench（只配合 --bench pool）：每个分组 section 在池内超额行**之前**
+# 再印一行指数超额 —— 同一组同一周期的信号相对沪深300 的超额，与池内超额
+# 同口径（同一个 summarise），只是基准换成指数。池内超额已经扣掉同日候选池
+# 均值，指数超额没扣，两行之差就是这组的候选池 beta；组间差异里有多少只是
+# 池子涨跌，一眼可见。键只在 dual 且有数据时落，默认 / --bench index 下
+# 文本与 JSON 都与旧版逐字节一致。
+DUAL_BENCH_LABEL = "指数超额"
+INDEX_EXCESS_KEY = "index_excess"
+INDEX_EXCESS_KEYS = POOL_EXCESS_KEYS
+INDEX_EXCESS_FULL_LINE = "  {} {}（中位 {}，胜率 {}，n={}）"
+INDEX_EXCESS_EMPTY_LINE = "  {} n/a"
 IC_KEYS = ("min_obs", "sections", "days", "confidence", "action")
 # 同日 IC 的第三个排序变量：分数（signals.candidate_score）。`score` 只作为
 # 附加键追加在 `action` 之后；三个变量全都没有有定义的 IC 时保持旧结构
@@ -1812,14 +1823,29 @@ def tier_rows(items: list[dict]) -> list[dict]:
     return rows
 
 
+def _excess_value(item: dict):
+    """分组 / 主报表口径的超额值：dual 模式优先池内值，否则就是 ``excess``。
+
+    ``--dual-bench`` 下 ``item["excess"]`` 被换成指数超额（给
+    :func:`index_excess_summary` 用），池内超额另存 ``item["pool_excess"]``。
+    主报表的超额表、``--by-kind`` 与分组块的「池内超额」行都必须继续用池内
+    口径，所以统一从这里取值；非 dual 模式没有 ``pool_excess`` 键，行为与
+    旧版完全一致。
+    """
+    if "pool_excess" in item:
+        return item["pool_excess"]
+    # .get：汇总函数可能被喂进没有 excess 键的字典（测试里的纯函数直调）。
+    return item.get("excess")
+
+
 def excess_rows(items: list[dict]) -> list[dict]:
     """按动作分层的基准超额（pp）；没有超额的行不计入。"""
     rows: list[dict] = []
     for action in ACTION_ORDER:
         stats = summarise(
-            item["excess"]
+            _excess_value(item)
             for item in items
-            if item["action"] == action and item["excess"] is not None
+            if item["action"] == action and _excess_value(item) is not None
         )
         rows.append(
             {
@@ -1837,15 +1863,38 @@ def excess_rows(items: list[dict]) -> list[dict]:
 def pool_excess_summary(items: list[dict]) -> dict | None:
     """一组观测的**池内超额**汇总，供 ``--bench pool`` 的分组行使用。
 
-    口径与 ``summary`` 完全相同（``summarise``），只是值取 ``item["excess"]``
-    （个股收益 − 同日候选池等权收益，pp）；没配上池子的观测（``excess`` 为
-    ``None``）不计入。一条都没有时返回 ``None`` 而不是零汇总 —— 文本要印
-    ``n/a``，把「没有观测」说成「均值 0、胜率 0%」是编数据。
+    口径与 ``summary`` 完全相同（``summarise``），只是值取
+    :func:`_excess_value`（非 dual 模式就是 ``item["excess"]`` = 个股收益 −
+    同日候选池等权收益，pp；dual 模式改取 ``item["pool_excess"]``）；没配上
+    池子的观测（值为 ``None``）不计入。一条都没有时返回 ``None`` 而不是零
+    汇总 —— 文本要印 ``n/a``，把「没有观测」说成「均值 0、胜率 0%」是编数据。
     """
     values = [
-        item["excess"]
+        _excess_value(item)
         for item in items
-        if isinstance(item, dict) and item.get("excess") is not None
+        if isinstance(item, dict) and _excess_value(item) is not None
+    ]
+    return summarise(values) if values else None
+
+
+def index_excess_summary(items: list[dict]) -> dict | None:
+    """一组观测的**指数超额**汇总，供 ``--dual-bench`` 的「指数超额」行使用。
+
+    与 :func:`pool_excess_summary` 同构（同一个 ``summarise``、同样「一条都
+    没有就返回 ``None``」而不是零汇总），只是数据源固定为 ``item["excess"]``：
+    只有 dual 模式下它才是个股收益 − 沪深300 同期收益（pp），非 dual 的 pool
+    模式里它是池内超额，所以调用方只在 dual 时调用。
+
+    比 pool 版多一道数值过滤：``None`` / 非数值 / NaN / inf 一律跳过，避免
+    一条脏值把整行算成 nan，或让 ``json.dumps(allow_nan=False)`` 直接崩掉。
+    """
+    values = [
+        float(item["excess"])
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("excess"), (int, float))
+        and not isinstance(item.get("excess"), bool)
+        and math.isfinite(float(item["excess"]))
     ]
     return summarise(values) if values else None
 
@@ -1860,6 +1909,21 @@ def attach_pool_excess(
     """
     if pool:
         section[POOL_EXCESS_KEY] = pool_excess_summary(items)
+    return section
+
+
+def attach_index_excess(section: dict, items: list[dict]) -> dict:
+    """dual 模式下给分组 section 追加 ``index_excess``（仅在有数据时）。
+
+    调用方只在 ``--dual-bench`` + ``--bench pool`` 时调用，并且必须放在
+    :func:`attach_pool_excess` **之前** —— 这样 JSON 里 ``index_excess``
+    紧挨在 ``pool_excess`` 前面。组内一条有效指数超额都没有时不落键（文本
+    仍由渲染层按 dual 标志印「指数超额 n/a」），避免在 JSON 里塞一个没有
+    信息量的 null。
+    """
+    stats = index_excess_summary(items)
+    if stats is not None:
+        section[INDEX_EXCESS_KEY] = stats
     return section
 
 
@@ -2186,6 +2250,7 @@ def source_report(
     horizons,
     benchmark_available: bool,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-source`` 的报告块：每组每 horizon 的观测数 / 汇总 / 分层 / 超额。
 
@@ -2230,6 +2295,8 @@ def source_report(
                     "rows": excess_rows(horizon_items),
                 },
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         buckets.append(
@@ -2260,6 +2327,7 @@ def raw_action_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-raw-action`` 的报告块：每组每 horizon 的观测数 / 汇总。
 
@@ -2295,6 +2363,8 @@ def raw_action_report(
                     item["ret"] for item in horizon_items
                 ),
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         buckets.append(
@@ -2328,6 +2398,7 @@ def regime_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-regime`` 的报告块：每组每 horizon 的观测数 / 汇总。
 
@@ -2363,6 +2434,8 @@ def regime_report(
                     item["ret"] for item in horizon_items
                 ),
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         buckets.append(
@@ -2387,6 +2460,7 @@ def risk_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-risk`` 的报告块：每组的行数 / 各 horizon 观测 / 动作分布。
 
@@ -2415,6 +2489,8 @@ def risk_report(
                     item["ret"] for item in horizon_items
                 ),
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         actions = {action: 0 for action in ACTION_ORDER}
@@ -2438,6 +2514,7 @@ def type_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-type`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
 
@@ -2467,6 +2544,8 @@ def type_report(
                     item["ret"] for item in horizon_items
                 ),
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         buckets.append(
@@ -2545,6 +2624,7 @@ def context_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     pool: bool = False,
+    dual: bool = False,
 ) -> dict:
     """``--by-context`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
 
@@ -2589,6 +2669,8 @@ def context_report(
                     item["ret"] for item in horizon_items
                 ),
             }
+            if dual:
+                attach_index_excess(section, horizon_items)
             attach_pool_excess(section, horizon_items, pool)
             sections.append(section)
         bucket = {"context": name, "n": len(subset), "horizons": sections}
@@ -2726,6 +2808,7 @@ def analyse(
     benchmark: str = DEFAULT_BENCHMARK,
     bench: str = BENCH_INDEX,
     bench_bars: str = BENCH_BARS_FROZEN,
+    dual_bench: bool = False,
     pool_means=None,
     pool_calendar=None,
     since: str | None = None,
@@ -2772,6 +2855,9 @@ def analyse(
     bench_mode = normalise_bench(bench)
     bars_mode = normalise_bench_bars(bench_bars)
     use_pool = bench_mode == BENCH_POOL
+    # --dual-bench 只在 pool 模式下有意义；index 模式传了也当没传（不报错、
+    # 不加键、不多行），这样 --bench index 的输出与旧版逐字节一致。
+    dual = bool(dual_bench) and use_pool
     # pool_means 由调用方算好注入（测试直接喂）；形状不对就当成空池。
     pool = pool_means if isinstance(pool_means, Mapping) else {}
     # 拆「未到期 / 池子缺失」要用建池子时那份日历：PoolMeans 自带；测试直接
@@ -2848,11 +2934,21 @@ def analyse(
     for horizon in parsed_horizons:
         if use_pool:
             # 池子均值是逐日现成的，不需要指数序列；先按原口径算 ret，再换基准。
-            items = observations(records, get_series, None, horizon)
+            # dual 模式同时要指数超额：observations 正常取指数基准（item["excess"]
+            # = 个股 − 指数），池内值另存 item["pool_excess"]；非 dual 保持旧行为
+            # （observations 不看指数，item["excess"] 直接写池内值）。
+            items = observations(
+                records, get_series, bench if dual else None, horizon
+            )
             for item in items:
                 mean = pool_mean(pool, item["day"], horizon)
-                if mean is not None:
-                    item["excess"] = _round(item["ret"] - mean, 6)
+                pool_value = (
+                    _round(item["ret"] - mean, 6) if mean is not None else None
+                )
+                if dual:
+                    item["pool_excess"] = pool_value
+                else:
+                    item["excess"] = pool_value
         else:
             items = observations(records, get_series, bench, horizon)
         items_by_horizon[horizon] = items
@@ -2919,6 +3015,7 @@ def analyse(
             parsed_horizons,
             excess_available,
             pool=use_pool,
+            dual=dual,
         )
     if by_raw_action:
         payload["raw_actions"] = raw_action_report(
@@ -2926,6 +3023,7 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             pool=use_pool,
+            dual=dual,
         )
     if by_regime:
         payload["regimes"] = regime_report(
@@ -2933,6 +3031,7 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             pool=use_pool,
+            dual=dual,
         )
     if risk_available:
         payload["risks"] = risk_report(
@@ -2940,6 +3039,7 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             pool=use_pool,
+            dual=dual,
         )
     if by_type:
         payload["types"] = type_report(
@@ -2947,6 +3047,7 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             pool=use_pool,
+            dual=dual,
         )
     if by_context:
         # contexts 永远排在 types 之后，是整个 payload 的最后一个分组键。
@@ -2955,6 +3056,7 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             pool=use_pool,
+            dual=dual,
         )
     if by_month:
         payload[MONTHLY_PAYLOAD_KEY] = [
@@ -3401,8 +3503,39 @@ def _pool_excess_line(
     ]
 
 
+def _index_excess_line(
+    payload: dict, section: dict, *, horizon: int | None = None
+) -> list[str]:
+    """``--dual-bench`` 分组行的指数超额补充行，紧挨在池内超额行前面。
+
+    由六个分组块的渲染路径按 ``dual`` 标志决定是否调用（``index`` 模式即使
+    传了 ``--dual-bench`` 也走不到这里），这里再守一道 ``payload`` 的 bench
+    判断，误调也不会多印。数据源是 ``section["index_excess"]``（= 个股收益 −
+    沪深300 同期收益，pp，与池内超额同口径）；``horizon`` 的用法与
+    :func:`_pool_excess_line` 完全相同：拼行块传周期，逐周期一行的块传
+    ``None``。组内没有一条有效指数超额时印 ``指数超额 n/a``。
+    """
+    if payload.get(PAYLOAD_BENCH_KEY) != BENCH_POOL:
+        return []
+    label = DUAL_BENCH_LABEL
+    if horizon is not None:
+        label = f"{label} {horizon} 日"
+    stats = section.get(INDEX_EXCESS_KEY)
+    if not isinstance(stats, Mapping) or not stats.get("n"):
+        return [INDEX_EXCESS_EMPTY_LINE.format(label)]
+    return [
+        INDEX_EXCESS_FULL_LINE.format(
+            label,
+            _signed_percent(stats["mean"]),
+            _signed(stats["median"]),
+            _rate(stats["win_rate"]),
+            stats["n"],
+        )
+    ]
+
+
 def _packed_pool_excess_lines(
-    payload: dict, sections: list[dict]
+    payload: dict, sections: list[dict], *, dual: bool = False
 ) -> list[str]:
     """拼行块（``--by-risk`` / ``--by-type`` / ``--by-context``）的补充行。
 
@@ -3410,15 +3543,20 @@ def _packed_pool_excess_lines(
     ``N 日`` 前缀，读者才知道说的是哪个周期。逐周期一行的块不用这个 helper
     （直接 ``_pool_excess_line(payload, section)`` 即可）。``index`` 模式下每
     个周期都返回空列表，文本与旧版逐字节一致。
+
+    ``dual`` 打开时每个周期先印指数超额、紧接着印池内超额 —— 同一个
+    ``N 日`` 的两行必须相邻，读者才能直接相减看池子 beta。
     """
     lines: list[str] = []
     for section in sections:
         horizon = section["horizon"]
+        if dual:
+            lines.extend(_index_excess_line(payload, section, horizon=horizon))
         lines.extend(_pool_excess_line(payload, section, horizon=horizon))
     return lines
 
 
-def _source_block(payload: dict) -> list[str]:
+def _source_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-source`` 文本块：每组每 horizon 一行
     ``组名  N 条 h 日 +x.xx% 胜率 y%``；组末再一行
     ``分数 均值 … 中位 …（n=…，缺 …）``（整份报告没读到分数时省略）。
@@ -3452,6 +3590,8 @@ def _source_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            if dual:
+                lines.extend(_index_excess_line(payload, section))
             lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，放在该组所有周期行之后。没有 score 键说明这
         # 份报告根本没读到分数列，整段不出现（老库输出逐字节不变）。
@@ -3502,7 +3642,7 @@ def _counts_line(prefix: str, parts: list[str], suffix: str) -> list[str]:
     return lines
 
 
-def _raw_action_block(payload: dict) -> list[str]:
+def _raw_action_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-raw-action`` 文本块：每组每 horizon 一行
     ``组名  N 条（组内 M 行）  h 日 +x.xx% 胜率 y%``；组末再一行分数分布
     （整份报告没读到分数时省略）。格式与 ``_source_block`` 保持一致。
@@ -3535,6 +3675,8 @@ def _raw_action_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            if dual:
+                lines.extend(_index_excess_line(payload, section))
             lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
         # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
@@ -3560,7 +3702,7 @@ def _raw_action_block(payload: dict) -> list[str]:
     return lines
 
 
-def _regime_block(payload: dict) -> list[str]:
+def _regime_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-regime`` 文本块：每档每 horizon 一行
     ``档位  N 条（组内 M 行）  h 日 +x.xx% 胜率 y%``；组末再一行分数分布
     （整份报告没读到分数时省略）。行格式与 ``_source_block`` 一致；标题行
@@ -3590,6 +3732,8 @@ def _regime_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            if dual:
+                lines.extend(_index_excess_line(payload, section))
             lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
         # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
@@ -3613,7 +3757,7 @@ def _regime_block(payload: dict) -> list[str]:
     return lines
 
 
-def _risk_block(payload: dict) -> list[str]:
+def _risk_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-risk`` 文本块：固定三组计数 + 每组各周期收益 + 动作分布。
 
     组行把 ``--horizons`` 的所有周期拼在一行（``1 日 … 5 日 …``），超宽由
@@ -3656,7 +3800,7 @@ def _risk_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
-        lines.extend(_packed_pool_excess_lines(payload, sections))
+        lines.extend(_packed_pool_excess_lines(payload, sections, dual=dual))
         actions = bucket.get("actions") or {}
         action_parts = [
             f"{action}={actions[action]}"
@@ -3669,7 +3813,7 @@ def _risk_block(payload: dict) -> list[str]:
     return lines
 
 
-def _type_block(payload: dict) -> list[str]:
+def _type_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-type`` 文本块：固定五组计数 + 每组各周期收益。
 
     组行把 ``--horizons`` 的所有周期拼在一行（``1 日 … 5 日 …``），超宽由
@@ -3713,7 +3857,7 @@ def _type_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
-        lines.extend(_packed_pool_excess_lines(payload, sections))
+        lines.extend(_packed_pool_excess_lines(payload, sections, dual=dual))
     return lines
 
 
@@ -3775,7 +3919,7 @@ def _composition_lines(buckets) -> list[str]:
     return lines
 
 
-def _context_block(payload: dict) -> list[str]:
+def _context_block(payload: dict, *, dual: bool = False) -> list[str]:
     """``--by-context`` 文本块：固定三组计数 + 每组各周期收益 + 两臂构成。
 
     与 ``_type_block`` 同构：组行把 ``--horizons`` 的所有周期拼在一行
@@ -3820,17 +3964,27 @@ def _context_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
-        lines.extend(_packed_pool_excess_lines(payload, sections))
+        lines.extend(_packed_pool_excess_lines(payload, sections, dual=dual))
     lines.extend(_composition_lines(buckets))
     return lines
 
 
-def render_text(payload: dict, *, pool_bars: str | None = None) -> list[str]:
+def render_text(
+    payload: dict,
+    *,
+    pool_bars: str | None = None,
+    dual_bench: bool = False,
+) -> list[str]:
     """把报告 dict 渲染成文本行；调用方再用 ``_clip`` 截到 100 列。
 
     ``pool_bars`` 是 ``--bench pool`` 的池内基准取数注记（集合名 + 日历末日），
     ``main`` 把真实末日传进来；直接调用（测试 / 分析器）拿不到日历时用 ``-``
     占位，集合名从 payload 的 ``bench_bars`` 推。index 模式这个参数被忽略。
+
+    ``dual_bench`` 只配合 pool 模式：打开后六个分组块在「池内超额」行前多印
+    一行「指数超额」（每个 section 的数据来自 ``index_excess``；没有数据的组
+    印 ``n/a``）。默认 ``False`` 时一个字符都不多，index 模式下即使传 ``True``
+    也没有任何效果。
     """
     head = f"analysis_value  信号={payload['rows']}  信号日={payload['days']}"
     if payload["since"]:
@@ -3875,17 +4029,17 @@ def render_text(payload: dict, *, pool_bars: str | None = None) -> list[str]:
         if "stability" in payload:
             lines.extend(_stability_block(payload))
         if "sources" in payload:
-            lines.extend(_source_block(payload))
+            lines.extend(_source_block(payload, dual=dual_bench))
         if "raw_actions" in payload:
-            lines.extend(_raw_action_block(payload))
+            lines.extend(_raw_action_block(payload, dual=dual_bench))
         if "regimes" in payload:
-            lines.extend(_regime_block(payload))
+            lines.extend(_regime_block(payload, dual=dual_bench))
         if "risks" in payload:
-            lines.extend(_risk_block(payload))
+            lines.extend(_risk_block(payload, dual=dual_bench))
         if "types" in payload:
-            lines.extend(_type_block(payload))
+            lines.extend(_type_block(payload, dual=dual_bench))
         if "contexts" in payload:
-            lines.extend(_context_block(payload))
+            lines.extend(_context_block(payload, dual=dual_bench))
         if MONTHLY_PAYLOAD_KEY in payload:
             lines.extend(_month_block(payload[MONTHLY_PAYLOAD_KEY]))
         return lines
@@ -3938,17 +4092,17 @@ def render_text(payload: dict, *, pool_bars: str | None = None) -> list[str]:
     if "stability" in payload:
         lines.extend(_stability_block(payload))
     if "sources" in payload:
-        lines.extend(_source_block(payload))
+        lines.extend(_source_block(payload, dual=dual_bench))
     if "raw_actions" in payload:
-        lines.extend(_raw_action_block(payload))
+        lines.extend(_raw_action_block(payload, dual=dual_bench))
     if "regimes" in payload:
-        lines.extend(_regime_block(payload))
+        lines.extend(_regime_block(payload, dual=dual_bench))
     if "risks" in payload:
-        lines.extend(_risk_block(payload))
+        lines.extend(_risk_block(payload, dual=dual_bench))
     if "types" in payload:
-        lines.extend(_type_block(payload))
+        lines.extend(_type_block(payload, dual=dual_bench))
     if "contexts" in payload:
-        lines.extend(_context_block(payload))
+        lines.extend(_context_block(payload, dual=dual_bench))
     return lines
 
 
@@ -4021,6 +4175,17 @@ def build_parser() -> argparse.ArgumentParser:
             "daily_bars_frozen（默认，42.2 的 A/B/C/D 就是它，可复现）；"
             "live = 线上 daily_bars（补过数据、日期更近，但会随时间漂移）。"
             "只影响池子的日历与候选 K 线；--bench index 时忽略"
+        ),
+    )
+    parser.add_argument(
+        "--dual-bench",
+        action="store_true",
+        dest="dual_bench",
+        help=(
+            "配合 --bench pool：每个分组块在「池内超额」行前再印一行「指数超额」"
+            "（同一批信号相对沪深300 的超额，pp），两行之差即该组的候选池 beta，"
+            "用来分辨组间差异里有多少只是池子涨跌。只在 --bench pool 下生效；"
+            "--bench index 时完全忽略（不报错、不打印、JSON 不多键）"
         ),
     )
     parser.add_argument(
@@ -4162,6 +4327,8 @@ def main(
         print(f"{parser.prog}: error: {exc}", file=sys.stderr)
         return 2
     bench_mode = normalise_bench(args.bench)
+    # --dual-bench 只对 pool 生效；index 模式当没传，输出与旧版逐字节一致。
+    dual = bool(args.dual_bench) and bench_mode == BENCH_POOL
     # --bench-bars 只对 pool 生效；index 模式照常解析但不使用、也不告警，
     # 所以默认输出（含 --bench index）逐字节不变。
     bars_mode = normalise_bench_bars(args.bench_bars)
@@ -4194,7 +4361,7 @@ def main(
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note(message)
         else:
-            _emit(render_text(payload))
+            _emit(render_text(payload, dual_bench=dual))
         return 0
 
     # 「分析失败」占位行不是决策：默认在 --action 之前先整行剔掉，只留计数。
@@ -4234,7 +4401,7 @@ def main(
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
         else:
-            _emit(render_text(payload))
+            _emit(render_text(payload, dual_bench=dual))
         return 0
 
     factory = series_for_factory or make_series_for
@@ -4270,6 +4437,7 @@ def main(
         benchmark=DEFAULT_BENCHMARK,
         bench=bench_mode,
         bench_bars=bars_mode,
+        dual_bench=dual,
         pool_means=pool_means,
         since=args.since,
         by_kind=args.by_kind,
@@ -4317,6 +4485,7 @@ def main(
                     bars_mode,
                     getattr(pool_means, "last_day", None),
                 ),
+                dual_bench=dual,
             )
         )
     return 0

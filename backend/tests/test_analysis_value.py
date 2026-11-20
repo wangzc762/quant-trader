@@ -7908,3 +7908,573 @@ class AnalysisValuePoolBenchGroupExcessTest(unittest.TestCase):
                 self.assertIsNotNone(match, line)
                 actual.append(self._label(match))
             self.assertEqual(actual, expected, block_key)
+
+
+# ---------------------------------------------------------------------------
+# --dual-bench：池内分组块再补一行「指数超额」，看两组差异里有多少是池 beta
+# ---------------------------------------------------------------------------
+
+# 本功能落地前的最后一版（固定 revision；用 HEAD 会随提交退化成新模块比自己）。
+_DUAL_BENCH_BASELINE_REV = "804f3ed"
+
+# "  指数超额 +1.65%（中位 +1.40，胜率 75.0%，n=4）"；逐周期的块不带周期
+# 前缀，多周期拼一行的块（--by-risk 等）带 "5 日"，与池内行格式一致。
+_DUAL_BENCH_TEXT_RE = re.compile(
+    r"^  指数超额(?: (?P<horizon>\d+) 日)? "
+    r"(?P<mean>[+-]\d+\.\d{2})%（中位 (?P<median>[+-]\d+\.\d{2})，"
+    r"胜率 (?P<win_rate>\d+\.\d)%，n=(?P<n>\d+)）$"
+)
+_DUAL_BENCH_NA_RE = re.compile(r"^  指数超额(?: (?P<horizon>\d+) 日)? n/a$")
+
+_DUAL_BENCH_FLAGS = (
+    "--by-source",
+    "--by-raw-action",
+    "--by-regime",
+    "--by-risk",
+    "--by-type",
+    "--by-context",
+)
+_DUAL_BENCH_BLOCKS = (
+    ("sources", "source"),
+    ("raw_actions", "raw_action"),
+    ("regimes", "regime"),
+    ("risks", "risk"),
+    ("types", "type"),
+    ("contexts", "context"),
+)
+_DUAL_BENCH_PER_HORIZON_BLOCKS = ("sources", "raw_actions", "regimes")
+
+
+def _dual_bench_signals():
+    """5 行信号：六个分组维度都有料；FFF 没有行情（有行、0 条观测）。"""
+
+    def signal(code, action, confidence, **extra):
+        record = _record(_POOL_BENCH_DAY, code, action, confidence)
+        record.update(extra)
+        return record
+
+    return [
+        signal(
+            "AAA",
+            "买入",
+            0.9,
+            decision_source="model",
+            raw_action="买入",
+            candidate_type="stock",
+            passed_risk=1,
+            market_context=1,
+            candidate_price=10.0,
+            candidate_score=0.66,
+            created_at=_POOL_BENCH_DAY + " 09:30:00",
+        ),
+        signal(
+            "BBB",
+            "买入",
+            0.8,
+            decision_source="rule_upgrade",
+            raw_action="持有",
+            candidate_type="etf_sector",
+            passed_risk=1,
+            market_context=0,
+            candidate_price=20.0,
+            candidate_score=0.72,
+            created_at=_POOL_BENCH_DAY + " 09:31:00",
+        ),
+        signal(
+            "CCC",
+            "持有",
+            0.7,
+            decision_source="rule_floor",
+            raw_action="卖出",
+            candidate_type="etf_broad",
+            passed_risk=0,
+            market_context=1,
+            candidate_price=5.0,
+            candidate_score=0.55,
+            created_at=_POOL_BENCH_DAY + " 09:32:00",
+        ),
+        signal(
+            "DDD",
+            "卖出",
+            0.6,
+            decision_source="model",
+            raw_action="卖出",
+            candidate_type="etf_strategy",
+            passed_risk=0,
+            market_context=0,
+            candidate_price=None,
+            candidate_score=None,
+            created_at=_POOL_BENCH_DAY + " 09:33:00",
+        ),
+        signal(
+            "FFF",
+            "买入",
+            0.5,
+            decision_source="model",
+            raw_action="买入",
+            candidate_type=None,
+            passed_risk=None,
+            market_context=None,
+            created_at=_POOL_BENCH_DAY + " 09:34:00",
+        ),
+    ]
+
+
+class AnalysisValueDualBenchBase(unittest.TestCase):
+    """共用夹具：固定基线模块、5 行信号、池子均值，以及文本/JSON 抓取。
+
+    行情：指数 5 日 +0.1%，个股 AAA +5% / BBB +2% / CCC +1% / DDD -1%，
+    所以指数超额（pp）分别是 4.9 / 1.9 / 0.9 / -1.1；FFF 没有行情，只落在
+    「有行、0 条观测」的空组块里。池子均值注入 5 日 2.0 / 10 日 1.0，池内
+    超额因此是 3.0 / 0.0 / -1.0 / -3.0——两行数字必须互不相同，才能证明
+    「指数超额」不是把池内行原样抄了一遍。
+    """
+
+    _FLAGS = _DUAL_BENCH_FLAGS
+    _BLOCKS = _DUAL_BENCH_BLOCKS
+    _PER_HORIZON_BLOCKS = _DUAL_BENCH_PER_HORIZON_BLOCKS
+    _REGIME_TABLE = {_POOL_BENCH_DAY: "进攻"}
+    _POOL_MEANS = {_POOL_BENCH_DAY: {5: 2.0, 10: 1.0}}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_rev_module(
+            _DUAL_BENCH_BASELINE_REV, "analysis_value_dual_bench_base"
+        )
+
+    # -- 运行与取值 ---------------------------------------------------
+
+    def _capture(self, module, argv, pool_means=None, series_for=None):
+        series_for = series_for or _pool_bench_market()
+        out, err = io.StringIO(), io.StringIO()
+        patcher = (
+            mock.patch.object(module, "pool_means_for", return_value=pool_means)
+            if pool_means is not None
+            else nullcontext()
+        )
+        with _patch_regime(_regime_lookup_from(self._REGIME_TABLE)):
+            with patcher:
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = module.main(
+                        argv,
+                        signals_loader=lambda since=None: _dual_bench_signals(),
+                        series_for_factory=lambda: series_for,
+                    )
+        return code, out.getvalue(), err.getvalue()
+
+    def _text(self, argv, pool_means=None, *, strict=True, series_for=None):
+        code, out, err = self._capture(
+            av, argv, pool_means, series_for=series_for
+        )
+        self.assertEqual(code, 0, err)
+        if strict:
+            self.assertEqual(err, "")
+        return out
+
+    def _payload(self, argv, pool_means=None, *, strict=True, series_for=None):
+        return json.loads(
+            self._text(
+                argv + ["--json"],
+                pool_means,
+                strict=strict,
+                series_for=series_for,
+            ),
+            object_pairs_hook=OrderedDict,
+        )
+
+    # -- 断言辅助 -----------------------------------------------------
+
+    @staticmethod
+    def _name_key(block_key):
+        return dict(_DUAL_BENCH_BLOCKS)[block_key]
+
+    def _sections(self, payload):
+        """按文本顺序产出 (block, 组名键, bucket, section, 指数行标签)。"""
+        for block_key, name_key in self._BLOCKS:
+            if block_key not in payload:
+                continue
+            for bucket in payload[block_key]["buckets"]:
+                for section in bucket["horizons"]:
+                    if block_key in self._PER_HORIZON_BLOCKS:
+                        label = av.DUAL_BENCH_LABEL
+                    else:
+                        label = f"{av.DUAL_BENCH_LABEL} {section['horizon']} 日"
+                    yield block_key, name_key, bucket, section, label
+
+    def _line_label(self, line):
+        match = _DUAL_BENCH_TEXT_RE.match(line) or _DUAL_BENCH_NA_RE.match(line)
+        self.assertIsNotNone(match, line)
+        horizon = match.group("horizon")
+        if horizon is None:
+            return av.DUAL_BENCH_LABEL
+        return f"{av.DUAL_BENCH_LABEL} {horizon} 日"
+
+    def _check_index_line(self, line, label, stats):
+        if stats is None:
+            self.assertIsNotNone(_DUAL_BENCH_NA_RE.match(line), line)
+            self.assertEqual(self._line_label(line), label)
+            return
+        match = _DUAL_BENCH_TEXT_RE.match(line)
+        self.assertIsNotNone(match, line)
+        self.assertEqual(self._line_label(line), label)
+        self.assertEqual(int(match.group("n")), stats["n"])
+        self.assertAlmostEqual(float(match.group("mean")), stats["mean"], places=2)
+        self.assertAlmostEqual(
+            float(match.group("median")), stats["median"], places=2
+        )
+        self.assertAlmostEqual(
+            float(match.group("win_rate")), stats["win_rate"], places=1
+        )
+
+
+class AnalysisValueDualBenchConstantsTest(AnalysisValueDualBenchBase):
+    """常量、CLI 标志与 ``index_excess_summary`` 纯函数。"""
+
+    def test_constants_are_pinned(self):
+        self.assertEqual(av.DUAL_BENCH_LABEL, "指数超额")
+        self.assertEqual(av.INDEX_EXCESS_KEY, "index_excess")
+        self.assertEqual(av.INDEX_EXCESS_KEYS, ("n", "mean", "median", "win_rate"))
+        self.assertEqual(av.INDEX_EXCESS_KEYS, av.POOL_EXCESS_KEYS)
+        # 文案模板与池内行同一套：只换标签。
+        self.assertEqual(av.INDEX_EXCESS_FULL_LINE, av.POOL_EXCESS_FULL_LINE)
+        self.assertEqual(av.INDEX_EXCESS_EMPTY_LINE, av.POOL_EXCESS_EMPTY_LINE)
+
+    def test_dual_flag_is_parsed(self):
+        parser = av.build_parser()
+        self.assertFalse(parser.parse_args([]).dual_bench)
+        self.assertTrue(parser.parse_args(["--dual-bench"]).dual_bench)
+        self.assertIn("--dual-bench", parser.format_help())
+
+    def test_index_excess_summary_isomorphic_to_pool(self):
+        items = [{"excess": 1.5}, {"excess": -0.5}, {"excess": 2.5}, {}]
+        self.assertEqual(
+            av.index_excess_summary(items), av.pool_excess_summary(items)
+        )
+        self.assertEqual(
+            av.index_excess_summary(items),
+            {"n": 3, "mean": 1.17, "median": 1.5, "win_rate": 66.7},
+        )
+
+    def test_index_excess_summary_skips_none_and_non_finite(self):
+        for items in (
+            [],
+            [{"excess": None}],
+            [{}],
+            [{"excess": "1.0"}],
+            [{"excess": float("nan")}],
+            [{"excess": float("inf")}],
+            [{"excess": float("-inf")}],
+            [{"excess": True}],
+            ["不是 dict"],
+            [{"excess": None}, {"excess": "x"}, {"excess": float("nan")}],
+        ):
+            with self.subTest(items=items):
+                self.assertIsNone(av.index_excess_summary(items))
+        self.assertEqual(
+            av.index_excess_summary([{"excess": 3}, {"excess": None}]),
+            {"n": 1, "mean": 3.0, "median": 3.0, "win_rate": 100.0},
+        )
+
+    def test_attach_index_excess_only_when_data(self):
+        section = {}
+        self.assertIs(av.attach_index_excess(section, []), section)
+        self.assertNotIn(av.INDEX_EXCESS_KEY, section)
+        section = {}
+        av.attach_index_excess(section, [{"excess": 2.0}])
+        self.assertEqual(list(section), [av.INDEX_EXCESS_KEY])
+        self.assertEqual(
+            section[av.INDEX_EXCESS_KEY],
+            {"n": 1, "mean": 2.0, "median": 2.0, "win_rate": 100.0},
+        )
+
+
+class AnalysisValueDualBenchBaselineCompatTest(AnalysisValueDualBenchBase):
+    """默认路径逐字节不变：不传标志等于旧版；--bench index 下标志完全无效果。"""
+
+    def test_pool_mode_without_flag_matches_old_module_byte_for_byte(self):
+        for tail in ((), tuple(self._FLAGS)):
+            with self.subTest(tail=tail):
+                argv = ["--bench", "pool", "--horizons", "5,10"] + list(tail)
+                self.assertEqual(
+                    self._capture(av, argv, self._POOL_MEANS),
+                    self._capture(self.old, argv, self._POOL_MEANS),
+                )
+                json_argv = argv + ["--json"]
+                self.assertEqual(
+                    self._capture(av, json_argv, self._POOL_MEANS),
+                    self._capture(self.old, json_argv, self._POOL_MEANS),
+                )
+
+    def test_pool_mode_without_flag_has_no_index_trace(self):
+        argv = ["--bench", "pool", "--horizons", "5,10"] + list(self._FLAGS)
+        text = self._text(argv, self._POOL_MEANS)
+        self.assertNotIn(av.DUAL_BENCH_LABEL, text)
+        payload = self._payload(argv, self._POOL_MEANS)
+        for _, _, _, section, _ in self._sections(payload):
+            self.assertNotIn(av.INDEX_EXCESS_KEY, section)
+
+    def test_dual_flag_is_inert_with_index_bench(self):
+        for tail in ((), tuple(self._FLAGS)):
+            for extra in ((), ("--json",)):
+                with self.subTest(tail=tail, extra=extra):
+                    base = (
+                        ["--bench", "index", "--horizons", "5,10"]
+                        + list(tail)
+                        + list(extra)
+                    )
+                    self.assertEqual(
+                        self._capture(av, base),
+                        self._capture(av, base + ["--dual-bench"]),
+                    )
+        # JSON 里也不许多键。
+        payload = self._payload(
+            ["--bench", "index", "--dual-bench", "--horizons", "5", "--by-source"]
+        )
+        for bucket in payload["sources"]["buckets"]:
+            for section in bucket["horizons"]:
+                self.assertNotIn(av.INDEX_EXCESS_KEY, section)
+
+
+class AnalysisValueDualBenchGroupLinesTest(AnalysisValueDualBenchBase):
+    """pool + dual：每个分组块恰好一行指数超额，位置、数值、键序都要对。"""
+
+    def _dual_payload(self):
+        argv = (
+            ["--bench", "pool", "--dual-bench", "--horizons", "5,10"]
+            + list(self._FLAGS)
+        )
+        return argv, self._payload(argv, self._POOL_MEANS)
+
+    def test_adds_exactly_one_index_line_per_section(self):
+        argv, payload = self._dual_payload()
+        lines = self._text(argv, self._POOL_MEANS).splitlines()
+        sections = list(self._sections(payload))
+        index_lines = [
+            line
+            for line in lines
+            if line.startswith("  " + av.DUAL_BENCH_LABEL)
+        ]
+        self.assertEqual(len(index_lines), len(sections))
+
+        labels = []
+        populated = 0
+        for _, _, _, section, label in sections:
+            stats = section.get(av.INDEX_EXCESS_KEY)
+            if stats is None:
+                labels.append(label)
+                continue
+            populated += 1
+            labels.append(label)
+            self.assertEqual(list(stats), list(av.INDEX_EXCESS_KEYS))
+        self.assertGreater(populated, 0)
+        self.assertEqual([self._line_label(line) for line in index_lines], labels)
+        self.assertEqual(
+            sum(1 for line in index_lines if _DUAL_BENCH_TEXT_RE.match(line)),
+            populated,
+        )
+
+        # 指数行紧跟同组同周期的池内行之前：过滤两种行后必须严格交替。
+        excess_lines = [
+            line
+            for line in lines
+            if line.startswith("  " + av.DUAL_BENCH_LABEL)
+            or line.startswith("  " + av.POOL_EXCESS_LABEL)
+        ]
+        actual = []
+        for line in excess_lines:
+            if line.startswith("  " + av.DUAL_BENCH_LABEL):
+                actual.append(("index", self._line_label(line)))
+            else:
+                pool_label = self._line_label(
+                    line.replace(
+                        av.POOL_EXCESS_LABEL, av.DUAL_BENCH_LABEL, 1
+                    )
+                )
+                actual.append(("pool", pool_label))
+        expected = []
+        for _, _, _, section, label in sections:
+            expected.append(("index", label))
+            expected.append(("pool", label))
+        self.assertEqual(actual, expected)
+
+    def test_numbers_match_manual_index_excess(self):
+        argv, payload = self._dual_payload()
+        lines = self._text(argv, self._POOL_MEANS).splitlines()
+        index_lines = [
+            line
+            for line in lines
+            if line.startswith("  " + av.DUAL_BENCH_LABEL)
+        ]
+        for (_, _, _, section, label), line in zip(
+            self._sections(payload), index_lines
+        ):
+            self._check_index_line(line, label, section.get(av.INDEX_EXCESS_KEY))
+
+        # 手算：指数 5 日 +0.1%，个股 5 日 AAA +5 / BBB +2 / CCC +1 / DDD -1。
+        expected = {
+            ("sources", "model"): (2, 1.9),
+            ("raw_actions", "买入"): (1, 4.9),
+            ("regimes", "进攻"): (4, 1.65),
+            ("risks", "通过"): (2, 3.4),
+            ("types", "stock"): (1, 4.9),
+            ("contexts", "给了"): (2, 2.9),
+        }
+        for (block_key, name), (n, mean) in expected.items():
+            with self.subTest(block=block_key, name=name):
+                name_key = self._name_key(block_key)
+                bucket = next(
+                    bucket
+                    for bucket in payload[block_key]["buckets"]
+                    if bucket[name_key] == name
+                )
+                section = next(
+                    section
+                    for section in bucket["horizons"]
+                    if section["horizon"] == 5
+                )
+                stats = section[av.INDEX_EXCESS_KEY]
+                self.assertEqual(stats["n"], n)
+                self.assertAlmostEqual(stats["mean"], mean, places=2)
+
+        # 同一组信号，用 index_excess_summary 手工汇总也应是 1.65。
+        manual = av.index_excess_summary(
+            [{"excess": value} for value in (4.9, 1.9, 0.9, -1.1)]
+        )
+        self.assertEqual(manual["n"], 4)
+        self.assertAlmostEqual(manual["mean"], 1.65, places=2)
+
+    def test_main_excess_table_stays_pool_based(self):
+        # 补指数行不能把主报表/--by-kind 的「超额」口径从池内换成指数。
+        _, payload = self._dual_payload()
+        model = next(
+            bucket
+            for bucket in payload["sources"]["buckets"]
+            if bucket["source"] == "model"
+        )
+        section = next(
+            section for section in model["horizons"] if section["horizon"] == 5
+        )
+        rows = {row["action"]: row for row in section["excess"]["rows"] if row["n"]}
+        self.assertAlmostEqual(rows["买入"]["mean"], 3.0)  # 5 - 2.0
+        self.assertAlmostEqual(rows["卖出"]["mean"], -3.0)  # -1 - 2.0
+        # 指数口径则是另外一套数（4.9 / -1.1），两行不可混。
+        self.assertAlmostEqual(
+            section[av.INDEX_EXCESS_KEY]["mean"], 1.9, places=2
+        )
+
+    def test_json_index_excess_precedes_pool_excess(self):
+        _, payload = self._dual_payload()
+        seen = 0
+        for _, _, _, section, _ in self._sections(payload):
+            keys = list(section)
+            self.assertIn(av.POOL_EXCESS_KEY, keys)
+            if av.INDEX_EXCESS_KEY not in keys:
+                # 无数据时不落键（池内键仍在，值为 None）。
+                self.assertIsNone(section[av.POOL_EXCESS_KEY])
+                continue
+            seen += 1
+            position = keys.index(av.INDEX_EXCESS_KEY)
+            self.assertEqual(keys[position + 1], av.POOL_EXCESS_KEY)
+            self.assertEqual(
+                list(section[av.INDEX_EXCESS_KEY]),
+                list(av.INDEX_EXCESS_KEYS),
+            )
+        self.assertGreater(seen, 0)
+
+    def test_empty_section_prints_n_a_without_key(self):
+        argv = (
+            ["--bench", "pool", "--dual-bench", "--horizons", "5,10"]
+            + ["--by-risk", "--by-type", "--by-context"]
+        )
+        payload = self._payload(argv, self._POOL_MEANS)
+        lines = self._text(argv, self._POOL_MEANS).splitlines()
+        missing = [
+            (block, bucket, section)
+            for block, _, bucket, section, _ in self._sections(payload)
+            if section.get(av.INDEX_EXCESS_KEY) is None
+        ]
+        # 10 日整份没有观测；5 日的 unknown 组只有 FFF（有行、无行情）。
+        self.assertGreaterEqual(len(missing), 6)
+        for _, _, section in missing:
+            self.assertNotIn(av.INDEX_EXCESS_KEY, section)
+            self.assertIsNone(section[av.POOL_EXCESS_KEY])
+        na_lines = [
+            line
+            for line in lines
+            if _DUAL_BENCH_NA_RE.match(line) is not None
+        ]
+        self.assertEqual(len(na_lines), len(missing))
+        self.assertTrue(
+            any(
+                line.strip()
+                in (
+                    f"{av.DUAL_BENCH_LABEL} 5 日 n/a",
+                    f"{av.DUAL_BENCH_LABEL} 10 日 n/a",
+                )
+                for line in na_lines
+            )
+        )
+
+    def test_missing_index_series_prints_n_a_but_pool_line_survives(self):
+        market = _pool_bench_market()
+
+        def series_for(code):
+            if code == "IDX000300":
+                return None
+            return market(code)
+
+        argv = ["--bench", "pool", "--dual-bench", "--horizons", "5", "--by-type"]
+        payload = self._payload(
+            argv, self._POOL_MEANS, strict=False, series_for=series_for
+        )
+        lines = self._text(
+            argv, self._POOL_MEANS, strict=False, series_for=series_for
+        ).splitlines()
+        index_lines = [
+            line
+            for line in lines
+            if line.startswith("  " + av.DUAL_BENCH_LABEL)
+        ]
+        self.assertTrue(index_lines)
+        for line in index_lines:
+            self.assertIsNotNone(_DUAL_BENCH_NA_RE.match(line), line)
+        for bucket in payload["types"]["buckets"]:
+            for section in bucket["horizons"]:
+                self.assertNotIn(av.INDEX_EXCESS_KEY, section)
+                # 池内基准照旧可用：不能因为指数缺数据把池内行也打成 n/a。
+                # （unknown 组只有 FFF，0 条观测，池内本来就是 None。）
+                if section["summary"]["n"]:
+                    self.assertIsNotNone(section[av.POOL_EXCESS_KEY])
+        pool_lines = [
+            line
+            for line in lines
+            if _POOL_EXCESS_TEXT_RE.match(line) is not None
+        ]
+        self.assertTrue(pool_lines)
+
+    def test_lines_fit_line_width(self):
+        argv = (
+            ["--bench", "pool", "--dual-bench", "--horizons", "5"]
+            + list(self._FLAGS)
+        )
+        payload = self._payload(argv, self._POOL_MEANS)
+        lines = av.render_text(payload, dual_bench=True)
+        self.assertTrue(
+            any(line.startswith("  " + av.DUAL_BENCH_LABEL) for line in lines)
+        )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+        for line in self._text(argv, self._POOL_MEANS).splitlines():
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_render_text_without_dual_ignores_payload_key(self):
+        # 内部调用方不传 dual_bench 时保持旧形状，即使 payload 里已有指数键。
+        argv = ["--bench", "pool", "--dual-bench", "--horizons", "5", "--by-type"]
+        payload = self._payload(argv, self._POOL_MEANS)
+        self.assertIn(
+            av.INDEX_EXCESS_KEY, payload["types"]["buckets"][0]["horizons"][0]
+        )
+        lines = av.render_text(payload)
+        self.assertFalse(
+            any(line.startswith("  " + av.DUAL_BENCH_LABEL) for line in lines)
+        )
