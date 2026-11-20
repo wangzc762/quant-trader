@@ -63,6 +63,12 @@ DEFAULT_TRACKED = (
     "backend/research/resources.py",
     "backend/research/store.py",
     "backend/research/strategy_version.py",
+    # `backend/config.py` 与 `backend/mysql_db.py` 被 audit_production 用
+    # `importlib.import_module("backend.config")` 惰性取（见该文件 2133/2207/2293/
+    # 2308 行附近），同属「跑起来才 import、进程不会重载」的一类。
+    # 它们不在 backend/engine 下，不点名就永远检测不到。
+    "backend/config.py",
+    "backend/mysql_db.py",
     "backend/engine",
 )
 

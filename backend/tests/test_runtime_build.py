@@ -458,5 +458,95 @@ class RuntimeBuildTrackedResearchTest(unittest.TestCase):
 
 
 
+#: `importlib.import_module("backend.<mod>")` —— 连 from 形式都不写的惰性取，
+#: 出现在 audit_production 里（config / mysql_db / shadow_benchmark）。只认字面量
+#: 字符串，拼接出来的动态名扫不到，那属于超出静态检查能力的情况。
+_DYNAMIC_BACKEND_IMPORT_RE = re.compile(
+    r"""import_module\(\s*["']backend\.([A-Za-z_][A-Za-z0-9_.]*)["']""",
+)
+
+
+def _dynamic_backend_imports(source: str) -> set[str]:
+    """返回源码里 ``import_module("backend.x.y")`` 引用到的模块名（去重）。
+
+    只保留第一段之后的模块名，例如 ``backend.config`` → ``config``、
+    ``backend.scripts.shadow_benchmark`` → ``scripts.shadow_benchmark``。
+    """
+    return {match.group(1) for match in
+            _DYNAMIC_BACKEND_IMPORT_RE.finditer(source)}
+
+
+def _is_tracked_module(module: str) -> bool:
+    """模块名是否落在 DEFAULT_TRACKED 的覆盖范围内（显式文件或目录项）。"""
+    dotted = module.replace(".", "/")
+    for entry in rb.DEFAULT_TRACKED:
+        if entry.endswith(".py"):
+            if entry == f"backend/{dotted}.py":
+                return True
+        elif entry.rstrip("/") in (f"backend/{dotted}",):
+            return True
+        elif f"backend/{dotted}".startswith(entry.rstrip("/") + "/"):
+            return True
+    return False
+
+
+class RuntimeBuildTrackedBackendModulesTest(unittest.TestCase):
+    """守卫：`import_module("backend.x")` 形式取的后端模块也要进 DEFAULT_TRACKED。
+
+    背景（2026-11-20 实测）：audit_production 用
+    ``importlib.import_module("backend.config")`` / ``("backend.mysql_db")`` 惰性取
+    配置与数据库封装。这两个文件不在 ``backend/engine`` 下，此前既没进
+    ``DEFAULT_TRACKED``、也没有任何守卫盯着 —— 改了它们，`restart_check` 照样报
+    「无需重启」，而进程内部已缓存的旧模块不会再读一次。
+
+    与前两条守卫的分工：那条管 ``from backend.scripts`` 与 ``from backend.research``
+    的函数体 import，这条只管 ``import_module("backend...")`` 的字符串形式。
+    """
+
+    def test_scan_handles_dynamic_imports(self):
+        source = (
+            'config_module = importlib.import_module("backend.config")\n'
+            "shadow = importlib.import_module(\n"
+            '    "backend.scripts.shadow_benchmark")\n'
+            'mysql_db = importlib.import_module("backend.mysql_db")\n'
+            "other = importlib.import_module(NAME)\n"
+        )
+        self.assertEqual(
+            _dynamic_backend_imports(source),
+            {"config", "scripts.shadow_benchmark", "mysql_db"})
+
+    def test_every_dynamic_import_is_tracked(self):
+        sources = [JOB_DEFS_SOURCE]
+        for entry in rb.DEFAULT_TRACKED:
+            if entry.endswith(".py"):
+                sources.append(REPO_ROOT / entry)
+        modules: set[str] = set()
+        for path in sources:
+            if path.is_file():
+                modules |= _dynamic_backend_imports(
+                    path.read_text(encoding="utf-8"))
+        self.assertTrue(modules, "从 job_defs 与已跟踪文件里扫不到任何 import_module")
+        missing = sorted(name for name in modules if not _is_tracked_module(name))
+        self.assertEqual(
+            missing, [],
+            f"import_module 取了但 DEFAULT_TRACKED 没登记：{missing}")
+
+    def test_dynamic_import_targets_exist_on_disk(self):
+        sources = [JOB_DEFS_SOURCE]
+        for entry in rb.DEFAULT_TRACKED:
+            if entry.endswith(".py"):
+                sources.append(REPO_ROOT / entry)
+        for path in sources:
+            if not path.is_file():
+                continue
+            for name in sorted(_dynamic_backend_imports(
+                    path.read_text(encoding="utf-8"))):
+                module_path = REPO_ROOT / "backend" / f"{name.replace('.', '/')}.py"
+                package_path = REPO_ROOT / "backend" / name.replace(".", "/") / "__init__.py"
+                self.assertTrue(
+                    module_path.is_file() or package_path.is_file(),
+                    f"{path.name} 引用了不存在的后端模块：{name}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
