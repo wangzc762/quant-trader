@@ -402,6 +402,24 @@ class DeepPairedBudgetGateTest(DeepPairedBaseTest):
         self.assertFalse(self.out.exists())
 
 
+    def test_insufficient_headroom_exits_3_and_calls_no_model(self):
+        # allow 说「允许」（今日总花费远低于限额），但按单次预留算余量不足 1 次：
+        # 这种情况下真跑会中途撞日限额，工具应当 fail-closed。
+        self.runs_left.return_value = 0
+        rc, out, err = self.run_main(
+            "--codes",
+            "688772",
+            "--day",
+            "2026-11-20",
+        )
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, "")
+        self.fast.assert_not_called()
+        self.deep.assert_not_called()
+        self.assertIn("单次预留", err)
+        self.assertFalse(self.out.exists())
+
+
 class DeepPairedArgsTest(DeepPairedBaseTest):
     def test_empty_codes_exits_2(self):
         rc, out, err = self.run_main("--codes", "")

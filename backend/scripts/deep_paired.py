@@ -60,6 +60,7 @@ EXIT_ARGS = 2
 EXIT_BUDGET = 3
 
 BUDGET_DENY_FMT = "预算不允许深度分析：{}"
+BUDGET_HEADROOM_FMT = "预算按单次预留算已不够再跑一次（今日余量 {} 次，单次预留 {} token）：今天不再发起深度分析"
 
 
 class MissingDependency(Exception):
@@ -416,6 +417,11 @@ def main(argv=None) -> int:
 
     if not decision.get("allow"):
         _err(BUDGET_DENY_FMT.format(decision.get("reason") or "unknown"))
+        return EXIT_BUDGET
+
+    reserve, runs_left = _plan_values(budget, spend, limits)
+    if runs_left is not None and runs_left < 1:
+        _err(BUDGET_HEADROOM_FMT.format(runs_left, reserve))
         return EXIT_BUDGET
 
     try:
