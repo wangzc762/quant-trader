@@ -18912,3 +18912,38 @@ allow 与 reserve 折算的余量**。
 
 **验收**：本机 `test_pair_compare + test_pair_compare_stats + test_deep_paired +
 test_deep_paired_loop + test_suite_integrity` → `Ran 133 / OK`；容器全量在 test 相位跑。
+
+### 第 33 轮 · test（批量模式的预算闸与幂等）
+
+**容器全量**（代码点 `2d07fcf`，HEAD 之后只有文档提交）：
+`Ran 8685 tests in 220.909s` / `OK (skipped=49)` / `rc=0` / `^FAIL:` 0 / `^ERROR:` 0。
+比上一轮 8632 多 **53**（`test_deep_paired_loop` 23 + `test_pair_compare_stats` 38，
+其中容器里有几条需要 git 的用例被跳过）。
+
+**运行时契约（今日余量 0，因此全部在调用模型之前就结束 —— 零成本）**
+
+```
+$ deep_paired --codes 600547,688472 --loop 2 --out /tmp/x.jsonl
+预算按单次预留算已不够再跑一次（今日余量 0 次，单次预留 597090 token）：今天不再发起深度分析
+预算不足提前停止：已跑 0 只，还差 2 只
+rc=3          FILE_CREATED=no        ← 一只没跑就不建文件
+```
+
+再跑一次：仍然 `rc=3`、仍然不建文件（幂等）。
+
+`--plan --json` 的末尾两个键：`['out', 'plan']`，`plan.runs = 0`。
+
+**我的第 17 次探针错**：第一次验证幂等时写成
+`python ... | tail -2; echo rc=$?` —— `$?` 拿到的是 `tail` 的状态，于是把 rc=3 误读成 rc=0。
+改成先重定向到文件再 `echo rc=$?` 才对。**管道会把退出码换成最后一个命令的**，
+这条在 sh 里已经不知栽过多少次。
+
+**验收**：本机 `test_deep_paired_loop` 23 例、`test_pair_compare_stats` 38 例、
+连同 `test_pair_compare`（48 例）与 `test_deep_paired`、`test_suite_integrity` 共 `Ran 133 / OK`。
+
+**下一步优先级**
+
+1. 明天 08:00 起用 `--loop 4` 跑周末第一批（4 只：600547 / 688472 / 002273 / 688518），
+   预计 4×13 分钟、约 5.5 元；跑完立刻看 `--plan` 是否归零（预算闸的第二次真实验证）；
+2. 周日晚凑够 10 个样本后看 Wilson 区间，决定「深析值不值」要不要收尾；
+3. 周一 08:52 的生产读数（深析随机分配 / 空转行 / `analysis_kind` 分布）仍是独立一条线。
