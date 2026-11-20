@@ -4852,3 +4852,46 @@ docker exec -w /app quant-scheduler python -m backend.scripts.analysis_value --h
 
 明天 08:52 起核对深析随机分配、深析空转行、`analysis_kind` 分布；
 `decision_source` 攒两周后检验列口径与推断口径是否同结论。
+
+## §114 周报「机会成本」节
+
+### 114.1 一句话
+
+周报新增 `## 12. 机会成本`：把「如果本周买了买得起的候选」和「前 5 只」
+「沪深300」「现金」并排，用来持续回答「空仓是不是在错过」。
+
+### 114.2 为什么做
+
+第 10 轮 analyze 量出：最近 45 个交易日里，「买得起组合」5 日 **−1.49%**
+（胜率 30.4%），比指数（−1.42%）还差一点，现金为 0 —— 也就是说这三个月
+**空仓是对的**。但这个结论是一次性探针，无法持续跟踪；且它只覆盖下跌窗口，
+换一段行情可能翻转。
+
+### 114.3 能力
+
+| 能力 | 入口 | 说明 |
+|---|---|---|
+| 引擎 | `backend/research/holding_cost.py` | `pick_affordable(candidates, price_of, cap=…)`、`summarize(documents, series_for, cash=…)`，零依赖纯函数 |
+| 周报节 | `render_markdown()` | 有数据才出现；四臂：买得起 / 前 5 只 / 沪深300 / 现金 |
+| JSON | `build_payload()["holding_cost"]` | 仅在有数据时出现，且恒为最后键 |
+
+### 114.4 两个口径细节
+
+- **行情必须读线上库 `daily_bars`**：`analysis_value.make_series_for()` 默认读
+  冻结快照，而快照的个股日线通常落后一到两周 → 最近两周整节会只剩指数。
+  代码里用 `LIVE_BARS_COLLECTION` 常量 + 2 个回归用例钉住。
+- **`n` 很小是常态**：周报窗口只有 5 个交易日，5 日/10 日的前向还没到期，
+  所以本周只会有 1 日臂。读数要看趋势，不要看单周。
+
+### 114.5 验收
+
+| 项 | 结果 |
+|---|---|
+| 本机 | `test_holding_cost` 22 例、`test_weekly_report_holdcost` 40 例、`test_weekly_report_track` + 完整性全绿 |
+| 真机 | 节渲染正常、四臂齐全、行宽 ≤100、JSON `holding_cost` 为最后键 |
+
+### 114.6 下一步
+
+1. 查「冻结快照被写入」：指数被更新到 11-19，个股停在 11-05；
+2. 深析 0 样本的窘境要拍板（省钱 vs 取证）；
+3. 机会成本读数要等两三周才有判断力。
