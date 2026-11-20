@@ -641,6 +641,12 @@ def analyze_stock(stock_code: str, analysis_date: Optional[str] = None,
     analysis_date 格式 'YYYY-MM-DD'，默认今日。
     instrument_type 未传时按代码规则推断；ETF/可转债等无财报标的
     只跑市场+新闻分析师（基本面/社媒对其无数据可查，纯属空转）。
+
+    本路径**按日期取数**（point-in-time）：``analysis_date`` 会透传给
+    TradingAgents 的 ``propagate``，并作为 ``ta_data_bridge.market_data``
+    的起止日期 —— 传过去的日期就只看到那天及之前的数据。这与
+    ``analyze_stock_fast`` 的日期语义不同（那边日期只进 prompt，取数仍是
+    当前值、不支持历史重放），两者不对称是有意保留的，详见后者的 docstring。
     """
     if analysis_date is None:
         analysis_date = date.today().isoformat()
@@ -1532,16 +1538,61 @@ def fast_prompt_sections(prompt: str) -> dict:
     return sections
 
 
+# ── 快速分析的 analysis_date：只进 prompt，不参与取数 ─────────────────
+# ``analyze_stock_fast`` 的五处取数（技术面 / 新闻 / 行情 / 历史结论 / 大盘档位）
+# 拿到的都是「调用时刻」的当前值，日期只拼进 prompt 的「日期」字段。于是给一个
+# 过去的日期调用，得到的是「今天的数据 + 过去的日期标签」—— 看起来像历史重放，
+# 实际上是错的。这里只在第一次遇到非今日日期时警告一次：本函数每只标的都会调，
+# 逐次 warning 会刷满日志（同 ``_CONTEXT_MODE_WARNED`` 的写法）。
+_FAST_DATE_WARNED = False
+
+
+def _warn_fast_date_not_today(analysis_date: str, code: str) -> None:
+    """``analyze_stock_fast`` 收到非今日日期时警告一次（模块级标志位，每进程一次）。
+
+    只解释语义、不改行为：返回 None，调用方照常分析。今日日期或未传日期
+    （已默认成今日）不该走到这里 —— 判断在调用点做，避免正常的日常巡检多出日志。
+    """
+    global _FAST_DATE_WARNED
+    if _FAST_DATE_WARNED:
+        return
+    _FAST_DATE_WARNED = True
+    logger.warning(
+        "[快速分析] %s 收到非今日日期 %s，但取数不按日期截断：技术面/新闻/行情/"
+        "历史结论/大盘档位都是当前值，日期只写进 prompt 文本 —— 因此本函数不支持"
+        "历史重放（要给过去的日期做 point-in-time 分析请用 analyze_stock）",
+        code, analysis_date)
+
+
 def analyze_stock_fast(stock_code: str, analysis_date: Optional[str] = None,
                        instrument_type: Optional[str] = None) -> Signal:
     """快速分析：跳过多智能体辩论，用已有的技术/新闻/资金流信号做一次 LLM 合成。
 
     适合日常持仓巡检（判断有无异常），单只约 10~30 秒；
     真金白银加仓前仍建议用 analyze_stock 跑完整深度分析。
+
+    日期语义（与 ``analyze_stock`` **不对称**，且刻意不统一）：
+    ``analysis_date`` 在本路径**不参与取数**，只作为「日期」标签写进
+    ``build_fast_prompt`` 的文本。技术面 ``evaluate_symbol``（未传
+    ``as_of_date``）、新闻 ``score_news_sentiment``、行情 ``get_batch_quotes``、
+    历史结论 ``signal_history.for_prompt``、大盘档位 ``_market_context`` 拿到的
+    全是调用时刻的当前值。所以传一个过去的日期 = 「今天的数据 + 过去的日期
+    标签」，**本函数不支持历史重放**；首次遇到非今日日期会打一条 WARNING
+    （每进程一次），正常的日常巡检（不传 / 传今日）不产生任何新日志。
+
+    为什么不改：把五处取数都改成按日期重放，等于在快速路径上重建一套数据层
+    —— ``evaluate_symbol`` 有 ``as_of_date``，但新闻/行情/历史结论没有等价的
+    截断口径，信号历史也不保存「当时可见什么」的快照。要按日期取数（回测 /
+    历史重放）请用 ``analyze_stock``，那条路径是真正的 point-in-time。
     """
+    today = date.today().isoformat()   # 只取一次：跨零点时两次取值可能不同日
     if analysis_date is None:
-        analysis_date = date.today().isoformat()
+        analysis_date = today
     code = str(stock_code).split(".")[0].zfill(6)
+
+    # 非今日日期只警告（每进程一次）、不改行为：见 _warn_fast_date_not_today。
+    if analysis_date != today:
+        _warn_fast_date_not_today(analysis_date, code)
 
     # 类型判定这个函数里要用好几处（LLM 失败返回、正常返回都带 instrument_type）。
     # 原来只在「instrument_type 为空」分支里 import，于是调用方带了类型时

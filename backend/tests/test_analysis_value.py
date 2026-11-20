@@ -8,13 +8,14 @@ import atexit
 import importlib.util
 import io
 import json
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections import OrderedDict
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -7475,3 +7476,405 @@ class AnalysisValuePoolBenchCompatTest(unittest.TestCase):
         code, _, err = self._capture(self.old, ["--bench", "pool"])
         self.assertEqual(code, 2)
         self.assertIn("unrecognized arguments: --bench", err)
+
+
+# ---------------------------------------------------------------------------
+# --bench pool：分组块的「池内超额」补充行
+# ---------------------------------------------------------------------------
+
+# "  池内超额 +1.76%（中位 +3.75，胜率 63.6%，n=11）"；逐周期的块
+# （--by-source 等）不带周期前缀，多周期拼一行的块（--by-risk 等）带 "5 日"。
+_POOL_EXCESS_TEXT_RE = re.compile(
+    r"^  池内超额(?: (?P<horizon>\d+) 日)? "
+    r"(?P<mean>[+-]\d+\.\d{2})%（中位 (?P<median>[+-]\d+\.\d{2})，"
+    r"胜率 (?P<win_rate>\d+\.\d)%，n=(?P<n>\d+)）$"
+)
+_POOL_EXCESS_NA_RE = re.compile(r"^  池内超额(?: (?P<horizon>\d+) 日)? n/a$")
+
+
+class AnalysisValuePoolBenchGroupExcessTest(unittest.TestCase):
+    """``--bench pool`` 下六个分组块的「池内超额」补充行。
+
+    分组行印的是裸收益（``summary``），``--bench pool`` 只换了主报表的基准；
+    不补这一行，读者会以为分组行也做了池内对齐。补充行缩进两格，数值来自
+    payload 的 ``pool_excess``（组内全部动作的池内超额汇总）。``--bench
+    index``（默认）下既不落键也不出行，文本与 JSON 都要和旧版逐字节一致。
+    """
+
+    _FLAGS = (
+        "--by-source",
+        "--by-raw-action",
+        "--by-regime",
+        "--by-risk",
+        "--by-type",
+        "--by-context",
+    )
+    # block 键 -> 组名键
+    _BLOCKS = (
+        ("sources", "source"),
+        ("raw_actions", "raw_action"),
+        ("regimes", "regime"),
+        ("risks", "risk"),
+        ("types", "type"),
+        ("contexts", "context"),
+    )
+    # 一行一个周期、补充行紧跟其后的块。
+    _PER_HORIZON_BLOCKS = ("sources", "raw_actions", "regimes")
+    # 多个周期拼成一行、补充行带「N 日」前缀的块。
+    _PACKED_BLOCKS = ("risks", "types", "contexts")
+    _REGIME_TABLE = {_POOL_BENCH_DAY: "进攻"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_pool_bench_module()
+
+    # -- 夹具 ---------------------------------------------------------
+
+    def _signals(self):
+        """5 行信号：六个分组维度都有料；FFF 没有行情（有行、0 条观测）。"""
+
+        def signal(code, action, confidence, **extra):
+            record = _record(_POOL_BENCH_DAY, code, action, confidence)
+            record.update(extra)
+            return record
+
+        return [
+            signal(
+                "AAA",
+                "买入",
+                0.9,
+                decision_source="model",
+                raw_action="买入",
+                candidate_type="stock",
+                passed_risk=1,
+                market_context=1,
+                candidate_price=10.0,
+                candidate_score=0.66,
+                created_at=_POOL_BENCH_DAY + " 09:30:00",
+            ),
+            signal(
+                "BBB",
+                "买入",
+                0.8,
+                decision_source="rule_upgrade",
+                raw_action="持有",
+                candidate_type="etf_sector",
+                passed_risk=1,
+                market_context=0,
+                candidate_price=20.0,
+                candidate_score=0.72,
+                created_at=_POOL_BENCH_DAY + " 09:31:00",
+            ),
+            signal(
+                "CCC",
+                "持有",
+                0.7,
+                decision_source="rule_floor",
+                raw_action="卖出",
+                candidate_type="etf_broad",
+                passed_risk=0,
+                market_context=1,
+                candidate_price=5.0,
+                candidate_score=0.55,
+                created_at=_POOL_BENCH_DAY + " 09:32:00",
+            ),
+            signal(
+                "DDD",
+                "卖出",
+                0.6,
+                decision_source="model",
+                raw_action="卖出",
+                candidate_type="etf_strategy",
+                passed_risk=0,
+                market_context=0,
+                candidate_price=None,
+                candidate_score=None,
+                created_at=_POOL_BENCH_DAY + " 09:33:00",
+            ),
+            signal(
+                "FFF",
+                "买入",
+                0.5,
+                decision_source="model",
+                raw_action="买入",
+                candidate_type=None,
+                passed_risk=None,
+                market_context=None,
+                created_at=_POOL_BENCH_DAY + " 09:34:00",
+            ),
+        ]
+
+    # -- 运行与取值 ---------------------------------------------------
+
+    def _capture(self, module, argv, pool_means=None):
+        series_for = _pool_bench_market()
+        out, err = io.StringIO(), io.StringIO()
+        # 旧模块把池子均值算在 main 里，没有 pool_means_for；只在喂均值时打补丁。
+        patcher = (
+            mock.patch.object(module, "pool_means_for", return_value=pool_means)
+            if pool_means is not None
+            else nullcontext()
+        )
+        with _patch_regime(_regime_lookup_from(self._REGIME_TABLE)):
+            with patcher:
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = module.main(
+                        argv,
+                        signals_loader=lambda since=None: self._signals(),
+                        series_for_factory=lambda: series_for,
+                    )
+        return code, out.getvalue(), err.getvalue()
+
+    def _text(self, argv, pool_means=None, *, strict=True):
+        code, out, err = self._capture(av, argv, pool_means)
+        self.assertEqual(code, 0, err)
+        if strict:
+            self.assertEqual(err, "")
+        return out
+
+    def _payload(self, argv, pool_means=None, *, strict=True):
+        return json.loads(
+            self._text(argv + ["--json"], pool_means, strict=strict),
+            object_pairs_hook=OrderedDict,
+        )
+
+    # -- 断言辅助 -----------------------------------------------------
+
+    @staticmethod
+    def _label(match):
+        horizon = match.group("horizon")
+        return "池内超额" if horizon is None else f"池内超额 {horizon} 日"
+
+    def _check_excess_line(self, line, label, stats):
+        """补充行格式 + 标签 + 与 payload 的数值逐项一致。"""
+        if stats is None:
+            match = _POOL_EXCESS_NA_RE.match(line)
+            self.assertIsNotNone(match, line)
+            self.assertEqual(self._label(match), label)
+            return
+        match = _POOL_EXCESS_TEXT_RE.match(line)
+        self.assertIsNotNone(match, line)
+        self.assertEqual(self._label(match), label)
+        self.assertEqual(int(match.group("n")), stats["n"])
+        self.assertAlmostEqual(
+            float(match.group("mean")), stats["mean"], places=2
+        )
+        self.assertAlmostEqual(
+            float(match.group("median")), stats["median"], places=2
+        )
+        self.assertAlmostEqual(
+            float(match.group("win_rate")), stats["win_rate"], places=1
+        )
+
+    def _group_line_index(self, lines, name, start=0):
+        prefix = f"{name}  观测 "
+        for index in range(start, len(lines)):
+            if lines[index].startswith(prefix):
+                return index
+        self.fail(f"找不到分组行：{name}")
+
+    def _excess_after(self, lines, index):
+        for offset in range(index + 1, len(lines)):
+            if lines[offset].startswith("  " + av.POOL_EXCESS_LABEL):
+                return offset, lines[offset]
+        self.fail("分组行后没有池内超额行")
+
+    def _sections(self, payload):
+        """按文本顺序产出 (block, 组名键, bucket, section, 标签)。"""
+        for block_key, name_key in self._BLOCKS:
+            if block_key not in payload:
+                continue
+            for bucket in payload[block_key]["buckets"]:
+                for section in bucket["horizons"]:
+                    label = av.POOL_EXCESS_LABEL
+                    if block_key not in self._PER_HORIZON_BLOCKS:
+                        label = f"{label} {section['horizon']} 日"
+                    yield block_key, name_key, bucket, section, label
+
+    # -- 用例 ---------------------------------------------------------
+
+    def test_index_mode_text_has_no_pool_excess(self):
+        for tail in [[flag] for flag in self._FLAGS] + [list(self._FLAGS)]:
+            with self.subTest(argv=tail):
+                text = self._text(["--horizons", "5"] + tail)
+                self.assertNotIn(av.POOL_EXCESS_LABEL, text)
+                raw = self._text(["--json", "--horizons", "5"] + tail)
+                self.assertNotIn(av.POOL_EXCESS_KEY, raw)
+
+    def test_index_mode_matches_old_module(self):
+        # 默认口径逐字节不变：文本与 JSON 都与 --bench 落地前那版一致。
+        for tail in (
+            ["--horizons", "5"] + list(self._FLAGS),
+            ["--json", "--horizons", "5"] + list(self._FLAGS),
+        ):
+            with self.subTest(argv=tail):
+                self.assertEqual(
+                    _align_source_wording(self._capture(av, tail)),
+                    _align_source_wording(self._capture(self.old, tail)),
+                )
+        # 显式 --bench index 也必须等于旧版默认输出（JSON 连键序一起锁）。
+        json_argv = ["--json", "--horizons", "5"] + list(self._FLAGS)
+        self.assertEqual(
+            _align_source_wording(
+                self._capture(av, ["--bench", "index"] + json_argv)
+            ),
+            _align_source_wording(self._capture(self.old, json_argv)),
+        )
+
+    def test_pool_mode_follows_each_group_line(self):
+        argv = ["--bench", "pool", "--horizons", "5"] + list(self._FLAGS)
+        pool_means = {_POOL_BENCH_DAY: {5: 2.0}}
+        payload = self._payload(argv, pool_means)
+        lines = self._text(argv, pool_means).splitlines()
+        cursor = 0
+        for _, name_key, bucket, section, label in self._sections(payload):
+            self.assertIn(av.POOL_EXCESS_KEY, section)
+            stats = section[av.POOL_EXCESS_KEY]
+            if stats is not None:
+                self.assertEqual(list(stats), list(av.POOL_EXCESS_KEYS))
+            index = self._group_line_index(lines, bucket[name_key], cursor)
+            offset, line = self._excess_after(lines, index)
+            self.assertLessEqual(offset - index, 2, line)
+            self._check_excess_line(line, label, stats)
+            cursor = index + 1
+
+    def test_pool_mode_numbers_match_excess_rows(self):
+        # 与同一份 payload 的 sources...excess.rows 对账：n 相加、均值/胜率
+        # 按 n 加权。行内数字是 2 位小数，加权回去有 ±0.005 的取整误差。
+        payload = self._payload(
+            ["--bench", "pool", "--horizons", "5", "--by-source"],
+            {_POOL_BENCH_DAY: {5: 2.0}},
+        )
+        for bucket in payload["sources"]["buckets"]:
+            for section in bucket["horizons"]:
+                rows = [row for row in section["excess"]["rows"] if row["n"]]
+                stats = section[av.POOL_EXCESS_KEY]
+                self.assertIsNotNone(stats, bucket["source"])
+                total = sum(row["n"] for row in rows)
+                self.assertEqual(stats["n"], total)
+                self.assertAlmostEqual(
+                    stats["mean"],
+                    sum(row["n"] * row["mean"] for row in rows) / total,
+                    delta=0.01,
+                )
+                self.assertAlmostEqual(
+                    stats["win_rate"],
+                    sum(row["n"] * row["win_rate"] for row in rows) / total,
+                    delta=0.06,
+                )
+        # 分组行的 summary 仍是裸收益，补充行才是池内超额（口径不能混）。
+        model = next(
+            bucket
+            for bucket in payload["sources"]["buckets"]
+            if bucket["source"] == "model"
+        )
+        section = model["horizons"][0]
+        self.assertAlmostEqual(section["summary"]["mean"], 2.0)
+        self.assertEqual(section["summary"]["n"], 2)
+        self.assertAlmostEqual(section["pool_excess"]["mean"], 0.0)
+        self.assertEqual(section["pool_excess"]["n"], 2)
+
+    def test_pool_mode_n_a_when_no_observation(self):
+        # 1) 组内有行、0 条超额观测（FFF 没有行情，落在 unknown 组）。
+        argv = [
+            "--bench",
+            "pool",
+            "--horizons",
+            "5",
+            "--by-risk",
+            "--by-type",
+            "--by-context",
+        ]
+        pool_means = {_POOL_BENCH_DAY: {5: 2.0}}
+        payload = self._payload(argv, pool_means)
+        lines = self._text(argv, pool_means).splitlines()
+        cursor = 0
+        missing = 0
+        for _, name_key, bucket, section, label in self._sections(payload):
+            stats = section[av.POOL_EXCESS_KEY]
+            if stats is not None:
+                continue
+            missing += 1
+            index = self._group_line_index(lines, bucket[name_key], cursor)
+            offset, line = self._excess_after(lines, index)
+            self.assertEqual(line, f"  {label} n/a")
+            cursor = index + 1
+        self.assertGreaterEqual(missing, 3)
+
+        # 2) 池子整份不可用（pool_means 空）→ 每条分组行后都是 n/a，
+        #    不许拿 0 冒充。空池会在 stderr 提示「池子不可用」，所以放宽。
+        argv = ["--bench", "pool", "--horizons", "5", "--by-type"]
+        payload = self._payload(argv, {}, strict=False)
+        lines = self._text(argv, {}, strict=False).splitlines()
+        expected = sum(
+            len(bucket["horizons"]) for bucket in payload["types"]["buckets"]
+        )
+        excess = [
+            line
+            for line in lines
+            if line.startswith("  " + av.POOL_EXCESS_LABEL)
+        ]
+        self.assertEqual(len(excess), expected)
+        for line in excess:
+            self.assertIsNotNone(_POOL_EXCESS_NA_RE.match(line), line)
+
+    def test_pool_mode_lines_fit_line_width(self):
+        argv = ["--bench", "pool", "--horizons", "5"] + list(self._FLAGS)
+        pool_means = {_POOL_BENCH_DAY: {5: 2.0}}
+        payload = self._payload(argv, pool_means)
+        lines = av.render_text(payload)
+        self.assertTrue(
+            any(line.startswith("  " + av.POOL_EXCESS_LABEL) for line in lines)
+        )
+        for line in lines:
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+        for line in self._text(argv, pool_means).splitlines():
+            self.assertLessEqual(_display_width(line), av.LINE_WIDTH, line)
+
+    def test_pool_mode_labels_each_horizon(self):
+        # 两个周期：逐周期的块行后各跟一行（不带周期前缀）；拼行的块
+        # （--by-risk / --by-type / --by-context）每个周期各一行、带 "N 日"。
+        argv = [
+            "--bench",
+            "pool",
+            "--horizons",
+            "5,3",
+            "--by-source",
+            "--by-risk",
+            "--by-type",
+            "--by-context",
+        ]
+        pool_means = {_POOL_BENCH_DAY: {3: 0.0, 5: 2.0}}
+        payload = self._payload(argv, pool_means)
+        lines = self._text(argv, pool_means).splitlines()
+        order = [
+            ("sources", _SOURCE_TITLE_CURRENT),
+            ("risks", av.RISK_TITLE),
+            ("types", av.TYPE_TITLE),
+            ("contexts", av.CONTEXT_TITLE),
+        ]
+        positions = [lines.index(title) for _, title in order]
+        for position, (block_key, _) in enumerate(order):
+            start = positions[position]
+            end = (
+                positions[position + 1]
+                if position + 1 < len(order)
+                else len(lines)
+            )
+            expected = []
+            for bucket in payload[block_key]["buckets"]:
+                for section in bucket["horizons"]:
+                    if block_key in self._PACKED_BLOCKS:
+                        expected.append(f"池内超额 {section['horizon']} 日")
+                    else:
+                        expected.append(av.POOL_EXCESS_LABEL)
+            actual = []
+            for line in lines[start:end]:
+                if not line.startswith("  " + av.POOL_EXCESS_LABEL):
+                    continue
+                match = _POOL_EXCESS_TEXT_RE.match(line) or (
+                    _POOL_EXCESS_NA_RE.match(line)
+                )
+                self.assertIsNotNone(match, line)
+                actual.append(self._label(match))
+            self.assertEqual(actual, expected, block_key)

@@ -269,10 +269,22 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   日子不计）`` 与 ``配平：x/y（池子缺失或不足 5 只）``，插在 ``--action`` /
   ``--failures`` 提示之后、原有的 ``基准 IDX000300：…`` 行之前；超额表头改成
   ``超额（相对 同日候选池，pp）``，池子不可用时写「池子不可用，已跳过」。
+* 分组块（``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
+  ``--by-risk`` / ``--by-type`` / ``--by-context``）的分组行印的仍是**裸收益**
+  ``ret``（不随 ``--bench`` 变，那正是 ``summary`` 的口径）；pool 模式下每个
+  周期后缩进两格补一行 ``池内超额 +x.xx%（中位 +y.yy，胜率 z.z%，n=N）``，值
+  是该组该周期**组内全部动作**的 ``excess`` 汇总（与超额表同口径）。
+  ``--by-risk`` / ``--by-type`` / ``--by-context`` 把多个周期拼成一行，补充
+  行自带 ``N 日`` 前缀；``--by-source`` / ``--by-raw-action`` / ``--by-regime``
+  逐周期一行，补充行紧跟对应分组行。组内一条超额观测都没有（池子缺失或不足
+  5 只）时写 ``池内超额 n/a``。``--by-kind`` 的桶表本来就有超额列，不重复
+  印；``index``（默认）模式一行都不加，六个块的文本与旧版逐字节一致。
 * ``--json`` 只在 pool 模式把 ``pool_unmatched`` 与 ``bench``（值 ``"pool"``）
-  追加到 payload **最末尾**，``bench`` 是最后一个键；``index`` 模式不追加任何
-  键，输出与旧版逐字节一致。``--bench`` 的取值只有 ``index`` / ``pool``，
-  给错由 argparse 返回 2。
+  追加到 payload **最末尾**，``bench`` 是最后一个键；同时上述六个分组 section
+  各多一个 ``pool_excess``（``{"n","mean","median","win_rate"}``，组内没有超额
+  观测时是 ``null``）。``index`` 模式不追加任何键（含 ``pool_excess``），输出
+  与旧版逐字节一致。``--bench`` 的取值只有 ``index`` / ``pool``，给错由
+  argparse 返回 2。
 
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
@@ -384,6 +396,18 @@ FAILURE_FILTER_LINE = "已排除分析失败 {} 行（--include-failures 可还�
 SECTION_KEYS = ("horizon", "observations", "tiers", "excess", "ic", "buckets")
 TIER_KEYS = ("action", "ordinal", "n", "mean", "median", "win_rate")
 EXCESS_KEYS = ("available", "rows")
+# --bench pool 的分组块池内超额：只在 pool 模式给每个分组 section（sources /
+# raw_actions / regimes / risks / types / contexts 的 horizons[*]）追加
+# `pool_excess` —— 该组该周期**组内全部动作**的超额汇总（与 `summary` 同口径，
+# 只是值取 excess）。`summary` 仍是裸收益，所以文本分组行也仍印裸收益，池内
+# 超额另起一行。index 模式既不出键也不出行，默认输出逐字节不变；组内一条超额
+# 观测都没有（池子缺失/不足 5 只）时值为 None，文本印「池内超额 n/a」。
+POOL_EXCESS_KEY = "pool_excess"
+POOL_EXCESS_KEYS = ("n", "mean", "median", "win_rate")
+POOL_EXCESS_LABEL = "池内超额"
+# 两个空格缩进 + 标签（拼行块自带周期时是「池内超额 5 日」）。
+POOL_EXCESS_FULL_LINE = "  {} {}（中位 {}，胜率 {}，n={}）"
+POOL_EXCESS_EMPTY_LINE = "  {} n/a"
 IC_KEYS = ("min_obs", "sections", "days", "confidence", "action")
 # 同日 IC 的第三个排序变量：分数（signals.candidate_score）。`score` 只作为
 # 附加键追加在 `action` 之后；三个变量全都没有有定义的 IC 时保持旧结构
@@ -1608,6 +1632,35 @@ def excess_rows(items: list[dict]) -> list[dict]:
     return rows
 
 
+def pool_excess_summary(items: list[dict]) -> dict | None:
+    """一组观测的**池内超额**汇总，供 ``--bench pool`` 的分组行使用。
+
+    口径与 ``summary`` 完全相同（``summarise``），只是值取 ``item["excess"]``
+    （个股收益 − 同日候选池等权收益，pp）；没配上池子的观测（``excess`` 为
+    ``None``）不计入。一条都没有时返回 ``None`` 而不是零汇总 —— 文本要印
+    ``n/a``，把「没有观测」说成「均值 0、胜率 0%」是编数据。
+    """
+    values = [
+        item["excess"]
+        for item in items
+        if isinstance(item, dict) and item.get("excess") is not None
+    ]
+    return summarise(values) if values else None
+
+
+def attach_pool_excess(
+    section: dict, items: list[dict], pool: bool
+) -> dict:
+    """pool 模式下给分组 section 追加 ``pool_excess``，并原样返回 section。
+
+    只在 pool 模式落键是硬要求：``--bench index``（默认）下分组 section 的键
+    与键序必须与旧版逐字节一致，所以这里连键都不出现。
+    """
+    if pool:
+        section[POOL_EXCESS_KEY] = pool_excess_summary(items)
+    return section
+
+
 def cross_section_ic(items: list[dict]) -> dict:
     """同日横截面 rank IC。
 
@@ -1930,6 +1983,7 @@ def source_report(
     items_by_horizon: dict[int, list[dict]],
     horizons,
     benchmark_available: bool,
+    pool: bool = False,
 ) -> dict:
     """``--by-source`` 的报告块：每组每 horizon 的观测数 / 汇总 / 分层 / 超额。
 
@@ -1944,6 +1998,10 @@ def source_report(
     分数分布与 ``small_sample`` 只在**至少一组有有效分数**时才追加：老库没有
     ``candidate_score`` 列（或整列 NULL）时 ``score`` / ``small_sample`` /
     ``small_sample_min`` 三个键都不出现，JSON 与旧版逐字节一致。
+
+    ``pool`` 为真（``--bench pool``）时每个 section 末尾多一个 ``pool_excess``
+    —— 组内**全部动作**的池内超额汇总（``summary`` 仍是裸收益），供文本分组行
+    下面补一行；``index`` 模式下这个键不出现，键序与旧版逐字节一致。
     """
     items = list(records)
     buckets: list[dict] = []
@@ -1958,20 +2016,20 @@ def source_report(
                 item for item in items_by_horizon[horizon]
                 if item.get("source") == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                    "tiers": tier_rows(horizon_items),
-                    "excess": {
-                        "available": benchmark_available,
-                        "rows": excess_rows(horizon_items),
-                    },
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+                "tiers": tier_rows(horizon_items),
+                "excess": {
+                    "available": benchmark_available,
+                    "rows": excess_rows(horizon_items),
+                },
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         buckets.append(
             {"source": name, "n": len(subset), "horizons": sections}
         )
@@ -1999,6 +2057,7 @@ def raw_action_report(
     records,
     items_by_horizon: dict[int, list[dict]],
     horizons,
+    pool: bool = False,
 ) -> dict:
     """``--by-raw-action`` 的报告块：每组每 horizon 的观测数 / 汇总。
 
@@ -2010,6 +2069,9 @@ def raw_action_report(
     分数分布与 ``small_sample`` 只在**至少一组有有效分数**时才追加，门控与
     ``source_report`` 完全一致：缺 ``candidate_score`` 列时 ``score`` /
     ``small_sample`` / ``small_sample_min`` 三个键都不出现。
+
+    ``pool`` 为真时每个 section 末尾多一个 ``pool_excess``（组内全部动作的池内
+    超额汇总），``index`` 模式下不出现。
     """
     items = list(records)
     buckets: list[dict] = []
@@ -2024,15 +2086,15 @@ def raw_action_report(
                 item for item in items_by_horizon[horizon]
                 if item.get("raw_action") == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         buckets.append(
             {"raw_action": name, "n": len(subset), "horizons": sections}
         )
@@ -2063,6 +2125,7 @@ def regime_report(
     records,
     items_by_horizon: dict[int, list[dict]],
     horizons,
+    pool: bool = False,
 ) -> dict:
     """``--by-regime`` 的报告块：每组每 horizon 的观测数 / 汇总。
 
@@ -2074,6 +2137,9 @@ def regime_report(
     分数分布与 ``small_sample`` 的门控与 ``source_report`` 完全一致：至少一组
     有有效分数时才追加 ``score`` / ``small_sample`` / ``small_sample_min``，
     整表没有分数（老库缺列）时三个键都不出现。
+
+    ``pool`` 为真时每个 section 末尾多一个 ``pool_excess``（组内全部动作的池内
+    超额汇总），``index`` 模式下不出现。
     """
     items = list(records)
     buckets: list[dict] = []
@@ -2088,15 +2154,15 @@ def regime_report(
                 item for item in items_by_horizon[horizon]
                 if item.get("regime") == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         buckets.append(
             {"regime": name, "n": len(subset), "horizons": sections}
         )
@@ -2118,6 +2184,7 @@ def risk_report(
     records,
     items_by_horizon: dict[int, list[dict]],
     horizons,
+    pool: bool = False,
 ) -> dict:
     """``--by-risk`` 的报告块：每组的行数 / 各 horizon 观测 / 动作分布。
 
@@ -2126,6 +2193,9 @@ def risk_report(
     行数**（不看 K 线），各组之和等于 ``rows``；``actions`` 固定按
     买入/持有/卖出 列出组内行数（含 0，JSON 消费方可以直接取值）。组顺序固定
     为 通过 → 被拦 → unknown，空组不出现；老库缺列时由调用方整块省略。
+
+    ``pool`` 为真时每个 section 末尾多一个 ``pool_excess``（组内全部动作的池内
+    超额汇总），``index`` 模式下不出现。
     """
     items = list(records)
     buckets: list[dict] = []
@@ -2136,15 +2206,15 @@ def risk_report(
                 item for item in items_by_horizon[horizon]
                 if risk_of(item) == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         actions = {action: 0 for action in ACTION_ORDER}
         for record in subset:
             action = record.get("action")
@@ -2165,6 +2235,7 @@ def type_report(
     records,
     items_by_horizon: dict[int, list[dict]],
     horizons,
+    pool: bool = False,
 ) -> dict:
     """``--by-type`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
 
@@ -2174,6 +2245,9 @@ def type_report(
     有效观测汇总（文本那一段的均值 / 胜率就取它）。组顺序固定为
     ``etf_sector`` → ``etf_broad`` → ``etf_strategy`` → ``stock`` →
     ``unknown``，空组不出现；缺列 / 整列 NULL 时全部归 ``unknown``，不报错。
+
+    ``pool`` 为真时每个 section 末尾多一个 ``pool_excess``（组内全部动作的池内
+    超额汇总），``index`` 模式下不出现。
     """
     items = list(records)
     buckets: list[dict] = []
@@ -2184,15 +2258,15 @@ def type_report(
                 item for item in items_by_horizon[horizon]
                 if type_of(item) == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         buckets.append(
             {"type": name, "n": len(subset), "horizons": sections}
         )
@@ -2268,6 +2342,7 @@ def context_report(
     records,
     items_by_horizon: dict[int, list[dict]],
     horizons,
+    pool: bool = False,
 ) -> dict:
     """``--by-context`` 的报告块：每组的行数 / 各 horizon 观测 / 收益汇总。
 
@@ -2287,6 +2362,9 @@ def context_report(
     ``composition_of``），文本那一段也只在同一个条件下打印；只有一臂时两个
     出口都不出现它 —— 文本与 JSON 的判据必须一致，否则消费方会按错的假设
     解析。
+
+    ``pool`` 为真时每个 section 末尾多一个 ``pool_excess``（组内全部动作的池内
+    超额汇总），``index`` 模式下不出现。
     """
     items = list(records)
     groups = context_groups(items)
@@ -2302,15 +2380,15 @@ def context_report(
                 item for item in items_by_horizon[horizon]
                 if context_of(item) == name
             ]
-            sections.append(
-                {
-                    "horizon": horizon,
-                    "observations": len(horizon_items),
-                    "summary": summarise(
-                        item["ret"] for item in horizon_items
-                    ),
-                }
-            )
+            section = {
+                "horizon": horizon,
+                "observations": len(horizon_items),
+                "summary": summarise(
+                    item["ret"] for item in horizon_items
+                ),
+            }
+            attach_pool_excess(section, horizon_items, pool)
+            sections.append(section)
         bucket = {"context": name, "n": len(subset), "horizons": sections}
         if two_arms and name in CONTEXT_COMPOSITION_ARMS:
             bucket["composition"] = composition_of(subset)
@@ -2608,30 +2686,35 @@ def analyse(
             items_by_horizon,
             parsed_horizons,
             excess_available,
+            pool=use_pool,
         )
     if by_raw_action:
         payload["raw_actions"] = raw_action_report(
             records,
             items_by_horizon,
             parsed_horizons,
+            pool=use_pool,
         )
     if by_regime:
         payload["regimes"] = regime_report(
             records,
             items_by_horizon,
             parsed_horizons,
+            pool=use_pool,
         )
     if risk_available:
         payload["risks"] = risk_report(
             records,
             items_by_horizon,
             parsed_horizons,
+            pool=use_pool,
         )
     if by_type:
         payload["types"] = type_report(
             records,
             items_by_horizon,
             parsed_horizons,
+            pool=use_pool,
         )
     if by_context:
         # contexts 永远排在 types 之后，是整个 payload 的最后一个分组键。
@@ -2639,6 +2722,7 @@ def analyse(
             records,
             items_by_horizon,
             parsed_horizons,
+            pool=use_pool,
         )
     if by_month:
         payload[MONTHLY_PAYLOAD_KEY] = [
@@ -3032,6 +3116,57 @@ def _stability_block(payload: dict) -> list[str]:
     ]
 
 
+def _pool_excess_line(
+    payload: dict, section: dict, *, horizon: int | None = None
+) -> list[str]:
+    """``--bench pool`` 分组行的池内超额补充行（缩进两格，行宽 <= ``LINE_WIDTH``）。
+
+    只有 pool 模式才返回内容：``index``（默认）下返回空列表，六个分组块的文本
+    与旧版逐字节一致。``horizon`` 只在把多个周期拼成一行的块里传
+    （``--by-risk`` / ``--by-type`` / ``--by-context``）—— 那些块的一行里有多个
+    周期，补充行必须自带 ``N 日`` 才知道说的是哪一行；逐周期一行的块
+    （``--by-source`` / ``--by-raw-action`` / ``--by-regime``）传 ``None``，补充
+    行紧跟在对应分组行之后。
+
+    组内一条超额观测都没有（池子缺失或不足 ``MIN_POOL_SIZE`` 只）时打
+    ``池内超额 n/a``：宁可说没有，也不拿 0 冒充。
+    """
+    if payload.get(PAYLOAD_BENCH_KEY) != BENCH_POOL:
+        return []
+    label = POOL_EXCESS_LABEL
+    if horizon is not None:
+        label = f"{label} {horizon} 日"
+    stats = section.get(POOL_EXCESS_KEY)
+    if not isinstance(stats, Mapping) or not stats.get("n"):
+        return [POOL_EXCESS_EMPTY_LINE.format(label)]
+    return [
+        POOL_EXCESS_FULL_LINE.format(
+            label,
+            _signed_percent(stats["mean"]),
+            _signed(stats["median"]),
+            _rate(stats["win_rate"]),
+            stats["n"],
+        )
+    ]
+
+
+def _packed_pool_excess_lines(
+    payload: dict, sections: list[dict]
+) -> list[str]:
+    """拼行块（``--by-risk`` / ``--by-type`` / ``--by-context``）的补充行。
+
+    这三个块把多个周期拼在一条分组行里，所以补充行要逐个周期印、并带
+    ``N 日`` 前缀，读者才知道说的是哪个周期。逐周期一行的块不用这个 helper
+    （直接 ``_pool_excess_line(payload, section)`` 即可）。``index`` 模式下每
+    个周期都返回空列表，文本与旧版逐字节一致。
+    """
+    lines: list[str] = []
+    for section in sections:
+        horizon = section["horizon"]
+        lines.extend(_pool_excess_line(payload, section, horizon=horizon))
+    return lines
+
+
 def _source_block(payload: dict) -> list[str]:
     """``--by-source`` 文本块：每组每 horizon 一行
     ``组名  N 条 h 日 +x.xx% 胜率 y%``；组末再一行
@@ -3066,6 +3201,7 @@ def _source_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，放在该组所有周期行之后。没有 score 键说明这
         # 份报告根本没读到分数列，整段不出现（老库输出逐字节不变）。
         if "score" not in bucket:
@@ -3148,6 +3284,7 @@ def _raw_action_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
         # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
         if "score" not in bucket:
@@ -3202,6 +3339,7 @@ def _regime_block(payload: dict) -> list[str]:
                     _rate(summary["win_rate"]),
                 )
             )
+            lines.extend(_pool_excess_line(payload, section))
         # 分数分布按组只印一行，门控与 _source_block 相同：没有 score 键说明
         # 整份报告没读到分数列，整段不出现（老库输出逐字节不变）。
         if "score" not in bucket:
@@ -3267,6 +3405,7 @@ def _risk_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+        lines.extend(_packed_pool_excess_lines(payload, sections))
         actions = bucket.get("actions") or {}
         action_parts = [
             f"{action}={actions[action]}"
@@ -3323,6 +3462,7 @@ def _type_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+        lines.extend(_packed_pool_excess_lines(payload, sections))
     return lines
 
 
@@ -3429,6 +3569,7 @@ def _context_block(payload: dict) -> list[str]:
                 )
             )
         lines.extend(_counts_line(prefix, segments or ["无观测"], ""))
+        lines.extend(_packed_pool_excess_lines(payload, sections))
     lines.extend(_composition_lines(buckets))
     return lines
 
