@@ -18032,3 +18032,38 @@ python -m backend.scripts.backtest_walk_forward ...` 没加 `--bars-offline` 的
 如果哪天有人拿 `daily_bars_frozen` 跑一个终点在 11-20 的回测，会得到一份
 「用 11-19 的收盘价决定 11-07 该不该买」的结果，而且完全看不出问题。
 写保护和体检这两个东西，就是为了让「快照」这个词重新可信。
+
+### 第 14 轮 · optimize —— 冻结快照写保护（2026-11-20 迭代）
+
+**做了什么**
+
+| 文件 | 改动 | 测试 |
+|---|---|---|
+| `backend/engine/bar_store.py` | +40：`LIVE_COLLECTION`、`ALLOW_SNAPSHOT_WRITE_ENV`、`write_allowed()`（调用时读环境变量 + 每进程一次 warning）、`save_bars()` 在连库前拦一道 | `test_bar_store_snapshot_guard.py` 12 例 |
+| `backend/scripts/snapshot_integrity.py` | 新建 364 行：越界行/代码数/指数份数/最大日期，rc 0/3/1/2 | `test_snapshot_integrity.py` 26 例 |
+
+本机 38 例全绿；容器内 9 项验收全 PASS：
+
+```
+集合 daily_bars_frozen｜共 701175 份｜最大日期 2026-11-19
+越界：date > 2026-11-06 共 790 份、195 个代码（其中指数 9 份）
+结论：被污染（快照建立后有数据写入）      rc=3
+```
+
+冻结集合下 `write_allowed()=False`、`save_bars` 不连库；opt-in 后为 True；线上集合恒 True 且不读环境变量。
+
+**事故与修复（必须记）**
+
+v1 的验收脚本为了验证「opt-in 后允许写」，真的调了 `save_bars` 并写进两行假数据
+（`000001 / 2026-11-20 / close=1.0`），一进 `daily_bars`、一进 `daily_bars_frozen`。
+
+发现与修复：
+
+1. 先查「这一行是不是覆盖出来的」——`daily_bars` 里 `date=2026-11-20` **总共只有 1 份**（就是我写的那份），同伴 `000002` 没有，说明当天的行还没生成（15:25 盘后才写），**没有覆盖任何真实数据**；
+2. 按精确条件删掉两行；`daily_bars` 从 703522 → **703521**（回到原值）、`daily_bars_frozen` 的 `000001` 回到 **1011 行**、越界仍是 **790**；
+3. 重抓 `000001` 180 行写回，确认 11-20 仍为空（行情源此刻还没有当天 K 线）。
+
+v2 脚本改成**只打印 `write_allowed()`、不调用任何写函数**，9 项全 PASS、`live_1120_rows=0`。
+
+**教训**：写保护拦得住「忘了加 offline 的跑批」，拦不住「验收脚本自己 opt-in」。
+凡是验证写入路径的探针，先把「会不会真写」想清楚，再决定要不要调那个函数。
