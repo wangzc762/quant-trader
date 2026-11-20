@@ -6787,4 +6787,566 @@ class AnalysisValueMonthlyIcTest(unittest.TestCase):
             _monthly_signals(), _monthly_market()[2], horizons=(1,)
         )
         self.assertNotIn("months", payload)
+
+
+# ---------------------------------------------------------------------------
+# --bench pool：同日候选池等权基准
+# ---------------------------------------------------------------------------
+
+# 引入 --bench 之前的那一版（固定 revision；用 HEAD 会变成新模块比自己）。
+_POOL_BENCH_BASELINE_REV = "cdad0cf"
+
+_POOL_BENCH_CALENDAR = (
+    "2026-01-05",
+    "2026-01-06",
+    "2026-01-07",
+    "2026-01-08",
+    "2026-01-09",
+    "2026-01-12",
+)
+_POOL_BENCH_DAY = "2026-01-05"
+# day 之后第 3 个交易日：index 0 + 3 = calendar[3]。
+_POOL_BENCH_EXIT_3 = "2026-01-08"
+
+
+def _load_pool_bench_module():
+    """``--bench`` 落地前的那一版 analysis_value.py（固定 ``cdad0cf``）。"""
+    return _load_rev_module(
+        _POOL_BENCH_BASELINE_REV, "analysis_value_pool_bench_base"
+    )
+
+
+def _pool_bench_series(returns, day=_POOL_BENCH_DAY, exit_day=_POOL_BENCH_EXIT_3):
+    """``code -> {day: 100, exit_day: 100*(1+r)}``；``returns`` 是小数收益率。"""
+    return {
+        f"S{index}": {day: 100.0, exit_day: 100.0 * (1.0 + rate)}
+        for index, rate in enumerate(returns)
+    }
+
+
+def _pool_bench_document(day, codes, **extra):
+    """一份筛选文档：``{"date": day, "candidates": [{"code": ...}]}``。"""
+    document = {"date": day, "candidates": [{"code": code} for code in codes]}
+    document.update(extra)
+    return document
+
+
+def _pool_bench_market():
+    """``series_for`` 夹具：5 只票 + 指数（FFF 故意没有行情）。"""
+    dates = list(_POOL_BENCH_CALENDAR)
+    closes = {
+        "AAA": [100.0, 100.0, 100.0, 100.0, 100.0, 105.0],
+        "BBB": [100.0, 100.0, 100.0, 100.0, 100.0, 102.0],
+        "CCC": [100.0, 100.0, 100.0, 100.0, 100.0, 101.0],
+        "DDD": [100.0, 100.0, 100.0, 100.0, 100.0, 99.0],
+        "EEE": [100.0, 100.0, 100.0, 100.0, 100.0, 103.0],
+        "IDX000300": [3000.0, 3000.0, 3000.0, 3000.0, 3000.0, 3003.0],
+    }
+
+    def series_for(code):
+        if code not in closes:
+            return None
+        return _series(dates, closes[code])
+
+    return series_for
+
+
+def _pool_bench_flat_market():
+    """3 日周期的市场：day1 / day2 两个信号日的收益都是 +1%。"""
+    dates = list(_POOL_BENCH_CALENDAR)
+    closes = [100.0, 100.0, 100.0, 101.0, 101.0, 101.0]
+
+    def series_for(code):
+        if code != "AAA":
+            return None
+        return _series(dates, closes)
+
+    return series_for
+
+
+def _pool_bench_signals():
+    """5 条信号：4 条有行情、1 条（FFF）没有，覆盖买入 / 持有 / 卖出。"""
+    return [
+        _record(_POOL_BENCH_DAY, "AAA", "买入", 0.9),
+        _record(_POOL_BENCH_DAY, "BBB", "买入", 0.8),
+        _record(_POOL_BENCH_DAY, "CCC", "持有", 0.7),
+        _record(_POOL_BENCH_DAY, "DDD", "卖出", 0.6),
+        _record(_POOL_BENCH_DAY, "FFF", "买入", 0.5),
+    ]
+
+
+class AnalysisValuePoolBenchMathTest(unittest.TestCase):
+    """``pool_returns`` 纯函数：等权、样本门槛、坏输入、百分数量纲。"""
+
+    def test_constants_are_pinned(self):
+        self.assertEqual(av.BENCH_CHOICES, ("index", "pool"))
+        self.assertEqual((av.BENCH_INDEX, av.BENCH_POOL), ("index", "pool"))
+        self.assertEqual(av.MIN_POOL_SIZE, 5)
+        self.assertEqual(
+            av.BENCH_POOL_LINE,
+            "基准：同日候选池（等权，池子不足 5 只的日子不计）",
+        )
+        self.assertEqual(av.BENCH_INDEX_LINE, "基准：沪深300")
+
+    def test_normalise_bench_and_label(self):
+        for value, expected in (
+            ("pool", "pool"),
+            (" POOL ", "pool"),
+            ("Pool", "pool"),
+            ("index", "index"),
+            ("", "index"),
+            (None, "index"),
+            (3, "index"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(av.normalise_bench(value), expected)
+        self.assertEqual(av.bench_label("pool"), av.BENCH_POOL_LINE)
+        self.assertEqual(av.bench_label("index"), av.BENCH_INDEX_LINE)
+
+    def test_equal_weight_mean_is_percent(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        # 百分数：1..5% 的等权均值是 3.0，不是 0.03。
+        self.assertEqual(result, {_POOL_BENCH_DAY: {3: 3.0}})
+
+    def test_mean_is_not_fraction(self):
+        series = _pool_bench_series([0.04] * 6)
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result[_POOL_BENCH_DAY][3], 4.0)
+
+    def test_below_min_pool_size_omits_day(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03])
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result, {})
+        self.assertNotIn(_POOL_BENCH_DAY, result)
+
+    def test_candidate_without_return_is_excluded_from_mean(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05, 0.06])
+        # 第 6 只只有入场价、没有出场价：不进均值，且 5 只仍然够门槛。
+        del series["S5"][_POOL_BENCH_EXIT_3]
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result[_POOL_BENCH_DAY][3], 3.0)
+
+    def test_missing_returns_can_drop_below_threshold(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        del series["S4"][_POOL_BENCH_EXIT_3]
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result, {})
+
+    def test_bad_documents_are_skipped_without_raising(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        documents = [
+            None,
+            "not-a-document",
+            {},
+            {"date": None, "candidates": [{"code": "S0"}]},
+            # 缺 candidates：
+            {"date": _POOL_BENCH_DAY},
+            # candidates 不是列表：
+            {"date": _POOL_BENCH_DAY, "candidates": "nope"},
+            # 日期非法：
+            {"date": "2026-13-01", "candidates": [{"code": "S0"}]},
+            # 日期不在 calendar 里（定位不了出场日）：
+            {"date": "2025-12-31", "candidates": [{"code": "S0"}]},
+        ]
+        result = av.pool_returns(
+            documents, series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result, {})
+
+    def test_garbage_arguments_return_empty_dict(self):
+        self.assertEqual(av.pool_returns([], None, None, None), {})
+        self.assertEqual(
+            av.pool_returns(iter(()), None, list(_POOL_BENCH_CALENDAR), (3,)),
+            {},
+        )
+        self.assertEqual(av.pool_returns(None, None, [], (3,)), {})
+        # horizons 里的脏值被跳过；calendars 缺失时直接空结果。
+        self.assertEqual(
+            av.pool_returns([], None, list(_POOL_BENCH_CALENDAR), ("bad", 0)),
+            {},
+        )
+
+    def test_document_needs_a_known_day(self):
+        series = _pool_bench_series([0.01] * 5)
+        codes = list(series)
+        # trade_date 也能认。
+        trade_date = _pool_bench_document("ignored", codes)
+        trade_date.pop("date")
+        trade_date["trade_date"] = _POOL_BENCH_DAY
+        result = av.pool_returns(
+            [trade_date], series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result[_POOL_BENCH_DAY][3], 1.0)
+
+    def test_first_document_of_the_day_wins(self):
+        first = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        # 第二份文档换成另一批代码：如果它被采用，均值会是 10%。
+        second = {
+            f"T{index}": {"2026-01-05": 100.0, "2026-01-08": 110.0}
+            for index in range(5)
+        }
+        documents = [
+            _pool_bench_document(_POOL_BENCH_DAY, list(first)),
+            _pool_bench_document(_POOL_BENCH_DAY, list(second)),
+        ]
+        merged = {**first, **second}
+        result = av.pool_returns(
+            documents, merged.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result[_POOL_BENCH_DAY][3], 3.0)
+
+    def test_first_document_without_candidates_blocks_the_day(self):
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        documents = [
+            {"date": _POOL_BENCH_DAY, "candidates": None},
+            _pool_bench_document(_POOL_BENCH_DAY, list(series)),
+        ]
+        result = av.pool_returns(
+            documents, series.get, list(_POOL_BENCH_CALENDAR), (3,)
+        )
+        self.assertEqual(result, {})
+
+    def test_exit_day_beyond_calendar_is_skipped(self):
+        series = _pool_bench_series([0.01] * 5)
+        document = _pool_bench_document(_POOL_BENCH_DAY, list(series))
+        result = av.pool_returns(
+            [document], series.get, list(_POOL_BENCH_CALENDAR), (20,)
+        )
+        self.assertEqual(result, {})
+
+    def test_series_pair_shape_is_accepted(self):
+        dates = list(_POOL_BENCH_CALENDAR)
+        closes = [100.0, 100.0, 100.0, 101.0, 101.0, 101.0]
+
+        def series_for(code):
+            return _series(dates, closes)
+
+        document = _pool_bench_document(
+            _POOL_BENCH_DAY, [f"P{index}" for index in range(5)]
+        )
+        result = av.pool_returns(
+            [document], series_for, dates, (3,)
+        )
+        self.assertEqual(result[_POOL_BENCH_DAY][3], 1.0)
+
+
+class AnalysisValuePoolBenchCliTest(unittest.TestCase):
+    """``--bench pool`` 的接线：analyse 注入、文本两行、JSON 键序、降级。"""
+
+    def _pool_analyse(self, signals, pool_means, horizons=(5,)):
+        return av.analyse(
+            signals,
+            _pool_bench_market(),
+            horizons=horizons,
+            bench=av.BENCH_POOL,
+            pool_means=pool_means,
+        )
+
+    def test_excess_uses_pool_mean_and_keeps_ret(self):
+        payload = self._pool_analyse(
+            [_record(_POOL_BENCH_DAY, "AAA", "买入")],
+            {_POOL_BENCH_DAY: {5: 2.0}},
+        )
+        section = payload["horizons"][0]
+        # ret 还是原始收益 5%，excess = 5 - 2 = 3（pp）。
+        buy = {row["action"]: row for row in section["tiers"]}["买入"]
+        self.assertEqual((buy["n"], buy["mean"]), (1, 5.0))
+        excess = {row["action"]: row for row in section["excess"]["rows"]}
+        self.assertEqual((excess["买入"]["n"], excess["买入"]["mean"]), (1, 3.0))
+        self.assertTrue(section["excess"]["available"])
+        self.assertEqual(payload["pool_unmatched"], 0)
+        self.assertEqual(payload["bench"], "pool")
+        self.assertEqual(list(payload)[-2:], ["pool_unmatched", "bench"])
+
+    def test_unmatched_day_counts_once_per_signal(self):
+        signals = [
+            _record("2026-01-05", "AAA", "买入"),
+            _record("2026-01-06", "AAA", "买入"),
+        ]
+        payload = av.analyse(
+            signals,
+            _pool_bench_flat_market(),
+            horizons=(3,),
+            bench=av.BENCH_POOL,
+            pool_means={"2026-01-05": {3: 0.5}},
+        )
+        section = payload["horizons"][0]
+        # 两条信号都算出了原始收益（观测 2 条），但只有 day1 配得上池子。
+        self.assertEqual(section["observations"], 2)
+        self.assertEqual(payload["rows"], 2)
+        self.assertEqual(payload["pool_unmatched"], 1)
+        excess = {row["action"]: row for row in section["excess"]["rows"]}
+        self.assertEqual((excess["买入"]["n"], excess["买入"]["mean"]), (1, 0.5))
+        buy = {row["action"]: row for row in section["tiers"]}["买入"]
+        self.assertEqual((buy["n"], buy["mean"]), (2, 1.0))
+
+    def test_text_has_bench_and_match_lines_before_index_line(self):
+        payload = av.analyse(
+            [
+                _record("2026-01-05", "AAA", "买入"),
+                _record("2026-01-06", "AAA", "买入"),
+            ],
+            _pool_bench_flat_market(),
+            horizons=(3,),
+            bench=av.BENCH_POOL,
+            pool_means={"2026-01-05": {3: 0.5}},
+        )
+        lines = av.render_text(payload)
+        self.assertEqual(lines[1], av.BENCH_POOL_LINE)
+        self.assertEqual(
+            lines[2], "配平：1/2（池子缺失或不足 5 只）"
+        )
+        self.assertTrue(lines[3].startswith("基准 IDX000300："))
+        self.assertIn("超额（相对 同日候选池，pp）", lines)
+
+    def test_pool_unavailable_text_reason(self):
+        payload = av.analyse(
+            [_record(_POOL_BENCH_DAY, "AAA", "买入")],
+            _pool_bench_market(),
+            horizons=(5,),
+            bench=av.BENCH_POOL,
+            pool_means={},
+        )
+        section = payload["horizons"][0]
+        self.assertFalse(section["excess"]["available"])
+        self.assertEqual(payload["pool_unmatched"], 1)
+        lines = av.render_text(payload)
+        self.assertIn("超额（相对 同日候选池）：池子不可用，已跳过", lines)
+
+    def test_analyse_default_bench_is_index(self):
+        payload = av.analyse(
+            [_record(_POOL_BENCH_DAY, "AAA", "买入")],
+            _pool_bench_market(),
+            horizons=(5,),
+        )
+        self.assertNotIn("bench", payload)
+        self.assertNotIn("pool_unmatched", payload)
         self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+
+    def test_empty_payload_pool_keys_are_last(self):
+        payload = av._empty_payload(
+            None, av.DEFAULT_BENCHMARK, bench=av.BENCH_POOL
+        )
+        self.assertEqual(list(payload)[-2:], ["pool_unmatched", "bench"])
+        self.assertEqual(payload["pool_unmatched"], 0)
+        self.assertEqual(payload["bench"], "pool")
+        index_payload = av._empty_payload(None, av.DEFAULT_BENCHMARK)
+        self.assertEqual(list(index_payload), list(av.PAYLOAD_KEYS))
+
+    def test_pool_means_for_degrades_when_index_missing(self):
+        means = av.pool_means_for(
+            lambda code: None, _pool_bench_signals(), (5,)
+        )
+        self.assertEqual(means, {})
+
+    def test_pool_means_for_reads_screening_documents(self):
+        from backend.scripts import recommendation_review
+
+        series = _pool_bench_series([0.01, 0.02, 0.03, 0.04, 0.05])
+        calendar = list(_POOL_BENCH_CALENDAR)
+        index_closes = [3000.0] * len(calendar)
+
+        def series_for(code):
+            if code == av.DEFAULT_BENCHMARK:
+                return _series(calendar, index_closes)
+            return series.get(code)
+
+        documents = [
+            _pool_bench_document(_POOL_BENCH_DAY, list(series)),
+        ]
+        with mock.patch.object(
+            recommendation_review, "load_documents", return_value=documents
+        ) as loader:
+            means = av.pool_means_for(
+                series_for, _pool_bench_signals(), (3,)
+            )
+        self.assertEqual(means, {_POOL_BENCH_DAY: {3: 3.0}})
+        self.assertEqual(loader.call_count, 1)
+        self.assertEqual(
+            loader.call_args.kwargs.get("start"), _POOL_BENCH_DAY
+        )
+
+    def _run_pool(self, argv, pool_means, signals=None):
+        with mock.patch.object(av, "pool_means_for", return_value=pool_means):
+            return _run(
+                argv,
+                signals_loader=lambda since=None: (
+                    _pool_bench_signals() if signals is None else signals
+                ),
+                series_for_factory=_pool_bench_market,
+            )
+
+    def test_json_pool_bench_is_last_key(self):
+        code, out, err = self._run_pool(
+            ["--json", "--bench", "pool", "--horizons", "5"],
+            {_POOL_BENCH_DAY: {5: 2.0}},
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        self.assertEqual(list(payload)[-1], "bench")
+        self.assertEqual(list(payload)[-2], "pool_unmatched")
+        self.assertEqual(payload["bench"], "pool")
+        self.assertEqual(payload["pool_unmatched"], 0)
+        section = payload["horizons"][0]
+        excess = {row["action"]: row for row in section["excess"]["rows"]}
+        # AAA +5 → 3pp，BBB +2 → 0pp，买入均值 1.5pp。
+        self.assertEqual((excess["买入"]["n"], excess["买入"]["mean"]), (2, 1.5))
+
+    def test_json_pool_unmatched_when_pool_empty(self):
+        code, out, err = self._run_pool(
+            ["--json", "--bench", "pool", "--horizons", "5"], {}
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("同日候选池取不到", err)
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        # 池子全空：5 条信号都配不上（FFF 没有 K 线也算，配平看的是池子）。
+        self.assertEqual(payload["pool_unmatched"], 5)
+        self.assertFalse(payload["horizons"][0]["excess"]["available"])
+
+    def test_json_index_has_no_bench_key(self):
+        for argv in (
+            ["--json", "--horizons", "5"],
+            ["--json", "--horizons", "5", "--bench", "index"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = _run(
+                    argv,
+                    signals_loader=lambda since=None: _pool_bench_signals(),
+                    series_for_factory=_pool_bench_market,
+                )
+                self.assertEqual((code, err), (0, ""))
+                payload = json.loads(out, object_pairs_hook=OrderedDict)
+                self.assertNotIn("bench", payload)
+                self.assertNotIn("pool_unmatched", payload)
+                self.assertEqual(list(payload), list(av.PAYLOAD_KEYS))
+
+    def test_text_index_mode_prints_no_pool_lines(self):
+        code, out, err = _run(
+            ["--horizons", "5", "--bench", "index"],
+            signals_loader=lambda since=None: _pool_bench_signals(),
+            series_for_factory=_pool_bench_market,
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(av.BENCH_INDEX_LINE, out)
+        self.assertNotIn(av.BENCH_POOL_LINE, out)
+        self.assertNotIn("配平：", out)
+
+    def test_text_pool_cli_lines_are_ordered(self):
+        code, out, err = self._run_pool(
+            ["--bench", "pool", "--horizons", "5"],
+            {_POOL_BENCH_DAY: {5: 2.0}},
+        )
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        pool_at = lines.index(av.BENCH_POOL_LINE)
+        index_at = next(
+            position
+            for position, line in enumerate(lines)
+            if line.startswith("基准 IDX000300")
+        )
+        self.assertLess(pool_at, index_at)
+        self.assertEqual(lines[pool_at + 1], "配平：5/5（池子缺失或不足 5 只）")
+
+    def test_json_pool_keeps_bench_last_with_action_and_months(self):
+        code, out, err = self._run_pool(
+            [
+                "--json",
+                "--bench",
+                "pool",
+                "--horizons",
+                "5",
+                "--by-month",
+                "--action",
+                "买入",
+            ],
+            {_POOL_BENCH_DAY: {5: 2.0}},
+        )
+        self.assertEqual((code, err), (0, ""))
+        payload = json.loads(out, object_pairs_hook=OrderedDict)
+        keys = list(payload)
+        self.assertEqual(keys[-1], "bench")
+        self.assertEqual(keys[-2], "pool_unmatched")
+        self.assertEqual(keys[-3], "months")
+        self.assertEqual(keys[-4], "action")
+        self.assertEqual(payload["action"], "买入")
+
+    def test_cli_rejects_unknown_bench(self):
+        code, out, err = _run(
+            ["--bench", "nope"],
+            signals_loader=lambda since=None: [],
+            series_for_factory=_pool_bench_market,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("invalid choice", err)
+
+    def test_parser_defaults_to_index(self):
+        parser = av.build_parser()
+        self.assertEqual(parser.parse_args([]).bench, "index")
+        self.assertEqual(
+            parser.parse_args(["--bench", "pool"]).bench, "pool"
+        )
+        self.assertEqual(parser.parse_args(["--bench", "index"]).bench, "index")
+
+
+class AnalysisValuePoolBenchCompatTest(unittest.TestCase):
+    """``--bench`` 落地前的旧模块（固定 ``cdad0cf``）与现在的 index 输出逐字节一致。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old = _load_pool_bench_module()
+
+    def _capture(self, module, argv):
+        series_for = _pool_bench_market()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = module.main(
+                argv,
+                signals_loader=lambda since=None: _pool_bench_signals(),
+                series_for_factory=lambda: series_for,
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_index_mode_matches_pre_bench_module(self):
+        for argv in (
+            ["--horizons", "5"],
+            ["--json", "--horizons", "5"],
+            ["--horizons", "5", "--by-kind"],
+            ["--horizons", "5", "--stability", "--by-source"],
+            ["--json", "--horizons", "5", "--by-month", "--action", "买入"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self._capture(av, argv),
+                    self._capture(self.old, argv),
+                )
+
+    def test_explicit_index_flag_matches_old_default(self):
+        argv = ["--json", "--horizons", "5", "--by-month"]
+        self.assertEqual(
+            self._capture(av, ["--bench", "index"] + argv),
+            self._capture(self.old, argv),
+        )
+
+    def test_old_module_has_no_bench_argument(self):
+        # 基线确实没有 --bench：这条保证上面的对照不是「新模块比自己」。
+        self.assertFalse(hasattr(self.old, "BENCH_POOL"))
+        code, _, err = self._capture(self.old, ["--bench", "pool"])
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments: --bench", err)

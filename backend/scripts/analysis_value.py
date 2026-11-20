@@ -243,6 +243,33 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
   失败）上默认输出仍与旧版逐字节一致。``--include-failures`` 则不过滤、不打
   印、不落键，全部行照旧参与统计，输出与改动前逐字节一致。
 
+基准口径（``--bench index|pool``，默认 ``index``）：
+
+* ``index``（默认）= 个股收益 − 沪深300（``IDX000300``）自身序列同日的 n 日
+  收益；这就是改动前唯一的算法，输出逐字节一致。
+* ``pool`` = 个股收益 − **同日候选池等权收益**（``pool_returns``）：取当天
+  ``screening_results`` 文档里的 ``candidates``（``code`` / ``stock_code``），
+  每只按同一套收益定义（``day`` 收盘 → 其后第 n 个交易日收盘）算收益，再取
+  等权均值；某只候选取不到收益就不进这一天这个周期的均值，可用候选
+  < ``MIN_POOL_SIZE``（5）只的 ``(day, horizon)`` 整天不计。出场日按交易日
+  日历（``IDX000300`` 的日期序列）定位，与 ``recommendation_review`` 的池内
+  口径一致；均值同样是百分数（pp），与 ``ret`` 同单位。
+* 配平：某条信号所在 ``(day, horizon)`` 没有池子均值时，该条在**该周期**不计
+  入超额统计；``pool_unmatched``（文本「配平」行）按**信号**计 —— 一条信号
+  只要有一个周期配不上就算未配平，它在配得上的周期里仍照常计入。分母是
+  payload 的 ``rows``，所以文本能直接读成「能配平 x / 总信号 y」。
+* 池子取数失败（Mongo 不可用、文档读不到、指数没有 K 线、单只 K 线缺失）一律
+  降级：缺的候选不进均值、缺的 ``(day, horizon)`` 不出现、全空就超额列留空
+  —— 只读分析器不能因为基准取不到就崩，``pool_returns`` 也不抛异常。
+* 文本模式只在 pool 模式下补两行：``基准：同日候选池（等权，池子不足 5 只的
+  日子不计）`` 与 ``配平：x/y（池子缺失或不足 5 只）``，插在 ``--action`` /
+  ``--failures`` 提示之后、原有的 ``基准 IDX000300：…`` 行之前；超额表头改成
+  ``超额（相对 同日候选池，pp）``，池子不可用时写「池子不可用，已跳过」。
+* ``--json`` 只在 pool 模式把 ``pool_unmatched`` 与 ``bench``（值 ``"pool"``）
+  追加到 payload **最末尾**，``bench`` 是最后一个键；``index`` 模式不追加任何
+  键，输出与旧版逐字节一致。``--bench`` 的取值只有 ``index`` / ``pool``，
+  给错由 argparse 返回 2。
+
 只依赖标准库。CLI 非法参数返回 2，空数据 / 无基准 / 取数失败给出可读提示并
 返回 0；``--json`` 的键序固定，便于跨机器 diff。``--by-kind`` /
 ``--stability`` / ``--by-source`` / ``--by-raw-action`` / ``--by-regime`` /
@@ -255,8 +282,9 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 ``months`` 永远最后），不改既有键序。``--action`` 同理只在过滤时把 ``action``
 追加在最后；若同时打开 ``--by-risk`` / ``--by-type`` / ``--by-context``，
 ``action`` 插在 ``risks`` / ``types`` / ``contexts`` 之前，``contexts`` 保持
-最后一个分组键；再开 ``--by-month`` 时 ``months`` 排在 ``failures`` 之后，是
-整个 payload 的最后一个键。
+最后一个分组键；再开 ``--by-month`` 时 ``months`` 排在 ``failures`` 之后。整个
+payload 的最后一个键默认是 ``months``（或 ``failures``）；``--bench pool`` 时
+``pool_unmatched`` / ``bench`` 追加在它们之后，``bench`` 永远最后。
 """
 from __future__ import annotations
 
@@ -289,7 +317,9 @@ from backend.engine.recommendation_track import (  # noqa: E402
     _iso_day,
     _num,
     _pad_cell,
+    _price,
     _round,
+    _series_pair,
     forward_return,
 )
 
@@ -301,6 +331,15 @@ ACTION_ORDINAL = {"买入": 2, "持有": 1, "卖出": 0}
 # --action 的 choices：只公开中文动作（英文别名只在归一函数里认，不进 CLI）。
 ACTION_FILTER_CHOICES = ("买入", "卖出", "持有")
 MIN_CROSS_SECTION = 5
+
+# 基准口径（--bench）：index = 沪深300（默认，旧行为）；pool = 同日候选池等权。
+BENCH_INDEX = "index"
+BENCH_POOL = "pool"
+BENCH_CHOICES = (BENCH_INDEX, BENCH_POOL)
+# 池子可用样本少于此数的那一天不计：样本太少时一只票就能把均值拉走，宁可留空。
+MIN_POOL_SIZE = 5
+BENCH_INDEX_LINE = "基准：沪深300"
+BENCH_POOL_LINE = "基准：同日候选池（等权，池子不足 %d 只的日子不计）" % MIN_POOL_SIZE
 
 # 分位边界：正好 0.50 / 0.60 / 0.70 归后一档（与 42.2 的 `q=` 链一致）。
 BUCKETS = (
@@ -326,6 +365,11 @@ PAYLOAD_KEYS = (
 # 之后）；不传时 payload 的键序与旧版完全一致，默认输出逐字节不变。
 PAYLOAD_ACTION_KEY = "action"
 ACTION_FILTER_LINE = "动作：仅{}"
+# --bench pool：只在 pool 模式追加，且永远排在 payload 最末（pool_unmatched
+# 在 bench 之前，bench 是最后一个键）；index 模式不出现，默认输出逐字节不变。
+PAYLOAD_BENCH_KEY = "bench"
+PAYLOAD_POOL_UNMATCHED_KEY = "pool_unmatched"
+POOL_MATCH_LINE = "配平：{}/{}（池子缺失或不足 {} 只）"
 # 分析失败占位行（reasoning 以「分析异常」开头；生产库 490 条 real 里 128 条）：
 # 不是决策，默认整行剔除。判据只认 reasoning —— confidence==0 也可能是正常给分。
 # 只有真剔掉 >0 行时才多一行提示 / 一个 `failures` 键（干净库上默认输出仍与
@@ -629,6 +673,18 @@ def parse_day(value) -> str | None:
     except ValueError:
         return None
     return parsed.isoformat() if parsed.isoformat() == text else None
+
+
+def normalise_bench(value) -> str:
+    """基准口径归一：``pool``（大小写 / 首尾空白宽容）之外一律 ``index``。"""
+    if isinstance(value, str) and value.strip().casefold() == BENCH_POOL:
+        return BENCH_POOL
+    return BENCH_INDEX
+
+
+def bench_label(bench) -> str:
+    """文本「基准：…」行用的一句话口径名。"""
+    return BENCH_POOL_LINE if normalise_bench(bench) == BENCH_POOL else BENCH_INDEX_LINE
 
 
 def canonical_action(value) -> str | None:
@@ -1307,6 +1363,153 @@ def observations(records, series_for, bench, horizon: int) -> list[dict]:
             if bench_ret is not None:
                 excess = _round(ret - bench_ret, 6)
         result.append({**record, "ret": ret, "excess": excess})
+    return result
+
+
+def _closes_by_day(raw) -> dict | None:
+    """把取数器的返回压成 ``{YYYY-MM-DD: 收盘}``；坏形状 / 空数据返回 ``None``。
+
+    认三种形状：``{日期: 收盘}``（``pool_returns`` 的契约形状）、``(dates,
+    closes)`` 二元组 / ``{"dates", "closes"}`` 映射、以及 ``bar_store`` 的
+    DataFrame（``_series_pair`` 的鸭子类型分支，不 import pandas）。
+    """
+    if isinstance(raw, Mapping) and not ("dates" in raw or "closes" in raw):
+        pairs = list(raw.items())
+    else:
+        series = _series_pair(raw)
+        if series is None:
+            return None
+        pairs = list(zip(series[0], series[1]))
+    closes: dict[str, float] = {}
+    for day, close in pairs:
+        iso = _iso_day(day)
+        price = _price(close)
+        if iso is not None and price is not None:
+            closes[iso] = price
+    return closes or None
+
+
+def pool_mean(pool_means, day, horizon) -> float | None:
+    """``pool_returns`` 里的 ``(day, horizon)`` 等权均值；缺 / 坏值返回 ``None``。"""
+    if not isinstance(pool_means, Mapping):
+        return None
+    by_day = pool_means.get(day)
+    if not isinstance(by_day, Mapping):
+        return None
+    value = by_day.get(horizon)
+    if value is None:
+        value = by_day.get(str(horizon))
+    return _num(value)
+
+
+def pool_returns(documents, series_for, calendar, horizons) -> dict:
+    """``{day: {horizon: 等权均值}}``（百分数；池子不足 ``MIN_POOL_SIZE`` 的日子不计）。
+
+    Args:
+        documents: 可迭代的筛选文档 dict（有 ``date`` / ``trade_date`` 与
+            ``candidates`` 列表，每个 candidate 有 ``code`` 或 ``stock_code``）。
+        series_for: ``code -> {日期: 收盘}``（也认 ``(dates, closes)`` / DataFrame）。
+        calendar: 升序交易日字符串列表（出场日按它定位）。
+        horizons: 周期元组。
+
+    规则（与 ``recommendation_review`` 的池内口径一致）：
+
+    * 收益 = ``day`` 收盘 → ``day`` 之后第 n 个交易日收盘；**返回值是百分数，
+      与 ``forward_return`` 同量纲**（6 只平均 +4% 返回 ``4.0``，不是 ``0.04``），
+      所以 ``ret - 池子均值`` 直接就是 pp；
+    * 同一天里，某个候选取不到收益 → 该候选不进这一天该周期的均值；
+    * 某天某周期可用候选数 < ``MIN_POOL_SIZE`` → 该 ``(day, horizon)`` 不出现；
+    * 文档日期不在 ``calendar`` 里 → 跳过该文档（定位不了出场日）；
+    * 同一天出现多份文档 → **先出现的那份为准**，后一份整体忽略（不合并、不
+      覆盖：合并会让重复条目暗中加权，覆盖会把结果绑在迭代顺序上）；先出现的
+      那份没有可用 ``candidates`` 时，这一天就没有池子。
+
+    纯函数：不抛异常、不做 IO、不做网络；``documents`` 为空返回 ``{}``。
+    """
+    result: dict[str, dict[int, float]] = {}
+    try:
+        days = [_iso_day(item) for item in calendar or ()]
+    except TypeError:
+        return result
+    position_of: dict[str, int] = {}
+    for position, day in enumerate(days):
+        if day is not None and day not in position_of:
+            position_of[day] = position
+    if not position_of:
+        return result
+    try:
+        raw_periods = list(horizons or ())
+    except TypeError:
+        return result
+    periods: list[int] = []
+    for value in raw_periods:
+        try:
+            period = int(value)
+        except (TypeError, ValueError):
+            continue
+        if period >= 1 and period not in periods:
+            periods.append(period)
+    if not periods:
+        return result
+
+    try:
+        pools: dict[str, list] = {}
+        for document in documents or ():
+            if not isinstance(document, Mapping):
+                continue
+            day = None
+            for key in ("date", "trade_date"):
+                day = _iso_day(document.get(key))
+                if day is not None:
+                    break
+            if day is None or day not in position_of or day in pools:
+                continue
+            candidates = document.get("candidates")
+            if not isinstance(candidates, (list, tuple)):
+                # 先出现的那份为准：它的 candidates 不可用，这一天就没有池子。
+                pools[day] = []
+                continue
+            pools[day] = [row for row in candidates if isinstance(row, Mapping)]
+
+        closes_cache: dict[str, dict | None] = {}
+
+        def closes_of(code) -> dict | None:
+            key = str(code).strip()
+            if key not in closes_cache:
+                try:
+                    closes_cache[key] = _closes_by_day(series_for(key))
+                except Exception:  # noqa: BLE001 - 单只取数失败只影响这一只
+                    closes_cache[key] = None
+            return closes_cache[key]
+
+        for day, candidates in pools.items():
+            position = position_of[day]
+            for period in periods:
+                exit_position = position + period
+                if exit_position >= len(days):
+                    continue
+                exit_day = days[exit_position]
+                if exit_day is None:
+                    continue
+                values: list[float] = []
+                for candidate in candidates:
+                    code = candidate.get("code")
+                    if code is None:
+                        code = candidate.get("stock_code")
+                    if code is None or not str(code).strip():
+                        continue
+                    closes = closes_of(code)
+                    if not closes:
+                        continue
+                    entry = _price(closes.get(day))
+                    exit_price = _price(closes.get(exit_day))
+                    if entry is None or exit_price is None:
+                        continue
+                    values.append((exit_price - entry) / entry * 100.0)
+                if len(values) >= MIN_POOL_SIZE:
+                    result.setdefault(day, {})[period] = _round(fmean(values), 6)
+    except Exception:  # noqa: BLE001 - 只读分析器：池子坏数据不能把调用方打崩
+        return result
     return result
 
 
@@ -2074,6 +2277,7 @@ def _empty_payload(
     by_context: bool = False,
     by_month: bool = False,
     action: str | None = None,
+    bench: str = BENCH_INDEX,
 ) -> dict:
     payload = {
         "mode": "real",
@@ -2125,6 +2329,10 @@ def _empty_payload(
         payload["contexts"] = {"buckets": [], "note": CONTEXT_NOTE}
     if by_month:
         payload[MONTHLY_PAYLOAD_KEY] = []
+    if normalise_bench(bench) == BENCH_POOL:
+        # 空 payload 也保持 pool 模式的键序：pool_unmatched 在前、bench 最后。
+        payload[PAYLOAD_POOL_UNMATCHED_KEY] = 0
+        payload[PAYLOAD_BENCH_KEY] = BENCH_POOL
     return payload
 
 
@@ -2149,12 +2357,27 @@ def _move_months_last(payload: dict) -> dict:
     return payload
 
 
+def _move_bench_last(payload: dict) -> dict:
+    """把 pool 模式的 ``pool_unmatched`` / ``bench`` 移到 payload 最末。
+
+    ``analyse`` 之后 ``main`` 还会追加 ``action`` / ``failures`` / ``months``，
+    所以这里统一收口：``bench`` 永远是最后一个键，``pool_unmatched`` 紧挨它
+    之前；``index`` 模式没有这两个键，调用无副作用。
+    """
+    for key in (PAYLOAD_POOL_UNMATCHED_KEY, PAYLOAD_BENCH_KEY):
+        if key in payload:
+            payload[key] = payload.pop(key)
+    return payload
+
+
 def analyse(
     signals: Iterable[Mapping],
     series_for,
     *,
     horizons=DEFAULT_HORIZONS,
     benchmark: str = DEFAULT_BENCHMARK,
+    bench: str = BENCH_INDEX,
+    pool_means=None,
     since: str | None = None,
     by_kind: bool = False,
     stability: bool = False,
@@ -2180,6 +2403,11 @@ def analyse(
     （每个 horizon 一个 ``{"horizon", "months", "note"}`` 块，``months`` 来自
     :func:`monthly_ic`）。``main`` 会把 ``months`` 移到 ``failures`` 之后，
     保证它永远是 payload 的最后一个键。
+    ``bench`` 选超额基准：``index``（默认）= 沪深300 自身收益；``pool`` = 同日
+    候选池等权收益，此时由 ``pool_means`` 传入已算好的 :func:`pool_returns`
+    结果（``{day: {horizon: 均值}}``，百分数）；缺的 ``(day, horizon)`` 那条
+    信号在该周期超额留空、但计入 ``pool_unmatched``。``index`` 模式返回值与
+    改动前逐字节一致（不追加任何键）。
     ``risk`` 标记只在整批原始行里**至少有一行**带 ``passed_risk`` 键（即真实
     库里有这一列）时打；全都没有（老库缺列）时 ``risks`` 整块不出现，避免把
     「没读到」误报成 unknown。``type`` / ``context`` 标记则每行都打：
@@ -2187,6 +2415,10 @@ def analyse(
     ``unknown`` / 「未知」（这是任务要求的口径，两块本身照常出现）。
     """
     parsed_horizons = parse_horizons(horizons)
+    bench_mode = normalise_bench(bench)
+    use_pool = bench_mode == BENCH_POOL
+    # pool_means 由调用方算好注入（测试直接喂）；形状不对就当成空池。
+    pool = pool_means if isinstance(pool_means, Mapping) else {}
 
     records: list[dict] = []
     raw_rows: list[Mapping] = []
@@ -2245,11 +2477,21 @@ def analyse(
         return cache[code]
 
     bench = get_series(benchmark) if (benchmark and records) else None
+    # pool 模式的「可不可用」看池子本身有没有均值，而不是指数序列在不在。
+    excess_available = bool(pool) if use_pool else bench is not None
     days = {record["day"] for record in records}
     sections: list[dict] = []
     items_by_horizon: dict[int, list[dict]] = {}
     for horizon in parsed_horizons:
-        items = observations(records, get_series, bench, horizon)
+        if use_pool:
+            # 池子均值是逐日现成的，不需要指数序列；先按原口径算 ret，再换基准。
+            items = observations(records, get_series, None, horizon)
+            for item in items:
+                mean = pool_mean(pool, item["day"], horizon)
+                if mean is not None:
+                    item["excess"] = _round(item["ret"] - mean, 6)
+        else:
+            items = observations(records, get_series, bench, horizon)
         items_by_horizon[horizon] = items
         sections.append(
             {
@@ -2257,13 +2499,26 @@ def analyse(
                 "observations": len(items),
                 "tiers": tier_rows(items),
                 "excess": {
-                    "available": bench is not None,
+                    "available": excess_available,
                     "rows": excess_rows(items),
                 },
                 "ic": cross_section_ic(items),
                 "buckets": confidence_buckets(items),
             }
         )
+
+    pool_unmatched = 0
+    if use_pool:
+        # 按信号计：任意一个周期拿不到池子均值，这条信号就算未配平。配平看的是
+        # 「当天有没有池子基准」，与信号自身 K 线是否齐全无关；配得上的周期照常
+        # 进超额统计（周期级不丢）。
+        unmatched: set[int] = set()
+        for record in records:
+            for horizon in parsed_horizons:
+                if pool_mean(pool, record["day"], horizon) is None:
+                    unmatched.add(id(record))
+                    break
+        pool_unmatched = len(unmatched)
 
     payload = {
         "mode": "real",
@@ -2282,7 +2537,7 @@ def analyse(
             records,
             items_by_horizon,
             parsed_horizons,
-            bench is not None,
+            excess_available,
         )
     if stability:
         payload["stability"] = stability_report(records)
@@ -2291,7 +2546,7 @@ def analyse(
             records,
             items_by_horizon,
             parsed_horizons,
-            bench is not None,
+            excess_available,
         )
     if by_raw_action:
         payload["raw_actions"] = raw_action_report(
@@ -2329,6 +2584,10 @@ def analyse(
             {"horizon": horizon, **monthly_ic(items_by_horizon[horizon])}
             for horizon in parsed_horizons
         ]
+    if use_pool:
+        # 只追加到最末：pool_unmatched 在 bench 之前，bench 是最后一个键。
+        payload[PAYLOAD_POOL_UNMATCHED_KEY] = pool_unmatched
+        payload[PAYLOAD_BENCH_KEY] = bench_mode
     return payload
 
 
@@ -2434,6 +2693,53 @@ def make_series_for(collection: str | None = None):
         return cache[key]
 
     return series_for
+
+
+def _pool_series(series_for):
+    """给 ``pool_returns`` 用的 ``code -> {日期: 收盘}`` 取数器（带缓存）。"""
+    cache: dict[str, dict | None] = {}
+
+    def closes(code):
+        key = str(code).strip()
+        if key not in cache:
+            try:
+                cache[key] = _closes_by_day(series_for(key))
+            except Exception:  # noqa: BLE001 - 单只票读挂了只影响这一只
+                cache[key] = None
+        return cache[key]
+
+    return closes
+
+
+def pool_means_for(series_for, signals, horizons, *, since=None) -> dict:
+    """pool 模式的池子均值（真实数据源：Mongo 筛选文档 + K 线）。
+
+    日历用 ``IDX000300`` 的日期序列（与 ``--bench index`` 同一个取数器），文档
+    窗口按信号日的最小 / 最大取。``load_documents`` 惰性 import，避免
+    ``recommendation_review`` 与本模块的环依赖。任何一步取数失败（Mongo 不可
+    用、指数没 K 线、文档读挂）都降级成空池 ``{}``：分析器只读，不能因为基准
+    取不到就崩。
+    """
+    try:
+        index = _fetch_series(series_for, DEFAULT_BENCHMARK)
+        if index is None:
+            return {}
+        calendar = [_iso_day(day) for day in index[0]]
+        records = [
+            record
+            for record in map(normalise_signal, signals or ())
+            if record is not None
+        ]
+        days = sorted({record["day"] for record in records})
+        from backend.scripts.recommendation_review import load_documents
+
+        documents = load_documents(
+            start=days[0] if days else since,
+            end=days[-1] if days else None,
+        )
+        return pool_returns(documents, _pool_series(series_for), calendar, horizons)
+    except Exception:  # noqa: BLE001 - 池子取不到就留空，由文本 / JSON 提示
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -3081,6 +3387,20 @@ def render_text(payload: dict) -> list[str]:
     # 这个键，不打印；放在 --action 提示之后、「基准」行之前。
     if payload.get(PAYLOAD_FAILURES_KEY):
         lines.append(FAILURE_FILTER_LINE.format(payload[PAYLOAD_FAILURES_KEY]))
+    # --bench pool：补一行口径说明 + 一行配平计数。index 模式 payload 里没有
+    # bench 键，一行都不打印，输出与改动前逐字节一致。
+    pool_mode = payload.get(PAYLOAD_BENCH_KEY) == BENCH_POOL
+    if pool_mode:
+        lines.append(BENCH_POOL_LINE)
+        if payload["rows"]:
+            unmatched = payload.get(PAYLOAD_POOL_UNMATCHED_KEY, 0)
+            lines.append(
+                POOL_MATCH_LINE.format(
+                    payload["rows"] - unmatched,
+                    payload["rows"],
+                    MIN_POOL_SIZE,
+                )
+            )
     lines.append(
         "基准 {}：{}".format(
             payload["benchmark"] or "-",
@@ -3127,12 +3447,15 @@ def render_text(payload: dict) -> list[str]:
         lines.extend(_tier_table(section["tiers"]))
 
         lines.append("")
+        excess_label = "同日候选池" if pool_mode else payload["benchmark"]
         if section["excess"]["available"]:
-            lines.append(f"超额（相对 {payload['benchmark']}，pp）")
+            lines.append(f"超额（相对 {excess_label}，pp）")
             lines.extend(_tier_table(section["excess"]["rows"]))
+        elif pool_mode:
+            lines.append(f"超额（相对 {excess_label}）：池子不可用，已跳过")
         else:
             lines.append(
-                f"超额（相对 {payload['benchmark']}）：基准无 K 线，已跳过"
+                f"超额（相对 {excess_label}）：基准无 K 线，已跳过"
             )
 
         lines.append("")
@@ -3219,6 +3542,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=_horizons_arg,
         default="5,10,20",
         help="持有期（交易日），逗号分隔，默认 5,10,20",
+    )
+    parser.add_argument(
+        "--bench",
+        choices=BENCH_CHOICES,
+        default=BENCH_INDEX,
+        help=(
+            "超额基准：index = 沪深300（默认，旧口径）；pool = 同日候选池等权"
+            "（当天筛选文档里的 candidates 逐只算 n 日收益再取均值，"
+            "可用候选 <5 只的日子不计）。pool 模式文本多两行提示，"
+            "JSON 末尾多 pool_unmatched / bench 两个键"
+        ),
     )
     parser.add_argument(
         "--since",
@@ -3357,6 +3691,7 @@ def main(
     except ValueError as exc:
         print(f"{parser.prog}: error: {exc}", file=sys.stderr)
         return 2
+    bench_mode = normalise_bench(args.bench)
 
     loader = signals_loader or load_signals
     try:
@@ -3377,8 +3712,10 @@ def main(
             by_context=args.by_context,
             by_month=args.by_month,
             action=args.action,
+            bench=args.bench,
         )
         _move_months_last(payload)
+        _move_bench_last(payload)
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note(message)
@@ -3413,9 +3750,11 @@ def main(
             by_context=args.by_context,
             by_month=args.by_month,
             action=args.action,
+            bench=args.bench,
         )
         _note_failures(payload, failure_count)
         _move_months_last(payload)
+        _move_bench_last(payload)
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             _stderr_note("没有可分析的信号（mode='real'，action 买入/持有/卖出）。")
@@ -3430,11 +3769,23 @@ def main(
         series_for = lambda code: None  # noqa: E731
         _stderr_note(f"K 线取数器初始化失败：{exc}")
 
+    # pool 模式的池子是真实数据源（筛选文档 + K 线）；取不到就空池，超额留空。
+    pool_means = None
+    if bench_mode == BENCH_POOL:
+        pool_means = pool_means_for(
+            series_for,
+            signals,
+            horizons,
+            since=args.since,
+        )
+
     payload = analyse(
         signals,
         series_for,
         horizons=horizons,
         benchmark=DEFAULT_BENCHMARK,
+        bench=bench_mode,
+        pool_means=pool_means,
         since=args.since,
         by_kind=args.by_kind,
         stability=args.stability,
@@ -3462,10 +3813,15 @@ def main(
     _note_failures(payload, failure_count)
     # --by-month 的 months 永远排在最末（failures 之后），键序稳定。
     _move_months_last(payload)
+    _move_bench_last(payload)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         if not payload["benchmark_available"]:
             _stderr_note(f"基准 {DEFAULT_BENCHMARK} 没有 K 线，超额列留空。")
+        if bench_mode == BENCH_POOL and not any(
+            section["excess"]["available"] for section in payload["horizons"]
+        ):
+            _stderr_note("同日候选池取不到（筛选文档 / K 线缺失），超额列留空。")
         if all(section["observations"] == 0 for section in payload["horizons"]):
             _stderr_note("没有可用 K 线：检查 bar_store（Mongo daily_bars）。")
     else:
