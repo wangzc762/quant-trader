@@ -19207,3 +19207,78 @@ PASS stuck_batch_near_front（卡在 11-05 的那批排在前 320 位内）
    卡在 11-05 的 209 只是否开始前移（这是轮换修复的第一个真实证据）。
 2. 那 5 只浅历史标的是否都补齐到 `MIN_BARS`（515440/301660/001246/158051/158055）。
 3. 陈旧率是否进告警（现在只显示，不告警）—— 等确认它会下降再说。
+
+### 第 40 轮 · analyze（重启打断调度任务的窗口守卫）
+
+**今天真实发生过的事**
+
+日报里那行「失败 1 个（post_market_data）」，查 `scheduled_job_runs` 表得到真相：
+
+```
+15:25:00 开始 → 16:19:17 结束  status=failed  error_type=StaleRun
+报文：进程未正常结束，运行记录被租约回收
+```
+
+16:19:17 正是我一次 `docker restart` 的时刻。也就是说：
+**重启把正在跑的盘后数据任务打断了，而「回收」要等下一次进程启动才发生** ——
+15:30 那次重启把进程杀掉时没有任何记录，直到 16:19:17 下一次启动才把它标成失败。
+
+顺带纠正我自己的一个误读：这不代表任务「卡了 54 分钟」。`finished_at` 是租约被回收的时刻，
+任务真正运行的时间只有 15:25 到 15:30 那五分钟。
+
+**表结构（只读）**：`scheduled_job_runs` 有 2,697 行、17 列（含 `status`/`started_at`/
+`finished_at`/`error_type`/`heartbeat_at`/`attempt`/`code_version`），当前 `status='running'` 为 0 行。
+
+**调度表 16 项**（`backend/schedule_spec.py` 的 `DEFAULT_SCHEDULE`）：
+
+```
+07:30 calendar_refresh      07:50 recommendation_track   08:20 dependency_preflight
+08:40 pre_market_sim        08:50 pre_market_real        15:05 close_price_sync
+15:15 post_market_core      15:25 post_market_data       16:20 signal_review
+16:30 portfolio_review      17:00 daily_report           02:00 backup_verify
+02:10 nightly_backtest      09:00 weekly_report(sat)     09:10 recommendation_rebuild(sat)
+03:30 retention_maintenance
+```
+
+**要改什么**
+
+`restart_check` 现在只回答「进程是否老化」，不回答「现在重启安不安全」。今天它给出
+rc=3，我就重启了 —— 结果是盘后数据任务被腰斩，且当天日报把这件事记成一次失败。
+
+计划：
+
+1. 新建 `backend/engine/job_window.py`（纯函数、不连库）：
+   `DEFAULT_WINDOW_SLACK_MINUTES = 15`、`schedule_windows(...)`（把 16 项调度展开成
+   `(job, 开始, 结束)`，结束 = 开始 + slack）、`window_for(now, windows)`、`format_window_line(...)`。
+2. `backend/scripts/restart_check.py` 加守卫：
+   - 只在「确实需要重启（rc=3）」时才提；
+   - 若此刻落在某个调度窗口内、或 `scheduled_job_runs` 里有 `status='running'` 的行 →
+     打印一行「当前处在 post_market_data 的调度窗口（15:25–15:40），重启会打断它」并返回 **rc=4**；
+   - `--force` 跳过守卫回到 rc=3（判据保留在 stderr），`--no-job-guard` 完全不查（给 CI 用）；
+   - 数据库缺失/读失败 → 静默跳过守卫（**重启检查不能因为查不到库就失效**）。
+3. 既有 rc 语义（0/3/1/2）不动，新码 4 只在「需要重启且现在不安全」时出现。
+
+**为什么不用「先 wait 到窗口结束」**：自动化脚本不该阻塞 15 分钟；把判断交给人/上层脚本更诚实。
+
+**并行拆分（下一相位，文件互斥）**
+
+| worker | 文件范围 | 交付物 |
+|---|---|---|
+| `job-window` | 新建 `backend/engine/job_window.py` + 新建 `backend/tests/test_job_window.py` | 纯函数：窗口展开/匹配/格式化，20+ 例 |
+| `restart-guard` | `backend/scripts/restart_check.py` + 新建 `backend/tests/test_restart_check_guard.py` | `--force`/`--no-job-guard`/`--jobs-db`、rc=4、running 检测、DB 缺失降级，15+ 例 |
+| 我 | `backend/tests/test_restart_check.py`（既有用例里受影响的两三处）、journal/HANDOFF、容器全量、真机验收 | — |
+
+**预登记（下一相位验收用）**
+
+1. 不在窗口内、不需要重启 → 输出与今天逐字节相同、rc=0；
+2. 不在窗口内、需要重启 → rc=3，与今天相同（守卫不插话）；
+3. 在窗口内、需要重启、无 `--force` → rc=4 且文本含「重启会打断」；
+4. 在窗口内、需要重启、带 `--force` → rc=3；
+5. `scheduled_job_runs` 有 `running` 行（即使不在时间窗口）→ 同样 rc=4；
+6. `--jobs-db` 指向不存在的文件 → 退化为「只看时间窗口」，不抛；
+7. 容器全量 ≥8778 且 0 失败。
+
+**不做**：不改调度时间、不给调度器加自动重试（先让人不再误伤，再谈自愈）。
+
+**下一交易日的两个观察点**（与本轮无关，但记在一起）：
+15:25 盘后跑完后看 `stale_count` 是否从 492 下降；以及**如果我又要重启，先看这条守卫的提醒**。
