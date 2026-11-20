@@ -18067,3 +18067,47 @@ v2 脚本改成**只打印 `write_allowed()`、不调用任何写函数**，9 �
 
 **教训**：写保护拦得住「忘了加 offline 的跑批」，拦不住「验收脚本自己 opt-in」。
 凡是验证写入路径的探针，先把「会不会真写」想清楚，再决定要不要调那个函数。
+
+### 第 15 轮 · test —— 写保护的容器验收（2026-11-20 迭代）
+
+**部署**：`restart_check` 抓到 `backend/engine/bar_store.py` 在进程启动后被改（13:57:22
+> 13:36:06）→ `docker restart` → `进程 启动于 2026-11-20T14:03:39`、`任务数=18`。
+
+**容器全量**：`Ran 8440 tests in 236.066s / OK (skipped=44) / rc=0`、`FAIL: 0 / ERROR: 0`。
+8402 → 8440 = +38，正好是 12（写保护）+ 26（越界体检）。
+
+**越界体检（两个集合都跑）**
+
+| 集合 | 文档数 | 越界 | 代码数 | rc |
+|---|---|---|---|---|
+| `daily_bars_frozen`（cutoff 11-06） | 701,175 | **790** | 195 | 3 |
+| `daily_bars`（cutoff 11-06） | 703,521 | 3,758 | 504 | 3 |
+
+线上集合当然是「越界」的 —— 它的数据每天都在增长，`cutoff` 必须按使用场景给。
+这条要写进 runbook：**rc=3 只在「集合本应冻结」时有意义**。
+
+**真实 prefetch 验证（决定性那条）**
+
+```
+coll daily_bars_frozen allowed False
+before 790 after 790
+denied_log_lines 1
+  LOG: 当前集合 daily_bars_frozen 不是线上集合 daily_bars，已拒写（实验快照应保持冻结）；
+       如确需写入设 QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1
+RESULT PASS
+```
+
+即：一个真实的 `prefetch_bars(..., write=True)` 在冻结集合上**确实被拦住、且给了可执行的提示**。
+
+**另一个必须记的副作用**
+
+在冻结集合上跑 `backtest_walk_forward`（不传 `--bars-offline`、窗口终点 11-19）现在是：
+
+```
+wf_rc=0（段记录），但段结果 error：
+"回测未完成（status='error'）：universe=645 只，但 K 线缓存为空：
+ prefetch 没有取到数据（检查 bar_store/日线库）"
+```
+
+原因是「拒写 → 缓存没建起来 → 引擎以为没有数据」。**这是 fail-closed 的正确方向，但错误信息把
+人引向了错误结论**（让人去查日线库，而不是去加 `--bars-offline`）。下一轮把它改成能自解释的报错。
