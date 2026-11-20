@@ -18492,3 +18492,43 @@ stock       n/a   ← 22 条买入，一条都配不上
   + `test_suite_integrity` → ``Ran 346 / OK``；
 * 容器验证：两集合都满足 pool_unmatched == pool_out_of_range + pool_no_pool（frozen 31 = 30 + 1；live 23 = 21 + 2），且 配平 + pool_unmatched == 信号数 49；
 * 老断言更新 5 处（键序、文案、新行挤掉行号），未改任何数值断言。
+
+### 第 24 轮 · test（第 24 轮 test：--bench-bars 验收与「动态 import」守卫（2026-11-20 迭代））
+
+**运行时验收 6/6（容器内、生产库、冻结集合）**
+
+| 检查 | 输出 |
+|---|---|
+| `--bench-bars frozen` | `池内基准取数：daily_bars_frozen（截至 2026-11-06）` / `配平：18/49（未到期 30｜池子缺失 1）` |
+| `--bench-bars live` | `池内基准取数：daily_bars（截至 2026-11-19）` / `配平：26/49（未到期 21｜池子缺失 2）` |
+| 默认 = frozen | 两次文本 ``SAME``（逐字节） |
+| JSON 尾巴 | ``['pool_unmatched','pool_out_of_range','pool_no_pool','bench_bars','bench']``，``bench_bars='live'`` |
+| 恒等式 | ``unmatched=23 == out_of_range 21 + no_pool 2``，``rows=49`` |
+| 非法取值 / `--bench index` | ``--bench-bars wide`` → rc=2 且 usage 里列出取值；index 口径没有 ``bench``/``pool_unmatched`` 任何键 |
+
+容器全量：``Ran 8517 tests in 242.966s / OK (skipped=44) / rc=0``（8504 + 13 个
+``test_analysis_value_pool_coverage``）。
+
+**顺手补的第三个洞：``import_module("backend.x")``**
+
+`restart_check` 在改完 `analysis_value.py` 后报「无需重启」—— 这次**它是对的**
+（调度器不 import 那个脚本）。但顺着查发现另一类：
+
+```
+audit_production.py:2207  config_module = importlib.import_module("backend.config")
+audit_production.py:2308  mysql_db = importlib.import_module("backend.mysql_db")
+```
+
+`backend/config.py` 与 `backend/mysql_db.py` 既不在 `backend/engine` 目录项里、
+也没被点名 —— 改了它们，进程内已缓存的旧模块不会重读，而检查器照样说「无需重启」。
+与 scripts / research 是同一类坑的第三种写法（连 `from ... import` 都没有）。
+
+修法：两项进 `DEFAULT_TRACKED`；新增
+``RuntimeBuildTrackedBackendModulesTest``（3 例）扫 ``import_module("backend...")``
+字面量并断言覆盖。本机 `test_runtime_build` 41 例 OK。
+
+部署链路验证：改完 `runtime_build.py` → `restart_check` 立刻报「1 个文件在进程启动后
+被修改」rc=3 → `docker restart` → 进程 `16:19:17`、18 任务、`restart_check` 转「无需重启」。
+
+**边界**：只认字面量字符串，``import_module(name)`` 这类拼接出来的动态名静态扫不到
+（超出能力范围，已在 docstring 写明）。
