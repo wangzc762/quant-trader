@@ -19029,3 +19029,49 @@ pair_loaded True`；炸弹 mock（把 `_budget_gate` 换成抛异常）仍 rc=0�
 **已知取舍**：`--status` 用 `argparse.SUPPRESS` 注册，所以 `--help` 里看不到它 ——
 否则任何可见 option 都会改动 usage 行，破坏「其他模式逐字节不变」。
 仓库同款先例是 `backend/scripts/backtest_matrix.py:645`；模块 docstring 已写清怎么用。
+
+### 第 36 轮 · test（部署、端到端 12/13、以及一次「重启把任务判成失败」）
+
+**容器全量（代码点 `7d42d8b`）**：`Ran 8740 tests in 236.616s` / `OK (skipped=51)` / `rc=0`
+（8685 + 55 = `test_audit_pairs` 36 + `test_deep_paired_status` 18 + 契约 1）。
+
+**部署**：`restart_check` → `需要重启（2 个文件：audit_production.py / deep_paired.py）` rc=3
+→ `docker restart` → `进程 启动于 2026-11-20T18:41:45`、`无需重启`、容器 `Up (healthy)`。
+
+**端到端 12/13 PASS**（容器内、只读、零模型调用）
+
+| 检查 | 结果 |
+|---|---|
+| 体检 `--json` 可解析 | PASS |
+| 体检 JSON **无** `pairs` 键 | PASS（键：`account/bars/budget/funnel/no_trade_reason/regime/resume/screening/track/warnings`） |
+| 体检文本无「配对：」行、有「留痕：」行 | PASS |
+| 生产日报 13 行、无「配对：」、有「今日结论」「漏斗」 | PASS |
+| `--status` 真实台账 rc=0 + 「台账：未找到」 | PASS |
+| 台账文件确实不存在 | PASS |
+
+唯一 FAIL 是**我的期望错**（第 19 次）：我以为体检 JSON 有 `day` 键，实际没有 ——
+它的契约是上面那十个键，`day` 只在文本头部。断言写错，不是代码错。
+
+**这一轮的真发现：我自己把 `post_market_data` 判成了失败**
+
+日报第 2 行今天多了一句：
+
+```
+已运行任务 14 个；失败 1 个（post_market_data）；无缺失阶段
+```
+
+查台账（`data/scheduler.sqlite3.scheduled_job_runs`）：
+
+```
+post_market_data  15:25:00 开始  →  16:19:17 结束  status=failed
+error_type=StaleRun  error_message=进程未正常结束，运行记录被租约回收
+```
+
+16:19:17 正是我重启容器的时刻 —— **重启打断了正在跑的 15:25 后置任务，
+新的进程启动时把它按「陈旧运行」回收成 failed**。11-18/11-19 同任务耗时 214 秒 / 372 秒，
+今天到 16:19 已经跑了 54 分钟，说明它卡住了（不是被我打断 —— 是我打断了一个已经卡住的运行）。
+
+**操作纪律（写进待办）**：重启要避开 `15:25–15:35`（post_market_data）与 `08:45–09:05`（盘前），
+否则日报里会出现一条 `StaleRun` 失败，读者会以为是策略故障。
+
+**顺带观察**：`留痕：4515 行`（上次 4440），`离买入还差` 多了「宽度 8pp」，`闸门：已关 62 天`。
