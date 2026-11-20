@@ -905,7 +905,11 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
        deep 行都没有时 ``last_deep_day=None``（这不等于「空转 0 天」）；
     4. 台账里**没出现过**的日子（周末 / 节假日 / 没跑批）既不打断也不计数 ——
        只按出现过的日子算连续性，否则每周都会被周末打断、永远攒不到门槛；
-    5. ``checked_days`` = 一共看了多少个出现过的日子（含最后那个有 deep 的）。
+    5. **不可判定的日子同样不计数**：``analysis_kind`` 是 2026-11-19 才上线的
+       字段，之前的行一律 ``NULL``。把那些日子算成「空转 0 次」会把「字段还
+       不存在」说成「深析没跑」（实测出现过「连续 61 天」这种把四个月历史
+       全算进去的读数）。只有某天至少有一条行带 ``analysis_kind``，那天才参与；
+    6. ``checked_days`` = 一共看了多少个**可判定的**日子（含最后那个有 deep 的）。
 
     返回键序固定（``--json`` 里也是这个顺序）::
 
@@ -923,9 +927,14 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
     target = _parse_date(day) or _beijing_today()
     items = list(rows) if isinstance(rows, (list, tuple)) else []
 
-    # 一天一条读数：出现过的日子（有 >=1 条合法 created_at）各记 deep 行数。
+    # 一天一条读数：出现过的日子（有 >=1 条合法 created_at）各记两样
+    # —— deep 行数、以及「这一天的行里有多少条带 analysis_kind」。
+    # 后者是**可判定性**标记：`analysis_kind` 是 2026-11-19 才上线的字段，
+    # 之前的行一律 NULL。把那些日子也算成「空转 0 次」会把「字段还不存在」
+    # 说成「深析没跑」—— 实测就出现过「连续 61 天」这种把历史全算进去的读数。
     # 没出现的日子根本不在 dict 里 —— 这正是「不打断、不计数」的实现方式：
     # 连续性只按出现过的日子算，而不是按自然日历逐日查空。
+    known_by_day: dict[str, int] = {}
     deep_by_day: dict[str, int] = {}
     for row in items:
         if not isinstance(row, Mapping):
@@ -936,6 +945,9 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
         key = stamp.isoformat()
         deep_by_day[key] = deep_by_day.get(key, 0) + (
             1 if row.get("analysis_kind") == "deep" else 0)
+        kind = row.get("analysis_kind")
+        if kind not in (None, ""):
+            known_by_day[key] = known_by_day.get(key, 0) + 1
 
     target_key = target.isoformat()
     days = 0
@@ -945,6 +957,8 @@ def summarize_deep_dormant(rows, *, day: Any = None) -> dict:
     for key in sorted(deep_by_day, reverse=True):
         if key > target_key:
             continue                        # 未来日期不属于「今天往前」
+        if not known_by_day.get(key):
+            continue                        # 字段上线前的日子：不可判定，不数
         checked_days += 1
         if deep_by_day[key] > 0:
             last_deep_day = key

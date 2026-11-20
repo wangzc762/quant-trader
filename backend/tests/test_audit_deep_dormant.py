@@ -178,6 +178,30 @@ class AuditDeepDormantSummarize(unittest.TestCase):
         self.assertEqual(got["checked_days"], 2)
         self.assertIsNone(got["last_deep_day"])
 
+    def test_null_kind_days_are_not_judgeable(self):
+        """`analysis_kind` 上线前的日子不能算「空转」。
+
+        字段是 2026-11-19 才上线的：更早的行全是 NULL。若把它们也算成
+        「有信号、零深析」，就会得出「已连续 61 天 0 次」这种把四个月历史
+        全算进去的读数 —— 那不是「深析没跑」，是「这个字段还不存在」。
+        """
+        rows = [{"stock_code": "600000", "action": "持有",
+                 "reasoning": "分析正常", "created_at": f"{day} 09:31:00"}
+                for day in ("2026-11-10", "2026-11-11", "2026-11-12")]
+        rows.append(_fast("2026-11-18"))          # 只有这天可判定
+        got = m.summarize_deep_dormant(rows, day=DAY)
+        self.assertEqual(got["days"], 1)          # 只数 11-18
+        self.assertEqual(got["checked_days"], 1)
+
+    def test_one_judgeable_row_makes_the_day_count(self):
+        """同一天只要有一条带 ``analysis_kind``，这天就算可判定。"""
+        rows = [{"stock_code": "600000", "action": "持有",
+                 "reasoning": "分析正常", "created_at": "2026-11-18 09:31:00"},
+                _fast("2026-11-18")]
+        got = m.summarize_deep_dormant(rows, day=DAY)
+        self.assertEqual(got["days"], 1)
+        self.assertEqual(got["checked_days"], 1)
+
     def test_day_accepts_date_and_datetime(self):
         rows = [_fast("2026-11-17"), _fast("2026-11-18")]
         for day in (date(2026, 11, 19), datetime(2026, 11, 19, 23, 59, 59),

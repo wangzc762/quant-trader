@@ -256,7 +256,23 @@ class AuditContractDeepDormant(unittest.TestCase):
 
     @classmethod
     def _dormant_rows(cls):
-        """11-12 有 deep，之后 11-13..11-17 只有普通分析行 → 连续空转 5 天。"""
+        """11-12 有 deep，之后 11-13..11-17 只有普通分析行 → 连续空转 5 天。
+
+        每一行都要带 ``analysis_kind``：字段是 2026-11-19 才上线的，
+        全为 ``NULL`` 的日子会被判成「不可判定」而不计入空转
+        （否则会把「字段还不存在」说成「深析没跑」）。
+        """
+        rows = [{"stock_code": "688772", "analysis_kind": "deep",
+                 "created_at": f"{cls.DEEP_DAY} 09:31:00"}]
+        for day in cls.DORMANT_DAYS:
+            row = _healthy_row(day)
+            row["analysis_kind"] = "fast"
+            rows.append(row)
+        return rows
+
+    @classmethod
+    def _null_kind_rows(cls):
+        """``analysis_kind`` 上线前的历史行：整日为 ``NULL`` → 不可判定。"""
         rows = [{"stock_code": "688772", "analysis_kind": "deep",
                  "created_at": f"{cls.DEEP_DAY} 09:31:00"}]
         rows.extend(_healthy_row(day) for day in cls.DORMANT_DAYS)
