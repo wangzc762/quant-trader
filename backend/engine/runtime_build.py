@@ -54,6 +54,15 @@ DEFAULT_TRACKED = (
     "backend/scripts/audit_production.py",
     "backend/scripts/news_quality_report.py",
     "backend/scripts/shadow_benchmark.py",
+    # `backend/research` 与 `backend/scripts` 同病：job_defs 在任务函数体内惰性
+    # import 它（周报、回测、研究存储等），进程不会因为文件变了就重新加载。
+    # 只点名真正被任务 import 的入口，不整目录 —— 整目录会把只被测试引用的
+    # 模块也算进来，那些改了不需要重启。
+    "backend/research/weekly_report.py",
+    "backend/research/backtest.py",
+    "backend/research/resources.py",
+    "backend/research/store.py",
+    "backend/research/strategy_version.py",
     "backend/engine",
 )
 

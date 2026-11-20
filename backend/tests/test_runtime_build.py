@@ -386,5 +386,77 @@ class RuntimeBuildTrackedScriptsTest(unittest.TestCase):
         self.assertNotIn("backend/scripts/", rb.DEFAULT_TRACKED)
 
 
+#: `backend/job_defs.py` 里惰性 import 研究层的写法：
+#:     from backend.research import weekly_report as wr
+#:     from backend.research.backtest import (BacktestConfig, ...)
+#: 与脚本那条规则同构 —— 只认 `from` 形式，括号体可以换行。
+_LAZY_RESEARCH_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+backend\.research(?:\.([A-Za-z_][A-Za-z0-9_]*))?"
+    r"[ \t]+import[ \t]+(\([^)]*\)|[^\n]+)",
+    re.MULTILINE,
+)
+
+
+def _lazy_research_imports(source: str) -> set[str]:
+    """返回源码里所有 ``backend.research`` 惰性 import 的模块名（去重）。
+
+    只收**模块**名：`from backend.research import weekly_report` 收
+    ``weekly_report``；`from backend.research.backtest import X`` 收 ``backtest``；
+    从包里取符号（`from backend.research import __all__` 这类）不会出现，
+    真出现了也只会多报一个不存在的文件，由「文件必须存在」那条用例兜住。
+    """
+    names: set[str] = set()
+    for match in _LAZY_RESEARCH_IMPORT_RE.finditer(source):
+        module = match.group(1)
+        if module:
+            names.add(module)
+            continue
+        body = match.group(2).strip().strip("()")
+        for part in body.split(","):
+            name = re.split(r"\s+as\s+", part.strip())[0].strip()
+            if name and name != "*":
+                names.add(name)
+    return names
+
+
+class RuntimeBuildTrackedResearchTest(unittest.TestCase):
+    """守卫：job_defs 惰性 import 的研究层模块必须逐个进 DEFAULT_TRACKED。
+
+    背景（2026-11-20 实测）：`backend/research/weekly_report.py` 改了、
+    `restart_check` 仍报「无需重启」—— 因为 `DEFAULT_TRACKED` 里既没有
+    `backend/research` 这个目录项，也没有点名该文件。周六 09:00 的周报会继续
+    跑旧代码。与 `backend/scripts` 是同一个坑，只是换了个包。
+    """
+
+    def test_scan_handles_both_import_forms(self):
+        source = (
+            "from backend.research import weekly_report as wr\n"
+            "from backend.research.backtest import (\n"
+            "    BacktestConfig, BacktestEngine)\n"
+            "import backend.research.unused_by_any_job\n"
+        )
+        self.assertEqual(
+            _lazy_research_imports(source), {"weekly_report", "backtest"})
+
+    def test_every_lazily_imported_module_is_tracked(self):
+        modules = _lazy_research_imports(
+            JOB_DEFS_SOURCE.read_text(encoding="utf-8"))
+        self.assertTrue(
+            modules, f"从 {JOB_DEFS_SOURCE} 扫不到任何 backend.research import")
+        missing = sorted(
+            name for name in modules
+            if f"backend/research/{name}.py" not in rb.DEFAULT_TRACKED)
+        self.assertEqual(
+            missing, [],
+            f"job_defs 惰性 import 了但 DEFAULT_TRACKED 没登记：{missing}")
+
+    def test_scanned_modules_exist_on_disk(self):
+        for name in sorted(_lazy_research_imports(
+                JOB_DEFS_SOURCE.read_text(encoding="utf-8"))):
+            path = REPO_ROOT / "backend" / "research" / f"{name}.py"
+            self.assertTrue(path.is_file(), f"job_defs 引用了不存在的模块：{path}")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
