@@ -18111,3 +18111,43 @@ wf_rc=0（段记录），但段结果 error：
 
 原因是「拒写 → 缓存没建起来 → 引擎以为没有数据」。**这是 fail-closed 的正确方向，但错误信息把
 人引向了错误结论**（让人去查日线库，而不是去加 `--bars-offline`）。下一轮把它改成能自解释的报错。
+
+### 第 16 轮 · analyze —— 工具语义与报错信息（2026-11-20 迭代）
+
+上一轮 test 留下两件事，本轮先定位再决定动哪一件。
+
+**1. `snapshot_integrity` 的 rc 语义没有按场景区分**
+
+实测同一份工具在两个集合上都是 rc=3：
+
+- `daily_bars_frozen`（cutoff 2026-11-06）→ 790 份越界 —— **这就是它要抓的东西**；
+- `daily_bars`（cutoff 同上）→ 3,758 份越界 —— 这是**正常的**，线上集合每天都在长。
+
+问题不在读数，在于**同一条命令在两种场景下给出同一个退出码**，一旦有人把它挂进
+日检，线上集合会让它永远红。计划：拿 `bar_store.LIVE_COLLECTION` 比对集合名，
+命中就打印「这是线上集合，本检查只对冻结集合有意义」并返回 0，除非显式 `--force`。
+
+**2. 「拒写」的报错把人引向错误方向**
+
+上一轮实测：冻结集合 + 不加 `--bars-offline` 跑 walk-forward 时，报错是
+
+> universe=645 只，但 K 线缓存为空：prefetch 没有取到数据（检查 bar_store/日线库）
+
+真实原因是拒写导致缓存没建起来。计划：让引擎在检测到「本集合不可写」且缓存为空时，
+把补救动作直接说出来（加 `--bars-offline`，或设 `QUANT_BARS_ALLOW_SNAPSHOT_WRITE=1`）。
+
+**3. 那 790 行怎么办**
+
+`date > 2026-11-06` 的 790 行 / 195 个代码，来源是 11-09 至 11-19 我跑的几批 band
+（写保护上线前）。它们不影响任何「终点 ≤ 11-06」的回测，但会让「终点更晚」的回测
+读到未来数据。计划：先导出到 `data/frozen_overflow_backup.json` 存档，再按精确条件删除，
+然后用 `snapshot_integrity` 复验 `790 → 0`、`rc 3 → 0`。删除前先跑一次计数对比，
+确保删掉的就是那 790 份，不多不少。
+
+**下一相位拆分**
+
+| worker | 文件 | 交付 |
+|---|---|---|
+| `integrity-live-guard` | `backend/scripts/snapshot_integrity.py` + 其测试 | 线上集合默认 rc=0 + 提示行；`--force` 保留旧行为 |
+| `refuse-message` | `backend/engine/backtest.py`（缓存为空那条报错）+ 新建测试 | 报错带上「快照只读，请加 --bars-offline 或 opt-in」 |
+| 我 | 数据清理 + journal/HANDOFF + 容器全量 | 790 行备份并删除，复验 rc=0 |
