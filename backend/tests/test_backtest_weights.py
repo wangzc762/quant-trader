@@ -450,13 +450,30 @@ class ScoreWeightsNamespaceTest(unittest.TestCase):
     """`score_cache.default_namespace(extra=...)` 的向后兼容与隔离。"""
 
     def test_default_namespace_without_extra_is_byte_identical(self) -> None:
-        with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
-                        create=True):
-            base = sc.default_namespace()
-            self.assertEqual(sc.default_namespace(extra=""), base)
-            self.assertEqual(sc.default_namespace(extra="   "), base)
-            self.assertEqual(base.split(":", 1)[1],
-                             f"{sc.weight_signature()}:{sc.bars_mode_token()}")
+        # 指纹段是可选的第四段：这里显式关掉（返回空串）才谈得上「与改造前逐字符
+        # 相同」。真机有数据时它会自动出现，形状见 `test_score_cache_fingerprint`。
+        with mock.patch.object(sc, "data_fingerprint", return_value=""):
+            with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                            create=True):
+                base = sc.default_namespace()
+                self.assertEqual(sc.default_namespace(extra=""), base)
+                self.assertEqual(sc.default_namespace(extra="   "), base)
+                self.assertEqual(base.split(":", 1)[1],
+                                 f"{sc.weight_signature()}:{sc.bars_mode_token()}")
+
+    def test_default_namespace_carries_fingerprint_as_fourth_segment(self) -> None:
+        with mock.patch.object(sc, "data_fingerprint",
+                               return_value="700385-2026-11-06"):
+            with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
+                            create=True):
+                base = sc.default_namespace()
+                self.assertEqual(
+                    base,
+                    "daily_bars_frozen:"
+                    f"{sc.weight_signature()}:{sc.bars_mode_token()}:"
+                    "700385-2026-11-06")
+                tag = "w" + "0" * 12
+                self.assertEqual(sc.default_namespace(extra=tag), f"{base}:{tag}")
 
     def test_extra_is_appended(self) -> None:
         with mock.patch("backend.engine.bar_store.COLL", "daily_bars_frozen",
