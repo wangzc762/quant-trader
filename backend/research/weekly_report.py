@@ -62,6 +62,9 @@ LINE_WIDTH = 100
 # 机会成本块里三个「臂」的顺序与键名（引擎 `summarize` 的口径）。
 HOLDING_COST_ARMS = ("affordable", "top", "index")
 
+# 机会成本的行情取数集合：周报讲「本周」，必须用线上库（快照落后一到两周）。
+LIVE_BARS_COLLECTION = "daily_bars"
+
 
 def _section_heading(title: str) -> str:
     """``title`` → ``## N. title``；编号取自 ``SECTION_TITLES`` 里的位置。"""
@@ -345,10 +348,17 @@ def _make_series_for():
     ``analysis_value.pool_returns`` 同口径）。仓库里已经有这个适配器
     ``analysis_value._pool_series``（``pool_means_for`` 用的就是它），直接复用，
     避免两套「日期 / 价格归一」逻辑漂移。
+
+    注意取数集合：``make_series_for()`` 默认读**冻结快照**
+    ``daily_bars_frozen``（回测口径），而周报讲的是「本周」，快照通常比线上
+    晚一到两周 —— 用快照会让最近两周的候选全都查不到前向价格，整节只剩指数。
+    所以这里显式指定线上集合 ``daily_bars``。
     """
     try:
         from backend.scripts import analysis_value
-        return analysis_value._pool_series(analysis_value.make_series_for())
+        return analysis_value._pool_series(
+            analysis_value.make_series_for(collection=LIVE_BARS_COLLECTION)
+        )
     except Exception as e:  # noqa: BLE001 - 行情库缺席 → 整节省略
         logger.warning("初始化行情取数器失败: %s", e)
         return None

@@ -602,5 +602,39 @@ class WeeklyHoldCostPickTest(WeeklyHoldCostFixture):
         self.assertIn("现金 0.00%", section)
 
 
+class WeeklyHoldCostLiveCollectionTest(unittest.TestCase):
+    """机会成本必须读线上库 `daily_bars`，不能读冻结快照。"""
+
+    def test_make_series_for_uses_live_collection(self):
+        from unittest import mock
+
+        from backend.research import weekly_report
+        from backend.scripts import analysis_value
+
+        seen = {}
+
+        def fake_make(collection=None):
+            seen["collection"] = collection
+            return lambda code: {}
+
+        with mock.patch.object(analysis_value, "make_series_for", fake_make):
+            weekly_report._make_series_for()
+
+        self.assertEqual(seen.get("collection"), weekly_report.LIVE_BARS_COLLECTION)
+        self.assertEqual(weekly_report.LIVE_BARS_COLLECTION, "daily_bars")
+
+    def test_adapter_failure_is_swallowed(self):
+        from unittest import mock
+
+        from backend.research import weekly_report
+        from backend.scripts import analysis_value
+
+        with mock.patch.object(
+            analysis_value, "make_series_for", side_effect=RuntimeError("boom")
+        ):
+            self.assertIsNone(weekly_report._make_series_for())
+
+
+
 if __name__ == "__main__":
     unittest.main()
