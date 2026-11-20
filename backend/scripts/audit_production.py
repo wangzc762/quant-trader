@@ -37,7 +37,7 @@
 - **看得见「深析连着多天空转」**：配置开了、代码上了，但深析路径一次没被走到
   时，前面那行永远是空的 —— 报表读起来像「没什么可深析」，实际是「深析没跑」。
   这里按台账里**出现过**的日子倒着数连续空转天数，攒够
-  :data:`DEEP_DORMANT_MIN_DAYS` 天就在末尾补一行（``深析：已连续 N 天 0 次
+  :data:`DEEP_DORMANT_MIN_DAYS` 天就在末尾补一行（``深析空转：已连续 N 天 0 次
   （跳过闸门：无可执行候选）``，见 :func:`summarize_deep_dormant`）。没跑批的
   日子（周末/节假日/停更）既不打断也不计数 —— 深析是「跟着批次走」的路径，
   空档不该算成空转。
@@ -1729,8 +1729,8 @@ def deep_dormant_line(report: dict) -> str:
     当天的 ``report["funnel"]``，不重新读台账 —— 文本报表与 ``--json`` 因此
     天然同源。渲染口径::
 
-        深析：已连续 24 天 0 次（跳过闸门：无可执行候选）
-        深析：已连续 5 天 0 次（无深析行）
+        深析空转：已连续 24 天 0 次（跳过闸门：无可执行候选）
+        深析空转：已连续 5 天 0 次（无深析行）
 
     归因只看**当天**的漏斗：候选全被风控拦下（``rejected > 0`` 且
     ``passed == 0``）→ 深析名额本来就会被整批跳过，写「跳过闸门」；否则说明
@@ -1754,7 +1754,7 @@ def deep_dormant_line(report: dict) -> str:
         reason = "跳过闸门：无可执行候选"
     else:
         reason = "无深析行"
-    return _clip_line(f"深析：已连续 {days} 天 0 次（{reason}）")
+    return _clip_line(f"深析空转：已连续 {days} 天 0 次（{reason}）")
 
 
 def _fmt_signed(value: Any, digits: int = 2) -> str:
@@ -1842,7 +1842,7 @@ def format_report(report: dict) -> str:
     映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
     在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
     再补一行「深析」；``report["deep_dormant"]`` 的 ``days`` 到了门槛时补最后
-    一行「深析空转」（``深析：已连续 N 天 0 次（…）``）。这几项缺失 / None /
+    一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）。这几项缺失 / None /
     类型不对 / 没到门槛时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。

@@ -309,7 +309,7 @@ class AuditContractDeepDormant(unittest.TestCase):
 
     def test_format_report_puts_the_line_last(self):
         text = m.format_report(_build(signal_rows=self._dormant_rows()))
-        self.assertTrue(text.endswith("\n深析：已连续 5 天 0 次（无深析行）"))
+        self.assertTrue(text.endswith("\n深析空转：已连续 5 天 0 次（无深析行）"))
 
     def test_docstring_mentions_deep_dormant_last(self):
         doc = m.build_report.__doc__ or ""

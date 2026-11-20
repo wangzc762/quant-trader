@@ -12,7 +12,7 @@
    计数；
 2. 键位：``deep_dormant`` 只在 ``days >= DEEP_DORMANT_MIN_DAYS`` 时追加，位置在
    ``deep_slot`` 之后（最末尾）—— 没到门槛就一个键都不加，既有夹具逐字节不变；
-3. 渲染：``深析：已连续 N 天 0 次（理由）``，理由按当天漏斗归因（候选全被拦下
+3. 渲染：``深析空转：已连续 N 天 0 次（理由）``，理由按当天漏斗归因（候选全被拦下
    才算「跳过闸门」），整行 <=100。
 
 全部在进程内跑：假信号行是手写 dict，不连库、不读写真实文件；需要「缺省今天」
@@ -243,7 +243,7 @@ class AuditDeepDormantLine(unittest.TestCase):
 
     def test_threshold_renders(self):
         line = m.deep_dormant_line({"deep_dormant": _dormant_block(3)})
-        self.assertEqual(line, "深析：已连续 3 天 0 次（无深析行）")
+        self.assertEqual(line, "深析空转：已连续 3 天 0 次（无深析行）")
 
     def test_reason_is_the_gate_when_funnel_blocks_everything(self):
         for funnel in ({"passed": 0, "rejected": 4},
@@ -254,7 +254,7 @@ class AuditDeepDormantLine(unittest.TestCase):
                     "funnel": funnel,
                 })
                 self.assertEqual(
-                    line, "深析：已连续 24 天 0 次（跳过闸门：无可执行候选）")
+                    line, "深析空转：已连续 24 天 0 次（跳过闸门：无可执行候选）")
 
     def test_reason_is_plain_without_a_fully_blocked_funnel(self):
         funnels = [
@@ -268,13 +268,13 @@ class AuditDeepDormantLine(unittest.TestCase):
                 self.assertEqual(
                     m.deep_dormant_line({"deep_dormant": _dormant_block(5),
                                          "funnel": funnel}),
-                    "深析：已连续 5 天 0 次（无深析行）")
+                    "深析空转：已连续 5 天 0 次（无深析行）")
         # funnel 缺失 / 类型不对：退回「无深析行」，不猜一个具体的闸门原因。
         for report in ({"deep_dormant": _dormant_block(5)},
                        {"deep_dormant": _dormant_block(5), "funnel": None}):
             with self.subTest(report=report):
                 self.assertEqual(m.deep_dormant_line(report),
-                                 "深析：已连续 5 天 0 次（无深析行）")
+                                 "深析空转：已连续 5 天 0 次（无深析行）")
 
     def test_line_width_fits(self):
         for days in (3, 24, 365):
@@ -347,21 +347,21 @@ class AuditDeepDormantFormat(unittest.TestCase):
     def test_dormant_line_is_last(self):
         report = _build(signal_rows=_dormant_rows())
         lines = [line for line in m.format_report(report).split("\n") if line.strip()]
-        self.assertEqual(lines[-1], "深析：已连续 5 天 0 次（无深析行）")
+        self.assertEqual(lines[-1], "深析空转：已连续 5 天 0 次（无深析行）")
 
     def test_dormant_line_follows_the_deep_slot_line(self):
         report = dict(_build(signal_rows=_dormant_rows()),
                       deep_slot={"day": DAY, "count": 1, "codes": ["688772"],
                                  "strategy": None, "strategy_known": False})
         lines = [line for line in m.format_report(report).split("\n") if line.strip()]
-        self.assertEqual(lines[-1], "深析：已连续 5 天 0 次（无深析行）")
+        self.assertEqual(lines[-1], "深析空转：已连续 5 天 0 次（无深析行）")
         self.assertEqual(lines[-2], "深析：今日 1 只（688772）")
 
     def test_reason_uses_the_funnel(self):
         report = dict(_build(signal_rows=_dormant_rows()),
                       funnel={"passed": 0, "rejected": 4})
         lines = [line for line in m.format_report(report).split("\n") if line.strip()]
-        self.assertEqual(lines[-1], "深析：已连续 5 天 0 次（跳过闸门：无可执行候选）")
+        self.assertEqual(lines[-1], "深析空转：已连续 5 天 0 次（跳过闸门：无可执行候选）")
 
     def test_no_line_below_threshold(self):
         base = m.format_report(_build())
