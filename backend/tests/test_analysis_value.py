@@ -1398,7 +1398,7 @@ def _source_market():
 
 
 class AnalysisValueSourceTest(unittest.TestCase):
-    """``--by-source``：来源归一、整表口径、分组与报告块。"""
+    """``--by-source``：来源归一、逐行口径、分组与报告块。"""
 
     def test_normalise_source_value_matrix(self):
         self.assertEqual(av.normalise_source_value("model"), "model")
@@ -1411,7 +1411,7 @@ class AnalysisValueSourceTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(av.normalise_source_value(value))
 
-    def test_normalise_source_auto_detects_missing_column(self):
+    def test_normalise_source_auto_infers_per_row(self):
         # 行里没有 decision_source 字段（老库）→ 推断，组名带 (推断)。
         self.assertEqual(
             av.normalise_source({"reasoning": "［自动升级］ 规则命中"}),
@@ -1421,11 +1421,36 @@ class AnalysisValueSourceTest(unittest.TestCase):
             av.normalise_source({"reasoning": "评分不足"}), "model(推断)"
         )
         self.assertEqual(av.normalise_source({}), "model(推断)")
-        # 有字段但值是 NULL / 空串 → 列口径，记 unknown（不是推断）。
+        # 逐行口径：字段在、但这一行「没写」（NULL / 空串 / 纯空白）同样回退
+        # 推断 —— 历史行永远不会有真实值，不能因为字段存在就记 unknown。
         self.assertEqual(
-            av.normalise_source({"decision_source": None}), "unknown"
+            av.normalise_source({"decision_source": None}), "model(推断)"
         )
-        self.assertEqual(av.normalise_source({"decision_source": ""}), "unknown")
+        self.assertEqual(
+            av.normalise_source({"decision_source": ""}), "model(推断)"
+        )
+        self.assertEqual(
+            av.normalise_source({"decision_source": "   "}), "model(推断)"
+        )
+        self.assertEqual(
+            av.normalise_source(
+                {"decision_source": None, "reasoning": "［自动升级］"}
+            ),
+            "rule_upgrade(推断)",
+        )
+        # 「列里写了但看不懂」≠「没写」：非空认不出的值记 unknown，不推断。
+        self.assertEqual(
+            av.normalise_source(
+                {"decision_source": "unknown", "reasoning": "［自动升级］"}
+            ),
+            "unknown",
+        )
+        self.assertEqual(
+            av.normalise_source(
+                {"decision_source": "加仓", "reasoning": "［自动升级］"}
+            ),
+            "unknown",
+        )
         self.assertEqual(
             av.normalise_source({"decision_source": " model "}), "model"
         )
@@ -1467,15 +1492,29 @@ class AnalysisValueSourceTest(unittest.TestCase):
         self.assertEqual(av.normalise_source(row, infer=True), "model(推断)")
 
     def test_source_is_inferred_truth_table(self):
-        self.assertTrue(av.source_is_inferred([]))
+        # 逐行语义：是否存在任何一行「只能靠推断」。空表没有这样的行。
+        self.assertFalse(av.source_is_inferred([]))
         self.assertTrue(av.source_is_inferred([{"reasoning": "x"}]))
         self.assertTrue(av.source_is_inferred([{"decision_source": None}]))
         self.assertTrue(av.source_is_inferred([{"decision_source": ""}]))
-        self.assertTrue(av.source_is_inferred([{"decision_source": "unknown"}]))
+        self.assertTrue(av.source_is_inferred([{"decision_source": "   "}]))
         self.assertFalse(av.source_is_inferred([{"decision_source": "model"}]))
+        # 非空但认不出的值属于「写了但看不懂」，不是「没有写」，不算需要推断。
         self.assertFalse(
+            av.source_is_inferred([{"decision_source": "unknown"}])
+        )
+        self.assertFalse(
+            av.source_is_inferred([{"decision_source": "加仓"}])
+        )
+        # 混表：只要有一行只能推断就是 True（旧的整表口径在这里给 False）。
+        self.assertTrue(
             av.source_is_inferred(
                 [{"decision_source": None}, {"decision_source": "rule_floor"}]
+            )
+        )
+        self.assertTrue(
+            av.source_is_inferred(
+                [{"decision_source": "model"}, {"reasoning": "x"}]
             )
         )
 
@@ -1488,11 +1527,38 @@ class AnalysisValueSourceTest(unittest.TestCase):
             {"decision_source": "MODEL"},
         ]
         groups = av.source_groups(rows)
+        # 逐行口径：NULL 行回退推断（没有 reasoning → model(推断)），不再是
+        # unknown；列口径组与推断组按 SOURCE_ORDER 的固定顺序并存。
         self.assertEqual(
             [name for name, _ in groups],
-            ["model", "rule_upgrade", "rule_floor", "unknown"],
+            ["model", "rule_upgrade", "rule_floor", "model(推断)"],
         )
         self.assertEqual([len(items) for _, items in groups], [2, 1, 1, 1])
+        self.assertEqual(sum(len(items) for _, items in groups), len(rows))
+
+    def test_source_groups_mixed_column_and_inferred_rows(self):
+        """一行真实列值不再把同表的历史 NULL 行钉成 unknown。
+
+        这正是本轮要修的口径：字段开始写入那天，既往行不能集体作废。
+        """
+        rows = [
+            {"decision_source": "model", "reasoning": "［自动升级］"},
+            {"decision_source": None, "reasoning": "［自动升级］ 规则命中"},
+            {"decision_source": None, "reasoning": "评分不足"},
+            {"reasoning": "［自动升级］ 老库没这列"},
+            {"decision_source": "加仓", "reasoning": "［自动升级］"},
+        ]
+        groups = av.source_groups(rows)
+        self.assertEqual(
+            [name for name, _ in groups],
+            [
+                "model",
+                "rule_upgrade(推断)",
+                "model(推断)",
+                "unknown",
+            ],
+        )
+        self.assertEqual([len(items) for _, items in groups], [1, 2, 1, 1])
         self.assertEqual(sum(len(items) for _, items in groups), len(rows))
 
     def test_source_groups_inferred_when_column_missing(self):
@@ -1559,8 +1625,16 @@ class AnalysisValueSourceTest(unittest.TestCase):
         self.assertTrue(report["inferred"])
         self.assertEqual([bucket["n"] for bucket in report["buckets"]], [1, 1])
         self.assertEqual(report["note"], av.SOURCE_NOTE)
-        # 整表只有一行 unknown 时不算推断。
+        # 逐行语义：只要有一组是推断出来的就算 inferred（旧实现要求整表都推断）。
+        report = av.source_report(
+            [{"source": "model"}, {"source": "model(推断)"}], {}, (), False
+        )
+        self.assertTrue(report["inferred"])
+        # 整表只有一行 unknown（认不出）时不算推断。
         report = av.source_report([{"source": "unknown"}], {}, (), False)
+        self.assertFalse(report["inferred"])
+        # 空块也没有推断行。
+        report = av.source_report([], {}, (), False)
         self.assertFalse(report["inferred"])
 
     def test_analyse_by_source_counts_sum_to_rows(self):
@@ -1571,14 +1645,15 @@ class AnalysisValueSourceTest(unittest.TestCase):
                 "2026-01-05", "B", "卖出", 0.4, source="rule_upgrade"
             ),
             _source_record("2026-01-06", "A", "买入", 0.7, source=None),
-            # 列口径下 NULL 行即使 reasoning 带升级标记也不推断。
+            # 逐行口径：这一行读不到列值，reasoning 的升级标记要采纳；它不再
+            # 因为同表别的新行有真实值而被钉成 unknown。
             _source_record(
                 "2026-01-06",
                 "B",
                 "卖出",
                 0.6,
                 source="",
-                reasoning="［自动升级］ 不该被采纳",
+                reasoning="［自动升级］ 该被采纳",
             ),
         ]
         payload = av.analyse(
@@ -1588,11 +1663,11 @@ class AnalysisValueSourceTest(unittest.TestCase):
         buckets = payload["sources"]["buckets"]
         self.assertEqual(
             [bucket["source"] for bucket in buckets],
-            ["model", "rule_upgrade", "unknown"],
+            ["model", "rule_upgrade", "rule_upgrade(推断)", "model(推断)"],
         )
-        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 2])
+        self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 1, 1])
         self.assertEqual(sum(bucket["n"] for bucket in buckets), payload["rows"])
-        self.assertFalse(payload["sources"]["inferred"])
+        self.assertTrue(payload["sources"]["inferred"])
 
     def test_analyse_by_source_off_by_default(self):
         _, _, series_for = _source_market()
@@ -1718,20 +1793,19 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
         self.assertTrue(out.startswith(baseline))
         extra = out[len(baseline):].splitlines()
         self.assertEqual(extra[0], "")
-        self.assertEqual(
-            extra[1],
-            "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning 推断）",
-        )
+        self.assertEqual(extra[1], (
+            "按结论来源分组（decision_source；缺列/NULL/空串时按 reasoning 推断）"
+        ))
         self.assertEqual(extra[2], av.SOURCE_NOTE)
         self.assertEqual(
-            extra[3], "来源行数：model=1  rule_upgrade=1  unknown=1（合计 3）"
+            extra[3], "来源行数：model=1  rule_upgrade=1  model(推断)=1（合计 3）"
         )
         self.assertEqual(
             extra[4:],
             [
                 "model  观测 1 条（组内 1 行）  1 日 +10.00% 胜率 100.0%",
                 "rule_upgrade  观测 1 条（组内 1 行）  1 日 -5.00% 胜率 0.0%",
-                "unknown  观测 1 条（组内 1 行）  1 日 +9.09% 胜率 100.0%",
+                "model(推断)  观测 1 条（组内 1 行）  1 日 +9.09% 胜率 100.0%",
             ],
         )
         for line in out.splitlines():
@@ -1788,12 +1862,12 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
             )
         self.assertEqual(
             [bucket["source"] for bucket in sources["buckets"]],
-            ["model", "rule_upgrade", "unknown"],
+            ["model", "rule_upgrade", "model(推断)"],
         )
         self.assertEqual(
             sum(bucket["n"] for bucket in sources["buckets"]), payload["rows"]
         )
-        self.assertFalse(sources["inferred"])
+        self.assertTrue(sources["inferred"])
 
     def test_source_counts_include_rows_without_bars(self):
         _, _, series_for = _source_market()
@@ -1872,9 +1946,11 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
                 "来源行数：rule_upgrade(推断)=1  model(推断)=2（合计 3）",
                 out,
             )
-            self.assertNotIn("unknown", out)
+            # 逐行口径下所有行都回退推断，不该出现 unknown 组；note 文案里
+            # 的「认不出记 unknown」不算组。
+            self.assertNotIn("unknown=", out)
 
-    def test_cli_with_decision_source_column_groups_by_column(self):
+    def test_cli_with_decision_source_column_groups_per_row(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "sources.db"
             conn = sqlite3.connect(path)
@@ -1913,7 +1989,7 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
                         "real",
                         "2026-01-06 09:00:00",
                         None,
-                        "［自动升级］ 列表里没它，不推断",
+                        "［自动升级］ 逐行回退推断",
                     ),
                 ],
             )
@@ -1922,10 +1998,11 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
 
             loaded = av.load_signals(db_path=path)
             self.assertEqual(len(loaded), 3)
-            self.assertFalse(av.source_is_inferred(loaded))
+            # 逐行口径：这一行 NULL 要推断，所以表级标志为 True。
+            self.assertTrue(av.source_is_inferred(loaded))
             self.assertEqual(
                 [av.normalise_source(row) for row in loaded],
-                ["model", "rule_upgrade", "unknown"],
+                ["model", "rule_upgrade", "rule_upgrade(推断)"],
             )
             _, _, series_for = _source_market()
             code, out, err = _run(
@@ -1938,10 +2015,10 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
             buckets = payload["sources"]["buckets"]
             self.assertEqual(
                 [bucket["source"] for bucket in buckets],
-                ["model", "rule_upgrade", "unknown"],
+                ["model", "rule_upgrade", "rule_upgrade(推断)"],
             )
             self.assertEqual([bucket["n"] for bucket in buckets], [1, 1, 1])
-            self.assertFalse(payload["sources"]["inferred"])
+            self.assertTrue(payload["sources"]["inferred"])
 
     def test_all_null_column_falls_back_to_reasoning(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1982,7 +2059,8 @@ class AnalysisValueSourceCliTest(unittest.TestCase):
             conn.close()
 
             loaded = av.load_signals(db_path=path)
-            # 整列 NULL → 整表回退推断（单行看字段在不在会误判成 unknown）。
+            # 逐行口径下整列 NULL 也是每行回退推断；这里三行都没写列值，结果与
+            # 旧的整表回退一致（单行看字段在不在会误判成 unknown）。
             self.assertTrue(av.source_is_inferred(loaded))
             self.assertEqual(
                 [name for name, _ in av.source_groups(loaded)],
@@ -2551,7 +2629,7 @@ class AnalysisValueScoreCliTest(unittest.TestCase):
                 out,
             )
             self.assertIn("分数 无可用值", out)
-            self.assertIn("unknown  " + av.SOURCE_SMALL_TEXT, out)
+            self.assertIn("model(推断)  " + av.SOURCE_SMALL_TEXT, out)
 
     def test_cli_without_candidate_score_column_keeps_old_output(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -3121,6 +3199,28 @@ class AnalysisValueRawActionCliTest(unittest.TestCase):
 
 _BASELINE_REV = "6990de4"
 
+# 本轮把 --by-source 从整表口径改成逐行口径，标题和 note 文案随之重写。旧模块
+# 对照测试要抹掉这两处**有意**的文案差异，其余输出（分组 / 键序 / 行数 / 收益）
+# 仍逐字节对比 —— 不能因为改文案就把整块对照删掉或放宽。
+_SOURCE_TITLE_LEGACY = (
+    "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning 推断）"
+)
+_SOURCE_NOTE_LEGACY = (
+    "缺列或整列 NULL 时按 reasoning 推断；只认［自动升级］，其余一律 "
+    "model(推断)，不猜 rule_floor。"
+)
+_SOURCE_TITLE_CURRENT = (
+    "按结论来源分组（decision_source；缺列/NULL/空串时按 reasoning 推断）"
+)
+
+
+def _align_source_wording(capture):
+    """对照测试用：把 ``--by-source`` 有意改写的标题 / note 还原成旧文案。"""
+    code, out, err = capture
+    out = out.replace(av.SOURCE_NOTE, _SOURCE_NOTE_LEGACY)
+    out = out.replace(_SOURCE_TITLE_CURRENT, _SOURCE_TITLE_LEGACY)
+    return code, out, err
+
 # 对照测试载入的旧模块临时目录：留在进程里、由 atexit 统一清理，避免模块被回收
 # 时抛出的 ResourceWarning 污染其它用例对 stderr 的断言。
 _REV_TEMPDIRS: list = []
@@ -3243,8 +3343,12 @@ class AnalysisValueRawActionCompatTest(unittest.TestCase):
             ["--horizons", "1", "--by-kind", "--stability"],
         ):
             with self.subTest(argv=argv):
-                old = self._capture(self.old, argv, signals, series_for)
-                new = self._capture(av, argv, signals, series_for)
+                old = _align_source_wording(
+                    self._capture(self.old, argv, signals, series_for)
+                )
+                new = _align_source_wording(
+                    self._capture(av, argv, signals, series_for)
+                )
                 self.assertEqual(
                     _strip_score_ic(old), _strip_score_ic(new)
                 )
@@ -3726,7 +3830,7 @@ class AnalysisValueRegimeCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         lines = out.splitlines()
         source_title = (
-            "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning "
+            "按结论来源分组（decision_source；缺列/NULL/空串时按 reasoning "
             "推断）"
         )
         raw_title = (
@@ -3843,8 +3947,12 @@ class AnalysisValueRegimeCompatTest(unittest.TestCase):
             ["--horizons", "1", "--since", "2026-01-06", "--by-source"],
         ):
             with self.subTest(argv=argv):
-                old = self._capture(self.old, argv, signals, series_for)
-                new = self._capture(av, argv, signals, series_for)
+                old = _align_source_wording(
+                    self._capture(self.old, argv, signals, series_for)
+                )
+                new = _align_source_wording(
+                    self._capture(av, argv, signals, series_for)
+                )
                 self.assertEqual(
                     _strip_score_ic(old), _strip_score_ic(new)
                 )
@@ -4421,8 +4529,12 @@ class AnalysisValueRiskCompatTest(unittest.TestCase):
             ["--horizons", "5", "--action", "卖出"],
         ):
             with self.subTest(argv=argv):
-                old = self._capture(self.old, argv, signals, series_for)
-                new = self._capture(av, argv, signals, series_for)
+                old = _align_source_wording(
+                    self._capture(self.old, argv, signals, series_for)
+                )
+                new = _align_source_wording(
+                    self._capture(av, argv, signals, series_for)
+                )
                 self.assertEqual(
                     _strip_score_ic(old), _strip_score_ic(new)
                 )
@@ -5311,8 +5423,12 @@ class AnalysisValueContextCliTest(unittest.TestCase):
             ],
         ):
             with self.subTest(argv=argv):
-                old = self._capture(self.baseline, argv, signals)
-                new = self._capture(av, argv, signals)
+                old = _align_source_wording(
+                    self._capture(self.baseline, argv, signals)
+                )
+                new = _align_source_wording(
+                    self._capture(av, argv, signals)
+                )
                 # rc / stdout / stderr 三个都比；3691c70 已含分数 IC，无需剥离。
                 self.assertEqual(new, old)
 
@@ -5832,8 +5948,10 @@ class AnalysisValueCompositionBaselineTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(
-                    self._capture(av, argv, signals),
-                    self._capture(self.head, argv, signals),
+                    _align_source_wording(self._capture(av, argv, signals)),
+                    _align_source_wording(
+                        self._capture(self.head, argv, signals)
+                    ),
                 )
 
     def test_one_arm_by_context_matches_head_byte_for_byte(self):
@@ -5850,8 +5968,10 @@ class AnalysisValueCompositionBaselineTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(
-                    self._capture(av, argv, signals),
-                    self._capture(self.head, argv, signals),
+                    _align_source_wording(self._capture(av, argv, signals)),
+                    _align_source_wording(
+                        self._capture(self.head, argv, signals)
+                    ),
                 )
 
     def test_two_arms_text_is_head_output_plus_composition(self):
@@ -6262,8 +6382,13 @@ class AnalysisValueFailureCliTest(unittest.TestCase):
             ["--horizons", "1", "--by-context"],
         ):
             with self.subTest(argv=argv):
-                new = self._capture(argv + ["--include-failures"], signals)
-                self.assertEqual(new, self._capture(argv, signals, old))
+                new = _align_source_wording(
+                    self._capture(argv + ["--include-failures"], signals)
+                )
+                self.assertEqual(
+                    new,
+                    _align_source_wording(self._capture(argv, signals, old)),
+                )
                 self.assertEqual(new[0], 0)
         # 对照不是自欺：这两种口径下默认输出确实和旧版不同（错了 2 行 /
         # 多一个 failures 键）；--action 卖出 那一档两条失败行本来就会被动作
@@ -7333,8 +7458,8 @@ class AnalysisValuePoolBenchCompatTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(
-                    self._capture(av, argv),
-                    self._capture(self.old, argv),
+                    _align_source_wording(self._capture(av, argv)),
+                    _align_source_wording(self._capture(self.old, argv)),
                 )
 
     def test_explicit_index_flag_matches_old_default(self):

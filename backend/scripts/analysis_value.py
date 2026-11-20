@@ -59,15 +59,19 @@ K 线默认读 **冻结快照** ``daily_bars_frozen``（42.2 用的就是它；�
 按结论来源分组（``--by-source``，默认关闭）：
 
 * 来源优先读 ``signals.decision_source`` 列（``model`` / ``rule_upgrade`` /
-  ``rule_floor``，NULL / 空串 / 认不出的值记 ``unknown``）。该列**不存在**、
-  或整列都是 NULL / 空串（刚补列、历史行还没回填）时，整表回退到
-  ``reasoning`` 文本推断：含 ``［自动升级］``（中文全角方括号）记
+  ``rule_floor``）。**逐行**判断：这一行**没写**（缺列 / NULL / 空串或纯空白）
+  才回退到 ``reasoning`` 文本推断：含 ``［自动升级］``（中文全角方括号）记
   ``rule_upgrade(推断)``，其余一律 ``model(推断)``。``［自动降级］`` /
   ``评分不足`` 这类降级文案**不猜** ``rule_floor`` —— 降级不止一种来源，
   猜错比留白更糟；组名带 ``(推断)`` 就是让人一眼看出这组不是列里读出来的。
-* 整表只走一种口径：只要有一行给出可识别的列值就按列分组（同表的 NULL 行
-  记 ``unknown``，不再猜），否则全部按推断。所以不会混着 ``rule_upgrade``
-  和 ``rule_upgrade(推断)`` 两组。
+  列里写了**非空但认不出**的值（如 ``加仓``、``manual``、字面量 ``unknown``）
+  记 ``unknown``，同样不回退推断 ——「写了但看不懂」和「没有写」是两回事，
+  混在一起会掩盖数据问题。
+* 为什么逐行而不是整表：历史行永远不会有真实的 ``decision_source``（不回填，
+  没有依据）。整表口径下，只要新行开始写这一列，同表的 NULL 行就集体记
+  ``unknown`` —— 等于「字段开始写入的那天，既往数据全部作废」，且不可逆。
+  逐行口径下新旧行各按各的来，列口径组、``(推断)`` 组和 ``unknown`` 组可以
+  同时出现。
 * 每组 ``n`` 是**信号行数**（不看 K 线），各组之和恒等于 ``rows``；文本块
   放在 ``--by-kind`` / ``--stability`` 之后，每行形如
   ``model  12 条 5 日 +1.02% 胜率 33.3%``（条 = 该 horizon 的有效观测数）。
@@ -428,10 +432,11 @@ STABILITY_KEYS = ("overall", "by_kind")
 STABILITY_STAT_KEYS = ("signals", "sequences", "flips", "runs", "mean_run")
 STABILITY_KIND_KEYS = ("kind",) + STABILITY_STAT_KEYS
 
-# --by-source：来源组名。列口径只认 model / rule_upgrade / rule_floor；缺列或
-# 整列全 NULL 时回退到 reasoning 推断，且只敢认「自动升级」——降级文案（
-# ［自动降级］/评分不足…）来源不止一种，不猜 rule_floor。空组的顺序也固定，
-# 便于跨机器 diff；推断组名带 (推断) 后缀，绝不会和列口径的组混在一起。
+# --by-source：来源组名。列口径只认 model / rule_upgrade / rule_floor；每行
+# 逐行判断：缺列 / NULL / 空串或纯空白时回退到 reasoning 推断，且只敢认「自动
+# 升级」——降级文案（［自动降级］/评分不足…）来源不止一种，不猜 rule_floor；
+# 非空但认不出的列值记 unknown，不回退推断。空组的顺序也固定，便于跨机器
+# diff；推断组名带 (推断) 后缀，绝不会和列口径的组混在一起（同一张表可并存）。
 SOURCE_MODEL = "model"
 SOURCE_RULE_UPGRADE = "rule_upgrade"
 SOURCE_RULE_FLOOR = "rule_floor"
@@ -451,8 +456,8 @@ SOURCE_ORDER = (
 )
 SOURCE_INFERRED_GROUPS = (SOURCE_INFERRED_UPGRADE, SOURCE_INFERRED_MODEL)
 SOURCE_NOTE = (
-    "缺列或整列 NULL 时按 reasoning 推断；只认［自动升级］，其余一律 "
-    "model(推断)，不猜 rule_floor。"
+    "缺列或该行 NULL/空串时按 reasoning 推断；只认［自动升级］，其余 "
+    "model(推断)，认不出记 unknown。"
 )
 SOURCES_KEYS = ("buckets", "inferred", "note")
 SOURCE_KEYS = ("source", "n", "horizons")
@@ -831,43 +836,86 @@ def source_value(row) -> str | None:
     """行里 ``decision_source`` 的归一值；**缺这个字段** / 值为 NULL /
     认不出 → ``None``。
 
-    注意「缺字段」和「字段为 NULL」在这里都返回 ``None``，区别只在
-    ``normalise_source`` 的自动口径里用：缺字段才回退推断。
+    注意「缺字段」「字段为 NULL」和「写了但认不出」在这里都返回 ``None``：
+    前两种算「这一行没写」，由 ``source_needs_inference`` 判成该推断；最后一
+    种算「写了但看不懂」，记 ``unknown``，不回退推断。
     """
     if not isinstance(row, Mapping) or "decision_source" not in row:
         return None
     return normalise_source_value(row.get("decision_source"))
 
 
-def source_is_inferred(rows) -> bool:
-    """整表是否只能靠推断：没有任何一行给出可识别的 ``decision_source``。
+def source_needs_inference(row) -> bool:
+    """这一行的结论来源是否只能靠 ``reasoning`` 推断（逐行判据）。
 
-    * 表里没有这一列（历史库）→ ``True``；
-    * 有列但整列是 NULL / 空串（刚补列、历史行没回填）→ ``True``；
-    * 只要有一行是 ``model`` / ``rule_upgrade`` / ``rule_floor`` → ``False``，
-      此时 NULL 行记 ``unknown``，不再拿 reasoning 猜 —— 同一张表里「列里读的」
-      和「推断的」混着放，比多一个 ``unknown`` 更容易误读。
+    与 ``raw_action_is_inferred`` 同一口径 —— 「列里没写」才推断：
+
+    * 字段整个不存在（老库没补列）→ ``True``；
+    * 值为 NULL → ``True``；
+    * 值为空串 / 纯空白串 → ``True``；
+    * 列里有非空值（哪怕是 ``加仓`` / ``manual`` / 字面量 ``unknown`` 这类
+      认不出的值）→ ``False``：这是「写了但看不懂」，走列口径记 ``unknown``，
+      绝不拿 ``reasoning`` 猜 —— 否则数据看着填满了，其实是猜的，更难发现；
+    * 非 Mapping 的行 → ``True``（与 ``raw_action_is_inferred`` 一致；实际
+      分组时这类行仍记 ``unknown``）。
+
+    只用来决定「这一行要不要推断」；真实列值是否可识别仍由 ``source_value``
+    判断。
+    """
+    if not isinstance(row, Mapping):
+        return True
+    if "decision_source" not in row:
+        return True
+    value = row.get("decision_source")
+    if value is None:
+        return True
+    if isinstance(value, str) and not value.strip():
+        return True
+    return False
+
+
+def source_is_inferred(rows) -> bool:
+    """表里是否**存在任何一行**只能靠推断（逐行口径，混表时为 ``True``）。
+
+    与 ``normalise_source`` 的自动判断共用 ``source_needs_inference``：每行
+    独立判定，所以这个函数回答的是「有没有需要推断的行」，不再是「整张表是否
+    只能靠推断」。
+
+    * 空表 → ``False``（没有任何一行需要推断）；
+    * 全是有可识别列值的行 → ``False``；
+    * 只要混进一行缺列 / NULL / 空串（历史行、刚补列的行）→ ``True``；
+    * 非空但认不出的列值**不算**需要推断（那是「写了但看不懂」，记
+      ``unknown``），所以 ``[{"decision_source": "unknown"}]`` → ``False``。
+
+    ``source_groups`` / ``analyse`` 早已改成逐行分组，列口径组和 ``(推断)``
+    组可以同时出现；保留这个表级布尔值，是给「本报告有行是按 reasoning 推断
+    的」这类提示语用。
     """
     items = list(rows)
-    return not any(source_value(row) is not None for row in items)
+    return any(source_needs_inference(row) for row in items)
 
 
 def normalise_source(row, *, infer: bool | None = None) -> str:
     """把一行信号收成「结论来源」组名（固定取值见 ``SOURCE_ORDER``）。
 
-    ``infer=None``（默认）按行自动判断：行里**带** ``decision_source`` 字段
-    （哪怕值是 NULL）就走列口径，字段整个不存在才回退到 ``reasoning`` 推断。
-    ``source_groups`` / ``analyse`` 会在整表口径下显式传 ``infer``，让「整列
-    全 NULL」的老库统一切到推断。
+    ``infer=None``（默认）**逐行**判断：``source_needs_inference`` 说这一行
+    「没写」（缺字段 / NULL / 空串或纯空白）时回退到 ``reasoning`` 推断，不管
+    字段在不在；列里有非空但认不出的值时，``infer`` 为假，走列口径记
+    ``unknown``（不猜）。显式传 ``infer=True`` / ``infer=False`` 则强制走推断 /
+    列口径（``infer=False`` 时读不到列值一律记 ``unknown``），给测试和特殊调
+    用方留口子。
 
     推断口径只认 ``［自动升级］``（全角方括号）→ ``rule_upgrade(推断)``，
     其余一律 ``model(推断)``：``［自动降级］`` / ``评分不足`` 这类降级文案
     不猜 ``rule_floor``。非 Mapping 的行记 ``unknown``。
+
+    逐行而不是整表：历史行永远不会有真实列值，整表口径会在字段开始写入的那
+    天把既往行一次性钉成 ``unknown``；逐行口径下每一行各按各的来。
     """
     if not isinstance(row, Mapping):
         return SOURCE_UNKNOWN
     if infer is None:
-        infer = "decision_source" not in row
+        infer = source_needs_inference(row)
     if infer:
         reasoning = row.get("reasoning")
         text = reasoning if isinstance(reasoning, str) else ""
@@ -880,14 +928,19 @@ def normalise_source(row, *, infer: bool | None = None) -> str:
 def source_groups(rows) -> list[tuple[str, list]]:
     """按结论来源分组：``[(组名, 行), ...]``，固定顺序、空组不出现。
 
-    整表口径由 ``source_is_inferred`` 决定（要么全按列、要么全按推断），
-    每行只会进一个组，所以各组行数之和恒等于输入行数。
+    逐行调 ``normalise_source(row)``（与 ``--by-raw-action`` 同一口径）：每行
+    只会进一个组，所以各组行数之和恒等于输入行数；列口径组、``(推断)`` 组和
+    ``unknown`` 组可以同时出现（历史行推断、新行按列、写了但认不出的记
+    ``unknown``）。
+
+    曾经是整表口径（``source_is_inferred`` 一把定全表）：只要有一行带真实
+    列值，同表的 NULL 行就全部记 ``unknown``。历史行永远不会有真实值，于是
+    字段开始写入的那天，既往数据被一次性作废 —— 这就是改成逐行的原因。
     """
     items = list(rows)
-    infer = source_is_inferred(items)
     grouped: dict[str, list] = {name: [] for name in SOURCE_ORDER}
     for row in items:
-        grouped[normalise_source(row, infer=infer)].append(row)
+        grouped[normalise_source(row)].append(row)
     return [
         (name, grouped[name]) for name in SOURCE_ORDER if grouped[name]
     ]
@@ -1884,7 +1937,9 @@ def source_report(
     （``items_by_horizon`` 的观测继承了同一个键）。``n`` 是归到该组的**信号行数**（不看 K 线），
     各组之和等于 ``rows``；``summary`` 是组内全部动作的有效观测汇总（文本
     那一行的均值 / 胜率就取它），``tiers`` / ``excess`` 与主报表同口径。
-    ``inferred`` 表示整表只出现推断组（即没读到任何可识别的 ``decision_source``）。
+    ``inferred`` 表示至少有一组是推断出来的（与 ``--by-raw-action`` 同口径；
+    整表都按列读到时为 ``False``，空块也为 ``False``）。逐行口径下同一张表
+    可能既有列口径组又有 ``(推断)`` 组。
 
     分数分布与 ``small_sample`` 只在**至少一组有有效分数**时才追加：老库没有
     ``candidate_score`` 列（或整列 NULL）时 ``score`` / ``small_sample`` /
@@ -1929,9 +1984,10 @@ def source_report(
             bucket["small_sample"] = is_small_sample(bucket)
 
     present = {record.get("source") for record in items}
+    inferred = any(name in SOURCE_INFERRED_GROUPS for name in present)
     report = {
         "buckets": buckets,
-        "inferred": bool(present) and present <= set(SOURCE_INFERRED_GROUPS),
+        "inferred": inferred,
         "note": SOURCE_NOTE,
     }
     if has_scores:
@@ -2429,9 +2485,12 @@ def analyse(
             raw_rows.append(raw)
 
     if by_source:
-        inferred = source_is_inferred(raw_rows)
+        # 逐行判定（与 --by-raw-action 同口径）：这一行读不到可识别的
+        # decision_source 就回退推断；列里有非空但认不出的值则记 unknown。
+        # 新行写入列值不会把同表的历史 NULL 行钉成 unknown —— 历史行永远没有
+        # 真实值，整表口径等于在字段开始写入那天一次性作废既往数据。
         for record, raw in zip(records, raw_rows):
-            record["source"] = normalise_source(raw, infer=inferred)
+            record["source"] = normalise_source(raw)
     # 分数既用于 --by-* 的分数分布，也是同日 IC 的第三个排序变量，所以不管
     # 开不开分组都打这一列；缺列 / 脏值记 None，只影响分数自己的统计。
     for record, raw in zip(records, raw_rows):
@@ -2611,7 +2670,7 @@ def load_signals(since: str | None = None, db_path=None) -> list[dict]:
     列，``passed_risk`` / ``reject_reason`` 是风控列，``market_context`` 是
     后补的「这次分析有没有把大盘档位交给模型」三态列），所以先看
     ``PRAGMA table_info``：有就一起 SELECT，没有就少读一列 —— 缺列时历史行
-    归一成 ``unknown`` / 回退推断 / 分数记缺 / 类型记 ``unknown`` / 价格记缺
+    逐行回退推断（来源 / 原判）/ 分数记缺 / 类型记 ``unknown`` / 价格记缺
     （构成段写「可买 n/a」）/ 行里没有风控键 / 上下文记「未知」，脚本照常
     可用（老库上 ``--by-context`` 不报错，全部落「未知」）。
     """
@@ -2982,7 +3041,7 @@ def _source_block(payload: dict) -> list[str]:
     buckets = block["buckets"]
     lines = [
         "",
-        "按结论来源分组（decision_source；缺列/整列 NULL 时按 reasoning 推断）",
+        "按结论来源分组（decision_source；缺列/NULL/空串时按 reasoning 推断）",
         block["note"],
     ]
     counts = "  ".join(
@@ -3604,7 +3663,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="by_source",
         help=(
-            "追加按结论来源（decision_source；缺列时按 reasoning 推断）分组的"
+            "追加按结论来源（decision_source；缺列/NULL/空串时按 reasoning "
+            "推断，认不出的列值记 unknown）分组的"
             "条数 / 均值 / 胜率 / 分数分布，并对小样本组标注「样本不足」"
         ),
     )
