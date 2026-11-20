@@ -18876,3 +18876,39 @@ allow 与 reserve 折算的余量**。
 **风险**：`--loop` 会连续调用真实模型。必须保证「每次调用前重算预算」，否则第 4 次会撞日限额。
 这个坑在调度器、日报、体检、本工具各踩过一次（allow 与 reserve 不同源），所以 `--loop` 的
 预算检查必须复用 CLI 已有的 `_budget_gate()`，不另写一套。
+
+### 第 31 轮 · optimize（批量跑与一致率区间）
+
+**交付（commit `2d07fcf`）**
+
+| 文件 | 内容 | 测试 |
+|---|---|---|
+| `backend/scripts/deep_paired.py` | `--plan`、`--loop N`、已配对跳过、每只前重算预算、逐只 append | `test_deep_paired_loop.py` 23 例 |
+| `backend/engine/pair_compare.py` | `wilson_interval()`、`summarize()` 增 `agreement_ci`/`action_confusion`、表格加两行 | `test_pair_compare_stats.py` 38 例 |
+| `backend/tests/test_pair_compare.py` | 三处旧断言跟到新契约（键集、`lines[4]`、`lines[5]`） | 48 例 |
+
+**真机读数**
+
+```
+--plan                     今天还能跑 0 次（今日余量 0 次，单次预留 597090 token）   rc=0
+--plan --json              keys ['runs_left','out','plan']；plan {'runs':0,'runs_left':0,'reserve':597090}
+--loop 3 --dry-run         批量模式（loop）：最多跑 3 只，已配对跳过 0 只 … 代码 3 只   rc=0
+--loop 2 --dry-run --out 已有台账   已配对跳过 1 只，代码只剩 600547                  rc=0
+```
+
+**两个 worker 的交叉验证**：`loop-runner` 用「HEAD 模块 vs 新模块」对拍默认路径，
+`(rc, stdout, stderr)`、输出文件字节、`deep_budget` 五个函数的调用次数全部一致；
+唯一差异是 argparse 的 usage 多出 `[--loop] [--plan]`（加开关不可避免），已固化成用例。
+`agreement-ci` 对 `format_table` 做了 11 组空/非空输入的逐字节回退对拍，全相同。
+
+**我补的第三处**：两个 worker 都不许改 `backend/tests/test_pair_compare.py`，
+它有三条旧断言因「多两个键、多两行」而红。我按新契约改了三行（键集末尾追加两键、
+`lines[2]→lines[4]`、`[3]→[5]`），**不改任何断言语义**，只跟随新布局。
+
+**一个由我造成、被 worker 顶回来的规范问题**：我在任务书里给的示例是
+`持有|买入 1｜持有|持有 9`（字典序），而规则写的是「count 降序」。worker 按规则实现
+并在报告里指出示例与规则打架 —— 规则是对的，示例是我随手写的。已记：**任务书里的示例
+会被当作规格执行，示例必须与规则一致**。
+
+**验收**：本机 `test_pair_compare + test_pair_compare_stats + test_deep_paired +
+test_deep_paired_loop + test_suite_integrity` → `Ran 133 / OK`；容器全量在 test 相位跑。

@@ -5049,3 +5049,53 @@ rc=0
 ```
 
 这条是「`allow` 与 reserve 折算不是一回事」的第四次现场（前三次：调度器、日报、体检）。
+
+## §117 深析/快速配对：批量跑与统计判读（2026-11-20）
+
+### 117.1 一句话
+
+现在可以「一次跑 N 只、每只前重算预算、已跑过的自动跳过」，并按 Wilson 区间判断
+一致率是否可信 —— 周末三天的预算（每天 4 次）能自行攒够 10 个配对样本。
+
+### 117.2 用法
+
+```bash
+# 今天还能跑几次（零成本）
+python -m backend.scripts.deep_paired --codes 600547 --plan
+
+# 预演：只打印将跑哪些，不调模型、不写文件
+python -m backend.scripts.deep_paired --codes 600547,688472,002273 --loop 3 --dry-run
+
+# 真跑（每只约 13 分钟、1.4 元；预算不足会自己停）
+python -m backend.scripts.deep_paired --codes 600547,688472,002273,688518 \
+  --loop 4 --out data/deep_paired.jsonl
+
+# 判读
+python -c "from backend.engine import pair_compare as pc; import json; \
+rows=[json.loads(l) for l in open('data/deep_paired.jsonl')]; \
+print('\n'.join(pc.format_table(pc.summarize(rows))))"
+```
+
+退出码：`0` 正常、`1` 有单只失败、`2` 参数错误、`3` 预算不足提前停止。
+
+### 117.3 行为细节
+
+- 跳过规则：`--out` 的 JSONL 里已出现过的 `code` 不再跑（重跑幂等，不重复花钱）。
+- 预算：**每一只之前**都重新算一次，用的是与单只模式同一个 `_budget_gate()`，不另写一套。
+- 落盘：每只跑完立即 append + flush，中途失败不丢已花的钱；一只都没跑则不建文件。
+- `--plan` 只读：不加载 analyst、不写盘；预算不足时仍 rc=0（它是查询，不是执行）。
+- `--loop` 与 `--dry-run` 可组合：只打印将跑的代码。
+
+### 117.4 判读口径
+
+- `agreement_rate` 分母是**可比条数**（两侧都出了结论），不是输入条数。
+- 新增 `agreement_ci`（Wilson 95%）：0/10 → 上界 0.278，10/10 → 下界 0.722。
+  **点估计相同、区间完全不同** —— 10 次全一致才敢说「深析和快速基本同向」。
+- 新增 `action_confusion`：`持有|买入 3` 这类表示「深度说持有、快速说买入」，
+  只统计两侧可比的行；按 count 降序、同分按字典序，最多显示 5 组。
+
+### 117.5 下一步
+
+1. 周末三天按 4 次/天攒样本（约 16.5 元），周一一起看 CI；
+2. 若 10 次里 CI 下界仍 <0.6，说明两种分析实质不同，那就不是「省钱」问题而是「选哪个」问题；
+3. 配对样本同时也给了「同一只票两种模型的置信度差」，可与后续收益对照（需再等 5 日）。
