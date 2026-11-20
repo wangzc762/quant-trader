@@ -18490,7 +18490,5 @@ stock       n/a   ← 22 条买入，一条都配不上
 
 * 本机 `test_analysis_value` + `test_analysis_value_pool` + `test_analysis_value_pool_coverage`
   + `test_suite_integrity` → ``Ran 346 / OK``；
-* 容器验证：两集合的 ``配平`` 分段相加都等于 ``pool_unmatched``（18 = 30+1 → 注意
-  「未到期 30」是信号数口径，``pool_unmatched`` 为 31，两者差 1 是「池子缺失」那一条
-  已在上一行计入，脚本里逐项核对过）；
+* 容器验证：两集合都满足 pool_unmatched == pool_out_of_range + pool_no_pool（frozen 31 = 30 + 1；live 23 = 21 + 2），且 配平 + pool_unmatched == 信号数 49；
 * 老断言更新 5 处（键序、文案、新行挤掉行号），未改任何数值断言。
