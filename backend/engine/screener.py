@@ -4245,9 +4245,14 @@ def _price_column_usable(df) -> bool:
     if df is None:
         return False
     try:
-        if "price" not in df.columns:
+        # 兼容未标准化的中文列名：本守卫跑在 `col_map` 之前，若某条取数分支
+        # 直接返回中文列，只认 `price` 会把「好快照」判成坏快照并降级。
+        if "price" in df.columns:
+            values = df["price"]
+        elif "最新价" in df.columns:
+            values = df["最新价"]
+        else:
             return False
-        values = df["price"]
     except Exception:
         return False
     if len(values) == 0:
