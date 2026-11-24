@@ -483,6 +483,12 @@ class ScoreStabilityOutputTest(unittest.TestCase):
         self.assertEqual(set(payload["params"]), {"end", "days", "lag", "k"})
         self.assertIn("verdict", payload["aggregate"])
 
+    def test_days_defaults_to_twenty_in_document_mode(self):
+        payload, _ = _json_of(
+            ["--lag", "1", "--end", "2026-11-24", "--json"], **self._fixture())
+        self.assertEqual(payload["params"]["days"], ss.DEFAULT_DAYS)
+        self.assertEqual(ss.DEFAULT_DAYS, 10)
+
     def test_json_is_parseable_and_has_no_nan_tokens(self):
         payload, out = _json_of(
             ["--days", "1", "--lag", "1", "--end", "2026-11-24", "--json"],
@@ -750,6 +756,25 @@ class ScoreStabilityUniverseTest(unittest.TestCase):
         skipped = [row for row in payload["rows"] if "skipped" in row]
         self.assertEqual(skipped, [{"day": "2026-11-19",
                                     "skipped": ss.SKIP_NO_LAG_DAY}])
+
+    def test_universe_ignores_days_and_says_so(self):
+        code, out, err = _run_universe(
+            ["--codes-file", "pool.txt", "--window", "2", "--days", "5",
+             "--lag", "1", "--end", "2026-11-24", "--json"], **self._fixture())
+        self.assertEqual(code, 0)
+        self.assertIn("忽略 --days", err)
+        payload = json.loads(out)
+        self.assertNotIn("days", payload["params"])
+        self.assertEqual([row["day"] for row in payload["rows"]],
+                         ["2026-11-24", "2026-11-23"])
+
+    def test_days_zero_is_rejected_in_universe_mode(self):
+        code, out, err = _run_universe(
+            ["--codes-file", "pool.txt", "--days", "0", "--end", "2026-11-24"],
+            **self._fixture())
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("--days 必须 >= 1", err)
 
     def test_empty_codes_file_exits_two(self):
         code, out, err = _run_universe(

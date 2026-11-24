@@ -708,8 +708,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "两个口径下的排名一致性（只读）。",
         epilog="只读：不写库、不写文件、不联网。",
     )
-    parser.add_argument("--days", type=int, default=DEFAULT_DAYS, metavar="N",
-                        help=f"回看多少个可评估的筛选日（默认 {DEFAULT_DAYS}）")
+    parser.add_argument("--days", type=int, default=None, metavar="N",
+                        help=f"回看多少个可评估的筛选日（默认 {DEFAULT_DAYS}；"
+                             "宇宙模式下不起作用——那里由 --window 决定测量天数）")
     parser.add_argument("--lag", type=int, default=None, metavar="K",
                         help=f"滞后多少个交易日（默认 {DEFAULT_LAG}；"
                              "与 --lags 二选一）")
@@ -749,6 +750,9 @@ def _window_days(days: int, lag: int) -> int:
 def _run_universe(args, end: str, lags: list[int], primary_lag: int,
                   multi: bool) -> int:
     """宇宙模式：代码清单固定，测量日来自交易日历。"""
+    if args.days is not None:
+        print("分数稳定性：宇宙模式忽略 --days，测量天数由 --window 决定",
+              file=sys.stderr)
     try:
         codes = load_codes(args.codes_file)
     except Exception as exc:                  # noqa: BLE001 - 清单读不到 → 2
@@ -835,7 +839,7 @@ def main(argv=None) -> int:
 
     if args.lag is not None and args.lags is not None:
         return _fail("--lag 与 --lags 都给了：单档用 --lag，多档用 --lags", 2)
-    if args.days < 1:
+    if args.days is not None and args.days < 1:
         return _fail("--days 必须 >= 1", 2)
     if args.k < 1:
         return _fail("--k 必须 >= 1", 2)
@@ -863,7 +867,8 @@ def main(argv=None) -> int:
     if args.codes_file is not None:
         return _run_universe(args, end, lags, primary_lag, multi)
 
-    span = _window_days(args.days, max(lags))
+    days = DEFAULT_DAYS if args.days is None else args.days
+    span = _window_days(days, max(lags))
     start = (date.fromisoformat(end) - timedelta(days=span)).isoformat()
 
     try:
@@ -883,10 +888,10 @@ def main(argv=None) -> int:
 
     if multi:
         rows, skipped = collect_lags(
-            docs, calendar, args.days, lags, args.k, end)
+            docs, calendar, days, lags, args.k, end)
     else:
         rows, skipped = collect(
-            docs, calendar, args.days, primary_lag, args.k, end)
+            docs, calendar, days, primary_lag, args.k, end)
     if not rows:
         return _fail(
             f"{start} ~ {end} 有 {len(docs)} 份文档，但没有一天可评估"
@@ -900,7 +905,7 @@ def main(argv=None) -> int:
                 [row for row in rows if row.get("lag") == lag], args.k)
             for lag in lags
         }
-        params = {"end": end, "days": args.days, "lag": primary_lag,
+        params = {"end": end, "days": days, "lag": primary_lag,
                   "lags": lags, "k": args.k}
         ladders = build_ladders(list(rows) + list(skipped), args.k)
         payload = build_multi_payload(rows, skipped, aggregates, params, ladders)
@@ -912,7 +917,7 @@ def main(argv=None) -> int:
         return 0
 
     agg = aggregate(rows, args.k)
-    params = {"end": end, "days": args.days, "lag": primary_lag, "k": args.k}
+    params = {"end": end, "days": days, "lag": primary_lag, "k": args.k}
     payload = build_payload(rows, skipped, agg, params)
 
     if args.json:
