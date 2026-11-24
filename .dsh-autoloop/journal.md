@@ -19661,3 +19661,40 @@ warnings: 3（最近 24 天没有可执行买点 / 空仓 / 影子覆盖不足�
 1. 其余 9 个含固定日期的测试文件确认是否真钉住 `date.today()`（上一轮只修了一个）
 2. 真正出现 `degraded` 时核对体检行与 rc=1
 3. 滞后进日报？（现在只在体检里；日报已有 13 行，先不加）
+
+## 第 6 轮 · test（2026-11-24 迭代）：滞后口径的运行时契约
+
+### 6.1 容器全量
+`Ran 8968 tests in 234.782s / OK (skipped=51)`、失败 **0**（HEAD `1898763`）。
+与上一相位同数 —— 本相位没有新增用例，只做验收。
+
+### 6.2 运行时契约 15/15 PASS（生产容器、只读、`QUANT_BARS_OFFLINE=1`）
+生产者与消费者两侧都验了：
+
+```
+staleness: lag_median=1  lag_p90=4  lag_max=6  lag_basis=2026-11-23
+           last_trading_day=2026-11-24  stale_count=708  stale_ratio=0.911  symbols=777
+           core_symbols=2  core_stale=[]      ← 每天真要用的那 2 只都是新的
+```
+
+- `producer_has_lag_median/p90/max/basis` 四键齐全
+- `lag_ordered`（中位 ≤ p90 ≤ 最长）
+- `lag_basis_is_settled` 且 `basis_differs_from_today`（11-23 vs 11-24）—— 上一轮修的那个「差一天」真的修住了
+- `producer_consumer_agree`：`bar_store.staleness()` 与体检 JSON 的 `staleness` 块逐键相同
+- `no_lag_warning`（warnings 仍是 3 条：可执行买点 / 空仓 / 影子覆盖）
+- `no_lag_line_when_healthy`、`no_ratio_line_when_lag_present`（旧的「日线陈旧」不再抢镜）
+- `no_screening_anomaly_today`（今天选股正常，不该有「行情异常」行）
+
+### 6.3 关于「今天什么都不显示」
+这是设计：`lag_max=6 ≤ 10` 就不出行、不告警。要验「超阈值时出现」，靠单元测试里
+合成的 `lag_max=11`，而不是等生产真的坏一次 —— 事件驱动的验收会等成半年。
+
+### 6.4 又一次引号踩坑
+`ssh … docker exec … sh -c 'grep -c "^rc=" …'` 被 PowerShell 吞引号 → `Syntax error:
+Unterminated quoted string`。本轮所有「读文件/查库」都改成 `.py` 落盘 + `docker cp`
++ `docker exec python file`，一次没再失败。
+
+### 6.5 下一轮优先级
+1. 其余 9 个含固定日期的测试文件，逐个确认是否真钉住 `date.today()`（这个雷已经自己爆过两次）
+2. 真正出现 `degraded` 时核对体检行与 rc=1 的联动
+3. 滞后是否进日报（现只在体检；日报已 13 行，倾向先不加）
