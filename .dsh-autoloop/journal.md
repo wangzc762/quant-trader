@@ -20121,3 +20121,27 @@ sqlite3.OperationalError: no such table: signals
 2. `--pattern` 与 `--offsets` 的空项语义不对称（`"a.py,"` 容忍尾逗号、`--offsets "1,"`
    报错），要么统一、要么在 `--help` 里写明
 3. 若周六那次变红，第一件事是看摘要里的坏用例 id —— 那一行就是这轮改动的全部意义
+
+### 14.7 补记：走调度器路径的台账证据
+
+先前那次「真实触发」是直接调用 `_job_clock_shift_check(ctx)`，**台账里没有行**
+（`select count(*) ... where job_id='clock_shift_check'` 返回 0）—— 说明我只验证了
+任务函数，没验证调度器那条路。补做一次，走 `jobs.run_job(...)`：
+
+```
+registered: True 10:00 周六
+status: succeeded   run_id: 3932dbef-f24b-4e16-b83f-abbd1c24ea75
+summary: {'ok': True, 'rc': 0, 'result': '时钟体检通过：+1 天，Ran 931',
+          'offset': '+1', 'ran': 931, 'broken': [], 'broken_total': 0, ...}
+```
+
+台账（只读复查）：
+```
+rows: 1
+('clock_shift_check', 'succeeded', '2026-11-24T14:47:50.829614+08:00',
+ '2026-11-24T14:48:03.208887+08:00', 12379)
+total_runs: 2826 → 2827
+```
+
+**周六 10:00 走的就是这条路径**（`run_job` → 写 `scheduled_job_runs` → 摘要落库），
+所以这一次的证据比「函数能跑」强一档：任务、摘要、台账、耗时（12.4 秒）都验过了。
