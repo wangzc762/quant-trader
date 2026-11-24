@@ -5270,3 +5270,30 @@ docker exec -w /app quant-scheduler python -m backend.scripts.restart_check
 但 `main()` 用 `date.today()` 算日线过期 → 今天（11-24）多出一条「日线过期 7 天」而红。
 修法：`_run_main` 里把模块的 `date` 钉成 `TODAY`（`_FixedDate` 只覆盖 `today()`）。
 **待办**：其余 9 个含固定日期的测试文件要逐个确认「是否真的钉住了 today」，别等它们各自到期。
+
+## §121 日线滞后分布：把「91% 陈旧」换成「最长 6 天」（2026-11-24）
+
+### §121.1 一句话
+`bar_store.staleness()` 现在给滞后分布（中位/p90/最长），体检只在「最长 > 10 个交易日」时
+出一行并告警；原来的「陈旧率 > 20%」保留为老库降级路径。
+
+### §121.2 为什么
+轮换缓存每天刷 300 只，二值口径（是否等于最后结算日）稳态接近 1.0，没有信息量；
+实测中位 1 天、最长 6 天，属健康。
+
+### §121.3 能力
+- `lag_median` / `lag_p90` / `lag_max` / `lag_basis`（相对最后结算日；算不出则四键缺席）
+- 体检行：`日线滞后：中位 1 天｜p90 4 天｜最长 11 天（相对 2026-11-23）`（仅超阈值）
+- 告警：`日线滞后：最长 11 个交易日没有更新（中位 1 天）`
+
+### §121.4 集成时修掉的两个既有缺陷
+1. `stale = sorted(...)` 遇 `last=None` 抛 TypeError → 整张读数变 `available: False`
+2. 滞后基准日（最后结算日）与 `last_trading_day`（今天）混用 → 行里日期差一天
+
+### §121.5 测试
+新增 45 例（`test_bar_store_lag.py` 22、`test_audit_staleness_lag.py` 23）；
+另修 `test_screening_price_guard` 的全局 `time.sleep` 打桩（容器全量假红 267 次的根因）。
+
+### §121.6 回滚
+`bar_store` / `audit_production` 都只增不改：删掉滞后块即回到上一轮行为；
+旧读数（无滞后键）逐字节等价于改动前。
