@@ -64,6 +64,38 @@ def _recent_days(count):
     return [today - timedelta(days=count - 1 - index) for index in range(count)]
 
 
+# ── 固定时钟（CLI 用例）────────────────────────────────────────────────────
+
+class _PinnedDate(date):
+    """``today()`` 恒为 :data:`PINNED_TODAY` 的 ``date``。
+
+    为什么 CLI 用例必须钉住时钟：``main()`` 自己算一次 ``date.today()``，
+    夹具（``_pinned_days`` 的 12 天、``_green_loaders`` 的日线日期）也必须
+    看同一天 —— 两处落在不同的日子上，「最新净值 = 今天」就不成立，缺口 /
+    停更 / 日线新鲜度会整体变样。进程时钟被前移时正是这样。
+    """
+
+    @classmethod
+    def today(cls):
+        return PINNED_TODAY
+
+
+#: 钉住的「今天」。必须是 ``_PinnedDate`` 实例而不是普通 ``date``：
+#: ``m.date`` 被 patch 成 :class:`_PinnedDate` 之后，``_parse_date`` 的
+#: ``isinstance(value, date)`` 认的就是它 —— 普通 ``date`` 会被判成
+#: 「读不出来」（时钟被换成子类的环境下，行日期正是这样整批失效的）。
+PINNED_TODAY = _PinnedDate(2026, 11, 17)
+
+
+def _pinned_days(count):
+    """以 :data:`PINNED_TODAY` 结尾的 ``count`` 个自然日（``_PinnedDate`` 实例）。"""
+    days = []
+    for offset in range(count - 1, -1, -1):
+        day = PINNED_TODAY - timedelta(days=offset)
+        days.append(_PinnedDate(day.year, day.month, day.day))
+    return days
+
+
 def _cand(price=10.0, score=0.80):
     return {
         "code": "600000",
@@ -76,7 +108,7 @@ def _cand(price=10.0, score=0.80):
 
 def _green_loaders():
     """``main()`` 的四个 load_* 全绿桩：一天有买点、持仓非空、日线新鲜。"""
-    today = date.today()
+    today = PINNED_TODAY                     # 与夹具 / m.date 同一个「今天」
     return {
         "load_screening_docs": mock.Mock(return_value=[{
             "date": today.isoformat(),
@@ -125,9 +157,17 @@ def _fake_modules(*, equity=None, calendar=_ABSENT, calendar_exc=None):
 
 
 def _run_main(argv, loaders=None):
-    """跑 main，收走 stdout/stderr，返回 (rc, out, err)。"""
+    """跑 main，收走 stdout/stderr，返回 (rc, out, err)。
+
+    ``m.date`` 在这里钉成 :class:`_PinnedDate`：``main()`` 里的
+    ``date.today()`` 与 ``_parse_date`` 的 ``isinstance(value, date)`` 都看
+    :data:`PINNED_TODAY`。夹具因此和被测代码同源 —— 进程时钟偏多少天，
+    这个用例的读数都不变。
+    """
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.multiple(m, **(loaders or _green_loaders())):
+    patches = dict(loaders or _green_loaders())
+    patches["date"] = _PinnedDate
+    with mock.patch.multiple(m, **patches):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = m.main(argv)
     return rc, out.getvalue(), err.getvalue()
@@ -427,7 +467,7 @@ class AuditEquityGapCliTest(unittest.TestCase):
         return _rows([day for day in base[0:6] + base[8:]])
 
     def test_main_reports_gap_from_loaded_calendar(self):
-        base = _recent_days(12)                  # 12 个自然日为日历
+        base = _pinned_days(12)                  # 钉住今天的 12 个自然日为日历
         rows = self._rows_with_gap(base)         # 10 行，中间缺连续 2 天
         calendar = [day.isoformat() for day in base]
         with _fake_modules(equity=mock.Mock(return_value=rows),
@@ -439,10 +479,10 @@ class AuditEquityGapCliTest(unittest.TestCase):
             f"净值序列有 2 天缺口（连续 {base[6].isoformat()} ~ "
             f"{base[7].isoformat()}）"])
         shadow_module.load_trading_dates.assert_called_once_with(
-            base[0].isoformat(), date.today().isoformat())
+            base[0].isoformat(), PINNED_TODAY.isoformat())
 
     def test_main_calendar_failure_stays_green(self):
-        base = _recent_days(12)
+        base = _pinned_days(12)
         rows = self._rows_with_gap(base)
         boom = mock.Mock(side_effect=RuntimeError("bar_store down"))
         with _fake_modules(equity=mock.Mock(return_value=rows),
@@ -454,7 +494,7 @@ class AuditEquityGapCliTest(unittest.TestCase):
 
     def test_main_without_calendar_loader_stays_green(self):
         # 旧版 shadow_benchmark（没有 load_trading_dates）也不能让体检变红。
-        base = _recent_days(12)
+        base = _pinned_days(12)
         rows = self._rows_with_gap(base)
         with _fake_modules(equity=mock.Mock(return_value=rows)):
             rc, out, _err = _run_main(["--no-shadow", "--json"])

@@ -297,10 +297,24 @@ class QualityGateTest(unittest.TestCase):
 
     @staticmethod
     def _weekday_calendar(day=None):
-        """假交易日历：周一至周五为交易日（不看法定节假日）。"""
+        """假交易日历：周一至周五为交易日（不看法定节假日）。
+
+        判日期类型必须用**鸭子类型**，不能写 `isinstance(day, date)`：
+        时钟偏移夹具（把 `datetime.date` 换成子类 `ShiftedDate`，只改
+        `today()`）下，`expected_trading_days()` 遍历的日期来自
+        `datetime.strptime(...).date()` —— 那是**基类** `date` 实例，
+        `isinstance(基类date, ShiftedDate)` 恒为 False。于是每一天都被
+        判成非交易日、`days` 为空，`cal_days` 落空后退到 `benchmark:*`
+        （`degraded=True`），质量门就降成 partial。
+
+        实测（+365 天）：`covers()` 的 mock 确实生效（True/True），
+        坏的只是这行对日期类型的硬编码判断 —— 这正是上一轮补丁不够用的
+        原因：mock 打上了，但 side_effect 把所有日期都拒了。
+        """
         if isinstance(day, str):
             day = date.fromisoformat(day[:10])
-        return isinstance(day, date) and day.weekday() < 5
+        weekday = getattr(day, "weekday", None)
+        return bool(callable(weekday) and weekday() < 5)
 
     def setUp(self):
         """注入可信交易日历，让取历来源恒为 trusted。
@@ -314,6 +328,11 @@ class QualityGateTest(unittest.TestCase):
         错的是这些用例依赖了"这台机器有没有接真日历"。这里把 ① 钉成
         "周一至周五即交易日"：`make_bars` 造的正是连续工作日，分母来自
         这个假日历、与样本无关，因此两种环境下结果一致。
+
+        关键：`_weekday_calendar` 必须按**鸭子类型**判日期（见其 docstring）。
+        只 patch `covers`/`is_trading_day` 是不够的 —— 时钟偏移夹具把
+        `datetime.date` 换成子类后，`isinstance(day, date)` 会把探针送进来的
+        基类 `date` 全判成"非交易日"，① 算出空列表，照样退到 ② 降级。
 
         只打在本测试类，不影响其它类的真实日历行为。
         """
@@ -422,6 +441,61 @@ class QualityGateTest(unittest.TestCase):
         bad["equity_curve"] = []
         r = bt.apply_quality_gates(bad, self._cfg(), "sv1-abc")
         self.assertEqual(r["status"], "failed")
+
+
+class QualityGateDegradedCalendarContractTest(unittest.TestCase):
+    """契约：**没有可信交易日历**时，质量门必须 partial 并写明降级原因。
+
+    这不是缺陷，是有意保留的语义：`expected_trading_days()` 退回基准指数
+    / 样本并集时，分母无法自证完整（采集链路整体缺数时两边会一起缺），
+    `gap_rate_of()` 标 `degraded=True`，`apply_quality_gates()` 追加
+    「缺口率分母来自样本并集（无可用基准/日历），无法检测全市场同日缺失」
+    并把状态降为 partial —— 宁可疑而报 partial，也不要漏报全市场同日缺失。
+
+    本用例把今天这个"事故现场"钉成契约：一旦有人删掉 degraded 标记、
+    让降级来源静默当作通过，这里就会红。红-绿证明（不改生产代码，只在
+    内存里把 `backtest._DEGRADED_PREFIXES` patch 成空元组）见交付报告：
+    届时 `status` 变成 `succeeded`，本用例第一条断言立即失败。
+    """
+
+    def _data(self):
+        bars = [dict(b, adjust="qfq") for b in make_bars([10.0] * 150)]
+        bench = [dict(b, adjust="qfq") for b in make_bars([100.0] * 150)]
+        return bt.DataView(AS_OF, FakeProvider({"600000": bars, "000300": bench}))
+
+    def _result(self):
+        bars = make_bars([10.0] * 150)
+        return {
+            "status": "succeeded",
+            "summary": {"data_range": {"trading_days": 252,
+                                       "start": bars[0]["date"],
+                                       "end": bars[-1]["date"]},
+                        "missing_rate": 0.0, "final_equity": 100.0,
+                        "total_return": 0.10},
+            "warnings": [],
+            "equity_curve": [{"date": "x", "equity": 100.0}],
+        }
+
+    def _gate_without_calendar(self):
+        cfg = bt.BacktestConfig(as_of_date=AS_OF.isoformat(),
+                                universe=("600000",), benchmark="000300")
+        with mock.patch("backend.engine.trade_calendar.covers",
+                        return_value=False):
+            return bt.apply_quality_gates(self._result(), cfg, "sv1-contract",
+                                          data=self._data())
+
+    def test_no_trusted_calendar_is_partial_with_degraded_warning(self):
+        r = self._gate_without_calendar()
+        self.assertEqual(r["status"], "partial",
+                         "无可用交易日历必须降级，不能报 succeeded")
+        detail = r["summary"]["gap_rate_detail"]
+        self.assertTrue(detail["degraded"],
+                        "基准/样本并集当分母时必须标 degraded")
+        self.assertTrue(detail["source"].startswith(("benchmark:", "union")),
+                        f"应来自降级日历，实际 {detail['source']}")
+        self.assertTrue(
+            any("缺口率分母来自样本并集" in w for w in r["warnings"]),
+            f"降级原因必须写进 warnings，实际 {r['warnings']}")
 
 
 class GapRateTest(unittest.TestCase):
@@ -1036,6 +1110,25 @@ class ResearchStoreTest(_ResearchCase):
 # ── §9.6 周报 ───────────────────────────────────────────────────────────────
 
 class WeeklyReportTest(_ResearchCase):
+    def _week_of_written_runs(self) -> str:
+        """取刚写入的运行记录所在的 ISO 周（不能用 `date.today()`）。
+
+        运行记录的时间戳来自 `scheduler_store._now_iso()`（即
+        `datetime.now(SHANGHAI)`），而时钟偏移夹具只替换 `datetime.date`
+        ——两者可能落在不同的周。实测 +365 天时 `date.today()` 是
+        2027-W47，记录实际落在 2026-W48；周报按 2027-W47 采集，四个
+        关键阶段全被判"缺失"，`succeeded` 就变成了 `partial`。
+
+        以记录自身的 `started_at` 为准：正常时钟与偏移时钟下都指向
+        同一周，断言才真正检验"阶段完整即 succeeded"。
+        """
+        runs = self.st.list_runs(limit=1)
+        self.assertTrue(runs, "应已写入运行记录")
+        stamp = runs[0].get("started_at") or runs[0].get("created_at")
+        day = wr._parse_date(stamp)
+        self.assertIsNotNone(day, f"运行记录时间戳无法解析: {stamp!r}")
+        return wr.iso_week_of(day)
+
     def test_missing_stages_is_partial(self):
         """§9.7：周报缺阶段必须 partial，不能因文件生成成功就 succeeded。"""
         info = wr.generate("2026-W38")
@@ -1045,23 +1138,22 @@ class WeeklyReportTest(_ResearchCase):
     def test_complete_week_is_succeeded(self):
         # 运行记录是按「现在」落库的，周报只统计目标周区间内的记录：
         # 写死 "2026-W38" 会让这条断言只在 2026-09-14~09-20 当周成立（已腐坏），
-        # 所以目标周必须由运行时刻推导。
-        week = wr.iso_week_of(date.today())
+        # 所以目标周必须由**记录自身的写入时刻**推导（见 _week_of_written_runs）。
         for jid in wr.KEY_STAGES:
             rid = self.st.start_run(jid, f"{jid}-1", "system")
             self.st.finish_run(rid, "succeeded")
-        info = wr.generate(week)
+        info = wr.generate(self._week_of_written_runs())
         self.assertEqual(info["status"], "succeeded")
         self.assertEqual(info["payload"]["summary"]["missing_stages"], [])
 
     def test_failed_job_makes_partial(self):
-        week = wr.iso_week_of(date.today())
         for jid in wr.KEY_STAGES:
             rid = self.st.start_run(jid, f"{jid}-1", "system")
             self.st.finish_run(rid, "succeeded")
         rid = self.st.start_run("post_market_data", "fail-1", "system")
         self.st.finish_run(rid, "failed", error_type="E", error_message="boom")
-        self.assertEqual(wr.generate(week)["status"], "partial")
+        self.assertEqual(wr.generate(self._week_of_written_runs())["status"],
+                         "partial")
 
     def test_json_and_markdown_same_source(self):
         info = wr.generate("2026-W38")
