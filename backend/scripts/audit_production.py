@@ -62,6 +62,7 @@ import os
 import sys
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping
 
 DEFAULT_MAX_POSITION_PCT = 0.20
@@ -1196,10 +1197,19 @@ def summarize_staleness(staleness: dict | None = None) -> dict | None:
     return view
 
 
+#: ``build_report(stability=...)`` 的「调用方没传」哨兵。
+#: 为什么不能用 ``None``：``None`` 已经被其它附加视图用来表示「没传就不挂键」，
+#: 而分数稳定性需要在**传了但产物不可用**时照样挂键（``available=False``）。
+#: 两种语义必须分开，否则既有夹具（一个参数都不传）会平白多出一个
+#: ``stability`` 键 —— ``test_audit_contract`` 的八键契约当场破。
+_STABILITY_NOT_GIVEN: Any = object()
+
+
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None,
                  deep_slot_strategy=None, pairs=None, staleness=None,
-                 screening_status_rows=None, **kwargs) -> dict:
+                 screening_status_rows=None,
+                 stability: Any = _STABILITY_NOT_GIVEN, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -1230,6 +1240,13 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         screening_status_rows: 筛选文档投影（用来判断**最新一份**是否异常态）。
             默认 ``None`` 复用 ``screening_docs`` —— 同一段取数，不再多连一次
             Mongo；显式传 ``[]`` / 脏值时等价于「没有这个视图」，不报错。
+        stability: 分数稳定性读数（:func:`stability_summary` 的返回值，读的是
+            ``score_stability.py`` 已经算好的产物）。**默认不传 = 一个键都不
+            加**（既有八键契约与夹具逐字节不变）；传了 —— 哪怕是 ``None`` 或
+            不可用的中性块 —— 就在 ``"screening_status"`` 之后追加
+            ``"stability"``：键在说明「这一节查过了」，``available=False`` 才是
+            「查了，但没有产物」。非 Mapping 一律折成中性块，组装期**不**读
+            文件（渲染/组装都只认调用方给的读数）。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -1266,6 +1283,11 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           ``all_rounds_failed``）时追加在**最末尾**（日期 / 状态 / 原因 /
           候选数，见 :func:`summarize_screening_status`）。正常日整块省略，
           既有夹具因此逐字节不变；异常态同时会进 ``warnings``（rc 变 1）。
+        - ``"stability"``：仅在调用方传了 ``stability`` 时追加在**最末尾**
+          （分数稳定性：各滞后档 ρ 均值 / 半衰期 / 报表那一行，见
+          :func:`stability_summary`）。不传就一个键都不加 —— 既有八键契约与
+          夹具逐字节不变；传了但产物不可用时值是
+          ``{"available": False, "line": "", "ladders": [], "half_life": None}``。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -1278,6 +1300,12 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     lot = _as_int(kwargs.get("lot", 100), default=100)
     if lot <= 0:
         lot = 100
+
+    # 分数稳定性：只认「传了没有」这个哨兵 —— 没传就不挂键（八键契约），传了
+    # （含 None / 脏值）就折成一块中性读数，键照样挂上。非 Mapping 一律当
+    # 「不可用」，绝不在这里读文件：组装期碰盘会让纯函数的单测依赖 cwd。
+    stability_block = (stability if isinstance(stability, Mapping)
+                       else _stability_unavailable())
 
     today_date = _parse_date(today) or date.today()
     newest_date = _parse_date(bars_newest)
@@ -1381,6 +1409,10 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     # deep_dormant / pairs / staleness 同一条规矩：没有可说的就不占位。
     if status_view is not None:
         report["screening_status"] = status_view
+    # 分数稳定性：钥匙在不在由调用方决定（见上面的哨兵）。位置在最末尾 ——
+    # 它读的是另一个脚本的产物，既不是当天的读数，也不是这段时间的台账统计。
+    if stability is not _STABILITY_NOT_GIVEN:
+        report["stability"] = stability_block
     return report
 
 
@@ -2312,6 +2344,167 @@ def track_line(report) -> str:
 _track_line = track_line
 
 
+# ── 分数稳定性（读离线产物；读不到就安静降级）────────────────────────────
+
+#: 分数稳定性产物的默认位置：``score_stability.py --json`` 那一整份输出。
+#: 为什么读产物而不是在体检里现算：多档回放（六个滞后 × 二十天）要二十分钟，
+#: 而体检每天被拉起好几次 —— 把「一行旁注」变成「跑一次回放」是不能接受的。
+#: 相对路径按**进程 cwd** 解析（体检一般从仓库根拉起）；``--stability-json``
+#: 可以指到任何地方。
+STABILITY_DEFAULT_PATH = Path("data/score_stability_latest.json")
+#: 半衰期门槛：ρ 均值跌破它，就认为「换个滞后口径，排名基本站不住」。
+STABILITY_HALF_LIFE_RHO = 0.5
+#: 报表最多列几档（lag 最小的三档）；再往后读的人也不会逐档看。
+STABILITY_MAX_LADDERS = 3
+
+
+def _stability_unavailable() -> dict:
+    """不可用时的中性形状：``line`` 是空串，所以文本报表逐字节不变。"""
+    return {"available": False, "line": "", "ladders": [], "half_life": None}
+
+
+def _stability_ladders(raw: Any) -> list[dict]:
+    """``ladders`` → 只留「lag 正整数 + rho_mean 有限数」的条目。
+
+    规则（全部有意为之）：
+
+    - ``lag`` 用 :func:`_lag_days` 读：只认非负整值 int（JSON 整值 float 也
+      认），``True`` / ``"2"`` / ``2.5`` 一律丢弃。为什么挑剔：``True`` 会被
+      ``int()`` 当成 1，混进来就是一条凭空的「lag1 档」；
+    - ``rho_mean`` 用 :func:`_num` 读：``None`` / NaN / ±inf / 字符串都丢弃
+      —— 它们不是「很小的相关系数」，是没测出来；
+    - 按 ``lag`` 升序；同一 ``lag`` 出现多次时**后者胜**（产物可能是重跑后
+      追加的，后写入的那份才是新读数）；
+    - ``days`` 缺失 / 脏时记 ``None``，报表据此写 ``?``（不猜 0 天）。
+    """
+    picked: dict[int, dict] = {}
+    for item in raw or ():
+        if not isinstance(item, Mapping):
+            continue
+        lag = _lag_days(item, "lag")
+        if lag is None or lag <= 0:
+            continue
+        rho = _num(item.get("rho_mean"))
+        if rho is None:
+            continue
+        picked[lag] = {"lag": lag, "days": _lag_days(item, "days"),
+                       "rho_mean": rho}
+    return [picked[lag] for lag in sorted(picked)]
+
+
+def _stability_half_life(ladders: Any) -> int | None:
+    """第一个 ``rho_mean < 0.5`` 的 lag；一档都没跌破就是 ``None``（未测出）。
+
+    「半衰期」= 名次掉到五成以下的那个滞后天数。``ladders`` 必须是已升序的
+    可用档位；空列表 / 全在门槛以上都返回 ``None``，报表写「半衰期未测出」
+    —— 不拿 ``0`` 或「大于窗口」冒充一个读数。
+    """
+    for item in ladders or ():
+        if item["rho_mean"] < STABILITY_HALF_LIFE_RHO:
+            return item["lag"]
+    return None
+
+
+def _stability_render(ladders: Any, half_life: int | None) -> str:
+    """渲染那一行；没有可列档位时返回空串（调用方据此决定追不追加）。
+
+    口径::
+
+        分数稳定性：lag1 ρ=0.61（20 天）、lag5 ρ=0.17（20 天）；半衰期约 2 个交易日
+
+    只列 lag 最小的三档、两位小数：这一行是旁注，不是报表主体 —— 六档全列
+    会把它撑成第二张表。``days`` 缺失写 ``?``（宁可说「不知道多少天」，也
+    不拿 0 冒充测量天数）。
+    """
+    items = list(ladders or ())[:STABILITY_MAX_LADDERS]
+    if not items:
+        return ""
+    parts = []
+    for item in items:
+        days = item.get("days")
+        days_text = (str(days) if isinstance(days, int)
+                     and not isinstance(days, bool) else "?")
+        parts.append(f"lag{item['lag']} ρ={item['rho_mean']:.2f}（{days_text} 天）")
+    tail = (f"半衰期约 {half_life} 个交易日" if half_life is not None
+            else "半衰期未测出")
+    return _clip_line("分数稳定性：" + "、".join(parts) + "；" + tail)
+
+
+def stability_summary(path: Any = None) -> dict:
+    """读分数稳定性产物，压成报表 / ``--json`` 共用的一小块。
+
+    参数 ``path``：产物文件；``None`` 用 :data:`STABILITY_DEFAULT_PATH`。
+
+    Returns:
+        ``{"available": bool, "line": str,
+        "ladders": [{"lag": int, "days": int | None, "rho_mean": float}, ...],
+        "half_life": int | None}``。
+
+        - ``available``：文件读得动、是 JSON 对象、且 ``ladders`` 是列表时为
+          ``True``；文件不在 / 读不动 / JSON 坏 / 不是对象 / ``ladders`` 不是
+          列表时整块是 :func:`_stability_unavailable`（全 False、空串、空表）。
+          **形状合法但一条可用档位都没有**时仍是 ``available=True`` + 空
+          ``ladders`` + 空 ``line``：文件确实在，只是里面没有能读的读数 ——
+          这两件事分开说，读 JSON 的人才知道该去查产物还是查口径。
+        - ``line``：见 :func:`_stability_render`；不可用 / 无可用档位时是空串。
+        - ``half_life``：第一个 ρ<0.5 的 lag（见 :func:`_stability_half_life`）。
+
+    绝对不抛、绝对不打印：体检是「生产出问题时最后还能跑的那个脚本」，一节
+    旁注读不到只能少一行，不能把整份报表带崩、也不许往 stderr 写字（既有
+    用例断言「全绿时 stderr 为空」）。这一块也**不进 warnings**、不动 rc。
+    """
+    try:
+        target = STABILITY_DEFAULT_PATH if path is None else Path(os.fspath(path))
+        with open(target, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except Exception:                       # noqa: BLE001 - 读不到就是没有这一节
+        return _stability_unavailable()
+    if not isinstance(payload, Mapping):
+        return _stability_unavailable()
+    raw = payload.get("ladders")
+    if not isinstance(raw, (list, tuple)):
+        return _stability_unavailable()
+    ladders = _stability_ladders(raw)
+    half_life = _stability_half_life(ladders)
+    return {"available": True, "line": _stability_render(ladders, half_life),
+            "ladders": ladders, "half_life": half_life}
+
+
+def _stability_text(block: Any) -> str:
+    """从 report 的 ``stability`` 块里取那一行；没有 / 不可用时返回空串。
+
+    先认块里已经算好的 ``line``（``build_report`` 存的就是
+    :func:`stability_summary` 的原样结果，文本报表与 ``--json`` 因此天然
+    同源）；块里只有 ``ladders``（手写夹具）时按同一套口径现渲染。
+    """
+    if not isinstance(block, Mapping):
+        return ""
+    stored = _text(block.get("line"))
+    if stored:
+        return _clip_line(stored)
+    if block.get("available") is False:
+        return ""
+    ladders = _stability_ladders(block.get("ladders"))
+    return _stability_render(ladders, _stability_half_life(ladders))
+
+
+def stability_line(path: Any = None) -> str:
+    """分数稳定性一行；不可用时返回**空串**（调用方据此决定不追加）。
+
+    参数双形态，渲染口径只有一套：
+
+    - 传 ``Mapping``：当作 report，只读 ``report["stability"]``，**不碰
+      文件** —— ``format_report`` 走的就是这条（渲染期读文件会让「同样的
+      report 渲染出不同文本」，也会让既有「未知键不影响输出」的契约失效）；
+    - 传路径 / ``None``：读产物，等价于 ``stability_summary(path)["line"]``。
+
+    返回值保证 <= :data:`LINE_WIDTH`，与报表其它行同一口径。
+    """
+    if isinstance(path, Mapping):
+        return _stability_text(path.get("stability"))
+    return stability_summary(path)["line"]
+
+
 def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
@@ -2325,10 +2518,13 @@ def format_report(report: dict) -> str:
     一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）；``report["pairs"]``
     是映射且 ``n > 0`` 时再在**所有既有行之后**补一行「配对」；``report["staleness"]``
     有新口径（滞后三键齐全）时按 :data:`LAG_WARN_DAYS` 判断，否则按陈旧率是否超过
-    :data:`STALE_RATIO_WARN` 判断，补**最后**一行「日线滞后 / 日线陈旧」。这几项缺
+    :data:`STALE_RATIO_WARN` 判断，补**最后**一行「日线滞后 / 日线陈旧」。
+    ``report["stability"]`` 是映射且 ``line`` 非空时再补最后一行「分数稳定性」
+    （产物不在 / 读不动时 ``line`` 是空串 → 整份输出逐字节不变）。这几项缺
     失 / None / 类型不对 / 没到门槛时，整份输出逐字节不变。
 
-    只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
+    只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。分数稳定性
+    那一行也只读 ``report["stability"]`` 里现成的读数，渲染期**不**读产物文件。
     """
     data = report if isinstance(report, Mapping) else {}
     bars = data.get("bars") if isinstance(data.get("bars"), Mapping) else {}
@@ -2369,6 +2565,8 @@ def format_report(report: dict) -> str:
     status_text = screening_status_line(data)
     # 测试库残留：只在真有残留或真有「按路径删库」的落点时补一行（健康时整行为空）。
     fd_text = fd_issue_line(data)
+    # 分数稳定性：只读 ``report["stability"]["line"]``（产物不在时块里是空串）。
+    stability_text = stability_line(data)
 
     lines = [
         _HEADER,
@@ -2460,6 +2658,12 @@ def format_report(report: dict) -> str:
     # 自己的卫生」。健康时整行不出现，报表与之前逐字节相同。
     if fd_text:
         lines.append(fd_text)
+
+    # 分数稳定性压在最末：它说的是「换个滞后口径，名次还站不站得住」，既不是
+    # 某一天的快照，也不是某段窗口的统计 —— 和「日线滞后」一样是给整份报表
+    # 收尾的一句旁注。产物不在时整行为空，输出与改动前逐字节相同。
+    if stability_text:
+        lines.append(stability_text)
 
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
@@ -2798,6 +3002,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="跳过影子基准计算（离线快跑）；此时不报影子超额告警")
     parser.add_argument("--equity-days", type=int, default=60, metavar="N",
                         help="读最近 N 行账户净值快照，供净值序列体检（默认 60）")
+    parser.add_argument("--stability-json", default=STABILITY_DEFAULT_PATH,
+                        metavar="PATH",
+                        help="分数稳定性产物（score_stability.py --json 的输出）"
+                             f"的路径（默认 {STABILITY_DEFAULT_PATH}）；读不到"
+                             "就安静省略这一行，不报警")
     return parser
 
 
@@ -2907,6 +3116,12 @@ def main(argv: list[str] | None = None) -> int:
     if summarize_deep_slot(signal_rows, day=today)["count"] > 0:
         deep_slot_strategy = _load_deep_slot_strategy()
 
+    # 分数稳定性：只读**另一个脚本已经算好的产物**（多档回放要二十分钟，体检不
+    # 重算）。产物缺席 / 路径写错 / 坏 JSON 都只是「这一节没有读数」—— 这里的
+    # 返回值永远是完整形状（不可用时 available=False、line 为空串），所以文本
+    # 报表不多一行、`--json` 里也多一个如实的 false，都不进 warnings、不动 rc。
+    stability = stability_summary(args.stability_json)
+
     report = build_report(
         screening_docs=screening_docs,
         bars_newest=bars_newest,
@@ -2921,6 +3136,7 @@ def main(argv: list[str] | None = None) -> int:
         deep_slot_strategy=deep_slot_strategy,
         pairs=pairs,
         staleness=staleness,
+        stability=stability,
         stale_days=args.stale_days,
         buy_line=args.buy_line,
         defense_line=args.defense_line,
