@@ -20734,3 +20734,67 @@ AssertionError: Lists differ: ['SummarizeTest（test_backtest_seed_band.py 与 t
 2. ETF / 个股分臂；
 3. `usable` 与「超额可算天数」分开报；
 4. 只有 `fresh − random5` 稳定为正且 CI 不含 0，才回到 45 段或改生产。
+
+## 第 25 轮 analyze：给「新鲜度值钱」找一把对照尺（随机 5 只）
+
+### 25.1 现在站在哪
+第 23–24 轮把 `staleness_value` 做出来了，真机 34 天给出 `fresh − pool = +1.04pp/5 天`（t=2.29、CI 跨 0），
+但 `decay`（新鲜 vs 滞后）三档全 <1pp 且 CI 跨 0 → 预登记判据不成立，所以**没有升级**。
+现在唯一没排除的可能是：**这 +1pp 根本不是「打分有信息」，而是「只买 5 只」这件事本身**——
+集中持仓在下跌段里天然比等权全池少亏一点（幸存者/离散效应），任何 5 只都会。
+
+要证伪它，只需要一个**随机 5 只**臂。
+
+### 25.2 读代码：控制臂应该插在哪、代价多大
+`backend/scripts/staleness_value.py`：
+- `returns_on(day, series, horizon)`（第 354 行）已经把当天全池的 H 日收益算成 `{代码: 百分比|None}`；
+- `row_for(...)`（第 366 行）拿到 `returns` 与 `k`，`fresh = mean(前 K 只的收益)`、`pool = mean(全部)`；
+- `collect(...)`（第 395 行）逐天调 `row_for`。
+
+**关键结论：随机 5 只不需要重新打分，只是对 `returns` 这个已有 dict 抽样**——成本接近 0
+（每行 20 次抽样、每次 5 个 key，34 天 ≈ 3,400 次抽样）。这意味着控制臂可以做成「默认关、开了不涨运行时间」的开关。
+`backend/engine/staleness.py` 的 `summarize`（第 86 行）与 `format_report`（第 123 行）负责汇总与排版，
+新键要按「没有就整列不出现」的方式加，才能保证 `--control none` 时输出逐字节不变。
+
+### 25.3 契约（下一步直接照这个写）
+**`backend/engine/staleness.py`**
+```python
+def stable_seed(seed: int, day: str) -> int          # sha256(f"{seed}:{day}") 前 8 字节 → 与平台/PYTHONHASHSEED 无关
+def random_control(returns, k, *, draws, seed) -> tuple[float | None, float | None]
+#   有效收益 = [v for v in returns.values() if v is not None]（按代码排序后抽样，保证可复现）
+#   len(valid) <= k → 只有一次「全取」，sd = None
+#   draws <= 0 或 valid 为空 → (None, None)
+#   返回 (抽样均值, 各次抽样均值的样本 sd)
+```
+- 行键追加 `control`、`control_sd`（`--control none` 时不出现，不是写 `null`）；
+- `SUMMARY_KEYS` 末尾追加 `control_mean`、`fresh_vs_control`（同样只在有控制臂时出现）；
+- `format_report` 在有 `control` 时多一列 `对照`，没有时整列不出现。
+
+**`backend/scripts/staleness_value.py`**
+- 新参数：`--control {none,random5}`（默认 `none`）、`--control-draws N`（默认 20）、`--control-seed N`（默认 20261124）；
+- `row_for(..., control_draws=0, control_seed=...)` 与 `collect(...)` 透传；`params` 里记 `control/draws/seed`；
+- 文本报表参数行多一段 `对照 随机5×20 种子 20261124`（只在开启时）。
+
+### 25.4 并行拆分（文件互斥）
+| worker | 负责文件 | 交付物 |
+|---|---|---|
+| `control-lib` | `backend/engine/staleness.py` + `backend/tests/test_staleness.py` | `stable_seed` / `random_control` / 行键与摘要键 / 报表列 + 用例 |
+| `control-cli` | `backend/scripts/staleness_value.py` + `backend/tests/test_staleness_value.py` | 三个新参数、透传、`params` 记录、文本参数行 + 用例 |
+| 我 | journal / HANDOFF / 容器全量 / 真机跑批 | 合并、验证、结论 |
+
+两个 worker 都不碰 `audit_production.py`（本轮不接体检），也不互相碰文件。
+
+### 25.5 预登记（下一相位按这条判）
+1. `--control random5` 连跑两次 `--json` **逐字节一致**（确定性）；
+2. 34 天实跑里 `control_mean` 与 `pool_mean` 的差 **≤0.5pp**（抽样无偏的健全性检查；如超出，先怀疑抽样实现）；
+3. 决策：`fresh − control ≥ +1pp` **且** 5 天块 bootstrap 的 95% CI 不含 0 → 才升级（回到 45 段或改生产）；
+   `fresh − control ≤ 0` → **新鲜度这条线到此为止**，下一轮转「暴露管理 / 换因子」；
+   介于两者之间 → 只加测量天数（把 34 天扩到 60 天），不做任何改动；
+4. `--control none` 时 stdout 与第 24 轮**逐字节相同**（默认不开 = 零影响）；
+5. 容器全量绿（基线 9331）。
+
+### 25.6 风险
+- 抽样噪声：随机 5 只均值的标准差 ≈ 池内单只 H 日收益 sd / √5；20 次抽样能把它压到 1/√20。
+  若 `control_sd` 很大而 `control_mean` 又贴近 `pool_mean`，说明这个对照本身很吵，需要加抽样次数而不是加天数。
+- 分母不一致：`fresh` 的均值可能在「前 5 只里有停牌」时缩成 4 只，而 `control` 永远是 5 只有效收益的均值
+  → 两边口径仍不完全对称。本轮先如实报告 `usable` 与行数，不做加权。
