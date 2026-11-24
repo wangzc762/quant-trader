@@ -245,9 +245,16 @@ def format_report(rows: Iterable[Row] | None, params: Mapping[str, Any] | None =
         f"前 K 重合均值 {show('overlap_mean')}"
     )
     if has_control:
+        control_days = len(_column(rows, "control"))
+        paired_days = sum(
+            1
+            for row in rows
+            if _num(row.get("fresh")) is not None
+            and _num(row.get("control")) is not None
+        )
         lines.append(
-            f"      随机对照 {show('control_mean')} => fresh 相对随机 "
-            f"{show('fresh_vs_control')}"
+            f"      随机对照 {show('control_mean')}（{control_days} 天）=> "
+            f"fresh 相对随机 {show('fresh_vs_control')}（逐日配对 {paired_days} 天）"
         )
     return "\n".join(lines)
 

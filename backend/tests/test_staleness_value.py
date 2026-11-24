@@ -956,7 +956,7 @@ class TestControlArm(_StalenessValueBase):
         header = [line for line in out.splitlines() if line.startswith("day")]
         self.assertEqual(len(header), 1, out)
         self.assertIn("control", header[0], "开了对照臂要加一列")
-        self.assertIn("随机对照 +0.50 => fresh 相对随机 +0.67", out,
+        self.assertIn("随机对照 +0.50（3 天）=> fresh 相对随机 +0.67（逐日配对 3 天）", out,
                       "汇总要多一行「随机对照 vs fresh」")
 
     def test_random5_end_to_end_uses_the_control_arm(self):

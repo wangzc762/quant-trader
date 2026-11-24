@@ -355,7 +355,7 @@ class StalenessControlReportTest(unittest.TestCase):
     def test_control_summary_line_values(self):
         # control 均值 -3.00，fresh 均值 -0.44 => +2.56
         text = st.format_report(self._rows(), {"k": 5})
-        self.assertIn("随机对照 -3.00 => fresh 相对随机 +2.56", text)
+        self.assertIn("随机对照 -3.00（2 天）=> fresh 相对随机 +2.56（逐日配对 2 天）", text)
 
     def test_control_param_renders_draws_and_seed(self):
         # 参数行要能自证「这次报告用的是哪种对照、抽了几次、种子是多少」
