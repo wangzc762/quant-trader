@@ -5240,3 +5240,33 @@ docker exec -w /app quant-scheduler python -m backend.scripts.restart_check
   超时任务（比如今天那次跑了 5 分钟就够的盘后数据）能被覆盖，但长任务仍可能溢出窗口。
 - 守卫**只看当下**：不会帮你排队等窗口结束（自动化脚本不该阻塞 15 分钟）。
 - 「数据库里有 running 行」比时间窗口更可信，所以优先按它判断。
+
+### 第 2 轮 · optimize（2026-11-24）：行情降级——把「行情坏了」和「今天没票」分开
+
+**一句话**：2026-11-23 零信号不是市场结论，是行情快照「有代码没价格」；现在这种日子会落
+`result_status=degraded`，并在体检里多出一行「选股：<date> 行情异常（…）」，不再静默。
+
+**为什么值得先做**：88 份筛选文档里这类日子约每月一次，每次代价是一个完整交易日的信号 +
+一条 `skipped` 状态 + 一份 `succeeded` 的日报。它不花钱，但会让整条流水线假装正常。
+
+**新增能力**
+
+| 能力 | 位置 |
+|---|---|
+| 价格整列不可用 → 重试 1 次 → 显式 `degraded`（不抛异常） | `backend/engine/screener.py:233-277`、`_price_column_usable`（认 `price` 与「最新价」） |
+| 多轮聚合：有降级轮且无候选 → `degraded`（文案「N 轮中有 M 轮行情异常」） | `screener.py` 多轮分支 + `_build_multi_round_doc(degraded_rounds=)` |
+| 两个 API 入口认 `degraded`，文案指向「检查行情源」 | `backend/api/routes.py` |
+| 体检：最新文档处于 degraded/all_rounds_failed 时多一行并进 warnings | `backend/scripts/audit_production.py`（`summarize_screening_status`、`SCREENING_ABNORMAL_STATUSES`） |
+
+**边界（明确不做）**
+- 不做「行数骤降」守卫（`2995 vs 5213` 是另一类信号，`_universe_plausible` 只覆盖 ETF 分页）；
+- 不做部分缺失降级（90% 缺失仍走逐行门槛），否则正常停牌票会反复触发重试；
+- 不加专门告警通道（`_alert_no_candidates` 文案是「零候选」，会误导）。
+
+**验收**：本机 18 + 32 例；容器全量 `Ran 8923 / OK (skipped=51)`；容器 17/17 运行时契约
+（含真实生产文档「最新正常 → 无该视图」、合成 degraded → 行宽 77 列）。
+
+**顺手修掉一颗时间炸弹**：`test_audit_window_thresholds` 的 4 个 CLI 用例用 2026-11-17 夹具，
+但 `main()` 用 `date.today()` 算日线过期 → 今天（11-24）多出一条「日线过期 7 天」而红。
+修法：`_run_main` 里把模块的 `date` 钉成 `TODAY`（`_FixedDate` 只覆盖 `today()`）。
+**待办**：其余 9 个含固定日期的测试文件要逐个确认「是否真的钉住了 today」，别等它们各自到期。

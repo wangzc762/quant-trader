@@ -19439,3 +19439,45 @@ summary       = buy_count 0 / total_count 0 / available_cash 5582.36
 6. 新的 `degraded` 状态在 `routes.py` / `screener.py:812` 两个分支上都有处理，
    且**不会**被前端当成「正常零候选」展示；
 7. 把 11-23 那份真实文档喂进体检工具，能打出「行情价格整列为空」而不是「无候选」。
+
+### 第 2 轮 · optimize（行情降级：no_candidates 不再兼营两种语义，2026-11-24 迭代）
+
+**问题（analyze 已定位）**：2026-11-23 全天零信号 —— 不是「市场没票」，是行情快照「有代码、没价格」
+（`universe_rows=2995` vs 平时 5213，第一道门槛「价格有效」把 2995 条全刷成 0），
+落库 `result_status="no_candidates"`。下游把这个词读成「今天没有票达标」：`pre_market_real` 状态
+`skipped`、日报 `succeeded`、一条告警都没有。88 份文档里这种日子约每月一次，代价是整整一个交易日。
+
+**改了什么（commit `a8520b0`、`d71a417`）**
+
+| 位置 | 改动 |
+|---|---|
+| `backend/engine/screener.py:233-277` | 进入列名标准化之前判定「价格整列不可用」→ `sleep(1.5)` 重试 1 次 → 仍不可用：落 `result_status="degraded"` 文档、`logger.error`、返回 `[]`（`return_result` 时返回 doc），**不抛异常** |
+| `backend/engine/screener.py:_price_column_usable` | 口径与 `_to_float` 一致（有限正数才算有价，补 `math.isfinite` 防整列 inf）；**同时认 `price` 与「最新价」**（守卫跑在 `col_map` 之前，只认英文列会把好快照判成坏快照） |
+| `backend/engine/screener.py` 多轮分支 | `degraded` 轮单独计数，**全无候选且有降级轮时聚合文档落 `degraded`**，文案「N 轮中有 M 轮行情异常」，不再落 `no_candidates` |
+| `backend/api/routes.py` | 手动选股与多轮深度选股都认 `degraded`，文案指向「检查行情源」 |
+| `backend/scripts/audit_production.py` | `summarize_screening_status()` + `SCREENING_ABNORMAL_STATUSES=("degraded","all_rounds_failed")`；`build_report` 末尾追加 `screening_status`（仅异常时）、`format_report` 加一行、**同时进 warnings** |
+| 测试 | 新增 `test_screening_price_guard.py` 18 例、`test_audit_screening_status.py` 32 例 |
+
+**我在这轮否掉/改掉的三处 worker 决定**
+1. **重试异常不许冒泡**：worker 原本让第二次取数异常直接抛出（盘前任务变 `failed`）。我包了 try/except + WARNING
+   —— 守卫的目的是「把静默故障变成显式降级」，不能换成另一种噪音，而且会丢掉「重试前已知价格不可用」这个结论。
+2. **守卫只认英文列是隐患**：我在真机探针里用中文列（`最新价`）构造好快照，被判成坏快照 → 补了中文列兼容。
+   worker 的风险清单第 5 条正是这个，我原先只在评审里接受，实测才发现它会在真实分支上误伤。
+3. **体检的 `degraded` 行进 warnings**：worker 反对理由是「degraded 期间每天 rc=1、重复同一句」。
+   我保留 —— rc 是这套体检唯一的机器信号，不上 rc 就等于又静默一天；去重应在告警路由层做。
+
+**验收**
+- 本机：新模块 `Ran 18 / OK`、`Ran 32 / OK`；邻近 `test_audit_contract`、`test_suite_integrity` 绿。
+- 容器全量：`Ran 9360 tests ... OK`（下一行核对）。
+- 容器运行时 17/17 PASS（真机、只读 + `save=False`）：
+  - `usable_unpriced_is_false` / `usable_priced_is_true`（含中文列）/ `usable_empty_is_false`；
+  - 端到端 `run_screening`：两次取数都无价 → `degraded`、`fetch=2`、`universe_rows` 保留 3、**不写库**；
+  - 重试抛 `RuntimeError` → 仍 `degraded`（不冒泡）；
+  - 多轮聚合：`empty=2 + degraded=1` → `degraded` +「3 轮中有 1 轮行情异常」；`empty=3 + degraded=0` → 仍 `no_candidates`；
+  - 体检：真实生产文档（最新 11-24 正常）→ **无该视图**；把最新文档改成 degraded → 视图正确、行宽 77 列、
+    `选股：2026-11-24 行情异常（行情源返回的整列价格为空（已重试 1 次）｜候选 15）`。
+
+**留作待办**
+1. `degraded` 只有 `logger.error`，没有告警通道（`_alert_no_candidates` 的文案是「零候选」，会误导）；
+2. 只判「整列废」。90% 缺失不会触发降级；`2995 vs 5213` 这类**行数骤降**是独立信号，`_universe_plausible` 只覆盖 ETF 分页；
+3. `fetch_spot_retry` 只在内存 `stage_times` 里，`degraded` 文档不含 `stage_seconds`（文档形状不变，代价是重试耗时没持久化）。
