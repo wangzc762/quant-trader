@@ -20685,3 +20685,52 @@ avg fresh=-3.97 stale=-0.22 pool=-4.20 n_days=2
 2. 分 ETF / 个股两臂，确认 +1pp 不是资产类别混在一起的成分效应；
 3. 把 `usable` 与「超额可算的天数」分开报（现在 `usable` 只要求 `fresh` 有效）；
 4. 只有在 `fresh − random5` 稳定为正且 CI 不含 0 时，才去跑 45 段或改生产。
+
+## 第 24 轮 test：容器全量先红后绿（9331）+ `staleness_value` 真机边界
+
+### 24.1 首跑：2 例红，都在我/worker 新写的测试里
+```
+FAIL: test_warning_would_leak_without_quieting (backend.tests.test_staleness_value.TestNoise...)
+AssertionError: '无主力资金流数据' not found in '' : 对照组必须真的漏出来，否则上一个用例是空转
+
+FAIL: test_testcase_class_names_are_unique (backend.tests.test_suite_integrity.SuiteShapeTest...)
+AssertionError: Lists differ: ['SummarizeTest（test_backtest_seed_band.py 与 test_staleness.py）',
+'_Base（test_preflight_bars.py 与 test_staleness_value.py）'] != []
+```
+`Ran 9331 tests in 229.627s / FAILED (failures=2, skipped=51)`。
+
+### 24.2 红一：TestCase 类名重复（第三类「容器专属红」的变体）
+`test_staleness.py` 的 `SummarizeTest` 撞了 `test_backtest_seed_band.py`，`test_staleness_value.py` 的 `_Base`
+撞了 `test_preflight_bars.py`。**本地跑单模块全绿**——只有整仓 `discover` 才会撞；仓库里本来就有一条
+`test_testcase_class_names_are_unique` 守着这件事，是它替我发现的。改名：`StalenessSummarizeTest`、
+`_StalenessValueBase`。
+
+### 24.3 红二：反面对照依赖了「root 上有没有 handler」
+`test_warning_would_leak_without_quieting` 的本意是「不压静音时这条 warning 会漏出来」。本地绿、容器红：
+`err == ''`。根因不是被测代码，而是**日志 handler 绑定的是创建时的 `sys.stderr`**：整仓跑过之后，root 上
+已经有别的 StreamHandler 盯着真实 stderr，于是 `noise.warning(...)` 记录走那条 handler、不再触发
+`logging` 的「自动 basicConfig 接当前 sys.stderr」；而 `_run()` 是用 `redirect_stderr` 抓的，自然抓不到。
+修法：在回调里**显式挂一个指向当前 `sys.stderr` 的 handler**（用完摘掉），对照组只负责验证「压静音确实有用」。
+
+### 24.4 修复后复跑
+`Ran 9331 tests in 215.071s / OK (skipped=51)`、`fail_markers: 0`、`rc=0`。
+（日志尾部仍有一条 pymongo `Unclosed MongoClient` 的 ResourceWarning，是既有噪声，不影响结果。）
+
+### 24.5 真机边界矩阵（`staleness_value`，20 只样本、只读）
+| 场景 | 结果 |
+|---|---|
+| `--json` 两次 | `identical=YES`；顶层键 `params/rows/summary`；`rows=5` |
+| `--days 0` / `--horizon 0` / `--k 0` | `rc=2`，原文 `分数稳定性：参数不合法：--days 必须 >= 1（收到 0）` 等 |
+| `--lag abc` | `rc=2`，`argument --lag: invalid int value: 'abc'` |
+| `--lag 0` | `rc=0`，**有意**：`--help` 写明「0 表示不做滞后臂」，stale 侧全 `null` |
+| `--days 3 --horizon 3` | `rc=1`，`… 的 24 个交易日里没有可用的测量日（--days 3 / --lag 5 / --horizon 3）` |
+| 清单全是无日线代码 | `rc=1`，`清单里的 2 只代码都没有日线（…）` —— 这就是 23.3 那个「沉默空表」的修复生效 |
+| 文本 vs JSON 汇总 | 一致：`fresh -3.94 vs pool -2.25 => 超额 -1.70`、`decay -2.98`、`前 K 重合均值 +1.80` |
+
+20 只的小样本给出 `fresh_excess −1.70`，与 200 只的 +1.04 方向相反 —— 再次说明 34 天那个 +1pp 不能当结论。
+
+### 24.6 下一轮优先级
+1. `--control random5`：随机 5 只等权（多次取均值），主指标改成 `fresh − random5`，把「打分有信息」与「集中度/幸存者效应」分开；
+2. ETF / 个股分臂；
+3. `usable` 与「超额可算天数」分开报；
+4. 只有 `fresh − random5` 稳定为正且 CI 不含 0，才回到 45 段或改生产。

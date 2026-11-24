@@ -5415,3 +5415,20 @@ Mongo/MySQL。全量（两个偏移）保留为发布前手动动作。
 
 **下一轮优先级**：①`--control random5` 把「打分有信息」与「集中度效应」分开（主指标改成 `fresh − random5`）；
 ②ETF / 个股分臂；③`usable` 与「超额可算天数」分开报；④只有 `fresh − random5` 稳定为正且 CI 不含 0 才考虑 45 段。
+
+## §125 第 24 轮 test：9331 例绿与两条「容器专属红」的教训（2026-11-24）
+
+**结果**：容器全量 `Ran 9331 / OK (skipped=51)`、`fail_markers=0`。首跑是红的（2 例），两例都在新写的测试里：
+
+1. **TestCase 类名重复**（`SummarizeTest` 撞 `test_backtest_seed_band.py`、`_Base` 撞 `test_preflight_bars.py`）——
+   本地跑单模块永远绿，只有整仓 `discover` 才撞；仓库自带的 `test_testcase_class_names_are_unique` 替我抓住了。
+2. **反面对照依赖 root handler**：`test_warning_would_leak_without_quieting` 想证明「不压静音就会漏」，
+   但日志 handler 绑定的是创建时的 `sys.stderr`；整仓跑过之后 root 上已有别的 handler，
+   `redirect_stderr` 抓不到记录。修法是在回调里显式挂一个指向当前 `sys.stderr` 的 handler。
+
+**`staleness_value` 真机边界**（20 只样本）：`--json` 两次逐字节一致；`--days/--horizon/--k` 的 0 全部 rc=2；
+`--lag 0` 是有意的「不做滞后臂」（`--help` 已写明）；无可用测量日、清单全无日线都是 rc=1 且**一行说人话**
+（23.3 那个「全 None 还 rc=0」的沉默失败已被堵住）；文本与 JSON 汇总一致。
+
+**同一样本的方向性**：20 只小样本 `fresh_excess = −1.70`，200 只大样本 `+1.04` —— 方向相反，
+再次说明 34 天那个 +1pp 不能当结论，必须等 `fresh − random5` 对照。
