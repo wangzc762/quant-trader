@@ -2367,6 +2367,8 @@ def format_report(report: dict) -> str:
     stale_text = staleness_line(data)
     # 筛选状态：只读 ``report["screening_status"]``（正常日整块缺席 → 整行不出现）。
     status_text = screening_status_line(data)
+    # 测试库残留：只在真有残留或真有「按路径删库」的落点时补一行（健康时整行为空）。
+    fd_text = fd_issue_line(data)
 
     lines = [
         _HEADER,
@@ -2454,8 +2456,42 @@ def format_report(report: dict) -> str:
     if stale_text:
         lines.append(stale_text)
 
+    # 测试库残留压在最末：它既不是当天的读数，也不是业务指标，而是「这台机器
+    # 自己的卫生」。健康时整行不出现，报表与之前逐字节相同。
+    if fd_text:
+        lines.append(fd_text)
+
     # 兜底：即使调用方塞进超长 warning，也保证「行宽 <=100」这条契约。
     return "\n".join(line[:LINE_WIDTH] for line in lines)
+
+
+# ── 测试库残留（自检；取数失败不抛）──────────────────────────────────────
+
+def summarize_fd_issues(directory: Any = None, *,
+                        hold_seconds: float = 90.0) -> dict | None:
+    """扫临时目录里的残留测试库；任何异常返回 ``None``（体检不能被自检拖挂）。"""
+    try:
+        from backend.scripts import file_descriptor_issues as fdi
+
+        return fdi.collect_report(directory or "/tmp", hold_seconds=hold_seconds)
+    except Exception as exc:                    # noqa: BLE001 - 自检失败只降级
+        logger.debug("测试库自检失败：%s", exc)
+        return None
+
+
+def fd_issue_line(report: Mapping) -> str:
+    """有残留或有「按路径删库」落点时给一行；健康时返回空串。"""
+    data = report.get("fd_issues") if isinstance(report, Mapping) else None
+    if not isinstance(data, Mapping):
+        return ""
+    stale = _fmt_int(data.get("stale_count"))
+    litters = [str(item) for item in (data.get("litters") or []) if str(item)]
+    if stale and stale != "0":
+        hold = _fmt_int(data.get("hold_seconds")) or "?"
+        return _clip_line(f"测试库：残留 {stale} 个未清理（静置 ≥{hold}s）")
+    if litters:
+        return _clip_line(f"测试库：按路径删库的落点 {', '.join(litters)}")
+    return ""
 
 
 # ── 取数（惰性 import；单测一律打桩，绝不连库）──────────────────────────────
@@ -2936,6 +2972,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
     else:
+        report["fd_issues"] = summarize_fd_issues()
         print(format_report(report))
     return 1 if report["warnings"] else 0
 
