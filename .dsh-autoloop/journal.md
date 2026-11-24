@@ -19849,3 +19849,50 @@ if isinstance(value, date):   # 这里的 date 是模块级名字
 2. `_parse_date` 的 `isinstance(value, date)` 是否改成 `datetime.date`（防御性，需评估）。
 3. 时钟实验目前只偏移 `date`、不偏移 `datetime`；把两者都偏移会暴露另一类问题
    （例如 `_now_iso()` 与 `date.today()` 的一致性），但改动容易误伤，需单独设计。
+
+## 第 10 轮 · analyze（2026-11-24）：把时钟偏移做成工具
+
+### 10.1 现状
+HEAD `764289c`；容器全量 8979 绿；正常 / +1 / +365 三种时钟下全量都是 0 失败。
+也就是说：**「不依赖今天」这个性质目前是被证明过的，但没有被守着** —— 它靠的是我
+记得去跑那个 `/tmp/r7_shift_full.py`（一个手工放进容器的临时脚本，仓库里没有）。
+
+这正是上一轮我自己批评过的状态。本轮把它变成仓库里的东西。
+
+### 10.2 只读诊断
+- `backend/tests/_clock.py` 只提供 `pin(module, day)`：patch **被测模块自己的** `date`。
+  这对单个用例够用，但「跑全量」需要的是**进程级**偏移 —— 必须在任何模块 import
+  之前替换 `datetime.date`，否则 `from datetime import date` 抓到的还是原类。
+- 两件事因此不能混为一谈：
+  - 单测里固定时钟 → `_clock.pin(module, day)`（import 之后仍有效）
+  - 全量偏移体检 → 子进程 bootstrap（import 之前替换）
+- 仓库里 `isinstance(x, date)` 出现 **64 处**（`research/backtest.py`、`audit_production.py`、
+  `shadow_benchmark.py`、`scheduler.py` …）。它们不是 bug，但正是「date 被重绑就会
+  说谎」的那类写法 —— 第 8 轮两条陷阱都出自这个形状。
+
+### 10.3 本轮计划（两 worker，文件互斥）
+- `clock-tool`：新建 `backend/scripts/clock_shift_check.py` + `backend/tests/test_clock_shift_check.py`
+  - `--offsets 1,365`（默认）、`--pattern`、`--start-dir`、`--json`、`--timeout`
+  - 每个偏移起一个子进程：bootstrap 里把 `datetime.date` 换成偏移子类，再
+    `unittest discover`；解析 `Ran N` / `OK|FAILED` / 失败用例 id
+  - rc：0 全绿、**3 有依赖今天的用例**、2 参数错、1 内部错误
+  - 文本一人一行，≤100 列；`--json` 给 `{offsets:[{offset,today,ran,status,broken[]}], ok}`
+- `clock-hygiene`：新建 `backend/tests/test_clock_hygiene.py`
+  - 静态守卫：测试文件里**禁止**全局替换时钟（`patch("datetime.date")`、
+    `datetime.date =`、`patch.object(datetime, "date")`），必须走 `_clock.pin(module)`
+  - 允许 `_clock.py` 自身持有子类构造
+  - 附一条「自证不是空转」的用例：喂一段假源码必须被判定违规
+
+### 10.4 预登记
+1. `clock_shift_check --offsets 1,365` 在本仓库上 rc=0、两项都 broken 0
+2. 故意在某个测试里 `date.today()` 取日期做断言 → 工具必须报 rc=3 并点名该用例
+   （这条用 `--pattern` 指向一个临时生成的文件来验，不污染仓库）
+3. 参数错（`--offsets abc`）rc=2；单偏移文本只有一行
+4. 守卫测试：仓库当前 0 违规；把 `patch("datetime.date", …)` 塞进内存样本时红
+5. 容器全量 ≥ 8979 + 新增，且 0 失败
+
+### 10.5 不做
+- 不改那 64 处 `isinstance(x, date)`：生产路径上没有「date 被重绑」这回事，
+  改了是把测试的病传染给生产代码
+- 不偏移 `datetime`：会让 `_now_iso()` 与 `date.today()` 一起动，容易误伤；
+  等有具体问题时再单独设计
