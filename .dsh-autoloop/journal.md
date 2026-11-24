@@ -20798,3 +20798,53 @@ def random_control(returns, k, *, draws, seed) -> tuple[float | None, float | No
   若 `control_sd` 很大而 `control_mean` 又贴近 `pool_mean`，说明这个对照本身很吵，需要加抽样次数而不是加天数。
 - 分母不一致：`fresh` 的均值可能在「前 5 只里有停牌」时缩成 4 只，而 `control` 永远是 5 只有效收益的均值
   → 两边口径仍不完全对称。本轮先如实报告 `usable` 与行数，不做加权。
+
+## 第 26 轮 optimize：随机 5 只对照臂上线 —— 集中度解释被排除，但显著性还差一口气
+
+### 26.1 交付
+| 文件 | 内容 |
+|---|---|
+| `backend/engine/staleness.py` | `stable_seed(seed, day)`（sha256 前 8 字节，与 PYTHONHASHSEED 无关）、`random_control(returns, k, *, draws, seed)`、`CONTROL_SUMMARY_KEYS`、`summarize` 里按**逐日配对差**算 `fresh_vs_control`、报表多一列「control」与一行「随机对照」 |
+| `backend/scripts/staleness_value.py` | `--control {none,random5}`、`--control-draws`（默认 20）、`--control-seed`（默认 20261124）；`row_for`/`collect` 透传；行键 `control`/`control_sd` **只在开启时出现**；`params` 也只在开启时才记这三项 |
+| 测试 | `test_staleness.py` 18 → 51、`test_staleness_value.py` 73 → 95；两模块合计 `Ran 146 / OK` |
+
+两处口径改动是我在合并后自己做的，理由写在下面 26.6。
+
+### 26.2 真机读数（pool_200、`--days 40 --lag 5 --horizon 5 --k 5`、35 行 / 34 可用日）
+| 指标 | 值 |
+|---|---|
+| fresh（分数前 5） | **−0.810** |
+| stale（t−5 日分数前 5） | −1.349 |
+| pool（全池等权） | −1.871 |
+| **control（随机 5 只 × 20 次）** | **−1.846** |
+| fresh − pool | +1.061 |
+| **fresh − control** | **+1.020** |
+| control − pool | **+0.023**（抽样无偏的健全性检查，远小于 0.5pp 阈值） |
+| decay | +0.539 |
+
+统计（本地 `data/r26_stats.py`，5 日块 bootstrap 4000 次）：`fresh − control` 均值 **+1.020pp**、sd 2.633、
+**20/34 天为正**、t=+2.26、**95% CI [−0.043, +1.949]**（跨 0，差一点点）；`control_sd` 中位 2.456pp。
+
+### 26.3 判定
+1. **「只买 5 只」这个解释被排除**：随机 5 只给出 −1.846，几乎正好落在全池 −1.871 上（差 +0.023）。
+   也就是说，那个 +1pp 不是「集中持仓的离散效应」，而是「按分数挑出来的 5 只」确实跑赢了「随便 5 只」。
+2. **但预登记第 3 条没通过**：要求 `≥ +1pp` **且** CI 不含 0。点估计刚好踩线（+1.020），CI 却跨 0（下界 −0.043）。
+3. 按预登记走第三条分支：**不升级、不终止，只加天数**（34 → 60 个测量日），本轮不改任何生产逻辑。
+
+### 26.4 确定性证据
+- 容器里同一参数连跑两次、两个独立进程：`det_identical=YES`，两份 JSON 都是 1322 字节、sha256 前缀 `079cedc51ecfe343` 完全相同。
+- 更早那个「小样本 20 只」的确定性检查**其实是假绿**：宿主机没有 `/app/data/pool_20.txt`，两次都 rc=2、两个空文件 `cmp` 当然相同。
+  如实记在这里 —— 这正是「同一份日志里两条证据看起来都通过、其实有一条没跑」的典型。
+
+### 26.5 口径修正（合并后我自己改的两处）
+1. **`fresh_vs_control` 改成逐日配对差**：`fresh_mean` 与 `control_mean` 可能覆盖不同的天数集合
+   （某天有控制臂却没有分数），直接相减会把「天数不同」混进差值。现在只对「两者都有值」的那天算差、再取均值，
+   与 bootstrap 的口径一致。
+2. **`params` 里控制臂三项只在开启时出现**：否则 `--control none` 的 `--json` 会与上一轮多出三个键，
+   违背「默认关闭 = 输出不变」。文本、rows、summary 本来就已经逐字节不变。
+
+### 26.6 下一轮优先级
+1. 把测量天数从 40 扩到 **70**（预计 60+ 可用日），重跑 `fresh − control`：CI 上界已经离 0 只有 0.04pp，
+   加样本量是最直接的判决；
+2. ETF / 个股分臂（`--by-type`）：确认 +1pp 不是「ETF 在下跌段天然抗跌」的成分效应；
+3. 只有在 60+ 天样本上 `fresh − control` 仍 ≥ +1pp 且 CI 不含 0，才谈 45 段回测或改生产。
