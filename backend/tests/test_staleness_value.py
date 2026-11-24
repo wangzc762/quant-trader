@@ -876,5 +876,60 @@ class TestCodesFileAndHygiene(_Base):
             self.assertNotIn(needle, source, f"只读工具不该出现 {needle!r}")
 
 
+class TestScoreWiring(_Base):
+    """打分入口的模块路径与「全天无分」的沉默失败（第 23 轮真机事故）。"""
+
+    def test_evaluate_symbol_uses_the_engine_module(self):
+        from backend.engine import qbot_strategies as qs
+
+        seen = []
+
+        def fake(code, instrument_type=None, **kwargs):
+            seen.append((code, instrument_type, kwargs.get("as_of_date")))
+            return {"score": 0.5}
+
+        with mock.patch.object(qs, "evaluate_symbol", fake):
+            doc = sv.evaluate_symbol("600001", "stock", "2026-11-24")
+
+        self.assertEqual(doc, {"score": 0.5},
+                         "代理必须真的走到 backend.engine.qbot_strategies")
+        self.assertEqual(seen, [("600001", "stock", "2026-11-24")],
+                         "as_of_date 必须是关键字传入")
+
+    def test_wrong_module_path_is_caught_as_a_single_line(self):
+        """把代理指到不存在的模块路径时，必须 rc 1 + 一行人话，而不是空表。"""
+        table = {key: None for key in _happy_scores()}
+        code, out, err = _run(["--codes-file", "pool.txt", "--lag", "5"],
+                              scores=table)
+        self.assertEqual(code, 1, f"全天无分必须 rc 1，实际 {code}；out={out!r}")
+        self.assertEqual(out, "", "失败时不该打印一张全 None 的表")
+        lines = [line for line in err.splitlines() if line]
+        self.assertEqual(len(lines), 1, f"stderr 应只有一行：{err!r}")
+        self.assertIn("打分都不可用", lines[0])
+        self.assertIn("所有代码的分数都是 None", lines[0])
+        self.assertNotIn("Traceback", err)
+
+    def test_empty_scores_hint_is_none_when_any_score_exists(self):
+        rows = [{"day": "2026-11-24", "fresh": 1.0, "stale": None}]
+        with mock.patch.object(sv, "evaluate_symbol",
+                               lambda code, itype, day: {"score": 0.5}):
+            hint = sv.empty_scores_hint(rows, [("600001", "stock")],
+                                        ["2026-11-24"])
+        self.assertIsNone(hint)
+
+    def test_empty_scores_hint_reports_the_exception(self):
+        def boom(code, instrument_type, day):
+            raise ImportError("cannot import name 'qbot_strategies'")
+
+        with mock.patch.object(sv, "evaluate_symbol", boom):
+            hint = sv.empty_scores_hint(
+                [{"day": "2026-11-24", "fresh": None, "stale": None}],
+                [("600001", "stock")], ["2026-11-24"])
+
+        self.assertIsNotNone(hint)
+        self.assertIn("ImportError", hint)
+        self.assertIn("qbot_strategies", hint)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

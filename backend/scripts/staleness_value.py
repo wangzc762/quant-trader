@@ -190,8 +190,14 @@ def load_bars(code: str, start: str, end: str):
 
 
 def evaluate_symbol(code: str, instrument_type: str | None, day: str) -> Any:
-    """按 ``as_of_date=day`` 算一只代码的筛选文档。"""
-    from backend import qbot_strategies as qs
+    """按 ``as_of_date=day`` 算一只代码的筛选文档。
+
+    模块路径是 ``backend.engine.qbot_strategies``：``backend`` 包根上没有
+    ``qbot_strategies``，写成 ``from backend import qbot_strategies`` 会在
+    运行期 ImportError —— 而 :func:`scores_on` 只丢「单只代码」，整块异常
+    会被吞成「所有分数都是 None」的沉默空结果（第 23 轮真机就是这么空的）。
+    """
+    from backend.engine import qbot_strategies as qs
 
     return qs.evaluate_symbol(code, instrument_type, as_of_date=day)
 
@@ -415,6 +421,45 @@ def collect(plan: Iterable[tuple[str, str | None]],
     return rows
 
 
+def first_score_error(pairs: Iterable[tuple[str, Any]] | None, day: str) -> str:
+    """诊断用：在 ``day`` 上第一次打分**抛错**的原因（正常路径不走这里）。
+
+    只看异常：某只票分数是 ``None`` 很正常（停牌、缺数据），不能当成
+    「打分这一环坏了」；但**所有**代码都拿不到非 ``None`` 的分数时，
+    说明引擎这一层整体失效，返回一句人话。
+    """
+    pairs = list(pairs or ())
+    if not pairs:
+        return "清单为空"
+    for code, instrument_type in pairs:
+        try:
+            doc = evaluate_symbol(str(code), instrument_type, day)
+        except Exception as exc:      # noqa: BLE001 - 只为把原因说成人话
+            return f"{type(exc).__name__}: {exc}"
+        if isinstance(doc, Mapping) and doc.get("score") is not None:
+            return None
+    return "所有代码的分数都是 None"
+
+
+def empty_scores_hint(rows: Iterable[Mapping[str, Any]] | None,
+                      pairs: Iterable[tuple[str, Any]] | None,
+                      days: Iterable[str] | None) -> str | None:
+    """所有测量日都没有任何分数时返回一句人话原因，否则 ``None``。
+
+    ``fresh`` / ``stale`` 全空说明打分这一环整体失效（例如 import 路径写错、
+    引擎不可用）。此时继续打印一张全是 ``None`` 的表、rc 还是 0，读者只会
+    以为「新鲜度没有价值」—— 这正是第 23 轮真机踩到的沉默失败。
+    """
+    rows = list(rows or ())
+    days = list(days or ())
+    if not rows or not days:
+        return None
+    cause = first_score_error(pairs, days[-1])
+    if cause is None:
+        return None
+    return f"所有测量日的打分都不可用（示例：{cause}）"
+
+
 def build_summary(rows: Iterable[Mapping[str, Any]] | None) -> dict[str, Any]:
     """``staleness.summarize`` + 键序固定 + 浮点落 6 位。
 
@@ -600,6 +645,9 @@ def _run(argv: Sequence[str] | None) -> int:
     pairs = [(code, detect_instrument_type(code)) for code in series]
     plan = [(day, lag_day(calendar, day, args.lag)) for day in days]
     rows = collect(plan, pairs, series, args.horizon, args.k)
+    hint = empty_scores_hint(rows, pairs, days)
+    if hint:
+        return _fail(hint, 1)
 
     params = {
         "end": end,
@@ -643,7 +691,9 @@ __all__ = [
     "calendar_days",
     "collect",
     "detect_instrument_type",
+    "empty_scores_hint",
     "evaluate_symbol",
+    "first_score_error",
     "forward_return",
     "lag_day",
     "load_bars",
