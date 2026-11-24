@@ -19396,3 +19396,46 @@ summary       = buy_count 0 / total_count 0 / available_cash 5582.36
 
 **另外**：今天 7 条买入全部落在个股（`candidate_type` 15/15 是 `stock`），
 `rule_upgrade` 4 条、`model` 11 条，`raw_action` 持有 12 / 买入 3 —— 新字段都在正常记录。
+
+### 第 42 轮 · analyze（续：这个故障有多常见、状态词表长什么样）
+
+**频率：罕见，但一旦发生就整天归零**
+
+扫全部 88 份 `mode=real` 的筛选文档：
+
+| 指标 | 结果 |
+|---|---|
+| `价格有效 = 0` 的天数 | **1 / 88**（就是 11-23） |
+| `universe_rows` 众数 | 5,213（正常）；异常日 **2,995** |
+| 另 3 天 `universe=1,501` | 2026-10-26~28，但那三天 `价格有效=1501`、15 只候选，属正常小截面 |
+
+所以这不是一个天天发生的毛病 —— 它大约每月一次的概率，但**代价是一个完整交易日**。
+这决定了修法：**重试（便宜的兜底）+ 显式降级（真正的价值）**，
+而不是加一堆复杂的自动恢复逻辑。
+
+**状态词表（`result_status`）现状**
+
+代码里已经在用的取值：`ok`、`no_candidates`、`disabled`、
+`partial_failed`、`all_rounds_failed`（后两个来自多轮选股）。
+
+问题就出在 `no_candidates` 这个词上：它同时表示两件完全不同的事 ——
+
+- 「市场今天确实没有票同时满足所有门槛」（正常）
+- 「行情快照坏了，价格一列是空的，所有票都被第一道门刷掉」（异常）
+
+11-23 落的就是 `result_status="no_candidates"`。下游看到这个词，只能理解为前者。
+**这是「同一个状态码承载两种语义」的典型案例**，也是为什么整件事完全静默。
+
+**实现时必须一起改的三个消费方**（否则 `degraded` 会走进未定义分支）：
+
+| 位置 | 现在的行为 | 需要的行为 |
+|---|---|---|
+| `backend/api/routes.py:250` | `result_status == "no_candidates"` → 特殊提示 | `degraded` 也走这个分支，但换成「行情异常」文案 |
+| `backend/engine/screener.py:812` | `in ("no_candidates", "disabled")` → 返回空列表 | 加上 `degraded` |
+| `backend/scripts/audit_production.py:2161` | 只投影 `candidates` 与 `result_status` 两个字段 | 已够用，无需改投影 |
+
+**下一相位给 worker 的额外验收条件**（在原计划五条之上）：
+
+6. 新的 `degraded` 状态在 `routes.py` / `screener.py:812` 两个分支上都有处理，
+   且**不会**被前端当成「正常零候选」展示；
+7. 把 11-23 那份真实文档喂进体检工具，能打出「行情价格整列为空」而不是「无候选」。
