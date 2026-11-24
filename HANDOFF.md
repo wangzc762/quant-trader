@@ -5388,3 +5388,30 @@ Mongo/MySQL。全量（两个偏移）保留为发布前手动动作。
    - 口径：`qs.evaluate_symbol(..., as_of_date=t)` 重算分数，`recommendation_track.forward_return`
      算未来收益；fresh / stale(lag) / pool 三组，输出 `fresh_excess`/`stale_excess`/`decay`。
    - 判据：两组超额都 ≤0 → 5 日尺度也无选股价值；fresh ≥+1pp 且 decay ≥+1pp → 新鲜度值钱。
+
+## §124 新鲜度值不值钱：`staleness_value`（2026-11-24）
+
+**做了什么**：新增 `backend/engine/staleness.py`（纯函数）+ `backend/scripts/staleness_value.py`（只读 CLI，
+`--codes-file/--days/--lag/--horizon/--k/--end/--json`），同池同段对比三组 5 日收益：**新鲜臂**（当天分数前 5）、
+**滞后臂**（t−lag 分数前 5）、**全池**等权；输出 `fresh_excess` / `stale_excess` / `decay`。
+`audit_production` 增「分数稳定性」一行（读 `data/score_stability_latest.json`，缺席则文本逐字节不变）。
+
+**真机读数（pool_200，34 个可用测量日，`--horizon 5 --k 5`）**：
+
+| lag | fresh | stale | pool | fresh−pool | decay | decay 95% CI |
+|---|---|---|---|---|---|---|
+| 1 | −0.810 | −0.901 | −1.871 | +1.043 | +0.091 | [−0.92, +0.69] |
+| 5 | −0.810 | −1.358 | −1.871 | +1.043 | +0.548 | [−1.08, +2.40] |
+| 10 | −0.810 | −1.537 | −1.871 | +1.043 | +0.727 | [−1.15, +2.51] |
+
+**判定**：预登记要求「`fresh_excess ≥ +1pp` **且** `decay ≥ +1pp`」→ `fresh_excess` 刚好 +1.04 但三档 decay 全部
+不到 +1pp 且 CI 跨 0 → **判据不成立，不跑 45 段、不改生产**。`fresh−pool` 的 +1pp 也还不能当结论：
+34 天按 5 日持有期重叠（有效样本约 7 个）、CI [−0.20, +2.23] 跨 0、且**缺「随机 5 只」对照**。
+
+**一个值得记住的失败**：第一版真机输出 15 行全 `null` 且 rc=0。根因是 `staleness_value.evaluate_symbol()`
+写成了 `from backend import qbot_strategies`（真身在 `backend.engine`），而 `scores_on()` 逐只吞异常，
+单测又把 `sv.evaluate_symbol` 整体打桩 —— 三处叠加成了「沉默的空表」。修法：改对 import（`207b665`）、
+加 `empty_scores_hint()` 让「全天无分」变 rc 1 一行人话、加 `TestScoreWiring` 一条走真模块的用例。
+
+**下一轮优先级**：①`--control random5` 把「打分有信息」与「集中度效应」分开（主指标改成 `fresh − random5`）；
+②ETF / 个股分臂；③`usable` 与「超额可算天数」分开报；④只有 `fresh − random5` 稳定为正且 CI 不含 0 才考虑 45 段。

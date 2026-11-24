@@ -20608,3 +20608,80 @@ avg fresh=-3.97 stale=-0.22 pool=-4.20 n_days=2
 ### 22.6 不做
 - 不改排序、不改权重、不改刷新预算（先拿到「值多少钱」的证据）。
 - 不跑 45 段回测（那是下一轮，等本轮结论决定要不要跑）。
+
+## 第 23 轮 optimize：`staleness_value`（新鲜度值不值钱）与它给出的第一个诚实的「不」
+
+### 23.1 本轮做了什么
+按 22.4 的预登记实现 `staleness_value`：同一批 200 只标的、同一段日历，**新鲜臂**用「当天及以前」的分数挑前 5，
+**滞后臂**用「t−lag」的分数挑前 5，**全池**等权，三组都按同一持有期 `--horizon` 交易日算收益。
+工具本身只输出三组均值与 `fresh_excess`/`stale_excess`/`decay`，不给结论。
+
+### 23.2 交付物
+| 文件 | 行数 | 用例 |
+|---|---|---|
+| `backend/engine/staleness.py`（新增，纯函数） | 214 | 18 |
+| `backend/scripts/staleness_value.py`（新增，CLI） | 700+ | 73 |
+| `backend/tests/test_staleness.py`（新增） | — | 18 |
+| `backend/tests/test_staleness_value.py`（新增） | — | 73 |
+| `backend/scripts/audit_production.py`（改） | +219 | 36（新） |
+| `backend/tests/test_audit_stability.py`（新增） | — | 36 |
+
+合并后本地三个模块 `Ran 127 tests / OK`；`test_audit*.py` 全套 545 例绿。
+
+### 23.3 真机第一次跑：一张全 `None` 的表，rc 还是 0
+第一次真机（200 只、`--days 20 --lag 5`）输出 15 行，`fresh_mean/stale_mean` 全是 `null`、`usable=0`、
+`pool_mean=-0.79`、**返回码 0**。原因不是数据缺失：
+
+- `staleness_value.evaluate_symbol()` 里写的是 `from backend import qbot_strategies as qs`；
+  `backend` 包根上**没有** `qbot_strategies`（真身是 `backend.engine.qbot_strategies`）→ 每只都 `ImportError`；
+- 而 `scores_on()` 的设计是「单只失败只丢这一只」，于是 200 只全被丢掉，整块变成空字典；
+- 单测全程 `mock.patch.object(sv, "evaluate_symbol", fake)`，**永远走不到那个 import**，所以 69 个用例全绿。
+
+三处一起才构成「沉默失败」：错误的模块路径 + 逐只吞异常 + 打桩打在了接线上。修法三条：
+1. `from backend.engine import qbot_strategies as qs`（`207b665`）；
+2. 新增 `first_score_error()` / `empty_scores_hint()`：所有测量日都没有任何分数时，**rc 1 + 一行说人话的原因**，
+   不再打印一张全 `None` 的表；
+3. 新增 `TestScoreWiring` 4 例，其中一条真的 `mock.patch.object(qs, "evaluate_symbol", …)`，
+   证明代理走到的是 `backend.engine.qbot_strategies`。
+
+### 23.4 修好之后的真机读数（pool_200，`--days 40 --lag 1/5/10 --horizon 5 --k 5`）
+| lag | 可用于日 | fresh | stale | pool | fresh−pool | stale−pool | decay |
+|---|---|---|---|---|---|---|---|
+| 1 | 34 | −0.810 | −0.901 | −1.871 | **+1.043** | +0.952 | +0.091 |
+| 5 | 34 | −0.810 | −1.358 | −1.871 | **+1.043** | +0.496 | +0.548 |
+| 10 | 34 | −0.810 | −1.537 | −1.871 | **+1.043** | +0.317 | +0.727 |
+
+显著性（本地 `data/r23_stats.py`，按 5 天块重抽样的 bootstrap，4000 次）：
+
+- `fresh − pool`：均值 **+1.043pp/5 天**、sd 2.66、t=+2.29、21/34 为正、95% CI **[−0.20, +2.23]**（跨 0）；
+- `decay`：lag1 **+0.09**（CI [−0.92, +0.69]）、lag5 **+0.55**（CI [−1.08, +2.40]）、lag10 **+0.73**（CI [−1.15, +2.51]）—— 三档全跨 0；
+- 前后半段 `fresh−pool` = +1.26 / +0.83（同号）；
+- 上涨日 +1.20pp（n=6）/ 下跌日 +1.01pp（n=28）—— 不是「只是防御」。
+
+### 23.5 判定：预登记第 4 条不成立 → 不升级
+22.4 写死：`fresh_excess ≥ +1pp` **且** `decay ≥ +1pp` 才算「新鲜度值钱」。
+本轮 `fresh_excess` 到了 +1.04，但 **三档 decay 都不到 +1pp**（最大 0.73，且 CI 跨 0）→ 判据不成立。
+因此**不跑 45 段「同池同时 vs 滞后 5 日」两臂**，也不动刷新预算、不动排序。
+
+同时必须说清 `fresh_excess` 这个 +1pp 是什么：
+1. 34 个测量日按 5 天持有期**重叠**，有效独立样本约 7 个；t=2.29 在这个前提下不算证据；
+2. CI 跨 0；
+3. 前 5 只的同等权与全池等权的**分母不同**（前者可能只有 4 只有有效收益）；
+4. 最要命的对照还缺：**随机 5 只**。在下跌段里，任何 5 只集中持仓的均值都可能高于全池均值 0.1pp 量级的差别，
+   只有「fresh − random5」才能把「打分有信息」和「集中度/幸存者效应」分开。
+
+结论一句话：**技术分在 5 日尺度上可能有极弱的信息，但「数据新鲜度值钱」这条本轮被证伪**。
+
+### 23.6 本轮踩到的坑
+1. **打桩打在接线上 = 接线永不被测**（上面 23.3 的根因）；以后每个取数代理至少有一条用例走真模块。
+2. **PowerShell `Set-Content -Encoding UTF8` 会把 .py 改成 CRLF + BOM**：我改一行断言时踩了，随后用
+   python 读 `utf-8-sig`、替换 `\r\n`、`newline="\n"` 写回才恢复（`git diff --stat` 只剩 107 行）。
+3. **ssh 会随机抖动**：同一批次里一条 `git reset` 超时、随后 `docker exec` 又「banner exchange」超时；
+   结论是**部署后必须回读 `git rev-parse --short HEAD`** 再跑实验，否则会在旧代码上得出「修复无效」。
+4. `--days 5 --horizon 5` 必然没有可用测量日（尾部 `horizon` 天要留给未来收益），冒烟因此 rc 1 —— 口径正确，但容易误读。
+
+### 23.7 下一轮优先级
+1. `staleness_value` 增 `--control random5`（每天抽 5 只随机等权，多次取均值），把 `fresh − random5` 做成主指标；
+2. 分 ETF / 个股两臂，确认 +1pp 不是资产类别混在一起的成分效应；
+3. 把 `usable` 与「超额可算的天数」分开报（现在 `usable` 只要求 `fresh` 有效）；
+4. 只有在 `fresh − random5` 稳定为正且 CI 不含 0 时，才去跑 45 段或改生产。
