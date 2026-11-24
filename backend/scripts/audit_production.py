@@ -1188,6 +1188,11 @@ def summarize_staleness(staleness: dict | None = None) -> dict | None:
     lags = _lag_triplet(staleness)
     if lags is not None:
         view.update(zip(LAG_KEYS, lags))
+        # 滞后基准日（最后结算日）。缺席时渲染层退回 `last_trading_day`，
+        # 那是「今天」，会让「相对 …」差一天 —— 新读数一定带着它。
+        basis = _text(staleness.get("lag_basis"))
+        if basis:
+            view["lag_basis"] = basis
     return view
 
 
@@ -2133,7 +2138,9 @@ def staleness_line(report) -> str:
         median, p90, worst = lags
         if worst <= LAG_WARN_DAYS:
             return ""                       # 两周内轮到过：不占一行
-        last_day = _text(block.get("last_trading_day"))
+        # 基准日优先用 `lag_basis`（滞后的真实基准 = 最后结算日）；
+        # `last_trading_day` 是「今天」，拿它拼「相对 …」会差一天。
+        last_day = _text(block.get("lag_basis")) or _text(block.get("last_trading_day"))
         relative = f"（相对 {last_day}）" if last_day else ""
         return _clip_line(
             f"日线滞后：中位 {median} 天｜p90 {p90} 天｜最长 {worst} 天{relative}")

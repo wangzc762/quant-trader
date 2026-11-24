@@ -185,7 +185,8 @@ class BarStoreLagStalenessTest(BarStoreLagCase):
         # 键序稳定：oldest 之后、note 之前就是三个新键
         self.assertEqual(list(out), [
             "available", "symbols", "last_trading_day", "stale_count",
-            "stale_ratio", "oldest", "lag_median", "lag_p90", "lag_max", "note",
+            "stale_ratio", "oldest", "lag_median", "lag_p90", "lag_max",
+            "lag_basis", "note",
         ])
         # 既有键的名字与取值一个都没动
         self.assertIs(out["available"], True)

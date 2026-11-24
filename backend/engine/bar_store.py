@@ -587,6 +587,10 @@ def staleness() -> dict:
     lag = _lag_stats(rows, settled_day)
     if lag:
         out.update(lag)
+        # 滞后的基准日是「最后结算日」，不是 `last_trading_day`（那是今天）。
+        # 不把这个日子一起交出去，渲染层只能拿 `last_trading_day` 去拼
+        # 「相对 2026-11-24 最长 6 天」—— 基准差一天，读起来就自相矛盾。
+        out["lag_basis"] = settled_day
     if core:
         out["core_symbols"] = len(core)
         out["core_stale"] = [{"code": c, "last": d} for d, c in core_stale]

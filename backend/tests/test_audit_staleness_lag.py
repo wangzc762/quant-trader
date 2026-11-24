@@ -140,6 +140,15 @@ class AuditStalenessLagLine(unittest.TestCase):
             _line(lag_max=11, last_trading_day="   "),
             "日线滞后：中位 1 天｜p90 4 天｜最长 11 天")
 
+    def test_lag_basis_wins_over_last_trading_day(self):
+        # ⑥ 滞后相对的是「最后结算日」，而 last_trading_day 是「今天」。
+        # 两者差一天时，括号里必须写基准日，否则「相对 11-24 最长 6 天」
+        # 和「相对 11-23 算出的 6 天」自相矛盾。
+        self.assertEqual(
+            _line(lag_max=11, lag_basis="2026-11-23",
+                  last_trading_day="2026-11-24"),
+            "日线滞后：中位 1 天｜p90 4 天｜最长 11 天（相对 2026-11-23）")
+
     def test_lag_branch_ignores_ratio(self):
         # ⑥ 判定顺序：有滞后三键就只认 lag_max —— 陈旧率 0（或干脆缺失）也要出
         # 行。比例口径只在三键缺席时兜底。
