@@ -19757,3 +19757,67 @@ test_research.WeeklyReportTest.test_complete_week_is_succeeded
 ### 7.7 不做
 - 不把 `date.today()` 全仓换成注入式时钟（改造面太大，收益只在这 5 条上）
 - 不为了让它绿而放宽断言（比如把 `assertEqual(rc, 1)` 改成 `assertIn(rc, (0, 1))`）
+
+## 第 8 轮 · optimize（2026-11-24）：两条「类型同一性」陷阱
+
+### 8.1 修了什么
+第 7 轮的时钟偏移实验点名 5 条会随时间腐烂的用例。本轮全部修掉，并补了防回归设施：
+
+| 文件 | 改动 | 结果 |
+|---|---|---|
+| `backend/tests/test_audit_equity_gaps.py` | +47/−7：引入 `_PinnedDate(2026-11-17)` + `_pinned_days()`，`_run_main` 用 `mock.patch.multiple(m, date=_PinnedDate, ...)` | 32 例绿，+1/+365 偏移下也绿 |
+| `backend/tests/test_research.py` | +99/−7：日历谓词改鸭子类型；周报的周次改从「刚写入的运行记录」推导；新增 1 条降级契约用例 | 107 例绿，+7/+365/+730/−365 都绿 |
+| `backend/tests/_clock.py`（新） | `fixed_date(day)` + `pin(module, day)` 上下文 | — |
+| `backend/tests/test_clock_canary.py`（新 10 例） | 假时钟自身行为 + 「7 天窗口跟随 `_beijing_today`」金丝雀 | 绿 |
+
+容器全量：**`Ran 8979 tests in 222.891s / OK (skipped=51) / rc=0`**（8968 + 10 + 1）。
+
+### 8.2 陷阱一：`isinstance(x, date)` 在 `date` 被换掉之后会撒谎
+第一个 worker 挖到的根因很隐蔽。体检的 `_parse_date` 开头是：
+
+```python
+if isinstance(value, date):   # 这里的 date 是模块级名字
+    return value
+```
+
+时钟实验把 `datetime.date` 换成了 `ShiftedDate` 子类，而模块 import 时抓到的就是子类。
+于是测试夹具里那些**普通 `date` 实例**全都 `isinstance(..., ShiftedDate) == False` →
+`_parse_date` 返回 `None` → 整条净值序列读不出来 → 缺口检测根本不跑 → `rc` 从 1 变 0。
+
+关键点：**这不是「时钟算错了」，是「类型同一性被打破了」**。所以修法不是改算术，
+而是让夹具也用 `_PinnedDate` 的实例（子类），并显式把模块的 `date` 钉成这个子类。
+生产代码在真实环境下没有这个问题（无人会去 rebind `datetime.date`），但如果要
+防御性一点，`isinstance(value, datetime.date)` 可以彻底消除这个陷阱 —— 本轮不动生产码。
+
+### 8.3 陷阱二：两个时钟，两个周
+第二个 worker 遇到的更有意思。`WeeklyReportTest` 用 `date.today()` 取「本周」，
+但运行记录的时间戳来自 `datetime.now(SHANGHAI)`。时钟实验只换了 `date` 类、
+**没换 `datetime`** → 查询用 2027-W47、记录却是 2026-W48 → 查不到 → `partial`。
+
+正确做法不是「把两个时钟一起换」，而是**让查询锚点来自数据本身**：
+读刚写入的那条运行记录，用它的 `started_at` 推导周次。这样两个时钟怎么错位都无所谓。
+
+顺带把日历谓词从 `isinstance(day, date) and day.weekday() < 5` 改成
+`getattr(day, "weekday", None)` 鸭子类型 —— 同一类陷阱的第二种形态。
+
+### 8.4 新增的契约用例
+`QualityGateDegradedCalendarContractTest.test_no_trusted_calendar_is_partial_with_degraded_warning`：
+只把 `trade_calendar.covers` 打成 False（让 ① 直接短路），断言结果是 `partial`、
+`detail["degraded"] is True`、`source` 以 `benchmark:`/`union` 开头、且带「缺口率分母来自样本并集」。
+
+它把今天偶然出现的行为变成了**被记录的契约**：以后谁改了降级标记，这条会红。
+反向演练（把 `_DEGRADED_PREFIXES` 在内存里清空）证明它真的会红。
+
+### 8.5 我这一轮的产出
+- `_clock.py`：`fixed_date(day)` 与 `pin(module, day)`。刻意只做「patch 被测模块自己的
+  `date`」这一种形态 —— 全局替换 `datetime.date` 只对「在所有 import 之前」生效，
+  在测试里是错觉。
+- `test_clock_canary.py`：10 例，其中 3 例钉住「体检 7 天窗口跟随 `_beijing_today`，
+  且显式 `today` 优先」。写它时我自己错了一次：以为锚点 +3 天两行都还在，实际
+  窗口含首尾共 7 天，最早那行恰好掉出去 —— 断言改成 `[2, 1, 0]`，并在 docstring
+  里把这三个数写清楚。
+
+### 8.6 下一相位
+1. 用 +365 偏移重跑全量，确认这 5 条不再出现（本轮只验了单文件级别）
+2. `test_db_isolation` 在 +1 偏移下曾报错，需确认是否临时库残留（与时钟无关）
+3. 是否给 `_parse_date` 加 `datetime.date` 防御（小改动，但要评估对既有脏值处理的语义影响）
