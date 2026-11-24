@@ -15,6 +15,12 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# 价格守卫里的「等 1.5 秒再取一次」。单独绑一层而不是直接 `time.sleep`：
+# 测试要断言「守卫只睡一次」，若 patch 的是全局 `time.sleep`，同进程里别的
+# 重试（Mongo/HTTP 退避）也会被记账 —— 线上容器实测过一次 `call_count=267`
+# 的假红。绑成本模块的 `_sleep`，断言才只数守卫自己的那一次。
+_sleep = time.sleep
+
 # 跨境品种名称关键词（配合 513 代码前缀一起过滤 QDII/港股/海外指数类）
 _QDII_NAME_PAT = (
     "纳指|纳斯达克|标普|道琼斯|美国|德国|法国|日经|日本|印度|越南|沙特|"
@@ -245,7 +251,7 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
             if "price" not in getattr(df, "columns", ())
             else "price 列全为空/0/非数值",
         )
-        time.sleep(1.5)
+        _sleep(1.5)
         # 重试自身也可能抛（DNS 超时/连接重置）。这里必须吞掉：守卫的目的是
         # 「把静默的行情故障变成显式降级」，若重试异常直接冒出 run_screening，
         # 盘前任务会变成 failed —— 那是另一种噪音，而且丢掉了「重试前就已

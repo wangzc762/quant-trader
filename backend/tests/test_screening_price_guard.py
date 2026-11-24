@@ -133,8 +133,9 @@ def _guard_run(fetches, *, save=True, return_result=True, cfg=None):
         stack.enter_context(mock.patch.object(
             screener, "_insert_screening_doc",
             side_effect=lambda doc, strict=False: saved.append(doc) or "id"))
-        # 守卫里的 time.sleep(1.5) 绝不能真的睡
-        sleep = stack.enter_context(mock.patch("time.sleep"))
+        # 守卫里的等待绝不能真的睡；打桩在本模块的 `_sleep` 上，这样别的
+        # 重试（Mongo/HTTP 退避）不会把 `call_count` 记进来。
+        sleep = stack.enter_context(mock.patch.object(screener, "_sleep"))
         result = screener.run_screening(
             mode="sim", save=save, return_result=return_result)
     return result, saved, fetch, sleep
