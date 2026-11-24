@@ -20047,3 +20047,77 @@ HEAD `82ad11d`；容器 9009 绿；时钟工具 `backend/scripts/clock_shift_che
 - 不在交易日时段跑（周六 10:00 已避开 `weekly_report`/`rebuild`）
 - 不做「失败自动开 issue/通知」—— 现有日报会把失败任务列出来，够用
 - 不改工具的超时默认值（父进程 `--timeout` 已能兜底）
+
+## 第 14 轮 · optimize（2026-11-24）：时钟体检接入周六 10:00
+
+### 14.1 为什么要把「体检」变成任务
+工具已经能跑（`clock_shift_check.py`），但只有我记得时才跑。上一相位把它记为
+唯一未闭环项：**一个没人自动跑的检查，等于没有**。
+
+### 14.2 交付
+| 文件 | 改动 |
+|---|---|
+| `backend/scripts/clock_shift_check.py` | `--pattern` 支持逗号分隔（708 → 954 行）；单 pattern 走原路径 |
+| `backend/schedule_spec.py` | `DEFAULT_SCHEDULE` 加 `clock_shift_check`（周六 10:00，第 17 项） |
+| `backend/job_defs.py` | `CLOCK_SHIFT_PATTERNS` / 子进程超时 1200s / `_job_clock_shift_check` / 注册 |
+| `backend/tests/test_clock_shift_patterns.py` | 新建 594 行 / 28 例 / 7 类 |
+| `backend/tests/test_job_clock_shift.py` | 新建 245 行 / 16 例 / 4 类 |
+| `backend/tests/test_job_window.py`、`test_job_registry.py` | 同步写死的时刻表/任务数（16→17、19→20） |
+
+只跑**日期敏感、副作用低**的五个文件，不跑全量：
+
+```
+test_audit_*.py  test_research*.py  test_job_window*.py
+test_weekly_report*.py  test_shadow*.py
+```
+
+理由：全量两个偏移 ≈ 8 分钟，而且套件里有真会跑 `daily_report` 的用例。体检要起
+子进程跑测试，把要 Mongo 的用例拖进来，等于把「日期体检」变成「环境探测」，红了
+也不知道该改哪边。
+
+### 14.3 真机
+工具（容器内，5 个 pattern，单偏移）：
+```
+偏移 +1 天（2026-11-25）：Ran 931 / OK，失败 0（5 个 pattern）
+  - test_audit_*.py：Ran 509 / OK
+  - test_research*.py：Ran 133 / OK
+  - test_job_window*.py：Ran 61 / OK
+  - test_weekly_report*.py：Ran 57 / OK
+  - test_shadow*.py：Ran 171 / OK
+```
+任务函数真实触发：`status=succeeded`、**elapsed 12.3s**、`时钟体检通过：+1 天，Ran 931`。
+注册日志：`[clock_shift_check] 已注册：10:00 周六`；`restart_check` rc=0；
+`DEFAULT_SCHEDULE` 17 项。
+
+### 14.4 一次自己造成的假红（重要）
+第一版容器全量 `Ran 9053 / FAILED (errors=1)`：
+```
+ERROR: test_db_isolation.DbIsolationGuardTest.test_writes_go_to_temp_database
+sqlite3.OperationalError: no such table: signals
+```
+原因不是产品 bug：我**同时**在容器里跑了时钟体检（它起 5 个子进程，每个都 import
+`backend.tests`），而 `backend/tests/__init__.py` 会在 import 时删掉**共享的**
+`/tmp/quant-trader-test.db` —— 全量套件正拿着那个库，文件被删、`_SCHEMA_READY`
+仍是 True，于是 `no such table`。
+
+修法：测试库改成**进程专属**文件名 `quant-trader-test-<pid>.db`，并 `atexit` 清掉
+自己的 `-wal/-shm/-journal`。这样并发跑两套测试也不会互踩，也不再需要「启动时删上
+一次的文件」那段逻辑（每个进程本来就是空库）。重跑（不并发）：`Ran 9053 / OK
+(skipped=51) / rc=0`。
+
+**教训**：`/tmp` 里的固定文件名 + 「启动时删除」= 任何并发都是竞态。测试基础设施
+也会被自己的工具踩。
+
+### 14.5 验收
+- 本机：受影响模块 `Ran 150 / OK`（clock 相关 9 个模块）；`test_job_registry +
+  test_scheduler_registration` `Ran 84 / OK`；`test_db_isolation + suite_integrity +
+  clock_patterns` `Ran 36 / OK`
+- 容器全量：`Ran 9053 tests in 225.940s / OK (skipped=51) / rc=0`（9009 + 28 + 16）
+- 任务真实触发 **12.3s**（预登记要求 < 10 分钟）
+- `restart_check` 重启后 rc=0
+
+### 14.6 下一相位
+1. 周六 10:00 首次真实调度（2026-11-28）—— 核对台账里有一次 succeeded、Ran 约 900
+2. `--pattern` 与 `--offsets` 的空项语义不对称（`"a.py,"` 容忍尾逗号、`--offsets "1,"`
+   报错），要么统一、要么在 `--help` 里写明
+3. 若周六那次变红，第一件事是看摘要里的坏用例 id —— 那一行就是这轮改动的全部意义

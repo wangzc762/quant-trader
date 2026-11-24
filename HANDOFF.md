@@ -5297,3 +5297,36 @@ docker exec -w /app quant-scheduler python -m backend.scripts.restart_check
 ### §121.6 回滚
 `bar_store` / `audit_production` 都只增不改：删掉滞后块即回到上一轮行为；
 旧读数（无滞后键）逐字节等价于改动前。
+
+## §122 时钟体检进排期（2026-11-24）
+
+### 122.1 一句话
+「测试是否依赖今天」从「我记得时才跑」变成周六 10:00 自动跑一次，只跑日期敏感的
+五个文件（约 12 秒），失败时台账摘要里直接点名是哪条用例。
+
+### 122.2 为什么是这五个文件
+`test_audit_*` / `test_research*` / `test_job_window*` / `test_weekly_report*` /
+`test_shadow*` —— 历史上依赖 `date.today()` 的坏用例全在这几处，且都不需要
+Mongo/MySQL。全量（两个偏移）保留为发布前手动动作。
+
+### 122.3 能力
+| 命令 / 配置 | 作用 |
+|---|---|
+| `python -m backend.scripts.clock_shift_check --offsets 1,365` | 手动跑（rc 3 = 有依赖今天的用例） |
+| `--pattern "a.py,b.py"` | 只跑指定文件（逗号分隔，本任务用的就是它） |
+| `scheduler.jobs.clock_shift_check.paused=true` | 停掉周六那次（不用改代码） |
+
+### 122.4 失败长什么样
+```
+时钟体检失败：1 条用例依赖今天（backend.tests.test_x.Y.test_z）
+```
+同时进 `warnings`，日报的失败任务列表里能看到。
+
+### 122.5 验收
+容器 `Ran 9053 / OK (skipped=51)`；任务真实触发 12.3s / Ran 931；注册日志
+`已注册：10:00 周六`；`restart_check` rc=0。
+
+### 122.6 踩过的一个坑
+测试库原来是 `/tmp/quant-trader-test.db` + 「启动时删除」，并发跑两套测试时后启动
+的那个会删掉前一个正在用的库，表现成 `no such table: signals`。已改成
+`quant-trader-test-<pid>.db` + `atexit` 清理。
