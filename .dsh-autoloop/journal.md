@@ -20499,3 +20499,47 @@ lag=20  汇总 rho 均值 -0.184  中位 -0.375  Top5 1.333  结论 insufficient
    意味着平滑的收益有限，但值得一测（成本极低）。
 3. `topk` 在 n=200 下太稀（2.5% 尾部），换成「前 10% 重合率」更有意义。
 4. 把 `score_stability` 的阶梯接进体检的周级摘要（一行）。
+
+## 第 21 轮 · test（2026-11-24）：9204 例绿，顺手堵住 `--days` 的静默忽略
+
+### 21.1 容器全量
+- 修复前（HEAD `7a0aba2`）：`Ran 9201 tests in 242.646s / OK (skipped=51) / rc=0`，`fail_markers 0`。
+  上轮 9165 + 36 = 9201（36 = 两个新测试模块的净增）。
+- 修复后（HEAD `9933a8c`）：`Ran 9204 tests in 226.491s / OK (skipped=51) / rc=0`，0 失败。
+
+### 21.2 真机边界矩阵（生产容器，20 只样本 `pool_20_small.txt`）
+| 检查 | 结果 |
+|---|---|
+| `--json` 两次逐字节 | `identical: True` |
+| JSON 顶层键 / 参数键 | `params/rows/aggregate`；宇宙模式 `params` 无 `days` |
+| `--lags 0` / `1,abc` / 空串 | 均 `rc=2`，`--lags 不合法：'0' 必须 >= 1` / `'abc' 不是整数` / `逗号之间不能有空项` |
+| `--days 3` 文本 | 首屏 `注意：可用天数不足（3 < 5），以下数字仅供参考` |
+| `--lags 1,2,5` | `ladders` 按请求顺序 `[(1,3,3),(2,3,3),(5,3,3)]`，`rows` 9 行 = 3 天 × 3 档 |
+| `--lags 1,20` 只有 3 天 | 仍出两档，lag20 正常算（`usable=3`），不崩 |
+
+### 21.3 这轮抓到的真问题：宇宙模式下 `--days` 被静默忽略
+起因是我做边界检查时按直觉传 `--days 1/2/3/5`，结果**四种取值返回的天数完全一样**
+（都是 2 天）——因为宇宙模式的测量日走 `measurement_days(calendar, args.window, end)`，
+`--days` 只在文档模式生效，而 `argparse` 照收不误、不报错。
+
+修法（commit `9933a8c`）：
+- `--days` 默认值从 `DEFAULT_DAYS` 改成 `None`（`DEFAULT_DAYS = 10`，我一开始还记成 20，被自己的新用例抓出来）；
+- 文档模式：`days = DEFAULT_DAYS if args.days is None else args.days`，后续全部改用这个局部量；
+- 宇宙模式：显式给了 `--days` 就往 stderr 打一行
+  `分数稳定性：宇宙模式忽略 --days，测量天数由 --window 决定`（**不动 stdout**，JSON 仍可逐字节比对）；
+- 校验改成 `args.days is not None and args.days < 1`，所以 `--days 0` 在任何模式下仍是 `rc=2`；
+- 新增 3 个用例：宇宙模式提示且 `params` 无 `days`、宇宙模式 `--days 0` 仍拒、文档模式默认 `days == DEFAULT_DAYS`。
+
+真机复核：`rc=0`、stderr 出现提示、`params` 只有 `window`、测量天数为 2（由 `--window` 决定）。
+
+### 21.4 顺带记下的两个事实
+1. `DEFAULT_DAYS = 10`、`DEFAULT_WINDOW = 40`、`DEFAULT_LAG = 5`、`DEFAULT_TOP = 5` ——
+   模块 docstring 里的示例写的是 `--days 20`，那是示例不是默认值，容易记混。
+2. 容器里 `full_suite_r21.txt` 约 26 KB；`docker exec … sh -c "grep …"` 这种带引号的
+   远程 grep 仍会被 PowerShell 吃掉引号，读文件一律用「写 `.py` → `scp` → `docker cp`」。
+
+### 21.5 下一轮优先级
+1. 同日帧 vs 滞后 5 日帧各跑 45 段回测，量化「数据新鲜度值多少钱」（上一轮定的第一优先级，尚未做）。
+2. 两日平滑 `mean(score_{t-1}, score_t)` 对 IC 的影响（成本极低）。
+3. `topk` 在 n=200 下太稀（2.5% 尾部），换成「前 10% 重合率」。
+4. 把阶梯接进体检周级摘要（一行）。
