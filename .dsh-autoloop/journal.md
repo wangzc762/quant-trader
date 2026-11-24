@@ -20848,3 +20848,79 @@ def random_control(returns, k, *, draws, seed) -> tuple[float | None, float | No
    加样本量是最直接的判决；
 2. ETF / 个股分臂（`--by-type`）：确认 +1pp 不是「ETF 在下跌段天然抗跌」的成分效应；
 3. 只有在 60+ 天样本上 `fresh − control` 仍 ≥ +1pp 且 CI 不含 0，才谈 45 段回测或改生产。
+
+## 第 27 轮 test：9386 例绿、旧版逐字节回归通过、对照行补上配对天数
+
+### 27.1 容器全量
+`Ran 9386 tests in 219.227s / OK (skipped=51)`、`fail_markers: 0`、`rc=0`（基线 9331 + 新增 55 例）。
+
+### 27.2 预登记逐条核对
+| 编号 | 判据 | 结果 |
+|---|---|---|
+| ① | `--control random5` 两次 `--json` 逐字节一致 | **通过**（同一参数两次 `cmp` 相同） |
+| ② | `control_mean` 与 `pool_mean` 差 ≤0.5pp | **通过**（+0.023pp，第 26 轮已测） |
+| ③ | 决策：`≥+1pp` 且 CI 不含 0 | **未通过**（+1.020，CI [−0.043, +1.949]）→ 按预登记只加样本 |
+| ④ | `--control none` 与上一轮**逐字节**相同 | **通过**（见 27.3） |
+| ⑤ | 容器全量绿 | **通过**（9386） |
+
+### 27.3 旧版 vs 新版逐字节回归（真机数据）
+用 `git show d58d586~1:backend/scripts/staleness_value.py` 取出**未含对照臂的旧脚本**，与新版在
+`--control none --days 8 --lag 5 --horizon 2` 下比同一份真机数据：
+
+```
+old_rc=0
+new_rc=0
+none_identical=YES
+```
+
+这条比单测更硬：它证明「默认关闭 = 行为完全没变」，而且是在真实数据、真实取数路径上比的。
+
+**这一步之前失败过两次，两次都值得记**：
+1. 第一次 `extract_rc=127` —— 容器里根本没有 `git`，`git show` 在容器内跑不了；要在宿主机取出再 `docker cp`。
+2. 第二次 `SyntaxError: Non-UTF-8 code starting with '\xff'` —— PowerShell 的 `>` 重定向把文件写成了 **UTF-16LE**；
+   换成 `python -c "subprocess.run(['git','show',...]).stdout"` 写字节才拿到真 UTF-8。
+
+### 27.4 边界矩阵（真机、只读）
+| 场景 | 结果 |
+|---|---|
+| `--control random5 --control-draws 0` | `rc=2`，`分数稳定性：参数不合法：--control-draws 必须 >= 1（收到 0）` |
+| `--control none --control-draws 0 / -3` | `rc=0`（未开对照臂时这两个参数不生效，与文档一致） |
+| `--control none --control-seed -1` | `rc=0`（同上） |
+| `--lag 0 --control random5` | `rc=0`，行里 `stale/overlap/decay` 全 `None`、`control/control_sd` 有值 |
+| 同一参数两次（对照开） | `control_identical=YES` |
+
+### 27.5 本轮发现并当场修掉的一个「看起来对、算不通」的显示
+文本报表原来写：
+
+```
+汇总：… fresh -1.21 vs pool -1.13 => 超额 -0.07
+      随机对照 -0.98 => fresh 相对随机 +0.18
+```
+
+读者会问：−1.21 减 −0.98 明明是 −0.23，怎么写着 +0.18？原因是 `fresh_vs_control` 用的是
+**逐日配对差**（只有「当天同时有 fresh 与 control」的行参与），而两个均值覆盖的天数不同
+（这一例：control 10 天、配对 9 天）。数值是对的，写法是误导的。
+
+修法（只动「开了对照臂」才会出现的那一行，`--control none` 的文本不受影响）：
+```
+      随机对照 -0.98（10 天）=> fresh 相对随机 +0.18（逐日配对 9 天）
+```
+同时更新两处断言（`test_staleness.py`、`test_staleness_value.py`）。改完 146 例本地绿、容器 9386 绿。
+
+### 27.6 另一条要带进下一轮的观察：抽样次数的噪声
+同一窗口（8 天）、同一 `--control-seed`，只改 `--control-draws`：
+
+| draws | control_mean | fresh_vs_control |
+|---|---|---|
+| 5 | −0.608 | −0.563 |
+| 20 | −0.593 | −0.578 |
+| 100 | −0.802 | −0.328 |
+
+5 次与 20 次几乎一样，100 次却往池均值靠了 0.2pp —— 说明随机臂自身的估计噪声在 0.2pp 量级，
+而我们关心的效应是 1.0pp。**下一轮跑 70 天窗口时把抽取次数提到 200**（成本可忽略），
+否则「加天数」带来的精度会被「抽样次数不够」吃掉。
+
+### 27.7 下一轮优先级
+1. 测量窗 40 → 70 天（60+ 可用日）、`--control-draws 200`，重测 `fresh − control`；
+2. ETF / 个股分臂；
+3. 只有 60+ 天样本上仍 ≥ +1pp 且 CI 不含 0，才谈 45 段或改生产。
