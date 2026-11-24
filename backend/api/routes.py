@@ -247,8 +247,14 @@ async def screen_now(mode: str = "sim"):
             update_step("全市场选股", "running", "拉取全市场行情...", mode=mode)
             result = run_screening(mode=mode, return_result=True)
             n = len(result.get("candidates", []))
-            if result.get("result_status") == "no_candidates":
-                msg = "选股完成：筛选条件下无候选标的（合法零候选）"
+            result_status = result.get("result_status")
+            if result_status in ("no_candidates", "degraded"):
+                # degraded = 行情快照价格整列不可用（已重试 1 次），不是「今天没票」，
+                # 文案要能让人立刻去查行情源，不能再说「合法零候选」。
+                msg = ("选股完成：行情价格整列异常，本轮降级（重试 1 次仍无价格，"
+                       "未产出候选，请检查行情源）"
+                       if result_status == "degraded"
+                       else "选股完成：筛选条件下无候选标的（合法零候选）")
                 update_step("全市场选股", "done", msg, "0 只", mode=mode)
                 finish_task(msg, task_id=f"screen-{mode}", mode=mode)
             else:
@@ -315,6 +321,11 @@ async def screen_deep(mode: str = "sim", rounds: Optional[int] = None):
             elif rs == "no_candidates":
                 # P2-2：合法零候选 ≠ 失败：每一轮都正常跑完、只是没有符合条件标的
                 msg = "多轮选股完成：各轮均无符合筛选条件的标的（合法零候选）"
+                finish_task(msg, task_id=f"screen-deep-{mode}", mode=mode)
+            elif rs == "degraded":
+                # 至少一轮行情价格整列不可用（已重试 1 次）：空结果不是市场结论，
+                # 文案要把人引向行情源，而不是「今天没票」。
+                msg = "多轮选股完成：部分轮次行情价格整列异常，本轮降级（未产出候选，请检查行情源）"
                 finish_task(msg, task_id=f"screen-deep-{mode}", mode=mode)
             else:
                 finish_task(f"多轮深度选股完成，最终候选 {count} 只（结果已保存）"

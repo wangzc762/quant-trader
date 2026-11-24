@@ -55,6 +55,7 @@ import json
 import math
 import os
 import sys
+import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
 
@@ -98,6 +99,22 @@ DEFENSE_ETF_PREFIXES = ("etf_broad", "etf_strategy")
 #: 空仓日报要回答「今天为什么一笔都没成交」，原因分不出时也得说人话，
 #: 不能留空 —— 留空会被读成「没有问题」。
 NO_TRADE_FALLBACK = "为什么没买：今天没有可买标的（原因未细分）"
+
+#: 筛选文档里「不是市场结论、而是数据/流程出了问题」的 ``result_status``。
+#: 只收「零候选」失去解释力的状态：``degraded`` 是行情快照整列价格为空的降级
+#: 结果（重试 1 次仍不可用），``all_rounds_failed`` 是每一轮都没跑出有效候选。
+#: 两者都可能被读成「今天没票达标」，所以要和正常零候选分开喊。
+#: ``no_candidates``（所有轮次正常跑完、确实没票）/ ``partial_failed``（部分
+#: 轮次失败但结论仍有效）/ ``ok`` 都是流程跑完后的合法结论，不在此列。
+SCREENING_ABNORMAL_STATUSES = ("degraded", "all_rounds_failed")
+
+#: 异常态在报表里的中文短标签；未知异常态回落到「异常」，不把英文码搬给用户。
+SCREENING_STATUS_LABELS = {"degraded": "行情异常", "all_rounds_failed": "选股失败"}
+
+#: 告警里给 ``result_message`` 留的显示列预算。前缀
+#: ``选股异常：2026-11-23 all_rounds_failed（`` 约 46 列，留 48 列给正文，
+#: 整行仍在 :data:`LINE_WIDTH` 以内（展示时还会再加 ``"  - "`` 四个字符）。
+SCREENING_MESSAGE_WIDTH = 48
 
 #: 信号台账的扫描上限：与日报 ``backend.job_defs._FUNNEL_SIGNAL_SCAN_LIMIT`` 同值。
 #: 两处必须看同一段窗口 —— 窗口不同，同一天就会数出两个「候选」数。
@@ -439,6 +456,80 @@ def summarize_screening(docs: list[dict], *, budget: float, buy_line: float = 0.
         "last_date": last_date,
         "per_day": per_day,
     }
+
+
+def summarize_screening_status(rows: Any) -> dict | None:
+    """最新一份筛选文档的「异常态」视图；正常日 / 没读到文档时返回 ``None``。
+
+    为什么需要它：``result_status="no_candidates"`` 同时表示「市场确实没票」
+    和「行情快照整列没有价格，筛完还是零」—— 后者是数据坏了，落库却和前者
+    同码，盘前任务照常 ``skipped``、日报照常 ``succeeded``，整件事完全静默。
+    这里只把「最新一份不是市场结论」提出来，正常日一个字段都不多。
+
+    只认 :data:`SCREENING_ABNORMAL_STATUSES`：``degraded``（行情整列价格为空，
+    已重试）与 ``all_rounds_failed``（每一轮都没跑出有效候选）都让「零候选」
+    无从解释；``no_candidates`` / ``partial_failed`` / ``ok`` 是流程跑完后的
+    合法结论，不在此列。
+
+    取数口径：按 ``date`` 降序；同一天多份取 ``screened_at`` 最新的那份。日期
+    读不出的文档排最后（不抢「最新」）；同一天里 ``screened_at`` 也读不出时
+    保持输入顺序（``max`` 取第一个，与 :func:`summarize_screening` 的稳定排序
+    同一习惯）。
+
+    Args:
+        rows: 最近若干份筛选文档的轻量投影（至少含 ``date`` / ``screened_at``
+            / ``result_status`` / ``result_message`` / ``candidates``）。
+
+    Returns:
+        ``None``，或 ``{"date": str, "status": str, "message": str,
+        "candidates": int}``（键序即 ``--json`` 里的顺序）。
+    """
+    if rows is None or isinstance(rows, (str, bytes, Mapping)):
+        return None
+    try:
+        docs = [row for row in rows if isinstance(row, Mapping)]
+    except TypeError:                      # 不可迭代的脏值：与「没读到」同义
+        return None
+    if not docs:
+        return None
+
+    latest = max(docs, key=_screening_status_order)
+    status = _text(latest.get("result_status"))
+    if status not in SCREENING_ABNORMAL_STATUSES:
+        return None
+    return {
+        "date": _doc_date(latest) or "",
+        "status": status,
+        "message": _text(latest.get("result_message")) or "",
+        "candidates": _screening_candidate_count(latest),
+    }
+
+
+def _screening_status_order(doc: Mapping[str, Any]) -> tuple[date, str]:
+    """``(日期, screened_at)`` 排序键：日期读不出排最后，同日再比时刻。"""
+    day = (_parse_date(doc.get("date"))
+           or _parse_date(doc.get("screened_at"))
+           or date.min)
+    return day, _screening_stamp(doc.get("screened_at"))
+
+
+def _screening_stamp(value: Any) -> str:
+    """把 ``screened_at`` 归一成可比的字符串（aware/naive 混排也不会抛）。"""
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return datetime.combine(value, time.min).isoformat(sep=" ")
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _screening_candidate_count(doc: Mapping[str, Any]) -> int:
+    """候选只数：与 :func:`summarize_screening` 同口径（只数 Mapping 条目）。"""
+    candidates = doc.get("candidates")
+    if isinstance(candidates, list):
+        return sum(1 for item in candidates if isinstance(item, Mapping))
+    return max(0, _as_int(doc.get("candidate_count")))
 
 
 # ── 公开 API：报告组装 ─────────────────────────────────────────────────────
@@ -1039,7 +1130,7 @@ def summarize_staleness(staleness: dict | None = None) -> dict | None:
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
                  today, budget, track=None, signal_rows=None,
                  deep_slot_strategy=None, pairs=None, staleness=None,
-                 **kwargs) -> dict:
+                 screening_status_rows=None, **kwargs) -> dict:
     """组装四块体检结果 + 顶层 warnings。
 
     Args:
@@ -1067,6 +1158,9 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         staleness: 日线陈旧视图（:func:`summarize_staleness` 的返回值）。给了才
             追加 ``"staleness"`` 键（**最末尾**，``pairs`` 之后）；``None`` 时
             一个键都不加 —— 取不到读数的日子不该多出一块空读数。
+        screening_status_rows: 筛选文档投影（用来判断**最新一份**是否异常态）。
+            默认 ``None`` 复用 ``screening_docs`` —— 同一段取数，不再多连一次
+            Mongo；显式传 ``[]`` / 脏值时等价于「没有这个视图」，不报错。
         **kwargs: ``stale_days``（默认 3）、``buy_line``（0.60）、
             ``defense_line``（0.45）、``lot``（100）。未知键忽略，便于把 CLI
             配置整包透传。
@@ -1097,7 +1191,12 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
           （深度 vs 快速配对：次数 / 可比样本 / 一致命中 / Wilson 区间）。
         - ``"staleness"``：仅在传了 :func:`summarize_staleness` 的读数时追加在
           **最末尾**（日线陈旧：陈旧只数 / 池子只数 / 占比 / 最新交易日 / 最旧
-          的一天）。它是现有最后一个键，``pairs`` 也在它前面。
+          的一天）。``pairs`` 在它前面；它之后还可能再挂 ``"screening_status"``。
+        - ``"screening_status"``：仅在最新一份筛选文档的 ``result_status`` 属于
+          :data:`SCREENING_ABNORMAL_STATUSES`（``degraded`` /
+          ``all_rounds_failed``）时追加在**最末尾**（日期 / 状态 / 原因 /
+          候选数，见 :func:`summarize_screening_status`）。正常日整块省略，
+          既有夹具因此逐字节不变；异常态同时会进 ``warnings``（rc 变 1）。
 
         前六个键的名字/顺序/类型是历史契约，新键只准往后挂，既有位置一个都
         不许动；键序由 ``backend/tests/test_audit_contract.py`` 看守。
@@ -1131,6 +1230,18 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
         # N 取「带 candidates 的文档数」而不是 --days：窗口里可能只有 17 天有
         # 选股记录，说「最近 30 天」会把没数据的 13 天也算成没买点。
         warnings.append(f"最近 {screening['days']} 天没有可执行买点")
+
+    # 筛选异常：最新一份是 degraded / all_rounds_failed 时，「零候选」已经不是
+    # 市场结论，而是筛选本身没跑成。与「日线过期」（输入旧了）不同，这一条必须
+    # 进 warnings —— 体检的 rc 只由 warnings 决定，否则又会静默一整天。
+    # 正常日 / 没读到文档时 status_view 是 None，warnings 与改前逐字相同。
+    status_rows = (screening_docs if screening_status_rows is None
+                   else screening_status_rows)
+    status_view = summarize_screening_status(status_rows)
+    if status_view is not None:
+        status_warning = screening_status_warning(status_view)
+        if status_warning:
+            warnings.append(status_warning)
 
     account_block = _account_view(account, holdings)
     if account_block["holdings"] == 0 and account_block["available_cash"] > 0:
@@ -1196,6 +1307,11 @@ def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, 
     # 是旧的」，既不是某一天的快照，也不是某段窗口的统计，所以永远排在最后。
     if staleness is not None:
         report["staleness"] = staleness
+    # 筛选状态：只有最新一份是异常态才追加（位置在最末尾，staleness 之后）。
+    # 正常日 / 没读到文档时整块省略 —— 与 track / funnel / failures / deep_slot /
+    # deep_dormant / pairs / staleness 同一条规矩：没有可说的就不占位。
+    if status_view is not None:
+        report["screening_status"] = status_view
     return report
 
 
@@ -1692,6 +1808,31 @@ def _clip_line(text: str, width: int = LINE_WIDTH) -> str:
     return text[:width - 1] + "…"
 
 
+def _display_width(text: str) -> int:
+    """终端显示列数：东亚全角/宽字符算 2 列，其它算 1 列。
+
+    :func:`_clip_line` 按 ``len()`` 截，对纯 ASCII 够用；这一批新行有中文、
+    全角括号与全角竖线，30 个汉字在终端占 60 列，``len()`` 会严重低估。
+    """
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def _clip_display(text: str, width: int = LINE_WIDTH) -> str:
+    """按**显示列**截到 ``width``；真截断时用 ``…`` 收尾（截后仍 <= width 列）。"""
+    if _display_width(text) <= width:
+        return text
+    limit = width - 1                      # 给 ``…`` 留一列
+    used = 0
+    kept: list[str] = []
+    for ch in text:
+        step = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used + step > limit:
+            break
+        kept.append(ch)
+        used += step
+    return "".join(kept) + "…"
+
+
 def _no_trade_line(report) -> str:
     """「为什么没买」一行；不需要渲染时返回空串（缺键 / None / 非 str / 空白）。
 
@@ -1921,6 +2062,58 @@ def staleness_line(report) -> str:
         f"（{ratio * 100:.1f}%｜最新交易日 {last_day}{tail}）")
 
 
+def screening_status_line(report) -> str:
+    """「最新一份筛选是什么状态」一行；正常日 / 没有该视图时返回空串。
+
+    只读 ``report["screening_status"]``（:func:`summarize_screening_status` 的
+    读数），不重新取数 —— 文本报表与 ``--json`` 因此天然同源。渲染口径::
+
+        选股：2026-11-23 行情异常（行情源返回的整列价格为空（已重试 1 次）｜候选 0）
+        选股：2026-11-23 选股失败（…｜候选 0）
+
+    这一行解释的正是上一行「可执行 现状 0 天」：不是市场没票，而是这份筛选
+    结果本身不可信。``message`` 为空时只留状态与候选数，不印空括号。
+
+    行宽：按显示列截断（中文/全角符号算 2 列），<= :data:`LINE_WIDTH`。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("screening_status")
+    if not isinstance(block, Mapping):
+        return ""
+    status = _text(block.get("status"))
+    if status is None:
+        return ""
+    day = _text(block.get("date")) or "-"
+    label = SCREENING_STATUS_LABELS.get(status, "异常")
+    message = _text(block.get("message"))
+    detail = f"{message}｜" if message else ""
+    return _clip_display(
+        f"选股：{day} {label}（{detail}候选 {_as_int(block.get('candidates'))}）")
+
+
+def screening_status_warning(view: Any) -> str:
+    """把异常态视图变成一条 warning；``view`` 不合法时返回空串。
+
+    前缀沿用既有告警的 ``<主题>：`` 体例::
+
+        选股异常：2026-11-23 degraded（行情源返回的整列价格为空（已重试 1 次））
+
+    进 ``warnings`` 是刻意的：体检的 rc 只由 ``warnings`` 决定（0 绿 / 1 有
+    告警 / 2 取数失败），「筛选没跑成」必须能把 rc 顶成 1，否则又静默了。
+    只截 ``message``；整行按显示列再截一次，并给 ``format_report`` 的
+    ``"  - "`` 前缀留 4 列预算。
+    """
+    if not isinstance(view, Mapping):
+        return ""
+    status = _text(view.get("status"))
+    if status is None:
+        return ""
+    day = _text(view.get("date")) or "-"
+    message = _text(view.get("message"))
+    detail = f"（{_clip_display(message, SCREENING_MESSAGE_WIDTH)}）" if message else ""
+    return _clip_display(f"选股异常：{day} {status}{detail}", LINE_WIDTH - 4)
+
+
 def _fmt_signed(value: Any, digits: int = 2) -> str:
     """带符号的定点数：正数带 ``+``、负数带 ``-``、零不带号、缺失 ``n/a``。
 
@@ -2002,6 +2195,8 @@ def format_report(report: dict) -> str:
     """定宽文本报表；每行 <=100 字符，分隔线只用 ASCII 的 = 和 -。
 
     ``report["no_trade_reason"]`` 非空时，在「单笔预算」之后补一行「为什么没买」；
+    ``report["screening_status"]`` 是映射时，在「可执行」之后补一行「选股」——
+    解释「现状 0 天」是筛选/行情异常，而不是市场没票；
     ``report["funnel"]`` 是映射时紧跟其后补一行「漏斗」；``report["track"]`` 是
     映射时再补一行「推荐留痕」；``report["failures"]`` 是映射且 ``line`` 非空时，
     在**最后一行之后**补一行「分析失败」；``report["deep_slot"]`` 有深析标的时
@@ -2047,6 +2242,8 @@ def format_report(report: dict) -> str:
     pairs_text = pairs_line(data)
     # 日线陈旧：只读 ``report["staleness"]``（陈旧率没超门槛时整行不出现）。
     stale_text = staleness_line(data)
+    # 筛选状态：只读 ``report["screening_status"]``（正常日整块缺席 → 整行不出现）。
+    status_text = screening_status_line(data)
 
     lines = [
         _HEADER,
@@ -2063,6 +2260,7 @@ def format_report(report: dict) -> str:
         (f"可执行    现状 {_fmt_int(screening.get('executable_now'))} 天  "
          f"只看买得起 {_fmt_int(screening.get('executable_affordability_only'))} 天  "
          f"防御放宽宽基 {_fmt_int(screening.get('executable_defense_etf'))} 天"),
+        *([status_text] if status_text else []),
         (f"账户      净投入 {_fmt(account.get('total_investment'))} 元  "
          f"可用 {_fmt(account.get('available_cash'))} 元  "
          f"市值 {_fmt(account.get('total_current_value'))} 元  "
@@ -2144,7 +2342,9 @@ def load_screening_docs(collection: str = "screening_results", days: int = 30,
     """读最近 ``days`` 个自然日的 screening_results 文档（含今天）。
 
     按 ``date`` 字符串查，同时给 ``screened_at`` 一个 naive datetime 下界兼容
-    历史文档；``date`` 缺失的老文档不在窗口内，本报表也不该猜。
+    历史文档；``date`` 缺失的老文档不在窗口内，本报表也不该猜。投影带上
+    ``result_status`` / ``result_message``：异常态要能说出「为什么」，而不是
+    只报一个英文码（见 :func:`summarize_screening_status`）。
     """
     from backend.db import get_db
 
@@ -2158,7 +2358,7 @@ def load_screening_docs(collection: str = "screening_results", days: int = 30,
         {"screened_at": {"$gte": datetime.combine(since, time.min)}},
     ]}
     projection = {"date": 1, "screened_at": 1, "summary": 1,
-                  "candidates": 1, "result_status": 1}
+                  "candidates": 1, "result_status": 1, "result_message": 1}
     cursor = db[collection].find(query, projection).sort("date", 1)
     return [doc for doc in cursor if isinstance(doc, dict)]
 

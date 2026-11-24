@@ -230,6 +230,59 @@ def run_screening(mode: str = "sim", save: bool = True, return_result: bool = Fa
     if df is None or df.empty:
         raise ScreeningDataError("行情获取失败，无法选股")
 
+    # ── 价格可用性守卫（2026-11-23 事故：有代码、没有价格）──────────────────
+    # 当天行情源回来 2995 条（平时 5213）「有代码、没有价格」的快照，第一道
+    # 门槛「价格有效」把 2995 条全部刷成 0 → filtered.empty → 落库
+    # result_status=no_candidates。下游只会把这个词读成「市场今天没有票达标」，
+    # pre_market_real 状态 skipped、日报 succeeded —— 整件事完全静默。
+    # 这里在进入列名标准化/类型过滤之前先判定「整列价格不可用」：重试一次，
+    # 仍不可用就显式降级（degraded），不再伪装成合法零候选。
+    if not _price_column_usable(df):
+        logger.error(
+            "选股：行情快照价格整列不可用（%d 条，%s），1.5s 后重试 1 次",
+            len(df),
+            "缺 price 列"
+            if "price" not in getattr(df, "columns", ())
+            else "price 列全为空/0/非数值",
+        )
+        time.sleep(1.5)
+        # 重试自身也可能抛（DNS 超时/连接重置）。这里必须吞掉：守卫的目的是
+        # 「把静默的行情故障变成显式降级」，若重试异常直接冒出 run_screening，
+        # 盘前任务会变成 failed —— 那是另一种噪音，而且丢掉了「重试前就已
+        # 判定价格不可用」这个已知结论。异常只记日志，按第一次快照继续降级。
+        try:
+            retry_df = _time_stage(
+                stage_times, "fetch_spot_retry", _fetch_spot_data, enabled_types)
+        except Exception:  # noqa: BLE001 - 任何重试异常都不该改变降级语义
+            logger.warning("选股：行情重试失败，按第一次快照判定降级", exc_info=True)
+            retry_df = None
+        # 重试返回空/None 时保留第一次的快照：universe_rows 记录的是「看到了
+        # 多少条」，把它改成 0 会把「行情源掉了一半」误读成「一条都没拉到」。
+        if retry_df is not None and not retry_df.empty:
+            df = retry_df
+        if not _price_column_usable(df):
+            conditions = _screening_conditions(
+                enabled_types=enabled_types, min_amount=min_amount,
+                min_pct_chg=min_pct_chg, max_pct_chg=max_pct_chg,
+                min_vol_ratio=min_vol_ratio, exclude_st=exclude_st,
+                universe_rows=len(df),
+                gates=[("价格有效", 0)], skipped_gates=[],
+            )
+            doc = _empty_doc(
+                mode, "degraded",
+                "行情源返回的整列价格为空（已重试 1 次）",
+                conditions=conditions, ctx=ctx,
+            )
+            if save:
+                doc["save_status"] = (
+                    "saved" if _insert_screening_doc(doc, strict=False)
+                    else "failed")
+            logger.error(
+                "选股降级：行情快照价格整列不可用（universe_rows=%d），"
+                "已重试 1 次仍不可用；本轮不出候选，result_status=degraded",
+                len(df))
+            return [] if not return_result else doc
+
     # 列名标准化
     col_map = {
         "代码": "code", "名称": "name",
@@ -794,6 +847,7 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
     snapshots = []
     failed_rounds = []
     empty_rounds = 0
+    degraded_rounds = 0
     for idx in range(rounds):
         label = f"第 {idx + 1} 轮选股"
         if round_callback:
@@ -809,9 +863,14 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
         if doc and doc.get("candidates"):
             doc["round_index"] = idx + 1
             snapshots.append(doc)
-        elif doc and doc.get("result_status") in ("no_candidates", "disabled"):
-            # P2-2：合法零候选/选股关闭 ≠ 失败 —— 正常跑完，只是没有符合条件的标的
+        elif doc and doc.get("result_status") in ("no_candidates", "disabled", "degraded"):
+            # P2-2：合法零候选/选股关闭/行情降级 ≠ 失败 —— 正常跑完，只是没有
+            # 符合条件的标的。degraded 单独算失败会让「行情坏了」被记成
+            # all_rounds_failed（错误归因），所以走同一分支；另外单独计数，
+            # 让聚合文档能把「空」区分为市场结论还是行情坏（2026-11-23 静默事故）。
             empty_rounds += 1
+            if doc.get("result_status") == "degraded":
+                degraded_rounds += 1
         elif doc is None or not doc.get("candidates"):
             failed_rounds.append(idx + 1)
         if round_callback:
@@ -826,6 +885,7 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
         max_position_pct=_get_max_position_pct(), max_stocks=_get_max_stocks(),
         deploy_cash_pct=_get_deploy_cash_pct(), lot_size=_get_lot_size(),
         failed_rounds=failed_rounds, empty_rounds=empty_rounds,
+        degraded_rounds=degraded_rounds,
         regime_allow_broad=bool(_current_regime().get("allow_buy_broad")),
         cap_scale=_get_cap_scale(),
     )
@@ -836,8 +896,8 @@ def run_multi_round_screening(mode: str = "sim", rounds: Optional[int] = None,
     _insert_screening_doc(final_doc, strict=True)
     final_doc["save_status"] = "saved"
     logger.info(
-        "多轮深度选股完成：有效轮次 %s/%s，零候选轮 %s，失败轮 %s，最终候选 %s 只",
-        len(snapshots), rounds, empty_rounds, len(failed_rounds),
+        "多轮深度选股完成：有效轮次 %s/%s，零候选轮 %s（其中行情降级 %s），失败轮 %s，最终候选 %s 只",
+        len(snapshots), rounds, empty_rounds, degraded_rounds, len(failed_rounds),
         final_doc.get("total", 0),
     )
     return final_doc
@@ -1272,6 +1332,7 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
                            lot_size: int,
                            failed_rounds: Optional[list[int]] = None,
                            empty_rounds: int = 0,
+                           degraded_rounds: int = 0,
                            regime_allow_broad: Optional[bool] = None,
                            cap_scale: Optional[float] = None) -> dict:
     """多轮综合文档：比较证据 + 一次一致输入的统一资金分配。
@@ -1286,11 +1347,37 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
     - 全部轮次失败 → 明确的失败文档（all_rounds_failed），不显示正常成功推荐；
     - P2-2：所有轮次都是合法零候选（无异常）→ result_status=no_candidates
       （正常空结果），与「全部失败」严格区分。
+    - 至少一轮行情降级（价格整列不可用）且最终没有候选 → result_status=degraded，
+      result_message 说明「N 轮中有 M 轮行情异常」，不得落成 no_candidates
+      （否则体检只看最终文档时又是一天静默，2026-11-23 事故的多轮版本）。
     """
     failed_rounds = failed_rounds or []
     if not snapshots:
         doc = None
-        if not failed_rounds and empty_rounds >= rounds:
+        if degraded_rounds:
+            # 「空」不是市场结论，而是行情坏：至少一轮的价格整列不可用。
+            message = (
+                f"多轮选股未获得有效候选：{rounds} 轮中有 {degraded_rounds} 轮行情异常"
+                "（价格整列不可用，已重试 1 次）"
+                + (f"，另有 {len(failed_rounds)} 轮失败" if failed_rounds else "")
+                + "，请先检查行情源")
+            doc = _empty_doc(
+                mode, "degraded", message,
+                conditions={"rounds": rounds, "degraded_rounds": degraded_rounds,
+                            "failed_rounds": failed_rounds,
+                            "empty_rounds": empty_rounds},
+                ctx=ctx)
+            doc["analysis_type"] = "multi_round"
+            doc["comparison"] = {
+                "conclusion": message,
+                "stable_codes": [], "watch_codes": [], "cautious_codes": [],
+                "requested_rounds": rounds, "valid_rounds": 0,
+                "failed_rounds": failed_rounds,
+                "empty_rounds": empty_rounds,
+                "degraded_rounds": degraded_rounds,
+                "ai_reviewed": False,
+            }
+        elif not failed_rounds and empty_rounds >= rounds:
             # 每轮都正常跑完、只是没有符合筛选条件的标的 —— 合法零候选
             message = (
                 f"多轮选股均无满足筛选条件的标的（{rounds}/{rounds} 轮合法零候选），"
@@ -1331,6 +1418,8 @@ def _build_multi_round_doc(mode: str, rounds: int, snapshots: list[dict],
         doc["rounds"] = rounds
         doc["valid_rounds"] = 0
         doc["empty_rounds"] = empty_rounds
+        if degraded_rounds:
+            doc["degraded_rounds"] = degraded_rounds
         return doc
 
     buckets = {}
@@ -4133,6 +4222,41 @@ def _diversify_by_theme(frame, top_n: int, max_per_theme: int):
     if len(picked) < top_n and overflow:
         picked.extend(overflow[: top_n - len(picked)])
     return frame.loc[picked]
+
+
+def _price_column_usable(df) -> bool:
+    """判断行情快照的 price 列是否「整列废了」——只要有一个正价格就算可用。
+
+    2026-11-23 事故：`_fetch_spot_data()` 返回 2995 条（平时 5213）「有代码、
+    没有价格」的行，`price` 整列 None/0 → 门槛「价格有效」把全市场刷成 0 →
+    按「合法零候选」落库，调度器/日报完全看不出行情源坏了。
+
+    这里只回答一个问题：整列是不是不可用。口径与 `_to_float` 一致（不另立
+    一套数值解释）：能转成有限正数才算「有价格」；None/NaN/0/负数/非数值都
+    不算。**部分缺失不算整列不可用** —— 逐行过滤是「价格有效」门槛的职责，
+    它本来就会把缺失行算进 gate_funnel；这里若也做部分判定，就会在正常行情
+    里对着一两只停牌/无价的票反复重试并降级。
+
+    注意 `_to_float(float("inf"))` 返回 inf（isnan 为 False），所以必须再判
+    `math.isfinite`，否则「整列 inf」会被误判成可用。
+
+    只读判定，不修改 df；正常行情下遇到第一个有效价格就返回，不遍历全表。
+    """
+    if df is None:
+        return False
+    try:
+        if "price" not in df.columns:
+            return False
+        values = df["price"]
+    except Exception:
+        return False
+    if len(values) == 0:
+        return False
+    for raw in values:
+        value = _to_float(raw)
+        if value is not None and value > 0 and math.isfinite(value):
+            return True
+    return False
 
 
 def _fetch_spot_data(enabled_types: set[str] | None = None):
