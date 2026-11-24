@@ -41,6 +41,11 @@
   （跳过闸门：无可执行候选）``，见 :func:`summarize_deep_dormant`）。没跑批的
   日子（周末/节假日/停更）既不打断也不计数 —— 深析是「跟着批次走」的路径，
   空档不该算成空转。
+- **看得见「刷新路径漏掉了谁」**：``report["staleness"]`` 带滞后分布三键
+  （``lag_median`` / ``lag_p90`` / ``lag_max``）时，按 ``lag_max > LAG_WARN_DAYS``
+  （10 个交易日 ≈ 两周没轮到）出一行「日线滞后」并进 ``warnings``；三键缺席
+  （老库降级）时退回陈旧率比例口径，只展示、不告警 —— 二值统计在轮换下恒在
+  六成上下，天天报等于没有告警。
 
 退出码
 ------
@@ -145,11 +150,25 @@ DEEP_SLOT_STRATEGY_KEYS = ("top", "random")
 #: 日子才出一行。取 3 而不是 1：周末 + 节假日连休两天不跑批是常态，第 3 天还
 #: 没有深析行才说明「深析这条路径根本没被走到」。
 DEEP_DORMANT_MIN_DAYS = 3
-#: 「日线陈旧」的展示门槛：池子里超过这个比例的股票日线还停在「最新交易日」之前
-#: 老远，才在报表末尾出一行。取 0.20 而不是 0：每天都有几只停牌 / 退市 / 刚入池
-#: 还没补历史的票，个位数比例的陈旧是刷新节奏的正常抖动；天天印一行只会让人对
-#: 「陈旧」两个字脱敏，真到六成的时候反而不看了。
+#: 「日线陈旧」的**降级**展示门槛：池子里超过这个比例的股票日线还停在「最新
+#: 交易日」之前老远，才在报表末尾出一行。取 0.20 而不是 0：每天都有几只停牌 /
+#: 退市 / 刚入池还没补历史的票，个位数比例的陈旧是刷新节奏的正常抖动；天天印
+#: 一行只会让人对「陈旧」两个字脱敏，真到六成的时候反而不看了。
+#:
+#: 只在 ``report["staleness"]`` **没有**滞后分布三键时兜底（老库 / 老夹具）：
+#: 二值统计在「最旧优先」轮换下恒在 60% 上下，涨跌只反映轮到了谁，没有信息量。
+#: 线上口径已换成 :data:`LAG_WARN_DAYS` + 滞后分布，这个常量留作降级路径。
 STALE_RATIO_WARN = 0.20
+#: 「日线滞后」的展示 / 告警门槛：最长有股票**连续这么多交易日**没轮到刷新，
+#: 才在报表末尾出一行、并进 ``warnings``。取 10 而不是 3：轮换配额下晚一两天
+#: 是正常节奏；10 个交易日 ≈ 两周没轮到，说明这只票已经被刷新路径漏掉了，
+#: 技术分是在两周前的帧上算出来的 —— 那才是真问题。
+#: 严格大于：正好 10 天（两周）仍算「轮得慢」，11 天才出线。
+LAG_WARN_DAYS = 10
+#: ``report["staleness"]`` 里滞后分布的三个键（单位=交易日）。三个**都**在且
+#: 都是非负 int 才走滞后口径；缺一个 / 脏一个就退回比例口径 —— 半套读数比
+#: 没有读数更误导（中位 1 天配一个比例口径的尾巴，读的人分不清是哪种统计）。
+LAG_KEYS = ("lag_median", "lag_p90", "lag_max")
 #: 北京时间固定偏移（项目里不用 tzdata：容器不保证装得上，见 ``job_defs``）。
 SHANGHAI = timezone(timedelta(hours=8))
 
@@ -241,6 +260,41 @@ def _as_int(value: Any, default: int = 0) -> int:
     if number is None:
         return default
     return int(number)
+
+
+def _lag_days(block: Any, key: str) -> int | None:
+    """读一个滞后天数（``lag_median`` / ``lag_p90`` / ``lag_max``）。
+
+    只有「键在、值是非负 int（JSON 整值 float 也认）」才算读到了；缺失、
+    ``None``、bool、字符串、负数、``6.7`` 这类脏值一律 ``None``。
+
+    为什么不直接 ``_as_int(block.get(key))``：``_as_int`` 把缺失 / 脏值都折成
+    默认 0，而 0 恰好是最健康的读数（一点不滞后）—— 脏数据会被洗成
+    「全池子都新鲜」。这里只借 ``_as_int`` 做最后的 int 化，类型与非负
+    校验自己来。调用方拿到 ``None`` 就整块退回比例口径。
+    """
+    if not isinstance(block, Mapping) or key not in block:
+        return None
+    value = block[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = _as_int(value, default=-1)
+    if number < 0 or number != value:      # 6.7 会被 truncate 成 6：不认
+        return None
+    return number
+
+
+def _lag_triplet(block: Any) -> tuple[int, int, int] | None:
+    """``(中位, p90, 最长)`` 三个滞后天数；缺一个 / 脏一个 → ``None``。
+
+    「三个都在」是契约：半套读数说明库或夹具只升级了一半，这时该安静地退回
+    比例口径，而不是拿缺省 0 凑出一行「中位 0 天」的假读数。
+    """
+    values = tuple(_lag_days(block, key) for key in LAG_KEYS)
+    median, p90, worst = values
+    if median is None or p90 is None or worst is None:
+        return None
+    return median, p90, worst
 
 
 # ── 公开 API：预算与一手成本 ────────────────────────────────────────────────
@@ -1088,7 +1142,10 @@ def summarize_staleness(staleness: dict | None = None) -> dict | None:
         - ``"stale_count"``：其中日线陈旧、不再参与「今天」的只数（``int``）；
         - ``"stale_ratio"``：陈旧占比（原样透传，不在这里重算 / 四舍五入）；
         - ``"last_trading_day"``：库里的最新交易日（``YYYY-MM-DD``，缺失时空串）；
-        - ``"oldest_day"``：``oldest`` 列表里最旧的那一天（缺失时空串）。
+        - ``"oldest_day"``：``oldest`` 列表里最旧的那一天（缺失时空串）；
+        - ``"lag_median"`` / ``"lag_p90"`` / ``"lag_max"``：滞后分布（单位=交易日），
+          **三键齐全且都是非负 int 时**才追加在最后（见 :data:`LAG_KEYS`）；
+          缺席 / 残缺 / 脏值时一个都不加 —— 老库降级时上面五键逐字节不变。
 
     ``available`` 为假、``symbols <= 0``（空池子没有「占比」可言）、
     ``stale_ratio`` 缺失 / 脏值 —— 一律 ``None``：没有读数就整行不出现，不拿
@@ -1118,13 +1175,20 @@ def summarize_staleness(staleness: dict | None = None) -> dict | None:
         days = [day for day in days if day is not None]
         if days:
             oldest_day = min(days)      # ISO 日期串：字典序即时间序
-    return {
+    view = {
         "symbols": symbols,
         "stale_count": _as_int(staleness.get("stale_count")),
         "stale_ratio": ratio,
         "last_trading_day": _text(staleness.get("last_trading_day")) or "",
         "oldest_day": oldest_day,
     }
+    # 滞后分布：三键齐全才透传（bar_store 升级后才有）。这里必须透传，否则
+    # ``report["staleness"]`` 永远只有五个键，新口径在生产路径上根本到不了渲染层。
+    # 缺席时 view 与升级前逐字节相同 —— 老库降级 / 老夹具 / 已有断言都靠这条。
+    lags = _lag_triplet(staleness)
+    if lags is not None:
+        view.update(zip(LAG_KEYS, lags))
+    return view
 
 
 def build_report(*, screening_docs, bars_newest, bars_codes, account, holdings, regime,
@@ -1752,9 +1816,12 @@ def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
 
     返回:
         新列表（不改 ``report``）：既有告警原序在前，随后影子覆盖不足、影子超额、
-        净值缺口、净值覆盖率、净值序列。覆盖不足排在超额前面，是因为它说的是
+        净值缺口、净值覆盖率、净值序列，最后是「日线滞后」（``lag_max`` 超过
+        :data:`LAG_WARN_DAYS` 时一条）。覆盖不足排在超额前面，是因为它说的是
         「这个超额不可信」—— 先别信，再谈差多少；缺口/覆盖率排在净值序列前面，
         是因为两端（行数够不够、停没停更）正常时，中间断掉才是唯一的读数。
+        没有滞后三键时**一条都不加**（老库降级 / 老夹具的告警条数与 rc 不变）：
+        体检对陈旧率只展示、不告警，六成陈旧是轮换常态，告警会天天响。
     """
     data = report if isinstance(report, Mapping) else {}
     existing = data.get("warnings")
@@ -1779,6 +1846,11 @@ def collect_warnings(*, report: dict, shadow_reports=(), equity_rows=(),
                 pass
         today_date = _parse_date(today) or date.today()
         warnings.extend(equity_warnings(equity_rows, today_date))
+    # 日线滞后压最后：它说的不是「今天怎么样」，而是「刷新路径把谁漏掉了」，
+    # 属于要去改轮换配额的那一类。没有滞后三键时一个字都不加。
+    lag_warning = staleness_warning(data)
+    if lag_warning:
+        warnings.append(lag_warning)
     return warnings
 
 
@@ -2025,28 +2097,46 @@ def pairs_line(report) -> str:
 
 
 def staleness_line(report) -> str:
-    """「日线陈旧」一行；没有这块 / 没超门槛时返回空串。
+    """「日线」那一行；没有这块 / 没到门槛时返回空串。双形态，按滞后键分流。
 
     只读 ``report["staleness"]``（:func:`summarize_staleness` 的读数），不重新
     取数 —— 文本报表与 ``--json`` 因此天然同源。渲染口径::
 
+        日线滞后：中位 1 天｜p90 4 天｜最长 12 天（相对 2026-11-23）   # 有新读数
+        日线滞后：中位 1 天｜p90 4 天｜最长 12 天                     # 没有日期
         日线陈旧：495/777 只（63.7%｜最新交易日 2026-11-20｜最旧 2026-09-10）
-        日线陈旧：495/777 只（63.7%｜最新交易日 2026-11-20）
 
-    只有陈旧率**超过** :data:`STALE_RATIO_WARN` 才出行：20% 以内是刷新节奏的
-    正常抖动，天天印一行等于把门槛取消。行里三项必须都在 —— 陈旧只数 / 池子
-    只数、占比、最新交易日；缺一项就整行不出（那张表不是本视图产的，猜一个
-    反而更糟）。``oldest_day`` 只是锦上添花：空串时省略「｜最旧 …」这一段。
+    **判定顺序**（先滞后、后比例，二者互不回退）：
+
+    1. 滞后口径：``lag_median`` / ``lag_p90`` / ``lag_max`` **三键齐全且都是
+       非负 int** 时成立（见 :func:`_lag_triplet`）。此时只看
+       ``lag_max > LAG_WARN_DAYS``：没超就返回空串，**不**再退回比例口径
+       —— 新读数说「最长 6 天」，比例还挂在 63.7%，回退会天天印一条自相矛盾的
+       行。括号里的「相对 <日>」取 ``last_trading_day``（语义是最后结算日），
+       空 / 脏时整段省略。
+    2. 降级口径：三键缺一 / 脏一个 → 逐字节沿用今天的比例口径。陈旧率
+       **超过** :data:`STALE_RATIO_WARN` 才出行；行里陈旧只数 / 池子只数、
+       占比、最新交易日三项必须都在，缺一项就整行不出（那张表不是本视图产的，
+       猜一个反而更糟）。``oldest_day`` 为空串时省略「｜最旧 …」这一段。
 
     行宽：按 ``len()`` 近似（与 :func:`_clip_line` 及报表末尾的
-    ``line[:LINE_WIDTH]`` 同一口径）。示例行 52 字符，远在 :data:`LINE_WIDTH`
-    以内；只有日期字段本身是脏值（超长串）时 :func:`_clip_line` 才会动手，截掉
-    的是尾巴上的「最旧」那一段 —— 前面三项才是这一行的论点。
+    ``line[:LINE_WIDTH]`` 同一口径）。两种形态的示例行都远在 :data:`LINE_WIDTH`
+    以内；只有日期字段本身是脏值（超长串）时 :func:`_clip_line` 才会动手，
+    截掉的是尾巴上的日期段 —— 前面那几项才是这一行的论点。
     """
     data = report if isinstance(report, Mapping) else {}
     block = data.get("staleness")
     if not isinstance(block, Mapping):
         return ""
+    lags = _lag_triplet(block)
+    if lags is not None:
+        median, p90, worst = lags
+        if worst <= LAG_WARN_DAYS:
+            return ""                       # 两周内轮到过：不占一行
+        last_day = _text(block.get("last_trading_day"))
+        relative = f"（相对 {last_day}）" if last_day else ""
+        return _clip_line(
+            f"日线滞后：中位 {median} 天｜p90 {p90} 天｜最长 {worst} 天{relative}")
     ratio = _num(block.get("stale_ratio"))
     if ratio is None or ratio <= STALE_RATIO_WARN:
         return ""                           # 没超门槛：与「没有这块」一样不出行
@@ -2060,6 +2150,30 @@ def staleness_line(report) -> str:
     return _clip_line(
         f"日线陈旧：{stale_count}/{symbols} 只"
         f"（{ratio * 100:.1f}%｜最新交易日 {last_day}{tail}）")
+
+
+def staleness_warning(report) -> str:
+    """「日线滞后」告警；没有滞后读数 / 没超门槛时返回空串。
+
+    只认滞后口径（``lag_max > LAG_WARN_DAYS``）：新读数说「最长 12 个交易日
+    没更新」时，光在报表末尾印一行还不够 —— 它必须进 ``warnings``，才能把
+    退出码顶成 1（``rc 只由 warnings 决定``，见模块 docstring）。
+
+    没有滞后三键时返回空串，**不**改回比例口径：体检今天对陈旧率只展示、
+    不告警（老库降级 / 老夹具的警告条数与 rc 必须逐字节不变）。比例口径下
+    「六成陈旧」是轮换常态，一天一条会把 rc 永久顶成 1，告警就废了。
+    """
+    data = report if isinstance(report, Mapping) else {}
+    block = data.get("staleness")
+    if not isinstance(block, Mapping):
+        return ""
+    lags = _lag_triplet(block)
+    if lags is None:
+        return ""                           # 老库 / 老夹具：维持今天的「不告警」
+    median, _p90, worst = lags
+    if worst <= LAG_WARN_DAYS:
+        return ""
+    return f"日线滞后：最长 {worst} 个交易日没有更新（中位 {median} 天）"
 
 
 def screening_status_line(report) -> str:
@@ -2203,7 +2317,8 @@ def format_report(report: dict) -> str:
     再补一行「深析」；``report["deep_dormant"]`` 的 ``days`` 到了门槛时补最后
     一行「深析空转」（``深析空转：已连续 N 天 0 次（…）``）；``report["pairs"]``
     是映射且 ``n > 0`` 时再在**所有既有行之后**补一行「配对」；``report["staleness"]``
-    的陈旧率超过 :data:`STALE_RATIO_WARN` 时补**最后**一行「日线陈旧」。这几项缺
+    有新口径（滞后三键齐全）时按 :data:`LAG_WARN_DAYS` 判断，否则按陈旧率是否超过
+    :data:`STALE_RATIO_WARN` 判断，补**最后**一行「日线滞后 / 日线陈旧」。这几项缺
     失 / None / 类型不对 / 没到门槛时，整份输出逐字节不变。
 
     只读 ``report``，不重新取数 —— 单测可以拿一个手写 dict 直接渲染。
@@ -2240,7 +2355,8 @@ def format_report(report: dict) -> str:
     dormant_text = deep_dormant_line(data)
     # 深析配对：只读 ``report["pairs"]``（没有台账 / 空台账时整块缺席）。
     pairs_text = pairs_line(data)
-    # 日线陈旧：只读 ``report["staleness"]``（陈旧率没超门槛时整行不出现）。
+    # 日线陈旧：只读 ``report["staleness"]``（没到门槛时整行不出现；有滞后
+    # 三键时看 ``lag_max``，否则按陈旧率）。
     stale_text = staleness_line(data)
     # 筛选状态：只读 ``report["screening_status"]``（正常日整块缺席 → 整行不出现）。
     status_text = screening_status_line(data)
@@ -2726,9 +2842,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                           # noqa: BLE001 - 同上
         pairs = None
 
-    # 日线陈旧：同样只读、纯展示。bar_store 不在 / 库不可用 / 空池子都落到
-    # 「没有这一行」—— 不进 warnings、不动 rc。「覆盖 777 只」与「777 只都
-    # 新鲜」是两件事，这里只负责把后者单独说出来。
+    # 日线陈旧：同样只读。bar_store 不在 / 库不可用 / 空池子都落到「没有这一行」。
+    # 「覆盖 777 只」与「777 只都新鲜」是两件事，这里只负责把后者单独说出来。
+    # 注意：这一块**会**经 collect_warnings 进 warnings —— 但只在滞后三键齐全且
+    # ``lag_max > LAG_WARN_DAYS`` 时（老库降级仍是零告警 / rc 不变）。
     try:
         staleness = summarize_staleness()
     except Exception:                           # noqa: BLE001 - 同上

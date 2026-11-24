@@ -451,6 +451,83 @@ def stored_src(code: str) -> str | None:
         return None
 
 
+# 滞后统计最多回看的日历日数。脏日期（例如 1900 年）会让逐日回退空转几万次，
+# 给它一个上界；真的超过就说明这个日期不可信，按「算不出」处理而不是猜一个数。
+LAG_MAX_LOOKBACK_DAYS = 400
+
+
+def _lag_days(last_date, settled_day) -> int | None:
+    """库里最后一根日线比最近结算日落后几个**交易日**。
+
+    返回 `last_date` → `settled_day` 之间的交易日数（含 `settled_day`、
+    不含 `last_date`）：
+
+    - 同日 → 0；`last_date` 在未来 → 也按 0（已最新，不能是负数）
+    - 周五 → 下周一 → 1（周末不算交易日）
+    - 周四 → 下周一 → 2（跨了周末，但周末只贡献 0 天）
+
+    脏日期（空 / 不可解析 / 格式不对）→ `None`（不是 -1，也不是 0）：
+    调用方必须把「算不出」和「滞后 0 天」分开，后者是健康信号。
+
+    纯函数：不读库、不打日志、不改模块状态；唯一的外部依赖是
+    `trade_calendar.is_trading_day()`。回退最多 `LAG_MAX_LOOKBACK_DAYS`
+    个日历日，超出说明日期不可信，同样返回 `None`（此时连日历都不碰）。
+    """
+    if not last_date or not settled_day:
+        return None
+    try:
+        last = datetime.strptime(str(last_date)[:10], "%Y-%m-%d").date()
+        settled = datetime.strptime(str(settled_day)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if last >= settled:
+        return 0
+    span = (settled - last).days
+    if span > LAG_MAX_LOOKBACK_DAYS:
+        return None
+    try:
+        from backend.engine import trade_calendar
+        lag = 0
+        probe = settled
+        for _ in range(span):       # 含 settled、不含 last：迭代次数就是日历跨度
+            if trade_calendar.is_trading_day(probe.strftime("%Y-%m-%d")):
+                lag += 1
+            probe -= timedelta(days=1)
+    except Exception:
+        return None
+    return lag
+
+
+def _lag_stats(rows, settled_day) -> dict[str, int]:
+    """把逐标的滞后汇总成「中位 / p90 / 最大」；一只都算不出时返回 {}。
+
+    分位口径是**最近秩**：`values[min(n-1, round(0.9*(n-1)))]`。用排序后取
+    元素而不是插值，是因为调用方要的是整数天，「4.4 个交易日」这种粒度
+    不存在。中位数在偶数个时按同一口径取中间偏上（`values[n // 2]`），
+    与仓库既有 `basis_matches()` 的中位取法一致。
+
+    基数必须是全部「有 last 的标的」（`staleness()` 里与 `stale_count`
+    同一个 `rows`），不能只算 core —— 否则滞后分布只反映持仓/自选，
+    而线上 777 只里绝大多数是轮换刷新的选股候选。
+    """
+    if not settled_day:
+        return {}
+    values = []
+    for r in rows:
+        lag = _lag_days(r.get("last"), settled_day)
+        if lag is not None:
+            values.append(lag)
+    if not values:
+        return {}
+    values.sort()
+    n = len(values)
+    return {
+        "lag_median": values[n // 2],
+        "lag_p90": values[min(n - 1, round(0.9 * (n - 1)))],
+        "lag_max": values[-1],
+    }
+
+
 def staleness() -> dict:
     """K线库有多旧。首选源熔断期间这件事是完全静默的 —— 分析用的是内存里
     的新鲜数据，照常出信号，只有读库的那些（筹码计算、回测、IC、图表）在
@@ -458,6 +535,12 @@ def staleness() -> dict:
 
     不写库是设计：各家前复权基准不同，混写会在价格序列里留下接缝。
     但「按设计沉默」和「让人看得见」是两回事。
+
+    2026-11-24 起额外给滞后分布（`lag_median` / `lag_p90` / `lag_max`）：
+    `is_fresh()` 只问「是不是等于最后结算日」，在每天只刷 300 只的轮换缓存
+    里 91% 的标的都会落在「差一天」这一侧 —— 那个比例只说明今天轮到谁，
+    说明不了数据健康度。这三个键算不出时不出现（不写 None，免得下游把
+    null 当成 0 混进「最新」）。
     """
     c = _coll()
     if c is None:
@@ -474,8 +557,12 @@ def staleness() -> dict:
     if not rows:
         return {"available": True, "symbols": 0}
     # 按日期升序 —— 最旧的排前面。按代码排会让「oldest」这个名字骗人。
+    # 没有日期（`last` 为空）的先剔掉：`is_fresh(None)` 是 False，留着会进
+    # 这个列表，而 `sorted()` 一旦拿 None 和字符串比就抛 TypeError ——
+    # 整张读数会退化成 `{"available": False}`，也就是「有只标的没日期」
+    # 把「库里到底多旧」这件事变成看不见。
     stale = sorted(((r["last"], r["_id"]) for r in rows
-                    if not is_fresh(r["last"])))
+                    if r.get("last") and not is_fresh(r["last"])))
     # 库里大部分是选股候选，它们只在被分析那天更新，「陈旧」是常态 ——
     # 全部混在一起这个比例永远是 1.0，等于没有信息。真正该盯的是每天都要
     # 用到的那些：持仓和自选。
@@ -489,6 +576,17 @@ def staleness() -> dict:
         "stale_ratio": round(len(stale) / len(rows), 3),
         "oldest": [{"code": c, "last": d} for d, c in stale[:8]],
     }
+    # 滞后分布接在 oldest 之后、core_* 之前：既有键的名字/顺序/取值一个都
+    # 不动，只是多三个键。取不到结算日或每只标的日期都脏 → 三个键都不出现
+    # （不写 None：下游会把 null 当成 0，那正好和「最新」混淆）。
+    try:
+        from backend.engine.trade_calendar import last_settled_trading_day
+        settled_day = last_settled_trading_day()
+    except Exception:
+        settled_day = None
+    lag = _lag_stats(rows, settled_day)
+    if lag:
+        out.update(lag)
     if core:
         out["core_symbols"] = len(core)
         out["core_stale"] = [{"code": c, "last": d} for d, c in core_stale]
