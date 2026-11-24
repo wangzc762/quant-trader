@@ -444,12 +444,12 @@ class JobWindowFormatTest(unittest.TestCase):
 
 
 class JobWindowDefaultScheduleTest(unittest.TestCase):
-    """真实 DEFAULT_SCHEDULE 的端到端形状（16 项，含重叠与周末）。"""
+    """真实 DEFAULT_SCHEDULE 的端到端形状（17 项，含重叠与周末）。"""
 
     def test_expands_every_default_job(self):
         windows = jw.schedule_windows(DEFAULT_SCHEDULE)
-        self.assertEqual(len(DEFAULT_SCHEDULE), 16)
-        self.assertEqual(len(windows), 16)
+        self.assertEqual(len(DEFAULT_SCHEDULE), 17)
+        self.assertEqual(len(windows), 17)
         self.assertEqual({w["job"] for w in windows}, set(DEFAULT_SCHEDULE))
 
     def test_default_windows_are_sorted(self):

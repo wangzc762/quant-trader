@@ -47,6 +47,11 @@ DEFAULT_SCHEDULE = {
     # 收益（merge_track 按主键覆盖，且不用 None 冲掉已测出的数）。排在周报
     # 之后，避免和它抢 Mongo。
     "recommendation_rebuild": {"hour": 9, "minute": 10, "days": "sat"},
+    # 时钟偏移体检（周六 10:00）：把「今天」挪一天，只跑日期敏感、副作用低的
+    # 那批用例。排在 09:00 周报与 09:10 留痕重建之后 —— 那两件事都要连 Mongo/
+    # 网络，体检又要起子进程跑测试，挤在同一分钟只会互相拖慢；10:00 也让失败
+    # 信息落在有人看消息的时段，而不是深夜。
+    "clock_shift_check":      {"hour": 10, "minute": 0,  "days": "sat"},
     # 保留清理（§10.1）：放在 03:30，避开备份(02:00)与回测(02:10)。
     "retention_maintenance": {"hour": 3,  "minute": 30, "days": "*"},
 }

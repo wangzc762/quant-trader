@@ -16,6 +16,8 @@ import json
 import logging
 import math
 import os
+import subprocess
+import sys
 from datetime import datetime, timezone, timedelta
 
 from backend.config import get_config
@@ -3288,6 +3290,213 @@ def _job_retention_maintenance(ctx):
     )
 
 
+# ── 时钟偏移体检（周六 10:00）────────────────────────────────────────────────
+#
+# `backend/scripts/clock_shift_check.py` 把「今天」整体挪走再跑测试，找出那些
+# 今天绿、换一天就红的用例（`date.today()` 断言）。这里把它接进调度器，每周末
+# 体检一次 —— 不跑全量：全量是两个偏移 × 约 5 分钟，而且大量用例要连
+# Mongo/MySQL。只跑日期敏感、副作用低的那几个文件。
+
+#: 传给工具 `--pattern` 的用例文件（逗号分隔）。
+#:
+#: 选这几个的共同点：都在算「今天/本周」的窗口，且不依赖外部服务 —— 体检自己
+#: 要起子进程跑测试，把一个要 Mongo 的用例拖进来，等于把「日期体检」变成
+#: 「环境探测」，红了你也不知道该改哪边。
+CLOCK_SHIFT_PATTERNS = ("test_audit_*.py,test_research*.py,test_job_window*.py,"
+                        "test_weekly_report*.py,test_shadow*.py")
+
+#: 子进程超时（秒）。必须**小于** `Job.timeout_seconds`（1800）：外层是线程硬
+#: 超时，它先到的话任务体来不及把「超时」写成一条可读的失败摘要（只剩一句
+#: "任务超出硬超时"），而这正是最需要看清楚的一种失败。
+CLOCK_SHIFT_SUBPROCESS_TIMEOUT = 1200
+
+#: 摘要里最多点名几条坏用例；更多的用「… 等 N 条」收尾（N 是总数）。
+CLOCK_SHIFT_MAX_BROKEN = 5
+
+
+def _clock_shift_text(value, limit: int = 200) -> str:
+    """取 stderr 的**末尾** ``limit`` 字符；空则给一句占位。
+
+    保留末尾：参数错误与 traceback 的重点都在最后，开头通常只有进度行
+    （「偏移 +1 天：运行中…」）。
+    """
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", "replace")
+    text = str(value or "").strip()
+    return text[-limit:] if text else "（无 stderr）"
+
+
+def _clock_shift_payload(stdout):
+    """从工具 stdout 里取那行 JSON，返回 ``(payload, corrupt)``。
+
+    工具只把结论打 stdout（``--json`` 是一行）、进度打 stderr，所以从**后往前**
+    找第一条以 ``{`` 开头的行：
+
+    - 解析成 dict → ``(dict, False)``；
+    - 一行都没有 → ``(None, False)``：调用方退回按 rc 判（rc 是工具的正式契约）；
+    - 有像 JSON 却解析不了 → ``(None, True)``：协议坏了，不能拿 rc 当结论。
+    """
+    for line in reversed(str(stdout or "").splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return None, True
+        return (payload, False) if isinstance(payload, dict) else (None, True)
+    return None, False
+
+
+def _clock_shift_records(payload) -> list:
+    """从 payload 里取 ``offsets`` 列表；形状不对给空列表。"""
+    if not isinstance(payload, dict):
+        return []
+    records = payload.get("offsets")
+    return records if isinstance(records, list) else []
+
+
+def _clock_shift_ids(records) -> list[str]:
+    """各 offset 的 ``broken`` 用例 id 去重（保持首次出现顺序）。
+
+    同一个用例在多个偏移下都红只算「一条依赖今天的用例」—— 与工具自己的
+    ``_broken_ids`` 口径一致。
+    """
+    ids: list[str] = []
+    seen: set[str] = set()
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        broken = record.get("broken")
+        if not isinstance(broken, (list, tuple)):
+            continue
+        for case in broken:
+            text = str(case or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                ids.append(text)
+    return ids
+
+
+def _clock_shift_ran(records) -> int:
+    """所有 offset 的 ``ran`` 之和（取不到/脏值按 0）。"""
+    total = 0
+    for record in records or ():
+        if not isinstance(record, dict):
+            continue
+        try:
+            total += int(record.get("ran") or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _clock_shift_result(ok: bool, text: str, *, rc, records=None,
+                        extra: dict | None = None) -> JobResult:
+    """把结论翻成 JobResult：状态只有 succeeded / failed，摘要里留证据。"""
+    records = records if isinstance(records, list) else []
+    broken = _clock_shift_ids(records)
+    summary = {
+        "ok": bool(ok),
+        "rc": rc,
+        "result": text,
+        "offset": "+1",
+        "ran": _clock_shift_ran(records),
+        "broken": broken[:20],
+        "broken_total": len(broken),
+        "patterns": CLOCK_SHIFT_PATTERNS,
+    }
+    if extra:
+        summary.update(extra)
+    return JobResult(
+        status="succeeded" if ok else "failed",
+        summary=summary,
+        # 失败的那句话同时进 warnings：不少界面只展示 warnings，
+        # 让「哪条用例依赖今天」不用点开 summary 才看得到。
+        warnings=[] if ok else [text],
+        metrics={"ran": summary["ran"], "broken": len(broken)},
+    )
+
+
+def _job_clock_shift_check(ctx) -> JobResult:
+    """周六 10:00：把「今天」挪一天，只跑日期敏感、副作用低的用例。
+
+    为什么是子进程：被测模块写的是 ``from datetime import date``，import 那一刻
+    就把类抓走了，同进程里 patch ``datetime.date`` 对它们无效 —— 替换必须赶在
+    任何模块 import 之前，一个进程只有一次机会。工具内部会为每个偏移再起一个
+    干净的子进程，这里只负责把 rc / JSON 翻成一条调度台账。
+
+    **任何路径都不许抛异常**：体检失败本身就是最有价值的产出，异常抛出去只会
+    让调度器记一条「任务异常」，反而看不到「哪条用例依赖今天」。
+    """
+    if ctx.get("dry_run"):
+        return JobResult(
+            status="succeeded",
+            summary={"dry_run": True, "patterns": CLOCK_SHIFT_PATTERNS},
+            warnings=["dry_run：未运行时钟体检（它会起子进程跑测试）"])
+
+    timeout = CLOCK_SHIFT_SUBPROCESS_TIMEOUT
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "backend.scripts.clock_shift_check",
+             "--offsets", "1", "--pattern", CLOCK_SHIFT_PATTERNS, "--json"],
+            cwd=_repo_root(), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return _clock_shift_result(
+            False,
+            f"时钟体检未能完成（子进程超时 >{timeout}s，无 rc）："
+            f"{_clock_shift_text(getattr(exc, 'stderr', None))}",
+            rc=None, extra={"timeout": True})
+    except Exception as exc:            # noqa: BLE001 - 调度器要记录，不要异常
+        return _clock_shift_result(
+            False,
+            f"时钟体检未能完成（子进程起不来，{type(exc).__name__}）："
+            f"{_clock_shift_text(exc)}",
+            rc=None, extra={"spawn_failed": True})
+
+    rc = proc.returncode
+    payload, corrupt = _clock_shift_payload(proc.stdout)
+    records = _clock_shift_records(payload)
+
+    if corrupt:
+        return _clock_shift_result(
+            False,
+            f"时钟体检未能完成（rc={rc}，stdout 的 JSON 解析失败）："
+            f"{_clock_shift_text(proc.stderr)}",
+            rc=rc, records=records, extra={"parse_failed": True})
+
+    if rc == 0:
+        if payload is None:
+            # 工具没打 JSON（比如被谁改坏了输出）：rc 仍是正式契约，按它判绿，
+            # 但摘要里明说 Ran 没取到，避免把「0 条用例」当成「跑过了」。
+            return _clock_shift_result(
+                True, "时钟体检通过：+1 天（rc=0，未取到 JSON 的 Ran）",
+                rc=rc, records=records)
+        return _clock_shift_result(
+            True, f"时钟体检通过：+1 天，Ran {_clock_shift_ran(records)}",
+            rc=rc, records=records)
+
+    if rc == 3:
+        broken = _clock_shift_ids(records)
+        if not broken:
+            return _clock_shift_result(
+                False,
+                f"时钟体检失败（rc=3，但 JSON 里没有坏用例名单）："
+                f"{_clock_shift_text(proc.stderr)}",
+                rc=rc, records=records)
+        shown = "、".join(broken[:CLOCK_SHIFT_MAX_BROKEN])
+        if len(broken) > CLOCK_SHIFT_MAX_BROKEN:
+            shown += f" … 等 {len(broken)} 条"
+        return _clock_shift_result(
+            False,
+            f"时钟体检失败：{len(broken)} 条用例依赖今天（{shown}）",
+            rc=rc, records=records)
+
+    return _clock_shift_result(
+        False, f"时钟体检未能完成（rc={rc}）：{_clock_shift_text(proc.stderr)}",
+        rc=rc, records=records)
+
+
 # ── 注册 ────────────────────────────────────────────────────────────────────
 
 def register_all():
@@ -3348,6 +3557,9 @@ def register_all():
             mode=MODE_SYSTEM, description="推荐留痕重建（补到期收益）",
             schedule_hint="周六 09:10", timeout_seconds=1800,
             misfire_grace_seconds=86400),
+        Job(job_id="clock_shift_check", func=_job_clock_shift_check,
+            mode=MODE_SYSTEM, description="时钟偏移体检（测试是否依赖今天）",
+            schedule_hint="10:00 周六", timeout_seconds=1800, read_only=True),
         Job(job_id="daily_report", func=_job_daily_report,
             mode=MODE_SYSTEM, description="当日汇总报告",
             schedule_hint="17:00 每日", timeout_seconds=300, read_only=True),

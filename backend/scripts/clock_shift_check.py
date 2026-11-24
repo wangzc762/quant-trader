@@ -46,6 +46,15 @@
     python -m backend.scripts.clock_shift_check --offsets 0,-30   # 只看跨年边界
     python -m backend.scripts.clock_shift_check --json
     python -m backend.scripts.clock_shift_check --quiet           # 只留结论行
+    python -m backend.scripts.clock_shift_check --pattern "test_audit_*.py,test_risk_*.py"
+
+多个 pattern
+------------
+``--pattern`` 接受逗号分隔的多个 glob。每个偏移下**每个 pattern 各起一个
+子进程**（N 个 pattern × M 个偏移 = N×M 次），耗时与超时都按子进程单独算，
+不是合计。单个 pattern（不含逗号）走的仍是原来那条路径，stdout / stderr /
+rc / JSON 逐字节不变；多个 pattern 时文本先打每个偏移的合计行、再缩进列出
+每个 pattern 一行，``--json`` 则在每个偏移项里追加 ``patterns`` 数组。
 
 边界与已知限制
 --------------
@@ -73,7 +82,7 @@ import unicodedata
 #: 默认偏移（天）。+1 抓「跨日/跨月边界」，+365 抓「今天是哪天」。
 DEFAULT_OFFSETS = "1,365"
 
-#: 传给 unittest discover 的文件名模式。
+#: 传给 unittest discover 的文件名模式（``--pattern`` 支持逗号分隔的多个）。
 DEFAULT_PATTERN = "test_*.py"
 
 #: 测试目录，相对当前工作目录（仓库约定在仓根跑）。
@@ -97,7 +106,12 @@ STATUS_FAILED = "failed"
 STATUS_ERROR = "error"
 
 #: 单个偏移的字段顺序（``--json`` 契约的一部分：jq / 脚本按位置取字段也稳）。
+#: 多 pattern 时在**这七个键之后**追加 ``patterns``（见 :data:`PATTERN_KEYS`），
+#: 单个 pattern 的记录不带那个键 —— 保持历史形状不变。
 RECORD_KEYS = ("offset", "today", "ran", "skipped", "status", "broken", "error")
+
+#: 多 pattern 时 ``patterns`` 里每一项的字段顺序。
+PATTERN_KEYS = ("pattern", "ran", "skipped", "status", "broken")
 
 #: 顶层字段顺序。
 PAYLOAD_KEYS = ("offsets", "ok")
@@ -245,8 +259,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--offsets", default=DEFAULT_OFFSETS, metavar="N,N",
         help=f"逗号分隔的天数偏移，允许负数与 0（默认 {DEFAULT_OFFSETS}）")
     parser.add_argument(
-        "--pattern", default=DEFAULT_PATTERN, metavar="GLOB",
-        help=f"传给 unittest discover 的文件名模式（默认 {DEFAULT_PATTERN}）")
+        "--pattern", default=DEFAULT_PATTERN, metavar="GLOB[,GLOB]",
+        help=(f"传给 unittest discover 的文件名模式，逗号分隔可给多个"
+              f"（默认 {DEFAULT_PATTERN}）"))
     parser.add_argument(
         "--start-dir", default=DEFAULT_START_DIR, metavar="DIR",
         help=f"测试目录，相对当前工作目录（默认 {DEFAULT_START_DIR}）")
@@ -304,6 +319,42 @@ def parse_offsets(raw) -> list[int]:
             seen.add(value)
             offsets.append(value)
     return offsets
+
+
+def parse_patterns(raw) -> list[str]:
+    """把 ``--pattern`` 解析成 glob 列表；去空白、去重保序。
+
+    Args:
+        raw: 命令行原文，例如 ``"test_*.py"``、``" test_a*.py , test_b*.py "``。
+
+    Returns:
+        去重后的 pattern 列表（保持书写顺序），至少一项。
+
+    Raises:
+        ClockShiftCheckUsageError: 整串为空，或只有逗号/空白（去重后为空）。
+
+    不使用 argparse 的 ``type`` 是为了让默认值也过一遍解析：``DEFAULT_PATTERN``
+    被改坏时同样 rc=2，而不是等到起子进程才炸。与 :func:`parse_offsets` 不同，
+    这里的空项（``"a.py,,b.py"``、尾随逗号）直接跳过而不报错 —— glob 里多打
+    一个逗号是常见手误，跳过后的语义正是用户想要的；只要最后还剩一项就照跑。
+    """
+    if raw is None:
+        raise ClockShiftCheckUsageError("--pattern 不能为空，例如 test_*.py")
+    text = str(raw).strip()
+    if not text:
+        raise ClockShiftCheckUsageError("--pattern 不能为空，例如 test_*.py")
+
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for part in text.split(","):
+        item = part.strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        patterns.append(item)
+    if not patterns:
+        raise ClockShiftCheckUsageError(f"--pattern 里没有有效的 glob：{text!r}")
+    return patterns
 
 
 def _child_env() -> dict[str, str]:
@@ -457,12 +508,76 @@ def run_offset(offset: int, *, python: str | None = None,
     return _error_record(offset, f"结果行字段不合法：{shown}")
 
 
+def run_offset_patterns(offset: int, patterns, *, python: str | None = None,
+                        start_dir: str = DEFAULT_START_DIR,
+                        top_level: str = DEFAULT_TOP_LEVEL,
+                        timeout=DEFAULT_TIMEOUT) -> dict:
+    """在一个偏移下，为**每个** pattern 各起一个子进程，再合成一条记录。
+
+    一个子进程只跑得了一个 discover：``--pattern`` 给多个 glob 时不能把它们
+    塞进同一个子进程（``discover`` 只收一个 pattern），所以是 N 个子进程串行。
+    每个子进程仍是 :func:`run_offset`，超时按**单个** pattern 计。
+
+    单个 pattern 时**直接返回** :func:`run_offset` 的记录：形状与历史输出逐字节
+    相同（没有 ``patterns`` 键），这条分支存在的意义就是不给单 pattern 引入
+    任何差异。多个 pattern 时记录追加 ``patterns``，``ran`` / ``skipped`` 取
+    各项合计（有任何一项不知道就记 ``None`` —— 不拿部分和冒充总数）。
+
+    Raises:
+        ClockShiftCheckUsageError: ``patterns`` 为空（调用方应已用
+            :func:`parse_patterns` 校验过，这里只是兜底）。
+    """
+    items = [str(item).strip() for item in (patterns or []) if str(item).strip()]
+    if not items:
+        raise ClockShiftCheckUsageError("--pattern 不能为空，例如 test_*.py")
+    if len(items) == 1:
+        return run_offset(offset, python=python, start_dir=start_dir,
+                          pattern=items[0], top_level=top_level,
+                          timeout=timeout)
+
+    records = [run_offset(offset, python=python, start_dir=start_dir,
+                          pattern=item, top_level=top_level, timeout=timeout)
+               for item in items]
+    return _merge_pattern_records(offset, items, records)
+
+
+def _normalize_pattern_entry(entry) -> dict | None:
+    """把一条 per-pattern 结果收成 :data:`PATTERN_KEYS` 顺序；不是 dict 返回 ``None``。
+
+    与 :func:`_normalize_record` 同一套宽容策略：字段类型不对就降级成 ``None``，
+    ``status="ok"`` 却带着 broken 时改判 ``failed``（自相矛盾的记录不能算绿）。
+    """
+    if not isinstance(entry, dict):
+        return None
+    pattern = entry.get("pattern")
+    if not isinstance(pattern, str) or not pattern.strip():
+        return None
+    status = entry.get("status")
+    if status not in (STATUS_OK, STATUS_FAILED, STATUS_ERROR):
+        status = STATUS_ERROR
+    broken = entry.get("broken")
+    cases = ([item for item in broken if isinstance(item, str)]
+             if isinstance(broken, list) else [])
+    if status == STATUS_OK and cases:
+        status = STATUS_FAILED
+    return {
+        "pattern": pattern,
+        "ran": entry.get("ran") if _is_count(entry.get("ran")) else None,
+        "skipped": entry.get("skipped") if _is_count(entry.get("skipped")) else None,
+        "status": status,
+        "broken": cases,
+    }
+
+
 def _normalize_record(record) -> dict:
     """把任意来源的偏移结果收成 :data:`RECORD_KEYS` 顺序 + 合法类型。
 
     宽松收口（缺字段、类型不对一律降级），因为排版函数不该因为一条脏数据
     抛异常；唯一会「改判」的是 status 与 broken 自相矛盾的情况：声称 ``ok``
     却带着 broken，按 ``failed`` 算。
+
+    多 pattern 的记录在七个基础键**之后**追加 ``patterns``：单 pattern 的记录
+    不带这个键，所以 ``--json`` 的键序在单 pattern 下保持不变。
     """
     source = record if isinstance(record, dict) else {}
     offset = source.get("offset")
@@ -476,7 +591,7 @@ def _normalize_record(record) -> dict:
              if isinstance(broken, list) else [])
     if status == STATUS_OK and cases:
         status = STATUS_FAILED
-    return {
+    normalized = {
         "offset": offset if _is_int(offset) else None,
         "today": today if isinstance(today, str) and today else None,
         "ran": source.get("ran") if _is_count(source.get("ran")) else None,
@@ -484,6 +599,76 @@ def _normalize_record(record) -> dict:
         "status": status,
         "broken": cases,
         "error": error if isinstance(error, str) and error else None,
+    }
+    patterns = source.get("patterns")
+    if isinstance(patterns, list):
+        entries = [_normalize_pattern_entry(item) for item in patterns]
+        entries = [entry for entry in entries if entry is not None]
+        if entries:
+            normalized["patterns"] = entries
+    return normalized
+
+
+def _merge_pattern_records(offset: int, patterns: list[str], records) -> dict:
+    """把一个偏移下各 pattern 的记录合成一条（在基础键后追加 ``patterns``）。
+
+    判定表与 :func:`_exit_code` 同口径：
+
+    * ``status``：任一 pattern 没跑成 → ``error``（rc=1 优先，只跑了一部分不能
+      当结论）；否则任一 ``failed`` → ``failed``；全绿才 ``ok``；
+    * ``broken``：各 pattern 的 broken 去重（保持首次出现顺序）—— 结论行数的
+      是**用例**，不是「用例 × pattern」；
+    * ``ran`` / ``skipped``：各 pattern 之和；但只要有**一项**是 ``None``
+      （那个子进程没跑成，数量未知）就整体记 ``None``，不拿部分和冒充总数；
+    * ``today``：取第一个已知的「今天」—— 同一偏移下各 pattern 的今天相同；
+    * ``error``：各 pattern 的错误按 ``pattern：原因`` 用 ``；`` 连起来。
+    """
+    normalized = [_normalize_record(record) for record in records]
+    entries = [
+        {
+            "pattern": pattern,
+            "ran": item["ran"],
+            "skipped": item["skipped"],
+            "status": item["status"],
+            "broken": item["broken"],
+        }
+        for pattern, item in zip(patterns, normalized)
+    ]
+
+    statuses = [entry["status"] for entry in entries]
+    if STATUS_ERROR in statuses:
+        status = STATUS_ERROR
+    elif STATUS_FAILED in statuses:
+        status = STATUS_FAILED
+    else:
+        status = STATUS_OK
+
+    def _total(field: str):
+        values = [entry[field] for entry in entries]
+        if not values or any(value is None for value in values):
+            return None
+        return sum(values)
+
+    broken: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        for case in entry["broken"]:
+            if case not in seen:
+                seen.add(case)
+                broken.append(case)
+
+    errors = [f"{pattern}：{item['error']}"
+              for pattern, item in zip(patterns, normalized) if item["error"]]
+    today = next((item["today"] for item in normalized if item["today"]), None)
+    return {
+        "offset": offset,
+        "today": today,
+        "ran": _total("ran"),
+        "skipped": _total("skipped"),
+        "status": status,
+        "broken": broken,
+        "error": "；".join(errors) if errors else None,
+        "patterns": entries,
     }
 
 
@@ -546,7 +731,11 @@ def _signed(offset) -> str:
 
 
 def _offset_line(record: dict) -> str:
-    """一个偏移一行，例如 ``偏移 +365 天（2027-11-24）：Ran 8979 / OK，失败 0``。"""
+    """一个偏移一行，例如 ``偏移 +365 天（2027-11-24）：Ran 8979 / OK，失败 0``。
+
+    多 pattern 时在句尾追加 ``（N 个 pattern）``：``ran`` / ``skipped`` 与失败数
+    都是各 pattern 的合计，不标一下会被读成「跑了这么多条」。
+    """
     when = record["today"] or "日期未知"
     ran = record["ran"]
     ran_text = str(ran) if isinstance(ran, int) else "?"
@@ -556,7 +745,45 @@ def _offset_line(record: dict) -> str:
         tail = f"Ran {ran_text} / FAILED，失败 {len(record['broken'])}"
     else:
         tail = "无法完成"
+    patterns = record.get("patterns")
+    if isinstance(patterns, list) and patterns:
+        tail += f"（{len(patterns)} 个 pattern）"
     return f"偏移 {_signed(record['offset'])} 天（{when}）：{tail}"
+
+
+def _pattern_line(entry: dict) -> str:
+    """多 pattern 时合计行下面的一行，例如 ``  - test_a_*.py：Ran 45 / OK``。"""
+    ran = entry["ran"]
+    ran_text = str(ran) if isinstance(ran, int) else "?"
+    if entry["status"] == STATUS_OK:
+        tail = f"Ran {ran_text} / OK"
+    elif entry["status"] == STATUS_FAILED:
+        tail = f"Ran {ran_text} / FAILED，失败 {len(entry['broken'])}"
+    else:
+        tail = "无法完成"
+    return f"  - {entry['pattern']}：{tail}"
+
+
+def _pattern_block(record: dict, patterns: list[dict]) -> list[str]:
+    """多 pattern 的明细块：每个 pattern 一行，失败再各自缩进一层。
+
+    broken 挂在 pattern 下面（而不是像单 pattern 那样挂在偏移下面），因为
+    「哪个 glob 红了」正是多 pattern 模式要多给的信息。记录级 broken 里若有
+    没被任何 pattern 列出的用例（手工构造的 payload），补在块尾 —— 不丢信息。
+    """
+    lines: list[str] = []
+    listed: set[str] = set()
+    for entry in patterns:
+        lines.append(_pattern_line(entry))
+        for case in entry["broken"]:
+            listed.add(case)
+            lines.append(f"    失败：{case}")
+    for case in record["broken"]:
+        if case not in listed:
+            lines.append(f"  失败：{case}")
+    if record["status"] == STATUS_ERROR and record["error"]:
+        lines.append(f"  错误：{record['error']}")
+    return lines
 
 
 def _broken_ids(records: list[dict]) -> list[str]:
@@ -611,6 +838,13 @@ def format_report(payload, *, quiet: bool = False) -> str:
         偏移 +365 天（2027-11-24）：Ran 8979 / FAILED，失败 1
           失败：backend.tests.test_audit.EquityGapTest.test_window_covers_today
         结论：1 条用例依赖今天日期（rc=3）
+
+    ``--pattern`` 给了多个 glob 时，每个偏移先打合计行、再缩进列出各 pattern::
+
+        偏移 +1 天（2026-11-25）：Ran 120 / FAILED，失败 1（2 个 pattern）
+          - test_audit_*.py：Ran 45 / OK
+          - test_risk_*.py：Ran 75 / FAILED，失败 1
+            失败：backend.tests.test_risk.RiskTest.test_x
     """
     records = _records_of(payload)
     if quiet:
@@ -618,6 +852,10 @@ def format_report(payload, *, quiet: bool = False) -> str:
     lines: list[str] = []
     for record in records:
         lines.append(_offset_line(record))
+        patterns = record.get("patterns")
+        if isinstance(patterns, list) and patterns:
+            lines.extend(_pattern_block(record, patterns))
+            continue
         if record["status"] == STATUS_ERROR and record["error"]:
             lines.append(f"  错误：{record['error']}")
         for case in record["broken"]:
@@ -631,6 +869,8 @@ def format_json(payload) -> str:
 
     只输出契约里的字段：``error`` 只在 ``status="error"`` 时非空，
     ``today`` / ``ran`` / ``skipped`` 在那时是 ``null``（不知道就不编）。
+    多 pattern 时每个偏移项在七个基础键之后追加 ``patterns``（键序见
+    :data:`PATTERN_KEYS`）；单 pattern 的键与顺序不变。
     """
     source = payload if isinstance(payload, dict) else {}
     ordered = {"offsets": _records_of(source), "ok": bool(source.get("ok"))}
@@ -679,6 +919,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         offsets = parse_offsets(args.offsets)
+        patterns = parse_patterns(args.pattern)
     except ClockShiftCheckUsageError as exc:
         print(f"参数错误：{exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -687,10 +928,15 @@ def main(argv: list[str] | None = None) -> int:
         records = []
         for offset in offsets:
             if not args.quiet:
-                print(f"偏移 {_signed(offset)} 天：运行中…", file=sys.stderr, flush=True)
-            records.append(run_offset(
-                offset, python=args.python, start_dir=args.start_dir,
-                pattern=args.pattern, top_level=args.top_level,
+                # 单 pattern 的进度行保持原样；多 pattern 标一下数量，否则
+                # 「运行中…」后面要等 N 倍时间，看起来像挂死。
+                suffix = (f"（{len(patterns)} 个 pattern）"
+                          if len(patterns) > 1 else "")
+                print(f"偏移 {_signed(offset)} 天：运行中…{suffix}",
+                      file=sys.stderr, flush=True)
+            records.append(run_offset_patterns(
+                offset, patterns, python=args.python,
+                start_dir=args.start_dir, top_level=args.top_level,
                 timeout=args.timeout))
         payload = build_payload(records)
     except Exception as exc:  # noqa: BLE001 - 工具自身异常一律 rc=1

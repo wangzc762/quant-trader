@@ -58,8 +58,8 @@ class RegistryTest(unittest.TestCase):
         job_defs.register_all()      # 不应抛「ID 重复注册」
         # 第一阶段 14 个 + 第二阶段 3 个（nightly_backtest / weekly_report /
         # retention_maintenance）+ 推荐留痕 2 个（recommendation_track /
-        # recommendation_rebuild）
-        self.assertEqual(len(jobs.all_jobs()), 19)
+        # recommendation_rebuild）+ 时钟体检 1 个（clock_shift_check）
+        self.assertEqual(len(jobs.all_jobs()), 20)
 
     def test_research_jobs_registered(self):
         """第二阶段新增的研究与维护任务必须注册（规格书 §9 / §10.1）。"""
