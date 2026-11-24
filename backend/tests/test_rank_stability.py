@@ -1,6 +1,6 @@
 """`backend.engine.rank_stability` 的行为契约：排名一致性的度量尺子。
 
-锁的是四件事：
+锁的是五件事：
 
 1. **数值口径**：Spearman 用平均秩处理并列，完全正/反相关必须精确是
    ±1.0，不是 0.9999999999 或 -0.9999999998；
@@ -10,6 +10,9 @@
    丢弃，绝不抛异常 —— 一条脏值不该让一整天的读数消失；
 4. **汇总阈值**：三种 verdict 的边界、`days` 与 `days_usable` 的分母差异、
    rho 为 None 的日子算几天，以及 `runnable_days` 的口径（n >= 3）。
+5. **阶梯口径**：`ladder()` 按 lag 升序分组，`days` 含 rho 为 None 的行、
+   `usable` 只数 rho 可算的行；非法 lag（0 / 负数 / 字符串 / None / bool /
+   浮点）整行跳过，被跳过的行不进任何分组。
 
 并列秩的期望值是手算的：``xs=[1,2,2,3]`` 的秩为 ``[1,2.5,2.5,4]``，
 与 ``ys`` 的 ``[1,2,3,4]`` 算 Pearson 得 ``4.5 / sqrt(4.5*5) = 3/sqrt(10)``。
@@ -325,6 +328,131 @@ class RankStabilityAggregateTest(unittest.TestCase):
         self.assertEqual(out["days_rho_below_half"], 0)
         self.assertEqual(out["top_overlap_mean"], 4.0)
         self.assertEqual(out["verdict"], "insufficient")
+
+
+def _ladder_row(lag, rho=0.5, overlap=4):
+    """构造 ladder 的最小输入行：lag / rho / top_overlap（n 不参与阶梯）。"""
+    return {"lag": lag, "rho": rho, "top_overlap": overlap}
+
+
+class RankStabilityLadderTest(unittest.TestCase):
+    """lag 阶梯：分组排序、两个分母、跳过边界与类型。"""
+
+    def test_groups_by_lag_ascending_with_stats(self):
+        # 故意打乱输入顺序：输出必须按 lag 升序，不跟插入顺序。
+        rows = [
+            _ladder_row(5, 0.4, 2),
+            _ladder_row(1, 0.9, 5),
+            _ladder_row(3, 0.6, 3),
+            _ladder_row(1, 0.7, 4),
+            _ladder_row(5, 0.8, 5),
+            _ladder_row(3, 0.2, 1),
+        ]
+        out = rs.ladder(rows)
+        self.assertEqual([item["lag"] for item in out], [1, 3, 5])
+        self.assertEqual(
+            list(out[0]),
+            ["lag", "days", "usable", "rho_mean", "rho_median",
+             "top_overlap_mean"])
+        # 每个 lag 两行：均值 / 中位 / 重合均值都是手算的。
+        expected = {
+            1: (2, 2, 0.8, 0.8, 4.5),   # rho 0.9/0.7，overlap 5/4
+            3: (2, 2, 0.4, 0.4, 2.0),   # rho 0.6/0.2，overlap 3/1
+            5: (2, 2, 0.6, 0.6, 3.5),   # rho 0.4/0.8，overlap 2/5
+        }
+        for item in out:
+            days, usable, mean, median, overlap = expected[item["lag"]]
+            with self.subTest(lag=item["lag"]):
+                self.assertEqual(item["days"], days)
+                self.assertEqual(item["usable"], usable)
+                self.assertAlmostEqual(item["rho_mean"], mean, places=12)
+                self.assertAlmostEqual(item["rho_median"], median, places=12)
+                self.assertAlmostEqual(
+                    item["top_overlap_mean"], overlap, places=12)
+
+    def test_all_none_rho_keeps_days_but_no_stats(self):
+        rows = [
+            _ladder_row(2, None, 3),
+            _ladder_row(2, None, 1),
+            _ladder_row(2, float("nan"), 5),   # NaN 也不是可用的 rho
+            _ladder_row(1, 0.6, 4),
+        ]
+        out = rs.ladder(rows)
+        self.assertEqual([item["lag"] for item in out], [1, 2])
+        dead = out[1]
+        self.assertEqual(dead["days"], 3)        # 三行都测了
+        self.assertEqual(dead["usable"], 0)      # 但没有一行算出 rho
+        self.assertIsNone(dead["rho_mean"])
+        self.assertIsNone(dead["rho_median"])
+        # rho 不可算不影响 Top-K 重合：(3+1+5)/3。
+        self.assertAlmostEqual(dead["top_overlap_mean"], 3.0, places=12)
+
+    def test_all_none_top_overlap_returns_none(self):
+        out = rs.ladder([
+            _ladder_row(1, 0.9, None),
+            _ladder_row(1, 0.1, None),
+        ])
+        self.assertEqual(out[0]["usable"], 2)
+        self.assertIsNone(out[0]["top_overlap_mean"])
+
+    def test_empty_and_none_input_return_empty_list(self):
+        for rows in ([], None, (), 42):
+            with self.subTest(rows=rows):
+                self.assertEqual(rs.ladder(rows), [])
+        # 可迭代但元素不是 Mapping：逐行跳过，仍然不抛。
+        self.assertEqual(rs.ladder(["x", 42, None]), [])
+
+    def test_invalid_lag_rows_are_skipped(self):
+        rows = [
+            _ladder_row(0, 0.9, 5),
+            _ladder_row(-3, 0.8, 4),
+            _ladder_row("x", 0.7, 3),
+            _ladder_row(None, 0.6, 2),
+            _ladder_row(True, 0.5, 1),    # bool 不是 lag
+            _ladder_row(5.0, 0.4, 1),     # 整值浮点也不猜成 5
+            None,                          # 非 Mapping 行
+            _ladder_row(2, 0.6, 3),
+        ]
+        out = rs.ladder(rows)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["lag"], 2)
+        # 被跳过的 7 行不进任何分组，也不计入 days。
+        self.assertEqual(out[0]["days"], 1)
+        self.assertEqual(out[0]["usable"], 1)
+        self.assertAlmostEqual(out[0]["rho_mean"], 0.6, places=12)
+
+    def test_even_count_median_is_middle_pair_mean(self):
+        # 4 个 rho：升序 0.1 / 0.3 / 0.5 / 0.9，中位 (0.3+0.5)/2 = 0.4。
+        rows = [_ladder_row(1, rho) for rho in (0.9, 0.1, 0.5, 0.3)]
+        item = rs.ladder(rows)[0]
+        self.assertEqual(item["days"], 4)
+        self.assertEqual(item["usable"], 4)
+        self.assertAlmostEqual(item["rho_median"], 0.4, places=12)
+        self.assertAlmostEqual(item["rho_mean"], 0.45, places=12)
+        # 中位数不是「中间两行」，也不是均值。
+        self.assertNotAlmostEqual(item["rho_median"], item["rho_mean"],
+                                  places=6)
+
+    def test_result_types_are_plain_python(self):
+        item = rs.ladder([_ladder_row(3, 0.9, 4),
+                          _ladder_row(3, 0.7, 5)])[0]
+        self.assertIsInstance(item["lag"], int)
+        self.assertNotIsInstance(item["lag"], bool)
+        self.assertIs(type(item["lag"]), int)
+        self.assertIsInstance(item["days"], int)
+        self.assertIsInstance(item["usable"], int)
+        self.assertIsInstance(item["rho_mean"], float)
+        self.assertIsInstance(item["rho_median"], float)
+        self.assertIsInstance(item["top_overlap_mean"], float)
+        # 契约要的是「真正的 float」，不是 Decimal / numpy 标量。
+        self.assertIs(type(item["rho_mean"]), float)
+        self.assertIs(type(item["top_overlap_mean"]), float)
+
+    def test_input_rows_are_not_mutated(self):
+        rows = [_ladder_row(2, 0.5, 3), _ladder_row(1, None, None)]
+        snapshot = [dict(row) for row in rows]
+        rs.ladder(rows)
+        self.assertEqual(rows, snapshot)
 
 
 if __name__ == "__main__":

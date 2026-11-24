@@ -28,6 +28,10 @@ Top-K 重合与多日汇总。不 import 数据库、行情、引擎，也不写
   日子），``days_usable`` 才要求 rho 可算；``n_total`` 是各日 n 之和，
   ``top_overlap_mean`` 取所有带合法 ``top_overlap`` 的行（含 rho 为 None
   的行：Top-K 重合不依赖相关系数是否可算）。
+* ``ladder(rows, k)``：按 ``lag`` 升序分组的阶梯表，每组一行
+  ``lag / days / usable / rho_mean / rho_median / top_overlap_mean``。
+  ``days`` 是该 lag 的全部行数（含 rho 为 None 的行），``usable`` 只数
+  rho 可算的行；``lag`` 不是正 int 的行整行跳过。
 
 两个容易读错的字段
 ------------------
@@ -45,7 +49,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from typing import Iterable
+from typing import Iterable, Mapping
 
 #: 一对配对：(代码, 当天分数, 滞后口径分数)。
 Pair = tuple[str, float, float]
@@ -90,6 +94,30 @@ def _as_count(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value if value >= 0 else None
+
+
+def _as_lag(value) -> int | None:
+    """交易日滞后：只认大于 0 的真 int，bool 与浮点一律 None。
+
+    ``lag`` 是「几个交易日」，语义上必须是 int：``True`` 会被当成 1 混进
+    分组；``5.0`` 这类整值浮点也不替调用方取整 —— 5.5 天没有意义，而
+    「5.0 还是 5」说明上游没把类型收干净，宁可整行跳过也不猜。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+def _get_cell(row, key):
+    """按 Mapping 语义取一行的一列；不是 Mapping / 取不到时返回 None。
+
+    ``row.get`` 是鸭子类型：dict / Mapping 都行；list、字符串、None 没有
+    这个方法，统一归 None（``ladder`` 的签名是 Mapping，但全函数不能假设）。
+    """
+    try:
+        return row.get(key)
+    except (AttributeError, TypeError):
+        return None
 
 
 def _mean(values: list[float]) -> float | None:
@@ -347,3 +375,71 @@ def aggregate(rows, k: int = 5) -> dict:
         "runnable_days": runnable_days,
         "verdict": verdict,
     }
+
+
+def ladder(rows: Iterable[Mapping[str, object]], k: int = 5) -> list[dict]:
+    """把逐日测量行按 ``lag`` 升序摆成阶梯表：每个滞后一行汇总。
+
+    入参是一批「滞后 → 当日读数」的行，每行至少要有 ``lag``、``rho``、
+    ``top_overlap``（``n`` 可有可无，阶梯表不按样本量汇总）。输出每个
+    lag 一个 dict，键序固定为
+    ``lag / days / usable / rho_mean / rho_median / top_overlap_mean``，
+    便于报表按顺序直接读。
+
+    统计口径：
+    * ``days``：该 lag 的**全部**行数，含 rho 为 None 的行 —— 那天确实
+      测了，只是没算出相关系数；
+    * ``usable``：rho 可算的行数。``rho`` 走 ``_finite_float``，None /
+      NaN / ±inf / bool / 字符串都算「不可用」；
+    * ``rho_mean`` / ``rho_median``：只用非 None 的 rho；``usable == 0``
+      时都是 None（不是 0.0，也不是空值参与平均）；
+    * ``top_overlap_mean``：非 None 的 ``top_overlap`` 的平均，一个都没
+      有时 None。与 ``aggregate()`` 同口径：Top-K 重合不依赖 rho 可算，
+      所以 rho 为 None 的行照样贡献重合度。
+
+    跳过边界（整行丢弃，不进任何分组、不计入任何 ``days``）：
+    * ``lag`` 不是大于 0 的真 int —— 0 / 负数 / ``"x"`` / None / bool /
+      浮点（含 ``5.0``）。见 ``_as_lag()``；
+    * 行本身不是 Mapping（None、数字、字符串、list）。
+
+    排序：lag 升序；同一 lag 的行按输入顺序合并（均值 / 中位数与顺序
+    无关，合并保持稳定只是为了让同一份输入的结果可重放）。空输入、
+    None、不可迭代对象都返回 ``[]``；不修改入参，不缓存。
+
+    ``k`` 只为与 ``top_overlap()`` / ``summarize()`` 的默认 Top-K 对齐而
+    保留：每行已带自己的 ``top_overlap``，阶梯阶段不再重算，避免两处口径
+    漂移。
+    """
+    try:
+        items = list(rows)
+    except TypeError:
+        return []
+
+    grouped: dict[int, list] = {}
+    for row in items:
+        lag = _as_lag(_get_cell(row, "lag"))
+        if lag is None:
+            continue
+        grouped.setdefault(lag, []).append(row)
+
+    ladder_rows: list[dict] = []
+    for lag in sorted(grouped):
+        group = grouped[lag]
+        rhos: list[float] = []
+        overlaps: list[int] = []
+        for row in group:
+            rho = _finite_float(_get_cell(row, "rho"))
+            if rho is not None:
+                rhos.append(rho)
+            overlap = _as_count(_get_cell(row, "top_overlap"))
+            if overlap is not None:
+                overlaps.append(overlap)
+        ladder_rows.append({
+            "lag": lag,
+            "days": len(group),
+            "usable": len(rhos),
+            "rho_mean": _mean(rhos),
+            "rho_median": statistics.median(rhos) if rhos else None,
+            "top_overlap_mean": _mean(overlaps),
+        })
+    return ladder_rows

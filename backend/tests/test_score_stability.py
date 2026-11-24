@@ -631,5 +631,364 @@ class ScoreStabilityReadOnlyTest(unittest.TestCase):
             self.assertNotIn(token, source, f"疑似写操作：{token}")
 
 
+# ── 追加：宇宙模式 / 多档滞后 / insufficient 提示 ─────────────────────────
+
+#: 5 个可用测量日所需的 7 个交易日（11-21/22 是周末）。
+_STABLE_CAL = [
+    "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19",
+    "2026-11-20", "2026-11-23", "2026-11-24",
+]
+_STABLE_DOC_DAYS = ["2026-11-18", "2026-11-19", "2026-11-20",
+                    "2026-11-23", "2026-11-24"]
+
+
+def _run_universe(argv, *, calendar, evaluate, codes=None):
+    """宇宙模式跑一次：`load_documents` 一被调用就失败。"""
+    out, err = io.StringIO(), io.StringIO()
+    load_docs = mock.Mock(
+        side_effect=AssertionError("宇宙模式不该读 screening_results"))
+    load_codes = mock.Mock(
+        return_value=list(_BASE) if codes is None else list(codes))
+    with mock.patch.object(ss, "load_documents", load_docs), \
+            mock.patch.object(ss, "load_trading_dates",
+                              mock.Mock(return_value=calendar)) as load_cal, \
+            mock.patch.object(ss, "load_codes", load_codes), \
+            mock.patch.object(qbot_strategies, "evaluate_symbol", evaluate):
+        with redirect_stdout(out), redirect_stderr(err):
+            code = ss.main(argv)
+    _run_universe.last_docs = load_docs
+    _run_universe.last_codes = load_codes
+    _run_universe.last_calendar = load_cal.call_args
+    return code, out.getvalue(), err.getvalue()
+
+
+def _universe_json(argv, **kwargs):
+    code, out, err = _run_universe(argv, **kwargs)
+    assert code == 0, f"期望退出码 0，实际 {code}；stderr={err!r}"
+    assert err == "", f"stdout 之外的噪声：{err!r}"
+    return json.loads(out), out
+
+
+class ScoreStabilityLagsArgumentTest(unittest.TestCase):
+    """`--lags` 解析与 `--lag` 的互斥。"""
+
+    def test_parse_lags_sorts_and_dedupes(self):
+        self.assertEqual(ss.parse_lags("5,1,2,1"), [1, 2, 5])
+        self.assertEqual(ss.parse_lags(" 20 , 3 "), [3, 20])
+
+    def test_parse_lags_rejects_zero_negative_and_garbage(self):
+        for bad in ("0", "-1", "abc", "", "1,,2", ",1"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ss.parse_lags(bad)
+
+    def test_lags_and_lag_together_exit_two(self):
+        load_docs = mock.Mock(return_value=[])
+        err = io.StringIO()
+        with mock.patch.object(ss, "load_documents", load_docs), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ss.main(["--lag", "1", "--lags", "1,2"])
+        self.assertEqual(code, 2)
+        self.assertIn("--lag", err.getvalue())
+        self.assertIn("--lags", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        load_docs.assert_not_called()
+
+    def test_invalid_lags_exit_two_without_touching_documents(self):
+        load_docs = mock.Mock(return_value=[])
+        err = io.StringIO()
+        with mock.patch.object(ss, "load_documents", load_docs), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ss.main(["--lags", "1,0,2"])
+        self.assertEqual(code, 2)
+        self.assertIn("--lags 不合法", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        load_docs.assert_not_called()
+
+
+class ScoreStabilityUniverseTest(unittest.TestCase):
+    """`--codes-file`：候选固定，完全不读筛选文档。"""
+
+    def _fixture(self):
+        table = _table(
+            ("2026-11-24", _BASE), ("2026-11-23", _BASE),
+            ("2026-11-20", _BASE), ("2026-11-19", _BASE),
+        )
+        return dict(calendar=_CAL, evaluate=_eval_from(table))
+
+    def test_universe_does_not_read_screening_documents(self):
+        payload, _ = _universe_json(
+            ["--codes-file", "pool.txt", "--window", "2", "--lag", "1",
+             "--end", "2026-11-24", "--json"],
+            codes=list(_BASE), **self._fixture())
+        _run_universe.last_docs.assert_not_called()
+        self.assertEqual([row["day"] for row in payload["rows"]],
+                         ["2026-11-24", "2026-11-23"])
+        self.assertEqual([row["n"] for row in payload["rows"]],
+                         [len(_BASE), len(_BASE)])
+
+    def test_window_controls_how_many_calendar_days_are_measured(self):
+        payload, _ = _universe_json(
+            ["--codes-file", "pool.txt", "--window", "2", "--lag", "1",
+             "--end", "2026-11-24", "--json"],
+            codes=list(_BASE), **self._fixture())
+        self.assertEqual(payload["params"]["window"], 2)
+        self.assertEqual([row["day"] for row in payload["rows"]],
+                         ["2026-11-24", "2026-11-23"])
+        span = (date.fromisoformat("2026-11-24")
+                - date.fromisoformat(_run_universe.last_calendar.args[0])).days
+        self.assertGreaterEqual(span, ss._window_days(2, 1))
+
+    def test_window_four_attempts_four_measurement_days(self):
+        payload, _ = _universe_json(
+            ["--codes-file", "pool.txt", "--window", "4", "--lag", "1",
+             "--end", "2026-11-24", "--json"],
+            codes=list(_BASE), **self._fixture())
+        # 11-19 是日历第一天：窗口确实扩到 4 天，但这一天没有前序交易日。
+        self.assertEqual({row["day"] for row in payload["rows"]},
+                         set(_CAL))
+        skipped = [row for row in payload["rows"] if "skipped" in row]
+        self.assertEqual(skipped, [{"day": "2026-11-19",
+                                    "skipped": ss.SKIP_NO_LAG_DAY}])
+
+    def test_empty_codes_file_exits_two(self):
+        code, out, err = _run_universe(
+            ["--codes-file", "empty.txt", "--end", "2026-11-24"],
+            codes=[], **self._fixture())
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("代码清单为空", err)
+        self.assertNotIn("Traceback", err)
+        _run_universe.last_docs.assert_not_called()
+
+    def test_unreadable_codes_file_exits_two_without_traceback(self):
+        err = io.StringIO()
+        with mock.patch.object(
+                ss, "load_codes",
+                mock.Mock(side_effect=OSError("no such file"))), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = ss.main(["--codes-file", "missing.txt",
+                            "--end", "2026-11-24"])
+        self.assertEqual(code, 2)
+        self.assertIn("读取代码清单失败", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_universe_always_passes_stock_instrument_type(self):
+        seen = []
+
+        def evaluate(code, instrument_type=None, *, as_of_date=None):
+            seen.append(instrument_type)
+            return {"score": _BASE[code]}
+
+        _universe_json(
+            ["--codes-file", "pool.txt", "--window", "2", "--lag", "1",
+             "--end", "2026-11-24", "--json"],
+            codes=list(_BASE), calendar=_CAL, evaluate=evaluate)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"stock"})
+
+    def test_universe_multi_lags_tag_rows_without_documents(self):
+        payload, _ = _universe_json(
+            ["--codes-file", "pool.txt", "--window", "2",
+             "--lags", "1,2", "--end", "2026-11-24", "--json"],
+            codes=list(_BASE), **self._fixture())
+        _run_universe.last_docs.assert_not_called()
+        self.assertEqual([row["lag"] for row in payload["rows"]], [1, 1, 2, 2])
+        self.assertEqual([entry["lag"] for entry in payload["ladders"]], [1, 2])
+
+    def test_load_codes_reuses_basket_replay_reader(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "codes.txt"
+            path.write_text(
+                "# 注释\n600001\n600002,备用\n\n600003  # 行尾\n600001\n",
+                encoding="utf-8")
+            self.assertEqual(
+                ss.load_codes(str(path)), ["600001", "600002", "600003"])
+
+
+class ScoreStabilityMultiLagTest(unittest.TestCase):
+    """`--lags` 的文本分节、JSON 行标签与 ladders。"""
+
+    def _fixture(self):
+        table = _table(
+            ("2026-11-24", _BASE), ("2026-11-23", _BASE),
+            ("2026-11-20", _BASE), ("2026-11-19", _BASE),
+        )
+        return dict(docs=[_doc("2026-11-23"), _doc("2026-11-24")],
+                    calendar=_CAL, evaluate=_eval_from(table))
+
+    def test_multi_lags_json_has_tagged_rows_and_ladders(self):
+        payload, _ = _json_of(
+            ["--days", "2", "--lags", "1,2", "--end", "2026-11-24", "--json"],
+            **self._fixture())
+        self.assertEqual(list(payload),
+                         ["params", "rows", "aggregate", "ladders"])
+        self.assertEqual(payload["params"]["lags"], [1, 2])
+        self.assertEqual(payload["params"]["lag"], 1)
+        self.assertEqual([row["lag"] for row in payload["rows"]], [1, 1, 2, 2])
+        self.assertEqual(payload["aggregate"]["days"], 2)  # 第一档
+        self.assertEqual([entry["lag"] for entry in payload["ladders"]], [1, 2])
+        expected_keys = {"lag", "days", "usable", "rho_mean", "rho_median",
+                         "top_overlap_mean"}
+        for entry in payload["ladders"]:
+            self.assertEqual(set(entry), expected_keys)
+            self.assertEqual(entry["days"], 2)
+            self.assertEqual(entry["usable"], 2)
+            self.assertEqual(entry["rho_mean"], 1.0)
+            self.assertEqual(entry["rho_median"], 1.0)
+            self.assertEqual(entry["top_overlap_mean"], 5.0)
+
+    def test_multi_lags_text_is_grouped_by_lag(self):
+        code, out, err = _run(
+            ["--days", "1", "--lags", "1,2", "--end", "2026-11-24"],
+            **self._fixture())
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("[lag=1]", out)
+        self.assertIn("[lag=2]", out)
+        self.assertLess(out.index("[lag=1]"), out.index("[lag=2]"))
+        self.assertEqual(out.count("汇总"), 2)
+        self.assertEqual(out.count("结论"), 2)
+
+    def test_single_value_lags_still_has_ladders(self):
+        payload, _ = _json_of(
+            ["--days", "1", "--lags", "1", "--end", "2026-11-24", "--json"],
+            **self._fixture())
+        self.assertEqual(payload["params"]["lags"], [1])
+        self.assertEqual(len(payload["ladders"]), 1)
+        self.assertEqual(payload["ladders"][0]["lag"], 1)
+
+    def test_legacy_single_lag_keeps_old_payload_without_ladders(self):
+        payload, _ = _json_of(
+            ["--days", "1", "--lag", "1", "--end", "2026-11-24", "--json"],
+            **self._fixture())
+        self.assertEqual(list(payload), ["params", "rows", "aggregate"])
+        self.assertNotIn("ladders", payload)
+        self.assertNotIn("lag", payload["rows"][0])
+
+    def test_fallback_ladder_groups_rows_and_skips(self):
+        rows = [
+            {"lag": 1, "n": 5, "rho": 1.0, "top_overlap": 2},
+            {"lag": 1, "n": 5, "rho": 0.0, "top_overlap": 1},
+            {"lag": 2, "n": 5, "rho": -1.0, "top_overlap": 0},
+            {"lag": 2, "day": "2026-11-19", "skipped": ss.SKIP_THIN},
+            {"lag": 0, "n": 5, "rho": 1.0, "top_overlap": 5},
+            {"lag": "3", "n": 5, "rho": 1.0, "top_overlap": 5},
+            {"lag": 4.0, "n": 5, "rho": 1.0, "top_overlap": 5},
+            None,
+        ]
+        ladder = ss._fallback_ladder(rows, k=5)
+        self.assertEqual([entry["lag"] for entry in ladder], [1, 2])
+        self.assertEqual(ladder[0], {
+            "lag": 1, "days": 2, "usable": 2, "rho_mean": 0.5,
+            "rho_median": 0.5, "top_overlap_mean": 1.5,
+        })
+        self.assertEqual(ladder[1]["days"], 2)
+        self.assertEqual(ladder[1]["usable"], 1)
+
+    def test_build_ladders_prefers_rank_stability_ladder(self):
+        from backend.engine import rank_stability
+
+        rows = [{"lag": 1}]
+        fake = mock.Mock(return_value=[{"lag": 9}])
+        with mock.patch.object(rank_stability, "ladder", fake, create=True):
+            self.assertEqual(ss.build_ladders(rows, 7), [{"lag": 9}])
+        fake.assert_called_once_with(rows, 7)
+
+
+class ScoreStabilityInsufficientNoticeTest(unittest.TestCase):
+    """可用天数 < 5 时，文本首部要有一句明确提示。"""
+
+    def test_notice_is_the_line_right_after_params(self):
+        table = _table(("2026-11-24", _BASE), ("2026-11-23", _BASE))
+        code, out, err = _run(
+            ["--days", "1", "--lag", "1", "--end", "2026-11-24"],
+            docs=[_doc("2026-11-24")], calendar=_CAL,
+            evaluate=_eval_from(table))
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], ss.TEXT_TITLE)
+        self.assertTrue(lines[1].startswith("参数：end=2026-11-24"))
+        self.assertEqual(
+            lines[2],
+            "注意：可用天数不足（1 < 5），以下数字仅供参考")
+
+    def test_no_notice_when_five_days_are_usable(self):
+        table = _table(*[(day, _BASE) for day in _STABLE_CAL])
+        docs = [_doc(day) for day in _STABLE_DOC_DAYS]
+        payload, _ = _json_of(
+            ["--days", "5", "--lag", "1", "--end", "2026-11-24", "--json"],
+            docs=docs, calendar=_STABLE_CAL, evaluate=_eval_from(table))
+        self.assertEqual(payload["aggregate"]["days_usable"], 5)
+        self.assertEqual(payload["aggregate"]["verdict"], "stable")
+
+        _, out, _ = _run(
+            ["--days", "5", "--lag", "1", "--end", "2026-11-24"],
+            docs=docs, calendar=_STABLE_CAL, evaluate=_eval_from(table))
+        self.assertNotIn("注意", out)
+        self.assertIn("结论：stable", out)
+
+
+class ScoreStabilityDocumentRegressionTest(unittest.TestCase):
+    """不传 `--codes-file` 时，旧文档模式的形状不能变。"""
+
+    def _fixture(self):
+        table = _table(("2026-11-24", _BASE), ("2026-11-23", _BASE))
+        return dict(docs=[_doc("2026-11-24")], calendar=_CAL,
+                    evaluate=_eval_from(table))
+
+    def test_document_rows_keep_the_old_key_set(self):
+        payload, _ = _json_of(
+            ["--days", "1", "--lag", "1", "--end", "2026-11-24", "--json"],
+            **self._fixture())
+        self.assertEqual(list(payload), ["params", "rows", "aggregate"])
+        self.assertEqual(payload["params"],
+                         {"end": "2026-11-24", "days": 1, "lag": 1, "k": 5})
+        self.assertEqual(set(payload["rows"][0]), {
+            "day", "lag_day", "n", "rho", "top_overlap", "k",
+            "top_today", "top_before",
+        })
+        self.assertNotIn("lag", payload["rows"][0])
+
+    def test_document_text_first_two_lines_are_unchanged(self):
+        code, out, _ = _run(
+            ["--days", "1", "--lag", "1", "--end", "2026-11-24"],
+            **self._fixture())
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], ss.TEXT_TITLE)
+        self.assertEqual(
+            lines[1],
+            "参数：end=2026-11-24  days=1  lag=1（交易日）  k=5")
+
+
+class ScoreStabilityInstrumentTypeTest(unittest.TestCase):
+    """宇宙模式不能把 ETF 当个股打分（口径必须与线上一致）。"""
+
+    def test_etf_code_is_detected(self):
+        self.assertEqual(ss.detect_instrument_type("510300"), "etf_sector")
+
+    def test_plain_stock_is_detected(self):
+        self.assertEqual(ss.detect_instrument_type("600519"), "stock")
+
+    def test_convertible_bond_is_detected(self):
+        self.assertEqual(ss.detect_instrument_type("110000"), "bond_convert")
+
+    def test_hk_suffix_is_detected(self):
+        self.assertEqual(ss.detect_instrument_type("00700.HK"), "hk")
+
+    def test_empty_code_degrades_to_stock(self):
+        self.assertEqual(ss.detect_instrument_type(""), "stock")
+        self.assertEqual(ss.detect_instrument_type(None), "stock")
+
+    def test_type_detector_failure_degrades_to_stock(self):
+        with mock.patch("backend.scripts.ab_history_replay._detect_type",
+                        side_effect=RuntimeError("boom")):
+            self.assertEqual(ss.detect_instrument_type("600519"), "stock")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
