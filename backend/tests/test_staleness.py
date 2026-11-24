@@ -52,7 +52,7 @@ class MeanTest(unittest.TestCase):
         self.assertIsNone(st.mean(None))
 
 
-class SummarizeTest(unittest.TestCase):
+class StalenessSummarizeTest(unittest.TestCase):
     def test_excess_and_decay(self):
         rows = [_row(fresh=-3.0, stale=-1.0, pool=-4.0),
                 _row(day="2026-11-14", fresh=1.0, stale=3.0, pool=0.0)]

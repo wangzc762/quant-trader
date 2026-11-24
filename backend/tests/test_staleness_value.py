@@ -220,7 +220,7 @@ class _entered:
         return False
 
 
-class _Base(unittest.TestCase):
+class _StalenessValueBase(unittest.TestCase):
     """公共脚手架：logging 现场保存/恢复 + 几个断言帮手。"""
 
     def setUp(self):
@@ -260,7 +260,7 @@ class _Base(unittest.TestCase):
         return out
 
 
-class TestArgumentValidation(_Base):
+class TestArgumentValidation(_StalenessValueBase):
     """参数不合法 / 清单读不到 → rc 2，且一行 stderr。"""
 
     def test_days_zero(self):
@@ -322,7 +322,7 @@ class TestArgumentValidation(_Base):
         bars.assert_not_called()
 
 
-class TestDataUnavailable(_Base):
+class TestDataUnavailable(_StalenessValueBase):
     """取数不可用 → rc 1。"""
 
     def test_empty_calendar(self):
@@ -378,7 +378,7 @@ class TestDataUnavailable(_Base):
         self.assertNotIn("Traceback", err)
 
 
-class TestMeasurementWindow(_Base):
+class TestMeasurementWindow(_StalenessValueBase):
     """测量日窗口：日历下标 + 两端余量。"""
 
     def test_window_is_the_last_days_before_end(self):
@@ -472,7 +472,7 @@ class TestMeasurementWindow(_Base):
                          (date(2026, 11, 30) - timedelta(days=60)).isoformat())
 
 
-class TestNumbers(_Base):
+class TestNumbers(_StalenessValueBase):
     """选票与收益的口径。"""
 
     def test_happy_path_rows(self):
@@ -713,7 +713,7 @@ class TestNumbers(_Base):
                          "全取 4 只：(2+1-1-2)/4 = 0")
 
 
-class TestOutput(_Base):
+class TestOutput(_StalenessValueBase):
     """文本与 JSON 的形状、确定性。"""
 
     def test_json_shape_and_key_order(self):
@@ -776,7 +776,7 @@ class TestOutput(_Base):
         self.assertIn("      stale None => 超额 None", out)
 
 
-class TestNoise(_Base):
+class TestNoise(_StalenessValueBase):
     """ETF 的「无主力资金流数据」不能刷到 stderr。"""
 
     def test_quiet_logging_lifts_root_level(self):
@@ -812,13 +812,24 @@ class TestNoise(_Base):
         self.assertNotIn("无主力资金流数据", err)
 
     def test_warning_would_leak_without_quieting(self):
-        """反向对照：不压日志级别时这条 warning 确实会落到 stderr。"""
+        """反向对照：不压日志级别时这条 warning 确实会落到 stderr。
+
+        容器里整仓测试跑过之后，root 上可能已经有别的 handler（绑定在**真实**
+        stderr 上），此时 `logging.warning` 不会自动接 `sys.stderr`，
+        `redirect_stderr` 就抓不到记录。所以这里在回调里**显式挂一个指向当前
+        sys.stderr 的 handler**，让对照组只验证「压静音确实有用」这件事本身。
+        """
         logging.getLogger().setLevel(logging.WARNING)
         noise = logging.getLogger("backend.engine.fund_flow")
         noise.setLevel(logging.NOTSET)
 
         def warn(code, day):
-            noise.warning("ETF %s 无主力资金流数据", code)
+            handler = logging.StreamHandler(sys.stderr)
+            noise.addHandler(handler)
+            try:
+                noise.warning("ETF %s 无主力资金流数据", code)
+            finally:
+                noise.removeHandler(handler)
 
         with mock.patch.object(sv, "quiet_logging", lambda: None):
             code, _, err = _run(
@@ -833,7 +844,7 @@ class TestNoise(_Base):
                       "对照组必须真的漏出来，否则上一个用例是空转")
 
 
-class TestCodesFileAndHygiene(_Base):
+class TestCodesFileAndHygiene(_StalenessValueBase):
     """清单解析（走真的 basket_replay._read_codes）与模块卫生。"""
 
     def test_load_codes_parses_comments_and_remarks(self):
@@ -876,7 +887,7 @@ class TestCodesFileAndHygiene(_Base):
             self.assertNotIn(needle, source, f"只读工具不该出现 {needle!r}")
 
 
-class TestScoreWiring(_Base):
+class TestScoreWiring(_StalenessValueBase):
     """打分入口的模块路径与「全天无分」的沉默失败（第 23 轮真机事故）。"""
 
     def test_evaluate_symbol_uses_the_engine_module(self):
