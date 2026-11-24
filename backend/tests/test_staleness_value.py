@@ -722,7 +722,8 @@ class TestOutput(_StalenessValueBase):
                          "顶层键序固定")
         self.assertEqual(list(payload["params"]),
                          ["end", "days", "lag", "horizon", "k", "codes_file"],
-                         "参数键序固定")
+                         "默认（--control none）参数键与改动前完全一致："
+                         "控制臂三项只在开启时出现，保证 --json 逐字节可比")
         self.assertEqual(payload["params"], {
             "end": "2026-11-30",
             "days": 4,
@@ -774,6 +775,251 @@ class TestOutput(_StalenessValueBase):
         out = self._text_of(_argv("--lag", "0"))
         self.assertIn("None", out, "stale 缺值要显示 None")
         self.assertIn("      stale None => 超额 None", out)
+
+
+class TestControlArm(_StalenessValueBase):
+    """随机对照臂（``--control random5``）：默认关闭、开启只做加法、可复现。
+
+    对照臂的口径是「从当天有有效收益的代码里随机抽 K 只」；这里用
+    ``_happy_bars`` 的 4 只 × 3 天做样本，所以 ``control`` 只可能落在
+    当天收益的极值之间 —— 这条不依赖随机数就能断言。
+    """
+
+    #: 每天随机 K 只的均值必然落在「当天有收益的代码」的极值之间。
+    _CONTROL_BOUNDS = {
+        "2026-11-25": (-1.5, 1.5),   # 收益 2/1/-1/-2，抽 2 只
+        "2026-11-26": (-1.0, 3.0),   # 收益 4/2/0/-2，抽 2 只
+        "2026-11-27": (-1.0, 3.0),   # 收益 -2/0/2/4，抽 2 只
+    }
+
+    def test_default_summary_has_only_the_nine_keys(self):
+        payload, _ = self._json_of(_ARGS)
+        self.assertEqual(list(payload["summary"]), list(sv.SUMMARY_KEYS))
+        self.assertEqual(len(payload["summary"]), 9)
+        for key in ("control_mean", "fresh_vs_control"):
+            self.assertNotIn(key, payload["summary"],
+                             f"默认关闭时 summary 不该有 {key}")
+
+    def test_default_rows_have_no_control_keys(self):
+        payload, _ = self._json_of(_ARGS)
+        for row in payload["rows"]:
+            self.assertEqual(list(row), list(sv.ROW_KEYS))
+            self.assertNotIn("control", row)
+            self.assertNotIn("control_sd", row)
+
+    def test_default_text_has_no_control(self):
+        out = self._text_of(_ARGS)
+        self.assertNotIn("control", out, "默认关闭时文本里不该出现 control")
+        self.assertNotIn("随机对照", out)
+        self.assertEqual(out.splitlines()[1],
+                         "参数：end=2026-11-30  days=4  lag=1  horizon=2  "
+                         "k=2  codes=pool.txt",
+                         "参数行不该多出 control=… 尾巴")
+
+    def test_default_params_record_control_settings(self):
+        self.assertEqual(sv.DEFAULT_CONTROL, "none")
+        self.assertEqual(sv.DEFAULT_CONTROL_DRAWS, 20)
+        self.assertEqual(sv.DEFAULT_CONTROL_SEED, 20261124)
+        payload, _ = self._json_of(_ARGS)
+        self.assertNotIn("control", payload["params"],
+                         "默认关闭时 params 不记控制臂设置，--json 与改动前逐字节一致")
+        enabled, _ = self._json_of(_ARGS + ["--control", "random5"])
+        self.assertEqual(enabled["params"]["control"], "random5")
+        self.assertEqual(enabled["params"]["control_draws"],
+                         sv.DEFAULT_CONTROL_DRAWS)
+        self.assertEqual(enabled["params"]["control_seed"],
+                         sv.DEFAULT_CONTROL_SEED)
+
+    def test_random5_appends_control_keys_after_summary_keys(self):
+        payload, _ = self._json_of(_ARGS + ["--control", "random5"])
+        summary = payload["summary"]
+        self.assertEqual(
+            list(summary),
+            list(sv.SUMMARY_KEYS) + ["control_mean", "fresh_vs_control"],
+            "控制键必须按 CONTROL_SUMMARY_KEYS 的顺序追加在末尾")
+        self.assertIsNotNone(summary["control_mean"])
+        self.assertAlmostEqual(
+            summary["fresh_vs_control"],
+            summary["fresh_mean"] - summary["control_mean"],
+            delta=2e-6,
+            msg="fresh_vs_control 必须是 fresh_mean - control_mean")
+
+    def test_random5_rows_carry_control_and_sd(self):
+        payload, _ = self._json_of(_ARGS + ["--control", "random5"])
+        expected = list(sv.ROW_KEYS) + ["control", "control_sd"]
+        for row in payload["rows"]:
+            self.assertEqual(list(row), expected,
+                             "对照臂的两个键追加在行尾")
+            self.assertIsInstance(row["control"], float, row)
+            self.assertIsInstance(row["control_sd"], float, row)
+            self.assertGreaterEqual(row["control_sd"], 0.0, row)
+
+    def test_random5_control_is_within_pool_bounds(self):
+        payload, _ = self._json_of(_ARGS + ["--control", "random5"])
+        for row in payload["rows"]:
+            low, high = self._CONTROL_BOUNDS[row["day"]]
+            self.assertGreaterEqual(row["control"], low, row)
+            self.assertLessEqual(row["control"], high, row)
+
+    def test_random5_with_k_equal_to_pool_takes_everything(self):
+        """有效代码 <= K 时只取一次：control 就是全池均值，没有抽样波动。"""
+        payload, _ = self._json_of(
+            _ARGS + ["--control", "random5", "--k", "4"])
+        for row in payload["rows"]:
+            self.assertEqual(row["control"], row["pool"], row)
+            self.assertIsNone(row["control_sd"], row)
+
+    def test_random5_json_is_byte_identical_across_two_runs(self):
+        argv = _ARGS + ["--control", "random5"]
+        _, first = self._json_of(argv)
+        _, second = self._json_of(argv)
+        self.assertEqual(first, second,
+                         "同一个种子连跑两次，--json 必须逐字节一致")
+        self.assertEqual(self._text_of(argv), self._text_of(argv),
+                         "文本报表同样要逐字节一致")
+
+    def test_control_draws_zero_is_rejected(self):
+        self._assert_usage_error(
+            _argv("--control", "random5", "--control-draws", "0"),
+            "--control-draws")
+
+    def test_control_draws_negative_is_rejected(self):
+        self._assert_usage_error(
+            _argv("--control", "random5", "--control-draws", "-3"),
+            "--control-draws")
+
+    def test_control_seed_negative_is_rejected(self):
+        self._assert_usage_error(
+            _argv("--control", "random5", "--control-seed", "-1"),
+            "--control-seed")
+
+    def test_control_nonsense_is_rejected(self):
+        self._assert_usage_error(_argv("--control", "nonsense"), "--control")
+
+    def test_control_settings_are_ignored_when_disabled(self):
+        """没开对照臂时，两个旋钮只是「记录下来的设置」，不该报错。"""
+        payload, _ = self._json_of(
+            _argv("--control", "none", "--control-draws", "0",
+                  "--control-seed", "-1"))
+        self.assertNotIn("control", payload["params"],
+                         "关闭时 params 里不该出现控制臂三项")
+        self.assertEqual(list(payload["summary"]), list(sv.SUMMARY_KEYS))
+        self.assertNotIn("control", payload["rows"][0])
+
+    def test_control_validation_happens_before_reading_data(self):
+        err = io.StringIO()
+        with mock.patch.object(sv, "load_codes", mock.Mock()) as load_codes, \
+                mock.patch.object(sv, "load_calendar", mock.Mock()) as calendar, \
+                mock.patch.object(sv, "load_bars", mock.Mock()) as bars, \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = sv.main(["--codes-file", "pool.txt",
+                            "--control", "random5", "--control-draws", "0"])
+        self.assertEqual(code, 2)
+        load_codes.assert_not_called()
+        calendar.assert_not_called()
+        bars.assert_not_called()
+        self.assertIn("--control-draws", err.getvalue())
+
+    def test_random5_without_any_return_keeps_null_control(self):
+        code, out, err = _run(
+            _ARGS + ["--control", "random5", "--json"],
+            forward=lambda dates, closes, day, horizon: None)
+        self.assertEqual(code, 0, f"控制臂没有有效收益不该整体失败：{err!r}")
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        for row in payload["rows"]:
+            self.assertIsNone(row["control"], row)
+            self.assertIsNone(row["control_sd"], row)
+        self.assertEqual(list(payload["summary"]), list(sv.SUMMARY_KEYS),
+                         "控制臂没有有效值时不追加那两个汇总键")
+
+    def test_random5_does_not_change_the_other_arms(self):
+        plain, _ = self._json_of(_ARGS)
+        controlled, _ = self._json_of(_ARGS + ["--control", "random5"])
+        for left, right in zip(plain["rows"], controlled["rows"]):
+            for key in ("day", "fresh", "stale", "pool", "overlap"):
+                self.assertEqual(left[key], right[key],
+                                 f"对照臂不该改动 {key}")
+        for key in sv.SUMMARY_KEYS:
+            self.assertEqual(plain["summary"][key], controlled["summary"][key],
+                             f"对照臂不该改动汇总里的 {key}")
+
+    def test_random5_adds_control_column_and_summary_line(self):
+        def fake(returns, k, *, draws=20, seed=0):
+            return 0.5, 0.25
+
+        out = self._text_of(
+            _ARGS + ["--control", "random5"],
+            extra_patches=[mock.patch.object(sv, "random_control", fake)])
+        self.assertIn("control=random5×20  seed=20261124", out,
+                      "参数行末尾要标出对照臂与种子")
+        header = [line for line in out.splitlines() if line.startswith("day")]
+        self.assertEqual(len(header), 1, out)
+        self.assertIn("control", header[0], "开了对照臂要加一列")
+        self.assertIn("随机对照 +0.50 => fresh 相对随机 +0.67", out,
+                      "汇总要多一行「随机对照 vs fresh」")
+
+    def test_random5_end_to_end_uses_the_control_arm(self):
+        def fake(returns, k, *, draws=20, seed=0):
+            return 1.5, 0.5
+
+        payload, _ = self._json_of(
+            _ARGS + ["--control", "random5"],
+            extra_patches=[mock.patch.object(sv, "random_control", fake)])
+        self.assertEqual([row["control"] for row in payload["rows"]],
+                         [1.5, 1.5, 1.5])
+        self.assertEqual([row["control_sd"] for row in payload["rows"]],
+                         [0.5, 0.5, 0.5])
+        self.assertEqual(payload["summary"]["control_mean"], 1.5)
+        self.assertAlmostEqual(payload["summary"]["fresh_vs_control"],
+                               -0.333333, delta=2e-6)
+
+    def test_row_for_without_control_has_no_control_key(self):
+        row = sv.row_for("2026-11-26", {"600001": 1.0}, None,
+                         {"600001": 2.0, "600002": -1.0}, 1)
+        self.assertEqual(list(row), list(sv.ROW_KEYS))
+        self.assertEqual(row["fresh"], 2.0)
+        explicit = sv.row_for("2026-11-26", {"600001": 1.0}, None,
+                              {"600001": 2.0, "600002": -1.0}, 1,
+                              control_draws=0, control_seed=20261124)
+        self.assertEqual(list(explicit), list(sv.ROW_KEYS),
+                         "显式 control_draws=0 也不能写出 control 键")
+
+    def test_row_for_with_control_uses_stable_seed(self):
+        seen: dict = {}
+
+        def fake(returns, k, *, draws=20, seed=0):
+            seen.update(returns=dict(returns), k=k, draws=draws, seed=seed)
+            return 1.23456789, 0.0000004
+
+        with mock.patch.object(sv, "random_control", fake):
+            row = sv.row_for("2026-11-26", {"600001": 1.0}, None,
+                             {"600001": 2.0, "600002": -1.0}, 1,
+                             control_draws=7, control_seed=99)
+
+        self.assertEqual(seen["returns"], {"600001": 2.0, "600002": -1.0})
+        self.assertEqual(seen["k"], 1)
+        self.assertEqual(seen["draws"], 7)
+        self.assertEqual(seen["seed"], sv.stable_seed(99, "2026-11-26"),
+                         "逐日种子必须是 stable_seed(control_seed, day)")
+        self.assertEqual(list(row), list(sv.ROW_KEYS) + ["control", "control_sd"])
+        self.assertEqual(row["control"], 1.234568, "控制臂均值也要落 6 位")
+        self.assertEqual(row["control_sd"], 0.0,
+                         "4e-7 落 6 位是 0.0，而不是 -0.0 / None")
+
+    def test_collect_passes_control_settings_through(self):
+        seen: list = []
+
+        def fake_row(day, fresh_scores, stale_scores, returns, k, **kwargs):
+            seen.append((day, k, kwargs))
+            return {"day": day}
+
+        with mock.patch.object(sv, "row_for", fake_row):
+            rows = sv.collect([("2026-11-26", None)], [], {}, 1, 2,
+                              control_draws=5, control_seed=7)
+        self.assertEqual(rows, [{"day": "2026-11-26"}])
+        self.assertEqual(seen, [("2026-11-26", 2,
+                                 {"control_draws": 5, "control_seed": 7})])
 
 
 class TestNoise(_StalenessValueBase):

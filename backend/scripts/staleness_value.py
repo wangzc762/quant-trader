@@ -9,10 +9,19 @@ Top-K 重合）；排名掉一半到底值多少钱，它不回答。这个 CLI 
 1. 按**当天**分数选出的前 K 只，未来 H 个交易日的平均收益比全池平均高多少
    （``fresh_excess``）——「现在的分数」值多少超额；
 2. 按 **K 个交易日前的分数**选票，比按当天分数差多少（``decay``）——把
-   「算分要用的数据晚到 K 天」这件事换算成百分比。
+   「算分要用的数据晚到 K 天」这件事换算成百分比；
+3. 可选：从**当天有有效收益**的代码里随机抽 K 只、抽 N 次取均值
+   （``--control random5``，行里的 ``control``），再看前 K 只比它高多少
+   （``fresh_vs_control``）—— 用来区分「打分本身有信息」与「只买 K 只的
+   集中度效应」。
 
-两臂共用同一批测量日、同一批未来收益，所以 ``decay`` 与 ``fresh_excess``
+前两臂共用同一批测量日、同一批未来收益，所以 ``decay`` 与 ``fresh_excess``
 可以直接相减，不需要另做一次实验。
+
+第三臂是**纯加法**：不开（默认 ``--control none``）时行里连 ``control``
+这个键都不存在，``rows`` / ``summary`` / 文本报表与没有这组参数时逐字节
+一致；只有 ``--json`` 的 ``params`` 会多记三个「控制臂设置」（开没开、
+抽多少次、种子多少），否则事后无法从产物里看出这份结果对应哪种口径。
 
 口径
 ----
@@ -34,6 +43,13 @@ Top-K 重合）；排名掉一半到底值多少钱，它不回答。这个 CLI 
   不能拿 0 顶替，否则「还没走完」会被算成「不涨不跌」，把均值稀释掉。
 - **全池**：清单里所有**有日线**的代码，与它们有没有分数无关。前 K 只的超额
   必须对着「同一天的同一个池子」算，否则超额里混进了选样偏差。
+- **对照臂**：只在 ``--control random5`` 时算，样本是「当天 ``forward_return``
+  有有效值」的代码（与 ``pool`` 同一个池子），按代码排序后由
+  ``staleness.random_control`` 抽样；种子是
+  ``stable_seed(--control-seed, 当天)`` —— 同一份数据同一个种子，逐日抽样
+  可复现。每只代码只在自己的当天参与抽样，不跨日拼接；``control`` 是 N 次
+  抽样的均值，``control_sd`` 是这些均值的样本标准差（有效代码不足 K 只、
+  或只抽 1 次时没有波动可言，``control_sd`` 为 ``None``）。
 - **精度**：逐日三个收益和汇总里的浮点都落 6 位小数（与
   ``recommendation_track`` 的 ``_round`` 同口径）。固定精度既是给人读的，
   也是 ``--json`` 能逐字节比对的前提。
@@ -59,11 +75,13 @@ Top-K 重合）；排名掉一半到底值多少钱，它不回答。这个 CLI 
     python -m backend.scripts.staleness_value --codes-file pool.txt --days 40 --lag 10
     python -m backend.scripts.staleness_value --codes-file pool.txt --lag 0
     python -m backend.scripts.staleness_value --codes-file pool.txt --json
+    python -m backend.scripts.staleness_value --codes-file pool.txt --control random5
 
 退出码
 ------
 0 正常；1 取数不可用（交易日历为空 / 没有可用的测量日 / 所有代码都没有
-日线）；2 参数不合法或代码清单读不到（含清单为空）。错误一律是 stderr
+日线）；2 参数不合法（含 ``--control`` 不是 none 时 ``--control-draws`` /
+``--control-seed`` 越界）或代码清单读不到（含清单为空）。错误一律是 stderr
 一行、以「分数稳定性：」开头，不打印 traceback。
 """
 from __future__ import annotations
@@ -77,15 +95,24 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from backend.engine.staleness import (
+    CONTROL_SUMMARY_KEYS,
     SUMMARY_KEYS,
     format_report,
     mean,
+    random_control,
+    stable_seed,
     summarize,
     top_codes,
 )
 
 #: 默认测量多少个交易日。
 DEFAULT_DAYS = 20
+#: 默认不做对照臂（``none`` = 关，输出与没有这组参数时一致）。
+DEFAULT_CONTROL = "none"
+#: 对照臂默认抽多少次（只在 ``--control`` 不是 none 时生效）。
+DEFAULT_CONTROL_DRAWS = 20
+#: 对照臂默认种子（与测量日一起经 ``stable_seed`` 压成逐日种子）。
+DEFAULT_CONTROL_SEED = 20261124
 #: 默认滞后多少个交易日（0 = 不做滞后臂）。
 DEFAULT_LAG = 5
 #: 默认持有多少个交易日。
@@ -365,7 +392,9 @@ def returns_on(day: str, series: Mapping[str, tuple[list[str], list[float | None
 
 def row_for(day: str, fresh_scores: Mapping[str, Any],
             stale_scores: Mapping[str, Any] | None,
-            returns: Mapping[str, float | None], k: int) -> dict[str, Any]:
+            returns: Mapping[str, float | None], k: int, *,
+            control_draws: int = 0,
+            control_seed: int = 0) -> dict[str, Any]:
     """一天的测量结果（纯函数）：``day/fresh/stale/pool/overlap``。
 
     ``stale_scores is None`` 表示「不做滞后臂」（``--lag 0``）：此时 ``stale``
@@ -374,6 +403,13 @@ def row_for(day: str, fresh_scores: Mapping[str, Any],
 
     前 K 只的收益取 ``returns.get(code)``：某只票在测量日没有价格（停牌、
     缺数据）就是 ``None``，由 ``mean`` 跳过并缩小分母，**不补 0**。
+
+    ``control_draws > 0`` 时追加对照臂两个键（``control`` = 随机 K 只的均值、
+    ``control_sd`` = 各次抽样均值的样本标准差），随机种子是
+    ``stable_seed(control_seed, day)``，所以只要输入相同就逐字节可复现。
+    ``control_draws <= 0``（默认）时这两个键**完全不出现** —— 不是写成
+    ``None``：没测过的臂与「测出来没有值」在 ``--json`` 里必须能区分，
+    默认关闭时行也必须与没有这组参数时逐字节一致。
     """
     fresh_top = top_codes(fresh_scores, k)
     stale_top = None if stale_scores is None else top_codes(stale_scores, k)
@@ -383,24 +419,38 @@ def row_for(day: str, fresh_scores: Mapping[str, Any],
     pool = mean(returns.values())
     overlap = None if stale_top is None else len(set(fresh_top) & set(stale_top))
 
-    return {
+    row: dict[str, Any] = {
         "day": day,
         "fresh": _round(fresh),
         "stale": _round(stale),
         "pool": _round(pool),
         "overlap": overlap,
     }
+    if control_draws is not None and control_draws > 0:
+        control, control_sd = random_control(
+            returns, k,
+            draws=control_draws,
+            seed=stable_seed(control_seed, day),
+        )
+        row["control"] = _round(control)
+        row["control_sd"] = _round(control_sd)
+    return row
 
 
 def collect(plan: Iterable[tuple[str, str | None]],
             pairs: Iterable[tuple[str, Any]] | None,
             series: Mapping[str, tuple[list[str], list[float | None]]],
-            horizon: int, k: int) -> list[dict[str, Any]]:
+            horizon: int, k: int, *,
+            control_draws: int = 0,
+            control_seed: int = 0) -> list[dict[str, Any]]:
     """按 ``[(测量日, 滞后日或 None)]`` 逐天组装行（升序，与 ``plan`` 同序）。
 
     分数按**日期**缓存：``t`` 的滞后日往往就是 ``t-1``，不缓存的话同一份分数
     会被重算两次（``evaluate_symbol`` 自己有 TTL 缓存，但那属于另一层，不该
     指望它）。缓存只活在这一次运行里，不跨进程。
+
+    ``control_draws`` / ``control_seed`` 原样透传给 :func:`row_for`：``0``
+    表示不做对照臂，行里不会多出 ``control`` 键。
     """
     cache: dict[str, dict[str, Any]] = {}
 
@@ -417,6 +467,8 @@ def collect(plan: Iterable[tuple[str, str | None]],
             None if before is None else day_scores(before),
             returns_on(day, series, horizon),
             k,
+            control_draws=control_draws,
+            control_seed=control_seed,
         ))
     return rows
 
@@ -466,10 +518,20 @@ def build_summary(rows: Iterable[Mapping[str, Any]] | None) -> dict[str, Any]:
     键序取 ``SUMMARY_KEYS``（``days/usable/.../overlap_mean``），不依赖上游
     dict 的构造顺序；浮点同样落 6 位，省得 JSON 里出现
     ``0.5000000000000001`` 这种尾巴。``days`` / ``usable`` 是计数，原样保留。
+
+    开了对照臂时，``summarize`` 会多出 ``CONTROL_SUMMARY_KEYS`` 两个键；
+    这里按同一顺序**追加**在末尾（``control_mean`` / ``fresh_vs_control``）。
+    只追加**实际存在于 summary 的**键：控制臂一天有效值都没有时上游不产出
+    它们，``--json`` 的 ``summary`` 就保持原来那 9 个键，而不是塞两个 null。
     """
     summary = summarize(rows)
     out: dict[str, Any] = {}
     for key in SUMMARY_KEYS:
+        value = summary.get(key)
+        out[key] = value if isinstance(value, int) else _round(value)
+    for key in CONTROL_SUMMARY_KEYS:
+        if key not in summary:
+            continue
         value = summary.get(key)
         out[key] = value if isinstance(value, int) else _round(value)
     return out
@@ -570,6 +632,22 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"Top-K 口径（默认 {DEFAULT_TOP}，必须 >= 1）")
     parser.add_argument("--end", default=None, metavar="YYYY-MM-DD",
                         help="窗口右端（默认今天，Asia/Shanghai）")
+    parser.add_argument("--control", choices=("none", "random5"),
+                        default=DEFAULT_CONTROL, metavar="{none,random5}",
+                        help="随机对照臂（默认 none = 关闭，输出与没有这个参数时"
+                             "一致）。random5：从当天有有效收益的代码里随机抽 "
+                             "K 只（默认 5，与 --k 同口径）、抽 N 次取均值 —— "
+                             "用来区分「打分本身有信息」与「只买 5 只的集中度"
+                             "效应」")
+    parser.add_argument("--control-draws", dest="control_draws", type=int,
+                        default=DEFAULT_CONTROL_DRAWS, metavar="N",
+                        help=f"对照臂抽多少次（默认 {DEFAULT_CONTROL_DRAWS}；"
+                             "只在 --control 不是 none 时生效，且必须 >= 1）")
+    parser.add_argument("--control-seed", dest="control_seed", type=int,
+                        default=DEFAULT_CONTROL_SEED, metavar="SEED",
+                        help=f"对照臂的随机种子（默认 {DEFAULT_CONTROL_SEED}；"
+                             "与测量日一起压成逐日种子，同一份数据同一个种子"
+                             "结果可复现；必须 >= 0）")
     parser.add_argument("--json", action="store_true",
                         help="输出 JSON（键序固定，便于逐字节比对）")
     return parser
@@ -600,6 +678,17 @@ def _run(argv: Sequence[str] | None) -> int:
         return _fail(f"参数不合法：--horizon 必须 >= 1（收到 {args.horizon}）", 2)
     if args.k < 1:
         return _fail(f"参数不合法：--k 必须 >= 1（收到 {args.k}）", 2)
+    # 对照臂的两个旋钮只在开了对照臂时校验：``--control none`` 下它们只是
+    # 「记录下来的设置」，不该因为一个用不到的 0 把整次运行变成 rc 2。
+    if args.control not in (None, "", "none"):
+        if args.control_draws < 1:
+            return _fail(
+                f"参数不合法：--control-draws 必须 >= 1（收到 {args.control_draws}）",
+                2)
+        if args.control_seed < 0:
+            return _fail(
+                f"参数不合法：--control-seed 必须 >= 0（收到 {args.control_seed}）",
+                2)
 
     end = _iso_day(args.end) if args.end is not None else _today()
     if end is None:
@@ -644,11 +733,19 @@ def _run(argv: Sequence[str] | None) -> int:
 
     pairs = [(code, detect_instrument_type(code)) for code in series]
     plan = [(day, lag_day(calendar, day, args.lag)) for day in days]
-    rows = collect(plan, pairs, series, args.horizon, args.k)
+    # ``none`` → 0 次抽样：``row_for`` 见到 0 就完全不产出 control 键，
+    # 默认关闭时行与没有这组参数时逐字节一致。
+    control = args.control or DEFAULT_CONTROL
+    control_draws = args.control_draws if control != "none" else 0
+    rows = collect(plan, pairs, series, args.horizon, args.k,
+                   control_draws=control_draws,
+                   control_seed=args.control_seed)
     hint = empty_scores_hint(rows, pairs, days)
     if hint:
         return _fail(hint, 1)
 
+    # 键序：先保持原有的六项，控制臂设置只在**真正开启**时追加在末尾 ——
+    # 这样 ``--control none``（默认）的 ``--json`` 与改动前逐字节一致。
     params = {
         "end": end,
         "days": args.days,
@@ -657,6 +754,10 @@ def _run(argv: Sequence[str] | None) -> int:
         "k": args.k,
         "codes_file": args.codes_file,
     }
+    if control != "none":
+        params["control"] = control
+        params["control_draws"] = args.control_draws
+        params["control_seed"] = args.control_seed
     if args.json:
         print(to_json(build_payload(rows, params)))
         return 0
@@ -679,6 +780,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "DEFAULT_CONTROL",
+    "DEFAULT_CONTROL_DRAWS",
+    "DEFAULT_CONTROL_SEED",
     "DEFAULT_DAYS",
     "DEFAULT_HORIZON",
     "DEFAULT_LAG",
