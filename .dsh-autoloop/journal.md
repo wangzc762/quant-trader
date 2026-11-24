@@ -19995,3 +19995,55 @@ journal，脚本逐字节未变。
    被重绑」的场景，否则不动
 3. 待办里还有：真实 `degraded` 出现时核对体检行与 rc=1；周报 `## 12. 机会成本` 的
    首次真实调用（周六 09:00 才跑）
+
+## 第 13 轮 · analyze（2026-11-24，时钟体检进排期）
+
+### 13.1 现状
+HEAD `82ad11d`；容器 9009 绿；时钟工具 `backend/scripts/clock_shift_check.py` 已能
+在 +1 / +365 下跑全量并给出 rc=0/3。**但没有任何自动的地方去跑它** ——
+上一相位把这一点记为「唯一还没闭环的事」。
+
+### 13.2 只读勘察
+- `backend/schedule_spec.py` 是时刻的唯一真相（67 行）。`DEFAULT_SCHEDULE` 现有 16 项；
+  周六只有 `weekly_report 09:00` 与 `recommendation_rebuild 09:10`。
+  `DEFAULT_PAUSED_JOBS = ("nightly_backtest",)`。
+- `backend/job_defs.py:register_all()` 用 `specs = [Job(job_id=…, func=…, mode=…,
+  description=…, schedule_hint=…, timeout_seconds=…, read_only=…, requires_trading_day=…)]`
+  的模式注册；`schedule_hint` 必须与 `DEFAULT_SCHEDULE` 一致
+  （`backend/tests/test_schedule_truth.py` 用 `^(\d{1,2}):(\d{2})` 校验）。
+- 工具接口：`--offsets`、`--pattern`（单个 glob）、`--start-dir`、`--timeout`、`--json`；
+  rc 0 全绿 / **3 有依赖今天的用例** / 2 参数错 / 1 内部错误。
+
+### 13.3 为什么不全量跑
+全量一次约 230 秒；`--offsets 1,365` 就是近 8 分钟，且它会在生产容器里执行**整套**
+测试（其中有会真跑 `daily_report` 作业的用例）。无人值守地每周跑全套，风险与收益不匹配。
+`date.today()` 的实际分布是集中的：历史 5 条坏用例全在 `test_audit_*` 与 `test_research`。
+
+**决定**：只跑「日期敏感且副作用低」的模块（`test_audit_*.py`、`test_research*.py`、
+`test_job_window*.py`、`test_weekly_report*.py`、`test_shadow*.py`），`--offsets 1`。
+全量双偏移仍作为手动手段保留。
+
+### 13.4 需要的一小步：逗号分隔 pattern
+工具现在只收一个 glob。要跑上面那组模块，要么扩展成逗号列表，要么写五个子进程。
+选择扩展（约 10 行 + 测试），因为将来「只跑某几类」会很常见。
+
+### 13.5 并行拆分（文件互斥）
+| worker | 文件 | 交付 |
+|---|---|---|
+| `clock-pattern` | `backend/scripts/clock_shift_check.py` + 新建 `backend/tests/test_clock_shift_patterns.py` | `--pattern` 支持逗号分隔（单 glob 行为不变）；每个 pattern 一个子进程还是合并，由 worker 定，但 rc 语义不变 |
+| `clock-job` | `backend/schedule_spec.py` + `backend/job_defs.py` + 新建 `backend/tests/test_job_clock_shift.py` | 周六 10:00 的 `clock_shift_check` 任务：调工具、rc 映射（0 → succeeded；3 → 失败且摘要列出坏用例 id；1/2 → 失败）、`timeout_seconds` 给够、`schedule_hint` 与时刻表一致 |
+| 我 | journal/HANDOFF、容器全量、真机手动触发一次、部署 | — |
+
+### 13.6 预登记
+1. 单 glob 的既有行为逐字节不变（`test_clock_shift_check` 20 例仍绿）
+2. 逗号列表：三个真实模块名 → 子进程数 = 3，且每个的 `ran` 之和 = 合并后 `ran`
+3. 空列表 / 全空白 / 含非法字符 → rc=2，不启动子进程
+4. 任务注册后 `test_schedule_truth` 绿；`schedule_hint` 是 `10:00 周六`
+5. rc=3 时任务结果为失败，且摘要里能读到坏用例 id（不是只写「失败」）
+6. 容器全量 ≥ 9009 + 新增且 0 失败
+7. 真机手动触发一次：正常路径 succeeded，耗时 < 10 分钟
+
+### 13.7 不做
+- 不在交易日时段跑（周六 10:00 已避开 `weekly_report`/`rebuild`）
+- 不做「失败自动开 issue/通知」—— 现有日报会把失败任务列出来，够用
+- 不改工具的超时默认值（父进程 `--timeout` 已能兜底）
