@@ -28,6 +28,14 @@ from unittest import mock
 from backend.scripts import audit_production as m
 
 TODAY = date(2026, 11, 17)
+
+
+class _FixedDate(date):
+    """只覆盖 ``today()`` 的 date 子类：``fromisoformat``/算术仍走标准实现。"""
+
+    @classmethod
+    def today(cls):
+        return TODAY
 _ABSENT = object()
 
 
@@ -105,9 +113,16 @@ def _fake_modules(reports_by_days, *, equity_rows=None):
 
 
 def _run_main(argv, loaders):
-    """跑 main，收走 stdout/stderr，返回 (rc, out, err)。"""
+    """跑 main，收走 stdout/stderr，返回 (rc, out, err)。
+
+    同时把模块里的 ``date`` 钉到 ``TODAY``：``main`` 内部用 ``date.today()``
+    算「日线过期几天」，而本文件的好奇度夹具是固定的 2026-11-17 —— 不钉住
+    的话，真实日期一旦越过 ``stale_days``，这些用例就会**因为今天几号**而变红
+    （2026-11-24 就是这样炸的：多出一条「日线过期 7 天」）。
+    """
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.multiple(m, **loaders):
+    with mock.patch.multiple(m, **loaders), \
+            mock.patch.object(m, "date", _FixedDate):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = m.main(argv)
     return rc, out.getvalue(), err.getvalue()
