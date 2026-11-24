@@ -19698,3 +19698,62 @@ Unterminated quoted string`。本轮所有「读文件/查库」都改成 `.py` 
 1. 其余 9 个含固定日期的测试文件，逐个确认是否真钉住 `date.today()`（这个雷已经自己爆过两次）
 2. 真正出现 `degraded` 时核对体检行与 rc=1 的联动
 3. 滞后是否进日报（现只在体检；日报已 13 行，倾向先不加）
+
+## 第 7 轮 · analyze（2026-11-24）：把时钟拨快一年，只有 5 条用例会坏
+
+### 7.1 为什么要做这件事
+测试里有一类雷：断言依赖「今天」。它们今天绿、明天可能红，而且红得像代码回归
+（第 6 轮优先级的第 1 条）。过去的处理方式是「哪个红了修哪个」——今天换个做法：
+**在进程启动时把 `datetime.date` 换成偏移版，跑全量**，一次把所有这类用例找出来。
+
+### 7.2 结果：8968 条里 5 条
+```
+shift=+365d  today=2027-11-24
+Ran 8968 tests in 247.894s
+FAILED (failures=5, skipped=51)
+--- broken 5 ---
+test_audit_equity_gaps.AuditEquityGapCliTest.test_main_reports_gap_from_loaded_calendar
+test_research.QualityGateTest.test_all_ok
+test_research.QualityGateTest.test_exactly_120_days_is_ok
+test_research.QualityGateTest.test_missing_rate_boundary
+test_research.WeeklyReportTest.test_complete_week_is_succeeded
+```
+也就是说：**99.94% 的用例不依赖今天**，这件事的规模比预想小得多。
+
+### 7.3 五条其实分两类
+| 用例 | 报错 | 真实原因 |
+|---|---|---|
+| `test_audit_equity_gaps...` | `0 != 1` | 真·时钟脆弱：夹具按「今天」造 12 天日历，缺口检测却没触发 → rc 从 1 变 0 |
+| `test_research` ×4 | `'partial' != 'succeeded'`，warning「缺口率分母来自样本并集（无可用基准/日历）」 | **不是时钟问题**：这四条依赖 `trade_calendar` 覆盖「今天往前 120 天」。拨到 2027-11 已超出日历数据范围 → 降级 → partial |
+
+第二类值得单独记住：**它们红不红，取决于交易日历数据的覆盖范围，而不是日子本身**。
+真出现时（日历停更、或跨过数据末尾），它们会以「partial」的形式报出来 —— 那其实
+是一条有价值的告警，只是被放在单元测试里，看起来像回归。
+
+### 7.4 为什么不用「全局 patch datetime.date」当修复手段
+本轮实验能成立，是因为 patch 发生在**任何模块 import 之前**。测试里的修复不能这么干：
+大部分模块写的是 `from datetime import date`，它们在 import 时就把类抓走了，之后再改
+`datetime.date` 对它们无效。可行的做法是 patch **被测模块自己的 `date` 属性**
+（`patch.object(module, "date", FakeDate)`）—— 这也是第 2 轮修
+`test_audit_window_thresholds` 时用的办法。
+
+### 7.5 下一相位计划（两 worker，文件互斥）
+- `pin-audit-gap`：`backend/tests/test_audit_equity_gaps.py` —— 把「今天」钉成夹具日，
+  或让夹具日历与断言同源；目标：在 +365 偏移下也绿
+- `pin-research`：`backend/tests/test_research.py` —— 给 4 条用例注入「覆盖任意日期」的
+  日历桩（而不是依赖真实日历数据），并保留一条「日历数据过期 → partial」的显式用例，
+  把这个行为从偶然变成被记录的契约
+- 我：`backend/tests/_clock.py`（共享的 `shifted_date` 上下文）+ 新建
+  `backend/tests/test_clock_canary.py`（用合成未来日期跑体检/周报渲染，断言不崩、
+  关键行仍在）+ journal/HANDOFF + 容器全量
+
+### 7.6 预登记
+1. 带 `+365` 偏移跑全量：这几条必须绿
+2. 正常跑全量：总数不低于 8968，且 0 失败
+3. `_clock.shifted_date(days)` 在 `with` 内改变 `date.today()`、出来后复原（含嵌套）
+4. canary 用 `+30` 与 `+365` 两个偏移各跑一次，都不抛异常
+5. 「日历过期 → partial」若被固化成显式用例，它必须在**故意喂空日历**时红、喂满时绿
+
+### 7.7 不做
+- 不把 `date.today()` 全仓换成注入式时钟（改造面太大，收益只在这 5 条上）
+- 不为了让它绿而放宽断言（比如把 `assertEqual(rc, 1)` 改成 `assertIn(rc, (0, 1))`）
