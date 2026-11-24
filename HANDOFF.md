@@ -5355,3 +5355,12 @@ Mongo/MySQL。全量（两个偏移）保留为发布前手动动作。
 - Windows 没有 `flock` → 锁检查降级为「文件不存在才算被持有」，本机有 1 例 skip。
 - 只认 `quant-trader-test-*.db` 且在临时目录里；`data/quant.db` 这类真实库永远不在
   候选里。
+
+93. 排名稳定性工具（第 17 轮）
+   - `backend/engine/rank_stability.py`：`spearman/top_overlap/pairwise/summarize/aggregate`，
+     纯函数、全函数（脏值丢弃不抛）。
+   - `backend/scripts/score_stability.py`：`--days/--lag/--end/--k/--json`，只读。
+   - 真机 10 日（lag=5）：rho 均值 −0.096、中位 −0.209、Top5 平均 **1.0/5**、verdict=unstable。
+   - 结论：技术分排名由最近几天新息主导；「IC≈0」有了机制解释。
+   - 边界：当日文档若不在交易日历（`IDX000300` 未落库）会被跳过；候选 <3 的日子跳过。
+   - 下一步：拆四个 vote 分项各自算 rho，找主要噪声源。
