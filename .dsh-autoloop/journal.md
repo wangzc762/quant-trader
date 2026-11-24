@@ -19501,3 +19501,62 @@ summary       = buy_count 0 / total_count 0 / available_cash 5582.36
 下一轮该换成**滞后分布**：按每只的 `last` 与最后结算日算「滞后几个交易日」，报
 `中位滞后` 与 `最长滞后`，告警线挂在「最长滞后 > N 个交易日」上（而不是比例）。
 这轮不改判据：先把事实记下来，下一轮用真实分布定 N。
+
+### 第 3 轮 test：全量 8923 绿（先红后确认红是环境造成的）
+
+**一、第一次全量：5 红，红在我自己的环境变量上**
+
+我给整套 `discover` 加了 `QUANT_BARS_OFFLINE=1`（想着「测试不该联网」），结果：
+
+```
+Ran 8923 tests in 226.844s
+FAILED (failures=5, skipped=51)
+
+FAIL: test_cross_source_does_not_purge (test_bar_store.SourceGuardTest)
+FAIL: test_preferred_source_rebuild (test_bar_store.SourceGuardTest)
+FAIL: test_rebase_when_preferred_source_down_too_long (test_bar_store.SourceGuardTest)
+FAIL: test_newer_as_of_date_still_fetches (test_bars_historical.HistoricalBarsShortCircuitTest)
+FAIL: test_store_missing_history_pulls_network (test_bars_window.HistoricalBarsWindowTest)
+```
+
+五条全在 `bar_store` / 历史行情，全都在断言「**该联网去取**」：
+`test_store_missing_history_pulls_network`（库里没有历史 → 必须走网络）、
+`test_newer_as_of_date_still_fetches`（as_of 更新 → 必须重取）。
+
+`QUANT_BARS_OFFLINE=1` 是**进程级行为开关**，一开，取数层直接判「数据不足」不联网 ——
+这些用例断言的正是那个被关掉的分支。**不是代码坏了，是我把开关按在了错误的层级。**
+
+**二、去掉该环境变量重跑：全绿**
+
+```
+Ran 8923 tests in 224.786s
+OK (skipped=51)
+rc=0
+```
+
+8923 = 上一相位同一个数字（本轮只改文档与测试脚本，没有新用例，符合预期）。
+跳过的 51 条是「需要联网/需要 git」的既有用例，容器里一直跳过。
+
+**三、体检 CLI 契约 8/8（走真实入口，不走内部函数）**
+
+```
+PASS json_rc_is_0_or_1          rc=1
+PASS json_sorted_keys
+PASS today_has_no_screening_status
+PASS staleness_present          symbols=777 stale=708 ratio=0.911
+PASS staleness_line_once        日线陈旧：708/777 只（91.1%｜最新交易日 2026-11-24｜最旧 2026-11-13）
+PASS no_screening_line_today
+PASS staleness_line_width       69
+PASS text_rc_is_0_or_1          rc=1
+```
+
+（`rc=1` 是「有告警」的正常语义，不是失败。）
+
+**四、这轮记下的两条**
+
+1. **环境开关要按层级用**：`QUANT_BARS_OFFLINE` 是给 CLI/跑批用的，
+   不该套在整个测试进程上；否则会把「断言联网」的用例批量变红，
+   而且红得很像代码回归。
+2. **探针先走真实入口**：第一版探针直接调 `build_report()`，缺 8 个必填 keyword
+   参数就崩了；改走 `python -m backend.scripts.audit_production --json`
+   之后，连「rc 是 0 还是 1」「键序对不对」一起验到了。
