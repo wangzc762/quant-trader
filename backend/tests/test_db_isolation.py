@@ -6,7 +6,8 @@
 写的其实是生产库。生产库里已经被测试顺手 ALTER 加过列 —— 这就是本文件的由来。
 
 护栏本身在 `backend/tests/__init__.py`：包 `__init__` 先于第一个测试模块执行，
-用 `QUANT_DB_PATH` 把 DB_PATH 指到 `%TEMP%/quant-trader-test.db`。
+用 `QUANT_DB_PATH` 把 DB_PATH 指到 `%TEMP%/quant-trader-test-<pid>.db`
+（带 pid：两套测试并发时不会互相删库，见那个文件里的注释）。
 这里验证四件事：
 
 1. 测试进程里的 DB_PATH 确实落在临时目录；

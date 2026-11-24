@@ -20,6 +20,7 @@
 调度台账路径）。**Mongo/MySQL 的业务写入不拦**，涉及落库的用例必须自己打桩
 （见 `test_screening_alloc.py::TaskTruthTest` 对 `_insert_screening_doc` 的处理）。
 """
+import atexit
 import os
 import tempfile
 
@@ -60,18 +61,26 @@ os.environ.setdefault(
 # 从第一次 import 起就指向临时库，不需要 reload 也生效。少数用例自己
 # `patch.dict` + `importlib.reload(st)` 的照旧按自己的路径工作（优先级更高）。
 #
-# 每次进程启动先删掉上一次留下的临时库：SQLite 文件会在 /tmp 里跨进程存活，
-# 不删的话「空库」类断言会随套件被跑过几次而涨落（2026-11-19 实测：连跑两次
-# 同一批用例，signals 由 5 涨到 6）。只在环境变量还没被外部指定时才删，
-# 免得把别人显式给的文件一起干掉。
+# 那个库文件用**本进程专属**的名字（带 pid）：SQLite 文件会在 /tmp 里跨进程
+# 存活，共用同一个路径时，两个进程会互相删对方的库 —— 2026-11-24 实测：全量
+# 套件跑到 `test_db_isolation` 时库文件被**并发**跑的时钟体检子进程删掉（那个
+# 子进程 import 本包时会删同名文件），报 `no such table: signals`，看着像产品
+# bug，其实是我自己同时跑了两套测试。
+# 带 pid 之后：每个进程从空库开始（「空库」类断言不会随跑过几次而涨落，也不需要
+# 预先删除），也不会彼此踩踏；进程正常退出时顺手删掉自己的几个文件。
 if not os.environ.get("QUANT_DB_PATH"):
-    _test_db_path = os.path.join(tempfile.gettempdir(), "quant-trader-test.db")
-    for _suffix in ("", "-wal", "-shm", "-journal"):
-        try:
-            os.remove(_test_db_path + _suffix)
-        except OSError:
-            pass
+    _test_db_path = os.path.join(
+        tempfile.gettempdir(), f"quant-trader-test-{os.getpid()}.db")
     os.environ.setdefault("QUANT_DB_PATH", _test_db_path)
+
+    def _cleanup_test_db() -> None:
+        for _suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.remove(_test_db_path + _suffix)
+            except OSError:
+                pass
+
+    atexit.register(_cleanup_test_db)
 
 
 
