@@ -5381,3 +5381,10 @@ Mongo/MySQL。全量（两个偏移）保留为发布前手动动作。
    - 修法：`--days` 默认改 `None`；文档模式回落 `DEFAULT_DAYS = 10`；宇宙模式显式给
      了就打一行 stderr 提示（stdout 不变，JSON 仍可逐字节比对）；`--days 0` 仍 `rc=2`。
    - 容器全量：`Ran 9204 / OK (skipped=51)`（修复前 9201）。
+
+96. 半衰期 → 超额收益：`staleness_value`（第 22 轮）
+   - 已知：分数一致性 lag1 0.61 → lag5 0.17 → lag20 −0.01（半衰期约两天）。
+   - 待答：技术分选出的票未来 5/10 日是否跑赢全池；用滞后 K 日分数选票差多少。
+   - 口径：`qs.evaluate_symbol(..., as_of_date=t)` 重算分数，`recommendation_track.forward_return`
+     算未来收益；fresh / stale(lag) / pool 三组，输出 `fresh_excess`/`stale_excess`/`decay`。
+   - 判据：两组超额都 ≤0 → 5 日尺度也无选股价值；fresh ≥+1pp 且 decay ≥+1pp → 新鲜度值钱。

@@ -20543,3 +20543,68 @@ lag=20  汇总 rho 均值 -0.184  中位 -0.375  Top5 1.333  结论 insufficient
 2. 两日平滑 `mean(score_{t-1}, score_t)` 对 IC 的影响（成本极低）。
 3. `topk` 在 n=200 下太稀（2.5% 尾部），换成「前 10% 重合率」。
 4. 把阶梯接进体检周级摘要（一行）。
+
+## 第 22 轮 · analyze（2026-11-24）：把「半衰期」换成钱 —— 新鲜 vs 滞后的未来收益
+
+### 22.1 当前状态（从第 21 轮遗产读起）
+- HEAD `6ef7eec`，容器全量 `Ran 9204 / OK (skipped=51)`，工作树干净。
+- 已确立：技术分排名与「K 个交易日前重算」的一致性 = 0.61 / 0.42 / 0.29 / 0.17 / 0.15 / −0.01
+  （lag 1/2/3/5/10/20）→ **半衰期约两个交易日，二十天归零**。
+- 线上：777 只里只有 164 只有当日 K 线，其余中位滞后 1 天、最长 6 天。
+- 悬而未决的关键问题：**「数据新鲜度」到底值多少钱？** 半衰期只是排名相似度，
+  相似度下降 ≠ 收益下降（可能两只票都涨）。上一轮把它列为第一优先级，还没做。
+
+### 22.2 探针（只读，已验证口径可行）
+`/tmp/r22_probe.py`：pool_200 里能取到日线的 200 只，取「未来 5 个交易日收益」，
+比较三组 —— 当日分前 5（fresh）、滞后 5 日分前 5（stale）、全池平均（pool）。
+首跑（`tail -20`，日历到 11-24）：
+```
+day            fresh5   stale5     pool  ovl
+2026-11-13      -1.88    +1.94    -5.68    1
+2026-11-16      -6.07    -2.39    -2.72    1
+avg fresh=-3.97 stale=-0.22 pool=-4.20 n_days=2
+```
+**两天、样本不足，不能下结论**（fresh 比 pool 好 0.23pp、stale 比 pool 好 3.98pp，
+在两个交易日上都是噪声）。但探针证明了三件事：
+1. `bar_store.load_bars(code, start, end)` + `shadow_benchmark.load_trading_dates` 够用；
+2. `qs.evaluate_symbol(code, "stock", as_of_date=day)` 能按任意历史日重算分数；
+3. 未来收益可以用收盘价直接算，不需要跑回测（一条 5 日收益 = 两次价格查询）。
+另发现两个小坑：①测量日窗口我第一版写错（`index+1-HORIZON` 与 `max(LAG, …)` 叠加后只剩 2 天），
+要按「`t ≥ start+lag` 且 `t+horizon` 存在」显式过滤；②pool_200 里一半是 ETF，
+`evaluate_symbol` 会对每只 ETF 打一行「ETF … 无主力资金流数据」，40 天 × 100 只会刷满 stderr。
+
+### 22.3 本轮决定做：`staleness_value`（把半衰期换算成超额收益）
+回答两个问题：
+1. **技术分选的票，未来 5/10 日跑赢全池吗？**（这是「选股有没有价值」的直接度量）
+2. **用滞后 K 日的分数选票，比用当天分数差多少？**（这是「数据新鲜度值多少钱」）
+
+口径（写死，避免来回改）：
+- 宇宙：`--codes-file` 指定（默认 `pool_200`，允许传全池 `pool_777`）；只算有日线的票。
+- 测量日：日历里最后 `--days` 个满足 `t ≥ start+lag` 且 `t+horizon` 存在的交易日（升序）。
+- 分数：`qs.evaluate_symbol(code, detect_instrument_type(code), as_of_date=t)`；非数丢弃。
+- 分组：`fresh` = 当天分数前 `--k`；`stale` = `t-lag` 日分数前 `--k`；`pool` = 全池等权。
+- 收益：`recommendation_track.forward_return(dates, closes, t, horizon)`（入场 = t 收盘）。
+- 输出：逐日表 + 汇总（`fresh_excess`、`stale_excess`、`decay = fresh − stale`）+ `--json`。
+
+### 22.4 预登记判据（写在前面，跑完照此判）
+1. 工具在真机上 `rc=0`；`--json` 连跑两次逐字节一致。
+2. 逐日表与汇总里有 `fresh_excess` / `stale_excess` / `decay` 三个数，且 `n_days` 如实。
+3. **若 `fresh_excess ≤ 0` 且 `stale_excess ≤ 0`** → 结论「5 日尺度上选股同样没有超额」，
+   与月度 IC≈0 一致；下一轮不再在打分上打转，转做暴露/仓位或换因子。
+4. **若 `fresh_excess ≥ +1pp` 且 `decay ≥ +1pp`** → 「新鲜度值钱」成立，
+   下一轮用 45 段回测验证「同池同日 vs 滞后 5 日」两臂，再谈提刷新预算。
+5. 容器全量 ≥ 9204 且 0 失败。
+
+### 22.5 并行拆分（文件互斥）
+| worker | 负责文件 | 交付 |
+|---|---|---|
+| `staleness-lib` | 新建 `backend/engine/staleness.py` + `backend/tests/test_staleness.py` | 纯函数：`top_codes(scores, k)`（分数降序+代码升序、丢弃 bool/NaN/inf/None）、`mean(values)`、`excess(rows)`（`fresh/stale/pool` 三组均值与差值）、`summarize(rows)`、`format_report(rows, params)`（≤100 列） |
+| `staleness-cli` | 新建 `backend/scripts/staleness_value.py` + `backend/tests/test_staleness_value.py` | CLI 取数 + 未来收益 + 组装 rows；参数 `--codes-file/--days/--lag/--horizon/--k/--end/--json`；`--lag 0` = 只算 fresh；stderr 过滤 ETF 噪声；rc 0/1/2 |
+| 我（串行） | `backend/scripts/audit_production.py` + 其测试 | 体检周级摘要里加一行分数稳定性（读 `score_stability` 的 ladder 结果；缺失则空串），不阻塞上面两个 |
+
+依赖说明：cli 调 lib 的四个函数，签名在 22.5 已写死；两边各自跑自己的测试，合并后我再跑全量。
+我不碰两个新文件，两个 worker 谁也不碰 `audit_production.py`。
+
+### 22.6 不做
+- 不改排序、不改权重、不改刷新预算（先拿到「值多少钱」的证据）。
+- 不跑 45 段回测（那是下一轮，等本轮结论决定要不要跑）。
