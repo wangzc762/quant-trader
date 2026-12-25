@@ -1,4 +1,8 @@
-akshare>=1.17.86
-fastapi>=0.110.0
-uvicorn>=0.29.0
-orjson>=3.10.0
+# 钉在 2026-10 起线上实际跑的版本：重建镜像不该顺手把 akshare 升两个大版本
+akshare==1.18.94
+fastapi==0.141.1
+uvicorn==0.52.4
+orjson==3.12.0
+pandas==3.0.5
+numpy==2.4.6
+requests==2.34.2

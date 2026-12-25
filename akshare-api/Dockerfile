@@ -7,6 +7,6 @@ RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
 COPY main.py .
 # 测试也带进镜像 —— 否则只能靠 docker cp 临时塞进去，重建就没了，
 # 「跑一下测试」这件事就变成了摆设
-COPY test_*.py .
+COPY test_*.py ./
 EXPOSE 8079
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8079"]
