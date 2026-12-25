@@ -107,6 +107,14 @@ services:
       - 114.114.114.114
     environment:
       TZ: Asia/Shanghai
+      # 【2026-12-25】东财按 IP 封了家宽出口（个股/ETF K 线连续多日熔断）。
+      # 配了 AKSHARE_HTTP_PROXY 就让行情请求走这个 HTTP 代理；服务器上是 mihomo，
+      # 规则里只有 eastmoney.com 换出口，新浪/腾讯等国内源仍直连。留空 = 全部直连。
+      HTTP_PROXY: ${AKSHARE_HTTP_PROXY:-}
+      HTTPS_PROXY: ${AKSHARE_HTTP_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1
+      # 内存缓存条数上限（过期条目另有定时清理）。
+      AKSHARE_CACHE_MAX_ENTRIES: ${AKSHARE_CACHE_MAX_ENTRIES:-3000}
     ports:
       - "8079:8079"
     healthcheck:

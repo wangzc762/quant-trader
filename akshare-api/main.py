@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from datetime import datetime, timedelta
@@ -186,24 +187,52 @@ def _fetch_chain(chain, *, what: str):
 
 
 # ── 内存缓存 ──────────────────────────────────────────────────
-_cache: dict[str, tuple[object, float]] = {}
+# key -> (数据, 写入时间, ttl)。按插入顺序排列，最老的在前。
+_cache: dict[str, tuple[object, float, float]] = {}
+_cache_lock = threading.Lock()
 CACHE_TTL_HIST = 3600       # K 线缓存 1 小时
 CACHE_TTL_SPOT = 120        # 实时行情缓存 2 分钟
 CACHE_TTL_NEWS = 1800       # 新闻缓存 30 分钟
 CACHE_TTL_HOLD = 86400      # 基金持仓按季度披露，缓存一天绰绰有余
 
+# 【2026-12-25】原来过期条目只是「读不到」，从不删除。K 线的 key 带起止日期，
+# 每天都是新 key，两个月攒了 4.3 万条、4.25 GB，顶到容器 4g 上限。
+# 现在：写入时顺手清过期（最多 5 分钟一次），再按条数封顶淘汰最老的。
+CACHE_MAX_ENTRIES = int(os.environ.get("AKSHARE_CACHE_MAX_ENTRIES", "3000"))
+CACHE_SWEEP_INTERVAL = 300
+_last_sweep = 0.0
+
 
 def _get_cache(key: str, ttl: float):
     entry = _cache.get(key)
     if entry:
-        data, ts = entry
+        data, ts, _ = entry
         if time.time() - ts < ttl:
             return data
+        _cache.pop(key, None)
     return None
 
 
-def _set_cache(key: str, data):
-    _cache[key] = (data, time.time())
+def _sweep_cache_locked(now: float) -> None:
+    """删过期条目，再把超出上限的最老条目淘汰掉。调用方持有 _cache_lock。"""
+    global _last_sweep
+    if now - _last_sweep >= CACHE_SWEEP_INTERVAL:
+        _last_sweep = now
+        for k, (_, ts, ttl) in list(_cache.items()):
+            if now - ts >= ttl:
+                _cache.pop(k, None)
+    overflow = len(_cache) - CACHE_MAX_ENTRIES
+    if overflow > 0:
+        for k in list(_cache)[:overflow]:
+            _cache.pop(k, None)
+
+
+def _set_cache(key: str, data, ttl: float):
+    now = time.time()
+    with _cache_lock:
+        _cache.pop(key, None)       # 重新插到末尾，淘汰顺序按最近写入
+        _cache[key] = (data, now, ttl)
+        _sweep_cache_locked(now)
 
 
 def _df_to_records(df) -> list[dict]:
@@ -362,7 +391,7 @@ def fund_etf_spot_em():
         logger.error("fund_etf_spot_em 失败: %s", e)
         return _failed_response("fund_etf_spot_em", e)
     records = _df_to_records(df)
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_SPOT)
     logger.info("fund_etf_spot_em 拉取成功（%d 条）", len(records))
     return records
 
@@ -385,7 +414,7 @@ def fund_etf_category_sina(symbol: str = Query(default="ETF基金")):
         logger.error("fund_etf_category_sina 失败: %s", e)
         return _failed_response("fund_etf_category_sina", e)
     records = _df_to_records(df)
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_SPOT)
     logger.info("fund_etf_category_sina 拉取成功（%d 条）", len(records))
     return records
 
@@ -418,7 +447,7 @@ def stock_notice_report(symbol: str = Query(default="全部"),
         logger.info("stock_notice_report %s 失败: %s", d, str(e)[:90])
         return _failed_response("stock_notice_report", e)
     records = _df_to_records(df)
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_NEWS)
     logger.info("stock_notice_report %s 拉取成功（%d 条）", d, len(records))
     return records
 
@@ -457,7 +486,7 @@ def fund_portfolio_hold_em(symbol: str = Query(...), date: str = Query(default="
         # 加权时被重复计入。
         latest = max(str(r.get("季度") or "") for r in records)
         records = [r for r in records if str(r.get("季度") or "") == latest]
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_HOLD)
     logger.info("fund_portfolio_hold_em %s 拉取成功（%d 条）", symbol, len(records))
     return records
 
@@ -505,7 +534,7 @@ def fund_etf_hist_em(
         logger.warning("fund_etf_hist_em %s 失败: %s", symbol, e)
         return _failed_response("fund_etf_hist_em", e)
     records = _df_to_records(df)
-    _set_cache(key, {"records": records, "src": src})
+    _set_cache(key, {"records": records, "src": src}, CACHE_TTL_HIST)
     logger.info("fund_etf_hist_em %s 拉取成功（%d 条，源=%s）", symbol, len(records), src)
     return _with_source(records, src, "ETF K线")
 
@@ -550,7 +579,7 @@ def stock_zh_a_hist(
         logger.warning("stock_zh_a_hist %s 失败: %s", symbol, e)
         return _failed_response("stock_zh_a_hist", e)
     records = _df_to_records(_slice_dates(_norm_kline(df, src), start_date, end_date))
-    _set_cache(key, {"records": records, "src": src})
+    _set_cache(key, {"records": records, "src": src}, CACHE_TTL_HIST)
     logger.info("stock_zh_a_hist %s 拉取成功（%d 条，源=%s）", symbol, len(records), src)
     return _with_source(records, src, "个股K线")
 
@@ -571,7 +600,7 @@ def stock_news_em(symbol: str = Query(...)):
         logger.warning("stock_news_em %s 失败: %s", symbol, e)
         return _failed_response("stock_news_em", e)
     records = _df_to_records(df)
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_NEWS)
     logger.info("stock_news_em %s 拉取成功（%d 条）", symbol, len(records))
     return records
 
@@ -605,7 +634,7 @@ def stock_individual_fund_flow(stock: str = Query(...), market: str = Query(defa
             return _failed_response("stock_individual_fund_flow", e)
         logger.info("资金流 %s 换源成功：同花顺（东财不可用）", stock)
     records = _df_to_records(df)
-    _set_cache(key, records)
+    _set_cache(key, records, CACHE_TTL_HIST)
     logger.info("stock_individual_fund_flow %s 拉取成功（%d 条，源=%s）",
                 stock, len(records), src)
     return _with_source(records, src, "资金流")
@@ -628,7 +657,7 @@ def _ths_fund_flow(stock: str):
     if cached is None:
         all_df = _fetch("stock_fund_flow_individual",
                         lambda: ak.stock_fund_flow_individual(symbol="即时"))
-        _set_cache("ths_fund_flow_all", all_df)
+        _set_cache("ths_fund_flow_all", all_df, _THS_CACHE_TTL)
         cached = all_df
 
     code = str(stock).split(".")[0].zfill(6)
