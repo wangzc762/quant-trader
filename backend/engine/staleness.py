@@ -39,6 +39,9 @@ SUMMARY_KEYS = (
 #: 只有开了对照臂（随机 K 只）时才会追加的两个键；``summarize`` 按需产出。
 CONTROL_SUMMARY_KEYS = ("control_mean", "fresh_vs_control")
 
+#: 少于这么多天就不给 bootstrap 区间（小样本的区间会假性地窄）。
+MIN_BOOTSTRAP_SAMPLES = 10
+
 
 def _num(value: Any) -> float | None:
     """只认有限实数；bool / None / 字符串垃圾 / NaN / inf / 溢出 → None。"""
@@ -259,13 +262,162 @@ def format_report(rows: Iterable[Row] | None, params: Mapping[str, Any] | None =
     return "\n".join(lines)
 
 
+def paired_values(rows: Iterable[Row] | None, left: str = "fresh", right: str = "control") -> list[float]:
+    """逐日配对差（只取两列都有值的行），顺序与输入一致。"""
+    out: list[float] = []
+    for row in rows or ():
+        row = row or {}
+        a = _num(row.get(left))
+        b = _num(row.get(right))
+        if a is None or b is None:
+            continue
+        out.append(a - b)
+    return out
+
+
+def _percentile(sorted_values: list[float], q: float) -> float:
+    """线性插值分位数（``q`` 已在 [0,1]）。"""
+    if not sorted_values:
+        raise ValueError("empty")
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    pos = q * (len(sorted_values) - 1)
+    low = int(math.floor(pos))
+    high = min(low + 1, len(sorted_values) - 1)
+    weight = pos - low
+    return sorted_values[low] * (1.0 - weight) + sorted_values[high] * weight
+
+
+def block_bootstrap_ci(values: Iterable[Any] | None, *, block: int = 5, iters: int = 2000,
+                       seed: int = 0, alpha: float = 0.05) -> tuple[float, float] | None:
+    """按「块重抽样」给出均值的置信区间（重叠持有期下的保守做法）。
+
+    逐日收益互相重叠（5 日持有期 → 相邻 5 天高度相关），独立同分布假设不成立；
+    把相邻 ``block`` 天捆成一块、以块为单位重抽样，能保住这种相关性。
+    实现只用标准库 ``random``，同一 ``seed`` 结果可复现。
+    """
+    nums = [value for value in (_num(item) for item in values or ()) if value is not None]
+    n = len(nums)
+    if n == 0:
+        return None
+    size = max(1, int(block))
+    if n < size * 2:
+        size = max(1, n // 2)
+    starts = list(range(0, max(1, n - size + 1), size))
+    if not starts:
+        return None
+    rng = random.Random(int(seed))
+    means: list[float] = []
+    for _ in range(max(1, int(iters))):
+        total = 0.0
+        count = 0
+        for _ in range(len(starts)):
+            start = rng.choice(starts)
+            chunk = nums[start:start + size]
+            total += sum(chunk)
+            count += len(chunk)
+        means.append(total / count)
+    means.sort()
+    lo = _percentile(means, float(alpha) / 2.0)
+    hi = _percentile(means, 1.0 - float(alpha) / 2.0)
+    return (lo, hi)
+
+
+def paired_stats(values: Iterable[Any] | None, *, block: int = 5, iters: int = 2000,
+                 seed: int = 0) -> dict[str, Any]:
+    """配对差的描述统计 + 块重抽样置信区间。
+
+    返回键：``n / mean / sd / positive / t / ci_low / ci_high``；
+    ``t`` 用的是朴素 ``mean / (sd / sqrt(n))`` —— 在重叠持有期下它偏乐观，
+    所以判决一律看 ``ci_low/ci_high``（块重抽样）。
+    """
+    nums = [value for value in (_num(item) for item in values or ()) if value is not None]
+    n = len(nums)
+    if n == 0:
+        return {"n": 0, "mean": None, "sd": None, "positive": 0, "t": None,
+                "ci_low": None, "ci_high": None}
+    mean = sum(nums) / n
+    sd = None
+    if n > 1:
+        var = sum((x - mean) ** 2 for x in nums) / (n - 1)
+        sd = math.sqrt(var) if var > 0 else 0.0
+    t = None
+    if sd not in (None, 0.0):
+        t = mean / (sd / math.sqrt(n))
+    # 样本太少时块重抽样的区间会窄得不真实（3 个点也能算出「显著」），
+    # 所以少于 MIN_BOOTSTRAP_SAMPLES 天一律不给区间，让调用方看到 None 而不是假精度。
+    ci = None if n < MIN_BOOTSTRAP_SAMPLES else block_bootstrap_ci(nums, block=block, iters=iters, seed=seed)
+    return {
+        "n": n,
+        "mean": mean,
+        "sd": sd,
+        "positive": sum(1 for x in nums if x > 0),
+        "t": t,
+        "ci_low": None if ci is None else ci[0],
+        "ci_high": None if ci is None else ci[1],
+    }
+
+
+def sweep_summary(windows: Iterable[tuple[str, Iterable[Any]]] | None, *,
+                  block: int = 5, iters: int = 2000, seed: int = 0) -> dict[str, Any]:
+    """多窗口汇总：每窗一行统计 + 合并统计 + 「几个窗口的 CI 不含 0」。
+
+    ``windows`` 是 ``(标签, 配对差序列)`` 的序列。合并统计把各窗的配对差**直接拼起来**
+    （每窗的 5 日持有期仍然重叠，所以合并后的 CI 也用块重抽样）；
+    「窗口均值」那条则把每窗当一个观测，用来回答「这个效应是不是每个窗口都有」。
+    """
+    blocks: list[dict[str, Any]] = []
+    pooled: list[float] = []
+    for label, values in windows or ():
+        nums = [value for value in (_num(item) for item in values or ()) if value is not None]
+        stats = paired_stats(nums, block=block, iters=iters, seed=seed)
+        stats["label"] = str(label)
+        blocks.append(stats)
+        pooled.extend(nums)
+
+    window_means = [b["mean"] for b in blocks if b["mean"] is not None]
+    wmean = None
+    wsd = None
+    wt = None
+    if window_means:
+        wmean = sum(window_means) / len(window_means)
+        if len(window_means) > 1:
+            var = sum((x - wmean) ** 2 for x in window_means) / (len(window_means) - 1)
+            wsd = math.sqrt(var) if var > 0 else 0.0
+            if wsd:
+                wt = wmean / (wsd / math.sqrt(len(window_means)))
+    significant = sum(
+        1 for b in blocks
+        if b["ci_low"] is not None and b["ci_high"] is not None
+        and (b["ci_low"] > 0 or b["ci_high"] < 0)
+    )
+    pooled_mean = sum(pooled) / len(pooled) if pooled else None
+    return {
+        "windows": blocks,
+        "pooled_n": len(pooled),
+        "pooled_mean": pooled_mean,
+        "pooled_positive": sum(1 for x in pooled if x > 0),
+        "window_mean": wmean,
+        "window_sd": wsd,
+        "window_t": wt,
+        "windows_total": len(blocks),
+        "windows_positive": sum(1 for b in blocks
+                                if b["mean"] is not None and b["mean"] > 0),
+        "windows_significant": significant,
+    }
+
+
 __all__ = [
     "CONTROL_SUMMARY_KEYS",
     "SUMMARY_KEYS",
+    "block_bootstrap_ci",
     "format_report",
     "mean",
+    "paired_stats",
+    "paired_values",
     "random_control",
     "stable_seed",
     "summarize",
+    "sweep_summary",
     "top_codes",
 ]

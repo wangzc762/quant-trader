@@ -387,5 +387,314 @@ class StalenessControlReportTest(unittest.TestCase):
             self.assertLessEqual(len(line), 100, line)
 
 
+class StalenessPairedValuesTest(unittest.TestCase):
+    """`paired_values`：逐日配对差，只取两列都有有效数值的行。"""
+
+    def test_pairs_rows_with_both_columns(self):
+        rows = [{"day": "d1", "fresh": 3.0, "control": 1.0},
+                {"day": "d2", "fresh": -1.5, "control": -0.5}]
+        self.assertEqual(st.paired_values(rows), [2.0, -1.0])
+
+    def test_skips_missing_column(self):
+        rows = [{"fresh": 1.0}, {"control": 2.0},
+                {"fresh": 4.0, "control": 1.0}]
+        self.assertEqual(st.paired_values(rows), [3.0])
+
+    def test_skips_none_values(self):
+        rows = [{"fresh": None, "control": 1.0},
+                {"fresh": 2.0, "control": None},
+                {"fresh": 3.0, "control": 1.0}]
+        self.assertEqual(st.paired_values(rows), [2.0])
+
+    def test_skips_bool_values(self):
+        # bool 是 int 的子类，但 True/False 不是收益，必须当缺值
+        rows = [{"fresh": True, "control": 1.0},
+                {"fresh": 2.0, "control": False},
+                {"fresh": 3.0, "control": 1.0}]
+        self.assertEqual(st.paired_values(rows), [2.0])
+
+    def test_skips_nan_and_inf(self):
+        rows = [{"fresh": float("nan"), "control": 1.0},
+                {"fresh": 2.0, "control": float("inf")},
+                {"fresh": 3.0, "control": 1.0}]
+        self.assertEqual(st.paired_values(rows), [2.0])
+
+    def test_skips_garbage_strings(self):
+        rows = [{"fresh": "abc", "control": 1.0},
+                {"fresh": 2.0, "control": "??"},
+                {"fresh": 3.0, "control": 1.0}]
+        self.assertEqual(st.paired_values(rows), [2.0])
+
+    def test_numeric_strings_are_accepted(self):
+        # `_num` 的既有契约：数字字符串算有效值
+        rows = [{"fresh": "2.0", "control": "0.5"}]
+        self.assertEqual(st.paired_values(rows), [1.5])
+
+    def test_preserves_input_order(self):
+        rows = [{"fresh": 10.0, "control": 1.0},
+                {"fresh": -5.0, "control": -2.0},
+                {"fresh": 0.0, "control": 3.0}]
+        self.assertEqual(st.paired_values(rows), [9.0, -3.0, -3.0])
+
+    def test_empty_input_returns_empty_list(self):
+        for rows in ([], (), None):
+            with self.subTest(rows=rows):
+                self.assertEqual(st.paired_values(rows), [])
+
+    def test_empty_row_is_skipped(self):
+        rows = [{}, None, {"fresh": 1.0, "control": 0.0}]
+        self.assertEqual(st.paired_values(rows), [1.0])
+
+    def test_custom_column_names(self):
+        rows = [{"stale": 5.0, "pool": 2.0}, {"stale": 1.0, "pool": 4.0}]
+        self.assertEqual(st.paired_values(rows, left="stale", right="pool"),
+                         [3.0, -3.0])
+
+
+class StalenessBootstrapCiTest(unittest.TestCase):
+    """`block_bootstrap_ci`：块重抽样区间的可复现性与边界。"""
+
+    VALUES = [0.5, -1.2, 3.4, 0.0, 2.2, -0.7, 1.1, -2.5, 0.9, 4.2, -3.1, 1.6]
+
+    def test_same_seed_is_reproducible(self):
+        first = st.block_bootstrap_ci(self.VALUES, block=3, iters=500, seed=7)
+        second = st.block_bootstrap_ci(self.VALUES, block=3, iters=500, seed=7)
+        self.assertEqual(first, second)
+        # 缺省 seed=0 与显式 seed=0 必须是同一条路径
+        self.assertEqual(st.block_bootstrap_ci(self.VALUES, block=3, iters=500),
+                         st.block_bootstrap_ci(self.VALUES, block=3, iters=500,
+                                               seed=0))
+
+    def test_different_seed_is_allowed_to_differ(self):
+        # 契约只要求「同 seed 可复现」，不要求不同 seed 必须不同；两者都得是合法区间
+        for seed in (1, 2):
+            with self.subTest(seed=seed):
+                ci = st.block_bootstrap_ci(self.VALUES, block=3, iters=500,
+                                           seed=seed)
+                self.assertIsInstance(ci, tuple)
+                self.assertEqual(len(ci), 2)
+                self.assertLessEqual(ci[0], ci[1])
+
+    def test_empty_input_returns_none(self):
+        for values in ([], (), None):
+            with self.subTest(values=values):
+                self.assertIsNone(st.block_bootstrap_ci(values))
+
+    def test_all_invalid_values_return_none(self):
+        self.assertIsNone(
+            st.block_bootstrap_ci([None, "x", True, float("nan")]))
+
+    def test_single_value_is_degenerate_interval(self):
+        ci = st.block_bootstrap_ci([3.0])
+        self.assertIsNotNone(ci)
+        self.assertAlmostEqual(ci[0], 3.0)
+        self.assertAlmostEqual(ci[1], 3.0)
+
+    def test_block_larger_than_sample_does_not_raise(self):
+        ci = st.block_bootstrap_ci([1.0, 2.0, 3.0, 4.0], block=50, iters=100)
+        self.assertIsNotNone(ci)
+        self.assertLessEqual(ci[0], ci[1])
+        self.assertGreaterEqual(ci[0], 1.0)
+        self.assertLessEqual(ci[1], 4.0)
+
+    def test_block_zero_does_not_raise(self):
+        ci = st.block_bootstrap_ci([1.0, 2.0, 3.0], block=0, iters=50)
+        self.assertIsNotNone(ci)
+        self.assertLessEqual(ci[0], ci[1])
+
+    def test_zero_series_interval_contains_zero(self):
+        # 全 0 序列的区间必然含 0，且不应抛异常
+        ci = st.block_bootstrap_ci([0.0] * 20, block=5, iters=200)
+        self.assertIsNotNone(ci)
+        self.assertLessEqual(ci[0], 0.0)
+        self.assertGreaterEqual(ci[1], 0.0)
+
+    def test_iters_one_does_not_raise(self):
+        ci = st.block_bootstrap_ci([1.0, 2.0, 3.0], iters=1)
+        self.assertIsNotNone(ci)
+        self.assertLessEqual(ci[0], ci[1])
+
+
+class StalenessPairedStatsTest(unittest.TestCase):
+    """`paired_stats`：描述统计、t 的手算口径与小样本闸门。"""
+
+    def test_empty_input_has_zero_n_and_none_stats(self):
+        for values in ([], None):
+            with self.subTest(values=values):
+                stats = st.paired_stats(values)
+                self.assertEqual(stats["n"], 0)
+                self.assertEqual(stats["positive"], 0)
+                for key in ("mean", "sd", "t", "ci_low", "ci_high"):
+                    self.assertIsNone(stats[key], key)
+
+    def test_returns_documented_keys(self):
+        stats = st.paired_stats([1.0, -1.0])
+        self.assertEqual(set(stats), {"n", "mean", "sd", "positive", "t",
+                                      "ci_low", "ci_high"})
+
+    def test_single_sample_has_no_sd_and_no_ci(self):
+        stats = st.paired_stats([2.5])
+        self.assertEqual(stats["n"], 1)
+        self.assertAlmostEqual(stats["mean"], 2.5)
+        self.assertIsNone(stats["sd"])
+        self.assertIsNone(stats["ci_low"])
+        self.assertIsNone(stats["ci_high"])
+
+    def test_nine_samples_have_no_ci(self):
+        # 9 < MIN_BOOTSTRAP_SAMPLES(10)：小样本不给区间，避免假精度
+        stats = st.paired_stats([1.0] * 9)
+        self.assertEqual(stats["n"], 9)
+        self.assertIsNone(stats["ci_low"])
+        self.assertIsNone(stats["ci_high"])
+
+    def test_ten_samples_have_ci(self):
+        # 10 == MIN_BOOTSTRAP_SAMPLES：闸门从这里放开
+        stats = st.paired_stats([1.0, -1.0] * 5)
+        self.assertEqual(stats["n"], 10)
+        self.assertIsNotNone(stats["ci_low"])
+        self.assertIsNotNone(stats["ci_high"])
+        self.assertLessEqual(stats["ci_low"], 0.0)
+        self.assertGreaterEqual(stats["ci_high"], 0.0)
+
+    def test_positive_counts_only_strictly_positive(self):
+        stats = st.paired_stats([2.0, 0.0, -3.0, 0.5])
+        self.assertEqual(stats["positive"], 2)
+
+    def test_t_is_none_when_sd_is_zero(self):
+        # 全等值 → sd=0 → 除数 0，t 必须是 None 而不是 inf/nan
+        stats = st.paired_stats([2.0] * 10)
+        self.assertEqual(stats["sd"], 0.0)
+        self.assertIsNone(stats["t"])
+
+    def test_t_matches_naive_formula(self):
+        # [1,2,3,4,5]：mean=3，sd=sqrt(2.5) => t = 3 / (sqrt(2.5)/sqrt(5)) = 3*sqrt(2)
+        stats = st.paired_stats([1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertAlmostEqual(stats["sd"], 2.5 ** 0.5)
+        self.assertAlmostEqual(stats["t"], 3.0 * 2 ** 0.5, places=6)
+
+    def test_garbage_is_ignored(self):
+        stats = st.paired_stats(["x", None, True, float("nan"), 1.0])
+        self.assertEqual(stats["n"], 1)
+        self.assertAlmostEqual(stats["mean"], 1.0)
+
+
+class StalenessSweepSummaryTest(unittest.TestCase):
+    """`sweep_summary`：多窗口汇总的合并口径。"""
+
+    def test_pooled_n_is_sum_of_window_n(self):
+        out = st.sweep_summary([("a", [1.0, 2.0, 3.0]),
+                                ("b", [4.0, 5.0, 6.0, 7.0])])
+        self.assertEqual(out["pooled_n"], 7)
+        self.assertEqual(out["pooled_n"],
+                         sum(block["n"] for block in out["windows"]))
+
+    def test_windows_positive_and_total(self):
+        out = st.sweep_summary([("a", [1.0, 2.0]), ("b", [-1.0, -2.0]),
+                                ("c", [0.0])])
+        self.assertEqual(out["windows_total"], 3)
+        self.assertEqual(out["windows_positive"], 1)
+
+    def test_pooled_positive_counts_strictly_positive(self):
+        out = st.sweep_summary([("a", [1.0, -1.0, 0.0]), ("b", [2.0, 0.0])])
+        self.assertEqual(out["pooled_n"], 5)
+        self.assertEqual(out["pooled_positive"], 2)
+
+    def test_empty_input_is_all_zero_and_none(self):
+        out = st.sweep_summary([])
+        self.assertEqual(out["windows"], [])
+        self.assertEqual(out["windows_total"], 0)
+        self.assertEqual(out["pooled_n"], 0)
+        self.assertIsNone(out["pooled_mean"])
+        self.assertEqual(out["pooled_positive"], 0)
+        self.assertIsNone(out["window_mean"])
+        self.assertIsNone(out["window_sd"])
+        self.assertIsNone(out["window_t"])
+        self.assertEqual(out["windows_positive"], 0)
+        self.assertEqual(out["windows_significant"], 0)
+
+    def test_none_input_is_all_zero_and_none(self):
+        out = st.sweep_summary(None)
+        self.assertEqual(out["windows"], [])
+        self.assertEqual(out["windows_total"], 0)
+        self.assertEqual(out["pooled_n"], 0)
+        self.assertIsNone(out["pooled_mean"])
+
+    def test_labels_preserved_in_order(self):
+        out = st.sweep_summary([("w1", [1.0]), ("w2", [2.0])])
+        self.assertEqual([block["label"] for block in out["windows"]],
+                         ["w1", "w2"])
+
+    def test_window_with_empty_values_is_kept(self):
+        out = st.sweep_summary([("empty", [])])
+        self.assertEqual(out["windows_total"], 1)
+        self.assertEqual(out["windows"][0]["label"], "empty")
+        self.assertEqual(out["windows"][0]["n"], 0)
+        self.assertIsNone(out["windows"][0]["mean"])
+        self.assertEqual(out["windows_positive"], 0)
+
+    def test_window_mean_averages_window_means_not_pooled(self):
+        # 每窗均值 0.0，合并均值 -1/3：两个口径必须能区分开
+        out = st.sweep_summary([("a", [1.0, 1.0]), ("b", [-1.0] * 4)])
+        self.assertAlmostEqual(out["window_mean"], 0.0)
+        self.assertAlmostEqual(out["pooled_mean"], -1.0 / 3.0, places=6)
+
+    def test_window_sd_zero_gives_no_t(self):
+        # 两个窗均值相同 → 窗间 sd=0 → 窗间 t 必须是 None
+        out = st.sweep_summary([("a", [1.0] * 10), ("b", [1.0] * 10)])
+        self.assertEqual(out["window_sd"], 0.0)
+        self.assertIsNone(out["window_t"])
+
+    def test_accepts_generator_input(self):
+        windows = ((label, values)
+                   for label, values in [("a", [1.0]), ("b", [2.0, 3.0])])
+        out = st.sweep_summary(windows)
+        self.assertEqual(out["windows_total"], 2)
+        self.assertEqual(out["pooled_n"], 3)
+
+    def test_garbage_values_are_ignored(self):
+        out = st.sweep_summary(
+            [("a", [1.0, None, "x", True, float("nan")])])
+        self.assertEqual(out["pooled_n"], 1)
+        self.assertEqual(out["windows"][0]["n"], 1)
+
+
+class StalenessSweepSignificanceTest(unittest.TestCase):
+    """`windows_significant`：只数「CI 可算且不含 0」的窗口。"""
+
+    def test_small_window_is_not_counted_as_significant(self):
+        out = st.sweep_summary([("small", [5.0] * 3)])
+        self.assertEqual(out["windows"][0]["n"], 3)
+        self.assertIsNone(out["windows"][0]["ci_low"])
+        self.assertEqual(out["windows_significant"], 0)
+
+    def test_ci_excluding_zero_counts_as_significant(self):
+        out = st.sweep_summary([("big", [5.0] * 10)])
+        self.assertIsNotNone(out["windows"][0]["ci_low"])
+        self.assertEqual(out["windows_significant"], 1)
+
+    def test_small_window_does_not_hide_big_window(self):
+        out = st.sweep_summary([("big", [5.0] * 10), ("small", [5.0] * 3)])
+        self.assertEqual(out["windows_total"], 2)
+        self.assertEqual(out["windows_significant"], 1)
+
+    def test_zero_centered_window_is_not_significant(self):
+        out = st.sweep_summary([("mixed", [1.0, -1.0] * 5)])
+        self.assertIsNotNone(out["windows"][0]["ci_low"])
+        self.assertEqual(out["windows_significant"], 0)
+
+
+class StalenessRegressionGuardTest(unittest.TestCase):
+    """回归守卫：固定输入 → 手算值，防止统计口径被悄悄改掉。"""
+
+    def test_paired_stats_mean_matches_hand_computed_value(self):
+        # 手算：1.1 + 2.2 + 3.3 + 4.4 + 5.5 = 16.5，16.5 / 5 = 3.3
+        stats = st.paired_stats([1.1, 2.2, 3.3, 4.4, 5.5])
+        self.assertEqual(stats["n"], 5)
+        self.assertAlmostEqual(stats["mean"], 3.3, places=6)
+        # 手算 sd：偏差 ±2.2 / ±1.1 / 0 => 平方和 12.1，12.1 / 4 = 3.025，
+        # sqrt(3.025) = 1.739252713...
+        self.assertAlmostEqual(stats["sd"], 1.7392527, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()
